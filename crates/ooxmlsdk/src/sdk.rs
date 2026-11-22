@@ -1,4 +1,7 @@
 #[cfg(feature = "parts")]
+use crate::parts::graph::{PartType, Placement, RelationshipSource, Source};
+
+#[cfg(feature = "parts")]
 pub enum OptionalPartKind {}
 
 #[cfg(feature = "parts")]
@@ -362,7 +365,7 @@ pub(crate) fn relationship_target_as_part<T: SdkPart>(
 }
 
 #[cfg(feature = "parts")]
-fn unique_relationship_id_for_part(
+pub(crate) fn unique_relationship_id_for_part(
   relationships: &crate::common::RelationshipSet,
   target_part_slot: crate::common::PartSlot,
 ) -> Result<&str, crate::common::SdkError> {
@@ -391,62 +394,13 @@ pub(crate) fn part_from_slot<T: SdkPart>(
 
 #[cfg(feature = "parts")]
 pub fn default_main_part_content_type<T: SdkPart>() -> Option<&'static str> {
-  default_main_part_content_type_for(T::RELATIONSHIP_TYPE, T::TARGET_NAME)
-}
-
-#[cfg(feature = "parts")]
-fn default_main_part_content_type_for(
-  relationship_type: &str,
-  target_name: &str,
-) -> Option<&'static str> {
-  match (relationship_type, target_name) {
-    (
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-      "document",
-    ) => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"),
-    (
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-      "workbook",
-    ) => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
-    (
-      "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
-      "presentation",
-    ) => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
+  use crate::parts::PartKind;
+  match T::KIND {
+    PartKind::MainDocumentPart => Some(WordprocessingDocumentType::Document.content_type()),
+    PartKind::WorkbookPart => Some(SpreadsheetDocumentType::Workbook.content_type()),
+    PartKind::PresentationPart => Some(PresentationDocumentType::Presentation.content_type()),
+    PartKind::VisioDocumentPart => Some(VisioDocumentType::Drawing.content_type()),
     _ => None,
-  }
-}
-
-#[cfg(feature = "parts")]
-pub(crate) fn typed_main_part_content_type<T: SdkPart>(
-  storage: &crate::common::SdkPackageStorage,
-) -> std::borrow::Cow<'static, str> {
-  main_part_content_type_for(
-    storage,
-    T::CONTENT_TYPE,
-    T::RELATIONSHIP_TYPE,
-    T::TARGET_NAME,
-  )
-}
-
-/// The body of [`typed_main_part_content_type`], keyed by descriptor values.
-#[cfg(feature = "parts")]
-fn main_part_content_type_for(
-  storage: &crate::common::SdkPackageStorage,
-  content_type: &'static str,
-  relationship_type: &str,
-  target_name: &str,
-) -> std::borrow::Cow<'static, str> {
-  if content_type.is_empty() {
-    storage
-      .preferred_main_part_content_type()
-      .map(|content_type| std::borrow::Cow::Owned(content_type.to_string()))
-      .or_else(|| {
-        default_main_part_content_type_for(relationship_type, target_name)
-          .map(std::borrow::Cow::Borrowed)
-      })
-      .unwrap_or(std::borrow::Cow::Borrowed(content_type))
-  } else {
-    std::borrow::Cow::Borrowed(content_type)
   }
 }
 
@@ -1522,18 +1476,28 @@ pub trait SdkPackage: Sized + 'static {
     crate::sdk::SdkPackage::storage_mut(self).package_relationships_mut()
   }
 
+  #[doc(hidden)]
+  fn main_part_content_type(&self, _kind: crate::parts::PartKind) -> Option<&'static str> {
+    None
+  }
+
   #[inline]
   #[doc(hidden)]
   fn validate_child_part<T: SdkPart>(
     &self,
     content_type: &str,
   ) -> Result<PartConstraint, crate::common::SdkError> {
-    validate_child_part_constraint::<T>(
-      Self::child_part_constraint(T::KIND),
-      false,
-      Self::relationships(self),
-      content_type,
-    )
+    validate_package_child(self, PartType::of::<T>(), content_type)
+  }
+
+  #[doc(hidden)]
+  fn validate_child_part_type(
+    &self,
+    ty: PartType,
+    content_type: &str,
+  ) -> Result<PartConstraint, crate::common::SdkError> {
+    // Packages with a custom typed policy retain it for a value-selected child.
+    ty.0.validate_in_package(self, content_type)
   }
 
   #[doc(hidden)]
@@ -1909,13 +1873,7 @@ pub trait SdkPackage: Sized + 'static {
   /// Returns the first matching relationship ID in package relationship order.
   #[inline]
   fn get_id_of_part<T: SdkPart>(&self, part: &T) -> Result<&str, crate::common::SdkError> {
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(part, self)?;
-    crate::sdk::SdkPackage::relationships(self)
-      .part_relationships()
-      .find_map(|relationship| {
-        (relationship.target_part_slot() == Some(target_part_slot)).then_some(relationship.id())
-      })
-      .ok_or(crate::common::SdkError::PartNotReferenced)
+    Source::PACKAGE.id_of(self, part.part_key())
   }
 
   #[inline]
@@ -1924,27 +1882,12 @@ pub trait SdkPackage: Sized + 'static {
     part: &T,
     new_relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(part, self)?;
-    let old_relationship_id = unique_relationship_id_for_part(
-      crate::sdk::SdkPackage::relationships(self),
-      target_part_slot,
-    )?
-    .to_string();
-    self.change_relationship_id(&old_relationship_id, new_relationship_id)?;
-    Ok(old_relationship_id)
+    Source::PACKAGE.change_id_of(self, part.part_key(), new_relationship_id.into())
   }
 
   #[inline]
   fn delete_part_by_id(&mut self, relationship_id: &str) -> Result<bool, crate::common::SdkError> {
-    let Some(deleted_part_slots) =
-      crate::sdk::SdkPackage::storage_mut(self).delete_package_part(relationship_id)?
-    else {
-      return Ok(false);
-    };
-    for part_slot in deleted_part_slots {
-      let _ = crate::sdk::SdkPackage::take_root_element(self, part_slot);
-    }
-    Ok(true)
+    Source::PACKAGE.delete(self, relationship_id)
   }
 
   #[inline]
@@ -1971,15 +1914,8 @@ pub trait SdkPackage: Sized + 'static {
 
   #[inline]
   fn add_part<T: SdkPart>(&mut self, part: T) -> Result<T, crate::common::SdkError> {
-    let part_slot = crate::private::SdkPartHandle::part_slot(&part, self)?;
-    if crate::sdk::SdkPackage::relationships(self)
-      .part_relationships()
-      .any(|relationship| relationship.target_part_slot() == Some(part_slot))
-    {
-      return Ok(part);
-    }
-    let relationship_id = crate::sdk::SdkPackage::relationships(self).next_relationship_id();
-    self.add_part_with_id(part, relationship_id)
+    Source::PACKAGE.link(self, part.part_key(), None)?;
+    Ok(part)
   }
 
   #[inline]
@@ -1988,29 +1924,8 @@ pub trait SdkPackage: Sized + 'static {
     part: T,
     relationship_id: impl Into<String>,
   ) -> Result<T, crate::common::SdkError> {
-    let relationship_id = relationship_id.into();
-    let part_id = crate::private::SdkPartHandle::part_slot(&part, self)?;
-    let content_type = crate::sdk::SdkPackage::storage(self)
-      .part(part_id)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<T>(&content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(self)
-        .part(part_id)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    crate::sdk::SdkPackage::storage_mut(self).add_package_relationship_to_part(
-      relationship_id.clone(),
-      relationship_type.as_ref(),
-      part_id,
-    )?;
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(self),
-      part_id,
-    ))
+    Source::PACKAGE.link(self, part.part_key(), Some(relationship_id.into()))?;
+    Ok(part)
   }
 
   #[inline]
@@ -2023,8 +1938,8 @@ pub trait SdkPackage: Sized + 'static {
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = crate::sdk::SdkPackage::relationships(self).next_relationship_id();
-    self.add_part_from_package_with_id(source_package, part, relationship_id)
+    let slot = Source::PACKAGE.import(self, source_package, part.part_key(), None)?;
+    Ok(part_from_slot(SdkPackage::storage(self), slot))
   }
 
   #[inline]
@@ -2038,50 +1953,13 @@ pub trait SdkPackage: Sized + 'static {
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(part, source_package)?;
-    let source_content_type = crate::sdk::SdkPackage::storage(source_package)
-      .part(source_part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<T>(&source_content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(source_package)
-        .part(source_part_slot)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    if crate::sdk::SdkPackage::storage(self).token()
-      == crate::sdk::SdkPackage::storage(source_package).token()
-    {
-      crate::sdk::SdkPackage::storage_mut(self).add_package_relationship_to_part(
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        source_part_slot,
-      )?;
-      return Ok(part_from_slot(
-        crate::sdk::SdkPackage::storage(self),
-        source_part_slot,
-      ));
-    }
-
-    let (imported_part_id, added_count) = crate::sdk::SdkPackage::storage_mut(self)
-      .import_part_tree_from(
-        crate::sdk::SdkPackage::storage(source_package),
-        source_part_slot,
-        None,
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        |part_id, _| crate::sdk::SdkPackage::part_bytes_for_copy(source_package, part_id),
-      )?;
-    for _ in 0..added_count {
-      crate::sdk::SdkPackage::push_root_element_slot(self);
-    }
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(self),
-      imported_part_id,
-    ))
+    let slot = Source::PACKAGE.import(
+      self,
+      source_package,
+      part.part_key(),
+      Some(relationship_id.into()),
+    )?;
+    Ok(part_from_slot(SdkPackage::storage(self), slot))
   }
 
   #[inline]
@@ -2089,17 +1967,7 @@ pub trait SdkPackage: Sized + 'static {
     &mut self,
     part: T,
   ) -> Result<String, crate::common::SdkError> {
-    let part_slot = crate::private::SdkPartHandle::part_slot(&part, self)?;
-    if let Some(relationship_id) = crate::sdk::SdkPackage::relationships(self)
-      .part_relationships()
-      .find_map(|relationship| {
-        (relationship.target_part_slot() == Some(part_slot)).then_some(relationship.id())
-      })
-    {
-      return Ok(relationship_id.to_string());
-    }
-    let relationship_id = crate::sdk::SdkPackage::relationships(self).next_relationship_id();
-    self.create_relationship_to_part_with_id(part, relationship_id)
+    Source::PACKAGE.link(self, part.part_key(), None)
   }
 
   #[inline]
@@ -2108,26 +1976,7 @@ pub trait SdkPackage: Sized + 'static {
     part: T,
     relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
-    let relationship_id = relationship_id.into();
-    let part_id = crate::private::SdkPartHandle::part_slot(&part, self)?;
-    let content_type = crate::sdk::SdkPackage::storage(self)
-      .part(part_id)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<T>(&content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(self)
-        .part(part_id)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    crate::sdk::SdkPackage::storage_mut(self).add_package_relationship_to_part(
-      relationship_id.clone(),
-      relationship_type.as_ref(),
-      part_id,
-    )?;
-    Ok(relationship_id)
+    Source::PACKAGE.link(self, part.part_key(), Some(relationship_id.into()))
   }
 
   #[inline]
@@ -2221,25 +2070,14 @@ pub trait SdkPackage: Sized + 'static {
   where
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let content_type = typed_main_part_content_type::<T>(crate::sdk::SdkPackage::storage(self));
-    let constraint = self.validate_child_part::<T>(content_type.as_ref())?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(self).add_package_part(
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type,
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: std::borrow::Cow::Borrowed(T::EXTENSION),
-      },
-      target_mode,
+    let slot = Placement::Package(target_mode).create(
+      self,
+      PartType::of::<T>(),
+      None,
+      None,
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(self);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(self),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(self), slot))
   }
 
   #[inline]
@@ -2309,25 +2147,14 @@ pub trait SdkPackage: Sized + 'static {
   where
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let content_type = content_type.into();
-    let constraint = self.validate_child_part::<T>(content_type.as_ref())?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(self).add_package_part(
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type,
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: extension.into(),
-      },
-      target_mode,
+    let slot = Placement::Package(target_mode).create(
+      self,
+      PartType::of::<T>(),
+      Some(content_type.into().as_ref()),
+      Some(extension.into().as_ref()),
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(self);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(self),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(self), slot))
   }
 
   #[inline]
@@ -2404,6 +2231,7 @@ pub trait SdkPackage: Sized + 'static {
     let part_id = crate::sdk::SdkPackage::storage_mut(self).add_package_part(
       relationship_id.clone(),
       crate::common::NewPartDescriptor {
+        expected_kind: None,
         relationship_type: std::borrow::Cow::Owned(relationship_type.into()),
         content_type: content_type.into(),
         path_prefix: "",
@@ -2538,86 +2366,11 @@ impl<'a> From<&'a crate::parts::PartRef> for PartParent<'a> {
 
 #[cfg(feature = "parts")]
 impl<'a> PartParent<'a> {
-  /// The slot of the parent part, or `None` for the package.
-  fn source_slot<P: SdkPackage>(
-    self,
-    package: &P,
-  ) -> Result<Option<crate::common::PartSlot>, crate::common::SdkError> {
+  fn source(self) -> RelationshipSource<'a> {
     match self {
-      Self::Package => Ok(None),
-      Self::Part(part) => part
-        .part_key()
-        .resolve(crate::sdk::SdkPackage::storage(package))
-        .map(Some),
+      Self::Package => RelationshipSource::Package,
+      Self::Part(part) => RelationshipSource::Part(part),
     }
-  }
-
-  /// The relationships this parent owns.
-  fn relationships<P: SdkPackage>(
-    self,
-    package: &P,
-  ) -> Result<&crate::common::RelationshipSet, crate::common::SdkError> {
-    match self {
-      Self::Package => Ok(crate::sdk::SdkPackage::relationships(package)),
-      Self::Part(part) => {
-        let storage = crate::sdk::SdkPackage::storage(package);
-        let part_slot = part.part_key().resolve(storage)?;
-        storage
-          .relationships(part_slot)
-          .ok_or(crate::common::SdkError::StalePart)
-      }
-    }
-  }
-
-  /// The run-time form of `SdkPackage::validate_child_part` and
-  /// `SdkPart::validate_child_part`.
-  fn validate_child<P: SdkPackage>(
-    self,
-    package: &P,
-    child_kind: crate::parts::PartKind,
-    content_type: &str,
-  ) -> Result<PartConstraint, crate::common::SdkError> {
-    let (constraint, allows_any_child_part) = match self {
-      Self::Package => (<P as SdkPackage>::child_part_constraint(child_kind), false),
-      Self::Part(part) => (
-        part.child_part_constraint(child_kind),
-        part.allows_any_child_part(),
-      ),
-    };
-    let descriptor = child_kind.descriptor();
-    validate_child_part_constraint_for_kind(
-      child_kind,
-      descriptor.relationship_type,
-      descriptor.content_type,
-      constraint,
-      allows_any_child_part,
-      self.relationships(package)?,
-      content_type,
-    )
-  }
-
-  fn change_relationship_id<P: SdkPackage>(
-    self,
-    package: &mut P,
-    relationship_id: &str,
-    new_relationship_id: impl Into<String>,
-  ) -> Result<(), crate::common::SdkError> {
-    match self {
-      Self::Package => {
-        crate::sdk::SdkPackage::relationships_mut(package)
-          .change_relationship_id(relationship_id, new_relationship_id)?;
-      }
-      Self::Part(part) => {
-        let part_slot = part
-          .part_key()
-          .resolve(crate::sdk::SdkPackage::storage(package))?;
-        crate::sdk::SdkPackage::storage_mut(package)
-          .relationships_mut(part_slot)
-          .ok_or(crate::common::SdkError::StalePart)?
-          .change_relationship_id(relationship_id, new_relationship_id)?;
-      }
-    }
-    Ok(())
   }
 
   /// Returns the relationship id that the next added relationship would get.
@@ -2628,7 +2381,7 @@ impl<'a> PartParent<'a> {
     self,
     package: &P,
   ) -> Result<String, crate::common::SdkError> {
-    Ok(self.relationships(package)?.next_relationship_id())
+    self.source().next_relationship_id(package)
   }
 
   /// Lists the child-part relationships of this parent, with the child as a
@@ -2654,38 +2407,9 @@ impl<'a> PartParent<'a> {
     kind: Option<crate::parts::PartKind>,
     relationship_type: Option<&'b str>,
   ) -> impl Iterator<Item = RelatedPart<'b, crate::parts::PartRef>> + use<'b, P> {
-    let storage = crate::sdk::SdkPackage::storage(package);
-    // A parent that no longer resolves has no children, as in the typed
-    // `child_related_parts_of_type` (it uses `part_slot_optional`).
-    let relationships = self.relationships(package).ok();
-    relationships
-      .into_iter()
-      .flat_map(|relationships| relationships.part_relationships())
-      .filter_map(move |relationship| {
-        if let Some(relationship_type) = relationship_type
-          && !crate::common::relationship_type_matches_bytes(
-            relationship.relationship_type_bytes(),
-            relationship_type.as_bytes(),
-          )
-        {
-          return None;
-        }
-        if !relationship.is_child_part_relationship() {
-          return None;
-        }
-        let part_slot = relationship.target_part_slot()?;
-        if let Some(kind) = kind
-          && storage.part(part_slot)?.kind() != kind
-        {
-          return None;
-        }
-        let part = crate::parts::PartRef::from_part_slot(package, part_slot)?;
-        Some(RelatedPart::new(
-          relationship.id(),
-          relationship.relationship_type(),
-          part,
-        ))
-      })
+    self
+      .source()
+      .related_parts(package, kind.map(PartType), relationship_type)
   }
 
   /// Returns the first relationship id that points at `part`.
@@ -2696,16 +2420,7 @@ impl<'a> PartParent<'a> {
     package: &'b P,
     part: &crate::parts::PartRef,
   ) -> Result<&'b str, crate::common::SdkError> {
-    let relationships = self.relationships(package)?;
-    let target_part_slot = part
-      .part_key()
-      .resolve(crate::sdk::SdkPackage::storage(package))?;
-    relationships
-      .part_relationships()
-      .find_map(|relationship| {
-        (relationship.target_part_slot() == Some(target_part_slot)).then_some(relationship.id())
-      })
-      .ok_or(crate::common::SdkError::PartNotReferenced)
+    self.source().get_id_of_part(package, part)
   }
 
   /// Changes the id of the one relationship that points at `part` and returns
@@ -2718,14 +2433,10 @@ impl<'a> PartParent<'a> {
     part: &crate::parts::PartRef,
     new_relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
-    let relationships = self.relationships(package)?;
-    let target_part_slot = part
-      .part_key()
-      .resolve(crate::sdk::SdkPackage::storage(package))?;
-    let old_relationship_id =
-      unique_relationship_id_for_part(relationships, target_part_slot)?.to_string();
-    self.change_relationship_id(package, &old_relationship_id, new_relationship_id)?;
-    Ok(old_relationship_id)
+    let new_relationship_id = new_relationship_id.into();
+    self
+      .source()
+      .change_id_of_part(package, part, &new_relationship_id)
   }
 
   /// Adds a relationship from this parent to `part`, which must already be in
@@ -2740,37 +2451,9 @@ impl<'a> PartParent<'a> {
     relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
     let relationship_id = relationship_id.into();
-    let source_part_slot = self.source_slot(package)?;
-    let part_slot = part
-      .part_key()
-      .resolve(crate::sdk::SdkPackage::storage(package))?;
-    let content_type = crate::sdk::SdkPackage::storage(package)
-      .part(part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child(package, part.kind(), &content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(package)
-        .part(part_slot)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    let storage = crate::sdk::SdkPackage::storage_mut(package);
-    match source_part_slot {
-      None => storage.add_package_relationship_to_part(
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        part_slot,
-      )?,
-      Some(source_part_slot) => storage.add_child_relationship_to_part(
-        source_part_slot,
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        part_slot,
-      )?,
-    };
-    Ok(relationship_id)
+    self
+      .source()
+      .create_relationship_to_part(package, part, Some(&relationship_id))
   }
 
   /// Like [`create_relationship_to_part_with_id`](Self::create_relationship_to_part_with_id),
@@ -2783,17 +2466,9 @@ impl<'a> PartParent<'a> {
     package: &mut P,
     part: &crate::parts::PartRef,
   ) -> Result<String, crate::common::SdkError> {
-    let relationships = self.relationships(package)?;
-    let target_part_slot = part
-      .part_key()
-      .resolve(crate::sdk::SdkPackage::storage(package))?;
-    if let Some(relationship_id) = relationships.part_relationships().find_map(|relationship| {
-      (relationship.target_part_slot() == Some(target_part_slot)).then_some(relationship.id())
-    }) {
-      return Ok(relationship_id.to_string());
-    }
-    let relationship_id = self.next_relationship_id(package)?;
-    self.create_relationship_to_part_with_id(package, part, relationship_id)
+    self
+      .source()
+      .create_relationship_to_part(package, part, None)
   }
 
   /// Creates a new empty part of `kind` under this parent.
@@ -2827,60 +2502,41 @@ impl<'a> PartParent<'a> {
     relationship_id: impl Into<String>,
     options: NewPartOptions,
   ) -> Result<crate::parts::PartRef, crate::common::SdkError> {
-    let relationship_id = relationship_id.into();
     if options.path.is_some() && options.extension.is_some() {
       return Err(crate::common::SdkError::CommonError(
         "an explicit part path cannot be combined with an extension".to_string(),
       ));
     }
-    let descriptor = kind.descriptor();
-    let source_part_slot = self.source_slot(package)?;
-    let content_type = match options.content_type {
-      Some(content_type) => content_type,
-      None if source_part_slot.is_none() => main_part_content_type_for(
-        crate::sdk::SdkPackage::storage(package),
-        descriptor.content_type,
-        descriptor.relationship_type,
-        descriptor.target_name,
+    let parent_slot = match self {
+      Self::Package => None,
+      Self::Part(part) => Some(
+        part
+          .part_key()
+          .resolve(crate::sdk::SdkPackage::storage(package))?,
       ),
-      None => std::borrow::Cow::Borrowed(descriptor.content_type),
     };
-    let extension = options
-      .extension
-      .unwrap_or(std::borrow::Cow::Borrowed(descriptor.extension));
-    let constraint = self.validate_child(package, kind, content_type.as_ref())?;
-    let new_part = crate::common::NewPartDescriptor {
-      relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-      content_type,
-      path_prefix: descriptor.path_prefix,
-      target_name: descriptor.target_name,
-      extension,
+    if parent_slot.is_none() && options.path.is_some() {
+      return Err(crate::common::SdkError::CommonError(
+        "an explicit part path is only supported for children of a part".to_string(),
+      ));
+    }
+    if parent_slot.is_some() && options.target_mode == crate::common::NewPartTargetMode::Fixed {
+      return Err(crate::common::SdkError::CommonError(
+        "the fixed target mode is only supported for children of the package".to_string(),
+      ));
+    }
+    let placement = match parent_slot {
+      None => Placement::Package(options.target_mode),
+      Some(slot) => Placement::Child(slot, options.path.as_deref()),
     };
-    let storage = crate::sdk::SdkPackage::storage_mut(package);
-    let part_slot = match (source_part_slot, options.path) {
-      (None, None) => storage.add_package_part(relationship_id, new_part, options.target_mode)?,
-      (None, Some(_)) => {
-        return Err(crate::common::SdkError::CommonError(
-          "an explicit part path is only supported for children of a part".to_string(),
-        ));
-      }
-      (Some(_), _) if options.target_mode == crate::common::NewPartTargetMode::Fixed => {
-        return Err(crate::common::SdkError::CommonError(
-          "the fixed target mode is only supported for children of the package".to_string(),
-        ));
-      }
-      (Some(source_part_slot), None) => {
-        storage.add_child_part(source_part_slot, relationship_id, new_part)?
-      }
-      (Some(source_part_slot), Some(part_path)) => {
-        storage.add_child_part_with_path(source_part_slot, relationship_id, new_part, part_path)?
-      }
-    };
-    crate::sdk::SdkPackage::push_root_element_slot(package);
-    Ok(crate::parts::PartRef::from_kind_and_key(
-      kind,
-      crate::sdk::SdkPackage::storage(package).part_key(part_slot),
-    ))
+    let slot = placement.create(
+      package,
+      PartType(kind),
+      options.content_type.as_deref(),
+      options.extension.as_deref(),
+      Some(relationship_id.into()),
+    )?;
+    Ok(crate::parts::PartRef::from_part_slot(package, slot).expect("created part"))
   }
 
   /// Adds `part`, which lives in `source_package`, under this parent and
@@ -2897,61 +2553,9 @@ impl<'a> PartParent<'a> {
     relationship_id: impl Into<String>,
   ) -> Result<crate::parts::PartRef, crate::common::SdkError> {
     let relationship_id = relationship_id.into();
-    let destination_source_slot = self.source_slot(package)?;
-    let source_part_slot = part
-      .part_key()
-      .resolve(crate::sdk::SdkPackage::storage(source_package))?;
-    let source_content_type = crate::sdk::SdkPackage::storage(source_package)
-      .part(source_part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child(package, part.kind(), &source_content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(source_package)
-        .part(source_part_slot)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    if crate::sdk::SdkPackage::storage(package).token()
-      == crate::sdk::SdkPackage::storage(source_package).token()
-    {
-      let storage = crate::sdk::SdkPackage::storage_mut(package);
-      match destination_source_slot {
-        None => storage.add_package_relationship_to_part(
-          relationship_id,
-          relationship_type.as_ref(),
-          source_part_slot,
-        )?,
-        Some(destination_source_slot) => storage.add_child_relationship_to_part(
-          destination_source_slot,
-          relationship_id,
-          relationship_type.as_ref(),
-          source_part_slot,
-        )?,
-      };
-      return Ok(crate::parts::PartRef::from_kind_and_key(
-        part.kind(),
-        crate::sdk::SdkPackage::storage(package).part_key(source_part_slot),
-      ));
-    }
-
-    let (imported_part_id, added_count) = crate::sdk::SdkPackage::storage_mut(package)
-      .import_part_tree_from(
-        crate::sdk::SdkPackage::storage(source_package),
-        source_part_slot,
-        destination_source_slot,
-        relationship_id,
-        relationship_type.as_ref(),
-        |part_id, _| crate::sdk::SdkPackage::part_bytes_for_copy(source_package, part_id),
-      )?;
-    for _ in 0..added_count {
-      crate::sdk::SdkPackage::push_root_element_slot(package);
-    }
-    Ok(crate::parts::PartRef::from_kind_and_key(
-      part.kind(),
-      crate::sdk::SdkPackage::storage(package).part_key(imported_part_id),
-    ))
+    self
+      .source()
+      .add_part_from_package(package, source_package, part, Some(&relationship_id))
   }
 }
 
@@ -2967,33 +2571,29 @@ pub trait SdkPartDescriptor {
 }
 
 #[cfg(feature = "parts")]
-fn validate_child_part_constraint<T: SdkPart>(
-  constraint: Option<PartConstraint>,
-  allows_any_child_part: bool,
-  relationships: &crate::common::RelationshipSet,
+pub(crate) fn validate_package_child<P: SdkPackage>(
+  package: &P,
+  ty: PartType,
   content_type: &str,
 ) -> Result<PartConstraint, crate::common::SdkError> {
-  validate_child_part_constraint_for_kind(
-    T::KIND,
-    T::RELATIONSHIP_TYPE,
-    T::CONTENT_TYPE,
+  let mut constraint = P::child_part_constraint(ty.0);
+  if let Some(rule) = constraint.as_mut()
+    && let Some(main_type) = package.main_part_content_type(ty.0)
+  {
+    rule.content_type = main_type;
+  }
+  validate_child_part_constraint(
+    ty,
     constraint,
-    allows_any_child_part,
-    relationships,
+    false,
+    P::relationships(package),
     content_type,
   )
 }
 
-/// The body of [`validate_child_part_constraint`], keyed by a run-time kind.
-///
-/// `default_relationship_type` and `default_content_type` are the child's
-/// descriptor values. They are used only when the parent has no explicit
-/// constraint but accepts the child anyway.
 #[cfg(feature = "parts")]
-fn validate_child_part_constraint_for_kind(
-  kind: crate::parts::PartKind,
-  default_relationship_type: &'static str,
-  default_content_type: &'static str,
+pub(crate) fn validate_child_part_constraint(
+  ty: PartType,
   constraint: Option<PartConstraint>,
   allows_any_child_part: bool,
   relationships: &crate::common::RelationshipSet,
@@ -3001,25 +2601,26 @@ fn validate_child_part_constraint_for_kind(
 ) -> Result<PartConstraint, crate::common::SdkError> {
   let constraint = match constraint {
     Some(constraint) => constraint,
-    None if allows_any_child_part || kind == crate::parts::PartKind::ExtendedPart => {
+    None if allows_any_child_part || ty.0 == crate::parts::PartKind::ExtendedPart => {
       PartConstraint::new(
-        kind,
-        default_relationship_type,
-        default_content_type,
+        ty.0,
+        ty.relationship_type(),
+        ty.content_type().unwrap_or_default(),
         false,
         true,
       )
     }
     None => {
       return Err(crate::common::SdkError::CommonError(format!(
-        "part kind {kind:?} is not allowed as a child"
+        "part kind {:?} is not allowed as a child",
+        ty.0
       )));
     }
   };
   if !constraint.content_type.is_empty() && constraint.content_type != content_type {
     return Err(crate::common::SdkError::CommonError(format!(
-      "part kind {kind:?} requires content type {}, got {content_type}",
-      constraint.content_type
+      "part kind {:?} requires content type {}, got {content_type}",
+      ty.0, constraint.content_type
     )));
   }
   if !constraint.max_occurs_great_than_one
@@ -3037,7 +2638,7 @@ fn validate_child_part_constraint_for_kind(
 
 #[cfg(feature = "parts")]
 #[inline]
-fn constrained_relationship_type(
+pub(crate) fn constrained_relationship_type(
   constraint: PartConstraint,
   stored_relationship_type: Option<&str>,
 ) -> std::borrow::Cow<'static, str> {
@@ -3082,7 +2683,8 @@ pub trait SdkPart:
     content_type: &str,
   ) -> Result<PartConstraint, crate::common::SdkError> {
     let part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    validate_child_part_constraint::<T>(
+    validate_child_part_constraint(
+      PartType::of::<T>(),
       Self::child_part_constraint(T::KIND),
       Self::ALLOWS_ANY_CHILD_PART,
       crate::sdk::SdkPackage::storage(package)
@@ -3181,30 +2783,7 @@ pub trait SdkPart:
     P: SdkPackage,
     T: SdkPart,
   {
-    let storage = crate::sdk::SdkPackage::storage(package);
-    let part_slot = crate::private::SdkPartHandle::part_slot_optional(self, package);
-    part_slot
-      .into_iter()
-      .flat_map(move |part_slot| storage.relationships(part_slot))
-      .flat_map(|relationships| relationships.part_relationships())
-      .filter_map(move |relationship| {
-        let matches_type = crate::common::relationship_type_matches_bytes(
-          relationship.relationship_type_bytes(),
-          T::RELATIONSHIP_TYPE.as_bytes(),
-        );
-        matches_type
-          .then(|| relationship.target_part_slot())
-          .flatten()
-          .and_then(|part_slot| {
-            relationship_target_as_part::<T>(storage, relationship).map(|part| {
-              debug_assert_eq!(
-                crate::private::SdkPartHandle::part_slot_optional(&part, package),
-                Some(part_slot)
-              );
-              RelatedPart::new(relationship.id(), relationship.relationship_type(), part)
-            })
-          })
-      })
+    self.child_related_parts_by_relationship_type(package, T::RELATIONSHIP_TYPE)
   }
 
   #[inline]
@@ -3239,16 +2818,22 @@ pub trait SdkPart:
       .flat_map(move |part_slot| storage.relationships(part_slot))
       .flat_map(|relationships| relationships.part_relationships())
       .filter_map(move |relationship| {
-        crate::common::relationship_type_matches_bytes(
+        if !crate::common::relationship_type_matches_bytes(
           relationship.relationship_type_bytes(),
           relationship_type.as_bytes(),
-        )
-        .then(|| relationship.target_part_slot())
-        .flatten()
-        .and_then(|_| {
-          relationship_target_as_part::<T>(storage, relationship)
-            .map(|part| RelatedPart::new(relationship.id(), relationship.relationship_type(), part))
-        })
+        ) {
+          return None;
+        }
+        let part = relationship_target_as_part::<T>(storage, relationship)?;
+        debug_assert_eq!(
+          crate::private::SdkPartHandle::part_slot_optional(&part, package),
+          relationship.target_part_slot()
+        );
+        Some(RelatedPart::new(
+          relationship.id(),
+          relationship.relationship_type(),
+          part,
+        ))
       })
   }
 
@@ -3471,25 +3056,15 @@ pub trait SdkPart:
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let constraint = self.validate_child_part::<P, T>(package, T::CONTENT_TYPE)?;
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(package).add_child_part(
-      source_part_slot,
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type: std::borrow::Cow::Borrowed(T::CONTENT_TYPE),
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: std::borrow::Cow::Borrowed(T::EXTENSION),
-      },
+    let parent = self.part_key().resolve(P::storage(package))?;
+    let slot = Placement::Child(parent, None).create(
+      package,
+      PartType::of::<T>(),
+      None,
+      None,
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(package);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -3503,26 +3078,15 @@ pub trait SdkPart:
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let content_type = content_type.into();
-    let constraint = self.validate_child_part::<P, T>(package, content_type.as_ref())?;
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(package).add_child_part(
-      source_part_slot,
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type,
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: std::borrow::Cow::Borrowed(T::EXTENSION),
-      },
+    let parent = self.part_key().resolve(P::storage(package))?;
+    let slot = Placement::Child(parent, None).create(
+      package,
+      PartType::of::<T>(),
+      Some(content_type.into().as_ref()),
+      None,
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(package);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -3537,27 +3101,15 @@ pub trait SdkPart:
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let content_type = content_type.into();
-    let constraint = self.validate_child_part::<P, T>(package, content_type.as_ref())?;
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(package).add_child_part_with_path(
-      source_part_slot,
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type,
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: std::borrow::Cow::Borrowed(T::EXTENSION),
-      },
-      part_path,
+    let parent = self.part_key().resolve(P::storage(package))?;
+    let slot = Placement::Child(parent, Some(part_path.as_ref())).create(
+      package,
+      PartType::of::<T>(),
+      Some(content_type.into().as_ref()),
+      None,
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(package);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -3596,26 +3148,15 @@ pub trait SdkPart:
     P: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let content_type = content_type.into();
-    let constraint = self.validate_child_part::<P, T>(package, content_type.as_ref())?;
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::sdk::SdkPackage::storage_mut(package).add_child_part(
-      source_part_slot,
-      relationship_id.clone(),
-      crate::common::NewPartDescriptor {
-        relationship_type: std::borrow::Cow::Borrowed(constraint.relationship_type),
-        content_type,
-        path_prefix: T::PATH_PREFIX,
-        target_name: T::TARGET_NAME,
-        extension: extension.into(),
-      },
+    let parent = self.part_key().resolve(P::storage(package))?;
+    let slot = Placement::Child(parent, None).create(
+      package,
+      PartType::of::<T>(),
+      Some(content_type.into().as_ref()),
+      Some(extension.into().as_ref()),
+      Some(relationship_id.into()),
     )?;
-    crate::sdk::SdkPackage::push_root_element_slot(package);
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      part_id,
-    ))
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -3677,6 +3218,7 @@ pub trait SdkPart:
       source_part_slot,
       relationship_id.clone(),
       crate::common::NewPartDescriptor {
+        expected_kind: None,
         relationship_type: std::borrow::Cow::Owned(relationship_type.into()),
         content_type: content_type.into(),
         path_prefix: ".",
@@ -4708,16 +4250,7 @@ pub trait SdkPart:
     package: &'a P,
     part: &T,
   ) -> Result<&'a str, crate::common::SdkError> {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(part, package)?;
-    crate::sdk::SdkPackage::storage(package)
-      .relationships(source_part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .part_relationships()
-      .find_map(|relationship| {
-        (relationship.target_part_slot() == Some(target_part_slot)).then_some(relationship.id())
-      })
-      .ok_or(crate::common::SdkError::PartNotReferenced)
+    Source::part(package, self.part_key())?.id_of(package, part.part_key())
   }
 
   #[inline]
@@ -4727,15 +4260,11 @@ pub trait SdkPart:
     part: &T,
     new_relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(part, package)?;
-    let relationships = crate::sdk::SdkPackage::storage(package)
-      .relationships(source_part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?;
-    let old_relationship_id =
-      unique_relationship_id_for_part(relationships, target_part_slot)?.to_string();
-    self.change_relationship_id(package, &old_relationship_id, new_relationship_id)?;
-    Ok(old_relationship_id)
+    Source::part(package, self.part_key())?.change_id_of(
+      package,
+      part.part_key(),
+      new_relationship_id.into(),
+    )
   }
 
   #[inline]
@@ -4744,16 +4273,7 @@ pub trait SdkPart:
     package: &mut P,
     relationship_id: &str,
   ) -> Result<bool, crate::common::SdkError> {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let Some(deleted_part_slots) = crate::sdk::SdkPackage::storage_mut(package)
-      .delete_child_part(source_part_slot, relationship_id)?
-    else {
-      return Ok(false);
-    };
-    for part_slot in deleted_part_slots {
-      let _ = crate::sdk::SdkPackage::take_root_element(package, part_slot);
-    }
-    Ok(true)
+    Source::part(package, self.part_key())?.delete(package, relationship_id)
   }
 
   #[inline]
@@ -4789,20 +4309,8 @@ pub trait SdkPart:
     package: &mut P,
     part: T,
   ) -> Result<T, crate::common::SdkError> {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(&part, package)?;
-    if crate::sdk::SdkPackage::storage(package)
-      .relationships(source_part_slot)
-      .is_some_and(|relationships| {
-        relationships
-          .part_relationships()
-          .any(|relationship| relationship.target_part_slot() == Some(target_part_slot))
-      })
-    {
-      return Ok(part);
-    }
-    let relationship_id = self.next_relationship_id(package)?;
-    self.add_part_with_id(package, part, relationship_id)
+    Source::part(package, self.part_key())?.link(package, part.part_key(), None)?;
+    Ok(part)
   }
 
   #[inline]
@@ -4812,31 +4320,12 @@ pub trait SdkPart:
     part: T,
     relationship_id: impl Into<String>,
   ) -> Result<T, crate::common::SdkError> {
-    let relationship_id = relationship_id.into();
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::private::SdkPartHandle::part_slot(&part, package)?;
-    let content_type = crate::sdk::SdkPackage::storage(package)
-      .part(part_id)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<P, T>(package, &content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(package)
-        .part(part_id)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    crate::sdk::SdkPackage::storage_mut(package).add_child_relationship_to_part(
-      source_part_slot,
-      relationship_id.clone(),
-      relationship_type.as_ref(),
-      part_id,
+    Source::part(package, self.part_key())?.link(
+      package,
+      part.part_key(),
+      Some(relationship_id.into()),
     )?;
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      part_id,
-    ))
+    Ok(part)
   }
 
   #[inline]
@@ -4851,12 +4340,13 @@ pub trait SdkPart:
     S: SdkPackage,
     T: SdkPart,
   {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let relationship_id = crate::sdk::SdkPackage::storage(package)
-      .relationships(source_part_slot)
-      .map(crate::common::RelationshipSet::next_relationship_id)
-      .unwrap_or_else(|| "rId1".to_string());
-    self.add_part_from_package_with_id(package, source_package, part, relationship_id)
+    let slot = Source::part(package, self.part_key())?.import(
+      package,
+      source_package,
+      part.part_key(),
+      None,
+    )?;
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -4872,52 +4362,13 @@ pub trait SdkPart:
     S: SdkPackage,
     T: SdkPart,
   {
-    let relationship_id = relationship_id.into();
-    let destination_source_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(part, source_package)?;
-    let source_content_type = crate::sdk::SdkPackage::storage(source_package)
-      .part(source_part_slot)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<P, T>(package, &source_content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(source_package)
-        .part(source_part_slot)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    if crate::sdk::SdkPackage::storage(package).token()
-      == crate::sdk::SdkPackage::storage(source_package).token()
-    {
-      crate::sdk::SdkPackage::storage_mut(package).add_child_relationship_to_part(
-        destination_source_slot,
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        source_part_slot,
-      )?;
-      return Ok(part_from_slot(
-        crate::sdk::SdkPackage::storage(package),
-        source_part_slot,
-      ));
-    }
-
-    let (imported_part_id, added_count) = crate::sdk::SdkPackage::storage_mut(package)
-      .import_part_tree_from(
-        crate::sdk::SdkPackage::storage(source_package),
-        source_part_slot,
-        Some(destination_source_slot),
-        relationship_id.clone(),
-        relationship_type.as_ref(),
-        |part_id, _| crate::sdk::SdkPackage::part_bytes_for_copy(source_package, part_id),
-      )?;
-    for _ in 0..added_count {
-      crate::sdk::SdkPackage::push_root_element_slot(package);
-    }
-    Ok(part_from_slot(
-      crate::sdk::SdkPackage::storage(package),
-      imported_part_id,
-    ))
+    let slot = Source::part(package, self.part_key())?.import(
+      package,
+      source_package,
+      part.part_key(),
+      Some(relationship_id.into()),
+    )?;
+    Ok(part_from_slot(SdkPackage::storage(package), slot))
   }
 
   #[inline]
@@ -4926,20 +4377,7 @@ pub trait SdkPart:
     package: &mut P,
     part: T,
   ) -> Result<String, crate::common::SdkError> {
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let target_part_slot = crate::private::SdkPartHandle::part_slot(&part, package)?;
-    if let Some(relationship_id) = crate::sdk::SdkPackage::storage(package)
-      .relationships(source_part_slot)
-      .and_then(|relationships| {
-        relationships.part_relationships().find_map(|relationship| {
-          (relationship.target_part_slot() == Some(target_part_slot)).then_some(relationship.id())
-        })
-      })
-    {
-      return Ok(relationship_id.to_string());
-    }
-    let relationship_id = self.next_relationship_id(package)?;
-    self.create_relationship_to_part_with_id(package, part, relationship_id)
+    Source::part(package, self.part_key())?.link(package, part.part_key(), None)
   }
 
   #[inline]
@@ -4949,28 +4387,11 @@ pub trait SdkPart:
     part: T,
     relationship_id: impl Into<String>,
   ) -> Result<String, crate::common::SdkError> {
-    let relationship_id = relationship_id.into();
-    let source_part_slot = crate::private::SdkPartHandle::part_slot(self, package)?;
-    let part_id = crate::private::SdkPartHandle::part_slot(&part, package)?;
-    let content_type = crate::sdk::SdkPackage::storage(package)
-      .part(part_id)
-      .ok_or(crate::common::SdkError::StalePart)?
-      .content_type()
-      .to_string();
-    let constraint = self.validate_child_part::<P, T>(package, &content_type)?;
-    let relationship_type = constrained_relationship_type(
-      constraint,
-      crate::sdk::SdkPackage::storage(package)
-        .part(part_id)
-        .and_then(crate::common::StoredPart::relationship_type),
-    );
-    crate::sdk::SdkPackage::storage_mut(package).add_child_relationship_to_part(
-      source_part_slot,
-      relationship_id.clone(),
-      relationship_type.as_ref(),
-      part_id,
-    )?;
-    Ok(relationship_id)
+    Source::part(package, self.part_key())?.link(
+      package,
+      part.part_key(),
+      Some(relationship_id.into()),
+    )
   }
 }
 

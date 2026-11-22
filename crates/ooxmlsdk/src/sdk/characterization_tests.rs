@@ -2,24 +2,28 @@
 //! shares with the typed API, so that factoring them out cannot change it.
 
 use super::{
-  SdkPackage, SdkPart, SdkPartDescriptor, default_main_part_content_type,
-  typed_main_part_content_type, validate_child_part_constraint,
+  NewPartOptions, PartParent, SdkPackage, SdkPart, SdkPartDescriptor,
+  default_main_part_content_type, validate_child_part_constraint,
 };
 use crate::common::SdkError;
 use crate::parts::PartRef;
 use crate::parts::core_file_properties_part::CoreFilePropertiesPart;
 use crate::parts::extended_part::ExtendedPart;
 use crate::parts::footer_part::FooterPart;
+use crate::parts::graph::PartType;
 use crate::parts::header_part::HeaderPart;
+use crate::parts::image_part::ImagePart;
 use crate::parts::main_document_part::MainDocumentPart;
 use crate::parts::presentation_part::PresentationPart;
 use crate::parts::theme_part::ThemePart;
+use crate::parts::visio_document::VisioDocument;
 use crate::parts::visio_document_part::VisioDocumentPart;
 use crate::parts::wordprocessing_document::WordprocessingDocument;
 use crate::parts::workbook_part::WorkbookPart;
 use crate::parts::worksheet_part::WorksheetPart;
 use crate::sdk::{
-  PartConstraint, PresentationDocumentType, SpreadsheetDocumentType, WordprocessingDocumentType,
+  PartConstraint, PresentationDocumentType, SpreadsheetDocumentType, VisioDocumentType,
+  WordprocessingDocumentType,
 };
 
 const WORD_MAIN: &str =
@@ -131,9 +135,14 @@ fn validate_child_part_constraint_direct_calls() {
   let relationships = SdkPackage::relationships(&document);
 
   // Without an explicit constraint, `ExtendedPart` is always accepted.
-  let constraint =
-    validate_child_part_constraint::<ExtendedPart>(None, false, relationships, "any/type")
-      .expect("extended part is accepted");
+  let constraint = validate_child_part_constraint(
+    PartType::of::<ExtendedPart>(),
+    None,
+    false,
+    relationships,
+    "any/type",
+  )
+  .expect("extended part is accepted");
   assert_eq!(
     constraint,
     PartConstraint::new(
@@ -146,7 +155,8 @@ fn validate_child_part_constraint_direct_calls() {
   );
 
   // A parent that allows any child gets the child's descriptor values.
-  let constraint = validate_child_part_constraint::<HeaderPart>(
+  let constraint = validate_child_part_constraint(
+    PartType::of::<HeaderPart>(),
     None,
     true,
     relationships,
@@ -166,7 +176,14 @@ fn validate_child_part_constraint_direct_calls() {
   // The descriptor's content type is enforced for such a parent too.
   assert_eq!(
     message(
-      validate_child_part_constraint::<HeaderPart>(None, true, relationships, "x/y").unwrap_err()
+      validate_child_part_constraint(
+        PartType::of::<HeaderPart>(),
+        None,
+        true,
+        relationships,
+        "x/y"
+      )
+      .unwrap_err()
     ),
     format!(
       "part kind HeaderPart requires content type {}, got x/y",
@@ -183,8 +200,14 @@ fn validate_child_part_constraint_direct_calls() {
   );
   assert_eq!(
     message(
-      validate_child_part_constraint::<HeaderPart>(Some(constrained), false, relationships, "x/y")
-        .unwrap_err()
+      validate_child_part_constraint(
+        PartType::of::<HeaderPart>(),
+        Some(constrained),
+        false,
+        relationships,
+        "x/y",
+      )
+      .unwrap_err()
     ),
     format!(
       "part kind HeaderPart requires content type {}, got x/y",
@@ -195,53 +218,123 @@ fn validate_child_part_constraint_direct_calls() {
   // No constraint and no permission to accept anything.
   assert_eq!(
     message(
-      validate_child_part_constraint::<FooterPart>(None, false, relationships, "x/y").unwrap_err()
+      validate_child_part_constraint(
+        PartType::of::<FooterPart>(),
+        None,
+        false,
+        relationships,
+        "x/y"
+      )
+      .unwrap_err()
     ),
     "part kind FooterPart is not allowed as a child"
   );
 }
 
 #[test]
-fn typed_main_part_content_type_follows_the_package_type() {
-  let storage_of =
-    |document_type: WordprocessingDocumentType| WordprocessingDocument::create(document_type);
-
-  let document = storage_of(WordprocessingDocumentType::Document);
-  let content_type = typed_main_part_content_type::<MainDocumentPart>(document.storage());
-  assert_eq!(content_type, WORD_MAIN);
-  assert!(matches!(content_type, std::borrow::Cow::Owned(_)));
-
-  let template = storage_of(WordprocessingDocumentType::Template);
+fn main_part_content_type_follows_the_package_type() {
+  let document = WordprocessingDocument::create(WordprocessingDocumentType::Document);
   assert_eq!(
-    typed_main_part_content_type::<MainDocumentPart>(template.storage()),
-    WORD_TEMPLATE_MAIN
+    document.main_part_content_type(MainDocumentPart::KIND),
+    Some(WORD_MAIN)
   );
 
-  // A part with a fixed content type ignores the preferred main part type.
-  let content_type = typed_main_part_content_type::<ThemePart>(template.storage());
-  assert_eq!(content_type, THEME_TYPE);
-  assert!(matches!(content_type, std::borrow::Cow::Borrowed(_)));
+  let template = WordprocessingDocument::create(WordprocessingDocumentType::Template);
+  assert_eq!(
+    template.main_part_content_type(MainDocumentPart::KIND),
+    Some(WORD_TEMPLATE_MAIN)
+  );
 
-  // A part without a content type falls back to the empty descriptor value
-  // only when the package has no preferred main part type.
-  let content_type =
-    typed_main_part_content_type::<crate::parts::image_part::ImagePart>(template.storage());
-  assert_eq!(content_type, WORD_TEMPLATE_MAIN);
+  // A fixed content type is the part's own MIME, not the package main-part MIME.
+  assert_eq!(template.main_part_content_type(ThemePart::KIND), None);
+  assert_eq!(PartType::of::<ThemePart>().content_type(), Some(THEME_TYPE));
+
+  // An empty content type does not inherit the preferred main-part MIME.
+  // Creating the part fails the same way as the typed API.
+  assert_eq!(template.main_part_content_type(ImagePart::KIND), None);
+  assert_eq!(PartType::of::<ImagePart>().content_type(), None);
+  let mut typed_template = WordprocessingDocument::create(WordprocessingDocumentType::Template);
+  let typed_error = typed_template
+    .add_new_part_auto_id::<ImagePart>()
+    .expect_err("an image part needs its own content type");
+  let mut dynamic_template = WordprocessingDocument::create(WordprocessingDocumentType::Template);
+  let id = dynamic_template.relationships().next_relationship_id();
+  let dynamic_error = PartParent::Package
+    .add_new_part(
+      &mut dynamic_template,
+      ImagePart::KIND,
+      id,
+      NewPartOptions::default(),
+    )
+    .expect_err("an image part needs its own content type");
+  assert_eq!(format!("{typed_error:?}"), format!("{dynamic_error:?}"));
 
   let spreadsheet = crate::parts::spreadsheet_document::SpreadsheetDocument::create(
     SpreadsheetDocumentType::Workbook,
   );
   assert_eq!(
-    typed_main_part_content_type::<WorkbookPart>(spreadsheet.storage()),
-    SHEET_MAIN
+    spreadsheet.main_part_content_type(WorkbookPart::KIND),
+    Some(SHEET_MAIN)
   );
   let presentation = crate::parts::presentation_document::PresentationDocument::create(
     PresentationDocumentType::Presentation,
   );
   assert_eq!(
-    typed_main_part_content_type::<PresentationPart>(presentation.storage()),
-    PRESENTATION_MAIN
+    presentation.main_part_content_type(PresentationPart::KIND),
+    Some(PRESENTATION_MAIN)
   );
+}
+
+#[test]
+fn visio_template_and_stencil_use_their_own_main_part_mime() {
+  for document_type in [
+    VisioDocumentType::Drawing,
+    VisioDocumentType::Template,
+    VisioDocumentType::Stencil,
+    VisioDocumentType::MacroEnabledTemplate,
+    VisioDocumentType::MacroEnabledStencil,
+  ] {
+    let package = VisioDocument::create(document_type);
+    assert_eq!(
+      package.main_part_content_type(VisioDocumentPart::KIND),
+      Some(document_type.content_type()),
+      "{document_type:?}"
+    );
+  }
+
+  // The typed package API and `PartParent` both store that MIME. Template and
+  // stencil must not fall back to the drawing content type.
+  for document_type in [VisioDocumentType::Template, VisioDocumentType::Stencil] {
+    let mut typed = VisioDocument::create(document_type);
+    let typed_part = typed
+      .add_new_part_auto_id::<VisioDocumentPart>()
+      .expect("typed visio main part");
+    let mut dynamic = VisioDocument::create(document_type);
+    let id = dynamic.relationships().next_relationship_id();
+    let dynamic_part = PartParent::Package
+      .add_new_part(
+        &mut dynamic,
+        VisioDocumentPart::KIND,
+        id,
+        NewPartOptions::default(),
+      )
+      .expect("dynamic visio main part");
+    assert_eq!(
+      typed_part.content_type(&typed),
+      Some(document_type.content_type()),
+      "{document_type:?}"
+    );
+    let storage = dynamic.storage();
+    let slot = dynamic_part
+      .part_key()
+      .resolve(storage)
+      .expect("dynamic part");
+    assert_eq!(
+      storage.part(slot).expect("stored part").content_type(),
+      document_type.content_type(),
+      "{document_type:?}"
+    );
+  }
 }
 
 #[test]
@@ -258,7 +351,10 @@ fn default_main_part_content_type_covers_the_three_main_parts() {
     default_main_part_content_type::<PresentationPart>(),
     Some(PRESENTATION_MAIN)
   );
-  assert_eq!(default_main_part_content_type::<VisioDocumentPart>(), None);
+  assert_eq!(
+    default_main_part_content_type::<VisioDocumentPart>(),
+    Some(VisioDocumentType::Drawing.content_type())
+  );
   assert_eq!(default_main_part_content_type::<HeaderPart>(), None);
   assert_eq!(default_main_part_content_type::<ExtendedPart>(), None);
 }

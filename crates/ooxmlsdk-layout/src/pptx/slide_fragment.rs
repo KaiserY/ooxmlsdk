@@ -40,19 +40,19 @@ impl SlideFragmentHandler {
   ) -> Result<()> {
     // The constructor imports related vmlDrawing/legacyDrawing before XML
     // contexts create shapes; destruction converts and inserts VML drawing.
-    let fallback_previews = active_x_fallback_previews(&slide_part.try_data_bytes(package)?);
+    let xml = slide_part.try_data_bytes(package)?;
+    let fallback_previews = active_x_fallback_previews(&xml);
     self
       .slide_persist
       .import_related_part_resources(package, slide_part)?;
     self.slide_persist.active_x_controls = collect_slide_active_x_controls(package, slide_part);
-    let vml_drawing_parts = slide_part.vml_drawing_parts(package).collect::<Vec<_>>();
-    self.slide_persist.drawing.imported = !vml_drawing_parts.is_empty();
     let slide = slide_part.root_element(package)?;
     self.slide_persist.visible = slide.show.is_none_or(|value| value.as_bool());
     self.slide_persist.show_master_shapes =
       slide.show_master_shapes.is_none_or(|value| value.as_bool());
+    // At this point the slide contains only the inherited master and layout trees.
     if !self.slide_persist.show_master_shapes {
-      self.slide_persist.hide_master_location_shapes();
+      self.slide_persist.hide_shapes_as_master_shapes();
     }
     if let Some(color_map_override) = &slide.color_map_override {
       self
@@ -60,13 +60,13 @@ impl SlideFragmentHandler {
         .apply_color_map_override(color_map_override);
     }
     self.slide_name = slide.common_slide_data.name.clone();
-    self.import_common_slide_data(&slide.common_slide_data);
+    self.import_common_slide_data(&slide.common_slide_data, &xml);
     self
       .slide_persist
       .import_active_x_fallback_previews(&fallback_previews);
     self
       .slide_persist
-      .import_vml_preview_drawings(package, &vml_drawing_parts);
+      .import_vml_preview_drawings(package, slide_part);
     Ok(())
   }
 
@@ -81,13 +81,11 @@ impl SlideFragmentHandler {
     self
       .slide_persist
       .import_related_part_resources(package, notes_part)?;
-    let vml_drawing_parts = notes_part.vml_drawing_parts(package).collect::<Vec<_>>();
-    self.slide_persist.drawing.imported = !vml_drawing_parts.is_empty();
     let notes = notes_part.root_element(package)?;
     self.slide_persist.show_master_shapes =
       notes.show_master_shapes.is_none_or(|value| value.as_bool());
     if !self.slide_persist.show_master_shapes {
-      self.slide_persist.hide_master_location_shapes();
+      self.slide_persist.hide_shapes_as_master_shapes();
     }
     if let Some(color_map_override) = &notes.color_map_override {
       self
@@ -95,10 +93,13 @@ impl SlideFragmentHandler {
         .apply_color_map_override(color_map_override);
     }
     self.slide_name = notes.common_slide_data.name.clone();
-    self.import_common_slide_data(&notes.common_slide_data);
+    self.import_common_slide_data(
+      &notes.common_slide_data,
+      &notes_part.try_data_bytes(package)?,
+    );
     self
       .slide_persist
-      .import_vml_preview_drawings(package, &vml_drawing_parts);
+      .import_vml_preview_drawings(package, notes_part);
     Ok(())
   }
 
@@ -111,10 +112,6 @@ impl SlideFragmentHandler {
     self
       .slide_persist
       .import_related_part_resources(package, notes_master_part)?;
-    let vml_drawing_parts = notes_master_part
-      .vml_drawing_parts(package)
-      .collect::<Vec<_>>();
-    self.slide_persist.drawing.imported = !vml_drawing_parts.is_empty();
     let notes_master = notes_master_part.root_element(package)?;
     self
       .slide_persist
@@ -129,21 +126,29 @@ impl SlideFragmentHandler {
       .as_ref()
       .map(|style| TextListStyle::from_pml_notes_style(style));
     self.slide_name = notes_master.common_slide_data.name.clone();
-    self.import_common_slide_data(&notes_master.common_slide_data);
+    self.import_common_slide_data(
+      &notes_master.common_slide_data,
+      &notes_master_part.try_data_bytes(package)?,
+    );
     self
       .slide_persist
-      .import_vml_preview_drawings(package, &vml_drawing_parts);
+      .import_vml_preview_drawings(package, notes_master_part);
     Ok(())
   }
 
-  pub(crate) fn import_common_slide_data(&mut self, common_slide_data: &p::CommonSlideData) {
+  pub(crate) fn import_common_slide_data(
+    &mut self,
+    common_slide_data: &p::CommonSlideData,
+    xml: &[u8],
+  ) {
     self.slide_name = common_slide_data.name.clone();
     if let Some(background) = &common_slide_data.background {
       self.import_background(background);
     }
-    self.on_create_context(&common_slide_data.shape_tree);
+    let mut group_context = PPTShapeGroupContext::new(self.shape_location);
+    group_context.ole_fallbacks = super::ole::fallback_objects(xml);
+    group_context.on_create_context(&mut self.slide_persist, &common_slide_data.shape_tree);
     if let Some(controls) = &common_slide_data.control_list {
-      let mut group_context = PPTShapeGroupContext::new(self.shape_location);
       group_context.import_control_list(&mut self.slide_persist, controls);
     }
   }
@@ -154,17 +159,13 @@ impl SlideFragmentHandler {
     self.slide_persist
   }
 
-  pub(crate) fn on_create_context(&mut self, shape_tree: &p::ShapeTree) {
-    let mut group_context = PPTShapeGroupContext::new(self.shape_location);
-    group_context.on_create_context(&mut self.slide_persist, shape_tree);
-  }
-
   fn import_background(&mut self, background: &p::Background) {
     // bgPr/bgRef populate SlidePersist background state; createBackground
     // later applies that state to the page.
     match background.background_choice.as_ref() {
       Some(p::BackgroundChoice::BackgroundProperties(properties)) => {
-        if let Some(fill_properties) = import_background_fill(properties) {
+        if let Some(mut fill_properties) = import_background_fill(properties) {
+          fill_properties.bind_bitmap(&self.slide_persist.image_resources);
           self.slide_persist.background_properties = Some(BackgroundProperties {
             kind: BackgroundKind::Properties(fill_properties),
           });
@@ -201,7 +202,7 @@ fn import_background_fill(properties: &p::BackgroundProperties) -> Option<FillPr
       placeholder_color: None,
     }),
     p::BackgroundPropertiesChoice::BlipFill(fill) => Some(FillProperties {
-      kind: FillKind::Blip(fill.clone()),
+      kind: FillKind::bitmap(fill),
       placeholder_color: None,
     }),
     p::BackgroundPropertiesChoice::PatternFill(fill) => Some(FillProperties {

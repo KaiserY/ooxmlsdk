@@ -2,12 +2,14 @@ use ooxmlsdk::parts::control_properties_part::ControlPropertiesPart;
 use ooxmlsdk::parts::dialogsheet_part::DialogsheetPart;
 use ooxmlsdk::parts::embedded_control_persistence_part::EmbeddedControlPersistencePart;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ooxmlsdk::parts::image_part::ImagePart;
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
 use ooxmlsdk::parts::vml_drawing_part::VmlDrawingPart;
 use ooxmlsdk::parts::worksheet_part::WorksheetPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_excel as xvml;
+use ooxmlsdk::schemas::schemas_microsoft_com_office_office::ConnectorValues;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2009_9_main as x14;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_word as wvml;
 use ooxmlsdk::schemas::schemas_microsoft_com_vml as vml;
@@ -19,7 +21,7 @@ use super::drawing::ImageResource;
 use super::worksheet::{CellAddress, CellRange};
 use crate::error::Result;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct WorksheetObjectResourceCatalog {
   pub(crate) vml_drawings: Vec<VmlDrawingResourceCatalog>,
   pub(crate) controls: Vec<ControlPersistenceResourceCatalog>,
@@ -30,7 +32,7 @@ pub(crate) struct WorksheetObjectResourceCatalog {
   pub(crate) named_sheet_views: usize,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct VmlDrawingResourceCatalog {
   pub(crate) images: usize,
   pub(crate) image_resources: HashMap<String, ImageResource>,
@@ -39,22 +41,39 @@ pub(crate) struct VmlDrawingResourceCatalog {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VmlDiagramGroup {
+  pub(crate) shape_id: Option<String>,
+  pub(crate) style: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VmlShapeModel {
   pub(crate) is_shape_type: bool,
+  pub(crate) has_ink_data: bool,
+  pub(crate) diagram_group: Option<Arc<VmlDiagramGroup>>,
   pub(crate) kind: VmlShapeKind,
   pub(crate) id: Option<String>,
   pub(crate) shape_id: Option<String>,
   pub(crate) text: String,
   pub(crate) text_style: VmlTextStyle,
+  pub(crate) diagram_text_relationship_id: Option<String>,
+  pub(crate) textbox_inset: Option<String>,
   pub(crate) text_horizontal_alignment: Option<String>,
   pub(crate) text_vertical_alignment: Option<String>,
   pub(crate) style: Option<String>,
   pub(crate) object_type: Option<String>,
   pub(crate) image_relationship_id: Option<String>,
   pub(crate) shape_type_reference: Option<String>,
+  pub(crate) preset_shape_type: Option<i32>,
   pub(crate) coordinate_size: Option<String>,
   pub(crate) coordinate_origin: Option<String>,
   pub(crate) path: Option<String>,
+  pub(crate) adjustment: Option<String>,
+  pub(crate) formulas: Option<Arc<vml::Formulas>>,
+  pub(crate) limo: Option<String>,
+  pub(crate) connector_type: Option<ConnectorValues>,
+  pub(crate) path_allows_fill: Option<bool>,
+  pub(crate) path_allows_stroke: Option<bool>,
   pub(crate) fill_color: Option<String>,
   pub(crate) fill_color2: Option<String>,
   pub(crate) fill_opacity: Option<String>,
@@ -78,6 +97,7 @@ pub(crate) struct VmlShapeModel {
   pub(crate) stroke_dash_style: Option<String>,
   pub(crate) stroke_line_style: Option<vml::StrokeLineStyleValues>,
   pub(crate) stroke_join_style: Option<vml::StrokeJoinStyleValues>,
+  pub(crate) stroke_miter_limit: Option<String>,
   pub(crate) stroke_end_cap: Option<vml::StrokeEndCapValues>,
   pub(crate) stroke_start_arrow: Option<vml::StrokeArrowValues>,
   pub(crate) stroke_start_arrow_width: Option<vml::StrokeArrowWidthValues>,
@@ -171,19 +191,30 @@ impl Default for VmlShapeModel {
     Self {
       kind: VmlShapeKind::Rectangle,
       is_shape_type: false,
+      has_ink_data: false,
+      diagram_group: None,
       id: None,
       shape_id: None,
       text: String::new(),
       text_style: VmlTextStyle::default(),
+      diagram_text_relationship_id: None,
+      textbox_inset: None,
       text_horizontal_alignment: None,
       text_vertical_alignment: None,
       style: None,
       object_type: None,
       image_relationship_id: None,
       shape_type_reference: None,
+      preset_shape_type: None,
       coordinate_size: None,
       coordinate_origin: None,
       path: None,
+      adjustment: None,
+      formulas: None,
+      limo: None,
+      connector_type: None,
+      path_allows_fill: None,
+      path_allows_stroke: None,
       fill_color: None,
       fill_color2: None,
       fill_opacity: None,
@@ -207,6 +238,7 @@ impl Default for VmlShapeModel {
       stroke_dash_style: None,
       stroke_line_style: None,
       stroke_join_style: None,
+      stroke_miter_limit: None,
       stroke_end_cap: None,
       stroke_start_arrow: None,
       stroke_start_arrow_width: None,
@@ -514,13 +546,7 @@ fn vml_shape_models_from_bytes(local_name: &[u8], bytes: &[u8]) -> Vec<VmlShapeM
       .collect(),
     b"shape" => vml::Shape::from_bytes(bytes)
       .ok()
-      .map(|shape| {
-        let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Shape);
-        model.shape_type_reference = shape.r#type;
-        model.coordinate_origin = shape.coordinate_origin;
-        model.path = shape.edge_path.or(model.path);
-        model
-      })
+      .map(|shape| vml_shape_model(&shape, None))
       .into_iter()
       .collect(),
     b"group" => vml::Group::from_bytes(bytes)
@@ -531,7 +557,6 @@ fn vml_shape_models_from_bytes(local_name: &[u8], bytes: &[u8]) -> Vec<VmlShapeM
       .ok()
       .map(|shape| {
         let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Arc);
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.start_angle = shape.start_angle.as_ref().map(ToString::to_string);
         model.end_angle = shape.end_angle.as_ref().map(ToString::to_string);
         model
@@ -542,7 +567,6 @@ fn vml_shape_models_from_bytes(local_name: &[u8], bytes: &[u8]) -> Vec<VmlShapeM
       .ok()
       .map(|shape| {
         let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Curve);
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.from = shape.from;
         model.to = shape.to;
         model.control1 = shape.control1;
@@ -556,41 +580,23 @@ fn vml_shape_models_from_bytes(local_name: &[u8], bytes: &[u8]) -> Vec<VmlShapeM
       .ok()
       .map(|shape| {
         let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Line);
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.from = shape.from;
         model.to = shape.to;
         model
       })
       .into_iter()
       .collect(),
-    b"oval" => vml::Oval::from_bytes(bytes)
-      .ok()
-      .map(|shape| {
-        let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Oval);
-        model.coordinate_origin = shape.coordinate_origin;
-        model
-      })
-      .into_iter()
-      .collect(),
+    b"oval" => typed_model!(vml::Oval, VmlShapeKind::Oval),
     b"polyline" => vml::PolyLine::from_bytes(bytes)
       .ok()
       .map(|shape| {
         let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Polyline);
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.points = shape.points;
         model
       })
       .into_iter()
       .collect(),
-    b"rect" => vml::Rectangle::from_bytes(bytes)
-      .ok()
-      .map(|shape| {
-        let mut model = vml_shape_from_typed(&shape, VmlShapeKind::Rectangle);
-        model.coordinate_origin = shape.coordinate_origin;
-        model
-      })
-      .into_iter()
-      .collect(),
+    b"rect" => typed_model!(vml::Rectangle, VmlShapeKind::Rectangle),
     b"roundrect" => vml::RoundRectangle::from_bytes(bytes)
       .ok()
       .map(|shape| {
@@ -605,14 +611,13 @@ fn vml_shape_models_from_bytes(local_name: &[u8], bytes: &[u8]) -> Vec<VmlShapeM
 }
 
 fn vml_shape_type_model(shape_type: vml::Shapetype) -> VmlShapeModel {
-  let path = shape_type.edge_path.clone().or_else(|| {
+  let preset_shape_type = shape_type.optional_number.or_else(|| {
     shape_type
-      .shapetype_choice
-      .iter()
-      .find_map(|choice| match choice {
-        vml::ShapetypeChoice::Path(path) => path.value.clone(),
-        _ => None,
-      })
+      .id
+      .as_deref()?
+      .strip_prefix("_x0000_t")?
+      .parse()
+      .ok()
   });
   let mut model = VmlShapeModel {
     kind: VmlShapeKind::Shape,
@@ -621,7 +626,10 @@ fn vml_shape_type_model(shape_type: vml::Shapetype) -> VmlShapeModel {
     style: shape_type.style,
     coordinate_size: shape_type.coordinate_size,
     coordinate_origin: shape_type.coordinate_origin,
-    path,
+    preset_shape_type,
+    path: shape_type.edge_path,
+    adjustment: shape_type.adjustment,
+    connector_type: shape_type.connector_type,
     fill_color: shape_type.fill_color,
     stroke_color: shape_type.stroke_color,
     stroke_weight: shape_type.stroke_weight,
@@ -631,10 +639,12 @@ fn vml_shape_type_model(shape_type: vml::Shapetype) -> VmlShapeModel {
     stroked_authored: shape_type.stroked.map(|value| value.as_bool()),
     ..VmlShapeModel::default()
   };
-  for choice in &shape_type.shapetype_choice {
+  for choice in shape_type.shapetype_choice {
     match choice {
-      vml::ShapetypeChoice::Fill(fill) => collect_typed_vml_fill(&mut model, fill),
-      vml::ShapetypeChoice::Stroke(stroke) => collect_typed_vml_stroke(&mut model, stroke),
+      vml::ShapetypeChoice::Formulas(guides) => model.formulas = Some(Arc::from(guides)),
+      vml::ShapetypeChoice::Path(path) => collect_typed_vml_path(&mut model, &path),
+      vml::ShapetypeChoice::Fill(fill) => collect_typed_vml_fill(&mut model, &fill),
+      vml::ShapetypeChoice::Stroke(stroke) => collect_typed_vml_stroke(&mut model, &stroke),
       vml::ShapetypeChoice::TextWrap(text_wrap) => {
         model.wrap_type = text_wrap.r#type;
         model.wrap_side = text_wrap.side;
@@ -671,6 +681,20 @@ fn resolve_vml_shape_type_inheritance(models: Vec<VmlShapeModel>) -> Vec<VmlShap
         return model;
       };
       model.style = merge_vml_style(shape_type.style.as_deref(), model.style.as_deref());
+      model.preset_shape_type = shape_type.preset_shape_type;
+      model.adjustment = crate::docx::merge_vml_adjustments(
+        model.adjustment.as_deref(),
+        shape_type.adjustment.as_deref(),
+      );
+      if model.formulas.is_none() {
+        model.formulas.clone_from(&shape_type.formulas);
+      }
+      if model.limo.is_none() {
+        model.limo.clone_from(&shape_type.limo);
+      }
+      model.connector_type = model.connector_type.or(shape_type.connector_type);
+      model.path_allows_fill = model.path_allows_fill.or(shape_type.path_allows_fill);
+      model.path_allows_stroke = model.path_allows_stroke.or(shape_type.path_allows_stroke);
       if model.coordinate_size.is_none() {
         model
           .coordinate_size
@@ -767,6 +791,11 @@ fn resolve_vml_shape_type_inheritance(models: Vec<VmlShapeModel>) -> Vec<VmlShap
       if model.stroke_join_style.is_none() {
         model.stroke_join_style = shape_type.stroke_join_style;
       }
+      if model.stroke_miter_limit.is_none() {
+        model
+          .stroke_miter_limit
+          .clone_from(&shape_type.stroke_miter_limit);
+      }
       if model.stroke_end_cap.is_none() {
         model.stroke_end_cap = shape_type.stroke_end_cap;
       }
@@ -845,8 +874,9 @@ trait VmlShapeElement {
   fn user_hidden(&self) -> bool;
   fn allow_in_cell(&self) -> bool;
   fn coordinate_size(&self) -> Option<String>;
-  fn coordinate_origin(&self) -> Option<String>;
-  fn edge_path(&self) -> Option<String>;
+  fn coordinate_origin(&self) -> Option<String> {
+    None
+  }
   fn fill_color(&self) -> Option<String>;
   fn stroke_color(&self) -> Option<String>;
   fn stroke_weight(&self) -> Option<String>;
@@ -856,7 +886,7 @@ trait VmlShapeElement {
 }
 
 macro_rules! impl_vml_shape_element {
-  ($type:ident, $children:ident, $choice:ident) => {
+  ($type:ident, $children:ident, $choice:ident $(, $origin:ident)?) => {
     impl VmlShapeElement for vml::$type {
       fn id(&self) -> Option<String> {
         self.id.clone()
@@ -882,16 +912,9 @@ macro_rules! impl_vml_shape_element {
         self.coordinate_size.clone()
       }
 
-      fn coordinate_origin(&self) -> Option<String> {
-        None
-      }
-
-      fn edge_path(&self) -> Option<String> {
-        self.$children.iter().find_map(|child| match child {
-          vml::$choice::Path(path) => path.value.clone(),
-          _ => None,
-        })
-      }
+      $(fn coordinate_origin(&self) -> Option<String> {
+        self.$origin.clone()
+      })?
 
       fn fill_color(&self) -> Option<String> {
         self.fill_color.clone()
@@ -916,6 +939,8 @@ macro_rules! impl_vml_shape_element {
       fn collect_model_children(&self, model: &mut VmlShapeModel) {
         for child in &self.$children {
           match child {
+            vml::$choice::Path(path) => collect_typed_vml_path(model, path),
+            vml::$choice::TextData(data) => model.diagram_text_relationship_id.clone_from(&data.id),
             vml::$choice::TextBox(text_box) => collect_typed_vml_textbox(model, text_box),
             vml::$choice::ImageData(image_data) => {
               collect_typed_vml_image_data(model, image_data);
@@ -939,14 +964,24 @@ macro_rules! impl_vml_shape_element {
   };
 }
 
-impl_vml_shape_element!(Shape, shape_choice, ShapeChoice);
-impl_vml_shape_element!(Arc, arc_choice, ArcChoice);
-impl_vml_shape_element!(Curve, curve_choice, CurveChoice);
+impl_vml_shape_element!(Shape, shape_choice, ShapeChoice, coordinate_origin);
+impl_vml_shape_element!(Arc, arc_choice, ArcChoice, coordinate_origin);
+impl_vml_shape_element!(Curve, curve_choice, CurveChoice, coordinate_origin);
 impl_vml_shape_element!(ImageFile, image_file_choice, ImageFileChoice);
-impl_vml_shape_element!(Line, line_choice, LineChoice);
-impl_vml_shape_element!(Oval, oval_choice, OvalChoice);
-impl_vml_shape_element!(PolyLine, poly_line_choice, PolyLineChoice);
-impl_vml_shape_element!(Rectangle, rectangle_choice, RectangleChoice);
+impl_vml_shape_element!(Line, line_choice, LineChoice, coordinate_origin);
+impl_vml_shape_element!(Oval, oval_choice, OvalChoice, coordinate_origin);
+impl_vml_shape_element!(
+  PolyLine,
+  poly_line_choice,
+  PolyLineChoice,
+  coordinate_origin
+);
+impl_vml_shape_element!(
+  Rectangle,
+  rectangle_choice,
+  RectangleChoice,
+  coordinate_origin
+);
 impl_vml_shape_element!(RoundRectangle, round_rectangle_choice, RoundRectangleChoice);
 
 fn vml_shape_from_typed(shape: &impl VmlShapeElement, kind: VmlShapeKind) -> VmlShapeModel {
@@ -959,7 +994,6 @@ fn vml_shape_from_typed(shape: &impl VmlShapeElement, kind: VmlShapeKind) -> Vml
     allow_in_cell: shape.allow_in_cell(),
     coordinate_size: shape.coordinate_size(),
     coordinate_origin: shape.coordinate_origin(),
-    path: shape.edge_path(),
     fill_color: shape.fill_color(),
     stroke_color: shape.stroke_color(),
     stroke_weight: shape.stroke_weight(),
@@ -981,12 +1015,36 @@ fn vml_shape_from_typed(shape: &impl VmlShapeElement, kind: VmlShapeKind) -> Vml
   model
 }
 
+fn collect_typed_vml_path(model: &mut VmlShapeModel, path: &vml::Path) {
+  if model.path.is_none() {
+    model.path.clone_from(&path.value);
+  }
+  model.limo.clone_from(&path.limo);
+  model.path_allows_fill = path.allow_fill.map(|value| value.as_bool());
+  model.path_allows_stroke = path.allow_stroke.map(|value| value.as_bool());
+}
+
 pub(crate) fn vml_arc_model(shape: &vml::Arc) -> VmlShapeModel {
   let mut model = vml_shape_from_typed(shape, VmlShapeKind::Arc);
-  model.coordinate_origin.clone_from(&shape.coordinate_origin);
   model.start_angle = shape.start_angle.as_ref().map(ToString::to_string);
   model.end_angle = shape.end_angle.as_ref().map(ToString::to_string);
   model
+}
+
+fn collect_vml_generic_shape(model: &mut VmlShapeModel, shape: &vml::Shape) {
+  model.shape_type_reference.clone_from(&shape.r#type);
+  model.adjustment.clone_from(&shape.adjustment);
+  model.connector_type = shape.connector_type;
+  model.formulas = shape.shape_choice.iter().find_map(|child| match child {
+    vml::ShapeChoice::Formulas(guides) => Some(Arc::new(guides.clone())),
+    _ => None,
+  });
+  if shape.edge_path.is_some() {
+    model.path.clone_from(&shape.edge_path);
+  }
+  model.has_ink_data = shape.shape_choice.iter().any(|child| {
+    matches!(child, vml::ShapeChoice::Ink(ink) if ink.ink_data.as_deref().is_some_and(|data| !data.trim().is_empty()))
+  });
 }
 
 pub(crate) fn vml_shape_model(
@@ -994,8 +1052,7 @@ pub(crate) fn vml_shape_model(
   shape_type: Option<&vml::Shapetype>,
 ) -> VmlShapeModel {
   let mut model = vml_shape_from_typed(shape, VmlShapeKind::Shape);
-  model.shape_type_reference.clone_from(&shape.r#type);
-  model.path = shape.edge_path.clone().or(model.path);
+  collect_vml_generic_shape(&mut model, shape);
   let Some(shape_type) = shape_type else {
     return model;
   };
@@ -1007,7 +1064,6 @@ pub(crate) fn vml_shape_model(
 
 pub(crate) fn vml_curve_model(shape: &vml::Curve) -> VmlShapeModel {
   let mut model = vml_shape_from_typed(shape, VmlShapeKind::Curve);
-  model.coordinate_origin.clone_from(&shape.coordinate_origin);
   model.from.clone_from(&shape.from);
   model.to.clone_from(&shape.to);
   model.control1.clone_from(&shape.control1);
@@ -1017,7 +1073,6 @@ pub(crate) fn vml_curve_model(shape: &vml::Curve) -> VmlShapeModel {
 
 pub(crate) fn vml_line_model(shape: &vml::Line) -> VmlShapeModel {
   let mut model = vml_shape_from_typed(shape, VmlShapeKind::Line);
-  model.coordinate_origin.clone_from(&shape.coordinate_origin);
   model.from.clone_from(&shape.from);
   model.to.clone_from(&shape.to);
   model
@@ -1028,9 +1083,7 @@ pub(crate) fn vml_image_file_model(shape: &vml::ImageFile) -> VmlShapeModel {
 }
 
 pub(crate) fn vml_oval_model(shape: &vml::Oval) -> VmlShapeModel {
-  let mut model = vml_shape_from_typed(shape, VmlShapeKind::Oval);
-  model.coordinate_origin.clone_from(&shape.coordinate_origin);
-  model
+  vml_shape_from_typed(shape, VmlShapeKind::Oval)
 }
 
 pub(crate) fn vml_rectangle_model(shape: &vml::Rectangle) -> VmlShapeModel {
@@ -1051,7 +1104,6 @@ pub(crate) fn vml_background_model(background: &vml::Background) -> VmlShapeMode
 
 pub(crate) fn vml_polyline_model(shape: &vml::PolyLine) -> VmlShapeModel {
   let mut model = vml_shape_from_typed(shape, VmlShapeKind::Polyline);
-  model.coordinate_origin.clone_from(&shape.coordinate_origin);
   model.points.clone_from(&shape.points);
   model
 }
@@ -1143,6 +1195,9 @@ fn collect_typed_vml_stroke(model: &mut VmlShapeModel, stroke: &vml::Stroke) {
   if stroke.join_style.is_some() {
     model.stroke_join_style = stroke.join_style;
   }
+  if stroke.miterlimit.is_some() {
+    model.stroke_miter_limit.clone_from(&stroke.miterlimit);
+  }
   if stroke.end_cap.is_some() {
     model.stroke_end_cap = stroke.end_cap;
   }
@@ -1207,8 +1262,7 @@ fn vml_group_shape_models_with_style(
           VmlShapeKind::Shape,
           root_anchor,
         );
-        model.shape_type_reference.clone_from(&shape.r#type);
-        model.path = shape.edge_path.clone().or(model.path);
+        collect_vml_generic_shape(&mut model, shape);
         shapes.push(model);
       }
       vml::GroupChoice::Arc(shape) => {
@@ -1219,7 +1273,6 @@ fn vml_group_shape_models_with_style(
           VmlShapeKind::Arc,
           root_anchor,
         );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.start_angle = shape.start_angle.as_ref().map(ToString::to_string);
         model.end_angle = shape.end_angle.as_ref().map(ToString::to_string);
         shapes.push(model);
@@ -1232,7 +1285,6 @@ fn vml_group_shape_models_with_style(
           VmlShapeKind::Curve,
           root_anchor,
         );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.from.clone_from(&shape.from);
         model.to.clone_from(&shape.to);
         model.control1.clone_from(&shape.control1);
@@ -1256,21 +1308,18 @@ fn vml_group_shape_models_with_style(
           VmlShapeKind::Line,
           root_anchor,
         );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.from.clone_from(&shape.from);
         model.to.clone_from(&shape.to);
         shapes.push(model);
       }
       vml::GroupChoice::Oval(shape) => {
-        let mut model = vml_group_child_model(
+        shapes.push(vml_group_child_model(
           group,
           group_style,
           shape.as_ref(),
           VmlShapeKind::Oval,
           root_anchor,
-        );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
-        shapes.push(model);
+        ));
       }
       vml::GroupChoice::PolyLine(shape) => {
         let mut model = vml_group_child_model(
@@ -1280,20 +1329,17 @@ fn vml_group_shape_models_with_style(
           VmlShapeKind::Polyline,
           root_anchor,
         );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
         model.points.clone_from(&shape.points);
         shapes.push(model);
       }
       vml::GroupChoice::Rectangle(shape) => {
-        let mut model = vml_group_child_model(
+        shapes.push(vml_group_child_model(
           group,
           group_style,
           shape.as_ref(),
           VmlShapeKind::Rectangle,
           root_anchor,
-        );
-        model.coordinate_origin.clone_from(&shape.coordinate_origin);
-        shapes.push(model);
+        ));
       }
       vml::GroupChoice::RoundRectangle(shape) => {
         let mut model = vml_group_child_model(
@@ -1319,6 +1365,20 @@ fn vml_group_shape_models_with_style(
   if group_model.object_type.is_some() || group_model.anchor.is_some() {
     shapes.insert(0, group_model);
   }
+  // The six diagram edit modes own their vector children in PowerPoint,
+  // even without an explicit graphicFrame or an o:diagram child.
+  if group
+    .edit_as
+    .is_some_and(|mode| mode != vml::EditAsValues::Canvas)
+  {
+    let owner = Arc::new(VmlDiagramGroup {
+      shape_id: group.optional_string.clone().or_else(|| group.id.clone()),
+      style: group_style.map(str::to_owned),
+    });
+    for child in &mut shapes {
+      child.diagram_group = Some(Arc::clone(&owner));
+    }
+  }
   shapes
 }
 
@@ -1343,6 +1403,7 @@ fn vml_group_child_model(
 }
 
 fn collect_typed_vml_textbox(model: &mut VmlShapeModel, text_box: &vml::TextBox) {
+  model.textbox_inset.clone_from(&text_box.inset);
   let Some(vml::TextBoxChoice::XmlAny(xml)) = text_box.text_box_choice.as_ref() else {
     return;
   };

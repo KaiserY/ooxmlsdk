@@ -201,17 +201,49 @@ fn paragraph_model_with_base_impl<'a>(
   let has_direct_justification = direct_paragraph_properties
     .as_ref()
     .is_some_and(|properties| properties.justification().is_some());
-  let inherited_format = if implicit_cell_end {
-    base.format.clone()
+  let direct_numbering = direct_paragraph_properties
+    .as_ref()
+    .and_then(|properties| properties.numbering_properties())
+    .map(NumberingReference::from_properties);
+  let style_numbering = if implicit_cell_end {
+    None
   } else {
-    styles.paragraph_format_with_base(style_id, base.format.clone())
+    styles.paragraph_numbering_properties(style_id)
   };
-  let style_outline_level = inherited_format.outline_level;
-  let mut format = if implicit_cell_end {
+  let (numbering_reference, style_numbering_applies) =
+    select_paragraph_numbering(direct_numbering, style_numbering);
+  let mut cell_frames = smallvec::SmallVec::<[&w::FrameProperties; 4]>::new();
+  let inherited_format = if implicit_cell_end {
     base.format
   } else {
-    properties::paragraph_format(styles, style_id, base.format, direct_paragraph_properties)
+    styles.paragraph_format_with_frame_sources(style_id, base.format, |frame| {
+      if table_depth > 0 {
+        cell_frames.push(frame);
+      }
+    })
   };
+  let style_outline_level = inherited_format.outline_level;
+  let inherited_tabs = if numbering_reference.is_some() {
+    inherited_format.tab_stops.clone()
+  } else {
+    Vec::new()
+  };
+  let numbering_format_context = NumberingFormatMergeContext {
+    inherited_indents: (&inherited_format).into(),
+    ..numbering_format_context
+  };
+  let mut format = if implicit_cell_end {
+    inherited_format
+  } else {
+    properties::apply_direct_paragraph_format(styles, inherited_format, direct_paragraph_properties)
+  };
+  if table_depth > 0 && !implicit_cell_end {
+    cell_frames
+      .extend(direct_paragraph_properties.and_then(|properties| properties.frame_properties()));
+    if !cell_frames.is_empty() {
+      format.cell_frame_spacing = super::cell_frame_has_independent_spacing(&cell_frames);
+    }
+  }
   let division = match direct_paragraph_properties {
     Some(ParagraphProps::Direct(pr)) => pr.div_id.as_ref(),
     Some(ParagraphProps::Extended(pr)) => pr.div_id.as_ref(),
@@ -228,6 +260,7 @@ fn paragraph_model_with_base_impl<'a>(
     // name/identity, not the inherited numerical value, owns this exception.
     format.outline_level = Some(level);
   }
+  format.suppress_trailing_space_underlines = !styles.import_settings.underline_trailing_spaces;
   format.list_label_default_tab_stop_pt = styles.default_tab_stop_pt;
   format.list_label_ignores_indent_tab_stop = styles
     .import_settings
@@ -241,6 +274,8 @@ fn paragraph_model_with_base_impl<'a>(
   // determines total line height, but does not move the first-line baseline.
   format.line_height_set = has_direct_line_height;
   format.justification_set = has_direct_justification;
+  format.legacy_cell_autofit_indents =
+    table_depth > 0 && styles.import_settings.compatibility_mode < 15;
   format.style_id = style_id.map(Arc::<str>::from);
   format.style_outline_level = style_outline_level;
   if [
@@ -252,25 +287,20 @@ fn paragraph_model_with_base_impl<'a>(
   .flatten()
   .any(|value| value != 0.0)
   {
-    // Word resolves leftChars/rightChars against the document run default,
-    // independently of the effective paragraph/run style. In paraind.docx, Heading2 is 16pt
-    // while rPrDefault is 10.5pt; Microsoft's fixed PDF uses the 10.5pt unit.
-    // Writer also models FONT_CJK_ADVANCE as the bound CJK font height.
-    format.character_indent_unit_pt = Some(effective_font_size_pt(&styles.doc_default_run, None));
+    // Word uses the default paragraph style's character size for leftChars
+    // and rightChars, even when the paragraph or its text has another size.
+    // In its absence the document run default supplies the unit.
+    format.character_indent_unit_pt = Some(
+      styles
+        .style_chain(styles.default_paragraph_style_id.as_deref())
+        .into_iter()
+        .filter_map(|entry| entry.run_overrides.font_size_pt)
+        .last()
+        .unwrap_or_else(|| effective_font_size_pt(&styles.doc_default_run, None)),
+    );
   }
   let run_style =
     properties::paragraph_run_style(styles, style_id, base.run_style.clone(), base.run_overrides);
-  let direct_numbering = direct_paragraph_properties
-    .as_ref()
-    .and_then(|properties| properties.numbering_properties())
-    .map(NumberingReference::from_properties);
-  let style_numbering = if implicit_cell_end {
-    None
-  } else {
-    styles.paragraph_numbering_properties(style_id)
-  };
-  let (numbering_reference, style_numbering_applies) =
-    select_paragraph_numbering(direct_numbering, style_numbering);
   format.numbering_id = numbering_reference.map(NumberingReference::num_id);
   let style_indent_overrides_numbering = style_numbering_applies && format.indent_left_set;
   let paragraph_mark_run_properties = paragraph
@@ -308,9 +338,6 @@ fn paragraph_model_with_base_impl<'a>(
     // Keep this on the mark layer; ordinary runs retain their own sz/szCs.
     properties::set_font_size_preserving_automatic_escapement(&mut paragraph_mark_style, size);
   }
-  // ECMA-376 §17.3.2.41 inherits vanish through the style hierarchy; the
-  // paragraph mark is not limited to a directly authored w:pPr/w:rPr.
-  format.hidden_separator = paragraph_mark_style.hidden;
   let has_direct_indentation = numbering_format_context.has_direct_indentation();
   // ECMA-376 Part 1 §17.9.24 makes w:lvl/w:rPr an overlay for numbering
   // text. Word/Writer start the number portion from the paragraph font, then
@@ -321,11 +348,7 @@ fn paragraph_model_with_base_impl<'a>(
   // twice, incorrectly reversing its toggle properties on the second pass.
   let numbering_base_style = run_style.clone();
   let style_tab_stop_pt = format.tab_stops.last().map(|stop| stop.position_pt);
-  format.list_label_suffix_tab_stops = if numbering_reference.is_some() {
-    inherited_format.tab_stops
-  } else {
-    Vec::new()
-  };
+  format.list_label_suffix_tab_stops = inherited_tabs;
   let numbering_label = numbering_reference.and_then(|reference| {
     let matched_style_indent_context = styles.numbering_matched_style_indent_context(style_id);
     numbering.next_label(
@@ -353,7 +376,6 @@ fn paragraph_model_with_base_impl<'a>(
     mut list_label_style,
     list_label_justification,
     numbering_list_tab_stop_pt,
-    list_label_width_aware_tab,
   ) = numbering_label.map_or_else(
     || {
       (
@@ -365,7 +387,6 @@ fn paragraph_model_with_base_impl<'a>(
         TextStyle::default(),
         w::LevelJustificationValues::Left,
         None,
-        false,
       )
     },
     |label| {
@@ -378,11 +399,9 @@ fn paragraph_model_with_base_impl<'a>(
         label.style,
         label.justification,
         label.list_tab_stop_pt,
-        label.width_aware_tab,
       )
     },
   );
-  format.list_label_width_aware_tab = list_label_width_aware_tab;
   format.list_label_justification = list_label_justification;
   let has_numbering_label = list_label.is_some() || numbering_image.is_some();
   if has_numbering_label
@@ -461,6 +480,15 @@ fn paragraph_model_with_base_impl<'a>(
       style_outline_level: format.style_outline_level,
     },
   );
+  // A style separator requires both effective vanish and specVanish. With
+  // hidden printing enabled, Word still joins the next paragraph here unless
+  // the last content is an explicit page break, which owns a new paragraph
+  // on the following page. Resolve visibility after run/style inheritance.
+  if styles.import_settings.print_hidden_text {
+    paragraph_mark_style.hidden &= paragraph_mark_style.wordprocessingml_spec_vanish == Some(true)
+      && !matches!(inlines.last(), Some(super::InlineItem::PageBreak));
+  }
+  format.hidden_separator = paragraph_mark_style.hidden;
   let mut field_events = paragraph_field_events(paragraph);
   if let Some(complex_fields) = complex_fields {
     complex_fields.finish_paragraph(&mut inlines, &mut field_events, styles);
@@ -683,6 +711,7 @@ fn paragraph_model_with_base_impl<'a>(
   );
   if !format.bidi {
     resolve_balanced_space_portions(&mut inlines, &mut field_events);
+    resolve_cross_run_punctuation(&mut inlines, &mut field_events);
   }
   attach_arabic_leading_mark_context(&mut inlines);
   // Ordinary equal-format runs still share their shaping context. Word's
@@ -749,7 +778,7 @@ fn resolve_balanced_space_portions(
   inlines: &mut Vec<super::InlineItem>,
   field_events: &mut [super::ParagraphFieldEvent],
 ) {
-  use super::{InlineItem, ParagraphFieldEvent};
+  use super::InlineItem;
 
   fn eligible(run: &TextRun) -> bool {
     run
@@ -788,53 +817,55 @@ fn resolve_balanced_space_portions(
     return;
   }
 
-  // Borrow just each portion's source edge. Native joined/bookmarked controls
-  // preserve half-em spaces across formatting boundaries; a true paragraph
-  // start also qualifies. A trial prefix or terminal isolated blank does not.
+  // Walk the authored neighbors before line fitting splits their text. An
+  // inline drawing or equation qualifies the adjacent blank. Floating
+  // anchors and bookmarks leave the two surrounding text edges adjacent.
+  fn scan_edge(item: &InlineItem, neighbor: &mut Option<bool>, leading: bool) -> bool {
+    let InlineItem::Text(run) = item else {
+      match item {
+        InlineItem::Image(_) | InlineItem::Shape(_) | InlineItem::DrawingGroupStart(_) => {
+          if !item.leaves_host_line_metrics_text_owned() {
+            *neighbor = Some(true);
+          }
+        }
+        InlineItem::DrawingGroupEnd
+        | InlineItem::BookmarkStart(_)
+        | InlineItem::LastRenderedPageBreak => {}
+        _ => *neighbor = Some(false),
+      }
+      return false;
+    };
+    if !eligible(run) {
+      *neighbor = Some(run.style.wordprocessingml_math_run);
+      return false;
+    }
+    let (single_blank, far_character) = if leading {
+      (
+        run.text.starts_with(' ') && !run.text.starts_with("  "),
+        run.text.chars().next_back(),
+      )
+    } else {
+      (
+        run.text.ends_with(' ') && !run.text.ends_with("  "),
+        run.text.chars().next(),
+      )
+    };
+    let qualifies = single_blank && neighbor.unwrap_or(leading);
+    if let Some(ch) = far_character {
+      *neighbor =
+        Some(ch == ' ' || crate::fonts::wordprocessingml_balanced_space_neighbor(ch, &run.style));
+    }
+    qualifies
+  }
+
   let mut edges = vec![(false, false); inlines.len()];
   let mut previous = None;
   for (item, edge) in inlines.iter().zip(&mut edges) {
-    match item {
-      item if is_office_math_boundary(item) => previous = Some(true),
-      InlineItem::BookmarkStart(_) | InlineItem::LastRenderedPageBreak => {}
-      InlineItem::Text(run) if run.text.is_empty() && eligible(run) => {}
-      InlineItem::Text(run) => {
-        edge.0 = eligible(run)
-          && run.text.starts_with(' ')
-          && !run.text.starts_with("  ")
-          && previous.is_none_or(|qualifies| qualifies);
-        previous = if eligible(run) {
-          run.text.chars().next_back().map(|ch| {
-            ch == ' ' || crate::fonts::wordprocessingml_balanced_space_neighbor(ch, &run.style)
-          })
-        } else {
-          Some(false)
-        };
-      }
-      _ => previous = Some(false),
-    }
+    edge.0 = scan_edge(item, &mut previous, true);
   }
   let mut next = None;
   for (item, edge) in inlines.iter().zip(&mut edges).rev() {
-    match item {
-      item if is_office_math_boundary(item) => next = Some(true),
-      InlineItem::BookmarkStart(_) | InlineItem::LastRenderedPageBreak => {}
-      InlineItem::Text(run) if run.text.is_empty() && eligible(run) => {}
-      InlineItem::Text(run) => {
-        edge.1 = eligible(run)
-          && run.text.ends_with(' ')
-          && !run.text.ends_with("  ")
-          && next.is_some_and(|qualifies| qualifies);
-        next = if eligible(run) {
-          run.text.chars().next().map(|ch| {
-            ch == ' ' || crate::fonts::wordprocessingml_balanced_space_neighbor(ch, &run.style)
-          })
-        } else {
-          Some(false)
-        };
-      }
-      _ => next = Some(false),
-    }
+    edge.1 = scan_edge(item, &mut next, false);
   }
   if edges
     .iter()
@@ -898,14 +929,30 @@ fn resolve_balanced_space_portions(
   }
   offsets.push(output.len());
   for event in field_events {
+    event.remap_inline_offsets(|index| offsets[index]);
+  }
+  *inlines = output;
+}
+
+fn paragraph_field_boundaries(len: usize, events: &[super::ParagraphFieldEvent]) -> Vec<bool> {
+  use super::ParagraphFieldEvent;
+  let mut boundaries = vec![false; len + 1];
+  for event in events {
     match event {
       ParagraphFieldEvent::DeferredParagraphBreak { inline_offset }
       | ParagraphFieldEvent::DeferredReferenceParagraphBreak { inline_offset, .. }
       | ParagraphFieldEvent::GeneratedParagraphBreak { inline_offset, .. }
       | ParagraphFieldEvent::PageReferenceResultStyle { inline_offset, .. } => {
-        *inline_offset = offsets[*inline_offset];
+        if let Some(boundary) = boundaries.get_mut(*inline_offset) {
+          *boundary = true;
+        }
       }
       ParagraphFieldEvent::ReferenceResultSpan {
+        inline_start,
+        inline_end,
+        ..
+      }
+      | ParagraphFieldEvent::FormulaResultSpan {
         inline_start,
         inline_end,
         ..
@@ -915,27 +962,114 @@ fn resolve_balanced_space_portions(
         inline_end,
         ..
       } => {
-        *inline_start = offsets[*inline_start];
-        *inline_end = offsets[*inline_end];
+        for offset in [*inline_start, *inline_end] {
+          if let Some(boundary) = boundaries.get_mut(offset) {
+            *boundary = true;
+          }
+        }
       }
       _ => {}
     }
   }
-  *inlines = output;
+  boundaries
 }
 
-fn is_office_math_boundary(item: &super::InlineItem) -> bool {
-  // Under balanceSingleByteDoubleByteWidth, Word qualifies an authored
-  // ordinary blank beside OMML just like a blank beside another blank.
-  // Native controls with no source blank add no surround; turning off the
-  // compatibility flag restores the ordinary advance for the same source.
-  match item {
-    super::InlineItem::Text(run) => run.style.wordprocessingml_math_run,
-    super::InlineItem::Image(image) => {
-      super::math::is_office_math_content_type(image.content_type.as_deref())
+fn resolve_cross_run_punctuation(
+  inlines: &mut Vec<super::InlineItem>,
+  field_events: &mut [super::ParagraphFieldEvent],
+) {
+  use super::InlineItem;
+  let mut reductions = Vec::new();
+  let mut metrics = None;
+  for (index, pair) in inlines.windows(2).enumerate() {
+    let [InlineItem::Text(left), InlineItem::Text(right)] = pair else {
+      continue;
+    };
+    let (Some(last), Some(first)) = (left.text.chars().next_back(), right.text.chars().next())
+    else {
+      continue;
+    };
+    if left.dynamic_field.is_some()
+      || right.dynamic_field.is_some()
+      || left.preserve_text_portion
+      || right.preserve_text_portion
+      || left.style.right_to_left == Some(true)
+      || right.style.right_to_left == Some(true)
+      || left.style.wordprocessingml_math_run
+      || right.style.wordprocessingml_math_run
+    {
+      continue;
     }
-    _ => false,
+    let Some(mut amount) = crate::fonts::wordprocessingml_cross_run_punctuation(
+      last,
+      &left.style,
+      first,
+      &right.style,
+      &mut metrics,
+    ) else {
+      continue;
+    };
+    // Isolate only the trailing cells that own a reduction. If splitting
+    // exposes another natural pair, preserve it before removing that context.
+    let mut end = left.text.len();
+    let begin = reductions.len();
+    for (byte, ch) in left.text.char_indices().rev() {
+      reductions.push((index, byte, end, amount));
+      end = byte;
+      let Some(prev) = left.text[..byte].chars().next_back() else {
+        break;
+      };
+      let Some(previous) = crate::fonts::wordprocessingml_cross_run_punctuation(
+        prev,
+        &left.style,
+        ch,
+        &left.style,
+        &mut metrics,
+      ) else {
+        break;
+      };
+      amount = previous;
+    }
+    reductions[begin..].reverse();
   }
+  if !reductions.is_empty() && !field_events.is_empty() {
+    let boundaries = paragraph_field_boundaries(inlines.len(), field_events);
+    reductions.retain(|&(index, _, _, _)| !boundaries[index + 1]);
+  }
+  if reductions.is_empty() {
+    return;
+  }
+  let mut ranges = reductions.into_iter().peekable();
+  let mut output = Vec::with_capacity(inlines.len() + ranges.len());
+  let mut offsets = Vec::with_capacity(inlines.len() + 1);
+  for (index, item) in inlines.drain(..).enumerate() {
+    offsets.push(output.len());
+    if ranges.peek().is_none_or(|r| r.0 != index) {
+      output.push(item);
+      continue;
+    }
+    let InlineItem::Text(mut run) = item else {
+      unreachable!()
+    };
+    let source = std::mem::take(&mut run.text);
+    let start = ranges.peek().unwrap().1;
+    if start > 0 {
+      let mut prefix = run.clone();
+      prefix.text = source[..start].to_owned();
+      output.push(InlineItem::Text(prefix));
+    }
+    while let Some((_, start, end, amount)) = ranges.next_if(|r| r.0 == index) {
+      let mut cell = run.clone();
+      cell.text = source[start..end].to_owned();
+      cell.style.wordprocessing_paired_punctuation_em = amount;
+      output.push(InlineItem::Text(cell));
+    }
+  }
+  offsets.push(output.len());
+  for event in field_events {
+    event.remap_inline_offsets(|index| offsets[index]);
+  }
+  *inlines = output;
 }
 
 fn attach_arabic_leading_mark_context(inlines: &mut [super::InlineItem]) {
@@ -989,7 +1123,7 @@ fn preserve_interior_direction_control_metrics(
   inlines: &mut Vec<super::InlineItem>,
   field_events: &mut [super::ParagraphFieldEvent],
 ) {
-  use super::{InlineItem, ParagraphFieldEvent};
+  use super::InlineItem;
 
   if !inlines.iter().any(|item| {
     matches!(item, InlineItem::Text(run) if run.text.contains('\u{202c}')
@@ -1094,28 +1228,7 @@ fn preserve_interior_direction_control_metrics(
   }
   offsets.push(output.len());
   for event in field_events {
-    match event {
-      ParagraphFieldEvent::DeferredParagraphBreak { inline_offset }
-      | ParagraphFieldEvent::DeferredReferenceParagraphBreak { inline_offset, .. }
-      | ParagraphFieldEvent::GeneratedParagraphBreak { inline_offset, .. }
-      | ParagraphFieldEvent::PageReferenceResultStyle { inline_offset, .. } => {
-        *inline_offset = offsets[*inline_offset];
-      }
-      ParagraphFieldEvent::ReferenceResultSpan {
-        inline_start,
-        inline_end,
-        ..
-      }
-      | ParagraphFieldEvent::ConditionalResultSpan {
-        inline_start,
-        inline_end,
-        ..
-      } => {
-        *inline_start = offsets[*inline_start];
-        *inline_end = offsets[*inline_end];
-      }
-      _ => {}
-    }
+    event.remap_inline_offsets(|index| offsets[index]);
   }
   let mut region = None;
   let mut prefix = String::new();
@@ -1294,7 +1407,7 @@ fn merge_adjacent_continuous_text_runs(
   inlines: &mut Vec<super::InlineItem>,
   field_events: &mut [super::ParagraphFieldEvent],
 ) {
-  use super::{InlineItem, ParagraphFieldEvent};
+  use super::InlineItem;
 
   // Equivalent w:r boundaries inside a word are not shaping or word-break
   // boundaries. Word keeps a word (including ZWNJ and its suffix) together
@@ -1397,36 +1510,7 @@ fn merge_adjacent_continuous_text_runs(
   }) {
     continue;
   }
-    let mut boundaries = vec![false; inlines.len() + 1];
-    for event in field_events.iter() {
-      match event {
-        ParagraphFieldEvent::DeferredParagraphBreak { inline_offset }
-        | ParagraphFieldEvent::DeferredReferenceParagraphBreak { inline_offset, .. }
-        | ParagraphFieldEvent::GeneratedParagraphBreak { inline_offset, .. }
-        | ParagraphFieldEvent::PageReferenceResultStyle { inline_offset, .. } => {
-          if let Some(boundary) = boundaries.get_mut(*inline_offset) {
-            *boundary = true;
-          }
-        }
-        ParagraphFieldEvent::ReferenceResultSpan {
-          inline_start,
-          inline_end,
-          ..
-        }
-        | ParagraphFieldEvent::ConditionalResultSpan {
-          inline_start,
-          inline_end,
-          ..
-        } => {
-          for offset in [*inline_start, *inline_end] {
-            if let Some(boundary) = boundaries.get_mut(offset) {
-              *boundary = true;
-            }
-          }
-        }
-        _ => {}
-      }
-    }
+    let boundaries = paragraph_field_boundaries(inlines.len(), field_events);
     let mut merged = Vec::with_capacity(inlines.len());
     let mut offsets = Vec::with_capacity(inlines.len() + 1);
     for (index, item) in inlines.drain(..).enumerate() {
@@ -1448,28 +1532,7 @@ fn merge_adjacent_continuous_text_runs(
     }
     offsets.push(merged.len());
     for event in field_events.iter_mut() {
-      match event {
-        ParagraphFieldEvent::DeferredParagraphBreak { inline_offset }
-        | ParagraphFieldEvent::DeferredReferenceParagraphBreak { inline_offset, .. }
-        | ParagraphFieldEvent::GeneratedParagraphBreak { inline_offset, .. }
-        | ParagraphFieldEvent::PageReferenceResultStyle { inline_offset, .. } => {
-          *inline_offset = offsets[*inline_offset];
-        }
-        ParagraphFieldEvent::ReferenceResultSpan {
-          inline_start,
-          inline_end,
-          ..
-        }
-        | ParagraphFieldEvent::ConditionalResultSpan {
-          inline_start,
-          inline_end,
-          ..
-        } => {
-          *inline_start = offsets[*inline_start];
-          *inline_end = offsets[*inline_end];
-        }
-        _ => {}
-      }
+      event.remap_inline_offsets(|index| offsets[index]);
     }
     *inlines = merged;
   }
@@ -1479,7 +1542,7 @@ fn resolve_wordprocessingml_rtl_font_portions(
   inlines: &mut Vec<super::InlineItem>,
   field_events: &mut [super::ParagraphFieldEvent],
 ) {
-  use super::{InlineItem, ParagraphFieldEvent};
+  use super::InlineItem;
   use ooxmlsdk_fonts::{FontSize, script_direction_runs_with_options};
 
   // Native Word selects the font from the complete RTL source portion. A
@@ -1539,28 +1602,7 @@ fn resolve_wordprocessingml_rtl_font_portions(
   }
   offsets.push(output.len());
   for event in field_events {
-    match event {
-      ParagraphFieldEvent::DeferredParagraphBreak { inline_offset }
-      | ParagraphFieldEvent::DeferredReferenceParagraphBreak { inline_offset, .. }
-      | ParagraphFieldEvent::GeneratedParagraphBreak { inline_offset, .. }
-      | ParagraphFieldEvent::PageReferenceResultStyle { inline_offset, .. } => {
-        *inline_offset = offsets[*inline_offset];
-      }
-      ParagraphFieldEvent::ReferenceResultSpan {
-        inline_start,
-        inline_end,
-        ..
-      }
-      | ParagraphFieldEvent::ConditionalResultSpan {
-        inline_start,
-        inline_end,
-        ..
-      } => {
-        *inline_start = offsets[*inline_start];
-        *inline_end = offsets[*inline_end];
-      }
-      _ => {}
-    }
+    event.remap_inline_offsets(|index| offsets[index]);
   }
   *inlines = output;
 }
@@ -1947,19 +1989,39 @@ mod tests {
   }
 
   #[test]
-  fn balanced_spaces_beside_inline_math_keep_source_and_compatibility_owners() {
+  fn balanced_spaces_follow_authored_inline_objects_and_transparent_anchors() {
     use crate::docx::InlineItem;
     use ooxmlsdk::sdk::SdkType;
-    let formulas = [
-      r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
-      r#"<m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
-      r#"<w:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><w:t>x</w:t></w:r>"#,
+    let objects = [
+      (
+        r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+        [0, 1, 1, 2],
+      ),
+      (
+        r#"<m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+        [0, 1, 1, 2],
+      ),
+      (
+        r#"<w:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><w:t>x</w:t></w:r>"#,
+        [0, 0, 0, 0],
+      ),
+      (
+        r#"<w:r><w:pict><v:rect style="width:24pt;height:24pt"/></w:pict></w:r>"#,
+        [0, 1, 1, 2],
+      ),
+      (
+        r#"<w:r><w:pict><v:rect style="position:absolute;width:24pt;height:24pt"/></w:pict></w:r>"#,
+        [0, 0, 0, 2],
+      ),
     ];
-    for (index, formula) in formulas.into_iter().enumerate() {
+    for (object, expected) in objects {
       for balance in [false, true] {
-        for space in ["", " "] {
+        for ((before, after), count) in [("", ""), (" ", ""), ("", " "), (" ", " ")]
+          .into_iter()
+          .zip(expected)
+        {
           let xml = format!(
-            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t xml:space="preserve">Prefix{space}</w:t></w:r><w:bookmarkStart w:id="0" w:name="before"/>{formula}<w:bookmarkStart w:id="1" w:name="after"/><w:r><w:t xml:space="preserve">{space}suffix</w:t></w:r></w:p>"#
+            r#"<w:p xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t xml:space="preserve">Prefix{before}</w:t></w:r><w:bookmarkStart w:id="0" w:name="before"/>{object}<w:bookmarkStart w:id="1" w:name="after"/><w:r><w:t xml:space="preserve">{after}suffix</w:t></w:r></w:p>"#
           );
           let source = w::Paragraph::from_bytes(xml.as_bytes()).unwrap();
           let style = TextStyle {
@@ -1994,14 +2056,7 @@ mod tests {
               matches!(item, InlineItem::Text(run) if run.style.wordprocessingml_balanced_space_portion)
             })
             .count();
-          assert_eq!(
-            balanced,
-            if index < 2 && balance && !space.is_empty() {
-              2
-            } else {
-              0
-            }
-          );
+          assert_eq!(balanced, if balance { count } else { 0 }, "{object}");
         }
       }
     }
@@ -3035,9 +3090,25 @@ mod tests {
     second.style.bold = true;
     merge_adjacent_continuous_text_runs(&mut styled, &mut []);
     assert_eq!(styled.len(), 2);
+    resolve_cross_run_punctuation(&mut styled, &mut []);
+    let [
+      InlineItem::Text(prefix),
+      InlineItem::Text(stop),
+      InlineItem::Text(following),
+    ] = styled.as_slice()
+    else {
+      panic!("expected a separately formatted punctuation pair")
+    };
+    assert_eq!(
+      (&*prefix.text, &*stop.text, &*following.text),
+      ("漢", "。", "（漢")
+    );
+    assert_eq!(stop.style.wordprocessing_paired_punctuation_em, 0.5);
+    assert!(!stop.style.bold && following.style.bold);
     let mut fields = vec![run("漢。"), run("（漢")];
     let mut events = [ParagraphFieldEvent::DeferredParagraphBreak { inline_offset: 1 }];
     merge_adjacent_continuous_text_runs(&mut fields, &mut events);
+    resolve_cross_run_punctuation(&mut fields, &mut events);
     assert_eq!(fields.len(), 2);
     assert!(matches!(
       events[0],

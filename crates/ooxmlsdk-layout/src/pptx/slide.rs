@@ -8,7 +8,7 @@ use ooxmlsdk::parts::{
   diagram_data_part::DiagramDataPart, diagram_layout_definition_part::DiagramLayoutDefinitionPart,
   diagram_persist_layout_part::DiagramPersistLayoutPart, diagram_style_part::DiagramStylePart,
   embedded_object_part::EmbeddedObjectPart, embedded_package_part::EmbeddedPackagePart,
-  extended_chart_part::ExtendedChartPart, image_part::ImagePart,
+  extended_chart_part::ExtendedChartPart, extended_part::ExtendedPart, image_part::ImagePart,
   presentation_document::PresentationDocument, slide_part::SlidePart,
   theme_override_part::ThemeOverridePart, vml_drawing_part::VmlDrawingPart,
 };
@@ -34,7 +34,7 @@ use super::activex::ActiveXControlState;
 use super::drawingml::color::{Color, RgbHexColor};
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::line::{LineFill, LineProperties};
-use super::drawingml::shape::{LegacyVmlFillImage, Shape, ShapeMapEntry};
+use super::drawingml::shape::{LegacyVmlFillImage, LegacyVmlGeometry, Shape, ShapeMapEntry};
 use super::drawingml::text_body::{TextBody, TextParagraph, TextRun, TextRunKind};
 use super::drawingml::text_list_style::TextListStyle;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
@@ -454,7 +454,7 @@ fn media_resource_from_relationship(
   }
 }
 
-fn related_images<'a>(
+pub(super) fn related_images<'a>(
   package: &'a PresentationDocument,
   part: &'a impl SdkPart,
 ) -> impl Iterator<Item = (String, ImageResource)> + 'a {
@@ -980,23 +980,16 @@ impl SlidePersist {
     self.color_map = Some(color_map);
   }
 
-  pub(crate) fn set_default_text_style(&mut self, style: Option<TextListStyle>) {
-    self.default_text_style = style;
-  }
-
-  pub(crate) fn set_text_styles(&mut self, styles: &p::TextStyles) {
-    self.title_text_style = styles
-      .title_style
-      .as_ref()
-      .map(|style| TextListStyle::from_pml_title_style(style));
+  pub(crate) fn set_text_styles(&mut self, styles: Option<&p::TextStyles>) {
+    self.title_text_style = Some(TextListStyle::from_pml_title_style(
+      styles.and_then(|styles| styles.title_style.as_deref()),
+    ));
     self.body_text_style = styles
-      .body_style
-      .as_ref()
-      .map(|style| TextListStyle::from_pml_body_style(style));
+      .and_then(|styles| styles.body_style.as_deref())
+      .map(TextListStyle::from_pml_body_style);
     self.other_text_style = styles
-      .other_style
-      .as_ref()
-      .map(|style| TextListStyle::from_pml_other_style(style));
+      .and_then(|styles| styles.other_style.as_deref())
+      .map(TextListStyle::from_pml_other_style);
   }
 
   pub(crate) fn set_comment_authors(&mut self, authors: Vec<SlideCommentAuthor>) {
@@ -1179,26 +1172,62 @@ impl SlidePersist {
   pub(crate) fn import_vml_preview_drawings(
     &mut self,
     package: &PresentationDocument,
-    drawing_parts: &[VmlDrawingPart],
+    owner: &impl SdkPart,
   ) {
-    for drawing_part in drawing_parts {
-      let image_resources: HashMap<_, _> = related_images(package, drawing_part).collect();
-      let models = drawing_part
-        .try_data_bytes(package)
-        .ok()
-        .map(|data| crate::xlsx::object_resources::vml_shapes(&data))
-        .unwrap_or_default();
-      for model in models {
+    // Older PowerPoint files use the Microsoft legacyDrawing relationship
+    // and content type. The SDK preserves these parts as ExtendedPart.
+    const LEGACY: &str = "http://schemas.microsoft.com/office/2006/relationships/legacyDrawing";
+    let standard = owner
+      .related_parts_of_type::<_, VmlDrawingPart>(package)
+      .map(|part| vml_preview_data(package, part.part()));
+    let legacy = owner
+      .child_parts_by_relationship_type::<_, ExtendedPart>(package, LEGACY)
+      .map(|part| vml_preview_data(package, &part));
+    self.drawing.imported = false;
+    for drawing in standard.chain(legacy) {
+      let image_resources = drawing.images;
+      self.drawing.imported = true;
+      for mut model in drawing.models {
         if model.hidden || !model.print_object {
           continue;
         }
+        // PowerPoint honors v:path fillok/strokeok on msosptHostControl previews.
+        // Other preset pictures retain their ordinary VML fill and stroke.
+        const MSOSPT_HOST_CONTROL: i32 = 201;
+        if model.preset_shape_type == Some(MSOSPT_HOST_CONTROL) {
+          model.filled &= model.path_allows_fill.unwrap_or(true);
+          model.stroked &= model.path_allows_stroke.unwrap_or(true);
+        }
         if model.image_relationship_id.is_none() {
+          // The related VML part also stores unhosted paths and native ink
+          // comments. Only a diagram or a control/object preview supplies
+          // slide paint for a vector. The annotation flags alone do not.
+          if model.diagram_group.is_none()
+            && active_x_control_for_vml_model(&self.active_x_controls_by_shape, &model).is_none()
+            && !model
+              .shape_id
+              .as_deref()
+              .or(model.id.as_deref())
+              .is_some_and(|id| {
+                find_vml_frame(&mut self.shapes, self.shape_location, id, ole_vml_shape_id)
+                  .is_some()
+              })
+          {
+            continue;
+          }
+          let diagram_ink = model.diagram_group.is_some() && model.has_ink_data;
+          if diagram_ink {
+            if !model.stroked || model.path.is_none() {
+              continue;
+            }
+            model.filled = false;
+          }
           let Some((left_pt, top_pt, width_pt, height_pt)) =
             vml_absolute_rectangle(model.style.as_deref())
           else {
             continue;
           };
-          let Some(paths) = crate::xlsx::vml_shape_drawing_paths(&model, width_pt, height_pt)
+          let Some(geometry) = vml_preview_geometry(&model, (left_pt, top_pt, width_pt, height_pt))
           else {
             continue;
           };
@@ -1217,6 +1246,7 @@ impl SlidePersist {
             .as_deref()
             .and_then(|style| vml_style_value(style, "rotation"))
             .map(vml_rotation_degrees)
+            .map(f64::from)
             .unwrap_or(0.0);
           let flip = model
             .style
@@ -1229,15 +1259,30 @@ impl SlidePersist {
           shape.flip_v = flip
             .split_whitespace()
             .any(|value| value.eq_ignore_ascii_case("y"));
-          shape.legacy_vml_paths = Some(paths);
-          shape.legacy_vml_fill = Some(crate::xlsx::vml_shape_common_fill(
-            &model,
-            kurbo::Affine::IDENTITY,
-          ));
-          shape.legacy_vml_stroke = crate::xlsx::vml_shape_common_stroke(&model);
+          shape.legacy_vml_geometry = Some(geometry);
+          if diagram_ink {
+            // PowerPoint prints an ink-bearing diagram member's VML centerline
+            // with a black device hairline, independent of the pen or frame size.
+            use crate::common::{Color, Fill, Pt, Stroke, StrokeCap, StrokeJoin};
+            shape.legacy_vml_fill = Some(Fill::None);
+            shape.legacy_vml_stroke = Some(Stroke {
+              width: Pt(units::OFFICE_VML_HAIRLINE_WIDTH_PT),
+              color: Color {
+                a: 255,
+                ..Color::default()
+              },
+              cap: Some(StrokeCap::Round),
+              join: Some(StrokeJoin::Round),
+              ..Stroke::default()
+            });
+            self.push_vml_preview_shape(shape, model.diagram_group.as_deref());
+            continue;
+          }
+          apply_vml_paint(&mut shape, &model);
           shape.legacy_vml_fill_image = model
             .fill_image_relationship_id
             .as_deref()
+            .filter(|_| model.filled)
             .and_then(|relationship_id| image_resources.get(relationship_id))
             .cloned()
             .map(|mut resource| {
@@ -1289,7 +1334,9 @@ impl SlidePersist {
             placeholder_color: None,
             source_outline: None,
           });
-          if !model.text.is_empty() {
+          if let Some(body) = drawing.diagram_text.body(&model) {
+            shape.text_body = Some(body);
+          } else if !model.text.is_empty() {
             shape.text_body = Some(TextBody {
               paragraphs: vec![TextParagraph {
                 runs: vec![TextRun {
@@ -1306,7 +1353,7 @@ impl SlidePersist {
               ..TextBody::default()
             });
           }
-          self.shapes.push(shape);
+          self.push_vml_preview_shape(shape, model.diagram_group.as_deref());
           continue;
         }
         let Some(relationship_id) = model.image_relationship_id.as_deref() else {
@@ -1336,7 +1383,13 @@ impl SlidePersist {
         // even when an earlier icon bitmap uses a destination-reading ROP.
         // Ordinary OLE previews retain the raster-backdrop filter.
         resource.metafile_semantic_text_includes_raster_backdrop = active_x_control.is_some();
-        if attach_vml_ole_preview(&mut self.shapes, &model, relationship_id, resource.clone()) {
+        if attach_vml_ole_preview(
+          &mut self.shapes,
+          self.shape_location,
+          &model,
+          relationship_id,
+          resource.clone(),
+        ) {
           // ECMA-376 p:oleObj@spid associates this VML replacement graphic
           // with the already ordered DrawingML graphicFrame. It is not a
           // second shape at the end of the slide's z-order.
@@ -1363,14 +1416,21 @@ impl SlidePersist {
           continue;
         }
         if self.shapes.iter().any(|shape| {
-          shape
-            .picture
-            .as_ref()
-            .and_then(|picture| picture.image_resource.as_ref())
-            .is_some_and(|existing| {
-              existing == &resource
-                && vml_preview_rectangle_matches_shape(shape, left_pt, top_pt, width_pt, height_pt)
-            })
+          shape.shape_location == Some(self.shape_location)
+            && shape
+              .picture
+              .as_ref()
+              .and_then(|pic| pic.image_resource.as_ref())
+              .is_some_and(|existing| {
+                ((active_x_control.is_some() && existing == &resource)
+                  || shape
+                    .graphic_data
+                    .as_ref()
+                    .is_some_and(|g| g.ole_object.is_some()))
+                  && vml_preview_rectangle_matches_shape(
+                    shape, left_pt, top_pt, width_pt, height_pt,
+                  )
+              })
         }) {
           // PowerPoint commonly retains the rounded VML compatibility
           // preview beside a more precise DrawingML p:pic fallback. They are
@@ -1398,8 +1458,38 @@ impl SlidePersist {
           Vec::new(),
           Some(resource),
         );
-        self.shapes.push(shape);
+        apply_vml_paint(&mut shape, &model);
+        self.push_vml_preview_shape(shape, model.diagram_group.as_deref());
       }
+    }
+  }
+
+  fn push_vml_preview_shape(
+    &mut self,
+    shape: Shape,
+    group: Option<&crate::xlsx::object_resources::VmlDiagramGroup>,
+  ) {
+    if let Some(group) = group
+      && let Some(id) = group.shape_id.as_deref()
+      && let Some((x, y, w, h)) = vml_absolute_rectangle(group.style.as_deref())
+      && let Some(frame) = find_vml_frame(&mut self.shapes, self.shape_location, id, |data| {
+        data.legacy_drawing_shape_id.as_deref()
+      })
+    {
+      // VML children are already in the group's page coordinates. Map that
+      // window to the graphicFrame and retain its place in the shape tree.
+      frame.service_name = super::drawingml::shape::ShapeService::Group;
+      frame.child_position = super::drawingml::shape::Point {
+        x: points_to_emu(x),
+        y: points_to_emu(y),
+      };
+      frame.child_size = super::drawingml::shape::Size {
+        cx: points_to_emu(w),
+        cy: points_to_emu(h),
+      };
+      frame.children.push(shape);
+    } else {
+      self.shapes.push(shape);
     }
   }
 
@@ -1544,12 +1634,6 @@ impl SlidePersist {
     }
   }
 
-  pub(crate) fn hide_master_location_shapes(&mut self) {
-    for shape in &mut self.shapes {
-      shape.hide_if_master_location();
-    }
-  }
-
   pub(crate) fn create_background(&mut self, _import: &PowerPointImport) {
     // createBackground pushes resolved bg/bgPr/bgRef state to the page.
   }
@@ -1664,25 +1748,45 @@ fn attach_vml_active_x_preview(
   true
 }
 
+struct VmlPreviewDrawing {
+  models: Vec<crate::xlsx::object_resources::VmlShapeModel>,
+  images: HashMap<String, ImageResource>,
+  diagram_text: super::legacy_diagram_text::DiagramTextParts,
+}
+
+fn vml_preview_data(package: &PresentationDocument, part: &impl SdkPart) -> VmlPreviewDrawing {
+  let models = part
+    .try_data_bytes(package)
+    .ok()
+    .map(|data| crate::xlsx::object_resources::vml_shapes(&data))
+    .unwrap_or_default();
+  VmlPreviewDrawing {
+    diagram_text: super::legacy_diagram_text::DiagramTextParts::load(package, part, &models),
+    images: related_images(package, part).collect(),
+    models,
+  }
+}
+
 fn attach_vml_ole_preview(
   shapes: &mut [Shape],
+  location: ShapeLocation,
   model: &crate::xlsx::object_resources::VmlShapeModel,
   relationship_id: &str,
   resource: ImageResource,
 ) -> bool {
-  let Some(shape_id) = model.id.as_deref() else {
+  // With o:spid present the unqualified id is the user-visible name.
+  let Some(shape_id) = model.shape_id.as_deref().or(model.id.as_deref()) else {
     return false;
   };
-  let Some(shape) = find_vml_ole_shape(shapes, shape_id) else {
+  let Some(shape) = find_vml_frame(shapes, location, shape_id, ole_vml_shape_id) else {
     return false;
   };
 
-  // LibreOffice's DrawingML OLE importer resolves the VML shape through
-  // p:oleObj@spid, uses its imagedata as the replacement graphic, and also
-  // transfers the VML fill/stroke. Keep an inline p:pic when one was selected;
-  // the matched VML node still belongs to this OLE shape and must not be
-  // emitted independently.
-  if shape.picture.is_none() {
+  let uses_vml = shape
+    .picture
+    .as_ref()
+    .is_none_or(|pic| pic.image_resource.is_none());
+  if uses_vml {
     shape.set_picture(
       Some(relationship_id.to_string()),
       None,
@@ -1692,26 +1796,75 @@ fn attach_vml_ole_preview(
       Some(resource),
     );
   }
+  if uses_vml || model.shape_id.is_none() {
+    apply_vml_paint(shape, model);
+  }
+  // PowerPoint also imports the VML picture at its own location if moved.
+  vml_absolute_rectangle(model.style.as_deref())
+    .is_none_or(|(x, y, w, h)| vml_preview_rectangle_matches_shape(shape, x, y, w, h))
+}
+
+fn vml_preview_geometry(
+  model: &crate::xlsx::object_resources::VmlShapeModel,
+  (left, top, width, height): (f32, f32, f32, f32),
+) -> Option<LegacyVmlGeometry> {
+  use crate::xlsx::object_resources::VmlShapeKind;
+  let preset = match model.kind {
+    VmlShapeKind::Rectangle => Some(a::ShapeTypeValues::Rectangle),
+    VmlShapeKind::Oval => Some(a::ShapeTypeValues::Ellipse),
+    VmlShapeKind::RoundRectangle => Some(a::ShapeTypeValues::RoundRectangle),
+    _ => None,
+  };
+  if let Some(preset) = preset
+    && model.path.is_none()
+    && let Some(group) = &model.diagram_group
+    && let Some((x, y, _, _)) = vml_absolute_rectangle(group.style.as_deref())
+  {
+    return Some(LegacyVmlGeometry::DiagramPrimitive {
+      preset: Box::new(if preset == a::ShapeTypeValues::RoundRectangle {
+        crate::docx::vml_round_rectangle_preset(model.arc_size.as_deref())
+      } else {
+        a::PresetGeometry {
+          preset,
+          ..Default::default()
+        }
+      }),
+      offset_from_group: (left - x, top - y),
+    });
+  }
+  use ooxmlsdk::schemas::schemas_microsoft_com_office_office::ConnectorValues;
+  Some(LegacyVmlGeometry::Paths {
+    paths: crate::xlsx::vml_shape_drawing_paths(model, width, height)?,
+    diagram_connector: model.diagram_group.is_some()
+      && model.connector_type.unwrap_or_default() != ConnectorValues::None,
+  })
+}
+
+fn apply_vml_paint(shape: &mut Shape, model: &crate::xlsx::object_resources::VmlShapeModel) {
   shape.legacy_vml_fill = Some(crate::xlsx::vml_shape_common_fill(
     model,
     kurbo::Affine::IDENTITY,
   ));
   shape.legacy_vml_stroke = crate::xlsx::vml_shape_common_stroke(model);
-  true
 }
 
-fn find_vml_ole_shape<'a>(shapes: &'a mut [Shape], shape_id: &str) -> Option<&'a mut Shape> {
+fn ole_vml_shape_id(record: &super::drawingml::shape::GraphicDataRecord) -> Option<&str> {
+  record.ole_object.as_ref()?.shape_id.as_deref()
+}
+
+fn find_vml_frame<'a>(
+  shapes: &'a mut [Shape],
+  location: ShapeLocation,
+  shape_id: &str,
+  frame_id: fn(&super::drawingml::shape::GraphicDataRecord) -> Option<&str>,
+) -> Option<&'a mut Shape> {
   for shape in shapes {
-    let matches = shape
-      .graphic_data
-      .as_ref()
-      .and_then(|record| record.ole_object.as_ref())
-      .and_then(|ole| ole.shape_id.as_deref())
-      == Some(shape_id);
-    if matches {
+    if shape.shape_location == Some(location)
+      && shape.graphic_data.as_ref().and_then(frame_id) == Some(shape_id)
+    {
       return Some(shape);
     }
-    if let Some(found) = find_vml_ole_shape(&mut shape.children, shape_id) {
+    if let Some(found) = find_vml_frame(&mut shape.children, location, shape_id, frame_id) {
       return Some(found);
     }
   }
@@ -1881,7 +2034,7 @@ fn parse_xml_bool(value: &str) -> Option<bool> {
   }
 }
 
-fn vml_style_value<'a>(style: &'a str, key: &str) -> Option<&'a str> {
+pub(super) fn vml_style_value<'a>(style: &'a str, key: &str) -> Option<&'a str> {
   style.split(';').find_map(|declaration| {
     let (name, value) = declaration.split_once(':')?;
     name
@@ -2282,8 +2435,9 @@ mod tests {
     );
     let mut ole_shape = Shape::new(super::super::drawingml::shape::ShapeService::GraphicObject);
     super::super::drawingml::graphical_object_frame_context::GraphicalObjectFrameContext
-      .dispatch_graphic_data(&graphic_data, &slide, &mut ole_shape);
+      .dispatch_graphic_data(&graphic_data, &slide, &mut ole_shape, None);
     ole_shape.name = Some("ole".to_string());
+    ole_shape.shape_location = Some(ShapeLocation::Slide);
     ole_shape.position = super::super::drawingml::shape::Point { x: 10, y: 20 };
     ole_shape.size = super::super::drawingml::shape::Size { cx: 30, cy: 40 };
 
@@ -2323,6 +2477,7 @@ mod tests {
 
     assert!(attach_vml_ole_preview(
       &mut shapes,
+      ShapeLocation::Slide,
       &model,
       "rId1",
       resource.clone(),

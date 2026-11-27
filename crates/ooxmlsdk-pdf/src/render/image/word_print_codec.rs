@@ -1,4 +1,4 @@
-//! Word Print's opaque RGB bitmap representation decision.
+//! Office Print's RGB bitmap representation decision and Word source metadata.
 //!
 //! Native Print observations separate the photographic histogram score, the
 //! bounded BGR compression estimate, and the JPEG counting stream. Screen's

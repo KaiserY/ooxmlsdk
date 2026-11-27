@@ -20,7 +20,7 @@ fn column_metrics(ruby: &RubyInline, text_metrics: &mut TextMetrics) -> ColumnMe
   let mut ascent = 0.0_f32;
   let mut below = 0.0_f32;
   for run in &ruby.guide {
-    let metrics = text_metrics.rotated_cell_line_vertical_metrics(Some(&run.text), &run.style);
+    let metrics = text_metrics.rotated_line_vertical_metrics(Some(&run.text), &run.style);
     ascent = ascent.max(metrics.directwrite_baseline_offset_pt);
     below = below.max(metrics.line_height_pt() - metrics.directwrite_baseline_offset_pt);
   }

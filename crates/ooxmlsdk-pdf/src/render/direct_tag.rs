@@ -145,15 +145,7 @@ fn prepared_content_class(item: &PaintItem<'_>) -> ContentClass {
     PaintItem::Text(text) if !text.item.text.is_empty() && text.emits_page_content() => {
       ContentClass::Text
     }
-    PaintItem::Image(image)
-      if image
-        .alt_text
-        .as_deref()
-        .is_some_and(|alt| !alt.trim().is_empty()) =>
-    {
-      ContentClass::Other
-    }
-    PaintItem::Group { .. } if paint_item_alt_text(item).is_some() => ContentClass::Other,
+    _ if paint_item_alt_text(item).is_some() => ContentClass::Other,
     PaintItem::Image(_)
     | PaintItem::Group { .. }
     | PaintItem::Rect(_)
@@ -195,12 +187,15 @@ fn paint_item_alt_text<'a>(item: &'a PaintItem<'_>) -> Option<&'a str> {
       .alt_text
       .as_deref()
       .filter(|alt| !alt.trim().is_empty()),
+    PaintItem::Polyline(path) => match path.fill {
+      common::Fill::Texture(texture) => texture
+        .alt_text
+        .as_deref()
+        .filter(|alt| !alt.trim().is_empty()),
+      _ => None,
+    },
     PaintItem::Group { items, .. } => items.iter().find_map(paint_item_alt_text),
-    PaintItem::Text(_)
-    | PaintItem::LinkArea(_)
-    | PaintItem::Rect(_)
-    | PaintItem::Line(_)
-    | PaintItem::Polyline(_) => None,
+    PaintItem::Text(_) | PaintItem::LinkArea(_) | PaintItem::Rect(_) | PaintItem::Line(_) => None,
   }
 }
 
@@ -677,35 +672,11 @@ fn build_page_part(
           .is_some_and(|frame| frame.kind == "notes");
         push_paragraph_text_child(&mut blocks, key, is_note, text.item.text.as_ref(), child);
       }
-      PaintItem::Image(image)
-        if image
-          .alt_text
-          .as_deref()
-          .is_some_and(|alt| !alt.trim().is_empty()) =>
-      {
-        let mcid = record.mcid.ok_or_else(|| {
-          PdfError::Writer(format!(
-            "tagged image paint item {} has no marked-content identifier",
-            record.item_index
-          ))
-        })?;
-        let figure = LogicalNode::figure(
-          image.alt_text.as_deref().unwrap_or_default().to_string(),
-          mcid,
-        );
-        let node = if annotations.is_empty() {
-          figure
-        } else {
-          annotations.push(LogicalChild::Node(figure));
-          LogicalNode::link(annotations)
-        };
-        blocks.push(PageTagBlock::Node(node));
-      }
-      PaintItem::Group { .. } => {
+      _ => {
         if let Some(alt_text) = paint_item_alt_text(item) {
           let mcid = record.mcid.ok_or_else(|| {
             PdfError::Writer(format!(
-              "tagged group paint item {} has no marked-content identifier",
+              "tagged figure paint item {} has no marked-content identifier",
               record.item_index
             ))
           })?;
@@ -721,15 +692,6 @@ fn build_page_part(
           blocks.push(PageTagBlock::Node(LogicalNode::link(annotations)));
         }
       }
-      _ if !annotations.is_empty() => {
-        blocks.push(PageTagBlock::Node(LogicalNode::link(annotations)));
-      }
-      PaintItem::Text(_)
-      | PaintItem::Image(_)
-      | PaintItem::LinkArea(_)
-      | PaintItem::Rect(_)
-      | PaintItem::Line(_)
-      | PaintItem::Polyline(_) => {}
     }
   }
 

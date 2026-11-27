@@ -250,7 +250,8 @@ impl FontBitmaps {
         .portions
         .first()
         .and_then(|portion| portion.clip)
-        .or(text.item.paint_clip),
+        .or(text.item.paint_clip)
+        .map(Into::into),
       transform: None,
       blend_mode: common::BlendMode::Normal,
       opacity: 1.0,
@@ -451,14 +452,19 @@ impl FontBitmaps {
           [style.color.r, style.color.g, style.color.b],
           alpha,
         );
+        let [x_pt, y_pt, width_pt, height_pt] = ooxmlsdk_layout::units::office_image_matrix_bounds(
+          page_height_pt,
+          device.map_point(origin_x, 0.0).0,
+          page_height_pt - baseline_pt + ascent_pt - height_pt,
+          width_pt,
+          height_pt,
+        );
         images.push(ImageItem {
           font_bitmap: Some(raster),
-          x_pt: image_number(device.map_point(origin_x, 0.0).0),
-          y_pt: page_height_pt
-            - image_number(page_height_pt - baseline_pt + ascent_pt - height_pt)
-            - image_number(height_pt),
-          width_pt: image_number(width_pt),
-          height_pt: image_number(height_pt),
+          x_pt,
+          y_pt,
+          width_pt,
+          height_pt,
           crop: ImageCrop::default(),
           clip_path: &[],
           rotation_deg: 0.0,
@@ -477,6 +483,7 @@ impl FontBitmaps {
           metafile_semantic_text_includes_raster_backdrop: false,
           signature_line: None,
           metafile_native_size: false,
+          metafile_drawing: None,
         });
       }
     }
@@ -572,17 +579,6 @@ fn supported_style(text: &PaintText<'_>) -> bool {
     || text.item.word_spacing_pt != 0.0
     || text.item.paragraph_bidi
     || text.item.hyperlink_url.is_some())
-}
-
-// Word serializes image matrices with five significant digits. Quantize the
-// bottom coordinate independently from height before returning to page-top
-// coordinates; adding independently rounded top and height changes its phase.
-fn image_number(value: f32) -> f32 {
-  if value == 0.0 {
-    return value;
-  }
-  let scale = 10.0_f64.powi(4 - f64::from(value).abs().log10().floor() as i32);
-  ((f64::from(value) * scale).round() / scale) as f32
 }
 
 struct BitmapPen(PathBuilder);

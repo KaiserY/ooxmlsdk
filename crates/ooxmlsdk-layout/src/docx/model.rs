@@ -583,12 +583,14 @@ pub(crate) struct TableCell {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CellBorderSuppressions {
-  pub top: bool,
-  pub right: bool,
-  pub bottom: bool,
-  pub left: bool,
+pub(crate) struct CellEdges<T> {
+  pub top: T,
+  pub right: T,
+  pub bottom: T,
+  pub left: T,
 }
+
+pub(crate) type CellBorderSuppressions = CellEdges<bool>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CellMargins {
@@ -805,6 +807,8 @@ pub(crate) struct ParagraphFormat {
   /// A SmartArt paragraph retains DrawingML's text-cell baseline protocol;
   /// reusing the Word block formatter does not turn it into a WPS story.
   pub drawingml_diagram_story: bool,
+  /// Body paragraphs in a vertical section measure their columns with rotated font metrics.
+  pub vertical_section_body: bool,
   /// A standalone WPS story uses `bodyPr@vert=vert/vert270`. Its automatic
   /// line spacing advances columns with Word's vertical font-height basis;
   /// rotating a horizontal shape, grouped drawings, and nested table cells
@@ -853,7 +857,6 @@ pub(crate) struct ParagraphFormat {
   /// A TOC's opening code paragraph supplies the print-time default leader.
   /// This is independent of the generated entry style's own tab stops.
   pub toc_default_tab_leader: Option<TabLeader>,
-  pub list_label_width_aware_tab: bool,
   /// DrawingML bullets reserve the hanging margin without a Word list suffix.
   pub drawingml_character_bullet: bool,
   pub list_label_uses_explicit_tab_stop: bool,
@@ -862,6 +865,7 @@ pub(crate) struct ParagraphFormat {
   /// w:doNotUseIndentAsNumberingTabStop disables the hanging indent's
   /// virtual stop when the numbering suffix advances to an authored tab.
   pub list_label_ignores_indent_tab_stop: bool,
+  pub suppress_trailing_space_underlines: bool,
   /// Intrinsic cell sizing has no flow frame; retain the same document tab
   /// grid used to place an overflowing numbering suffix in actual layout.
   pub list_label_default_tab_stop_pt: Option<f32>,
@@ -910,6 +914,9 @@ pub(crate) struct ParagraphFormat {
   /// or the implicit default mark at row end. Preserve this logical boundary
   /// when physical page fragments clone its blocks.
   pub cell_end_style_matches: bool,
+  /// Compatibility modes before Word 2013 include both signed paragraph
+  /// indents in a table cell's minimum content width.
+  pub legacy_cell_autofit_indents: bool,
   pub suppress_auto_hyphens: Option<bool>,
   pub suppress_line_numbers: Option<bool>,
   pub suppress_overlap: Option<bool>,
@@ -941,6 +948,16 @@ pub(crate) struct ParagraphFormat {
   pub outline_level_set: bool,
   pub vertical_text_flow: Option<VerticalTextFlow>,
   pub frame: Option<ParagraphFrameProperties>,
+  /// A cell keeps this paragraph in its text flow but resolves spacing
+  /// above and below it independently of the surrounding paragraphs.
+  pub cell_frame_spacing: bool,
+}
+
+impl ParagraphFormat {
+  pub(super) fn clear_frame(&mut self) {
+    self.frame = None;
+    self.cell_frame_spacing = false;
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1520,9 +1537,6 @@ pub(crate) struct OfficeMathLineFragment {
   /// Alternate previous-fragment paint used only when a repeated subtraction
   /// changes the sign at the physical end of the line.
   pub line_end_variant: Option<InlineImage>,
-  /// Offset of the first binary/relation operator from this fragment's frame
-  /// origin, used by m:brk/@alnAt continuation alignment.
-  pub first_operator_offset_pt: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1531,7 +1545,7 @@ pub(crate) struct OfficeMathLineLayout {
   pub has_manual_break: bool,
   pub display_wrap_indent_pt: Option<f32>,
   pub display_wrap_right: bool,
-  /// Operator offsets in the unwrapped zone, counted from its frame origin.
+  /// Operator advances from the unwrapped math origin when an alnAt uses them.
   pub operator_offsets_pt: Vec<f32>,
 }
 
@@ -1678,6 +1692,8 @@ pub(crate) struct InlineShape {
   /// contracts separate so table-cell clipping cannot mistake a short,
   /// offset child for the complete inline object.
   pub inline_frame_size_pt: Option<(f32, f32)>,
+  /// Measure regenerated inline SmartArt after fitting its DrawingML text.
+  pub measure_diagram_text_extent: bool,
   pub effect_left_pt: f32,
   pub effect_top_pt: f32,
   pub effect_right_pt: f32,
@@ -1739,7 +1755,7 @@ pub(crate) struct InlineShape {
   pub diagram_text_frame: Option<Box<DiagramTextFrame>>,
   /// The unpainted root box of an inline VML group still supplies the
   /// character baseline shared with text following that group.
-  pub vml_group_flow_frame: bool,
+  pub vml_group_flow_frame: Option<RelativeGroupSize>,
   pub vml_text_fit_shape: bool,
   pub vml_text_fit_path: bool,
   /// Integer textpath controls, independent of the approximate preset used
@@ -1765,6 +1781,8 @@ pub(crate) struct InlineShape {
   /// SmartArt uses Word's effect sampling bounds without the WPS canvas's
   /// far-edge transport extension. Preserve this independently of text layout.
   pub wordprocessing_diagram_host: bool,
+  /// Projection of this member about the enclosing SmartArt scene's origin.
+  pub diagram_projection: Option<Box<DiagramProjection>>,
   /// Exact authored pen width and physical basis for a standalone WPS effect.
   /// The foreground and each effect surface realize their own device widths.
   pub wordprocessing_shape_effect_pen: Option<Box<common::DrawingMlDeviceStroke>>,
@@ -1819,6 +1837,15 @@ pub(crate) struct WordprocessingTableStoryFrame {
   pub horizontal_margin_dots: [i64; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DiagramProjection {
+  pub camera: common::drawingml_3d::Static3dProjection,
+  pub member_view: Option<common::drawingml_3d::DiagramMemberView>,
+  /// Recorded in group coordinates, then placed on the page before member rasterization.
+  pub camera_window: Option<common::Rect>,
+  pub shadow_plane_z_pt: Option<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct DiagramTextFrame {
   pub offset_x_pt: f32,
@@ -1832,10 +1859,11 @@ pub(crate) struct DiagramTextFrame {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DiagramTextAutoFit {
+  pub fit_text: bool,
   pub maximum_font_size_pt: f32,
   pub minimum_font_size_pt: f32,
   pub sync_group: Option<String>,
-  pub font_scaled_insets: [bool; 4],
+  pub fitted_margins: [Option<crate::render::diagram::DiagramFontMargin>; 4],
   pub paragraphs: Vec<DiagramAutoFitParagraph>,
 }
 
@@ -1927,6 +1955,7 @@ pub(crate) struct InlineChart {
   /// Legend text. Axis titles and tick labels have independent OOXML text
   /// bodies and therefore use the role-specific styles below.
   pub label_style: TextStyle,
+  pub table_label_style: Option<Arc<TextStyle>>,
   pub category_axis_title_style: TextStyle,
   pub value_axis_title_style: TextStyle,
   pub additional_axis_title_styles: Vec<TextStyle>,
@@ -1976,6 +2005,7 @@ pub(crate) struct InlineChart {
     Vec<Option<common::drawingml_image_effects::ImageEffectContainer>>,
   pub pie_point_colors: Vec<RgbColor>,
   pub pie_point_styles: Vec<common::ShapeStyle<'static>>,
+  pub split_connector: Option<common::ShapeStyleValue<common::Stroke<'static>>>,
   pub pie_legend_key_strokes: Vec<common::ShapeStyleValue<common::Stroke<'static>>>,
   pub leader_line_style: common::ShapeStyle<'static>,
   pub title_fill_color: Option<RgbColor>,
@@ -2120,6 +2150,12 @@ pub(crate) struct FloatingImagePlacement {
   pub margin_left_pt: f32,
 }
 
+impl FloatingImagePlacement {
+  pub(super) fn has_percentage_offset(self) -> bool {
+    self.horizontal_offset_pct.is_some() || self.vertical_offset_pct.is_some()
+  }
+}
+
 /// Components of a rotated OfficeArt child's placement that move with the
 /// opposite root axis during nonuniform resizing. Ordinary groups use zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2127,6 +2163,13 @@ pub(crate) struct VmlChildResize {
   pub left_from_height_pt: f32,
   pub top_from_width_pt: f32,
   pub axes_exchanged: bool,
+}
+
+/// Percentage axes size the outer group frame against the current text flow.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RelativeGroupSize {
+  pub width: Option<(HorizontalImageReference, f32)>,
+  pub height: Option<(VerticalImageReference, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

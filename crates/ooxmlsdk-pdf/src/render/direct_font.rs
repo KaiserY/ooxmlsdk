@@ -228,21 +228,34 @@ struct FontMetadata {
 
 #[derive(Debug, Default)]
 pub(super) struct DirectFontSet {
+  pub(super) synthetic_outlines: ooxmlsdk_layout::text_metrics::GdiSyntheticBoldOutlines,
   by_face: HashMap<DirectFontKey, usize>,
   fonts: Vec<DirectFont>,
   last_face: Option<(DirectFontKey, usize)>,
   external_sources: HashMap<DirectExternalFontCacheKey, DirectExternalFontSource>,
-  word_missing_glyph_face: Option<Option<FontFaceData>>,
+  word_missing_glyph_faces: [Option<Option<FontFaceData>>; 2],
+}
+
+pub(super) fn word_gb2312_face(face: &FontRef<'_>) -> bool {
+  face
+    .os2()
+    .ok()
+    .and_then(|os2| os2.ul_code_page_range_1())
+    .is_some_and(|pages| pages & (1 << 18) != 0)
 }
 
 impl DirectFontSet {
-  pub(super) fn word_missing_glyph_face(&mut self) -> Option<FontFaceData> {
-    self
-      .word_missing_glyph_face
+  pub(super) fn word_missing_glyph_face(&mut self, source: &FontFaceData) -> Option<FontFaceData> {
+    // Word's transparent BMP private-use carrier follows the realized
+    // charset. GB2312 SimSun and YaHei select SimSun, while Big5, Korean,
+    // Japanese and Western faces select Calibri under both bitmap options.
+    let gb2312 = FontRef::from_index(source.data.as_slice(), source.index)
+      .is_ok_and(|face| word_gb2312_face(&face));
+    self.word_missing_glyph_faces[usize::from(gb2312)]
       .get_or_insert_with(|| {
         ooxmlsdk_layout::fonts::FontResolver::default().cached_text_face(
           &ooxmlsdk_layout::common::TextStyle {
-            font_family: Some("Calibri".into()),
+            font_family: Some(if gb2312 { "SimSun" } else { "Calibri" }.into()),
             ..Default::default()
           },
         )

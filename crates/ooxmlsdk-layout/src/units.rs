@@ -9,6 +9,18 @@ pub const POINTS_PER_CSS_PIXEL: f32 = POINTS_PER_INCH / CSS_PIXELS_PER_INCH;
 // Word, Excel, and PowerPoint fixed-output geometry is quantized on the
 // 600dpi printer-device grid used by the reference Office environment.
 pub const OFFICE_FIXED_OUTPUT_DPI: f32 = 600.0;
+
+/// Word maps the near edge and extent of a metafile to printer dots, then
+/// emits the two endpoints in twips, measured from the first dot's center.
+pub fn word_inline_metafile_axis_pt(position: f32, extent: f32) -> (f32, f32) {
+  let dot = f64::from(POINTS_PER_INCH) / f64::from(OFFICE_FIXED_OUTPUT_DPI);
+  let origin = (f64::from(position) / dot).round();
+  let extent = (f64::from(extent) / dot).round();
+  let edge = |dots: f64| (dots * dot * 20.0).round() / 20.0 + dot / 2.0;
+  let near = edge(origin);
+  (near as f32, (edge(origin + extent) - near) as f32)
+}
+
 // Office materializes bitmap-backed fixed-output effects and legacy control
 // hosts at 200 pixels per inch, then positions those images on the 600dpi
 // printer-device grid above. Keep the two grids distinct: one owns raster
@@ -25,6 +37,23 @@ pub const DRAWINGML_MAX_FRACTION_BELOW_ONE: f32 = 0.999;
 pub const BYTE_MAX_AS_FLOAT: f32 = u8::MAX as f32;
 pub const WORD_BORDER_SIZE_UNITS_PER_POINT: f32 = 8.0;
 pub const WORD_LINE_HEIGHT_UNITS_PER_LINE: f32 = 240.0;
+
+pub(crate) fn vml_stroke_miter_limit(value: &str) -> Option<f32> {
+  // MS-OI29500 Part 4 §19.1.2.21 uses a signed 16.16 fraction. Word also
+  // accepts percentages and emits at least one pen width in fixed output.
+  let value = value.trim();
+  let limit = if let Some(fixed) = value.strip_suffix('f') {
+    sdk_units::vml_fixed_to_ratio(fixed.trim().parse().ok()?)
+  } else {
+    let (number, divisor) = value.strip_suffix('%').map_or((value, 1.0), |n| (n, 100.0));
+    let ratio = number.trim().parse::<f64>().ok()? / divisor;
+    if !(-32768.0..32768.0).contains(&ratio) {
+      return None;
+    }
+    ratio
+  };
+  Some(limit.max(1.0) as f32)
+}
 
 #[inline]
 pub fn twips_to_points(value: f32) -> f32 {
@@ -100,6 +129,98 @@ pub fn office_vml_stroke_weight_to_points(value: Option<&str>, default: f32) -> 
 pub fn quantize_points_to_office_print_grid(value: f32) -> f32 {
   (value * OFFICE_FIXED_OUTPUT_DPI / POINTS_PER_INCH).round() * POINTS_PER_INCH
     / OFFICE_FIXED_OUTPUT_DPI
+}
+
+pub fn gdiplus_round_down_f32(value: f64) -> f32 {
+  // GDI+ raster spans run with MXCSR rounding toward negative infinity.
+  // Preserve that operation locally without changing the caller's FP state.
+  let rounded = value as f32;
+  if f64::from(rounded) > value {
+    rounded.next_down()
+  } else {
+    rounded
+  }
+}
+
+const GDIPLUS_DOTS_PER_POINT: f64 = (600.0_f64 / 72.0).next_down();
+const GDIPLUS_POINTS_PER_DOT: f64 = (72.0_f32 / 600.0) as f64;
+
+fn office_raster_origin_points(origin_dots: f64) -> f32 {
+  gdiplus_round_down_f32(f64::from(gdiplus_round_down_f32(origin_dots)) * GDIPLUS_POINTS_PER_DOT)
+}
+
+/// Applies the GDI+ 600-dpi image transform to the ends of a raster axis.
+pub fn office_raster_axis_points(
+  origin_dots: f64,
+  extent_pt: f64,
+  source_pixels: u32,
+) -> (f32, f32) {
+  let start = office_raster_origin_points(origin_dots);
+  let pixels = f64::from(source_pixels);
+  let device_scale = gdiplus_round_down_f32(extent_pt * GDIPLUS_DOTS_PER_POINT / pixels);
+  let scale = gdiplus_round_down_f32(f64::from(device_scale) * GDIPLUS_POINTS_PER_DOT);
+  let span = gdiplus_round_down_f32(f64::from(scale) * pixels);
+  (
+    start,
+    gdiplus_round_down_f32(f64::from(span) + f64::from(start)),
+  )
+}
+
+/// Office fixed-output PDF matrices retain five significant decimal digits.
+pub fn office_pdf_matrix_number(value: f32) -> f32 {
+  if value == 0.0 || !value.is_finite() {
+    return value;
+  }
+  let value = f64::from(value);
+  let scale = 10.0_f64.powi(4 - value.abs().log10().floor() as i32);
+  ((value * scale).round() / scale) as f32
+}
+
+/// The Office PDF writer records the bottom ordinate and each image matrix coefficient to five
+/// significant digits independently, then the painter returns to page-top coordinates.
+pub fn office_image_matrix_bounds(
+  page_height: f32,
+  left: f32,
+  pdf_bottom: f32,
+  width: f32,
+  height: f32,
+) -> [f32; 4] {
+  let height = office_pdf_matrix_number(height);
+  [
+    office_pdf_matrix_number(left),
+    page_height - office_pdf_matrix_number(pdf_bottom) - height,
+    office_pdf_matrix_number(width),
+    height,
+  ]
+}
+
+/// Positions a PowerPoint bitmap after its GDI+ span and PDF image matrix
+/// have each been realized on the printer page.
+pub fn powerpoint_raster_image_bounds(
+  page_height: f32,
+  origin: [f64; 2],
+  extent: [f64; 2],
+  pixels: [u32; 2],
+) -> [f32; 4] {
+  let paper = quantize_points_to_office_print_grid(page_height);
+  let origin = origin.map(|value| value * GDIPLUS_DOTS_PER_POINT);
+  // PowerPoint preserves the source pixel spans when both axis scales are
+  // sufficiently close to one point per pixel. The origins still follow the
+  // printer transform, so signed sub-point translations retain their phase.
+  const NATIVE_SCALE_TOLERANCE: f32 = 5000.0 * f32::EPSILON;
+  if extent.into_iter().zip(pixels).all(|(extent, pixels)| {
+    let scale = gdiplus_round_down_f32(extent / f64::from(pixels));
+    (scale - 1.0).abs() < NATIVE_SCALE_TOLERANCE
+  }) {
+    let [left, top] = origin.map(office_raster_origin_points);
+    let [width, height] = pixels.map(|pixels| pixels as f32);
+    let bottom = gdiplus_round_down_f32(f64::from(top) + f64::from(height));
+    return office_image_matrix_bounds(paper, left, paper - bottom, width, height);
+  }
+  let axis = |i: usize| office_raster_axis_points(origin[i], extent[i], pixels[i]);
+  let (left, right) = axis(0);
+  let (top, bottom) = axis(1);
+  office_image_matrix_bounds(paper, left, paper - bottom, right - left, bottom - top)
 }
 
 /// A device-space allocation for a Word static-3-D bitmap.
@@ -260,6 +381,16 @@ mod tests {
     );
     assert_eq!(office_vml_stroke_weight_to_points(None, 0.75), 0.75);
     assert_eq!(office_vml_stroke_weight_to_points(Some("auto"), 0.75), 0.75);
+  }
+
+  #[test]
+  fn vml_miter_limit_uses_the_signed_fixed_point_range() {
+    for value in ["1.5", "98304f", "150%"] {
+      assert_eq!(super::vml_stroke_miter_limit(value), Some(1.5));
+    }
+    assert_eq!(super::vml_stroke_miter_limit("-2"), Some(1.0));
+    assert_eq!(super::vml_stroke_miter_limit("2147483647f"), Some(32768.0));
+    assert_eq!(super::vml_stroke_miter_limit("32768"), None);
   }
 
   #[test]

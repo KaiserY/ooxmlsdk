@@ -83,6 +83,30 @@ pub enum DisplayItem<'doc> {
   Transform(Transform),
 }
 
+impl<'doc> DisplayItem<'doc> {
+  pub(crate) fn stroke_mut(&mut self) -> Option<&mut Stroke<'doc>> {
+    match self {
+      Self::Path(path) => path.stroke.as_mut(),
+      Self::Rect(rect) => rect.stroke.as_mut(),
+      Self::Line(line) => Some(&mut line.stroke),
+      _ => None,
+    }
+  }
+}
+
+/// A group clip in the coordinate system of its parent.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GroupClip {
+  Rect(Rect),
+  EvenOddPath(Arc<[PathCommand]>),
+}
+
+impl From<Rect> for GroupClip {
+  fn from(rect: Rect) -> Self {
+    Self::Rect(rect)
+  }
+}
+
 /// A sequence of display items composed as one graphics group.
 ///
 /// Keeping the items grouped is significant for DrawingML effects. A mask or
@@ -94,7 +118,7 @@ pub struct CompositingGroup<'doc> {
   pub mask: Option<ImageItem<'doc>>,
   /// Parent-coordinate clip applied to the complete group before any group
   /// transform or compositing state.
-  pub clip: Option<Rect>,
+  pub clip: Option<GroupClip>,
   pub transform: Option<Transform>,
   pub blend_mode: BlendMode,
   pub opacity: f32,
@@ -245,6 +269,10 @@ pub struct GlyphRun<'doc> {
 pub enum MetafileFixedOutputProfile {
   #[default]
   Default,
+  /// PowerPoint embedded-object replacement picture.
+  PowerPointOlePreview,
+  /// A PowerPoint picture carrying a classic WMF.
+  PowerPointWmfPicture,
   /// Excel VML `ObjectType="Pict"` replacement graphics, including OLE icons.
   ExcelVmlPicture,
   /// Word inline VML pictures, including embedded-object replacement graphics.
@@ -267,6 +295,13 @@ pub enum MetafileFixedOutputProfile {
 }
 
 impl MetafileFixedOutputProfile {
+  pub const fn is_powerpoint_picture(self) -> bool {
+    matches!(
+      self,
+      Self::PowerPointOlePreview | Self::PowerPointWmfPicture
+    )
+  }
+
   /// Whether classic EMF layers share Word's recording-device text transform.
   pub const fn is_word_emf_picture(self) -> bool {
     matches!(
@@ -280,7 +315,7 @@ impl MetafileFixedOutputProfile {
 ///
 /// The value describes the stored source and remains separate from the PDF
 /// export quality selected by the host application.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum BlipCompressionState {
   /// The producer has no DrawingML blip, for example a legacy VML picture.
   #[default]
@@ -687,6 +722,52 @@ pub struct WordprocessingKashida {
   pub unshaped_blanks: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum WordprocessingTextLanguage {
+  #[default]
+  Unknown,
+  Other,
+  RightToLeftScript,
+  SimplifiedChinese,
+  TraditionalChinese,
+  Japanese,
+  Korean,
+}
+
+impl WordprocessingTextLanguage {
+  pub(crate) fn from_tag(language: &str) -> Self {
+    let mut subtags = language.split(['-', '_']);
+    let primary = subtags.next().unwrap_or_default();
+    if primary.eq_ignore_ascii_case("zh") {
+      if subtags.any(|tag| {
+        ["Hant", "TW", "HK", "MO"]
+          .iter()
+          .any(|value| tag.eq_ignore_ascii_case(value))
+      }) {
+        Self::TraditionalChinese
+      } else {
+        Self::SimplifiedChinese
+      }
+    } else if primary.eq_ignore_ascii_case("ja") {
+      Self::Japanese
+    } else if primary.eq_ignore_ascii_case("ko") {
+      Self::Korean
+    } else {
+      Self::Other
+    }
+  }
+}
+
+/// PowerPoint chooses one logical face for a generated number. Literal
+/// shape text selects Latin punctuation separately from adjacent Han.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PowerPointFontMode {
+  #[default]
+  Default,
+  ShapeText,
+  AutomaticNumber,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextStyle<'doc> {
   pub embedded_fonts: Option<Arc<crate::fonts::EmbeddedFontSet>>,
@@ -761,6 +842,7 @@ pub struct TextStyle<'doc> {
   pub semantic_character_advances_pt: Option<Arc<[f32]>>,
   /// Office cell GDI paint owns integer font widths and PDF text adjustments.
   pub office_text_array: bool,
+  pub word_chart_text: bool,
   pub shaping_context: Option<Arc<TextShapingContext>>,
   pub kashida_expansions: Option<Arc<[KashidaExpansion]>>,
   pub wordprocessing_kashida: Option<Arc<WordprocessingKashida>>,
@@ -799,6 +881,7 @@ pub struct TextStyle<'doc> {
   /// portions. Equal identities may coalesce; distinct owners must survive
   /// lowering to the fixed-format writer.
   pub wordprocessingml_bitmap_revisions: Option<Arc<[Option<u32>; 3]>>,
+  pub powerpoint_font_mode: PowerPointFontMode,
   /// Word's missing-Han fallback, independently of the shared font-slot table.
   pub wordprocessingml_han_fallback: bool,
   /// Word's geometric-symbol glyph fallback, separate from font-slot choice.
@@ -815,11 +898,15 @@ pub struct TextStyle<'doc> {
   pub cjk_punctuation_compression_ratio: f32,
   /// Full-width bracket capacity, including Western East Asian proofing.
   pub cjk_bracket_compression_ratio: f32,
+  /// East Asian proofing language for horizontal punctuation bearings.
+  pub wordprocessingml_punctuation_language: WordprocessingTextLanguage,
   /// Horizontal full-cell curly-quotation capacity after Word language resolution.
   pub cjk_quotation_compression_ratio: f32,
   /// Completed-line terminal byte index and independent compression ratio.
   /// Its glyph origin is preserved independently of internal punctuation.
   pub wordprocessing_terminal_punctuation: Option<(usize, f32)>,
+  /// Natural kerning at the next source run, attached to its preceding punctuation cell.
+  pub wordprocessing_paired_punctuation_em: f32,
   pub wordprocessing_justification_expansion_pt: Option<Arc<[f32]>>,
   /// Preserve legacy Word 95 punctuation spacing classes.
   pub wordprocessingml_legacy_punctuation_spacing: bool,
@@ -829,6 +916,8 @@ pub struct TextStyle<'doc> {
   pub wordprocessingml_bracket_spacing: bool,
   /// Retain Word vertical quotation cells through measurement and PDF paint.
   pub wordprocessingml_vertical_punctuation: bool,
+  /// Printer advance from the first upright glyph in this vertical font run.
+  pub wordprocessing_upright_run_offset_pt: f32,
   /// Balance qualifying ordinary spaces using the logical reference font for
   /// the WordprocessingML compatibility setting of the same name.
   pub wordprocessingml_balance_single_byte_double_byte_width: bool,
@@ -854,6 +943,11 @@ pub struct TextStyle<'doc> {
   pub outline_color: Option<Color>,
   pub outline_width: Pt,
   pub highlight: Option<Color>,
+  /// Available highlight width from this Word run's aligned origin to the
+  /// right edge of its physical line. Text and decorations retain their spans.
+  pub wordprocessing_highlight_limit_pt: Option<f32>,
+  /// Logical UTF-8 end of the underline, independent of other paint.
+  pub wordprocessing_underline_end: Option<usize>,
   pub underline_color: Option<Color>,
 }
 
@@ -1042,7 +1136,7 @@ pub struct TextWarp {
   /// WordArt gradient or pattern coordinates to different shape/text frames.
   pub paint_bounds: Rect,
   pub boundaries: Vec<Vec<PathCommand>>,
-  /// Word's paired envelope realizes cubic contours and preserves the
+  /// The paired envelope realizes cubic contours and preserves the
   /// interpolated boundary tangent when transporting their controls.
   pub word_envelope: bool,
   /// A single DrawingML path carries complete, rigid glyphs. Its uniform

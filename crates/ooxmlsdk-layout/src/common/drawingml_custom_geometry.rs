@@ -50,7 +50,27 @@ pub(crate) fn paths(
   width: f32,
   height: f32,
 ) -> Option<Vec<DrawingPath>> {
-  paths_with_arc_subdivision(geometry, left, top, width, height, ArcSubdivision::Adaptive)
+  paths_with_source_viewport(geometry, left, top, width, height, None)
+}
+
+/// Use the original shape frame when the path omits an independent viewport.
+pub(crate) fn paths_with_source_viewport(
+  geometry: &a::CustomGeometry,
+  left: f32,
+  top: f32,
+  width: f32,
+  height: f32,
+  source_viewport: Option<(f64, f64)>,
+) -> Option<Vec<DrawingPath>> {
+  paths_with_arc_subdivision(
+    geometry,
+    left,
+    top,
+    width,
+    height,
+    ArcSubdivision::Adaptive,
+    source_viewport,
+  )
 }
 
 /// Word's text centerlines use quadrant cubics, not a page-space tolerance.
@@ -68,11 +88,12 @@ pub(crate) fn paths_with_quadrant_arcs(
     width,
     height,
     ArcSubdivision::EqualQuadrants,
+    None,
   )
 }
 
-/// WPS path arcs use complete quarter turns followed by a final partial arc.
-pub(crate) fn paths_with_word_shape_arcs(
+/// Office shapes and circular SmartArt connectors use complete quarter turns followed by the remainder.
+pub(crate) fn paths_with_quarter_turn_arcs(
   geometry: &a::CustomGeometry,
   left: f32,
   top: f32,
@@ -86,6 +107,7 @@ pub(crate) fn paths_with_word_shape_arcs(
     width,
     height,
     ArcSubdivision::WordShape,
+    None,
   )
 }
 
@@ -96,20 +118,23 @@ fn paths_with_arc_subdivision(
   width: f32,
   height: f32,
   arc_subdivision: ArcSubdivision,
+  source_viewport: Option<(f64, f64)>,
 ) -> Option<Vec<DrawingPath>> {
   let mut paths = Vec::with_capacity(geometry.path_list.path.len());
+  let (source_width, source_height) =
+    source_viewport.unwrap_or((f64::from(width), f64::from(height)));
   for path in &geometry.path_list.path {
     let mut output = BezPath::new();
     let viewport_width = path
       .width
       .map(|value| value.to_emu() as f64)
       .filter(|value| *value > 0.0)
-      .unwrap_or(f64::from(width));
+      .unwrap_or(source_width);
     let viewport_height = path
       .height
       .map(|value| value.to_emu() as f64)
       .filter(|value| *value > 0.0)
-      .unwrap_or(f64::from(height));
+      .unwrap_or(source_height);
     if viewport_width < 0.0
       || viewport_height < 0.0
       || !viewport_width.is_finite()
@@ -470,7 +495,9 @@ mod tests {
   use kurbo::ParamCurve;
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
-  use super::{drawingml_arc, formula, path_commands, paths, text_rectangle};
+  use super::{
+    drawingml_arc, formula, path_commands, paths, paths_with_source_viewport, text_rectangle,
+  };
   use crate::common::{DrawingPathFillMode, PathCommand, Point, Pt};
 
   #[test]
@@ -533,6 +560,55 @@ mod tests {
           y: Pt(120.0)
         }),
         PathCommand::Close,
+      ]
+    );
+  }
+
+  #[test]
+  fn maps_implicit_path_viewport_from_original_shape_extents() {
+    let geometry = a::CustomGeometry {
+      path_list: a::PathList {
+        path: vec![a::Path {
+          width: Some("100".parse().unwrap()),
+          path_choice: vec![
+            a::PathChoice::MoveTo(Box::new(a::MoveTo {
+              point: a::Point {
+                x: "0".into(),
+                y: "12700".into(),
+              },
+            })),
+            a::PathChoice::LineTo(Box::new(a::LineTo {
+              point: a::Point {
+                x: "100".into(),
+                y: "h".into(),
+              },
+            })),
+          ],
+          ..Default::default()
+        }],
+      },
+      ..Default::default()
+    };
+    let paths = paths_with_source_viewport(
+      &geometry,
+      10.0,
+      20.0,
+      40.0,
+      30.0,
+      Some((254000.0, 190500.0)),
+    )
+    .unwrap();
+    assert_eq!(
+      paths[0].commands,
+      [
+        PathCommand::MoveTo(Point {
+          x: Pt(10.0),
+          y: Pt(22.0),
+        }),
+        PathCommand::LineTo(Point {
+          x: Pt(50.0),
+          y: Pt(50.0),
+        }),
       ]
     );
   }

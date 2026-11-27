@@ -50,18 +50,16 @@ pub(super) struct ImageCatalog {
   pub(super) charts_by_relationship_id: HashMap<String, ClassicChartResource>,
   pub(super) extended_charts_by_relationship_id: HashMap<String, ExtendedChartResource>,
   pub(super) diagram_colors_by_relationship_id: HashMap<String, dgm::ColorsDefinition>,
-  pub(super) diagram_data_by_relationship_id: HashMap<String, dgm::DataModelRoot>,
+  pub(super) diagram_data_by_relationship_id: HashMap<String, DiagramResource<dgm::DataModelRoot>>,
   pub(super) diagram_layouts_by_relationship_id: HashMap<String, dgm::LayoutDefinition>,
   pub(super) diagram_styles_by_relationship_id: HashMap<String, dgm::StyleDefinition>,
-  pub(super) diagram_drawings_by_relationship_id: HashMap<String, DiagramDrawingResource>,
+  pub(super) diagram_drawings_by_relationship_id: HashMap<String, DiagramResource<dsp::Drawing>>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct DiagramDrawingResource {
-  pub(super) drawing: dsp::Drawing,
-  // Relationship IDs belong to the persisted drawing part, not its Word
-  // story. Keep the existing image resolver borrowed from that exact owner;
-  // equal IDs in another drawing or the main document must not alias.
+pub(super) struct DiagramResource<T> {
+  pub(super) root: T,
+  // A diagram data part and its persisted drawing each own their blip relationships.
   pub(super) images: ImageCatalog,
 }
 
@@ -855,21 +853,7 @@ impl ImageCatalog {
   fn diagram_data_parts<'a>(
     package: &WordprocessingDocument,
     parts: impl IntoIterator<Item = (String, DiagramDataPart)> + 'a,
-  ) -> HashMap<String, dgm::DataModelRoot> {
-    let mut by_relationship_id = HashMap::new();
-    for (relationship_id, part) in parts {
-      let Ok(root) = part.root_element(package) else {
-        continue;
-      };
-      by_relationship_id.insert(relationship_id, root.clone());
-    }
-    by_relationship_id
-  }
-
-  fn diagram_drawing_parts<'a>(
-    package: &WordprocessingDocument,
-    parts: impl IntoIterator<Item = (String, DiagramPersistLayoutPart)> + 'a,
-  ) -> HashMap<String, DiagramDrawingResource> {
+  ) -> HashMap<String, DiagramResource<dgm::DataModelRoot>> {
     let mut by_relationship_id = HashMap::new();
     for (relationship_id, part) in parts {
       let Ok(root) = part.root_element(package) else {
@@ -877,8 +861,28 @@ impl ImageCatalog {
       };
       by_relationship_id.insert(
         relationship_id,
-        DiagramDrawingResource {
-          drawing: root.clone(),
+        DiagramResource {
+          root: root.clone(),
+          images: Self::from_image_parts(package, part.related_parts_of_type(package)),
+        },
+      );
+    }
+    by_relationship_id
+  }
+
+  fn diagram_drawing_parts<'a>(
+    package: &WordprocessingDocument,
+    parts: impl IntoIterator<Item = (String, DiagramPersistLayoutPart)> + 'a,
+  ) -> HashMap<String, DiagramResource<dsp::Drawing>> {
+    let mut by_relationship_id = HashMap::new();
+    for (relationship_id, part) in parts {
+      let Ok(root) = part.root_element(package) else {
+        continue;
+      };
+      by_relationship_id.insert(
+        relationship_id,
+        DiagramResource {
+          root: root.clone(),
           images: Self::from_image_parts(package, part.related_parts_of_type(package)),
         },
       );

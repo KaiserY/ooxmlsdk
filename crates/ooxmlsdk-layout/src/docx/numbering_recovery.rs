@@ -8,7 +8,97 @@ use std::{collections::HashMap, ops::Range};
 
 use quick_xml::{events::Event, name::ResolveResult};
 
-use super::{NumberingCatalog, StylesCatalog, w};
+use super::{NumberingCatalog, NumberingFormatMergeContext, ParagraphFormat, StylesCatalog, w};
+
+pub(super) fn invalid_level_text(level: &w::Level) -> bool {
+  level
+    .level_text
+    .as_ref()
+    .and_then(|text| text.val.as_ref())
+    .is_some_and(|text| {
+      text.as_bytes().windows(2).any(|pair| {
+        pair[0] == b'%' && pair[1].is_ascii_digit() && {
+          let referenced = i32::from(pair[1] - b'0') - 1;
+          !(0..=level.level_index).contains(&referenced)
+        }
+      })
+    })
+}
+
+pub(super) fn unnumbered_level(index: i32) -> w::Level {
+  w::Level {
+    level_index: index,
+    numbering_format: Some(w::NumberingFormat {
+      val: w::NumberFormatValues::None,
+      ..Default::default()
+    }),
+    level_text: Some(w::LevelText {
+      val: Some(String::new()),
+      ..Default::default()
+    }),
+    previous_paragraph_properties: Some(Box::new(w::PreviousParagraphProperties {
+      tabs: Some(w::Tabs {
+        tab_stop: vec![w::TabStop {
+          val: w::TabStopValues::Number,
+          position: ooxmlsdk::simple_type::SignedTwipsMeasureValue::Twips(360),
+          ..Default::default()
+        }],
+      }),
+      ..Default::default()
+    })),
+    ..Default::default()
+  }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct LeadingIndents {
+  left: (bool, f32, Option<f32>),
+  first: (bool, f32, Option<f32>),
+}
+
+impl From<&ParagraphFormat> for LeadingIndents {
+  fn from(format: &ParagraphFormat) -> Self {
+    Self {
+      left: (
+        format.indent_left_set,
+        format.indent_left_pt,
+        format.indent_left_character_units,
+      ),
+      first: (
+        format.first_line_indent_set,
+        format.first_line_indent_pt,
+        format.first_line_indent_character_units,
+      ),
+    }
+  }
+}
+
+impl LeadingIndents {
+  // A duplicate direct indent is removed along with the discarded definition.
+  // Word retains independent paragraph indents, including a hanging distance
+  // when only the left indent matched. Restore the original style/table layer.
+  pub(super) fn discard_matching_direct(
+    &self,
+    format: &mut ParagraphFormat,
+    context: NumberingFormatMergeContext,
+  ) {
+    let direct = Self::from(&*format);
+    if context.direct_indent_left && self.left == direct.left {
+      (
+        format.indent_left_set,
+        format.indent_left_pt,
+        format.indent_left_character_units,
+      ) = context.inherited_indents.left;
+    }
+    if context.direct_first_line_indent && self.first == direct.first {
+      (
+        format.first_line_indent_set,
+        format.first_line_indent_pt,
+        format.first_line_indent_character_units,
+      ) = context.inherited_indents.first;
+    }
+  }
+}
 
 pub(super) fn reconcile_styles(styles: &mut StylesCatalog, numbering: &NumberingCatalog) {
   let mut claimed = HashMap::new();

@@ -72,9 +72,22 @@ pub(super) fn paint(
   border: BorderStyle,
   top: bool,
 ) -> bool {
-  let Some(rectangle) = source_rectangle(frame, border, top) else {
+  let wave = border.dash_pattern == BorderDashPattern::Wave;
+  let pen = if wave {
+    BorderStyle {
+      dash_pattern: BorderDashPattern::Solid,
+      ..border
+    }
+  } else {
+    border
+  };
+  let Some(rectangle) = source_rectangle(frame, pen, top) else {
     return false;
   };
+  if wave {
+    stroked_border::horizontal_wave(page, rectangle, border.color);
+    return true;
+  }
   let Some(device) =
     wordprocessing_table_device::page_coordinates(page.setup.width_pt, page.setup.height_pt)
   else {

@@ -1,6 +1,9 @@
+use std::borrow::Cow;
+
 use ooxmlsdk::schemas::{
   schemas_microsoft_com_office_drawing_2008_diagram as dsp,
   schemas_microsoft_com_office_drawing_2010_main as a14,
+  schemas_openxmlformats_org_drawingml_2006_diagram as dgm,
   schemas_openxmlformats_org_drawingml_2006_main as a,
   schemas_openxmlformats_org_presentationml_2006_main as p,
 };
@@ -27,7 +30,6 @@ pub(crate) struct TextBodyDisplayProperties {
   pub(crate) compatible_line_spacing: bool,
   pub(crate) horizontal_overflow: Option<a::TextHorizontalOverflowValues>,
   pub(crate) vertical_overflow: Option<a::TextVerticalOverflowValues>,
-  pub(crate) clip_vertical_overflow: bool,
   pub(crate) column_count: usize,
   pub(crate) column_spacing_emu: i64,
   pub(crate) right_to_left_columns: bool,
@@ -58,6 +60,7 @@ pub(crate) enum TextAutoFit {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextParagraph {
   pub(crate) diagram_source_order: Option<usize>,
+  pub(crate) diagram_font_based_bullet_indent: bool,
   pub(crate) diagram_synthesized_bullet_left_margin: bool,
   pub(crate) diagram_synthesized_bullet_indent: bool,
   pub(crate) level: Option<u8>,
@@ -97,6 +100,22 @@ pub(crate) enum TextRunKind {
 }
 
 impl TextBody {
+  pub(crate) fn layout_paragraphs(&self) -> Cow<'_, [TextParagraph]> {
+    if !self.paragraphs.iter().any(|paragraph| {
+      paragraph
+        .runs
+        .iter()
+        .any(|run| run.kind == TextRunKind::Run && run.text.contains(['\r', '\n']))
+    }) {
+      return Cow::Borrowed(&self.paragraphs);
+    }
+    let mut paragraphs = Vec::with_capacity(self.paragraphs.len());
+    for paragraph in self.paragraphs.iter().cloned() {
+      paragraph.split_literal_paragraphs(&mut paragraphs);
+    }
+    Cow::Owned(paragraphs)
+  }
+
   pub(crate) fn from_dml(source: &a::TextBody) -> Self {
     // TextBodyContext owns bodyPr, lstStyle, and paragraph import for both
     // shape text and DrawingML table cell text.
@@ -125,6 +144,14 @@ impl TextBody {
       source.list_style.as_deref(),
       &source.paragraph,
     )
+  }
+
+  pub(crate) fn inherit_diagram_text_fills(&mut self, source: &dgm::TextBody) {
+    if self.paragraphs.len() == source.paragraph.len() {
+      for (fitted, authored) in self.paragraphs.iter_mut().zip(&source.paragraph) {
+        fitted.inherit_diagram_text_fills(authored);
+      }
+    }
   }
 
   pub(crate) fn from_theme_object_defaults(source: Option<&a::ObjectDefaults>) -> Option<Self> {
@@ -220,19 +247,23 @@ impl TextBody {
   pub(crate) fn inherit_theme_body_properties(&mut self, inherited: &Self) {
     // Theme lstStyle is merged below the presentation/master/placeholder
     // styles by PptShape. Only missing bodyPr attributes participate in this
-    // second fallback (MS-OI29500, 2.1.1379). wrap is the exception in
-    // PowerPoint fixed output: an omitted local bodyPr@wrap uses its schema
-    // default `square`, even when theme txDef/lnDef/spDef authors `none`.
-    // LibreOffice's TextBodyPropertiesContext independently resolves the
-    // omitted local attribute to XML_square before applying shape properties.
+    // second fallback (MS-OI29500, 2.1.1379). PowerPoint resolves wrap and
+    // anchor on the presentation shape or its placeholder chain. Even explicit
+    // txDef/lnDef/spDef values leave an ordinary shape at square/top.
     self.inherit_body_properties(inherited, false);
   }
 
-  fn inherit_body_properties(&mut self, inherited: &Self, inherit_wrap: bool) {
-    let has_direct_anchor = self
+  fn inherit_body_properties(&mut self, inherited: &Self, inherit_wrap_and_anchor: bool) {
+    let direct_anchor = self
       .body_properties
       .as_deref()
-      .is_some_and(|properties| properties.anchor.is_some());
+      .and_then(|properties| properties.anchor);
+    // A synthesized placeholder can have a resolved anchor without a bodyPr.
+    let anchor = if inherit_wrap_and_anchor {
+      direct_anchor.unwrap_or(inherited.display_properties.anchor)
+    } else {
+      self.display_properties.anchor
+    };
     if let (Some(properties), Some(inherited_properties)) = (
       self.body_properties.as_deref_mut(),
       inherited.body_properties.as_deref(),
@@ -248,8 +279,9 @@ impl TextBody {
         .horizontal_overflow
         .or(inherited_properties.horizontal_overflow);
       properties.vertical = properties.vertical.or(inherited_properties.vertical);
-      if inherit_wrap {
+      if inherit_wrap_and_anchor {
         properties.wrap = properties.wrap.or(inherited_properties.wrap);
+        properties.anchor = properties.anchor.or(inherited_properties.anchor);
       }
       properties.left_inset = properties.left_inset.or(inherited_properties.left_inset);
       properties.top_inset = properties.top_inset.or(inherited_properties.top_inset);
@@ -269,7 +301,6 @@ impl TextBody {
       properties.from_word_art = properties
         .from_word_art
         .or(inherited_properties.from_word_art);
-      properties.anchor = properties.anchor.or(inherited_properties.anchor);
       properties.anchor_center = properties
         .anchor_center
         .or(inherited_properties.anchor_center);
@@ -299,12 +330,7 @@ impl TextBody {
     if let Some(properties) = self.body_properties.as_deref() {
       self.display_properties = TextBodyDisplayProperties::from_body_properties(properties);
     }
-    // A synthesized placeholder/theme body can carry its already-resolved
-    // display anchor without retaining the source bodyPr. Preserve that
-    // cascade value whenever the local bodyPr did not author an anchor.
-    if !has_direct_anchor {
-      self.display_properties.anchor = inherited.display_properties.anchor;
-    }
+    self.display_properties.anchor = anchor;
   }
 }
 
@@ -321,7 +347,6 @@ impl Default for TextBodyDisplayProperties {
       compatible_line_spacing: true,
       horizontal_overflow: None,
       vertical_overflow: None,
-      clip_vertical_overflow: false,
       column_count: 1,
       column_spacing_emu: 0,
       right_to_left_columns: false,
@@ -357,10 +382,6 @@ impl TextBodyDisplayProperties {
         .is_none_or(|value| value.as_bool()),
       horizontal_overflow: properties.horizontal_overflow,
       vertical_overflow: properties.vertical_overflow,
-      clip_vertical_overflow: matches!(
-        properties.vertical_overflow,
-        Some(a::TextVerticalOverflowValues::Ellipsis | a::TextVerticalOverflowValues::Clip)
-      ),
       column_count: properties
         .column_count
         .and_then(|count| usize::try_from(count).ok())
@@ -460,19 +481,17 @@ impl TextBodyDisplayProperties {
       .map(|rotation| rotation as f32 / 60_000.0)
       .unwrap_or_default();
     let vertical_rotation = match self.vertical {
-      Some(a::TextVerticalValues::Vertical | a::TextVerticalValues::EastAsianVetical) => 90.0,
+      Some(
+        a::TextVerticalValues::Vertical
+        | a::TextVerticalValues::EastAsianVetical
+        | a::TextVerticalValues::MongolianVertical,
+      ) => 90.0,
       Some(a::TextVerticalValues::Vertical270) => 270.0,
       _ => 0.0,
     };
-    // ECMA-376 Part 1 §20.1.10.83 defines vert/vert270 as the text flow
-    // direction. bodyPr@upright keeps text upright against transforms applied
-    // to the text body and its shape; it does not turn vertical text back into
-    // horizontal text.
-    if self.upright {
-      vertical_rotation
-    } else {
-      body_rotation + vertical_rotation
-    }
+    // upright cancels the owner's orientation. The body keeps its own
+    // rotation and the writing direction supplied by vert/vert270.
+    body_rotation + vertical_rotation
   }
 
   pub(crate) fn camera_z_rotation_degrees(&self) -> f32 {
@@ -481,12 +500,120 @@ impl TextBodyDisplayProperties {
     // 360 - GetCameraZRotation() during text decomposition.
     self
       .text_camera_z_rotation
-      .map(|rotation| 360.0 - rotation as f32 / 60_000.0)
+      .map(|rotation| (360.0 - rotation as f32 / 60_000.0).rem_euclid(360.0))
       .unwrap_or_default()
   }
 }
 
 impl TextParagraph {
+  fn inherit_diagram_text_fills(&mut self, source: &a::Paragraph) {
+    let default_fill = source
+      .paragraph_properties
+      .as_deref()
+      .and_then(|p| p.default_run_properties.as_deref())
+      .and_then(|p| p.default_run_properties_choice1.as_ref());
+    let authored: Vec<_> = source
+      .paragraph_choice
+      .iter()
+      .filter_map(TextRun::from_dml)
+      .collect();
+    let has_run_fills = authored.iter().any(|run| run.diagram_fill().is_some());
+    if !has_run_fills && default_fill.is_none() {
+      return;
+    }
+    // Keep the cache's fit and its explicit paint. Apply authored fills at
+    // matching text positions, even when the cache coalesced adjacent runs.
+    if self.runs.len() == authored.len()
+      && self
+        .runs
+        .iter()
+        .zip(&authored)
+        .all(|(a, b)| a.kind == b.kind && a.text == b.text)
+    {
+      for (fitted, source) in self.runs.iter_mut().zip(&authored) {
+        fitted.inherit_diagram_fill(source);
+      }
+    } else if let [fitted] = self.runs.as_slice()
+      && fitted.kind == TextRunKind::Run
+      && authored.iter().all(|run| run.kind == TextRunKind::Run)
+      && fitted.text
+        == authored
+          .iter()
+          .map(|run| run.text.as_str())
+          .collect::<String>()
+    {
+      if has_run_fills && fitted.diagram_fill().is_none() {
+        self.runs = authored
+          .into_iter()
+          .map(|source| {
+            let mut run = fitted.clone();
+            run.inherit_diagram_fill(&source);
+            run.text = source.text;
+            run
+          })
+          .collect();
+      }
+    } else {
+      return;
+    }
+    if let Some(fill) = default_fill {
+      self
+        .paragraph_properties
+        .get_or_insert_with(Default::default)
+        .default_run_properties
+        .get_or_insert_with(Default::default)
+        .default_run_properties_choice1
+        .get_or_insert_with(|| fill.clone());
+    }
+  }
+
+  /// PowerPoint lays out each CR or LF from a:t as a paragraph boundary.
+  /// An a:br stays in the current paragraph with its own run properties.
+  fn split_literal_paragraphs(mut self, paragraphs: &mut Vec<Self>) {
+    let end_properties = self.end_paragraph_run_properties.take();
+    let mut last_break_properties = None;
+    for mut run in std::mem::take(&mut self.runs) {
+      if run.kind != TextRunKind::Run || !run.text.contains(['\r', '\n']) {
+        self.runs.push(run);
+        continue;
+      }
+      let text = std::mem::take(&mut run.text);
+      // The terminating character supplies the insertion style, including
+      // the font size of a leading or consecutive empty paragraph.
+      let break_properties = run.run_properties.as_deref().map(|properties| {
+        Box::new(a::EndParagraphRunProperties {
+          font_size: properties.font_size,
+          language: properties.language.clone(),
+          latin_font: properties.latin_font.clone(),
+          ..Default::default()
+        })
+      });
+      for (index, part) in text.split(['\r', '\n']).enumerate() {
+        if index != 0 {
+          let runs = std::mem::take(&mut self.runs);
+          paragraphs.push(Self {
+            runs,
+            end_paragraph_run_properties: break_properties.clone(),
+            ..self.clone()
+          });
+        }
+        if !part.is_empty() {
+          self.runs.push(TextRun {
+            text: part.to_owned(),
+            ..run.clone()
+          });
+        }
+      }
+      last_break_properties = break_properties;
+    }
+    self.end_paragraph_run_properties = if self.runs.is_empty() {
+      end_properties.or(last_break_properties)
+    } else {
+      end_properties
+    };
+    paragraphs.push(self);
+  }
+
   pub(crate) fn from_dml(source: &a::Paragraph) -> Self {
     let level = source
       .paragraph_properties
@@ -500,6 +627,7 @@ impl TextParagraph {
       .collect();
     Self {
       diagram_source_order: None,
+      diagram_font_based_bullet_indent: false,
       diagram_synthesized_bullet_left_margin: false,
       diagram_synthesized_bullet_indent: false,
       level,
@@ -536,6 +664,24 @@ impl TextParagraph {
 }
 
 impl TextRun {
+  fn diagram_fill(&self) -> Option<&a::RunPropertiesChoice> {
+    self
+      .run_properties
+      .as_deref()?
+      .run_properties_choice1
+      .as_ref()
+  }
+
+  fn inherit_diagram_fill(&mut self, source: &Self) {
+    if let Some(fill) = source.diagram_fill() {
+      self
+        .run_properties
+        .get_or_insert_with(Default::default)
+        .run_properties_choice1
+        .get_or_insert_with(|| fill.clone());
+    }
+  }
+
   fn from_dml(choice: &a::ParagraphChoice) -> Option<Self> {
     match choice {
       a::ParagraphChoice::Run(run) => Some(Self {
@@ -705,6 +851,43 @@ mod tests {
       direct.display_properties.anchor,
       a::TextAnchoringTypeValues::Center
     );
+  }
+
+  #[test]
+  fn theme_anchor_preserves_local_or_placeholder_alignment() {
+    use a::TextAnchoringTypeValues::{Bottom, Center, Top};
+
+    let theme = TextBody::from_parts(
+      &a::BodyProperties {
+        anchor: Some(Bottom),
+        ..Default::default()
+      },
+      None,
+      &[],
+    );
+    for (authored, placeholder, expected) in [
+      (None, None, Top),
+      (None, Some(Center), Center),
+      (Some(Top), Some(Center), Top),
+      (Some(Bottom), None, Bottom),
+    ] {
+      let mut direct = TextBody::from_parts(
+        &a::BodyProperties {
+          anchor: authored,
+          ..Default::default()
+        },
+        None,
+        &[],
+      );
+      if let Some(anchor) = placeholder {
+        let mut inherited = TextBody::default();
+        inherited.display_properties.anchor = anchor;
+        direct.inherit_placeholder_body_properties(&inherited);
+      }
+      direct.inherit_theme_body_properties(&theme);
+      assert_eq!(direct.display_properties.anchor, expected);
+      assert_eq!(direct.body_properties.as_ref().unwrap().anchor, authored);
+    }
   }
 
   #[test]
@@ -881,7 +1064,7 @@ mod tests {
   }
 
   #[test]
-  fn upright_vertical_text_retains_its_vertical_flow_rotation() {
+  fn upright_text_retains_its_body_and_vertical_flow_rotations() {
     let display = TextBodyDisplayProperties {
       upright: true,
       vertical: Some(a::TextVerticalValues::Vertical270),
@@ -889,6 +1072,51 @@ mod tests {
       ..TextBodyDisplayProperties::default()
     };
 
-    assert_eq!(display.rotation_degrees(), 270.0);
+    assert_eq!(display.rotation_degrees(), 280.0);
+  }
+
+  #[test]
+  fn literal_paragraphs_keep_empty_paragraphs_and_explicit_line_breaks() {
+    use ooxmlsdk::sdk::SdkType;
+
+    let source = a::TextBody::from_bytes(
+      b"<a:txBody xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main'>\
+        <a:bodyPr/><a:p><a:pPr lvl='2'/>\
+        <a:r><a:rPr sz='2800'/><a:t>one&#13;\ntwo</a:t></a:r>\
+        <a:br/><a:r><a:t>three\n</a:t></a:r><a:endParaRPr sz='2600'/></a:p></a:txBody>",
+    )
+    .unwrap();
+    let body = TextBody::from_dml(&source);
+    let paragraphs = body.layout_paragraphs();
+
+    assert_eq!(body.paragraphs.len(), 1);
+    assert_eq!(paragraphs.len(), 4);
+    assert!(
+      paragraphs
+        .iter()
+        .all(|paragraph| paragraph.level == Some(2))
+    );
+    assert_eq!(paragraphs[0].runs[0].text, "one");
+    assert!(paragraphs[1].runs.is_empty());
+    assert_eq!(
+      paragraphs[1]
+        .end_paragraph_run_properties
+        .as_ref()
+        .unwrap()
+        .font_size,
+      Some(2800)
+    );
+    assert_eq!(paragraphs[2].runs[0].text, "two");
+    assert_eq!(paragraphs[2].runs[1].kind, TextRunKind::Break);
+    assert_eq!(paragraphs[2].runs[2].text, "three");
+    assert!(paragraphs[3].runs.is_empty());
+    assert_eq!(
+      paragraphs[3]
+        .end_paragraph_run_properties
+        .as_ref()
+        .unwrap()
+        .font_size,
+      Some(2600)
+    );
   }
 }

@@ -1,6 +1,6 @@
 use super::{
-  CrossRunContinuation, InlineCursor, InlineItem, LineShrinkFit, LineSpaceCounter, PageItem,
-  TextMetrics, TextSegment, TextStyle,
+  CrossRunContinuation, InlineCursor, InlineItem, LineShrinkFit, PageItem, TextMetrics,
+  TextSegment, TextStyle,
 };
 
 /// Native Word modes 12/14 admit one additional complete token at the selected
@@ -18,11 +18,9 @@ fn fits_with_tail<'a>(
   if overflow <= 0.0 {
     return true;
   }
-  let mut counter = LineSpaceCounter::default();
   let mut capacity = 0.0;
   let mut trailing = 0.0;
   let mut push = |text: &str, style: &TextStyle| {
-    counter.push_text(text);
     let spaces = text.bytes().filter(|byte| *byte == b' ').count();
     let per_space = if spaces == 0 {
       0.0
@@ -49,7 +47,7 @@ fn fits_with_tail<'a>(
   for (text, style) in tail {
     push(text, style);
   }
-  counter.non_terminal_space_count() > 0 && overflow <= capacity - trailing
+  overflow <= capacity - trailing
 }
 
 /// Retry an authored discretionary prefix, retaining its source operator.

@@ -5,13 +5,12 @@ use super::drawingml::text_body::{TextBody, TextParagraph, TextRun, TextRunKind}
 use super::drawingml::text_list_style::TextListStyle;
 use super::slide::{ShapeLocation, SlidePersist};
 
-const SKIP_PLACEHOLDER_INDEX: u32 = u32::MAX;
+const MASTER_PLACEHOLDER_INDEX: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PptShape {
   pub(crate) shape: Shape,
   pub(crate) shape_location: ShapeLocation,
-  pub(crate) placeholder_reference_path: Option<Vec<usize>>,
 }
 
 impl PptShape {
@@ -21,7 +20,6 @@ impl PptShape {
     Self {
       shape,
       shape_location,
-      placeholder_reference_path: None,
     }
   }
 
@@ -31,110 +29,57 @@ impl PptShape {
     self.shape
   }
 
-  pub(crate) fn apply_placeholder_reference(&mut self, slide_persist: &mut SlidePersist) {
-    let Some(sub_type) = self.shape.sub_type else {
-      return;
-    };
-    if !matches!(
-      self.shape_location,
-      ShapeLocation::Slide | ShapeLocation::Layout
-    ) {
-      return;
-    }
-    if self.shape.sub_type_index == Some(SKIP_PLACEHOLDER_INDEX) {
-      return;
-    }
-    let (first, second) = placeholder_candidates(sub_type);
-    let Some(first) = first else {
-      return;
-    };
-    let candidate_scope = match self.shape_location {
-      ShapeLocation::Layout => PlaceholderCandidateScope::MasterOnly,
-      ShapeLocation::Slide => PlaceholderCandidateScope::InheritedOnly,
-      ShapeLocation::Master => PlaceholderCandidateScope::All,
-    };
-    let Some((path, reference)) = find_placeholder_path(
-      &slide_persist.shapes,
-      first,
-      second,
-      self.shape.sub_type_index,
-      candidate_scope,
-    ) else {
-      return;
-    };
-    self.shape.apply_shape_reference(&reference);
-    self.shape.set_placeholder(reference);
-    mark_referenced(&mut slide_persist.shapes, &path);
-    self.placeholder_reference_path = Some(path);
-  }
+  pub(crate) fn apply_placeholder(
+    &mut self,
+    slide_persist: &mut SlidePersist,
+    placeholder: &p::PlaceholderShape,
+    inherit_text: bool,
+  ) {
+    let sub_type = placeholder.r#type.unwrap_or(p::PlaceholderValues::Object);
+    self.shape.sub_type = Some(sub_type);
+    let index = placeholder
+      .index
+      .filter(|&index| index != MASTER_PLACEHOLDER_INDEX);
+    self.shape.sub_type_index = index;
 
-  pub(crate) fn apply_graphic_placeholder_reference(&mut self, slide_persist: &mut SlidePersist) {
-    let Some(sub_type) = self.shape.sub_type else {
+    let find_by_type = |scope| {
+      let (first, second) = placeholder_candidates(sub_type);
+      find_placeholder_path(&slide_persist.shapes, first, second, index, scope)
+    };
+    let matched = match self.shape_location {
+      ShapeLocation::Master => None,
+      ShapeLocation::Layout => find_by_type(PlaceholderCandidateScope::MasterOnly),
+      ShapeLocation::Slide if slide_persist.is_notes => {
+        find_by_type(PlaceholderCandidateScope::InheritedOnly)
+      }
+      ShapeLocation::Slide if placeholder.index == Some(MASTER_PLACEHOLDER_INDEX) => {
+        // This sentinel selects the slide master's placeholder by type.
+        find_by_type(PlaceholderCandidateScope::MasterOnly)
+      }
+      ShapeLocation::Slide => {
+        // MS-OI29500 §2.1.1127 matches slide placeholders to their layout by
+        // index. The schema default is zero. A same-index slide sibling or
+        // master shape cannot supply the layout's placeholder properties.
+        find_layout_placeholder(&slide_persist.shapes, index.unwrap_or_default())
+      }
+    };
+    let Some((path, reference)) = matched else {
       return;
     };
-    if !matches!(
-      self.shape_location,
-      ShapeLocation::Slide | ShapeLocation::Layout
-    ) {
-      return;
+    if reference.shape_location == Some(ShapeLocation::Layout) && !slide_persist.is_notes {
+      // PowerPoint also uses the matched layout's text role when the slide
+      // declares a conflicting type at this index.
+      self.shape.sub_type = reference.sub_type;
     }
-    if self.shape.sub_type_index == Some(SKIP_PLACEHOLDER_INDEX) {
-      return;
-    }
-    let (first, second) = placeholder_candidates(sub_type);
-    let Some(first) = first else {
-      return;
-    };
-    let candidate_scope = match self.shape_location {
-      ShapeLocation::Layout => PlaceholderCandidateScope::MasterOnly,
-      ShapeLocation::Slide => PlaceholderCandidateScope::InheritedOnly,
-      ShapeLocation::Master => PlaceholderCandidateScope::All,
-    };
-    let Some((path, reference)) = find_placeholder_path(
-      &slide_persist.shapes,
-      first,
-      second,
-      self.shape.sub_type_index,
-      candidate_scope,
-    ) else {
-      return;
-    };
-    // cNvPr/@hidden belongs to the concrete drawing object (ISO/IEC
-    // 29500-1:2016 §20.1.2.2.8). Placeholder geometry/style inheritance must
-    // not make a directly hidden graphic frame visible again.
-    let directly_hidden = self.shape.hidden;
+    // For a graphic frame or picture, keep cNvPr/@hidden and leave the
+    // layout's prompt text on its own placeholder.
+    let directly_hidden = !inherit_text && self.shape.hidden;
     self
       .shape
-      .apply_shape_reference_with_text(&reference, false);
+      .apply_shape_reference_with_text(&reference, inherit_text);
     self.shape.hidden |= directly_hidden;
     self.shape.set_placeholder(reference);
     mark_referenced(&mut slide_persist.shapes, &path);
-  }
-
-  pub(crate) fn inherit_placeholder_type_by_index(&mut self, slide_persist: &SlidePersist) {
-    if self.shape.sub_type.is_some() || self.shape.sub_type_index == Some(SKIP_PLACEHOLDER_INDEX) {
-      return;
-    }
-    let Some(index) = self.shape.sub_type_index else {
-      return;
-    };
-    if let Some(reference) = find_placeholder_by_index(&slide_persist.shapes, index, false) {
-      self.shape.sub_type = reference.sub_type;
-    }
-  }
-
-  pub(crate) fn placeholder_type_by_index(
-    slide_persist: &SlidePersist,
-    index: u32,
-  ) -> Option<p::PlaceholderValues> {
-    find_placeholder_by_index(&slide_persist.shapes, index, false).and_then(|shape| shape.sub_type)
-  }
-
-  pub(crate) fn get_sub_type_text_list_style<'a>(
-    &self,
-    slide_persist: &'a SlidePersist,
-  ) -> Option<&'a TextListStyle> {
-    slide_persist.get_sub_type_text_list_style(self.shape.sub_type)
   }
 
   pub(crate) fn set_text_master_styles(&mut self, slide_persist: &SlidePersist) {
@@ -148,7 +93,7 @@ impl PptShape {
     {
       style.merge_from(theme_style);
     }
-    if let Some(master_style) = self.get_sub_type_text_list_style(slide_persist) {
+    if let Some(master_style) = slide_persist.get_sub_type_text_list_style(self.shape.sub_type) {
       style.merge_from(master_style);
     }
     if let Some(placeholder) = &self.shape.placeholder {
@@ -169,14 +114,9 @@ impl PptShape {
         style.merge_from(placeholder_text_style);
       }
     }
-    if let Some(text_style) = self
-      .shape
-      .text_body
-      .as_ref()
-      .and_then(|text_body| text_body.list_style.as_ref())
-    {
-      style.merge_from(text_style);
-    }
+    // TextBody applies its own list style after the master and placeholder.
+    // Folding it into the master here also would let a local outline level
+    // hide inherited default run properties before the two are combined.
     if !style.is_empty() {
       self.shape.set_master_text_list_style(style);
     }
@@ -240,39 +180,19 @@ fn placeholder_prompt_text(
 
 fn placeholder_candidates(
   sub_type: p::PlaceholderValues,
-) -> (Option<p::PlaceholderValues>, Option<p::PlaceholderValues>) {
-  match sub_type {
-    p::PlaceholderValues::CenteredTitle => (
-      Some(p::PlaceholderValues::CenteredTitle),
-      Some(p::PlaceholderValues::Title),
-    ),
-    p::PlaceholderValues::SubTitle => (
-      Some(p::PlaceholderValues::SubTitle),
-      Some(p::PlaceholderValues::Body),
-    ),
-    p::PlaceholderValues::Object => (
-      Some(p::PlaceholderValues::Object),
-      Some(p::PlaceholderValues::Body),
-    ),
-    p::PlaceholderValues::DateAndTime
-    | p::PlaceholderValues::SlideNumber
-    | p::PlaceholderValues::Footer
-    | p::PlaceholderValues::Header
-    | p::PlaceholderValues::Body
-    | p::PlaceholderValues::Title
-    | p::PlaceholderValues::Chart
-    | p::PlaceholderValues::Table
-    | p::PlaceholderValues::ClipArt
-    | p::PlaceholderValues::Diagram
-    | p::PlaceholderValues::Media
-    | p::PlaceholderValues::SlideImage
-    | p::PlaceholderValues::Picture => (Some(sub_type), None),
-  }
+) -> (p::PlaceholderValues, Option<p::PlaceholderValues>) {
+  let fallback = match sub_type {
+    p::PlaceholderValues::CenteredTitle => Some(p::PlaceholderValues::Title),
+    p::PlaceholderValues::SubTitle | p::PlaceholderValues::Object => {
+      Some(p::PlaceholderValues::Body)
+    }
+    _ => None,
+  };
+  (sub_type, fallback)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PlaceholderCandidateScope {
-  All,
   InheritedOnly,
   MasterOnly,
 }
@@ -280,7 +200,6 @@ enum PlaceholderCandidateScope {
 impl PlaceholderCandidateScope {
   fn accepts(self, location: Option<ShapeLocation>) -> bool {
     match self {
-      Self::All => true,
       Self::InheritedOnly => location != Some(ShapeLocation::Slide),
       Self::MasterOnly => location == Some(ShapeLocation::Master),
     }
@@ -320,7 +239,7 @@ fn find_placeholder_candidates(
 ) {
   for (shape_index, shape) in shapes.iter().enumerate().rev() {
     path.push(shape_index);
-    if scope.accepts(shape.shape_location) {
+    if shape.sub_type.is_some() && scope.accepts(shape.shape_location) {
       add_placeholder_choice(shape, first, second, index, path, choices);
     }
     if !shape.children.is_empty() {
@@ -375,18 +294,20 @@ fn shape_at_path<'a>(shapes: &'a [Shape], path: &[usize]) -> Option<&'a Shape> {
   }
 }
 
-fn find_placeholder_by_index(shapes: &[Shape], index: u32, master_only: bool) -> Option<&Shape> {
-  for shape in shapes.iter().rev() {
-    if shape.sub_type_index == Some(index)
-      && (!master_only || shape.shape_location == Some(ShapeLocation::Master))
+fn find_layout_placeholder(shapes: &[Shape], index: u32) -> Option<(Vec<usize>, Shape)> {
+  // Some authored layouts reuse index zero. PowerPoint takes the first
+  // placeholder with that index in layout order, even when its type differs.
+  shapes.iter().enumerate().find_map(|(position, shape)| {
+    if shape.shape_location == Some(ShapeLocation::Layout)
+      && shape.sub_type.is_some()
+      && shape.sub_type_index.unwrap_or_default() == index
     {
-      return Some(shape);
+      return Some((vec![position], shape.clone()));
     }
-    if let Some(reference) = find_placeholder_by_index(&shape.children, index, master_only) {
-      return Some(reference);
-    }
-  }
-  None
+    let (mut path, reference) = find_layout_placeholder(&shape.children, index)?;
+    path.insert(0, position);
+    Some((path, reference))
+  })
 }
 
 fn mark_referenced(shapes: &mut [Shape], path: &[usize]) {
@@ -400,5 +321,81 @@ fn mark_referenced(shapes: &mut [Shape], path: &[usize]) {
     shape.set_referenced(true);
   } else {
     mark_referenced(&mut shape.children, rest);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::pptx::slide::SlideSize;
+
+  #[test]
+  fn unindexed_layout_placeholder_leaves_ordinary_master_shapes_visible() {
+    let mut slide = SlidePersist::new_layout(
+      "ppt/slideLayouts/slideLayout1.xml".into(),
+      SlideSize {
+        width_pt: 720.0,
+        height_pt: 540.0,
+      },
+    );
+    let mut button = Shape::new(ShapeService::Outliner);
+    button.shape_location = Some(ShapeLocation::Master);
+    slide.shapes.push(button);
+
+    for index in [None, Some(u32::MAX)] {
+      let mut layout_title = PptShape::new(ShapeService::Outliner, ShapeLocation::Layout);
+      layout_title.apply_placeholder(
+        &mut slide,
+        &p::PlaceholderShape {
+          r#type: Some(p::PlaceholderValues::Title),
+          index,
+          ..Default::default()
+        },
+        true,
+      );
+      assert!(layout_title.shape.placeholder.is_none());
+      assert!(!slide.shapes[0].referenced);
+    }
+  }
+
+  #[test]
+  fn omitted_placeholder_type_uses_object_default_before_index_matching() {
+    let mut slide = SlidePersist::new_layout(
+      "ppt/slideLayouts/slideLayout1.xml".to_string(),
+      SlideSize {
+        width_pt: 720.0,
+        height_pt: 540.0,
+      },
+    );
+    let mut body = Shape::new(ShapeService::Outliner);
+    body.shape_location = Some(ShapeLocation::Master);
+    body.sub_type = Some(p::PlaceholderValues::Body);
+    body.sub_type_index = Some(1);
+    let mut date = Shape::new(ShapeService::DateTime);
+    date.shape_location = Some(ShapeLocation::Master);
+    date.sub_type = Some(p::PlaceholderValues::DateAndTime);
+    date.sub_type_index = Some(2);
+    slide.shapes = vec![body, date];
+
+    let mut shape = PptShape::new(ShapeService::Outliner, ShapeLocation::Layout);
+    shape.apply_placeholder(
+      &mut slide,
+      &p::PlaceholderShape {
+        r#type: None,
+        index: Some(2),
+        ..p::PlaceholderShape::default()
+      },
+      true,
+    );
+
+    assert_eq!(shape.shape.sub_type, Some(p::PlaceholderValues::Object));
+    assert_eq!(
+      shape
+        .shape
+        .placeholder
+        .as_deref()
+        .and_then(|placeholder| placeholder.sub_type),
+      Some(p::PlaceholderValues::Body)
+    );
   }
 }

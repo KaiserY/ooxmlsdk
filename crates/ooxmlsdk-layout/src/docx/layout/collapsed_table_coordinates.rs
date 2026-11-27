@@ -11,6 +11,7 @@ pub(super) struct Coordinates {
   dotted_first_row: bool,
   dotted_last_row: bool,
   lower_edge: bool,
+  solid_cell_bounds: bool,
   bitmap_story: bool,
 }
 
@@ -167,12 +168,14 @@ impl Coordinates {
       || inline_collapsed_row_has_vertical_margin_overlap(table, row)
       || row_has_separate_borders(table, row)
       || row.grid_before != 0
-      || row.grid_after != 0
+      // Omitted trailing cells shorten the painted interval without changing
+      // the leading grid origin of a solid rule.
+      || (row.grid_after != 0 && !simple_row(table, row))
     {
       return None;
     }
     let first_row = table.rows.first()?;
-    if first_row.grid_before != 0 || first_row.grid_after != 0 {
+    if first_row.grid_before != 0 || (first_row.grid_after != 0 && !simple_row(table, first_row)) {
       return None;
     }
     let first = vertical_border(table, first_row, 0, true);
@@ -218,6 +221,7 @@ impl Coordinates {
         .last()
         .is_some_and(|last| std::ptr::eq(last, row)),
       lower_edge: false,
+      solid_cell_bounds: false,
       bitmap_story,
     })
   }
@@ -227,6 +231,11 @@ impl Coordinates {
     let numerator = (self.first_grid_twips + local_twips) * 600;
     let local = (numerator + numerator.signum() * 720) / 1440;
     self.body_x - self.leading_half_pixels + local
+  }
+
+  pub(super) fn with_solid_cell_bounds(mut self) -> Self {
+    self.solid_cell_bounds = true;
+    self
   }
 
   pub(super) fn lower_edge(mut self) -> Self {
@@ -253,8 +262,16 @@ impl Coordinates {
     let thickness = paint_width(Some(border));
     let horizontal = (y2 - y1).abs() <= (x2 - x1).abs();
     let rectangle = if horizontal {
-      let left = self.grid_x(x1.min(x2));
-      let right = self.grid_x(x1.max(x2)) + thickness;
+      let (left, right) = if self.solid_cell_bounds {
+        // The caller has resolved the physical crossings into grid-relative
+        // endpoints. Their corners are already included in the interval.
+        (
+          self.grid_x(x1.min(x2)) + self.leading_half_pixels,
+          self.grid_x(x1.max(x2)) + self.leading_half_pixels,
+        )
+      } else {
+        (self.grid_x(x1.min(x2)), self.grid_x(x1.max(x2)) + thickness)
+      };
       let top = wordprocessing_table_device::source_coordinate_precise(
         f64::from(y1) - f64::from(border.width_pt) / 2.0,
       );
@@ -379,6 +396,7 @@ mod tests {
       dotted_first_row: true,
       dotted_last_row: true,
       lower_edge: false,
+      solid_cell_bounds: false,
       bitmap_story: false,
     };
     let mut centres = Vec::new();
@@ -422,6 +440,7 @@ mod tests {
       dotted_first_row: true,
       dotted_last_row: false,
       lower_edge: false,
+      solid_cell_bounds: false,
       bitmap_story: false,
     };
     for (row, top, bottom) in [(0, 221.65, 231.65), (1, 231.65, 241.7)] {
@@ -529,6 +548,7 @@ mod tests {
           dotted_first_row: false,
           dotted_last_row: false,
           lower_edge: false,
+          solid_cell_bounds: false,
           bitmap_story: false,
         };
         for (twips, expected) in [0, 601, 2268, 15138].into_iter().zip(expected_x) {
@@ -550,6 +570,7 @@ mod tests {
       dotted_first_row: false,
       dotted_last_row: false,
       lower_edge: false,
+      solid_cell_bounds: false,
       bitmap_story: false,
     };
     for (source, expected) in [(56.7, 469), (86.75, 719), (170.1, 1414), (813.6, 6777)] {
@@ -571,6 +592,7 @@ mod tests {
         dotted_first_row: true,
         dotted_last_row: false,
         lower_edge: false,
+        solid_cell_bounds: false,
         bitmap_story: true,
       };
       let mut page = empty_page(PageSetup::default(), 0);

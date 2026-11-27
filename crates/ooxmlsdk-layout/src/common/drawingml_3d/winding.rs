@@ -10,57 +10,83 @@ type Edge = [(f32, f32); 2];
 
 pub(super) struct BoundaryWinding {
   edges: Vec<Edge>,
+  buckets: Option<AxisBuckets>,
+}
+
+/// A bounded index of intervals along one axis. Its bins select candidates
+/// without modifying coordinates or crossing predicates.
+pub(super) struct AxisBuckets {
   buckets: Vec<Vec<usize>>,
-  top: f64,
+  origin: f64,
   scale: f64,
 }
 
-impl BoundaryWinding {
-  pub(super) fn new(edges: Vec<Edge>) -> Self {
-    let mut result = Self {
-      edges,
-      buckets: Vec::new(),
-      top: 0.0,
-      scale: 0.0,
-    };
-    if result.edges.len() < 32
-      || result
-        .edges
-        .iter()
-        .flatten()
-        .any(|&(x, y)| !x.is_finite() || !y.is_finite())
-    {
-      return result;
+impl AxisBuckets {
+  pub(super) fn new(
+    count: usize,
+    intervals: impl Iterator<Item = (usize, f32, f32)> + Clone,
+  ) -> Option<Self> {
+    if count < 2 {
+      return None;
     }
-    let (top, bottom) = result.edges.iter().flatten().fold(
+    let (near, far) = intervals.clone().try_fold(
       (f64::INFINITY, f64::NEG_INFINITY),
-      |(top, bottom), &(_, y)| (top.min(f64::from(y)), bottom.max(f64::from(y))),
-    );
-    if bottom <= top {
-      return result;
+      |(near, far), (_, first, last)| {
+        (first.is_finite() && last.is_finite())
+          .then_some((near.min(f64::from(first)), far.max(f64::from(last))))
+      },
+    )?;
+    if far <= near {
+      return None;
     }
-    let count = result.edges.len().div_ceil(16).min(128);
-    result.top = top;
-    result.scale = count as f64 / (bottom - top);
-    result.buckets = vec![Vec::new(); count];
-    for (index, &[first, second]) in result.edges.iter().enumerate() {
-      if first.1 == second.1 {
-        continue;
-      }
-      let first_bucket = result.bucket(first.1.min(second.1));
-      let last_bucket = result.bucket(first.1.max(second.1));
+    let mut result = Self {
+      buckets: vec![Vec::new(); count],
+      origin: near,
+      scale: count as f64 / (far - near),
+    };
+    for (index, first, last) in intervals {
+      let first_bucket = result.bucket(first);
+      let last_bucket = result.bucket(last);
       // Include both endpoints' buckets. The monotone mapping then contains
-      // every intermediate query height; the original half-open Y test below
-      // resolves exact boundary ownership, including bucket boundaries.
+      // every intermediate query coordinate, including bucket boundaries.
       for bucket in &mut result.buckets[first_bucket..=last_bucket] {
         bucket.push(index);
       }
     }
-    result
+    Some(result)
   }
 
-  fn bucket(&self, y: f32) -> usize {
-    (((f64::from(y) - self.top) * self.scale) as usize).min(self.buckets.len() - 1)
+  fn bucket(&self, coordinate: f32) -> usize {
+    (((f64::from(coordinate) - self.origin) * self.scale) as usize).min(self.buckets.len() - 1)
+  }
+
+  pub(super) fn candidates(&self, coordinate: f32) -> Option<&[usize]> {
+    coordinate
+      .is_finite()
+      .then(|| self.buckets[self.bucket(coordinate)].as_slice())
+  }
+}
+
+impl BoundaryWinding {
+  pub(super) fn new(edges: Vec<Edge>) -> Self {
+    let buckets = (edges.len() >= 32
+      && edges
+        .iter()
+        .flatten()
+        .all(|&(x, y)| x.is_finite() && y.is_finite()))
+    .then(|| {
+      AxisBuckets::new(
+        edges.len().div_ceil(16).min(128),
+        edges
+          .iter()
+          .enumerate()
+          .filter_map(|(index, &[first, second])| {
+            (first.1 != second.1).then_some((index, first.1.min(second.1), first.1.max(second.1)))
+          }),
+      )
+    })
+    .flatten();
+    Self { edges, buckets }
   }
 
   pub(super) fn contains(&self, point: (f32, f32)) -> bool {
@@ -68,17 +94,22 @@ impl BoundaryWinding {
   }
 
   pub(super) fn winding(&self, point: (f32, f32)) -> i32 {
-    if self.buckets.is_empty() || !point.1.is_finite() {
-      return self
+    if let Some(candidates) = self
+      .buckets
+      .as_ref()
+      .and_then(|bins| bins.candidates(point.1))
+    {
+      candidates
+        .iter()
+        .map(|&index| edge_winding(&self.edges[index], point))
+        .sum()
+    } else {
+      self
         .edges
         .iter()
         .map(|edge| edge_winding(edge, point))
-        .sum::<i32>();
+        .sum()
     }
-    self.buckets[self.bucket(point.1)]
-      .iter()
-      .map(|&index| edge_winding(&self.edges[index], point))
-      .sum::<i32>()
   }
 }
 

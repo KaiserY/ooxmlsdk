@@ -54,6 +54,8 @@ pub struct LayoutOptions {
   /// `None` retains the existing update behavior. This does not request a
   /// document-open update or provide a clock for date/time fields.
   pub update_fields_at_print: Option<bool>,
+  /// Word PrintHiddenText. An unspecified setting uses the default of off.
+  pub print_hidden_text: Option<bool>,
   /// Local civil time to use when an application explicitly refreshes
   /// unlocked WordprocessingML DATE, TIME, PRINTDATE, and SAVEDATE fields or
   /// generated PresentationML `datetime` text fields. SpreadsheetML formula

@@ -426,7 +426,7 @@ mod tests {
         );
       }
     }
-    assert_eq!(metrics.gdi_bold_outlines.len(), cases.len());
+    assert_eq!(metrics.gdi_bold_outlines.glyphs.len(), cases.len());
   }
 
   #[test]

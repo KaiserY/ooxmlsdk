@@ -75,6 +75,7 @@ fn tokens(instruction: &str, objects: &[InstructionObject]) -> Option<Vec<Vec<Pa
   let mut text = String::new();
   let mut quoted = false;
   let mut text_offset = 0;
+  let mut format_switches = Vec::new();
   let mut characters = instruction.char_indices().peekable();
   let mut objects = objects.iter().peekable();
   while let Some((offset, ch)) = characters.next() {
@@ -96,6 +97,37 @@ fn tokens(instruction: &str, objects: &[InstructionObject]) -> Option<Vec<Vec<Pa
       }
       objects.next();
       continue;
+    }
+    if ch == '\\' {
+      let mut following = characters.clone();
+      let switch = !quoted
+        && text.is_empty()
+        && current.is_empty()
+        && following
+          .next()
+          .is_some_and(|(_, ch)| matches!(ch, '*' | '#' | '@'))
+        && following
+          .next()
+          .is_none_or(|(_, ch)| ch.is_whitespace() || ch == '"');
+      if switch {
+        format_switches.push(out.len());
+      } else if let Some(&(next, escaped)) = characters.peek()
+        && objects
+          .peek()
+          .is_none_or(|object| object.range.start != next)
+      {
+        // Keep the original byte offset for the escaped character's style.
+        if !text.is_empty() {
+          current.push(Part::Text {
+            value: std::mem::take(&mut text),
+            offset: text_offset,
+          });
+        }
+        characters.next();
+        text_offset = next;
+        text.push(escaped);
+        continue;
+      }
     }
     // Word recognizes typographic quote delimiters in the instruction,
     // including guillemets. Nested results bypass this lexical step.
@@ -138,6 +170,20 @@ fn tokens(instruction: &str, objects: &[InstructionObject]) -> Option<Vec<Vec<Pa
   }
   if !current.is_empty() {
     out.push(current);
+  }
+  // General switches and their pictures may occur between IF operands.
+  // A quoted or escaped switch is ordinary branch text.
+  if !format_switches.is_empty() {
+    let mut index = 0;
+    let mut switches = format_switches.into_iter().peekable();
+    let mut skip_argument = false;
+    out.retain(|_| {
+      let switch = switches.next_if_eq(&index).is_some();
+      let keep = !skip_argument && !switch;
+      skip_argument = switch;
+      index += 1;
+      keep
+    });
   }
   Some(out)
 }
@@ -241,13 +287,8 @@ pub(super) fn recover_static_condition(
   let condition = literal(tokens.get(1)?)?;
   if tokens
     .get(2)
-    .and_then(|token| literal(token))
-    .is_some_and(|operator| {
-      matches!(
-        operator.as_str(),
-        "=" | "==" | "<>" | "!=" | "<" | "<=" | ">" | ">="
-      )
-    })
+    .and_then(|token| Comparison::parse(token))
+    .is_some()
   {
     return None;
   }
@@ -293,15 +334,7 @@ pub(super) fn parse(
   // do not feed a nested result back into this argument scanner.
   let left = operand(&tokens[1])?;
   let right = operand(&tokens[3])?;
-  let comparison = match literal(&tokens[2])?.as_str() {
-    "=" | "==" => Comparison::Equal,
-    "<>" | "!=" => Comparison::NotEqual,
-    "<" => Comparison::Less,
-    "<=" => Comparison::LessEqual,
-    ">" => Comparison::Greater,
-    ">=" => Comparison::GreaterEqual,
-    _ => return None,
-  };
+  let comparison = Comparison::parse(&tokens[2])?;
   Some(Field(Rc::new(FieldData {
     left,
     right,
@@ -309,6 +342,52 @@ pub(super) fn parse(
     when_true: content(&tokens[4], style, instruction_styles, hyperlink)?,
     when_false: content(&tokens[5], style, instruction_styles, hyperlink)?,
   })))
+}
+
+impl Comparison {
+  fn parse(token: &[Part]) -> Option<Self> {
+    Some(match literal(token)?.as_str() {
+      "=" | "==" => Comparison::Equal,
+      "<>" | "!=" => Comparison::NotEqual,
+      "<" => Comparison::Less,
+      "<=" => Comparison::LessEqual,
+      ">" => Comparison::Greater,
+      ">=" => Comparison::GreaterEqual,
+      _ => return None,
+    })
+  }
+
+  fn matches(self, left: &str, right: &str) -> Option<bool> {
+    let order = match (left.parse::<f64>(), right.parse::<f64>()) {
+      (Ok(left), Ok(right)) if left.is_finite() && right.is_finite() => left.partial_cmp(&right)?,
+      _ => left.to_lowercase().cmp(&right.to_lowercase()),
+    };
+    Some(match self {
+      Comparison::Equal => order == Ordering::Equal,
+      Comparison::NotEqual => order != Ordering::Equal,
+      Comparison::Less => order == Ordering::Less,
+      Comparison::LessEqual => order != Ordering::Greater,
+      Comparison::Greater => order == Ordering::Greater,
+      Comparison::GreaterEqual => order != Ordering::Less,
+    })
+  }
+}
+
+pub(super) fn literal_result(instruction: &str) -> Option<String> {
+  let args = tokens(instruction, &[])?;
+  let [name, left, operator, right, when_true, rest @ ..] = args.as_slice() else {
+    return None;
+  };
+  if !literal(name)?.eq_ignore_ascii_case("IF") {
+    return None;
+  }
+  if Comparison::parse(operator)?.matches(&literal(left)?, &literal(right)?)? {
+    literal(when_true)
+  } else {
+    rest
+      .first()
+      .map_or_else(|| Some(String::new()), |token| literal(token))
+  }
 }
 
 impl Field {
@@ -326,18 +405,7 @@ impl Field {
     };
     let left = value(&self.0.left)?;
     let right = value(&self.0.right)?;
-    let order = match (left.parse::<f64>(), right.parse::<f64>()) {
-      (Ok(left), Ok(right)) if left.is_finite() && right.is_finite() => left.partial_cmp(&right)?,
-      _ => left.to_lowercase().cmp(&right.to_lowercase()),
-    };
-    let condition = match self.0.comparison {
-      Comparison::Equal => order == Ordering::Equal,
-      Comparison::NotEqual => order != Ordering::Equal,
-      Comparison::Less => order == Ordering::Less,
-      Comparison::LessEqual => order != Ordering::Greater,
-      Comparison::Greater => order == Ordering::Greater,
-      Comparison::GreaterEqual => order != Ordering::Less,
-    };
+    let condition = self.0.comparison.matches(&left, &right)?;
     Some(if condition {
       &self.0.when_true
     } else {

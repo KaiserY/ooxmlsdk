@@ -1,6 +1,9 @@
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
+use std::collections::HashMap;
+
 use super::color::Color;
+use crate::pptx::slide::ImageResource;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FillProperties {
@@ -19,156 +22,90 @@ pub(crate) enum FillKind {
   Solid(Option<Color>),
   Group,
   Gradient(std::boxed::Box<a::GradientFill>),
-  Blip(std::boxed::Box<a::BlipFill>),
+  Blip(Box<BitmapFill>),
   Pattern(std::boxed::Box<a::PatternFill>),
 }
 
-impl FillProperties {
-  pub(crate) fn from_fill_overlay_choice(choice: &a::FillOverlayChoice) -> Self {
-    match choice {
-      a::FillOverlayChoice::NoFill(_) => Self {
-        kind: FillKind::None,
-        placeholder_color: None,
-      },
-      a::FillOverlayChoice::SolidFill(fill) => Self {
-        kind: FillKind::Solid(color_from_solid_fill(fill)),
-        placeholder_color: None,
-      },
-      a::FillOverlayChoice::GradientFill(fill) => Self {
-        kind: FillKind::Gradient(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillOverlayChoice::BlipFill(fill) => Self {
-        kind: FillKind::Blip(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillOverlayChoice::PatternFill(fill) => Self {
-        kind: FillKind::Pattern(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillOverlayChoice::GroupFill => Self {
-        kind: FillKind::Group,
-        placeholder_color: None,
-      },
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BitmapFill {
+  pub(crate) source: a::BlipFill,
+  image: BitmapImage,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum BitmapImage {
+  SlideRelationship,
+  PartRelationship(Option<ImageResource>),
+}
+
+impl BitmapFill {
+  fn lookup<'a>(&self, images: &'a HashMap<String, ImageResource>) -> Option<&'a ImageResource> {
+    images.get(self.source.blip.as_ref()?.embed.as_deref()?)
+  }
+
+  pub(crate) fn image<'a>(
+    &'a self,
+    images: &'a HashMap<String, ImageResource>,
+  ) -> Option<&'a ImageResource> {
+    match &self.image {
+      BitmapImage::SlideRelationship => self.lookup(images),
+      BitmapImage::PartRelationship(image) => image.as_ref(),
     }
   }
+}
+
+impl FillKind {
+  pub(crate) fn bitmap(source: &a::BlipFill) -> Self {
+    Self::Blip(Box::new(BitmapFill {
+      source: source.clone(),
+      image: BitmapImage::SlideRelationship,
+    }))
+  }
+}
+
+// These schema choices all carry the same DrawingML fill alternatives.
+macro_rules! drawingml_fill_choices {
+  ($($method:ident($choice:ident)),+ $(,)?) => {
+    $(
+      pub(crate) fn $method(choice: &a::$choice) -> Self {
+        use a::$choice as Choice;
+        Self {
+          kind: match choice {
+            Choice::NoFill(_) => FillKind::None,
+            Choice::SolidFill(fill) => FillKind::Solid(color_from_solid_fill(fill)),
+            Choice::GradientFill(fill) => FillKind::Gradient(fill.clone()),
+            Choice::BlipFill(fill) => FillKind::bitmap(fill),
+            Choice::PatternFill(fill) => FillKind::Pattern(fill.clone()),
+            Choice::GroupFill => FillKind::Group,
+          },
+          placeholder_color: None,
+        }
+      }
+    )+
+  };
+}
+
+impl FillProperties {
+  pub(crate) fn bind_bitmap(&mut self, images: &HashMap<String, ImageResource>) {
+    if let FillKind::Blip(bitmap) = &mut self.kind {
+      bitmap.image = BitmapImage::PartRelationship(bitmap.lookup(images).cloned());
+    }
+  }
+
+  drawingml_fill_choices!(
+    from_fill_overlay_choice(FillOverlayChoice),
+    from_fill_choice(FillPropertiesChoice),
+    from_fill_style_choice(FillStyleListChoice),
+    from_background_fill_style_choice(BackgroundFillStyleListChoice),
+    from_table_properties_choice(TablePropertiesChoice),
+    from_table_cell_properties_choice(TableCellPropertiesChoice),
+  );
 
   pub(crate) fn from_dml_fill_properties(properties: &a::FillProperties) -> Option<Self> {
-    Some(match properties.fill_properties_choice.as_ref()? {
-      a::FillPropertiesChoice::NoFill(_) => Self {
-        kind: FillKind::None,
-        placeholder_color: None,
-      },
-      a::FillPropertiesChoice::SolidFill(fill) => Self {
-        kind: FillKind::Solid(color_from_solid_fill(fill)),
-        placeholder_color: None,
-      },
-      a::FillPropertiesChoice::GradientFill(fill) => Self {
-        kind: FillKind::Gradient(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillPropertiesChoice::BlipFill(fill) => Self {
-        kind: FillKind::Blip(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillPropertiesChoice::PatternFill(fill) => Self {
-        kind: FillKind::Pattern(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillPropertiesChoice::GroupFill => Self {
-        kind: FillKind::Group,
-        placeholder_color: None,
-      },
-    })
-  }
-
-  pub(crate) fn from_fill_style_choice(choice: &a::FillStyleListChoice) -> Self {
-    match choice {
-      a::FillStyleListChoice::NoFill(_) => Self {
-        kind: FillKind::None,
-        placeholder_color: None,
-      },
-      a::FillStyleListChoice::SolidFill(fill) => Self {
-        kind: FillKind::Solid(color_from_solid_fill(fill)),
-        placeholder_color: None,
-      },
-      a::FillStyleListChoice::GradientFill(fill) => Self {
-        kind: FillKind::Gradient(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillStyleListChoice::BlipFill(fill) => Self {
-        kind: FillKind::Blip(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillStyleListChoice::PatternFill(fill) => Self {
-        kind: FillKind::Pattern(fill.clone()),
-        placeholder_color: None,
-      },
-      a::FillStyleListChoice::GroupFill => Self {
-        kind: FillKind::Group,
-        placeholder_color: None,
-      },
-    }
-  }
-
-  pub(crate) fn from_background_fill_style_choice(
-    choice: &a::BackgroundFillStyleListChoice,
-  ) -> Self {
-    match choice {
-      a::BackgroundFillStyleListChoice::NoFill(_) => Self {
-        kind: FillKind::None,
-        placeholder_color: None,
-      },
-      a::BackgroundFillStyleListChoice::SolidFill(fill) => Self {
-        kind: FillKind::Solid(color_from_solid_fill(fill)),
-        placeholder_color: None,
-      },
-      a::BackgroundFillStyleListChoice::GradientFill(fill) => Self {
-        kind: FillKind::Gradient(fill.clone()),
-        placeholder_color: None,
-      },
-      a::BackgroundFillStyleListChoice::BlipFill(fill) => Self {
-        kind: FillKind::Blip(fill.clone()),
-        placeholder_color: None,
-      },
-      a::BackgroundFillStyleListChoice::PatternFill(fill) => Self {
-        kind: FillKind::Pattern(fill.clone()),
-        placeholder_color: None,
-      },
-      a::BackgroundFillStyleListChoice::GroupFill => Self {
-        kind: FillKind::Group,
-        placeholder_color: None,
-      },
-    }
-  }
-
-  pub(crate) fn from_table_cell_properties_choice(choice: &a::TableCellPropertiesChoice) -> Self {
-    match choice {
-      a::TableCellPropertiesChoice::NoFill(_) => Self {
-        kind: FillKind::None,
-        placeholder_color: None,
-      },
-      a::TableCellPropertiesChoice::SolidFill(fill) => Self {
-        kind: FillKind::Solid(color_from_solid_fill(fill)),
-        placeholder_color: None,
-      },
-      a::TableCellPropertiesChoice::GradientFill(fill) => Self {
-        kind: FillKind::Gradient(fill.clone()),
-        placeholder_color: None,
-      },
-      a::TableCellPropertiesChoice::BlipFill(fill) => Self {
-        kind: FillKind::Blip(fill.clone()),
-        placeholder_color: None,
-      },
-      a::TableCellPropertiesChoice::PatternFill(fill) => Self {
-        kind: FillKind::Pattern(fill.clone()),
-        placeholder_color: None,
-      },
-      a::TableCellPropertiesChoice::GroupFill => Self {
-        kind: FillKind::Group,
-        placeholder_color: None,
-      },
-    }
+    properties
+      .fill_properties_choice
+      .as_ref()
+      .map(Self::from_fill_choice)
   }
 
   pub(crate) fn with_placeholder_color(mut self, placeholder_color: Option<Color>) -> Self {

@@ -17,7 +17,8 @@ const GEOMETRY_TOLERANCE: f32 = 1.0e-5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PathGradientProfile {
-  pub(super) office_fixed_output: bool,
+  pub(super) opaque_vector_gradients: bool,
+  pub(super) office_document: Option<crate::PdfDocumentKind>,
   pub(super) raster_sampling: PathGradientRasterSampling,
 }
 
@@ -53,7 +54,7 @@ pub(super) fn resolve(
     return Ok(PathGradientResolution::Raster);
   }
 
-  let (focus_x, focus_y, focus_radius) = if profile.office_fixed_output {
+  let (focus_x, focus_y, focus_radius) = if profile.office_document.is_some() {
     // PowerPoint 16.0.20326 emits the same centred, zero-radius Type 3
     // shading for an 11-case fillToRect position/size matrix. Independent
     // Word, Excel, print, and screen goldens use the same fixed-output shape.
@@ -95,7 +96,7 @@ pub(super) fn resolve(
   // A Type 3 shading does not cover every ray when the focal circle extends
   // outside the outer circle. The bounded sampler remains exact for that
   // legal DrawingML geometry.
-  if !profile.office_fixed_output
+  if profile.office_document.is_none()
     && (focus.x - outer.x).hypot(focus.y - outer.y) + focus_radius
       >= outer_radius - GEOMETRY_TOLERANCE * outer_radius.max(1.0)
   {
@@ -145,7 +146,14 @@ pub(super) fn rasterize(
       let color = sample(stops, position);
       rgb.extend_from_slice(&color.rgb);
       if let Some(alpha) = &mut alpha {
-        alpha.push(color.alpha);
+        // Word stores the VML shape mask on a four-bit coverage lattice.
+        alpha.push(
+          if path.context == common::GradientPathContext::WordVmlShape {
+            (color.alpha >> 4) * 17
+          } else {
+            color.alpha
+          },
+        );
       }
     }
   }

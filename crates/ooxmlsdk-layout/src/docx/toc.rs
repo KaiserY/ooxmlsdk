@@ -666,6 +666,13 @@ struct StoryScan {
   caret_reference_bookmarks: HashSet<String>,
 }
 
+impl StoryScan {
+  fn has_bookmark_lookup(&self) -> bool {
+    // Word excludes the exact navigation mark _GoBack even with ShowHidden.
+    self.bookmark_names.iter().any(|name| name != "_GoBack")
+  }
+}
+
 #[derive(Clone, Debug)]
 struct OpenStoryField {
   start_ordinal: usize,
@@ -1103,6 +1110,7 @@ pub(super) fn refresh_tables_of_contents(
   // references, including those outside the TOC, read its existing layout;
   // the printed replacement and bookmark navigation use the new story.
   // Preserve that story before resolving missing PAGEREFs into diagnostics.
+  let mut has_bookmark_lookup = scan.has_bookmark_lookup();
   let mut source_sections = scan
     .toc_spans
     .iter()
@@ -1110,10 +1118,7 @@ pub(super) fn refresh_tables_of_contents(
       styles.import_settings.refresh_field_at_print("TOC")
         && !span.locked
         && !span.inserted
-        && matches!(
-          toc_span_page_reference_cache(&scan, span),
-          TocPageReferenceCache::Absent | TocPageReferenceCache::Missing
-        )
+        && toc_span_page_reference_cache(&scan, span).rebuilds_at_print(span, has_bookmark_lookup)
         && collect_toc_entry_sources(sections, &scan, span, styles)
           .iter()
           .any(|entry| !entry.omit_page_number || has_external_page_references)
@@ -1136,6 +1141,7 @@ pub(super) fn refresh_tables_of_contents(
     refreshed_scan
       .bookmark_names
       .extend(body_level_bookmarks.iter().cloned());
+    has_bookmark_lookup = refreshed_scan.has_bookmark_lookup();
     refreshed_scan
   } else {
     scan
@@ -1177,10 +1183,6 @@ pub(super) fn refresh_tables_of_contents(
   let mut replacements = Vec::new();
   let mut text_metrics = crate::text_metrics::TextMetrics::new();
   let mut needs_source_pagination = false;
-  // _GoBack is Word's navigation metadata, absent even from Bookmarks with
-  // ShowHidden=true. Native case/range controls retain _goback/_GoBack2 as
-  // real lookup entries, so this special identity is deliberately exact.
-  let has_bookmark_lookup = scan.bookmark_names.iter().any(|name| name != "_GoBack");
 
   for span in &scan.toc_spans {
     normalize_cached_toc_hyperlink_style(sections, &scan, span, styles);
@@ -1197,32 +1199,20 @@ pub(super) fn refresh_tables_of_contents(
     if span.locked || !styles.import_settings.refresh_field_at_print("TOC") {
       continue;
     }
-    let has_empty_result_placeholder = toc_span_has_empty_result_placeholder(sections, &scan, span);
-    // Word updates a cached TOC's page references during fixed-format export.
-    // If a cached entry has lost its bookmark and current heading sources
-    // exist, that page-number update rebuilds the outer TOC. Missing lookup
-    // in an existing bookmark table also invalidates an obsolete source list,
-    // even when no eligible entries remain. An absent bookmark table is a
-    // distinct lookup state: its empty-source cache can print PAGEREF errors.
-    // Valid PAGEREF caches and references outside the TOC retain their behavior;
-    // the enclosing field lock above remains authoritative.
     let page_references = toc_span_page_reference_cache(&scan, span);
-    let has_missing_page_reference = page_references == TocPageReferenceCache::Missing;
-    let no_page_references = page_references == TocPageReferenceCache::Absent && !span.inserted;
-    let mut clean_empty_result = no_page_references;
-    let mut entries = (has_missing_page_reference || no_page_references)
-      .then(|| collect_toc_entry_sources(sections, &scan, span, styles));
-    // Native unrelated/partly-valid/all-valid bookmark controls distinguish
-    // lookup availability from the TOC's own entry count. This applies to
-    // ordinary and caption TOCs; locks and print-off remain above this path.
-    let rebuild_print_cache = no_page_references
-      || (has_missing_page_reference && has_bookmark_lookup)
-      || entries.as_ref().is_some_and(|entries| !entries.is_empty());
+    let rebuild_print_cache = page_references.rebuilds_at_print(span, has_bookmark_lookup);
+    if page_references == TocPageReferenceCache::Missing && !rebuild_print_cache {
+      // Word retains this result even with w:dirty or w:updateFields. The
+      // nested PAGEREFs have already resolved their own errors or locks.
+      continue;
+    }
+    let has_empty_result_placeholder = toc_span_has_empty_result_placeholder(sections, &scan, span);
+    let mut clean_empty_result = page_references == TocPageReferenceCache::Absent && !span.inserted;
     // A dirty outer TOC with valid cached PAGEREFs still receives only the
     // print-time page-number update. Native dirty/clean cache controls keep
     // its title text and paragraph boundaries; a full update is a separate
     // operation. Missing/absent references retain the reconstruction above.
-    if (!span.dirty || page_references == TocPageReferenceCache::Valid)
+    let mut entries = if (!span.dirty || page_references == TocPageReferenceCache::Valid)
       && !update_fields_on_open
       && !has_empty_result_placeholder
       && !rebuild_print_cache
@@ -1231,28 +1221,19 @@ pub(super) fn refresh_tables_of_contents(
       // current UI resource (sdt-before-table.docx). This does not authorize
       // rebuilding other clean caches, including an obsolete empty diagnostic
       // for which headings now exist.
-      let current_entries = entries
-        .take()
-        .unwrap_or_else(|| collect_toc_entry_sources(sections, &scan, span, styles));
-      if toc_span_has_cached_empty_diagnostic(sections, &scan, span) {
-        if !current_entries.is_empty() {
-          continue;
-        }
-      } else if current_entries.is_empty() && toc_span_has_clean_empty_result(sections, &scan, span)
-      {
-        // Word still materializes the ordinary sentence-case result when a
-        // whole-paragraph TOC has neither a cached result nor any eligible
-        // source entry (group-spt202.docx). If entries do exist, an empty
-        // clean cache remains authoritative until an update is requested.
-        clean_empty_result = true;
-      } else {
+      let cached_diagnostic = toc_span_has_cached_empty_diagnostic(sections, &scan, span);
+      if !cached_diagnostic && !toc_span_has_clean_empty_result(sections, &scan, span) {
         continue;
       }
-      entries = Some(current_entries);
-    }
-
-    let mut entries =
-      entries.unwrap_or_else(|| collect_toc_entry_sources(sections, &scan, span, styles));
+      let entries = collect_toc_entry_sources(sections, &scan, span, styles);
+      if !entries.is_empty() {
+        continue;
+      }
+      clean_empty_result = !cached_diagnostic;
+      entries
+    } else {
+      collect_toc_entry_sources(sections, &scan, span, styles)
+    };
     needs_source_pagination |= !span.inserted
       && rebuild_print_cache
       && entries
@@ -3291,6 +3272,18 @@ enum TocPageReferenceCache {
   Missing,
 }
 
+impl TocPageReferenceCache {
+  fn rebuilds_at_print(self, span: &TocSpan, has_bookmark_lookup: bool) -> bool {
+    match self {
+      Self::Absent => !span.inserted,
+      // Without a lookup table Word prints the cached titles and the
+      // individual PAGEREF diagnostics, even when current headings exist.
+      Self::Missing => has_bookmark_lookup || span.inserted,
+      Self::Valid => false,
+    }
+  }
+}
+
 fn toc_span_page_reference_cache(scan: &StoryScan, span: &TocSpan) -> TocPageReferenceCache {
   let mut result = TocPageReferenceCache::Absent;
   for field in scan.fields.iter().filter(|field| {
@@ -4937,7 +4930,14 @@ mod tests {
 
   #[test]
   fn print_reconstruction_retains_the_cached_story_and_generated_bookmark_identity() {
-    for policy in ["absent", "missing", "locked", "inserted", "no-pages"] {
+    for policy in [
+      "absent",
+      "missing",
+      "missing-without-lookup",
+      "locked",
+      "inserted",
+      "no-pages",
+    ] {
       let mut cached = test_paragraph("OLD CACHE 9");
       cached.field_events = vec![
         ParagraphFieldEvent::Begin {
@@ -4953,7 +4953,7 @@ mod tests {
         ParagraphFieldEvent::Separate { style: None },
         ParagraphFieldEvent::Content,
       ];
-      if policy == "missing" {
+      if matches!(policy, "missing" | "missing-without-lookup") {
         cached.field_events.extend([
           ParagraphFieldEvent::Begin {
             locked: false,
@@ -4974,12 +4974,17 @@ mod tests {
         Block::paragraph(cached),
         Block::paragraph(heading),
       ])];
+      let bookmarks = if policy == "missing" {
+        HashSet::from(["Unrelated".into()])
+      } else {
+        HashSet::new()
+      };
       let source = super::refresh_tables_of_contents(
         &mut sections,
         &StylesCatalog::default(),
         false,
         Some("en-US"),
-        &HashSet::new(),
+        &bookmarks,
       );
       if !matches!(policy, "absent" | "missing") {
         assert!(
@@ -5433,13 +5438,15 @@ mod tests {
 
   #[test]
   fn cached_toc_with_missing_page_reference_rebuilds_only_its_unlocked_owner() {
-    for (valid, outer_locked, nested_locked, outside, has_sources, rebuilds) in [
-      (false, false, false, false, true, true),
-      (true, false, false, false, true, false),
-      (false, true, false, false, true, false),
-      (false, false, true, false, true, true),
-      (false, false, false, true, true, false),
-      (false, false, false, false, false, false),
+    for (bookmark, outer_locked, nested_locked, outside, has_sources, rebuilds) in [
+      (Some("Unrelated"), false, false, false, true, true),
+      (None, false, false, false, true, false),
+      (Some("_GoBack"), false, false, false, true, false),
+      (Some("tArGeT"), false, false, false, true, false),
+      (Some("Unrelated"), true, false, false, true, false),
+      (Some("Unrelated"), false, true, false, true, true),
+      (Some("Inner"), false, false, true, true, false),
+      (None, false, false, false, false, false),
     ] {
       let mut cached = test_paragraph("Cached entry");
       cached.field_events = vec![
@@ -5480,11 +5487,11 @@ mod tests {
       let mut heading = test_paragraph("Current heading");
       heading.format.style_outline_level = Some(0);
       heading.format.outline_level = Some(0);
-      if valid || outside {
+      if let Some(name) = bookmark {
         heading.field_events = vec![
           ParagraphFieldEvent::BookmarkStart {
             id: "1".to_string(),
-            name: if outside { "Inner" } else { "tArGeT" }.to_string(),
+            name: name.into(),
           },
           ParagraphFieldEvent::Content,
           ParagraphFieldEvent::BookmarkEnd {
@@ -5510,7 +5517,7 @@ mod tests {
       assert_eq!(
         text.starts_with("Current heading"),
         rebuilds,
-        "valid={valid}, outer={outer_locked}, nested={nested_locked}, outside={outside}, sources={has_sources}"
+        "bookmark={bookmark:?}, outer={outer_locked}, nested={nested_locked}, outside={outside}, sources={has_sources}"
       );
       assert_eq!(text.starts_with("Cached entry"), !rebuilds);
     }
@@ -5608,6 +5615,15 @@ mod tests {
         let mut heading = test_paragraph("Current heading");
         heading.format.style_outline_level = Some(0);
         heading.format.outline_level = Some(0);
+        heading
+          .field_events
+          .push(ParagraphFieldEvent::BookmarkStart {
+            id: "4".into(),
+            name: "CurrentSection".into(),
+          });
+        heading
+          .field_events
+          .push(ParagraphFieldEvent::BookmarkEnd { id: "4".into() });
         let mut sections = vec![default_section(vec![
           Block::paragraph(cached),
           Block::paragraph(heading),

@@ -17,7 +17,6 @@ use crate::pptx::chart::word_pie_shadow::{MODEL_RADIUS, SHADOW_SUPPORT_OUTSET};
 use image::{Rgba, RgbaImage};
 
 const TEXTURE_SIZE: u32 = 512;
-const MODEL_EXTENT: f64 = 2.0 * (MODEL_RADIUS + SHADOW_SUPPORT_OUTSET);
 
 pub(super) struct ImagePlane {
   vertices: [Vertex; 4],
@@ -101,26 +100,29 @@ pub(super) fn lower(
   let Some(shadow) = selected else {
     return Ok(None);
   };
-  // This shared circle owns a complete, opaque, un-exploded perspective pie.
-  // Mixed point effects, transparent casters and pens keep their prior path.
+  // A uniform shadow lies under the full set of opaque sectors in their
+  // own translated model positions. Project its plane once with the body.
   if missing
     || projector.parallel
     || projector.sine <= f64::EPSILON
     || (slices.iter().map(|slice| slice.sweep).sum::<f32>() - std::f32::consts::TAU).abs() > 0.0001
     || slices.iter().any(|slice| {
-      slice.perspective_plane_offset != (0.0, 0.0)
-        || style.point_styles.get(slice.index).is_some_and(|paint| {
-          matches!(
-            paint.fill,
-            ShapeStyleValue::NoPaint | ShapeStyleValue::Paint(Fill::None)
-          ) || matches!(paint.stroke, ShapeStyleValue::Paint(_))
-        })
+      style.point_styles.get(slice.index).is_some_and(|paint| {
+        matches!(
+          paint.fill,
+          ShapeStyleValue::NoPaint | ShapeStyleValue::Paint(Fill::None)
+        ) || matches!(paint.stroke, ShapeStyleValue::Paint(_))
+      })
     })
   {
     return Err(());
   }
-  let image = texture(shadow).ok_or(())?;
-  let radius = (MODEL_RADIUS + SHADOW_SUPPORT_OUTSET) / MODEL_RADIUS;
+  let explosion = slices
+    .iter()
+    .map(|slice| slice.explosion)
+    .fold(0.0, f32::max);
+  let radius = 1.0 + f64::from(explosion) + SHADOW_SUPPORT_OUTSET / MODEL_RADIUS;
+  let image = texture(shadow, slices, radius, explosion > 0.0).ok_or(())?;
   let vertices = [
     ([-radius, -radius], [0.0, 0.0]),
     ([radius, -radius], [1.0, 0.0]),
@@ -136,11 +138,35 @@ pub(super) fn lower(
   Ok(Some(ImagePlane { vertices, image }))
 }
 
-fn texture(shadow: Shadow) -> Option<RgbaImage> {
+fn texture(
+  shadow: Shadow,
+  slices: &[RadialSlice],
+  radius: f64,
+  exploded: bool,
+) -> Option<RgbaImage> {
   let mut source = tiny_skia::Pixmap::new(TEXTURE_SIZE, TEXTURE_SIZE)?;
-  let scale = f64::from(TEXTURE_SIZE) / MODEL_EXTENT;
+  let model_scale = f64::from(TEXTURE_SIZE) / (2.0 * radius * MODEL_RADIUS);
+  let pie_radius = (MODEL_RADIUS * model_scale) as f32;
   let center = TEXTURE_SIZE as f32 * 0.5;
-  let path = tiny_skia::PathBuilder::from_circle(center, center, (MODEL_RADIUS * scale) as f32)?;
+  let path = if exploded {
+    let mut path = tiny_skia::PathBuilder::new();
+    for slice in slices {
+      let x = center + pie_radius * slice.perspective_plane_offset.0;
+      let y = center + pie_radius * slice.perspective_plane_offset.1;
+      path.move_to(x, y);
+      let steps = (slice.sweep.abs() / super::word_chart_lathe_maximum_step(1.0)).ceil() as usize;
+      for (_, point) in super::pie_ring(slice.start_angle, slice.sweep, steps.max(1)) {
+        path.line_to(
+          x + pie_radius * point[0] as f32,
+          y + pie_radius * point[1] as f32,
+        );
+      }
+      path.close();
+    }
+    path.finish()?
+  } else {
+    tiny_skia::PathBuilder::from_circle(center, center, pie_radius)?
+  };
   let mut paint = tiny_skia::Paint::default();
   paint.set_color_rgba8(255, 255, 255, 255);
   source.fill_path(
@@ -151,14 +177,14 @@ fn texture(shadow: Shadow) -> Option<RgbaImage> {
     None,
   );
   let mut image = RgbaImage::from_raw(TEXTURE_SIZE, TEXTURE_SIZE, source.take())?;
-  blur_texture(&mut image, shadow);
+  blur_texture(&mut image, shadow, model_scale as f32);
   Some(image)
 }
 
-fn blur_texture(image: &mut RgbaImage, shadow: Shadow) {
+fn blur_texture(image: &mut RgbaImage, shadow: Shadow, model_scale: f32) {
   // The parsed radius is in 96-DPI pixels. Native source geometry is in
   // model units, independently of the chart's output DPI and fitted camera.
-  let radius_px = shadow.radius_px * 72.0 / 96.0 * (f64::from(TEXTURE_SIZE) / MODEL_EXTENT) as f32;
+  let radius_px = shadow.radius_px * 72.0 / 96.0 * model_scale;
   let effect = ImageEffectContainer {
     kind: ImageEffectContainerKind::Sibling,
     effects: vec![ImageEffect::Glow {
@@ -309,7 +335,7 @@ mod tests {
           alpha: 89,
         },
       };
-      blur_texture(&mut image, shadow);
+      blur_texture(&mut image, shadow, 512.0 / 212.0);
       let actual: [u8; 6] = std::array::from_fn(|i| image.get_pixel(498 + i as u32, 8)[3]);
       assert_eq!(actual, expected);
     }

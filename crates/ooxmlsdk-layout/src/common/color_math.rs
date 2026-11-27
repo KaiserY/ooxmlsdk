@@ -1,6 +1,20 @@
 use color::{ColorSpace, Hsl, OpaqueColor, Srgb};
 use ooxmlsdk::units::DRAWINGML_PERCENT_SCALE;
 
+/// Reads the straight RGB of a GDI+ premultiplied bitmap pixel.
+/// GDI+ truncates its Q15 reciprocal before multiplying each channel.
+#[doc(hidden)]
+pub fn gdiplus_unassociate_rgb(rgb: [u8; 3], alpha: u8) -> [u8; 3] {
+  let reciprocal = (255_u32 << 15).checked_div(u32::from(alpha)).unwrap_or(0);
+  rgb.map(|c| {
+    if c > alpha {
+      255
+    } else {
+      ((u32::from(c) * reciprocal) >> 15) as u8
+    }
+  })
+}
+
 /// Shared color-space representation used only after OOXML integer values have
 /// crossed their schema/Office compatibility boundary.
 ///

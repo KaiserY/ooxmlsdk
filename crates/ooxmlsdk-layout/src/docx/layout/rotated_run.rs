@@ -44,7 +44,7 @@ pub(super) fn metrics(
   crate::docx::quantize_word_fixed_output_text_style(&mut physical_style);
   // Reuse the established GDI quarter-turn 1/64-em reserves without changing
   // the physical font cache or the glyph metrics used by the PDF writer.
-  let font = text_metrics.rotated_cell_line_vertical_metrics(Some(text), &physical_style);
+  let font = text_metrics.rotated_line_vertical_metrics(Some(text), &physical_style);
   let inline_width_pt = crate::units::quantize_points_to_office_print_grid(font.line_height_pt());
   let source_ascent_pt =
     crate::units::quantize_points_to_office_print_grid(font.directwrite_baseline_offset_pt);

@@ -3,19 +3,29 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use crate::model::ImageCrop;
 use crate::units;
 
+pub(crate) fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+  jpeg_dimensions(data).or_else(|| {
+    image::ImageReader::new(std::io::Cursor::new(data))
+      .with_guessed_format()
+      .ok()?
+      .into_dimensions()
+      .ok()
+  })
+}
+
 /// Physical size of an image tile. JPEG/JFIF density overrides the CSS-pixel
 /// fallback; Word's VML tiles and PowerPoint's DrawingML tiles both use it.
 pub(crate) fn natural_size_pt(data: &[u8]) -> Option<(f32, f32)> {
-  let image = image::load_from_memory(data).ok()?;
+  let (width, height) = raster_dimensions(data)?;
   if let Some((horizontal_dpi, vertical_dpi)) = jpeg_density_dpi(data) {
     return Some((
-      image.width() as f32 * units::POINTS_PER_INCH / horizontal_dpi,
-      image.height() as f32 * units::POINTS_PER_INCH / vertical_dpi,
+      width as f32 * units::POINTS_PER_INCH / horizontal_dpi,
+      height as f32 * units::POINTS_PER_INCH / vertical_dpi,
     ));
   }
   Some((
-    image.width() as f32 * units::POINTS_PER_CSS_PIXEL,
-    image.height() as f32 * units::POINTS_PER_CSS_PIXEL,
+    width as f32 * units::POINTS_PER_CSS_PIXEL,
+    height as f32 * units::POINTS_PER_CSS_PIXEL,
   ))
 }
 
@@ -100,30 +110,13 @@ pub(crate) struct ImageTilePlacement {
   pub(crate) flip_vertical: bool,
 }
 
-/// Expands a DrawingML bitmap tile into clipped page-space placements.
-///
-/// The tile origin is anchored by `algn`, then shifted by `tx`/`ty`. Alternating
-/// flips use the logical row and column relative to that authored origin, so
-/// clipping the first visible tile does not restart the flip sequence.
-pub(crate) fn placements(
+/// Page-space anchor and signed cell extents for the authored tile.
+pub(crate) fn tile_geometry(
   frame: (f32, f32, f32, f32),
-  natural_size_pt: (f32, f32),
+  source_size: (f32, f32),
   tile: &a::Tile,
-  source_crop: ImageCrop,
-  limit: usize,
-) -> Vec<ImageTilePlacement> {
+) -> (f32, f32, f32, f32) {
   let (frame_x, frame_y, frame_width, frame_height) = frame;
-  if frame_width <= f32::EPSILON || frame_height <= f32::EPSILON || limit == 0 {
-    return Vec::new();
-  }
-  // MS-OI29500 §20.1.8.55: negative srcRect values are outsets only for
-  // non-tiled BLIPs. A tiled fill clamps those edges to the source boundary.
-  let source_crop = ImageCrop {
-    left: source_crop.left.max(0.0),
-    top: source_crop.top.max(0.0),
-    right: source_crop.right.max(0.0),
-    bottom: source_crop.bottom.max(0.0),
-  };
   let scale_x = tile
     .horizontal_ratio
     .as_ref()
@@ -134,11 +127,8 @@ pub(crate) fn placements(
     .as_ref()
     .map(|value| value.as_ratio() as f32)
     .unwrap_or(1.0);
-  // ECMA-376 §20.1.8.58 defines sx/sy over srcRect, not the uncropped BLIP.
-  let source_width_ratio = (1.0 - source_crop.left - source_crop.right).max(0.0);
-  let source_height_ratio = (1.0 - source_crop.top - source_crop.bottom).max(0.0);
-  let tile_width = (natural_size_pt.0 * source_width_ratio * scale_x.abs()).max(0.01);
-  let tile_height = (natural_size_pt.1 * source_height_ratio * scale_y.abs()).max(0.01);
+  let tile_width = (source_size.0 * scale_x.abs()).max(0.01);
+  let tile_height = (source_size.1 * scale_y.abs()).max(0.01);
   let alignment = tile.alignment.unwrap_or_default();
   let anchor_x = match alignment {
     a::RectangleAlignmentValues::TopLeft
@@ -172,6 +162,50 @@ pub(crate) fn placements(
       .vertical_offset
       .map(|value| units::emu_to_points(value.to_emu()))
       .unwrap_or_default();
+  (
+    origin_x,
+    origin_y,
+    tile_width.copysign(scale_x),
+    tile_height.copysign(scale_y),
+  )
+}
+
+/// Expands a DrawingML bitmap tile into clipped page-space placements.
+///
+/// The tile origin is anchored by `algn`, then shifted by `tx`/`ty`. Alternating
+/// flips use the logical row and column relative to that authored origin, so
+/// clipping the first visible tile does not restart the flip sequence.
+pub(crate) fn placements(
+  frame: (f32, f32, f32, f32),
+  natural_size_pt: (f32, f32),
+  tile: &a::Tile,
+  source_crop: ImageCrop,
+  limit: usize,
+) -> Vec<ImageTilePlacement> {
+  let (frame_x, frame_y, frame_width, frame_height) = frame;
+  if frame_width <= f32::EPSILON || frame_height <= f32::EPSILON || limit == 0 {
+    return Vec::new();
+  }
+  // MS-OI29500 §20.1.8.55: negative srcRect values are outsets only for
+  // non-tiled BLIPs. A tiled fill clamps those edges to the source boundary.
+  let source_crop = ImageCrop {
+    left: source_crop.left.max(0.0),
+    top: source_crop.top.max(0.0),
+    right: source_crop.right.max(0.0),
+    bottom: source_crop.bottom.max(0.0),
+  };
+  // ECMA-376 §20.1.8.58 defines sx/sy over srcRect, not the uncropped BLIP.
+  let source_width_ratio = (1.0 - source_crop.left - source_crop.right).max(0.0);
+  let source_height_ratio = (1.0 - source_crop.top - source_crop.bottom).max(0.0);
+  let (origin_x, origin_y, signed_width, signed_height) = tile_geometry(
+    frame,
+    (
+      natural_size_pt.0 * source_width_ratio,
+      natural_size_pt.1 * source_height_ratio,
+    ),
+    tile,
+  );
+  let (tile_width, tile_height) = (signed_width.abs(), signed_height.abs());
   let first_column = ((frame_x - origin_x) / tile_width).floor() as i64;
   let first_row = ((frame_y - origin_y) / tile_height).floor() as i64;
   let columns = ((frame_x + frame_width - (origin_x + first_column as f32 * tile_width))
@@ -222,8 +256,8 @@ pub(crate) fn placements(
         width_pt: visible_right - visible_left,
         height_pt: visible_bottom - visible_top,
         crop,
-        flip_horizontal: horizontal_alternate ^ (scale_x < 0.0),
-        flip_vertical: vertical_alternate ^ (scale_y < 0.0),
+        flip_horizontal: horizontal_alternate ^ (signed_width < 0.0),
+        flip_vertical: vertical_alternate ^ (signed_height < 0.0),
       });
     }
   }

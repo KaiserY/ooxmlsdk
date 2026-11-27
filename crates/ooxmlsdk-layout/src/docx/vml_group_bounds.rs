@@ -1,4 +1,4 @@
-//! Device enclosures of fixed-size floating VML groups.
+//! Device enclosures of positioned and inline VML groups.
 
 use super::*;
 
@@ -20,8 +20,16 @@ pub(super) fn resolve(group: &v::Group, inlines: &[InlineItem]) -> Option<Floati
   {
     return None;
   }
-  plain_path_group_extent(group, inlines, style, width_pt, height_pt)
-    .or_else(|| positioned_group_extent(style, inlines, width_pt, height_pt))
+  plain_path_group_extent(group, inlines, style, width_pt, height_pt).or_else(|| {
+    let (InlineItem::Shape(frame), children) = inlines.split_last()? else {
+      return None;
+    };
+    let ImagePlacement::Floating(root) = frame.placement else {
+      return None;
+    };
+    let outsets = positioned_group_outsets(style, root, children, width_pt, height_pt)?;
+    Some(group_extent(root, width_pt, height_pt, outsets))
+  })
 }
 
 fn plain_path_group_extent(
@@ -147,35 +155,19 @@ fn plain_path_group_extent(
     bounds.y1.ceil() * grid - top - f64::from(height_pt),
   ]
   .map(|value| value.max(0.0) as f32);
-  Some(FloatingAlignmentExtent {
-    vml_child_resize: Default::default(),
-    width_pt,
-    height_pt,
-    vml_auto_fit_resolved: false,
-    wordprocessing_effect_extent_pt: None,
-    vml_path_effect_extent_pt: Some(outsets),
-    relative_width_to: None,
-    relative_width_pct: None,
-    relative_height_to: None,
-    relative_height_pct: None,
-  })
+  Some(group_extent(root, width_pt, height_pt, outsets))
 }
 
 // Absolute offsets, percentages and alignment address the outer OfficeArt
 // enclosure. The authored offsets supply its 96-dpi measurement phase.
 // A nested child's coordinates here are already in the root viewport.
-fn positioned_group_extent(
+fn positioned_group_outsets(
   style: VmlImageStyle,
-  inlines: &[InlineItem],
+  root: FloatingImagePlacement,
+  children: &[InlineItem],
   width_pt: f32,
   height_pt: f32,
-) -> Option<FloatingAlignmentExtent> {
-  let (InlineItem::Shape(frame), children) = inlines.split_last()? else {
-    return None;
-  };
-  let ImagePlacement::Floating(root) = frame.placement else {
-    return None;
-  };
+) -> Option<[f32; 4]> {
   let mut outsets = [0.0_f32; 4];
   for item in children {
     let InlineItem::Shape(shape) = item else {
@@ -203,14 +195,47 @@ fn positioned_group_extent(
       stroke.width_pt.max(units::POINTS_PER_CSS_PIXEL)
     });
     let (x, y) = child_offset(shape, root, width_pt, height_pt);
+    let grid = f64::from(units::POINTS_PER_CSS_PIXEL);
+    let transform = Affine::scale(1.0 / grid)
+      * Affine::translate((
+        f64::from(style.horizontal_offset_pt + x),
+        f64::from(style.vertical_offset_pt + y),
+      ));
+    let mut include = |bounds: kurbo::Rect, stroked: bool| {
+      let axis = |near: f64, far: f64| {
+        let (near, far) = if stroked {
+          (near.floor(), far.ceil())
+        } else {
+          let near = near.round();
+          let far = far.round();
+          // An unstroked inline group child occupies at least one device
+          // pixel on each axis, even with both fill and stroke switched off.
+          (
+            near,
+            if style.absolute_position {
+              far
+            } else {
+              far.max(near + 1.0)
+            },
+          )
+        };
+        (near * grid, far * grid)
+      };
+      let (x0, x1) = axis(bounds.x0, bounds.x1);
+      let (y0, y1) = axis(bounds.y0, bounds.y1);
+      let left = f64::from(style.horizontal_offset_pt);
+      let top = f64::from(style.vertical_offset_pt);
+      for (extent, candidate) in outsets.iter_mut().zip([
+        left - x0,
+        top - y0,
+        x1 - left - f64::from(width_pt),
+        y1 - top - f64::from(height_pt),
+      ]) {
+        *extent = extent.max(candidate as f32);
+      }
+    };
     // Curves and mitered joins can extend beyond the authored rectangle.
     if let InlineShapeGeometry::Path { paths, .. } = &shape.geometry {
-      let grid = f64::from(units::POINTS_PER_CSS_PIXEL);
-      let transform = Affine::scale(1.0 / grid)
-        * Affine::translate((
-          f64::from(style.horizontal_offset_pt + x),
-          f64::from(style.vertical_offset_pt + y),
-        ));
       for path in paths {
         let path_geometry = BezPath::from_vec(common::drawingml_geometry::mapped_path_elements(
           &path.commands,
@@ -234,24 +259,18 @@ fn positioned_group_extent(
         } else {
           path_geometry.control_box()
         };
-        let snap = |v: f64, leading: bool| {
-          (if path.stroke && pen > 0.0 {
-            if leading { v.floor() } else { v.ceil() }
-          } else {
-            v.round()
-          }) * grid
-        };
-        let left = f64::from(style.horizontal_offset_pt);
-        let top = f64::from(style.vertical_offset_pt);
-        for (extent, candidate) in outsets.iter_mut().zip([
-          left - snap(bounds.x0, true),
-          top - snap(bounds.y0, true),
-          snap(bounds.x1, false) - left - f64::from(width_pt),
-          snap(bounds.y1, false) - top - f64::from(height_pt),
-        ]) {
-          *extent = extent.max(candidate as f32);
-        }
+        include(bounds, path.stroke && pen > 0.0);
       }
+      continue;
+    }
+    if pen == 0.0 && !style.absolute_position {
+      let rect = kurbo::Rect::new(
+        0.0,
+        0.0,
+        f64::from(shape.width_pt),
+        f64::from(shape.height_pt),
+      );
+      include(transform.transform_rect_bbox(rect), false);
       continue;
     }
     let (left, right) =
@@ -266,18 +285,58 @@ fn positioned_group_extent(
       *extent = extent.max(candidate);
     }
   }
-  Some(FloatingAlignmentExtent {
+  Some(outsets)
+}
+
+fn group_extent(
+  root: FloatingImagePlacement,
+  width_pt: f32,
+  height_pt: f32,
+  outsets: [f32; 4],
+) -> FloatingAlignmentExtent {
+  FloatingAlignmentExtent {
     vml_child_resize: Default::default(),
     width_pt,
     height_pt,
     vml_auto_fit_resolved: false,
     wordprocessing_effect_extent_pt: None,
     vml_path_effect_extent_pt: Some(outsets),
-    relative_width_to: None,
-    relative_width_pct: None,
-    relative_height_to: None,
-    relative_height_pct: None,
-  })
+    relative_width_to: root.relative_width_to,
+    relative_width_pct: root.relative_width_pct,
+    relative_height_to: root.relative_height_to,
+    relative_height_pct: root.relative_height_pct,
+  }
+}
+
+pub(super) fn apply_inline(group: &v::Group, inlines: &mut [InlineItem]) {
+  let Some((InlineItem::Shape(frame), children)) = inlines.split_last_mut() else {
+    return;
+  };
+  if frame.vml_group_flow_frame.is_none() || children.is_empty() {
+    return;
+  }
+  let style = vml_image_style(group.style.as_deref());
+  let Some((width, height)) = style.size_pt else {
+    return;
+  };
+  if style.rotation_deg != 0.0 || style.flip_horizontal || style.flip_vertical {
+    return;
+  }
+  let mut root = style.floating_placement();
+  let origin = (root.horizontal_offset_pt, root.vertical_offset_pt);
+  // The import passes already added a leading inset for groups with children
+  // whose bounds cannot be reconstructed (e.g. arrowheads). Recover their
+  // authored coordinates before measuring the complete plain-shape group.
+  root.horizontal_offset_pt += frame.width_pt - width;
+  root.vertical_offset_pt += frame.height_pt - height;
+  let Some(outsets) = positioned_group_outsets(style, root, children, width, height) else {
+    return;
+  };
+  let [left, top, right, bottom] = outsets;
+  let extent = group_extent(root, width, height, outsets);
+  frame.width_pt = width + left + right;
+  frame.height_pt = height + top + bottom;
+  apply(children, root, extent, origin);
 }
 
 fn child_offset(
@@ -314,6 +373,7 @@ pub(super) fn apply(
   inlines: &mut [InlineItem],
   root: FloatingImagePlacement,
   extent: FloatingAlignmentExtent,
+  origin: (f32, f32),
 ) {
   for item in inlines {
     let InlineItem::Shape(shape) = item else {
@@ -321,9 +381,15 @@ pub(super) fn apply(
     };
     let (x, y) = child_offset(shape, root, extent.width_pt, extent.height_pt);
     if let ImagePlacement::Floating(placement) = &mut shape.placement {
-      placement.alignment_extent = Some(extent);
-      placement.horizontal_offset_pt = root.horizontal_offset_pt;
-      placement.vertical_offset_pt = root.vertical_offset_pt;
+      placement.alignment_extent = Some(FloatingAlignmentExtent {
+        vml_child_resize: placement
+          .alignment_extent
+          .map(|child| child.vml_child_resize)
+          .unwrap_or_default(),
+        ..extent
+      });
+      placement.horizontal_offset_pt = origin.0;
+      placement.vertical_offset_pt = origin.1;
       placement.group_child_offset_x_pt = x;
       placement.group_child_offset_y_pt = y;
     }
@@ -333,6 +399,54 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn inline_group_sizes_the_stroked_enclosure_before_percentage_layout() {
+    let picture = w::Picture::from_bytes(br##"<w:pict xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+      xmlns:v="urn:schemas-microsoft-com:vml">
+      <v:group style="width:72pt;height:36pt;mso-width-percent:500;mso-width-relative:margin" coordsize="1440,720">
+        <v:shape style="position:absolute;left:0;top:0;width:1440;height:0" coordsize="21600,21600"
+          path="m,l21600,21600e" filled="f" strokeweight="3pt"/>
+        <v:group style="position:absolute;left:720;top:360;width:720;height:360" coordsize="720,360">
+          <v:shape style="position:absolute;left:0;top:360;width:720;height:0" coordsize="21600,21600"
+            path="m,l21600,21600e" filled="f" strokeweight="6pt"/>
+        </v:group>
+      </v:group></w:pict>"##).unwrap();
+    let w::PictureChoice::Group(group) = &picture.picture_choice[0] else {
+      unreachable!()
+    };
+    let mut items = Vec::new();
+    push_pict_shapes_impl(&picture, &mut items, &ImageCatalog::default());
+    items.push(InlineItem::Shape(vml_inline_group_frame(group).unwrap()));
+    finish_vml_picture_group(&picture, &mut items, 0);
+    let [
+      InlineItem::Shape(first),
+      InlineItem::Shape(nested),
+      InlineItem::Shape(frame),
+    ] = &items[..]
+    else {
+      panic!("expected two connectors and their inline flow frame");
+    };
+    assert_eq!((frame.width_pt, frame.height_pt), (76.5, 40.5));
+    assert_eq!(
+      frame.vml_group_flow_frame.unwrap().width,
+      Some((HorizontalImageReference::Margin, 0.5))
+    );
+    for (child, offset) in [(first, (0.0, 0.0)), (nested, (36.0, 36.0))] {
+      let ImagePlacement::Floating(placement) = child.placement else {
+        unreachable!()
+      };
+      let extent = placement.alignment_extent.unwrap();
+      assert_eq!(extent.vml_path_effect_extent_pt, Some([1.5, 1.5, 3.0, 3.0]));
+      assert_eq!(
+        (
+          placement.group_child_offset_x_pt,
+          placement.group_child_offset_y_pt
+        ),
+        offset
+      );
+    }
+  }
 
   #[test]
   fn native_path_groups_keep_conservative_bounds_separate_from_painted_joins() {
@@ -377,7 +491,12 @@ mod tests {
         let ImagePlacement::Floating(root) = frame.placement else {
           unreachable!()
         };
-        apply(&mut items, root, extent);
+        apply(
+          &mut items,
+          root,
+          extent,
+          (root.horizontal_offset_pt, root.vertical_offset_pt),
+        );
         for item in items {
           let InlineItem::Shape(shape) = item else {
             unreachable!()

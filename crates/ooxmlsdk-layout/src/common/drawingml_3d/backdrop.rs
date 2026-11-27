@@ -62,6 +62,26 @@ impl BackdropTexturePlan {
         let p = map_homogeneous(matrix, x, y);
         (p.0 + centre.0, p.1 + centre.1)
       });
+    Self::from_corners(
+      source_bounds,
+      target,
+      inverse,
+      centre,
+      source_origin_in_target,
+      projected_corners,
+      allocation_pixels_per_point,
+    )
+  }
+
+  fn from_corners(
+    source_bounds: Rect,
+    target: PageToRasterMapping,
+    inverse: [[f32; 3]; 3],
+    centre: (f32, f32),
+    source_origin_in_target: (f32, f32),
+    projected_corners: [(f32, f32); 4],
+    allocation_pixels_per_point: f32,
+  ) -> Option<Self> {
     if projected_corners
       .iter()
       .any(|p| !p.0.is_finite() || !p.1.is_finite())
@@ -69,10 +89,9 @@ impl BackdropTexturePlan {
       return None;
     }
     let edge = |a: usize, b: usize| {
-      (projected_corners[b].0 - projected_corners[a].0)
-        .hypot(projected_corners[b].1 - projected_corners[a].1)
-        / scale
-        * allocation_pixels_per_point
+      let dx = (projected_corners[b].0 - projected_corners[a].0) / target.scale_x;
+      let dy = (projected_corners[b].1 - projected_corners[a].1) / target.scale_y;
+      dx.hypot(dy) * allocation_pixels_per_point
     };
     let width_px = material_texture::material_texture_extent(edge(0, 1).max(edge(3, 2)))?;
     let height_px = material_texture::material_texture_extent(edge(0, 3).max(edge(1, 2)))?;
@@ -297,6 +316,151 @@ impl BackdropTexturePlan {
   }
 }
 
+/// Projection of an authored effect rectangle (ECMA-376 §20.1.5.2).
+/// Keep the projected bounds even when the camera sees the back of the plane.
+pub(crate) struct ProjectedBackdrop {
+  source: Rect,
+  /// Maps the source unit square to homogeneous page coordinates.
+  matrix: [[f32; 3]; 3],
+  pub(crate) bounds: kurbo::Rect,
+  pub(crate) visible: bool,
+}
+
+impl ProjectedBackdrop {
+  /// A front-parallel effect can be authored in page or shape coordinates.
+  pub(crate) fn in_page(source: Rect, transform: kurbo::Affine) -> Self {
+    let rect = kurbo::Rect::from_origin_size(
+      (f64::from(source.origin.x.0), f64::from(source.origin.y.0)),
+      (
+        f64::from(source.size.width.0),
+        f64::from(source.size.height.0),
+      ),
+    );
+    let [xx, yx, xy, yy, dx, dy] = (transform
+      * kurbo::Affine::translate(rect.origin().to_vec2())
+      * kurbo::Affine::scale_non_uniform(rect.width(), rect.height()))
+    .as_coeffs()
+    .map(|v| v as f32);
+    Self {
+      source,
+      matrix: [[xx, xy, dx], [yx, yy, dy], [0.0, 0.0, 1.0]],
+      bounds: transform.transform_rect_bbox(rect),
+      visible: true,
+    }
+  }
+
+  pub(crate) fn new(
+    backdrop: Option<&a::Backdrop>,
+    camera: Static3dProjection,
+    frame: Rect,
+    source: Rect,
+  ) -> Option<Self> {
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+      [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+      ]
+    };
+    let (mut anchor, mut normal, mut up) =
+      backdrop.map_or(([0., 0., 0.], [0., 0., 1.], [0., 1., 0.]), |backdrop| {
+        let a = &backdrop.anchor;
+        let n = &backdrop.normal;
+        let v = &backdrop.up_vector;
+        (
+          [a.x, a.y, a.z].map(|c| c.to_emu() as f32 / EMUS_PER_POINT),
+          [n.dx, n.dy, n.dz].map(|c| c.to_emu() as f32),
+          [v.dx, v.dy, v.dz].map(|c| c.to_emu() as f32),
+        )
+      });
+    normalize3(&mut normal);
+    normalize3(&mut up);
+    let mut u = cross(up, normal);
+    if dot3(u, u) <= f32::EPSILON {
+      return None;
+    }
+    normalize3(&mut u);
+    let v = cross(normal, u);
+    let (width, height) = (frame.size.width.0, frame.size.height.0);
+    let (cx, cy) = (width * 0.5, height * 0.5);
+    anchor[0] -= cx;
+    anchor[1] -= cy;
+    let origin = (
+      source.origin.x.0 - frame.origin.x.0,
+      source.origin.y.0 - frame.origin.y.0,
+    );
+    let corner = |x: f32, y: f32| {
+      let model = std::array::from_fn::<_, 3, _>(|i| anchor[i] + u[i] * x + v[i] * y);
+      let m = plane_homography(camera, model[2], width, height, 1.0);
+      let mut point = m.map(|r| r[0] * model[0] + r[1] * model[1] + r[2]);
+      point[0] += (frame.origin.x.0 + cx) * point[2];
+      point[1] += (frame.origin.y.0 + cy) * point[2];
+      point
+    };
+    let o = corner(origin.0, origin.1);
+    let x = corner(origin.0 + source.size.width.0, origin.1);
+    let y = corner(origin.0, origin.1 + source.size.height.0);
+    let matrix: [[f32; 3]; 3] = std::array::from_fn(|i| [x[i] - o[i], y[i] - o[i], o[i]]);
+    let mut bounds = None;
+    for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+      if matrix[2][0] * u + matrix[2][1] * v + matrix[2][2] <= f32::EPSILON {
+        return None;
+      }
+      let (px, py) = map_homogeneous(matrix, u, v);
+      if !px.is_finite() || !py.is_finite() {
+        return None;
+      }
+      let point = kurbo::Point::new(f64::from(px), f64::from(py));
+      bounds = Some(
+        bounds.map_or(kurbo::Rect::from_points(point, point), |r: kurbo::Rect| {
+          r.union_pt(point)
+        }),
+      );
+    }
+    Some(Self {
+      source,
+      matrix,
+      bounds: bounds?,
+      visible: surface_faces_camera(camera, normal, anchor, width, height, 1.0),
+    })
+  }
+
+  pub(crate) fn texture_plan(
+    &self,
+    target: PageToRasterMapping,
+    density: f32,
+  ) -> Option<BackdropTexturePlan> {
+    let mut matrix = self.matrix;
+    let denominator = matrix[2];
+    for (row, scale, offset) in [
+      (0, target.scale_x, target.translate_x),
+      (1, target.scale_y, target.translate_y),
+    ] {
+      for (value, w) in matrix[row].iter_mut().zip(denominator) {
+        *value = *value * scale + offset * w;
+      }
+    }
+    let corners =
+      [(0., 0.), (1., 0.), (1., 1.), (0., 1.)].map(|(u, v)| map_homogeneous(matrix, u, v));
+    // The inverse returns source coordinates measured in target pixels.
+    // Use the same per-axis densities when allocating and sampling the effect
+    // texture. A shadow on an anisotropic viewport otherwise moves in Y.
+    for row in &mut matrix {
+      row[0] /= self.source.size.width.0 * target.scale_x;
+      row[1] /= self.source.size.height.0 * target.scale_y;
+    }
+    BackdropTexturePlan::from_corners(
+      self.source,
+      target,
+      inverse_3x3(matrix)?,
+      (0., 0.),
+      (0., 0.),
+      corners,
+      density,
+    )
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -331,6 +495,66 @@ mod tests {
       allocation,
     )
     .unwrap()
+  }
+
+  #[test]
+  fn authored_backdrop_projects_its_local_anchor_and_culls_only_its_paint() {
+    use ooxmlsdk::simple_type::CoordinateValue::Emu;
+    let frame = crate::model::common_rect(8.0, 12.0, 32.0, 16.0);
+    let source = crate::model::common_rect(6.0, 11.0, 36.0, 18.0);
+    let scene = a::Scene3DType {
+      camera: Box::new(a::Camera {
+        preset: a::PresetCameraValues::OrthographicFront,
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    let camera = camera_projection(&scene, 0.0);
+    let mut backdrop = a::Backdrop {
+      anchor: a::Anchor {
+        x: Emu(60 * 12700),
+        y: Emu(20 * 12700),
+        ..Default::default()
+      },
+      normal: a::Normal {
+        dz: Emu(-10),
+        ..Default::default()
+      },
+      up_vector: a::UpVector {
+        dy: Emu(7),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let back = ProjectedBackdrop::new(Some(&backdrop), camera, frame, source).unwrap();
+    assert!(!back.visible);
+    assert_eq!(back.bounds, kurbo::Rect::new(34.0, 31.0, 70.0, 49.0));
+    backdrop.normal.dz = Emu(3);
+    let front = ProjectedBackdrop::new(Some(&backdrop), camera, frame, source).unwrap();
+    assert!(front.visible);
+    assert_eq!(front.bounds, kurbo::Rect::new(66.0, 31.0, 102.0, 49.0));
+    let target = PageToRasterMapping {
+      width_px: 128,
+      height_px: 120,
+      scale_x: 1.,
+      scale_y: 2.,
+      translate_x: 0.,
+      translate_y: 0.,
+      text_hinting: None,
+    };
+    let plan = front.texture_plan(target, 1.0).unwrap();
+    assert_eq!((plan.mapping.width_px, plan.mapping.height_px), (32, 16));
+    let tex = RgbaImage::from_fn(32, 16, |x, y| Rgba([x as u8, y as u8, 30, 255]));
+    let pixels = plan.project(&tex).unwrap();
+    assert_eq!(pixels.get_pixel(74, 72).0, [7, 4, 30, 255]);
+    assert_eq!(pixels.get_pixel(74, 94).0, [7, 14, 30, 255]);
+    assert_eq!(pixels.get_pixel(64, 72).0, [0; 4]);
+    assert_eq!(pixels.get_pixel(74, 60).0, [0; 4]);
+    backdrop.up_vector = a::UpVector {
+      dz: Emu(-1),
+      ..Default::default()
+    };
+    assert!(ProjectedBackdrop::new(Some(&backdrop), camera, frame, source).is_none());
   }
 
   #[test]

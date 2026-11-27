@@ -311,9 +311,10 @@ fn layout(combined: &TwoLinesInline, metrics: &mut TextMetrics) -> Layout {
         .first()
         .is_some_and(|run| run.style.cjk_punctuation_compression_ratio > 0.0),
       strict_japanese: combined.strict_japanese,
-      fullwidth_period_joins_han: runs
+      line_break_language: runs
         .first()
-        .is_none_or(|run| super::fullwidth_period_joins_han(&run.style)),
+        .map(|run| super::line_break_language(&run.style))
+        .unwrap_or_default(),
       kashida: combined.kashida,
     },
   );

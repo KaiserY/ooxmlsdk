@@ -6,7 +6,7 @@ use super::direct_path_gradient::{
   PathGradientProfile, PathGradientRasterSampling, PathGradientResolution, rasterize,
   resolve as resolve_path_gradient, validate_raster,
 };
-use super::gradient::{linear_line, stops_for_pdf};
+use super::gradient::{linear_line, powerpoint_sigma_stops, stops_for_pdf};
 use super::image::PreparedRasterImage;
 use crate::error::{PdfError, Result};
 use ooxmlsdk_layout::common;
@@ -89,7 +89,6 @@ struct GradientResource {
 struct GradientPatternResource {
   name: Vec<u8>,
   id: Ref,
-  matrix: [f32; 6],
 }
 
 #[derive(Clone, Debug)]
@@ -137,18 +136,20 @@ pub(super) enum RegisteredGradientPattern {
 pub(super) struct DirectGradientSet {
   resources: Vec<GradientResource>,
   mask_bbox: [f32; 4],
+  layout_to_stream: [f32; 6],
   path_profile: PathGradientProfile,
 }
 
 impl DirectGradientSet {
   pub(super) fn new(
-    page_width_pt: f32,
-    page_height_pt: f32,
+    mask_bbox: [f32; 4],
+    layout_to_stream: [f32; 6],
     path_profile: PathGradientProfile,
   ) -> Self {
     Self {
       resources: Vec::new(),
-      mask_bbox: [0.0, 0.0, page_width_pt, page_height_pt],
+      mask_bbox,
+      layout_to_stream,
       path_profile,
     }
   }
@@ -158,13 +159,30 @@ impl DirectGradientSet {
     bounds: common::Rect,
   ) -> Result<()> {
     let profile = PathGradientProfile {
-      office_fixed_output: false,
+      opaque_vector_gradients: false,
+      office_document: None,
       raster_sampling: PathGradientRasterSampling::BoundedPixelsPerPoint(2.0),
     };
     if let ResolvedGradient::Raster { path, stops } = resolve(gradient, bounds, profile)? {
       validate_raster(path, &stops, bounds, profile)?;
     }
     Ok(())
+  }
+
+  pub(super) fn stroke_is_transparent(&self, gradient: &common::GradientFill<'_>) -> Result<bool> {
+    if gradient.stops.iter().any(|stop| stop.color.a != 0) {
+      return Ok(false);
+    }
+    if !self.path_profile.opaque_vector_gradients || gradient.stops.len() < 2 {
+      return Ok(true);
+    }
+    match gradient.path {
+      None => Ok(false),
+      Some(path) => Ok(matches!(
+        resolve_path_gradient(path, self.path_profile)?,
+        PathGradientResolution::Raster
+      )),
+    }
   }
 
   pub(super) fn register(
@@ -285,10 +303,6 @@ impl DirectGradientSet {
     self.resources[index].pattern = Some(GradientPatternResource {
       name: format!("P{pattern_index}").into_bytes(),
       id: refs.alloc()?,
-      // Shading dictionaries use layout's y-down coordinates. A shading
-      // pattern, unlike the `sh` operator in the reflected page stream, maps
-      // its pattern space to PDF's default y-up user space.
-      matrix: [1.0, 0.0, 0.0, -1.0, 0.0, self.mask_bbox[3]],
     });
     Ok(())
   }
@@ -354,7 +368,7 @@ impl DirectGradientSet {
         let mut writer = pdf.shading_pattern(pattern.id);
         writer
           .shading_ref(resource.shading_id)
-          .matrix(pattern.matrix);
+          .matrix(self.layout_to_stream);
         writer.finish();
       }
       if let Some(mask) = &resource.soft_mask {
@@ -379,7 +393,13 @@ fn resolve(
   bounds: common::Rect,
   path_profile: PathGradientProfile,
 ) -> Result<ResolvedGradient> {
-  let mut source_stops = stops_for_pdf(gradient);
+  let sampled = if path_profile.office_document == Some(crate::PdfDocumentKind::Pptx) {
+    powerpoint_sigma_stops(gradient)
+  } else {
+    None
+  };
+  let sampled_mirror = sampled.is_some() && gradient.path.is_none();
+  let mut source_stops = sampled.unwrap_or_else(|| stops_for_pdf(gradient));
   if source_stops.is_empty() {
     return Err(PdfError::Writer(
       "gradient fill must contain at least one color stop".to_string(),
@@ -434,18 +454,66 @@ fn resolve(
     stops.push(last);
   }
 
-  if let Some(path) = gradient.path {
-    return match resolve_path_gradient(path, path_profile)? {
-      PathGradientResolution::Radial(coords) => {
-        Ok(ResolvedGradient::Function(FunctionGradientSpec {
-          geometry: FunctionGradientGeometry::Radial(coords),
-          stops,
-        }))
-      }
-      PathGradientResolution::Raster => Ok(ResolvedGradient::Raster { path, stops }),
-    };
+  // PowerPoint's top-to-bottom brush covers the preceding reflected interval.
+  // PDFium samples the complete axial function, so this changes the visible
+  // color steps even when all painted points lie in the second half.
+  let reflect_stops = !sampled_mirror
+    && path_profile.office_document == Some(crate::PdfDocumentKind::Pptx)
+    && gradient.path.is_none()
+    && gradient
+      .angle_degrees
+      .is_some_and(|angle| angle.rem_euclid(360.0) == 90.0)
+    && matches!(
+      gradient.interpolation,
+      common::GradientInterpolation::LinearSrgb | common::GradientInterpolation::PowerPointPreset
+    );
+  if reflect_stops {
+    let mut reflected = Vec::with_capacity(stops.len() * 2 - 1);
+    for stop in stops.iter().skip(1).rev() {
+      reflected.push(ColorStop {
+        position: (1.0 - stop.position) * 0.5,
+        ..stop.clone()
+      });
+    }
+    for mut stop in stops {
+      stop.position = (1.0 + stop.position) * 0.5;
+      reflected.push(stop);
+    }
+    stops = reflected;
   }
 
+  let geometry = if let Some(path) = gradient.path {
+    match resolve_path_gradient(path, path_profile)? {
+      PathGradientResolution::Radial(coords) => FunctionGradientGeometry::Radial(coords),
+      PathGradientResolution::Raster => return Ok(ResolvedGradient::Raster { path, stops }),
+    }
+  } else {
+    FunctionGradientGeometry::Axial(axial_coordinates(
+      gradient,
+      bounds,
+      sampled_mirror || reflect_stops,
+    )?)
+  };
+
+  // PowerPoint's archival exporter omits the opacity plane from axial and
+  // radial PDF shadings. Rasterized fills retain their image soft mask.
+  // Choose the color interpolation from the authored stops before this step.
+  if path_profile.opaque_vector_gradients {
+    for stop in &mut stops {
+      stop.alpha = u8::MAX;
+    }
+  }
+  Ok(ResolvedGradient::Function(FunctionGradientSpec {
+    geometry,
+    stops,
+  }))
+}
+
+fn axial_coordinates(
+  gradient: &common::GradientFill<'static>,
+  bounds: common::Rect,
+  mirrored: bool,
+) -> Result<[f32; 4]> {
   let (start, end) = gradient.line.unwrap_or_else(|| {
     linear_line(
       gradient.definition_bounds.unwrap_or(bounds),
@@ -453,7 +521,11 @@ fn resolve(
       gradient.scaled,
     )
   });
-  let coords = [start.x.0, start.y.0, end.x.0, end.y.0];
+  let mut coords = [start.x.0, start.y.0, end.x.0, end.y.0];
+  if mirrored {
+    coords[0] -= end.x.0 - start.x.0;
+    coords[1] -= end.y.0 - start.y.0;
+  }
   if !coords.into_iter().all(f32::is_finite) {
     return Err(PdfError::Writer(
       "linear gradient has non-finite coordinates".to_string(),
@@ -465,10 +537,7 @@ fn resolve(
     ));
   }
 
-  Ok(ResolvedGradient::Function(FunctionGradientSpec {
-    geometry: FunctionGradientGeometry::Axial(coords),
-    stops,
-  }))
+  Ok(coords)
 }
 
 fn normalized_rgb(color: common::Color) -> [f32; 3] {
@@ -689,6 +758,34 @@ fn write_soft_mask_objects(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn powerpoint_reflected_sigma_uses_ten_bit_linear_light_samples() {
+    let stop = |position, r, g, b| common::GradientStop {
+      position,
+      color: common::Color { r, g, b, a: 255 },
+      scheme: None,
+    };
+    let mut gradient = common::GradientFill {
+      interpolation: common::GradientInterpolation::PowerPointGammaSigma,
+      stops: vec![stop(0.0, 0, 102, 204), stop(1.0, 0, 47, 94)],
+      ..Default::default()
+    };
+    let samples = powerpoint_sigma_stops(&gradient).unwrap();
+    assert_eq!(samples.len(), 512);
+    assert_eq!(samples[255].color, samples[256].color);
+    assert_eq!(samples[0].color, samples[511].color);
+    assert_eq!(samples[127].color, stop(0.0, 0, 80, 160).color);
+    gradient.stops = vec![
+      stop(0.0, 1, 2, 3),
+      stop(0.5, 21, 37, 55),
+      stop(1.0, 1, 2, 3),
+    ];
+    let samples = powerpoint_sigma_stops(&gradient).unwrap();
+    assert_eq!(samples.len(), 1022);
+    assert_eq!(samples[511].color, stop(0.0, 0, 0, 0).color);
+    assert_eq!(samples[766].color, stop(0.0, 21, 37, 55).color);
+  }
 
   #[test]
   fn uniform_gradient_samples_preserve_rgb_alpha_and_nonuniform_fallback() {

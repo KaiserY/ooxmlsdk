@@ -33,7 +33,7 @@ fn join_triangles(triangles: &mut Vec<Triangle>, start: Section, end: Section) {
   }
 }
 
-fn tube(path: &[Vertex], radius: f32) -> Vec<Triangle> {
+pub(super) fn tube(path: &[Vertex], radius: f32) -> Vec<Triangle> {
   let path = path.iter().copied().fold(Vec::new(), |mut points, point| {
     if points.last() != Some(&point) {
       points.push(point);
@@ -59,7 +59,11 @@ fn tube(path: &[Vertex], radius: f32) -> Vec<Triangle> {
   } else {
     [0.0, 1.0, 0.0]
   };
+  // A sloped area ridge also needs its ring perpendicular to the segment.
   let binormal = cross(directions[0], normal);
+  let length = dot(binormal, binormal).sqrt();
+  let binormal = binormal.map(|v| v / length);
+  let normal = cross(binormal, directions[0]);
   let sine60 = 3.0_f32.sqrt() * 0.5;
   let rays = [
     (1.0, 0.0),
@@ -219,13 +223,19 @@ pub(super) fn lower_grid(
     ]
   } else {
     let y = (position - projection.input.top) / projection.input.height * h;
-    [
+    let mut path = [
       [-guard, y, d],
       [0.0, y, d],
       [0.0, y, 0.0],
       [w, y, 0.0],
       [w, y, -guard],
-    ]
+    ];
+    if projection.rotate_y_rad.sin() < 0.0 {
+      for point in &mut path {
+        point[0] = w - point[0];
+      }
+    }
+    path
   };
   lower(items, projection, &path, width, minimum, color);
   true

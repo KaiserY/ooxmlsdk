@@ -271,9 +271,8 @@ where
     ..Default::default()
   };
   let document = PresentationDocument::new_with_settings(reader, settings)?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::pptx::layout_document(&document, &layout_options)?;
+  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
+  let pages = render::layout_presentation(&document, &options)?;
   render::render_with_diagnostics(&pages, &options)
 }
 
@@ -290,9 +289,8 @@ where
     ..Default::default()
   };
   let document = PresentationDocument::new_with_settings(reader, settings)?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::pptx::layout_document(&document, &layout_options)?;
+  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
+  let pages = render::layout_presentation(&document, &options)?;
   render::render_with_font_audit(&pages, &options)
 }
 
@@ -301,8 +299,7 @@ pub fn convert_presentation_document(
   document: &PresentationDocument,
   options: PdfOptions,
 ) -> Result<Vec<u8>> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::pptx::layout_document(document, &layout_options)?;
+  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
+  let pages = render::layout_presentation(document, &options)?;
   render::render(&pages, &options)
 }

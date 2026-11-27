@@ -348,12 +348,15 @@ pub(super) fn wordprocessing_math_zone_image<'a>(
     .cloned()
     .unwrap_or_else(|| parser.default_math_style());
   let mut text_metrics = TextMetrics::new();
-  let context = MathLayoutContext::root(
-    display_math,
-    styles.small_math_fractions,
-    explicit_math_paragraph,
-  )
-  .with_compatibility_mode(styles.import_settings.compatibility_mode);
+  let context = MathLayoutContext {
+    paragraph_font_size_pt: Some(base_style.font_size_pt),
+    ..MathLayoutContext::root(
+      display_math,
+      styles.small_math_fractions,
+      explicit_math_paragraph,
+    )
+    .with_compatibility_mode(styles.import_settings.compatibility_mode)
+  };
   let mut math_box = layout_node(&node, context, &mut text_metrics);
   finish_math_box(
     &mut math_box,
@@ -505,15 +508,12 @@ fn finish_math_box(
     // cell as one rectangle (equation.docx rows 7 and 8), just as adjacent
     // ordinary text portions with a common line box leave no seams. Mixed or
     // partially unpainted zones deliberately retain their individual boxes.
-    math_box.replace_backgrounds_with_union(color);
+    math_box.fill_background_cell(color);
+  } else {
+    // Individual run backgrounds can extend past the formula ink. Include
+    // them in the final canvas after measuring the internal math geometry.
+    math_box.expand_to_background_bounds();
   }
-  // Run highlighting is paint decoration, so it must not feed transparent
-  // font line metrics back into fractions, radicals, delimiters, or scripts
-  // while they are being measured. Once the complete formula's OpenType
-  // external line box is known, include authored background paint in the
-  // final SVG canvas so large or otherwise ink-empty highlighted runs remain
-  // visible without changing any internal math geometry.
-  math_box.expand_to_background_bounds();
   // A math zone contributes exactly its realized mathematical advance.
   // Callers may add authored fragment padding, but an m:oMath boundary does
   // not create implicit horizontal glue beside adjacent Word text.
@@ -632,7 +632,7 @@ fn office_math_line_layout(
   // Like ellipsis, a clause separator depends on its preceding root atom.
   // Use the same normalization as the unfragmented box so measurement and
   // fragmented painting retain identical spacing semantics.
-  // `m:brkBin="before"` may put U+2026 in a fragment whose local first atom
+  // A break after an operator may put U+2026 in a fragment whose local first atom
   // has no preceding operator, even though the authored root sequence has a
   // preceding `+`. The row-level normalizer must therefore see the complete
   // root context once; each fragment can then retain the resolved scalar when
@@ -662,18 +662,21 @@ fn office_math_line_layout(
     });
   }
 
-  let operator_offsets_pt = math_operator_offsets(&nodes, &classes, context, 0.0, text_metrics);
-  let break_binary = styles.math_break_binary.unwrap_or_default();
+  // ECMA-376 §22.1.2.16 expresses the break position relative to the
+  // operator. Word applies this setting to display equations. An inline
+  // equation sharing its line with prose leaves the operator at line end.
+  let break_binary = if context.display_math {
+    styles.math_break_binary.unwrap_or_default()
+  } else {
+    m::BreakBinaryOperatorValues::After
+  };
   for (index, classes) in classes.iter().copied().enumerate() {
     if !math_classes_are_line_break_operator(classes) {
       continue;
     }
-    // [MS-DOC] DopMth names placement relative to the physical break:
-    // Before leaves the operator before the break, After starts the wrapped
-    // line with it, and Repeat realizes it on both sides.
     let (position, repeat_operator_index) = match break_binary {
-      m::BreakBinaryOperatorValues::Before => (index + 1, None),
-      m::BreakBinaryOperatorValues::After => (index, None),
+      m::BreakBinaryOperatorValues::Before => (index, None),
+      m::BreakBinaryOperatorValues::After => (index + 1, None),
       m::BreakBinaryOperatorValues::Repeat => (index + 1, Some(index)),
     };
     if position == 0 || position >= nodes.len() {
@@ -698,19 +701,26 @@ fn office_math_line_layout(
       .filter_map(|(position, boundary)| boundary.map(|_| position)),
   );
   starts.push(nodes.len());
-  starts.sort_unstable();
-  starts.dedup();
   if starts.len() <= 2 && boundaries[0].is_none() && !context.display_math {
     return None;
   }
 
+  // Only a manual continuation with alnAt refers back to an operator in the
+  // unwrapped row. Ordinary breaks need no extra measurement of its atoms.
+  let operator_offsets_pt = if boundaries.iter().flatten().any(|boundary| {
+    matches!(
+      boundary.kind,
+      OfficeMathBreakKind::Manual { align_at: Some(_) }
+    )
+  }) {
+    math_operator_offsets(&nodes, &classes, context, text_metrics)
+  } else {
+    Vec::new()
+  };
   let mut fragments = Vec::<OfficeMathLineFragment>::new();
   for segment_index in 0..starts.len() - 1 {
     let start = starts[segment_index];
     let end = starts[segment_index + 1];
-    if start >= end {
-      continue;
-    }
     let same_line_gap_pt = if start == 0 {
       0.0
     } else {
@@ -770,15 +780,6 @@ fn office_math_line_layout(
       break_before: boundary.map(|boundary| boundary.kind),
       wrapped_prefix,
       line_end_variant: None,
-      first_operator_offset_pt: math_operator_offsets(
-        &nodes[start..end],
-        &classes[start..end],
-        context,
-        0.0,
-        text_metrics,
-      )
-      .into_iter()
-      .next(),
     });
   }
   if fragments.is_empty() {
@@ -873,11 +874,10 @@ fn math_operator_offsets(
   nodes: &[MathNode],
   classes: &[Option<MathAtomClasses>],
   context: MathLayoutContext,
-  left_surround_pt: f32,
   metrics: &mut TextMetrics,
 ) -> Vec<f32> {
   let mut offsets = Vec::new();
-  let mut x = MATH_CANVAS_PADDING_PT + left_surround_pt.max(0.0);
+  let mut x = 0.0;
   for (index, (node, previous)) in nodes
     .iter()
     .zip(math_spacing_predecessors(nodes, classes))
@@ -897,7 +897,7 @@ fn math_operator_offsets(
     if math_classes_are_line_break_operator(classes[index]) {
       offsets.push(x);
     }
-    x += layout_node(node, context, metrics).width_pt;
+    x += layout_row_child(node, nodes.get(index + 1), context, metrics).width_pt;
   }
   offsets
 }
@@ -1191,7 +1191,12 @@ impl MathParser<'_> {
           style.bold = false;
           style.italic = false;
         } else {
-          super::apply_drawingml_run_properties(&mut style, properties, self.styles);
+          super::apply_drawingml_run_properties(
+            &mut style,
+            properties,
+            self.styles,
+            super::DrawingmlTextHost::Document,
+          );
         }
         style
       }
@@ -2412,7 +2417,7 @@ fn run_background_base_mut(node: &mut MathNode) -> &mut MathNode {
 fn normalize_row_automatic_math(nodes: &mut [MathNode]) {
   normalize_row_automatic_math_decimal_separators(nodes);
   normalize_row_automatic_math_clause_separators(nodes);
-  normalize_row_automatic_math_ellipsis(nodes);
+  normalize_row_operators_and_ellipsis(nodes);
 }
 
 fn normalize_row_automatic_math_decimal_separators(nodes: &mut [MathNode]) {
@@ -2484,7 +2489,7 @@ fn normalize_row_automatic_math_clause_separators(nodes: &mut [MathNode]) {
   }
 }
 
-fn normalize_row_automatic_math_ellipsis(nodes: &mut [MathNode]) {
+fn normalize_row_operators_and_ellipsis(nodes: &mut [MathNode]) {
   // UTR #25 recommends U+22EF MIDLINE HORIZONTAL ELLIPSIS instead of
   // U+2026 HORIZONTAL ELLIPSIS after a binary operator. Do this at the row
   // layer so the operator and ellipsis may be in separate m:r elements, and
@@ -2493,14 +2498,11 @@ fn normalize_row_automatic_math_ellipsis(nodes: &mut [MathNode]) {
   // context, matching the row class resolver.
   let mut previous_class = None;
   for node in nodes {
-    normalize_automatic_math_ellipsis_node(node, &mut previous_class);
+    normalize_operator_or_ellipsis(node, &mut previous_class);
   }
 }
 
-fn normalize_automatic_math_ellipsis_node(
-  node: &mut MathNode,
-  previous_class: &mut Option<MathClass>,
-) {
+fn normalize_operator_or_ellipsis(node: &mut MathNode, previous_class: &mut Option<MathClass>) {
   match node {
     // ECMA-376 §§17.3.2.15 and 17.3.2.32 make highlighting/shading a paint
     // property, while §22.1.2.107 makes m:argSz a size property. Neither
@@ -2508,11 +2510,11 @@ fn normalize_automatic_math_ellipsis_node(
     // and through their atom-split row so a preceding structural object can
     // still determine whether a following UTR #25 Vary operator is binary.
     MathNode::RunBackground { base, .. } | MathNode::Argument { base, .. } => {
-      normalize_automatic_math_ellipsis_node(base, previous_class);
+      normalize_operator_or_ellipsis(base, previous_class);
     }
     MathNode::Row(nodes) => {
       for node in nodes {
-        normalize_automatic_math_ellipsis_node(node, previous_class);
+        normalize_operator_or_ellipsis(node, previous_class);
       }
     }
     MathNode::Text {
@@ -2548,9 +2550,19 @@ fn normalize_automatic_math_ellipsis_node(
       let Some(classes) = math_node_classes(node) else {
         return;
       };
-      let classes = resolve_vary_math_classes(classes, *previous_class);
-      if classes.class != MathClass::Space {
-        *previous_class = Some(classes.right.syntax_class());
+      let resolved = resolve_vary_math_classes(classes, *previous_class);
+      // A shaded run paints its own row. Retain the operator's resolved
+      // class there so both sides of e.g. a binary plus keep their spacing.
+      if resolved.class != classes.class
+        && let MathNode::Text {
+          math_class_override,
+          ..
+        } = node
+      {
+        *math_class_override = Some(resolved.class);
+      }
+      if resolved.class != MathClass::Space {
+        *previous_class = Some(resolved.right.syntax_class());
       }
     }
   }
@@ -2853,33 +2865,20 @@ impl MathBox {
     self.descent_pt = descent_pt;
   }
 
-  fn replace_backgrounds_with_union(&mut self, color: RgbColor) {
-    let mut left = f32::INFINITY;
-    let mut top = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    for item in &self.items {
-      if let MathPaintItem::Background {
-        x_pt,
-        y_pt,
-        width_pt,
-        height_pt,
-        ..
-      } = item
-      {
-        left = left.min(*x_pt);
-        top = top.min(*y_pt);
-        right = right.max(*x_pt + *width_pt);
-        bottom = bottom.max(*y_pt + *height_pt);
-      }
-    }
-    if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
-      return;
-    }
+  fn fill_background_cell(&mut self, color: RgbColor) {
+    let count = self.items.len();
     self
       .items
       .retain(|item| !matches!(item, MathPaintItem::Background { .. }));
-    self.push_background(left, top, right - left, bottom - top, color);
+    if self.items.len() < count {
+      self.push_background(
+        0.0,
+        -self.ascent_pt,
+        self.width_pt,
+        self.ascent_pt + self.descent_pt,
+        color,
+      );
+    }
   }
 
   fn pad_left(&mut self, padding_pt: f32) {
@@ -3316,7 +3315,7 @@ impl ParentFractionKind {
   }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct MathLayoutContext {
   style: MathLayoutStyle,
   cramped: bool,
@@ -3325,6 +3324,7 @@ struct MathLayoutContext {
   explicit_math_paragraph: bool,
   compatibility_mode: u16,
   drawingml_host: bool,
+  paragraph_font_size_pt: Option<f32>,
   parent_fraction: ParentFractionKind,
 }
 
@@ -3345,6 +3345,7 @@ impl MathLayoutContext {
       // document-level resolver in docx::settings.
       compatibility_mode: 12,
       drawingml_host: false,
+      paragraph_font_size_pt: None,
       parent_fraction: ParentFractionKind::None,
     }
   }
@@ -4343,6 +4344,7 @@ fn resolve_vary_math_classes(
 enum MathSpacingOwner {
   Left,
   Right,
+  Paragraph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4416,6 +4418,20 @@ fn automatic_math_spacing(
       em: MATH_THIN_SPACE_EM,
       owner: MathSpacingOwner::Right,
     }),
+    _ if !in_script
+      && !context.drawingml_host
+      && ((left == MathSpacingClass::Ellipsis
+        && matches!(right_class, MathClass::Normal | MathClass::Alphabetic))
+        || (right == MathSpacingClass::Ellipsis
+          && matches!(left_class, MathClass::Normal | MathClass::Alphabetic))) =>
+    {
+      // Word sizes the gap beside an ordinary atom from the paragraph
+      // style even when both math glyphs specify a different point size.
+      Some(MathSpacing {
+        em: MATH_THIN_SPACE_EM,
+        owner: MathSpacingOwner::Paragraph,
+      })
+    }
     _ => None,
   }
 }
@@ -4511,7 +4527,7 @@ fn layout_row_with_classes(
         metrics,
       );
     }
-    let child = layout_node(node, context, metrics);
+    let child = layout_row_child(node, nodes.get(index + 1), context, metrics);
     if child.ascent_pt + child.descent_pt > f32::EPSILON {
       // A row of ordinary characters remains a text-like script base.
       // Transparent spacing has no script geometry; a real extended shape
@@ -4525,6 +4541,29 @@ fn layout_row_with_classes(
   result.width_pt = x;
   result.text_like = has_ink && text_like;
   result
+}
+
+fn layout_row_child(
+  node: &MathNode,
+  next: Option<&MathNode>,
+  context: MathLayoutContext,
+  metrics: &mut TextMetrics,
+) -> MathBox {
+  let mut child = layout_node(node, context, metrics);
+  // Word shapes adjacent letters and digits as a sequence even across m:r
+  // boundaries (including changes of alphabet, size, or color). Only the
+  // terminal glyph contributes its MATH italics correction to the advance.
+  if !context.drawingml_host
+    && child.italics_correction_in_advance
+    && child.italics_correction_pt != 0.0
+    && matches!(run_background_base(node), MathNode::Text { .. })
+    && let Some(MathNode::Text { text, .. }) = next.map(run_background_base)
+    && text.starts_with(char::is_alphanumeric)
+  {
+    child.width_pt -= child.italics_correction_pt;
+    child.italics_correction_in_advance = false;
+  }
+  child
 }
 
 // Keep the realized glue and its owning styles visible beside the class-pair
@@ -4550,6 +4589,12 @@ fn math_node_spacing(
     return 0.0;
   };
   let owner = match spacing.owner {
+    MathSpacingOwner::Paragraph => {
+      if let Some(size) = context.paragraph_font_size_pt {
+        return size * spacing.em;
+      }
+      representative_style(left).or_else(|| representative_style(right))
+    }
     MathSpacingOwner::Left => representative_style(left).or_else(|| representative_style(right)),
     MathSpacingOwner::Right => representative_style(right).or_else(|| representative_style(left)),
   };
@@ -4577,7 +4622,7 @@ fn math_node_spacing_rule(
     };
   }
   let automatic = automatic_math_spacing(left_classes.right, right_classes.left, context);
-  if automatic.is_some() {
+  if let Some(spacing) = automatic {
     // Native relation/binary glue survives authored spaces. Punctuation's
     // weak glue keeps its separate explicit-space policy; it is not added
     // again on top of an authored blank.
@@ -4590,7 +4635,7 @@ fn math_node_spacing_rule(
       | (_, MathClass::Relation | MathClass::Binary) => true,
       _ => false,
     };
-    return if authored_space && !strong_operator {
+    return if authored_space && !strong_operator && spacing.owner != MathSpacingOwner::Paragraph {
       None
     } else {
       automatic
@@ -5960,10 +6005,70 @@ fn layout_vertical_math_variant(
   )
 }
 
+#[derive(Clone, Copy)]
+struct WordAccentFit {
+  width_pt: f32,
+  flatten: bool,
+}
+
+fn flattened_math_accent(face: &FontRef<'_>, mut glyph: u16) -> Option<u16> {
+  use skrifa::raw::tables::gsub::{SingleSubst, SubstitutionSubtables};
+
+  // OpenType registers flac under the math script as a context-free single
+  // substitution. A prepared MATH variant need not have a Unicode mapping.
+  let gsub = face.gsub().ok()?;
+  let scripts = gsub.script_list().ok()?;
+  let language = scripts
+    .script_records()
+    .iter()
+    .find(|record| record.script_tag() == Tag::new(b"math"))?
+    .script(scripts.offset_data())
+    .ok()?
+    .default_lang_sys()?
+    .ok()?;
+  let features = gsub.feature_list().ok()?;
+  let feature = language
+    .feature_indices()
+    .iter()
+    .filter_map(|index| features.feature_records().get(usize::from(index.get())))
+    .find(|record| record.feature_tag() == Tag::new(b"flac"))?
+    .feature(features.offset_data())
+    .ok()?;
+  let lookups = gsub.lookup_list().ok()?;
+  for index in feature.lookup_list_indices() {
+    let lookup = lookups.lookups().get(usize::from(index.get())).ok()?;
+    let SubstitutionSubtables::Single(tables) = lookup.subtables().ok()? else {
+      continue;
+    };
+    for table in tables.iter().flatten() {
+      let gid = GlyphId::new(u32::from(glyph));
+      let substitute = match table {
+        SingleSubst::Format1(sub) => sub
+          .coverage()
+          .ok()?
+          .get(gid)
+          .map(|_| glyph.wrapping_add_signed(sub.delta_glyph_id())),
+        SingleSubst::Format2(sub) => sub
+          .coverage()
+          .ok()?
+          .get(gid)
+          .and_then(|i| sub.substitute_glyph_ids().get(usize::from(i)))
+          .map(|value| value.get().to_u16()),
+      };
+      if let Some(next) = substitute {
+        glyph = next;
+        break;
+      }
+    }
+  }
+  Some(glyph)
+}
+
 fn layout_horizontal_math_variant(
   symbol: &str,
   style: &TextStyle,
   target_width_pt: f32,
+  accent_fit: Option<WordAccentFit>,
   features: &[FeatureValue],
   metrics: &mut TextMetrics,
 ) -> Option<MathBox> {
@@ -5983,6 +6088,32 @@ fn layout_horizontal_math_variant(
   let glyph_id = u16::try_from(glyph.glyph_id).ok()?;
   let math_table = face.table_data(Tag::new(b"MATH"))?;
   let construction = math_glyph_construction(math_table, glyph_id, MathStretchAxis::Horizontal)?;
+
+  // A Word accent with only prepared sizes fits within its base. Stretchable
+  // assemblies and grouping characters use the extent they need to cover.
+  if construction.assembly.is_none()
+    && let Some(fit) = accent_fit
+  {
+    let limit = fit.width_pt / scale_pt_per_unit;
+    let variant = construction
+      .variants
+      .iter()
+      .rev()
+      .find(|variant| f32::from(variant.advance_units) <= limit)
+      .or_else(|| construction.variants.first())?;
+    let glyph = if fit.flatten {
+      flattened_math_accent(&face, variant.glyph_id).unwrap_or(variant.glyph_id)
+    } else {
+      variant.glyph_id
+    };
+    return layout_prepared_horizontal_math_variant(
+      &face,
+      GlyphId::new(u32::from(glyph)),
+      symbol,
+      style,
+      scale_pt_per_unit,
+    );
+  }
 
   let mut largest_variant = None;
   for variant in construction.variants {
@@ -7077,7 +7208,8 @@ fn layout_accent(
   metrics: &mut TextMetrics,
 ) -> AccentLayout {
   let base_box = layout_node(base, context, metrics);
-  let Some(style) = control_style.or_else(|| representative_style(base)) else {
+  let base_style = representative_style(base);
+  let Some(style) = control_style.or(base_style) else {
     return AccentLayout {
       math_box: base_box,
       accent_baseline_y_pt: 0.0,
@@ -7092,7 +7224,22 @@ fn layout_accent(
   let base_italics_correction = base_box.italics_correction_pt;
   let base_italics_correction_in_advance = base_box.italics_correction_in_advance;
   let base_text_like = !options.exact_frame_width && base_box.text_like;
-  let base_attachment = if options.bottom {
+  let word_accent = !context.drawingml_host && !options.exact_frame_width;
+  // Italic correction reserves room after the nucleus for following math.
+  // The accent covers the nucleus's own advance.
+  let nucleus_width = if base_italics_correction_in_advance {
+    base_width - base_italics_correction
+  } else {
+    base_width
+  };
+  let base_attachment = if word_accent {
+    // Word uses the glyph's MATH attachment for a same-size nucleus. With
+    // different run and control sizes it centers the accent on the base.
+    base_style
+      .filter(|base| base.font_size_pt == style.font_size_pt)
+      .and(base_box.top_accent_attachment_pt)
+      .unwrap_or(nucleus_width / 2.0)
+  } else if options.bottom {
     base_box.bottom_accent_attachment_pt()
   } else {
     base_box.top_accent_attachment_pt()
@@ -7128,12 +7275,20 @@ fn layout_accent(
     normal_accent = feature_box;
   }
   let normal_accent_attachment = normal_accent.top_accent_attachment_pt();
+  let fit = word_accent.then(|| WordAccentFit {
+    width_pt: 2.0
+      * base_attachment
+        .min(nucleus_width - base_attachment)
+        .max(0.0),
+    flatten,
+  });
   let normal_semantic_placement = normal_accent.semantic_text_placement();
 
   let mut accent = layout_horizontal_math_variant(
     character,
     &accent_style,
     base_width,
+    fit,
     &accent_features,
     metrics,
   )
@@ -7143,6 +7298,7 @@ fn layout_accent(
         character,
         &accent_style,
         base_width,
+        fit,
         &fallback_features,
         metrics,
       )
@@ -8016,6 +8172,29 @@ mod tests {
   }
 
   #[test]
+  fn word_math_italics_correction_depends_on_the_next_atom() {
+    let style = TextStyle {
+      font_family: Some(Arc::from("Cambria Math")),
+      font_size_pt: 48.0,
+      ..TextStyle::default()
+    };
+    let text = |value: &str| split_math_text(value.to_owned(), style.clone(), true);
+    let base = text("𝒯");
+    let context = MathLayoutContext::root(false, false, false);
+    let mut metrics = TextMetrics::new();
+    let terminal = layout_node(&base, context, &mut metrics);
+    for (next, continues_identifier) in [("𝕖", true), ("1", true), ("+", false), ("(", false)] {
+      let child = super::layout_row_child(&base, Some(&text(next)), context, &mut metrics);
+      let expected = if continues_identifier {
+        terminal.width_pt - terminal.italics_correction_pt
+      } else {
+        terminal.width_pt
+      };
+      assert!((child.width_pt - expected).abs() < 0.001, "{next}");
+    }
+  }
+
+  #[test]
   fn repeated_accent_parts_retain_their_source_mapping_and_assembly_positions() {
     let style = TextStyle::default();
     let mut accent = MathBox::empty();
@@ -8667,8 +8846,14 @@ mod tests {
       MathLayoutContext::root(false, false, false),
       &mut metrics,
     );
-    fully_painted_box.replace_backgrounds_with_union(yellow);
-    fully_painted_box.expand_to_background_bounds();
+    super::finish_math_box(
+      &mut fully_painted_box,
+      &fully_painted,
+      control_style,
+      0.0,
+      0.0,
+      &mut metrics,
+    );
     let backgrounds = fully_painted_box
       .items
       .iter()
@@ -8686,8 +8871,8 @@ mod tests {
         ..
       } if x_pt.abs() <= f32::EPSILON
         && (*width_pt - fully_painted_box.width_pt).abs() <= f32::EPSILON
-        && *y_pt >= -fully_painted_box.ascent_pt - f32::EPSILON
-        && *y_pt + *height_pt <= fully_painted_box.descent_pt + f32::EPSILON
+        && (*y_pt + fully_painted_box.ascent_pt).abs() <= f32::EPSILON
+        && (*height_pt - (fully_painted_box.ascent_pt + fully_painted_box.descent_pt)).abs() <= f32::EPSILON
         && *height_pt > 0.0
         && *color == yellow
     ));
@@ -9463,18 +9648,14 @@ mod tests {
       .semantic_text(),
       "+\u{2026}"
     );
-    assert_eq!(
-      MathNode::row([
-        automatic("x"),
-        highlighted(split_math_text(
-          "+\u{2026}".to_string(),
-          TextStyle::default(),
-          true,
-        )),
-      ])
-      .semantic_text(),
-      "x+\u{22ef}"
-    );
+    let tail = || split_math_text("+…".to_owned(), TextStyle::default(), true);
+    let shaded = MathNode::row([fraction(), highlighted(tail())]);
+    let plain = MathNode::row([fraction(), tail()]);
+    assert_eq!(shaded.semantic_text(), "x1+⋯");
+    let context = MathLayoutContext::root(false, false, false);
+    let mut metrics = TextMetrics::new();
+    let width = layout_node(&plain, context, &mut metrics).width_pt;
+    assert!((layout_node(&shaded, context, &mut metrics).width_pt - width).abs() < 0.001);
   }
 
   #[test]
@@ -10015,6 +10196,22 @@ mod tests {
     assert_eq!(automatic_math_spacing(Relation, Space, text_context), None);
 
     let ellipsis = MathSpacingClass::Ellipsis;
+    let paragraph_gap = Some(MathSpacing {
+      em: MATH_THIN_SPACE_EM,
+      owner: MathSpacingOwner::Paragraph,
+    });
+    assert_eq!(
+      automatic_math_spacing(ellipsis, Normal, text_context),
+      paragraph_gap
+    );
+    assert_eq!(
+      automatic_math_spacing(Normal, ellipsis, text_context),
+      paragraph_gap
+    );
+    assert_eq!(
+      automatic_math_spacing(ellipsis, Normal, script_context),
+      None
+    );
     assert_eq!(
       automatic_math_spacing(Binary, ellipsis, text_context),
       medium_left
@@ -10113,6 +10310,7 @@ mod tests {
 
   fn office_math_break_layout(
     body: &str,
+    display: bool,
     break_binary: m::BreakBinaryOperatorValues,
     break_subtraction: m::BreakBinarySubtractionValues,
   ) -> Arc<crate::docx::OfficeMathLineLayout> {
@@ -10129,7 +10327,7 @@ mod tests {
       std::iter::once(&paragraph.paragraph_choice[0]),
       &TextStyle::default(),
       &styles,
-      false,
+      display,
     )
     .and_then(|image| image.office_math_line_layout)
     .expect("binary and relation operators provide OfficeMath break fragments")
@@ -10138,8 +10336,35 @@ mod tests {
   #[test]
   fn office_math_break_binary_placement_covers_before_after_and_repeat() {
     let run = r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>a+b=c</m:t></m:r>"#;
+    for policy in [
+      m::BreakBinaryOperatorValues::Before,
+      m::BreakBinaryOperatorValues::After,
+      m::BreakBinaryOperatorValues::Repeat,
+    ] {
+      let inline = office_math_break_layout(
+        run,
+        false,
+        policy,
+        m::BreakBinarySubtractionValues::MinusMinus,
+      );
+      assert_eq!(
+        inline
+          .fragments
+          .iter()
+          .map(|part| part.image.alt_text.as_deref().unwrap())
+          .collect::<Vec<_>>(),
+        ["a+", "b=", "c"]
+      );
+      assert!(
+        inline
+          .fragments
+          .iter()
+          .all(|part| part.wrapped_prefix.is_none())
+      );
+    }
     let before = office_math_break_layout(
       run,
+      true,
       m::BreakBinaryOperatorValues::Before,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
@@ -10149,11 +10374,12 @@ mod tests {
         .iter()
         .map(|fragment| fragment.image.alt_text.as_deref().unwrap_or_default())
         .collect::<Vec<_>>(),
-      ["a+", "b=", "c"]
+      ["a", "+b", "=c"]
     );
 
     let after = office_math_break_layout(
       run,
+      true,
       m::BreakBinaryOperatorValues::After,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
@@ -10163,11 +10389,12 @@ mod tests {
         .iter()
         .map(|fragment| fragment.image.alt_text.as_deref().unwrap_or_default())
         .collect::<Vec<_>>(),
-      ["a", "+b", "=c"]
+      ["a+", "b=", "c"]
     );
 
     let repeat = office_math_break_layout(
       run,
+      true,
       m::BreakBinaryOperatorValues::Repeat,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
@@ -10195,11 +10422,12 @@ mod tests {
   }
 
   #[test]
-  fn office_math_break_before_keeps_ellipsis_context_across_fragments() {
+  fn office_math_break_after_keeps_ellipsis_context_across_fragments() {
     let run = r#"<m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>1</m:t></m:r></m:den></m:f><m:r><m:t>+…</m:t></m:r>"#;
     let layout = office_math_break_layout(
       run,
-      m::BreakBinaryOperatorValues::Before,
+      true,
+      m::BreakBinaryOperatorValues::After,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
     assert_eq!(
@@ -10217,6 +10445,7 @@ mod tests {
     let run = r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>a-b</m:t></m:r>"#;
     let minus_plus = office_math_break_layout(
       run,
+      true,
       m::BreakBinaryOperatorValues::Repeat,
       m::BreakBinarySubtractionValues::MinusPlus,
     );
@@ -10235,6 +10464,7 @@ mod tests {
 
     let plus_minus = office_math_break_layout(
       run,
+      true,
       m::BreakBinaryOperatorValues::Repeat,
       m::BreakBinarySubtractionValues::PlusMinus,
     );
@@ -10258,21 +10488,25 @@ mod tests {
   fn office_math_break_manual_requires_an_operator_and_keeps_align_at() {
     let valid = office_math_break_layout(
       r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>a+</m:t></m:r><m:r><m:rPr><m:sty m:val="p"/><m:brk m:alnAt="1"/></m:rPr><m:t>=b</m:t></m:r>"#,
+      true,
       m::BreakBinaryOperatorValues::Before,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
     assert!(valid.has_manual_break);
-    assert!(matches!(
-      valid.fragments[1].break_before,
+    assert!(valid.operator_offsets_pt[0] > 0.0);
+    assert!(valid.fragments.iter().any(|fragment| matches!(
+      fragment.break_before,
       Some(crate::docx::OfficeMathBreakKind::Manual { align_at: Some(1) })
-    ));
+    )));
 
     let ignored = office_math_break_layout(
       r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>a+</m:t></m:r><m:r><m:rPr><m:sty m:val="p"/><m:brk m:alnAt="1"/></m:rPr><m:t>b</m:t></m:r>"#,
+      true,
       m::BreakBinaryOperatorValues::Before,
       m::BreakBinarySubtractionValues::MinusMinus,
     );
     assert!(!ignored.has_manual_break);
+    assert!(ignored.operator_offsets_pt.is_empty());
   }
 
   #[test]

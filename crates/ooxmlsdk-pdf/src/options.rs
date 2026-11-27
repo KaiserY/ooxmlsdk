@@ -46,6 +46,7 @@ pub enum PdfOptionFeature {
   FieldUpdateDateTime,
   FieldUpdateTimeZone,
   UpdateFieldsAtPrint,
+  PrintHiddenText,
   PaperSize,
   TaggedPdf,
   Bookmarks,
@@ -64,7 +65,7 @@ pub enum PdfOptionFeature {
 }
 
 impl PdfOptionFeature {
-  pub const ALL: [Self; 26] = [
+  pub const ALL: [Self; 27] = [
     Self::PdfVersion,
     Self::PdfA,
     Self::PdfUa,
@@ -76,6 +77,7 @@ impl PdfOptionFeature {
     Self::FieldUpdateDateTime,
     Self::FieldUpdateTimeZone,
     Self::UpdateFieldsAtPrint,
+    Self::PrintHiddenText,
     Self::PaperSize,
     Self::TaggedPdf,
     Self::Bookmarks,
@@ -107,6 +109,7 @@ impl fmt::Display for PdfOptionFeature {
       Self::DocumentLanguage => "document-language",
       Self::FieldUpdateDateTime => "field-update-date-time",
       Self::FieldUpdateTimeZone => "field-update-time-zone",
+      Self::PrintHiddenText => "print-hidden-text",
       Self::UpdateFieldsAtPrint => "update-fields-at-print",
       Self::PaperSize => "paper-size",
       Self::TaggedPdf => "tagged-pdf",
@@ -168,11 +171,15 @@ pub const fn pdf_option_support(
     {
       Support::SupportedWithRestrictions
     }
+    Feature::PrintHiddenText if matches!(document_kind, PdfDocumentKind::Docx) => {
+      Support::Supported
+    }
     Feature::SkipEmptyPages
     | Feature::TransparencyFlattening
     | Feature::PaperSize
     | Feature::FormFields
     | Feature::UpdateFieldsAtPrint
+    | Feature::PrintHiddenText
     | Feature::Watermark
     | Feature::SinglePageSheets => Support::Unsupported,
   }
@@ -276,6 +283,9 @@ pub struct PdfOptions {
   /// Supported for DOCX only.
   pub update_fields_at_print: Option<bool>,
 
+  /// Print Word text and paragraph marks formatted as hidden. Defaults to off.
+  pub print_hidden_text: Option<bool>,
+
   /// Local civil time used to refresh unlocked WordprocessingML DATE, TIME,
   /// PRINTDATE, SAVEDATE, and PresentationML datetime fields, and to evaluate
   /// SpreadsheetML TODAY(). When absent, Word/Presentation cached fields stay
@@ -325,6 +335,7 @@ impl Default for PdfOptions {
       automatic_hyphenation_languages: None,
       english_hyphenation_dictionary: None,
       update_fields_at_print: None,
+      print_hidden_text: None,
       field_update_datetime: None,
       field_open_datetime: None,
       field_update_time_zone: None,
@@ -379,6 +390,17 @@ pub struct PdfDateTime {
 }
 
 impl PdfOptions {
+  pub(crate) fn office_fixed_output_kind(&self) -> Option<PdfDocumentKind> {
+    match self.images.optimization_policy {
+      PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(kind) => Some(kind),
+      PdfImageOptimizationPolicy::Requested => None,
+    }
+  }
+
+  pub(crate) fn is_word_fixed_output(&self) -> bool {
+    self.office_fixed_output_kind() == Some(PdfDocumentKind::Docx)
+  }
+
   pub(crate) fn effective_jpeg_quality(&self) -> Option<u8> {
     self.images.jpeg_quality.or(self.jpeg_quality)
   }
@@ -409,6 +431,7 @@ impl PdfOptions {
       field_open_datetime: self.field_open_datetime,
       field_update_time_zone: self.field_update_time_zone.clone(),
       update_fields_at_print: self.update_fields_at_print,
+      print_hidden_text: self.print_hidden_text,
       include_hidden_slides: self.include_hidden_slides,
       // WdExportOptimizeFor selects the fixed-output bitmap surface itself:
       // Word's controlled static-3D screen export realizes a 34.5-point face
@@ -423,7 +446,7 @@ impl PdfOptions {
     }
   }
 
-  fn fixed_output_forbids_transparency(&self) -> bool {
+  pub(crate) fn fixed_output_forbids_transparency(&self) -> bool {
     let office_fixed_output = matches!(
       self.images.optimization_policy,
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(_)
@@ -452,6 +475,13 @@ impl PdfOptions {
         document_kind,
         PdfOptionFeature::UpdateFieldsAtPrint,
         "print-time field updates apply only to WordprocessingML",
+      );
+    }
+    if self.print_hidden_text.is_some() && document_kind != PdfDocumentKind::Docx {
+      return unsupported(
+        document_kind,
+        PdfOptionFeature::PrintHiddenText,
+        "printing hidden text applies only to WordprocessingML",
       );
     }
     let mut effective = self;
@@ -1418,6 +1448,7 @@ mod tests {
       field_user_initials: Some(String::new()),
       field_template_path: Some(r"C:\Templates\Observed.dotm".into()),
       update_fields_at_print: Some(true),
+      print_hidden_text: Some(true),
       linked_styles_template: Some(template.clone()),
       ..Default::default()
     };
@@ -1430,6 +1461,7 @@ mod tests {
       Some(r"C:\Templates\Observed.dotm")
     );
     assert_eq!(layout.update_fields_at_print, Some(true));
+    assert_eq!(layout.print_hidden_text, Some(true));
     assert!(Arc::ptr_eq(
       layout.linked_styles_template.as_ref().unwrap(),
       &template

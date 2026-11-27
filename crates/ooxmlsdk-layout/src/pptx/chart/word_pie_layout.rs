@@ -1306,11 +1306,12 @@ impl Layout<'_> {
     }
     improved
   }
-  fn initialize(&mut self, moving: &[usize]) {
+  fn initialize(&mut self, moving: &[usize]) -> bool {
     // The cluster pass asks for zero-gap distances. Geometry caches retain
     // those conservative box distances until either shape changes version.
     let mut forced = Vec::with_capacity(moving.len());
     let mut area = 0.0;
+    let mut has_conflict = false;
     for &i in moving {
       let label = &self.labels[i];
       area += (label.bounds[2] - label.bounds[0]) * (label.bounds[3] - label.bounds[1]);
@@ -1328,6 +1329,7 @@ impl Layout<'_> {
           pair_cost += self.pair(b, a, 0.0) * weight;
         }
       }
+      has_conflict |= pair_cost > 0.0;
       forced.push(pair_cost * 100.0 > 175.0 && pair_cost * 100.0 <= 900.0);
     }
     let mut longest = 0;
@@ -1350,6 +1352,7 @@ impl Layout<'_> {
       .trunc()
       .min(500.0);
     }
+    has_conflict
   }
 }
 
@@ -1383,7 +1386,11 @@ pub(super) fn place(sectors: &[Sector], labels: &mut [Label], obstacles: &[Bound
     seed: 0,
     chart,
   };
-  layout.initialize(&moving);
+  // A label that didn't fit inside its wedge can already be clear at its
+  // outside anchor. Word retains that anchor until a collision needs layout.
+  if !layout.initialize(&moving) {
+    return;
+  }
   let mut total = layout.cost(None);
   let mut best = f64::INFINITY;
   let maximum_iterations = (moving.len().min(50) * 1000).min(20_000);

@@ -16,7 +16,7 @@ pub(crate) fn font_symbol_code(font: Option<&str>, code: u32) -> Option<char> {
   if font.contains("wingdings") {
     return wingdings_symbol(low_byte).or_else(|| char::from_u32(code));
   }
-  if font == "symbol" || font.ends_with(" symbol") {
+  if adobe_symbol_family(&font) {
     return symbol_font_symbol(low_byte).or_else(|| char::from_u32(code));
   }
 
@@ -29,17 +29,25 @@ pub(crate) fn font_symbol_code(font: Option<&str>, code: u32) -> Option<char> {
   })
 }
 
-pub(crate) fn font_symbol_transport_text<'a>(font: Option<&str>, text: &'a str) -> Cow<'a, str> {
-  let font = font.unwrap_or("");
-  let is_symbol_font = font.eq_ignore_ascii_case("Symbol")
-    || font
+fn adobe_symbol_family(font: &str) -> bool {
+  // Segoe UI Symbol has a Unicode cmap. Its Latin glyphs and symbols keep
+  // their Unicode values in Office text and numbering.
+  font.eq_ignore_ascii_case("Symbol")
+    || (font
       .get(font.len().saturating_sub(" symbol".len())..)
       .is_some_and(|suffix| suffix.eq_ignore_ascii_case(" symbol"))
-    || {
-      let font = font.to_ascii_lowercase();
-      font.contains("wingdings") || font.contains("webdings")
-    };
-  if !is_symbol_font {
+      && !font.eq_ignore_ascii_case("Segoe UI Symbol"))
+}
+
+pub(crate) fn symbol_transport_font(font: &str) -> bool {
+  adobe_symbol_family(font) || {
+    let font = font.to_ascii_lowercase();
+    font.contains("wingdings") || font.contains("webdings")
+  }
+}
+
+pub(crate) fn font_symbol_transport_text<'a>(font: Option<&str>, text: &'a str) -> Cow<'a, str> {
+  if !symbol_transport_font(font.unwrap_or("")) {
     return Cow::Borrowed(text);
   }
 
@@ -267,6 +275,15 @@ mod tests {
   fn ordinary_text_is_borrowed_and_unchanged() {
     let text = font_symbol_transport_text(Some("Calibri"), "q");
     assert!(matches!(text, Cow::Borrowed("q")));
+  }
+
+  #[test]
+  fn segoe_ui_symbol_preserves_unicode() {
+    assert!(matches!(
+      font_symbol_transport_text(Some("Segoe UI Symbol"), "☒Checked"),
+      Cow::Borrowed("☒Checked")
+    ));
+    assert_eq!(font_symbol_code(Some("Segoe UI Symbol"), 0x43), Some('C'));
   }
 
   #[test]

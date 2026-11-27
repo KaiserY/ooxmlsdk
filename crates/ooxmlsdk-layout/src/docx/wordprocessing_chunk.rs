@@ -58,7 +58,8 @@ pub(super) fn import(
   let alt_chunks =
     AltChunkCatalog::load_at_depth(&package, &main, resource.wordprocessing_depth + 1);
   let hyperlinks = HyperlinkCatalog::load(&package, &main);
-  let custom_xml_bindings = CustomXmlBindings::load(&package, &main);
+  styles.custom_xml_stores = Rc::new(custom_xml::CustomXmlStores::load(&package, &main));
+  let custom_xml_bindings = CustomXmlBindings::for_story(&styles.custom_xml_stores);
 
   // Word inserts a fragment without its terminal section mark. The first
   // internal mark creates a fresh application-default section; subsequent

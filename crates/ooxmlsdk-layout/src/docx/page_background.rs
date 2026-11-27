@@ -31,9 +31,11 @@ pub(super) fn linear_gradient(background: &super::w::DocumentBackground) -> Opti
     return None;
   }
   let model = crate::xlsx::object_resources::vml_background_model(shape);
-  let common::Fill::Gradient(mut gradient) =
-    super::word_vml_shape_common_fill(&model, kurbo::Affine::IDENTITY)
-  else {
+  let common::Fill::Gradient(mut gradient) = super::word_vml_common_fill(
+    &model,
+    kurbo::Affine::IDENTITY,
+    common::GradientPathContext::DrawingObject,
+  ) else {
     return None;
   };
   let focus = model
@@ -220,9 +222,11 @@ pub(super) fn radial_gradient_texture(background: &v::Background) -> Option<Inli
   };
   let mut model = crate::xlsx::object_resources::vml_background_model(background);
   model.fill_type = Some(v::FillTypeValues::GradientRadial);
-  let common::Fill::Gradient(mut gradient) =
-    super::word_vml_shape_common_fill(&model, kurbo::Affine::IDENTITY)
-  else {
+  let common::Fill::Gradient(mut gradient) = super::word_vml_common_fill(
+    &model,
+    kurbo::Affine::IDENTITY,
+    common::GradientPathContext::DrawingObject,
+  ) else {
     return None;
   };
   let focus = gradient.path?.fill_to;

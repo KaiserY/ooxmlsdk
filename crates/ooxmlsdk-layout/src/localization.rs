@@ -168,6 +168,7 @@ struct OfficeUiStringOverrides {
   chart_title: Option<&'static str>,
   word_chart_series_prefix: Option<&'static str>,
   chart_axis_title: Option<&'static str>,
+  pie_aggregate_category: Option<&'static str>,
   waterfall_legend: Option<[&'static str; 3]>,
   boolean_values: Option<[&'static str; 2]>,
   invalid_citation_source: Option<&'static str>,
@@ -177,6 +178,7 @@ const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
   OfficeUiStringOverrides {
     // Current Office UI exports: tdf137505 and testCustomPosDataLabels.
     language: "es",
+    pie_aggregate_category: Some("Otros"),
     chart_title: Some("Título del gráfico"),
     word_chart_series_prefix: None,
     // Current Of16-06.docx Office PDF, automatic ChartEx axis/legend text.
@@ -188,15 +190,17 @@ const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
   OfficeUiStringOverrides {
     // Current Office UI export: tdf127777.
     language: "fr",
+    pie_aggregate_category: Some("Autre"),
     chart_title: Some("Titre du graphique"),
     word_chart_series_prefix: Some("Série"),
-    chart_axis_title: None,
+    chart_axis_title: Some("Titre de l'axe"),
     waterfall_legend: None,
     boolean_values: Some(["FAUX", "VRAI"]),
     invalid_citation_source: None,
   },
   OfficeUiStringOverrides {
     language: "de",
+    pie_aggregate_category: Some("Andere"),
     // Current Office tdf121744.docx PDF, automatic c:title without c:tx.
     chart_title: Some("Diagrammtitel"),
     word_chart_series_prefix: Some("Datenreihen"),
@@ -208,6 +212,7 @@ const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
   },
   OfficeUiStringOverrides {
     language: "ja",
+    pie_aggregate_category: Some("その他"),
     chart_title: Some("グラフ タイトル"),
     word_chart_series_prefix: Some("系列"),
     // Current Office testChartDataTable.docx PDF, automatic bare c:catAx/c:title.
@@ -220,6 +225,7 @@ const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
   },
   OfficeUiStringOverrides {
     language: "ko",
+    pie_aggregate_category: Some("기타"),
     // Current Office legend_manual_layout.xlsx chart-sheet PDF.
     chart_title: Some("차트 제목"),
     word_chart_series_prefix: Some("계열"),
@@ -246,8 +252,8 @@ pub(crate) fn office_automatic_chart_title(ui_language: Option<&str>) -> &'stati
     .unwrap_or_else(|| OfficeStringCatalog::for_ui_language(ui_language).chart_title())
 }
 
-pub(crate) fn office_word_chart_series_prefix(ui_language: Option<&str>) -> &'static str {
-  // Native Word chart controls resolve absent c:tx from UI resources, not
+pub(crate) fn office_chart_series_prefix(ui_language: Option<&str>) -> &'static str {
+  // Native Word and PowerPoint chart controls resolve absent c:tx from UI resources, not
   // c:lang or the embedded workbook. Spanish uses the English Series prefix.
   ui_string_overrides(ui_language)
     .and_then(|strings| strings.word_chart_series_prefix)
@@ -258,6 +264,18 @@ pub(crate) fn office_automatic_chart_axis_title(ui_language: Option<&str>) -> &'
   ui_string_overrides(ui_language)
     .and_then(|strings| strings.chart_axis_title)
     .unwrap_or_else(|| OfficeStringCatalog::for_ui_language(ui_language).chart_axis_title())
+}
+
+pub(crate) fn office_pie_aggregate_category(ui_language: Option<&str>) -> &'static str {
+  ui_string_overrides(ui_language)
+    .and_then(|strings| strings.pie_aggregate_category)
+    .unwrap_or_else(|| {
+      if resolve_resource_locale(ui_language).is_chinese() {
+        "其他"
+      } else {
+        "Other"
+      }
+    })
 }
 
 pub(crate) fn office_waterfall_legend(ui_language: Option<&str>) -> [&'static str; 3] {

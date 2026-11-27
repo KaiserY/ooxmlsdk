@@ -6,6 +6,30 @@ fn fit_metadata(shape: &crate::docx::InlineShape) -> Option<&crate::docx::Diagra
   shape.diagram_text_frame.as_ref()?.auto_fit.as_ref()
 }
 
+pub(in crate::docx) fn diagram_label_fit(
+  shape: &crate::docx::InlineShape,
+  styles: &crate::docx::StylesCatalog,
+  metrics: &mut TextMetrics,
+) -> f32 {
+  let Some(metadata) = fit_metadata(shape) else {
+    return 1.0;
+  };
+  let maximum = metadata.maximum_font_size_pt;
+  if maximum <= 0.0 || !metadata.fit_text {
+    return 1.0;
+  }
+  let mut flow = flow_context(
+    PageSetup::default(),
+    0,
+    SectionColumns::default(),
+    0,
+    0,
+    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
+  );
+  flow.compatibility_mode = styles.import_settings.compatibility_mode;
+  fitted_size(shape, flow, metrics, maximum, false) / maximum
+}
+
 pub(super) fn fit_children(
   children: &mut [InlineItem],
   flow: FlowContext,
@@ -13,6 +37,19 @@ pub(super) fn fit_children(
 ) {
   let mut sizes = Vec::new();
   let mut groups: HashMap<String, f32> = HashMap::default();
+  // Directly formatted labels keep their glyph sizes. Their layout-defined
+  // margins follow the group's width fit before its height limit is applied.
+  let mut width_groups: HashMap<String, f32> = children
+    .iter()
+    .filter_map(|item| {
+      let InlineItem::Shape(shape) = item else {
+        return None;
+      };
+      let metadata = fit_metadata(shape)?;
+      let group = metadata.sync_group.as_ref()?;
+      (!metadata.fit_text).then(|| (group.clone(), f32::INFINITY))
+    })
+    .collect();
   for (index, item) in children.iter().enumerate() {
     let InlineItem::Shape(shape) = item else {
       continue;
@@ -20,27 +57,42 @@ pub(super) fn fit_children(
     let Some(metadata) = fit_metadata(shape) else {
       continue;
     };
-    let size = fitted_size(shape, flow, text_metrics);
+    if !metadata.fit_text {
+      sizes.push((index, None));
+      continue;
+    }
+    let mut maximum = metadata.maximum_font_size_pt;
+    if let Some(width_size) = metadata
+      .sync_group
+      .as_ref()
+      .and_then(|g| width_groups.get_mut(g))
+    {
+      maximum = fitted_size(shape, flow, text_metrics, maximum, true);
+      *width_size = width_size.min(maximum);
+    }
+    let size = fitted_size(shape, flow, text_metrics, maximum, false);
     if let Some(group) = &metadata.sync_group {
       groups
         .entry(group.clone())
         .and_modify(|current| *current = (*current).min(size))
         .or_insert(size);
     }
-    sizes.push((index, size));
+    sizes.push((index, Some(size)));
   }
   for (index, size) in sizes {
     let InlineItem::Shape(shape) = &mut children[index] else {
       unreachable!("fitted shape index");
     };
     let metadata = fit_metadata(shape).unwrap();
-    let size = metadata
-      .sync_group
-      .as_ref()
-      .and_then(|group| groups.get(group))
-      .copied()
-      .unwrap_or(size);
-    apply_size(shape, size);
+    let group = metadata.sync_group.as_ref();
+    if let Some(size) = size {
+      let size = group.and_then(|g| groups.get(g)).copied().unwrap_or(size);
+      apply_size(shape, size);
+    } else if let Some(&size) = group.and_then(|g| width_groups.get(g))
+      && size.is_finite()
+    {
+      apply_insets(shape, metadata.fitted_margins, size);
+    }
   }
 }
 
@@ -48,9 +100,10 @@ fn fitted_size(
   source: &crate::docx::InlineShape,
   flow: FlowContext,
   text_metrics: &mut TextMetrics,
+  maximum: f32,
+  width_only: bool,
 ) -> f32 {
   let metadata = fit_metadata(source).unwrap();
-  let maximum = metadata.maximum_font_size_pt;
   let minimum = metadata.minimum_font_size_pt.max(1.0).min(maximum);
   if !maximum.is_finite() || maximum <= 0.0 {
     return maximum;
@@ -73,14 +126,25 @@ fn fitted_size(
       },
       textbox_content_border_inset(&probe),
     );
-    if content.width <= 0.0 || content.height <= 0.0 {
+    if content.width <= 0.0 {
       return false;
     }
-    let height = shape_text_box_measured_content_height(flow, &probe, content.width, text_metrics);
-    height <= content.height + LAYOUT_EPSILON_PT
-      && (probe.text_box_word_wrap
-        || shape_text_box_unwrapped_content_width(flow, &probe, content.width, text_metrics)
-          <= content.width + LAYOUT_EPSILON_PT)
+    if !width_only {
+      let height =
+        shape_text_box_measured_content_height(flow, &probe, content.width, text_metrics);
+      if content.height <= 0.0 || height > content.height + LAYOUT_EPSILON_PT {
+        return false;
+      }
+    }
+    // Word shrinks a SmartArt label before splitting an unbreakable word.
+    // Wrappable text can still use more than one line between words.
+    let widths = shape_text_box_content_width_range(flow, &probe, content.width, text_metrics);
+    let required = if probe.text_box_word_wrap {
+      widths.minimum_pt
+    } else {
+      widths.maximum_pt
+    };
+    required <= content.width + LAYOUT_EPSILON_PT
   };
   if fits(maximum) {
     return maximum;
@@ -139,41 +203,37 @@ fn apply_size(shape: &mut crate::docx::InlineShape, size: f32) {
         round_font_size(&mut run.style);
       }
     }
-    let font_size = paragraph.base_style.font_size_pt;
     if let Some(properties) = source.properties.as_deref() {
       super::super::diagram::apply_paragraph_spacing(
-        &mut paragraph.format,
+        paragraph,
         properties,
-        font_size,
         index == 0,
         index + 1 == count,
       );
-      // Synthesized SmartArt bullets use .9em per nesting step; an authored
-      // marL/indent is a literal DrawingML distance and remains unchanged.
-      if source.synthesized_bullet_left_margin {
-        let levels = properties.left_margin.unwrap_or_default() as f32 / 285_750.0;
-        paragraph.format.indent_left_pt = font_size * 0.9 * levels;
-      }
-      if source.synthesized_bullet_indent {
-        paragraph.format.first_line_indent_pt = -font_size * 0.9;
-      }
-      paragraph.format.indent_left_pt = paragraph
-        .format
-        .indent_left_pt
-        .max(-paragraph.format.first_line_indent_pt);
+      super::super::diagram::apply_generated_bullet_indents(
+        paragraph,
+        Some(properties),
+        source.synthesized_bullet_left_margin,
+        source.synthesized_bullet_indent,
+      );
     }
   }
-  for (index, inset) in [
+  apply_insets(shape, metadata.fitted_margins, size);
+}
+
+fn apply_insets(
+  shape: &mut crate::docx::InlineShape,
+  margins: [Option<crate::render::diagram::DiagramFontMargin>; 4],
+  size: f32,
+) {
+  for (margin, inset) in margins.into_iter().zip([
     &mut shape.text_inset_left_pt,
     &mut shape.text_inset_top_pt,
     &mut shape.text_inset_right_pt,
     &mut shape.text_inset_bottom_pt,
-  ]
-  .into_iter()
-  .enumerate()
-  {
-    if metadata.font_scaled_insets[index] {
-      *inset *= scale;
+  ]) {
+    if let Some(margin) = margin {
+      *inset = margin.points(size);
     }
   }
 }

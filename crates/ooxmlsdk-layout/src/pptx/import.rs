@@ -104,18 +104,6 @@ impl PowerPointImport {
       .or_else(|| self.get_current_theme_ptr())
   }
 
-  pub(crate) fn ensure_theme(&mut self, theme: ThemeFragmentRecord) -> &ThemeFragmentRecord {
-    if let Some(index) = self
-      .themes
-      .iter()
-      .position(|existing| existing.path == theme.path)
-    {
-      return &self.themes[index];
-    }
-    self.themes.push(theme);
-    self.themes.last().expect("theme inserted")
-  }
-
   pub(crate) fn get_scheme_color_token(
     &self,
     token: a::SchemeColorValues,

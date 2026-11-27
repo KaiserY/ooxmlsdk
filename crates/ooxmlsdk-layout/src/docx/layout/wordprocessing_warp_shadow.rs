@@ -300,7 +300,7 @@ mod tests {
   fn flat_shadow(font: f32, blur_pt: f32) -> WordprocessingTextShadow {
     let scale = super::super::wordprocessing_text_geometry_render_scale(font);
     let scale =
-      common::drawingml_image_effects::word_static_3d_shadow_length_scale(blur_pt / 0.75, scale);
+      common::drawingml_image_effects::fixed_output_text_shadow_length_scale(blur_pt / 0.75, scale);
     WordprocessingTextShadow {
       blur_radius_px: blur_pt / 0.75,
       distance_px: 0.0,

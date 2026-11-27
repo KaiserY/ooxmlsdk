@@ -111,13 +111,11 @@ pub(super) fn header_layout(
   )
 }
 
-pub(super) fn paragraph_format(
+pub(super) fn apply_direct_paragraph_format(
   styles: &StylesCatalog,
-  style_id: Option<&str>,
-  base_format: ParagraphFormat,
+  mut format: ParagraphFormat,
   direct_properties: Option<ParagraphProps<'_>>,
 ) -> ParagraphFormat {
-  let mut format = styles.paragraph_format_with_base(style_id, base_format);
   // Word ignores a sole empty header/footer paragraph while its layout properties
   // retain the paragraph style. Native controls activate that story when
   // direct alignment, direction, spacing, pagination, indent or tabs differ.
@@ -176,36 +174,34 @@ fn run_style_with_character_style_policy(
   apply_hyperlink_character_style: bool,
 ) -> TextStyle {
   let mut style = base_style;
-  let Some(properties) = properties else {
-    styles.automatic_escapement_fonts.resolve(&mut style);
-    return style;
-  };
-
-  let character_style_id =
-    super::run_properties_run_style(properties).map(|run_style| run_style.val.as_str());
-  if !apply_hyperlink_character_style
-    && let Some(id) = character_style_id.filter(|id| styles.is_hyperlink_character_style(id))
-  {
-    // Word prints cached TOC link text with the character style's rFonts.
-    // The TOC paragraph supplies size, emphasis and decoration. Direct run
-    // properties still take precedence, including an explicit font override.
-    for entry in styles.style_chain(Some(id)) {
-      if matches!(entry.style_type, Some(w::StyleValues::Character)) {
-        super::merge_style_font_faces(&mut style, &entry.run_style);
+  if let Some(properties) = properties {
+    let character_style_id =
+      super::run_properties_run_style(properties).map(|run_style| run_style.val.as_str());
+    if !apply_hyperlink_character_style
+      && let Some(id) = character_style_id.filter(|id| styles.is_hyperlink_character_style(id))
+    {
+      // Word prints cached TOC link text with the character style's rFonts.
+      // The TOC paragraph supplies size, emphasis and decoration. Direct run
+      // properties still take precedence, including an explicit font override.
+      for entry in styles.style_chain(Some(id)) {
+        if matches!(entry.style_type, Some(w::StyleValues::Character)) {
+          super::merge_style_font_faces(&mut style, &entry.run_style);
+        }
       }
+      styles.apply_font_substitution(&mut style);
+    } else {
+      style = styles.character_run_style(character_style_id, style);
     }
-    styles.apply_font_substitution(&mut style);
-  } else {
-    style = styles.character_run_style(character_style_id, style);
+    merge_run_style(
+      &mut style,
+      Some(RunProps::Direct(properties)),
+      &styles.theme_fonts,
+      &styles.theme_colors,
+      styles.import_settings.compatibility_mode,
+    );
+    styles.apply_word_font_table_mappings(&mut style, RunProps::Direct(properties).run_fonts());
   }
-  merge_run_style(
-    &mut style,
-    Some(RunProps::Direct(properties)),
-    &styles.theme_fonts,
-    &styles.theme_colors,
-    styles.import_settings.compatibility_mode,
-  );
-  styles.apply_word_font_table_mappings(&mut style, RunProps::Direct(properties).run_fonts());
+  style.hidden &= !styles.import_settings.print_hidden_text;
   styles.automatic_escapement_fonts.resolve(&mut style);
   style
 }
@@ -507,7 +503,11 @@ fn merge_run_style_with_policy(
       style.wordprocessingml_balance_reference_font_family = if fonts.east_asia_theme.is_some() {
         None
       } else {
-        fonts.east_asia.as_deref().map(Arc::from)
+        fonts
+          .east_asia
+          .as_deref()
+          .map(word_run_face_name)
+          .map(Arc::from)
       };
     }
     if let Some(font_family) = resolve_word_run_font(
@@ -1016,6 +1016,16 @@ fn merge_run_style_with_policy(
     && let Some(underline) = properties.underline()
   {
     style.underline = !matches!(underline.val, Some(w::UnderlineValues::None));
+    if underline.color.is_some() || underline.theme_color.is_some() {
+      style.wordprocessing_underline_color_set = true;
+      style.underline_color = super::resolve_word_text_color(
+        underline.color.as_deref(),
+        underline.theme_color,
+        underline.theme_tint.as_deref(),
+        underline.theme_shade.as_deref(),
+        theme_colors,
+      );
+    }
   }
   if let Some(emphasis) = properties.emphasis() {
     style.wordprocessing_emphasis_mark = Some(emphasis.val);
@@ -1031,6 +1041,9 @@ fn merge_run_style_with_policy(
   }
   if let Some(small_caps) = properties.small_caps() {
     style.small_caps = small_caps.val.is_none_or(|value| value.as_bool());
+  }
+  if let Some(value) = properties.spec_vanish() {
+    style.wordprocessingml_spec_vanish = Some(value.val.is_none_or(|v| v.as_bool()));
   }
   if let Some(vanish) = properties.vanish() {
     style.hidden = vanish.val.is_none_or(|value| value.as_bool());
@@ -1417,6 +1430,22 @@ fn w14_effect_alignment(alignment: Option<w14::RectangleAlignmentValues>) -> (f3
   }
 }
 
+// [MS-OI29500] §17.3.2.26 limits a run face name to 31 UTF-16 code
+// units. Word looks up this prefix against the original font-table keys.
+fn word_run_face_name(name: &str) -> &str {
+  if name.len() <= 31 {
+    return name;
+  }
+  let mut units = 0;
+  for (index, ch) in name.char_indices() {
+    units += ch.len_utf16();
+    if units > 31 {
+      return &name[..index];
+    }
+  }
+  name
+}
+
 fn resolve_word_run_font(
   direct: Option<&str>,
   theme: Option<w::ThemeFontValues>,
@@ -1435,6 +1464,7 @@ fn resolve_word_run_font(
   // value. Only an absent name inherits: native Word retains "inherit" and
   // "default" as explicit missing faces, then applies its font mapper.
   direct
+    .map(word_run_face_name)
     .filter(|value| !value.trim().is_empty())
     .map(Arc::from)
 }
@@ -1521,6 +1551,17 @@ pub(super) fn highlight_color(
 mod tests {
   use super::*;
   use ooxmlsdk::sdk::SdkType;
+
+  #[test]
+  fn word_run_face_names_use_the_native_utf16_key() {
+    let prefix = "A".repeat(29);
+    let full = format!("{prefix}𝒳");
+    assert_eq!(word_run_face_name(&format!("{full}Z")), full);
+    let prefix = "A".repeat(30);
+    assert_eq!(word_run_face_name(&format!("{prefix}𝒳")), prefix);
+    let cjk = "明".repeat(31);
+    assert_eq!(word_run_face_name(&format!("{cjk}朝")), cjk);
+  }
 
   #[test]
   fn east_asian_vertical_run_keeps_source_ownership_and_explicit_false() {
@@ -1721,10 +1762,9 @@ mod tests {
         r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{properties}</w:pPr>"#
       );
       let direct = w::ParagraphProperties::from_bytes(xml.as_bytes()).unwrap();
-      let got = paragraph_format(
+      let got = apply_direct_paragraph_format(
         &styles,
-        None,
-        ParagraphFormat::default(),
+        styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
       assert_eq!(
@@ -1755,10 +1795,9 @@ mod tests {
         r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:widowControl w:val="0"/><w:jc w:val="{alignment}"/></w:pPr>"#
       );
       let direct = w::ParagraphProperties::from_bytes(xml.as_bytes()).unwrap();
-      let got = paragraph_format(
+      let got = apply_direct_paragraph_format(
         &styles,
-        None,
-        ParagraphFormat::default(),
+        styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
       assert_eq!(got.header_layout_differs_from_style, changed);
@@ -1777,10 +1816,9 @@ mod tests {
       r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{border}</w:pPr>"#
     );
     let inherited = w::ParagraphProperties::from_bytes(xml.as_bytes()).unwrap();
-    styles.doc_default_paragraph = paragraph_format(
+    styles.doc_default_paragraph = apply_direct_paragraph_format(
       &styles,
-      None,
-      ParagraphFormat::default(),
+      styles.paragraph_format_with_base(None, ParagraphFormat::default()),
       Some(ParagraphProps::Direct(&inherited)),
     );
     for (properties, changed) in [
@@ -1801,10 +1839,9 @@ mod tests {
         r#"<w:pPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{properties}</w:pPr>"#
       );
       let direct = w::ParagraphProperties::from_bytes(xml.as_bytes()).unwrap();
-      let actual = paragraph_format(
+      let actual = apply_direct_paragraph_format(
         &styles,
-        None,
-        ParagraphFormat::default(),
+        styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
       assert_eq!(

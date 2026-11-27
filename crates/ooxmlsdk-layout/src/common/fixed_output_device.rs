@@ -26,6 +26,33 @@ struct Axis {
   scale: f32,
 }
 
+/// One EMF text origin before the final 3000-DPI device rounding.
+#[derive(Clone, Copy)]
+pub struct TextAxisOrigin {
+  axis: Axis,
+  fixed: f64,
+  device: f64,
+}
+
+impl TextAxisOrigin {
+  fn length_in_output_dots(self, points: f32) -> f64 {
+    let length = self
+      .axis
+      .pointfix((f64::from(points) * SOURCE_DPI / 72.0) as f32);
+    Axis::device_integer(self.fixed + length) - self.device
+  }
+
+  pub fn glyph_advance(self, points: f32) -> f32 {
+    // Native text-array accumulation uses the FLOAT device-to-inch and
+    // inch-to-point conversions separately. One ULP can move a TJ boundary.
+    output_dots_to_paint_points(self.length_in_output_dots(points))
+  }
+}
+
+fn output_dots_to_paint_points(dots: f64) -> f32 {
+  dots as f32 / OUTPUT_DPI as f32 * 72.0
+}
+
 impl Axis {
   fn new(viewport_dots: i32, reference_dots: i32, reference_mm: i32) -> Self {
     let frame = ((f64::from(viewport_dots) - 1.0) * 100.0 * f64::from(reference_mm)
@@ -41,12 +68,27 @@ impl Axis {
     }
   }
 
-  fn output_dots(self, source_dots: f32) -> f64 {
+  fn pointfix(self, source_dots: f32) -> f64 {
     let mapped = source_dots * self.scale;
-    // GDI first rounds to POINTFIX (28.4), then rounds that fixed point to a
-    // device integer. Keep this order, including negative coordinate ties.
-    let fixed = (f64::from(mapped) * 16.0).round();
+    (f64::from(mapped) * 16.0).round()
+  }
+
+  fn device_integer(fixed: f64) -> f64 {
+    // Keep GDI's POINTFIX-to-integer rounding, including negative ties.
     ((fixed + 8.0) / 16.0).floor()
+  }
+
+  fn output_dots(self, source_dots: f32) -> f64 {
+    Self::device_integer(self.pointfix(source_dots))
+  }
+
+  fn text_origin(self, points: f32) -> TextAxisOrigin {
+    let fixed = self.pointfix((f64::from(points) * SOURCE_DPI / 72.0) as f32);
+    TextAxisOrigin {
+      axis: self,
+      fixed,
+      device: Self::device_integer(fixed),
+    }
   }
 
   fn map_source(self, source_dots: f32) -> f32 {
@@ -57,7 +99,7 @@ impl Axis {
     // Native bitmap replay divides the device coordinate by its DPI before
     // multiplying by 72, both in FLOAT. Widening or replacing the division
     // with a precomputed scale can change the eventual bitmap allocation.
-    self.output_dots(source_dots as f32) as f32 / OUTPUT_DPI as f32 * 72.0
+    output_dots_to_paint_points(self.output_dots(source_dots as f32))
   }
 
   fn map_points(self, points: f32) -> f32 {
@@ -81,6 +123,19 @@ impl PageCoordinates {
       x: Axis::new(viewport[0], reference_dots[0], reference_mm[0]),
       y: Axis::new(viewport[1], reference_dots[1], reference_mm[1]),
     }
+  }
+
+  /// PowerPoint records slides on the configured portrait A4 reference DC.
+  /// The viewport follows the slide size in printer dots even for landscape
+  /// slides and custom paper. The reference device and millimeters come from
+  /// the PowerPoint EMF header, independently of the presentation dimensions.
+  pub fn for_powerpoint_slide(width_pt: f32, height_pt: f32) -> Option<Self> {
+    let viewport =
+      [width_pt, height_pt].map(|pt| (f64::from(pt) * SOURCE_DPI / 72.0).round() as i32);
+    viewport
+      .iter()
+      .all(|&dots| (2..=i32::MAX / 5).contains(&dots))
+      .then(|| Self::from_reference(viewport, [4961, 7016], [210, 297]))
   }
 
   pub fn for_standard_size(width_pt: f32, height_pt: f32) -> Option<Self> {
@@ -111,6 +166,21 @@ impl PageCoordinates {
   /// integer-device quantization or change font size, advances or line flow.
   pub fn map_point(&self, x: f32, y: f32) -> (f32, f32) {
     (self.x.map_points(x), self.y.map_points(y))
+  }
+
+  /// PowerPoint realizes a PDF font height between two vertical device
+  /// points. The same source font can gain one output dot on a later line.
+  pub fn map_font_height_at_baseline(&self, baseline: f32, height: f32) -> f32 {
+    // The font vector and text origin enter device space independently.
+    // Add their 28.4 values before converting the two ends to device dots.
+    (self.y.text_origin(baseline).length_in_output_dots(height) * 72.0 / OUTPUT_DPI) as f32
+  }
+
+  /// PowerPoint replays each horizontal glyph advance at the run's initial
+  /// origin. A sub-dot translation can therefore change TJ or Tc even when
+  /// the PDF text matrix and font size serialize to the same values.
+  pub fn horizontal_text_origin(&self, x: f32) -> TextAxisOrigin {
+    self.x.text_origin(x)
   }
 
   pub fn map_rectangle(&self, rect: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
@@ -147,6 +217,37 @@ impl PageCoordinates {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn powerpoint_replays_each_glyph_advance_at_the_run_origin() {
+    let slide = PageCoordinates::for_powerpoint_slide(720.0, 540.0).unwrap();
+    for (x, expected) in [
+      (204.170, [9.984, 13.344, 20.064, 22.224]),
+      (204.175, [9.960, 13.320, 20.040, 22.200]),
+      (204.240, [9.960, 13.320, 20.064, 22.224]),
+    ] {
+      let origin = slide.horizontal_text_origin(x);
+      for (dots, mapped) in [83.0, 111.0, 167.0, 185.0].into_iter().zip(expected) {
+        assert!((origin.glyph_advance(dots * 0.12) - mapped).abs() < 0.0001);
+      }
+    }
+    // First advance of "Antonio Vives". The extra ULP from a single f64
+    // conversion suppresses Office's three-unit adjustment after "An".
+    let origin = slide.horizontal_text_origin(288.1725);
+    assert_eq!(origin.glyph_advance(17.28), 720.0_f32 / 3000.0 * 72.0);
+  }
+
+  #[test]
+  fn powerpoint_replays_the_font_height_at_each_baseline() {
+    let slide = PageCoordinates::for_powerpoint_slide(720.0, 540.0).unwrap();
+    // A 32 pt Times New Roman run at two positions in the same native PDF.
+    assert!((slide.map_font_height_at_baseline(27.12, 32.04) - 32.064).abs() < 0.0001);
+    assert!((slide.map_font_height_at_baseline(186.745, 32.04) - 32.04).abs() < 0.0001);
+    // The separate 267-printer-dot font vector reaches the next output dot
+    // on the wrapped body line of 45541_Footer slide 5.
+    assert!((slide.map_font_height_at_baseline(436.345, 32.04) - 32.064).abs() < 0.0001);
+    assert_eq!(slide.map_point(61.25, 186.745), (61.272, 186.792));
+  }
 
   #[test]
   fn word_bitmap_replay_preserves_native_float_endpoint_subtraction() {

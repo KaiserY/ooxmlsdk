@@ -5,8 +5,8 @@ use super::*;
 
 #[derive(Clone, Copy, Default)]
 struct Bands {
-  widths: [i64; 3],
-  colors: [Option<RgbColor>; 3],
+  widths: [i64; 5],
+  colors: [Option<RgbColor>; 5],
 }
 
 impl Bands {
@@ -22,12 +22,10 @@ impl Bands {
         return None;
       }
       if border.compound {
-        let [a, b, c, 0, 0] = super::super::border_bands::device_widths(border)? else {
-          return None;
-        };
+        let widths = super::super::border_bands::device_widths(border)?;
         return Some(Self {
-          widths: [a, b, c],
-          colors: [Some(border.color), None, Some(border.color)],
+          widths,
+          colors: std::array::from_fn(|i| (i % 2 == 0 && widths[i] > 0).then_some(border.color)),
         });
       }
       return Some(Self {
@@ -38,21 +36,29 @@ impl Bands {
           })?,
           0,
           0,
+          0,
+          0,
         ],
-        colors: [Some(border.color), None, None],
+        colors: [Some(border.color), None, None, None, None],
       });
     }
     if border.shadow {
       return None;
     }
-    let widths = super::super::border_3d::device_band_widths(border)?;
+    let [a, b, c] = super::super::border_3d::device_band_widths(border)?;
     let mut colors = super::super::border_3d::band_colors(border);
     if trailing {
       colors.reverse();
     }
     Some(Self {
-      widths,
-      colors: colors.map(Some),
+      widths: [a, b, c, 0, 0],
+      colors: [
+        Some(colors[0]),
+        Some(colors[1]),
+        Some(colors[2]),
+        None,
+        None,
+      ],
     })
   }
 
@@ -65,7 +71,9 @@ fn ordinary_border(border: BorderStyle) -> bool {
   (!border.compound
     || matches!(
       border.compound_pattern,
-      BorderCompoundPattern::Equal | BorderCompoundPattern::Double
+      BorderCompoundPattern::Equal
+        | BorderCompoundPattern::Double
+        | BorderCompoundPattern::ThinThickThinMediumGap
     ))
     && paragraph_border_device::solid(BorderStyle {
       compound: false,
@@ -486,12 +494,17 @@ mod tests {
         let border = border(value, size);
         let leading = Bands::from_border(Some(border), false, false).unwrap();
         let trailing = Bands::from_border(Some(border), true, false).unwrap();
-        assert_eq!(leading.widths, widths);
-        assert_eq!(trailing.widths, widths);
-        assert_eq!(leading.colors.map(|c| c.unwrap().r), shades);
+        let [a, b, c] = widths;
+        assert_eq!(leading.widths, [a, b, c, 0, 0]);
+        assert_eq!(trailing.widths, leading.widths);
+        let [a, b, c] = shades.map(Some);
         assert_eq!(
-          trailing.colors.map(|c| c.unwrap().r),
-          [shades[2], shades[1], shades[0]]
+          leading.colors.map(|color| color.map(|c| c.r)),
+          [a, b, c, None, None]
+        );
+        assert_eq!(
+          trailing.colors.map(|color| color.map(|c| c.r)),
+          [c, b, a, None, None]
         );
       }
     }
@@ -508,8 +521,11 @@ mod tests {
       };
       for trailing in [false, true] {
         let bands = Bands::from_border(Some(border), trailing, true).unwrap();
-        assert_eq!(bands.widths, [dots; 3]);
-        assert_eq!(bands.colors, [Some(border.color), None, Some(border.color)]);
+        assert_eq!(bands.widths, [dots, dots, dots, 0, 0]);
+        assert_eq!(
+          bands.colors,
+          [Some(border.color), None, Some(border.color), None, None]
+        );
       }
     }
   }

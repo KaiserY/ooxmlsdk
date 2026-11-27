@@ -1,4 +1,16 @@
+use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
+
 use crate::common::GradientStop;
+
+/// PowerPoint paints a stop list with no geometry as a horizontal linear gradient.
+pub(super) fn gradient_geometry(fill: &a::GradientFill) -> &a::GradientFillChoice {
+  const HORIZONTAL: a::GradientFillChoice =
+    a::GradientFillChoice::LinearGradientFill(a::LinearGradientFill {
+      angle: None,
+      scaled: None,
+    });
+  fill.gradient_fill_choice.as_ref().unwrap_or(&HORIZONTAL)
+}
 
 /// Normalizes DrawingML stops for PowerPoint's fixed-format gradient model.
 ///

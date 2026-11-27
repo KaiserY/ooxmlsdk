@@ -205,7 +205,6 @@ pub(crate) struct ChartResourceCatalog {
   pub(crate) feature_list_len: usize,
   pub(crate) has_fallback_image: bool,
   pub(crate) date1904: bool,
-  pub(crate) rounded_corners: bool,
   pub(crate) has_style: bool,
   pub(crate) has_pivot_source: bool,
   pub(crate) protection_flags: usize,
@@ -2647,10 +2646,6 @@ impl ChartResourceCatalog {
       has_fallback_image: chart_space.fallback_img.is_some(),
       date1904: chart_space
         .date1904
-        .as_ref()
-        .is_some_and(|value| value.val.is_some_and(|value| value.as_bool())),
-      rounded_corners: chart_space
-        .rounded_corners
         .as_ref()
         .is_some_and(|value| value.val.is_some_and(|value| value.as_bool())),
       has_style: chart_space.chart_space_choice.is_some(),

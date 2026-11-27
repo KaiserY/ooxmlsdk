@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
-use crate::model::{PageItem, RgbColor};
+use crate::model::PageItem;
 use crate::text_metrics::TextMetrics;
 
 use super::{
@@ -53,9 +53,11 @@ pub(crate) fn apply_to_text_items(
   target: Rect,
   paint_bounds: Rect,
   text_metrics: &mut TextMetrics,
-  color: Option<RgbColor>,
+  preserve_curve_tangents: bool,
 ) -> bool {
-  let Some((left, top, right, bottom)) = text_items_ink_bounds(items, text_metrics) else {
+  let Some((left, top, right, bottom)) =
+    text_items_ink_bounds(items, text_metrics, preserve_curve_tangents)
+  else {
     return false;
   };
   let source_width = right - left;
@@ -73,16 +75,16 @@ pub(crate) fn apply_to_text_items(
       height: super::Pt(source_height),
     },
   };
-  let Some(text_warp) = text_warp(preset, source_bounds, target, paint_bounds) else {
+  let Some(mut text_warp) = text_warp(preset, source_bounds, target, paint_bounds) else {
     return false;
   };
+  if preserve_curve_tangents && text_warp.boundaries.len() == 2 {
+    Arc::make_mut(&mut text_warp).word_envelope = true;
+  }
   for item in items {
     let PageItem::Text(text) = item else {
       continue;
     };
-    if let Some(color) = color {
-      text.style.color = color;
-    }
     text.style.pdf_glyph_outlines = true;
     let mut options = text
       .style
@@ -137,6 +139,7 @@ pub(crate) fn text_warp(
 fn text_items_ink_bounds(
   items: &[PageItem],
   text_metrics: &mut TextMetrics,
+  use_print_advances: bool,
 ) -> Option<(f32, f32, f32, f32)> {
   let mut bounds: Option<(f32, f32, f32, f32)> = None;
   for item in items {
@@ -154,9 +157,18 @@ fn text_items_ink_bounds(
     };
     let baseline = text.y_pt + baseline_offset;
     let mut glyph_x = text.x_pt;
-    let Some(shaped) = text_metrics.shape_text(&text.text, &text.style) else {
+    let Some(mut shaped) = text_metrics.shape_text(&text.text, &text.style) else {
       continue;
     };
+    if use_print_advances {
+      // The envelope and the glyph outline use the same completed printer
+      // cells. An advance correction can move the far edge of the ink.
+      super::drawingml_shape_raster::apply_explicit_character_advances(
+        &mut shaped,
+        &text.text,
+        text.style.semantic_character_advances_pt.as_deref(),
+      )?;
+    }
     for glyph in shaped.glyphs {
       let font_size = glyph.font_size_pt;
       if let Some(glyph_bounds) = glyph.bounds_em {

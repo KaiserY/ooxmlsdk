@@ -216,11 +216,11 @@ fn validate_image(image: &DirectRasterImage) -> Result<()> {
     }
     DirectRasterEncoding::GrayPng { data, .. } => {
       if image.color_space != DirectRasterColorSpace::Gray
-        || image.bits_per_component != 1
+        || !matches!(image.bits_per_component, 1 | 8)
         || data.is_empty()
       {
         return Err(PdfError::Writer(
-          "one-bit grayscale PNG has an invalid component depth or IDAT payload".to_string(),
+          "grayscale PNG has an invalid component depth or IDAT payload".to_string(),
         ));
       }
     }
@@ -330,7 +330,7 @@ fn write_image_object(pdf: &mut Pdf, object: &ImageObject) -> Result<()> {
       .decode_parms()
       .predictor(Predictor::PngOptimum)
       .colors(1)
-      .bits_per_component(1)
+      .bits_per_component(i32::from(image.bits_per_component))
       .columns(image.width as i32);
   }
   if let DirectRasterEncoding::Dct {
@@ -348,31 +348,29 @@ fn write_image_object(pdf: &mut Pdf, object: &ImageObject) -> Result<()> {
 
   if let (Some(mask_id), Some(alpha)) = (object.soft_mask_id, image.alpha()) {
     let packed;
-    let (alpha, width, height, bits) = match &image.encoding {
-      DirectRasterEncoding::BinaryStencil { width, height, .. } => {
-        let row_bytes = (*width as usize).div_ceil(8);
-        packed = {
-          let mut packed = vec![0; row_bytes * *height as usize];
-          for (source, target) in alpha
-            .chunks_exact(*width as usize)
-            .zip(packed.chunks_exact_mut(row_bytes))
-          {
-            for (index, &sample) in source.iter().enumerate() {
-              if sample != 0 {
-                target[index / 8] |= 0x80 >> (index & 7);
-              }
+    let (width, height, binary) = match &image.encoding {
+      DirectRasterEncoding::BinaryStencil { width, height, .. } => (*width, *height, true),
+      _ => (image.width, image.height, object.image.binary_soft_mask()),
+    };
+    let (alpha, bits) = if binary {
+      let row_bytes = (width as usize).div_ceil(8);
+      packed = {
+        let mut packed = vec![0; row_bytes * height as usize];
+        for (source, target) in alpha
+          .chunks_exact(width as usize)
+          .zip(packed.chunks_exact_mut(row_bytes))
+        {
+          for (index, &sample) in source.iter().enumerate() {
+            if sample != 0 {
+              target[index / 8] |= 0x80 >> (index & 7);
             }
           }
-          packed
-        };
-        (packed.as_slice(), *width, *height, 1)
-      }
-      _ => (
-        alpha,
-        image.width,
-        image.height,
-        i32::from(image.bits_per_component),
-      ),
+        }
+        packed
+      };
+      (packed.as_slice(), 1)
+    } else {
+      (alpha, i32::from(image.bits_per_component))
     };
     let encoded_alpha = deflate(alpha)?;
     validate_stream_length(encoded_alpha.len())?;
@@ -700,16 +698,24 @@ mod tests {
     assert!(!text.contains("/Interpolate true"));
     assert!(!text.contains("/SMask"));
     assert!(pdf.windows(stream.len()).any(|bytes| bytes == stream));
+    let gray8 = DirectRasterImage {
+      width: 2,
+      bits_per_component: 8,
+      ..image.clone()
+    };
+    let pdf = serialized(prepared(gray8));
+    let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("/DecodeParms<</Predictor 15/Colors 1/BitsPerComponent 8/Columns 2>>"));
     for (color_space, bits_per_component) in [
       (DirectRasterColorSpace::Rgb, 1),
-      (DirectRasterColorSpace::Gray, 8),
+      (DirectRasterColorSpace::Gray, 16),
     ] {
       let error = register_error(prepared(DirectRasterImage {
         color_space,
         bits_per_component,
         ..image.clone()
       }));
-      assert!(matches!(error, PdfError::Writer(message) if message.contains("one-bit grayscale")));
+      assert!(matches!(error, PdfError::Writer(message) if message.contains("grayscale PNG")));
     }
   }
 

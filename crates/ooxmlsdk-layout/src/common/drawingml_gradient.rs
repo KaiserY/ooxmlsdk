@@ -29,6 +29,14 @@ pub(crate) fn inherit_properties<'a>(
     return Cow::Borrowed(direct);
   };
   let mut actual = direct.clone();
+  inherit_missing_properties(&mut actual, inherited);
+  Cow::Owned(actual)
+}
+
+pub(crate) fn inherit_missing_properties(
+  actual: &mut a::GradientFill,
+  inherited: &a::GradientFill,
+) {
   actual.flip = actual.flip.or(inherited.flip);
   if actual.rotate_with_shape.is_none() {
     actual.rotate_with_shape = inherited.rotate_with_shape;
@@ -67,7 +75,6 @@ pub(crate) fn inherit_properties<'a>(
       _ => {}
     }
   }
-  Cow::Owned(actual)
 }
 
 /// Resolves shared DrawingML path-gradient defaults and tile geometry.
@@ -214,7 +221,155 @@ fn resolve_path_gradient_tile(
   (fill_to, transform, mirror_tile)
 }
 
+// GDI+ SetSigmaBellShape(1,1), 256 positions i/255. Retain the full
+// floating-point blend before gamma correction; byte-quantizing the blend
+// changes dark channels. Symmetric half-table of native API observations.
+// The normalized Gaussian CDF over +/-2 sigma is an independent check
+// (Wine gdiplus/brush.c); no source implementation is copied.
+const SIGMA_HALF: [f32; 128] = [
+  0.000000000,
+  0.000900269,
+  0.001831055,
+  0.002_777_1,
+  0.003768921,
+  0.004_791_26,
+  0.005844116,
+  0.006_927_49,
+  0.008041382,
+  0.009185791,
+  0.010375977,
+  0.011581421,
+  0.012832642,
+  0.014129639,
+  0.015457153,
+  0.016815186,
+  0.018218994,
+  0.019_653_32,
+  0.021133423,
+  0.022659302,
+  0.024215698,
+  0.025817871,
+  0.027_465_82,
+  0.029159546,
+  0.030883789,
+  0.032669067,
+  0.034484863,
+  0.036361694,
+  0.038269043,
+  0.040237427,
+  0.042251587,
+  0.044311523,
+  0.046417236,
+  0.048568726,
+  0.050_781_25,
+  0.053_054_81,
+  0.055358887,
+  0.057_724,
+  0.060150146,
+  0.062_622_07,
+  0.065_155_03,
+  0.067733765,
+  0.070373535,
+  0.073_074_34,
+  0.075_820_92,
+  0.078_628_54,
+  0.081_497_19,
+  0.084_426_88,
+  0.087402344,
+  0.090_454_1,
+  0.093551636,
+  0.096710205,
+  0.099_929_81,
+  0.103_210_45,
+  0.106552124,
+  0.109954834,
+  0.113_433_84,
+  0.116_958_62,
+  0.120_544_43,
+  0.124191284,
+  0.127_899_17,
+  0.131_683_35,
+  0.135_513_3,
+  0.139_404_3,
+  0.143_371_58,
+  0.147_399_9,
+  0.151_474,
+  0.155_624_39,
+  0.159_835_82,
+  0.164_108_28,
+  0.168_441_77,
+  0.172_836_3,
+  0.177_291_87,
+  0.181_823_73,
+  0.186_401_37,
+  0.191_040_04,
+  0.195_739_75,
+  0.200_500_49,
+  0.205_322_27,
+  0.210_205_08,
+  0.215_133_67,
+  0.220_138_55,
+  0.225_189_21,
+  0.230_300_9,
+  0.235_458_37,
+  0.240_692_14,
+  0.245_956_42,
+  0.251_297,
+  0.256_683_35,
+  0.262_115_48,
+  0.267_608_64,
+  0.273_147_58,
+  0.278_732_3,
+  0.284_378_05,
+  0.290_054_32,
+  0.295_791_63,
+  0.301_574_7,
+  0.307_403_56,
+  0.313_262_94,
+  0.319_183_35,
+  0.325_134_28,
+  0.331_130_98,
+  0.337_158_2,
+  0.343_231_2,
+  0.349_334_72,
+  0.355_484,
+  0.361_663_82,
+  0.367_874_15,
+  0.374_115,
+  0.380_386_35,
+  0.386_688_23,
+  0.393_005_37,
+  0.399_368_3,
+  0.405_746_46,
+  0.412_139_9,
+  0.418_563_84,
+  0.425_003_05,
+  0.431_457_52,
+  0.437_942_5,
+  0.444_427_5,
+  0.450_927_73,
+  0.457_443_24,
+  0.463_974,
+  0.470_520_02,
+  0.477_050_78,
+  0.483_612_06,
+  0.490_158_08,
+  0.496_719_36,
+];
+
+pub fn office_sigma_blend(step: u8) -> f32 {
+  let step = usize::from(step);
+  if step < 128 {
+    SIGMA_HALF[step]
+  } else {
+    1.0 - SIGMA_HALF[255 - step]
+  }
+}
+
 pub fn resolved_stops(gradient: &GradientFill<'static>) -> Vec<GradientStop<'static>> {
+  if gradient.interpolation == GradientInterpolation::PowerPointPreset {
+    return powerpoint_preset_stops(&gradient.stops);
+  }
   if gradient.interpolation == GradientInterpolation::OfficeArtPerChannelGamma {
     return office_art_resolved_stops(&gradient.stops);
   }
@@ -252,6 +407,41 @@ pub fn resolved_stops(gradient: &GradientFill<'static>) -> Vec<GradientStop<'sta
   }
   stops.push(gradient.stops.last().expect("two gradient stops").clone());
   stops
+}
+
+fn powerpoint_preset_stops(stops: &[GradientStop<'static>]) -> Vec<GradientStop<'static>> {
+  let Some(last) = stops.last() else {
+    return Vec::new();
+  };
+  let mut resolved = Vec::with_capacity((stops.len() - 1) * 3 + 1);
+  for pair in stops.windows(2) {
+    let [start, end] = [&pair[0], &pair[1]];
+    resolved.push(start.clone());
+    if start.position == end.position {
+      continue;
+    }
+    for ratio in [1.0_f32 / 3.0, 2.0 / 3.0] {
+      // The brush blends normalized channels in single precision and truncates
+      // to a byte. Interpolating the byte values directly changes exact thirds.
+      let channel = |a: u8, b: u8| {
+        let a = f32::from(a) / 255.0;
+        let b = f32::from(b) / 255.0;
+        ((a * (1.0 - ratio) + b * ratio) * 255.0) as u8
+      };
+      resolved.push(GradientStop {
+        position: start.position + (end.position - start.position) * ratio,
+        color: Color {
+          r: channel(start.color.r, end.color.r),
+          g: channel(start.color.g, end.color.g),
+          b: channel(start.color.b, end.color.b),
+          a: channel(start.color.a, end.color.a),
+        },
+        scheme: None,
+      });
+    }
+  }
+  resolved.push(last.clone());
+  resolved
 }
 
 /// Office Open Specifications' two-color and mirrored three-color rules.
@@ -350,36 +540,70 @@ pub(crate) fn inverse_point(transform: Transform, page_x: f64, page_y: f64) -> O
   ))
 }
 
-pub(crate) fn position(
-  path: GradientPath,
-  mut point: KurboPoint,
-  shape: Option<&[Vec<KurboPoint>]>,
-) -> Option<f32> {
-  if path.mirror_tile {
-    point.x = mirrored_tile_coordinate(point.x);
-    point.y = mirrored_tile_coordinate(point.y);
-  }
-  if !contains(path, point, 1.0, shape)? {
-    return Some(1.0);
-  }
-  if contains(path, point, 0.0, shape)? {
-    return Some(0.0);
-  }
-  let mut outside = 0.0;
-  let mut inside = 1.0;
-  for _ in 0..PATH_GRADIENT_BINARY_STEPS {
-    let middle = (outside + inside) / 2.0;
-    if contains(path, point, middle, shape)? {
-      inside = middle;
-    } else {
-      outside = middle;
+/// Binary search visits only these dyadic gradient levels. Resolve their
+/// focus rectangles and colors once per paint, retaining the exact sample
+/// positions for off-center, mirrored and custom-shape gradients.
+pub(super) struct PathGradientRamp {
+  levels: Vec<PathGradientLevel>,
+  kind: GradientPathKind,
+  mirror_tile: bool,
+}
+
+struct PathGradientLevel {
+  scale: (f64, f64),
+  offset: KurboPoint,
+  color: Color,
+}
+
+impl PathGradientRamp {
+  pub(super) fn new(path: GradientPath, stops: &[GradientStop<'static>]) -> Self {
+    let focus = normalize_focus_rect(path.fill_to);
+    let width = 1.0 - f64::from(focus.left) - f64::from(focus.right);
+    let height = 1.0 - f64::from(focus.top) - f64::from(focus.bottom);
+    let count = 1 << PATH_GRADIENT_BINARY_STEPS;
+    let levels = (0..=count)
+      .map(|n| {
+        let t = f64::from(n) / f64::from(count);
+        PathGradientLevel {
+          scale: (width + (1.0 - width) * t, height + (1.0 - height) * t),
+          offset: KurboPoint::new(
+            f64::from(focus.left) * (1.0 - t),
+            f64::from(focus.top) * (1.0 - t),
+          ),
+          color: sample(stops, t as f32),
+        }
+      })
+      .collect();
+    Self {
+      levels,
+      kind: path.kind,
+      mirror_tile: path.mirror_tile,
     }
   }
-  // DrawingML path gradients number the focus path as stop position 0 and
-  // grow toward the outer boundary at position 1. LibreOffice consequently
-  // reverses the imported stop list when adapting this model to its
-  // outer-to-inner BGradient API (oox/source/drawingml/fillproperties.cxx).
-  Some(inside.clamp(0.0, 1.0) as f32)
+
+  pub(super) fn color_at(&self, mut point: KurboPoint, shape: &[Vec<KurboPoint>]) -> Color {
+    if self.mirror_tile {
+      point.x = mirrored_tile_coordinate(point.x);
+      point.y = mirrored_tile_coordinate(point.y);
+    }
+    let mut outside = 0;
+    let mut inside = self.levels.len() - 1;
+    if !self.levels[inside].contains(self.kind, point, shape) {
+      return self.levels[inside].color;
+    }
+    if self.levels[0].contains(self.kind, point, shape) {
+      return self.levels[0].color;
+    }
+    while inside - outside > 1 {
+      let middle = outside.midpoint(inside);
+      if self.levels[middle].contains(self.kind, point, shape) {
+        inside = middle;
+      } else {
+        outside = middle;
+      }
+    }
+    self.levels[inside].color
+  }
 }
 
 fn mirrored_tile_coordinate(value: f64) -> f64 {
@@ -438,37 +662,24 @@ pub(crate) fn shape_polygons(
   (!polygons.is_empty()).then_some(polygons)
 }
 
-fn contains(
-  path: GradientPath,
-  point: KurboPoint,
-  outer_ratio: f64,
-  shape: Option<&[Vec<KurboPoint>]>,
-) -> Option<bool> {
-  let focus = normalize_focus_rect(path.fill_to);
-  let focus_width = 1.0 - f64::from(focus.left) - f64::from(focus.right);
-  let focus_height = 1.0 - f64::from(focus.top) - f64::from(focus.bottom);
-  let scale_x = focus_width + (1.0 - focus_width) * outer_ratio;
-  let scale_y = focus_height + (1.0 - focus_height) * outer_ratio;
-  let offset_x = f64::from(focus.left) * (1.0 - outer_ratio);
-  let offset_y = f64::from(focus.top) * (1.0 - outer_ratio);
-  if scale_x.abs() <= f64::EPSILON || scale_y.abs() <= f64::EPSILON {
-    return Some(
-      (point.x - offset_x).abs() <= f64::EPSILON && (point.y - offset_y).abs() <= f64::EPSILON,
-    );
-  }
-  let base = KurboPoint::new(
-    (point.x - offset_x) / scale_x,
-    (point.y - offset_y) / scale_y,
-  );
-  Some(match path.kind {
-    GradientPathKind::Circle => {
-      let x = (base.x - 0.5) * 2.0;
-      let y = (base.y - 0.5) * 2.0;
-      x.mul_add(x, y * y) <= 1.0
+impl PathGradientLevel {
+  fn contains(&self, kind: GradientPathKind, point: KurboPoint, shape: &[Vec<KurboPoint>]) -> bool {
+    let (sx, sy) = self.scale;
+    let delta = point - self.offset;
+    if sx.abs() <= f64::EPSILON || sy.abs() <= f64::EPSILON {
+      return delta.x.abs() <= f64::EPSILON && delta.y.abs() <= f64::EPSILON;
     }
-    GradientPathKind::Rectangle => (0.0..=1.0).contains(&base.x) && (0.0..=1.0).contains(&base.y),
-    GradientPathKind::Shape => point_in_polygons(base, shape?),
-  })
+    let base = KurboPoint::new(delta.x / sx, delta.y / sy);
+    match kind {
+      GradientPathKind::Circle => {
+        let x = (base.x - 0.5) * 2.0;
+        let y = (base.y - 0.5) * 2.0;
+        x.mul_add(x, y * y) <= 1.0
+      }
+      GradientPathKind::Rectangle => (0.0..=1.0).contains(&base.x) && (0.0..=1.0).contains(&base.y),
+      GradientPathKind::Shape => point_in_polygons(base, shape),
+    }
+  }
 }
 
 fn finish_polygon(polygons: &mut Vec<Vec<KurboPoint>>, polygon: &mut Vec<KurboPoint>) {
@@ -510,18 +721,19 @@ fn linear_color(start: Color, end: Color, blend: f32) -> Color {
   }
 }
 
+pub(crate) fn gamma_correct_channel(start: u8, end: u8, blend: f32) -> u8 {
+  let start = (f32::from(start) / 255.0).powf(2.2);
+  let end = (f32::from(end) / 255.0).powf(2.2);
+  ((start + (end - start) * blend).powf(1.0 / 2.2) * 255.0)
+    .round()
+    .clamp(0.0, 255.0) as u8
+}
+
 pub(crate) fn gamma_correct_color(start: Color, end: Color, blend: f32) -> Color {
-  let channel = |start: u8, end: u8| {
-    let start = (f32::from(start) / 255.0).powf(2.2);
-    let end = (f32::from(end) / 255.0).powf(2.2);
-    ((start + (end - start) * blend).powf(1.0 / 2.2) * 255.0)
-      .round()
-      .clamp(0.0, 255.0) as u8
-  };
   Color {
-    r: channel(start.r, end.r),
-    g: channel(start.g, end.g),
-    b: channel(start.b, end.b),
+    r: gamma_correct_channel(start.r, end.r, blend),
+    g: gamma_correct_channel(start.g, end.g, blend),
+    b: gamma_correct_channel(start.b, end.b, blend),
     a: (f32::from(start.a) + (f32::from(end.a) - f32::from(start.a)) * blend)
       .round()
       .clamp(0.0, 255.0) as u8,

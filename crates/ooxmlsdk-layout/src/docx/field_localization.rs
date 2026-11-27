@@ -773,7 +773,10 @@ fn apply_generated_field_message_style_with_owner(
       style.complex_fallback_font_family = None;
     }
   }
-  if matches!(message, FieldMessage::NoTextOfStyle) {
+  if matches!(message, FieldMessage::NoTextOfStyle)
+    || (matches!(message, FieldMessage::MissingStyle(_))
+      && super::is_simplified_chinese_ui_language(ui_language))
+  {
     // The Word resource toggles the separator's effective bold, or the
     // inherited paragraph bold for a simple field. The cached result still
     // supplies its independent font, size and italic formatting.
@@ -924,8 +927,6 @@ fn apply_generated_field_message_style_with_owner(
         crate::localization::OfficeResourceLocale::SimplifiedChinese,
       ));
       style.east_asia_language = east_asia_language;
-      style.bold = true;
-      style.complex_bold = Some(true);
       style.line_height_override_pt =
         Some(style.font_size_pt * WORD_ZH_STYLE_REF_ERROR_LINE_HEIGHT_PER_FONT_SIZE);
     }

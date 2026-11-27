@@ -31,6 +31,20 @@ use crate::error::Result;
 use crate::{PdfConversionOutput, PdfFontAuditOutput, PdfOptions};
 use ooxmlsdk_layout::common;
 
+pub(crate) fn layout_presentation(
+  document: &ooxmlsdk::parts::presentation_document::PresentationDocument,
+  options: &PdfOptions,
+) -> Result<common::LayoutDocument<'static>> {
+  let layout_options = options.layout_options();
+  let presentation = ooxmlsdk_layout::pptx::PresentationLayout::new(document, &layout_options)?;
+  if let Some(range) = options.general.page_range.as_deref() {
+    let selection = page::PageSelection::from_range(presentation.page_count(), Some(range))?;
+    Ok(presentation.layout_pages(|index| selection.output_index(index).is_some()))
+  } else {
+    Ok(presentation.layout_pages(|_| true))
+  }
+}
+
 pub(crate) fn render(
   document: &common::LayoutDocument<'static>,
   options: &PdfOptions,

@@ -1,5 +1,6 @@
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
+use ooxmlsdk::simple_type::{Coordinate32Value, DrawingmlPercentageValue};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextListStyle {
@@ -149,7 +150,66 @@ impl TextListStyle {
     })
   }
 
-  pub(crate) fn from_pml_title_style(source: &p::TitleStyle) -> Self {
+  pub(crate) fn from_pml_title_style(source: Option<&p::TitleStyle>) -> Self {
+    let Some(source) = source else {
+      // PowerPoint installs this level-one title style when titleStyle is
+      // absent. Saving tdf169524.pptx writes it into the master and preserves
+      // the rendered page. An authored empty titleStyle leaves the ordinary
+      // line spacing in effect.
+      let properties = a::Level1ParagraphProperties {
+        alignment: Some(a::TextAlignmentTypeValues::Left),
+        default_tab_size: Some(Coordinate32Value::Emu(914_400)),
+        right_to_left: Some(false.into()),
+        east_asian_line_break: Some(true.into()),
+        latin_line_break: Some(false.into()),
+        height: Some(true.into()),
+        line_spacing: Some(Box::new(a::LineSpacing {
+          line_spacing_choice: Some(a::LineSpacingChoice::SpacingPercent(a::SpacingPercent {
+            val: DrawingmlPercentageValue::Decimal(90_000),
+          })),
+        })),
+        space_before: Some(Box::new(a::SpaceBefore {
+          space_before_choice: Some(a::SpaceBeforeChoice::SpacingPercent(a::SpacingPercent {
+            val: DrawingmlPercentageValue::Decimal(0),
+          })),
+        })),
+        level1_paragraph_properties_choice4: Some(a::Level1ParagraphPropertiesChoice4::NoBullet),
+        default_run_properties: Some(Box::new(a::DefaultRunProperties {
+          font_size: Some(4_400),
+          kerning: Some(1_200),
+          default_run_properties_choice1: Some(a::DefaultRunPropertiesChoice::SolidFill(Box::new(
+            a::SolidFill {
+              solid_fill_choice: Some(a::SolidFillChoice::SchemeColor(a::SchemeColor {
+                val: a::SchemeColorValues::Text1,
+                ..Default::default()
+              })),
+              ..Default::default()
+            },
+          ))),
+          latin_font: Some(a::LatinFont {
+            typeface: Some("+mj-lt".into()),
+            ..Default::default()
+          }),
+          east_asian_font: Some(a::EastAsianFont {
+            typeface: Some("+mj-ea".into()),
+            ..Default::default()
+          }),
+          complex_script_font: Some(a::ComplexScriptFont {
+            typeface: Some("+mj-cs".into()),
+            ..Default::default()
+          }),
+          ..Default::default()
+        })),
+        ..Default::default()
+      };
+      return Self {
+        default_paragraph_properties: None,
+        levels: vec![TextListLevelStyle::new(
+          1,
+          TextListLevelParagraphProperties::Level1(Box::new(properties)),
+        )],
+      };
+    };
     Self::from_parts(TextListStyleParts {
       default_paragraph_properties: source.default_paragraph_properties.clone(),
       level1_paragraph_properties: source.level1_paragraph_properties.clone(),
@@ -209,7 +269,22 @@ impl TextListStyle {
     })
   }
 
-  pub(crate) fn from_pml_default_text_style(source: &p::DefaultTextStyle) -> Self {
+  pub(crate) fn from_pml_default_text_style(source: Option<&p::DefaultTextStyle>) -> Self {
+    let Some(source) = source else {
+      // With no p:defaultTextStyle, PowerPoint supplies a 12 pt kerning
+      // threshold at every outline level. Saving the presentation writes
+      // kern="1200" to each level. An authored empty style has no threshold.
+      return Self {
+        default_paragraph_properties: Some(Box::new(a::DefaultParagraphProperties {
+          default_run_properties: Some(Box::new(a::DefaultRunProperties {
+            kerning: Some(1200),
+            ..Default::default()
+          })),
+          ..Default::default()
+        })),
+        levels: Vec::new(),
+      };
+    };
     Self::from_parts(TextListStyleParts {
       default_paragraph_properties: source.default_paragraph_properties.clone(),
       level1_paragraph_properties: source.level1_paragraph_properties.clone(),

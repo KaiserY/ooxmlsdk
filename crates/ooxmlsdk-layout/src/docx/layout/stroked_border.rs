@@ -1,4 +1,4 @@
-//! The two-dimensional dashDotStroked brush (MS-DOC BrcType 0x17).
+//! Word's two-dimensional line-border brushes on the printer grid.
 use super::*;
 
 const PERIOD: i64 = 48;
@@ -51,59 +51,102 @@ fn coverage(axis: i64, cross: i64) -> u8 {
   }
 }
 
-fn tile(rectangle: (i64, i64, i64, i64), horizontal: bool, color: RgbColor) -> Option<Bytes> {
-  let (left, top, right, bottom) = rectangle;
-  let axis = if horizontal { left } else { top - 1 };
-  encode_word_table_border_bitmap(
-    (right - left) as u32,
-    (bottom - top) as u32,
-    color,
-    |x, y| {
-      let (along, cross) = if horizontal { (x, y) } else { (y, x) };
-      // The cosmetic pen occupies 24 rows/columns in its 25-dot allocation.
-      // Native page EMFs expose that transparent final edge; PDF controls
-      // independently retain the vertical producer's preceding-dot phase.
-      if i64::from(cross) < THICKNESS - 1 {
-        coverage(axis + i64::from(along), i64::from(cross))
-      } else {
-        0
-      }
-    },
-  )
+#[derive(Clone, Copy)]
+enum Brush {
+  DashDotStroked,
+  Wave(i64),
 }
 
-fn strip(page: &mut Page, start: i64, end: i64, cross: i64, horizontal: bool, color: RgbColor) {
-  let mut start = start;
-  let mut full_tile = None;
-  while start < end {
-    let extent = (end - start).min(PERIOD);
-    let rectangle = if horizontal {
-      (start, cross, start + extent, cross + THICKNESS)
-    } else {
-      (cross, start, cross + THICKNESS, start + extent)
+impl Brush {
+  fn tile(
+    self,
+    rectangle: (i64, i64, i64, i64),
+    horizontal: bool,
+    color: RgbColor,
+  ) -> Option<Bytes> {
+    let (left, top, right, bottom) = rectangle;
+    let axis = if horizontal { left } else { top };
+    encode_word_table_border_bitmap(
+      (right - left) as u32,
+      (bottom - top) as u32,
+      color,
+      |x, y| {
+        let (along, cross) = if horizontal { (x, y) } else { (y, x) };
+        let along = axis + i64::from(along);
+        let cross = i64::from(cross);
+        match self {
+          // Vertical stroked pens start one printer dot before the tile.
+          Self::DashDotStroked if cross < THICKNESS - 1 => {
+            coverage(along - i64::from(!horizontal), cross)
+          }
+          Self::DashDotStroked => 0,
+          Self::Wave(height) => {
+            // Each 600-DPI EMF column has one ink dot. The two diagonals
+            // share paired extrema and repeat in page coordinates.
+            let period = height * 2;
+            let phase = along.rem_euclid(period);
+            let triangle = phase.min(period - 1 - phase);
+            let ink = if horizontal {
+              height - 1 - triangle
+            } else {
+              triangle
+            };
+            if ink == cross { 255 } else { 0 }
+          }
+        }
+      },
+    )
+  }
+
+  fn strip(
+    self,
+    page: &mut Page,
+    start: i64,
+    end: i64,
+    cross: i64,
+    horizontal: bool,
+    color: RgbColor,
+  ) {
+    let (thickness, period, content_type) = match self {
+      Self::DashDotStroked => (THICKNESS, PERIOD, CONTENT_TYPE),
+      Self::Wave(height) => (
+        height,
+        height * 2,
+        "application/vnd.ooxmlsdk.wordprocessing-wave-border+png",
+      ),
     };
-    // Encode one shared period and at most one remainder, independently of
-    // the rule length. PDF image deduplication can then reuse their samples.
-    let data = if extent == PERIOD && full_tile.is_some() {
-      full_tile.clone()
-    } else {
-      let data = tile(rectangle, horizontal, color);
-      if extent == PERIOD {
-        full_tile = data.clone();
+    let mut start = start;
+    let mut full_tile = None;
+    while start < end {
+      let extent = (end - start).min(period);
+      let rectangle = if horizontal {
+        (start, cross, start + extent, cross + thickness)
+      } else {
+        (cross, start, cross + thickness, start + extent)
+      };
+      // Encode one shared period and at most one remainder, independently of
+      // the rule length. PDF image deduplication can then reuse their samples.
+      let data = if extent == period && full_tile.is_some() {
+        full_tile.clone()
+      } else {
+        let data = self.tile(rectangle, horizontal, color);
+        if extent == period {
+          full_tile = data.clone();
+        }
+        data
+      };
+      if let Some(data) = data {
+        let bounds = bitmap_bounds(page, rectangle);
+        push_word_border_bitmap(page, bounds, data, content_type);
       }
-      data
-    };
-    if let Some(data) = data {
-      let bounds = bitmap_bounds(page, rectangle);
-      push_word_border_bitmap(page, bounds, data, CONTENT_TYPE);
+      start += extent;
     }
-    start += extent;
   }
 }
 
 fn square(page: &mut Page, start: i64, cross: i64, horizontal: bool, color: RgbColor) {
   let rectangle = (start, cross, start + THICKNESS, cross + THICKNESS);
-  if let Some(data) = tile(rectangle, horizontal, color) {
+  if let Some(data) = Brush::DashDotStroked.tile(rectangle, horizontal, color) {
     let bounds = bitmap_bounds(page, rectangle);
     push_word_border_bitmap(page, bounds, data, CONTENT_TYPE);
   }
@@ -227,13 +270,13 @@ pub(super) fn paint_horizontal(
           fill(page, bounds, border.color);
         }
       } else {
-        strip(page, start, start + width, cross, true, border.color);
+        Brush::DashDotStroked.strip(page, start, start + width, cross, true, border.color);
       }
     }
     let square = start + if internal && is_leading { width } else { 0 };
     self::square(page, square, cross, horizontal, border.color);
     if internal && !is_leading && horizontal && width > THICKNESS {
-      strip(
+      Brush::DashDotStroked.strip(
         page,
         square + THICKNESS,
         start + width,
@@ -243,7 +286,7 @@ pub(super) fn paint_horizontal(
       );
     }
   }
-  strip(page, start, end, cross, true, border.color);
+  Brush::DashDotStroked.strip(page, start, end, cross, true, border.color);
 }
 
 pub(super) fn paint_vertical_prefix(
@@ -253,7 +296,7 @@ pub(super) fn paint_vertical_prefix(
   end: i64,
   color: RgbColor,
 ) {
-  strip(
+  Brush::DashDotStroked.strip(
     page,
     start,
     end,
@@ -263,31 +306,49 @@ pub(super) fn paint_vertical_prefix(
   );
 }
 
+pub(super) fn horizontal_wave(page: &mut Page, rectangle: (i64, i64, i64, i64), color: RgbColor) {
+  let (x, y, width, height) = rectangle;
+  Brush::Wave(height).strip(page, x, x + width, y, true, color);
+}
+
 pub(super) fn paint(
   page: &mut Page,
   (x1, y1, x2, y2): (f32, f32, f32, f32),
   border: BorderStyle,
 ) -> bool {
-  if border.compound || border.dash_pattern != BorderDashPattern::DashDotStroked {
+  if border.compound {
     return false;
   }
-  let horizontal = (y2 - y1).abs() <= (x2 - x1).abs();
-  let (start, end, cross) = if horizontal {
-    (x1.min(x2), x1.max(x2), y1 - 1.5)
-  } else {
-    (y1.min(y2), y1.max(y2), x1 - 1.5)
+  let (brush, thickness) = match border.dash_pattern {
+    BorderDashPattern::DashDotStroked => (Brush::DashDotStroked, THICKNESS),
+    BorderDashPattern::Wave => {
+      let thickness = wordprocessing_table_device::source_coordinate(border.width_pt).max(1);
+      (Brush::Wave(thickness), thickness)
+    }
+    _ => return false,
   };
-  strip(
-    page,
-    wordprocessing_table_device::source_coordinate(start),
-    wordprocessing_table_device::source_coordinate(end),
-    if horizontal {
-      wordprocessing_table_device::source_coordinate(cross)
+  let horizontal = (y2 - y1).abs() <= (x2 - x1).abs();
+  let (start, end, center) = if horizontal {
+    (x1.min(x2), x1.max(x2), y1)
+  } else {
+    (y1.min(y2), y1.max(y2), x1)
+  };
+  let coordinate = wordprocessing_table_device::source_coordinate;
+  let cross = if horizontal {
+    let half_width = if border.dash_pattern == BorderDashPattern::Wave {
+      border.width_pt / 2.0
     } else {
-      // Quantize the grid and the odd-width pen independently; converting
-      // the point-space half-width together moves a 25-dot pen by one dot.
-      wordprocessing_table_device::source_coordinate(x1) - (THICKNESS + 1) / 2
-    },
+      1.5
+    };
+    coordinate(center - half_width)
+  } else {
+    coordinate(center) - (thickness + 1) / 2
+  };
+  brush.strip(
+    page,
+    coordinate(start),
+    coordinate(end),
+    cross,
     horizontal,
     border.color,
   );

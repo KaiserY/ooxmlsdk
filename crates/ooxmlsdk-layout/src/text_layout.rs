@@ -1,3 +1,5 @@
+pub(crate) mod vertical;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
@@ -5,6 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use parley::fontique::{Blob, FontInfoOverride};
+use parley::layout::BreakReason;
 use parley::{
   FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, LayoutContext, OverflowWrap,
   TextStyle,
@@ -57,8 +60,20 @@ pub(crate) fn break_text_lines_with_overflow<S: FontStyleRef + ?Sized>(
   overflow_wrap: OverflowWrap,
   text_metrics: &mut TextMetrics,
 ) -> Option<Vec<Range<usize>>> {
+  break_text_lines_with_indent(text, spans, max_advance, 0.0, overflow_wrap, text_metrics)
+    .map(|lines| lines.into_iter().map(|(range, _)| range).collect())
+}
+
+pub(crate) fn break_text_lines_with_indent<S: FontStyleRef + ?Sized>(
+  text: &str,
+  spans: &[StyledTextSpan<'_, S>],
+  max_advance: Option<f32>,
+  first_line_indent: f32,
+  overflow_wrap: OverflowWrap,
+  text_metrics: &mut TextMetrics,
+) -> Option<Vec<(Range<usize>, BreakReason)>> {
   if text.is_empty() || spans.is_empty() {
-    return Some(std::iter::once(0..0).collect());
+    return Some(vec![(0..0, BreakReason::None)]);
   }
 
   PARLEY_TEXT_CONTEXT.with_borrow_mut(|context| {
@@ -66,6 +81,7 @@ pub(crate) fn break_text_lines_with_overflow<S: FontStyleRef + ?Sized>(
       text,
       spans,
       max_advance,
+      first_line_indent,
       overflow_wrap,
       text_metrics,
       context,
@@ -77,10 +93,11 @@ fn break_text_lines_with_context<S: FontStyleRef + ?Sized>(
   text: &str,
   spans: &[StyledTextSpan<'_, S>],
   max_advance: Option<f32>,
+  first_line_indent: f32,
   overflow_wrap: OverflowWrap,
   text_metrics: &mut TextMetrics,
   context: &mut ParleyTextContext,
-) -> Option<Vec<Range<usize>>> {
+) -> Option<Vec<(Range<usize>, BreakReason)>> {
   let mut span_aliases = Vec::with_capacity(spans.len());
   for span in spans {
     let span_text = text.get(span.range.clone())?;
@@ -148,6 +165,18 @@ fn break_text_lines_with_context<S: FontStyleRef + ?Sized>(
   }
 
   let mut layout = builder.build(text);
+  layout.set_text_indent(
+    first_line_indent,
+    parley::layout::IndentOptions {
+      each_line: true,
+      ..Default::default()
+    },
+  );
   layout.break_all_lines(max_advance);
-  Some(layout.lines().map(|line| line.text_range()).collect())
+  Some(
+    layout
+      .lines()
+      .map(|line| (line.text_range(), line.break_reason()))
+      .collect(),
+  )
 }

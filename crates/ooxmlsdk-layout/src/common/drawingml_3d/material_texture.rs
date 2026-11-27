@@ -25,7 +25,9 @@ pub(crate) struct TextSurfaceRealizationPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextMaterialTexture {
   associated: RgbaImage,
+  unlit_label: Option<RgbaImage>,
   combined_to_texture: Transform,
+  powerpoint_fixed_solid_face: Option<RgbColor>,
 }
 
 impl TextSurfaceRealizationPlan {
@@ -296,12 +298,30 @@ impl TextMaterialTexturePlan {
   }
 
   pub(crate) fn finish(self, pixmap: Pixmap) -> Option<TextMaterialTexture> {
+    self.finish_with_label(pixmap, None)
+  }
+
+  pub(crate) fn finish_with_label(
+    self,
+    pixmap: Pixmap,
+    label: Option<Pixmap>,
+  ) -> Option<TextMaterialTexture> {
     if pixmap.width() != self.width || pixmap.height() != self.height {
       return None;
     }
+    let unlit_label = if let Some(label) = label {
+      if label.width() != self.width || label.height() != self.height {
+        return None;
+      }
+      Some(RgbaImage::from_raw(self.width, self.height, label.take())?)
+    } else {
+      None
+    };
     Some(TextMaterialTexture {
+      unlit_label,
       associated: RgbaImage::from_raw(self.width, self.height, pixmap.take())?,
       combined_to_texture: self.combined_to_texture,
+      powerpoint_fixed_solid_face: None,
     })
   }
 }
@@ -311,7 +331,7 @@ impl TextMaterialTexturePlan {
 /// bounds the paint allocation independently of the high-density mesh canvas.
 /// Twelve exact-config content/font-size controls and the actual allocation
 /// branch distinguish this from ordinary next_power_of_two or DPI scaling.
-pub(super) fn material_texture_extent(request: f32) -> Option<u32> {
+pub(crate) fn material_texture_extent(request: f32) -> Option<u32> {
   if !request.is_finite() || request < 0.0 {
     return None;
   }
@@ -329,14 +349,120 @@ pub(super) fn material_texture_extent(request: f32) -> Option<u32> {
 }
 
 impl TextMaterialTexture {
+  /// The surface mesh owns coverage for an opaque, constant material.
+  pub(crate) fn from_opaque_color(color: RgbColor) -> Self {
+    Self {
+      associated: RgbaImage::from_pixel(1, 1, Rgba([color.r, color.g, color.b, 255])),
+      unlit_label: None,
+      combined_to_texture: Transform::identity(),
+      powerpoint_fixed_solid_face: None,
+    }
+  }
+
+  pub(crate) fn set_powerpoint_fixed_solid_face(&mut self, color: RgbColor) {
+    self.powerpoint_fixed_solid_face = Some(color);
+  }
+
+  pub(super) fn powerpoint_fixed_solid_face(&self) -> Option<RgbColor> {
+    self.powerpoint_fixed_solid_face
+  }
+
+  /// A flat picture filters its painted texture before camera projection.
+  /// The texture stores premultiplied color, so the mask scales all channels.
+  pub(crate) fn soften_picture_edges(&mut self, radius_pt: f32, plan: TextMaterialTexturePlan) {
+    if radius_pt <= 0.0 {
+      return;
+    }
+    let scale = crate::common::drawingml_image_effects::EffectRasterScale {
+      x: plan.page_to_texture.sx,
+      y: plan.page_to_texture.sy,
+    };
+    let mask =
+      crate::common::drawingml_image_effects::soft_edge_mask(&self.associated, radius_pt, scale);
+    for (pixel, coverage) in self.associated.pixels_mut().zip(mask.pixels()) {
+      for channel in &mut pixel.0 {
+        *channel = ((u16::from(*channel) * u16::from(coverage[0]) + 127) / 255) as u8;
+      }
+    }
+  }
+
+  pub(crate) fn prepare_shape_material(&mut self, shape: &a::Shape3DType) {
+    if shape_has_physical_surface(shape) {
+      self.dilate_empty_texels();
+    }
+  }
+
+  /// Word's Gfx::DilateTexture fills empty texels horizontally, then
+  /// vertically. Each pass reads its two original neighbors. An occupied
+  /// texel, even at alpha 1, keeps its associated color and opacity.
+  fn dilate_empty_texels(&mut self) {
+    fn fill_line<'a>(line: impl Iterator<Item = &'a mut [u8; 4]>) {
+      let mut line = line.peekable();
+      let mut previous = [0; 4];
+      while let Some(texel) = line.next() {
+        let original = *texel;
+        if original[3] == 0 {
+          let next = line.peek().map_or([0; 4], |next| **next);
+          *texel = std::array::from_fn(|i| previous[i].max(next[i]));
+        }
+        previous = original;
+      }
+    }
+
+    let width = self.associated.width() as usize;
+    let pixels = self.associated.as_mut().as_chunks_mut::<4>().0;
+    if !pixels.iter().any(|pixel| pixel[3] == 0) {
+      return;
+    }
+    for row in pixels.chunks_exact_mut(width) {
+      fill_line(row.iter_mut());
+    }
+    for x in 0..width {
+      fill_line(pixels[x..].iter_mut().step_by(width));
+    }
+  }
+
   pub(super) fn sample_associated(&self, point: (f32, f32)) -> [f32; 4] {
+    self.sample(&self.associated, point)
+  }
+
+  pub(super) fn has_unlit_label(&self) -> bool {
+    self.unlit_label.is_some()
+  }
+
+  pub(super) fn supplies_paint_without_source(&self) -> bool {
+    self.has_unlit_label()
+      || (self.associated.dimensions() == (1, 1) && self.associated.get_pixel(0, 0)[3] == 255)
+  }
+
+  /// A slide label follows the camera while keeping its authored color.
+  /// Filter its coverage independently, then place it over the lit face.
+  pub(super) fn composite_unlit_label(&self, point: (f32, f32), lit: [f32; 4]) -> [f32; 4] {
+    let Some(label) = &self.unlit_label else {
+      return lit;
+    };
+    let mut pixel = self.sample(label, point);
+    let alpha = pixel[3];
+    if alpha <= 0.0 {
+      return lit;
+    }
+    for channel in &mut pixel[..3] {
+      *channel *= 255.0 / alpha;
+    }
+    text_material_surface_over(pixel, lit)
+  }
+
+  fn sample(&self, source: &RgbaImage, point: (f32, f32)) -> [f32; 4] {
+    if source.dimensions() == (1, 1) {
+      return source.get_pixel(0, 0).0.map(f32::from);
+    }
     let t = self.combined_to_texture;
-    let x = (point.0 * t.sx + t.tx - 0.5).clamp(0.0, (self.associated.width() - 1) as f32);
-    let y = (point.1 * t.sy + t.ty - 0.5).clamp(0.0, (self.associated.height() - 1) as f32);
+    let x = (point.0 * t.sx + t.tx - 0.5).clamp(0.0, (source.width() - 1) as f32);
+    let y = (point.1 * t.sy + t.ty - 0.5).clamp(0.0, (source.height() - 1) as f32);
     let x0 = x.floor() as u32;
     let y0 = y.floor() as u32;
-    let x1 = (x0 + 1).min(self.associated.width() - 1);
-    let y1 = (y0 + 1).min(self.associated.height() - 1);
+    let x1 = (x0 + 1).min(source.width() - 1);
+    let y1 = (y0 + 1).min(source.height() - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
     let mut value = [0.0_f32; 4];
@@ -346,7 +472,7 @@ impl TextMaterialTexture {
       (x0, y1, (1.0 - fx) * fy),
       (x1, y1, fx * fy),
     ] {
-      for (sum, channel) in value.iter_mut().zip(self.associated.get_pixel(px, py).0) {
+      for (sum, channel) in value.iter_mut().zip(source.get_pixel(px, py).0) {
         *sum += weight * f32::from(channel);
       }
     }
@@ -357,6 +483,30 @@ impl TextMaterialTexture {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bevel_texture_fills_one_texel_per_axis_and_preserves_nonzero_alpha() {
+    let mut texture = TextMaterialTexture {
+      unlit_label: None,
+      associated: RgbaImage::new(7, 6),
+      combined_to_texture: Transform::identity(),
+      powerpoint_fixed_solid_face: None,
+    };
+    let green = Rgba([0, 120, 0, 120]);
+    let blue = Rgba([0, 0, 64, 64]);
+    let faint = Rgba([1, 0, 0, 1]);
+    texture.associated.put_pixel(2, 2, green);
+    texture.associated.put_pixel(4, 2, blue);
+    texture.associated.put_pixel(3, 3, faint);
+    texture.dilate_empty_texels();
+    let image = texture.associated;
+    assert_eq!(*image.get_pixel(3, 2), Rgba([0, 120, 64, 120]));
+    assert_eq!(*image.get_pixel(1, 1), green);
+    assert_eq!(*image.get_pixel(5, 1), blue);
+    assert_eq!(*image.get_pixel(3, 3), faint);
+    assert_eq!(*image.get_pixel(0, 2), Rgba([0; 4]));
+    assert_eq!(*image.get_pixel(3, 5), Rgba([0; 4]));
+  }
 
   #[test]
   fn word_shape_material_sizes_match_native_perspective_and_parallel_controls() {
@@ -410,7 +560,7 @@ mod tests {
         extrusion_height: perspective.then_some(ooxmlsdk::units::CoordinateValue::Emu(63_500)),
         ..Default::default()
       };
-      let projection = word_shape_camera_projection(&scene, 0.0, [offset; 2]).unwrap();
+      let projection = fixed_output_shape_camera_projection(&scene, 0.0, [offset; 2]).unwrap();
       let options = Static3dRenderOptions {
         extrusion_color: None,
         contour_color: None,
@@ -473,6 +623,7 @@ mod tests {
   #[test]
   fn material_texture_filters_rgba_together_and_clamps_edges() {
     let texture = TextMaterialTexture {
+      unlit_label: None,
       associated: RgbaImage::from_fn(2, 1, |x, _| {
         if x == 0 {
           Rgba([120, 60, 30, 128])
@@ -481,6 +632,7 @@ mod tests {
         }
       }),
       combined_to_texture: Transform::identity(),
+      powerpoint_fixed_solid_face: None,
     };
     assert_eq!(
       texture.sample_associated((1.0, 0.5)),
@@ -494,10 +646,71 @@ mod tests {
   }
 
   #[test]
+  fn transparent_slide_shape_keeps_its_unlit_label() {
+    let bounds = crate::model::common_rect(0.0, 0.0, 8.0, 8.0);
+    let geometry = Static3dTextGeometry::from_page_path(
+      &crate::common::drawingml_geometry::rectangle_path_commands(bounds),
+      bounds,
+      1.0,
+    )
+    .unwrap();
+    let texture = TextMaterialTexture {
+      associated: RgbaImage::new(8, 8),
+      unlit_label: Some(RgbaImage::from_fn(8, 8, |x, y| {
+        if (2..6).contains(&x) && (2..6).contains(&y) {
+          Rgba([128, 64, 32, 255])
+        } else {
+          Rgba([0; 4])
+        }
+      })),
+      combined_to_texture: Transform::identity(),
+      powerpoint_fixed_solid_face: None,
+    };
+    let mut target = RgbaImage::new(8, 8);
+    let scene = a::Scene3DType {
+      camera: Box::new(a::Camera {
+        preset: a::PresetCameraValues::OrthographicFront,
+        ..Default::default()
+      }),
+      ..Default::default()
+    };
+    apply_static_3d_shape_geometry(
+      &mut target,
+      Static3dShapeSurface {
+        lighting: Static3dGeometryLighting::PowerPointShape,
+        material_texture: Some(&texture),
+        geometry: &geometry,
+        material_geometry: &geometry,
+        rasterization: Static3dShapeRasterization::Multisample8,
+        uniform_paint_opacity: None,
+        two_sided_extrusion: false,
+      },
+      &scene,
+      camera_projection(&scene, 0.0),
+      &a::Shape3DType::default(),
+      Static3dRenderOptions {
+        model_surface: Some(Static3dSurface {
+          left_px: 0.0,
+          top_px: 0.0,
+          width_px: 8.0,
+          height_px: 8.0,
+        }),
+        pixels_per_point: 1.0,
+        extrusion_color: None,
+        contour_color: None,
+      },
+    );
+    assert_eq!(target.get_pixel(4, 4).0, [128, 64, 32, 255]);
+    assert_eq!(target.get_pixel(0, 0).0, [0; 4]);
+  }
+
+  #[test]
   fn material_texture_alpha_is_not_replaced_or_multiplied_by_old_coverage() {
     let texture = TextMaterialTexture {
+      unlit_label: None,
       associated: RgbaImage::from_pixel(1, 1, Rgba([32, 16, 8, 64])),
       combined_to_texture: Transform::identity(),
+      powerpoint_fixed_solid_face: None,
     };
     let combined = RgbaImage::from_pixel(1, 1, Rgba([255; 4]));
     let mask = TextGeometryAreaMask {

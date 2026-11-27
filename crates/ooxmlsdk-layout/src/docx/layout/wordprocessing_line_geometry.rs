@@ -29,6 +29,30 @@ struct LineBox {
 }
 
 impl LineBox {
+  fn paint_metrics(
+    &self,
+    frame_width_pt: f64,
+    frame_origin_offset_x_pt: f64,
+    bottom_offset_pt: f32,
+  ) -> common::WordprocessingLineMetrics {
+    common::WordprocessingLineMetrics {
+      frame_origin_offset_x_pt,
+      frame_width_pt,
+      alignment: None,
+      bottom_offset_pt,
+      height_pt: self.height,
+      baseline_from_bottom_pt: self.below,
+      spacing_before_pt: self.before,
+      spacing_after_pt: self.after,
+    }
+  }
+
+  fn baseline(&self, placement: &Placement, bottom: f32) -> f32 {
+    let metrics = self.paint_metrics(placement.frame_width_pt, 0.0, bottom - placement.y);
+    common::wordprocessing_device::line_baseline(metrics, placement.y)
+      .unwrap_or(bottom - self.below)
+  }
+
   fn with_borders(self, before: f32, after: f32) -> Option<Self> {
     if before == 0.0 && after == 0.0 {
       return Some(self);
@@ -158,7 +182,7 @@ fn bind_text_metrics(
   flow: FlowContext,
   placement: &Placement,
   bottom: f32,
-  line: LineBox,
+  line: &LineBox,
 ) {
   for item in items {
     if let PageItem::Line(rule) = item
@@ -167,18 +191,7 @@ fn bind_text_metrics(
         y2_from_baseline_pt,
       } = rule.kind
     {
-      let metrics = common::WordprocessingLineMetrics {
-        frame_origin_offset_x_pt: 0.0,
-        frame_width_pt: placement.frame_width_pt,
-        alignment: None,
-        bottom_offset_pt: bottom - placement.y,
-        height_pt: line.height,
-        baseline_from_bottom_pt: line.below,
-        spacing_before_pt: line.before,
-        spacing_after_pt: line.after,
-      };
-      let baseline = common::wordprocessing_device::line_baseline(metrics, placement.y)
-        .unwrap_or(bottom - line.below);
+      let baseline = line.baseline(placement, bottom);
       // Minimum-height and mixed-size alignment can already have moved a
       // provisional graphic independently of its text. Keep the equation's
       // relative ordinates until this completed common baseline is known.
@@ -193,16 +206,11 @@ fn bind_text_metrics(
       // the enclosing paragraph. Its host retains the native paint origin.
       continue;
     }
-    text.wordprocessing_line_metrics = Some(common::WordprocessingLineMetrics {
-      frame_origin_offset_x_pt: f64::from(flow.content_left_pt) - f64::from(text.x_pt),
-      frame_width_pt: placement.frame_width_pt,
-      alignment: None,
-      bottom_offset_pt: bottom - text.y_pt,
-      height_pt: line.height,
-      baseline_from_bottom_pt: line.below,
-      spacing_before_pt: line.before,
-      spacing_after_pt: line.after,
-    });
+    text.wordprocessing_line_metrics = Some(line.paint_metrics(
+      placement.frame_width_pt,
+      f64::from(flow.content_left_pt) - f64::from(text.x_pt),
+      bottom - text.y_pt,
+    ));
   }
 }
 
@@ -306,7 +314,8 @@ pub(super) fn bind(
   };
   for item in &mut *items {
     if let PageItem::Image(image) = item
-      && let Some(pending) = &mut image.pending_inline_picture_3d
+      && image.inline_baseline_participant
+      && let Some(pending) = &mut image.pending_picture_3d
     {
       pending.line_clip_offsets = Some([
         placement.y - placement.before - image.y_pt,
@@ -370,7 +379,7 @@ pub(super) fn realize_flat_shape_line(
     items,
     origin,
     baseline,
-    true,
+    WordCharacterCellMode::Tracked,
     text_metrics,
   );
   for item in items {
@@ -418,7 +427,7 @@ fn bind_line(
       flow,
       &placement,
       placement.y + leading + natural_height,
-      LineBox {
+      &LineBox {
         height: natural_height,
         below: natural_height - baseline,
         before: 0.0,
@@ -436,12 +445,22 @@ fn bind_line(
     && flow.layout_cell_bounds.is_some()
     && flow.horizontal_table_cell
     && !flow.table_cell_cursor_is_line_top;
+  let body_picture = paragraph.list_label_image.as_ref().filter(|_| {
+    flow.text_segmentation == TextSegmentation::Body
+      && paragraph.format.vertical_text_flow.is_none()
+  });
+  let exact_picture = body_picture.filter(|_| {
+    matches!(
+      paragraph.base_style.line_vertical_alignment,
+      common::LineVerticalAlignment::Auto | common::LineVerticalAlignment::Baseline
+    )
+  });
   let exact_line = matches!(paragraph.format.line_height_rule, LineHeightRule::Exact)
     && (flow.text_segmentation == TextSegmentation::Body || resolved_cell)
-    && paragraph.list_label_image.is_none()
+    && (paragraph.list_label_image.is_none() || exact_picture.is_some())
     && paragraph.format.vertical_text_flow.is_none()
     && !paragraph.format.bidi
-    && placement.text_extents.has_text
+    && (placement.text_extents.has_text || exact_picture.is_some())
     // Page-top suppression can replace the authored fixed box. Its resolved
     // first-line baseline is not the ordinary Exact-line input contract.
     && paragraph.format.line_height_pt.is_some_and(|height| {
@@ -463,16 +482,19 @@ fn bind_line(
     .text_extents
     .numbering
     .filter(|numbering| numbering.centered_picture_height_pt.is_some());
-  let grid_numbering = placement.text_extents.numbering.is_some()
-    && (grid_numbering_uses_body_descent(paragraph, flow)
-      || (centered_picture.is_some()
-        && document_grid_line_metrics(
-          placement.height,
-          paragraph,
-          flow.setup,
-          flow.text_segmentation,
-        )
-        .is_some()));
+  let picture_grid_pitch =
+    if paragraph.list_label_image.is_some() && paragraph.format.snap_to_grid.unwrap_or(true) {
+      doc_grid_line_pitch_for_segment(
+        flow.setup,
+        flow.text_segmentation,
+        paragraph.format.wordprocessing_shape_story,
+      )
+    } else {
+      None
+    };
+  let grid_numbering = (placement.text_extents.numbering.is_some()
+    && grid_numbering_uses_body_descent(paragraph, flow))
+    || picture_grid_pitch.is_some();
   let numbered_text = matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
     && (flow.text_segmentation == TextSegmentation::Body
       || (resolved_cell
@@ -485,15 +507,15 @@ fn bind_line(
     && paragraph.format.vertical_text_flow.is_none()
     && (placement.text_extents.has_text || placement.text_extents.has_blank_line_metrics)
     && !numbering_body_has_cjk_text(paragraph);
-  // Picture numbering uses the body font's baseline, including recovered
-  // Auto spacing. A larger bitmap reserves ascent; proportional leading is
+  // Picture numbering uses the body font's baseline for automatic and
+  // minimum lines. A larger bitmap reserves ascent; proportional leading is
   // below that union. Native independent run/mark/font controls establish
   // this separately from textual numbering's legacy spacing contract.
-  let picture_body = matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
-    && flow.text_segmentation == TextSegmentation::Body
-    && paragraph.list_label_image.is_some()
-    && paragraph.format.vertical_text_flow.is_none()
-    && placement.text_extents.has_text;
+  let picture_body = matches!(
+    paragraph.format.line_height_rule,
+    LineHeightRule::Auto | LineHeightRule::AtLeast
+  ) && body_picture.is_some()
+    && (placement.text_extents.has_text || placement.text_extents.has_blank_line_metrics);
   // Flat character effects enlarge the completed line, not each foreground
   // independently. Native glow/shadow/reflection controls, with plain text
   // on either side and compressed/single/expanded auto spacing, all retain
@@ -570,7 +592,7 @@ fn bind_line(
   let text_owned = if flat_shape_line {
     true
   } else if minimum || numbered_text || picture_body || exact_line {
-    (paragraph.list_label_image.is_none() || picture_body)
+    (paragraph.list_label_image.is_none() || picture_body || exact_line)
       && paragraph
         .inlines
         .iter()
@@ -639,7 +661,12 @@ fn bind_line(
       }
       .unwrap_or(placement.y - cursor_offset + placement.height + placement.after)
         + placement.border_after;
-      bind_text_metrics(items, flow, &placement, bottom, line);
+      bind_text_metrics(items, flow, &placement, bottom, &line);
+      if let Some(label) = exact_picture {
+        // The fixed line owns the bitmap's bottom even when the text is
+        // empty or the bitmap is taller than the line.
+        realize_picture_numbering(items, &label.image, flow, line.baseline(&placement, bottom));
+      }
     }
     return;
   }
@@ -754,7 +781,12 @@ fn bind_line(
   // excess above the font box. Auto multiples instead place it below.
   // A snapped grid centers the completed ascent/body-descent union; it does
   // not center each font independently or apply proportional leading again.
-  let leading_above = if grid_numbering {
+  let leading_above = if minimum && let Some(pitch) = picture_grid_pitch {
+    // The grid centers the natural line. Any extra height needed to reach
+    // the paragraph minimum sits above that snapped box.
+    let snapped = snap_line_height_to_doc_grid(natural, Some(pitch));
+    extra - (snapped - natural).clamp(0.0, extra) / 2.0
+  } else if grid_numbering {
     extra / 2.0
   } else if minimum {
     extra
@@ -828,32 +860,16 @@ fn bind_line(
     return;
   };
   bottom += placement.border_after;
-  bind_text_metrics(items, flow, &placement, bottom, line);
-  if picture_body
-    && let Some(label) = paragraph.list_label_image.as_ref()
-    && let Some(baseline) = items.iter().find_map(|item| {
-      let PageItem::Text(text) = item else {
-        return None;
-      };
-      common::wordprocessing_device::line_baseline(text.wordprocessing_line_metrics?, text.y_pt)
-    })
-  {
+  bind_text_metrics(items, flow, &placement, bottom, &line);
+  if picture_body && let Some(label) = paragraph.list_label_image.as_ref() {
+    let baseline = line.baseline(&placement, bottom);
     let picture_baseline = if let Some(numbering) = centered_picture {
       let image = numbering_image_metrics(label, flow.content_width, &paragraph.list_label_style);
       baseline + inline_image_ascent(image) - numbering.ascent_for(&placement.text_extents)
     } else {
       baseline
     };
-    for item in items {
-      realize_picture_numbering(
-        item,
-        &label.image,
-        f64::from(flow.content_left_pt),
-        picture_baseline,
-        flow.fixed_output_raster_dpi,
-        flow.setup,
-      );
-    }
+    realize_picture_numbering(items, &label.image, flow, picture_baseline);
   }
 }
 
@@ -873,33 +889,40 @@ fn picture_numbering_image<'a>(
 }
 
 fn realize_picture_numbering(
-  item: &mut PageItem,
+  items: &mut [PageItem],
   source: &crate::docx::InlineImage,
-  frame_x: f64,
+  flow: FlowContext,
   baseline: f32,
-  fixed_output_raster_dpi: f32,
-  setup: PageSetup,
 ) {
   // Paint-only resized surfaces retain their separate host contract.
   if source.picture_paint_size_pt.is_some() {
     return;
   }
-  let Some(mut image) = picture_numbering_image(item, source).cloned() else {
-    return;
-  };
   let device = wordprocessing_table_device::source_coordinate_precise;
-  let x = device(frame_x) + device(f64::from(image.x_pt) - frame_x);
-  let width = device(f64::from(image.width_pt));
-  let height = device(f64::from(image.height_pt));
-  let y = device(f64::from(baseline)) - height - device(f64::from(image.inline_baseline_gap_pt));
-  (image.x_pt, image.width_pt) = crate::docx::picture_bullet::paint_axis(x, width);
-  (image.y_pt, image.height_pt) = crate::docx::picture_bullet::paint_axis(y, height);
-  // Regenerate from the original host, preserving fill/stroke/clipping and
-  // effects against the same realized bitmap box rather than moving only its
-  // pixels. There are no other inline object stories in this text-owned lane.
-  let mut parts = Vec::new();
-  push_docx_picture_image(&mut parts, source, image, fixed_output_raster_dpi, setup);
-  *item = PageItem::InlineObjectGroup(parts);
+  let frame_x = f64::from(flow.content_left_pt);
+  let baseline = device(f64::from(baseline));
+  for item in items {
+    let Some(mut image) = picture_numbering_image(item, source).cloned() else {
+      continue;
+    };
+    let x = device(frame_x) + device(f64::from(image.x_pt) - frame_x);
+    let width = device(f64::from(image.width_pt));
+    let height = device(f64::from(image.height_pt));
+    let y = baseline - height - device(f64::from(image.inline_baseline_gap_pt));
+    (image.x_pt, image.width_pt) = crate::docx::picture_bullet::paint_axis(x, width);
+    (image.y_pt, image.height_pt) = crate::docx::picture_bullet::paint_axis(y, height);
+    // Regenerate the host's fill, stroke, clipping and effects in the same
+    // realized box as its bitmap.
+    let mut parts = Vec::new();
+    push_docx_picture_image(
+      &mut parts,
+      source,
+      image,
+      flow.fixed_output_raster_dpi,
+      flow.setup,
+    );
+    *item = PageItem::InlineObjectGroup(parts);
+  }
 }
 
 /// Move line content within its frame without transferring the frame's origin.

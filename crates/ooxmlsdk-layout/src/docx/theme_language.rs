@@ -1,481 +1,258 @@
-//! Word theme-language recovery for Windows supplemental locales.
+//! Word theme-language recovery for Windows regional formats.
 
+use icu_locale::subtags::Language;
+use std::borrow::Cow;
 use std::sync::Arc;
 
-pub(super) fn resolve(language: &str, format_locale: Option<&str>) -> Arc<str> {
-  // Word imports themeFontLang through Windows language identifiers. Names
-  // without a permanent LCID share LOCALE_CUSTOM_UNSPECIFIED (0x1000), and
-  // theme font selection recovers the user's regional format language for
-  // that identifier. It does not use the Office UI, authoring language, or
-  // paragraph language. Missing/empty/unknown names take a different path;
-  // do not treat every unrecognized BCP-47 name as a custom Windows locale.
-  //
-  // MS-LCID sections 2.2.1 and Appendix A; native opposite-format controls
-  // select Calibri, PMingLiU and Yu Gothic for en-US, zh-TW and ja-JP.
-  // Resolve once at document import, before selecting supplemental faces.
-  let custom = CUSTOM_LOCALES
-    .binary_search_by(|candidate| {
-      candidate
-        .bytes()
-        .cmp(language.bytes().map(|byte| byte.to_ascii_lowercase()))
-    })
-    .is_ok();
-  Arc::from(if custom {
-    format_locale.unwrap_or(language)
+pub(super) fn resolve(language: &str, format_locale: Option<&str>) -> Option<Arc<str>> {
+  // An explicit empty or private slot is distinct from an unrecognized
+  // language. Preserve it for the Word theme consumer.
+  if language.is_empty()
+    || language
+      .get(..2)
+      .is_some_and(|p| p.eq_ignore_ascii_case("x-"))
+  {
+    return Some(Arc::from(language));
+  }
+  let trimmed = language.trim();
+  let (primary, tail) =
+    trimmed.split_at(trimmed.find(['-', '_', '.', '@']).unwrap_or(trimmed.len()));
+  let primary = primary.parse::<Language>().ok()?;
+  let fixed = fixed_suffixes(primary.as_str())?;
+  // Word saves an unrecognized primary (e.g. yue-FR or xx-YY) the same
+  // way as a missing setting for that slot. A recognized language with an
+  // unassigned region instead recovers the configured regional format.
+  let regional = || Some(Arc::from(format_locale.unwrap_or(language)));
+  if trimmed != language || matches!(tail.as_bytes().first(), Some(b'.' | b'@')) || tail.len() == 1
+  {
+    return regional();
+  }
+  let suffix = tail.get(1..).unwrap_or_default();
+  let suffix = if suffix.contains('_') {
+    Cow::Owned(suffix.replace('_', "-"))
   } else {
-    language
-  })
+    Cow::Borrowed(suffix)
+  };
+  if let Some(alias) = fixed_script_alias(primary.as_str(), &suffix) {
+    return Some(Arc::from(alias));
+  }
+  let is_fixed = |suffix: &str| fixed.iter().any(|s| s.eq_ignore_ascii_case(suffix));
+  if is_fixed(&suffix) {
+    return Some(Arc::from(language));
+  }
+  // en-Latn-CA and zh-Hant-TW round-trip through Word as en-CA and zh-TW.
+  // An explicit non-default script or additional variant stays custom.
+  let (script, region) = suffix.split_once('-').unwrap_or((&suffix, ""));
+  if script.len() == 4 && script.bytes().all(|byte| byte.is_ascii_alphabetic()) && is_fixed(region)
+  {
+    let base = if region.is_empty() {
+      Cow::Borrowed(primary.as_str())
+    } else {
+      Cow::Owned(format!("{primary}-{region}"))
+    };
+    if super::theme_language_script(&base)
+      .is_some_and(|expected| expected.eq_ignore_ascii_case(script))
+    {
+      return Some(Arc::from(language));
+    }
+  }
+  regional()
 }
 
-// Sorted lowercase locale names assigned 0x1000 in MS-LCID, 2024-04-23,
-// Appendix A. This is a Windows compatibility table, not a BCP-47 validator.
+fn fixed_script_alias(primary: &str, suffix: &str) -> Option<&'static str> {
+  match (primary, suffix) {
+    // MS-LCID explicitly assigns these neutral names the Latin script.
+    // ICU's likely script for an unqualified name can differ.
+    ("iu", "") => Some("iu-Latn"),
+    ("sr", "") => Some("sr-Latn"),
+    ("tzm", "") => Some("tzm-Latn"),
+    ("zh", s) if s.eq_ignore_ascii_case("chs") => Some("zh-Hans"),
+    ("zh", s) if s.eq_ignore_ascii_case("cht") => Some("zh-Hant"),
+    _ => None,
+  }
+}
+
+// MS-LCID Appendix A gives the recognized languages and their permanent
+// locale identifiers. Store only the fixed suffixes of each language; every
+// other regional combination of a recognized language can share 0x1000.
+// An empty suffix is a fixed neutral language. An empty slice is a language
+// whose named locales all use the regional format. Section 2.2 adds sorts.
 // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lcid/a9eac961-e77d-41a6-90a5-ce1a8b0cdb9c
 // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-lcid/926e694f-1797-4418-a922-343d1c5e91a6
-const CUSTOM_LOCALES: &[&str] = &[
-  "aa",
-  "aa-dj",
-  "aa-er",
-  "aa-et",
-  "af-na",
-  "agq",
-  "agq-cm",
-  "ak",
-  "ak-gh",
-  "ar-001",
-  "ar-dj",
-  "ar-er",
-  "ar-il",
-  "ar-km",
-  "ar-mr",
-  "ar-ps",
-  "ar-sd",
-  "ar-so",
-  "ar-ss",
-  "ar-td",
-  "asa",
-  "asa-tz",
-  "ast",
-  "ast-es",
-  "bas",
-  "bas-cm",
-  "bem",
-  "bem-zm",
-  "bez",
-  "bez-tz",
-  "bgc",
-  "bgc-deva",
-  "bgc-deva-in",
-  "bho",
-  "bho-deva",
-  "bho-deva-in",
-  "bm",
-  "bm-latn-ml",
-  "bo-in",
-  "brx",
-  "brx-in",
-  "byn",
-  "byn-er",
-  "ca-ad",
-  "ca-fr",
-  "ca-it",
-  "ccp",
-  "ccp-cakm",
-  "ccp-cakm-bd",
-  "ccp-cakm-in",
-  "ce-ru",
-  "ceb",
-  "ceb-latn",
-  "ceb-latn-ph",
-  "cgg",
-  "cgg-ug",
-  "cu-ru",
-  "cv",
-  "cv-cyrl",
-  "cv-cyrl-ru",
-  "da-gl",
-  "dav",
-  "dav-ke",
-  "de-be",
-  "de-it",
-  "dje",
-  "dje-ne",
-  "dua",
-  "dua-cm",
-  "dyo",
-  "dyo-sn",
-  "dz",
-  "ebu",
-  "ebu-ke",
-  "ee",
-  "ee-gh",
-  "ee-tg",
-  "el-cy",
-  "en-001",
-  "en-150",
-  "en-ag",
-  "en-ai",
-  "en-as",
-  "en-at",
-  "en-bb",
-  "en-be",
-  "en-bi",
-  "en-bm",
-  "en-bs",
-  "en-bw",
-  "en-cc",
-  "en-ch",
-  "en-ck",
-  "en-cm",
-  "en-cx",
-  "en-cy",
-  "en-de",
-  "en-dk",
-  "en-dm",
-  "en-er",
-  "en-fi",
-  "en-fj",
-  "en-fk",
-  "en-fm",
-  "en-gd",
-  "en-gg",
-  "en-gh",
-  "en-gi",
-  "en-gm",
-  "en-gu",
-  "en-gy",
-  "en-il",
-  "en-im",
-  "en-io",
-  "en-je",
-  "en-ke",
-  "en-ki",
-  "en-kn",
-  "en-ky",
-  "en-lc",
-  "en-lr",
-  "en-ls",
-  "en-mg",
-  "en-mh",
-  "en-mo",
-  "en-mp",
-  "en-ms",
-  "en-mt",
-  "en-mu",
-  "en-mv",
-  "en-mw",
-  "en-na",
-  "en-nf",
-  "en-ng",
-  "en-nl",
-  "en-nr",
-  "en-nu",
-  "en-pg",
-  "en-pk",
-  "en-pn",
-  "en-pr",
-  "en-pw",
-  "en-rw",
-  "en-sb",
-  "en-sc",
-  "en-sd",
-  "en-se",
-  "en-sh",
-  "en-si",
-  "en-sl",
-  "en-ss",
-  "en-sx",
-  "en-sz",
-  "en-tc",
-  "en-tk",
-  "en-to",
-  "en-tv",
-  "en-tz",
-  "en-ug",
-  "en-um",
-  "en-vc",
-  "en-vg",
-  "en-vi",
-  "en-vu",
-  "en-ws",
-  "en-zm",
-  "eo",
-  "eo-001",
-  "es-br",
-  "es-bz",
-  "es-gq",
-  "es-ph",
-  "ewo",
-  "ewo-cm",
-  "fa-af",
-  "ff-cm",
-  "ff-gn",
-  "ff-latn-bf",
-  "ff-latn-cm",
-  "ff-latn-gh",
-  "ff-latn-gm",
-  "ff-latn-gn",
-  "ff-latn-gw",
-  "ff-latn-lr",
-  "ff-latn-mr",
-  "ff-latn-ne",
-  "ff-latn-sl",
-  "ff-mr",
-  "fo-dk",
-  "fr-bf",
-  "fr-bi",
-  "fr-bj",
-  "fr-bl",
-  "fr-cf",
-  "fr-cg",
-  "fr-dj",
-  "fr-dz",
-  "fr-ga",
-  "fr-gf",
-  "fr-gn",
-  "fr-gp",
-  "fr-gq",
-  "fr-km",
-  "fr-mf",
-  "fr-mg",
-  "fr-mq",
-  "fr-mr",
-  "fr-mu",
-  "fr-nc",
-  "fr-ne",
-  "fr-pf",
-  "fr-pm",
-  "fr-rw",
-  "fr-sc",
-  "fr-sy",
-  "fr-td",
-  "fr-tg",
-  "fr-tn",
-  "fr-vu",
-  "fr-wf",
-  "fr-yt",
-  "fur",
-  "fur-it",
-  "gsw-ch",
-  "gsw-li",
-  "guz",
-  "guz-ke",
-  "gv",
-  "gv-im",
-  "ha-latn-gh",
-  "ha-latn-ne",
-  "hi-latn",
-  "hi-latn-in",
-  "ia",
-  "ia-001",
-  "ia-fr",
-  "it-sm",
-  "it-va",
-  "jgo",
-  "jgo-cm",
-  "jmc",
-  "jmc-tz",
-  "jv",
-  "jv-latn",
-  "jv-latn-id",
-  "kab",
-  "kab-dz",
-  "kam",
-  "kam-ke",
-  "kde",
-  "kde-tz",
-  "kea",
-  "kea-cv",
-  "kgp",
-  "kgp-latn",
-  "kgp-latn-br",
-  "khq",
-  "khq-ml",
-  "ki",
-  "ki-ke",
-  "kkj",
-  "kkj-cm",
-  "kln",
-  "kln-ke",
-  "ko-kp",
-  "ks-arab-in",
-  "ksb",
-  "ksb-tz",
-  "ksf",
-  "ksf-cm",
-  "ksh",
-  "ksh-de",
-  "ku-arab-ir",
-  "kw",
-  "kw-gb",
-  "lag",
-  "lag-tz",
-  "lg",
-  "lg-ug",
-  "lkt",
-  "lkt-us",
-  "ln",
-  "ln-ao",
-  "ln-cd",
-  "ln-cf",
-  "ln-cg",
-  "lrc-iq",
-  "lrc-ir",
-  "lu",
-  "lu-cd",
-  "luo",
-  "luo-ke",
-  "luy",
-  "luy-ke",
-  "mas",
-  "mas-ke",
-  "mas-tz",
-  "mer",
-  "mer-ke",
-  "mfe",
-  "mfe-mu",
-  "mg",
-  "mg-mg",
-  "mgh",
-  "mgh-mz",
-  "mgo",
-  "mgo-cm",
-  "mua",
-  "mua-cm",
-  "mzn-ir",
-  "naq",
-  "naq-na",
-  "nb-sj",
-  "nd",
-  "nd-zw",
-  "nds",
-  "nds-de",
-  "nds-nl",
-  "nl-aw",
-  "nl-bq",
-  "nl-cw",
-  "nl-sr",
-  "nl-sx",
-  "nmg",
-  "nmg-cm",
-  "nnh",
-  "nnh-cm",
-  "nqo",
-  "nqo-gn",
-  "nr",
-  "nr-za",
-  "nus",
-  "nus-sd",
-  "nus-ss",
-  "nyn",
-  "nyn-ug",
-  "oc-es",
-  "om-ke",
-  "os",
-  "os-ge",
-  "os-ru",
-  "prg-001",
-  "ps-pk",
-  "pt-ao",
-  "pt-ch",
-  "pt-cv",
-  "pt-gq",
-  "pt-gw",
-  "pt-lu",
-  "pt-mo",
-  "pt-mz",
-  "pt-st",
-  "pt-tl",
-  "raj",
-  "raj-deva",
-  "raj-deva-in",
-  "rn",
-  "rn-bi",
-  "rof",
-  "rof-tz",
-  "ru-by",
-  "ru-kg",
-  "ru-kz",
-  "ru-ua",
-  "rwk",
-  "rwk-tz",
-  "saq",
-  "saq-ke",
-  "sbp",
-  "sbp-tz",
-  "sc",
-  "sc-latn",
-  "sc-latn-it",
-  "seh",
-  "seh-mz",
-  "ses",
-  "ses-ml",
-  "sg",
-  "sg-cf",
-  "shi",
-  "shi-latn",
-  "shi-latn-ma",
-  "shi-tfng",
-  "shi-tfng-ma",
-  "sn",
-  "sn-latn",
-  "sn-latn-zw",
-  "so-dj",
-  "so-et",
-  "so-ke",
-  "sq-mk",
-  "ss",
-  "ss-sz",
-  "ss-za",
-  "ssy",
-  "ssy-er",
-  "st-ls",
-  "sv-ax",
-  "sw-tz",
-  "sw-ug",
-  "swc",
-  "swc-cd",
-  "ta-my",
-  "ta-sg",
-  "teo",
-  "teo-ke",
-  "teo-ug",
-  "tig",
-  "tig-er",
-  "to",
-  "to-to",
-  "tr-cy",
-  "twq",
-  "twq-ne",
-  "tzm-latn-ma",
-  "uz-arab",
-  "uz-arab-af",
-  "vai",
-  "vai-latn",
-  "vai-latn-lr",
-  "vai-vaii",
-  "vai-vaii-lr",
-  "vo",
-  "vo-001",
-  "vun",
-  "vun-tz",
-  "wae",
-  "wae-ch",
-  "wal",
-  "wal-et",
-  "xog",
-  "xog-ug",
-  "yav",
-  "yav-cm",
-  "yo-bj",
-  "yrl",
-  "yrl-latn",
-  "yrl-latn-br",
-  "yrl-latn-co",
-  "yrl-latn-ve",
-  "zgh",
-  "zgh-tfng",
-  "zgh-tfng-ma",
-];
+fn fixed_suffixes(primary: &str) -> Option<&'static [&'static str]> {
+  Some(match primary {
+    "aa" | "agq" | "ak" | "asa" | "ast" | "bas" | "bem" | "bez" | "bgc" | "bho" | "bm" | "brx"
+    | "byn" | "ccp" | "ceb" | "cgg" | "cv" | "dav" | "dje" | "dua" | "dyo" | "ebu" | "ee"
+    | "eo" | "ewo" | "fur" | "guz" | "gv" | "ia" | "jgo" | "jmc" | "jv" | "kab" | "kam" | "kde"
+    | "kea" | "kgp" | "khq" | "ki" | "kkj" | "kln" | "ksb" | "ksf" | "ksh" | "kw" | "lag"
+    | "lg" | "lkt" | "ln" | "lu" | "luo" | "luy" | "mas" | "mer" | "mfe" | "mg" | "mgh" | "mgo"
+    | "mua" | "naq" | "nd" | "nds" | "nmg" | "nnh" | "nqo" | "nr" | "nus" | "nyn" | "os"
+    | "raj" | "rn" | "rof" | "rwk" | "saq" | "sbp" | "sc" | "seh" | "ses" | "sg" | "shi" | "sn"
+    | "ss" | "ssy" | "swc" | "teo" | "tig" | "to" | "twq" | "und" | "vai" | "vo" | "vun"
+    | "wae" | "wal" | "xog" | "yav" | "yrl" | "zgh" | "zxx" => &[],
+    "af" | "nso" | "st" | "ts" | "ve" | "xh" | "zu" => &["", "za"],
+    "am" | "om" => &["", "et"],
+    "ar" => &[
+      "", "ae", "bh", "dz", "eg", "iq", "jo", "kw", "lb", "ly", "ma", "om", "qa", "sa", "sy", "tn",
+      "ye",
+    ],
+    "arn" => &["", "cl"],
+    "as" | "gu" | "hi" | "kn" | "kok" | "ml" | "mr" | "or" | "sa" | "te" => &["", "in"],
+    "az" => &["", "cyrl", "cyrl-az", "latn", "latn-az"],
+    "ba" | "sah" | "tt" => &["", "ru"],
+    "be" => &["", "by"],
+    "bg" => &["", "bg"],
+    "bn" => &["", "bd", "in"],
+    "bo" | "ii" | "ug" => &["", "cn"],
+    "br" | "co" | "gsw" | "oc" => &["", "fr"],
+    "bs" => &["", "cyrl", "cyrl-ba", "latn", "latn-ba"],
+    "ca" => &["", "es", "es-valencia"],
+    "ce" | "cu" | "iw" | "lrc" | "mzn" | "no" | "prg" => &[""],
+    "chr" => &["", "cher", "cher-us"],
+    "cs" => &["", "cz"],
+    "cy" | "gd" => &["", "gb"],
+    "da" => &["", "dk"],
+    "de" => &["", "at", "ch", "de", "de-phoneb", "li", "lu"],
+    "dsb" | "hsb" => &["", "de"],
+    "dv" => &["", "mv"],
+    "dz" => &["bt"],
+    "el" => &["", "gr"],
+    "en" => &[
+      "", "029", "ae", "au", "bz", "ca", "gb", "hk", "ie", "in", "jm", "my", "nz", "ph", "sg",
+      "tt", "us", "za", "zw",
+    ],
+    "es" => &[
+      "",
+      "419",
+      "ar",
+      "bo",
+      "cl",
+      "co",
+      "cr",
+      "cu",
+      "do",
+      "ec",
+      "es",
+      "es-tradnl",
+      "gt",
+      "hn",
+      "mx",
+      "ni",
+      "pa",
+      "pe",
+      "pr",
+      "py",
+      "sv",
+      "us",
+      "uy",
+      "ve",
+    ],
+    "et" => &["", "ee"],
+    "eu" | "gl" => &["", "es"],
+    "fa" => &["", "ir"],
+    "ff" => &["", "latn", "latn-ng", "latn-sn", "ng"],
+    "fi" | "smn" | "sms" => &["", "fi"],
+    "fil" => &["", "ph"],
+    "fo" => &["", "fo"],
+    "fr" => &[
+      "", "029", "be", "ca", "cd", "ch", "ci", "cm", "fr", "ht", "lu", "ma", "mc", "ml", "re", "sn",
+    ],
+    "fy" => &["", "nl"],
+    "ga" => &["", "ie"],
+    "gn" => &["", "py"],
+    "ha" => &["", "latn", "latn-ng"],
+    "haw" => &["", "us"],
+    "he" => &["", "il"],
+    "hr" => &["", "ba", "hr"],
+    "hu" => &["", "hu", "hu-tchncl"],
+    "hy" => &["", "am"],
+    "id" => &["", "id"],
+    "ig" | "yo" => &["", "ng"],
+    "is" => &["", "is"],
+    "it" => &["", "ch", "it"],
+    "iu" => &["", "cans", "cans-ca", "latn", "latn-ca"],
+    "ja" => &["", "jp", "jp-radstr"],
+    "ka" => &["", "ge", "ge-modern"],
+    "kk" => &["", "kz"],
+    "kl" => &["", "gl"],
+    "km" => &["", "kh"],
+    "ko" => &["", "kr"],
+    "kr" => &["", "latn-ng"],
+    "ks" => &["", "arab", "deva-in"],
+    "ku" => &["", "arab", "arab-iq"],
+    "ky" => &["", "kg"],
+    "la" => &["", "va"],
+    "lb" => &["", "lu"],
+    "lo" => &["", "la"],
+    "lt" => &["", "lt"],
+    "lv" => &["", "lv"],
+    "mi" => &["", "nz"],
+    "mk" => &["", "mk"],
+    "mn" => &["", "cyrl", "mn", "mong", "mong-cn", "mong-mn"],
+    "moh" => &["", "ca"],
+    "ms" => &["", "bn", "my"],
+    "mt" => &["", "mt"],
+    "my" => &["", "mm"],
+    "nb" | "nn" => &["", "no"],
+    "ne" => &["", "in", "np"],
+    "nl" => &["", "be", "nl"],
+    "pa" => &["", "arab", "arab-pk", "in"],
+    "pl" => &["", "pl"],
+    "prs" | "ps" => &["", "af"],
+    "pt" => &["", "br", "pt"],
+    "qps" => &["", "ploc", "ploca", "plocm"],
+    "quc" => &["", "latn-gt"],
+    "quz" => &["", "bo", "ec", "pe"],
+    "rm" => &["", "ch"],
+    "ro" => &["", "md", "ro"],
+    "ru" => &["", "md", "ru"],
+    "rw" => &["", "rw"],
+    "sd" => &["", "arab", "arab-pk"],
+    "se" => &["", "fi", "no", "se"],
+    "si" => &["", "lk"],
+    "sk" => &["", "sk"],
+    "sl" => &["", "si"],
+    "sma" | "smj" => &["", "no", "se"],
+    "so" => &["", "so"],
+    "sq" => &["", "al"],
+    "sr" => &[
+      "", "cyrl", "cyrl-ba", "cyrl-cs", "cyrl-me", "cyrl-rs", "latn", "latn-ba", "latn-cs",
+      "latn-me", "latn-rs",
+    ],
+    "sv" => &["", "fi", "se"],
+    "sw" => &["", "ke"],
+    "syr" => &["", "sy"],
+    "ta" => &["", "in", "lk"],
+    "tg" => &["", "cyrl", "cyrl-tj"],
+    "th" => &["", "th"],
+    "ti" => &["", "er", "et"],
+    "tk" => &["", "tm"],
+    "tn" => &["", "bw", "za"],
+    "tr" => &["", "tr"],
+    "tzm" => &["", "arab-ma", "latn", "latn-dz"],
+    "uk" => &["", "ua"],
+    "ur" => &["", "in", "pk"],
+    "uz" => &["", "cyrl", "cyrl-uz", "latn", "latn-uz"],
+    "vi" => &["", "vn"],
+    "wo" => &["", "sn"],
+    "yi" => &["", "001"],
+    "zh" => &[
+      "",
+      "cn",
+      "cn-stroke",
+      "hans",
+      "hant",
+      "hk",
+      "mo",
+      "mo-stroke",
+      "sg",
+      "sg-stroke",
+      "tw",
+      "tw-pronun",
+    ],
+    _ => return None,
+  })
+}
 
 #[cfg(test)]
 mod tests {
@@ -483,21 +260,52 @@ mod tests {
 
   #[test]
   fn custom_theme_languages_follow_regional_format() {
-    assert!(CUSTOM_LOCALES.windows(2).all(|pair| pair[0] < pair[1]));
-    for language in ["en-NL", "EN-nl", "en-150", "af-NA", "nl-SR"] {
+    for language in [
+      "en-NL",
+      "EN-nl",
+      "en-150",
+      "af-NA",
+      "nl-SR",
+      "en-FR",
+      "EN-jp",
+      "fr-DE",
+      "ja-US",
+      "en-Latn-FR",
+      "en-US-u-nu-thai",
+      "en.fr",
+      "EN-",
+    ] {
       for format in ["zh-CN", "zh-TW", "ja-JP", "en-US"] {
-        assert_eq!(resolve(language, Some(format)).as_ref(), format);
+        assert_eq!(resolve(language, Some(format)).as_deref(), Some(format));
       }
-      assert_eq!(resolve(language, None).as_ref(), language);
+      assert_eq!(resolve(language, None).as_deref(), Some(language));
     }
   }
 
   #[test]
-  fn ordinary_and_unknown_theme_languages_preserve_their_slots() {
+  fn fixed_and_empty_theme_languages_preserve_their_slots() {
     for language in [
-      "en-US", "nl-NL", "zh-SG", "ja-JP", "ar-SA", "en", "", "xx-YY",
+      "en-US",
+      "en-Latn-CA",
+      "de-DE_phoneb",
+      "es-419",
+      "nl-NL",
+      "zh-SG",
+      "zh-Hant-TW",
+      "ja-JP",
+      "ar-SA",
+      "en",
+      "",
     ] {
-      assert_eq!(resolve(language, Some("zh-CN")).as_ref(), language);
+      assert_eq!(resolve(language, Some("zh-CN")).as_deref(), Some(language));
     }
+  }
+
+  #[test]
+  fn unknown_languages_leave_the_theme_slot_unset() {
+    for language in ["xx-YY", "yue-FR", "qaa-FR"] {
+      assert_eq!(resolve(language, Some("zh-CN")), None);
+    }
+    assert_eq!(resolve("iu", Some("zh-CN")).as_deref(), Some("iu-Latn"));
   }
 }

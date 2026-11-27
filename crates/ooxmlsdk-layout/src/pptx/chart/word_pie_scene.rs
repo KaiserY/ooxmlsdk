@@ -25,6 +25,14 @@ mod shadow_plane;
 type Point3 = [f64; 3];
 
 #[derive(Clone, Copy)]
+pub(super) struct LitVertex {
+  pub(super) point: [f64; 2],
+  pub(super) uv: [f64; 2],
+  pub(super) diffuse: f64,
+  pub(super) specular: f64,
+}
+
+#[derive(Clone, Copy)]
 struct Vertex {
   point: [f64; 2],
   depth: f64,
@@ -390,7 +398,7 @@ pub(super) fn lower(
     ..Default::default()
   };
   for slice in slices {
-    let source_3d = style.word_point_3d_styles.get(slice.index);
+    let source_3d = style.point_3d_styles.get(slice.index);
     // Unobserved material/large-profile consumers keep their existing mesh
     // rather than falling back to the older vector realization merely
     // because a previously ignored 3-D node is now retained.
@@ -567,6 +575,7 @@ pub(super) fn lower(
     &[],
     Some(common_rect(plot.left, plot.top, plot.width, plot.height)),
     style.fixed_output_raster_dpi,
+    style.layout_profile,
     Some(&scene),
   )
 }
@@ -710,6 +719,25 @@ impl Scene {
         texture: [0.0, 0.0, 1.0],
       }),
       material: None,
+    });
+  }
+
+  pub(super) fn lit_triangle(
+    &mut self,
+    vertices: [LitVertex; 3],
+    color: [f64; 3],
+    material: Option<usize>,
+  ) {
+    self.triangles.push(Triangle {
+      vertices: vertices.map(|v| Vertex {
+        point: v.point,
+        depth: 1.0,
+        color: color.map(|c| c * v.diffuse),
+        alpha: 255.0,
+        specular: v.specular,
+        texture: [v.uv[0], v.uv[1], 1.0],
+      }),
+      material,
     });
   }
 
@@ -924,9 +952,32 @@ fn raster_triangle(
   ];
   let inclusive = edges.map(|(a, b)| b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]));
   let flat = t[0].color == t[1].color && t[0].color == t[2].color;
+  let solid =
+    (flat && material.is_none() && !blend_alpha && t.iter().all(|v| v.specular == t[0].specular))
+      .then(|| {
+        let [r, g, b] = t[0]
+          .color
+          .map(|v| (v + t[0].specular).round().clamp(0.0, 255.0) as u8);
+        [r, g, b, 255]
+      });
   for y in top..bottom {
-    for x in left..right {
-      let point = [x as f64 + sample[0], y as f64 + sample[1]];
+    // A narrow sector triangle occupies only a short span of its bounding
+    // box on each scanline. The published D3D sample positions and top-left
+    // coverage test below still decide both boundary pixels exactly.
+    let sample_y = y as f64 + sample[1];
+    let mut first = f64::INFINITY;
+    let mut last = f64::NEG_INFINITY;
+    for (a, b) in edges {
+      if a[1] != b[1] && sample_y >= a[1].min(b[1]) && sample_y <= a[1].max(b[1]) {
+        let x = a[0] + (sample_y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+        first = first.min(x);
+        last = last.max(x);
+      }
+    }
+    let start = left.max((first - sample[0]).floor() as usize);
+    let end = right.min(((last - sample[0]).ceil() + 1.0) as usize);
+    for x in start..end {
+      let point = [x as f64 + sample[0], sample_y];
       let e = edges.map(|(a, b)| edge(a, b, point));
       if (0..3).any(|i| e[i] < 0.0 || (e[i] == 0.0 && !inclusive[i])) {
         continue;
@@ -937,6 +988,10 @@ fn raster_triangle(
         continue;
       }
       depth[index] = z;
+      if let Some(solid) = solid {
+        colors[index] = solid;
+        continue;
+      }
       // As in D3D MSAA and the vector scene, color is evaluated once at
       // pixel center; only visibility/coverage is evaluated at each sample.
       let center = [x as f64 + 0.5, y as f64 + 0.5];

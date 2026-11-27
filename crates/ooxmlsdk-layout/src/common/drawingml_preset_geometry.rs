@@ -43,7 +43,7 @@ pub(crate) fn text_rectangle(
   )
 }
 
-pub(crate) fn paths_with_word_shape_arcs(
+pub(crate) fn paths_with_quarter_turn_arcs(
   preset: &a::PresetGeometry,
   left: f32,
   top: f32,
@@ -51,7 +51,7 @@ pub(crate) fn paths_with_word_shape_arcs(
   height: f32,
 ) -> Option<Vec<DrawingPath>> {
   let geometry = drawingml_preset_data::geometry(preset);
-  drawingml_custom_geometry::paths_with_word_shape_arcs(&geometry, left, top, width, height)
+  drawingml_custom_geometry::paths_with_quarter_turn_arcs(&geometry, left, top, width, height)
 }
 
 /// Compatibility adapter for hosts that have not migrated to per-path paint.
@@ -182,7 +182,7 @@ mod tests {
           formula: format!("val {adjustment}"),
         }],
       });
-      let paths = super::paths_with_word_shape_arcs(&shape, 0.0, 0.0, width, height)
+      let paths = super::paths_with_quarter_turn_arcs(&shape, 0.0, 0.0, width, height)
         .expect("valid moon geometry");
       let center = kurbo::Vec2::new(f64::from(width) / 2.0, f64::from(height) / 2.0);
       let transform = kurbo::Affine::translate((210.75, 164.7))

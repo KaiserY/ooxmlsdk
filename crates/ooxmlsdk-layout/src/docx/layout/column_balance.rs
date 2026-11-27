@@ -28,13 +28,13 @@ impl SourceColumnChain {
   fn before_line(&mut self, top: f64, within_paragraph: bool) -> Option<f64> {
     let followed = top < self.bottom_pt - self.precision_pt;
     if followed {
-      if self.column != 0 || self.end_column != 1 {
+      if self.column >= self.end_column {
         return None;
       }
       // LayoutFrame retains the paragraph's incoming column even when its
       // whole text follows. Physical line origins identify the actual chain;
       // unused space at the old column bottom is not a text advance.
-      self.column = 1;
+      self.column += 1;
       self.bottom_pt = self.top_pt;
     }
     let gap = top - self.bottom_pt;
@@ -293,7 +293,7 @@ pub(super) fn unequal_paragraph_section_heights(
         return true;
       };
       !(if multiple {
-        cell_text_measure::supports_master_paragraph(paragraph)
+        paragraph.list_label.is_none() && cell_text_measure::supports_master_paragraph(paragraph)
       } else {
         cell_text_measure::supports_paragraph(paragraph)
       }) || !paragraph.footnote_reference_ids.is_empty()
@@ -1014,7 +1014,7 @@ fn uniform_paragraph_section_heights(
 ) -> Option<BalancedSectionHeights> {
   let section = root.document.sections.get(section_index)?;
   if section.columns.count < 2
-    || flow.column_index != 0
+    || (section.columns.count == 2 && flow.column_index != 0)
     || !root.current.wrap_exclusions.is_empty()
     || section
       .section_properties
@@ -1044,21 +1044,29 @@ fn uniform_paragraph_section_heights(
   if line_count < 2 {
     return None;
   }
-  let wrapped_paragraph = section.columns.count > 2 && section.blocks.len() == 1;
+  let wrapped_paragraphs = section.columns.count > 2;
   let precision =
     f64::from(f32::EPSILON) * f64::from(start_y.abs() + end_y.abs()) * (line_count + 1) as f64;
-  let mut bottom = f64::from(start_y);
+  let mut chain = SourceColumnChain {
+    column: 0,
+    end_column: flow.column_index,
+    top_pt: f64::from(start_y),
+    bottom_pt: f64::from(start_y),
+    precision_pt: precision,
+  };
   let mut height = None;
-  let mut endpoints = Vec::with_capacity(line_count);
+  let rows = line_count.div_ceil(section.columns.count);
+  let mut line_number = 0;
+  let mut endpoint = None;
   for frame in frames {
     let Block::Paragraph(paragraph) = section.blocks.get(frame.block_index?)? else {
       return None;
     };
     if frame.kind != FollowFrameKind::Paragraph
-      || frame.column_index != 0
+      || frame.page_index != root.pages.len()
       || frame.fragments.is_empty()
       || (frame.fragments.len() != 1
-        && (!wrapped_paragraph
+        && (!wrapped_paragraphs
           || root.current.footnote_reserved_height_pt != 0.0
           || !cell_text_measure::supports_paragraph(paragraph)
           || paragraph.format.keep_lines
@@ -1081,27 +1089,42 @@ fn uniform_paragraph_section_heights(
     {
       return None;
     }
-    for line in &frame.fragments {
+    for (index, line) in frame.fragments.iter().enumerate() {
       let top = f64::from(line.flow_top_pt?);
       let advance = f64::from(line.content_advance_pt?);
+      line_number += 1;
       if line.kind != FrameFragmentKind::ParagraphLine
         || !advance.is_finite()
         || advance <= 0.0
         || line.paragraph_spacing_after_pt != 0.0
-        || (top - bottom).abs() > precision
+        || chain.before_line(top, index > 0)? != 0.0
         || height.is_some_and(|height: f64| (height - advance).abs() > precision)
       {
         return None;
       }
       height = Some(advance);
-      bottom = top + advance;
-      endpoints.push(bottom as f32);
+      chain.bottom_pt = top + advance;
+      if line_number == rows {
+        // The original first column already contains this physical endpoint.
+        // Reuse it across paragraphs without accumulating rounded line heights.
+        if chain.column != 0 {
+          return None;
+        }
+        endpoint = Some(chain.bottom_pt as f32);
+      }
+      if line_number.is_multiple_of(rows)
+        && index + 1 < frame.fragments.len()
+        && (index == 0 || index + 2 == frame.fragments.len() || rows == 1)
+        && paragraph_widow_control_applies(paragraph, flow)
+      {
+        return None;
+      }
     }
-    if (f64::from(frame.flow_bottom_pt?) - bottom).abs() > precision {
+    if (f64::from(frame.flow_bottom_pt?) - chain.bottom_pt).abs() > precision {
       return None;
     }
   }
-  if (bottom - f64::from(end_y)).abs() > precision {
+  if chain.column != flow.column_index || (chain.bottom_pt - f64::from(end_y)).abs() > precision {
     return None;
   }
   // Native modern 3-column controls keep 8/7/10 uniform one-line paragraphs
@@ -1112,8 +1135,7 @@ fn uniform_paragraph_section_heights(
   // native Forte/Arial 3-column controls retain 28lines as10/10/8 and32as
   // 11/11/10 in both legacy and modern modes. Reuse those already formatted
   // line ends rather than rounding their mean to an unrelated font's height.
-  let rows = endpoints.len().div_ceil(section.columns.count);
-  let endpoint = endpoints[rows - 1];
+  let endpoint = endpoint?;
   let frame_height = endpoint - start_y;
   if frame_height >= available_pt || frame_height < DEFAULT_LINE_HEIGHT_PT {
     return None;

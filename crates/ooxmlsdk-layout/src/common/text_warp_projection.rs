@@ -14,6 +14,7 @@ pub use vml_path::{VmlPathProjection, VmlPathSampler, VmlPathSource, vml_arc_cub
 pub use word_envelope::append_word_envelope_outline;
 
 const TEXT_WARP_ARCLEN_ACCURACY_PT: f64 = 0.0001;
+const OFFICE_ENVELOPE_INTERVALS: usize = 49;
 
 // Controlled Word PDF outlines retain this fitpath fraction across three
 // typefaces, four strings, and 100/156/250 pt host widths. Keep it distinct
@@ -229,10 +230,19 @@ pub struct TextWarpBoundary {
   segments: Vec<PathSeg>,
   ends: Vec<f64>,
   pub total: f64,
+  envelope_samples: Option<Box<[f64; OFFICE_ENVELOPE_INTERVALS + 1]>>,
 }
 
 impl TextWarpBoundary {
   pub fn new(commands: &[PathCommand]) -> Result<Self, &'static str> {
+    Self::from_commands(commands, false)
+  }
+
+  pub fn for_warp(commands: &[PathCommand], warp: &TextWarp) -> Result<Self, &'static str> {
+    Self::from_commands(commands, warp.word_envelope)
+  }
+
+  fn from_commands(commands: &[PathCommand], office_envelope: bool) -> Result<Self, &'static str> {
     let path = common_commands_to_bez_path(commands);
     if !path.is_finite() {
       return Err("outlined glyph text warp has an invalid boundary");
@@ -240,6 +250,17 @@ impl TextWarpBoundary {
     let segments: Vec<_> = path.segments().collect();
     if segments.is_empty() {
       return Err("outlined glyph text warp has no boundary segments");
+    }
+    if office_envelope
+      && let [PathSeg::Cubic(curve)] = segments.as_slice()
+      && let Some((total, samples)) = office_envelope_cubic_samples(*curve)
+    {
+      return Ok(Self {
+        segments,
+        ends: vec![total],
+        total,
+        envelope_samples: Some(Box::new(samples)),
+      });
     }
     let accuracy = TEXT_WARP_ARCLEN_ACCURACY_PT / segments.len() as f64;
     let mut total = 0.0;
@@ -254,10 +275,21 @@ impl TextWarpBoundary {
       segments,
       ends,
       total,
+      envelope_samples: None,
     })
   }
 
+  fn envelope_parameter(&self, position: f64) -> Option<f64> {
+    let table = self.envelope_samples.as_ref()?;
+    let index = position.clamp(0.0, 1.0) * OFFICE_ENVELOPE_INTERVALS as f64;
+    let lo = (index as usize).min(OFFICE_ENVELOPE_INTERVALS - 1);
+    Some(table[lo] + (table[lo + 1] - table[lo]) * (index - lo as f64))
+  }
+
   pub fn sample(&self, position: f64) -> Point {
+    if let Some(t) = self.envelope_parameter(position) {
+      return self.segments[0].eval(t);
+    }
     if self.total <= f64::EPSILON || position <= 0.0 {
       return self.segments[0].start();
     }
@@ -277,6 +309,49 @@ impl TextWarpBoundary {
     let segment = &self.segments[index];
     segment.eval(segment.inv_arclen(target - start, TEXT_WARP_ARCLEN_ACCURACY_PT))
   }
+}
+
+/// GEL's single-cubic arc-length envelope integrates ten midpoint speeds and
+/// retains 50 parameters at equally spaced estimated distances. Native
+/// PowerPoint probes recover the table interpolation and its terminal drift.
+fn office_envelope_cubic_samples(
+  curve: CubicBez,
+) -> Option<(f64, [f64; OFFICE_ENVELOPE_INTERVALS + 1])> {
+  use kurbo::ParamCurveDeriv as _;
+
+  let derivative = curve.deriv();
+  let speed = |t: f64| derivative.eval(t).to_vec2().hypot();
+  let length = (0..10)
+    .map(|i| speed((f64::from(i) + 0.5) / 10.0))
+    .sum::<f64>()
+    / 10.0;
+  if length <= f64::EPSILON {
+    return None;
+  }
+  let step = length / OFFICE_ENVELOPE_INTERVALS as f64;
+  let mut samples = [0.0; OFFICE_ENVELOPE_INTERVALS + 1];
+  let mut parameter: f64 = 0.0;
+  for next in &mut samples[1..] {
+    let mut previous_speed = length;
+    let mut midpoint_speed = speed((parameter + (step / length) * 0.5).min(1.0));
+    for _ in 1..32 {
+      if (midpoint_speed - previous_speed).abs() * 64.0 <= midpoint_speed {
+        break;
+      }
+      let sum = midpoint_speed + previous_speed;
+      if sum <= f64::EPSILON {
+        return None;
+      }
+      previous_speed = midpoint_speed;
+      midpoint_speed = speed((parameter + step / sum).min(1.0));
+    }
+    if midpoint_speed <= f64::EPSILON {
+      return None;
+    }
+    parameter = (parameter + step / midpoint_speed).min(1.0);
+    *next = parameter;
+  }
+  Some((length, samples))
 }
 
 pub fn text_warp_point(
@@ -418,6 +493,33 @@ fn checked_point(point: kurbo::Point) -> Result<LayoutPoint, &'static str> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn office_envelope_preserves_native_cubic_sample_positions() {
+    let point = |x, y| LayoutPoint { x: Pt(x), y: Pt(y) };
+    // PowerPoint's curved upper boundary in the original textCurveDown control.
+    let width = 4_320_000.0 / 12_700.0;
+    let bend = 2_160_000.0 / 12_700.0 * 0.56338;
+    let boundary = TextWarpBoundary::from_commands(
+      &[
+        PathCommand::MoveTo(point(0.0, 0.0)),
+        PathCommand::CubicTo {
+          control1: point(width / 3.0, bend * 0.75),
+          control2: point(width * 2.0 / 3.0, bend * 1.25),
+          end: point(width, bend),
+        },
+      ],
+      true,
+    )
+    .unwrap();
+    for (position, expected) in [
+      (0.15205740431944528, Point::new(47.235067, 28.423720)),
+      (0.5434170365333557, Point::new(176.645922, 85.868598)),
+      (1.0, Point::new(340.101381, 95.831657)),
+    ] {
+      assert!(boundary.sample(position).distance(expected) < 0.002);
+    }
+  }
   use crate::common::{Point as CommonPoint, Rect, Size, TextFollowPath};
 
   #[test]

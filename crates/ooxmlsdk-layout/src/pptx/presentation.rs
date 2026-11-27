@@ -4,6 +4,7 @@ use ooxmlsdk::parts::presentation_part::PresentationPart;
 use ooxmlsdk::parts::slide_layout_part::SlideLayoutPart;
 use ooxmlsdk::parts::slide_master_part::SlideMasterPart;
 use ooxmlsdk::parts::slide_part::SlidePart;
+use ooxmlsdk::parts::theme_part::ThemePart;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 
 use crate::error::Result;
@@ -24,7 +25,7 @@ pub(crate) struct PresentationFragmentHandler {
   slides_vector: Vec<SlideRef>,
   notes_master_vector: Vec<String>,
   custom_show_list: Vec<CustomShow>,
-  default_text_list_style: Option<TextListStyle>,
+  default_text_list_style: TextListStyle,
   slide_size: SlideSize,
   notes_size: SlideSize,
   comment_authors: Vec<SlideCommentAuthor>,
@@ -83,10 +84,8 @@ impl PresentationFragmentHandler {
           .collect()
       })
       .unwrap_or_default();
-    let default_text_list_style = presentation
-      .default_text_style
-      .as_ref()
-      .map(|style| TextListStyle::from_pml_default_text_style(style));
+    let default_text_list_style =
+      TextListStyle::from_pml_default_text_style(presentation.default_text_style.as_deref());
     let custom_show_list = custom_show_list(presentation);
     let embed_true_type_fonts = presentation
       .embed_true_type_fonts
@@ -158,7 +157,7 @@ impl PresentationFragmentHandler {
         .map(str::to_string)
         .unwrap_or_else(|| "<slideMaster>".to_string());
       let mut persist = SlidePersist::new_master(path, self.slide_size);
-      persist.theme_path = self.import_master_theme(package, import, &master_part)?;
+      persist.theme_path = Self::import_theme(package, import, master_part.theme_part(package))?;
       persist.theme_text_body_defaults = persist
         .theme_path
         .as_deref()
@@ -168,17 +167,18 @@ impl PresentationFragmentHandler {
       let master = master_part.root_element(package)?;
       persist.shape_location = ShapeLocation::Master;
       persist.set_color_map(ColorMap::from_pml(&master.color_map));
-      persist.set_default_text_style(self.default_text_list_style.clone());
-      if let Some(text_styles) = &master.text_styles {
-        persist.set_text_styles(text_styles);
-      }
+      persist.default_text_style = Some(self.default_text_list_style.clone());
+      persist.set_text_styles(master.text_styles.as_deref());
       persist.header_footer = master
         .header_footer
         .as_deref()
         .map(HeaderFooter::from_pml)
         .unwrap_or_default();
       let mut handler = SlideFragmentHandler::new(persist, ShapeLocation::Master);
-      handler.import_common_slide_data(&master.common_slide_data);
+      handler.import_common_slide_data(
+        &master.common_slide_data,
+        &master_part.try_data_bytes(package)?,
+      );
       let mut persist = handler.finalize_import();
       import.set_actual_slide_persist_context(Some(&persist));
       persist.create_background(import);
@@ -230,6 +230,9 @@ impl PresentationFragmentHandler {
       }
     }
 
+    persist
+      .default_text_style
+      .get_or_insert_with(|| self.default_text_list_style.clone());
     let mut handler = SlideFragmentHandler::new(persist, ShapeLocation::Slide);
     handler.import_slide_part(package, &slide_part)?;
     let mut persist = handler.finalize_import();
@@ -369,7 +372,10 @@ impl PresentationFragmentHandler {
       persist.hide_shapes_as_master_shapes();
     }
     let mut handler = SlideFragmentHandler::new(persist, ShapeLocation::Layout);
-    handler.import_common_slide_data(&layout.common_slide_data);
+    handler.import_common_slide_data(
+      &layout.common_slide_data,
+      &layout_part.try_data_bytes(package)?,
+    );
     let mut persist = handler.finalize_import();
     import.set_actual_slide_persist_context(Some(&persist));
     persist.create_background(import);
@@ -456,7 +462,8 @@ impl PresentationFragmentHandler {
       return Ok(Some(index));
     }
     let mut persist = SlidePersist::new_notes_master(path, self.notes_size);
-    persist.theme_path = self.import_notes_master_theme(package, import, &notes_master_part)?;
+    persist.theme_path =
+      Self::import_theme(package, import, notes_master_part.theme_part(package))?;
     persist.theme_text_body_defaults = persist
       .theme_path
       .as_deref()
@@ -474,57 +481,38 @@ impl PresentationFragmentHandler {
     Ok(Some(import.master_pages.len() - 1))
   }
 
-  fn import_master_theme(
-    &self,
+  fn import_theme(
     package: &PresentationDocument,
     import: &mut PowerPointImport,
-    master_part: &SlideMasterPart,
+    theme_part: Option<ThemePart>,
   ) -> Result<Option<String>> {
-    // resolves a master theme fragment and stores/reuses it by path before
-    // importing master shapes.
-    let Some(theme_part) = master_part.theme_part(package) else {
+    let Some(theme_part) = theme_part else {
       return Ok(None);
     };
     let path = theme_part
       .path(package)
       .map(str::to_string)
       .unwrap_or_else(|| "<theme>".to_string());
+    if import.get_theme(&path).is_some() {
+      return Ok(Some(path));
+    }
     let theme = theme_part.root_element(package)?;
-    import.ensure_theme(ThemeFragmentRecord {
+    let images = super::slide::related_images(package, &theme_part).collect();
+    let mut format_scheme = ThemeFormatScheme::from_dml(&theme.theme_elements.format_scheme);
+    for fill in format_scheme
+      .fill_styles
+      .iter_mut()
+      .chain(&mut format_scheme.background_fill_styles)
+    {
+      fill.bind_bitmap(&images);
+    }
+    import.themes.push(ThemeFragmentRecord {
       path: path.clone(),
       name: theme.name.clone(),
       theme_id: theme.theme_id.clone(),
       color_scheme: ThemeColorScheme::from_dml(&theme.theme_elements.color_scheme),
       font_scheme: ThemeFontScheme::from_dml(&theme.theme_elements.font_scheme),
-      format_scheme: ThemeFormatScheme::from_dml(&theme.theme_elements.format_scheme),
-      text_body_defaults: TextBody::from_theme_object_defaults(theme.object_defaults.as_deref()),
-    });
-    Ok(Some(path))
-  }
-
-  fn import_notes_master_theme(
-    &self,
-    package: &PresentationDocument,
-    import: &mut PowerPointImport,
-    notes_master_part: &NotesMasterPart,
-  ) -> Result<Option<String>> {
-    // masters; keep the theme path on the notes master persist for style/color
-    // resolution during notes shape creation.
-    let Some(theme_part) = notes_master_part.theme_part(package) else {
-      return Ok(None);
-    };
-    let path = theme_part
-      .path(package)
-      .map(str::to_string)
-      .unwrap_or_else(|| "<theme>".to_string());
-    let theme = theme_part.root_element(package)?;
-    import.ensure_theme(ThemeFragmentRecord {
-      path: path.clone(),
-      name: theme.name.clone(),
-      theme_id: theme.theme_id.clone(),
-      color_scheme: ThemeColorScheme::from_dml(&theme.theme_elements.color_scheme),
-      font_scheme: ThemeFontScheme::from_dml(&theme.theme_elements.font_scheme),
-      format_scheme: ThemeFormatScheme::from_dml(&theme.theme_elements.format_scheme),
+      format_scheme,
       text_body_defaults: TextBody::from_theme_object_defaults(theme.object_defaults.as_deref()),
     });
     Ok(Some(path))

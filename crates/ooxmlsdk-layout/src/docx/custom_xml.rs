@@ -25,9 +25,14 @@ const DEFAULT_COVER_PAGE_PROPERTIES: &str = concat!(
 );
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CustomXmlBindings {
+pub(super) struct CustomXmlStores {
   entries: Vec<CustomXmlBindingEntry>,
   glossary_placeholders: HashMap<String, w::DocPartBody>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CustomXmlBindings {
+  stores: Rc<CustomXmlStores>,
   inline_placeholder_contents: RefCell<HashMap<String, Vec<InlineItem>>>,
 }
 
@@ -60,7 +65,7 @@ fn is_cover_page_properties_entry(entry: &CustomXmlBindingEntry) -> bool {
     .is_some_and(|id| id.eq_ignore_ascii_case(COVER_PAGE_PROPERTIES_STORE_ITEM_ID))
 }
 
-impl CustomXmlBindings {
+impl CustomXmlStores {
   pub(super) fn load(package: &WordprocessingDocument, main: &MainDocumentPart) -> Self {
     let parts = main.custom_xml_parts(package).collect::<Vec<_>>();
     let mut entries: Vec<CustomXmlBindingEntry> = parts
@@ -134,6 +139,14 @@ impl CustomXmlBindings {
     Self {
       entries,
       glossary_placeholders,
+    }
+  }
+}
+
+impl CustomXmlBindings {
+  pub(super) fn for_story(stores: &Rc<CustomXmlStores>) -> Self {
+    Self {
+      stores: Rc::clone(stores),
       inline_placeholder_contents: RefCell::default(),
     }
   }
@@ -146,20 +159,24 @@ impl CustomXmlBindings {
     }];
     ensure_cover_page_properties(&mut entries);
     Self {
-      entries,
-      glossary_placeholders: HashMap::new(),
+      stores: Rc::new(CustomXmlStores {
+        entries,
+        glossary_placeholders: HashMap::new(),
+      }),
       inline_placeholder_contents: RefCell::default(),
     }
   }
 
   #[cfg(test)]
   pub(super) fn with_test_placeholder(mut self, name: &str, body: w::DocPartBody) -> Self {
-    self.glossary_placeholders.insert(name.to_owned(), body);
+    Rc::make_mut(&mut self.stores)
+      .glossary_placeholders
+      .insert(name.to_owned(), body);
     self
   }
 
   pub(super) fn glossary_placeholder(&self, name: &str) -> Option<&w::DocPartBody> {
-    self.glossary_placeholders.get(name)
+    self.stores.glossary_placeholders.get(name)
   }
 
   pub(super) fn inline_placeholder_content(&self, name: &str) -> Option<Vec<InlineItem>> {
@@ -210,6 +227,7 @@ impl CustomXmlBindings {
     let value_for_entry =
       |entry: &CustomXmlBindingEntry| binding_entry_value(entry, xpath, prefix_mappings);
     if let Some(value) = self
+      .stores
       .entries
       .iter()
       .filter(|entry| {
@@ -224,7 +242,7 @@ impl CustomXmlBindings {
       return Some(value);
     }
 
-    self.entries.iter().find_map(value_for_entry)
+    self.stores.entries.iter().find_map(value_for_entry)
   }
 
   fn value_for_binding_namespace(&self, binding: &w::DataBinding) -> Option<String> {
@@ -248,6 +266,7 @@ impl CustomXmlBindings {
       (mapping_prefix == prefix).then(|| uri.trim_matches(['\'', '"']).to_owned())
     })?;
     self
+      .stores
       .entries
       .iter()
       .filter(|entry| entry.xml.contains(&namespace))

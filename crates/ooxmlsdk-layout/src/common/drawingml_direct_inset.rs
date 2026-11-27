@@ -1403,13 +1403,133 @@ pub(super) fn direct_inset_cells(
   DirectInsetGraph::new(contours, solid_on_right)?.build(f64::from(maximum_inset))
 }
 
+/// Erosion stays inside each source component. Disjoint enclosing rectangles
+/// can use independent event queues while counters and touching contours
+/// remain in the same graph. The outward pen sweep uses the complete graph.
+pub(super) fn eroding_direct_inset_cells(
+  contours: &[&[(f32, f32)]],
+  solid_on_right: bool,
+  maximum_inset: f32,
+) -> Option<Vec<DirectInsetCell>> {
+  if contours.len() < 2 {
+    return direct_inset_cells(contours, solid_on_right, maximum_inset);
+  }
+  let mut boxes = Vec::with_capacity(contours.len());
+  for (index, contour) in contours
+    .iter()
+    .enumerate()
+    .filter(|(_, contour)| contour.len() >= 3)
+  {
+    let first = Point::from_f32(contour[0]);
+    let mut bounds = kurbo::Rect::new(first.x, first.y, first.x, first.y);
+    for &(x, y) in *contour {
+      if !x.is_finite() || !y.is_finite() {
+        return None;
+      }
+      bounds = bounds.union_pt(kurbo::Point::new(f64::from(x), f64::from(y)));
+    }
+    boxes.push((
+      index,
+      bounds.inflate(16.0 * POINT_EPSILON, 16.0 * POINT_EPSILON),
+    ));
+  }
+  boxes.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
+  let mut parents: Vec<usize> = (0..contours.len()).collect();
+  let mut active: Vec<(usize, kurbo::Rect)> = Vec::new();
+  for &(index, bounds) in &boxes {
+    active.retain(|&(_, previous)| previous.x1 >= bounds.x0);
+    for &(other, previous) in &active {
+      if previous.y1 >= bounds.y0 && bounds.y1 >= previous.y0 {
+        let root = contour_component(&mut parents, index);
+        let previous_root = contour_component(&mut parents, other);
+        parents[root.max(previous_root)] = root.min(previous_root);
+      }
+    }
+    active.push((index, bounds));
+  }
+  let mut groups = vec![Vec::new(); contours.len()];
+  for index in 0..contours.len() {
+    let root = contour_component(&mut parents, index);
+    groups[root].push(index);
+  }
+  let mut cells = Vec::new();
+  for group in groups.iter().filter(|group| !group.is_empty()) {
+    let sources: Vec<_> = group.iter().map(|&index| contours[index]).collect();
+    let part = direct_inset_cells(&sources, solid_on_right, maximum_inset)?;
+    cells.extend(part.into_iter().map(|mut cell| {
+      cell.source_edge.contour_index = group[cell.source_edge.contour_index];
+      for endpoint in cell
+        .outer
+        .endpoints
+        .iter_mut()
+        .chain(&mut cell.inner.endpoints)
+      {
+        if let Some(vertex) = &mut endpoint.source_vertex {
+          vertex.contour_index = group[vertex.contour_index];
+        }
+      }
+      cell
+    }));
+  }
+  Some(cells)
+}
+
+fn contour_component(parents: &mut [usize], mut index: usize) -> usize {
+  while parents[index] != index {
+    parents[index] = parents[parents[index]];
+    index = parents[index];
+  }
+  index
+}
+
 #[cfg(test)]
 mod tests {
-  use super::{DirectInsetEdgeId, DirectInsetVertexId, direct_inset_cells};
+  use super::{
+    DirectInsetEdgeId, DirectInsetVertexId, direct_inset_cells, eroding_direct_inset_cells,
+  };
 
   fn boundary_points(cell: &super::DirectInsetCell, inner: bool) -> [(f32, f32); 2] {
     let boundary = if inner { cell.inner } else { cell.outer };
     boundary.endpoints.map(|endpoint| endpoint.point)
+  }
+
+  #[test]
+  fn independent_inset_components_keep_holes_and_source_indices() {
+    let outer = [(0.0, 0.0), (12.0, 0.0), (12.0, 12.0), (0.0, 12.0)];
+    let counter = [(3.0, 3.0), (3.0, 9.0), (9.0, 9.0), (9.0, 3.0)];
+    let separate = [(1.0, 20.0), (8.0, 20.0), (8.0, 26.0), (1.0, 26.0)];
+    let contours: &[&[(f32, f32)]] = &[&outer, &separate, &counter];
+    let describe = |cells: Vec<super::DirectInsetCell>| {
+      let mut cells: Vec<_> = cells
+        .into_iter()
+        .map(|cell| {
+          let endpoints = |boundary: super::DirectInsetCellBoundary| {
+            boundary
+              .endpoints
+              .map(|endpoint| (endpoint.point, endpoint.source_vertex))
+          };
+          (
+            cell.source_edge,
+            cell.outer.inset,
+            cell.inner.inset,
+            endpoints(cell.outer),
+            endpoints(cell.inner),
+          )
+        })
+        .collect();
+      cells.sort_by(|a, b| {
+        a.0
+          .contour_index
+          .cmp(&b.0.contour_index)
+          .then(a.0.edge_index.cmp(&b.0.edge_index))
+          .then_with(|| a.1.total_cmp(&b.1))
+      });
+      cells
+    };
+    assert_eq!(
+      describe(eroding_direct_inset_cells(contours, true, 4.0).unwrap()),
+      describe(direct_inset_cells(contours, true, 4.0).unwrap()),
+    );
   }
 
   #[test]

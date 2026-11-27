@@ -25,9 +25,10 @@ pub(crate) enum DrawingEffectSource {
   },
   /// VML's hard shadow belongs to the shape silhouette, not to the alpha of
   /// its combined fill and stroke. Retain this provenance across lowering.
-  VmlSingleShadow {
+  VmlShapeShadow {
     effects: super::drawingml_image_effects::ImageEffectContainer,
     obscured: bool,
+    projection: Option<Box<VmlShadowLayer>>,
   },
   /// A VML textpath shadow follows the warped glyph outline, rather than the
   /// unpainted host rectangle used to lay out WordArt.
@@ -36,12 +37,12 @@ pub(crate) enum DrawingEffectSource {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct VmlTextShadowSource {
-  pub primary: VmlTextShadowLayer,
-  pub secondary: Option<Box<VmlTextShadowLayer>>,
+  pub primary: VmlShadowLayer,
+  pub secondary: Option<Box<VmlShadowLayer>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct VmlTextShadowLayer {
+pub(crate) struct VmlShadowLayer {
   pub color: Color,
   pub offset_x_pt: f32,
   pub offset_y_pt: f32,
@@ -56,6 +57,34 @@ pub(crate) struct VmlTextShadowLayer {
   pub perspective_per_emu: [f32; 2],
   /// Fractions of the shape extent measured from its center.
   pub origin: (f32, f32),
+}
+
+impl VmlShadowLayer {
+  pub(crate) fn perspective_per_pt(self) -> [f32; 2] {
+    self
+      .perspective_per_emu
+      .map(|v| v * ooxmlsdk::units::EMUS_PER_POINT as f32)
+  }
+
+  pub(crate) fn at(self, x: f32, y: f32, dx: f32, dy: f32) -> super::VmlTextShadow {
+    let [m11, m21, m12, m22] = self.matrix;
+    super::VmlTextShadow {
+      color: self.color,
+      transform: super::Transform {
+        m11,
+        m12,
+        m21,
+        m22,
+        dx: super::Pt(x + dx - m11 * x - m21 * y),
+        dy: super::Pt(y + dy - m12 * x - m22 * y),
+      },
+      perspective_per_pt: self.perspective_per_pt(),
+      origin: super::Point {
+        x: super::Pt(x),
+        y: super::Pt(y),
+      },
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -310,15 +339,17 @@ pub struct TextureFill {
   pub bytes: bytes::Bytes,
   pub content_type: Option<String>,
   pub tile_size: super::Size,
-  /// Page-space top-left of a tile; the brush repeats in both directions.
+  /// Top-left of one cell before the brush transform.
   pub origin: super::Point,
+  pub transform: super::Transform,
+  pub alt_text: Option<String>,
   pub blip_compression_state: super::BlipCompressionState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PatternFill {
   pub mask: PatternMask,
-  /// Keep a worksheet's brush phase continuous across cells on the page.
+  /// Anchor the brush to the page so its tiles remain aligned across cells.
   pub page_origin: bool,
   /// Physical width and height of one semantic 8×8 period, in thousandths of a point.
   ///
@@ -623,6 +654,7 @@ pub fn office_circle_gradient_path(mut path: GradientPath) -> GradientPath {
 pub enum GradientPathContext {
   #[default]
   DrawingObject,
+  WordVmlShape,
   WordprocessingText,
 }
 
@@ -658,6 +690,9 @@ pub enum GradientInterpolation {
   /// uses the same gamma-correct sigma falloff exposed by the Windows GDI+
   /// linear gradient brush.
   PowerPointGammaSigma,
+  /// PowerPoint's translucent linear brush inserts two byte-valued preset colors
+  /// between authored stops, including in the separately painted opacity plane.
+  PowerPointPreset,
   /// OfficeArt interpolates each RGB channel toward its brighter endpoint
   /// using a directional 1.875 power curve. This differs from a GDI+ gamma
   /// corrected sigma brush, especially when neither endpoint is black.

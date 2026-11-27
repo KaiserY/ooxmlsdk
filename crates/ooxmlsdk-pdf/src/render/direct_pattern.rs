@@ -176,6 +176,16 @@ impl DirectPatternSet {
       || size.height.0 <= 0.0
       || !texture.origin.x.0.is_finite()
       || !texture.origin.y.0.is_finite()
+      || ![
+        texture.transform.m11,
+        texture.transform.m12,
+        texture.transform.m21,
+        texture.transform.m22,
+        texture.transform.dx.0,
+        texture.transform.dy.0,
+      ]
+      .into_iter()
+      .all(f32::is_finite)
     {
       return Err(PdfError::Writer("invalid image texture geometry".into()));
     }
@@ -197,14 +207,24 @@ impl DirectPatternSet {
     // PDF pattern space is y-up. Anchoring a cell's bottom at the page top
     // is equivalent to anchoring the adjacent cell's top there. This is the
     // Word texture brush representation, including its intrinsic pixel grid.
+    let sx = texture_matrix_scale(self.engine_kind, texture.tile_size.width.0 / width);
+    let sy = texture_matrix_scale(self.engine_kind, texture.tile_size.height.0 / height);
+    let t = texture.transform;
+    let x = texture.origin.x.0;
+    let y = texture.origin.y.0;
     let matrix = [
-      texture_matrix_scale(self.engine_kind, texture.tile_size.width.0 / width),
-      0.0,
-      0.0,
-      texture_matrix_scale(self.engine_kind, texture.tile_size.height.0 / height),
-      texture.origin.x.0,
-      page_height_pt - texture.origin.y.0,
+      t.m11 * sx,
+      -t.m12 * sx,
+      -t.m21 * sy,
+      t.m22 * sy,
+      t.m11 * x + t.m21 * y + t.dx.0,
+      page_height_pt - (t.m12 * x + t.m22 * y + t.dy.0),
     ];
+    let matrix = if self.engine_kind == common::LayoutEngineKind::Pptx {
+      matrix.map(ooxmlsdk_layout::units::office_pdf_matrix_number)
+    } else {
+      matrix
+    };
     let key = PatternKey::Texture {
       image_id: image.id,
       matrix_bits: matrix.map(f32::to_bits),

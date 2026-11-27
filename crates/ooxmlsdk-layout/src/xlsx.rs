@@ -35,7 +35,7 @@ use import::ExcelImport;
 
 pub(crate) use display::{
   common_transform_from_affine, parse_vml_opacity, parse_vml_ratio,
-  recolor_typed_vml_pattern_image, recolor_vml_pattern_image, vml_common_color,
+  recolor_typed_vml_pattern_image, recolor_vml_pattern_image, vml_common_color, vml_common_fill,
   vml_gradient_intermediate_stops, vml_shape_common_fill, vml_shape_common_stroke,
   vml_shape_drawing_paths, vml_tile_phase,
 };

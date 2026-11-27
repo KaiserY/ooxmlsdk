@@ -190,29 +190,53 @@ pub(crate) fn chart_shape_effects_from_theme_style(
   }
 }
 
-pub(crate) fn radial_chart_image_effects(
+#[derive(Default)]
+pub(crate) struct RadialChartEffects {
+  pub(crate) point_images:
+    Vec<Option<crate::common::drawingml_image_effects::ImageEffectContainer>>,
+  pub(crate) point_3d_styles: Vec<crate::common::drawingml_3d::Static3dStyleParts>,
+  pub(crate) shadow_support: bool,
+}
+
+pub(crate) fn radial_chart_effects(
   chart: &PieChartModel<'_>,
   theme: ChartShapeEffects,
   resolver: &impl crate::common::drawingml_image_effects::ImageEffectColorResolver,
-) -> Vec<Option<crate::common::drawingml_image_effects::ImageEffectContainer>> {
-  let inherited = chart_shape_effects_from_properties(chart.series_shape_properties, resolver)
+  host: ChartHostApplication,
+) -> RadialChartEffects {
+  let series = chart_shape_effects_from_properties(chart.series_shape_properties, resolver);
+  let inherited = series
     .image_effects
-    .or(theme.image_effects);
-  (0..chart.values.len())
-    .map(|index| {
-      chart
-        .data_points
-        .iter()
-        .rev()
-        .find(|point| usize::try_from(point.index.val).ok() == Some(index))
-        .and_then(|point| {
-          chart_shape_effects_from_properties(point.chart_shape_properties.as_deref(), resolver)
-            .image_effects
-        })
-        // Some(empty) deliberately suppresses inherited effects.
-        .or_else(|| inherited.clone())
-    })
-    .collect()
+    .as_ref()
+    .or(theme.image_effects.as_ref());
+  let spatial = host == ChartHostApplication::Presentation && chart.kind == RadialChartKind::Pie3D;
+  let mut result = RadialChartEffects {
+    point_images: Vec::with_capacity(chart.values.len()),
+    shadow_support: spatial && inherited.is_some_and(|effect| effect.has_outer_shadow()),
+    ..Default::default()
+  };
+  for index in 0..chart.values.len() {
+    let properties = chart
+      .data_points
+      .iter()
+      .rev()
+      .find(|point| usize::try_from(point.index.val).ok() == Some(index))
+      .and_then(|point| point.chart_shape_properties.as_deref());
+    let point = chart_shape_effects_from_properties(properties, resolver);
+    if spatial {
+      result
+        .point_3d_styles
+        .push(chart_shape_3d_cascade([&point, &series, &theme]));
+      result.shadow_support |= point
+        .image_effects
+        .as_ref()
+        .is_some_and(|effect| effect.has_outer_shadow());
+    }
+    result
+      .point_images
+      .push(point.image_effects.or_else(|| inherited.cloned()));
+  }
+  result
 }
 
 #[derive(Clone, Debug)]
@@ -626,6 +650,8 @@ pub struct AdditionalAxisTitle<'a> {
 
 #[derive(Clone, Debug)]
 pub struct ClusteredColumnChart<'a> {
+  pub host: ChartHostApplication,
+  pub rounded_corners: bool,
   /// Output UI language used for application-generated chart text such as
   /// automatic titles, series names, and built-in display-unit labels.
   pub ui_language: Option<String>,
@@ -731,6 +757,7 @@ pub struct ClusteredColumnChart<'a> {
 
 #[derive(Clone, Debug)]
 pub struct PieChartModel<'a> {
+  pub rounded_corners: bool,
   pub kind: RadialChartKind,
   /// Camera and scene parameters for `c:pie3DChart`.
   ///
@@ -770,6 +797,11 @@ pub struct PieChartModel<'a> {
   pub point_explosion_percent: Vec<Option<f64>>,
   pub secondary_indices: Vec<usize>,
   pub secondary_size_percent: f64,
+  pub secondary_gap_percent: f64,
+  pub split_series_lines: Option<&'a c::SeriesLines>,
+  /// Word exposes the aggregate as the point following the source data.
+  /// It participates in paint and labels, while the legend keeps the source categories.
+  pub split_aggregate_value: Option<f64>,
   pub vary_colors: bool,
   pub legend_position: Option<ChartLegendPosition>,
   pub legend_overlay: bool,
@@ -806,6 +838,12 @@ pub struct PieChartModel<'a> {
   pub leader_line_shape_properties: Option<&'a c::ChartShapeProperties>,
 }
 
+impl PieChartModel<'_> {
+  pub(crate) fn painted_point_count(&self) -> usize {
+    self.values.len() + usize::from(self.split_aggregate_value.is_some())
+  }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LinearAxisScale {
   pub minimum: f64,
@@ -821,6 +859,8 @@ pub(crate) struct LinearAxisScaleOptions {
   /// extra 1/21 border interval for every 3-D plotter. Two-dimensional
   /// plotters retain it so markers and line strokes do not sit on the frame.
   pub expand_if_values_close_to_border: bool,
+  /// With a single fixed upper endpoint, count complete ticks back from it.
+  pub align_to_fixed_maximum: bool,
   /// Optional host minimum for the automatically selected numeric major unit.
   ///
   /// A textual scatter `xVal` cache resolves to one-based data positions, but
@@ -846,6 +886,7 @@ impl Default for LinearAxisScaleOptions {
   fn default() -> Self {
     Self {
       expand_if_values_close_to_border: true,
+      align_to_fixed_maximum: false,
       minimum_automatic_major_unit: None,
     }
   }
@@ -956,6 +997,7 @@ pub fn clustered_column_chart_for_ui_language<'a>(
       source.data_labels.as_deref(),
       bar_chart.data_labels.as_deref(),
       DataLabelSeriesData {
+        split_aggregate: None,
         series_name: &name,
         categories: &label_categories,
         values: &values,
@@ -1110,6 +1152,8 @@ pub fn clustered_column_chart_for_ui_language<'a>(
   let value_axis_title_source = value_axis.and_then(|axis| axis.title.as_deref());
 
   Some(ClusteredColumnChart {
+    host: ChartHostApplication::Spreadsheet,
+    rounded_corners: chart_has_rounded_corners(chart_space, ChartHostApplication::Spreadsheet),
     ui_language: ui_language.map(ToOwned::to_owned),
     format_locale: ui_language.map(ToOwned::to_owned),
     default_text_body_properties: chart_space
@@ -2055,20 +2099,61 @@ pub fn cartesian_chart_for_host_locales<'a>(
     .any(|series| series.is_3d)
     .then(|| chart_3d_view(&chart_space.chart));
 
+  let title = if host == ChartHostApplication::Presentation
+    && (chart_space.chart.title.is_none()
+      || has_powerpoint_automatic_title_placeholder(&chart_space.chart))
+  {
+    // A visible automatic title takes its text (including an explicit blank)
+    // from the sole named series. An authored box otherwise shows the UI title.
+    match (
+      chart_automatic_title_is_visible(&chart_space.chart),
+      series.as_slice(),
+    ) {
+      (true, [only]) if only.has_explicit_name => Some(ChartTitleText::Explicit(only.name.clone())),
+      _ => chart_space
+        .chart
+        .title
+        .as_ref()
+        .map(|_| ChartTitleText::Automatic),
+    }
+  } else {
+    chart_title_text(&chart_space.chart)
+  };
   Some(ClusteredColumnChart {
+    host,
+    rounded_corners: chart_has_rounded_corners(chart_space, host),
     ui_language: ui_language.map(ToOwned::to_owned),
     format_locale: format_locale.or(ui_language).map(ToOwned::to_owned),
     default_text_body_properties: chart_space
       .text_properties
       .as_deref()
       .map(|properties| properties.body_properties.as_ref()),
-    title: chart_title_text(&chart_space.chart),
-    title_overlay: chart_space
-      .chart
-      .title
-      .as_deref()
-      .and_then(|title| title.overlay.as_ref())
-      .is_some_and(|overlay| overlay.val.is_none_or(|value| value.as_bool())),
+    title: title.or_else(|| {
+      // Word deep areas and PowerPoint deep columns promote a sole named
+      // series when both the title and autoTitleDeleted are omitted.
+      if let [only] = series.as_slice()
+        && only.is_3d
+        && ((host == ChartHostApplication::Wordprocessing && only.kind == ChartSeriesKind::Area)
+          || (host == ChartHostApplication::Presentation
+            && only.kind == ChartSeriesKind::Column
+            && only.grouping == ChartSeriesGrouping::Standard))
+        && only.has_nonempty_explicit_name
+        && chart_space.chart.title.is_none()
+        && chart_space.chart.auto_title_deleted.is_none()
+      {
+        Some(ChartTitleText::Explicit(only.name.clone()))
+      } else {
+        None
+      }
+    }),
+    title_overlay: chart_space.chart.title.as_deref().is_some_and(|title| {
+      title
+        .overlay
+        .as_ref()
+        .map_or(host == ChartHostApplication::Presentation, |overlay| {
+          overlay.val.is_none_or(|value| value.as_bool())
+        })
+    }),
     title_layout: chart_title_layout(&chart_space.chart),
     title_text_body_properties: chart_title_body_properties(&chart_space.chart),
     title_layout_container_present: chart_space
@@ -2162,6 +2247,21 @@ fn additional_axis_title<'a>(
   })
 }
 
+pub(crate) fn chart_has_rounded_corners(
+  chart_space: &c::ChartSpace,
+  host: ChartHostApplication,
+) -> bool {
+  // Excel and PowerPoint apply the schema default true to an empty element.
+  // Word requires an explicit true. All three use square corners if absent.
+  chart_space.rounded_corners.as_ref().is_some_and(|corners| {
+    corners
+      .val
+      .map_or(host != ChartHostApplication::Wordprocessing, |v| {
+        v.as_bool()
+      })
+  })
+}
+
 pub(crate) fn chart_style_id(chart_space: &c::ChartSpace) -> Option<u8> {
   match chart_space.chart_space_choice.as_ref()? {
     c::ChartSpaceChoice::C14Style(style) => {
@@ -2238,8 +2338,8 @@ pub(crate) fn bubble_point_3d(series: &ClusteredColumnSeries<'_>, point_index: u
     })
 }
 
-#[derive(Clone, Copy)]
-enum AutomaticChartColorTransform {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AutomaticChartColorTransform {
   /// DrawingML `a:tint/@val`: the retained fraction of the input color.
   Tint(i32),
   /// DrawingML `a:shade/@val`: the retained fraction of the input color.
@@ -2265,6 +2365,28 @@ pub(crate) fn automatic_chart_series_color(
   maximum_formatting_index: usize,
   mut resolve_scheme: impl FnMut(a::SchemeColorValues) -> Option<RgbColor>,
 ) -> Option<RgbColor> {
+  let (scheme, transforms) = automatic_chart_color_components(
+    chart_style_id,
+    formatting_index,
+    maximum_formatting_index,
+    false,
+  );
+  let mut color = resolve_scheme(scheme)?;
+  for transform in transforms.into_iter().flatten() {
+    color = apply_automatic_chart_color_transform(color, transform);
+  }
+  Some(color)
+}
+
+pub(crate) fn automatic_chart_color_components(
+  chart_style_id: u8,
+  formatting_index: usize,
+  maximum_formatting_index: usize,
+  whole_percent: bool,
+) -> (
+  a::SchemeColorValues,
+  [Option<AutomaticChartColorTransform>; 2],
+) {
   const PATTERN_1_TINTS: [i32; 6] = [88_500, 55_000, 78_000, 92_500, 70_000, 30_000];
   const PATTERN_4_TINTS: [i32; 6] = [5_000, 55_000, 78_000, 15_000, 70_000, 30_000];
 
@@ -2302,14 +2424,18 @@ pub(crate) fn automatic_chart_series_color(
     _ => unreachable!(),
   };
 
-  let mut color = resolve_scheme(scheme)?;
-  if let Some(transform) = base_transform {
-    color = apply_automatic_chart_color_transform(color, transform);
-  }
-
   let cycle_index = formatting_index / pattern_length;
   let maximum_cycle_index = maximum_formatting_index.max(formatting_index) / pattern_length;
-  let shade_or_tint = (cycle_index + 1) as f64 / (maximum_cycle_index + 2) as f64 * 1.4 - 0.7;
+  // Word selects an integer step on its 140-percent ramp before shifting
+  // the origin by 70. Two series use -24% and +23%. Word's 2/3/4/6-series
+  // controls retain the transform through subsequent gradient-stop modifiers.
+  let position = (cycle_index as f64 + 1.0) * 140.0 / (maximum_cycle_index as f64 + 2.0);
+  let shade_or_tint = ((if whole_percent {
+    position.floor()
+  } else {
+    position
+  }) - 70.0)
+    / 100.0;
   let transform = if shade_or_tint < -f64::EPSILON {
     Some(AutomaticChartColorTransform::Shade(
       ((1.0 + shade_or_tint) * 100_000.0).round() as i32,
@@ -2321,9 +2447,7 @@ pub(crate) fn automatic_chart_series_color(
   } else {
     None
   };
-  Some(transform.map_or(color, |transform| {
-    apply_automatic_chart_color_transform(color, transform)
-  }))
+  (scheme, [base_transform, transform])
 }
 
 fn chart_accent_scheme_color(index: usize) -> a::SchemeColorValues {
@@ -2378,14 +2502,29 @@ fn append_cartesian_series<'a>(
   let (host, ui_language) = host_locale;
   let (categories, category_hierarchy) = category_state;
   let (kind, grouping, is_3d) = series_spec;
-  let word_series_prefix = matches!(host, ChartHostApplication::Wordprocessing)
-    .then(|| crate::localization::office_word_chart_series_prefix(ui_language));
+  let series_prefix = matches!(
+    host,
+    ChartHostApplication::Wordprocessing | ChartHostApplication::Presentation
+  )
+  .then(|| crate::localization::office_chart_series_prefix(ui_language));
   for source in sources {
     let series_index = target.len() + 1;
-    let explicit_name = source.series_text.map(series_text_value);
-    let has_nonempty_explicit_name = explicit_name.as_ref().is_some_and(|name| !name.is_empty());
-    let name = match (word_series_prefix, explicit_name) {
-      // A present name reference without a cache remains empty in Word.
+    let explicit_name = source.series_text.map(|text| {
+      // PowerPoint measures a literal space in the legend. A missing cache
+      // reserves only the key, while a space adds its glyph advance.
+      if host == ChartHostApplication::Presentation
+        && let Some(c::SeriesTextChoice::NumericValue(value)) = text.series_text_choice.as_ref()
+      {
+        value.to_string()
+      } else {
+        series_text_value(text)
+      }
+    });
+    let has_nonempty_explicit_name = explicit_name
+      .as_ref()
+      .is_some_and(|name| !name.trim().is_empty());
+    let name = match (series_prefix, explicit_name) {
+      // A present name reference without a cache remains empty in Word and PowerPoint.
       // Missing c:tx instead uses a UI prefix and the stable c:idx + 1,
       // independently of display order. Resolve it before data-label text.
       (Some(_), Some(name)) => name,
@@ -2439,13 +2578,20 @@ fn append_cartesian_series<'a>(
       show_negative_bubbles: false,
       bubble_3d: false,
       solid_fill: source.chart_shape_properties.and_then(|properties| {
-        chart_shape_solid_fill(properties).or_else(|| chart_shape_outline_solid_fill(properties))
+        if kind == ChartSeriesKind::Area && is_3d {
+          // A 3-D area's line colors its physical edges independently of the
+          // theme/automatic face material.
+          chart_shape_solid_fill(properties)
+        } else {
+          chart_shape_solid_fill(properties).or_else(|| chart_shape_outline_solid_fill(properties))
+        }
       }),
       data_point_fills,
       data_labels: resolved_data_labels(
         source.data_labels,
         chart_group_labels,
         DataLabelSeriesData {
+          split_aggregate: None,
           series_name: &name,
           categories: &label_categories,
           values: &values,
@@ -2959,6 +3105,14 @@ pub fn pie_chart_model_for_host(
   chart_space: &c::ChartSpace,
   host: ChartHostApplication,
 ) -> Option<PieChartModel<'_>> {
+  pie_chart_model_for_host_ui_language(chart_space, host, None)
+}
+
+pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
+  chart_space: &'a c::ChartSpace,
+  host: ChartHostApplication,
+  ui_language: Option<&str>,
+) -> Option<PieChartModel<'a>> {
   let (
     radial_kind,
     pie_series,
@@ -3076,6 +3230,21 @@ pub fn pie_chart_model_for_host(
         if delete.val.is_none_or(|value| value.as_bool())
     )
   });
+  let secondary_indices = of_pie
+    .map(|chart| of_pie_secondary_indices(chart, &values))
+    .unwrap_or_default();
+  let split_aggregate = (host == ChartHostApplication::Wordprocessing
+    && !secondary_indices.is_empty())
+  .then(|| SplitPieAggregate {
+    value: secondary_indices
+      .iter()
+      .filter_map(|&index| values[index])
+      .filter(|value| value.is_finite())
+      .map(f64::abs)
+      .sum(),
+    category: crate::localization::office_pie_aggregate_category(ui_language),
+    secondary_indices: &secondary_indices,
+  });
   let mut data_labels = resolved_data_labels(
     if series_labels_deleted {
       None
@@ -3084,6 +3253,7 @@ pub fn pie_chart_model_for_host(
     },
     chart_group_labels,
     DataLabelSeriesData {
+      split_aggregate,
       series_name: &series_name,
       categories: &categories,
       values: &values,
@@ -3149,7 +3319,8 @@ pub fn pie_chart_model_for_host(
     });
   }
 
-  let mut point_explosion_percent = vec![None; values.len()];
+  let mut point_explosion_percent =
+    vec![None; values.len() + usize::from(split_aggregate.is_some())];
   for point in &series.data_point {
     if let (Ok(index), Some(explosion)) =
       (usize::try_from(point.index.val), point.explosion.as_ref())
@@ -3158,9 +3329,7 @@ pub fn pie_chart_model_for_host(
       *target = Some(f64::from(explosion.val));
     }
   }
-  let secondary_indices = of_pie
-    .map(|chart| of_pie_secondary_indices(chart, &values))
-    .unwrap_or_default();
+
   let maximum_series_formatting_index = pie_series
     .iter()
     .map(|series| series.index.as_ref().map_or(0, |index| index.val as usize))
@@ -3168,6 +3337,7 @@ pub fn pie_chart_model_for_host(
     .unwrap_or(0);
 
   Some(PieChartModel {
+    rounded_corners: chart_has_rounded_corners(chart_space, host),
     kind: radial_kind,
     view_3d,
     title,
@@ -3202,6 +3372,12 @@ pub fn pie_chart_model_for_host(
       .as_ref()
       .map_or(0.0, |explosion| f64::from(explosion.val)),
     point_explosion_percent,
+    split_aggregate_value: split_aggregate.map(|point| point.value),
+    secondary_gap_percent: of_pie
+      .and_then(|chart| chart.gap_width.as_ref())
+      .and_then(|gap| gap.val)
+      .map_or(100.0, f64::from),
+    split_series_lines: of_pie.and_then(|chart| chart.series_lines.first()),
     secondary_indices,
     secondary_size_percent: of_pie
       .and_then(|chart| chart.second_pie_size.as_ref())
@@ -3441,7 +3617,15 @@ struct DataLabelDefaults<'a> {
   separator: &'a str,
 }
 
+#[derive(Clone, Copy)]
+struct SplitPieAggregate<'a> {
+  value: f64,
+  category: &'static str,
+  secondary_indices: &'a [usize],
+}
+
 struct DataLabelSeriesData<'a> {
+  split_aggregate: Option<SplitPieAggregate<'a>>,
   series_name: &'a str,
   categories: &'a [String],
   values: &'a [Option<f64>],
@@ -3457,6 +3641,7 @@ fn resolved_data_labels<'a>(
   host: ChartHostApplication,
 ) -> Vec<ClusteredColumnDataLabel<'a>> {
   let DataLabelSeriesData {
+    split_aggregate,
     series_name,
     categories,
     values,
@@ -3482,16 +3667,29 @@ fn resolved_data_labels<'a>(
   if bubble_sizes.is_none() {
     settings.show_bubble_size = false;
   }
-  let percentage_total = values.iter().flatten().sum::<f64>();
+  let percentage_total = if split_aggregate.is_some() {
+    values
+      .iter()
+      .flatten()
+      .filter(|v| v.is_finite())
+      .map(|v| v.abs())
+      .sum()
+  } else {
+    values.iter().flatten().sum::<f64>()
+  };
   let percentage_values_are_valid = values
     .iter()
     .flatten()
     .all(|value| value.is_finite() && *value >= 0.0);
-  let whole_percentages =
+  let whole_percentages = if let Some(aggregate) = split_aggregate {
+    (percentage_total.is_finite() && percentage_total > f64::EPSILON)
+      .then(|| word_split_pie_percentages(values, percentage_total, aggregate.secondary_indices))
+  } else {
     (defaults.supports_percent && percentage_values_are_valid && percentage_total > f64::EPSILON)
-      .then(|| largest_remainder_percentages(values, percentage_total));
+      .then(|| largest_remainder_percentages(values, percentage_total))
+  };
 
-  let mut point_labels = vec![None; values.len()];
+  let mut point_labels = vec![None; values.len() + usize::from(split_aggregate.is_some())];
   if let Some(labels) = series_labels {
     for label in &labels.data_label {
       let Ok(point_index) = usize::try_from(label.index.val) else {
@@ -3504,10 +3702,12 @@ fn resolved_data_labels<'a>(
   }
 
   values
-    .iter()
+    .iter().copied().chain(split_aggregate.map(|point| Some(point.value)))
     .enumerate()
     .filter_map(|(point_index, value)| {
-      let value = value.as_ref().copied()?;
+      let value = value?;
+      let category = categories.get(point_index).map(String::as_str)
+        .or_else(|| split_aggregate.filter(|_| point_index == values.len()).map(|point| point.category));
       let mut point_settings = settings;
       let mut point_layout = None;
       let mut text_frame_layout = settings.text_frame_layout;
@@ -3569,19 +3769,20 @@ fn resolved_data_labels<'a>(
       let percentage_text = (point_settings.show_percent
         && percentage_total.abs() > f64::EPSILON)
         .then(|| {
+          let share = if split_aggregate.is_some() { value.abs() } else { value } / percentage_total;
           point_settings.percentage_format_code.map_or_else(
             || {
               whole_percentages.as_ref().map_or_else(
-                || format_chart_number(value / percentage_total, Some("0%")),
+                || format_chart_number(share, Some("0%")),
                 |percentages| format!("{}%", percentages[point_index] as i32),
               )
             },
             |format| {
               if percentage_format_has_fractional_placeholder(format) {
-                format_chart_number(value / percentage_total, Some(format))
+                format_chart_number(share, Some(format))
               } else {
                 whole_percentages.as_ref().map_or_else(
-                  || format_chart_number(value / percentage_total, Some(format)),
+                  || format_chart_number(share, Some(format)),
                   |percentages| format!("{}%", percentages[point_index] as i32),
                 )
               }
@@ -3598,7 +3799,7 @@ fn resolved_data_labels<'a>(
       };
       let point_context = DataLabelPointContext {
         series_name,
-        category_name: categories.get(point_index).map(String::as_str),
+        category_name: category,
         value,
         value_format_code: point_settings.value_format_code,
         bubble_size: bubble_sizes
@@ -3620,9 +3821,7 @@ fn resolved_data_labels<'a>(
           + usize::from(point_settings.show_series_name && !series_name.is_empty())
           + usize::from(
             point_settings.show_category_name
-              && categories
-                .get(point_index)
-                .is_some_and(|category| !category.is_empty()),
+              && category.is_some_and(|category| !category.is_empty()),
           )
       });
       let series_name_component_index = (custom_text.is_none()
@@ -4051,6 +4250,33 @@ fn compose_clustered_column_data_label<'a>(
   })
 }
 
+// Word computes shares against the original points, reconciles rounded
+// integer labels to 100, then gives the aggregate its secondary points' share.
+fn word_split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[usize]) -> Vec<f64> {
+  let shares = values
+    .iter()
+    .map(|value| {
+      value
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.abs() / total * 100.0)
+    })
+    .collect::<Vec<_>>();
+  let mut whole = shares.iter().map(|value| value.round()).collect::<Vec<_>>();
+  let correction = 100 - whole.iter().sum::<f64>() as i64;
+  if correction != 0 {
+    let step = correction.signum() as f64;
+    let mut indices = (0..shares.len()).collect::<Vec<_>>();
+    indices.sort_by(|&a, &b| {
+      ((shares[b] - whole[b]) * step).total_cmp(&((shares[a] - whole[a]) * step))
+    });
+    for i in indices.into_iter().take(correction.unsigned_abs() as usize) {
+      whole[i] += step;
+    }
+  }
+  whole.push(secondary.iter().map(|&i| whole[i]).sum());
+  whole
+}
+
 fn largest_remainder_percentages(values: &[Option<f64>], total: f64) -> Vec<f64> {
   if !total.is_finite()
     || total <= f64::EPSILON
@@ -4294,14 +4520,52 @@ fn general_chart_number(value: f64) -> String {
     return format_general_chart_scientific(value, DISPLAY_CHARACTERS);
   }
 
-  let integer_digits = absolute.log10().floor().max(0.0) as usize + 1;
-  let decimals = DISPLAY_CHARACTERS.saturating_sub(integer_digits + 1);
-  let formatted = trim_general_chart_fraction(format!("{value:.decimals$}"));
+  let formatted = general_chart_decimal(value, DISPLAY_CHARACTERS);
   if formatted.trim_start_matches('-').len() <= DISPLAY_CHARACTERS {
     formatted
   } else {
     // Rounding can carry an eleven-digit fixed value into a twelfth digit.
     format_general_chart_scientific(value, DISPLAY_CHARACTERS)
+  }
+}
+
+fn general_chart_decimal(value: f64, unsigned_characters: usize) -> String {
+  let integer_digits = value.abs().log10().floor().max(0.0) as usize + 1;
+  let decimals = unsigned_characters.saturating_sub(integer_digits + 1);
+  trim_general_chart_fraction(format!("{value:.decimals$}"))
+}
+
+pub(crate) fn format_chart_axis_number(value: f64, format_code: Option<&str>) -> String {
+  if let Some(code) = format_code
+    && !is_general_chart_number_format(code)
+  {
+    return format_chart_number(value, Some(code));
+  }
+  if value == 0.0 {
+    return "0".to_string();
+  }
+  if !value.is_finite() {
+    return value.to_string();
+  }
+  // Chart axes fit General into nine characters including a negative sign.
+  // For example, 100000000 and -1E+08 can appear on the same numeric axis.
+  let unsigned_characters = 9 - usize::from(value.is_sign_negative());
+  let absolute = value.abs();
+  if absolute >= 10.0_f64.powi(unsigned_characters as i32) {
+    return format_general_chart_scientific(value, unsigned_characters);
+  }
+  let fixed = general_chart_decimal(value, unsigned_characters);
+  // Short exact fractions remain fixed even below 1e-4. A longer fraction
+  // in this range preserves more significant digits in scientific notation.
+  if fixed.len() > 9
+    || (absolute < 1.0e-4
+      && fixed
+        .parse::<f64>()
+        .is_ok_and(|rounded| (rounded - value).abs() > absolute * 1.0e-14))
+  {
+    format_general_chart_scientific(value, unsigned_characters)
+  } else {
+    fixed
   }
 }
 
@@ -4484,8 +4748,14 @@ pub(crate) fn linear_axis_scale_with_options(
     });
   let automatic_unit = explicit_unit.flatten().is_none();
   loop {
-    let mut minimum =
-      explicit_minimum.unwrap_or_else(|| increment_floor(temporary_minimum, major_unit));
+    let mut minimum = explicit_minimum.unwrap_or_else(|| {
+      let base = if options.align_to_fixed_maximum {
+        explicit_maximum.unwrap_or(0.0)
+      } else {
+        0.0
+      };
+      base + increment_floor(temporary_minimum - base, major_unit)
+    });
     let mut maximum = explicit_maximum.unwrap_or_else(|| {
       // A fixed minimum owns the tick lattice. Native 500..1925.49 with a
       // 200-unit increment ends at2100, not2000; ScaleAutomatism likewise
@@ -4749,7 +5019,7 @@ pub fn fixed_output_texts_for_host_ui_language(
       .copied()
       .into_iter()
       .collect::<Vec<_>>();
-    let pie_model = pie_chart_model(chart_space);
+    let pie_model = pie_chart_model_for_host_ui_language(chart_space, host, ui_language);
     if chart_space.chart.legend.is_some() {
       if chart_space
         .chart
@@ -4821,7 +5091,7 @@ pub fn fixed_output_texts_for_host_ui_language(
         10,
         LinearAxisScaleOptions {
           expand_if_values_close_to_border: false,
-          minimum_automatic_major_unit: None,
+          ..LinearAxisScaleOptions::default()
         },
       )
     } else {
@@ -4834,7 +5104,7 @@ pub fn fixed_output_texts_for_host_ui_language(
             chart_space,
             axis.axis_id.val,
           ),
-          minimum_automatic_major_unit: None,
+          ..LinearAxisScaleOptions::default()
         },
       )
     };
@@ -6683,16 +6953,13 @@ fn text_properties_have_character_properties(properties: &c::TextProperties) -> 
 }
 
 pub fn has_powerpoint_automatic_title_placeholder(chart: &c::Chart) -> bool {
-  // PowerPoint distinguishes a bare empty title from its generated insertion
-  // placeholder. Newer producers retain title text properties even though
-  // c:tx has not been populated yet, while older POI/Office chart parts retain
-  // only an empty c:layout. LibreOffice ChartSpaceConverter::convertFromModel
-  // resolves either authored title container from the sole series title.
-  // Word and Excel do not share every editing-placeholder rule, so keep this
-  // policy host-specific.
-  chart.title.as_deref().is_some_and(|title| {
-    title.chart_text.is_none() && (title.text_properties.is_some() || title.layout.is_some())
-  }) && chart_automatic_title_is_visible(chart)
+  // An authored PowerPoint cartesian title box can display a generic title
+  // even with no layout or default text properties. A missing title box
+  // can only derive its text from the sole series.
+  chart
+    .title
+    .as_deref()
+    .is_some_and(|title| title.chart_text.is_none())
 }
 
 pub fn has_powerpoint_generic_title_placeholder(chart: &c::Chart) -> bool {
@@ -7014,7 +7281,7 @@ pub fn date_axis_ticks_with_maximum_auto_increment_count(
           month as u32,
           day as u32,
           format_code,
-          source_linked,
+          source_linked || chart.host == ChartHostApplication::Presentation,
           chart.format_locale.as_deref(),
         ),
       });
@@ -7515,7 +7782,7 @@ fn format_chart_date(
   month: u32,
   day: u32,
   format_code: Option<&str>,
-  source_linked: bool,
+  use_package_date_picture: bool,
   format_locale: Option<&str>,
 ) -> String {
   let Some(value) = u16::try_from(year).ok().map(|year| FieldUpdateDateTime {
@@ -7528,19 +7795,21 @@ fn format_chart_date(
   }) else {
     return format!("{year:04}/{month}/{day}");
   };
-  if source_linked
+  if use_package_date_picture
     && format_code.is_none_or(is_source_linked_short_date_format)
     && let Some(text) = field_datetime::format_office_short_date(format_locale, value)
   {
     return text;
   }
   if let Some(code) = format_code {
-    // A source-linked chart cache without an LCID keeps Office's invariant
-    // package month-name vocabulary; it does not inherit the machine UI or
-    // format culture. Explicit axis formats use the configured format locale,
-    // and an embedded [$-LCID] marker overrides either fallback. This split is
-    // visible in tdf134118.xlsx on a zh-CN Office host: d-mmm remains 10-May.
-    let fallback_language = if source_linked { None } else { format_locale };
+    // PowerPoint and source-linked caches use package month and weekday
+    // names for custom pictures. Built-in short dates follow the regional
+    // settings above. An explicit [$-LCID] remains part of the picture.
+    let fallback_language = if use_package_date_picture {
+      None
+    } else {
+      format_locale
+    };
     if let Some(text) =
       field_datetime::format_spreadsheet_date_picture(code, fallback_language, value)
     {
@@ -8375,13 +8644,13 @@ mod tests {
     assert_eq!(automatic_series_title(Some("en-US"), 3), "Series 3");
   }
 
-  fn word_series_name_test_source(names: [&str; 3]) -> c::ChartSpace {
+  fn series_name_test_source<const N: usize>(names: [&str; N]) -> c::ChartSpace {
     let series = names
       .iter()
       .enumerate()
       .map(|(index, name)| {
         let formatting_index = [5, 9, 15][index];
-        let order = 2 - index;
+        let order = N - 1 - index;
         format!(
           r#"<c:ser><c:idx val="{formatting_index}"/><c:order val="{order}"/>{name}
           <c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt></c:strLit></c:cat>
@@ -8401,7 +8670,7 @@ mod tests {
 
   #[test]
   fn word_generated_series_names_share_ui_and_stable_indices_with_data_labels() {
-    let source = word_series_name_test_source(["", "", ""]);
+    let source = series_name_test_source(["", "", ""]);
     for (ui, prefix) in [
       ("en-US", "Series"),
       ("zh-CN", "系列"),
@@ -8432,7 +8701,7 @@ mod tests {
 
   #[test]
   fn word_series_names_preserve_duplicate_explicit_and_empty_reference_owners() {
-    let source = word_series_name_test_source([
+    let source = series_name_test_source([
       "<c:tx><c:v>SAME</c:v></c:tx>",
       "<c:tx><c:v>SAME</c:v></c:tx>",
       "",
@@ -8452,7 +8721,7 @@ mod tests {
         .collect::<Vec<_>>(),
       ["SAME", "SAME", "Datenreihen16"]
     );
-    let source = word_series_name_test_source([
+    let source = series_name_test_source([
       "<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f></c:strRef></c:tx>",
       "<c:tx><c:v/></c:tx>",
       "",
@@ -8476,6 +8745,46 @@ mod tests {
       assert!(series.has_explicit_name);
       assert!(!series.has_nonempty_explicit_name);
       assert!(series.data_labels.iter().all(|label| label.text.is_empty()));
+    }
+  }
+
+  #[test]
+  fn powerpoint_cartesian_title_resolves_the_series_name_or_authored_title_box() {
+    for (names, expected_name, promoted) in [
+      ([""], "Datenreihen6", None),
+      (["<c:tx><c:v> </c:v></c:tx>"], " ", Some(" ")),
+      (
+        ["<c:tx><c:strRef><c:f>Sheet1!B1</c:f></c:strRef></c:tx>"],
+        "",
+        Some(""),
+      ),
+      (["<c:tx><c:v>Named</c:v></c:tx>"], "Named", Some("Named")),
+    ] {
+      let mut source = series_name_test_source(names);
+      for authored in [false, true] {
+        source.chart.title = authored.then(Box::default);
+        for value in [None, Some(false), Some(true)] {
+          source.chart.auto_title_deleted = value.map(|value| c::AutoTitleDeleted {
+            val: Some(value.into()),
+          });
+          let chart = super::cartesian_chart_for_host_locales(
+            &source,
+            super::ChartHostApplication::Presentation,
+            Some("de-DE"),
+            Some("zh-CN"),
+          )
+          .expect("PowerPoint chart");
+          let expected = promoted
+            .filter(|_| value == Some(false))
+            .map(|name| ChartTitleText::Explicit(name.to_owned()))
+            .or_else(|| authored.then_some(ChartTitleText::Automatic));
+          assert_eq!(chart.series[0].name, expected_name);
+          assert_eq!(
+            chart.title, expected,
+            "{expected_name:?} authored={authored} marker={value:?}"
+          );
+        }
+      }
     }
   }
 
@@ -8687,6 +8996,31 @@ mod tests {
   }
 
   #[test]
+  fn word_chart_fade_steps_match_the_native_gradient_placeholders() {
+    use super::AutomaticChartColorTransform::{Shade, Tint};
+    for (maximum, expected) in [
+      (1, vec![Some(Shade(76_000)), Some(Tint(77_000))]),
+      (2, vec![Some(Shade(65_000)), None, Some(Tint(65_000))]),
+      (
+        3,
+        vec![
+          Some(Shade(58_000)),
+          Some(Shade(86_000)),
+          Some(Tint(86_000)),
+          Some(Tint(58_000)),
+        ],
+      ),
+    ] {
+      for (index, expected) in expected.into_iter().enumerate() {
+        let (scheme, transforms) =
+          super::automatic_chart_color_components(28, index, maximum, true);
+        assert_eq!(scheme, super::a::SchemeColorValues::Accent2);
+        assert_eq!(transforms, [None, expected]);
+      }
+    }
+  }
+
+  #[test]
   fn classic_chart_fill_style_follows_the_distinct_2d_and_3d_table_columns() {
     for style in 1..=48 {
       let expected_2d = if matches!(style, 17..=32 | 41..=48) {
@@ -8742,6 +9076,26 @@ mod tests {
     assert_eq!(format_chart_number(30.8, None), "30.8");
     assert_eq!(format_chart_number(66.79, Some("General")), "66.79");
     assert_eq!(format_chart_number(2.0e-9, Some("0.0E+00")), "2.0E-09");
+  }
+
+  #[test]
+  fn general_axis_labels_fit_the_native_signed_character_budget() {
+    for (value, label) in [
+      (100_000_000.0, "100000000"),
+      (-100_000_000.0, "-1E+08"),
+      (1.23456e9, "1.235E+09"),
+      (-1.23456e9, "-1.23E+09"),
+      (1.0e-7, "0.0000001"),
+      (1.5e-7, "1.5E-07"),
+      (1.23456789123, "1.2345679"),
+    ] {
+      assert_eq!(super::format_chart_axis_number(value, None), label);
+    }
+    assert_eq!(
+      super::format_chart_axis_number(1e10, Some("0.00")),
+      "10000000000.00"
+    );
+    assert_eq!(format_chart_number(1e10, None), "10000000000");
   }
 
   #[test]
@@ -8964,6 +9318,20 @@ mod tests {
         assert_eq!(layout.x, Some(-0.2));
         assert_eq!(layout.y, Some(-0.2));
       }
+    }
+  }
+
+  #[test]
+  fn split_pie_whole_percentages_reconcile_ties_before_summing_the_secondary_points() {
+    for (last, expected) in [
+      (2.0, [16., 17., 17., 17., 33., 50.]),
+      (3.0, [15., 14., 14., 14., 43., 57.]),
+    ] {
+      let values = [1., 1., 1., -1., last].map(Some);
+      assert_eq!(
+        super::word_split_pie_percentages(&values, 4.0 + last, &[3, 4]),
+        expected
+      );
     }
   }
 
@@ -9468,7 +9836,7 @@ mod tests {
       10,
       LinearAxisScaleOptions {
         expand_if_values_close_to_border: false,
-        minimum_automatic_major_unit: None,
+        ..LinearAxisScaleOptions::default()
       },
     )
     .expect("finite values produce a scale");
@@ -9476,6 +9844,29 @@ mod tests {
     assert_eq!(scale.minimum, 0.0);
     assert_eq!(scale.maximum, 5.0);
     assert_eq!(scale.major_unit, 0.5);
+  }
+
+  #[test]
+  fn fixed_upper_endpoint_owns_the_horizontal_bar_tick_lattice() {
+    for (maximum, minimum) in [(14.0, -1.0), (16.0, -4.0), (18.0, -2.0), (21.0, -4.0)] {
+      let mut axis = c::ValueAxis::default();
+      axis.scaling.max_axis_value = Some(c::MaxAxisValue { val: maximum });
+      let scale = linear_axis_scale_with_options(
+        [13.0, 6.0, 2.0],
+        Some(&axis),
+        6,
+        LinearAxisScaleOptions {
+          align_to_fixed_maximum: true,
+          expand_if_values_close_to_border: false,
+          ..LinearAxisScaleOptions::default()
+        },
+      )
+      .unwrap();
+      assert_eq!(
+        (scale.minimum, scale.maximum, scale.major_unit),
+        (minimum, maximum, 5.0)
+      );
+    }
   }
 
   #[test]
@@ -9501,7 +9892,7 @@ mod tests {
       10,
       LinearAxisScaleOptions {
         expand_if_values_close_to_border: false,
-        minimum_automatic_major_unit: None,
+        ..LinearAxisScaleOptions::default()
       },
     )
     .expect("logarithmic percentage scale");

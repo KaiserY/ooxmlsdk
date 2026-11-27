@@ -131,10 +131,10 @@ fn supports_measurement(paragraph: &crate::docx::Paragraph) -> bool {
 }
 
 pub(super) fn supports_master_paragraph(paragraph: &crate::docx::Paragraph) -> bool {
-  // A blank paragraph is still a physical lower. In particular, a blank on
-  // the follow must not prevent the master from shrinking to its retained
-  // lines. Keep whole-cell measurement and column-widow eligibility separate.
-  paragraph.list_label.is_none() && supports_ordinary_content(paragraph)
+  // Blank paragraphs and text-numbered paragraphs both own physical line
+  // frames. A split row can settle on their retained lines before painting
+  // its closing edge. Picture bullets have a separate measurement owner.
+  supports_ordinary_content(paragraph)
 }
 
 fn supports_ordinary_content(paragraph: &crate::docx::Paragraph) -> bool {
@@ -183,7 +183,8 @@ mod tests {
     assert!(!supports_paragraph(&paragraph));
     assert!(!supports_measurement(&paragraph));
     paragraph.list_label = Some("1.".into());
-    assert!(!supports_master_paragraph(&paragraph));
+    assert!(supports_master_paragraph(&paragraph));
+    assert!(!supports_paragraph(&paragraph));
     paragraph.list_label = None;
     paragraph
       .field_events

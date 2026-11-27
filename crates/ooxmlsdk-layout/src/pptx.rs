@@ -4,11 +4,12 @@ mod display;
 pub(crate) mod drawingml;
 mod gradient;
 mod import;
+mod legacy_diagram_text;
 mod model3d;
+mod ole;
 mod presentation;
 mod shadow;
 mod shape;
-mod shape_context;
 mod shape_group_context;
 mod slide;
 mod slide_fragment;
@@ -103,19 +104,55 @@ pub fn layout_document(
   package: &PresentationDocument,
   options: &LayoutOptions,
 ) -> Result<crate::common::LayoutDocument<'static>> {
-  let mut import = PowerPointImport::import_document(package)?;
-  import.field_update_datetime = options.field_update_datetime;
-  import.field_format_locale = options
-    .format_locale
-    .clone()
-    .or_else(|| options.ui_language.clone());
-  let mut document = display::lower_to_layout_document(&import, options);
-  if options.diagnostics.collect_debug_records {
-    document
-      .debug_records
-      .extend(display::debug_records(&import));
+  Ok(PresentationLayout::new(package, options)?.layout_pages(|_| true))
+}
+
+/// An imported presentation with its output slide order resolved.
+pub struct PresentationLayout<'a> {
+  import: PowerPointImport,
+  options: &'a LayoutOptions,
+}
+
+impl<'a> PresentationLayout<'a> {
+  pub fn new(package: &PresentationDocument, options: &'a LayoutOptions) -> Result<Self> {
+    let mut import = PowerPointImport::import_document(package)?;
+    import.field_update_datetime = options.field_update_datetime;
+    import.field_format_locale = options
+      .format_locale
+      .clone()
+      .or_else(|| options.ui_language.clone());
+    Ok(Self { import, options })
   }
-  Ok(document)
+
+  fn slides(&self) -> impl Iterator<Item = (usize, &slide::SlidePersist)> {
+    self
+      .import
+      .draw_pages
+      .iter()
+      .enumerate()
+      .filter(|(_, slide)| slide.visible || self.options.include_hidden_slides)
+  }
+
+  /// Includes the blank output page used for an empty presentation.
+  pub fn page_count(&self) -> usize {
+    self.slides().count().max(1)
+  }
+
+  /// Paint selected zero-based output pages. Unselected pages retain their
+  /// size and index so links, fields and subsequent output reordering still
+  /// refer to the original slides.
+  pub fn layout_pages(
+    &self,
+    include: impl Fn(usize) -> bool,
+  ) -> crate::common::LayoutDocument<'static> {
+    let mut document = display::lower_to_layout_document(self, include);
+    if self.options.diagnostics.collect_debug_records {
+      document
+        .debug_records
+        .extend(display::debug_records(&self.import));
+    }
+    document
+  }
 }
 
 pub fn inspect_layout(package: &PresentationDocument) -> Result<PptxLayoutSummary> {

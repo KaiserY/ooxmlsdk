@@ -98,6 +98,7 @@ struct Story {
   default_language: Option<Arc<str>>,
   paragraph_hidden: bool,
   run_hidden: bool,
+  print_hidden_text: bool,
   pieces: Option<Vec<CachedPiece>>,
   next_complex_id: u64,
   container_depth: usize,
@@ -106,6 +107,10 @@ struct Story {
 }
 
 impl Story {
+  fn run_prints(&self) -> bool {
+    self.print_hidden_text || !self.run_hidden
+  }
+
   fn text(&mut self, text: &str) -> Option<()> {
     let instruction_text = self.text_is_instruction?;
     if instruction_text && self.fields.is_empty() {
@@ -119,7 +124,7 @@ impl Story {
         field.language = self.run_language.clone();
       }
       field.instruction.push_str(text);
-    } else if !self.run_hidden {
+    } else if self.run_prints() {
       self.add_text(text)?;
     }
     Some(())
@@ -301,7 +306,7 @@ impl Story {
         _ => return None,
       },
       b"tab" => {
-        if !self.run_hidden {
+        if self.run_prints() {
           self.add_text("\t")?;
         }
       }
@@ -309,18 +314,18 @@ impl Story {
         if word_attribute(element, b"type", reader).is_some_and(|value| value != "textWrapping") {
           return None;
         }
-        if !self.run_hidden {
+        if self.run_prints() {
           self.add_text("\u{b}")?;
         }
       }
       b"softHyphen" => {} // Word's optional-hyphen control is not counted.
       b"noBreakHyphen" => {
-        if !self.run_hidden {
+        if self.run_prints() {
           self.add_text("-")?;
         }
       }
       b"sym" => {
-        if !self.run_hidden {
+        if self.run_prints() {
           self.add_text("(")?;
         }
       }
@@ -407,6 +412,7 @@ fn read_story(xml: &str, styles: &StylesCatalog, capture: bool) -> Option<Story>
   }
   let mut story = Story {
     default_hidden: default_style.hidden,
+    print_hidden_text: styles.import_settings.print_hidden_text,
     default_language: default_style.language,
     pieces: capture.then(Vec::new),
     ..Default::default()

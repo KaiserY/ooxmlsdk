@@ -1175,7 +1175,7 @@ fn office_math_text_marker(id: &str) -> Option<OfficeMathTextMarker> {
   })
 }
 
-fn append_tiny_path(content: &mut Content, path: &TinyPath) -> Result<()> {
+pub(super) fn append_tiny_path(content: &mut Content, path: &TinyPath) -> Result<()> {
   let mut current = None::<(f32, f32)>;
   let mut subpath_start = None::<(f32, f32)>;
   for segment in path.segments() {

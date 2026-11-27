@@ -506,32 +506,23 @@ impl<'a> FontRegistry<'a> {
     });
     for platform_font in platform_fonts {
       let mut face = (*platform_font.face).clone();
-      let matched_legacy_postscript_name =
-        if let PlatformFontQueryFamily::Name(family) = query_family {
-          let normalized = normalize_family(family);
-          if !family_matches_names(&face, std::slice::from_ref(&normalized))
-            && !face
-              .postscript_name
-              .as_deref()
-              .is_some_and(|name| normalized_family_eq_normalized(name, &normalized))
-          {
-            continue;
-          }
-          face
-            .postscript_name
-            .as_deref()
-            .is_some_and(|name| normalized_family_eq_normalized(name, &normalized))
-        } else {
-          false
-        };
-      if matched_legacy_postscript_name && let PlatformFontQueryFamily::Name(family) = query_family
-      {
-        // Fontique matched this platform family name even when it is a
-        // legacy name that is not the face's preferred OpenType family.
-        // Preserve that evidence so the Office resolver can still select
-        // the requested family instead of falling through to a later
-        // Office/script fallback.
-        push_unique_string(&mut face.family_names, family.clone());
+      let mut query_alias = None;
+      if let PlatformFontQueryFamily::Name(family) = query_family {
+        let normalized = normalize_family(family);
+        let postscript_match = face
+          .postscript_name
+          .as_deref()
+          .is_some_and(|name| normalized_family_eq_normalized(name, &normalized));
+        if postscript_match {
+          push_unique_string(&mut face.family_names, family.clone());
+        } else if !family_matches_names(&face, std::slice::from_ref(&normalized)) {
+          continue;
+        }
+        // A query can discover the full or PostScript name of a physical
+        // face that an earlier run registered through its ordinary family.
+        if face.family_names.iter().any(|name| name.as_ref() == family) {
+          query_alias = Some(family);
+        }
       }
       let postscript_name = face
         .postscript_name
@@ -551,15 +542,25 @@ impl<'a> FontRegistry<'a> {
         .iter()
         .any(|source| source.id() == Some(font_id.as_str()))
       {
-        if let Some(existing) = self
-          .book
-          .faces
-          .iter_mut()
-          .find(|existing| existing.font_id.0.as_ref() == font_id)
-          && matched_legacy_postscript_name
-          && let PlatformFontQueryFamily::Name(family) = query_family
+        if let Some(alias) = query_alias
+          && let Some(existing) = self
+            .book
+            .faces
+            .iter_mut()
+            .find(|f| f.font_id.0.as_ref() == font_id)
+          && !existing
+            .family_names
+            .iter()
+            .any(|name| name.as_ref() == alias)
         {
-          push_unique_string(&mut existing.family_names, family.clone());
+          existing.family_names.push(Cow::Owned(alias.clone()));
+          if let Some(registered) = self
+            .faces
+            .iter_mut()
+            .find(|f| f.source.id() == Some(&font_id))
+          {
+            push_unique_string(&mut registered.family_names, alias.clone());
+          }
         }
         continue;
       }
@@ -2816,6 +2817,7 @@ pub enum WordprocessingFontTypeHint {
 pub struct ScriptScanOptions {
   pub app_script: TextScript,
   pub small_caps: bool,
+  pub powerpoint_shape_text: bool,
   /// Apply the explicit WordprocessingML rFonts slot classification before
   /// falling back to Unicode Script for Common characters.
   pub wordprocessingml_font_slots: bool,
@@ -2853,6 +2855,7 @@ impl Default for ScriptScanOptions {
     Self {
       app_script: TextScript::Common,
       small_caps: false,
+      powerpoint_shape_text: false,
       wordprocessingml_font_slots: false,
       wordprocessingml_complex_numbering: false,
       wordprocessingml_no_break_hyphen: false,
@@ -3081,7 +3084,32 @@ fn script_direction_runs_for_slot_segment_into(
       active.get_or_insert(leading_script);
       continue;
     }
-    let Some(script) = strong_text_script(ch, options) else {
+    let script = if options.powerpoint_shape_text {
+      let neighbor = active.unwrap_or(leading_script);
+      let east_asian = matches!(
+        neighbor,
+        TextScript::Han | TextScript::Hiragana | TextScript::Katakana | TextScript::Hangul
+      );
+      if east_asian && (' '..='~').contains(&ch) {
+        Some(TextScript::Latin)
+      } else if !ch.is_ascii()
+        && (('\u{3000}'..='\u{303f}').contains(&ch)
+          || CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Fullwidth)
+      {
+        // PowerPoint realizes CJK punctuation and fullwidth forms through the
+        // East Asian font slot even when the paragraph starts with punctuation.
+        Some(if east_asian {
+          neighbor
+        } else {
+          TextScript::Han
+        })
+      } else {
+        strong_text_script(ch, options)
+      }
+    } else {
+      strong_text_script(ch, options)
+    };
+    let Some(script) = script else {
       active.get_or_insert(leading_script);
       pending_weak_start.get_or_insert(index);
       pending_weak_has_inherited |= unicode_script == UnicodeScriptValue::Inherited;
@@ -4330,16 +4358,26 @@ struct PlatformFontCandidate {
   face: Arc<FontFaceInfo<'static>>,
 }
 
-fn named_instance_face(
+fn face_for_full_or_instance_name(
   base: &FontFaceInfo<'static>,
   data: &[u8],
   requested: &str,
 ) -> Option<FontFaceInfo<'static>> {
-  if !base.flags.variable {
-    return None;
-  }
   let font = SkrifaFontRef::from_index(data, base.face_index).ok()?;
   let normalized = normalize_family(requested);
+  if !base.flags.variable {
+    // A static face can have an OpenType full name distinct from both its
+    // family and PostScript names. Word accepts this name before altName.
+    if font
+      .localized_strings(StringId::FULL_NAME)
+      .any(|name| normalized_family_eq_normalized(&name.to_string(), &normalized))
+    {
+      let mut face = base.clone();
+      push_unique_string(&mut face.family_names, requested.to_owned());
+      return Some(face);
+    }
+    return None;
+  }
   for (index, instance) in font.named_instances().iter().enumerate() {
     let postscript = instance
       .postscript_name_id()
@@ -4577,16 +4615,16 @@ fn platform_system_query_fonts(
                 .as_deref()
                 .is_some_and(|candidate| normalized_family_eq_normalized(candidate, &normalized))
             {
-              // Fontconfig can expose only the base face. A GDI family name
-              // may instead select an fvar named instance (family + subfamily).
-              // Resolve it once inside the existing platform-query cache.
-              let Some(instance) = named_instance_face(&face, &data, name) else {
+              // Fontconfig can expose only the base family for a full
+              // face name or an fvar instance. Resolve the requested name
+              // against the actual font in the platform-query cache.
+              let Some(named_face) = face_for_full_or_instance_name(&face, &data, name) else {
                 continue;
               };
               family_candidates.push(PlatformFontCandidate {
                 data,
                 face_index: font.index(),
-                face: Arc::new(instance),
+                face: Arc::new(named_face),
               });
             } else {
               family_candidates.push(PlatformFontCandidate {
@@ -4887,7 +4925,8 @@ fn is_mathematical_alphanumeric(ch: char) -> bool {
   matches!(u32::from(ch), 0x1D400..=0x1D7FF)
 }
 
-fn is_office_math_fallback_character(ch: char) -> bool {
+/// Characters for which Office prefers Cambria Math when the primary face lacks the glyph.
+pub fn is_office_math_fallback_character(ch: char) -> bool {
   matches!(u32::from(ch), 0x21C0..=0x21FF) || is_mathematical_alphanumeric(ch)
 }
 
@@ -5094,6 +5133,20 @@ fn stretch_distance(left: FontStretch, right: FontStretch) -> i32 {
   (font_stretch_number(left) - font_stretch_number(right)).abs()
 }
 
+/// Whether Office selects this face's OS/2 typographic line metrics.
+pub fn uses_typographic_line_metrics(
+  face: &SkrifaFontRef<'_>,
+  os2: &skrifa::raw::tables::os2::Os2<'_>,
+) -> bool {
+  use skrifa::raw::tables::os2::SelectionFlags;
+  // Bit 7 was assigned in v4. Word and PowerPoint also honor it on the v3
+  // Cambria Math face, whose Windows clipping box spans several lines.
+  os2
+    .fs_selection()
+    .contains(SelectionFlags::USE_TYPO_METRICS)
+    && (os2.version() >= 4 || (os2.version() == 3 && has_table(face, b"MATH")))
+}
+
 fn font_metrics_from_skrifa(
   face: &SkrifaFontRef<'_>,
   em_size: f32,
@@ -5109,17 +5162,9 @@ fn font_metrics_from_skrifa(
     .as_ref()
     .and_then(|os2| os2.ul_code_page_range_1())
     .is_some_and(wordprocessingml_cjk_code_page_range);
-  let uses_typographic_metrics = os2.as_ref().is_some_and(|os2| {
-    use skrifa::raw::tables::os2::SelectionFlags;
-    // OpenType formally assigned bit 7 in OS/2 v4, but Cambria Math ships
-    // an OS/2 v3 table with that bit set and a MATH table. Word honors the
-    // flag there: using its enormous Windows clipping box as line metrics
-    // makes a 10 pt inline math run occupy 33 pt instead of one text line.
-    (os2.version() >= 4 || (os2.version() == 3 && has_table(face, b"MATH")))
-      && os2
-        .fs_selection()
-        .contains(SelectionFlags::USE_TYPO_METRICS)
-  });
+  let uses_typographic_metrics = os2
+    .as_ref()
+    .is_some_and(|os2| uses_typographic_line_metrics(face, os2));
   let (windows_ascent, windows_descent) = os2.as_ref().map_or((ascender, descender), |os2| {
     if uses_typographic_metrics {
       (
@@ -6059,6 +6104,28 @@ mod tests {
   use super::*;
 
   #[test]
+  fn platform_full_name_resolves_the_same_face_after_family_registration() {
+    if !platform_has_font("Brush Script MT", "BrushScriptMT") {
+      return;
+    }
+    let mut registry = FontRegistry::new();
+    let mut selected = Vec::new();
+    for family in ["Brush Script MT", "Brush Script MT Italic"] {
+      let request = FontRequest {
+        family: Some(Cow::Borrowed(family)),
+        ..Default::default()
+      };
+      registry.register_system_query_fonts(&request).unwrap();
+      let resolved = registry.resolve(&request).unwrap();
+      let face = registry.face(&resolved.font_id).unwrap();
+      assert!(face.family_names.iter().any(|name| name == family));
+      assert_eq!(face.postscript_name.as_deref(), Some("BrushScriptMT"));
+      selected.push(resolved.font_id);
+    }
+    assert_eq!(selected[0], selected[1]);
+  }
+
+  #[test]
   fn platform_named_instances_keep_distinct_shaping_and_cache_identity() {
     if !platform_has_font("Bahnschrift", "Bahnschrift") {
       return;
@@ -6108,7 +6175,7 @@ mod tests {
     assert_eq!(registry.resolve(&request).unwrap().font_id, faces[0]);
     let base = registry.face(&faces[0]).unwrap();
     let (bytes, _) = registry.font_face_binary(&faces[0]).unwrap();
-    assert!(named_instance_face(base, &bytes, "Bahnschrift NotAnInstance").is_none());
+    assert!(face_for_full_or_instance_name(base, &bytes, "Bahnschrift NotAnInstance").is_none());
   }
 
   #[test]

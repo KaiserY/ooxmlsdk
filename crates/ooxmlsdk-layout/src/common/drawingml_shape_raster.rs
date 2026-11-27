@@ -6,6 +6,7 @@ use kurbo::{
   Affine, BezPath, Cap as KurboCap, Join as KurboJoin, Point as KurboPoint, Shape as KurboShape,
   Stroke as KurboStroke, StrokeOpts, stroke as expand_stroke,
 };
+use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use skrifa::{
   FontRef, GlyphId, MetadataProvider,
   instance::{LocationRef, Size},
@@ -25,7 +26,9 @@ use super::{
 };
 use crate::text_metrics::TextMetrics;
 
+mod bicubic;
 mod fant;
+mod winding;
 
 const MAX_EFFECT_RASTER_PIXELS: f32 = 250_000.0;
 // Fixed-format effects are output surfaces, not low-cost previews. Keep their
@@ -84,20 +87,12 @@ pub(crate) fn office_shape_shadow_bitmap_sample_bounds(
   }
 
   let printer_dot_pt = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
-  let radius_position = blur_radius_pt.max(0.0) / printer_dot_pt;
-  let nearest_radius_dot = radius_position.round();
-  let integer_tolerance = f32::EPSILON * radius_position.abs().max(1.0) * 8.0;
-  let radius_dots = if (radius_position - nearest_radius_dot).abs() <= integer_tolerance {
-    nearest_radius_dot
-  } else {
-    radius_position.ceil()
-  };
   // The WPS shadow surface owns one complete 600-DPI guard dot beyond the
   // upward-quantized DrawingML blur radius. The exact-config 0.1/1/2/2.88/
   // 3/4/5/6/8/9/12pt radius matrix keeps this rule across all five balanced
   // pre-scale tiers. A zero-radius shadow is emitted as vectors by Word and
   // never enters this bitmap path.
-  let display_radius_pt = (radius_dots + 1.0) * printer_dot_pt;
+  let display_radius_pt = (office_printer_blur_dots(blur_radius_pt) + 1.0) * printer_dot_pt;
   let far_edge_inset_pt = 0.5 / effect_pixels_per_point.max(f32::EPSILON);
 
   // `output_bounds` already includes transform, alignment, rotation policy,
@@ -114,6 +109,18 @@ pub(crate) fn office_shape_shadow_bitmap_sample_bounds(
   let right = quantize_source_edge(moved_right) + display_radius_pt - far_edge_inset_pt;
   let bottom = quantize_source_edge(moved_bottom) + display_radius_pt - far_edge_inset_pt;
   crate::model::common_rect(left, top, right - left, bottom - top)
+}
+
+pub(crate) fn office_printer_blur_dots(radius_pt: f32) -> f32 {
+  let dot = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+  let dots = radius_pt.max(0.0) / dot;
+  let nearest = dots.round();
+  let tolerance = f32::EPSILON * dots.abs().max(1.0) * 8.0;
+  if (dots - nearest).abs() <= tolerance {
+    nearest
+  } else {
+    dots.ceil()
+  }
 }
 
 /// Encloses a caster and its intermediate blur while keeping the final
@@ -162,6 +169,49 @@ pub(crate) struct DrawingRaster {
 }
 
 impl DrawingRaster {
+  /// Crops an evaluated effect whose working padding is integral on Office's
+  /// sample grid. The sample rectangle also supplies the independent PDF size.
+  pub(crate) fn crop_to_office_sample(&mut self, sample: Rect, working: Rect) -> bool {
+    let bounds = |rect: Rect| super::drawingml_image_effects::EffectOutputBounds {
+      left_pt: rect.origin.x.0,
+      top_pt: rect.origin.y.0,
+      right_pt: rect.origin.x.0 + rect.size.width.0,
+      bottom_pt: rect.origin.y.0 + rect.size.height.0,
+    };
+    let Some(target) = super::drawingml_image_effects::effect_bitmap_target_with_rounding_modes(
+      bounds(sample),
+      bounds(working),
+      self.pixels_per_point,
+      self.image.width(),
+      self.image.height(),
+      super::drawingml_image_effects::EffectBitmapTargetRounding {
+        // Working padding is integral on this sample lattice. Recover that
+        // integer after the f32 page-coordinate round trip; floor would turn
+        // e.g. 2.99996 into a one-pixel crop displacement.
+        offset_x: super::drawingml_image_effects::EffectBitmapOffsetRounding::Nearest,
+        offset_y: super::drawingml_image_effects::EffectBitmapOffsetRounding::Nearest,
+        extent: super::drawingml_image_effects::EffectBitmapExtentRounding::Ceil,
+      },
+    ) else {
+      return false;
+    };
+    if target.left_px != 0
+      || target.top_px != 0
+      || target.width_px != self.image.width()
+      || target.height_px != self.image.height()
+    {
+      self.image = image::imageops::crop_imm(
+        &self.image,
+        target.left_px,
+        target.top_px,
+        target.width_px,
+        target.height_px,
+      )
+      .to_image();
+    }
+    true
+  }
+
   /// Physical extent of an integer bitmap painted at uniform sample density.
   /// Callers using a custom `PageToRasterMapping` must retain that mapping's
   /// display transform instead; nominal density does not describe its axes.
@@ -336,6 +386,50 @@ pub(crate) fn rasterize_powerpoint_blurred_line_source(
   ))
 }
 
+fn realize_powerpoint_effect_strokes(
+  items: &mut [DisplayItem<'static>],
+  transform: super::drawingml_device_stroke::DeviceStrokeTransform,
+  snap: bool,
+) -> Option<()> {
+  for item in items {
+    let stroke = match item {
+      DisplayItem::Path(path) => path.stroke.as_mut(),
+      DisplayItem::Rect(rect) => rect.stroke.as_mut(),
+      DisplayItem::Line(line) => Some(&mut line.stroke),
+      DisplayItem::Group(group) => {
+        realize_powerpoint_effect_strokes(&mut group.items, transform, snap)?;
+        None
+      }
+      _ => None,
+    };
+    if let Some(stroke) = stroke {
+      stroke.width.0 = transform.realize_width(f64::from(stroke.width.0), snap, 1.0, false)? as f32;
+    }
+  }
+  Some(())
+}
+
+/// Evaluate device pens after allocating the shape's ink extent. A flat
+/// arrow uses the same realized width for its shaft and round-ended cap.
+pub(crate) fn realize_flat_slide_effect_pens(
+  items: &mut [DisplayItem<'static>],
+  scale_x: f32,
+  scale_y: f32,
+  snap_pen: bool,
+) -> Option<()> {
+  let pen_transform = super::drawingml_device_stroke::DeviceStrokeTransform::new(
+    [f64::from(scale_x), 0.0, 0.0, f64::from(scale_y)],
+    super::drawingml_device_stroke::TransformPrecision::Paint,
+  )?;
+  realize_powerpoint_effect_strokes(items, pen_transform, snap_pen)?;
+  for item in items {
+    if let DisplayItem::Path(path) = item {
+      super::drawingml_stroke::realize_flat_slide_open_arrow(path);
+    }
+  }
+  Some(())
+}
+
 /// PowerPoint's sharp shape-shadow surface has an inclusive terminal sample,
 /// independently of the smaller rectangle used to place its PDF image. Paint
 /// into that source range, not an isotropic preview followed by image shifting.
@@ -357,31 +451,16 @@ pub(crate) fn rasterize_powerpoint_sharp_shadow_source(
   let scale_x = width as f32 / (output_bounds.size.width.0 + 0.5 / pixels_per_point);
   let scale_y = height as f32 / (output_bounds.size.height.0 + 0.5 / pixels_per_point);
   let mut realized_items = items.to_vec();
-  fn realize(items: &mut [DisplayItem<'static>], ppp: f32, snap: bool) -> Option<()> {
-    use super::drawingml_device_stroke::{DeviceStrokeTransform, TransformPrecision};
-    let transform = DeviceStrokeTransform::new(
-      [f64::from(ppp), 0.0, 0.0, f64::from(ppp)],
-      TransformPrecision::Paint,
-    )?;
-    for item in items {
-      let stroke = match item {
-        DisplayItem::Path(path) => path.stroke.as_mut(),
-        DisplayItem::Rect(rect) => rect.stroke.as_mut(),
-        DisplayItem::Line(line) => Some(&mut line.stroke),
-        DisplayItem::Group(group) => {
-          realize(&mut group.items, ppp, snap)?;
-          None
-        }
-        _ => None,
-      };
-      if let Some(stroke) = stroke {
-        stroke.width.0 =
-          transform.realize_width(f64::from(stroke.width.0), snap, 1.0, false)? as f32;
-      }
-    }
-    Some(())
-  }
-  realize(&mut realized_items, pixels_per_point, snap_pen)?;
+  let transform = super::drawingml_device_stroke::DeviceStrokeTransform::new(
+    [
+      f64::from(pixels_per_point),
+      0.0,
+      0.0,
+      f64::from(pixels_per_point),
+    ],
+    super::drawingml_device_stroke::TransformPrecision::Paint,
+  )?;
+  realize_powerpoint_effect_strokes(&mut realized_items, transform, snap_pen)?;
   let mut image = RgbaImage::new(width, height);
   let band_height = (262_144 / width.max(1)).clamp(1, 64);
   for top in (0..height).step_by(band_height as usize) {
@@ -668,18 +747,33 @@ pub(crate) fn supports_powerpoint_blurred_vector_source(items: &[DisplayItem<'st
 }
 
 /// A blurred vector shape is sampled on its actual effect-device grid. Unlike
-/// the orthogonal line owner, wider geometric pens retain their authored width.
+/// the allocation bounds, the caster uses the pen width at this grid density.
 pub(crate) fn rasterize_powerpoint_blurred_vector_source(
   items: &[DisplayItem<'static>],
   output_bounds: Rect,
   offset_pt: (f32, f32),
   pixels_per_point: f32,
+  snap_pen: bool,
 ) -> Option<(
   DrawingRaster,
   super::drawingml_image_effects::EffectRasterScale,
 )> {
-  if !supports_powerpoint_blurred_vector_source(items)
-    || !pixels_per_point.is_finite()
+  if !supports_powerpoint_blurred_vector_source(items) {
+    return None;
+  }
+  let mapping = powerpoint_shadow_sample_mapping(output_bounds, offset_pt, pixels_per_point)?;
+  let mut realized = items.to_vec();
+  realize_flat_slide_effect_pens(&mut realized, mapping.scale_x, mapping.scale_y, snap_pen)?;
+  let image = rasterize_powerpoint_effect_paint(realized, mapping)?;
+  Some(powerpoint_shadow_raster(image, mapping, pixels_per_point))
+}
+
+fn powerpoint_shadow_sample_mapping(
+  output_bounds: Rect,
+  offset_pt: (f32, f32),
+  pixels_per_point: f32,
+) -> Option<PageToRasterMapping> {
+  if !pixels_per_point.is_finite()
     || pixels_per_point <= 0.0
     || !output_bounds.size.width.0.is_finite()
     || !output_bounds.size.height.0.is_finite()
@@ -696,53 +790,151 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
   {
     return None;
   }
-  let width = raster_pixel_extent(output_bounds.size.width.0, pixels_per_point);
-  let height = raster_pixel_extent(output_bounds.size.height.0, pixels_per_point);
+  // The PDF rectangle has a half-sample inset at the far edge. Allocate the
+  // full printer span, rounding half a sample up even at a clipped slide edge.
+  let sample_count = |length: f32| {
+    let printer_dot =
+      f64::from(crate::units::POINTS_PER_INCH) / f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI);
+    let density = f64::from(pixels_per_point);
+    let dots = ((f64::from(length) + 0.5 / density) / printer_dot).round();
+    let samples = (dots * printer_dot * density) as f32;
+    // The f32 density can put an exact half a single ULP below the tie.
+    // Keep integral spans exact even when one ULP reaches an entire pixel.
+    samples.next_up().round().min(samples.ceil()).max(1.0) as u32
+  };
+  let width = sample_count(output_bounds.size.width.0);
+  let height = sample_count(output_bounds.size.height.0);
   if u64::from(width) * u64::from(height) > MAX_FIXED_OUTPUT_EFFECT_RASTER_PIXELS as u64 {
     return None;
   }
   let scale_x = width as f32 / (output_bounds.size.width.0 + 0.5 / pixels_per_point);
   let scale_y = height as f32 / (output_bounds.size.height.0 + 0.5 / pixels_per_point);
-  let mut realized = items.to_vec();
-  fn realize_minimum_width(items: &mut [DisplayItem<'static>], width: f32) {
-    for item in items {
-      let stroke = match item {
-        DisplayItem::Path(path) => path.stroke.as_mut(),
-        DisplayItem::Rect(rect) => rect.stroke.as_mut(),
-        DisplayItem::Line(line) => Some(&mut line.stroke),
-        DisplayItem::Group(group) => {
-          realize_minimum_width(&mut group.items, width);
-          None
-        }
-        _ => None,
-      };
-      if let Some(stroke) = stroke
-        && stroke.width.0.is_finite()
-        && stroke.width.0 >= 0.0
-        && stroke.width.0 < width
-      {
-        stroke.width.0 = width;
-      }
-    }
-  }
-  realize_minimum_width(&mut realized, 1.0 / scale_x);
-  let device = SkTransform::from_row(
+  Some(PageToRasterMapping {
+    width_px: width,
+    height_px: height,
     scale_x,
-    0.0,
-    0.0,
     scale_y,
-    -(output_bounds.origin.x.0 - offset_pt.0) * scale_x,
-    -(output_bounds.origin.y.0 - offset_pt.1) * scale_y,
+    translate_x: -(output_bounds.origin.x.0 - offset_pt.0) * scale_x,
+    translate_y: -(output_bounds.origin.y.0 - offset_pt.1) * scale_y,
+    text_hinting: None,
+  })
+}
+
+fn powerpoint_shadow_raster(
+  image: RgbaImage,
+  mapping: PageToRasterMapping,
+  pixels_per_point: f32,
+) -> (
+  DrawingRaster,
+  super::drawingml_image_effects::EffectRasterScale,
+) {
+  (
+    DrawingRaster {
+      image,
+      fill_image: None,
+      line_image: None,
+      fill_line_image: None,
+      children_image: None,
+      pixels_per_point,
+    },
+    super::drawingml_image_effects::EffectRasterScale {
+      x: mapping.scale_x / pixels_per_point,
+      y: mapping.scale_y / pixels_per_point,
+    },
+  )
+}
+
+/// Rasterize the transformed glyph paint on the shadow's own sample lattice.
+/// A uniform source only needs its alpha. Other brushes and pens are mapped
+/// along with the outline so their local opacity survives the caster affine.
+pub(crate) fn rasterize_powerpoint_text_shadow_source(
+  mut path: PathItem<'static>,
+  affine: kurbo::Affine,
+  sample: Rect,
+  pixels_per_point: f32,
+) -> Option<(
+  DrawingRaster,
+  super::drawingml_image_effects::EffectRasterScale,
+)> {
+  let mapping = powerpoint_shadow_sample_mapping(sample, (0.0, 0.0), pixels_per_point)?;
+  let alpha = match &path.fill {
+    Fill::None => Some(0),
+    Fill::Solid(color) => Some(color.a),
+    Fill::Gradient(gradient) => gradient.stops.first().and_then(|first| {
+      let alpha = first.color.a;
+      gradient
+        .stops
+        .iter()
+        .all(|stop| stop.color.a == alpha)
+        .then_some(alpha)
+    }),
+    _ => None,
+  };
+  let image = if let Some(alpha) = alpha.filter(|_| path.stroke.is_none()) {
+    path.fill = Fill::Solid(Color {
+      r: 0,
+      g: 0,
+      b: 0,
+      a: alpha,
+    });
+    path.commands = super::drawingml_geometry::transform_commands(path.commands, affine);
+    rasterize_powerpoint_effect_paint(vec![DisplayItem::Path(path)], mapping)?
+  } else {
+    let items = [DisplayItem::Path(path)];
+    rasterize_powerpoint_effect_bands(mapping, |band| {
+      rasterize_transformed_vector_items_at_mapping(
+        &items,
+        band,
+        RasterPrimitiveAntialiasing::OfficeAntiAlias8x4,
+        affine,
+      )
+    })?
+  };
+  Some(powerpoint_shadow_raster(image, mapping, pixels_per_point))
+}
+
+pub(crate) fn rasterize_powerpoint_effect_paint(
+  realized: Vec<DisplayItem<'static>>,
+  mapping: PageToRasterMapping,
+) -> Option<RgbaImage> {
+  let device = SkTransform::from_row(
+    mapping.scale_x,
+    0.0,
+    0.0,
+    mapping.scale_y,
+    mapping.translate_x,
+    mapping.translate_y,
   );
+  let (width, height) = (mapping.width_px, mapping.height_px);
   let inverse = device.invert()?;
   let mut paint_calls = Vec::new();
+  let single_paint = realized.len() == 1;
   for item in realized {
     match item {
       DisplayItem::Path(mut path) => {
         let transformed =
           path_from_commands(&path.commands, &path.points, path.closed)?.transform(device)?;
-        let flattened =
-          super::drawingml_mil_raster::flatten_device_path_28_4(&tiny_path_as_kurbo(&transformed))?;
+        // The 8×4 GDI+ coverage grid consumes the GDI+ rounded curve.
+        // This conversion is in bitmap pixels, after the slide transform.
+        let flattened = super::flatten_gdiplus_device_path(&tiny_path_as_kurbo(&transformed))?;
+        if single_paint
+          && path.stroke.is_none()
+          && let Fill::Solid(color) = path.fill
+        {
+          // A single uniform fill needs only its coverage. Scan the fixed
+          // device edges directly, avoiding 32 RGBA samples per output pixel.
+          let mask = super::drawingml_mil_raster::rasterize_even_odd_8x4_path(
+            &flattened, width, height, color.a,
+          )?;
+          return Some(RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([
+              color.r,
+              color.g,
+              color.b,
+              mask[y as usize * width as usize + x as usize],
+            ])
+          }));
+        }
         path.commands = flattened
           .elements()
           .iter()
@@ -788,18 +980,7 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
       _ => return None,
     }
   }
-  let mut image = RgbaImage::new(width, height);
-  let band_height = (262_144 / width.max(1)).clamp(1, 64);
-  for top in (0..height).step_by(band_height as usize) {
-    let mapping = PageToRasterMapping {
-      width_px: width,
-      height_px: band_height.min(height - top),
-      scale_x,
-      scale_y,
-      translate_x: -(output_bounds.origin.x.0 - offset_pt.0) * scale_x - 0.5,
-      translate_y: -(output_bounds.origin.y.0 - offset_pt.1) * scale_y - 0.5 - top as f32,
-      text_hinting: None,
-    };
+  rasterize_powerpoint_effect_bands(mapping, |mapping| {
     let mut band = RgbaImage::new(width, mapping.height_px);
     for call in &paint_calls {
       let paint = rasterize_vector_items_at_mapping(
@@ -809,22 +990,27 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
       )?;
       image::imageops::overlay(&mut band, &paint, 0, 0);
     }
+    Some(band)
+  })
+}
+
+fn rasterize_powerpoint_effect_bands(
+  mapping: PageToRasterMapping,
+  mut paint: impl FnMut(PageToRasterMapping) -> Option<RgbaImage>,
+) -> Option<RgbaImage> {
+  let (width, height) = (mapping.width_px, mapping.height_px);
+  let mut image = RgbaImage::new(width, height);
+  let band_height = (262_144 / width.max(1)).clamp(1, 64);
+  for top in (0..height).step_by(band_height as usize) {
+    let band = paint(PageToRasterMapping {
+      height_px: band_height.min(height - top),
+      translate_x: mapping.translate_x - 0.5,
+      translate_y: mapping.translate_y - 0.5 - top as f32,
+      ..mapping
+    })?;
     replace(&mut image, &band, 0, i64::from(top));
   }
-  Some((
-    DrawingRaster {
-      image,
-      fill_image: None,
-      line_image: None,
-      fill_line_image: None,
-      children_image: None,
-      pixels_per_point,
-    },
-    super::drawingml_image_effects::EffectRasterScale {
-      x: scale_x / pixels_per_point,
-      y: scale_y / pixels_per_point,
-    },
-  ))
+  Some(image)
 }
 
 /// Realize a transformed backdrop directly in its output coordinate system.
@@ -1063,7 +1249,7 @@ pub(crate) fn rasterize_vector_items_for_effects_with_mapping(
   let layer = |source_layer| {
     let mut layer_items = Vec::new();
     for item in items {
-      collect_source_layer_item(item, source_layer, &mut layer_items)?;
+      collect_source_layer_item(item, source_layer, &mut layer_items);
     }
     if layer_items.is_empty() {
       Some(RgbaImage::new(mapping.width_px, mapping.height_px))
@@ -1825,7 +2011,7 @@ pub(crate) fn rasterize_vector_items_for_effects_as_local_source_at_pixels_per_p
   let layer = |kind| {
     let mut layer_items = Vec::new();
     for item in items {
-      collect_source_layer_item(item, kind, &mut layer_items)?;
+      collect_source_layer_item(item, kind, &mut layer_items);
     }
     render(&layer_items)
   };
@@ -1926,22 +2112,287 @@ pub(crate) fn place_drawing_raster_on_transparent_surface(
   Some(raster)
 }
 
+/// The physical face and material paint of a single WPS solid. A picture
+/// fill may lower to several clipped tiles beneath the vector outline.
+#[derive(Clone, Copy)]
+pub(crate) struct ShapeSurfacePaint<'a> {
+  path: &'a PathItem<'static>,
+  tiles: &'a [DisplayItem<'static>],
+  paint_paths: &'a [DisplayItem<'static>],
+  decoration: &'a [DisplayItem<'static>],
+  decoration_to_page: Affine,
+  flat_plane: bool,
+}
+
+impl<'a> ShapeSurfacePaint<'a> {
+  pub(crate) fn from_path(path: &'a PathItem<'static>) -> Self {
+    Self {
+      path,
+      tiles: &[],
+      paint_paths: &[],
+      decoration: &[],
+      decoration_to_page: Affine::IDENTITY,
+      flat_plane: false,
+    }
+  }
+
+  pub(crate) fn from_items(items: &'a [DisplayItem<'static>]) -> Option<Self> {
+    let (DisplayItem::Path(path), tiles) = items.split_last()? else {
+      return None;
+    };
+    if tiles.is_empty() {
+      return Some(Self::from_path(path));
+    }
+    (path.closed
+      && matches!(path.fill, Fill::None)
+      && tiles.iter().all(|item| {
+        matches!(item, DisplayItem::Image(image) if !image.clip_path.is_empty() && image.clip_path == path.commands)
+      }))
+      .then_some(Self { tiles, ..Self::from_path(path) })
+  }
+
+  /// A compound solid draws its original paths into one material texture.
+  /// Its independently assembled silhouette supplies only the mesh.
+  pub(crate) fn from_painted_paths(
+    path: &'a PathItem<'static>,
+    paint_paths: &'a [DisplayItem<'static>],
+  ) -> Self {
+    Self {
+      paint_paths,
+      ..Self::from_path(path)
+    }
+  }
+
+  pub(crate) fn with_slide_label(
+    self,
+    decoration: &'a [DisplayItem<'static>],
+    decoration_to_page: Affine,
+    flat_plane: bool,
+  ) -> Self {
+    Self {
+      decoration,
+      decoration_to_page,
+      flat_plane,
+      ..self
+    }
+  }
+
+  pub(crate) fn unoutlined_caster(items: &'a [DisplayItem<'static>]) -> Option<&'a [PathCommand]> {
+    let surface = Self::from_items(items)?;
+    let path = surface.path;
+    (path.closed
+      && !path.commands.is_empty()
+      && path.stroke.is_none()
+      && (!surface.tiles.is_empty() || !matches!(path.fill, Fill::None)))
+    .then_some(path.commands.as_slice())
+  }
+
+  pub(crate) fn uniform_opacity(self) -> Option<f32> {
+    (self.tiles.is_empty() && self.path.stroke.is_none())
+      .then(|| uniform_fill_opacity(&self.path.fill))
+      .flatten()
+  }
+
+  /// An unoutlined rectangle fills the complete texture domain. Its mesh
+  /// already provides the edge coverage independently of the brush opacity.
+  pub(crate) fn rectangular_material_texture(
+    self,
+    plan: super::drawingml_3d::TextMaterialTexturePlan,
+  ) -> Option<super::drawingml_3d::TextMaterialTexture> {
+    let path = self.path;
+    if !self.tiles.is_empty()
+      || !self.paint_paths.is_empty()
+      || !self.decoration.is_empty()
+      || !path.closed
+    {
+      return None;
+    }
+    let [
+      PathCommand::MoveTo(a),
+      PathCommand::LineTo(b),
+      PathCommand::LineTo(c),
+      PathCommand::LineTo(d),
+      PathCommand::Close,
+    ] = path.commands.as_slice()
+    else {
+      return None;
+    };
+    let horizontal_first = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
+    let vertical_first = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
+    (a.x != c.x && a.y != c.y && (horizontal_first || vertical_first))
+      .then(|| unclipped_fill_material_texture(path, plan))
+      .flatten()
+  }
+
+  pub(crate) fn has_picture_fill(self) -> bool {
+    !self.tiles.is_empty()
+  }
+
+  pub(crate) fn mesh_path(self) -> std::borrow::Cow<'a, PathItem<'static>> {
+    if self.tiles.is_empty() {
+      return std::borrow::Cow::Borrowed(self.path);
+    }
+    // The closed image clip fills the mesh. Its opaque geometry marker is
+    // never painted; the material samples the original tiles and outline.
+    let mut face = self.path.clone();
+    face.fill = Fill::Solid(Color {
+      r: 0,
+      g: 0,
+      b: 0,
+      a: 255,
+    });
+    std::borrow::Cow::Owned(face)
+  }
+}
+
+/// The chart mesh clips its brush at each MSAA sample. Sampling a texture
+/// that already contains the polygon's antialiased edge applies coverage
+/// twice; a solid opaque series in Word has just nine distinct alpha values.
+pub(crate) fn chart_fill_material_texture(
+  path: &PathItem<'static>,
+  plan: super::drawingml_3d::TextMaterialTexturePlan,
+) -> Option<super::drawingml_3d::TextMaterialTexture> {
+  unclipped_fill_material_texture(path, plan)
+    .or_else(|| rasterize_shape_surface_material_texture(ShapeSurfacePaint::from_path(path), plan))
+}
+
+fn unclipped_fill_material_texture(
+  path: &PathItem<'static>,
+  plan: super::drawingml_3d::TextMaterialTexturePlan,
+) -> Option<super::drawingml_3d::TextMaterialTexture> {
+  let mut paint = match &path.fill {
+    Fill::Solid(color) if path.stroke.is_none() => solid_paint(*color),
+    Fill::Gradient(gradient) if path.stroke.is_none() && gradient.path.is_none() => {
+      linear_gradient_paint(gradient, path.bounds)?
+    }
+    _ => return None,
+  };
+  let mut pixmap = Pixmap::new(plan.width, plan.height)?;
+  let t = plan.page_to_texture;
+  paint.shader.transform(SkTransform::from_row(
+    t.sx,
+    t.ky,
+    t.kx,
+    t.sy,
+    t.tx - 0.5,
+    t.ty - 0.5,
+  ));
+  let rect = SkRect::from_xywh(0.0, 0.0, plan.width as f32, plan.height as f32)?;
+  pixmap.fill_rect(rect, &paint, SkTransform::identity(), None);
+  plan.finish(pixmap)
+}
+
 /// Paint directly on the independently allocated 3-D material bitmap. This
 /// does not resize a completed effect source or change the geometry grid.
 pub(crate) fn rasterize_shape_surface_material_texture(
-  item: &PathItem<'static>,
+  surface: ShapeSurfacePaint<'_>,
   plan: super::drawingml_3d::TextMaterialTexturePlan,
 ) -> Option<super::drawingml_3d::TextMaterialTexture> {
   let mut pixmap = Pixmap::new(plan.width, plan.height)?;
-  let mut fill = item.clone();
+  // The mesh already carries the full line and cap coverage. A uniform pen
+  // supplies the same material at every surface sample, even on a hairline.
+  if !surface.flat_plane
+    && let [DisplayItem::Path(path)] = surface.paint_paths
+    && surface.decoration.is_empty()
+    && !path.closed
+    && matches!(path.fill, Fill::None)
+    && let Some(stroke) = &path.stroke
+    && stroke.gradient.is_none()
+    && stroke.pattern.is_none()
+  {
+    let color = stroke.color;
+    pixmap.fill(SkColor::from_rgba8(color.r, color.g, color.b, color.a));
+    return plan.finish(pixmap);
+  }
+  let t = plan.page_to_texture;
+  let transform = SkTransform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty);
+  for tile in surface.tiles {
+    let DisplayItem::Image(image) = tile else {
+      return None;
+    };
+    let source = decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()))?;
+    draw_material_image(&mut pixmap, image, source, transform)?;
+  }
+  if surface.paint_paths.is_empty() {
+    paint_surface_path(&mut pixmap, surface.path, plan, surface.flat_plane)?;
+  } else {
+    for item in surface.paint_paths {
+      let DisplayItem::Path(path) = item else {
+        return None;
+      };
+      paint_surface_path(&mut pixmap, path, plan, surface.flat_plane)?;
+    }
+  }
+  if surface.decoration.is_empty() {
+    return plan.finish(pixmap);
+  }
+  let mut label = if surface.flat_plane {
+    Some(Pixmap::new(plan.width, plan.height)?)
+  } else {
+    None
+  };
+  let paint = label.as_mut().unwrap_or(&mut pixmap);
+
+  let mut metrics = TextMetrics::new();
+  if !surface.decoration.iter().all(supported_raster_item) {
+    return None;
+  }
+  let [xx, yx, xy, yy, dx, dy] = surface.decoration_to_page.as_coeffs().map(|v| v as f32);
+  let decoration_to_page = SkTransform::from_row(xx, yx, xy, yy, dx, dy);
+  for top in (0..plan.height).step_by(64) {
+    let rows = (plan.height - top).min(64);
+    let mut samples = Pixmap::new(plan.width.checked_mul(8)?, rows * 4)?;
+    let decoration_to_texture = material_band_transform(plan, top).pre_concat(decoration_to_page);
+    for item in surface.decoration {
+      samples.fill(SkColor::TRANSPARENT);
+      draw_display_item(
+        &mut samples,
+        item,
+        decoration_to_texture,
+        None,
+        RasterPrimitiveAntialiasing::OfficeAntiAlias8x4,
+        &mut metrics,
+      )?;
+      composite_material_sample_band(paint, &samples, top);
+    }
+  }
+  plan.finish_with_label(pixmap, label)
+}
+
+fn material_band_transform(
+  plan: super::drawingml_3d::TextMaterialTexturePlan,
+  top: u32,
+) -> SkTransform {
+  let t = plan.page_to_texture;
+  SkTransform::from_row(
+    t.sx * 8.0,
+    t.ky * 4.0,
+    t.kx * 8.0,
+    t.sy * 4.0,
+    t.tx * 8.0 - 4.0,
+    t.ty * 4.0 - (top * 4) as f32 - 2.0,
+  )
+}
+
+fn paint_surface_path(
+  pixmap: &mut Pixmap,
+  path: &PathItem<'static>,
+  plan: super::drawingml_3d::TextMaterialTexturePlan,
+  flat_plane: bool,
+) -> Option<()> {
+  if path.stroke.is_none() && matches!(path.fill, Fill::None) {
+    return Some(());
+  }
+  let mut fill = path.clone();
   fill.stroke = None;
-  let mut line = item.clone();
+  let mut line = path.clone();
   line.fill = Fill::None;
-  // The independent WPS material source expands the authored pen by two
+  // The independent WPS material source expands the solid's pen by two
   // 600-DPI printer dots. Native GDI+ calls for 1/2/4pt outlines receive
   // 15748/28448/53848 EMU; noFill creates no pen. The physical solid and the
-  // shadow source keep the authored width, so apply this only to the paint.
-  if let Some(stroke) = line.stroke.as_mut()
+  // shadow source use the unexpanded width, so apply this only to the paint.
+  if !flat_plane
+    && let Some(stroke) = line.stroke.as_mut()
     && stroke.width.0.is_finite()
     && stroke.width.0 > 0.0
   {
@@ -1951,27 +2402,83 @@ pub(crate) fn rasterize_shape_surface_material_texture(
   for top in (0..plan.height).step_by(64) {
     let rows = (plan.height - top).min(64);
     let mut samples = Pixmap::new(sample_width, rows * 4)?;
-    let t = plan.page_to_texture;
-    let transform = SkTransform::from_row(
-      t.sx * 8.0,
-      t.ky * 4.0,
-      t.kx * 8.0,
-      t.sy * 4.0,
-      t.tx * 8.0 - 4.0,
-      t.ty * 4.0 - (top * 4) as f32 - 2.0,
-    );
+    let transform = material_band_transform(plan, top);
     for layer in [&fill, &line] {
-      samples.fill(SkColor::TRANSPARENT);
+      if layer.stroke.is_none() && matches!(layer.fill, Fill::None) {
+        continue;
+      }
+      if layer.stroke.is_some() && !matches!(fill.fill, Fill::None) {
+        samples.fill(SkColor::TRANSPARENT);
+      }
       draw_path(
         &mut samples,
         layer,
         transform,
         RasterPrimitiveAntialiasing::OfficeAntiAlias8x4,
       )?;
-      composite_material_sample_band(&mut pixmap, &samples, top);
+      composite_material_sample_band(pixmap, &samples, top);
     }
   }
-  plan.finish(pixmap)
+  Some(())
+}
+
+/// Paint an image on the allocated solid material. Word resolves each
+/// minified source axis with WIC Fant before the texture brush samples it.
+fn draw_material_image(
+  pixmap: &mut Pixmap,
+  image: &ImageItem<'static>,
+  source: RgbaImage,
+  transform: SkTransform,
+) -> Option<()> {
+  let region = image_raster_sample_region(image, transform, pixmap.width(), pixmap.height());
+  if image
+    .crop
+    .is_some_and(|crop| crop != super::ImageCrop::default())
+    || image.rotation_degrees.abs() > f32::EPSILON
+  {
+    return draw_decoded_image_on_sample_region(
+      pixmap,
+      image,
+      transform,
+      RasterPrimitiveAntialiasing::PerPrimitive,
+      region,
+      &source,
+      (source.width() as f32, source.height() as f32),
+    );
+  }
+  let frame_width = image.bounds.size.width.0 * transform.sx;
+  let frame_height = image.bounds.size.height.0 * transform.sy;
+  let width = frame_width.round().clamp(1.0, source.width() as f32) as u32;
+  let height = frame_height.round().clamp(1.0, source.height() as f32) as u32;
+  // WIC resolves a minified axis to whole texels. The texture brush places
+  // those texels at unit pitch from the fractional start of the image frame.
+  // Scaling them back to its fractional width would resample a second time.
+  let sample_span = (
+    if width < source.width() {
+      frame_width
+    } else {
+      source.width() as f32
+    },
+    if height < source.height() {
+      frame_height
+    } else {
+      source.height() as f32
+    },
+  );
+  let source = if (width, height) == source.dimensions() {
+    source
+  } else {
+    fant::resize_premultiplied_rgba_fant(&source, width, height)?
+  };
+  draw_decoded_image_on_sample_region(
+    pixmap,
+    image,
+    transform,
+    RasterPrimitiveAntialiasing::PerPrimitive,
+    region,
+    &source,
+    sample_span,
+  )
 }
 
 /// GDI+ draws a closed solid pen as a one-device-pixel stroke when both
@@ -2019,92 +2526,196 @@ fn picture_material_hairline(
   Some((path, stroke.color))
 }
 
-/// A framed picture has an independent material texture, just like a solid
-/// shape. Word filters the image to the texture's realized image rectangle
-/// with WIC Fant, then paints its outline. The mesh and shadow keep their own
-/// device surfaces; resizing their completed bitmap cannot recover this paint.
+/// PowerPoint paints a flat picture's pen outside its clip. Realize its
+/// centerline before rasterizing so the material, silhouette and shadow caster
+/// all consume the same frame.
+pub(crate) fn realize_flat_slide_picture_outline(
+  items: &mut [DisplayItem<'static>],
+  shape: &a::Shape3DType,
+) {
+  if !picture_has_flat_surface(shape) {
+    return;
+  }
+  let Some(DisplayItem::Path(outline)) = items.last_mut() else {
+    return;
+  };
+  if matches!(outline.fill, Fill::None)
+    && let Some((commands, bounds)) =
+      super::drawingml_stroke::closed_shape_pen_geometry(outline, true)
+  {
+    outline.commands = commands;
+    outline.points.clear();
+    outline.bounds = bounds;
+  }
+}
+
+/// Paint layers making up a picture's 3-D face, in DrawingML paint order.
+#[derive(Clone, Copy)]
+pub(crate) struct PictureSurfacePaint<'a> {
+  image: &'a ImageItem<'static>,
+  background: Option<&'a PathItem<'static>>,
+  outline: Option<&'a PathItem<'static>>,
+}
+
+impl<'a> PictureSurfacePaint<'a> {
+  pub(crate) fn from_items(items: &'a [DisplayItem<'static>]) -> Option<Self> {
+    use DisplayItem::{Image, Path};
+    let (background, image, outline) = match items {
+      [Image(image)] => (None, image, None),
+      [Path(fill), Image(image)] => (Some(fill), image, None),
+      [Image(image), Path(line)] => (None, image, Some(line)),
+      [Path(fill), Image(image), Path(line)] => (Some(fill), image, Some(line)),
+      _ => return None,
+    };
+    if background.is_some_and(|path| !path.closed || path.stroke.is_some())
+      || outline.is_some_and(|path| !path.closed || !matches!(path.fill, Fill::None))
+    {
+      return None;
+    }
+    Some(Self {
+      image,
+      background,
+      outline,
+    })
+  }
+
+  pub(crate) fn slide_face(
+    self,
+    path: &[PathCommand],
+    shape: &a::Shape3DType,
+  ) -> Option<(Vec<PathCommand>, Rect)> {
+    let pen = self.outline.and_then(|path| path.stroke.as_ref());
+    if let Some(quad) = flat_picture_quad(self.image, pen, shape) {
+      return Some(quad);
+    }
+    match self.outline {
+      Some(outline) => super::drawingml_stroke::closed_shape_pen_geometry(outline, true),
+      None => Some((path.to_vec(), self.image.bounds)),
+    }
+  }
+
+  pub(crate) fn supports_material_texture(self) -> bool {
+    self
+      .image
+      .crop
+      .is_none_or(|crop| crop == super::ImageCrop::default())
+      && self.image.rotation_degrees.abs() <= f32::EPSILON
+  }
+
+  pub(crate) fn slide_texture(
+    self,
+    plan: super::drawingml_3d::TextMaterialTexturePlan,
+    shape: &a::Shape3DType,
+  ) -> Option<super::drawingml_3d::TextMaterialTexture> {
+    // The bitmap under a solid frame bleeds one printer dot into the pen
+    // on each edge. Its outline retains the authored centerline.
+    let outset = if self.outline.is_some() && !picture_has_flat_surface(shape) {
+      crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI
+    } else {
+      0.0
+    };
+    let boundary = if self.outline.is_some() || self.background.is_some() {
+      bicubic::PictureBoundary::PaintedFrame
+    } else if picture_has_flat_surface(shape) {
+      bicubic::PictureBoundary::FlatPicture
+    } else {
+      // The solid already clips the front at its physical mesh. Applying
+      // the same edge to the material alpha would multiply its coverage.
+      bicubic::PictureBoundary::SolidMesh
+    };
+    self.material_texture(plan, Some((outset, boundary)))
+  }
+
+  fn material_texture(
+    self,
+    plan: super::drawingml_3d::TextMaterialTexturePlan,
+    bicubic_picture: Option<(f32, bicubic::PictureBoundary)>,
+  ) -> Option<super::drawingml_3d::TextMaterialTexture> {
+    let image = self.image;
+    if !self.supports_material_texture() {
+      return None;
+    }
+    let t = plan.page_to_texture;
+    let source = decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()))?;
+    let mut pixmap = Pixmap::new(plan.width, plan.height)?;
+    let transform = SkTransform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty);
+    if let Some(fill) = self.background {
+      draw_path(
+        &mut pixmap,
+        fill,
+        transform,
+        RasterPrimitiveAntialiasing::PerPrimitive,
+      )?;
+    }
+    if let Some((outset, boundary)) = bicubic_picture {
+      if self
+        .background
+        .is_some_and(|path| !matches!(path.fill, Fill::None))
+      {
+        let mut layer = Pixmap::new(plan.width, plan.height)?;
+        bicubic::draw_picture(&mut layer, &source, image, transform, outset, boundary)?;
+        pixmap.draw_pixmap(
+          0,
+          0,
+          layer.as_ref(),
+          &Default::default(),
+          SkTransform::identity(),
+          None,
+        );
+      } else {
+        bicubic::draw_picture(&mut pixmap, &source, image, transform, outset, boundary)?;
+      }
+    } else {
+      draw_material_image(&mut pixmap, image, source, transform)?;
+    }
+    let Some(outline) = self.outline else {
+      return plan.finish(pixmap);
+    };
+    let hairline = picture_material_hairline(outline, plan.width, plan.height);
+    let sample_width = plan.width.checked_mul(8)?;
+    for top in (0..plan.height).step_by(64) {
+      let rows = (plan.height - top).min(64);
+      let mut samples = Pixmap::new(sample_width, rows * 4)?;
+      let band_y = (top * 4) as f32 + 2.0;
+      if let Some((path, color)) = &hairline {
+        let band = SkTransform::from_row(8.0, 0.0, 0.0, 4.0, -4.0, -band_y);
+        let mask = office_8x4_sample_mask(&samples, path, FillRule::Winding, band)?;
+        paint_sample_mask(&mut samples, &mask, solid_paint(*color), band)?;
+      } else {
+        draw_path(
+          &mut samples,
+          outline,
+          SkTransform::from_row(
+            t.sx * 8.0,
+            t.ky * 4.0,
+            t.kx * 8.0,
+            t.sy * 4.0,
+            t.tx * 8.0 - 4.0,
+            t.ty * 4.0 - band_y,
+          ),
+          RasterPrimitiveAntialiasing::OfficeAntiAlias8x4,
+        )?;
+      }
+      composite_material_sample_band(&mut pixmap, &samples, top);
+    }
+    plan.finish(pixmap)
+  }
+}
+
 pub(crate) fn rasterize_picture_surface_material_texture(
   items: &[DisplayItem<'static>],
   plan: super::drawingml_3d::TextMaterialTexturePlan,
+  flat_rectangular_frame: bool,
 ) -> Option<super::drawingml_3d::TextMaterialTexture> {
-  let [DisplayItem::Image(image), DisplayItem::Path(outline)] = items else {
-    return None;
-  };
-  if image
-    .crop
-    .is_some_and(|crop| crop != super::ImageCrop::default())
-    || image.rotation_degrees.abs() > f32::EPSILON
-    || !matches!(outline.fill, Fill::None)
-    || !outline.closed
-  {
+  let paint = PictureSurfacePaint::from_items(items)?;
+  paint.outline?;
+  if paint.background.is_some() {
     return None;
   }
-  let t = plan.page_to_texture;
-  let source = decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()))?;
-  let frame_width = image.bounds.size.width.0 * t.sx;
-  let frame_height = image.bounds.size.height.0 * t.sy;
-  let width = frame_width.round().clamp(1.0, source.width() as f32) as u32;
-  let height = frame_height.round().clamp(1.0, source.height() as f32) as u32;
-  // WIC resolves a minified axis to whole texels. The texture brush places
-  // those texels at unit pitch from the fractional start of the image frame.
-  // Scaling them back to its fractional width would resample a second time.
-  let sample_span = (
-    if width < source.width() {
-      frame_width
-    } else {
-      source.width() as f32
-    },
-    if height < source.height() {
-      frame_height
-    } else {
-      source.height() as f32
-    },
-  );
-  let source = if (width, height) == source.dimensions() {
-    source
-  } else {
-    fant::resize_premultiplied_rgba_fant(&source, width, height)?
-  };
-  let mut pixmap = Pixmap::new(plan.width, plan.height)?;
-  let transform = SkTransform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty);
-  let region = image_raster_sample_region(image, transform, plan.width, plan.height);
-  draw_decoded_image_on_sample_region(
-    &mut pixmap,
-    image,
-    transform,
-    RasterPrimitiveAntialiasing::PerPrimitive,
-    region,
-    &source,
-    sample_span,
-  )?;
-  let hairline = picture_material_hairline(outline, plan.width, plan.height);
-  let sample_width = plan.width.checked_mul(8)?;
-  for top in (0..plan.height).step_by(64) {
-    let rows = (plan.height - top).min(64);
-    let mut samples = Pixmap::new(sample_width, rows * 4)?;
-    let band_y = (top * 4) as f32 + 2.0;
-    if let Some((path, color)) = &hairline {
-      let band = SkTransform::from_row(8.0, 0.0, 0.0, 4.0, -4.0, -band_y);
-      let mask = office_8x4_sample_mask(&samples, path, FillRule::Winding, band)?;
-      paint_sample_mask(&mut samples, &mask, solid_paint(*color), band)?;
-    } else {
-      draw_path(
-        &mut samples,
-        outline,
-        SkTransform::from_row(
-          t.sx * 8.0,
-          t.ky * 4.0,
-          t.kx * 8.0,
-          t.sy * 4.0,
-          t.tx * 8.0 - 4.0,
-          t.ty * 4.0 - band_y,
-        ),
-        RasterPrimitiveAntialiasing::OfficeAntiAlias8x4,
-      )?;
-    }
-    composite_material_sample_band(&mut pixmap, &samples, top);
-  }
-  plan.finish(pixmap)
+  paint.material_texture(
+    plan,
+    flat_rectangular_frame.then_some((0.0, bicubic::PictureBoundary::PaintedFrame)),
+  )
 }
 
 /// Text paint retains its separate inner-outline material rule.
@@ -2248,7 +2859,7 @@ pub(crate) fn rasterize_fill_layer_at_pixels_per_point(
 ) -> Option<DrawingRaster> {
   let mut fill_items = Vec::new();
   for item in items {
-    collect_source_layer_item(item, SourceLayer::Fill, &mut fill_items)?;
+    collect_source_layer_item(item, SourceLayer::Fill, &mut fill_items);
   }
   let (image, pixels_per_point) =
     rasterize_vector_items_impl_at_pixels_per_point(&fill_items, raster_bounds, pixels_per_point)?;
@@ -2741,6 +3352,64 @@ fn text_outline_material_item(item: &TextRun<'static>) -> Option<TextRun<'static
   Some(material)
 }
 
+pub(crate) fn text_geometry_commands(
+  item: &TextRun<'static>,
+  metrics: &mut TextMetrics,
+) -> Option<Vec<PathCommand>> {
+  Some(text_outline(item, None, metrics)?.commands)
+}
+
+/// A character pen turns the run into vector geometry before PowerPoint
+/// allocates its effect bitmap. Its fill and stroke both contribute alpha.
+pub(crate) fn outlined_text_effect_source(
+  item: &TextRun<'static>,
+  metrics: &mut TextMetrics,
+) -> Option<PathItem<'static>> {
+  if item.style.outline_width.0 <= 0.0 || item.style.pdf_glyph_outline_options.is_none() {
+    return None;
+  }
+  text_effect_path(item, metrics).filter(|path| path.stroke.is_some())
+}
+
+pub(crate) fn text_effect_path(
+  item: &TextRun<'static>,
+  metrics: &mut TextMetrics,
+) -> Option<PathItem<'static>> {
+  let options = item.style.pdf_glyph_outline_options.as_deref();
+  if options.is_some_and(|options| {
+    options.image_fill.is_some() || options.transform.is_some() || options.text_warp.is_some()
+  }) {
+    return None;
+  }
+  let outline = text_outline(item, None, metrics)?;
+  if outline.commands.is_empty() {
+    return None;
+  }
+  let ink =
+    super::text_warp_projection::common_commands_to_bez_path(&outline.commands).bounding_box();
+  let bounds = crate::model::common_rect(
+    ink.x0 as f32,
+    ink.y0 as f32,
+    ink.width() as f32,
+    ink.height() as f32,
+  );
+  let brush = crate::model::common_rect(
+    item.origin.x.0,
+    item.origin.y.0,
+    outline.width_pt,
+    item.line_height.0,
+  );
+  let (fill, stroke) = text_raster_paint(item, brush);
+  Some(PathItem {
+    bounds,
+    commands: outline.commands,
+    closed: true,
+    fill,
+    stroke,
+    ..Default::default()
+  })
+}
+
 pub(crate) fn static_3d_text_geometry(
   item: &TextRun<'static>,
   raster_bounds: Rect,
@@ -2768,7 +3437,7 @@ pub(crate) fn static_3d_text_geometry(
     static_3d_text_material_opacities(item);
   Some(
     geometry
-      .with_uniform_paint_opacity(uniform_static_3d_text_paint_opacity(item))
+      .with_uniform_paint_opacity(uniform_unstroked_text_opacity(item))
       .with_front_material_opacities(fill_uniform_paint_opacity, outline_uniform_paint_opacity)
       .with_front_outline_material_inset_px(outline_material_inset_px)
       .with_front_fill_authored_transparency(fill_has_authored_transparency)
@@ -2852,7 +3521,7 @@ fn fill_has_visible_alpha(fill: &Fill<'_>) -> bool {
 /// painter applies coverage after selecting BGR/PBGRA from the authored paint
 /// state, so recovering opacity from an antialiased material bitmap would
 /// multiply coverage from two independently rasterized paths.
-fn uniform_fill_opacity(fill: &Fill<'_>) -> Option<f32> {
+pub(crate) fn uniform_fill_opacity(fill: &Fill<'_>) -> Option<f32> {
   let alpha = match fill {
     Fill::None => 0,
     Fill::Solid(color) => color.a,
@@ -2915,7 +3584,7 @@ fn static_3d_text_material_opacities(item: &TextRun<'static>) -> (Option<f32>, O
 /// a second text paint. `draw_text` uses this same fill-selection rule. More
 /// complex sources retain the raster recovery path until their opacity map is
 /// produced by the same renderer as their RGBA material bitmap.
-fn uniform_static_3d_text_paint_opacity(item: &TextRun<'static>) -> Option<f32> {
+pub(crate) fn uniform_unstroked_text_opacity(item: &TextRun<'static>) -> Option<f32> {
   let options = item.style.pdf_glyph_outline_options.as_deref();
   let has_outline = options
     .and_then(|value| value.outline_stroke.as_ref())
@@ -3019,6 +3688,37 @@ pub(crate) fn static_3d_raster_source_boundary(
     }
   }
   (!boundary.is_empty()).then_some(boundary)
+}
+
+fn picture_has_flat_surface(shape: &a::Shape3DType) -> bool {
+  shape
+    .extrusion_height
+    .is_none_or(|value| value.to_emu() == 0)
+    && shape.contour_width.is_none_or(|value| value.to_emu() == 0)
+    && shape.bevel_top.is_none()
+    && shape.bevel_bottom.is_none()
+}
+
+/// Flat Office pictures use a rectangular mesh with the clip in the material.
+pub(crate) fn flat_picture_quad(
+  image: &ImageItem<'_>,
+  pen: Option<&Stroke<'_>>,
+  shape: &a::Shape3DType,
+) -> Option<(Vec<PathCommand>, Rect)> {
+  if !picture_has_flat_surface(shape) || image.rotation_degrees.abs() > f32::EPSILON {
+    return None;
+  }
+  let outset = pen.map_or(0.0, |stroke| stroke.width.0.max(0.0));
+  let bounds = crate::model::common_rect(
+    image.bounds.origin.x.0 - outset,
+    image.bounds.origin.y.0 - outset,
+    image.bounds.size.width.0 + 2.0 * outset,
+    image.bounds.size.height.0 + 2.0 * outset,
+  );
+  Some((
+    super::drawingml_geometry::rectangle_path_commands(bounds),
+    bounds,
+  ))
 }
 
 /// A picture's physical frame is independent of transparent texels and crop.
@@ -3216,7 +3916,7 @@ fn rasterize_source_layer_at_pixels_per_point(
 ) -> Option<(RgbaImage, f32)> {
   let mut layer_items = Vec::new();
   for item in items {
-    collect_source_layer_item(item, layer, &mut layer_items)?;
+    collect_source_layer_item(item, layer, &mut layer_items);
   }
   if layer_items.is_empty() {
     let (image, pixels_per_point) =
@@ -3236,7 +3936,7 @@ fn collect_source_layer_item(
   item: &DisplayItem<'static>,
   layer: SourceLayer,
   output: &mut Vec<DisplayItem<'static>>,
-) -> Option<()> {
+) {
   let selected = match (layer, item) {
     (SourceLayer::Fill, DisplayItem::Image(image)) => Some(DisplayItem::Image(image.clone())),
     (SourceLayer::Fill, DisplayItem::Path(path)) => {
@@ -3252,16 +3952,14 @@ fn collect_source_layer_item(
     (SourceLayer::Fill, DisplayItem::Text(text)) => {
       Some(DisplayItem::Text(Box::new(text_fill_material_item(text))))
     }
-    (SourceLayer::Line, DisplayItem::Path(path)) => {
+    (SourceLayer::Line, DisplayItem::Path(path)) if path.stroke.is_some() => {
       let mut path = path.clone();
       path.fill = Fill::None;
-      path.stroke.as_ref()?;
       Some(DisplayItem::Path(path))
     }
-    (SourceLayer::Line, DisplayItem::Rect(rect)) => {
+    (SourceLayer::Line, DisplayItem::Rect(rect)) if rect.stroke.is_some() => {
       let mut rect = rect.clone();
       rect.fill = Fill::None;
-      rect.stroke.as_ref()?;
       Some(DisplayItem::Rect(rect))
     }
     (SourceLayer::Line, DisplayItem::Text(text)) => {
@@ -3281,11 +3979,26 @@ fn collect_source_layer_item(
   } else if let DisplayItem::Group(group) = item
     && simple_raster_group(group)
   {
+    let start = output.len();
     for child in &group.items {
-      collect_source_layer_item(child, layer, output)?;
+      collect_source_layer_item(child, layer, output);
+    }
+    // A parent effect can request just the fill or line of a clipped child.
+    // Preserve that clip when extracting the individual paint operations.
+    if group.clip.is_some() && start < output.len() {
+      let items = output.split_off(start);
+      output.push(DisplayItem::Group(super::CompositingGroup {
+        mask: None,
+        clip: group.clip.clone(),
+        transform: None,
+        blend_mode: group.blend_mode,
+        opacity: group.opacity,
+        flatten_identity: group.flatten_identity,
+        inherit_text_line_owner: group.inherit_text_line_owner,
+        items,
+      }));
     }
   }
-  Some(())
 }
 
 fn empty_raster_at_pixels_per_point(
@@ -3681,6 +4394,20 @@ pub(crate) fn rasterize_vector_items_at_mapping(
   mapping: PageToRasterMapping,
   primitive_antialiasing: RasterPrimitiveAntialiasing,
 ) -> Option<RgbaImage> {
+  rasterize_transformed_vector_items_at_mapping(
+    items,
+    mapping,
+    primitive_antialiasing,
+    kurbo::Affine::IDENTITY,
+  )
+}
+
+pub(crate) fn rasterize_transformed_vector_items_at_mapping(
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  primitive_antialiasing: RasterPrimitiveAntialiasing,
+  source: kurbo::Affine,
+) -> Option<RgbaImage> {
   let (primitive_antialiasing, mapping) = primitive_antialiasing.realize_pixel_offset(mapping);
   if !valid_raster_mapping(mapping) || items.iter().any(|item| !supported_raster_item(item)) {
     return None;
@@ -3693,6 +4420,7 @@ pub(crate) fn rasterize_vector_items_at_mapping(
   let vertical_scale = vertical_sample_factor as f32;
   let mut pixmap = Pixmap::new(source_width_px, source_height_px)?;
   let mut text_metrics = TextMetrics::new();
+  let [xx, yx, xy, yy, dx, dy] = source.as_coeffs().map(|v| v as f32);
   let page_to_raster = SkTransform::from_row(
     mapping.scale_x * horizontal_scale,
     0.0,
@@ -3700,7 +4428,8 @@ pub(crate) fn rasterize_vector_items_at_mapping(
     mapping.scale_y * vertical_scale,
     mapping.translate_x * horizontal_scale,
     mapping.translate_y * vertical_scale,
-  );
+  )
+  .pre_concat(SkTransform::from_row(xx, yx, xy, yy, dx, dy));
 
   for item in items {
     draw_display_item(
@@ -3815,7 +4544,18 @@ fn pixmap_into_rgba(pixmap: Pixmap) -> Option<RgbaImage> {
   // tiny-skia's PNG encoder uses this exact demultiplication before encoding.
   // Transfer its buffer directly: an in-memory effect source needs neither
   // PNG compression nor a second allocation and decode of the same pixels.
-  RgbaImage::from_raw(width, height, pixmap.take_demultiplied())
+  // Aliased path samples often contain only clear and fully opaque pixels.
+  // Both already have straight RGBA values before resolving coverage.
+  let pixels = if pixmap
+    .pixels()
+    .iter()
+    .all(|color| matches!(color.alpha(), 0 | 255))
+  {
+    pixmap.take()
+  } else {
+    pixmap.take_demultiplied()
+  };
+  RgbaImage::from_raw(width, height, pixels)
 }
 
 fn resolve_box_filtered_rgba(
@@ -3899,15 +4639,61 @@ fn draw_display_item(
     DisplayItem::Rect(rect) => draw_rect(pixmap, rect, page_to_raster, primitive_antialiasing)?,
     DisplayItem::Line(line) => draw_line(pixmap, line, page_to_raster, primitive_antialiasing)?,
     DisplayItem::Group(group) => {
+      let clip = match &group.clip {
+        Some(super::GroupClip::EvenOddPath(commands)) => {
+          if commands.is_empty() {
+            return Some(());
+          }
+          Some(path_from_commands(commands, &[], true)?)
+        }
+        Some(super::GroupClip::Rect(r)) if r.size.width.0 > 0.0 && r.size.height.0 > 0.0 => {
+          Some(PathBuilder::from_rect(SkRect::from_xywh(
+            r.origin.x.0,
+            r.origin.y.0,
+            r.size.width.0,
+            r.size.height.0,
+          )?))
+        }
+        _ => None,
+      };
+      let mut clipped = if let Some(path) = clip {
+        let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
+        mask.fill_path(
+          &path,
+          FillRule::EvenOdd,
+          primitive_antialiasing.enabled(),
+          page_to_raster,
+        );
+        Some((mask, Pixmap::new(pixmap.width(), pixmap.height())?))
+      } else {
+        None
+      };
       for child in &group.items {
+        let target = match &mut clipped {
+          Some((_, layer)) => {
+            layer.fill(SkColor::TRANSPARENT);
+            &mut *layer
+          }
+          None => &mut *pixmap,
+        };
         draw_display_item(
-          pixmap,
+          target,
           child,
           page_to_raster,
           text_hinting,
           primitive_antialiasing,
           text_metrics,
         )?;
+        if let Some((mask, layer)) = &clipped {
+          pixmap.draw_pixmap(
+            0,
+            0,
+            layer.as_ref(),
+            &Default::default(),
+            SkTransform::identity(),
+            Some(mask),
+          );
+        }
       }
     }
     DisplayItem::Glyphs(_)
@@ -4669,7 +5455,7 @@ fn vml_envelope_text_outline(
     .boundaries
     .iter()
     .filter(|_| warp.follow_path.is_none())
-    .map(|commands| TextWarpBoundary::new(commands).ok())
+    .map(|commands| TextWarpBoundary::for_warp(commands, warp).ok())
     .collect::<Option<Vec<_>>>()?;
   let fit_path = (boundaries.len() == 1)
     .then_some(warp.vml_fit_path.as_ref())
@@ -4964,7 +5750,15 @@ fn texture_paint<'a>(texture: &super::TextureFill, tile: &'a Pixmap) -> Option<P
         height / tile.height() as f32,
         texture.origin.x.0,
         texture.origin.y.0,
-      ),
+      )
+      .post_concat(SkTransform::from_row(
+        texture.transform.m11,
+        texture.transform.m12,
+        texture.transform.m21,
+        texture.transform.m22,
+        texture.transform.dx.0,
+        texture.transform.dy.0,
+      )),
     ),
     ..Paint::default()
   })
@@ -5212,6 +6006,10 @@ fn composite_straight_rgba_over_pixmap(
   }
   let offset = (y as usize * pixmap.width() as usize + x as usize) * 4;
   let destination = &mut pixmap.data_mut()[offset..offset + 4];
+  if source_alpha == 255 {
+    destination.copy_from_slice(&source);
+    return Some(());
+  }
   let inverse_source_alpha = 255 - source_alpha;
   for channel in 0..3 {
     let source_premultiplied = (u32::from(source[channel]) * source_alpha + 127) / 255;
@@ -5344,40 +6142,10 @@ fn shortened_straight_stroke_path(
   item: &PathItem<'static>,
   stroke: &Stroke<'static>,
 ) -> Option<Path> {
-  if item.closed {
-    return None;
-  }
-  let (start, end) = if item.commands.is_empty() {
-    let [start, end] = item.points.as_slice() else {
-      return None;
-    };
-    (*start, *end)
-  } else {
-    let [PathCommand::MoveTo(start), PathCommand::LineTo(end)] = item.commands.as_slice() else {
-      return None;
-    };
-    (*start, *end)
-  };
-  let (head_inset, tail_inset) = super::drawingml_stroke::stroke_end_shaft_insets(stroke);
-  if head_inset <= 0.0 && tail_inset <= 0.0 {
-    return None;
-  }
-  let dx = end.x.0 - start.x.0;
-  let dy = end.y.0 - start.y.0;
-  let length = dx.hypot(dy);
-  if length <= head_inset + tail_inset || length <= f32::EPSILON {
-    return None;
-  }
-  let direction = (dx / length, dy / length);
+  let (start, end) = super::drawingml_stroke::shortened_straight_shaft(item, stroke)?;
   let mut builder = PathBuilder::new();
-  builder.move_to(
-    start.x.0 + direction.0 * head_inset,
-    start.y.0 + direction.1 * head_inset,
-  );
-  builder.line_to(
-    end.x.0 - direction.0 * tail_inset,
-    end.y.0 - direction.1 * tail_inset,
-  );
+  builder.move_to(start.x.0, start.y.0);
+  builder.line_to(end.x.0, end.y.0);
   builder.finish()
 }
 
@@ -5599,7 +6367,6 @@ fn exact_aliased_sample_mask(
 ) -> Option<Mask> {
   let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
   mask.fill_path(transformed, fill_rule, false, SkTransform::identity());
-  let preliminary = mask.data().to_vec();
   // A thin tip or a disconnected contour may contain a sample even when the
   // scanner drops every sample in its neighborhood. Seed the candidate band
   // from the path as well as the preliminary bitmap. One device pixel on
@@ -5624,122 +6391,66 @@ fn exact_aliased_sample_mask(
     );
   }
   let exact_path = tiny_path_as_kurbo(transformed);
-  let winding_index = ExactPathWinding::new(&exact_path);
+  let winding_index = winding::ScanEdges::new(&exact_path);
+  let mut crossings = Vec::new();
   let width = pixmap.width() as usize;
-  let height = pixmap.height() as usize;
-
-  for y in 0..height {
-    for x in 0..width {
-      let index = y * width + x;
-      let preliminary_alpha = preliminary[index];
-      let mut boundary = geometric_boundary.data()[index] != 0;
-      for offset_y in -1_i32..=1 {
-        for offset_x in -1_i32..=1 {
-          if offset_x == 0 && offset_y == 0 {
-            continue;
-          }
-          let neighbor_x = x as i32 + offset_x;
-          let neighbor_y = y as i32 + offset_y;
-          let neighbor_alpha = if neighbor_x < 0
-            || neighbor_y < 0
-            || neighbor_x >= width as i32
-            || neighbor_y >= height as i32
-          {
-            0
-          } else {
-            preliminary[neighbor_y as usize * width + neighbor_x as usize]
-          };
-          if neighbor_alpha != preliminary_alpha {
-            boundary = true;
-            break;
-          }
-        }
-        if boundary {
-          break;
-        }
-      }
-      if !boundary {
+  mark_scan_boundaries(&mask, &mut geometric_boundary);
+  for (y, boundary_row) in geometric_boundary.data().chunks_exact(width).enumerate() {
+    let Some(first) = boundary_row.iter().position(|&flag| flag != 0) else {
+      continue;
+    };
+    winding_index.crossings(
+      y as f64 + sample_offset,
+      sample_offset,
+      width,
+      &mut crossings,
+    );
+    let mut event = 0;
+    let mut winding = 0_i32;
+    for (x, &boundary) in boundary_row.iter().enumerate().skip(first) {
+      if boundary == 0 {
         continue;
       }
-
-      let winding = winding_index.winding(KurboPoint::new(
-        x as f64 + sample_offset,
-        y as f64 + sample_offset,
-      ));
+      while event < crossings.len() && crossings[event].0 <= x {
+        winding += crossings[event].1;
+        event += 1;
+      }
       let inside = match fill_rule {
         FillRule::Winding => winding != 0,
         FillRule::EvenOdd => winding.rem_euclid(2) != 0,
       };
-      mask.data_mut()[index] = if inside { 255 } else { 0 };
+      mask.data_mut()[y * width + x] = if inside { 255 } else { 0 };
     }
   }
   Some(mask)
 }
 
-/// Height buckets only select candidates: kurbo still evaluates each original
-/// curve's exact winding contribution, including extrema and endpoint ties.
-/// This is the active-edge principle used by the WPF geometry scanner, without
-/// flattening curves or changing the sample grid. The control hull is a
-/// conservative bound even when an extremum lies very close to a sample.
-struct ExactPathWinding<'a> {
-  original: &'a BezPath,
-  segments: Vec<(BezPath, kurbo::Rect)>,
-  buckets: Vec<Vec<usize>>,
-  top: f64,
-  scale: f64,
-}
-
-impl<'a> ExactPathWinding<'a> {
-  fn new(original: &'a BezPath) -> Self {
-    let mut result = Self {
-      original,
-      segments: Vec::new(),
-      buckets: Vec::new(),
-      top: 0.0,
-      scale: 0.0,
-    };
-    let bounds = original.control_box();
-    if original.elements().len() < 32 || !bounds.is_finite() || bounds.height() <= 0.0 {
-      return result;
+// A scanner edge contains both ink and transparency in its 3×3 neighborhood.
+// Column extrema let adjacent samples share their three-row comparisons.
+fn mark_scan_boundaries(scan: &Mask, boundary: &mut Mask) {
+  let width = scan.width() as usize;
+  let clear = vec![0; width];
+  let mut rows = scan
+    .data()
+    .chunks_exact(width)
+    .chain(std::iter::once(clear.as_slice()));
+  let mut above = clear.as_slice();
+  let mut center = rows.next().expect("a mask has at least one row");
+  // The zero padding represents samples outside the surface.
+  let mut low = vec![0_u8; width + 2];
+  let mut high = vec![0_u8; width + 2];
+  for (below, flags) in rows.zip(boundary.data_mut().chunks_exact_mut(width)) {
+    for x in 0..width {
+      low[x + 1] = above[x].min(center[x]).min(below[x]);
+      high[x + 1] = above[x].max(center[x]).max(below[x]);
     }
-    result.segments = original
-      .segments()
-      .map(|segment| {
-        // PathSeg's Shape::winding is zero; its open two-element BezPath
-        // instead exposes the same segment contribution as the original path.
-        let path = segment.to_path(0.0);
-        let bounds = path.control_box();
-        (path, bounds)
-      })
-      .collect();
-    let count = result.segments.len().div_ceil(16).clamp(1, 128);
-    result.top = bounds.y0;
-    result.scale = count as f64 / bounds.height();
-    result.buckets = vec![Vec::new(); count];
-    for (index, (_, bounds)) in result.segments.iter().enumerate() {
-      let first = result.bucket(bounds.y0);
-      let last = result.bucket(bounds.y1);
-      for bucket in &mut result.buckets[first..=last] {
-        bucket.push(index);
-      }
+    for (x, flag) in flags.iter_mut().enumerate() {
+      let min = low[x].min(low[x + 1]).min(low[x + 2]);
+      let max = high[x].max(high[x + 1]).max(high[x + 2]);
+      *flag |= u8::from(min != max);
     }
-    result
-  }
-
-  fn bucket(&self, y: f64) -> usize {
-    (((y - self.top) * self.scale) as usize).min(self.buckets.len() - 1)
-  }
-
-  fn winding(&self, point: KurboPoint) -> i32 {
-    if self.buckets.is_empty() || !point.is_finite() {
-      return self.original.winding(point);
-    }
-    self.buckets[self.bucket(point.y)]
-      .iter()
-      .map(|&index| &self.segments[index])
-      .filter(|(_, bounds)| point.y >= bounds.y0 && point.y <= bounds.y1 && point.x >= bounds.x0)
-      .map(|(path, _)| path.winding(point))
-      .sum()
+    above = center;
+    center = below;
   }
 }
 
@@ -5955,6 +6666,7 @@ fn composite_path_gradient_with_alpha(
     Vec::new()
   };
   let stops = super::drawingml_gradient::resolved_stops(gradient);
+  let ramp = super::drawingml_gradient::PathGradientRamp::new(gradient_path, &stops);
   let raster_to_page = page_to_raster.invert()?;
   for y in 0..pixmap.height() {
     for x in 0..pixmap.width() {
@@ -5968,12 +6680,7 @@ fn composite_path_gradient_with_alpha(
         f64::from(page.x),
         f64::from(page.y),
       )?;
-      let position = super::drawingml_gradient::position(
-        gradient_path,
-        point,
-        (!shape.is_empty()).then_some(shape.as_slice()),
-      )?;
-      let color = super::drawingml_gradient::sample(&stops, position);
+      let color = ramp.color_at(point, &shape);
       composite_straight_rgba_over_pixmap(
         pixmap,
         x,
@@ -7006,15 +7713,23 @@ mod tests {
         path.close_path();
       }
     }
-    let indexed = super::ExactPathWinding::new(&path);
-    assert!(!indexed.buckets.is_empty());
+    let edges = super::winding::ScanEdges::new(&path);
+    let mut crossings = Vec::new();
     for y in -40..160 {
-      for x in -40..180 {
-        let x = f64::from(x) / 4.0;
-        let y = f64::from(y) / 4.0;
-        for y in [y.next_down(), y, y.next_up()] {
-          let point = Point::new(x, y);
-          assert_eq!(indexed.winding(point), path.winding(point), "{point:?}");
+      let y = f64::from(y) / 4.0;
+      for y in [y.next_down(), y, y.next_up()] {
+        for origin in [-10.0, -9.75, -9.5, -9.25] {
+          edges.crossings(y, origin, 55, &mut crossings);
+          let mut next = 0;
+          let mut winding = 0;
+          for column in 0..55 {
+            while next < crossings.len() && crossings[next].0 == column {
+              winding += crossings[next].1;
+              next += 1;
+            }
+            let point = Point::new(origin + column as f64, y);
+            assert_eq!(winding, path.winding(point), "{point:?}");
+          }
         }
       }
     }
@@ -7032,6 +7747,8 @@ mod tests {
     let rectangle = RectItem {
       bounds: rect(1.0, 1.0, 12.0, 12.0),
       fill: Fill::Texture(Box::new(crate::common::TextureFill {
+        transform: Default::default(),
+        alt_text: None,
         bytes: png.into(),
         content_type: Some("image/png".into()),
         tile_size: crate::common::Size {
@@ -7992,6 +8709,7 @@ mod tests {
         bounds,
         offset,
         density,
+        true,
       )
     };
     let zero = sample(Some(0.0));
@@ -8029,6 +8747,33 @@ mod tests {
     }
     assert!(render(&zero, surface, (f32::NAN, 0.0), 1.0).is_none());
     assert!(render(&zero, rect(0.0, 0.0, 100_000.0, 100_000.0), (0.0, 0.0), 1.0).is_none());
+  }
+
+  #[test]
+  fn scan_boundaries_include_diagonal_and_off_surface_neighbors() {
+    for pattern in 0_u16..512 {
+      let mut scan = tiny_skia::Mask::new(3, 3).unwrap();
+      for (i, value) in scan.data_mut().iter_mut().enumerate() {
+        *value = if pattern & (1 << i) == 0 { 0 } else { 255 };
+      }
+      let mut flags = tiny_skia::Mask::new(3, 3).unwrap();
+      super::mark_scan_boundaries(&scan, &mut flags);
+      for (i, flag) in flags.data().iter().enumerate() {
+        let expected = (-1..=1).any(|dy| {
+          (-1..=1).any(|dx| {
+            let x = (i % 3) as i32 + dx;
+            let y = (i / 3) as i32 + dy;
+            let neighbor = if (0..3).contains(&x) && (0..3).contains(&y) {
+              scan.data()[(y * 3 + x) as usize]
+            } else {
+              0
+            };
+            neighbor != scan.data()[i]
+          })
+        });
+        assert_eq!(*flag != 0, expected, "pattern {pattern}, sample {i}");
+      }
+    }
   }
 
   #[test]
@@ -8750,7 +9495,7 @@ mod tests {
     }));
 
     let mut fill_layer = Vec::new();
-    collect_source_layer_item(&item, SourceLayer::Fill, &mut fill_layer).unwrap();
+    collect_source_layer_item(&item, SourceLayer::Fill, &mut fill_layer);
     let DisplayItem::Text(fill_text) = &fill_layer[0] else {
       panic!("text fill source must remain a text item");
     };
@@ -8916,7 +9661,7 @@ mod tests {
     }
 
     let mut line_layer = Vec::new();
-    collect_source_layer_item(&item, SourceLayer::Line, &mut line_layer).unwrap();
+    collect_source_layer_item(&item, SourceLayer::Line, &mut line_layer);
     let DisplayItem::Text(line_text) = &line_layer[0] else {
       panic!("text line source must remain a text item");
     };
@@ -9092,7 +9837,7 @@ mod tests {
       super::static_3d_text_material_opacities(&item),
       (Some(f32::from(item.color.a) / 255.0), Some(153.0 / 255.0))
     );
-    assert_eq!(super::uniform_static_3d_text_paint_opacity(&item), None);
+    assert_eq!(super::uniform_unstroked_text_opacity(&item), None);
 
     // [MS-DOCX] makes an omitted alignment centered, so only half of the
     // authored two-point line lies inside the physical glyph face.

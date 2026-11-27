@@ -43,6 +43,7 @@ pub enum BorderCompoundPattern {
   ThinThickThinSmallGap,
   ThinThickMediumGap,
   ThickThinMediumGap,
+  ThinThickThinMediumGap,
   ThinThickLargeGap,
   ThickThinLargeGap,
   ThreeDEmboss,
@@ -60,12 +61,13 @@ pub enum BorderDashPattern {
   DashDotDot,
   /// Groups of five and one diagonal strokes, rather than a dash array.
   DashDotStroked,
+  Wave,
 }
 
 impl BorderDashPattern {
   pub(crate) fn common_dash(self, width_pt: f32) -> Option<Vec<common::Pt>> {
     let multipliers: &[f32] = match self {
-      Self::Solid | Self::DashDotStroked => return None,
+      Self::Solid | Self::DashDotStroked | Self::Wave => return None,
       Self::Dotted => &[1.0, 1.0],
       Self::Dashed => &[3.0, 1.0],
       // Word's fixed-format writer emits a 0.5 pt dashSmallGap border as a
@@ -206,11 +208,11 @@ pub struct TextStyle {
   pub east_asia_font_pitch: Option<ooxmlsdk_fonts::FontPitch>,
   pub complex_font_pitch: Option<ooxmlsdk_fonts::FontPitch>,
   pub font_size_pt: f32,
-  /// DrawingML em size before PowerPoint's fixed-output 600-DPI font-size
-  /// quantization. Character effects use this authored/scaled size when
-  /// selecting their intermediate raster density, independently of the
-  /// quantized size used for glyph layout.
-  pub(crate) drawingml_effect_font_size_pt: Option<f32>,
+  /// Fitted DrawingML em before printer-grid rounding, used by kerning,
+  /// text measurement and character effects.
+  pub(crate) drawingml_nominal_font_size_pt: Option<f32>,
+  /// A generated character bullet has its own font cell for DrawingML effects.
+  pub(crate) drawingml_character_bullet: bool,
   pub complex_font_size_pt: Option<f32>,
   /// Complex-script formatting selected by WordprocessingML `w:cs`.
   /// `None` leaves script selection to the Unicode content.
@@ -261,9 +263,11 @@ pub struct TextStyle {
   /// Used for GDI `ExtTextOut` replacement layers and Word tab leaders whose
   /// device advances must remain independent of the rounded paint font size.
   pub(crate) semantic_character_advances_pt: Option<Arc<[f32]>>,
-  /// The cell's GDI paint advances use Office PDF integer-width text arrays.
+  /// The measured paint advances use Office PDF integer-width text arrays.
   /// Other semantic advance owners, such as VML and rotated text, stay separate.
   pub(crate) office_text_array: bool,
+  /// Word replays chart text origins through the page device after pagination.
+  pub(crate) word_chart_text: bool,
   pub(crate) shaping_context: Option<Arc<common::TextShapingContext>>,
   pub(crate) kashida_expansions: Option<Arc<[common::KashidaExpansion]>>,
   pub(crate) wordprocessing_kashida: Option<Arc<common::WordprocessingKashida>>,
@@ -307,6 +311,7 @@ pub struct TextStyle {
   /// Import isolates literal portions so preserving their glyphs cannot expose
   /// unrelated default-ignorable characters in the same shaping buffer.
   pub wordprocessingml_literal_soft_hyphen: bool,
+  pub powerpoint_font_mode: common::PowerPointFontMode,
   /// Use Word's missing-Han policy for a logical font without CJK charsets.
   /// DrawingML also uses rFonts-like slots, with a separate fallback policy.
   pub wordprocessingml_han_fallback: bool,
@@ -323,6 +328,8 @@ pub struct TextStyle {
   /// Completed-line terminal byte index and independent compression ratio.
   /// Its glyph origin is preserved independently of internal punctuation.
   pub wordprocessing_terminal_punctuation: Option<(usize, f32)>,
+  /// Natural kerning at the next source run, attached to its preceding punctuation cell.
+  pub wordprocessing_paired_punctuation_em: f32,
   /// Completed-line character adjustments, including negative trailing
   /// side-bearing compression for hanging punctuation.
   pub wordprocessing_justification_expansion_pt: Option<Arc<[f32]>>,
@@ -333,6 +340,8 @@ pub struct TextStyle {
   /// Word paragraph-frame writing uses vertical cells for curly quotation
   /// marks, independently of the glyph's painted sideways orientation.
   pub wordprocessingml_vertical_punctuation: bool,
+  /// Printer advance from the first upright glyph in this vertical font run.
+  pub wordprocessing_upright_run_offset_pt: f32,
   /// Apply WordprocessingML's document-level half-width/full-width space
   /// balancing compatibility rule before line justification.
   pub wordprocessingml_balance_single_byte_double_byte_width: bool,
@@ -425,6 +434,8 @@ pub struct TextStyle {
   pub uppercase: bool,
   pub small_caps: bool,
   pub hidden: bool,
+  /// Word style separator (w:specVanish), resolved for paragraph marks.
+  pub(crate) wordprocessingml_spec_vanish: Option<bool>,
   pub rotation_deg: f32,
   pub color: RgbColor,
   /// Ordinary WML color before w14 replaces visible paint. None denotes an
@@ -441,10 +452,29 @@ pub struct TextStyle {
   pub outline_opacity: f32,
   pub outline_width_pt: f32,
   pub highlight: Option<RgbColor>,
+  pub wordprocessing_highlight_limit_pt: Option<f32>,
+  /// Logical UTF-8 end of the underline on a Word line-final text portion.
+  pub wordprocessing_underline_end: Option<usize>,
+  pub(crate) wordprocessing_underline_color_set: bool,
   pub underline_color: Option<RgbColor>,
+  /// Absent or uLnTx follows the final glyph outline after run inheritance.
+  pub(crate) drawingml_underline_outline: Option<Arc<ooxmlsdk::schemas::a::Outline>>,
+  pub(crate) drawingml_underline_fill: Option<Arc<common::Fill<'static>>>,
 }
 
 impl TextStyle {
+  pub(crate) fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    if self.wordprocessingml_font_slots && !self.wordprocessingml_vertical_punctuation {
+      self
+        .east_asia_language
+        .as_deref()
+        .map(common::WordprocessingTextLanguage::from_tag)
+        .unwrap_or_default()
+    } else {
+      common::WordprocessingTextLanguage::Unknown
+    }
+  }
+
   fn cjk_punctuation_language_enabled(&self) -> bool {
     !self.wordprocessingml_font_slots
       || self.east_asia_language.as_deref().is_none_or(|language| {
@@ -487,21 +517,32 @@ impl TextStyle {
       && self.wordprocessingml_font_slots
       && !self.wordprocessingml_vertical_punctuation
       && self.east_asia_language.as_deref().is_none_or(|language| {
-        let mut subtags = language.split(['-', '_']);
-        let primary = subtags.next().unwrap_or_default();
-        primary.eq_ignore_ascii_case("ja")
-          || (primary.eq_ignore_ascii_case("zh")
-            && !subtags.any(|subtag| {
-              ["Hant", "TW", "HK", "MO"]
-                .iter()
-                .any(|value| subtag.eq_ignore_ascii_case(value))
-            }))
+        matches!(
+          common::WordprocessingTextLanguage::from_tag(language),
+          common::WordprocessingTextLanguage::SimplifiedChinese
+            | common::WordprocessingTextLanguage::Japanese
+        )
       })
     {
       self.cjk_punctuation_compression_ratio
     } else {
       0.0
     }
+  }
+
+  pub(crate) fn realized_kerning_minimum_size_pt(&self) -> Option<f32> {
+    let minimum = self.kerning_minimum_size_pt?;
+    if let Some(nominal) = self.drawingml_nominal_font_size_pt {
+      // PowerPoint compares the fitted point size before rounding glyphs to
+      // its printer grid. A 32 pt run paints at 32.04 pt but does not meet
+      // a 32.01 pt threshold. Keep the authored minimum whenever it gives
+      // the same decision to the layout and PDF shapers.
+      let enabled = crate::fonts::font_size_reaches_kerning_minimum(nominal, minimum);
+      if enabled != crate::fonts::font_size_reaches_kerning_minimum(self.font_size_pt, minimum) {
+        return Some(if enabled { 0.0 } else { f32::INFINITY });
+      }
+    }
+    Some(minimum)
   }
 
   pub(crate) fn effective_wordprocessing_punctuation_spacing(&self) -> bool {
@@ -568,7 +609,8 @@ impl Default for TextStyle {
       east_asia_font_pitch: None,
       complex_font_pitch: None,
       font_size_pt: 11.0,
-      drawingml_effect_font_size_pt: None,
+      drawingml_nominal_font_size_pt: None,
+      drawingml_character_bullet: false,
       complex_font_size_pt: None,
       complex_script: None,
       right_to_left: None,
@@ -589,6 +631,7 @@ impl Default for TextStyle {
       wordprocessing_tab_leader_span: None,
       semantic_character_advances_pt: None,
       office_text_array: false,
+      word_chart_text: false,
       shaping_context: None,
       kashida_expansions: None,
       wordprocessing_kashida: None,
@@ -610,16 +653,19 @@ impl Default for TextStyle {
       wordprocessingml_complex_numbering: false,
       wordprocessingml_no_break_hyphen: false,
       wordprocessingml_literal_soft_hyphen: false,
+      powerpoint_font_mode: common::PowerPointFontMode::Default,
       wordprocessingml_han_fallback: false,
       wordprocessingml_symbol_fallback: false,
       wordprocessingml_cjk_line_metrics: false,
       wordprocessingml_no_leading: false,
       cjk_punctuation_compression_ratio: 0.0,
       wordprocessing_terminal_punctuation: None,
+      wordprocessing_paired_punctuation_em: 0.0,
       wordprocessing_justification_expansion_pt: None,
       wordprocessingml_legacy_punctuation_spacing: false,
       wordprocessingml_punctuation_spacing: false,
       wordprocessingml_vertical_punctuation: false,
+      wordprocessing_upright_run_offset_pt: 0.0,
       wordprocessingml_balance_single_byte_double_byte_width: false,
       wordprocessingml_balanced_space_portion: false,
       wordprocessingml_math_run: false,
@@ -655,6 +701,7 @@ impl Default for TextStyle {
       uppercase: false,
       small_caps: false,
       hidden: false,
+      wordprocessingml_spec_vanish: None,
       rotation_deg: 0.0,
       color: RgbColor { r: 0, g: 0, b: 0 },
       wordprocessing_run_color: None,
@@ -665,7 +712,12 @@ impl Default for TextStyle {
       outline_opacity: 1.0,
       outline_width_pt: 0.0,
       highlight: None,
+      wordprocessing_highlight_limit_pt: None,
+      wordprocessing_underline_end: None,
+      wordprocessing_underline_color_set: false,
       underline_color: None,
+      drawingml_underline_outline: None,
+      drawingml_underline_fill: None,
     }
   }
 }
@@ -896,7 +948,7 @@ pub(crate) enum PageItem {
   Image(ImageItem),
   Group {
     mask: Option<ImageItem>,
-    clip: Option<common::Rect>,
+    clip: Option<common::GroupClip>,
     transform: Option<common::Transform>,
     blend_mode: common::BlendMode,
     opacity: f32,
@@ -908,15 +960,21 @@ pub(crate) enum PageItem {
   Line(LineItem),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DrawingmlTextEffectAnchor {
+  pub bounds: common::Rect,
+  /// Height above the baseline of the largest natural font cell on the line.
+  pub ascent_pt: f32,
+  pub compatible_line_spacing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TextItem {
   pub x_pt: f32,
   pub y_pt: f32,
   pub line_height_pt: f32,
-  /// Logical bounds of the complete laid-out DrawingML line whose character
-  /// cell controls run-level effect alignment. Glyph ink remains the effect
-  /// source; this rectangle is only the scale/skew/offset anchor.
-  pub drawingml_text_effect_anchor: Option<common::Rect>,
+  /// Character effects share the logical bounds and font metrics of their physical line.
+  pub drawingml_text_effect_anchor: Option<DrawingmlTextEffectAnchor>,
   pub paint_clip: Option<common::Rect>,
   pub page_culling_bounds: Option<common::Rect>,
   pub discard_if_horizontally_clipped: bool,
@@ -1037,9 +1095,11 @@ pub(crate) fn common_page_setup(setup: PageSetup) -> common::PageSetup {
 }
 
 pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> {
+  let kerning_minimum_size = style.realized_kerning_minimum_size_pt().map(common::Pt);
   let wordprocessing_emphasis = style.resolved_wordprocessing_emphasis();
   let cjk_punctuation_compression_ratio = style.effective_cjk_punctuation_compression_ratio();
   let cjk_bracket_compression_ratio = style.effective_cjk_bracket_compression_ratio();
+  let wordprocessingml_punctuation_language = style.wordprocessingml_punctuation_language();
   let cjk_quotation_compression_ratio = style.effective_cjk_quotation_compression_ratio();
   let wordprocessingml_punctuation_spacing = style.effective_wordprocessing_punctuation_spacing();
   let wordprocessingml_bracket_spacing = style.effective_wordprocessing_bracket_spacing();
@@ -1114,7 +1174,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessing_nominal_control_metrics: style.wordprocessing_nominal_control_metrics,
     complex_bold: style.complex_bold,
     complex_italic: style.complex_italic,
-    kerning_minimum_size: style.kerning_minimum_size_pt.map(common::Pt),
+    kerning_minimum_size,
     ligatures: style.ligatures,
     open_type_features: style.open_type_features,
     horizontal_scale: style.horizontal_scale,
@@ -1123,6 +1183,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessing_tab_leader: style.wordprocessing_tab_leader,
     semantic_character_advances_pt: style.semantic_character_advances_pt,
     office_text_array: style.office_text_array,
+    word_chart_text: style.word_chart_text,
     shaping_context: style.shaping_context,
     kashida_expansions: style.kashida_expansions,
     wordprocessing_kashida: style.wordprocessing_kashida,
@@ -1142,6 +1203,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessingml_no_break_hyphen: style.wordprocessingml_no_break_hyphen,
     wordprocessingml_literal_soft_hyphen: style.wordprocessingml_literal_soft_hyphen,
     wordprocessingml_bitmap_revisions: style.wordprocessingml_bitmap_revisions.clone(),
+    powerpoint_font_mode: style.powerpoint_font_mode,
     wordprocessingml_han_fallback: style.wordprocessingml_han_fallback,
     wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback,
     wordprocessingml_cjk_line_metrics: style.wordprocessingml_cjk_line_metrics,
@@ -1149,7 +1211,9 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     cjk_punctuation_compression_ratio,
     cjk_bracket_compression_ratio,
     cjk_quotation_compression_ratio,
+    wordprocessingml_punctuation_language,
     wordprocessing_terminal_punctuation: style.wordprocessing_terminal_punctuation,
+    wordprocessing_paired_punctuation_em: style.wordprocessing_paired_punctuation_em,
     wordprocessing_justification_expansion_pt: style
       .wordprocessing_justification_expansion_pt
       .clone(),
@@ -1157,6 +1221,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessingml_punctuation_spacing,
     wordprocessingml_bracket_spacing,
     wordprocessingml_vertical_punctuation: style.wordprocessingml_vertical_punctuation,
+    wordprocessing_upright_run_offset_pt: style.wordprocessing_upright_run_offset_pt,
     wordprocessingml_balance_single_byte_double_byte_width: style
       .wordprocessingml_balance_single_byte_double_byte_width,
     wordprocessingml_balanced_space_portion: style.wordprocessingml_balanced_space_portion,
@@ -1180,6 +1245,8 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
       .map(|color| common_rgb(color, style.outline_opacity)),
     outline_width: common::Pt(style.outline_width_pt),
     highlight: style.highlight.map(|color| common_rgb(color, 1.0)),
+    wordprocessing_highlight_limit_pt: style.wordprocessing_highlight_limit_pt,
+    wordprocessing_underline_end: style.wordprocessing_underline_end,
     underline_color: style.underline_color.map(|color| common_rgb(color, 1.0)),
   }
 }
@@ -1307,5 +1374,25 @@ mod tests {
     );
     assert_eq!(drawingml_kerning_minimum_size_pt(Some(1200)), Some(12.0));
     assert_eq!(drawingml_kerning_minimum_size_pt(Some(6601)), Some(66.01));
+  }
+
+  #[test]
+  fn drawingml_kerning_compares_nominal_size_before_printer_rounding() {
+    use crate::fonts::FontStyleRef;
+
+    for (nominal, painted, minimum, expected) in [
+      (32.0, 32.04, 32.0, true),
+      (32.0, 32.04, 32.01, false),
+      (16.0, 15.96, 16.0, true),
+    ] {
+      let layout = TextStyle {
+        font_size_pt: painted,
+        drawingml_nominal_font_size_pt: Some(nominal),
+        kerning_minimum_size_pt: Some(minimum),
+        ..Default::default()
+      };
+      assert_eq!(layout.kerning_enabled(), expected);
+      assert_eq!(common_text_style(layout).kerning_enabled(), expected);
+    }
   }
 }

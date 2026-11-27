@@ -22,6 +22,93 @@ pub(super) struct Line<'a> {
   pub simple_latin_glyphs: bool,
 }
 
+/// A generated number has its own RTL paragraph direction. Latin words keep
+/// their Western face and size. At the RTL edge a decimal digit keeps its
+/// Western face but takes szCs, while punctuation takes both the cs face and
+/// size. Resolve the whole label so internal punctuation stays with its word.
+pub(super) fn for_each_numbering_font_run(
+  label: &str,
+  style: &super::TextStyle,
+  paragraph_bidi: bool,
+  mut visit: impl FnMut(&str, &super::TextStyle),
+) {
+  if !paragraph_bidi
+    || label.is_empty()
+    || !style.wordprocessingml_font_slots
+    || label
+      .chars()
+      .any(|ch| ('\u{f000}'..='\u{f0ff}').contains(&ch))
+  {
+    visit(label, style);
+    return;
+  }
+  let bidi = BidiInfo::new(label, Some(Level::rtl()));
+  let mut start = 0;
+  for end in label
+    .char_indices()
+    .map(|(offset, _)| offset)
+    .skip(1)
+    .chain([label.len()])
+  {
+    if end < label.len() && bidi.levels[end] == bidi.levels[start] {
+      continue;
+    }
+    let run = &label[start..end];
+    let rtl = bidi.levels[start].is_rtl();
+    let numeric = !rtl
+      && run
+        .chars()
+        .any(|ch| matches!(bidi_class(ch), BidiClass::EN | BidiClass::AN))
+      && !run.chars().any(|ch| bidi_class(ch) == BidiClass::L);
+    let mut resolved = style.clone();
+    resolved.wordprocessingml_complex_numbering = false;
+    resolved.right_to_left = None;
+    resolved.complex_script = Some(rtl || numeric);
+    resolved.wordprocessingml_resolved_font_slot = if rtl || (numeric && !run.is_ascii()) {
+      Some(ooxmlsdk_fonts::WordprocessingFontSlot::ComplexScript)
+    } else if numeric {
+      Some(ooxmlsdk_fonts::WordprocessingFontSlot::Ascii)
+    } else {
+      None
+    };
+    if rtl
+      && run.chars().any(|ch| {
+        !ch.is_ascii() && bidi_class(ch) != BidiClass::AL && bidi_class(ch) != BidiClass::R
+      })
+    {
+      // Fullwidth stops keep their East Asian slot. For ambiguous symbols
+      // the level's East Asian hint takes effect when its rPr enables rtl.
+      // Keep szCs independently of the face selected by the script table.
+      let mut options = crate::fonts::script_scan_options(style, false);
+      options.wordprocessingml_resolved_font_slot = None;
+      options.wordprocessingml_complex_font_override = false;
+      options.wordprocessingml_rtl_font_override = false;
+      if style.right_to_left != Some(true) {
+        options.wordprocessingml_font_hint = None;
+      }
+      for part in ooxmlsdk_fonts::script_direction_runs_with_options(
+        run,
+        ooxmlsdk_fonts::FontSize(style.font_size_pt),
+        options,
+      ) {
+        resolved.wordprocessingml_resolved_font_slot = Some(
+          if part.wordprocessingml_font_slot
+            == Some(ooxmlsdk_fonts::WordprocessingFontSlot::EastAsia)
+          {
+            ooxmlsdk_fonts::WordprocessingFontSlot::EastAsia
+          } else {
+            ooxmlsdk_fonts::WordprocessingFontSlot::ComplexScript
+          },
+        );
+        visit(&run[part.text_range], &resolved);
+      }
+    } else {
+      visit(run, &resolved);
+    }
+    start = end;
+  }
+}
+
 impl Analysis {
   pub fn for_paragraph(
     paragraph: &crate::docx::Paragraph,

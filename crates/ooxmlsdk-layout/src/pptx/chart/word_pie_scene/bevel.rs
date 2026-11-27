@@ -80,17 +80,7 @@ fn profile(w: f64, h: f64, thickness: f64, bottom: bool) -> Option<Vec<Ring>> {
     parameters
       .into_iter()
       .map(|t| {
-        let t = f64::from(t);
-        let s = 1.0 - t;
-        let [p0, p1, p2, p3] = points;
-        let p: [f64; 2] = std::array::from_fn(|i| {
-          s.powi(3) * p0[i] + 3.0 * s * s * t * p1[i] + 3.0 * s * t * t * p2[i] + t.powi(3) * p3[i]
-        });
-        let tangent: [f64; 2] = std::array::from_fn(|i| {
-          3.0 * s * s * (p1[i] - p0[i])
-            + 6.0 * s * t * (p2[i] - p1[i])
-            + 3.0 * t * t * (p3[i] - p2[i])
-        });
+        let (p, tangent) = crate::common::drawingml_3d::sample_cubic_profile(points, f64::from(t));
         let length = tangent[0].hypot(tangent[1]);
         Ring {
           radius: if bottom { 1.0 - w + p[0] } else { 1.0 - p[0] },

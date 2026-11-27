@@ -140,7 +140,7 @@ impl PrintStatistics {
     let value = self
       .values
       .get(index)
-      .filter(|value| value.instruction == instruction)?;
+      .filter(|value| value.instruction.trim() == instruction.trim())?;
     let tokens = field_instruction_tokens(instruction);
     let switches = if tokens[0].eq_ignore_ascii_case("INFO") {
       &tokens[2..]

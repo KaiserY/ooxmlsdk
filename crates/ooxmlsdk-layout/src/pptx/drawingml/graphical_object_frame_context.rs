@@ -7,6 +7,7 @@ use super::shape::{
 };
 use super::table::TableProperties;
 use crate::docx::ImageCrop;
+use crate::pptx::shape_group_context::picture_source_crop;
 use crate::pptx::slide::SlidePersist;
 
 const PML_OLE_URI: &str = "http://schemas.openxmlformats.org/presentationml/2006/ole";
@@ -29,6 +30,7 @@ impl GraphicalObjectFrameContext {
     graphic_data: &a::GraphicData,
     slide_persist: &SlidePersist,
     shape: &mut Shape,
+    fallback: Option<&p::OleObject>,
   ) {
     // GraphicalObjectFrameContext dispatches graphicData by URI, while the
     // PPT parent handles ext drawings at p:graphicFrame end.
@@ -42,11 +44,29 @@ impl GraphicalObjectFrameContext {
       DML_MODEL3D_URI => GraphicDataKind::Model3D,
       _ => GraphicDataKind::Unsupported,
     };
-    let record = graphic_data_record(graphic_data, kind, slide_persist);
+    let selected = graphic_data
+      .graphic_data_choice
+      .iter()
+      .find_map(|choice| match choice {
+        a::GraphicDataChoice::POleObject(object) => Some(object.as_ref()),
+        _ => None,
+      });
+    let fallback = fallback.filter(|object| {
+      selected
+        .and_then(|active| active.id.as_ref())
+        .is_none_or(|id| object.id.as_ref() == Some(id))
+    });
+    let ole = selected.or(fallback);
+    let id = ole
+      .and_then(|object| object.id.as_ref())
+      .or_else(|| fallback.and_then(|object| object.id.as_ref()));
+    let record = graphic_data_record(graphic_data, kind, slide_persist, ole, id);
     shape.set_graphic_data_record(record);
     if kind == GraphicDataKind::Ole
       && shape.picture.is_none()
-      && let Some(picture) = ole_preview_picture(graphic_data)
+      && let Some(picture) = selected
+        .and_then(|object| object.picture.as_deref())
+        .or_else(|| fallback.and_then(|object| object.picture.as_deref()))
       && let Some(preview) = picture_record(picture, slide_persist)
     {
       shape.picture = Some(preview);
@@ -86,6 +106,8 @@ fn graphic_data_record(
   graphic_data: &a::GraphicData,
   kind: GraphicDataKind,
   slide_persist: &SlidePersist,
+  ole: Option<&p::OleObject>,
+  relationship_id: Option<&String>,
 ) -> GraphicDataRecord {
   let mut record = GraphicDataRecord {
     uri: graphic_data.uri.clone(),
@@ -100,12 +122,16 @@ fn graphic_data_record(
     diagram_layout_resource: None,
     diagram_style_resource: None,
     diagram_color_resource: None,
+    legacy_drawing_shape_id: None,
     ole_object: None,
     ole_binary_resource: None,
     embedded_package_resource: None,
   };
   for choice in &graphic_data.graphic_data_choice {
     match choice {
+      a::GraphicDataChoice::LegacyDrawing(drawing) => {
+        record.legacy_drawing_shape_id = Some(drawing.shape_id.clone());
+      }
       a::GraphicDataChoice::Model3D(model) => {
         record.model3d_object_viewport_emu = match model.model3_d_choice1.as_ref() {
           Some(am3d::Model3DChoice::ObjectViewport(viewport)) => Some(viewport.viewport_sz),
@@ -154,32 +180,32 @@ fn graphic_data_record(
           .get(&relationship_ids.color_part)
           .cloned();
       }
-      a::GraphicDataChoice::POleObject(ole_object) => {
-        record.ole_object = Some(OleObjectRecord {
-          shape_id: ole_object.shape_id.clone(),
-          relationship_id: ole_object.id.clone(),
-          name: ole_object.name.clone(),
-          prog_id: ole_object.prog_id.clone(),
-          image_width: ole_object.image_width,
-          image_height: ole_object.image_height,
-          show_as_icon: ole_object
-            .show_as_icon
-            .as_ref()
-            .is_some_and(|value| value.as_bool()),
-          ole_object_choice: ole_object.ole_object_choice.clone(),
-        });
-        if let Some(relationship_id) = &ole_object.id {
-          record.ole_binary_resource = slide_persist
-            .embedded_object_resources
-            .get(relationship_id)
-            .cloned();
-          record.embedded_package_resource = slide_persist
-            .embedded_package_resources
-            .get(relationship_id)
-            .cloned();
-        }
-      }
       _ => {}
+    }
+  }
+  if let Some(ole_object) = ole {
+    record.ole_object = Some(OleObjectRecord {
+      shape_id: ole_object.shape_id.clone(),
+      relationship_id: relationship_id.cloned(),
+      name: ole_object.name.clone(),
+      prog_id: ole_object.prog_id.clone(),
+      image_width: ole_object.image_width,
+      image_height: ole_object.image_height,
+      show_as_icon: ole_object
+        .show_as_icon
+        .as_ref()
+        .is_some_and(|value| value.as_bool()),
+      ole_object_choice: ole_object.ole_object_choice.clone(),
+    });
+    if let Some(relationship_id) = relationship_id {
+      record.ole_binary_resource = slide_persist
+        .embedded_object_resources
+        .get(relationship_id)
+        .cloned();
+      record.embedded_package_resource = slide_persist
+        .embedded_package_resources
+        .get(relationship_id)
+        .cloned();
     }
   }
   record
@@ -241,16 +267,6 @@ fn model3d_blip_choice(choice: &am3d::BlipChoice) -> a::BlipChoice {
   }
 }
 
-fn ole_preview_picture(graphic_data: &a::GraphicData) -> Option<&p::Picture> {
-  graphic_data
-    .graphic_data_choice
-    .iter()
-    .find_map(|choice| match choice {
-      a::GraphicDataChoice::POleObject(ole_object) => ole_object.picture.as_deref(),
-      _ => None,
-    })
-}
-
 fn picture_record(picture: &p::Picture, slide_persist: &SlidePersist) -> Option<PictureRecord> {
   let blip_fill = picture.blip_fill.as_deref()?;
   let blip = blip_fill.blip.as_ref()?;
@@ -264,48 +280,9 @@ fn picture_record(picture: &p::Picture, slide_persist: &SlidePersist) -> Option<
     embed_relationship_id: blip.embed.clone(),
     link_relationship_id: blip.link.clone(),
     compression_state: blip.compression_state,
-    crop: image_crop_from_source_rectangle(blip_fill.source_rectangle.as_ref()),
+    crop: picture_source_crop(blip_fill),
     blip_choices: blip.blip_choice.clone(),
     image_resource,
     empty_blip_fill,
   })
-}
-
-fn image_crop_from_source_rectangle(rect: Option<&a::SourceRectangle>) -> ImageCrop {
-  let Some(rect) = rect else {
-    return ImageCrop::default();
-  };
-  let left = rect
-    .left
-    .as_ref()
-    .map(|value| value.as_ratio() as f32)
-    .unwrap_or(0.0)
-    .max(0.0);
-  let top = rect
-    .top
-    .as_ref()
-    .map(|value| value.as_ratio() as f32)
-    .unwrap_or(0.0)
-    .max(0.0);
-  let right = rect
-    .right
-    .as_ref()
-    .map(|value| value.as_ratio() as f32)
-    .unwrap_or(0.0)
-    .max(0.0);
-  let bottom = rect
-    .bottom
-    .as_ref()
-    .map(|value| value.as_ratio() as f32)
-    .unwrap_or(0.0)
-    .max(0.0);
-  if left + right >= 1.0 || top + bottom >= 1.0 {
-    return ImageCrop::default();
-  }
-  ImageCrop {
-    left,
-    top,
-    right,
-    bottom,
-  }
 }

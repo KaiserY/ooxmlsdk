@@ -1,3 +1,15 @@
+mod circular_connector;
+mod composite;
+mod font_height;
+mod hierarchy;
+mod linear;
+mod linear_nested;
+mod linear_overlay;
+mod radial;
+mod snake;
+
+use radial::{fit_radial_spokes, has_radial_spokes, radial_label_scale};
+
 use std::collections::{HashMap, HashSet};
 
 use kurbo::Affine;
@@ -6,7 +18,7 @@ use ooxmlsdk::schemas::{
   schemas_openxmlformats_org_drawingml_2006_diagram as dgm,
   schemas_openxmlformats_org_drawingml_2006_main as a,
 };
-use ooxmlsdk::simple_type::Coordinate32Value;
+use ooxmlsdk::simple_type::{Coordinate32Value, CoordinateValue};
 
 use crate::common::{
   DrawingPath, drawingml_custom_geometry, drawingml_geometry, drawingml_preset_data,
@@ -15,19 +27,30 @@ use crate::common::{
 use crate::model::RgbColor;
 use crate::model::common_point;
 use crate::render::math::text_math_text;
+use crate::units::{MILLIMETERS_PER_INCH, POINTS_PER_INCH, millimeters_to_points};
 
 // LibreOffice DiagramLayoutAtom::layoutShape() synthesizes this DrawingML
 // hanging indent when stBulletLvl turns a SmartArt tx paragraph into a bullet.
-const SMARTART_TX_BULLET_INDENT_EMU: i32 = 285_750;
+pub(crate) const SMARTART_TX_BULLET_INDENT_EMU: i32 = 285_750;
+
+pub(crate) fn smartart_bullet_indent_steps(font_size_hundredths: i32) -> i32 {
+  match font_size_hundredths {
+    ..=1_199 => 1,
+    1_200..=1_599 => 2,
+    1_600..=1_999 => 3,
+    2_000..=2_799 => 4,
+    _ => 5,
+  }
+}
+
 // Microsoft's SmartArt layout documentation defines the default secondary
 // font size used by bulleted lines as 78 percent of the primary font size.
 const SMARTART_DEFAULT_SECONDARY_FONT_SCALE: f32 = 0.78;
-// DrawingML text layout uses a 120 percent line box when the paragraph does
-// not provide an explicit line-spacing value.
-const SMARTART_DEFAULT_LINE_HEIGHT_SCALE: f32 = 1.2;
 // ECMA-376 preset shape adjustments use 100000 as the full guide scale,
 // while diagram layout shape adjustments are stored as normalized doubles.
 const DRAWINGML_ADJUST_FULL_SCALE: f64 = 100_000.0;
+// SmartArt geometry references enter text-inset constraints as millimetres.
+const GEOMETRY_TO_TEXT_MARGIN: f32 = MILLIMETERS_PER_INCH / POINTS_PER_INCH;
 
 #[derive(Clone, Debug)]
 pub struct DiagramShape {
@@ -95,26 +118,51 @@ enum ConnectorPointSet {
 }
 
 impl DiagramShape {
-  pub(crate) fn drawing_paths(&self) -> Option<Vec<DrawingPath>> {
+  pub(crate) fn model_drawing_paths(&self) -> Option<Vec<DrawingPath>> {
     let mut paths = match self
       .shape_properties
       .as_deref()
       .and_then(|properties| properties.shape_properties_choice1.as_ref())
     {
       Some(dgm::ShapePropertiesChoice::PresetGeometry(preset)) => {
-        drawingml_preset_geometry::paths(Some(preset), self.x, self.y, self.width, self.height)?
+        drawingml_preset_geometry::paths(Some(preset), self.x, self.y, self.width, self.height)
       }
       Some(dgm::ShapePropertiesChoice::CustomGeometry(geometry)) => {
-        drawingml_custom_geometry::paths(geometry, self.x, self.y, self.width, self.height)?
+        drawingml_custom_geometry::paths(geometry, self.x, self.y, self.width, self.height)
       }
+      None if self.is_connector => drawingml_preset_geometry::paths_with_quarter_turn_arcs(
+        self.preset_geometry.as_deref()?,
+        self.x,
+        self.y,
+        self.width,
+        self.height,
+      ),
       None => drawingml_preset_geometry::paths(
         Some(self.preset_geometry.as_deref()?),
         self.x,
         self.y,
         self.width,
         self.height,
-      )?,
-    };
+      ),
+    }?;
+    reflect_diagram_paths(
+      &mut paths,
+      self
+        .shape_properties
+        .as_deref()
+        .and_then(|properties| properties.transform2_d.as_deref()),
+      DiagramBounds {
+        x: self.x,
+        y: self.y,
+        width: self.width,
+        height: self.height,
+      },
+    );
+    Some(paths)
+  }
+
+  pub(crate) fn drawing_paths(&self) -> Option<Vec<DrawingPath>> {
+    let mut paths = self.model_drawing_paths()?;
     let transform = Affine::rotate_about(
       f64::from(self.shape_rotation_deg.to_radians()),
       (
@@ -130,6 +178,16 @@ impl DiagramShape {
   }
 
   pub(crate) fn connector_commands(&self) -> Vec<crate::common::PathCommand> {
+    if self
+      .preset_geometry
+      .as_ref()
+      .is_some_and(|g| g.preset == a::ShapeTypeValues::Arc)
+      && let Some(path) = self
+        .drawing_paths()
+        .and_then(|paths| paths.into_iter().find(|p| p.stroke))
+    {
+      return path.commands;
+    }
     let center_x = self.x + self.width / 2.0;
     let center_y = self.y + self.height / 2.0;
     let length = self.width.max(self.height).max(1.0);
@@ -172,7 +230,13 @@ impl DiagramShape {
         let dx = end.0 - start.0;
         let dy = end.1 - start.1;
         let authored_distance = self.connector_bending_distance.min(dx.abs().max(dy.abs()));
-        let (bend1, bend2) = if authored_distance > f32::EPSILON && dy.abs() >= dx.abs() {
+        let (bend1, bend2) = if authored_distance > f32::EPSILON
+          && (dy.abs() >= dx.abs()
+            || matches!(
+              self.connector_begin_points.as_deref(),
+              Some("bCtr" | "tCtr")
+            ) && matches!(self.connector_end_points.as_deref(), Some("bCtr" | "tCtr")))
+        {
           // ECMA-376 defines bendDist from the connector's beginning,
           // independent of whether the routing algorithm chooses the
           // beginning or ending side as its preferred bend point.
@@ -244,7 +308,7 @@ impl DiagramShape {
 
   pub(crate) fn apply_connector_ends(&self, stroke: &mut crate::common::Stroke<'static>) {
     let arrow = crate::common::StrokeEnd {
-      kind: crate::common::StrokeEndKind::Triangle,
+      kind: crate::common::StrokeEndKind::Arrow,
       width: crate::common::StrokeEndSize::Medium,
       length: crate::common::StrokeEndSize::Medium,
     };
@@ -308,6 +372,33 @@ pub(crate) fn drawing_shape_paths(
   properties: &dsp::ShapeProperties,
   bounds: DiagramBounds,
 ) -> Option<Vec<DrawingPath>> {
+  let mut paths = drawing_shape_model_paths(properties, bounds)?;
+  let rotation = properties
+    .transform2_d
+    .as_deref()
+    .and_then(|transform| transform.rotation)
+    .unwrap_or_default() as f64
+    / 60_000.0;
+  if rotation != 0.0 {
+    let transform = Affine::rotate_about(
+      rotation.to_radians(),
+      (
+        f64::from(bounds.x + bounds.width / 2.0),
+        f64::from(bounds.y + bounds.height / 2.0),
+      ),
+    );
+    for path in &mut paths {
+      path.commands =
+        drawingml_geometry::transform_commands(std::mem::take(&mut path.commands), transform);
+    }
+  }
+  Some(paths)
+}
+
+pub(crate) fn drawing_shape_model_paths(
+  properties: &dsp::ShapeProperties,
+  bounds: DiagramBounds,
+) -> Option<Vec<DrawingPath>> {
   let mut paths = match properties.shape_properties_choice1.as_ref()? {
     dsp::ShapePropertiesChoice::PresetGeometry(preset) => drawingml_preset_geometry::paths(
       Some(preset),
@@ -315,29 +406,103 @@ pub(crate) fn drawing_shape_paths(
       bounds.y,
       bounds.width,
       bounds.height,
-    )?,
+    ),
     dsp::ShapePropertiesChoice::CustomGeometry(geometry) => {
-      drawingml_custom_geometry::paths(geometry, bounds.x, bounds.y, bounds.width, bounds.height)?
+      // Saved SmartArt connections commonly omit a:path/@w and @h. Their
+      // coordinates use the source transform's EMU viewport.
+      let viewport = properties
+        .transform2_d
+        .as_deref()
+        .and_then(|transform| transform.extents.as_ref())
+        .map(|extent| (extent.cx.to_emu() as f64, extent.cy.to_emu() as f64));
+      drawingml_custom_geometry::paths_with_source_viewport(
+        geometry,
+        bounds.x,
+        bounds.y,
+        bounds.width,
+        bounds.height,
+        viewport,
+      )
+    }
+  }?;
+  reflect_diagram_paths(&mut paths, properties.transform2_d.as_deref(), bounds);
+  Some(paths)
+}
+
+pub(crate) fn diagram_shape_reflection(
+  transform: Option<&a::Transform2D>,
+  center: kurbo::Point,
+) -> Affine {
+  let Some(transform) = transform else {
+    return Affine::IDENTITY;
+  };
+  let sign = |flip: Option<ooxmlsdk::simple_type::BooleanValue>| {
+    if flip.is_some_and(bool::from) {
+      -1.0
+    } else {
+      1.0
     }
   };
-  let rotation = properties
-    .transform2_d
-    .as_deref()
-    .and_then(|transform| transform.rotation)
-    .unwrap_or_default() as f64
-    / 60_000.0;
-  let transform = Affine::rotate_about(
-    rotation.to_radians(),
-    (
-      f64::from(bounds.x + bounds.width / 2.0),
-      f64::from(bounds.y + bounds.height / 2.0),
-    ),
+  let sx = sign(transform.horizontal_flip);
+  let sy = sign(transform.vertical_flip);
+  Affine::new([
+    sx,
+    0.0,
+    0.0,
+    sy,
+    (1.0 - sx) * center.x,
+    (1.0 - sy) * center.y,
+  ])
+}
+
+fn reflect_diagram_paths(
+  paths: &mut [DrawingPath],
+  transform: Option<&a::Transform2D>,
+  bounds: DiagramBounds,
+) {
+  let center = kurbo::Point::new(
+    f64::from(bounds.x) + f64::from(bounds.width) * 0.5,
+    f64::from(bounds.y) + f64::from(bounds.height) * 0.5,
   );
-  for path in &mut paths {
-    path.commands =
-      drawingml_geometry::transform_commands(std::mem::take(&mut path.commands), transform);
+  let reflection = diagram_shape_reflection(transform, center);
+  if reflection != Affine::IDENTITY {
+    for path in paths {
+      path.commands =
+        drawingml_geometry::transform_commands(std::mem::take(&mut path.commands), reflection);
+    }
   }
-  Some(paths)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiagramFontMargin {
+  factor: f32,
+  font_scale: Option<f32>,
+}
+
+impl DiagramFontMargin {
+  pub(crate) fn points(self, size: f32) -> f32 {
+    self.font_scale.map_or(size, |scale| (size * scale).round()) * self.factor
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SecondaryFontSize {
+  Points(f32),
+  Relative(f32),
+}
+
+impl Default for SecondaryFontSize {
+  fn default() -> Self {
+    Self::Relative(SMARTART_DEFAULT_SECONDARY_FONT_SCALE)
+  }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DiagramBranchText {
+  #[default]
+  Independent,
+  Descendants,
+  RootAndDescendants,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -345,15 +510,35 @@ pub struct DiagramTextBody {
   pub body_properties: Option<Box<a::BodyProperties>>,
   pub list_style: Option<Box<a::ListStyle>>,
   pub auto_fit: bool,
+  pub(crate) layout_font_fixed: bool,
+  pub(crate) maximum_layout_font_size_pt: Option<f32>,
+  branch_text: DiagramBranchText,
   /// Insets resolved from font-size constraints must follow the fitted font;
   /// authored point/shape-relative distances retain their own owners.
-  pub font_scaled_insets: [bool; 4],
+  pub fitted_margins: [Option<DiagramFontMargin>; 4],
   pub paragraphs: Vec<DiagramTextParagraph>,
   custom_text: bool,
   descendant_text: bool,
 }
 
 impl DiagramTextBody {
+  pub(crate) fn uses_font_based_bullet_indent(&self, paragraph: &DiagramTextParagraph) -> bool {
+    self.branch_text != DiagramBranchText::Independent && paragraph.descendant_text
+  }
+
+  fn set_missing_layout_inset(&mut self, target: dgm::ConstraintValues, length_pt: f32) {
+    use dgm::ConstraintValues as C;
+    let body = self.body_properties.get_or_insert_with(Default::default);
+    let inset = match target {
+      C::LeftMargin => &mut body.left_inset,
+      C::TopMargin => &mut body.top_inset,
+      C::RightMargin => &mut body.right_inset,
+      C::BottomMargin => &mut body.bottom_inset,
+      _ => return,
+    };
+    inset.get_or_insert(Coordinate32Value::Emu(points_to_emu(length_pt)));
+  }
+
   pub fn is_empty(&self) -> bool {
     self.paragraphs.iter().all(DiagramTextParagraph::is_empty)
   }
@@ -386,29 +571,43 @@ impl DiagramTextBody {
     let Some(text_body) = point.text_body.as_deref() else {
       return;
     };
-    if text_body
-      .paragraph
-      .first()
-      .is_none_or(|paragraph| paragraph.paragraph_choice.is_empty())
+    // Empty semantic paragraphs still occupy a line in a multi-point
+    // text body. Presentation and transition points can also carry an
+    // empty placeholder paragraph, which has no semantic line of its own.
+    if text_body.paragraph.is_empty()
+      || (!matches!(
+        point.r#type.unwrap_or_default(),
+        dgm::PointValues::Node | dgm::PointValues::Assistant
+      ) && text_body
+        .paragraph
+        .iter()
+        .all(|p| p.paragraph_choice.is_empty()))
     {
       return;
     }
+    let custom_text = point
+      .property_set
+      .as_deref()
+      .and_then(|properties| properties.text_changed)
+      .is_some_and(|value| value.as_bool());
     if self.body_properties.is_none() {
       self.body_properties = Some(text_body.body_properties.clone());
       self.list_style = text_body.list_style.clone();
-      self.custom_text = point
-        .property_set
-        .as_deref()
-        .and_then(|properties| properties.text_changed)
-        .is_some_and(|value| value.as_bool());
+      self.custom_text = custom_text;
     }
-    let first_paragraph_properties = text_body
-      .paragraph
-      .first()
-      .and_then(|paragraph| paragraph.paragraph_properties.clone());
     for paragraph in &text_body.paragraph {
-      let mut diagram_paragraph =
-        DiagramTextParagraph::from_dml_runs(paragraph, first_paragraph_properties.clone());
+      let mut diagram_paragraph = DiagramTextParagraph::from_dml_runs(paragraph);
+      // When a semantic point has no custT, Word regenerates the run size
+      // from the layout even if the data part contains a previous size.
+      if !custom_text {
+        for properties in diagram_paragraph
+          .runs
+          .iter_mut()
+          .filter_map(|r| r.run_properties.as_mut())
+        {
+          properties.font_size = None;
+        }
+      }
       if depth != -1 {
         diagram_paragraph.apply_binding_depth(depth);
       }
@@ -430,6 +629,30 @@ impl DiagramTextBody {
       } else {
         primary_font_size
       };
+      if self.layout_font_fixed
+        && let Some(properties) = paragraph.paragraph_properties.as_mut()
+      {
+        // For a fitted composite, the generated indent follows the final
+        // paragraph size in 4.5 pt steps. Leave authored indents in place.
+        let steps = smartart_bullet_indent_steps(font_size);
+        let indent = (SMARTART_TX_BULLET_INDENT_EMU / 5) * steps;
+        if paragraph.synthesized_bullet_left_margin {
+          properties.left_margin = properties
+            .left_margin
+            .map(|margin| (margin / SMARTART_TX_BULLET_INDENT_EMU) * indent);
+        }
+        if paragraph.synthesized_bullet_indent {
+          properties.indent = Some(-indent);
+        }
+      }
+      if self.auto_fit {
+        // The paragraph mark occupies a full line in an empty bound point.
+        // Word fits it at the same trial size as the other generated text.
+        paragraph
+          .end_paragraph_run_properties
+          .get_or_insert_with(Default::default)
+          .font_size = Some(font_size);
+      }
       for run in &mut paragraph.runs {
         run.apply_layout_font_size(font_size);
       }
@@ -483,13 +706,18 @@ impl DiagramTextBody {
     shape_width_pt: f32,
     shape_height_pt: f32,
     primary_font_size_pt: Option<f32>,
+    secondary: SecondaryFontSize,
     data_node_type: Option<dgm::ElementValues>,
     constraints: &[DiagramConstraint],
   ) {
-    if let Some(font_size_pt) = self
+    let authored = self.body_properties.as_ref().map_or([false; 4], |p| {
+      [p.left_inset, p.top_inset, p.right_inset, p.bottom_inset].map(|value| value.is_some())
+    });
+    let direct = self
       .direct_primary_font_size_pt()
-      .filter(|size| *size > 0.0)
-    {
+      .filter(|size| *size > 0.0);
+    let secondary_body = self.uses_secondary_font_size();
+    if let Some(font_size_pt) = direct {
       // Native SmartArt uses 0.56 em on every side, based on the parent
       // text's primary size even when a descendant has larger type. An
       // authored body inset or a layout margin constraint overrides it.
@@ -503,6 +731,25 @@ impl DiagramTextBody {
       properties.right_inset.get_or_insert(margin);
       properties.top_inset.get_or_insert(margin);
       properties.bottom_inset.get_or_insert(margin);
+    } else if !self.custom_text
+      && (!self.is_empty() || self.layout_font_fixed && !self.paragraphs.is_empty())
+      && primary_font_size_pt.is_some()
+    {
+      // The default margin follows the fitted primary size. In an all-child
+      // text body the formatter tries the secondary size, so recover its
+      // primary variable before converting the margin to points.
+      let primary_scale = match (secondary_body, secondary) {
+        (true, SecondaryFontSize::Relative(scale)) => Some(scale.recip()),
+        _ => None,
+      };
+      for (margin, authored) in self.fitted_margins.iter_mut().zip(authored) {
+        if !authored {
+          *margin = Some(DiagramFontMargin {
+            factor: 0.56,
+            font_scale: primary_scale,
+          });
+        }
+      }
     }
     for constraint in constraints {
       if !constraint.for_name.is_empty()
@@ -519,41 +766,103 @@ impl DiagramTextBody {
       {
         continue;
       }
-      let referenced_value = match constraint.reference {
-        dgm::ConstraintValues::Width => Some(shape_width_pt),
-        dgm::ConstraintValues::Height => Some(shape_height_pt),
-        dgm::ConstraintValues::PrimaryFontSize | dgm::ConstraintValues::SecondaryFontSize => {
-          primary_font_size_pt
-        }
-        dgm::ConstraintValues::None if constraint.has_value => {
-          Some(constraint_value_points(constraint))
-        }
-        _ => None,
+      // A customized run owns primFontSz. Its secondary variable can still
+      // be supplied by the layout, independently of the actual glyph size.
+      let font_margin = DiagramFontMargin {
+        factor: constraint.factor,
+        font_scale: None,
       };
-      let Some(margin_pt) = referenced_value.map(|value| value * constraint.factor) else {
-        continue;
+      let (points, fitted) = match constraint.reference {
+        dgm::ConstraintValues::Width => (
+          Some(shape_width_pt * constraint.factor * GEOMETRY_TO_TEXT_MARGIN),
+          None,
+        ),
+        dgm::ConstraintValues::Height => (
+          Some(shape_height_pt * constraint.factor * GEOMETRY_TO_TEXT_MARGIN),
+          None,
+        ),
+        dgm::ConstraintValues::PrimaryFontSize => (
+          direct
+            .or(primary_font_size_pt)
+            .map(|size| font_margin.points(size)),
+          direct.is_none().then_some(font_margin),
+        ),
+        dgm::ConstraintValues::SecondaryFontSize if secondary_body => (
+          primary_font_size_pt.map(|size| font_margin.points(size)),
+          Some(font_margin),
+        ),
+        dgm::ConstraintValues::SecondaryFontSize => match secondary {
+          SecondaryFontSize::Points(size) => (Some(size * constraint.factor), None),
+          SecondaryFontSize::Relative(scale) => {
+            let margin = DiagramFontMargin {
+              font_scale: Some(scale),
+              ..font_margin
+            };
+            (
+              direct
+                .or(primary_font_size_pt)
+                .map(|size| margin.points(size)),
+              direct.is_none().then_some(margin),
+            )
+          }
+        },
+        reference @ (dgm::ConstraintValues::LeftMargin
+        | dgm::ConstraintValues::TopMargin
+        | dgm::ConstraintValues::RightMargin
+        | dgm::ConstraintValues::BottomMargin)
+          if constraint.ref_for_name.is_empty() =>
+        {
+          use dgm::ConstraintValues as C;
+          let index = match reference {
+            C::LeftMargin => 0,
+            C::TopMargin => 1,
+            C::RightMargin => 2,
+            _ => 3,
+          };
+          let points = self
+            .body_properties
+            .as_ref()
+            .and_then(|properties| {
+              [
+                properties.left_inset,
+                properties.top_inset,
+                properties.right_inset,
+                properties.bottom_inset,
+              ][index]
+            })
+            .map(|length| crate::units::emu_to_points(length.to_emu()) * constraint.factor);
+          let fitted = self.fitted_margins[index].map(|mut margin| {
+            margin.factor *= constraint.factor;
+            margin
+          });
+          (points, fitted)
+        }
+        // A margin with neither a reference nor a comparison has the
+        // CT_Constraint default val=0. Omitting the margin element entirely
+        // leaves the text body's default inset in place.
+        dgm::ConstraintValues::None
+          if constraint.has_value
+            || constraint.operator.unwrap_or_default() == dgm::BoolOperatorValues::None =>
+        {
+          (Some(constraint.value * constraint.factor), None)
+        }
+        _ => continue,
       };
+      let Some(margin_pt) = points else { continue };
       let margin = Coordinate32Value::Emu(points_to_emu(margin_pt));
-      let index = match constraint.target {
-        dgm::ConstraintValues::LeftMargin => 0,
-        dgm::ConstraintValues::TopMargin => 1,
-        dgm::ConstraintValues::RightMargin => 2,
-        dgm::ConstraintValues::BottomMargin => 3,
+      let properties = self.body_properties.get_or_insert_with(Default::default);
+      let (index, inset) = match constraint.target {
+        dgm::ConstraintValues::LeftMargin => (0, &mut properties.left_inset),
+        dgm::ConstraintValues::TopMargin => (1, &mut properties.top_inset),
+        dgm::ConstraintValues::RightMargin => (2, &mut properties.right_inset),
+        dgm::ConstraintValues::BottomMargin => (3, &mut properties.bottom_inset),
         _ => unreachable!("filtered to text margins"),
       };
-      self.font_scaled_insets[index] = matches!(
-        constraint.reference,
-        dgm::ConstraintValues::PrimaryFontSize | dgm::ConstraintValues::SecondaryFontSize
-      );
-      let mut body_properties = self.body_properties.clone().unwrap_or_default();
-      match constraint.target {
-        dgm::ConstraintValues::LeftMargin => body_properties.left_inset = Some(margin),
-        dgm::ConstraintValues::RightMargin => body_properties.right_inset = Some(margin),
-        dgm::ConstraintValues::TopMargin => body_properties.top_inset = Some(margin),
-        dgm::ConstraintValues::BottomMargin => body_properties.bottom_inset = Some(margin),
-        _ => {}
+      if authored[index] {
+        continue;
       }
-      self.body_properties = Some(body_properties);
+      self.fitted_margins[index] = fitted;
+      *inset = Some(margin);
     }
   }
 
@@ -646,7 +955,7 @@ impl DiagramTextBody {
     if let Some(alignment) = alignment {
       for paragraph in &mut self.paragraphs {
         let mut properties = paragraph.paragraph_properties.clone().unwrap_or_default();
-        properties.alignment = Some(alignment);
+        properties.alignment.get_or_insert(alignment);
         paragraph.paragraph_properties = Some(properties);
       }
     }
@@ -720,10 +1029,8 @@ pub struct DiagramTextParagraph {
 }
 
 impl DiagramTextParagraph {
-  fn from_dml_runs(
-    source: &a::Paragraph,
-    paragraph_properties: Option<Box<a::ParagraphProperties>>,
-  ) -> Self {
+  fn from_dml_runs(source: &a::Paragraph) -> Self {
+    let paragraph_properties = source.paragraph_properties.clone();
     let level = paragraph_properties
       .as_ref()
       .and_then(|properties| properties.level)
@@ -831,6 +1138,60 @@ pub enum DiagramTextRunKind {
   Math,
 }
 
+#[derive(Clone, Debug)]
+struct DiagramColorList {
+  method: dgm::ColorApplicationMethodValues,
+  colors: Vec<(RgbColor, f32)>,
+}
+
+impl DiagramColorList {
+  fn sample(
+    &self,
+    properties: Option<&dgm::PropertySet>,
+    fallback_index: usize,
+  ) -> Option<(RgbColor, f32)> {
+    use crate::common::color_math::HslColor;
+    let index = properties
+      .and_then(|p| p.presentation_style_index)
+      .map_or(fallback_index, |i| i.max(0) as usize);
+    let count = properties
+      .and_then(|p| p.presentation_style_count)
+      .unwrap_or_default()
+      .max(0) as usize;
+    let last = self.colors.len().checked_sub(1)?;
+    let position = match self.method {
+      dgm::ColorApplicationMethodValues::Span if count > 1 => {
+        index.min(count - 1) as f32 * last as f32 / (count - 1) as f32
+      }
+      dgm::ColorApplicationMethodValues::Cycle if count > 0 => {
+        let distance = index.min(count - 1) as f32 * (2 * last) as f32 / count as f32;
+        last as f32 - (last as f32 - distance).abs()
+      }
+      _ => return Some(self.colors[index % self.colors.len()]),
+    };
+    let i = position.floor() as usize;
+    let t = position.fract();
+    let (first, alpha) = self.colors[i.min(last)];
+    if t == 0.0 || i >= last {
+      return Some((first, alpha));
+    }
+    let (next, next_alpha) = self.colors[i + 1];
+    let a = HslColor::from_srgb8([first.r, first.g, first.b]);
+    let b = HslColor::from_srgb8([next.r, next.g, next.b]);
+    // Office interpolates the numeric HSL components between palette entries,
+    // including descending hues. It ignores hueDir (MS-OI29500 §2.1.1630).
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    let hue = |h: f32| if h.is_finite() { h } else { 0.0 };
+    let [r, g, b] = HslColor {
+      hue_degrees: lerp(hue(a.hue_degrees), hue(b.hue_degrees)),
+      saturation: lerp(a.saturation, b.saturation),
+      lightness: lerp(a.lightness, b.lightness),
+    }
+    .to_srgb8();
+    Some((RgbColor { r, g, b }, lerp(alpha, next_alpha)))
+  }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiagramStyleColors {
   pub fill_by_label: HashMap<String, Vec<RgbColor>>,
@@ -840,9 +1201,273 @@ pub struct DiagramStyleColors {
   pub text_fill_by_label: HashMap<String, Vec<RgbColor>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DiagramPaintChannel {
+  Fill,
+  Line,
+  Effect,
+  Text,
+}
+
+pub(crate) trait DiagramPalette {
+  fn paint(
+    &self,
+    channel: DiagramPaintChannel,
+    label: &str,
+    properties: Option<&dgm::PropertySet>,
+    iteration_index: usize,
+  ) -> (Option<RgbColor>, f32);
+}
+
+impl DiagramPalette for DiagramStyleColors {
+  fn paint(
+    &self,
+    channel: DiagramPaintChannel,
+    label: &str,
+    properties: Option<&dgm::PropertySet>,
+    iteration_index: usize,
+  ) -> (Option<RgbColor>, f32) {
+    let (colors, opacities, index) = match channel {
+      DiagramPaintChannel::Fill => (
+        &self.fill_by_label,
+        Some(&self.fill_opacity_by_label),
+        properties
+          .and_then(|p| p.presentation_style_index)
+          .unwrap_or_default()
+          .max(0) as usize,
+      ),
+      DiagramPaintChannel::Line => (
+        &self.line_by_label,
+        Some(&self.line_opacity_by_label),
+        iteration_index,
+      ),
+      DiagramPaintChannel::Effect => return (None, 1.0),
+      DiagramPaintChannel::Text => (&self.text_fill_by_label, None, iteration_index),
+    };
+    let rgb = colors
+      .get(label)
+      .filter(|v| !v.is_empty())
+      .map(|v| v[index % v.len()]);
+    let alpha = opacities
+      .and_then(|labels| labels.get(label))
+      .filter(|v| !v.is_empty())
+      .map_or(1.0, |v| v[index % v.len()]);
+    (rgb, alpha)
+  }
+}
+
+impl DiagramPalette for DiagramColorPalette {
+  fn paint(
+    &self,
+    channel: DiagramPaintChannel,
+    label: &str,
+    properties: Option<&dgm::PropertySet>,
+    iteration_index: usize,
+  ) -> (Option<RgbColor>, f32) {
+    let lists = match channel {
+      DiagramPaintChannel::Fill => &self.fill_by_label,
+      DiagramPaintChannel::Line => &self.line_by_label,
+      DiagramPaintChannel::Effect => &self.effect_by_label,
+      DiagramPaintChannel::Text => &self.text_fill_by_label,
+    };
+    lists
+      .get(label)
+      .and_then(|list| list.sample(properties, iteration_index))
+      .map_or((None, 1.0), |(rgb, alpha)| (Some(rgb), alpha))
+  }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DiagramColorPalette {
+  fill_by_label: HashMap<String, DiagramColorList>,
+  line_by_label: HashMap<String, DiagramColorList>,
+  effect_by_label: HashMap<String, DiagramColorList>,
+  text_fill_by_label: HashMap<String, DiagramColorList>,
+}
+
+impl DiagramColorPalette {
+  pub(crate) fn from_definition(
+    definition: &dgm::ColorsDefinition,
+    resolve: impl Fn(crate::pptx::drawingml::color::Color) -> Option<(RgbColor, f32)>,
+  ) -> Self {
+    use crate::pptx::drawingml::color::Color;
+    let mut result = Self::default();
+    for label in &definition.color_transform_style_label {
+      if let Some(list) = &label.fill_color_list {
+        let colors = list
+          .fill_color_list_choice
+          .iter()
+          .filter_map(Color::from_diagram_fill_color_choice)
+          .filter_map(&resolve)
+          .collect();
+        result.fill_by_label.insert(
+          label.name.clone(),
+          DiagramColorList {
+            method: list.method.unwrap_or_default(),
+            colors,
+          },
+        );
+      }
+      if let Some(list) = &label.line_color_list {
+        let colors = list
+          .line_color_list_choice
+          .iter()
+          .filter_map(Color::from_diagram_line_color_choice)
+          .filter_map(&resolve)
+          .collect();
+        result.line_by_label.insert(
+          label.name.clone(),
+          DiagramColorList {
+            method: list.method.unwrap_or_default(),
+            colors,
+          },
+        );
+      }
+      if let Some(list) = &label.effect_color_list {
+        let colors = list
+          .effect_color_list_choice
+          .iter()
+          .map(Color::from_diagram_effect_color_choice)
+          .filter_map(&resolve)
+          .collect();
+        result.effect_by_label.insert(
+          label.name.clone(),
+          DiagramColorList {
+            method: list.method.unwrap_or_default(),
+            colors,
+          },
+        );
+      }
+      if let Some(list) = &label.text_fill_color_list {
+        let colors = list
+          .text_fill_color_list_choice
+          .iter()
+          .filter_map(Color::from_diagram_text_fill_color_choice)
+          .filter_map(&resolve)
+          .collect();
+        result.text_fill_by_label.insert(
+          label.name.clone(),
+          DiagramColorList {
+            method: list.method.unwrap_or_default(),
+            colors,
+          },
+        );
+      }
+    }
+    result
+  }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DiagramStyles {
   pub style_by_label: HashMap<String, Box<dgm::Style>>,
+}
+
+pub(crate) enum DiagramStyleSource<'a> {
+  References(&'a DiagramStyles),
+  Labels(HashMap<&'a str, &'a dgm::StyleLabel>),
+}
+
+impl<'a> DiagramStyleSource<'a> {
+  pub(crate) fn from_definition(definition: &'a dgm::StyleDefinition) -> Self {
+    Self::Labels(
+      definition
+        .style_label
+        .iter()
+        .map(|label| (label.name.as_str(), label))
+        .collect(),
+    )
+  }
+
+  pub(crate) fn lookup(&self, name: &str) -> (Option<&dgm::Style>, Option<&dgm::StyleLabel>) {
+    match self {
+      Self::References(styles) => (styles.style_by_label.get(name).map(Box::as_ref), None),
+      Self::Labels(labels) => {
+        let label = labels.get(name).copied();
+        (label.and_then(|label| label.style.as_deref()), label)
+      }
+    }
+  }
+}
+
+pub(crate) fn diagram_scene(scene: &dgm::Scene3D) -> a::Scene3DType {
+  a::Scene3DType {
+    camera: scene.camera.clone(),
+    light_rig: scene.light_rig.clone(),
+    backdrop: scene.backdrop.clone(),
+    extension_list: scene.extension_list.clone(),
+    ..Default::default()
+  }
+}
+
+pub(crate) fn nondefault_scene(scene: &dgm::Scene3D) -> bool {
+  let default_camera = a::Camera {
+    preset: a::PresetCameraValues::OrthographicFront,
+    ..Default::default()
+  };
+  let default_light = a::LightRig {
+    rig: a::LightRigValues::ThreePoints,
+    direction: a::LightRigDirectionValues::Top,
+    ..Default::default()
+  };
+  *scene.camera != default_camera || *scene.light_rig != default_light || scene.backdrop.is_some()
+}
+
+fn inherit_shape_3d(properties: &mut Option<Box<dgm::ShapeProperties>>, label: &dgm::StyleLabel) {
+  if let Some(scene) = label.scene3_d.as_deref().filter(|s| nondefault_scene(s)) {
+    let properties = properties.get_or_insert_with(Default::default);
+    properties
+      .scene3_d_type
+      .get_or_insert_with(|| Box::new(diagram_scene(scene)));
+  }
+  let Some(surface) = label
+    .shape3_d
+    .as_deref()
+    .filter(|s| **s != dgm::Shape3D::default())
+  else {
+    return;
+  };
+  properties
+    .get_or_insert_with(Default::default)
+    .shape3_d_type
+    .get_or_insert_with(|| {
+      Box::new(a::Shape3DType {
+        z: surface.z.map(CoordinateValue::Emu),
+        extrusion_height: surface.extrusion_height.map(CoordinateValue::Emu),
+        contour_width: surface.contour_width.map(CoordinateValue::Emu),
+        preset_material: surface.preset_material,
+        bevel_top: surface.bevel_top.clone(),
+        bevel_bottom: surface.bevel_bottom.clone(),
+        extrusion_color: surface.extrusion_color.clone(),
+        contour_color: surface.contour_color.clone(),
+        extension_list: surface.extension_list.clone(),
+        ..Default::default()
+      })
+    });
+}
+
+fn inherit_text_3d(body: &mut DiagramTextBody, label: &dgm::StyleLabel) {
+  let Some(choice) = label
+    .text_properties
+    .as_ref()
+    .and_then(|p| p.text_properties_choice.as_ref())
+  else {
+    return;
+  };
+  let body = body.body_properties.get_or_insert_with(Default::default);
+  body
+    .body_properties_choice2
+    .get_or_insert_with(|| match choice {
+      dgm::TextPropertiesChoice::Shape3DType(surface) => {
+        a::BodyPropertiesChoice2::Shape3DType(surface.clone())
+      }
+      dgm::TextPropertiesChoice::FlatText(flat) => a::BodyPropertiesChoice2::FlatText(flat.clone()),
+    });
+  if let Some(scene) = label.scene3_d.as_deref().filter(|s| nondefault_scene(s)) {
+    body
+      .scene3_d_type
+      .get_or_insert_with(|| Box::new(diagram_scene(scene)));
+  }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -861,6 +1486,60 @@ pub fn layout_shapes(
   bounds: DiagramBounds,
   accent_fill: RgbColor,
 ) -> Vec<DiagramShape> {
+  layout_shapes_with_palette(
+    data,
+    layout,
+    styles.map(DiagramStyleSource::References).as_ref(),
+    colors.map(|p| p as &dyn DiagramPalette),
+    bounds,
+    accent_fill,
+    &mut |_, _| None,
+  )
+  .into_iter()
+  .map(|entry| entry.shape)
+  .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DiagramLabelMeasure {
+  FitScale { shape_local_extents: bool },
+  RequiredHeight,
+}
+
+type DiagramLabelFit<'a> = dyn FnMut(&DiagramShape, DiagramLabelMeasure) -> Option<f32> + 'a;
+
+struct DiagramLayoutMeasurements<'a, 'fit> {
+  assigned_height: f32,
+  parent_algorithm: Option<dgm::AlgorithmValues>,
+  sibling_font_heights: &'a mut HashMap<String, font_height::Layout>,
+  label_fit: &'a mut DiagramLabelFit<'fit>,
+}
+
+impl DiagramLayoutMeasurements<'_, '_> {
+  fn owns_composite_frame(&self) -> bool {
+    self
+      .parent_algorithm
+      .is_none_or(|kind| kind == dgm::AlgorithmValues::Composite)
+  }
+}
+
+pub(crate) struct PlacedDiagramShape {
+  pub(crate) shape: DiagramShape,
+  /// The layout algorithm has converted the visual slot to shape axes.
+  pub(crate) shape_local_extents: bool,
+  pub(crate) has_palette_fill: bool,
+  pub(crate) palette_effect_color: Option<(RgbColor, f32)>,
+}
+
+pub(crate) fn layout_shapes_with_palette(
+  data: &dgm::DataModelRoot,
+  layout: Option<&dgm::LayoutDefinition>,
+  styles: Option<&DiagramStyleSource<'_>>,
+  colors: Option<&dyn DiagramPalette>,
+  bounds: DiagramBounds,
+  accent_fill: RgbColor,
+  label_fit: &mut DiagramLabelFit<'_>,
+) -> Vec<PlacedDiagramShape> {
   // SmartArtDiagram::createShapeHierarchyFromModel() creates shapes from the
   // diagram data model, then applies layout atoms. This is the shared entry
   // point for that same model-to-shapes stage.
@@ -868,11 +1547,19 @@ pub fn layout_shapes(
     && let Some(mut tree) =
       build_diagram_shape_tree(data, layout, styles, colors, accent_fill, bounds)
   {
-    layout_diagram_shape_tree(&mut tree);
-    sort_diagram_shape_children_by_z_order(&mut tree);
-    let mut shapes = Vec::new();
-    flatten_diagram_shape_tree(&tree, bounds.x, bounds.y, &mut shapes);
-    return shapes;
+    layout_diagram_shape_tree(&mut tree, label_fit);
+    let mut entries = Vec::new();
+    collect_diagram_paint_entries(&tree, bounds.x, bounds.y, &mut entries);
+    return entries
+      .into_iter()
+      .filter(|entry| !entry.is_text || !entry.node.draws_geometry())
+      .map(|entry| PlacedDiagramShape {
+        shape: diagram_shape(entry.node, entry.x, entry.y),
+        shape_local_extents: entry.node.shape_local_extents,
+        has_palette_fill: entry.node.has_palette_fill,
+        palette_effect_color: entry.node.palette_effect_color,
+      })
+      .collect();
   }
 
   Vec::new()
@@ -884,10 +1571,18 @@ struct DiagramShapeNode {
   text_body: DiagramTextBody,
   fill: RgbColor,
   fill_opacity: f32,
+  has_palette_fill: bool,
+  palette_effect_color: Option<(RgbColor, f32)>,
   x: f32,
   y: f32,
   width: f32,
   height: f32,
+  hierarchy_children_placed: bool,
+  linear_children_placed: bool,
+  hierarchy_connector: Option<hierarchy::Connector>,
+  neighbor_offset_fraction: (f32, f32),
+  neighbor_offset_pt: (f32, f32),
+  move_with: Option<String>,
   custom_scale: (f32, f32),
   algorithms: Vec<LayoutAlgorithm>,
   child_order: dgm::ChildOrderValues,
@@ -895,6 +1590,7 @@ struct DiagramShapeNode {
   hidden_geometry: bool,
   is_connector: bool,
   shape_rotation_deg: f32,
+  shape_local_extents: bool,
   connector_angle_deg: f32,
   connector_route: DiagramConnectorRoute,
   connector_dimension: dgm::ConnectorDimensionValues,
@@ -923,16 +1619,34 @@ struct DiagramShapeNode {
   aspect_ratio: f32,
   data_node_type: Option<dgm::ElementValues>,
   font_size_pt: Option<f32>,
+  resolved_layout_fonts: Option<(f32, SecondaryFontSize)>,
   minimum_font_size_pt: Option<f32>,
   font_sync_group: Option<String>,
   text_order: usize,
   constraints: Vec<DiagramConstraint>,
   direct_constraints: Vec<DiagramConstraint>,
   size_constraints_applied: bool,
+  composite_anchor_scale: Option<f32>,
+  outer_linear_size: [Option<f32>; 2],
+  outer_user_values: Vec<(dgm::ConstraintValues, f32)>,
+  linear_geometry_scale: (f32, f32),
+  linear_connector: Option<Box<linear::NamedConnector>>,
+  radial_connector: Option<RadialConnector>,
+  circular_connector: Option<circular_connector::Dimensions>,
   rules: Vec<DiagramRule>,
-  placeholder_line_count: usize,
   children: Vec<DiagramShapeNode>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct RadialConnector {
+  label_scale: f32,
+  connection_distance: f32,
+}
+
+// Word measures automatic block-arrow clearances from the source and
+// destination ellipse boundaries, respectively.
+const RADIAL_BEGIN_PAD: f32 = 0.22;
+const RADIAL_END_PAD: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 struct PresentationDataBinding<'a> {
@@ -963,6 +1677,7 @@ struct DiagramRule {
   target: dgm::ConstraintValues,
   point_type: Option<dgm::ElementValues>,
   value: f32,
+  child_factor: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -977,8 +1692,7 @@ struct LayoutAlgorithm {
   vertical_alignment: Option<AxisAlignment>,
   node_horizontal_alignment: Option<AxisAlignment>,
   node_vertical_alignment: Option<AxisAlignment>,
-  hierarchy_horizontal_alignment: Option<AxisAlignment>,
-  hierarchy_vertical_alignment: Option<AxisAlignment>,
+  hierarchy_alignment: Option<dgm::HierarchyAlignmentValues>,
   grow_direction: GrowDirection,
   continue_direction: ContinueDirection,
   flow_direction: dgm::FlowDirectionValues,
@@ -1015,10 +1729,10 @@ struct LayoutAlgorithm {
   line_spacing_children: Option<f32>,
   line_spacing_after_children: Option<f32>,
   connector_route: DiagramConnectorRoute,
-  connector_dimension: dgm::ConnectorDimensionValues,
+  connector_dimension: Option<dgm::ConnectorDimensionValues>,
   connector_bend_at_end: bool,
   connector_begin_arrow: bool,
-  connector_end_arrow: bool,
+  connector_end_arrow: Option<bool>,
   connector_begin_points: ConnectorPointSet,
   connector_end_points: ConnectorPointSet,
   connector_source_node: Option<String>,
@@ -1098,6 +1812,13 @@ pub fn presentation_point_text_fills(
   data: &dgm::DataModelRoot,
   colors: Option<&DiagramStyleColors>,
 ) -> HashMap<String, RgbColor> {
+  presentation_point_palette_fills(data, colors.map(|p| p as &dyn DiagramPalette))
+}
+
+pub(crate) fn presentation_point_palette_fills(
+  data: &dgm::DataModelRoot,
+  colors: Option<&dyn DiagramPalette>,
+) -> HashMap<String, RgbColor> {
   let Some(colors) = colors else {
     return HashMap::new();
   };
@@ -1106,14 +1827,129 @@ pub fn presentation_point_text_fills(
     .filter_map(|point| {
       let properties = point.property_set.as_deref()?;
       let label = properties.presentation_style_label.as_deref()?;
-      let fills = colors.text_fill_by_label.get(label)?;
       let index = properties
         .presentation_style_index
         .unwrap_or_default()
         .max(0) as usize;
-      color_by_index(fills, index).map(|fill| (point.model_id.clone(), fill))
+      let (color, _) = colors.paint(DiagramPaintChannel::Text, label, Some(properties), index);
+      color.map(|rgb| (point.model_id.clone(), rgb))
     })
     .collect()
+}
+
+/// MS-ODRAWXML §1.3.4 joins a cached shape's presentation ID to the
+/// text-algorithm node sharing its semantic association. A shape can also
+/// be its own text node. Keep ambiguous sibling associations unresolved.
+pub(crate) struct CachedTextNode<'a> {
+  pub label: Option<&'a str>,
+  properties: &'a dgm::PropertySet,
+  pub separate_geometry: Option<&'a dgm::PropertySet>,
+  pub body: Option<&'a dgm::TextBody>,
+}
+
+impl CachedTextNode<'_> {
+  pub(crate) fn palette_fill(&self, palette: &dyn DiagramPalette) -> Option<(RgbColor, f32)> {
+    let (color, opacity) = palette.paint(
+      DiagramPaintChannel::Text,
+      self.label?,
+      Some(self.properties),
+      0,
+    );
+    color.map(|color| (color, opacity))
+  }
+}
+
+pub(crate) fn cached_text_nodes<'a>(
+  data: &'a dgm::DataModelRoot,
+  layout: Option<&'a dgm::LayoutDefinition>,
+) -> impl Iterator<Item = (&'a str, CachedTextNode<'a>)> {
+  let points = diagram_points(data);
+  let mut text_layouts = HashMap::new();
+  if let Some(layout) = layout {
+    visit_layout_atoms(&layout.layout_node, &mut |node, atom| {
+      if let LayoutAtom::Algorithm(alg) = atom
+        && alg.r#type == dgm::AlgorithmValues::Text
+        && let Some(name) = node.name.as_deref()
+      {
+        text_layouts.insert(name, node);
+      }
+    });
+  }
+  let mut text_by_association = HashMap::new();
+  for point in &points {
+    if let Some(layout) = presentation_name(point).and_then(|name| text_layouts.get(name))
+      && let Some(association) = presentation_association_id(point)
+    {
+      let binding = (*point, *layout);
+      text_by_association
+        .entry(association)
+        .and_modify(|v| *v = None)
+        .or_insert(Some(binding));
+    }
+  }
+  let source_bodies: HashMap<_, _> = points
+    .iter()
+    .filter_map(|p| Some((p.model_id.as_str(), p.text_body.as_deref()?)))
+    .collect();
+  let mut body_by_presentation = HashMap::new();
+  if let Some(connections) = &data.connection_list {
+    for connection in &connections.connection {
+      if connection.r#type == Some(dgm::ConnectionValues::PresentationOf)
+        && let Some(body) = source_bodies.get(connection.source_id.as_str())
+      {
+        body_by_presentation
+          .entry(connection.destination_id.as_str())
+          .and_modify(|v| *v = None)
+          .or_insert(Some(*body));
+      }
+    }
+  }
+  points.into_iter().filter_map(move |point| {
+    let binding = presentation_name(point)
+      .and_then(|name| text_layouts.get(name))
+      .map(|layout| (point, *layout))
+      .or_else(|| {
+        text_by_association
+          .get(presentation_association_id(point)?)
+          .copied()
+          .flatten()
+      });
+    let properties = binding
+      .map_or(point, |(text, _)| text)
+      .property_set
+      .as_deref()?;
+    let label = binding
+      .and_then(|(_, layout)| layout.style_label.as_deref())
+      .or(properties.presentation_style_label.as_deref());
+    let separate_geometry = binding
+      .filter(|(text, _)| text.model_id != point.model_id)
+      .and(point.property_set.as_deref());
+    let body = binding.and_then(|(text, _)| {
+      body_by_presentation
+        .get(text.model_id.as_str())
+        .copied()
+        .flatten()
+    });
+    Some((
+      point.model_id.as_str(),
+      CachedTextNode {
+        label,
+        properties,
+        separate_geometry,
+        body,
+      },
+    ))
+  })
+}
+
+pub(crate) fn diagram_root_scene(data: &dgm::DataModelRoot) -> Option<&a::Scene3DType> {
+  diagram_points(data)
+    .into_iter()
+    .find(|point| point.r#type == Some(dgm::PointValues::Document))?
+    .shape_properties
+    .as_deref()?
+    .scene3_d_type
+    .as_deref()
 }
 
 fn diagram_points(data: &dgm::DataModelRoot) -> Vec<&dgm::Point> {
@@ -1128,57 +1964,17 @@ fn diagram_points(data: &dgm::DataModelRoot) -> Vec<&dgm::Point> {
     .collect()
 }
 
-fn diagram_sample_preferred_child_count(layout: &dgm::LayoutDefinition) -> usize {
-  let Some(model) = layout
-    .sample_data
-    .as_deref()
-    .and_then(|sample| sample.data_model.as_deref())
-  else {
-    return 0;
-  };
-  let points: HashMap<&str, dgm::PointValues> = model
-    .point_list
-    .xml_children
-    .iter()
-    .filter_map(|child| match child {
-      dgm::PointListChoice::Point(point) => {
-        Some((point.model_id.as_str(), point.r#type.unwrap_or_default()))
-      }
-      dgm::PointListChoice::AlternateContent(_) => None,
-    })
-    .collect();
-  let Some(connections) = model.connection_list.as_ref() else {
-    return 0;
-  };
-  let mut child_counts = HashMap::<&str, usize>::new();
-  for connection in &connections.connection {
-    if connection.r#type.unwrap_or_default() != dgm::ConnectionValues::ParentOf
-      || points.get(connection.source_id.as_str()) == Some(&dgm::PointValues::Document)
-      || points
-        .get(connection.destination_id.as_str())
-        .is_none_or(|point_type| *point_type != dgm::PointValues::Node)
-    {
-      continue;
-    }
-    *child_counts
-      .entry(connection.source_id.as_str())
-      .or_default() += 1;
-  }
-  child_counts.into_values().max().unwrap_or_default()
-}
-
 fn build_diagram_shape_tree(
   data: &dgm::DataModelRoot,
   layout: &dgm::LayoutDefinition,
-  styles: Option<&DiagramStyles>,
-  colors: Option<&DiagramStyleColors>,
+  styles: Option<&DiagramStyleSource<'_>>,
+  colors: Option<&dyn DiagramPalette>,
   fallback_fill: RgbColor,
   bounds: DiagramBounds,
 ) -> Option<DiagramShapeNode> {
   let connections = data.connection_list.as_ref()?;
   let points = diagram_points(data);
   let metrics = layout_node_metrics(Some(layout));
-  let placeholder_line_count = diagram_sample_preferred_child_count(layout);
   let point_by_id: HashMap<&str, &dgm::Point> = points
     .iter()
     .copied()
@@ -1243,7 +2039,13 @@ fn build_diagram_shape_tree(
   })?;
   let root_point = associated_data_point(root_presentation, &point_by_id)?;
   let mut for_each_by_name = HashMap::new();
-  collect_for_each_refs_from_layout_node(&layout.layout_node, &mut for_each_by_name);
+  visit_layout_atoms(&layout.layout_node, &mut |_, atom| {
+    if let LayoutAtom::ForEach(iter) = atom
+      && let Some(name) = iter.name.as_deref()
+    {
+      for_each_by_name.insert(name, iter);
+    }
+  });
   let mut visitor = DiagramShapeCreationVisitor {
     point_by_id: &point_by_id,
     point_orders: &point_orders,
@@ -1252,11 +2054,11 @@ fn build_diagram_shape_tree(
     for_each_by_name: &for_each_by_name,
     connections,
     metrics: &metrics,
-    placeholder_line_count,
     styles,
     colors,
     fallback_fill,
     current_point: root_point,
+    direction: dgm::DirectionValues::Normal,
     iteration_point: None,
     current_index: 0,
     current_step: 1,
@@ -1266,10 +2068,18 @@ fn build_diagram_shape_tree(
       text_body: DiagramTextBody::default(),
       fill: fallback_fill,
       fill_opacity: 1.0,
+      has_palette_fill: false,
+      palette_effect_color: None,
       x: 0.0,
       y: 0.0,
       width: bounds.width,
       height: bounds.height,
+      hierarchy_children_placed: false,
+      linear_children_placed: false,
+      hierarchy_connector: None,
+      neighbor_offset_fraction: (0.0, 0.0),
+      neighbor_offset_pt: (0.0, 0.0),
+      move_with: None,
       custom_scale: (1.0, 1.0),
       algorithms: Vec::new(),
       child_order: dgm::ChildOrderValues::Bottom,
@@ -1277,6 +2087,7 @@ fn build_diagram_shape_tree(
       hidden_geometry: false,
       is_connector: false,
       shape_rotation_deg: 0.0,
+      shape_local_extents: false,
       connector_angle_deg: 0.0,
       connector_route: DiagramConnectorRoute::Straight,
       connector_dimension: dgm::ConnectorDimensionValues::OneDimension,
@@ -1305,14 +2116,21 @@ fn build_diagram_shape_tree(
       aspect_ratio: 0.0,
       data_node_type: None,
       font_size_pt: None,
+      resolved_layout_fonts: None,
       minimum_font_size_pt: None,
       font_sync_group: None,
       text_order: usize::MAX,
       constraints: Vec::new(),
       direct_constraints: Vec::new(),
       size_constraints_applied: false,
+      composite_anchor_scale: None,
+      outer_linear_size: [None; 2],
+      outer_user_values: Vec::new(),
+      linear_geometry_scale: (1.0, 1.0),
+      linear_connector: None,
+      radial_connector: None,
+      circular_connector: None,
       rules: Vec::new(),
-      placeholder_line_count,
       children: Vec::new(),
     }),
     parent_path: Vec::new(),
@@ -1322,69 +2140,61 @@ fn build_diagram_shape_tree(
   visitor.tree
 }
 
-fn collect_for_each_refs_from_layout_node<'a>(
+// Node, iterator and conditional children share the same layout vocabulary,
+// expressed by four different generated choice enums.
+enum LayoutAtom<'a> {
+  ForEach(&'a dgm::ForEach),
+  Algorithm(&'a dgm::Algorithm),
+}
+
+fn visit_layout_atoms<'a>(
   node: &'a dgm::LayoutNode,
-  refs: &mut HashMap<&'a str, &'a dgm::ForEach>,
+  visit: &mut impl FnMut(&'a dgm::LayoutNode, LayoutAtom<'a>),
 ) {
-  for choice in &node.layout_node_choice {
-    match choice {
-      dgm::LayoutNodeChoice::ForEach(for_each) => collect_for_each_refs(for_each, refs),
-      dgm::LayoutNodeChoice::LayoutNode(node) => collect_for_each_refs_from_layout_node(node, refs),
-      dgm::LayoutNodeChoice::Choose(choose) => collect_for_each_refs_from_choose(choose, refs),
-      _ => {}
-    }
-  }
-}
-
-fn collect_for_each_refs<'a>(
-  for_each: &'a dgm::ForEach,
-  refs: &mut HashMap<&'a str, &'a dgm::ForEach>,
-) {
-  if let Some(name) = for_each.name.as_deref() {
-    refs.insert(name, for_each);
-  }
-  for choice in &for_each.for_each_choice {
-    match choice {
-      dgm::ForEachChoice::ForEach(child) => collect_for_each_refs(child, refs),
-      dgm::ForEachChoice::LayoutNode(node) => collect_for_each_refs_from_layout_node(node, refs),
-      dgm::ForEachChoice::Choose(choose) => collect_for_each_refs_from_choose(choose, refs),
-      _ => {}
-    }
-  }
-}
-
-fn collect_for_each_refs_from_choose<'a>(
-  choose: &'a dgm::Choose,
-  refs: &mut HashMap<&'a str, &'a dgm::ForEach>,
-) {
-  for branch in &choose.diagram_choose_if {
-    for choice in &branch.diagram_choose_if_choice {
-      match choice {
-        dgm::DiagramChooseIfChoice::ForEach(for_each) => collect_for_each_refs(for_each, refs),
-        dgm::DiagramChooseIfChoice::LayoutNode(node) => {
-          collect_for_each_refs_from_layout_node(node, refs)
+  macro_rules! walk {
+    ($owner:expr, $choices:expr, $kind:ident, $visit:expr) => {
+      for choice in $choices {
+        match choice {
+          dgm::$kind::Algorithm(alg) => $visit($owner, LayoutAtom::Algorithm(alg)),
+          dgm::$kind::ForEach(iter) => walk_iterator($owner, iter, $visit),
+          dgm::$kind::LayoutNode(child) => visit_layout_atoms(child, $visit),
+          dgm::$kind::Choose(choose) => walk_choose($owner, choose, $visit),
+          _ => {}
         }
-        dgm::DiagramChooseIfChoice::Choose(choose) => {
-          collect_for_each_refs_from_choose(choose, refs)
-        }
-        _ => {}
       }
+    };
+  }
+  fn walk_iterator<'a>(
+    owner: &'a dgm::LayoutNode,
+    iter: &'a dgm::ForEach,
+    visit: &mut impl FnMut(&'a dgm::LayoutNode, LayoutAtom<'a>),
+  ) {
+    visit(owner, LayoutAtom::ForEach(iter));
+    walk!(owner, &iter.for_each_choice, ForEachChoice, visit);
+  }
+  fn walk_choose<'a>(
+    owner: &'a dgm::LayoutNode,
+    choose: &'a dgm::Choose,
+    visit: &mut impl FnMut(&'a dgm::LayoutNode, LayoutAtom<'a>),
+  ) {
+    for branch in &choose.diagram_choose_if {
+      walk!(
+        owner,
+        &branch.diagram_choose_if_choice,
+        DiagramChooseIfChoice,
+        visit
+      );
+    }
+    if let Some(branch) = &choose.diagram_choose_else {
+      walk!(
+        owner,
+        &branch.diagram_choose_else_choice,
+        DiagramChooseElseChoice,
+        visit
+      );
     }
   }
-  if let Some(branch) = choose.diagram_choose_else.as_ref() {
-    for choice in &branch.diagram_choose_else_choice {
-      match choice {
-        dgm::DiagramChooseElseChoice::ForEach(for_each) => collect_for_each_refs(for_each, refs),
-        dgm::DiagramChooseElseChoice::LayoutNode(node) => {
-          collect_for_each_refs_from_layout_node(node, refs)
-        }
-        dgm::DiagramChooseElseChoice::Choose(choose) => {
-          collect_for_each_refs_from_choose(choose, refs)
-        }
-        _ => {}
-      }
-    }
-  }
+  walk!(node, &node.layout_node_choice, LayoutNodeChoice, visit);
 }
 
 /// Selects zero-based entries using DrawingML's one-based iterator syntax.
@@ -1427,7 +2237,13 @@ fn diagram_element_type_matches(
   let actual = actual.unwrap_or(dgm::ElementValues::Node);
   match requested {
     dgm::ElementValues::All => true,
-    dgm::ElementValues::Node | dgm::ElementValues::Normal => actual == dgm::ElementValues::Node,
+    dgm::ElementValues::Node => {
+      matches!(
+        actual,
+        dgm::ElementValues::Node | dgm::ElementValues::Assistant
+      )
+    }
+    dgm::ElementValues::Normal => actual == dgm::ElementValues::Node,
     dgm::ElementValues::NonNormal => actual == dgm::ElementValues::Assistant,
     dgm::ElementValues::NonAssistant => actual != dgm::ElementValues::Assistant,
     dgm::ElementValues::Document
@@ -1446,11 +2262,11 @@ struct DiagramShapeCreationVisitor<'a> {
   for_each_by_name: &'a HashMap<&'a str, &'a dgm::ForEach>,
   connections: &'a dgm::ConnectionList,
   metrics: &'a LayoutNodeMetrics,
-  placeholder_line_count: usize,
-  styles: Option<&'a DiagramStyles>,
-  colors: Option<&'a DiagramStyleColors>,
+  styles: Option<&'a DiagramStyleSource<'a>>,
+  colors: Option<&'a dyn DiagramPalette>,
   fallback_fill: RgbColor,
   current_point: &'a dgm::Point,
+  direction: dgm::DirectionValues,
   iteration_point: Option<&'a dgm::Point>,
   current_index: usize,
   current_step: usize,
@@ -1466,9 +2282,11 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       self.visit_layout_node_children(node);
       return;
     };
-    let Some(points) = self.points_by_presentation_name.get(name) else {
-      return;
-    };
+    let points = self
+      .points_by_presentation_name
+      .get(name)
+      .map(Vec::as_slice)
+      .unwrap_or_default();
     let new_point = self
       .iteration_point
       .and_then(|data_point| {
@@ -1493,19 +2311,62 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         });
         let point = connected.next()?;
         connected.next().is_none().then_some(point)
-      });
+      })
+      .or_else(|| self.rebind_parent_transition(node));
     let Some(new_point) = new_point else {
       return;
     };
     let previous_point = self.current_point;
+    let previous_direction = self.direction;
     let previous_path = self.parent_path.clone();
     self.current_point = new_point;
+    if let Some(direction) = new_point
+      .property_set
+      .as_deref()
+      .and_then(|p| p.presentation_layout_variables.as_deref())
+      .and_then(|vars| vars.direction.as_ref())
+      .and_then(|dir| dir.val)
+    {
+      self.direction = direction;
+    }
     if let Some(path) = self.append_shape_for_layout_node(node, name, new_point) {
       self.parent_path = path;
     }
     self.visit_layout_node_children(node);
     self.parent_path = previous_path;
     self.current_point = previous_point;
+    self.direction = previous_direction;
+  }
+
+  fn rebind_parent_transition(&self, node: &'a dgm::LayoutNode) -> Option<&'a dgm::Point> {
+    let transition = self
+      .iteration_point
+      .filter(|point| point.r#type == Some(dgm::PointValues::ParentTransition))?;
+    if self.active_shape_atom(node)?.r#type.as_deref() != Some("conn") {
+      return None;
+    }
+    // A changed hierarchy branch can select a new connector template while
+    // its stored presentation still carries the former template's name.
+    let mut presentations = self
+      .connections
+      .connection
+      .iter()
+      .filter(|connection| {
+        connection.r#type == Some(dgm::ConnectionValues::PresentationParentOf)
+          && connection.source_id == self.current_point.model_id
+      })
+      .filter_map(|connection| {
+        self
+          .point_by_id
+          .get(connection.destination_id.as_str())
+          .copied()
+      })
+      .filter(|point| {
+        point.r#type == Some(dgm::PointValues::Presentation)
+          && presentation_association_id(point) == Some(transition.model_id.as_str())
+      });
+    let point = presentations.next()?;
+    presentations.next().is_none().then_some(point)
   }
 
   fn visit_layout_node_children(&mut self, node: &'a dgm::LayoutNode) {
@@ -1667,9 +2528,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     {
       return None;
     }
-    let start = self
-      .iteration_point
-      .or_else(|| self.condition_data_point(self.current_point))?;
+    let start = self.active_data_point()?;
     let mut points = vec![start];
     for (level, axis) in axes.iter().copied().enumerate() {
       let point_type = for_each
@@ -1678,7 +2537,14 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         .and_then(|types| types.get(level))
         .copied()
         .unwrap_or_default();
-      points = self.points_on_axis(&points, axis, point_type);
+      let hide_last = for_each
+        .hide_last_trans
+        .as_deref()
+        .and_then(|flags| flags.get(level))
+        .copied()
+        .map(bool::from)
+        .unwrap_or(true);
+      points = self.points_on_axis(&points, axis, point_type, hide_last);
       let start = for_each
         .start
         .as_deref()
@@ -1702,13 +2568,25 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         .filter_map(|index| points.get(index).copied())
         .collect();
     }
+    // A typed self-axis inside an outer data iterator is a filter. An empty
+    // result must not fall back to an unrelated presentation with the same name.
+    if axes == [dgm::AxisValues::_Self] && self.iteration_point.is_some() {
+      return Some(points);
+    }
     if points.is_empty() {
       return None;
     }
-    points
+    // An outer loop containing only nested iterators can visit points for
+    // which none of those iterators creates a presentation (e.g. sibTrans).
+    let nested_iterators = for_each
+      .for_each_choice
       .iter()
-      .all(|data_point| associations.contains(data_point.model_id.as_str()))
-      .then_some(points)
+      .all(|choice| matches!(choice, dgm::ForEachChoice::ForEach(_)));
+    (nested_iterators
+      || points
+        .iter()
+        .all(|point| associations.contains(point.model_id.as_str())))
+    .then_some(points)
   }
 
   fn connected_assistant_template_indices(&self) -> Vec<usize> {
@@ -1756,16 +2634,11 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
   fn choose_if_decision(&self, branch: &dgm::DiagramChooseIf) -> bool {
     match branch.function {
       dgm::FunctionValues::Variable => match branch.argument.as_deref() {
-        Some("dir") => {
-          let direction = self
-            .presentation_direction(self.current_point)
-            .unwrap_or(dgm::DirectionValues::Normal);
-          self.compare_condition(
-            branch.operator,
-            direction_condition_value(direction),
-            parse_direction_condition_value(branch.val.as_str()),
-          )
-        }
+        Some("dir") => self.compare_condition(
+          branch.operator,
+          direction_condition_value(self.direction),
+          parse_direction_condition_value(branch.val.as_str()),
+        ),
         Some("hierBranch") => {
           let hierarchy_branch = self.presentation_hierarchy_branch(self.current_point);
           self.compare_condition(
@@ -1916,7 +2789,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
   }
 
   fn condition_axis_points(&self, branch: &dgm::DiagramChooseIf) -> Vec<&'a dgm::Point> {
-    let Some(start_point) = self.condition_data_point(self.current_point) else {
+    let Some(start_point) = self.active_data_point() else {
       return Vec::new();
     };
     let Some(axes) = branch.axis.as_deref() else {
@@ -1930,7 +2803,14 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         .and_then(|types| types.get(level))
         .copied()
         .unwrap_or_default();
-      points = self.points_on_axis(&points, axis, point_type);
+      let hide_last = branch
+        .hide_last_trans
+        .as_deref()
+        .and_then(|flags| flags.get(level))
+        .copied()
+        .map(bool::from)
+        .unwrap_or(true);
+      points = self.points_on_axis(&points, axis, point_type, hide_last);
       let start = branch
         .start
         .as_deref()
@@ -1962,6 +2842,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     points: &[&'a dgm::Point],
     axis: dgm::AxisValues,
     point_type: dgm::ElementValues,
+    hide_last: bool,
   ) -> Vec<&'a dgm::Point> {
     let mut selected = Vec::new();
     for point in points {
@@ -1990,16 +2871,16 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
           self.push_ancestors_on_axis(&mut selected, point, point_type, false);
         }
         dgm::AxisValues::FollowSibling => {
-          self.push_siblings_on_axis(&mut selected, point, point_type, true, false);
+          self.push_siblings_on_axis(&mut selected, point, point_type, true, false, hide_last);
         }
         dgm::AxisValues::PrecedingSibling => {
-          self.push_siblings_on_axis(&mut selected, point, point_type, false, false);
+          self.push_siblings_on_axis(&mut selected, point, point_type, false, false, hide_last);
         }
         dgm::AxisValues::Follow => {
-          self.push_siblings_on_axis(&mut selected, point, point_type, true, true);
+          self.push_siblings_on_axis(&mut selected, point, point_type, true, true, hide_last);
         }
         dgm::AxisValues::Preceding => {
-          self.push_siblings_on_axis(&mut selected, point, point_type, false, true);
+          self.push_siblings_on_axis(&mut selected, point, point_type, false, true, hide_last);
         }
         dgm::AxisValues::Root => {
           let mut root = *point;
@@ -2158,73 +3039,41 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     point_type: dgm::ElementValues,
     following: bool,
     include_descendants: bool,
+    hide_last: bool,
   ) {
-    let Some(current_connection) = self.parent_connection_for_point(point) else {
+    let Some(parent) = self.parent_data_point(point) else {
       return;
     };
-    if following
-      && matches!(
-        point_type,
-        dgm::ElementValues::All | dgm::ElementValues::SiblingTransition
-      )
-      && let Some(transition) = current_connection
-        .sibling_transition_id
-        .as_deref()
-        .and_then(|id| self.point_by_id.get(id))
-        .copied()
-    {
-      self.push_unique_point(selected, transition);
-      if point_type == dgm::ElementValues::SiblingTransition {
-        return;
-      }
-    }
-    if !following
-      && matches!(
-        point_type,
-        dgm::ElementValues::All | dgm::ElementValues::ParentTransition
-      )
-      && let Some(transition) = current_connection
-        .parent_transition_id
-        .as_deref()
-        .and_then(|id| self.point_by_id.get(id))
-        .copied()
-    {
-      self.push_unique_point(selected, transition);
-      if point_type == dgm::ElementValues::ParentTransition {
-        return;
-      }
-    }
-    let mut sibling_connections: Vec<&dgm::Connection> = self
-      .connections
-      .connection
+    let mut siblings = Vec::new();
+    self.push_children_on_axis(&mut siblings, parent, dgm::ElementValues::All, false);
+    let Some(index) = siblings
       .iter()
-      .filter(|connection| {
-        connection
-          .r#type
-          .is_none_or(|kind| kind == dgm::ConnectionValues::ParentOf)
-          && connection.source_id == current_connection.source_id
-          && if following {
-            connection.source_position > current_connection.source_position
-          } else {
-            connection.source_position < current_connection.source_position
-          }
-      })
-      .collect();
-    sibling_connections.sort_by_key(|connection| connection.source_position);
-    if !following {
-      sibling_connections.reverse();
-    }
-    for connection in sibling_connections {
-      let Some(sibling) = self
-        .point_by_id
-        .get(connection.destination_id.as_str())
-        .copied()
-      else {
-        continue;
-      };
+      .position(|sibling| sibling.model_id == point.model_id)
+    else {
+      return;
+    };
+    // A sibling transition follows its data node. The terminal transition has
+    // no following node and hideLastTrans excludes it before applying cnt/st.
+    let end = siblings.len()
+      - usize::from(
+        hide_last
+          && siblings
+            .last()
+            .is_some_and(|p| p.r#type == Some(dgm::PointValues::SiblingTransition)),
+      );
+    let mut select = |sibling| {
       self.push_matching_point(selected, sibling, point_type);
       if include_descendants {
         self.push_descendants_on_axis(selected, sibling, point_type, &mut HashSet::new());
+      }
+    };
+    if following {
+      for sibling in siblings.iter().take(end).skip(index + 1) {
+        select(sibling);
+      }
+    } else {
+      for sibling in siblings[..index].iter().rev() {
+        select(sibling);
       }
     }
   }
@@ -2349,6 +3198,14 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     self.point_by_id.get(point_id).copied()
   }
 
+  fn active_data_point(&self) -> Option<&'a dgm::Point> {
+    // A choose directly inside forEach runs before a layout node binds
+    // the selected point to a presentation node.
+    self
+      .iteration_point
+      .or_else(|| self.condition_data_point(self.current_point))
+  }
+
   fn max_depth_from_node(&self, node_id: &str, visited: &mut HashSet<String>) -> i32 {
     if !visited.insert(node_id.to_string()) {
       return 0;
@@ -2368,15 +3225,6 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .unwrap_or_default();
     visited.remove(node_id);
     max_depth
-  }
-
-  fn presentation_direction(&self, point: &dgm::Point) -> Option<dgm::DirectionValues> {
-    point
-      .property_set
-      .as_deref()
-      .and_then(|properties| properties.presentation_layout_variables.as_deref())
-      .and_then(|variables| variables.direction.as_ref())
-      .and_then(|direction| direction.val)
   }
 
   fn presentation_layout_variables(
@@ -2551,6 +3399,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     presentation_point: &'a dgm::Point,
   ) -> Option<Vec<usize>> {
     let shape_atom = self.active_shape_atom(layout_node);
+    let active_algorithms = self.active_algorithms(layout_node);
     let data_points = self
       .data_by_presentation
       .get(presentation_point.model_id.as_str());
@@ -2564,46 +3413,74 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .as_ref()
       .filter(|properties| properties.as_ref() != &dgm::ShapeProperties::default())
       .cloned();
-    let style_label = presentation_point
-      .property_set
-      .as_deref()
-      .and_then(|property_set| property_set.presentation_style_label.as_deref())
-      .or(layout_node.style_label.as_deref());
-    let style = style_label
-      .and_then(|label| {
-        self
-          .styles
-          .and_then(|styles| styles.style_by_label.get(label))
-      })
-      .cloned();
-    let line_fill = style_label
-      .and_then(|label| {
-        self
-          .colors
-          .and_then(|colors| colors.line_by_label.get(label))
-      })
-      .and_then(|fills| color_by_index(fills, self.current_index));
-    let line_opacity = style_label
-      .and_then(|label| {
-        self
-          .colors
-          .and_then(|colors| colors.line_opacity_by_label.get(label))
-      })
-      .and_then(|values| opacity_by_index(values, self.current_index))
-      .unwrap_or(1.0);
-    let text_fill = style_label
-      .and_then(|label| {
-        self
-          .colors
-          .and_then(|colors| colors.text_fill_by_label.get(label))
-      })
-      .and_then(|fills| color_by_index(fills, self.current_index));
+    // Word refreshes presStyleLbl from the active layout when regenerating a
+    // presentation point. The stored label can belong to an earlier layout.
+    let style_label = layout_node.style_label.as_deref().or_else(|| {
+      presentation_point
+        .property_set
+        .as_deref()
+        .and_then(|property_set| property_set.presentation_style_label.as_deref())
+        .map(|label| {
+          if label == "sibTrans2D1"
+            && shape_atom.and_then(|shape| shape.r#type.as_deref()) == Some("conn")
+            && active_algorithms.iter().any(|algorithm| {
+              algorithm.kind == dgm::AlgorithmValues::Connector
+                && algorithm.connector_dimension
+                  == Some(dgm::ConnectorDimensionValues::OneDimension)
+            })
+          {
+            "sibTrans1D1"
+          } else {
+            label
+          }
+        })
+    });
+    let (style, quick_style_label) = self
+      .styles
+      .zip(style_label)
+      .map(|(styles, label)| styles.lookup(label))
+      .unwrap_or_default();
+    let style = style.cloned().map(Box::new);
+    let properties = presentation_point.property_set.as_deref();
+    let paint = |channel| {
+      self
+        .colors
+        .zip(style_label)
+        .map_or((None, 1.0), |(colors, label)| {
+          colors.paint(channel, label, properties, self.current_index)
+        })
+    };
+    let (fill, fill_opacity) = paint(DiagramPaintChannel::Fill);
+    let (line_fill, line_opacity) = paint(DiagramPaintChannel::Line);
+    let (effect_color, effect_opacity) = paint(DiagramPaintChannel::Effect);
+    let (text_fill, _) = paint(DiagramPaintChannel::Text);
     // ECMA-376 §21.4.3.4 / L.4.15.2.1: presAssocID identifies the
     // semantic point even when an empty transition has no presOf content.
+    let association = associated_data_point(presentation_point, self.point_by_id);
+    // A binding can walk from the document into a branch or start on its
+    // semantic subject. Keep descendant-only slots distinct from mixed ones.
+    let branch_text = association
+      .and_then(|owner| {
+        let document = owner.r#type == Some(dgm::PointValues::Document);
+        layout_node.layout_node_choice.iter().find_map(|choice| {
+          let dgm::LayoutNodeChoice::PresentationOf(binding) = choice else {
+            return None;
+          };
+          use dgm::AxisValues::{Child, Descendant, DescendantOrSelf};
+          match binding.axis.as_deref()? {
+            [Child, Descendant] if document => Some(DiagramBranchText::Descendants),
+            [Descendant] if !document => Some(DiagramBranchText::Descendants),
+            [Child, DescendantOrSelf] if document => Some(DiagramBranchText::RootAndDescendants),
+            _ => None,
+          }
+        })
+      })
+      .unwrap_or_default();
+    let descendant_slot = branch_text == DiagramBranchText::Descendants;
     let data_node_type = data_points
       .and_then(|points| points.first())
       .map(|binding| binding.point)
-      .or_else(|| associated_data_point(presentation_point, self.point_by_id))
+      .or(association)
       .map(|point| point.r#type.unwrap_or_default())
       .and_then(point_type_to_element_type);
     let mut text_order = usize::MAX;
@@ -2618,7 +3495,11 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         let first_new_paragraph = text_body.paragraphs.len();
         text_body.append_point(data_point, binding.depth);
         if text_body.paragraphs.len() > first_new_paragraph
-          && let Some(association) = presentation_association_id(presentation_point)
+          && let Some(owner) = association
+          && data_point.model_id != owner.model_id
+          && (descendant_slot
+            || owner.r#type != Some(dgm::PointValues::Document)
+            || data_points.len() > 1)
         {
           let mut current = data_point;
           let mut visited = HashSet::new();
@@ -2626,8 +3507,20 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
             let Some(parent) = self.parent_data_point(current) else {
               break;
             };
-            if parent.model_id == association {
+            // A document-associated presOf can select a branch head as its
+            // primary label. Only a semantic parent supplies child text.
+            if parent.r#type == Some(dgm::PointValues::Document) {
+              break;
+            }
+            if parent.model_id == owner.model_id
+              || (owner.r#type == Some(dgm::PointValues::Document)
+                && (descendant_slot
+                  || data_points
+                    .iter()
+                    .any(|binding| binding.point.model_id == parent.model_id)))
+            {
               text_body.descendant_text = true;
+              text_body.branch_text = branch_text;
               for paragraph in &mut text_body.paragraphs[first_new_paragraph..] {
                 paragraph.descendant_text = true;
               }
@@ -2655,7 +3548,6 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       }
     }
     self.tree.as_ref()?;
-    let active_algorithms = self.active_algorithms(layout_node);
     let has_geometry = shape_atom
       .and_then(|shape| shape.r#type.as_deref())
       .is_some_and(|shape_type| !shape_type.is_empty());
@@ -2667,16 +3559,62 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     let is_connector = shape_atom
       .and_then(|shape| shape.r#type.as_deref())
       .is_some_and(|shape_type| shape_type == "conn");
+    if !text_body.is_empty()
+      && let Some(label) = quick_style_label
+    {
+      inherit_text_3d(&mut text_body, label);
+    }
+    if has_geometry
+      && !hidden_geometry
+      && let Some(label) = quick_style_label
+    {
+      inherit_shape_3d(&mut shape_properties, label);
+    }
+    if let Some(properties) = properties {
+      let (horizontal, vertical) = (properties.horizontal_flip, properties.vertical_flip);
+      let has_transform = shape_properties
+        .as_deref()
+        .is_some_and(|properties| properties.transform2_d.is_some());
+      if horizontal.is_some_and(bool::from)
+        || vertical.is_some_and(bool::from)
+        || (has_transform && (horizontal.is_some() || vertical.is_some()))
+      {
+        // Regeneration records each presentation override in the shape's
+        // transform, where the geometry and picture paths already read it.
+        let transform = shape_properties
+          .get_or_insert_with(Default::default)
+          .transform2_d
+          .get_or_insert_with(Default::default);
+        transform.horizontal_flip = horizontal.or(transform.horizontal_flip);
+        transform.vertical_flip = vertical.or(transform.vertical_flip);
+      }
+    }
     let preset_geometry = shape_atom.and_then(diagram_layout_preset_geometry);
     let child = DiagramShapeNode {
       internal_name: name.to_string(),
       text_body,
-      fill: diagram_node_fill(Some(presentation_point), self.colors, self.fallback_fill),
-      fill_opacity: diagram_node_fill_opacity(presentation_point, self.colors),
+      fill: fill.unwrap_or(self.fallback_fill),
+      fill_opacity,
+      has_palette_fill: fill.is_some(),
+      palette_effect_color: effect_color.map(|color| (color, effect_opacity)),
       x: 0.0,
       y: 0.0,
       width: 0.0,
       height: 0.0,
+      hierarchy_children_placed: false,
+      linear_children_placed: false,
+      hierarchy_connector: None,
+      neighbor_offset_pt: (0.0, 0.0),
+      neighbor_offset_fraction: presentation_point
+        .property_set
+        .as_ref()
+        .map_or((0.0, 0.0), |p| {
+          (
+            p.neighbor_offset_width.unwrap_or_default() as f32 / 100_000.0,
+            p.neighbor_offset_height.unwrap_or_default() as f32 / 100_000.0,
+          )
+        }),
+      move_with: layout_node.move_with.clone(),
       custom_scale: presentation_point
         .property_set
         .as_ref()
@@ -2701,6 +3639,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       shape_rotation_deg: shape_atom
         .and_then(|shape| shape.rotation)
         .unwrap_or_default() as f32,
+      shape_local_extents: false,
       connector_angle_deg: 0.0,
       connector_route: DiagramConnectorRoute::Straight,
       connector_dimension: dgm::ConnectorDimensionValues::OneDimension,
@@ -2738,14 +3677,21 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         .unwrap_or_default(),
       data_node_type,
       font_size_pt: self.metrics.font_sizes.get(name).copied(),
+      resolved_layout_fonts: None,
       minimum_font_size_pt: None,
       font_sync_group: None,
       text_order,
       constraints: self.active_constraints(layout_node),
       direct_constraints: self.active_constraints_unfiltered(layout_node),
       size_constraints_applied: false,
+      composite_anchor_scale: None,
+      outer_linear_size: [None; 2],
+      outer_user_values: Vec::new(),
+      linear_geometry_scale: (1.0, 1.0),
+      linear_connector: None,
+      radial_connector: None,
+      circular_connector: None,
       rules: self.active_rules(layout_node),
-      placeholder_line_count: self.placeholder_line_count,
       children: Vec::new(),
     };
     if self.parent_path.is_empty() && !self.tree_root_mapped {
@@ -3283,9 +4229,13 @@ fn parse_constraint(
     // scalar on the current layout node for later child references. Such a
     // self constraint has neither a named child nor a point-type selector.
     if is_user_defined_constraint(constraint.r#type)
+      || (constraint.r#type == dgm::ConstraintValues::Diameter
+        && constraint.r#for.unwrap_or_default() == dgm::ConstraintRelationshipValues::_Self)
       || matches!(
         constraint.r#type,
         dgm::ConstraintValues::Spacing
+          | dgm::ConstraintValues::SiblingSpacing
+          | dgm::ConstraintValues::SecondarySiblingSpacing
           | dgm::ConstraintValues::LeftMargin
           | dgm::ConstraintValues::RightMargin
           | dgm::ConstraintValues::TopMargin
@@ -3314,23 +4264,7 @@ fn parse_constraint(
   {
     return None;
   }
-  if constraint.r#type == dgm::ConstraintValues::None {
-    return None;
-  }
-  Some(DiagramConstraint {
-    for_name: constraint.for_name.clone().unwrap_or_default(),
-    ref_for_name: constraint.reference_for_name.clone().unwrap_or_default(),
-    factor: constraint.fact.unwrap_or(1.0) as f32,
-    value: constraint.val.unwrap_or_default() as f32,
-    has_value: constraint.val.is_some(),
-    target: constraint.r#type,
-    reference: constraint.reference_type.unwrap_or_default(),
-    relationship: constraint.r#for,
-    reference_relationship: constraint.reference_for,
-    operator: constraint.operator,
-    point_type: constraint.point_type,
-    reference_point_type: constraint.reference_point_type,
-  })
+  parse_constraint_unfiltered(constraint)
 }
 
 fn parse_constraint_unfiltered(constraint: &dgm::Constraint) -> Option<DiagramConstraint> {
@@ -3372,6 +4306,12 @@ fn parse_rules(rules: &dgm::RuleList) -> Vec<DiagramRule> {
       target: rule.r#type,
       point_type: rule.point_type,
       value: rule.val.unwrap_or_default() as f32,
+      child_factor: rule
+        .fact
+        .filter(|factor| {
+          rule.r#for == Some(dgm::ConstraintRelationshipValues::Child) && factor.is_finite()
+        })
+        .map(|factor| factor as f32),
     })
     .collect()
 }
@@ -3454,59 +4394,6 @@ fn collect_constraints(node: &dgm::LayoutNode, metrics: &mut LayoutNodeMetrics) 
   }
 }
 
-fn diagram_node_fill(
-  presentation_point: Option<&dgm::Point>,
-  colors: Option<&DiagramStyleColors>,
-  fallback_fill: RgbColor,
-) -> RgbColor {
-  let Some(style_label) = presentation_point
-    .and_then(|point| point.property_set.as_deref())
-    .and_then(|property_set| property_set.presentation_style_label.as_deref())
-  else {
-    return fallback_fill;
-  };
-  let style_index = presentation_point
-    .and_then(|point| point.property_set.as_deref())
-    .and_then(|property_set| property_set.presentation_style_index)
-    .unwrap_or_default()
-    .max(0) as usize;
-  colors
-    .and_then(|colors| colors.fill_by_label.get(style_label))
-    .and_then(|fills| color_by_index(fills, style_index))
-    .unwrap_or(fallback_fill)
-}
-
-fn diagram_node_fill_opacity(
-  presentation_point: &dgm::Point,
-  colors: Option<&DiagramStyleColors>,
-) -> f32 {
-  let Some(properties) = presentation_point.property_set.as_deref() else {
-    return 1.0;
-  };
-  properties
-    .presentation_style_label
-    .as_deref()
-    .and_then(|label| colors.and_then(|colors| colors.fill_opacity_by_label.get(label)))
-    .and_then(|values| {
-      opacity_by_index(
-        values,
-        properties
-          .presentation_style_index
-          .unwrap_or_default()
-          .max(0) as usize,
-      )
-    })
-    .unwrap_or(1.0)
-}
-
-fn opacity_by_index(values: &[f32], index: usize) -> Option<f32> {
-  (!values.is_empty()).then(|| values[index % values.len()])
-}
-
-fn color_by_index(colors: &[RgbColor], index: usize) -> Option<RgbColor> {
-  (!colors.is_empty()).then(|| colors[index % colors.len()])
-}
-
 fn layout_algorithm(algorithm: &dgm::Algorithm) -> LayoutAlgorithm {
   let linear_direction = algorithm
     .parameter
@@ -3536,10 +4423,6 @@ fn layout_algorithm(algorithm: &dgm::Algorithm) -> LayoutAlgorithm {
     .and_then(|parameter| parameter.val.as_deref())
     .map(continue_direction_from_value)
     .unwrap_or_default();
-  let (hierarchy_horizontal_alignment, hierarchy_vertical_alignment) =
-    algorithm_parameter_value(algorithm, dgm::ParameterIdValues::HierarchyAlignment)
-      .map(hierarchy_axis_alignments)
-      .unwrap_or((None, None));
   LayoutAlgorithm {
     kind: algorithm.r#type,
     linear_direction,
@@ -3579,8 +4462,11 @@ fn layout_algorithm(algorithm: &dgm::Algorithm) -> LayoutAlgorithm {
       dgm::ParameterIdValues::NodeVerticalAlignment,
     )
     .map(axis_alignment_from_value),
-    hierarchy_horizontal_alignment,
-    hierarchy_vertical_alignment,
+    hierarchy_alignment: algorithm_parameter_value(
+      algorithm,
+      dgm::ParameterIdValues::HierarchyAlignment,
+    )
+    .and_then(|value| value.parse().ok()),
     grow_direction,
     continue_direction,
     flow_direction: match algorithm_parameter_value(
@@ -3773,9 +4659,10 @@ fn layout_algorithm(algorithm: &dgm::Algorithm) -> LayoutAlgorithm {
       algorithm,
       dgm::ParameterIdValues::ConnectorDimension,
     ) {
-      Some("2D") => dgm::ConnectorDimensionValues::TwoDimension,
-      Some("cust") => dgm::ConnectorDimensionValues::Custom,
-      _ => dgm::ConnectorDimensionValues::OneDimension,
+      Some("1D") => Some(dgm::ConnectorDimensionValues::OneDimension),
+      Some("2D") => Some(dgm::ConnectorDimensionValues::TwoDimension),
+      Some("cust") => Some(dgm::ConnectorDimensionValues::Custom),
+      _ => None,
     },
     connector_bend_at_end: algorithm_parameter_value(algorithm, dgm::ParameterIdValues::BendPoint)
       .is_none_or(|value| value == "end"),
@@ -3783,8 +4670,14 @@ fn layout_algorithm(algorithm: &dgm::Algorithm) -> LayoutAlgorithm {
       algorithm,
       dgm::ParameterIdValues::BeginningArrowheadStyle,
     ) == Some("arr"),
-    connector_end_arrow: algorithm_parameter_value(algorithm, dgm::ParameterIdValues::EndStyle)
-      == Some("arr"),
+    connector_end_arrow: match algorithm_parameter_value(
+      algorithm,
+      dgm::ParameterIdValues::EndStyle,
+    ) {
+      Some("arr") => Some(true),
+      Some("noArr") => Some(false),
+      _ => None,
+    },
     connector_begin_points: algorithm_parameter_value(
       algorithm,
       dgm::ParameterIdValues::BeginningPoints,
@@ -3876,20 +4769,23 @@ fn axis_alignment_from_value(value: &str) -> AxisAlignment {
   }
 }
 
-fn hierarchy_axis_alignments(value: &str) -> (Option<AxisAlignment>, Option<AxisAlignment>) {
-  let horizontal = match value {
-    "tL" | "bL" => Some(AxisAlignment::Start),
-    "tR" | "bR" => Some(AxisAlignment::End),
-    "tCtrCh" | "tCtrDes" | "bCtrCh" | "bCtrDes" => Some(AxisAlignment::Center),
-    _ => None,
-  };
-  let vertical = match value {
-    "lT" | "rT" => Some(AxisAlignment::Start),
-    "lB" | "rB" => Some(AxisAlignment::End),
-    "lCtrCh" | "lCtrDes" | "rCtrCh" | "rCtrDes" => Some(AxisAlignment::Center),
-    _ => None,
-  };
-  (horizontal, vertical)
+fn hierarchy_axis_alignments(
+  value: dgm::HierarchyAlignmentValues,
+) -> (Option<AxisAlignment>, Option<AxisAlignment>) {
+  use AxisAlignment::{Center, End, Start};
+  use dgm::HierarchyAlignmentValues::*;
+  match value {
+    TopLeft | BottomLeft => (Some(Start), None),
+    TopRight | BottomRight => (Some(End), None),
+    TopCenterChildren | TopCenterDescendants | BottomCenterChild | BottomCenterDescendant => {
+      (Some(Center), None)
+    }
+    LeftTop | RightTop => (None, Some(Start)),
+    LeftBottom | RightBottom => (None, Some(End)),
+    LeftCenterChild | LeftCenterDescendant | RightCenterChildren | RightCenterDescendants => {
+      (None, Some(Center))
+    }
+  }
 }
 
 fn connector_point_set_from_value(value: &str) -> ConnectorPointSet {
@@ -3966,11 +4862,66 @@ fn algorithm_parameter_f32(
     .and_then(|value| value.parse::<f32>().ok())
 }
 
-fn layout_diagram_shape_tree(root: &mut DiagramShapeNode) {
+fn layout_diagram_shape_tree(root: &mut DiagramShapeNode, label_fit: &mut DiagramLabelFit<'_>) {
   assign_diagram_font_sync_groups(root, &[]);
-  layout_diagram_shape_node(root, &[], &[], None);
+  layout_diagram_shape_node(root, None, &[], &[], None, label_fit, &mut HashMap::new());
   apply_diagram_pyramid_adjustments(root);
+  apply_diagram_neighbor_offsets(root, 0.0, 0.0, root.width, root.height);
   resolve_diagram_connector_targets(root);
+}
+
+// Neighbor offsets are fractions of the moved shape's laid-out extent.
+// Word constrains the move to the canvas and translates moveWith siblings
+// by the same amount. Apply before attaching connectors to their endpoints.
+fn apply_diagram_neighbor_offsets(node: &mut DiagramShapeNode, x: f32, y: f32, w: f32, h: f32) {
+  if node
+    .children
+    .iter()
+    .any(|child| child.neighbor_offset_pt != (0.0, 0.0))
+  {
+    let limit = |delta: f32, start: f32, size: f32, canvas: f32| {
+      if delta < 0.0 {
+        delta.max((-start).min(0.0))
+      } else {
+        delta.min((canvas - start - size).max(0.0))
+      }
+    };
+    let offsets: Vec<_> = node
+      .children
+      .iter()
+      .map(|child| {
+        let (dx, dy) = child.neighbor_offset_pt;
+        if (dx, dy) == (0.0, 0.0) {
+          return (dx, dy);
+        }
+        let (width, height) = child.visual_size();
+        let left = x + child.x + (child.width - width) * 0.5;
+        let top = y + child.y + (child.height - height) * 0.5;
+        (limit(dx, left, width, w), limit(dy, top, height, h))
+      })
+      .collect();
+    for index in 0..node.children.len() {
+      let target = node.children[index]
+        .move_with
+        .as_deref()
+        .and_then(|name| {
+          node
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, child)| child.internal_name == name)
+            .min_by_key(|(position, _)| index.abs_diff(*position))
+            .map(|(position, _)| position)
+        })
+        .unwrap_or(index);
+      let (dx, dy) = offsets[target];
+      node.children[index].x += dx;
+      node.children[index].y += dy;
+    }
+  }
+  for child in &mut node.children {
+    apply_diagram_neighbor_offsets(child, x + child.x, y + child.y, w, h);
+  }
 }
 
 fn apply_diagram_pyramid_adjustments(node: &mut DiagramShapeNode) {
@@ -4104,17 +5055,29 @@ fn assign_diagram_font_sync_groups(
   } else {
     dgm::ConstraintValues::PrimaryFontSize
   };
-  node.font_sync_group = inherited_groups
-    .iter()
-    .rev()
-    .find(|group| {
+  let find_group = |target, named_only: bool| {
+    inherited_groups.iter().rev().find(|group| {
       group.target == target
-        && (group.for_name.is_empty() || group.for_name == node.internal_name)
+        && (group.for_name == node.internal_name || (!named_only && group.for_name.is_empty()))
         && group
           .point_type
-          .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
+          .is_none_or(|kind| diagram_element_type_matches(node.data_node_type, kind))
     })
-    .map(|group| group.key.clone());
+  };
+  node.font_sync_group = if let Some(group) = find_group(target, false) {
+    Some(group.key.clone())
+  } else if target == dgm::ConstraintValues::SecondaryFontSize {
+    // A named primary group and one shared by dedicated descendant slots
+    // both synchronize the secondary sizes derived from that variable.
+    // An explicit secondary equality takes precedence.
+    find_group(
+      dgm::ConstraintValues::PrimaryFontSize,
+      node.text_body.branch_text != DiagramBranchText::Descendants,
+    )
+    .map(|group| format!("{}:secondary", group.key))
+  } else {
+    None
+  };
 
   let mut descendant_groups = inherited_groups.to_vec();
   for (index, constraint) in node.direct_constraints.iter().enumerate() {
@@ -4220,27 +5183,47 @@ fn apply_direct_node_size_constraints(node: &mut DiagramShapeNode) {
   // The parent algorithm has already assigned this node's slot. Applying a
   // self width/height constraint changes the extent around that slot's center,
   // matching DrawingML's shape-centered layout model.
-  node.x += (original_width - width) / 2.0;
-  node.y += (original_height - height) / 2.0;
-  node.width = width;
-  node.height = height;
+  node.resize_about_center(width, height);
 }
 
 fn layout_diagram_shape_node(
   node: &mut DiagramShapeNode,
+  parent_algorithm: Option<dgm::AlgorithmValues>,
   inherited_constraints: &[DiagramConstraint],
   inherited_rules: &[DiagramRule],
   inherited_vertical_alignment: Option<dgm::TextAnchorVerticalValues>,
+  label_fit: &mut DiagramLabelFit<'_>,
+  sibling_font_heights: &mut HashMap<String, font_height::Layout>,
 ) {
+  if !node.shape_local_extents
+    && (node.outer_linear_size.iter().any(Option::is_some)
+      || (parent_algorithm == Some(dgm::AlgorithmValues::Linear)
+        && node.draws_geometry()
+        && !node.is_connector))
+    && node.children.is_empty()
+    && (node.shape_rotation_deg.abs() % 180.0 - 90.0).abs() < 0.001
+  {
+    // The linear allocator aligns the visual slot before the preset is
+    // rotated. Keep its center when switching to the local geometry frame.
+    node.resize_about_center(node.height, node.width);
+    node.shape_local_extents = true;
+  }
+  let assigned_height = node.height * node.custom_scale.1;
   apply_direct_node_size_constraints(node);
+  // Word resolves neighbor moves against the algorithm slot before applying
+  // the independent custom scale. Canvas clipping uses the final frame.
+  if node.neighbor_offset_fraction != (0.0, 0.0) {
+    let (width, height) = node.visual_size();
+    node.neighbor_offset_pt = (
+      node.neighbor_offset_fraction.0 * width,
+      node.neighbor_offset_fraction.1 * height,
+    );
+  }
   // Presentation customizations resize about the constraint-selected center.
   // Apply before the text algorithm so wrapping sees the customized frame.
   let width = node.width * node.custom_scale.0;
   let height = node.height * node.custom_scale.1;
-  node.x += (node.width - width) / 2.0;
-  node.y += (node.height - height) / 2.0;
-  node.width = width;
-  node.height = height;
+  node.resize_about_center(width, height);
   let mut constraints = inherited_constraints.to_vec();
   constraints.extend(node.constraints.clone());
   let mut rules = inherited_rules.to_vec();
@@ -4252,10 +5235,46 @@ fn layout_diagram_shape_node(
     .find_map(|algorithm| algorithm.text_anchor_vertical)
     .or(inherited_vertical_alignment);
   for algorithm in node.algorithms.clone() {
-    layout_shape_children(node, algorithm, &constraints, &rules, vertical_alignment);
+    layout_shape_children(
+      node,
+      algorithm,
+      &constraints,
+      &rules,
+      vertical_alignment,
+      &mut DiagramLayoutMeasurements {
+        assigned_height,
+        parent_algorithm,
+        sibling_font_heights,
+        label_fit,
+      },
+    );
   }
+  let placement = node.algorithms.iter().rev().find(|algorithm| {
+    !matches!(
+      algorithm.kind,
+      dgm::AlgorithmValues::Text | dgm::AlgorithmValues::Space | dgm::AlgorithmValues::Connector
+    )
+  });
+  let parent_algorithm = placement.map(|algorithm| algorithm.kind);
+  let mut font_heights = HashMap::new();
   for child in &mut node.children {
-    layout_diagram_shape_node(child, &constraints, &rules, vertical_alignment);
+    layout_diagram_shape_node(
+      child,
+      parent_algorithm,
+      &constraints,
+      &rules,
+      vertical_alignment,
+      label_fit,
+      &mut font_heights,
+    );
+  }
+  if let Some(algorithm) =
+    placement.filter(|algorithm| algorithm.kind == dgm::AlgorithmValues::Linear)
+  {
+    if !node.linear_children_placed {
+      linear::align_nested_rows(&mut node.children, node.width, algorithm);
+    }
+    font_height::limit_placed_labels(node, label_fit);
   }
 }
 
@@ -4265,6 +5284,7 @@ fn layout_shape_children(
   constraints: &[DiagramConstraint],
   rules: &[DiagramRule],
   inherited_vertical_alignment: Option<dgm::TextAnchorVerticalValues>,
+  measurements: &mut DiagramLayoutMeasurements<'_, '_>,
 ) {
   node.children.retain(|child| {
     matches!(
@@ -4274,11 +5294,46 @@ fn layout_shape_children(
       || (algorithm.kind == dgm::AlgorithmValues::Composite
         && child.has_spatial_constraint(constraints))
   });
+  let mut linear_bounds = None;
   match algorithm.kind {
-    dgm::AlgorithmValues::Composite => composite_layout_tree(node, algorithm.clone(), constraints),
-    dgm::AlgorithmValues::Linear => linear_layout_tree(node, algorithm.clone(), constraints, rules),
-    dgm::AlgorithmValues::Cycle => cycle_layout_tree(node, algorithm.clone(), constraints),
+    dgm::AlgorithmValues::Composite => composite_layout_tree(
+      node,
+      algorithm.clone(),
+      constraints,
+      rules,
+      Some(measurements),
+    ),
+    dgm::AlgorithmValues::Linear => {
+      if node.linear_children_placed
+        || linear_nested::fit(node, &algorithm, constraints, rules, measurements.label_fit)
+          .is_some()
+      {
+        return;
+      }
+      linear_bounds = linear_layout_tree(
+        node,
+        algorithm.clone(),
+        constraints,
+        rules,
+        measurements.label_fit,
+      );
+    }
+    dgm::AlgorithmValues::Cycle => cycle_layout_tree(
+      node,
+      algorithm.clone(),
+      constraints,
+      rules,
+      measurements.label_fit,
+    ),
     dgm::AlgorithmValues::HierarchyRoot | dgm::AlgorithmValues::HierarchyChild => {
+      if node.hierarchy_children_placed
+        || (algorithm.kind == dgm::AlgorithmValues::HierarchyChild
+          && hierarchy::fit(node, constraints, measurements.label_fit))
+      {
+        // The fitter has already centered the occupied extent. The
+        // algorithm's child alignment cannot reposition its fitted branches.
+        return;
+      }
       hierarchy_layout_tree(node, algorithm.clone(), constraints)
     }
     dgm::AlgorithmValues::Snake => snake_layout_tree(node, algorithm.clone(), constraints),
@@ -4301,11 +5356,13 @@ fn layout_shape_children(
   align_children_in_parent(
     node,
     algorithm.horizontal_alignment.or_else(|| {
-      (algorithm.kind == dgm::AlgorithmValues::Linear
-        && matches!(
-          algorithm.linear_direction,
-          LinearDirection::Left | LinearDirection::Right
-        ))
+      ((algorithm.kind == dgm::AlgorithmValues::Composite
+        && measurements.parent_algorithm.is_none())
+        || (algorithm.kind == dgm::AlgorithmValues::Linear
+          && matches!(
+            algorithm.linear_direction,
+            LinearDirection::Left | LinearDirection::Right
+          )))
       .then_some(AxisAlignment::Center)
     }),
     algorithm.vertical_alignment.or_else(|| {
@@ -4316,7 +5373,48 @@ fn layout_shape_children(
         ))
       .then_some(AxisAlignment::Center)
     }),
+    None,
+    linear_bounds,
   );
+  if algorithm.kind == dgm::AlgorithmValues::Composite && measurements.owns_composite_frame() {
+    // Alignment consumes the visual slot. Map painted leaves into their
+    // local geometry frame after the containing composite places them.
+    for child in &mut node.children {
+      if child.children.is_empty() && child.draws_geometry() && !child.is_connector {
+        let (width, height) =
+          composite::rotated_size(child.width, child.height, shape_rotation_degrees(child));
+        if width != child.width || height != child.height {
+          child.resize_about_center(width, height);
+          child.size_constraints_applied = true;
+          child.shape_local_extents = true;
+        }
+      }
+    }
+  }
+}
+
+// Format the label in design coordinates before its containing algorithm fits
+// the drawing. The host measures exactly the paragraph, insets and font that
+// will later be painted. Printed font floors only apply after canvas fitting.
+fn design_label(
+  node: &DiagramShapeNode,
+  alg: &LayoutAlgorithm,
+  size: (f32, f32),
+  constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+) -> Option<DiagramShape> {
+  if node.text_body.is_empty() {
+    return None;
+  }
+  let mut probe = node.clone();
+  (probe.width, probe.height) = size;
+  apply_text_algorithm(&mut probe, alg.clone(), constraints, rules, None);
+  if !probe.text_body.auto_fit {
+    return None;
+  }
+  let mut label = diagram_shape(&probe, 0.0, 0.0);
+  label.minimum_font_size_pt = None;
+  Some(label)
 }
 
 fn apply_text_algorithm(
@@ -4340,18 +5438,34 @@ fn apply_text_algorithm(
   let anchor_child_text = has_child_text || node.text_body.descendant_text;
   let right_to_left = node.text_body.is_right_to_left();
   let has_direct_font_size = node.text_body.has_direct_font_size();
-  let font_size = constraints
-    .iter()
-    .rev()
-    .find(|constraint| {
-      constraint.target == dgm::ConstraintValues::PrimaryFontSize
+  let font_constraint = |target| {
+    constraints.iter().rev().find(|constraint| {
+      constraint.target == target
+        // A relative cap is evaluated after its referenced label fits. The
+        // preferred font still supplies the primary and secondary trial sizes.
+        && !font_height::is_primary_font_limit(constraint)
         && (constraint.for_name.is_empty() || constraint.for_name == node.internal_name)
         && constraint
           .point_type
           .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
     })
-    .map(|constraint| constraint.value)
-    .filter(|value| *value > 0.0);
+  };
+  let font_size = node
+    .resolved_layout_fonts
+    .map(|(primary, _)| primary)
+    .or_else(|| {
+      font_constraint(dgm::ConstraintValues::PrimaryFontSize).and_then(|constraint| {
+        if constraint.value > 0.0 {
+          Some(constraint.value)
+        } else if constraint.reference == dgm::ConstraintValues::SecondaryFontSize {
+          font_constraint(dgm::ConstraintValues::SecondaryFontSize)
+            .map(|secondary| secondary.value * constraint.factor)
+            .filter(|value| *value > 0.0)
+        } else {
+          None
+        }
+      })
+    });
   if let Some(font_size) = font_size {
     node.font_size_pt = Some(font_size);
   }
@@ -4374,14 +5488,24 @@ fn apply_text_algorithm(
     })
     .map(|rule| rule.value)
     .filter(|value| *value > 0.0);
+  let secondary = node
+    .resolved_layout_fonts
+    .map(|(_, secondary)| secondary)
+    .unwrap_or_else(
+      || match font_constraint(dgm::ConstraintValues::SecondaryFontSize) {
+        Some(c) if c.value > 0.0 => SecondaryFontSize::Points(c.value),
+        Some(c) if c.reference == dgm::ConstraintValues::PrimaryFontSize && c.factor > 0.0 => {
+          SecondaryFontSize::Relative(c.factor)
+        }
+        _ => SecondaryFontSize::default(),
+      },
+    );
+  node.text_body.layout_font_fixed = node.resolved_layout_fonts.is_some();
   node.text_body.apply_text_margins(
     node.width,
     node.height,
-    has_direct_font_size
-      .then(|| node.text_body.direct_primary_font_size_pt())
-      .flatten()
-      .or(font_size)
-      .or(node.font_size_pt),
+    font_size.or(node.font_size_pt),
+    secondary,
     node.data_node_type,
     constraints,
   );
@@ -4438,12 +5562,18 @@ fn apply_text_algorithm(
     node.text_body.set_horizontal_anchor_center(centered);
   }
   node.text_body.apply_algorithm_spacing(&algorithm);
+  let start_bullets_at_level = node
+    .algorithms
+    .last()
+    .map_or(2, |algorithm| algorithm.start_bullets_at_level);
+  let descendant_bullets =
+    node.text_body.branch_text == DiagramBranchText::Descendants && start_bullets_at_level == 1;
   let alignment = node
     .algorithms
     .iter()
     .rev()
     .find_map(|algorithm| {
-      let directional = match (has_child_text, right_to_left) {
+      let directional = match (has_child_text || descendant_bullets, right_to_left) {
         (true, true) => algorithm.shape_text_right_to_left_alignment_with_children,
         (true, false) => algorithm.shape_text_left_to_right_alignment_with_children,
         (false, true) => algorithm.parent_text_right_to_left_alignment,
@@ -4451,39 +5581,23 @@ fn apply_text_algorithm(
       };
       directional.or(algorithm.text_alignment)
     })
-    .map(drawingml_alignment_from_diagram);
-  node.text_body.apply_text_algorithm_paragraph_rules(
-    node
-      .algorithms
-      .iter()
-      .rev()
-      .map(|algorithm| algorithm.start_bullets_at_level)
-      .next()
-      .unwrap_or(2),
-    alignment,
-  );
+    .map(drawingml_alignment_from_diagram)
+    .or_else(|| {
+      // MS-OI29500 §21.4.7.49 gives child text a direction-specific default.
+      descendant_bullets.then_some(if right_to_left {
+        a::TextAlignmentTypeValues::Right
+      } else {
+        a::TextAlignmentTypeValues::Left
+      })
+    });
+  node
+    .text_body
+    .apply_text_algorithm_paragraph_rules(start_bullets_at_level, alignment);
   if let Some(primary_font_size) = font_size {
-    let secondary_font_size = constraints
-      .iter()
-      .rev()
-      .find(|constraint| {
-        constraint.target == dgm::ConstraintValues::SecondaryFontSize
-          && (constraint.for_name.is_empty() || constraint.for_name == node.internal_name)
-          && constraint
-            .point_type
-            .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
-      })
-      .map(|constraint| {
-        if constraint.value > 0.0 {
-          constraint.value
-        } else if constraint.reference == dgm::ConstraintValues::PrimaryFontSize {
-          primary_font_size * constraint.factor
-        } else {
-          primary_font_size * SMARTART_DEFAULT_SECONDARY_FONT_SCALE
-        }
-      })
-      .filter(|value| *value > 0.0)
-      .unwrap_or(primary_font_size * SMARTART_DEFAULT_SECONDARY_FONT_SCALE);
+    let secondary_font_size = match secondary {
+      SecondaryFontSize::Points(size) => size,
+      SecondaryFontSize::Relative(scale) => primary_font_size * scale,
+    };
     node
       .text_body
       .apply_font_sizes(primary_font_size, secondary_font_size);
@@ -4559,6 +5673,25 @@ fn text_pre_rotation_degrees(
 }
 
 impl DiagramShapeNode {
+  fn resize_about_center(&mut self, width: f32, height: f32) {
+    let dx = (self.width - width) * 0.5;
+    let dy = (self.height - height) * 0.5;
+    self.x += dx;
+    self.y += dy;
+    self.width = width;
+    self.height = height;
+    for point in [
+      &mut self.connector_start_override,
+      &mut self.connector_end_override,
+    ]
+    .into_iter()
+    .flatten()
+    {
+      point.0 -= dx;
+      point.1 -= dy;
+    }
+  }
+
   fn customized_slot_scale(&self, horizontal: bool) -> f32 {
     let own_scale = if horizontal {
       self.custom_scale.0
@@ -4676,14 +5809,19 @@ fn constraint_reference_name(
       .reference_point_type
       .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
       .then(String::new),
-    dgm::ConstraintRelationshipValues::Child => target_name
-      .and_then(|target_name| {
-        node
-          .children
-          .iter()
-          .find(|child| child.internal_name == target_name && reference_matches(child))
+    dgm::ConstraintRelationshipValues::Child => node
+      .children
+      .iter()
+      .filter(|child| reference_matches(child))
+      // Empty spacing atoms can share presAssocID with a drawn transition.
+      // refPtType names the transition's presentation size, including when a
+      // spacer itself is the target of the constraint.
+      .min_by_key(|child| {
+        (
+          constraint.reference_point_type.is_some() && is_pure_sibling_space(child),
+          Some(child.internal_name.as_str()) != target_name,
+        )
       })
-      .or_else(|| node.children.iter().find(|child| reference_matches(child)))
       .map(|child| child.internal_name.clone()),
     dgm::ConstraintRelationshipValues::Descendant => target_name
       .and_then(|target_name| diagram_descendant_by_name(node, target_name))
@@ -4779,111 +5917,202 @@ fn direct_constraint_applies_to_node(
       .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
 }
 
-fn has_unbounded_height_rule(rules: &[DiagramRule], for_name: &str) -> bool {
-  rules.iter().any(|rule| {
-    rule.target == dgm::ConstraintValues::Height
-      && rule.value.is_infinite()
-      && (rule.for_name.is_empty() || rule.for_name == for_name)
+fn child_rule_factor(
+  rules: &[DiagramRule],
+  axis: dgm::ConstraintValues,
+  child: &DiagramShapeNode,
+) -> Option<f32> {
+  rules.iter().find_map(|rule| {
+    (rule.target == axis
+      && rule.for_name == child.internal_name
+      && rule
+        .point_type
+        .is_none_or(|ty| diagram_element_type_matches(child.data_node_type, ty)))
+    .then_some(rule.child_factor)
+    .flatten()
   })
 }
 
-fn diagram_placeholder_text_height(
-  node: &DiagramShapeNode,
-  properties: &HashMap<dgm::ConstraintValues, f32>,
+fn is_font_height_constraint(constraint: &DiagramConstraint) -> bool {
+  use dgm::ConstraintValues as C;
+  constraint.target == C::Height
+    && matches!(
+      constraint.reference,
+      C::PrimaryFontSize | C::SecondaryFontSize
+    )
+}
+
+fn fit_composite_font_height(
+  child: &DiagramShapeNode,
+  constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+  preferred: f32,
+  available: f32,
 ) -> Option<f32> {
-  if node.placeholder_line_count == 0 {
+  use dgm::ConstraintValues as C;
+
+  const EMU_PT: f32 = 1.0 / 12_700.0;
+  if preferred - available <= EMU_PT
+    || !child.rules.iter().any(|rule| {
+      rule.target == C::Height
+        && rule.value.is_infinite()
+        && (rule.for_name.is_empty() || rule.for_name == child.internal_name)
+    })
+  {
     return None;
   }
-  let primary_font_size =
-    layout_property_value(properties, dgm::ConstraintValues::PrimaryFontSize).or(node.font_size_pt);
-  let secondary_font_size =
-    layout_property_value(properties, dgm::ConstraintValues::SecondaryFontSize)
-      .or(primary_font_size.map(|value| value * SMARTART_DEFAULT_SECONDARY_FONT_SCALE));
-  let line_font_size = secondary_font_size.or(primary_font_size)?;
-  let mut vertical_margins = 0.0;
-  for constraint in &node.direct_constraints {
-    if !matches!(
-      constraint.target,
-      dgm::ConstraintValues::TopMargin | dgm::ConstraintValues::BottomMargin
-    ) {
-      continue;
-    }
-    let value = match constraint.reference {
-      dgm::ConstraintValues::PrimaryFontSize => primary_font_size,
-      dgm::ConstraintValues::SecondaryFontSize => secondary_font_size,
-      dgm::ConstraintValues::Width => Some(node.width),
-      dgm::ConstraintValues::Height => Some(node.height),
-      dgm::ConstraintValues::None if constraint.has_value => {
-        Some(constraint_value_points(constraint))
-      }
-      _ => None,
-    };
-    if let Some(value) = value {
-      vertical_margins += if constraint.reference == dgm::ConstraintValues::None {
-        value
-      } else {
-        value * constraint.factor
-      };
-    }
+  let bound = constraints.iter().rev().find(|constraint| {
+    constraint.for_name == child.internal_name
+      && constraint.target == C::Height
+      && (constraint.reference != C::None || constraint.has_value)
+  })?;
+  if !is_font_height_constraint(bound)
+    || !bound.factor.is_finite()
+    || bound.factor <= 0.0
+    || !matches!(
+      bound.operator.unwrap_or_default(),
+      dgm::BoolOperatorValues::None | dgm::BoolOperatorValues::Equal
+    )
+  {
+    return None;
   }
-  Some(
-    line_font_size * SMARTART_DEFAULT_LINE_HEIGHT_SCALE * node.placeholder_line_count as f32
-      + vertical_margins,
-  )
+  let rule = rules.iter().rev().find(|rule| {
+    rule.target == bound.reference
+      && (rule.for_name.is_empty() || rule.for_name == bound.ref_for_name)
+      && rule.point_type.is_none()
+      && rule.value.is_finite()
+  })?;
+  // Office reduces the design font size to an integral number of points.
+  // The same scale keeps the dependent geometry on its millimetre step.
+  let points_per_step = millimeters_to_points(bound.factor);
+  let font_points = ((available + EMU_PT) / points_per_step).floor();
+  (font_points >= rule.value.round()).then(|| millimeters_to_points(font_points * bound.factor))
+}
+
+/// Fits a composite child in 32 equal intervals between its preferred size
+/// factor and its rule factor, as in Word's composite layout.
+fn fit_composite_child_extent(
+  child: &DiagramShapeNode,
+  rules: &[DiagramRule],
+  constraints: &[DiagramConstraint],
+  axis: dgm::ConstraintValues,
+  preferred: f32,
+  available: f32,
+) -> f32 {
+  const EMU_PT: f32 = 1.0 / 12_700.0;
+  let available = available.max(0.0);
+  // Coordinates go back to integral EMUs. An f32 rounding residue at
+  // an exact boundary must not consume an entire relaxation step.
+  if preferred - available <= EMU_PT {
+    return preferred.max(0.0);
+  }
+  let Some(bound) = constraints.iter().rev().find(|c| {
+    c.target == axis
+      && c.for_name == child.internal_name
+      && c.ref_for_name.is_empty()
+      && c.reference == axis
+      && c.factor > 0.0
+      && matches!(
+        c.operator.unwrap_or_default(),
+        dgm::BoolOperatorValues::None | dgm::BoolOperatorValues::Equal
+      )
+  }) else {
+    return available;
+  };
+  let minimum_factor = child_rule_factor(rules, axis, child);
+  let Some(factor) = minimum_factor else {
+    // With no relaxation rule, a child anchored to its sibling retains
+    // its authored extent. Its parent can fit the complete arrangement.
+    let start = if axis == dgm::ConstraintValues::Width {
+      dgm::ConstraintValues::Left
+    } else {
+      dgm::ConstraintValues::Top
+    };
+    let sibling_anchor = constraints.iter().any(|c| {
+      c.for_name == child.internal_name
+        && c.target == start
+        && !c.ref_for_name.is_empty()
+        && c.ref_for_name != child.internal_name
+    });
+    return if sibling_anchor { preferred } else { available };
+  };
+  let minimum = preferred * (factor / bound.factor);
+  if minimum < 0.0 || minimum > available || minimum >= preferred {
+    return available;
+  }
+  let step = (preferred - minimum) / 32.0;
+  let steps = ((preferred - available - EMU_PT) / step).ceil();
+  (preferred - steps * step).max(minimum)
 }
 
 fn composite_layout_tree(
   node: &mut DiagramShapeNode,
   algorithm: LayoutAlgorithm,
   constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+  measurements: Option<&mut DiagramLayoutMeasurements<'_, '_>>,
 ) {
+  use dgm::ConstraintValues as C;
+
   let mut constraints = expand_constraints_for_children(node, constraints);
-  let mut properties: HashMap<String, HashMap<dgm::ConstraintValues, f32>> = HashMap::new();
-  let parent_width = if algorithm.aspect_ratio.unwrap_or_default() == 1.0 {
-    node.width.min(node.height)
-  } else {
-    node.width
-  };
-  let parent_x_offset = if parent_width < node.width {
-    (node.width - parent_width) / 2.0
-  } else {
-    0.0
-  };
-  properties.insert(
-    String::new(),
-    HashMap::from([
-      (dgm::ConstraintValues::Width, parent_width),
-      (dgm::ConstraintValues::Height, node.height),
-      (dgm::ConstraintValues::Left, 0.0),
-      (dgm::ConstraintValues::Top, 0.0),
-      (dgm::ConstraintValues::Right, parent_width),
-      (dgm::ConstraintValues::Bottom, node.height),
-      (dgm::ConstraintValues::CenterHeight, parent_width / 2.0),
-      (dgm::ConstraintValues::CenterWidth, node.height / 2.0),
-      (
-        dgm::ConstraintValues::Diameter,
-        parent_width.min(node.height),
-      ),
-    ]),
-  );
+  if constraints.iter().any(is_font_height_constraint) {
+    for child in &mut node.children {
+      let is_inherited_height = |constraint: &DiagramConstraint| {
+        constraint.for_name == child.internal_name
+          && is_font_height_constraint(constraint)
+          && constraint.relationship == Some(dgm::ConstraintRelationshipValues::Descendant)
+      };
+      let has_height_group = constraints.iter().any(|constraint| {
+        constraint.for_name == child.internal_name
+          && constraint.target == C::Height
+          && constraint.reference == C::None
+          && !constraint.has_value
+          && constraint.operator == Some(dgm::BoolOperatorValues::Equal)
+      });
+      if !has_height_group || !constraints.iter().any(is_inherited_height) {
+        continue;
+      }
+      let owns_height = |constraint: &DiagramConstraint| {
+        constraint.target == C::Height
+          && constraint.for_name.is_empty()
+          && constraint
+            .relationship
+            .is_none_or(|relation| relation == dgm::ConstraintRelationshipValues::_Self)
+          && constraint
+            .point_type
+            .is_none_or(|ty| diagram_element_type_matches(child.data_node_type, ty))
+      };
+      // A dimension declared on the child takes its group's transferred value.
+      // Keep local proportional limits for the child algorithm to apply.
+      if child.direct_constraints.iter().any(owns_height) {
+        child.direct_constraints.retain(|constraint| {
+          !(owns_height(constraint)
+            && constraint.reference == C::None
+            && matches!(
+              constraint.operator.unwrap_or_default(),
+              dgm::BoolOperatorValues::None | dgm::BoolOperatorValues::Equal
+            ))
+        });
+      } else {
+        constraints.retain(|constraint| !is_inherited_height(constraint));
+      }
+    }
+  }
+  let fit_canvas = measurements
+    .as_deref()
+    .is_none_or(DiagramLayoutMeasurements::owns_composite_frame);
+  let fit_by_parent = node.composite_anchor_scale.is_some();
+  let ratio = algorithm
+    .aspect_ratio
+    .filter(|&ratio| ratio.is_finite() && ratio > 0.0 && (fit_canvas || ratio == 1.0));
+  let fit_root_width = ratio.is_none()
+    && algorithm.horizontal_alignment != Some(AxisAlignment::None)
+    && measurements
+      .as_deref()
+      .is_some_and(|measurements| measurements.parent_algorithm.is_none());
+  let (mut parent_width, mut parent_height) = composite::fit_aspect(node.width, node.height, ratio);
+  let mut properties = composite::properties(node, (parent_width, parent_height));
   for child in &node.children {
-    let width = if child.width > 0.0 {
-      child.width
-    } else {
-      parent_width
-    };
-    let height = if child.height > 0.0 {
-      child.height
-    } else {
-      node.height
-    };
-    properties.insert(
-      child.internal_name.clone(),
-      HashMap::from([
-        (dgm::ConstraintValues::Width, width),
-        (dgm::ConstraintValues::Height, height),
-      ]),
-    );
     for direct in &child.direct_constraints {
       if !direct_constraint_applies_to_node(direct, child) {
         continue;
@@ -4899,9 +6128,48 @@ fn composite_layout_tree(
     }
   }
   solve_layout_constraints(&constraints, &mut properties);
+  if fit_canvas && ratio.is_some() {
+    let scale = composite::scale_to_fit(node, &properties, (parent_width, parent_height));
+    if scale < 1.0 {
+      parent_width *= scale;
+      parent_height *= scale;
+      properties = composite::properties(node, (parent_width, parent_height));
+      solve_layout_constraints(&constraints, &mut properties);
+    }
+  }
+  let parent_x_offset = (node.width - parent_width) / 2.0;
+  let parent_y_offset = if fit_canvas {
+    (node.height - parent_height) / 2.0
+  } else {
+    0.0
+  };
+  let font_heights = measurements.and_then(|measurements| {
+    font_height::layout(node, &mut constraints, rules, &mut properties, measurements)
+  });
+  if font_heights.is_some() {
+    solve_layout_constraints(&constraints, &mut properties);
+  }
+  // A size constraint declared on the composite reads its canvas even if
+  // its target is placed later by a nested row or column.
+  let descendant_sizes: Vec<_> = node
+    .direct_constraints
+    .iter()
+    .filter(|constraint| {
+      use dgm::ConstraintRelationshipValues as Scope;
+      constraint.relationship == Some(Scope::Descendant)
+        && constraint.reference_relationship.unwrap_or_default() == Scope::_Self
+        && constraint.ref_for_name.is_empty()
+        && matches!(constraint.target, C::Width | C::Height)
+        && matches!(constraint.reference, C::Width | C::Height)
+    })
+    .cloned()
+    .collect();
+  if !descendant_sizes.is_empty() {
+    let sizes = expand_constraints_for_children(node, &descendant_sizes);
+    linear::assign_descendant_sizes(node, &sizes, &properties);
+  }
   let mut vertical_min = f32::MAX;
   let mut vertical_max = 0.0_f32;
-  let child_count = node.children.len();
   for child in &mut node.children {
     // Composite constraints are order-sensitive. Re-apply the constraints for
     // the current child after earlier children have accepted their local
@@ -4921,7 +6189,13 @@ fn composite_layout_tree(
     // is not a request to keep an earlier, smaller inherited size.  Apply
     // these local constraints last, as CompositeAlg does in LibreOffice.
     for direct in &child.direct_constraints {
-      if !direct_constraint_applies_to_node(direct, child) || !direct.ref_for_name.is_empty() {
+      if !direct_constraint_applies_to_node(direct, child)
+        || !direct.ref_for_name.is_empty()
+        || (direct.target == C::Height
+          && font_heights
+            .as_ref()
+            .is_some_and(|layout| layout.has_height(&child.internal_name)))
+      {
         continue;
       }
       if direct.reference == dgm::ConstraintValues::None && !direct.has_value {
@@ -4938,13 +6212,62 @@ fn composite_layout_tree(
       direct.operator = Some(dgm::BoolOperatorValues::Equal);
       apply_constraint_to_layout(&direct, &mut properties);
     }
+    // A bound on the other axis uses the final width or height, including
+    // limits authored later in the list. Word keeps h <= w square when
+    // the independently capped width is smaller. The following sibling's
+    // top anchor also references that fitted height.
+    for bound in constraints.iter().filter(|c| {
+      use dgm::ConstraintValues::{Height, Width};
+      c.for_name == child.internal_name
+        && c.ref_for_name == child.internal_name
+        && c.operator == Some(dgm::BoolOperatorValues::LessThanOrEqualTo)
+        && matches!((c.target, c.reference), (Width, Height) | (Height, Width))
+    }) {
+      apply_constraint_to_layout(bound, &mut properties);
+    }
     let properties_for_child = properties.get(child.internal_name.as_str());
     let mut width = parent_width;
-    let mut height = node.height;
+    let mut height = parent_height;
     let mut x = 0.0;
     let mut y = 0.0;
     let mut fitted_aspect = false;
     if let Some(properties_for_child) = properties_for_child {
+      child
+        .outer_user_values
+        .extend(properties_for_child.iter().filter_map(|(&target, &value)| {
+          is_user_defined_constraint(target).then_some((target, value))
+        }));
+      // The composite resolves a margin that refers to a sibling's size.
+      // Its geometric variables use millimetres; the resulting text margin
+      // is read as points. In Word's saved drawing a 29.414 pt image and
+      // a factor of 1.25 produce a 12.971 pt inset on its neighbour.
+      if !child.text_body.is_empty() {
+        use dgm::ConstraintValues as C;
+        for bound in constraints.iter().filter(|c| {
+          c.for_name == child.internal_name
+            && !c.ref_for_name.is_empty()
+            && c.ref_for_name != c.for_name
+            && matches!(c.reference, C::Width | C::Height)
+            && matches!(
+              c.target,
+              C::LeftMargin | C::TopMargin | C::RightMargin | C::BottomMargin
+            )
+        }) {
+          if child
+            .direct_constraints
+            .iter()
+            .any(|own| own.target == bound.target && own.for_name.is_empty())
+          {
+            continue;
+          }
+          let Some(&length) = properties_for_child.get(&bound.target) else {
+            continue;
+          };
+          child
+            .text_body
+            .set_missing_layout_inset(bound.target, length * GEOMETRY_TO_TEXT_MARGIN);
+        }
+      }
       // Only authored/resolved anchor properties constrain placement. A top
       // inferred from ctrY and the old height is not a second top anchor when
       // the canvas bounds an explicitly proportional slot.
@@ -4953,6 +6276,10 @@ fn composite_layout_tree(
           .get(&property)
           .and_then(|_| layout_property_value(properties_for_child, property))
       };
+      if child.is_connector {
+        child.circular_connector =
+          circular_connector::Dimensions::from_properties(properties_for_child);
+      }
       let left = anchor(dgm::ConstraintValues::Left);
       let right = anchor(dgm::ConstraintValues::Right);
       let top = anchor(dgm::ConstraintValues::Top);
@@ -5005,7 +6332,7 @@ fn composite_layout_tree(
         // the containing canvas bounds the slot. Recompute its anchor with
         // that fitted size; clipping only h leaves an ellipse above the box.
         let scale = ((node.width - (x + parent_x_offset).max(0.0)).max(0.0) / width)
-          .min((node.height - y.max(0.0)).max(0.0) / height)
+          .min((node.height - (y + parent_y_offset).max(0.0)).max(0.0) / height)
           .min(1.0);
         if scale < 1.0 {
           width *= scale;
@@ -5014,53 +6341,56 @@ fn composite_layout_tree(
           fitted_aspect = true;
         }
       }
+      let (fitted_width, fitted_height) =
+        composite::fit_aspect(width, height, composite::child_aspect(child));
+      if fitted_width != width || fitted_height != height {
+        x += (width - fitted_width) / 2.0;
+        y += (height - fitted_height) / 2.0;
+        width = fitted_width;
+        height = fitted_height;
+        fitted_aspect = true;
+      }
     }
-    x += parent_x_offset;
+    let anchor_scale = node.composite_anchor_scale.unwrap_or(1.0);
+    x = x * anchor_scale + parent_x_offset;
+    y = y * anchor_scale + parent_y_offset;
     child.x = if x.is_finite() { x } else { 0.0 };
     child.y = if y.is_finite() { y } else { 0.0 };
     child.width = if width.is_finite() {
-      width.max(0.0).min((node.width - child.x.max(0.0)).max(0.0))
+      if fit_root_width || fit_by_parent {
+        width.max(0.0)
+      } else {
+        fit_composite_child_extent(
+          child,
+          &node.rules,
+          &constraints,
+          dgm::ConstraintValues::Width,
+          width,
+          node.width - child.x.max(0.0),
+        )
+      }
     } else {
       parent_width
     };
-    child.height = if height.is_finite() {
-      height
-        .max(0.0)
-        .min((node.height - child.y.max(0.0)).max(0.0))
+    child.height = if height.is_finite() && fit_by_parent {
+      height.max(0.0)
+    } else if height.is_finite() {
+      let available = node.height - child.y.max(0.0);
+      fit_composite_font_height(child, &constraints, rules, height, available).unwrap_or_else(
+        || {
+          fit_composite_child_extent(
+            child,
+            &node.rules,
+            &constraints,
+            dgm::ConstraintValues::Height,
+            height,
+            available,
+          )
+        },
+      )
     } else {
-      node.height
+      parent_height
     };
-    let has_stacked_top = constraints.iter().any(|constraint| {
-      constraint.for_name == child.internal_name
-        && constraint.target == dgm::ConstraintValues::Top
-        && constraint.reference == dgm::ConstraintValues::Height
-        && !constraint.ref_for_name.is_empty()
-        && constraint.ref_for_name != child.internal_name
-    });
-    let has_explicit_bottom = constraints.iter().any(|constraint| {
-      constraint.for_name == child.internal_name
-        && constraint.target == dgm::ConstraintValues::Bottom
-    });
-    if child_count > 1
-      && node
-        .rules
-        .iter()
-        .any(|rule| rule.target == dgm::ConstraintValues::Height && rule.value.is_infinite())
-      && has_unbounded_height_rule(&child.rules, child.internal_name.as_str())
-      && child.text_body.is_empty()
-      && has_stacked_top
-      && !has_explicit_bottom
-      && let Some(preferred_height) = properties_for_child
-        .and_then(|properties| diagram_placeholder_text_height(child, properties))
-    {
-      // An empty descendant-text panel still reserves the line capacity shown
-      // by the layout definition's sample data. The rule may grow the initial
-      // constraint to that preferred size, but never beyond the remaining
-      // composite canvas.
-      child.height = preferred_height
-        .max(child.height)
-        .min((node.height - child.y.max(0.0)).max(0.0));
-    }
     if fitted_aspect
       && let Some(properties_for_child) = properties.get_mut(child.internal_name.as_str())
     {
@@ -5085,15 +6415,26 @@ fn composite_layout_tree(
         properties_for_child.insert(dimension, value - offset);
       }
     }
-    vertical_min = vertical_min.min(child.y);
-    vertical_max = vertical_max.max(child.y + child.height);
+    // Composite centering uses the child's customized extent. A centered
+    // resize of the outermost label shifts its siblings before any moves.
+    let inset = child.height * (1.0 - child.custom_scale.1) * 0.5;
+    vertical_min = vertical_min.min(child.y + inset);
+    vertical_max = vertical_max.max(child.y + child.height - inset);
+  }
+  linear::position_move_with_labels(node);
+  if fit_root_width {
+    composite::fit_occupied_width(node);
   }
   // Composite coordinates describe the relative arrangement of the child
   // extent.  Office and LibreOffice center that complete extent whenever it
   // fits, including layouts whose children use explicit `t`/`b` constraints
   // internally (hList1 is the common counterexample to treating those as a
   // canvas-level anchor).
-  if vertical_min >= 0.0 && vertical_min <= vertical_max && vertical_max <= node.height {
+  if !fit_by_parent
+    && vertical_min >= 0.0
+    && vertical_min <= vertical_max
+    && vertical_max <= node.height
+  {
     // The children may already have a nonzero, centered origin from ctrY.
     // Center their full extent, not just its height: adding half the spare
     // height again would translate an already centered layout a second time.
@@ -5104,9 +6445,13 @@ fn composite_layout_tree(
       }
     }
   }
-  if node.child_order == dgm::ChildOrderValues::Top {
-    node.children.reverse();
-  }
+  hierarchy::layout_composite_rows(
+    node,
+    &constraints,
+    &properties,
+    parent_x_offset,
+    parent_width,
+  );
 }
 
 fn apply_constraint_to_layout(
@@ -5115,6 +6460,16 @@ fn apply_constraint_to_layout(
 ) -> bool {
   let reference = properties.get(constraint.ref_for_name.as_str());
   let value = if constraint.reference == dgm::ConstraintValues::None {
+    // A user variable can be declared locally and assigned by an enclosing
+    // layout. The declaration supplies zero only before a value is in scope.
+    if !constraint.has_value
+      && is_user_defined_constraint(constraint.target)
+      && properties
+        .get(&constraint.for_name)
+        .is_some_and(|values| values.contains_key(&constraint.target))
+    {
+      return false;
+    }
     // CT_Constraint.val defaults to zero when there is no reference or
     // comparison operator: a zero-width spacer still owns its position.
     // A no-value `op="equ"` instead keeps a relationship set uniform after
@@ -5129,7 +6484,15 @@ fn apply_constraint_to_layout(
   } else {
     let value = reference
       .and_then(|properties| layout_constraint_reference_value(properties, constraint.reference))
-      .map(|value| value * constraint.factor);
+      .map(|value| {
+        if is_font_height_constraint(constraint) {
+          // Font sizes are in points. A shape height treats the rounded
+          // font value as a scalar and applies the factor in millimetres.
+          millimeters_to_points(value.round() * constraint.factor)
+        } else {
+          value * constraint.factor
+        }
+      });
     match value {
       Some(value) => value,
       None if constraint.has_value => constraint_value_points(constraint),
@@ -5335,28 +6698,123 @@ fn constraint_value_points(constraint: &DiagramConstraint) -> f32 {
   }
 }
 
+/// A sibling anchored to a shape whose size depends on both axes can make
+/// the occupied span of a composite differ from its proposed canvas.
+fn content_sized_composite(node: &DiagramShapeNode, horizontal: bool) -> Option<usize> {
+  use dgm::ConstraintValues as C;
+
+  if node.has_geometry || node.children.is_empty() {
+    return None;
+  }
+  let algorithm = node
+    .algorithms
+    .iter()
+    .position(|a| a.kind == dgm::AlgorithmValues::Composite)?;
+  let (primary, cross) = if horizontal {
+    (C::Width, C::Height)
+  } else {
+    (C::Height, C::Width)
+  };
+  let anchored = node.constraints.iter().any(|anchor| {
+    let edge = if horizontal {
+      matches!(
+        anchor.target,
+        C::Left | C::Right | C::LeftOffset | C::RightOffset
+      )
+    } else {
+      matches!(
+        anchor.target,
+        C::Top | C::Bottom | C::TopOffset | C::BottomOffset
+      )
+    };
+    edge
+      && anchor.reference == primary
+      && !anchor.ref_for_name.is_empty()
+      && anchor.for_name != anchor.ref_for_name
+      && node.constraints.iter().any(|bound| {
+        bound.for_name == anchor.ref_for_name
+          && bound.ref_for_name == bound.for_name
+          && bound.target == primary
+          && bound.reference == cross
+      })
+  });
+  anchored.then_some(algorithm)
+}
+
+fn composite_primary_bounds(
+  child: &DiagramShapeNode,
+  algorithm: &LayoutAlgorithm,
+  inherited: &[DiagramConstraint],
+  width: f32,
+  height: f32,
+  horizontal: bool,
+) -> std::ops::Range<f32> {
+  let mut probe = child.clone();
+  probe.width = width;
+  probe.height = height;
+  let mut constraints = inherited.to_vec();
+  constraints.extend_from_slice(&child.constraints);
+  layout_shape_children(
+    &mut probe,
+    algorithm.clone(),
+    &constraints,
+    &[],
+    None,
+    &mut DiagramLayoutMeasurements {
+      assigned_height: height,
+      parent_algorithm: Some(dgm::AlgorithmValues::Linear),
+      sibling_font_heights: &mut HashMap::new(),
+      label_fit: &mut |_, _| None,
+    },
+  );
+  let mut bounds = f32::INFINITY..f32::NEG_INFINITY;
+  for part in &probe.children {
+    let (start, extent) = if horizontal {
+      (part.x, part.width)
+    } else {
+      (part.y, part.height)
+    };
+    bounds.start = bounds.start.min(start);
+    bounds.end = bounds.end.max(start + extent);
+  }
+  if bounds.start < bounds.end {
+    bounds
+  } else {
+    0.0..if horizontal { width } else { height }
+  }
+}
+
+struct LinearBounds {
+  horizontal: bool,
+  span: std::ops::Range<f32>,
+}
+
 fn linear_layout_tree(
   node: &mut DiagramShapeNode,
   algorithm: LayoutAlgorithm,
-  constraints: &[DiagramConstraint],
+  inherited: &[DiagramConstraint],
   rules: &[DiagramRule],
-) {
+  label_fit: &mut DiagramLabelFit<'_>,
+) -> Option<LinearBounds> {
   if node.children.is_empty() || node.width == 0.0 || node.height == 0.0 {
-    return;
+    return None;
   }
-  let horizontal = algorithm.child_direction.map_or_else(
-    || {
-      matches!(
-        algorithm.linear_direction,
-        LinearDirection::Left | LinearDirection::Right
-      )
-    },
-    |direction| direction == dgm::ChildDirectionValues::Horizontal,
-  );
+  let horizontal = linear::is_horizontal(&algorithm);
   let reverse = matches!(
     algorithm.linear_direction,
     LinearDirection::Right | LinearDirection::Bottom
   );
+  if horizontal
+    && !reverse
+    && let Some(bounds) = linear_overlay::layout(node)
+  {
+    return Some(bounds);
+  }
+  if let Some(bounds) =
+    linear::layout_linked_dimensions(node, &algorithm, horizontal, reverse, label_fit)
+  {
+    return Some(bounds);
+  }
   let connector_angle = match algorithm.linear_direction {
     LinearDirection::Left => 0.0,
     LinearDirection::Right => 180.0,
@@ -5374,7 +6832,7 @@ fn linear_layout_tree(
       (dgm::ConstraintValues::Bottom, node.height),
     ]),
   )]);
-  let mut constraints = expand_constraints_for_children(node, constraints);
+  let mut constraints = expand_constraints_for_children(node, inherited);
   for child in &node.children {
     properties.entry(child.internal_name.clone()).or_default();
     for direct in &child.direct_constraints {
@@ -5400,13 +6858,32 @@ fn linear_layout_tree(
   // approximation in LibreOffice and leaves the general solver available for
   // offsets and cross-name references.
   for constraint in &constraints {
+    if constraint.reference_relationship == Some(dgm::ConstraintRelationshipValues::Child)
+      && constraint.reference_point_type.is_some()
+      && !constraint.ref_for_name.is_empty()
+    {
+      continue;
+    }
     if !matches!(
       constraint.target,
       dgm::ConstraintValues::Width | dgm::ConstraintValues::Height
-    ) || !node
+    ) {
+      continue;
+    }
+    let Some(child) = node
       .children
       .iter()
-      .any(|child| child.internal_name == constraint.for_name)
+      .find(|child| child.internal_name == constraint.for_name)
+    else {
+      continue;
+    };
+    // A spacer advances the layout cursor by its solved signed dimension.
+    // Its referenced or literal extent participates in the fit before the
+    // final shape dimensions are clamped. Negative advances overlap slots.
+    if is_pure_sibling_space(child)
+      && properties
+        .get(&constraint.for_name)
+        .is_some_and(|values| values.contains_key(&constraint.target))
     {
       continue;
     }
@@ -5556,16 +7033,42 @@ fn linear_layout_tree(
     node.height / count
   };
   let mut total_primary = 0.0;
+  let mut slots = Vec::with_capacity(node.children.len());
   for child in &node.children {
     let child_properties = properties.get(child.internal_name.as_str());
-    let width = child_properties
-      .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Width))
+    let width = child.outer_linear_size[0]
+      .or_else(|| {
+        child_properties
+          .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Width))
+      })
       .unwrap_or(base_width);
-    let height = child_properties
-      .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Height))
+    let height = child.outer_linear_size[1]
+      .or_else(|| {
+        child_properties
+          .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Height))
+      })
       .unwrap_or(base_height);
-    total_primary += f64::from(if horizontal { width } else { height })
-      * f64::from(child.customized_slot_scale(horizontal));
+    let measure = content_sized_composite(child, horizontal);
+    let mut primary = if horizontal { width } else { height };
+    if let Some(index) = measure {
+      let bounds = composite_primary_bounds(
+        child,
+        &child.algorithms[index],
+        inherited,
+        width,
+        height,
+        horizontal,
+      );
+      primary = bounds.end - bounds.start;
+    }
+    let slot_scale = child.customized_slot_scale(horizontal);
+    total_primary += f64::from(primary) * f64::from(slot_scale);
+    let (width, height) = if horizontal {
+      (primary, height)
+    } else {
+      (width, primary)
+    };
+    slots.push((width, height, slot_scale, measure));
   }
   total_primary += if horizontal {
     f64::from((count - 1.0).max(0.0)) * f64::from(space_width)
@@ -5573,12 +7076,12 @@ fn linear_layout_tree(
     f64::from((count - 1.0).max(0.0)) * f64::from(space_height)
   };
   let mut width_scale = if horizontal {
-    linear_layout_fit_scale(node.width, total_primary)
+    layout_fit_scale(node.width, total_primary)
   } else {
     1.0
   };
   let mut height_scale = if !horizontal {
-    linear_layout_fit_scale(node.height, total_primary)
+    layout_fit_scale(node.height, total_primary)
   } else {
     1.0
   };
@@ -5596,30 +7099,47 @@ fn linear_layout_tree(
   } else {
     0.0
   };
-  for child in &mut node.children {
+  let has_measured_slots = slots.iter().any(|slot| slot.3.is_some());
+  let mut span = f32::INFINITY..f32::NEG_INFINITY;
+  for (child, (mut width, mut height, slot_scale, measure)) in node.children.iter_mut().zip(slots) {
     let child_properties = properties.get(child.internal_name.as_str());
-    let mut width = child_properties
-      .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Width))
-      .unwrap_or(base_width);
-    let mut height = child_properties
-      .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Height))
-      .unwrap_or(base_height);
     if shrink_names.is_empty() || shrink_names.contains(child.internal_name.as_str()) {
       width *= width_scale;
       height *= height_scale;
     }
-    let slot_scale = child.customized_slot_scale(horizontal);
+    let mut occupied = 0.0..if horizontal { width } else { height };
+    if let Some(index) = measure {
+      let algorithm = &child.algorithms[index];
+      let canvas = occupied.end;
+      occupied = composite_primary_bounds(child, algorithm, inherited, width, height, horizontal);
+      let extent = occupied.end - occupied.start;
+      // A rigid sibling may extend beyond its slot even after fitting the
+      // whole row. Fit that composite again without resizing its neighbours.
+      if extent - canvas > 1.0 / 12_700.0 {
+        if horizontal {
+          width *= canvas / extent;
+        } else {
+          height *= canvas / extent;
+        }
+        occupied = composite_primary_bounds(child, algorithm, inherited, width, height, horizontal);
+      }
+    }
+    let extent = occupied.end - occupied.start;
+    let slot_extent = extent * slot_scale;
+    let start = if reverse {
+      cursor -= slot_extent;
+      cursor
+    } else {
+      let start = cursor;
+      cursor += slot_extent;
+      start
+    }
+    .max(0.0);
+    span.start = span.start.min(start);
+    span.end = span.end.max(start + slot_extent);
+    let origin = start + (slot_extent - extent) / 2.0 - occupied.start;
     if horizontal {
-      let slot_width = width * slot_scale;
-      let x = if reverse {
-        cursor -= slot_width;
-        cursor
-      } else {
-        let x = cursor;
-        cursor += slot_width;
-        x
-      };
-      child.x = x.max(0.0) + (slot_width - width) / 2.0;
+      child.x = origin;
       let default_y = child_cross_axis_offset(
         node.height,
         height,
@@ -5642,26 +7162,7 @@ fn linear_layout_tree(
           )
         })
         .unwrap_or(default_y);
-      child.width = width.max(0.0);
-      child.height = height.max(0.0);
-      if child.is_connector {
-        child.connector_angle_deg = connector_angle;
-      }
-      if reverse {
-        cursor -= space_width;
-      } else {
-        cursor += space_width;
-      }
     } else {
-      let slot_height = height * slot_scale;
-      let y = if reverse {
-        cursor -= slot_height;
-        cursor
-      } else {
-        let y = cursor;
-        cursor += slot_height;
-        y
-      };
       let default_x = child_cross_axis_offset(
         node.width,
         width,
@@ -5684,25 +7185,24 @@ fn linear_layout_tree(
           )
         })
         .unwrap_or(default_x);
-      child.y = y.max(0.0) + (slot_height - height) / 2.0;
-      child.width = width.max(0.0);
-      child.height = height.max(0.0);
-      if child.is_connector {
-        child.connector_angle_deg = connector_angle;
-      }
-      if reverse {
-        cursor -= space_height;
-      } else {
-        cursor += space_height;
-      }
+      child.y = origin;
     }
+    child.width = width.max(0.0);
+    child.height = height.max(0.0);
+    if child.is_connector {
+      child.connector_angle_deg = connector_angle;
+    }
+    let spacing = if horizontal {
+      space_width
+    } else {
+      space_height
+    };
+    cursor += if reverse { -spacing } else { spacing };
   }
-  if node.child_order == dgm::ChildOrderValues::Top {
-    node.children.reverse();
-  }
+  has_measured_slots.then_some(LinearBounds { horizontal, span })
 }
 
-fn linear_layout_fit_scale(available: f32, preferred: f64) -> f32 {
+fn layout_fit_scale(available: f32, preferred: f64) -> f32 {
   if preferred <= f64::from(available) {
     return 1.0;
   }
@@ -5710,7 +7210,7 @@ fn linear_layout_fit_scale(available: f32, preferred: f64) -> f32 {
   if !scale.is_finite() || scale <= 0.0 {
     return scale;
   }
-  // Word's linear SmartArt fitting retains ten significant binary digits,
+  // SmartArt fitting retains ten significant binary digits,
   // rounding toward the fitting side. Configured COM controls across adjacent
   // exponent intervals distinguish this from a fixed position grid or a
   // relative-error cutoff. Keep the resulting slack for ordinary alignment;
@@ -5766,20 +7266,13 @@ fn align_children_in_parent(
   node: &mut DiagramShapeNode,
   horizontal: Option<AxisAlignment>,
   vertical: Option<AxisAlignment>,
-) {
-  align_children_in_parent_with_offset(node, horizontal, vertical, None);
-}
-
-fn align_children_in_parent_with_offset(
-  node: &mut DiagramShapeNode,
-  horizontal: Option<AxisAlignment>,
-  vertical: Option<AxisAlignment>,
   alignment_offset: Option<f32>,
+  linear_bounds: Option<LinearBounds>,
 ) {
   if node.children.is_empty() {
     return;
   }
-  let (left, top, right, bottom) = node.children.iter().fold(
+  let (mut left, mut top, mut right, mut bottom) = node.children.iter().fold(
     (
       f32::INFINITY,
       f32::INFINITY,
@@ -5797,6 +7290,13 @@ fn align_children_in_parent_with_offset(
       )
     },
   );
+  if let Some(LinearBounds { horizontal, span }) = linear_bounds {
+    if horizontal {
+      (left, right) = (span.start, span.end);
+    } else {
+      (top, bottom) = (span.start, span.end);
+    }
+  }
   let dx = horizontal
     .filter(|alignment| *alignment != AxisAlignment::None)
     .map(|alignment| {
@@ -5834,6 +7334,8 @@ fn cycle_layout_tree(
   node: &mut DiagramShapeNode,
   algorithm: LayoutAlgorithm,
   constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+  label_fit: &mut DiagramLabelFit<'_>,
 ) {
   if node.children.is_empty() {
     return;
@@ -5885,7 +7387,11 @@ fn cycle_layout_tree(
         ),
       ]),
     );
-    for direct in &child.direct_constraints {
+    for direct in child
+      .direct_constraints
+      .iter()
+      .filter(|constraint| direct_constraint_applies_to_node(constraint, child))
+    {
       let mut direct = direct.clone();
       if direct.for_name.is_empty() {
         direct.for_name.clone_from(&child.internal_name);
@@ -5931,6 +7437,123 @@ fn cycle_layout_tree(
       });
     (width.max(0.0), height.max(0.0))
   };
+  let has_diameter = cycle_constraints
+    .iter()
+    .any(|c| c.target == dgm::ConstraintValues::Diameter && c.for_name.is_empty());
+  if !algorithm.center_shape_mapping_first_node
+    && let Some(canvas) =
+      parent_properties.filter(|p| p.contains_key(&dgm::ConstraintValues::SiblingSpacing))
+  {
+    let sizes: Vec<_> = node.children.iter().map(raw_child_size).collect();
+    let center = kurbo::Point::new(center_x.into(), center_y.into());
+    let frame = kurbo::Rect::from_center_size(
+      center,
+      kurbo::Size::new(node.width.into(), node.height.into()),
+    );
+    let sibling_spacing = canvas[&dgm::ConstraintValues::SiblingSpacing];
+    if radial::fit_cycle_transitions(node, &algorithm, &sizes, canvas, has_diameter)
+      || radial::fit_box_transitions(
+        node,
+        &algorithm,
+        &sizes,
+        frame,
+        &properties,
+        has_diameter,
+        constraints,
+      )
+    {
+      return;
+    }
+    if !has_diameter && radial::fit_sibling_boxes(node, &algorithm, &sizes, center, sibling_spacing)
+    {
+      return;
+    }
+  }
+  if algorithm.center_shape_mapping_first_node
+    && let Some(canvas) =
+      parent_properties.filter(|p| p.contains_key(&dgm::ConstraintValues::Spacing))
+    && radial::has_radial_ellipses(node)
+  {
+    let sizes: Vec<_> = node.children.iter().map(raw_child_size).collect();
+    if radial::fit_radial_ellipses(node, &algorithm, &sizes, canvas, has_diameter) {
+      font_height::fit_linked_label_fonts(
+        node,
+        &cycle_constraints,
+        &properties,
+        constraints,
+        rules,
+        label_fit,
+      );
+      return;
+    }
+  }
+  if algorithm.center_shape_mapping_first_node
+    && parent_properties.is_some_and(|props| props.contains_key(&dgm::ConstraintValues::Spacing))
+    && has_radial_spokes(node)
+  {
+    let sizes: Vec<_> = node.children.iter().map(raw_child_size).collect();
+    // Start at the parent width rule. If an eligible label needs to grow,
+    // Word restores the preferred widths before fitting the cycle as a group.
+    let mut relaxed_constraints = cycle_constraints.clone();
+    let mut changed = false;
+    for constraint in &mut relaxed_constraints {
+      if constraint.target == dgm::ConstraintValues::Width
+        && constraint.reference == dgm::ConstraintValues::Width
+        && matches!(
+          constraint.operator.unwrap_or_default(),
+          dgm::BoolOperatorValues::None | dgm::BoolOperatorValues::Equal
+        )
+        && let Some(child) = node
+          .children
+          .iter()
+          .find(|child| child.internal_name == constraint.for_name)
+        && let Some(factor) = child_rule_factor(rules, constraint.target, child)
+        && factor != constraint.factor
+      {
+        constraint.factor = factor;
+        changed = true;
+      }
+    }
+    if changed {
+      let mut relaxed = properties.clone();
+      solve_layout_constraints(&relaxed_constraints, &mut relaxed);
+      let relaxed_sizes: Vec<_> = node
+        .children
+        .iter()
+        .zip(&sizes)
+        .map(|(child, &(w, h))| {
+          let p = &relaxed[&child.internal_name];
+          (
+            layout_property_value(p, dgm::ConstraintValues::Width).unwrap_or(w),
+            layout_property_value(p, dgm::ConstraintValues::Height).unwrap_or(h),
+          )
+        })
+        .collect();
+      if radial_label_scale(node, &relaxed_sizes, constraints, rules, label_fit) == Some(1.0)
+        && fit_radial_spokes(
+          node,
+          &algorithm,
+          &relaxed_sizes,
+          &relaxed[""],
+          has_diameter,
+          1.0,
+        )
+      {
+        return;
+      }
+    }
+    let scale = radial_label_scale(node, &sizes, constraints, rules, label_fit).unwrap_or(1.0);
+    if fit_radial_spokes(
+      node,
+      &algorithm,
+      &sizes,
+      &properties[""],
+      has_diameter,
+      scale,
+    ) {
+      return;
+    }
+  }
   let max_raw_width = node
     .children
     .iter()
@@ -6065,28 +7688,24 @@ fn connector_layout_tree(
     return;
   }
   node.connector_route = algorithm.connector_route;
-  node.connector_dimension = algorithm.connector_dimension;
+  // MS-OI29500 §2.1.1639 (ST_ParameterId) gives generated connectors a 2D
+  // body and a destination arrow by default. The radial layout supplies
+  // the geometric slot for the generated body.
+  let radial = node.radial_connector.is_some();
+  node.connector_dimension = algorithm.connector_dimension.unwrap_or(if radial {
+    dgm::ConnectorDimensionValues::TwoDimension
+  } else {
+    dgm::ConnectorDimensionValues::OneDimension
+  });
   node.connector_bend_at_end = algorithm.connector_bend_at_end;
   node.connector_begin_arrow = algorithm.connector_begin_arrow;
-  node.connector_end_arrow = algorithm.connector_end_arrow;
+  node.connector_end_arrow = algorithm.connector_end_arrow.unwrap_or(radial);
   node.connector_begin_points = connector_point_set_name(algorithm.connector_begin_points);
   node.connector_end_points = connector_point_set_name(algorithm.connector_end_points);
   node.connector_source_node = algorithm.connector_source_node;
   node.connector_destination_node = algorithm.connector_destination_node;
   node.connector_route_shortest_distance = algorithm.connector_route_shortest_distance;
-  let node_name = node.internal_name.clone();
-  let base_properties = HashMap::from([
-    (dgm::ConstraintValues::Width, node.width),
-    (dgm::ConstraintValues::Height, node.height),
-    (dgm::ConstraintValues::Left, 0.0),
-    (dgm::ConstraintValues::Top, 0.0),
-    (dgm::ConstraintValues::Right, node.width),
-    (dgm::ConstraintValues::Bottom, node.height),
-  ]);
-  let mut properties = HashMap::from([
-    (String::new(), base_properties.clone()),
-    (node_name.clone(), base_properties),
-  ]);
+  let node_name = node.internal_name.as_str();
   let mut applicable_constraints: Vec<_> = constraints
     .iter()
     .filter(|constraint| {
@@ -6100,10 +7719,205 @@ fn connector_layout_tree(
     })
     .cloned()
     .collect();
-  applicable_constraints.extend(node.direct_constraints.clone());
-  solve_layout_constraints(&applicable_constraints, &mut properties);
-  let resolved = |target| {
-    let named_target = applicable_constraints
+  applicable_constraints.extend(
+    node
+      .direct_constraints
+      .iter()
+      .filter(|constraint| direct_constraint_applies_to_node(constraint, node))
+      .cloned(),
+  );
+  let resolved = connector_properties(node, &applicable_constraints, None);
+  let mut width = resolved(dgm::ConstraintValues::Width)
+    .unwrap_or(node.width)
+    .max(0.0);
+  let height = resolved(dgm::ConstraintValues::Height)
+    .unwrap_or(node.height)
+    .max(0.0);
+  let mut drawn_height = height;
+  if let Some(radial) = node.radial_connector {
+    let head = resolved(dgm::ConstraintValues::ArrowheadHeight).unwrap_or(height);
+    let stem = resolved(dgm::ConstraintValues::StemThickness)
+      .unwrap_or(0.6 * height)
+      .max(0.0);
+    let head_length = resolved(dgm::ConstraintValues::ArrowheadWidth)
+      .unwrap_or(0.5 * height)
+      .max(0.0);
+    let gap = radial.connection_distance;
+    let begin = resolved(dgm::ConstraintValues::BeginningPadding)
+      .unwrap_or(RADIAL_BEGIN_PAD * gap)
+      .max(0.0);
+    let end = resolved(dgm::ConstraintValues::EndPadding)
+      .unwrap_or(RADIAL_END_PAD * gap)
+      .max(0.0);
+    width = (gap - begin - end).max(0.0);
+    // Even when the two padded ends cross, Word places the zero-length
+    // connector at their midpoint.
+    let offset = 0.5 * (begin - end);
+    let (sin, cos) = node.connector_angle_deg.to_radians().sin_cos();
+    node.x += cos * offset;
+    node.y += sin * offset;
+    drawn_height = block_connector_geometry(
+      node,
+      width,
+      head * radial.label_scale,
+      stem * radial.label_scale,
+      head_length * radial.label_scale,
+    );
+  }
+  node.resize_about_center(width, drawn_height);
+  if radial && node.connector_dimension == dgm::ConnectorDimensionValues::OneDimension {
+    // The padded line runs along the slot's width, including when the head
+    // makes the slot taller than it is wide.
+    let (sin, cos) = node.connector_angle_deg.to_radians().sin_cos();
+    let (dx, dy) = (width * cos, width * sin);
+    node.connector_start_override = Some(((width - dx) / 2.0, (drawn_height - dy) / 2.0));
+    node.connector_end_override = Some(((width + dx) / 2.0, (drawn_height + dy) / 2.0));
+  } else {
+    node.connector_beginning_padding = resolved(dgm::ConstraintValues::BeginningPadding)
+      .unwrap_or_default()
+      .max(0.0);
+    node.connector_end_padding = resolved(dgm::ConstraintValues::EndPadding)
+      .unwrap_or_default()
+      .max(0.0);
+  }
+  node.connector_bending_distance = resolved(dgm::ConstraintValues::BendingDistance)
+    .unwrap_or_default()
+    .abs();
+  drop(resolved);
+  if radial
+    && node.connector_dimension == dgm::ConnectorDimensionValues::TwoDimension
+    && node.preset_geometry.is_some()
+    && let Some(index) = connector_label_index(node)
+  {
+    let rotation = shape_rotation_degrees(node);
+    // The child owns the text layout of this transition. Its preset frame
+    // follows the fitted arrow and is laid out once with the child's tx.
+    let label = &mut node.children[index];
+    label.x = 0.0;
+    label.y = 0.0;
+    label.width = node.width;
+    label.height = node.height;
+    label.shape_rotation_deg = rotation;
+    label.connector_dimension = node.connector_dimension;
+    label.preset_geometry.clone_from(&node.preset_geometry);
+    // Transition bindings have no semantic depth. The tx algorithm still
+    // treats paragraphs without a level as level zero.
+    for paragraph in &mut label.text_body.paragraphs {
+      paragraph.apply_binding_depth(0);
+    }
+    node.text_body = DiagramTextBody::default();
+  }
+  // A fitted upright hierarchy supplies the physical gap. A spacing reference
+  // follows that gap, while a literal bend distance stays in drawing units.
+  if let Some(hierarchy::Connector::Bus { y: bus, gap }) = node.hierarchy_connector
+    && node.size_constraints_applied
+    && node.connector_route == DiagramConnectorRoute::Bend
+    && node.connector_begin_points.as_deref() == Some("bCtr")
+    && node.connector_end_points.as_deref() == Some("tCtr")
+  {
+    let gap = gap.abs();
+    let bend = applicable_constraints
+      .iter()
+      .rev()
+      .find(|c| c.target == dgm::ConstraintValues::BendingDistance);
+    let distance = match bend {
+      Some(c) if c.reference == dgm::ConstraintValues::Spacing && c.ref_for_name.is_empty() => {
+        gap * c.factor
+      }
+      Some(_) => node.connector_bending_distance,
+      None => gap,
+    }
+    .clamp(0.0, gap);
+    node.connector_bending_distance = if node.connector_bend_at_end {
+      gap - distance
+    } else {
+      distance
+    };
+    // Earlier rows can lie between the source panel and this group's gap.
+    if let Some((_, start)) = node.connector_start_override {
+      let gap_start = bus - gap * 0.5;
+      node.connector_bending_distance += (gap_start - (node.y + start)).max(0.0);
+    }
+    // A resolved zero starts horizontally at the parent. The middle-of-gap
+    // fallback only applies to connectors that still need an attachment.
+    node.connector_bend_at_end = false;
+    node.hierarchy_connector = None;
+  }
+  if node.data_node_type == Some(dgm::ElementValues::SiblingTransition)
+    && node.draws_geometry()
+    && node.connector_route == DiagramConnectorRoute::Straight
+    && node.connector_source_node.is_some()
+    && node.connector_destination_node.is_some()
+    && algorithm.connector_dimension != Some(dgm::ConnectorDimensionValues::Custom)
+    && has_generated_connector_geometry(node)
+  {
+    node.linear_connector = Some(Box::new(linear::NamedConnector {
+      constraints: applicable_constraints,
+      dimension: algorithm
+        .connector_dimension
+        .unwrap_or(dgm::ConnectorDimensionValues::TwoDimension),
+      end_arrow: algorithm.connector_end_arrow.unwrap_or(true),
+    }));
+  }
+}
+
+fn connector_label_index(node: &DiagramShapeNode) -> Option<usize> {
+  node.children.iter().position(|label| {
+    label.hidden_geometry
+      && label.is_connector
+      && label.text_order == node.text_order
+      && !label.text_body.is_empty()
+      && label
+        .algorithms
+        .iter()
+        .any(|alg| alg.kind == dgm::AlgorithmValues::Text)
+  })
+}
+
+fn connector_properties<'a>(
+  node: &DiagramShapeNode,
+  constraints: &'a [DiagramConstraint],
+  connection_distance: Option<f32>,
+) -> impl Fn(dgm::ConstraintValues) -> Option<f32> + use<'a> {
+  use dgm::ConstraintValues as C;
+  let node_name = node.internal_name.clone();
+  let mut base_properties = HashMap::from([
+    (dgm::ConstraintValues::Width, node.width),
+    (dgm::ConstraintValues::Height, node.height),
+    (dgm::ConstraintValues::Left, 0.0),
+    (dgm::ConstraintValues::Top, 0.0),
+    (dgm::ConstraintValues::Right, node.width),
+    (dgm::ConstraintValues::Bottom, node.height),
+  ]);
+  let connection_distance =
+    connection_distance.or(node.radial_connector.map(|r| r.connection_distance));
+  if let Some(gap) = connection_distance {
+    base_properties.insert(C::ArrowheadHeight, node.height);
+    base_properties.insert(C::ConnectionDistance, gap);
+  }
+  let mut properties = HashMap::from([
+    (String::new(), base_properties.clone()),
+    (node_name.clone(), base_properties),
+  ]);
+  let measured_distance = |c: &DiagramConstraint| {
+    connection_distance.is_some()
+      && c.target == C::ConnectionDistance
+      && c.reference == C::None
+      && !c.has_value
+  };
+  if constraints.iter().any(measured_distance) {
+    // An empty connDist declaration makes the measured distance available.
+    let authored: Vec<_> = constraints
+      .iter()
+      .filter(|c| !measured_distance(c))
+      .cloned()
+      .collect();
+    solve_layout_constraints(&authored, &mut properties);
+  } else {
+    solve_layout_constraints(constraints, &mut properties);
+  }
+  move |target| {
+    let named_target = constraints
       .iter()
       .any(|constraint| constraint.for_name == node_name && constraint.target == target);
     let named = properties
@@ -6117,22 +7931,64 @@ fn connector_layout_tree(
     } else {
       parent.or(named)
     }
+  }
+}
+
+fn has_generated_connector_geometry(node: &DiagramShapeNode) -> bool {
+  node.preset_geometry.is_none()
+    && node
+      .shape_properties
+      .as_deref()
+      .is_none_or(|p| p.shape_properties_choice1.is_none())
+}
+
+fn block_connector_geometry(
+  node: &mut DiagramShapeNode,
+  width: f32,
+  head: f32,
+  stem: f32,
+  head_length: f32,
+) -> f32 {
+  let block = node.connector_dimension == dgm::ConnectorDimensionValues::TwoDimension;
+  let preset = if block {
+    match (node.connector_begin_arrow, node.connector_end_arrow) {
+      (true, true) => a::ShapeTypeValues::LeftRightArrow,
+      (true, false) => a::ShapeTypeValues::LeftArrow,
+      (false, true) => a::ShapeTypeValues::RightArrow,
+      (false, false) => a::ShapeTypeValues::Rectangle,
+    }
+  } else {
+    a::ShapeTypeValues::Rectangle
   };
-  let width = resolved(dgm::ConstraintValues::Width).unwrap_or(node.width);
-  let height = resolved(dgm::ConstraintValues::Height).unwrap_or(node.height);
-  node.x += (node.width - width) / 2.0;
-  node.y += (node.height - height) / 2.0;
-  node.width = width.max(0.0);
-  node.height = height.max(0.0);
-  node.connector_beginning_padding = resolved(dgm::ConstraintValues::BeginningPadding)
-    .unwrap_or_default()
-    .max(0.0);
-  node.connector_end_padding = resolved(dgm::ConstraintValues::EndPadding)
-    .unwrap_or_default()
-    .max(0.0);
-  node.connector_bending_distance = resolved(dgm::ConstraintValues::BendingDistance)
-    .unwrap_or_default()
-    .abs();
+  let height = if block && preset == a::ShapeTypeValues::Rectangle {
+    stem
+  } else {
+    head.max(stem)
+  };
+  if node.connector_dimension != dgm::ConnectorDimensionValues::OneDimension
+    && has_generated_connector_geometry(node)
+  {
+    let adjust_value_list = (preset != a::ShapeTypeValues::Rectangle && width.min(height) > 0.0)
+      .then(|| {
+        let tip = head_length.min(0.5 * width);
+        let ratios = [stem / height, tip / width.min(height)];
+        a::AdjustValueList {
+          shape_guide: ratios
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, value)| {
+              drawingml_preset_data::diagram_adjustment(preset, i + 1, f64::from(value))
+            })
+            .collect(),
+        }
+      });
+    node.preset_geometry = Some(Box::new(a::PresetGeometry {
+      preset,
+      adjust_value_list,
+      ..Default::default()
+    }));
+  }
+  height
 }
 
 fn pyramid_layout_tree(node: &mut DiagramShapeNode, algorithm: LayoutAlgorithm) {
@@ -6349,12 +8205,11 @@ fn hierarchy_layout_tree(
   let alignment_offset = resolved_constraint(dgm::ConstraintValues::AlignmentOffset)
     .filter(|offset| offset.is_finite())
     .map(|offset| offset.clamp(0.0, 1.0));
-  align_children_in_parent_with_offset(
-    node,
-    algorithm.hierarchy_horizontal_alignment,
-    algorithm.hierarchy_vertical_alignment,
-    alignment_offset,
-  );
+  let (horizontal, vertical) = algorithm
+    .hierarchy_alignment
+    .map(hierarchy_axis_alignments)
+    .unwrap_or_default();
+  align_children_in_parent(node, horizontal, vertical, alignment_offset, None);
 }
 
 fn vertical_shapes_count(node: &DiagramShapeNode) -> usize {
@@ -6421,23 +8276,21 @@ fn is_pure_sibling_space(node: &DiagramShapeNode) -> bool {
       .any(|algorithm| algorithm.kind == dgm::AlgorithmValues::Space)
 }
 
-fn authored_spacer_snake_slots(
+fn authored_snake_slots(
   node: &DiagramShapeNode,
   algorithm: &LayoutAlgorithm,
   constraints: &[DiagramConstraint],
 ) -> Option<(Vec<(f32, f32)>, f32)> {
-  // This path represents one-dimensional, interstitial spaces between leaf
-  // shapes. Padding, column flow and explicitly aligned groups retain their
-  // existing owners; they need different treatment of the spacer bounds.
+  // Solve explicit sizes for a single leaf or a row of leaves with authored
+  // interstitial spaces. Padding and explicit alignments need their own bounds.
   if algorithm.flow_direction != dgm::FlowDirectionValues::Row
     || algorithm.horizontal_alignment.is_some()
     || algorithm.vertical_alignment.is_some()
-    || algorithm.offset == dgm::OffsetValues::Offset
+    || (node.children.len() > 1 && algorithm.offset == dgm::OffsetValues::Offset)
     || !node.width.is_finite()
     || node.width <= 0.0
     || !node.height.is_finite()
     || node.height <= 0.0
-    || node.children.len() < 3
     || node.children.len().is_multiple_of(2)
   {
     return None;
@@ -6529,6 +8382,9 @@ fn authored_spacer_snake_slots(
       sizes.push((width, height));
     }
   }
+  if sizes.len() == 1 {
+    return Some((sizes, 0.0));
+  }
   let spacing = layout_property_value(properties.get("")?, dgm::ConstraintValues::Spacing)?;
   (spacing.is_finite() && spacing >= 0.0).then_some((sizes, spacing))
 }
@@ -6538,8 +8394,22 @@ fn snake_layout_tree(
   algorithm: LayoutAlgorithm,
   constraints: &[DiagramConstraint],
 ) {
-  if let Some((sizes, spacing)) = authored_spacer_snake_slots(node, &algorithm, constraints) {
-    layout_normalized_snake_slots(node, &algorithm, &sizes, Some(spacing));
+  if snake::layout_composite_slots(node, &algorithm, constraints).is_some() {
+    return;
+  }
+  if let Some((sizes, spacing)) = authored_snake_slots(node, &algorithm, constraints) {
+    if let [(width, height)] = sizes.as_slice() {
+      let scale = layout_fit_scale(node.width, f64::from(*width))
+        .min(layout_fit_scale(node.height, f64::from(*height)));
+      let child = &mut node.children[0];
+      child.width = width * scale;
+      child.height = height * scale;
+      child.x = (node.width - child.width) * 0.5;
+      child.y = (node.height - child.height) * 0.5;
+      child.size_constraints_applied = true;
+    } else {
+      layout_normalized_snake_slots(node, &algorithm, &sizes, Some(spacing));
+    }
     return;
   }
   // A rejected or unresolved spacer layout retains exactly the prior pruning
@@ -7037,7 +8907,7 @@ struct DiagramNamedBounds {
 fn resolve_diagram_connector_targets(root: &mut DiagramShapeNode) {
   let mut bounds = Vec::new();
   collect_diagram_named_bounds(root, 0.0, 0.0, &mut bounds);
-  resolve_diagram_connector_targets_in_node(root, 0.0, 0.0, &bounds);
+  resolve_diagram_connector_targets_in_node(root, 0.0, 0.0, &bounds, false);
 }
 
 fn collect_diagram_named_bounds(
@@ -7067,10 +8937,11 @@ fn resolve_diagram_connector_targets_in_node(
   parent_x: f32,
   parent_y: f32,
   bounds: &[DiagramNamedBounds],
+  attached: bool,
 ) {
   let x = parent_x + node.x;
   let y = parent_y + node.y;
-  if node.is_connector {
+  if node.is_connector && !attached {
     let connector_center = (x + node.width / 2.0, y + node.height / 2.0);
     let source = node
       .connector_source_node
@@ -7086,28 +8957,64 @@ fn resolve_diagram_connector_targets_in_node(
       .map(diagram_bounds_center)
       .unwrap_or(default_end);
     let destination_target = source.map(diagram_bounds_center).unwrap_or(default_start);
-    node.connector_start_override = source.map(|source| {
+    let source_bottom = source
+      .map(|s| s.y + s.height)
+      .or_else(|| node.connector_start_override.map(|p| y + p.1));
+    if let (Some(hierarchy::Connector::Bus { y: bus, .. }), Some(bottom)) =
+      (node.hierarchy_connector, source_bottom)
+      && node.connector_route == DiagramConnectorRoute::Bend
+      && node.connector_bending_distance == 0.0
+      && node.connector_begin_points.as_deref() == Some("bCtr")
+      && node.connector_end_points.as_deref() == Some("tCtr")
+    {
+      node.connector_bending_distance = (parent_y + bus - bottom).max(0.0);
+    }
+    if let Some(source) = source {
       let point = diagram_bounds_attachment(
         source,
         node.connector_begin_points.as_deref(),
         source_target,
         node.connector_route_shortest_distance,
       );
-      (point.0 - x, point.1 - y)
-    });
-    node.connector_end_override = destination.map(|destination| {
+      node.connector_start_override = Some((point.0 - x, point.1 - y));
+    }
+    if let Some(destination) = destination {
       let point = diagram_bounds_attachment(
         destination,
         node.connector_end_points.as_deref(),
         destination_target,
         node.connector_route_shortest_distance,
       );
-      (point.0 - x, point.1 - y)
-    });
+      node.connector_end_override = Some((point.0 - x, point.1 - y));
+    }
+    if source.is_some()
+      && destination.is_some()
+      && let Some(dimensions) = node.circular_connector
+    {
+      dimensions.place(node);
+    }
   }
-  for child in &mut node.children {
-    resolve_diagram_connector_targets_in_node(child, x, y, bounds);
+  if !node
+    .children
+    .iter()
+    .any(|child| child.linear_connector.is_some())
+    || !node
+      .algorithms
+      .iter()
+      .any(|algorithm| algorithm.kind == dgm::AlgorithmValues::Linear)
+  {
+    for child in &mut node.children {
+      resolve_diagram_connector_targets_in_node(child, x, y, bounds, false);
+    }
+  } else {
+    for index in 0..node.children.len() {
+      let (before, from_child) = node.children.split_at_mut(index);
+      let (child, after) = from_child.split_first_mut().expect("current child");
+      let attached = linear::attach_named_connector(child, before, after, (x, y));
+      resolve_diagram_connector_targets_in_node(child, x, y, bounds, attached);
+    }
   }
+  hierarchy::attach_side_connectors(node);
 }
 
 fn nearest_diagram_named_bounds<'a>(
@@ -7237,94 +9144,271 @@ fn diagram_bounds_attachment(
   }
 }
 
-fn sort_diagram_shape_children_by_z_order(node: &mut DiagramShapeNode) {
-  let mut z_orders: Vec<i32> = (0..node.children.len()).map(|index| index as i32).collect();
-  for index in 0..node.children.len() {
-    let offset = node.children[index].z_order_offset;
-    if offset <= 0 {
-      continue;
-    }
-    z_orders[index] += offset;
-    for next in 0..offset as usize {
-      let next_index = index + next + 1;
-      if next_index >= z_orders.len() {
-        break;
-      }
-      z_orders[next_index] -= 1;
-    }
-    node.children[index].z_order_offset = 0;
+impl DiagramShapeNode {
+  fn draws_geometry(&self) -> bool {
+    self.has_geometry && !self.hidden_geometry
   }
-  let mut indexed_children: Vec<_> = node.children.drain(..).enumerate().collect();
-  indexed_children.sort_by_key(|(index, _)| z_orders[*index]);
-  node.children = indexed_children
-    .into_iter()
-    .map(|(_, mut child)| {
-      sort_diagram_shape_children_by_z_order(&mut child);
-      child
-    })
-    .collect();
+
+  fn visual_size(&self) -> (f32, f32) {
+    if !self.shape_local_extents {
+      return (self.width, self.height);
+    }
+    let rotation = shape_rotation_degrees(self).rem_euclid(180.0);
+    if rotation == 90.0 {
+      return (self.height, self.width);
+    }
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    (
+      self.width * cos.abs() + self.height * sin.abs(),
+      self.width * sin.abs() + self.height * cos.abs(),
+    )
+  }
+
+  fn fit_scale_request(&self) -> DiagramLabelMeasure {
+    DiagramLabelMeasure::FitScale {
+      shape_local_extents: self.shape_local_extents,
+    }
+  }
 }
 
-fn flatten_diagram_shape_tree(
-  node: &DiagramShapeNode,
+fn diagram_shape(node: &DiagramShapeNode, x: f32, y: f32) -> DiagramShape {
+  DiagramShape {
+    x,
+    y,
+    width: node.width,
+    height: node.height,
+    text_body: node.text_body.clone(),
+    preset_geometry: node.preset_geometry.clone(),
+    shape_properties: node.shape_properties.clone(),
+    style: node.style.clone(),
+    line_fill: node.line_fill,
+    line_opacity: node.line_opacity,
+    text_fill: node.text_fill,
+    shape_rotation_deg: shape_rotation_degrees(node),
+    text_rotation_deg: node.text_rotation_deg,
+    draw_geometry: node.draws_geometry(),
+    is_connector: node.is_connector,
+    connector_angle_deg: node.connector_angle_deg,
+    connector_route: node.connector_route,
+    connector_dimension: node.connector_dimension,
+    connector_bend_at_end: node.connector_bend_at_end,
+    connector_begin_arrow: node.connector_begin_arrow,
+    connector_end_arrow: node.connector_end_arrow,
+    connector_begin_points: node.connector_begin_points.clone(),
+    connector_end_points: node.connector_end_points.clone(),
+    connector_beginning_padding: node.connector_beginning_padding,
+    connector_end_padding: node.connector_end_padding,
+    connector_bending_distance: node.connector_bending_distance,
+    connector_start_override: node
+      .connector_start_override
+      .map(|point| (x + point.0, y + point.1)),
+    connector_end_override: node
+      .connector_end_override
+      .map(|point| (x + point.0, y + point.1)),
+    is_blip_placeholder: node.is_blip_placeholder,
+    fill: node.fill,
+    fill_opacity: node.fill_opacity,
+    text_order: node.text_order,
+    font_size_pt: node.font_size_pt,
+    minimum_font_size_pt: node.minimum_font_size_pt,
+    font_sync_group: node.font_sync_group.clone(),
+  }
+}
+
+#[derive(Clone, Copy)]
+struct DiagramPaintEntry<'a> {
+  node: &'a DiagramShapeNode,
+  x: f32,
+  y: f32,
+  offset: isize,
+  is_text: bool,
+}
+
+fn collect_diagram_paint_entries<'a>(
+  node: &'a DiagramShapeNode,
   offset_x: f32,
   offset_y: f32,
-  shapes: &mut Vec<DiagramShape>,
-) {
+  entries: &mut Vec<DiagramPaintEntry<'a>>,
+) -> bool {
   let x = offset_x + node.x;
   let y = offset_y + node.y;
-  let draw_geometry = node.has_geometry && !node.hidden_geometry;
-  if draw_geometry || !node.text_body.is_empty() {
-    shapes.push(DiagramShape {
-      x,
-      y,
-      width: node.width,
-      height: node.height,
-      text_body: node.text_body.clone(),
-      preset_geometry: node.preset_geometry.clone(),
-      shape_properties: node.shape_properties.clone(),
-      style: node.style.clone(),
-      line_fill: node.line_fill,
-      line_opacity: node.line_opacity,
-      text_fill: node.text_fill,
-      shape_rotation_deg: shape_rotation_degrees(node),
-      text_rotation_deg: node.text_rotation_deg,
-      draw_geometry,
-      is_connector: node.is_connector,
-      connector_angle_deg: node.connector_angle_deg,
-      connector_route: node.connector_route,
-      connector_dimension: node.connector_dimension,
-      connector_bend_at_end: node.connector_bend_at_end,
-      connector_begin_arrow: node.connector_begin_arrow,
-      connector_end_arrow: node.connector_end_arrow,
-      connector_begin_points: node.connector_begin_points.clone(),
-      connector_end_points: node.connector_end_points.clone(),
-      connector_beginning_padding: node.connector_beginning_padding,
-      connector_end_padding: node.connector_end_padding,
-      connector_bending_distance: node.connector_bending_distance,
-      connector_start_override: node
-        .connector_start_override
-        .map(|point| (x + point.0, y + point.1)),
-      connector_end_override: node
-        .connector_end_override
-        .map(|point| (x + point.0, y + point.1)),
-      is_blip_placeholder: node.is_blip_placeholder,
-      fill: node.fill,
-      fill_opacity: node.fill_opacity,
-      text_order: node.text_order,
-      font_size_pt: node.font_size_pt,
-      minimum_font_size_pt: node.minimum_font_size_pt,
-      font_sync_group: node.font_sync_group.clone(),
+  let geometry = node.draws_geometry();
+  let text = !node.text_body.is_empty();
+  let mut offset = node.z_order_offset as isize;
+  // PowerPoint reserves one position for the shape and one for its label.
+  // A forward move skips the other position of the pair. A back move clamps
+  // to the number of preceding positions so the pair retains its order.
+  if geometry && text {
+    offset = if offset > 0 {
+      offset.saturating_add(1)
+    } else {
+      offset.max(-(entries.len() as isize))
+    };
+  }
+  let entry = DiagramPaintEntry {
+    node,
+    x,
+    y,
+    offset,
+    is_text: false,
+  };
+  if geometry {
+    entries.push(entry);
+  }
+  if text {
+    entries.push(DiagramPaintEntry {
+      is_text: true,
+      ..entry
     });
   }
+  let mut arrange = false;
   for child in &node.children {
-    flatten_diagram_shape_tree(child, x, y, shapes);
+    arrange |= collect_diagram_paint_entries(child, x, y, entries);
+  }
+  // Each parent applies its children's offsets to the accumulated paint
+  // list. A move can therefore cross an earlier ancestor's shapes.
+  if arrange {
+    arrange_diagram_paint_entries(entries);
+  }
+  if node.child_order == dgm::ChildOrderValues::Top {
+    entries.reverse();
+    for group in entries.split_inclusive_mut(|entry| !entry.is_text) {
+      group.rotate_right(1);
+    }
+  }
+  offset != 0
+}
+
+fn arrange_diagram_paint_entries(entries: &mut [DiagramPaintEntry<'_>]) {
+  let mut index = 0;
+  while index < entries.len() {
+    let target = index
+      .saturating_add_signed(entries[index].offset)
+      .min(entries.len() - 1);
+    if target != index {
+      entries[index].offset = 0;
+      if target > index {
+        entries[index..=target].rotate_left(1);
+        continue;
+      }
+      entries[target..=index].rotate_right(1);
+    }
+    index += 1;
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn radial_connector_dimensions_and_ends_select_the_painted_geometry() {
+    use a::ShapeTypeValues::{LeftArrow, LeftRightArrow, Rectangle, RightArrow};
+    use ooxmlsdk::sdk::SdkType;
+    let tree = spacer_snake_tree(1, 1.0, 0.0, true);
+    for (dim, begin, end, preset, height) in [
+      (None, None, None, Some(RightArrow), 7.5),
+      (Some("2D"), Some("arr"), Some("noArr"), Some(LeftArrow), 7.5),
+      (
+        Some("2D"),
+        Some("arr"),
+        Some("arr"),
+        Some(LeftRightArrow),
+        7.5,
+      ),
+      (Some("2D"), None, Some("noArr"), Some(Rectangle), 4.5),
+      (Some("cust"), Some("arr"), Some("arr"), Some(Rectangle), 7.5),
+      (Some("1D"), None, None, None, 7.5),
+    ] {
+      let mut node = tree.children[0].clone();
+      node.is_connector = true;
+      node.preset_geometry = None;
+      node.shape_properties = None;
+      node.direct_constraints.clear();
+      node.width = 12.0;
+      node.height = 10.0;
+      node.connector_angle_deg = 30.0;
+      node.radial_connector = Some(RadialConnector {
+        label_scale: 0.75,
+        connection_distance: 8.0,
+      });
+      let params: String = [("dim", dim), ("begSty", begin), ("endSty", end)]
+        .into_iter()
+        .filter_map(|(name, value)| {
+          value.map(|v| format!(r#"<dgm:param type="{name}" val="{v}"/>"#))
+        })
+        .collect();
+      let xml = format!(
+        r#"<dgm:alg xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" type="conn">{params}</dgm:alg>"#
+      );
+      let alg = layout_algorithm(&dgm::Algorithm::from_bytes(xml.as_bytes()).unwrap());
+      connector_layout_tree(&mut node, alg, &[]);
+      assert_eq!(node.preset_geometry.as_deref().map(|p| p.preset), preset);
+      assert_eq!(node.height, height);
+      assert!((node.width - 4.24).abs() < 0.0001);
+      if dim == Some("1D") {
+        let (x0, y0) = node.connector_start_override.unwrap();
+        let (x1, y1) = node.connector_end_override.unwrap();
+        assert!(((x1 - x0).hypot(y1 - y0) - node.width).abs() < 0.0001);
+        assert!(node.connector_end_arrow);
+      }
+    }
+  }
+
+  #[test]
+  fn radial_cycle_uses_authored_diameter_when_the_satellites_fit() {
+    // Three satellites do not occupy the extrema of their orbit. An explicit
+    // diameter can exceed the canvas width while all three shapes still fit.
+    let mut tree = spacer_snake_tree(4, 1.0, 0.0, true);
+    tree.width = 100.0;
+    tree.height = 120.0;
+    let mut alg = tree.algorithms[0].clone();
+    alg.kind = dgm::AlgorithmValues::Cycle;
+    alg.center_shape_mapping_first_node = true;
+    alg.span_angle = 360.0;
+    alg.start_angle = 0.0;
+    for connector in tree.children.iter_mut().skip(1).step_by(2) {
+      connector.is_connector = true;
+    }
+    let mut sizes = vec![(8.0, 8.0); 7];
+    sizes[2] = (10.0, 10.0);
+    sizes[4] = sizes[2];
+    sizes[6] = sizes[2];
+    for (requested, expected) in [(0.70, 70.0), (1.03, 103.0), (1.08, 100.0 * 1023.0 / 1024.0)] {
+      let mut properties = HashMap::from([(
+        String::new(),
+        HashMap::from([
+          (dgm::ConstraintValues::Width, tree.width),
+          (dgm::ConstraintValues::Spacing, 3.0),
+        ]),
+      )]);
+      let constraint = parse_constraint(
+        &dgm::Constraint {
+          r#type: dgm::ConstraintValues::Diameter,
+          reference_type: Some(dgm::ConstraintValues::Width),
+          fact: Some(requested),
+          ..Default::default()
+        },
+        true,
+      )
+      .expect("unnamed diameter belongs to the cycle");
+      solve_layout_constraints(&[constraint], &mut properties);
+      assert!(fit_radial_spokes(
+        &mut tree,
+        &alg,
+        &sizes,
+        &properties[""],
+        true,
+        1.0
+      ));
+      let center = &tree.children[0];
+      let satellite = &tree.children[2];
+      let orbit = 2.0 * ((center.y + center.height / 2.0) - (satellite.y + satellite.height / 2.0));
+      assert!((orbit - expected).abs() < 0.0001, "{requested}: {orbit}");
+      assert_eq!(center.width, 8.0);
+      assert_eq!(satellite.width, 10.0);
+    }
+  }
 
   #[test]
   fn unnamed_parent_user_constraints_resolve_named_child_dimensions() {
@@ -7441,7 +9525,7 @@ mod tests {
           })
           .unwrap()
         });
-        composite_layout_tree(&mut tree, algorithm, &constraints);
+        composite_layout_tree(&mut tree, algorithm, &constraints, &[], None);
         assert_eq!(tree.children.len(), 1);
         let child = &tree.children[0];
         assert!((child.height - height * fraction).abs() < 0.0001);
@@ -7570,7 +9654,13 @@ mod tests {
           std::option::Option::None,
         ),
       ];
-      composite_layout_tree(&mut tree, algorithm, &constraints);
+      composite_layout_tree(
+        &mut tree,
+        algorithm,
+        &constraints,
+        &[],
+        std::option::Option::None,
+      );
       let circle = &tree.children[0];
       let panel = &tree.children[1];
       let diameter = (width * 0.75).min(height);
@@ -7626,6 +9716,32 @@ mod tests {
   }
 
   #[test]
+  fn node_font_equality_includes_assistants() {
+    use dgm::ElementValues as Element;
+
+    let mut tree = spacer_snake_tree(2, 1.0, 0.0, true);
+    tree.children[2].data_node_type = Some(Element::Assistant);
+    for (selector, includes_assistant) in [(Element::Node, true), (Element::Normal, false)] {
+      tree.direct_constraints = vec![
+        parse_constraint_unfiltered(&dgm::Constraint {
+          r#type: dgm::ConstraintValues::PrimaryFontSize,
+          r#for: Some(dgm::ConstraintRelationshipValues::Descendant),
+          point_type: Some(selector),
+          operator: Some(dgm::BoolOperatorValues::Equal),
+          ..Default::default()
+        })
+        .unwrap(),
+      ];
+      assign_diagram_font_sync_groups(&mut tree, &[]);
+      let group = tree.children[0].font_sync_group.as_ref();
+      assert!(group.is_some());
+      let assistant = tree.children[2].font_sync_group.as_ref();
+      assert_eq!(assistant, if includes_assistant { group } else { None });
+      assert!(tree.children[1].font_sync_group.is_none());
+    }
+  }
+
+  #[test]
   fn linear_fit_matches_native_precision_and_exact_boundaries() {
     // Seven repeated composite slots, six 5% transitions. These are observed
     // Office COM widths; the controls span both sides of 1/8 and 1/16 and a
@@ -7643,7 +9759,7 @@ mod tests {
       let extent = 421.2_f32;
       let preferred =
         f64::from(extent) * f64::from(custom_scale) * 7.0 + f64::from(extent * 0.05) * 6.0;
-      let scale = linear_layout_fit_scale(extent, preferred);
+      let scale = layout_fit_scale(extent, preferred);
       assert!((extent * scale * custom_scale - native_width).abs() < 0.0002);
     }
     let custom_scales = [
@@ -7657,11 +9773,11 @@ mod tests {
     ];
     let preferred = custom_scales.iter().map(|v| f64::from(*v)).sum::<f64>() * f64::from(421.2_f32)
       + f64::from(421.2_f32 * 0.05) * 6.0;
-    let scale = linear_layout_fit_scale(421.2, preferred);
+    let scale = layout_fit_scale(421.2, preferred);
     assert!((421.2 * scale * custom_scales[0] - 53.222046).abs() < 0.0002);
-    assert_eq!(linear_layout_fit_scale(300.0, 300.0), 1.0);
-    assert_eq!(linear_layout_fit_scale(300.0, 250.0), 1.0);
-    assert_eq!(linear_layout_fit_scale(0.0, 300.0), 0.0);
+    assert_eq!(layout_fit_scale(300.0, 300.0), 1.0);
+    assert_eq!(layout_fit_scale(300.0, 250.0), 1.0);
+    assert_eq!(layout_fit_scale(0.0, 300.0), 0.0);
   }
 
   #[test]
@@ -7720,7 +9836,15 @@ mod tests {
         ];
         group.children = vec![label, spacer, marker];
       }
-      layout_diagram_shape_node(&mut tree, &[], &[], None);
+      layout_diagram_shape_node(
+        &mut tree,
+        None,
+        &[],
+        &[],
+        None,
+        &mut |_, _| None,
+        &mut HashMap::new(),
+      );
       let base = 300.0 * (910.0 / 4096.0);
       let slack = 300.0 - base * 4.5;
       let mut cursor = if reverse {
@@ -7773,7 +9897,13 @@ mod tests {
       .unwrap(),
     ];
     let constraints = tree.constraints.clone();
-    linear_layout_tree(&mut tree, algorithm.clone(), &constraints, &[]);
+    linear_layout_tree(
+      &mut tree,
+      algorithm.clone(),
+      &constraints,
+      &[],
+      &mut |_, _| None,
+    );
     assert_eq!(tree.children.len(), 5);
     let width = 300.0 / 3.2;
     for (i, child) in tree.children.iter().enumerate() {
@@ -7826,7 +9956,15 @@ mod tests {
       .unwrap()
     })
     .collect();
-    layout_diagram_shape_node(&mut tree, &[], &[], None);
+    layout_diagram_shape_node(
+      &mut tree,
+      None,
+      &[],
+      &[],
+      None,
+      &mut |_, _| None,
+      &mut HashMap::new(),
+    );
     assert_eq!(tree.children.len(), 2);
     assert!((tree.children[0].y).abs() < 0.0001);
     assert!((tree.children[1].y - 60.0).abs() < 0.0001);
@@ -7927,7 +10065,7 @@ mod tests {
       DiagramTextBody {
       paragraphs: [parent, child].into_iter().enumerate().map(|(level, size)| {
         let source = a::Paragraph::from_bytes(format!(r#"<a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:rPr sz="{}"/><a:t>content</a:t></a:r></a:p>"#, size * 100).as_bytes()).unwrap();
-        let mut paragraph = DiagramTextParagraph::from_dml_runs(&source, None);
+        let mut paragraph = DiagramTextParagraph::from_dml_runs(&source);
         paragraph.level = Some(level as u8);
         paragraph
       }).collect(),
@@ -7938,7 +10076,7 @@ mod tests {
       let mut body = make_body(parent, child);
       let primary = body.direct_primary_font_size_pt();
       assert_eq!(primary, Some(parent as f32));
-      body.apply_text_margins(188.0, 234.0, primary, None, &[]);
+      body.apply_text_margins(188.0, 234.0, primary, Default::default(), None, &[]);
       let p = body.body_properties.unwrap();
       let expected = Some(Coordinate32Value::Emu(points_to_emu(parent as f32 * 0.56)));
       assert_eq!(p.left_inset, expected);
@@ -7948,20 +10086,42 @@ mod tests {
     }
     let mut body = make_body(16, 14);
     body.body_properties = Some(Box::new(a::BodyProperties::from_bytes(br#"<a:bodyPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" lIns="63500" tIns="76200" rIns="88900" bIns="101600"/>"#).unwrap()));
-    body.apply_text_margins(188.0, 234.0, Some(16.0), None, &[]);
+    body.apply_text_margins(188.0, 234.0, Some(16.0), Default::default(), None, &[]);
     let p = body.body_properties.as_ref().unwrap();
     assert_eq!(p.left_inset, Some(Coordinate32Value::Emu(63_500)));
     assert_eq!(p.top_inset, Some(Coordinate32Value::Emu(76_200)));
     assert_eq!(p.right_inset, Some(Coordinate32Value::Emu(88_900)));
     assert_eq!(p.bottom_inset, Some(Coordinate32Value::Emu(101_600)));
     let constraint = parse_constraint(&dgm::Constraint::from_bytes(br#"<dgm:constr xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" type="lMarg" refType="primFontSz" fact="0.2"/>"#).unwrap(),false).unwrap();
-    body.apply_text_margins(188.0, 234.0, Some(16.0), None, &[constraint]);
+    let mut constrained = make_body(16, 14);
+    constrained.apply_text_margins(
+      188.0,
+      234.0,
+      Some(16.0),
+      Default::default(),
+      None,
+      std::slice::from_ref(&constraint),
+    );
     assert_eq!(
-      body.body_properties.unwrap().left_inset,
+      constrained.body_properties.unwrap().left_inset,
       Some(Coordinate32Value::Emu(40_640))
     );
+    assert_eq!(constrained.fitted_margins[0], None);
+    body.apply_text_margins(
+      188.0,
+      234.0,
+      Some(16.0),
+      Default::default(),
+      None,
+      &[constraint],
+    );
+    assert_eq!(body.fitted_margins[0], None);
+    assert_eq!(
+      body.body_properties.unwrap().left_inset,
+      Some(Coordinate32Value::Emu(63_500))
+    );
     let mut automatic = DiagramTextBody::default();
-    automatic.apply_text_margins(188.0, 234.0, Some(65.0), None, &[]);
+    automatic.apply_text_margins(188.0, 234.0, Some(65.0), Default::default(), None, &[]);
     assert!(
       automatic.body_properties.is_none(),
       "requested AutoFit limit is not a resolved font size"
@@ -8228,6 +10388,69 @@ mod tests {
   }
 
   #[test]
+  fn parent_transition_uses_the_selected_connector_template() {
+    use ooxmlsdk::sdk::SdkType;
+    let layout = dgm::LayoutDefinition::from_bytes(br#"
+      <dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+        <dgm:layoutNode name="diagram"><dgm:alg type="hierChild"/>
+          <dgm:forEach axis="ch" ptType="parTrans">
+            <dgm:layoutNode name="active"><dgm:alg type="conn"/><dgm:shape type="conn"/></dgm:layoutNode>
+          </dgm:forEach>
+        </dgm:layoutNode>
+      </dgm:layoutDef>"#).expect("layout");
+    for (name, duplicate, expected) in [
+      ("stored", false, 1),
+      ("active", true, 1),
+      ("stored", true, 0),
+    ] {
+      let data = dgm::DataModelRoot::from_bytes(format!(r#"
+        <dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram">
+          <dgm:ptLst>
+            <dgm:pt modelId="1" type="doc"/>
+            <dgm:pt modelId="2"/>
+            <dgm:pt modelId="3" type="parTrans" cxnId="20"/>
+            <dgm:pt modelId="10" type="pres"><dgm:prSet presAssocID="1" presName="diagram"/></dgm:pt>
+            <dgm:pt modelId="11" type="pres"><dgm:prSet presAssocID="3" presName="{name}"/></dgm:pt>
+            <dgm:pt modelId="12" type="pres"><dgm:prSet presAssocID="3" presName="other"/></dgm:pt>
+          </dgm:ptLst>
+          <dgm:cxnLst>
+            <dgm:cxn modelId="20" type="parOf" srcId="1" destId="2" srcOrd="0" destOrd="0" parTransId="3"/>
+            <dgm:cxn modelId="21" type="presOf" srcId="1" destId="10" srcOrd="0" destOrd="0"/>
+            <dgm:cxn modelId="22" type="presParOf" srcId="10" destId="11" srcOrd="0" destOrd="0"/>
+            <dgm:cxn modelId="23" type="presParOf" srcId="{}" destId="12" srcOrd="1" destOrd="0"/>
+          </dgm:cxnLst>
+        </dgm:dataModel>"#, if duplicate {10} else {11}).as_bytes()).expect("presentation graph");
+      let tree = build_diagram_shape_tree(
+        &data,
+        &layout,
+        None,
+        None,
+        RgbColor { r: 0, g: 0, b: 255 },
+        DiagramBounds {
+          x: 0.0,
+          y: 0.0,
+          width: 300.0,
+          height: 150.0,
+        },
+      )
+      .expect("diagram tree");
+      assert_eq!(
+        tree.children.len(),
+        expected,
+        "{name} with duplicate={duplicate}"
+      );
+      if let Some(wire) = tree.children.first() {
+        assert_eq!(wire.internal_name, "active");
+        assert!(wire.is_connector);
+        assert_eq!(
+          wire.data_node_type,
+          Some(dgm::ElementValues::ParentTransition)
+        );
+      }
+    }
+  }
+
+  #[test]
   fn authored_snake_spacing_keeps_orphan_presentation_node() {
     let mut tree = spacer_snake_tree_with_orphan(5, 0.6, 0.1, false, true);
     assert_eq!(tree.children.len(), 9);
@@ -8235,7 +10458,7 @@ mod tests {
     assert!(tree.children[0].has_geometry);
     let algorithm = tree.algorithms.last().expect("snake").clone();
     let constraints = tree.constraints.clone();
-    assert!(authored_spacer_snake_slots(&tree, &algorithm, &constraints).is_some());
+    assert!(authored_snake_slots(&tree, &algorithm, &constraints).is_some());
     snake_layout_tree(&mut tree, algorithm, &constraints);
     assert_eq!(tree.children.len(), 9);
     let first = &tree.children[0];
@@ -8256,7 +10479,7 @@ mod tests {
           let mut tree = spacer_snake_tree(count, aspect, gap, false);
           let algorithm = tree.algorithms.last().expect("snake").clone();
           let constraints = tree.constraints.clone();
-          assert!(authored_spacer_snake_slots(&tree, &algorithm, &constraints).is_some());
+          assert!(authored_snake_slots(&tree, &algorithm, &constraints).is_some());
           snake_layout_tree(&mut tree, algorithm, &constraints);
           let content = tree
             .children
@@ -8296,14 +10519,13 @@ mod tests {
   fn authored_snake_spacing_rejects_unresolved_or_non_spacer_layouts() {
     let tree = spacer_snake_tree(5, 0.6, 0.1, false);
     let algorithm = tree.algorithms.last().expect("snake").clone();
-    assert!(authored_spacer_snake_slots(&tree, &algorithm, &tree.constraints).is_some());
+    assert!(authored_snake_slots(&tree, &algorithm, &tree.constraints).is_some());
     let mut missing_height = tree.clone();
     missing_height
       .constraints
       .retain(|constraint| constraint.target != dgm::ConstraintValues::Height);
     assert!(
-      authored_spacer_snake_slots(&missing_height, &algorithm, &missing_height.constraints)
-        .is_none()
+      authored_snake_slots(&missing_height, &algorithm, &missing_height.constraints).is_none()
     );
     let constraints = missing_height.constraints.clone();
     snake_layout_tree(&mut missing_height, algorithm.clone(), &constraints);
@@ -8315,10 +10537,10 @@ mod tests {
     let mut visible = tree.clone();
     visible.children[1].has_geometry = true;
     assert!(!is_pure_sibling_space(&visible.children[1]));
-    assert!(authored_spacer_snake_slots(&visible, &algorithm, &visible.constraints).is_none());
+    assert!(authored_snake_slots(&visible, &algorithm, &visible.constraints).is_none());
     let mut ordinary = tree.clone();
     ordinary.children[1].data_node_type = Some(dgm::ElementValues::Node);
-    assert!(authored_spacer_snake_slots(&ordinary, &algorithm, &ordinary.constraints).is_none());
+    assert!(authored_snake_slots(&ordinary, &algorithm, &ordinary.constraints).is_none());
     let mut unresolved = tree.clone();
     unresolved
       .constraints
@@ -8326,9 +10548,7 @@ mod tests {
       .find(|constraint| constraint.target == dgm::ConstraintValues::Spacing)
       .unwrap()
       .ref_for_name = "absent".into();
-    assert!(
-      authored_spacer_snake_slots(&unresolved, &algorithm, &unresolved.constraints).is_none()
-    );
+    assert!(authored_snake_slots(&unresolved, &algorithm, &unresolved.constraints).is_none());
     let mut nonfinite = tree.clone();
     nonfinite
       .constraints
@@ -8336,28 +10556,24 @@ mod tests {
       .find(|constraint| constraint.target == dgm::ConstraintValues::Height)
       .unwrap()
       .factor = f32::NAN;
-    assert!(authored_spacer_snake_slots(&nonfinite, &algorithm, &nonfinite.constraints).is_none());
+    assert!(authored_snake_slots(&nonfinite, &algorithm, &nonfinite.constraints).is_none());
     let mut positioned = tree.clone();
     let mut position = positioned.constraints[0].clone();
     position.target = dgm::ConstraintValues::Left;
     positioned.constraints.push(position);
-    assert!(
-      authored_spacer_snake_slots(&positioned, &algorithm, &positioned.constraints).is_none()
-    );
+    assert!(authored_snake_slots(&positioned, &algorithm, &positioned.constraints).is_none());
     let mut child_sized = tree.clone();
     let mut child_width = child_sized.constraints[0].clone();
     child_width.for_name.clear();
     child_width.relationship = None;
     child_sized.children[0].direct_constraints.push(child_width);
-    assert!(
-      authored_spacer_snake_slots(&child_sized, &algorithm, &child_sized.constraints).is_none()
-    );
+    assert!(authored_snake_slots(&child_sized, &algorithm, &child_sized.constraints).is_none());
     let mut column = algorithm.clone();
     column.flow_direction = dgm::FlowDirectionValues::Column;
-    assert!(authored_spacer_snake_slots(&tree, &column, &tree.constraints).is_none());
+    assert!(authored_snake_slots(&tree, &column, &tree.constraints).is_none());
     let mut aligned = algorithm;
     aligned.vertical_alignment = Some(AxisAlignment::Center);
-    assert!(authored_spacer_snake_slots(&tree, &aligned, &tree.constraints).is_none());
+    assert!(authored_snake_slots(&tree, &aligned, &tree.constraints).is_none());
   }
 
   fn parameter(kind: dgm::ParameterIdValues, value: &str) -> dgm::Parameter {
@@ -8407,7 +10623,7 @@ mod tests {
     assert_eq!(algorithm.connector_route, DiagramConnectorRoute::Curve);
     assert!(!algorithm.connector_bend_at_end);
     assert!(algorithm.connector_begin_arrow);
-    assert!(algorithm.connector_end_arrow);
+    assert_eq!(algorithm.connector_end_arrow, Some(true));
     assert_eq!(
       algorithm.connector_begin_points,
       ConnectorPointSet::MiddleLeftOrRight
@@ -8420,7 +10636,7 @@ mod tests {
     );
     assert_eq!(
       algorithm.connector_dimension,
-      dgm::ConnectorDimensionValues::TwoDimension
+      Some(dgm::ConnectorDimensionValues::TwoDimension)
     );
     assert!(algorithm.connector_route_shortest_distance);
   }

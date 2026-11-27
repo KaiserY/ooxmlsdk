@@ -297,11 +297,11 @@ fn common_display_item(item: PageItem) -> common::DisplayItem<'static> {
       items,
     } => common::DisplayItem::Group(common::CompositingGroup {
       mask: mask.map(common_image_item),
+      flatten_identity: clip.is_some(),
       clip,
       transform,
       blend_mode,
       opacity,
-      flatten_identity: clip.is_some(),
       inherit_text_line_owner: true,
       items: items.into_iter().map(common_display_item).collect(),
     }),
@@ -888,12 +888,7 @@ fn push_print_drawing_area(
   let clip = layout.clip_rect(page, setup);
   items.push(PageItem::Group {
     mask: None,
-    clip: Some(common_rect(
-      clip.x_pt,
-      clip.y_pt,
-      clip.width_pt,
-      clip.height_pt,
-    )),
+    clip: Some(common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt).into()),
     transform: None,
     blend_mode: common::BlendMode::Normal,
     opacity: 1.0,
@@ -2085,6 +2080,18 @@ pub(crate) fn vml_shape_common_fill(
   shape: &super::object_resources::VmlShapeModel,
   unit_to_page: Affine,
 ) -> common::Fill<'static> {
+  vml_common_fill(
+    shape,
+    unit_to_page,
+    common::GradientPathContext::DrawingObject,
+  )
+}
+
+pub(crate) fn vml_common_fill(
+  shape: &super::object_resources::VmlShapeModel,
+  unit_to_page: Affine,
+  radial_context: common::GradientPathContext,
+) -> common::Fill<'static> {
   if !shape.filled {
     return common::Fill::None;
   }
@@ -2108,7 +2115,7 @@ pub(crate) fn vml_shape_common_fill(
     g: primary.g,
     b: primary.b,
   };
-  let secondary = common_rgb(
+  let mut secondary = common_rgb(
     shape
       .fill_color2
       .as_deref()
@@ -2127,6 +2134,11 @@ pub(crate) fn vml_shape_common_fill(
     .unwrap_or(0.0);
   let mut stops = vml_gradient_intermediate_stops(shape.fill_colors.as_deref());
   let (angle_degrees, path) = if shape.fill_type == Some(vml::FillTypeValues::GradientRadial) {
+    // The Word shape brush creates a transparency mask only when the
+    // primary fill is translucent. opacity2 alone leaves the brush opaque.
+    if radial_context == common::GradientPathContext::WordVmlShape && primary.a == u8::MAX {
+      secondary.a = u8::MAX;
+    }
     if stops.is_empty() {
       let outer_to_inner = (-0.5..=0.5).contains(&focus);
       stops = vec![
@@ -2152,21 +2164,42 @@ pub(crate) fn vml_shape_common_fill(
       .as_deref()
       .and_then(parse_vml_ratio_pair)
       .unwrap_or((0.0, 0.0));
-    let right = (focus_x + focus_width).clamp(focus_x, 1.0);
-    let bottom = (focus_y + focus_height).clamp(focus_y, 1.0);
+    let fill_to = match radial_context {
+      common::GradientPathContext::WordVmlShape => {
+        // Word maps the authored position into the remaining span on each
+        // axis. A focus outside the unit square is valid. A zero remaining
+        // span paints the outer stop throughout the brush.
+        let span_x = 1.0 - focus_width.max(0.0);
+        let span_y = 1.0 - focus_height.max(0.0);
+        if span_x == 0.0 || span_y == 0.0 {
+          return common::Fill::Solid(stops.last().expect("radial gradient stops").color);
+        }
+        let x = focus_x / span_x;
+        let y = focus_y / span_y;
+        common::RelativeRect {
+          left: x,
+          top: y,
+          right: 1.0 - x,
+          bottom: 1.0 - y,
+        }
+      }
+      _ => {
+        let left = focus_x.clamp(0.0, 1.0);
+        let top = focus_y.clamp(0.0, 1.0);
+        common::RelativeRect {
+          left,
+          top,
+          right: 1.0 - (left + focus_width).clamp(left, 1.0),
+          bottom: 1.0 - (top + focus_height).clamp(top, 1.0),
+        }
+      }
+    };
     (
       None,
       Some(common::GradientPath {
-        // LibreOffice maps VML gradientRadial to DrawingML's rectangular
-        // path gradient, not to an ellipse.
         kind: common::GradientPathKind::Rectangle,
-        context: common::GradientPathContext::DrawingObject,
-        fill_to: common::RelativeRect {
-          left: focus_x.clamp(0.0, 1.0),
-          top: focus_y.clamp(0.0, 1.0),
-          right: (1.0 - right).clamp(0.0, 1.0),
-          bottom: (1.0 - bottom).clamp(0.0, 1.0),
-        },
+        context: radial_context,
+        fill_to,
         transform: common_transform_from_affine(unit_to_page),
         mirror_tile: false,
       }),
@@ -2292,7 +2325,15 @@ pub(crate) fn vml_shape_common_stroke(
       {
         vml::StrokeJoinStyleValues::Round => common::StrokeJoin::Round,
         vml::StrokeJoinStyleValues::Bevel => common::StrokeJoin::Bevel,
-        vml::StrokeJoinStyleValues::Miter => common::StrokeJoin::Miter { limit: None },
+        vml::StrokeJoinStyleValues::Miter => common::StrokeJoin::Miter {
+          limit: Some(
+            shape
+              .stroke_miter_limit
+              .as_deref()
+              .and_then(units::vml_stroke_miter_limit)
+              .unwrap_or(8.0),
+          ),
+        },
       },
     ),
     compound: Some(
@@ -2411,11 +2452,17 @@ pub(crate) fn parse_vml_ratio(value: &str) -> Option<f32> {
 }
 
 fn parse_vml_ratio_pair(value: &str) -> Option<(f32, f32)> {
-  let mut values = value.split(',').map(str::trim);
-  Some((
-    parse_vml_ratio(values.next()?)?,
-    parse_vml_ratio(values.next()?)?,
-  ))
+  let (x, y) = value.split_once(',').unwrap_or((value, ""));
+  // A missing VML coordinate is zero. Word writes the bottom-left
+  // gradient focus as ",1" and also accepts percentages and 16.16 values.
+  let component = |s: &str| {
+    if s.trim().is_empty() {
+      Some(0.0)
+    } else {
+      parse_vml_vector_component(s).filter(|n| n.is_finite())
+    }
+  };
+  Some((component(x)?, component(y)?))
 }
 
 fn parse_vml_vector_component(value: &str) -> Option<f32> {
@@ -2699,9 +2746,9 @@ pub(crate) fn vml_shape_drawing_paths(
         coordinate_size: shape.coordinate_size.as_deref(),
         width_pt,
         height_pt,
-        adjustment: None,
-        formulas: None,
-        limo: None,
+        adjustment: shape.adjustment.as_deref(),
+        formulas: shape.formulas.as_deref(),
+        limo: shape.limo.as_deref(),
         filled: shape.filled,
         stroked: shape.stroked,
         stroke_width_pt: shape
@@ -9909,7 +9956,7 @@ fn finish_xlsx_shape_effects(
     Some(common::DrawingEffectSource::Dag { source, .. }) => {
       common::drawingml_image_effects::from_effect_dag(source, None, &resolver)
     }
-    Some(common::DrawingEffectSource::VmlSingleShadow { effects, .. }) => effects.clone(),
+    Some(common::DrawingEffectSource::VmlShapeShadow { effects, .. }) => effects.clone(),
     Some(common::DrawingEffectSource::VmlTextShadow(_)) => return,
     None => match theme_effects {
       Some((properties, _)) if properties.effect_list.is_some() => {
@@ -11374,8 +11421,12 @@ fn lower_drawing_chart(
         .and_then(|index| xlsx_chart_effect_style_source(resource, import, index)),
       &chart_effect_resolver,
     );
-    let point_image_effects =
-      shared_chart::radial_chart_image_effects(&chart, theme_effects, &chart_effect_resolver);
+    let effects = shared_chart::radial_chart_effects(
+      &chart,
+      theme_effects,
+      &chart_effect_resolver,
+      shared_chart::ChartHostApplication::Spreadsheet,
+    );
     let mut items = lower_radial_chart(
       ChartFrame {
         x_pt: rect.x_pt,
@@ -11395,10 +11446,11 @@ fn lower_drawing_chart(
         data_label_rich_text_styles,
         point_colors,
         point_styles,
-        point_image_effects,
-        word_point_3d_styles: Vec::new(),
+        point_image_effects: effects.point_images,
+        point_3d_styles: effects.point_3d_styles,
         word_legend_key_strokes: Vec::new(),
-        word_pie_3d_shadow_support: false,
+        pie_3d_shadow_support: effects.shadow_support,
+        split_connector: None,
         data_label_fill_colors,
         data_label_shape_styles: Vec::new(),
         data_label_image_effects: Vec::new(),
@@ -11716,6 +11768,14 @@ fn lower_drawing_chart(
   {
     apply_xlsx_chart_text_properties(&mut legend_label_style, properties, import);
   }
+  let table_label = chart
+    .data_table
+    .and_then(|table| table.text_properties.as_deref())
+    .map(|properties| {
+      let mut text_style = label_style.clone();
+      apply_xlsx_chart_text_properties(&mut text_style, properties, import);
+      Arc::new(text_style)
+    });
   let mut category_label_style = label_style.clone();
   if let Some(properties) = chart
     .category_axis
@@ -12243,6 +12303,7 @@ fn lower_drawing_chart(
       title: title_style,
       title_fill_color,
       label: legend_label_style.clone(),
+      table_label,
       legend: legend_label_style,
       category_axis_title: category_axis_title_style,
       value_axis_title: value_axis_title_style,
@@ -12273,6 +12334,7 @@ fn lower_drawing_chart(
         .collect(),
       gridline_color,
       value_gridline_width_pt,
+      planar_axis_strokes: Default::default(),
       axis_line_width_pt,
       category_axis_line_color: None,
       value_axis_line_color: None,
@@ -13931,7 +13993,7 @@ fn xlsx_automatic_chart_fill_style(
       fill.placeholder_color.as_ref(),
       true,
     ))),
-    FillKind::Blip(blip) => Some(xlsx_chart_blip_fill(blip)),
+    FillKind::Blip(blip) => Some(xlsx_chart_blip_fill(&blip.source)),
     FillKind::SlideBackground | FillKind::Group => None,
   };
   resolved.map_or(
@@ -14812,11 +14874,11 @@ fn render_drawing_text(
 }
 
 fn configure_drawing_text_style(style: &mut TextStyle, layout: DrawingTextLayout) -> f32 {
-  let effect_font_size_pt = style.drawingml_effect_font_size_pt;
+  let effect_font_size_pt = style.drawingml_nominal_font_size_pt;
   super::text::scale_text_style_for_fixed_output(style, layout.content_scale);
   style.character_spacing_pt *= layout.content_scale;
   if let Some(effect_font_size_pt) = effect_font_size_pt {
-    style.drawingml_effect_font_size_pt = Some(units::quantize_points_to_office_print_grid(
+    style.drawingml_nominal_font_size_pt = Some(units::quantize_points_to_office_print_grid(
       effect_font_size_pt * layout.content_scale,
     ));
   }
@@ -14871,7 +14933,7 @@ fn apply_drawing_text_warp(
     common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
     common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
     text_metrics,
-    None,
+    false,
   );
 }
 

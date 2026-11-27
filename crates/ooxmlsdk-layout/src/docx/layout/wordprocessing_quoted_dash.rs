@@ -64,6 +64,15 @@ pub(super) fn breaks(
     before_previous = preceding.map(|(_, ch)| ch);
     previous = Some((index, character));
     let (dash_index, dash) = preceding?;
+    // A closing quote or fullwidth closing mark can end the line before
+    // a dash. Word preserves this boundary even across formatting runs.
+    if matches!(character, '-' | '–' | '—')
+      && (matches!(dash, '’' | '”')
+        || (super::cjk_line_character(dash)
+          && super::libreoffice_forbidden_line_start_after_text(dash)))
+    {
+      return Some(index);
+    }
     if !matches!(
       character,
       '"' | '\'' | '“' | '‘' | '”' | '’' | '«' | '»' | '„'
@@ -130,7 +139,7 @@ mod tests {
           compatibility_mode: mode,
           compress_punctuation: compress,
           strict_japanese: false,
-          fullwidth_period_joins_han: true,
+          line_break_language: Default::default(),
           kashida: false,
         };
         let legacy_connected = mode < 15 && compress;

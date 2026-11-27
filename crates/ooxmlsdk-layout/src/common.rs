@@ -13,6 +13,7 @@ pub(crate) mod drawingml_image_crop;
 pub(crate) mod drawingml_image_effects;
 pub(crate) mod drawingml_image_tile;
 mod drawingml_mil_raster;
+pub(crate) use drawingml_mil_raster::flatten_gdiplus_device_path;
 pub(crate) mod drawingml_pattern;
 pub(crate) mod drawingml_preset_data;
 mod drawingml_preset_data_generated;
@@ -37,10 +38,11 @@ pub use wordprocessing_emphasis::*;
 pub const MISSING_EMBEDDED_PICTURE_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.missing-embedded-picture";
 
+pub use color_math::gdiplus_unassociate_rgb;
 pub use debug::*;
 pub use display::*;
 pub use drawingml_gradient::{
-  bind_path_transform_to_bounds, resolved_stops as resolve_gradient_stops,
+  bind_path_transform_to_bounds, office_sigma_blend, resolved_stops as resolve_gradient_stops,
 };
 pub use drawingml_stroke::drawingml_triangle_stroke_outline;
 pub use geom::*;

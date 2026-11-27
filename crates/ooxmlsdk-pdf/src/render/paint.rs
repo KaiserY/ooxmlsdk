@@ -11,7 +11,7 @@ use skrifa::{
 use smallvec::SmallVec;
 
 use super::page::pdf_page_dimension;
-use crate::options::PdfOptions;
+use crate::options::{PdfDocumentKind, PdfOptions};
 use crate::{
   PdfConversionDiagnostics, PdfFontAudit, PdfFontAuditIssue, PdfFontAuditIssueKind,
   PdfFontFaceDiagnostics, PdfGlyphBoundsDiagnostics, PdfGlyphDiagnostics, PdfGlyphRunDiagnostics,
@@ -59,7 +59,7 @@ enum PageItem<'doc> {
   Image(ImageItem<'doc>),
   Group {
     mask: Option<ImageItem<'doc>>,
-    clip: Option<PaintClipRect>,
+    clip: Option<common::GroupClip>,
     transform: Option<common::Transform>,
     blend_mode: common::BlendMode,
     opacity: f32,
@@ -129,6 +129,7 @@ pub(super) struct ImageItem<'doc> {
   pub(super) metafile_semantic_text_includes_raster_backdrop: bool,
   pub(super) signature_line: Option<common::SignatureLineProperties<'doc>>,
   pub(super) metafile_native_size: bool,
+  pub(super) metafile_drawing: Option<Box<emfsdk::render::MetafileVectorDrawing>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -150,6 +151,7 @@ pub(super) struct LinkAreaItem<'doc> {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RectFill<'doc> {
+  MetafileBrush(RgbColor),
   Solid { color: RgbColor, opacity: f32 },
   Gradient(&'doc common::GradientFill<'static>),
   Pattern(&'doc common::PatternFill),
@@ -260,6 +262,7 @@ pub(super) struct TextStyle<'doc> {
   // vertical LOGFONT realization; this does not stretch the glyph outlines.
   metafile_advance_scale: Option<f32>,
   pub(super) office_text_array: bool,
+  pub(super) word_chart_text: bool,
   shaping_context: Option<Arc<common::TextShapingContext>>,
   kashida_expansions: Option<Arc<[common::KashidaExpansion]>>,
   wordprocessing_kashida: Option<Arc<common::WordprocessingKashida>>,
@@ -275,6 +278,7 @@ pub(super) struct TextStyle<'doc> {
   wordprocessingml_no_break_hyphen: bool,
   wordprocessingml_literal_soft_hyphen: bool,
   wordprocessingml_bitmap_revisions: Option<Arc<[Option<u32>; 3]>>,
+  powerpoint_font_mode: common::PowerPointFontMode,
   wordprocessingml_han_fallback: bool,
   wordprocessingml_symbol_fallback: bool,
   wordprocessingml_cjk_line_metrics: bool,
@@ -296,7 +300,10 @@ pub(super) struct TextStyle<'doc> {
   cjk_bracket_compression_ratio: f32,
   cjk_quotation_compression_ratio: f32,
   wordprocessing_terminal_punctuation: Option<(usize, f32)>,
+  wordprocessing_paired_punctuation_em: f32,
+  pub(super) wordprocessing_upright_run_offset_pt: f32,
   wordprocessing_justification_expansion_pt: Option<Arc<[f32]>>,
+  wordprocessingml_punctuation_language: common::WordprocessingTextLanguage,
   wordprocessingml_legacy_punctuation_spacing: bool,
   wordprocessingml_punctuation_spacing: bool,
   wordprocessingml_bracket_spacing: bool,
@@ -329,6 +336,8 @@ pub(super) struct TextStyle<'doc> {
   pub(super) outline_opacity: f32,
   pub(super) outline_width_pt: f32,
   pub(super) highlight: Option<RgbColor>,
+  pub(super) wordprocessing_highlight_limit_pt: Option<f32>,
+  wordprocessing_underline_end: Option<usize>,
   underline_color: Option<RgbColor>,
 }
 
@@ -499,6 +508,10 @@ impl FontStyleRef for TextStyle<'_> {
     self.wordprocessingml_literal_soft_hyphen
   }
 
+  fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
+    self.powerpoint_font_mode
+  }
+
   fn wordprocessingml_han_fallback(&self) -> bool {
     self.wordprocessingml_han_fallback
   }
@@ -579,6 +592,12 @@ impl FontStyleRef for TextStyle<'_> {
   }
   fn wordprocessing_terminal_punctuation(&self) -> Option<(usize, f32)> {
     self.wordprocessing_terminal_punctuation
+  }
+  fn wordprocessing_paired_punctuation_em(&self) -> f32 {
+    self.wordprocessing_paired_punctuation_em
+  }
+  fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    self.wordprocessingml_punctuation_language
   }
   fn wordprocessingml_legacy_punctuation_spacing(&self) -> bool {
     self.wordprocessingml_legacy_punctuation_spacing
@@ -704,7 +723,7 @@ pub(super) enum PaintItem<'doc> {
   Image(ImageItem<'doc>),
   Group {
     mask: Option<ImageItem<'doc>>,
-    clip: Option<PaintClipRect>,
+    clip: Option<common::GroupClip>,
     transform: Option<common::Transform>,
     blend_mode: common::BlendMode,
     opacity: f32,
@@ -826,9 +845,10 @@ pub(super) fn pdf_semantic_text<'a>(
   text: &'a str,
   small_caps: bool,
   font_family: Option<&str>,
+  office: Option<PdfDocumentKind>,
 ) -> Cow<'a, str> {
   let mut semantic = word_small_caps_semantic_text(text, small_caps);
-  if let Cow::Owned(mapped) = symbol_font_semantic_text(semantic.as_ref(), font_family) {
+  if let Cow::Owned(mapped) = symbol_font_semantic_text(semantic.as_ref(), font_family, office) {
     semantic = Cow::Owned(mapped);
   }
   if let Cow::Owned(mapped) = word_no_break_hyphen_semantic_text(semantic.as_ref()) {
@@ -837,11 +857,15 @@ pub(super) fn pdf_semantic_text<'a>(
   semantic
 }
 
-pub(super) fn prepared_pdf_semantic_text<'a>(text: &'a PaintText<'_>) -> Cow<'a, str> {
+pub(super) fn prepared_pdf_semantic_text<'a>(
+  text: &'a PaintText<'_>,
+  office: Option<PdfDocumentKind>,
+) -> Cow<'a, str> {
   let semantic = pdf_semantic_text(
     &text.item.text,
     text.item.style.small_caps,
     text.item.style.pdf_font_family(),
+    office,
   );
   if !text.item.style.wordprocessingml_literal_soft_hyphen || text.item.text != "\u{00ad}" {
     return semantic;
@@ -1033,6 +1057,7 @@ pub(super) fn is_unicode_text_presentation_selector(character: char) -> bool {
 pub(super) fn symbol_font_semantic_text<'a>(
   text: &'a str,
   font_family: Option<&str>,
+  office: Option<PdfDocumentKind>,
 ) -> Cow<'a, str> {
   let symbol = font_family.is_some_and(|family| {
     family.eq_ignore_ascii_case("Symbol") || family.eq_ignore_ascii_case("SymbolMT")
@@ -1041,10 +1066,12 @@ pub(super) fn symbol_font_semantic_text<'a>(
   let wingdings_2 = font_family.is_some_and(|family| {
     family.eq_ignore_ascii_case("Wingdings 2") || family.eq_ignore_ascii_case("Wingdings2")
   });
-  let wingdings_3 = font_family.is_some_and(|family| {
-    family.eq_ignore_ascii_case("Wingdings 3") || family.eq_ignore_ascii_case("Wingdings3")
-  });
-  let webdings = font_family.is_some_and(|family| family.eq_ignore_ascii_case("Webdings"));
+  let wingdings_3 = office.is_none()
+    && font_family.is_some_and(|family| {
+      family.eq_ignore_ascii_case("Wingdings 3") || family.eq_ignore_ascii_case("Wingdings3")
+    });
+  let webdings = office != Some(PdfDocumentKind::Docx)
+    && font_family.is_some_and(|family| family.eq_ignore_ascii_case("Webdings"));
   let mt_extra = font_family.is_some_and(|family| {
     family.eq_ignore_ascii_case("MT Extra") || family.eq_ignore_ascii_case("MTExtra")
   });
@@ -1067,7 +1094,9 @@ pub(super) fn symbol_font_semantic_text<'a>(
   // operators; an Adobe Symbol-to-Unicode table changes their extracted text.
   // The sparse Symbol aliases below agree across native Word/Excel/PowerPoint
   // exports. Unicode WG2 N4363 supplies the Webdings/Wingdings mappings.
-  // Keep the selected glyph and alter only ToUnicode semantics.
+  // Fixed-output PDFs from Word, Excel and PowerPoint preserve Wingdings 3
+  // F07D and Wingdings 2 F097. Word also retains its Webdings selectors.
+  // Portable export exposes the Unicode aliases of the same painted glyphs.
   let mut changed = false;
   let mapped = text
     .chars()
@@ -1120,7 +1149,7 @@ pub(super) fn symbol_font_semantic_text<'a>(
         '\u{f0fd}' if wingdings => '\u{1f5f7}',
         '\u{f0fe}' if wingdings => '\u{1f5f9}',
         '\u{f020}' if wingdings => '\u{2002}',
-        '\u{f097}' if wingdings_2 => '\u{2981}',
+        '\u{f097}' if wingdings_2 && office.is_none() => '\u{2981}',
         '\u{f0a3}' if wingdings_2 => '\u{25a1}',
         // Unicode WG2 N4363, Webdings IDs 0069, 0073 and 0074
         // (decimal legacy selectors), pp. 22-23: desert, beach, island.
@@ -1167,7 +1196,10 @@ fn paint_text_items<'paint, 'doc>(
   })
 }
 
-pub(super) fn conversion_diagnostics(paint: &PaintDocument<'_>) -> PdfConversionDiagnostics {
+pub(super) fn conversion_diagnostics(
+  paint: &PaintDocument<'_>,
+  office: Option<PdfDocumentKind>,
+) -> PdfConversionDiagnostics {
   let mut fonts = Vec::new();
   let mut font_indices = HashMap::default();
   let pages = paint
@@ -1176,7 +1208,7 @@ pub(super) fn conversion_diagnostics(paint: &PaintDocument<'_>) -> PdfConversion
     .enumerate()
     .map(|(page_index, page)| {
       let text_runs = paint_text_items(&page.items)
-        .map(|text| text_run_diagnostics(text, &mut fonts, &mut font_indices))
+        .map(|text| text_run_diagnostics(text, &mut fonts, &mut font_indices, office))
         .collect();
       PdfPageDiagnostics {
         page_index,
@@ -1482,6 +1514,7 @@ fn text_run_diagnostics(
   text: &PaintText<'_>,
   fonts: &mut Vec<PdfFontFaceDiagnostics>,
   font_indices: &mut HashMap<ooxmlsdk_layout::fonts::FontFaceCacheKey, usize>,
+  office: Option<PdfDocumentKind>,
 ) -> PdfTextRunDiagnostics {
   let portions = text
     .portions
@@ -1540,7 +1573,7 @@ fn text_run_diagnostics(
     .collect();
   PdfTextRunDiagnostics {
     text: text.item.text.to_string(),
-    pdf_text: prepared_pdf_semantic_text(text).into_owned(),
+    pdf_text: prepared_pdf_semantic_text(text, office).into_owned(),
     source_frame_index: text.source_frame_index,
     source_line_index: text.source_line_index,
     source_path: text
@@ -1669,6 +1702,22 @@ pub(super) struct PaintClipRect {
   pub(super) y_pt: f32,
   pub(super) width_pt: f32,
   pub(super) height_pt: f32,
+}
+
+impl From<PaintClipRect> for common::GroupClip {
+  fn from(clip: PaintClipRect) -> Self {
+    common::Rect {
+      origin: common::Point {
+        x: common::Pt(clip.x_pt),
+        y: common::Pt(clip.y_pt),
+      },
+      size: common::Size {
+        width: common::Pt(clip.width_pt),
+        height: common::Pt(clip.height_pt),
+      },
+    }
+    .into()
+  }
 }
 
 fn paint_clip_from_common(rect: common::Rect) -> PaintClipRect {
@@ -1837,10 +1886,7 @@ impl<'doc> PaintDocument<'doc> {
         .iter()
         .any(|standard| standard.is_archival()),
     );
-    let word_fixed_output = matches!(
-      options.images.optimization_policy,
-      crate::PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(crate::PdfDocumentKind::Docx)
-    );
+    let word_fixed_output = options.is_word_fixed_output();
     let pages = document
       .pages
       .iter()
@@ -2033,14 +2079,40 @@ fn expand_metafile_semantic_text_item<'doc>(
       }
     }
     PageItem::Image(mut image)
-      if (image.semantic_metafile_text || image.signature_line.is_some())
+      if (image.semantic_metafile_text
+        || image.signature_line.is_some()
+        || image.metafile_fixed_output_profile.is_powerpoint_picture())
         && image.rotation_deg.abs() <= f32::EPSILON
         && !image.flip_horizontal
         && !image.flip_vertical
         && image.crop == ImageCrop::default() =>
     {
+      let include_raster_backdrop_text = image.metafile_semantic_text_includes_raster_backdrop;
+      let powerpoint_control =
+        include_raster_backdrop_text && image.metafile_fixed_output_profile.is_powerpoint_picture();
+      let original_clip_path = image.clip_path;
+      let mut host_clip = rectangular_path_clip(original_clip_path);
+      let control_bounds = PaintClipRect {
+        x_pt: image.x_pt,
+        y_pt: image.y_pt,
+        width_pt: image.width_pt,
+        height_pt: image.height_pt,
+      };
+      let control_frame = (powerpoint_control
+        && (original_clip_path.is_empty() || host_clip.is_some()))
+      .then(|| {
+        emfsdk::render::powerpoint_control_wmf_frame(
+          &image.data,
+          super::metafile::OFFICE_REFERENCE_WMF_CONVERSION,
+        )
+      })
+      .flatten();
       let extraction_options = ooxmlsdk_layout::render::emf_wmf::RenderOptions {
-        wmf_external_header: image.metafile_external_header,
+        wmf_external_header: if control_frame.is_some() {
+          None
+        } else {
+          image.metafile_external_header
+        },
         wmf_conversion_profile: conversion,
         emf_text_advance_quantization: if image.metafile_fixed_output_profile.is_word_emf_picture()
         {
@@ -2075,19 +2147,55 @@ fn expand_metafile_semantic_text_item<'doc>(
           items,
         };
       }
-      let include_raster_backdrop_text = image.metafile_semantic_text_includes_raster_backdrop;
-      let original_clip_path = image.clip_path;
-      let mut host_clip = rectangular_path_clip(original_clip_path);
+      let can_paint_ordered = !include_raster_backdrop_text
+        && image.metafile_background_color.is_none()
+        && image.metafile_monochrome_dib_palette_override.is_none()
+        && image.signature_line.is_none()
+        && (original_clip_path.is_empty() || host_clip.is_some());
+      let extract_runs = |options| {
+        ooxmlsdk_layout::render::emf_wmf::extract_metafile_text_runs_with_options(
+          &image.data,
+          image.content_type.as_deref(),
+          include_raster_backdrop_text,
+          options,
+        )
+      };
+      let ordered_picture =
+        can_paint_ordered && image.metafile_fixed_output_profile.is_powerpoint_picture();
+      let powerpoint_drawing = ordered_picture
+        .then(|| {
+          let options = emfsdk::render::RenderOptions {
+            word_emf_logical_font_metrics: true,
+            ..extraction_options
+          };
+          let drawing = emfsdk::render::extract_powerpoint_text_drawing(&image.data, options)?;
+          let runs = extract_runs(options);
+          (drawing.text.len() == runs.len()).then_some((drawing, runs))
+        })
+        .flatten();
+      let (ordered_picture_drawing, semantic_runs) = match powerpoint_drawing {
+        Some((drawing, runs)) => (Some(drawing), runs),
+        None if !image.semantic_metafile_text && image.signature_line.is_none() => {
+          return PageItem::Image(image);
+        }
+        None => (None, extract_runs(extraction_options)),
+      };
+      let powerpoint_native_text = ordered_picture_drawing.is_some();
       let mut metafile_system_font = false;
       let mut wmf_text_scale = None;
-      let native_picture_transform = (image.metafile_fixed_output_profile.is_word_emf_picture()
+      let native_picture_transform = ((image.metafile_fixed_output_profile.is_word_emf_picture()
+        || powerpoint_native_text
+        || control_frame.is_some())
         && (original_clip_path.is_empty() || host_clip.is_some()))
       .then(|| {
         let physical = ooxmlsdk_layout::render::emf_wmf::metafile_physical_size(
           &image.data,
           image.content_type.as_deref(),
         );
-        let frame = if let Some(physical) = physical {
+        let frame = if let Some(control) = control_frame {
+          host_clip.get_or_insert(control_bounds);
+          control.logical_size
+        } else if let Some(physical) = physical {
           [physical.natural_width_px, physical.natural_height_px]
         } else {
           let frame = ooxmlsdk_layout::render::emf_wmf::metafile_text_frame_size(
@@ -2134,9 +2242,10 @@ fn expand_metafile_semantic_text_item<'doc>(
         } else {
           0.0
         };
+        let [sx, sy] = control_frame.map_or([1.0; 2], |frame| frame.viewport_scale);
         let transform = common::Transform {
-          m11: image.width_pt / frame[0] as f32,
-          m22: image.height_pt / frame[1] as f32,
+          m11: image.width_pt * sx / frame[0] as f32,
+          m22: image.height_pt * sy / frame[1] as f32,
           dx: common::Pt(image.x_pt + paint_offset),
           dy: common::Pt(image.y_pt + paint_offset),
           ..common::Transform::default()
@@ -2160,6 +2269,19 @@ fn expand_metafile_semantic_text_item<'doc>(
         .signature_line
         .as_ref()
         .is_some_and(|properties| properties.state == common::SignatureLineState::Unsigned);
+      let control_point = |axis, fraction| {
+        control_frame.map_or(fraction, |frame| {
+          super::metafile::powerpoint_control_coordinate(frame, axis, fraction)
+        })
+      };
+      let control_interval = |axis, start, extent| {
+        if control_frame.is_none() {
+          return (start, extent);
+        }
+        let end = control_point(axis, start + extent);
+        let start = control_point(axis, start);
+        (start, end - start)
+      };
       let solid_rects = if include_raster_backdrop_text {
         ooxmlsdk_layout::render::emf_wmf::extract_metafile_solid_rects_with_options(
           &image.data,
@@ -2171,18 +2293,25 @@ fn expand_metafile_semantic_text_item<'doc>(
       }
       .into_iter()
       .map(|rect| {
+        let (x, width) = control_interval(0, rect.x, rect.width);
+        let (y, height) = control_interval(1, rect.y, rect.height);
+        let color = RgbColor {
+          r: rect.color[0],
+          g: rect.color[1],
+          b: rect.color[2],
+        };
         PageItem::Rect(RectItem {
-          x_pt: image.x_pt + rect.x * image.width_pt,
-          y_pt: image.y_pt + rect.y * image.height_pt,
-          width_pt: rect.width * image.width_pt,
-          height_pt: rect.height * image.height_pt,
-          fill: Some(RectFill::Solid {
-            color: RgbColor {
-              r: rect.color[0],
-              g: rect.color[1],
-              b: rect.color[2],
-            },
-            opacity: 1.0,
+          x_pt: image.x_pt + x * image.width_pt,
+          y_pt: image.y_pt + y * image.height_pt,
+          width_pt: width * image.width_pt,
+          height_pt: height * image.height_pt,
+          fill: Some(if control_frame.is_some() {
+            RectFill::MetafileBrush(color)
+          } else {
+            RectFill::Solid {
+              color,
+              opacity: 1.0,
+            }
           }),
           stroke: None,
           stroke_opacity: 1.0,
@@ -2200,26 +2329,34 @@ fn expand_metafile_semantic_text_item<'doc>(
       }
       .into_iter()
       .map(|layer| {
-        // The PowerPoint 365 golden stores every ActiveX preview DIB color
-        // plane as a quality-75 JPEG, including layers whose binary WMF
-        // mask becomes a PDF SMask. Preserve that mask while matching the
-        // fixed-output color samples; ordinary presentation blips do not
-        // enter this ActiveX-only expansion path.
-        let data =
-          super::image::powerpoint_activex_bitmap_png(&layer.data, 75).unwrap_or(layer.data);
+        let (x, width) = control_interval(0, layer.x, layer.width);
+        let (y, height) = control_interval(1, layer.y, layer.height);
+        // PowerPoint encodes the original DIB with the selected print or
+        // screen image policy. Keep the source samples until that step.
+        let (data, content_type) = if powerpoint_control {
+          (
+            layer.data,
+            super::image::POWERPOINT_CONTROL_DIB_CONTENT_TYPE,
+          )
+        } else {
+          (
+            super::image::recompress_metafile_bitmap_png(&layer.data, 75).unwrap_or(layer.data),
+            layer.content_type,
+          )
+        };
         PageItem::Image(ImageItem {
           font_bitmap: None,
-          x_pt: image.x_pt + layer.x * image.width_pt,
-          y_pt: image.y_pt + layer.y * image.height_pt,
-          width_pt: layer.width * image.width_pt,
-          height_pt: layer.height * image.height_pt,
+          x_pt: image.x_pt + x * image.width_pt,
+          y_pt: image.y_pt + y * image.height_pt,
+          width_pt: width * image.width_pt,
+          height_pt: height * image.height_pt,
           crop: ImageCrop::default(),
           clip_path: &[],
           rotation_deg: 0.0,
           flip_horizontal: layer.flip_horizontal,
           flip_vertical: layer.flip_vertical,
           data: Cow::Owned(data),
-          content_type: Some(Cow::Borrowed(layer.content_type)),
+          content_type: Some(Cow::Borrowed(content_type)),
           blip_compression_state: common::BlipCompressionState::NotApplicable,
           metafile_monochrome_dib_palette_override: None,
           metafile_background_color: None,
@@ -2231,19 +2368,52 @@ fn expand_metafile_semantic_text_item<'doc>(
           metafile_semantic_text_includes_raster_backdrop: false,
           signature_line: None,
           metafile_native_size: false,
+          metafile_drawing: None,
         })
       })
       .collect::<Vec<_>>();
-      let semantic_runs = ooxmlsdk_layout::render::emf_wmf::extract_metafile_text_runs_with_options(
-        &image.data,
-        image.content_type.as_deref(),
-        include_raster_backdrop_text,
-        extraction_options,
-      );
-      let paint_native_text = include_raster_backdrop_text;
+      let ordered_drawing = ordered_picture_drawing
+        .or_else(|| {
+          (conversion.is_some() && can_paint_ordered)
+            .then(|| {
+              emfsdk::render::extract_word_wmf_text_drawing(
+                &image.data,
+                emfsdk::render::RenderOptions {
+                  word_emf_vector_pens: true,
+                  ..extraction_options
+                },
+              )
+            })
+            .flatten()
+        })
+        .filter(|ordered| ordered.text.len() == semantic_runs.len());
+      // Resolve one physical frame for all the paths, clips and glyphs.
+      if ordered_drawing.is_some() {
+        if image.metafile_fixed_output_profile
+          == common::MetafileFixedOutputProfile::WordInlineVmlPicture
+        {
+          super::metafile::realize_inline_vml_printer_frame(&mut image);
+        }
+        if let Some((width, height)) = super::metafile::native_paint_size(&image) {
+          image.width_pt = width;
+          image.height_pt = height;
+        }
+      }
+      let paint_native_text = include_raster_backdrop_text || ordered_drawing.is_some();
       let semantic_runs = semantic_runs
         .into_iter()
-        .map(|mut run| {
+        .enumerate()
+        .map(|(index, mut run)| {
+          let clip = ordered_drawing.as_ref().map_or_else(
+            || {
+              run
+                .clip
+                .filter(|_| powerpoint_control || native_picture_transform.is_some())
+            },
+            |ordered| ordered.text[index].clip,
+          );
+          let fully_clipped =
+            powerpoint_native_text && clip.is_some_and(|[x0, y0, x1, y1]| x0 >= x1 || y0 >= y1);
           let workbook_font_size_pt =
             if let common::MetafileFixedOutputProfile::LegacyExcelContentPreview {
               font_size_twips,
@@ -2269,20 +2439,18 @@ fn expand_metafile_semantic_text_item<'doc>(
             .unwrap_or(11.0)
             .max(1.0);
           PageItem::Text(Box::new(TextItem {
-            x_pt: image.x_pt + run.x * image.width_pt,
-            y_pt: image.y_pt + run.y * image.height_pt,
+            x_pt: image.x_pt + control_point(0, run.x) * image.width_pt,
+            y_pt: image.y_pt + control_point(1, run.y) * image.height_pt,
             line_height_pt: (font_size_pt * 1.15).max(1.0),
             wordprocessing_line_metrics: None,
             origin_is_baseline: false,
             line_metrics_participant: true,
-            paint_clip: native_picture_transform
-              .and(run.clip)
-              .map(|edges| PaintClipRect {
-                x_pt: edges[0] * image.width_pt,
-                y_pt: edges[1] * image.height_pt,
-                width_pt: (edges[2] - edges[0]).max(0.0) * image.width_pt,
-                height_pt: (edges[3] - edges[1]).max(0.0) * image.height_pt,
-              }),
+            paint_clip: clip.map(|edges| PaintClipRect {
+              x_pt: image.x_pt + edges[0] * image.width_pt,
+              y_pt: image.y_pt + edges[1] * image.height_pt,
+              width_pt: (edges[2] - edges[0]).max(0.0) * image.width_pt,
+              height_pt: (edges[3] - edges[1]).max(0.0) * image.height_pt,
+            }),
             page_culling_bounds: None,
             text: Cow::Owned(run.text),
             style: TextStyle {
@@ -2306,7 +2474,11 @@ fn expand_metafile_semantic_text_item<'doc>(
               } else {
                 RgbColor::default()
               },
-              semantic_only: !paint_native_text,
+              // GDI supplied a character origin for each letter of this
+              // string. Optional OpenType ligatures would merge those cells.
+              ligatures: (powerpoint_native_text && run.advances.is_some())
+                .then(common::OpenTypeLigatures::default),
+              semantic_only: !paint_native_text || fully_clipped,
               metafile_reference_baseline: true,
               metafile_system_font,
               rotation_deg: run.rotation_degrees,
@@ -2336,8 +2508,58 @@ fn expand_metafile_semantic_text_item<'doc>(
           }))
         })
         .collect::<Vec<_>>();
+      if let Some(ordered) = ordered_drawing {
+        // All records were validated before emitting any items. Interleave
+        // runs with contiguous drawing spans, preserving later overpainting.
+        image.data = Cow::Borrowed(&[]);
+        image.metafile_native_size = false;
+        let mut items = Vec::new();
+        let mut operations = ordered.drawing.operations.into_iter();
+        let mut preceding = 0;
+        let mut push_drawing = |items: &mut Vec<PageItem<'doc>>, operations: Vec<_>| {
+          if !operations.is_empty() {
+            let mut layer = image.clone();
+            layer.metafile_drawing = Some(Box::new(emfsdk::render::MetafileVectorDrawing {
+              operations,
+            }));
+            items.push(PageItem::Image(layer));
+            image.alt_text = None;
+            image.hyperlink_url = None;
+          }
+        };
+        for (placement, run) in ordered.text.into_iter().zip(semantic_runs) {
+          push_drawing(
+            &mut items,
+            operations
+              .by_ref()
+              .take(placement.preceding_operations - preceding)
+              .collect(),
+          );
+          preceding = placement.preceding_operations;
+          items.push(run);
+        }
+        push_drawing(&mut items, operations.collect());
+        return PageItem::Group {
+          mask: None,
+          clip: host_clip.map(Into::into),
+          transform: native_picture_transform,
+          blend_mode: common::BlendMode::Normal,
+          opacity: 1.0,
+          flatten_identity: false,
+          // A label belongs to the picture and has its own baseline.
+          inherit_text_line_owner: false,
+          items,
+        };
+      }
       if semantic_runs.is_empty() && solid_rects.is_empty() && bitmap_layers.is_empty() {
-        if let Some(transform) = native_picture_transform {
+        if control_frame.is_some() {
+          let bounds = control_bounds;
+          image.x_pt = bounds.x_pt;
+          image.y_pt = bounds.y_pt;
+          image.width_pt = bounds.width_pt;
+          image.height_pt = bounds.height_pt;
+          image.clip_path = original_clip_path;
+        } else if let Some(transform) = native_picture_transform {
           image.x_pt = transform.dx.0;
           image.y_pt = transform.dy.0;
           image.width_pt *= transform.m11;
@@ -2393,6 +2615,9 @@ fn expand_metafile_semantic_text_item<'doc>(
       items.extend(host_background);
       items.extend(solid_rects);
       items.extend(bitmap_layers);
+      if control_frame.is_some() {
+        image.metafile_external_header = None;
+      }
       items.push(PageItem::Image(image));
       if let Some([m11, m22]) = wmf_text_scale
         && !semantic_runs.is_empty()
@@ -2425,7 +2650,7 @@ fn expand_metafile_semantic_text_item<'doc>(
       // the page stream, which also makes their real text styles observable.
       PageItem::Group {
         mask: None,
-        clip: native_picture_transform.and(host_clip),
+        clip: native_picture_transform.and(host_clip).map(Into::into),
         transform: native_picture_transform,
         blend_mode: common::BlendMode::Normal,
         opacity: 1.0,
@@ -2620,7 +2845,7 @@ fn page_item_from_common<'doc>(
     )),
     common::DisplayItem::Group(group) => Some(PageItem::Group {
       mask: group.mask.as_ref().map(image_item_from_common),
-      clip: group.clip.map(paint_clip_from_common),
+      clip: group.clip.clone(),
       transform: group.transform,
       blend_mode: group.blend_mode,
       opacity: group.opacity,
@@ -2893,6 +3118,7 @@ pub(super) fn image_item_from_common<'doc>(
       .as_ref()
       .map(signature_line_properties_from_common),
     metafile_native_size: image.metafile_native_size,
+    metafile_drawing: None,
   }
 }
 
@@ -3086,6 +3312,7 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
     wordprocessing_tab_leader: style.wordprocessing_tab_leader,
     semantic_character_advances_pt: style.semantic_character_advances_pt.clone(),
     office_text_array: style.office_text_array,
+    word_chart_text: style.word_chart_text,
     shaping_context: style.shaping_context.clone(),
     kashida_expansions: style.kashida_expansions.clone(),
     wordprocessing_kashida: style.wordprocessing_kashida.clone(),
@@ -3103,6 +3330,7 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
     wordprocessingml_no_break_hyphen: style.wordprocessingml_no_break_hyphen,
     wordprocessingml_literal_soft_hyphen: style.wordprocessingml_literal_soft_hyphen,
     wordprocessingml_bitmap_revisions: style.wordprocessingml_bitmap_revisions.clone(),
+    powerpoint_font_mode: style.powerpoint_font_mode,
     wordprocessingml_han_fallback: style.wordprocessingml_han_fallback,
     wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback,
     wordprocessingml_cjk_line_metrics: style.wordprocessingml_cjk_line_metrics,
@@ -3125,9 +3353,12 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
     cjk_bracket_compression_ratio: style.cjk_bracket_compression_ratio,
     cjk_quotation_compression_ratio: style.cjk_quotation_compression_ratio,
     wordprocessing_terminal_punctuation: style.wordprocessing_terminal_punctuation,
+    wordprocessing_paired_punctuation_em: style.wordprocessing_paired_punctuation_em,
+    wordprocessing_upright_run_offset_pt: style.wordprocessing_upright_run_offset_pt,
     wordprocessing_justification_expansion_pt: style
       .wordprocessing_justification_expansion_pt
       .clone(),
+    wordprocessingml_punctuation_language: style.wordprocessingml_punctuation_language,
     wordprocessingml_legacy_punctuation_spacing: style.wordprocessingml_legacy_punctuation_spacing,
     wordprocessingml_punctuation_spacing: style.wordprocessingml_punctuation_spacing,
     wordprocessingml_bracket_spacing: style.wordprocessingml_bracket_spacing,
@@ -3167,6 +3398,8 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
     outline_opacity: style.outline_color.map_or(1.0, opacity),
     outline_width_pt: style.outline_width.0,
     highlight: style.highlight.map(rgb),
+    wordprocessing_highlight_limit_pt: style.wordprocessing_highlight_limit_pt,
+    wordprocessing_underline_end: style.wordprocessing_underline_end,
     underline_color: style.underline_color.map(rgb),
   }
 }
@@ -3650,7 +3883,13 @@ impl<'doc> PaintText<'doc> {
         color,
       }
     });
-    let decoration_metrics = text_metrics.text_decoration_metrics(&text_ref.style);
+    let decoration_metrics = if text_ref.style.underline
+      && text_ref.style.powerpoint_font_mode == common::PowerPointFontMode::ShapeText
+    {
+      text_metrics.powerpoint_text_decoration_metrics(&text_ref.style, text_ref.line_height_pt)
+    } else {
+      text_metrics.text_decoration_metrics(&text_ref.style)
+    };
     let decoration_start_x_pt = text_ref.decoration_span_start_x_pt.unwrap_or(text_ref.x_pt);
     // The OpenType post position is the band's top, not a stroke centre.
     // Word line and Excel GDI controls independently realize that offset on
@@ -3786,6 +4025,10 @@ fn text_paint_portions<'doc>(
         glyph_runs_visible_width_pt(&glyphs_for_text_range(glyphs, &range), horizontal_scale)
       }
     });
+    let paints_underline = text
+      .style
+      .wordprocessing_underline_end
+      .is_none_or(|end| range.start < end);
     portions.push(PaintTextPortion {
       kind,
       text_range: range,
@@ -3799,6 +4042,7 @@ fn text_paint_portions<'doc>(
         .map(|rect| paint_rect_for_portion(rect, highlight_x_pt, highlight_width)),
       underline: underline
         .as_ref()
+        .filter(|_| paints_underline)
         .map(|line| paint_line_for_portion(line, x_pt, portion_width, portion_index == 0)),
       strikethrough: strikethrough
         .as_ref()
@@ -3831,6 +4075,17 @@ fn text_paint_portions<'doc>(
 
 fn visually_ordered_text_portion_ranges(text: &TextItem<'_>) -> PaintTextPortionRanges {
   let mut ranges = text_portion_ranges(text);
+  if let Some(end) = text.style.wordprocessing_underline_end
+    && text.text.is_char_boundary(end)
+    && let Some(index) = ranges
+      .iter()
+      .position(|(_, range)| range.start < end && end < range.end)
+  {
+    let (kind, range) = &mut ranges[index];
+    let tail = (*kind, end..range.end);
+    range.end = end;
+    ranges.insert(index + 1, tail);
+  }
   if text.style.wordprocessing_tab_leader.is_some() {
     return ranges;
   }
@@ -5220,6 +5475,7 @@ mod tests {
       metafile_semantic_text_includes_raster_backdrop: paint_text,
       signature_line: None,
       metafile_native_size: true,
+      metafile_drawing: None,
     }
   }
 
@@ -5412,7 +5668,7 @@ mod tests {
       image.clip_path = &path;
       image.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::WordVmlEmfPicture;
       let PageItem::Group {
-        clip: Some(clip),
+        clip: Some(common::GroupClip::Rect(rect)),
         transform: Some(transform),
         items,
         ..
@@ -5420,6 +5676,7 @@ mod tests {
       else {
         panic!("frame in parent coordinates and native recording transform");
       };
+      let clip = super::paint_clip_from_common(rect);
       assert_eq!(
         (clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt),
         (10.0, 20.0, 72.0, 72.0)
@@ -7611,35 +7868,46 @@ mod tests {
     assert_eq!(word_no_break_hyphen_semantic_text("A-B"), "A-B");
 
     assert_eq!(
-      symbol_font_semantic_text("\u{f0b7}", Some("Symbol")),
+      symbol_font_semantic_text("\u{f0b7}", Some("Symbol"), None),
       "\u{2022}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{f020}\u{f0fc}", Some("Wingdings")),
+      symbol_font_semantic_text("\u{f020}\u{f0fc}", Some("Wingdings"), None),
       "\u{2002}\u{2713}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{f097}\u{f0a3}", Some("Wingdings 2")),
+      symbol_font_semantic_text("\u{f097}\u{f0a3}", Some("Wingdings 2"), None),
       "\u{2981}\u{25a1}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{f07d}", Some("Wingdings 3")),
+      symbol_font_semantic_text("\u{f07d}", Some("Wingdings 3"), None),
       "\u{1f782}"
     );
+    for kind in [
+      crate::PdfDocumentKind::Docx,
+      crate::PdfDocumentKind::Xlsx,
+      crate::PdfDocumentKind::Pptx,
+    ] {
+      for (text, family) in [("\u{f07d}", "Wingdings 3"), ("\u{f097}", "Wingdings 2")] {
+        assert!(
+          matches!(symbol_font_semantic_text(text, Some(family), Some(kind)), Cow::Borrowed(value) if value == text)
+        );
+      }
+    }
     assert_eq!(
-      symbol_font_semantic_text("\u{f067}\u{f06e}", Some("Webdings")),
+      symbol_font_semantic_text("\u{f067}\u{f06e}", Some("Webdings"), None),
       "\u{2b1b}\u{2b24}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{f04c}\u{f04d}\u{f04f}", Some("MT Extra")),
+      symbol_font_semantic_text("\u{f04c}\u{f04d}\u{f04f}", Some("MT Extra"), None),
       "\u{22ef}\u{22ee}\u{22f1}"
     );
     assert_eq!(
-      symbol_font_semantic_text("o", Some("Bookshelf Symbol 7")),
+      symbol_font_semantic_text("o", Some("Bookshelf Symbol 7"), None),
       "\u{f06f}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{f0b7}", Some("Calibri")),
+      symbol_font_semantic_text("\u{f0b7}", Some("Calibri"), None),
       "\u{f0b7}"
     );
   }
@@ -7648,7 +7916,7 @@ mod tests {
   fn symbol_bullet_byte_alias_preserves_glyphs_and_remaps_utf8_clusters() {
     let source = "A\u{00b7}B\u{f0b7}";
     for family in ["Symbol", "SymbolMT", "sYmBoL"] {
-      let semantic = symbol_font_semantic_text(source, Some(family));
+      let semantic = symbol_font_semantic_text(source, Some(family), None);
       assert_eq!(semantic, "A\u{2022}B\u{2022}");
       let glyphs = [glyph(0..1), glyph(1..3), glyph(3..4), glyph(4..7)];
       let remapped = remap_glyph_text_ranges(&glyphs, source, &semantic).unwrap();
@@ -7660,7 +7928,7 @@ mod tests {
     }
     for family in [None, Some("Arial"), Some("Calibri"), Some("Symbol Bold")] {
       assert!(matches!(
-        symbol_font_semantic_text(source, family),
+        symbol_font_semantic_text(source, family, None),
         Cow::Borrowed(_)
       ));
     }
@@ -7674,10 +7942,10 @@ mod tests {
     let source = "\u{f062}\u{f0d3}\u{f0e3}\u{f0ae}\u{f0be}";
     for family in ["Symbol", "SymbolMT", "sYmBoL"] {
       assert!(matches!(
-        symbol_font_semantic_text(private, Some(family)),
+        symbol_font_semantic_text(private, Some(family), None),
         Cow::Borrowed(_)
       ));
-      let semantic = symbol_font_semantic_text(source, Some(family));
+      let semantic = symbol_font_semantic_text(source, Some(family), None);
       assert_eq!(semantic, "\u{f062}©©→\u{23af}");
       let glyphs = [
         glyph(0..3),
@@ -7697,7 +7965,7 @@ mod tests {
     }
     for family in [None, Some("Arial"), Some("Calibri"), Some("Symbol Bold")] {
       assert!(matches!(
-        symbol_font_semantic_text(source, family),
+        symbol_font_semantic_text(source, family, None),
         Cow::Borrowed(_)
       ));
     }
@@ -7706,7 +7974,7 @@ mod tests {
   #[test]
   fn webdings_map_symbols_remap_semantics_without_changing_glyphs() {
     let source = "\u{f045}\u{f04a}\u{f049}";
-    let semantic = symbol_font_semantic_text(source, Some("wEbDiNgS"));
+    let semantic = symbol_font_semantic_text(source, Some("wEbDiNgS"), None);
     assert_eq!(semantic, "\u{1f3dc}\u{1f3dd}\u{26f1}");
     let glyphs = [glyph(0..3), glyph(3..6), glyph(6..9)];
     let remapped = remap_glyph_text_ranges(&glyphs, source, &semantic).unwrap();
@@ -7715,13 +7983,16 @@ mod tests {
       assert_eq!(remapped[index].glyph_id, glyphs[index].glyph_id);
       assert_eq!(remapped[index].x_advance, glyphs[index].x_advance);
     }
-    assert_eq!(symbol_font_semantic_text(source, Some("Calibri")), source);
     assert_eq!(
-      symbol_font_semantic_text("\u{f04a}", Some("Wingdings")),
+      symbol_font_semantic_text(source, Some("Calibri"), None),
+      source
+    );
+    assert_eq!(
+      symbol_font_semantic_text("\u{f04a}", Some("Wingdings"), None),
       "\u{263a}"
     );
     assert_eq!(
-      symbol_font_semantic_text("\u{e225}", Some("ZBFH")),
+      symbol_font_semantic_text("\u{e225}", Some("ZBFH"), None),
       "\u{e225}"
     );
   }
@@ -7730,17 +8001,17 @@ mod tests {
   fn legacy_symbol_missing_selectors_keep_font_scope_and_unknown_private_use() {
     for family in ["Symbol", "SymbolMT", "sYmBoLmT"] {
       assert_eq!(
-        symbol_font_semantic_text("\u{f0de}", Some(family)),
+        symbol_font_semantic_text("\u{f0de}", Some(family), None),
         "\u{f0de}"
       );
     }
     for family in ["Wingdings", "wInGdInGs"] {
       assert_eq!(
-        symbol_font_semantic_text("\u{f0a8}\u{f0e8}", Some(family)),
+        symbol_font_semantic_text("\u{f0a8}\u{f0e8}", Some(family), None),
         "\u{f0a8}\u{2794}"
       );
       assert_eq!(
-        symbol_font_semantic_text("\u{f0e8}\u{2794}\u{1f87a}", Some(family)),
+        symbol_font_semantic_text("\u{f0e8}\u{2794}\u{1f87a}", Some(family), None),
         "\u{2794}\u{2794}\u{1f87a}"
       );
     }
@@ -7754,21 +8025,27 @@ mod tests {
       Some("Webdings"),
       Some("Symbol Bold"),
     ] {
-      let semantic = symbol_font_semantic_text(selectors, family);
+      let semantic = symbol_font_semantic_text(selectors, family, None);
       assert_eq!(semantic, selectors, "unrelated font {family:?}");
       assert!(matches!(semantic, Cow::Borrowed(_)));
     }
     // Office normalizes Wingdings E8 but retains Symbol's legacy selector.
     assert_eq!(
-      symbol_font_semantic_text("\u{f0e8}", Some("Symbol")),
+      symbol_font_semantic_text("\u{f0e8}", Some("Symbol"), None),
       "\u{f0e8}"
     );
     for family in ["Symbol", "Wingdings"] {
       let unknown = "\u{f0ff}\u{e225}\u{e004}";
-      assert_eq!(symbol_font_semantic_text(unknown, Some(family)), unknown);
+      assert_eq!(
+        symbol_font_semantic_text(unknown, Some(family), None),
+        unknown
+      );
       // Ordinary Unicode scalars are not F000-offset legacy selectors.
       let ordinary = "\u{00a8}\u{00e8}\u{00de}";
-      assert_eq!(symbol_font_semantic_text(ordinary, Some(family)), ordinary);
+      assert_eq!(
+        symbol_font_semantic_text(ordinary, Some(family), None),
+        ordinary
+      );
     }
   }
 
@@ -7777,7 +8054,7 @@ mod tests {
     // Office retains F0A8 in tdf138899's PDF 1.4 output. A standardized
     // pictograph exists, but substituting it changes the extracted text.
     for family in ["Wingdings", "wInGdInGs"] {
-      let semantic = symbol_font_semantic_text("\u{f0a8}", Some(family));
+      let semantic = symbol_font_semantic_text("\u{f0a8}", Some(family), None);
       assert_eq!(semantic, "\u{f0a8}");
       assert!(matches!(semantic, Cow::Borrowed(_)));
     }
@@ -7786,7 +8063,7 @@ mod tests {
   #[test]
   fn legacy_symbol_scalar_ranges_preserve_all_glyph_metrics_and_visual_order() {
     let source = "A\u{f04d}\u{f04d}B\u{e225}";
-    let semantic = symbol_font_semantic_text(source, Some("Wingdings"));
+    let semantic = symbol_font_semantic_text(source, Some("Wingdings"), None);
     assert_eq!(semantic, "A\u{1f4a3}\u{1f4a3}B\u{e225}");
     assert_eq!((source.len(), semantic.len()), (11, 13));
     let source_ranges = [0..1, 1..4, 4..7, 4..7, 7..8, 8..11];
@@ -7848,7 +8125,7 @@ mod tests {
   #[test]
   fn legacy_symbol_office_arrow_keeps_the_original_glyph_run_borrowed() {
     let source = "A\u{f0e8}B";
-    let semantic = symbol_font_semantic_text(source, Some("Wingdings"));
+    let semantic = symbol_font_semantic_text(source, Some("Wingdings"), None);
     assert_eq!(semantic, "A\u{2794}B");
     let glyphs = [glyph(0..1), glyph(1..4), glyph(4..5)];
     let remapped = remap_glyph_text_ranges(&glyphs, source, &semantic)

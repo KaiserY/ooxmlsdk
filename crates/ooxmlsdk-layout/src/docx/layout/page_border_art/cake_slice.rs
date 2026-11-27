@@ -669,11 +669,14 @@ pub(super) fn paint(page: &mut Page, coordinates: ArtPageCoordinates, tile: ArtT
   page.items.push(PageItem::CompositingGroup {
     items,
     opacity: 1.0,
-    clip: Some(crate::model::common_rect(
-      start.x.0,
-      start.y.0,
-      end.x.0 - start.x.0,
-      end.y.0 - start.y.0,
-    )),
+    clip: Some(
+      crate::model::common_rect(
+        start.x.0,
+        start.y.0,
+        end.x.0 - start.x.0,
+        end.y.0 - start.y.0,
+      )
+      .into(),
+    ),
   });
 }

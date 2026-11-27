@@ -293,12 +293,7 @@ pub(super) fn paint(page: &mut Page, coordinates: ArtPageCoordinates, tile: ArtT
   page.items.push(PageItem::CompositingGroup {
     items,
     opacity: 1.0,
-    clip: Some(common_rect(
-      0.0,
-      0.0,
-      page.setup.width_pt,
-      page.setup.height_pt,
-    )),
+    clip: Some(common_rect(0.0, 0.0, page.setup.width_pt, page.setup.height_pt).into()),
   });
 }
 

@@ -1,8 +1,7 @@
-//! A Word pie legend key is an independent DrawingML solid, not the pie's
-//! circular lathe or a height-map approximation of its painted bitmap.
+//! Word renders filled chart polygons and their legend keys as DrawingML solids.
 
 use super::ImageItem;
-use crate::common::drawingml_3d::{self, Static3dStyleParts};
+use crate::common::drawingml_3d::{self, Static3dColor};
 use crate::common::drawingml_shape_raster::{
   PageToRasterMapping, rasterize_vector_scene_at_mapping,
 };
@@ -10,25 +9,76 @@ use crate::common::{DisplayItem, PathItem};
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::units::CoordinateValue;
 
+pub(super) struct RasterAxis {
+  pub(super) near: f32,
+  pub(super) span: f32,
+  pub(super) pixels: u32,
+  pub(super) model_radius: f64,
+}
+
+impl RasterAxis {
+  pub(super) fn new(position: f32, size: f32, dpi: f32) -> Option<Self> {
+    const DOT: f64 = 72.0 / 600.0;
+    let left = f64::from(position);
+    let right = left + f64::from(size);
+    let near = ((left / DOT).floor() - 2.0) * DOT;
+    let far = ((right / DOT).ceil() + 2.0) * DOT;
+    let span = far - near;
+    let density = f64::from(dpi) / 72.0;
+    let pixels = ((right + 2.0 * DOT) * density).ceil() - ((left - 2.0 * DOT) * density).floor();
+    if !pixels.is_finite() || !(1.0..=4096.0).contains(&pixels) {
+      return None;
+    }
+    Some(Self {
+      near: near as f32,
+      span: span as f32,
+      pixels: pixels as u32,
+      // The bitmap encloses both endpoints, but the solid retains the ratio
+      // of its logical diameter to that diameter plus four guard dots.
+      model_radius: f64::from(size) / (f64::from(size) + 4.0 * DOT) * pixels * 0.5,
+    })
+  }
+}
+
 pub(super) fn lower(
   path: &PathItem<'static>,
   scene: &a::Scene3DType,
   shape: &a::Shape3DType,
-  colors: &Static3dStyleParts,
+  extrusion_color: Option<Static3dColor>,
+  contour_color: Option<Static3dColor>,
   output_dpi: f32,
 ) -> Option<ImageItem> {
   let mut physical = path.clone();
+  if physical.commands.is_empty() {
+    let (first, rest) = physical.points.split_first()?;
+    physical.commands = std::iter::once(crate::common::PathCommand::MoveTo(*first))
+      .chain(rest.iter().copied().map(crate::common::PathCommand::LineTo))
+      .chain(std::iter::once(crate::common::PathCommand::Close))
+      .collect();
+  }
   if let Some(stroke) = &mut physical.stroke {
     // The fill solid is widened by the native one-point geometry floor.
     // The unlit outline tube independently retains the actual line width.
     stroke.width.0 = stroke.width.0.max(1.0);
   }
-  let painted_geometry = crate::common::drawingml_stroke::closed_shape_solid_geometry(&physical);
+  // The chart texture carries its gradient through projection. An opaque
+  // gradient has the same closed pen envelope as an opaque solid color.
+  let filled = match &physical.fill {
+    crate::common::Fill::None => Some(false),
+    crate::common::Fill::Solid(_) | crate::common::Fill::Gradient(_) => {
+      (crate::common::drawingml_shape_raster::uniform_fill_opacity(&physical.fill) == Some(1.0))
+        .then_some(true)
+    }
+    _ => None,
+  };
+  let painted_geometry = filled.and_then(|filled| {
+    crate::common::drawingml_stroke::closed_shape_pen_geometry(&physical, filled)
+  });
   if physical.stroke.is_some() && painted_geometry.is_none() {
     return None;
   }
   let (commands, model_bounds) = painted_geometry.as_ref().map_or(
-    (path.commands.as_slice(), path.bounds),
+    (physical.commands.as_slice(), physical.bounds),
     |(commands, bounds)| (commands.as_slice(), *bounds),
   );
   // Native indexed legend meshes use z=0 at the outline/extrusion, then
@@ -39,8 +89,13 @@ pub(super) fn lower(
       solid.z.map_or(0, |z| z.to_emu()) + bevel.height.map_or(76_200, |h| h.to_emu()),
     ));
   }
-  let mut contour_color = colors.contour_color;
-  if let Some(stroke) = &path.stroke {
+  let mut contour_color = contour_color;
+  // Outlined gradient polygons paint their pen in the cap texture. Native
+  // thick-pen controls retain the widened silhouette and do not add another
+  // line-width of independent contour around it.
+  if let Some(stroke) = &path.stroke
+    && !matches!(path.fill, crate::common::Fill::Gradient(_))
+  {
     if solid.contour_width.is_some_and(|w| w.to_emu() > 0) {
       return None;
     }
@@ -63,39 +118,40 @@ pub(super) fn lower(
     model_bounds.size.width.0,
     model_bounds.size.height.0,
   );
-  let pixels_per_point = crate::units::OFFICE_FIXED_OUTPUT_DPI / crate::units::POINTS_PER_INCH;
-  let dot_pt = pixels_per_point.recip();
-  // Actual native key draws use the 600-DPI printer target (63x63 for
-  // the half-point outline), including two guard dots on every edge.
-  let camera_near = [
-    model_bounds.origin.x.0 + output.left_pt,
-    model_bounds.origin.y.0 + output.top_pt,
-  ]
-  .map(|v| v - 2.0 * dot_pt);
-  let camera_far = [
-    model_bounds.origin.x.0 + output.right_pt,
-    model_bounds.origin.y.0 + output.bottom_pt,
-  ]
-  .map(|v| v + 2.0 * dot_pt);
-  let near = camera_near.map(|v| (f64::from(v) * f64::from(pixels_per_point)).floor());
-  let far = camera_far.map(|v| (f64::from(v) * f64::from(pixels_per_point)).ceil());
-  let width = (far[0] - near[0]) as u32;
-  let height = (far[1] - near[1]) as u32;
+  let left = model_bounds.origin.x.0 + output.left_pt;
+  let top = model_bounds.origin.y.0 + output.top_pt;
+  let w = output.right_pt - output.left_pt;
+  let h = output.bottom_pt - output.top_pt;
+  let mut x = RasterAxis::new(left, w, output_dpi)?;
+  let mut y = RasterAxis::new(top, h, output_dpi)?;
+  // Independent Word screen-quality exports place the larger filled polygon
+  // directly on its output lattice; keys and small polygons take the same
+  // printer-resolution path as small bubble surfaces.
+  let printer_surface = (x.span.max(y.span) * output_dpi / 72.0).round() < 50.0;
+  let dpi = if printer_surface {
+    crate::units::OFFICE_FIXED_OUTPUT_DPI
+  } else {
+    output_dpi
+  };
+  if printer_surface {
+    x = RasterAxis::new(left, w, dpi)?;
+    y = RasterAxis::new(top, h, dpi)?;
+  }
+  let (width, height) = (x.pixels, y.pixels);
   if !crate::common::drawingml_shape_raster::fixed_output_effect_raster_size_fits(width, height) {
     return None;
   }
-  let raster_bounds = super::common_rect(
-    (near[0] / f64::from(pixels_per_point)) as f32,
-    (near[1] / f64::from(pixels_per_point)) as f32,
-    width as f32 * dot_pt,
-    height as f32 * dot_pt,
-  );
+  let pixels_per_point = dpi / 72.0;
+  let guard = 2.0 * (72.0 / crate::units::OFFICE_FIXED_OUTPUT_DPI);
+  let camera_near = [left - guard, top - guard];
+  let camera_far = [left + w + guard, top + h + guard];
+  let raster_bounds = super::common_rect(x.near, y.near, x.span, y.span);
   // VF11 is an independent unlit tube, but the bevel's texture retains
   // fill-plus-line paint as well. Native green-quarter-point controls tint
   // visible bevel samples beyond the tube's spatial/depth support; their
   // neutral COLOR0/1 streams cannot supply that tint. The physical paint
   // shares the observed one-point minimum, independently of tube width.
-  let material_path = physical;
+  let material_path = &physical;
   let display = DisplayItem::Path(material_path.clone());
   let mut image = rasterize_vector_scene_at_mapping(
     std::slice::from_ref(&display),
@@ -104,8 +160,8 @@ pub(super) fn lower(
       height_px: height,
       scale_x: pixels_per_point,
       scale_y: pixels_per_point,
-      translate_x: -near[0] as f32,
-      translate_y: -near[1] as f32,
+      translate_x: -x.near * pixels_per_point,
+      translate_y: -y.near * pixels_per_point,
       text_hinting: None,
     },
   )?;
@@ -115,7 +171,7 @@ pub(super) fn lower(
     pixels_per_point,
   )?;
   let options = drawingml_3d::Static3dRenderOptions {
-    extrusion_color: colors.extrusion_color.or_else(|| {
+    extrusion_color: extrusion_color.or_else(|| {
       drawingml_3d::automatic_extrusion_color_from_items(std::slice::from_ref(&display))
     }),
     contour_color,
@@ -152,10 +208,7 @@ pub(super) fn lower(
   let texture = realization.and_then(|realization| {
     let plan =
       drawingml_3d::TextMaterialTexturePlan::from_shape_realization(&geometry, realization)?;
-    crate::common::drawingml_shape_raster::rasterize_shape_surface_material_texture(
-      &material_path,
-      plan,
-    )
+    crate::common::drawingml_shape_raster::chart_fill_material_texture(material_path, plan)
   });
   let realized = realization.map(|realization| {
     geometry
@@ -165,12 +218,15 @@ pub(super) fn lower(
   drawingml_3d::apply_static_3d_chart_legend_geometry(
     &mut image,
     drawingml_3d::Static3dShapeSurface {
-      wordprocessing_shape: true,
+      lighting: drawingml_3d::Static3dGeometryLighting::WordShape,
       material_texture: texture.as_ref(),
       geometry: realized.as_ref().unwrap_or(&geometry),
       material_geometry: &geometry,
       rasterization: drawingml_3d::Static3dShapeRasterization::Multisample8,
-      uniform_paint_opacity: None,
+      uniform_paint_opacity: crate::common::drawingml_shape_raster::ShapeSurfacePaint::from_path(
+        material_path,
+      )
+      .uniform_opacity(),
       two_sided_extrusion: false,
     },
     scene,
@@ -181,8 +237,8 @@ pub(super) fn lower(
   let display_bounds = super::common_rect(
     raster_bounds.origin.x.0,
     raster_bounds.origin.y.0,
-    raster_bounds.size.width.0 - dot_pt * 0.5,
-    raster_bounds.size.height.0 - dot_pt * 0.5,
+    x.span * (1.0 - 0.5 / width as f32),
+    y.span * (1.0 - 0.5 / height as f32),
   );
   // Existing Office fixed-output bitmap policy: integer twips, inclusive
   // device endpoints. Keep the 600-DPI mesh independent of this resample.
@@ -193,13 +249,17 @@ pub(super) fn lower(
   let mut output = super::chart_raster_image_with_target(
     &image,
     display_bounds,
-    Some((
-      extent(display_bounds.size.width.0),
-      extent(display_bounds.size.height.0),
-    )),
+    printer_surface.then(|| {
+      (
+        extent(display_bounds.size.width.0),
+        extent(display_bounds.size.height.0),
+      )
+    }),
     None,
   )?;
-  output.content_type = Some("application/vnd.ooxmlsdk.wordprocessing-chart-3d+png".to_owned());
+  if printer_surface {
+    output.content_type = Some("application/vnd.ooxmlsdk.wordprocessing-chart-3d+png".to_owned());
+  }
   Some(output)
 }
 
@@ -273,7 +333,7 @@ mod tests {
           ..Default::default()
         }),
       };
-      let key = lower(&path, &scene, &shape, &Static3dStyleParts::default(), 200.0).unwrap();
+      let key = lower(&path, &scene, &shape, None, None, 200.0).unwrap();
       let raw = image::load_from_memory(&key.data).unwrap();
       assert_eq!((raw.width(), raw.height()), (printer, printer));
       for (actual, native) in [

@@ -21,6 +21,13 @@ pub(super) fn widths(border: BorderStyle) -> Option<[f32; 5]> {
     P::ThickThinLargeGap => [0.75, (width - 2.25).max(0.0), 1.5, 0.0, 0.0],
     P::ThinThickMediumGap => [width / 2.0, width / 4.0, width / 4.0, 0.0, 0.0],
     P::ThickThinMediumGap => [width / 4.0, width / 4.0, width / 2.0, 0.0, 0.0],
+    P::ThinThickThinMediumGap => [
+      width / 6.0,
+      width / 6.0,
+      width / 3.0,
+      width / 6.0,
+      width / 6.0,
+    ],
     P::ThreeDEmboss | P::ThreeDEngrave => return None,
   })
 }
@@ -52,6 +59,11 @@ pub(super) fn device_widths(border: BorderStyle) -> Option<[i64; 5]> {
     P::ThinThickSmallGap => [dots(f64::from(border.width_pt) - 1.5), 6, 6, 0, 0],
     P::ThickThinSmallGap => [6, 6, dots(f64::from(border.width_pt) - 1.5), 0, 0],
     P::ThinThickThinSmallGap => [6, 6, dots(f64::from(border.width_pt) - 3.0), 6, 6],
+    P::ThinThickThinMediumGap => {
+      let thick = dots(f64::from(border.width_pt) / 3.0);
+      let thin = (thick / 2).max(1);
+      [thin, thin, thick, thin, thin]
+    }
     _ => return None,
   })
 }
@@ -60,6 +72,25 @@ pub(super) fn device_widths(border: BorderStyle) -> Option<[i64; 5]> {
 mod tests {
   use super::*;
   use ooxmlsdk::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main as w;
+
+  #[test]
+  fn medium_gap_three_rail_pen_reserves_all_five_bands() {
+    for (size, center, thin) in [(3, 2, 1), (7, 7, 3), (18, 18, 9), (24, 25, 12)] {
+      let border = crate::docx::border_style(
+        w::BorderValues::ThinThickThinMediumGap,
+        Some(size),
+        None,
+        None,
+        None,
+      )
+      .unwrap();
+      assert_eq!(border.width_pt, size as f32 * 3.0 / 8.0);
+      assert_eq!(
+        device_widths(border),
+        Some([thin, thin, center, thin, thin])
+      );
+    }
+  }
 
   #[test]
   fn small_gap_triple_keeps_native_layout_footprint_and_three_printer_rails() {

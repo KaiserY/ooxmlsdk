@@ -108,7 +108,7 @@ pub struct FontFaceData {
   pub synthetic_italic: bool,
   pub document_embedded: bool,
   pub named_instance: Option<Arc<ooxmlsdk_fonts::NamedFontInstance>>,
-  fixed_halfwidth_cells: bool,
+  balanced_cjk_cells: bool,
   id: Arc<str>,
 }
 
@@ -119,20 +119,18 @@ impl FontFaceData {
   /// proportional kana/Hangul opposites rule out a blanket EAW-wide doubling.
   pub fn wordprocessingml_balanced_pitch_units(&self, character: char) -> i32 {
     use icu_properties::{CodePointMapData, props::EastAsianWidth};
-    if self.fixed_halfwidth_cells
+    if self.balanced_cjk_cells
       && CodePointMapData::<EastAsianWidth>::new().get(character) == EastAsianWidth::Ambiguous
       && let Ok(font) = FontRef::from_index(self.data.as_slice(), self.index)
       && let Some(glyph) = font.charmap().map(character)
       && let Ok(head) = font.head()
       && font.hmtx().ok().and_then(|table| table.advance(glyph)) == Some(head.units_per_em())
     {
-      // Native SimSun/Mincho quotes and Greek cells carry two pitches even
-      // through hAnsi. Their halfwidth bullets/accented letters, and narrow
-      // proportional-face quotes, retain one. EAW Ambiguous alone is not a
-      // width classification. Query only these tracked, fixed-face cells.
+      // A full-em quote or Greek glyph in this face can carry two pitches
+      // even through hAnsi. Its narrower glyphs retain one.
       return 2;
     }
-    wordprocessingml_balanced_pitch_units(character, self.fixed_halfwidth_cells)
+    wordprocessingml_balanced_pitch_units(character, self.balanced_cjk_cells)
   }
 
   pub fn location(&self) -> skrifa::instance::LocationRef<'_> {
@@ -306,6 +304,10 @@ pub trait FontStyleRef {
   fn wordprocessingml_literal_soft_hyphen(&self) -> bool {
     false
   }
+  fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
+    common::PowerPointFontMode::Default
+  }
+
   fn wordprocessingml_han_fallback(&self) -> bool {
     false
   }
@@ -382,6 +384,12 @@ pub trait FontStyleRef {
   }
   fn wordprocessing_terminal_punctuation(&self) -> Option<(usize, f32)> {
     None
+  }
+  fn wordprocessing_paired_punctuation_em(&self) -> f32 {
+    0.0
+  }
+  fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    common::WordprocessingTextLanguage::Unknown
   }
   fn wordprocessingml_legacy_punctuation_spacing(&self) -> bool {
     false
@@ -576,6 +584,10 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   fn wordprocessingml_literal_soft_hyphen(&self) -> bool {
     (**self).wordprocessingml_literal_soft_hyphen()
   }
+  fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
+    (**self).powerpoint_font_mode()
+  }
+
   fn wordprocessingml_han_fallback(&self) -> bool {
     (**self).wordprocessingml_han_fallback()
   }
@@ -664,6 +676,12 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   }
   fn wordprocessing_terminal_punctuation(&self) -> Option<(usize, f32)> {
     (**self).wordprocessing_terminal_punctuation()
+  }
+  fn wordprocessing_paired_punctuation_em(&self) -> f32 {
+    (**self).wordprocessing_paired_punctuation_em()
+  }
+  fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    (**self).wordprocessingml_punctuation_language()
   }
   fn wordprocessingml_legacy_punctuation_spacing(&self) -> bool {
     (**self).wordprocessingml_legacy_punctuation_spacing()
@@ -797,6 +815,7 @@ pub(crate) fn script_scan_options(
 ) -> ScriptScanOptions {
   ScriptScanOptions {
     small_caps,
+    powerpoint_shape_text: style.powerpoint_font_mode() == common::PowerPointFontMode::ShapeText,
     wordprocessingml_font_slots: style.wordprocessingml_font_slots(),
     wordprocessingml_complex_numbering: style.wordprocessingml_complex_numbering(),
     wordprocessingml_no_break_hyphen: style.wordprocessingml_no_break_hyphen(),
@@ -839,11 +858,30 @@ fn wordprocessingml_realized_line_metrics(
   text: &str,
 ) -> bool {
   wordprocessingml_east_asia_font_mapping(style, slot)
-    || (style.wordprocessingml_font_slots()
-      && style.wordprocessingml_symbol_fallback()
-      && text
-        .chars()
-        .any(|ch| WORD_ENCLOSED_NUMBER_LINK_RANGE.contains(&u32::from(ch))))
+    || wordprocessingml_symbol_metric_text(style, text)
+}
+
+pub(crate) fn wordprocessingml_symbol_metric_text(
+  style: &(impl FontStyleRef + ?Sized),
+  text: &str,
+) -> bool {
+  use icu_properties::{
+    CodePointMapData,
+    props::{GeneralCategory, GeneralCategoryGroup},
+  };
+
+  if !style.wordprocessingml_font_slots()
+    || !style.wordprocessingml_symbol_fallback()
+    || text.is_ascii()
+  {
+    return false;
+  }
+  let categories = CodePointMapData::<GeneralCategory>::new();
+  text.chars().filter(|ch| !ch.is_ascii()).any(|ch| {
+    WORD_ENCLOSED_NUMBER_LINK_RANGE.contains(&u32::from(ch))
+      || ooxmlsdk_fonts::is_office_math_fallback_character(ch)
+      || GeneralCategoryGroup::Symbol.contains(categories.get(ch))
+  })
 }
 
 fn wordprocessingml_east_asia_uses_ascii(style: &(impl FontStyleRef + ?Sized)) -> bool {
@@ -887,7 +925,7 @@ pub(crate) fn wordprocessingml_character_indent_unit_pt(
     + pitch_units * style.character_spacing_pt()
 }
 
-fn font_size_reaches_kerning_minimum(font_size_pt: f32, minimum_size_pt: f32) -> bool {
+pub(crate) fn font_size_reaches_kerning_minimum(font_size_pt: f32, minimum_size_pt: f32) -> bool {
   if !minimum_size_pt.is_finite() {
     return false;
   }
@@ -1299,9 +1337,11 @@ impl FontStyleRef for TextStyle {
   }
 
   fn kerning_enabled(&self) -> bool {
-    self.kerning_minimum_size_pt.is_none_or(|minimum| {
-      font_size_reaches_kerning_minimum(effective_font_size_pt(self, None), minimum)
-    })
+    self
+      .realized_kerning_minimum_size_pt()
+      .is_none_or(|minimum| {
+        font_size_reaches_kerning_minimum(effective_font_size_pt(self, None), minimum)
+      })
   }
 
   fn ligatures(&self) -> Option<common::OpenTypeLigatures> {
@@ -1337,6 +1377,10 @@ impl FontStyleRef for TextStyle {
   fn wordprocessingml_literal_soft_hyphen(&self) -> bool {
     self.wordprocessingml_literal_soft_hyphen
   }
+  fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
+    self.powerpoint_font_mode
+  }
+
   fn wordprocessingml_han_fallback(&self) -> bool {
     self.wordprocessingml_han_fallback
   }
@@ -1432,6 +1476,12 @@ impl FontStyleRef for TextStyle {
   }
   fn wordprocessing_terminal_punctuation(&self) -> Option<(usize, f32)> {
     self.wordprocessing_terminal_punctuation
+  }
+  fn wordprocessing_paired_punctuation_em(&self) -> f32 {
+    self.wordprocessing_paired_punctuation_em
+  }
+  fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    self.wordprocessingml_punctuation_language()
   }
   fn wordprocessingml_legacy_punctuation_spacing(&self) -> bool {
     self.wordprocessingml_legacy_punctuation_spacing
@@ -1669,6 +1719,10 @@ impl FontStyleRef for common::TextStyle<'_> {
   fn wordprocessingml_literal_soft_hyphen(&self) -> bool {
     self.wordprocessingml_literal_soft_hyphen
   }
+  fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
+    self.powerpoint_font_mode
+  }
+
   fn wordprocessingml_han_fallback(&self) -> bool {
     self.wordprocessingml_han_fallback
   }
@@ -1753,6 +1807,12 @@ impl FontStyleRef for common::TextStyle<'_> {
   fn wordprocessing_terminal_punctuation(&self) -> Option<(usize, f32)> {
     self.wordprocessing_terminal_punctuation
   }
+  fn wordprocessing_paired_punctuation_em(&self) -> f32 {
+    self.wordprocessing_paired_punctuation_em
+  }
+  fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
+    self.wordprocessingml_punctuation_language
+  }
   fn wordprocessingml_legacy_punctuation_spacing(&self) -> bool {
     self.wordprocessingml_legacy_punctuation_spacing
   }
@@ -1808,7 +1868,14 @@ fn full_width_punctuation_side(ch: char) -> Option<FullWidthPunctuationSide> {
   }
 }
 
-fn full_width_bracket(ch: char) -> bool {
+pub(crate) fn full_width_opening_bracket(ch: char) -> bool {
+  matches!(
+    full_width_punctuation_side(ch),
+    Some(FullWidthPunctuationSide::Left)
+  )
+}
+
+pub(crate) fn full_width_bracket(ch: char) -> bool {
   full_width_punctuation_side(ch).is_some()
     && !matches!(
       ch,
@@ -1826,10 +1893,12 @@ fn curly_quotation_side(ch: char) -> Option<FullWidthPunctuationSide> {
 
 #[derive(Clone, Copy)]
 struct WordprocessingPunctuationSpacing {
+  language: common::WordprocessingTextLanguage,
   ratio: f32,
   bracket_ratio: f32,
   quotation_ratio: f32,
   terminal: Option<(usize, f32)>,
+  paired_em: f32,
   pair: bool,
   bracket_pair: bool,
   quotation_slot: bool,
@@ -1841,6 +1910,7 @@ impl WordprocessingPunctuationSpacing {
   fn new(style: &(impl FontStyleRef + ?Sized)) -> Self {
     let pair = style.wordprocessingml_punctuation_spacing();
     let terminal = style.wordprocessing_terminal_punctuation();
+    let language = style.wordprocessingml_punctuation_language();
     let quotation_ratio = style.cjk_quotation_compression_ratio().clamp(0.0, 1.0);
     // MS-OI29500 §2.1.88 assigns these ambiguous quotation characters to
     // eastAsia only under its hint/override rules. Native Word keeps hAnsi
@@ -1866,10 +1936,14 @@ impl WordprocessingPunctuationSpacing {
       bracket_ratio: style.cjk_bracket_compression_ratio().clamp(0.0, 1.0),
       quotation_ratio: if quotation_slot { quotation_ratio } else { 0.0 },
       terminal,
+      paired_em: style.wordprocessing_paired_punctuation_em(),
       pair,
       bracket_pair: style.wordprocessingml_bracket_spacing(),
       quotation_slot,
-      quotation_pair: pair && quotation_slot,
+      quotation_pair: pair
+        && quotation_slot
+        && language != common::WordprocessingTextLanguage::TraditionalChinese,
+      language,
       legacy: style.wordprocessingml_legacy_punctuation_spacing(),
     }
   }
@@ -1884,8 +1958,20 @@ impl WordprocessingPunctuationSpacing {
     }
   }
 
+  fn full_width_side(self, character: char) -> Option<FullWidthPunctuationSide> {
+    use FullWidthPunctuationSide::{Middle, Right};
+    use common::WordprocessingTextLanguage::{SimplifiedChinese, TraditionalChinese};
+    // Word uses the proofing language even when the selected font is the same.
+    // This bearing governs both natural pair spacing and returnable line pressure.
+    match (self.language, character) {
+      (SimplifiedChinese, '：' | '；' | '！') => Some(Right),
+      (TraditionalChinese, '、' | '。' | '，' | '．') => Some(Middle),
+      _ => full_width_punctuation_side(character),
+    }
+  }
+
   fn compression_side(self, character: char) -> Option<FullWidthPunctuationSide> {
-    full_width_punctuation_side(character).or_else(|| {
+    self.full_width_side(character).or_else(|| {
       self
         .quotation_slot
         .then(|| curly_quotation_side(character))
@@ -1900,7 +1986,7 @@ impl WordprocessingPunctuationSpacing {
       self.pair
     };
     enabled
-      .then(|| full_width_punctuation_side(character))
+      .then(|| self.full_width_side(character))
       .flatten()
       .or_else(|| {
         self
@@ -1946,6 +2032,45 @@ pub(crate) fn wordprocessingml_punctuation_pair_tightens(
   )
 }
 
+/// Fraction of the preceding em shared by two separately formatted full-width cells.
+pub(crate) fn wordprocessingml_cross_run_punctuation(
+  left: char,
+  left_style: &crate::model::TextStyle,
+  right: char,
+  right_style: &crate::model::TextStyle,
+  metrics: &mut Option<crate::text_metrics::TextMetrics>,
+) -> Option<f32> {
+  full_width_punctuation_side(left).or_else(|| curly_quotation_side(left))?;
+  full_width_punctuation_side(right).or_else(|| curly_quotation_side(right))?;
+  let a = WordprocessingPunctuationSpacing::new(left_style);
+  let b = WordprocessingPunctuationSpacing::new(right_style);
+  let first = a.pair_side(left);
+  let second = b.pair_side(right);
+  if !punctuation_pair_tightens(first, second, a.legacy || b.legacy) {
+    return None;
+  }
+  for (ch, style) in [(left, left_style), (right, right_style)] {
+    if curly_quotation_side(ch).is_some() {
+      let mut natural = style.clone();
+      natural.cjk_punctuation_compression_ratio = 0.0;
+      let width = metrics
+        .get_or_insert_with(crate::text_metrics::TextMetrics::new)
+        .measure_text(ch.encode_utf8(&mut [0; 4]), &natural);
+      if width < style.font_size_pt * 0.75 {
+        return None;
+      }
+    }
+  }
+  // A closing mark contributes its trailing bearing. Between two openings
+  // the second contributes its leading bearing, even at a different size.
+  let amount = if first == Some(FullWidthPunctuationSide::Right) {
+    0.5
+  } else {
+    0.5 * right_style.font_size_pt / left_style.font_size_pt
+  };
+  (amount.is_finite() && amount > 0.0).then_some(amount)
+}
+
 /// Whether Word's formatter changed punctuation advances from the face's
 /// ordinary metrics. PDF natural-width balancing must preserve these explicit
 /// spacing decisions instead of treating them as device rounding residuals.
@@ -1953,6 +2078,9 @@ pub fn wordprocessingml_punctuation_affects_advances(
   text: &str,
   style: &(impl FontStyleRef + ?Sized),
 ) -> bool {
+  if style.wordprocessing_paired_punctuation_em() > 0.0 {
+    return true;
+  }
   let spacing = WordprocessingPunctuationSpacing::new(style);
   if let Some((index, ratio)) = style.wordprocessing_terminal_punctuation()
     && ratio > 0.0
@@ -2136,6 +2264,10 @@ mod punctuation_spacing_tests {
           };
           for (text, language_allows) in [
             ("甲》，乙", matches!(language, "zh-CN" | "zh-TW" | "ja-JP")),
+            ("甲：，乙", language == "zh-CN"),
+            ("甲！！乙", language == "zh-CN"),
+            ("甲，，乙", matches!(language, "zh-CN" | "ja-JP")),
+            ("甲？？乙", false),
             ("甲（（乙", language != "ko-KR"),
             ("甲（）乙", false),
           ] {
@@ -2447,6 +2579,12 @@ fn apply_wordprocessingml_punctuation_compression(
     if glyph.x_advance_pt < minimum_full_width {
       continue;
     }
+    if spacing.paired_em > 0.0 {
+      let reduction = run.font_size_pt.0 * spacing.paired_em;
+      glyph.x_advance_pt -= reduction;
+      total_reduction += reduction;
+      continue;
+    }
     let next = text
       .get(glyph.text_range.end..)
       .and_then(|tail| tail.chars().next())
@@ -2522,7 +2660,7 @@ pub(crate) fn wordprocessingml_balanced_space_neighbor(
   }
 }
 
-fn wordprocessingml_balanced_pitch_units(character: char, fixed_halfwidth_cells: bool) -> i32 {
+fn wordprocessingml_balanced_pitch_units(character: char, balanced_cjk_cells: bool) -> i32 {
   use icu_properties::{
     CodePointMapData,
     props::{EastAsianWidth, Script},
@@ -2530,8 +2668,7 @@ fn wordprocessingml_balanced_pitch_units(character: char, fixed_halfwidth_cells:
   match CodePointMapData::<EastAsianWidth>::new().get(character) {
     EastAsianWidth::Fullwidth if !character.is_whitespace() => 2,
     EastAsianWidth::Wide | EastAsianWidth::Fullwidth
-      if fixed_halfwidth_cells
-        || CodePointMapData::<Script>::new().get(character) == Script::Han =>
+      if balanced_cjk_cells || CodePointMapData::<Script>::new().get(character) == Script::Han =>
     {
       2
     }
@@ -2578,7 +2715,7 @@ fn apply_wordprocessingml_single_double_byte_width_balance(
 
   for glyph in run.glyphs.to_mut() {
     // balanceSingleByteDoubleByteWidth balances authored pitch as well as
-    // space metrics. Preserve the resolved face's fixed-cell qualification;
+    // space metrics. Preserve the resolved face's CJK cell classification;
     // EAW-wide alone also includes proportional kana/Hangul cells.
     if character_spacing_pt != 0.0
       && glyph.x_advance_pt > 0.0
@@ -2733,8 +2870,16 @@ impl FontResolver {
     let run = runs.first()?;
     let metrics =
       self.font_metrics_for_slot(style, Some(run.script), run.wordprocessingml_font_slot)?;
-    let east_asian = run.wordprocessingml_font_slot == Some(WordprocessingFontSlot::EastAsia)
-      || metrics.vertical.wordprocessingml_cjk_line_metrics;
+    let east_asian_slot = run.wordprocessingml_font_slot == Some(WordprocessingFontSlot::EastAsia);
+    let east_asian = if ('\u{e000}'..='\u{f8ff}').contains(&character) {
+      // MS-OI29500 §2.1.88 assigns BMP user-defined characters to East Asia
+      // under its font hint. Only that logical slot owns DE/DN spacing.
+      east_asian_slot
+        && font_charset_for_slot(style, Some(run.script), run.wordprocessingml_font_slot)
+          != Some(FontCharset::Symbol)
+    } else {
+      east_asian_slot || metrics.vertical.wordprocessingml_cjk_line_metrics
+    };
     let quarter_em = effective_font_size_pt(style, Some(run.script)) * 0.25;
     let balanced = style.wordprocessingml_balance_single_byte_double_byte_width();
     let gap = if balanced {
@@ -2948,6 +3093,15 @@ impl FontResolver {
       .map(|metrics| metrics.decoration)
   }
 
+  pub(crate) fn east_asia_decoration_metrics(
+    &mut self,
+    style: &impl FontStyleRef,
+  ) -> Option<ooxmlsdk_fonts::DecorationMetrics> {
+    self
+      .font_metrics(style, Some(TextScript::Han))
+      .map(|metrics| metrics.decoration)
+  }
+
   pub(crate) fn script_metrics(
     &mut self,
     style: &(impl FontStyleRef + ?Sized),
@@ -3019,11 +3173,11 @@ impl FontResolver {
       return Some(());
     }
 
-    // The EA mapper and Word's enclosed-number glyph link can select different
-    // physical faces for one declared font. Native linked and direct SimSun
-    // portions have the same line cell. Keep the retained DEFAULT_CHARSET
-    // caller's earlier logical-cell policy, and shape the complete source
-    // once so neutral characters keep the same context as the painter.
+    // Word measures a linked symbol with the face that supplies its glyph.
+    // For example, Aptos covers the empty ballot box but links the crossed
+    // box to Segoe UI Symbol. Its taller ascent affects both numbering and
+    // ordinary text. Shape the complete source so neutral characters keep
+    // the same context as the painter.
     let shaped_runs = self.shape_text_runs(text, style)?;
     for shaped in shaped_runs {
       if !shaped.text.is_empty() && shaped.text.chars().all(wordprocessingml_join_control) {
@@ -3388,11 +3542,18 @@ impl FontResolver {
       // Completed Word lines add authored pitch on the source device grid,
       // after glyph placement. Keep it separate from the design advance so
       // the device owner rounds the font and the pitch independently.
-      options.character_spacing_pt = if style.wordprocessing_kashida().is_some() {
-        0.0
-      } else {
-        style.character_spacing_pt()
-      };
+      let powerpoint_spacing = style.powerpoint_font_mode() != common::PowerPointFontMode::Default
+        && style.character_spacing_pt() != 0.0
+        && matches!(
+          options.direction,
+          TextDirection::LeftToRight | TextDirection::RightToLeft
+        );
+      options.character_spacing_pt =
+        if powerpoint_spacing || style.wordprocessing_kashida().is_some() {
+          0.0
+        } else {
+          style.character_spacing_pt()
+        };
       options.character_spacing_by_cluster = style.wordprocessingml_font_slots();
       options.wordprocessingml_blank_separators = style.wordprocessingml_font_slots();
       options.wordprocessingml_no_break_hyphen = style.wordprocessingml_no_break_hyphen();
@@ -3512,6 +3673,9 @@ impl FontResolver {
         let _ = self.font_face_data_from_registry(&registry, &run.font_id);
       }
       for run in &mut runs {
+        if powerpoint_spacing {
+          apply_powerpoint_character_spacing(run, style.character_spacing_pt());
+        }
         if script_run.script == TextScript::Arabic
           && style.wordprocessingml_font_slots()
           && style.wordprocessing_kashida().is_none()
@@ -3702,6 +3866,21 @@ pub fn decoration_metrics(
   FontResolver::default().decoration_metrics(style)
 }
 
+/// PowerPoint adds pitch to the logical end of each shaped cluster. A
+/// separate combining mark keeps the base advance and its own attachment
+/// offset. Contracting the final cell stops at zero, including on the last
+/// cluster before a differently formatted run.
+fn apply_powerpoint_character_spacing(run: &mut ShapedRun<'_, '_>, spacing: f32) {
+  let rtl = run.direction == TextDirection::RightToLeft;
+  let glyphs = run.glyphs.to_mut();
+  for cluster in glyphs.chunk_by_mut(|a, b| a.cluster == b.cluster) {
+    let terminal = if rtl { 0 } else { cluster.len() - 1 };
+    let advance = &mut cluster[terminal].x_advance_pt;
+    *advance = (*advance + spacing).max(0.0);
+  }
+  run.advance_pt = glyphs.iter().map(|glyph| glyph.x_advance_pt).sum();
+}
+
 fn font_request<'a>(
   style: &'a (impl FontStyleRef + ?Sized),
   script: Option<TextScript>,
@@ -3727,12 +3906,16 @@ fn font_request_for_slot<'a>(
   // Native Word retains Font.Ligatures but suppresses Latin standard and
   // contextual substitutions when character pitch is nonzero. The source
   // typography property and the effective shaping switches are separate.
-  let suppress_ligatures = style.wordprocessingml_font_slots()
-    && style.character_spacing_pt() != 0.0
-    && matches!(script, Some(TextScript::Latin | TextScript::Common));
+  let latin = matches!(script, Some(TextScript::Latin | TextScript::Common));
+  let suppress_ligatures =
+    style.wordprocessingml_font_slots() && style.character_spacing_pt() != 0.0 && latin;
+  // PowerPoint's default Latin shaping leaves optional ligatures separate.
+  // Font features explicitly requested by the author still take precedence.
+  let powerpoint_latin =
+    style.powerpoint_font_mode() != common::PowerPointFontMode::Default && latin;
   if let Some(ligatures) = style
     .ligatures()
-    .or_else(|| suppress_ligatures.then(common::OpenTypeLigatures::default))
+    .or_else(|| (suppress_ligatures || powerpoint_latin).then(common::OpenTypeLigatures::default))
   {
     // [MS-DOCX] 2.3.32 maps the four Word ligature categories to the
     // corresponding OpenType feature tags defined by ISO/IEC 14496-22.
@@ -4507,6 +4690,18 @@ fn build_style_font_registry_for_slot(
           ..Default::default()
         },
       );
+      // Across the Mathematical Operators, Supplemental Mathematical Operators
+      // and both Miscellaneous Mathematical Symbols blocks, Word keeps a
+      // covered authored face and links missing operators to Cambria Math.
+      registry.book.fallback_chains.insert(
+        0,
+        FontFallbackChain {
+          unicode_ranges: vec![0x2200..0x2300, 0x27c0..0x27f0, 0x2980..0x2b00],
+          script: Some(TextScript::Common),
+          families: vec![Cow::Borrowed("Cambria Math")],
+          ..Default::default()
+        },
+      );
     }
     let registered = registry
       .register_system_query_fonts(&request)
@@ -4536,17 +4731,22 @@ fn build_style_font_registry_for_slot(
         .register_system_query_fonts(&mapped)
         .unwrap_or_default();
     }
-    if style.wordprocessingml_han_fallback()
-      && script == Some(TextScript::Han)
-      && registry
-        .resolve(&request)
-        .is_ok_and(|primary| !primary.metrics.vertical.wordprocessingml_cjk_line_metrics)
+    let powerpoint = style.powerpoint_font_mode() != common::PowerPointFontMode::Default;
+    if script == Some(TextScript::Han)
+      && (style.wordprocessingml_han_fallback() || powerpoint)
+      && registry.resolve(&request).is_ok_and(|primary| {
+        !primary.metrics.vertical.wordprocessingml_cjk_line_metrics
+          && (style.wordprocessingml_han_fallback()
+            || registered_font_is_proportional_serif(&registry, &primary.font_id))
+      })
     {
       // Native ordinary-run controls (UI zh-CN/zh-TW/en-US, modes12/15)
       // link missing Han from non-CJK logical fonts to SimSun. A CJK font
       // retains its different missing-glyph chain: MS Mincho's missing 块
       // still links to Microsoft YaHei. Keep both primary coverage and
-      // authored family-specific links ahead of this Word-only policy.
+      // authored family-specific links first. PowerPoint uses this same
+      // link for proportional serif faces; sans and fixed-pitch faces
+      // keep the default link to Microsoft YaHei.
       let insertion = registry
         .book
         .fallback_chains
@@ -4637,12 +4837,34 @@ fn build_style_font_registry_for_slot(
   })
 }
 
+fn registered_font_is_proportional_serif(registry: &FontRegistry<'_>, font_id: &FontId) -> bool {
+  let Some(face) = registry.face(font_id) else {
+    return false;
+  };
+  if face.flags.monospace {
+    return false;
+  }
+  if face.flags.serif {
+    return true;
+  }
+  // Some Roman faces, including Constantia, omit OS/2.sFamilyClass but
+  // identify their Latin serif design in the first two PANOSE bytes.
+  registry
+    .font_face_binary(font_id)
+    .is_some_and(|(data, index)| {
+      FontRef::from_index(data.as_slice(), index)
+        .ok()
+        .and_then(|font| font.os2().ok())
+        .is_some_and(|os2| matches!(os2.panose_10(), [2, 2..=10, ..]))
+    })
+}
+
 fn font_face_data_from_registry_binary(
   font_id: &FontId,
   registry: &FontRegistry<'static>,
 ) -> Option<FontFaceData> {
   let (data, index) = registry.font_face_binary(font_id)?;
-  let fixed_halfwidth_cells = FontRef::from_index(data.as_slice(), index)
+  let balanced_cjk_cells = FontRef::from_index(data.as_slice(), index)
     .ok()
     .is_some_and(|font| {
       if font
@@ -4655,15 +4877,20 @@ fn font_face_data_from_registry_binary(
       let (Ok(head), Ok(horizontal)) = (font.head(), font.hmtx()) else {
         return false;
       };
-      // Legacy SimSun omits post.isFixedPitch although its ASCII cells are
-      // uniformly half an em. Read the actual design widths once per face.
+      // SimSun has half-em Latin cells. YaHei and Meiryo use proportional
+      // Latin with uniform ideographic punctuation and kana. Word assigns
+      // two tracking units in both, including when it substitutes the face.
+      // Malgun Gothic and MS PGothic have mixed widths among these same
+      // CJK glyphs. A single full-em stop does not establish uniform cells.
       let cmap = font.charmap();
-      [' ', 'I', 'W'].into_iter().all(|ch| {
-        cmap
-          .map(ch)
-          .and_then(|glyph| horizontal.advance(glyph))
-          .is_some_and(|advance| u32::from(advance) * 2 == u32::from(head.units_per_em()))
-      })
+      let advance = |ch| horizontal.advance(cmap.map(ch)?).map(u32::from);
+      let em = u32::from(head.units_per_em());
+      [' ', 'I', 'W']
+        .into_iter()
+        .all(|ch| advance(ch).is_some_and(|width| width * 2 == em))
+        || ['、', '〈', '「', 'あ']
+          .into_iter()
+          .all(|ch| advance(ch) == Some(em))
     });
   Some(FontFaceData {
     data: Arc::new(data),
@@ -4674,7 +4901,7 @@ fn font_face_data_from_registry_binary(
       matches!(source, FontSource::EmbeddedOoxml { id, .. } if id.as_ref() == font_id.0.as_ref())
     }),
     named_instance: registry.face(font_id)?.named_instance.clone(),
-    fixed_halfwidth_cells,
+    balanced_cjk_cells,
     id: font_id.0.clone(),
   })
 }
@@ -4685,6 +4912,7 @@ struct FontFaceKey {
   family: Option<String>,
   wordprocessingml_font_slots: bool,
   wordprocessingml_unlisted_unicode_family: bool,
+  powerpoint_han_fallback: bool,
   wordprocessingml_han_fallback: bool,
   wordprocessingml_symbol_fallback: bool,
   fallback_family: Option<String>,
@@ -4723,6 +4951,8 @@ impl FontFaceKey {
         wordprocessingml_font_slot,
       )
       .is_some(),
+      powerpoint_han_fallback: style.powerpoint_font_mode() != common::PowerPointFontMode::Default
+        && script == Some(TextScript::Han),
       wordprocessingml_han_fallback: style.wordprocessingml_han_fallback()
         && matches!(script, Some(TextScript::Han | TextScript::Hangul)),
       wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback()
@@ -4777,6 +5007,9 @@ impl FontFaceKey {
       && self.wordprocessingml_unlisted_unicode_family
         == wordprocessingml_unlisted_unicode_family(style, script, wordprocessingml_font_slot)
           .is_some()
+      && self.powerpoint_han_fallback
+        == (style.powerpoint_font_mode() != common::PowerPointFontMode::Default
+          && script == Some(TextScript::Han))
       && self.wordprocessingml_han_fallback
         == (style.wordprocessingml_han_fallback()
           && matches!(script, Some(TextScript::Han | TextScript::Hangul)))
@@ -4954,6 +5187,20 @@ fn wordprocessing_legacy_kerning_font(resolved: &ooxmlsdk_fonts::ResolvedFont<'_
   })
 }
 
+/// OS/2 alignment cell in design units for a face that requests typographic
+/// line metrics. Office includes the typographic line gap above the baseline.
+pub(crate) fn typographic_cell_extents(
+  face: &FontRef<'_>,
+  os2: &skrifa::raw::tables::os2::Os2<'_>,
+) -> Option<(f32, f32)> {
+  if !ooxmlsdk_fonts::uses_typographic_line_metrics(face, os2) {
+    return None;
+  }
+  let ascent = f32::from(os2.s_typo_ascender()) + f32::from(os2.s_typo_line_gap());
+  let descent = -f32::from(os2.s_typo_descender());
+  Some((ascent, descent))
+}
+
 fn wordprocessingml_default_charset_metrics(
   request: &FontRequest<'_>,
   resolved: &ooxmlsdk_fonts::ResolvedFont<'_>,
@@ -5038,21 +5285,15 @@ fn wordprocessingml_default_charset_metrics(
     return None;
   }
   let scale = request.size_pt.0 / f32::from(face.head().ok()?.units_per_em().max(1));
-  if pictorial
-    && os2.version() >= 4
-    && os2
-      .fs_selection()
-      .contains(skrifa::raw::tables::os2::SelectionFlags::USE_TYPO_METRICS)
-  {
+  if pictorial && let Some((ascent, descent)) = typographic_cell_extents(&face, &os2) {
     // This logical symbol cell honors typographic opt-in and owns the gap
     // above its baseline, before DEFAULT_CHARSET side leading is added.
     // Renamed-font Office controls vary each Typo/Win/hhea field and the
     // opt-in bit independently: only Typo fields affect the opted-in cell;
     // clearing the bit restores the raw Windows cell below. The physical
     // face and its ordinary ANSI/SYMBOL metrics stay unchanged.
-    let ascent =
-      f32::from(os2.s_typo_ascender()) * scale + f32::from(os2.s_typo_line_gap()) * scale;
-    let descent = -f32::from(os2.s_typo_descender()) * scale;
+    let ascent = ascent * scale;
+    let descent = descent * scale;
     return Some(ooxmlsdk_fonts::VerticalMetrics {
       ascent_pt: ascent,
       descent_pt: descent,
@@ -5968,6 +6209,29 @@ mod tests {
   }
 
   #[test]
+  fn balanced_cjk_pitch_distinguishes_punctuation_cells_in_proportional_faces() {
+    for (family, wide, quote) in [
+      ("Microsoft YaHei", 2, 2),
+      ("Meiryo", 2, 1),
+      ("Malgun Gothic", 1, 1),
+      ("MS PGothic", 1, 1),
+    ] {
+      let face = super::load_text_face(&TextStyle {
+        font_family: Some(family.into()),
+        ..Default::default()
+      })
+      .expect("native control font");
+      for (ch, units) in [('。', wide), ('、', wide), ('あ', wide), ('“', quote)] {
+        assert_eq!(
+          face.wordprocessingml_balanced_pitch_units(ch),
+          units,
+          "{family}/{ch}"
+        );
+      }
+    }
+  }
+
+  #[test]
   fn balanced_ambiguous_pitch_uses_actual_cell_not_source_font_slot() {
     let mut metrics = crate::text_metrics::TextMetrics::new();
     for (family, fullwidth) in [
@@ -6352,6 +6616,37 @@ mod tests {
         .as_deref(),
       Some("SimSun"),
     );
+  }
+
+  #[test]
+  fn word_symbol_line_metrics_follow_each_painted_face() {
+    let mut resolver = super::FontResolver::default();
+    let style = |family: &str| TextStyle {
+      font_family: Some(Arc::from(family)),
+      high_ansi_font_family: Some(Arc::from(family)),
+      font_size_pt: 12.0,
+      wordprocessingml_font_slots: true,
+      wordprocessingml_symbol_fallback: true,
+      ..Default::default()
+    };
+    let aptos = style("Aptos");
+    if !resolver.has_exact_ascii_face(&aptos) {
+      return;
+    }
+    for (text, family) in [
+      ("☐", "Aptos"),
+      ("☒", "Segoe UI Symbol"),
+      ("∰", "Cambria Math"),
+      ("𝛼", "Cambria Math"),
+    ] {
+      let selected = style(family);
+      if !resolver.has_exact_ascii_face(&selected) {
+        continue;
+      }
+      let actual = resolver.text_vertical_metrics(text, &aptos).unwrap();
+      let direct = resolver.vertical_metrics(&selected).unwrap();
+      assert_eq!(actual, direct, "{text}");
+    }
   }
 
   #[test]

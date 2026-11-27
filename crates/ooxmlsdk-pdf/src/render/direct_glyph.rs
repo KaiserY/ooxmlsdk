@@ -697,6 +697,7 @@ pub(super) fn build_glyph_outline_path(
   transform: Option<common::Transform>,
   warp: Option<&common::TextWarp>,
   office_dashed_contours: bool,
+  mut synthetic_outlines: Option<&mut ooxmlsdk_layout::text_metrics::GdiSyntheticBoldOutlines>,
 ) -> Result<DirectOutlinePath> {
   validate_placement(placement)?;
   let face =
@@ -738,7 +739,8 @@ pub(super) fn build_glyph_outline_path(
         .boundaries
         .iter()
         .map(|commands| {
-          TextWarpBoundary::new(commands).map_err(|message| PdfError::Writer(message.into()))
+          TextWarpBoundary::for_warp(commands, warp)
+            .map_err(|message| PdfError::Writer(message.into()))
         })
         .collect::<Result<Vec<_>>>()
     })
@@ -777,18 +779,25 @@ pub(super) fn build_glyph_outline_path(
       continue;
     };
     let mut raw = SkrifaGlyphOutline::default();
-    outline
-      .draw(
-        DrawSettings::unhinted(Size::unscaled(), run.font_face.location()),
-        &mut raw,
-      )
-      .map_err(|error| {
-        PdfError::Writer(format!(
-          "font {} glyph {} outline could not be drawn: {error}",
-          run.font_face.id(),
-          glyph.glyph_id
-        ))
-      })?;
+    if let Some(bold) = synthetic_outlines
+      .as_deref_mut()
+      .and_then(|cache| cache.get(&run.font_face, glyph.glyph_id))
+    {
+      raw.path.clone_from(bold);
+    } else {
+      outline
+        .draw(
+          DrawSettings::unhinted(Size::unscaled(), run.font_face.location()),
+          &mut raw,
+        )
+        .map_err(|error| {
+          PdfError::Writer(format!(
+            "font {} glyph {} outline could not be drawn: {error}",
+            run.font_face.id(),
+            glyph.glyph_id
+          ))
+        })?;
+    }
 
     let origin_x_pt = cursor_x_pt + glyph.x_offset * run.font_size_pt * placement.horizontal_scale;
     let origin_y_pt = cursor_y_pt - glyph.y_offset * run.font_size_pt * placement.vertical_scale;

@@ -259,6 +259,22 @@ fn do_not_use_html_paragraph_auto_spacing_value(settings: &w::Settings) -> bool 
     .is_some_and(|setting| setting.val.is_none_or(|value| value.as_bool()))
 }
 
+pub(super) fn underline_trailing_spaces(
+  package: &WordprocessingDocument,
+  main: &MainDocumentPart,
+) -> bool {
+  main
+    .document_settings_part(package)
+    .and_then(|part| part.root_element(package).ok())
+    .is_some_and(|settings| {
+      settings
+        .compatibility
+        .iter()
+        .find_map(|compat| compat.underline_trailing_spaces.as_ref())
+        .is_some_and(|setting| super::on_off_only_value(setting.val))
+    })
+}
+
 pub(super) fn do_not_use_indent_as_numbering_tab_stop(
   package: &WordprocessingDocument,
   main: &MainDocumentPart,

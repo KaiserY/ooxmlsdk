@@ -415,11 +415,12 @@ fn flatten_cubic(points: [FixedPoint; 4]) -> Option<Vec<FixedPoint>> {
   }
 }
 
-/// Flatten a device-space path on the shared Windows 28.4 curve lattice.
-/// This exposes geometry only; the caller still owns sample positions, fill
-/// rules, coverage resolution and compositing.
-pub(super) fn flatten_device_path_28_4(path: &BezPath) -> Option<BezPath> {
-  let fixed = |p| transform_to_28_4(FloatPoint::from_kurbo(p)?, 0.5, 0.5);
+/// GDI+ path coordinates are rounded first to 1/256 pixel, then up to the
+/// 28.4 curve lattice. The first transition above zero occurs at 1/32 of a
+/// sixteenth. The adaptive cubic steps share MIL's quarter-pixel tolerance.
+pub(crate) fn flatten_gdiplus_device_path(path: &BezPath) -> Option<BezPath> {
+  let origin = 0.5 + 15.0 / 512.0;
+  let fixed = |p| transform_to_28_4(FloatPoint::from_kurbo(p)?, origin, origin);
   let point = |p: FixedPoint| kurbo::Point::new(f64::from(p.x) / 16.0, f64::from(p.y) / 16.0);
   let mut result = BezPath::new();
   let mut current = None;
@@ -446,8 +447,8 @@ pub(super) fn flatten_device_path_28_4(path: &BezPath) -> Option<BezPath> {
         let end = fixed(end)?;
         for p in flatten_cubic([
           current?,
-          transform_to_28_4(a, 0.5, 0.5)?,
-          transform_to_28_4(b, 0.5, 0.5)?,
+          transform_to_28_4(a, origin, origin)?,
+          transform_to_28_4(b, origin, origin)?,
           end,
         ])? {
           result.line_to(point(p));
@@ -715,6 +716,65 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
   translate_x: f64,
   translate_y: f64,
 ) -> Option<Vec<u8>> {
+  rasterize_coverage(
+    path,
+    width,
+    height,
+    translate_x,
+    translate_y,
+    CoverageGrid::WpfNonzero8x8,
+  )
+}
+
+/// The supplied path has already been flattened in device space. The GDI+
+/// half-pixel mode samples the same horizontal eighths and alternate rows of
+/// the MIL lattice. Compound glyph fills use even-odd parity.
+pub(super) fn rasterize_even_odd_8x4_path(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  opacity: u8,
+) -> Option<Vec<u8>> {
+  rasterize_coverage(
+    path,
+    width,
+    height,
+    0.0,
+    0.0,
+    CoverageGrid::EvenOdd8x4 { opacity },
+  )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CoverageGrid {
+  WpfNonzero8x8,
+  EvenOdd8x4 { opacity: u8 },
+}
+
+impl CoverageGrid {
+  fn inside(self, winding: i32) -> bool {
+    match self {
+      Self::WpfNonzero8x8 => winding != 0,
+      Self::EvenOdd8x4 { .. } => winding % 2 != 0,
+    }
+  }
+
+  fn alpha(self, count: u8) -> u8 {
+    match self {
+      Self::WpfNonzero8x8 => coverage_alpha(count),
+      Self::EvenOdd8x4 { opacity } => ((u16::from(count) * u16::from(opacity) + 16) / 32) as u8,
+    }
+  }
+}
+
+fn rasterize_coverage(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  translate_x: f64,
+  translate_y: f64,
+  grid: CoverageGrid,
+) -> Option<Vec<u8>> {
   let width = usize::try_from(width).ok()?;
   let height = usize::try_from(height).ok()?;
   let pixel_count = width.checked_mul(height)?;
@@ -727,13 +787,22 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
   let mut edges = path_edges(path, translate_x, translate_y)?;
   let subpixel_height = i64::try_from(height).ok()?.checked_mul(COVERAGE_SCALE)?;
   for edge in &mut edges {
-    while edge.start_y < 0 && edge.start_y < edge.end_y {
-      edge.advance();
-      edge.start_y += 1;
+    if edge.start_y < 0 && edge.end_y > 0 {
+      // Clip directly to the first visible scanline even for a path reaching
+      // far beyond the page. This is the closed form of Edge::advance.
+      let steps = -edge.start_y;
+      let error = i128::from(edge.error) + i128::from(steps) * i128::from(edge.error_up);
+      let divisor = i128::from(edge.error_down);
+      let corrections = (error + divisor).div_euclid(divisor);
+      edge.x += steps * edge.dx + i64::try_from(corrections).ok()?;
+      edge.error = i64::try_from(error - corrections * divisor).ok()?;
+      edge.start_y = 0;
     }
     edge.end_y = edge.end_y.min(subpixel_height);
   }
-  edges.retain(|edge| edge.start_y < edge.end_y && edge.start_y < subpixel_height);
+  edges.retain(|edge| {
+    edge.start_y >= 0 && edge.start_y < edge.end_y && edge.start_y < subpixel_height
+  });
   if edges.is_empty() {
     return Some(vec![0; pixel_count]);
   }
@@ -756,6 +825,12 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
       active.push(inactive[next_inactive]);
       next_inactive += 1;
     }
+    if matches!(grid, CoverageGrid::EvenOdd8x4 { .. }) && subpixel_y % 2 != 0 {
+      for &index in &active {
+        edges[index].advance();
+      }
+      continue;
+    }
     active.sort_unstable_by_key(|&index| (edges[index].x, index));
 
     let pixel_y = (subpixel_y >> COVERAGE_SHIFT) as usize;
@@ -764,14 +839,14 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
     let mut interval_start = None;
     while active_index < active.len() {
       let x = edges[active[active_index]].x;
-      let previous_winding = winding;
+      let was_inside = grid.inside(winding);
       while active_index < active.len() && edges[active[active_index]].x == x {
         winding += edges[active[active_index]].winding;
         active_index += 1;
       }
-      if previous_winding == 0 && winding != 0 {
+      if !was_inside && grid.inside(winding) {
         interval_start = Some(x);
-      } else if previous_winding != 0 && winding == 0 {
+      } else if was_inside && !grid.inside(winding) {
         add_interval(&mut coverage, width, pixel_y, interval_start.take()?, x);
       }
     }
@@ -783,7 +858,12 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
     }
   }
 
-  Some(coverage.into_iter().map(coverage_alpha).collect())
+  Some(
+    coverage
+      .into_iter()
+      .map(|count| grid.alpha(count))
+      .collect(),
+  )
 }
 
 #[cfg(test)]
@@ -820,6 +900,38 @@ mod tests {
     let flattened = MilBezier64::new(points).unwrap().flatten().unwrap();
     assert_eq!(flattened.last(), Some(&points[3]));
     assert!(flattened.len() > 1);
+  }
+
+  #[test]
+  fn even_odd_8x4_resolves_clipped_contours_at_their_source_opacity() {
+    use kurbo::Shape as _;
+    let mut path = BezPath::new();
+    for (ox, oy) in [(-2.0, -3.0), (0.125, 0.25)] {
+      path.move_to((ox, oy));
+      path.line_to((2.5, oy));
+      path.line_to((1.5, 2.25));
+      path.close_path();
+    }
+    for opacity in [64, 153, 255] {
+      let actual = super::rasterize_even_odd_8x4_path(&path, 4, 4, opacity).unwrap();
+      for (i, alpha) in actual.into_iter().enumerate() {
+        let mut hits = 0u16;
+        for sy in 0..4 {
+          for sx in 0..8 {
+            let p = Point::new(
+              (i % 4) as f64 + sx as f64 / 8.0,
+              (i / 4) as f64 + sy as f64 / 4.0,
+            );
+            hits += u16::from(path.winding(p) % 2 != 0);
+          }
+        }
+        assert_eq!(
+          alpha,
+          ((hits * u16::from(opacity) + 16) / 32) as u8,
+          "pixel {i}"
+        );
+      }
+    }
   }
 
   #[test]

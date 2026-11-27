@@ -34,7 +34,7 @@ pub(crate) struct Shape {
   pub(crate) size: Size,
   pub(crate) child_position: Point,
   pub(crate) child_size: Size,
-  pub(crate) rotation: f32,
+  pub(crate) rotation: f64,
   pub(crate) flip_h: bool,
   pub(crate) flip_v: bool,
   pub(crate) children: Vec<Shape>,
@@ -44,7 +44,7 @@ pub(crate) struct Shape {
   pub(crate) line_properties: Option<LineProperties>,
   pub(crate) fill_properties: Option<FillProperties>,
   pub(crate) custom_shape_properties: CustomShapeProperties,
-  pub(crate) legacy_vml_paths: Option<Vec<crate::common::DrawingPath>>,
+  pub(crate) legacy_vml_geometry: Option<LegacyVmlGeometry>,
   pub(crate) legacy_vml_fill: Option<crate::common::Fill<'static>>,
   pub(crate) legacy_vml_stroke: Option<crate::common::Stroke<'static>>,
   pub(crate) legacy_vml_fill_image: Option<LegacyVmlFillImage>,
@@ -128,6 +128,7 @@ pub(crate) struct GraphicDataRecord {
   pub(crate) diagram_layout_resource: Option<DiagramLayoutResource>,
   pub(crate) diagram_style_resource: Option<DiagramStyleResource>,
   pub(crate) diagram_color_resource: Option<DiagramColorResource>,
+  pub(crate) legacy_drawing_shape_id: Option<String>,
   pub(crate) ole_object: Option<OleObjectRecord>,
   pub(crate) ole_binary_resource: Option<BinaryResource>,
   pub(crate) embedded_package_resource: Option<BinaryResource>,
@@ -272,7 +273,7 @@ impl Shape {
       line_properties: None,
       fill_properties: None,
       custom_shape_properties: CustomShapeProperties::default(),
-      legacy_vml_paths: None,
+      legacy_vml_geometry: None,
       legacy_vml_fill: None,
       legacy_vml_stroke: None,
       legacy_vml_fill_image: None,
@@ -296,10 +297,6 @@ impl Shape {
       frame_type: FrameType::Generic,
       graphic_data: None,
     }
-  }
-
-  pub(crate) fn apply_shape_reference(&mut self, reference: &Shape) {
-    self.apply_shape_reference_with_text(reference, true);
   }
 
   pub(crate) fn apply_shape_reference_with_text(&mut self, reference: &Shape, use_text: bool) {
@@ -349,15 +346,6 @@ impl Shape {
     self.hidden_master_shape = true;
     for child in &mut self.children {
       child.hide_as_master_shape();
-    }
-  }
-
-  pub(crate) fn hide_if_master_location(&mut self) {
-    if self.shape_location == Some(ShapeLocation::Master) {
-      self.hidden_master_shape = true;
-    }
-    for child in &mut self.children {
-      child.hide_if_master_location();
     }
   }
 
@@ -474,10 +462,13 @@ impl Shape {
           fill.with_placeholder_color(style_refs.fill_reference.placeholder_color.clone())
         })
     {
-      actual = Some(fill_ref);
+      actual = Some(inherit_fill_properties(fill_ref, actual.as_ref()));
     }
     if let Some(fill) = &self.fill_properties {
-      actual = merge_direct_fill_properties(actual, fill, parent_fill);
+      actual = Some(match (&fill.kind, parent_fill) {
+        (FillKind::Group, Some(parent)) => parent.clone(),
+        _ => inherit_fill_properties(fill.clone(), actual.as_ref()),
+      });
     }
     actual
   }
@@ -695,52 +686,49 @@ impl Shape {
   }
 }
 
-fn merge_direct_fill_properties(
-  inherited: Option<FillProperties>,
-  direct: &FillProperties,
-  parent_fill: Option<&FillProperties>,
-) -> Option<FillProperties> {
-  if matches!(direct.kind, FillKind::Group) {
-    return parent_fill.cloned().or_else(|| Some(direct.clone()));
-  }
-
-  let FillKind::Gradient(direct_gradient) = &direct.kind else {
-    return Some(direct.clone());
+fn inherit_fill_properties(
+  mut direct: FillProperties,
+  inherited: Option<&FillProperties>,
+) -> FillProperties {
+  let (
+    FillKind::Gradient(gradient),
+    Some(FillProperties {
+      kind: FillKind::Gradient(inherited),
+      placeholder_color,
+    }),
+  ) = (&mut direct.kind, inherited)
+  else {
+    return direct;
   };
-  let direct_has_stops = direct_gradient
+  // Keep the importer's recovery for an empty stop list from older files.
+  if gradient
     .gradient_stop_list
     .as_ref()
-    .is_some_and(|list| !list.gradient_stop.is_empty());
-  if direct_has_stops {
-    return Some(direct.clone());
+    .is_some_and(|list| list.gradient_stop.is_empty())
+    && inherited
+      .gradient_stop_list
+      .as_ref()
+      .is_some_and(|list| !list.gradient_stop.is_empty())
+  {
+    gradient.gradient_stop_list = None;
   }
-  let Some(FillProperties {
-    kind: FillKind::Gradient(inherited_gradient),
-    placeholder_color,
-  }) = inherited.as_ref()
-  else {
-    return Some(direct.clone());
-  };
-  let Some(inherited_stops) = inherited_gradient
-    .gradient_stop_list
-    .as_ref()
-    .filter(|list| !list.gradient_stop.is_empty())
-  else {
-    return Some(direct.clone());
-  };
+  if gradient.gradient_stop_list.is_none() && direct.placeholder_color.is_none() {
+    direct.placeholder_color = placeholder_color.clone();
+  }
+  crate::common::drawingml_gradient::inherit_missing_properties(gradient, inherited);
+  direct
+}
 
-  // PowerPoint treats a direct gradFill without gsLst as a geometry override
-  // of the referenced theme gradient. Keep its lin/path settings while using
-  // the theme's color stops and placeholder color (Apache POI 63200.pptx).
-  let mut gradient = (**direct_gradient).clone();
-  gradient.gradient_stop_list = Some(inherited_stops.clone());
-  Some(FillProperties {
-    kind: FillKind::Gradient(Box::new(gradient)),
-    placeholder_color: direct
-      .placeholder_color
-      .clone()
-      .or_else(|| placeholder_color.clone()),
-  })
+#[derive(Clone, Debug)]
+pub(crate) enum LegacyVmlGeometry {
+  Paths {
+    paths: Vec<crate::common::DrawingPath>,
+    diagram_connector: bool,
+  },
+  DiagramPrimitive {
+    preset: Box<a::PresetGeometry>,
+    offset_from_group: (f32, f32),
+  },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -802,6 +790,7 @@ fn merge_effect_properties(
 
 #[cfg(test)]
 mod tests {
+  use super::super::color::{Color, SchemeColor};
   use super::*;
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
   use ooxmlsdk::sdk::SdkType;
@@ -824,19 +813,22 @@ mod tests {
       </a:gradFill>"#,
     )
     .unwrap();
-    let merged = merge_direct_fill_properties(
-      Some(FillProperties {
-        kind: FillKind::Gradient(Box::new(inherited)),
-        placeholder_color: None,
-      }),
-      &FillProperties {
+    let theme_color = Color::Scheme(SchemeColor {
+      value: a::SchemeColorValues::Accent3,
+      transformations: Vec::new(),
+    });
+    let actual = inherit_fill_properties(
+      FillProperties {
         kind: FillKind::Gradient(Box::new(direct)),
         placeholder_color: None,
       },
-      None,
-    )
-    .unwrap();
-    let FillKind::Gradient(gradient) = merged.kind else {
+      Some(&FillProperties {
+        kind: FillKind::Gradient(Box::new(inherited)),
+        placeholder_color: Some(theme_color.clone()),
+      }),
+    );
+    assert_eq!(actual.placeholder_color, Some(theme_color));
+    let FillKind::Gradient(gradient) = actual.kind else {
       panic!("expected merged gradient");
     };
     assert_eq!(
@@ -856,6 +848,44 @@ mod tests {
     assert_eq!(linear.angle, Some(2_700_000));
     assert!(linear.scaled.as_ref().is_some_and(|value| value.as_bool()));
     assert!(gradient.tile_rectangle.is_some());
+  }
+
+  #[test]
+  fn gradient_with_local_stops_inherits_only_missing_theme_properties() {
+    let themed = a::GradientFill::from_bytes(
+      br#"<a:gradFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <a:lin ang="5400000" scaled="0"/>
+      </a:gradFill>"#,
+    )
+    .unwrap();
+    let local = a::GradientFill::from_bytes(
+      br#"<a:gradFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <a:gsLst>
+          <a:gs pos="0"><a:schemeClr val="phClr"/></a:gs>
+          <a:gs pos="100000"><a:srgbClr val="FFFFD5"/></a:gs>
+        </a:gsLst>
+      </a:gradFill>"#,
+    )
+    .unwrap();
+    let actual = inherit_fill_properties(
+      FillProperties {
+        kind: FillKind::Gradient(Box::new(local.clone())),
+        placeholder_color: None,
+      },
+      Some(&FillProperties {
+        kind: FillKind::Gradient(Box::new(themed.clone())),
+        placeholder_color: Some(Color::Scheme(SchemeColor {
+          value: a::SchemeColorValues::Accent3,
+          transformations: Vec::new(),
+        })),
+      }),
+    );
+    assert_eq!(actual.placeholder_color, None);
+    let FillKind::Gradient(actual) = actual.kind else {
+      panic!("expected merged gradient");
+    };
+    assert_eq!(actual.gradient_stop_list, local.gradient_stop_list);
+    assert_eq!(actual.gradient_fill_choice, themed.gradient_fill_choice);
   }
 
   #[test]

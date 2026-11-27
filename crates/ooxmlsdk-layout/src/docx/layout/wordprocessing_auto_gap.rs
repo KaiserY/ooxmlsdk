@@ -120,7 +120,7 @@ pub(super) struct Fit<'a> {
 }
 
 pub(super) fn contract(fit: Fit<'_>, metrics: &mut TextMetrics) {
-  let needed = ((*fit.x + *fit.leading + fit.width - fit.right) * 4096.0).round() as i64;
+  let needed = line_overflow_ideal(*fit.x, *fit.leading + fit.width, fit.right);
   if needed <= 0 {
     return;
   }
@@ -193,7 +193,14 @@ pub(super) fn contract(fit: Fit<'_>, metrics: &mut TextMetrics) {
       compatibility_mode: fit.compatibility_mode,
       overflow_punctuation: fit.overflow_punctuation,
       modern_justified: fit.modern_justified,
-      x: *fit.x + *fit.leading - needed as f32 / 4096.0,
+      // Legacy Word tests a CJK pull against the uncontracted script gaps.
+      // The later fit may use both sorts of whitespace, but shrinking a gap
+      // first would let punctuation pull an additional ideograph.
+      x: if fit.compatibility_mode < 15 && cjk_compression_fit_candidate(fit.text) {
+        *fit.x + *fit.leading
+      } else {
+        *fit.x + *fit.leading - needed as f32 / 4096.0
+      },
       line_right: fit.right,
       items: fit.items,
       item_start: fit.start,
@@ -203,42 +210,48 @@ pub(super) fn contract(fit: Fit<'_>, metrics: &mut TextMetrics) {
     },
     metrics,
   );
-  let character = fit
-    .text
-    .chars()
-    .next()
-    .filter(|_| fit.text.chars().count() == 1);
   // A whole Western word can contract its script gaps, but it does not
   // inherit the half-em punctuation pull-in budget of a CJK candidate.
   if blocks_cjk_compression_only_fit(
     natural,
-    limit || !cjk_compression_fit_candidate(fit.text),
+    limit
+      || !(cjk_compression_fit_candidate(fit.text)
+        || (fit.compatibility_mode < 15 && legacy_opening_group(fit.text))),
     fit.line_used_punctuation_fit,
-    character,
+    fit.text,
+    fit.style,
   ) {
     return;
   }
+  // Move each portion once by its total allocated loss. Subtracting the
+  // individual gaps in f32 can put an exactly fitted line one ideal unit
+  // outside the margin when the breaker measures it again.
   let mut cumulative = 0i64;
-  let mut allocated = 0i64;
-  for (boundary, capacity_here) in gaps {
-    cumulative += capacity_here;
-    let target = needed * cumulative / capacity;
-    let reduction = (target - allocated) as f32 / 4096.0;
-    allocated = target;
-    if boundary > chunk_boundary {
-      *fit.leading -= reduction;
-      continue;
-    }
-    for item in fit.items.iter_mut().skip(boundary) {
-      if let PageItem::Text(text) = item
-        && (text.y_pt - fit.y).abs() < 0.01
-      {
-        text.x_pt -= reduction;
+  let mut loss = 0i64;
+  let mut next = fit.start;
+  for (boundary, capacity_here) in gaps
+    .into_iter()
+    .take_while(|(boundary, _)| *boundary <= chunk_boundary)
+    .chain(std::iter::once((chunk_boundary, 0)))
+  {
+    if loss != 0 {
+      for item in &mut fit.items[next..boundary] {
+        if let PageItem::Text(text) = item
+          && (text.y_pt - fit.y).abs() < 0.01
+        {
+          text.x_pt -= loss as f32 / 4096.0;
+        }
       }
     }
-    *fit.chunk_x -= reduction;
-    *fit.x -= reduction;
+    next = boundary;
+    cumulative += capacity_here;
+    loss = needed * cumulative / capacity;
   }
+  // Only the candidate's unmaterialized leading gap follows the chunk.
+  *fit.leading -= (needed - loss) as f32 / 4096.0;
+  let shift = loss as f32 / 4096.0;
+  *fit.chunk_x -= shift;
+  *fit.x -= shift;
 }
 
 fn append_gap(
@@ -312,6 +325,12 @@ mod tests {
         "{character}"
       );
     }
+    let symbol = TextStyle {
+      explicit_symbol_character: true,
+      wordprocessingml_font_slots: true,
+      ..Default::default()
+    };
+    assert!(auto_script_edge('\u{f02d}', &symbol, false, &mut TextMetrics::new()).is_none());
     assert_eq!(auto_script_class('1', false), AutoScriptClass::Number);
     assert_eq!(auto_script_class('A', false), AutoScriptClass::Letter);
     assert_eq!(auto_script_class('甲', false), AutoScriptClass::EastAsian);

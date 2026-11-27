@@ -112,6 +112,7 @@ pub(super) fn settle_implicit(
     style: paragraph.base_style.clone(),
     item_start_index: line.item_start,
     field_result_tab: false,
+    legacy_margin_span: false,
     paragraph_bidi: paragraph.format.bidi,
   });
   apply_pending_aligned_tab_in_context(

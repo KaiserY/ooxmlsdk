@@ -185,6 +185,17 @@ impl Color {
     }
   }
 
+  pub(crate) fn from_diagram_effect_color_choice(choice: &dgm::EffectColorListChoice) -> Self {
+    match choice {
+      dgm::EffectColorListChoice::RgbColorModelPercentage(color) => rgb_percent_color(color),
+      dgm::EffectColorListChoice::RgbColorModelHex(color) => rgb_hex_color(color),
+      dgm::EffectColorListChoice::HslColor(color) => hsl_color(color),
+      dgm::EffectColorListChoice::SchemeColor(color) => scheme_color(color),
+      dgm::EffectColorListChoice::PresetColor(color) => preset_color(color),
+      dgm::EffectColorListChoice::SystemColor(color) => system_color(color),
+    }
+  }
+
   pub(crate) fn from_diagram_text_fill_color_choice(
     choice: &dgm::TextFillColorListChoice,
   ) -> Option<Self> {
@@ -353,7 +364,11 @@ impl Color {
     F: FnMut(a::SchemeColorValues) -> Option<Color>,
   {
     self
-      .resolve_preserving_transform_precision(scheme_resolver, placeholder_color)
+      .resolve_precise_color(
+        scheme_resolver,
+        placeholder_color,
+        TransformPrecision::Continuous,
+      )
       .map(PreciseResolvedColor::into_resolved)
   }
 
@@ -370,7 +385,11 @@ impl Color {
     F: FnMut(a::SchemeColorValues) -> Option<Color>,
   {
     self
-      .resolve_preserving_transform_precision(scheme_resolver, placeholder_color)
+      .resolve_precise_color(
+        scheme_resolver,
+        placeholder_color,
+        TransformPrecision::Continuous,
+      )
       .map(PreciseResolvedColor::into_word_fixed_output_effect)
   }
 
@@ -429,10 +448,20 @@ impl Color {
     Some(color)
   }
 
-  fn resolve_preserving_transform_precision<F>(
+  pub(crate) fn resolve_text_rgb<F>(&self, scheme_resolver: &mut F) -> Option<ResolvedColor>
+  where
+    F: FnMut(a::SchemeColorValues) -> Option<Color>,
+  {
+    self
+      .resolve_precise_color(scheme_resolver, None, TransformPrecision::ScRgbPercentage)
+      .map(PreciseResolvedColor::into_resolved)
+  }
+
+  fn resolve_precise_color<F>(
     &self,
     scheme_resolver: &mut F,
     placeholder_color: Option<&Color>,
+    precision: TransformPrecision,
   ) -> Option<PreciseResolvedColor>
   where
     F: FnMut(a::SchemeColorValues) -> Option<Color>,
@@ -472,12 +501,12 @@ impl Color {
           scheme_resolver(color.value)
         }?;
         let mut resolved =
-          base.resolve_preserving_transform_precision(scheme_resolver, placeholder_color)?;
-        resolved.apply_transformations(&color.transformations);
+          base.resolve_precise_color(scheme_resolver, placeholder_color, precision)?;
+        resolved.apply_color_record(&color.transformations, precision);
         return Some(resolved);
       }
     };
-    color.apply_transformations(transformations);
+    color.apply_color_record(transformations, precision);
     Some(color)
   }
 }
@@ -581,6 +610,12 @@ impl ResolvedColor {
   }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TransformPrecision {
+  Continuous,
+  ScRgbPercentage,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PreciseColorSpace {
   Srgb([f64; 3]),
@@ -660,6 +695,32 @@ impl PreciseResolvedColor {
       g: color_math::drawingml_srgb_unit_to_u8(channels[1]),
       b: color_math::drawingml_srgb_unit_to_u8(channels[2]),
       alpha: self.alpha.clamp(0, COLOR_PERCENT_MAX),
+    }
+  }
+
+  fn apply_color_record(
+    &mut self,
+    transforms: &[ColorTransformation],
+    precision: TransformPrecision,
+  ) {
+    if transforms.is_empty() {
+      return;
+    }
+    // PowerPoint stores the input and flattened result of a solid text color
+    // in integer scRGB percentages. The transform list itself retains precision.
+    if precision == TransformPrecision::ScRgbPercentage {
+      self.quantize_scrgb_percentage();
+    }
+    self.apply_transformations(transforms);
+    if precision == TransformPrecision::ScRgbPercentage {
+      self.quantize_scrgb_percentage();
+    }
+  }
+
+  fn quantize_scrgb_percentage(&mut self) {
+    let scale = f64::from(COLOR_PERCENT_MAX);
+    for channel in self.scrgb_components() {
+      *channel = (*channel * scale).round() / scale;
     }
   }
 
@@ -1612,6 +1673,26 @@ fn drawingml_hsl_to_rgb(hue: i32, saturation: i32, luminance: i32) -> ResolvedCo
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn solid_text_luminance_uses_scrgb_percentage_boundaries() {
+    for (base, factor, expected) in [
+      ("EA157A", 75_000, [176, 16, 92]),
+      ("738AC8", 75_000, [67, 95, 170]),
+      ("DE215A", 75_000, [167, 25, 67]),
+      ("FF0000", 50_000, [127, 0, 0]),
+    ] {
+      let color = Color::RgbHex(RgbHexColor {
+        value: base.into(),
+        transformations: vec![ColorTransformation {
+          kind: ColorTransformationKind::LumMod,
+          value: Some(factor),
+        }],
+      });
+      let resolved = color.resolve_text_rgb(&mut |_| None).unwrap();
+      assert_eq!([resolved.r, resolved.g, resolved.b], expected);
+    }
+  }
 
   #[test]
   fn scrgb_conversion_matches_ecma_examples() {

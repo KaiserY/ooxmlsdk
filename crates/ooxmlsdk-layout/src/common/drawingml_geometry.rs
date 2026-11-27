@@ -1,11 +1,28 @@
 use kurbo::{Affine, Arc, BezPath, PathEl, QuadBez, Shape};
 
-use crate::common::{PathCommand, Point, Pt};
+use crate::common::{PathCommand, Point, Pt, Rect};
 
 // Kurbo's SVG arc lowering uses the same 0.1-unit tolerance when converting
 // analytical arcs to cubic Béziers. DrawingML page coordinates are points, so
 // keep that library-established curve tolerance here.
 pub(crate) const CURVE_APPROXIMATION_TOLERANCE_PT: f64 = 0.1;
+
+pub(crate) fn rectangle_path_commands(bounds: Rect) -> Vec<PathCommand> {
+  let left = bounds.origin.x;
+  let top = bounds.origin.y;
+  let right = Pt(bounds.origin.x.0 + bounds.size.width.0);
+  let bottom = Pt(bounds.origin.y.0 + bounds.size.height.0);
+  vec![
+    PathCommand::MoveTo(Point { x: left, y: top }),
+    PathCommand::LineTo(Point { x: right, y: top }),
+    PathCommand::LineTo(Point {
+      x: right,
+      y: bottom,
+    }),
+    PathCommand::LineTo(Point { x: left, y: bottom }),
+    PathCommand::Close,
+  ]
+}
 
 pub(crate) fn append_transformed_arc(path: &mut BezPath, arc: Arc, transform: Affine) {
   arc.to_cubic_beziers(

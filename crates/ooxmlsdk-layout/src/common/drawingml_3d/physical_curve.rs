@@ -67,7 +67,7 @@ fn ordinary(mut curve: CubicBez, tolerance: f64, emit: &mut impl FnMut(Point)) {
   }
 }
 
-fn cubic(curve: CubicBez, tolerance: f64, emit: &mut impl FnMut(Point)) {
+pub(crate) fn flatten_cubic(curve: CubicBez, tolerance: f64, emit: &mut impl FnMut(Point)) {
   let a = curve.p3 - curve.p0 + 3.0 * (curve.p1 - curve.p2);
   let b = 3.0 * ((curve.p2 - curve.p1) - (curve.p1 - curve.p0));
   let c = 3.0 * (curve.p1 - curve.p0);
@@ -139,7 +139,7 @@ pub(super) fn flatten(
       PathEl::QuadTo(control, end) => {
         if let Some(start) = current {
           let curve = QuadBez::new(start, normalize(control), normalize(end)).raise();
-          cubic(curve, tolerance, &mut |p| {
+          flatten_cubic(curve, tolerance, &mut |p| {
             emit(PathEl::LineTo(Point::new(
               p.x * pixels_per_inch,
               p.y * pixels_per_inch,
@@ -151,7 +151,7 @@ pub(super) fn flatten(
       PathEl::CurveTo(a, b, end) => {
         if let Some(start) = current {
           let curve = CubicBez::new(start, normalize(a), normalize(b), normalize(end));
-          cubic(curve, tolerance, &mut |p| {
+          flatten_cubic(curve, tolerance, &mut |p| {
             emit(PathEl::LineTo(Point::new(
               p.x * pixels_per_inch,
               p.y * pixels_per_inch,
@@ -174,7 +174,7 @@ mod tests {
 
   fn points(curve: CubicBez, tolerance: f64) -> Vec<Point> {
     let mut result = Vec::new();
-    cubic(curve, tolerance, &mut |p| result.push(p));
+    flatten_cubic(curve, tolerance, &mut |p| result.push(p));
     result
   }
 

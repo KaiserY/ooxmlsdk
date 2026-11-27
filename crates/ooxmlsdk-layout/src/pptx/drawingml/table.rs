@@ -10,6 +10,8 @@ use super::text_body::TextBody;
 pub(crate) struct TableProperties {
   pub(crate) style_id: Option<String>,
   pub(crate) inline_style: Option<TableStyle>,
+  pub(crate) background_fill: Option<FillProperties>,
+  pub(crate) effects: Option<a::TablePropertiesChoice2>,
   pub(crate) first_row: bool,
   pub(crate) first_column: bool,
   pub(crate) last_row: bool,
@@ -32,6 +34,7 @@ pub(crate) struct TableStyle {
   pub(crate) style_id: Option<String>,
   pub(crate) style_name: Option<String>,
   pub(crate) table_background: TableStylePart,
+  pub(crate) background_effect: Option<a::TableBackgroundChoice2>,
   pub(crate) whole_table: TableStylePart,
   pub(crate) band1_horizontal: TableStylePart,
   pub(crate) band2_horizontal: TableStylePart,
@@ -102,7 +105,6 @@ pub(crate) struct TableRow {
 pub(crate) struct TableCell {
   pub(crate) row_span: Option<i32>,
   pub(crate) grid_span: Option<i32>,
-  pub(crate) horizontal_merge: bool,
   pub(crate) vertical_merge: bool,
   pub(crate) margins: TableCellMargins,
   pub(crate) fill_properties: Option<FillProperties>,
@@ -170,6 +172,13 @@ impl TableProperties {
     self.last_column = properties.last_column.is_some_and(|value| value.as_bool());
     self.band_row = properties.band_row.is_some_and(|value| value.as_bool());
     self.band_column = properties.band_column.is_some_and(|value| value.as_bool());
+    self.background_fill = properties
+      .table_properties_choice1
+      .as_ref()
+      .map(FillProperties::from_table_properties_choice);
+    self
+      .effects
+      .clone_from(&properties.table_properties_choice2);
     self.style_id = match &properties.table_properties_choice3 {
       Some(a::TablePropertiesChoice3::TableStyle(style)) => {
         self.inline_style = Some(TableStyle::from_dml_table_style(style));
@@ -228,6 +237,20 @@ pub(crate) fn predefined_table_style(style_id: Option<&str>) -> Option<TableStyl
     "{D27102A9-8310-4765-A935-A1911B00CA55}" => ("Light-Style-1", a::SchemeColorValues::Accent4),
     "{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}" => ("Light-Style-1", a::SchemeColorValues::Accent5),
     "{68D230F3-CF80-4859-8CE7-A43EE81993B5}" => ("Light-Style-1", a::SchemeColorValues::Accent6),
+    "{616DA210-FB5B-4158-B5E0-FEB733F419BA}" => ("Light-Style-3", a::SchemeColorValues::Text1),
+    "{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}" => ("Light-Style-3", a::SchemeColorValues::Accent1),
+    "{5DA37D80-6434-44D0-A028-1B22A696006F}" => ("Light-Style-3", a::SchemeColorValues::Accent2),
+    "{8799B23B-EC83-4686-B30A-512413B5E67A}" => ("Light-Style-3", a::SchemeColorValues::Accent3),
+    "{ED083AE6-46FA-4A59-8FB0-9F97EB10719F}" => ("Light-Style-3", a::SchemeColorValues::Accent4),
+    "{BDBED569-4797-4DF1-A0F4-6AAB3CD982D8}" => ("Light-Style-3", a::SchemeColorValues::Accent5),
+    "{E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3}" => ("Light-Style-3", a::SchemeColorValues::Accent6),
+    "{793D81CF-94F2-401A-BA57-92F5A7B2D0C5}" => ("Medium-Style-1", a::SchemeColorValues::Dark1),
+    "{B301B821-A1FF-4177-AEE7-76D212191A09}" => ("Medium-Style-1", a::SchemeColorValues::Accent1),
+    "{9DCAF9ED-07DC-4A11-8D7F-57B35C25682E}" => ("Medium-Style-1", a::SchemeColorValues::Accent2),
+    "{1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90}" => ("Medium-Style-1", a::SchemeColorValues::Accent3),
+    "{1E171933-4619-4E11-9A3F-F7608DF75F80}" => ("Medium-Style-1", a::SchemeColorValues::Accent4),
+    "{FABFCF23-3B69-468F-B69F-88F6DE6A72F2}" => ("Medium-Style-1", a::SchemeColorValues::Accent5),
+    "{10A1B5D5-9B99-4C35-A422-299274C87663}" => ("Medium-Style-1", a::SchemeColorValues::Accent6),
     "{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}" => ("Medium-Style-2", a::SchemeColorValues::Dark1),
     "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}" => ("Medium-Style-2", a::SchemeColorValues::Accent1),
     "{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}" => ("Medium-Style-2", a::SchemeColorValues::Accent2),
@@ -240,6 +263,8 @@ pub(crate) fn predefined_table_style(style_id: Option<&str>) -> Option<TableStyl
 
   match style_name {
     "Light-Style-1" => Some(light_style_1(style_id, style_name, accent)),
+    "Light-Style-3" => Some(light_style_3(style_id, style_name, accent)),
+    "Medium-Style-1" => Some(medium_style_1(style_id, style_name, accent)),
     "Medium-Style-2" => Some(medium_style_2(style_id, style_name, accent)),
     _ => None,
   }
@@ -313,6 +338,127 @@ fn light_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
   }
 }
 
+fn light_style_3(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
+  // MS-OE376 §2.1.1343(b) defines the grid and the two edge-row separators.
+  // Native accent variants preserve the theme text color.
+  let mut grid = solid_scheme_line(accent);
+  grid.width_emu = Some(12_700);
+  let mut header = grid.clone();
+  header.width_emu = Some(25_400);
+  let footer = double_row_separator(grid.clone());
+  let empty_fill = FillProperties {
+    kind: FillKind::None,
+    placeholder_color: None,
+  };
+  let band = TableStylePart {
+    fill_properties: Some(solid_scheme_alpha_fill(accent, 20_000)),
+    ..TableStylePart::default()
+  };
+  let bold = TableStylePart {
+    text: TableStyleTextProperties {
+      bold: Some(a::BooleanStyleValues::On),
+      ..TableStyleTextProperties::default()
+    },
+    ..TableStylePart::default()
+  };
+  TableStyle {
+    style_id: Some(style_id.to_string()),
+    style_name: Some(style_name.to_string()),
+    whole_table: TableStylePart {
+      fill_properties: Some(empty_fill.clone()),
+      borders: table_grid_borders(&grid, true),
+      text: TableStyleTextProperties {
+        font_reference: Some(FontStyleReference {
+          index: a::FontCollectionIndexValues::Minor,
+          placeholder_color: None,
+        }),
+        color: Some(scheme_color(a::SchemeColorValues::Text1, None)),
+        ..TableStyleTextProperties::default()
+      },
+      ..TableStylePart::default()
+    },
+    band1_horizontal: band.clone(),
+    band1_vertical: band,
+    first_column: bold.clone(),
+    last_column: bold.clone(),
+    first_row: TableStylePart {
+      fill_properties: Some(empty_fill.clone()),
+      borders: TableStyleBorders {
+        bottom: Some(header),
+        ..TableStyleBorders::default()
+      },
+      ..bold.clone()
+    },
+    last_row: TableStylePart {
+      fill_properties: Some(empty_fill),
+      borders: TableStyleBorders {
+        top: Some(footer),
+        ..TableStyleBorders::default()
+      },
+      ..bold
+    },
+    ..TableStyle::default()
+  }
+}
+
+fn medium_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
+  // MS-OE376 §2.1.1343(b) gives Medium Style 1 its outer frame, insideH
+  // and light body cells. PowerPoint keeps dark1 as the text color in accent variants.
+  let mut grid = solid_scheme_line(accent);
+  grid.width_emu = Some(12_700);
+  let footer = double_row_separator(grid.clone());
+  let light_fill = solid_scheme_fill(a::SchemeColorValues::Light1, None);
+  let band = TableStylePart {
+    fill_properties: Some(solid_scheme_fill(accent, Some(20_000))),
+    ..TableStylePart::default()
+  };
+  let bold = TableStylePart {
+    text: TableStyleTextProperties {
+      bold: Some(a::BooleanStyleValues::On),
+      ..TableStyleTextProperties::default()
+    },
+    ..TableStylePart::default()
+  };
+  TableStyle {
+    style_id: Some(style_id.to_owned()),
+    style_name: Some(style_name.to_owned()),
+    whole_table: TableStylePart {
+      borders: table_grid_borders(&grid, false),
+      fill_properties: Some(light_fill.clone()),
+      text: TableStyleTextProperties {
+        color: Some(scheme_color(a::SchemeColorValues::Dark1, None)),
+        font_reference: Some(FontStyleReference {
+          index: a::FontCollectionIndexValues::Minor,
+          placeholder_color: None,
+        }),
+        ..TableStyleTextProperties::default()
+      },
+      ..TableStylePart::default()
+    },
+    first_row: TableStylePart {
+      fill_properties: Some(solid_scheme_fill(accent, None)),
+      text: TableStyleTextProperties {
+        color: Some(scheme_color(a::SchemeColorValues::Light1, None)),
+        ..bold.text.clone()
+      },
+      ..TableStylePart::default()
+    },
+    last_row: TableStylePart {
+      borders: TableStyleBorders {
+        top: Some(footer),
+        ..TableStyleBorders::default()
+      },
+      fill_properties: Some(light_fill),
+      ..bold.clone()
+    },
+    first_column: bold.clone(),
+    last_column: bold,
+    band1_horizontal: band.clone(),
+    band1_vertical: band,
+    ..TableStyle::default()
+  }
+}
+
 fn medium_style_2(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
   // MS-OE376 §2.1.1343(b): Medium Style 2 has bold edge regions, 1pt
   // grid lines and 3pt edge-row separators. Accent variants change only color.
@@ -329,15 +475,7 @@ fn medium_style_2(style_id: &str, style_name: &str, accent: a::SchemeColorValues
     style_name: Some(style_name.to_string()),
     whole_table: TableStylePart {
       fill_properties: Some(accent_tint_20),
-      borders: TableStyleBorders {
-        left: Some(light1_line.clone()),
-        right: Some(light1_line.clone()),
-        top: Some(light1_line.clone()),
-        bottom: Some(light1_line.clone()),
-        inside_horizontal: Some(light1_line.clone()),
-        inside_vertical: Some(light1_line.clone()),
-        ..TableStyleBorders::default()
-      },
+      borders: table_grid_borders(&light1_line, true),
       text: TableStyleTextProperties {
         color: Some(scheme_color(a::SchemeColorValues::Dark1, None)),
         ..TableStyleTextProperties::default()
@@ -398,6 +536,27 @@ fn medium_style_2(style_id: &str, style_name: &str, accent: a::SchemeColorValues
     },
     ..TableStyle::default()
   }
+}
+
+fn table_grid_borders(line: &LineProperties, inside_vertical: bool) -> TableStyleBorders {
+  TableStyleBorders {
+    left: Some(line.clone()),
+    right: Some(line.clone()),
+    top: Some(line.clone()),
+    bottom: Some(line.clone()),
+    inside_horizontal: Some(line.clone()),
+    inside_vertical: inside_vertical.then(|| line.clone()),
+    ..TableStyleBorders::default()
+  }
+}
+
+fn double_row_separator(mut line: LineProperties) -> LineProperties {
+  line.width_emu = Some(50_800);
+  line.source_outline = Some(Box::new(a::Outline {
+    compound_line_type: Some(a::CompoundLineValues::Double),
+    ..a::Outline::default()
+  }));
+  line
 }
 
 fn solid_scheme_fill(value: a::SchemeColorValues, tint: Option<i32>) -> FillProperties {
@@ -643,6 +802,9 @@ impl TableStyle {
     Self {
       style_id: (!source.style_id().is_empty()).then(|| source.style_id().to_string()),
       style_name: (!source.style_name().is_empty()).then(|| source.style_name().to_string()),
+      background_effect: source
+        .table_background()
+        .and_then(|bg| bg.table_background_choice2.clone()),
       table_background: source
         .table_background()
         .map(TableStylePart::from_table_background)
@@ -1058,15 +1220,41 @@ impl TableRow {
       cells: source.table_cell.iter().map(TableCell::from_dml).collect(),
     }
   }
+
+  pub(crate) fn grid_cells<'a>(
+    &'a self,
+    grid_len: usize,
+    empty: &'a TableCell,
+  ) -> impl Iterator<Item = (std::ops::Range<usize>, &'a TableCell)> {
+    let limit = self.cells.len().min(grid_len);
+    let mut start = 0;
+    // PowerPoint applies gridSpan to physical tc records. Missing followers
+    // cannot extend a cell, and an unclaimed hMerge cell retains its content.
+    std::iter::from_fn(move || {
+      if start == limit {
+        return None;
+      }
+      let cell = &self.cells[start];
+      let span = cell.grid_span.unwrap_or(1).max(1) as usize;
+      let end = start.saturating_add(span).min(limit);
+      let columns = start..end;
+      start = end;
+      Some((columns, cell))
+    })
+    .chain((limit..grid_len).map(move |column| (column..column + 1, empty)))
+  }
 }
 
 impl TableCell {
+  pub(crate) fn empty() -> Self {
+    Self::from_dml(&a::TableCell::default())
+  }
+
   fn from_dml(source: &a::TableCell) -> Self {
     // TableCellContext owns merge flags, margins, and typed TextBody import.
     let mut cell = Self {
       row_span: source.row_span,
       grid_span: source.grid_span,
-      horizontal_merge: source.horizontal_merge.is_some_and(|value| value.as_bool()),
       vertical_merge: source.vertical_merge.is_some_and(|value| value.as_bool()),
       margins: TableCellMargins::default(),
       fill_properties: None,
@@ -1282,6 +1470,32 @@ fn coordinate32_to_i32_emu(value: ooxmlsdk::simple_type::Coordinate32Value) -> i
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn table_spans_claim_only_available_physical_cells() {
+    let row = TableRow::from_dml(&a::TableRow {
+      table_cell: [Some(2), None, None, Some(3), None]
+        .into_iter()
+        .enumerate()
+        .map(|(index, grid_span)| a::TableCell {
+          grid_span,
+          horizontal_merge: (index == 2).then_some(true.into()),
+          ..Default::default()
+        })
+        .collect(),
+      ..Default::default()
+    });
+    let empty = TableCell::empty();
+    let columns = |width| {
+      row
+        .grid_cells(width, &empty)
+        .map(|(range, _)| range)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(columns(8), [0..2, 2..3, 3..5, 5..6, 6..7, 7..8]);
+    assert_eq!(columns(4), [0..2, 2..3, 3..4]);
+    assert!(columns(0).is_empty());
+  }
 
   #[test]
   fn light_style_one_bands_use_the_office_twenty_percent_alpha() {

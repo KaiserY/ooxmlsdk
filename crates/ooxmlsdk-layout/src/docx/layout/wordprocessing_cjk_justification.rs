@@ -1,4 +1,4 @@
-//! Character glue for ordinary, ungridded Word CJK lines.
+//! Character glue for ungridded Word CJK and distributed lines.
 use super::*;
 
 pub(super) struct SpaceContraction {
@@ -158,6 +158,15 @@ struct Portion {
   maximum_space: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum CharacterGlue {
+  Ideographic,
+  ThroughTerminal,
+  IdeographicWithSpaces,
+  Distributed,
+  AutomaticGaps { allow_contraction: bool },
+}
+
 pub(super) fn adjust_legacy_spaced(
   items: &mut [PageItem],
   line: LineJustificationContext,
@@ -165,12 +174,15 @@ pub(super) fn adjust_legacy_spaced(
   has_inline_frame: bool,
   text_metrics: &mut TextMetrics,
 ) -> bool {
-  // Legacy ideographic lines retain character glue around SP/NBSP. Native
-  // modern, Hangul and Western-word controls have separate spacing owners.
-  // Reject those contexts before shaping or allocating.
+  // In legacy layout a Western word inside an ideographic line still shares
+  // the available width with the surrounding Han. Punctuation alone does
+  // not make an otherwise Western line ideographic.
   let mut cjk = false;
   let mut space = false;
-  for item in items.iter().skip(line.item_start) {
+  let mut western = false;
+  let mut ordinary_space = false;
+  let end = cjk_line_printable_end(items, line.item_start, line.y_pt);
+  for (index, item) in items.iter().enumerate().skip(line.item_start) {
     let PageItem::Text(text) = item else {
       if inline_justification_horizontal_bounds(item).is_some() {
         continue;
@@ -183,17 +195,47 @@ pub(super) fn adjust_legacy_spaced(
     if !text.style.wordprocessingml_font_slots {
       return false;
     }
-    for character in text.text.chars() {
-      if character.script() == Script::Hangul
-        || (!has_inline_frame && character.is_alphanumeric() && !cjk_line_character(character))
-      {
+    let visible = end.map_or(text.text.as_str(), |end| {
+      end.visible_text(index, &text.text)
+    });
+    for character in visible.chars() {
+      if character.script() == Script::Hangul {
         return false;
       }
+      western |= character.is_alphanumeric() && !cjk_line_character(character);
       cjk |= cjk_line_character(character) && !character.is_whitespace();
-      space |= matches!(character, ' ' | '\u{a0}');
+      if matches!(character, ' ' | '\u{a0}') {
+        space = true;
+        ordinary_space |= !text.style.wordprocessingml_balanced_space_portion;
+      }
     }
   }
-  cjk && space && adjust_impl(items, line, natural_right, None, true, text_metrics)
+  cjk
+    && space
+    && (has_inline_frame
+      || !western
+      || !ordinary_space
+      || items[line.item_start..].iter().any(|item| {
+        let PageItem::Text(text) = item else {
+          return false;
+        };
+        // A linked Han glyph can paint in SimSun while its logical Latin
+        // font still uses ordinary Western word spacing.
+        (text.y_pt - line.y_pt).abs() < 0.01
+          && text
+            .text
+            .chars()
+            .find(|&ch| ch.is_alphanumeric() && cjk_line_character(ch))
+            .and_then(|ch| text_metrics.wordprocessing_auto_script_spacing(ch, &text.style))
+            .is_some_and(|(east_asian, _)| east_asian)
+      }))
+    && adjust(
+      items,
+      line,
+      natural_right,
+      CharacterGlue::IdeographicWithSpaces,
+      text_metrics,
+    )
 }
 
 pub(super) fn adjust_hanging(
@@ -227,12 +269,13 @@ pub(super) fn adjust_hanging(
   if terminal.is_none_or(|text| {
     cjk_punctuation_compression_enabled(&text.text, &text.style)
       || text.style.wordprocessing_terminal_punctuation.is_some()
-      || !text
-        .text
-        .trim_end_matches(libreoffice_line_end_elidable_blank)
-        .chars()
-        .next_back()
-        .is_some_and(cjk_line_character)
+      || (line.terminal_overhang_pt <= 0.0
+        && !text
+          .text
+          .trim_end_matches(libreoffice_line_end_elidable_blank)
+          .chars()
+          .next_back()
+          .is_some_and(cjk_line_character))
   }) {
     return false;
   }
@@ -271,15 +314,18 @@ pub(super) fn adjust_hanging(
     return false;
   };
   let visible = &text.text[..end];
-  if !visible.chars().next_back().is_some_and(cjk_line_character) {
-    return false;
-  }
-  policy.preceding_language = preceding_language;
-  let fit = wordprocessing_line_fit_text("", visible, &text.style, policy, text_metrics);
-  if fit.len() == visible.len() {
-    return false;
-  }
-  let overhang = width - text_metrics.measure_text(fit, &text.style);
+  // The line breaker also admits Common-script terminals such as U+201D
+  // after Han. Preserve its selected advance across formatting portions.
+  let overhang = if line.terminal_overhang_pt > 0.0 {
+    line.terminal_overhang_pt
+  } else {
+    policy.preceding_language = preceding_language;
+    let fit = wordprocessing_line_fit_text("", visible, &text.style, policy, text_metrics);
+    if fit.len() == visible.len() {
+      return false;
+    }
+    width - text_metrics.measure_text(fit, &text.style)
+  };
   let fitted_right = natural_right - overhang;
   // Full-cell hanging is the next adjustment level. Native Word first fits
   // the complete terminal by changing existing automatic script gaps within
@@ -287,12 +333,13 @@ pub(super) fn adjust_hanging(
   if items.iter().skip(line.item_start).any(|item| {
     matches!(item, PageItem::Text(text) if (text.y_pt - line.y_pt).abs() < 0.01
       && text.text.chars().any(|ch| !cjk_line_character(ch) && ch.is_alphanumeric()))
-  }) && adjust_impl(
+  }) && adjust(
     items,
     line,
     natural_right,
-    Some(contract_auto_gaps),
-    false,
+    CharacterGlue::AutomaticGaps {
+      allow_contraction: contract_auto_gaps,
+    },
     text_metrics,
   ) {
     return true;
@@ -305,16 +352,13 @@ pub(super) fn adjust_hanging(
   // Native MSLS: a37-cell body plus hanging comma in415.3pt receives
   // 31*919 +6*918 ideal units, then retains the comma's natural advance.
   // The existing CJK glue allocator owns this exact1/4096pt distribution.
-  adjust(items, line, fitted_right, text_metrics)
-}
-
-pub(super) fn adjust(
-  items: &mut [PageItem],
-  line: LineJustificationContext,
-  natural_right: f32,
-  text_metrics: &mut TextMetrics,
-) -> bool {
-  adjust_impl(items, line, natural_right, None, false, text_metrics)
+  adjust(
+    items,
+    line,
+    fitted_right,
+    CharacterGlue::Ideographic,
+    text_metrics,
+  )
 }
 
 pub(super) fn adjust_full_terminal_hanging(
@@ -323,32 +367,52 @@ pub(super) fn adjust_full_terminal_hanging(
   metrics: &mut TextMetrics,
 ) -> bool {
   let mut right = line.left_pt;
-  for item in items.iter().skip(line.item_start) {
+  let end = cjk_line_printable_end(items, line.item_start, line.y_pt);
+  for (index, item) in items.iter().enumerate().skip(line.item_start) {
     if item_y(item).is_none_or(|y| (y - line.y_pt).abs() >= 0.01) {
       continue;
     }
     let PageItem::Text(text) = item else {
       return false;
     };
-    right = right.max(text.x_pt + metrics.measure_text(&text.text, &text.style));
+    let visible = end.map_or(text.text.as_str(), |end| {
+      end.visible_text(index, &text.text)
+    });
+    if !visible.is_empty() {
+      right = right.max(text.x_pt + metrics.measure_text(visible, &text.style));
+    }
   }
   // The compression finalizer has already selected and preserved the
   // terminal's advance. Fill its printable prefix without changing that
   // half-cell or spending an ordinary word's punctuation pull-in budget.
-  adjust(items, line, right - line.terminal_overhang_pt, metrics)
+  adjust(
+    items,
+    line,
+    right - line.terminal_overhang_pt,
+    CharacterGlue::Ideographic,
+    metrics,
+  )
 }
 
-fn adjust_impl(
+pub(super) fn adjust(
   items: &mut [PageItem],
   line: LineJustificationContext,
   natural_right: f32,
-  automatic_gaps_only: Option<bool>,
-  include_spaces: bool,
+  glue: CharacterGlue,
   text_metrics: &mut TextMetrics,
 ) -> bool {
   let extra = line.right_pt - natural_right;
+  let include_spaces = matches!(
+    glue,
+    CharacterGlue::IdeographicWithSpaces | CharacterGlue::Distributed
+  );
   if line.has_character_grid
-    || if automatic_gaps_only == Some(true) {
+    || if matches!(
+      glue,
+      CharacterGlue::AutomaticGaps {
+        allow_contraction: true
+      }
+    ) {
       extra.abs() <= LAYOUT_EPSILON_PT
     } else {
       extra <= LAYOUT_EPSILON_PT
@@ -437,9 +501,10 @@ fn adjust_impl(
   }
   // A source grid has a separate column-pitch owner. Ordinary singleton
   // formatting runs and mixed script ems still receive Word's character glue.
-  if !portions
-    .iter()
-    .any(|p| p.text.iter().any(|&ch| cjk_line_character(ch)))
+  if glue != CharacterGlue::Distributed
+    && !portions
+      .iter()
+      .any(|p| p.text.iter().any(|&ch| cjk_line_character(ch)))
   {
     return false;
   }
@@ -469,12 +534,14 @@ fn adjust_impl(
     }
   }
   let mut slots = Vec::new();
+  let mut blank_capacity = 0;
   for pair in positions.windows(2) {
     let (p, c, left, left_space) = pair[0];
     let (next_p, _, right, right_space) = pair[1];
     if (left.is_whitespace() && !left_space)
       || (right.is_whitespace() && !right_space)
-      || !(cjk_line_character(left)
+      || !(glue == CharacterGlue::Distributed
+        || cjk_line_character(left)
         || cjk_line_character(right)
         || left == '\u{fffc}'
         || right == '\u{fffc}'
@@ -527,14 +594,47 @@ fn adjust_impl(
         }
       }
     }
+    if glue == CharacterGlue::IdeographicWithSpaces && left == ' ' {
+      blank_capacity += capacity;
+    }
     slots.push((p, c, capacity));
+  }
+  // Ragged lines that fit by compressing their closing punctuation divide
+  // the spare width across every glyph, including the terminal. In Word's
+  // two- and three-glyph controls, the terminal moves by 1/2 and 2/3 of
+  // that width. A fully justified wrap spends it between glyphs instead.
+  if glue == CharacterGlue::ThroughTerminal
+    && let Some(&(p, c, _, _)) = positions
+      .iter()
+      .rev()
+      .find(|(_, _, ch, _)| !ch.is_whitespace())
+  {
+    slots.push((p, c, 0));
   }
   if slots.is_empty() {
     return false;
   }
-  let total = (extra.abs() * 4096.0).round() as i64;
+  let mut total = (extra.abs() * 4096.0).round() as i64;
+  if blank_capacity > 0 {
+    // Native width sweeps fill authored blanks to the font reference width
+    // before expanding automatic script gaps. Character glue follows both.
+    let blanks_full = total >= blank_capacity;
+    for (p, c, cap) in &mut slots {
+      if portions[*p].text[*c] == ' ' {
+        if blanks_full {
+          portions[*p].expansion[*c] += *cap as f32 / 4096.0;
+          *cap = 0;
+        }
+      } else if !blanks_full {
+        *cap = 0;
+      }
+    }
+    if blanks_full {
+      total -= blank_capacity;
+    }
+  }
   let capacity: i64 = slots.iter().map(|slot| slot.2).sum();
-  if automatic_gaps_only.is_some() && (capacity == 0 || total > capacity) {
+  if matches!(glue, CharacterGlue::AutomaticGaps { .. }) && (capacity == 0 || total > capacity) {
     return false;
   }
   let priority = total.min(capacity);

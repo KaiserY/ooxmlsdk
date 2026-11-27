@@ -49,6 +49,9 @@ pub(crate) enum ImageEffect {
   /// container. Unlike `alphaModFix`, this is not a constant percentage.
   AlphaModulate(ImageEffectContainer),
   AlphaModulateFixed(f32),
+  /// An authored identity reads the source bitmap once. A partial factor
+  /// quantized to 255 still realizes the second bitmap.
+  PowerPointBlipAlphaModulate(Option<u8>),
   AlphaOutset(f32),
   AlphaReplace(u8),
   BiLevel(u8),
@@ -186,6 +189,9 @@ pub(crate) enum ShadowBlurKernel {
   /// the authored blur radius is three standard deviations and the input
   /// alpha coverage is preserved verbatim.
   Direct2dGaussian,
+  /// PowerPoint character shadows store the horizontal Gaussian pass in A8
+  /// before filtering the vertical axis.
+  PowerPointTextGaussian,
   /// Word's picture effect-list wrapper transforms the caster before its
   /// finite Gaussian. Native GEL transform/shadow constructor identities
   /// establish this order independently for flat and static-3-D pictures.
@@ -431,6 +437,35 @@ pub(crate) struct ImageEffectSourceGeometry {
   pub(crate) ramp_height_px: f32,
 }
 
+impl From<ImageEffectContentBounds> for ImageEffectSourceGeometry {
+  fn from(bounds: ImageEffectContentBounds) -> Self {
+    let ImageEffectContentBounds {
+      left_px: content_left_px,
+      top_px: content_top_px,
+      width_px: content_width_px,
+      height_px: content_height_px,
+    } = bounds;
+    Self {
+      paint_left_px: content_left_px,
+      paint_top_px: content_top_px,
+      paint_width_px: content_width_px,
+      paint_height_px: content_height_px,
+      shadow_anchor_left_px: content_left_px,
+      shadow_anchor_top_px: content_top_px,
+      shadow_anchor_width_px: content_width_px,
+      shadow_anchor_height_px: content_height_px,
+      anchor_left_px: content_left_px,
+      anchor_top_px: content_top_px,
+      anchor_width_px: content_width_px,
+      anchor_height_px: content_height_px,
+      ramp_left_px: content_left_px,
+      ramp_top_px: content_top_px,
+      ramp_width_px: content_width_px,
+      ramp_height_px: content_height_px,
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ImageEffectSourceRequirements {
   pub(crate) fill: bool,
@@ -448,6 +483,23 @@ pub(crate) struct ImageEffectContainer {
 }
 
 impl ImageEffectContainer {
+  /// Sequential identities pass their input through. Each sibling paints a
+  /// separate copy, which matters even for identical translucent input.
+  pub(crate) fn is_identity(&self) -> bool {
+    (self.kind == ImageEffectContainerKind::Tree || self.effects.len() == 1)
+      && self.effects.iter().all(ImageEffect::is_identity)
+  }
+
+  pub(crate) fn has_outer_shadow(&self) -> bool {
+    self.effects.iter().any(|effect| match effect {
+      ImageEffect::OuterShadow { .. } => true,
+      ImageEffect::Container(container)
+      | ImageEffect::AlphaModulate(container)
+      | ImageEffect::Blend { container, .. } => container.has_outer_shadow(),
+      _ => false,
+    })
+  }
+
   /// An independently realized drawable owns its continuous filter domain.
   /// Fixed-output bitmap guards remain on the caller's allocation graph;
   /// they must not enlarge this source's UV rectangle or finite alpha mask.
@@ -490,6 +542,7 @@ impl ImageEffectContainer {
 /// excluded from this profile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SimpleOuterShadowTranslation {
+  pub(crate) color: ResolvedEffectColor,
   pub(crate) blur_radius_px: f32,
   pub(crate) offset_x_px: f32,
   pub(crate) offset_y_px: f32,
@@ -501,12 +554,7 @@ pub(crate) fn simple_reflection_blur_radius(container: &ImageEffectContainer) ->
   let [ImageEffect::Reflection(effect)] = container.effects.as_slice() else {
     return None;
   };
-  (effect.reference == ReflectionReference::EffectInput
-    && effect.raster_length_scale == 1.0
-    && effect.bounds_radius_scale == 1.0
-    && effect.bounds_radius_offset_px == 0.0
-    && effect.blur_radius_px.is_finite())
-  .then_some(effect.blur_radius_px)
+  effect.simple_blur_radius()
 }
 
 /// A flat Word shape list can materialize a direct reflection or a generated
@@ -565,10 +613,19 @@ pub(crate) fn bake_powerpoint_reflection_source_transform(
   container: &mut ImageEffectContainer,
   anchor: super::Rect,
 ) -> Option<super::Transform> {
-  simple_reflection_blur_radius(container)?;
   let [ImageEffect::Reflection(effect)] = container.effects.as_mut_slice() else {
     return None;
   };
+  let transform = powerpoint_reflection_transform(effect, anchor)?;
+  effect.source_is_transformed = true;
+  Some(transform)
+}
+
+pub(crate) fn powerpoint_reflection_transform(
+  effect: &ImageReflectionEffect,
+  anchor: super::Rect,
+) -> Option<super::Transform> {
+  effect.simple_blur_radius()?;
   if effect.distance_mode != ReflectionDistanceMode::PostTransformOffset {
     return None;
   }
@@ -603,7 +660,6 @@ pub(crate) fn bake_powerpoint_reflection_source_transform(
   {
     return None;
   }
-  effect.source_is_transformed = true;
   Some(transform)
 }
 
@@ -667,6 +723,7 @@ pub(crate) fn simple_outer_shadow_translation(
       distance_length_scale,
       bounds_radius_scale,
       bounds_radius_offset_px,
+      color,
       direction_degrees,
       transform,
       ..
@@ -675,13 +732,7 @@ pub(crate) fn simple_outer_shadow_translation(
   else {
     return None;
   };
-  if transform.scale_x != 1.0
-    || transform.scale_y != 1.0
-    || transform.skew_x != 0.0
-    || transform.skew_y != 0.0
-    || transform.shift_x_px != 0.0
-    || transform.shift_y_px != 0.0
-  {
+  if !transform.is_identity() {
     return None;
   }
   let blur_radius_px = blur_radius_px.mul_add(*bounds_radius_scale, *bounds_radius_offset_px);
@@ -693,10 +744,64 @@ pub(crate) fn simple_outer_shadow_translation(
     return None;
   }
   Some(SimpleOuterShadowTranslation {
+    color: *color,
     blur_radius_px,
     offset_x_px,
     offset_y_px,
   })
+}
+
+/// Positions a character shadow's caster in page space. The alignment cell
+/// sets the pivot, while the already normalized blur stays on the page axes.
+pub(crate) fn position_powerpoint_text_shadow(
+  container: &mut ImageEffectContainer,
+  anchor: super::Rect,
+) -> Option<(kurbo::Affine, f32)> {
+  use kurbo::Affine;
+
+  let [
+    ImageEffect::OuterShadow {
+      blur_kernel: ShadowBlurKernel::PowerPointTextGaussian,
+      distance_mode: ShadowDistanceMode::PostTransformOffset,
+      transform,
+      alignment,
+      distance_px,
+      distance_length_scale,
+      direction_degrees,
+      blur_radius_px,
+      bounds_radius_scale,
+      bounds_radius_offset_px,
+      ..
+    },
+  ] = container.effects.as_mut_slice()
+  else {
+    return None;
+  };
+  let pt_per_px = f64::from(crate::units::POINTS_PER_CSS_PIXEL);
+  let x = f64::from(anchor.origin.x.0) + f64::from(anchor.size.width.0 * alignment.0);
+  let y = f64::from(anchor.origin.y.0) + f64::from(anchor.size.height.0 * alignment.1);
+  let distance = f64::from(*distance_px * *distance_length_scale) * pt_per_px;
+  let (sin, cos) = f64::from(*direction_degrees).to_radians().sin_cos();
+  let affine = Affine::translate((x + distance * cos, y + distance * sin))
+    * Affine::new([
+      f64::from(transform.scale_x),
+      f64::from(transform.skew_y),
+      f64::from(transform.skew_x),
+      f64::from(transform.scale_y),
+      f64::from(transform.shift_x_px) * pt_per_px,
+      f64::from(transform.shift_y_px) * pt_per_px,
+    ])
+    * Affine::translate((-x, -y));
+  let radius = blur_radius_px.mul_add(*bounds_radius_scale, *bounds_radius_offset_px);
+  if !affine.is_finite()
+    || affine.determinant().abs() <= f64::from(f32::EPSILON)
+    || !radius.is_finite()
+  {
+    return None;
+  }
+  *transform = ImageEffectTransform::IDENTITY;
+  *distance_px = 0.0;
+  Some((affine, radius))
 }
 
 /// Builds a sharp outer-shadow branch while preserving the original vector
@@ -758,14 +863,7 @@ pub(crate) fn unchanged_foreground_backdrop(
     return None;
   }
   let (foreground, backdrop) = container.effects.split_last()?;
-  let unchanged_foreground = matches!(foreground, ImageEffect::Identity)
-    || matches!(
-      foreground,
-      ImageEffect::Container(foreground)
-        if foreground.kind == ImageEffectContainerKind::Tree
-          && foreground.effects.as_slice() == [ImageEffect::Identity]
-    );
-  if !unchanged_foreground || backdrop.is_empty() {
+  if !foreground.is_identity() || backdrop.is_empty() {
     return None;
   }
   Some(ImageEffectContainer {
@@ -803,14 +901,30 @@ pub(crate) fn unchanged_foreground_overlay(
   Some(overlay)
 }
 
-/// Resolves the dependency order of a flat WPS spatial-effect list.
+pub(crate) fn reflect_effect_branches(
+  visible: Vec<ImageEffect>,
+  reflection: ImageReflectionEffect,
+) -> ImageEffect {
+  ImageEffect::Container(ImageEffectContainer {
+    kind: ImageEffectContainerKind::Tree,
+    effects: vec![
+      ImageEffect::Container(ImageEffectContainer {
+        kind: ImageEffectContainerKind::Sibling,
+        effects: visible,
+      }),
+      ImageEffect::Reflection(reflection),
+    ],
+  })
+}
+
+/// Resolves the dependency order of a flat DrawingML shape spatial-effect list.
 ///
 /// ECMA-376 §20.1.8.26 groups glow with the unchanged source before outer
 /// shadow, then reflects the completed visible object. Word's eight-way
 /// glow/shadow/reflection controls retain the original object's reflection
 /// alignment while the fade spans the completed glow/shadow paint rectangle.
 /// Authored DAGs and foreground-modifying lists keep their existing owners.
-pub(crate) fn word_shape_spatial_effect_list(
+pub(crate) fn shape_spatial_effect_list(
   container: &ImageEffectContainer,
 ) -> Option<ImageEffectContainer> {
   let backdrop = unchanged_foreground_backdrop(container)?;
@@ -854,17 +968,7 @@ pub(crate) fn word_shape_spatial_effect_list(
     // changes the fade span without moving the original reflection pivot.
     // W14 text instead retains its separately established root metric ramp.
     reflection.reference = ReflectionReference::WordShape;
-    let source = ImageEffect::Container(ImageEffectContainer {
-      kind: ImageEffectContainerKind::Sibling,
-      effects: visible.clone(),
-    });
-    visible.insert(
-      0,
-      ImageEffect::Container(ImageEffectContainer {
-        kind: ImageEffectContainerKind::Tree,
-        effects: vec![source, ImageEffect::Reflection(reflection)],
-      }),
-    );
+    visible.insert(0, reflect_effect_branches(visible.clone(), reflection));
   }
   Some(ImageEffectContainer {
     kind: ImageEffectContainerKind::Sibling,
@@ -972,26 +1076,67 @@ pub(crate) fn effective_backdrop_blur_radius_px(container: &ImageEffectContainer
     .fold(0.0, f32::max)
 }
 
+impl ImageEffect {
+  fn is_identity(&self) -> bool {
+    match self {
+      Self::Identity => true,
+      Self::Container(child) => child.is_identity(),
+      _ => false,
+    }
+  }
+}
+
 /// Removes soft-edge effects from a DrawingML effect graph.
 ///
-/// LibreOffice's DrawingML importer applies the Office precedence rule in
-/// `oox/source/drawingml/shape.cxx`: any camera, light-rig, or shape 3-D
-/// properties override `softEdge`. Effect DAGs may nest containers, so the
-/// suppression has to cover the complete graph rather than only an
-/// `effectLst` root.
+/// The host decides whether the 3-D surface overrides soft edges. Simplify
+/// an effect list whose sole foreground stage disappears so that it has the
+/// same paint and allocation behavior as an omitted effect list.
 pub(crate) fn suppress_soft_edge(container: &mut ImageEffectContainer) {
+  if resolve_soft_edges(container, SoftEdgeOutput::Omit) && container.is_identity() {
+    container.effects.clear();
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoftEdgeOutput {
+  Omit,
+  PreserveInput,
+}
+
+pub(crate) fn resolve_soft_edges(
+  container: &mut ImageEffectContainer,
+  output: SoftEdgeOutput,
+) -> bool {
+  let mut changed = false;
   container.effects.retain_mut(|effect| match effect {
-    ImageEffect::SoftEdge(_) => false,
+    ImageEffect::SoftEdge(_) => {
+      changed = true;
+      *effect = ImageEffect::Identity;
+      output == SoftEdgeOutput::PreserveInput
+    }
     ImageEffect::AlphaModulate(nested)
     | ImageEffect::Blend {
       container: nested, ..
     }
     | ImageEffect::Container(nested) => {
-      suppress_soft_edge(nested);
+      changed |= resolve_soft_edges(nested, output);
       true
     }
     _ => true,
   });
+  // A neutral stage in a chain leaves its input untouched. In a sibling
+  // graph that same stage paints another copy, including its alpha.
+  if changed
+    && output == SoftEdgeOutput::PreserveInput
+    && container.kind == ImageEffectContainerKind::Tree
+  {
+    if container.is_identity() {
+      container.effects = vec![ImageEffect::Identity];
+    } else {
+      container.effects.retain(|effect| !effect.is_identity());
+    }
+  }
+  changed
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -1057,13 +1202,21 @@ pub(crate) struct ImageEffectTransform {
 }
 
 impl ImageEffectTransform {
+  const IDENTITY: Self = Self {
+    scale_x: 1.0,
+    scale_y: 1.0,
+    skew_x: 0.0,
+    skew_y: 0.0,
+    shift_x_px: 0.0,
+    shift_y_px: 0.0,
+  };
+
   pub(crate) fn is_identity(self) -> bool {
-    self.scale_x == 1.0
-      && self.scale_y == 1.0
-      && self.skew_x == 0.0
-      && self.skew_y == 0.0
-      && self.shift_x_px == 0.0
-      && self.shift_y_px == 0.0
+    self.is_translation() && self.shift_x_px == 0.0 && self.shift_y_px == 0.0
+  }
+
+  fn is_translation(self) -> bool {
+    self.scale_x == 1.0 && self.scale_y == 1.0 && self.skew_x == 0.0 && self.skew_y == 0.0
   }
 }
 
@@ -1148,11 +1301,11 @@ pub(crate) fn bind_wordprocessing_reflection_metrics(
   }
 }
 
-/// Legacy OfficeArt passes its realized ascent, descent and cell/baseline
-/// residual to GEL, separately from the glyph source's padded/path bounds.
+/// OfficeArt passes the realized ascent, descent and baseline offset to GEL
+/// separately from the glyph source's padded path bounds.
 /// Native GFX constructor and affine observations distinguish this from both
 /// shape reflection and Word's integer-em Line Services metric binding.
-pub(crate) fn configure_locked_canvas_text_reflection(
+pub(crate) fn configure_baseline_text_reflection(
   container: &mut ImageEffectContainer,
   ascent_pt: f32,
   descent_pt: f32,
@@ -1177,7 +1330,7 @@ pub(crate) fn configure_locked_canvas_text_reflection(
       | ImageEffect::Blend {
         container: child, ..
       } => {
-        configure_locked_canvas_text_reflection(child, ascent_pt, descent_pt, baseline_shift_pt);
+        configure_baseline_text_reflection(child, ascent_pt, descent_pt, baseline_shift_pt);
       }
       _ => {}
     }
@@ -1229,7 +1382,25 @@ pub(crate) struct ImageReflectionEffect {
   direction_degrees: f32,
   transform: ImageEffectTransform,
   alignment: (f32, f32),
-  rotate_with_shape: bool,
+  pub(crate) rotate_with_shape: bool,
+}
+
+impl ImageReflectionEffect {
+  /// PowerPoint extends the fade rectangle below the source in shape space
+  /// before mirroring it. Zero, 8, 20 and 32 pt offsets extend it by 0, 4,
+  /// 10 and 16 pt, including when the offset itself is horizontal.
+  pub(crate) fn powerpoint_ramp_extension_px(self) -> f32 {
+    self.distance_px * self.distance_length_scale * 0.5
+  }
+
+  fn simple_blur_radius(&self) -> Option<f32> {
+    (self.reference == ReflectionReference::EffectInput
+      && self.raster_length_scale == 1.0
+      && self.bounds_radius_scale == 1.0
+      && self.bounds_radius_offset_px == 0.0
+      && self.blur_radius_px.is_finite())
+    .then_some(self.blur_radius_px)
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1313,10 +1484,22 @@ pub(crate) enum WordprocessingTextEffectHost {
   Static3d,
 }
 
-/// Normalize a length on Word's 600-DPI effect plane, retaining the
+pub(crate) fn text_geometry_render_scale(font_size_pt: f32) -> f32 {
+  if !font_size_pt.is_finite() || font_size_pt <= f32::EPSILON {
+    return 1.0;
+  }
+  // GEL's shared normalization uses double-precision font^0.7 / 72^0.7.
+  // The former 162.5-twip divisor approximated this factor. Keep the factor
+  // separate from each caller's device-space intercept: the static-3-D
+  // effect graph resolves that intercept on its 600-DPI plane, while logical
+  // line metrics have a distinct reference-unit domain.
+  (f64::from(font_size_pt).powf(0.7) / f64::from(crate::units::POINTS_PER_INCH).powf(0.7)) as f32
+}
+
+/// Normalize a length on the Office 600-DPI effect plane, retaining the
 /// device-space intercept instead of treating normalization as pure scaling.
 /// The input and result use the effect graph's 96-DPI length units.
-fn word_static_3d_effect_length_scale(length_px: f32, scale: f32, floor_pixels: f32) -> f32 {
+fn fixed_output_text_effect_length_scale(length_px: f32, scale: f32, floor_pixels: f32) -> f32 {
   let floor_px = floor_pixels * crate::units::CSS_PIXELS_PER_INCH / 600.0;
   if !length_px.is_finite() || !scale.is_finite() || scale < 0.0 || length_px <= floor_px {
     return 0.0;
@@ -1331,8 +1514,8 @@ fn word_static_3d_effect_length_scale(length_px: f32, scale: f32, floor_pixels: 
     / length_px
 }
 
-pub(crate) fn word_static_3d_shadow_length_scale(length_px: f32, scale: f32) -> f32 {
-  word_static_3d_effect_length_scale(length_px, scale, 0.4)
+pub(crate) fn fixed_output_text_shadow_length_scale(length_px: f32, scale: f32) -> f32 {
+  fixed_output_text_effect_length_scale(length_px, scale, 0.4)
 }
 
 pub(crate) fn from_wordprocessing_text_effects(
@@ -1382,13 +1565,13 @@ pub(crate) fn from_wordprocessing_text_effects(
     raster_length_scale: match host {
       WordprocessingTextEffectHost::FlatText => glow.raster_length_scale,
       WordprocessingTextEffectHost::Static3d => {
-        word_static_3d_effect_length_scale(glow.radius_px, glow.raster_length_scale, 1.0)
+        fixed_output_text_effect_length_scale(glow.radius_px, glow.raster_length_scale, 1.0)
       }
     },
     bounds_radius_scale: match host {
       WordprocessingTextEffectHost::FlatText => glow.geometry_length_scale,
       WordprocessingTextEffectHost::Static3d => {
-        word_static_3d_effect_length_scale(glow.radius_px, glow.geometry_length_scale, 1.0)
+        fixed_output_text_effect_length_scale(glow.radius_px, glow.geometry_length_scale, 1.0)
       }
     },
     bounds_radius_offset_px: glow_terminal_bounds_px,
@@ -1406,7 +1589,9 @@ pub(crate) fn from_wordprocessing_text_effects(
   if let Some(shadow) = shadow {
     let normalized_scale = |length, scale| match host {
       WordprocessingTextEffectHost::FlatText => scale,
-      WordprocessingTextEffectHost::Static3d => word_static_3d_shadow_length_scale(length, scale),
+      WordprocessingTextEffectHost::Static3d => {
+        fixed_output_text_shadow_length_scale(length, scale)
+      }
     };
     let raster_length_scale = normalized_scale(shadow.blur_radius_px, shadow.raster_length_scale);
     let prescale_divisor =
@@ -1462,39 +1647,37 @@ pub(crate) fn from_wordprocessing_text_effects(
   if let Some(glow_effect) = glow_effect {
     branches.push(glow_effect);
   }
-  let reflection_effect = reflection.map(|reflection| {
-    ImageEffect::Reflection(ImageReflectionEffect {
-      source_is_transformed: false,
-      blur_kernel: ReflectionBlurKernel::RadialGaussian,
-      blur_radius_px: reflection.blur_radius_px,
-      raster_length_scale: reflection.raster_length_scale,
-      bounds_radius_scale: reflection.geometry_length_scale,
-      bounds_radius_offset_px: if reflection_source_has_spatial_effect {
-        0.0
-      } else {
-        WORD_TEXT_REFLECTION_TERMINAL_BOUNDS_PX
-      },
-      start_opacity: reflection.start_opacity,
-      start_position: reflection.start_position,
-      end_opacity: reflection.end_opacity,
-      end_position: reflection.end_position,
-      fade_direction_degrees: reflection.fade_direction_degrees,
-      distance_px: reflection.distance_px,
-      distance_length_scale: reflection.distance_length_scale,
-      distance_mode: ReflectionDistanceMode::AlignmentPivot,
-      reference: ReflectionReference::RootText,
-      direction_degrees: reflection.direction_degrees,
-      transform: ImageEffectTransform {
-        scale_x: reflection.scale_x,
-        scale_y: reflection.scale_y,
-        skew_x: reflection.skew_x_degrees.to_radians().tan(),
-        skew_y: reflection.skew_y_degrees.to_radians().tan(),
-        shift_x_px: 0.0,
-        shift_y_px: 0.0,
-      },
-      alignment: reflection.alignment,
-      rotate_with_shape: true,
-    })
+  let reflection_effect = reflection.map(|reflection| ImageReflectionEffect {
+    source_is_transformed: false,
+    blur_kernel: ReflectionBlurKernel::RadialGaussian,
+    blur_radius_px: reflection.blur_radius_px,
+    raster_length_scale: reflection.raster_length_scale,
+    bounds_radius_scale: reflection.geometry_length_scale,
+    bounds_radius_offset_px: if reflection_source_has_spatial_effect {
+      0.0
+    } else {
+      WORD_TEXT_REFLECTION_TERMINAL_BOUNDS_PX
+    },
+    start_opacity: reflection.start_opacity,
+    start_position: reflection.start_position,
+    end_opacity: reflection.end_opacity,
+    end_position: reflection.end_position,
+    fade_direction_degrees: reflection.fade_direction_degrees,
+    distance_px: reflection.distance_px,
+    distance_length_scale: reflection.distance_length_scale,
+    distance_mode: ReflectionDistanceMode::AlignmentPivot,
+    reference: ReflectionReference::RootText,
+    direction_degrees: reflection.direction_degrees,
+    transform: ImageEffectTransform {
+      scale_x: reflection.scale_x,
+      scale_y: reflection.scale_y,
+      skew_x: reflection.skew_x_degrees.to_radians().tan(),
+      skew_y: reflection.skew_y_degrees.to_radians().tan(),
+      shift_x_px: 0.0,
+      shift_y_px: 0.0,
+    },
+    alignment: reflection.alignment,
+    rotate_with_shape: true,
   });
   if branches.is_empty() && reflection_effect.is_none() {
     return None;
@@ -1507,15 +1690,10 @@ pub(crate) fn from_wordprocessing_text_effects(
     // present, while the same upright effect branches are emitted again in
     // front of it. Keep the outer Identity last so a host can still retain
     // its searchable/vector foreground.
-    let reflected_source = ImageEffect::Container(ImageEffectContainer {
-      kind: ImageEffectContainerKind::Sibling,
-      effects: branches.clone(),
-    });
-    let reflection_branch = ImageEffect::Container(ImageEffectContainer {
-      kind: ImageEffectContainerKind::Tree,
-      effects: vec![reflected_source, reflection_effect],
-    });
-    branches.insert(0, reflection_branch);
+    branches.insert(
+      0,
+      reflect_effect_branches(branches.clone(), reflection_effect),
+    );
   }
   Some(ImageEffectContainer {
     kind: ImageEffectContainerKind::Sibling,
@@ -1694,6 +1872,9 @@ pub(crate) fn translate_outer_shadow_outputs(
 }
 
 pub(crate) trait ImageEffectColorResolver {
+  fn blip_fixed_alpha(&self, effect: &a::AlphaModulationFixed) -> ImageEffect {
+    alpha_modulate_fixed(effect)
+  }
   fn alpha_inverse(&self, choice: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor>;
   fn color_from(&self, choice: &a::ColorFromChoice) -> Option<ResolvedEffectColor>;
   fn color_to(&self, choice: &a::ColorToChoice) -> Option<ResolvedEffectColor>;
@@ -1739,7 +1920,7 @@ pub(crate) fn from_blip_choices(
       a::BlipChoice::AlphaModulationEffect(effect) => Some(ImageEffect::AlphaModulate(
         from_effect_container(&effect.effect_container, content_type, resolver),
       )),
-      a::BlipChoice::AlphaModulationFixed(effect) => Some(alpha_modulate_fixed(effect)),
+      a::BlipChoice::AlphaModulationFixed(effect) => Some(resolver.blip_fixed_alpha(effect)),
       a::BlipChoice::AlphaReplace(effect) => Some(alpha_replace(effect)),
       a::BlipChoice::BiLevel(effect) => Some(bilevel(effect)),
       a::BlipChoice::Blur(effect) => Some(blur(effect)),
@@ -2170,7 +2351,7 @@ fn alpha_modulate_fixed(effect: &a::AlphaModulationFixed) -> ImageEffect {
     effect
       .amount
       .as_ref()
-      .map(|amount| office_alpha_modulate_amount(*amount))
+      .map(|amount| office_alpha_modulate_amount(*amount) as f32)
       .unwrap_or(1.0),
   )
 }
@@ -2950,33 +3131,10 @@ pub(crate) fn apply_container_to_padded_image_with_sources_and_alpha_outset_scal
   sources: ImageEffectSourceImages<'_>,
   alpha_outset_surface_scale: AlphaOutsetSurfaceScale,
 ) {
-  let ImageEffectContentBounds {
-    left_px: content_left_px,
-    top_px: content_top_px,
-    width_px: content_width_px,
-    height_px: content_height_px,
-  } = content_bounds;
   apply_container_to_padded_image_with_sources_and_anchor_and_alpha_outset_scale(
     image,
     container,
-    ImageEffectSourceGeometry {
-      paint_left_px: content_left_px,
-      paint_top_px: content_top_px,
-      paint_width_px: content_width_px,
-      paint_height_px: content_height_px,
-      shadow_anchor_left_px: content_left_px,
-      shadow_anchor_top_px: content_top_px,
-      shadow_anchor_width_px: content_width_px,
-      shadow_anchor_height_px: content_height_px,
-      anchor_left_px: content_left_px,
-      anchor_top_px: content_top_px,
-      anchor_width_px: content_width_px,
-      anchor_height_px: content_height_px,
-      ramp_left_px: content_left_px,
-      ramp_top_px: content_top_px,
-      ramp_width_px: content_width_px,
-      ramp_height_px: content_height_px,
-    },
+    content_bounds.into(),
     sources,
     alpha_outset_surface_scale,
   );
@@ -3753,15 +3911,15 @@ fn effect_output_geometry_for_domain(
         anchor: geometry.anchor.outset(blur_radius),
         ramp: geometry.ramp.outset(blur_radius),
       };
-      // Ordinary DrawingML follows Direct2D's documented Shadow -> 2-D Affine
-      // graph. Word's W14 wrapper is the stopping counterexample: the complete
-      // flat-host `sx=sy x blurRad` Office matrix exposes an independent shadow
-      // SMask whose vertical variance stays invariant under `sx=sy`, proving
-      // that its physical blur follows the text-plane affine. Keep the bounds
-      // order identical to the discrete order in `outer_shadow_image`.
-      let transform_input = match blur_kernel {
-        ShadowBlurKernel::Direct2dGaussian => outset(source),
-        ShadowBlurKernel::WordPictureGaussian | ShadowBlurKernel::WordTextBalanced { .. } => source,
+      // Ordinary DrawingML follows Direct2D's Shadow -> 2-D Affine graph.
+      // PowerPoint character and Word W14 controls keep the physical blur
+      // constant across affine scales. Word picture shadows also blur in
+      // the destination plane. Match the order in `outer_shadow_image`.
+      let blur_before_transform = *blur_kernel == ShadowBlurKernel::Direct2dGaussian;
+      let transform_input = if blur_before_transform {
+        outset(source)
+      } else {
+        source
       };
       let (transform_source, post_transform_offset) = match distance_mode {
         ShadowDistanceMode::PostTransformOffset => (transform_input, (offset_x, offset_y)),
@@ -3791,7 +3949,9 @@ fn effect_output_geometry_for_domain(
       };
       Some(match blur_kernel {
         ShadowBlurKernel::Direct2dGaussian => transformed,
-        ShadowBlurKernel::WordPictureGaussian => outset(transformed),
+        ShadowBlurKernel::PowerPointTextGaussian | ShadowBlurKernel::WordPictureGaussian => {
+          outset(transformed)
+        }
         ShadowBlurKernel::WordTextBalanced {
           align_padded_output,
           ..
@@ -3907,6 +4067,7 @@ fn effect_output_geometry_for_domain(
     | ImageEffect::AlphaFloor
     | ImageEffect::AlphaInverse(_)
     | ImageEffect::AlphaModulateFixed(_)
+    | ImageEffect::PowerPointBlipAlphaModulate(_)
     | ImageEffect::AlphaReplace(_)
     | ImageEffect::BiLevel(_)
     | ImageEffect::ColorChange(_)
@@ -4107,6 +4268,7 @@ pub(crate) fn scale_container_pixel_lengths(container: &mut ImageEffectContainer
       | ImageEffect::AlphaFloor
       | ImageEffect::AlphaInverse(_)
       | ImageEffect::AlphaModulateFixed(_)
+      | ImageEffect::PowerPointBlipAlphaModulate(_)
       | ImageEffect::AlphaReplace(_)
       | ImageEffect::BiLevel(_)
       | ImageEffect::ColorChange(_)
@@ -4403,6 +4565,16 @@ pub(crate) fn rotate_container_with_shape(
     );
   }
   fn conjugate_transform(transform: &mut ImageEffectTransform, sin: f32, cos: f32) {
+    let shift_x = transform.shift_x_px;
+    let shift_y = transform.shift_y_px;
+    transform.shift_x_px = cos.mul_add(shift_x, -sin * shift_y);
+    transform.shift_y_px = sin.mul_add(shift_x, cos * shift_y);
+    // An isotropic linear map commutes with every rotation. Keep its exact
+    // coefficients so a translated shadow remains a pure translation at 45°.
+    if transform.scale_x == transform.scale_y && transform.skew_x == 0.0 && transform.skew_y == 0.0
+    {
+      return;
+    }
     let a = transform.scale_x;
     let b = transform.skew_x;
     let c = transform.skew_y;
@@ -4415,10 +4587,6 @@ pub(crate) fn rotate_container_with_shape(
     transform.skew_x = ra.mul_add(sin, rb * cos);
     transform.skew_y = rc.mul_add(cos, -rd * sin);
     transform.scale_y = rc.mul_add(sin, rd * cos);
-    let shift_x = transform.shift_x_px;
-    let shift_y = transform.shift_y_px;
-    transform.shift_x_px = cos.mul_add(shift_x, -sin * shift_y);
-    transform.shift_y_px = sin.mul_add(shift_x, cos * shift_y);
   }
   fn visit(container: &mut ImageEffectContainer, rotation_degrees: f32, sin: f32, cos: f32) {
     for effect in &mut container.effects {
@@ -4771,6 +4939,19 @@ fn apply_to_image_with_source_context(
         ImageEffect::AlphaModulateFixed(amount) => {
           a = (f32::from(a) * *amount).round().clamp(0.0, 255.0) as u8;
         }
+        ImageEffect::PowerPointBlipAlphaModulate(amount) => {
+          // PowerPoint reads straight color from the input PARGB bitmap and
+          // realizes the new opacity in a second PARGB bitmap before export.
+          let multiply = |c: u8, alpha: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
+          let bitmap_rgb = |rgb: [u8; 3], alpha| {
+            super::gdiplus_unassociate_rgb(rgb.map(|c| multiply(c, alpha)), alpha)
+          };
+          [r, g, b] = bitmap_rgb([r, g, b], a);
+          if let Some(amount) = amount {
+            a = multiply(a, *amount);
+            [r, g, b] = bitmap_rgb([r, g, b], a);
+          }
+        }
         ImageEffect::AlphaOutset(_) => {
           unreachable!("alpha outset handled as an image effect")
         }
@@ -4807,7 +4988,7 @@ fn apply_to_image_with_source_context(
           b = color.b;
         }
         ImageEffect::Duotone(first, second) => {
-          let luminance = libreoffice_luminance(r, g, b);
+          let luminance = (weighted_srgb_luminance(r, g, b) / 10_000) as u8;
           r = duotone_component(luminance, first.r, second.r);
           g = duotone_component(luminance, first.g, second.g);
           b = duotone_component(luminance, first.b, second.b);
@@ -5018,7 +5199,7 @@ pub(crate) fn composite_coverage_source_over_preserving_paint(
   }
 }
 
-fn source_over(destination: &mut image::Rgba<u8>, source: &image::Rgba<u8>) {
+pub(crate) fn source_over(destination: &mut image::Rgba<u8>, source: &image::Rgba<u8>) {
   let source_alpha = u32::from(source.0[3]);
   let destination_alpha = u32::from(destination.0[3]);
   if source_alpha == 0 {
@@ -5964,7 +6145,7 @@ fn finite_gaussian_blur_alpha(
   )
 }
 
-fn finite_gaussian_blur_alpha_with_sigma(
+pub(crate) fn finite_gaussian_blur_alpha_with_sigma(
   alpha: &image::GrayImage,
   radius_x: usize,
   sigma_x: f32,
@@ -6388,6 +6569,26 @@ fn outer_shadow_image_with_scale(
   };
   let alpha = match blur_kernel {
     ShadowBlurKernel::Direct2dGaussian => affine_gray_image(&gaussian(alpha), transform),
+    ShadowBlurKernel::PowerPointTextGaussian => {
+      let blur = |alpha: &image::GrayImage| {
+        finite_gaussian_blur_alpha_with_sigma(
+          alpha,
+          blur_radius_x_px.floor() as usize,
+          direct2d_gaussian_sigma(blur_radius_x_px),
+          blur_radius_y_px.floor() as usize,
+          direct2d_gaussian_sigma(blur_radius_y_px),
+        )
+      };
+      if transform.is_identity() {
+        blur(&alpha)
+      } else if transform.is_translation() {
+        // Translation commutes with convolution. Retain the existing sample
+        // order when the source is already a raster with a fractional offset.
+        affine_gray_image(&blur(&alpha), transform)
+      } else {
+        blur(&affine_gray_image(&alpha, transform))
+      }
+    }
     ShadowBlurKernel::WordPictureGaussian => gaussian(affine_gray_image(&alpha, transform)),
     ShadowBlurKernel::WordTextBalanced {
       prescale_divisor, ..
@@ -6697,6 +6898,21 @@ fn blur_rgba_premultiplied_xy(
   })
 }
 
+pub(crate) fn standalone_soft_edge_radius(effects: &ImageEffectContainer) -> Option<f32> {
+  let [ImageEffect::Container(main)] = effects.effects.as_slice() else {
+    return None;
+  };
+  if effects.kind != ImageEffectContainerKind::Sibling
+    || main.kind != ImageEffectContainerKind::Tree
+  {
+    return None;
+  }
+  match main.effects.as_slice() {
+    [ImageEffect::SoftEdge(radius)] if *radius > 0.0 => Some(*radius),
+    _ => None,
+  }
+}
+
 fn apply_soft_edge_on_raster(
   image: &mut image::RgbaImage,
   radius_px: f32,
@@ -6708,7 +6924,7 @@ fn apply_soft_edge_on_raster(
 /// A vector soft edge retains antialiased color, but its alphaOutset branch
 /// wraps the original primitive in IEffectAliased before taking coverage.
 /// An already rasterized picture cannot recover this independent source.
-pub(crate) fn apply_word_shape_soft_edge_on_raster(
+pub(crate) fn apply_vector_soft_edge_on_raster(
   image: &mut image::RgbaImage,
   aliased_source: &image::RgbaImage,
   radius_px: f32,
@@ -6730,8 +6946,19 @@ fn apply_soft_edge_with_source_on_raster(
   if radius_px <= f32::EPSILON {
     return;
   }
-  let alpha = image::GrayImage::from_fn(image.width(), image.height(), |x, y| {
-    image::Luma([image.get_pixel(x, y).0[3]])
+  let mask = soft_edge_mask(aliased_source.unwrap_or(image), radius_px, scale);
+  for (pixel, coverage) in image.pixels_mut().zip(mask.pixels()) {
+    pixel[3] = ((u16::from(pixel[3]) * u16::from(coverage[0]) + 127) / 255) as u8;
+  }
+}
+
+pub(crate) fn soft_edge_mask(
+  source: &image::RgbaImage,
+  radius_px: f32,
+  scale: EffectRasterScale,
+) -> image::GrayImage {
+  let alpha = image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
+    image::Luma([source.get_pixel(x, y)[3]])
   });
   let rx = radius_px * scale.x;
   let ry = radius_px * scale.y;
@@ -6741,22 +6968,14 @@ fn apply_soft_edge_with_source_on_raster(
   // than eroding only fully opaque texels. The public Gaussian radius is
   // three standard deviations; it is not itself sigma. Native 1/5/10pt
   // opaque and semitransparent controls distinguish both errors.
-  let aliased_alpha = aliased_source.map(|source| {
-    image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
-      image::Luma([source.get_pixel(x, y).0[3]])
-    })
-  });
-  let inset = alpha_outset_mask(aliased_alpha.as_ref().unwrap_or(&alpha), rx, ry, false);
+  let inset = alpha_outset_mask(&alpha, rx, ry, false);
   if inset.as_raw().iter().all(|alpha| *alpha == 0) {
     // A completely inset-away picture contributes no mask. In particular,
     // an oversized authored radius must not allocate a huge Gaussian kernel
     // after the bounded inset has already established an empty result.
-    for pixel in image.pixels_mut() {
-      pixel.0[3] = 0;
-    }
-    return;
+    return inset;
   }
-  let blurred = if rx == ry {
+  if rx == ry {
     direct2d_gaussian_blur_alpha(&inset, rx)
   } else {
     floating_point_gaussian_blur_alpha_xy(
@@ -6766,12 +6985,6 @@ fn apply_soft_edge_with_source_on_raster(
       ry.floor().max(0.0) as usize,
       direct2d_gaussian_sigma(ry),
     )
-  };
-  for ((pixel, original_alpha), blurred_alpha) in
-    image.pixels_mut().zip(alpha.pixels()).zip(blurred.pixels())
-  {
-    pixel.0[3] =
-      ((u16::from(original_alpha.0[0]) * u16::from(blurred_alpha.0[0]) + 127) / 255) as u8;
   }
 }
 
@@ -6995,7 +7208,7 @@ fn apply_alpha_outset(image: &mut image::RgbaImage, radius_x_px: f32, radius_y_p
   }
 }
 
-pub(crate) fn office_alpha_modulate_amount(value: DrawingmlPercentageValue) -> f32 {
+pub(crate) fn office_alpha_modulate_amount(value: DrawingmlPercentageValue) -> f64 {
   // MS-OI29500 §20.1.8.6: Office wraps authored values beyond 100% while
   // retaining positive exact multiples as the schema default of 100%.
   let authored = value.as_drawingml_percent().max(0);
@@ -7005,7 +7218,7 @@ pub(crate) fn office_alpha_modulate_amount(value: DrawingmlPercentageValue) -> f
   } else {
     remainder
   };
-  office_value as f32 / 100_000.0
+  f64::from(office_value) / 100_000.0
 }
 
 pub(crate) fn color_change_tolerance(content_type: Option<&str>) -> u8 {
@@ -7035,19 +7248,17 @@ fn channel_within_tolerance(actual: u8, expected: u8, tolerance: u8) -> bool {
   actual.abs_diff(expected) <= tolerance
 }
 
-fn srgb_luminance(r: u8, g: u8, b: u8) -> u8 {
-  ((u32::from(r) * 2_126 + u32::from(g) * 7_152 + u32::from(b) * 722 + 5_000) / 10_000).min(255)
-    as u8
+fn weighted_srgb_luminance(r: u8, g: u8, b: u8) -> u32 {
+  u32::from(r) * 2_126 + u32::from(g) * 7_152 + u32::from(b) * 722
 }
 
-fn libreoffice_luminance(r: u8, g: u8, b: u8) -> u8 {
-  ((u32::from(b) * 29 + u32::from(g) * 151 + u32::from(r) * 76) >> 8) as u8
+fn srgb_luminance(r: u8, g: u8, b: u8) -> u8 {
+  ((weighted_srgb_luminance(r, g, b) + 5_000) / 10_000) as u8
 }
 
 pub(crate) fn duotone_component(luminance: u8, first: u8, second: u8) -> u8 {
-  let luminance = u16::from(luminance);
-  ((u16::from(second) * luminance / u16::from(u8::MAX))
-    + (u16::from(first) * (u16::from(u8::MAX) - luminance) / u16::from(u8::MAX))) as u8
+  let t = u32::from(luminance);
+  ((u32::from(first) * (255 - t) + u32::from(second) * t + 127) / 255) as u8
 }
 
 fn mso_brightness_contrast_component(value: u8, brightness: i32, contrast: i32) -> u8 {
@@ -7087,7 +7298,7 @@ mod tests {
         kind: ImageEffectContainerKind::Tree,
         effects: vec![ImageEffect::Reflection(effect)],
       };
-      configure_locked_canvas_text_reflection(
+      configure_baseline_text_reflection(
         &mut graph,
         ascent * 0.12,
         descent * 0.12,
@@ -7721,7 +7932,7 @@ mod tests {
           },
         );
       }
-      let ordered = super::word_shape_spatial_effect_list(&original);
+      let ordered = super::shape_spatial_effect_list(&original);
       assert_eq!(ordered.is_some(), mask != 0);
       let graph = ordered.as_ref().unwrap_or(&original);
       // The host paints reflection as an independent output surface. Including
@@ -8547,12 +8758,12 @@ mod tests {
     ] {
       let scale = (font.powf(0.7) / 72.0_f64.powf(0.7)) as f32;
       let radius_px = 10.0 * 96.0 / 72.0;
-      let glow = super::word_static_3d_effect_length_scale(radius_px, scale, 1.0);
-      let shadow = super::word_static_3d_effect_length_scale(radius_px, scale, 0.4);
+      let glow = super::fixed_output_text_effect_length_scale(radius_px, scale, 1.0);
+      let shadow = super::fixed_output_text_effect_length_scale(radius_px, scale, 0.4);
       assert!((f64::from(radius_px * glow) * 600.0 / 96.0 / 2.0 - glow_half_device).abs() < 1e-5);
       assert!((f64::from(radius_px * shadow) * 600.0 / 96.0 - shadow_device).abs() < 1e-5);
       let distance_px = 62.0 * 96.0 / 72.0;
-      let distance = super::word_static_3d_effect_length_scale(distance_px, scale, 0.4);
+      let distance = super::fixed_output_text_effect_length_scale(distance_px, scale, 0.4);
       let expected = (62.0 * 600.0 / 72.0 - 0.4) * font.powf(0.7) / 72.0_f64.powf(0.7) + 0.4;
       assert!((f64::from(distance_px * distance) * 600.0 / 96.0 - expected).abs() < 5e-5);
     }
@@ -8565,12 +8776,12 @@ mod tests {
       for scale in [0.25, 0.5, 1.0, 2.0] {
         for radius in [0.0, threshold * 0.5, threshold] {
           assert_eq!(
-            super::word_static_3d_effect_length_scale(radius, scale, floor),
+            super::fixed_output_text_effect_length_scale(radius, scale, floor),
             0.0
           );
         }
         for radius in [threshold + 0.001, 1.0, 10.0, 100.0] {
-          let actual = radius * super::word_static_3d_effect_length_scale(radius, scale, floor);
+          let actual = radius * super::fixed_output_text_effect_length_scale(radius, scale, floor);
           let expected = (radius - threshold) * scale + threshold;
           assert!((actual - expected).abs() < 2e-5);
         }
@@ -10100,6 +10311,22 @@ mod tests {
   }
 
   #[test]
+  fn powerpoint_blip_alpha_distinguishes_authored_identity_from_rounded_full_opacity() {
+    for (amount, expected) in [
+      (None, [2, 5, 6, 191]),
+      (Some(255), [1, 5, 5, 191]),
+      (Some(178), [1, 5, 5, 133]),
+    ] {
+      let mut image = image::RgbaImage::from_pixel(1, 1, image::Rgba([3, 5, 7, 191]));
+      apply_to_image(
+        &mut image,
+        &[ImageEffect::PowerPointBlipAlphaModulate(amount)],
+      );
+      assert_eq!(image.get_pixel(0, 0).0, expected);
+    }
+  }
+
+  #[test]
   fn alpha_modulate_uses_nested_effect_alpha() {
     let mut image = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 128]));
     apply_to_image(
@@ -10172,8 +10399,7 @@ mod tests {
     let original = paint.clone();
     let mut old = paint.clone();
     super::apply_soft_edge_on_raster(&mut old, 4.0, Default::default());
-    super::apply_word_shape_soft_edge_on_raster(&mut paint, &mask, 4.0, Default::default())
-      .unwrap();
+    super::apply_vector_soft_edge_on_raster(&mut paint, &mask, 4.0, Default::default()).unwrap();
     assert_eq!(paint.get_pixel(24, 18).0, [40, 80, 160, 128]);
     assert!(paint.get_pixel(8, 18).0[3] < old.get_pixel(8, 18).0[3]);
     for y in 6..31 {
@@ -10187,7 +10413,7 @@ mod tests {
     assert!(paint.pixels().all(|pixel| pixel.0[..3] == [40, 80, 160]));
     let mut invalid = original.clone();
     assert!(
-      super::apply_word_shape_soft_edge_on_raster(
+      super::apply_vector_soft_edge_on_raster(
         &mut invalid,
         &RgbaImage::new(1, 1),
         4.0,
@@ -11056,6 +11282,13 @@ mod tests {
         },
       }],
     };
+    let mut diagonal = container.clone();
+    if let [ImageEffect::OuterShadow { transform, .. }] = diagonal.effects.as_mut_slice() {
+      transform.scale_x = 1.0;
+    }
+    rotate_container_with_shape(&mut diagonal, 45.0);
+    assert!(super::simple_outer_shadow_translation(&diagonal).is_some());
+
     rotate_container_with_shape(&mut container, 90.0);
     let [
       ImageEffect::OuterShadow {
@@ -11264,6 +11497,26 @@ mod tests {
     );
     assert_eq!(image.get_pixel(0, 8).0, [10, 20, 30, 255]);
     assert_eq!(image.get_pixel(0, 9).0, [10, 20, 30, 255]);
+  }
+
+  #[test]
+  fn suppressed_soft_edge_preserves_the_effect_list_foreground() {
+    let foreground = ImageEffect::Container(ImageEffectContainer {
+      kind: ImageEffectContainerKind::Tree,
+      effects: vec![ImageEffect::SoftEdge(4.0)],
+    });
+    let mut list = ImageEffectContainer {
+      kind: ImageEffectContainerKind::Sibling,
+      effects: vec![foreground.clone()],
+    };
+    suppress_soft_edge(&mut list);
+    assert!(list.effects.is_empty());
+
+    list.effects = vec![ImageEffect::Grayscale, foreground];
+    suppress_soft_edge(&mut list);
+    let backdrop = unchanged_foreground_backdrop(&list).unwrap();
+    assert_eq!(backdrop.effects, vec![ImageEffect::Grayscale]);
+    assert!(!list.is_identity());
   }
 
   #[test]

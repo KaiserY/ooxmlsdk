@@ -18,7 +18,10 @@ impl Bands {
     let Some(border) = border else {
       return Some(Self::default());
     };
-    if border.compound_pattern == BorderCompoundPattern::ThinThickThinSmallGap {
+    if matches!(
+      border.compound_pattern,
+      BorderCompoundPattern::ThinThickThinSmallGap | BorderCompoundPattern::ThinThickThinMediumGap
+    ) {
       if border.shadow
         || border.relief.is_some()
         || !border.width_pt.is_finite()

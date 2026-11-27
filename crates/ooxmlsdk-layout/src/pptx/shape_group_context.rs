@@ -15,7 +15,6 @@ use super::drawingml::shape::{
 use super::drawingml::shape_properties::EffectProperties;
 use super::drawingml::text_body::{TextBody, TextRun, TextRunKind};
 use super::shape::PptShape;
-use super::shape_context::PPTShapeContext;
 use super::slide::{
   ActiveXControlRecord, ShapeLocation, SlidePersist, active_x_wmf_external_header,
   normalize_vml_shape_id,
@@ -25,6 +24,7 @@ use super::slide::{
 pub(crate) struct PPTShapeGroupContext {
   shape_location: ShapeLocation,
   graphic_shape: Option<PptShape>,
+  pub(super) ole_fallbacks: std::collections::HashMap<u32, p::OleObject>,
 }
 
 impl PPTShapeGroupContext {
@@ -32,6 +32,7 @@ impl PPTShapeGroupContext {
     Self {
       shape_location,
       graphic_shape: None,
+      ole_fallbacks: Default::default(),
     }
   }
 
@@ -194,13 +195,22 @@ impl PPTShapeGroupContext {
       .as_ref()
       .is_some_and(|value| value.as_bool());
     if let Some(placeholder) = &application_properties.placeholder_shape {
-      PPTShapeContext::new(&mut shape).on_create_context(slide_persist, placeholder);
+      shape.apply_placeholder(slide_persist, placeholder, true);
     }
     apply_application_media(&mut shape.shape, slide_persist, application_properties);
-    apply_transform_2d(
-      &mut shape.shape,
-      source.shape_properties.transform2_d.as_deref(),
-    );
+    let transform = source.shape_properties.transform2_d.as_deref();
+    apply_transform_2d(&mut shape.shape, transform);
+    if self.shape_location == ShapeLocation::Slide
+      && !slide_persist.is_notes
+      && application_properties.placeholder_shape.is_some()
+      && shape.shape.placeholder.is_none()
+      && transform.is_none_or(|transform| transform.extents.is_none())
+    {
+      // An unmatched placeholder without authored bounds has no shape to
+      // display. Treating the missing frame as zero width breaks and emits
+      // the original text even though Office has no output for that object.
+      shape.shape.hidden = true;
+    }
     if source
       .use_background_fill
       .is_some_and(|value| value.as_bool())
@@ -218,7 +228,7 @@ impl PPTShapeGroupContext {
     }
     if let Some(text_body) = &source.text_body {
       let mut text_body = TextBody::from_pml(text_body);
-      // PPTShapeContext clones the matched layout/master placeholder before
+      // Import clones the matched layout/master placeholder before
       // parsing the local p:txBody. Preserve that presentation-specific
       // ancestor before consulting generic DrawingML object defaults;
       // otherwise a theme spDef such as anchor="t" masks a title
@@ -342,13 +352,15 @@ impl PPTShapeGroupContext {
       .application_non_visual_drawing_properties
       .placeholder_shape
     {
-      apply_graphic_placeholder(&mut shape, slide_persist, placeholder);
+      shape.apply_placeholder(slide_persist, placeholder, false);
     }
     apply_presentation_transform(&mut shape.shape, &frame.transform);
+    let fallback = shape.shape.id.and_then(|id| self.ole_fallbacks.remove(&id));
     GraphicalObjectFrameContext.dispatch_graphic_data(
       &frame.graphic.graphic_data,
       slide_persist,
       &mut shape.shape,
+      fallback.as_ref(),
     );
     self.graphic_shape = Some(shape);
     self.import_ext_drawings();
@@ -403,7 +415,7 @@ impl PPTShapeGroupContext {
       .application_non_visual_drawing_properties
       .placeholder_shape
     {
-      apply_graphic_placeholder(&mut shape, slide_persist, placeholder);
+      shape.apply_placeholder(slide_persist, placeholder, false);
     }
     apply_application_media(
       &mut shape.shape,
@@ -431,7 +443,7 @@ impl PPTShapeGroupContext {
           blip.embed.clone(),
           blip.link.clone(),
           blip.compression_state,
-          image_crop_from_source_rectangle(blip_fill.source_rectangle.as_ref()),
+          picture_source_crop(blip_fill),
           blip.blip_choice.clone(),
           image_resource,
         );
@@ -476,21 +488,6 @@ impl PPTShapeGroupContext {
       shape.shape.keep_diagram_drawing();
     }
   }
-}
-
-fn apply_graphic_placeholder(
-  shape: &mut PptShape,
-  slide_persist: &mut SlidePersist,
-  placeholder: &p::PlaceholderShape,
-) {
-  // bUseText=false for graphic placeholders so prompt text is not inherited by
-  // real charts/tables/pictures/media.
-  shape.shape.sub_type = Some(placeholder.r#type.unwrap_or(p::PlaceholderValues::Object));
-  if placeholder.index != Some(u32::MAX) {
-    shape.shape.sub_type_index = placeholder.index;
-    shape.inherit_placeholder_type_by_index(slide_persist);
-  }
-  shape.apply_graphic_placeholder_reference(slide_persist);
 }
 
 fn apply_non_visual_drawing_properties(
@@ -688,24 +685,22 @@ pub(crate) fn apply_shape_properties(shape: &mut Shape, properties: &p::ShapePro
   shape.shape3d = properties.shape3_d_type.as_deref().cloned();
 }
 
-fn image_crop_from_source_rectangle(rect: Option<&a::SourceRectangle>) -> ImageCrop {
-  let Some(rect) = rect else {
+pub(super) fn picture_source_crop(fill: &p::BlipFill) -> ImageCrop {
+  let Some(rect) = &fill.source_rectangle else {
     return ImageCrop::default();
   };
-  // CropQuotientsFromSrcRect clamps negative srcRect edges to zero before
-  // deriving crop quotients.
-  let left = drawingml_percent_ratio(rect.left.as_ref()).max(0.0);
-  let top = drawingml_percent_ratio(rect.top.as_ref()).max(0.0);
-  let right = drawingml_percent_ratio(rect.right.as_ref()).max(0.0);
-  let bottom = drawingml_percent_ratio(rect.bottom.as_ref()).max(0.0);
-  if left + right >= 1.0 || top + bottom >= 1.0 {
-    return ImageCrop::default();
-  }
+  // MS-OI29500 §2.1.1307 assigns source outsets to stretched blips.
+  // A tiled brush owns its cell geometry separately from the picture frame.
+  let stretched = matches!(fill.blip_fill_choice, Some(p::BlipFillChoice::Stretch(_)));
+  let edge = |value| {
+    let ratio = drawingml_percent_ratio(value);
+    if stretched { ratio } else { ratio.max(0.0) }
+  };
   ImageCrop {
-    left,
-    top,
-    right,
-    bottom,
+    left: edge(rect.left.as_ref()),
+    top: edge(rect.top.as_ref()),
+    right: edge(rect.right.as_ref()),
+    bottom: edge(rect.bottom.as_ref()),
   }
 }
 
@@ -745,7 +740,7 @@ fn import_fill_properties(choice: &p::ShapePropertiesChoice2) -> Option<FillProp
       placeholder_color: None,
     }),
     p::ShapePropertiesChoice2::BlipFill(fill) => Some(FillProperties {
-      kind: FillKind::Blip(fill.clone()),
+      kind: FillKind::bitmap(fill),
       placeholder_color: None,
     }),
     p::ShapePropertiesChoice2::PatternFill(fill) => Some(FillProperties {
@@ -776,7 +771,7 @@ fn import_group_fill_properties(
       placeholder_color: None,
     }),
     p::GroupShapePropertiesChoice::BlipFill(fill) => Some(FillProperties {
-      kind: FillKind::Blip(fill.clone()),
+      kind: FillKind::bitmap(fill),
       placeholder_color: None,
     }),
     p::GroupShapePropertiesChoice::PatternFill(fill) => Some(FillProperties {
@@ -869,7 +864,7 @@ fn apply_transform_fields(
 ) {
   if let Some(rotation) = rotation {
     // keeps DrawingML rotation as shape transform state before rendering.
-    shape.rotation = rotation as f32 / 60_000.0;
+    shape.rotation = f64::from(rotation) / 60_000.0;
   }
   shape.flip_h = horizontal_flip.is_some_and(|value| value.as_bool());
   shape.flip_v = vertical_flip.is_some_and(|value| value.as_bool());

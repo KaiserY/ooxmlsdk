@@ -1,5 +1,5 @@
 #[cfg(feature = "parts")]
-use crate::parts::graph::{PartType, Placement, Source};
+use crate::parts::graph::{PartType, Placement, RelationshipSource, Source};
 
 #[cfg(feature = "parts")]
 pub enum OptionalPartKind {}
@@ -181,6 +181,29 @@ impl PartConstraint {
       max_occurs_great_than_one,
     }
   }
+}
+
+/// Static facts about one part kind: the run-time form of [`SdkPartDescriptor`].
+///
+/// Obtain one with [`PartKind::descriptor`](crate::parts::PartKind::descriptor).
+#[cfg(feature = "parts")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PartDescriptor {
+  /// The kind this descriptor belongs to.
+  pub kind: crate::parts::PartKind,
+  /// Relationship type of the kind; empty for `ExtendedPart`.
+  pub relationship_type: &'static str,
+  /// Directory prefix used when a part of this kind gets a new path.
+  pub path_prefix: &'static str,
+  /// Fixed content type of the kind. Empty for `ExtendedPart` and for kinds
+  /// whose content type depends on the package or on the caller, such as
+  /// main parts, `ImagePart` and `ThumbnailPart`.
+  pub content_type: &'static str,
+  /// File name stem used when a part of this kind gets a new path.
+  pub target_name: &'static str,
+  /// Default file extension, with the leading dot; may be empty.
+  pub extension: &'static str,
 }
 
 #[cfg(feature = "parts")]
@@ -2272,6 +2295,267 @@ impl<T> std::ops::Deref for RelatedPart<'_, T> {
   #[inline]
   fn deref(&self) -> &Self::Target {
     &self.part
+  }
+}
+
+/// Options for [`PartParent::add_new_part`].
+///
+/// Each field that is `None` falls back to the value that the typed
+/// `add_new_part*` methods use for the same child kind.
+///
+/// The struct is `#[non_exhaustive]`: start from `NewPartOptions::default()`
+/// and set the fields that differ.
+#[cfg(feature = "parts")]
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct NewPartOptions {
+  /// Content type of the new part. `None` uses the descriptor's content type;
+  /// for a package parent whose descriptor has none (a main part), the
+  /// package's preferred or default main-part content type.
+  ///
+  /// A kind that has no fixed content type and is not a main part under a
+  /// package parent (`ImagePart` and `ThumbnailPart`, for example) needs one,
+  /// whatever the parent. Without it the storage rejects the empty content
+  /// type with a `CommonError`, as the typed methods do.
+  pub content_type: Option<std::borrow::Cow<'static, str>>,
+  /// File extension of the new part, with the leading dot. `None` uses the
+  /// descriptor's extension. It cannot be combined with `path`.
+  pub extension: Option<std::borrow::Cow<'static, str>>,
+  /// Explicit part path. Only a part parent accepts it, and not together with
+  /// `extension`.
+  pub path: Option<String>,
+  /// Target naming mode. Only a package parent accepts `Fixed`.
+  pub target_mode: crate::common::NewPartTargetMode,
+}
+
+/// A package or a part, chosen at run time, that owns child-part relationships.
+///
+/// The typed `SdkPackage` and `SdkPart` methods take the child part type as a
+/// type parameter, and the `SdkPart` ones also depend on the parent's own type.
+/// `PartParent` offers the same child-part operations for a parent and a child
+/// that are known only as values: the parent is `Package` or a [`PartRef`],
+/// and the child is a [`PartRef`] or a [`PartKind`]. Each method has the same
+/// effect as the typed method named in its documentation; where they differ,
+/// that method's documentation says so.
+///
+/// To delete a child, get its relationship id with
+/// [`id_of_part`](Self::id_of_part), then call `delete_part_by_id` on the
+/// parent's concrete type: the package, or the handle inside the [`PartRef`]
+/// variant. `delete_part_by_id` does not take a child type, so one `match` on
+/// the parent is enough. These are the steps of the typed `delete_part`.
+///
+/// [`PartRef`]: crate::parts::PartRef
+/// [`PartKind`]: crate::parts::PartKind
+#[cfg(feature = "parts")]
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum PartParent<'a> {
+  /// The package itself (its package-level relationships).
+  Package,
+  /// A part inside the package.
+  Part(&'a crate::parts::PartRef),
+}
+
+#[cfg(feature = "parts")]
+impl<'a> From<&'a crate::parts::PartRef> for PartParent<'a> {
+  #[inline]
+  fn from(part: &'a crate::parts::PartRef) -> Self {
+    Self::Part(part)
+  }
+}
+
+#[cfg(feature = "parts")]
+impl<'a> PartParent<'a> {
+  fn source(self) -> RelationshipSource<'a> {
+    match self {
+      Self::Package => RelationshipSource::Package,
+      Self::Part(part) => RelationshipSource::Part(part),
+    }
+  }
+
+  /// Returns the relationship id that the next added relationship would get.
+  ///
+  /// Typed equivalents: `SdkPart::next_relationship_id`, and
+  /// `SdkPackage::relationships(..).next_relationship_id()` for the package.
+  pub fn next_relationship_id<P: SdkPackage>(
+    self,
+    package: &P,
+  ) -> Result<String, crate::common::SdkError> {
+    self.source().next_relationship_id(package)
+  }
+
+  /// Lists the child-part relationships of this parent, with the child as a
+  /// [`PartRef`](crate::parts::PartRef).
+  ///
+  /// `kind` keeps only children of that kind. `relationship_type` keeps only
+  /// relationships whose type matches it, including the strict and Office 2007
+  /// aliases that the typed methods accept. `None` for either disables that
+  /// filter, so `(None, None)` lists every child. A parent that no longer
+  /// resolves has no children.
+  ///
+  /// Typed equivalents, with `d = kind.descriptor()`:
+  ///
+  /// - `get_parts_of_type::<T>`, and `SdkPackage::related_parts_of_type::<T>`:
+  ///   `(Some(kind), None)`.
+  /// - `SdkPart::child_related_parts_of_type::<T>`, `related_part(s)_of_type`:
+  ///   `(Some(kind), Some(d.relationship_type))`.
+  /// - `SdkPart::child_(related_)part(s)_by_relationship_type::<T>(rt)`:
+  ///   `(Some(kind), Some(rt))`.
+  pub fn related_parts<'b, P: SdkPackage>(
+    self,
+    package: &'b P,
+    kind: Option<crate::parts::PartKind>,
+    relationship_type: Option<&'b str>,
+  ) -> impl Iterator<Item = RelatedPart<'b, crate::parts::PartRef>> + use<'b, P> {
+    self
+      .source()
+      .related_parts(package, kind.map(PartType), relationship_type)
+  }
+
+  /// Returns the first relationship id that points at `part`.
+  ///
+  /// Typed equivalent: `get_id_of_part`.
+  pub fn id_of_part<'b, P: SdkPackage>(
+    self,
+    package: &'b P,
+    part: &crate::parts::PartRef,
+  ) -> Result<&'b str, crate::common::SdkError> {
+    self.source().get_id_of_part(package, part)
+  }
+
+  /// Changes the id of the one relationship that points at `part` and returns
+  /// the old id. Fails with `AmbiguousPartRelationship` if several do.
+  ///
+  /// Typed equivalent: `change_id_of_part`.
+  pub fn change_id_of_part<P: SdkPackage>(
+    self,
+    package: &mut P,
+    part: &crate::parts::PartRef,
+    new_relationship_id: impl Into<String>,
+  ) -> Result<String, crate::common::SdkError> {
+    let new_relationship_id = new_relationship_id.into();
+    self
+      .source()
+      .change_id_of_part(package, part, &new_relationship_id)
+  }
+
+  /// Adds a relationship from this parent to `part`, which must already be in
+  /// the package, and returns the relationship id.
+  ///
+  /// Typed equivalents: `create_relationship_to_part_with_id` and
+  /// `add_part_with_id`. They differ only in what they return.
+  pub fn create_relationship_to_part_with_id<P: SdkPackage>(
+    self,
+    package: &mut P,
+    part: &crate::parts::PartRef,
+    relationship_id: impl Into<String>,
+  ) -> Result<String, crate::common::SdkError> {
+    let relationship_id = relationship_id.into();
+    self
+      .source()
+      .create_relationship_to_part(package, part, Some(&relationship_id))
+  }
+
+  /// Like [`create_relationship_to_part_with_id`](Self::create_relationship_to_part_with_id),
+  /// but returns the existing relationship id when this parent already points
+  /// at `part`, and otherwise uses the next free id.
+  ///
+  /// Typed equivalents: `create_relationship_to_part` and `add_part`.
+  pub fn create_relationship_to_part<P: SdkPackage>(
+    self,
+    package: &mut P,
+    part: &crate::parts::PartRef,
+  ) -> Result<String, crate::common::SdkError> {
+    self
+      .source()
+      .create_relationship_to_part(package, part, None)
+  }
+
+  /// Creates a new empty part of `kind` under this parent.
+  ///
+  /// The returned handle has `kind`, even if the package would classify the new
+  /// part differently, as with the typed methods. `ExtendedPart` fails in the
+  /// same way as the typed `add_new_part::<ExtendedPart>`; use
+  /// `add_extended_part` to add one.
+  ///
+  /// Typed equivalents: `add_new_part`, `add_new_part_auto_id`,
+  /// `add_new_part_with_content_type`, `add_new_part_with_content_type_and_extension`,
+  /// `add_new_part_with_content_type_and_path`, `add_new_part_with_target_mode`
+  /// and the `_auto_id` forms (take the id from
+  /// [`next_relationship_id`](Self::next_relationship_id)).
+  ///
+  /// # Errors
+  ///
+  /// These combinations in `options` have no typed counterpart and fail with
+  /// a `CommonError`:
+  ///
+  /// - `path` with a package parent;
+  /// - `target_mode` `Fixed` with a part parent;
+  /// - `path` together with `extension`.
+  ///
+  /// The last check runs before the parent is resolved, so it is reported even
+  /// if the parent part is stale.
+  pub fn add_new_part<P: SdkPackage>(
+    self,
+    package: &mut P,
+    kind: crate::parts::PartKind,
+    relationship_id: impl Into<String>,
+    options: NewPartOptions,
+  ) -> Result<crate::parts::PartRef, crate::common::SdkError> {
+    if options.path.is_some() && options.extension.is_some() {
+      return Err(crate::common::SdkError::CommonError(
+        "an explicit part path cannot be combined with an extension".to_string(),
+      ));
+    }
+    let parent_slot = match self {
+      Self::Package => None,
+      Self::Part(part) => Some(
+        part
+          .part_key()
+          .resolve(crate::sdk::SdkPackage::storage(package))?,
+      ),
+    };
+    if parent_slot.is_none() && options.path.is_some() {
+      return Err(crate::common::SdkError::CommonError(
+        "an explicit part path is only supported for children of a part".to_string(),
+      ));
+    }
+    if parent_slot.is_some() && options.target_mode == crate::common::NewPartTargetMode::Fixed {
+      return Err(crate::common::SdkError::CommonError(
+        "the fixed target mode is only supported for children of the package".to_string(),
+      ));
+    }
+    let placement = match parent_slot {
+      None => Placement::Package(options.target_mode),
+      Some(slot) => Placement::Child(slot, options.path.as_deref()),
+    };
+    let slot = placement.create(
+      package,
+      PartType(kind),
+      options.content_type.as_deref(),
+      options.extension.as_deref(),
+      Some(relationship_id.into()),
+    )?;
+    Ok(crate::parts::PartRef::from_part_slot(package, slot).expect("created part"))
+  }
+
+  /// Adds `part`, which lives in `source_package`, under this parent and
+  /// returns the handle in `package`. A part from another package is copied
+  /// with the parts it references.
+  ///
+  /// Typed equivalent: `add_part_from_package_with_id`. For the auto-id form
+  /// take the id from [`next_relationship_id`](Self::next_relationship_id).
+  pub fn add_part_from_package_with_id<P: SdkPackage, S: SdkPackage>(
+    self,
+    package: &mut P,
+    source_package: &S,
+    part: &crate::parts::PartRef,
+    relationship_id: impl Into<String>,
+  ) -> Result<crate::parts::PartRef, crate::common::SdkError> {
+    let relationship_id = relationship_id.into();
+    self
+      .source()
+      .add_part_from_package(package, source_package, part, Some(&relationship_id))
   }
 }
 
@@ -5155,6 +5439,12 @@ where
     )
   }
 }
+
+#[cfg(all(test, feature = "parts"))]
+mod characterization_tests;
+
+#[cfg(all(test, feature = "parts"))]
+mod part_parent_tests;
 
 #[cfg(all(test, feature = "mce"))]
 mod tests {

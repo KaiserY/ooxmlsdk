@@ -7,6 +7,9 @@
 - Package main parts now use the selected document type, including Visio
   templates and stencils. Variable-content children such as thumbnails require
   their own MIME. Failed cross-package imports leave the destination intact.
+- Added `PartParent` and `NewPartOptions` for child-part operations chosen at
+  run time. `PartKind::descriptor` and `PartRef::kind` expose the same part
+  metadata the typed API uses.
 
 ## 0.15.0
 

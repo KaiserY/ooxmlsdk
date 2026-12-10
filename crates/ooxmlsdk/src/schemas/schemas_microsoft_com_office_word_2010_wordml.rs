@@ -488,20 +488,20 @@ pub struct RunConflictInsertion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -605,20 +605,20 @@ pub struct RunConflictDeletion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -722,20 +722,20 @@ pub struct ConflictInsertion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the ConflictDeletion Class.
@@ -754,20 +754,20 @@ pub struct ConflictDeletion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlConflictInsertionRangeStart Class.
@@ -786,20 +786,20 @@ pub struct CustomXmlConflictInsertionRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlConflictDeletionRangeStart Class.
@@ -818,20 +818,20 @@ pub struct CustomXmlConflictDeletionRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the Tint Class.
@@ -840,14 +840,14 @@ pub struct CustomXmlConflictDeletionRangeStart {
 pub struct Tint {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub val: crate::simple_type::Int32Value,
 }
 /// Defines the Shade Class.
@@ -856,14 +856,14 @@ pub struct Tint {
 pub struct Shade {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub val: crate::simple_type::Int32Value,
 }
 /// Defines the Alpha Class.
@@ -872,14 +872,14 @@ pub struct Shade {
 pub struct Alpha {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub val: crate::simple_type::Int32Value,
 }
 /// Defines the HueModulation Class.
@@ -888,13 +888,13 @@ pub struct Alpha {
 pub struct HueModulation {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub val: crate::simple_type::Int32Value,
 }
 /// Defines the Saturation Class.
@@ -951,7 +951,7 @@ pub struct LuminanceModulation {
 pub struct RgbColorModelHex {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 3u32, max = 3u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 3u32, max = 3u32)]]
   pub val: crate::simple_type::HexBinaryValue,
   #[sdk(
         choice(
@@ -998,14 +998,14 @@ pub struct SchemeColor {
 pub struct LinearShadeProperties {
   /// ang
   #[sdk(attr(qname = "w14:ang"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub angle: Option<crate::simple_type::Int32Value>,
   /// scaled
   #[sdk(attr(qname = "w14:scaled"))]
@@ -1063,13 +1063,13 @@ pub struct PresetLineDashProperties {
 pub struct LineJoinMiterProperties {
   /// lim
   #[sdk(attr(qname = "w14:lim"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub limit: Option<crate::simple_type::Int32Value>,
 }
 /// Defines the Glow Class.
@@ -1078,14 +1078,14 @@ pub struct LineJoinMiterProperties {
 pub struct Glow {
   /// rad
   #[sdk(attr(qname = "w14:rad"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub glow_radius: Option<crate::simple_type::Int64Value>,
   #[sdk(
         choice(
@@ -1101,36 +1101,36 @@ pub struct Glow {
 pub struct Shadow {
   /// blurRad
   #[sdk(attr(qname = "w14:blurRad"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub blur_radius: Option<crate::simple_type::Int64Value>,
   /// dist
   #[sdk(attr(qname = "w14:dist"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub distance_from_text: Option<crate::simple_type::Int64Value>,
   /// dir
   #[sdk(attr(qname = "w14:dir"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub direction_angle: Option<crate::simple_type::Int32Value>,
   /// sx
   #[sdk(attr(qname = "w14:sx"))]
@@ -1140,25 +1140,25 @@ pub struct Shadow {
   pub vertical_scaling_factor: Option<crate::simple_type::Int32Value>,
   /// kx
   #[sdk(attr(qname = "w14:kx"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-5400000",
-    max = "5400000",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-5400000",
+        max = "5400000",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
   pub horizontal_skew_angle: Option<crate::simple_type::Int32Value>,
   /// ky
   #[sdk(attr(qname = "w14:ky"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-5400000",
-    max = "5400000",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-5400000",
+        max = "5400000",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
   pub vertical_skew_angle: Option<crate::simple_type::Int32Value>,
   /// algn
   #[sdk(attr(qname = "w14:algn"))]
@@ -1177,91 +1177,91 @@ pub struct Shadow {
 pub struct Reflection {
   /// blurRad
   #[sdk(attr(qname = "w14:blurRad"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub blur_radius: Option<crate::simple_type::Int64Value>,
   /// stA
   #[sdk(attr(qname = "w14:stA"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub starting_opacity: Option<crate::simple_type::Int32Value>,
   /// stPos
   #[sdk(attr(qname = "w14:stPos"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub start_position: Option<crate::simple_type::Int32Value>,
   /// endA
   #[sdk(attr(qname = "w14:endA"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub ending_opacity: Option<crate::simple_type::Int32Value>,
   /// endPos
   #[sdk(attr(qname = "w14:endPos"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub end_position: Option<crate::simple_type::Int32Value>,
   /// dist
   #[sdk(attr(qname = "w14:dist"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub distance_from_text: Option<crate::simple_type::Int64Value>,
   /// dir
   #[sdk(attr(qname = "w14:dir"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub direction_angle: Option<crate::simple_type::Int32Value>,
   /// fadeDir
   #[sdk(attr(qname = "w14:fadeDir"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub fade_direction: Option<crate::simple_type::Int32Value>,
   /// sx
   #[sdk(attr(qname = "w14:sx"))]
@@ -1271,25 +1271,25 @@ pub struct Reflection {
   pub vertical_scaling_factor: Option<crate::simple_type::Int32Value>,
   /// kx
   #[sdk(attr(qname = "w14:kx"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-5400000",
-    max = "5400000",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-5400000",
+        max = "5400000",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
   pub horizontal_skew_angle: Option<crate::simple_type::Int32Value>,
   /// ky
   #[sdk(attr(qname = "w14:ky"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-5400000",
-    max = "5400000",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-5400000",
+        max = "5400000",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
   pub vertical_skew_angle: Option<crate::simple_type::Int32Value>,
   /// algn
   #[sdk(attr(qname = "w14:algn"))]
@@ -1301,14 +1301,14 @@ pub struct Reflection {
 pub struct TextOutlineEffect {
   /// w
   #[sdk(attr(qname = "w14:w"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "20116800",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "20116800",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub line_width: Option<crate::simple_type::Int32Value>,
   /// cap
   #[sdk(attr(qname = "w14:cap"))]
@@ -1369,29 +1369,29 @@ pub struct Scene3D {
 pub struct Properties3D {
   /// extrusionH
   #[sdk(attr(qname = "w14:extrusionH"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub extrusion_height: Option<crate::simple_type::Int64Value>,
   /// contourW
   #[sdk(attr(qname = "w14:contourW"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub contour_width: Option<crate::simple_type::Int64Value>,
   /// prstMaterial
   #[sdk(attr(qname = "w14:prstMaterial"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub preset_material_type: Option<PresetMaterialTypeValues>,
   /// Defines the BevelTop Class.
   #[sdk(child(qname = "w14:bevelT"))]
@@ -1476,7 +1476,7 @@ pub struct Checked {
 pub struct ContentPart {
   /// bwMode
   #[sdk(attr(qname = "w14:bwMode"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub black_white_mode: Option<crate::schemas::a::BlackWhiteModeValues>,
   /// id
   #[sdk(attr(qname = "r:id"))]
@@ -1498,7 +1498,7 @@ pub struct ContentPart {
 pub struct DocumentId {
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub val: crate::simple_type::HexBinaryValue,
 }
 /// Defines the CustomXmlConflictInsertionRangeEnd Class.
@@ -1507,20 +1507,20 @@ pub struct DocumentId {
 pub struct CustomXmlConflictInsertionRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlConflictDeletionRangeEnd Class.
@@ -1529,20 +1529,20 @@ pub struct CustomXmlConflictInsertionRangeEnd {
 pub struct CustomXmlConflictDeletionRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the DefaultImageDpi Class.
@@ -1573,14 +1573,14 @@ pub struct SdtContentCheckBox {
 pub struct GradientStop {
   /// pos
   #[sdk(attr(qname = "w14:pos"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub stop_position: crate::simple_type::Int32Value,
   #[sdk(
         choice(
@@ -1621,36 +1621,36 @@ pub struct GradientStopList {
 pub struct SphereCoordinates {
   /// lat
   #[sdk(attr(qname = "w14:lat"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub lattitude: crate::simple_type::Int32Value,
   /// lon
   #[sdk(attr(qname = "w14:lon"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub longitude: crate::simple_type::Int32Value,
   /// rev
   #[sdk(attr(qname = "w14:rev"))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    min = "0",
-    max = "21600000",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        min = "0",
+        max = "21600000",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
   pub revolution: crate::simple_type::Int32Value,
 }
 /// Defines the Camera Class.
@@ -1659,7 +1659,7 @@ pub struct SphereCoordinates {
 pub struct Camera {
   /// prst
   #[sdk(attr(qname = "w14:prst"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub preset_camera_type: PresetCameraTypeValues,
 }
 /// Defines the LightRig Class.
@@ -1668,11 +1668,11 @@ pub struct Camera {
 pub struct LightRig {
   /// rig
   #[sdk(attr(qname = "w14:rig"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub light_rig_type: LightRigTypeValues,
   /// dir
   #[sdk(attr(qname = "w14:dir"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub light_direction_type: LightRigDirectionValues,
   /// Defines the SphereCoordinates Class.
   #[sdk(child(qname = "w14:rot"))]
@@ -1684,29 +1684,29 @@ pub struct LightRig {
 pub struct BevelTop {
   /// w
   #[sdk(attr(qname = "w14:w"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub width: Option<crate::simple_type::Int64Value>,
   /// h
   #[sdk(attr(qname = "w14:h"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub height: Option<crate::simple_type::Int64Value>,
   /// prst
   #[sdk(attr(qname = "w14:prst"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub preset_profile_type: Option<BevelPresetTypeValues>,
 }
 /// Defines the BevelBottom Class.
@@ -1715,29 +1715,29 @@ pub struct BevelTop {
 pub struct BevelBottom {
   /// w
   #[sdk(attr(qname = "w14:w"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub width: Option<crate::simple_type::Int64Value>,
   /// h
   #[sdk(attr(qname = "w14:h"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "2147483647",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "2147483647",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub height: Option<crate::simple_type::Int64Value>,
   /// prst
   #[sdk(attr(qname = "w14:prst"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub preset_profile_type: Option<BevelPresetTypeValues>,
 }
 /// Defines the ExtrusionColor Class.
@@ -1784,7 +1784,7 @@ pub struct CheckedState {
   pub font: Option<crate::simple_type::StringValue>,
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 2u32, max = 2u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 2u32, max = 2u32)]]
   pub val: Option<crate::simple_type::HexBinaryValue>,
 }
 /// Defines the UncheckedState Class.
@@ -1796,7 +1796,7 @@ pub struct UncheckedState {
   pub font: Option<crate::simple_type::StringValue>,
   /// val
   #[sdk(attr(qname = "w14:val"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 2u32, max = 2u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 2u32, max = 2u32)]]
   pub val: Option<crate::simple_type::HexBinaryValue>,
 }
 /// Defines the NonVisualDrawingProperties Class.

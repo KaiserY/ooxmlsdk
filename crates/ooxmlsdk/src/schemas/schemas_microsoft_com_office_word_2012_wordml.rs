@@ -20,14 +20,14 @@ pub enum SdtAppearance {
 pub struct Color {
   /// Run Content Color
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 2u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub val: crate::simple_type::StringValue,
   /// Run Content Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -142,12 +142,12 @@ pub struct DoNotAllowInsertDeleteSection {
 pub struct PersistentDocumentId {
   /// val
   #[sdk(attr(qname = "w15:val"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub w15_val: Option<crate::simple_type::StringValue>,
 }
 /// Defines the FootnoteColumns Class.
@@ -164,11 +164,11 @@ pub struct FootnoteColumns {
 pub struct CommentEx {
   /// paraId
   #[sdk(attr(qname = "w15:paraId"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub para_id: crate::simple_type::HexBinaryValue,
   /// paraIdParent
   #[sdk(attr(qname = "w15:paraIdParent"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub para_id_parent: Option<crate::simple_type::HexBinaryValue>,
   /// done
   #[sdk(attr(qname = "w15:done"))]

@@ -145,18 +145,16 @@ pub struct ColorStyle {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   /// meth
   #[sdk(attr(qname = ":meth"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["cycle",
-            "withinLinear",
-            "acrossLinear",
-            "withinLinearReversed",
-            "acrossLinearReversed"]
-        )
-    )]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["cycle",
+        "withinLinear",
+        "acrossLinear",
+        "withinLinearReversed",
+        "acrossLinearReversed"]
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub method: crate::simple_type::StringValue,
   /// id
   #[sdk(attr(qname = ":id"))]
@@ -336,9 +334,9 @@ pub struct OfficeArtExtensionList {
 pub struct StyleColor {
   /// val
   #[sdk(attr(qname = ":val"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub val: Option<crate::simple_type::StringValue>,
   #[sdk(
         choice(

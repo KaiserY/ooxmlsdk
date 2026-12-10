@@ -2070,20 +2070,20 @@ pub struct CellInsertion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Table Cell Deletion.
@@ -2102,20 +2102,20 @@ pub struct CellDeletion {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlInsRangeStart Class.
@@ -2134,20 +2134,20 @@ pub struct CustomXmlInsRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlDelRangeStart Class.
@@ -2166,20 +2166,20 @@ pub struct CustomXmlDelRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlMoveFromRangeStart Class.
@@ -2198,20 +2198,20 @@ pub struct CustomXmlMoveFromRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlMoveToRangeStart Class.
@@ -2230,20 +2230,20 @@ pub struct CustomXmlMoveToRangeStart {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Inserted Paragraph.
@@ -2262,20 +2262,20 @@ pub struct Inserted {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Deleted Paragraph.
@@ -2294,20 +2294,20 @@ pub struct Deleted {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Move Source Paragraph.
@@ -2326,20 +2326,20 @@ pub struct MoveFrom {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Move Destination Paragraph.
@@ -2358,20 +2358,20 @@ pub struct MoveTo {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Vertically Merged/Split Table Cells.
@@ -2396,20 +2396,20 @@ pub struct CellMerge {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the BookmarkStart Class.
@@ -2431,20 +2431,20 @@ pub struct BookmarkStart {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the BookmarkEnd Class.
@@ -2456,20 +2456,20 @@ pub struct BookmarkEnd {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CommentRangeStart Class.
@@ -2481,20 +2481,20 @@ pub struct CommentRangeStart {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CommentRangeEnd Class.
@@ -2506,20 +2506,20 @@ pub struct CommentRangeEnd {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the MoveFromRangeEnd Class.
@@ -2531,20 +2531,20 @@ pub struct MoveFromRangeEnd {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the MoveToRangeEnd Class.
@@ -2556,20 +2556,20 @@ pub struct MoveToRangeEnd {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the MoveFromRangeStart Class.
@@ -2597,20 +2597,20 @@ pub struct MoveFromRangeStart {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the MoveToRangeStart Class.
@@ -2638,20 +2638,20 @@ pub struct MoveToRangeStart {
   pub displaced_by_custom_xml: Option<DisplacedByCustomXmlValues>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlInsRangeEnd Class.
@@ -2660,20 +2660,20 @@ pub struct MoveToRangeStart {
 pub struct CustomXmlInsRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlDelRangeEnd Class.
@@ -2682,20 +2682,20 @@ pub struct CustomXmlInsRangeEnd {
 pub struct CustomXmlDelRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlMoveFromRangeEnd Class.
@@ -2704,20 +2704,20 @@ pub struct CustomXmlDelRangeEnd {
 pub struct CustomXmlMoveFromRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the CustomXmlMoveToRangeEnd Class.
@@ -2726,20 +2726,20 @@ pub struct CustomXmlMoveFromRangeEnd {
 pub struct CustomXmlMoveToRangeEnd {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Comment Content Reference Mark.
@@ -2748,20 +2748,20 @@ pub struct CustomXmlMoveToRangeEnd {
 pub struct CommentReference {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Defines the ParagraphStyleId Class.
@@ -4473,13 +4473,17 @@ pub struct FrameProperties {
   pub lines: Option<crate::simple_type::Int32Value>,
   /// Frame Width
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub width: Option<crate::simple_type::TwipsMeasureValue>,
   /// Frame Height
   #[sdk(attr(qname = "w:h"))]
@@ -4487,23 +4491,31 @@ pub struct FrameProperties {
   pub height: Option<crate::simple_type::TwipsMeasureValue>,
   /// Vertical Frame Padding
   #[sdk(attr(qname = "w:vSpace"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub vertical_space: Option<crate::simple_type::TwipsMeasureValue>,
   /// Horizontal Frame Padding
   #[sdk(attr(qname = "w:hSpace"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub horizontal_space: Option<crate::simple_type::TwipsMeasureValue>,
   /// Text Wrapping Around Frame
   #[sdk(attr(qname = "w:wrap"))]
@@ -4516,26 +4528,34 @@ pub struct FrameProperties {
   pub vertical_position: Option<VerticalAnchorValues>,
   /// Absolute Horizontal Position
   #[sdk(attr(qname = "w:x"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub x: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Relative Horizontal Position
   #[sdk(attr(qname = "w:xAlign"))]
   pub x_align: Option<HorizontalAlignmentValues>,
   /// Absolute Vertical Position
   #[sdk(attr(qname = "w:y"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub y: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Relative Vertical Position
   #[sdk(attr(qname = "w:yAlign"))]
@@ -4605,14 +4625,14 @@ pub struct Shading {
   pub val: Option<ShadingPatternValues>,
   /// Shading Pattern Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Shading Pattern Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -4629,14 +4649,14 @@ pub struct Shading {
   pub theme_shade: Option<crate::simple_type::StringValue>,
   /// Shading Background Color
   #[sdk(attr(qname = "w:fill"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub fill: Option<crate::simple_type::StringValue>,
   /// Shading Background Theme Color
   #[sdk(attr(qname = "w:themeFill"))]
@@ -4666,13 +4686,17 @@ pub struct Tabs {
 pub struct SpacingBetweenLines {
   /// Spacing Above Paragraph
   #[sdk(attr(qname = "w:before"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub before: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Spacing Above Paragraph IN Line Units
   #[sdk(attr(qname = "w:beforeLines"))]
@@ -4682,13 +4706,17 @@ pub struct SpacingBetweenLines {
   pub before_auto_spacing: Option<crate::simple_type::OnOffValue>,
   /// Spacing Below Paragraph
   #[sdk(attr(qname = "w:after"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub after: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Spacing Below Paragraph in Line Units
   #[sdk(attr(qname = "w:afterLines"))]
@@ -4698,13 +4726,17 @@ pub struct SpacingBetweenLines {
   pub after_auto_spacing: Option<crate::simple_type::OnOffValue>,
   /// Spacing Between Lines in Paragraph
   #[sdk(attr(qname = "w:line"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub line: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Type of Spacing Between Lines
   #[sdk(attr(qname = "w:lineRule"))]
@@ -4716,23 +4748,31 @@ pub struct SpacingBetweenLines {
 pub struct Indentation {
   /// Left Indentation
   #[sdk(attr(read_alias = ":left", qname = "w:left"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub left: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// start
   #[sdk(attr(qname = "w:start"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub start: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Left Indentation in Character Units
   #[sdk(attr(qname = "w:leftChars"))]
@@ -4742,23 +4782,31 @@ pub struct Indentation {
   pub start_characters: Option<crate::simple_type::Int32Value>,
   /// Right Indentation
   #[sdk(attr(qname = "w:right"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub right: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// end
   #[sdk(attr(qname = "w:end"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub end: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Right Indentation in Character Units
   #[sdk(attr(qname = "w:rightChars"))]
@@ -4768,26 +4816,34 @@ pub struct Indentation {
   pub end_characters: Option<crate::simple_type::Int32Value>,
   /// Indentation Removed from First Line
   #[sdk(attr(qname = "w:hanging"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub hanging: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Indentation Removed From First Line in Character Units
   #[sdk(attr(qname = "w:hangingChars"))]
   pub hanging_chars: Option<crate::simple_type::Int32Value>,
   /// Additional First Line Indentation
   #[sdk(attr(qname = "w:firstLine"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub first_line: Option<crate::simple_type::TwipsMeasureValue>,
   /// Additional First Line Indentation in Character Units
   #[sdk(attr(qname = "w:firstLineChars"))]
@@ -4945,20 +5001,20 @@ pub struct ParagraphPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Paragraph Properties
   #[sdk(child(qname = "w:pPr"))]
@@ -5050,7 +5106,7 @@ pub struct EmbeddedObject {
   pub dya_original: Option<crate::simple_type::TwipsMeasureValue>,
   /// anchorId
   #[sdk(attr(qname = "w14:anchorId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub w14_anchor_id: Option<crate::simple_type::HexBinaryValue>,
   #[sdk(
         choice(
@@ -5087,7 +5143,7 @@ pub struct EmbeddedObject {
 pub struct Picture {
   /// anchorId
   #[sdk(attr(qname = "w14:anchorId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub w14_anchor_id: Option<crate::simple_type::HexBinaryValue>,
   #[sdk(
         choice(
@@ -5350,14 +5406,14 @@ pub struct RunFonts {
 pub struct Color {
   /// Run Content Color
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 2u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub val: Option<crate::simple_type::StringValue>,
   /// Run Content Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5406,13 +5462,17 @@ pub struct Kern {
 pub struct Position {
   /// Signed Half-Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedHpsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedHpsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::SignedHpsMeasureValue,
 }
 /// Defines the FontSize Class.
@@ -5421,20 +5481,24 @@ pub struct Position {
 pub struct FontSize {
   /// Half Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "2",
-    max = "3277",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "2",
+        max = "3277",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::HpsMeasureValue,
 }
 /// Defines the FontSizeComplexScript Class.
@@ -5443,20 +5507,24 @@ pub struct FontSize {
 pub struct FontSizeComplexScript {
   /// Half Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "2",
-    max = "3277",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "2",
+        max = "3277",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::HpsMeasureValue,
 }
 /// Checkbox Form Field Size.
@@ -5465,20 +5533,24 @@ pub struct FontSizeComplexScript {
 pub struct FormFieldSize {
   /// Half Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "2",
-    max = "3277",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "2",
+        max = "3277",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::HpsMeasureValue,
 }
 /// Phonetic Guide Text Font Size.
@@ -5487,20 +5559,24 @@ pub struct FormFieldSize {
 pub struct PhoneticGuideTextFontSize {
   /// Half Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "2",
-    max = "3277",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "2",
+        max = "3277",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::HpsMeasureValue,
 }
 /// Phonetic Guide Base Text Font Size.
@@ -5509,20 +5585,24 @@ pub struct PhoneticGuideTextFontSize {
 pub struct PhoneticGuideBaseTextSize {
   /// Half Point Measurement
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "2",
-    max = "3277",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "2",
+        max = "3277",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::HpsMeasureValue,
 }
 /// Defines the Highlight Class.
@@ -5542,14 +5622,14 @@ pub struct Underline {
   pub val: Option<UnderlineValues>,
   /// Underline Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Underline Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5582,14 +5662,14 @@ pub struct Border {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5627,14 +5707,14 @@ pub struct TopBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5672,14 +5752,14 @@ pub struct LeftBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5717,14 +5797,14 @@ pub struct BottomBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5762,14 +5842,14 @@ pub struct RightBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5807,14 +5887,14 @@ pub struct BetweenBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5852,14 +5932,14 @@ pub struct BarBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5897,14 +5977,14 @@ pub struct StartBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5942,14 +6022,14 @@ pub struct EndBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -5987,14 +6067,14 @@ pub struct InsideHorizontalBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -6032,14 +6112,14 @@ pub struct InsideVerticalBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -6077,14 +6157,14 @@ pub struct TopLeftToBottomRightCellBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -6122,14 +6202,14 @@ pub struct TopRightToBottomLeftCellBorder {
   pub val: BorderValues,
   /// Border Color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// Border Theme Color
   #[sdk(attr(qname = "w:themeColor"))]
@@ -6256,20 +6336,20 @@ pub struct RunPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Run Properties
   #[sdk(child(qname = "w:rPr"))]
@@ -6379,20 +6459,20 @@ pub struct InsertedMathControl {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -6418,20 +6498,20 @@ pub struct DeletedMathControl {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Run Properties.
   #[sdk(child(qname = "w:rPr"))]
@@ -6453,20 +6533,20 @@ pub struct MoveFromMathControl {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -6493,20 +6573,20 @@ pub struct MoveToMathControl {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -7022,20 +7102,20 @@ pub struct InsertedRun {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -7139,20 +7219,20 @@ pub struct DeletedRun {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -7256,20 +7336,20 @@ pub struct MoveFromRun {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -7373,20 +7453,20 @@ pub struct MoveToRun {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -7712,11 +7792,11 @@ pub struct Paragraph {
   pub rsid_run_addition_default: Option<crate::simple_type::HexBinaryValue>,
   /// paraId
   #[sdk(attr(qname = "w14:paraId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub paragraph_id: Option<crate::simple_type::HexBinaryValue>,
   /// textId
   #[sdk(attr(qname = "w14:textId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub text_id: Option<crate::simple_type::HexBinaryValue>,
   /// noSpellErr
   #[sdk(attr(qname = "w14:noSpellErr"))]
@@ -7966,11 +8046,11 @@ pub struct TableRow {
   pub rsid_table_row_properties: Option<crate::simple_type::HexBinaryValue>,
   /// paraId
   #[sdk(attr(qname = "w14:paraId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub paragraph_id: Option<crate::simple_type::HexBinaryValue>,
   /// textId
   #[sdk(attr(qname = "w14:textId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub text_id: Option<crate::simple_type::HexBinaryValue>,
   /// Legacy table row edit identifier
   #[sdk(attr(qname = "w14:editId"))]
@@ -9042,11 +9122,11 @@ pub struct ConditionalFormatStyle {
 pub struct TableCellWidth {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9058,11 +9138,11 @@ pub struct TableCellWidth {
 pub struct WidthBeforeTableRow {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9074,11 +9154,11 @@ pub struct WidthBeforeTableRow {
 pub struct WidthAfterTableRow {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9090,11 +9170,11 @@ pub struct WidthAfterTableRow {
 pub struct TableCellSpacing {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9106,11 +9186,11 @@ pub struct TableCellSpacing {
 pub struct TableWidth {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9122,11 +9202,11 @@ pub struct TableWidth {
 pub struct TopMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9138,11 +9218,11 @@ pub struct TopMargin {
 pub struct StartMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9154,11 +9234,11 @@ pub struct StartMargin {
 pub struct BottomMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9170,11 +9250,11 @@ pub struct BottomMargin {
 pub struct EndMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9186,11 +9266,11 @@ pub struct EndMargin {
 pub struct LeftMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9202,11 +9282,11 @@ pub struct LeftMargin {
 pub struct RightMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9452,20 +9532,20 @@ pub struct TableCellVerticalAlignment {
 pub struct DivId {
   /// val
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "1",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-1",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "1",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-1",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub val: crate::simple_type::StringValue,
 }
 /// Defines the TableRowHeight Class.
@@ -9561,11 +9641,11 @@ pub struct TableStyleColumnBandSize {
 pub struct TableIndentation {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -9831,13 +9911,17 @@ pub struct LineNumberType {
   pub start: Option<crate::simple_type::Int16Value>,
   /// Distance Between Text and Line Numbering
   #[sdk(attr(qname = "w:distance"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub distance: Option<crate::simple_type::TwipsMeasureValue>,
   /// Line Numbering Restart Setting
   #[sdk(attr(qname = "w:restart"))]
@@ -9870,13 +9954,17 @@ pub struct Columns {
   pub equal_width: Option<crate::simple_type::OnOffValue>,
   /// Spacing Between Equal Width Columns
   #[sdk(attr(qname = "w:space"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub space: Option<crate::simple_type::TwipsMeasureValue>,
   /// Number of Equal Width Columns
   #[sdk(attr(qname = "w:num"))]
@@ -11229,20 +11317,20 @@ pub struct NumberingChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
 }
 /// Custom Tab Stop.
@@ -11548,8 +11636,8 @@ pub struct StatusText {
   pub r#type: Option<InfoTextValues>,
   /// Status Text Value
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(string_length(source = 0u32, union = 0u64, max = 138u32))]
-  #[sdk(string_length(source = 1u32, union = 0u64, max = 140u32))]
+  #[sdk[string_length(source = 0u32, union = 0u64, max = 138u32)]]
+  #[sdk[string_length(source = 1u32, union = 0u64, max = 140u32)]]
   pub val: Option<crate::simple_type::StringValue>,
 }
 /// Checkbox Form Field Properties.
@@ -11669,23 +11757,31 @@ pub struct Format {
 pub struct Column {
   /// Column Width
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub width: Option<crate::simple_type::SignedTwipsMeasureValue>,
   /// Space Before Following Column
   #[sdk(attr(qname = "w:space"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub space: Option<crate::simple_type::SignedTwipsMeasureValue>,
 }
 /// Revision Information for Section Properties.
@@ -11704,20 +11800,20 @@ pub struct SectionPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Section Properties
   #[sdk(child(qname = "w:sectPr"))]
@@ -11739,20 +11835,20 @@ pub struct ParagraphMarkRunPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Run Properties for the Paragraph Mark
   #[sdk(child(qname = "w:rPr"))]
@@ -12496,13 +12592,17 @@ pub struct CustomXmlAttribute {
 pub struct GridColumn {
   /// Grid Column Width
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub width: Option<crate::simple_type::TwipsMeasureValue>,
 }
 /// Revision Information for Table Grid Column Definitions.
@@ -12511,20 +12611,20 @@ pub struct GridColumn {
 pub struct TableGridChange {
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Table Grid
   #[sdk(child(qname = "w:tblGrid"))]
@@ -12546,20 +12646,20 @@ pub struct TableCellPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Table Cell Properties
   #[sdk(child(qname = "w:tcPr"))]
@@ -12636,20 +12736,20 @@ pub struct TablePropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Table Properties
   #[sdk(child(qname = "w:tblPr"))]
@@ -12671,20 +12771,20 @@ pub struct TablePropertyExceptionsChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Table-Level Property Exceptions
   #[sdk(child(qname = "w:tblPrEx"))]
@@ -13270,13 +13370,17 @@ pub struct ScrollbarVisibility {
 pub struct Width {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Hyphenation Zone.
@@ -13285,13 +13389,17 @@ pub struct Width {
 pub struct HyphenationZone {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Drawing Grid Horizontal Grid Unit Size.
@@ -13300,13 +13408,17 @@ pub struct HyphenationZone {
 pub struct DrawingGridHorizontalSpacing {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Drawing Grid Vertical Grid Unit Size.
@@ -13315,13 +13427,17 @@ pub struct DrawingGridHorizontalSpacing {
 pub struct DrawingGridVerticalSpacing {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Drawing Grid Horizontal Origin Point.
@@ -13330,13 +13446,17 @@ pub struct DrawingGridVerticalSpacing {
 pub struct DrawingGridHorizontalOrigin {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Drawing Grid Vertical Origin Point.
@@ -13345,13 +13465,17 @@ pub struct DrawingGridHorizontalOrigin {
 pub struct DrawingGridVerticalOrigin {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Frameset Splitter Properties.
@@ -13457,23 +13581,31 @@ pub struct LegacyNumbering {
   pub legacy: Option<crate::simple_type::OnOffValue>,
   /// Legacy Spacing
   #[sdk(attr(qname = "w:legacySpace"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub legacy_space: Option<crate::simple_type::TwipsMeasureValue>,
   /// Legacy Indent
   #[sdk(attr(qname = "w:legacyIndent"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 0u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub legacy_indent: Option<crate::simple_type::SignedTwipsMeasureValue>,
 }
 /// Justification.
@@ -14479,13 +14611,17 @@ pub struct Font {
 pub struct LeftMarginDiv {
   /// Positive or Negative Value in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::SignedTwipsMeasureValue,
 }
 /// Right Margin for HTML div.
@@ -14494,13 +14630,17 @@ pub struct LeftMarginDiv {
 pub struct RightMarginDiv {
   /// Positive or Negative Value in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::SignedTwipsMeasureValue,
 }
 /// Top Margin for HTML div.
@@ -14509,13 +14649,17 @@ pub struct RightMarginDiv {
 pub struct TopMarginDiv {
   /// Positive or Negative Value in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::SignedTwipsMeasureValue,
 }
 /// Bottom Margin for HTML div.
@@ -14524,13 +14668,17 @@ pub struct TopMarginDiv {
 pub struct BottomMarginDiv {
   /// Positive or Negative Value in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_SignedTwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:integer"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_SignedTwipsMeasure_O12"
+    )]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:integer")]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "-?[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::SignedTwipsMeasureValue,
 }
 /// Set of Borders for HTML div.
@@ -14572,20 +14720,20 @@ pub struct Divs {
 pub struct Div {
   /// div Data ID
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "1",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-1",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "1",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-1",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Data for HTML blockquote Element
   #[sdk(child(qname = "w:blockQuote"))]
@@ -14632,20 +14780,20 @@ pub struct Comment {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -14895,14 +15043,14 @@ pub struct AutoCaptions {
 pub struct DocumentBackground {
   /// color
   #[sdk(attr(qname = "w:color"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["auto"]))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_HexColorRGB",
-    min = 3u32,
-    max = 3u32,
-  ))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["auto"])]]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_HexColorRGB",
+        min = 3u32,
+        max = 3u32,
+    )]]
   pub color: Option<crate::simple_type::StringValue>,
   /// themeColor
   #[sdk(attr(qname = "w:themeColor"))]
@@ -15183,11 +15331,11 @@ pub struct CompatibilitySetting {
 pub struct TableCellLeftMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -15199,11 +15347,11 @@ pub struct TableCellLeftMargin {
 pub struct TableCellRightMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub width: Option<crate::simple_type::MeasurementOrPercentValue>,
   /// Table Width Type
   #[sdk(attr(qname = "w:type"))]
@@ -15298,20 +15446,20 @@ pub struct TableRowPropertiesChange {
   pub date_utc: Option<crate::simple_type::DateTimeValue>,
   /// Annotation Identifier
   #[sdk(attr(qname = "w:id"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(number_range(
-    source = 2u32,
-    union = 0u64,
-    max = "-2",
-    min_inclusive = false,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[number_range(
+        source = 2u32,
+        union = 0u64,
+        max = "-2",
+        min_inclusive = false,
+        max_inclusive = true,
+    )]]
   pub id: crate::simple_type::StringValue,
   /// Previous Table Row Properties
   #[sdk(child(qname = "w:trPr"))]
@@ -15689,11 +15837,11 @@ pub struct Zoom {
   pub val: Option<PresetZoomValues>,
   /// Zoom Percentage
   #[sdk(attr(qname = "w:percent"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 1u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 3u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 4u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub percent: Option<crate::simple_type::DecimalNumberOrPercentValue>,
 }
 /// Grammar Checking Settings.
@@ -15792,31 +15940,29 @@ pub struct StylePaneFormatFilter {
 pub struct StylePaneSortMethods {
   /// val
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(string_length(
-    source = 1u32,
-    union = 0u64,
-    type_name = "w:ST_StylePaneSortMethods_O12",
-    min = 2u32,
-    max = 2u32,
-  ))]
-  #[sdk(
-        string_set(
-            source = 2u32,
-            union = 0u64,
-            values = &["0000",
-            "name",
-            "0001",
-            "priority",
-            "0002",
-            "font",
-            "0003",
-            "basedOn",
-            "0004",
-            "type",
-            "0005",
-            "default"]
-        )
-    )]
+  #[sdk[string_length(
+        source = 1u32,
+        union = 0u64,
+        type_name = "w:ST_StylePaneSortMethods_O12",
+        min = 2u32,
+        max = 2u32,
+    )]]
+  #[sdk[string_set(
+        source = 2u32,
+        union = 0u64,
+        values = &["0000",
+        "name",
+        "0001",
+        "priority",
+        "0002",
+        "font",
+        "0003",
+        "basedOn",
+        "0004",
+        "type",
+        "0005",
+        "default"]
+    )]]
   pub w_val: crate::simple_type::StringValue,
 }
 /// Document Classification.
@@ -15971,13 +16117,17 @@ pub struct DocumentProtection {
 pub struct DefaultTabStop {
   /// Measurement in Twentieths of a Point
   #[sdk(attr(qname = "w:val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "w:ST_UnsignedDecimalNumber"))]
-  #[sdk(pattern(
-    source = 3u32,
-    union = 0u64,
-    regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
+  #[sdk[number_type(
+        source = 2u32,
+        union = 0u64,
+        type_name = "w:ST_UnsignedDecimalNumber"
+    )]]
+  #[sdk[pattern(
+        source = 3u32,
+        union = 0u64,
+        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
+    )]]
   pub val: crate::simple_type::TwipsMeasureValue,
 }
 /// Number of Pages Per Booklet.
@@ -16425,11 +16575,11 @@ pub struct ReadModeInkLockDown {
   pub height: crate::simple_type::UInt32Value,
   /// Font Size Scaling
   #[sdk(attr(qname = "w:fontSz"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 2u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "w:ST_DecimalNumber"))]
-  #[sdk(pattern(source = 4u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%"))]
-  #[sdk(number_type(source = 5u32, union = 1u64, type_name = "w:ST_DecimalNumber"))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 2u32, union = 0u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "w:ST_DecimalNumber")]]
+  #[sdk[pattern(source = 4u32, union = 1u64, regex = "-?[0-9]+(\\.[0-9]+)?%")]]
+  #[sdk[number_type(source = 5u32, union = 1u64, type_name = "w:ST_DecimalNumber")]]
   pub font_size: crate::simple_type::DecimalNumberOrPercentValue,
 }
 /// Defines the TargetScreenSize Class.

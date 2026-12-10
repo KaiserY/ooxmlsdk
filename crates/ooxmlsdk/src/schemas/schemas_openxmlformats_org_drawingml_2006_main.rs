@@ -2278,14 +2278,14 @@ pub struct RgbColorModelHex {
   pub val: crate::simple_type::HexBinaryValue,
   /// legacySpreadsheetColorIndex
   #[sdk(attr(qname = "a14:legacySpreadsheetColorIndex"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "80",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "80",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub legacy_spreadsheet_color_index: Option<crate::simple_type::Int32Value>,
   #[sdk(
         choice(
@@ -4402,11 +4402,11 @@ pub struct Theme {
   pub name: Option<crate::simple_type::StringValue>,
   /// id
   #[sdk(attr(qname = "thm15:id"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub theme_id: Option<crate::simple_type::StringValue>,
   /// Defines the ThemeElements Class.
   #[sdk(child(qname = "a:themeElements"))]
@@ -5587,10 +5587,14 @@ pub struct Chart {
 pub struct BuildDiagram {
   /// Build
   #[sdk(attr(qname = ":bld"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["allAtOnce"]))]
-  #[sdk(
-        string_set(source = 1u32, union = 0u64, values = &["one", "lvlOne", "lvlAtOnce"])
-    )]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["allAtOnce"])]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["one",
+        "lvlOne",
+        "lvlAtOnce"]
+    )]]
   pub build: Option<crate::simple_type::StringValue>,
   /// Reverse Animation
   #[sdk(attr(qname = ":rev"))]
@@ -5602,17 +5606,15 @@ pub struct BuildDiagram {
 pub struct BuildChart {
   /// Build
   #[sdk(attr(qname = ":bld"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["allAtOnce"]))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["series",
-            "category",
-            "seriesEl",
-            "categoryEl"]
-        )
-    )]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["allAtOnce"])]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["series",
+        "category",
+        "seriesEl",
+        "categoryEl"]
+    )]]
   pub build: Option<crate::simple_type::StringValue>,
   /// Animate Background
   #[sdk(attr(qname = ":animBg"))]
@@ -6168,27 +6170,27 @@ pub struct ShapeGuide {
 pub struct Position {
   /// X-Coordinate
   #[sdk(attr(qname = ":x"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub x: crate::simple_type::StringValue,
   /// Y-Coordinate
   #[sdk(attr(qname = ":y"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub y: crate::simple_type::StringValue,
 }
 /// Move end point.
@@ -6197,27 +6199,27 @@ pub struct Position {
 pub struct Point {
   /// X-Coordinate
   #[sdk(attr(qname = ":x"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub x: crate::simple_type::StringValue,
   /// Y-Coordinate
   #[sdk(attr(qname = ":y"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub y: crate::simple_type::StringValue,
 }
 /// XY Adjust Handle.
@@ -6230,27 +6232,27 @@ pub struct AdjustHandleXy {
   pub x_adjustment_guide: Option<crate::simple_type::StringValue>,
   /// Minimum Horizontal Adjustment
   #[sdk(attr(qname = ":minX"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub min_x: Option<crate::simple_type::StringValue>,
   /// Maximum Horizontal Adjustment
   #[sdk(attr(qname = ":maxX"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub max_x: Option<crate::simple_type::StringValue>,
   /// Vertical Adjustment Guide
   #[sdk(attr(qname = ":gdRefY"))]
@@ -6258,27 +6260,27 @@ pub struct AdjustHandleXy {
   pub y_adjustment_guide: Option<crate::simple_type::StringValue>,
   /// Minimum Vertical Adjustment
   #[sdk(attr(qname = ":minY"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub min_y: Option<crate::simple_type::StringValue>,
   /// Maximum Vertical Adjustment
   #[sdk(attr(qname = ":maxY"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub max_y: Option<crate::simple_type::StringValue>,
   /// Position
   #[sdk(child(qname = "a:pos"))]
@@ -6294,27 +6296,27 @@ pub struct AdjustHandlePolar {
   pub radial_adjustment_guide: Option<crate::simple_type::StringValue>,
   /// Minimum Radial Adjustment
   #[sdk(attr(qname = ":minR"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub min_radial: Option<crate::simple_type::StringValue>,
   /// Maximum Radial Adjustment
   #[sdk(attr(qname = ":maxR"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub max_radial: Option<crate::simple_type::StringValue>,
   /// Angle Adjustment Guide
   #[sdk(attr(qname = ":gdRefAng"))]
@@ -6322,13 +6324,13 @@ pub struct AdjustHandlePolar {
   pub angle_adjustment_guide: Option<crate::simple_type::StringValue>,
   /// Minimum Angle Adjustment
   #[sdk(attr(qname = ":minAng"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "a:ST_Angle"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "a:ST_Angle")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub min_angle: Option<crate::simple_type::StringValue>,
   /// Maximum Angle Adjustment
   #[sdk(attr(qname = ":maxAng"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "a:ST_Angle"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "a:ST_Angle")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub max_angle: Option<crate::simple_type::StringValue>,
   /// Shape Position Coordinate
   #[sdk(child(qname = "a:pos"))]
@@ -6340,8 +6342,8 @@ pub struct AdjustHandlePolar {
 pub struct ConnectionSite {
   /// Connection Site Angle
   #[sdk(attr(qname = ":ang"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle")]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub angle: crate::simple_type::StringValue,
   /// Position
   #[sdk(child(qname = "a:pos"))]
@@ -6369,37 +6371,37 @@ pub struct LineTo {
 pub struct ArcTo {
   /// Shape Arc Width Radius
   #[sdk(attr(qname = ":wR"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub width_radius: crate::simple_type::StringValue,
   /// Shape Arc Height Radius
   #[sdk(attr(qname = ":hR"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub height_radius: crate::simple_type::StringValue,
   /// Shape Arc Start Angle
   #[sdk(attr(qname = ":stAng"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle")]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub start_angle: crate::simple_type::StringValue,
   /// Shape Arc Swing Angle
   #[sdk(attr(qname = ":swAng"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "a:ST_Angle")]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub swing_angle: crate::simple_type::StringValue,
 }
 /// Draw Quadratic Bezier Curve To.
@@ -6494,51 +6496,51 @@ pub struct ConnectionSiteList {
 pub struct Rectangle {
   /// Left
   #[sdk(attr(qname = ":l"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub left: crate::simple_type::StringValue,
   /// Top
   #[sdk(attr(qname = ":t"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub top: crate::simple_type::StringValue,
   /// Right
   #[sdk(attr(qname = ":r"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub right: crate::simple_type::StringValue,
   /// Bottom Position
   #[sdk(attr(qname = ":b"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "-27273042329600",
-    max = "27273042316900",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "-27273042329600",
+        max = "27273042316900",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub bottom: crate::simple_type::StringValue,
 }
 /// List of Shape Paths.

@@ -464,55 +464,53 @@ pub struct Channel {
   pub id: Option<crate::simple_type::StringValue>,
   /// name
   #[sdk(attr(qname = ":name"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["X",
-            "Y",
-            "Z",
-            "F",
-            "TP",
-            "BP",
-            "S",
-            "B1",
-            "B2",
-            "B3",
-            "B4",
-            "E",
-            "OTx",
-            "OTy",
-            "OA",
-            "OE",
-            "OR",
-            "RP",
-            "RR",
-            "RY",
-            "C",
-            "CR",
-            "CG",
-            "CB",
-            "CC",
-            "CM",
-            "CY",
-            "CK",
-            "W",
-            "T",
-            "SN",
-            "TW",
-            "TH",
-            "TC"]
-        )
-    )]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["X",
+        "Y",
+        "Z",
+        "F",
+        "TP",
+        "BP",
+        "S",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "E",
+        "OTx",
+        "OTy",
+        "OA",
+        "OE",
+        "OR",
+        "RP",
+        "RR",
+        "RY",
+        "C",
+        "CR",
+        "CG",
+        "CB",
+        "CC",
+        "CM",
+        "CY",
+        "CK",
+        "W",
+        "T",
+        "SN",
+        "TW",
+        "TH",
+        "TC"]
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub name: crate::simple_type::StringValue,
   /// type
   #[sdk(attr(qname = ":type"))]
   pub r#type: Option<ChannelDataTypeValues>,
   /// default
   #[sdk(attr(qname = ":default"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:decimal"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:boolean"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:decimal")]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:boolean")]]
   pub default: Option<crate::simple_type::StringValue>,
   /// min
   #[sdk(attr(qname = ":min"))]
@@ -529,55 +527,55 @@ pub struct Channel {
   pub respect_to: Option<crate::simple_type::StringValue>,
   /// units
   #[sdk(attr(qname = ":units"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["m",
-            "cm",
-            "mm",
-            "in",
-            "pt",
-            "pc",
-            "em",
-            "ex"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["1/m",
-            "1/cm",
-            "1/mm",
-            "1/in",
-            "1/pt",
-            "1/pc",
-            "1/em",
-            "1/ex"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["s", "ms"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["Kg", "g", "mg", "N", "lb"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["1/Kg",
-            "1/g",
-            "1/mg",
-            "1/N",
-            "1/lb"]
-        )
-    )]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["deg", "rad"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"]))]
-  #[sdk(string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"]))]
-  #[sdk(string_format(source = 10u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["m",
+        "cm",
+        "mm",
+        "in",
+        "pt",
+        "pc",
+        "em",
+        "ex"]
+    )]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["1/m",
+        "1/cm",
+        "1/mm",
+        "1/in",
+        "1/pt",
+        "1/pc",
+        "1/em",
+        "1/ex"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["s", "ms"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["Kg",
+        "g",
+        "mg",
+        "N",
+        "lb"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["1/Kg",
+        "1/g",
+        "1/mg",
+        "1/N",
+        "1/lb"]
+    )]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["deg", "rad"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"])]]
+  #[sdk[string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"])]]
+  #[sdk[string_format(source = 10u32, union = 0u64, kind = "token")]]
   pub units: Option<crate::simple_type::StringValue>,
   /// Defines the Mapping Class.
   #[sdk(child(qname = "inkml:mapping"))]
@@ -597,122 +595,118 @@ pub struct IntermittentChannels {
 pub struct ChannelProperty {
   /// channel
   #[sdk(attr(qname = ":channel"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["X",
-            "Y",
-            "Z",
-            "F",
-            "TP",
-            "BP",
-            "S",
-            "B1",
-            "B2",
-            "B3",
-            "B4",
-            "E",
-            "OTx",
-            "OTy",
-            "OA",
-            "OE",
-            "OR",
-            "RP",
-            "RR",
-            "RY",
-            "C",
-            "CR",
-            "CG",
-            "CB",
-            "CC",
-            "CM",
-            "CY",
-            "CK",
-            "W",
-            "T",
-            "SN",
-            "TW",
-            "TH",
-            "TC"]
-        )
-    )]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["X",
+        "Y",
+        "Z",
+        "F",
+        "TP",
+        "BP",
+        "S",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "E",
+        "OTx",
+        "OTy",
+        "OA",
+        "OE",
+        "OR",
+        "RP",
+        "RR",
+        "RY",
+        "C",
+        "CR",
+        "CG",
+        "CB",
+        "CC",
+        "CM",
+        "CY",
+        "CK",
+        "W",
+        "T",
+        "SN",
+        "TW",
+        "TH",
+        "TC"]
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub channel: crate::simple_type::StringValue,
   /// name
   #[sdk(attr(qname = ":name"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["threshold",
-            "resolution",
-            "quantization",
-            "noise",
-            "accuracy",
-            "crossCoupling",
-            "skew",
-            "minBandwidth",
-            "peakRate",
-            "distortion"]
-        )
-    )]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["threshold",
+        "resolution",
+        "quantization",
+        "noise",
+        "accuracy",
+        "crossCoupling",
+        "skew",
+        "minBandwidth",
+        "peakRate",
+        "distortion"]
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub name: crate::simple_type::StringValue,
   /// value
   #[sdk(attr(qname = ":value"))]
   pub value: crate::simple_type::DecimalValue,
   /// units
   #[sdk(attr(qname = ":units"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["m",
-            "cm",
-            "mm",
-            "in",
-            "pt",
-            "pc",
-            "em",
-            "ex"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["1/m",
-            "1/cm",
-            "1/mm",
-            "1/in",
-            "1/pt",
-            "1/pc",
-            "1/em",
-            "1/ex"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["s", "ms"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["Kg", "g", "mg", "N", "lb"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["1/Kg",
-            "1/g",
-            "1/mg",
-            "1/N",
-            "1/lb"]
-        )
-    )]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["deg", "rad"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"]))]
-  #[sdk(string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"]))]
-  #[sdk(string_format(source = 10u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["m",
+        "cm",
+        "mm",
+        "in",
+        "pt",
+        "pc",
+        "em",
+        "ex"]
+    )]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["1/m",
+        "1/cm",
+        "1/mm",
+        "1/in",
+        "1/pt",
+        "1/pc",
+        "1/em",
+        "1/ex"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["s", "ms"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["Kg",
+        "g",
+        "mg",
+        "N",
+        "lb"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["1/Kg",
+        "1/g",
+        "1/mg",
+        "1/N",
+        "1/lb"]
+    )]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["deg", "rad"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"])]]
+  #[sdk[string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"])]]
+  #[sdk[string_format(source = 10u32, union = 0u64, kind = "token")]]
   pub units: Option<crate::simple_type::StringValue>,
 }
 /// Defines the TraceFormat Class.
@@ -763,55 +757,55 @@ pub struct ActiveArea {
   pub width: Option<crate::simple_type::DecimalValue>,
   /// units
   #[sdk(attr(qname = ":units"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["m",
-            "cm",
-            "mm",
-            "in",
-            "pt",
-            "pc",
-            "em",
-            "ex"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["1/m",
-            "1/cm",
-            "1/mm",
-            "1/in",
-            "1/pt",
-            "1/pc",
-            "1/em",
-            "1/ex"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["s", "ms"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["Kg", "g", "mg", "N", "lb"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["1/Kg",
-            "1/g",
-            "1/mg",
-            "1/N",
-            "1/lb"]
-        )
-    )]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["deg", "rad"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"]))]
-  #[sdk(string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"]))]
-  #[sdk(string_format(source = 10u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["m",
+        "cm",
+        "mm",
+        "in",
+        "pt",
+        "pc",
+        "em",
+        "ex"]
+    )]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["1/m",
+        "1/cm",
+        "1/mm",
+        "1/in",
+        "1/pt",
+        "1/pc",
+        "1/em",
+        "1/ex"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["s", "ms"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["Kg",
+        "g",
+        "mg",
+        "N",
+        "lb"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["1/Kg",
+        "1/g",
+        "1/mg",
+        "1/N",
+        "1/lb"]
+    )]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["deg", "rad"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"])]]
+  #[sdk[string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"])]]
+  #[sdk[string_format(source = 10u32, union = 0u64, kind = "token")]]
   pub units: Option<crate::simple_type::StringValue>,
 }
 /// Defines the SourceProperty Class.
@@ -826,55 +820,55 @@ pub struct SourceProperty {
   pub value: crate::simple_type::DecimalValue,
   /// units
   #[sdk(attr(qname = ":units"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["m",
-            "cm",
-            "mm",
-            "in",
-            "pt",
-            "pc",
-            "em",
-            "ex"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["1/m",
-            "1/cm",
-            "1/mm",
-            "1/in",
-            "1/pt",
-            "1/pc",
-            "1/em",
-            "1/ex"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["s", "ms"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["Kg", "g", "mg", "N", "lb"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["1/Kg",
-            "1/g",
-            "1/mg",
-            "1/N",
-            "1/lb"]
-        )
-    )]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["deg", "rad"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"]))]
-  #[sdk(string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"]))]
-  #[sdk(string_format(source = 10u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["m",
+        "cm",
+        "mm",
+        "in",
+        "pt",
+        "pc",
+        "em",
+        "ex"]
+    )]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["1/m",
+        "1/cm",
+        "1/mm",
+        "1/in",
+        "1/pt",
+        "1/pc",
+        "1/em",
+        "1/ex"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["s", "ms"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["Kg",
+        "g",
+        "mg",
+        "N",
+        "lb"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["1/Kg",
+        "1/g",
+        "1/mg",
+        "1/N",
+        "1/lb"]
+    )]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["deg", "rad"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"])]]
+  #[sdk[string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"])]]
+  #[sdk[string_format(source = 10u32, union = 0u64, kind = "token")]]
   pub units: Option<crate::simple_type::StringValue>,
 }
 /// Defines the ChannelProperties Class.
@@ -922,111 +916,105 @@ pub struct AnnotationXml {
 pub struct BrushProperty {
   /// name
   #[sdk(attr(qname = ":name"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["width",
-            "height",
-            "color",
-            "transparency",
-            "tip",
-            "rasterOp",
-            "antiAliased",
-            "fitToCurve",
-            "ignorePressure"]
-        )
-    )]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["width",
+        "height",
+        "color",
+        "transparency",
+        "tip",
+        "rasterOp",
+        "antiAliased",
+        "fitToCurve",
+        "ignorePressure"]
+    )]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub name: crate::simple_type::StringValue,
   /// value
   #[sdk(attr(qname = ":value"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:decimal"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:boolean"))]
-  #[sdk(
-        string_set(
-            source = 3u32,
-            union = 0u64,
-            values = &["ellipse",
-            "rectangle",
-            "drop"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 4u32,
-            union = 0u64,
-            values = &["black",
-            "notMergePen",
-            "maskNotPen",
-            "notCopyPen",
-            "maskPenNot",
-            "not",
-            "xOrPen",
-            "notMaskPen",
-            "maskPen",
-            "notXOrPen",
-            "noOperation",
-            "mergeNotPen",
-            "copyPen",
-            "mergePenNot",
-            "mergePen",
-            "white"]
-        )
-    )]
-  #[sdk(string_format(source = 5u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:decimal")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:boolean")]]
+  #[sdk[string_set(
+        source = 3u32,
+        union = 0u64,
+        values = &["ellipse",
+        "rectangle",
+        "drop"]
+    )]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["black",
+        "notMergePen",
+        "maskNotPen",
+        "notCopyPen",
+        "maskPenNot",
+        "not",
+        "xOrPen",
+        "notMaskPen",
+        "maskPen",
+        "notXOrPen",
+        "noOperation",
+        "mergeNotPen",
+        "copyPen",
+        "mergePenNot",
+        "mergePen",
+        "white"]
+    )]]
+  #[sdk[string_format(source = 5u32, union = 0u64, kind = "token")]]
   pub value: crate::simple_type::StringValue,
   /// units
   #[sdk(attr(qname = ":units"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["m",
-            "cm",
-            "mm",
-            "in",
-            "pt",
-            "pc",
-            "em",
-            "ex"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["1/m",
-            "1/cm",
-            "1/mm",
-            "1/in",
-            "1/pt",
-            "1/pc",
-            "1/em",
-            "1/ex"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["s", "ms"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["Kg", "g", "mg", "N", "lb"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["1/Kg",
-            "1/g",
-            "1/mg",
-            "1/N",
-            "1/lb"]
-        )
-    )]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["deg", "rad"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"]))]
-  #[sdk(string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"]))]
-  #[sdk(string_format(source = 10u32, union = 0u64, kind = "token"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["m",
+        "cm",
+        "mm",
+        "in",
+        "pt",
+        "pc",
+        "em",
+        "ex"]
+    )]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["1/m",
+        "1/cm",
+        "1/mm",
+        "1/in",
+        "1/pt",
+        "1/pc",
+        "1/em",
+        "1/ex"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["s", "ms"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["1/s", "1/ms"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["Kg",
+        "g",
+        "mg",
+        "N",
+        "lb"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["1/Kg",
+        "1/g",
+        "1/mg",
+        "1/N",
+        "1/lb"]
+    )]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["deg", "rad"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["1/deg", "1/rad"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["%", "dev", "none"])]]
+  #[sdk[string_set(source = 9u32, union = 0u64, values = &["1/%", "1/dev"])]]
+  #[sdk[string_format(source = 10u32, union = 0u64, kind = "token")]]
   pub units: Option<crate::simple_type::StringValue>,
   /// Defines the Annotation Class.
   #[sdk(child(qname = "inkml:annotation"))]

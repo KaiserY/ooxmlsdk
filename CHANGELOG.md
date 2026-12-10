@@ -1,12 +1,26 @@
 # Change Log
 
-## Unreleased
+## 0.16.0
+
+### Breaking Changes
+
+- `EntityTypeEnum` adds `CountryRegions`. Update exhaustive matches to handle
+  the new variant.
+- Creating parts with variable content types, such as thumbnails, requires
+  an explicit MIME type.
+
+### Added
 
 - Added `parts::graph` for inspecting part types and editing relationships using
   `PartRef` values. Typed and value-based operations share package rules.
-- Package main parts now use the selected document type, including Visio
-  templates and stencils. Variable-content children such as thumbnails require
-  their own MIME. Failed cross-package imports leave the destination intact.
+
+### Fixed
+
+- Use the selected document type for package main parts, including Visio
+  templates and stencils.
+- Keep the destination intact when cross-package imports fail.
+- Recover ZIP part paths when central and local header names conflict.
+- Read geographic entity spellings found in Office ChartEx caches.
 
 ## 0.15.0
 

@@ -3514,9 +3514,9 @@ fn gen_attr_from_decl(
       let union_attr = validator
         .union_id
         .map(|union_id| quote! { union = #union_id, });
-      match &validator.kind {
+      let rule = match &validator.kind {
         ValidatorKind::Pattern { regex } => quote! {
-          #[sdk(pattern(#source_attr #union_attr regex = #regex))]
+          pattern(#source_attr #union_attr regex = #regex)
         },
         ValidatorKind::StringFormat { kind } => {
           let kind_lit = match kind {
@@ -3527,7 +3527,7 @@ fn gen_attr_from_decl(
             crate::sdk_code::codegen_ir::StringFormatKind::Id => "id",
           };
           quote! {
-            #[sdk(string_format(#source_attr #union_attr kind = #kind_lit))]
+            string_format(#source_attr #union_attr kind = #kind_lit)
           }
         }
         ValidatorKind::StringLength {
@@ -3544,7 +3544,7 @@ fn gen_attr_from_decl(
             .as_ref()
             .map(|type_name| quote! { type_name = #type_name, });
           quote! {
-            #[sdk(string_length(#source_attr #union_attr #type_name_attr #min_attr #max_attr))]
+            string_length(#source_attr #union_attr #type_name_attr #min_attr #max_attr)
           }
         }
         ValidatorKind::NumberRange {
@@ -3585,19 +3585,19 @@ fn gen_attr_from_decl(
               quote! { max_inclusive = #max_inclusive, }
             };
           quote! {
-          #[sdk(number_range(
-            #source_attr
-            #union_attr
-            #range_attr
-            #min_attr
-            #max_attr
-            #min_inclusive_attr
+            number_range(
+              #source_attr
+              #union_attr
+              #range_attr
+              #min_attr
+              #max_attr
+              #min_inclusive_attr
               #max_inclusive_attr
-            ))]
+            )
           }
         }
         ValidatorKind::NumberType { type_name } => quote! {
-          #[sdk(number_type(#source_attr #union_attr type_name = #type_name))]
+          number_type(#source_attr #union_attr type_name = #type_name)
         },
         ValidatorKind::NumberSign { kind } => {
           let kind_lit = match kind {
@@ -3605,16 +3605,22 @@ fn gen_attr_from_decl(
             crate::sdk_code::codegen_ir::NumberSignKind::Positive => "positive",
           };
           quote! {
-            #[sdk(number_sign(#source_attr #union_attr kind = #kind_lit))]
+            number_sign(#source_attr #union_attr kind = #kind_lit)
           }
         }
         ValidatorKind::StringSet { values } => quote! {
-          #[sdk(string_set(#source_attr #union_attr values = &[ #( #values ),* ]))]
+          string_set(#source_attr #union_attr values = &[ #( #values ),* ])
         },
         ValidatorKind::Required
         | ValidatorKind::EnumRef { .. }
         | ValidatorKind::Unsupported { .. }
-        | ValidatorKind::Placeholder => quote! {},
+        | ValidatorKind::Placeholder => return quote! {},
+      };
+      if validator.union_id.is_some() {
+        // Each union rule is a separate piece of derive metadata.
+        quote! { #[sdk[#rule]] }
+      } else {
+        quote! { #[sdk(#rule)] }
       }
     })
     .collect();

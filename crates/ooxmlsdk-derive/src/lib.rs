@@ -2001,6 +2001,37 @@ mod tests {
   }
 
   #[test]
+  fn parses_bracketed_union_validators() {
+    let input: DeriveInput = parse_str(
+      r#"struct Value {
+        #[sdk(attr(qname = ":value"))]
+        #[sdk[number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point")]]
+        #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+        value: Option<String>,
+      }"#,
+    )
+    .expect("derive input");
+    let Data::Struct(data) = input.data else {
+      unreachable!();
+    };
+    let validators = parse_sdk_type_field_attrs(&data.fields.iter().next().expect("field").attrs)
+      .expect("validator list")
+      .validators;
+
+    assert_eq!(validators.len(), 2);
+    for (validator, (id, name)) in validators
+      .iter()
+      .zip([(0, "msink:ST_Point"), (1, "xsd:int")])
+    {
+      assert!(matches!(
+        validator,
+        SdkFieldValidator::NumberType { type_name, source_id, union_id: Some(0) }
+          if type_name == name && *source_id == id
+      ));
+    }
+  }
+
+  #[test]
   fn parses_attribute_read_aliases() {
     let input: DeriveInput = parse_str(
       r#"struct Value {

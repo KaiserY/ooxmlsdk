@@ -1323,14 +1323,10 @@ fn simple_type_is_derived(schemas: &Schemas<'_>, owner_prefix: &str, type_qname:
   } else {
     prefix
   };
-  if schemas
+  schemas
     .schema_for_prefix(prefix)
     .and_then(|schema| schema.simple_types.get(local))
-    .is_some_and(|values| !values.is_empty())
-  {
-    return false;
-  }
-  true
+    .is_none_or(|values| values.is_empty())
 }
 
 fn is_builtin_simple(name: &str) -> bool {

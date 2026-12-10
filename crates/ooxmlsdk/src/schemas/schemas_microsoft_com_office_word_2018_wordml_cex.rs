@@ -23,7 +23,7 @@ pub struct CommentsExtensible {
 pub struct CommentExtensible {
   /// durableId
   #[sdk(attr(qname = "w16cex:durableId"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub w16cex_durable_id: crate::simple_type::HexBinaryValue,
   /// dateUtc
   #[sdk(attr(qname = "w16cex:dateUtc"))]

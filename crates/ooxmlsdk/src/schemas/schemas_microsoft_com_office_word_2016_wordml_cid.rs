@@ -20,10 +20,10 @@ pub struct CommentsIds {
 pub struct CommentId {
   /// paraId
   #[sdk(attr(qname = "w16cid:paraId"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub w16cid_para_id: crate::simple_type::HexBinaryValue,
   /// durableId
   #[sdk(attr(qname = "w16cid:durableId"))]
-  #[sdk(string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub w16cid_durable_id: crate::simple_type::HexBinaryValue,
 }

@@ -1443,10 +1443,10 @@ pub struct StartSoundAction {
 pub struct TimeAbsolute {
   /// Time
   #[sdk(attr(qname = ":val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["indefinite"]))]
-  #[sdk(string_format(source = 3u32, union = 1u64, kind = "token"))]
-  #[sdk(string_set(source = 4u32, union = 1u64, values = &["indefinite"]))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["indefinite"])]]
+  #[sdk[string_format(source = 3u32, union = 1u64, kind = "token")]]
+  #[sdk[string_set(source = 4u32, union = 1u64, values = &["indefinite"])]]
   pub val: crate::simple_type::StringValue,
 }
 /// Time Percentage.
@@ -1500,10 +1500,10 @@ pub struct Condition {
   pub event: Option<TriggerEventValues>,
   /// Trigger Delay
   #[sdk(attr(qname = ":delay"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["indefinite"]))]
-  #[sdk(string_format(source = 2u32, union = 1u64, kind = "token"))]
-  #[sdk(string_set(source = 3u32, union = 1u64, values = &["indefinite"]))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["indefinite"])]]
+  #[sdk[string_format(source = 2u32, union = 1u64, kind = "token")]]
+  #[sdk[string_set(source = 3u32, union = 1u64, values = &["indefinite"])]]
   pub delay: Option<crate::simple_type::StringValue>,
   #[sdk(
         choice(
@@ -1524,10 +1524,10 @@ pub struct EndSync {
   pub event: Option<TriggerEventValues>,
   /// Trigger Delay
   #[sdk(attr(qname = ":delay"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["indefinite"]))]
-  #[sdk(string_format(source = 2u32, union = 1u64, kind = "token"))]
-  #[sdk(string_set(source = 3u32, union = 1u64, values = &["indefinite"]))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["indefinite"])]]
+  #[sdk[string_format(source = 2u32, union = 1u64, kind = "token")]]
+  #[sdk[string_set(source = 3u32, union = 1u64, values = &["indefinite"])]]
   pub delay: Option<crate::simple_type::StringValue>,
   #[sdk(
         choice(
@@ -1602,14 +1602,14 @@ pub struct Animate {
   pub value_type: Option<AnimateBehaviorValues>,
   /// bounceEnd
   #[sdk(attr(qname = "p14:bounceEnd"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub bounce_end: Option<crate::simple_type::Int32Value>,
   /// Defines the CommonBehavior Class.
   #[sdk(child(qname = "p:cBhvr"))]
@@ -1687,14 +1687,14 @@ pub struct AnimateMotion {
   pub point_types: Option<crate::simple_type::StringValue>,
   /// bounceEnd
   #[sdk(attr(qname = "p14:bounceEnd"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub bounce_end: Option<crate::simple_type::Int32Value>,
   /// Defines the CommonBehavior Class.
   #[sdk(child(qname = "p:cBhvr"))]
@@ -1727,14 +1727,14 @@ pub struct AnimateRotation {
   pub to: Option<crate::simple_type::DrawingmlAngleValue>,
   /// bounceEnd
   #[sdk(attr(qname = "p14:bounceEnd"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub bounce_end: Option<crate::simple_type::Int32Value>,
   /// Defines the CommonBehavior Class.
   #[sdk(child(qname = "p:cBhvr"))]
@@ -1749,14 +1749,14 @@ pub struct AnimateScale {
   pub zoom_contents: Option<crate::simple_type::BooleanValue>,
   /// bounceEnd
   #[sdk(attr(qname = "p14:bounceEnd"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub bounce_end: Option<crate::simple_type::Int32Value>,
   /// Defines the CommonBehavior Class.
   #[sdk(child(qname = "p:cBhvr"))]
@@ -1903,14 +1903,14 @@ pub struct CommonTimeNode {
   pub node_placeholder: Option<crate::simple_type::BooleanValue>,
   /// presetBounceEnd
   #[sdk(attr(qname = "p14:presetBounceEnd"))]
-  #[sdk(number_range(
-    source = 1u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
+  #[sdk[number_range(
+        source = 1u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
   pub preset_bounce_end: Option<crate::simple_type::Int32Value>,
   /// Defines the StartConditionList Class.
   #[sdk(child(qname = "p:stCondLst"))]
@@ -2045,15 +2045,15 @@ pub struct PenColor {
 pub struct TimeAnimateValue {
   /// Time
   #[sdk(attr(qname = ":tm"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "0",
-    max = "100000",
-    min_inclusive = true,
-    max_inclusive = true,
-  ))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["indefinite"]))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "0",
+        max = "100000",
+        min_inclusive = true,
+        max_inclusive = true,
+    )]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["indefinite"])]]
   pub time: Option<crate::simple_type::StringValue>,
   /// Formula
   #[sdk(attr(qname = ":fmla"))]
@@ -2244,9 +2244,9 @@ pub struct BuildSubElement {
 pub struct BuildParagraph {
   /// Shape ID
   #[sdk(attr(qname = ":spid"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
   pub shape_id: crate::simple_type::StringValue,
   /// Group ID
   #[sdk(attr(qname = ":grpId"))]
@@ -2272,10 +2272,10 @@ pub struct BuildParagraph {
   pub reverse: Option<crate::simple_type::BooleanValue>,
   /// Auto Advance Time
   #[sdk(attr(qname = ":advAuto"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["indefinite"]))]
-  #[sdk(string_format(source = 2u32, union = 1u64, kind = "token"))]
-  #[sdk(string_set(source = 3u32, union = 1u64, values = &["indefinite"]))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["indefinite"])]]
+  #[sdk[string_format(source = 2u32, union = 1u64, kind = "token")]]
+  #[sdk[string_set(source = 3u32, union = 1u64, values = &["indefinite"])]]
   pub auto_advance: Option<crate::simple_type::StringValue>,
   /// Template effects
   #[sdk(child(qname = "p:tmplLst"))]
@@ -2287,9 +2287,9 @@ pub struct BuildParagraph {
 pub struct BuildDiagram {
   /// Shape ID
   #[sdk(attr(qname = ":spid"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
   pub shape_id: crate::simple_type::StringValue,
   /// Group ID
   #[sdk(attr(qname = ":grpId"))]
@@ -2308,9 +2308,9 @@ pub struct BuildDiagram {
 pub struct BuildOleChart {
   /// Shape ID
   #[sdk(attr(qname = ":spid"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
   pub shape_id: crate::simple_type::StringValue,
   /// Group ID
   #[sdk(attr(qname = ":grpId"))]
@@ -2332,9 +2332,9 @@ pub struct BuildOleChart {
 pub struct BuildGraphics {
   /// Shape ID
   #[sdk(attr(qname = ":spid"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
   pub shape_id: crate::simple_type::StringValue,
   /// Group ID
   #[sdk(attr(qname = ":grpId"))]
@@ -3646,9 +3646,9 @@ pub struct Transition {
   pub advance_on_click: Option<crate::simple_type::BooleanValue>,
   /// advTm
   #[sdk(attr(qname = ":advTm"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(string_format(source = 2u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[string_format(source = 2u32, union = 0u64, kind = "token")]]
   pub advance_after_time: Option<crate::simple_type::StringValue>,
   #[sdk(
         choice(
@@ -3948,9 +3948,9 @@ pub struct ShowPropertiesExtensionList {
 pub struct ShapeTarget {
   /// Shape ID
   #[sdk(attr(qname = ":spid"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
-  #[sdk(number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
+  #[sdk[number_type(source = 3u32, union = 0u64, type_name = "a:ST_DrawingElementId")]]
   pub shape_id: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -4758,8 +4758,8 @@ pub struct RandomBarTransition {
 pub struct CoverTransition {
   /// Direction
   #[sdk(attr(qname = ":dir"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["l", "u", "r", "d"]))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["lu", "ru", "ld", "rd"]))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["l", "u", "r", "d"])]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["lu", "ru", "ld", "rd"])]]
   pub direction: Option<crate::simple_type::StringValue>,
 }
 /// Defines the PullTransition Class.
@@ -4768,8 +4768,8 @@ pub struct CoverTransition {
 pub struct PullTransition {
   /// Direction
   #[sdk(attr(qname = ":dir"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["l", "u", "r", "d"]))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["lu", "ru", "ld", "rd"]))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["l", "u", "r", "d"])]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["lu", "ru", "ld", "rd"])]]
   pub direction: Option<crate::simple_type::StringValue>,
 }
 /// Defines the CutTransition Class.

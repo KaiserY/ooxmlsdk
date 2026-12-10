@@ -174,8 +174,8 @@ pub struct ConveyorTransition {
 pub struct RippleTransition {
   /// dir
   #[sdk(attr(qname = ":dir"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["lu", "ru", "ld", "rd"]))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["center"]))]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["lu", "ru", "ld", "rd"])]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["center"])]]
   pub direction: Option<crate::simple_type::StringValue>,
 }
 /// Defines the PrismTransition Class.

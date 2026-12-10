@@ -255,12 +255,12 @@ pub struct GroupShapeProperties {
 pub struct Shape {
   /// modelId
   #[sdk(attr(qname = ":modelId"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub model_id: crate::simple_type::StringValue,
   /// Defines the ShapeNonVisualProperties Class.
   #[sdk(child(qname = "dsp:nvSpPr"))]

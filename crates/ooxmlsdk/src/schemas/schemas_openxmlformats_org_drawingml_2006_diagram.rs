@@ -1353,12 +1353,12 @@ pub struct ColorTransformStyleLabel {
 pub struct Point {
   /// Model Identifier
   #[sdk(attr(qname = ":modelId"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub model_id: crate::simple_type::StringValue,
   /// Point Type
   #[sdk(attr(qname = ":type"))]
@@ -1366,12 +1366,12 @@ pub struct Point {
   pub r#type: Option<PointValues>,
   /// Connection Identifier
   #[sdk(attr(qname = ":cxnId"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub connection_id: Option<crate::simple_type::StringValue>,
   /// Property Set
   #[sdk(child(qname = "dgm:prSet"))]
@@ -1392,12 +1392,12 @@ pub struct Point {
 pub struct Connection {
   /// Model Identifier
   #[sdk(attr(qname = ":modelId"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub model_id: crate::simple_type::StringValue,
   /// Point Type
   #[sdk(attr(qname = ":type"))]
@@ -1405,21 +1405,21 @@ pub struct Connection {
   pub r#type: Option<ConnectionValues>,
   /// Source Identifier
   #[sdk(attr(qname = ":srcId"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub source_id: crate::simple_type::StringValue,
   /// Destination Identifier
   #[sdk(attr(qname = ":destId"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub destination_id: crate::simple_type::StringValue,
   /// Source Position
   #[sdk(attr(qname = ":srcOrd"))]
@@ -1429,21 +1429,21 @@ pub struct Connection {
   pub destination_position: crate::simple_type::UInt32Value,
   /// Parent Transition Identifier
   #[sdk(attr(qname = ":parTransId"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub parent_transition_id: Option<crate::simple_type::StringValue>,
   /// Sibling Transition Identifier
   #[sdk(attr(qname = ":sibTransId"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub sibling_transition_id: Option<crate::simple_type::StringValue>,
   /// Presentation Identifier
   #[sdk(attr(qname = ":presId"))]
@@ -1562,123 +1562,121 @@ pub struct Parameter {
   pub r#type: ParameterIdValues,
   /// Value
   #[sdk(attr(qname = ":val"))]
-  #[sdk(string_set(source = 0u32, union = 0u64, values = &["l", "ctr", "r", "none"]))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["t",
-            "mid",
-            "b",
-            "none",
-            "top",
-            "center",
-            "bottom"]
-        )
-    )]
-  #[sdk(string_set(source = 2u32, union = 0u64, values = &["horz", "vert"]))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["t", "b", "l", "r"]))]
-  #[sdk(
-        string_set(source = 4u32, union = 0u64, values = &["none", "t", "b", "l", "r"])
-    )]
-  #[sdk(
-        string_set(
-            source = 5u32,
-            union = 0u64,
-            values = &["fromL",
-            "fromR",
-            "fromT",
-            "fromB"]
-        )
-    )]
-  #[sdk(
-        string_set(
-            source = 6u32,
-            union = 0u64,
-            values = &["none",
-            "fromL",
-            "fromR",
-            "fromT",
-            "fromB"]
-        )
-    )]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["node", "trans"]))]
-  #[sdk(string_set(source = 8u32, union = 0u64, values = &["beg", "def", "end"]))]
-  #[sdk(
-        string_set(
-            source = 9u32,
-            union = 0u64,
-            values = &["stra",
-            "bend",
-            "curve",
-            "longCurve"]
-        )
-    )]
-  #[sdk(string_set(source = 10u32, union = 0u64, values = &["auto", "arr", "noArr"]))]
-  #[sdk(string_set(source = 11u32, union = 0u64, values = &["1D", "2D", "cust"]))]
-  #[sdk(string_set(source = 12u32, union = 0u64, values = &["none", "alongPath"]))]
-  #[sdk(string_set(source = 13u32, union = 0u64, values = &["none", "fNode"]))]
-  #[sdk(string_set(source = 14u32, union = 0u64, values = &["l", "ctr", "r"]))]
-  #[sdk(string_set(source = 15u32, union = 0u64, values = &["t", "mid", "b"]))]
-  #[sdk(string_set(source = 16u32, union = 0u64, values = &["1D", "2D"]))]
-  #[sdk(string_set(source = 17u32, union = 0u64, values = &["fromT", "fromB"]))]
-  #[sdk(string_set(source = 18u32, union = 0u64, values = &["bef", "aft"]))]
-  #[sdk(string_set(source = 19u32, union = 0u64, values = &["step", "stack"]))]
-  #[sdk(string_set(source = 20u32, union = 0u64, values = &["horz", "vert"]))]
-  #[sdk(string_set(source = 21u32, union = 0u64, values = &["none", "ctr"]))]
-  #[sdk(string_set(source = 22u32, union = 0u64, values = &["t", "mid", "b"]))]
-  #[sdk(string_set(source = 23u32, union = 0u64, values = &["l", "ctr", "r"]))]
-  #[sdk(string_set(source = 24u32, union = 0u64, values = &["none", "upr", "grav"]))]
-  #[sdk(string_set(source = 25u32, union = 0u64, values = &["tL", "tR", "bL", "bR"]))]
-  #[sdk(string_set(source = 26u32, union = 0u64, values = &["row", "col"]))]
-  #[sdk(string_set(source = 27u32, union = 0u64, values = &["revDir", "sameDir"]))]
-  #[sdk(
-        string_set(source = 28u32, union = 0u64, values = &["endCnv", "bal", "fixed"])
-    )]
-  #[sdk(string_set(source = 29u32, union = 0u64, values = &["ctr", "off"]))]
-  #[sdk(
-        string_set(
-            source = 30u32,
-            union = 0u64,
-            values = &["tL",
-            "tR",
-            "tCtrCh",
-            "tCtrDes",
-            "bL",
-            "bR",
-            "bCtrCh",
-            "bCtrDes",
-            "lT",
-            "lB",
-            "lCtrCh",
-            "lCtrDes",
-            "rT",
-            "rB",
-            "rCtrCh",
-            "rCtrDes"]
-        )
-    )]
-  #[sdk(number_type(source = 31u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(number_type(source = 32u32, union = 0u64, type_name = "xsd:double"))]
-  #[sdk(number_type(source = 33u32, union = 0u64, type_name = "xsd:boolean"))]
-  #[sdk(string_format(source = 34u32, union = 0u64, kind = "token"))]
-  #[sdk(
-        string_set(
-            source = 35u32,
-            union = 0u64,
-            values = &["auto",
-            "bCtr",
-            "ctr",
-            "midL",
-            "midR",
-            "tCtr",
-            "bL",
-            "bR",
-            "tL",
-            "tR",
-            "radial"]
-        )
-    )]
+  #[sdk[string_set(source = 0u32, union = 0u64, values = &["l", "ctr", "r", "none"])]]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["t",
+        "mid",
+        "b",
+        "none",
+        "top",
+        "center",
+        "bottom"]
+    )]]
+  #[sdk[string_set(source = 2u32, union = 0u64, values = &["horz", "vert"])]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["t", "b", "l", "r"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["none",
+        "t",
+        "b",
+        "l",
+        "r"]
+    )]]
+  #[sdk[string_set(
+        source = 5u32,
+        union = 0u64,
+        values = &["fromL",
+        "fromR",
+        "fromT",
+        "fromB"]
+    )]]
+  #[sdk[string_set(
+        source = 6u32,
+        union = 0u64,
+        values = &["none",
+        "fromL",
+        "fromR",
+        "fromT",
+        "fromB"]
+    )]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["node", "trans"])]]
+  #[sdk[string_set(source = 8u32, union = 0u64, values = &["beg", "def", "end"])]]
+  #[sdk[string_set(
+        source = 9u32,
+        union = 0u64,
+        values = &["stra",
+        "bend",
+        "curve",
+        "longCurve"]
+    )]]
+  #[sdk[string_set(source = 10u32, union = 0u64, values = &["auto", "arr", "noArr"])]]
+  #[sdk[string_set(source = 11u32, union = 0u64, values = &["1D", "2D", "cust"])]]
+  #[sdk[string_set(source = 12u32, union = 0u64, values = &["none", "alongPath"])]]
+  #[sdk[string_set(source = 13u32, union = 0u64, values = &["none", "fNode"])]]
+  #[sdk[string_set(source = 14u32, union = 0u64, values = &["l", "ctr", "r"])]]
+  #[sdk[string_set(source = 15u32, union = 0u64, values = &["t", "mid", "b"])]]
+  #[sdk[string_set(source = 16u32, union = 0u64, values = &["1D", "2D"])]]
+  #[sdk[string_set(source = 17u32, union = 0u64, values = &["fromT", "fromB"])]]
+  #[sdk[string_set(source = 18u32, union = 0u64, values = &["bef", "aft"])]]
+  #[sdk[string_set(source = 19u32, union = 0u64, values = &["step", "stack"])]]
+  #[sdk[string_set(source = 20u32, union = 0u64, values = &["horz", "vert"])]]
+  #[sdk[string_set(source = 21u32, union = 0u64, values = &["none", "ctr"])]]
+  #[sdk[string_set(source = 22u32, union = 0u64, values = &["t", "mid", "b"])]]
+  #[sdk[string_set(source = 23u32, union = 0u64, values = &["l", "ctr", "r"])]]
+  #[sdk[string_set(source = 24u32, union = 0u64, values = &["none", "upr", "grav"])]]
+  #[sdk[string_set(source = 25u32, union = 0u64, values = &["tL", "tR", "bL", "bR"])]]
+  #[sdk[string_set(source = 26u32, union = 0u64, values = &["row", "col"])]]
+  #[sdk[string_set(source = 27u32, union = 0u64, values = &["revDir", "sameDir"])]]
+  #[sdk[string_set(
+        source = 28u32,
+        union = 0u64,
+        values = &["endCnv",
+        "bal",
+        "fixed"]
+    )]]
+  #[sdk[string_set(source = 29u32, union = 0u64, values = &["ctr", "off"])]]
+  #[sdk[string_set(
+        source = 30u32,
+        union = 0u64,
+        values = &["tL",
+        "tR",
+        "tCtrCh",
+        "tCtrDes",
+        "bL",
+        "bR",
+        "bCtrCh",
+        "bCtrDes",
+        "lT",
+        "lB",
+        "lCtrCh",
+        "lCtrDes",
+        "rT",
+        "rB",
+        "rCtrCh",
+        "rCtrDes"]
+    )]]
+  #[sdk[number_type(source = 31u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[number_type(source = 32u32, union = 0u64, type_name = "xsd:double")]]
+  #[sdk[number_type(source = 33u32, union = 0u64, type_name = "xsd:boolean")]]
+  #[sdk[string_format(source = 34u32, union = 0u64, kind = "token")]]
+  #[sdk[string_set(
+        source = 35u32,
+        union = 0u64,
+        values = &["auto",
+        "bCtr",
+        "ctr",
+        "midL",
+        "midR",
+        "tCtr",
+        "bL",
+        "bR",
+        "tL",
+        "tR",
+        "radial"]
+    )]]
   pub val: Option<crate::simple_type::StringValue>,
 }
 /// Algorithm.
@@ -1709,200 +1707,198 @@ pub struct Shape {
   pub rotation: Option<crate::simple_type::DoubleValue>,
   /// Shape Type
   #[sdk(attr(qname = ":type"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["line",
-            "lineInv",
-            "triangle",
-            "rtTriangle",
-            "rect",
-            "diamond",
-            "parallelogram",
-            "trapezoid",
-            "nonIsoscelesTrapezoid",
-            "pentagon",
-            "hexagon",
-            "heptagon",
-            "octagon",
-            "decagon",
-            "dodecagon",
-            "star4",
-            "star5",
-            "star6",
-            "star7",
-            "star8",
-            "star10",
-            "star12",
-            "star16",
-            "star24",
-            "star32",
-            "roundRect",
-            "round1Rect",
-            "round2SameRect",
-            "round2DiagRect",
-            "snipRoundRect",
-            "snip1Rect",
-            "snip2SameRect",
-            "snip2DiagRect",
-            "plaque",
-            "ellipse",
-            "teardrop",
-            "homePlate",
-            "chevron",
-            "pieWedge",
-            "pie",
-            "blockArc",
-            "donut",
-            "noSmoking",
-            "rightArrow",
-            "leftArrow",
-            "upArrow",
-            "downArrow",
-            "stripedRightArrow",
-            "notchedRightArrow",
-            "bentUpArrow",
-            "leftRightArrow",
-            "upDownArrow",
-            "leftUpArrow",
-            "leftRightUpArrow",
-            "quadArrow",
-            "leftArrowCallout",
-            "rightArrowCallout",
-            "upArrowCallout",
-            "downArrowCallout",
-            "leftRightArrowCallout",
-            "upDownArrowCallout",
-            "quadArrowCallout",
-            "bentArrow",
-            "uturnArrow",
-            "circularArrow",
-            "leftCircularArrow",
-            "leftRightCircularArrow",
-            "curvedRightArrow",
-            "curvedLeftArrow",
-            "curvedUpArrow",
-            "curvedDownArrow",
-            "swooshArrow",
-            "cube",
-            "can",
-            "lightningBolt",
-            "heart",
-            "sun",
-            "moon",
-            "smileyFace",
-            "irregularSeal1",
-            "irregularSeal2",
-            "foldedCorner",
-            "bevel",
-            "frame",
-            "halfFrame",
-            "corner",
-            "diagStripe",
-            "chord",
-            "arc",
-            "leftBracket",
-            "rightBracket",
-            "leftBrace",
-            "rightBrace",
-            "bracketPair",
-            "bracePair",
-            "straightConnector1",
-            "bentConnector2",
-            "bentConnector3",
-            "bentConnector4",
-            "bentConnector5",
-            "curvedConnector2",
-            "curvedConnector3",
-            "curvedConnector4",
-            "curvedConnector5",
-            "callout1",
-            "callout2",
-            "callout3",
-            "accentCallout1",
-            "accentCallout2",
-            "accentCallout3",
-            "borderCallout1",
-            "borderCallout2",
-            "borderCallout3",
-            "accentBorderCallout1",
-            "accentBorderCallout2",
-            "accentBorderCallout3",
-            "wedgeRectCallout",
-            "wedgeRoundRectCallout",
-            "wedgeEllipseCallout",
-            "cloudCallout",
-            "cloud",
-            "ribbon",
-            "ribbon2",
-            "ellipseRibbon",
-            "ellipseRibbon2",
-            "leftRightRibbon",
-            "verticalScroll",
-            "horizontalScroll",
-            "wave",
-            "doubleWave",
-            "plus",
-            "flowChartProcess",
-            "flowChartDecision",
-            "flowChartInputOutput",
-            "flowChartPredefinedProcess",
-            "flowChartInternalStorage",
-            "flowChartDocument",
-            "flowChartMultidocument",
-            "flowChartTerminator",
-            "flowChartPreparation",
-            "flowChartManualInput",
-            "flowChartManualOperation",
-            "flowChartConnector",
-            "flowChartPunchedCard",
-            "flowChartPunchedTape",
-            "flowChartSummingJunction",
-            "flowChartOr",
-            "flowChartCollate",
-            "flowChartSort",
-            "flowChartExtract",
-            "flowChartMerge",
-            "flowChartOfflineStorage",
-            "flowChartOnlineStorage",
-            "flowChartMagneticTape",
-            "flowChartMagneticDisk",
-            "flowChartMagneticDrum",
-            "flowChartDisplay",
-            "flowChartDelay",
-            "flowChartAlternateProcess",
-            "flowChartOffpageConnector",
-            "actionButtonBlank",
-            "actionButtonHome",
-            "actionButtonHelp",
-            "actionButtonInformation",
-            "actionButtonForwardNext",
-            "actionButtonBackPrevious",
-            "actionButtonEnd",
-            "actionButtonBeginning",
-            "actionButtonReturn",
-            "actionButtonDocument",
-            "actionButtonSound",
-            "actionButtonMovie",
-            "gear6",
-            "gear9",
-            "funnel",
-            "mathPlus",
-            "mathMinus",
-            "mathMultiply",
-            "mathDivide",
-            "mathEqual",
-            "mathNotEqual",
-            "cornerTabs",
-            "squareTabs",
-            "plaqueTabs",
-            "chartX",
-            "chartStar",
-            "chartPlus"]
-        )
-    )]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["none", "conn"]))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["line",
+        "lineInv",
+        "triangle",
+        "rtTriangle",
+        "rect",
+        "diamond",
+        "parallelogram",
+        "trapezoid",
+        "nonIsoscelesTrapezoid",
+        "pentagon",
+        "hexagon",
+        "heptagon",
+        "octagon",
+        "decagon",
+        "dodecagon",
+        "star4",
+        "star5",
+        "star6",
+        "star7",
+        "star8",
+        "star10",
+        "star12",
+        "star16",
+        "star24",
+        "star32",
+        "roundRect",
+        "round1Rect",
+        "round2SameRect",
+        "round2DiagRect",
+        "snipRoundRect",
+        "snip1Rect",
+        "snip2SameRect",
+        "snip2DiagRect",
+        "plaque",
+        "ellipse",
+        "teardrop",
+        "homePlate",
+        "chevron",
+        "pieWedge",
+        "pie",
+        "blockArc",
+        "donut",
+        "noSmoking",
+        "rightArrow",
+        "leftArrow",
+        "upArrow",
+        "downArrow",
+        "stripedRightArrow",
+        "notchedRightArrow",
+        "bentUpArrow",
+        "leftRightArrow",
+        "upDownArrow",
+        "leftUpArrow",
+        "leftRightUpArrow",
+        "quadArrow",
+        "leftArrowCallout",
+        "rightArrowCallout",
+        "upArrowCallout",
+        "downArrowCallout",
+        "leftRightArrowCallout",
+        "upDownArrowCallout",
+        "quadArrowCallout",
+        "bentArrow",
+        "uturnArrow",
+        "circularArrow",
+        "leftCircularArrow",
+        "leftRightCircularArrow",
+        "curvedRightArrow",
+        "curvedLeftArrow",
+        "curvedUpArrow",
+        "curvedDownArrow",
+        "swooshArrow",
+        "cube",
+        "can",
+        "lightningBolt",
+        "heart",
+        "sun",
+        "moon",
+        "smileyFace",
+        "irregularSeal1",
+        "irregularSeal2",
+        "foldedCorner",
+        "bevel",
+        "frame",
+        "halfFrame",
+        "corner",
+        "diagStripe",
+        "chord",
+        "arc",
+        "leftBracket",
+        "rightBracket",
+        "leftBrace",
+        "rightBrace",
+        "bracketPair",
+        "bracePair",
+        "straightConnector1",
+        "bentConnector2",
+        "bentConnector3",
+        "bentConnector4",
+        "bentConnector5",
+        "curvedConnector2",
+        "curvedConnector3",
+        "curvedConnector4",
+        "curvedConnector5",
+        "callout1",
+        "callout2",
+        "callout3",
+        "accentCallout1",
+        "accentCallout2",
+        "accentCallout3",
+        "borderCallout1",
+        "borderCallout2",
+        "borderCallout3",
+        "accentBorderCallout1",
+        "accentBorderCallout2",
+        "accentBorderCallout3",
+        "wedgeRectCallout",
+        "wedgeRoundRectCallout",
+        "wedgeEllipseCallout",
+        "cloudCallout",
+        "cloud",
+        "ribbon",
+        "ribbon2",
+        "ellipseRibbon",
+        "ellipseRibbon2",
+        "leftRightRibbon",
+        "verticalScroll",
+        "horizontalScroll",
+        "wave",
+        "doubleWave",
+        "plus",
+        "flowChartProcess",
+        "flowChartDecision",
+        "flowChartInputOutput",
+        "flowChartPredefinedProcess",
+        "flowChartInternalStorage",
+        "flowChartDocument",
+        "flowChartMultidocument",
+        "flowChartTerminator",
+        "flowChartPreparation",
+        "flowChartManualInput",
+        "flowChartManualOperation",
+        "flowChartConnector",
+        "flowChartPunchedCard",
+        "flowChartPunchedTape",
+        "flowChartSummingJunction",
+        "flowChartOr",
+        "flowChartCollate",
+        "flowChartSort",
+        "flowChartExtract",
+        "flowChartMerge",
+        "flowChartOfflineStorage",
+        "flowChartOnlineStorage",
+        "flowChartMagneticTape",
+        "flowChartMagneticDisk",
+        "flowChartMagneticDrum",
+        "flowChartDisplay",
+        "flowChartDelay",
+        "flowChartAlternateProcess",
+        "flowChartOffpageConnector",
+        "actionButtonBlank",
+        "actionButtonHome",
+        "actionButtonHelp",
+        "actionButtonInformation",
+        "actionButtonForwardNext",
+        "actionButtonBackPrevious",
+        "actionButtonEnd",
+        "actionButtonBeginning",
+        "actionButtonReturn",
+        "actionButtonDocument",
+        "actionButtonSound",
+        "actionButtonMovie",
+        "gear6",
+        "gear9",
+        "funnel",
+        "mathPlus",
+        "mathMinus",
+        "mathMultiply",
+        "mathDivide",
+        "mathEqual",
+        "mathNotEqual",
+        "cornerTabs",
+        "squareTabs",
+        "plaqueTabs",
+        "chartX",
+        "chartStar",
+        "chartPlus"]
+    )]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["none", "conn"])]]
   pub r#type: Option<crate::simple_type::StringValue>,
   /// Relationship to Image Part
   #[sdk(attr(qname = "r:blip"))]
@@ -2174,23 +2170,21 @@ pub struct DiagramChooseIf {
   pub operator: FunctionOperatorValues,
   /// Value
   #[sdk(attr(qname = ":val"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(number_type(source = 2u32, union = 0u64, type_name = "xsd:boolean"))]
-  #[sdk(string_set(source = 3u32, union = 0u64, values = &["norm", "rev"]))]
-  #[sdk(
-        string_set(
-            source = 4u32,
-            union = 0u64,
-            values = &["l",
-            "r",
-            "hang",
-            "std",
-            "init"]
-        )
-    )]
-  #[sdk(string_set(source = 5u32, union = 0u64, values = &["none", "one", "branch"]))]
-  #[sdk(string_set(source = 6u32, union = 0u64, values = &["none", "lvl", "ctr"]))]
-  #[sdk(string_set(source = 7u32, union = 0u64, values = &["exact", "rel"]))]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[number_type(source = 2u32, union = 0u64, type_name = "xsd:boolean")]]
+  #[sdk[string_set(source = 3u32, union = 0u64, values = &["norm", "rev"])]]
+  #[sdk[string_set(
+        source = 4u32,
+        union = 0u64,
+        values = &["l",
+        "r",
+        "hang",
+        "std",
+        "init"]
+    )]]
+  #[sdk[string_set(source = 5u32, union = 0u64, values = &["none", "one", "branch"])]]
+  #[sdk[string_set(source = 6u32, union = 0u64, values = &["none", "lvl", "ctr"])]]
+  #[sdk[string_set(source = 7u32, union = 0u64, values = &["exact", "rel"])]]
   pub val: crate::simple_type::StringValue,
   #[sdk(
         choice(
@@ -2590,12 +2584,12 @@ pub struct DataModelExtensionList {
 pub struct PropertySet {
   /// Presentation Element Identifier
   #[sdk(attr(qname = ":presAssocID"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:int"))]
-  #[sdk(pattern(
-    source = 1u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:int")]]
+  #[sdk[pattern(
+        source = 1u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub presentation_element_id: Option<crate::simple_type::StringValue>,
   /// Presentation Name
   #[sdk(attr(qname = ":presName"))]

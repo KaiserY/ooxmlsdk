@@ -101,40 +101,38 @@ pub struct ContextNode {
   pub id: Option<crate::simple_type::StringValue>,
   /// type
   #[sdk(attr(qname = ":type"))]
-  #[sdk(
-        string_set(
-            source = 1u32,
-            union = 0u64,
-            values = &["root",
-            "unclassifiedInk",
-            "writingRegion",
-            "analysisHint",
-            "object",
-            "inkDrawing",
-            "image",
-            "paragraph",
-            "line",
-            "inkBullet",
-            "inkWord",
-            "textWord",
-            "customRecognizer",
-            "mathRegion",
-            "mathEquation",
-            "mathStruct",
-            "mathSymbol",
-            "mathIdentifier",
-            "mathOperator",
-            "mathNumber",
-            "nonInkDrawing",
-            "groupNode",
-            "mixedDrawing"]
-        )
-    )]
-  #[sdk(pattern(
-    source = 2u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
+  #[sdk[string_set(
+        source = 1u32,
+        union = 0u64,
+        values = &["root",
+        "unclassifiedInk",
+        "writingRegion",
+        "analysisHint",
+        "object",
+        "inkDrawing",
+        "image",
+        "paragraph",
+        "line",
+        "inkBullet",
+        "inkWord",
+        "textWord",
+        "customRecognizer",
+        "mathRegion",
+        "mathEquation",
+        "mathStruct",
+        "mathSymbol",
+        "mathIdentifier",
+        "mathOperator",
+        "mathNumber",
+        "nonInkDrawing",
+        "groupNode",
+        "mixedDrawing"]
+    )]]
+  #[sdk[pattern(
+        source = 2u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
   pub r#type: crate::simple_type::StringValue,
   /// rotatedBoundingBox
   #[sdk(attr(list, qname = ":rotatedBoundingBox"))]
@@ -148,23 +146,23 @@ pub struct ContextNode {
   pub content_type: Option<crate::simple_type::Int32Value>,
   /// ascender
   #[sdk(attr(qname = ":ascender"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point")]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
   pub ascender: Option<crate::simple_type::StringValue>,
   /// descender
   #[sdk(attr(qname = ":descender"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point")]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
   pub descender: Option<crate::simple_type::StringValue>,
   /// baseline
   #[sdk(attr(qname = ":baseline"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point")]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
   pub baseline: Option<crate::simple_type::StringValue>,
   /// midline
   #[sdk(attr(qname = ":midline"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point"))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:int"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "msink:ST_Point")]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:int")]]
   pub midline: Option<crate::simple_type::StringValue>,
   /// customRecognizerId
   #[sdk(attr(qname = ":customRecognizerId"))]
@@ -199,24 +197,22 @@ pub struct ContextNode {
   pub centroid: Option<crate::simple_type::StringValue>,
   /// semanticType
   #[sdk(attr(qname = ":semanticType"))]
-  #[sdk(
-        string_set(
-            source = 0u32,
-            union = 0u64,
-            values = &["none",
-            "underline",
-            "strikethrough",
-            "highlight",
-            "scratchOut",
-            "verticalRange",
-            "callout",
-            "enclosure",
-            "comment",
-            "container",
-            "connector"]
-        )
-    )]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt"))]
+  #[sdk[string_set(
+        source = 0u32,
+        union = 0u64,
+        values = &["none",
+        "underline",
+        "strikethrough",
+        "highlight",
+        "scratchOut",
+        "verticalRange",
+        "callout",
+        "enclosure",
+        "comment",
+        "container",
+        "connector"]
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt")]]
   pub semantic_type: Option<crate::simple_type::StringValue>,
   /// shapeName
   #[sdk(attr(qname = ":shapeName"))]
@@ -256,12 +252,12 @@ pub struct SourceLink {
   pub direction: Option<LinkDirectionValues>,
   /// ref
   #[sdk(attr(qname = ":ref"))]
-  #[sdk(pattern(
-    source = 0u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt"))]
+  #[sdk[pattern(
+        source = 0u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt")]]
   pub reference: Option<crate::simple_type::StringValue>,
 }
 /// Defines the DestinationLink Class.
@@ -273,11 +269,11 @@ pub struct DestinationLink {
   pub direction: Option<LinkDirectionValues>,
   /// ref
   #[sdk(attr(qname = ":ref"))]
-  #[sdk(pattern(
-    source = 0u32,
-    union = 0u64,
-    regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
-  ))]
-  #[sdk(number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt"))]
+  #[sdk[pattern(
+        source = 0u32,
+        union = 0u64,
+        regex = "\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}"
+    )]]
+  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "xsd:unsignedInt")]]
   pub reference: Option<crate::simple_type::StringValue>,
 }

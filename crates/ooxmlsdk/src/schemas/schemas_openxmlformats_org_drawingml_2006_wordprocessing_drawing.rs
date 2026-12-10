@@ -177,11 +177,11 @@ pub struct Inline {
   pub distance_from_right: Option<crate::simple_type::UInt32Value>,
   /// anchorId
   #[sdk(attr(qname = "wp14:anchorId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub wp14_anchor_id: Option<crate::simple_type::HexBinaryValue>,
   /// editId
   #[sdk(attr(qname = "wp14:editId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub edit_id: Option<crate::simple_type::HexBinaryValue>,
   /// Drawing Object Size
   #[sdk(child(qname = "wp:extent"))]
@@ -239,11 +239,11 @@ pub struct Anchor {
   pub allow_overlap: crate::simple_type::BooleanValue,
   /// editId
   #[sdk(attr(qname = "wp14:editId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub edit_id: Option<crate::simple_type::HexBinaryValue>,
   /// anchorId
   #[sdk(attr(qname = "wp14:anchorId"))]
-  #[sdk(string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32))]
+  #[sdk[string_length(source = 1u32, union = 0u64, min = 4u32, max = 4u32)]]
   pub wp14_anchor_id: Option<crate::simple_type::HexBinaryValue>,
   /// Simple Positioning Coordinates
   #[sdk(child(qname = "wp:simplePos"))]

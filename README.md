@@ -62,7 +62,8 @@ available.
 Package metadata is read eagerly, while Part payloads and typed roots are lazy.
 Saving serializes loaded roots and reuses original compressed data for unloaded
 payloads. Relationship-aware traversal can retain both the typed Part and its
-relationship id.
+relationship id. Use `parts::graph` to inspect part types and edit relationships
+through `PartRef` values.
 
 The `mce` feature processes known `mc:AlternateContent` and package-level
 compatibility behavior. The `flat-opc` feature supports string and reader APIs
@@ -98,7 +99,7 @@ than skipped files.
 | ClosedXML | 286 | 284 | 0 | 2 | 286 passed / 0 failed |
 | **Total** | **5477** | **5366** | **16** | **95** | **5477 passed / 0 failed** |
 
-Last full run: 2026-11-03. Per-corpus commands, classifications, and run history
+Last full run: 2026-12-10. Per-corpus commands, classifications, and run history
 are maintained in the test-suite documentation.
 
 ## Status

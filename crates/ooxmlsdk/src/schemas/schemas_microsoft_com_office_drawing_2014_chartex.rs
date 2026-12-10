@@ -676,14 +676,14 @@ pub struct AxisUnitsLabel {
 pub struct CategoryAxisScaling {
   /// gapWidth
   #[sdk(attr(qname = ":gapWidth"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = true,
-    max_inclusive = false,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = true,
+        max_inclusive = false,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub gap_width: Option<crate::simple_type::StringValue>,
 }
 /// Defines the ValueAxisScaling Class.
@@ -692,35 +692,35 @@ pub struct CategoryAxisScaling {
 pub struct ValueAxisScaling {
   /// max
   #[sdk(attr(qname = ":max"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:double"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:double")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub max: Option<crate::simple_type::StringValue>,
   /// min
   #[sdk(attr(qname = ":min"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:double"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:double")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub min: Option<crate::simple_type::StringValue>,
   /// majorUnit
   #[sdk(attr(qname = ":majorUnit"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub major_unit: Option<crate::simple_type::StringValue>,
   /// minorUnit
   #[sdk(attr(qname = ":minorUnit"))]
-  #[sdk(number_range(
-    source = 0u32,
-    union = 0u64,
-    min = "0",
-    min_inclusive = false,
-    max_inclusive = false,
-  ))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_range(
+        source = 0u32,
+        union = 0u64,
+        min = "0",
+        min_inclusive = false,
+        max_inclusive = false,
+    )]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub minor_unit: Option<crate::simple_type::StringValue>,
 }
 /// Defines the AxisTitle Class.
@@ -1249,13 +1249,13 @@ pub struct Binning {
   pub interval_closed: Option<IntervalClosedSide>,
   /// underflow
   #[sdk(attr(qname = ":underflow"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:double"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:double")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub underflow: Option<crate::simple_type::StringValue>,
   /// overflow
   #[sdk(attr(qname = ":overflow"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:double"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:double")]]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub overflow: Option<crate::simple_type::StringValue>,
   #[sdk(
         choice(

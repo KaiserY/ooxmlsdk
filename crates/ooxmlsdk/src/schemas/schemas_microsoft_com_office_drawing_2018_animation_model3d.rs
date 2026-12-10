@@ -42,8 +42,8 @@ pub struct AnimationProperties {
   pub length: crate::simple_type::StringValue,
   /// count
   #[sdk(attr(qname = ":count"))]
-  #[sdk(number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt"))]
-  #[sdk(string_set(source = 1u32, union = 0u64, values = &["indefinite"]))]
+  #[sdk[number_type(source = 0u32, union = 0u64, type_name = "xsd:unsignedInt")]]
+  #[sdk[string_set(source = 1u32, union = 0u64, values = &["indefinite"])]]
   pub count: Option<crate::simple_type::StringValue>,
   /// auto
   #[sdk(attr(qname = ":auto"))]

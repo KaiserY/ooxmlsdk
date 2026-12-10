@@ -10,7 +10,7 @@
 pub struct Extension {
   /// uri
   #[sdk(attr(qname = "w16cur:uri"))]
-  #[sdk(string_format(source = 1u32, union = 0u64, kind = "token"))]
+  #[sdk[string_format(source = 1u32, union = 0u64, kind = "token")]]
   pub w16cur_uri: Option<crate::simple_type::StringValue>,
   #[sdk(any)]
   pub xml_children: std::boxed::Box<[u8]>,

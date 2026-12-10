@@ -23220,7 +23220,7 @@ fn chart_space_shapes(
             chart_theme_colors,
             chart_space.color_map_override.as_deref(),
           );
-          resolved.stroke = word_chart_trendline_stroke(
+          resolved.stroke = word_chart_other_line_stroke(
             trendline.chart_shape_properties.as_deref(),
             chart_space,
             chart_style_id,
@@ -23260,13 +23260,64 @@ fn chart_space_shapes(
         .group_decorations
         .iter()
         .map(|group| {
-          crate::pptx::chart::CartesianChartGroupDecorationStyle::from_group(group, |properties| {
-            drawingml_chart_shape_common_style(
-              properties,
-              chart_theme_colors,
-              chart_space.color_map_override.as_deref(),
-            )
-          })
+          let mut paint = crate::pptx::chart::CartesianChartGroupDecorationStyle::from_group(
+            group,
+            |properties| {
+              drawingml_chart_shape_common_style(
+                properties,
+                chart_theme_colors,
+                chart_space.color_map_override.as_deref(),
+              )
+            },
+          );
+          if chart
+            .series
+            .get(group.first_series_index)
+            .is_some_and(|series| series.kind == shared_chart::ChartSeriesKind::Stock)
+          {
+            if let Some(lines) = group.high_low_lines {
+              paint.high_low_lines.stroke = word_chart_other_line_stroke(
+                lines.chart_shape_properties.as_deref(),
+                chart_space,
+                chart_style_id,
+                chart_theme_lines,
+                chart_theme_colors,
+              )
+              .map_or(
+                common::ShapeStyleValue::NoPaint,
+                common::ShapeStyleValue::Paint,
+              );
+            }
+            if group.up_down_bars.is_some() {
+              let colors = shared_chart::automatic_stock_bar_fill_colors(chart_style_id, |token| {
+                word_chart_scheme_color(chart_space, chart_theme_colors, token)
+                  .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))
+              });
+              for (bar, color) in [&mut paint.up_bars, &mut paint.down_bars]
+                .into_iter()
+                .zip(colors)
+              {
+                if matches!(bar.fill, common::ShapeStyleValue::Unspecified)
+                  && let Some(color) = color
+                {
+                  let fill = word_automatic_chart_fill_style(
+                    chart_style_id,
+                    false,
+                    &word_chart_rgb_placeholder(color),
+                    chart_theme_fills,
+                    chart_theme_colors,
+                    chart_space.color_map_override.as_deref(),
+                  );
+                  bar.fill = if matches!(fill, common::ShapeStyleValue::Unspecified) {
+                    common::ShapeStyleValue::Paint(common::Fill::Solid(common_rgb(color, 1.0)))
+                  } else {
+                    fill
+                  };
+                }
+              }
+            }
+          }
+          paint
         })
         .collect()
     })
@@ -24456,7 +24507,7 @@ fn word_automatic_chart_fill_style(
   )
 }
 
-fn word_chart_trendline_stroke(
+fn word_chart_other_line_stroke(
   properties: Option<&c::ChartShapeProperties>,
   chart_space: &c::ChartSpace,
   chart_style_id: u8,
@@ -29387,7 +29438,10 @@ fn vml_shape_shape_with_style(
     .filter(|fontwork| {
       fontwork.authored_envelope
         || fontwork_coordinate_size.is_some()
-        || fontwork.preset == a::TextShapeValues::TextInflateTop
+        || matches!(
+          fontwork.preset,
+          a::TextShapeValues::TextInflateTop | a::TextShapeValues::TextDeflateInflateDeflate
+        )
     })
     .and_then(|_| vml_fontwork_open_envelope(&inline.geometry));
   if let Some(fontwork) =
@@ -29416,12 +29470,9 @@ fn vml_shape_shape_with_style(
     // the containing block maps coordinates and does not clip the envelope
     // (VML specification, shape coordinate system). Native controls scaling
     // coordsize independently from the path distinguish this from resizing
-    // a preset to the nominal host. Legacy inflate-top (spt164) also consumes
-    // its authored open path at standard coordinates: native path/formula
-    // controls change the envelope independently of its preset and adjustment.
-    // Its cubic upper boundary is not DrawingML textInflateTop's quadratic.
-    // Other recognized presets retain their established normalization; neither
-    // route paints a separate host outline.
+    // a preset to the nominal host. For spt164 and spt167, native controls
+    // also retain authored open boundaries at the standard coordinate size.
+    // Their cubic curves keep the coordinates from the VML path and formulas.
     inline.geometry = authored_envelope.unwrap_or(InlineShapeGeometry::Rectangle);
     inline.text_fill = inline.fill_override.clone();
     inline.text_image_fill = filled.then(|| inline.fill_image.take()).flatten();
@@ -69452,17 +69503,16 @@ mod tests {
   }
 
   #[test]
-  fn print_field_update_preserves_optional_body_caches_and_automatic_fields() {
-    // Native fixed-format controls: an explicit print-update switch owns
-    // MERGEFIELD/TITLE, while IF still refreshes with the switch disabled.
-    // A clock is not required to evaluate these non-clock instructions.
+  fn print_field_update_preserves_static_body_caches_and_locks() {
+    // Word's isolated static IF stays cached with print updates off, just
+    // like MERGEFIELD and TITLE. A page-field refresh is a separate trigger.
     for enabled in [false, true] {
       for locked in [false, true] {
         for simple in [false, true] {
-          for (instruction, refreshed, optional) in [
-            ("MERGEFIELD Alpha", "«Alpha»", true),
-            ("TITLE", "Current title", true),
-            ("IF 1 = 1 &quot;YES&quot; &quot;NO&quot;", "YES", false),
+          for (instruction, refreshed) in [
+            ("MERGEFIELD Alpha", "«Alpha»"),
+            ("TITLE", "Current title"),
+            ("IF 1 = 1 &quot;YES&quot; &quot;NO&quot;", "YES"),
           ] {
             let contents = if simple {
               format!(
@@ -69495,7 +69545,7 @@ mod tests {
               &CustomXmlBindings::default(),
               &mut ids,
             );
-            let expected = if locked || (optional && !enabled) {
+            let expected = if locked || !enabled {
               "CACHED"
             } else {
               refreshed
@@ -79311,7 +79361,7 @@ mod tests {
   fn chart_trendline_inherits_other_lines_and_preserves_direct_components() {
     let resolve = |xml: &str| {
       let properties = c::ChartShapeProperties::from_bytes(xml.as_bytes()).unwrap();
-      word_chart_trendline_stroke(
+      word_chart_other_line_stroke(
         Some(&properties),
         &c::ChartSpace::default(),
         2,

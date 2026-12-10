@@ -1,6 +1,8 @@
 //! GDI+ HighQualityBicubic sampling of a flat rectangular picture material.
 
-use super::{FillRule, ImageItem, Mask, Pixmap, RgbaImage, SkTransform, path_from_commands};
+use super::{
+  FillRule, ImageItem, RgbaImage, SkTransform, Surface, path_coverage, path_from_commands,
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum PictureBoundary {
@@ -92,7 +94,7 @@ fn horizontal_sample_phase(origin: f32) -> f64 {
 }
 
 pub(super) fn draw_picture(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   source: &RgbaImage,
   image: &ImageItem<'_>,
   transform: SkTransform,
@@ -162,8 +164,13 @@ pub(super) fn draw_picture(
   }
   if boundary != PictureBoundary::SolidMesh && !image.clip_path.is_empty() {
     let path = path_from_commands(&image.clip_path, &[], true)?;
-    let mut clip = Mask::new(pixmap.width(), pixmap.height())?;
-    clip.fill_path(&path, FillRule::EvenOdd, true, transform);
+    let clip = path_coverage(
+      &path,
+      (pixmap.width(), pixmap.height()),
+      FillRule::EvenOdd,
+      true,
+      transform,
+    )?;
     pixmap.apply_mask(&clip);
   }
   Some(())

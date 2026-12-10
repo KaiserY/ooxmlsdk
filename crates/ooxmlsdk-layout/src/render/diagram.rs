@@ -10295,9 +10295,11 @@ mod tests {
           let pres = 100 + i;
           let trans = 200 + i;
           let trans_pres = 300 + i;
-          points.push(format!(r#"<dgm:pt modelId="{i}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>node{i}</a:t></a:r></a:p></dgm:t></dgm:pt><dgm:pt modelId="{trans}" type="sibTrans" cxnId="{i}"/>"#));
+          let parent_trans = 400 + i;
+          let order = i - 1;
+          points.push(format!(r#"<dgm:pt modelId="{i}"><dgm:t><a:bodyPr/><a:p><a:r><a:t>node{i}</a:t></a:r></a:p></dgm:t></dgm:pt><dgm:pt modelId="{parent_trans}" type="parTrans" cxnId="{i}"/><dgm:pt modelId="{trans}" type="sibTrans" cxnId="{i}"/>"#));
           presentation.push(format!(r#"<dgm:pt modelId="{pres}" type="pres"><dgm:prSet presAssocID="{i}" presName="{name}"/></dgm:pt><dgm:pt modelId="{trans_pres}" type="pres"><dgm:prSet presAssocID="{trans}" presName="transition"/></dgm:pt>"#));
-          connections.push_str(&format!(r#"<dgm:cxn modelId="{i}" type="parOf" srcId="0" destId="{i}" srcOrd="{i}" destOrd="0" sibTransId="{trans}"/><dgm:cxn modelId="{pres}" type="presOf" srcId="{i}" destId="{pres}" srcOrd="0" destOrd="0"/><dgm:cxn modelId="{trans}" type="presParOf" srcId="100" destId="{pres}" srcOrd="{i}" destOrd="0"/><dgm:cxn modelId="{trans_pres}" type="presParOf" srcId="100" destId="{trans_pres}" srcOrd="{i}" destOrd="0"/>"#));
+          connections.push_str(&format!(r#"<dgm:cxn modelId="{i}" type="parOf" srcId="0" destId="{i}" srcOrd="{order}" destOrd="0" parTransId="{parent_trans}" sibTransId="{trans}"/><dgm:cxn modelId="{pres}" type="presOf" srcId="{i}" destId="{pres}" srcOrd="0" destOrd="0"/><dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{pres}" srcOrd="{}" destOrd="0"/><dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{trans_pres}" srcOrd="{}" destOrd="0"/>"#, 500 + i, 2 * order, 600 + i, 2 * order + 1));
         }
         if reverse_presentation_order {
           presentation.reverse();
@@ -10610,25 +10612,29 @@ mod tests {
     );
     for i in 1..=count {
       let presentation = 100 + i;
+      let transition = 300 + i;
+      let parent_transition = 700 + i;
+      let order = i - 1;
       if !orphan_first_node || i != 1 {
         points.push_str(&format!(r#"<dgm:pt modelId="{i}"/>"#));
       }
       points.push_str(&format!(
-        r#"<dgm:pt modelId="{presentation}" type="pres"><dgm:prSet presAssocID="{i}" presName="item"/></dgm:pt>"#,
+        r#"<dgm:pt modelId="{parent_transition}" type="parTrans" cxnId="{i}"/><dgm:pt modelId="{transition}" type="sibTrans" cxnId="{i}"/><dgm:pt modelId="{presentation}" type="pres"><dgm:prSet presAssocID="{i}" presName="item"/></dgm:pt>"#,
       ));
       connections.push_str(&format!(
-        r#"<dgm:cxn modelId="{i}" type="parOf" srcId="0" destId="{i}" srcOrd="{i}" destOrd="0"/><dgm:cxn modelId="{presentation}" type="presOf" srcId="{i}" destId="{presentation}" srcOrd="0" destOrd="0"/><dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{presentation}" srcOrd="{i}" destOrd="0"/>"#,
+        r#"<dgm:cxn modelId="{i}" type="parOf" srcId="0" destId="{i}" srcOrd="{order}" destOrd="0" parTransId="{parent_transition}" sibTransId="{transition}"/><dgm:cxn modelId="{presentation}" type="presOf" srcId="{i}" destId="{presentation}" srcOrd="0" destOrd="0"/><dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{presentation}" srcOrd="{}" destOrd="0"/>"#,
         200 + i,
+        2 * order,
       ));
       if i < count {
-        let transition = 300 + i;
         let transition_presentation = 400 + i;
         points.push_str(&format!(
-          r#"<dgm:pt modelId="{transition}" type="sibTrans"/><dgm:pt modelId="{transition_presentation}" type="pres"><dgm:prSet presAssocID="{transition}" presName="gap"/></dgm:pt>"#,
+          r#"<dgm:pt modelId="{transition_presentation}" type="pres"><dgm:prSet presAssocID="{transition}" presName="gap"/></dgm:pt>"#,
         ));
         connections.push_str(&format!(
-          r#"<dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{transition_presentation}" srcOrd="{i}" destOrd="0"/>"#,
+          r#"<dgm:cxn modelId="{}" type="presParOf" srcId="100" destId="{transition_presentation}" srcOrd="{}" destOrd="0"/>"#,
           500 + i,
+          2 * order + 1,
         ));
         if explicit_transition_binding {
           connections.push_str(&format!(

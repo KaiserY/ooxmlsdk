@@ -31,11 +31,12 @@ use ooxmlsdk_layout::{
 const OFFICE_MIN_JPEG_SOURCE_BYTES: u64 = 650;
 
 use super::native_png::NativePng;
-use ooxmlsdk_layout::common::gdiplus_resample::{
+use ooxmlsdk_layout::units::office_raster_axis_points;
+use ooxmlsdk_render::gdiplus_resample::{
   GDIPLUS_BILINEAR_ONE, GDIPLUS_BITMAP_AREA_THRESHOLD, gdiplus_bilinear_axes,
-  gdiplus_bilinear_rgb_window, resize_gdiplus_bilinear, resize_gdiplus_straight_rgba_bilinear,
+  gdiplus_bilinear_rgb_window, gdiplus_round_down_f32, gdiplus_unassociate_rgb,
+  resize_gdiplus_bilinear, resize_gdiplus_straight_rgba_bilinear,
 };
-use ooxmlsdk_layout::units::{gdiplus_round_down_f32, office_raster_axis_points};
 
 pub(super) const WORD_CHART_3D_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.wordprocessing-chart-3d+png";
@@ -1530,26 +1531,15 @@ impl ImageSet {
         "SVG image has an invalid intrinsic size".to_string(),
       ));
     }
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
-      PdfError::Image(format!(
-        "could not allocate {width}x{height} SVG raster fallback"
-      ))
-    })?;
-    resvg::render(
-      tree,
-      resvg::tiny_skia::Transform::from_scale(
-        width as f32 / tree_size.width(),
-        height as f32 / tree_size.height(),
-      ),
-      &mut pixmap.as_mut(),
-    );
+    let pixels = ooxmlsdk_render::svg::rasterize(tree, width, height)
+      .ok_or_else(|| PdfError::Image(format!("could not rasterize {width}x{height} SVG image")))?;
 
-    // tiny-skia stores premultiplied sRGB RGBA. PDF's sampled image and SMask
-    // require independent straight RGB and alpha planes.
+    // SVG rasterization returns associated sRGB. PDF embeds independent
+    // straight RGB and SMask planes.
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
     let mut alpha = Vec::with_capacity(width as usize * height as usize);
     let mut has_transparency = false;
-    for pixel in pixmap.data().as_chunks::<4>().0.iter() {
+    for pixel in pixels.as_chunks::<4>().0 {
       let a = u16::from(pixel[3]);
       has_transparency |= a != 255;
       for channel in &pixel[..3] {
@@ -1881,54 +1871,18 @@ fn svg_raster_dimensions(
   Ok((width as u32, height as u32))
 }
 
-fn svg_options(office_math: bool) -> &'static usvg::Options<'static> {
-  static IMAGE_OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-  static MATH_OPTIONS: OnceLock<usvg::Options<'static>> = OnceLock::new();
-  let cached = if office_math {
-    &MATH_OPTIONS
+fn svg_options(office_math: bool) -> &'static usvg::Options {
+  static IMAGE_OPTIONS: OnceLock<usvg::Options> = OnceLock::new();
+  static MATH_OPTIONS: OnceLock<usvg::Options> = OnceLock::new();
+  if office_math {
+    MATH_OPTIONS.get_or_init(usvg::Options::default)
   } else {
-    &IMAGE_OPTIONS
-  };
-  cached.get_or_init(|| {
-    let select_font = usvg::FontResolver::default_font_selector();
-    let select_fallback = usvg::FontResolver::default_fallback_selector();
-    let mut options = usvg::Options {
-      font_resolver: usvg::FontResolver {
-        select_font: Box::new(move |font, database| {
-          initialize_svg_system_fonts(database);
-          select_font(font, database)
-        }),
-        select_fallback: Box::new(move |character, used_fonts, database| {
-          initialize_svg_system_fonts(database);
-          select_fallback(character, used_fonts, database)
-        }),
-      },
+    IMAGE_OPTIONS.get_or_init(|| usvg::Options {
+      // Word's package SVG uses Arial 12 when the source omits a font.
+      font_family: "Arial".to_owned(),
       ..usvg::Options::default()
-    };
-    if !office_math {
-      // Word's package-SVG controls use Arial 12 when the source omits a font.
-      // Generated OfficeMath has a separately owned source-font contract.
-      options.font_family = "Arial".to_owned();
-    }
-    options
-  })
-}
-
-fn initialize_svg_system_fonts(database: &mut Arc<usvg::fontdb::Database>) {
-  if !database.is_empty() {
-    return;
+    })
   }
-  // Our options start each tree with an empty database. Install its initial
-  // shared face-ID namespace only on the first actual font request; never
-  // replace a nonempty database whose IDs may already be used by the tree.
-  // usvg forwards these callbacks to nested SVGs as well. Path-only artwork
-  // does not need a system font scan or a separate XML prepass.
-  static SYSTEM_FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-  *database = Arc::clone(SYSTEM_FONTS.get_or_init(|| {
-    let mut database = usvg::fontdb::Database::new();
-    database.load_system_fonts();
-    Arc::new(database)
-  }));
 }
 
 fn image_data_key(data: &[u8]) -> (usize, usize) {
@@ -4233,7 +4187,7 @@ fn prepare_completed_scene_image(
       for pixel in premultiplied.pixels_mut() {
         let [r, g, b, alpha] = pixel.0;
         if alpha != 0 && alpha != u8::MAX {
-          let rgb = ooxmlsdk_layout::common::gdiplus_unassociate_rgb([r, g, b], alpha);
+          let rgb = gdiplus_unassociate_rgb([r, g, b], alpha);
           pixel.0[..3].copy_from_slice(&associate_black_rgb(rgb, alpha, 0));
         }
       }
@@ -4788,7 +4742,7 @@ fn resize_for_gdiplus_argb_bitmap(image: DynamicImage, target_size: (u32, u32)) 
     resize_for_gdiplus_fixed_area(DynamicImage::ImageRgba8(associated), target_size).into_rgba8();
   for pixel in resized.pixels_mut() {
     let [r, g, b, alpha] = pixel.0;
-    let rgb = ooxmlsdk_layout::common::gdiplus_unassociate_rgb([r, g, b], alpha);
+    let rgb = gdiplus_unassociate_rgb([r, g, b], alpha);
     pixel.0[..3].copy_from_slice(&rgb);
   }
   DynamicImage::ImageRgba8(resized)

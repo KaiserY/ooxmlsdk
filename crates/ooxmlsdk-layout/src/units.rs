@@ -151,16 +151,7 @@ pub fn quantize_points_to_office_print_grid(value: f32) -> f32 {
     / OFFICE_FIXED_OUTPUT_DPI
 }
 
-pub fn gdiplus_round_down_f32(value: f64) -> f32 {
-  // GDI+ raster spans run with MXCSR rounding toward negative infinity.
-  // Preserve that operation locally without changing the caller's FP state.
-  let rounded = value as f32;
-  if f64::from(rounded) > value {
-    rounded.next_down()
-  } else {
-    rounded
-  }
-}
+pub use ooxmlsdk_render::gdiplus_resample::gdiplus_round_down_f32;
 
 const GDIPLUS_DOTS_PER_POINT: f64 = (600.0_f64 / 72.0).next_down();
 const GDIPLUS_POINTS_PER_DOT: f64 = (72.0_f32 / 600.0) as f64;
@@ -210,8 +201,8 @@ pub fn office_pdf_matrix_number(value: f32) -> f32 {
   ((value * scale).round() / scale) as f32
 }
 
-/// The Office PDF writer records the bottom ordinate and each image matrix coefficient to five
-/// significant digits independently, then the painter returns to page-top coordinates.
+/// Realize the Office PDF writer's five-significant-digit rectangle operands
+/// and return to page-top coordinates. Image matrices use the same rounding.
 pub fn office_image_matrix_bounds(
   page_height: f32,
   left: f32,

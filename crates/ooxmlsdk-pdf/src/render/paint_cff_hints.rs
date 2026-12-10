@@ -6,15 +6,15 @@
 //! width, interpolate between active stem edges, and keep Skrifa's Y result.
 //! Type2 vstem/hintmask ownership follows Adobe's Type2 specification; the
 //! edge interpolation follows the same piecewise mapping as CF2 hint maps.
-use resvg::tiny_skia::{Path, PathBuilder, PathSegment};
 use skrifa::{
   FontRef,
   raw::{
     TableProvider,
-    ps::{cff::CffFontRef, cs::CommandSink, transform::FontMatrix},
+    ps::{FontMatrix, cff::CffFontRef, charstring::CommandSink},
     types::{Fixed, GlyphId},
   },
 };
+use tiny_skia_path::{Path, PathBuilder, PathSegment};
 
 #[derive(Clone, Copy)]
 struct Stem {

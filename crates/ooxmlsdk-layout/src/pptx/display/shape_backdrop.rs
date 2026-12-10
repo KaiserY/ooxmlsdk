@@ -734,7 +734,7 @@ pub(super) fn flat_soft_edge(
   let mask = raster::rasterize_vector_items_at_mapping(
     &source,
     mapping,
-    raster::RasterPrimitiveAntialiasing::ExactAliasedFill,
+    raster::RasterPrimitiveAntialiasing::GdiPlusAliased,
   )?;
   let mut paint = raster::rasterize_powerpoint_effect_paint(source, mapping)?;
   let pt = crate::units::POINTS_PER_CSS_PIXEL;

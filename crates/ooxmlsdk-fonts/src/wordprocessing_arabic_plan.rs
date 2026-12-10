@@ -7,7 +7,7 @@
 //! The temporary bytes are discarded after compiling the cached plan. They are
 //! never used for glyph metrics, substitution, outlines or PDF embedding.
 
-use harfrust::{FontRef, Tag};
+use skrifa::{FontRef, Tag};
 
 fn u16_at(data: &[u8], offset: usize) -> Option<usize> {
   Some(u16::from_be_bytes(data.get(offset..offset.checked_add(2)?)?.try_into().ok()?) as usize)

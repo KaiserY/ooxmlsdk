@@ -8,6 +8,11 @@ use crate::common::drawingml_image_effects::{
   unchanged_foreground_backdrop,
 };
 use image::RgbaImage;
+use ooxmlsdk_render::{
+  coverage::FillRule,
+  raster::{AlphaColor, RasterPaint, Surface},
+};
+use tiny_skia_path::{PathBuilder, Rect, Transform};
 
 pub(super) fn lower(
   chart: &ClusteredColumnChart<'_>,
@@ -29,7 +34,7 @@ pub(super) fn lower(
     return None;
   }
   let mut selected = None;
-  let mut footprints = tiny_skia::PathBuilder::new();
+  let mut footprints = PathBuilder::new();
   // On a floor 100 model units wide, the 2/4/8 pt controls extend the
   // half-alpha edge by 1/2/4 units. Preserve the model aspect in the kernel.
   let depth = camera.model_depth / category_extent;
@@ -127,7 +132,7 @@ pub(super) fn lower(
       } else {
         0.0
       };
-      let bounds = tiny_skia::Rect::from_xywh(
+      let bounds = Rect::from_xywh(
         (slot.center - slot.width * 0.5) as f32 * category_span,
         (if projected_texture {
           1.0 - back
@@ -157,15 +162,14 @@ pub(super) fn lower(
   }
   let padding = (radius * y_scale.max(1.0)).ceil() as u32 + 1;
   let (width, height) = (width_px as u32, height_px as u32);
-  let mut mask = tiny_skia::Pixmap::new(width + 2 * padding, height + 2 * padding)?;
+  let mut mask = Surface::new(width + 2 * padding, height + 2 * padding)?;
   mask.fill_path(
     &footprints.finish()?,
-    &tiny_skia::Paint::default(),
-    tiny_skia::FillRule::Winding,
-    tiny_skia::Transform::from_translate(padding as f32, padding as f32),
-    None,
+    &RasterPaint::solid(AlphaColor::BLACK),
+    FillRule::Winding,
+    Transform::from_translate(padding as f32, padding as f32),
   );
-  let mask = RgbaImage::from_raw(mask.width(), mask.height(), mask.take())?;
+  let mask = RgbaImage::from_raw(mask.width(), mask.height(), mask.into_premultiplied())?;
   let image = chart_shadow_texture(
     &mask,
     radius,

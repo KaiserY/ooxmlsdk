@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock};
 
 use pdf_writer::types::{LineCapStyle, LineJoinStyle, TextRenderingMode};
 use pdf_writer::{Content, Finish, Name, Str, TextStr};
@@ -60,12 +61,36 @@ impl PreparedOfficeMathSvg {
   }
 }
 
-pub(super) fn prepare_svg(data: &[u8], options: &usvg::Options<'_>) -> Result<PreparedSvg> {
+pub(super) fn prepare_svg(data: &[u8], options: &usvg::Options) -> Result<PreparedSvg> {
   let data = office_svg_viewport(data)?;
-  let tree = usvg::Tree::from_data(&data, options)
+  let tree = parse_svg_tree(&data, options)
     .map_err(|error| PdfError::Image(format!("failed to decode SVG image: {error}")))?;
   validate_tree_size(&tree, "SVG image")?;
   Ok(PreparedSvg { tree })
+}
+
+fn svg_font_database() -> &'static Arc<usvg::fontdb::Database> {
+  static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+    let mut database = usvg::fontdb::Database::new();
+    database.load_system_fonts();
+    Arc::new(database)
+  });
+  &FONTS
+}
+
+fn parse_svg_tree(
+  data: &[u8],
+  options: &usvg::Options,
+) -> std::result::Result<usvg::Tree, usvg::Error> {
+  static FONTS: LazyLock<usvg::FontdbResolver> =
+    LazyLock::new(|| usvg::FontdbResolver::new(|| svg_font_database().clone()));
+  // Both package SVG and OfficeMath share stable font keys, and path-only
+  // artwork does not trigger a system font scan.
+  let resolvers = usvg::Resolvers {
+    font: &*FONTS,
+    ..usvg::Resolvers::default()
+  };
+  usvg::Tree::from_data(data, options, &resolvers)
 }
 
 fn office_svg_viewport(data: &[u8]) -> Result<Cow<'_, [u8]>> {
@@ -170,10 +195,10 @@ fn svg_viewport_error(error: impl std::fmt::Display) -> PdfError {
 
 pub(super) fn prepare_office_math_svg(
   data: &[u8],
-  options: &usvg::Options<'_>,
+  options: &usvg::Options,
 ) -> Result<PreparedOfficeMathSvg> {
   let semantic_sources = parse_office_math_semantic_sources(data)?;
-  let tree = usvg::Tree::from_data(data, options)
+  let tree = parse_svg_tree(data, options)
     .map_err(|error| PdfError::Image(format!("failed to decode OfficeMath SVG: {error}")))?;
   Ok(PreparedOfficeMathSvg {
     tree,
@@ -497,7 +522,7 @@ pub(super) struct SvgWriteContext<'a> {
 /// path and graphics-state operators without changing SVG compositing.
 ///
 /// Unsupported paint servers, clips, masks, filters, isolated/transparent
-/// groups, and embedded images are intentionally routed to the complete resvg
+/// groups, and embedded images are intentionally routed to the SVG raster
 /// fallback before any page content or resource is mutated.
 pub(super) fn svg_scene_is_directly_writable(scene: &PreparedSvg) -> bool {
   svg_group_is_directly_writable(scene.tree().root())
@@ -668,7 +693,7 @@ fn write_group(
         write_text(content, text, scene.tree(), context, Some(source))?;
       }
       OfficeMathSemanticTreeCarrier::DroppedWhitespace(transform) => {
-        write_dropped_semantic_space(content, transform, source, scene.tree(), context)?;
+        write_dropped_semantic_space(content, transform, source, context)?;
       }
     }
     content.restore_state();
@@ -938,7 +963,7 @@ fn write_text(
         }
         | OfficeMathTextMarker::Semantic {
           exact_glyph_id: None,
-        } => u32::from(positioned.id.0),
+        } => positioned.id.0,
         OfficeMathTextMarker::Visible {
           exact_glyph_id: Some(glyph_id),
         }
@@ -949,9 +974,7 @@ fn write_text(
       let (handle, units_per_em, num_glyphs) =
         context
           .fonts
-          .register_usvg_span_face(tree.fontdb(), span, positioned.font, || {
-            context.refs.alloc()
-          })?;
+          .register_usvg_span_face(tree, span, positioned.font, || context.refs.alloc())?;
       if glyph_id >= num_glyphs {
         return Err(PdfError::Writer(format!(
           "OfficeMath SVG glyph ID {glyph_id} exceeds the selected font's {num_glyphs} glyphs"
@@ -1025,7 +1048,6 @@ fn write_dropped_semantic_space(
   content: &mut Content,
   tree_transform: Transform,
   source: &OfficeMathSemanticSource,
-  tree: &usvg::Tree,
   context: &mut OfficeMathWriteContext<'_>,
 ) -> Result<()> {
   let OfficeMathTextMarker::Semantic {
@@ -1041,8 +1063,8 @@ fn write_dropped_semantic_space(
     return unsupported("OfficeMath SVG dropped semantic transform mismatch");
   }
   let families = [usvg::fontdb::Family::Name(&source.font_family)];
-  let font_id = tree
-    .fontdb()
+  let database = svg_font_database();
+  let font_id = database
     .query(&usvg::fontdb::Query {
       families: &families,
       weight: source.font_weight,
@@ -1058,9 +1080,7 @@ fn write_dropped_semantic_space(
   let (handle, _, num_glyphs) =
     context
       .fonts
-      .register_usvg_source_face(tree.fontdb(), font_id, source.font_size, || {
-        context.refs.alloc()
-      })?;
+      .register_usvg_source_face(database, font_id, source.font_size, || context.refs.alloc())?;
   if glyph_id >= num_glyphs {
     return Err(PdfError::Writer(format!(
       "OfficeMath SVG glyph ID {glyph_id} exceeds the selected font's {num_glyphs} glyphs"
@@ -1309,14 +1329,10 @@ mod tests {
     let scene = prepare_svg(source, &usvg::Options::default()).unwrap();
     assert_eq!(scene.tree().size().width(), 500.0);
     assert_eq!(scene.tree().size().height(), 500.0);
-    let mut raster = resvg::tiny_skia::Pixmap::new(500, 500).unwrap();
-    resvg::render(
-      scene.tree(),
-      resvg::tiny_skia::Transform::identity(),
-      &mut raster.as_mut(),
-    );
-    assert_eq!(raster.pixel(30, 30).unwrap().green(), 192);
-    assert_eq!(raster.pixel(300, 300).unwrap().alpha(), 0);
+    let raster = ooxmlsdk_render::svg::rasterize(scene.tree(), 500, 500).unwrap();
+    let pixel = |x: usize, y: usize| raster.as_chunks::<4>().0[y * 500 + x];
+    assert_eq!(pixel(30, 30), [0, 192, 48, 255]);
+    assert_eq!(pixel(300, 300), [0; 4]);
   }
 
   #[test]

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use image::{Rgba, RgbaImage};
+use image::{GrayImage, Rgba, RgbaImage};
 use kurbo::{BezPath, PathEl, Shape as KurboShape, flatten};
 
 mod backdrop;
@@ -21,9 +21,13 @@ pub(crate) use material_texture::{
   TextMaterialTexture, TextMaterialTexturePlan, TextSurfaceRealizationPlan, material_texture_extent,
 };
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
+use ooxmlsdk_render::{
+  coverage::FillRule,
+  raster::{Surface, path_coverage, unassociate},
+};
 pub(crate) use raster_boundary::RasterSourceBoundary;
 use smallvec::SmallVec;
-use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia_path::{Path, PathBuilder, Transform};
 use winding::{AxisBuckets, BoundaryWinding};
 
 use super::{
@@ -5878,8 +5882,8 @@ fn composite_projected_text_geometry(
       let target_coverage = if let Some(projected_mask) = projected_mask.as_ref() {
         f32::from(
           projected_mask
-            .pixel(target_x, target_y)
-            .map_or(0, |pixel| pixel.alpha()),
+            .get_pixel_checked(target_x, target_y)
+            .map_or(0, |pixel| pixel[0]),
         ) / 255.0
       } else {
         const SAMPLE_GRID_X: usize = 8;
@@ -5911,7 +5915,7 @@ fn composite_projected_text_geometry(
       let Some(mut pixel) = sample_bilinear(source, source_x, source_y) else {
         continue;
       };
-      let Some(source_coverage) = sample_pixmap_alpha(&source_mask, source_x, source_y) else {
+      let Some(source_coverage) = sample_mask_alpha(&source_mask, source_x, source_y) else {
         continue;
       };
       if source_coverage <= f32::EPSILON {
@@ -5941,7 +5945,7 @@ fn composite_projected_text_geometry(
 fn text_geometry_path(
   geometry: &Static3dTextGeometry,
   mut map: impl FnMut((f32, f32)) -> (f32, f32),
-) -> Option<tiny_skia::Path> {
+) -> Option<Path> {
   let mut builder = PathBuilder::new();
   for contour in &geometry.contours {
     let Some((&first, remaining)) = contour.points.split_first() else {
@@ -5958,15 +5962,14 @@ fn text_geometry_path(
   builder.finish()
 }
 
-fn text_geometry_mask(width: u32, height: u32, path: &tiny_skia::Path) -> Option<Pixmap> {
-  let mut mask = Pixmap::new(width, height)?;
-  let mut paint = Paint {
-    anti_alias: true,
-    ..Paint::default()
-  };
-  paint.set_color_rgba8(255, 255, 255, 255);
-  mask.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
-  Some(mask)
+fn text_geometry_mask(width: u32, height: u32, path: &Path) -> Option<GrayImage> {
+  path_coverage(
+    path,
+    (width, height),
+    FillRule::Winding,
+    true,
+    Transform::identity(),
+  )
 }
 
 struct TextGeometryAreaMask {
@@ -6614,7 +6617,7 @@ fn composite_text_contour_stroke(
   }
 }
 
-fn sample_pixmap_alpha(pixmap: &Pixmap, x: f32, y: f32) -> Option<f32> {
+fn sample_mask_alpha(pixmap: &GrayImage, x: f32, y: f32) -> Option<f32> {
   if x < -0.5 || y < -0.5 || x > pixmap.width() as f32 - 0.5 || y > pixmap.height() as f32 - 0.5 {
     return None;
   }
@@ -6633,8 +6636,8 @@ fn sample_pixmap_alpha(pixmap: &Pixmap, x: f32, y: f32) -> Option<f32> {
       }
       alpha += f32::from(
         pixmap
-          .pixel(sample_x as u32, sample_y as u32)
-          .map_or(0, |pixel| pixel.alpha()),
+          .get_pixel_checked(sample_x as u32, sample_y as u32)
+          .map_or(0, |pixel| pixel[0]),
       ) / 255.0
         * weight_x
         * weight_y;
@@ -6643,15 +6646,15 @@ fn sample_pixmap_alpha(pixmap: &Pixmap, x: f32, y: f32) -> Option<f32> {
   Some(alpha)
 }
 
-fn sample_pixmap_alpha_clamped(pixmap: &Pixmap, x: f32, y: f32) -> Option<f32> {
+fn sample_mask_alpha_clamped(pixmap: &GrayImage, x: f32, y: f32) -> Option<f32> {
   let max_x = pixmap.width().checked_sub(1)? as f32;
   let max_y = pixmap.height().checked_sub(1)? as f32;
-  sample_pixmap_alpha(pixmap, x.clamp(0.0, max_x), y.clamp(0.0, max_y))
+  sample_mask_alpha(pixmap, x.clamp(0.0, max_x), y.clamp(0.0, max_y))
 }
 
 fn sample_text_paint_opacity(
   source: &RgbaImage,
-  source_mask: Option<&Pixmap>,
+  source_mask: Option<&GrayImage>,
   uniform_paint_opacity: Option<f32>,
   source_geometry: &Static3dTextGeometry,
   paint_opacity_geometry: &Static3dTextGeometry,
@@ -6665,13 +6668,13 @@ fn sample_text_paint_opacity(
   let x = opacity_point.0 - 0.5;
   let y = opacity_point.1 - 0.5;
   let sample_alpha = sample_bilinear(source, x, y)?[3];
-  let source_coverage = sample_pixmap_alpha(source_mask, x, y)?;
+  let source_coverage = sample_mask_alpha(source_mask, x, y)?;
   Some(recover_text_paint_opacity(sample_alpha, source_coverage))
 }
 
 fn sample_text_paint_opacity_clamped(
   source: &RgbaImage,
-  source_mask: Option<&Pixmap>,
+  source_mask: Option<&GrayImage>,
   uniform_paint_opacity: Option<f32>,
   source_geometry: &Static3dTextGeometry,
   paint_opacity_geometry: &Static3dTextGeometry,
@@ -6687,7 +6690,7 @@ fn sample_text_paint_opacity_clamped(
   let x = (opacity_point.0 - 0.5).clamp(0.0, max_x);
   let y = (opacity_point.1 - 0.5).clamp(0.0, max_y);
   let sample_alpha = sample_bilinear_clamped(source, x, y)?[3];
-  let source_coverage = sample_pixmap_alpha_clamped(source_mask, x, y)?;
+  let source_coverage = sample_mask_alpha_clamped(source_mask, x, y)?;
   Some(recover_text_paint_opacity(sample_alpha, source_coverage))
 }
 
@@ -6836,39 +6839,13 @@ fn composite_projected_variable_z_image(
   // farther cells first, matching the strip renderer used by folded presets.
   cells.sort_by(|left, right| left.average_z.total_cmp(&right.average_z));
 
-  let Some(mut projected_layer) = Pixmap::new(destination.width(), destination.height()) else {
+  let Some(mut projected_layer) = Surface::new(destination.width(), destination.height()) else {
     return;
   };
-  for cell in cells {
-    let mut builder = PathBuilder::new();
-    builder.move_to(cell.points[0].0, cell.points[0].1);
-    for point in &cell.points[1..] {
-      builder.line_to(point.0, point.1);
-    }
-    builder.close();
-    let Some(path) = builder.finish() else {
-      continue;
-    };
-    let mut paint = Paint {
-      anti_alias: true,
-      ..Paint::default()
-    };
-    paint.set_color_rgba8(cell.color[0], cell.color[1], cell.color[2], cell.color[3]);
-    projected_layer.fill_path(
-      &path,
-      &paint,
-      FillRule::Winding,
-      Transform::identity(),
-      None,
-    );
-  }
-  for (target, source) in destination.pixels_mut().zip(projected_layer.pixels()) {
-    let source = source.demultiply();
-    if source.alpha() != 0 {
-      blend_over(
-        target,
-        Rgba([source.red(), source.green(), source.blue(), source.alpha()]),
-      );
+  projected_layer.fill_quads(cells.iter().map(|cell| (cell.points, cell.color.0)));
+  for (target, &source) in destination.pixels_mut().zip(projected_layer.pixels()) {
+    if source[3] != 0 {
+      blend_over(target, Rgba(unassociate(source)));
     }
   }
 }
@@ -12027,7 +12004,7 @@ fn composite_text_solid_surfaces_with_tile_samples(
                   if let Some(opacity) = uniform_opacity {
                     opacity.clamp(0.0, 1.0)
                   } else {
-                    let source_coverage = sample_pixmap_alpha(
+                    let source_coverage = sample_mask_alpha(
                       source_mask.as_ref()?,
                       material_point.0 - 0.5,
                       material_point.1 - 0.5,
@@ -13774,6 +13751,7 @@ mod tests {
   use image::{Rgba, RgbaImage};
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
   use ooxmlsdk::units::CoordinateValue;
+  use ooxmlsdk_render::coverage::FillRule;
 
   use super::{
     BevelOptions, ProjectedImageOptions, Static3dColor, Static3dGeometryLighting,
@@ -14071,7 +14049,7 @@ mod tests {
     let mut boundary = super::RasterSourceBoundary::default();
     boundary.push(
       kurbo::Rect::new(16.25, 16.3, 48.75, 48.7).to_path(0.001),
-      tiny_skia::FillRule::Winding,
+      FillRule::Winding,
     );
     let scene = scene(a::PresetCameraValues::IsometricRightUp);
     let render = |source_alpha, opacity_source| {
@@ -15685,7 +15663,7 @@ mod tests {
     let images = TextSurfaceMaterialImages {
       combined: &combined,
       surface_material_texture: None,
-      independent_to_combined: tiny_skia::Transform::from_translate(-0.5, -0.5),
+      independent_to_combined: tiny_skia_path::Transform::from_translate(-0.5, -0.5),
       independent_alpha: Some(&independent_alpha),
     };
     let vertex = TextSurfaceMaterialVertex {
@@ -16040,7 +16018,9 @@ mod tests {
       let mut source = RgbaImage::new(12, 10);
       for y in 0..source.height() {
         for x in 0..source.width() {
-          let mut alpha = source_mask.pixel(x, y).map_or(0, |pixel| pixel.alpha());
+          let mut alpha = source_mask
+            .get_pixel_checked(x, y)
+            .map_or(0, |pixel| pixel[0]);
           if variable_opacity {
             alpha = (u32::from(alpha) * (80 + x * 12) / 255) as u8;
           }
@@ -16664,8 +16644,11 @@ mod tests {
     assert_eq!(geometry.contours.len(), 2);
     let path = text_geometry_path(&geometry, |point| point).expect("geometry path");
     let mask = text_geometry_mask(12, 12, &path).expect("geometry mask");
-    assert_eq!(mask.pixel(1, 1).map(|pixel| pixel.alpha()), Some(255));
-    assert_eq!(mask.pixel(5, 5).map(|pixel| pixel.alpha()), Some(0));
+    assert_eq!(
+      mask.get_pixel_checked(1, 1).map(|pixel| pixel[0]),
+      Some(255)
+    );
+    assert_eq!(mask.get_pixel_checked(5, 5).map(|pixel| pixel[0]), Some(0));
     let area_mask = text_geometry_area_mask(&geometry).expect("area mask");
     assert_eq!(area_mask.alpha_at(5, 5), 0);
     assert!(text_geometry_contains(&geometry, (2.0, 2.0)));

@@ -14,6 +14,11 @@ use crate::common::{Fill, ShapeStyleValue};
 use crate::pptx::chart::excel_chart::RadialLayoutHost;
 use crate::pptx::chart::word_pie_shadow::{MODEL_RADIUS, SHADOW_SUPPORT_OUTSET};
 use image::{Rgba, RgbaImage};
+use ooxmlsdk_render::{
+  coverage::FillRule,
+  raster::{AlphaColor, RasterPaint, Surface},
+};
+use tiny_skia_path::{PathBuilder, Rect, Transform};
 
 fn shadow(
   container: &ImageEffectContainer,
@@ -205,8 +210,8 @@ fn antialiased_caster(
   [radius_x, radius_y]: [f32; 2],
   slices: &[RadialSlice],
 ) -> Option<RgbaImage> {
-  let mut source = tiny_skia::Pixmap::new(width, height)?;
-  let mut path = tiny_skia::PathBuilder::new();
+  let mut source = Surface::new(width, height)?;
+  let mut path = PathBuilder::new();
   if slices.iter().any(|slice| slice.explosion > 0.0) {
     for slice in slices {
       let x = center_x + radius_x * slice.perspective_plane_offset.0;
@@ -222,21 +227,18 @@ fn antialiased_caster(
       path.close();
     }
   } else {
-    path.push_oval(tiny_skia::Rect::from_xywh(
+    path.push_oval(Rect::from_xywh(
       center_x - radius_x,
       center_y - radius_y,
       2.0 * radius_x,
       2.0 * radius_y,
     )?);
   }
-  let mut paint = tiny_skia::Paint::default();
-  paint.set_color_rgba8(255, 255, 255, 255);
   source.fill_path(
     &path.finish()?,
-    &paint,
-    tiny_skia::FillRule::Winding,
-    tiny_skia::Transform::identity(),
-    None,
+    &RasterPaint::solid(AlphaColor::WHITE),
+    FillRule::Winding,
+    Transform::identity(),
   );
-  RgbaImage::from_raw(width, height, source.take())
+  RgbaImage::from_raw(width, height, source.into_premultiplied())
 }

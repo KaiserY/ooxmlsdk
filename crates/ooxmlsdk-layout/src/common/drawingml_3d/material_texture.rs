@@ -297,14 +297,14 @@ impl TextMaterialTexturePlan {
     })
   }
 
-  pub(crate) fn finish(self, pixmap: Pixmap) -> Option<TextMaterialTexture> {
+  pub(crate) fn finish(self, pixmap: Surface) -> Option<TextMaterialTexture> {
     self.finish_with_label(pixmap, None)
   }
 
   pub(crate) fn finish_with_label(
     self,
-    pixmap: Pixmap,
-    label: Option<Pixmap>,
+    pixmap: Surface,
+    label: Option<Surface>,
   ) -> Option<TextMaterialTexture> {
     if pixmap.width() != self.width || pixmap.height() != self.height {
       return None;
@@ -313,13 +313,17 @@ impl TextMaterialTexturePlan {
       if label.width() != self.width || label.height() != self.height {
         return None;
       }
-      Some(RgbaImage::from_raw(self.width, self.height, label.take())?)
+      Some(RgbaImage::from_raw(
+        self.width,
+        self.height,
+        label.into_premultiplied(),
+      )?)
     } else {
       None
     };
     Some(TextMaterialTexture {
       unlit_label,
-      associated: RgbaImage::from_raw(self.width, self.height, pixmap.take())?,
+      associated: RgbaImage::from_raw(self.width, self.height, pixmap.into_premultiplied())?,
       combined_to_texture: self.combined_to_texture,
       powerpoint_fixed_solid_face: None,
     })

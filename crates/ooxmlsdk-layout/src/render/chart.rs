@@ -2719,6 +2719,43 @@ pub(crate) fn chart_accent_scheme_color(index: usize) -> a::SchemeColorValues {
   ][index % 6]
 }
 
+pub(crate) fn automatic_stock_bar_fill_colors(
+  chart_style_id: u8,
+  mut resolve_scheme: impl FnMut(a::SchemeColorValues) -> Option<RgbColor>,
+) -> [Option<RgbColor>; 2] {
+  use AutomaticChartColorTransform::{Shade, Tint};
+  use a::SchemeColorValues::{Dark1, Light1};
+
+  // ECMA-376 Part 1 §21.2.3.46 Table 4 lists the up and down fills.
+  let style = if (1..=48).contains(&chart_style_id) {
+    chart_style_id
+  } else {
+    2
+  };
+  let colors = match style {
+    1 | 9 | 17 | 25 | 41 => [(Dark1, Some(Tint(25_000))), (Dark1, Some(Tint(85_000)))],
+    2 | 10 | 18 | 26 => [(Dark1, Some(Tint(5_000))), (Dark1, Some(Tint(95_000)))],
+    33 => [(Light1, None), (Dark1, Some(Tint(85_000)))],
+    34 => [(Light1, None), (Dark1, Some(Tint(95_000)))],
+    42 => [(Light1, None), (Dark1, None)],
+    _ => {
+      let accent = chart_accent_scheme_color(usize::from((style - 1) % 8 - 2));
+      let up = if (35..=40).contains(&style) {
+        (Light1, None)
+      } else {
+        (accent, Some(Tint(25_000)))
+      };
+      [up, (accent, Some(Shade(25_000)))]
+    }
+  };
+  colors.map(|(scheme, transform)| {
+    let color = resolve_scheme(scheme)?;
+    Some(transform.map_or(color, |transform| {
+      apply_automatic_chart_color_transform(color, transform)
+    }))
+  })
+}
+
 fn apply_automatic_chart_color_transform(
   color: RgbColor,
   transform: AutomaticChartColorTransform,

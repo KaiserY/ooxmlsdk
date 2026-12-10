@@ -1438,7 +1438,7 @@ impl TextMetrics {
     let coords = face.location().coords();
     let mut descent = f64::from(font.os2().ok()?.s_typo_descender());
     if let Ok(mvar) = font.mvar() {
-      descent += f64::from(mvar.metric_delta(Tag::new(b"hdsc"), coords).ok()?.to_f32());
+      descent += f64::from(mvar.metric_delta(Tag::new(b"hdsc"), coords)?.to_f32());
     }
     let pixels = (f64::from(run.font_size_pt.0) * 600.0 / 72.0).round();
     let cross = (descent * pixels / units).round();

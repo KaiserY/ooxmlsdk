@@ -8,13 +8,17 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 
 use ooxmlsdk_layout::fonts::{FontFaceCacheKey, FontFaceData};
-use resvg::tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+use ooxmlsdk_render::{
+  coverage::{FillRule, point_sample_mask},
+  raster::bezier,
+};
 use skrifa::{
   FontRef, GlyphId, MetadataProvider,
   instance::Size,
   outline::{DrawSettings, HintingInstance, Target},
   raw::TableProvider,
 };
+use tiny_skia_path::{PathBuilder, Transform};
 
 use super::{HashMap, ImageCrop, ImageItem, PaintItem, PaintText, TextMetrics, common};
 use crate::PdfOptimizeFor;
@@ -578,29 +582,15 @@ impl FontBitmaps {
           if u64::from(width) * u64::from(height) > MAX_BITMAP_PIXELS {
             return None;
           }
-          let mut pixmap = Pixmap::new(width, height)?;
-          let mut paint = Paint::default();
-          paint.set_color_rgba8(0, 0, 0, 255);
-          paint.anti_alias = false;
-          pixmap.fill_path(
-            &path,
-            &paint,
-            FillRule::Winding,
-            Transform::from_row(1.0, 0.0, 0.0, -1.0, -left, bottom),
-            None,
-          );
+          let device = path.transform(Transform::from_row(1.0, 0.0, 0.0, -1.0, -left, bottom))?;
+          let mask =
+            point_sample_mask(&bezier(&device), width, height, FillRule::Winding, [0.5; 2])?;
           Some(RasterGlyph {
             left: left as i32,
             top: -(bottom as i32),
-            width: pixmap.width(),
-            height: pixmap.height(),
-            alpha: pixmap
-              .data()
-              .as_chunks::<4>()
-              .0
-              .iter()
-              .map(|pixel| pixel[3])
-              .collect(),
+            width,
+            height,
+            alpha: mask.into_raw(),
           })
         } else {
           None

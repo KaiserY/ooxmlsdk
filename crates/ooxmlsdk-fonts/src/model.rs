@@ -16,9 +16,9 @@ use fontique::{
   QueryStatus as PlatformQueryStatus, SourceCache as PlatformSourceCache,
 };
 use harfrust::{
-  Direction as HarfDirection, Feature as HarfFeature, FontRef as HarfFontRef,
+  Buffer as HarfBuffer, Direction as HarfDirection, Feature as HarfFeature, Font as HarfFont,
   Language as HarfLanguage, Script as HarfScript, ShapeOptions as HarfShapeOptions, ShapePlan,
-  ShaperData, ShaperInstance, Tag as HarfTag, UnicodeBuffer, script,
+  ShaperFont, Tag as HarfTag,
 };
 use icu_properties::{
   CodePointMapData, CodePointSetData,
@@ -127,12 +127,11 @@ pub struct NamedFontInstance {
 }
 
 struct RuntimeFace {
-  faces: Yoke<RuntimeFaces<'static>, Box<FontBytes>>,
-  shaper_data: ShaperData,
+  face: Yoke<RuntimeFaceRef<'static>, Box<FontBytes>>,
+  shaping_font: HarfFont,
   named_instance: Option<Arc<NamedFontInstance>>,
-  shaper_instance: Option<ShaperInstance>,
   proportional_cjk_kerning: [bool; 2],
-  glyph_bounds: RwLock<HashMap<u16, Option<GlyphBounds>>>,
+  glyph_bounds: RwLock<HashMap<u32, Option<GlyphBounds>>>,
   shape_plans: RwLock<HashMap<ShapePlanKey, Arc<ShapePlan>>>,
 }
 
@@ -155,14 +154,14 @@ struct ShapeFeatureKey {
 
 impl ShapePlanKey {
   fn new(
-    buffer: &UnicodeBuffer,
+    buffer: &HarfBuffer,
     features: &[HarfFeature],
     wordprocessingml_arabic_lookup_order: bool,
   ) -> Self {
     Self {
       direction: buffer.direction(),
-      script: buffer.script(),
-      language: buffer.language(),
+      script: buffer.script().unwrap_or(HarfScript::UNKNOWN),
+      language: buffer.language().cloned(),
       wordprocessingml_arabic_lookup_order,
       features: features
         .iter()
@@ -178,10 +177,7 @@ impl ShapePlanKey {
 }
 
 #[derive(Yokeable)]
-struct RuntimeFaces<'a> {
-  harf: HarfFontRef<'a>,
-  skrifa: SkrifaFontRef<'a>,
-}
+struct RuntimeFaceRef<'a>(SkrifaFontRef<'a>);
 
 impl RuntimeFace {
   fn new(
@@ -189,24 +185,27 @@ impl RuntimeFace {
     face_index: u32,
     named_instance: Option<Arc<NamedFontInstance>>,
   ) -> Result<Self> {
-    let faces =
-      Yoke::<RuntimeFaces<'static>, Box<FontBytes>>::try_attach_to_cart(Box::new(data), |data| {
-        let harf = HarfFontRef::from_index(data.as_slice(), face_index)
-          .map_err(|_| FontError::InvalidFace)?;
-        let skrifa = SkrifaFontRef::from_index(data.as_slice(), face_index)
-          .map_err(|_| FontError::InvalidFace)?;
-        Ok(RuntimeFaces { harf, skrifa })
-      })?;
-    let shaper_data = ShaperData::new(&faces.get().harf);
-    let shaper_instance = named_instance.as_ref().map(|instance| {
-      ShaperInstance::from_coords(
-        &faces.get().harf,
-        instance.location.coords().iter().copied(),
-      )
-    });
-    let proportional_cjk_kerning = faces
+    let bytes = data.0.clone();
+    let face = Yoke::<RuntimeFaceRef<'static>, Box<FontBytes>>::try_attach_to_cart(
+      Box::new(data),
+      |data| {
+        SkrifaFontRef::from_index(data, face_index)
+          .map(RuntimeFaceRef)
+          .map_err(|_| FontError::InvalidFace)
+      },
+    )?;
+    let shaping_font = HarfFont::new(bytes, face_index).ok_or(FontError::InvalidFace)?;
+    let shaping_font = if let Some(instance) = &named_instance {
+      shaping_font
+        .instance_builder()
+        .normalized_coords(instance.location.coords().iter().copied())
+        .build()
+    } else {
+      shaping_font
+    };
+    let proportional_cjk_kerning = face
       .get()
-      .skrifa
+      .0
       .gpos()
       .and_then(|table| table.feature_list())
       .map(|list| {
@@ -223,22 +222,17 @@ impl RuntimeFace {
       })
       .unwrap_or_default();
     Ok(Self {
-      faces,
-      shaper_data,
+      face,
+      shaping_font,
       named_instance,
-      shaper_instance,
       proportional_cjk_kerning,
       glyph_bounds: RwLock::new(HashMap::new()),
       shape_plans: RwLock::new(HashMap::new()),
     })
   }
 
-  fn harf(&self) -> &HarfFontRef<'_> {
-    &self.faces.get().harf
-  }
-
   fn skrifa(&self) -> &SkrifaFontRef<'_> {
-    &self.faces.get().skrifa
+    &self.face.get().0
   }
 
   fn location(&self) -> SkrifaLocationRef<'_> {
@@ -252,18 +246,13 @@ impl RuntimeFace {
 
   fn shape(
     &self,
-    buffer: UnicodeBuffer,
+    buffer: &mut HarfBuffer,
     features: &[HarfFeature],
     wordprocessingml_arabic_lookup_order: bool,
-  ) -> harfrust::GlyphBuffer {
-    let shaper = self
-      .shaper_data
-      .shaper(self.harf())
-      .instance(self.shaper_instance.as_ref())
-      .build();
+  ) -> Result<()> {
     let wordprocessingml_arabic_lookup_order =
-      wordprocessingml_arabic_lookup_order && buffer.script() == script::ARABIC;
-    let key = ShapePlanKey::new(&buffer, features, wordprocessingml_arabic_lookup_order);
+      wordprocessingml_arabic_lookup_order && buffer.script() == Some(HarfScript::ARABIC);
+    let key = ShapePlanKey::new(buffer, features, wordprocessingml_arabic_lookup_order);
     let cached = self
       .shape_plans
       .read()
@@ -271,29 +260,26 @@ impl RuntimeFace {
       .get(&key)
       .cloned();
     let plan = cached.unwrap_or_else(|| {
-      let language = buffer.language();
-      let make_plan = |shaper: &harfrust::Shaper<'_>| {
+      let make_plan = |font: &HarfFont| {
         ShapePlan::new(
-          shaper,
-          buffer.direction(),
-          Some(buffer.script()),
-          language.as_ref(),
+          font,
+          key.direction,
+          Some(key.script),
+          key.language.as_ref(),
           features,
         )
       };
       let word_plan = wordprocessingml_arabic_lookup_order
-        .then(|| crate::wordprocessing_arabic_plan::font_for_plan(self.harf()))
+        .then(|| crate::wordprocessing_arabic_plan::font_for_plan(self.skrifa()))
         .flatten()
         .and_then(|bytes| {
-          let font = HarfFontRef::from_index(&bytes, self.harf().ttc_index().unwrap_or(0)).ok()?;
-          let data = ShaperData::new(&font);
-          let planner = data
-            .shaper(&font)
-            .instance(self.shaper_instance.as_ref())
+          let font = HarfFont::new(bytes, self.skrifa().ttc_index().unwrap_or(0))?
+            .instance_builder()
+            .normalized_coords(self.shaping_font.normalized_coords().iter().copied())
             .build();
-          Some(make_plan(&planner))
+          Some(make_plan(&font))
         });
-      let candidate = Arc::new(word_plan.unwrap_or_else(|| make_plan(&shaper)));
+      let candidate = Arc::new(word_plan.unwrap_or_else(|| make_plan(&self.shaping_font)));
       self
         .shape_plans
         .write()
@@ -302,13 +288,15 @@ impl RuntimeFace {
         .or_insert(candidate)
         .clone()
     });
-    shaper.shape(
+    harfrust::shape(
+      &ShaperFont::new(&self.shaping_font),
       buffer,
       HarfShapeOptions::new().plan(Some(&plan)).features(features),
     )
+    .map_err(|_| FontError::ShapingFailed)
   }
 
-  fn glyph_bounds(&self, glyph_id: u16) -> Option<GlyphBounds> {
+  fn glyph_bounds(&self, glyph_id: u32) -> Option<GlyphBounds> {
     if let Some(bounds) = self
       .glyph_bounds
       .read()
@@ -321,7 +309,7 @@ impl RuntimeFace {
     let face = self.skrifa();
     let bounds = face
       .glyph_metrics(SkrifaSize::new(1.0), self.location())
-      .bounds(SkrifaGlyphId::new(u32::from(glyph_id)))
+      .bounds(SkrifaGlyphId::new(glyph_id))
       .map(glyph_bounds_from_skrifa);
     self
       .glyph_bounds
@@ -2472,7 +2460,7 @@ impl<'book> ResolvedFont<'book> {
       .head()
       .map(|head| f32::from(head.units_per_em()))
       .unwrap_or(1.0);
-    let mut buffer = UnicodeBuffer::new();
+    let mut buffer = HarfBuffer::new();
     let mut flags = harfrust::BufferFlags::PRODUCE_SAFE_TO_INSERT_TATWEEL;
     if options.beginning_of_text {
       flags |= harfrust::BufferFlags::BEGINNING_OF_TEXT;
@@ -2483,7 +2471,8 @@ impl<'book> ResolvedFont<'book> {
     buffer.set_flags(flags);
     let mut normalization_barriers = if options.wordprocessingml_no_break_hyphen {
       for (offset, ch) in shaped_text.char_indices() {
-        buffer.add(if ch == '\u{2011}' { '-' } else { ch }, offset as u32);
+        let ch = if ch == '\u{2011}' { '-' } else { ch };
+        buffer.push(u32::from(ch), offset as u32);
       }
       Vec::new()
     } else if options.preserve_arabic_mark_components {
@@ -2503,14 +2492,14 @@ impl<'book> ResolvedFont<'book> {
       buffer.set_direction(direction);
     }
     if let Some(script) = harf_script_for_shape_options(options) {
-      buffer.set_script(script);
+      buffer.set_script(Some(script));
     }
     if let Some(language) = options
       .language
       .as_deref()
       .and_then(|language| HarfLanguage::from_str(language).ok())
     {
-      buffer.set_language(language);
+      buffer.set_language(Some(language));
     }
     let mut features = harf_features(&options.features);
     if options.wordprocessingml_fixed_cjk_metrics {
@@ -2530,15 +2519,15 @@ impl<'book> ResolvedFont<'book> {
         suppress_fixed_cjk_kerning(&shaped_text, vertical, &mut features);
       }
     }
-    let output = font_timing("harfrust shape", || {
+    font_timing("harfrust shape", || {
       runtime_face.shape(
-        buffer,
+        &mut buffer,
         &features,
         options.wordprocessingml_arabic_lookup_order,
       )
-    });
-    let infos = output.glyph_infos();
-    let positions = output.glyph_positions();
+    })?;
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
     let safe_breaks = text_safe_breaks(text);
     let tracking = options.character_spacing_pt;
     let horizontal_scale = options.horizontal_scale.max(f32::EPSILON);
@@ -2630,7 +2619,7 @@ impl<'book> ResolvedFont<'book> {
             || justification.cjk_punctuation
             || justification.kashida,
           justification,
-          bounds: runtime_face.glyph_bounds(glyph_id as u16).map(|bounds| {
+          bounds: runtime_face.glyph_bounds(glyph_id).map(|bounds| {
             let mut bounds = bounds.scaled(shape_size.0);
             bounds.x_min_pt *= horizontal_scale;
             bounds.x_max_pt *= horizontal_scale;
@@ -2775,12 +2764,12 @@ pub fn wordprocessingml_fractional_space(face: &SkrifaFontRef<'_>, ch: char) -> 
   Some((dash.to_u32(), divisor))
 }
 
-fn push_arabic_normalization_barriers(buffer: &mut UnicodeBuffer, text: &str) -> Vec<usize> {
+fn push_arabic_normalization_barriers(buffer: &mut HarfBuffer, text: &str) -> Vec<usize> {
   let combining = CodePointMapData::<CanonicalCombiningClass>::new();
   let mut barriers = Vec::new();
   let mut characters = text.char_indices();
   while let Some((offset, base)) = characters.next() {
-    buffer.add(base, offset as u32);
+    buffer.push(u32::from(base), offset as u32);
     if !matches!(
       base,
       '\u{0627}' | '\u{0648}' | '\u{064a}' | '\u{06c1}' | '\u{06d2}' | '\u{06d5}'
@@ -2807,7 +2796,7 @@ fn push_arabic_normalization_barriers(buffer: &mut UnicodeBuffer, text: &str) ->
       // it before the whole mark sequence so marks can still reorder among
       // themselves, and retain original UTF-8 offsets on every buffer item.
       // The invisible output is removed by count within its resulting cluster.
-      buffer.add('\u{034f}', offset as u32);
+      buffer.push(u32::from('\u{034f}'), offset as u32);
       barriers.push(offset);
     }
   }
@@ -6222,18 +6211,18 @@ fn harf_direction(direction: TextDirection) -> Option<HarfDirection> {
 
 fn harf_script(script: TextScript) -> Option<HarfScript> {
   match script {
-    TextScript::Common | TextScript::EastAsianSymbol => Some(script::COMMON),
-    TextScript::Latin => Some(script::LATIN),
-    TextScript::Cyrillic => Some(script::CYRILLIC),
-    TextScript::Greek => Some(script::GREEK),
-    TextScript::Han => Some(script::HAN),
-    TextScript::Hiragana => Some(script::HIRAGANA),
-    TextScript::Katakana => Some(script::KATAKANA),
-    TextScript::Hangul => Some(script::HANGUL),
-    TextScript::Arabic => Some(script::ARABIC),
-    TextScript::Hebrew => Some(script::HEBREW),
-    TextScript::Devanagari => Some(script::DEVANAGARI),
-    TextScript::Thai => Some(script::THAI),
+    TextScript::Common | TextScript::EastAsianSymbol => Some(HarfScript::COMMON),
+    TextScript::Latin => Some(HarfScript::LATIN),
+    TextScript::Cyrillic => Some(HarfScript::CYRILLIC),
+    TextScript::Greek => Some(HarfScript::GREEK),
+    TextScript::Han => Some(HarfScript::HAN),
+    TextScript::Hiragana => Some(HarfScript::HIRAGANA),
+    TextScript::Katakana => Some(HarfScript::KATAKANA),
+    TextScript::Hangul => Some(HarfScript::HANGUL),
+    TextScript::Arabic => Some(HarfScript::ARABIC),
+    TextScript::Hebrew => Some(HarfScript::HEBREW),
+    TextScript::Devanagari => Some(HarfScript::DEVANAGARI),
+    TextScript::Thai => Some(HarfScript::THAI),
     TextScript::Other => None,
   }
 }
@@ -6241,7 +6230,7 @@ fn harf_script(script: TextScript) -> Option<HarfScript> {
 fn harf_script_for_shape_options(options: &ShapeOptions<'_>) -> Option<HarfScript> {
   // OpenType MATH specifies the `math` OpenType script tag, with only its
   // default language system, for math-engine features. HarfRust represents
-  // that tag through ISO 15924 Zmth (`script::MATH`). Unicode script scanning
+  // that tag through ISO 15924 Zmth (`HarfScript::MATH`). Unicode script scanning
   // still owns font-slot selection, but an explicit math-only feature must
   // shape through the font's math Script table rather than Latn/Greek/DFLT.
   if options
@@ -6249,7 +6238,7 @@ fn harf_script_for_shape_options(options: &ShapeOptions<'_>) -> Option<HarfScrip
     .iter()
     .any(|feature| matches!(feature.tag.as_ref(), "ssty" | "flac" | "dtls"))
   {
-    Some(script::MATH)
+    Some(HarfScript::MATH)
   } else {
     options.script.and_then(harf_script)
   }
@@ -7408,9 +7397,9 @@ mod tests {
     // The cached plan is executed on this original face. Its bytes also remain
     // the embedding source; the temporary planning view must never replace it.
     assert_eq!(data.as_slice(), original);
-    let face = HarfFontRef::from_index(data.as_ref(), resolved.face_index).unwrap();
+    let face = SkrifaFontRef::from_index(data.as_ref(), resolved.face_index).unwrap();
     let view = crate::wordprocessing_arabic_plan::font_for_plan(&face).unwrap();
-    let projected = HarfFontRef::from_index(&view, resolved.face_index).unwrap();
+    let projected = SkrifaFontRef::from_index(&view, resolved.face_index).unwrap();
     let original_gsub = face.table_data(HarfTag::new(b"GSUB")).unwrap();
     let projected_gsub = projected.table_data(HarfTag::new(b"GSUB")).unwrap();
     let lookup_bytes =
@@ -8848,7 +8837,7 @@ mod tests {
       harf_direction(TextDirection::RightToLeft),
       Some(HarfDirection::RightToLeft)
     );
-    assert_eq!(harf_script(TextScript::Arabic), Some(script::ARABIC));
+    assert_eq!(harf_script(TextScript::Arabic), Some(HarfScript::ARABIC));
     assert_eq!(harf_script(TextScript::Other), None);
   }
 
@@ -8860,7 +8849,7 @@ mod tests {
     };
     assert_eq!(
       harf_script_for_shape_options(&ordinary),
-      Some(script::LATIN)
+      Some(HarfScript::LATIN)
     );
 
     for tag in ["ssty", "flac", "dtls"] {
@@ -8872,7 +8861,7 @@ mod tests {
         }],
         ..ShapeOptions::default()
       };
-      assert_eq!(harf_script_for_shape_options(&math), Some(script::MATH));
+      assert_eq!(harf_script_for_shape_options(&math), Some(HarfScript::MATH));
     }
   }
 }

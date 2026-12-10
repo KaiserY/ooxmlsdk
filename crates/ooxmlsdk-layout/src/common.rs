@@ -5,7 +5,6 @@ pub(crate) mod drawingml_3d;
 mod drawingml_curve_stroke;
 pub(crate) mod drawingml_custom_geometry;
 pub(crate) mod drawingml_device_stroke;
-mod drawingml_direct2d_raster;
 mod drawingml_direct_inset;
 pub(crate) mod drawingml_geometry;
 pub(crate) mod drawingml_gradient;
@@ -26,7 +25,7 @@ mod drawingml_text_warp_data_generated;
 #[doc(hidden)]
 pub mod fixed_output_device;
 #[doc(hidden)]
-pub mod gdiplus_resample;
+pub use ooxmlsdk_render::gdiplus_resample;
 mod geom;
 mod style;
 pub mod text_warp_projection;
@@ -41,7 +40,6 @@ pub use wordprocessing_emphasis::*;
 pub const MISSING_EMBEDDED_PICTURE_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.missing-embedded-picture";
 
-pub use color_math::gdiplus_unassociate_rgb;
 pub use debug::*;
 pub use display::*;
 pub use drawingml_gradient::{
@@ -49,5 +47,6 @@ pub use drawingml_gradient::{
 };
 pub use drawingml_stroke::drawingml_triangle_stroke_outline;
 pub use geom::*;
+pub use ooxmlsdk_render::gdiplus_resample::gdiplus_unassociate_rgb;
 pub use style::*;
 pub use units::*;

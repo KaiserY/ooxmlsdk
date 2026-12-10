@@ -32973,7 +32973,6 @@ fn apply_page_borders(pages: &mut [Page]) {
     }
     if page_border_bands::paint(page, (left, top, right, bottom), borders)
       || page_border_shadow::paint(page, (left, top, right, bottom), borders)
-      || paint_word_small_gap_page_frame(page, borders)
     {
       continue;
     }
@@ -33043,144 +33042,6 @@ fn apply_page_borders(pages: &mut [Page]) {
         border,
       );
     }
-  }
-}
-
-/// Word's fixed-format writer paints a complete small-gap page frame as
-/// concentric device-grid rectangles. Centerline strokes leave separate
-/// corner caps and half-pixel rail edges; the native PDF instead has joined
-/// rails and a white cut through the gap. Keep the existing independent-side
-/// line path for incomplete or nonuniform borders.
-fn paint_word_small_gap_page_frame(
-  page: &mut Page,
-  borders: crate::docx::CellBordersModel,
-) -> bool {
-  if page.setup.borders_offset_from_text || page.setup.page_border_art.is_some() {
-    return false;
-  }
-  let (Some(top), Some(right), Some(bottom), Some(left)) =
-    (borders.top, borders.right, borders.bottom, borders.left)
-  else {
-    return false;
-  };
-  let outer_is_thick = match (
-    top.compound_pattern,
-    right.compound_pattern,
-    bottom.compound_pattern,
-    left.compound_pattern,
-  ) {
-    (
-      BorderCompoundPattern::ThinThickSmallGap,
-      BorderCompoundPattern::ThickThinSmallGap,
-      BorderCompoundPattern::ThickThinSmallGap,
-      BorderCompoundPattern::ThinThickSmallGap,
-    ) => true,
-    (
-      BorderCompoundPattern::ThickThinSmallGap,
-      BorderCompoundPattern::ThinThickSmallGap,
-      BorderCompoundPattern::ThinThickSmallGap,
-      BorderCompoundPattern::ThickThinSmallGap,
-    ) => false,
-    _ => return false,
-  };
-  if [top, right, bottom, left].iter().any(|border| {
-    !border.compound
-      || border.dash_pattern != BorderDashPattern::Solid
-      || border.shadow
-      || border.relief.is_some()
-      || border.width_pt != top.width_pt
-      || border.spacing_pt != top.spacing_pt
-      || border.color != top.color
-  }) {
-    return false;
-  }
-  let thick = units::quantize_points_to_office_print_grid(top.width_pt - 1.5);
-  let thin = units::quantize_points_to_office_print_grid(0.75);
-  let gap = thin;
-  if thick <= 0.0 || thin <= 0.0 || !top.spacing_pt.is_finite() {
-    return false;
-  }
-  let dot = units::POINTS_PER_INCH / WORD_FIXED_OUTPUT_DPI;
-  let inset = units::quantize_points_to_office_print_grid(top.spacing_pt);
-  let frame_left = inset;
-  let frame_top = inset;
-  // Native Word controls at two border sizes and two page insets show the
-  // trailing page edges include the final printer dot of the filled frame.
-  let frame_right =
-    units::quantize_points_to_office_print_grid(page.setup.width_pt - top.spacing_pt) + dot;
-  let frame_bottom =
-    units::quantize_points_to_office_print_grid(page.setup.height_pt - top.spacing_pt) + dot;
-  let (outer, inner) = if outer_is_thick {
-    (thick, thin)
-  } else {
-    (thin, thick)
-  };
-  if frame_right - frame_left <= 2.0 * (outer + gap + inner)
-    || frame_bottom - frame_top <= 2.0 * (outer + gap + inner)
-  {
-    return false;
-  }
-  push_page_frame_ring(
-    page,
-    (frame_left, frame_top, frame_right, frame_bottom),
-    outer,
-    top.color,
-  );
-  let gap_rect = (
-    frame_left + outer,
-    frame_top + outer,
-    frame_right - outer,
-    frame_bottom - outer,
-  );
-  push_page_frame_ring(
-    page,
-    gap_rect,
-    gap,
-    RgbColor {
-      r: 255,
-      g: 255,
-      b: 255,
-    },
-  );
-  let inner_rect = (
-    gap_rect.0 + gap,
-    gap_rect.1 + gap,
-    gap_rect.2 - gap,
-    gap_rect.3 - gap,
-  );
-  push_page_frame_ring(page, inner_rect, inner, top.color);
-  true
-}
-
-fn push_page_frame_ring(
-  page: &mut Page,
-  (left, top, right, bottom): (f32, f32, f32, f32),
-  thickness: f32,
-  color: RgbColor,
-) {
-  for (x, y, width, height) in [
-    (left, top, right - left, thickness),
-    (
-      left,
-      top + thickness,
-      thickness,
-      bottom - top - 2.0 * thickness,
-    ),
-    (
-      right - thickness,
-      top + thickness,
-      thickness,
-      bottom - top - 2.0 * thickness,
-    ),
-    (left, bottom - thickness, right - left, thickness),
-  ] {
-    page.items.push(PageItem::Fill(FillItem {
-      x_pt: x,
-      y_pt: y,
-      width_pt: width,
-      height_pt: height,
-      paint: ShadingPaint::Solid(color),
-    }));
   }
 }
 
@@ -56491,7 +56352,12 @@ fn apply_shape_text_warp(
         inline_shape_path_transform(shape, rect.x, rect.y, rect.width, rect.height),
       )
       .into_iter()
-      .map(into_common_image_item)
+      .map(|mut image| {
+        // The PDF glyph contour clips the brush. The open VML boundaries
+        // deform those contours and have no filled region to clip to.
+        image.clip_path.clear();
+        into_common_image_item(image)
+      })
       .collect::<Vec<_>>(),
     )
   });
@@ -129347,15 +129213,16 @@ mod tests {
   }
 
   #[test]
-  fn small_gap_page_frame_uses_joined_printer_grid_rings() {
-    for (authored_width, spacing, outer_width, frame_right) in [
-      (4.5, 24.0, 3.0, 571.44),
-      (2.5, 24.0, 0.96, 571.44),
-      (4.5, 12.0, 3.0, 583.44),
+  fn small_gap_page_frame_joins_device_bands_with_independent_insets() {
+    for (width, spacing, right_spacing, outer, frame_right) in [
+      (4.5, 24.0, 24.0, 3.0, 571.44),
+      (2.5, 24.0, 24.0, 0.96, 571.44),
+      (4.5, 12.0, 12.0, 3.0, 583.44),
+      (4.5, 30.0, 31.0, 3.0, 564.48),
     ] {
-      let border = |pattern| BorderStyle {
-        width_pt: authored_width,
-        spacing_pt: spacing,
+      let border = |pattern, spacing_pt| BorderStyle {
+        width_pt: width,
+        spacing_pt,
         compound: true,
         compound_pattern: pattern,
         ..BorderStyle::default()
@@ -129364,38 +129231,42 @@ mod tests {
         width_pt: 595.3,
         height_pt: 341.9,
         borders: crate::docx::CellBordersModel {
-          top: Some(border(BorderCompoundPattern::ThinThickSmallGap)),
-          right: Some(border(BorderCompoundPattern::ThickThinSmallGap)),
-          bottom: Some(border(BorderCompoundPattern::ThickThinSmallGap)),
-          left: Some(border(BorderCompoundPattern::ThinThickSmallGap)),
+          top: Some(border(BorderCompoundPattern::ThinThickSmallGap, spacing)),
+          right: Some(border(
+            BorderCompoundPattern::ThickThinSmallGap,
+            right_spacing,
+          )),
+          bottom: Some(border(BorderCompoundPattern::ThickThinSmallGap, spacing)),
+          left: Some(border(BorderCompoundPattern::ThinThickSmallGap, spacing)),
         },
         ..PageSetup::default()
       };
       let mut pages = [empty_page(setup, 0)];
       apply_page_borders(&mut pages);
-      let fills = pages[0]
-        .items
-        .iter()
-        .map(|item| match item {
-          PageItem::Fill(fill) => fill,
-          _ => panic!("a complete small-gap frame uses fills"),
+      let paint_at = |x: f32, y: f32| {
+        pages[0].items.iter().rev().find_map(|item| {
+          let PageItem::Fill(fill) = item else {
+            panic!("a small-gap frame uses fills");
+          };
+          (x >= fill.x_pt
+            && x < fill.x_pt + fill.width_pt
+            && y >= fill.y_pt
+            && y < fill.y_pt + fill.height_pt)
+            .then_some(&fill.paint)
         })
-        .collect::<Vec<_>>();
-      assert_eq!(fills.len(), 12);
-      assert!((fills[0].x_pt - spacing).abs() < 0.001);
-      assert!((fills[0].y_pt - spacing).abs() < 0.001);
-      assert!((fills[0].width_pt - (frame_right - spacing)).abs() < 0.001);
-      assert!((fills[0].height_pt - outer_width).abs() < 0.001);
-      assert!((fills[4].x_pt - (spacing + outer_width)).abs() < 0.001);
-      assert!((fills[4].height_pt - 0.72).abs() < 0.001);
-      assert_eq!(
-        fills[4].paint,
-        ShadingPaint::Solid(RgbColor {
-          r: 255,
-          g: 255,
-          b: 255
-        })
-      );
+      };
+      let black = ShadingPaint::Solid(RgbColor { r: 0, g: 0, b: 0 });
+      let white = ShadingPaint::Solid(RgbColor {
+        r: 255,
+        g: 255,
+        b: 255,
+      });
+      assert_eq!(paint_at(spacing + 0.06, spacing + 0.06), Some(&black));
+      assert_eq!(paint_at(240.0, spacing + outer + 0.36), Some(&white));
+      assert_eq!(paint_at(240.0, spacing + outer + 1.08), Some(&black));
+      assert_eq!(paint_at(frame_right - 0.06, 160.0), Some(&black));
+      assert_eq!(paint_at(frame_right - outer - 0.36, 160.0), Some(&white));
+      assert_eq!(paint_at(frame_right + 0.06, 160.0), None);
     }
   }
 
@@ -152008,7 +151879,7 @@ mod tests {
   }
 
   #[test]
-  fn whole_row_follow_does_not_reserve_the_previous_cell_bottom() {
+  fn whole_row_follow_uses_its_own_top_inset_and_keeps_exact_content_height() {
     let render = |previous_bottom: f32, own_top: f32, height: Option<f32>, exact: bool| {
       let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
       table.layout = TableLayoutMode::Fixed;
@@ -152079,9 +151950,9 @@ mod tests {
         .expect("the complete row's physical frame");
       (origin, row.bounds.unwrap().height_pt)
     };
-    // Native factorial: previous bottom 0/.75/1.5/2.25pt has no effect
-    // on the complete follow. Its own top still owns a common text strip.
-    // An exact height remains fixed while automatic/at-least rows grow.
+    // Word positions the first line from the exposed top on the new page.
+    // An exact height includes the collapsed top inset on the source row.
+    // Replacing that inset changes the physical height of the moved frame.
     for (height, exact) in [(None, false), (Some(15.0), false), (Some(15.0), true)] {
       let (plain_origin, plain_height) = render(0.0, 0.0, height, exact);
       for previous_bottom in [0.0, 0.75, 1.5, 2.25] {
@@ -152091,7 +151962,11 @@ mod tests {
             (origin - plain_origin - own_top).abs() < 0.01,
             "previous={previous_bottom}, own={own_top}, height={height:?}/{exact}: {origin}/{plain_origin}"
           );
-          let growth = if exact { 0.0 } else { own_top };
+          let growth = if exact {
+            own_top - previous_bottom.max(own_top)
+          } else {
+            own_top
+          };
           assert!(
             (row_height - plain_height - growth).abs() < 0.01,
             "previous={previous_bottom}, own={own_top}, height={height:?}/{exact}: {row_height}/{plain_height}"

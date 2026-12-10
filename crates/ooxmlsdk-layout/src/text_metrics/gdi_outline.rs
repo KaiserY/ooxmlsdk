@@ -123,7 +123,7 @@ fn load(
     }
     Glyph::Composite(glyph) => {
       for component in glyph.components() {
-        let mut child = load(loca, glyf, component.glyph.into(), em, units, depth + 1)?;
+        let mut child = load(loca, glyf, component.glyph, em, units, depth + 1)?;
         if result.points.len().checked_add(child.points.len())? > MAX_POINTS {
           return None;
         }

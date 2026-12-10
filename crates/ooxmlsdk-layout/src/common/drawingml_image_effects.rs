@@ -11,7 +11,7 @@ use crate::render::emf_wmf;
 
 use super::color_math::HslColor;
 
-mod gaussian;
+use ooxmlsdk_render::gaussian;
 
 #[cfg(test)]
 mod raster_tests;

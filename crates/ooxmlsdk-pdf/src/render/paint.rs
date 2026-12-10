@@ -1470,7 +1470,7 @@ pub(super) fn conversion_font_audit_for_direct(paint: &PaintDocument<'_>) -> Pdf
                 font.family_names.first().cloned(),
               )
             };
-            if font_parsed && glyph.glyph_id >= u32::from(font_glyph_count) {
+            if font_parsed && glyph.glyph_id >= font_glyph_count {
               let mut issue = location();
               issue.kind = PdfFontAuditIssueKind::GlyphIdOutOfRange;
               issue.detail = format!(

@@ -1,4 +1,4 @@
-//! Word page-border bands: double, small-gap triple and MS-DOC BrcType 0x18/0x19.
+//! Word page-border bands: compound rails and MS-DOC BrcType 0x18/0x19.
 //! Native width, direction, partial/asymmetric-frame and text-offset controls
 //! distinguish filled printer-grid bands from independent centered strokes.
 use super::{
@@ -18,10 +18,17 @@ impl Bands {
     let Some(border) = border else {
       return Some(Self::default());
     };
-    if matches!(
+    let two_rail_small_gap = matches!(
       border.compound_pattern,
-      BorderCompoundPattern::ThinThickThinSmallGap | BorderCompoundPattern::ThinThickThinMediumGap
-    ) {
+      BorderCompoundPattern::ThinThickSmallGap | BorderCompoundPattern::ThickThinSmallGap
+    );
+    if two_rail_small_gap
+      || matches!(
+        border.compound_pattern,
+        BorderCompoundPattern::ThinThickThinSmallGap
+          | BorderCompoundPattern::ThinThickThinMediumGap
+      )
+    {
       if border.shadow
         || border.relief.is_some()
         || !border.width_pt.is_finite()
@@ -29,8 +36,13 @@ impl Bands {
       {
         return None;
       }
-      let widths = crate::docx::border_bands::device_widths(border)?
+      let mut widths = crate::docx::border_bands::device_widths(border)?
         .map(|dots| dots as f32 * units::POINTS_PER_INCH / super::WORD_FIXED_OUTPUT_DPI);
+      // The logical rail order starts on the negative axis. The page painter
+      // walks inward on every side, so trailing sides use the opposite order.
+      if two_rail_small_gap && reverse {
+        widths[..3].reverse();
+      }
       let white = RgbColor {
         r: 255,
         g: 255,

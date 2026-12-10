@@ -2,8 +2,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use bytes::Bytes;
-use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use image::{ImageEncoder, ImageFormat, RgbaImage, codecs::png::PngEncoder};
+use ooxmlsdk_render::{
+  coverage::FillRule,
+  raster::{RasterPaint, Surface},
+};
+use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, Stroke, Transform};
 
 use super::sheet_conditions::IconSetType;
 
@@ -76,16 +80,7 @@ pub(super) fn matted_office_icon_png(icon_set: IconSetType, icon_index: usize) -
     .ok()?
     .to_rgba8();
   let icon = image::imageops::flip_vertical(&source);
-  let mut encoded = Vec::new();
-  PngEncoder::new(&mut encoded)
-    .write_image(
-      icon.as_raw(),
-      icon.width(),
-      icon.height(),
-      image::ExtendedColorType::Rgba8,
-    )
-    .ok()?;
-  let data = Bytes::from(encoded);
+  let data = Bytes::from(encode_icon_png(&icon)?);
   cache.insert(key, data.clone());
   Some(data)
 }
@@ -97,7 +92,7 @@ fn render_icon(icon_set: IconSetType, icon_index: usize) -> Option<Vec<u8>> {
   if let Some(encoded) = office_fixed_icon_base64(icon_set, icon_index) {
     return decode_base64(encoded);
   }
-  let mut pixmap = Pixmap::new(ICON_PIXELS, ICON_PIXELS)?;
+  let mut pixmap = Surface::new(ICON_PIXELS, ICON_PIXELS)?;
   match icon_set {
     IconSetType::ThreeArrows
     | IconSetType::FourArrows
@@ -124,7 +119,7 @@ fn render_icon(icon_set: IconSetType, icon_index: usize) -> Option<Vec<u8>> {
     IconSetType::FiveBoxes => draw_box(&mut pixmap, icon_index)?,
     IconSetType::NoIcons => return None,
   }
-  pixmap.encode_png().ok()
+  encode_icon_png(&pixmap.into_rgba())
 }
 
 fn office_fixed_icon_base64(icon_set: IconSetType, icon_index: usize) -> Option<&'static str> {
@@ -224,17 +219,28 @@ fn flip_office_pdf_icon(encoded_png: Vec<u8>) -> Option<Vec<u8>> {
   // with a negative Y scale, while our image primitive accepts normal top-down
   // PNGs. Normalize that PDF-only orientation once while the global icon cache
   // is initialized; this is never paid per cell or per document.
-  let mut pixmap = Pixmap::decode_png(&encoded_png).ok()?;
-  let row_len = pixmap.width() as usize * 4;
-  for row in 0..pixmap.height() as usize / 2 {
-    let other = pixmap.height() as usize - row - 1;
-    let (head, tail) = pixmap.data_mut().split_at_mut(other * row_len);
-    head[row * row_len..(row + 1) * row_len].swap_with_slice(&mut tail[..row_len]);
-  }
-  pixmap.encode_png().ok()
+  let rgba = image::load_from_memory_with_format(&encoded_png, ImageFormat::Png)
+    .ok()?
+    .into_rgba8();
+  let mut rgba = Surface::from_rgba(rgba).into_rgba();
+  image::imageops::flip_vertical_in_place(&mut rgba);
+  encode_icon_png(&rgba)
 }
 
-fn draw_arrow(pixmap: &mut Pixmap, icon_set: IconSetType, icon_index: usize) -> Option<()> {
+fn encode_icon_png(icon: &RgbaImage) -> Option<Vec<u8>> {
+  let mut encoded = Vec::new();
+  PngEncoder::new(&mut encoded)
+    .write_image(
+      icon.as_raw(),
+      icon.width(),
+      icon.height(),
+      image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
+  Some(encoded)
+}
+
+fn draw_arrow(pixmap: &mut Surface, icon_set: IconSetType, icon_index: usize) -> Option<()> {
   let count = icon_set.icon_count();
   let gray = matches!(
     icon_set,
@@ -279,7 +285,7 @@ fn arrow_path() -> Option<Path> {
   path.finish()
 }
 
-fn draw_flag(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_flag(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let color = *[RED, YELLOW, GREEN].get(icon_index)?;
   stroke_line(pixmap, 5.0, 2.0, 5.0, 22.0, DARK, 2.0);
   let mut path = PathBuilder::new();
@@ -299,7 +305,11 @@ fn draw_flag(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   Some(())
 }
 
-fn draw_traffic_light(pixmap: &mut Pixmap, icon_set: IconSetType, icon_index: usize) -> Option<()> {
+fn draw_traffic_light(
+  pixmap: &mut Surface,
+  icon_set: IconSetType,
+  icon_index: usize,
+) -> Option<()> {
   let color = *[RED, YELLOW, GREEN].get(icon_index)?;
   if icon_set == IconSetType::ThreeTrafficLights2 {
     rounded_rect(pixmap, (3.0, 2.0, 18.0, 20.0), DARK, DARK, 1.0)?;
@@ -319,12 +329,12 @@ fn draw_traffic_light(pixmap: &mut Pixmap, icon_set: IconSetType, icon_index: us
   Some(())
 }
 
-fn draw_four_traffic_light(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_four_traffic_light(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let color = *[GRAY, RED, YELLOW, GREEN].get(icon_index)?;
   circle(pixmap, 12.0, 12.0, 9.5, color, darker(color), 1.0)
 }
 
-fn draw_sign(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_sign(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let color = *[RED, YELLOW, GREEN].get(icon_index)?;
   let path = match icon_index {
     0 => polygon(&[(12.0, 2.0), (22.0, 12.0), (12.0, 22.0), (2.0, 12.0)])?,
@@ -344,7 +354,7 @@ fn draw_sign(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   Some(())
 }
 
-fn draw_symbol(pixmap: &mut Pixmap, icon_set: IconSetType, icon_index: usize) -> Option<()> {
+fn draw_symbol(pixmap: &mut Surface, icon_set: IconSetType, icon_index: usize) -> Option<()> {
   let color = if icon_set == IconSetType::ThreeSymbols2 {
     *[RED, YELLOW, GREEN].get(icon_index)?
   } else {
@@ -376,7 +386,7 @@ fn draw_symbol(pixmap: &mut Pixmap, icon_set: IconSetType, icon_index: usize) ->
   Some(())
 }
 
-fn draw_red_to_black(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_red_to_black(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let color = *[
     [55, 55, 55, 255],
     [125, 125, 125, 255],
@@ -387,7 +397,7 @@ fn draw_red_to_black(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   circle(pixmap, 12.0, 12.0, 9.5, color, darker(color), 1.0)
 }
 
-fn draw_rating(pixmap: &mut Pixmap, count: usize, icon_index: usize) -> Option<()> {
+fn draw_rating(pixmap: &mut Surface, count: usize, icon_index: usize) -> Option<()> {
   let active = icon_index + 1;
   for bar in 0..count {
     let width = 3.0;
@@ -407,7 +417,7 @@ fn draw_rating(pixmap: &mut Pixmap, count: usize, icon_index: usize) -> Option<(
   Some(())
 }
 
-fn draw_quarter(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_quarter(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   circle(pixmap, 12.0, 12.0, 9.5, LIGHT, GRAY, 1.0)?;
   let fractions = [0.0, 0.25, 0.5, 0.75, 1.0];
   let fraction = *fractions.get(icon_index)?;
@@ -425,7 +435,7 @@ fn draw_quarter(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   circle(pixmap, 12.0, 12.0, 9.5, [0, 0, 0, 0], GRAY, 1.0)
 }
 
-fn draw_star(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_star(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let mut points = Vec::with_capacity(10);
   for point in 0..10 {
     let angle = -std::f32::consts::FRAC_PI_2 + point as f32 * std::f32::consts::PI / 5.0;
@@ -453,7 +463,7 @@ fn draw_star(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   Some(())
 }
 
-fn draw_triangle(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_triangle(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   let (points, color) = match icon_index {
     0 => ([(3.0, 6.0), (21.0, 6.0), (12.0, 21.0)], RED),
     1 => ([(4.0, 4.0), (21.0, 12.0), (4.0, 20.0)], YELLOW),
@@ -471,7 +481,7 @@ fn draw_triangle(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
   Some(())
 }
 
-fn draw_box(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
+fn draw_box(pixmap: &mut Surface, icon_index: usize) -> Option<()> {
   rect(pixmap, (3.0, 3.0, 18.0, 18.0), LIGHT, GRAY, 1.0)?;
   let fractions = [0.0, 0.25, 0.5, 0.75, 1.0];
   let fraction = *fractions.get(icon_index)?;
@@ -489,7 +499,7 @@ fn draw_box(pixmap: &mut Pixmap, icon_index: usize) -> Option<()> {
 }
 
 fn circle(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   x: f32,
   y: f32,
   radius: f32,
@@ -512,7 +522,7 @@ fn circle(
 }
 
 fn rect(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   bounds: (f32, f32, f32, f32),
   fill: [u8; 4],
   stroke: [u8; 4],
@@ -537,14 +547,14 @@ fn rect(
 }
 
 fn rounded_rect(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   bounds: (f32, f32, f32, f32),
   fill: [u8; 4],
   stroke: [u8; 4],
   stroke_width: f32,
 ) -> Option<()> {
   let (x, y, width, height) = bounds;
-  let rect = tiny_skia::Rect::from_xywh(x, y, width, height)?;
+  let rect = tiny_skia_path::Rect::from_xywh(x, y, width, height)?;
   let path = PathBuilder::from_rect(rect);
   fill_and_stroke(
     pixmap,
@@ -569,7 +579,7 @@ fn polygon(points: &[(f32, f32)]) -> Option<Path> {
 }
 
 fn fill_and_stroke(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   path: &Path,
   fill: [u8; 4],
   stroke: [u8; 4],
@@ -582,45 +592,37 @@ fn fill_and_stroke(
   }
 }
 
-fn fill_path(pixmap: &mut Pixmap, path: &Path, color: [u8; 4], transform: Transform) {
+fn fill_path(pixmap: &mut Surface, path: &Path, color: [u8; 4], transform: Transform) {
   if color[3] == 0 {
     return;
   }
-  let mut paint = Paint {
-    anti_alias: true,
-    ..Paint::default()
-  };
-  paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-  pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
+  let paint = RasterPaint::rgba8(color);
+  pixmap.fill_path(path, &paint, FillRule::Winding, transform);
 }
 
-fn stroke_path(pixmap: &mut Pixmap, path: &Path, color: [u8; 4], width: f32) {
+fn stroke_path(pixmap: &mut Surface, path: &Path, color: [u8; 4], width: f32) {
   stroke_path_with_transform(pixmap, path, color, width, Transform::identity());
 }
 
 fn stroke_path_with_transform(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   path: &Path,
   color: [u8; 4],
   width: f32,
   transform: Transform,
 ) {
-  let mut paint = Paint {
-    anti_alias: true,
-    ..Paint::default()
-  };
-  paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+  let paint = RasterPaint::rgba8(color);
   let stroke = Stroke {
     width,
     line_cap: LineCap::Round,
     line_join: LineJoin::Round,
     ..Stroke::default()
   };
-  pixmap.stroke_path(path, &paint, &stroke, transform, None);
+  pixmap.stroke_path(path, &paint, &stroke, transform);
 }
 
 fn stroke_line(
-  pixmap: &mut Pixmap,
+  pixmap: &mut Surface,
   x1: f32,
   y1: f32,
   x2: f32,

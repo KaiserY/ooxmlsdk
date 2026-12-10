@@ -98,7 +98,7 @@ pub struct PdfFontFaceDiagnostics {
   pub family_names: Vec<String>,
   pub style_name: Option<String>,
   pub units_per_em: u16,
-  pub glyph_count: u16,
+  pub glyph_count: u32,
   pub ascender_em: f32,
   pub descender_em: f32,
   pub cap_height_em: Option<f32>,

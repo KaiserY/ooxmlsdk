@@ -111,6 +111,7 @@ use super::{
 const DEFAULT_TEXT_FONT_SIZE_PT: f32 = 18.0;
 const MINIMUM_TEXT_FONT_SIZE_PT: f32 = 1.0;
 const DEFAULT_TEXT_LINE_HEIGHT_SCALE: f32 = 1.2;
+const POWERPOINT_FIXED_OUTPUT_HAIRLINE_PT: f32 = 0.14;
 #[derive(Clone, Copy, Debug)]
 struct PptxFixedOutputProfile {
   raster_dpi: f32,
@@ -2010,6 +2011,16 @@ fn lower_chart(
       }
       _ => common::ShapeStyleValue::Unspecified,
     };
+    let formatting_range = |index| {
+      if chart.vary_colors {
+        (index, chart.values.len().saturating_sub(1))
+      } else {
+        (
+          chart.series_formatting_index,
+          chart.maximum_series_formatting_index,
+        )
+      }
+    };
     let point_colors: Vec<RgbColor> = (0..chart.values.len())
       .map(|index| {
         chart
@@ -2025,14 +2036,7 @@ fn lower_chart(
               .map(|paint| paint.color)
           })
           .or_else(|| {
-            let (formatting_index, maximum_formatting_index) = if chart.vary_colors {
-              (index, chart.values.len().saturating_sub(1))
-            } else {
-              (
-                chart.series_formatting_index,
-                chart.maximum_series_formatting_index,
-              )
-            };
+            let (formatting_index, maximum_formatting_index) = formatting_range(index);
             display_color_for_chart_series(
               import,
               slide,
@@ -2061,19 +2065,12 @@ fn lower_chart(
           .fill
           .resolve_over(&automatic_fill)
           .clone();
-        let point_style = chart
+        let point_properties = chart
           .data_points
           .iter()
           .find(|point| usize::try_from(point.index.val).ok() == Some(index))
-          .map(|point| {
-            pptx_chart_shape_style(
-              import,
-              slide,
-              chart_resource,
-              point.chart_shape_properties.as_deref(),
-            )
-          })
-          .unwrap_or_default();
+          .and_then(|point| point.chart_shape_properties.as_deref());
+        let point_style = pptx_chart_shape_style(import, slide, chart_resource, point_properties);
         let mut fill = point_style.fill.resolve_over(&inherited_fill).clone();
         if chart.kind == shared_chart::RadialChartKind::Pie3D
           && let common::ShapeStyleValue::Paint(common::Fill::Gradient(gradient)) = &mut fill
@@ -2084,14 +2081,32 @@ fn lower_chart(
           gradient.interpolation =
             powerpoint_fixed_output_linear_gradient_interpolation(&mut gradient.stops);
         }
-        common::ShapeStyle {
-          fill,
-          stroke: point_style
+        let stroke = if chart.kind == shared_chart::RadialChartKind::Pie3D {
+          // The classic point palette supplies the same outline to the
+          // legend and the depth-tested tubes, independently of the fill.
+          let automatic = powerpoint_point_stroke_color(chart_style_id, formatting_range(index).0)
+            .map(|color| pptx_chart_subtle_stroke(import, slide, chart_resource, color))
+            .unwrap_or_default();
+          let inherited = pptx_chart_stroke_over_base(
+            &automatic,
+            inherited_point_style.stroke.clone(),
+            chart
+              .series_shape_properties
+              .and_then(|pr| pr.outline.as_deref()),
+          );
+          pptx_chart_stroke_over_base(
+            &inherited,
+            point_style.stroke,
+            point_properties.and_then(|pr| pr.outline.as_deref()),
+          )
+        } else {
+          point_style
             .stroke
             .resolve_over(&inherited_point_style.stroke)
             .resolve_over(&automatic_point_stroke)
-            .clone(),
-        }
+            .clone()
+        };
+        common::ShapeStyle { fill, stroke }
       })
       .collect();
     let chart_effect_resolver = PptxImageEffectColorResolver {
@@ -2286,7 +2301,7 @@ fn lower_chart(
         )
     };
     let bar_stroke = |index| {
-      powerpoint_bar_stroke_color(chart_style_id, index)
+      powerpoint_point_stroke_color(chart_style_id, index)
         .map(|color| pptx_chart_subtle_stroke(import, slide, chart_resource, color))
     };
     let automatic_series_marker_strokes = series_colors
@@ -2859,7 +2874,7 @@ fn lower_chart(
         .and_then(|outline| {
           outline
             .width
-            .map(|width| units::emu_to_points(i64::from(width)))
+            .map(pptx_chart_outline_width_pt)
             .or(axis_theme_pen.map(|pen| pen.width.0))
         })
         .or(automatic_gridline_pen.map(|pen| pen.width.0));
@@ -4293,7 +4308,7 @@ fn chart_scheme_color(value: a::SchemeColorValues, tint: Option<i32>) -> Color {
   })
 }
 
-fn powerpoint_bar_stroke_color(style: u8, index: usize) -> Option<Color> {
+fn powerpoint_point_stroke_color(style: u8, index: usize) -> Option<Color> {
   use a::SchemeColorValues::{Dark1, Light1};
 
   // ECMA-376 Part 1 §21.2.3.46 Tables 5 and 6 select the placeholder
@@ -4328,6 +4343,12 @@ fn powerpoint_chart_automatic_line_width_pt(
     .map(units::emu_to_points)
     .unwrap_or(0.75);
   subtle_theme_width * shared_chart::automatic_linear_series_line_width_scale(chart_space)
+}
+
+fn pptx_chart_outline_width_pt(width_emu: i32) -> f32 {
+  // Painted chart pens keep their authored width above the fixed-output
+  // minimum. An omitted width is resolved separately from the style.
+  units::emu_to_points(i64::from(width_emu)).max(POWERPOINT_FIXED_OUTPUT_HAIRLINE_PT)
 }
 
 fn pptx_chart_outline_style(
@@ -4372,7 +4393,7 @@ fn pptx_chart_outline_style(
     width: common::Pt(
       outline
         .width
-        .map(|width| units::emu_to_points(i64::from(width)))
+        .map(pptx_chart_outline_width_pt)
         .unwrap_or(0.75),
     ),
     color,
@@ -4645,7 +4666,7 @@ fn pptx_chart_stroke_over_base(
     pen.pattern = paint.pattern;
   }
   if let Some(width) = outline.width {
-    pen.width = common::Pt(units::emu_to_points(i64::from(width)));
+    pen.width = common::Pt(pptx_chart_outline_width_pt(width));
   }
   common::drawingml_stroke::apply_outline_style_over_inherited(&mut pen, outline);
   Paint(pen)
@@ -24059,9 +24080,8 @@ fn apply_text_outline(
   // retains a hairline for zero and sub-dot widths. An authored paint with
   // no width uses the default pen.
   if line.width_emu.is_some() || !matches!(line.fill, LineFill::Unspecified) {
-    const TEXT_OUTLINE_HAIRLINE_PT: f32 = 0.14;
     style.outline_width_pt = units::quantize_points_to_office_print_grid(line_width_points(&line))
-      .max(TEXT_OUTLINE_HAIRLINE_PT);
+      .max(POWERPOINT_FIXED_OUTPUT_HAIRLINE_PT);
   }
   let vector_outline_fill = match &line.fill {
     LineFill::Gradient(fill) => drawingml_text_gradient_fill(import, slide, fill),
@@ -27144,6 +27164,11 @@ mod tests {
 
   #[test]
   fn office_suppresses_group_fill_on_both_diagram_shape_models() {
+    use ooxmlsdk::parts::presentation_document::PresentationDocument;
+    use ooxmlsdk::parts::presentation_part::PresentationPart;
+    use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main::Presentation;
+    use ooxmlsdk::sdk::PresentationDocumentType;
+
     let model = dgm::ShapeProperties {
       shape_properties_choice2: Some(dgm::ShapePropertiesChoice2::GroupFill),
       ..Default::default()
@@ -27154,7 +27179,44 @@ mod tests {
     };
 
     assert!(diagram_model_shape_suppresses_fill(&model));
-    assert!(diagram_fill_properties(&persisted).is_none());
+    let mut package = PresentationDocument::create(PresentationDocumentType::Presentation);
+    package
+      .add_new_part_auto_id::<PresentationPart>()
+      .unwrap()
+      .set_root_element(&mut package, Presentation::default())
+      .unwrap();
+    let import = PowerPointImport::import_document(&package).unwrap();
+    let slide = SlidePersist::new_slide(
+      String::new(),
+      String::new(),
+      crate::pptx::slide::SlideSize {
+        width_pt: 720.0,
+        height_pt: 540.0,
+      },
+    );
+    // MS-OI29500 §21.4.3.7: the parent brush leaves a diagram shape's
+    // grpFill invisible. Exercise paint resolution on the persisted shape.
+    let group_fill = common::Fill::Solid(common::Color {
+      r: 0,
+      g: 0,
+      b: 0,
+      a: 255,
+    });
+    assert!(
+      diagram_shape_common_fill(
+        &import,
+        &slide,
+        &persisted,
+        shared_diagram::DiagramBounds {
+          x: 0.0,
+          y: 0.0,
+          width: 100.0,
+          height: 100.0,
+        },
+        Some(&group_fill),
+      )
+      .is_none()
+    );
   }
 
   #[test]

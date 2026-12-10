@@ -4544,7 +4544,7 @@ fn render_cell_area(
     if borders.bottom.is_some()
       && cell.address.row == area.end.row
       && let Some(row) = following_border_row
-      && following_row_has_top_border(
+      && cell_has_border(
         import,
         page.sheet,
         CellAddress {
@@ -4553,6 +4553,7 @@ fn render_cell_area(
         },
         scans_conditional_styles,
         &mut conditional_eval_cache,
+        |borders| borders.top.is_some(),
       )
     {
       borders.bottom = None;
@@ -5416,6 +5417,18 @@ fn render_cell_area(
       });
     let track_printer_line_extents =
       track_bottom_line_extents || track_center_line_extents || track_top_line_extents;
+    // Excel positions oblique text inside the slanted frame when either
+    // cell supplies a visible edge of that frame.
+    let has_outer_border = borders.sides().iter().any(Option::is_some)
+      || (merged_range.is_none()
+        && alignment.is_some_and(|alignment| alignment.has_oblique_rotation())
+        && cell_shares_border(
+          import,
+          page.sheet,
+          cell.address,
+          scans_conditional_styles,
+          &mut conditional_eval_cache,
+        ));
     let mut text_layout_result = CellTextLayoutResult::default();
     // Excel's text-format spacing owns a new string in the cell font, even
     // when its visible characters equal the shared-string value. Native
@@ -5439,10 +5452,7 @@ fn render_cell_area(
           default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
           font_print_context: Some(font_print_context.clone()),
           clip_wrapped_text,
-          has_outer_border: borders.left.is_some()
-            || borders.right.is_some()
-            || borders.top.is_some()
-            || borders.bottom.is_some(),
+          has_outer_border,
         },
         layout.zoom_scale,
         text_metrics,
@@ -5480,10 +5490,7 @@ fn render_cell_area(
             default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
             font_print_context: Some(font_print_context.clone()),
             clip_wrapped_text,
-            has_outer_border: borders.left.is_some()
-              || borders.right.is_some()
-              || borders.top.is_some()
-              || borders.bottom.is_some(),
+            has_outer_border,
           },
           text_metrics,
         ) else {
@@ -5512,10 +5519,7 @@ fn render_cell_area(
           default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
           font_print_context: Some(font_print_context.clone()),
           clip_wrapped_text,
-          has_outer_border: borders.left.is_some()
-            || borders.right.is_some()
-            || borders.top.is_some()
-            || borders.bottom.is_some(),
+          has_outer_border,
         },
         text_metrics,
       );
@@ -6143,6 +6147,7 @@ fn render_cell_area(
   // filled cell must not erase its neighbor's right or bottom border.
   items.append(&mut diagonal_items);
   resolve_named_pivot_cell_borders(&mut border_paints, &named_pivot_borders);
+  let border_start = items.len();
   render_cell_border_grid(
     items,
     &mut border_paints,
@@ -6151,6 +6156,7 @@ fn render_cell_area(
     black_and_white,
     print_grid.then_some(&mut grid_paint_exclusions),
   );
+  let border_end = items.len();
   if print_grid {
     render_grid(
       items,
@@ -6162,11 +6168,24 @@ fn render_cell_area(
       &grid_paint_exclusions,
     );
   }
-  fixed_output_device::replay_cell_paint(
-    &mut items[cell_paint_start..],
-    layout.paint_device(),
-    text_metrics,
-  );
+  let device = layout.paint_device();
+  fixed_output_device::replay_cell_paint(&mut items[cell_paint_start..], device, text_metrics);
+  if device.is_some() && layout.camera_device.is_none() {
+    // The final printer bands serialize their PDF bottom ordinate and
+    // extent separately, after coalescing and replaying the device geometry.
+    let page_height = layout.physical_page.height_pt;
+    for item in &mut items[border_start..border_end] {
+      if let PageItem::Rect(rect) = item {
+        [rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt] = units::office_image_matrix_bounds(
+          page_height,
+          rect.x_pt,
+          page_height - rect.y_pt - rect.height_pt,
+          rect.width_pt,
+          rect.height_pt,
+        );
+      }
+    }
+  }
 }
 
 fn append_printer_cell_underlines(
@@ -8906,8 +8925,7 @@ fn position_rotated_cell_text(
   } else {
     x += height * sin_abs;
     // The downward-writing origin starts inside the padded logical box.
-    // Mirror the inset displacement with the bordered bottom reference;
-    // an unbordered block keeps its ordinary horizontal cell anchor.
+    // Use the inset along the slanted edge for frame-aligned text.
     if options.has_outer_border {
       x += horizontal_padding * cos;
     }
@@ -9012,12 +9030,45 @@ struct ConditionalCell<'a> {
   color_scale_fill: Option<CalcPrintColorScaleFill>,
 }
 
-fn following_row_has_top_border(
+fn cell_shares_border(
   import: &ExcelImport,
   sheet: &CalcSheet,
   address: CellAddress,
   scans_conditional_styles: bool,
   cache: &mut super::print::ConditionalFormatEvalCache,
+) -> bool {
+  let CellAddress { row, col } = address;
+  let (mut left, mut right) = (col - 1, col.saturating_add(1));
+  if sheet.right_to_left() {
+    std::mem::swap(&mut left, &mut right);
+  }
+  let mut neighbor_has_border = |row, col, has_side: fn(super::styles::BorderRecord) -> bool| {
+    (1..=XLSX_MAX_ROW).contains(&row)
+      && (1..=XLSX_MAX_COLUMN).contains(&col)
+      && sheet.row_height_pt(row) > 0.0
+      && sheet.column_width_pt(col) > 0.0
+      && cell_has_border(
+        import,
+        sheet,
+        CellAddress { row, col },
+        scans_conditional_styles,
+        cache,
+        has_side,
+      )
+  };
+  neighbor_has_border(row, left, |borders| borders.right.is_some())
+    || neighbor_has_border(row, right, |borders| borders.left.is_some())
+    || neighbor_has_border(row - 1, col, |borders| borders.bottom.is_some())
+    || neighbor_has_border(row.saturating_add(1), col, |borders| borders.top.is_some())
+}
+
+fn cell_has_border(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  address: CellAddress,
+  scans_conditional_styles: bool,
+  cache: &mut super::print::ConditionalFormatEvalCache,
+  has_side: impl Fn(super::styles::BorderRecord) -> bool,
 ) -> bool {
   let cell = sheet.cell_at(address);
   let style_index = cell.map_or_else(
@@ -9028,7 +9079,7 @@ fn following_row_has_top_border(
     },
     |cell| cell.style_index,
   );
-  if import.styles.borders_for_cell(style_index).top.is_some() {
+  if has_side(import.styles.borders_for_cell(style_index)) {
     return true;
   }
   scans_conditional_styles
@@ -9044,7 +9095,7 @@ fn following_row_has_top_border(
       cache,
     )
     .borders
-    .is_some_and(|borders| borders.top.is_some())
+    .is_some_and(has_side)
 }
 
 fn conditional_cell_style(
@@ -17184,7 +17235,7 @@ fn lower_drawing_chart_content(
   let mut planar_axis_strokes: [common::ShapeStyleValue<common::Stroke<'static>>; 2] =
     Default::default();
   let mut category_major_gridline_stroke = None;
-  let chart_pen = |properties, color| {
+  let resolve_chart_pen = |properties, color| {
     let mut fallback = solid_chart_shape_style(None, Some((color, axis_pen_width)));
     if let Some(stroke) = &classic_axis_stroke {
       fallback.stroke = stroke.resolve_over(&fallback.stroke).clone();
@@ -17195,7 +17246,10 @@ fn lower_drawing_chart_content(
       stroke.cap = Some(common::StrokeCap::Round);
       stroke.join = Some(common::StrokeJoin::Round);
     }
-    let mut pen = xlsx_chart_shape_style(properties, import, resource, fallback).stroke;
+    xlsx_chart_shape_style(properties, import, resource, fallback).stroke
+  };
+  let chart_pen = |properties, color| {
+    let mut pen = resolve_chart_pen(properties, color);
     if let common::ShapeStyleValue::Paint(stroke) = &mut pen {
       stroke.width.0 *= drawing_scale;
     }
@@ -17308,6 +17362,14 @@ fn lower_drawing_chart_content(
     }
   };
   let worksheet_print = measured_3d.then(worksheet_print_geometry);
+  let mut floor_default = solid_chart_shape_style(None, None);
+  if worksheet_category_3d
+    && chart.view_3d.is_some_and(|view| view.right_angle_axes)
+    && chart.series[0].kind == shared_chart::ChartSeriesKind::Column
+  {
+    // The parallel column floor resolves its own automatic outline.
+    floor_default.stroke = resolve_chart_pen(None, axis_pen_color);
+  }
   let worksheet_series_axis = chart
     .axis_sets
     .first()
@@ -18003,7 +18065,7 @@ fn lower_drawing_chart_content(
           .and_then(|floor| floor.shape_properties.as_deref()),
         import,
         resource,
-        solid_chart_shape_style(None, None),
+        floor_default,
       ),
       side_wall_style: xlsx_shape_style(
         chart_space
@@ -28296,58 +28358,71 @@ mod cell_alignment_tests {
   }
 
   #[test]
-  fn opposite_rotations_place_the_origin_inside_the_padded_layout_box() {
-    let mut metrics = TextMetrics::new();
-    for has_outer_border in [false, true] {
-      let mut baselines = Vec::new();
-      for rotation in [45, 135] {
-        let mut items = Vec::new();
-        render_cell_text(
-          &mut items,
-          "CCCCCCCCCC",
-          CellRect {
-            x_pt: 72.0,
-            y_pt: 0.0,
-            width_pt: 132.48,
-            height_pt: 96.96,
-          },
-          TextStyle {
-            font_family: Some(Arc::from("SimSun")),
-            font_size_pt: 7.08,
-            bold: true,
-            ..Default::default()
-          },
-          CellTextRenderOptions {
-            auxiliary_line_break_font: None,
-            track_printer_line_extents: false,
-            alignment: Some(super::super::styles::AlignmentRecord {
-              text_rotation: Some(rotation),
-              vertical: Some(x::VerticalAlignmentValues::Bottom),
-              ..Default::default()
-            }),
-            horizontal_alignment: x::HorizontalAlignmentValues::Left,
-            hyperlink_url: None,
-            formula: false,
-            default_line_height_pt: 12.36,
-            font_print_context: None,
-            clip_wrapped_text: false,
-            has_outer_border,
-          },
-          &mut metrics,
-        );
-        let PageItem::Text(text) = &items[0] else {
-          panic!("rotated text");
-        };
-        let baseline =
-          metrics.baseline_offset_in_line_for_text(&text.text, &text.style, text.line_height_pt);
-        baselines.push(text.y_pt + baseline * std::f32::consts::FRAC_1_SQRT_2);
-      }
-      // Native bordered and borderless 45/135-degree controls differ by
-      // 26.26pt after removing their cell-row origins. The full padded
-      // extent would instead introduce an extra 1.44pt displacement.
+  fn oblique_cell_text_uses_the_shared_border_frame() {
+    use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
+    use ooxmlsdk::parts::workbook_styles_part::WorkbookStylesPart;
+    use ooxmlsdk::parts::worksheet_part::WorksheetPart;
+    use ooxmlsdk::sdk::SpreadsheetDocumentType;
+
+    let mut package = SpreadsheetDocument::create(SpreadsheetDocumentType::Workbook);
+    let workbook = package.add_workbook_part().unwrap();
+    let worksheet = workbook
+      .add_new_part_auto_id::<_, WorksheetPart>(&mut package)
+      .unwrap();
+    let styles = workbook
+      .add_new_part_auto_id::<_, WorkbookStylesPart>(&mut package)
+      .unwrap();
+    let id = workbook.get_id_of_part(&package, &worksheet).unwrap();
+    let xml = format!(
+      r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Angles" sheetId="1" r:id="{id}"/></sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">Angles!$A$1:$B$5</definedName></definedNames></workbook>"#
+    );
+    workbook.set_data(&mut package, xml.into_bytes()).unwrap();
+    styles.set_data(&mut package, br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <fonts count="1"><font><b/><sz val="7.08"/><name val="SimSun"/></font></fonts>
+      <borders count="3"><border/><border><top style="thin"/><bottom style="thin"/></border><border><bottom style="thin"/></border></borders>
+      <cellXfs count="6"><xf/>
+        <xf applyAlignment="1"><alignment horizontal="left" textRotation="45"/></xf>
+        <xf applyAlignment="1"><alignment horizontal="left" textRotation="135"/></xf>
+        <xf applyAlignment="1" applyBorder="1" borderId="1"><alignment horizontal="left" textRotation="45"/></xf>
+        <xf applyAlignment="1" applyBorder="1" borderId="1"><alignment horizontal="left" textRotation="135"/></xf>
+        <xf applyBorder="1" borderId="2"/>
+      </cellXfs></styleSheet>"#.to_vec()).unwrap();
+    worksheet.set_data(&mut package, br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <cols><col min="1" max="2" width="25" customWidth="1"/></cols>
+      <sheetData>
+        <row r="1" ht="96.96" customHeight="1"><c r="A1" s="1" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c><c r="B1" s="2" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c></row>
+        <row r="2" ht="96.96" customHeight="1"><c r="A2" s="3" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c><c r="B2" s="4" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c></row>
+        <row r="4" ht="96.96" customHeight="1"><c r="A4" s="1" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c><c r="B4" s="2" t="inlineStr"><is><t>CCCCCCCCCC</t></is></c></row>
+        <row r="5"><c r="A5" s="5"/><c r="B5" s="5"/></row>
+      </sheetData></worksheet>"#.to_vec()).unwrap();
+
+    let import = ExcelImport::import_document(&package, &LayoutOptions::default()).unwrap();
+    let print = CalcPrintDocument::from_import(&import);
+    assert_eq!(print.pages.len(), 1);
+    let page = &print.pages[0];
+    let items = print_page_items(&import, page, page_setup_from_calc(page));
+    let cell_text = |row, column| {
+      items
+        .iter()
+        .find_map(|item| match item {
+          PageItem::Text(text) if text.source_path == [row, column] => Some(text),
+          _ => None,
+        })
+        .expect("rotated cell text")
+    };
+    for column in 0..2 {
+      let shared = cell_text(0, column);
+      let bordered = cell_text(1, column);
+      let unframed = cell_text(3, column);
       assert!(
-        (baselines[0] - baselines[1] - 26.26).abs() < 0.12,
-        "{baselines:?}"
+        (shared.x_pt - bordered.x_pt).abs() <= XLSX_GRID_DOT_PT,
+        "shared frame origin {}, direct frame origin {}",
+        shared.x_pt,
+        bordered.x_pt
+      );
+      assert!(
+        (unframed.x_pt - bordered.x_pt).abs() > 1.0,
+        "a border on the far edge of the next row cannot supply the frame"
       );
     }
   }
@@ -28624,9 +28699,10 @@ mod cell_alignment_tests {
     assert_eq!(text[1].style.rotation_deg, 0.0);
     assert!((text[1].y_pt - text[0].y_pt - 2.0 * text[0].line_height_pt).abs() < 1.0e-4);
     assert!((text[1].y_pt + text[1].line_height_pt - (rect.y_pt + rect.height_pt)).abs() < 1.0e-4);
+    let center = rect.x_pt + rect.width_pt / 2.0 - 2.0 * XLSX_GRID_DOT_PT;
     for item in text {
       let width = metrics.measure_text(&item.text, &item.style);
-      assert!((item.x_pt + width / 2.0 - (rect.x_pt + rect.width_pt / 2.0)).abs() < 1.0e-4);
+      assert!((item.x_pt + width / 2.0 - center).abs() < 1.0e-4);
     }
   }
 

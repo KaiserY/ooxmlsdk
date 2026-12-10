@@ -2,7 +2,7 @@
 name = "ooxmlsdk-layout"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -37,6 +37,7 @@ moxcms = { workspace = true }
 ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-formula = { workspace = true }
+ooxmlsdk-render = { workspace = true }
 olecfsdk = { workspace = true }
 parley = { workspace = true }
 png = { workspace = true }
@@ -46,7 +47,7 @@ rustc-hash = { workspace = true }
 skrifa = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
-tiny-skia = "0.12.0"
+tiny-skia-path = { workspace = true }
 unicode-bidi = { workspace = true }
 unicode-math-class = { workspace = true }
 unicode-script = { workspace = true }

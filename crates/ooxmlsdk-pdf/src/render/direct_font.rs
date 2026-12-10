@@ -235,9 +235,9 @@ struct DirectFontVariationKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct DirectExternalFontCacheKey {
-  database: usize,
-  id: usvg::fontdb::ID,
+enum DirectExternalFontCacheKey {
+  Resolved(usvg::FontKey),
+  Source(usvg::fontdb::ID),
 }
 
 #[derive(Clone, Debug)]
@@ -421,14 +421,14 @@ impl DirectFontSet {
 
   pub(super) fn register_usvg_span_face(
     &mut self,
-    database: &Arc<usvg::fontdb::Database>,
+    tree: &usvg::Tree,
     span: &usvg::layout::Span,
-    font_id: usvg::fontdb::ID,
+    font_id: usvg::FontKey,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<(FontHandle, f32, u32)> {
     self.register_usvg_face(
-      database,
-      font_id,
+      DirectExternalFontCacheKey::Resolved(font_id),
+      || tree.font(font_id).cloned(),
       &span.variations,
       span.font_optical_sizing,
       span.font_size.get(),
@@ -438,14 +438,22 @@ impl DirectFontSet {
 
   pub(super) fn register_usvg_source_face(
     &mut self,
-    database: &Arc<usvg::fontdb::Database>,
+    database: &usvg::fontdb::Database,
     font_id: usvg::fontdb::ID,
     font_size: f32,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<(FontHandle, f32, u32)> {
     self.register_usvg_face(
-      database,
-      font_id,
+      DirectExternalFontCacheKey::Source(font_id),
+      || {
+        let (source, index) = database.face_source(font_id)?;
+        match source {
+          usvg::fontdb::Source::Binary(data) => Some(usvg::FontData { data, index }),
+          _ => database.with_face_data(font_id, |bytes, index| {
+            usvg::FontData::new(bytes.to_vec(), index)
+          }),
+        }
+      },
       &[],
       usvg::FontOpticalSizing::Auto,
       font_size,
@@ -455,39 +463,24 @@ impl DirectFontSet {
 
   fn register_usvg_face(
     &mut self,
-    database: &Arc<usvg::fontdb::Database>,
-    font_id: usvg::fontdb::ID,
+    cache_key: DirectExternalFontCacheKey,
+    load: impl FnOnce() -> Option<usvg::FontData>,
     declared_variations: &[usvg::FontVariation],
     font_optical_sizing: usvg::FontOpticalSizing,
     font_size: f32,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<(FontHandle, f32, u32)> {
-    let cache_key = DirectExternalFontCacheKey {
-      database: Arc::as_ptr(database) as usize,
-      id: font_id,
-    };
     if let std::collections::hash_map::Entry::Vacant(entry) = self.external_sources.entry(cache_key)
     {
-      let (source, index) = database.face_source(font_id).ok_or_else(|| {
+      let usvg::FontData { data, index } = load().ok_or_else(|| {
         PdfError::Writer(format!(
-          "OfficeMath SVG font {font_id} is missing from its font database"
+          "OfficeMath SVG font {cache_key:?} data could not be read"
         ))
       })?;
-      let data = match source {
-        usvg::fontdb::Source::Binary(data) => Arc::new(FontBytes::from(data)),
-        _ => Arc::new(FontBytes::from(
-          database
-            .with_face_data(font_id, |bytes, _| bytes.to_vec())
-            .ok_or_else(|| {
-              PdfError::Writer(format!(
-                "OfficeMath SVG font {font_id} data could not be read"
-              ))
-            })?,
-        )),
-      };
+      let data = Arc::new(FontBytes::from(data));
       let face = FontRef::from_index(data.as_slice(), index).map_err(|error| {
         PdfError::Writer(format!(
-          "OfficeMath SVG font {font_id} face {index} could not be parsed: {error}"
+          "OfficeMath SVG font {cache_key:?} face {index} could not be parsed: {error}"
         ))
       })?;
       let units_per_em = f32::from(
@@ -495,14 +488,14 @@ impl DirectFontSet {
           .head()
           .map_err(|error| {
             PdfError::Writer(format!(
-              "OfficeMath SVG font {font_id} face {index} has no head table: {error}"
+              "OfficeMath SVG font {cache_key:?} face {index} has no head table: {error}"
             ))
           })?
           .units_per_em(),
       );
       if !units_per_em.is_finite() || units_per_em <= 0.0 {
         return Err(PdfError::Writer(format!(
-          "OfficeMath SVG font {font_id} face {index} has an invalid units-per-em value"
+          "OfficeMath SVG font {cache_key:?} face {index} has an invalid units-per-em value"
         )));
       }
       let num_glyphs = face.glyph_names().num_glyphs();

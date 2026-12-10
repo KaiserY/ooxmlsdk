@@ -64,7 +64,7 @@ fn accumulate(sum: f32, value: f32, weight: f32) -> f32 {
 }
 
 /// The input is already associated RGBA; neither pass changes association.
-pub(super) fn blur_associated_rgba_xy(source: &RgbaImage, sigma_x: f32, sigma_y: f32) -> RgbaImage {
+pub fn blur_associated_rgba_xy(source: &RgbaImage, sigma_x: f32, sigma_y: f32) -> RgbaImage {
   RgbaImage::from_raw(
     source.width(),
     source.height(),
@@ -79,11 +79,7 @@ pub(super) fn blur_associated_rgba_xy(source: &RgbaImage, sigma_x: f32, sigma_y:
   .expect("Gaussian preserves RGBA dimensions")
 }
 
-pub(super) fn blur_gray_xy(
-  source: &image::GrayImage,
-  sigma_x: f32,
-  sigma_y: f32,
-) -> image::GrayImage {
+pub fn blur_gray_xy(source: &image::GrayImage, sigma_x: f32, sigma_y: f32) -> image::GrayImage {
   image::GrayImage::from_raw(
     source.width(),
     source.height(),

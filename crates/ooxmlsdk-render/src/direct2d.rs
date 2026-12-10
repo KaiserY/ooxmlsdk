@@ -8,8 +8,10 @@
 //! approximation; the lattice is applied to the expanded path, not its pen
 //! centerline. A single output-sized byte mask replaces a supersampled scene.
 
+use image::GrayImage;
 use kurbo::{BezPath, PathEl, Point};
-use tiny_skia::{FillRule, Mask};
+
+use crate::coverage::{FillRule, empty_mask};
 
 const SCALE: i64 = 256;
 const SAMPLES: [(i64, i64); 4] = [(96, 32), (224, 96), (32, 160), (160, 224)];
@@ -65,12 +67,12 @@ impl Crossing {
 
 /// Returns resolved A8 coverage for one device-space filled outline.
 /// Stroke widening, transforms, paint and compositing belong to the caller.
-pub(super) fn standard_four_sample_mask(
+pub fn standard_four_sample_mask(
   path: &BezPath,
   width: u32,
   height: u32,
   fill_rule: FillRule,
-) -> Option<Mask> {
+) -> Option<GrayImage> {
   // Validate control points before flattening, including points on curves
   // whose endpoint alone would hide an invalid or excessive coordinate.
   for element in path.elements() {
@@ -90,7 +92,8 @@ pub(super) fn standard_four_sample_mask(
       PathEl::ClosePath => {}
     }
   }
-  let mut mask = Mask::new(width, height)?;
+  let stride = width as usize;
+  let mut mask = empty_mask(width, height)?;
   let mut edges = Vec::new();
   let mut first = None;
   let mut current = None;
@@ -144,8 +147,8 @@ pub(super) fn standard_four_sample_mask(
   let mut active = Vec::<usize>::new();
   let mut crossings = Vec::<Crossing>::new();
   for y in 0..height {
-    let row_start = y as usize * width as usize;
-    let row = &mut mask.data_mut()[row_start..row_start + width as usize];
+    let row_start = y as usize * stride;
+    let row = &mut mask.as_mut()[row_start..row_start + stride];
     for (sample_x, sample_y) in SAMPLES {
       let scan_y = i64::from(y) * SCALE + sample_y;
       active.retain(|&index| edges[index].bottom.y > scan_y);
@@ -170,11 +173,9 @@ pub(super) fn standard_four_sample_mask(
       let mut winding = 0_i32;
       let mut left = None;
       for crossing in &crossings {
-        let inside = match fill_rule {
-          FillRule::Winding => winding != 0,
-          FillRule::EvenOdd => winding.rem_euclid(2) != 0,
-        };
-        if inside && let Some(left) = left {
+        if fill_rule.contains(winding)
+          && let Some(left) = left
+        {
           let start = Crossing::pixel_ceiling(left, sample_x, width);
           let end = crossing.pixel_ceiling(sample_x, width);
           for coverage in &mut row[start..end] {
@@ -217,7 +218,7 @@ mod tests {
       (10.0 - n, n),
     ]);
     let mask = standard_four_sample_mask(&path, 64, 40, FillRule::Winding).unwrap();
-    let row = &mask.data()[20 * 64..21 * 64];
+    let row = &mask.as_raw()[20 * 64..21 * 64];
     assert_eq!(&row[26..35], &[128, 255, 255, 255, 255, 255, 255, 255, 128]);
     assert_eq!(row.iter().map(|&x| u32::from(x)).sum::<u32>(), 2041);
   }
@@ -229,13 +230,13 @@ mod tests {
     assert_eq!(
       standard_four_sample_mask(&left, 1, 1, FillRule::Winding)
         .unwrap()
-        .data(),
+        .as_raw(),
       &[64]
     );
     assert_eq!(
       standard_four_sample_mask(&right, 1, 1, FillRule::Winding)
         .unwrap()
-        .data(),
+        .as_raw(),
       &[191]
     );
     let outer = polygon(&[(0.0, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0)]);
@@ -245,13 +246,13 @@ mod tests {
     assert_eq!(
       standard_four_sample_mask(&same, 3, 3, FillRule::Winding)
         .unwrap()
-        .data()[4],
+        .as_raw()[4],
       255
     );
     assert_eq!(
       standard_four_sample_mask(&same, 3, 3, FillRule::EvenOdd)
         .unwrap()
-        .data()[4],
+        .as_raw()[4],
       0
     );
     let mut opposite = outer;
@@ -259,7 +260,7 @@ mod tests {
     assert_eq!(
       standard_four_sample_mask(&opposite, 3, 3, FillRule::Winding)
         .unwrap()
-        .data()[4],
+        .as_raw()[4],
       0
     );
   }
@@ -278,7 +279,7 @@ mod tests {
     assert_eq!(
       standard_four_sample_mask(&path, 3, 1, FillRule::EvenOdd)
         .unwrap()
-        .data(),
+        .as_raw(),
       &[255, 0, 255]
     );
     path.line_to((f64::NAN, 0.0));

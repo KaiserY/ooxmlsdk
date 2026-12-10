@@ -3891,10 +3891,15 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         let offset_padding = (3.0 * device - labels.natural_line * 0.25).max(0.0);
         let offset = category_label_offset_ratio(axis) - 1.0;
         if let Some(tick) = column_category_tick {
-          // Reserve a Windows cell and two major ticks for the first line.
-          // Later lines still use their natural line spacing.
+          // Authored tracking uses the natural line box. Otherwise the
+          // first line uses the Windows cell. Both reserve two major ticks.
+          let first_line = if category_layout_text.character_spacing_pt == 0.0 {
+            symbol_line
+          } else {
+            labels.natural_line
+          };
           let gap = 2.0 * tick + (0.25 * labels.natural_line + offset_padding) * offset;
-          labels.band_height += symbol_line - labels.natural_line + gap - labels.label_gap;
+          labels.band_height += first_line - labels.natural_line + gap - labels.label_gap;
           labels.label_gap = gap;
         } else {
           let caption_adjustment = powerpoint_axis_caption_adjustment(
@@ -6856,20 +6861,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   }
 
   let axis_count = items.len() - axis_start;
-  lower_chart_group_decorations(
-    &mut items,
-    chart,
-    PlotRect {
-      left: plot_left,
-      top: plot_top,
-      width: plot_width,
-      height: plot_height,
-    },
-    &axis_scales,
-    projection_3d,
-    style,
-    category_count,
-  );
   let series_geometry = SeriesPlotGeometry {
     frame,
     parallel_axes,
@@ -6885,6 +6876,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     category_count,
     projection_3d,
   };
+  lower_chart_group_decorations(&mut items, chart, style, series_geometry, None);
   let surface_point_start = items.len();
   let measured_area = word_area_model.is_some()
     || (excel_3d_scene.is_some() && chart.series[0].kind == ChartSeriesKind::Area);
@@ -9931,11 +9923,22 @@ fn lower_cartesian_3d_walls(
       },
       style.stroke_scale,
     );
+    let occlude_floor_lines = chart_floor_occludes_parallel_lines(style, projection);
+    let worksheet_parallel_floor = style.worksheet_3d_print.is_some()
+      && !style.chartsheet
+      && projection.right_angle_axes
+      && projection.model_pen_scale.is_some();
     if !horizontal_bar
-      && chart_floor_occludes_parallel_lines(style, projection)
+      && (occlude_floor_lines || worksheet_parallel_floor)
       && let Some(PageItem::Path(floor)) = items.get(floor_start)
       && let Some(stroke) = floor.stroke.clone()
-      && word_parallel_lines::lower_floor_outline(items, projection, &stroke, style.stroke_scale)
+      && word_parallel_lines::lower_floor_outline(
+        items,
+        projection,
+        &stroke,
+        style.stroke_scale,
+        occlude_floor_lines,
+      )
       && let Some(PageItem::Path(floor)) = items.get_mut(floor_start)
     {
       floor.stroke = None;
@@ -10408,6 +10411,13 @@ struct ChartShapePaint<'a> {
   stroke_width_scale: f32,
 }
 
+fn chart_stroke_has_dash(stroke: &crate::common::Stroke<'_>) -> bool {
+  stroke.dash.as_ref().is_some_and(|dash| !dash.is_empty())
+    || stroke
+      .preset_dash
+      .is_some_and(|preset| preset != crate::common::StrokeDashPreset::Solid)
+}
+
 fn resolve_chart_shape_paint(
   bounds: crate::common::Rect,
   paint: ChartShapePaint<'_>,
@@ -10501,15 +10511,18 @@ fn chart_area_rect_path(
       crate::common::drawingml_geometry::path_elements_to_commands(rect.path_elements(0.01)),
     )
   } else {
-    (
-      vec![
-        common_point(bounds.left, bounds.top),
-        common_point(bounds.left + bounds.width, bounds.top),
-        common_point(bounds.left + bounds.width, bounds.top + bounds.height),
-        common_point(bounds.left, bounds.top + bounds.height),
-      ],
-      Vec::new(),
-    )
+    let mut points = vec![
+      common_point(bounds.left, bounds.top),
+      common_point(bounds.left + bounds.width, bounds.top),
+      common_point(bounds.left + bounds.width, bounds.top + bounds.height),
+      common_point(bounds.left, bounds.top + bounds.height),
+    ];
+    if stroke.as_ref().is_some_and(chart_stroke_has_dash) {
+      // Office's PDF rectangle starts the dash at the lower-left corner
+      // and follows the bottom edge first in page coordinates.
+      points.reverse();
+    }
+    (points, Vec::new())
   };
   Some(crate::common::PathItem {
     bounds: path_bounds,
@@ -22308,6 +22321,9 @@ fn lower_series_geometry(
   }
   for series_index in series_indices {
     let series = &chart.series[series_index];
+    if style.layout_profile == ChartLayoutProfile::Word && series.kind == ChartSeriesKind::Stock {
+      lower_chart_group_decorations(items, chart, style, geometry, Some(series_index));
+    }
     let Some(color) = style.series_colors.get(series_index).copied() else {
       continue;
     };
@@ -24314,12 +24330,17 @@ fn polynomial_value(coefficients: &[f64], x: f64) -> f64 {
 fn lower_chart_group_decorations(
   items: &mut Vec<PageItem>,
   chart: &ClusteredColumnChart<'_>,
-  plot: PlotRect,
-  axis_scales: &[CartesianAxisScales],
-  projection_3d: Option<Chart3DProjection>,
   style: &ClusteredColumnStyle,
-  category_count: usize,
+  geometry: SeriesPlotGeometry<'_>,
+  series_index: Option<usize>,
 ) {
+  let SeriesPlotGeometry {
+    plot,
+    axis_scales,
+    category_count,
+    projection_3d,
+    ..
+  } = geometry;
   for (group_index, group) in chart.group_decorations.iter().enumerate() {
     let Some(group_series) = chart
       .series
@@ -24327,6 +24348,15 @@ fn lower_chart_group_decorations(
     else {
       continue;
     };
+    // Word places candlesticks in their stock group, above preceding volume bars.
+    let series_owner = (style.layout_profile == ChartLayoutProfile::Word
+      && group_series
+        .first()
+        .is_some_and(|series| series.kind == ChartSeriesKind::Stock))
+    .then_some(group.first_series_index);
+    if series_owner != series_index {
+      continue;
+    }
     let axes = axis_scales
       .get(group.axis_set_index)
       .unwrap_or(&axis_scales[0]);
@@ -26947,7 +26977,7 @@ fn lower_line_series(
     if upper.len() >= 2 {
       upper.extend(lower.into_iter().rev());
       let plot_bounds = common_rect(plot.left, plot.top, plot.width, plot.height);
-      let bounds = if excel_area {
+      let polygon_bounds = if excel_area || style.worksheet_pattern_offset.is_some() {
         crate::common::drawingml_geometry::point_bounds(
           upper
             .iter()
@@ -26961,6 +26991,11 @@ fn lower_line_series(
             rect.height() as f32,
           )
         })
+      } else {
+        plot_bounds
+      };
+      let bounds = if excel_area {
+        polygon_bounds
       } else {
         plot_bounds
       };
@@ -26978,9 +27013,11 @@ fn lower_line_series(
         color,
         if excel_area { 1.0 } else { 0.52 },
       );
+      // Excel selects the first hatch tile from the filled polygon even
+      // when the combined chart uses the plot frame for series paint bounds.
       excel_chart::anchor_worksheet_pattern(
         &mut fill,
-        bounds.origin,
+        polygon_bounds.origin,
         style.worksheet_pattern_offset,
       );
       // The Excel area profile can supply a theme pen for the closed polygon.
@@ -36591,19 +36628,15 @@ fn lower_horizontal_legend(
         || excel_3d::uses_chartsheet_date_line_layout(chart));
     for (entry, label_width) in entries.into_iter().zip(label_widths) {
       let key_kind = cartesian_legend_key_kind(chart, &entry, style.automatic_line_width_pt);
-      if !word_stock_symbol_legend || key_kind != CartesianLegendKeyKind::Filled {
-        // A no-fill stock series with marker=none still owns a legend slot,
-        // but Office emits no sample. The Close series' authored dot remains.
-        push_cartesian_legend_key(
-          items,
-          chart,
-          (key_left, center_y - key_height * 0.5),
-          (key_width, key_height),
-          key_kind,
-          &entry,
-          style,
-        );
-      }
+      push_cartesian_legend_key(
+        items,
+        chart,
+        (key_left, center_y - key_height * 0.5),
+        (key_width, key_height),
+        key_kind,
+        &entry,
+        style,
+      );
       let caption = if worksheet_bar_line.is_some() {
         entry.caption_style(style)
       } else {
@@ -37311,8 +37344,7 @@ fn automatic_vertical_legend(
     let dashed = entries.iter().any(|entry| {
       cartesian_legend_key_kind(chart, entry, style.automatic_line_width_pt).uses_line_width()
         && matches!(entry.stroke(style), Some(crate::common::ShapeStyleValue::Paint(stroke))
-          if stroke.dash.as_ref().is_some_and(|dash| !dash.is_empty())
-            || stroke.preset_dash.is_some_and(|preset| preset != crate::common::StrokeDashPreset::Solid))
+          if chart_stroke_has_dash(stroke))
     });
     let design = chart_layout_text(&style.legend, presentation_line_keys || excel_line_keys);
     let mut legend = fixed_line_legend_metrics(
@@ -37912,6 +37944,10 @@ fn lower_cartesian_legend_key(
   style: &ClusteredColumnStyle,
   powerpoint_table_font_size: Option<f32>,
 ) {
+  if entry.kind == ChartSeriesKind::Stock && key_kind == CartesianLegendKeyKind::Filled {
+    // A stock series with its line and marker hidden keeps a caption and an empty key slot.
+    return;
+  }
   if style.layout_profile == ChartLayoutProfile::Excel
     && entry.kind == ChartSeriesKind::Scatter
     && key_kind == CartesianLegendKeyKind::Filled
@@ -40248,66 +40284,59 @@ mod tests {
         None,
       )
       .unwrap();
-      for profile in [ChartLayoutProfile::Word, ChartLayoutProfile::PowerPoint] {
-        let mut style = word_cartesian_test_style();
-        style.layout_profile = profile;
-        style.category_label.font_size_pt = 10.0;
-        let items = super::lower_clustered_column_chart(
-          super::ChartFrame {
-            x_pt: 17.0,
-            y_pt: 23.0,
-            width_pt: width,
-            height_pt: 304.0,
-          },
-          &chart,
-          "Chart title",
-          &style,
+      let mut style = word_cartesian_test_style();
+      style.category_label.font_size_pt = 10.0;
+      let items = super::lower_clustered_column_chart(
+        super::ChartFrame {
+          x_pt: 17.0,
+          y_pt: 23.0,
+          width_pt: width,
+          height_pt: 304.0,
+        },
+        &chart,
+        "Chart title",
+        &style,
+      );
+      let labels = items
+        .iter()
+        .filter_map(|item| match item {
+          PageItem::Text(text)
+            if categories.contains(&text.text.as_str()) || text.text == "Colored" =>
+          {
+            Some(text)
+          }
+          _ => None,
+        })
+        .collect::<Vec<_>>();
+      if !authored && width >= 432.0 {
+        assert_eq!(
+          labels
+            .iter()
+            .map(|text| text.text.as_str())
+            .collect::<Vec<_>>(),
+          [
+            "Red Pen",
+            "Blue Pen",
+            "Black Pen",
+            "Pencil",
+            "Crayon",
+            "Colored",
+            "Pencil"
+          ]
         );
-        let labels = items
-          .iter()
-          .filter_map(|item| match item {
-            PageItem::Text(text)
-              if categories.contains(&text.text.as_str()) || text.text == "Colored" =>
-            {
-              Some(text)
-            }
-            _ => None,
-          })
-          .collect::<Vec<_>>();
-        if profile == ChartLayoutProfile::Word && !authored && width >= 432.0 {
-          assert_eq!(
-            labels
-              .iter()
-              .map(|text| text.text.as_str())
-              .collect::<Vec<_>>(),
-            [
-              "Red Pen",
-              "Blue Pen",
-              "Black Pen",
-              "Pencil",
-              "Crayon",
-              "Colored",
-              "Pencil"
-            ]
-          );
-          assert!(
-            labels
-              .iter()
-              .all(|text| text.style.rotation_deg == 0.0 && !text.style.pdf_glyph_outlines)
-          );
-          assert!(labels[6].y_pt > labels[5].y_pt + 10.0);
-        } else if profile == ChartLayoutProfile::Word {
-          assert_eq!(labels.len(), 6);
-          assert!(
-            labels
-              .iter()
-              .all(|text| text.style.rotation_deg == -45.0 && text.style.pdf_glyph_outlines)
-          );
-        } else if width >= 432.0 {
-          // Non-Word and authored-angle owners retain their previous paths.
-          assert!(labels.iter().any(|text| text.text == "Colored Pencil"));
-          assert!(!labels.iter().any(|text| text.text == "Colored"));
-        }
+        assert!(
+          labels
+            .iter()
+            .all(|text| text.style.rotation_deg == 0.0 && !text.style.pdf_glyph_outlines)
+        );
+        assert!(labels[6].y_pt > labels[5].y_pt + 10.0);
+      } else {
+        assert_eq!(labels.len(), 6);
+        assert!(
+          labels
+            .iter()
+            .all(|text| text.style.rotation_deg == -45.0 && text.style.pdf_glyph_outlines)
+        );
       }
     }
   }

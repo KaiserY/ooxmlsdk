@@ -6,7 +6,7 @@ use kurbo::{
   BezPath, Line, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathEl, PathSeg, Point, Rect,
   Shape,
 };
-use tiny_skia::FillRule;
+use ooxmlsdk_render::coverage::FillRule;
 
 use super::raster_extrusion::SourceEdge;
 

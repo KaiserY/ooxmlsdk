@@ -5802,7 +5802,8 @@ fn math_glyph_construction(
   }
 
   let coverage = CoverageTable::read(variants_table.split_off(coverage_offset)?).ok()?;
-  let construction_index = usize::from(coverage.get(GlyphId::new(u32::from(glyph_id)))?);
+  let construction_index =
+    usize::try_from(coverage.get(GlyphId::new(u32::from(glyph_id)))?).ok()?;
   if construction_index >= glyph_count {
     return None;
   }
@@ -5906,7 +5907,7 @@ fn math_glyph_info_value(
   let records_end = 4usize.checked_add(value_count.checked_mul(4)?)?;
   values.slice(..records_end)?;
   let coverage = CoverageTable::read(values.split_off(coverage_offset)?).ok()?;
-  let value_index = usize::from(coverage.get(GlyphId::new(u32::from(glyph_id)))?);
+  let value_index = usize::try_from(coverage.get(GlyphId::new(u32::from(glyph_id)))?).ok()?;
   if value_index >= value_count {
     return None;
   }
@@ -6009,7 +6010,7 @@ fn math_glyph_kerns(
   let records_end = 4usize.checked_add(kern_count.checked_mul(8)?)?;
   kern_info.slice(..records_end)?;
   let coverage = CoverageTable::read(kern_info.split_off(coverage_offset)?).ok()?;
-  let record_index = usize::from(coverage.get(GlyphId::new(u32::from(glyph_id)))?);
+  let record_index = usize::try_from(coverage.get(GlyphId::new(u32::from(glyph_id)))?).ok()?;
   if record_index >= kern_count {
     return None;
   }
@@ -6242,8 +6243,19 @@ fn flattened_math_accent(face: &FontRef<'_>, mut glyph: u16) -> Option<u16> {
           .coverage()
           .ok()?
           .get(gid)
-          .and_then(|i| sub.substitute_glyph_ids().get(usize::from(i)))
+          .and_then(|i| sub.substitute_glyph_ids().get(usize::try_from(i).ok()?))
           .map(|value| value.get().to_u16()),
+        SingleSubst::Format3(sub) => sub
+          .coverage()
+          .ok()?
+          .get(gid)
+          .and_then(|_| u16::try_from(i32::from(glyph) + sub.delta_glyph_id().to_i32()).ok()),
+        SingleSubst::Format4(sub) => sub
+          .coverage()
+          .ok()?
+          .get(gid)
+          .and_then(|i| sub.substitute_glyph_ids().get(usize::try_from(i).ok()?))
+          .and_then(|value| u16::try_from(value.get().to_u32()).ok()),
       };
       if let Some(next) = substitute {
         glyph = next;

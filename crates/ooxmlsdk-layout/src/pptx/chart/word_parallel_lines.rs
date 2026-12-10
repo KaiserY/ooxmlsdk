@@ -362,6 +362,7 @@ pub(super) fn lower_floor_outline(
   projection: Chart3DProjection,
   stroke: &crate::common::Stroke<'_>,
   device: f32,
+  occlude_with_floor: bool,
 ) -> bool {
   if !solid_pen(stroke) || stroke.color.a != 255 {
     return false;
@@ -385,7 +386,7 @@ pub(super) fn lower_floor_outline(
     stroke.width.0,
     device,
     stroke.color,
-    true,
+    occlude_with_floor,
   );
   true
 }

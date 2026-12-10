@@ -29,13 +29,14 @@ ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-formula = { workspace = true }
 ooxmlsdk-layout = { workspace = true }
+ooxmlsdk-render = { workspace = true, features = ["svg"] }
 png = { workspace = true }
 pdf-writer = { workspace = true }
 quick-xml = { workspace = true }
-resvg = { workspace = true }
 rustc-hash = { workspace = true }
 skrifa = { workspace = true }
 smallvec = { workspace = true }
+tiny-skia-path = { workspace = true }
 subsetter = { workspace = true }
 thiserror = { workspace = true }
 unicode-bidi = { workspace = true }

@@ -4,7 +4,7 @@ use emfsdk::emfplus::EmfPlusHatchStyle;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk_fonts::{FontRequest, TextScript, ThemeFontKind};
 
-use crate::common::Pt;
+use crate::common::{Point, Pt};
 
 /// Drawing effect source retained across all host lowerers.
 ///
@@ -339,6 +339,8 @@ pub struct TextureFill {
   pub bytes: bytes::Bytes,
   pub content_type: Option<String>,
   pub tile_size: super::Size,
+  /// Sample grid selected by the fixed-output host for one physical tile.
+  pub raster_sample_size: Option<(u32, u32)>,
   /// Top-left of one cell before the brush transform.
   pub origin: super::Point,
   pub transform: super::Transform,
@@ -351,6 +353,8 @@ pub struct PatternFill {
   pub mask: PatternMask,
   /// Anchor the brush to the page so its tiles remain aligned across cells.
   pub page_origin: bool,
+  /// An explicit tile origin in local drawing coordinates, in thousandths of a point.
+  pub origin_milli_points: Option<[i32; 2]>,
   /// Physical width and height of one semantic 8×8 period, in thousandths of a point.
   ///
   /// DrawingML preset patterns and WordprocessingML shading use different
@@ -421,6 +425,7 @@ impl PatternFill {
     Self {
       mask: PatternMask::EmfPlusHatch(hatch_style),
       page_origin: false,
+      origin_milli_points: None,
       tile_size_milli_points: Self::DRAWINGML_TILE_SIZE_MILLI_POINTS,
       // Word fixed output preserves the canonical 8×8 EMF+ mask as a
       // non-interpolated 16×16 image over one 6pt period. This 2× sampling
@@ -460,6 +465,7 @@ impl PatternFill {
     Self {
       mask: PatternMask::Bitmap8(rows),
       page_origin: false,
+      origin_milli_points: None,
       tile_size_milli_points,
       bitmap_sampling,
       foreground,
@@ -469,6 +475,24 @@ impl PatternFill {
 
   pub fn tile_size_points(self) -> f32 {
     f32::from(self.tile_size_milli_points) / 1_000.0
+  }
+
+  pub fn origin_points(self) -> Option<[f32; 2]> {
+    self
+      .origin_milli_points
+      .map(|origin| origin.map(|coordinate| coordinate as f32 / 1_000.0))
+  }
+
+  pub(crate) fn anchor_to_tile_grid(&mut self, near: Point, translation: Point) {
+    let period = self.tile_size_points();
+    let origin = |edge: f32, offset: f32| {
+      let aligned = ((edge + offset) / period).trunc() * period - offset;
+      (aligned * 1_000.0).round() as i32
+    };
+    self.origin_milli_points = Some([
+      origin(near.x.0, translation.x.0),
+      origin(near.y.0, translation.y.0),
+    ]);
   }
 
   pub fn bitmap_tile_size_points(self) -> f32 {
@@ -514,6 +538,9 @@ pub struct GradientFill<'doc> {
   /// authored stop alpha for effect sampling: Word's archival output still
   /// derives a shape's shadow from its transparent source material.
   pub opaque_for_pdf: bool,
+  /// Include the preceding reflected tile in the PDF axial shading. Excel
+  /// chart brushes retain it even when clipping only exposes the next tile.
+  pub reflect_linear_tile_for_pdf: bool,
   pub scaled: bool,
   /// Legacy VML maps the gradient normal through the inverse transpose of
   /// the host transform. Transforming endpoints instead changes the color

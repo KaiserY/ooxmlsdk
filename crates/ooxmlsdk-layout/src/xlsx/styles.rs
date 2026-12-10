@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::field_datetime;
-use crate::localization::{OfficeLocaleContext, OfficeResourceLocale};
+use crate::localization::OfficeLocaleContext;
 use crate::model::{BorderDashPattern, BorderStyle, RgbColor, TextStyle};
 use crate::pptx::drawingml::color::{Color, ResolvedColor, apply_excel_tint};
 use crate::pptx::drawingml::fill::FillProperties;
@@ -15,35 +15,95 @@ use crate::pptx::drawingml::shape_properties::EffectProperties;
 use crate::pptx::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
 use crate::units;
 
+use super::worksheet::{CellAddress, CellRange};
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StylesCatalog {
   pub(crate) custom_number_formats: Vec<NumberFormatRecord>,
   pub(crate) style_xfs: Vec<CellFormatRecord>,
   pub(crate) cell_xfs: Vec<CellFormatRecord>,
   pub(crate) font_records: Vec<FontRecord>,
+  normal_font_id: u32,
+  normal_fill_id: u32,
   pub(crate) fill_records: Vec<FillRecord>,
   pub(crate) border_records: Vec<BorderRecord>,
   pub(crate) differential_format_records: Vec<DifferentialFormatRecord>,
   pub(crate) table_style_records: Vec<TableStyleRecord>,
   theme_fonts: Option<ThemeFontScheme>,
   theme_format: Option<ThemeFormatScheme>,
-  theme_colors: ThemeColorPalette,
+  pub(super) theme_colors: ThemeColorPalette,
   indexed_colors: Vec<RgbColor>,
   theme_major_east_asian: Option<Arc<str>>,
   theme_minor_east_asian: Option<Arc<str>>,
-  missing_theme_minor_from_document_language: bool,
+  implicit_minor_theme: Option<ImplicitMinorTheme>,
   modern_excel_stylesheet_extensions: bool,
-  pub(crate) date_1904: bool,
+  pub(crate) date_system: ooxmlsdk_formula::DateSystem,
   builtin_number_formats: BuiltinNumberFormatCodes,
   locales: OfficeLocaleContext,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImplicitMinorTheme {
+  Office2007,
+  ApplicationDefault,
+}
+
+impl ImplicitMinorTheme {
+  fn font_family(self) -> &'static str {
+    match self {
+      Self::Office2007 => "SimSun",
+      Self::ApplicationDefault => "DengXian",
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
-struct ThemeColorPalette {
+pub(super) struct ThemeColorPalette {
   colors: [Option<RgbColor>; 12],
 }
 
 impl ThemeColorPalette {
+  pub(super) fn header_footer_color(&self, code: &str) -> Option<RgbColor> {
+    if code.len() != 6 || !code.is_ascii() {
+      return None;
+    }
+    if matches!(code.as_bytes()[2], b'+' | b'-') {
+      // SpreadsheetML header/footer colors use a decimal theme index and a
+      // signed three-digit tint percentage, alongside the six-digit RGB form.
+      if !code.as_bytes()[..2].iter().all(u8::is_ascii_digit) {
+        return None;
+      }
+      let index = code[..2].parse::<u32>().ok()?;
+      let tint = f64::from(code[2..].parse::<i16>().ok()?) / 100.0;
+      return color_from_components(
+        Some(index),
+        None,
+        None,
+        (tint.abs() <= 1.0).then_some(tint),
+        &[],
+        self,
+      )
+      .or(Some(RgbColor {
+        r: 255,
+        g: 255,
+        b: 255,
+      }));
+    }
+    // Excel also accepts letters beyond F in the RGB form, accumulating
+    // each pair in a byte (for example AZ gives A3).
+    let channel = |pair: &[u8]| {
+      let high = char::from(pair[0]).to_digit(36)?;
+      let low = char::from(pair[1]).to_digit(36)?;
+      Some((16 * high + low) as u8)
+    };
+    let bytes = code.as_bytes();
+    Some(RgbColor {
+      r: channel(&bytes[..2])?,
+      g: channel(&bytes[2..4])?,
+      b: channel(&bytes[4..])?,
+    })
+  }
+
   fn office_default() -> Self {
     // The current Office default theme (introduced in 2023), used by Excel
     // when the workbook has no theme part. Spreadsheet theme indices start
@@ -152,6 +212,13 @@ pub(crate) struct CellFormatRecord {
   pub(crate) alignment: Option<AlignmentRecord>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FontColorSource {
+  Theme(u32),
+  Rgb(RgbColor),
+  Indexed(u32),
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FontRecord {
   pub(crate) name: Option<Arc<str>>,
@@ -159,20 +226,37 @@ pub(crate) struct FontRecord {
   pub(crate) charset: Option<i32>,
   pub(crate) size_pt: Option<OrderedF64>,
   pub(crate) color: Option<RgbColor>,
+  // Automatic color has no source. Preserve theme and palette identity even
+  // when they resolve to the same RGB as a literal color.
+  pub(super) color_source: Option<(FontColorSource, OrderedF64)>,
   // DXF font properties are sparse: an omitted effect inherits, while an
   // explicit false clears the underlying cell/table effect (§18.8.14–15).
   pub(crate) bold: Option<bool>,
   pub(crate) italic: Option<bool>,
-  pub(crate) underline: Option<bool>,
+  pub(crate) underline: Option<x::UnderlineValues>,
   pub(crate) strikethrough: Option<bool>,
   pub(crate) vertical_alignment: Option<x::VerticalAlignmentRunValues>,
   pub(crate) scheme: x::FontSchemeValues,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FillRecord {
   pub(crate) color: Option<RgbColor>,
   pub(crate) pattern: Option<crate::common::PatternFill>,
+  pub(super) gradient: Option<CellGradientFill>,
+  pub(super) inherited_pattern_background: Option<x::PatternValues>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CellGradientFill {
+  pub(super) stops: Arc<[crate::common::GradientStop<'static>]>,
+  pub(super) kind: CellGradientKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum CellGradientKind {
+  Linear(f64),
+  Path(crate::common::RelativeRect),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -181,6 +265,46 @@ pub(crate) struct BorderRecord {
   pub(crate) right: Option<BorderStyle>,
   pub(crate) top: Option<BorderStyle>,
   pub(crate) bottom: Option<BorderStyle>,
+  pub(crate) diagonal: Option<DiagonalBorder>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiagonalBorder {
+  pub(crate) up: bool,
+  pub(crate) down: bool,
+  pub(crate) style: BorderStyle,
+}
+
+impl BorderRecord {
+  pub(super) fn on_merged_perimeter(mut self, merged: CellRange, address: CellAddress) -> Self {
+    if address.col != merged.start.col {
+      self.left = None;
+    }
+    if address.col != merged.end.col {
+      self.right = None;
+    }
+    if address.row != merged.start.row {
+      self.top = None;
+    }
+    if address.row != merged.end.row {
+      self.bottom = None;
+    }
+    self
+  }
+
+  pub(crate) fn sides(self) -> [Option<BorderStyle>; 4] {
+    [self.left, self.right, self.top, self.bottom]
+  }
+
+  pub(crate) fn set_side(&mut self, side: usize, border: Option<BorderStyle>) {
+    match side {
+      0 => self.left = border,
+      1 => self.right = border,
+      2 => self.top = border,
+      3 => self.bottom = border,
+      _ => unreachable!("cell border side {side}"),
+    }
+  }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +314,7 @@ pub(crate) struct DifferentialFormatRecord {
   pub(crate) border: Option<BorderRecord>,
   pub(crate) vertical_border: Option<BorderStyle>,
   pub(crate) horizontal_border: Option<BorderStyle>,
+  pub(super) border_side_present: [bool; 6],
   pub(crate) alignment: Option<AlignmentRecord>,
   pub(crate) number_format: Option<NumberFormatRecord>,
 }
@@ -226,6 +351,7 @@ pub(crate) struct IconSetPrintMetrics {
   pub(crate) height_pt: f32,
   pub(crate) leading_inset_pt: f32,
   pub(crate) bottom_inset_pt: f32,
+  pub(crate) expanded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -274,27 +400,7 @@ impl StylesCatalog {
   }
 
   pub(crate) fn number_format_color(&self, marker: &str) -> Option<RgbColor> {
-    let marker = marker.to_ascii_lowercase();
-    let rgb = match marker.as_str() {
-      "black" => 0x000000,
-      "blue" => 0x0000FF,
-      "cyan" => 0x00FFFF,
-      "green" => 0x00FF00,
-      "magenta" => 0xFF00FF,
-      "red" => 0xFF0000,
-      "white" => 0xFFFFFF,
-      "yellow" => 0xFFFF00,
-      _ => {
-        // Format Color1..Color56 map to indexed palette entries 8..63,
-        // including a workbook's replacement palette (ECMA-376 18.8.31).
-        let index = marker.strip_prefix("color")?.parse::<u32>().ok()?;
-        return (1..=56)
-          .contains(&index)
-          .then(|| indexed_color(&self.indexed_colors, index + 7))
-          .flatten();
-      }
-    };
-    Some(indexed_rgb(rgb))
+    number_format_color(marker, &self.indexed_colors)
   }
 
   pub(crate) fn theme_fill_style(&self, index: u32) -> Option<&FillProperties> {
@@ -331,17 +437,34 @@ impl StylesCatalog {
       } else {
         (None, None, ThemeColorPalette::office_default())
       };
-    let missing_theme_minor = missing_theme_minor_font(
-      theme_fonts.as_ref(),
-      locales.default_document_resource_locale(),
-    );
+    let implicit_minor_theme = if theme_fonts.is_none()
+      && locales
+        .default_document_resource_locale()
+        .is_simplified_chinese()
+    {
+      let workbook = workbook_part.root_element(package)?;
+      let version = workbook
+        .workbook_properties
+        .as_ref()
+        .and_then(|properties| properties.default_theme_version);
+      // MS-OI29500 §2.1.585 gives an omitted defaultThemeVersion value of 0.
+      // The native 123820/124226 controls retain the original SimSun body
+      // theme. Omitting the version or using a current theme selects DengXian.
+      Some(match version {
+        Some(123_820 | 124_226) => ImplicitMinorTheme::Office2007,
+        _ => ImplicitMinorTheme::ApplicationDefault,
+      })
+    } else {
+      None
+    };
+    let implicit_minor_font = implicit_minor_theme.map(|theme| Arc::from(theme.font_family()));
     let Some(styles_part) = workbook_part.workbook_styles_part(package) else {
       return Ok(Self {
         theme_fonts,
         theme_format,
         theme_colors,
-        missing_theme_minor_from_document_language: missing_theme_minor.is_some(),
-        theme_minor_east_asian: missing_theme_minor,
+        implicit_minor_theme,
+        theme_minor_east_asian: implicit_minor_font,
         builtin_number_formats: builtin_number_format_codes(locales),
         locales: locales.clone(),
         ..Self::default()
@@ -352,8 +475,8 @@ impl StylesCatalog {
     let mut catalog =
       Self::from_stylesheet(stylesheet, theme_fonts.as_ref(), theme_colors, locales);
     catalog.theme_format = theme_format;
-    catalog.missing_theme_minor_from_document_language = missing_theme_minor.is_some();
-    catalog.theme_minor_east_asian = catalog.theme_minor_east_asian.or(missing_theme_minor);
+    catalog.implicit_minor_theme = implicit_minor_theme;
+    catalog.theme_minor_east_asian = catalog.theme_minor_east_asian.or(implicit_minor_font);
     Ok(catalog)
   }
 
@@ -376,8 +499,24 @@ impl StylesCatalog {
           .collect::<Vec<_>>()
       })
       .unwrap_or_default();
+    let normal_style = stylesheet
+      .cell_styles
+      .as_ref()
+      .and_then(|styles| {
+        styles
+          .cell_style
+          .iter()
+          .find(|style| style.builtin_id == Some(0))
+      })
+      .map_or(0, |style| style.format_id);
+    let normal_format = stylesheet
+      .cell_style_formats
+      .as_ref()
+      .and_then(|formats| formats.cell_format.get(normal_style as usize));
     Self {
-      date_1904: false,
+      normal_font_id: normal_format.and_then(|format| format.font_id).unwrap_or(0),
+      normal_fill_id: normal_format.and_then(|format| format.fill_id).unwrap_or(0),
+      date_system: ooxmlsdk_formula::DateSystem::Date1900,
       custom_number_formats: stylesheet
         .numbering_formats
         .as_ref()
@@ -385,9 +524,14 @@ impl StylesCatalog {
           formats
             .numbering_format
             .iter()
-            .map(|format| NumberFormatRecord {
-              id: format.number_format_id,
-              code: effective_number_format_code(format).to_owned(),
+            .map(|format| {
+              let code = effective_number_format_code(format);
+              // Excel loads an explicitly empty registration as General,
+              // even when it replaces a non-General built-in ID.
+              NumberFormatRecord {
+                id: format.number_format_id,
+                code: if code.is_empty() { "General" } else { code }.to_owned(),
+              }
             })
             .collect()
         })
@@ -512,7 +656,7 @@ impl StylesCatalog {
       theme_minor_east_asian: theme_fonts
         .and_then(|fonts| fonts.resolve_font_for_language("+mn-ea", document_language))
         .map(Arc::from),
-      missing_theme_minor_from_document_language: false,
+      implicit_minor_theme: None,
       modern_excel_stylesheet_extensions: stylesheet
         .stylesheet_extension_list
         .as_ref()
@@ -641,16 +785,32 @@ impl StylesCatalog {
       ("+mn-ea", "+mn-lt")
     };
     // Excel's header/footer `&"+"` and `&"-"` controls select the
-    // current theme's heading and body fonts. In a CJK document Office uses
-    // the matching supplemental theme face even for Latin header text; a
-    // theme without that script entry falls back to its Latin face.
+    // current theme's heading and body fonts. In a Chinese document Office
+    // uses a matching East Asian face even for Latin header text. Without
+    // that face, the placeholder keeps the active footer font.
     fonts
       .resolve_font_for_language(east_asian, language)
-      .or_else(|| fonts.resolve_font(latin))
+      .or_else(|| {
+        (!self.locales.default_document_resource_locale().is_chinese())
+          .then(|| fonts.resolve_font(latin))
+          .flatten()
+      })
+  }
+
+  pub(super) fn header_footer_default_text_style(&self) -> TextStyle {
+    let mut style = self.default_font_text_style();
+    // Native exports link missing Han glyphs through SimSun when the
+    // authoring language is Simplified Chinese. Covered glyphs still use
+    // the Normal font or the explicit header/footer font.
+    style.simsun_han_glyph_fallback = self
+      .locales
+      .default_document_resource_locale()
+      .is_simplified_chinese();
+    style
   }
 
   pub(crate) fn text_style_for_cell(&self, style_index: Option<u32>) -> TextStyle {
-    let mut style = self.default_font_text_style();
+    let mut style = self.worksheet_text_style_base();
     let Some(format) = self.effective_cell_format(style_index) else {
       return style;
     };
@@ -663,11 +823,37 @@ impl StylesCatalog {
     else {
       return style;
     };
+    self.apply_cell_font_record(font, &mut style);
+    style
+  }
+
+  pub(super) fn phonetic_text_style(&self, font_id: Option<u32>) -> TextStyle {
+    let mut style = self.worksheet_text_style_base();
+    if let Some(font) = self
+      .font_records
+      .get(font_id.unwrap_or(self.normal_font_id) as usize)
+      .or_else(|| self.font_records.get(self.normal_font_id as usize))
+    {
+      self.apply_cell_font_record(font, &mut style);
+    }
+    style
+  }
+
+  fn worksheet_text_style_base(&self) -> TextStyle {
+    let mut style = self.default_font_text_style();
+    style.spreadsheet_kana_glyph_fallback = self
+      .locales
+      .default_document_resource_locale()
+      .is_simplified_chinese();
+    style
+  }
+
+  fn apply_cell_font_record(&self, font: &FontRecord, style: &mut TextStyle) {
     // A cell XF font is a complete font record. Clear any escapement inherited
     // from the Normal font before applying its size, then apply this font's
     // authored alignment (whose omitted state is baseline).
-    super::text::apply_vertical_text_alignment(&mut style, x::VerticalAlignmentRunValues::Baseline);
-    self.apply_font_family(font, &mut style);
+    super::text::apply_vertical_text_alignment(style, x::VerticalAlignmentRunValues::Baseline);
+    self.apply_font_family(font, style);
     if let Some(size_pt) = font.size_pt {
       style.font_size_pt = size_pt.get() as f32;
     }
@@ -676,15 +862,14 @@ impl StylesCatalog {
     }
     style.bold = font.bold.unwrap_or(false);
     style.italic = font.italic.unwrap_or(false);
-    style.underline = font.underline.unwrap_or(false);
+    super::text::apply_underline(style, font.underline);
     style.strikethrough = font.strikethrough.unwrap_or(false);
     super::text::apply_vertical_text_alignment(
-      &mut style,
+      style,
       font
         .vertical_alignment
         .unwrap_or(x::VerticalAlignmentRunValues::Baseline),
     );
-    style
   }
 
   pub(crate) fn font_charset_for_cell(&self, style_index: Option<u32>) -> Option<i32> {
@@ -695,6 +880,25 @@ impl StylesCatalog {
       .and_then(|id| self.font_records.get(id as usize))
       .or_else(|| self.font_records.first())
       .and_then(|font| font.charset)
+  }
+
+  pub(crate) fn table_font_color_for_cell(&self, style_index: Option<u32>) -> Option<RgbColor> {
+    let format = self.cell_xfs.get(style_index.unwrap_or(0) as usize)?;
+    let normal = self.font_records.get(self.normal_font_id as usize)?;
+    let parent = format
+      .style_xf_id
+      .and_then(|id| self.style_xfs.get(id as usize))
+      .and_then(|xf| xf.font_id)
+      .and_then(|id| self.font_records.get(id as usize))
+      .unwrap_or(normal);
+    let cell = format
+      .font_id
+      .and_then(|id| self.font_records.get(id as usize))
+      .unwrap_or(parent);
+    // Excel allows the table color through when both the cell and its named
+    // style retain Normal's color. The XF applyFont flag does not select it.
+    (cell.color_source != normal.color_source || parent.color_source != normal.color_source)
+      .then(|| cell.color.unwrap_or_default())
   }
 
   pub(crate) fn direct_nondefault_font_color_for_cell(
@@ -718,32 +922,13 @@ impl StylesCatalog {
 
   pub(crate) fn default_font_text_style(&self) -> TextStyle {
     let mut style = TextStyle::default();
-    let Some(font) = self.font_records.first() else {
-      if self.missing_theme_minor_from_document_language
-        && let Some(font_family) = &self.theme_minor_east_asian
-      {
-        style.font_family = Some(Arc::clone(font_family));
-        style.east_asia_font_family = Some(Arc::clone(font_family));
-      }
-      return style;
-    };
-    self.apply_font_family(font, &mut style);
-    if let Some(size_pt) = font.size_pt {
-      style.font_size_pt = size_pt.get() as f32;
+    if let Some(font) = self.font_records.first() {
+      self.apply_cell_font_record(font, &mut style);
     }
-    if let Some(color) = font.color {
-      style.color = color;
+    if let Some(font_family) = self.implicit_family_for_unnamed_normal_font() {
+      style.font_family = Some(Arc::clone(font_family));
+      style.east_asia_font_family = Some(Arc::clone(font_family));
     }
-    style.bold = font.bold.unwrap_or(false);
-    style.italic = font.italic.unwrap_or(false);
-    style.underline = font.underline.unwrap_or(false);
-    style.strikethrough = font.strikethrough.unwrap_or(false);
-    super::text::apply_vertical_text_alignment(
-      &mut style,
-      font
-        .vertical_alignment
-        .unwrap_or(x::VerticalAlignmentRunValues::Baseline),
-    );
     style
   }
 
@@ -764,6 +949,7 @@ impl StylesCatalog {
       // like WordprocessingML rFonts. In particular, ASCII digits following
       // Han text remain on the latin face.
       wordprocessingml_font_slots: true,
+      spreadsheet_chart_east_asia_glyph_fallback: true,
       // Legacy c:chart without a related ChartStyle part inherits plain tx1.
       // A related Office 2013+ ChartStyle supplies its own transformed font
       // reference and is layered by the drawing chart lowerer.
@@ -787,6 +973,9 @@ impl StylesCatalog {
       )),
       east_asia_font_family: self.theme_minor_east_asian.clone(),
       wordprocessingml_font_slots: true,
+      // Office leaves kerning disabled until DrawingML supplies a threshold
+      // in the run or its inherited properties (MS-OI29500 §21.1.2.3.9).
+      kerning_minimum_size_pt: Some(f32::INFINITY),
       // Excel realizes worksheet DrawingML text through the same Windows
       // font metrics contract as PowerPoint shape text. The distinction is
       // visible at large sizes: the 60pt character-spacing controls retain
@@ -799,7 +988,9 @@ impl StylesCatalog {
   pub(crate) fn document_font_text_style_for_column_width(&self) -> Option<TextStyle> {
     let mut style = TextStyle::default();
     let font = self.font_records.first()?;
-    if self.missing_theme_minor_from_document_language {
+    if let Some(font_family) = self.implicit_family_for_unnamed_normal_font() {
+      style.font_family = Some(Arc::clone(font_family));
+    } else if self.implicit_minor_theme == Some(ImplicitMinorTheme::ApplicationDefault) {
       if let Some(name) = &font.name {
         style.font_family = Some(Arc::clone(name));
       }
@@ -814,7 +1005,7 @@ impl StylesCatalog {
     }
     style.bold = font.bold.unwrap_or(false);
     style.italic = font.italic.unwrap_or(false);
-    style.underline = font.underline.unwrap_or(false);
+    super::text::apply_underline(&mut style, font.underline);
     style.strikethrough = font.strikethrough.unwrap_or(false);
     Some(style)
   }
@@ -827,20 +1018,34 @@ impl StylesCatalog {
     format.alignment
   }
 
-  pub(crate) fn differential_fill_color(&self, format_id: u32) -> Option<RgbColor> {
+  pub(super) fn text_alignment_for_cell(
+    &self,
+    style_index: Option<u32>,
+    show_phonetics: bool,
+  ) -> Option<AlignmentRecord> {
+    self.alignment_for_cell(style_index).map(|mut alignment| {
+      if show_phonetics {
+        // Excel lays out the reading and base together as a bottom-aligned
+        // edit line even when the cell specifies Wrap Text or top alignment.
+        alignment.wrap_text = false;
+        alignment.vertical = Some(x::VerticalAlignmentValues::Bottom);
+      }
+      alignment
+    })
+  }
+
+  pub(super) fn differential_fill_record(&self, format_id: u32) -> Option<&FillRecord> {
     self
       .differential_format_records
       .get(format_id as usize)
       .and_then(|format| format.fill.as_ref())
-      .and_then(|fill| fill.color)
   }
 
   pub(crate) fn differential_fill(&self, format_id: u32) -> Option<FillRecord> {
     self
-      .differential_format_records
-      .get(format_id as usize)
-      .and_then(|format| format.fill.clone())
+      .differential_fill_record(format_id)
       .filter(|fill| fill.color.is_some() || fill.pattern.is_some())
+      .cloned()
   }
 
   pub(crate) fn table_style(&self, name: &str) -> Option<&TableStyleRecord> {
@@ -885,8 +1090,8 @@ impl StylesCatalog {
     if let Some(value) = font.italic {
       style.italic = value;
     }
-    if let Some(value) = font.underline {
-      style.underline = value;
+    if font.underline.is_some() {
+      super::text::apply_underline(style, font.underline);
     }
     if let Some(value) = font.strikethrough {
       style.strikethrough = value;
@@ -920,6 +1125,27 @@ impl StylesCatalog {
       .map_or((None, None), |format| {
         (format.vertical_border, format.horizontal_border)
       })
+  }
+
+  pub(super) fn differential_border_edits(
+    &self,
+    format_id: u32,
+  ) -> Option<[Option<Option<BorderStyle>>; 6]> {
+    let format = self.differential_format_records.get(format_id as usize)?;
+    let [left, right, top, bottom] = format.border.unwrap_or_default().sides();
+    let borders = [
+      left,
+      right,
+      top,
+      bottom,
+      format.vertical_border,
+      format.horizontal_border,
+    ];
+    // A present empty side clears an earlier region. An omitted side
+    // leaves that region's edge in place.
+    Some(std::array::from_fn(|side| {
+      (format.border_side_present[side] || borders[side].is_some()).then_some(borders[side])
+    }))
   }
 
   pub(crate) fn differential_alignment(&self, format_id: u32) -> Option<AlignmentRecord> {
@@ -964,6 +1190,17 @@ impl StylesCatalog {
       || borders.bottom.is_some()
       || fill.color.is_some()
       || fill.pattern.is_some()
+  }
+
+  pub(super) fn cell_fill_overrides_table(&self, style_index: Option<u32>) -> bool {
+    self
+      .effective_cell_format(style_index)
+      .is_some_and(|format| {
+        format.apply_fill
+          && format
+            .fill_id
+            .is_some_and(|id| id != self.normal_fill_id && (id as usize) < self.fill_records.len())
+      })
   }
 
   pub(crate) fn direct_cell_format_differs_from_parent(&self, style_index: u32) -> bool {
@@ -1049,16 +1286,23 @@ impl StylesCatalog {
   }
 
   fn apply_font_family(&self, font: &FontRecord, style: &mut TextStyle) {
+    style.font_charset = (font.charset == Some(255)).then_some(ooxmlsdk_fonts::FontCharset::Oem);
     if let Some(theme_font) = self.theme_east_asian_font(font.scheme) {
       // SpreadsheetML stores Calibri/Aptos alongside the major/minor scheme.
       // Office's CJK output resolves the complete cell run through the
       // theme's matching supplemental script font.
       style.font_family = Some(Arc::clone(&theme_font));
       style.east_asia_font_family = Some(theme_font);
-      // Excel retains an installed supplemental face, but a missing theme
-      // face uses Arial for Latin text (including legacy 仿宋_GB2312).
-      // Keep this as a fallback so an installed FangSong is not substituted.
-      style.fallback_font_family = Some(Arc::from("Arial"));
+      // Excel maps a missing supplemental face through the UI font mapper.
+      // The same Hans theme and cell text use SimSun in zh-CN and Arial in
+      // fr-CA. An installed supplemental face keeps precedence in both.
+      style.fallback_font_family = Some(Arc::from(
+        if self.locales.resource_locale().is_simplified_chinese() {
+          "SimSun"
+        } else {
+          "Arial"
+        },
+      ));
     } else if let Some(name) = &font.name {
       style.font_family = Some(Arc::clone(name));
       let missing_family_fallback = font.missing_family_fallback(&self.locales).map(Arc::from);
@@ -1099,13 +1343,39 @@ impl StylesCatalog {
     run.fallback_font_family = style.fallback_font_family.as_deref().map(str::to_owned);
   }
 
-  pub(crate) fn uses_application_default_minor_theme(&self) -> bool {
-    self.missing_theme_minor_from_document_language
+  pub(crate) fn has_implicit_minor_theme(&self) -> bool {
+    self.implicit_minor_theme.is_some()
   }
 
-  pub(crate) fn column_width_uses_application_default_minor_theme(&self) -> bool {
-    self.uses_application_default_minor_theme()
-      && (self.font_records.is_empty() || self.default_font_uses_theme())
+  fn implicit_family_for_unnamed_normal_font(&self) -> Option<&Arc<str>> {
+    // An empty Normal font (or one with only a size or other effects)
+    // uses the same application face as an omitted font table. Sparse
+    // cell fonts then inherit that face through the Normal style.
+    if self.has_implicit_minor_theme()
+      && self
+        .font_records
+        .first()
+        .is_none_or(|font| font.name.is_none() && font.scheme == x::FontSchemeValues::None)
+    {
+      self.theme_minor_east_asian.as_ref()
+    } else {
+      None
+    }
+  }
+
+  pub(crate) fn column_width_uses_implicit_minor_theme(&self) -> bool {
+    self.has_implicit_minor_theme()
+      && (self.font_records.is_empty()
+        || self.default_font_uses_theme()
+        || self.implicit_family_for_unnamed_normal_font().is_some())
+  }
+
+  pub(super) fn normal_style_uses_legacy_implicit_minor_theme(&self) -> bool {
+    self.implicit_minor_theme == Some(ImplicitMinorTheme::Office2007)
+      && self
+        .font_records
+        .first()
+        .is_some_and(|font| font.scheme == x::FontSchemeValues::Minor)
   }
 
   pub(crate) fn default_font_uses_theme(&self) -> bool {
@@ -1115,7 +1385,14 @@ impl StylesCatalog {
       .is_some_and(|font| font.scheme != x::FontSchemeValues::default())
   }
 
-  pub(crate) fn normal_style_uses_calibri_11_minor_theme(&self) -> bool {
+  pub(super) fn normal_style_uses_theme_east_asian_font(&self) -> bool {
+    self
+      .font_records
+      .first()
+      .is_some_and(|font| self.theme_east_asian_font(font.scheme).is_some())
+  }
+
+  pub(crate) fn normal_style_uses_calibri_minor_theme(&self) -> bool {
     let Some(normal_font) = self.font_records.first() else {
       return false;
     };
@@ -1123,15 +1400,21 @@ impl StylesCatalog {
       .name
       .as_deref()
       .is_some_and(|font| font.eq_ignore_ascii_case("Calibri"))
-      && normal_font
-        .size_pt
-        .is_some_and(|size| (size.get() - 11.0).abs() <= f64::EPSILON)
       && normal_font.scheme == x::FontSchemeValues::Minor
       && self
         .theme_fonts
         .as_ref()
         .and_then(|fonts| fonts.minor_latin.as_deref())
         .is_some_and(|font| font.eq_ignore_ascii_case("Calibri"))
+  }
+
+  pub(crate) fn normal_style_uses_calibri_11_minor_theme(&self) -> bool {
+    self.normal_style_uses_calibri_minor_theme()
+      && self
+        .font_records
+        .first()
+        .and_then(|font| font.size_pt)
+        .is_some_and(|size| (size.get() - 11.0).abs() <= f64::EPSILON)
   }
 
   pub(crate) fn normal_style_resolves_to_calibri_11(&self) -> bool {
@@ -1235,7 +1518,12 @@ impl StylesCatalog {
       && normal_font.scheme == x::FontSchemeValues::None
   }
 
-  pub(crate) fn icon_set_print_metrics(&self, font_size_pt: f32) -> IconSetPrintMetrics {
+  pub(crate) fn icon_set_print_metrics(
+    &self,
+    font_size_pt: f32,
+    print_scale: f32,
+    expanded: bool,
+  ) -> IconSetPrintMetrics {
     let modern_aptos = self
       .theme_fonts
       .as_ref()
@@ -1250,6 +1538,20 @@ impl StylesCatalog {
         height_pt: (width_pt - units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI).max(0.0),
         leading_inset_pt: 1.68,
         bottom_inset_pt: 1.0,
+        expanded: false,
+      }
+    } else if expanded {
+      // The icon uses the realized cell font plus one scaled point, for
+      // both screen-quality and print-quality fixed output.
+      let scaled_slot_pt = font_size_pt + print_scale;
+      let side_pt = units::quantize_points_to_office_print_grid(scaled_slot_pt);
+      IconSetPrintMetrics {
+        width_pt: side_pt,
+        height_pt: side_pt,
+        leading_inset_pt: scaled_slot_pt.floor() * units::POINTS_PER_INCH
+          / units::OFFICE_FIXED_OUTPUT_DPI,
+        bottom_inset_pt: 0.48 * print_scale,
+        expanded: true,
       }
     } else {
       // Legacy Calibri-theme Office output and Calc's ScIconSetInfo both use
@@ -1262,6 +1564,7 @@ impl StylesCatalog {
         height_pt: side_pt,
         leading_inset_pt: 1.44,
         bottom_inset_pt: 1.6,
+        expanded: false,
       }
     }
   }
@@ -1277,22 +1580,6 @@ fn builtin_number_format_codes(locales: &OfficeLocaleContext) -> BuiltinNumberFo
     short_date_time: Arc::from(format!("{short_date} h:mm")),
     short_date: Arc::from(short_date),
   }
-}
-
-fn missing_theme_minor_font(
-  theme_fonts: Option<&ThemeFontScheme>,
-  document_resource_locale: OfficeResourceLocale,
-) -> Option<Arc<str>> {
-  if theme_fonts.is_some() {
-    return None;
-  }
-  // Office's installed editing language supplies the default theme when an
-  // OOXML package omits theme1.xml. Microsoft documents DengXian as the
-  // Simplified Chinese Office default; retain stored Latin names for every
-  // explicit non-theme font and for all other locales.
-  document_resource_locale
-    .is_simplified_chinese()
-    .then(|| Arc::from("DengXian"))
 }
 
 impl CellFormatRecord {
@@ -1349,34 +1636,44 @@ impl CellFormatRecord {
 
 impl FontRecord {
   fn missing_family_fallback(&self, locales: &OfficeLocaleContext) -> Option<&'static str> {
-    // SpreadsheetML family 3 is the Windows modern/fixed family and charset
-    // 128 is SHIFTJIS_CHARSET. Excel's fixed-output font mapper selects MS
-    // Gothic when the authored face is unavailable. An installed face with
-    // the same metadata remains primary, so retain this as a missing-family
-    // fallback rather than replacing every modern Shift-JIS font.
-    if self.family == Some(3) && self.charset == Some(128) {
-      return Some("MS Gothic");
+    if self.family == Some(3) {
+      // SpreadsheetML family 3 is the Windows modern/fixed family. Excel
+      // resolves missing faces through the charset while keeping installed
+      // authored faces primary.
+      return match self.charset {
+        Some(128) => Some("MS Gothic"),   // SHIFTJIS_CHARSET
+        Some(238) => Some("Courier New"), // EASTEUROPE_CHARSET
+        _ => None,
+      };
     }
 
-    if self.family != Some(2) {
+    if self.family == Some(1) && self.charset == Some(1) {
+      return Some("Times New Roman");
+    }
+
+    if !matches!(self.family, Some(0 | 2)) {
       return None;
     }
 
-    // Excel's Windows mapper uses SimSun for a missing Swiss face with
-    // GB2312_CHARSET, or DEFAULT_CHARSET in the verified zh-CN environment.
+    // Excel's Windows mapper uses SimSun for a missing Swiss or unclassified
+    // face with GB2312_CHARSET, or DEFAULT_CHARSET in the zh-CN environment.
     // Keep the authored face first: Arial with the same metadata stays Arial.
-    // ANSI/omitted charset and Roman/Modern families have different Office
-    // substitutes; they cannot establish this fallback from the name alone.
     if self.charset == Some(134)
       || (self.charset == Some(1) && locales.format_locale() == Some("zh-CN"))
     {
       return Some("SimSun");
     }
+    // The native Swiss-font controls resolve an unavailable ANSI or
+    // charset-omitted face to Arial, including the Andale WT date cells.
+    if matches!(self.charset, None | Some(0)) {
+      return Some("Arial");
+    }
 
     // Office maps a missing Arabic Typesetting face carrying ARABIC_CHARSET
     // to Calibri. Limit this to the complete authored signature: other Arabic
     // faces use their own system-font fallback chains.
-    (self.charset == Some(178)
+    (self.family == Some(2)
+      && self.charset == Some(178)
       && self
         .name
         .as_deref()
@@ -1402,7 +1699,7 @@ impl FontRecord {
           record.strikethrough = Some(value.val.is_none_or(|value| value.as_bool()));
         }
         x::FontChoice::Underline(value) => {
-          record.underline = Some(!matches!(value.val, Some(x::UnderlineValues::None)));
+          record.underline = Some(value.val.unwrap_or_default());
         }
         x::FontChoice::VerticalTextAlignment(value) => {
           record.vertical_alignment = Some(value.val);
@@ -1411,7 +1708,18 @@ impl FontRecord {
           record.size_pt = Some(OrderedF64::new(value.val));
         }
         x::FontChoice::Color(value) => {
-          record.color = color_from_color(value, indexed_colors, theme_colors);
+          let source = value
+            .theme
+            .map(FontColorSource::Theme)
+            .or_else(|| color_from_ooxml(value.rgb.as_deref()).map(FontColorSource::Rgb))
+            .or_else(|| value.indexed.map(FontColorSource::Indexed));
+          record.color_source =
+            source.map(|source| (source, OrderedF64::new(value.tint.unwrap_or(0.0))));
+          // A present color without RGB, theme or palette source selects
+          // automatic text color. This also resets the inherited color in
+          // a sparse DXF. Explicit color sources retain their precedence.
+          record.color = color_from_color(value, indexed_colors, theme_colors)
+            .or_else(|| source.is_none().then_some(RgbColor::default()));
         }
         x::FontChoice::FontName(value) => {
           record.name = Some(Arc::from(value.val.as_str()));
@@ -1433,6 +1741,13 @@ impl FontRecord {
 }
 
 impl FillRecord {
+  pub(super) fn solid(color: RgbColor) -> Self {
+    Self {
+      color: Some(color),
+      ..Self::default()
+    }
+  }
+
   fn from_differential_fill_with_colors(
     fill: &x::Fill,
     indexed_colors: &[RgbColor],
@@ -1452,10 +1767,46 @@ impl FillRecord {
     {
       return Self {
         color: color_from_background_color(background, indexed_colors, theme_colors),
-        pattern: None,
+        ..Self::default()
       };
     }
-    Self::from_fill_with_colors(fill, indexed_colors, theme_colors)
+    let mut record = Self::from_fill_with_colors(fill, indexed_colors, theme_colors);
+    if let Some(x::FillChoice::PatternFill(pattern)) = &fill.fill_choice
+      && record.pattern.is_some()
+      && pattern.background_color.is_none()
+    {
+      // In a sparse DXF the existing cell background remains visible through
+      // the pattern. A present automatic color explicitly selects white.
+      record.inherited_pattern_background = pattern.pattern_type;
+    }
+    record
+  }
+
+  pub(super) fn with_pattern_background_from(mut self, base: impl FnOnce() -> Self) -> Self {
+    if let (Some(kind), Some(pattern)) = (
+      self.inherited_pattern_background.take(),
+      self.pattern.as_mut(),
+    ) {
+      let base = base();
+      if let Some(color) = base
+        .pattern
+        .map(|pattern| pattern.background)
+        .or_else(|| base.color.map(|color| crate::model::common_rgb(color, 1.0)))
+      {
+        pattern.background = color;
+        let rgb = |color: crate::common::Color| RgbColor {
+          r: color.r,
+          g: color.g,
+          b: color.b,
+        };
+        self.color = Some(mix_colors(
+          rgb(pattern.foreground),
+          rgb(pattern.background),
+          pattern_alpha(kind),
+        ));
+      }
+    }
+    self
   }
 
   fn from_fill_with_colors(
@@ -1463,23 +1814,20 @@ impl FillRecord {
     indexed_colors: &[RgbColor],
     theme_colors: &ThemeColorPalette,
   ) -> Self {
-    let color = match &fill.fill_choice {
-      Some(x::FillChoice::PatternFill(pattern)) => {
-        color_from_pattern_fill(pattern, indexed_colors, theme_colors)
-      }
-      Some(x::FillChoice::GradientFill(gradient)) => {
-        color_from_gradient_fill(gradient, indexed_colors, theme_colors)
-      }
-      None => None,
+    let Some(choice) = &fill.fill_choice else {
+      return Self::default();
     };
-    let pattern = match &fill.fill_choice {
-      Some(x::FillChoice::PatternFill(fill))
-        if fill.pattern_type == Some(x::PatternValues::LightUp) =>
-      {
-        // Office's worksheet lightUp brush (FillWithoutColor.xlsx) is an
-        // 8x8 image over a 0.96pt
-        // period, independent of worksheet zoom, anchored to the page.
-        // These are the foreground bits of its unfiltered RGB tile.
+    let fill = match choice {
+      x::FillChoice::GradientFill(gradient) => {
+        return Self::from_gradient(gradient, indexed_colors, theme_colors);
+      }
+      x::FillChoice::PatternFill(pattern) => pattern,
+    };
+    let color = color_from_pattern_fill(fill, indexed_colors, theme_colors);
+    let pattern = fill
+      .pattern_type
+      .and_then(worksheet_pattern_rows)
+      .map(|rows| {
         let foreground = fill
           .foreground_color
           .as_ref()
@@ -1494,24 +1842,99 @@ impl FillRecord {
             g: 255,
             b: 255,
           });
-        let color = |value: RgbColor| crate::common::Color {
-          r: value.r,
-          g: value.g,
-          b: value.b,
-          a: 255,
-        };
         let mut pattern = crate::common::PatternFill::bitmap8(
-          [0x18, 0x30, 0x60, 0xc0, 0x81, 0x03, 0x06, 0x0c],
+          rows,
           960,
-          color(foreground),
-          color(background),
+          crate::model::common_rgb(foreground, 1.0),
+          crate::model::common_rgb(background, 1.0),
         );
         pattern.page_origin = true;
-        Some(pattern)
-      }
-      _ => None,
+        pattern
+      });
+    Self {
+      color,
+      pattern,
+      ..Self::default()
+    }
+  }
+
+  fn from_gradient(
+    gradient: &x::GradientFill,
+    indexed_colors: &[RgbColor],
+    theme_colors: &ThemeColorPalette,
+  ) -> Self {
+    let mut stops: Vec<_> = gradient
+      .gradient_stop
+      .iter()
+      .filter_map(|stop| {
+        let color = color_from_color(&stop.color, indexed_colors, theme_colors)?;
+        let position = stop.position;
+        position.is_finite().then_some(crate::common::GradientStop {
+          position: position.clamp(0.0, 1.0) as f32,
+          color: crate::model::common_rgb(color, 1.0),
+          scheme: None,
+        })
+      })
+      .collect();
+    // Color filters and the table-style cascade also use a representative
+    // solid color. Keep their existing interpretation of the first stops.
+    let rgb = |stop: &crate::common::GradientStop<'_>| RgbColor {
+      r: stop.color.r,
+      g: stop.color.g,
+      b: stop.color.b,
     };
-    Self { color, pattern }
+    let color = match stops.as_slice() {
+      [first, second, ..] => Some(mix_colors(rgb(first), rgb(second), 0x40)),
+      [first] => Some(rgb(first)),
+      [] => None,
+    };
+    if stops.is_empty() {
+      return Self::default();
+    }
+    stops.sort_by(|left, right| left.position.total_cmp(&right.position));
+    // Excel supplies black for either missing endpoint, including the
+    // omitted side of a gradient containing a single authored stop.
+    let black = |position| crate::common::GradientStop {
+      position,
+      color: crate::model::common_rgb(RgbColor::default(), 1.0),
+      scheme: None,
+    };
+    if stops[0].position > 0.0 {
+      stops.insert(0, black(0.0));
+    }
+    if stops.last().is_some_and(|stop| stop.position < 1.0) {
+      stops.push(black(1.0));
+    }
+    let kind = if gradient.r#type == Some(x::GradientValues::Path) {
+      let fraction = |value: Option<f64>| {
+        value
+          .filter(|value| value.is_finite())
+          .map_or(0.0, |value| value.clamp(0.0, 1.0) as f32)
+      };
+      // SpreadsheetML records all four coordinates from the leading edge
+      // of their axis. The common path uses insets from each named side.
+      CellGradientKind::Path(crate::common::RelativeRect {
+        left: fraction(gradient.left),
+        top: fraction(gradient.top),
+        right: 1.0 - fraction(gradient.right),
+        bottom: 1.0 - fraction(gradient.bottom),
+      })
+    } else {
+      CellGradientKind::Linear(
+        gradient
+          .degree
+          .filter(|degree| degree.is_finite())
+          .map_or(0.0, |degree| degree.rem_euclid(360.0)),
+      )
+    };
+    Self {
+      color,
+      gradient: Some(CellGradientFill {
+        stops: stops.into(),
+        kind,
+      }),
+      ..Self::default()
+    }
   }
 }
 
@@ -1521,39 +1944,38 @@ impl BorderRecord {
     indexed_colors: &[RgbColor],
     theme_colors: &ThemeColorPalette,
   ) -> Self {
+    let resolve = |style, color| border_style(style, color, indexed_colors, theme_colors);
+    let up = border
+      .diagonal_up
+      .as_ref()
+      .is_some_and(|value| value.as_bool());
+    let down = border
+      .diagonal_down
+      .as_ref()
+      .is_some_and(|value| value.as_bool());
     Self {
-      left: border.left_border.as_deref().and_then(|border| {
-        border_style(
-          border.style,
-          border.color.as_ref(),
-          indexed_colors,
-          theme_colors,
-        )
-      }),
-      right: border.right_border.as_deref().and_then(|border| {
-        border_style(
-          border.style,
-          border.color.as_ref(),
-          indexed_colors,
-          theme_colors,
-        )
-      }),
-      top: border.top_border.as_deref().and_then(|border| {
-        border_style(
-          border.style,
-          border.color.as_ref(),
-          indexed_colors,
-          theme_colors,
-        )
-      }),
-      bottom: border.bottom_border.as_deref().and_then(|border| {
-        border_style(
-          border.style,
-          border.color.as_ref(),
-          indexed_colors,
-          theme_colors,
-        )
-      }),
+      left: border
+        .left_border
+        .as_deref()
+        .and_then(|side| resolve(side.style, side.color.as_ref())),
+      right: border
+        .right_border
+        .as_deref()
+        .and_then(|side| resolve(side.style, side.color.as_ref())),
+      top: border
+        .top_border
+        .as_deref()
+        .and_then(|side| resolve(side.style, side.color.as_ref())),
+      bottom: border
+        .bottom_border
+        .as_deref()
+        .and_then(|side| resolve(side.style, side.color.as_ref())),
+      diagonal: border
+        .diagonal_border
+        .as_deref()
+        .filter(|_| up || down)
+        .and_then(|side| resolve(side.style, side.color.as_ref()))
+        .map(|style| DiagonalBorder { up, down, style }),
     }
   }
 }
@@ -1595,17 +2017,28 @@ impl DifferentialFormatRecord {
             theme_colors,
           )
         }),
+      border_side_present: border.map_or([false; 6], |border| {
+        [
+          border.left_border.is_some(),
+          border.right_border.is_some(),
+          border.top_border.is_some(),
+          border.bottom_border.is_some(),
+          border.vertical_border.is_some(),
+          border.horizontal_border.is_some(),
+        ]
+      }),
       alignment: format
         .alignment
         .as_ref()
         .map(AlignmentRecord::from_alignment),
-      number_format: format
-        .numbering_format
-        .as_ref()
-        .map(|format| NumberFormatRecord {
+      number_format: format.numbering_format.as_ref().and_then(|format| {
+        // An empty differential code leaves the cell's base format in use.
+        let code = effective_number_format_code(format);
+        (!code.is_empty()).then(|| NumberFormatRecord {
           id: format.number_format_id,
-          code: effective_number_format_code(format).to_owned(),
-        }),
+          code: code.to_owned(),
+        })
+      }),
     }
   }
 }
@@ -1620,6 +2053,14 @@ fn effective_number_format_code(format: &x::NumberingFormat) -> &str {
 }
 
 impl AlignmentRecord {
+  pub(super) fn has_oblique_rotation(self) -> bool {
+    matches!(self.text_rotation, Some(1..=89 | 91..=179))
+  }
+
+  pub(super) fn indent_levels(self) -> i64 {
+    (i64::from(self.indent.unwrap_or(0)) + i64::from(self.relative_indent.unwrap_or(0))).max(0)
+  }
+
   fn from_cell_alignment(alignment: &x::Alignment) -> Self {
     let mut record = Self::from_alignment(alignment);
     // ECMA-376 §18.8.1 limits relativeIndent to differential formatting.
@@ -1653,7 +2094,10 @@ impl AlignmentRecord {
       horizontal,
       vertical: alignment.vertical,
       text_rotation: alignment.text_rotation,
-      wrap_text: alignment.wrap_text.is_some_and(|value| value.as_bool()),
+      // Excel lays out justified paragraphs inside the cell even when
+      // wrapText is omitted or disabled.
+      wrap_text: horizontal == Some(x::HorizontalAlignmentValues::Justify)
+        || alignment.wrap_text.is_some_and(|value| value.as_bool()),
       indent: alignment.indent,
       relative_indent: alignment.relative_indent,
       justify_last_line: alignment
@@ -1663,6 +2107,31 @@ impl AlignmentRecord {
       reading_order: alignment.reading_order,
     }
   }
+}
+
+// Excel prints these 8 × 8 worksheet brushes on the 600 dpi page grid.
+fn worksheet_pattern_rows(pattern: x::PatternValues) -> Option<[u8; 8]> {
+  use x::PatternValues::*;
+  Some(match pattern {
+    None | Solid => return Option::None,
+    MediumGray => [0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22],
+    DarkGray => [0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55, 0xaa, 0x55],
+    LightGray => [0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00],
+    DarkHorizontal => [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00],
+    DarkVertical => [0xf0; 8],
+    DarkDown => [0xf0, 0x78, 0x3c, 0x1e, 0x0f, 0x87, 0xc3, 0xe1],
+    DarkUp => [0x3c, 0x78, 0xf0, 0xe1, 0xc3, 0x87, 0x0f, 0x1e],
+    DarkGrid => [0xf0, 0xf0, 0xf0, 0xf0, 0x0f, 0x0f, 0x0f, 0x0f],
+    DarkTrellis => [0xff, 0x7e, 0x3c, 0x7e, 0xff, 0xe7, 0xc3, 0xe7],
+    LightHorizontal => [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    LightVertical => [0xc0; 8],
+    LightDown => [0xc0, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x03, 0x81],
+    LightUp => [0x18, 0x30, 0x60, 0xc0, 0x81, 0x03, 0x06, 0x0c],
+    LightGrid => [0xff, 0xff, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0],
+    LightTrellis => [0xd8, 0x70, 0x70, 0xd8, 0x8d, 0x07, 0x07, 0x8d],
+    Gray125 => [0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00],
+    Gray0625 => [0x80, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00],
+  })
 }
 
 fn color_from_pattern_fill(
@@ -1694,23 +2163,6 @@ fn color_from_pattern_fill(
       pattern_alpha(pattern_type),
     )),
   }
-}
-
-fn color_from_gradient_fill(
-  gradient: &x::GradientFill,
-  indexed_colors: &[RgbColor],
-  theme_colors: &ThemeColorPalette,
-) -> Option<RgbColor> {
-  let mut colors = gradient
-    .gradient_stop
-    .iter()
-    .map(|stop| &stop.color)
-    .filter_map(|color| color_from_color(color, indexed_colors, theme_colors));
-  let first = colors.next()?;
-  let Some(second) = colors.next() else {
-    return Some(first);
-  };
-  Some(mix_colors(first, second, 0x40))
 }
 
 fn pattern_alpha(pattern_type: x::PatternValues) -> i32 {
@@ -1787,12 +2239,13 @@ fn border_dash_pattern(style: x::BorderStyleValues) -> BorderDashPattern {
   match style {
     x::BorderStyleValues::Dotted => BorderDashPattern::Dotted,
     x::BorderStyleValues::Dashed | x::BorderStyleValues::MediumDashed => BorderDashPattern::Dashed,
-    x::BorderStyleValues::DashDot
-    | x::BorderStyleValues::MediumDashDot
-    | x::BorderStyleValues::SlantDashDot => BorderDashPattern::DashDot,
+    x::BorderStyleValues::DashDot | x::BorderStyleValues::MediumDashDot => {
+      BorderDashPattern::DashDot
+    }
     x::BorderStyleValues::DashDotDot | x::BorderStyleValues::MediumDashDotDot => {
       BorderDashPattern::DashDotDot
     }
+    x::BorderStyleValues::SlantDashDot => BorderDashPattern::SlantDashDot,
     _ => BorderDashPattern::Solid,
   }
 }
@@ -1800,19 +2253,20 @@ fn border_dash_pattern(style: x::BorderStyleValues) -> BorderDashPattern {
 fn border_width_pt(style: x::BorderStyleValues) -> f32 {
   // Excel fixed output emits the named border weights on a one-point grid:
   // thin is 1pt, medium is 2pt, and thick is 3pt. Keep dashed variants in
-  // the corresponding weight group; hair remains half of thin.
+  // the corresponding weight group. Hair retains its own weight for
+  // border arbitration and paints as a single device dot.
   match style {
     x::BorderStyleValues::Hair => 0.5,
     x::BorderStyleValues::Thin
     | x::BorderStyleValues::Dashed
     | x::BorderStyleValues::Dotted
     | x::BorderStyleValues::DashDot
-    | x::BorderStyleValues::DashDotDot
-    | x::BorderStyleValues::SlantDashDot => 1.0,
+    | x::BorderStyleValues::DashDotDot => 1.0,
     x::BorderStyleValues::Medium
     | x::BorderStyleValues::MediumDashed
     | x::BorderStyleValues::MediumDashDot
     | x::BorderStyleValues::MediumDashDotDot
+    | x::BorderStyleValues::SlantDashDot
     | x::BorderStyleValues::Double => 2.0,
     x::BorderStyleValues::Thick => 3.0,
     x::BorderStyleValues::None => 0.0,
@@ -1893,6 +2347,35 @@ fn indexed_color(custom_colors: &[RgbColor], index: u32) -> Option<RgbColor> {
     return DEFAULT_INDEXED_COLORS.get(index as usize).copied();
   }
   custom_colors.get(index as usize).copied()
+}
+
+pub(super) fn number_format_color_marker(section: &str) -> Option<&str> {
+  // ECMA-376 18.8.31 places the color directive first in its section.
+  Some(section.strip_prefix('[')?.split_once(']')?.0)
+}
+
+pub(super) fn number_format_color(marker: &str, palette: &[RgbColor]) -> Option<RgbColor> {
+  let marker = marker.to_ascii_lowercase();
+  let rgb = match marker.as_str() {
+    "black" => 0x000000,
+    "blue" => 0x0000FF,
+    "cyan" => 0x00FFFF,
+    "green" => 0x00FF00,
+    "magenta" => 0xFF00FF,
+    "red" => 0xFF0000,
+    "white" => 0xFFFFFF,
+    "yellow" => 0xFFFF00,
+    _ => {
+      // Format Color1..Color56 map to indexed palette entries 8..63,
+      // including a workbook's replacement palette (ECMA-376 18.8.31).
+      let index = marker.strip_prefix("color")?.parse::<u32>().ok()?;
+      return (1..=56)
+        .contains(&index)
+        .then(|| indexed_color(palette, index + 7))
+        .flatten();
+    }
+  };
+  Some(indexed_rgb(rgb))
 }
 
 // ECMA-376 Part 1 §18.8.27: the default indexed palette is implied and is
@@ -2160,20 +2643,27 @@ mod tests {
   }
 
   #[test]
-  fn extended_number_format_code_precedes_the_fallback_in_cell_and_differential_styles() {
+  fn cell_and_differential_number_formats_use_extended_and_empty_codes() {
     use ooxmlsdk::sdk::SdkType;
 
     let stylesheet = x::Stylesheet::from_bytes(
       br#"
       <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
           xmlns:x16r2="http://schemas.microsoft.com/office/spreadsheetml/2015/02/main">
-        <numFmts count="2">
+        <numFmts count="6">
+          <numFmt numFmtId="0" formatCode=""/>
+          <numFmt numFmtId="2" formatCode=""/>
           <numFmt numFmtId="176" formatCode="0"
               x16r2:formatCode16="[$-ja-JP-x-gannen]ggge/m/d"/>
           <numFmt numFmtId="177" formatCode="0.00"/>
+          <numFmt numFmtId="178" formatCode=""/>
+          <numFmt numFmtId="179" formatCode=" "/>
         </numFmts>
-        <dxfs count="1"><dxf><numFmt numFmtId="176" formatCode="0"
-            x16r2:formatCode16="[$-ja-JP-x-gannen]ggge/m/d"/></dxf></dxfs>
+        <dxfs count="2">
+          <dxf><numFmt numFmtId="176" formatCode="0"
+              x16r2:formatCode16="[$-ja-JP-x-gannen]ggge/m/d"/></dxf>
+          <dxf><numFmt numFmtId="178" formatCode=""/></dxf>
+        </dxfs>
       </styleSheet>"#,
     )
     .expect("extended number formats");
@@ -2188,10 +2678,15 @@ mod tests {
       Some("[$-ja-JP-x-gannen]ggge/m/d")
     );
     assert_eq!(catalog.number_format_code(177), Some("0.00"));
+    for id in [0, 2, 178] {
+      assert_eq!(catalog.number_format_code(id), Some("General"));
+    }
+    assert_eq!(catalog.number_format_code(179), Some(" "));
     assert_eq!(
       catalog.differential_number_format_code(0),
       Some("[$-ja-JP-x-gannen]ggge/m/d")
     );
+    assert_eq!(catalog.differential_number_format_code(1), None);
   }
 
   #[test]
@@ -2516,7 +3011,7 @@ mod tests {
     );
     assert_eq!(
       border_dash_pattern(x::BorderStyleValues::SlantDashDot),
-      BorderDashPattern::DashDot
+      BorderDashPattern::SlantDashDot
     );
     assert_eq!(
       border_dash_pattern(x::BorderStyleValues::MediumDashDotDot),
@@ -2608,15 +3103,17 @@ mod tests {
   }
 
   #[test]
-  fn swiss_font_charset_selects_a_missing_face_fallback_without_replacing_the_name() {
+  fn font_family_and_charset_select_a_fallback_without_replacing_the_name() {
     use ooxmlsdk::sdk::SdkType;
 
     for (family, charset, locale, expected) in [
       (2, Some(1), "zh-CN", Some("SimSun")),
       (2, Some(134), "zh-CN", Some("SimSun")),
-      (2, Some(0), "zh-CN", None),
-      (2, None, "zh-CN", None),
-      (1, Some(1), "zh-CN", None),
+      (2, Some(0), "zh-CN", Some("Arial")),
+      (2, None, "zh-CN", Some("Arial")),
+      (0, Some(1), "zh-CN", Some("SimSun")),
+      (0, Some(0), "zh-CN", Some("Arial")),
+      (1, Some(1), "zh-CN", Some("Times New Roman")),
       (3, Some(1), "zh-CN", None),
       (2, Some(1), "en-US", None),
     ] {
@@ -2847,6 +3344,12 @@ mod tests {
     };
     assert_eq!(latin_only.header_footer_theme_font(true), Some("Cambria"));
     assert_eq!(latin_only.header_footer_theme_font(false), Some("Calibri"));
+    let chinese = StylesCatalog {
+      locales: OfficeLocaleContext::new(None, None, Some("zh-CN")),
+      ..latin_only
+    };
+    assert_eq!(chinese.header_footer_theme_font(true), None);
+    assert_eq!(chinese.header_footer_theme_font(false), None);
   }
 
   #[test]
@@ -3036,46 +3539,71 @@ mod tests {
   }
 
   #[test]
-  fn missing_theme_uses_the_simplified_chinese_office_minor_font() {
-    let catalog = StylesCatalog {
-      theme_minor_east_asian: missing_theme_minor_font(
-        None,
-        OfficeResourceLocale::SimplifiedChinese,
-      ),
-      missing_theme_minor_from_document_language: true,
-      ..StylesCatalog::default()
-    };
-    let themed_font = FontRecord {
-      name: Some(Arc::from("Calibri")),
-      scheme: x::FontSchemeValues::Minor,
-      ..FontRecord::default()
-    };
-    let explicit_font = FontRecord {
-      name: Some(Arc::from("Calibri")),
-      ..FontRecord::default()
-    };
+  fn missing_theme_uses_the_saved_office_minor_font_for_simplified_chinese() {
+    use ooxmlsdk::parts::workbook_styles_part::WorkbookStylesPart;
+    use ooxmlsdk::sdk::SpreadsheetDocumentType;
 
-    let mut themed_style = TextStyle::default();
-    catalog.apply_font_family(&themed_font, &mut themed_style);
-    let mut explicit_style = TextStyle::default();
-    catalog.apply_font_family(&explicit_font, &mut explicit_style);
+    for (version, document_language, expected_face, expected_column_face) in [
+      (None, "zh-CN", "DengXian", "Calibri"),
+      (Some(0), "zh-CN", "DengXian", "Calibri"),
+      (Some(123_820), "zh-CN", "SimSun", "SimSun"),
+      (Some(124_226), "zh-CN", "SimSun", "SimSun"),
+      (Some(166_925), "zh-CN", "DengXian", "Calibri"),
+      (Some(123_820), "en-US", "Calibri", "Calibri"),
+    ] {
+      let mut package = SpreadsheetDocument::create(SpreadsheetDocumentType::Workbook);
+      let workbook = package.add_workbook_part().unwrap();
+      let properties = version.map_or_else(String::new, |version| {
+        format!(r#"<workbookPr defaultThemeVersion="{version}"/>"#)
+      });
+      let workbook_xml = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          {properties}<sheets/>
+        </workbook>"#
+      );
+      workbook
+        .set_data(&mut package, workbook_xml.into_bytes())
+        .unwrap();
+      let styles = workbook
+        .add_new_part_auto_id::<_, WorkbookStylesPart>(&mut package)
+        .unwrap();
+      let style_xml = br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <fonts count="2"><font><sz val="11"/><name val="Calibri"/><scheme val="minor"/></font>
+        <font><sz val="11"/><name val="Calibri"/></font></fonts>
+        <cellStyleXfs count="1"><xf fontId="0"/></cellStyleXfs>
+        <cellXfs count="2"><xf fontId="0" xfId="0"/><xf fontId="1" xfId="0" applyFont="1"/></cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+      </styleSheet>"#;
+      styles.set_data(&mut package, style_xml.to_vec()).unwrap();
+      let locales = OfficeLocaleContext::new(Some("fr-CA"), Some("zh-CN"), Some(document_language));
+      let catalog = StylesCatalog::from_workbook_part(&package, &workbook, &locales).unwrap();
 
-    assert_eq!(themed_style.font_family.as_deref(), Some("DengXian"));
-    assert_eq!(explicit_style.font_family.as_deref(), Some("Calibri"));
-    assert!(catalog.uses_application_default_minor_theme());
-    assert_eq!(
-      missing_theme_minor_font(None, OfficeResourceLocale::English),
-      None
-    );
+      assert_eq!(
+        catalog.default_font_text_style().font_family.as_deref(),
+        Some(expected_face)
+      );
+      assert_eq!(
+        catalog.text_style_for_cell(Some(1)).font_family.as_deref(),
+        Some("Calibri")
+      );
+      assert_eq!(
+        catalog
+          .document_font_text_style_for_column_width()
+          .unwrap()
+          .font_family
+          .as_deref(),
+        Some(expected_column_face)
+      );
+    }
   }
 
   #[test]
   fn missing_theme_replaces_only_theme_backed_normal_font_column_metrics() {
     let missing_normal = StylesCatalog {
-      missing_theme_minor_from_document_language: true,
+      implicit_minor_theme: Some(ImplicitMinorTheme::ApplicationDefault),
       ..StylesCatalog::default()
     };
-    assert!(missing_normal.column_width_uses_application_default_minor_theme());
+    assert!(missing_normal.column_width_uses_implicit_minor_theme());
 
     let explicit = StylesCatalog {
       font_records: vec![FontRecord {
@@ -3083,10 +3611,10 @@ mod tests {
         size_pt: Some(OrderedF64::new(11.0)),
         ..FontRecord::default()
       }],
-      missing_theme_minor_from_document_language: true,
+      implicit_minor_theme: Some(ImplicitMinorTheme::ApplicationDefault),
       ..StylesCatalog::default()
     };
-    assert!(!explicit.column_width_uses_application_default_minor_theme());
+    assert!(!explicit.column_width_uses_implicit_minor_theme());
 
     let themed = StylesCatalog {
       font_records: vec![FontRecord {
@@ -3097,14 +3625,14 @@ mod tests {
       }],
       ..explicit
     };
-    assert!(themed.column_width_uses_application_default_minor_theme());
+    assert!(themed.column_width_uses_implicit_minor_theme());
   }
 
   #[test]
   fn workbook_without_a_styles_part_uses_the_application_default_font() {
     let catalog = StylesCatalog {
       theme_minor_east_asian: Some(Arc::from("DengXian")),
-      missing_theme_minor_from_document_language: true,
+      implicit_minor_theme: Some(ImplicitMinorTheme::ApplicationDefault),
       ..StylesCatalog::default()
     };
 
@@ -3123,7 +3651,7 @@ mod tests {
         ..FontRecord::default()
       }],
       theme_minor_east_asian: Some(Arc::from("DengXian")),
-      missing_theme_minor_from_document_language: true,
+      implicit_minor_theme: Some(ImplicitMinorTheme::ApplicationDefault),
       ..StylesCatalog::default()
     };
 

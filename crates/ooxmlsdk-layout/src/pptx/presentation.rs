@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use ooxmlsdk::parts::notes_master_part::NotesMasterPart;
 use ooxmlsdk::parts::presentation_document::PresentationDocument;
 use ooxmlsdk::parts::presentation_part::PresentationPart;
@@ -8,10 +10,12 @@ use ooxmlsdk::parts::theme_part::ThemePart;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 
 use crate::error::Result;
+use crate::fonts::EmbeddedFontSet;
 
 use super::drawingml::text_body::TextBody;
 use super::drawingml::text_list_style::TextListStyle;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
+use super::embedded_fonts;
 use super::import::{PowerPointImport, ThemeFragmentRecord};
 use super::slide::{
   ColorMap, HeaderFooter, ShapeLocation, SlideCommentAuthor, SlidePersist, SlideSize,
@@ -32,6 +36,7 @@ pub(crate) struct PresentationFragmentHandler {
   embed_true_type_fonts: bool,
   save_subset_fonts: bool,
   embedded_font_typefaces: Vec<String>,
+  embedded_fonts: Option<Arc<EmbeddedFontSet>>,
   first_slide_number: i32,
 }
 
@@ -96,6 +101,7 @@ impl PresentationFragmentHandler {
       .as_ref()
       .is_some_and(|value| value.as_bool());
     let embedded_font_typefaces = embedded_font_typefaces(presentation);
+    let embedded_fonts = embedded_fonts::load(package, &presentation_part, presentation);
     let first_slide_number = presentation.first_slide_num.unwrap_or(1);
     let comment_authors = presentation_comment_authors(package, &presentation_part)?;
 
@@ -112,6 +118,7 @@ impl PresentationFragmentHandler {
       embed_true_type_fonts,
       save_subset_fonts,
       embedded_font_typefaces,
+      embedded_fonts,
       first_slide_number,
     })
   }
@@ -126,6 +133,7 @@ impl PresentationFragmentHandler {
     import.save_subset_fonts = self.save_subset_fonts;
     import.first_slide_number = self.first_slide_number;
     import.embedded_font_typefaces = self.embedded_font_typefaces();
+    import.embedded_fonts = self.embedded_fonts.take();
     self.import_notes_master_slides(package, import)?;
     for (index, slide_ref) in self.slides_vector.clone().into_iter().enumerate() {
       let Some(slide_part) =
@@ -176,6 +184,8 @@ impl PresentationFragmentHandler {
         .unwrap_or_default();
       let mut handler = SlideFragmentHandler::new(persist, ShapeLocation::Master);
       handler.import_common_slide_data(
+        package,
+        &master_part,
         &master.common_slide_data,
         &master_part.try_data_bytes(package)?,
       );
@@ -373,6 +383,8 @@ impl PresentationFragmentHandler {
     }
     let mut handler = SlideFragmentHandler::new(persist, ShapeLocation::Layout);
     handler.import_common_slide_data(
+      package,
+      &layout_part,
       &layout.common_slide_data,
       &layout_part.try_data_bytes(package)?,
     );
@@ -673,7 +685,7 @@ fn title_text_for_slide_name(slide: &SlidePersist) -> Option<String> {
   })
 }
 
-fn find_title_shape(
+pub(super) fn find_title_shape(
   shapes: &[super::drawingml::shape::Shape],
 ) -> Option<&super::drawingml::shape::Shape> {
   shapes.iter().find_map(|shape| {

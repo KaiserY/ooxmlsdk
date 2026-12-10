@@ -29,6 +29,18 @@ pub(crate) fn natural_size_pt(data: &[u8]) -> Option<(f32, f32)> {
   ))
 }
 
+pub(crate) fn physical_png_size_pt(info: &png::Info<'_>) -> Option<[f64; 2]> {
+  let density = info.pixel_dims?;
+  if density.unit != png::Unit::Meter || density.xppu == 0 || density.yppu == 0 {
+    return None;
+  }
+  const POINTS_PER_METER: f64 = 72.0 / 0.0254;
+  Some([
+    f64::from(info.width) * POINTS_PER_METER / f64::from(density.xppu),
+    f64::from(info.height) * POINTS_PER_METER / f64::from(density.yppu),
+  ])
+}
+
 pub(crate) fn jpeg_density_dpi(data: &[u8]) -> Option<(f32, f32)> {
   let (unit, horizontal, vertical) = jpeg_jfif_density(data)?;
   if horizontal == 0 || vertical == 0 {

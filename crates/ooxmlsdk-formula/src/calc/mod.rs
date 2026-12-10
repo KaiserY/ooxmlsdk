@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::hash::BuildHasher;
 
 use num_complex::Complex;
 use regex::{Regex, RegexBuilder};
@@ -10,6 +11,7 @@ pub mod datetime;
 pub mod financial;
 pub(crate) mod fourier;
 pub mod matrix;
+pub mod number_format;
 pub mod numeric;
 pub mod query;
 pub mod radix;
@@ -21,6 +23,7 @@ pub mod units;
 
 #[derive(Default)]
 pub(crate) struct CalcEngine {
+  pub(crate) random: RefCell<fastrand::Rng>,
   fourier: RefCell<fourier::FourierEngine>,
   regex: RefCell<RegexCache>,
 }
@@ -28,6 +31,20 @@ pub(crate) struct CalcEngine {
 impl CalcEngine {
   pub(crate) fn new() -> Self {
     Self::default()
+  }
+
+  pub(crate) fn start_formula(
+    &self,
+    seed: Option<u64>,
+    sheet: crate::SheetId,
+    cell: Option<crate::CellAddress>,
+  ) {
+    if let Some(seed) = seed {
+      self
+        .random
+        .borrow_mut()
+        .seed(rustc_hash::FxBuildHasher.hash_one((seed, sheet, cell)));
+    }
   }
 
   pub(crate) fn fourier_values(

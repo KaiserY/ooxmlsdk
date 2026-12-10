@@ -15,6 +15,21 @@ impl CellAddress {
   pub fn parse_a1(value: &str) -> Result<Self> {
     Ok(QualifiedAddress::parse_a1(SheetId::default(), value)?.cell)
   }
+
+  pub(crate) fn offset_defined_name(self, flags: AddressFlags, caller: Self) -> Self {
+    // The stored name formula expresses relative axes from A1. Offsets
+    // to preceding cells are encoded through the last grid row or column.
+    use crate::model::{XLSX_MAX_COLUMN_ZERO_BASED, XLSX_MAX_ROW_ZERO_BASED};
+
+    let mut address = self;
+    if flags.column_is_relative() {
+      address.column = self.column.wrapping_add(caller.column) % (XLSX_MAX_COLUMN_ZERO_BASED + 1);
+    }
+    if flags.row_is_relative() {
+      address.row = self.row.wrapping_add(caller.row) % (XLSX_MAX_ROW_ZERO_BASED + 1);
+    }
+    address
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -23,6 +38,16 @@ pub struct AddressFlags {
   pub absolute_row: bool,
   pub whole_column: bool,
   pub whole_row: bool,
+}
+
+impl AddressFlags {
+  pub(crate) fn column_is_relative(self) -> bool {
+    !self.absolute_column && !self.whole_row
+  }
+
+  pub(crate) fn row_is_relative(self) -> bool {
+    !self.absolute_row && !self.whole_column
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]

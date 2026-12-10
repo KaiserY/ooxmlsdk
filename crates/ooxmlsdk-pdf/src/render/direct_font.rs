@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -60,49 +61,87 @@ struct DirectFont {
   word_winansi: Option<winansi::WordWinAnsiFont>,
 }
 
-// Word preserves these legacy PostScript family names while embedding their
-// Windows TrueType substitutes. Ordinary aliases (e.g. Helv) and missing-font
-// fallback keep the physical face name. Native regular/bold/italic controls
-// distinguish all three cases.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum WordFontAlias {
-  Helvetica,
-  Times,
+// Office preserves these legacy names while embedding the
+// corresponding Windows TrueType faces. Other substitutions use the
+// physical face name.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum OfficeFontAlias {
+  Helvetica(Cow<'static, str>),
+  Times(Cow<'static, str>),
   BitmapCalibri,
   MetafileSystem,
+  MsSansSerif,
+  ExcelHeader(&'static str),
+  WindowsVector(ooxmlsdk_fonts::WindowsVectorFont),
+  PowerPointEmbedded(usize),
 }
 
-impl WordFontAlias {
-  fn from_family(family: &str) -> Option<Self> {
+impl OfficeFontAlias {
+  fn from_family(family: &str, preserve_spelling: bool) -> Option<Self> {
+    let spelling = |canonical| {
+      if !preserve_spelling || family == canonical {
+        Cow::Borrowed(canonical)
+      } else {
+        Cow::Owned(family.to_owned())
+      }
+    };
     if family.eq_ignore_ascii_case("Helvetica") {
-      Some(Self::Helvetica)
+      Some(Self::Helvetica(spelling("Helvetica")))
     } else if family.eq_ignore_ascii_case("Times") {
-      Some(Self::Times)
+      Some(Self::Times(spelling("Times")))
     } else {
       None
     }
   }
 
-  fn postscript_name(self, physical_name: &str) -> Option<&'static str> {
-    match (self, physical_name) {
-      (Self::Helvetica, "ArialMT") => Some("Helvetica"),
-      (Self::Helvetica, "Arial-ItalicMT") => Some("Helvetica,Italic"),
-      (Self::Helvetica, "Arial-BoldMT") => Some("Helvetica,Bold"),
-      (Self::Helvetica, "Arial-BoldItalicMT") => Some("Helvetica,BoldItalic"),
-      (Self::Times, "TimesNewRomanPSMT") => Some("Times"),
-      (Self::Times, "TimesNewRomanPS-ItalicMT") => Some("Times,Italic"),
-      (Self::Times, "TimesNewRomanPS-BoldMT") => Some("Times,Bold"),
-      (Self::Times, "TimesNewRomanPS-BoldItalicMT") => Some("Times,BoldItalic"),
-      (Self::BitmapCalibri, "MingLiU-ExtB" | "SimSun") => Some("Calibri"),
-      (Self::MetafileSystem, "SimSun") => Some("Arial"),
-      _ => None,
+  fn postscript_name(&self, physical_name: &str) -> Option<Cow<'_, str>> {
+    let (family, suffix) = match (self, physical_name) {
+      (Self::Helvetica(name), "ArialMT") | (Self::Times(name), "TimesNewRomanPSMT") => (name, ""),
+      (Self::Helvetica(name), "Arial-ItalicMT")
+      | (Self::Times(name), "TimesNewRomanPS-ItalicMT") => (name, ",Italic"),
+      (Self::Helvetica(name), "Arial-BoldMT") | (Self::Times(name), "TimesNewRomanPS-BoldMT") => {
+        (name, ",Bold")
+      }
+      (Self::Helvetica(name), "Arial-BoldItalicMT")
+      | (Self::Times(name), "TimesNewRomanPS-BoldItalicMT") => (name, ",BoldItalic"),
+      (Self::BitmapCalibri, "MingLiU-ExtB" | "SimSun") => return Some(Cow::Borrowed("Calibri")),
+      (Self::MetafileSystem, "SimSun") => return Some(Cow::Borrowed("Arial")),
+      (Self::MsSansSerif, "ArialMT") => return Some(Cow::Borrowed("MS Sans Serif")),
+      (Self::ExcelHeader(name), "ArialMT") => return Some(Cow::Borrowed(name)),
+      (Self::WindowsVector(font), _) => return Some(Cow::Borrowed(font.family())),
+      _ => return None,
+    };
+    if suffix.is_empty() {
+      Some(Cow::Borrowed(family))
+    } else {
+      Some(Cow::Owned(format!("{family}{suffix}")))
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TextFontNames<'a> {
+  Physical,
+  Word(Option<&'a str>),
+  Excel(&'a str),
+  ExcelHeader(&'static str),
+  PowerPoint(&'a str),
+}
+
+impl TextFontNames<'_> {
+  fn office_alias(self) -> Option<OfficeFontAlias> {
+    match self {
+      Self::Physical | Self::Word(None) => None,
+      Self::Word(Some(family)) | Self::Excel(family) => OfficeFontAlias::from_family(family, false),
+      Self::ExcelHeader(name) => Some(OfficeFontAlias::ExcelHeader(name)),
+      Self::PowerPoint(family) => OfficeFontAlias::from_family(family, true),
     }
   }
 }
 
 #[derive(Clone, Debug)]
 struct DirectFontFace {
-  word_alias: Option<WordFontAlias>,
+  office_alias: Option<OfficeFontAlias>,
   word_names: bool,
   data: Arc<FontBytes>,
   index: u32,
@@ -132,7 +171,7 @@ impl DirectFontFace {
       })
       .unwrap_or_default();
     Self {
-      word_alias: None,
+      office_alias: None,
       word_names: false,
       data: face.data.clone(),
       index: face.index,
@@ -144,7 +183,7 @@ impl DirectFontFace {
   fn key(&self, integer_widths: bool) -> DirectFontKey {
     DirectFontKey {
       integer_widths,
-      word_alias: self.word_alias,
+      office_alias: self.office_alias.clone(),
       word_names: self.word_names,
       id: self.id.clone(),
       index: self.index,
@@ -176,7 +215,7 @@ impl DirectFontFace {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DirectFontKey {
   integer_widths: bool,
-  word_alias: Option<WordFontAlias>,
+  office_alias: Option<OfficeFontAlias>,
   word_names: bool,
   id: Arc<str>,
   index: u32,
@@ -283,11 +322,12 @@ impl DirectFontSet {
     &mut self,
     face: &FontFaceData,
     integer_widths: bool,
-    word_family: Option<&str>,
-    word_names: bool,
+    names: TextFontNames<'_>,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
-    if word_family.is_none() && !word_names {
+    let office_alias = names.office_alias();
+    let word_names = matches!(names, TextFontNames::Word(_));
+    if office_alias.is_none() && !word_names {
       return if integer_widths {
         self.register_word_device_face(face, alloc)
       } else {
@@ -295,9 +335,20 @@ impl DirectFontSet {
       };
     }
     let mut direct_face = DirectFontFace::from_layout(face);
-    direct_face.word_alias = word_family.and_then(WordFontAlias::from_family);
-    direct_face.word_names = true;
+    direct_face.office_alias = office_alias;
+    direct_face.word_names = word_names;
     self.register_direct_face(direct_face, integer_widths, alloc)
+  }
+
+  pub(super) fn register_powerpoint_embedded_face(
+    &mut self,
+    face: &FontFaceData,
+    index: usize,
+    alloc: impl FnMut() -> Result<Ref>,
+  ) -> Result<FontHandle> {
+    let mut direct_face = DirectFontFace::from_layout(face);
+    direct_face.office_alias = Some(OfficeFontAlias::PowerPointEmbedded(index));
+    self.register_direct_face(direct_face, true, alloc)
   }
 
   pub(super) fn register_bitmap_semantic_face(
@@ -310,22 +361,40 @@ impl DirectFontSet {
     // Native CFF bitmap carriers keep the requested Calibri resource name
     // while embedding the physical GDI charset/family substitute. Keep this
     // alias in the resource key; ordinary text in that face is independent.
-    direct_face.word_alias = Some(WordFontAlias::BitmapCalibri);
+    direct_face.office_alias = Some(OfficeFontAlias::BitmapCalibri);
     self.register_direct_face(direct_face, integer_widths, alloc)
   }
 
-  pub(super) fn register_metafile_system_face(
+  pub(super) fn register_metafile_face(
     &mut self,
     face: &FontFaceData,
+    metafile_font: super::paint::MetafileFont,
     integer_widths: bool,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
-    let mut direct_face = DirectFontFace::from_layout(face);
-    // Native Word labels the stock System font's SimSun outline substitute
-    // Arial. Keep its actual program/metrics and an independent resource key;
-    // ordinary SimSun text must retain its own name and glyph registration.
-    direct_face.word_alias = Some(WordFontAlias::MetafileSystem);
-    self.register_direct_face(direct_face, integer_widths, alloc)
+    // Keep the printer resource name and the actual outline program together.
+    // Ordinary text using the same physical face has a separate resource key.
+    let mut source = DirectFontFace::from_layout(face);
+    source.office_alias = match metafile_font {
+      super::paint::MetafileFont::StockSystem => Some(OfficeFontAlias::MetafileSystem),
+      super::paint::MetafileFont::MsSansSerif => Some(OfficeFontAlias::MsSansSerif),
+      super::paint::MetafileFont::Outline => None,
+    };
+    self.register_direct_face(source, integer_widths, alloc)
+  }
+
+  pub(super) fn register_windows_vector_face(
+    &mut self,
+    face: &FontFaceData,
+    font: ooxmlsdk_fonts::WindowsVectorFont,
+    integer_widths: bool,
+    alloc: impl FnMut() -> Result<Ref>,
+  ) -> Result<FontHandle> {
+    let mut source = DirectFontFace::from_layout(face);
+    // Preserve the Windows device font name with the embedded outline
+    // substitute, including for PDF/A where a font program is required.
+    source.office_alias = Some(OfficeFontAlias::WindowsVector(font));
+    self.register_direct_face(source, integer_widths, alloc)
   }
 
   fn register_external_face(
@@ -338,7 +407,7 @@ impl DirectFontSet {
   ) -> Result<FontHandle> {
     self.register_direct_face(
       DirectFontFace {
-        word_alias: None,
+        office_alias: None,
         word_names: false,
         data,
         index,
@@ -961,16 +1030,20 @@ impl FontMetadata {
       .map(|name| name.to_string())
       .filter(|name| !name.is_empty())
       .unwrap_or_else(|| "unknown".to_string());
-    let postscript_name = if let Some(alias_name) = face_data
-      .word_alias
-      .and_then(|alias| alias.postscript_name(&postscript_name))
-    {
-      alias_name.to_owned()
-    } else if face_data.word_names && is_glyf {
-      word_truetype_font_name(&face, &postscript_name).to_owned()
-    } else {
-      postscript_name
-    };
+    let postscript_name =
+      if let Some(OfficeFontAlias::PowerPointEmbedded(index)) = &face_data.office_alias {
+        index.to_string()
+      } else if let Some(alias_name) = face_data
+        .office_alias
+        .as_ref()
+        .and_then(|alias| alias.postscript_name(&postscript_name))
+      {
+        alias_name.into_owned()
+      } else if face_data.word_names && is_glyf {
+        word_truetype_font_name(&face, &postscript_name).to_owned()
+      } else {
+        postscript_name
+      };
     let weight = face.attributes().weight.value();
     Ok(Self {
       serif: postscript_name.contains("Serif"),
@@ -1057,6 +1130,7 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+  use super::TextFontNames::{Excel, Physical, PowerPoint, Word};
   use super::{FontMetadata, font_descriptor_flags};
   use pdf_writer::types::FontFlags;
 
@@ -1089,15 +1163,15 @@ mod tests {
           .expect("native-control font face");
         for integer_widths in [false, true] {
           let physical = fonts
-            .register_text_face(&face, integer_widths, None, false, &mut allocate)
+            .register_text_face(&face, integer_widths, Physical, &mut allocate)
             .unwrap();
           let word = fonts
-            .register_text_face(&face, integer_widths, Some(family), false, &mut allocate)
+            .register_text_face(&face, integer_widths, Word(Some(family)), &mut allocate)
             .unwrap();
           // Portion leaders use Word's spelling without opting into line
           // placement, integer widths or requested-family aliasing.
           let word_portion = fonts
-            .register_text_face(&face, integer_widths, None, true, &mut allocate)
+            .register_text_face(&face, integer_widths, Word(None), &mut allocate)
             .unwrap();
           assert_eq!(word_portion, word);
           let physical_font = &fonts.fonts[physical.0];
@@ -1121,13 +1195,13 @@ mod tests {
           assert_eq!(word_font.metadata.italic_angle != 0.0, italic);
           assert_eq!(
             fonts
-              .register_text_face(&face, integer_widths, Some(family), false, &mut allocate)
+              .register_text_face(&face, integer_widths, Word(Some(family)), &mut allocate)
               .unwrap(),
             word
           );
           assert_eq!(
             fonts
-              .register_text_face(&face, integer_widths, None, false, &mut allocate)
+              .register_text_face(&face, integer_widths, Physical, &mut allocate)
               .unwrap(),
             physical
           );
@@ -1176,7 +1250,12 @@ mod tests {
       assert_eq!(fonts.register_face(&face, &mut allocate).unwrap(), ordinary);
       if family == "SimSun" {
         let stock = fonts
-          .register_metafile_system_face(&face, false, &mut allocate)
+          .register_metafile_face(
+            &face,
+            crate::render::paint::MetafileFont::StockSystem,
+            false,
+            &mut allocate,
+          )
           .unwrap();
         assert_ne!(stock, ordinary);
         assert_ne!(stock, carrier);
@@ -1192,7 +1271,12 @@ mod tests {
         );
         assert_eq!(
           fonts
-            .register_metafile_system_face(&face, false, &mut allocate)
+            .register_metafile_face(
+              &face,
+              crate::render::paint::MetafileFont::StockSystem,
+              false,
+              &mut allocate
+            )
             .unwrap(),
           stock
         );
@@ -1201,7 +1285,7 @@ mod tests {
   }
 
   #[test]
-  fn word_postscript_aliases_keep_distinct_resources_for_the_same_outline_face() {
+  fn office_postscript_aliases_keep_distinct_resources_for_the_same_outline_face() {
     let style = ooxmlsdk_layout::common::TextStyle {
       font_family: Some("Arial".into()),
       font_size: ooxmlsdk_layout::common::Pt(10.0),
@@ -1219,10 +1303,10 @@ mod tests {
     let mut fonts = super::DirectFontSet::default();
     for integer in [false, true] {
       let physical = fonts
-        .register_text_face(&face, integer, Some("Arial"), false, &mut allocate)
+        .register_text_face(&face, integer, PowerPoint("Arial"), &mut allocate)
         .unwrap();
       let alias = fonts
-        .register_text_face(&face, integer, Some("Helvetica"), false, &mut allocate)
+        .register_text_face(&face, integer, PowerPoint("Helvetica"), &mut allocate)
         .unwrap();
       assert_ne!(physical, alias);
       assert_eq!(fonts.fonts[physical.0].metadata.postscript_name, "ArialMT");
@@ -1233,32 +1317,46 @@ mod tests {
       );
       assert_eq!(
         fonts
-          .register_text_face(&face, integer, Some("Helv"), false, &mut allocate)
+          .register_text_face(&face, integer, PowerPoint("Helv"), &mut allocate)
           .unwrap(),
         physical
       );
       assert_eq!(
         fonts
-          .register_text_face(&face, integer, Some("Helvetica"), false, &mut allocate)
+          .register_text_face(&face, integer, Excel("helvetica"), &mut allocate)
           .unwrap(),
         alias
       );
+      let lowercase = fonts
+        .register_text_face(&face, integer, PowerPoint("helvetica"), &mut allocate)
+        .unwrap();
+      assert_ne!(alias, lowercase);
+      assert_eq!(
+        fonts.fonts[lowercase.0].metadata.postscript_name,
+        "helvetica"
+      );
+      let word = fonts
+        .register_text_face(&face, integer, Word(Some("helvetica")), &mut allocate)
+        .unwrap();
+      assert_eq!(fonts.fonts[word.0].metadata.postscript_name, "Helvetica");
     }
+    let helvetica = super::OfficeFontAlias::from_family("Helvetica", false).unwrap();
+    let times = super::OfficeFontAlias::from_family("Times", false).unwrap();
     assert_eq!(
-      super::WordFontAlias::Helvetica.postscript_name("Arial-BoldItalicMT"),
+      helvetica.postscript_name("Arial-BoldItalicMT").as_deref(),
       Some("Helvetica,BoldItalic")
     );
     assert_eq!(
-      super::WordFontAlias::Times.postscript_name("TimesNewRomanPS-ItalicMT"),
+      times.postscript_name("TimesNewRomanPS-ItalicMT").as_deref(),
       Some("Times,Italic")
     );
+    assert_eq!(helvetica.postscript_name("Cambria"), None);
+    assert_eq!(times.postscript_name("ArialMT"), None);
+    assert_eq!(super::OfficeFontAlias::from_family("Courier", false), None);
     assert_eq!(
-      super::WordFontAlias::Helvetica.postscript_name("Cambria"),
+      super::OfficeFontAlias::from_family("MissingProbeFont", false),
       None
     );
-    assert_eq!(super::WordFontAlias::Times.postscript_name("ArialMT"), None);
-    assert_eq!(super::WordFontAlias::from_family("Courier"), None);
-    assert_eq!(super::WordFontAlias::from_family("MissingProbeFont"), None);
   }
 
   fn metadata() -> FontMetadata {

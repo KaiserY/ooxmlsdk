@@ -1,8 +1,16 @@
+pub use ooxmlsdk_formula::RecordedRandomValues;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LayoutOptions {
+  /// Observed Excel scalar random draws from the exporting calculation.
+  pub excel_random_values: Option<std::sync::Arc<RecordedRandomValues>>,
+  /// Native NOW() serial in milliseconds from day zero of this workbook's date system.
+  pub excel_now_serial_millis: Option<i64>,
+  /// Refresh worksheet PivotTable captions as Excel does on a repair-mode open.
+  pub excel_repair_pivot_captions: bool,
   pub source_file_name: Option<String>,
-  /// Complete storage path used by Word's FILENAME \\p field. When supplied,
-  /// its final component also owns bare FILENAME; no filesystem access occurs.
+  /// Opened document path used by Word's FILENAME \\p and Excel's &Z fields.
+  /// The path is supplied as text for rendering.
   pub source_file_path: Option<String>,
   /// Explicit application user name for unlocked Word USERNAME fields when
   /// field evaluation is requested. This is independent of document authors.
@@ -79,6 +87,10 @@ pub struct LayoutOptions {
   pub field_update_time_zone: Option<String>,
   /// Include slides marked as hidden in PresentationML fixed-format output.
   pub include_hidden_slides: bool,
+  /// Typeface replacements observed in the source PowerPoint environment.
+  /// Shape text uses them for both measurement and painting.
+  pub powerpoint_shape_font_substitutions:
+    Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
   /// Fixed-format bitmap working density requested by the caller.  `None`
   /// retains the Office print-compatible 200-DPI default.
   pub fixed_output_raster_dpi: Option<u32>,

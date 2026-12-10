@@ -158,8 +158,7 @@ fn paint(
       &mut layers,
       0,
       ShapeEffectRasterContext {
-        import,
-        slide,
+        resources: super::ShapeEffectResources::Slide { import, slide },
         fixed_output: runtime.fixed_output,
         source: Some(ShapeEffectSource::Resolved(effects)),
         bounds,
@@ -169,6 +168,7 @@ fn paint(
         scene3d: None,
         shape3d: None,
         outlined_opaque_fill: None,
+        flat_shadow_clip: None,
         children_source: false,
         picture_path: None,
       },

@@ -26,11 +26,28 @@ pub(crate) struct PowerPointTextAdvanceCursor {
 }
 
 pub(crate) const POWERPOINT_TEXT_STEPS_PER_POINT: f32 = 200.0;
+pub(crate) const GDI_ROTATED_FONT_EM_PADDING: f32 = 1.0 / 64.0;
+
+fn powerpoint_master_grid(value: f32) -> f32 {
+  let step = crate::units::POWERPOINT_MASTER_UNIT_PT;
+  (value / step).round() * step
+}
 
 pub(crate) struct PowerPointTextAdvances {
-  pub printer_advances_pt: Arc<[f32]>,
+  pub advances_pt: Arc<[f32]>,
   /// The aligned part of this run, including pair kerning, in 1/200 pt.
   pub master_width_steps: i64,
+}
+
+pub(crate) struct ExcelObliqueTextLayout {
+  pub(crate) extent_dots: f32,
+  pub(crate) advances_pt: Arc<[f32]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerPointAdvanceGrid {
+  Printer,
+  Master,
 }
 
 /// Font-style view used only for automatic WordprocessingML escapement line
@@ -110,6 +127,10 @@ impl<S: FontStyleRef + ?Sized> FontStyleRef for AutomaticEscapementMetricsStyle<
     self.style.complex_font_family()
   }
 
+  fn configured_complex_font_family(&self) -> Option<&str> {
+    self.style.configured_complex_font_family()
+  }
+
   fn font_size_pt(&self) -> f32 {
     self.font_size_pt
   }
@@ -168,6 +189,9 @@ impl<S: FontStyleRef + ?Sized> FontStyleRef for AutomaticEscapementMetricsStyle<
   fn small_caps(&self) -> bool {
     self.style.small_caps()
   }
+  fn small_caps_size_pt(&self) -> Option<f32> {
+    self.style.small_caps_size_pt()
+  }
 
   fn kerning_enabled(&self) -> bool {
     self.style.kerning_enabled()
@@ -207,6 +231,24 @@ impl<S: FontStyleRef + ?Sized> FontStyleRef for AutomaticEscapementMetricsStyle<
   }
   fn powerpoint_font_mode(&self) -> crate::common::PowerPointFontMode {
     self.style.powerpoint_font_mode()
+  }
+
+  fn powerpoint_arabic_digits(&self) -> bool {
+    self.style.powerpoint_arabic_digits()
+  }
+
+  fn spreadsheet_kana_glyph_fallback(&self) -> bool {
+    self.style.spreadsheet_kana_glyph_fallback()
+  }
+  fn spreadsheet_chart_east_asia_glyph_fallback(&self) -> bool {
+    self.style.spreadsheet_chart_east_asia_glyph_fallback()
+  }
+  fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
+    self.style.spreadsheet_emoji_selector_glyphs()
+  }
+
+  fn simsun_han_glyph_fallback(&self) -> bool {
+    self.style.simsun_han_glyph_fallback()
   }
 
   fn wordprocessingml_han_fallback(&self) -> bool {
@@ -310,6 +352,22 @@ pub struct ShapedText {
   pub width_pt: f32,
 }
 
+impl ShapedText {
+  fn single_physical_face(&self) -> Option<&FontFaceData> {
+    let (face, other_runs) = self.font_faces.split_first()?;
+    other_runs
+      .iter()
+      .all(|other| {
+        other.index == face.index
+          && other.synthetic_bold == face.synthetic_bold
+          && other.synthetic_italic == face.synthetic_italic
+          && Arc::ptr_eq(&other.data, &face.data)
+          && other.location().coords() == face.location().coords()
+      })
+      .then_some(face)
+  }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextVerticalMetrics {
   /// Size of one font design unit, retained until face-specific line metrics.
@@ -336,8 +394,16 @@ impl TextVerticalMetrics {
     self.windows_line_height_pt.max(self.ink_height_pt())
   }
 
+  pub(crate) fn windows_external_leading_pt(self) -> f32 {
+    (self.line_height_pt() - self.windows_line_height_pt).max(0.0)
+  }
+
   pub fn leading_above_pt(self) -> f32 {
     self.line_gap_pt / 2.0
+  }
+
+  pub(crate) fn drawingml_stacked_cell_pt(self) -> f32 {
+    self.windows_line_height_pt * (7.0 / 6.0)
   }
 }
 
@@ -561,6 +627,7 @@ struct MeasureStyleKey {
   complex_bold: Option<bool>,
   complex_italic: Option<bool>,
   small_caps: bool,
+  small_caps_size_bits: Option<u32>,
   kerning_enabled: bool,
   ligatures: Option<crate::common::OpenTypeLigatures>,
   open_type_features: crate::common::OpenTypeFeatureSettings,
@@ -569,6 +636,11 @@ struct MeasureStyleKey {
   wordprocessingml_no_break_hyphen: bool,
   wordprocessingml_literal_soft_hyphen: bool,
   powerpoint_font_mode: crate::common::PowerPointFontMode,
+  powerpoint_arabic_digits: bool,
+  spreadsheet_kana_glyph_fallback: bool,
+  spreadsheet_chart_east_asia_glyph_fallback: bool,
+  spreadsheet_emoji_selector_glyphs: bool,
+  simsun_han_glyph_fallback: bool,
   wordprocessingml_han_fallback: bool,
   wordprocessingml_symbol_fallback: bool,
   wordprocessingml_cjk_line_metrics: bool,
@@ -618,7 +690,7 @@ impl MeasureStyleKey {
       complex_font_family_class: style.complex_font_family_class(),
       east_asia_font_family: style.east_asia_font_family().map(Into::into),
       drawingml_japanese_font_family: style.drawingml_japanese_font_family().map(Into::into),
-      complex_font_family: style.complex_font_family().map(Into::into),
+      complex_font_family: style.configured_complex_font_family().map(Into::into),
       font_size_bits: style.font_size_pt().to_bits(),
       complex_font_size_bits: style.complex_font_size_pt().map(f32::to_bits),
       complex_script_override: style.complex_script_override(),
@@ -641,6 +713,7 @@ impl MeasureStyleKey {
       complex_bold: style.complex_bold(),
       complex_italic: style.complex_italic(),
       small_caps: style.small_caps(),
+      small_caps_size_bits: style.small_caps_size_pt().map(f32::to_bits),
       kerning_enabled: style.kerning_enabled(),
       ligatures: style.ligatures(),
       open_type_features: style.open_type_features(),
@@ -649,6 +722,12 @@ impl MeasureStyleKey {
       wordprocessingml_no_break_hyphen: style.wordprocessingml_no_break_hyphen(),
       wordprocessingml_literal_soft_hyphen: style.wordprocessingml_literal_soft_hyphen(),
       powerpoint_font_mode: style.powerpoint_font_mode(),
+      powerpoint_arabic_digits: style.powerpoint_arabic_digits(),
+      spreadsheet_kana_glyph_fallback: style.spreadsheet_kana_glyph_fallback(),
+      spreadsheet_chart_east_asia_glyph_fallback: style
+        .spreadsheet_chart_east_asia_glyph_fallback(),
+      spreadsheet_emoji_selector_glyphs: style.spreadsheet_emoji_selector_glyphs(),
+      simsun_han_glyph_fallback: style.simsun_han_glyph_fallback(),
       wordprocessingml_han_fallback: style.wordprocessingml_han_fallback(),
       wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback(),
       wordprocessingml_cjk_line_metrics: style.wordprocessingml_cjk_line_metrics(),
@@ -710,7 +789,7 @@ impl MeasureStyleKey {
       && self.complex_font_family_class == style.complex_font_family_class()
       && self.east_asia_font_family.as_deref() == style.east_asia_font_family()
       && self.drawingml_japanese_font_family.as_deref() == style.drawingml_japanese_font_family()
-      && self.complex_font_family.as_deref() == style.complex_font_family()
+      && self.complex_font_family.as_deref() == style.configured_complex_font_family()
       && self.font_size_bits == style.font_size_pt().to_bits()
       && self.complex_font_size_bits == style.complex_font_size_pt().map(f32::to_bits)
       && self.complex_script_override == style.complex_script_override()
@@ -735,6 +814,7 @@ impl MeasureStyleKey {
       && self.complex_bold == style.complex_bold()
       && self.complex_italic == style.complex_italic()
       && self.small_caps == style.small_caps()
+      && self.small_caps_size_bits == style.small_caps_size_pt().map(f32::to_bits)
       && self.kerning_enabled == style.kerning_enabled()
       && self.ligatures == style.ligatures()
       && self.open_type_features == style.open_type_features()
@@ -743,6 +823,12 @@ impl MeasureStyleKey {
       && self.wordprocessingml_no_break_hyphen == style.wordprocessingml_no_break_hyphen()
       && self.wordprocessingml_literal_soft_hyphen == style.wordprocessingml_literal_soft_hyphen()
       && self.powerpoint_font_mode == style.powerpoint_font_mode()
+      && self.powerpoint_arabic_digits == style.powerpoint_arabic_digits()
+      && self.spreadsheet_kana_glyph_fallback == style.spreadsheet_kana_glyph_fallback()
+      && self.spreadsheet_chart_east_asia_glyph_fallback
+        == style.spreadsheet_chart_east_asia_glyph_fallback()
+      && self.spreadsheet_emoji_selector_glyphs == style.spreadsheet_emoji_selector_glyphs()
+      && self.simsun_han_glyph_fallback == style.simsun_han_glyph_fallback()
       && self.wordprocessingml_han_fallback == style.wordprocessingml_han_fallback()
       && self.wordprocessingml_symbol_fallback == style.wordprocessingml_symbol_fallback()
       && self.wordprocessingml_cjk_line_metrics == style.wordprocessingml_cjk_line_metrics()
@@ -845,12 +931,13 @@ pub struct TextMetrics {
   fonts: FontResolver,
   measure_styles: Vec<MeasureStyleKey>,
   measure_widths: Vec<HashMap<Arc<str>, f32>>,
+  powerpoint_fractional_advances: bool,
   powerpoint_wrap_widths: HashMap<(usize, u32), HashMap<Arc<str>, f32>>,
   gdi_hinted_extents: Vec<GdiHintedExtentCache>,
   gdi_hinting_instances: GdiHintingInstanceCache,
   word_natural_instances: WordNaturalMetricCache,
   gdi_bold_outlines: GdiSyntheticBoldOutlines,
-  excel_cell_text_insets: HashMap<usize, Option<f32>>,
+  excel_cell_digit_widths: HashMap<usize, Option<f32>>,
   auxiliary_font_coverages: HashMap<&'static str, Option<Arc<ooxmlsdk_fonts::FontCoverage>>>,
   last_measure_style: Option<usize>,
 }
@@ -875,6 +962,13 @@ impl GdiHintingInstanceCache {
       return Some(*advances);
     }
     let font = FontRef::from_index(face.data.as_ref(), face.index).ok()?;
+    if target == GdiTextHintingTarget::Mono
+      && let Some(advance) = gdi_linear_advance(&font, glyph_id, ppem)
+    {
+      let advances = (advance, advance.round());
+      self.glyph_advances.insert(glyph_key, advances);
+      return Some(advances);
+    }
     let outlines = font.outline_glyphs();
     let instance = match self.instances.entry(key) {
       std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -906,6 +1000,33 @@ impl GdiHintingInstanceCache {
     self.glyph_advances.insert(glyph_key, (unhinted, hinted));
     Some((unhinted, hinted))
   }
+}
+
+fn gdi_linear_advance(font: &FontRef<'_>, glyph_id: u32, ppem: u8) -> Option<f32> {
+  // GDI gives exact hdmx records priority. At other sizes OpenType LTSH
+  // allows rounding the design advance directly once the glyph reaches
+  // its linear threshold. Native Arial at 80 ppem rounds 44.492 to 44
+  // dots, while running the hinter yields 45.
+  let table = font.table_data(Tag::new(b"LTSH"))?;
+  let index = usize::try_from(glyph_id).ok()?;
+  let count = usize::from(table.read_at::<u16>(2).ok()?);
+  if table.read_at::<u16>(0).ok()? != 0 || index >= count {
+    return None;
+  }
+  let threshold: u8 = table.read_at(4 + index).ok()?;
+  if threshold == 0
+    || ppem < threshold
+    || font
+      .hdmx()
+      .ok()
+      .and_then(|table| table.record_for_size(ppem))
+      .is_some_and(|record| record.widths().get(index).is_some())
+  {
+    return None;
+  }
+  font
+    .glyph_metrics(Size::new(f32::from(ppem)), LocationRef::default())
+    .advance_width(GlyphId::new(glyph_id))
 }
 
 impl std::fmt::Debug for GdiHintingInstanceCache {
@@ -976,6 +1097,13 @@ impl TextMetrics {
     Self::default()
   }
 
+  pub(crate) fn for_powerpoint_text(compatible_line_spacing: bool) -> Self {
+    Self {
+      powerpoint_fractional_advances: !compatible_line_spacing,
+      ..Self::default()
+    }
+  }
+
   /// Word leaders repeat an integer GDI Natural device advance. RTL
   /// fixed output normalizes that advance to integral hundredths of an em
   /// before converting it back to points. Source counting retains the device
@@ -1036,20 +1164,39 @@ impl TextMetrics {
 
   /// PowerPoint scales the selected alignment cell to a compatible single
   /// line. Runs and the paragraph mark each supply their own physical face.
+  /// At fixed-output glow's printer ppem, the legacy Windows cell rounds
+  /// each metric independently. Typographic opt-in keeps the design ratio.
   pub(crate) fn powerpoint_single_line_ascent_fraction(
     &mut self,
     style: &impl FontStyleRef,
+    printer_ppem: Option<f32>,
   ) -> Option<f32> {
     self.fonts.with_cached_text_face(style, |data| {
       let face = FontRef::from_index(&data.data, data.index).ok()?;
       let os2 = face.os2().ok()?;
-      let (ascent, descent) =
-        crate::fonts::typographic_cell_extents(&face, &os2).unwrap_or_else(|| {
+      // PowerPoint's private CFF fonts keep the Windows alignment cell
+      // when the face requests typographic line metrics.
+      let use_windows_cell = data.powerpoint_pdf_alias.is_some() && face.cff().is_ok();
+      let (ascent, descent) = if !use_windows_cell
+        && let Some(cell) = crate::fonts::typographic_cell_extents(&face, &os2)
+      {
+        cell
+      } else {
+        let ascent = f32::from(os2.us_win_ascent());
+        let descent = f32::from(os2.us_win_descent());
+        if let Some(ppem) = printer_ppem {
+          let units = f32::from(face.head().ok()?.units_per_em());
+          if units <= 0.0 {
+            return None;
+          }
           (
-            f32::from(os2.us_win_ascent()),
-            f32::from(os2.us_win_descent()),
+            (ascent * ppem / units).round(),
+            (descent * ppem / units).round(),
           )
-        });
+        } else {
+          (ascent, descent)
+        }
+      };
       let height = ascent + descent;
       (height > 0.0).then(|| ascent / height)
     })?
@@ -1222,7 +1369,10 @@ impl TextMetrics {
     }
 
     let runs = self.fonts.shape_text_runs(text, style)?;
-    let shaped = shaped_text_from_runs(runs, |font_id| self.fonts.font_face_data(font_id))?;
+    let mut shaped = shaped_text_from_runs(runs, |font_id| self.fonts.font_face_data(font_id))?;
+    if style.spreadsheet_emoji_selector_glyphs() && style.horizontal_scale() == 1.0 {
+      self.realize_spreadsheet_emoji_printer_advances(text, &mut shaped);
+    }
     let shaped = wordprocessingml_synthetic_bold_advances(text, shaped, style);
     let shaped = if let Some(device) = style.wordprocessing_kashida() {
       kashida::realize_device(
@@ -1237,6 +1387,34 @@ impl TextMetrics {
       shaped
     };
     Some(kashida::expand(shaped, style))
+  }
+
+  fn realize_spreadsheet_emoji_printer_advances(&mut self, text: &str, shaped: &mut ShapedText) {
+    let dpi = crate::units::OFFICE_FIXED_OUTPUT_DPI;
+    let dot = crate::units::POINTS_PER_INCH / dpi;
+    for glyph in &mut shaped.glyphs {
+      if glyph.x_advance_em <= 0.0 || text.get(glyph.text_range.clone()) == Some("\u{fe0f}") {
+        continue;
+      }
+      let advance = gdi_device_ppem(glyph.font_size_pt, dpi).and_then(|ppem| {
+        self.gdi_hinting_instances.advances(
+          &shaped.font_faces[glyph.font_index],
+          glyph.glyph_id,
+          ppem,
+          GdiTextHintingTarget::Mono,
+        )
+      });
+      let dots = advance.map_or(
+        glyph.x_advance_em * glyph.font_size_pt / dot,
+        |(_, hinted)| hinted,
+      );
+      glyph.x_advance_em = dots.round() * dot / glyph.font_size_pt;
+    }
+    shaped.width_pt = shaped
+      .glyphs
+      .iter()
+      .map(|glyph| glyph.x_advance_em * glyph.font_size_pt)
+      .sum();
   }
 
   /// GDI's upright CJK origin relative to the rotated horizontal baseline.
@@ -1416,39 +1594,13 @@ impl TextMetrics {
     let mut advances = vec![None; character_indices.len()];
     for (glyph, character_index) in shaped.glyphs.iter().zip(character_indices) {
       let face = shaped.font_faces.get(glyph.font_index)?;
-      let font = FontRef::from_index(face.data.as_ref(), face.index).ok()?;
-      let ppem = gdi_device_ppem(glyph.font_size_pt, device_dpi)?;
-      let glyph_index = usize::try_from(glyph.glyph_id).ok()?;
-      let advance_pt = font
-        .hdmx()
-        .ok()
-        .and_then(|table| table.record_for_size(ppem))
-        .and_then(|record| record.widths().get(glyph_index).copied())
-        .map(|width_px| gdi_device_advance_pt(width_px, device_dpi))
-        .or_else(|| {
-          gdi_scaled_device_advance_pt(glyph.x_advance_em * glyph.font_size_pt, device_dpi)
-        })?;
-      advances[character_index] = Some(advance_pt);
+      advances[character_index] = Some(gdi_device_glyph_advance_pt(glyph, face, device_dpi)?);
     }
 
     advances
       .into_iter()
       .collect::<Option<Vec<_>>>()
       .map(Arc::from)
-  }
-
-  /// Returns Excel's unrotated fixed-output character advances.
-  ///
-  /// Native plain, inline and single-portion rich text share the printer
-  /// glyph metrics. Rounding the unhinted outline is insufficient: TrueType
-  /// instructions can change an advance by several device pixels. Reuse the
-  /// classic printer hinter used for complete string extents instead.
-  pub(crate) fn excel_unrotated_character_advances_pt(
-    &mut self,
-    text: &str,
-    style: &(impl FontStyleRef + ?Sized),
-  ) -> Option<Arc<[f32]>> {
-    self.gdi_printer_character_advances_pt(text, style)
   }
 
   /// Ideal and GDI Natural metrics for simple Word line-service characters.
@@ -1556,18 +1708,12 @@ impl TextMetrics {
     }
     let shaped = self.shape_text(text, style)?;
     let indices = one_glyph_per_character_indices(text, &shaped.glyphs)?;
-    let face = shaped.font_faces.first()?;
     // Script segmentation can retain several references to one physical
     // face (Cyrillic text, space, numero sign and digits). Those are one
     // DrawingML font run, so they must share the same fractional carry.
+    let face = shaped.single_physical_face()?;
     if (face.synthetic_bold && (!allow_synthetic_bold || !style.wordprocessingml_font_slots()))
       || face.synthetic_italic
-      || shaped.font_faces.iter().any(|other| {
-        other.index != face.index
-          || other.synthetic_bold != face.synthetic_bold
-          || other.synthetic_italic != face.synthetic_italic
-          || !Arc::ptr_eq(&other.data, &face.data)
-      })
     {
       return None;
     }
@@ -1625,9 +1771,9 @@ impl TextMetrics {
     self.gdi_bold_outlines.get(face, glyph)
   }
 
-  /// Classic printer advances for ordinary cell text.
-  /// Hinting instances and glyph metrics remain local to this TextMetrics.
-  pub(crate) fn gdi_printer_character_advances_pt(
+  /// Excel's unrotated text uses hinted printer advances. A synthesized bold
+  /// glyph gains one device dot even when its neighbours use a real bold face.
+  pub(crate) fn excel_unrotated_character_advances_pt(
     &mut self,
     text: &str,
     style: &(impl FontStyleRef + ?Sized),
@@ -1640,15 +1786,16 @@ impl TextMetrics {
     }
 
     let shaped = self.shape_text(text, style)?;
-    if shaped.font_faces.iter().any(|face| face.synthetic_bold) {
-      return None;
-    }
     let character_indices = one_glyph_per_character_indices(text, &shaped.glyphs)?;
     let dpi = crate::units::OFFICE_FIXED_OUTPUT_DPI;
     let pixel_pt = crate::units::POINTS_PER_INCH / dpi;
     let mut advances = vec![None; character_indices.len()];
     for (glyph, character_index) in shaped.glyphs.iter().zip(character_indices) {
       let face = shaped.font_faces.get(glyph.font_index)?;
+      if face.synthetic_bold {
+        advances[character_index] = Some(gdi_device_glyph_advance_pt(glyph, face, dpi)? + pixel_pt);
+        continue;
+      }
       let ppem = gdi_device_ppem(glyph.font_size_pt, dpi)?;
       let (_, hinted) = self.gdi_hinting_instances.advances(
         face,
@@ -1688,12 +1835,27 @@ impl TextMetrics {
     if text.is_empty() {
       return 0.0;
     }
+    let latin = text.is_ascii()
+      || text
+        .chars()
+        .all(|c| matches!(c.script(), Script::Latin | Script::Common));
+    let rtl_script = (!latin)
+      .then(|| {
+        text
+          .chars()
+          .map(|c| c.script())
+          .find(|script| matches!(script, Script::Hebrew | Script::Arabic))
+      })
+      .flatten()
+      .filter(|&script| {
+        text.chars().all(|c| {
+          let current = c.script();
+          current == script || matches!(current, Script::Latin | Script::Common | Script::Inherited)
+        })
+      });
     if style.symbol_font_family.is_some()
       || style.semantic_character_advances_pt.is_some()
-      || !(text.is_ascii()
-        || text
-          .chars()
-          .all(|c| matches!(c.script(), Script::Latin | Script::Common)))
+      || !(latin || rtl_script.is_some())
     {
       return self.measure_text(text, style);
     }
@@ -1710,12 +1872,35 @@ impl TextMetrics {
     }
     // Wrapping and word placement use the same master grid. PDF glyph
     // positions subsequently round those word origins to printer dots.
-    let width = self
-      .powerpoint_text_paint_advances_pt(text, 0, style, &mut Default::default())
-      .map_or_else(
-        || self.measure_text(text, style),
-        |a| a.master_width_steps as f32 / POWERPOINT_TEXT_STEPS_PER_POINT,
-      );
+    let width = if let Some(script) = rtl_script
+      && style.character_spacing_pt == 0.0
+      && style.horizontal_scale.unwrap_or(1.0) == 1.0
+      && !style.small_caps
+    {
+      // Fit shaped RTL words at the layout em. Arabic uses the same
+      // compatLnSpc-dependent width grid as the ordinary text formatter.
+      let em = powerpoint_master_grid(nominal);
+      let fractional = script == Script::Arabic && self.powerpoint_fractional_advances;
+      self.shape_text(text, style).map(|shaped| {
+        shaped
+          .glyphs
+          .iter()
+          .map(|glyph| {
+            let advance = glyph.x_advance_em * em;
+            if fractional {
+              (advance * POWERPOINT_TEXT_STEPS_PER_POINT).round() / POWERPOINT_TEXT_STEPS_PER_POINT
+            } else {
+              powerpoint_master_grid(advance)
+            }
+          })
+          .sum()
+      })
+    } else {
+      self
+        .powerpoint_text_paint_advances_pt(text, 0, style, &mut Default::default())
+        .map(|a| a.master_width_steps as f32 / POWERPOINT_TEXT_STEPS_PER_POINT)
+    }
+    .unwrap_or_else(|| self.measure_text(text, style));
     self
       .powerpoint_wrap_widths
       .entry(key)
@@ -1740,6 +1925,7 @@ impl TextMetrics {
       style,
       cursor,
       std::iter::once(text),
+      PowerPointAdvanceGrid::Printer,
     )
   }
 
@@ -1750,11 +1936,14 @@ impl TextMetrics {
     style: &crate::model::TextStyle,
     cursor: &mut PowerPointTextAdvanceCursor,
     portions: impl ExactSizeIterator<Item = &'a str>,
+    grid: PowerPointAdvanceGrid,
   ) -> Option<PowerPointTextAdvances> {
     let tracking = style.character_spacing_pt;
-    if style.small_caps
+    let small_caps_em = style
+      .powerpoint_small_caps_nominal_size_pt()
+      .map(|em| (em, crate::units::quantize_points_to_office_print_grid(em)));
+    if (style.small_caps && (small_caps_em.is_none() || tracking != 0.0))
       || !tracking.is_finite()
-      || (tracking != 0.0 && style.drawingml_text_static3d.is_none())
       || style.horizontal_scale.unwrap_or(1.0) != 1.0
     {
       return None;
@@ -1787,7 +1976,11 @@ impl TextMetrics {
     } else {
       None
     };
-    let font = shaped.font_faces.first()?;
+    let font = if style.small_caps {
+      shaped.single_physical_face()?
+    } else {
+      shaped.font_faces.first()?
+    };
     if font.synthetic_italic {
       return None;
     }
@@ -1797,25 +1990,25 @@ impl TextMetrics {
     let nominal = style
       .drawingml_nominal_font_size_pt
       .unwrap_or(style.font_size_pt);
-    let master_step = 1.0 / 8.0;
-    let master_em = (nominal / master_step).round() * master_step;
+    let master_em = powerpoint_master_grid(nominal);
     // The master measures widths on eighths of a point and pair kerning on
     // a 1/200 pt grid in the PowerPoint text range.
     const STEPS_PER_DOT: i64 = 24;
     const PRINTER_DOT: f32 = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
     let nearest_dot = |steps: i64| (steps + STEPS_PER_DOT / 2).div_euclid(STEPS_PER_DOT);
     let tracking_steps = (tracking * POWERPOINT_TEXT_STEPS_PER_POINT).round() as i64;
-    // PowerPoint's character spacing precedes the accumulation of word
-    // origins. Its printer adjustment rounds exact half dots toward zero.
+    // Ordinary printed text rounds signed half dots away from zero.
+    // The static 3-D text recorder rounds them toward zero.
+    let rounding_bias = STEPS_PER_DOT / 2 - i64::from(style.drawingml_text_static3d.is_some());
     let tracking_dots =
-      tracking_steps.signum() * ((tracking_steps.abs() + STEPS_PER_DOT / 2 - 1) / STEPS_PER_DOT);
+      tracking_steps.signum() * ((tracking_steps.abs() + rounding_bias) / STEPS_PER_DOT);
     let mut cells = text
       .char_indices()
       .zip(&shaped.glyphs)
       .enumerate()
       .map(|(i, ((start, character), glyph))| {
         if glyph.text_range != (start..start + character.len_utf8())
-          || glyph.font_index != 0
+          || (small_caps_em.is_none() && glyph.font_index != 0)
           || glyph.y_offset_em != 0.0
           || (tracking != 0.0 && glyph.x_advance_em <= 0.0)
         {
@@ -1826,12 +2019,26 @@ impl TextMetrics {
         let offset_change = next_offset - glyph.x_offset_em;
         let positioned = glyph.x_advance_em + offset_change - tracking / glyph.font_size_pt;
         let kern = (positioned * units).round() - width;
+        // Small caps fit the line at the scaled authored em. Their rounded
+        // glyph size determines the device cells used for paint.
+        let master_em = small_caps_em
+          .filter(|&(_, printer_em)| character.is_lowercase() && glyph.font_size_pt == printer_em)
+          .map_or(master_em, |(em, _)| em);
         let kern_steps =
           (kern * master_em / units * POWERPOINT_TEXT_STEPS_PER_POINT).round() as i64;
         // The synthetic master glyph gains one font design unit before it
         // snaps to master steps. Its GDI device cell gains one printer dot.
         let master_design = width + f32::from(u8::from(font.synthetic_bold));
-        let master_width = (master_design * master_em / units / master_step).round() * master_step;
+        let width_pt = master_design * master_em / units;
+        // compatLnSpc selects the legacy per-glyph master grid for width as
+        // well as line spacing. The other formatter retains design advances
+        // for both wrapping and placement, with the same printer glyph cells.
+        let master_width =
+          if self.powerpoint_fractional_advances && grid == PowerPointAdvanceGrid::Printer {
+            width_pt
+          } else {
+            powerpoint_master_grid(width_pt)
+          };
         let master_steps = (master_width * POWERPOINT_TEXT_STEPS_PER_POINT).round() as i64
           + kern_steps
           + tracking_steps;
@@ -1856,6 +2063,24 @@ impl TextMetrics {
       .peekable();
     let mut master_cursor = cursor.master_steps;
     let aligned_count = shaped.glyphs.len().checked_sub(trailing_spaces)?;
+    if grid == PowerPointAdvanceGrid::Master {
+      // GFX places WordArt on its path with the master advance cells. Keep
+      // those positions through glyph rotation and apply device rounding
+      // when exporting the transformed outlines.
+      let mut advances = Vec::with_capacity(shaped.glyphs.len());
+      let mut master_width_steps = 0;
+      for (index, cell) in cells.enumerate() {
+        let (_, steps, offset_pt, _) = cell?;
+        advances.push(steps as f32 / POWERPOINT_TEXT_STEPS_PER_POINT - offset_pt);
+        if index < aligned_count {
+          master_width_steps += steps;
+        }
+      }
+      return Some(PowerPointTextAdvances {
+        advances_pt: advances.into(),
+        master_width_steps,
+      });
+    }
     let mut aligned_end = master_cursor;
     let mut printer_cursor = cursor.printer_dots;
     let mut advances = Vec::with_capacity(shaped.glyphs.len());
@@ -1881,8 +2106,16 @@ impl TextMetrics {
           .map_or(0, |(next_dots, next_steps, _, _)| {
             next_dots * STEPS_PER_DOT - next_steps
           });
-        if drift > 3 * STEPS_PER_DOT + STEPS_PER_DOT / 2 {
-          next -= 1;
+        let leading_dots = if font.synthetic_bold {
+          // GDI adds a dot to each synthesized bold cell. PowerPoint can
+          // remove two dots when that width and the accumulated rounding
+          // put the boundary five dots ahead of the master advances.
+          (nearest_dot(drift) - 3).max(0)
+        } else {
+          i64::from(drift > 3 * STEPS_PER_DOT + STEPS_PER_DOT / 2)
+        };
+        if leading_dots > 0 {
+          next -= leading_dots;
         } else if drift + following_drift <= -(5 * STEPS_PER_DOT + STEPS_PER_DOT / 2) {
           next += 1;
         }
@@ -1897,7 +2130,7 @@ impl TextMetrics {
     cursor.master_steps = master_cursor;
     cursor.printer_dots = printer_cursor;
     Some(PowerPointTextAdvances {
-      printer_advances_pt: advances.into(),
+      advances_pt: advances.into(),
       master_width_steps,
     })
   }
@@ -1935,31 +2168,73 @@ impl TextMetrics {
       .map(Arc::from)
   }
 
-  /// Returns the quarter-digit inset of Excel's realized cell font.
+  /// The worksheet text pen aligns the line with printer cells. Within a
+  /// word each outlined glyph advances by whole dots. After a space the
+  /// next word starts at the rounded cumulative typographic position.
+  pub(crate) fn worksheet_wordart_advances(
+    &mut self,
+    text: &str,
+    style: &crate::model::TextStyle,
+  ) -> Option<(f32, Arc<[f32]>)> {
+    let shaped = self.shape_text(text, style)?;
+    if shaped.glyphs.len() != text.chars().count() {
+      return None;
+    }
+    let mut natural = 0.0;
+    let mut painted = 0.0;
+    let mut line_width = 0.0;
+    let mut advances = Vec::with_capacity(shaped.glyphs.len());
+    for ((offset, ch), glyph) in text.char_indices().zip(&shaped.glyphs) {
+      if glyph.text_range != (offset..offset + ch.len_utf8()) {
+        return None;
+      }
+      let width = glyph.x_advance_em * glyph.font_size_pt;
+      let cell = crate::units::quantize_points_to_office_print_grid(width);
+      line_width += cell;
+      natural += width;
+      let next = if ch == ' ' {
+        crate::units::quantize_points_to_office_print_grid(natural)
+      } else {
+        painted + cell
+      };
+      advances.push(next - painted);
+      painted = next;
+    }
+    Some((line_width, advances.into()))
+  }
+
+  /// Returns the largest digit advance of Excel's realized cell font.
   ///
   /// A worksheet reuses this metric for every cell and continuation page.
   /// Cache it by the same complete font/shaping key as natural text widths,
   /// rather than shaping the ten digits again for each cell.
-  pub(crate) fn excel_cell_text_inset_pt(
+  pub(crate) fn excel_cell_digit_width_pt(
     &mut self,
     style: &(impl FontStyleRef + ?Sized),
   ) -> Option<f32> {
     let style_index = self.measure_style_index(style);
     let cacheable = style.kashida_expansions().is_empty();
-    if cacheable && let Some(inset) = self.excel_cell_text_insets.get(&style_index) {
-      return *inset;
+    if cacheable && let Some(width) = self.excel_cell_digit_widths.get(&style_index) {
+      return *width;
     }
-    let inset = self
+    let width = self
       .excel_outline_character_advances_pt("0123456789", style)
-      .map(|advances| {
-        let dot = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
-        let digit_dots = advances.iter().copied().fold(0.0_f32, f32::max) / dot;
-        (digit_dots / 4.0).ceil() * dot
-      });
+      .map(|advances| advances.iter().copied().fold(0.0_f32, f32::max));
     if cacheable {
-      self.excel_cell_text_insets.insert(style_index, inset);
+      self.excel_cell_digit_widths.insert(style_index, width);
     }
-    inset
+    width
+  }
+
+  /// Returns the quarter-digit inset of Excel's realized cell font.
+  pub(crate) fn excel_cell_text_inset_pt(
+    &mut self,
+    style: &(impl FontStyleRef + ?Sized),
+  ) -> Option<f32> {
+    let dot = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+    self
+      .excel_cell_digit_width_pt(style)
+      .map(|width| (width / (4.0 * dot)).ceil() * dot)
   }
 
   /// The rotated alignment box uses the horizontal printer extent, with
@@ -1971,37 +2246,41 @@ impl TextMetrics {
     style: &(impl FontStyleRef + ?Sized),
   ) -> Option<(f32, f32)> {
     let pixel = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
-    let extent = |metrics: &mut Self, text: &str| {
-      let advances = metrics.gdi_device_character_advances_pt(
-        text,
-        style,
-        crate::units::OFFICE_FIXED_OUTPUT_DPI,
-      )?;
-      let shaped = metrics.shape_text(text, style)?;
-      let indices = one_glyph_per_character_indices(text, &shaped.glyphs)?;
-      let mut width = advances.iter().sum::<f32>();
-      for glyph in &shaped.glyphs {
-        if shaped.font_faces.get(glyph.font_index)?.synthetic_bold {
-          width += pixel;
-        }
-      }
-      (indices.len() == advances.len()).then_some(width)
-    };
-    let width = extent(self, text)?;
-    let digit = extent(self, "0")?;
+    let width =
+      self.excel_gdi_text_extent_pt(text, style, crate::units::OFFICE_FIXED_OUTPUT_DPI)?;
+    let digit = self.excel_gdi_text_extent_pt("0", style, crate::units::OFFICE_FIXED_OUTPUT_DPI)?;
     let padding = (2.0 * ((digit / pixel).round() / 4.0).ceil() + 1.0) * pixel;
     Some((width, padding))
+  }
+
+  pub(crate) fn excel_gdi_text_extent_pt(
+    &mut self,
+    text: &str,
+    style: &(impl FontStyleRef + ?Sized),
+    dpi: f32,
+  ) -> Option<f32> {
+    let advances = self.gdi_device_character_advances_pt(text, style, dpi)?;
+    let shaped = self.shape_text(text, style)?;
+    let pixel = crate::units::POINTS_PER_INCH / dpi;
+    let mut width = advances.iter().sum::<f32>();
+    for glyph in &shaped.glyphs {
+      if shaped.font_faces.get(glyph.font_index)?.synthetic_bold {
+        width += pixel;
+      }
+    }
+    Some(width)
   }
 
   /// Excel projects the integer advances of a slanted printer-font run onto
   /// the device grid before emitting its PDF/XPS glyph positions. Off-axis
   /// fonts retain fractional outline widths instead of horizontal hdmx widths.
-  pub(crate) fn excel_rotated_character_advances_pt(
+  pub(crate) fn excel_oblique_text_layout(
     &mut self,
     text: &str,
     style: &(impl FontStyleRef + ?Sized),
     degrees: f32,
-  ) -> Option<Arc<[f32]>> {
+    edit_after_break: bool,
+  ) -> Option<ExcelObliqueTextLayout> {
     let angle = degrees.abs() % 90.0;
     if !angle.is_finite() || angle <= f32::EPSILON {
       return None;
@@ -2010,6 +2289,7 @@ impl TextMetrics {
     let shaped = self.shape_text(text, style)?;
     let indices = one_glyph_per_character_indices(text, &shaped.glyphs)?;
     let mut widths = vec![0.0_f64; indices.len()];
+    let mut extent_dots = 0.0_f64;
     for (glyph, index) in shaped.glyphs.iter().zip(indices) {
       let face = shaped.font_faces.get(glyph.font_index)?;
       // GDI's off-axis ABC widths use sixteenth-pixel outline advances and
@@ -2017,7 +2297,9 @@ impl TextMetrics {
       // printer-DC controls distinguish this from integer hinted widths.
       let ppem = (glyph.font_size_pt * dpi / crate::units::POINTS_PER_INCH).round();
       let natural = glyph.x_advance_em as f64 * ppem as f64;
-      widths[index] = (natural * 16.0).ceil() / 16.0 + if face.synthetic_bold { 1.0 } else { 0.0 };
+      let overhang = if face.synthetic_bold { 1.0 } else { 0.0 };
+      extent_dots += natural + overhang;
+      widths[index] = (natural * 16.0).ceil() / 16.0 + overhang;
     }
     let (sin, cos) = angle.to_radians().sin_cos();
     let mut cumulative = 0.0_f64;
@@ -2025,10 +2307,18 @@ impl TextMetrics {
     let advances = widths
       .into_iter()
       .map(|width| {
-        cumulative += width;
-        let rounded = cumulative.round();
-        let advance = (rounded - previous) as f32;
-        previous = rounded;
+        let advance = if edit_after_break {
+          // An edit portion following the retained zero-advance LF uses
+          // individually truncated device advances. The XPS indices for
+          // Calibri World, Hell and repeated letters expose the difference.
+          width.floor() as f32
+        } else {
+          cumulative += width;
+          let rounded = cumulative.round();
+          let advance = (rounded - previous) as f32;
+          previous = rounded;
+          advance
+        };
         let x = (advance * cos).trunc();
         let y = (advance * sin).trunc();
         // Office's XPS Indices expose fifth-pixel distances after the
@@ -2038,7 +2328,10 @@ impl TextMetrics {
         projected * crate::units::POINTS_PER_INCH / dpi
       })
       .collect::<Vec<_>>();
-    Some(Arc::from(advances))
+    Some(ExcelObliqueTextLayout {
+      extent_dots: extent_dots.round() as f32,
+      advances_pt: Arc::from(advances),
+    })
   }
 
   /// Returns both the shaped and unpositioned GDI-compatible hinted extents.
@@ -2736,7 +3029,7 @@ fn rotated_cell_font_metrics(
     let font_size = style
       .automatic_escapement_font_sizes_pt()
       .map_or_else(|| style.font_size_pt(), |sizes| sizes.0);
-    let padding = font_size / 64.0;
+    let padding = font_size * GDI_ROTATED_FONT_EM_PADDING;
     metrics.ascent_pt += padding;
     metrics.descent_pt += padding;
     metrics.windows_line_height_pt += padding * 2.0;
@@ -2939,6 +3232,23 @@ fn text_vertical_metrics_from_font_metrics(
 fn gdi_device_ppem(font_size_pt: f32, device_dpi: f32) -> Option<u8> {
   let ppem = (font_size_pt * device_dpi / crate::units::POINTS_PER_INCH).round();
   (ppem.is_finite() && (1.0..=f32::from(u8::MAX)).contains(&ppem)).then_some(ppem as u8)
+}
+
+fn gdi_device_glyph_advance_pt(
+  glyph: &ShapedGlyph,
+  face: &FontFaceData,
+  device_dpi: f32,
+) -> Option<f32> {
+  let font = FontRef::from_index(face.data.as_ref(), face.index).ok()?;
+  let ppem = gdi_device_ppem(glyph.font_size_pt, device_dpi)?;
+  let glyph_index = usize::try_from(glyph.glyph_id).ok()?;
+  font
+    .hdmx()
+    .ok()
+    .and_then(|table| table.record_for_size(ppem))
+    .and_then(|record| record.widths().get(glyph_index).copied())
+    .map(|width_px| gdi_device_advance_pt(width_px, device_dpi))
+    .or_else(|| gdi_scaled_device_advance_pt(glyph.x_advance_em * glyph.font_size_pt, device_dpi))
 }
 
 fn gdi_device_advance_pt(width_px: u8, device_dpi: f32) -> f32 {
@@ -4627,7 +4937,7 @@ mod tests {
           .powerpoint_text_paint_advances_pt("Score", 0, &style, &mut Default::default())
           .unwrap();
         assert_eq!(
-          (paint.printer_advances_pt.iter().sum::<f32>() / 0.12).round() as i32,
+          (paint.advances_pt.iter().sum::<f32>() / 0.12).round() as i32,
           dots
         );
       }
@@ -4807,8 +5117,9 @@ mod tests {
       };
       for sign in [-1.0, 1.0] {
         let advances = metrics
-          .excel_rotated_character_advances_pt("CCCCCCCCCC", &style, angle * sign)
-          .expect("simple slanted run");
+          .excel_oblique_text_layout("CCCCCCCCCC", &style, angle * sign, false)
+          .expect("simple slanted run")
+          .advances_pt;
         for (index, advance) in advances.iter().enumerate() {
           assert!(
             (advance - expected[index % 2]).abs() < 0.0001,
@@ -4818,7 +5129,7 @@ mod tests {
       }
       assert!(
         metrics
-          .excel_rotated_character_advances_pt("CC", &style, 90.0)
+          .excel_oblique_text_layout("CC", &style, 90.0, false)
           .is_none()
       );
     }

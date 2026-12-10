@@ -1,3 +1,5 @@
+use rustc_hash::FxHashMap;
+
 use crate::calc::numeric::{KahanSum, approx_floor, approx_sub, kahan_sum};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,31 +86,23 @@ pub fn mode_slice(values: &[f64]) -> Option<f64> {
 }
 
 pub fn mode_ms_values(values: &[f64]) -> Option<Vec<f64>> {
-  let mut counts: Vec<(f64, usize)> = Vec::new();
-  for value in values {
-    if let Some((_, count)) = counts
-      .iter_mut()
-      .find(|(candidate, _)| *candidate == *value)
-    {
-      *count += 1;
-    } else {
-      counts.push((*value, 1));
-    }
+  let key = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
+  let mut counts = FxHashMap::<u64, usize>::default();
+  let mut max_count = 0;
+  for &value in values.iter().filter(|value| !value.is_nan()) {
+    let count = counts.entry(key(value)).or_default();
+    *count += 1;
+    max_count = max_count.max(*count);
   }
-  let max_count = counts.iter().map(|(_, count)| *count).max().unwrap_or(0);
   if max_count <= 1 {
     return None;
   }
   let mut modes = Vec::new();
-  for value in values {
-    if modes.iter().any(|mode| mode == value) {
-      continue;
-    }
-    if counts
-      .iter()
-      .any(|(candidate, count)| *candidate == *value && *count == max_count)
-    {
-      modes.push(*value);
+  for &value in values.iter().filter(|value| !value.is_nan()) {
+    let key = key(value);
+    if counts.get(&key) == Some(&max_count) {
+      modes.push(value);
+      counts.remove(&key);
     }
   }
   Some(modes)

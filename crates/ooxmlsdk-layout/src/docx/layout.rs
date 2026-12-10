@@ -9397,7 +9397,7 @@ fn finish_docx_drawing_effect_pass(
       || matches!(&items[content_start..], [PageItem::Image(_)]))
     && matches!(host.effects, Some(common::DrawingEffectSource::List { .. }));
   if host.wordprocessing_shape_host || (picture_host && host.static3d.is_none()) {
-    common::drawingml_image_effects::use_word_shape_glow_profile(&mut effects);
+    common::drawingml_image_effects::use_office_finite_glow_profile(&mut effects);
   }
   common::drawingml_image_effects::rotate_container_with_shape(
     &mut effects,
@@ -10808,7 +10808,7 @@ fn finish_docx_drawing_effect_pass(
       // The picture constructor uses the same local alphaOutset(R/2) and
       // colored Gaussian(R/2) nodes as Word shapes. Project this completed
       // graph; the generic square-spread profile is not its source mask.
-      common::drawingml_image_effects::use_word_shape_glow_profile(&mut glow);
+      common::drawingml_image_effects::use_office_finite_glow_profile(&mut glow);
       common::drawingml_image_effects::scale_container_pixel_lengths(
         &mut glow,
         raster.pixels_per_point / (96.0 / 72.0),
@@ -11461,7 +11461,7 @@ fn finish_docx_drawing_effect_pass(
   };
   let preblended_wordprocessing_shape_glow = wordprocessing_shape_glow_surface_bounds.is_some();
   if preblended_wordprocessing_shape_glow || preassociated_wordprocessing_shape_shadow {
-    associate_wordprocessing_effect_rgb_with_black_matte(&mut raster.image);
+    common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut raster.image);
   }
   let mut png = Cursor::new(Vec::new());
   if PngEncoder::new(&mut png)
@@ -12892,22 +12892,6 @@ fn wordprocessing_shape_glow_effect_surface_axis_scale(
   }
 }
 
-fn associate_wordprocessing_effect_rgb_with_black_matte(image: &mut image::RgbaImage) {
-  // Direct2D effect targets carry premultiplied color. Word writes that color
-  // plane beside the unchanged soft mask and records `/Matte [0 0 0]` on the
-  // SMask: the independently accepted WPG/WPS glow controls and the WPS
-  // outer-shadow color matrix all retain A as the soft-mask plane while RGB
-  // follows the resolved effect color times A. Preserve those two observed
-  // planes; the PDF writer installs the matching Matte marker so consumers
-  // remove the association before compositing.
-  for pixel in image.pixels_mut() {
-    let alpha = u16::from(pixel.0[3]);
-    for channel in &mut pixel.0[..3] {
-      *channel = (u16::from(*channel) * alpha / 255) as u8;
-    }
-  }
-}
-
 fn finish_docx_group_effects(
   items: &mut Vec<PageItem>,
   content_start: usize,
@@ -13064,7 +13048,7 @@ fn finish_docx_group_effects(
     alpha_outset_surface_scale,
   );
   if preblended_pdf_glow {
-    associate_wordprocessing_effect_rgb_with_black_matte(&mut raster.image);
+    common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut raster.image);
   }
   let mut png = Cursor::new(Vec::new());
   if PngEncoder::new(&mut png)
@@ -13470,6 +13454,7 @@ fn inline_shape_tiled_texture_rect(
       width: common::Pt(width),
       height: common::Pt(height),
     },
+    raster_sample_size: None,
     origin: common_point(
       first.x_pt - first.crop.left * width,
       first.y_pt - first.crop.top * height,
@@ -16627,8 +16612,12 @@ impl<'a> RootFrameLayout<'a> {
       last_page_index: &mut self.last_line_number_page_index,
       text_metrics: &mut self.text_metrics,
     };
-    for page_index in frame_start.page_index..completed_end {
-      let page = &mut self.pages[page_index];
+    for (page_index, page) in self
+      .pages
+      .iter_mut()
+      .enumerate()
+      .skip(frame_start.page_index)
+    {
       let item_start = if page_index == frame_start.page_index {
         start_index
       } else {
@@ -21444,7 +21433,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         // black-associated RGB plane plus its unchanged A8 soft mask. The
         // dedicated PDF raster owner preserves those samples and writes the
         // required `/Matte [0 0 0]`; ordinary PNG owners remain straight RGBA.
-        associate_wordprocessing_effect_rgb_with_black_matte(&mut raster.image);
+        common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut raster.image);
       }
       if source_plane == WordprocessingStatic3dSourcePlane::FixedOutputCoverage {
         return Some(WordprocessingStatic3dCoverage {
@@ -32439,6 +32428,7 @@ fn apply_page_backgrounds(document: &DocxDocument, pages: &mut [Page], frames: &
           width: common::Pt(tile_width),
           height: common::Pt(tile_height),
         },
+        raster_sample_size: None,
         origin: common::Point {
           x: common::Pt(x),
           y: common::Pt(y),
@@ -36738,14 +36728,10 @@ fn effective_floating_table_split_allowed(table: &Table, flow: FlowContext) -> b
   let Some(placement) = table.placement else {
     return table.split_allowed;
   };
-  if matches!(
+  !(matches!(
     placement.vertical_alignment,
     Some(FrameVerticalAlignment::Bottom) | Some(FrameVerticalAlignment::Outside)
-  ) && matches!(placement.vertical_anchor, FrameVerticalAnchor::Margin)
-  {
-    return false;
-  }
-  true
+  ) && matches!(placement.vertical_anchor, FrameVerticalAnchor::Margin))
 }
 
 fn decorate_floating_table_page_bounds(
@@ -37885,7 +37871,11 @@ fn lower_inline_chart_contents(
       &chart.automatic_title,
       &RadialChartStyle {
         layout_profile: ChartLayoutProfile::Word,
+        excel_radial_layout: None,
+        presentation_surface_page: None,
         fixed_output_raster_dpi,
+        worksheet_pattern_offset: None,
+        worksheet_print: None,
         title: chart.title_style.clone(),
         legend: chart.label_style.clone(),
         data_label: chart.data_label_style.clone(),
@@ -37939,7 +37929,7 @@ fn lower_inline_chart_contents(
         data_label_shape_styles: chart.pie_data_label_shape_styles.clone(),
         data_label_image_effects: chart.pie_data_label_image_effects.clone(),
         leader_line_style: chart.leader_line_style.clone(),
-        legend_frame_style: chart.legend_frame_style.clone(),
+        legend_frame_style: chart.legend_frame_style.clone().into(),
         chart_area_style: chart.chart_area_style.clone(),
         plot_area_style: chart.plot_area_style.clone(),
       },
@@ -37952,11 +37942,13 @@ fn lower_inline_chart_contents(
     }
   }
 
-  let Some(mut model) = shared_chart::cartesian_chart_for_host_locales(
+  let Some((mut model, plot_groups)) = shared_chart::cartesian_chart_with_plot_groups(
     chart_space,
-    shared_chart::ChartHostApplication::Wordprocessing,
-    chart.ui_language.as_deref(),
-    chart.format_locale.as_deref(),
+    shared_chart::ChartModelOptions::new(
+      shared_chart::ChartHostApplication::Wordprocessing,
+      chart.ui_language.as_deref(),
+      chart.format_locale.as_deref(),
+    ),
   ) else {
     return lower_generic_inline_chart(chart, x_pt, y_pt, width_pt, height_pt);
   };
@@ -37987,9 +37979,15 @@ fn lower_inline_chart_contents(
       &model,
       &chart.automatic_title,
       &ClusteredColumnStyle {
+        print_scale: 1.0,
         layout_profile: ChartLayoutProfile::Word,
+        plot_groups,
         fixed_output_raster_dpi,
         chartsheet: false,
+        worksheet_category_layout: None,
+        pivot_field_buttons: None,
+        worksheet_pattern_offset: None,
+        excel_2007_chart_defaults: false,
         chart_style_id: shared_chart::chart_style_id(chart_space).unwrap_or(2),
         modern_excel_profile: false,
         stroke_scale: 1.0,
@@ -38001,15 +37999,21 @@ fn lower_inline_chart_contents(
           .is_some_and(|title| title.chart_text.is_some()),
         title_top_adjustment_ratio: 0.0,
         title: chart.title_style.clone(),
+        title_rich_style: None,
         title_fill_color: chart.title_fill_color,
         label: chart.label_style.clone(),
+        table_border: None,
+        table_label_fill: None,
         table_label: chart.table_label_style.clone(),
         legend: chart.label_style.clone(),
+        legend_entry_styles: Default::default(),
         category_axis_title: chart.category_axis_title_style.clone(),
         value_axis_title: chart.value_axis_title_style.clone(),
         additional_axis_titles: chart.additional_axis_title_styles.clone(),
         category_label: chart.category_label_style.clone(),
+        worksheet_scatter_x_label: None,
         value_label: chart.value_label_style.clone(),
+        secondary_value_axis: None,
         series_label: chart.series_label_style.clone(),
         data_label: chart.data_label_style.clone(),
         data_label_styles: chart.data_label_styles.clone(),
@@ -38017,6 +38021,7 @@ fn lower_inline_chart_contents(
         data_label_leader_line_styles: chart.data_label_leader_line_styles.clone(),
         gridline_color: chart.gridline_color,
         value_gridline_width_pt: chart.value_gridline_width_pt,
+        value_major_gridline_stroke: Default::default(),
         planar_axis_strokes: Default::default(),
         axis_line_width_pt: chart.axis_line_width_pt,
         category_axis_line_color: chart.category_axis_line_color,
@@ -38025,6 +38030,10 @@ fn lower_inline_chart_contents(
         category_minor_gridline: chart.category_minor_gridline,
         value_minor_gridline: chart.value_minor_gridline.clone(),
         category_major_gridline_stroke: chart.category_major_gridline_stroke.clone(),
+        category_minor_gridline_stroke: None,
+        worksheet_3d_print: None,
+        worksheet_plot_surface: None,
+        worksheet_series_axis: None,
         series_axis_strokes: chart.series_axis_strokes.clone(),
         series_colors: chart.series_colors.clone(),
         series_point_colors: chart.series_point_colors.clone(),
@@ -38041,13 +38050,15 @@ fn lower_inline_chart_contents(
         series_point_effect_styles: chart.series_point_effect_styles.clone(),
         series_point_marker_effect_styles: chart.series_point_marker_effect_styles.clone(),
         trendline_styles: chart.trendline_styles.clone(),
+        trendline_label_styles: Vec::new(),
         error_bar_styles: chart.error_bar_styles.clone(),
         group_decoration_styles: chart.group_decoration_styles.clone(),
         series_point_styles: chart.series_point_styles.clone(),
         surface_band_colors: chart.surface_band_colors.clone(),
         surface_band_styles: chart.surface_band_styles.clone(),
         data_label_fill_colors: chart.data_label_fill_colors.clone(),
-        legend_frame_style: chart.legend_frame_style.clone(),
+        data_label_shape_styles: Vec::new(),
+        legend_frame_style: chart.legend_frame_style.clone().into(),
         chart_area_style: chart.chart_area_style.clone(),
         plot_area_style: chart.plot_area_style.clone(),
         floor_style: chart.floor_style.clone(),
@@ -56316,9 +56327,14 @@ fn apply_shape_text_warp(
     let y = device(top_twips) - parent_y;
     let width = device(right_twips) - device(left_twips);
     let height = (device(bottom_twips) - device(top_twips)).max(1.0);
-    if let Some(paths) =
-      common::drawingml_text_warp::follow_path_device_paths(preset, x, y, width, height)
-      && let [path] = paths.as_slice()
+    if let Some(paths) = common::drawingml_text_warp::follow_path_device_paths(
+      preset,
+      f64::from(x),
+      f64::from(y),
+      f64::from(width),
+      f64::from(height),
+      common::drawingml_custom_geometry::ArcSubdivision::EqualQuadrants,
+    ) && let [path] = paths.as_slice()
       && let Some((mut follow_path, fitted)) = common::TextFollowPath::fit_device_path(
         &path.commands,
         kurbo::Rect::new(
@@ -80069,13 +80085,16 @@ fn paragraph_alignment_retained_rtl_tails(
     // Reuse completed source cursors and physical owners, before removing
     // margin numbering; neither glyph coordinates nor story type identify
     // this distinction. Device-justified/tab tails keep their own policy.
-    for index in fragment.item_start..fragment.item_end.min(page.items.len()) {
-      if let Some(key) = paragraph_item_alignment_line(
-        &page.items[index],
-        index - frame.item_start,
-        text_metrics,
-        coordinates,
-      ) && !retained.iter().any(|previous| previous.matches(key))
+    for (index, item) in page
+      .items
+      .iter()
+      .enumerate()
+      .take(fragment.item_end)
+      .skip(fragment.item_start)
+    {
+      if let Some(key) =
+        paragraph_item_alignment_line(item, index - frame.item_start, text_metrics, coordinates)
+        && !retained.iter().any(|previous| previous.matches(key))
       {
         retained.push(key);
       }
@@ -80098,14 +80117,16 @@ fn paragraph_alignment_line_rights(
     .iter()
     .filter(|fragment| fragment.page_index == frame.page_index)
   {
-    for index in fragment.item_start.max(frame.item_start)..fragment.item_end.min(page.items.len())
+    for (index, item) in page
+      .items
+      .iter()
+      .enumerate()
+      .take(fragment.item_end)
+      .skip(fragment.item_start.max(frame.item_start))
     {
-      let Some(key) = paragraph_item_alignment_line(
-        &page.items[index],
-        index - frame.item_start,
-        text_metrics,
-        coordinates,
-      ) else {
+      let Some(key) =
+        paragraph_item_alignment_line(item, index - frame.item_start, text_metrics, coordinates)
+      else {
         continue;
       };
       if rights
@@ -80909,13 +80930,6 @@ fn remap_bidi_tab_boundaries(
 }
 
 fn attach_arabic_line_shaping_context(items: &mut [PageItem], logical_indices: &[usize]) {
-  use icu_properties::{
-    CodePointMapData,
-    props::{JoiningType, Script},
-  };
-
-  let joining = CodePointMapData::<JoiningType>::new();
-  let scripts = CodePointMapData::<Script>::new();
   let mut contexts = logical_indices
     .iter()
     .map(|&index| match &items[index] {
@@ -80945,29 +80959,7 @@ fn attach_arabic_line_shaping_context(items: &mut [PageItem], logical_indices: &
     let (PageItem::Text(left), PageItem::Text(right)) = (&items[pair[0]], &items[pair[1]]) else {
       continue;
     };
-    let previous = left
-      .text
-      .chars()
-      .rev()
-      .find(|&ch| joining.get(ch) != JoiningType::Transparent);
-    let next = right
-      .text
-      .chars()
-      .find(|&ch| joining.get(ch) != JoiningType::Transparent);
-    let (Some(previous), Some(next)) = (previous, next) else {
-      continue;
-    };
-    if (scripts.get(previous) == Script::Arabic || scripts.get(next) == Script::Arabic)
-      && crate::fonts::arabic_shaping_properties_match(&left.style, &right.style)
-      && matches!(
-        joining.get(previous),
-        JoiningType::DualJoining | JoiningType::LeftJoining | JoiningType::JoinCausing
-      )
-      && matches!(
-        joining.get(next),
-        JoiningType::DualJoining | JoiningType::RightJoining | JoiningType::JoinCausing
-      )
-    {
+    if crate::fonts::arabic_text_runs_join((&left.text, &left.style), (&right.text, &right.style)) {
       contexts[position].after = Arc::from(right.text.as_str());
       contexts[position + 1].before = Arc::from(left.text.as_str());
       contexts[position].leading_marks_only = false;
@@ -96738,6 +96730,7 @@ mod tests {
               width: common::Pt(12.0),
               height: common::Pt(12.0),
             },
+            raster_sample_size: None,
             origin: bounds.origin,
             blip_compression_state: common::BlipCompressionState::NotApplicable,
           }))
@@ -111261,7 +111254,7 @@ mod tests {
       _ => image::Rgba([17, 33, 65, 255]),
     });
 
-    associate_wordprocessing_effect_rgb_with_black_matte(&mut image);
+    common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut image);
 
     assert_eq!(image.get_pixel(0, 0).0, [128, 72, 2, 128]);
     assert_eq!(image.get_pixel(1, 0).0, [0, 0, 0, 0]);

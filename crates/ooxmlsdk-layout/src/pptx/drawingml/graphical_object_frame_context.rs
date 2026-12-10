@@ -60,21 +60,22 @@ impl GraphicalObjectFrameContext {
     let id = ole
       .and_then(|object| object.id.as_ref())
       .or_else(|| fallback.and_then(|object| object.id.as_ref()));
-    let record = graphic_data_record(graphic_data, kind, slide_persist, ole, id);
-    shape.set_graphic_data_record(record);
-    if kind == GraphicDataKind::Ole
+    let mut record = graphic_data_record(graphic_data, kind, slide_persist, ole, id);
+    if let Some(ole) = record.ole_object.as_mut()
       && shape.picture.is_none()
       && let Some(picture) = selected
         .and_then(|object| object.picture.as_deref())
         .or_else(|| fallback.and_then(|object| object.picture.as_deref()))
       && let Some(preview) = picture_record(picture, slide_persist)
     {
+      ole.drawingml_preview = preview.image_resource.is_some();
       shape.picture = Some(preview);
       // The fallback p:pic is the complete static representation, not just
       // an image relationship. Its outline/fill/effects are visible in
       // Office fixed output (for example an OLE preview selection border).
       crate::pptx::shape_group_context::apply_shape_properties(shape, &picture.shape_properties);
     }
+    shape.set_graphic_data_record(record);
     if kind == GraphicDataKind::Model3D
       && shape.picture.is_none()
       && let Some(preview) = model3d_preview_picture(graphic_data, slide_persist)
@@ -195,6 +196,7 @@ fn graphic_data_record(
         .show_as_icon
         .as_ref()
         .is_some_and(|value| value.as_bool()),
+      drawingml_preview: false,
       ole_object_choice: ole_object.ole_object_choice.clone(),
     });
     if let Some(relationship_id) = relationship_id {
@@ -238,6 +240,7 @@ fn model3d_preview_picture(
     blip_choices: blip.blip_choice.iter().map(model3d_blip_choice).collect(),
     image_resource,
     empty_blip_fill: false,
+    null_embed: false,
   })
 }
 
@@ -284,5 +287,6 @@ fn picture_record(picture: &p::Picture, slide_persist: &SlidePersist) -> Option<
     blip_choices: blip.blip_choice.clone(),
     image_resource,
     empty_blip_fill,
+    null_embed: false,
   })
 }

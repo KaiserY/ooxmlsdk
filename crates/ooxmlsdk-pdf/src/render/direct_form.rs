@@ -11,6 +11,7 @@ use crate::error::{PdfError, Result};
 struct DirectForm {
   id: Ref,
   bounds: [f32; 4],
+  matrix: Option<[f32; 6]>,
   content: Vec<u8>,
   resources: PageResources,
   compress: bool,
@@ -40,6 +41,7 @@ impl DirectFormSet {
     &mut self,
     id: Ref,
     bounds: [f32; 4],
+    matrix: Option<[f32; 6]>,
     content: Vec<u8>,
     resources: PageResources,
     compress: bool,
@@ -47,6 +49,7 @@ impl DirectFormSet {
     self.forms.push(DirectForm {
       id,
       bounds,
+      matrix,
       content,
       resources,
       compress,
@@ -81,6 +84,9 @@ impl DirectFormSet {
         form.bounds[2],
         form.bounds[3],
       ));
+      if let Some(matrix) = form.matrix {
+        object.matrix(matrix);
+      }
       {
         let mut resources = object.resources();
         form.resources.write_dictionary(&mut resources);

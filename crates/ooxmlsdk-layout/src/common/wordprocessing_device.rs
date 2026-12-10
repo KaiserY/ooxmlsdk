@@ -22,12 +22,8 @@ pub use line_advances::{MAX_IDEAL_ADVANCE, balance_advances, balance_complex_adv
 pub fn page_coordinates(width_pt: f32, height_pt: f32) -> Option<PageCoordinates> {
   let size = [width_pt, height_pt];
   let millimeters = size.map(|pt| (f64::from(pt) * 25.4 / 72.0).round() as i32);
-  // Actual Word PDF EMF headers also select the A6 reference DC. Keep this
-  // additional stock in Word: the shared Excel reference selector has its
-  // own independently verified domain.
   let references = super::fixed_output_device::STANDARD_REFERENCES
     .into_iter()
-    .chain([([2480, 3496], [105, 148])])
     .map(|(dots, mm)| (dots, mm, mm))
     // Native Folio PDF EMFs retain the A3 reference DC, independently of
     // their 8.5x13in viewport. Exact/rounded sizes and both orientations
@@ -335,7 +331,7 @@ mod tests {
       assert!((x - expected[0]).abs() < 0.0001);
       assert!((y - expected[1]).abs() < 0.0001);
     }
-    assert!(PageCoordinates::for_standard_size(297.6, 419.52).is_none());
+    assert!(PageCoordinates::for_standard_size(297.7, 419.6).is_none());
   }
 
   #[test]
@@ -374,6 +370,7 @@ mod tests {
       [612.0, 1008.0],
       [595.32, 841.92],
       [841.92, 1190.52],
+      [297.6, 419.52],
     ] {
       for [width, height] in [size, [size[1], size[0]]] {
         let original = PageCoordinates::for_standard_size(width, height).unwrap();

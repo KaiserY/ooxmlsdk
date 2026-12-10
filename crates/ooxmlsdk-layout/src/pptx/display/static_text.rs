@@ -11,7 +11,7 @@ pub(super) fn render(
   items: &[PageItem],
   metrics: &mut TextMetrics,
   profile: PptxFixedOutputProfile,
-) -> Option<ImageItem> {
+) -> Option<(ImageItem, common::Rect)> {
   let PageItem::Text(first) = items.first()? else {
     return None;
   };
@@ -22,6 +22,8 @@ pub(super) fn render(
     return None;
   }
   let projection = scene::camera_projection(&style.scene, 0.0);
+  let frontal = scene::projection_preserves_source_plane_coverage(projection);
+  let printer_dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   let mut graph =
     first
       .style
@@ -34,6 +36,7 @@ pub(super) fn render(
   let reflection = items.iter().any(|item| {
     matches!(item, PageItem::Text(text) if text.style.drawingml_text_effects.as_ref().is_some_and(effects::contains_reflection))
   });
+  let unadorned_front = frontal && graph.effects.is_empty() && !reflection;
   let mut commands = Vec::new();
   let mut sources = Vec::with_capacity(items.len());
   let mut portions: Vec<ReflectionPortion<'_>> = Vec::new();
@@ -64,7 +67,7 @@ pub(super) fn render(
           || text.style.italic != first.style.italic))
       || text.style.opacity != 1.0
       || text.style.rotation_deg != 0.0
-      || text.style.outline_width_pt > 0.0
+      || (text.style.outline_color.is_some() && text.style.outline_width_pt > 0.0)
       || text.style.underline
       || text.style.strikethrough
       || text.hyperlink_url != first.hyperlink_url
@@ -73,7 +76,18 @@ pub(super) fn render(
       return None;
     }
     solid_fill &= glyph_paint.is_none_or(|paint| paint.fill.is_none());
-    let run = common_text_run(text.clone());
+    let mut run = common_text_run(text.clone());
+    // In a frontal 3D text body the RTL recording origin of a Western run
+    // is one printer dot to the right of its layout origin.
+    if unadorned_front
+      && text.paragraph_bidi
+      && text
+        .style
+        .resolved_bidi_level
+        .is_none_or(|level| level == 0)
+    {
+      run.origin.x.0 += printer_dot;
+    }
     let start = commands.len();
     let source = if glyph_paint.is_some_and(|paint| paint.text_warp.is_some()) {
       if run.text.chars().all(char::is_whitespace) {
@@ -112,7 +126,6 @@ pub(super) fn render(
   let density = profile.pixels_per_point();
   // Unshadowed outlines at six sub-dot positions enclose the outward-rounded
   // glyph bounds in two additional printer dots on each edge.
-  let printer_dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   let guard = 2.0 * printer_dot;
   // PowerPoint rotates the complete ink rectangle about its center. The vertex
   // depths include the back face, so the extrusion can extend past either edge.
@@ -133,7 +146,7 @@ pub(super) fn render(
     right_pt: mut right,
     bottom_pt: mut bottom,
   } = projected;
-  if reflection {
+  let shadow_backdrop = if reflection {
     for (_, reflection) in &reflections {
       if let Some(reflection) = reflection {
         left = left.min(reflection.output.left_pt);
@@ -143,6 +156,7 @@ pub(super) fn render(
       }
     }
     graph.effects.clear();
+    None
   } else if !graph.effects.is_empty() {
     normalize_character_shadow(&mut graph, first, metrics)?;
     let backdrop = effects::unchanged_foreground_backdrop(&graph)?;
@@ -163,7 +177,10 @@ pub(super) fn render(
     top += (dy - radius).min(0.0);
     right += (dx + radius).max(0.0);
     bottom += (dy + radius).max(0.0);
-  }
+    (frontal && !scene::material_has_opaque_alpha(style.shape.preset_material)).then_some(backdrop)
+  } else {
+    None
+  };
   // The camera retains the continuous padded ink rectangle. Only the PDF
   // placement, tile cuts and bitmap allocation enclose it on printer dots.
   let camera = common_rect(
@@ -172,9 +189,16 @@ pub(super) fn render(
     right - left + 2.0 * guard,
     bottom - top + 2.0 * guard,
   );
+  // The frontal text recorder rounds the first row on the printer's
+  // quarter-dot grid before enclosing it. The far edge rounds outward.
+  let first_row = if unadorned_front {
+    top + printer_dot / 8.0
+  } else {
+    top
+  };
   let printer = [
     powerpoint_printer_edge(left, f64::floor) - guard,
-    powerpoint_printer_edge(top, f64::floor) - guard,
+    powerpoint_printer_edge(first_row, f64::floor) - guard,
     powerpoint_printer_edge(right, f64::ceil) + guard,
     powerpoint_printer_edge(bottom, f64::ceil) + guard,
   ];
@@ -301,6 +325,30 @@ pub(super) fn render(
     render_surface(&mut image, true);
     image
   });
+  let effect_scale = density * units::POINTS_PER_CSS_PIXEL;
+  let surface = ink_surface(ink, device_mapping);
+  let shadow = shadow_backdrop.and_then(|mut backdrop| {
+    // A frontal solid casts its unshaded glyph coverage on the destination
+    // grid. The uniform model grid belongs to the material source.
+    let mut shadow = raster::rasterize_vector_items_for_effects_with_mapping(
+      &sources,
+      &backdrop,
+      density,
+      device_mapping,
+    )?
+    .image;
+    effects::scale_container_pixel_lengths(&mut backdrop, effect_scale);
+    effects::apply_container_to_padded_image_with_sources(
+      &mut shadow,
+      &backdrop,
+      surface.left_px,
+      surface.top_px,
+      surface.width_px,
+      surface.height_px,
+      Default::default(),
+    );
+    Some(shadow)
+  });
   render_surface(&mut bitmap.image, flat_face);
   if reflection {
     let paint = if needs_unlit_surface {
@@ -315,9 +363,11 @@ pub(super) fn render(
       device_mapping,
       tiles.as_ref(),
     )?;
+  } else if let Some(mut shadow) = shadow {
+    effects::composite_source_over(&mut shadow, &bitmap.image);
+    bitmap.image = shadow;
   } else if !graph.effects.is_empty() {
-    effects::scale_container_pixel_lengths(&mut graph, density * units::POINTS_PER_CSS_PIXEL);
-    let surface = ink_surface(ink, device_mapping);
+    effects::scale_container_pixel_lengths(&mut graph, effect_scale);
     effects::apply_container_to_padded_image_with_sources(
       &mut bitmap.image,
       &graph,
@@ -357,7 +407,143 @@ pub(super) fn render(
   item.content_type = Some("application/vnd.ooxmlsdk.powerpoint-text-3d+png".into());
   item.blip_compression_state = common::BlipCompressionState::NotApplicable;
   item.hyperlink_url = first.hyperlink_url.clone();
-  Some(item)
+  Some((item, rect))
+}
+
+/// Excel draws a zero-depth text face, its pen and its character shadow
+/// onto one texture. The camera projects that texture into the sheet clip.
+pub(super) fn worksheet_plane(
+  text: &TextItem,
+  metrics: &mut TextMetrics,
+  profile: PptxFixedOutputProfile,
+  clip: common::Rect,
+) -> Option<ImageItem> {
+  let style = text.style.drawingml_text_static3d.as_ref()?;
+  if scene::powerpoint_text_has_solid_depth(&style.shape) || text.style.rotation_deg != 0.0 {
+    return None;
+  }
+  let run = common_text_run(text.clone());
+  let path = raster::warped_text_effect_source(&run, metrics)
+    .or_else(|| raster::text_effect_path(&run, metrics))?;
+  let ink = path.bounds;
+  let source = common::DisplayItem::Path(path);
+  let pen = text.style.outline_width_pt;
+  let outset = |distance: f32| {
+    common_rect(
+      ink.origin.x.0 - distance,
+      ink.origin.y.0 - distance,
+      ink.size.width.0 + 2.0 * distance,
+      ink.size.height.0 + 2.0 * distance,
+    )
+  };
+  // The paint boundary follows the centered pen. Excel reserves its full
+  // width on each edge of the allocation (also for a pen without a shadow).
+  let paint = outset(0.5 * pen);
+  let face = outset(pen);
+  let camera = scene::powerpoint_fixed_output_camera_projection(
+    &style.scene,
+    0.0,
+    ink.size.width.0,
+    ink.size.height.0,
+  );
+  let mut texture = face;
+  let mut shadow_bounds = None;
+  let mut graph = text.style.drawingml_text_effects.clone();
+  if let Some(graph) = &mut graph {
+    let backdrop = effects::unchanged_foreground_backdrop(graph)?;
+    effects::simple_outer_shadow_translation(&backdrop)?;
+    let ascent = text.line_height_pt * metrics.windows_ascent_fraction(&*text.style, None)?;
+    let scale = effects::text_geometry_render_scale(ascent);
+    let effects::ImageEffect::OuterShadow {
+      blur_radius_px,
+      distance_px,
+      ..
+    } = graph.effects.first_mut()?
+    else {
+      return None;
+    };
+    *blur_radius_px *= effects::fixed_output_text_shadow_length_scale(*blur_radius_px, scale);
+    *distance_px *= effects::fixed_output_text_shadow_length_scale(*distance_px, scale);
+    let effect = picture_camera_paint_bounds(paint, graph)?;
+    // The two drawables own distinct extents. Combining their rectangles
+    // before a tilted projection would include otherwise empty corners.
+    shadow_bounds = Some(effect);
+    let left = texture.origin.x.0.min(effect.origin.x.0);
+    let top = texture.origin.y.0.min(effect.origin.y.0);
+    let right =
+      (texture.origin.x.0 + texture.size.width.0).max(effect.origin.x.0 + effect.size.width.0);
+    let bottom =
+      (texture.origin.y.0 + texture.size.height.0).max(effect.origin.y.0 + effect.size.height.0);
+    texture = common_rect(left, top, right - left, bottom - top);
+  }
+  let density = profile.pixels_per_point();
+  // Place the expanded texture's center in camera space. Perspective then
+  // divides local coordinates about that center. A shifted character shadow
+  // changes this viewport even when neither glyphs nor camera have moved.
+  let cx = texture.origin.x.0 - ink.origin.x.0 + (texture.size.width.0 - ink.size.width.0) * 0.5;
+  let cy = texture.origin.y.0 - ink.origin.y.0 + (texture.size.height.0 - ink.size.height.0) * 0.5;
+  let mut parallel = camera;
+  parallel.parallel = true;
+  let (px, py) = scene::project_local(parallel, cx, cy, 0.0, ink.size.width.0, ink.size.height.0);
+  let shift = (px - cx, py - cy);
+  let projected_shadow = shadow_bounds.map(|bounds| {
+    project_paint_bounds(
+      texture,
+      bounds,
+      camera.with_viewport_translation_px(shift.0, shift.1),
+      &style.shape,
+    )
+  });
+  let (target, camera) = projected_solid_target(
+    texture,
+    face,
+    projected_shadow,
+    camera,
+    ProjectedSolidSource::Worksheet { clip, shift },
+    &style.shape,
+    density,
+  )?;
+  let plan = scene::BackdropTexturePlan::new(
+    texture,
+    target.mapping,
+    ink_surface(texture, target.mapping),
+    camera,
+    style
+      .shape
+      .z
+      .map_or(0.0, |v| units::emu_to_points(v.to_emu())),
+    density,
+  )?;
+  let mapping = plan.mapping;
+  let mut image = raster::rasterize_vector_items_at_mapping(
+    &[source],
+    mapping,
+    raster::RasterPrimitiveAntialiasing::OfficeAntiAlias8x4PixelOffsetHalf,
+  )?;
+  if let Some(graph) = graph {
+    let css = units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH;
+    let bounds = effects::ImageEffectContentBounds {
+      left_px: (paint.origin.x.0 - texture.origin.x.0) * css,
+      top_px: (paint.origin.y.0 - texture.origin.y.0) * css,
+      width_px: paint.size.width.0 * css,
+      height_px: paint.size.height.0 * css,
+    };
+    effects::apply_container_to_padded_image_with_sources_on_raster(
+      &mut image,
+      &graph,
+      bounds.into(),
+      Default::default(),
+      effects::EffectRasterScale {
+        x: mapping.scale_x / css,
+        y: mapping.scale_y / css,
+      },
+    )?;
+  }
+  let mut image =
+    powerpoint_text_effect_image(&plan.project(&image)?, target.display_bounds, text)?;
+  image.alt_text = Some(text.text.clone());
+  image.content_type = Some("application/vnd.ooxmlsdk.powerpoint-text-3d+png".into());
+  Some(image)
 }
 
 fn opaque_gradient(fill: &common::Fill<'_>) -> bool {

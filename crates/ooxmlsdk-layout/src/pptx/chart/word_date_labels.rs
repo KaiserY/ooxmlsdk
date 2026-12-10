@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) struct WordDateLabels {
-  pub body: WordHorizontalCategoryLabels,
+  pub body: HorizontalCategoryLabels,
   pub ticks: Vec<ChartCategoryTick>,
   pub increment_budget: usize,
   pub paint_labels: bool,
@@ -14,7 +14,17 @@ pub(super) struct WordDateLabels {
 pub(super) struct LabelSpace {
   pub frame: ChartFrame,
   pub plot_top: f32,
+  pub presentation_plot_top: Option<f32>,
   pub value_label_width: f32,
+}
+
+pub(super) fn presentation_plot_top(
+  frame: ChartFrame,
+  device: f32,
+  value_line: f32,
+  title_band: f32,
+) -> f32 {
+  frame.y_pt + (5.0 * device + value_line * 0.5).max(11.0 * device) + title_band
 }
 
 pub(super) fn layout(
@@ -27,6 +37,7 @@ pub(super) fn layout(
   let LabelSpace {
     frame,
     plot_top,
+    presentation_plot_top: measured_plot_top,
     value_label_width: maximum_value_width,
   } = space;
   let axis = chart.date_axis?;
@@ -42,7 +53,7 @@ pub(super) fn layout(
     || chart.title_layout.is_some()
     || chart.data_table.is_some()
     || chart.axis_sets.len() > 1
-    || chart.category_axis_shifted
+    || (!presentation && chart.category_axis_shifted)
     || chart.category_axis_reversed
     || chart.category_axis_title.is_some()
     || chart.value_axis_title.is_some()
@@ -113,9 +124,14 @@ pub(super) fn layout(
   };
   let value_line = line_height(metrics.vertical_metrics_for_text("0", &style.value_label));
   let plot_top = if presentation {
-    frame.y_pt
-      + (5.0 * device + value_line * 0.5).max(11.0 * device)
-      + word_scatter_title_band(chart, style, metrics)
+    measured_plot_top.unwrap_or_else(|| {
+      presentation_plot_top(
+        frame,
+        device,
+        value_line,
+        word_scatter_title_band(chart, style, metrics),
+      )
+    })
   } else {
     plot_top
   };
@@ -134,14 +150,25 @@ pub(super) fn layout(
     return None;
   }
   let natural_line = line_height(metrics.vertical_metrics_for_text("0", label_style));
-  let maximum_width = ticks
-    .iter()
-    .map(|tick| word_chart_tick_label_width(&tick.text, label_style, metrics))
-    .fold(0.0_f32, f32::max);
-  // Word's date-axis measurement inflates both dimensions by 1.2 for
-  // admission only (CHART 16.0.20527.20088, 0x533249..0x53328d).
-  // The divisor is the number of dates, not the number of intervals. This
-  // precedes the endpoint-label overhangs that narrow the painted plot.
+  let (admission_width, admission_line) = if presentation {
+    // PowerPoint tries the first formatted date at the authored size. The
+    // visible band still uses the widest admitted label at the output size.
+    let layout_style = chart_layout_text(label_style, true);
+    (
+      word_chart_tick_label_width(&ticks[0].text, layout_style.as_ref(), metrics),
+      line_height(metrics.vertical_metrics_for_text("0", layout_style.as_ref())),
+    )
+  } else {
+    let maximum_width = ticks
+      .iter()
+      .map(|tick| word_chart_tick_label_width(&tick.text, label_style, metrics))
+      .fold(0.0_f32, f32::max);
+    (maximum_width, natural_line)
+  };
+  // Office inflates both dimensions by 1.2 for admission only. The divisor
+  // is the number of dates before accounting for endpoint overhangs.
+  let admission_width = admission_width * 1.2;
+  let admission_line = admission_line * 1.2;
   let original_count = ticks.len();
   let first_interval = ticks.get(1).map(|tick| tick.position - ticks[0].position);
   let mut increment_budget = 500;
@@ -149,27 +176,43 @@ pub(super) fn layout(
     // Admit calendar ticks before measuring the endpoint overhang. An
     // automatic label may turn through 90 degrees, so its smallest pitch is
     // one natural line. Fixed rotations retain their projected pitch.
-    let pitch = if automatic || authored.abs() >= 90.0 {
-      natural_line
-    } else if authored.abs() <= f32::EPSILON {
-      maximum_width
+    let angle = authored.abs();
+    let fixed_diagonal = !automatic && angle > f32::EPSILON && angle < 90.0;
+    let pitch = if fixed_diagonal {
+      admission_line / angle.to_radians().sin()
+    } else if automatic || angle >= 90.0 {
+      admission_line
     } else {
-      natural_line / authored.to_radians().sin().abs()
-    } * 1.2;
+      admission_width
+    };
     let capacity = (available_width / pitch.max(f32::EPSILON)).floor().max(1.0) as usize;
     if ticks.len() > capacity {
-      let mut low = 2;
-      let mut high = capacity.clamp(2, 500);
-      while low < high {
-        let mid = low + (high - low).div_ceil(2);
-        if date_axis_ticks_with_maximum_auto_increment_count(chart, mid)?.len() <= capacity {
-          low = mid;
-        } else {
-          high = mid - 1;
+      // Fixed diagonal captions repeatedly halve the admitted tick count.
+      // Horizontal and vertical captions use the full available count.
+      let capacity = if fixed_diagonal {
+        let stride = original_count.div_ceil(capacity).next_power_of_two();
+        original_count.div_ceil(stride)
+      } else {
+        capacity
+      };
+      increment_budget = capacity.clamp(2, 500);
+      ticks = date_axis_ticks_with_maximum_auto_increment_count(chart, increment_budget)?;
+      if ticks.len() > capacity && increment_budget > 2 {
+        // The ordinary calendar budget can round to a finer interval. Try
+        // a smaller budget only when the first set still exceeds capacity.
+        let mut low = 2;
+        let mut high = increment_budget - 1;
+        while low < high {
+          let mid = low + (high - low).div_ceil(2);
+          if date_axis_ticks_with_maximum_auto_increment_count(chart, mid)?.len() <= capacity {
+            low = mid;
+          } else {
+            high = mid - 1;
+          }
         }
+        increment_budget = low;
+        ticks = date_axis_ticks_with_maximum_auto_increment_count(chart, low)?;
       }
-      increment_budget = low;
-      ticks = date_axis_ticks_with_maximum_auto_increment_count(chart, low)?;
     }
   }
   // Coarser majors retain the original date pitch. A two-day increment
@@ -186,7 +229,7 @@ pub(super) fn layout(
   let rotation = if automatic && ticks.len() == 1 {
     0.0
   } else if automatic {
-    word_automatic_category_label_rotation(maximum_width * 1.2, natural_line * 1.2, spacing)
+    automatic_category_label_rotation(admission_width, admission_line, spacing)
   } else {
     authored
   };
@@ -266,7 +309,7 @@ pub(super) fn layout(
   let (sin, cos) = rotation.to_radians().sin_cos();
   let band_height = maximum_width * sin.abs() + natural_line * cos.abs() + label_gap;
   Some(WordDateLabels {
-    body: WordHorizontalCategoryLabels {
+    body: HorizontalCategoryLabels {
       lines,
       alignment_widths,
       rotation,

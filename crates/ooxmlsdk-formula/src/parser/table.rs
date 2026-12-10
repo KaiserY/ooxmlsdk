@@ -46,7 +46,7 @@ pub(crate) fn parse_table_reference_selection(text: &str) -> Option<TableReferen
   let mut items = TableReferenceItems::TABLE;
   let mut columns = Vec::new();
   for specifier in specifiers {
-    match specifier.as_ref().trim() {
+    match specifier.trim() {
       value if value.eq_ignore_ascii_case("#ALL") => items.add(TableReferenceItems::ALL),
       value if value.eq_ignore_ascii_case("#HEADERS") => {
         items.add(TableReferenceItems::HEADERS);
@@ -56,7 +56,7 @@ pub(crate) fn parse_table_reference_selection(text: &str) -> Option<TableReferen
       value if value.eq_ignore_ascii_case("#THIS ROW") => {
         items.add(TableReferenceItems::THIS_ROW);
       }
-      _ => columns.push(specifier),
+      _ => columns.push(table_reference_column(specifier)),
     }
   }
   Some(TableReferenceSelection {
@@ -66,13 +66,12 @@ pub(crate) fn parse_table_reference_selection(text: &str) -> Option<TableReferen
   })
 }
 
-fn table_reference_specifiers(selector_tail: &str) -> Option<Vec<TableReferenceColumn<'_>>> {
-  let selector = selector_tail.trim();
-  let selector = selector.strip_suffix(']')?;
+fn table_reference_specifiers(selector_tail: &str) -> Option<Vec<&str>> {
+  let selector = selector_tail.trim_end().strip_suffix(']')?;
   if selector.is_empty() {
     return Some(Vec::new());
   }
-  if !selector.starts_with('[') {
+  if !selector.trim_start().starts_with('[') {
     // MS-XLSX 2.2.2: literal column brackets must be apostrophe-escaped.
     // In particular, [Book]Table[Column] is not one implicit column selector.
     let mut chars = selector.chars();
@@ -85,7 +84,7 @@ fn table_reference_specifiers(selector_tail: &str) -> Option<Vec<TableReferenceC
         _ => {}
       }
     }
-    return Some(vec![table_reference_column(selector)]);
+    return Some(vec![selector]);
   }
   let mut specifiers = Vec::new();
   let mut depth = 0i32;
@@ -109,7 +108,7 @@ fn table_reference_specifiers(selector_tail: &str) -> Option<Vec<TableReferenceC
           let start = start.take()?;
           // A colon inside a column's brackets belongs to its name (7:00 AM).
           // The range separator is outside the brackets: [first]:[last].
-          specifiers.push(table_reference_column(&selector[start..index]));
+          specifiers.push(&selector[start..index]);
         } else if depth < 0 {
           return None;
         }
@@ -122,11 +121,7 @@ fn table_reference_specifiers(selector_tail: &str) -> Option<Vec<TableReferenceC
   if depth != 0 {
     return None;
   }
-  if specifiers.is_empty() {
-    Some(vec![table_reference_column(selector)])
-  } else {
-    Some(specifiers)
-  }
+  Some(specifiers)
 }
 
 fn table_reference_column(value: &str) -> TableReferenceColumn<'_> {

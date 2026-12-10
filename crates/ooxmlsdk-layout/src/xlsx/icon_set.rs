@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use bytes::Bytes;
+use image::{ImageEncoder, ImageFormat, codecs::png::PngEncoder};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::sheet_conditions::IconSetType;
@@ -61,6 +62,32 @@ pub(super) fn icon_png(icon_set: IconSetType, icon_index: usize) -> Option<Bytes
     })
     .get(&(icon_set, icon_index))
     .cloned()
+}
+
+pub(super) fn matted_office_icon_png(icon_set: IconSetType, icon_index: usize) -> Option<Bytes> {
+  static ICONS: OnceLock<Mutex<IconPngCache>> = OnceLock::new();
+  let key = (icon_set, icon_index);
+  let mut cache = ICONS.get_or_init(Mutex::default).lock().ok()?;
+  if let Some(data) = cache.get(&key) {
+    return Some(data.clone());
+  }
+  let encoded = office_icon_assets::office_icon_base64(icon_set, icon_index)?;
+  let source = image::load_from_memory_with_format(&decode_base64(encoded)?, ImageFormat::Png)
+    .ok()?
+    .to_rgba8();
+  let icon = image::imageops::flip_vertical(&source);
+  let mut encoded = Vec::new();
+  PngEncoder::new(&mut encoded)
+    .write_image(
+      icon.as_raw(),
+      icon.width(),
+      icon.height(),
+      image::ExtendedColorType::Rgba8,
+    )
+    .ok()?;
+  let data = Bytes::from(encoded);
+  cache.insert(key, data.clone());
+  Some(data)
 }
 
 fn render_icon(icon_set: IconSetType, icon_index: usize) -> Option<Vec<u8>> {

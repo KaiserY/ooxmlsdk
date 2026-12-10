@@ -4,7 +4,7 @@ use super::{
   AxisAlignment, DiagramConstraint, DiagramLabelFit, DiagramRule, DiagramShapeNode,
   LayoutAlgorithm, LinearDirection, axis_alignment_offset, child_cross_axis_offset, dgm,
   diagram_element_type_matches, direct_constraint_applies_to_node, expand_constraints_for_children,
-  font_height, is_user_defined_constraint, layout_fit_scale, shape_rotation_degrees,
+  font_height, is_user_defined_constraint, layout_fit_scale, linear, shape_rotation_degrees,
   solve_layout_constraints,
 };
 use dgm::{
@@ -12,6 +12,8 @@ use dgm::{
   ConstraintValues as C,
 };
 use std::collections::HashMap;
+
+mod linked_height;
 
 type Properties = HashMap<String, HashMap<C, f32>>;
 
@@ -33,9 +35,44 @@ pub(super) fn fit(
   if node.algorithms.len() != 1 || node.width <= 0.0 || node.height <= 0.0 {
     return None;
   }
-  // A shared height and an explicit descendant transfer identify a layout
-  // measured in the declaring canvas. Independent nested rows can fit their
-  // own slots instead.
+  let transfer = linked_height::HeightTransfer::find(node, algorithm);
+  let shared = canvas_height_constraints(node);
+  if transfer.is_none() && shared.is_none() {
+    return None;
+  }
+  let canvas = [node.width, node.height];
+  let constraints = expand_constraints_for_children(node, &node.constraints);
+  let properties = solve_canvas(&constraints, canvas);
+  let linked = transfer.and_then(|transfer| transfer.measure(node, &constraints, &properties));
+  let font_height_scale = linked.as_ref().map_or(1.0, |(_, scale)| scale[1]);
+  let (slot, scale) = linked.or_else(|| {
+    let (equality, source) = shared?;
+    Slot::measure_canvas(node, algorithm, &properties, canvas, equality, source)
+  })?;
+  let origin = [algorithm.horizontal_alignment, algorithm.vertical_alignment]
+    .map(|alignment| alignment.unwrap_or(AxisAlignment::Center));
+  let origin = [0, 1].map(|i| axis_alignment_offset(canvas[i], slot.size[i] * scale[i], origin[i]));
+  for (child, placement) in node.children.iter_mut().zip(slot.children) {
+    placement.place(child, scale);
+    child.x += origin[0];
+    child.y += origin[1];
+  }
+  node.linear_children_placed = true;
+  font_height::fit_linked_label_fonts(
+    node,
+    &constraints,
+    &properties,
+    inherited,
+    rules,
+    label_fit,
+    font_height_scale,
+  );
+  Some(())
+}
+
+fn canvas_height_constraints(
+  node: &DiagramShapeNode,
+) -> Option<(&DiagramConstraint, &DiagramConstraint)> {
   let equality = node.constraints.iter().find(|c| {
     c.target == C::Height
       && c.relationship == Some(Scope::Descendant)
@@ -50,48 +87,51 @@ pub(super) fn fit(
       && c.reference_relationship == Some(Scope::Descendant)
       && !c.ref_for_name.is_empty()
   })?;
-  let canvas = [node.width, node.height];
-  let constraints = expand_constraints_for_children(node, &node.constraints);
+  Some((equality, source))
+}
+
+fn solve_canvas(constraints: &[DiagramConstraint], [width, height]: [f32; 2]) -> Properties {
   let mut properties = Properties::from([(
     String::new(),
-    HashMap::from([(C::Width, canvas[0]), (C::Height, canvas[1])]),
+    HashMap::from([(C::Width, width), (C::Height, height)]),
   )]);
-  solve_layout_constraints(&constraints, &mut properties);
-  let mut slot = Slot::measure_group(node, algorithm, &properties, None, true)?;
-  if slot
-    .size
-    .iter()
-    .any(|size| !size.is_finite() || *size <= 0.0)
-  {
-    return None;
-  }
-  let scale = [0, 1].map(|i| layout_fit_scale(canvas[i], f64::from(slot.size[i])));
-  let (shortest, tallest) = slot.panel_height_range(node, equality);
-  if shortest < tallest {
-    // Select the shared height relative to the source panel. The scale of
-    // the original stack still owns distances between the equal panels.
-    let preferred = *properties.get(&source.ref_for_name)?.get(&C::Height)?;
-    let height = if shortest < preferred {
-      preferred * layout_fit_scale(shortest, f64::from(preferred))
-    } else {
-      shortest
-    };
-    slot = Slot::measure_group(node, algorithm, &properties, Some((equality, height)), true)?;
-  }
-  let origin = [algorithm.horizontal_alignment, algorithm.vertical_alignment]
-    .map(|alignment| alignment.unwrap_or(AxisAlignment::Center));
-  let origin = [0, 1].map(|i| axis_alignment_offset(canvas[i], slot.size[i] * scale[i], origin[i]));
-  for (child, placement) in node.children.iter_mut().zip(slot.children) {
-    placement.place(child, scale);
-    child.x += origin[0];
-    child.y += origin[1];
-  }
-  node.linear_children_placed = true;
-  font_height::fit_linked_label_fonts(node, &constraints, &properties, inherited, rules, label_fit);
-  Some(())
+  solve_layout_constraints(constraints, &mut properties);
+  properties
 }
 
 impl Slot {
+  fn measure_canvas(
+    node: &DiagramShapeNode,
+    algorithm: &LayoutAlgorithm,
+    properties: &Properties,
+    canvas: [f32; 2],
+    equality: &DiagramConstraint,
+    source: &DiagramConstraint,
+  ) -> Option<(Self, [f32; 2])> {
+    let mut slot = Self::measure_group(node, algorithm, properties, None, true)?;
+    if slot
+      .size
+      .iter()
+      .any(|size| !size.is_finite() || *size <= 0.0)
+    {
+      return None;
+    }
+    let scale = [0, 1].map(|i| layout_fit_scale(canvas[i], f64::from(slot.size[i])));
+    let (shortest, tallest) = slot.panel_height_range(node, equality);
+    if shortest < tallest {
+      // The source panel owns the equalized height. Spacing still uses the
+      // fit of the original stack.
+      let preferred = *properties.get(&source.ref_for_name)?.get(&C::Height)?;
+      let height = if shortest < preferred {
+        preferred * layout_fit_scale(shortest, f64::from(preferred))
+      } else {
+        shortest
+      };
+      slot = Self::measure_group(node, algorithm, properties, Some((equality, height)), true)?;
+    }
+    Some((slot, scale))
+  }
+
   fn measure_child(
     node: &DiagramShapeNode,
     primary: usize,
@@ -140,15 +180,7 @@ impl Slot {
     equal_height: Option<(&DiagramConstraint, f32)>,
     root: bool,
   ) -> Option<Self> {
-    let horizontal = algorithm.child_direction.map_or_else(
-      || {
-        matches!(
-          algorithm.linear_direction,
-          LinearDirection::Left | LinearDirection::Right
-        )
-      },
-      |direction| direction == dgm::ChildDirectionValues::Horizontal,
-    );
+    let horizontal = linear::is_horizontal(algorithm);
     let primary = usize::from(!horizontal);
     let cross = 1 - primary;
     let mut children = node

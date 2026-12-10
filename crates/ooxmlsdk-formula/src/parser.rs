@@ -18,15 +18,15 @@ pub(crate) use formula::{
 pub(crate) use implicit::display_legacy_implicit_intersections;
 pub(crate) use lex::{
   LexErrorValue, LexLogicalFunction, LexOperator, LexToken, LexTokenKind, TextLiteral,
-  formula_body_start, formula_error_value, formula_text_literal, grouped_formula_number,
-  lex_token_at, lex_tokens,
+  formula_body_start, formula_error_value, formula_number_literal, formula_text_literal,
+  grouped_formula_number, lex_token_at, lex_tokens,
 };
 pub(crate) use reference::parse_formula_range;
 pub(crate) use semantic::{
-  ExternalReferenceSpans, SemanticSpan, SemanticWordKind, is_volatile_function_name,
-  semantic_word_kind,
+  ExternalReferenceSpans, SemanticSpan, SemanticWordKind, external_reference_spans,
+  is_volatile_function_name, semantic_word_kind,
 };
-pub(crate) use shared::translate_shared_formula_text;
+pub(crate) use shared::{translate_shared_formula_text, translate_wrapped_formula_text};
 pub(crate) use table::{
   TableReferenceColumn, TableReferenceItems, TableReferenceSelection,
   parse_table_reference_selection,

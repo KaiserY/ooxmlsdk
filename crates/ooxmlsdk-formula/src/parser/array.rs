@@ -1,7 +1,8 @@
 use super::lex::{
   FormulaCursor, LexErrorValue, LexOperator, LexTokenKind, TextLiteral, formula_body_start,
-  formula_text_literal,
+  formula_number_literal, formula_text_literal,
 };
+use crate::FormulaGrammar;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ArrayConstant<'a> {
@@ -39,8 +40,7 @@ pub(crate) fn parse_array_constant(source: &str) -> Option<ArrayConstant<'_>> {
       .consume_token_kind(LexTokenKind::RowSeparator)
       .is_some()
     {
-      push_array_row(&mut rows, &mut column_count, row)?;
-      row = Vec::new();
+      push_array_row(&mut rows, &mut column_count, std::mem::take(&mut row))?;
       continue;
     }
     cursor.consume_token_kind(LexTokenKind::ArrayClose)?;
@@ -78,23 +78,28 @@ fn parse_array_constant_value<'a>(
   cursor: &mut FormulaCursor<'a>,
 ) -> Option<ArrayConstantValue<'a>> {
   cursor.skip_ws();
-  match cursor.peek_token_raw().map(|token| token.kind) {
-    Some(LexTokenKind::Text) => {
+  let token = cursor.peek_token_raw()?;
+  match token.kind {
+    LexTokenKind::Text => {
       let token = cursor.consume_token_kind(LexTokenKind::Text)?;
       return Some(ArrayConstantValue::Text(formula_text_literal(
         source,
         token.start,
       )?));
     }
-    Some(LexTokenKind::Number(value)) => {
+    LexTokenKind::Number(value) => {
       cursor.consume_token_kind(LexTokenKind::Number(value))?;
-      return Some(ArrayConstantValue::Number(value));
+      return Some(ArrayConstantValue::Number(formula_number_literal(
+        source.get(token.start..token.end)?,
+        value,
+        FormulaGrammar::ExcelA1,
+      )));
     }
-    Some(LexTokenKind::Error(value)) => {
+    LexTokenKind::Error(value) => {
       cursor.consume_token_kind(LexTokenKind::Error(value))?;
       return Some(ArrayConstantValue::Error(value));
     }
-    Some(LexTokenKind::Word) => {
+    LexTokenKind::Word => {
       let token = cursor.consume_token_kind(LexTokenKind::Word)?;
       let word = source.get(token.start..token.end)?;
       if word.eq_ignore_ascii_case("TRUE") {
@@ -105,8 +110,8 @@ fn parse_array_constant_value<'a>(
       }
       return None;
     }
-    Some(LexTokenKind::Operator(LexOperator::Add | LexOperator::Subtract)) => {
-      if let Some(value) = parse_signed_array_number(cursor) {
+    LexTokenKind::Operator(LexOperator::Add | LexOperator::Subtract) => {
+      if let Some(value) = parse_signed_array_number(source, cursor) {
         return Some(ArrayConstantValue::Number(value));
       }
     }
@@ -115,7 +120,7 @@ fn parse_array_constant_value<'a>(
   None
 }
 
-fn parse_signed_array_number(cursor: &mut FormulaCursor<'_>) -> Option<f64> {
+fn parse_signed_array_number(source: &str, cursor: &mut FormulaCursor<'_>) -> Option<f64> {
   let start = cursor.index();
   let sign = match cursor.consume_operator_where(|operator| {
     matches!(operator, LexOperator::Add | LexOperator::Subtract)
@@ -134,7 +139,14 @@ fn parse_signed_array_number(cursor: &mut FormulaCursor<'_>) -> Option<f64> {
     return None;
   };
   let _ = cursor.consume_token_kind(LexTokenKind::Number(value))?;
-  Some(sign * value)
+  Some(
+    sign
+      * formula_number_literal(
+        source.get(token.start..token.end)?,
+        value,
+        FormulaGrammar::ExcelA1,
+      ),
+  )
 }
 
 #[cfg(test)]

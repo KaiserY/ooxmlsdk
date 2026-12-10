@@ -1,16 +1,4 @@
-use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
-
-use crate::common::GradientStop;
-
-/// PowerPoint paints a stop list with no geometry as a horizontal linear gradient.
-pub(super) fn gradient_geometry(fill: &a::GradientFill) -> &a::GradientFillChoice {
-  const HORIZONTAL: a::GradientFillChoice =
-    a::GradientFillChoice::LinearGradientFill(a::LinearGradientFill {
-      angle: None,
-      scaled: None,
-    });
-  fill.gradient_fill_choice.as_ref().unwrap_or(&HORIZONTAL)
-}
+use crate::common::{self, GradientStop};
 
 /// Normalizes DrawingML stops for PowerPoint's fixed-format gradient model.
 ///
@@ -40,6 +28,33 @@ pub(super) fn normalize_powerpoint_gradient_stops(
   {
     last.position = 1.0;
   }
+}
+
+pub(super) fn powerpoint_gradient_interpolation(
+  stops: &[common::GradientStop<'_>],
+) -> common::GradientInterpolation {
+  if matches!(stops, [first, last] if first.position == 0.0 && last.position == 1.0
+    && first.color.a == u8::MAX && last.color.a == u8::MAX)
+  {
+    common::GradientInterpolation::PowerPointGammaSigma
+  } else if stops.len() >= 2
+    && stops.iter().any(|s| s.color.a != u8::MAX)
+    && stops.iter().any(|s| s.color.a != 0)
+  {
+    // PowerPoint subdivides translucent color and alpha segments at thirds.
+    common::GradientInterpolation::PowerPointPreset
+  } else {
+    common::GradientInterpolation::LinearSrgb
+  }
+}
+
+pub(super) fn powerpoint_fixed_output_linear_gradient_interpolation(
+  stops: &mut [common::GradientStop<'_>],
+) -> common::GradientInterpolation {
+  if common::drawingml_gradient::normalize_mirrored_linear_stops(stops) {
+    return common::GradientInterpolation::PowerPointGammaSigma;
+  }
+  powerpoint_gradient_interpolation(stops)
 }
 
 #[cfg(test)]

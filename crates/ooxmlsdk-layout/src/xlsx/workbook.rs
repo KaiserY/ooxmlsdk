@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use ooxmlsdk::parts::PartRef;
 use ooxmlsdk::parts::chartsheet_part::ChartsheetPart;
 use ooxmlsdk::parts::dialogsheet_part::DialogsheetPart;
@@ -10,8 +12,9 @@ use crate::error::Result;
 use crate::localization::OfficeLocaleContext;
 use crate::model::RgbColor;
 
+use super::phonetics::PhoneticText;
 use super::styles::{DefinedNamesCatalog, StylesCatalog};
-use super::text::decode_excel_escaped_text;
+use super::text::decode_text_element;
 use super::worksheet::{
   CalcSheet, SheetIdentity, SheetResourceCatalog, SpreadsheetProducerProfile,
   WorksheetResourceImportContext,
@@ -30,14 +33,14 @@ pub(crate) struct WorkbookFragment {
 pub(crate) struct SharedStringModel {
   pub(crate) text: String,
   pub(crate) runs: Vec<SharedStringRun>,
+  pub(super) phonetics: Option<Rc<PhoneticText>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SharedStringRun {
   pub(crate) text: String,
-  /// A run without `rPr` inherits the cell font. Once `rPr` is present,
-  /// SpreadsheetML supplies a run-font state whose omitted boolean and
-  /// escapement properties return to their ordinary defaults.
+  /// A run with font properties supplies a run-font state. An empty
+  /// `rPr` element inherits the cell font.
   pub(crate) has_properties: bool,
   pub(crate) font_family: Option<String>,
   pub(crate) font_scheme: Option<x::FontSchemeValues>,
@@ -51,7 +54,7 @@ pub(crate) struct SharedStringRun {
   /// that inherits the cell font from a regular property omitted from `rPr`.
   pub(crate) bold: Option<bool>,
   pub(crate) italic: Option<bool>,
-  pub(crate) underline: Option<bool>,
+  pub(crate) underline: Option<x::UnderlineValues>,
   pub(crate) strikethrough: Option<bool>,
   pub(crate) vertical_alignment: Option<x::VerticalAlignmentRunValues>,
 }
@@ -72,25 +75,29 @@ impl WorkbookFragment {
     package: &SpreadsheetDocument,
     producer: SpreadsheetProducerProfile,
     locales: &OfficeLocaleContext,
+    repair_pivot_captions: bool,
   ) -> Result<Vec<CalcSheet>> {
     // WorkbookFragment::finalizeImport imports theme/styles/shared strings
     // before creating all sheet globals/fragments in workbook sheet order.
     self.styles = StylesCatalog::from_workbook_part(package, &self.workbook_part, locales)?;
-    self.styles.date_1904 = self
-      .workbook
-      .workbook_properties
-      .as_ref()
-      .and_then(|properties| properties.date1904)
-      .is_some_and(|value| value.as_bool());
+    self.styles.date_system = ooxmlsdk_formula::DateSystem::from_spreadsheetml(&self.workbook);
     self.shared_strings = shared_strings(package, &self.workbook_part)?;
     self.defined_names = DefinedNamesCatalog::from_workbook(&self.workbook);
     let active_workbook_sheet = active_workbook_sheet(&self.workbook);
+    let has_chartsheet = self.workbook.sheets.sheet.iter().any(|sheet| {
+      matches!(
+        self
+          .workbook_part
+          .get_part_by_id(package, sheet.id.as_str()),
+        Some(PartRef::ChartsheetPart(_))
+      )
+    });
 
     let context = WorkbookSheetContext {
       shared_strings: &self.shared_strings,
       styles: &self.styles,
-      date_1904: self.styles.date_1904,
       producer,
+      repair_pivot_captions,
     };
     self
       .workbook
@@ -109,7 +116,9 @@ impl WorkbookFragment {
           .workbook_part
           .get_part_by_id(package, sheet.id.as_str())
         {
-          Some(PartRef::WorksheetPart(part)) => worksheet_sheet(package, &part, identity, &context),
+          Some(PartRef::WorksheetPart(part)) => {
+            worksheet_sheet(package, &part, identity, &context, has_chartsheet)
+          }
           Some(PartRef::ChartsheetPart(part)) => chartsheet(package, &part, identity, &self.styles),
           Some(PartRef::DialogsheetPart(part)) => dialogsheet(package, &part, identity, &context),
           _ => Ok(CalcSheet::unresolved(identity)),
@@ -122,8 +131,8 @@ impl WorkbookFragment {
 struct WorkbookSheetContext<'a> {
   shared_strings: &'a [SharedStringModel],
   styles: &'a StylesCatalog,
-  date_1904: bool,
   producer: SpreadsheetProducerProfile,
+  repair_pivot_captions: bool,
 }
 
 fn worksheet_sheet(
@@ -131,6 +140,7 @@ fn worksheet_sheet(
   part: &WorksheetPart,
   identity: SheetIdentity,
   context: &WorkbookSheetContext<'_>,
+  has_chartsheet: bool,
 ) -> Result<CalcSheet> {
   let worksheet = part.root_element(package)?.clone();
   let resources = SheetResourceCatalog::from_worksheet_part(
@@ -141,16 +151,18 @@ fn worksheet_sheet(
       worksheet: &worksheet,
       shared_strings: context.shared_strings,
       styles: context.styles,
-      date_1904: context.date_1904,
+      date_1904: context.styles.date_system == ooxmlsdk_formula::DateSystem::Date1904,
+      repair_pivot_captions: context.repair_pivot_captions,
     },
   )?;
-  let sheet = CalcSheet::from_worksheet(
+  let sheet = CalcSheet::from_worksheet_with_print_context(
     identity,
     worksheet,
     resources,
     context.shared_strings,
     context.styles,
     context.producer,
+    has_chartsheet,
   );
   Ok(sheet)
 }
@@ -201,37 +213,30 @@ fn shared_strings(
   )
 }
 
-fn shared_string_item_text(item: &x::SharedStringItem) -> String {
-  if let Some(text) = &item.text
-    && let Some(content) = &text.xml_content
-  {
-    return decode_excel_escaped_text(content);
-  }
-
-  decode_excel_escaped_text(
-    &item
-      .run
-      .iter()
-      .filter_map(|run| run.text.xml_content.as_deref())
-      .collect::<String>(),
-  )
-}
-
 fn shared_string_item_model(item: &x::SharedStringItem) -> SharedStringModel {
-  let text = shared_string_item_text(item);
   let runs = item.run.iter().map(shared_string_run).collect::<Vec<_>>();
-  SharedStringModel { text, runs }
+  let text = item
+    .text
+    .as_ref()
+    .and_then(decode_text_element)
+    .unwrap_or_else(|| runs.iter().map(|run| run.text.as_str()).collect());
+  let phonetics =
+    PhoneticText::from_string(&text, &item.phonetic_run, item.phonetic_properties.as_ref())
+      .map(Rc::new);
+  SharedStringModel {
+    text,
+    runs,
+    phonetics,
+  }
 }
 
 pub(crate) fn shared_string_run(run: &x::Run) -> SharedStringRun {
   let mut model = SharedStringRun {
-    text: run
-      .text
-      .xml_content
-      .as_deref()
-      .map(decode_excel_escaped_text)
-      .unwrap_or_default(),
-    has_properties: run.run_properties.is_some(),
+    text: decode_text_element(&run.text).unwrap_or_default(),
+    has_properties: run
+      .run_properties
+      .as_ref()
+      .is_some_and(|properties| !properties.run_properties_choice.is_empty()),
     ..SharedStringRun::default()
   };
   if let Some(properties) = &run.run_properties {
@@ -247,7 +252,7 @@ pub(crate) fn shared_string_run(run: &x::Run) -> SharedStringRun {
           model.strikethrough = Some(value.val.is_none_or(|value| value.as_bool()));
         }
         x::RunPropertiesChoice::Underline(value) => {
-          model.underline = Some(!matches!(value.val, Some(x::UnderlineValues::None)));
+          model.underline = Some(value.val.unwrap_or_default());
         }
         x::RunPropertiesChoice::VerticalTextAlignment(value) => {
           model.vertical_alignment = Some(value.val);
@@ -334,7 +339,7 @@ mod tests {
     assert_eq!(parsed.font_size_pt, Some(10.0));
     assert_eq!(parsed.bold, Some(false));
     assert_eq!(parsed.italic, Some(true));
-    assert_eq!(parsed.underline, Some(false));
+    assert_eq!(parsed.underline, Some(x::UnderlineValues::None));
     assert_eq!(parsed.strikethrough, None);
     assert_eq!(
       parsed.vertical_alignment,

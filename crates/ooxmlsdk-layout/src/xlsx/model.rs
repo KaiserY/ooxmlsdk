@@ -210,7 +210,7 @@ fn import_table_definition<'doc>(table: &x::Table) -> Option<XlsxTable<'doc>> {
       .table_columns
       .table_column
       .iter()
-      .map(|column| Cow::Owned(column.name.clone()))
+      .map(|column| Cow::Owned(super::text::decode_excel_escaped_text(&column.name)))
       .collect(),
   })
 }

@@ -5,6 +5,9 @@ use crate::calc::numeric::{KahanSum, approx_sub, kahan_sum};
 use crate::calc::special::norm_s_inv;
 use crate::calc::statistics::{PercentileKind, percentile_sorted};
 
+mod excel_ets;
+use excel_ets::ExcelTrendFit;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegressionModel {
   pub slopes: Vec<f64>,
@@ -254,6 +257,7 @@ struct EtsDataPoint {
 #[derive(Clone, Debug)]
 pub struct EtsCalculation {
   data: Vec<EtsDataPoint>,
+  excel_trend: Option<ExcelTrendFit>,
   base: Vec<f64>,
   trend: Vec<f64>,
   period_index: Vec<f64>,
@@ -355,6 +359,7 @@ impl EtsCalculation {
       EtsKind::Add | EtsKind::PiAdd | EtsKind::Season | EtsKind::StatAdd
     );
     let mut calculation = Self {
+      excel_trend: None,
       base: vec![0.0; data.len()],
       trend: vec![0.0; data.len()],
       period_index: vec![0.0; data.len()],
@@ -378,6 +383,12 @@ impl EtsCalculation {
     };
     calculation.init_data()?;
     Ok(calculation)
+  }
+
+  pub(crate) fn fit_excel_nonseasonal_trend(&mut self) {
+    if self.double_smoothing {
+      self.excel_trend = Some(ExcelTrendFit::fit(&self.data));
+    }
   }
 
   fn init_data(&mut self) -> Result<(), EtsError> {
@@ -694,12 +705,15 @@ impl EtsCalculation {
   }
 
   pub fn forecast(&mut self, target: f64) -> f64 {
-    self.initialize();
     let target = self
       .month_interval_day
       .and_then(|day| ets_month_axis_value(target, Some(day), self.date_system))
       .unwrap_or(target);
     let last = self.data.len() - 1;
+    if let Some(fit) = &self.excel_trend {
+      return fit.forecast((target - self.data[last].x) / self.step_size);
+    }
+    self.initialize();
     if target <= self.data[last].x {
       let index = ((target - self.data[0].x) / self.step_size) as usize;
       let interpolate = (target - self.data[0].x) % self.step_size;
@@ -735,6 +749,14 @@ impl EtsCalculation {
   }
 
   pub fn statistic(&mut self, index: i32) -> f64 {
+    match index {
+      8 => return self.step_size,
+      9 => return self.samples_in_period as f64,
+      _ => {}
+    }
+    if let Some(fit) = &self.excel_trend {
+      return fit.statistic(index).unwrap_or(f64::NAN);
+    }
     self.initialize();
     match index {
       1 => self.alpha,
@@ -744,20 +766,26 @@ impl EtsCalculation {
       5 => self.smape,
       6 => self.mae,
       7 => self.rmse,
-      8 => self.step_size,
-      9 => self.samples_in_period as f64,
       _ => f64::NAN,
     }
   }
 
   pub fn prediction_interval(&mut self, target: f64, level: f64) -> Result<f64, EtsError> {
-    self.initialize();
     let target = self
       .month_interval_day
       .and_then(|day| ets_month_axis_value(target, Some(day), self.date_system))
       .unwrap_or(target);
     let last = self.data.len() - 1;
     let target_offset = target - self.data[last].x;
+    if let Some(fit) = &self.excel_trend {
+      let steps = target_offset / self.step_size;
+      return if steps > 0.0 {
+        Ok(fit.confidence_interval(steps, level))
+      } else {
+        Err(EtsError::Num)
+      };
+    }
+    self.initialize();
     let size = (target_offset / self.step_size).ceil() as usize;
     if size == 0 {
       return Err(EtsError::IllegalArgument);

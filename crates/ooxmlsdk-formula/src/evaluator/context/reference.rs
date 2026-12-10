@@ -6,13 +6,15 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     if let Some(value) = self.locals.get(&local_key) {
       return value.clone().into_value(self);
     }
-    if let Some(range) = parse_table_reference(
+    match resolve_table_reference(
       self.book,
       name.as_ref(),
       self.current_sheet,
       self.current_cell,
     ) {
-      return Some(FormulaValue::Reference(range));
+      Some(Ok(range)) => return Some(FormulaValue::Reference(range)),
+      Some(Err(error)) if self.grammar.is_excel() => return Some(FormulaValue::Error(error)),
+      _ => {}
     }
     self
       .evaluate_defined_name(name)
@@ -86,12 +88,23 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       return Some(FormulaValue::Matrix(array.clone()));
     }
     let formula = self.book.defined_name_formula(scope, name)?;
+    let caller = self.current_cell.filter(|_| self.grammar.is_excel());
     if formula.trim().parse::<f64>().is_err()
-      && let Ok(reference) = QualifiedRange::parse_a1(evaluation_sheet, formula.as_ref())
+      && let Ok(mut reference) = QualifiedRange::parse_a1(evaluation_sheet, formula.as_ref())
     {
+      if let Some(caller) = caller {
+        reference.range.start = reference
+          .range
+          .start
+          .offset_defined_name(reference.start_flags, caller);
+        reference.range.end = reference
+          .range
+          .end
+          .offset_defined_name(reference.end_flags, caller);
+      }
       return Some(FormulaValue::Reference(reference));
     }
-    let parsed = parse_formula(
+    let mut parsed = parse_formula(
       evaluation_sheet,
       Cow::Owned(formula.to_string()),
       self.grammar,
@@ -99,13 +112,12 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     if !parsed.unsupported.is_empty() {
       return None;
     }
-    let borrowed_source = match &parsed.source {
-      Cow::Borrowed(source) => Some(*source),
-      Cow::Owned(_) => None,
-    };
     let scoped = self.with_current_sheet(evaluation_sheet);
-    evaluate_program_with_context(parsed.program.as_ref()?, borrowed_source, &scoped)
-      .map(FormulaValue::into_owned)
+    let program = parsed.program.as_mut()?;
+    if let Some(caller) = caller {
+      program.offset_defined_name_references(caller);
+    }
+    evaluate_program_with_context(program, None, &scoped).map(FormulaValue::into_owned)
   }
 
   pub(crate) fn evaluate_external_reference(
@@ -138,45 +150,41 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
         .evaluate_defined_name_in_scope(scope, name)
         .or(Some(FormulaValue::Error(FormulaErrorValue::Name)));
     }
-    if sheet_name.is_none() {
-      let formula = self
-        .book
-        .external_defined_name_formula(link_index, None, name)?;
-      return self
-        .book
-        .evaluate_formula_text(self.current_sheet, self.current_cell, formula);
-    }
-    let sheet_name = sheet_name?;
-    if name.contains(':') {
-      let range = QualifiedRange::parse_a1(self.current_sheet, name).ok()?;
-      let start_row = range.range.start.row.min(range.range.end.row);
-      let end_row = range.range.start.row.max(range.range.end.row);
-      let start_column = range.range.start.column.min(range.range.end.column);
-      let end_column = range.range.start.column.max(range.range.end.column);
-      let mut rows = Vec::new();
-      for row in start_row..=end_row {
-        let mut values = Vec::new();
-        for column in start_column..=end_column {
-          values.push(self.book.external_cell_value(
-            link_index,
-            sheet_name,
-            CellAddress { column, row },
-          ));
+    if let Some(sheet_name) = sheet_name {
+      if name.contains(':') {
+        let range = QualifiedRange::parse_a1(self.current_sheet, name).ok()?;
+        let start_row = range.range.start.row.min(range.range.end.row);
+        let end_row = range.range.start.row.max(range.range.end.row);
+        let start_column = range.range.start.column.min(range.range.end.column);
+        let end_column = range.range.start.column.max(range.range.end.column);
+        let mut rows = Vec::new();
+        for row in start_row..=end_row {
+          let mut values = Vec::new();
+          for column in start_column..=end_column {
+            values.push(self.book.external_cell_value(
+              link_index,
+              sheet_name,
+              CellAddress { column, row },
+            ));
+          }
+          rows.push(values);
         }
-        rows.push(values);
+        return Some(FormulaValue::Matrix(rows));
       }
-      return Some(FormulaValue::Matrix(rows));
-    }
-    if let Ok(address) = CellAddress::parse_a1(name) {
-      return Some(
-        self
-          .book
-          .external_cell_value(link_index, sheet_name, address),
-      );
+      if let Ok(address) = CellAddress::parse_a1(name) {
+        return Some(
+          self
+            .book
+            .external_cell_value(link_index, sheet_name, address),
+        );
+      }
     }
     let formula = self
       .book
-      .external_defined_name_formula(link_index, Some(sheet_name), name)?;
+      .external_defined_name_formula(link_index, sheet_name, name)?;
+    if formula.trim().is_empty() {
+      return Some(FormulaValue::Error(FormulaErrorValue::Name));
+    }
     self
       .book
       .evaluate_formula_text(self.current_sheet, self.current_cell, formula)
@@ -283,12 +291,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     } else {
       reference
     };
-    if let Some(table) =
-      parse_table_reference(self.book, reference, self.current_sheet, self.current_cell)
-    {
-      return Some(table);
-    }
-    crate::parser::parse_formula_range(self.current_sheet, reference)
+    resolve_table_reference(self.book, reference, self.current_sheet, self.current_cell)
+      .and_then(Result::ok)
+      .or_else(|| crate::parser::parse_formula_range(self.current_sheet, reference))
   }
 
   pub(crate) fn range_values(&self, range: &QualifiedRange<'doc>) -> Vec<FormulaValue<'doc>> {
@@ -373,6 +378,20 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     request: &PivotDataRequest<'doc>,
   ) -> std::result::Result<FormulaValue<'doc>, FormulaErrorValue> {
     let block_sheet = self.range_sheet(&request.block);
+    if let Some(report) = self.book.pivot_reports.iter().rev().find(|report| {
+      let start = report.range.start;
+      // Excel also accepts the single cell immediately above the left header.
+      let above_header = start.row.checked_sub(1).is_some_and(|row| {
+        let anchor = CellAddress { row, ..start };
+        ranges_intersect(&CellRange::new(anchor, anchor), &request.block.range)
+      });
+      report.sheet == block_sheet
+        && (ranges_intersect(&report.range, &request.block.range) || above_header)
+    }) {
+      return self
+        .pivot_report_value(report, request)
+        .ok_or(FormulaErrorValue::Ref);
+    }
     let pivot = self
       .book
       .pivot_tables
@@ -446,6 +465,54 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       FormulaPivotFunction::Auto | FormulaPivotFunction::Sum => values.iter().sum(),
     };
     Ok(FormulaValue::Number(result))
+  }
+
+  fn pivot_report_value(
+    &self,
+    report: &crate::FormulaPivotReport<'doc>,
+    request: &PivotDataRequest<'doc>,
+  ) -> Option<FormulaValue<'doc>> {
+    let data_address = report.data_start;
+    if let Some(requested) = &request.data_field_name {
+      let caption = self.book.cell_value(
+        report.sheet,
+        CellAddress {
+          row: data_address.row.checked_sub(1)?,
+          ..data_address
+        },
+      );
+      if !pivot_name_eq(&report.data_source_field, requested)
+        && !pivot_name_eq(&self.text(&caption), requested)
+      {
+        return None;
+      }
+    }
+    let row = match request.filters.as_slice() {
+      [] => report.grand_total_row?,
+      [filter] if pivot_name_eq(&report.row_field, &filter.field_name) => {
+        let end = report
+          .grand_total_row
+          .map_or(report.range.end.row, |total| total.saturating_sub(1));
+        (data_address.row..=end).find(|&row| {
+          let label = self.book.cell_value(
+            report.sheet,
+            CellAddress {
+              column: report.range.start.column,
+              row,
+            },
+          );
+          pivot_value_eq(&self.text(&label), &filter.match_value)
+        })?
+      }
+      _ => return None,
+    };
+    Some(self.book.cell_value(
+      report.sheet,
+      CellAddress {
+        row,
+        ..data_address
+      },
+    ))
   }
 
   pub(crate) fn range_sheet(&self, range: &QualifiedRange<'doc>) -> SheetId {

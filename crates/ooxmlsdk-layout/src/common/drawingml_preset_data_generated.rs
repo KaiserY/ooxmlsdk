@@ -47,8 +47,8 @@ const ACCENT_BORDER_CALLOUT1_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_BORDER_CALLOUT1_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_BORDER_CALLOUT1_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),
@@ -147,8 +147,8 @@ const ACCENT_BORDER_CALLOUT2_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_BORDER_CALLOUT2_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_BORDER_CALLOUT2_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),
@@ -264,8 +264,8 @@ const ACCENT_BORDER_CALLOUT3_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_BORDER_CALLOUT3_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_BORDER_CALLOUT3_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),
@@ -350,8 +350,8 @@ const ACCENT_CALLOUT1_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_CALLOUT1_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_CALLOUT1_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),
@@ -450,8 +450,8 @@ const ACCENT_CALLOUT2_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_CALLOUT2_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_CALLOUT2_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),
@@ -567,8 +567,8 @@ const ACCENT_CALLOUT3_PATH_0_COMMANDS: &[PathCommandDef] = &[
 ];
 const ACCENT_CALLOUT3_PATH_1_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "t" }),
-  PathCommandDef::Close,
   PathCommandDef::LineTo(PointDef { x: "x1", y: "b" }),
+  PathCommandDef::Close,
 ];
 const ACCENT_CALLOUT3_PATH_2_COMMANDS: &[PathCommandDef] = &[
   PathCommandDef::MoveTo(PointDef { x: "x1", y: "y1" }),

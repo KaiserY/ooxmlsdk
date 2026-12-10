@@ -1,4 +1,4 @@
-//! Native Word grid pens are three-dimensional hexagonal tubes, including
+//! Native Office grid pens are three-dimensional hexagonal tubes, including
 //! rounded caps and bends. Projecting a uniform two-dimensional pen loses
 //! their physical cross section. Native VF7 buffers corroborate this mesh.
 
@@ -169,6 +169,7 @@ fn lower(
   width: f32,
   minimum: f32,
   color: crate::common::Color,
+  occlude_with_floor: bool,
 ) {
   let radius = projection.pen_width(width, minimum) / projection.scale * 0.5;
   let material = projection.unlit_pen_color(RgbColor {
@@ -176,19 +177,85 @@ fn lower(
     g: color.g,
     b: color.b,
   });
-  for triangle in tube(path, radius) {
-    let projected = triangle.map(|p| {
-      projection.project_model([
+  let mut paint = |face: &[Vertex]| {
+    // A triangle gains at most one vertex per floor clipping plane.
+    let mut projected = [(0.0, 0.0); 8];
+    for (out, p) in projected.iter_mut().zip(face) {
+      *out = projection.project_model([
         p[0] - projection.model_width * 0.5,
         p[1] - projection.model_height * 0.5,
         projection.model_depth * 0.5 - p[2],
-      ])
-    });
+      ]);
+    }
     // Native indexed triangles own independent coverage. PathItem uses
     // even-odd fill, so combining both sides of a closed tube would cancel
     // its interior. The scene resolves these opaque faces together on the
     // same MSAA samples, without independently antialiasing their seams.
-    push_chart_polygon(items, &projected, material, None);
+    push_chart_polygon(items, &projected[..face.len()], material, None);
+  };
+  for triangle in tube(path, radius) {
+    if occlude_with_floor {
+      paint_with_floor_occlusion(triangle, projection, &mut paint);
+    } else {
+      paint(&triangle);
+    }
+  }
+}
+
+fn paint_with_floor_occlusion(
+  triangle: Triangle,
+  projection: Chart3DProjection,
+  paint: &mut impl FnMut(&[Vertex]),
+) {
+  let elevation = projection.rotate_x_rad.sin();
+  let rotation = projection.rotate_y_rad.sin();
+  let floor = projection.model_height;
+  if elevation <= 0.0 || triangle.iter().all(|point| point[1] <= floor) {
+    paint(&triangle);
+    return;
+  }
+  // The native renderer depth-tests the tube against the floor. A point
+  // below it is hidden only when its view ray intersects the floor rectangle
+  // on the way to the camera. Express those five half-planes in model space.
+  let distances = |[x, y, z]: Vertex| {
+    let below = y - floor;
+    let intersection_x = x * elevation + below * rotation;
+    let intersection_z = z * elevation + below;
+    [
+      below,
+      intersection_x,
+      projection.model_width * elevation - intersection_x,
+      intersection_z,
+      projection.model_depth * elevation - intersection_z,
+    ]
+  };
+  let mut inside = triangle.to_vec();
+  for plane in 0..5 {
+    let mut clipped = Vec::new();
+    let mut outside = Vec::new();
+    for (a, b) in inside.iter().zip(inside.iter().cycle().skip(1)) {
+      let da = distances(*a)[plane];
+      let db = distances(*b)[plane];
+      if da >= 0.0 {
+        clipped.push(*a);
+      }
+      if da <= 0.0 {
+        outside.push(*a);
+      }
+      if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+        let t = da / (da - db);
+        let point = std::array::from_fn(|i| a[i] + t * (b[i] - a[i]));
+        clipped.push(point);
+        outside.push(point);
+      }
+    }
+    if outside.len() >= 3 {
+      paint(&outside);
+    }
+    if clipped.len() < 3 {
+      return;
+    }
+    inside = clipped;
   }
 }
 
@@ -204,6 +271,12 @@ pub(super) fn lower_grid(
   if !projection.right_angle_axes || projection.model_pen_scale.is_none() || color.a != 255 {
     return false;
   }
+  let path = grid_path(projection, position, horizontal_value);
+  lower(items, projection, &path, width, minimum, color, false);
+  true
+}
+
+fn grid_path(projection: Chart3DProjection, position: f32, horizontal_value: bool) -> [Vertex; 5] {
   // Native paths extend across their walls by twice the existing model
   // plane guard (.014 in a100-unit scene), before generating rounded caps.
   let guard = 0.00014 * projection.model_width;
@@ -212,7 +285,7 @@ pub(super) fn lower_grid(
     projection.model_height,
     projection.model_depth,
   ];
-  let path = if horizontal_value {
+  if horizontal_value {
     let x = (position - projection.input.left) / projection.input.width * w;
     [
       [x, h + guard, d],
@@ -236,9 +309,7 @@ pub(super) fn lower_grid(
       }
     }
     path
-  };
-  lower(items, projection, &path, width, minimum, color);
-  true
+  }
 }
 
 pub(super) fn lower_styled_grid(
@@ -249,13 +320,7 @@ pub(super) fn lower_styled_grid(
   stroke: &crate::common::Stroke<'_>,
   minimum: f32,
 ) -> bool {
-  if stroke.dash.is_some()
-    || stroke
-      .preset_dash
-      .is_some_and(|d| d != crate::common::StrokeDashPreset::Solid)
-    || stroke.pattern.is_some()
-    || stroke.gradient.is_some()
-  {
+  if !solid_pen(stroke) {
     return false;
   }
   lower_grid(
@@ -267,6 +332,108 @@ pub(super) fn lower_styled_grid(
     minimum,
     stroke.color,
   )
+}
+
+pub(super) fn lower_grid_over_floor(
+  items: &mut Vec<PageItem>,
+  projection: Chart3DProjection,
+  position: f32,
+  stroke: &crate::common::Stroke<'_>,
+  minimum: f32,
+) -> bool {
+  if !solid_pen(stroke) || stroke.color.a != 255 {
+    return false;
+  }
+  let path = grid_path(projection, position, false);
+  lower(
+    items,
+    projection,
+    &path,
+    stroke.width.0,
+    minimum,
+    stroke.color,
+    true,
+  );
+  true
+}
+
+pub(super) fn lower_floor_outline(
+  items: &mut Vec<PageItem>,
+  projection: Chart3DProjection,
+  stroke: &crate::common::Stroke<'_>,
+  device: f32,
+) -> bool {
+  if !solid_pen(stroke) || stroke.color.a != 255 {
+    return false;
+  }
+  let [w, h, d] = [
+    projection.model_width,
+    projection.model_height,
+    projection.model_depth,
+  ];
+  let path = [
+    [0.0, h, d],
+    [0.0, h, 0.0],
+    [w, h, 0.0],
+    [w, h, d],
+    [0.0, h, d],
+  ];
+  lower(
+    items,
+    projection,
+    &path,
+    stroke.width.0,
+    device,
+    stroke.color,
+    true,
+  );
+  true
+}
+
+pub(super) fn lower_styled_axis(
+  items: &mut Vec<PageItem>,
+  camera: Chart3DProjection,
+  points: &[(f32, f32, f32)],
+  stroke: &crate::common::Stroke<'static>,
+  device: f32,
+) {
+  if solid_pen(stroke) && stroke.color.a == 255 {
+    let path = points
+      .iter()
+      .map(|&(x, y, depth)| {
+        let [x, y, z] = camera.model_point(x, y, depth);
+        [
+          x + camera.model_width * 0.5,
+          y + camera.model_height * 0.5,
+          camera.model_depth * 0.5 - z,
+        ]
+      })
+      .collect::<Vec<_>>();
+    lower(
+      items,
+      camera,
+      &path,
+      stroke.width.0,
+      device,
+      stroke.color,
+      false,
+    );
+  } else {
+    let projected = points
+      .iter()
+      .map(|&(x, y, depth)| camera.project(x, y, depth))
+      .collect::<Vec<_>>();
+    lower_projected_chart_grid(items, &projected, stroke, Some(camera), device);
+  }
+}
+
+fn solid_pen(stroke: &crate::common::Stroke<'_>) -> bool {
+  stroke.dash.is_none()
+    && stroke
+      .preset_dash
+      .is_none_or(|d| d == crate::common::StrokeDashPreset::Solid)
+    && stroke.pattern.is_none()
+    && stroke.gradient.is_none()
 }
 
 #[cfg(test)]
@@ -303,6 +470,7 @@ mod tests {
       4.0,
       1.0,
       common_rgb(RgbColor { r: 0, g: 0, b: 0 }, 1.0),
+      false,
     );
     let display = items
       .into_iter()

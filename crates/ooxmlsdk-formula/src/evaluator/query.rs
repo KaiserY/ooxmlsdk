@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +20,7 @@ pub(crate) struct QueryCell<'doc> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct QueryValueSource<'doc> {
   kind: QueryValueSourceKind<'doc>,
+  authored_range: Option<CellRange>,
   rows: usize,
   columns: usize,
   rectangular: bool,
@@ -29,7 +32,6 @@ enum QueryValueSourceKind<'doc> {
   RefList(Vec<QueryValueSource<'doc>>),
   Matrix(Vec<Vec<FormulaValue<'doc>>>),
   Scalar(FormulaValue<'doc>),
-  Empty,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +92,7 @@ impl<'doc> QueryValueSource<'doc> {
           .all(|source| source.rectangular && source.columns == columns);
         Self {
           kind: QueryValueSourceKind::RefList(sources),
+          authored_range: None,
           rows,
           columns,
           rectangular,
@@ -101,6 +104,7 @@ impl<'doc> QueryValueSource<'doc> {
         let rectangular = values.iter().all(|row| row.len() == columns);
         Self {
           kind: QueryValueSourceKind::Matrix(values),
+          authored_range: None,
           rows,
           columns,
           rectangular,
@@ -108,6 +112,7 @@ impl<'doc> QueryValueSource<'doc> {
       }
       value => Self {
         kind: QueryValueSourceKind::Scalar(value),
+        authored_range: None,
         rows: 1,
         columns: 1,
         rectangular: true,
@@ -119,11 +124,13 @@ impl<'doc> QueryValueSource<'doc> {
     evaluator: &FormulaEvaluator<'_, 'doc>,
     mut reference: QualifiedRange<'doc>,
   ) -> Self {
+    let authored_range = Some(reference.range);
     let sheet = evaluator.range_sheet(&reference);
     if reference.range.cell_count_hint() > MAX_EXPANDED_RANGE_CELLS {
       let Some(range) = evaluator.book.data_area_subrange(sheet, reference.range) else {
         return Self {
-          kind: QueryValueSourceKind::Empty,
+          kind: QueryValueSourceKind::Reference(reference),
+          authored_range,
           rows: 0,
           columns: 0,
           rectangular: true,
@@ -140,6 +147,7 @@ impl<'doc> QueryValueSource<'doc> {
       + 1;
     Self {
       kind: QueryValueSourceKind::Reference(reference),
+      authored_range,
       rows,
       columns,
       rectangular: true,
@@ -148,6 +156,30 @@ impl<'doc> QueryValueSource<'doc> {
 
   pub(crate) fn dimensions(&self) -> (usize, usize) {
     (self.rows, self.columns)
+  }
+
+  pub(crate) fn reference_dimensions(&self) -> Option<(usize, usize)> {
+    let range = self.authored_range?;
+    Some((
+      range.start.row.abs_diff(range.end.row) as usize + 1,
+      range.start.column.abs_diff(range.end.column) as usize + 1,
+    ))
+  }
+
+  pub(crate) fn extent_from_reference_start(&self) -> (usize, usize) {
+    match (&self.kind, self.authored_range) {
+      (QueryValueSourceKind::Reference(reference), Some(range)) if self.rows > 0 => {
+        let first_row = range.start.row.min(range.end.row);
+        let first_column = range.start.column.min(range.end.column);
+        let last_row = reference.range.start.row.max(reference.range.end.row);
+        let last_column = reference.range.start.column.max(reference.range.end.column);
+        (
+          (last_row - first_row) as usize + 1,
+          (last_column - first_column) as usize + 1,
+        )
+      }
+      _ => self.dimensions(),
+    }
   }
 
   pub(crate) fn is_ref_list(&self) -> bool {
@@ -159,13 +191,27 @@ impl<'doc> QueryValueSource<'doc> {
   }
 
   pub(crate) fn resized_from_top_left(&self, rows: usize, columns: usize) -> Option<Self> {
+    self.resized_reference(rows, columns, None)
+  }
+
+  pub(crate) fn resized_from_authored_start(&self, rows: usize, columns: usize) -> Option<Self> {
+    self.resized_reference(rows, columns, self.authored_range)
+  }
+
+  fn resized_reference(
+    &self,
+    rows: usize,
+    columns: usize,
+    authored_range: Option<CellRange>,
+  ) -> Option<Self> {
     if rows == 0 || columns == 0 {
       return None;
     }
     match &self.kind {
       QueryValueSourceKind::Reference(reference) => {
-        let start_row = reference.range.start.row.min(reference.range.end.row);
-        let start_column = reference.range.start.column.min(reference.range.end.column);
+        let range = authored_range.unwrap_or(reference.range);
+        let start_row = range.start.row.min(range.end.row);
+        let start_column = range.start.column.min(range.end.column);
         let row_count = u32::try_from(rows).ok()?;
         let column_count = u32::try_from(columns).ok()?;
         let end_row = start_row.checked_add(row_count)?.checked_sub(1)?;
@@ -188,6 +234,7 @@ impl<'doc> QueryValueSource<'doc> {
             start_flags: reference.start_flags,
             end_flags: reference.end_flags,
           }),
+          authored_range: self.authored_range,
           rows,
           columns,
           rectangular: true,
@@ -245,7 +292,6 @@ impl<'doc> QueryValueSource<'doc> {
         value: value.clone(),
         query_empty: false,
       }),
-      QueryValueSourceKind::Empty => None,
     }
   }
 
@@ -367,7 +413,7 @@ impl<'doc> CriteriaPlan<'doc> {
     if let CriteriaOperand::Error(query) = self.operand {
       let ordering = match candidate {
         FormulaValue::Error(candidate) => {
-          formula_error_criteria_code(*candidate).cmp(&formula_error_criteria_code(query))
+          formula_error_comparison_code(*candidate).cmp(&formula_error_comparison_code(query))
         }
         _ => return matches!(self.op, QueryOp::NotEqual),
       };
@@ -657,10 +703,6 @@ impl<'doc> LookupPlan<'doc> {
       match_whole_cell,
       case_sensitive: false,
     }
-  }
-
-  pub(crate) fn op(&self) -> QueryOp {
-    self.op
   }
 
   pub(crate) fn expects_text(&self) -> bool {
@@ -1011,7 +1053,7 @@ fn criteria_error_value(value: &str) -> Option<FormulaErrorValue> {
   }
 }
 
-fn formula_error_criteria_code(value: FormulaErrorValue) -> i32 {
+fn formula_error_comparison_code(value: FormulaErrorValue) -> i32 {
   match value {
     FormulaErrorValue::Null => 0,
     FormulaErrorValue::Div0 => 7,
@@ -1120,6 +1162,46 @@ pub(crate) fn compare_numbers(left: f64, right: f64) -> i32 {
   } else {
     1
   }
+}
+
+pub(super) fn compare_xlookup_values(
+  evaluator: &FormulaEvaluator<'_, '_>,
+  left: &FormulaValue<'_>,
+  right: &FormulaValue<'_>,
+) -> Option<Ordering> {
+  // Calc lookups can match a logical value against 0 or 1, including arrays from ISNUMBER.
+  let numeric_booleans = matches!(
+    evaluator.grammar,
+    FormulaGrammar::CalcA1 | FormulaGrammar::OpenFormula
+  );
+  if numeric_booleans
+    && let Some((left, right)) =
+      query_candidate_number(left, false).zip(query_candidate_number(right, false))
+  {
+    return Some(compare_numbers(left, right).cmp(&0));
+  }
+  let type_rank = |value: &FormulaValue<'_>| match value {
+    FormulaValue::Number(_) => Some(0),
+    FormulaValue::String(_) => Some(1),
+    FormulaValue::Boolean(_) if numeric_booleans => Some(0),
+    FormulaValue::Boolean(_) => Some(2),
+    FormulaValue::Error(_) => Some(3),
+    FormulaValue::Blank => Some(4),
+    FormulaValue::Matrix(_) | FormulaValue::Reference(_) | FormulaValue::RefList(_) => None,
+  };
+  Some(match (left, right) {
+    (FormulaValue::Number(left), FormulaValue::Number(right)) => {
+      compare_numbers(*left, *right).cmp(&0)
+    }
+    (FormulaValue::String(left), FormulaValue::String(right)) => {
+      compare_text(evaluator, left, right, false).cmp(&0)
+    }
+    (FormulaValue::Boolean(left), FormulaValue::Boolean(right)) => left.cmp(right),
+    (FormulaValue::Error(left), FormulaValue::Error(right)) => {
+      formula_error_comparison_code(*left).cmp(&formula_error_comparison_code(*right))
+    }
+    _ => type_rank(left)?.cmp(&type_rank(right)?),
+  })
 }
 
 pub(crate) fn compare_text(

@@ -273,8 +273,16 @@ fn push_structured_reference_specifier(
       text.push(']');
     }
     FormulaStructuredReferenceSpecifier::Column(column) => {
+      let column = program.symbols.get(*column)?;
+      let nested = column.trim() != column;
+      if nested {
+        text.push('[');
+      }
       text.push('[');
-      push_structured_reference_column(program.symbols.get(*column)?, text);
+      push_structured_reference_column(column, text);
+      if nested {
+        text.push(']');
+      }
       text.push(']');
     }
     FormulaStructuredReferenceSpecifier::ColumnRange { start, end } => {

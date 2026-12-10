@@ -66,6 +66,19 @@ impl SheetViewCatalog {
       has_extensions: sheet_views.extension_list.is_some(),
     }
   }
+
+  pub(super) fn load_manual_row_height_pt(&self, height_pt: f64) -> f64 {
+    // Excel loads manual heights against a 96dpi view when sheetView is
+    // absent, then uses the configured worksheet device for layout. A
+    // workbook view alone leaves this fallback in place. The 50% and 200%
+    // sheet-view probes show that view zoom is independent of this step.
+    if self.views.is_empty() {
+      const FALLBACK_VIEW_DPI: f64 = 96.0;
+      height_pt * (FALLBACK_VIEW_DPI / f64::from(super::worksheet::OFFICE_WORKSHEET_FONT_DPI))
+    } else {
+      height_pt
+    }
+  }
 }
 
 impl SheetViewModel {

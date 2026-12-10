@@ -9,37 +9,10 @@ pub(super) fn legacy_chart_defaults(package: &WordprocessingDocument) -> bool {
   else {
     return false;
   };
-  // Office uses the producer's application/version for pre-2010 chart
-  // defaults, independently of w:compatibilityMode. Native PDF controls
-  // distinguish these exact application identifiers from a Microsoft
-  // prefix, case changes, missing metadata and versions >=13. LibreOffice's
-  // XmlFilterBase::checkDocumentProperties uses the same metadata owner,
-  // but its broader prefix test is not Word's actual recognition rule.
-  if !matches!(
-    properties.application.as_deref(),
-    Some(
-      "Microsoft Office Word"
-        | "Microsoft Excel"
-        | "Microsoft PowerPoint"
-        | "Microsoft Macintosh Word"
-        | "Microsoft Macintosh Excel"
-        | "Microsoft Macintosh PowerPoint"
-    )
-  ) {
-    return false;
-  }
-  properties
-    .application_version
-    .as_deref()
-    .and_then(|version| version.split_once('.'))
-    .filter(|(major, minor)| {
-      (1..=2).contains(&major.len())
-        && (1..=4).contains(&minor.len())
-        && major.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-    })
-    .and_then(|(major, _)| major.parse::<u8>().ok())
-    .is_some_and(|major| major <= 12)
+  crate::render::chart::office_legacy_chart_defaults(
+    properties,
+    crate::render::chart::ChartHostApplication::Wordprocessing,
+  )
 }
 
 pub(super) fn hyphenation_settings(

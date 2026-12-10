@@ -165,13 +165,13 @@ pub enum EntityTypeEnum {
   AdminDistrict2,
   #[sdk(rename = "AdminDistrict3")]
   AdminDistrict3,
-  #[sdk(rename = "Continent")]
+  #[sdk(rename = "Continent", alias = "continent")]
   Continent,
-  #[sdk(rename = "CountryRegion")]
+  #[sdk(rename = "CountryRegion", alias = "countryRegion")]
   CountryRegion,
   #[sdk(rename = "Locality")]
   Locality,
-  #[sdk(rename = "Ocean")]
+  #[sdk(rename = "Ocean", alias = "ocean")]
   Ocean,
   #[sdk(rename = "Planet")]
   Planet,
@@ -181,6 +181,8 @@ pub enum EntityTypeEnum {
   Region,
   #[sdk(rename = "Unsupported")]
   Unsupported,
+  #[sdk(rename = "countryRegions")]
+  CountryRegions,
 }
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, ooxmlsdk_derive::SdkEnum)]
 pub enum GeoProjectionType {

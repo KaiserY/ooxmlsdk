@@ -50,6 +50,30 @@ struct Triangle {
   material: Option<usize>,
 }
 
+enum TextureMaterial {
+  Linear(LinearMaterial),
+  Hatch(crate::common::PatternFill),
+}
+
+impl TextureMaterial {
+  fn color(&self, uv: [f64; 2]) -> [f64; 3] {
+    let pattern = match self {
+      Self::Linear(material) => return material.color(uv),
+      Self::Hatch(pattern) => pattern,
+    };
+    let [x, y] = uv;
+    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x.floor(), y - y.floor());
+    let sample = |u, v| f64::from(u8::from(pattern.is_foreground(u, v)));
+    let row = |v| sample(ix, v) * (1.0 - fx) + sample(ix + 1, v) * fx;
+    let weight = row(iy) * (1.0 - fy) + row(iy + 1) * fy;
+    let colors = |c: crate::common::Color| [c.r, c.g, c.b].map(f64::from);
+    let fg = colors(pattern.foreground);
+    let bg = colors(pattern.background);
+    std::array::from_fn(|i| bg[i] + (fg[i] - bg[i]) * weight)
+  }
+}
+
 struct LinearMaterial {
   stops: Vec<GradientStop<'static>>,
   axis: [f64; 2],
@@ -160,8 +184,9 @@ pub(super) fn projected_linear_gradient(
 #[derive(Default)]
 pub(super) struct Scene {
   triangles: Vec<Triangle>,
-  materials: Vec<LinearMaterial>,
-  backdrop: Option<shadow_plane::ImagePlane>,
+  materials: Vec<TextureMaterial>,
+  backdrop: Option<super::shadow_plane::ImagePlane>,
+  associated_alpha_render_target: bool,
 }
 
 struct Projector {
@@ -373,10 +398,12 @@ pub(super) fn lower(
       }
       if let ShapeStyleValue::Paint(stroke) = &paint.stroke
         && (stroke.color.a != 255
-          || stroke.dash.is_some()
+          || stroke.resolved_dash().is_some()
           || stroke.pattern.is_some()
           || stroke.gradient.is_some()
-          || stroke.compound.is_some())
+          || stroke
+            .compound
+            .is_some_and(|compound| compound != crate::common::StrokeCompound::Single))
       {
         return None;
       }
@@ -395,6 +422,9 @@ pub(super) fn lower(
   };
   let mut scene = Scene {
     backdrop: shadow_plane::lower(slices, style, &projector).ok()?,
+    associated_alpha_render_target: style.excel_radial_layout
+      == Some(super::excel_chart::RadialLayoutHost::Worksheet)
+      && style.fixed_output_raster_dpi <= crate::units::CSS_PIXELS_PER_INCH,
     ..Default::default()
   };
   for slice in slices {
@@ -404,15 +434,24 @@ pub(super) fn lower(
     // because a previously ignored 3-D node is now retained.
     let (shape_3d, bevels) = source_3d
       .and_then(|source| source.shape.as_deref())
-      .filter(|shape| {
-        matches!(
-          shape.preset_material,
-          None | Some(a::PresetMaterialTypeValues::WarmMatte)
-        ) || (shape.preset_material == Some(a::PresetMaterialTypeValues::Clear)
-          && projector.camera.is_some())
+      .filter(|shape| match shape.preset_material {
+        None | Some(a::PresetMaterialTypeValues::WarmMatte) => true,
+        Some(a::PresetMaterialTypeValues::Matte) => {
+          style.excel_radial_layout.is_some()
+            || style.layout_profile == super::ChartLayoutProfile::PowerPoint
+        }
+        Some(a::PresetMaterialTypeValues::Clear) => projector.camera.is_some(),
+        _ => false,
       })
       .and_then(|shape| {
-        bevel::Bevels::resolve(shape, plot.width, thickness).map(|bevels| (Some(shape), bevels))
+        bevel::Bevels::resolve(
+          shape,
+          plot.width,
+          thickness,
+          style.excel_radial_layout == Some(super::excel_chart::RadialLayoutHost::Worksheet)
+            || style.layout_profile == super::ChartLayoutProfile::PowerPoint,
+        )
+        .map(|bevels| (Some(shape), bevels))
       })
       .unwrap_or_default();
     let material_preset = shape_3d.and_then(|shape| shape.preset_material);
@@ -438,9 +477,7 @@ pub(super) fn lower(
     bounds[3] += pen_radius;
     let material = match paint.map(|p| &p.fill) {
       Some(ShapeStyleValue::Paint(Fill::Gradient(gradient))) => {
-        let index = scene.materials.len();
-        scene.materials.push(LinearMaterial::new(gradient, bounds));
-        Some(index)
+        Some(scene.linear_material(gradient, bounds))
       }
       _ => None,
     };
@@ -571,13 +608,37 @@ pub(super) fn lower(
       scene.tube(&projector, hub, bottom(hub), radius, color);
     }
   }
-  chart_3d_scene_image(
+  let mut image = chart_3d_scene_image(
     &[],
     Some(common_rect(plot.left, plot.top, plot.width, plot.height)),
     style.fixed_output_raster_dpi,
     style.layout_profile,
-    Some(&scene),
-  )
+    style.pie_scene_print(),
+    super::word_scene_tiles::SceneLayers {
+      mesh: Some(&scene),
+      ..Default::default()
+    },
+  )?;
+  // Excel retains the thin, shared separator in a lossless color plane on
+  // screen-quality chartsheets. Independently colored slice pens can use DCT.
+  if style.excel_radial_layout == Some(super::excel_chart::RadialLayoutHost::Chartsheet)
+    && style.fixed_output_raster_dpi <= crate::units::CSS_PIXELS_PER_INCH
+    && style
+      .worksheet_print
+      .is_some_and(|print| print.scale == 1.0)
+    && let Some(paint) = slices
+      .first()
+      .and_then(|slice| style.point_styles.get(slice.index))
+    && matches!(paint.stroke, ShapeStyleValue::Paint(_))
+    && slices.iter().all(|slice| {
+      style.point_styles.get(slice.index).is_some_and(|point| {
+        point.stroke == paint.stroke && matches!(point.fill, ShapeStyleValue::Paint(Fill::Solid(_)))
+      })
+    })
+  {
+    image.content_type = Some(crate::common::OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE.to_owned());
+  }
+  Some(image)
 }
 
 // The same rounded-tube construction as word_lathe_outline, with the pie
@@ -676,7 +737,17 @@ impl Scene {
     bounds: [f64; 4],
   ) -> usize {
     let index = self.materials.len();
-    self.materials.push(LinearMaterial::new(gradient, bounds));
+    self
+      .materials
+      .push(TextureMaterial::Linear(LinearMaterial::new(
+        gradient, bounds,
+      )));
+    index
+  }
+
+  pub(super) fn hatch_material(&mut self, pattern: crate::common::PatternFill) -> usize {
+    let index = self.materials.len();
+    self.materials.push(TextureMaterial::Hatch(pattern));
     index
   }
 
@@ -684,7 +755,7 @@ impl Scene {
     &mut self,
     points: [[f64; 2]; 3],
     depth: [f64; 3],
-    uv: [[f64; 2]; 3],
+    texture: [[f64; 3]; 3],
     material: usize,
     diffuse: f32,
   ) {
@@ -695,26 +766,27 @@ impl Scene {
         color: [255.0 * f64::from(diffuse); 3],
         alpha: 255.0,
         specular: 0.0,
-        texture: [uv[i][0] * depth[i], uv[i][1] * depth[i], depth[i]],
+        texture: texture[i],
       }),
       material: Some(material),
     });
   }
 
-  /// Reuse the depth-tested mesh for Cartesian surface triangles. Projected
-  /// depth is reciprocal clip-W; materials are resolved before submission.
+  /// Reuse the depth-tested mesh for Cartesian surface triangles. Materials are
+  /// resolved before submission and larger depth values are nearer.
   pub(super) fn projected_triangle(
     &mut self,
     points: [[f64; 2]; 3],
     depth: [f64; 3],
-    color: RgbColor,
+    colors: [RgbColor; 3],
+    alpha: u8,
   ) {
     self.triangles.push(Triangle {
       vertices: std::array::from_fn(|i| Vertex {
         point: points[i],
         depth: depth[i],
-        color: rgb(color),
-        alpha: 255.0,
+        color: rgb(colors[i]).map(|c| c * f64::from(alpha) / 255.0),
+        alpha: f64::from(alpha),
         specular: 0.0,
         texture: [0.0, 0.0, 1.0],
       }),
@@ -765,7 +837,10 @@ impl Scene {
         let (color, alpha) = material::diffuse(projector, point, lights[i]);
         vertex.color = color;
         vertex.alpha = alpha;
-        vertex.specular = if projector.material == Some(a::PresetMaterialTypeValues::Clear) {
+        vertex.specular = if matches!(
+          projector.material,
+          Some(a::PresetMaterialTypeValues::Clear | a::PresetMaterialTypeValues::Matte)
+        ) {
           material::specular(
             camera,
             point,
@@ -880,6 +955,19 @@ impl Scene {
     let mut image = RgbaImage::new(mapping.width_px, mapping.height_px);
     for (pixel, sum) in image.pixels_mut().zip(sums) {
       let n = sum[3];
+      if self.associated_alpha_render_target {
+        // Excel Screen reads the resolved eight-bit premultiplied target
+        // through GDI+. The straight color plane used for the codec trial
+        // retains each channel's resolve and unassociation rounding.
+        let resolve = |value: u16| ((value + 4) / 8) as u8;
+        let alpha = resolve(if has_alpha { n } else { 255 * n });
+        let [r, g, b] = crate::common::gdiplus_unassociate_rgb(
+          [resolve(sum[0]), resolve(sum[1]), resolve(sum[2])],
+          alpha,
+        );
+        *pixel = Rgba([r, g, b, alpha]);
+        continue;
+      }
       if has_alpha {
         if n > 0 {
           let channel =
@@ -906,7 +994,7 @@ impl Scene {
   }
 }
 
-fn edge(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
+pub(super) fn edge(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> f64 {
   (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
 }
 
@@ -916,7 +1004,7 @@ fn raster_triangle(
   sample: [f64; 2],
   depth: &mut [f64],
   colors: &mut [[u8; 4]],
-  material: Option<&LinearMaterial>,
+  material: Option<&TextureMaterial>,
   blend_alpha: bool,
 ) {
   let [width, height] = size;
@@ -1201,7 +1289,7 @@ mod tests {
       let mut scene = Scene::default();
       let triangles = [(red, [1.0, 3.0, 1.0]), (blue, [2.0; 3])];
       for i in if reverse { [1, 0] } else { [0, 1] } {
-        scene.projected_triangle(points, triangles[i].1, triangles[i].0);
+        scene.projected_triangle(points, triangles[i].1, [triangles[i].0; 3], 255);
       }
       scene
         .rasterize(PageToRasterMapping {
@@ -1330,8 +1418,11 @@ mod tests {
         ],
         material: Some(0),
       }],
-      materials: vec![LinearMaterial::new(&gradient, [0.0, 0.0, 1.0, 1.0])],
-      backdrop: None,
+      materials: vec![TextureMaterial::Linear(LinearMaterial::new(
+        &gradient,
+        [0.0, 0.0, 1.0, 1.0],
+      ))],
+      ..Scene::default()
     };
     let image = scene
       .rasterize(PageToRasterMapping {
@@ -1413,8 +1504,7 @@ mod tests {
           material: None,
         })
         .collect(),
-      materials: Vec::new(),
-      backdrop: None,
+      ..Scene::default()
     };
     let forward = scene.rasterize(mapping).unwrap();
     scene.triangles.reverse();

@@ -4,8 +4,8 @@ use super::*;
 use common::DisplayItem;
 use std::{collections::BTreeMap, ops::Range};
 
-#[derive(Default)]
 pub(super) struct GridBorders {
+  row_count: usize,
   horizontal: Edges,
   vertical: Edges,
 }
@@ -31,35 +31,72 @@ pub(super) fn default_edge(unstyled: bool) -> LineProperties {
 }
 
 impl GridBorders {
+  pub(super) fn new(row_count: usize) -> Self {
+    Self {
+      row_count,
+      horizontal: Edges::new(),
+      vertical: Edges::new(),
+    }
+  }
+
   pub(super) fn cell(
     &mut self,
     rows: Range<usize>,
     cols: Range<usize>,
-    borders: &TableCellBorders,
+    right_to_left: bool,
+    direct: &TableCellBorders,
+    style: Option<&TableStyleBorders>,
+    default: &LineProperties,
   ) {
-    for col in cols.clone() {
-      // PowerPoint extends the merge origin's border over its perimeter.
-      // Beyond its own column that extension defers to a neighboring origin.
-      // Direct formatting in covered tc records does not paint an edge.
-      let extended = col != cols.start;
-      record(
-        &mut self.horizontal,
+    let (origin, left, right) = if right_to_left {
+      (cols.end - 1, cols.end, cols.start)
+    } else {
+      (cols.start, cols.start, cols.end)
+    };
+    for (boundary, direct, styled) in [
+      (
         rows.start,
-        col,
-        &borders.top,
-        extended,
-      );
-      record(
-        &mut self.horizontal,
+        direct.top.as_ref(),
+        style.and_then(|s| s.top.as_ref()),
+      ),
+      (
         rows.end,
-        col,
-        &borders.bottom,
-        extended,
-      );
+        direct.bottom.as_ref(),
+        style.and_then(|s| s.bottom.as_ref()),
+      ),
+    ] {
+      let perimeter = boundary == 0 || boundary == self.row_count;
+      for col in cols.clone() {
+        // The origin supplies its direct border across the table perimeter.
+        // At a shared row boundary it supplies only its own grid column.
+        let extended = col != origin;
+        let direct = direct.filter(|_| perimeter || !extended);
+        record(
+          &mut self.horizontal,
+          boundary,
+          col,
+          direct.or(styled).unwrap_or(default),
+          extended,
+          direct.is_some(),
+        );
+      }
     }
-    for row in rows {
-      record(&mut self.vertical, cols.start, row, &borders.left, false);
-      record(&mut self.vertical, cols.end, row, &borders.right, false);
+    for (boundary, direct, styled) in [
+      (
+        left,
+        direct.left.as_ref(),
+        style.and_then(|s| s.left.as_ref()),
+      ),
+      (
+        right,
+        direct.right.as_ref(),
+        style.and_then(|s| s.right.as_ref()),
+      ),
+    ] {
+      let border = direct.or(styled).unwrap_or(default);
+      for row in rows.clone() {
+        record(&mut self.vertical, boundary, row, border, false, false);
+      }
     }
   }
 
@@ -91,20 +128,22 @@ fn record(
   edges: &mut Edges,
   boundary: usize,
   index: usize,
-  border: &Option<LineProperties>,
+  line: &LineProperties,
   extended: bool,
+  direct: bool,
 ) {
-  let Some(line) = border else { return };
   let new_edge = || Edge {
     line: line.clone(),
     extended,
   };
-  // Among declarations of equal priority the upper/left origin paints first,
+  // Among equal declarations the earlier logical origin paints first,
   // including an explicit noFill.
   edges
     .entry((boundary, index))
     .and_modify(|edge| {
-      if edge.extended && !extended {
+      // A neighboring grid cell's direct formatting can replace the
+      // inherited continuation of the earlier merge.
+      if edge.extended && direct {
         *edge = new_edge();
       }
     })
@@ -168,7 +207,7 @@ pub(super) fn shadow_bounds(
     .iter()
     .filter_map(|item| {
       let single = std::slice::from_ref(item);
-      if let Some(line) = powerpoint_line_shadow_surface_bounds(single, frame) {
+      if let Some(line) = powerpoint_line_surface_bounds(single, frame) {
         return Some(line);
       }
       let mut bounds = common::drawingml_stroke::display_items_stroke_bounds(single);

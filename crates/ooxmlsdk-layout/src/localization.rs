@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use icu_locale::fallback::LocaleFallbacker;
@@ -138,16 +139,13 @@ impl OfficeLocaleContext {
   }
 
   pub(crate) fn excel_auxiliary_line_break_font(&self) -> Option<&'static str> {
-    // Excel's native edit formatter enables its East Asian character policy
-    // from the authoring language. The auxiliary face comes from application
-    // resources, independently of workbook Normal and theme major/minor fonts.
-    // Native zh-CN/en-US authoring controls and independent Normal/theme
-    // controls identify the zh-CN resource bitmap exactly as SimSun's cmap.
-    (self
+    // Excel selects the auxiliary character classifier from the authoring
+    // language. Native zh-CN controls identify SimSun's cmap and keep the
+    // same breaks across six display languages and independent cell fonts.
+    self
       .default_document_resource_locale()
       .is_simplified_chinese()
-      && self.resource_locale().is_simplified_chinese())
-    .then_some("SimSun")
+      .then_some("SimSun")
   }
 
   pub(crate) fn field_invalid_citation_source(&self) -> &'static str {
@@ -166,12 +164,12 @@ impl OfficeLocaleContext {
 struct OfficeUiStringOverrides {
   language: &'static str,
   chart_title: Option<&'static str>,
-  word_chart_series_prefix: Option<&'static str>,
+  chart_series_prefix: Option<&'static str>,
   chart_axis_title: Option<&'static str>,
   pie_aggregate_category: Option<&'static str>,
   waterfall_legend: Option<[&'static str; 3]>,
-  boolean_values: Option<[&'static str; 2]>,
   invalid_citation_source: Option<&'static str>,
+  excel_pivot_captions: Option<(&'static str, &'static str)>,
 }
 
 const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
@@ -180,62 +178,62 @@ const OFFICE_UI_STRING_OVERRIDES: &[OfficeUiStringOverrides] = &[
     language: "es",
     pie_aggregate_category: Some("Otros"),
     chart_title: Some("Título del gráfico"),
-    word_chart_series_prefix: None,
+    chart_series_prefix: None,
     // Current Of16-06.docx Office PDF, automatic ChartEx axis/legend text.
     chart_axis_title: Some("Título del eje"),
     waterfall_legend: Some(["Aumento", "Disminución", "Total"]),
-    boolean_values: Some(["FALSO", "VERDADERO"]),
     invalid_citation_source: None,
+    excel_pivot_captions: None,
   },
   OfficeUiStringOverrides {
     // Current Office UI export: tdf127777.
     language: "fr",
     pie_aggregate_category: Some("Autre"),
     chart_title: Some("Titre du graphique"),
-    word_chart_series_prefix: Some("Série"),
+    chart_series_prefix: Some("Série"),
     chart_axis_title: Some("Titre de l'axe"),
     waterfall_legend: None,
-    boolean_values: Some(["FAUX", "VRAI"]),
     invalid_citation_source: None,
+    excel_pivot_captions: None,
   },
   OfficeUiStringOverrides {
     language: "de",
     pie_aggregate_category: Some("Andere"),
     // Current Office tdf121744.docx PDF, automatic c:title without c:tx.
     chart_title: Some("Diagrammtitel"),
-    word_chart_series_prefix: Some("Datenreihen"),
+    chart_series_prefix: Some("Datenreihen"),
     // Current Office DisplayUnits.docx PDF, automatic c:catAx/c:title.
     chart_axis_title: Some("Achsentitel"),
     waterfall_legend: None,
-    boolean_values: Some(["FALSCH", "WAHR"]),
     invalid_citation_source: None,
+    excel_pivot_captions: None,
   },
   OfficeUiStringOverrides {
     language: "ja",
     pie_aggregate_category: Some("その他"),
     chart_title: Some("グラフ タイトル"),
-    word_chart_series_prefix: Some("系列"),
+    chart_series_prefix: Some("系列"),
     // Current Office testChartDataTable.docx PDF, automatic bare c:catAx/c:title.
     chart_axis_title: Some("軸ラベル"),
     waterfall_legend: None,
-    boolean_values: None,
     // sdt-citation-run.docx uses English bibliography language (1033),
     // but the unresolved-field diagnostic follows Japanese Office UI.
     invalid_citation_source: Some("無効な資料文献が指定されました。"),
+    excel_pivot_captions: None,
   },
   OfficeUiStringOverrides {
     language: "ko",
     pie_aggregate_category: Some("기타"),
     // Current Office legend_manual_layout.xlsx chart-sheet PDF.
     chart_title: Some("차트 제목"),
-    word_chart_series_prefix: Some("계열"),
+    chart_series_prefix: Some("계열"),
     // Native independent ChartEx category/value-title controls, Korean UI.
     chart_axis_title: Some("축 제목"),
     // Word's automatic ChartEx roles use UI resources (Of16-01.docx),
     // independently of its Chinese format and authoring locales.
     waterfall_legend: Some(["증가", "감소", "합계"]),
-    boolean_values: None,
     invalid_citation_source: None,
+    excel_pivot_captions: Some(("행 레이블", "총합계")),
   },
 ];
 
@@ -246,17 +244,70 @@ fn ui_string_overrides(ui_language: Option<&str>) -> Option<&'static OfficeUiStr
     .find(|strings| strings.language == locale.id.language.as_str())
 }
 
+pub(crate) fn office_excel_pivot_captions(
+  ui_language: &str,
+) -> Option<(&'static str, &'static str)> {
+  ui_string_overrides(Some(ui_language))?.excel_pivot_captions
+}
+
+pub(crate) fn office_excel_table_column_prefix(ui_language: &str) -> &'static str {
+  // Query table captions are regenerated using the installed Excel UI pack.
+  match canonical_locale(ui_language)
+    .map(|locale| locale.id.to_string())
+    .as_deref()
+  {
+    Some("zh-CN" | "ja-JP") => "列",
+    Some("zh-TW") => "欄",
+    Some("ko-KR") => "열",
+    Some("de-DE") => "Spalte",
+    Some("es-MX") => "Columna",
+    Some("fr-CA") => "Colonne",
+    _ => "Column",
+  }
+}
+
 pub(crate) fn office_automatic_chart_title(ui_language: Option<&str>) -> &'static str {
   ui_string_overrides(ui_language)
     .and_then(|strings| strings.chart_title)
     .unwrap_or_else(|| OfficeStringCatalog::for_ui_language(ui_language).chart_title())
 }
 
+pub(crate) fn office_empty_pivot_chart_guidance(ui_language: Option<&str>) -> &'static str {
+  // The empty PivotChart text is an Excel UI resource. The chart's c:lang
+  // and the document's authoring locale remain independent.
+  match ui_string_overrides(ui_language).map(|strings| strings.language) {
+    Some("de") => {
+      "Zum Erstellen eines PivotCharts wählen Sie Felder aus der PivotChart-Feldliste aus."
+    }
+    Some("es") => {
+      "Para crear un gráfico dinámico, elija los campos en la lista de campos del gráfico dinámico."
+    }
+    Some("fr") => {
+      "Pour générer un graphique croisé dynamique, choisissez des champs dans la liste des champs de graphique croisé dynamique."
+    }
+    Some("ja") => {
+      "ピボットグラフを作成するには、ピボットグラフのフィールドリストからフィールドを選択します。"
+    }
+    Some("ko") => "피벗 차트를 작성하려면 피벗 차트 필드 목록에서 필드를 선택하세요.",
+    _ => match resolve_resource_locale(ui_language) {
+      OfficeResourceLocale::SimplifiedChinese => {
+        "若要生成数据透视图，请从数据透视表字段列表中选择字段。"
+      }
+      OfficeResourceLocale::TraditionalChinese => {
+        "若要建立樞紐分析圖，請自 [樞紐分析圖欄位清單] 選擇欄位。"
+      }
+      OfficeResourceLocale::English => {
+        "To build a PivotChart, choose fields from the PivotChart Field List."
+      }
+    },
+  }
+}
+
 pub(crate) fn office_chart_series_prefix(ui_language: Option<&str>) -> &'static str {
-  // Native Word and PowerPoint chart controls resolve absent c:tx from UI resources, not
-  // c:lang or the embedded workbook. Spanish uses the English Series prefix.
+  // Word, PowerPoint and Excel resolve absent c:tx from the Office UI.
+  // The hosts choose their own separator before the ordinal.
   ui_string_overrides(ui_language)
-    .and_then(|strings| strings.word_chart_series_prefix)
+    .and_then(|strings| strings.chart_series_prefix)
     .unwrap_or_else(|| OfficeStringCatalog::for_ui_language(ui_language).chart_series)
 }
 
@@ -282,13 +333,6 @@ pub(crate) fn office_waterfall_legend(ui_language: Option<&str>) -> [&'static st
   ui_string_overrides(ui_language)
     .and_then(|strings| strings.waterfall_legend)
     .unwrap_or_else(|| OfficeStringCatalog::for_ui_language(ui_language).waterfall_legend())
-}
-
-pub(crate) fn office_boolean_text(ui_language: Option<&str>, value: bool) -> &'static str {
-  let values = ui_string_overrides(ui_language)
-    .and_then(|strings| strings.boolean_values)
-    .unwrap_or(["FALSE", "TRUE"]);
-  values[usize::from(value)]
 }
 
 pub(crate) fn office_spreadsheet_error_text<'a>(
@@ -317,6 +361,7 @@ pub(crate) fn office_spreadsheet_error_text<'a>(
     ("fr-CA", "#VALUE!") => "#VALEUR!",
     ("fr-CA", "#NAME?") => "#NOM?",
     ("fr-CA", "#NUM!") => "#NOMBRE!",
+    ("zh-CN" | "zh-TW", "#SPILL!") => "#溢出!",
     _ => error,
   }
 }
@@ -435,7 +480,48 @@ pub fn office_powerpoint_blocked_linked_image_resource(
       font_family: "SimSun",
     };
   }
+  if ui_language
+    .and_then(canonical_locale)
+    .is_some_and(|locale| locale.id.language.as_str() == "fr")
+  {
+    return OfficeMissingLinkedImageResource {
+      text: "Afin de vous aider à protéger votre confidentialité, PowerPoint a bloqué le téléchargement automatique de cette image.",
+      font_family: "Arial",
+    };
+  }
   office_missing_linked_image_resource(ui_language)
+}
+
+pub(crate) fn drawingml_missing_picture_message(
+  ui_language: Option<&str>,
+  missing_part_id: Option<&str>,
+) -> (Cow<'static, str>, &'static str) {
+  if resolve_resource_locale(ui_language).is_simplified_chinese() {
+    let text = missing_part_id.map_or(Cow::Borrowed("无法显示该图片。"), |id| {
+      Cow::Owned(format!("文件中找不到关系 ID 为 {id} 的图像部件。"))
+    });
+    return (text, "SimSun");
+  }
+  if ui_language
+    .and_then(canonical_locale)
+    .is_some_and(|locale| locale.id.language.as_str() == "fr")
+  {
+    let text = missing_part_id.map_or(
+      Cow::Borrowed("Nous ne pouvons pas afficher l’image."),
+      |id| {
+        Cow::Owned(format!(
+          "La partie de l'image avec l'ID de relation {id} n'a pas été trouvé dans le fichier."
+        ))
+      },
+    );
+    return (text, "Arial");
+  }
+  let text = missing_part_id.map_or(Cow::Borrowed("The picture can't be displayed."), |id| {
+    Cow::Owned(format!(
+      "The image part with relationship ID {id} was not found in the file."
+    ))
+  });
+  (text, "Arial")
 }
 
 pub(crate) fn drawingml_theme_script(value: &str) -> Option<Arc<str>> {
@@ -588,6 +674,21 @@ impl OfficeStringCatalog {
 
   pub(crate) fn pivot_empty(self) -> &'static str {
     self.pivot_empty
+  }
+
+  pub(crate) fn excel_pivot_blank(self) -> &'static str {
+    if self.resource_locale.is_chinese() {
+      "(空白)"
+    } else {
+      "(blank)"
+    }
+  }
+
+  pub(crate) fn excel_repaired_pivot_grand_total(self) -> Option<&'static str> {
+    self
+      .resource_locale
+      .is_simplified_chinese()
+      .then_some("总计")
   }
 
   pub(crate) fn pivot_all(self) -> &'static str {
@@ -867,14 +968,13 @@ mod excel_auxiliary_line_break_tests {
   use super::*;
 
   #[test]
-  fn authoring_policy_and_application_font_resources_have_separate_owners() {
-    let chinese = OfficeLocaleContext::new(Some("zh-CN"), Some("en-US"), Some("zh-CN"));
-    assert_eq!(chinese.excel_auxiliary_line_break_font(), Some("SimSun"));
-    let english_authoring = OfficeLocaleContext::new(Some("zh-CN"), Some("zh-CN"), Some("en-US"));
-    assert_eq!(english_authoring.excel_auxiliary_line_break_font(), None);
-    // Other resource packs have not established the same auxiliary font.
-    let english_resources = OfficeLocaleContext::new(Some("en-US"), Some("zh-CN"), Some("zh-CN"));
-    assert_eq!(english_resources.excel_auxiliary_line_break_font(), None);
+  fn excel_auxiliary_break_font_follows_the_authoring_language() {
+    for ui in ["zh-CN", "ja-JP", "en-US", "de-DE", "ko-KR", "zh-TW"] {
+      let chinese = OfficeLocaleContext::new(Some(ui), Some("en-US"), Some("zh-CN"));
+      assert_eq!(chinese.excel_auxiliary_line_break_font(), Some("SimSun"));
+      let english = OfficeLocaleContext::new(Some(ui), Some("zh-CN"), Some("en-US"));
+      assert_eq!(english.excel_auxiliary_line_break_font(), None);
+    }
     assert_eq!(
       OfficeLocaleContext::default().excel_auxiliary_line_break_font(),
       None

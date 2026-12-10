@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ooxmlsdk::parts::PartRef;
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
@@ -47,6 +48,7 @@ pub struct WorkbookValueModel<'doc> {
   pub dependency_graph: DependencyGraph<'doc>,
   pub external_references: Vec<ExternalReference<'doc>>,
   pub external_cached_cells: Vec<ExternalCachedCell<'doc>>,
+  pub external_cached_sheets: BTreeMap<usize, BTreeSet<String>>,
   pub calculation_settings: CalculationSettings,
 }
 
@@ -86,6 +88,7 @@ impl<'doc> WorkbookValueModel<'doc> {
           &metadata,
           &styles,
           &external_references,
+          identity.date_system,
         )
         .map(WorksheetValueModel::into_owned)
       })
@@ -104,15 +107,15 @@ impl<'doc> WorkbookValueModel<'doc> {
       .map(FormulaTable::into_owned)
       .collect();
     let dependency_graph = dependency_graph(&sheets, &defined_names);
+    let (external_cached_sheets, external_cached_cells) =
+      external_workbook_caches(document, &workbook_part, &workbook)?;
 
     Ok(Self {
       calculation_settings: calculation_settings(&workbook),
       calc_chain: calc_chain(document, &workbook_part)?,
       external_references,
-      external_cached_cells: external_cached_cells(document, &workbook_part, &workbook)?
-        .into_iter()
-        .map(ExternalCachedCell::into_owned)
-        .collect(),
+      external_cached_cells,
+      external_cached_sheets,
       defined_names,
       shared_formula_groups,
       array_formula_groups,
@@ -182,6 +185,12 @@ pub enum FormulaGrammar {
   ExcelR1C1,
   OpenFormula,
   CalcA1,
+}
+
+impl FormulaGrammar {
+  pub(crate) const fn is_excel(self) -> bool {
+    matches!(self, Self::ExcelA1 | Self::ExcelR1C1)
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -256,8 +265,32 @@ impl<'doc> WorksheetIdentity<'doc> {
 pub enum DateSystem {
   #[default]
   Date1900,
+  Date1900Strict,
   Date1904,
   LibreOffice,
+}
+
+impl DateSystem {
+  pub fn from_spreadsheetml(workbook: &x::Workbook) -> Self {
+    let date_1904 = workbook
+      .workbook_properties
+      .as_ref()
+      .and_then(|properties| properties.date1904)
+      .is_some_and(|value| value.as_bool());
+    if !date_1904 && workbook.conformance == Some(x::ConformanceClass::Enumstrict) {
+      Self::Date1900Strict
+    } else {
+      Self::excel_compatible(date_1904)
+    }
+  }
+
+  pub const fn excel_compatible(date_1904: bool) -> Self {
+    if date_1904 {
+      Self::Date1904
+    } else {
+      Self::Date1900
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -344,10 +377,12 @@ impl<'doc> WorkbookValueModel<'doc> {
     let mut evaluated = Vec::new();
     let mut unsupported = Vec::new();
 
+    let random_seed = fastrand::u64(..);
     for pass in 0..MAX_FORMULA_RECALC_PASSES {
       let candidates = {
         let mut candidates: Vec<EvaluatedFormula<'static>> = Vec::new();
-        let book = FormulaEvaluationBook::from_workbook_value_model(self);
+        let mut book = FormulaEvaluationBook::from_workbook_value_model(self);
+        book.random_seed = Some(random_seed);
         for (sheet_id, address) in targets.iter().copied() {
           let Some((formula, parsed)) = self.formula_at(sheet_id, address) else {
             continue;
@@ -673,6 +708,14 @@ pub struct ParsedFormula<'doc> {
 }
 
 impl<'doc> ParsedFormula<'doc> {
+  /// Whether a cell reference has a row or column relative to its caller.
+  pub fn has_relative_cell_references(&self) -> bool {
+    self
+      .program
+      .as_ref()
+      .is_some_and(FormulaProgram::has_relative_cell_references)
+  }
+
   /// Whether a cell/range reference omits both a sheet and the `!` qualifier.
   /// Excel name formulas prohibit these references even for sheet-local names
   /// (MS-XLSX 2.2.2.5); ordinary cell formulas may use them.
@@ -952,17 +995,6 @@ pub struct ExternalCachedCell<'doc> {
   pub value: FormulaValue<'doc>,
 }
 
-impl<'doc> ExternalCachedCell<'doc> {
-  fn into_owned(self) -> ExternalCachedCell<'static> {
-    ExternalCachedCell {
-      link_index: self.link_index,
-      sheet_name: Cow::Owned(self.sheet_name.into_owned()),
-      reference: Cow::Owned(self.reference.into_owned()),
-      value: self.value.into_owned(),
-    }
-  }
-}
-
 impl<'doc> ExternalReference<'doc> {
   fn into_owned(self) -> ExternalReference<'static> {
     ExternalReference {
@@ -993,9 +1025,12 @@ pub struct EvaluationContext<'doc> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormulaEvaluationBook<'doc> {
+  /// Workbook file name or opened path supplied to CELL("filename").
   pub source_file_name: Option<Cow<'doc, str>>,
   pub locale: Option<Cow<'doc, str>>,
-  /// Office UI language for formula-bar text, independent of value formatting.
+  /// Regional number and date format settings for formula format strings.
+  pub format_locale: Option<Cow<'doc, str>>,
+  /// Office UI language for formula-bar text and localized formula words.
   pub ui_language: Option<Cow<'doc, str>>,
   pub sheet_names: Vec<SheetBinding<'doc>>,
   pub cells: BTreeMap<(SheetId, CellAddress), FormulaValue<'doc>>,
@@ -1005,15 +1040,92 @@ pub struct FormulaEvaluationBook<'doc> {
   pub defined_names: BTreeMap<DefinedNameKey, Cow<'doc, str>>,
   pub defined_arrays: BTreeMap<DefinedNameKey, Vec<Vec<FormulaValue<'doc>>>>,
   pub external_cached_cells: BTreeMap<(usize, String, CellAddress), FormulaValue<'doc>>,
+  /// Each known external workbook maps to the sheet names present in its cache.
+  pub external_cached_sheets: BTreeMap<usize, BTreeSet<String>>,
   pub external_defined_names: BTreeMap<(usize, Option<String>, String), Cow<'doc, str>>,
   pub row_states: BTreeMap<(SheetId, u32), FormulaRowState>,
+  /// Realized worksheet widths in precedence order, with the default range last.
+  pub column_widths: Arc<BTreeMap<SheetId, Vec<FormulaColumnWidth>>>,
+  pub active_cell: Option<(SheetId, CellAddress)>,
   pub tables: BTreeMap<String, FormulaTable<'doc>>,
   pub pivot_tables: Vec<FormulaPivotTable<'doc>>,
+  pub pivot_reports: Vec<FormulaPivotReport<'doc>>,
+  pub local_cube: Option<Arc<crate::LocalCube>>,
   pub date_system: DateSystem,
   pub formula_search_type: FormulaSearchType,
   pub formula_match_whole_cell: bool,
   pub today_serial: Option<f64>,
   pub now_serial: Option<f64>,
+  /// A calculation's seed. Re-evaluating a cell during dependency convergence
+  /// replays its random draws. Without a seed each evaluation draws afresh.
+  pub random_seed: Option<u64>,
+  pub recorded_random_values: Option<Arc<RecordedRandomValues>>,
+}
+
+/// Native scalar draws recorded by worksheet name and A1 address. The bit
+/// representation preserves the recorded double across layout-option clones.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecordedRandomValues(BTreeMap<String, BTreeMap<CellAddress, RecordedRandomDraws>>);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RecordedRandomDraws {
+  Scalar(u64),
+  Calls(Box<[Option<u64>]>),
+}
+
+impl RecordedRandomValues {
+  pub fn insert(
+    &mut self,
+    sheet: &str,
+    address: &str,
+    value: f64,
+  ) -> std::result::Result<(), String> {
+    if !value.is_finite() {
+      return Err(format!("invalid Excel random draw for {sheet}!{address}"));
+    }
+    self.insert_cell(sheet, address, RecordedRandomDraws::Scalar(value.to_bits()))
+  }
+
+  /// Draws in source order of RAND and RANDBETWEEN calls in this cell.
+  /// A missing entry leaves that call on the calculation's own generator.
+  pub fn insert_calls(
+    &mut self,
+    sheet: &str,
+    address: &str,
+    calls: &[Option<f64>],
+  ) -> std::result::Result<(), String> {
+    if calls.iter().all(Option::is_none) || calls.iter().flatten().any(|v| !v.is_finite()) {
+      return Err(format!("invalid Excel random draws for {sheet}!{address}"));
+    }
+    let values = calls.iter().map(|v| v.map(f64::to_bits)).collect();
+    self.insert_cell(sheet, address, RecordedRandomDraws::Calls(values))
+  }
+
+  fn insert_cell(
+    &mut self,
+    sheet: &str,
+    address: &str,
+    draws: RecordedRandomDraws,
+  ) -> std::result::Result<(), String> {
+    let cell = CellAddress::parse_a1(address).map_err(|error| error.to_string())?;
+    if sheet.is_empty() || address.contains('!') || cell.row >= 1_048_576 || cell.column >= 16_384 {
+      return Err(format!("invalid Excel random draw for {sheet}!{address}"));
+    }
+    let cells = self.0.entry(sheet.to_owned()).or_default();
+    match cells.entry(cell) {
+      std::collections::btree_map::Entry::Vacant(entry) => {
+        entry.insert(draws);
+      }
+      std::collections::btree_map::Entry::Occupied(_) => {
+        return Err(format!("duplicate Excel random draw for {sheet}!{address}"));
+      }
+    }
+    Ok(())
+  }
+
+  fn get(&self, sheet: &str, cell: CellAddress) -> Option<&RecordedRandomDraws> {
+    self.0.get(sheet)?.get(&cell)
+  }
 }
 
 impl<'doc> Default for FormulaEvaluationBook<'doc> {
@@ -1021,6 +1133,7 @@ impl<'doc> Default for FormulaEvaluationBook<'doc> {
     Self {
       source_file_name: None,
       locale: None,
+      format_locale: None,
       ui_language: None,
       sheet_names: Vec::new(),
       cells: BTreeMap::new(),
@@ -1030,15 +1143,22 @@ impl<'doc> Default for FormulaEvaluationBook<'doc> {
       defined_names: BTreeMap::new(),
       defined_arrays: BTreeMap::new(),
       external_cached_cells: BTreeMap::new(),
+      external_cached_sheets: BTreeMap::new(),
       external_defined_names: BTreeMap::new(),
       row_states: BTreeMap::new(),
+      column_widths: Arc::default(),
+      active_cell: None,
       tables: BTreeMap::new(),
       pivot_tables: Vec::new(),
+      pivot_reports: Vec::new(),
+      local_cube: None,
       date_system: DateSystem::default(),
       formula_search_type: FormulaSearchType::default(),
       formula_match_whole_cell: true,
       today_serial: None,
       now_serial: None,
+      random_seed: None,
+      recorded_random_values: None,
     }
   }
 }
@@ -1049,6 +1169,18 @@ pub struct FormulaPivotTable<'doc> {
   pub target: QualifiedRange<'doc>,
   pub source: QualifiedRange<'doc>,
   pub fields: Vec<FormulaPivotField<'doc>>,
+}
+
+/// A worksheet-backed report with one row field and one value column.
+/// Its visible captions and results are read from the evaluation book's cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormulaPivotReport<'doc> {
+  pub sheet: SheetId,
+  pub range: CellRange,
+  pub data_start: CellAddress,
+  pub row_field: Cow<'doc, str>,
+  pub data_source_field: Cow<'doc, str>,
+  pub grand_total_row: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1110,6 +1242,11 @@ impl<'doc> FormulaEvaluationBookBuilder<'doc> {
 
   pub fn with_locale(mut self, locale: impl Into<Cow<'doc, str>>) -> Self {
     self.book.locale = Some(locale.into());
+    self
+  }
+
+  pub fn with_format_locale(mut self, locale: impl Into<Cow<'doc, str>>) -> Self {
+    self.book.format_locale = Some(locale.into());
     self
   }
 
@@ -1291,6 +1428,15 @@ pub struct FormulaRowState {
   pub filtered: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FormulaColumnWidth {
+  /// Inclusive zero-based bounds.
+  pub first_column: u32,
+  pub last_column: u32,
+  pub characters: u32,
+  pub is_default: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormulaTable<'doc> {
   pub sheet: SheetId,
@@ -1334,6 +1480,25 @@ impl<'doc> FormulaTable<'doc> {
 }
 
 impl<'doc> FormulaEvaluationBook<'doc> {
+  pub(crate) fn recorded_random_draws(
+    &self,
+    sheet: SheetId,
+    cell: Option<CellAddress>,
+  ) -> Option<&RecordedRandomDraws> {
+    let values = self.recorded_random_values.as_ref()?;
+    let name = &self
+      .sheet_names
+      .iter()
+      .find(|binding| binding.id == sheet)?
+      .name;
+    values.get(name, cell?)
+  }
+
+  /// Start a new volatile calculation before resolving dependent cells.
+  pub fn begin_recalculation(&mut self) {
+    self.random_seed = Some(fastrand::u64(..));
+  }
+
   /// Runs a group of immutable formula evaluations with a range-lookup cache.
   ///
   /// This mirrors Calc's interpreter-context lookup cache: results live only
@@ -1444,6 +1609,7 @@ impl<'doc> FormulaEvaluationBook<'doc> {
       defined_names,
       defined_arrays,
       external_cached_cells,
+      external_cached_sheets: model.external_cached_sheets.clone(),
       external_defined_names,
       tables: model
         .tables
@@ -1495,11 +1661,17 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     sheet_name: &str,
     address: CellAddress,
   ) -> FormulaValue<'doc> {
+    let sheet_name = sheet_name.to_ascii_uppercase();
+    let key = (link_index, sheet_name, address);
     self
       .external_cached_cells
-      .get(&(link_index, sheet_name.to_ascii_uppercase(), address))
+      .get(&key)
       .cloned()
-      .unwrap_or_default()
+      .unwrap_or_else(|| match self.external_cached_sheets.get(&link_index) {
+        Some(sheets) if sheets.contains(&key.1) => FormulaValue::Number(0.0),
+        Some(_) => FormulaValue::Error(FormulaErrorValue::Ref),
+        None => FormulaValue::Blank,
+      })
   }
 
   pub fn external_defined_name_formula(
@@ -1526,7 +1698,12 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     current_cell: Option<CellAddress>,
     formula: &str,
   ) -> Option<FormulaValue<'doc>> {
-    if let Some(value) = self.evaluate_special_formula_text(current_sheet, current_cell, formula) {
+    if let Some(value) = self.evaluate_special_formula_text(
+      current_sheet,
+      current_cell,
+      formula,
+      FormulaGrammar::ExcelA1,
+    ) {
       return Some(value);
     }
     self
@@ -1645,7 +1822,7 @@ impl<'doc> FormulaEvaluationBook<'doc> {
       return Some(FormulaValue::Error(FormulaErrorValue::Ref));
     }
     if let Some(value) =
-      self.evaluate_special_formula_text(current_sheet, current_cell, normalized.as_ref())
+      self.evaluate_special_formula_text(current_sheet, current_cell, normalized.as_ref(), grammar)
     {
       return Some(value);
     }
@@ -1669,6 +1846,21 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     address: CellAddress,
   ) -> Option<FormulaValue<'doc>> {
     let translated = translate_shared_formula_text(formula.trim(), base, address);
+    self.evaluate_formula_text(current_sheet, Some(address), &translated)
+  }
+
+  /// Evaluates a legacy conditional-format threshold shared by the range.
+  /// Excel resolves its relative offsets from A1 after reading them from
+  /// the rule's first cell, independently of the cell receiving the format.
+  pub fn evaluate_range_threshold_formula(
+    &self,
+    current_sheet: SheetId,
+    formula: &str,
+    range_origin: CellAddress,
+  ) -> Option<FormulaValue<'doc>> {
+    let address = CellAddress::default();
+    let translated =
+      crate::parser::translate_wrapped_formula_text(formula.trim(), range_origin, address);
     self.evaluate_formula_text(current_sheet, Some(address), &translated)
   }
 
@@ -1728,10 +1920,12 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     current_sheet: SheetId,
     current_cell: Option<CellAddress>,
     formula: &str,
+    grammar: FormulaGrammar,
   ) -> Option<FormulaValue<'doc>> {
     let clean = formula.trim().strip_prefix("of:").unwrap_or(formula.trim());
     let clean = clean.strip_prefix('=').unwrap_or(clean);
     if let Ok(number) = clean.parse::<f64>() {
+      let number = crate::parser::formula_number_literal(clean, number, grammar);
       return Some(FormulaValue::Number(number));
     }
     if let Some(error) = crate::parser::formula_error_value(clean) {
@@ -2134,7 +2328,8 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     }
     let text = if !formula.kind.is_array() && !text.starts_with('{') {
       crate::parser::display_legacy_implicit_intersections(&text, |reference| {
-        evaluator::parse_table_reference(self, reference, sheet, Some(address))
+        evaluator::resolve_table_reference(self, reference, sheet, Some(address))
+          .and_then(std::result::Result::ok)
           .or_else(|| {
             self
               .defined_name_formula(Some(sheet), reference)
@@ -2171,6 +2366,15 @@ impl<'doc> FormulaEvaluationBook<'doc> {
       .row_states
       .get(&(sheet, row))
       .is_some_and(|state| state.filtered)
+  }
+
+  pub(crate) fn column_width(&self, sheet: SheetId, column: u32) -> Option<FormulaColumnWidth> {
+    self
+      .column_widths
+      .get(&sheet)?
+      .iter()
+      .copied()
+      .find(|width| (width.first_column..=width.last_column).contains(&column))
   }
 
   pub fn is_nested_aggregate(&self, sheet: SheetId, address: CellAddress) -> bool {
@@ -2297,6 +2501,25 @@ impl<'doc> FormulaEvaluationBook<'doc> {
       })
   }
 
+  /// Returns the evaluating sheet and the dependencies of a name at a cell.
+  pub fn defined_name_dependencies_at(
+    &self,
+    sheet: SheetId,
+    address: CellAddress,
+    name: &str,
+  ) -> Option<(SheetId, Vec<FormulaDependency<'_>>)> {
+    let (scope, name) = self.defined_name_scope(Some(sheet), name)?;
+    let formula = self.defined_name_formula(scope, name)?;
+    let sheet = scope.unwrap_or(sheet);
+    let mut parsed = parse_formula(sheet, Cow::Borrowed(formula), FormulaGrammar::ExcelA1);
+    if let Some(program) = parsed.program.as_mut()
+      && program.offset_defined_name_references(address)
+    {
+      parsed.dependencies = crate::dependency::dependencies_from_program(sheet, Some(program));
+    }
+    Some((sheet, parsed.dependencies))
+  }
+
   pub fn defined_name_array(
     &self,
     sheet: Option<SheetId>,
@@ -2354,16 +2577,7 @@ pub enum CalculationMode {
 }
 
 fn workbook_identity<'doc>(workbook: &'doc x::Workbook) -> WorkbookIdentity<'doc> {
-  let date_system = if workbook
-    .workbook_properties
-    .as_ref()
-    .and_then(|properties| properties.date1904)
-    .is_some_and(|value| value.as_bool())
-  {
-    DateSystem::Date1904
-  } else {
-    DateSystem::Date1900
-  };
+  let date_system = DateSystem::from_spreadsheetml(workbook);
   let reference_style = workbook
     .calculation_properties
     .as_ref()
@@ -2400,6 +2614,16 @@ fn workbook_identity<'doc>(workbook: &'doc x::Workbook) -> WorkbookIdentity<'doc
   }
 }
 
+/// Pairs worksheet row records with their one-based spreadsheet row numbers.
+pub fn worksheet_rows_with_numbers(
+  worksheet: &x::Worksheet,
+) -> impl Iterator<Item = (u32, &x::Row)> {
+  worksheet.sheet_data.row.iter().scan(0u32, |number, row| {
+    *number = row.row_index.unwrap_or_else(|| number.saturating_add(1));
+    Some((*number, row))
+  })
+}
+
 fn worksheet_value_model<'doc>(
   identity: &WorksheetIdentity<'doc>,
   worksheet: Option<&'doc x::Worksheet>,
@@ -2407,11 +2631,11 @@ fn worksheet_value_model<'doc>(
   metadata: &WorkbookMetadata,
   styles: &WorkbookStyles,
   external_references: &[ExternalReference<'doc>],
+  date_system: DateSystem,
 ) -> Result<WorksheetValueModel<'doc>> {
   let mut cells = BTreeMap::new();
   if let Some(worksheet) = worksheet {
-    for (row_position, row) in worksheet.sheet_data.row.iter().enumerate() {
-      let row_index = row.row_index.unwrap_or(row_position as u32 + 1);
+    for (row_index, row) in worksheet_rows_with_numbers(worksheet) {
       let mut current_column = 0u32;
       for cell in &row.cell {
         let address = cell
@@ -2438,6 +2662,7 @@ fn worksheet_value_model<'doc>(
               metadata,
               styles,
               external_references,
+              date_system,
             },
           )?,
         );
@@ -2565,6 +2790,7 @@ struct CellValueRecordContext<'a, 'doc> {
   metadata: &'a WorkbookMetadata,
   styles: &'a WorkbookStyles,
   external_references: &'a [ExternalReference<'doc>],
+  date_system: DateSystem,
 }
 
 fn cell_value_record<'doc>(
@@ -2573,8 +2799,8 @@ fn cell_value_record<'doc>(
   cell: &'doc x::Cell,
   context: CellValueRecordContext<'_, 'doc>,
 ) -> Result<CellValueRecord<'doc>> {
-  let mut raw_value = cell_value(cell, context.shared_strings);
-  if context.metadata.is_dynamic_array_spill(cell, &raw_value) {
+  let mut raw_value = cell_value(cell, context.shared_strings, context.date_system);
+  if context.metadata.is_rich_spill_error(cell, &raw_value) {
     raw_value = FormulaValue::Error(FormulaErrorValue::Spill);
   }
   let number_format_context = cell
@@ -2816,7 +3042,11 @@ fn cell_display_text(cell: &x::Cell, shared_strings: &[String]) -> String {
   }
 }
 
-fn cell_value<'doc>(cell: &'doc x::Cell, shared_strings: &[String]) -> FormulaValue<'doc> {
+fn cell_value<'doc>(
+  cell: &'doc x::Cell,
+  shared_strings: &[String],
+  date_system: DateSystem,
+) -> FormulaValue<'doc> {
   let value = cell
     .cell_value
     .as_ref()
@@ -2828,7 +3058,11 @@ fn cell_value<'doc>(cell: &'doc x::Cell, shared_strings: &[String]) -> FormulaVa
       .map(FormulaValue::Number)
       .unwrap_or_default(),
     x::CellValues::Date => value
-      .map(|value| FormulaValue::String(Cow::Owned(value.to_string())))
+      .map(|value| {
+        crate::calc::datetime::spreadsheetml_date_serial(value, date_system)
+          .map(FormulaValue::Number)
+          .unwrap_or(FormulaValue::String(Cow::Borrowed(value)))
+      })
       .unwrap_or_default(),
     x::CellValues::Error => value
       .map(error_value)
@@ -2876,6 +3110,7 @@ fn shared_strings(
 #[derive(Clone, Debug, Default)]
 struct WorkbookMetadata {
   dynamic_array_cell_metadata: BTreeSet<u32>,
+  spill_errors: BTreeMap<u32, SpillErrorExtent>,
 }
 
 impl WorkbookMetadata {
@@ -2885,10 +3120,11 @@ impl WorkbookMetadata {
       .is_some_and(|index| self.dynamic_array_cell_metadata.contains(&index))
   }
 
-  fn is_dynamic_array_spill(&self, cell: &x::Cell, value: &FormulaValue<'_>) -> bool {
+  fn is_rich_spill_error(&self, cell: &x::Cell, value: &FormulaValue<'_>) -> bool {
     matches!(value, FormulaValue::Error(FormulaErrorValue::Value))
-      && cell.value_meta_index.is_some()
-      && self.is_dynamic_array(cell)
+      && cell
+        .value_meta_index
+        .is_some_and(|index| self.spill_errors.contains_key(&index))
   }
 }
 
@@ -2906,7 +3142,103 @@ fn workbook_metadata(
     dynamic_array_cell_metadata: dynamic_array_metadata_indices(metadata)
       .into_iter()
       .collect(),
+    spill_errors: spill_error_metadata(document, workbook_part, metadata)
+      .map_err(|error| FormulaError::Package(error.to_string()))?,
   })
+}
+
+/// The additional columns and rows intended by a cached Excel spill error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpillErrorExtent {
+  pub extra_columns: u32,
+  pub extra_rows: u32,
+}
+
+/// Resolve one-based value-metadata indexes to their rich spill error records.
+pub fn spill_error_metadata(
+  document: &SpreadsheetDocument,
+  workbook_part: &WorkbookPart,
+  metadata: &x::Metadata,
+) -> std::result::Result<BTreeMap<u32, SpillErrorExtent>, ooxmlsdk::common::SdkError> {
+  use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2017_richdata as xlrd;
+  use ooxmlsdk::sdk::SdkType;
+
+  let (Some(types), Some(blocks), Some(future)) = (
+    metadata.metadata_types.as_ref(),
+    metadata.value_metadata.as_ref(),
+    metadata
+      .future_metadata
+      .iter()
+      .find(|future| future.name == "XLRICHVALUE"),
+  ) else {
+    return Ok(BTreeMap::new());
+  };
+  let (Some(values), Some(structures)) = (
+    workbook_part.rd_rich_value_parts(document).next(),
+    workbook_part
+      .ct_rd_rich_value_structure_parts(document)
+      .next(),
+  ) else {
+    return Ok(BTreeMap::new());
+  };
+  let values = values.root_element(document)?;
+  let structures = structures.root_element(document)?;
+  let spill = |record: &x::MetadataRecord| {
+    let kind = types
+      .metadata_type
+      .get(record.type_index.checked_sub(1)? as usize)?;
+    if kind.name != future.name {
+      return None;
+    }
+    let block = future.future_metadata_block.get(record.val as usize)?;
+    let binding = block
+      .extension_list
+      .as_ref()?
+      .extension
+      .iter()
+      .filter(|extension| {
+        extension
+          .uri
+          .eq_ignore_ascii_case("{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}")
+      })
+      .flat_map(|extension| &extension.xml_children)
+      .find_map(|xml| xlrd::RichValueBlock::from_bytes(xml).ok())?;
+    let value = values.rich_value.get(binding.i as usize)?;
+    let structure = structures.rich_value_structure.get(value.s as usize)?;
+    let integer = |name| {
+      structure
+        .key
+        .iter()
+        .zip(&value.value)
+        .find_map(|(key, value)| {
+          (key.n == name && key.t == Some(xlrd::RichValueValueType::I))
+            .then(|| value.trim().parse::<u32>().ok())
+            .flatten()
+        })
+    };
+    // MS-XLSX §2.3.6.1.3.7 assigns errorType 8 to a rich spill error.
+    if structure.t != "_error" || integer("errorType") != Some(8) {
+      return None;
+    }
+    Some(SpillErrorExtent {
+      extra_columns: integer("colOffset")?,
+      extra_rows: integer("rwOffset")?,
+    })
+  };
+  Ok(
+    blocks
+      .metadata_block
+      .iter()
+      .enumerate()
+      .filter_map(|(index, block)| {
+        block
+          .metadata_record
+          .iter()
+          .find_map(spill)
+          .map(|extent| (index as u32 + 1, extent))
+      })
+      .collect(),
+  )
 }
 
 /// One-based cell-metadata indexes whose XLDAPR record has fDynamic enabled.
@@ -3024,14 +3356,43 @@ fn workbook_styles(
   })
 }
 
+/// Decodes the `_xHHHH_` escapes in a SpreadsheetML ST_Xstring value.
+pub fn decode_xstring(text: &str) -> String {
+  let Some(mut index) = text.find("_x") else {
+    return text.to_owned();
+  };
+  let mut output = String::with_capacity(text.len());
+  output.push_str(&text[..index]);
+  while index < text.len() {
+    let rest = &text[index..];
+    if rest.starts_with("_x")
+      && rest.as_bytes().get(6) == Some(&b'_')
+      && let Some(hex) = rest.get(2..6)
+      && hex.as_bytes().iter().all(u8::is_ascii_hexdigit)
+      && let Ok(value) = u32::from_str_radix(hex, 16)
+      && let Some(decoded) = char::from_u32(value)
+    {
+      // Consume the source escape once so an escaped underscore keeps
+      // the following xHHHH_ sequence literal.
+      output.push(decoded);
+      index += 7;
+      continue;
+    }
+    let ch = rest.chars().next().expect("non-empty rest has a char");
+    output.push(ch);
+    index += ch.len_utf8();
+  }
+  output
+}
+
 fn shared_string_item_text(item: &x::SharedStringItem) -> String {
   if let Some(text) = &item.text
     && let Some(content) = &text.xml_content
   {
-    return decode_excel_escaped_text(content);
+    return decode_xstring(content);
   }
 
-  decode_excel_escaped_text(
+  decode_xstring(
     &item
       .run
       .iter()
@@ -3044,10 +3405,10 @@ fn inline_string_text(value: &x::InlineString) -> String {
   if let Some(text) = &value.text
     && let Some(content) = &text.xml_content
   {
-    return decode_excel_escaped_text(content);
+    return decode_xstring(content);
   }
 
-  decode_excel_escaped_text(
+  decode_xstring(
     &value
       .run
       .iter()
@@ -3125,35 +3486,6 @@ pub fn translate_shared_formula_text(
   target: CellAddress,
 ) -> String {
   crate::parser::translate_shared_formula_text(formula, origin, target)
-}
-
-fn decode_excel_escaped_text(value: &str) -> String {
-  let mut output = String::with_capacity(value.len());
-  let mut chars = value.chars().peekable();
-  while let Some(ch) = chars.next() {
-    if ch == '_' && chars.peek() == Some(&'x') {
-      let mut escape = String::new();
-      for _ in 0..6 {
-        if let Some(next) = chars.next() {
-          escape.push(next);
-        }
-      }
-      if escape.len() == 6
-        && escape.starts_with('x')
-        && escape.ends_with('_')
-        && let Ok(codepoint) = u32::from_str_radix(&escape[1..5], 16)
-        && let Some(decoded) = char::from_u32(codepoint)
-      {
-        output.push(decoded);
-        continue;
-      }
-      output.push('_');
-      output.push_str(&escape);
-    } else {
-      output.push(ch);
-    }
-  }
-  output
 }
 
 fn formula_kind(formula: &x::CellFormula) -> FormulaKind {
@@ -3370,7 +3702,7 @@ fn workbook_tables<'doc>(
           .table_columns
           .table_column
           .iter()
-          .map(|column| Cow::Owned(column.name.clone()))
+          .map(|column| Cow::Owned(decode_xstring(&column.name)))
           .collect(),
       });
     }
@@ -3542,6 +3874,11 @@ fn lower_formula_parser_body<'doc>(
         )));
       }
       crate::parser::FormulaBodyTokenKind::Number(value) => {
+        let value = crate::parser::formula_number_literal(
+          &text[token.span.start..token.span.end],
+          value,
+          grammar,
+        );
         tokens.push(FormulaToken::Literal(FormulaValue::Number(value)));
       }
       crate::parser::FormulaBodyTokenKind::Error(error) => {
@@ -4008,11 +4345,16 @@ fn normalize_external_defined_name_formula(link_index: usize, formula: &str) -> 
   format!("[{link_index}]{sheet}!{reference}")
 }
 
-fn external_cached_cells<'doc>(
+type ExternalWorkbookCaches = (
+  BTreeMap<usize, BTreeSet<String>>,
+  Vec<ExternalCachedCell<'static>>,
+);
+
+fn external_workbook_caches(
   document: &mut SpreadsheetDocument,
   workbook_part: &WorkbookPart,
   workbook: &x::Workbook,
-) -> Result<Vec<ExternalCachedCell<'doc>>> {
+) -> Result<ExternalWorkbookCaches> {
   let reference_ids = workbook
     .external_references
     .as_ref()
@@ -4025,12 +4367,20 @@ fn external_cached_cells<'doc>(
     })
     .unwrap_or_default();
   let external_parts = ordered_external_workbook_parts(document, workbook_part, &reference_ids);
-  external_parts
-    .iter()
-    .enumerate()
-    .map(|(index, part)| external_cached_cells_from_part(document, part, index + 1))
-    .collect::<Result<Vec<_>>>()
-    .map(|cells| cells.into_iter().flatten().collect())
+  let mut sheets = BTreeMap::new();
+  let mut cells = Vec::new();
+  for (index, part) in external_parts.iter().enumerate() {
+    let link = part
+      .root_element(document)
+      .map_err(|error| FormulaError::Package(error.to_string()))?;
+    if let Some(x::ExternalLinkChoice::ExternalBook(book)) = &link.external_link_choice {
+      let link_index = index + 1;
+      let (cached_sheets, cached_cells) = read_external_workbook_cache(book, link_index);
+      sheets.insert(link_index, cached_sheets);
+      cells.extend(cached_cells);
+    }
+  }
+  Ok((sheets, cells))
 }
 
 fn ordered_external_workbook_parts(
@@ -4063,17 +4413,11 @@ fn ordered_external_workbook_parts(
   ordered
 }
 
-fn external_cached_cells_from_part<'doc>(
-  document: &mut SpreadsheetDocument,
-  part: &ooxmlsdk::parts::external_workbook_part::ExternalWorkbookPart,
+/// Reads the available sheets and typed cell values of a stored external cache.
+pub fn read_external_workbook_cache(
+  book: &x::ExternalBook,
   link_index: usize,
-) -> Result<Vec<ExternalCachedCell<'doc>>> {
-  let link = part
-    .root_element(document)
-    .map_err(|error| FormulaError::Package(error.to_string()))?;
-  let Some(x::ExternalLinkChoice::ExternalBook(book)) = &link.external_link_choice else {
-    return Ok(Vec::new());
-  };
+) -> (BTreeSet<String>, Vec<ExternalCachedCell<'static>>) {
   let sheet_names = book
     .sheet_names
     .as_ref()
@@ -4081,37 +4425,47 @@ fn external_cached_cells_from_part<'doc>(
       names
         .sheet_name
         .iter()
-        .map(|name| name.val.clone().unwrap_or_default())
+        .map(|name| name.val.as_deref().unwrap_or_default())
         .collect::<Vec<_>>()
     })
     .unwrap_or_default();
-  let Some(data_set) = &book.sheet_data_set else {
-    return Ok(Vec::new());
-  };
+  let mut sheets = BTreeSet::new();
   let mut cells = Vec::new();
-  for sheet_data in &data_set.external_sheet_data {
-    let sheet_name = sheet_names
-      .get(sheet_data.sheet_id as usize)
-      .cloned()
-      .unwrap_or_else(|| sheet_data.sheet_id.to_string());
+  for sheet_data in book
+    .sheet_data_set
+    .iter()
+    .flat_map(|data| &data.external_sheet_data)
+  {
+    let sheet_name = sheet_names.get(sheet_data.sheet_id as usize).map_or_else(
+      || sheet_data.sheet_id.to_string(),
+      |name| (*name).to_owned(),
+    );
+    sheets.insert(sheet_name.to_ascii_uppercase());
     for row in &sheet_data.external_row {
       for cell in &row.external_cell {
-        if let Some(value) = cell
-          .xstring
-          .as_ref()
-          .and_then(|value| value.0.xml_content.as_ref())
-        {
-          cells.push(ExternalCachedCell {
-            link_index,
-            sheet_name: Cow::Owned(sheet_name.clone()),
-            reference: Cow::Owned(cell.cell_reference.clone()),
-            value: formula_value_from_cached_text(value),
-          });
-        }
+        let Some(value) = cell.xstring.as_ref() else {
+          continue;
+        };
+        let text = value.0.xml_content.as_deref().unwrap_or_default();
+        let value = match cell.data_type {
+          Some(x::CellValues::String) => FormulaValue::String(Cow::Owned(decode_xstring(text))),
+          Some(x::CellValues::Boolean) => {
+            FormulaValue::Boolean(text.trim() == "1" || text.trim().eq_ignore_ascii_case("true"))
+          }
+          Some(x::CellValues::Error) => FormulaValue::Error(error_value(text.trim())),
+          _ if text.trim().is_empty() => FormulaValue::Number(0.0),
+          _ => formula_value_from_cached_text(text),
+        };
+        cells.push(ExternalCachedCell {
+          link_index,
+          sheet_name: Cow::Owned(sheet_name.clone()),
+          reference: Cow::Owned(cell.cell_reference.clone()),
+          value,
+        });
       }
     }
   }
-  Ok(cells)
+  (sheets, cells)
 }
 
 fn defined_names<'doc>(
@@ -4190,8 +4544,8 @@ fn built_in_name(name: &str) -> Option<BuiltInName> {
 mod tests {
   use super::*;
   use crate::calc::complex::FormulaComplex;
+  use crate::calc::datetime::valid_date_serial_with_system;
   use crate::calc::text::baht_text;
-  use crate::evaluator::valid_date_serial_with_system;
   use crate::function::format_complex_result;
   use crate::program::{FormulaNodeKind, FormulaReference};
 
@@ -4383,6 +4737,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let record = sheet.cells.get(&CellAddress { column: 0, row: 0 }).unwrap();
@@ -4396,6 +4751,14 @@ mod tests {
 
   #[test]
   fn shared_formula_text_translation_matches_pdf_import_logic() {
+    assert_eq!(
+      translate_shared_formula_text(
+        r#"SUM(B:B,$D:$E,'Input Sheet'!A:$C,2:$5,$2:4,"B:B",LOG10(1E3))"#,
+        CellAddress { column: 1, row: 1 },
+        CellAddress { column: 3, row: 4 },
+      ),
+      r#"SUM(D:D,$D:$E,'Input Sheet'!C:$C,5:$5,$2:7,"B:B",LOG10(1E3))"#
+    );
     assert_eq!(
       translate_shared_formula_text(
         "ROUND(B2,12)=ROUND(C2,12)",
@@ -4639,6 +5002,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let mut model = WorkbookValueModel {
@@ -4792,9 +5156,11 @@ mod tests {
       &[],
       &WorkbookMetadata {
         dynamic_array_cell_metadata: BTreeSet::from([2]),
+        ..Default::default()
       },
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let model = WorkbookValueModel {
@@ -4861,6 +5227,7 @@ mod tests {
         &WorkbookMetadata::default(),
         &WorkbookStyles::default(),
         &[],
+        DateSystem::Date1900,
       )
       .unwrap();
       let record = sheet.cells.get(&CellAddress { column: 1, row: 0 }).unwrap();
@@ -4922,6 +5289,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let record = sheet.cells.get(&CellAddress { column: 0, row: 0 }).unwrap();
@@ -5017,6 +5385,7 @@ mod tests {
         &WorkbookMetadata::default(),
         &WorkbookStyles::default(),
         &[],
+        DateSystem::Date1900,
       )
       .unwrap(),
     ];
@@ -5116,6 +5485,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let arrays = array_formula_groups(std::slice::from_ref(&sheet));
@@ -5368,6 +5738,118 @@ mod tests {
   }
 
   #[test]
+  fn volatile_random_draws_are_distinct_and_replay_within_a_calculation() {
+    let mut book = FormulaEvaluationBook {
+      random_seed: Some(19),
+      ..Default::default()
+    };
+    let a1 = CellAddress::default();
+    let sample = |book: &FormulaEvaluationBook, sheet: u32, row: u32| {
+      let address = CellAddress { column: 0, row };
+      let formula = parse_formula_text(SheetId(sheet), Cow::Borrowed("RANDARRAY(2,8,5,8,TRUE)"));
+      let Some(FormulaValue::Matrix(values)) =
+        book.evaluate_parsed_formula_raw(SheetId(sheet), Some(address), &formula, true)
+      else {
+        panic!("expected a random matrix");
+      };
+      assert_eq!(values.len(), 2);
+      values
+        .into_iter()
+        .flat_map(|row| {
+          assert_eq!(row.len(), 8);
+          row.into_iter().map(|value| {
+            let FormulaValue::Number(n) = value else {
+              panic!("expected an integer")
+            };
+            assert!(n.fract() == 0.0 && (5.0..=8.0).contains(&n));
+            n as u8
+          })
+        })
+        .collect::<Vec<_>>()
+    };
+    let first = sample(&book, 0, 0);
+    assert!(first.windows(2).any(|pair| pair[0] != pair[1]));
+    assert_eq!(sample(&book, 0, 0), first);
+    assert_ne!(sample(&book, 0, 1), first);
+    assert_ne!(sample(&book, 1, 0), first);
+    for (formula, expected) in [
+      ("RANDBETWEEN(1.2,1.9)", FormulaValue::Number(2.0)),
+      (
+        "RANDBETWEEN(4.7,4.1)",
+        FormulaValue::Error(FormulaErrorValue::Num),
+      ),
+      (
+        "RANDARRAY(1,1,1.2,5,TRUE)",
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+      ("RAND()=RAND()", FormulaValue::Boolean(false)),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(0), Some(a1), formula),
+        Some(expected)
+      );
+    }
+    book.random_seed = Some(20);
+    assert_ne!(sample(&book, 0, 0), first);
+  }
+
+  #[test]
+  fn recorded_random_draws_apply_only_to_matching_scalar_cells() {
+    let sheet = SheetId(1);
+    let a1 = Some(CellAddress::default());
+    let mut book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Orders")
+      .build();
+    let mut values = RecordedRandomValues::default();
+    values.insert("Orders", "A1", 42.0).unwrap();
+    values.insert("Orders", "B1", 0.25).unwrap();
+    values
+      .insert_calls("Orders", "C1", &[Some(0.25), Some(0.75)])
+      .unwrap();
+    values
+      .insert_calls("Orders", "D1", &[None, Some(0.125)])
+      .unwrap();
+    let eval = |book: &FormulaEvaluationBook, cell, formula| {
+      book
+        .evaluate_formula_text(sheet, cell, formula)
+        .unwrap()
+        .into_owned()
+    };
+    book.random_seed = Some(123);
+    let composite = eval(&book, a1, "RANDBETWEEN(1,100)+1");
+    book.recorded_random_values = Some(Arc::new(values));
+    assert_eq!(
+      eval(&book, a1, "RANDBETWEEN(1,100)"),
+      FormulaValue::Number(42.0)
+    );
+    assert_eq!(eval(&book, a1, "RANDBETWEEN(1,100)+1"), composite);
+    assert_eq!(
+      eval(&book, a1, "RANDBETWEEN(1,3)"),
+      FormulaValue::Error(FormulaErrorValue::Num)
+    );
+    assert_eq!(
+      eval(&book, CellAddress::parse_a1("B1").ok(), "RAND()"),
+      FormulaValue::Number(0.25)
+    );
+    assert_eq!(
+      eval(&book, CellAddress::parse_a1("C1").ok(), "=RAND()*10+RAND()"),
+      FormulaValue::Number(3.25)
+    );
+    assert_eq!(
+      eval(
+        &book,
+        CellAddress::parse_a1("D1").ok(),
+        "RANDBETWEEN(7,7)+RAND()"
+      ),
+      FormulaValue::Number(7.125)
+    );
+    assert_eq!(
+      eval(&book, CellAddress::parse_a1("E1").ok(), "RANDBETWEEN(7,7)"),
+      FormulaValue::Number(7.0)
+    );
+  }
+
+  #[test]
   fn parses_external_and_volatile_formula_dependencies() {
     let forced = parse_formula(
       SheetId(1),
@@ -5594,6 +6076,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
     let formula = sheet
@@ -5671,6 +6154,7 @@ mod tests {
       &WorkbookMetadata::default(),
       &WorkbookStyles::default(),
       &[],
+      DateSystem::Date1900,
     )
     .unwrap();
 
@@ -6269,6 +6753,125 @@ mod tests {
   }
 
   #[test]
+  fn excel_frequency_and_if_preserve_the_array_result_in_scalar_formulas() {
+    let sheet = SheetId(1);
+    let reference_row = CellAddress { column: 4, row: 3 };
+    let outside_row = CellAddress { column: 4, row: 8 };
+    let mut builder = FormulaEvaluationBookBuilder::new().with_sheet(sheet, "Sheet1");
+    for (row, value) in [1.0, 2.0, 2.0, 4.0].into_iter().enumerate() {
+      builder = builder.with_cell(
+        sheet,
+        CellAddress {
+          column: 0,
+          row: row as u32,
+        },
+        FormulaValue::Number(value),
+      );
+    }
+    let book = builder
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 4 },
+        FormulaValue::Error(FormulaErrorValue::NA),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 1, row: 0 },
+        FormulaValue::Boolean(true),
+      )
+      .build();
+    let number = FormulaValue::Number;
+    let error = FormulaValue::Error;
+    for (address, source, expected) in [
+      (
+        outside_row,
+        "SUM(IF(FREQUENCY(A1:A4,{1;2;4})>0,1))",
+        number(3.0),
+      ),
+      (outside_row, "SUM(IF({TRUE;FALSE;TRUE},2,0))", number(4.0)),
+      (reference_row, "SUM(IF(A1:A4>0,1,0))", number(1.0)),
+      (
+        outside_row,
+        "SUM(IF(A1:A4>0,1,0))",
+        error(FormulaErrorValue::Value),
+      ),
+      (outside_row, "SUM(FREQUENCY(C1:C4,{1;2;4}))", number(0.0)),
+      (outside_row, "ROWS(FREQUENCY(C1:C4,{1;2;4}))", number(4.0)),
+      (outside_row, "SUM(FREQUENCY(TRUE,{1;2;4}))", number(0.0)),
+      (outside_row, "ROWS(FREQUENCY(A1:A4,B1))", number(2.0)),
+      (
+        outside_row,
+        "SUM(FREQUENCY(A1:A5,{1;2;4}))",
+        error(FormulaErrorValue::NA),
+      ),
+      (outside_row, "SUM(FREQUENCY(A1:A4,A5))", number(4.0)),
+      (
+        reference_row,
+        "SUM(SIGN(FREQUENCY(IF(A:A=4,MATCH(A:A,A:A,0)),{1;2;4})))",
+        number(1.0),
+      ),
+      (reference_row, "MATCH(A:A,A:A,0)", number(4.0)),
+    ] {
+      let parsed = parse_formula(sheet, Cow::Borrowed(source), FormulaGrammar::ExcelA1);
+      assert_eq!(
+        book.evaluate_parsed_formula_raw(sheet, Some(address), &parsed, false),
+        Some(expected),
+        "{source}",
+      );
+    }
+    let parsed = parse_formula_text(sheet, "MATCH(A1:A4,A1:A4,0)");
+    assert_eq!(
+      book.evaluate_parsed_formula_raw(sheet, Some(outside_row), &parsed, true),
+      Some(FormulaValue::Matrix(
+        [1.0, 2.0, 2.0, 4.0]
+          .into_iter()
+          .map(|index| vec![number(index)])
+          .collect()
+      )),
+    );
+  }
+
+  #[test]
+  fn excel_countifs_aligns_full_column_criteria_and_counts_empty_tails() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 1 },
+        FormulaValue::Number(1.0),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 6 },
+        FormulaValue::Number(1.0),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 1, row: 6 },
+        FormulaValue::String(Cow::Borrowed("ready")),
+      )
+      .build();
+    for (formula, expected) in [
+      ("COUNTIFS(A:A,1,B:B,\"ready\")", FormulaValue::Number(1.0)),
+      (
+        "COUNTIFS(A:A,\"\",B:B,\"\")",
+        FormulaValue::Number(1_048_574.0),
+      ),
+      (
+        "COUNTIFS(A:A,1,B1:B7,\"ready\")",
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, formula),
+        Some(expected),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
   fn excel_array_operators_keep_unmatched_elements_as_na() {
     let number = FormulaValue::Number;
     let na = FormulaValue::Error(FormulaErrorValue::NA);
@@ -6493,12 +7096,12 @@ mod tests {
   }
 
   #[test]
-  fn evaluator_round_matches_libreoffice_corrected_rounding() {
+  fn evaluator_round_matches_excel_at_decimal_midpoint() {
     let book = FormulaEvaluationBook::default();
 
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "ROUND(1.1267819797944982,12)"),
-      Some(FormulaValue::Number(1.126781979795))
+      Some(FormulaValue::Number(1.126781979794))
     );
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "ROUND(1.1267819797945,12)"),
@@ -7007,10 +7610,9 @@ mod tests {
       (SheetId(1), Some(CellAddress { column: 0, row: 0 })),
       (SheetId(3), Some(CellAddress { column: 2, row: 4 })),
     ] {
-      assert!(
-        book
-          .evaluate_formula_text(sheet, address, "SUM([Price])")
-          .is_none_or(|value| matches!(value, FormulaValue::Error(_)))
+      assert_eq!(
+        book.evaluate_formula_text(sheet, address, "SUM([Price])"),
+        Some(FormulaValue::Error(FormulaErrorValue::Ref))
       );
     }
   }
@@ -7040,7 +7642,7 @@ mod tests {
           header_rows: 1,
           totals_rows: 1,
           columns: vec![
-            Cow::Borrowed("This is the first column"),
+            Cow::Borrowed(" This is the first column "),
             Cow::Borrowed("This is the,second column"),
           ],
         },
@@ -7050,7 +7652,7 @@ mod tests {
     let formula = parse_formula_text(
       SheetId(1),
       Cow::Borrowed(
-        "SUM(MyTable1[[#This Row],[This is the first column]:[This is the,second column]])",
+        "SUM(MyTable1[[#This Row],[ This is the first column ]:[This is the,second column]])",
       ),
     );
     assert!(formula.unsupported.is_empty());
@@ -7064,6 +7666,61 @@ mod tests {
       ),
       Some(FormulaValue::Number(15.0))
     );
+    assert_eq!(
+      book.evaluate_formula_text(
+        SheetId(1),
+        Some(CellAddress { column: 0, row: 2 }),
+        "SUBTOTAL(109,MyTable1[[ This is the first column ]])",
+      ),
+      Some(FormulaValue::Number(10.0))
+    );
+  }
+
+  #[test]
+  fn cell_width_exposes_both_items_to_nested_formulas() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBook {
+      active_cell: Some((sheet, CellAddress { column: 2, row: 0 })),
+      column_widths: Arc::new(BTreeMap::from([(
+        sheet,
+        vec![
+          FormulaColumnWidth {
+            first_column: 1,
+            last_column: 3,
+            characters: 11,
+            is_default: false,
+          },
+          FormulaColumnWidth {
+            first_column: 0,
+            last_column: XLSX_MAX_COLUMN_ZERO_BASED,
+            characters: 10,
+            is_default: true,
+          },
+        ],
+      )])),
+      ..FormulaEvaluationBook::default()
+    };
+    for (formula, expected) in [
+      (
+        r#"CELL("width",B:D)"#,
+        FormulaValue::Matrix(vec![vec![
+          FormulaValue::Number(11.0),
+          FormulaValue::Boolean(false),
+        ]]),
+      ),
+      (r#"COLUMNS(CELL("width",B1))"#, FormulaValue::Number(2.0)),
+      (
+        r#"INDEX(CELL("width",A1),1,2)"#,
+        FormulaValue::Boolean(true),
+      ),
+      (r#"@CELL("width")"#, FormulaValue::Number(11.0)),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, Some(CellAddress::default()), formula),
+        Some(expected),
+        "{formula}"
+      );
+    }
   }
 
   #[test]
@@ -8195,7 +8852,7 @@ mod tests {
         None,
         "SUMPRODUCT(G1330:G1330,I1330:I1330)"
       ),
-      Some(FormulaValue::Error(FormulaErrorValue::Value))
+      Some(FormulaValue::Number(0.0))
     );
     let sumproduct_array_book = FormulaEvaluationBookBuilder::new()
       .with_cell(
@@ -8239,6 +8896,14 @@ mod tests {
         SheetId(1),
         None,
         "SUMPRODUCT(J10:J11=9,LEFT(K10:K11,LEN(K9))=K9,L10:L11)"
+      ),
+      Some(FormulaValue::Number(0.0))
+    );
+    assert_eq!(
+      sumproduct_array_book.evaluate_formula_text(
+        SheetId(1),
+        None,
+        "SUMPRODUCT(--(J10:J11=9),--(LEFT(K10:K11,LEN(K9))=K9),L10:L11)"
       ),
       Some(FormulaValue::Number(7.0))
     );
@@ -8403,18 +9068,20 @@ mod tests {
       book.evaluate_formula_text(SheetId(1), None, "NORM.S.INV(0)"),
       Some(FormulaValue::Error(FormulaErrorValue::Num))
     );
-    assert_eq!(
-      book.evaluate_formula_text(SheetId(1), None, "LN(0)"),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
-    );
-    assert_eq!(
-      book.evaluate_formula_text(SheetId(1), None, "LOG10(0)"),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
-    );
-    assert_eq!(
-      book.evaluate_formula_text(SheetId(1), None, "LOG(-0.03,3)"),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
-    );
+    for (excel, odf) in [
+      ("LN(0)", "of:=LN(0)"),
+      ("LOG10(0)", "of:=LOG10(0)"),
+      ("LOG(-0.03,3)", "of:=LOG(-0.03;3)"),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, excel),
+        Some(FormulaValue::Error(FormulaErrorValue::Num))
+      );
+      assert_eq!(
+        book.evaluate_formula_text_with_grammar(SheetId(1), None, odf, FormulaGrammar::OpenFormula),
+        Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
+      );
+    }
     let formula = parse_formula_text(SheetId(1), Cow::Borrowed("LOG({0.54},{2})"));
     assert_eq!(
       book.evaluate_parsed_formula_raw(SheetId(1), None, &formula, true),

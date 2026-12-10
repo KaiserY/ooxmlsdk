@@ -212,6 +212,15 @@ impl ResolvedPdfOptions {
 /// Options for OOXML to PDF conversion.
 #[derive(Clone, Debug)]
 pub struct PdfOptions {
+  /// Observed Excel scalar random draws. Cells without a draw recalculate normally.
+  pub excel_random_values: Option<std::sync::Arc<ooxmlsdk_layout::options::RecordedRandomValues>>,
+  /// Native NOW() serial in milliseconds from day zero of this workbook's date system.
+  pub excel_now_serial_millis: Option<i64>,
+  /// Refresh worksheet PivotTable captions as Excel does on a repair-mode open.
+  pub excel_repair_pivot_captions: bool,
+  /// Typeface replacements from the PowerPoint environment for shape text.
+  pub powerpoint_shape_font_substitutions:
+    Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
   /// PDF version or conformance standards requested from the backend.
   pub standards: Vec<PdfStandard>,
 
@@ -231,8 +240,8 @@ pub struct PdfOptions {
   /// Input file name used by spreadsheet formulas such as CELL("filename").
   pub source_file_name: Option<String>,
 
-  /// Complete storage path used to refresh Word's FILENAME \\p field.
-  /// This is rendering context; the converter does not open this path.
+  /// Opened document path used by Word's FILENAME \\p and Excel's CELL and &Z fields.
+  /// The path is supplied as text for rendering.
   pub source_file_path: Option<String>,
 
   /// Explicit application user name for Word USERNAME field updates.
@@ -263,6 +272,10 @@ pub struct PdfOptions {
   /// language. This does not select translated application labels or value
   /// formatting conventions.
   pub default_document_language: Option<String>,
+
+  /// Windows ANSI code page of the application that replays legacy WMF.
+  /// `None` uses the metafile renderer's default charset mapping.
+  pub windows_ansi_code_page: Option<u16>,
 
   /// Available automatic hyphenation dictionaries, as BCP 47 language tags.
   /// `None` uses the bundled provider's full language set. Set this when
@@ -332,10 +345,15 @@ impl Default for PdfOptions {
       ui_language: None,
       format_locale: None,
       default_document_language: None,
+      windows_ansi_code_page: None,
       automatic_hyphenation_languages: None,
       english_hyphenation_dictionary: None,
       update_fields_at_print: None,
       print_hidden_text: None,
+      excel_random_values: None,
+      excel_now_serial_millis: None,
+      excel_repair_pivot_captions: false,
+      powerpoint_shape_font_substitutions: None,
       field_update_datetime: None,
       field_open_datetime: None,
       field_update_time_zone: None,
@@ -427,6 +445,10 @@ impl PdfOptions {
       default_document_language: self.default_document_language.clone(),
       automatic_hyphenation_languages: self.automatic_hyphenation_languages.clone(),
       english_hyphenation_dictionary: self.english_hyphenation_dictionary.clone(),
+      excel_random_values: self.excel_random_values.clone(),
+      excel_now_serial_millis: self.excel_now_serial_millis,
+      excel_repair_pivot_captions: self.excel_repair_pivot_captions,
+      powerpoint_shape_font_substitutions: self.powerpoint_shape_font_substitutions.clone(),
       field_update_datetime: self.field_update_datetime,
       field_open_datetime: self.field_open_datetime,
       field_update_time_zone: self.field_update_time_zone.clone(),

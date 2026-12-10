@@ -34,7 +34,7 @@ impl FontCell {
     let leading = ((height / DEVICE_PIXEL_PT).round() / 6.0).floor() * DEVICE_PIXEL_PT;
     Self {
       pitch: height + leading,
-      cross: m.windows_line_height_pt * (7.0 / 6.0),
+      cross: m.drawingml_stacked_cell_pt(),
       baseline: ascent + leading,
       rotated_baseline: (ascent - descent) * 0.5,
     }

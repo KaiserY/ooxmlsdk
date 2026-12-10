@@ -1063,6 +1063,27 @@ pub(crate) fn closed_shape_pen_geometry(
 }
 
 pub(crate) fn closed_shape_has_solid_pen(path: &PathItem<'_>) -> bool {
+  closed_shape_has_opaque_pen(path)
+    && path.stroke.as_ref().is_some_and(|stroke| {
+      stroke
+        .compound
+        .is_none_or(|compound| compound == StrokeCompound::Single)
+    })
+}
+
+/// The bevel's mesh encloses the outer pen. The picture material retains
+/// the individual compound bands, including the transparent gaps.
+pub(crate) fn beveled_picture_pen_geometry(
+  path: &PathItem<'_>,
+) -> Option<(Vec<PathCommand>, Rect)> {
+  if !closed_shape_has_opaque_pen(path) {
+    return None;
+  }
+  let stroke = path.stroke.as_ref()?;
+  closed_pen_contour(path, &kurbo_stroke_style(stroke, 1.0), true)
+}
+
+fn closed_shape_has_opaque_pen(path: &PathItem<'_>) -> bool {
   path.closed
     && path.stroke.as_ref().is_some_and(|stroke| {
       stroke.width.0 > 0.0
@@ -1072,9 +1093,6 @@ pub(crate) fn closed_shape_has_solid_pen(path: &PathItem<'_>) -> bool {
         })
         && stroke.pattern.is_none()
         && stroke.resolved_dash().is_none()
-        && stroke
-          .compound
-          .is_none_or(|compound| compound == StrokeCompound::Single)
         && stroke.alignment != Some(StrokeAlignment::Inside)
         && stroke_end_marker_polygons(path, stroke).is_empty()
         && stroked_open_arrow_markers(path, stroke).is_empty()

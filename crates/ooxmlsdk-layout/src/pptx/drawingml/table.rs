@@ -12,6 +12,7 @@ pub(crate) struct TableProperties {
   pub(crate) inline_style: Option<TableStyle>,
   pub(crate) background_fill: Option<FillProperties>,
   pub(crate) effects: Option<a::TablePropertiesChoice2>,
+  pub(crate) right_to_left: bool,
   pub(crate) first_row: bool,
   pub(crate) first_column: bool,
   pub(crate) last_row: bool,
@@ -166,6 +167,9 @@ impl TableProperties {
   }
 
   fn apply_dml_properties(&mut self, properties: &a::TableProperties) {
+    self.right_to_left = properties
+      .right_to_left
+      .is_some_and(|value| value.as_bool());
     self.first_row = properties.first_row.is_some_and(|value| value.as_bool());
     self.first_column = properties.first_column.is_some_and(|value| value.as_bool());
     self.last_row = properties.last_row.is_some_and(|value| value.as_bool());

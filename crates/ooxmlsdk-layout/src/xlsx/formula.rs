@@ -1,11 +1,19 @@
+mod iteration;
+
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
+use ooxmlsdk_formula::{CellAddress as FormulaAddress, DateSystem, FormulaValue, SpillErrorExtent};
 
-use super::styles::{DefinedNameBuiltin, DefinedNamesCatalog};
+use super::styles::{DefinedNamesCatalog, StylesCatalog};
 use super::workbook_catalog::WorkbookCatalog;
-use super::worksheet::{CalcCell, CalcSheet, CellAddress, CellRange};
+use super::workbook_settings::CalculationSettings;
+use super::worksheet::{
+  CalcCell, CalcSheet, CellAddress, CellRange, XLSX_MAX_COLUMN, XLSX_MAX_ROW,
+};
+use iteration::IterationPlan;
 
 // Internal convergence guards, not OOXML or LibreOffice-defined values.
 const MAX_FORMULA_RECALCULATION_PASSES: usize = 12;
@@ -13,23 +21,36 @@ const FORMULA_ZERO_TOLERANCE: f64 = 1.0e-12;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FormulaContext {
-  date_system: ooxmlsdk_formula::DateSystem,
+  pub(super) recorded_random_values: Option<Arc<ooxmlsdk_formula::RecordedRandomValues>>,
+  pub(super) local_cube: Option<Arc<ooxmlsdk_formula::LocalCube>>,
+  pub(super) workbook_location: Option<String>,
+  date_system: DateSystem,
   today_serial: Option<f64>,
   now_serial: Option<f64>,
   ui_language: Option<String>,
+  format_locale: Option<String>,
+  iteration: Option<IterationSettings>,
+  track_chart_sources: bool,
+  column_widths:
+    Arc<BTreeMap<ooxmlsdk_formula::SheetId, Vec<ooxmlsdk_formula::FormulaColumnWidth>>>,
+  active_cell: Option<(ooxmlsdk_formula::SheetId, ooxmlsdk_formula::CellAddress)>,
 }
+
+#[derive(Clone, Copy, Debug)]
+struct IterationSettings {
+  count: u32,
+  delta: f64,
+  refreshes: u8,
+}
+
+pub(super) type RefreshedCells = HashSet<(usize, CellAddress)>;
 
 impl FormulaContext {
   pub(crate) fn new(
-    date_1904: bool,
+    date_system: DateSystem,
     datetime: Option<crate::options::FieldUpdateDateTime>,
     ui_language: Option<&str>,
   ) -> Self {
-    let date_system = if date_1904 {
-      ooxmlsdk_formula::DateSystem::Date1904
-    } else {
-      ooxmlsdk_formula::DateSystem::Date1900
-    };
     // The supplied timestamp is already local civil time. TODAY uses its
     // integral date serial, while NOW retains the time-of-day fraction.
     let now_serial = datetime.and_then(|datetime| {
@@ -50,20 +71,117 @@ impl FormulaContext {
     let today_serial = now_serial.map(f64::floor);
     Self {
       date_system,
+      workbook_location: None,
       today_serial,
       now_serial,
       ui_language: ui_language.map(str::to_owned),
+      format_locale: None,
+      iteration: None,
+      track_chart_sources: false,
+      column_widths: Arc::default(),
+      active_cell: None,
+      recorded_random_values: None,
+      local_cube: None,
     }
+  }
+
+  pub(super) fn with_excel_clock(mut self, serial_millis: Option<i64>) -> Self {
+    if let Some(millis) = serial_millis {
+      let serial = millis as f64 / 86_400_000.0;
+      self.now_serial = Some(serial);
+      self.today_serial = Some(serial.floor());
+    }
+    self
+  }
+
+  pub(super) fn with_format_locale(mut self, locale: Option<&str>) -> Self {
+    self.format_locale = locale.map(str::to_owned);
+    self
+  }
+
+  pub(super) fn with_workbook_calculation(
+    mut self,
+    settings: &CalculationSettings,
+    sheets: &[CalcSheet],
+  ) -> Self {
+    self.iteration = settings.iterate.then(|| IterationSettings {
+      count: settings.iterate_count.unwrap_or(100).clamp(1, 32_767),
+      delta: settings
+        .iterate_delta
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.001),
+      // Excel recalculates an automatic circular workbook when it opens,
+      // then the fixed-output refresh performs a second calculation.
+      refreshes: if settings.calculation_mode == Some(x::CalculateModeValues::Manual) {
+        1
+      } else {
+        2
+      },
+    });
+    self.track_chart_sources = sheets.iter().any(|sheet| {
+      sheet
+        .resources
+        .drawings
+        .iter()
+        .any(|drawing| !drawing.charts.is_empty())
+    });
+    self
+  }
+
+  pub(super) fn with_worksheet_geometry(
+    mut self,
+    sheets: &[CalcSheet],
+    styles: &StylesCatalog,
+  ) -> Self {
+    self.column_widths = Arc::new(super::worksheet::formula_column_widths(sheets, styles));
+    self.active_cell = sheets.iter().find(|sheet| sheet.active).map(|sheet| {
+      let address = sheet.metrics.views.views.first().and_then(|view| {
+        let active_pane = view.pane.as_ref().and_then(|pane| pane.active_pane);
+        view
+          .selections
+          .iter()
+          .find(|selection| selection.pane == active_pane)
+          .or_else(|| view.selections.first())
+          .and_then(|selection| selection.active_cell.as_deref())
+          .and_then(CellAddress::parse_a1)
+      });
+      (
+        formula_sheet_id(sheet.workbook_index),
+        address.map(formula_address).unwrap_or_default(),
+      )
+    });
+    self
   }
 }
 
-pub(crate) fn recalculate_formula_cells(
+pub(super) fn recalculate_formula_cells(
   sheets: &mut [CalcSheet],
   defined_names: &DefinedNamesCatalog,
-  source_file_name: Option<&str>,
   workbook_catalog: &WorkbookCatalog,
   context: &FormulaContext,
-) {
+) -> RefreshedCells {
+  if let Some(metadata) = workbook_catalog
+    .relationship_resources
+    .cell_metadata
+    .as_ref()
+    && !metadata.spill_errors.is_empty()
+  {
+    let spill = Value::Error("#SPILL!".into());
+    for cell in sheets
+      .iter_mut()
+      .flat_map(|sheet| &mut sheet.rows)
+      .flat_map(|row| &mut row.cells)
+    {
+      if cell.data_type == Some(x::CellValues::Error)
+        && cell.cached_value.as_deref() == Some("#VALUE!")
+        && cell
+          .value_metadata_index
+          .is_some_and(|index| metadata.spill_errors.contains_key(&index))
+      {
+        replace_calc_cell_value(cell, &spill);
+      }
+    }
+  }
   let defined = DefinedNames::from_catalog(defined_names);
   let formulas = sheets.iter().map(formula_cells).collect::<Vec<_>>();
   let data_tables = sheets
@@ -71,117 +189,250 @@ pub(crate) fn recalculate_formula_cells(
     .map(missing_data_table_cells)
     .collect::<Vec<_>>();
   let mut book = FormulaBook::from_sheets(sheets, &defined, workbook_catalog);
-  let mut formula_book = formula_evaluation_book_from_calc_book(&book, source_file_name, context);
+  let mut formula_book = formula_evaluation_book_from_calc_book(&book, context);
+  formula_book.begin_recalculation();
+  let mut refreshed_cells = RefreshedCells::new();
+  let mut refresh = FormulaRefresh {
+    book: &mut book,
+    formula_book: &mut formula_book,
+    chart_sources: context.track_chart_sources.then_some(&mut refreshed_cells),
+  };
+  if context.iteration.is_some() || defined.has_relative_references {
+    let plan = IterationPlan::new(&formulas, refresh.formula_book);
+    if let Some(settings) = context.iteration
+      && !plan.circular.is_empty()
+    {
+      refresh.iterate(sheets, workbook_catalog, &plan, settings);
+      let mut changed_cells = Vec::new();
+      evaluate_data_tables(sheets, &refresh, &data_tables, &mut changed_cells);
+      refresh.update_cells(sheets, Some(&changed_cells));
+      return refreshed_cells;
+    }
+    if defined.has_relative_references {
+      // Adjacent cells can all use one name to refer to their previous row.
+      // Calculate precedents first so arbitrarily long chains settle in one
+      // pass. The ordinary passes below cover dynamic references.
+      for &cell in plan.precedents.iter().chain(&plan.iterative) {
+        refresh.calculate_in_order(sheets, workbook_catalog, cell);
+      }
+    }
+  }
 
   for _ in 0..MAX_FORMULA_RECALCULATION_PASSES {
-    let mut changed = false;
     let mut changed_cells = Vec::new();
     let mut refresh_all_cells = false;
-    formula_book.with_lookup_cache(|| {
-      let mut sheet_index = 0;
-      while sheet_index < sheets.len() {
-        for formula_cell in &formulas[sheet_index] {
-          if formula_contains_smart_quote(&formula_cell.formula) {
-            continue;
-          }
-          let current_sheet = formula_book_sheet_id(&book, sheet_index);
-          let current_cell = formula_address(formula_cell.address);
-          let Some(value) =
-            evaluate_formula_cell(&formula_book, current_sheet, current_cell, formula_cell)
-              .map(|value| calc_value_from_formula_value(&book, value))
-              .or_else(|| unresolved_external_reference_value(&formula_cell.formula))
-              .or_else(|| unresolved_foreign_addin_value(&formula_cell.formula))
-          else {
-            continue;
-          };
-          let repeat_scalar = formula_cell.is_array
-            && !is_dynamic_array_cell(&sheets[sheet_index], formula_cell.address, workbook_catalog);
-          if let Some(range) = formula_cell
-            .reference
-            .as_deref()
-            .and_then(CellRange::parse_a1_range)
-            && apply_array_formula_result(
-              &book,
-              &mut sheets[sheet_index],
-              range,
-              &value,
-              repeat_scalar,
-            )
-          {
-            changed = true;
-            refresh_all_cells = true;
-            continue;
-          }
-          if matches!(value, Value::Range(_) | Value::Blank) {
-            continue;
-          }
-          if replace_cell_value(&mut sheets[sheet_index], formula_cell.address, &value) {
-            changed = true;
-            changed_cells.push((sheet_index, formula_cell.address));
+    refresh.formula_book.with_lookup_cache(|| {
+      for (sheet, formulas) in formulas.iter().enumerate() {
+        for formula in formulas {
+          match refresh.calculate_cell(sheets, workbook_catalog, sheet, formula) {
+            CellUpdate::None => {}
+            CellUpdate::Scalar => changed_cells.push((sheet, formula.address)),
+            CellUpdate::Array => refresh_all_cells = true,
           }
         }
-        sheet_index += 1;
       }
     });
-    for (sheet_index, tables) in data_tables.iter().enumerate() {
-      let current_sheet = formula_book_sheet_id(&book, sheet_index);
-      for table in tables {
-        let Some(value) = evaluate_data_table_cell(&formula_book, current_sheet, table)
-          .map(|value| calc_value_from_formula_value(&book, value))
-        else {
-          continue;
-        };
-        if replace_cell_value(&mut sheets[sheet_index], table.address, &value) {
-          changed = true;
-          changed_cells.push((sheet_index, table.address));
+    evaluate_data_tables(sheets, &refresh, &data_tables, &mut changed_cells);
+    if !refresh_all_cells && changed_cells.is_empty() {
+      break;
+    }
+    refresh.update_cells(
+      sheets,
+      (!refresh_all_cells).then_some(changed_cells.as_slice()),
+    );
+  }
+  refreshed_cells
+}
+
+struct FormulaRefresh<'a> {
+  book: &'a mut FormulaBook,
+  formula_book: &'a mut ooxmlsdk_formula::FormulaEvaluationBook<'static>,
+  chart_sources: Option<&'a mut RefreshedCells>,
+}
+
+enum CellUpdate {
+  None,
+  Scalar,
+  Array,
+}
+
+impl FormulaRefresh<'_> {
+  fn calculate_cell(
+    &self,
+    sheets: &mut [CalcSheet],
+    catalog: &WorkbookCatalog,
+    sheet: usize,
+    formula: &FormulaCell,
+  ) -> CellUpdate {
+    let current_sheet = formula_book_sheet_id(self.book, sheet);
+    if formula_contains_smart_quote(&formula.formula)
+      || catalog.uses_discarded_external_link(current_sheet, &formula.formula)
+    {
+      return CellUpdate::None;
+    }
+    let current_cell = formula_address(formula.address);
+    let sheet = &mut sheets[sheet];
+    let declared = formula
+      .reference
+      .as_deref()
+      .and_then(CellRange::parse_a1_range);
+    let dynamic_array = formula.is_array && is_dynamic_array_cell(sheet, formula.address, catalog);
+    let value = evaluate_formula_cell(self.formula_book, current_sheet, current_cell, formula)
+      .map(|value| calc_value_from_formula_value(self.book, value))
+      .or_else(|| unresolved_external_reference_value(&formula.formula))
+      .or_else(|| unresolved_foreign_addin_value(&formula.formula));
+    if dynamic_array {
+      let extent = match value.as_ref().and_then(array_result_dimensions) {
+        Some((rows, columns)) if rows > 0 && columns > 0 => Some(SpillErrorExtent {
+          extra_columns: u32::try_from(columns - 1).unwrap_or(u32::MAX),
+          extra_rows: u32::try_from(rows - 1).unwrap_or(u32::MAX),
+        }),
+        // A rich error retains the intended footprint when local evaluation
+        // cannot produce the result array. Recheck the saved obstruction.
+        None if matches!(value.as_ref(), None | Some(Value::Error(_))) => {
+          cached_spill_extent(sheet, formula.address, catalog)
+        }
+        _ => None,
+      };
+      if extent
+        .is_some_and(|extent| dynamic_array_blocked(sheet, formula.address, declared, extent))
+      {
+        return replace_with_spill_error(sheet, formula.address);
+      }
+    }
+    let Some(value) = value else {
+      return CellUpdate::None;
+    };
+    let fixed_array = formula.is_array && !dynamic_array;
+    if let Some(range) = declared
+      && apply_array_formula_result(self.book, sheet, range, &value, fixed_array)
+    {
+      return CellUpdate::Array;
+    }
+    if !matches!(value, Value::Range(_) | Value::Blank)
+      && replace_cell_value(sheet, formula.address, &value)
+    {
+      CellUpdate::Scalar
+    } else {
+      CellUpdate::None
+    }
+  }
+
+  fn update_cells(&mut self, sheets: &[CalcSheet], changed: Option<&[(usize, CellAddress)]>) {
+    let all_cells;
+    let changed = if let Some(changed) = changed {
+      changed
+    } else {
+      all_cells = self.book.cells.keys().copied().collect::<Vec<_>>();
+      &all_cells
+    };
+    for &(sheet, address) in changed {
+      if let Some(cell) = sheets[sheet].cell_at(address) {
+        self.update_cell(sheet, address, formula_cell_value(cell));
+      }
+    }
+  }
+
+  fn update_cell(&mut self, sheet: usize, address: CellAddress, value: Value) -> f64 {
+    let sheet_id = formula_book_sheet_id(self.book, sheet);
+    self.formula_book.cells.insert(
+      (sheet_id, formula_address(address)),
+      formula_value_from_calc_value(&value),
+    );
+    let entry = self
+      .book
+      .cells
+      .entry((sheet, address))
+      .or_insert(Value::Blank);
+    let change = match (&*entry, &value) {
+      (Value::Number(before), Value::Number(after)) => (before - after).abs(),
+      (before, after) if before == after => 0.0,
+      _ => f64::INFINITY,
+    };
+    *entry = value;
+    if change != 0.0
+      && let Some(sources) = &mut self.chart_sources
+    {
+      sources.insert((sheet_id.0 as usize, address));
+    }
+    change
+  }
+
+  fn iterate(
+    &mut self,
+    sheets: &mut [CalcSheet],
+    catalog: &WorkbookCatalog,
+    plan: &IterationPlan<'_>,
+    settings: IterationSettings,
+  ) {
+    for &cell in &plan.circular {
+      let address = cell.formula.address;
+      if matches!(
+        self.book.cells.get(&(cell.sheet, address)),
+        None | Some(Value::Blank)
+      ) {
+        // Iteration uses the saved circular result as its seed. An absent
+        // result is a value error when Excel refreshes an imported cycle.
+        let error = Value::Error("#VALUE!".to_owned());
+        replace_cell_value(&mut sheets[cell.sheet], address, &error);
+        self.update_cell(cell.sheet, address, error);
+      }
+    }
+    for _ in 0..settings.refreshes {
+      for &cell in &plan.precedents {
+        self.calculate_in_order(sheets, catalog, cell);
+      }
+      for _ in 0..settings.count {
+        let mut change = 0.0_f64;
+        for &cell in &plan.iterative {
+          change = change.max(self.calculate_in_order(sheets, catalog, cell));
+        }
+        if change == 0.0 || change < settings.delta {
+          break;
         }
       }
     }
-    if !changed {
-      break;
+  }
+
+  fn calculate_in_order(
+    &mut self,
+    sheets: &mut [CalcSheet],
+    catalog: &WorkbookCatalog,
+    cell: iteration::CalculationCell<'_>,
+  ) -> f64 {
+    match self.calculate_cell(sheets, catalog, cell.sheet, cell.formula) {
+      CellUpdate::None => 0.0,
+      CellUpdate::Scalar => {
+        let address = cell.formula.address;
+        let value = sheets[cell.sheet]
+          .cell_at(address)
+          .map_or(Value::Blank, formula_cell_value);
+        self.update_cell(cell.sheet, address, value)
+      }
+      CellUpdate::Array => {
+        self.update_cells(sheets, None);
+        f64::INFINITY
+      }
     }
-    refresh_formula_book_cells(
-      sheets,
-      &mut book,
-      &mut formula_book,
-      if refresh_all_cells {
-        None
-      } else {
-        Some(&changed_cells)
-      },
-    );
   }
 }
 
-fn refresh_formula_book_cells(
-  sheets: &[CalcSheet],
-  book: &mut FormulaBook,
-  formula_book: &mut ooxmlsdk_formula::FormulaEvaluationBook<'static>,
-  changed_cells: Option<&[(usize, CellAddress)]>,
+fn evaluate_data_tables(
+  sheets: &mut [CalcSheet],
+  refresh: &FormulaRefresh<'_>,
+  data_tables: &[Vec<DataTableCell>],
+  changed: &mut Vec<(usize, CellAddress)>,
 ) {
-  let all_cells;
-  let changed_cells = if let Some(changed_cells) = changed_cells {
-    changed_cells
-  } else {
-    all_cells = book.cells.keys().copied().collect::<Vec<_>>();
-    &all_cells
-  };
-  for &(sheet_index, address) in changed_cells {
-    let Some(cell) = sheets
-      .get(sheet_index)
-      .and_then(|sheet| sheet.cell_at(address))
-    else {
-      continue;
-    };
-    let value = formula_cell_value(cell);
-    book.cells.insert((sheet_index, address), value.clone());
-    formula_book.cells.insert(
-      (
-        formula_book_sheet_id(book, sheet_index),
-        formula_address(address),
-      ),
-      formula_value_from_calc_value(&value),
-    );
+  for (sheet, tables) in data_tables.iter().enumerate() {
+    let current_sheet = formula_book_sheet_id(refresh.book, sheet);
+    for table in tables {
+      if let Some(value) = evaluate_data_table_cell(refresh.formula_book, current_sheet, table)
+        .map(|value| calc_value_from_formula_value(refresh.book, value))
+        && replace_cell_value(&mut sheets[sheet], table.address, &value)
+      {
+        changed.push((sheet, table.address));
+      }
+    }
   }
 }
 
@@ -198,7 +449,12 @@ fn evaluate_formula_cell<'doc>(
     );
     return book.evaluate_parsed_formula_raw(current_sheet, Some(current_cell), &parsed, true);
   }
-  book.evaluate_formula_text(current_sheet, Some(current_cell), &formula_cell.formula)
+  match book.evaluate_formula_text(current_sheet, Some(current_cell), &formula_cell.formula)? {
+    // A stored ordinary or shared formula owns one cell. Explicit fixed and
+    // dynamic array formulas take the array path above.
+    ooxmlsdk_formula::FormulaValue::Matrix(rows) => rows.into_iter().next()?.into_iter().next(),
+    value => Some(value),
+  }
 }
 
 pub(crate) fn evaluate_relative_formula_as_condition(
@@ -242,6 +498,22 @@ pub(crate) fn evaluate_relative_formula_as_number(
       formula_address(address),
     )
     .and_then(|value| formula_value_number(formula_book, &value))
+}
+
+pub(super) fn evaluate_range_threshold_formula_as_number(
+  import: &super::import::ExcelImport,
+  sheet: &CalcSheet,
+  formula: &str,
+  origin: CellAddress,
+) -> Option<f64> {
+  let sheet_index = calc_sheet_index(import, sheet)?;
+  let context = import.relative_formula_context();
+  let value = context.book.evaluate_range_threshold_formula(
+    context.sheet_id(sheet_index),
+    formula,
+    formula_address(origin),
+  )?;
+  formula_value_number(&context.book, &value)
 }
 
 pub(crate) fn evaluate_formula_as_ranges(
@@ -299,7 +571,7 @@ impl RelativeFormulaEvaluationContext {
     let defined = DefinedNames::from_catalog(defined_names);
     let calc_book = FormulaBook::from_sheets(sheets, &defined, workbook_catalog);
     let sheet_workbook_indices = calc_book.sheet_workbook_indices.clone();
-    let book = formula_evaluation_book_from_calc_book(&calc_book, None, context);
+    let book = formula_evaluation_book_from_calc_book(&calc_book, context);
     Self {
       sheet_workbook_indices,
       book,
@@ -527,9 +799,10 @@ fn cell_at_mut(sheet: &mut CalcSheet, address: CellAddress) -> Option<&mut CalcC
 }
 
 fn replace_cell_value(sheet: &mut CalcSheet, address: CellAddress, value: &Value) -> bool {
-  let Some(cell) = cell_at_mut(sheet, address) else {
-    return false;
-  };
+  cell_at_mut(sheet, address).is_some_and(|cell| replace_calc_cell_value(cell, value))
+}
+
+fn replace_calc_cell_value(cell: &mut CalcCell, value: &Value) -> bool {
   let data_type = formula_value_data_type(value);
   let Some(display_text) = value.clone().display_text() else {
     return false;
@@ -547,6 +820,75 @@ fn replace_cell_value(sheet: &mut CalcSheet, address: CellAddress, value: &Value
     cell.cached_value = cached_value;
   }
   changed
+}
+
+fn cached_spill_extent(
+  sheet: &CalcSheet,
+  address: CellAddress,
+  catalog: &WorkbookCatalog,
+) -> Option<SpillErrorExtent> {
+  let cell = sheet.cell_at(address)?;
+  if cell.data_type != Some(x::CellValues::Error) || cell.cached_value.as_deref() != Some("#SPILL!")
+  {
+    return None;
+  }
+  catalog
+    .relationship_resources
+    .cell_metadata
+    .as_ref()?
+    .spill_errors
+    .get(&cell.value_metadata_index?)
+    .copied()
+}
+
+fn replace_with_spill_error(sheet: &mut CalcSheet, address: CellAddress) -> CellUpdate {
+  if replace_cell_value(sheet, address, &Value::Error("#SPILL!".into())) {
+    CellUpdate::Scalar
+  } else {
+    CellUpdate::None
+  }
+}
+
+fn dynamic_array_blocked(
+  sheet: &CalcSheet,
+  anchor: CellAddress,
+  declared: Option<CellRange>,
+  extent: SpillErrorExtent,
+) -> bool {
+  let Some(end) = anchor
+    .col
+    .checked_add(extent.extra_columns)
+    .zip(anchor.row.checked_add(extent.extra_rows))
+    .filter(|&(col, row)| col <= XLSX_MAX_COLUMN && row <= XLSX_MAX_ROW)
+    .map(|(col, row)| CellAddress { col, row })
+  else {
+    return true;
+  };
+  // Cells in the saved result rectangle belong to the array. Only its
+  // extension can collide with independent worksheet content.
+  let owned = declared.unwrap_or_else(|| CellRange::single(anchor));
+  if owned.contains(end) {
+    return false;
+  }
+  let intended = CellRange::new(anchor, end);
+  sheet
+    .merged_ranges()
+    .iter()
+    .any(|range| range.intersects(intended))
+    || sheet
+      .resources
+      .tables
+      .iter()
+      .any(|table| table.range.is_some_and(|range| range.intersects(intended)))
+    || sheet
+      .rows_intersecting_print_area(intended)
+      .flat_map(|(_, row)| &row.cells)
+      .any(|cell| {
+        cell
+          .address()
+          .is_some_and(|address| intended.contains(address) && !owned.contains(address))
+          && cell.has_stored_content()
+      })
 }
 
 fn formula_value_data_type(value: &Value) -> Option<x::CellValues> {
@@ -582,52 +924,76 @@ fn unresolved_foreign_addin_value(formula: &str) -> Option<Value> {
     .map(|_| Value::Error("#NAME?".to_string()))
 }
 
+fn array_result_dimensions(value: &Value) -> Option<(usize, usize)> {
+  match value {
+    Value::Matrix(rows) => Some((rows.len(), rows.first().map_or(0, Vec::len))),
+    Value::Range(reference) => Some((
+      (reference.range.end.row - reference.range.start.row) as usize + 1,
+      (reference.range.end.col - reference.range.start.col) as usize + 1,
+    )),
+    _ => None,
+  }
+}
+
 fn apply_array_formula_result(
   book: &FormulaBook,
   sheet: &mut CalcSheet,
   target: CellRange,
   value: &Value,
-  repeat_scalar: bool,
+  fixed_array: bool,
 ) -> bool {
+  let dimensions = array_result_dimensions(value).or(
+    (fixed_array
+      && target.start != target.end
+      && matches!(
+        value,
+        Value::Number(_) | Value::Text(_) | Value::Bool(_) | Value::Error(_)
+      ))
+    .then_some((1, 1)),
+  );
+  let Some((rows, columns)) = dimensions else {
+    return false;
+  };
+  // A Ctrl+Shift+Enter array repeats singleton axes in its declared range.
+  // Positions beyond any other source axis receive #N/A.
+  let source_offset = |offset, length| {
+    if fixed_array && length == 1 {
+      0
+    } else {
+      offset
+    }
+  };
+  let padding = if fixed_array {
+    Value::Error("#N/A".into())
+  } else {
+    Value::Blank
+  };
   let mut changed = false;
   for row in target.start.row..=target.end.row {
+    let source_row = source_offset((row - target.start.row) as usize, rows);
     for col in target.start.col..=target.end.col {
-      let row_offset = (row - target.start.row) as usize;
-      let col_offset = (col - target.start.col) as usize;
+      let source_column = source_offset((col - target.start.col) as usize, columns);
+      let referenced_value;
       let value = match value {
         Value::Matrix(rows) => rows
-          .get(row_offset)
-          .and_then(|row| row.get(col_offset))
-          .cloned()
-          .unwrap_or(Value::Blank),
-        // A one-cell reference is a scalar result of a fixed array too
-        // (Office 57798.xlsx). Repeating it must not read neighboring cells.
-        Value::Range(reference)
-          if repeat_scalar && reference.range.start == reference.range.end =>
-        {
-          reference_cell_value(book, reference, reference.range.start)
+          .get(source_row)
+          .and_then(|row| row.get(source_column))
+          .unwrap_or(&padding),
+        Value::Range(reference) if source_row < rows && source_column < columns => {
+          referenced_value = reference_cell_value(
+            book,
+            reference,
+            CellAddress {
+              col: reference.range.start.col + source_column as u32,
+              row: reference.range.start.row + source_row as u32,
+            },
+          );
+          &referenced_value
         }
-        Value::Range(reference) => reference_cell_value(
-          book,
-          reference,
-          CellAddress {
-            col: reference.range.start.col + col_offset as u32,
-            row: reference.range.start.row + row_offset as u32,
-          },
-        ),
-        // A legacy CSE formula has a fixed output region. A scalar result
-        // fills that region (Office ArrayFormula.xlsx: {=1+2} in A1:B2).
-        // XLDAPR dynamic arrays instead spill the result's actual shape.
-        Value::Number(_) | Value::Text(_) | Value::Bool(_) | Value::Error(_)
-          if repeat_scalar && target.start != target.end =>
-        {
-          value.clone()
-        }
-        _ => return false,
+        Value::Range(_) => &padding,
+        scalar => scalar,
       };
-      if replace_cell_value(sheet, CellAddress { col, row }, &value) {
-        changed = true;
-      }
+      changed |= replace_cell_value(sheet, CellAddress { col, row }, value);
     }
   }
   changed
@@ -647,9 +1013,11 @@ struct FormulaBook {
   formulas: BTreeMap<(usize, CellAddress), FormulaText>,
   hidden_rows: HashSet<(usize, u32)>,
   filtered_rows: HashSet<(usize, u32)>,
-  external_cells: HashMap<(usize, String, CellAddress), Value>,
+  external_cells: BTreeMap<(usize, String, FormulaAddress), FormulaValue<'static>>,
+  external_cached_sheets: BTreeMap<usize, BTreeSet<String>>,
   external_defined_names: HashMap<(usize, Option<String>, String), String>,
   tables: HashMap<String, TableModel>,
+  pivot_reports: Vec<ooxmlsdk_formula::FormulaPivotReport<'static>>,
   defined: DefinedNames,
 }
 
@@ -671,34 +1039,36 @@ struct TableModel {
 #[derive(Clone, Debug, Default)]
 struct DefinedNames {
   names: HashMap<(Option<u32>, String), String>,
+  has_relative_references: bool,
 }
 
 impl DefinedNames {
   fn from_catalog(catalog: &DefinedNamesCatalog) -> Self {
     let mut names = HashMap::new();
+    let mut has_relative_references = false;
     for record in &catalog.records {
-      if record.builtin.is_some()
-        || record.hidden
-        || record.builtin == Some(DefinedNameBuiltin::PrintArea)
-      {
+      if record.builtin.is_some() || record.hidden {
         continue;
       }
       // MS-OI29500 18.2.5 / MS-XLSX 2.2.2.5 require the name-formula
       // grammar. Office removes unqualified cell references from names;
       // constants, other names and explicit sheet-relative `!` remain valid.
-      if ooxmlsdk_formula::parse_formula_text(
+      let parsed = ooxmlsdk_formula::parse_formula_text(
         ooxmlsdk_formula::SheetId(record.local_sheet_id.unwrap_or(0)),
         record.formula.as_str(),
-      )
-      .has_unqualified_cell_references()
-      {
+      );
+      if parsed.has_unqualified_cell_references() {
         continue;
       }
+      has_relative_references |= parsed.has_relative_cell_references();
       let key = record.name.to_ascii_uppercase();
       let scoped_key = (record.local_sheet_id, key);
       names.insert(scoped_key, record.formula.clone());
     }
-    Self { names }
+    Self {
+      names,
+      has_relative_references,
+    }
   }
 }
 
@@ -713,6 +1083,7 @@ impl FormulaBook {
     let mut hidden_rows = HashSet::new();
     let mut filtered_rows = HashSet::new();
     let mut tables = HashMap::new();
+    let mut pivot_reports = Vec::new();
     for (sheet_index, sheet) in sheets.iter().enumerate() {
       let filtered_range = sheet
         .metrics
@@ -761,7 +1132,8 @@ impl FormulaBook {
         );
       }
       for table in &sheet.resources.tables {
-        if let Some(range) = CellRange::parse_a1_range(&table.reference) {
+        filtered_rows.extend(table.filtered_rows().iter().map(|row| (sheet_index, *row)));
+        if let Some(range) = table.range {
           tables.insert(
             table.display_name.to_ascii_uppercase(),
             TableModel {
@@ -778,6 +1150,22 @@ impl FormulaBook {
           );
         }
       }
+      pivot_reports.extend(
+        sheet
+          .resources
+          .pivot_tables
+          .tables
+          .iter()
+          .filter_map(|pivot| pivot.worksheet_report.as_ref())
+          .map(|report| ooxmlsdk_formula::FormulaPivotReport {
+            sheet: formula_sheet_id(sheet.workbook_index),
+            range: formula_range(report.range),
+            data_start: formula_address(report.data_start),
+            row_field: Cow::Owned(report.row_field.clone()),
+            data_source_field: Cow::Owned(report.data_source_field.clone()),
+            grand_total_row: report.grand_total_row.map(|row| row - 1),
+          }),
+      );
     }
     Self {
       sheet_names: sheets.iter().map(|sheet| sheet.name.clone()).collect(),
@@ -794,12 +1182,13 @@ impl FormulaBook {
             (
               cell.link_index,
               cell.sheet_name.to_ascii_uppercase(),
-              CellAddress::parse_a1(&cell.reference)?,
+              FormulaAddress::parse_a1(&cell.reference).ok()?,
             ),
-            Value::from_cell_text(&cell.value),
+            cell.value.clone(),
           ))
         })
         .collect(),
+      external_cached_sheets: workbook_catalog.external_cached_sheets.clone(),
       external_defined_names: workbook_catalog
         .external_defined_names
         .iter()
@@ -818,6 +1207,7 @@ impl FormulaBook {
         })
         .collect(),
       tables,
+      pivot_reports,
       defined: defined.clone(),
     }
   }
@@ -829,35 +1219,21 @@ impl FormulaBook {
       .cloned()
       .unwrap_or(Value::Blank)
   }
-
-  fn external_cell(
-    &self,
-    link_index: Option<usize>,
-    sheet_name: &str,
-    address: CellAddress,
-  ) -> Value {
-    let Some(link_index) = link_index else {
-      return Value::Blank;
-    };
-    self
-      .external_cells
-      .get(&(link_index, sheet_name.to_ascii_uppercase(), address))
-      .cloned()
-      .unwrap_or(Value::Blank)
-  }
 }
 
 fn formula_evaluation_book_from_calc_book(
   book: &FormulaBook,
-  source_file_name: Option<&str>,
   context: &FormulaContext,
 ) -> ooxmlsdk_formula::FormulaEvaluationBook<'static> {
   ooxmlsdk_formula::FormulaEvaluationBook {
     date_system: context.date_system,
+    recorded_random_values: context.recorded_random_values.clone(),
+    local_cube: context.local_cube.clone(),
     today_serial: context.today_serial,
     now_serial: context.now_serial,
     ui_language: context.ui_language.clone().map(Cow::Owned),
-    source_file_name: source_file_name.map(|name| Cow::Owned(name.to_string())),
+    format_locale: context.format_locale.clone().map(Cow::Owned),
+    source_file_name: context.workbook_location.clone().map(Cow::Owned),
     sheet_names: book
       .sheet_names
       .iter()
@@ -912,16 +1288,8 @@ fn formula_evaluation_book_from_calc_book(
       })
       .collect(),
     defined_arrays: BTreeMap::new(),
-    external_cached_cells: book
-      .external_cells
-      .iter()
-      .map(|((link_index, sheet_name, address), value)| {
-        (
-          (*link_index, sheet_name.clone(), formula_address(*address)),
-          formula_value_from_calc_value(value),
-        )
-      })
-      .collect(),
+    external_cached_cells: book.external_cells.clone(),
+    external_cached_sheets: book.external_cached_sheets.clone(),
     external_defined_names: book
       .external_defined_names
       .iter()
@@ -933,6 +1301,8 @@ fn formula_evaluation_book_from_calc_book(
       })
       .collect(),
     row_states: formula_row_states(book),
+    column_widths: Arc::clone(&context.column_widths),
+    active_cell: context.active_cell,
     tables: book
       .tables
       .iter()
@@ -954,6 +1324,7 @@ fn formula_evaluation_book_from_calc_book(
         )
       })
       .collect(),
+    pivot_reports: book.pivot_reports.clone(),
     ..ooxmlsdk_formula::FormulaEvaluationBook::default()
   }
 }
@@ -1013,10 +1384,7 @@ fn calc_cell_address(address: ooxmlsdk_formula::CellAddress) -> CellAddress {
 }
 
 fn calc_cell_range(range: ooxmlsdk_formula::CellRange) -> CellRange {
-  CellRange {
-    start: calc_cell_address(range.start),
-    end: calc_cell_address(range.end),
-  }
+  CellRange::new(calc_cell_address(range.start), calc_cell_address(range.end))
 }
 
 fn formula_value_from_calc_value(value: &Value) -> ooxmlsdk_formula::FormulaValue<'static> {
@@ -1071,32 +1439,37 @@ fn calc_value_from_formula_value(
         })
         .collect(),
     ),
-    ooxmlsdk_formula::FormulaValue::Reference(reference) => Value::Range(Reference {
-      sheet_index: book
-        .sheet_workbook_indices
-        .iter()
-        .position(|index| *index as u32 == reference.sheet.0),
-      external_link_index: None,
-      external_sheet_name: None,
-      range: calc_cell_range(reference.range),
-    }),
-    ooxmlsdk_formula::FormulaValue::RefList(mut references) => {
-      if references.len() == 1 {
-        let reference = references.remove(0);
-        Value::Range(Reference {
-          sheet_index: book
-            .sheet_workbook_indices
-            .iter()
-            .position(|index| *index as u32 == reference.sheet.0),
-          external_link_index: None,
-          external_sheet_name: None,
-          range: calc_cell_range(reference.range),
-        })
-      } else {
-        Value::Error(calc_error_text(ooxmlsdk_formula::FormulaErrorValue::Value).to_string())
-      }
+    ooxmlsdk_formula::FormulaValue::Reference(reference) => {
+      calc_value_from_formula_reference(book, &reference)
     }
+    ooxmlsdk_formula::FormulaValue::RefList(references) => match references.as_slice() {
+      [reference] => calc_value_from_formula_reference(book, reference),
+      _ => Value::Error(calc_error_text(ooxmlsdk_formula::FormulaErrorValue::Value).to_string()),
+    },
   }
+}
+
+fn calc_value_from_formula_reference(
+  book: &FormulaBook,
+  reference: &ooxmlsdk_formula::QualifiedRange<'_>,
+) -> Value {
+  // Explicit worksheet names in a raw reference can carry the default
+  // SheetId until the reference is resolved against the workbook.
+  let sheet_index = if let Some(name) = &reference.sheet_name {
+    book
+      .sheet_names
+      .iter()
+      .position(|sheet| sheet.eq_ignore_ascii_case(&name.0))
+  } else {
+    book
+      .sheet_workbook_indices
+      .iter()
+      .position(|index| *index as u32 == reference.sheet.0)
+  };
+  Value::Range(Reference {
+    sheet_index,
+    range: calc_cell_range(reference.range),
+  })
 }
 
 fn formula_value_number(
@@ -1216,12 +1589,7 @@ fn calc_error_text(value: ooxmlsdk_formula::FormulaErrorValue) -> &'static str {
 }
 
 fn formula_cell_value(cell: &CalcCell) -> Value {
-  // shared-string import model: for t="s" the raw <v> is an SST index, while
-  // cached numeric/formula values carry the actual scalar value.
-  let text = match cell.data_type {
-    Some(x::CellValues::SharedString | x::CellValues::InlineString) => &cell.display_text,
-    _ => cell.cached_value.as_deref().unwrap_or(&cell.display_text),
-  };
+  let text = cell.value_text();
   if cell.data_type == Some(x::CellValues::Boolean) {
     // OOXML caches booleans as 1/0; recalculated values may spell TRUE/FALSE.
     // Keep their type so equality and information functions see a logical value.
@@ -1250,8 +1618,6 @@ enum Value {
 #[derive(Clone, Debug, PartialEq)]
 struct Reference {
   sheet_index: Option<usize>,
-  external_link_index: Option<usize>,
-  external_sheet_name: Option<String>,
   range: CellRange,
 }
 
@@ -1310,14 +1676,10 @@ fn render_number(value: f64) -> String {
 }
 
 fn reference_cell_value(book: &FormulaBook, reference: &Reference, address: CellAddress) -> Value {
-  let value = if let Some(sheet_name) = reference.external_sheet_name.as_deref() {
-    book.external_cell(reference.external_link_index, sheet_name, address)
-  } else {
-    reference
-      .sheet_index
-      .map(|sheet_index| book.cell(sheet_index, address))
-      .unwrap_or(Value::Blank)
-  };
+  let value = reference
+    .sheet_index
+    .map(|sheet_index| book.cell(sheet_index, address))
+    .unwrap_or(Value::Blank);
   match value {
     // Office tdf162093.xlsx: the empty table total becomes 0 when referenced
     // by a spilling formula. Literal empty strings and array padding stay empty.
@@ -1345,6 +1707,89 @@ mod tests {
   use super::*;
 
   #[test]
+  fn circular_recalculation_uses_current_precedents_and_dependent_changes() {
+    use std::fmt::Write;
+
+    use super::super::styles::StylesCatalog;
+    use super::super::worksheet::{SheetIdentity, SheetResourceCatalog};
+    use ooxmlsdk::sdk::SdkType;
+
+    let cases = [
+      (
+        ["B1+1", "A1+1", "B1"],
+        [16, 10, 10],
+        3,
+        0.001,
+        ["15", "16", "16"],
+      ),
+      (
+        ["A1+B1", "1+1", "A1"],
+        [16, 9, 16],
+        1,
+        0.001,
+        ["18", "2", "18"],
+      ),
+      (
+        ["A1+1", "100*A1", "B1"],
+        [16, 1600, 1600],
+        4,
+        1.01,
+        ["20", "2000", "2000"],
+      ),
+    ];
+    let addresses = ["A1", "B1", "C1"];
+    for (formulas, caches, count, delta, expected) in cases {
+      let mut cells = String::new();
+      for ((address, formula), cache) in addresses.into_iter().zip(formulas).zip(caches) {
+        write!(
+          cells,
+          r#"<c r="{address}"><f>{formula}</f><v>{cache}</v></c>"#
+        )
+        .unwrap();
+      }
+      let worksheet = x::Worksheet::from_bytes(
+        format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{cells}</row></sheetData></worksheet>"#).as_bytes(),
+      ).unwrap();
+      let mut sheets = [CalcSheet::from_worksheet(
+        SheetIdentity {
+          workbook_index: 0,
+          name: "Sheet1".into(),
+          state: None,
+          active: true,
+        },
+        worksheet,
+        SheetResourceCatalog::default(),
+        &[],
+        &StylesCatalog::default(),
+        Default::default(),
+      )];
+      let context = FormulaContext::new(DateSystem::Date1900, None, None)
+        .with_workbook_calculation(
+          &CalculationSettings {
+            calculation_mode: Some(x::CalculateModeValues::Manual),
+            iterate: true,
+            iterate_count: Some(count),
+            iterate_delta: Some(delta),
+            ..Default::default()
+          },
+          &sheets,
+        );
+      recalculate_formula_cells(
+        &mut sheets,
+        &DefinedNamesCatalog::default(),
+        &WorkbookCatalog::default(),
+        &context,
+      );
+      let actual = addresses.map(|address| {
+        sheets[0]
+          .cell_at(CellAddress::parse_a1(address).unwrap())
+          .and_then(|cell| cell.cached_value.as_deref())
+      });
+      assert_eq!(actual, expected.map(Some), "{formulas:?}");
+    }
+  }
+
+  #[test]
   fn evaluated_zero_replaces_nonzero_cache_and_updates_dependents() {
     use super::super::styles::StylesCatalog;
     use super::super::worksheet::{SheetIdentity, SheetResourceCatalog};
@@ -1366,9 +1811,8 @@ mod tests {
     recalculate_formula_cells(
       &mut sheets,
       &DefinedNamesCatalog::default(),
-      None,
       &WorkbookCatalog::default(),
-      &FormulaContext::new(false, None, None),
+      &FormulaContext::new(DateSystem::Date1900, None, None),
     );
     for (address, expected) in [("A1", "0"), ("B1", "50000"), ("C1", "0")] {
       assert_eq!(
@@ -1423,9 +1867,8 @@ mod tests {
     recalculate_formula_cells(
       &mut sheets,
       &DefinedNamesCatalog::default(),
-      None,
       &WorkbookCatalog::default(),
-      &FormulaContext::new(false, None, None),
+      &FormulaContext::new(DateSystem::Date1900, None, None),
     );
 
     for (address, expected) in [
@@ -1480,9 +1923,8 @@ mod tests {
     recalculate_formula_cells(
       &mut sheets,
       &names,
-      None,
       &WorkbookCatalog::default(),
-      &FormulaContext::new(false, None, None),
+      &FormulaContext::new(DateSystem::Date1900, None, None),
     );
     assert_eq!(names.records.len(), 6, "preserve the source catalog");
     for (address, expected) in [
@@ -1540,9 +1982,8 @@ mod tests {
       recalculate_formula_cells(
         &mut sheets,
         &DefinedNamesCatalog::default(),
-        None,
         &WorkbookCatalog::default(),
-        &FormulaContext::new(false, None, None),
+        &FormulaContext::new(DateSystem::Date1900, None, None),
       );
       for (address, expected) in [
         ("D1", logical),
@@ -1576,7 +2017,7 @@ mod tests {
       ("A1", ["0", "0", "0"]),
       ("B1", ["", "", ""]),
       (r#"{0,"",7}"#, ["0", "", "7"]),
-      (r#"{0,""}"#, ["0", "", ""]),
+      (r#"{0,""}"#, ["0", "", "#N/A"]),
     ] {
       let worksheet = x::Worksheet::from_bytes(format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">
         <c r="B1" t="str"><f>""</f><v></v></c><c r="C1"><v>7</v></c>
@@ -1600,9 +2041,8 @@ mod tests {
       recalculate_formula_cells(
         &mut sheets,
         &DefinedNamesCatalog::default(),
-        None,
         &WorkbookCatalog::default(),
-        &FormulaContext::new(false, None, None),
+        &FormulaContext::new(DateSystem::Date1900, None, None),
       );
       for (address, expected) in ["D1", "E1", "F1"].into_iter().zip(expected) {
         assert_eq!(
@@ -1650,9 +2090,8 @@ mod tests {
       recalculate_formula_cells(
         &mut sheets,
         &DefinedNamesCatalog::default(),
-        None,
         &WorkbookCatalog::default(),
-        &FormulaContext::new(false, None, Some(language)),
+        &FormulaContext::new(DateSystem::Date1900, None, Some(language)),
       );
       for (address, expected) in [("B1", expected), ("C1", "=myData[#Headers]")] {
         assert_eq!(
@@ -1717,9 +2156,8 @@ mod tests {
     recalculate_formula_cells(
       &mut sheets,
       &DefinedNamesCatalog::default(),
-      None,
       &catalog,
-      &FormulaContext::new(false, None, None),
+      &FormulaContext::new(DateSystem::Date1900, None, None),
     );
     for (address, expected) in [
       ("A1", "3"),
@@ -1741,7 +2179,7 @@ mod tests {
   }
 
   #[test]
-  fn fixed_array_single_cell_reference_repeats_its_value() {
+  fn fixed_array_expands_singleton_axes_for_matrices_and_ranges() {
     use super::super::styles::StylesCatalog;
     use super::super::worksheet::{SheetIdentity, SheetResourceCatalog};
     use ooxmlsdk::sdk::SdkType;
@@ -1752,7 +2190,14 @@ mod tests {
       ("A1", ["one", "one", "one", "one"]),
       ("$A$1", ["one", "one", "one", "one"]),
       ("A1:A1", ["one", "one", "one", "one"]),
+      ("TRANSPOSE(A1)", ["one", "one", "one", "one"]),
+      ("A1:B1", ["one", "right", "one", "right"]),
+      ("A1:A2", ["one", "one", "below", "below"]),
+      ("TRANSPOSE(A1:B1)", ["one", "one", "right", "right"]),
+      ("TRANSPOSE(A1:A2)", ["one", "below", "one", "below"]),
       ("A1:B2", ["one", "right", "below", "bottom"]),
+      ("B:A", ["one", "right", "below", "bottom"]),
+      ("2:1", ["one", "right", "below", "bottom"]),
     ] {
       let worksheet = x::Worksheet::from_bytes(
         format!(
@@ -1791,9 +2236,8 @@ mod tests {
       recalculate_formula_cells(
         &mut sheets,
         &DefinedNamesCatalog::default(),
-        None,
         &WorkbookCatalog::default(),
-        &FormulaContext::new(false, None, None),
+        &FormulaContext::new(DateSystem::Date1900, None, None),
       );
       let actual = ["C1", "D1", "C2", "D2"].map(|address| {
         sheets[0]
@@ -1889,9 +2333,8 @@ mod tests {
       recalculate_formula_cells(
         &mut sheets,
         &DefinedNamesCatalog::default(),
-        None,
         &WorkbookCatalog::default(),
-        &FormulaContext::new(false, None, None),
+        &FormulaContext::new(DateSystem::Date1900, None, None),
       );
       assert_eq!(
         sheets[0]
@@ -1925,9 +2368,11 @@ mod tests {
       formulas: BTreeMap::new(),
       hidden_rows: HashSet::from([(0, 7)]),
       filtered_rows: HashSet::from([(0, 5)]),
-      external_cells: HashMap::new(),
+      external_cells: BTreeMap::new(),
+      external_cached_sheets: BTreeMap::new(),
       external_defined_names: HashMap::new(),
       tables: HashMap::new(),
+      pivot_reports: Vec::new(),
       defined: DefinedNames::default(),
     };
 

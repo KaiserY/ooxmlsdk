@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ooxmlsdk::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main as w;
+use ooxmlsdk::schemas::{
+  schemas_openxmlformats_org_drawingml_2006_main as a,
+  schemas_openxmlformats_org_wordprocessingml_2006_main as w,
+};
 
 use crate::common;
 
@@ -59,6 +62,7 @@ pub enum BorderDashPattern {
   FineDashed,
   DashDot,
   DashDotDot,
+  SlantDashDot,
   /// Groups of five and one diagonal strokes, rather than a dash array.
   DashDotStroked,
   Wave,
@@ -67,7 +71,7 @@ pub enum BorderDashPattern {
 impl BorderDashPattern {
   pub(crate) fn common_dash(self, width_pt: f32) -> Option<Vec<common::Pt>> {
     let multipliers: &[f32] = match self {
-      Self::Solid | Self::DashDotStroked | Self::Wave => return None,
+      Self::Solid | Self::SlantDashDot | Self::DashDotStroked | Self::Wave => return None,
       Self::Dotted => &[1.0, 1.0],
       Self::Dashed => &[3.0, 1.0],
       // Word's fixed-format writer emits a 0.5 pt dashSmallGap border as a
@@ -158,6 +162,7 @@ pub struct TextStyle {
   /// cancels an inherited mark without changing the text or its font.
   pub wordprocessing_emphasis_mark: Option<w::EmphasisMarkValues>,
   pub font_family: Option<Arc<str>>,
+  pub(crate) legacy_excel_header_font_name: Option<&'static str>,
   /// Effective WordprocessingML `w:rFonts/@w:hAnsi` face. Word classifies
   /// this slot independently from ASCII even when both usually resolve to
   /// the same theme face.
@@ -264,8 +269,9 @@ pub struct TextStyle {
   /// device advances must remain independent of the rounded paint font size.
   pub(crate) semantic_character_advances_pt: Option<Arc<[f32]>>,
   /// The measured paint advances use Office PDF integer-width text arrays.
-  /// Other semantic advance owners, such as VML and rotated text, stay separate.
+  /// Only layout paths that measure those arrays opt in.
   pub(crate) office_text_array: bool,
+  pub(crate) powerpoint_device_baseline: bool,
   /// Word replays chart text origins through the page device after pagination.
   pub(crate) word_chart_text: bool,
   pub(crate) shaping_context: Option<Arc<common::TextShapingContext>>,
@@ -312,6 +318,14 @@ pub struct TextStyle {
   /// unrelated default-ignorable characters in the same shaping buffer.
   pub wordprocessingml_literal_soft_hyphen: bool,
   pub powerpoint_font_mode: common::PowerPointFontMode,
+  pub powerpoint_arabic_digits: bool,
+  /// Use Excel's Chinese printer glyph links for kana.
+  pub spreadsheet_kana_glyph_fallback: bool,
+  /// Resolve the chart's East Asian slot by glyph coverage.
+  pub spreadsheet_chart_east_asia_glyph_fallback: bool,
+  pub(crate) spreadsheet_emoji_selector_glyphs: bool,
+  /// Link missing Han glyphs from Latin faces through SimSun.
+  pub simsun_han_glyph_fallback: bool,
   /// Use Word's missing-Han policy for a logical font without CJK charsets.
   /// DrawingML also uses rFonts-like slots, with a separate fallback policy.
   pub wordprocessingml_han_fallback: bool,
@@ -359,6 +373,8 @@ pub struct TextStyle {
   pub(crate) wordprocessingml_balance_reference_theme: Option<w::ThemeFontValues>,
   pub pdf_glyph_outlines: bool,
   pub pdf_glyph_outline_options: Option<Arc<common::PdfGlyphOutlineOptions>>,
+  /// Resolve the inherited picture brush after PowerPoint has warped the glyphs.
+  pub(crate) powerpoint_text_picture_fill: Option<Arc<a::BlipFill>>,
   pub(crate) text_glow: Option<common::drawingml_image_effects::WordprocessingTextGlow>,
   pub(crate) text_shadow: Option<common::drawingml_image_effects::WordprocessingTextShadow>,
   pub(crate) text_reflection: Option<common::drawingml_image_effects::WordprocessingTextReflection>,
@@ -430,6 +446,7 @@ pub struct TextStyle {
   pub bold: bool,
   pub italic: bool,
   pub underline: bool,
+  pub(crate) spreadsheet_underline: Option<ooxmlsdk::schemas::x::UnderlineValues>,
   pub strikethrough: bool,
   pub uppercase: bool,
   pub small_caps: bool,
@@ -457,12 +474,85 @@ pub struct TextStyle {
   pub wordprocessing_underline_end: Option<usize>,
   pub(crate) wordprocessing_underline_color_set: bool,
   pub underline_color: Option<RgbColor>,
+  pub(crate) drawingml_underline: Option<common::DrawingmlUnderline>,
   /// Absent or uLnTx follows the final glyph outline after run inheritance.
   pub(crate) drawingml_underline_outline: Option<Arc<ooxmlsdk::schemas::a::Outline>>,
   pub(crate) drawingml_underline_fill: Option<Arc<common::Fill<'static>>>,
 }
 
 impl TextStyle {
+  pub(crate) fn apply_drawingml_automatic_escapement(&mut self, use_nominal_font_size: bool) {
+    if self.baseline_shift_pt == 0.0 {
+      return;
+    }
+    // MS-OI29500 §21.1.2.3.9(d) describes the two-thirds paint size in
+    // PowerPoint. Excel rich chart titles use the same reduction and
+    // retain the original font size for line measurement.
+    let cell_size = self
+      .drawingml_nominal_font_size_pt
+      .unwrap_or(self.font_size_pt);
+    self.automatic_escapement_font_size_pt = Some(cell_size);
+    let script_size = (cell_size * (2.0 / 3.0)).max(1.0);
+    self.drawingml_nominal_font_size_pt = Some(script_size);
+    self.font_size_pt = if use_nominal_font_size {
+      script_size
+    } else {
+      crate::units::quantize_points_to_office_print_grid(script_size)
+    };
+  }
+
+  pub(crate) fn clear_searchable_glyph_fill(&mut self) {
+    self.powerpoint_text_picture_fill = None;
+    let Some(current) = self.pdf_glyph_outline_options.as_deref() else {
+      return;
+    };
+    let mut options = current.clone();
+    if options.fill.take().is_none() {
+      return;
+    }
+    let fill_was_only_outline_reason = self.pdf_glyph_outlines
+      && self.opacity > f32::EPSILON
+      && options.semantic_text_overlay
+      && options.outline_fill.is_none()
+      && options.outline_stroke.is_none()
+      && options.transform.is_none()
+      && options.text_warp.is_none()
+      && self.outline_width_pt <= f32::EPSILON;
+    if fill_was_only_outline_reason {
+      self.pdf_glyph_outlines = false;
+      self.pdf_glyph_outline_options = None;
+    } else {
+      self.pdf_glyph_outline_options = Some(Arc::new(options));
+    }
+  }
+
+  pub(crate) fn set_searchable_glyph_fill(&mut self, fill: common::Fill<'static>) {
+    self.pdf_glyph_outlines = true;
+    self.opacity = 1.0;
+    let options = self.pdf_glyph_outline_options.get_or_insert_with(|| {
+      Arc::new(common::PdfGlyphOutlineOptions {
+        semantic_text_overlay: true,
+        ..common::PdfGlyphOutlineOptions::default()
+      })
+    });
+    let options = Arc::make_mut(options);
+    options.gdi_synthetic_bold = true;
+    options.fill = Some(fill);
+  }
+
+  pub(crate) fn powerpoint_small_caps_nominal_size_pt(&self) -> Option<f32> {
+    self
+      .drawingml_nominal_font_size_pt
+      .filter(|_| self.small_caps && self.powerpoint_font_mode.is_shape_text())
+      .map(|size| size * 0.8)
+  }
+
+  pub(crate) fn powerpoint_small_caps_size_pt(&self) -> Option<f32> {
+    self
+      .powerpoint_small_caps_nominal_size_pt()
+      .map(crate::units::quantize_points_to_office_print_grid)
+  }
+
   pub(crate) fn wordprocessingml_punctuation_language(&self) -> common::WordprocessingTextLanguage {
     if self.wordprocessingml_font_slots && !self.wordprocessingml_vertical_punctuation {
       self
@@ -581,6 +671,7 @@ impl Default for TextStyle {
       word_run_border: None,
       wordprocessing_emphasis_mark: None,
       font_family: None,
+      legacy_excel_header_font_name: None,
       high_ansi_font_family: None,
       fallback_font_family: None,
       high_ansi_fallback_font_family: None,
@@ -631,6 +722,7 @@ impl Default for TextStyle {
       wordprocessing_tab_leader_span: None,
       semantic_character_advances_pt: None,
       office_text_array: false,
+      powerpoint_device_baseline: false,
       word_chart_text: false,
       shaping_context: None,
       kashida_expansions: None,
@@ -654,6 +746,11 @@ impl Default for TextStyle {
       wordprocessingml_no_break_hyphen: false,
       wordprocessingml_literal_soft_hyphen: false,
       powerpoint_font_mode: common::PowerPointFontMode::Default,
+      powerpoint_arabic_digits: false,
+      spreadsheet_kana_glyph_fallback: false,
+      spreadsheet_chart_east_asia_glyph_fallback: false,
+      spreadsheet_emoji_selector_glyphs: false,
+      simsun_han_glyph_fallback: false,
       wordprocessingml_han_fallback: false,
       wordprocessingml_symbol_fallback: false,
       wordprocessingml_cjk_line_metrics: false,
@@ -673,6 +770,7 @@ impl Default for TextStyle {
       wordprocessingml_balance_reference_theme: None,
       pdf_glyph_outlines: false,
       pdf_glyph_outline_options: None,
+      powerpoint_text_picture_fill: None,
       text_glow: None,
       text_shadow: None,
       text_reflection: None,
@@ -697,6 +795,7 @@ impl Default for TextStyle {
       bold: false,
       italic: false,
       underline: false,
+      spreadsheet_underline: None,
       strikethrough: false,
       uppercase: false,
       small_caps: false,
@@ -718,6 +817,7 @@ impl Default for TextStyle {
       underline_color: None,
       drawingml_underline_outline: None,
       drawingml_underline_fill: None,
+      drawingml_underline: None,
     }
   }
 }
@@ -965,6 +1065,8 @@ pub(crate) struct DrawingmlTextEffectAnchor {
   pub bounds: common::Rect,
   /// Height above the baseline of the largest natural font cell on the line.
   pub ascent_pt: f32,
+  /// Printer-aligned ascent of the largest font cell used by character glow.
+  pub glow_ascent_pt: f32,
   pub compatible_line_spacing: bool,
 }
 
@@ -1096,6 +1198,7 @@ pub(crate) fn common_page_setup(setup: PageSetup) -> common::PageSetup {
 
 pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> {
   let kerning_minimum_size = style.realized_kerning_minimum_size_pt().map(common::Pt);
+  let small_caps_size = style.powerpoint_small_caps_size_pt().map(common::Pt);
   let wordprocessing_emphasis = style.resolved_wordprocessing_emphasis();
   let cjk_punctuation_compression_ratio = style.effective_cjk_punctuation_compression_ratio();
   let cjk_bracket_compression_ratio = style.effective_cjk_bracket_compression_ratio();
@@ -1107,6 +1210,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessing_emphasis,
     embedded_fonts: style.embedded_fonts,
     font_family: style.font_family.map(|value| Cow::Owned(value.to_string())),
+    legacy_excel_header_font_name: style.legacy_excel_header_font_name,
     high_ansi_font_family: style
       .high_ansi_font_family
       .map(|value| Cow::Owned(value.to_string())),
@@ -1183,6 +1287,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessing_tab_leader: style.wordprocessing_tab_leader,
     semantic_character_advances_pt: style.semantic_character_advances_pt,
     office_text_array: style.office_text_array,
+    powerpoint_device_baseline: style.powerpoint_device_baseline,
     word_chart_text: style.word_chart_text,
     shaping_context: style.shaping_context,
     kashida_expansions: style.kashida_expansions,
@@ -1204,6 +1309,11 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessingml_literal_soft_hyphen: style.wordprocessingml_literal_soft_hyphen,
     wordprocessingml_bitmap_revisions: style.wordprocessingml_bitmap_revisions.clone(),
     powerpoint_font_mode: style.powerpoint_font_mode,
+    powerpoint_arabic_digits: style.powerpoint_arabic_digits,
+    spreadsheet_kana_glyph_fallback: style.spreadsheet_kana_glyph_fallback,
+    spreadsheet_chart_east_asia_glyph_fallback: style.spreadsheet_chart_east_asia_glyph_fallback,
+    spreadsheet_emoji_selector_glyphs: style.spreadsheet_emoji_selector_glyphs,
+    simsun_han_glyph_fallback: style.simsun_han_glyph_fallback,
     wordprocessingml_han_fallback: style.wordprocessingml_han_fallback,
     wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback,
     wordprocessingml_cjk_line_metrics: style.wordprocessingml_cjk_line_metrics,
@@ -1237,6 +1347,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     strikethrough: style.strikethrough,
     uppercase: style.uppercase,
     small_caps: style.small_caps,
+    small_caps_size,
     hidden: style.hidden,
     rotation_degrees: style.rotation_deg,
     color: common_rgb(style.color, style.opacity),
@@ -1248,6 +1359,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessing_highlight_limit_pt: style.wordprocessing_highlight_limit_pt,
     wordprocessing_underline_end: style.wordprocessing_underline_end,
     underline_color: style.underline_color.map(|color| common_rgb(color, 1.0)),
+    drawingml_underline: style.drawingml_underline,
   }
 }
 

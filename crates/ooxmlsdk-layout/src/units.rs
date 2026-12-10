@@ -6,6 +6,8 @@ pub const CENTIMETERS_PER_INCH: f32 = 2.54;
 pub const POINTS_PER_CENTIMETER: f32 = POINTS_PER_INCH / CENTIMETERS_PER_INCH;
 pub const CSS_PIXELS_PER_INCH: f32 = 96.0;
 pub const POINTS_PER_CSS_PIXEL: f32 = POINTS_PER_INCH / CSS_PIXELS_PER_INCH;
+/// PowerPoint master units are 1/576 inch ([MS-PPTX] §1.1).
+pub(crate) const POWERPOINT_MASTER_UNIT_PT: f32 = POINTS_PER_INCH / 576.0;
 // Word, Excel, and PowerPoint fixed-output geometry is quantized on the
 // 600dpi printer-device grid used by the reference Office environment.
 pub const OFFICE_FIXED_OUTPUT_DPI: f32 = 600.0;
@@ -26,6 +28,24 @@ pub fn word_inline_metafile_axis_pt(position: f32, extent: f32) -> (f32, f32) {
 // printer-device grid above. Keep the two grids distinct: one owns raster
 // allocation and sampling, the other owns PDF coordinates.
 pub const OFFICE_FIXED_OUTPUT_RASTER_DPI: f32 = 200.0;
+
+pub(crate) fn office_fixed_output_reduce_bitmap_axis(
+  source_pixels: u32,
+  physical_extent_pt: f32,
+  target_dpi: f32,
+  trigger_dpi: f32,
+) -> u32 {
+  // Keep the native f32 operation order at integer bitmap-size boundaries.
+  let effective_dpi = source_pixels as f32 / (physical_extent_pt / POINTS_PER_INCH);
+  if effective_dpi > trigger_dpi {
+    (source_pixels as f32 * target_dpi / effective_dpi)
+      .trunc()
+      .max(1.0) as u32
+  } else {
+    source_pixels
+  }
+}
+
 // Word's fixed-output VML path writes an authored `strokeweight="0"` as a
 // printable hairline.  The Office reference PDFs serialize that hairline as
 // 0.14pt; keep this separate from the 0.75pt Office default used when the
@@ -166,6 +186,20 @@ pub fn office_raster_axis_points(
   )
 }
 
+/// Realizes the edges of a placed bitmap in the fixed-output printer transform.
+pub fn office_raster_edges(origin_pt: [f64; 2], extent_pt: [f64; 2], pixels: [u32; 2]) -> [f32; 4] {
+  let axis = |i: usize| {
+    office_raster_axis_points(
+      origin_pt[i] * GDIPLUS_DOTS_PER_POINT,
+      extent_pt[i],
+      pixels[i],
+    )
+  };
+  let (left, right) = axis(0);
+  let (top, bottom) = axis(1);
+  [left, top, right, bottom]
+}
+
 /// Office fixed-output PDF matrices retain five significant decimal digits.
 pub fn office_pdf_matrix_number(value: f32) -> f32 {
   if value == 0.0 || !value.is_finite() {
@@ -202,8 +236,25 @@ pub fn powerpoint_raster_image_bounds(
   extent: [f64; 2],
   pixels: [u32; 2],
 ) -> [f32; 4] {
+  let [left, pdf_bottom, width, height] =
+    powerpoint_raster_image_transform(page_height, origin, extent, pixels);
+  office_image_matrix_bounds(
+    quantize_points_to_office_print_grid(page_height),
+    left,
+    pdf_bottom,
+    width,
+    height,
+  )
+}
+
+/// Returns the printer-space image matrix before PDF coefficient rounding.
+pub(crate) fn powerpoint_raster_image_transform(
+  page_height: f32,
+  origin: [f64; 2],
+  extent: [f64; 2],
+  pixels: [u32; 2],
+) -> [f32; 4] {
   let paper = quantize_points_to_office_print_grid(page_height);
-  let origin = origin.map(|value| value * GDIPLUS_DOTS_PER_POINT);
   // PowerPoint preserves the source pixel spans when both axis scales are
   // sufficiently close to one point per pixel. The origins still follow the
   // printer transform, so signed sub-point translations retain their phase.
@@ -212,15 +263,14 @@ pub fn powerpoint_raster_image_bounds(
     let scale = gdiplus_round_down_f32(extent / f64::from(pixels));
     (scale - 1.0).abs() < NATIVE_SCALE_TOLERANCE
   }) {
-    let [left, top] = origin.map(office_raster_origin_points);
+    let [left, top] =
+      origin.map(|value| office_raster_origin_points(value * GDIPLUS_DOTS_PER_POINT));
     let [width, height] = pixels.map(|pixels| pixels as f32);
     let bottom = gdiplus_round_down_f32(f64::from(top) + f64::from(height));
-    return office_image_matrix_bounds(paper, left, paper - bottom, width, height);
+    return [left, paper - bottom, width, height];
   }
-  let axis = |i: usize| office_raster_axis_points(origin[i], extent[i], pixels[i]);
-  let (left, right) = axis(0);
-  let (top, bottom) = axis(1);
-  office_image_matrix_bounds(paper, left, paper - bottom, right - left, bottom - top)
+  let [left, top, right, bottom] = office_raster_edges(origin, extent, pixels);
+  [left, paper - bottom, right - left, bottom - top]
 }
 
 /// A device-space allocation for a Word static-3-D bitmap.

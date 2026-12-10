@@ -121,8 +121,15 @@ pub(super) fn wireframe_image(
     frame.size.width.0,
     frame.size.height.0,
   );
-  let (target, projection) =
-    projected_solid_target(frame, bounds, None, camera, Some(rotation), shape, density)?;
+  let (target, projection) = projected_solid_target(
+    frame,
+    bounds,
+    None,
+    camera,
+    super::ProjectedSolidSource::Shape(rotation),
+    shape,
+    density,
+  )?;
   let mapping = target.mapping;
   let geometry = drawingml_shape_raster::static_3d_shape_geometry_with_mapping(&commands, mapping)?;
   let model_surface = drawingml_3d::Static3dSurface {
@@ -282,9 +289,8 @@ pub(super) fn uniform_pen_width(
   paths.all(|other| other == Some(width)).then_some(width)
 }
 
-/// The material brush for a projected extrusion fills and strokes a path
-/// offset outward by one printer dot. The original path and authored pen
-/// still own the physical mesh and the projected window.
+/// The 3-D material brush fills and strokes a path offset outward by one
+/// printer dot. The original path and pen still own the physical mesh.
 pub(super) fn outset_material_path(path: &PathItem<'static>) -> Option<PathItem<'static>> {
   let mut outset = path.clone();
   if let Some(commands) = flatten_material_path(path) {
@@ -292,8 +298,10 @@ pub(super) fn outset_material_path(path: &PathItem<'static>) -> Option<PathItem<
   }
   let printer_dot = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
   outset.stroke.as_mut()?.width = common::Pt(2.0 * printer_dot);
+  // The fill covers the outset region even when its paint is translucent.
+  let filled = !matches!(path.fill, Fill::None);
   outset.commands =
-    if let Some((commands, _)) = drawingml_stroke::closed_shape_solid_geometry(&outset) {
+    if let Some((commands, _)) = drawingml_stroke::closed_shape_pen_geometry(&outset, filled) {
       commands
     } else {
       // Widen the painted region around both the outer edge and its holes.

@@ -1,4 +1,4 @@
-//! Word perspective area charts use category slots for the camera volume and
+//! Perspective area charts use category slots for the camera volume and
 //! a depth-tested solid with physical outlines for each series.
 
 use super::*;
@@ -31,6 +31,17 @@ pub(super) fn model(
   {
     return None;
   }
+  slot_model(chart, category_count)
+}
+
+pub(super) fn slot_model(
+  chart: &ClusteredColumnChart<'_>,
+  category_count: usize,
+) -> Option<(f32, f32)> {
+  let first = chart.series.first()?;
+  if category_count < 2 {
+    return None;
+  }
   // Standard areas have one logical row per series. Stacked areas share a
   // row, and their thickness includes the authored gap on either side.
   // Word's automatic height uses category intervals for a stack and an
@@ -38,10 +49,7 @@ pub(super) fn model(
   let intervals = category_count - usize::from(!chart.category_axis_shifted);
   let n = category_count as f32;
   Some(if first.grouping == ChartSeriesGrouping::Standard {
-    (
-      ((chart.series.len() + intervals) / 2) as f32 / n,
-      chart.series.len() as f32 / n,
-    )
+    deep_cartesian::slot_model(chart.series.len(), category_count, intervals)
   } else {
     (
       intervals as f32 / n,
@@ -93,124 +101,13 @@ pub(super) fn runs(
   runs
 }
 
-type Vertex = [f32; 3];
-
-struct AreaMesh {
-  scene: word_pie_scene::Scene,
-  projection: Chart3DProjection,
-}
-
-impl AreaMesh {
-  fn triangle(&mut self, vertices: [Vertex; 3], color: RgbColor) {
-    let p = self.projection;
-    let points = vertices.map(|v| {
-      let (x, y) = p.project_model(v);
-      [f64::from(x), f64::from(y)]
-    });
-    let depth = vertices.map(|v| {
-      let rotated = rotate_chart_model_point(p.rotate_x_rad, p.rotate_y_rad, v);
-      1.0 / f64::from(p.camera_distance.unwrap_or(0.0) + rotated[2])
-    });
-    self.scene.projected_triangle(points, depth, color);
-  }
-
-  fn face(&mut self, corners: [Vertex; 4], color: RgbColor, normal: Vertex) {
-    let color = office_chart_surface_color(color, normal, [0.0, 0.0, 1.0], false);
-    let [a, b, c, d] = corners;
-    self.triangle([a, b, c], color);
-    self.triangle([a, c, d], color);
-  }
-
-  fn edge(&mut self, a: Vertex, b: Vertex, stroke: Option<(RgbColor, f32)>) {
-    if let Some((pen, radius)) = stroke {
-      for tri in word_parallel_lines::tube(&[a, b], radius) {
-        self.triangle(tri, pen);
-      }
-    }
-  }
-
-  fn run(
-    &mut self,
-    run: &[[(f32, f32); 2]],
-    depths: [f32; 2],
-    fill: Option<RgbColor>,
-    stroke: Option<(RgbColor, f32)>,
-  ) {
-    let p = self.projection;
-    let sections = run
-      .iter()
-      .map(|section| {
-        let vertex = |i: usize, d: f32| p.model_point(section[i].0, section[i].1, d);
-        [
-          vertex(0, depths[0]),
-          vertex(1, depths[0]),
-          vertex(1, depths[1]),
-          vertex(0, depths[1]),
-        ]
-      })
-      .collect::<Vec<_>>();
-    let sign = if sections[0][0][0] <= sections[sections.len() - 1][0][0] {
-      1.0
-    } else {
-      -1.0
-    };
-    for (i, section) in sections.iter().enumerate() {
-      let end = i == 0 || i + 1 == sections.len();
-      self.edge(section[0], section[3], stroke);
-      self.edge(section[1], section[2], stroke);
-      if end {
-        self.edge(section[0], section[1], stroke);
-        self.edge(section[3], section[2], stroke);
-        if let Some(color) = fill {
-          self.face(
-            *section,
-            color,
-            [if i == 0 { -sign } else { sign }, 0.0, 0.0],
-          );
-        }
-      }
-      let Some(next) = sections.get(i + 1) else {
-        break;
-      };
-      for edge in 0..4 {
-        let j = (edge + 1) % 4;
-        self.edge(section[edge], next[edge], stroke);
-        if let Some(color) = fill {
-          let normal = match edge {
-            0 => [0.0, 0.0, 1.0],
-            2 => [0.0, 0.0, -1.0],
-            _ => {
-              let dx = next[edge][0] - section[edge][0];
-              let dy = next[edge][1] - section[edge][1];
-              let length = dx.hypot(dy);
-              if length <= f32::EPSILON {
-                continue;
-              }
-              let side = if edge == 3 { sign } else { -sign };
-              [side * dy / length, side * dx / length, 0.0]
-            }
-          };
-          self.face(
-            [section[edge], next[edge], next[j], section[j]],
-            color,
-            normal,
-          );
-        }
-      }
-    }
-  }
-}
-
 pub(super) fn mesh(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
   geometry: SeriesPlotGeometry<'_>,
 ) -> Option<word_pie_scene::Scene> {
   let projection = geometry.projection_3d?;
-  let mut mesh = AreaMesh {
-    scene: Default::default(),
-    projection,
-  };
+  let mut mesh = cartesian_prism::PrismMesh::new(projection, ChartSpecular::None);
   for (index, series) in chart.series.iter().enumerate() {
     let shape = style.series_styles.get(index)?;
     let color = match &shape.fill {
@@ -260,7 +157,7 @@ pub(super) fn labels(
   model: (f32, f32),
   category_count: usize,
   metrics: &mut TextMetrics,
-) -> Option<WordHorizontalCategoryLabels> {
+) -> Option<HorizontalCategoryLabels> {
   let axis = chart.category_axis?;
   let view = chart.view_3d?;
   let device = style.stroke_scale;

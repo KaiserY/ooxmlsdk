@@ -25,14 +25,25 @@ pub(super) struct Bevels {
 }
 
 impl Bevels {
-  pub(super) fn resolve(shape: &a::Shape3DType, width: f32, thickness: f64) -> Option<Self> {
+  pub(super) fn resolve(
+    shape: &a::Shape3DType,
+    width: f32,
+    thickness: f64,
+    limit_to_body: bool,
+  ) -> Option<Self> {
     if width <= 0.0 {
       return None;
     }
     let bevel = |width_emu: Option<i64>, height_emu: Option<i64>, bottom: bool| {
-      let w = crate::units::emu_to_points(width_emu.unwrap_or(76_200)) / width;
-      let h = crate::units::emu_to_points(height_emu.unwrap_or(76_200)) / width;
-      profile(f64::from(w), f64::from(h), thickness, bottom)
+      let w = f64::from(crate::units::emu_to_points(width_emu.unwrap_or(76_200)) / width);
+      let h = f64::from(crate::units::emu_to_points(height_emu.unwrap_or(76_200)) / width);
+      if limit_to_body {
+        // Excel's pie lathe independently caps the inset at half the
+        // radius and the bevel depth at half the extrusion height.
+        profile(w.min(0.5), h.min(thickness * 0.5), thickness, bottom)
+      } else {
+        profile(w, h, thickness, bottom)
+      }
     };
     Some(Self {
       bottom: match &shape.bevel_bottom {

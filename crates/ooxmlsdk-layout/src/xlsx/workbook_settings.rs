@@ -17,7 +17,7 @@ pub(crate) struct WorkbookGlobals {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct WorkbookSettings {
-  pub(crate) date_1904: bool,
+  pub(crate) date_system: ooxmlsdk_formula::DateSystem,
   pub(crate) date_compatibility: Option<bool>,
   pub(crate) show_objects: Option<x::ObjectDisplayValues>,
   pub(crate) save_external_link_values: Option<bool>,
@@ -129,9 +129,7 @@ impl WorkbookSettings {
   fn from_workbook(workbook: &x::Workbook) -> Self {
     let properties = workbook.workbook_properties.as_ref();
     Self {
-      date_1904: properties
-        .and_then(|properties| properties.date1904)
-        .is_some_and(|value| value.as_bool()),
+      date_system: ooxmlsdk_formula::DateSystem::from_spreadsheetml(workbook),
       date_compatibility: properties
         .and_then(|properties| properties.date_compatibility)
         .map(|value| value.as_bool()),

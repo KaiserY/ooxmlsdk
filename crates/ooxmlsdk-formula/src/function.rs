@@ -5,9 +5,9 @@ mod dispatch;
 mod reader;
 
 pub(crate) use args::{EvalContext, FunctionArgs};
-pub(crate) use dispatch::evaluate_function;
 #[cfg(test)]
 pub(crate) use dispatch::format_complex_result;
+pub(crate) use dispatch::{evaluate_function, evaluate_scalar_random};
 pub(crate) use reader::FunctionArgReader;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -492,6 +492,7 @@ pub(crate) enum FormulaFunctionId {
   Testfuncbool,
   Testfunccurr,
   Testfuncdate,
+  Rand,
   Randbetween,
   Randarray,
   Testfuncint,
@@ -502,7 +503,12 @@ impl FormulaFunctionId {
   pub(crate) fn is_volatile(self) -> bool {
     matches!(
       self,
-      Self::Indirect | Self::Offset | Self::Randarray | Self::Randbetween | Self::Today
+      Self::Indirect
+        | Self::Offset
+        | Self::Rand
+        | Self::Randarray
+        | Self::Randbetween
+        | Self::Today
     )
   }
 }
@@ -1034,6 +1040,7 @@ fn resolve_canonical_function_name(name: &str) -> Option<FormulaFunctionId> {
     "TESTFUNCBOOL" => Some(FormulaFunctionId::Testfuncbool),
     "TESTFUNCCURR" => Some(FormulaFunctionId::Testfunccurr),
     "TESTFUNCDATE" => Some(FormulaFunctionId::Testfuncdate),
+    "RAND" => Some(FormulaFunctionId::Rand),
     "RANDBETWEEN" => Some(FormulaFunctionId::Randbetween),
     "RANDARRAY" => Some(FormulaFunctionId::Randarray),
     "TESTFUNCINT" | "TESTFUNCLONG" => Some(FormulaFunctionId::Testfuncint),

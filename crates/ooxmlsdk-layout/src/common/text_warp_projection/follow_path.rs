@@ -184,7 +184,12 @@ impl TextFollowPath {
       scale,
       sampler: Arc::new(TextFollowPathSampler::new(curves)?),
       translation: super::super::Point::default(),
+      source_reference_y_pt: None,
     })
+  }
+
+  pub(crate) fn length_pt(&self) -> f64 {
+    self.sampler.length * PRINTER_PIXEL_PT
   }
 
   pub(crate) fn fit_device_path(
@@ -260,10 +265,11 @@ pub fn text_follow_path_glyph_transform(
   let scale = fit.scale;
   let center = Point::new(
     origin.x + advance_pt * 0.5,
-    origin.y + cell.reference_offset_pt,
+    fit
+      .source_reference_y_pt
+      .unwrap_or(origin.y + cell.reference_offset_pt),
   );
-  let u = (center.x - f64::from(warp.source_bounds.origin.x.0)) * scale
-    / (fit.sampler.length * PRINTER_PIXEL_PT);
+  let u = (center.x - f64::from(warp.source_bounds.origin.x.0)) * scale / fit.length_pt();
   let (point, tangent) = fit.sampler.sample(u)?;
   let point = Point::new(
     point.x * PRINTER_PIXEL_PT + f64::from(fit.translation.x.0),

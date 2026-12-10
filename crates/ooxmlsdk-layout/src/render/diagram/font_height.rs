@@ -198,7 +198,15 @@ pub(super) fn layout(
         .any(|rule| rule.target == C::Height && rule.value.is_infinite());
       let width = layout_property_value(properties.get(name)?, C::Width)?;
       let measured = if may_grow && let Some(fonts) = fonts {
-        measure_height(child, width, natural, fonts, constraints, rules, label_fit)?
+        measure_height(
+          child,
+          (width, natural),
+          fonts,
+          constraints,
+          rules,
+          false,
+          label_fit,
+        )?
       } else {
         natural
       };
@@ -270,11 +278,10 @@ pub(super) fn layout(
   Some(fitted)
 }
 
-pub(super) fn fit_primary_font(
+pub(super) fn primary_font_bounds(
   node: &DiagramShapeNode,
   constraints: &[DiagramConstraint],
   source: &str,
-  limit: f32,
 ) -> Option<(f32, f32)> {
   let preferred = constraints
     .iter()
@@ -288,7 +295,7 @@ pub(super) fn fit_primary_font(
     .iter()
     .find(|rule| rule.for_name == source && rule.target == C::PrimaryFontSize && rule.value > 0.0)?
     .value;
-  (preferred >= minimum).then(|| (preferred.min(limit.floor().max(minimum)), minimum))
+  (preferred >= minimum).then_some((minimum, preferred))
 }
 
 pub(super) fn solve_fonts(
@@ -303,7 +310,7 @@ pub(super) fn solve_fonts(
         && c.reference == C::PrimaryFontSize
         && c.ref_for_name == source_name
         && c.for_name != source_name
-        && c.operator == Some(dgm::BoolOperatorValues::Equal)
+        && matches!(c.operator.unwrap_or_default(), Op::None | Op::Equal)
     })
     .map(|c| (c.for_name.as_str(), c.target))
     .collect();
@@ -353,7 +360,19 @@ fn label(
   Some(diagram_shape(&probe, 0.0, 0.0))
 }
 
-fn measure_fit_scale(
+pub(super) fn label_for_fit(
+  child: &DiagramShapeNode,
+  size: (f32, f32),
+  fonts: (f32, SecondaryFontSize),
+  constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+) -> Option<super::DiagramShape> {
+  let mut label = label(child, size, fonts, constraints, rules)?;
+  label.text_body.layout_font_fixed = false;
+  Some(label)
+}
+
+pub(super) fn measure_fit_scale(
   child: &DiagramShapeNode,
   size: (f32, f32),
   fonts: (f32, SecondaryFontSize),
@@ -361,19 +380,210 @@ fn measure_fit_scale(
   rules: &[DiagramRule],
   label_fit: &mut DiagramLabelFit<'_>,
 ) -> Option<f32> {
-  let mut label = label(child, size, fonts, constraints, rules)?;
-  label.text_body.layout_font_fixed = false;
+  let label = label_for_fit(child, size, fonts, constraints, rules)?;
   label_fit(&label, child.fit_scale_request())
 }
 
-pub(super) fn is_primary_font_limit(c: &DiagramConstraint) -> bool {
-  c.target == C::PrimaryFontSize
-    && c.reference == C::PrimaryFontSize
+pub(super) fn fit_equal_height_labels(
+  node: &mut DiagramShapeNode,
+  constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+  label_fit: &mut DiagramLabelFit<'_>,
+) -> Option<()> {
+  let equal_group = |c: &DiagramConstraint, property| {
+    c.target == property
+      && c.relationship == Some(Scope::Child)
+      && c.operator == Some(Op::Equal)
+      && c.reference == C::None
+      && !c.has_value
+  };
+  let name = &constraints
+    .iter()
+    .find(|c| {
+      equal_group(c, C::Height)
+        && constraints
+          .iter()
+          .any(|font| equal_group(font, C::PrimaryFontSize) && font.for_name == c.for_name)
+    })?
+    .for_name;
+  let labels = || {
+    node
+      .children
+      .iter()
+      .filter(|child| child.internal_name == *name)
+  };
+  let first = labels().next()?;
+  let width = first.width;
+  let height_limit = node.height;
+  let direct = |prop| {
+    first
+      .direct_constraints
+      .iter()
+      .rev()
+      .find(|c| c.target == prop && direct_constraint_applies_to_node(c, first))
+  };
+  let aspect = direct(C::Height)
+    .filter(|c| c.reference == C::Width)?
+    .factor;
+  let initial_font = direct(C::PrimaryFontSize)
+    .filter(|c| c.reference == C::None && c.has_value)?
+    .value;
+  if width <= 0.0
+    || height_limit <= 0.0
+    || !aspect.is_finite()
+    || aspect <= 0.0
+    || !initial_font.is_finite()
+    || initial_font <= 0.0
+    || labels().any(|child| {
+      !child.children.is_empty()
+        || child.width != width
+        || child.custom_scale != (1.0, 1.0)
+        || (!child.text_body.is_empty() && !uses_layout_font(child))
+    })
+  {
+    return None;
+  }
+  let nominal_height = (width * aspect).min(height_limit);
+  let mut font = initial_font;
+  let mut height = nominal_height;
+  let mut full_height = height;
+  let fonts = |size| (size, SecondaryFontSize::default());
+  let mut fits = |font, height| {
+    for label in labels().filter(|child| !child.text_body.is_empty()) {
+      if measure_fit_scale(
+        label,
+        (width, height),
+        fonts(font),
+        constraints,
+        rules,
+        label_fit,
+      )? < 1.0
+      {
+        return Some(false);
+      }
+    }
+    Some(true)
+  };
+  // The layout's rule order controls which dimension to relax first.
+  // A font floor that still overflows remains in force for the next rule.
+  for rule in &first.rules {
+    if fits(font, height)? {
+      break;
+    }
+    match rule.target {
+      C::PrimaryFontSize if rule.value.is_finite() && rule.value > 0.0 => {
+        let floor = rule.value.round().min(font).max(1.0);
+        let mut low = floor as u32;
+        let mut high = font.round() as u32;
+        while low < high {
+          let mid = low + (high - low).div_ceil(2);
+          if fits(mid as f32, height)? {
+            low = mid;
+          } else {
+            high = mid - 1;
+          }
+        }
+        font = low as f32;
+      }
+      C::Height => {
+        let limit = rule
+          .self_growth_factor
+          .map(|factor| factor * width)
+          .or_else(|| (rule.value == f32::INFINITY).then_some(height_limit));
+        if let Some(limit) = limit.filter(|limit| *limit > height) {
+          full_height = limit;
+          height = limit.min(height_limit);
+        }
+      }
+      _ => {}
+    }
+  }
+  if height > nominal_height && fits(font, height)? {
+    // Growing to the rule's cap selects the font. Keep the smallest of the
+    // 32 height increments that fits it. The frame limit clips that grid.
+    let step = (full_height - nominal_height) / 32.0;
+    let mut low = 0;
+    let mut high = 32;
+    while low < high {
+      let mid = low + (high - low) / 2;
+      let height = (nominal_height + mid as f32 * step).min(height_limit);
+      if fits(font, height)? {
+        high = mid;
+      } else {
+        low = mid + 1;
+      }
+    }
+    height = (nominal_height + low as f32 * step).min(height_limit);
+  }
+  for child in node
+    .children
+    .iter_mut()
+    .filter(|child| child.internal_name == *name)
+  {
+    child.resize_about_center(width, height);
+    child.size_constraints_applied = true;
+    child.resolved_layout_fonts = Some(fonts(font));
+  }
+  Some(())
+}
+
+pub(super) fn is_font_limit(c: &DiagramConstraint) -> bool {
+  matches!(c.target, C::PrimaryFontSize | C::SecondaryFontSize)
+    && matches!(c.reference, C::PrimaryFontSize | C::SecondaryFontSize)
     && c.operator == Some(Op::LessThanOrEqualTo)
     && matches!(c.relationship, Some(Scope::Child | Scope::Descendant))
     && c.reference_relationship == c.relationship
     && c.factor.is_finite()
     && c.factor > 0.0
+}
+
+fn is_primary_font_limit(c: &DiagramConstraint) -> bool {
+  c.target == C::PrimaryFontSize && c.reference == C::PrimaryFontSize && is_font_limit(c)
+}
+
+fn is_descendant_font_link(c: &DiagramConstraint) -> bool {
+  matches!(c.target, C::PrimaryFontSize | C::SecondaryFontSize)
+    && c.reference == c.target
+    && c.operator == Some(Op::Equal)
+    && c.relationship == Some(Scope::Descendant)
+    && c.reference_relationship == c.relationship
+    && c.point_type.is_none()
+    && c.reference_point_type.is_none()
+    && !c.has_value
+    && !c.for_name.is_empty()
+    && !c.ref_for_name.is_empty()
+    && c.for_name != c.ref_for_name
+    && c.factor.is_finite()
+    && c.factor > 0.0
+}
+
+pub(super) fn preferred_primary_font_size<'a>(
+  mut constraint: &'a DiagramConstraint,
+  constraints: &'a [DiagramConstraint],
+) -> Option<f32> {
+  let mut factor = 1.0;
+  // Follow only the active scope's named primary references. Bounding the
+  // walk by the number of definitions also handles cyclic input.
+  for _ in constraints {
+    if constraint.value > 0.0 {
+      return Some(constraint.value * factor);
+    }
+    if !is_descendant_font_link(constraint) {
+      return None;
+    }
+    factor *= constraint.factor;
+    if !factor.is_finite() || factor <= 0.0 {
+      return None;
+    }
+    constraint = constraints.iter().rev().find(|source| {
+      source.target == C::PrimaryFontSize
+        && source.relationship == constraint.reference_relationship
+        && source.point_type.is_none()
+        && source.for_name == constraint.ref_for_name
+        && !is_primary_font_limit(source)
+    })?;
+  }
+  None
 }
 
 pub(super) fn fit_linked_label_fonts(
@@ -383,6 +593,7 @@ pub(super) fn fit_linked_label_fonts(
   inherited: &[DiagramConstraint],
   rules: &[DiagramRule],
   label_fit: &mut DiagramLabelFit<'_>,
+  height_scale: f32,
 ) {
   let bounds: Vec<_> = constraints
     .iter()
@@ -397,7 +608,15 @@ pub(super) fn fit_linked_label_fonts(
     .filter_map(|name| Some((name.as_str(), solved_fonts(properties.get(name)?)?)))
     .collect();
   let mut fitted = Properties::new();
-  measure_label_fonts(node, &preferred, inherited, rules, label_fit, &mut fitted);
+  measure_label_fonts(
+    node,
+    &preferred,
+    inherited,
+    rules,
+    label_fit,
+    height_scale,
+    &mut fitted,
+  );
   // Each repeated panel first fits its own content. Shared sizes use the
   // smallest fit, and font limits between levels read those fitted sizes.
   let bounds: Vec<_> = bounds
@@ -409,27 +628,47 @@ pub(super) fn fit_linked_label_fonts(
   apply_label_fonts(node, &preferred, &fitted);
 }
 
-/// A linear group may declare a font limit without owning the descendant
-/// frames. Resolve that limit after those frames and their text have been laid
-/// out. Keep the original font variables for the final text fit.
+/// Fit related labels once their frames are available. Equal font variables
+/// transfer the smaller fit in both directions, with the authored ratio.
 pub(super) fn limit_placed_labels(
   node: &mut DiagramShapeNode,
+  linear_group: bool,
   label_fit: &mut DiagramLabelFit<'_>,
 ) {
+  let placed_limit = |c: &DiagramConstraint| {
+    (linear_group && is_primary_font_limit(c))
+      || (c.target == C::SecondaryFontSize && is_font_limit(c))
+  };
+  if !node
+    .direct_constraints
+    .iter()
+    .any(|c| placed_limit(c) || is_descendant_font_link(c))
+  {
+    return;
+  }
   for scope in [Scope::Child, Scope::Descendant] {
-    let mut limits: Vec<_> = node
-      .direct_constraints
-      .iter()
-      .filter(|c| {
-        is_primary_font_limit(c)
-          && c.relationship == Some(scope)
-          && !c.for_name.is_empty()
-          && !c.ref_for_name.is_empty()
-          && c.point_type.is_none()
-          && c.reference_point_type.is_none()
-      })
-      .cloned()
-      .collect();
+    let mut limits = Vec::new();
+    for constraint in node.direct_constraints.iter().filter(|c| {
+      c.relationship == Some(scope)
+        && !c.for_name.is_empty()
+        && !c.ref_for_name.is_empty()
+        && c.point_type.is_none()
+        && c.reference_point_type.is_none()
+    }) {
+      if placed_limit(constraint) {
+        limits.push(constraint.clone());
+      } else if is_descendant_font_link(constraint) {
+        let mut limit = constraint.clone();
+        limit.operator = Some(Op::LessThanOrEqualTo);
+        let mut inverse = limit.clone();
+        std::mem::swap(&mut inverse.for_name, &mut inverse.ref_for_name);
+        inverse.factor = limit.factor.recip();
+        limits.push(limit);
+        if inverse.factor.is_finite() {
+          limits.push(inverse);
+        }
+      }
+    }
     if limits.is_empty() {
       continue;
     }
@@ -440,11 +679,29 @@ pub(super) fn limit_placed_labels(
     let descendants = scope == Scope::Descendant;
     let mut fitted = Properties::new();
     measure_placed_labels(&node.children, descendants, &names, label_fit, &mut fitted);
-    limits.retain(|c| fitted.contains_key(&c.for_name) && fitted.contains_key(&c.ref_for_name));
+    let has_value = |name: &str, font| {
+      fitted
+        .get(name)
+        .is_some_and(|props| props.contains_key(&font))
+    };
+    limits.retain(|c| has_value(&c.for_name, c.target) && has_value(&c.ref_for_name, c.reference));
     solve_layout_constraints(&limits, &mut fitted);
-    let targets = limits.iter().map(|c| c.for_name.as_str()).collect();
+    let targets = limits
+      .iter()
+      .map(|c| (c.for_name.as_str(), c.target))
+      .collect();
     cap_placed_labels(&mut node.children, descendants, &targets, &fitted);
   }
+}
+
+fn placed_font_variables(node: &DiagramShapeNode) -> [Option<C>; 2] {
+  [
+    Some(C::PrimaryFontSize),
+    node
+      .text_body
+      .uses_secondary_font_size()
+      .then_some(C::SecondaryFontSize),
+  ]
 }
 
 fn measure_placed_labels(
@@ -458,18 +715,19 @@ fn measure_placed_labels(
     if names.contains(node.internal_name.as_str())
       && node.text_body.auto_fit
       && !node.text_body.is_empty()
-      && let Some(primary) = node.font_size_pt
+      && let Some(size) = node.font_size_pt
       && let Some(scale) = label_fit(&diagram_shape(node, 0.0, 0.0), node.fit_scale_request())
       && scale.is_finite()
       && scale > 0.0
     {
-      let points = primary * scale.min(1.0);
-      fitted
-        .entry(node.internal_name.clone())
-        .or_default()
-        .entry(C::PrimaryFontSize)
-        .and_modify(|prior| *prior = prior.min(points))
-        .or_insert(points);
+      let points = size * scale.min(1.0);
+      let values = fitted.entry(node.internal_name.clone()).or_default();
+      for variable in placed_font_variables(node).into_iter().flatten() {
+        values
+          .entry(variable)
+          .and_modify(|prior| *prior = prior.min(points))
+          .or_insert(points);
+      }
     }
     if descendants {
       measure_placed_labels(&node.children, true, names, label_fit, fitted);
@@ -480,16 +738,19 @@ fn measure_placed_labels(
 fn cap_placed_labels(
   nodes: &mut [DiagramShapeNode],
   descendants: bool,
-  targets: &HashSet<&str>,
+  targets: &HashSet<(&str, C)>,
   fitted: &Properties,
 ) {
   for node in nodes {
-    if targets.contains(node.internal_name.as_str())
-      && node.text_body.auto_fit
+    if node.text_body.auto_fit
       && !node.text_body.layout_font_fixed
-      && let Some(&points) = fitted
-        .get(&node.internal_name)
-        .and_then(|values| values.get(&C::PrimaryFontSize))
+      && let Some(values) = fitted.get(&node.internal_name)
+      && let Some(points) = placed_font_variables(node)
+        .into_iter()
+        .flatten()
+        .filter(|&variable| targets.contains(&(node.internal_name.as_str(), variable)))
+        .filter_map(|variable| values.get(&variable).copied())
+        .reduce(f32::min)
     {
       let cap = &mut node.text_body.maximum_layout_font_size_pt;
       *cap = Some(cap.map_or(points, |prior| prior.min(points)));
@@ -506,6 +767,7 @@ fn measure_label_fonts(
   constraints: &[DiagramConstraint],
   rules: &[DiagramRule],
   label_fit: &mut DiagramLabelFit<'_>,
+  height_scale: f32,
   fitted: &mut Properties,
 ) {
   for child in &node.children {
@@ -514,21 +776,38 @@ fn measure_label_fonts(
     if !child.children.is_empty() {
       let mut constraints = constraints.to_vec();
       constraints.extend_from_slice(&child.constraints);
-      measure_label_fonts(child, preferred, &constraints, &rules, label_fit, fitted);
-    } else if let Some(&fonts) = preferred.get(child.internal_name.as_str())
-      && uses_layout_font(child)
-      && let Some(scale) = measure_fit_scale(
+      measure_label_fonts(
         child,
-        (child.width, child.height),
-        fonts,
-        constraints,
+        preferred,
+        &constraints,
         &rules,
         label_fit,
-      )
-      && scale.is_finite()
-      && scale > 0.0
+        height_scale,
+        fitted,
+      );
+    } else if let Some(&fonts) = preferred.get(child.internal_name.as_str())
+      && uses_layout_font(child)
     {
-      let size = fonts.0 * scale.min(1.0);
+      // Height transferred by the column fits independently of the canvas.
+      // A later vertical fit can reduce that font further. For a rounded
+      // panel the shorter frame may have a wider text rectangle.
+      let size = [child.height / height_scale, child.height]
+        .into_iter()
+        .skip(usize::from(height_scale == 1.0))
+        .try_fold(fonts.0, |primary, height| {
+          let scale = measure_fit_scale(
+            child,
+            (child.width, height),
+            (primary, fonts.1),
+            constraints,
+            &rules,
+            label_fit,
+          )?;
+          (scale.is_finite() && scale > 0.0).then_some(primary * scale.min(1.0))
+        });
+      let Some(size) = size else {
+        continue;
+      };
       fitted
         .entry(child.internal_name.clone())
         .or_default()
@@ -575,23 +854,30 @@ pub(super) fn solved_fonts(properties: &HashMap<C, f32>) -> Option<(f32, Seconda
 
 pub(super) fn measure_height(
   child: &DiagramShapeNode,
-  width: f32,
-  natural: f32,
+  (width, natural): (f32, f32),
   fonts: (f32, SecondaryFontSize),
   constraints: &[DiagramConstraint],
   rules: &[DiagramRule],
+  font_linked: bool,
   label_fit: &mut DiagramLabelFit<'_>,
 ) -> Option<f32> {
+  let step = font_linked.then(|| {
+    // A font-linked box grows in steps of 1/32 of its stated height.
+    let emus_per_point = ooxmlsdk::units::EMUS_PER_POINT as f32;
+    (natural * emus_per_point / 32.0).floor().max(1.0) / emus_per_point
+  });
   let mut height = natural;
   // Rounded shapes inset their text rectangle in proportion to the shape.
   // Recompute that rectangle if fitting the text increases the height.
   for _ in 0..4 {
     let probe = label(child, (width, height), fonts, constraints, rules)?;
-    let measured = label_fit(&probe, DiagramLabelMeasure::RequiredHeight)?;
+    let measured = label_fit(&probe, DiagramLabelMeasure::RequiredHeight { font_linked })?;
     if measured <= height + 0.001 {
       return Some(height);
     }
-    height = measured;
+    height = step.map_or(measured, |step| {
+      natural + ((measured - natural) / step).ceil() * step
+    });
   }
   Some(height)
 }

@@ -12,16 +12,17 @@ pub(super) const SOURCE_DPI: f64 = 600.0;
 const OUTPUT_DPI: f64 = 3000.0;
 
 // Reference DC sizes from the configured Office printer, in portrait order.
-pub(super) const STANDARD_REFERENCES: [([i32; 2], [i32; 2]); 6] = [
+pub(super) const STANDARD_REFERENCES: [([i32; 2], [i32; 2]); 7] = [
   ([5100, 6600], [216, 279]),
   ([5100, 8400], [216, 356]),
   ([7016, 9921], [297, 420]),
   ([4961, 7016], [210, 297]),
   ([3496, 4961], [148, 210]),
+  ([2480, 3496], [105, 148]),
   ([4299, 6071], [182, 257]),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Axis {
   scale: f32,
 }
@@ -107,7 +108,7 @@ impl Axis {
   }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PageCoordinates {
   x: Axis,
   y: Axis,
@@ -130,6 +131,12 @@ impl PageCoordinates {
   /// slides and custom paper. The reference device and millimeters come from
   /// the PowerPoint EMF header, independently of the presentation dimensions.
   pub fn for_powerpoint_slide(width_pt: f32, height_pt: f32) -> Option<Self> {
+    Self::for_a4_reference_viewport(width_pt, height_pt)
+  }
+
+  /// A recorded scene's viewport can have different dimensions from its
+  /// portrait A4 reference device.
+  pub(crate) fn for_a4_reference_viewport(width_pt: f32, height_pt: f32) -> Option<Self> {
     let viewport =
       [width_pt, height_pt].map(|pt| (f64::from(pt) * SOURCE_DPI / 72.0).round() as i32);
     viewport
@@ -142,7 +149,7 @@ impl PageCoordinates {
     let viewport =
       [width_pt, height_pt].map(|pt| (f64::from(pt) * SOURCE_DPI / 72.0).round() as i32);
     // Reference DC sizes from the configured Office printer: Letter, Legal,
-    // A3, A4, A5 and JIS B5, in either orientation. Only select a profile when
+    // A3, A4, A5, A6 and JIS B5, in either orientation. Only select a profile when
     // the actual page has its device extent. Other/custom paper keeps its
     // existing paint path until its reference-DC selection is established;
     // deriving a reference DC from arbitrary page millimeters is incorrect.

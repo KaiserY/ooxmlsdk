@@ -45,6 +45,289 @@ pub(crate) fn fixed_output_effect_raster_size_fits(width: u32, height: u32) -> b
   u64::from(width) * u64::from(height) <= MAX_FIXED_OUTPUT_EFFECT_RASTER_PIXELS as u64
 }
 
+pub(crate) fn office_inner_shadow_overlay(
+  casters: &[DisplayItem<'static>],
+  bounds: kurbo::Rect,
+  overlay: &super::drawingml_image_effects::ImageEffectContainer,
+  density: f32,
+  points_per_css_pixel: f32,
+) -> Option<(RgbaImage, Rect)> {
+  use super::drawingml_image_effects::{
+    EffectRasterScale, ImageEffectContentBounds,
+    apply_container_to_padded_image_with_sources_on_raster,
+  };
+
+  let guard = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+  let x = fixed_output_effect_axis(bounds.x0 as f32, bounds.x1 as f32, guard, density)?;
+  let y = fixed_output_effect_axis(bounds.y0 as f32, bounds.y1 as f32, guard, density)?;
+  if !fixed_output_effect_raster_size_fits(x.pixels, y.pixels) {
+    return None;
+  }
+  let antialiasing = if fixed_output_effect_raster_size_fits(
+    x.pixels
+      .saturating_mul(OFFICE_ANTIALIAS_8X4_HORIZONTAL_SAMPLES),
+    y.pixels
+      .saturating_mul(OFFICE_ANTIALIAS_8X4_VERTICAL_SAMPLES),
+  ) {
+    RasterPrimitiveAntialiasing::OfficeAntiAlias8x4PixelOffsetHalf
+  } else {
+    RasterPrimitiveAntialiasing::PerPrimitive
+  };
+  let mut pixels = rasterize_vector_items_at_mapping(
+    casters,
+    PageToRasterMapping {
+      width_px: x.pixels,
+      height_px: y.pixels,
+      scale_x: x.scale,
+      scale_y: y.scale,
+      translate_x: -x.near * x.scale,
+      translate_y: -y.near * y.scale,
+      text_hinting: None,
+    },
+    antialiasing,
+  )?;
+  apply_container_to_padded_image_with_sources_on_raster(
+    &mut pixels,
+    overlay,
+    ImageEffectContentBounds {
+      left_px: (bounds.x0 as f32 - x.near) / points_per_css_pixel,
+      top_px: (bounds.y0 as f32 - y.near) / points_per_css_pixel,
+      width_px: bounds.width() as f32 / points_per_css_pixel,
+      height_px: bounds.height() as f32 / points_per_css_pixel,
+    }
+    .into(),
+    Default::default(),
+    EffectRasterScale {
+      x: x.scale * points_per_css_pixel,
+      y: y.scale * points_per_css_pixel,
+    },
+  )?;
+  associate_effect_rgb_with_black_matte(&mut pixels);
+  let bounds = crate::model::common_rect(x.near, y.near, x.display_span, y.display_span);
+  Some((pixels, bounds))
+}
+
+pub(crate) struct FixedOutputEffectAxis {
+  pub(crate) near: f32,
+  pub(crate) pixels: u32,
+  pub(crate) scale: f32,
+  pub(crate) display_span: f32,
+}
+
+pub(crate) fn fixed_output_effect_axis(
+  near: f32,
+  far: f32,
+  guard: f32,
+  density: f32,
+) -> Option<FixedOutputEffectAxis> {
+  let snap = crate::units::quantize_points_to_office_print_grid;
+  let near = snap(near) - guard;
+  let span = snap(far) + guard - near;
+  let pixels = (span * density).round() as u32;
+  (pixels > 0).then(|| {
+    let scale = pixels as f32 / span;
+    FixedOutputEffectAxis {
+      near,
+      pixels,
+      scale,
+      display_span: span - 0.5 / scale,
+    }
+  })
+}
+
+/// Keep the effect surface's associated RGB alongside its independent alpha.
+pub(crate) fn associate_effect_rgb_with_black_matte(image: &mut RgbaImage) {
+  for pixel in image.pixels_mut() {
+    let alpha = u16::from(pixel.0[3]);
+    for channel in &mut pixel.0[..3] {
+      *channel = (u16::from(*channel) * alpha / 255) as u8;
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FixedOutputMetafileEffectRaster {
+  pub(crate) printer_size: [u32; 2],
+  output_scale: f32,
+  classic_emf_hairline_coverage: Option<u8>,
+}
+
+pub(crate) const EXCEL_EFFECT_HAIRLINE_COVERAGE: u8 = 124;
+
+impl FixedOutputMetafileEffectRaster {
+  pub(crate) fn new(extents_pt: [f32; 2], raster_dpi: f32) -> Option<Self> {
+    let printer_dpi = crate::units::OFFICE_FIXED_OUTPUT_DPI;
+    let printer_size = extents_pt.map(|extent| {
+      (extent * printer_dpi / crate::units::POINTS_PER_INCH)
+        .round()
+        .max(1.0) as u32
+    });
+    (u64::from(printer_size[0]) * u64::from(printer_size[1]) <= 16_777_216).then(|| Self {
+      printer_size,
+      output_scale: raster_dpi / printer_dpi,
+      classic_emf_hairline_coverage: None,
+    })
+  }
+
+  pub(crate) fn render(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+    apply: impl FnOnce(&mut RgbaImage),
+  ) -> Option<Vec<u8>> {
+    let mut image = self.render_effect_samples(data, content_type)?;
+    apply(&mut image);
+    let horizontal_endpoint = if self.classic_emf_hairline_coverage.is_some() {
+      0.5
+    } else {
+      0.0
+    };
+    let [width, height] = [
+      self.printer_size[0] as f32 - horizontal_endpoint,
+      self.printer_size[1] as f32,
+    ]
+    .map(|dots| (dots * self.output_scale).floor().max(1.0) as u32);
+    let mut image = resize_premultiplied_rgba_area(&image, width, height);
+    associate_effect_rgb_with_black_matte(&mut image);
+    super::drawingml_image_effects::encode_effect_png(&image)
+  }
+
+  pub(crate) fn render_effect_samples(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+  ) -> Option<RgbaImage> {
+    let longest = self.printer_size[0].max(self.printer_size[1]);
+    let scale = if self.classic_emf_hairline_coverage.is_some() && longest > 1536 {
+      1536.0 / longest as f32
+    } else {
+      1.0
+    };
+    let size = self
+      .printer_size
+      .map(|dots| (dots as f32 * scale).round().max(1.0) as u32);
+    self.render_samples(data, content_type, size)
+  }
+
+  pub(crate) fn render_printer_samples(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+  ) -> Option<RgbaImage> {
+    self.render_samples(data, content_type, self.printer_size)
+  }
+
+  fn render_samples(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+    size: [u32; 2],
+  ) -> Option<RgbaImage> {
+    use emfsdk::render::{ClassicEmfAntialiasing, RenderOptions};
+
+    // Office runs the effect on the transparent printer DIB before reducing
+    // associated RGB and coverage together for PDF storage.
+    let options = self.render_options(size, Some(ClassicEmfAntialiasing::EffectBitmap));
+    let vector = emfsdk::render::extract_wmf_effect_vector_scene(
+      data,
+      RenderOptions {
+        wmf_conversion_profile: Some(emfsdk::render::WmfConversionProfile {
+          initial_system_font: None,
+          ..crate::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION
+        }),
+        ..options
+      },
+      size,
+    )
+    .ok()
+    .flatten();
+    vector
+      .and_then(|(scene, playback_scale)| {
+        rasterize_metafile_effect_vector_scene(scene, size, playback_scale)
+      })
+      .or_else(|| {
+        let dib = crate::render::emf_wmf::decode_metafile_as_raster_with_options(
+          data,
+          content_type,
+          options,
+        )
+        .ok()??;
+        Some(image::load_from_memory(&dib.data).ok()?.into_rgba8())
+      })
+  }
+
+  fn printer_render_options(self) -> emfsdk::render::RenderOptions {
+    self.render_options(self.printer_size, None)
+  }
+
+  fn render_options(
+    self,
+    [width, height]: [u32; 2],
+    bitmap_policy: Option<emfsdk::render::ClassicEmfAntialiasing>,
+  ) -> emfsdk::render::RenderOptions {
+    use emfsdk::render::ClassicEmfAntialiasing;
+    let classic_emf_antialiasing = self.classic_emf_hairline_coverage.map(|hairline_coverage| {
+      bitmap_policy.unwrap_or(ClassicEmfAntialiasing::Printer {
+        printer_dpi: crate::units::OFFICE_FIXED_OUTPUT_DPI as u32,
+        hairline_coverage,
+      })
+    });
+    emfsdk::render::RenderOptions {
+      target_width_px: Some(width),
+      target_height_px: Some(height),
+      max_pixels: Some(width * height),
+      transparent_background: true,
+      classic_emf_antialiasing,
+      font_smoothing_contrast: (classic_emf_antialiasing
+        == Some(ClassicEmfAntialiasing::EffectBitmap))
+      .then_some(1200),
+      ..Default::default()
+    }
+  }
+
+  pub(crate) fn with_classic_emf_antialiasing(mut self, hairline_coverage: u8) -> Self {
+    self.classic_emf_hairline_coverage = Some(hairline_coverage);
+    self
+  }
+}
+
+pub(crate) fn rasterize_metafile_effect_vector_scene(
+  scene: emfsdk::render::MetafileVectorScene,
+  [width, height]: [u32; 2],
+  [scale_x, scale_y]: [f32; 2],
+) -> Option<RgbaImage> {
+  use emfsdk::render::MetafileVectorFillRule;
+  use image::Pixel as _;
+
+  let mut image = RgbaImage::new(width, height);
+  for fill in scene.fills {
+    if fill.fill_rule != MetafileVectorFillRule::Alternate {
+      return None;
+    }
+    let mut path = kurbo::BezPath::new();
+    let device = |point: &emfsdk::render::MetafileVectorPoint| {
+      (f64::from(point.x * scale_x), f64::from(point.y * scale_y))
+    };
+    for subpath in fill.subpaths {
+      if let Some((first, rest)) = subpath.split_first() {
+        path.move_to(device(first));
+        for point in rest {
+          path.line_to(device(point));
+        }
+        path.close_path();
+      }
+    }
+    let mask = super::drawingml_mil_raster::rasterize_even_odd_8x4_path(&path, width, height, 255)?;
+    let [r, g, b] = fill.color;
+    for (pixel, alpha) in image.pixels_mut().zip(mask) {
+      if alpha != 0 {
+        pixel.blend(&image::Rgba([r, g, b, alpha]));
+      }
+    }
+  }
+  Some(image)
+}
+
 /// Selects Office's fixed-output working density for a simple shape glow.
 ///
 /// Office evaluates the authored radius against a 200-DPI reference surface,
@@ -121,6 +404,38 @@ pub(crate) fn office_printer_blur_dots(radius_pt: f32) -> f32 {
   } else {
     dots.ceil()
   }
+}
+
+/// Clip an effect surface to the visible region plus its blur margin,
+/// retaining the terminal half sample inside that window.
+pub(crate) fn clip_fixed_output_effect_sample(
+  sample: Rect,
+  blur_pt: f32,
+  density: f32,
+  clip: Rect,
+) -> Rect {
+  let dot = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+  let margin = office_printer_blur_dots(blur_pt) * dot;
+  let half = 0.5 / density;
+  let axis = |origin: f32, extent: f32, clip_origin: f32, clip_extent: f32| {
+    let left = origin.max(clip_origin - margin);
+    let far_limit = clip_origin + clip_extent + margin - half;
+    let trimmed = (origin + extent - far_limit).max(0.0);
+    (left, (extent - (left - origin) - trimmed).max(0.0))
+  };
+  let (left, width) = axis(
+    sample.origin.x.0,
+    sample.size.width.0,
+    clip.origin.x.0,
+    clip.size.width.0,
+  );
+  let (top, height) = axis(
+    sample.origin.y.0,
+    sample.size.height.0,
+    clip.origin.y.0,
+    clip.size.height.0,
+  );
+  crate::model::common_rect(left, top, width, height)
 }
 
 /// Encloses a caster and its intermediate blur while keeping the final
@@ -244,12 +559,15 @@ pub(crate) fn powerpoint_shadow_line<'a, 'data>(
     }
     _ => return None,
   };
+  let has_markers = [stroke.head_end, stroke.tail_end]
+    .into_iter()
+    .flatten()
+    .any(|end| end.kind != super::StrokeEndKind::None);
   if !stroke.width.0.is_finite()
     || stroke.width.0 <= 0.0
     || stroke.resolved_dash().is_some()
     || !matches!(stroke.compound, None | Some(super::StrokeCompound::Single))
-    || stroke.head_end.is_some()
-    || stroke.tail_end.is_some()
+    || has_markers
     || stroke.color.a == 0 && stroke.gradient.is_none() && stroke.pattern.is_none()
     || ![start.x.0, start.y.0, end.x.0, end.y.0]
       .iter()
@@ -276,31 +594,11 @@ pub(crate) fn rasterize_powerpoint_blurred_line_source(
 )> {
   use super::drawingml_device_stroke::{DeviceStrokeTransform, TransformPrecision};
   let (start, end, stroke) = powerpoint_shadow_line(items)?;
-  if start.x != end.x && start.y != end.y
-    || stroke.gradient.is_some()
-    || stroke.pattern.is_some()
-    || !pixels_per_point.is_finite()
-    || pixels_per_point <= 0.0
-    || ![
-      output_bounds.origin.x.0,
-      output_bounds.origin.y.0,
-      output_bounds.size.width.0,
-      output_bounds.size.height.0,
-      offset_pt.0,
-      offset_pt.1,
-    ]
-    .iter()
-    .all(|value| value.is_finite())
-    || output_bounds.size.width.0 <= 0.0
-    || output_bounds.size.height.0 <= 0.0
-  {
+  if start.x != end.x && start.y != end.y || stroke.gradient.is_some() || stroke.pattern.is_some() {
     return None;
   }
-  let width = raster_pixel_extent(output_bounds.size.width.0, pixels_per_point);
-  let height = raster_pixel_extent(output_bounds.size.height.0, pixels_per_point);
-  if u64::from(width) * u64::from(height) > MAX_FIXED_OUTPUT_EFFECT_RASTER_PIXELS as u64 {
-    return None;
-  }
+  let mapping = powerpoint_effect_sample_mapping(output_bounds, offset_pt, pixels_per_point)?;
+  let (width, height) = (mapping.width_px, mapping.height_px);
   // Recover the independently quantized printer edges before the f32 page
   // representation loses their exact phase. The terminal half sample belongs
   // to source coverage, not the smaller PDF placement rectangle.
@@ -761,14 +1059,14 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
   if !supports_powerpoint_blurred_vector_source(items) {
     return None;
   }
-  let mapping = powerpoint_shadow_sample_mapping(output_bounds, offset_pt, pixels_per_point)?;
+  let mapping = powerpoint_effect_sample_mapping(output_bounds, offset_pt, pixels_per_point)?;
   let mut realized = items.to_vec();
   realize_flat_slide_effect_pens(&mut realized, mapping.scale_x, mapping.scale_y, snap_pen)?;
   let image = rasterize_powerpoint_effect_paint(realized, mapping)?;
   Some(powerpoint_shadow_raster(image, mapping, pixels_per_point))
 }
 
-fn powerpoint_shadow_sample_mapping(
+pub(crate) fn powerpoint_effect_sample_mapping(
   output_bounds: Rect,
   offset_pt: (f32, f32),
   pixels_per_point: f32,
@@ -856,7 +1154,7 @@ pub(crate) fn rasterize_powerpoint_text_shadow_source(
   DrawingRaster,
   super::drawingml_image_effects::EffectRasterScale,
 )> {
-  let mapping = powerpoint_shadow_sample_mapping(sample, (0.0, 0.0), pixels_per_point)?;
+  let mapping = powerpoint_effect_sample_mapping(sample, (0.0, 0.0), pixels_per_point)?;
   let alpha = match &path.fill {
     Fill::None => Some(0),
     Fill::Solid(color) => Some(color.a),
@@ -992,6 +1290,51 @@ pub(crate) fn rasterize_powerpoint_effect_paint(
     }
     Some(band)
   })
+}
+
+/// GDI+ ellipse coverage on an integer-centered marker surface.
+pub(crate) fn office_ellipse_coverage(
+  bounds: Rect,
+  stroke_width: Option<f32>,
+  width: u32,
+  height: u32,
+) -> Option<Vec<u8>> {
+  // The coverage scanner's half-pixel lattice samples the same positions
+  // after translating the integer-centered ellipse by half a pixel.
+  let half_width = stroke_width.unwrap_or_default() * 0.5;
+  let mut outline = kurbo::BezPath::new();
+  for outset in [Some(half_width), stroke_width.map(|_| -half_width)]
+    .into_iter()
+    .flatten()
+  {
+    let width = bounds.size.width.0 + 2.0 * outset;
+    let height = bounds.size.height.0 + 2.0 * outset;
+    if width > 0.0 && height > 0.0 {
+      outline.extend(office_ellipse_path(crate::model::common_rect(
+        bounds.origin.x.0 + 0.5 - outset,
+        bounds.origin.y.0 + 0.5 - outset,
+        width,
+        height,
+      )));
+    }
+  }
+  let outline = super::flatten_gdiplus_device_path(&outline)?;
+  super::drawingml_mil_raster::rasterize_even_odd_8x4_path(&outline, width, height, 255)
+}
+
+pub(crate) fn office_ellipse_path(bounds: Rect) -> kurbo::BezPath {
+  use kurbo::Shape;
+  let rx = f64::from(bounds.size.width.0) * 0.5;
+  let ry = f64::from(bounds.size.height.0) * 0.5;
+  let center = (
+    f64::from(bounds.origin.x.0) + rx,
+    f64::from(bounds.origin.y.0) + ry,
+  );
+  let ellipse = kurbo::Ellipse::new(center, (rx, ry), 0.0);
+  // GdipAddPathEllipse records four quarter-ellipse Bézier segments.
+  let mut path = ellipse.to_path(rx.max(ry) * 0.001);
+  path.close_path();
+  path
 }
 
 fn rasterize_powerpoint_effect_bands(
@@ -1273,6 +1616,117 @@ pub(crate) fn rasterize_vector_items_for_effects_with_mapping(
   })
 }
 
+pub(crate) fn rasterize_powerpoint_texture_overlay(
+  path: &PathItem<'static>,
+  anchor: Rect,
+  effect: &super::drawingml_image_effects::ImageEffect,
+  mapping: PageToRasterMapping,
+) -> Option<RgbaImage> {
+  use super::drawingml_image_effects::{
+    EffectRasterScale, ImageEffectContentBounds, apply_clipped_fill_overlay,
+  };
+  let Fill::Texture(texture) = &path.fill else {
+    return None;
+  };
+  let transform = texture.transform;
+  if !path.closed || path.stroke.is_some() || transform.m12 != 0.0 || transform.m21 != 0.0 {
+    return None;
+  }
+  let source = decode_effect_source_image(
+    &texture.bytes,
+    texture.content_type.as_deref(),
+    Default::default(),
+  )?;
+  let tile_axis = |span: f32, samples: u32| {
+    if !span.is_finite() || span <= 0.0 || samples == 0 {
+      return None;
+    }
+    // A shrinking texture is reduced to a whole number of device pixels.
+    // The brush then samples the reduced cell with its fractional phase.
+    let period = if span < samples as f32 {
+      span.round().max(1.0)
+    } else {
+      span
+    };
+    Some(((period as u32).min(samples), period))
+  };
+  let (width, period_x) = tile_axis(
+    texture.tile_size.width.0 * transform.m11 * mapping.scale_x,
+    source.width(),
+  )?;
+  let (height, period_y) = tile_axis(
+    texture.tile_size.height.0 * transform.m22 * mapping.scale_y,
+    source.height(),
+  )?;
+  let source = if (width, height) == source.dimensions() {
+    source
+  } else {
+    resize_premultiplied_rgba_area(&source, width, height)
+  };
+  let tile = rgba_texture_pixmap(&source)?;
+  let origin_x =
+    (texture.origin.x.0 * transform.m11 + transform.dx.0) * mapping.scale_x + mapping.translate_x;
+  let origin_y =
+    (texture.origin.y.0 * transform.m22 + transform.dy.0) * mapping.scale_y + mapping.translate_y;
+  let paint = Paint {
+    shader: Pattern::new(
+      tile.as_ref(),
+      SpreadMode::Repeat,
+      FilterQuality::Bilinear,
+      1.0,
+      SkTransform::from_row(
+        period_x / width as f32,
+        0.0,
+        0.0,
+        period_y / height as f32,
+        origin_x,
+        origin_y,
+      ),
+    ),
+    ..Paint::default()
+  };
+  let mut image = Pixmap::new(mapping.width_px, mapping.height_px)?;
+  let rect = SkRect::from_xywh(0.0, 0.0, mapping.width_px as f32, mapping.height_px as f32)?;
+  image.fill_rect(rect, &paint, SkTransform::identity(), None);
+  let device = SkTransform::from_row(
+    mapping.scale_x,
+    0.0,
+    0.0,
+    mapping.scale_y,
+    mapping.translate_x,
+    mapping.translate_y,
+  );
+  let outline = path_from_commands(&path.commands, &path.points, path.closed)?.transform(device)?;
+  let outline = super::flatten_gdiplus_device_path(&tiny_path_as_kurbo(&outline))?;
+  let coverage = super::drawingml_mil_raster::rasterize_even_odd_8x4_path(
+    &outline,
+    mapping.width_px,
+    mapping.height_px,
+    255,
+  )?;
+  let mut image = pixmap_into_rgba(image)?;
+  let pt = crate::units::POINTS_PER_CSS_PIXEL;
+  let scale = EffectRasterScale {
+    x: mapping.scale_x * pt,
+    y: mapping.scale_y * pt,
+  };
+  // The two fills each receive the same geometric coverage before blending.
+  // Semi-transparent texture therefore contributes to A8 along the contour.
+  apply_clipped_fill_overlay(
+    &mut image,
+    effect,
+    ImageEffectContentBounds {
+      left_px: (anchor.origin.x.0 * mapping.scale_x + mapping.translate_x) / scale.x,
+      top_px: (anchor.origin.y.0 * mapping.scale_y + mapping.translate_y) / scale.y,
+      width_px: anchor.size.width.0 / pt,
+      height_px: anchor.size.height.0 / pt,
+    },
+    scale,
+    &coverage,
+  )?;
+  Some(image)
+}
+
 fn enclosing_source_grid_mapping(
   bounds: Rect,
   origin: Point,
@@ -1525,7 +1979,7 @@ fn realize_source_device_strokes(items: &mut [DisplayItem<'static>], dpi: f64) -
 /// density. Same-options Office controls at 96/48/24 DPI distinguish this
 /// minimum from both the base-surface pixel and an absent (`noFill`) pen.
 /// This does not implement the separate rounding of wider device pens.
-fn realize_word_shadow_minimum_strokes(items: &mut [DisplayItem<'static>], pixels_per_point: f32) {
+fn realize_effect_minimum_strokes(items: &mut [DisplayItem<'static>], pixels_per_point: f32) {
   let minimum_width = pixels_per_point.recip();
   for item in items {
     let stroke = match item {
@@ -1535,7 +1989,7 @@ fn realize_word_shadow_minimum_strokes(items: &mut [DisplayItem<'static>], pixel
       DisplayItem::Group(group) => {
         // This rasterizer accepts only simple groups, with geometry already
         // in page coordinates; transformed groups are rejected before drawing.
-        realize_word_shadow_minimum_strokes(&mut group.items, pixels_per_point);
+        realize_effect_minimum_strokes(&mut group.items, pixels_per_point);
         None
       }
       _ => None,
@@ -1625,7 +2079,7 @@ pub(crate) fn rasterize_word_shape_effect_source_via_base_surface(
   };
   let mut source_items = std::borrow::Cow::Borrowed(items);
   if profile == WordShapeEffectSourceProfile::OuterShadow {
-    realize_word_shadow_minimum_strokes(source_items.to_mut(), target_pixels_per_point);
+    realize_effect_minimum_strokes(source_items.to_mut(), target_pixels_per_point);
   }
   let (mut source, _) =
     rasterize_vector_items_impl_at_pixels_per_point_with_extent_and_antialiasing(
@@ -1785,18 +2239,61 @@ pub(crate) fn resize_premultiplied_rgba_area(
   width: u32,
   height: u32,
 ) -> RgbaImage {
-  if source.width() == 0 || source.height() == 0 || width == 0 || height == 0 {
+  resolve_premultiplied_rgba_area(
+    source,
+    width,
+    height,
+    [0, 0, u64::from(source.width()), u64::from(source.height())],
+    1,
+  )
+}
+
+pub(crate) fn resize_premultiplied_rgba_area_window(
+  source: &RgbaImage,
+  width: u32,
+  height: u32,
+  window: kurbo::Rect,
+) -> RgbaImage {
+  // Printer crop boundaries require fractional source samples. The integer
+  // integral shares the same alpha and RGB rounding as a complete bitmap.
+  const SUBPIXELS: u64 = 256;
+  let fixed =
+    |edge: f64, limit: u32| (edge.clamp(0.0, f64::from(limit)) * SUBPIXELS as f64).round() as u64;
+  resolve_premultiplied_rgba_area(
+    source,
+    width,
+    height,
+    [
+      fixed(window.x0, source.width()),
+      fixed(window.y0, source.height()),
+      fixed(window.x1, source.width()),
+      fixed(window.y1, source.height()),
+    ],
+    SUBPIXELS,
+  )
+}
+
+fn resolve_premultiplied_rgba_area(
+  source: &RgbaImage,
+  width: u32,
+  height: u32,
+  [x0, y0, x1, y1]: [u64; 4],
+  subpixels: u64,
+) -> RgbaImage {
+  if x1 <= x0 || y1 <= y0 || width == 0 || height == 0 {
     return RgbaImage::new(width, height);
   }
-  let sw = u64::from(source.width());
-  let sh = u64::from(source.height());
-  let dw = u64::from(width);
-  let dh = u64::from(height);
+  let sw = x1 - x0;
+  let sh = y1 - y0;
+  let dw = u64::from(width) * subpixels;
+  let dh = u64::from(height) * subpixels;
+  let x_base = x0 * u64::from(width);
+  let y_base = y0 * u64::from(height);
   let area = sw * sh;
   RgbaImage::from_fn(width, height, |x, y| {
-    let left = u64::from(x) * sw;
+    let left = x_base + u64::from(x) * sw;
     let right = left + sw;
-    let top = u64::from(y) * sh;
+    let top = y_base + u64::from(y) * sh;
     let bottom = top + sh;
     let mut alpha_sum = 0_u64;
     let mut color_sum = [0_u64; 3];
@@ -2112,7 +2609,7 @@ pub(crate) fn place_drawing_raster_on_transparent_surface(
   Some(raster)
 }
 
-/// The physical face and material paint of a single WPS solid. A picture
+/// The physical face and material paint of a single DrawingML solid. A picture
 /// fill may lower to several clipped tiles beneath the vector outline.
 #[derive(Clone, Copy)]
 pub(crate) struct ShapeSurfacePaint<'a> {
@@ -2122,6 +2619,7 @@ pub(crate) struct ShapeSurfacePaint<'a> {
   decoration: &'a [DisplayItem<'static>],
   decoration_to_page: Affine,
   flat_plane: bool,
+  unlit_label: bool,
 }
 
 impl<'a> ShapeSurfacePaint<'a> {
@@ -2133,6 +2631,7 @@ impl<'a> ShapeSurfacePaint<'a> {
       decoration: &[],
       decoration_to_page: Affine::IDENTITY,
       flat_plane: false,
+      unlit_label: false,
     }
   }
 
@@ -2168,11 +2667,13 @@ impl<'a> ShapeSurfacePaint<'a> {
     decoration: &'a [DisplayItem<'static>],
     decoration_to_page: Affine,
     flat_plane: bool,
+    prelit_label: bool,
   ) -> Self {
     Self {
       decoration,
       decoration_to_page,
       flat_plane,
+      unlit_label: flat_plane || prelit_label,
       ..self
     }
   }
@@ -2193,9 +2694,10 @@ impl<'a> ShapeSurfacePaint<'a> {
       .flatten()
   }
 
-  /// An unoutlined rectangle fills the complete texture domain. Its mesh
-  /// already provides the edge coverage independently of the brush opacity.
-  pub(crate) fn rectangular_material_texture(
+  /// A uniform opaque fill uses the solid's multisample mesh for its edge
+  /// coverage. Clipping the material to the source path would apply the
+  /// antialiased silhouette a second time along the bevel.
+  pub(crate) fn unclipped_bevel_material_texture(
     self,
     plan: super::drawingml_3d::TextMaterialTexturePlan,
   ) -> Option<super::drawingml_3d::TextMaterialTexture> {
@@ -2207,21 +2709,16 @@ impl<'a> ShapeSurfacePaint<'a> {
     {
       return None;
     }
-    let [
-      PathCommand::MoveTo(a),
-      PathCommand::LineTo(b),
-      PathCommand::LineTo(c),
-      PathCommand::LineTo(d),
-      PathCommand::Close,
-    ] = path.commands.as_slice()
-    else {
-      return None;
-    };
-    let horizontal_first = a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x;
-    let vertical_first = a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y;
-    (a.x != c.x && a.y != c.y && (horizontal_first || vertical_first))
-      .then(|| unclipped_fill_material_texture(path, plan))
-      .flatten()
+    if path.stroke.is_none()
+      && let Fill::Solid(Color { r, g, b, a: 255 }) = path.fill
+    {
+      return Some(super::drawingml_3d::TextMaterialTexture::from_opaque_color(
+        crate::model::RgbColor { r, g, b },
+      ));
+    }
+    // An unoutlined rectangle fills the complete gradient texture domain.
+    super::drawingml_geometry::axis_aligned_rectangle_path_bounds(&path.commands)?;
+    unclipped_fill_material_texture(path, plan)
   }
 
   pub(crate) fn has_picture_fill(self) -> bool {
@@ -2310,7 +2807,7 @@ pub(crate) fn rasterize_shape_surface_material_texture(
     let DisplayItem::Image(image) = tile else {
       return None;
     };
-    let source = decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()))?;
+    let source = decode_effect_image_item(image, None)?;
     draw_material_image(&mut pixmap, image, source, transform)?;
   }
   if surface.paint_paths.is_empty() {
@@ -2326,7 +2823,7 @@ pub(crate) fn rasterize_shape_surface_material_texture(
   if surface.decoration.is_empty() {
     return plan.finish(pixmap);
   }
-  let mut label = if surface.flat_plane {
+  let mut label = if surface.unlit_label {
     Some(Pixmap::new(plan.width, plan.height)?)
   } else {
     None
@@ -2387,16 +2884,14 @@ fn paint_surface_path(
   fill.stroke = None;
   let mut line = path.clone();
   line.fill = Fill::None;
-  // The independent WPS material source expands the solid's pen by two
-  // 600-DPI printer dots. Native GDI+ calls for 1/2/4pt outlines receive
-  // 15748/28448/53848 EMU; noFill creates no pen. The physical solid and the
-  // shadow source use the unexpanded width, so apply this only to the paint.
+  // The 3-D material brush grows the pen by one printer dot on each side.
+  // The physical mesh and effect caster use the unexpanded pen.
   if !flat_plane
     && let Some(stroke) = line.stroke.as_mut()
     && stroke.width.0.is_finite()
     && stroke.width.0 > 0.0
   {
-    stroke.width.0 += 2.0 * 72.0 / 600.0;
+    stroke.width.0 += 2.0 * crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
   }
   let sample_width = plan.width.checked_mul(8)?;
   for top in (0..plan.height).step_by(64) {
@@ -2589,6 +3084,9 @@ impl<'a> PictureSurfacePaint<'a> {
       return Some(quad);
     }
     match self.outline {
+      Some(outline) if super::drawingml_3d::shape_has_bevel_height(shape) => {
+        super::drawingml_stroke::beveled_picture_pen_geometry(outline)
+      }
       Some(outline) => super::drawingml_stroke::closed_shape_pen_geometry(outline, true),
       None => Some((path.to_vec(), self.image.bounds)),
     }
@@ -2636,7 +3134,7 @@ impl<'a> PictureSurfacePaint<'a> {
       return None;
     }
     let t = plan.page_to_texture;
-    let source = decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()))?;
+    let source = decode_effect_image_item(image, Some([plan.width, plan.height]))?;
     let mut pixmap = Pixmap::new(plan.width, plan.height)?;
     let transform = SkTransform::from_row(t.sx, t.ky, t.kx, t.sy, t.tx, t.ty);
     if let Some(fill) = self.background {
@@ -2852,25 +3350,121 @@ fn composite_raster_sample_band(
   }
 }
 
-pub(crate) fn rasterize_fill_layer_at_pixels_per_point(
+pub(crate) fn rasterize_powerpoint_glow_source(
   items: &[DisplayItem<'static>],
-  raster_bounds: Rect,
-  pixels_per_point: f32,
-) -> Option<DrawingRaster> {
-  let mut fill_items = Vec::new();
-  for item in items {
-    collect_source_layer_item(item, SourceLayer::Fill, &mut fill_items);
+  mapping: PageToRasterMapping,
+) -> Option<RgbaImage> {
+  if let [DisplayItem::Path(path)] = items
+    && let Some(image) = rasterize_powerpoint_aliased_glow_path(path, mapping)
+  {
+    return Some(image);
   }
-  let (image, pixels_per_point) =
-    rasterize_vector_items_impl_at_pixels_per_point(&fill_items, raster_bounds, pixels_per_point)?;
-  Some(DrawingRaster {
-    image,
-    fill_image: None,
-    line_image: None,
-    fill_line_image: None,
-    children_image: None,
-    pixels_per_point,
-  })
+  let mut items = items.to_vec();
+  realize_effect_minimum_strokes(&mut items, mapping.scale_x);
+  rasterize_vector_items_at_mapping(
+    &items,
+    mapping,
+    RasterPrimitiveAntialiasing::ExactAliasedFill,
+  )
+}
+
+fn rasterize_powerpoint_aliased_glow_path(
+  item: &PathItem<'static>,
+  mapping: PageToRasterMapping,
+) -> Option<RgbaImage> {
+  if item.stroke.as_ref().is_some_and(|pen| {
+    (pen.width.0 * mapping.scale_x).round() > 1.0
+      || !super::drawingml_stroke::closed_shape_has_solid_pen(item)
+  }) {
+    return None;
+  }
+  let transform = SkTransform::from_row(
+    mapping.scale_x,
+    0.0,
+    0.0,
+    mapping.scale_y,
+    mapping.translate_x,
+    mapping.translate_y,
+  );
+  let source = path_from_commands(&item.commands, &item.points, item.closed)?;
+  let device = tiny_path_as_kurbo(&source.transform(transform)?);
+  let flattened = super::flatten_gdiplus_device_path(&device)?;
+  let mut pixmap = Pixmap::new(mapping.width_px, mapping.height_px)?;
+  if !matches!(item.fill, Fill::None) {
+    let commands = super::drawingml_geometry::path_elements_to_commands(flattened.iter());
+    let polygon = path_from_commands(&commands, &[], false)?;
+    let coverage = exact_aliased_sample_mask(&pixmap, &polygon, FillRule::EvenOdd, 0.5)?;
+    paint_fill_mask(
+      &mut pixmap,
+      &coverage,
+      &item.fill,
+      item.bounds,
+      Some(&item.commands),
+      transform,
+    )?;
+  }
+  if let Some(stroke) = &item.stroke {
+    let mut coverage = Mask::new(mapping.width_px, mapping.height_px)?;
+    for segment in flattened.segments() {
+      if let kurbo::PathSeg::Line(line) = segment {
+        paint_aliased_hairline_coverage(&mut coverage, line);
+      }
+    }
+    paint_stroke_mask(
+      &mut pixmap,
+      &coverage,
+      stroke,
+      item.bounds,
+      Some(&item.commands),
+      transform,
+    )?;
+  }
+  pixmap_into_rgba(pixmap)
+}
+
+/// A one-pixel aliased GDI+ pen marks the pixel diamonds touched by each
+/// flattened segment. The x range over one row needs only the endpoints
+/// clipped to that row and the crossing of its center.
+fn paint_aliased_hairline_coverage(mask: &mut Mask, line: kurbo::Line) {
+  let (top, bottom) = if line.p0.y <= line.p1.y {
+    (line.p0, line.p1)
+  } else {
+    (line.p1, line.p0)
+  };
+  let first_row = (top.y - 1.0).ceil().max(0.0) as usize;
+  let last_row = bottom.y.floor().min(f64::from(mask.height()) - 1.0);
+  if last_row < first_row as f64 {
+    return;
+  }
+  let width = mask.width() as usize;
+  for row in first_row..=last_row as usize {
+    let center = row as f64 + 0.5;
+    let near = top.y.max(row as f64);
+    let far = bottom.y.min(row as f64 + 1.0);
+    let (left, right) = if top.y == bottom.y {
+      let allowance = 0.5 - (top.y - center).abs();
+      (
+        top.x.min(bottom.x) - allowance,
+        top.x.max(bottom.x) + allowance,
+      )
+    } else {
+      let slope = (bottom.x - top.x) / (bottom.y - top.y);
+      let mut left = f64::INFINITY;
+      let mut right = f64::NEG_INFINITY;
+      for y in [near, center.clamp(near, far), far] {
+        let x = top.x + (y - top.y) * slope;
+        let allowance = 0.5 - (y - center).abs();
+        left = left.min(x - allowance);
+        right = right.max(x + allowance);
+      }
+      (left, right)
+    };
+    let start = (left - 0.5).ceil().clamp(0.0, width as f64) as usize;
+    let end = ((right - 0.5).floor() + 1.0).clamp(0.0, width as f64) as usize;
+    if start < end {
+      mask.data_mut()[row * width + start..row * width + end].fill(255);
+    }
+  }
 }
 
 /// Paints the glyph interior with the authored character-outline material.
@@ -3822,7 +4416,7 @@ pub(crate) fn rasterize_word_group_glow_source(
   // distinguish the device hairline from an absent pen. The inverse device
   // x-axis owns this width; keep source allocation and vector paint intact.
   let mut source_items = items.to_vec();
-  realize_word_shadow_minimum_strokes(&mut source_items, scale_x);
+  realize_effect_minimum_strokes(&mut source_items, scale_x);
   let image = rasterize_vector_items_at_mapping(
     &source_items,
     PageToRasterMapping {
@@ -4874,7 +5468,7 @@ pub(crate) fn warped_text_effect_source(
   if warp.boundaries.len() < 2 && warp.follow_path.is_none() {
     return None;
   }
-  let path = vml_envelope_text_outline(item, warp, text_metrics)?;
+  let path = warped_text_outline(item, warp, text_metrics)?;
   if path.is_empty() {
     return None;
   }
@@ -5178,7 +5772,7 @@ pub(crate) fn vml_fitted_text_layout_bounds(
   if !options.vml_fitted_text || warp.vml_fit_path.is_some() || warp.boundaries.len() != 2 {
     return None;
   }
-  let path = transform * vml_envelope_text_outline(item, warp, text_metrics)?;
+  let path = transform * warped_text_outline(item, warp, text_metrics)?;
   // Reuse the native collector's cubic control-point enclosure. There is no
   // pen on this route; stroked/effected shapes keep their existing owner.
   super::vml_path_bounds::stroked_bounds(&path, 0.0, 0.0)
@@ -5192,7 +5786,20 @@ pub(crate) fn vml_text_warp_glyph_bounds(
   let options = item.style.pdf_glyph_outline_options.as_deref()?;
   let warp = options.text_warp.as_deref()?;
   warp.vml_fit_path.as_ref()?;
-  let path = vml_envelope_text_outline(item, warp, text_metrics)?;
+  warped_text_glyph_bounds(item, text_metrics)
+}
+
+pub(crate) fn warped_text_glyph_bounds(
+  item: &TextRun<'static>,
+  text_metrics: &mut TextMetrics,
+) -> Option<kurbo::Rect> {
+  let warp = item
+    .style
+    .pdf_glyph_outline_options
+    .as_deref()?
+    .text_warp
+    .as_deref()?;
+  let path = warped_text_outline(item, warp, text_metrics)?;
   (!path.is_empty()).then(|| path.bounding_box())
 }
 
@@ -5258,7 +5865,7 @@ pub(crate) fn vml_wordart_paint_bounds(
     }
     path
   } else {
-    vml_envelope_text_outline(item, warp, text_metrics)?
+    warped_text_outline(item, warp, text_metrics)?
   };
   if path.is_empty() {
     return None;
@@ -5396,7 +6003,7 @@ fn text_shaped_with_layout_positions(
   Some(paint)
 }
 
-fn vml_envelope_shaped_text(
+fn shape_text_for_warp(
   text: &str,
   style: &super::TextStyle<'_>,
   text_metrics: &mut TextMetrics,
@@ -5439,7 +6046,7 @@ pub(crate) fn apply_explicit_character_advances(
   Some(false)
 }
 
-fn vml_envelope_text_outline(
+fn warped_text_outline(
   item: &TextRun<'static>,
   warp: &super::TextWarp,
   text_metrics: &mut TextMetrics,
@@ -5466,7 +6073,7 @@ fn vml_envelope_text_outline(
   } else {
     Vec::new()
   };
-  let shaped = vml_envelope_shaped_text(item.text.as_ref(), &item.style, text_metrics)?;
+  let shaped = shape_text_for_warp(item.text.as_ref(), &item.style, text_metrics)?;
   let authored_metrics = authored_path.map(|_| {
     shaped
       .font_faces
@@ -5701,28 +6308,57 @@ impl OutlinePen for RasterGlyphOutline<'_> {
   }
 }
 
-fn decode_effect_source_image(data: &[u8], content_type: Option<&str>) -> Option<RgbaImage> {
-  let raster_data = crate::render::emf_wmf::decode_metafile_as_raster(data, content_type)
-    .ok()
-    .flatten()
-    .map(|decoded| decoded.data);
+fn decode_effect_image_item(
+  image: &ImageItem<'_>,
+  material_size: Option<[u32; 2]>,
+) -> Option<RgbaImage> {
+  let mut options = emfsdk::render::RenderOptions::default();
+  if image.metafile_fixed_output_profile
+    == super::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture
+  {
+    options.transparent_background = true;
+    if let Some(raster) = FixedOutputMetafileEffectRaster::new(
+      [image.bounds.size.width.0, image.bounds.size.height.0],
+      crate::units::OFFICE_FIXED_OUTPUT_RASTER_DPI,
+    ) {
+      let raster = raster.with_classic_emf_antialiasing(EXCEL_EFFECT_HAIRLINE_COVERAGE);
+      if let Some(size) = material_size {
+        options = raster.render_options(
+          size,
+          Some(emfsdk::render::ClassicEmfAntialiasing::MaterialTexture),
+        );
+      } else {
+        options = raster.printer_render_options();
+      }
+    }
+  }
+  decode_effect_source_image(&image.bytes, Some(image.content_type.as_ref()), options)
+}
+
+fn decode_effect_source_image(
+  data: &[u8],
+  content_type: Option<&str>,
+  options: emfsdk::render::RenderOptions,
+) -> Option<RgbaImage> {
+  let raster_data =
+    crate::render::emf_wmf::decode_metafile_as_raster_with_options(data, content_type, options)
+      .ok()
+      .flatten()
+      .map(|decoded| decoded.data);
   let source_data = raster_data.as_deref().unwrap_or(data);
-  // Fixed-output image effects must consume the same decoded JPEG samples
-  // as direct PDF pictures. The generic decoder uses a different IDCT;
-  // reflecting or blurring its RGB cannot recover the Office source plane.
-  Some(
-    if let Some(rgb) = crate::render::jpeg_islow::decode_rgb(source_data) {
-      image::DynamicImage::ImageRgb8(rgb).to_rgba8()
-    } else if let Some(gray) = crate::render::jpeg_islow::decode_gray(source_data) {
-      image::DynamicImage::ImageLuma8(gray).to_rgba8()
-    } else {
-      image::load_from_memory(source_data).ok()?.to_rgba8()
-    },
-  )
+  super::drawingml_image_effects::decode_fixed_output_bitmap(source_data)
 }
 
 fn texture_source_pixmap(texture: &super::TextureFill) -> Option<Pixmap> {
-  let source = decode_effect_source_image(&texture.bytes, texture.content_type.as_deref())?;
+  let source = decode_effect_source_image(
+    &texture.bytes,
+    texture.content_type.as_deref(),
+    Default::default(),
+  )?;
+  rgba_texture_pixmap(&source)
+}
+
+fn rgba_texture_pixmap(source: &RgbaImage) -> Option<Pixmap> {
   let mut pixmap = Pixmap::new(source.width(), source.height())?;
   for (source, target) in source.pixels().zip(pixmap.pixels_mut()) {
     *target =
@@ -5829,7 +6465,7 @@ fn draw_image_on_sample_region(
   primitive_antialiasing: RasterPrimitiveAntialiasing,
   (left, top, right, bottom): (u32, u32, u32, u32),
 ) -> Option<()> {
-  let source = decode_effect_source_image(&item.bytes, Some(item.content_type.as_ref()))?;
+  let source = decode_effect_image_item(item, None)?;
   draw_decoded_image_on_sample_region(
     pixmap,
     item,
@@ -5947,6 +6583,36 @@ fn raster_pixel_center_in_page(raster_to_page: SkTransform, x: u32, y: u32) -> S
       raster_to_page.sy.mul_add(raster_y, raster_to_page.ty),
     ),
   )
+}
+
+pub(crate) fn composite_label_on_raster(
+  destination: &mut RgbaImage,
+  label: &RgbaImage,
+  bounds: Rect,
+  mapping: PageToRasterMapping,
+) {
+  use image::Pixel as _;
+
+  let left = bounds.origin.x.0 * mapping.scale_x + mapping.translate_x;
+  let top = bounds.origin.y.0 * mapping.scale_y + mapping.translate_y;
+  let width = bounds.size.width.0 * mapping.scale_x;
+  let height = bounds.size.height.0 * mapping.scale_y;
+  let right = (left + width).ceil() as u32;
+  let bottom = (top + height).ceil() as u32;
+  for y in top.floor() as u32..bottom.min(destination.height()) {
+    for x in left.floor() as u32..right.min(destination.width()) {
+      let target = destination.get_pixel_mut(x, y);
+      let coverage = target[3];
+      if coverage == 0 {
+        continue;
+      }
+      let sample_x = (x as f32 + 0.5 - left) * label.width() as f32 / width - 0.5;
+      let sample_y = (y as f32 + 0.5 - top) * label.height() as f32 / height - 0.5;
+      target[3] = u8::MAX;
+      target.blend(&bilinear_sample(label, sample_x, sample_y));
+      target[3] = coverage;
+    }
+  }
 }
 
 fn bilinear_sample(source: &image::RgbaImage, x: f32, y: f32) -> image::Rgba<u8> {
@@ -6313,10 +6979,7 @@ fn draw_fill(
           SpreadMode::Repeat,
           FilterQuality::Nearest,
           1.0,
-          SkTransform::from_translate(
-            pattern_origin(bounds.origin.x.0, pattern.tile_size_points()),
-            pattern_origin(bounds.origin.y.0, pattern.tile_size_points()),
-          ),
+          pattern_transform(*pattern, bounds.origin),
         ),
         ..Paint::default()
       };
@@ -6579,10 +7242,7 @@ fn paint_fill_mask(
           SpreadMode::Repeat,
           FilterQuality::Nearest,
           1.0,
-          SkTransform::from_translate(
-            pattern_origin(bounds.origin.x.0, pattern.tile_size_points()),
-            pattern_origin(bounds.origin.y.0, pattern.tile_size_points()),
-          ),
+          pattern_transform(*pattern, bounds.origin),
         ),
         ..Paint::default()
       };
@@ -6747,10 +7407,7 @@ fn draw_stroke(
         SpreadMode::Repeat,
         FilterQuality::Nearest,
         1.0,
-        SkTransform::from_translate(
-          pattern_origin(bounds.origin.x.0, pattern.tile_size_points()),
-          pattern_origin(bounds.origin.y.0, pattern.tile_size_points()),
-        ),
+        pattern_transform(pattern, bounds.origin),
       ),
       ..Paint::default()
     };
@@ -6940,10 +7597,7 @@ fn paint_stroke_mask(
         SpreadMode::Repeat,
         FilterQuality::Nearest,
         1.0,
-        SkTransform::from_translate(
-          pattern_origin(bounds.origin.x.0, pattern.tile_size_points()),
-          pattern_origin(bounds.origin.y.0, pattern.tile_size_points()),
-        ),
+        pattern_transform(pattern, bounds.origin),
       ),
       ..Paint::default()
     };
@@ -7064,8 +7718,12 @@ fn pattern_tile(pattern: PatternFill, pixels_per_point: f32) -> Option<Pixmap> {
   Some(pixmap)
 }
 
-fn pattern_origin(value: f32, tile_size_pt: f32) -> f32 {
-  (value / tile_size_pt).floor() * tile_size_pt
+fn pattern_transform(pattern: PatternFill, bounds_origin: super::Point) -> SkTransform {
+  let [x, y] = pattern.origin_points().unwrap_or_else(|| {
+    let period = pattern.tile_size_points();
+    [bounds_origin.x.0, bounds_origin.y.0].map(|coordinate| (coordinate / period).floor() * period)
+  });
+  SkTransform::from_translate(x, y)
 }
 
 #[cfg(test)]
@@ -7174,7 +7832,7 @@ mod tests {
             logical_style.font_size = Pt(11.0);
             logical_style.complex_font_size = Some(Pt(14.0));
             let logical = metrics.shape_text(text, &logical_style).unwrap();
-            let preview = super::vml_envelope_shaped_text(text, &style, &mut metrics).unwrap();
+            let preview = super::shape_text_for_warp(text, &style, &mut metrics).unwrap();
             assert_eq!(preview.width_pt, logical.width_pt);
             assert_eq!(preview.glyphs.len(), logical.glyphs.len());
             for ((actual, painted), expected) in preview
@@ -7755,6 +8413,7 @@ mod tests {
           width: Pt(4.0),
           height: Pt(4.0),
         },
+        raster_sample_size: None,
         origin: crate::common::Point {
           x: Pt(0.25),
           y: Pt(0.5),
@@ -8573,7 +9232,7 @@ mod tests {
           }),
         });
         let mut source = vec![original.clone()];
-        super::realize_word_shadow_minimum_strokes(&mut source, dpi / 72.0);
+        super::realize_effect_minimum_strokes(&mut source, dpi / 72.0);
         let DisplayItem::Rect(actual) = &source[0] else {
           unreachable!()
         };
@@ -8589,7 +9248,7 @@ mod tests {
       fill: Fill::None,
       stroke: None,
     })];
-    super::realize_word_shadow_minimum_strokes(&mut no_line, 48.0 / 72.0);
+    super::realize_effect_minimum_strokes(&mut no_line, 48.0 / 72.0);
     let DisplayItem::Rect(actual) = &no_line[0] else {
       unreachable!()
     };
@@ -8609,7 +9268,7 @@ mod tests {
         ..Stroke::default()
       }),
     })];
-    super::realize_word_shadow_minimum_strokes(&mut realized, 48.0 / 72.0);
+    super::realize_effect_minimum_strokes(&mut realized, 48.0 / 72.0);
     let DisplayItem::Rect(actual) = &realized[0] else {
       unreachable!()
     };
@@ -9424,7 +10083,7 @@ mod tests {
       }
       // The existing WordArt consumer shares the same cells, while ordinary
       // shapes and invalid-length metadata retain their unpositioned route.
-      let warped = super::vml_envelope_shaped_text(source, &text.style, &mut metrics).unwrap();
+      let warped = super::shape_text_for_warp(source, &text.style, &mut metrics).unwrap();
       assert!((warped.width_pt - actual.width_pt).abs() < 0.0001);
       let mut ordinary = text.clone();
       ordinary.style.semantic_character_advances_pt = None;

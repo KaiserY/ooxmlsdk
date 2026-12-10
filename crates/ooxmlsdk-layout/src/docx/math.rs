@@ -21,6 +21,7 @@ use super::{
   RgbColor, StylesCatalog, TextStyle, office_math_display_alignment, properties,
 };
 use crate::fonts::{FontFaceData, materialize_wordprocessingml_source_font_slot};
+use crate::model::ImageItem;
 use crate::render::math as shared_math;
 use crate::text_metrics::{MathFontMetrics, ShapedText, TextMetrics};
 
@@ -388,7 +389,58 @@ pub(crate) struct DrawingmlMathLayout {
   pub(crate) descent_pt: f32,
   pub(crate) style: TextStyle,
   pub(crate) alignment: m::JustificationValues,
-  pub(crate) paint_padding_pt: f32,
+  pub(crate) wrapped: bool,
+}
+
+impl DrawingmlMathLayout {
+  pub(crate) fn image_item(
+    &self,
+    x_pt: f32,
+    baseline_y_pt: f32,
+    scale: f32,
+    rotation_deg: f32,
+    rotation_center: Option<(f32, f32)>,
+    hyperlink_url: Option<&str>,
+  ) -> ImageItem {
+    let width_pt = self.image.width_pt * scale;
+    let height_pt = self.image.height_pt * scale;
+    let mut x_pt = x_pt - MATH_CANVAS_PADDING_PT * scale;
+    let mut y_pt = baseline_y_pt - (self.ascent_pt + MATH_CANVAS_PADDING_PT) * scale;
+    if let Some((center_x, center_y)) = rotation_center {
+      let point = kurbo::Affine::rotate_about(
+        f64::from(rotation_deg.to_radians()),
+        (f64::from(center_x), f64::from(center_y)),
+      ) * kurbo::Point::new(
+        f64::from(x_pt + width_pt / 2.0),
+        f64::from(y_pt + height_pt / 2.0),
+      );
+      x_pt = point.x as f32 - width_pt / 2.0;
+      y_pt = point.y as f32 - height_pt / 2.0;
+    }
+    ImageItem {
+      x_pt,
+      y_pt,
+      width_pt,
+      height_pt,
+      crop: ImageCrop::default(),
+      clip_path: Vec::new(),
+      rotation_deg,
+      flip_horizontal: false,
+      flip_vertical: false,
+      data: self.image.data.clone(),
+      content_type: self.image.content_type.clone(),
+      blip_compression_state: crate::common::BlipCompressionState::NotApplicable,
+      metafile_monochrome_dib_palette_override: None,
+      metafile_background_color: None,
+      metafile_external_header: None,
+      metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
+      metafile_semantic_text_includes_raster_backdrop: false,
+      alt_text: self.image.alt_text.clone(),
+      hyperlink_url: hyperlink_url.map(ToString::to_string),
+      floating: false,
+      behind_text: false,
+    }
+  }
 }
 
 /// `a14:m` shares the OfficeMath tree and MATH typesetter with Word, while
@@ -397,6 +449,7 @@ pub(crate) fn drawingml_math_layout(
   source: &a14::TextMath,
   base_style: &TextStyle,
   display_math: bool,
+  wrap_width_pt: Option<f32>,
   resolve_properties: DrawingmlMathProperties<'_>,
 ) -> Option<DrawingmlMathLayout> {
   let styles = StylesCatalog::default();
@@ -406,11 +459,14 @@ pub(crate) fn drawingml_math_layout(
     math_font_family: Arc::from("Cambria Math"),
     drawingml_properties: Some(resolve_properties),
   };
-  let node = MathNode::row(source.text_math_choice.iter().map(|choice| match choice {
+  let mut node = MathNode::row(source.text_math_choice.iter().map(|choice| match choice {
     a14::TextMathChoice::Paragraph(value) => parser.paragraph(value),
     a14::TextMathChoice::OfficeMath(value) => parser.office_math(value),
     a14::TextMathChoice::Run(value) => parser.run(value),
   }));
+  if display_math && let MathNode::Row(nodes) = &mut node {
+    normalize_drawingml_clause_separators(nodes);
+  }
   let style = representative_style(&node)
     .cloned()
     .unwrap_or_else(|| parser.default_math_style());
@@ -418,11 +474,6 @@ pub(crate) fn drawingml_math_layout(
   // Native PowerPoint keeps a sole inline zone in display style and a zone
   // adjacent to ordinary a:r text in text style, even with m:oMathPara.
   let context = MathLayoutContext::root(display_math, false, false).with_drawingml_host();
-  let mut math_box = layout_node(&node, context, &mut metrics);
-  finish_math_box(&mut math_box, &node, &style, 0.0, 0.0, &mut metrics);
-  if math_box.width_pt <= f32::EPSILON || math_box.ascent_pt + math_box.descent_pt <= f32::EPSILON {
-    return None;
-  }
   let alignment = source
     .text_math_choice
     .iter()
@@ -437,6 +488,27 @@ pub(crate) fn drawingml_math_layout(
         .map(|justification| justification.val)
     })
     .unwrap_or(m::JustificationValues::CenterGroup);
+  let mut math_box = layout_node(&node, context, &mut metrics);
+  let mut wrapped = false;
+  if let Some(width) = wrap_width_pt.filter(|width| *width > 0.0 && math_box.width_pt > *width)
+    && let Some(rows) = wrap_drawingml_math(
+      &node,
+      context,
+      width,
+      alignment,
+      &style,
+      base_style,
+      &mut metrics,
+    )
+  {
+    math_box = rows;
+    wrapped = true;
+  } else {
+    finish_math_box(&mut math_box, &node, &style, 0.0, 0.0, &mut metrics);
+  }
+  if math_box.width_pt <= f32::EPSILON || math_box.ascent_pt + math_box.descent_pt <= f32::EPSILON {
+    return None;
+  }
   Some(DrawingmlMathLayout {
     width_pt: math_box.width_pt,
     ascent_pt: math_box.ascent_pt,
@@ -448,8 +520,95 @@ pub(crate) fn drawingml_math_layout(
     ),
     style,
     alignment,
-    paint_padding_pt: MATH_CANVAS_PADDING_PT,
+    wrapped,
   })
+}
+
+fn wrap_drawingml_math(
+  node: &MathNode,
+  context: MathLayoutContext,
+  width_pt: f32,
+  alignment: m::JustificationValues,
+  style: &TextStyle,
+  host_style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> Option<MathBox> {
+  let mut nodes = Vec::new();
+  flatten_root_math_atoms(node.clone(), &mut nodes);
+  normalize_row_automatic_math(&mut nodes);
+  let classes = resolved_row_math_classes(&nodes);
+  let mut boundaries = vec![0];
+  boundaries.extend(
+    classes
+      .iter()
+      .enumerate()
+      .skip(1)
+      .filter_map(|(index, class)| math_classes_are_line_break_operator(*class).then_some(index)),
+  );
+  if boundaries.len() == 1 {
+    return None;
+  }
+  boundaries.push(nodes.len());
+  let mut rows = Vec::new();
+  let mut row = MathBox::empty();
+  let mut row_start = 0;
+  for pair in boundaries.windows(2) {
+    let [start, end] = [pair[0], pair[1]];
+    let fragment =
+      layout_row_with_classes(&nodes[start..end], &classes[start..end], context, metrics);
+    let mut gap = if start == row_start {
+      0.0
+    } else {
+      math_spacing_between_root_nodes(&nodes, &classes, start - 1, start, context, metrics)
+    };
+    if start != row_start && row.width_pt + gap + fragment.width_pt > width_pt {
+      rows.push((row_start..start, row));
+      row = MathBox::empty();
+      row_start = start;
+      gap = 0.0;
+    }
+    row.append(fragment, row.width_pt + gap, 0.0);
+  }
+  if rows.is_empty() {
+    return None;
+  }
+  rows.push((row_start..nodes.len(), row));
+
+  let vertical = metrics.vertical_metrics(style);
+  // Continuation rows share the compact DrawingML font cell. Their actual
+  // ink can enlarge either side of the baseline for scripts and structures.
+  let leading = vertical.line_gap_pt * 0.25;
+  let width = rows
+    .iter()
+    .map(|(_, row)| row.width_pt)
+    .fold(0.0_f32, f32::max);
+  let mut combined = MathBox::empty();
+  let mut baseline = 0.0;
+  let mut previous_descent = 0.0;
+  for (index, (range, mut row)) in rows.into_iter().enumerate() {
+    row.ascent_pt = row.ascent_pt.max(vertical.ascent_pt + leading);
+    row.descent_pt = row.descent_pt.max(vertical.descent_pt + leading);
+    fill_math_box_background(&mut row, &MathNode::row(nodes[range].iter().cloned()));
+    if index > 0 {
+      baseline += previous_descent + row.ascent_pt;
+    }
+    previous_descent = row.descent_pt;
+    let left = match alignment {
+      m::JustificationValues::Center => (width - row.width_pt) * 0.5,
+      m::JustificationValues::Right => width - row.width_pt,
+      _ => 0.0,
+    };
+    combined.append(row, left, baseline);
+  }
+  if matches!(
+    alignment,
+    m::JustificationValues::Center | m::JustificationValues::CenterGroup
+  ) {
+    let mut host_style = host_style.clone();
+    host_style.font_size_pt = style.font_size_pt;
+    combined.pad_right(metrics.measure_text(" ", &host_style));
+  }
+  Some(combined)
 }
 
 /// Materialize the active OfficeMath face as one coherent font-binding state.
@@ -502,6 +661,15 @@ fn finish_math_box(
   text_metrics: &mut TextMetrics,
 ) {
   expand_to_open_type_math_line_bounds(math_box, line_style, text_metrics);
+  fill_math_box_background(math_box, node);
+  // A math zone contributes exactly its realized mathematical advance.
+  // Callers may add authored fragment padding, but an m:oMath boundary does
+  // not create implicit horizontal glue beside adjacent Word text.
+  math_box.pad_left(left_surround_pt);
+  math_box.pad_right(right_surround_pt);
+}
+
+fn fill_math_box_background(math_box: &mut MathBox, node: &MathNode) {
   if let MathBackgroundCoverage::Uniform(color) = math_background_coverage(node) {
     // Every selectable run and every non-selectable ctrlPr in this realized
     // math zone owns the same background. Word paints that complete content
@@ -514,11 +682,6 @@ fn finish_math_box(
     // them in the final canvas after measuring the internal math geometry.
     math_box.expand_to_background_bounds();
   }
-  // A math zone contributes exactly its realized mathematical advance.
-  // Callers may add authored fragment padding, but an m:oMath boundary does
-  // not create implicit horizontal glue beside adjacent Word text.
-  math_box.pad_left(left_surround_pt);
-  math_box.pad_right(right_surround_pt);
 }
 
 fn inline_image_from_math_box(
@@ -2489,6 +2652,34 @@ fn normalize_row_automatic_math_clause_separators(nodes: &mut [MathNode]) {
   }
 }
 
+fn normalize_drawingml_clause_separators(nodes: &mut Vec<MathNode>) {
+  // DrawingML persists the UnicodeMath clause separator as two no-break
+  // spaces in the same run as the comma. Excel's inline zone keeps them at
+  // natural width, and its display zone uses the two-em clause advance.
+  let is_atom = |node: &MathNode, value: &str| matches!(node, MathNode::Text { text, math_class_override: None, .. } if text == value);
+  let mut index = 1;
+  while index + 1 < nodes.len() {
+    if is_atom(&nodes[index - 1], ",")
+      && is_atom(&nodes[index], "\u{a0}")
+      && is_atom(&nodes[index + 1], "\u{a0}")
+      && nodes
+        .get(index + 2)
+        .is_none_or(|node| !is_atom(node, "\u{a0}"))
+      && let MathNode::Text {
+        mut text, style, ..
+      } = nodes.remove(index + 1)
+    {
+      text.push('\u{a0}');
+      nodes[index] = MathNode::UserSpace {
+        text,
+        style,
+        clause_separator: true,
+      };
+    }
+    index += 1;
+  }
+}
+
 fn normalize_row_operators_and_ellipsis(nodes: &mut [MathNode]) {
   // UTR #25 recommends U+22EF MIDLINE HORIZONTAL ELLIPSIS instead of
   // U+2026 HORIZONTAL ELLIPSIS after a binary operator. Do this at the row
@@ -3701,9 +3892,8 @@ fn layout_user_space(
     return layout_text(text, source_style, context, metrics);
   }
 
-  // Word realizes the two-space UnicodeMath clause separator as two nominal
-  // ems without emitting visible space glyphs.
-  debug_assert_eq!(text, "  ");
+  // The two-space UnicodeMath clause separator occupies two nominal ems.
+  debug_assert!(matches!(text, "  " | "\u{a0}\u{a0}"));
   let style = math_script_style(source_style, context, metrics);
   let mut space = MathBox::empty();
   space.width_pt = style.font_size_pt * MATH_CLAUSE_SEPARATOR_SPACE_EM;
@@ -7611,8 +7801,8 @@ mod tests {
       font_size_pt: 36.0,
       ..TextStyle::default()
     };
-    let built = super::drawingml_math_layout(&built, &style, true, &|_, _| {}).unwrap();
-    let literal = super::drawingml_math_layout(&literal, &style, true, &|_, _| {}).unwrap();
+    let built = super::drawingml_math_layout(&built, &style, true, None, &|_, _| {}).unwrap();
+    let literal = super::drawingml_math_layout(&literal, &style, true, None, &|_, _| {}).unwrap();
     let built_svg = std::str::from_utf8(&built.image.data).unwrap();
     let literal_svg = std::str::from_utf8(&literal.image.data).unwrap();
     assert!(built_svg.contains("<path"));

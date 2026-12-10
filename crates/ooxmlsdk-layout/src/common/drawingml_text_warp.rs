@@ -6,7 +6,7 @@
 //! reviewed preset definitions; ECMA-376, MS-OI29500, and Office fixed output
 //! remain the compatibility authority.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
@@ -14,8 +14,8 @@ use crate::model::PageItem;
 use crate::text_metrics::TextMetrics;
 
 use super::{
-  DrawingPath, PdfGlyphOutlineOptions, Rect, TextWarp, drawingml_custom_geometry,
-  drawingml_preset_data::Definition, drawingml_text_warp_data_generated as generated,
+  DrawingPath, Rect, TextWarp, drawingml_custom_geometry, drawingml_preset_data::Definition,
+  drawingml_text_warp_data_generated as generated, text_warp_projection::TextWarpBoundary,
 };
 
 const _: () = {
@@ -37,14 +37,23 @@ pub(crate) fn paths(
 
 pub(crate) fn follow_path_device_paths(
   preset: &a::PresetTextWarp,
-  left: f32,
-  top: f32,
-  width: f32,
-  height: f32,
+  left: f64,
+  top: f64,
+  width: f64,
+  height: f64,
+  arc_subdivision: drawingml_custom_geometry::ArcSubdivision,
 ) -> Option<Vec<DrawingPath>> {
   let definition = generated::definition(preset.preset)?;
   let geometry = geometry(definition, preset.adjust_value_list.as_ref());
-  drawingml_custom_geometry::paths_with_quadrant_arcs(&geometry, left, top, width, height)
+  drawingml_custom_geometry::paths_with_arc_subdivision(
+    &geometry,
+    left,
+    top,
+    width,
+    height,
+    arc_subdivision,
+    None,
+  )
 }
 
 pub(crate) fn apply_to_text_items(
@@ -54,6 +63,7 @@ pub(crate) fn apply_to_text_items(
   paint_bounds: Rect,
   text_metrics: &mut TextMetrics,
   preserve_curve_tangents: bool,
+  trailing_edge: Option<f32>,
 ) -> bool {
   let Some((left, top, right, bottom)) =
     text_items_ink_bounds(items, text_metrics, preserve_curve_tangents)
@@ -78,27 +88,146 @@ pub(crate) fn apply_to_text_items(
   let Some(mut text_warp) = text_warp(preset, source_bounds, target, paint_bounds) else {
     return false;
   };
-  if preserve_curve_tangents && text_warp.boundaries.len() == 2 {
-    Arc::make_mut(&mut text_warp).word_envelope = true;
+  if text_warp.boundaries.len() >= 2 {
+    let warp = Arc::make_mut(&mut text_warp);
+    warp.word_envelope = preserve_curve_tangents && warp.boundaries.len() == 2;
+    if let Some(edge) = trailing_edge {
+      warp.source_bounds.size.width.0 = right.max(edge) - left;
+    }
   }
+  set_text_warp(items, &text_warp);
+  true
+}
+
+pub(crate) struct TextWarpLine {
+  pub items: Range<usize>,
+  pub bounds: Rect,
+  pub alignment: a::TextAlignmentTypeValues,
+  pub trailing_edge: Option<f32>,
+}
+
+pub(crate) fn has_multiple_bands(preset: a::TextShapeValues) -> bool {
+  generated::definition(preset)
+    .is_some_and(|def| def.paths.len() > 2 && def.paths.len().is_multiple_of(2))
+}
+
+pub(crate) fn apply_banded_to_text_items(
+  items: &mut [PageItem],
+  lines: &[TextWarpLine],
+  preset: &a::PresetTextWarp,
+  target: Rect,
+  paint_bounds: Rect,
+  text_metrics: &mut TextMetrics,
+) -> bool {
+  let Some(paths) = paths(
+    preset,
+    target.origin.x.0,
+    target.origin.y.0,
+    target.size.width.0,
+    target.size.height.0,
+  ) else {
+    return false;
+  };
+  let (path_pairs, remainder) = paths.as_chunks::<2>();
+  let band_count = path_pairs.len();
+  if band_count < 2 || !remainder.is_empty() || lines.is_empty() {
+    return false;
+  }
+  let mut bands = Vec::with_capacity(band_count.min(lines.len()));
+  let mut widest_ratio = 0.0_f64;
+  let mut tallest = 0.0_f32;
+  let mut start = 0;
+  for (index, pair) in path_pairs.iter().enumerate() {
+    // The first remainder bands receive one extra formatted line. Empty
+    // lines still occupy a slot, and unused pairs stay empty.
+    let count = lines.len() / band_count + usize::from(index < lines.len() % band_count);
+    if count == 0 {
+      break;
+    }
+    let band_lines = &lines[start..start + count];
+    start += count;
+    let range = band_lines[0].items.start..band_lines[count - 1].items.end;
+    let Some(length) = average_boundary_length(pair) else {
+      return false;
+    };
+    let bounds = band_lines
+      .iter()
+      .map(|line| warp_line_bounds(&items[line.items.clone()], line, text_metrics))
+      .reduce(|all, line| all.union(line))
+      .expect("nonempty warp band");
+    widest_ratio = widest_ratio.max(bounds.width() / length);
+    tallest = tallest.max(bounds.height() as f32);
+    bands.push((range, bounds, pair, length, band_lines[0].alignment));
+  }
+  if widest_ratio <= f64::EPSILON || tallest <= f32::EPSILON {
+    return false;
+  }
+  for (range, bounds, pair, length, alignment) in bands {
+    let width = (length * widest_ratio).max(bounds.width());
+    let alignment = match alignment {
+      a::TextAlignmentTypeValues::Center => 0.5,
+      a::TextAlignmentTypeValues::Right => 1.0,
+      _ => 0.0,
+    };
+    let left = bounds.x0 - (width - bounds.width()) * alignment;
+    let top = bounds.center().y - f64::from(tallest) * 0.5;
+    let warp = Arc::new(TextWarp {
+      source_bounds: crate::model::common_rect(left as f32, top as f32, width as f32, tallest),
+      paint_bounds,
+      boundaries: pair.iter().map(|path| path.commands.clone()).collect(),
+      word_envelope: true,
+      follow_path: None,
+      vml_fit_path: None,
+      vml_trim_band: None,
+    });
+    set_text_warp(&mut items[range], &warp);
+  }
+  true
+}
+
+fn average_boundary_length(pair: &[DrawingPath]) -> Option<f64> {
+  let upper = TextWarpBoundary::new(&pair[0].commands).ok()?.total;
+  let lower = TextWarpBoundary::new(&pair[1].commands).ok()?.total;
+  let length = (upper + lower) * 0.5;
+  (length > f64::EPSILON).then_some(length)
+}
+
+fn warp_line_bounds(
+  items: &[PageItem],
+  line: &TextWarpLine,
+  text_metrics: &mut TextMetrics,
+) -> kurbo::Rect {
+  let (left, top, right, bottom) =
+    text_items_ink_bounds(items, text_metrics, true).unwrap_or_else(|| {
+      let bounds = line.bounds;
+      let x = bounds.origin.x.0;
+      let y = bounds.origin.y.0;
+      (x, y, x + bounds.size.width.0, y + bounds.size.height.0)
+    });
+  kurbo::Rect::new(
+    f64::from(left),
+    f64::from(top),
+    f64::from(line.trailing_edge.map_or(right, |edge| right.max(edge))),
+    f64::from(bottom),
+  )
+}
+
+pub(crate) fn set_text_warp(items: &mut [PageItem], warp: &Arc<TextWarp>) {
   for item in items {
     let PageItem::Text(text) = item else {
       continue;
     };
     text.style.pdf_glyph_outlines = true;
-    let mut options = text
+    let options = text
       .style
       .pdf_glyph_outline_options
-      .as_deref()
-      .cloned()
-      .unwrap_or_else(PdfGlyphOutlineOptions::default);
+      .get_or_insert_with(Arc::default);
     // Preserve the host decision: ordinary Office WordArt retains an
     // invisible text layer, while scene3d WordArt is outline-only.
+    let options = Arc::make_mut(options);
     options.transform = None;
-    options.text_warp = Some(text_warp.clone());
-    text.style.pdf_glyph_outline_options = Some(Arc::new(options));
+    options.text_warp = Some(warp.clone());
   }
-  true
 }
 
 pub(crate) fn text_warp(
@@ -292,6 +421,7 @@ mod tests {
   #[test]
   fn printer_centerline_preserves_native_quadrant_controls() {
     use crate::common::PathCommand;
+    use crate::common::drawingml_custom_geometry::ArcSubdivision;
 
     let preset = a::PresetTextWarp {
       preset: a::TextShapeValues::TextArchUp,
@@ -303,7 +433,15 @@ mod tests {
       (141.0, 166.0, 970.0, 97.0, 187.7141876220703, 626.0),
       (305.0, 80.0, 575.0, 73.0, 96.34160614013672, 592.5),
     ] {
-      let paths = follow_path_device_paths(&preset, x, y, width, height).unwrap();
+      let paths = follow_path_device_paths(
+        &preset,
+        f64::from(x),
+        f64::from(y),
+        f64::from(width),
+        f64::from(height),
+        ArcSubdivision::EqualQuadrants,
+      )
+      .unwrap();
       let [path] = paths.as_slice() else {
         panic!("expected one centerline");
       };

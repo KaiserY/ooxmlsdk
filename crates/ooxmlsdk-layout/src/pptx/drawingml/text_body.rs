@@ -64,6 +64,7 @@ pub(crate) struct TextParagraph {
   pub(crate) diagram_synthesized_bullet_left_margin: bool,
   pub(crate) diagram_synthesized_bullet_indent: bool,
   pub(crate) level: Option<u8>,
+  pub(crate) default_left_margin_emu: i32,
   /// The matching placeholder's sample paragraph for this outline level.
   /// PowerPoint layouts use these paragraphs to supply inherited bullet
   /// properties even when their a:lstStyle does not contain a bullet.
@@ -129,6 +130,14 @@ impl TextBody {
   pub(crate) fn from_pml(source: &p::TextBody) -> Self {
     // PresentationML p:txBody carries DrawingML bodyPr/lstStyle/a:p
     // children; import it through the same typed DrawingML paragraph path.
+    Self::from_parts(
+      &source.body_properties,
+      source.list_style.as_deref(),
+      &source.paragraph,
+    )
+  }
+
+  pub(crate) fn from_chart_drawing(source: &ooxmlsdk::schemas::cdr::TextBody) -> Self {
     Self::from_parts(
       &source.body_properties,
       source.list_style.as_deref(),
@@ -407,11 +416,7 @@ impl TextBodyDisplayProperties {
         .is_some_and(|value| value.as_bool()),
       from_word_art: properties
         .from_word_art
-        .is_some_and(|value| value.as_bool())
-        || properties
-          .preset_text_warp
-          .as_deref()
-          .is_some_and(|warp| warp.preset != a::TextShapeValues::TextNoShape),
+        .is_some_and(|value| value.as_bool()),
       preset_text_warp: properties
         .preset_text_warp
         .as_deref()
@@ -631,6 +636,7 @@ impl TextParagraph {
       diagram_synthesized_bullet_left_margin: false,
       diagram_synthesized_bullet_indent: false,
       level,
+      default_left_margin_emu: 0,
       placeholder_paragraph_properties: None,
       paragraph_properties: source.paragraph_properties.clone(),
       end_paragraph_run_properties: source.end_paragraph_run_properties.clone(),
@@ -646,6 +652,8 @@ impl TextParagraph {
     text_list_style: Option<&TextListStyle>,
     placeholder_paragraph_properties: Option<&a::ParagraphProperties>,
   ) {
+    self.default_left_margin_emu =
+      master_text_list_style.map_or(0, |style| style.default_left_margin_emu(self.level));
     self.master_paragraph_style = master_text_list_style
       .and_then(|style| self.get_paragraph_style(style))
       .map(TextListParagraphStyleRef::to_owned_style);
@@ -784,7 +792,7 @@ mod tests {
   }
 
   #[test]
-  fn preset_text_warp_marks_word_art_and_preserves_its_kind() {
+  fn preset_text_warp_preserves_its_kind() {
     let properties = a::BodyProperties {
       preset_text_warp: Some(Box::new(a::PresetTextWarp {
         preset: a::TextShapeValues::TextPlain,
@@ -795,7 +803,6 @@ mod tests {
 
     let display = TextBodyDisplayProperties::from_body_properties(&properties);
 
-    assert!(display.from_word_art);
     assert_eq!(
       display.preset_text_warp,
       Some(a::TextShapeValues::TextPlain)
@@ -803,7 +810,7 @@ mod tests {
   }
 
   #[test]
-  fn no_shape_text_warp_keeps_ordinary_text_searchable() {
+  fn legacy_word_art_flag_is_independent_of_the_preset() {
     use ooxmlsdk::simple_type::BooleanValue;
     // textNoShape explicitly disables a warp; its mere presence does not
     // turn an ordinary DrawingML body into WordArt. Keep an authored
@@ -811,7 +818,12 @@ mod tests {
     for (preset, explicit_word_art, expected) in [
       (None, None, false),
       (Some(a::TextShapeValues::TextNoShape), None, false),
-      (Some(a::TextShapeValues::TextPlain), None, true),
+      (Some(a::TextShapeValues::TextPlain), None, false),
+      (
+        Some(a::TextShapeValues::TextPlain),
+        Some(BooleanValue::False),
+        false,
+      ),
       (
         Some(a::TextShapeValues::TextNoShape),
         Some(BooleanValue::True),

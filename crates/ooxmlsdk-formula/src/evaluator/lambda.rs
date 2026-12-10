@@ -82,7 +82,7 @@ pub(super) fn resolve_name_operand<'doc>(
       let mut scoped = evaluator.with_current_sheet(scope.unwrap_or(evaluator.current_sheet));
       scoped.locals.clear();
       scoped.call_depth += 1;
-      let parsed = parse_formula(
+      let mut parsed = parse_formula(
         scoped.current_sheet,
         Cow::Owned(formula.to_string()),
         scoped.grammar,
@@ -90,7 +90,10 @@ pub(super) fn resolve_name_operand<'doc>(
       if !parsed.unsupported.is_empty() {
         return evaluator.evaluate_name(&name).map(EvalOperand::Value);
       }
-      let program = parsed.program.as_ref()?;
+      let program = parsed.program.as_mut()?;
+      if let Some(caller) = scoped.current_cell {
+        program.offset_defined_name_references(caller);
+      }
       return evaluate_argument(
         EvalArg {
           program,
@@ -119,27 +122,6 @@ pub(super) fn evaluate_function_operand<'doc>(
   match canonical {
     "LAMBDA" => return Some(make_closure(args, evaluator)),
     "ISOMITTED" => return Some(is_omitted(args, evaluator)),
-    "IF" => {
-      let condition = evaluate_arg_direct(args.get(0)?, evaluator)?;
-      let scalar_condition = match &condition {
-        FormulaValue::Reference(reference) => {
-          reference.range.start == reference.range.end && reference.end_sheet_name.is_none()
-        }
-        FormulaValue::Matrix(rows) => rows.len() == 1 && rows[0].len() == 1,
-        FormulaValue::RefList(_) => false,
-        _ => true,
-      };
-      if !evaluator.array_context || scalar_condition {
-        if let FormulaValue::Error(value) = evaluator.first_value(&condition) {
-          return Some(Some(error(value)));
-        }
-        let selected = usize::from(!evaluator.truthy(&condition)) + 1;
-        return Some(match args.get(selected) {
-          Some(arg) => evaluate_argument(arg, evaluator),
-          None => Some(EvalOperand::Value(FormulaValue::Boolean(selected == 1))),
-        });
-      }
-    }
     _ => {}
   }
   if crate::function::resolve_function_name(name).is_none()

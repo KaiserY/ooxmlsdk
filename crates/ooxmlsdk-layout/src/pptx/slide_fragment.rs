@@ -1,9 +1,11 @@
+use ooxmlsdk::common::RelationshipTargetKind;
 use ooxmlsdk::parts::notes_master_part::NotesMasterPart;
 use ooxmlsdk::parts::notes_slide_part::NotesSlidePart;
 use ooxmlsdk::parts::presentation_document::PresentationDocument;
 use ooxmlsdk::parts::slide_part::SlidePart;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
+use ooxmlsdk::sdk::SdkPart;
 
 use crate::error::Result;
 
@@ -60,7 +62,7 @@ impl SlideFragmentHandler {
         .apply_color_map_override(color_map_override);
     }
     self.slide_name = slide.common_slide_data.name.clone();
-    self.import_common_slide_data(&slide.common_slide_data, &xml);
+    self.import_common_slide_data(package, slide_part, &slide.common_slide_data, &xml);
     self
       .slide_persist
       .import_active_x_fallback_previews(&fallback_previews);
@@ -94,6 +96,8 @@ impl SlideFragmentHandler {
     }
     self.slide_name = notes.common_slide_data.name.clone();
     self.import_common_slide_data(
+      package,
+      notes_part,
       &notes.common_slide_data,
       &notes_part.try_data_bytes(package)?,
     );
@@ -127,6 +131,8 @@ impl SlideFragmentHandler {
       .map(|style| TextListStyle::from_pml_notes_style(style));
     self.slide_name = notes_master.common_slide_data.name.clone();
     self.import_common_slide_data(
+      package,
+      notes_master_part,
       &notes_master.common_slide_data,
       &notes_master_part.try_data_bytes(package)?,
     );
@@ -138,6 +144,8 @@ impl SlideFragmentHandler {
 
   pub(crate) fn import_common_slide_data(
     &mut self,
+    package: &PresentationDocument,
+    part: &impl SdkPart,
     common_slide_data: &p::CommonSlideData,
     xml: &[u8],
   ) {
@@ -145,7 +153,13 @@ impl SlideFragmentHandler {
     if let Some(background) = &common_slide_data.background {
       self.import_background(background);
     }
+    let is_null = |id: &str| {
+      part
+        .added_relationship_ref(package, id)
+        .is_ok_and(|relationship| relationship.target_kind() == RelationshipTargetKind::Null)
+    };
     let mut group_context = PPTShapeGroupContext::new(self.shape_location);
+    group_context.is_null_relationship = Some(&is_null);
     group_context.ole_fallbacks = super::ole::fallback_objects(xml);
     group_context.on_create_context(&mut self.slide_persist, &common_slide_data.shape_tree);
     if let Some(controls) = &common_slide_data.control_list {
@@ -167,7 +181,12 @@ impl SlideFragmentHandler {
         if let Some(mut fill_properties) = import_background_fill(properties) {
           fill_properties.bind_bitmap(&self.slide_persist.image_resources);
           self.slide_persist.background_properties = Some(BackgroundProperties {
-            kind: BackgroundKind::Properties(fill_properties),
+            kind: BackgroundKind::Properties {
+              fill: fill_properties,
+              shade_to_title: properties
+                .shade_to_title
+                .is_some_and(|value| value.as_bool()),
+            },
           });
         }
       }

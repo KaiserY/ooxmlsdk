@@ -90,14 +90,37 @@ pub(super) fn projection(
   // larger nominal viewport belongs to a different branch of the native fit.
   let fit_width = f64::from(plot.width);
   let fit_height = f64::from(plot.height);
-  if view.right_angle_axes || fit_width <= 0.0 || fit_height <= 0.0 {
+  if fit_width <= 0.0 || fit_height <= 0.0 {
     return None;
   }
-  let camera = camera((fit_width, fit_height), view, explosion);
   let (sine, cosine) = f64::from(view.rotate_x_deg.clamp(0.0, 90.0))
     .to_radians()
     .sin_cos();
   let thickness = 0.24 * f64::from((view.height_percent / 100.0).clamp(0.05, 5.0));
+  if view.right_angle_axes {
+    let radius = 1.0 + f64::from(explosion.clamp(0.0, 1.0));
+    let base_radius = radius + SHADOW_SUPPORT_OUTSET / MODEL_RADIUS;
+    let top_z = thickness * cosine * 0.5;
+    // Fit both rims in screen space. Only the base includes the shadow.
+    let upper = (-radius * sine - top_z).min(-base_radius * sine + top_z);
+    let lower = base_radius * sine + top_z;
+    let scale =
+      (fit_width / (2.0 * base_radius)).min(fit_height / (lower - upper)) / FRUSTUM_ENVELOPE;
+    return Some(RadialPerspectiveProjection {
+      conic_center: (
+        plot.left + plot.width * 0.5,
+        plot.top + plot.height * 0.5 - ((top_z + (upper + lower) * 0.5) * scale) as f32,
+      ),
+      radii: (scale as f32, (scale * sine) as f32),
+      strength: 0.0,
+      plane_offset: (0.0, 0.0),
+      extrusion: Some(RadialExtrusionProjection {
+        denominator: 0.0,
+        numerator: (2.0 * top_z * scale) as f32,
+      }),
+    });
+  }
+  let camera = camera((fit_width, fit_height), view, explosion);
   let fov = if view.perspective_half_degrees <= f32::EPSILON {
     0.1
   } else {

@@ -1021,7 +1021,10 @@ fn hsl_to_srgb_f64(hue_degrees: f64, saturation: f64, luminance: f64) -> [f64; 3
 }
 
 pub(crate) fn apply_excel_tint(mut color: ResolvedColor, tint: f64) -> ResolvedColor {
-  if tint == 0.0 {
+  // MS-XLSB XFPropColor stores tint on a signed scale from -32767 to 32767.
+  let scale = i32::from(i16::MAX);
+  let tint = (tint.clamp(-1.0, 1.0) * f64::from(scale)) as i32;
+  if tint == 0 {
     return color;
   }
 
@@ -1030,16 +1033,14 @@ pub(crate) fn apply_excel_tint(mut color: ResolvedColor, tint: f64) -> ResolvedC
   // Microsoft KB Q29240 with the legacy 0..240 HLS range. That integer
   // boundary is observable in Office PDFs and differs by a few channels from
   // DrawingML's 0..100000 transformations and a floating-point HSL round trip.
-  let (hue, mut luminance, saturation) = excel_rgb_to_hls(color);
-  let tint = tint.clamp(-1.0, 1.0);
-  if tint < 0.0 {
-    luminance = (f64::from(luminance) * (1.0 + tint)).floor() as i32;
-  } else {
-    luminance = (f64::from(luminance) * (1.0 - tint) + f64::from(EXCEL_HLS_MAX)
-      - f64::from(EXCEL_HLS_MAX) * (1.0 - tint))
-      .floor() as i32;
+  let (hue, luminance, saturation) = excel_rgb_to_hls(color);
+  let retained = scale - tint.abs();
+  let mut luminance = luminance * retained / scale;
+  if tint > 0 {
+    // The retained luminance and retained white each truncate to an HLS unit.
+    luminance += EXCEL_HLS_MAX - EXCEL_HLS_MAX * retained / scale;
   }
-  let resolved = excel_hls_to_rgb(hue, luminance.clamp(0, EXCEL_HLS_MAX), saturation);
+  let resolved = excel_hls_to_rgb(hue, luminance, saturation);
   set_rgb_preserve_alpha(&mut color, resolved);
   color
 }
@@ -1082,7 +1083,7 @@ fn excel_rgb_to_hls(color: ResolvedColor) -> (i32, i32, i32) {
 
 fn excel_hls_to_rgb(hue: i32, luminance: i32, saturation: i32) -> ResolvedColor {
   if saturation == 0 {
-    let channel = (luminance * EXCEL_RGB_MAX / EXCEL_HLS_MAX) as u8;
+    let channel = ((luminance * EXCEL_RGB_MAX + EXCEL_HLS_MAX / 2) / EXCEL_HLS_MAX) as u8;
     return ResolvedColor::new(channel, channel, channel);
   }
 
@@ -1865,6 +1866,16 @@ mod tests {
     assert_eq!(
       apply_excel_tint(color, -0.249_946_592_608_417),
       ResolvedColor::from_hex("15939D").expect("valid Office result")
+    );
+    let accent = ResolvedColor::from_hex("9BBB59").unwrap();
+    assert_eq!(
+      apply_excel_tint(accent, 0.799_981_688_894_314_4),
+      ResolvedColor::from_hex("EBF1DE").unwrap()
+    );
+    let gray = ResolvedColor::from_hex("404040").unwrap();
+    assert_eq!(
+      apply_excel_tint(gray, -0.499_984_740_745_262),
+      ResolvedColor::from_hex("202020").unwrap()
     );
   }
 }

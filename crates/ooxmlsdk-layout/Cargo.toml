@@ -19,6 +19,8 @@ color = { workspace = true }
 cssparser = { workspace = true }
 emfsdk = { workspace = true }
 encoding_rs = { workspace = true }
+eotrs = { workspace = true }
+flate2 = { workspace = true }
 html5ever = { workspace = true }
 hypher = { workspace = true }
 icu_calendar = { workspace = true }
@@ -31,6 +33,7 @@ image = { workspace = true }
 jiff = { workspace = true }
 kurbo = { workspace = true }
 linesweeper = { workspace = true }
+moxcms = { workspace = true }
 ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-formula = { workspace = true }
@@ -38,6 +41,7 @@ olecfsdk = { workspace = true }
 parley = { workspace = true }
 png = { workspace = true }
 quick-xml = { workspace = true }
+roxmltree = "0.21.1"
 rustc-hash = { workspace = true }
 skrifa = { workspace = true }
 smallvec = { workspace = true }

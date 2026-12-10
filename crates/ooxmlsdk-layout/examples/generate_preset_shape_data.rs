@@ -261,7 +261,22 @@ fn parse_definitions(source: &str) -> Vec<(a::ShapeTypeValues, a::CustomGeometry
     }
     let preset = name.parse::<a::ShapeTypeValues>().unwrap();
     let xml = format!(r#"<a:custGeom xmlns:a="{DRAWINGML_NAMESPACE}">{body}</a:custGeom>"#);
-    definitions.push((preset, xml.parse::<a::CustomGeometry>().unwrap()));
+    let mut geometry = xml.parse::<a::CustomGeometry>().unwrap();
+    for path in &mut geometry.path_list.path {
+      if matches!(
+        path.path_choice.as_slice(),
+        [
+          a::PathChoice::MoveTo(_),
+          a::PathChoice::CloseShapePath,
+          a::PathChoice::LineTo(_)
+        ]
+      ) {
+        // The reference tables place close before the accent line in six
+        // callout presets. Office's actual preset closes after that line.
+        path.path_choice.swap(1, 2);
+      }
+    }
+    definitions.push((preset, geometry));
   }
   definitions
 }

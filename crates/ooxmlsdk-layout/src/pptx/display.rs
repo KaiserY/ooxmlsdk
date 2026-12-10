@@ -1,7 +1,9 @@
 mod character_spacing;
+mod chart_user_shapes;
 mod diagram_scene;
 mod emoji;
 mod mixed_vertical_text;
+mod picture_text;
 mod shape_backdrop;
 mod shape_effect_cache;
 mod shape_solid;
@@ -9,6 +11,7 @@ use shape_effect_cache::LeafEffectCache;
 mod stacked_text;
 mod static_text;
 mod table_borders;
+mod text_on_path;
 mod underline;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -16,20 +19,24 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::common::drawingml_geometry::{
   group_child_affine, transform_commands, transform_point, transform_rect_bounds, transform_vector,
 };
+use crate::common::drawingml_gradient::{gradient_geometry, linear_gradient_line};
+use crate::common::drawingml_image_crop::transform_image_data_to_png;
 use crate::common::drawingml_image_effects::{
   ImageEffect, ImageEffectColorResolver, ResolvedEffectColor,
 };
+use crate::common::drawingml_text_warp::{self, TextWarpLine};
 use crate::common::{self, DebugProperty, DebugRecord, DebugShape, DebugValue, Point, Rect, Size};
 use crate::common::{
   drawingml_custom_geometry as custom_geometry, drawingml_preset_geometry as preset_geometry,
 };
 use crate::docx::{DrawingmlMathLayout, drawingml_math_layout};
 use crate::field_datetime;
+use crate::fonts::powerpoint_default_complex_font;
 use crate::localization::OfficeLocaleContext;
 use crate::model::{
   BorderStyle, DrawingmlTextEffectAnchor, ImageCrop, ImageItem, LineItem, LineItemKind,
@@ -42,7 +49,7 @@ use crate::render::chart as shared_chart;
 use crate::render::diagram as shared_diagram;
 use crate::render::symbol as shared_symbol;
 use crate::text_layout::{StyledTextSpan, break_text_lines_with_indent};
-use crate::text_metrics::TextMetrics;
+use crate::text_metrics::{PowerPointAdvanceGrid, TextMetrics};
 use crate::units;
 use bytes::Bytes;
 use icu_segmenter::GraphemeClusterSegmenter;
@@ -56,12 +63,14 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 use ooxmlsdk::units as sdk_units;
 use ooxmlsdk::units::DrawingmlPercentageValue;
+use ooxmlsdk_fonts::TextScript;
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 use unicode_script::{Script, UnicodeScript};
 
 use super::chart::{
-  CartesianChartGroupDecorationStyle, ChartFrame, ChartLayoutProfile, ClusteredColumnStyle,
-  RadialChartStyle, lower_clustered_column_chart, lower_radial_chart,
+  CartesianChartGroupDecorationStyle, ChartFrame, ChartLayoutProfile, ChartTitleParagraphStyle,
+  ChartTitleRichStyle, ClusteredColumnStyle, RadialChartStyle, lower_chart_area,
+  lower_clustered_column_chart, lower_radial_chart,
 };
 use super::drawingml::color::{
   Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbPercentColor, SchemeColor,
@@ -81,10 +90,13 @@ use super::drawingml::text_body::{
   has_noninherited_body_properties,
 };
 use super::drawingml::text_list_style::{
-  TextListLevelParagraphProperties, TextListParagraphStyle, TextListStyle,
+  TextListLevelParagraphProperties, TextListParagraphStyle, TextListParagraphStyleRef,
+  TextListStyle,
 };
-use super::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
-use super::gradient::gradient_geometry;
+use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
+use super::gradient::{
+  powerpoint_fixed_output_linear_gradient_interpolation, powerpoint_gradient_interpolation,
+};
 use super::import::{PowerPointImport, ThemeFragmentRecord};
 use super::shadow::{
   ShadowFrame, ShadowShape, glow_image_item, inner_shadow_image_item, outer_shadow_image_item,
@@ -99,11 +111,6 @@ use super::{
 const DEFAULT_TEXT_FONT_SIZE_PT: f32 = 18.0;
 const MINIMUM_TEXT_FONT_SIZE_PT: f32 = 1.0;
 const DEFAULT_TEXT_LINE_HEIGHT_SCALE: f32 = 1.2;
-const MISSING_PICTURE_BORDER_WIDTH_PT: f32 = 0.14;
-const MISSING_PICTURE_BORDER_INSET_PT: f32 = 0.06;
-const MISSING_PICTURE_ICON_OFFSET_PT: f32 = 0.84;
-const MISSING_PICTURE_ICON_WIDTH_PT: f32 = 1.68;
-const MISSING_PICTURE_ICON_HEIGHT_PT: f32 = 1.92;
 #[derive(Clone, Copy, Debug)]
 struct PptxFixedOutputProfile {
   raster_dpi: f32,
@@ -186,8 +193,8 @@ pub(super) fn lower_to_layout_document(
         return common_display_page(slide.size.to_page_setup(), Vec::new());
       }
       let mut items = Vec::new();
-      if let Some(fill) = resolved_slide_background_fill(import, slide) {
-        lower_page_background(import, slide, &fill, &mut items);
+      if let Some(background) = resolved_slide_background(import, slide) {
+        lower_page_background(import, slide, &background, &mut items);
       }
       let body = lower_slide_items_with_summary(
         import,
@@ -247,8 +254,10 @@ fn common_display_item(item: PageItem) -> common::DisplayItem<'static> {
       opacity,
       items,
     } => common::DisplayItem::Group(common::CompositingGroup {
+      // A clip-only wrapper paints its children in the page stream. Office
+      // uses this for chart drawing text and for clipped shape effects.
+      flatten_identity: clip.is_some() && mask.is_none(),
       mask: mask.map(common_image_item),
-      flatten_identity: matches!(clip, Some(common::GroupClip::EvenOddPath(_))),
       clip,
       transform,
       blend_mode,
@@ -275,7 +284,7 @@ fn common_text_run(item: TextItem) -> common::TextRun<'static> {
     wordprocessing_line_metrics: None,
     origin_is_baseline: false,
     line_metrics_participant: true,
-    paint_clip: None,
+    paint_clip: item.paint_clip,
     page_culling_bounds: item.page_culling_bounds,
     style: common_text_style(*item.style),
     font_id: None,
@@ -768,7 +777,6 @@ fn lower_slide_items_with_summary(
       .comment_authors
       .iter()
       .any(|author| author.has_payload());
-  let _has_header_footer_identity = slide.header_footer.has_visible_slot();
   lower_shapes(
     PptxLoweringContext {
       import,
@@ -795,16 +803,17 @@ fn lower_slide_items_with_summary(
     Some(slide.size),
   );
   emoji::materialize(&mut items, &mut text_metrics, fixed_output);
-  lift_pptx_semantic_text_overlays(&mut items);
+  flatten_pptx_text_effect_groups(&mut items);
   items
 }
 
 fn lower_page_background(
   import: &PowerPointImport,
   slide: &SlidePersist,
-  fill: &FillProperties,
+  background: &ResolvedSlideBackground,
   items: &mut Vec<common::DisplayItem<'static>>,
 ) {
+  let fill = &background.fill;
   if let FillKind::Blip(bitmap) = &fill.kind {
     let default_tile = a::Tile::default();
     if let Some(tile) = bitmap_tile(&bitmap.source, &default_tile) {
@@ -829,9 +838,9 @@ fn lower_page_background(
       }
     }
   }
-  let mut background = Vec::new();
-  lower_background(import, slide, fill, &mut background);
-  items.extend(background.into_iter().map(common_display_item));
+  let mut page_items = Vec::new();
+  lower_background(import, slide, background, &mut page_items);
+  items.extend(page_items.into_iter().map(common_display_item));
 }
 
 fn bitmap_tile<'a>(fill: &'a a::BlipFill, default: &'a a::Tile) -> Option<&'a a::Tile> {
@@ -849,6 +858,18 @@ fn positive_tile_scale(tile: &a::Tile) -> bool {
     .all(|ratio| ratio.as_ratio() > 0.0)
 }
 
+fn powerpoint_natural_tile_size(data: &[u8]) -> Option<(f32, f32)> {
+  use common::drawingml_image_tile::{natural_size_pt, physical_png_size_pt};
+
+  if data.starts_with(b"\x89PNG\r\n\x1a\n")
+    && let Ok(reader) = png::Decoder::new(Cursor::new(data)).read_info()
+    && let Some([width, height]) = physical_png_size_pt(reader.info())
+  {
+    return Some((width as f32, height as f32));
+  }
+  natural_size_pt(data)
+}
+
 fn bitmap_texture(
   import: &PowerPointImport,
   slide: &SlidePersist,
@@ -859,7 +880,34 @@ fn bitmap_texture(
 ) -> Option<common::TextureFill> {
   let resource = bitmap.image(&slide.image_resources)?;
   let blip = bitmap.source.blip.as_ref()?;
-  let natural = common::drawingml_image_tile::natural_size_pt(&resource.data)?;
+  let natural = powerpoint_natural_tile_size(&resource.data)?;
+  let image = image_data_with_blip_effects(
+    import,
+    slide,
+    resource,
+    &blip.blip_choice,
+    placeholder,
+    None,
+    None,
+  );
+  resolved_bitmap_texture(
+    image,
+    tile,
+    natural,
+    bounds,
+    blip_source_crop(&bitmap.source),
+    blip.compression_state,
+  )
+}
+
+fn resolved_bitmap_texture(
+  mut image: ImportedImageData,
+  tile: &a::Tile,
+  natural: (f32, f32),
+  bounds: common::Rect,
+  crop: ImageCrop,
+  compression_state: Option<a::BlipCompressionValues>,
+) -> Option<common::TextureFill> {
   // PowerPoint preserves the full tile pitch when srcRect crops the image.
   // Both shape and background brushes repeat a single cell even with tile/@flip.
   let (x, y, w, h) = common::drawingml_image_tile::tile_geometry(
@@ -872,9 +920,6 @@ fn bitmap_texture(
     natural,
     tile,
   );
-  let mut image =
-    image_data_with_blip_effects(import, slide, resource, &blip.blip_choice, placeholder);
-  let crop = blip_source_crop(&bitmap.source);
   if crop != ImageCrop::default() {
     image.data = transform_image_data_to_png(&image.data, crop, false, false)?.into();
     image.content_type = Some("image/png".into());
@@ -888,28 +933,39 @@ fn bitmap_texture(
       width: common::Pt(w),
       height: common::Pt(h),
     },
+    raster_sample_size: None,
     origin: common_point(x, y),
-    blip_compression_state: drawingml_blip_compression_state(blip.compression_state),
+    blip_compression_state: drawingml_blip_compression_state(compression_state),
   })
 }
 
 fn lower_background(
   import: &PowerPointImport,
   slide: &SlidePersist,
-  fill_properties: &FillProperties,
+  background: &ResolvedSlideBackground,
   items: &mut Vec<PageItem>,
 ) {
-  let common_fill = bounded_fill_for_slide(
-    import,
-    slide,
-    fill_properties,
-    shared_diagram::DiagramBounds {
-      x: 0.0,
-      y: 0.0,
-      width: slide.size.width_pt,
-      height: slide.size.height_pt,
-    },
-  );
+  let fill_properties = &background.fill;
+  let bounds = shared_diagram::DiagramBounds {
+    x: 0.0,
+    y: 0.0,
+    width: slide.size.width_pt,
+    height: slide.size.height_pt,
+  };
+  let common_fill = match &fill_properties.kind {
+    FillKind::Gradient(gradient) if background.shade_to_title => {
+      let path = title_shading_path(slide, gradient);
+      bounded_gradient_fill(gradient, bounds, path, |color| {
+        display_paint_for_gradient_stop(
+          import,
+          Some(slide),
+          color,
+          fill_properties.placeholder_color.as_ref(),
+        )
+      })
+    }
+    _ => bounded_fill_for_slide(import, slide, fill_properties, bounds),
+  };
   if let Some(fill) = common_fill {
     match fill {
       common::Fill::Solid(color)
@@ -946,37 +1002,125 @@ fn lower_background(
       _ => {}
     }
   } else {
-    let background_frame = TextFrame {
-      x_pt: 0.0,
-      y_pt: 0.0,
-      width_pt: slide.size.width_pt,
-      height_pt: slide.size.height_pt,
-    };
     items.extend(
-      blip_fill_image_items(
-        import,
-        slide,
-        fill_properties,
-        ImageFillPlacement {
-          frame: background_frame,
-          rotation_deg: 0.0,
-          flip_horizontal: false,
-          flip_vertical: false,
-          crop_bitmap: false,
-          clip_path: Vec::new(),
-          alt_text: None,
-          hyperlink_url: None,
-        },
-      )
-      .into_iter()
-      .map(|mut image| {
-        if matches!(&fill_properties.kind, FillKind::Blip(fill) if matches!(fill.source.blip_fill_choice, Some(a::BlipFillChoice::Stretch(_)))) && image.crop == ImageCrop::default() && image.clip_path.is_empty() {
-          position_stretched_bitmap(&mut image, slide.size.height_pt, true);
-        }
-        PageItem::Image(image)
-      }),
+      background_bitmap_images(import, slide, fill_properties)
+        .into_iter()
+        .map(PageItem::Image),
     );
   }
+}
+
+fn background_bitmap_images(
+  import: &PowerPointImport,
+  slide: &SlidePersist,
+  fill: &FillProperties,
+) -> Vec<ImageItem> {
+  let mut images = blip_fill_image_items(
+    import,
+    slide,
+    fill,
+    ImageFillPlacement {
+      frame: TextFrame {
+        x_pt: 0.0,
+        y_pt: 0.0,
+        width_pt: slide.size.width_pt,
+        height_pt: slide.size.height_pt,
+      },
+      rotation_deg: 0.0,
+      flip_horizontal: false,
+      flip_vertical: false,
+      crop_bitmap: false,
+      clip_path: Vec::new(),
+      alt_text: None,
+      hyperlink_url: None,
+    },
+  );
+  if matches!(
+    &fill.kind,
+    FillKind::Blip(bitmap) if matches!(bitmap.source.blip_fill_choice, Some(a::BlipFillChoice::Stretch(_)))
+  ) {
+    for image in &mut images {
+      if image.crop == ImageCrop::default() {
+        position_stretched_bitmap(image, slide.size.height_pt, true);
+      }
+    }
+  }
+  images
+}
+
+fn title_shading_path(
+  slide: &SlidePersist,
+  gradient: &a::GradientFill,
+) -> Option<common::GradientPath> {
+  if matches!(gradient_geometry(gradient), a::GradientFillChoice::PathGradientFill(path)
+    if path.path == Some(a::PathShadeValues::Circle))
+  {
+    return None;
+  }
+  // An empty title still supplies its inherited frame. A layout or master
+  // prompt without a corresponding slide placeholder leaves the brush alone.
+  let title = super::presentation::find_title_shape(&slide.shapes)?;
+  let frame = transformed_shape_bounds(
+    TextFrame {
+      x_pt: units::emu_to_points_f32(title.position.x as f32),
+      y_pt: units::emu_to_points_f32(title.position.y as f32),
+      width_pt: units::emu_to_points_f32(title.size.cx as f32),
+      height_pt: units::emu_to_points_f32(title.size.cy as f32),
+    },
+    title,
+  );
+  let tile = gradient.tile_rectangle.as_ref();
+  let x = title_shading_axis(
+    frame.origin.x.0,
+    frame.size.width.0,
+    slide.size.width_pt,
+    tile.and_then(|tile| tile.left),
+    tile.and_then(|tile| tile.right),
+  );
+  let y = title_shading_axis(
+    frame.origin.y.0,
+    frame.size.height.0,
+    slide.size.height_pt,
+    tile.and_then(|tile| tile.top),
+    tile.and_then(|tile| tile.bottom),
+  );
+  Some(common::GradientPath {
+    kind: common::GradientPathKind::Rectangle,
+    context: common::GradientPathContext::DrawingObject,
+    fill_to: common::RelativeRect {
+      left: x,
+      top: y,
+      right: 1.0 - x,
+      bottom: 1.0 - y,
+    },
+    transform: common::Transform {
+      m11: slide.size.width_pt,
+      m22: slide.size.height_pt,
+      ..Default::default()
+    },
+    mirror_tile: false,
+  })
+}
+
+fn title_shading_axis(
+  near: f32,
+  title_extent: f32,
+  page_extent: f32,
+  tile_near: Option<ooxmlsdk::simple_type::DrawingmlPercentageValue>,
+  tile_far: Option<ooxmlsdk::simple_type::DrawingmlPercentageValue>,
+) -> f32 {
+  let inset = |value: ooxmlsdk::simple_type::DrawingmlPercentageValue| value.as_ratio() as f32;
+  let tile_start = tile_near.map_or(0.0, inset) * page_extent;
+  let tile_extent = page_extent * (1.0 - tile_far.map_or(0.0, inset)) - tile_start;
+  // PowerPoint positions the focus in the tile according to the title's
+  // share of the space left around it. The painted gradient covers the page.
+  let remaining = tile_extent - title_extent;
+  let focus = if remaining.abs() < f32::EPSILON {
+    near
+  } else {
+    tile_start + (near - tile_start) / remaining * tile_extent
+  };
+  (focus / page_extent).clamp(0.0, 1.0)
 }
 
 // PowerPoint realizes a stretched background in master units (1/8 pt), then
@@ -991,37 +1135,70 @@ fn position_stretched_bitmap(image: &mut ImageItem, page_height: f32, background
   }
   let source_pt = |n: f32| {
     let points = f64::from(n);
-    if background {
+    // The stretch fillRect is evaluated after the background frame. Its
+    // clipped edges can lie between master units.
+    if background && image.clip_path.is_empty() {
       (points * 8.0).round() / 8.0
     } else {
       points
     }
   };
-  [image.x_pt, image.y_pt, image.width_pt, image.height_pt] = units::powerpoint_raster_image_bounds(
-    page_height,
-    [source_pt(image.x_pt), source_pt(image.y_pt)],
-    [source_pt(image.width_pt), source_pt(image.height_pt)],
-    [width, height],
-  );
+  let origin = [source_pt(image.x_pt), source_pt(image.y_pt)];
+  let extent = [source_pt(image.width_pt), source_pt(image.height_pt)];
+  let samples = [width, height];
+  let bounds = if background {
+    units::powerpoint_raster_image_bounds(page_height, origin, extent, samples)
+  } else {
+    // The picture codec tests its source density on the printer span. PDF
+    // coefficient rounding can otherwise move a picture across the trigger.
+    let [left, bottom, width, height] =
+      units::powerpoint_raster_image_transform(page_height, origin, extent, samples);
+    let paper = units::quantize_points_to_office_print_grid(page_height);
+    [left, paper - bottom - height, width, height]
+  };
+  [image.x_pt, image.y_pt, image.width_pt, image.height_pt] = bounds;
 }
 
-fn resolved_slide_background_fill(
+struct ResolvedSlideBackground {
+  fill: FillProperties,
+  shade_to_title: bool,
+}
+
+fn resolved_slide_background(
   import: &PowerPointImport,
   slide: &SlidePersist,
-) -> Option<FillProperties> {
+) -> Option<ResolvedSlideBackground> {
   let master_page = slide
     .master_page_index
     .and_then(|master_page_index| import.master_pages.get(master_page_index));
-  let background = slide
+  let Some(background) = slide
     .background_properties
     .as_ref()
-    .or_else(|| master_page.and_then(|master_page| master_page.background_properties.as_ref()))?;
+    .or_else(|| master_page.and_then(|master_page| master_page.background_properties.as_ref()))
+  else {
+    // An implicit background follows the effective bg1 mapping. An
+    // explicit noFill remains a background property and uses paper white.
+    let color = import
+      .get_scheme_color_record_for_slide(slide, a::SchemeColorValues::Background1)?
+      .clone();
+    return Some(ResolvedSlideBackground {
+      fill: FillProperties {
+        kind: FillKind::Solid(Some(color)),
+        placeholder_color: None,
+      },
+      shade_to_title: false,
+    });
+  };
   match &background.kind {
-    BackgroundKind::Properties(fill_properties) => Some(
-      fill_properties
+    BackgroundKind::Properties {
+      fill,
+      shade_to_title,
+    } => Some(ResolvedSlideBackground {
+      fill: fill
         .clone()
         .with_placeholder_color(slide.background_color.clone()),
-    ),
+      shade_to_title: *shade_to_title,
+    }),
     BackgroundKind::StyleReference {
       style_index,
       placeholder_color,
@@ -1030,12 +1207,13 @@ fn resolved_slide_background_fill(
       .format_scheme
       .get_fill_style(*style_index)
       .cloned()
-      .map(|fill| {
-        fill.with_placeholder_color(
+      .map(|fill| ResolvedSlideBackground {
+        fill: fill.with_placeholder_color(
           placeholder_color
             .clone()
             .or_else(|| slide.background_color.clone()),
-        )
+        ),
+        shade_to_title: false,
       }),
   }
 }
@@ -1191,14 +1369,19 @@ fn lower_shape(
   items: &mut Vec<PageItem>,
   mut summary: Option<&mut PptxLayoutSummary>,
 ) {
-  // A theme effect reference can supply the camera/lighting and the surface
-  // independently. Direct spPr children override their corresponding child.
-  let theme_effect = source_shape
-    .shape_style_refs
-    .as_ref()
-    .and_then(|refs| theme_effect_style(context, refs.effect_reference.index));
-  let theme_scene = theme_effect.and_then(|effect| effect.scene3_d_type.as_deref());
-  let theme_surface = theme_effect.and_then(|effect| effect.shape3_d_type.as_deref());
+  // Theme styles on the shape and its placeholder chain supply the camera
+  // and the surface independently. Direct spPr children take precedence.
+  let mut theme_effects =
+    std::iter::successors(Some(source_shape), |shape| shape.placeholder.as_deref()).filter_map(
+      |shape| {
+        let reference = &shape.shape_style_refs.as_ref()?.effect_reference;
+        theme_effect_style(context, reference.index)
+      },
+    );
+  let theme_scene = theme_effects
+    .clone()
+    .find_map(|effect| effect.scene3_d_type.as_deref());
+  let theme_surface = theme_effects.find_map(|effect| effect.shape3_d_type.as_deref());
   let mut shape = Cow::Borrowed(source_shape);
   if shape.shape3d.is_none()
     && (shape.scene3d.is_some() || theme_scene.is_some() || context.inherited_scene3d.is_some())
@@ -1254,18 +1437,34 @@ fn lower_shape(
   lower_legacy_vml_fill_image(shape, offset, items);
   let shape_visual_start = items.len();
   // A camera with its own turn paints the label on the shape. The shape's
-  // 2-D rotation alone keeps a frontal label in the ordinary text path.
-  let project_label = shape
+  // frontal surface also contains the rasterized text solid when bodyPr
+  // supplies extrusion or bevel geometry.
+  let label_scene = shape
     .scene3d
     .as_ref()
-    .is_some_and(|scene| !camera_keeps_front_text_plane(scene))
-    && shape.shape3d.is_some()
-    && shape.picture.is_none()
-    && !shape.text_body.as_ref().is_some_and(has_flat_text);
+    .filter(|_| shape.shape3d.is_some() && shape.picture.is_none());
+  let frontal_solid_label = label_scene.is_some_and(camera_keeps_front_text_plane)
+    && shape.text_body.as_ref().is_some_and(|body| {
+      matches!(
+        body.body_properties.as_deref().and_then(|p| p.body_properties_choice2.as_ref()),
+        Some(a::BodyPropertiesChoice2::Shape3DType(solid)) if text_shape_has_surface(solid)
+      )
+    });
+  let project_label = frontal_solid_label
+    || (label_scene.is_some_and(|scene| !camera_keeps_front_text_plane(scene))
+      && !shape.text_body.as_ref().is_some_and(has_flat_text));
   let effect_list = shape
     .actual_effect_properties
     .as_ref()
     .and_then(|p| p.effect_list.as_ref());
+  let archival_outer_shadow = fixed_output.forbids_transparency
+    && shape.scene3d.is_none()
+    && shape.shape3d.is_none()
+    && shape
+      .actual_effect_properties
+      .as_ref()
+      .is_some_and(|properties| properties.effect_dag.is_none())
+    && effect_list.is_some_and(|list| list.outer_shadow.is_some());
   let reflect_label = effect_list.is_some_and(|list| list.reflection.is_some());
   let front_label_shadow = shape.picture.is_none()
     && has_frontal_shape_shadow(shape.scene3d.as_ref(), shape.shape3d.as_ref(), effect_list);
@@ -1275,7 +1474,7 @@ fn lower_shape(
     .filter(|_| project_label || reflect_label || front_label_shadow)
     .map(|body| {
       let mut text = Vec::new();
-      lower_text_body(
+      let solid_label_bounds = lower_text_body(
         context,
         shape,
         offset,
@@ -1287,6 +1486,8 @@ fn lower_shape(
       ShapeEffectText {
         items: text,
         project: project_label,
+        frontal_solid_label,
+        solid_label_bounds,
         front_shadow_only: !project_label && !reflect_label,
         compatible_line_spacing: body.display_properties.compatible_line_spacing,
         ..ShapeEffectText::default()
@@ -1302,7 +1503,7 @@ fn lower_shape(
   } else {
     None
   };
-  lower_shape_bounds(
+  let shadow_clip = lower_shape_bounds(
     context,
     shape,
     offset,
@@ -1355,6 +1556,13 @@ fn lower_shape(
     && let Some(record) = &shape.graphic_data
   {
     lower_chart(context, shape, offset, record, items);
+    if let Some(drawing) = record
+      .chart_resource
+      .as_ref()
+      .and_then(|chart| chart.drawing.as_ref())
+    {
+      chart_user_shapes::lower(context, shape, offset, drawing, source_path, items);
+    }
   }
 
   if shape.frame_type == super::drawingml::shape::FrameType::Diagram
@@ -1389,7 +1597,18 @@ fn lower_shape(
       );
     }
     if !text_shadow_painted {
-      lower_shape_text_shadow(context, shape, offset, own_item_start, text_start, items);
+      lower_shape_text_shadow(
+        context,
+        shape,
+        offset,
+        text_body.display_properties.compatible_line_spacing,
+        own_item_start..text_start,
+        shadow_clip,
+        items,
+      );
+    }
+    if archival_outer_shadow && shape.service_name != ShapeService::Group {
+      replay_archival_text(items, text_start);
     }
   }
   for item in &mut items[own_item_start..] {
@@ -1406,7 +1625,10 @@ fn lower_shape(
       inherited_scene3d: shape.scene3d.as_ref().or(context.inherited_scene3d),
       ..context
     };
+    let mut archival_group_replay =
+      (archival_outer_shadow && shape.service_name == ShapeService::Group).then(Vec::new);
     for (child_index, child) in shape.children.iter().enumerate() {
+      let child_start = items.len();
       let mut child_source_path = source_path.to_vec();
       child_source_path.push(child_index);
       lower_shape(
@@ -1417,6 +1639,15 @@ fn lower_shape(
         items,
         summary.as_deref_mut(),
       );
+      if let Some(replay) = &mut archival_group_replay {
+        // The archival shadow pass paints each child's text twice. After
+        // that pass, the complete group is painted once as the foreground.
+        replay.extend(effect_copy_items(&items[child_start..]));
+        replay_archival_text(items, child_start);
+      }
+    }
+    if let Some(replay) = archival_group_replay {
+      items.extend(replay);
     }
   }
   if shape.service_name == ShapeService::Group
@@ -1440,8 +1671,7 @@ fn lower_shape(
       items,
       own_item_start,
       ShapeEffectRasterContext {
-        import,
-        slide,
+        resources: ShapeEffectResources::Slide { import, slide },
         fixed_output,
         source: Some(source),
         scene3d: shape.scene3d.as_ref(),
@@ -1451,10 +1681,21 @@ fn lower_shape(
         camera_shape_rotation_degrees: shape.rotation as f32,
         placeholder: None,
         outlined_opaque_fill: None,
+        flat_shadow_clip: None,
         children_source: true,
         picture_path: None,
       },
     );
+  }
+}
+
+fn replay_archival_text(items: &mut Vec<PageItem>, start: usize) {
+  for index in start..items.len() {
+    if matches!(items[index], PageItem::Text(_))
+      && let Some(copy) = effect_copy_item(&items[index])
+    {
+      items.push(copy);
+    }
   }
 }
 
@@ -1467,8 +1708,9 @@ fn lower_shape_text_shadow(
   context: PptxLoweringContext<'_>,
   shape: &Shape,
   offset: DisplayOffset,
-  shape_start: usize,
-  text_start: usize,
+  compatible_line_spacing: bool,
+  foreground_range: std::ops::Range<usize>,
+  shadow_clip: Option<common::Rect>,
   items: &mut Vec<PageItem>,
 ) {
   if context.fixed_output.forbids_transparency || shape.service_name == ShapeService::Group {
@@ -1483,7 +1725,7 @@ fn lower_shape_text_shadow(
   else {
     return;
   };
-  let mut source = effect_copy_items(&items[text_start..]);
+  let source = effect_copy_items(&items[foreground_range.end..]);
   if source.is_empty() {
     return;
   }
@@ -1497,50 +1739,83 @@ fn lower_shape_text_shadow(
     width_pt: offset.width_pt(shape.size.cx),
     height_pt: offset.height_pt(shape.size.cy),
   };
-  let source_count = source.len();
-  if !finish_shape_effect_raster(
-    &mut source,
-    0,
-    ShapeEffectRasterContext {
+  let mut raster = ShapeEffectRasterContext {
+    resources: ShapeEffectResources::Slide {
       import: context.import,
       slide: context.slide,
-      fixed_output: context.fixed_output,
-      source: Some(ShapeEffectSource::List(&effects)),
-      scene3d: None,
-      shape3d: None,
-      bounds: transformed_shape_bounds(frame, shape),
-      rotation_degrees: shape_visual_rotation_degrees(shape),
-      camera_shape_rotation_degrees: shape.rotation as f32,
-      placeholder: None,
-      outlined_opaque_fill: None,
-      children_source: false,
-      picture_path: None,
     },
-  ) || source.len() != source_count + 1
+    fixed_output: context.fixed_output,
+    source: Some(ShapeEffectSource::List(&effects)),
+    scene3d: None,
+    shape3d: None,
+    bounds: transformed_shape_bounds(frame, shape),
+    rotation_degrees: shape_visual_rotation_degrees(shape),
+    camera_shape_rotation_degrees: shape.rotation as f32,
+    placeholder: None,
+    outlined_opaque_fill: None,
+    flat_shadow_clip: shadow_clip,
+    children_source: false,
+    picture_path: None,
+  };
+  let resolved = resolved_shape_effects(raster, raster.color_resolver().as_ref());
+  raster.source = Some(ShapeEffectSource::Resolved(&resolved));
+  if raster.rotation_degrees == 0.0
+    && source.iter().all(|item| {
+      matches!(item, PageItem::Text(text)
+        if text.style.rotation_deg == 0.0 && text.paint_clip.is_none())
+    })
+    && common::drawingml_image_effects::unchanged_foreground_backdrop(&resolved)
+      .as_ref()
+      .and_then(common::drawingml_image_effects::simple_outer_shadow_translation)
+      .is_some()
+    && let Some(bounds) =
+      powerpoint_text_shadow_recording_bounds(source.iter(), compatible_line_spacing)
   {
-    return;
+    // PowerPoint records a translated text caster in its padded glyph cells.
+    raster.bounds = common_rect(
+      bounds.x0 as f32,
+      bounds.y0 as f32,
+      bounds.width() as f32,
+      bounds.height() as f32,
+    );
   }
-  let PageItem::Image(mut backdrop) = source.remove(0) else {
+  let Some(mut backdrop) = render_shape_text_shadow_source(source, raster) else {
     return;
   };
-  // Office excludes the actual shape fill, even when it is translucent.
-  // Previously generated backdrop images are not foreground fill geometry.
-  let foreground = items[shape_start..text_start]
-    .iter()
-    .filter(|item| matches!(item, PageItem::Path(_) | PageItem::Rect(_)))
-    .cloned()
-    .map(common_display_item)
-    .collect::<Vec<_>>();
-  backdrop.clip_path = simple_shape_glow_exclusion_clip_path(
-    &foreground,
-    common_rect(
-      backdrop.x_pt,
-      backdrop.y_pt,
-      backdrop.width_pt,
-      backdrop.height_pt,
-    ),
-  );
-  items.insert(shape_start, PageItem::Image(backdrop));
+  if backdrop.clip_path.is_empty() {
+    // Office excludes the actual shape fill, even when it is translucent.
+    let foreground = items[foreground_range.clone()]
+      .iter()
+      .filter(|item| matches!(item, PageItem::Path(_) | PageItem::Rect(_)))
+      .cloned()
+      .map(common_display_item)
+      .collect::<Vec<_>>();
+    backdrop.clip_path = simple_shape_glow_exclusion_clip_path(
+      &foreground,
+      common_rect(
+        backdrop.x_pt,
+        backdrop.y_pt,
+        backdrop.width_pt,
+        backdrop.height_pt,
+      ),
+    );
+  }
+  items.insert(foreground_range.start, PageItem::Image(backdrop));
+}
+
+fn render_shape_text_shadow_source(
+  mut source: Vec<PageItem>,
+  raster: ShapeEffectRasterContext<'_>,
+) -> Option<ImageItem> {
+  let source_count = source.len();
+  if finish_shape_effect_raster(&mut source, 0, raster)
+    && source.len() == source_count + 1
+    && let Some(PageItem::Image(backdrop)) = source.into_iter().next()
+  {
+    Some(backdrop)
+  } else {
+    None
+  }
 }
 
 fn is_uninstantiated_placeholder(shape: &Shape) -> bool {
@@ -1553,6 +1828,11 @@ fn is_uninstantiated_placeholder(shape: &Shape) -> bool {
 fn is_disabled_header_footer_placeholder(slide: &SlidePersist, shape: &Shape) -> bool {
   if shape.shape_location != Some(super::slide::ShapeLocation::Slide) {
     return is_disabled_inherited_slide_number_field(slide.header_footer.slide_number, shape);
+  }
+  // The instance in the slide tree records the slide's footer selection.
+  // Notes pages use the visibility flags inherited from their notes master.
+  if !slide.is_notes {
+    return false;
   }
   match shape.sub_type {
     Some(p::PlaceholderValues::SlideNumber) => !slide.header_footer.slide_number,
@@ -1692,16 +1972,29 @@ fn lower_chart(
   let y = offset.y_pt(shape.position.y);
   let width = offset.width_pt(shape.size.cx);
   let height = offset.height_pt(shape.size.cy);
+  let chart_style_id = shared_chart::chart_style_id(&chart_resource.chart_space).unwrap_or(2);
+  let chart_area_style =
+    || powerpoint_chart_area_style(import, slide, chart_resource, chart_style_id);
+  let automatic_title = shared_chart::automatic_chart_title(ui_language);
+  let chart_text_context = ChartTextStyleContext {
+    import,
+    slide,
+    // Chart-space text properties supply the defaults for individual parts.
+    default_properties: chart_resource.chart_space.text_properties.as_deref(),
+    font_override: chart_resource
+      .theme_override
+      .as_ref()
+      .and_then(|theme| theme.font_scheme.as_ref()),
+    theme_language: default_document_language,
+    generated_title: false,
+  };
 
-  if let Some(mut chart) = shared_chart::pie_chart_model(&chart_resource.chart_space) {
-    if chart.title.is_none()
-      && shared_chart::has_powerpoint_generic_title_placeholder(&chart_resource.chart_space.chart)
-    {
-      chart.title = Some(shared_chart::ChartTitleText::Automatic);
-    }
-    let chart_text_properties = chart_resource.chart_space.text_properties.as_deref();
+  if let Some(chart) = shared_chart::pie_chart_model_for_host_ui_language(
+    &chart_resource.chart_space,
+    shared_chart::ChartHostApplication::Presentation,
+    ui_language,
+  ) {
     let title = chart_resource.chart_space.chart.title.as_deref();
-    let title_properties = title.and_then(|title| title.text_properties.as_deref());
     let legend_properties = chart_resource
       .chart_space
       .chart
@@ -1709,21 +2002,14 @@ fn lower_chart(
       .as_deref()
       .and_then(|legend| legend.text_properties.as_deref());
     let data_label_properties = chart.data_label_text_properties;
-    let title_text_style_context = ChartTextStyleContext {
-      import,
-      slide,
-      default_properties: chart_text_properties,
-      // PowerPoint localizes a generated title from the host UI language,
-      // but resolves its DrawingML theme fonts from the document language.
-      // A zh-TW UI over a zh-CN document therefore emits the Traditional
-      // Chinese title with the theme's Hans face.
-      theme_language: default_document_language,
+    // ECMA-376 Part 1 §21.2.3.46 Table 5 leaves these planar data-point
+    // outlines unpainted. A saved point or series line still takes priority.
+    let automatic_point_stroke = match (chart.kind, chart_style_id) {
+      (shared_chart::RadialChartKind::Pie, 1..=8 | 17..=32 | 41..=48) => {
+        common::ShapeStyleValue::NoPaint
+      }
+      _ => common::ShapeStyleValue::Unspecified,
     };
-    let label_text_style_context = ChartTextStyleContext {
-      theme_language: default_document_language,
-      ..title_text_style_context
-    };
-    let chart_style_id = shared_chart::chart_style_id(&chart_resource.chart_space).unwrap_or(2);
     let point_colors: Vec<RgbColor> = (0..chart.values.len())
       .map(|index| {
         chart
@@ -1803,6 +2089,7 @@ fn lower_chart(
           stroke: point_style
             .stroke
             .resolve_over(&inherited_point_style.stroke)
+            .resolve_over(&automatic_point_stroke)
             .clone(),
         }
       })
@@ -1829,16 +2116,13 @@ fn lower_chart(
       shared_chart::ChartHostApplication::Presentation,
     );
     let data_label_style = chart_text_style(
-      label_text_style_context,
+      chart_text_context,
       data_label_properties,
       POWERPOINT_CHART_LABEL_FALLBACK,
       None,
     );
-    let (data_label_styles, data_label_rich_text_styles) = chart_data_label_host_styles(
-      label_text_style_context,
-      &chart.data_labels,
-      &data_label_style,
-    );
+    let (data_label_styles, data_label_rich_text_styles) =
+      chart_data_label_host_styles(chart_text_context, &chart.data_labels, &data_label_style);
     let mut chart_items = lower_radial_chart(
       ChartFrame {
         x_pt: x,
@@ -1847,18 +2131,27 @@ fn lower_chart(
         height_pt: height,
       },
       &chart,
-      shared_chart::automatic_chart_title(ui_language),
+      automatic_title,
       &RadialChartStyle {
         layout_profile: ChartLayoutProfile::PowerPoint,
+        excel_radial_layout: None,
+        presentation_surface_page: (chart.kind == shared_chart::RadialChartKind::Pie).then_some(
+          common::Size {
+            width: common::Pt(slide.size.width_pt),
+            height: common::Pt(slide.size.height_pt),
+          },
+        ),
         fixed_output_raster_dpi: fixed_output.raster_dpi,
-        title: chart_text_style(
-          title_text_style_context,
-          title_properties,
-          POWERPOINT_CHART_TITLE_FALLBACK,
+        worksheet_pattern_offset: None,
+        worksheet_print: None,
+        title: powerpoint_chart_title_style(
+          chart_text_context,
           title,
+          chart.title.as_ref(),
+          automatic_title,
         ),
         legend: chart_text_style(
-          label_text_style_context,
+          chart_text_context,
           legend_properties,
           POWERPOINT_CHART_LABEL_FALLBACK,
           None,
@@ -1904,13 +2197,9 @@ fn lower_chart(
             .legend
             .as_deref()
             .and_then(|legend| legend.chart_shape_properties.as_deref()),
-        ),
-        chart_area_style: pptx_chart_area_shape_style(
-          import,
-          slide,
-          chart_resource,
-          chart_resource.chart_space.shape_properties.as_deref(),
-        ),
+        )
+        .into(),
+        chart_area_style: chart_area_style(),
         plot_area_style: pptx_chart_area_shape_style(
           import,
           slide,
@@ -1948,13 +2237,14 @@ fn lower_chart(
     }
   }
 
-  if let Some(chart) = shared_chart::cartesian_chart_for_host_locales(
+  if let Some((chart, plot_groups)) = shared_chart::cartesian_chart_with_plot_groups(
     &chart_resource.chart_space,
-    shared_chart::ChartHostApplication::Presentation,
-    ui_language,
-    locales.format_locale(),
+    shared_chart::ChartModelOptions::new(
+      shared_chart::ChartHostApplication::Presentation,
+      ui_language,
+      locales.format_locale(),
+    ),
   ) {
-    let chart_style_id = shared_chart::chart_style_id(&chart_resource.chart_space).unwrap_or(2);
     let maximum_series_formatting_index = chart
       .series
       .iter()
@@ -1982,16 +2272,65 @@ fn lower_chart(
           .unwrap_or_default()
       })
       .collect::<Vec<_>>();
-    let series_styles = chart
-      .series
-      .iter()
-      .map(|series| pptx_chart_shape_style(import, slide, chart_resource, series.shape_properties))
-      .collect::<Vec<_>>();
+    let automatic_line_width_pt = powerpoint_chart_automatic_line_width_pt(
+      import,
+      slide,
+      chart_resource,
+      &chart_resource.chart_space,
+    );
+    let is_planar_bar = |series: &shared_chart::ClusteredColumnSeries<'_>| {
+      !series.is_3d
+        && matches!(
+          series.kind,
+          shared_chart::ChartSeriesKind::Column | shared_chart::ChartSeriesKind::Bar
+        )
+    };
+    let bar_stroke = |index| {
+      powerpoint_bar_stroke_color(chart_style_id, index)
+        .map(|color| pptx_chart_subtle_stroke(import, slide, chart_resource, color))
+    };
     let automatic_series_marker_strokes = series_colors
       .iter()
       .copied()
       .map(|color| {
         pptx_chart_subtle_stroke(import, slide, chart_resource, diagram_rgb_color(color, 1.0))
+      })
+      .collect::<Vec<_>>();
+    let vary_color_by_category = chart.vary_colors_by_point && chart.series.len() == 1;
+    let series_styles = chart
+      .series
+      .iter()
+      .zip(series_colors.iter().zip(&automatic_series_marker_strokes))
+      .map(|(series, (&color, subtle_stroke))| {
+        let outline = series
+          .shape_properties
+          .and_then(|properties| properties.outline.as_deref());
+        let mut paint =
+          pptx_chart_shape_style(import, slide, chart_resource, series.shape_properties);
+        if series.kind == shared_chart::ChartSeriesKind::Line && !series.is_3d {
+          // The plot and legend use the theme's subtle paint at the series
+          // width. Markers retain the theme pen's own width.
+          let mut default = match subtle_stroke {
+            common::ShapeStyleValue::Unspecified => {
+              common::ShapeStyleValue::Paint(common::Stroke {
+                color: common_rgb(color, 1.0),
+                ..Default::default()
+              })
+            }
+            stroke => stroke.clone(),
+          };
+          if let common::ShapeStyleValue::Paint(pen) = &mut default {
+            pen.width = common::Pt(automatic_line_width_pt);
+            pen.cap = Some(common::StrokeCap::Round);
+            pen.join = Some(common::StrokeJoin::Round);
+          }
+          paint.stroke = pptx_chart_stroke_over_base(&default, paint.stroke, outline);
+        } else if is_planar_bar(series)
+          && let Some(default) = bar_stroke(series.formatting_index)
+        {
+          paint.stroke = pptx_chart_stroke_over_base(&default, paint.stroke, outline);
+        }
+        paint
       })
       .collect::<Vec<_>>();
     let series_marker_styles = chart
@@ -2069,22 +2408,37 @@ fn lower_chart(
     let series_point_styles = chart
       .series
       .iter()
-      .map(|series| {
+      .zip(&series_styles)
+      .map(|(series, series_paint)| {
+        let inherits_bar_stroke =
+          is_planar_bar(series) && matches!(chart_style_id, 9..=16 | 33..=40);
+        let varies_stroke_by_point =
+          inherits_bar_stroke && chart_style_id == 34 && vary_color_by_category;
+        let series_outline = series
+          .shape_properties
+          .and_then(|properties| properties.outline.as_deref());
         (0..series.values.len())
           .map(|point_index| {
-            series
+            let point = series
               .data_points
               .iter()
               .rev()
-              .find(|point| usize::try_from(point.index.val).ok() == Some(point_index))
-              .map(|point| {
-                pptx_chart_shape_style(
-                  import,
-                  slide,
-                  chart_resource,
-                  point.chart_shape_properties.as_deref(),
-                )
-              })
+              .find(|point| usize::try_from(point.index.val).ok() == Some(point_index));
+            if point.is_none() && !varies_stroke_by_point {
+              return None;
+            }
+            let properties = point.and_then(|point| point.chart_shape_properties.as_deref());
+            let mut paint = pptx_chart_shape_style(import, slide, chart_resource, properties);
+            let outline = properties.and_then(|properties| properties.outline.as_deref());
+            if varies_stroke_by_point && let Some(base) = bar_stroke(point_index) {
+              let inherited =
+                pptx_chart_axis_stroke(import, slide, chart_resource, series_outline, &base);
+              paint.stroke = pptx_chart_stroke_over_base(&inherited, paint.stroke, outline);
+            } else if inherits_bar_stroke && outline.is_some() {
+              paint.stroke =
+                pptx_chart_stroke_over_base(&series_paint.stroke, paint.stroke, outline);
+            }
+            Some(paint)
           })
           .collect::<Vec<_>>()
       })
@@ -2175,9 +2529,8 @@ fn lower_chart(
     let series_point_colors = chart
       .series
       .iter()
-      .enumerate()
-      .map(|(series_index, series)| {
-        if !chart.vary_colors_by_point || chart.series.len() != 1 || series_index != 0 {
+      .map(|series| {
+        if !vary_color_by_category {
           return vec![None; series.values.len()];
         }
         let maximum_point_index = series.values.len().saturating_sub(1);
@@ -2235,6 +2588,42 @@ fn lower_chart(
           .collect()
       })
       .collect::<Vec<_>>();
+    let scatter_decoration_stroke = chart
+      .series
+      .iter()
+      .any(|series| {
+        series.kind == shared_chart::ChartSeriesKind::Scatter
+          && (!series.trendlines.is_empty() || !series.error_bars.is_empty())
+      })
+      .then(|| {
+        let color = Color::Scheme(SchemeColor {
+          value: a::SchemeColorValues::Text1,
+          transformations: Vec::new(),
+        });
+        let color = display_paint_for_chart_color(import, slide, chart_resource, &color)
+          .map_or(common_rgb(RgbColor::default(), 1.0), |paint| {
+            common_rgb(paint.color, paint.opacity)
+          });
+        common::ShapeStyleValue::Paint(common::Stroke {
+          width: common::Pt(0.75),
+          color,
+          ..Default::default()
+        })
+      });
+    let decoration_style = |properties: Option<&c::ChartShapeProperties>, use_scatter_stroke| {
+      let mut style = pptx_chart_shape_style(import, slide, chart_resource, properties);
+      if let Some(base) = scatter_decoration_stroke
+        .as_ref()
+        .filter(|_| use_scatter_stroke)
+      {
+        style.stroke = pptx_chart_stroke_over_base(
+          base,
+          style.stroke,
+          properties.and_then(|properties| properties.outline.as_deref()),
+        );
+      }
+      style
+    };
     let trendline_styles = chart
       .series
       .iter()
@@ -2243,16 +2632,49 @@ fn lower_chart(
           .trendlines
           .iter()
           .map(|trendline| {
-            pptx_chart_shape_style(
-              import,
-              slide,
-              chart_resource,
+            decoration_style(
               trendline.chart_shape_properties.as_deref(),
+              series.kind == shared_chart::ChartSeriesKind::Scatter
+                && trendline
+                  .trendline_type
+                  .val
+                  .unwrap_or(c::TrendlineValues::Linear)
+                  == c::TrendlineValues::Linear,
             )
           })
           .collect()
       })
       .collect::<Vec<_>>();
+    let trendline_label_styles = chart
+      .series
+      .iter()
+      .map(|series| {
+        series
+          .trendlines
+          .iter()
+          .map(|trendline| {
+            (series.kind == shared_chart::ChartSeriesKind::Scatter
+              && trendline
+                .trendline_type
+                .val
+                .unwrap_or(c::TrendlineValues::Linear)
+                == c::TrendlineValues::Linear
+              && super::chart::trendline_label::is_displayed(trendline, None))
+            .then(|| {
+              chart_text_style(
+                chart_text_context,
+                trendline
+                  .trendline_label
+                  .as_deref()
+                  .and_then(|label| label.text_properties.as_deref()),
+                POWERPOINT_CHART_LABEL_FALLBACK,
+                None,
+              )
+            })
+          })
+          .collect()
+      })
+      .collect();
     let error_bar_styles = chart
       .series
       .iter()
@@ -2261,7 +2683,10 @@ fn lower_chart(
           .error_bars
           .iter()
           .map(|error_bars| {
-            pptx_chart_shape_style(import, slide, chart_resource, error_bars.shape_properties)
+            decoration_style(
+              error_bars.shape_properties,
+              series.kind == shared_chart::ChartSeriesKind::Scatter,
+            )
           })
           .collect()
       })
@@ -2269,41 +2694,10 @@ fn lower_chart(
     let group_decoration_styles = chart
       .group_decorations
       .iter()
-      .map(|group| CartesianChartGroupDecorationStyle {
-        drop_lines: pptx_chart_shape_style(
-          import,
-          slide,
-          chart_resource,
-          group
-            .drop_lines
-            .and_then(|lines| lines.chart_shape_properties.as_deref()),
-        ),
-        high_low_lines: pptx_chart_shape_style(
-          import,
-          slide,
-          chart_resource,
-          group
-            .high_low_lines
-            .and_then(|lines| lines.chart_shape_properties.as_deref()),
-        ),
-        up_bars: pptx_chart_shape_style(
-          import,
-          slide,
-          chart_resource,
-          group
-            .up_down_bars
-            .and_then(|bars| bars.up_bars.as_deref())
-            .and_then(|bars| bars.chart_shape_properties.as_deref()),
-        ),
-        down_bars: pptx_chart_shape_style(
-          import,
-          slide,
-          chart_resource,
-          group
-            .up_down_bars
-            .and_then(|bars| bars.down_bars.as_deref())
-            .and_then(|bars| bars.chart_shape_properties.as_deref()),
-        ),
+      .map(|group| {
+        CartesianChartGroupDecorationStyle::from_group(group, |properties| {
+          pptx_chart_shape_style(import, slide, chart_resource, properties)
+        })
       })
       .collect::<Vec<_>>();
     let surface_band_colors = chart
@@ -2378,27 +2772,12 @@ fn lower_chart(
         .iter()
         .find_map(|axes| axes.series_axis?.text_properties.as_deref())
         .or(label_properties);
-      // ECMA-376 Part 1 §21.2.2.216: c:chartSpace/c:txPr supplies
-      // the defaults, while title/axis txPr overlays those defaults.
-      let chart_text_properties = chart_resource.chart_space.text_properties.as_deref();
-      let title_text_style_context = ChartTextStyleContext {
-        import,
-        slide,
-        default_properties: chart_text_properties,
-        // The generated string follows the host UI language; theme-font
-        // selection remains owned by the document language.
-        theme_language: default_document_language,
-      };
-      let label_text_style_context = ChartTextStyleContext {
-        theme_language: default_document_language,
-        ..title_text_style_context
-      };
       let category_axis_title_style = powerpoint_chart_axis_title_style(
-        label_text_style_context,
+        chart_text_context,
         shared_chart::category_axis_title_source(&chart),
       );
       let value_axis_title_style = powerpoint_chart_axis_title_style(
-        label_text_style_context,
+        chart_text_context,
         shared_chart::value_axis_title_source(&chart),
       );
       let additional_axis_title_styles = chart
@@ -2406,13 +2785,13 @@ fn lower_chart(
         .iter()
         .map(|title| {
           powerpoint_chart_axis_title_style(
-            label_text_style_context,
+            chart_text_context,
             Some((title.source, title.automatic_rotation_deg)),
           )
         })
         .collect();
       let data_label_style = chart_text_style(
-        label_text_style_context,
+        chart_text_context,
         data_label_properties,
         POWERPOINT_CHART_LABEL_FALLBACK,
         None,
@@ -2421,29 +2800,20 @@ fn lower_chart(
         .series
         .iter()
         .map(|series| {
-          chart_data_label_host_styles(
-            label_text_style_context,
-            &series.data_labels,
-            &data_label_style,
-          )
+          chart_data_label_host_styles(chart_text_context, &series.data_labels, &data_label_style)
         })
         .unzip();
-      let gridline_color = chart
+      let value_gridline_properties = chart
         .value_axis
         .and_then(|axis| axis.major_gridlines.as_deref())
-        .and_then(|gridlines| gridlines.chart_shape_properties.as_deref())
-        .and_then(shared_chart::chart_shape_outline_solid_fill)
-        .and_then(|fill| display_paint_for_chart(import, slide, chart_resource, fill))
-        .map(|paint| paint.color)
-        // With no explicit c:spPr, Office's automatic chart style emits a
-        // 0.525 neutral-gray, 0.75pt grid stroke (Chart_2D.pptx fixed-format
-        // content stream). Keep that source color; raster antialiasing is
-        // applied later by the PDF consumer.
-        .unwrap_or(RgbColor {
-          r: 134,
-          g: 134,
-          b: 134,
-        });
+        .and_then(|gridlines| gridlines.chart_shape_properties.as_deref());
+      // The Office 2010 style extension retains the shaded axis pen even
+      // when the package uses the modern defaults for omitted switches.
+      let shaded_axis_pen = chart_resource.legacy_defaults
+        || matches!(
+          chart_resource.chart_space.chart_space_choice.as_ref(),
+          Some(c::ChartSpaceChoice::C14Style(_))
+        );
       let axis_theme_stroke = pptx_chart_subtle_stroke(
         import,
         slide,
@@ -2454,12 +2824,45 @@ fn lower_chart(
           } else {
             a::SchemeColorValues::Dark1
           },
-          transformations: vec![ColorTransformation {
-            kind: ColorTransformationKind::Tint,
-            value: Some(75000),
-          }],
+          transformations: if shaded_axis_pen {
+            vec![ColorTransformation {
+              kind: ColorTransformationKind::Tint,
+              value: Some(75000),
+            }]
+          } else {
+            Vec::new()
+          },
         }),
       );
+      let axis_theme_pen = match &axis_theme_stroke {
+        common::ShapeStyleValue::Paint(pen) => Some(pen),
+        _ => None,
+      };
+      let automatic_gridline_pen =
+        axis_theme_pen.filter(|_| chart.series.iter().all(is_planar_bar));
+      let gridline_color = value_gridline_properties
+        .and_then(shared_chart::chart_shape_outline_solid_fill)
+        .and_then(|fill| display_paint_for_chart(import, slide, chart_resource, fill))
+        .map(|paint| paint.color)
+        .or(automatic_gridline_pen.map(|pen| RgbColor {
+          r: pen.color.r,
+          g: pen.color.g,
+          b: pen.color.b,
+        }))
+        .unwrap_or(RgbColor {
+          r: 134,
+          g: 134,
+          b: 134,
+        });
+      let value_gridline_width_pt = value_gridline_properties
+        .and_then(|properties| properties.outline.as_deref())
+        .and_then(|outline| {
+          outline
+            .width
+            .map(|width| units::emu_to_points(i64::from(width)))
+            .or(axis_theme_pen.map(|pen| pen.width.0))
+        })
+        .or(automatic_gridline_pen.map(|pen| pen.width.0));
       let horizontal_axis = chart
         .category_axis
         .and_then(|axis| axis.chart_shape_properties.as_deref())
@@ -2496,20 +2899,21 @@ fn lower_chart(
           height_pt: height,
         },
         &chart,
-        shared_chart::automatic_chart_title(ui_language),
+        automatic_title,
         &ClusteredColumnStyle {
+          print_scale: 1.0,
           layout_profile: ChartLayoutProfile::PowerPoint,
+          plot_groups,
           fixed_output_raster_dpi: fixed_output.raster_dpi,
           chartsheet: false,
+          worksheet_category_layout: None,
+          pivot_field_buttons: None,
+          worksheet_pattern_offset: None,
+          excel_2007_chart_defaults: false,
           chart_style_id: shared_chart::chart_style_id(&chart_resource.chart_space).unwrap_or(2),
           modern_excel_profile: false,
           stroke_scale: 1.0,
-          automatic_line_width_pt: powerpoint_chart_automatic_line_width_pt(
-            import,
-            slide,
-            chart_resource,
-            &chart_resource.chart_space,
-          ),
+          automatic_line_width_pt,
           has_explicit_title: chart_resource
             .chart_space
             .chart
@@ -2517,53 +2921,65 @@ fn lower_chart(
             .as_deref()
             .is_some_and(|title| title.chart_text.is_some()),
           title_top_adjustment_ratio: 0.0,
-          title: chart_text_style(
-            title_text_style_context,
-            title_properties,
-            POWERPOINT_CHART_TITLE_FALLBACK,
+          title: powerpoint_chart_title_style(
+            chart_text_context,
             title,
+            chart.title.as_ref(),
+            automatic_title,
           ),
+          title_rich_style: chart
+            .title_rich_text
+            .and_then(|rich| chart_title_rich_style(chart_text_context, title_properties, rich)),
           title_fill_color,
+          table_border: None,
+          table_label_fill: None,
           table_label: chart
             .data_table
             .and_then(|table| table.text_properties.as_deref())
             .map(|properties| {
-              Arc::new(chart_text_style(
-                label_text_style_context,
+              let mut label = chart_text_style(
+                chart_text_context,
                 Some(properties),
                 POWERPOINT_CHART_LABEL_FALLBACK,
                 None,
-              ))
+              );
+              // Generated table captions use glyph advances without kerning
+              // unless their DrawingML run properties request it.
+              label.kerning_minimum_size_pt.get_or_insert(f32::INFINITY);
+              Arc::new(label)
             }),
           label: chart_text_style(
-            label_text_style_context,
+            chart_text_context,
             label_properties,
             POWERPOINT_CHART_LABEL_FALLBACK,
             None,
           ),
           legend: chart_text_style(
-            label_text_style_context,
+            chart_text_context,
             legend_properties,
             POWERPOINT_CHART_LABEL_FALLBACK,
             None,
           ),
+          legend_entry_styles: Default::default(),
           category_axis_title: category_axis_title_style,
           value_axis_title: value_axis_title_style,
           additional_axis_titles: additional_axis_title_styles,
           category_label: chart_text_style(
-            label_text_style_context,
+            chart_text_context,
             category_label_properties,
             POWERPOINT_CHART_LABEL_FALLBACK,
             None,
           ),
+          worksheet_scatter_x_label: None,
           value_label: chart_text_style(
-            label_text_style_context,
+            chart_text_context,
             value_label_properties,
             POWERPOINT_CHART_LABEL_FALLBACK,
             None,
           ),
+          secondary_value_axis: None,
           series_label: chart_text_style(
-            label_text_style_context,
+            chart_text_context,
             series_label_properties,
             POWERPOINT_CHART_LABEL_FALLBACK,
             None,
@@ -2590,7 +3006,8 @@ fn lower_chart(
             })
             .collect(),
           gridline_color,
-          value_gridline_width_pt: None,
+          value_gridline_width_pt,
+          value_major_gridline_stroke: Default::default(),
           planar_axis_strokes,
           axis_line_width_pt: None,
           category_axis_line_color: None,
@@ -2599,6 +3016,10 @@ fn lower_chart(
           category_minor_gridline: None,
           value_minor_gridline: None,
           category_major_gridline_stroke: None,
+          category_minor_gridline_stroke: None,
+          worksheet_3d_print: None,
+          worksheet_plot_surface: None,
+          worksheet_series_axis: None,
           series_axis_strokes: chart
             .axis_sets
             .iter()
@@ -2639,12 +3060,14 @@ fn lower_chart(
           series_point_effect_styles,
           series_point_marker_effect_styles,
           trendline_styles,
+          trendline_label_styles,
           error_bar_styles,
           group_decoration_styles,
           series_point_styles,
           surface_band_colors,
           surface_band_styles: Vec::new(),
-          data_label_fill_colors: chart
+          data_label_fill_colors: Vec::new(),
+          data_label_shape_styles: chart
             .series
             .iter()
             .map(|series| {
@@ -2652,13 +3075,14 @@ fn lower_chart(
                 .data_labels
                 .iter()
                 .map(|label| {
-                  label
-                    .shape_properties
-                    .and_then(shared_chart::chart_shape_solid_fill)
-                    .and_then(|fill| {
-                      display_paint_for_chart(import, slide, chart_resource, fill)
-                        .map(|paint| paint.color)
-                    })
+                  label.shape_properties.map(|properties| {
+                    Box::new(pptx_chart_shape_style(
+                      import,
+                      slide,
+                      chart_resource,
+                      Some(properties),
+                    ))
+                  })
                 })
                 .collect()
             })
@@ -2673,23 +3097,15 @@ fn lower_chart(
               .legend
               .as_deref()
               .and_then(|legend| legend.chart_shape_properties.as_deref()),
-          ),
-          chart_area_style: pptx_chart_area_shape_style(
+          )
+          .into(),
+          chart_area_style: chart_area_style(),
+          plot_area_style: powerpoint_plot_area_style(
             import,
             slide,
             chart_resource,
-            chart_resource.chart_space.shape_properties.as_deref(),
-          ),
-          plot_area_style: pptx_chart_area_shape_style(
-            import,
-            slide,
-            chart_resource,
-            chart_resource
-              .chart_space
-              .chart
-              .plot_area
-              .shape_properties
-              .as_deref(),
+            chart_style_id,
+            chart.view_3d.is_none() && chart.series.iter().all(|series| !series.is_3d),
           ),
           floor_style: pptx_chart_area_shape_style(
             import,
@@ -2746,6 +3162,24 @@ fn lower_chart(
     }
   }
 
+  if shared_chart::powerpoint_cartesian_series_all_uncached(&chart_resource.chart_space) {
+    let mut area = lower_chart_area(
+      ChartFrame {
+        x_pt: x,
+        y_pt: y,
+        width_pt: width,
+        height_pt: height,
+      },
+      &chart_area_style(),
+      shared_chart::chart_has_rounded_corners(
+        &chart_resource.chart_space,
+        shared_chart::ChartHostApplication::Presentation,
+      ),
+    );
+    resolve_chart_background_blip_fill(import, slide, chart_resource, &mut area);
+    items.extend(area);
+    return;
+  }
   let paints = chart_data_point_paints(import, slide, chart_resource);
   let texts =
     shared_chart::fixed_output_texts_for_ui_language(&chart_resource.chart_space, ui_language);
@@ -2986,34 +3420,161 @@ struct ChartTextStyleContext<'a> {
   import: &'a PowerPointImport,
   slide: &'a SlidePersist,
   default_properties: Option<&'a c::TextProperties>,
+  font_override: Option<&'a ThemeFontScheme>,
   theme_language: Option<&'a str>,
+  generated_title: bool,
+}
+
+impl ChartTextStyleContext<'_> {
+  fn theme_font(&self, typeface: &str) -> Option<&str> {
+    if self.generated_title {
+      let slide_fonts = self
+        .import
+        .get_theme_for_slide(Some(self.slide))
+        .map(|theme| &theme.font_scheme);
+      return [self.font_override, slide_fonts]
+        .into_iter()
+        .flatten()
+        .find_map(|fonts| {
+          fonts
+            .supplemental_font_for_language(typeface, self.theme_language)
+            .or_else(|| fonts.resolve_font(typeface))
+        });
+    }
+    resolve_theme_font_face(
+      self.import,
+      Some(self.slide),
+      self.font_override,
+      typeface,
+      self.theme_language,
+    )
+  }
+}
+
+fn powerpoint_chart_title_style(
+  mut context: ChartTextStyleContext<'_>,
+  source: Option<&c::Title>,
+  title: Option<&shared_chart::ChartTitleText>,
+  automatic_text: &str,
+) -> TextStyle {
+  context.generated_title = matches!(title, Some(shared_chart::ChartTitleText::Automatic));
+  // The localized placeholder materializes a Japanese or Korean run when
+  // it contains kana or Hangul. Han-only titles retain the authoring script.
+  let language = context
+    .generated_title
+    .then(|| {
+      automatic_text.chars().find_map(|ch| match ch.script() {
+        Script::Hiragana | Script::Katakana => Some("ja-JP"),
+        Script::Hangul => Some("ko-KR"),
+        _ => None,
+      })
+    })
+    .flatten();
+  context.theme_language = language.or(context.theme_language);
+  let rich = source.and_then(chart_title_rich_text);
+  let (context, properties, fallback) = powerpoint_chart_title_defaults(
+    context,
+    source.and_then(|title| title.text_properties.as_deref()),
+    rich,
+  );
+  let mut style = chart_text_style(context, properties, fallback, source);
+  if let Some(language) = language {
+    style.language = Some(Arc::from(language));
+  }
+  style
 }
 
 #[derive(Clone, Copy)]
 struct ChartTextFallback {
+  font_family: Option<&'static str>,
   size_pt: f32,
   bold: bool,
   automatic_title_scale: bool,
 }
 
 const POWERPOINT_CHART_TITLE_FALLBACK: ChartTextFallback = ChartTextFallback {
+  font_family: None,
   size_pt: 18.0,
   bold: true,
   automatic_title_scale: true,
 };
+const POWERPOINT_UNSTYLED_RICH_TITLE_FALLBACK: ChartTextFallback = ChartTextFallback {
+  font_family: Some("Arial"),
+  size_pt: 18.0,
+  bold: false,
+  automatic_title_scale: false,
+};
 const POWERPOINT_CHART_LABEL_FALLBACK: ChartTextFallback = ChartTextFallback {
   // PowerPoint's built-in chart styles use 10 pt for unformatted labels.
   // Chart-space and element text properties override this default.
+  font_family: None,
   size_pt: 10.0,
   bold: false,
   automatic_title_scale: false,
 };
 const POWERPOINT_CHART_AXIS_TITLE_FALLBACK: ChartTextFallback = ChartTextFallback {
+  font_family: None,
   size_pt: 12.0,
   bold: true,
   automatic_title_scale: false,
 };
 const POWERPOINT_AUTOMATIC_CHART_TITLE_SCALE: f32 = 1.2;
+
+fn chart_title_rich_text(title: &c::Title) -> Option<&c::RichText> {
+  match title.chart_text.as_deref()?.chart_text_choice.as_ref()? {
+    c::ChartTextChoice::RichText(rich) => Some(rich),
+    _ => None,
+  }
+}
+
+fn chart_title_rich_defaults(rich: &c::RichText) -> impl Iterator<Item = &a::DefaultRunProperties> {
+  let list = rich.list_style.as_deref();
+  [
+    list.and_then(|style| {
+      style
+        .default_paragraph_properties
+        .as_deref()?
+        .default_run_properties
+        .as_deref()
+    }),
+    list.and_then(|style| {
+      style
+        .level1_paragraph_properties
+        .as_deref()?
+        .default_run_properties
+        .as_deref()
+    }),
+    rich.paragraph.first().and_then(|paragraph| {
+      paragraph
+        .paragraph_properties
+        .as_deref()?
+        .default_run_properties
+        .as_deref()
+    }),
+  ]
+  .into_iter()
+  .flatten()
+}
+
+fn powerpoint_chart_title_defaults<'a>(
+  mut context: ChartTextStyleContext<'a>,
+  properties: Option<&'a c::TextProperties>,
+  rich: Option<&c::RichText>,
+) -> (
+  ChartTextStyleContext<'a>,
+  Option<&'a c::TextProperties>,
+  ChartTextFallback,
+) {
+  if rich.is_some_and(|rich| chart_title_rich_defaults(rich).next().is_none()) {
+    // A rich title without a paragraph default starts with the Office text
+    // body's Arial/18pt style. A direct run can format that text. Even an
+    // empty defRPr enables the chart's automatic title style and txPr.
+    context.default_properties = None;
+    (context, None, POWERPOINT_UNSTYLED_RICH_TITLE_FALLBACK)
+  } else {
+    (context, properties, POWERPOINT_CHART_TITLE_FALLBACK)
+  }
+}
 
 fn chart_text_style(
   context: ChartTextStyleContext<'_>,
@@ -3021,6 +3582,13 @@ fn chart_text_style(
   fallback: ChartTextFallback,
   rich_title: Option<&c::Title>,
 ) -> TextStyle {
+  fn east_asian_typeface(font: Option<&a::EastAsianFont>) -> Option<&str> {
+    font
+      .and_then(|font| font.typeface.as_deref())
+      .filter(|name| !name.is_empty())
+  }
+
+  let rich = rich_title.and_then(chart_title_rich_text);
   let title_has_explicit_size = properties.is_some_and(|properties| {
     properties
       .paragraph
@@ -3028,20 +3596,12 @@ fn chart_text_style(
       .filter_map(|paragraph| paragraph.paragraph_properties.as_deref())
       .filter_map(|paragraph| paragraph.default_run_properties.as_deref())
       .any(|properties| properties.font_size.is_some())
-  }) || rich_title
-    .and_then(|title| title.chart_text.as_deref())
-    .and_then(|text| text.chart_text_choice.as_ref())
-    .and_then(|choice| match choice {
-      c::ChartTextChoice::RichText(rich) => rich.paragraph.first(),
-      _ => None,
-    })
-    .is_some_and(|paragraph| {
-      paragraph
-        .paragraph_properties
-        .as_deref()
-        .and_then(|properties| properties.default_run_properties.as_deref())
-        .is_some_and(|properties| properties.font_size.is_some())
-        || paragraph
+  }) || rich
+    .is_some_and(|rich| chart_title_rich_defaults(rich).any(|p| p.font_size.is_some()))
+    || rich
+      .and_then(|rich| rich.paragraph.first())
+      .is_some_and(|paragraph| {
+        paragraph
           .paragraph_choice
           .iter()
           .any(|choice| match choice {
@@ -3055,12 +3615,13 @@ fn chart_text_style(
               .is_some_and(|properties| properties.font_size.is_some()),
             _ => false,
           })
-    });
+      });
   let mut style = TextStyle {
+    embedded_fonts: context.import.embedded_fonts.clone(),
     font_family: Some(Arc::from(
-      context
-        .import
-        .resolve_theme_font_for_language("+mn-lt", context.theme_language)
+      fallback
+        .font_family
+        .or_else(|| context.theme_font("+mn-lt"))
         .unwrap_or("Liberation Sans"),
     )),
     font_size_pt: fallback.size_pt,
@@ -3068,6 +3629,7 @@ fn chart_text_style(
     use_windows_font_metrics: true,
     ..TextStyle::default()
   };
+  let mut east_asian_font = None;
   for text_properties in [context.default_properties, properties]
     .into_iter()
     .flatten()
@@ -3081,22 +3643,27 @@ fn chart_text_style(
       apply_default_run_properties(
         context.import,
         Some(context.slide),
+        context.font_override,
         default_run_properties,
         &mut style,
       );
+      east_asian_font =
+        east_asian_typeface(default_run_properties.east_asian_font.as_ref()).or(east_asian_font);
     }
   }
-  if let Some(c::ChartTextChoice::RichText(rich)) = rich_title
-    .and_then(|title| title.chart_text.as_deref())
-    .and_then(|text| text.chart_text_choice.as_ref())
+  if let Some(rich) = rich
     && let Some(paragraph) = rich.paragraph.first()
   {
-    if let Some(properties) = paragraph
-      .paragraph_properties
-      .as_deref()
-      .and_then(|properties| properties.default_run_properties.as_deref())
-    {
-      apply_default_run_properties(context.import, Some(context.slide), properties, &mut style);
+    for properties in chart_title_rich_defaults(rich) {
+      apply_default_run_properties(
+        context.import,
+        Some(context.slide),
+        context.font_override,
+        properties,
+        &mut style,
+      );
+      east_asian_font =
+        east_asian_typeface(properties.east_asian_font.as_ref()).or(east_asian_font);
     }
     if let Some(properties) = paragraph
       .paragraph_choice
@@ -3112,6 +3679,7 @@ fn chart_text_style(
       apply_run_common(
         context.import,
         Some(context.slide),
+        context.font_override,
         RunCommon {
           language: properties.language.as_deref(),
           font_size: properties.font_size,
@@ -3130,6 +3698,8 @@ fn chart_text_style(
         },
         &mut style,
       );
+      east_asian_font =
+        east_asian_typeface(properties.east_asian_font.as_ref()).or(east_asian_font);
       if let Some(fill) = properties.run_properties_choice1.as_ref() {
         apply_text_fill(context.import, Some(context.slide), fill, &mut style);
       }
@@ -3139,11 +3709,15 @@ fn chart_text_style(
       }
     }
   }
-  if let Some(typeface) = context
-    .import
-    .resolve_theme_font_for_language("+mn-ea", context.theme_language)
-  {
+  if let Some(typeface) = context.theme_font(east_asian_font.unwrap_or("+mn-ea")) {
     style.east_asia_font_family = Some(Arc::from(typeface));
+  }
+  if style.complex_font_family.is_none() && fallback.font_family.is_none() {
+    let complex_context = ChartTextStyleContext {
+      theme_language: style.language.as_deref().or(context.theme_language),
+      ..context
+    };
+    style.complex_font_family = complex_context.theme_font("+mn-cs").map(Arc::from);
   }
   if fallback.automatic_title_scale
     && !title_has_explicit_size
@@ -3178,6 +3752,114 @@ fn powerpoint_chart_axis_title_style(
   style
 }
 
+fn chart_title_rich_style(
+  context: ChartTextStyleContext<'_>,
+  title_properties: Option<&c::TextProperties>,
+  rich: &c::RichText,
+) -> Option<ChartTitleRichStyle> {
+  let first = rich.paragraph.first()?;
+  let has_paragraph_layout = first
+    .paragraph_properties
+    .as_deref()
+    .is_some_and(|properties| {
+      properties.alignment.is_some()
+        || properties.line_spacing.is_some()
+        || properties.space_before.is_some()
+        || properties.space_after.is_some()
+    });
+  if rich.paragraph.len() == 1 && !has_paragraph_layout && first.paragraph_choice.len() <= 1 {
+    return None;
+  }
+  if rich
+    .paragraph
+    .iter()
+    .flat_map(|paragraph| &paragraph.paragraph_choice)
+    .any(|choice| matches!(choice, a::ParagraphChoice::TextMath(_)))
+  {
+    return None;
+  }
+  let (context, title_properties, fallback) =
+    powerpoint_chart_title_defaults(context, title_properties, Some(rich));
+  let mut base = chart_text_style(context, title_properties, fallback, None);
+  base.font_size_pt = base
+    .drawingml_nominal_font_size_pt
+    .unwrap_or(base.font_size_pt);
+  // PowerPoint's chart title uses the first paragraph's defaults throughout
+  // the body. Direct run properties still apply to their own text.
+  for properties in chart_title_rich_defaults(rich) {
+    apply_default_run_properties(
+      context.import,
+      Some(context.slide),
+      context.font_override,
+      properties,
+      &mut base,
+    );
+  }
+  base.kerning_minimum_size_pt.get_or_insert(12.0);
+  base.ligatures.get_or_insert_with(Default::default);
+  let finish = |mut style: TextStyle| {
+    style.drawingml_nominal_font_size_pt = Some(style.font_size_pt);
+    style.font_size_pt = units::quantize_points_to_office_print_grid(style.font_size_pt);
+    style.apply_drawingml_automatic_escapement(false);
+    style
+  };
+  let paragraphs = rich
+    .paragraph
+    .iter()
+    .map(|paragraph| {
+      let choices = paragraph
+        .paragraph_choice
+        .iter()
+        .map(|choice| {
+          let properties = match choice {
+            a::ParagraphChoice::Run(run) => run.run_properties.as_deref(),
+            a::ParagraphChoice::Field(field) => field.run_properties.as_deref(),
+            a::ParagraphChoice::Break(line_break) => line_break.run_properties.as_deref(),
+            _ => None,
+          }?;
+          let mut style = base.clone();
+          apply_drawingml_run_properties(
+            context.import,
+            Some(context.slide),
+            context.font_override,
+            properties,
+            &mut style,
+          );
+          Some(finish(style))
+        })
+        .collect();
+      let end = paragraph
+        .end_paragraph_run_properties
+        .as_deref()
+        .map(|properties| {
+          let mut style = base.clone();
+          apply_run_common(
+            context.import,
+            Some(context.slide),
+            context.font_override,
+            RunCommon {
+              language: properties.language.as_deref(),
+              font_size: properties.font_size,
+              bold: properties.bold.as_ref().map(|value| value.as_bool()),
+              italic: properties.italic.as_ref().map(|value| value.as_bool()),
+              latin_font: properties.latin_font.as_ref(),
+              east_asian_font: properties.east_asian_font.as_ref(),
+              complex_script_font: properties.complex_script_font.as_ref(),
+              ..RunCommon::default()
+            },
+            &mut style,
+          );
+          finish(style)
+        });
+      ChartTitleParagraphStyle { choices, end }
+    })
+    .collect();
+  Some(ChartTitleRichStyle {
+    default: finish(base),
+    paragraphs,
+  })
+}
+
 fn chart_data_label_host_styles(
   context: ChartTextStyleContext<'_>,
   labels: &[shared_chart::ClusteredColumnDataLabel<'_>],
@@ -3208,6 +3890,7 @@ fn chart_data_label_host_styles(
             apply_default_run_properties(
               context.import,
               Some(context.slide),
+              context.font_override,
               properties,
               &mut style,
             );
@@ -3216,6 +3899,7 @@ fn chart_data_label_host_styles(
             apply_drawingml_run_properties(
               context.import,
               Some(context.slide),
+              context.font_override,
               properties,
               &mut style,
             );
@@ -3242,7 +3926,7 @@ fn display_color_for_chart_series(
   shared_chart::automatic_chart_series_color(
     chart_style_id,
     formatting_index,
-    maximum_formatting_index,
+    shared_chart::AutomaticChartColorRange::IndicesThrough(maximum_formatting_index),
     |token| {
       let mapped = shared_chart::scheme_color_token(color_map, token)?;
       color_scheme
@@ -3525,6 +4209,111 @@ fn pptx_chart_area_shape_style(
   }
 }
 
+fn powerpoint_chart_area_style(
+  import: &PowerPointImport,
+  slide: &SlidePersist,
+  resource: &ChartResource,
+  style_id: u8,
+) -> common::ShapeStyle<'static> {
+  let properties = resource.chart_space.shape_properties.as_deref();
+  let mut style = pptx_chart_area_shape_style(import, slide, resource, properties);
+  let value = match style_id {
+    33..=40 => a::SchemeColorValues::Light1,
+    41..=48 => a::SchemeColorValues::Dark1,
+    _ => return style,
+  };
+  if matches!(style.fill, common::ShapeStyleValue::Unspecified) {
+    style.fill =
+      pptx_chart_theme_fill(import, slide, resource, 1, &chart_scheme_color(value, None));
+  }
+  if style_id <= 40 && !matches!(style.stroke, common::ShapeStyleValue::NoPaint) {
+    let base = pptx_chart_subtle_stroke(
+      import,
+      slide,
+      resource,
+      chart_scheme_color(a::SchemeColorValues::Dark1, Some(75_000)),
+    );
+    style.stroke = pptx_chart_stroke_over_base(
+      &base,
+      style.stroke,
+      properties.and_then(|properties| properties.outline.as_deref()),
+    );
+  }
+  style
+}
+
+fn powerpoint_plot_area_style(
+  import: &PowerPointImport,
+  slide: &SlidePersist,
+  resource: &ChartResource,
+  style_id: u8,
+  planar: bool,
+) -> common::ShapeStyle<'static> {
+  use a::SchemeColorValues::*;
+
+  let chart_space = &resource.chart_space;
+  let properties = chart_space.chart.plot_area.shape_properties.as_deref();
+  let mut style = pptx_chart_area_shape_style(import, slide, resource, properties);
+  if !planar || !matches!(style.fill, common::ShapeStyleValue::Unspecified) {
+    return style;
+  }
+  // ECMA-376 Part 1 §21.2.3.46 Table 3 selects the placeholder for the
+  // theme's subtle fill. PowerPoint leaves styles 1–32 transparent and
+  // suppresses the automatic rectangular fill for pie and 3-D plots.
+  let (value, tint) = match style_id {
+    33..=34 => (Dark1, Some(20_000)),
+    35..=40 => {
+      let accent =
+        [Accent1, Accent2, Accent3, Accent4, Accent5, Accent6][usize::from(style_id - 35)];
+      // MS-ODRAWXML ST_Style applies a tint to the c14 palette only.
+      let tint = matches!(
+        chart_space.chart_space_choice,
+        Some(c::ChartSpaceChoice::C14Style(_))
+      )
+      .then_some(20_000);
+      (accent, tint)
+    }
+    41..=48 => (Dark1, Some(95_000)),
+    _ => return style,
+  };
+  style.fill = pptx_chart_theme_fill(import, slide, resource, 1, &chart_scheme_color(value, tint));
+  style
+}
+
+fn chart_scheme_color(value: a::SchemeColorValues, tint: Option<i32>) -> Color {
+  Color::Scheme(SchemeColor {
+    value,
+    transformations: tint
+      .map(|value| ColorTransformation {
+        kind: ColorTransformationKind::Tint,
+        value: Some(value),
+      })
+      .into_iter()
+      .collect(),
+  })
+}
+
+fn powerpoint_bar_stroke_color(style: u8, index: usize) -> Option<Color> {
+  use a::SchemeColorValues::{Dark1, Light1};
+
+  // ECMA-376 Part 1 §21.2.3.46 Tables 5 and 6 select the placeholder
+  // independently of direct fills. Office uses the Dark1 tint for style 33.
+  let accent = match style {
+    9..=16 => return Some(chart_scheme_color(Light1, None)),
+    33 => return Some(chart_scheme_color(Dark1, Some(92_000))),
+    34 => shared_chart::chart_accent_scheme_color(index),
+    35..=40 => shared_chart::chart_accent_scheme_color(usize::from(style - 35)),
+    _ => return None,
+  };
+  Some(Color::Scheme(SchemeColor {
+    value: accent,
+    transformations: vec![ColorTransformation {
+      kind: ColorTransformationKind::Shade,
+      value: Some(50_000),
+    }],
+  }))
+}
+
 fn powerpoint_chart_automatic_line_width_pt(
   import: &PowerPointImport,
   slide: &SlidePersist,
@@ -3661,6 +4450,7 @@ fn pptx_chart_gradient_fill_with_placeholder(
     ),
   };
   Some(common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -3765,36 +4555,44 @@ fn pptx_automatic_chart_fill_style(
   placeholder: RgbColor,
 ) -> common::ShapeStyleValue<common::Fill<'static>> {
   let index = shared_chart::automatic_chart_data_point_fill_style_index(chart_style_id, is_3d);
+  pptx_chart_theme_fill(
+    import,
+    slide,
+    chart_resource,
+    index,
+    &diagram_rgb_color(placeholder, 1.0),
+  )
+}
+
+fn pptx_chart_theme_fill(
+  import: &PowerPointImport,
+  slide: &SlidePersist,
+  chart_resource: &ChartResource,
+  index: u32,
+  placeholder: &Color,
+) -> common::ShapeStyleValue<common::Fill<'static>> {
   let Some(fill) = chart_format_scheme(import, slide, chart_resource)
     .and_then(|scheme| scheme.get_fill_style(index))
-    .cloned()
   else {
     return common::ShapeStyleValue::Unspecified;
   };
-  let placeholder = diagram_rgb_color(placeholder, 1.0);
-  let fill = fill.with_placeholder_color(Some(placeholder));
   let resolved = match &fill.kind {
     FillKind::None => Some(common::Fill::None),
-    FillKind::Solid(color) => color
-      .as_ref()
-      .or(fill.placeholder_color.as_ref())
-      .and_then(|color| {
-        display_paint_for_chart_color_with_placeholder_policy(
-          import,
-          slide,
-          chart_resource,
-          color,
-          fill.placeholder_color.as_ref(),
-          true,
-        )
-      })
-      .map(|paint| common::Fill::Solid(common_rgb(paint.color, paint.opacity))),
+    FillKind::Solid(color) => display_paint_for_chart_color_with_placeholder_policy(
+      import,
+      slide,
+      chart_resource,
+      color.as_ref().unwrap_or(placeholder),
+      Some(placeholder),
+      true,
+    )
+    .map(|paint| common::Fill::Solid(common_rgb(paint.color, paint.opacity))),
     FillKind::Gradient(gradient) => pptx_chart_gradient_fill_with_placeholder(
       import,
       slide,
       chart_resource,
       gradient,
-      fill.placeholder_color.as_ref(),
+      Some(placeholder),
       true,
     ),
     FillKind::Pattern(pattern) => pptx_chart_pattern_fill_with_placeholder(
@@ -3802,7 +4600,7 @@ fn pptx_automatic_chart_fill_style(
       slide,
       chart_resource,
       pattern,
-      fill.placeholder_color.as_ref(),
+      Some(placeholder),
       true,
     )
     .map(common::Fill::Pattern),
@@ -3822,16 +4620,24 @@ fn pptx_chart_axis_stroke(
   outline: Option<&a::Outline>,
   theme: &common::ShapeStyleValue<common::Stroke<'static>>,
 ) -> common::ShapeStyleValue<common::Stroke<'static>> {
+  let direct = pptx_chart_outline_style(import, slide, chart_resource, outline);
+  pptx_chart_stroke_over_base(theme, direct, outline)
+}
+
+fn pptx_chart_stroke_over_base(
+  base: &common::ShapeStyleValue<common::Stroke<'static>>,
+  direct: common::ShapeStyleValue<common::Stroke<'static>>,
+  outline: Option<&a::Outline>,
+) -> common::ShapeStyleValue<common::Stroke<'static>> {
   use common::ShapeStyleValue::*;
   let Some(outline) = outline else {
-    return theme.clone();
+    return base.clone();
   };
-  let direct = pptx_chart_outline_style(import, slide, chart_resource, Some(outline));
-  let mut pen = match (theme, &direct) {
+  let mut pen = match (base, &direct) {
     (_, NoPaint) => return NoPaint,
     (Paint(base), _) => base.clone(),
     (_, Paint(pen)) => pen.clone(),
-    _ => return direct.resolve_over(theme).clone(),
+    _ => return direct.resolve_over(base).clone(),
   };
   if let Paint(paint) = direct {
     pen.color = paint.color;
@@ -4006,21 +4812,47 @@ fn pptx_chartex_theme(
 #[derive(Default)]
 struct PptxDisplayCache {
   leaf_effects: LeafEffectCache,
-  cropped_pictures: RefCell<HashMap<Bytes, Vec<(ImageCrop, Bytes)>>>,
+  pictures: RefCell<HashMap<Bytes, Vec<(PictureOperation, Bytes)>>>,
+}
+
+#[derive(PartialEq)]
+enum PictureOperation {
+  Crop(ImageCrop),
+  BlipEffects {
+    content_type: Option<String>,
+    effects: Vec<ImageEffect>,
+  },
+}
+
+impl PictureOperation {
+  fn prepare(&self, data: &[u8]) -> Option<Bytes> {
+    let bytes = match self {
+      Self::Crop(crop) => transform_image_data_to_png(data, *crop, false, false),
+      Self::BlipEffects {
+        content_type,
+        effects,
+      } => common::drawingml_image_effects::apply(
+        data,
+        content_type.as_deref(),
+        effects,
+        common::drawingml_image_effects::ImageEffectColorSpace::EmbeddedIcc,
+      ),
+    }?;
+    Some(bytes.into())
+  }
 }
 
 impl PptxDisplayCache {
-  fn cropped_picture(&self, data: &Bytes, crop: ImageCrop) -> Option<Bytes> {
-    // Preserve source and authored rectangle identity even when different crops
-    // round to the same source pixels. Identical references share the encoded
-    // buffer across slides and can reuse one PDF image at export.
-    let mut pictures = self.cropped_pictures.borrow_mut();
-    let crops = pictures.entry(data.clone()).or_default();
-    if let Some((_, bytes)) = crops.iter().find(|(rect, _)| *rect == crop) {
+  fn picture(&self, data: &Bytes, operation: PictureOperation) -> Option<Bytes> {
+    // Keep the authored crop or resolved effects in the source identity.
+    // Repeated placements can then share the encoded bitmap and PDF sampling.
+    let mut pictures = self.pictures.borrow_mut();
+    let versions = pictures.entry(data.clone()).or_default();
+    if let Some((_, bytes)) = versions.iter().find(|(cached, _)| *cached == operation) {
       return Some(bytes.clone());
     }
-    let bytes: Bytes = transform_image_data_to_png(data, crop, false, false)?.into();
-    crops.push((crop, bytes.clone()));
+    let bytes = operation.prepare(data)?;
+    versions.push((operation, bytes.clone()));
     Some(bytes)
   }
 }
@@ -4131,27 +4963,70 @@ fn lower_diagram_contents(
     diagram_bounds,
     fill,
     &mut |shape, request| {
-      let body = diagram_text_body(&shape.text_body);
+      let mut body = diagram_text_body(&shape.text_body);
+      if matches!(
+        request,
+        shared_diagram::DiagramLabelMeasure::WidthFitScale { wrap: false }
+      ) {
+        body.display_properties.word_wrap = false;
+      }
       let frame = diagram_label_frame(shape);
       let font = diagram_label_font(shape);
-      match request {
-        shared_diagram::DiagramLabelMeasure::FitScale { .. } => {
-          Some(diagram_label_scales(context, shape, &body, frame, font.as_ref()).0)
-        }
-        shared_diagram::DiagramLabelMeasure::RequiredHeight => {
-          let insets = frame.insets(&body, shape.font_size_pt);
-          let vertical_padding = shape.height - frame.outer.height_pt + insets[1] + insets[3];
-          let mut content = frame.content(&body, shape.font_size_pt);
-          content.height_pt = content.height_pt.max(16_384.0);
-          let probe = DiagramTextMeasurement {
-            import: context.import,
-            page_index: context.page_index,
+      let measure = |content| {
+        diagram_text_required_size(
+          DiagramTextMeasurement {
+            context,
             frame: content,
             text_body: &body,
             font_reference: font.as_ref(),
             base_font_size_pt: shape.font_size_pt,
-          };
-          diagram_text_required_size(probe, 1.0, 1.0).map(|(_, height)| vertical_padding + height)
+          },
+          1.0,
+          1.0,
+        )
+      };
+      match request {
+        shared_diagram::DiagramLabelMeasure::FitScale { .. } => {
+          Some(diagram_label_scales(context, shape, &body, frame, font.as_ref()).0)
+        }
+        shared_diagram::DiagramLabelMeasure::WidthFitScale { .. } => {
+          let content = frame.content(&body, shape.font_size_pt);
+          let (width, _) = measure(content)?;
+          Some(content.width_pt / width)
+        }
+        shared_diagram::DiagramLabelMeasure::RequiredHeight { font_linked } => {
+          let insets = frame.insets(&body, shape.font_size_pt);
+          let vertical_padding = shape.height - frame.outer.height_pt + insets[1] + insets[3];
+          let mut content = frame.content(&body, shape.font_size_pt);
+          content.height_pt = content.height_pt.max(16_384.0);
+          let (_, mut height) = measure(content)?;
+          if font_linked
+            && let [paragraph] = body.paragraphs.as_slice()
+            && let Some(spacing) = paragraph
+              .paragraph_properties
+              .as_deref()
+              .and_then(|properties| properties.line_spacing.as_deref())
+            && matches!(
+              paragraph_line_spacing(spacing),
+              ParagraphLineSpacing::Percent(0.9)
+            )
+          {
+            // At the default SmartArt spacing, height growth reserves at
+            // least 1.1 em of the paragraph's own font. A descendant can
+            // draw in the secondary font even when margins read the primary.
+            let font_size = paragraph
+              .runs
+              .iter()
+              .filter_map(|run| run.run_properties.as_deref()?.font_size)
+              .max()
+              .or_else(|| paragraph.end_paragraph_run_properties.as_deref()?.font_size)
+              .map(|size| size as f32 / 100.0)
+              .or(shape.font_size_pt);
+            if let Some(font_size) = font_size {
+              height = height.max(1.1 * font_size);
+            }
+          }
+          Some(vertical_padding + height)
         }
       }
     },
@@ -4237,8 +5112,7 @@ fn lower_diagram_contents(
         .and_then(|group| font_sync_scales.get(group).copied())
         .unwrap_or((label.font_scale, label.line_scale));
       lower_diagram_text_body_at_with_style_and_scale(
-        context.import,
-        context.page_index,
+        context,
         label.frame.content(
           &label.text_body,
           diagram_shape.font_size_pt.map(|s| s * font_scale),
@@ -4251,6 +5125,7 @@ fn lower_diagram_contents(
           base_font_size_pt: diagram_shape.font_size_pt,
           font_scale,
           line_scale,
+          measure_only: false,
           shape_order: diagram_shape.text_order,
           shape_rotation_deg: diagram_shape.text_rotation_deg,
           rotation_center: Some(label.frame.center()),
@@ -4367,10 +5242,13 @@ fn lower_diagram_contents(
         };
         // A local camera consumes the authored turn of a solid model. The
         // page path and the camera must use the same model orientation.
+        let frontal_quick_style_gradient = quick_style_fill
+          && scene.is_some_and(is_orthographic_front_plane)
+          && matches!(&fill, common::Fill::Gradient(gradient) if gradient.path.is_none());
         let camera_owns_rotation = layers.uses_local_camera(scene)
           && surface.is_some()
           && !diagram_shape.is_connector
-          && matches!(&fill, common::Fill::Solid(_));
+          && (matches!(&fill, common::Fill::Solid(_)) || frontal_quick_style_gradient);
         if camera_owns_rotation {
           path_rotation = 0.0;
         }
@@ -4408,8 +5286,10 @@ fn lower_diagram_contents(
       layers.shape_effects(
         shape_content_start,
         ShapeEffectRasterContext {
-          import: context.import,
-          slide: context.slide,
+          resources: ShapeEffectResources::Slide {
+            import: context.import,
+            slide: context.slide,
+          },
           fixed_output: context.fixed_output,
           source,
           scene3d: scene,
@@ -4424,6 +5304,7 @@ fn lower_diagram_contents(
           camera_shape_rotation_degrees: diagram_shape.shape_rotation_deg,
           placeholder: placeholder.as_ref(),
           outlined_opaque_fill: None,
+          flat_shadow_clip: None,
           children_source: false,
           picture_path: None,
         },
@@ -4641,10 +5522,52 @@ fn lower_diagram_drawing_shape(
     return;
   };
   let properties = &shape.shape_properties;
+  let style = shape.shape_style.as_deref();
+  let geometry_properties = context
+    .text_nodes
+    .get(shape.model_id.as_str())
+    .map(shared_diagram::CachedTextNode::geometry_properties);
+  let style_label = geometry_properties.and_then(|p| p.presentation_style_label.as_deref());
+  let palette_paint = |channel| {
+    let (color, opacity) = shared_diagram::DiagramPalette::paint(
+      context.colors?,
+      channel,
+      style_label?,
+      geometry_properties,
+      0,
+    );
+    color.map(|color| DisplayPaint {
+      color: pdf_rgb_color(color),
+      opacity,
+    })
+  };
+  let palette_fill = palette_paint(shared_diagram::DiagramPaintChannel::Fill);
+  let format_scheme = slide_theme(context.import, context.slide).map(|theme| &theme.format_scheme);
+  let quick_style = context
+    .styles
+    .zip(style_label)
+    .and_then(|(styles, label)| styles.lookup(label).0);
+  let effect_reference = style.map(|style| style.effect_reference.as_ref());
+  let theme_effect =
+    effect_reference.and_then(|reference| format_scheme?.get_effect_style_source(reference.index));
+  let source = diagram_drawing_effect_source(properties)
+    .or_else(|| theme_effect.and_then(effect_style_source));
+  let effect_placeholder = palette_paint(shared_diagram::DiagramPaintChannel::Effect)
+    .or(palette_fill)
+    .map(|paint| diagram_rgb_color(paint.color, paint.opacity))
+    .or_else(|| {
+      Color::from_effect_reference_choice(effect_reference?.effect_reference_choice.as_ref()?)
+    });
   let rotation = diagram_drawing_shape_rotation(properties);
   let authored_roll = rotation as f32 / 60_000.0;
-  let scene = properties.scene3_d_type.as_deref();
-  let surface = properties.shape3_d_type.as_deref();
+  let scene = properties
+    .scene3_d_type
+    .as_deref()
+    .or_else(|| theme_effect?.scene3_d_type.as_deref());
+  let surface = properties
+    .shape3_d_type
+    .as_deref()
+    .or_else(|| theme_effect?.shape3_d_type.as_deref());
   let camera_owns_rotation = surface.is_some()
     && layers.uses_local_camera(scene)
     && !diagram_shape_has_blip_fill(properties);
@@ -4679,27 +5602,54 @@ fn lower_diagram_drawing_shape(
   layers
     .shapes
     .extend(fill_images.into_iter().map(PageItem::Image));
-  let fill = if !diagram_shape_has_blip_fill(&shape.shape_properties)
-    && !diagram_shape_suppresses_fill(&shape.shape_properties)
-  {
-    {
-      explicit_fill.unwrap_or(common::Fill::Solid(common_rgb(
-        RgbColor {
-          r: 255,
-          g: 255,
-          b: 255,
-        },
-        1.0,
-      )))
-    }
-  } else {
-    common::Fill::None
-  };
-  let stroke = shape
-    .shape_properties
-    .outline
-    .as_deref()
-    .and_then(|outline| diagram_outline(context.import, context.slide, outline, bounds));
+  let fill = explicit_fill
+    .or_else(|| {
+      if properties.shape_properties_choice2.is_some() {
+        return None;
+      }
+      let reference = style?.fill_reference.as_ref();
+      if matches!(reference.index, 0 | 1000) {
+        return None;
+      }
+      let format = format_scheme?;
+      let matrix_fill = format
+        .get_fill_style(reference.index)
+        .or_else(|| format.get_fill_style(quick_style?.fill_reference.index))?;
+      let placeholder = palette_fill
+        .map(|paint| diagram_rgb_color(paint.color, paint.opacity))
+        .or_else(|| Color::from_fill_reference_choice(reference.fill_reference_choice.as_ref()?));
+      diagram_format_matrix_fill(
+        context.import,
+        context.slide,
+        matrix_fill,
+        placeholder.as_ref(),
+        palette_fill,
+        bounds,
+      )
+    })
+    .unwrap_or(common::Fill::None);
+  let line_reference = style.map(|style| style.line_reference.as_ref());
+  let themed_outline = line_reference
+    .and_then(|reference| format_scheme?.get_line_style(reference.index))
+    .and_then(|line| line.source_outline.as_deref());
+  let direct_outline = properties.outline.as_deref();
+  let stroke =
+    common::drawingml_stroke::merge_outlines(themed_outline, direct_outline).and_then(|outline| {
+      let placeholder = line_reference.and_then(|reference| {
+        Color::from_line_reference_choice(reference.line_reference_choice.as_ref()?)
+      });
+      let paint = if direct_outline.is_none_or(|outline| outline.outline_choice1.is_none())
+        && let Some(paint) = palette_paint(shared_diagram::DiagramPaintChannel::Line)
+      {
+        DiagramLinePaint::Palette(common_rgb(paint.color, paint.opacity))
+      } else {
+        DiagramLinePaint::Outline(placeholder.as_ref())
+      };
+      diagram_outline_stroke(context.import, context.slide, &outline, bounds, paint)
+    });
+  let has_shape_paint = layers.shapes.len() > shape_content_start
+    || !matches!(fill, common::Fill::None)
+    || stroke.is_some();
   let path_extrusions = if let Some(geometry) = geometry {
     let (paths, extrusion) = diagram_drawing_shape_path_items(
       properties,
@@ -4726,20 +5676,33 @@ fn lower_diagram_drawing_shape(
   let label_start = layers.labels.len();
   let compatible_line_spacing =
     lower_diagram_drawing_label(context, shape, bounds, transform, layers, summary);
+  // A fill reference of zero can leave a geometry with no painted source.
+  // Its shadow needs a painted label or a visible shape.
+  if !has_shape_paint
+    && layers.labels.len() == label_start
+    && surface.is_none()
+    && scene.is_none()
+    && !layers.has_scene()
+  {
+    return;
+  }
   layers.shape_effects(
     shape_content_start,
     ShapeEffectRasterContext {
-      import: context.import,
-      slide: context.slide,
+      resources: ShapeEffectResources::Slide {
+        import: context.import,
+        slide: context.slide,
+      },
       fixed_output: context.fixed_output,
-      source: diagram_drawing_effect_source(properties),
+      source,
       scene3d: scene,
       shape3d: surface,
       bounds: common_rect(bounds.x, bounds.y, bounds.width, bounds.height),
       rotation_degrees: path_rotation as f32 / 60_000.0,
       camera_shape_rotation_degrees: authored_roll,
-      placeholder: None,
+      placeholder: effect_placeholder.as_ref(),
       outlined_opaque_fill: None,
+      flat_shadow_clip: None,
       children_source: false,
       picture_path: None,
     },
@@ -4871,20 +5834,26 @@ struct DiagramTextLoweringStyle<'a> {
   base_font_size_pt: Option<f32>,
   font_scale: f32,
   line_scale: f32,
+  measure_only: bool,
   shape_order: usize,
   shape_rotation_deg: f32,
   printer_line_origin_pt: Option<f32>,
 }
 
 fn lower_diagram_text_body_at_with_style_and_scale(
-  import: &PowerPointImport,
-  page_index: usize,
+  context: PptxLoweringContext<'_>,
   frame: TextFrame,
   text_body: &TextBody,
   style_inputs: DiagramTextLoweringStyle<'_>,
   mut summary: Option<&mut PptxLayoutSummary>,
   items: &mut Vec<DiagramDrawingTextItem>,
 ) -> f32 {
+  let PptxLoweringContext {
+    import,
+    slide,
+    page_index,
+    ..
+  } = context;
   let frame = frame.on_writing_axes(text_body.display_properties.vertical);
   let mut options = TextLoweringOptions::from_text_body(text_body);
   options.set_diagram_font_cell(text_body);
@@ -4892,23 +5861,26 @@ fn lower_diagram_text_body_at_with_style_and_scale(
   options.fit_whole_words = options.auto_fit == TextAutoFit::Shape;
   options.font_scale = style_inputs.font_scale;
   options.line_scale = style_inputs.line_scale;
+  options.use_nominal_font_size = style_inputs.measure_only;
   options.rotation_center_pt = rotated_text_area_center(frame, options.rotation_deg);
   let mut base_style = text_base_style(
     import,
-    None,
+    Some(slide),
     text_body,
     style_inputs.table_text_style,
     style_inputs.base_font_size_pt,
     style_inputs.shape_rotation_deg,
+    None,
   );
   // Regenerated SmartArt text uses its own 12 pt kerning threshold.
   // Paragraph and run formatting can still override it.
   base_style.kerning_minimum_size_pt = Some(12.0);
-  let mut text_metrics = TextMetrics::new();
+  let mut text_metrics = TextMetrics::for_powerpoint_text(options.compatible_line_spacing);
   let paragraphs = text_body.layout_paragraphs();
   let layout_context = TextBodyLayoutContext {
     import,
-    slide: None,
+    slide: Some(slide),
+    image_resources: None,
     frame,
     base_style: &base_style,
     font_reference: style_inputs.font_reference,
@@ -4921,6 +5893,7 @@ fn lower_diagram_text_body_at_with_style_and_scale(
     &paragraphs,
     text_body.display_properties.anchor,
     &mut text_metrics,
+    PowerPointAdvanceGrid::Printer,
   );
   let estimated_height = prepared_body.height_pt;
   let y_pt = match text_body.display_properties.anchor {
@@ -4933,11 +5906,7 @@ fn lower_diagram_text_body_at_with_style_and_scale(
     a::TextAnchoringTypeValues::Top => frame.y_pt,
   };
 
-  let mut cursor = TextCursor {
-    x_pt: frame.x_pt,
-    y_pt,
-    column_index: 0,
-  };
+  let (mut cursor, anchor_offset_pt) = TextCursor::anchored(frame, y_pt, &options);
   let mut auto_numbering = AutoNumberingState::default();
   for (paragraph_index, (paragraph, prepared)) in
     paragraphs.iter().zip(prepared_body.paragraphs).enumerate()
@@ -4946,8 +5915,7 @@ fn lower_diagram_text_body_at_with_style_and_scale(
     let clipped = lower_paragraph(
       ParagraphLoweringContext {
         import,
-        slide: None,
-        base_style: &base_style,
+        slide: Some(slide),
         options: &options,
         frame,
         shape_hyperlink_url: style_inputs.shape_hyperlink_url,
@@ -4956,6 +5924,7 @@ fn lower_diagram_text_body_at_with_style_and_scale(
         paragraph_count: paragraphs.len(),
         center_offset_pt: prepared_body.center_offset_pt,
         anchored_block: prepared_body.anchored_block,
+        anchor_offset_pt,
       },
       paragraph,
       paragraph_index,
@@ -4967,6 +5936,7 @@ fn lower_diagram_text_body_at_with_style_and_scale(
         text_metrics: &mut text_metrics,
         auto_numbering: &mut auto_numbering,
         stacked: None,
+        word_art: None,
       },
     );
     let order = paragraph
@@ -5011,8 +5981,7 @@ struct DiagramLabel {
 
 #[derive(Clone, Copy)]
 struct DiagramTextMeasurement<'a> {
-  import: &'a PowerPointImport,
-  page_index: usize,
+  context: PptxLoweringContext<'a>,
   frame: TextFrame,
   text_body: &'a TextBody,
   font_reference: Option<&'a FontStyleReference>,
@@ -5146,8 +6115,7 @@ fn diagram_label_scales(
     let measure = |scale| {
       let frame = text_frame.content(text_body, diagram_shape.font_size_pt.map(|s| s * scale));
       let measurement = DiagramTextMeasurement {
-        import: context.import,
-        page_index: context.page_index,
+        context,
         frame,
         text_body,
         font_reference,
@@ -5195,8 +6163,7 @@ fn diagram_text_required_size(
 ) -> Option<(f32, f32)> {
   let mut probe_items = Vec::new();
   let estimated_height = lower_diagram_text_body_at_with_style_and_scale(
-    measurement.import,
-    measurement.page_index,
+    measurement.context,
     measurement.frame,
     measurement.text_body,
     DiagramTextLoweringStyle {
@@ -5206,6 +6173,7 @@ fn diagram_text_required_size(
       base_font_size_pt: measurement.base_font_size_pt,
       font_scale,
       line_scale,
+      measure_only: true,
       shape_order: 0,
       shape_rotation_deg: 0.0,
       rotation_center: None,
@@ -5262,7 +6230,13 @@ fn diagram_model_shape_path_items(
     shape.drawing_paths()?
   };
   if quick_style_fill && let common::Fill::Gradient(gradient) = &mut fill {
-    fit_diagram_linear_gradient_to_paths(gradient, &paths);
+    fit_diagram_page_fixed_gradient(
+      gradient,
+      &paths,
+      bounds,
+      camera_owns_rotation.then_some(shape.shape_rotation_deg),
+      shape.shape_rotation_deg != 0.0 && !camera_owns_rotation,
+    );
   }
   Some(diagram_path_items(bounds, paths, fill, stroke))
 }
@@ -5372,6 +6346,7 @@ fn diagram_text_body(source: &shared_diagram::DiagramTextBody) -> TextBody {
         diagram_synthesized_bullet_indent: paragraph.synthesized_bullet_indent
           && !source.layout_font_fixed,
         level: paragraph.level,
+        default_left_margin_emu: 0,
         placeholder_paragraph_properties: None,
         paragraph_properties: paragraph.paragraph_properties.clone(),
         end_paragraph_run_properties: paragraph.end_paragraph_run_properties.clone(),
@@ -5453,6 +6428,9 @@ fn diagram_quick_style_fill(
   let Some(reference) = shape.style.as_deref().map(|style| &style.fill_reference) else {
     return fallback;
   };
+  if matches!(reference.index, 0 | 1000) {
+    return common::Fill::None;
+  }
   let Some(fill) = slide_theme(context.import, context.slide)
     .and_then(|theme| theme.format_scheme.get_fill_style(reference.index))
   else {
@@ -5466,36 +6444,55 @@ fn diagram_quick_style_fill(
       .as_ref()
       .and_then(Color::from_fill_reference_choice)
   };
+  diagram_format_matrix_fill(
+    context.import,
+    context.slide,
+    fill,
+    placeholder.as_ref(),
+    has_palette_fill.then_some(DisplayPaint { color, opacity }),
+    bounds,
+  )
+  .unwrap_or(fallback)
+}
+
+fn diagram_format_matrix_fill(
+  import: &PowerPointImport,
+  slide: &SlidePersist,
+  fill: &FillProperties,
+  placeholder: Option<&Color>,
+  palette: Option<DisplayPaint>,
+  bounds: shared_diagram::DiagramBounds,
+) -> Option<common::Fill<'static>> {
   let paint = |source: &Color| {
-    // With a palette, PowerPoint replaces fixed solid colors and gradient
-    // stops with the palette color. A phClr stop retains its transforms.
-    if has_palette_fill
+    // Fixed gradient stops take the palette color. A placeholder stop
+    // retains its transforms when the palette provides its base color.
+    if palette.is_some()
       && !matches!(source, Color::Scheme(scheme) if scheme.value == a::SchemeColorValues::PhColor)
     {
-      return Some(DisplayPaint { color, opacity });
+      return palette;
     }
     display_paint_for_optional_slide_with_transform_precision(
-      context.import,
-      Some(context.slide),
+      import,
+      Some(slide),
       source,
-      placeholder.as_ref(),
+      placeholder,
     )
   };
   match &fill.kind {
-    FillKind::None => common::Fill::None,
-    FillKind::Solid(source) => source.as_ref().and_then(paint).map_or(fallback, |p| {
-      common::Fill::Solid(common_rgb(p.color, p.opacity))
-    }),
-    FillKind::Gradient(gradient) => {
-      bounded_gradient_fill(gradient, bounds, paint).unwrap_or(fallback)
-    }
-    FillKind::Pattern(pattern) => common::Fill::Pattern(pattern_fill_for_optional_slide(
-      context.import,
-      Some(context.slide),
+    FillKind::None => Some(common::Fill::None),
+    // A palette supplies the entire solid paint, including its transforms
+    // and opacity. The format-matrix color resolves only without a palette.
+    FillKind::Solid(source) => palette
+      .or_else(|| source.as_ref().and_then(paint))
+      .map(|p| common::Fill::Solid(common_rgb(p.color, p.opacity))),
+    FillKind::Gradient(gradient) => bounded_gradient_fill(gradient, bounds, None, paint),
+    FillKind::Pattern(pattern) => Some(common::Fill::Pattern(pattern_fill_for_optional_slide(
+      import,
+      Some(slide),
       pattern,
-      placeholder.as_ref(),
-    )),
-    _ => fallback,
+      placeholder,
+    ))),
+    _ => None,
   }
 }
 
@@ -5518,24 +6515,6 @@ fn diagram_gradient_fill(
   gradient_fill_for_optional_slide(import, Some(slide), fill, None, bounds)
 }
 
-fn powerpoint_gradient_interpolation(
-  stops: &[common::GradientStop<'_>],
-) -> common::GradientInterpolation {
-  if matches!(stops, [first, last] if first.position == 0.0 && last.position == 1.0
-    && first.color.a == u8::MAX && last.color.a == u8::MAX)
-  {
-    common::GradientInterpolation::PowerPointGammaSigma
-  } else if stops.len() >= 2
-    && stops.iter().any(|s| s.color.a != u8::MAX)
-    && stops.iter().any(|s| s.color.a != 0)
-  {
-    // PowerPoint subdivides translucent color and alpha segments at thirds.
-    common::GradientInterpolation::PowerPointPreset
-  } else {
-    common::GradientInterpolation::LinearSrgb
-  }
-}
-
 fn powerpoint_path_gradient(
   fill: &a::GradientFill,
   path: &a::PathGradientFill,
@@ -5545,7 +6524,18 @@ fn powerpoint_path_gradient(
   let mut path = common::drawingml_gradient::resolve_path_gradient(fill, path, transform);
   let mut interpolation = common::GradientInterpolation::LinearSrgb;
   if path.kind == common::GradientPathKind::Circle {
-    path.transform = common::office_circle_gradient_transform(path.transform);
+    let frame = path.transform;
+    let circle = common::office_circle_gradient_transform(frame);
+    let width = circle.m11.hypot(circle.m12);
+    let height = circle.m21.hypot(circle.m22);
+    if !path.mirror_tile && width > f32::EPSILON && height > f32::EPSILON {
+      // The outer circle encloses the frame. The material's focal rectangle
+      // keeps its authored position and size in that original frame.
+      let x = frame.m11.hypot(frame.m12) / width;
+      let y = frame.m21.hypot(frame.m22) / height;
+      path.fill_to = scale_gradient_focus(path.fill_to, x, y);
+    }
+    path.transform = circle;
     // PowerPoint's two-color radial shading uses one 256-sample gamma/sigma ramp.
     // A third stop retains its authored position, including a mirrored color.
     interpolation = powerpoint_gradient_interpolation(stops);
@@ -5553,26 +6543,25 @@ fn powerpoint_path_gradient(
   (path, interpolation)
 }
 
-fn powerpoint_fixed_output_linear_gradient_interpolation(
-  stops: &mut [common::GradientStop<'_>],
-) -> common::GradientInterpolation {
-  // PowerPoint's opaque two-color brush also represents a mirrored blend.
-  // With matching endpoints it centers the middle color, even when the
-  // authored offset is 35%. Any transparency selects preset interpolation
-  // for both the color plane and the independently exported opacity plane.
-  if let [first, middle, last] = stops
-    && first.position == 0.0
-    && last.position == 1.0
-    && first.color == last.color
-    && first.color.a == u8::MAX
-    && middle.color.a == u8::MAX
-    && middle.position > 0.0
-    && middle.position < 1.0
-  {
-    middle.position = 0.5;
-    return common::GradientInterpolation::PowerPointGammaSigma;
+fn scale_gradient_focus(focus: common::RelativeRect, x: f32, y: f32) -> common::RelativeRect {
+  let rebase = |inset: f32, scale| 0.5 + (inset - 0.5) * scale;
+  common::RelativeRect {
+    left: rebase(focus.left, x),
+    top: rebase(focus.top, y),
+    right: rebase(focus.right, x),
+    bottom: rebase(focus.bottom, y),
   }
-  powerpoint_gradient_interpolation(stops)
+}
+
+fn axis_aligned_gradient_transform(bounds: common::Rect) -> common::Transform {
+  common::Transform {
+    m11: bounds.size.width.0,
+    m12: 0.0,
+    m21: 0.0,
+    m22: bounds.size.height.0,
+    dx: bounds.origin.x,
+    dy: bounds.origin.y,
+  }
 }
 
 fn bounded_fill_for_slide(
@@ -5600,7 +6589,7 @@ fn gradient_fill_for_optional_slide(
   placeholder: Option<&Color>,
   bounds: shared_diagram::DiagramBounds,
 ) -> Option<common::Fill<'static>> {
-  bounded_gradient_fill(fill, bounds, |color| {
+  bounded_gradient_fill(fill, bounds, None, |color| {
     display_paint_for_gradient_stop(import, slide, color, placeholder)
   })
 }
@@ -5608,6 +6597,7 @@ fn gradient_fill_for_optional_slide(
 fn bounded_gradient_fill(
   fill: &a::GradientFill,
   bounds: shared_diagram::DiagramBounds,
+  title_shading_path: Option<common::GradientPath>,
   mut paint_for: impl FnMut(&Color) -> Option<DisplayPaint>,
 ) -> Option<common::Fill<'static>> {
   let mut stops = fill
@@ -5630,40 +6620,44 @@ fn bounded_gradient_fill(
     .collect::<Vec<_>>();
   super::gradient::normalize_powerpoint_gradient_stops(
     &mut stops,
-    matches!(
-      gradient_geometry(fill),
-      a::GradientFillChoice::LinearGradientFill(_)
-    ),
+    title_shading_path.is_none()
+      && matches!(
+        gradient_geometry(fill),
+        a::GradientFillChoice::LinearGradientFill(_)
+      ),
   );
   if stops.is_empty() {
     return None;
   }
   let definition_bounds = common_rect(bounds.x, bounds.y, bounds.width, bounds.height);
-  let (angle_degrees, scaled, path, interpolation) = match gradient_geometry(fill) {
-    a::GradientFillChoice::LinearGradientFill(linear) => (
-      Some(linear.angle.unwrap_or_default() as f32 / 60_000.0),
-      linear.scaled.as_ref().is_some_and(|value| value.as_bool()),
+  let (angle_degrees, scaled, path, interpolation) = if let Some(path) = title_shading_path {
+    (
       None,
-      powerpoint_fixed_output_linear_gradient_interpolation(&mut stops),
-    ),
-    a::GradientFillChoice::PathGradientFill(path) => {
-      let (path, interpolation) = powerpoint_path_gradient(
-        fill,
-        path,
-        common::Transform {
-          m11: bounds.width,
-          m12: 0.0,
-          m21: 0.0,
-          m22: bounds.height,
-          dx: common::Pt(bounds.x),
-          dy: common::Pt(bounds.y),
-        },
-        &stops,
-      );
-      (None, false, Some(path), interpolation)
+      false,
+      Some(path),
+      powerpoint_gradient_interpolation(&stops),
+    )
+  } else {
+    match gradient_geometry(fill) {
+      a::GradientFillChoice::LinearGradientFill(linear) => (
+        Some(linear.angle.unwrap_or_default() as f32 / 60_000.0),
+        linear.scaled.as_ref().is_some_and(|value| value.as_bool()),
+        None,
+        powerpoint_fixed_output_linear_gradient_interpolation(&mut stops),
+      ),
+      a::GradientFillChoice::PathGradientFill(path) => {
+        let (path, interpolation) = powerpoint_path_gradient(
+          fill,
+          path,
+          axis_aligned_gradient_transform(definition_bounds),
+          &stops,
+        );
+        (None, false, Some(path), interpolation)
+      }
     }
   };
   Some(common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -5816,17 +6810,15 @@ fn diagram_drawing_shape_path_items(
   rotation: i32,
   front_brush_roll: Option<f32>,
 ) -> (Vec<common::PathItem<'static>>, Vec<bool>) {
-  if let Some(dsp::ShapePropertiesChoice2::GradientFill(source)) =
-    properties.shape_properties_choice2.as_ref()
-    && let common::Fill::Gradient(gradient) = &mut fill
-    && gradient.path.is_none()
-  {
-    if source
-      .rotate_with_shape
-      .as_ref()
-      .is_none_or(|value| value.as_bool())
-    {
-      if rotation != 0 {
+  if let common::Fill::Gradient(gradient) = &mut fill {
+    let follows_shape = matches!(
+      properties.shape_properties_choice2.as_ref(),
+      Some(dsp::ShapePropertiesChoice2::GradientFill(source))
+        if source.rotate_with_shape.as_ref().is_none_or(|value| value.as_bool())
+    );
+    // An inherited SmartArt brush uses the page axes and the visible path.
+    if follows_shape {
+      if rotation != 0 && gradient.path.is_none() {
         let transform = Affine::rotate_about(
           (f64::from(rotation) / 60_000.0).to_radians(),
           (
@@ -5844,22 +6836,8 @@ fn diagram_drawing_shape_path_items(
           transform_point(end, transform),
         ));
       }
-    } else if let Some(roll) = front_brush_roll.filter(|roll| *roll != 0.0) {
-      let angle = gradient.angle_degrees.unwrap_or_default();
-      let (brush_bounds, to_model) = page_fixed_brush_frame(
-        common_rect(bounds.x, bounds.y, bounds.width, bounds.height),
-        &paths,
-        roll,
-      );
-      let (start, end) = linear_gradient_line(brush_bounds, angle, gradient.scaled);
-      gradient.angle_degrees = Some(angle - roll);
-      gradient.definition_bounds = Some(brush_bounds);
-      gradient.line = Some((
-        transform_point(start, to_model),
-        transform_point(end, to_model),
-      ));
     } else {
-      fit_diagram_linear_gradient_to_paths(gradient, &paths);
+      fit_diagram_page_fixed_gradient(gradient, &paths, bounds, front_brush_roll, rotation != 0);
     }
   }
   diagram_path_items(bounds, paths, fill, stroke)
@@ -5891,19 +6869,55 @@ fn diagram_path_items(
     .unzip()
 }
 
-fn fit_diagram_linear_gradient_to_paths(
+fn fit_diagram_page_fixed_gradient(
   gradient: &mut common::GradientFill<'_>,
   paths: &[common::DrawingPath],
+  bounds: shared_diagram::DiagramBounds,
+  front_brush_roll: Option<f32>,
+  rotated_on_page: bool,
 ) {
-  if gradient.path.is_none()
-    && let Some(bounds) = drawing_paths_bounds(paths, Affine::IDENTITY)
-  {
+  let frame = common_rect(bounds.x, bounds.y, bounds.width, bounds.height);
+  if let Some(path) = &mut gradient.path {
+    if rotated_on_page
+      && path.kind == common::GradientPathKind::Circle
+      && !path.mirror_tile
+      && path.transform
+        == common::office_circle_gradient_transform(axis_aligned_gradient_transform(frame))
+      && bounds.width > f32::EPSILON
+      && bounds.height > f32::EPSILON
+      && let Some(ink) = drawing_paths_bounds(paths, Affine::IDENTITY)
+      && ink.size.width.0 > f32::EPSILON
+      && ink.size.height.0 > f32::EPSILON
+    {
+      // SmartArt holds the focus in page axes. Rebase the resolved circle
+      // onto the rotated outline's bounding rectangle and retain its
+      // authored focus in that rectangle.
+      let fitted = common::office_circle_gradient_transform(axis_aligned_gradient_transform(ink));
+      let x = path.transform.m11 / bounds.width * (ink.size.width.0 / fitted.m11);
+      let y = path.transform.m22 / bounds.height * (ink.size.height.0 / fitted.m22);
+      path.fill_to = scale_gradient_focus(path.fill_to, x, y);
+      path.transform = fitted;
+      gradient.definition_bounds = Some(ink);
+    }
+    return;
+  }
+  let angle = gradient.angle_degrees.unwrap_or_default();
+  if let Some(roll) = front_brush_roll.filter(|roll| *roll != 0.0) {
+    let (brush_bounds, to_model) = page_fixed_brush_frame(frame, paths, roll);
+    let (start, end) = linear_gradient_line(brush_bounds, angle, gradient.scaled);
+    gradient.angle_degrees = Some(angle - roll);
+    gradient.definition_bounds = Some(brush_bounds);
+    gradient.line = Some((
+      transform_point(start, to_model),
+      transform_point(end, to_model),
+    ));
+  } else if let Some(bounds) = drawing_paths_bounds(paths, Affine::IDENTITY) {
     // An unrotated pie sector can occupy only part of its preset frame.
     // PowerPoint fits a page-fixed SmartArt brush to that visible path.
     gradient.definition_bounds = Some(bounds);
     gradient.line = gradient
       .scaled
-      .then(|| linear_gradient_line(bounds, gradient.angle_degrees.unwrap_or_default(), true));
+      .then(|| linear_gradient_line(bounds, angle, true));
   }
 }
 
@@ -5958,15 +6972,19 @@ fn diagram_shape_stroke(
   bounds: shared_diagram::DiagramBounds,
 ) -> Option<common::Stroke<'static>> {
   let reference = shape.style.as_deref().map(|style| &style.line_reference);
-  let theme = reference.and_then(|r| context.import.get_theme_line_style(r.index));
+  let theme = reference.and_then(|reference| {
+    context
+      .import
+      .get_current_theme_ptr()?
+      .format_scheme
+      .get_line_style(reference.index)
+  });
   let direct = shape
     .shape_properties
     .as_deref()
     .and_then(|p| p.outline.as_deref());
   let merged = common::drawingml_stroke::merge_outlines(
-    theme
-      .as_ref()
-      .and_then(|line| line.source_outline.as_deref()),
+    theme.and_then(|line| line.source_outline.as_deref()),
     direct,
   )?;
   // On an unmodified node, linClrLst replaces the theme's visible line paint.
@@ -6279,44 +7297,26 @@ fn diagram_drawing_text_frame(
   parent_transform: DiagramDrawingTransform,
   text_body: &TextBody,
 ) -> DiagramDrawingTextFrame {
+  let apply_insets = |bounds: shared_diagram::DiagramBounds| {
+    DiagramDrawingTextFrame::new(
+      text_body_frame(bounds.x, bounds.y, bounds.width, bounds.height, text_body),
+      bounds.x,
+      bounds.y,
+    )
+  };
   let Some(text_transform) = shape.transform2_d.as_deref() else {
-    return DiagramDrawingTextFrame::new(
-      text_body_frame(
-        shape_bounds.x,
-        shape_bounds.y,
-        shape_bounds.width,
-        shape_bounds.height,
-        text_body,
-      ),
-      shape_bounds.x,
-      shape_bounds.y,
-    );
+    return apply_insets(shape_bounds);
   };
   let Some(text_bounds) = diagram_text_transform_bounds(text_transform, parent_transform) else {
-    return DiagramDrawingTextFrame::new(
-      text_body_frame(
-        shape_bounds.x,
-        shape_bounds.y,
-        shape_bounds.width,
-        shape_bounds.height,
-        text_body,
-      ),
-      shape_bounds.x,
-      shape_bounds.y,
-    );
+    return apply_insets(shape_bounds);
   };
+  if let Some(bounds) =
+    diagram_counter_rotated_home_plate_bounds(shape, text_transform, parent_transform)
+  {
+    return apply_insets(bounds);
+  }
   let Some(preset_bounds) = diagram_preset_text_rectangle(shape, shape_bounds) else {
-    return DiagramDrawingTextFrame::new(
-      text_body_frame(
-        shape_bounds.x,
-        shape_bounds.y,
-        shape_bounds.width,
-        shape_bounds.height,
-        text_body,
-      ),
-      shape_bounds.x,
-      shape_bounds.y,
-    );
+    return apply_insets(shape_bounds);
   };
 
   let offsets = TextDistances {
@@ -6383,6 +7383,40 @@ fn diagram_drawing_text_frame(
     rotation_deg,
     text_distances_100mm,
   }
+}
+
+fn diagram_counter_rotated_home_plate_bounds(
+  shape: &dsp::Shape,
+  text_transform: &dsp::Transform2D,
+  parent_transform: DiagramDrawingTransform,
+) -> Option<shared_diagram::DiagramBounds> {
+  let shape_transform = shape.shape_properties.transform2_d.as_deref()?;
+  let is_half_turn = |rotation: i32| rotation.rem_euclid(360 * 60_000) == 180 * 60_000;
+  if !is_half_turn(shape_transform.rotation?)
+    || !is_half_turn(text_transform.rotation?)
+    || shape_transform.offset != text_transform.offset
+    || shape_transform.extents != text_transform.extents
+    || shape_transform.horizontal_flip != text_transform.horizontal_flip
+    || shape_transform.vertical_flip != text_transform.vertical_flip
+    || !matches!(
+      shape.shape_properties.shape_properties_choice1.as_ref(),
+      Some(dsp::ShapePropertiesChoice::PresetGeometry(preset))
+        if preset.preset == a::ShapeTypeValues::HomePlate
+    )
+  {
+    return None;
+  }
+  // A coincident half-turn txXfrm keeps the label upright, inside the
+  // rotated preset's text rectangle. An independent txXfrm owns its edges.
+  let outer =
+    diagram_text_transform_bounds(text_transform, DiagramDrawingTransform(Affine::IDENTITY))?;
+  let inner = diagram_preset_text_rectangle(shape, outer)?;
+  let x = if shape_transform.horizontal_flip.is_some_and(bool::from) {
+    inner.x
+  } else {
+    outer.x + outer.width - (inner.x - outer.x) - inner.width
+  };
+  Some(parent_transform.apply_bounds(x, inner.y, inner.width, inner.height))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6493,9 +7527,12 @@ fn preset_text_rectangle(
       })
     }
     a::ShapeTypeValues::Chevron
+    | a::ShapeTypeValues::HomePlate
     | a::ShapeTypeValues::PieWedge
     | a::ShapeTypeValues::UpArrow
     | a::ShapeTypeValues::DownArrow
+    | a::ShapeTypeValues::UpArrowCallout
+    | a::ShapeTypeValues::DownArrowCallout
     | a::ShapeTypeValues::LeftArrow
     | a::ShapeTypeValues::LeftRightArrow => {
       let emus_per_point = sdk_units::EMUS_PER_POINT as f64;
@@ -6514,21 +7551,6 @@ fn preset_text_rectangle(
     a::ShapeTypeValues::Pie
     | a::ShapeTypeValues::Rectangle
     | a::ShapeTypeValues::WedgeRectangleCallout => Some(bounds),
-    a::ShapeTypeValues::UpArrowCallout | a::ShapeTypeValues::DownArrowCallout => {
-      let min_size = bounds.width.min(bounds.height);
-      if min_size <= 0.0 || bounds.height <= 0.0 {
-        return None;
-      }
-      let adj3 = guide(2, 25_000.0).clamp(0.0, 100_000.0 * bounds.height / min_size);
-      let q2 = adj3 * min_size / bounds.height;
-      let adj4 = guide(3, 64_977.0).clamp(0.0, 100_000.0 - q2);
-      Some(shared_diagram::DiagramBounds {
-        x: bounds.x,
-        y: bounds.y,
-        width: bounds.width,
-        height: bounds.height * adj4 / 100_000.0,
-      })
-    }
     a::ShapeTypeValues::Hexagon => {
       let min_size = bounds.width.min(bounds.height);
       if min_size <= 0.0 {
@@ -6668,26 +7690,17 @@ fn diagram_shape_has_blip_fill(properties: &dsp::ShapeProperties) -> bool {
   )
 }
 
-fn diagram_shape_suppresses_fill(properties: &dsp::ShapeProperties) -> bool {
-  matches!(
-    properties.shape_properties_choice2.as_ref(),
-    Some(
-      dsp::ShapePropertiesChoice2::NoFill(_)
-        | dsp::ShapePropertiesChoice2::BlipFill(_)
-        | dsp::ShapePropertiesChoice2::GroupFill
-    )
-  )
-}
-
 fn diagram_drawing_effect_source(
   properties: &dsp::ShapeProperties,
 ) -> Option<ShapeEffectSource<'_>> {
   match properties.shape_properties_choice3.as_ref() {
-    Some(dsp::ShapePropertiesChoice3::EffectList(list)) => {
+    Some(dsp::ShapePropertiesChoice3::EffectList(list))
+      if list.as_ref() != &a::EffectList::default() =>
+    {
       Some(ShapeEffectSource::List(list.as_ref()))
     }
     Some(dsp::ShapePropertiesChoice3::EffectDag(dag)) => Some(ShapeEffectSource::Dag(dag.as_ref())),
-    None => None,
+    _ => None,
   }
 }
 
@@ -6830,8 +7843,10 @@ fn lower_diagram_background(
     items,
     start,
     ShapeEffectRasterContext {
-      import: context.import,
-      slide: context.slide,
+      resources: ShapeEffectResources::Slide {
+        import: context.import,
+        slide: context.slide,
+      },
       fixed_output: context.fixed_output,
       source: Some(source),
       scene3d: None,
@@ -6841,6 +7856,7 @@ fn lower_diagram_background(
       camera_shape_rotation_degrees: 0.0,
       placeholder: None,
       outlined_opaque_fill: None,
+      flat_shadow_clip: None,
       children_source: false,
       picture_path: None,
     },
@@ -7205,14 +8221,26 @@ fn lower_picture(
   if shape.size.cx <= 0 || shape.size.cy <= 0 {
     return;
   }
-  let unresolved_external_picture = picture.embed_relationship_id.is_none()
-    && picture.link_relationship_id.is_some()
-    && picture.image_resource.is_none();
-  if picture.empty_blip_fill || unresolved_external_picture {
-    lower_empty_blip_fill_placeholder(shape, offset, locales.ui_language(), items);
-    return;
-  }
   let Some(resource) = picture.image_resource.as_ref() else {
+    let linked = picture.embed_relationship_id.is_none() && picture.link_relationship_id.is_some();
+    if shape.graphic_data.is_none() || picture.empty_blip_fill || linked {
+      let (message, family) = if linked {
+        let resource = crate::localization::office_powerpoint_blocked_linked_image_resource(
+          locales.ui_language(),
+        );
+        (Cow::Borrowed(resource.text), resource.font_family)
+      } else {
+        let missing_part_id = picture
+          .embed_relationship_id
+          .as_deref()
+          .filter(|_| picture.null_embed);
+        crate::localization::drawingml_missing_picture_message(
+          locales.ui_language(),
+          missing_part_id,
+        )
+      };
+      lower_missing_picture_placeholder(shape, offset, fixed_output, &message, family, items);
+    }
     return;
   };
   let frame = TextFrame {
@@ -7231,21 +8259,65 @@ fn lower_picture(
   {
     return;
   }
-  let image_data =
-    image_data_with_blip_effects(import, slide, resource, &picture.blip_choices, None);
+  let custom_geometry = shape.custom_shape_properties.geometry.is_some();
+  let rectangular = match &shape.custom_shape_properties.geometry {
+    None => true,
+    Some(CustomShapeGeometry::Preset(preset)) => preset.preset == a::ShapeTypeValues::Rectangle,
+    Some(CustomShapeGeometry::Custom(_)) => false,
+  };
+  let simple_bitmap = rectangular
+    && shape.scene3d.is_none()
+    && picture.crop == ImageCrop::default()
+    && shape_visual_rotation_degrees(shape) == 0.0
+    && !shape.flip_h
+    && !shape.flip_v
+    && shape.graphic_data.is_none();
+  let metafile_raster = (simple_bitmap && emfsdk::wmf::looks_like_wmf(&resource.data))
+    .then(|| PowerPointMetafileEffectRaster::new(image_frame, fixed_output))
+    .flatten();
+  let image_data = image_data_with_blip_effects(
+    import,
+    slide,
+    resource,
+    &picture.blip_choices,
+    None,
+    metafile_raster,
+    Some(context.cache),
+  );
   let mut data = image_data.data;
   let mut content_type = image_data
     .content_type
     .or_else(|| resource.content_type.clone());
-  let custom_geometry = shape.custom_shape_properties.geometry.is_some();
   // Crop the source pixels before applying xfrm flips to the PDF image matrix.
-  if custom_geometry
-    && crop != ImageCrop::default()
-    && let Some(cropped) = context.cache.cropped_picture(&data, crop)
-  {
-    data = cropped;
-    content_type = Some("image/png".into());
-    crop = ImageCrop::default();
+  if custom_geometry && crop != ImageCrop::default() {
+    let deferred_crop = if rectangular
+      && matches!(
+        fixed_output.raster_dpi,
+        96.0 | units::OFFICE_FIXED_OUTPUT_RASTER_DPI
+      )
+      && shape.scene3d.is_none()
+      && shape.graphic_data.is_none()
+    {
+      match image::guess_format(&data) {
+        Ok(image::ImageFormat::Jpeg) => Some(common::POWERPOINT_CROPPED_JPEG_CONTENT_TYPE),
+        Ok(image::ImageFormat::Png)
+          if fixed_output.raster_dpi == 96.0 && picture.blip_choices.is_empty() =>
+        {
+          Some(common::POWERPOINT_CROPPED_PNG_CONTENT_TYPE)
+        }
+        _ => None,
+      }
+    } else {
+      None
+    };
+    if let Some(source_type) = deferred_crop {
+      // The PDF image policy owns the source window and the sampling grid.
+      content_type = Some(source_type.into());
+    } else if let Some(cropped) = context.cache.picture(&data, PictureOperation::Crop(crop)) {
+      data = cropped;
+      content_type = Some("image/png".into());
+      crop = ImageCrop::default();
+    }
   }
   if !custom_geometry
     && picture.crop == ImageCrop::default()
@@ -7295,14 +8367,16 @@ fn lower_picture(
     metafile_monochrome_dib_palette_override: resource.monochrome_dib_palette_override,
     metafile_background_color: None,
     metafile_external_header: resource.metafile_external_header,
-    metafile_fixed_output_profile: if shape
+    metafile_fixed_output_profile: match shape
       .graphic_data
       .as_ref()
-      .is_some_and(|data| data.ole_object.is_some())
+      .and_then(|data| data.ole_object.as_ref())
     {
-      crate::common::MetafileFixedOutputProfile::PowerPointOlePreview
-    } else {
-      crate::common::MetafileFixedOutputProfile::Default
+      Some(ole) if ole.drawingml_preview => {
+        common::MetafileFixedOutputProfile::PowerPointDrawingMlOlePreview
+      }
+      Some(_) => common::MetafileFixedOutputProfile::PowerPointOlePreview,
+      None => common::MetafileFixedOutputProfile::Default,
     },
     metafile_semantic_text_includes_raster_backdrop: resource
       .metafile_semantic_text_includes_raster_backdrop,
@@ -7317,201 +8391,58 @@ fn lower_picture(
   };
   // A 2-D bitmap sent directly to PDF uses the GDI+ span. A picture material
   // keeps its authored frame until the camera encloses it on the printer.
-  let rectangular = match &shape.custom_shape_properties.geometry {
-    None => true,
-    Some(CustomShapeGeometry::Preset(preset)) => preset.preset == a::ShapeTypeValues::Rectangle,
-    Some(CustomShapeGeometry::Custom(_)) => false,
-  };
-  if rectangular
-    && shape.scene3d.is_none()
-    && picture.crop == ImageCrop::default()
-    && image.rotation_deg == 0.0
-    && !shape.flip_h
-    && !shape.flip_v
-    && shape.graphic_data.is_none()
-  {
-    position_stretched_bitmap(&mut image, slide.size.height_pt, false);
+  if simple_bitmap {
+    if let Some(raster) = metafile_raster
+      && image.content_type.as_deref() == Some(common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE)
+    {
+      raster.position(&mut image, slide.size.height_pt);
+    } else {
+      position_stretched_bitmap(&mut image, slide.size.height_pt, false);
+    }
   }
   items.push(PageItem::Image(image));
 }
 
-fn lower_empty_blip_fill_placeholder(
+fn lower_missing_picture_placeholder(
   shape: &Shape,
   offset: DisplayOffset,
-  ui_language: Option<&str>,
+  fixed_output: PptxFixedOutputProfile,
+  message: &str,
+  font_family: &str,
   items: &mut Vec<PageItem>,
 ) {
-  let frame = TextFrame {
-    x_pt: offset.x_pt(shape.position.x),
-    y_pt: offset.y_pt(shape.position.y),
-    width_pt: offset.width_pt(shape.size.cx),
-    height_pt: offset.height_pt(shape.size.cy),
-  };
-  let inset = MISSING_PICTURE_BORDER_INSET_PT
-    .min(frame.width_pt / 2.0)
-    .min(frame.height_pt / 2.0);
-  let border_frame = TextFrame {
-    x_pt: frame.x_pt + inset,
-    y_pt: frame.y_pt + inset,
-    width_pt: (frame.width_pt - 2.0 * inset).max(0.0),
-    height_pt: (frame.height_pt - 2.0 * inset).max(0.0),
-  };
-  if border_frame.width_pt > 0.0 && border_frame.height_pt > 0.0 {
-    items.push(PageItem::Path(common::PathItem {
-      bounds: transformed_shape_bounds(border_frame, shape),
-      points: Vec::new(),
-      commands: shape_path_commands(shape, border_frame),
-      closed: true,
-      fill: common::Fill::None,
-      stroke: Some(common::Stroke {
-        width: common::Pt(MISSING_PICTURE_BORDER_WIDTH_PT),
-        color: common_rgb(RgbColor { r: 0, g: 0, b: 0 }, 1.0),
-        ..Default::default()
-      }),
-    }));
-  }
-
-  let mut icon_center_x =
-    frame.x_pt + MISSING_PICTURE_ICON_OFFSET_PT + MISSING_PICTURE_ICON_WIDTH_PT / 2.0;
-  let mut icon_center_y =
-    frame.y_pt + MISSING_PICTURE_ICON_OFFSET_PT + MISSING_PICTURE_ICON_HEIGHT_PT / 2.0;
-  let frame_center_x = frame.x_pt + frame.width_pt / 2.0;
-  let frame_center_y = frame.y_pt + frame.height_pt / 2.0;
-  if shape.flip_h {
-    icon_center_x = 2.0 * frame_center_x - icon_center_x;
-  }
-  if shape.flip_v {
-    icon_center_y = 2.0 * frame_center_y - icon_center_y;
-  }
-  let rotation_degrees = shape_visual_rotation_degrees(shape);
-  let rotation_radians = rotation_degrees.to_radians();
-  let cos = rotation_radians.cos();
-  let sin = rotation_radians.sin();
-  let relative_x = icon_center_x - frame_center_x;
-  let relative_y = icon_center_y - frame_center_y;
-  icon_center_x = frame_center_x + relative_x * cos - relative_y * sin;
-  icon_center_y = frame_center_y + relative_x * sin + relative_y * cos;
-
-  items.push(PageItem::Image(ImageItem {
-    x_pt: icon_center_x - MISSING_PICTURE_ICON_WIDTH_PT / 2.0,
-    y_pt: icon_center_y - MISSING_PICTURE_ICON_HEIGHT_PT / 2.0,
-    width_pt: MISSING_PICTURE_ICON_WIDTH_PT,
-    height_pt: MISSING_PICTURE_ICON_HEIGHT_PT,
-    crop: ImageCrop::default(),
-    clip_path: Vec::new(),
-    rotation_deg: rotation_degrees,
+  common::drawingml_missing_picture::MissingPicture {
+    frame: common_rect(
+      offset.x_pt(shape.position.x),
+      offset.y_pt(shape.position.y),
+      offset.width_pt(shape.size.cx),
+      offset.height_pt(shape.size.cy),
+    ),
+    rotation_deg: shape_visual_rotation_degrees(shape),
     flip_horizontal: shape.flip_h,
     flip_vertical: shape.flip_v,
-    data: missing_picture_icon_png(),
-    content_type: Some("image/png".to_string()),
-    blip_compression_state: common::BlipCompressionState::NotApplicable,
-    metafile_monochrome_dib_palette_override: None,
-    metafile_background_color: None,
-    metafile_external_header: None,
-    metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
-    metafile_semantic_text_includes_raster_backdrop: false,
+    screen: fixed_output.raster_dpi == units::CSS_PIXELS_PER_INCH,
+    message,
+    font_family,
     alt_text: shape
       .description
       .clone()
       .or_else(|| shape.title.clone())
       .or_else(|| shape.name.clone()),
     hyperlink_url: shape.hyperlink_url.clone(),
-    floating: false,
-    behind_text: false,
-  }));
-
-  lower_missing_picture_message(frame, shape, ui_language, items);
-}
-
-fn lower_missing_picture_message(
-  frame: TextFrame,
-  shape: &Shape,
-  ui_language: Option<&str>,
-  items: &mut Vec<PageItem>,
-) {
-  let resource = crate::localization::office_powerpoint_blocked_linked_image_resource(ui_language);
-  let family: Arc<str> = Arc::from(resource.font_family);
-  let rotation_deg = shape_visual_rotation_degrees(shape);
-  let style = TextStyle {
-    font_family: Some(Arc::clone(&family)),
-    east_asia_font_family: Some(family),
-    font_size_pt: 1.32,
-    line_vertical_alignment: common::LineVerticalAlignment::Top,
-    use_windows_font_metrics: true,
-    wordprocessingml_font_slots: true,
-    pdf_glyph_outlines: true,
-    rotation_deg,
-    color: RgbColor { r: 0, g: 0, b: 0 },
-    opacity: 1.0,
-    outline_opacity: 1.0,
-    ..TextStyle::default()
-  };
-  let max_width_pt = (frame.width_pt - 5.0).max(0.0);
-  if max_width_pt <= f32::EPSILON {
-    return;
   }
-
-  let mut text_metrics = TextMetrics::new();
-  let mut lines = Vec::new();
-  let mut line = String::new();
-  for character in resource.text.chars() {
-    line.push(character);
-    if line.chars().count() > 1 && text_metrics.measure_text(&line, &style) > max_width_pt {
-      line.pop();
-      lines.push(std::mem::take(&mut line));
-      line.push(character);
-    }
-  }
-  if !line.is_empty() {
-    lines.push(line);
-  }
-
-  let rotation_center_pt = (rotation_deg.abs() > f32::EPSILON).then_some((
-    frame.x_pt + frame.width_pt / 2.0,
-    frame.y_pt + frame.height_pt / 2.0,
-  ));
-  let clip = common_rect(frame.x_pt, frame.y_pt, frame.width_pt, frame.height_pt);
-  for (line_index, text) in lines.into_iter().enumerate() {
-    items.push(PageItem::Text(TextItem {
-      x_pt: frame.x_pt + 3.5,
-      y_pt: frame.y_pt + 0.84 + line_index as f32 * 1.2,
-      line_height_pt: 1.2,
-      drawingml_text_effect_anchor: None,
-      paint_clip: Some(clip),
-      page_culling_bounds: None,
-      discard_if_horizontally_clipped: false,
-      text,
-      style: Box::new(style.clone()),
-      rotation_center_pt,
-      hyperlink_url: None,
-      form_widget_id: None,
-      paragraph_bidi: false,
-      preserve_text_portion: false,
-      pdf_text_segmentation: PdfTextSegmentation::Line,
-      source_path: Vec::new(),
-    }));
-  }
-}
-
-fn missing_picture_icon_png() -> Bytes {
-  static PNG: OnceLock<Bytes> = OnceLock::new();
-  PNG
-    .get_or_init(|| {
-      #[rustfmt::skip]
-      const RGB: [u8; 4 * 5 * 3] = [
-        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
-        128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-        128, 128, 128, 255, 255, 255, 255,   0,   0, 255, 255, 255,
-        128, 128, 128, 255, 204, 204, 255, 255, 255, 255, 255, 255,
-        128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255,
-      ];
-      let mut png = Cursor::new(Vec::new());
-      PngEncoder::new(&mut png)
-        .write_image(&RGB, 4, 5, ColorType::Rgb8.into())
-        .expect("encoding the fixed missing-picture icon cannot fail");
-      Bytes::from(png.into_inner())
-    })
-    .clone()
+  .paint(items, |bounds| {
+    let frame = TextFrame {
+      x_pt: bounds.origin.x.0,
+      y_pt: bounds.origin.y.0,
+      width_pt: bounds.size.width.0,
+      height_pt: bounds.size.height.0,
+    };
+    (
+      transformed_shape_bounds(frame, shape),
+      shape_path_commands(shape, frame),
+    )
+  });
 }
 
 fn lower_shape_hyperlink(shape: &Shape, offset: DisplayOffset, items: &mut Vec<PageItem>) {
@@ -7606,19 +8537,25 @@ fn lower_table(
     let edges = &style.last_row.borders;
     table_style_border_line(context, &edges.top, &edges.top_reference)
   });
-  let mut grid_borders = table_borders::GridBorders::default();
+  let mut grid_borders = table_borders::GridBorders::new(table.rows.len());
   let mut text_items = Vec::new();
-  let mut xs = vec![x0];
-  for width in &table.grid {
-    xs.push(xs.last().unwrap() + offset.width_pt(*width));
+  let column_count = table.grid.len();
+  let mut xs = Vec::with_capacity(column_count + 1);
+  xs.push(x0);
+  for physical_column in 0..column_count {
+    let logical_column = if table.right_to_left {
+      column_count - 1 - physical_column
+    } else {
+      physical_column
+    };
+    xs.push(xs[physical_column] + offset.width_pt(table.grid[logical_column]));
   }
   let mut ys = vec![y0];
   let mut y = y0;
   let max_row = table.rows.len().saturating_sub(1);
   for (row_index, row) in table.rows.iter().enumerate() {
     let row_height = row_heights[row_index];
-    let mut x = x0;
-    for (columns, cell) in row.grid_cells(table.grid.len(), &empty_cell) {
+    for (columns, cell) in row.grid_cells(column_count, &empty_cell) {
       let cell_width = offset.width_pt(table.grid[columns.clone()].iter().sum());
       if !cell.vertical_merge {
         let end_row = row_index
@@ -7627,6 +8564,12 @@ fn lower_table(
         let mut style_part = table_style.map(|style| {
           table_cell_style_part(context, table, style, columns.clone(), row_index..end_row)
         });
+        let physical_columns = if table.right_to_left {
+          column_count - columns.end..column_count - columns.start
+        } else {
+          columns
+        };
+        let x = xs[physical_columns.start];
         let frame = TextFrame {
           x_pt: x,
           y_pt: y,
@@ -7643,8 +8586,15 @@ fn lower_table(
           {
             part.borders.bottom = Some(separator.clone());
           }
-          let borders = table_cell_effective_borders(cell, style_part.as_ref(), &default_edge);
-          grid_borders.cell(row_index..end_row, columns, &borders);
+          let styled_borders = style_part.as_ref().map(|part| &part.borders);
+          grid_borders.cell(
+            row_index..end_row,
+            physical_columns,
+            table.right_to_left,
+            &cell.borders,
+            styled_borders,
+            &default_edge,
+          );
           lower_table_cell(
             context,
             cell,
@@ -7655,7 +8605,9 @@ fn lower_table(
           );
           push_table_border_line(
             context,
-            borders.top_left_to_bottom_right.as_ref(),
+            cell.borders.top_left_to_bottom_right.as_ref().or_else(|| {
+              styled_borders.and_then(|styled| styled.top_left_to_bottom_right.as_ref())
+            }),
             x,
             y,
             x + cell_width,
@@ -7664,7 +8616,9 @@ fn lower_table(
           );
           push_table_border_line(
             context,
-            borders.bottom_left_to_top_right.as_ref(),
+            cell.borders.bottom_left_to_top_right.as_ref().or_else(|| {
+              styled_borders.and_then(|styled| styled.bottom_left_to_top_right.as_ref())
+            }),
             x,
             y + frame.height_pt,
             x + cell_width,
@@ -7673,15 +8627,16 @@ fn lower_table(
           );
         }
       }
-      x += cell_width;
     }
     y += row_height;
     ys.push(y);
   }
   grid_borders.paint(context, &xs, &ys, items);
   let effect_context = ShapeEffectRasterContext {
-    import,
-    slide: context.slide,
+    resources: ShapeEffectResources::Slide {
+      import,
+      slide: context.slide,
+    },
     fixed_output: context.fixed_output,
     source: None,
     placeholder: None,
@@ -7689,6 +8644,7 @@ fn lower_table(
     rotation_degrees: shape_visual_rotation_degrees(shape),
     camera_shape_rotation_degrees: shape.rotation as f32,
     outlined_opaque_fill: None,
+    flat_shadow_clip: None,
     children_source: true,
     scene3d: None,
     shape3d: None,
@@ -7787,7 +8743,10 @@ fn table_display_row_heights(
             width_pt: (width - horizontal_margins).max(0.0),
             height_pt: 0.0,
           };
-          let options = TextLoweringOptions::from_text_body(&body);
+          let options = TextLoweringOptions {
+            table_cell: true,
+            ..TextLoweringOptions::from_text_body(&body)
+          };
           let table_text_style = style.as_ref().map(|style| &style.text);
           let base_style = text_base_style(
             context.import,
@@ -7796,11 +8755,13 @@ fn table_display_row_heights(
             table_text_style,
             None,
             0.0,
+            None,
           );
           estimate_wrapped_text_body_height(
             TextBodyLayoutContext {
               import: context.import,
               slide: Some(context.slide),
+              image_resources: Some(&context.slide.image_resources),
               frame,
               base_style: &base_style,
               font_reference: None,
@@ -8251,34 +9212,6 @@ fn push_pattern_rect(
   }));
 }
 
-fn table_cell_effective_borders(
-  cell: &TableCell,
-  style_part: Option<&TableStylePart>,
-  default_edge: &LineProperties,
-) -> TableCellBorders {
-  let direct = &cell.borders;
-  let style = style_part.map(|part| &part.borders);
-  let edge = |direct: &Option<LineProperties>, styled: Option<&LineProperties>| {
-    Some(direct.as_ref().or(styled).unwrap_or(default_edge).clone())
-  };
-  TableCellBorders {
-    left: edge(&direct.left, style.and_then(|s| s.left.as_ref())),
-    right: edge(&direct.right, style.and_then(|s| s.right.as_ref())),
-    top: edge(&direct.top, style.and_then(|s| s.top.as_ref())),
-    bottom: edge(&direct.bottom, style.and_then(|s| s.bottom.as_ref())),
-    top_left_to_bottom_right: direct
-      .top_left_to_bottom_right
-      .as_ref()
-      .or_else(|| style.and_then(|s| s.top_left_to_bottom_right.as_ref()))
-      .cloned(),
-    bottom_left_to_top_right: direct
-      .bottom_left_to_top_right
-      .as_ref()
-      .or_else(|| style.and_then(|s| s.bottom_left_to_top_right.as_ref()))
-      .cloned(),
-  }
-}
-
 fn push_table_border_line(
   context: PptxLoweringContext<'_>,
   line: Option<&LineProperties>,
@@ -8359,6 +9292,8 @@ fn table_cell_row_span(cell: &TableCell) -> usize {
 struct ShapeEffectText<'a> {
   items: Vec<PageItem>,
   project: bool,
+  frontal_solid_label: bool,
+  solid_label_bounds: Option<common::Rect>,
   front_shadow_only: bool,
   front_shadow_painted: bool,
   compatible_line_spacing: bool,
@@ -8383,35 +9318,86 @@ impl ShapeEffectText<'_> {
   }
 
   fn shadow_recording_bounds(&self) -> Option<KurboRect> {
-    if self.items.is_empty() && self.diagram_labels.is_empty() {
-      return None;
-    }
-    let mut metrics = TextMetrics::new();
-    self
-      .backdrop_items(true)
-      .filter_map(|item| {
-        let PageItem::Text(text) = item else {
-          return None;
-        };
-        if text.text.trim().is_empty() || text.style.semantic_only {
-          return None;
-        }
-        let bounds = powerpoint_padded_run_bounds(text, self.compatible_line_spacing, &mut metrics);
-        let bounds = KurboRect::new(
-          bounds.left_pt.into(),
-          bounds.top_pt.into(),
-          bounds.right_pt.into(),
-          bounds.bottom_pt.into(),
-        );
-        let center = text.rotation_center_pt.unwrap_or((text.x_pt, text.y_pt));
-        let rotation = Affine::rotate_about(
-          f64::from(text.style.rotation_deg).to_radians(),
-          (f64::from(center.0), f64::from(center.1)),
-        );
-        Some(rotation.transform_rect_bbox(bounds))
-      })
-      .reduce(|bounds, next| bounds.union(next))
+    powerpoint_text_shadow_recording_bounds(self.backdrop_items(true), self.compatible_line_spacing)
   }
+}
+
+fn powerpoint_text_shadow_recording_bounds<'a>(
+  items: impl Iterator<Item = &'a PageItem>,
+  compatible_line_spacing: bool,
+) -> Option<KurboRect> {
+  let mut metrics = TextMetrics::new();
+  items
+    .filter_map(|item| {
+      let (text, backdrop) = match item {
+        PageItem::Text(text) => (text, None),
+        PageItem::Group {
+          mask: None,
+          clip: None,
+          transform: None,
+          blend_mode: common::BlendMode::Normal,
+          opacity: 1.0,
+          items,
+        } => {
+          let [PageItem::Image(backdrop), PageItem::Text(text)] = items.as_slice() else {
+            return None;
+          };
+          (text, Some(backdrop))
+        }
+        _ => return None,
+      };
+      if text.text.trim().is_empty() || text.style.semantic_only {
+        return None;
+      }
+      let mut bounds =
+        powerpoint_padded_run_bounds(text, compatible_line_spacing, &mut metrics, None);
+      let style = &text.style;
+      if compatible_line_spacing
+        && !text.paragraph_bidi
+        && uses_arabic_printer_cell(style)
+        && style.semantic_character_advances_pt.is_none()
+        && style.character_spacing_pt == 0.0
+        && style.horizontal_scale.unwrap_or(1.0) == 1.0
+      {
+        // The recorder encloses an RTL run in an LTR paragraph on the
+        // printer grid. The visible span ends at the inner printer edge;
+        // a hanging delimiter extends to the outer edge of the full span.
+        let visible = text.text.trim_end_matches(' ');
+        let visible_advance = metrics.measure_text(visible, style);
+        let printer_advance =
+          powerpoint_printer_edge(metrics.powerpoint_wrap_width_pt(visible, style), f64::floor);
+        bounds.right_pt += printer_advance - visible_advance;
+        if visible.len() != text.text.len() {
+          let full_advance = metrics.measure_text(&text.text, style);
+          let printer_full = powerpoint_printer_edge(
+            metrics.powerpoint_wrap_width_pt(&text.text, style),
+            f64::ceil,
+          );
+          bounds.left_pt += (full_advance - visible_advance) - (printer_full - printer_advance);
+        }
+      }
+      let bounds = KurboRect::new(
+        bounds.left_pt.into(),
+        bounds.top_pt.into(),
+        bounds.right_pt.into(),
+        bounds.bottom_pt.into(),
+      );
+      let center = text.rotation_center_pt.unwrap_or((text.x_pt, text.y_pt));
+      let rotation = Affine::rotate_about(
+        f64::from(text.style.rotation_deg).to_radians(),
+        (f64::from(center.0), f64::from(center.1)),
+      );
+      let bounds = rotation.transform_rect_bbox(bounds);
+      Some(backdrop.map_or(bounds, |image| {
+        // The shape's caster includes the completed character effect. Its
+        // PDF layer separately retains the glyphs and their own backdrop.
+        bounds.union(KurboRect::from_origin_size(
+          (f64::from(image.x_pt), f64::from(image.y_pt)),
+          (f64::from(image.width_pt), f64::from(image.height_pt)),
+        ))
+      }))
+    })
+    .reduce(|bounds, next| bounds.union(next))
 }
 
 fn lower_shape_bounds(
@@ -8421,7 +9407,7 @@ fn lower_shape_bounds(
   content_start_override: Option<usize>,
   label: &mut ShapeEffectText<'_>,
   items: &mut Vec<PageItem>,
-) {
+) -> Option<common::Rect> {
   let PptxLoweringContext {
     import,
     slide,
@@ -8434,14 +9420,24 @@ fn lower_shape_bounds(
     _ => shape.size.cx == 0 || shape.size.cy == 0,
   };
   if empty || shape.size.cx < 0 || shape.size.cy < 0 {
-    return;
+    return None;
   }
 
+  let x_pt = offset.x_pt(shape.position.x);
+  let y_pt = offset.y_pt(shape.position.y);
+  let width_pt = offset.width_pt(shape.size.cx);
+  let height_pt = offset.height_pt(shape.size.cy);
+  let frame = TextFrame {
+    x_pt,
+    y_pt,
+    width_pt,
+    height_pt,
+  };
   let mut shape_fill = shape.legacy_vml_fill.clone().or_else(|| {
     shape
       .actual_fill_properties
       .as_ref()
-      .and_then(|fill| shape_common_fill(import, slide, fill))
+      .and_then(|fill| shape_common_fill(import, slide, shape, fill, frame))
   });
   if shape_fill.is_none()
     && shape.scene3d.is_some()
@@ -8455,16 +9451,6 @@ fn lower_shape_bounds(
     // A transparent shape still supplies the plane for its text.
     shape_fill = Some(common::Fill::None);
   }
-  let x_pt = offset.x_pt(shape.position.x);
-  let y_pt = offset.y_pt(shape.position.y);
-  let width_pt = offset.width_pt(shape.size.cx);
-  let height_pt = offset.height_pt(shape.size.cy);
-  let frame = TextFrame {
-    x_pt,
-    y_pt,
-    width_pt,
-    height_pt,
-  };
   let mut picture_foreground = content_start_override
     .map(|start| items.drain(start..).collect::<Vec<_>>())
     .unwrap_or_default();
@@ -8544,7 +9530,7 @@ fn lower_shape_bounds(
     && !wireframe_source
     && content_start_override.is_none()
   {
-    return;
+    return None;
   }
   let stroke = line.as_ref().map(|line| line.style);
   let effect_dag = shape
@@ -8584,27 +9570,40 @@ fn lower_shape_bounds(
   let effect_source = effect_dag
     .map(ShapeEffectSource::Dag)
     .or_else(|| effect_list.map(ShapeEffectSource::List));
+  let rotation_degrees = shape_visual_rotation_degrees(shape);
+  let outlined_opaque_fill = common_stroke.is_some()
+    && effect_list.is_some_and(|list| list.glow.is_some() || list.outer_shadow.is_some())
+    && shape
+      .actual_fill_properties
+      .as_ref()
+      .is_some_and(|fill| shape_fill_is_opaque(import, slide, fill));
+  let shadow_clip = (outlined_opaque_fill
+    && effect_dag.is_none()
+    && effect_list
+      .and_then(|list| list.outer_shadow.as_ref())
+      .and_then(|shadow| shadow.blur_radius)
+      .is_some_and(|radius| radius.to_emu() > 0)
+    && shape.scene3d.is_none()
+    && shape.shape3d.is_none()
+    && rotation_degrees == 0.0
+    && matches!(shape.custom_shape_properties.geometry.as_ref(),
+      Some(CustomShapeGeometry::Preset(geometry)) if geometry.preset == a::ShapeTypeValues::Rectangle))
+  .then(|| shape_backdrop::outlined_rectangle_shadow_clip(effect_bounds, slide.size))
+  .flatten();
   let effect_context = (effect_source.is_some()
     || shape.scene3d.is_some() && shape.shape3d.is_some())
   .then(|| ShapeEffectRasterContext {
-    import,
-    slide,
+    resources: ShapeEffectResources::Slide { import, slide },
     fixed_output,
     source: effect_source,
     scene3d: shape.scene3d.as_ref(),
     shape3d: shape.shape3d.as_ref(),
     bounds: effect_bounds,
-    rotation_degrees: shape_visual_rotation_degrees(shape),
+    rotation_degrees,
     camera_shape_rotation_degrees: shape.rotation as f32,
     placeholder: None,
-    outlined_opaque_fill: Some(
-      common_stroke.is_some()
-        && effect_list.is_some_and(|list| list.glow.is_some() || list.outer_shadow.is_some())
-        && shape
-          .actual_fill_properties
-          .as_ref()
-          .is_some_and(|fill| shape_fill_is_opaque(import, slide, fill)),
-    ),
+    outlined_opaque_fill: Some(outlined_opaque_fill),
+    flat_shadow_clip: shadow_clip,
     children_source: false,
     picture_path: has_picture_foreground.then_some(shape_path.as_slice()),
   });
@@ -8676,7 +9675,7 @@ fn lower_shape_bounds(
       && let Some(ShapeEffectSource::List(list)) = context.source
       && append_archival_shape_effects(items, shape_content_start, context, list, &shape_path)
     {
-      return;
+      return None;
     }
     if render_shape_effect_raster(
       items,
@@ -8687,7 +9686,7 @@ fn lower_shape_bounds(
       &path_extrusions,
       label,
     ) {
-      return;
+      return shadow_clip;
     }
   }
   let soft_edge_mask = shape
@@ -8802,6 +9801,7 @@ fn lower_shape_bounds(
     reflection,
     legacy_behind_effects,
   );
+  None
 }
 
 fn append_picture_foreground(
@@ -8851,8 +9851,7 @@ enum ShapeEffectSource<'a> {
 
 #[derive(Clone, Copy)]
 struct ShapeEffectRasterContext<'a> {
-  import: &'a PowerPointImport,
-  slide: &'a SlidePersist,
+  resources: ShapeEffectResources<'a>,
   fixed_output: PptxFixedOutputProfile,
   source: Option<ShapeEffectSource<'a>>,
   placeholder: Option<&'a Color>,
@@ -8863,8 +9862,80 @@ struct ShapeEffectRasterContext<'a> {
   camera_shape_rotation_degrees: f32,
   // Source alpha before quantization is available for ordinary authored shapes.
   outlined_opaque_fill: Option<bool>,
+  flat_shadow_clip: Option<common::Rect>,
   children_source: bool,
   picture_path: Option<&'a [common::PathCommand]>,
+}
+
+#[derive(Clone, Copy)]
+enum ShapeEffectResources<'a> {
+  Slide {
+    import: &'a PowerPointImport,
+    slide: &'a SlidePersist,
+  },
+  Page {
+    size: super::slide::SlideSize,
+    target: DrawingmlFixedOutputTarget,
+    extrusion: Option<common::drawingml_3d::Static3dColor>,
+    contour: Option<common::drawingml_3d::Static3dColor>,
+  },
+}
+
+impl<'a> ShapeEffectRasterContext<'a> {
+  fn color_resolver(self) -> Option<PptxImageEffectColorResolver<'a>> {
+    let ShapeEffectResources::Slide { import, slide } = self.resources else {
+      return None;
+    };
+    Some(PptxImageEffectColorResolver {
+      import,
+      slide: Some(slide),
+      chart_resource: None,
+      placeholder_color: self.placeholder,
+    })
+  }
+
+  fn page_size(self) -> super::slide::SlideSize {
+    match self.resources {
+      ShapeEffectResources::Slide { slide, .. } => slide.size,
+      ShapeEffectResources::Page { size, .. } => size,
+    }
+  }
+
+  fn worksheet_clip(self) -> Option<common::Rect> {
+    if let ShapeEffectResources::Page {
+      target: DrawingmlFixedOutputTarget::Worksheet { clip, .. },
+      ..
+    } = self.resources
+    {
+      Some(clip)
+    } else {
+      None
+    }
+  }
+
+  fn worksheet_bevel_geometry(self) -> Option<(common::Rect, f32, Option<KurboRect>)> {
+    if let ShapeEffectResources::Page {
+      target:
+        DrawingmlFixedOutputTarget::Worksheet {
+          clip,
+          zoom,
+          text_ink,
+        },
+      ..
+    } = self.resources
+    {
+      Some((clip, zoom, text_ink))
+    } else {
+      None
+    }
+  }
+
+  fn page_clip(self) -> common::Rect {
+    self.worksheet_clip().unwrap_or_else(|| {
+      let size = self.page_size();
+      common_rect(0.0, 0.0, size.width_pt, size.height_pt)
+    })
+  }
 }
 
 type ShapeEffectOverlays = (
@@ -8878,8 +9949,9 @@ struct PowerPointStatic3dRasterTarget {
   surface_bounds: common::Rect,
   display_bounds: common::Rect,
   printer_size: [i64; 2],
-  /// Small Screen scenes are rendered at printer density before reduction.
-  compact_screen_size: Option<[u32; 2]>,
+  /// Small scenes can render at printer density before fixed-output reduction.
+  compact_output_size: Option<[u32; 2]>,
+  model_density: Option<f32>,
   /// Final page-to-image transform, also used by the flat effect plane.
   page_mapping: common::drawingml_shape_raster::PageToRasterMapping,
   /// Paint, alpha and effect-source coordinates, with pixel-edge origins.
@@ -8893,6 +9965,7 @@ impl PowerPointStatic3dRasterTarget {
     mut self,
     profile: PptxFixedOutputProfile,
     slide_height: f32,
+    keep_full_extent: bool,
   ) -> Self {
     let dpi = profile.raster_dpi;
     if dpi != units::OFFICE_FIXED_OUTPUT_RASTER_DPI && dpi != units::CSS_PIXELS_PER_INCH {
@@ -8900,7 +9973,15 @@ impl PowerPointStatic3dRasterTarget {
     }
     // An ordinary tile ends half an allocated sample inside the printer
     // rectangle. The compact scene already carries its half printer dot.
-    let display = if self.compact_screen_size.is_some() {
+    let display = if keep_full_extent {
+      let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+      common_rect(
+        self.display_bounds.origin.x.0,
+        self.display_bounds.origin.y.0,
+        self.printer_size[0] as f32 * dot,
+        self.printer_size[1] as f32 * dot,
+      )
+    } else if self.compact_output_size.is_some() {
       self.display_bounds
     } else {
       powerpoint_sampled_image_bounds(
@@ -8923,7 +10004,10 @@ impl PowerPointStatic3dRasterTarget {
   }
 
   fn render_density(self, output_density: f32) -> f32 {
-    if self.compact_screen_size.is_some() {
+    if let Some(density) = self.model_density {
+      return density;
+    }
+    if self.compact_output_size.is_some() {
       units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH
     } else {
       output_density
@@ -8950,6 +10034,28 @@ impl PowerPointStatic3dRasterTarget {
         cy * (sy - density) + shift.1 * sy,
       )
   }
+
+  fn with_uniform_model(
+    mut self,
+    camera: common::drawingml_3d::Static3dProjection,
+    frame: common::Rect,
+    output_density: f32,
+    shift: (f32, f32),
+  ) -> (Self, common::drawingml_3d::Static3dProjection) {
+    let density = self.render_density(output_density);
+    let origin = self.surface_bounds.origin;
+    let center = common_point(
+      frame.origin.x.0 + frame.size.width.0 * 0.5,
+      frame.origin.y.0 + frame.size.height.0 * 0.5,
+    );
+    let projection = self.project_uniform_model(camera, center, density, shift);
+    self.mapping.scale_x = density;
+    self.mapping.scale_y = density;
+    self.mapping.translate_x = -origin.x.0 * density;
+    self.mapping.translate_y = -origin.y.0 * density;
+    self.geometry_mapping = self.mapping;
+    (self, projection)
+  }
 }
 
 #[derive(Clone, Copy)]
@@ -8957,14 +10063,17 @@ enum PowerPoint3dViewport {
   PrinterAligned,
   Shape,
   FrontalShape,
+  FrontalPlane,
   Picture,
 }
 
 #[derive(Clone, Copy)]
 enum PowerPoint3dRasterGrid {
+  Worksheet(common::Point),
   Printer,
   Subpixel,
   FrontalShape,
+  FrontalPlane,
 }
 
 enum ProjectedVectorSurface {
@@ -9009,7 +10118,7 @@ impl PowerPoint3dViewport {
       .map(|n| n * dot),
       // PowerPoint takes the inner printer edges of a three-dot guard around
       // vector scenes. Preserve the boundary rule at exact printer coordinates.
-      Self::PrinterAligned | Self::Shape | Self::FrontalShape => [
+      Self::PrinterAligned | Self::Shape | Self::FrontalShape | Self::FrontalPlane => [
         powerpoint_printer_edge(left - dot, f64::ceil),
         powerpoint_printer_edge(top - dot, f64::ceil),
         powerpoint_printer_edge(right + dot, f64::floor),
@@ -9018,7 +10127,9 @@ impl PowerPoint3dViewport {
     };
     let [l, t, r, b] = match self {
       Self::PrinterAligned => printer,
-      Self::Shape | Self::FrontalShape | Self::Picture => [left, top, right, bottom],
+      Self::Shape | Self::FrontalShape | Self::FrontalPlane | Self::Picture => {
+        [left, top, right, bottom]
+      }
     };
     powerpoint_3d_target_from_window(
       common_rect(l, t, r - l, b - t),
@@ -9027,6 +10138,7 @@ impl PowerPoint3dViewport {
       match self {
         Self::Shape | Self::Picture => PowerPoint3dRasterGrid::Subpixel,
         Self::FrontalShape => PowerPoint3dRasterGrid::FrontalShape,
+        Self::FrontalPlane => PowerPoint3dRasterGrid::FrontalPlane,
         Self::PrinterAligned => PowerPoint3dRasterGrid::Printer,
       },
     )
@@ -9060,15 +10172,54 @@ fn picture_camera_paint_bounds(
   ))
 }
 
+#[derive(Clone, Copy)]
+enum ProjectedSolidSource {
+  Shape(f32),
+  FrontalLine(f32),
+  SlidePicture,
+  Worksheet {
+    clip: common::Rect,
+    shift: (f32, f32),
+  },
+}
+
+fn project_paint_bounds(
+  frame: common::Rect,
+  paint: common::Rect,
+  camera: common::drawingml_3d::Static3dProjection,
+  shape: &a::Shape3DType,
+) -> kurbo::Rect {
+  let l = paint.origin.x.0 - frame.origin.x.0;
+  let t = paint.origin.y.0 - frame.origin.y.0;
+  let bounds = common::drawingml_3d::projected_region_output_bounds(
+    camera,
+    shape,
+    frame.size.width.0,
+    frame.size.height.0,
+    common::drawingml_3d::Static3dOutputBounds {
+      left_pt: l,
+      top_pt: t,
+      right_pt: l + paint.size.width.0,
+      bottom_pt: t + paint.size.height.0,
+    },
+  );
+  kurbo::Rect::new(
+    f64::from(frame.origin.x.0 + bounds.left_pt),
+    f64::from(frame.origin.y.0 + bounds.top_pt),
+    f64::from(frame.origin.x.0 + bounds.right_pt),
+    f64::from(frame.origin.y.0 + bounds.bottom_pt),
+  )
+}
+
 /// A projected solid keeps its physical mesh and its bitmap allocation in
 /// different coordinate systems. Enclose the projected paint on the printer,
 /// project the uniformly scaled model, then stretch the result onto that grid.
 fn projected_solid_target(
   frame: common::Rect,
   paint: common::Rect,
-  backdrop: Option<common::Rect>,
+  backdrop: Option<kurbo::Rect>,
   camera: common::drawingml_3d::Static3dProjection,
-  paint_rotation: Option<f32>,
+  source: ProjectedSolidSource,
   shape: &a::Shape3DType,
   density: f32,
 ) -> Option<(
@@ -9080,9 +10231,10 @@ fn projected_solid_target(
   // Orient the painted primitive about its center, then place that center
   // with the shape transform. An asymmetric cloud or one-ended arrow exposes
   // the offset between this center and the logical xfrm center.
-  let shift = paint_rotation
-    .filter(|_| camera.parallel)
-    .map_or((0.0, 0.0), |angle| {
+  let shift = match source {
+    ProjectedSolidSource::Shape(angle) | ProjectedSolidSource::FrontalLine(angle)
+      if camera.parallel =>
+    {
       let x = l + 0.5 * (paint.size.width.0 - frame.size.width.0);
       let y = t + 0.5 * (paint.size.height.0 - frame.size.height.0);
       let (px, py) = common::drawingml_3d::project_local(
@@ -9095,58 +10247,83 @@ fn projected_solid_target(
       );
       let (sin, cos) = angle.to_radians().sin_cos();
       (x * cos - y * sin - px, x * sin + y * cos - py)
-    });
-  let bounds = common::drawingml_3d::projected_region_output_bounds(
+    }
+    ProjectedSolidSource::Worksheet { shift, .. } => shift,
+    _ => (0.0, 0.0),
+  };
+  let mut projected = project_paint_bounds(
+    frame,
+    paint,
     camera.with_viewport_translation_px(shift.0, shift.1),
     shape,
-    frame.size.width.0,
-    frame.size.height.0,
-    common::drawingml_3d::Static3dOutputBounds {
-      left_pt: l,
-      top_pt: t,
-      right_pt: l + paint.size.width.0,
-      bottom_pt: t + paint.size.height.0,
-    },
   );
   let guard = common::drawingml_3d::fixed_output_camera_guard_pt(camera);
-  let mut projected = kurbo::Rect::new(
-    f64::from(frame.origin.x.0 + bounds.left_pt),
-    f64::from(frame.origin.y.0 + bounds.top_pt),
-    f64::from(frame.origin.x.0 + bounds.right_pt),
-    f64::from(frame.origin.y.0 + bounds.bottom_pt),
-  );
-  if let Some(page) = backdrop {
-    projected = projected.union(kurbo::Rect::from_origin_size(
-      (f64::from(page.origin.x.0), f64::from(page.origin.y.0)),
-      (f64::from(page.size.width.0), f64::from(page.size.height.0)),
-    ));
+  if let Some(bounds) = backdrop {
+    projected = projected.union(bounds);
   }
+  let worksheet_clip = match source {
+    ProjectedSolidSource::Worksheet { clip, .. } => Some(clip),
+    _ => None,
+  };
+  let target = fixed_output_camera_target(
+    projected,
+    guard,
+    density,
+    worksheet_clip,
+    matches!(source, ProjectedSolidSource::FrontalLine(_)),
+  )?;
+  Some(target.with_uniform_model(camera, frame, density, shift))
+}
+
+fn fixed_output_camera_target(
+  projected: kurbo::Rect,
+  guard: f32,
+  density: f32,
+  worksheet_clip: Option<common::Rect>,
+  frontal_line: bool,
+) -> Option<PowerPointStatic3dRasterTarget> {
   let left = projected.x0 as f32 - guard;
   let top = projected.y0 as f32 - guard;
   let right = projected.x1 as f32 + guard;
   let bottom = projected.y1 as f32 + guard;
-  let mut target = powerpoint_3d_target_from_window(
+  let mut printer = [
+    powerpoint_printer_edge(left, f64::floor),
+    powerpoint_printer_edge(top, f64::floor),
+    powerpoint_printer_edge(right, f64::ceil),
+    powerpoint_printer_edge(bottom, f64::ceil),
+  ];
+  let (left, top, right, bottom, grid) = if let Some(clip) = worksheet_clip {
+    // Cell edges and the trailing band are already on the printer grid.
+    // Adding them as floats can put an exact edge just beyond its last dot.
+    let x = clip.origin.x.0;
+    let y = clip.origin.y.0;
+    let r = x + clip.size.width.0;
+    let b = y + clip.size.height.0;
+    printer[0] = printer[0].max(units::quantize_points_to_office_print_grid(x));
+    printer[1] = printer[1].max(units::quantize_points_to_office_print_grid(y));
+    printer[2] = printer[2].min(units::quantize_points_to_office_print_grid(r));
+    printer[3] = printer[3].min(units::quantize_points_to_office_print_grid(b));
+    (
+      left.max(x),
+      top.max(y),
+      right.min(r),
+      bottom.min(b),
+      PowerPoint3dRasterGrid::Worksheet(clip.origin),
+    )
+  } else {
+    let grid = if frontal_line {
+      PowerPoint3dRasterGrid::FrontalShape
+    } else {
+      PowerPoint3dRasterGrid::Subpixel
+    };
+    (left, top, right, bottom, grid)
+  };
+  powerpoint_3d_target_from_window(
     common_rect(left, top, right - left, bottom - top),
-    [
-      powerpoint_printer_edge(left, f64::floor),
-      powerpoint_printer_edge(top, f64::floor),
-      powerpoint_printer_edge(right, f64::ceil),
-      powerpoint_printer_edge(bottom, f64::ceil),
-    ],
+    printer,
     density,
-    PowerPoint3dRasterGrid::Subpixel,
-  )?;
-  let center = common_point(
-    frame.origin.x.0 + frame.size.width.0 * 0.5,
-    frame.origin.y.0 + frame.size.height.0 * 0.5,
-  );
-  let projection = target.project_uniform_model(camera, center, density, shift);
-  target.mapping.scale_x = density;
-  target.mapping.scale_y = density;
-  target.mapping.translate_x = -left * density;
-  target.mapping.translate_y = -top * density;
-  target.geometry_mapping = target.mapping;
-  Some((target, projection))
+    grid,
+  )
 }
 
 // The fixed-output device resolves world edges on eighths of a pixel
@@ -9158,6 +10335,83 @@ fn powerpoint_subpixel_edge(edge: f64) -> f64 {
 fn powerpoint_printer_edge(value: f32, rounding: fn(f64) -> f64) -> f32 {
   let printer_dot = f64::from(units::POINTS_PER_INCH) / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
   (rounding(f64::from(value) / printer_dot) * printer_dot) as f32
+}
+
+fn powerpoint_bitmap_overlay_target(
+  bounds: common::Rect,
+  page: super::slide::SlideSize,
+  density: f32,
+) -> Option<(
+  common::Rect,
+  common::Rect,
+  common::drawingml_shape_raster::PageToRasterMapping,
+)> {
+  use common::drawingml_shape_raster::PageToRasterMapping;
+
+  // Native flat overlays round all edges on the printer grid, add one
+  // guard dot and intersect the slide before allocating the bitmap.
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let left = (powerpoint_printer_edge(bounds.origin.x.0, f64::round) - dot).max(0.0);
+  let top = (powerpoint_printer_edge(bounds.origin.y.0, f64::round) - dot).max(0.0);
+  let right = (powerpoint_printer_edge(bounds.origin.x.0 + bounds.size.width.0, f64::round) + dot)
+    .min(page.width_pt);
+  let bottom = (powerpoint_printer_edge(bounds.origin.y.0 + bounds.size.height.0, f64::round)
+    + dot)
+    .min(page.height_pt);
+  let width = right - left;
+  let height = bottom - top;
+  let width_px = (width * density).round() as u32;
+  let height_px = (height * density).round() as u32;
+  if width_px == 0 || height_px == 0 || u64::from(width_px) * u64::from(height_px) > 16_777_216 {
+    return None;
+  }
+  let scale_x = width_px as f32 / width;
+  let scale_y = height_px as f32 / height;
+  Some((
+    common_rect(left, top, width, height),
+    common_rect(
+      left,
+      top,
+      super::chart::chart_bitmap_extent(f64::from(width), width_px),
+      super::chart::chart_bitmap_extent(f64::from(height), height_px),
+    ),
+    PageToRasterMapping {
+      width_px,
+      height_px,
+      scale_x,
+      scale_y,
+      translate_x: -left * scale_x,
+      translate_y: -top * scale_y,
+      text_hinting: None,
+    },
+  ))
+}
+
+fn powerpoint_texture_overlay(
+  items: &[PageItem],
+  context: ShapeEffectRasterContext<'_>,
+  effect: &ImageEffect,
+) -> Option<PageItem> {
+  let [PageItem::Path(path)] = items else {
+    return None;
+  };
+  let (_, bounds, mapping) = powerpoint_bitmap_overlay_target(
+    context.bounds,
+    context.page_size(),
+    context.fixed_output.pixels_per_point(),
+  )?;
+  let image = common::drawingml_shape_raster::rasterize_powerpoint_texture_overlay(
+    path,
+    context.bounds,
+    effect,
+    mapping,
+  )?;
+  shape_effect_image(
+    &image,
+    bounds,
+    Vec::new(),
+    common::POWERPOINT_SHAPE_OVERLAY_BITMAP_CONTENT_TYPE,
+  )
 }
 
 fn powerpoint_3d_target_from_window(
@@ -9178,25 +10432,34 @@ fn powerpoint_3d_target_from_window(
   // at 200 DPI), including for negative page coordinates.
   let dpi = (scale * f64::from(units::POINTS_PER_INCH)).round();
   let dots = |pt: f32| (f64::from(pt) / printer_dot).round();
-  let device_edge = |pt: f32| {
-    let edge = dots(pt) * dpi / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
+  let device_edge = |pt: f32, origin: f32| {
+    let edge = (dots(pt) - dots(origin)) * dpi / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
     match grid {
-      PowerPoint3dRasterGrid::Printer => edge,
-      PowerPoint3dRasterGrid::Subpixel | PowerPoint3dRasterGrid::FrontalShape => {
-        powerpoint_subpixel_edge(edge)
-      }
+      PowerPoint3dRasterGrid::Worksheet(_) | PowerPoint3dRasterGrid::Printer => edge,
+      PowerPoint3dRasterGrid::Subpixel
+      | PowerPoint3dRasterGrid::FrontalShape
+      | PowerPoint3dRasterGrid::FrontalPlane => powerpoint_subpixel_edge(edge),
     }
   };
-  let mut width = device_edge(right).ceil() - device_edge(left).floor();
-  let mut height = device_edge(bottom).ceil() - device_edge(top).floor();
+  let origin = match grid {
+    PowerPoint3dRasterGrid::Worksheet(origin) => origin,
+    _ => common_point(0.0, 0.0),
+  };
+  let mut width = device_edge(right, origin.x.0).ceil() - device_edge(left, origin.x.0).floor();
+  let mut height = device_edge(bottom, origin.y.0).ceil() - device_edge(top, origin.y.0).floor();
   let printer_size = [dots(right) - dots(left), dots(bottom) - dots(top)];
-  let compact = matches!(grid, PowerPoint3dRasterGrid::FrontalShape)
-    && dpi == f64::from(units::CSS_PIXELS_PER_INCH)
-    && width.min(height) < 50.0;
-  let (inset, compact_screen_size) = if compact {
-    // A small Screen scene uses the printer rectangle with a half-dot
-    // terminal inset. GFX renders the full printer grid, then reduces the
-    // composed scene to whole Screen samples on both axes.
+  let compact = width.min(height) < 50.0
+    && match grid {
+      PowerPoint3dRasterGrid::FrontalShape => dpi == f64::from(units::CSS_PIXELS_PER_INCH),
+      PowerPoint3dRasterGrid::FrontalPlane => {
+        dpi == f64::from(units::CSS_PIXELS_PER_INCH)
+          || dpi == f64::from(units::OFFICE_FIXED_OUTPUT_RASTER_DPI)
+      }
+      _ => false,
+    };
+  let (inset, compact_output_size) = if compact {
+    // GFX realizes the half-dot printer rectangle first, then reduces it
+    // to whole output samples. Print contours cross this branch at 50 pixels.
     let output = printer_size.map(|dots| {
       ((dots - 0.5) * dpi / f64::from(units::OFFICE_FIXED_OUTPUT_DPI))
         .floor()
@@ -9204,6 +10467,8 @@ fn powerpoint_3d_target_from_window(
     });
     [width, height] = printer_size;
     ((printer_dot * 0.5) as f32, Some(output))
+  } else if matches!(grid, PowerPoint3dRasterGrid::Worksheet(_)) {
+    (0.0, None)
   } else {
     (0.5 / pixels_per_point, None)
   };
@@ -9235,7 +10500,8 @@ fn powerpoint_3d_target_from_window(
   Some(PowerPointStatic3dRasterTarget {
     surface_bounds,
     display_bounds,
-    compact_screen_size,
+    compact_output_size,
+    model_density: None,
     printer_size: printer_size.map(|dots| dots as i64),
     page_mapping: mapping,
     mapping,
@@ -9338,7 +10604,7 @@ fn append_archival_shape_effects(
     && list.soft_edge.is_none()
     && !contour.is_empty())
   .then(|| {
-    let page = context.slide.size;
+    let page = context.page_size();
     let mut commands = common::drawingml_geometry::rectangle_path_commands(common_rect(
       0.0,
       0.0,
@@ -9433,18 +10699,18 @@ fn finish_shape_effect_raster(
 }
 
 fn resolved_shape_effects(
-  source: Option<ShapeEffectSource<'_>>,
-  resolver: &PptxImageEffectColorResolver<'_>,
+  context: ShapeEffectRasterContext<'_>,
+  resolver: Option<&PptxImageEffectColorResolver<'_>>,
 ) -> common::drawingml_image_effects::ImageEffectContainer {
-  match source {
-    Some(ShapeEffectSource::Resolved(effects)) => effects.clone(),
-    Some(ShapeEffectSource::List(list)) => {
+  let mut effects = match (context.source, resolver) {
+    (Some(ShapeEffectSource::Resolved(effects)), _) => effects.clone(),
+    (Some(ShapeEffectSource::List(list)), Some(resolver)) => {
       common::drawingml_image_effects::from_effect_list(list, None, resolver)
     }
-    Some(ShapeEffectSource::Dag(dag)) => {
+    (Some(ShapeEffectSource::Dag(dag)), Some(resolver)) => {
       common::drawingml_image_effects::from_effect_dag(dag, None, resolver)
     }
-    Some(ShapeEffectSource::Table(effect)) => match effect {
+    (Some(ShapeEffectSource::Table(effect)), Some(resolver)) => match effect {
       a::TablePropertiesChoice2::EffectList(list) => {
         common::drawingml_image_effects::from_effect_list(list, None, resolver)
       }
@@ -9452,11 +10718,18 @@ fn resolved_shape_effects(
         common::drawingml_image_effects::from_effect_dag(dag, None, resolver)
       }
     },
-    None => common::drawingml_image_effects::ImageEffectContainer {
+    _ => common::drawingml_image_effects::ImageEffectContainer {
       kind: common::drawingml_image_effects::ImageEffectContainerKind::Sibling,
       effects: Vec::new(),
     },
+  };
+  if context.fixed_output.forbids_transparency {
+    apply_powerpoint_archival_effects(
+      &mut effects,
+      context.scene3d.is_none() && context.shape3d.is_none(),
+    );
   }
+  effects
 }
 
 fn finish_shape_effect_raster_with_projection(
@@ -9474,6 +10747,65 @@ fn finish_shape_effect_raster_with_projection(
     &[],
     &mut ShapeEffectText::default(),
   )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DrawingmlFixedOutputTarget {
+  Worksheet {
+    clip: common::Rect,
+    zoom: f32,
+    text_ink: Option<KurboRect>,
+  },
+  PresentationChart,
+}
+
+pub(crate) struct DrawingmlFixedOutputShape<'a> {
+  pub(crate) size: common::Size,
+  pub(crate) target: DrawingmlFixedOutputTarget,
+  pub(crate) bounds: common::Rect,
+  pub(crate) raster_dpi: u32,
+  pub(crate) rotation_degrees: f32,
+  pub(crate) camera_shape_rotation_degrees: f32,
+  pub(crate) picture_path: Option<&'a [common::PathCommand]>,
+  pub(crate) scene: Option<(&'a a::Scene3DType, &'a a::Shape3DType)>,
+  pub(crate) effects: &'a common::drawingml_image_effects::ImageEffectContainer,
+  pub(crate) extrusion: Option<common::drawingml_3d::Static3dColor>,
+  pub(crate) contour: Option<common::drawingml_3d::Static3dColor>,
+}
+
+pub(crate) fn render_drawingml_fixed_output_shape(
+  items: &mut Vec<PageItem>,
+  content_start: usize,
+  shape: DrawingmlFixedOutputShape<'_>,
+) -> bool {
+  let context = ShapeEffectRasterContext {
+    resources: ShapeEffectResources::Page {
+      size: super::slide::SlideSize {
+        width_pt: shape.size.width.0,
+        height_pt: shape.size.height.0,
+      },
+      target: shape.target,
+      extrusion: shape.extrusion,
+      contour: shape.contour,
+    },
+    fixed_output: PptxFixedOutputProfile {
+      raster_dpi: shape.raster_dpi as f32,
+      forbids_transparency: false,
+    },
+    source: (!shape.effects.effects.is_empty())
+      .then_some(ShapeEffectSource::Resolved(shape.effects)),
+    scene3d: shape.scene.map(|(scene, _)| scene),
+    shape3d: shape.scene.map(|(_, solid)| solid),
+    bounds: shape.bounds,
+    rotation_degrees: shape.rotation_degrees,
+    camera_shape_rotation_degrees: shape.camera_shape_rotation_degrees,
+    placeholder: None,
+    outlined_opaque_fill: None,
+    flat_shadow_clip: None,
+    children_source: false,
+    picture_path: shape.picture_path,
+  };
+  finish_shape_effect_raster_with_projection(items, content_start, context, None)
 }
 
 fn render_shape_effect_raster(
@@ -9506,12 +10838,6 @@ fn render_shape_effect_raster(
   if items.len() <= content_start {
     return false;
   }
-  let resolver = PptxImageEffectColorResolver {
-    import: context.import,
-    slide: Some(context.slide),
-    chart_resource: None,
-    placeholder_color: context.placeholder,
-  };
   let fixed_effect_list = match context.source {
     Some(
       ShapeEffectSource::List(_)
@@ -9522,16 +10848,19 @@ fn render_shape_effect_raster(
     }
     _ => false,
   };
-  let mut effects = resolved_shape_effects(context.source, &resolver);
+  let flat_leaf_effect_list = fixed_effect_list
+    && !context.children_source
+    && context.scene3d.is_none()
+    && context.shape3d.is_none();
+  let resolver = context.color_resolver();
+  let mut effects = resolved_shape_effects(context, resolver.as_ref());
   if context.fixed_output.forbids_transparency
     && context.scene3d.is_none()
     && context.shape3d.is_none()
+    && effects.is_identity()
   {
-    apply_powerpoint_archival_effects(&mut effects);
-    if effects.is_identity() {
-      // Keep the original clip, samples, text and tags for an unchanged source.
-      return true;
-    }
+    // Keep the original clip, samples, text and tags for an unchanged source.
+    return true;
   }
   // A camera on a flat surface preserves the soft edge. A bevel with
   // nonzero height, extrusion, contour or wireframe replaces the 2D edge.
@@ -9545,10 +10874,7 @@ fn render_shape_effect_raster(
   if effects.effects.is_empty() && (context.scene3d.is_none() || context.shape3d.is_none()) {
     return false;
   }
-  if context.scene3d.is_none()
-    && context.shape3d.is_none()
-    && fixed_effect_list
-    && !context.children_source
+  if flat_leaf_effect_list
     && let Some(image) = shape_backdrop::BackdropLayer::flat_reflection(
       &items[content_start..],
       &label.items,
@@ -9559,16 +10885,12 @@ fn render_shape_effect_raster(
     items.insert(content_start, image);
     return true;
   }
-  common::drawingml_image_effects::rotate_container_with_shape(
-    &mut effects,
-    context.rotation_degrees,
-  );
   let extrusion_color = context
     .shape3d
     .and_then(|shape| shape.extrusion_color.as_deref())
     .and_then(|color| color.extrusion_color_choice.as_ref())
     .and_then(Color::from_extrusion_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
+    .and_then(|color| resolver.as_ref()?.resolve(Some(color)))
     .map(|color| common::drawingml_3d::Static3dColor {
       color: color.color,
       alpha: color.alpha,
@@ -9578,11 +10900,17 @@ fn render_shape_effect_raster(
     .and_then(|shape| shape.contour_color.as_deref())
     .and_then(|color| color.contour_color_choice.as_ref())
     .and_then(Color::from_contour_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
+    .and_then(|color| resolver.as_ref()?.resolve(Some(color)))
     .map(|color| common::drawingml_3d::Static3dColor {
       color: color.color,
       alpha: color.alpha,
     });
+  let (extrusion_color, contour_color) = match context.resources {
+    ShapeEffectResources::Page {
+      extrusion, contour, ..
+    } => (extrusion, contour),
+    ShapeEffectResources::Slide { .. } => (extrusion_color, contour_color),
+  };
   let cache_key = cache.and_then(|_| {
     shape_effect_cache::LeafEffectKey::new(
       &items[content_start..],
@@ -9598,12 +10926,25 @@ fn render_shape_effect_raster(
   {
     return true;
   }
-  if fixed_effect_list
-    && !context.children_source
-    && context.scene3d.is_none()
-    && context.shape3d.is_none()
-    && let Some(radius) = common::drawingml_image_effects::standalone_soft_edge_radius(&effects)
-    && let Some(image) = shape_backdrop::flat_soft_edge(&items[content_start..], context, radius)
+  if flat_leaf_effect_list
+    && render_double_preset_shadow(items, content_start, context, &effects, label)
+  {
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+      cache.store(key, &items[content_start..], label.front_shadow_painted);
+    }
+    return true;
+  }
+  if flat_leaf_effect_list
+    && let Some(effect) = common::drawingml_image_effects::standalone_shape_effect(&effects)
+    && let Some(image) = match effect {
+      ImageEffect::SoftEdge(radius) if *radius > 0.0 => {
+        shape_backdrop::flat_soft_edge(&items[content_start..], context, *radius)
+      }
+      ImageEffect::FillOverlay { .. } => {
+        powerpoint_texture_overlay(&items[content_start..], context, effect)
+      }
+      _ => None,
+    }
   {
     items.truncate(content_start);
     items.push(image);
@@ -9612,19 +10953,12 @@ fn render_shape_effect_raster(
     }
     return true;
   }
+  common::drawingml_image_effects::rotate_container_with_shape(
+    &mut effects,
+    context.rotation_degrees,
+  );
   let simple_glow =
     simple_shape_glow(&effects).filter(|_| context.scene3d.is_none() && context.shape3d.is_none());
-  let simple_glow_pixels_per_point = simple_glow.as_ref().and_then(|effect| {
-    let ImageEffect::Glow { radius_px, .. } = effect else {
-      return None;
-    };
-    let radius_pt = *radius_px * units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH;
-    Some(
-      context
-        .fixed_output
-        .simple_shape_glow_pixels_per_point(radius_pt),
-    )
-  });
   let mut behind_effects = fixed_effect_list
     .then(|| shape_behind_effects(&effects))
     .flatten()
@@ -9656,6 +10990,59 @@ fn render_shape_effect_raster(
     .cloned()
     .map(common_display_item)
     .collect::<Vec<_>>();
+  let bitmap_overlay_clip = if context.scene3d.is_none()
+    && context.shape3d.is_none()
+    && !context.children_source
+    && matches!(
+      common::drawingml_image_effects::standalone_shape_effect(&effects),
+      Some(ImageEffect::FillOverlay { .. })
+    ) {
+    // The original bitmap and its overlay share the shape silhouette. A
+    // zero-opacity tile still receives the overlay inside this boundary.
+    match display_items.as_slice() {
+      [common::DisplayItem::Path(path)]
+        if path.closed
+          && path.stroke.is_none()
+          && matches!(path.fill, common::Fill::Texture(_)) =>
+      {
+        Some(path.commands.clone())
+      }
+      [common::DisplayItem::Image(first), rest @ ..]
+        if !first.clip_path.is_empty()
+          && rest.iter().all(|item| {
+            matches!(item, common::DisplayItem::Image(tile) if tile.clip_path == first.clip_path)
+          }) =>
+      {
+        Some(first.clip_path.clone())
+      }
+      _ => None,
+    }
+  } else {
+    None
+  };
+  if let Some(glow) = simple_glow.as_ref().filter(|_| !context.children_source) {
+    let pen = simple_glow_pen_allowance_pt(&display_items);
+    let paint = common_rect(
+      context.bounds.origin.x.0 - pen,
+      context.bounds.origin.y.0 - pen,
+      context.bounds.size.width.0 + 2.0 * pen,
+      context.bounds.size.height.0 + 2.0 * pen,
+    );
+    let Some((bitmap, bounds)) =
+      powerpoint_glow_bitmap(&display_items, paint, context.fixed_output, glow.clone())
+    else {
+      return false;
+    };
+    let clip = simple_shape_glow_exclusion_clip_path(&display_items, bounds);
+    let Some(backdrop) = shape_effect_image(&bitmap, bounds, clip, "image/png") else {
+      return false;
+    };
+    items.insert(content_start, backdrop);
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+      cache.store(key, &items[content_start..], false);
+    }
+    return true;
+  }
   let authored_camera = |scene: &a::Scene3DType| {
     member_projection.unwrap_or_else(|| {
       common::drawingml_3d::camera_projection(scene, context.camera_shape_rotation_degrees)
@@ -9665,6 +11052,13 @@ fn render_shape_effect_raster(
   // preserves the front material. Realize that turn on the painted path to
   // retain the frontal bevel and the tight printer-aligned surface.
   let identity_effects = effects.effects.is_empty() || effects.is_identity();
+  let chart_surface = matches!(
+    context.resources,
+    ShapeEffectResources::Page {
+      target: DrawingmlFixedOutputTarget::PresentationChart,
+      ..
+    }
+  );
   let rolled_face = leaf_scene.zip(context.shape3d).and_then(|(scene, shape)| {
     if scene.backdrop.is_some() || context.picture_path.is_some() || context.rotation_degrees != 0.0
     {
@@ -9674,8 +11068,15 @@ fn render_shape_effect_raster(
     if roll.abs() <= 1.0e-5 {
       return None;
     }
-    let bare_bevel = identity_effects && common::drawingml_3d::shape_has_bevel_height(shape);
-    let flat_with_page_shadow = !common::drawingml_3d::shape_has_physical_surface(shape)
+    let has_bevel = common::drawingml_3d::shape_has_bevel_height(shape);
+    let bare_bevel = identity_effects && has_bevel;
+    let beveled_face = has_bevel
+      && shape
+        .extrusion_height
+        .is_none_or(|depth| depth.to_emu() == 0)
+      && common::drawingml_3d::contour_width_pt(shape) == 0.0;
+    let front_face_with_page_shadow = (beveled_face
+      || !common::drawingml_3d::shape_has_physical_surface(shape))
       && fixed_effect_list
       && common::drawingml_image_effects::unchanged_foreground_backdrop(&effects).is_some_and(
         |backdrop| {
@@ -9688,7 +11089,7 @@ fn render_shape_effect_raster(
           ) && common::drawingml_image_effects::simple_outer_shadow_translation(&backdrop).is_some()
         },
       );
-    if !bare_bevel && !flat_with_page_shadow {
+    if !bare_bevel && !front_face_with_page_shadow {
       return None;
     }
     let turn = shape_rotation_about_center(context.bounds, roll);
@@ -9757,11 +11158,6 @@ fn render_shape_effect_raster(
   {
     common::drawingml_shape_raster::realize_flat_slide_picture_outline(&mut display_items, shape);
   }
-  let source_stroke_outset_pt = if simple_glow.is_some() && !context.children_source {
-    effect_source_stroke_outset_pt(&display_items)
-  } else {
-    0.0
-  };
   let anchor_bounds = common::drawingml_image_effects::EffectOutputBounds {
     left_pt: 0.0,
     top_pt: 0.0,
@@ -9776,12 +11172,31 @@ fn render_shape_effect_raster(
   // the boundary coverage used by the extruded side surfaces.
   // Its logical shape rectangle still owns alignment, scale and reflection
   // ramps. Simple glow has an independently realized fill/outset path above.
-  let connector_window =
+  let frontal_line_window = if static_3d_leaf_source
+    && context.picture_path.is_none()
+    && matches!(context.resources, ShapeEffectResources::Slide { .. })
+    && leaf_scene
+      .is_some_and(|scene| scene.backdrop.is_none() && is_orthographic_front_plane(scene))
+    && identity_effects
+  {
+    powerpoint_line_surface_bounds(&display_items, context.bounds).map(|bounds| {
+      common_rect(
+        context.bounds.origin.x.0 + bounds.left_pt,
+        context.bounds.origin.y.0 + bounds.top_pt,
+        bounds.right_pt - bounds.left_pt,
+        bounds.bottom_pt - bounds.top_pt,
+      )
+    })
+  } else {
+    None
+  };
+  let connector_window = frontal_line_window.or_else(|| {
     if static_3d_leaf_source && let [common::DisplayItem::Path(path)] = display_items.as_slice() {
       common::drawingml_stroke::slide_connector_camera_bounds(path, Affine::IDENTITY)
     } else {
       None
-    };
+    }
+  });
   let beveled = context
     .shape3d
     .is_some_and(common::drawingml_3d::shape_has_bevel_height);
@@ -9827,10 +11242,58 @@ fn render_shape_effect_raster(
   } else {
     None
   };
+  let frontal_fill_window = || {
+    let [common::DisplayItem::Path(path)] = display_items.as_slice() else {
+      return None;
+    };
+    if !static_3d_leaf_source
+      || !beveled
+      || !path.closed
+      || path.stroke.is_some()
+      || matches!(path.fill, common::Fill::None)
+      || !context.scene3d.is_some_and(|scene| {
+        common::drawingml_3d::projection_preserves_source_plane_coverage(camera(scene))
+      })
+    {
+      return None;
+    }
+    // The front viewport encloses the painted path. Its brush and model
+    // center still use the logical shape frame, including unpainted sectors.
+    let path = kurbo::BezPath::from_vec(common::drawingml_stroke::path_kurbo_elements(path));
+    let ink = kurbo::Shape::bounding_box(&path);
+    (!ink.is_zero_area()).then(|| {
+      common_rect(
+        ink.x0 as f32,
+        ink.y0 as f32,
+        ink.width() as f32,
+        ink.height() as f32,
+      )
+    })
+  };
+  let rotated_shadow_ink = || {
+    if !flat_leaf_effect_list
+      || context.rotation_degrees.rem_euclid(360.0) == 0.0
+      || simple_shadow_pixels_per_point.is_none()
+      || !matches!(
+        behind_effects.as_ref()?.effects.as_slice(),
+        [ImageEffect::OuterShadow {
+          rotate_with_shape: false,
+          ..
+        }]
+      )
+    {
+      return None;
+    }
+    // A page-fixed shadow samples the rotated silhouette. The local shape
+    // frame still owns the brush and effect anchor.
+    shape_backdrop::flat_shape_ink_bounds(&items[content_start..])
+  };
   let paint_bounds = if let Some(bounds) = table_shadow_bounds {
     bounds
-  } else if let Some(window) =
-    connector_window.or_else(|| compound_face.as_ref().map(|face| face.path.bounds))
+  } else if let Some(window) = connector_window
+    .or_else(|| compound_face.as_ref().map(|face| face.path.bounds))
+    .or_else(frontal_fill_window)
+    .or_else(rotated_shadow_ink)
   {
     common::drawingml_image_effects::EffectOutputBounds {
       left_pt: window.origin.x.0 - context.bounds.origin.x.0,
@@ -9866,7 +11329,7 @@ fn render_shape_effect_raster(
         });
       }
       (shadow.blur_radius_px > 0.0)
-        .then(|| powerpoint_line_shadow_surface_bounds(&display_items, context.bounds))
+        .then(|| powerpoint_line_surface_bounds(&display_items, context.bounds))
         .flatten()
     });
   let line_source = line_surface_bounds.and_then(|_| {
@@ -9962,22 +11425,23 @@ fn render_shape_effect_raster(
       paint_bounds.bottom_pt - paint_bounds.top_pt,
     )
   });
-  // The viewport fits both depth planes of the source window. An outlined
-  // solid under a parallel camera contributes its widened silhouette. A
-  // perspective or oblique solid without a line uses the logical frame.
+  // The viewport fits both depth planes of the source window. A parallel
+  // camera encloses the widened pen, including the inner contour of a
+  // shape with no fill. An unoutlined solid uses the logical frame.
   // The path still supplies the mesh, including cut corners in that frame.
   let projected_vector = leaf_scene.zip(context.shape3d).and_then(|(scene, shape)| {
     let [common::DisplayItem::Path(path)] = display_items.as_slice() else {
       return None;
     };
-    let common::Fill::Solid(color) = path.fill else {
-      return None;
+    let fill = match path.fill {
+      common::Fill::Solid(color) if color.a == 255 => Some(color),
+      common::Fill::None => None,
+      _ => return None,
     };
     let projection = camera(scene);
     if scene.backdrop.is_some()
       || common::drawingml_3d::projection_preserves_source_plane_coverage(projection)
       || !matches!(path_extrusions, [true])
-      || color.a != 255
       || beveled
       || shape.contour_width.is_some_and(|width| width.to_emu() > 0)
       || shape
@@ -9999,6 +11463,7 @@ fn render_shape_effect_raster(
       };
       Some((bounds, ProjectedVectorSurface::Outline(outline)))
     } else {
+      let color = fill?;
       ((!projection.parallel || projection.has_oblique_shear())
         && path.closed
         && path.stroke.is_none()
@@ -10044,34 +11509,118 @@ fn render_shape_effect_raster(
         connector_shadow
           .as_ref()
           .map(|(bounds, _)| *bounds)
-          .or_else(|| connector_reflection.as_ref().map(|(bounds, _)| *bounds)),
+          .or_else(|| connector_reflection.as_ref().map(|(bounds, _)| *bounds))
+          .map(|r| {
+            kurbo::Rect::from_origin_size(
+              (f64::from(r.origin.x.0), f64::from(r.origin.y.0)),
+              (f64::from(r.size.width.0), f64::from(r.size.height.0)),
+            )
+          }),
         projection,
-        context
-          .picture_path
-          .is_none()
-          .then_some(context.camera_shape_rotation_degrees),
+        match (context.picture_path, context.worksheet_clip()) {
+          (Some(_), Some(clip)) => ProjectedSolidSource::Worksheet {
+            clip,
+            shift: (0.0, 0.0),
+          },
+          (Some(_), _) => ProjectedSolidSource::SlidePicture,
+          (None, _) if frontal_line_window.is_some() => {
+            ProjectedSolidSource::FrontalLine(context.camera_shape_rotation_degrees)
+          }
+          (None, _) => ProjectedSolidSource::Shape(context.camera_shape_rotation_degrees),
+        },
         shape,
         context.fixed_output.pixels_per_point(),
       )
+      .map(|(target, projection)| {
+        let target = if matches!(context.resources, ShapeEffectResources::Slide { .. })
+          && (frontal_line_window.is_some()
+            || shape_window.is_some()
+            || matches!(
+              projected_vector.as_ref(),
+              Some((_, ProjectedVectorSurface::Outline(_)))
+            )) {
+          // The rotated outline uses the same terminal sample center as the
+          // frontal shape. Its printer span need not be an integral sample grid.
+          target.with_fixed_output_matrix(
+            context.fixed_output,
+            context.page_size().height_pt,
+            false,
+          )
+        } else {
+          target
+        };
+        (target, projection)
+      })
     });
+  let frontal_rectangle = leaf_scene.zip(context.shape3d).and_then(|(scene, shape)| {
+    let [common::DisplayItem::Path(path)] = display_items.as_slice() else {
+      return None;
+    };
+    let common::Fill::Solid(fill) = path.fill else {
+      return None;
+    };
+    if !identity_effects
+      || context.picture_path.is_some()
+      || !is_orthographic_front_plane(scene)
+      || !common::drawingml_3d::projection_preserves_source_plane_coverage(camera(scene))
+      || shape.bevel_top.is_some()
+      || shape.bevel_bottom.is_some()
+      || shape
+        .extrusion_height
+        .is_some_and(|height| height.to_emu() != 0)
+      || common::drawingml_3d::shape_uses_plain_wireframe(shape)
+      || !path.closed
+      || path.stroke.is_some()
+    {
+      return None;
+    }
+    common::drawingml_geometry::axis_aligned_rectangle_path_bounds(&path.commands)
+      .map(|bounds| (bounds, fill))
+  });
   let simple_target = context.scene3d.zip(context.shape3d).and_then(|(scene, shape)| {
     if context.children_source
       || !common::drawingml_3d::projection_preserves_source_plane_coverage(camera(scene))
     {
       return None;
     }
+    // The 3-D contour is centered on the silhouette and extends the viewport
+    // before its printer edges are snapped.
+    let with_contour = |bounds: common::Rect| {
+      let radius = common::drawingml_3d::contour_width_pt(shape) * 0.5;
+      common_rect(
+        bounds.origin.x.0 - radius,
+        bounds.origin.y.0 - radius,
+        bounds.size.width.0 + 2.0 * radius,
+        bounds.size.height.0 + 2.0 * radius,
+      )
+    };
     if picture_face.is_some() {
       return PowerPoint3dViewport::Picture.target(
-        picture_window?,
+        with_contour(picture_window?),
         None,
         context.fixed_output.pixels_per_point(),
       );
     }
-    if let Some(bounds) = shape_window {
-      return PowerPoint3dViewport::Shape
+    if let Some((bounds, _)) = frontal_rectangle {
+      return PowerPoint3dViewport::FrontalPlane
+        .target(with_contour(bounds), None, context.fixed_output.pixels_per_point())
+        .map(|target| {
+          target.with_fixed_output_matrix(context.fixed_output, context.page_size().height_pt, false)
+        });
+    }
+    let flat_line_window = frontal_line_window.filter(|_| {
+      !common::drawingml_3d::shape_has_physical_surface(shape) && compound_face.is_some()
+    });
+    if let Some(bounds) = flat_line_window.or(shape_window) {
+      let viewport = if flat_line_window.is_some() {
+        PowerPoint3dViewport::FrontalPlane
+      } else {
+        PowerPoint3dViewport::Shape
+      };
+      return viewport
         .target(bounds, None, context.fixed_output.pixels_per_point())
         .map(|target| {
-          target.with_fixed_output_matrix(context.fixed_output, context.slide.size.height_pt)
+          target.with_fixed_output_matrix(context.fixed_output, context.page_size().height_pt, false)
         });
     }
     if beveled || !matches!(display_items.as_slice(), [common::DisplayItem::Path(path)]
@@ -10088,23 +11637,25 @@ fn render_shape_effect_raster(
       context.fixed_output.pixels_per_point(),
     )
   });
+  let worksheet_picture_glow = picture_paint.is_some()
+    && shape_backdrop::worksheet_picture_glow_radius(context, &effects).is_some();
   let scene_backdrop = leaf_scene
-    .zip(context.shape3d)
-    .filter(|(scene, _)| {
+    .filter(|scene| {
       scene.backdrop.is_some()
+        || worksheet_picture_glow
         || (simple_target.is_none()
           && (fixed_effect_list || context.source.is_none())
           && shape_paint().is_some())
     })
-    .and_then(|(scene, shape)| {
+    .and_then(|scene| {
       shape_backdrop::ShapeBackdrop::new(
         context,
         scene,
-        shape,
         camera(scene),
         paint_bounds,
         &effects,
         label,
+        frontal_line_window.is_some(),
       )
     });
   let projected_reflection = projected_solid
@@ -10144,6 +11695,9 @@ fn render_shape_effect_raster(
     };
     output_bounds
   };
+  let flat_shadow_clip = context
+    .flat_shadow_clip
+    .filter(|_| simple_shadow_pixels_per_point.is_some());
   let backdrop_sample_bounds = simple_backdrop_pixels_per_point
     .zip(behind_effects.as_ref())
     .and_then(|(pixels_per_point, backdrop)| {
@@ -10168,12 +11722,15 @@ fn render_shape_effect_raster(
         blur_pt,
         pixels_per_point,
       );
-      Some(shape_backdrop::clip_flat_effect_sample(
-        sample,
-        blur_pt,
-        pixels_per_point,
-        context.slide.size,
-      ))
+      let page = context.page_size();
+      Some(
+        common::drawingml_shape_raster::clip_fixed_output_effect_sample(
+          sample,
+          blur_pt,
+          pixels_per_point,
+          flat_shadow_clip.unwrap_or_else(|| common_rect(0.0, 0.0, page.width_pt, page.height_pt)),
+        ),
+      )
     });
   if backdrop_sample_bounds.is_some_and(|s| s.size.width.0 <= 0.0 || s.size.height.0 <= 0.0) {
     // This backdrop is off the slide. The foreground remains in its vector layer.
@@ -10200,17 +11757,12 @@ fn render_shape_effect_raster(
       )
     })
     .unwrap_or_default();
-  let mut relative_left = output_bounds.left_pt.min(paint_bounds.left_pt)
-    - static_padding.left_pt
-    - source_stroke_outset_pt;
-  let mut relative_top =
-    output_bounds.top_pt.min(paint_bounds.top_pt) - static_padding.top_pt - source_stroke_outset_pt;
-  let mut relative_right = output_bounds.right_pt.max(paint_bounds.right_pt)
-    + static_padding.right_pt
-    + source_stroke_outset_pt;
-  let mut relative_bottom = output_bounds.bottom_pt.max(paint_bounds.bottom_pt)
-    + static_padding.bottom_pt
-    + source_stroke_outset_pt;
+  let mut relative_left = output_bounds.left_pt.min(paint_bounds.left_pt) - static_padding.left_pt;
+  let mut relative_top = output_bounds.top_pt.min(paint_bounds.top_pt) - static_padding.top_pt;
+  let mut relative_right =
+    output_bounds.right_pt.max(paint_bounds.right_pt) + static_padding.right_pt;
+  let mut relative_bottom =
+    output_bounds.bottom_pt.max(paint_bounds.bottom_pt) + static_padding.bottom_pt;
   if let Some(sample) = backdrop_sample_bounds {
     relative_left = relative_left.min(sample.origin.x.0 - context.bounds.origin.x.0);
     relative_top = relative_top.min(sample.origin.y.0 - context.bounds.origin.y.0);
@@ -10242,8 +11794,24 @@ fn render_shape_effect_raster(
       height: common::Pt(relative_bottom - relative_top),
     },
   };
-  if let Some(target) = static_target {
-    raster_bounds = target.surface_bounds;
+  let density = context.fixed_output.pixels_per_point();
+  let mapped_source = static_target
+    .map(|target| {
+      (
+        target.surface_bounds,
+        target.display_bounds,
+        target.mapping,
+        target.render_density(density),
+      )
+    })
+    .or_else(|| {
+      bitmap_overlay_clip.as_ref()?;
+      let (surface, display, mapping) =
+        powerpoint_bitmap_overlay_target(context.bounds, context.page_size(), density)?;
+      Some((surface, display, mapping, density))
+    });
+  if let Some((surface, _, _, _)) = mapped_source {
+    raster_bounds = surface;
     relative_left = raster_bounds.origin.x.0 - context.bounds.origin.x.0;
     relative_top = raster_bounds.origin.y.0 - context.bounds.origin.y.0;
   }
@@ -10285,19 +11853,15 @@ fn render_shape_effect_raster(
         _ => false,
       })
     });
-  let simple_glow_exclusion_clip =
-    if (simple_glow.is_some() || opaque_shadow_fill) && !context.children_source {
-      if opaque_shadow_fill {
-        // A complement clip is relative to the page, not the image extent.
-        // Sharp shadows can retain alpha at the terminal bitmap sample;
-        // clipping again at that edge applies coverage a second time.
-        shape_shadow_exclusion_clip_path(&display_items, context.slide.size)
-      } else {
-        simple_shape_glow_exclusion_clip_path(&display_items, raster_bounds)
-      }
-    } else {
-      Vec::new()
-    };
+  let shadow_exclusion_clip = if let Some(clip) = flat_shadow_clip {
+    common::drawingml_geometry::rectangle_path_commands(clip)
+  } else if opaque_shadow_fill && !context.children_source {
+    // Sharp shadows can retain alpha at the terminal bitmap sample.
+    // The page-sized complement preserves coverage at the bitmap edge.
+    shape_shadow_exclusion_clip_path(&display_items, context.page_size())
+  } else {
+    Vec::new()
+  };
   let mut semantic_overlays = Vec::new();
   collect_pptx_semantic_text_overlays(
     &items[content_start..],
@@ -10322,18 +11886,20 @@ fn render_shape_effect_raster(
         && line_source.is_none()
         && transformed_vector_source
     });
+  let positioned_vector_shadow =
+    line_shadow_translation.is_some() || transformed_shadow_translation.is_some();
   let mut reflection_raster_scale = common::drawingml_image_effects::EffectRasterScale::default();
   let mut uniform_static_raster_grid = false;
-  let raster = if let Some(target) = static_target {
+  let raster = if let Some((_, _, mapping, render_density)) = mapped_source {
     reflection_raster_scale = common::drawingml_image_effects::EffectRasterScale {
-      x: target.mapping.scale_x / context.fixed_output.pixels_per_point(),
-      y: target.mapping.scale_y / context.fixed_output.pixels_per_point(),
+      x: mapping.scale_x / density,
+      y: mapping.scale_y / density,
     };
     common::drawingml_shape_raster::rasterize_vector_items_for_effects_with_mapping(
       &display_items,
       &effects,
-      target.render_density(context.fixed_output.pixels_per_point()),
-      target.mapping,
+      render_density,
+      mapping,
     )
   } else if let Some(shadow) = line_shadow_translation.as_ref() {
     let points_per_css_pixel = units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH;
@@ -10399,14 +11965,6 @@ fn render_shape_effect_raster(
       context.fixed_output.pixels_per_point(),
       context.rotation_degrees.rem_euclid(90.0) == 0.0,
     )
-  } else if let Some(pixels_per_point) = simple_glow_pixels_per_point
-    && !context.children_source
-  {
-    common::drawingml_shape_raster::rasterize_fill_layer_at_pixels_per_point(
-      &display_items,
-      raster_bounds,
-      pixels_per_point,
-    )
   } else if let Some(pixels_per_point) = simple_backdrop_pixels_per_point
     && !context.children_source
   {
@@ -10422,7 +11980,7 @@ fn render_shape_effect_raster(
       common::drawingml_shape_raster::RasterSourceExtent::Outward,
       common::drawingml_shape_raster::RasterPrimitiveAntialiasing::PerPrimitive,
     )
-  } else if static_3d_leaf_source || inner_shadow_layer {
+  } else if static_3d_leaf_source || inner_shadow_layer || bitmap_overlay_clip.is_some() {
     // Fixed output retains its configured density above the preview budget:
     // Scene3d_isometricRightUp has a 741x684, 200-DPI Office RGB/alpha surface.
     // The 250,000-pixel preview cap reduced its source to about 125 DPI before
@@ -10464,9 +12022,7 @@ fn render_shape_effect_raster(
   } else if let Some(behind_effects) = behind_effects {
     effects = behind_effects;
     common::drawingml_image_effects::configure_powerpoint_reflection(&mut effects);
-    if (sharp_shadow_translation.is_some()
-      || line_shadow_translation.is_some()
-      || transformed_shadow_translation.is_some())
+    if (sharp_shadow_translation.is_some() || positioned_vector_shadow)
       && let [ImageEffect::OuterShadow { distance_px, .. }] = effects.effects.as_mut_slice()
     {
       *distance_px = 0.0;
@@ -10482,15 +12038,18 @@ fn render_shape_effect_raster(
       None => (None, None),
     };
     let has_projected_outline = projected_outline.is_some();
-    let projected_tiles =
-      projected_solid
-        .filter(|_| has_projected_vector)
-        .and_then(|(target, _)| {
-          common::drawingml_3d::PictureTileGrid::powerpoint_mesh(
-            target.printer_size,
-            [target.mapping.width_px, target.mapping.height_px],
-          )
-        });
+    // Front-facing pictures also split large scenes. The printer split and
+    // the bitmap split round independently, even for an orthographic camera.
+    let mesh_tiles = projected_solid
+      .filter(|_| has_projected_vector)
+      .map(|(target, _)| target)
+      .or(simple_target.filter(|_| picture_face.is_some() && scene_backdrop.is_none()))
+      .and_then(|target| {
+        common::drawingml_3d::PictureTileGrid::powerpoint_mesh(
+          target.printer_size,
+          [target.mapping.width_px, target.mapping.height_px],
+        )
+      });
     // The multisample grid covers [n, n+1]. Its physical vertices and model pivot
     // use the same image-space origin, independently of the material texture.
     let mesh_in_image_space = picture_paint.is_some()
@@ -10615,11 +12174,35 @@ fn render_shape_effect_raster(
         let material = geometry.clone();
         Some((geometry, material))
       });
-    let projection = projected_solid.map_or_else(|| camera(scene), |(_, projection)| projection);
+    let projection = projected_solid.map_or_else(
+      || {
+        scene_backdrop
+          .as_ref()
+          .map_or_else(|| camera(scene), |backdrop| backdrop.projection)
+      },
+      |(_, projection)| projection,
+    );
     if let Some((geometry, material)) = geometry.as_ref() {
+      let printer_label = if label.frontal_solid_label
+        && rolled_face.is_none()
+        && common::drawingml_3d::projection_preserves_source_plane_coverage(projection)
+        && let Some(target) = static_target.filter(|target| target.compact_output_size.is_some())
+        && let Some(bounds) = label.solid_label_bounds
+        && let [PageItem::Image(image)] = label.items.as_slice()
+      {
+        image::load_from_memory(&image.data)
+          .ok()
+          .map(|image| (image.into_rgba8(), bounds, target.mapping))
+      } else {
+        None
+      };
       // The bevel sweeps the outside of the painted pen. Its material comes
       // from the original fill and outline, sampled on their own texture.
       let member_surface = member_paint.and_then(|paint| {
+        // The material brush sees the model camera before the independent
+        // fixed-output viewport stretches its projection.
+        let frontal_bevel = beveled
+          && common::drawingml_3d::projection_preserves_source_plane_coverage(camera(scene));
         let realization = common::drawingml_3d::TextSurfaceRealizationPlan::for_shape(
           material,
           projection,
@@ -10628,7 +12211,7 @@ fn render_shape_effect_raster(
           raster.pixels_per_point,
         )?;
         let path = paint.mesh_path();
-        let decoration = if label.project {
+        let decoration = if label.project && printer_label.is_none() {
           label
             .items
             .iter()
@@ -10641,7 +12224,7 @@ fn render_shape_effect_raster(
         // The label is still in model coordinates. Compose the camera's
         // planar turn with its paint transform when baking the face.
         let label_to_page = rolled_face.map_or(Affine::IDENTITY, |(_, _, turn)| turn);
-        let mut texture = if let Some(color) = projected_color {
+        let mut texture = if let Some(color) = projected_color.filter(|_| decoration.is_empty()) {
           // The plain solid uses uniform paint. Its extruded edge has the
           // same opacity as the front, regardless of its source path slant.
           common::drawingml_3d::TextMaterialTexture::from_opaque_color(color)
@@ -10651,7 +12234,14 @@ fn render_shape_effect_raster(
             realization,
           )?;
           let material_path = match display_items.as_slice() {
-            [common::DisplayItem::Path(path)] if has_projected_outline => {
+            [common::DisplayItem::Path(path)]
+              if has_projected_outline
+                || (frontal_bevel
+                  && common::drawingml_stroke::closed_shape_has_solid_pen(path)
+                  && !matches!(path.fill, common::Fill::None)) =>
+            {
+              // PowerPoint offsets the fill and the pen center before painting
+              // the material. The widened pen alone grows the inner edge.
               shape_solid::outset_material_path(path)
             }
             _ => None,
@@ -10660,17 +12250,26 @@ fn render_shape_effect_raster(
             paint,
             common::drawingml_shape_raster::ShapeSurfacePaint::from_path,
           );
-          let material_paint =
-            material_paint.with_slide_label(&decoration, label_to_page, plane.is_some());
-          (beveled && scene_backdrop.is_some() && scene.backdrop.is_none())
-            .then(|| material_paint.rectangular_material_texture(plan))
-            .flatten()
-            .or_else(|| {
-              common::drawingml_shape_raster::rasterize_shape_surface_material_texture(
-                material_paint,
-                plan,
-              )
-            })?
+          let material_paint = material_paint.with_slide_label(
+            &decoration,
+            label_to_page,
+            plane.is_some(),
+            label.frontal_solid_label,
+          );
+          if chart_surface && frontal_bevel {
+            // The chart's mesh owns coverage at the edge of the bevel.
+            common::drawingml_shape_raster::chart_fill_material_texture(&path, plan)?
+          } else {
+            (beveled && scene_backdrop.is_some() && scene.backdrop.is_none())
+              .then(|| material_paint.unclipped_bevel_material_texture(plan))
+              .flatten()
+              .or_else(|| {
+                common::drawingml_shape_raster::rasterize_shape_surface_material_texture(
+                  material_paint,
+                  plan,
+                )
+              })?
+          }
         };
         painted_label = !decoration.is_empty();
         if beveled {
@@ -10680,7 +12279,7 @@ fn render_shape_effect_raster(
           if (identity_effects || scene_backdrop.is_some())
             && (decoration.is_empty() || plane.is_some())
             && shape.contour_width.is_none_or(|width| width.to_emu() == 0)
-            && common::drawingml_3d::projection_preserves_source_plane_coverage(projection)
+            && frontal_bevel
             && let [common::DisplayItem::Path(path)] = display_items.as_slice()
             && path.closed
             && path.stroke.is_none()
@@ -10709,6 +12308,12 @@ fn render_shape_effect_raster(
           None
         };
         physical.bevel_pen_radius_px = pen_width.map(|w| w.0 * raster.pixels_per_point * 0.5);
+        physical.bevel_has_stroked_fill = pen_width.is_some()
+          && display_items.iter().enumerate().any(|(index, item)| {
+            path_extrusions.get(index).copied().unwrap_or(true)
+              && matches!(item, common::DisplayItem::Path(path)
+                if path.closed && !matches!(path.fill, common::Fill::None))
+          });
         if let Some(center) = compound_face
           .as_ref()
           .and_then(|face| face.pen_center.as_ref())
@@ -10773,11 +12378,12 @@ fn render_shape_effect_raster(
               _ => None,
             }
           }),
-          // Projected fixed-output vector solids resolve the geometric
-          // mesh on an eight-sample target. Their texture remains separate;
-          // a flat image's clip mask must not be quantized to this coverage.
-          rasterization: if let Some(tiles) = &projected_tiles {
+          // Fixed-output tiles resolve the mesh on their own eight-sample
+          // targets and sample from the independently realized material.
+          rasterization: if let Some(tiles) = &mesh_tiles {
             common::drawingml_3d::Static3dShapeRasterization::TiledMesh(tiles)
+          } else if let Some((_, fill)) = frontal_rectangle.filter(|_| static_target.is_some()) {
+            common::drawingml_3d::Static3dShapeRasterization::FrontalRectangle(fill)
           } else if plane.is_some() && physical.is_some() {
             common::drawingml_3d::Static3dShapeRasterization::Multisample8MaterialAlpha
           } else if static_target.is_some() && scene_backdrop.is_none() && !mesh_in_image_space {
@@ -10791,6 +12397,19 @@ fn render_shape_effect_raster(
         shape,
         options,
       );
+      if let Some((image, bounds, mapping)) = printer_label {
+        // Both solids already have printer-density coverage. The text uses
+        // its continuous camera rectangle on the shape grid. Sampling the
+        // independently enclosed PDF rectangle through the shape material
+        // texture shifts and filters the glyph edges a second time.
+        common::drawingml_shape_raster::composite_label_on_raster(
+          &mut raster.image,
+          &image,
+          bounds,
+          mapping,
+        );
+        painted_label = true;
+      }
     } else {
       let source_boundary = common::drawingml_shape_raster::static_3d_raster_source_boundary(
         &display_items,
@@ -10825,6 +12444,35 @@ fn render_shape_effect_raster(
   let casts_front_text = scene_backdrop
     .as_ref()
     .is_some_and(|scene| scene.casts_front_text);
+  let monochrome_picture_glow = worksheet_picture_glow
+    && context
+      .worksheet_clip()
+      .zip(backdrop_layer)
+      .is_some_and(|(clip, (_, mapping))| {
+        let x = clip.origin.x.0;
+        let y = clip.origin.y.0;
+        let col = |pt: f32| {
+          (pt.mul_add(mapping.scale_x, mapping.translate_x).round() as u32)
+            .min(raster.image.width())
+        };
+        let row = |pt: f32| {
+          (pt.mul_add(mapping.scale_y, mapping.translate_y).round() as u32)
+            .min(raster.image.height())
+        };
+        let left = col(x);
+        let top = row(y);
+        let width = col(x + clip.size.width.0).saturating_sub(left);
+        let height = row(y + clip.size.height.0).saturating_sub(top);
+        use image::GenericImageView as _;
+        raster
+          .image
+          .view(left, top, width, height)
+          .pixels()
+          .all(|(_, _, pixel)| {
+            let [r, g, b, a] = pixel.0;
+            a == 0 || (r == g && g == b)
+          })
+      });
   if let Some((layer, mapping)) = backdrop_layer {
     display_items.extend(
       label
@@ -10886,12 +12534,22 @@ fn render_shape_effect_raster(
       return false;
     }
   }
-  if let Some([width, height]) = static_target.and_then(|target| target.compact_screen_size) {
+  if let Some([width, height]) = static_target.and_then(|target| target.compact_output_size) {
+    use common::gdiplus_resample::{
+      GDIPLUS_BITMAP_AREA_THRESHOLD, resize_gdiplus_straight_rgba_bilinear,
+    };
+    // The compact bitmap keeps the GDI+ kernel boundary on its
+    // printer grid. Bilinear sampling starts at the first printer sample,
+    // which can be outside the solid even when area filtering covers it.
     raster.image =
-      common::drawingml_shape_raster::resize_premultiplied_rgba_area(&raster.image, width, height);
+      if raster.image.width().max(raster.image.height()) < GDIPLUS_BITMAP_AREA_THRESHOLD {
+        resize_gdiplus_straight_rgba_bilinear(raster.image, (width, height))
+      } else {
+        common::drawingml_shape_raster::resize_premultiplied_rgba_area(&raster.image, width, height)
+      };
   }
-  let mut image_bounds = if let Some(target) = static_target {
-    target.display_bounds
+  let mut image_bounds = if let Some((_, display, _, _)) = mapped_source {
+    display
   } else if uniform_static_raster_grid {
     // This source is painted/projected at a uniform density, then allocated
     // with outward integer extents. Compressing it back into the fractional
@@ -10902,8 +12560,11 @@ fn render_shape_effect_raster(
   } else {
     raster_bounds
   };
+  // Vector shadows sampled in place already use the full printer span.
+  // The PDF rectangle ends at the center of the terminal sample.
   if let Some(sample) = backdrop_sample_bounds
-    && raster.crop_to_office_sample(sample, raster_bounds)
+    && ((static_target.is_none() && positioned_vector_shadow)
+      || raster.crop_to_office_sample(sample, raster_bounds))
   {
     image_bounds = sample;
     if simple_shadow_pixels_per_point.is_some() {
@@ -10915,7 +12576,24 @@ fn render_shape_effect_raster(
       );
     }
   }
-  let content_type = if completed_scene {
+  if let Some(clip) = context.worksheet_clip()
+    && scene_backdrop
+      .as_ref()
+      .is_some_and(|scene| scene.layer.is_some())
+  {
+    image_bounds = crop_shape_effect_bitmap_to_page(&mut raster.image, image_bounds, clip);
+  }
+  let content_type = if worksheet_picture_glow && scene_backdrop.is_some() {
+    let half_sample = 0.5 / context.fixed_output.pixels_per_point();
+    image_bounds.size.width.0 -= half_sample;
+    image_bounds.size.height.0 -= half_sample;
+    common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut raster.image);
+    if monochrome_picture_glow {
+      common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE
+    } else {
+      common::EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE
+    }
+  } else if completed_scene || (frontal_rectangle.is_some() && simple_target.is_some()) {
     "application/vnd.ooxmlsdk.powerpoint-scene+png"
   } else if context.scene3d.is_some() && context.shape3d.is_some() {
     "application/vnd.ooxmlsdk.powerpoint-static-3d+png"
@@ -10925,7 +12603,7 @@ fn render_shape_effect_raster(
   let Some(effect_image) = shape_effect_image(
     &raster.image,
     image_bounds,
-    simple_glow_exclusion_clip,
+    bitmap_overlay_clip.unwrap_or(shadow_exclusion_clip),
     content_type,
   ) else {
     return false;
@@ -10952,6 +12630,109 @@ fn render_shape_effect_raster(
   if let (Some(cache), Some(key)) = (cache, cache_key) {
     cache.store(key, &items[content_start..], label.front_shadow_painted);
   }
+  true
+}
+
+fn render_double_preset_shadow(
+  items: &mut Vec<PageItem>,
+  start: usize,
+  context: ShapeEffectRasterContext<'_>,
+  effects: &common::drawingml_image_effects::ImageEffectContainer,
+  label: &mut ShapeEffectText<'_>,
+) -> bool {
+  use common::drawingml_image_effects::{ImageEffectContainer, ImageEffectContainerKind};
+
+  let Some((index, pair)) = effects
+    .effects
+    .iter()
+    .enumerate()
+    .find_map(|(index, effect)| {
+      let ImageEffect::Container(shadows) = effect else {
+        return None;
+      };
+      if shadows.kind != ImageEffectContainerKind::Sibling {
+        return None;
+      }
+      match shadows.effects.as_slice() {
+        [
+          near @ ImageEffect::OuterShadow { .. },
+          far @ ImageEffect::OuterShadow { .. },
+        ] => Some((index, [far, near])),
+        _ => None,
+      }
+    })
+  else {
+    return false;
+  };
+  let mut foreground_effects = effects.clone();
+  foreground_effects.effects.remove(index);
+  let unchanged_foreground = foreground_effects.is_identity();
+  if context.fixed_output.forbids_transparency {
+    if !unchanged_foreground {
+      return false;
+    }
+    // The archival writer drops both shadow masks and replays the shape.
+    let copy = effect_copy_items(&items[start..]);
+    items.splice(start..start, copy);
+    return true;
+  }
+  // Each shadow casts the same source on its own printer grid. Paint the
+  // distant layer first and keep the unshadowed foreground as vector paint.
+  let caster_bounds =
+    shape_backdrop::flat_shape_ink_bounds(&items[start..]).unwrap_or(context.bounds);
+  let mut backdrops = Vec::with_capacity(pair.len());
+  for shadow in pair {
+    let layer = ImageEffectContainer {
+      kind: ImageEffectContainerKind::Sibling,
+      effects: vec![
+        shadow.clone(),
+        ImageEffect::Container(ImageEffectContainer {
+          kind: ImageEffectContainerKind::Tree,
+          effects: vec![ImageEffect::Identity],
+        }),
+      ],
+    };
+    let mut source = effect_copy_items(&items[start..]);
+    let source_count = source.len();
+    if !finish_shape_effect_raster(
+      &mut source,
+      0,
+      ShapeEffectRasterContext {
+        source: Some(ShapeEffectSource::Resolved(&layer)),
+        bounds: caster_bounds,
+        outlined_opaque_fill: Some(false),
+        flat_shadow_clip: None,
+        ..context
+      },
+    ) {
+      return false;
+    }
+    if source.len() == source_count + 1 && matches!(source[0], PageItem::Image(_)) {
+      backdrops.push(source.swap_remove(0));
+    } else if source.len() != source_count {
+      return false;
+    }
+  }
+  if unchanged_foreground {
+    items.splice(start..start, backdrops);
+    return true;
+  }
+  let mut foreground = items[start..].to_vec();
+  if !render_shape_effect_raster(
+    &mut foreground,
+    0,
+    ShapeEffectRasterContext {
+      source: Some(ShapeEffectSource::Resolved(&foreground_effects)),
+      ..context
+    },
+    None,
+    None,
+    &[],
+    label,
+  ) {
+    return false;
+  }
+  items.splice(start.., backdrops.into_iter().chain(foreground));
   true
 }
 
@@ -11117,21 +12898,76 @@ fn configure_powerpoint_radial_glow(effect: &mut ImageEffect) {
   }
 }
 
-fn effect_source_stroke_outset_pt(items: &[common::DisplayItem<'_>]) -> f32 {
-  fn closed_shape_outset(stroke: &common::Stroke<'_>) -> f32 {
-    if stroke.alignment == Some(common::StrokeAlignment::Inside) {
-      0.0
-    } else {
-      stroke.width.0.max(0.0) * 0.5
-    }
-  }
+fn powerpoint_glow_bitmap(
+  items: &[common::DisplayItem<'static>],
+  paint: common::Rect,
+  profile: PptxFixedOutputProfile,
+  glow: ImageEffect,
+) -> Option<(image::RgbaImage, common::Rect)> {
+  use common::{drawingml_image_effects as effects, drawingml_shape_raster as raster};
 
+  let ImageEffect::Glow { radius_px, .. } = glow else {
+    return None;
+  };
+  let radius_pt = radius_px * units::POINTS_PER_CSS_PIXEL;
+  if !radius_pt.is_finite() || radius_pt <= 0.0 {
+    return None;
+  }
+  let density = profile.simple_shape_glow_pixels_per_point(radius_pt);
+  // The two half-radius stages round independently when allocating the
+  // printer span. The filter still takes its continuous authored radius.
+  let printer_dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let allocation_radius = 2.0 * raster::office_printer_blur_dots(radius_pt * 0.5) * printer_dot;
+  let sample = raster::office_shape_shadow_bitmap_sample_bounds(
+    paint,
+    effects::EffectOutputBounds {
+      left_pt: -allocation_radius,
+      top_pt: -allocation_radius,
+      right_pt: paint.size.width.0 + allocation_radius,
+      bottom_pt: paint.size.height.0 + allocation_radius,
+    },
+    allocation_radius,
+    density,
+  );
+  let mapping = raster::powerpoint_effect_sample_mapping(sample, (0.0, 0.0), density)?;
+  let mut bitmap = raster::rasterize_powerpoint_glow_source(items, mapping)?;
+  let mut graph = effects::ImageEffectContainer {
+    kind: effects::ImageEffectContainerKind::Tree,
+    effects: vec![glow],
+  };
+  effects::use_office_finite_glow_profile(&mut graph);
+  effects::scale_container_pixel_lengths(&mut graph, density * units::POINTS_PER_CSS_PIXEL);
+  effects::apply_container_to_padded_image_with_sources_on_raster(
+    &mut bitmap,
+    &graph,
+    effects::ImageEffectContentBounds {
+      left_px: 0.0,
+      top_px: 0.0,
+      width_px: mapping.width_px as f32,
+      height_px: mapping.height_px as f32,
+    }
+    .into(),
+    Default::default(),
+    effects::EffectRasterScale {
+      x: mapping.scale_x / density,
+      y: mapping.scale_y / density,
+    },
+  )?;
+  let bounds =
+    powerpoint_sampled_image_bounds(sample, mapping.width_px, mapping.height_px, density);
+  Some((bitmap, bounds))
+}
+
+fn simple_glow_pen_allowance_pt(items: &[common::DisplayItem<'_>]) -> f32 {
+  // The sample range reserves half an authored pen even for inside alignment.
+  // The source raster follows the pen's actual alignment.
+  let half_pen = |stroke: &common::Stroke<'_>| stroke.width.0.max(0.0) * 0.5;
   items.iter().fold(0.0_f32, |outset, item| {
     let item_outset = match item {
-      common::DisplayItem::Path(path) => path.stroke.as_ref().map_or(0.0, closed_shape_outset),
-      common::DisplayItem::Rect(rect) => rect.stroke.as_ref().map_or(0.0, closed_shape_outset),
-      common::DisplayItem::Line(line) => line.stroke.width.0.max(0.0) * 0.5,
-      common::DisplayItem::Group(group) => effect_source_stroke_outset_pt(&group.items),
+      common::DisplayItem::Path(path) => path.stroke.as_ref().map_or(0.0, half_pen),
+      common::DisplayItem::Rect(rect) => rect.stroke.as_ref().map_or(0.0, half_pen),
+      common::DisplayItem::Line(line) => half_pen(&line.stroke),
+      common::DisplayItem::Group(group) => simple_glow_pen_allowance_pt(&group.items),
       _ => 0.0,
     };
     outset.max(item_outset)
@@ -11161,13 +12997,13 @@ fn shape_paint_bounds(
   bounds
 }
 
-/// PowerPoint's blurred straight-line source reserves conservative cap bounds,
+/// PowerPoint's straight-line surface reserves conservative cap bounds,
 /// independently of the visible stroke. Flat caps retain the terminal pen disk;
 /// square caps reserve their circumscribed disk at both ends. The terminal disk
 /// follows path direction, including flips, rather than a page-right outset.
 /// Same-options Office width/cap/flip/H/V and 15/30/45/60-degree controls establish
 /// this allocation contract. It must not change foreground caps or widened ink.
-fn powerpoint_line_shadow_surface_bounds(
+fn powerpoint_line_surface_bounds(
   items: &[common::DisplayItem<'_>],
   frame: common::Rect,
 ) -> Option<common::drawingml_image_effects::EffectOutputBounds> {
@@ -11215,6 +13051,45 @@ fn powerpoint_line_shadow_surface_bounds(
 
 /// The placed image stops half an *actual* sample before the source range's
 /// far edge. Integer allocation can make that step differ from nominal DPI.
+fn crop_shape_effect_bitmap_to_page(
+  image: &mut image::RgbaImage,
+  bounds: common::Rect,
+  clip: common::Rect,
+) -> common::Rect {
+  let left = bounds.origin.x.0.max(clip.origin.x.0);
+  let top = bounds.origin.y.0.max(clip.origin.y.0);
+  let right = (bounds.origin.x.0 + bounds.size.width.0).min(clip.origin.x.0 + clip.size.width.0);
+  let bottom = (bounds.origin.y.0 + bounds.size.height.0).min(clip.origin.y.0 + clip.size.height.0);
+  if right <= left || bottom <= top {
+    return bounds;
+  }
+  let clipped = common_rect(left, top, right - left, bottom - top);
+  if clipped == bounds {
+    return bounds;
+  }
+  let px_per_pt = image.width() as f32 / bounds.size.width.0;
+  let py_per_pt = image.height() as f32 / bounds.size.height.0;
+  let origin_x = (left - bounds.origin.x.0) * px_per_pt;
+  let origin_y = (top - bounds.origin.y.0) * py_per_pt;
+  let span_x = clipped.size.width.0 * px_per_pt;
+  let span_y = clipped.size.height.0 * py_per_pt;
+  let width = ((origin_x + span_x).round() - origin_x.round()) as u32;
+  let height = ((origin_y + span_y).round() - origin_y.round()) as u32;
+  if width == 0 || height == 0 {
+    return bounds;
+  }
+  // The viewport already painted the complete shape. Retain its fractional
+  // sampling origin when the worksheet clip falls through one of its pixels.
+  let scale_x = span_x / width as f32;
+  let scale_y = span_y / height as f32;
+  *image = image::RgbaImage::from_fn(width, height, |x, y| {
+    let sx = (x as f32 + 0.5).mul_add(scale_x, origin_x - 0.5);
+    let sy = (y as f32 + 0.5).mul_add(scale_y, origin_y - 0.5);
+    common::drawingml_image_effects::bilinear_sample_premultiplied_hard(image, sx, sy)
+  });
+  clipped
+}
+
 fn powerpoint_sampled_image_bounds(
   sample: common::Rect,
   width: u32,
@@ -11451,7 +13326,7 @@ fn shape_effect_fill_items(
     items.extend(paths.into_iter().map(|path| PageItem::Path(path.paint)));
     return items;
   }
-  let Some(fill) = shape_common_fill(import, slide, fill) else {
+  let Some(fill) = shape_common_fill(import, slide, shape, fill, frame) else {
     return items;
   };
   let Some(paths) = shape_drawing_paths(shape, frame) else {
@@ -11604,7 +13479,7 @@ fn shape_gradient_paths(
 ) -> Option<Vec<GradientShapePath>> {
   let resolved_background;
   let (effective_fill, mut definition_bounds) = if matches!(fill.kind, FillKind::SlideBackground) {
-    resolved_background = resolved_slide_background_fill(import, slide)?;
+    resolved_background = resolved_slide_background(import, slide)?.fill;
     (
       &resolved_background,
       common_rect(0.0, 0.0, slide.size.width_pt, slide.size.height_pt),
@@ -11670,15 +13545,17 @@ fn shape_gradient_paths(
         let scaled = linear.scaled.as_ref().is_some_and(|value| value.as_bool());
         let local_angle_degrees = linear.angle.unwrap_or_default() as f32 / 60_000.0;
         let authored_roll = shape.rotation.rem_euclid(360.0) as f32;
-        let fixed_orthographic_brush = !rotate_with_shape
-          && !slide_background
+        let frontal_surface = shape.shape3d.as_ref().filter(|_| {
+          !slide_background
+            && shape
+              .scene3d
+              .as_ref()
+              .is_some_and(is_orthographic_front_plane)
+        });
+        let (angle_degrees, brush_to_model) = if !rotate_with_shape
+          && frontal_surface.is_some()
           && (authored_roll != 0.0 || shape.flip_h || shape.flip_v)
-          && shape.shape3d.is_some()
-          && shape
-            .scene3d
-            .as_ref()
-            .is_some_and(is_orthographic_front_plane);
-        let (angle_degrees, brush_to_model) = if fixed_orthographic_brush {
+        {
           // The mesh retains authored flips and defers shape roll to the
           // camera. Fit the page-fixed brush in the rolled shape's bounds,
           // then bring its endpoints back to the mesh's coordinates.
@@ -11692,7 +13569,11 @@ fn shape_gradient_paths(
             Some(shape_path_transform(frame, shape)),
           )
         } else {
-          if has_shape_transform && !slide_background {
+          // An untransformed frontal bevel fits its gradient to the visible
+          // path for either setting of rotWithShape.
+          let frontal_bevel =
+            frontal_surface.is_some_and(common::drawingml_3d::shape_has_bevel_height);
+          if (has_shape_transform && !slide_background) || frontal_bevel {
             definition_bounds =
               drawing_paths_bounds(&paths, Affine::IDENTITY).unwrap_or(definition_bounds);
           }
@@ -11726,6 +13607,7 @@ fn shape_gradient_paths(
       }
     };
   let fill = common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -11989,40 +13871,6 @@ fn transformed_shape_bounds(frame: TextFrame, shape: &Shape) -> common::Rect {
   )
 }
 
-fn linear_gradient_line(
-  bounds: common::Rect,
-  angle_degrees: f32,
-  scaled: bool,
-) -> (common::Point, common::Point) {
-  let angle = angle_degrees.to_radians();
-  let mut direction_x = angle.cos();
-  let mut direction_y = angle.sin();
-  if scaled {
-    // The angle is the normal of the color field in the unit rectangle.
-    // Apply the inverse transpose of the shape scale. The common width ×
-    // height factor cancels on normalization and avoids division by zero.
-    direction_x *= bounds.size.height.0;
-    direction_y *= bounds.size.width.0;
-  }
-  let length = direction_x.hypot(direction_y).max(f32::EPSILON);
-  direction_x /= length;
-  direction_y /= length;
-  let half_span =
-    (direction_x.abs() * bounds.size.width.0 + direction_y.abs() * bounds.size.height.0) / 2.0;
-  let center_x = bounds.origin.x.0 + bounds.size.width.0 / 2.0;
-  let center_y = bounds.origin.y.0 + bounds.size.height.0 / 2.0;
-  (
-    common_point(
-      center_x - direction_x * half_span,
-      center_y - direction_y * half_span,
-    ),
-    common_point(
-      center_x + direction_x * half_span,
-      center_y + direction_y * half_span,
-    ),
-  )
-}
-
 fn transformed_gradient_angle(local_angle_degrees: f32, shape: &Shape) -> f32 {
   let mut angle = local_angle_degrees;
   if shape.flip_h {
@@ -12110,11 +13958,18 @@ fn shape_bitmap_fill_items(
   slide: &SlidePersist,
   shape: &Shape,
   fill: &FillProperties,
-  placement: ImageFillPlacement,
+  mut placement: ImageFillPlacement,
 ) -> Vec<PageItem> {
+  let background = matches!(fill.kind, FillKind::SlideBackground)
+    .then(|| resolved_slide_background(import, slide))
+    .flatten();
+  let fill = background.as_ref().map_or(fill, |resolved| &resolved.fill);
   let FillKind::Blip(bitmap) = &fill.kind else {
     return Vec::new();
   };
+  if background.is_some() && placement.clip_path.is_empty() {
+    return Vec::new();
+  }
   let frame = placement.frame;
   let default_tile = a::Tile::default();
   if let Some(tile) = bitmap_tile(&bitmap.source, &default_tile) {
@@ -12122,12 +13977,24 @@ fn shape_bitmap_fill_items(
       return Vec::new();
     }
     let shape_bounds = transformed_shape_bounds(frame, shape);
-    let rotates = bitmap
-      .source
-      .rotate_with_shape
-      .as_ref()
-      .is_none_or(|value| value.as_bool());
-    let brush_bounds = if rotates {
+    let rotates = background.is_none()
+      && bitmap
+        .source
+        .rotate_with_shape
+        .as_ref()
+        .is_none_or(|value| value.as_bool());
+    let brush_bounds = if background.is_some() {
+      // A background tile keeps the page axes and aligns to the actual
+      // painted path. A rotated ellipse can be narrower than its frame.
+      let path = common::text_warp_projection::common_commands_to_bez_path(&placement.clip_path);
+      let bounds = kurbo::Shape::bounding_box(&path);
+      common_rect(
+        bounds.x0 as f32,
+        bounds.y0 as f32,
+        bounds.width() as f32,
+        bounds.height() as f32,
+      )
+    } else if rotates {
       common_rect(frame.x_pt, frame.y_pt, frame.width_pt, frame.height_pt)
     } else {
       shape_bounds
@@ -12166,11 +14033,73 @@ fn shape_bitmap_fill_items(
       }
       return vec![PageItem::Path(path)];
     }
+    if background.is_some() {
+      placement.frame = TextFrame {
+        x_pt: brush_bounds.origin.x.0,
+        y_pt: brush_bounds.origin.y.0,
+        width_pt: brush_bounds.size.width.0,
+        height_pt: brush_bounds.size.height.0,
+      };
+      placement.rotation_deg = 0.0;
+      placement.flip_horizontal = false;
+      placement.flip_vertical = false;
+    }
+  } else if background.is_some() {
+    // Stretch fills replay the page bitmap through the shape's contour.
+    // Keep the page placement and image sampling from the backdrop.
+    return background_bitmap_images(import, slide, fill)
+      .into_iter()
+      .map(|mut image| {
+        image.clip_path = placement.clip_path.clone();
+        image.alt_text = placement.alt_text.take();
+        image.hyperlink_url = placement.hyperlink_url.take();
+        PageItem::Image(image)
+      })
+      .collect();
   }
-  blip_fill_image_items(import, slide, fill, placement)
-    .into_iter()
-    .map(PageItem::Image)
-    .collect()
+  let images = blip_fill_image_items(import, slide, fill, placement);
+  if let [image] = images.as_slice()
+    && matches!(
+      bitmap.source.blip_fill_choice,
+      Some(a::BlipFillChoice::Stretch(_))
+    )
+    && let Some(paths) = shape_drawing_paths(shape, frame)
+    && paths.iter().any(|path| {
+      !matches!(
+        path.fill_mode,
+        common::DrawingPathFillMode::None | common::DrawingPathFillMode::Normal
+      )
+    })
+  {
+    // Each shaded path owns its own clip, while the bitmap retains the
+    // shape-wide stretch and crop. A can's top, for example, is a separate
+    // lighter copy of the same bitmap as its body.
+    return paths
+      .into_iter()
+      .filter(|path| path.fill_mode != common::DrawingPathFillMode::None)
+      .enumerate()
+      .map(|(index, path)| {
+        let mut image = image.clone();
+        image.clip_path = path.commands;
+        if path.fill_mode != common::DrawingPathFillMode::Normal
+          && let Some(shaded) = common::drawingml_image_effects::shade_bitmap_fill(
+            &image.data,
+            image.content_type.as_deref(),
+            path.fill_mode,
+          )
+        {
+          image.data = shaded.into();
+          image.content_type = Some("image/png".into());
+        }
+        if index > 0 {
+          image.alt_text = None;
+          image.hyperlink_url = None;
+        }
+        PageItem::Image(image)
+      })
+      .collect();
+  }
+  images.into_iter().map(PageItem::Image).collect()
 }
 
 fn blip_fill_image_items(
@@ -12223,6 +14152,8 @@ fn blip_fill_image_items_from_resource(
     resource,
     &blip.blip_choice,
     placeholder_color,
+    None,
+    None,
   );
   let content_type = image_data
     .content_type
@@ -12230,22 +14161,16 @@ fn blip_fill_image_items_from_resource(
     .or_else(|| resource.content_type.clone());
 
   let crop = blip_source_crop(blip_fill);
-  if let Some(a::BlipFillChoice::Tile(tile)) = blip_fill.blip_fill_choice.as_ref() {
+  // A missing bitmap mode uses the same defaults as an empty tile element.
+  if let Some(tile) = bitmap_tile(blip_fill, &a::Tile::default()) {
+    let natural_size = powerpoint_natural_tile_size(&resource.data)
+      .or_else(|| powerpoint_natural_tile_size(&image_data.data))
+      .unwrap_or((placement.frame.width_pt, placement.frame.height_pt));
     return tiled_blip_fill_image_items(
       image_data.data,
       content_type,
       tile,
-      crop,
-      drawingml_blip_compression_state(blip.compression_state),
-      placement,
-    );
-  }
-  // lclGetBitmapMode() defaults missing bitmap mode to XML_tile for MSO.
-  if blip_fill.blip_fill_choice.is_none() {
-    return tiled_blip_fill_image_items(
-      image_data.data,
-      content_type,
-      &a::Tile::default(),
+      natural_size,
       crop,
       drawingml_blip_compression_state(blip.compression_state),
       placement,
@@ -12326,12 +14251,11 @@ fn tiled_blip_fill_image_items(
   data: Bytes,
   content_type: Option<String>,
   tile: &a::Tile,
+  natural_size: (f32, f32),
   source_crop: ImageCrop,
   blip_compression_state: common::BlipCompressionState,
   placement: ImageFillPlacement,
 ) -> Vec<ImageItem> {
-  let natural_size = common::drawingml_image_tile::natural_size_pt(&data)
-    .unwrap_or((placement.frame.width_pt, placement.frame.height_pt));
   common::drawingml_image_tile::placements(
     (
       placement.frame.x_pt,
@@ -12527,6 +14451,7 @@ impl ImageEffectColorResolver for PptxImageEffectColorResolver<'_> {
       &resource.data,
       resource.content_type.as_deref(),
       &effects,
+      common::drawingml_image_effects::ImageEffectColorSpace::EmbeddedIcc,
     )
   }
 }
@@ -12537,6 +14462,8 @@ fn image_data_with_blip_effects(
   resource: &ImageResource,
   blip_choices: &[a::BlipChoice],
   placeholder_color: Option<&Color>,
+  metafile_raster: Option<PowerPointMetafileEffectRaster>,
+  cache: Option<&PptxDisplayCache>,
 ) -> ImportedImageData {
   let content_type = resource.content_type.as_deref();
   let effects = common::drawingml_image_effects::from_blip_choices(
@@ -12559,13 +14486,31 @@ fn image_data_with_blip_effects(
         contrast: None | Some(0),
       }
     )
-  }) && let Some(data) =
-    common::drawingml_image_effects::apply(&resource.data, content_type, &effects)
-  {
-    return ImportedImageData {
-      data: data.into(),
-      content_type: Some("image/png".into()),
+  }) {
+    if let Some(data) = metafile_raster.and_then(|raster| {
+      raster.0.render(&resource.data, content_type, |image| {
+        common::drawingml_image_effects::apply_to_image(image, &effects);
+      })
+    }) {
+      return ImportedImageData {
+        data: data.into(),
+        content_type: Some(common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE.into()),
+      };
+    }
+    let operation = PictureOperation::BlipEffects {
+      content_type: resource.content_type.clone(),
+      effects,
     };
+    let data = match cache {
+      Some(cache) => cache.picture(&resource.data, operation),
+      None => operation.prepare(&resource.data),
+    };
+    if let Some(data) = data {
+      return ImportedImageData {
+        data,
+        content_type: Some("image/png".into()),
+      };
+    }
   }
   ImportedImageData {
     data: resource.data.clone(),
@@ -12573,46 +14518,33 @@ fn image_data_with_blip_effects(
   }
 }
 
-fn transform_image_data_to_png(
-  data: &[u8],
-  crop: ImageCrop,
-  flip_horizontal: bool,
-  flip_vertical: bool,
-) -> Option<Vec<u8>> {
-  let mut image = image::load_from_memory(data).ok()?.to_rgba8();
-  let width = image.width();
-  let height = image.height();
-  if width == 0 || height == 0 {
-    return None;
-  }
-  let (left, cropped_width) =
-    common::drawingml_image_crop::source_interval(width, crop.left, crop.right);
-  let (top, cropped_height) =
-    common::drawingml_image_crop::source_interval(height, crop.top, crop.bottom);
-  if cropped_width == 0 || cropped_height == 0 {
-    return None;
+#[derive(Clone, Copy)]
+struct PowerPointMetafileEffectRaster(
+  common::drawingml_shape_raster::FixedOutputMetafileEffectRaster,
+);
+
+impl PowerPointMetafileEffectRaster {
+  fn new(frame: TextFrame, profile: PptxFixedOutputProfile) -> Option<Self> {
+    common::drawingml_shape_raster::FixedOutputMetafileEffectRaster::new(
+      [frame.width_pt, frame.height_pt],
+      profile.raster_dpi,
+    )
+    .map(Self)
   }
 
-  image = image::imageops::crop_imm(&image, left, top, cropped_width, cropped_height).to_image();
-  // lclMirrorGraphic mirrors custom-shape fill bitmaps directly instead of
-  // relying on a shape-level bitmap flip.
-  if flip_horizontal {
-    image = image::imageops::flip_horizontal(&image);
+  fn position(self, image: &mut ImageItem, page_height: f32) {
+    let [width, height] = self
+      .0
+      .printer_size
+      .map(|dots| dots as f32 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI);
+    [image.x_pt, image.y_pt, image.width_pt, image.height_pt] = units::office_image_matrix_bounds(
+      page_height,
+      image.x_pt,
+      page_height - image.y_pt - height,
+      width,
+      height,
+    );
   }
-  if flip_vertical {
-    image = image::imageops::flip_vertical(&image);
-  }
-  let mut output = Vec::new();
-  let encoder = PngEncoder::new(Cursor::new(&mut output));
-  encoder
-    .write_image(
-      image.as_raw(),
-      image.width(),
-      image.height(),
-      ColorType::Rgba8.into(),
-    )
-    .ok()?;
-  Some(output)
 }
 
 #[cfg(test)]
@@ -12737,7 +14669,7 @@ fn lower_text_body(
   text_body: &TextBody,
   items: &mut Vec<PageItem>,
   summary: Option<&mut PptxLayoutSummary>,
-) {
+) -> Option<common::Rect> {
   let item_start = items.len();
   // Mirroring the vertical axis reverses the reading baseline. PowerPoint
   // turns the text through half a revolution and keeps glyphs readable.
@@ -12753,13 +14685,6 @@ fn lower_text_body(
     shape_visual_rotation_degrees(shape)
   } + if shape.flip_v { 180.0 } else { 0.0 };
   let text_rect = shape_text_rectangle(shape, offset);
-  let mut text_box = text_body_frame(
-    text_rect.x_pt,
-    text_rect.y_pt,
-    text_rect.width_pt,
-    text_rect.height_pt,
-    text_body,
-  );
   // A preset text warp is shape geometry, so its paths use the outer shape
   // coordinate space. The bodyPr insets still constrain ordinary paragraph
   // layout before ECMA-376 Part 1 §20.1.9.19 computes the tight source
@@ -12772,34 +14697,61 @@ fn lower_text_body(
     width_pt: offset.width_pt(shape.size.cx),
     height_pt: offset.height_pt(shape.size.cy),
   };
+  let layout_rect = if text_body.display_properties.upright {
+    upright_text_rectangle(text_rect, word_art_target_frame, shape)
+  } else {
+    text_rect
+  };
+  let mut text_box = text_body_frame(
+    layout_rect.x_pt,
+    layout_rect.y_pt,
+    layout_rect.width_pt,
+    layout_rect.height_pt,
+    text_body,
+  );
+  let word_art_size_pt = text_body
+    .display_properties
+    .preset_text_warp
+    .is_some_and(text_on_path::supports_preset)
+    .then(|| {
+      let [scale_x, _, _, scale_y, _, _] = offset.0.as_coeffs();
+      (
+        shape.size.cx as f64 * scale_x / sdk_units::EMUS_PER_POINT as f64,
+        shape.size.cy as f64 * scale_y / sdk_units::EMUS_PER_POINT as f64,
+      )
+    });
   if flat_text && let Some((dx, dy)) = flat_text_offset(shape, word_art_target_frame, text_rect) {
     text_box.x_pt += dx;
     text_box.y_pt += dy;
     word_art_target_frame.x_pt += dx;
     word_art_target_frame.y_pt += dy;
   }
-  lower_text_body_at_with_font_ref(
-    TextBodyLoweringContext {
-      import: context.import,
-      slide: Some(context.slide),
-      image_resources: Some(&context.slide.image_resources),
-      page_index: context.page_index,
-      fixed_output: context.fixed_output,
+  let static_text_bounds = lower_text_body_at_with_style(
+    context.import,
+    text_box,
+    text_body,
+    TextStyleLoweringInputs {
+      font_reference: shape
+        .shape_style_refs
+        .as_ref()
+        .map(|style| &style.font_reference),
+      shape_hyperlink_url: shape.hyperlink_url.as_deref(),
+      base_latin_font: context.slide.shape_base_latin_font(shape.sub_type),
+      word_art_target_frame: Some(word_art_target_frame),
+      word_art_size_pt,
       // ECMA-376 §21.1.2.1.1: ordinary shape xfrm also rotates its text;
       // only bodyPr@upright opts out. Camera rotation is an additional pivot.
       shape_text_rotation_deg: (!text_body.display_properties.upright)
         .then_some(visible_shape_rotation),
+      frontal_shape_scene: frontal_camera.then_some(shape.scene3d.as_ref()).flatten(),
+      ..TextStyleLoweringInputs::default()
     },
-    text_box,
-    word_art_target_frame,
-    text_body,
-    (
-      shape
-        .shape_style_refs
-        .as_ref()
-        .map(|style| &style.font_reference),
-      shape.hyperlink_url.as_deref(),
-    ),
+    TextLoweringRuntime {
+      slide: Some(context.slide),
+      image_resources: Some(&context.slide.image_resources),
+      page_index: context.page_index,
+      fixed_output: context.fixed_output,
+    },
     summary,
     items,
   );
@@ -12817,6 +14769,7 @@ fn lower_text_body(
       ));
     }
   }
+  static_text_bounds
 }
 
 fn lower_text_body_at_with_table_style(
@@ -12846,48 +14799,6 @@ fn lower_text_body_at_with_table_style(
   );
 }
 
-fn lower_text_body_at_with_font_ref(
-  context: TextBodyLoweringContext<'_>,
-  frame: TextFrame,
-  word_art_target_frame: TextFrame,
-  text_body: &TextBody,
-  style_references: (Option<&FontStyleReference>, Option<&str>),
-  summary: Option<&mut PptxLayoutSummary>,
-  items: &mut Vec<PageItem>,
-) {
-  let (font_reference, shape_hyperlink_url) = style_references;
-  lower_text_body_at_with_style(
-    context.import,
-    frame,
-    text_body,
-    TextStyleLoweringInputs {
-      font_reference,
-      shape_hyperlink_url,
-      word_art_target_frame: Some(word_art_target_frame),
-      shape_text_rotation_deg: context.shape_text_rotation_deg,
-      ..TextStyleLoweringInputs::default()
-    },
-    TextLoweringRuntime {
-      image_resources: context.image_resources,
-      page_index: context.page_index,
-      slide: context.slide,
-      fixed_output: context.fixed_output,
-    },
-    summary,
-    items,
-  );
-}
-
-#[derive(Clone, Copy)]
-struct TextBodyLoweringContext<'a> {
-  import: &'a PowerPointImport,
-  slide: Option<&'a SlidePersist>,
-  image_resources: Option<&'a HashMap<String, ImageResource>>,
-  page_index: usize,
-  fixed_output: PptxFixedOutputProfile,
-  shape_text_rotation_deg: Option<f32>,
-}
-
 #[derive(Clone, Copy, Default)]
 struct TextStyleLoweringInputs<'a> {
   cached_diagram_rotation_deg: Option<f32>,
@@ -12896,11 +14807,14 @@ struct TextStyleLoweringInputs<'a> {
   table_text_style: Option<&'a TableStyleTextProperties>,
   table_cell: bool,
   shape_hyperlink_url: Option<&'a str>,
+  base_latin_font: Option<&'a str>,
   base_font_size_pt: Option<f32>,
   auto_fit_font_scale: Option<f32>,
   rotation_center_pt: Option<(f32, f32)>,
   word_art_target_frame: Option<TextFrame>,
+  word_art_size_pt: Option<(f64, f64)>,
   shape_text_rotation_deg: Option<f32>,
+  frontal_shape_scene: Option<&'a a::Scene3DType>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -12911,6 +14825,14 @@ struct TextLoweringRuntime<'a> {
   fixed_output: PptxFixedOutputProfile,
 }
 
+struct WordArtLayout {
+  first_item: usize,
+  lines: Option<Vec<TextWarpLine>>,
+  follow_path: bool,
+  path_size_pt: Option<(f64, f64)>,
+  trailing_edge: Option<f32>,
+}
+
 fn lower_text_body_at_with_style(
   import: &PowerPointImport,
   frame: TextFrame,
@@ -12919,7 +14841,7 @@ fn lower_text_body_at_with_style(
   runtime: TextLoweringRuntime<'_>,
   summary: Option<&mut PptxLayoutSummary>,
   items: &mut Vec<PageItem>,
-) {
+) -> Option<common::Rect> {
   lower_text_body_at_with_style_and_scale(
     import,
     frame,
@@ -12928,7 +14850,7 @@ fn lower_text_body_at_with_style(
     runtime,
     summary,
     items,
-  );
+  )
 }
 
 fn lower_text_body_at_with_style_and_scale(
@@ -12939,9 +14861,12 @@ fn lower_text_body_at_with_style_and_scale(
   runtime: TextLoweringRuntime<'_>,
   mut summary: Option<&mut PptxLayoutSummary>,
   items: &mut Vec<PageItem>,
-) {
+) -> Option<common::Rect> {
   let frame = frame.on_writing_axes(text_body.display_properties.vertical);
   let mut options = TextLoweringOptions::from_text_body(text_body);
+  options.table_cell = style_inputs.table_cell;
+  // A collapsed text frame still paints complete lines from its inset origin.
+  options.word_wrap &= frame.width_pt > 0.0;
   if style_inputs.cached_diagram_rotation_deg.is_some() {
     options.set_diagram_font_cell(text_body);
     options.diagram_printer_line_origin_pt = style_inputs.diagram_printer_line_origin_pt;
@@ -12950,7 +14875,17 @@ fn lower_text_body_at_with_style_and_scale(
     .rotation_center_pt
     .or_else(|| rotated_text_area_center(frame, options.rotation_deg));
   let mut stacked = stacked_text::StackedText::from_body(text_body);
-  let base_style = text_base_style(
+  let follow_path = text_body
+    .display_properties
+    .preset_text_warp
+    .is_some_and(text_on_path::supports_preset)
+    && matches!(
+      options.vertical,
+      None | Some(a::TextVerticalValues::Horizontal)
+    )
+    && options.rotation_deg.rem_euclid(360.0) == 0.0
+    && text_body.display_properties.camera_z_rotation_degrees() == 0.0;
+  let mut base_style = text_base_style(
     import,
     runtime.slide,
     text_body,
@@ -12962,8 +14897,12 @@ fn lower_text_body_at_with_style_and_scale(
       .shape_text_rotation_deg
       .or(style_inputs.cached_diagram_rotation_deg)
       .unwrap_or_default(),
+    style_inputs.frontal_shape_scene,
   );
-  let mut text_metrics = TextMetrics::new();
+  if let Some(family) = style_inputs.base_latin_font {
+    base_style.font_family = Some(Arc::from(family));
+  }
+  let mut text_metrics = TextMetrics::for_powerpoint_text(options.compatible_line_spacing);
   let (font_scale, line_scale) = style_inputs.auto_fit_font_scale.map_or_else(
     || text_auto_fit_scales(&options),
     |font_scale| (font_scale, options.line_scale),
@@ -12971,9 +14910,9 @@ fn lower_text_body_at_with_style_and_scale(
   options.font_scale = font_scale;
   options.line_scale = line_scale;
 
-  if stacked.is_some() {
-    // The stacked formatter consumes complete logical lines and applies both
-    // frame limits on its own writing axes after run formatting.
+  if stacked.is_some() || follow_path {
+    // These formatters consume complete logical lines and fit them in their
+    // own coordinate systems after run formatting.
     options.word_wrap = false;
     options.clip_vertical_overflow = false;
   }
@@ -12982,6 +14921,7 @@ fn lower_text_body_at_with_style_and_scale(
     TextBodyLayoutContext {
       import,
       slide: runtime.slide,
+      image_resources: runtime.image_resources,
       frame,
       base_style: &base_style,
       font_reference: style_inputs.font_reference,
@@ -12992,6 +14932,11 @@ fn lower_text_body_at_with_style_and_scale(
     &paragraphs,
     text_body.display_properties.anchor,
     &mut text_metrics,
+    if follow_path {
+      PowerPointAdvanceGrid::Master
+    } else {
+      PowerPointAdvanceGrid::Printer
+    },
   );
   let estimated_height = prepared_body.height_pt;
   let y_pt = if stacked.is_some() {
@@ -13014,12 +14959,20 @@ fn lower_text_body_at_with_style_and_scale(
     }
   };
 
-  let mut cursor = TextCursor {
-    x_pt: frame.x_pt,
-    y_pt,
-    column_index: 0,
-  };
+  let (mut cursor, anchor_offset_pt) = TextCursor::anchored(frame, y_pt, &options);
   let item_start = items.len();
+  let mut word_art = WordArtLayout {
+    first_item: item_start,
+    lines: (follow_path
+      || text_body
+        .display_properties
+        .preset_text_warp
+        .is_some_and(drawingml_text_warp::has_multiple_bands))
+    .then(Vec::new),
+    follow_path,
+    path_size_pt: style_inputs.word_art_size_pt,
+    trailing_edge: None,
+  };
   let mut auto_numbering = AutoNumberingState::default();
   for (paragraph_index, (paragraph, prepared)) in
     paragraphs.iter().zip(prepared_body.paragraphs).enumerate()
@@ -13028,7 +14981,6 @@ fn lower_text_body_at_with_style_and_scale(
       ParagraphLoweringContext {
         import,
         slide: runtime.slide,
-        base_style: &base_style,
         options: &options,
         frame,
         shape_hyperlink_url: style_inputs.shape_hyperlink_url,
@@ -13037,6 +14989,7 @@ fn lower_text_body_at_with_style_and_scale(
         paragraph_count: paragraphs.len(),
         center_offset_pt: prepared_body.center_offset_pt,
         anchored_block: prepared_body.anchored_block,
+        anchor_offset_pt,
       },
       paragraph,
       paragraph_index,
@@ -13048,6 +15001,7 @@ fn lower_text_body_at_with_style_and_scale(
         text_metrics: &mut text_metrics,
         auto_numbering: &mut auto_numbering,
         stacked: stacked.as_mut(),
+        word_art: Some(&mut word_art),
       },
     );
     if clipped {
@@ -13066,10 +15020,21 @@ fn lower_text_body_at_with_style_and_scale(
   if runtime.fixed_output.forbids_transparency {
     omit_archival_character_effects(&mut items[item_start..]);
   }
+  let target_frame = style_inputs.word_art_target_frame.unwrap_or(frame);
   apply_word_art_transform(
     &mut items[item_start..],
-    style_inputs.word_art_target_frame.unwrap_or(frame),
+    target_frame,
     frame,
+    text_body,
+    &mut text_metrics,
+    &word_art,
+  );
+  picture_text::bind(
+    &mut items[item_start..],
+    import,
+    runtime,
+    target_frame,
+    style_inputs.shape_text_rotation_deg.unwrap_or_default(),
     text_body,
     &mut text_metrics,
   );
@@ -13080,7 +15045,7 @@ fn lower_text_body_at_with_style_and_scale(
     .unwrap_or_default()
     .rem_euclid(360.0)
     == 0.0
-    && let Some(image) = static_text::render(
+    && let Some((image, camera_bounds)) = static_text::render(
       &items[item_start..],
       &mut text_metrics,
       runtime.fixed_output,
@@ -13088,7 +15053,7 @@ fn lower_text_body_at_with_style_and_scale(
   {
     items.truncate(item_start);
     items.push(PageItem::Image(image));
-    return;
+    return Some(camera_bounds);
   }
   apply_text_camera_z_rotation(
     &mut items[item_start..],
@@ -13120,6 +15085,7 @@ fn lower_text_body_at_with_style_and_scale(
     runtime.fixed_output,
     runtime.slide.map(|slide| slide.size),
   );
+  None
 }
 
 fn apply_word_art_transform(
@@ -13128,6 +15094,7 @@ fn apply_word_art_transform(
   paint_frame: TextFrame,
   text_body: &TextBody,
   text_metrics: &mut TextMetrics,
+  word_art: &WordArtLayout,
 ) {
   let Some(preset) = text_body
     .display_properties
@@ -13137,42 +15104,74 @@ fn apply_word_art_transform(
   else {
     return;
   };
-  let applied = crate::common::drawingml_text_warp::apply_to_text_items(
-    items,
-    preset,
-    common::Rect {
-      origin: common::Point {
-        x: common::Pt(target_frame.x_pt),
-        y: common::Pt(target_frame.y_pt),
-      },
-      size: common::Size {
-        width: common::Pt(target_frame.width_pt),
-        height: common::Pt(target_frame.height_pt),
-      },
-    },
-    common::Rect {
-      origin: common::Point {
-        x: common::Pt(paint_frame.x_pt),
-        y: common::Pt(paint_frame.y_pt),
-      },
-      size: common::Size {
-        width: common::Pt(paint_frame.width_pt),
-        height: common::Pt(paint_frame.height_pt),
-      },
-    },
-    text_metrics,
-    true,
+  let target = common_rect(
+    target_frame.x_pt,
+    target_frame.y_pt,
+    target_frame.width_pt,
+    target_frame.height_pt,
   );
-  if applied {
-    bind_character_linear_gradients(
+  let paint = common_rect(
+    paint_frame.x_pt,
+    paint_frame.y_pt,
+    paint_frame.width_pt,
+    paint_frame.height_pt,
+  );
+  let legacy = text_body.display_properties.from_word_art;
+  let followed_lines = word_art.lines.as_ref().filter(|lines| {
+    word_art.follow_path
+      && text_on_path::apply(
+        lines,
+        items,
+        preset,
+        target,
+        paint,
+        word_art.path_size_pt,
+        legacy,
+      )
+  });
+  let applied = followed_lines.is_some()
+    || word_art.lines.as_ref().is_some_and(|lines| {
+      !word_art.follow_path
+        && drawingml_text_warp::apply_banded_to_text_items(
+          items,
+          lines,
+          preset,
+          target,
+          paint,
+          text_metrics,
+        )
+    })
+    || drawingml_text_warp::apply_to_text_items(
       items,
-      common_rect(
-        paint_frame.x_pt,
-        paint_frame.y_pt,
-        paint_frame.width_pt,
-        paint_frame.height_pt,
-      ),
+      preset,
+      target,
+      paint,
+      text_metrics,
+      true,
+      word_art.trailing_edge,
     );
+  if applied {
+    bind_character_linear_gradients(items, paint);
+  }
+  if legacy && let Some(lines) = followed_lines {
+    for line in lines {
+      let row = &mut items[line.items.clone()];
+      let needs_ink_bounds = row.iter().any(|item| {
+        matches!(item, PageItem::Text(text) if text.style.pdf_glyph_outline_options.as_deref()
+          .is_some_and(has_linear_character_gradient))
+      });
+      if needs_ink_bounds && let Some(ink) = warped_text_ink_bounds(row, text_metrics) {
+        // Office maps a legacy curved row's gradient to its projected glyph
+        // outlines. The stroke width remains independent of this brush.
+        let bounds = common_rect(
+          ink.x0 as f32,
+          ink.y0 as f32,
+          ink.width() as f32,
+          ink.height() as f32,
+        );
+        bind_character_linear_gradients(row, bounds);
+      }
+    }
   }
 }
 
@@ -13230,6 +15229,19 @@ fn rotate_text_items_about(items: &mut [PageItem], center: (f32, f32), rotation_
     let PageItem::Text(text) = item else {
       continue;
     };
+    if text.style.rotation_deg.rem_euclid(360.0) == 0.0
+      && text
+        .style
+        .pdf_glyph_outline_options
+        .as_ref()
+        .is_some_and(|options| options.text_warp.is_some() || options.image_fill.is_some())
+    {
+      // Rotate the fitted outlines and their paint together. Moving the
+      // source glyph origin first would feed shifted points into the warp.
+      text.rotation_center_pt = Some(center);
+      text.style.rotation_deg = rotation_deg;
+      continue;
+    }
     let old_center = text.rotation_center_pt.unwrap_or((text.x_pt, text.y_pt));
     let new_center = rotate_point(
       old_center.0,
@@ -13258,6 +15270,25 @@ fn omit_archival_character_effects(items: &mut [PageItem]) {
       _ => {}
     }
   }
+}
+
+pub(crate) fn render_drawingml_text_camera(
+  item: &mut PageItem,
+  metrics: &mut TextMetrics,
+  clip: common::Rect,
+  raster_dpi: u32,
+) {
+  let profile = PptxFixedOutputProfile {
+    raster_dpi: raster_dpi as f32,
+    forbids_transparency: false,
+  };
+  if let PageItem::Text(text) = item
+    && let Some(image) = static_text::worksheet_plane(text, metrics, profile, clip)
+  {
+    *item = PageItem::Image(image);
+    return;
+  }
+  materialize_drawingml_text_effects(std::slice::from_mut(item), metrics, profile, None);
 }
 
 fn materialize_drawingml_text_effects(
@@ -13303,6 +15334,24 @@ fn materialize_drawingml_text_effects(
       &mut effects,
       text.style.rotation_deg,
     );
+    if static3d.is_none()
+      && let Some(overlay) = common::drawingml_image_effects::unchanged_foreground_overlay(&effects)
+      && let Some(image) =
+        powerpoint_outlined_text_inner_shadow(text, text_metrics, fixed_output, &overlay)
+    {
+      // PowerPoint keeps the foreground glyph fill, pen and search text in
+      // the vector route. The separately masked inner shadow follows them.
+      text.style.drawingml_text_effects = None;
+      *item = PageItem::Group {
+        mask: None,
+        clip: None,
+        transform: None,
+        blend_mode: common::BlendMode::Normal,
+        opacity: 1.0,
+        items: vec![PageItem::Text(text.clone()), PageItem::Image(image)],
+      };
+      continue;
+    }
     let simple_text_glow = simple_shape_glow(&effects).filter(|_| static3d.is_none());
     if matches!(
       simple_text_glow,
@@ -13444,15 +15493,21 @@ fn materialize_drawingml_text_effects(
         bottom_pt: bounds.origin.y.0 + bounds.size.height.0 - ink_top,
       }
     } else if crops_to_effect_output {
-      powerpoint_text_effect_source_bounds(text, ink_left, ink_top, text_metrics)
+      powerpoint_text_effect_source_bounds(text, ink_left, ink_top, text_metrics, None)
     } else {
       paint_source_bounds
     };
-    let Some(output_bounds) = common::drawingml_image_effects::container_output_bounds_with_anchor(
-      &raster_effects,
-      effect_source_bounds,
-      anchor_bounds,
-    ) else {
+    let output_bounds = if static3d.is_some() && raster_effects.effects.is_empty() {
+      effect_source_bounds
+    } else if let Some(bounds) =
+      common::drawingml_image_effects::container_output_bounds_with_anchor(
+        &raster_effects,
+        effect_source_bounds,
+        anchor_bounds,
+      )
+    {
+      bounds
+    } else {
       continue;
     };
     let mut shadow_path = shadow.and_then(|shadow| {
@@ -13662,41 +15717,42 @@ fn materialize_drawingml_text_effects(
       &mut raster_effects,
       raster.pixels_per_point / (96.0 / 72.0),
     );
-    if common::drawingml_image_effects::apply_container_to_padded_image_with_sources_on_raster(
-      &mut raster.image,
-      &raster_effects,
-      common::drawingml_image_effects::ImageEffectSourceGeometry {
-        paint_left_px: -relative_left * raster.pixels_per_point,
-        paint_top_px: -relative_top * raster.pixels_per_point,
-        paint_width_px: ink_width * raster.pixels_per_point,
-        paint_height_px: ink_height * raster.pixels_per_point,
-        shadow_anchor_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0)
-          * raster.pixels_per_point,
-        shadow_anchor_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0)
-          * raster.pixels_per_point,
-        shadow_anchor_width_px: anchor.size.width.0 * raster.pixels_per_point,
-        shadow_anchor_height_px: anchor.size.height.0 * raster.pixels_per_point,
-        anchor_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
-        anchor_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
-        anchor_width_px: anchor.size.width.0 * raster.pixels_per_point,
-        anchor_height_px: anchor.size.height.0 * raster.pixels_per_point,
-        ramp_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
-        ramp_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
-        ramp_width_px: anchor.size.width.0 * raster.pixels_per_point,
-        ramp_height_px: anchor.size.height.0 * raster.pixels_per_point,
-      },
-      common::drawingml_image_effects::ImageEffectSourceImages {
-        fill: raster.fill_image.as_ref(),
-        line: raster.line_image.as_ref(),
-        fill_line: raster.fill_line_image.as_ref(),
-        children: raster.children_image.as_ref(),
-        effect_mask: None,
-        reflection_paint: None,
-        bounds: Default::default(),
-      },
-      raster_scale,
-    )
-    .is_none()
+    if !raster_effects.effects.is_empty()
+      && common::drawingml_image_effects::apply_container_to_padded_image_with_sources_on_raster(
+        &mut raster.image,
+        &raster_effects,
+        common::drawingml_image_effects::ImageEffectSourceGeometry {
+          paint_left_px: -relative_left * raster.pixels_per_point,
+          paint_top_px: -relative_top * raster.pixels_per_point,
+          paint_width_px: ink_width * raster.pixels_per_point,
+          paint_height_px: ink_height * raster.pixels_per_point,
+          shadow_anchor_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0)
+            * raster.pixels_per_point,
+          shadow_anchor_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0)
+            * raster.pixels_per_point,
+          shadow_anchor_width_px: anchor.size.width.0 * raster.pixels_per_point,
+          shadow_anchor_height_px: anchor.size.height.0 * raster.pixels_per_point,
+          anchor_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
+          anchor_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
+          anchor_width_px: anchor.size.width.0 * raster.pixels_per_point,
+          anchor_height_px: anchor.size.height.0 * raster.pixels_per_point,
+          ramp_left_px: (anchor.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
+          ramp_top_px: (anchor.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
+          ramp_width_px: anchor.size.width.0 * raster.pixels_per_point,
+          ramp_height_px: anchor.size.height.0 * raster.pixels_per_point,
+        },
+        common::drawingml_image_effects::ImageEffectSourceImages {
+          fill: raster.fill_image.as_ref(),
+          line: raster.line_image.as_ref(),
+          fill_line: raster.fill_line_image.as_ref(),
+          children: raster.children_image.as_ref(),
+          effect_mask: None,
+          reflection_paint: None,
+          bounds: Default::default(),
+        },
+        raster_scale,
+      )
+      .is_none()
     {
       continue;
     }
@@ -13781,6 +15837,58 @@ fn materialize_drawingml_text_effects(
   }
 }
 
+fn powerpoint_outlined_text_inner_shadow(
+  text: &TextItem,
+  metrics: &mut TextMetrics,
+  profile: PptxFixedOutputProfile,
+  overlay: &common::drawingml_image_effects::ImageEffectContainer,
+) -> Option<ImageItem> {
+  if profile.forbids_transparency
+    || text.style.rotation_deg != 0.0
+    || text.paint_clip.is_some()
+    || text.style.underline
+    || text.style.strikethrough
+  {
+    return None;
+  }
+  let run = common_text_run(text.clone());
+  let path = common::drawingml_shape_raster::outlined_text_effect_source(&run, metrics)?;
+  let bounds = common::drawingml_stroke::path_paint_bounds(&path);
+  let left = f64::from(bounds.origin.x.0);
+  let top = f64::from(bounds.origin.y.0);
+  let bounds = kurbo::Rect::new(
+    left,
+    top,
+    left + f64::from(bounds.size.width.0),
+    top + f64::from(bounds.size.height.0),
+  );
+  // The outlined-character inner shadow scales both lengths with the run's
+  // nominal em. The 22/44/66/88 pt controls and independent length sweeps
+  // match a 112.5 pt reference em on the fixed-output surface.
+  const REFERENCE_FONT_SIZE_PT: f32 = 112.5;
+  let font_size_pt = text
+    .style
+    .drawingml_nominal_font_size_pt
+    .unwrap_or(text.style.font_size_pt);
+  let mut overlay = overlay.clone();
+  common::drawingml_image_effects::scale_container_pixel_lengths(
+    &mut overlay,
+    font_size_pt / REFERENCE_FONT_SIZE_PT,
+  );
+  // For text, both fill and pen contribute to the caster. The PDF soft
+  // mask carries its own alpha over the original vector foreground.
+  let (bitmap, bounds) = common::drawingml_shape_raster::office_inner_shadow_overlay(
+    &[common::DisplayItem::Path(path)],
+    bounds,
+    &overlay,
+    profile.pixels_per_point(),
+    units::POINTS_PER_CSS_PIXEL,
+  )?;
+  let mut image = powerpoint_text_effect_image(&bitmap, bounds, text)?;
+  image.content_type = Some(common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE.to_owned());
+  Some(image)
+}
+
 fn powerpoint_text_shadow_sample_bounds(
   source: common::Rect,
   mut output: common::drawingml_image_effects::EffectOutputBounds,
@@ -13833,7 +15941,7 @@ fn render_powerpoint_transformed_text_shadow(
   // the padded character cell for allocation even though only glyphs cast.
   let source =
     if matches!(path.fill, common::Fill::Solid(_) | common::Fill::None) && path.stroke.is_none() {
-      let cell = powerpoint_text_effect_source_bounds(text, 0.0, 0.0, metrics);
+      let cell = powerpoint_text_effect_source_bounds(text, 0.0, 0.0, metrics, None);
       common::drawingml_geometry::transform_rect_bounds(
         kurbo::Rect::new(
           cell.left_pt.into(),
@@ -13931,7 +16039,6 @@ fn render_powerpoint_text_glow(
 ) -> Option<ImageItem> {
   use common::drawingml_image_effects as effects;
   use common::drawingml_shape_raster as raster;
-  use kurbo::Shape as _;
 
   if text.style.rotation_deg != 0.0
     || text.paint_clip.is_some()
@@ -13950,20 +16057,16 @@ fn render_powerpoint_text_glow(
   let ImageEffect::Glow { radius_px, .. } = &mut glow else {
     return None;
   };
-  let ascent = text
+  let compatible = text
     .drawingml_text_effect_anchor
-    .filter(|anchor| anchor.ascent_pt > 0.0)
-    .map_or_else(
-      || powerpoint_text_cell_ascent(text, true, metrics),
-      |anchor| anchor.ascent_pt,
-    );
-  *radius_px *= effects::text_geometry_render_scale(ascent);
-  let radius_pt = *radius_px * units::POINTS_PER_CSS_PIXEL;
-  if !radius_pt.is_finite() || radius_pt <= 0.0 {
-    return None;
-  }
-  configure_powerpoint_radial_glow(&mut glow);
-
+    .is_none_or(|anchor| anchor.compatible_line_spacing);
+  let run_ascent = powerpoint_text_glow_ascent(&text.style, compatible, metrics);
+  let line_ascent = text
+    .drawingml_text_effect_anchor
+    .filter(|anchor| anchor.glow_ascent_pt > 0.0)
+    .map_or(run_ascent, |anchor| anchor.glow_ascent_pt);
+  let length_scale = effects::text_geometry_render_scale(line_ascent);
+  *radius_px *= effects::fixed_output_text_glow_length_scale(*radius_px, length_scale);
   let run = common_text_run(text.clone());
   let (paint, source) = if let Some(path) = raster::outlined_text_effect_source(&run, metrics) {
     (
@@ -13971,69 +16074,20 @@ fn render_powerpoint_text_glow(
       common::DisplayItem::Path(path),
     )
   } else {
-    let commands = raster::text_geometry_commands(&run, metrics)?;
-    if commands.is_empty() {
-      return None;
-    }
-    let ink = common::text_warp_projection::common_commands_to_bez_path(&commands).bounding_box();
+    // Office submits outline paint with tight bounds, while a solid text
+    // primitive keeps the same padded character cell as its shadow.
+    let cell = powerpoint_text_effect_source_bounds(text, 0.0, 0.0, metrics, Some(run_ascent));
     (
       common_rect(
-        ink.x0 as f32,
-        ink.y0 as f32,
-        ink.width() as f32,
-        ink.height() as f32,
+        cell.left_pt,
+        cell.top_pt,
+        cell.right_pt - cell.left_pt,
+        cell.bottom_pt - cell.top_pt,
       ),
       common::DisplayItem::Text(Box::new(run)),
     )
   };
-  // The completed outline owns the glow surface. Radius and the printer
-  // guard enlarge the tight paint rectangle before the selected DPI tier
-  // rounds its two bitmap extents independently.
-  let printer_dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-  let outset = radius_pt + printer_dot;
-  let left = powerpoint_printer_edge(paint.origin.x.0 - outset, f64::floor);
-  let top = powerpoint_printer_edge(paint.origin.y.0 - outset, f64::floor);
-  let right = powerpoint_printer_edge(paint.origin.x.0 + paint.size.width.0 + outset, f64::ceil);
-  let bottom = powerpoint_printer_edge(paint.origin.y.0 + paint.size.height.0 + outset, f64::ceil);
-  let width = right - left;
-  let height = bottom - top;
-  let density = profile.simple_shape_glow_pixels_per_point(radius_pt);
-  let width_px = (width * density).round() as u32;
-  let height_px = (height * density).round() as u32;
-  if width_px == 0 || height_px == 0 || u64::from(width_px) * u64::from(height_px) > 16_777_216 {
-    return None;
-  }
-  let scale_x = width_px as f32 / width;
-  let scale_y = height_px as f32 / height;
-  let mut bitmap = raster::rasterize_vector_items_at_mapping(
-    &[source],
-    raster::PageToRasterMapping {
-      width_px,
-      height_px,
-      scale_x,
-      scale_y,
-      translate_x: -left * scale_x,
-      translate_y: -top * scale_y,
-      text_hinting: None,
-    },
-    raster::RasterPrimitiveAntialiasing::Aliased,
-  )?;
-  let mut graph = effects::ImageEffectContainer {
-    kind: effects::ImageEffectContainerKind::Tree,
-    effects: vec![glow],
-  };
-  effects::scale_container_pixel_lengths(&mut graph, density * units::POINTS_PER_CSS_PIXEL);
-  effects::apply_container_to_padded_image_with_sources(
-    &mut bitmap,
-    &graph,
-    0.0,
-    0.0,
-    width_px as f32,
-    height_px as f32,
-    Default::default(),
-  );
-  let sample = common_rect(left, top, width - 0.5 / density, height - 0.5 / density);
-  let bounds = powerpoint_sampled_image_bounds(sample, width_px, height_px, density);
+  let (bitmap, bounds) = powerpoint_glow_bitmap(&[source], paint, profile, glow)?;
   powerpoint_text_effect_image(&bitmap, bounds, text)
 }
 
@@ -14052,13 +16106,16 @@ fn powerpoint_text_with_backdrop(backdrop: PageItem, mut foreground: TextItem) -
 
 fn apply_powerpoint_archival_effects(
   effects: &mut common::drawingml_image_effects::ImageEffectContainer,
+  flat_source: bool,
 ) {
-  common::drawingml_image_effects::resolve_soft_edges(
-    effects,
-    common::drawingml_image_effects::SoftEdgeOutput::PreserveInput,
-  );
-  // PowerPoint omits the top-level outer shadow from flat shape effect lists.
-  // An authored tree has its own composition.
+  if flat_source {
+    common::drawingml_image_effects::resolve_soft_edges(
+      effects,
+      common::drawingml_image_effects::SoftEdgeOutput::PreserveInput,
+    );
+  }
+  // PowerPoint drops top-level outer shadows before sizing both 2D and 3D
+  // shape layers. An authored tree has its own composition.
   if effects.kind != common::drawingml_image_effects::ImageEffectContainerKind::Sibling {
     return;
   }
@@ -14083,14 +16140,19 @@ fn prepare_pptx_semantic_overlay_style(style: &mut TextStyle) {
 }
 
 fn pptx_text_baseline_offset(text: &TextItem, text_metrics: &mut TextMetrics) -> f32 {
-  if text.style.use_windows_font_metrics {
-    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
-      &text.text,
-      &text.style,
-      text.line_height_pt,
-    )
+  pptx_run_baseline_offset(&text.text, &text.style, text.line_height_pt, text_metrics)
+}
+
+fn pptx_run_baseline_offset(
+  text: &str,
+  style: &TextStyle,
+  line_height_pt: f32,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  if style.use_windows_font_metrics {
+    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(text, style, line_height_pt)
   } else {
-    text_metrics.baseline_offset_in_line_for_text(&text.text, &text.style, text.line_height_pt)
+    text_metrics.baseline_offset_in_line_for_text(text, style, line_height_pt)
   }
 }
 
@@ -14114,7 +16176,8 @@ fn configure_powerpoint_text_reflection(
     // filter fits the printer-realized descent into the same cell, then
     // subtracts it from the layout rectangle's bottom for alignment.
     let height_pt = powerpoint_text_cell_height(&text.style, true, text_metrics);
-    let layout_fraction = text_metrics.powerpoint_single_line_ascent_fraction(&*text.style)?;
+    let layout_fraction =
+      text_metrics.powerpoint_single_line_ascent_fraction(&*text.style, None)?;
     let layout_ascent_pt = printer_ascent(height_pt * layout_fraction);
     let descent_pt = units::quantize_points_to_office_print_grid(
       height_pt * cell.descent / (cell.ascent + cell.descent),
@@ -14164,6 +16227,7 @@ fn powerpoint_text_effect_source_bounds(
   ink_left: f32,
   ink_top: f32,
   text_metrics: &mut TextMetrics,
+  ascent: Option<f32>,
 ) -> common::drawingml_image_effects::EffectOutputBounds {
   // A period, an accented capital and a descender all have the same shadow
   // height in Office. The transparent source encloses the run's natural cell
@@ -14201,7 +16265,7 @@ fn powerpoint_text_effect_source_bounds(
       };
     }
   }
-  let cell = powerpoint_padded_run_bounds(text, compatible, text_metrics);
+  let cell = powerpoint_padded_run_bounds(text, compatible, text_metrics, ascent);
   common::drawingml_image_effects::EffectOutputBounds {
     left_pt: cell.left_pt - ink_left,
     top_pt: cell.top_pt - ink_top,
@@ -14214,11 +16278,13 @@ fn powerpoint_padded_run_bounds(
   text: &TextItem,
   compatible: bool,
   text_metrics: &mut TextMetrics,
+  ascent: Option<f32>,
 ) -> common::drawingml_image_effects::EffectOutputBounds {
   let baseline = text.y_pt + pptx_text_baseline_offset(text, text_metrics);
   let advance = powerpoint_text_effect_run_advance(text, text_metrics);
   let cell_height = powerpoint_text_effect_cell_height(text, compatible, text_metrics);
-  let ascent = powerpoint_text_cell_ascent(text, compatible, text_metrics);
+  let ascent =
+    ascent.unwrap_or_else(|| powerpoint_text_cell_ascent(text, compatible, text_metrics));
   powerpoint_padded_character_cell(text.x_pt, baseline, advance, ascent, cell_height)
 }
 
@@ -14375,6 +16441,20 @@ fn powerpoint_text_cell_ascent(
   }
 }
 
+fn powerpoint_text_glow_ascent(
+  style: &TextStyle,
+  compatible: bool,
+  metrics: &mut TextMetrics,
+) -> f32 {
+  let ppem = (style.font_size_pt * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH).round();
+  if let Some(fraction) = metrics.powerpoint_single_line_ascent_fraction(style, Some(ppem)) {
+    let height = powerpoint_text_cell_height(style, compatible, metrics);
+    units::quantize_points_to_office_print_grid(height * fraction)
+  } else {
+    metrics.line_vertical_metrics(style).ascent_pt
+  }
+}
+
 fn assign_drawingml_text_effect_line_anchor(
   items: &mut [PageItem],
   text_metrics: &mut TextMetrics,
@@ -14400,6 +16480,23 @@ fn assign_drawingml_text_effect_line_anchor(
     PageItem::Text(text) if !text.style.drawingml_character_bullet => Some(text),
     _ => None,
   });
+  let has_glow = items.iter().any(|item| {
+    matches!(item, PageItem::Text(text)
+      if text.style.drawingml_text_effects.as_ref()
+        .is_some_and(common::drawingml_image_effects::contains_glow))
+  });
+  // The bitmap padding belongs to the glyph run. Glow radius uses the
+  // largest printer-aligned ascent on the physical line.
+  let glow_ascent_pt = if has_glow {
+    body_runs
+      .clone()
+      .map(|text| &*text.style)
+      .chain(paragraph_mark)
+      .map(|style| powerpoint_text_glow_ascent(style, compatible_line_spacing, text_metrics))
+      .fold(0.0_f32, f32::max)
+  } else {
+    0.0
+  };
   let ascent_pt = if compatible_line_spacing {
     // The line reserves the largest descent across its faces, including the
     // paragraph mark. Either the design cell or its printer realization can
@@ -14477,6 +16574,7 @@ fn assign_drawingml_text_effect_line_anchor(
       text.drawingml_text_effect_anchor = Some(DrawingmlTextEffectAnchor {
         bounds: anchor,
         ascent_pt,
+        glow_ascent_pt,
         compatible_line_spacing,
       });
     }
@@ -14523,7 +16621,7 @@ fn pptx_text_preserves_semantic_overlay(text: &TextItem) -> bool {
     .is_none_or(|options| options.semantic_text_overlay)
 }
 
-fn lift_pptx_semantic_text_overlays(items: &mut Vec<PageItem>) {
+fn flatten_pptx_text_effect_groups(items: &mut Vec<PageItem>) {
   let source = std::mem::take(items);
   for mut item in source {
     let lift = if let PageItem::Group {
@@ -14535,15 +16633,21 @@ fn lift_pptx_semantic_text_overlays(items: &mut Vec<PageItem>) {
       items: children,
     } = &mut item
     {
-      lift_pptx_semantic_text_overlays(children);
+      flatten_pptx_text_effect_groups(children);
+      let separate_paint = match children.as_slice() {
+        [PageItem::Image(_), PageItem::Text(_)] => true,
+        [PageItem::Text(text), PageItem::Image(image)] => {
+          text.style.pdf_glyph_outlines
+            && image.content_type.as_deref() == Some(common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE)
+        }
+        _ => false,
+      };
       mask.is_none()
         && clip.is_none()
         && transform.is_none()
         && *blend_mode == common::BlendMode::Normal
         && (*opacity - 1.0).abs() <= f32::EPSILON
-        && children.len() == 2
-        && matches!(children.first(), Some(PageItem::Image(_)))
-        && matches!(children.get(1), Some(PageItem::Text(_)))
+        && separate_paint
     } else {
       false
     };
@@ -14563,16 +16667,7 @@ fn pptx_text_item_ink_bounds(
   text: &TextItem,
   text_metrics: &mut TextMetrics,
 ) -> Option<(f32, f32, f32, f32)> {
-  let baseline_offset = if text.style.use_windows_font_metrics {
-    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
-      &text.text,
-      &text.style,
-      text.line_height_pt,
-    )
-  } else {
-    text_metrics.baseline_offset_in_line_for_text(&text.text, &text.style, text.line_height_pt)
-  };
-  let baseline = text.y_pt + baseline_offset;
+  let baseline = text.y_pt + pptx_text_baseline_offset(text, text_metrics);
   let mut glyph_x = text.x_pt;
   let mut bounds: Option<(f32, f32, f32, f32)> = None;
   let shaped = text_metrics.shape_text(&text.text, &text.style)?;
@@ -14598,7 +16693,7 @@ fn pptx_text_item_ink_bounds(
   bounds
 }
 
-fn text_items_ink_bounds(
+pub(crate) fn text_items_ink_bounds(
   items: &[PageItem],
   text_metrics: &mut TextMetrics,
 ) -> Option<(f32, f32, f32, f32)> {
@@ -14630,21 +16725,31 @@ fn text_base_style(
   table_text_style: Option<&TableStyleTextProperties>,
   base_font_size_pt: Option<f32>,
   shape_rotation_deg: f32,
+  frontal_shape_scene: Option<&a::Scene3DType>,
 ) -> TextStyle {
   let options = TextLoweringOptions::from_text_body(text_body);
   let base_font_size_pt = base_font_size_pt.unwrap_or(DEFAULT_TEXT_FONT_SIZE_PT);
-  let drawingml_text_static3d =
-    drawingml_text_static3d(import, slide, text_body.body_properties.as_deref());
-  let has_effective_text_3d = text_body
-    .body_properties
-    .as_deref()
-    .is_some_and(effective_text_3d);
-  // PowerPoint preserves text at exact quarter turns. At every other net
-  // angle it paints the glyph contours, including for ordinary shape text.
+  let drawingml_text_static3d = drawingml_text_static3d(
+    import,
+    slide,
+    text_body.body_properties.as_deref(),
+    frontal_shape_scene,
+  );
+  let has_effective_text_3d = drawingml_text_static3d.is_some()
+    || text_body
+      .body_properties
+      .as_deref()
+      .is_some_and(effective_text_3d);
+  // At angles other than a quarter turn, ordinary text becomes contours.
+  // Two-dimensional WordArt also keeps a transparent searchable copy.
   let outline_rotation = (options.rotation_deg + shape_rotation_deg) % 90.0 != 0.0;
-  let vectorize_without_semantic_overlay = outline_rotation || has_effective_text_3d;
+  let warped = text_body
+    .display_properties
+    .preset_text_warp
+    .is_some_and(|preset| preset != a::TextShapeValues::TextNoShape);
+  let vectorize_without_semantic_overlay = has_effective_text_3d || (outline_rotation && !warped);
   let pdf_glyph_outlines =
-    vectorize_without_semantic_overlay || text_body.display_properties.from_word_art;
+    vectorize_without_semantic_overlay || warped || text_body.display_properties.from_word_art;
   // DrawingML shape creation seeds all three script families from the
   // current theme's minor font collection before paragraph/run formatting is
   // applied. LibreOffice does this in oox/source/drawingml/shape.cxx; direct
@@ -14653,6 +16758,7 @@ fn text_base_style(
     .resolve_theme_font_for_slide(slide, "+mn-lt")
     .unwrap_or("Liberation Sans");
   let mut base_style = TextStyle {
+    embedded_fonts: import.embedded_fonts.clone(),
     font_family: Some(Arc::from(theme_latin)),
     // The theme selects the initial face. Native visible-glyph and paragraph
     // mark controls with different slide themes keep Calibri as the fallback
@@ -14706,9 +16812,13 @@ fn drawingml_text_static3d(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
   properties: Option<&a::BodyProperties>,
+  frontal_shape_scene: Option<&a::Scene3DType>,
 ) -> Option<common::drawingml_3d::Static3dStyle> {
   let properties = properties?;
-  let scene = properties.scene3_d_type.as_ref()?;
+  let scene = properties
+    .scene3_d_type
+    .as_deref()
+    .or(frontal_shape_scene)?;
   let shape = match properties.body_properties_choice2.as_ref()? {
     a::BodyPropertiesChoice2::Shape3DType(shape) => shape,
     a::BodyPropertiesChoice2::FlatText(_) => return None,
@@ -14722,12 +16832,22 @@ fn drawingml_text_static3d(
     chart_resource: None,
     placeholder_color: None,
   };
+  Some(resolved_text_camera_style(scene, shape, |color| {
+    resolver.resolve(color)
+  }))
+}
+
+pub(crate) fn resolved_text_camera_style(
+  scene: &a::Scene3DType,
+  shape: &a::Shape3DType,
+  resolve: impl Fn(Option<Color>) -> Option<ResolvedEffectColor>,
+) -> common::drawingml_3d::Static3dStyle {
   let extrusion_color = shape
     .extrusion_color
     .as_deref()
     .and_then(|color| color.extrusion_color_choice.as_ref())
     .and_then(Color::from_extrusion_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
+    .and_then(|color| resolve(Some(color)))
     .map(|color| common::drawingml_3d::Static3dColor {
       color: color.color,
       alpha: color.alpha,
@@ -14737,18 +16857,18 @@ fn drawingml_text_static3d(
     .as_deref()
     .and_then(|color| color.contour_color_choice.as_ref())
     .and_then(Color::from_contour_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
+    .and_then(|color| resolve(Some(color)))
     .map(|color| common::drawingml_3d::Static3dColor {
       color: color.color,
       alpha: color.alpha,
     });
-  Some(common::drawingml_3d::Static3dStyle {
-    scene: scene.clone(),
-    shape: shape.clone(),
+  common::drawingml_3d::Static3dStyle {
+    scene: Box::new(scene.clone()),
+    shape: Box::new(shape.clone()),
     extrusion_color,
     contour_color,
     wordprocessing_effect_plane_z_pt: None,
-  })
+  }
 }
 
 fn effective_text_static3d(scene: &a::Scene3DType, shape: &a::Shape3DType) -> bool {
@@ -14758,22 +16878,26 @@ fn effective_text_static3d(scene: &a::Scene3DType, shape: &a::Shape3DType) -> bo
 }
 
 fn text_3d_requires_surface(scene: &a::Scene3DType, shape: &a::Shape3DType) -> bool {
-  effective_text_scene3d(scene)
-    || shape.extrusion_height.is_some_and(|v| v.to_emu() != 0)
-    || shape.bevel_top.is_some()
-    || shape.bevel_bottom.is_some()
+  effective_text_scene3d(scene) || text_shape_has_surface(shape)
 }
 
-fn effective_text_3d(properties: &a::BodyProperties) -> bool {
-  let Some(scene) = properties.scene3_d_type.as_ref() else {
-    return false;
-  };
+fn text_shape_has_surface(shape: &a::Shape3DType) -> bool {
+  shape.extrusion_height.is_some_and(|v| v.to_emu() != 0)
+    || common::drawingml_3d::shape_has_bevel_height(shape)
+}
+
+pub(crate) fn effective_text_3d(properties: &a::BodyProperties) -> bool {
+  let scene = properties.scene3_d_type.as_deref();
   match properties.body_properties_choice2.as_ref() {
-    Some(a::BodyPropertiesChoice2::Shape3DType(shape)) => effective_text_static3d(scene, shape),
+    // A text solid without a scene keeps its glyph outlines in fixed output.
+    Some(a::BodyPropertiesChoice2::Shape3DType(shape)) => scene.map_or_else(
+      || text_shape_has_surface(shape),
+      |scene| effective_text_static3d(scene, shape),
+    ),
     Some(a::BodyPropertiesChoice2::FlatText(flat)) => {
-      effective_text_scene3d(scene) || flat.z.is_some()
+      scene.is_some_and(|scene| effective_text_scene3d(scene) || flat.z.is_some())
     }
-    None => effective_text_scene3d(scene),
+    None => scene.is_some_and(effective_text_scene3d),
   }
 }
 
@@ -14808,8 +16932,20 @@ fn apply_font_reference_text_style(
   reference: &FontStyleReference,
   style: &mut TextStyle,
 ) {
-  if let Some(typeface) = import.get_theme_latin_font(reference.index) {
+  if let Some(typeface) = import.get_theme_latin_font(slide, reference.index) {
     style.font_family = Some(Arc::from(typeface));
+  }
+  let complex_slot = match reference.index {
+    a::FontCollectionIndexValues::Major => Some("+mj-cs"),
+    a::FontCollectionIndexValues::Minor => Some("+mn-cs"),
+    a::FontCollectionIndexValues::None => None,
+  };
+  if let Some(slot) = complex_slot {
+    style.complex_font_family = Some(Arc::from(
+      import
+        .resolve_theme_font_for_slide(slide, slot)
+        .unwrap_or(slot),
+    ));
   }
   if let Some(paint) = reference
     .placeholder_color
@@ -14874,15 +17010,19 @@ impl TextFrame {
     ) {
       // Rotate the content rectangle around its center into the formatter's
       // horizontal axes. The PDF run transform sends the baseline back to the slide.
-      let offset = (self.width_pt - self.height_pt) * 0.5;
-      Self {
-        x_pt: self.x_pt + offset,
-        y_pt: self.y_pt - offset,
-        width_pt: self.height_pt,
-        height_pt: self.width_pt,
-      }
+      self.with_swapped_axes()
     } else {
       self
+    }
+  }
+
+  fn with_swapped_axes(self) -> Self {
+    let offset = (self.width_pt - self.height_pt) * 0.5;
+    Self {
+      x_pt: self.x_pt + offset,
+      y_pt: self.y_pt - offset,
+      width_pt: self.height_pt,
+      height_pt: self.width_pt,
     }
   }
 }
@@ -15205,6 +17345,40 @@ struct TextCursor {
   column_index: usize,
 }
 
+impl TextCursor {
+  fn anchored(frame: TextFrame, y_pt: f32, options: &TextLoweringOptions) -> (Self, f32) {
+    // A clipped column advances against the unanchored frame. Apply the
+    // alignment offset to painting after the visible text height is known.
+    let flow_y = if options.clip_vertical_overflow {
+      frame.y_pt
+    } else {
+      y_pt
+    };
+    (
+      Self {
+        x_pt: frame.x_pt,
+        y_pt: flow_y,
+        column_index: 0,
+      },
+      y_pt - flow_y,
+    )
+  }
+
+  fn place_line(
+    &mut self,
+    frame: TextFrame,
+    options: TextLoweringOptions,
+    height_pt: f32,
+    first: bool,
+  ) -> bool {
+    advance_text_column_if_needed(self, frame, options, height_pt);
+    // PowerPoint retains the first line even in an undersized frame.
+    !options.clip_vertical_overflow
+      || first
+      || self.y_pt + height_pt <= frame.y_pt + frame.height_pt + 0.01
+  }
+}
+
 #[derive(Clone)]
 struct TextLineRun<'a> {
   run: &'a TextRun,
@@ -15228,24 +17402,29 @@ struct TextLine<'a> {
   empty_style: Option<Box<TextStyle>>,
   width_pt: f32,
   after_hard_break: bool,
+  detached_trailing_spaces_pt: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
 struct TextLoweringOptions {
   font_scale: f32,
   line_scale: f32,
+  use_nominal_font_size: bool,
   use_first_last_paragraph_spacing: bool,
   compatible_line_spacing: bool,
+  table_cell: bool,
   diagram_font_cell: bool,
   diagram_printer_line_origin_pt: Option<f32>,
   auto_fit: TextAutoFit,
   vertical: Option<a::TextVerticalValues>,
   rotation_deg: f32,
   rotation_center_pt: Option<(f32, f32)>,
+  font_mode: common::PowerPointFontMode,
   column_count: usize,
   column_spacing_pt: f32,
   right_to_left_columns: bool,
   word_wrap: bool,
+  preserve_warp_trailing_spaces: bool,
   fit_whole_words: bool,
   clip_vertical_overflow: bool,
   anchor_center: bool,
@@ -15257,6 +17436,36 @@ fn diagram_uses_compatible_line_spacing(text_body: &TextBody) -> bool {
     .as_deref()
     .and_then(|properties| properties.compatible_line_spacing)
     .is_some_and(bool::from)
+}
+
+fn shape_text_font_mode(text_body: &TextBody) -> common::PowerPointFontMode {
+  use icu_properties::{CodePointMapData, props::Script};
+
+  let horizontal = matches!(
+    text_body.display_properties.vertical,
+    None | Some(a::TextVerticalValues::Horizontal)
+  );
+  let script = CodePointMapData::<Script>::new();
+  // A combining sequence or a complex script in another paragraph can
+  // switch the whole text body to OpenType positioning. Qualify the source
+  // body before wrapping splits it into individually shaped portions.
+  let western = text_body
+    .paragraphs
+    .iter()
+    .flat_map(|paragraph| &paragraph.runs)
+    .all(|run| {
+      run.math_source.is_none()
+        && run.text.chars().all(|character| {
+          character.is_ascii()
+            || matches!(character, '\u{00a0}'..='\u{017f}')
+            || script.get(character) == Script::Latin
+        })
+    });
+  if horizontal && western {
+    common::PowerPointFontMode::SimpleShapeText
+  } else {
+    common::PowerPointFontMode::ShapeText
+  }
 }
 
 impl TextLoweringOptions {
@@ -15273,20 +17482,33 @@ impl TextLoweringOptions {
     Self {
       font_scale: text_body.display_properties.font_scale(),
       line_scale: text_body.display_properties.line_height_scale(),
+      use_nominal_font_size: false,
       use_first_last_paragraph_spacing: text_body
         .display_properties
         .use_first_last_paragraph_spacing,
       compatible_line_spacing: text_body.display_properties.compatible_line_spacing,
+      table_cell: false,
       diagram_font_cell: false,
       diagram_printer_line_origin_pt: None,
       auto_fit: text_body.display_properties.auto_fit,
       vertical: text_body.display_properties.vertical,
       rotation_deg: text_body.display_properties.rotation_degrees(),
       rotation_center_pt: None,
+      font_mode: shape_text_font_mode(text_body),
       column_count: text_body.display_properties.column_count.max(1),
       column_spacing_pt: units::emu_to_points(text_body.display_properties.column_spacing_emu),
       right_to_left_columns: text_body.display_properties.right_to_left_columns,
       word_wrap: text_body.display_properties.word_wrap,
+      preserve_warp_trailing_spaces: !text_body.display_properties.word_wrap
+        && text_body
+          .display_properties
+          .preset_text_warp
+          .is_some_and(|preset| {
+            !matches!(
+              preset,
+              a::TextShapeValues::TextNoShape | a::TextShapeValues::TextCircle
+            )
+          }),
       fit_whole_words: false,
       // ECMA-376 §21.1.2.1.1: omitted vertOverflow permits text outside
       // the frame, including when noAutofit fixes the authored font size.
@@ -15310,6 +17532,37 @@ impl TextLoweringOptions {
     } else {
       scaled.max(MINIMUM_TEXT_FONT_SIZE_PT)
     }
+  }
+
+  fn fitted_character_spacing(&self, points: f32) -> f32 {
+    // DrawingML spc is an absolute point adjustment. Normal autofit fits the
+    // glyph size while retaining the authored tracking. Generated diagrams
+    // may also supply a geometry-derived scale through this path.
+    if matches!(self.auto_fit, TextAutoFit::Normal { .. }) {
+      points
+    } else {
+      points * self.font_scale
+    }
+  }
+
+  fn fitted_line_spacing(&self, spacing: ParagraphLineSpacing) -> (ParagraphLineSpacing, f32) {
+    if !matches!(self.auto_fit, TextAutoFit::Normal { .. }) {
+      return (spacing, self.line_scale);
+    }
+    let ratio = match spacing {
+      ParagraphLineSpacing::Default => 1.0,
+      ParagraphLineSpacing::Percent(ratio) => ratio,
+      ParagraphLineSpacing::Points(points) => {
+        return (ParagraphLineSpacing::Points(points.round()), 1.0);
+      }
+    };
+    // Normal autofit subtracts percentage points before realizing the whole
+    // percent, with a 1% minimum. Recover the authored thousandths before
+    // rounding so the binary ratios cannot displace an exact half percent.
+    let authored = (ratio * 100_000.0).round();
+    let reduction = ((1.0 - self.line_scale) * 100_000.0).round();
+    let percent = ((authored - reduction) / 1000.0).round().max(1.0);
+    (ParagraphLineSpacing::Percent(percent / 100.0), 1.0)
   }
 
   fn column_width(self, frame: TextFrame) -> f32 {
@@ -15365,6 +17618,23 @@ fn shape_text_rectangle(shape: &Shape, offset: DisplayOffset) -> TextFrame {
     width_pt: text_width,
     height_pt: text_height,
   }
+}
+
+fn upright_text_rectangle(mut frame: TextFrame, owner: TextFrame, shape: &Shape) -> TextFrame {
+  // The text remains upright around the transformed center of its preset
+  // rectangle. Near a quarter turn PowerPoint exchanges its layout axes
+  // before applying the body insets and the independent writing direction.
+  if (45.0..135.0).contains(&shape.rotation.rem_euclid(180.0)) {
+    frame = frame.with_swapped_axes();
+  }
+  let center = frame_transform(owner, shape.rotation as f32, shape.flip_h, shape.flip_v)
+    * kurbo::Point::new(
+      f64::from(frame.x_pt + frame.width_pt * 0.5),
+      f64::from(frame.y_pt + frame.height_pt * 0.5),
+    );
+  frame.x_pt = center.x as f32 - frame.width_pt * 0.5;
+  frame.y_pt = center.y as f32 - frame.height_pt * 0.5;
+  frame
 }
 
 fn text_body_frame(
@@ -15445,15 +17715,14 @@ fn inset_text_frame(outer: TextFrame, offsets: TextDistances, insets: [f32; 4]) 
     offsets.right + insets[2],
     offsets.bottom + insets[3],
   ];
-  if width_pt > 0.0 && distances[0] + distances[2] >= width_pt {
-    let diff = (distances[0] + distances[2] - width_pt) / 2.0;
-    distances[0] -= diff;
-    distances[2] -= diff;
-  }
-  if height_pt > 0.0 && distances[1] + distances[3] >= height_pt {
-    let diff = (distances[1] + distances[3] - height_pt) / 2.0;
-    distances[1] -= diff;
-    distances[3] -= diff;
+  // Even a zero extent keeps the midpoint between its two authored insets.
+  for (near, far, extent) in [(0, 2, width_pt), (1, 3, height_pt)] {
+    let reserved = distances[near] + distances[far];
+    if extent >= 0.0 && reserved >= extent {
+      let excess = (reserved - extent) * 0.5;
+      distances[near] -= excess;
+      distances[far] -= excess;
+    }
   }
 
   TextFrame {
@@ -15468,7 +17737,6 @@ fn inset_text_frame(outer: TextFrame, offsets: TextDistances, insets: [f32; 4]) 
 struct ParagraphLoweringContext<'a> {
   import: &'a PowerPointImport,
   slide: Option<&'a SlidePersist>,
-  base_style: &'a TextStyle,
   options: &'a TextLoweringOptions,
   frame: TextFrame,
   shape_hyperlink_url: Option<&'a str>,
@@ -15477,6 +17745,7 @@ struct ParagraphLoweringContext<'a> {
   paragraph_count: usize,
   center_offset_pt: f32,
   anchored_block: Option<AnchoredTextBlock>,
+  anchor_offset_pt: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -15492,6 +17761,95 @@ struct ParagraphLoweringOutput<'a> {
   text_metrics: &'a mut TextMetrics,
   auto_numbering: &'a mut AutoNumberingState,
   stacked: Option<&'a mut stacked_text::StackedText>,
+  word_art: Option<&'a mut WordArtLayout>,
+}
+
+fn paragraph_bullet_style(
+  import: &PowerPointImport,
+  slide: Option<&SlidePersist>,
+  options: &TextLoweringOptions,
+  runs: &[TextRun],
+  inherited_style: &TextStyle,
+  paragraph_base_style: &TextStyle,
+  bullet: &BulletDisplay,
+) -> TextStyle {
+  let bullet_font = bullet
+    .font
+    .as_deref()
+    .filter(|_| bullet.auto_number.is_none());
+  // A generated marker resolves its family's empty theme slots before it
+  // enters shaping. Ordinary shape text keeps those slots for its separate
+  // East Asian symbol fallback.
+  let marker_options = TextLoweringOptions {
+    font_mode: if bullet.auto_number.is_some() {
+      common::PowerPointFontMode::AutomaticNumber
+    } else {
+      common::PowerPointFontMode::Default
+    },
+    ..*options
+  };
+  let mut bullet_style = runs
+    .iter()
+    .find(|run| {
+      matches!(
+        run.kind,
+        TextRunKind::Run | TextRunKind::Field | TextRunKind::Math
+      ) && (!run.text.is_empty() || presentation_field_may_generate_text(import, run))
+    })
+    .map(|run| {
+      // buClrTx uses the run formatting before the hyperlink style.
+      // Explicit run fills still participate in the bullet paint.
+      let mut bullet_run = run.clone();
+      if let Some(properties) = bullet_run.run_properties.as_mut() {
+        properties.hyperlink_on_click = None;
+        properties.hyperlink_on_mouse_over = None;
+      }
+      styled_text_run(import, slide, inherited_style, &marker_options, &bullet_run)
+    })
+    .unwrap_or_else(|| {
+      let mut style = paragraph_base_style.clone();
+      style.powerpoint_font_mode = marker_options.font_mode;
+      resolve_powerpoint_run_font_slots(&mut style, import, slide, inherited_style);
+      style
+    });
+  // Character bullets use the regular face and its natural advance.
+  // Automatic numbers retain the first character's weight and slant.
+  if bullet.is_character() {
+    bullet_style.bold = false;
+    bullet_style.italic = false;
+    bullet_style.character_spacing_pt = 0.0;
+  }
+  bullet_style.underline = false;
+  if let Some(font) = bullet_font {
+    let family = resolve_theme_font(import, font);
+    bullet_style.font_family = Some(Arc::from(
+      import.shape_font_substitute(family).unwrap_or(family),
+    ));
+  }
+  if let Some(paint) = bullet
+    .color
+    .as_ref()
+    .and_then(|color| display_text_paint(import, slide, color))
+  {
+    bullet_style.clear_searchable_glyph_fill();
+    bullet_style.color = paint.color;
+    bullet_style.opacity = paint.opacity;
+  }
+  // The marker inherits the first character's paint. PowerPoint
+  // emits gradient, patterned and stroked markers as paths, including
+  // automatic numbers. A buClr override can restore ordinary text.
+  if let Some(options) = &mut bullet_style.pdf_glyph_outline_options
+    && (matches!(
+      options.fill,
+      Some(common::Fill::Gradient(_) | common::Fill::Pattern(_) | common::Fill::None)
+    ) || (bullet_style.outline_width_pt > f32::EPSILON && bullet_style.outline_color.is_some()))
+  {
+    Arc::make_mut(options).semantic_text_overlay = false;
+  }
+  bullet_style.drawingml_character_bullet = bullet.is_character();
+  apply_character_bullet_size(&mut bullet_style, bullet.size);
+  bullet_style.office_text_array = true;
+  bullet_style
 }
 
 fn lower_paragraph(
@@ -15501,6 +17859,12 @@ fn lower_paragraph(
   prepared: PreparedParagraph<'_>,
   output: ParagraphLoweringOutput<'_>,
 ) -> bool {
+  let [space_before, space_after] = prepared.edge_spacing(
+    paragraph_index,
+    context.paragraph_count,
+    context.options,
+    output.text_metrics,
+  );
   let ParagraphLoweringOutput {
     summary,
     cursor,
@@ -15508,12 +17872,14 @@ fn lower_paragraph(
     text_metrics,
     auto_numbering,
     mut stacked,
+    mut word_art,
   } = output;
   let PreparedParagraph {
     paragraph_style,
     inherited_style,
     paragraph_base_style,
     mut bullet,
+    mut character_bullet,
     line_boxes,
     text_segments,
   } = prepared;
@@ -15521,32 +17887,11 @@ fn lower_paragraph(
   let alignment_width = context
     .anchored_block
     .map_or(column_width, |block| block.width_pt);
-  let edge_spacing_sizes = paragraph_edge_spacing_sizes(
-    &text_segments,
-    &paragraph_base_style,
-    context.options,
-    text_metrics,
-  );
-  if paragraph_index > 0 || context.options.use_first_last_paragraph_spacing {
-    cursor.y_pt += paragraph_style.spacing_points(
-      paragraph_style.space_before,
-      edge_spacing_sizes.first_pt,
-      context.options,
-    );
+  if let Some(spacing) = space_before {
+    cursor.y_pt += spacing;
     advance_text_column_if_needed(cursor, context.frame, *context.options, 0.0);
   }
   auto_numbering.resolve(paragraph, &mut bullet);
-  if let Some((width, height)) = paragraph_graphic_bullet_size_100mm(
-    paragraph,
-    &paragraph_style,
-    &bullet,
-    context.base_style,
-    context.options,
-    context.image_resources,
-  ) {
-    bullet.graphic_width_100mm = Some(width);
-    bullet.graphic_height_100mm = Some(height);
-  }
   record_bullet_paragraph(
     summary,
     context.page_index,
@@ -15566,26 +17911,46 @@ fn lower_paragraph(
     };
 
     for (line_index, text_line) in text_lines.iter().enumerate() {
-      let line_box =
-        line_boxes.for_line((segment_index == 0 && line_index == 0) || text_line.after_hard_break);
+      let first_line = segment_index == 0 && line_index == 0;
+      let line_box = line_boxes.for_line(first_line, text_line.after_hard_break);
       let line_item_start = items.len();
       let math_alignment = math_line_alignment(text_line);
       let alignment = math_alignment.unwrap_or(alignment);
+      let available_width_pt = paragraph_style.available_width(
+        alignment_width,
+        line_box.leading_pt
+          + if first_line && paragraph_style.right_to_left {
+            line_boxes.first_bullet_advance_pt
+          } else {
+            0.0
+          },
+      );
       let line_adjustment = if stacked.is_some() {
         ParagraphLineAdjustment::None
       } else {
         paragraph_line_adjustment(
           alignment,
           line_index + 1 == text_lines.len(),
+          paragraph_style.right_to_left,
           text_line,
-          context.anchored_block.map_or(line_box.width_pt, |block| {
-            paragraph_style.available_width(block.width_pt, line_box.leading_pt)
-          }),
+          available_width_pt,
         )
       };
-      let mut remaining_distributed_graphemes = match line_adjustment {
-        ParagraphLineAdjustment::Grapheme { count, .. } => count,
-        ParagraphLineAdjustment::None | ParagraphLineAdjustment::Word { .. } => 0,
+      let alignment = if paragraph_style.right_to_left
+        && matches!(
+          alignment,
+          a::TextAlignmentTypeValues::Justified | a::TextAlignmentTypeValues::JustifiedLow
+        )
+        && matches!(line_adjustment, ParagraphLineAdjustment::None)
+      {
+        a::TextAlignmentTypeValues::Right
+      } else {
+        alignment
+      };
+      let mut remaining_gaps = match line_adjustment {
+        ParagraphLineAdjustment::Grapheme { count, .. }
+        | ParagraphLineAdjustment::Word { count, .. } => count,
+        ParagraphLineAdjustment::None => 0,
       };
       let base_line_style = text_line
         .empty_style
@@ -15598,15 +17963,12 @@ fn lower_paragraph(
         context.options,
         text_metrics,
       );
-      // A column must fit the next complete line. A paragraph can span
-      // columns, so resolve its horizontal origin after each line's fit check.
-      advance_text_column_if_needed(cursor, context.frame, *context.options, max_line_height);
-      // PowerPoint retains the first line even in an undersized frame. Every
-      // subsequent line must fit between the insets of the final column.
-      if context.options.clip_vertical_overflow
-        && (paragraph_index > 0 || segment_index > 0 || line_index > 0)
-        && cursor.y_pt + max_line_height > context.frame.y_pt + context.frame.height_pt + 0.01
-      {
+      if !cursor.place_line(
+        context.frame,
+        *context.options,
+        max_line_height,
+        paragraph_index == 0 && first_line,
+      ) {
         return true;
       }
       let logical_column_index = cursor
@@ -15625,18 +17987,76 @@ fn lower_paragraph(
       } else {
         [line_box.leading_pt, paragraph_style.right_margin_pt]
       };
+      let authored_line_end = text_lines
+        .get(line_index + 1)
+        .is_none_or(|next| next.after_hard_break);
+      let [left_edge_space, mut right_edge_space] =
+        if authored_line_end && (!paragraph_style.right_to_left || !context.options.word_wrap) {
+          use a::TextAlignmentTypeValues::{Center, Left, Right};
+          let mut edges = text_line.detached_trailing_spaces_pt;
+          if matches!(alignment, Left | Center)
+            && let Some(run) = text_line.runs.first()
+            && run
+              .style
+              .resolved_bidi_level
+              .is_some_and(|level| level % 2 == 1)
+          {
+            edges[0] += text_line_trailing_space_width(run, text_metrics);
+          }
+          if !context.options.word_wrap
+            && !paragraph_style.right_to_left
+            && matches!(alignment, Center | Right)
+          {
+            edges[1] += text_line_ltr_tail_width(text_line, text_metrics);
+          }
+          match alignment {
+            Left => [edges[0], 0.0],
+            Center => edges,
+            Right => [0.0, edges[1]],
+            _ => [0.0; 2],
+          }
+        } else {
+          [0.0; 2]
+        };
+      // A Western first line in an RTL paragraph retains the blank after
+      // its text at an authored ending or before a bullet on the right.
+      // At a soft wrap this also controls the marker's advance.
+      let rtl_first_line_tail = if first_line
+        && paragraph_style.right_to_left
+        && context.options.word_wrap
+        && matches!(line_adjustment, ParagraphLineAdjustment::None)
+        && (authored_line_end || bullet.label.is_some())
+        && text_line.runs.iter().all(|run| {
+          run.text.is_empty() || run.style.resolved_bidi_level.is_none_or(|level| level == 0)
+        }) {
+        text_line_ltr_tail_width(text_line, text_metrics)
+      } else {
+        0.0
+      };
+      if matches!(
+        alignment,
+        a::TextAlignmentTypeValues::Center | a::TextAlignmentTypeValues::Right
+      ) {
+        right_edge_space += rtl_first_line_tail;
+      }
       let mut run_x = cursor.x_pt
         + paragraph_alignment_offset(
           alignment_width,
           margins,
-          text_line.width_pt,
+          text_line.width_pt + left_edge_space + right_edge_space,
           context.center_offset_pt,
           alignment,
           context.options.word_wrap,
-        );
+        )
+        + left_edge_space;
       // Native m:jc centers only the available slack. An oversized equation
       // starts at the host's left edge even when bodyPr disables wrapping.
-      if math_alignment.is_some() {
+      if math_alignment.is_some()
+        && !text_line
+          .runs
+          .iter()
+          .any(|run| run.math.as_ref().is_some_and(|math| math.wrapped))
+      {
         run_x = run_x.max(cursor.x_pt + units::quantize_points_to_office_print_grid(margins[0]));
       }
       let end_properties =
@@ -15645,20 +18065,25 @@ fn lower_paragraph(
         } else {
           None
         };
-      let paragraph_mark = end_properties
-        .and_then(|properties| compatible_paragraph_mark_style(context, properties, text_line));
+      let paragraph_mark = end_properties.and_then(|properties| {
+        compatible_paragraph_mark_style(context, properties, &inherited_style, text_line)
+      });
+      let bottom_descent =
+        paragraph_style.bottom_alignment_descent(text_line, context.options, text_metrics);
       let common_baseline_offset = paragraph_style.common_baseline_offset(
         context,
         paragraph_mark.as_ref(),
         text_line,
         max_line_height,
+        bottom_descent.is_some(),
         text_metrics,
       );
 
+      let text_y = cursor.y_pt + context.anchor_offset_pt;
       let line_y = if context.options.vertical == Some(a::TextVerticalValues::MongolianVertical) {
         // The glyph direction stays top-down while successive columns move right.
         context.frame.y_pt + context.frame.height_pt
-          - (cursor.y_pt - context.frame.y_pt)
+          - (text_y - context.frame.y_pt)
           - max_line_height
       } else if let Some(origin) = context.options.diagram_printer_line_origin_pt
         && context.options.diagram_font_cell
@@ -15666,20 +18091,26 @@ fn lower_paragraph(
           context.options.vertical,
           None | Some(a::TextVerticalValues::Horizontal)
         )
-        && matches!(paragraph_style.line_spacing, ParagraphLineSpacing::Percent(ratio) if ratio < 1.0)
+        && matches!(
+          context.options.fitted_line_spacing(paragraph_style.line_spacing).0,
+          ParagraphLineSpacing::Percent(ratio) if ratio < 1.0
+        )
       {
         // The compressed SmartArt line enters the 3-D shadow recording in
         // shape-local printer coordinates. Realize each origin separately
         // so fractional line advances continue to accumulate across lines.
-        origin + units::quantize_points_to_office_print_grid(cursor.y_pt - origin)
+        origin + units::quantize_points_to_office_print_grid(text_y - origin)
       } else {
-        cursor.y_pt
+        text_y
       };
 
-      if segment_index == 0
-        && line_index == 0
-        && let Some(label) = bullet.label.as_deref()
-      {
+      if first_line && let Some(label) = bullet.label.as_deref() {
+        // RTL markers follow the right edge after the word gaps expand.
+        let marker_line_width_pt = if matches!(line_adjustment, ParagraphLineAdjustment::None) {
+          text_line.width_pt + rtl_first_line_tail
+        } else {
+          available_width_pt
+        };
         // Office uses the first text run's font for automatic numbering.
         // buFont selects character bullets (ECMA-376 §21.1.2.4.6); applying
         // it to numbers can also turn their letters into symbol selectors.
@@ -15692,76 +18123,23 @@ fn lower_paragraph(
         // in the paragraph. `line_run.style` already includes inheritance and
         // auto-fit scaling, so it is also the correct base for explicit bullet
         // font/color/size overrides.
-        let mut bullet_style = paragraph.runs[segment_start..segment_end]
-          .iter()
-          .find(|run| {
-            matches!(
-              run.kind,
-              TextRunKind::Run | TextRunKind::Field | TextRunKind::Math
-            ) && (!run.text.is_empty() || presentation_field_may_generate_text(context.import, run))
-          })
-          .map(|run| {
-            // buClrTx follows character formatting, not the hyperlink field's
-            // automatic color/underline. The current Office slide-breaks-toc
-            // PDF keeps black bullets beside blue linked text. Explicit rPr
-            // fills still participate, and buClr overrides are applied below.
-            let mut bullet_run = run.clone();
-            if let Some(properties) = bullet_run.run_properties.as_mut() {
-              properties.hyperlink_on_click = None;
-              properties.hyperlink_on_mouse_over = None;
-            }
-            styled_text_run(
+        let (mut bullet_style, measured_width) = match character_bullet.take() {
+          Some((style, width)) => (style, Some(width)),
+          None => (
+            paragraph_bullet_style(
               context.import,
               context.slide,
-              &inherited_style,
               context.options,
-              &bullet_run,
-            )
-          })
-          .unwrap_or_else(|| paragraph_base_style.clone());
-        bullet_style.powerpoint_font_mode = if bullet.auto_number.is_some() {
-          common::PowerPointFontMode::AutomaticNumber
-        } else {
-          common::PowerPointFontMode::Default
+              &paragraph.runs[segment_start..segment_end],
+              &inherited_style,
+              &paragraph_base_style,
+              &bullet,
+            ),
+            None,
+          ),
         };
-        // Character bullets use the regular face, including buFontTx. A
-        // number retains the first character's weight and slant. Both use
-        // the run's strike, while the underline starts after the marker.
-        if bullet.is_character() {
-          bullet_style.bold = false;
-          bullet_style.italic = false;
-        }
-        bullet_style.underline = false;
-        if let Some(font) = bullet_font {
-          bullet_style.font_family = Some(Arc::from(resolve_theme_font(context.import, font)));
-        }
-        if let Some(paint) = bullet
-          .color
-          .as_ref()
-          .and_then(|color| display_text_paint(context.import, context.slide, color))
-        {
-          clear_searchable_glyph_fill(&mut bullet_style);
-          bullet_style.color = paint.color;
-          bullet_style.opacity = paint.opacity;
-        }
-        // The marker inherits the first character's paint. PowerPoint
-        // emits gradient, patterned and stroked markers as paths, including
-        // automatic numbers. A buClr override can restore ordinary text.
-        if let Some(options) = &mut bullet_style.pdf_glyph_outline_options
-          && (matches!(
-            options.fill,
-            Some(common::Fill::Gradient(_) | common::Fill::Pattern(_) | common::Fill::None)
-          ) || (bullet_style.outline_width_pt > f32::EPSILON
-            && bullet_style.outline_color.is_some()))
-        {
-          Arc::make_mut(options).semantic_text_overlay = false;
-        }
-        bullet_style.drawingml_character_bullet = bullet.is_character();
-        apply_character_bullet_size(&mut bullet_style, bullet.size);
-        bullet_style.office_text_array = true;
         let bullet_line_height =
           paragraph_style.line_height(&bullet_style, context.options, text_metrics);
-        let bullet_text_height = text_metrics.vertical_metrics(&bullet_style).ink_height_pt();
         // The bullet is positioned relative to the paragraph baseline, but
         // its buSzPct/buSzPts size does not participate in the line's text
         // height. PowerPoint keeps the line spacing based on the paragraph
@@ -15777,59 +18155,120 @@ fn lower_paragraph(
         let bullet_baseline_offset =
           raw_baseline_offset(&bullet_style, bullet_line_height, text_metrics);
         let bullet_y_pt = line_y + text_baseline_offset - bullet_baseline_offset;
-        if let Some(mut graphic) = bullet_graphic_item(
-          &bullet,
-          context.image_resources,
-          paragraph_bullet_x(
-            // A picture bullet hangs from the authored shape margin. Its
-            // image transform keeps that coordinate even when the following
-            // text starts at a printer-rounded margin (tdf90626).
-            run_x + (margins[0] - units::quantize_points_to_office_print_grid(margins[0])),
-            text_line.width_pt,
-            paragraph_style.indent_pt,
-            sdk_units::mm100_to_points100(i64::from(bullet.graphic_width_100mm.unwrap_or_default()))
-              as f32
-              / 100.0,
-            paragraph_style.right_to_left,
-          ),
-          bullet_y_pt,
-          bullet_line_height,
-          bullet_text_height,
-          context.shape_hyperlink_url,
-        ) {
-          graphic.x_pt = picture_bullet_x_pt(
-            graphic.x_pt,
-            graphic.width_pt,
-            text_line.width_pt,
-            alignment,
-          );
-          items.push(PageItem::Image(graphic));
+        if let Some((width, height)) = bullet.graphic_size_pt() {
+          let leading = line_box.leading_pt;
+          // The image uses the authored margin even when the text uses the
+          // printer-rounded margin. Recover the marker from the fitted text
+          // origin so centered lists and RTL lists keep their alignment.
+          let subpixel = leading - units::quantize_points_to_office_print_grid(leading);
+          let rtl = paragraph_style.right_to_left;
+          let marker_leading = paragraph_style.bullet_leading_pt();
+          let origin = if rtl && alignment == a::TextAlignmentTypeValues::Right {
+            cursor.x_pt + alignment_width - marker_leading - width
+          } else {
+            paragraph_bullet_x(
+              run_x + if rtl { -subpixel } else { subpixel },
+              marker_line_width_pt,
+              marker_leading - leading,
+              width,
+              rtl,
+            )
+          };
+          // Compatible spacing aligns a picture bullet to the painted text
+          // baseline. A line with only the picture uses the line's ink box.
+          let aligns_to_baseline = context.options.compatible_line_spacing
+            && text_line.runs.iter().any(|run| {
+              run.math.is_some() || (run.kind == TextLineRunKind::Text && !run.text.is_empty())
+            });
+          let (origin, y, width, height) = if aligns_to_baseline && height >= 1.0 {
+            // The marker's nominal advances still belong to line fitting.
+            // Painting uses a whole-point design height for the aspect ratio
+            // and the small baseline overhang, then snaps the image extents.
+            let design_height = height.floor();
+            let overhang = units::quantize_points_to_office_print_grid(design_height / 72.0);
+            let paint_width = units::quantize_points_to_office_print_grid(
+              (design_height * width / height).round().max(1.0),
+            );
+            let paint_height = units::quantize_points_to_office_print_grid(height);
+            let origin = if !rtl && alignment == a::TextAlignmentTypeValues::Left {
+              cursor.x_pt
+                + powerpoint_printer_edge(origin - cursor.x_pt, |dots| (dots + 1.0e-3).floor())
+            } else {
+              origin
+            };
+            (
+              origin,
+              line_y + text_baseline_offset + overhang - paint_height,
+              paint_width,
+              paint_height,
+            )
+          } else {
+            let bullet_text_height = text_metrics.vertical_metrics(&bullet_style).ink_height_pt();
+            (
+              origin,
+              picture_bullet_y_pt(bullet_y_pt, bullet_line_height, bullet_text_height, height),
+              width,
+              height,
+            )
+          };
+          if let Some(graphic) = bullet_graphic_item(
+            &bullet,
+            context.image_resources,
+            (origin, y),
+            (width, height),
+            context.shape_hyperlink_url,
+          ) {
+            items.push(PageItem::Image(graphic));
+          }
         } else {
-          let bullet_width_pt = text_metrics.measure_text(label.as_ref(), &bullet_style);
+          let bullet_width_pt = measured_width
+            .unwrap_or_else(|| text_metrics.measure_text(label.as_ref(), &bullet_style));
           if paragraph_style.right_to_left {
             bullet_style.resolved_bidi_level = Some(1);
           }
+          let rtl = paragraph_style.right_to_left;
           let bullet_indent = if bullet.is_character() {
-            -paragraph_style.indent_pt.abs()
+            let gap = paragraph_style.indent_pt.abs();
+            if !rtl && alignment == a::TextAlignmentTypeValues::Left {
+              let text_leading = line_box.leading_pt;
+              // Both origins occupy their own printer dot.
+              powerpoint_printer_edge(text_leading - gap, f64::round)
+                - powerpoint_printer_edge(text_leading, f64::round)
+            } else {
+              -gap
+            }
           } else {
             paragraph_style.indent_pt
           };
-          let bullet_advance_pt = if paragraph_style.right_to_left {
+          let reserve = if bullet.is_character() {
+            line_boxes.first_bullet_advance_pt
+          } else if rtl {
             0.0
           } else {
             (bullet_indent + bullet_width_pt).max(0.0)
           };
-          if alignment == a::TextAlignmentTypeValues::Center {
-            run_x -= bullet_advance_pt / 2.0;
-          } else if alignment == a::TextAlignmentTypeValues::Right {
-            run_x -= bullet_advance_pt;
-          }
+          let advance = if rtl { -reserve } else { reserve };
+          let bullet_offset = match alignment {
+            a::TextAlignmentTypeValues::Center => advance / 2.0,
+            a::TextAlignmentTypeValues::Right if !rtl => advance,
+            _ if rtl && alignment != a::TextAlignmentTypeValues::Right => advance,
+            _ => 0.0,
+          };
+          run_x -= bullet_offset;
+          let label = if bullet.is_character() {
+            shared_symbol::powerpoint_symbol_bullet_paint(
+              bullet_style.font_family.as_deref(),
+              label,
+            )
+          } else {
+            label
+          };
           push_text_item(
             items,
             TextItemPlacement {
               x_pt: paragraph_bullet_x(
                 run_x,
-                text_line.width_pt,
+                marker_line_width_pt,
                 bullet_indent,
                 bullet_width_pt,
                 paragraph_style.right_to_left,
@@ -15844,20 +18283,42 @@ fn lower_paragraph(
             context.shape_hyperlink_url.map(ToString::to_string),
           );
           // The minimum gap is the width of the bullet glyph itself.
-          run_x += bullet_advance_pt;
+          run_x += advance;
         }
       }
 
       let line_text_left = run_x;
-      for line_run in &text_line.runs {
+      for (run_index, line_run) in text_line.runs.iter().enumerate() {
         let style = &line_run.style;
         let run_line_height =
           line_run_height(line_run, &paragraph_style, context.options, text_metrics);
-        let raw_baseline_offset = raw_baseline_offset(style, run_line_height, text_metrics);
-        let baseline_offset = common_baseline_offset.map_or_else(
-          || paragraph_style.baseline_offset(style, run_line_height, text_metrics, context.options),
-          |baseline| baseline - style.baseline_shift_pt,
-        );
+        // The PDF writer uses the realized run's metrics for complex text.
+        // Subtract the same offset here so script-specific digits share the
+        // baseline selected for the paragraph, including mixed-font lines.
+        let raw_baseline_offset = if style.powerpoint_arabic_digits {
+          pptx_run_baseline_offset(&line_run.text, style, run_line_height, text_metrics)
+        } else {
+          raw_baseline_offset(style, run_line_height, text_metrics)
+        };
+        let baseline_offset = if let Some(baseline) = common_baseline_offset {
+          let adjustment = bottom_descent
+            .and_then(|descent| {
+              let run_descent = compatible_font_descent(style, run_line_height, text_metrics)?;
+              // Bottom-aligned runs use half the difference in the font
+              // descents. The compatible line and the script shift each
+              // resolve on the printer grid.
+              let padding =
+                powerpoint_printer_edge((descent - run_descent).max(0.0) / 2.0, f64::ceil);
+              let shift = powerpoint_printer_edge(style.baseline_shift_pt, |dots| {
+                (dots + 0.5 + 1.0e-5).floor()
+              });
+              Some(padding - shift)
+            })
+            .unwrap_or(-style.baseline_shift_pt);
+          baseline + adjustment
+        } else {
+          paragraph_style.baseline_offset(style, run_line_height, text_metrics, context.options)
+        };
         let run_y_pt = line_y + baseline_offset - raw_baseline_offset;
         if let Some(math) = &line_run.math {
           push_office_math_item(
@@ -15881,66 +18342,80 @@ fn lower_paragraph(
         {
           push_math_ole_preview_item(items, run_x, run_y_pt, line_run.width_pt, run_line_height);
         }
-        let adjusted_run_right = if line_run.kind == TextLineRunKind::Text
-          && !line_run.text.is_empty()
-        {
-          let hyperlink_url = line_run
-            .run
-            .hyperlink_url
-            .clone()
-            .or_else(|| context.shape_hyperlink_url.map(ToString::to_string));
-          let placement = TextItemPlacement {
-            x_pt: run_x,
-            y_pt: run_y_pt,
-            line_height_pt: run_line_height,
-            rotation_center_pt: context.options.rotation_center_pt,
-            paragraph_bidi: paragraph_style.right_to_left,
-          };
-          match line_adjustment {
-            ParagraphLineAdjustment::None => {
-              let mut paint_text = Cow::Borrowed(line_run.text.as_str());
-              if line_run.trailing_spaces > 0 {
-                paint_text
-                  .to_mut()
-                  .extend(std::iter::repeat_n(' ', line_run.trailing_spaces));
+        let adjusted_run_right =
+          if line_run.kind == TextLineRunKind::Text && !line_run.text.is_empty() {
+            let hyperlink_url = line_run
+              .run
+              .hyperlink_url
+              .clone()
+              .or_else(|| context.shape_hyperlink_url.map(ToString::to_string));
+            let placement = TextItemPlacement {
+              x_pt: run_x,
+              y_pt: run_y_pt,
+              line_height_pt: run_line_height,
+              rotation_center_pt: context.options.rotation_center_pt,
+              paragraph_bidi: paragraph_style.right_to_left,
+            };
+            let adjustment = match line_adjustment {
+              ParagraphLineAdjustment::Word { first_run, .. } if run_index < first_run => {
+                ParagraphLineAdjustment::None
               }
-              push_symbol_split_text_items(
-                items,
-                placement,
-                &paint_text,
-                style,
-                hyperlink_url,
-                text_metrics,
-              );
-              None
-            }
-            ParagraphLineAdjustment::Word { extra_per_space } => Some(push_word_spaced_text_items(
-              items,
-              placement,
-              &line_run.text,
-              style,
-              hyperlink_url,
-              extra_per_space,
-              text_metrics,
-            )),
-            ParagraphLineAdjustment::Grapheme { extra_per_gap, .. } => {
-              Some(push_grapheme_distributed_text_items(
+              adjustment => adjustment,
+            };
+            match adjustment {
+              ParagraphLineAdjustment::None => {
+                let mut placement = placement;
+                let mut paint_text = Cow::Borrowed(line_run.text.as_str());
+                if line_run.trailing_spaces > 0 {
+                  paint_text
+                    .to_mut()
+                    .extend(std::iter::repeat_n(' ', line_run.trailing_spaces));
+                  if style
+                    .resolved_bidi_level
+                    .is_some_and(|level| level % 2 == 1)
+                  {
+                    // A logical line-ending space is painted before the
+                    // visible RTL glyphs. Its advance belongs outside the
+                    // measured line, so it must stay left of the run origin.
+                    let paint_width = text_metrics.measure_text(&paint_text, style);
+                    placement.x_pt -= (paint_width - line_run.width_pt).max(0.0);
+                  }
+                }
+                push_printer_text_portions(items, placement, &paint_text, style, hyperlink_url);
+                None
+              }
+              ParagraphLineAdjustment::Word {
+                extra_per_space, ..
+              } => Some(push_word_spaced_text_items(
                 items,
                 placement,
                 &line_run.text,
                 style,
                 hyperlink_url,
-                GraphemeDistribution {
-                  extra_per_gap,
-                  remaining: &mut remaining_distributed_graphemes,
+                LineGapDistribution {
+                  extra_per_gap: extra_per_space,
+                  remaining: &mut remaining_gaps,
                 },
                 text_metrics,
-              ))
+              )),
+              ParagraphLineAdjustment::Grapheme { extra_per_gap, .. } => {
+                Some(push_grapheme_distributed_text_items(
+                  items,
+                  placement,
+                  &line_run.text,
+                  style,
+                  hyperlink_url,
+                  LineGapDistribution {
+                    extra_per_gap,
+                    remaining: &mut remaining_gaps,
+                  },
+                  text_metrics,
+                ))
+              }
             }
-          }
-        } else {
-          None
-        };
+          } else {
+            None
+          };
         run_x = adjusted_run_right.unwrap_or(run_x + line_run.width_pt);
       }
 
@@ -15981,18 +18456,42 @@ fn lower_paragraph(
           paragraph_mark.as_ref(),
         );
       }
+      if let Some(word_art) = word_art.as_deref_mut() {
+        let mut trailing_edge = None;
+        if context.options.preserve_warp_trailing_spaces {
+          let tail = text_line_ltr_tail_width(text_line, text_metrics);
+          let ends_with_blank = text_line
+            .runs
+            .iter()
+            .rev()
+            .find_map(|run| run.text.chars().next_back())
+            .is_some_and(char::is_whitespace);
+          if tail > 0.0 || ends_with_blank {
+            let end = run_x + tail;
+            trailing_edge = Some(end);
+            word_art.trailing_edge = Some(
+              word_art
+                .trailing_edge
+                .map_or(end, |earlier| earlier.max(end)),
+            );
+          }
+        }
+        if let Some(lines) = &mut word_art.lines {
+          let first = word_art.first_item;
+          lines.push(TextWarpLine {
+            items: (line_item_start - first)..(items.len() - first),
+            bounds: common_rect(line_text_left, line_y, text_line.width_pt, max_line_height),
+            alignment,
+            trailing_edge,
+          });
+        }
+      }
       cursor.y_pt += max_line_height;
       advance_text_column_if_needed(cursor, context.frame, *context.options, 0.0);
     }
   }
-  if paragraph_index + 1 < context.paragraph_count
-    || context.options.use_first_last_paragraph_spacing
-  {
-    cursor.y_pt += paragraph_style.spacing_points(
-      paragraph_style.space_after,
-      edge_spacing_sizes.last_pt,
-      context.options,
-    );
+  if let Some(spacing) = space_after {
+    cursor.y_pt += spacing;
     advance_text_column_if_needed(cursor, context.frame, *context.options, 0.0);
   }
   false
@@ -16001,18 +18500,27 @@ fn lower_paragraph(
 #[derive(Clone, Copy)]
 struct ParagraphLineBox {
   leading_pt: f32,
-  width_pt: f32,
+  wrap_width_pt: f32,
 }
 
 #[derive(Clone, Copy)]
 struct ParagraphLineBoxes {
   first: ParagraphLineBox,
   following: ParagraphLineBox,
+  first_bullet_advance_pt: f32,
 }
 
 impl ParagraphLineBoxes {
-  fn for_line(self, first: bool) -> ParagraphLineBox {
-    if first { self.first } else { self.following }
+  fn for_line(self, first: bool, after_hard_break: bool) -> ParagraphLineBox {
+    let mut slot = if first || after_hard_break {
+      self.first
+    } else {
+      self.following
+    };
+    if first {
+      slot.wrap_width_pt = (slot.wrap_width_pt - self.first_bullet_advance_pt).max(0.0);
+    }
+    slot
   }
 }
 
@@ -16029,6 +18537,7 @@ struct TextLineLayoutContext<'a> {
   default_tab_size_pt: f32,
   tab_stops: &'a [ParagraphTabStop],
   hanging_punctuation: bool,
+  paragraph_right_to_left: bool,
 }
 
 struct TextLineSegment<'a> {
@@ -16062,12 +18571,46 @@ fn layout_paragraph_text_segments<'a>(
     {
       line.empty_style = empty_segment_style(context, paragraph, start, end).map(Box::new);
     }
+    if context.options.compatible_line_spacing
+      && !context.options.diagram_font_cell
+      && let Some((last, wrapped)) = lines.split_last_mut()
+    {
+      // Compatible lines size scripts at their reduced em. An unshifted
+      // break or paragraph mark retains the preceding run's nominal cell.
+      // The mark's own authored size is used only on an empty line.
+      let mark_baseline = if let Some(line_break) = paragraph.runs.get(end) {
+        Some(
+          line_break
+            .run_properties
+            .as_ref()
+            .and_then(|properties| properties.baseline),
+        )
+      } else {
+        paragraph
+          .end_paragraph_run_properties
+          .as_deref()
+          .map(|properties| properties.baseline)
+      };
+      let unshifted_mark = mark_baseline
+        .is_some_and(|baseline| baseline.is_none_or(|value| value.as_drawingml_percent() == 0));
+      let reduced_runs = last.runs.len().saturating_sub(usize::from(unshifted_mark));
+      for run in wrapped
+        .iter_mut()
+        .flat_map(|line| &mut line.runs)
+        .chain(&mut last.runs[..reduced_runs])
+      {
+        if run.math.is_none() {
+          run.style.automatic_escapement_font_size_pt = None;
+        }
+      }
+    }
     segments.push(TextLineSegment { start, end, lines });
     if end == paragraph.runs.len() {
       break;
     }
     start = end + 1;
     context.line_boxes.first = context.line_boxes.following;
+    context.line_boxes.first_bullet_advance_pt = 0.0;
   }
   segments
 }
@@ -16086,21 +18629,12 @@ fn empty_segment_style(
     && let Some(mark) = paragraph.end_paragraph_run_properties.as_deref()
   {
     let mut style = context.base_style.clone();
-    style.powerpoint_font_mode = common::PowerPointFontMode::ShapeText;
+    style.powerpoint_font_mode = context.options.font_mode;
     apply_run_common(
       context.import,
       context.slide,
-      RunCommon {
-        language: mark.language.as_deref(),
-        font_size: mark.font_size,
-        bold: mark.bold.as_ref().map(|value| value.as_bool()),
-        italic: mark.italic.as_ref().map(|value| value.as_bool()),
-        baseline: mark.baseline,
-        latin_font: mark.latin_font.as_ref(),
-        east_asian_font: mark.east_asian_font.as_ref(),
-        complex_script_font: mark.complex_script_font.as_ref(),
-        ..RunCommon::default()
-      },
+      None,
+      RunCommon::from(mark),
       &mut style,
     );
     return Some(fit_run_style(
@@ -16108,6 +18642,7 @@ fn empty_segment_style(
       context.import,
       context.slide,
       context.options,
+      context.base_style,
     ));
   }
   let line_break = paragraph.runs.get(end).or_else(|| {
@@ -16169,70 +18704,76 @@ fn paragraph_edge_spacing_sizes(
 }
 
 fn layout_text_lines<'a>(
-  context: TextLineLayoutContext<'_>,
+  mut context: TextLineLayoutContext<'_>,
   runs: &'a [TextRun],
   text_metrics: &mut TextMetrics,
 ) -> Vec<TextLine<'a>> {
-  let visible_runs = runs
-    .iter()
-    .filter(|run| {
-      matches!(
-        run.kind,
-        TextRunKind::Run | TextRunKind::Field | TextRunKind::Math
-      ) && (!run.text.is_empty() || presentation_field_may_generate_text(context.import, run))
-    })
-    .collect::<Vec<_>>();
-  if visible_runs.is_empty() {
+  let mut prepared_runs = Vec::new();
+  for run in runs.iter().filter(|run| {
+    matches!(
+      run.kind,
+      TextRunKind::Run | TextRunKind::Field | TextRunKind::Math
+    ) && (!run.text.is_empty() || presentation_field_may_generate_text(context.import, run))
+  }) {
+    let style = styled_text_run(
+      context.import,
+      context.slide,
+      context.base_style,
+      context.options,
+      run,
+    );
+    let field_text = presentation_field_text(
+      run,
+      context.slide_number,
+      context.import.field_update_datetime,
+      context.import.field_format_locale.as_deref(),
+      style.language.as_deref(),
+    );
+    let text = if style.uppercase {
+      Cow::Owned(field_text.to_uppercase())
+    } else {
+      field_text
+    };
+    prepare_symbol_text_runs(&mut prepared_runs, run, text, style);
+  }
+  if prepared_runs.is_empty() {
     return vec![TextLine::default()];
   }
+  let has_east_asian_text = prepared_runs
+    .iter()
+    .any(|run| run.text.chars().any(east_asian_line_break_script));
+  // The fixed-output line breaker hangs East Asian commas and full stops.
+  // Western text still charges the full punctuation advance when wrapping.
+  context.hanging_punctuation &= has_east_asian_text;
 
   // Tabs carry explicit stop geometry and inline math has its own width.
   if !context.options.word_wrap
-    || visible_runs
+    || prepared_runs
       .iter()
-      .any(|run| run.text.contains('\t') || run.math_source.is_some())
+      .any(|run| run.text.contains('\t') || run.run.math_source.is_some())
   {
-    return layout_text_lines_legacy(context, runs, text_metrics);
+    return layout_text_lines_legacy(context, &prepared_runs, text_metrics);
   }
 
-  let mut prepared_runs = visible_runs
-    .into_iter()
-    .map(|run| {
-      let style = styled_text_run(
-        context.import,
-        context.slide,
-        context.base_style,
-        context.options,
-        run,
-      );
-      let field_text = presentation_field_text(
-        run,
-        context.slide_number,
-        context.import.field_update_datetime,
-        context.import.field_format_locale.as_deref(),
-        style.language.as_deref(),
-      );
-      let text = if style.uppercase {
-        field_text.to_uppercase()
-      } else {
-        field_text.into_owned()
-      };
-      PreparedTextRun {
-        run,
-        text,
-        style,
-        range: 0..0,
-      }
-    })
-    .collect::<Vec<_>>();
   let mut text = String::new();
   for run in &mut prepared_runs {
     let start = text.len();
     text.push_str(&run.text);
     run.range = start..text.len();
   }
-  let has_dictionary_or_east_asian_text = text.chars().any(parley_line_break_script);
-  let has_east_asian_text = text.chars().any(east_asian_line_break_script);
+  let has_dictionary_or_east_asian_text = has_east_asian_text
+    || text.chars().any(|ch| {
+      matches!(
+        ch.script(),
+        Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar
+      )
+    });
+  let latin_text = text.chars().all(|ch| {
+    matches!(
+      ch.script(),
+      Script::Latin | Script::Common | Script::Inherited
+    )
+  });
   // eaLnBrk=true permits the East Asian word to wrap without inserting a
   // hyphen; false keeps that word intact.
   // Do not invert the East Asian flag here: Parley's normal Unicode break
@@ -16243,13 +18784,7 @@ fn layout_text_lines<'a>(
   // from dictionary/East Asian breaking and preserve grapheme clusters.
   let needs_emergency_breaking = context.latin_line_break
     || (context.east_asian_line_break && has_east_asian_text)
-    || (!context.options.fit_whole_words
-      && text.chars().all(|ch| {
-        matches!(
-          ch.script(),
-          Script::Latin | Script::Common | Script::Inherited
-        )
-      }));
+    || (!context.options.fit_whole_words && latin_text);
   if let Some(lines) = character_spacing::wrap_collapsed_cells(
     &text,
     &prepared_runs,
@@ -16259,25 +18794,15 @@ fn layout_text_lines<'a>(
   ) {
     return lines;
   }
-  if context.options.fit_whole_words
-    && context.latin_line_break
+  if context.latin_line_break
+    && (latin_text || context.options.fit_whole_words)
     && !has_dictionary_or_east_asian_text
   {
-    // In a SmartArt text slot latinLnBrk enables a break inside the next
-    // word even when an earlier space would also be a legal break.
-    let ranges = emergency_break_text_ranges(
-      &text,
-      std::iter::once(0..text.len()),
-      &prepared_runs,
-      context.line_boxes,
-      text_metrics,
-    );
-    return ranges
-      .into_iter()
-      .map(|range| text_line_from_range(&text, range, &prepared_runs, text_metrics))
-      .collect();
+    // latinLnBrk allows the next word to fill the remaining line even when
+    // there is an earlier word boundary.
+    return wrap_latin_text(&text, &prepared_runs, context, text_metrics);
   }
-  let legacy_lines = layout_text_lines_legacy(context, runs, text_metrics);
+  let legacy_lines = layout_text_lines_legacy(context, &prepared_runs, text_metrics);
   // A formatting change within a word matters only if a proposed line
   // boundary cuts that word. Other runs in the paragraph can keep their
   // ordinary word breaks, including words containing a slash.
@@ -16288,19 +18813,33 @@ fn layout_text_lines<'a>(
     !pair[1].after_hard_break
       && !std::ptr::eq(left.run, right.run)
       && left.trailing_spaces == 0
-      && text_spans_join_without_break(&left.run.text, &right.text)
+      && text_spans_join_without_break(
+        &left.run.text,
+        &right.text,
+        pair[0]
+          .runs
+          .iter()
+          .rev()
+          .skip(1)
+          .map(|run| run.text.as_str()),
+      )
   });
   let legacy_overflows = legacy_lines.iter().enumerate().any(|(index, line)| {
     let width = context
       .line_boxes
-      .for_line(index == 0 || line.after_hard_break)
-      .width_pt
+      .for_line(index == 0, line.after_hard_break)
+      .wrap_width_pt
       + 0.01;
-    // Glyph advances can be wider than the master-unit width used for
-    // wrapping. Check the full logical line before rebreaking, including
-    // punctuation that the span-aware breaker may hang after a regular break.
-    line.width_pt > width && text_line_fit_width(line, false, text_metrics) > width
+    // Compare the logical fit on the master grid. A line that fits with its
+    // permitted punctuation overhang can keep the existing break.
+    line.width_pt > width
+      && text_line_fit_width(line, context.hanging_punctuation, text_metrics) > width
   });
+  if latin_text && needs_emergency_breaking && legacy_overflows {
+    // Move the oversized word before splitting it at a grapheme boundary.
+    // Slashes stay inside the Western word.
+    return wrap_latin_text(&text, &prepared_runs, context, text_metrics);
+  }
   let needs_span_aware_breaking = (joins_word_across_run
     && (context.east_asian_line_break || !has_east_asian_text))
     || (has_dictionary_or_east_asian_text
@@ -16317,8 +18856,8 @@ fn layout_text_lines<'a>(
       style: &run.style,
     })
     .collect::<Vec<_>>();
-  let first_width = context.line_boxes.first.width_pt;
-  let following_width = context.line_boxes.following.width_pt;
+  let first_width = context.line_boxes.for_line(true, false).wrap_width_pt;
+  let following_width = context.line_boxes.following.wrap_width_pt;
   let overflow = if needs_emergency_breaking {
     parley::style::OverflowWrap::Anywhere
   } else {
@@ -16365,6 +18904,7 @@ fn layout_text_lines<'a>(
       line_ranges,
       &prepared_runs,
       context.line_boxes,
+      context.latin_line_break,
       text_metrics,
     );
   }
@@ -16376,8 +18916,8 @@ fn layout_text_lines<'a>(
   if parley_lines.iter().enumerate().any(|(index, line)| {
     let width = context
       .line_boxes
-      .for_line(index == 0 || line.after_hard_break)
-      .width_pt;
+      .for_line(index == 0, line.after_hard_break)
+      .wrap_width_pt;
     text_line_fit_width(line, context.hanging_punctuation, text_metrics) > width + 0.01
       && GraphemeClusterSegmenter::new()
         .segment_str(text[line_ranges[index].clone()].trim_end_matches(is_breakable_wrap_space))
@@ -16390,17 +18930,96 @@ fn layout_text_lines<'a>(
   }
 }
 
+fn wrap_latin_text<'a>(
+  text: &str,
+  runs: &[PreparedTextRun<'a>],
+  context: TextLineLayoutContext<'_>,
+  metrics: &mut TextMetrics,
+) -> Vec<TextLine<'a>> {
+  let mut lines = Vec::new();
+  for (range, _) in drawingml_hard_lines(text) {
+    let mut boxes = ParagraphLineBoxes {
+      first: context.line_boxes.for_line(lines.is_empty(), true),
+      first_bullet_advance_pt: 0.0,
+      ..context.line_boxes
+    };
+    if context.latin_line_break {
+      lines.extend(
+        emergency_break_text_ranges(text, std::iter::once(range), runs, boxes, true, metrics)
+          .into_iter()
+          .map(|span| text_line_from_range(text, span, runs, metrics)),
+      );
+      continue;
+    }
+    let mut line_start = range.start;
+    let mut word_start = range.start;
+    for word in text_wrap_tokens(&text[range.clone()], None) {
+      let end = word_start + word.len();
+      let line = text_line_from_range(text, line_start..end, runs, metrics);
+      if text_line_fit_width(&line, context.hanging_punctuation, metrics)
+        > boxes.first.wrap_width_pt + 0.01
+      {
+        // Move an intact word before looking for a grapheme break. Run
+        // boundaries and slash-separated URL segments can share one word.
+        if word_start > line_start {
+          lines.push(text_line_from_range(
+            text,
+            line_start..word_start,
+            runs,
+            metrics,
+          ));
+          boxes.first = boxes.following;
+        }
+        let mut pieces = emergency_break_text_ranges(
+          text,
+          std::iter::once(word_start..end),
+          runs,
+          boxes,
+          false,
+          metrics,
+        );
+        line_start = pieces.pop().map_or(end, |last| last.start);
+        if !pieces.is_empty() {
+          boxes.first = boxes.following;
+          lines.extend(
+            pieces
+              .into_iter()
+              .map(|span| text_line_from_range(text, span, runs, metrics)),
+          );
+        }
+      }
+      word_start = end;
+    }
+    lines.push(text_line_from_range(
+      text,
+      line_start..range.end,
+      runs,
+      metrics,
+    ));
+  }
+  lines
+}
+
 fn emergency_break_text_ranges(
   text: &str,
   ranges: impl IntoIterator<Item = Range<usize>>,
   runs: &[PreparedTextRun<'_>],
   line_boxes: ParagraphLineBoxes,
+  use_master_advances: bool,
   text_metrics: &mut TextMetrics,
 ) -> Vec<Range<usize>> {
+  let fit_width = |line: &TextLine<'_>, metrics: &mut TextMetrics| {
+    if use_master_advances {
+      text_line_fit_width(line, false, metrics)
+    } else {
+      line.width_pt
+    }
+  };
   let mut output = Vec::new();
   for range in ranges {
     let measured = text_line_from_range(text, range.clone(), runs, text_metrics);
-    if measured.width_pt <= line_boxes.for_line(output.is_empty()).width_pt + 0.01
+    if fit_width(&measured, text_metrics)
+      <= line_boxes.for_line(output.is_empty(), false).wrap_width_pt + 0.01
       || range.is_empty()
     {
       output.push(range);
@@ -16418,7 +19037,8 @@ fn emergency_break_text_ranges(
     {
       let end = range.start + relative_end;
       let candidate = text_line_from_range(text, line_start..end, runs, text_metrics);
-      if candidate.width_pt > line_boxes.for_line(output.is_empty()).width_pt + 0.01
+      if fit_width(&candidate, text_metrics)
+        > line_boxes.for_line(output.is_empty(), false).wrap_width_pt + 0.01
         && previous_end > line_start
         && !text[previous_end..end].chars().all(is_breakable_wrap_space)
       {
@@ -16434,14 +19054,6 @@ fn emergency_break_text_ranges(
   output
 }
 
-fn parley_line_break_script(ch: char) -> bool {
-  east_asian_line_break_script(ch)
-    || matches!(
-      ch.script(),
-      Script::Thai | Script::Lao | Script::Khmer | Script::Myanmar
-    )
-}
-
 fn east_asian_line_break_script(ch: char) -> bool {
   matches!(
     ch.script(),
@@ -16454,22 +19066,80 @@ fn east_asian_line_break_script(ch: char) -> bool {
   )
 }
 
-fn text_spans_join_without_break(left: &str, right: &str) -> bool {
-  left
-    .chars()
-    .next_back()
-    .is_some_and(|character| !character.is_whitespace())
-    && right
-      .chars()
-      .next()
-      .is_some_and(|character| !character.is_whitespace())
+fn text_spans_join_without_break<'a>(
+  left: &'a str,
+  right: &str,
+  before_left: impl Iterator<Item = &'a str>,
+) -> bool {
+  let (Some(last), Some(first)) = (left.chars().next_back(), right.chars().next()) else {
+    return false;
+  };
+  (is_nonbreaking_wrap_space(first)
+    || (!is_breakable_wrap_space(last) && !is_breakable_wrap_space(first)))
+    && !break_before_wide_punctuation(left, first)
+    && !break_after_drawingml_dash(last, right, || {
+      std::iter::once(left)
+        .chain(before_left)
+        .find_map(last_non_hyphen_character)
+    })
 }
 
 struct PreparedTextRun<'a> {
   run: &'a TextRun,
-  text: String,
+  text: Cow<'a, str>,
   style: TextStyle,
   range: Range<usize>,
+}
+
+fn prepare_symbol_text_runs<'a>(
+  prepared: &mut Vec<PreparedTextRun<'a>>,
+  run: &'a TextRun,
+  text: Cow<'a, str>,
+  style: TextStyle,
+) {
+  let Some(symbol_font) = style
+    .symbol_font_family
+    .as_ref()
+    .filter(|_| run.math_source.is_none() && text.contains(is_drawingml_symbol_char))
+  else {
+    prepared.push(PreparedTextRun {
+      run,
+      text,
+      style,
+      range: 0..0,
+    });
+    return;
+  };
+
+  // DrawingML a:sym applies to the F000–F0FF portion. Select its face before
+  // wrapping so following text uses the same symbol advance as the paint.
+  let mut symbol_style = style.clone();
+  symbol_style.font_family = Some(symbol_font.clone());
+  symbol_style.explicit_symbol_character = true;
+  let mut start = 0;
+  let mut symbol = text.starts_with(is_drawingml_symbol_char);
+  let mut push_portion = |range: Range<usize>, symbol| {
+    let text = match &text {
+      Cow::Borrowed(text) => Cow::Borrowed(&text[range]),
+      Cow::Owned(text) => Cow::Owned(text[range].to_owned()),
+    };
+    let style = if symbol { &symbol_style } else { &style };
+    prepared.push(PreparedTextRun {
+      run,
+      text,
+      style: style.clone(),
+      range: 0..0,
+    });
+  };
+  for (end, ch) in text.char_indices() {
+    let next_symbol = is_drawingml_symbol_char(ch);
+    if next_symbol != symbol {
+      push_portion(start..end, symbol);
+      start = end;
+      symbol = next_symbol;
+    }
+  }
+  push_portion(start..text.len(), symbol);
 }
 
 fn text_line_from_range<'a>(
@@ -16516,30 +19186,106 @@ fn reorder_text_line_bidi(
   }
 
   // UAX #9 applies L1/L2 visual reordering after line breaking.
-  // `layout_text_lines` has already selected this physical line; resolve it
-  // with the paragraph's explicit base level so the resulting levels drive
-  // both run order and shaping direction on each uniform portion.
-  let base_level = if paragraph_right_to_left {
+  // DrawingML a:rtl is also a directional override for weak and neutral
+  // characters, not merely a complex-font selector (ECMA-376
+  // §21.1.2.2.8). Resolve that Office layer on an analysis string, then
+  // project UAX #9 levels back to the authored UTF-8 text.
+  let logical_chars = logical_text.char_indices().collect::<Vec<_>>();
+  let has_arabic_text = logical_chars
+    .iter()
+    .any(|&(_, ch)| bidi_class(ch) == BidiClass::AL);
+  let has_hebrew_text = logical_chars
+    .iter()
+    .any(|&(_, ch)| ch.script() == Script::Hebrew);
+  let leading_arabic_content = has_arabic_text
+    && !paragraph_right_to_left
+    && logical_text.starts_with(' ')
+    && logical_chars
+      .iter()
+      .enumerate()
+      .find(|(_, entry)| entry.1 != ' ')
+      .is_some_and(|(index, &(byte, _))| {
+        let style = &line.runs[logical_run_by_byte[byte]].style;
+        style.powerpoint_arabic_digits
+          && bidi_class(drawingml_bidi_analysis_char(
+            &logical_chars,
+            index,
+            true,
+            false,
+            style,
+          )) == BidiClass::AL
+      });
+  let left_to_right_text = |text: &str| {
+    !text.chars().any(|ch| {
+      matches!(
+        bidi_class(ch),
+        BidiClass::R
+          | BidiClass::AL
+          | BidiClass::AN
+          | BidiClass::RLE
+          | BidiClass::RLO
+          | BidiClass::RLI
+      )
+    }) && text.chars().any(|ch| bidi_class(ch) == BidiClass::L)
+  };
+  let arabic_blank_prefix_len: usize = line
+    .runs
+    .iter()
+    .take_while(|run| drawingml_empty_or_arabic_blank(run))
+    .map(|run| run.text.len())
+    .sum();
+  let arabic_blank_prefix_len = if arabic_blank_prefix_len > 0 && left_to_right_text(&logical_text)
+  {
+    arabic_blank_prefix_len
+  } else {
+    0
+  };
+  // An Arabic blank run in an RTL paragraph sits to the right of the
+  // left-to-right text. The latter keeps its own punctuation and direction.
+  let isolate_ltr_text = paragraph_right_to_left && arabic_blank_prefix_len > 0;
+  let mut analysis_text = String::new();
+  let mut analysis_byte_starts = Vec::with_capacity(logical_chars.len());
+  for (char_index, &(logical_byte_start, character)) in logical_chars.iter().enumerate() {
+    if isolate_ltr_text && logical_byte_start == arabic_blank_prefix_len {
+      analysis_text.push('\u{2066}');
+    }
+    analysis_byte_starts.push(analysis_text.len());
+    if logical_byte_start < arabic_blank_prefix_len {
+      analysis_text.push('\u{0627}');
+      continue;
+    }
+    let run_index = logical_run_by_byte[logical_byte_start];
+    let run = &line.runs[run_index];
+    let space_direction = if has_arabic_text && !paragraph_right_to_left && character == ' ' {
+      drawingml_arabic_space_direction(
+        &line.runs,
+        run_index,
+        logical_byte_start - run_starts[run_index],
+        leading_arabic_content,
+      )
+    } else {
+      None
+    };
+    analysis_text.push(space_direction.unwrap_or_else(|| {
+      drawingml_bidi_analysis_char(
+        &logical_chars,
+        char_index,
+        has_arabic_text,
+        has_hebrew_text,
+        &run.style,
+      )
+    }));
+  }
+  if isolate_ltr_text {
+    analysis_text.push('\u{2069}');
+  }
+  // PowerPoint retains the punctuation of an entirely left-to-right line,
+  // even when the paragraph's margins and bullets start on the right.
+  let base_level = if paragraph_right_to_left && !left_to_right_text(&analysis_text) {
     Level::rtl()
   } else {
     Level::ltr()
   };
-  // DrawingML a:rtl is also a directional override for weak and neutral
-  // characters, not merely a complex-font selector (ECMA-376
-  // §21.1.2.2.8). Resolve that Office layer on an equal-character analysis
-  // string, then project UAX #9 levels back to the authored UTF-8 text.
-  let logical_chars = logical_text.char_indices().collect::<Vec<_>>();
-  let mut analysis_text = String::new();
-  let mut analysis_byte_starts = Vec::with_capacity(logical_chars.len());
-  for (char_index, &(logical_byte_start, _)) in logical_chars.iter().enumerate() {
-    let run = &line.runs[logical_run_by_byte[logical_byte_start]];
-    analysis_byte_starts.push(analysis_text.len());
-    analysis_text.push(drawingml_bidi_analysis_char(
-      &logical_chars,
-      char_index,
-      &run.style,
-    ));
-  }
   let bidi = BidiInfo::new(&analysis_text, Some(base_level));
   let mut logical_levels = vec![base_level; logical_text.len()];
   for (char_index, &(logical_byte_start, character)) in logical_chars.iter().enumerate() {
@@ -16551,16 +19297,24 @@ fn reorder_text_line_bidi(
   let mut empty_runs = Vec::new();
 
   for (run_index, run) in line.runs.iter().enumerate() {
-    if run.text.is_empty() {
+    let mut characters = run.text.char_indices();
+    let Some((_, first)) = characters.next() else {
       empty_runs.push(run.clone());
       continue;
-    }
+    };
     let global_start = run_starts[run_index];
+    let western_dash_font = |character, after_dash| {
+      run.style.powerpoint_arabic_digits
+        && run.style.symbol_font_family.is_none()
+        && (matches!(character, '‐' | '‑' | '–' | '—' | '−') || (character == ' ' && after_dash))
+    };
     let mut segment_start = 0usize;
     let mut segment_level = logical_levels[global_start];
-    for (offset, _) in run.text.char_indices().skip(1) {
+    let mut segment_western_dash = western_dash_font(first, false);
+    for (offset, character) in characters {
       let level = logical_levels[global_start + offset];
-      if level == segment_level {
+      let western_dash = western_dash_font(character, segment_western_dash);
+      if level == segment_level && western_dash == segment_western_dash {
         continue;
       }
       push_bidi_text_line_segment(
@@ -16569,10 +19323,12 @@ fn reorder_text_line_bidi(
         run,
         segment_start..offset,
         segment_level,
+        segment_western_dash,
         text_metrics,
       );
       segment_start = offset;
       segment_level = level;
+      segment_western_dash = western_dash;
     }
     push_bidi_text_line_segment(
       &mut logical_segments,
@@ -16580,6 +19336,7 @@ fn reorder_text_line_bidi(
       run,
       segment_start..run.text.len(),
       segment_level,
+      segment_western_dash,
       text_metrics,
     );
   }
@@ -16587,7 +19344,45 @@ fn reorder_text_line_bidi(
     return;
   }
 
+  for index in 1..logical_segments.len() {
+    let (before, after) = logical_segments.split_at_mut(index);
+    let left = &mut before[index - 1];
+    let right = &mut after[0];
+    if segment_levels[index].is_rtl() && segment_levels[index - 1] == segment_levels[index] {
+      set_drawingml_arabic_join(
+        (&left.text, &mut left.style),
+        (&right.text, &mut right.style),
+      );
+    }
+  }
+  for run in &mut logical_segments {
+    if run.style.shaping_context.is_some() {
+      run.width_pt = text_metrics.measure_text(&run.text, &run.style);
+    }
+  }
   let visual_order = BidiInfo::reorder_visual(&segment_levels);
+  let last_logical = logical_segments.len() - 1;
+  let ends_rtl = segment_levels[last_logical].is_rtl();
+  let visual_edge = if ends_rtl {
+    visual_order.first()
+  } else {
+    visual_order.last()
+  };
+  if visual_edge == Some(&last_logical) {
+    // A detached Arabic blank takes its advance at the preceding text's
+    // logical end. Keep this separate from the width used to wrap the line.
+    line.detached_trailing_spaces_pt[usize::from(!ends_rtl)] = empty_runs
+      .iter()
+      .filter(|run| run.trailing_spaces > 0 && run.style.powerpoint_arabic_digits)
+      .map(|run| {
+        let mut style = run.style.clone();
+        if let Some(family) = drawingml_complex_portion_font(" ", run.run, &style) {
+          style.font_family = Some(family);
+        }
+        text_metrics.measure_text(" ", &style) * run.trailing_spaces as f32
+      })
+      .sum();
+  }
   line.runs = visual_order
     .into_iter()
     .map(|index| logical_segments[index].clone())
@@ -16596,16 +19391,65 @@ fn reorder_text_line_bidi(
   line.width_pt = line.runs.iter().map(|run| run.width_pt).sum();
 }
 
+fn set_drawingml_arabic_join(
+  (left, left_style): (&str, &mut TextStyle),
+  (right, right_style): (&str, &mut TextStyle),
+) {
+  if crate::fonts::arabic_text_runs_join((left, left_style), (right, right_style)) {
+    Arc::make_mut(left_style.shaping_context.get_or_insert_default()).after = Arc::from(right);
+    Arc::make_mut(right_style.shaping_context.get_or_insert_default()).before = Arc::from(left);
+  }
+}
+
 fn drawingml_bidi_analysis_char(
   logical_chars: &[(usize, char)],
   index: usize,
+  has_arabic_text: bool,
+  has_hebrew_text: bool,
   style: &TextStyle,
 ) -> char {
   let character = logical_chars[index].1;
+  let class = bidi_class(character);
+  if has_hebrew_text
+    && style
+      .language
+      .as_deref()
+      .is_some_and(drawingml_is_hebrew_language_tag)
+    && matches!(class, BidiClass::ON | BidiClass::WS)
+  {
+    // Hebrew-tagged quotes and blanks follow the Hebrew portions even in
+    // an LTR paragraph. The analysis string leaves their authored glyphs intact.
+    return '\u{05D0}';
+  }
+  if has_arabic_text
+    && style
+      .language
+      .as_deref()
+      .is_some_and(drawingml_is_arabic_language_tag)
+  {
+    // Arabic-tagged punctuation follows the Arabic run even in an LTR
+    // paragraph. Preserve the Arabic context for UAX #9 numeric resolution.
+    let separates_numbers = class == BidiClass::CS
+      && index.checked_sub(1).is_some_and(|previous| {
+        let numeric = |(_, ch)| matches!(bidi_class(ch), BidiClass::EN | BidiClass::AN);
+        numeric(logical_chars[previous])
+          && logical_chars
+            .get(index + 1)
+            .is_some_and(|&next| numeric(next))
+      });
+    // A leading Arabic sign follows the paragraph's Arabic content. An
+    // internal sign in a numeric range still follows the usual number rules.
+    let leading_sign = class == BidiClass::ES
+      && logical_chars[..index]
+        .iter()
+        .all(|&(_, previous)| previous.is_whitespace());
+    if class == BidiClass::ON || (class == BidiClass::CS && !separates_numbers) || leading_sign {
+      return '\u{0627}';
+    }
+  }
   let Some(right_to_left) = style.right_to_left else {
     return character;
   };
-  let class = bidi_class(character);
   if drawingml_bidi_numeric_component(logical_chars, index, style, class) {
     return character;
   }
@@ -16668,12 +19512,118 @@ fn drawingml_is_hebrew_language_tag(value: &str) -> bool {
   })
 }
 
+fn drawingml_is_arabic_language_tag(value: &str) -> bool {
+  value
+    .split(['-', '_'])
+    .next()
+    .is_some_and(|language| language.eq_ignore_ascii_case("ar"))
+}
+
+fn drawingml_empty_or_arabic_blank(run: &TextLineRun<'_>) -> bool {
+  run.text.is_empty()
+    || (run.style.powerpoint_arabic_digits && run.text.bytes().all(|byte| byte == b' '))
+}
+
+fn drawingml_arabic_space_span(
+  left: (&str, &TextStyle),
+  separator: (&str, &TextStyle),
+  right: (&str, &TextStyle),
+) -> bool {
+  let is_arabic = |(text, style): (&str, &TextStyle)| {
+    style.powerpoint_arabic_digits && text.chars().any(|ch| bidi_class(ch) == BidiClass::AL)
+  };
+  separator.1.language.is_some()
+    && !separator.1.powerpoint_arabic_digits
+    && !separator.0.is_empty()
+    && separator.0.bytes().all(|byte| byte == b' ')
+    && is_arabic(left)
+    && is_arabic(right)
+}
+
+fn drawingml_arabic_space_direction(
+  runs: &[TextLineRun<'_>],
+  index: usize,
+  byte: usize,
+  leading_arabic_content: bool,
+) -> Option<char> {
+  let run = &runs[index];
+  let arabic = run.style.powerpoint_arabic_digits;
+  let separator = if arabic {
+    if !run.text[..byte].bytes().all(|prior| prior == b' ') {
+      return None;
+    }
+    // An Arabic prefix shares the first content's direction, including
+    // when the first character is an Arabic-tagged list sign.
+    if leading_arabic_content && runs[..index].iter().all(drawingml_empty_or_arabic_blank) {
+      return Some('\u{0627}');
+    }
+    index.checked_sub(1)?
+  } else {
+    index
+  };
+  let [left, foreign, right] = runs.get(separator.checked_sub(1)?..=separator + 1)? else {
+    return None;
+  };
+  // The Western space separates two visual RTL portions. Any leading spaces
+  // in the following Arabic run stay inside that run and paint on its right.
+  drawingml_arabic_space_span(
+    (&left.text, &left.style),
+    (&foreign.run.text, &foreign.style),
+    (&right.text, &right.style),
+  )
+  .then_some(if arabic { '\u{0627}' } else { 'A' })
+}
+
+fn drawingml_complex_portion_font(
+  text: &str,
+  run: &TextRun,
+  style: &TextStyle,
+) -> Option<Arc<str>> {
+  style.complex_font_family.clone().or_else(|| {
+    // Hebrew-tagged letters and attached spaces share one printer cell.
+    // Western text and symbols retain their own face in a mixed portion.
+    let script = if style.powerpoint_font_mode.is_shape_text()
+      && style
+        .language
+        .as_deref()
+        .is_some_and(drawingml_is_hebrew_language_tag)
+      && text
+        .chars()
+        .all(|ch| ch.is_whitespace() || ch.script() == Script::Hebrew)
+    {
+      TextScript::Hebrew
+    } else if (style.powerpoint_font_mode.is_shape_text()
+      || run.run_properties.as_deref().is_none_or(|properties| {
+        properties.latin_font.is_none() && properties.symbol_font.is_none()
+      }))
+      && (style.powerpoint_arabic_digits
+        || text.chars().any(|character| {
+          let scripts = character.script_extension();
+          !scripts.is_common() && !scripts.is_inherited() && scripts.contains_script(Script::Arabic)
+        }))
+    {
+      TextScript::Arabic
+    } else {
+      return None;
+    };
+    powerpoint_default_complex_font(script).map(Arc::from)
+  })
+}
+
+fn uses_arabic_printer_cell(style: &TextStyle) -> bool {
+  style.powerpoint_arabic_digits
+    && style
+      .resolved_bidi_level
+      .is_some_and(|level| level % 2 == 1)
+}
+
 fn push_bidi_text_line_segment<'a>(
   segments: &mut Vec<TextLineRun<'a>>,
   levels: &mut Vec<Level>,
   run: &TextLineRun<'a>,
   range: Range<usize>,
   level: Level,
+  western_dash: bool,
   text_metrics: &mut TextMetrics,
 ) {
   let trailing_spaces = if range.end == run.text.len() {
@@ -16686,6 +19636,23 @@ fn push_bidi_text_line_segment<'a>(
   };
   let mut style = run.style.clone();
   style.resolved_bidi_level = Some(level.number());
+  if western_dash {
+    // The dash and its following blanks use the Latin face in the same
+    // visual order as the surrounding RTL text.
+    style.powerpoint_arabic_digits = false;
+  } else if level.is_rtl()
+    && text.chars().all(|character| {
+      !matches!(
+        bidi_class(character),
+        BidiClass::L | BidiClass::EN | BidiClass::AN
+      )
+    })
+    && let Some(family) = drawingml_complex_portion_font(text, run.run, &style)
+  {
+    // Shape the RTL portion, including its neutrals, with the same font
+    // used to measure the cell.
+    style.font_family = Some(family);
+  }
   let width_pt = if run.kind == TextLineRunKind::Tab || run.math.is_some() {
     run.width_pt
   } else {
@@ -16705,35 +19672,27 @@ fn push_bidi_text_line_segment<'a>(
 
 fn layout_text_lines_legacy<'a>(
   context: TextLineLayoutContext<'_>,
-  runs: &'a [TextRun],
+  runs: &[PreparedTextRun<'a>],
   text_metrics: &mut TextMetrics,
 ) -> Vec<TextLine<'a>> {
-  let visible_runs = runs
+  let display_math = runs
     .iter()
-    .filter(|run| {
-      matches!(
-        run.kind,
-        TextRunKind::Run | TextRunKind::Field | TextRunKind::Math
-      ) && (!run.text.is_empty() || presentation_field_may_generate_text(context.import, run))
-    })
-    .collect::<Vec<_>>();
-
-  let display_math = visible_runs
-    .iter()
-    .all(|run| run.math_source.is_some() || run.text.trim().is_empty());
+    .all(|run| run.run.math_source.is_some() || run.run.text.trim().is_empty());
+  let wrap_math_width =
+    (display_math && context.options.word_wrap).then_some(context.line_boxes.first.wrap_width_pt);
   let mut tokens = Vec::new();
-  for run in visible_runs {
-    let style = styled_text_run(
-      context.import,
-      context.slide,
-      context.base_style,
-      context.options,
-      run,
-    );
+  let mut preceding_non_hyphen = None;
+  for (run_index, prepared) in runs.iter().enumerate() {
+    let run = prepared.run;
+    let style = &prepared.style;
     if let Some(source) = run.math_source.as_deref()
-      && let Some(math) =
-        drawingml_math_layout(source, &style, display_math, &|properties, style| {
-          apply_drawingml_run_properties(context.import, context.slide, properties, style);
+      && let Some(math) = drawingml_math_layout(
+        source,
+        style,
+        display_math,
+        wrap_math_width,
+        &|properties, style| {
+          apply_drawingml_run_properties(context.import, context.slide, None, properties, style);
           // The enclosing run has already been scaled. Scale only properties
           // introduced inside OMML, so inherited values are not scaled twice.
           if properties.font_size.is_some() {
@@ -16742,12 +19701,15 @@ fn layout_text_lines_legacy<'a>(
             style.font_size_pt = units::quantize_points_to_office_print_grid(fitted);
           }
           if properties.spacing.is_some() {
-            style.character_spacing_pt *= context.options.font_scale;
+            style.character_spacing_pt = context
+              .options
+              .fitted_character_spacing(style.character_spacing_pt);
           }
           if properties.baseline.is_some() {
             style.baseline_shift_pt *= context.options.font_scale;
           }
-        })
+        },
+      )
     {
       tokens.push(LegacyTextToken {
         run,
@@ -16757,30 +19719,21 @@ fn layout_text_lines_legacy<'a>(
         style: math.style.clone(),
         kind: LegacyTextTokenKind::Text,
         math: Some(Rc::new(math)),
+        following_space_width_pt: 0.0,
       });
+      preceding_non_hyphen = None;
       continue;
     }
-    let field_text = presentation_field_text(
-      run,
-      context.slide_number,
-      context.import.field_update_datetime,
-      context.import.field_format_locale.as_deref(),
-      style.language.as_deref(),
-    );
-    let uppercase_text;
-    let text = if style.uppercase {
-      uppercase_text = field_text.to_uppercase();
-      uppercase_text.as_str()
-    } else {
-      field_text.as_ref()
-    };
-    for (line_text, has_hard_break) in drawingml_hard_lines(text) {
-      for token in text_wrap_tokens(line_text) {
+    let text = prepared.text.as_ref();
+    for (range, has_hard_break) in drawingml_hard_lines(text) {
+      let segment = &text[range];
+      for token in text_wrap_tokens(segment, preceding_non_hyphen) {
         tokens.push(LegacyTextToken {
           run,
           text: token.to_string(),
           style: style.clone(),
           math: None,
+          following_space_width_pt: 0.0,
           kind: if token == "\t" {
             LegacyTextTokenKind::Tab
           } else {
@@ -16795,8 +19748,40 @@ fn layout_text_lines_legacy<'a>(
           style: style.clone(),
           kind: LegacyTextTokenKind::HardBreak,
           math: None,
+          following_space_width_pt: 0.0,
         });
+        preceding_non_hyphen = None;
+      } else {
+        preceding_non_hyphen = last_non_hyphen_character(segment).or(preceding_non_hyphen);
       }
+    }
+    if !context.paragraph_right_to_left
+      && style.powerpoint_arabic_digits
+      && let Some([separator, right]) = runs.get(run_index + 1..run_index + 3)
+      && let Some(token) = tokens.last_mut()
+      && token.kind == LegacyTextTokenKind::Text
+      && std::ptr::eq(token.run, run)
+      && !token.text.ends_with(is_breakable_wrap_space)
+    {
+      token.following_space_width_pt =
+        drawingml_arabic_following_space_width(prepared, separator, right, text_metrics);
+    }
+  }
+
+  // An Arabic word can span formatting runs. Use its contextual forms
+  // when testing the whole word's advance against the line width.
+  for index in 1..tokens.len() {
+    let (before, after) = tokens.split_at_mut(index);
+    let left = &mut before[index - 1];
+    let right = &mut after[0];
+    if left.kind == LegacyTextTokenKind::Text
+      && right.kind == LegacyTextTokenKind::Text
+      && !std::ptr::eq(left.run, right.run)
+    {
+      set_drawingml_arabic_join(
+        (&left.text, &mut left.style),
+        (&right.text, &mut right.style),
+      );
     }
   }
 
@@ -16804,30 +19789,41 @@ fn layout_text_lines_legacy<'a>(
   let mut current = TextLine::default();
   // A run boundary can divide an ordinary word. Look ahead to the end of
   // that word before placing its first fragment on the current line.
-  let mut joined_tail_widths = vec![0.0; tokens.len()];
+  let mut joined_tail_widths = vec![None; tokens.len()];
   for (index, pair) in tokens.windows(2).enumerate().rev() {
     let (left, right) = (&pair[0], &pair[1]);
+    let right_tail = joined_tail_widths[index + 1];
     if left.kind == LegacyTextTokenKind::Text
       && right.kind == LegacyTextTokenKind::Text
       && left.math.is_none()
       && right.math.is_none()
-      && !std::ptr::eq(left.run, right.run)
-      && text_spans_join_without_break(&left.text, &right.text)
+      && (right.text.starts_with(is_nonbreaking_wrap_space)
+        || (right_tail.is_some() && right.text.chars().all(is_breakable_wrap_space))
+        || ((!std::ptr::eq(left.run, right.run)
+          || left.style.explicit_symbol_character != right.style.explicit_symbol_character)
+          && text_spans_join_without_break(
+            &left.text,
+            &right.text,
+            tokens[..index]
+              .iter()
+              .rev()
+              .take_while(|token| token.kind == LegacyTextTokenKind::Text)
+              .map(|token| token.text.as_str()),
+          )))
     {
-      joined_tail_widths[index] = joined_tail_widths[index + 1]
-        + hanging_punctuation_fit_width(
-          right.text.trim_end(),
-          &right.style,
-          context.hanging_punctuation,
-          text_metrics,
-        );
+      joined_tail_widths[index] = Some(wrap_token_fit_width(
+        right,
+        right_tail,
+        context.hanging_punctuation,
+        text_metrics,
+      ));
     }
   }
   let mut current_fit_width_pt = 0.0;
   for (index, token) in tokens.iter().enumerate() {
     let line_box = context
       .line_boxes
-      .for_line(lines.is_empty() || current.after_hard_break);
+      .for_line(lines.is_empty(), current.after_hard_break);
     match token.kind {
       LegacyTextTokenKind::HardBreak => {
         trim_text_line_end(&mut current, text_metrics);
@@ -16845,7 +19841,7 @@ fn layout_text_lines_legacy<'a>(
         let mut advance_pt = (tab_stop.position_pt - current.width_pt - aligned_width).max(0.0);
         if context.options.word_wrap
           && current.width_pt > f32::EPSILON
-          && current.width_pt + advance_pt > line_box.width_pt
+          && current.width_pt + advance_pt > line_box.wrap_width_pt
         {
           trim_text_line_end(&mut current, text_metrics);
           lines.push(current);
@@ -16883,14 +19879,18 @@ fn layout_text_lines_legacy<'a>(
                 text_metrics,
               );
             }
-            hanging_punctuation_fit_width(
-              token.text.trim_end(),
-              &token.style,
+            wrap_token_fit_width(
+              token,
+              joined_tail_widths[index],
               context.hanging_punctuation,
               text_metrics,
             ) + boundary_kerning
           };
-          if current_fit_width_pt + fit_width_pt + joined_tail_widths[index] > line_box.width_pt {
+          // Extra ordinary or ideographic spaces belong to the preceding
+          // line at a soft wrap, even after their advance has filled the box.
+          if current_fit_width_pt + fit_width_pt > line_box.wrap_width_pt
+            && !matches!(token.text.as_str(), " " | "\u{3000}")
+          {
             trim_text_line_end(&mut current, text_metrics);
             lines.push(current);
             current_fit_width_pt = 0.0;
@@ -16915,7 +19915,18 @@ fn layout_text_lines_legacy<'a>(
             math: Some(math.clone()),
           });
         } else {
-          push_text_line_token(&mut current, token.run, &token.text, width_pt, &token.style);
+          let mut style = Cow::Borrowed(&token.style);
+          if style.shaping_context.is_some() {
+            // Rebuild the paint context from the actual line's neighbours.
+            style.to_mut().shaping_context = None;
+          }
+          push_text_line_token(
+            &mut current,
+            token.run,
+            &token.text,
+            width_pt,
+            style.as_ref(),
+          );
         }
       }
     }
@@ -16925,7 +19936,7 @@ fn layout_text_lines_legacy<'a>(
   lines
 }
 
-fn drawingml_hard_lines(text: &str) -> Vec<(&str, bool)> {
+fn drawingml_hard_lines(text: &str) -> Vec<(Range<usize>, bool)> {
   let mut lines = Vec::new();
   let mut start = 0usize;
   let mut characters = text.char_indices().peekable();
@@ -16940,12 +19951,10 @@ fn drawingml_hard_lines(text: &str) -> Vec<(&str, bool)> {
       characters.next();
       end = next_index + '\n'.len_utf8();
     }
-    lines.push((&text[start..index], true));
+    lines.push((start..index, true));
     start = end;
   }
-  if start < text.len() || lines.is_empty() {
-    lines.push((&text[start..], false));
-  }
+  lines.push((start..text.len(), false));
   lines
 }
 
@@ -16962,6 +19971,33 @@ struct LegacyTextToken<'a> {
   style: TextStyle,
   kind: LegacyTextTokenKind,
   math: Option<Rc<DrawingmlMathLayout>>,
+  following_space_width_pt: f32,
+}
+
+fn drawingml_arabic_following_space_width(
+  left: &PreparedTextRun<'_>,
+  separator: &PreparedTextRun<'_>,
+  right: &PreparedTextRun<'_>,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  let prefix_len = right.text.len() - right.text.trim_start_matches(' ').len();
+  if prefix_len == 0
+    || !drawingml_arabic_space_span(
+      (&left.text, &left.style),
+      (&separator.text, &separator.style),
+      (&right.text, &right.style),
+    )
+  {
+    return 0.0;
+  }
+  // PowerPoint charges the separator and the following RTL run's initial
+  // spaces when deciding whether the preceding word still fits this line.
+  let mut style = right.style.clone();
+  if let Some(family) = drawingml_complex_portion_font(&right.text, right.run, &style) {
+    style.font_family = Some(family);
+  }
+  text_metrics.powerpoint_wrap_width_pt(&separator.text, &separator.style)
+    + text_metrics.powerpoint_wrap_width_pt(&right.text[..prefix_len], &style)
 }
 
 fn paragraph_tab_stop(
@@ -16970,11 +20006,23 @@ fn paragraph_tab_stop(
   context: TextLineLayoutContext<'_>,
 ) -> ParagraphTabStop {
   let position = leading_pt + current_width_pt;
-  if let Some(stop) = context
+  let explicit = context
     .tab_stops
     .iter()
-    .find(|stop| stop.position_pt > position + 0.01)
+    .find(|stop| stop.position_pt > position + 0.01);
+  let margin = context.line_boxes.following.leading_pt;
+  // A tab inside the hanging indent reaches the paragraph margin before
+  // advancing on the default tab grid. An earlier authored stop still wins.
+  if !context.paragraph_right_to_left
+    && margin > position + 0.01
+    && explicit.is_none_or(|stop| margin < stop.position_pt)
   {
+    return ParagraphTabStop {
+      position_pt: margin - leading_pt,
+      alignment: a::TextTabAlignmentValues::Left,
+    };
+  }
+  if let Some(stop) = explicit {
     return ParagraphTabStop {
       position_pt: stop.position_pt - leading_pt,
       ..*stop
@@ -17034,6 +20082,7 @@ fn push_text_line_token<'a>(
   line.width_pt += width_pt;
   if let Some(last) = line.runs.last_mut()
     && std::ptr::eq(last.run, run)
+    && last.style.explicit_symbol_character == style.explicit_symbol_character
     && last.kind == TextLineRunKind::Text
   {
     last.text.push_str(token);
@@ -17069,7 +20118,7 @@ fn push_text_line_tab<'a>(
   });
 }
 
-fn text_wrap_tokens(text: &str) -> Vec<&str> {
+fn text_wrap_tokens(text: &str, before_text: Option<char>) -> Vec<&str> {
   if text.is_empty() {
     return Vec::new();
   }
@@ -17083,11 +20132,15 @@ fn text_wrap_tokens(text: &str) -> Vec<&str> {
       let end = index + ch.len_utf8();
       tokens.push(&text[index..end]);
       start = end;
+    } else if break_before_wide_punctuation(&text[start..index], ch) {
+      tokens.push(&text[start..index]);
+      start = index;
     } else if ch == '\u{200B}'
-      || is_breakable_wrap_space(ch)
-      || (ch == '-'
-        && text[..index].ends_with(char::is_alphabetic)
-        && text[index + 1..].starts_with(char::is_alphabetic))
+      || (is_breakable_wrap_space(ch)
+        && !text[index + ch.len_utf8()..].starts_with(is_nonbreaking_wrap_space))
+      || break_after_drawingml_dash(ch, &text[index + ch.len_utf8()..], || {
+        last_non_hyphen_character(&text[..index]).or(before_text)
+      })
     {
       let end = index + ch.len_utf8();
       tokens.push(&text[start..end]);
@@ -17101,7 +20154,65 @@ fn text_wrap_tokens(text: &str) -> Vec<&str> {
 }
 
 fn is_breakable_wrap_space(character: char) -> bool {
-  character.is_whitespace() && !matches!(character, '\u{00A0}' | '\u{202F}')
+  character.is_whitespace() && !is_nonbreaking_wrap_space(character)
+}
+
+fn is_nonbreaking_wrap_space(character: char) -> bool {
+  matches!(character, '\u{00A0}' | '\u{202F}')
+}
+
+fn last_non_hyphen_character(text: &str) -> Option<char> {
+  text.trim_end_matches(['-', '–']).chars().next_back()
+}
+
+fn break_after_drawingml_dash(
+  character: char,
+  following: &str,
+  preceding_non_hyphen: impl FnOnce() -> Option<char>,
+) -> bool {
+  match character {
+    '—' => following.starts_with(char::is_alphabetic),
+    // PowerPoint breaks compound words and numeric identifiers after this
+    // punctuation. A leading minus sign keeps its number on the same line.
+    '-' | '–' => {
+      following.starts_with(char::is_alphanumeric)
+        && preceding_non_hyphen().is_some_and(char::is_alphanumeric)
+    }
+    _ => false,
+  }
+}
+
+fn break_before_wide_punctuation(left: &str, character: char) -> bool {
+  use icu_properties::{
+    CodePointMapData,
+    props::{EastAsianWidth, GeneralCategory, GeneralCategoryGroup},
+  };
+  !character.is_ascii()
+    && matches!(
+      CodePointMapData::<EastAsianWidth>::new().get(character),
+      EastAsianWidth::Wide | EastAsianWidth::Fullwidth
+    )
+    && GeneralCategoryGroup::Punctuation
+      .contains(CodePointMapData::<GeneralCategory>::new().get(character))
+    && left.ends_with(|previous: char| previous.script() == Script::Latin)
+}
+
+fn wrap_token_fit_width(
+  token: &LegacyTextToken<'_>,
+  joined_tail_width_pt: Option<f32>,
+  hanging_punctuation: bool,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  if let Some(tail) = joined_tail_width_pt {
+    // A nonbreaking continuation keeps the preceding spaces inside the word.
+    return text_metrics.powerpoint_wrap_width_pt(&token.text, &token.style) + tail;
+  }
+  hanging_punctuation_fit_width(
+    token.text.trim_end_matches(is_breakable_wrap_space),
+    &token.style,
+    hanging_punctuation,
+    text_metrics,
+  ) + token.following_space_width_pt
 }
 
 fn hanging_punctuation_fit_width(
@@ -17114,7 +20225,13 @@ fn hanging_punctuation_fit_width(
     text
       .char_indices()
       .next_back()
-      .filter(|&(_, character)| is_hanging_punctuation(character))
+      .filter(|&(_, character)| {
+        is_hanging_punctuation(character)
+          && (!character.is_ascii()
+            || !text
+              .chars()
+              .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL)))
+      })
       .map_or(text, |(index, _)| &text[..index])
   } else {
     text
@@ -17125,34 +20242,7 @@ fn hanging_punctuation_fit_width(
 fn is_hanging_punctuation(character: char) -> bool {
   matches!(
     character,
-    ','
-      | '.'
-      | '!'
-      | '?'
-      | ':'
-      | ';'
-      | '\u{3001}'
-      | '\u{3002}'
-      | '\u{FF0C}'
-      | '\u{FF0E}'
-      | '\u{FF01}'
-      | '\u{FF1F}'
-      | '\u{FF1A}'
-      | '\u{FF1B}'
-      | '\u{3009}'
-      | '\u{300B}'
-      | '\u{300D}'
-      | '\u{300F}'
-      | '\u{3011}'
-      | '\u{3015}'
-      | '\u{3017}'
-      | '\u{3019}'
-      | '\u{301B}'
-      | '\u{2019}'
-      | '\u{201D}'
-      | ')'
-      | ']'
-      | '}'
+    ',' | '.' | '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}'
   )
 }
 
@@ -17193,8 +20283,8 @@ fn text_line_fit_width(
 }
 
 fn trim_text_line_end(line: &mut TextLine<'_>, text_metrics: &mut TextMetrics) {
-  // PowerPoint discards trailing-space advance but keeps the authored run
-  // formatting in the line metrics. That distinction is visible when a
+  // PowerPoint discards trailing breakable space and keeps the authored
+  // run formatting in the line metrics. That distinction is visible when a
   // picture bullet is followed only by a formatted space: fdo90607's 32 pt
   // runs produce 38.4 pt line spacing in Office fixed output. Retaining the
   // now-empty run also lets mixed-size trailing spaces select the line height
@@ -17206,15 +20296,15 @@ fn trim_text_line_end(line: &mut TextLine<'_>, text_metrics: &mut TextMetrics) {
     if run.kind == TextLineRunKind::Tab {
       break;
     }
-    let trimmed_len = run.text.trim_end().len();
+    let trimmed_len = run.text.trim_end_matches(is_breakable_wrap_space).len();
     if trimmed_len == run.text.len() {
       break;
     }
     let trimmed = run.text[..trimmed_len].to_string();
     let removed_width = run.width_pt - text_metrics.measure_text(&trimmed, &run.style);
-    // Word spacing at the line edge does not advance alignment, but an
-    // attached ASCII space remains part of the PowerPoint PDF text run.
-    if trimmed_len > 0 && run.text[trimmed_len..].bytes().all(|c| c == b' ') {
+    // Retain ordinary spaces for edge alignment and for the PDF text of
+    // an attached run.
+    if run.text[trimmed_len..].bytes().all(|c| c == b' ') {
       run.trailing_spaces = run.text.len() - trimmed_len;
     }
     run.text = trimmed;
@@ -17226,6 +20316,39 @@ fn trim_text_line_end(line: &mut TextLine<'_>, text_metrics: &mut TextMetrics) {
   }
 }
 
+fn text_line_trailing_space_width(run: &TextLineRun<'_>, metrics: &mut TextMetrics) -> f32 {
+  if run.trailing_spaces == 0 {
+    0.0
+  } else {
+    metrics.measure_text(" ", &run.style) * run.trailing_spaces as f32
+  }
+}
+
+fn text_line_ltr_tail_width(line: &TextLine<'_>, metrics: &mut TextMetrics) -> f32 {
+  let Some(last) = line
+    .runs
+    .iter()
+    .rposition(|run| !run.text.is_empty() || run.math.is_some())
+  else {
+    return 0.0;
+  };
+  if line.runs[last]
+    .style
+    .resolved_bidi_level
+    .is_some_and(|level| level % 2 == 1)
+  {
+    return 0.0;
+  }
+  let attached = text_line_trailing_space_width(&line.runs[last], metrics);
+  // Bidi ordering has already measured detached Arabic blanks.
+  attached
+    + line.runs[last + 1..]
+      .iter()
+      .filter(|run| !run.style.powerpoint_arabic_digits)
+      .map(|run| text_line_trailing_space_width(run, metrics))
+      .sum::<f32>()
+}
+
 fn styled_text_run(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
@@ -17234,9 +20357,9 @@ fn styled_text_run(
   run: &TextRun,
 ) -> TextStyle {
   let mut style = base_style.clone();
-  style.powerpoint_font_mode = common::PowerPointFontMode::ShapeText;
+  style.powerpoint_font_mode = options.font_mode;
   apply_run_properties(import, slide, run, &mut style);
-  fit_run_style(style, import, slide, options)
+  fit_run_style(style, import, slide, options, base_style)
 }
 
 fn fit_run_style(
@@ -17244,34 +20367,91 @@ fn fit_run_style(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
   options: &TextLoweringOptions,
+  inherited_style: &TextStyle,
 ) -> TextStyle {
-  if let Some(placeholder @ ("+mn-ea" | "+mj-ea" | "minorEastAsia" | "majorEastAsia")) =
-    style.east_asia_font_family.as_deref()
+  resolve_powerpoint_run_font_slots(&mut style, import, slide, inherited_style);
+  apply_text_scale(&mut style, options);
+  style.apply_drawingml_automatic_escapement(options.use_nominal_font_size);
+  style
+}
+
+fn resolve_powerpoint_run_font_slots(
+  style: &mut TextStyle,
+  import: &PowerPointImport,
+  slide: Option<&SlidePersist>,
+  inherited_style: &TextStyle,
+) {
+  // Arabic run language selects the CS face for Western digits even in
+  // an otherwise Latin string. Bidi placement still follows the authored
+  // characters, and the same font routing applies during line fitting.
+  style.powerpoint_arabic_digits = style
+    .language
+    .as_deref()
+    .is_some_and(drawingml_is_arabic_language_tag);
+  if let Some(placeholder) = style
+    .east_asia_font_family
+    .as_deref()
+    .filter(|family| crate::fonts::is_drawingml_east_asia_theme_font(family))
   {
-    // An inherited theme slot can still be empty until the run supplies
-    // its language. When the theme has no face for that language, the
-    // Latin face owns covered glyphs and links missing ideographs.
+    // Keep an empty theme slot distinct from a real East Asian face.
+    // Latin-1 signs can then consult the complex-script face before Latin.
     style.east_asia_font_family = import
       .resolve_theme_font_for_slide_and_language(slide, placeholder, style.language.as_deref())
       .map(Arc::from)
-      .or_else(|| style.font_family.clone());
+      .or_else(|| {
+        inherited_style
+          .east_asia_font_family
+          .as_ref()
+          .filter(|family| !crate::fonts::is_drawingml_east_asia_theme_font(family))
+          .cloned()
+      })
+      .or_else(|| {
+        if style.powerpoint_font_mode.is_shape_text() {
+          style.east_asia_font_family.clone()
+        } else {
+          style.font_family.clone()
+        }
+      });
   }
-  apply_text_scale(&mut style, options);
-  if style.baseline_shift_pt != 0.0 {
-    // MS-OI29500 §21.1.2.3.9(d). PowerPoint fits the nominal font first,
-    // then draws a superscript or subscript at two-thirds of that size.
-    // Like an unshifted run of that size, the script reserves a full line
-    // cell. Only its painted glyphs and baseline displacement change.
-    style.automatic_escapement_font_size_pt = Some(style.font_size_pt);
-    let script_size = (style
-      .drawingml_nominal_font_size_pt
-      .unwrap_or(style.font_size_pt)
-      * (2.0 / 3.0))
-      .max(MINIMUM_TEXT_FONT_SIZE_PT);
-    style.drawingml_nominal_font_size_pt = Some(script_size);
-    style.font_size_pt = units::quantize_points_to_office_print_grid(script_size);
+  if style.complex_font_family.as_deref() == Some("") {
+    // A directly empty CS face clears the inherited theme face.
+    style.complex_font_family = None;
+  } else if let slot @ ("+mn-cs" | "+mj-cs" | "minorBidi" | "majorBidi") =
+    style.complex_font_family.as_deref().unwrap_or("+mn-cs")
+  {
+    // Empty theme CS slots select the supplemental typeface once the run's
+    // language is known. Keep the major/minor choice from the style cascade.
+    style.complex_font_family = import
+      .resolve_theme_font_for_slide_and_language(slide, slot, style.language.as_deref())
+      .map(Arc::from)
+      .or_else(|| {
+        inherited_style
+          .complex_font_family
+          .as_ref()
+          .filter(|family| {
+            !matches!(
+              family.as_ref(),
+              "+mn-cs" | "+mj-cs" | "minorBidi" | "majorBidi"
+            )
+          })
+          .cloned()
+      });
   }
-  style
+  if import.shape_font_substitutions.is_some() {
+    for family in [
+      &mut style.font_family,
+      &mut style.east_asia_font_family,
+      &mut style.complex_font_family,
+      &mut style.symbol_font_family,
+    ] {
+      if let Some(replacement) = family
+        .as_deref()
+        .and_then(|name| import.shape_font_substitute(name))
+      {
+        *family = Some(Arc::from(replacement));
+      }
+    }
+  }
 }
 
 fn apply_text_scale(style: &mut TextStyle, options: &TextLoweringOptions) {
@@ -17280,9 +20460,15 @@ fn apply_text_scale(style: &mut TextStyle, options: &TextLoweringOptions) {
     .unwrap_or(style.font_size_pt);
   let fitted = options.fitted_font_size(nominal);
   style.drawingml_nominal_font_size_pt = Some(fitted);
-  style.font_size_pt =
-    units::quantize_points_to_office_print_grid(options.fitted_font_size(style.font_size_pt));
-  style.character_spacing_pt *= options.font_scale;
+  // SmartArt compares the fitted text with its design frame before the PDF
+  // printer realizes the selected size. Rounding three 23 pt lines to the
+  // printer em during the search can incorrectly exclude that size.
+  style.font_size_pt = if options.use_nominal_font_size {
+    fitted
+  } else {
+    units::quantize_points_to_office_print_grid(options.fitted_font_size(style.font_size_pt))
+  };
+  style.character_spacing_pt = options.fitted_character_spacing(style.character_spacing_pt);
   if nominal > 0.0 {
     style.baseline_shift_pt *= fitted / nominal;
   }
@@ -17291,13 +20477,21 @@ fn apply_text_scale(style: &mut TextStyle, options: &TextLoweringOptions) {
 #[derive(Clone, Copy, Debug)]
 enum ParagraphLineAdjustment {
   None,
-  Word { extra_per_space: f32 },
-  Grapheme { extra_per_gap: f32, count: usize },
+  Word {
+    extra_per_space: f32,
+    count: usize,
+    first_run: usize,
+  },
+  Grapheme {
+    extra_per_gap: f32,
+    count: usize,
+  },
 }
 
 fn paragraph_line_adjustment(
   alignment: a::TextAlignmentTypeValues,
   is_last_line: bool,
+  right_to_left: bool,
   line: &TextLine<'_>,
   available_width_pt: f32,
 ) -> ParagraphLineAdjustment {
@@ -17309,19 +20503,28 @@ fn paragraph_line_adjustment(
     alignment,
     a::TextAlignmentTypeValues::Justified | a::TextAlignmentTypeValues::JustifiedLow
   );
+  // PowerPoint keeps the final wrapped line of Thai-distributed and
+  // justified text at its natural width.
   if (!distributed && !justified)
-    // PowerPoint keeps the final wrapped line of Thai-distributed text at
-    // its natural width. Ordinary `dist` remains distinct: unlike
-    // justification it can distribute a one-line paragraph.
-    || (is_last_line
-      && (justified || alignment == a::TextAlignmentTypeValues::ThaiDistributed))
+    || (is_last_line && (justified || alignment == a::TextAlignmentTypeValues::ThaiDistributed))
+  {
+    return ParagraphLineAdjustment::None;
+  }
+  // The tab anchors the next portion of the line. A justified line fills
+  // the remaining width by stretching the words after the last tab stop.
+  let first_run = line
+    .runs
+    .iter()
+    .rposition(|run| run.kind == TextLineRunKind::Tab)
+    .map_or(0, |index| index + 1);
+  if (first_run > 0 && (distributed || right_to_left))
     || line.runs.iter().any(|run| {
-      run.kind == TextLineRunKind::Tab
-        || run.math.is_some()
-        || run
-          .style
-          .resolved_bidi_level
-          .is_some_and(|level| level % 2 == 1)
+      run.math.is_some()
+        || (distributed
+          && run
+            .style
+            .resolved_bidi_level
+            .is_some_and(|level| level % 2 == 1))
     })
   {
     return ParagraphLineAdjustment::None;
@@ -17330,15 +20533,21 @@ fn paragraph_line_adjustment(
   if extra_pt <= 0.01 {
     return ParagraphLineAdjustment::None;
   }
-  let space_count = line
-    .runs
+  let mut space_count = line.runs[first_run..]
     .iter()
     .filter(|run| run.kind == TextLineRunKind::Text)
     .map(|run| run.text.matches(' ').count())
     .sum::<usize>();
+  if right_to_left {
+    // Authored leading spaces occupy the right edge of an RTL line. Word
+    // spacing is distributed between its words.
+    space_count -= right_edge_line_spaces(line);
+  }
   if space_count > 0 {
     return ParagraphLineAdjustment::Word {
       extra_per_space: extra_pt / space_count as f32,
+      count: space_count,
+      first_run,
     };
   }
   if !distributed {
@@ -17365,6 +20574,26 @@ fn paragraph_line_adjustment(
   }
 }
 
+fn right_edge_line_spaces(line: &TextLine<'_>) -> usize {
+  let mut count = 0;
+  for run in line.runs.iter().rev() {
+    let visible = if run
+      .style
+      .resolved_bidi_level
+      .is_some_and(|level| level % 2 == 1)
+    {
+      run.text.trim_start_matches(' ')
+    } else {
+      run.text.trim_end_matches(' ')
+    };
+    count += run.text.len() - visible.len();
+    if !visible.is_empty() {
+      break;
+    }
+  }
+  count
+}
+
 // A centered text body is positioned once from its widest line. PowerPoint
 // retains the column's sub-master remainder and half an unpaired 1/200 pt
 // text step. Mixed paragraph alignments use the full column origin.
@@ -17387,12 +20616,12 @@ fn paragraph_alignment_offset(
 ) -> f32 {
   use a::TextAlignmentTypeValues::{Center, Right};
 
+  if !matches!(alignment, Center | Right) {
+    return powerpoint_printer_edge(margins[0], f64::round);
+  }
   let dots_per_pt = units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH;
   let dots = |pt: f32| (pt * dots_per_pt).round();
   let leading = dots(margins[0]);
-  if !matches!(alignment, Center | Right) {
-    return leading / dots_per_pt;
-  }
 
   // PowerPoint fits the column in whole master units (1/8 pt), then subtracts
   // the margins and advance in whole printer dots. Centering also centers that
@@ -17461,19 +20690,20 @@ fn push_printer_text_portions(
 ) {
   let plain_text = hyperlink_url.is_none()
     && !placement.paragraph_bidi
+    && style.symbol_font_family.is_none()
     && style.rotation_deg == 0.0
     && !style.underline
     && !style.strikethrough
     && style.highlight.is_none()
     && !style.pdf_glyph_outlines
     && style.drawingml_text_static3d.is_none();
-  let splits_dash = |c| matches!(c, '-' | '\u{2011}' | '–' | '—');
+  use crate::text_layout::{drawingml_printer_text_portions, is_drawingml_printer_dash};
   let Some(mut cells) = style
     .semantic_character_advances_pt
     .as_deref()
     .filter(|cells| {
       plain_text
-        && (text.starts_with(' ') || text.contains(splits_dash))
+        && (text.starts_with(' ') || text.contains(is_drawingml_printer_dash))
         && cells.len() == text.chars().count()
     })
   else {
@@ -17489,17 +20719,9 @@ fn push_printer_text_portions(
 
   // PowerPoint emits a separate foreground and shadow for each group of
   // identical hyphen-minus, nonbreaking hyphens, en dashes or em dashes in a
-  // Latin run. Keep the authored run's kerning, alignment width and break rules.
+  // Latin run. Reuse the advances calculated during shaping and line layout.
   let total_cells = cells.len();
-  let mut rest = text;
-  while let Some(first) = rest.chars().next() {
-    let boundary = if splits_dash(first) {
-      rest.find(|c| c != first)
-    } else {
-      rest.find(splits_dash)
-    };
-    let end = boundary.unwrap_or(rest.len());
-    let (portion, next) = rest.split_at(end);
+  for portion in drawingml_printer_text_portions(text, is_drawingml_printer_dash) {
     let (widths, next_cells) = cells.split_at(portion.chars().count());
     // Leading blanks advance the text origin without extending the shadow.
     // An all-space portion still carries its logical advance.
@@ -17524,62 +20746,7 @@ fn push_printer_text_portions(
       None,
     );
     placement.x_pt += widths.iter().sum::<f32>();
-    rest = next;
     cells = next_cells;
-  }
-}
-
-fn push_symbol_split_text_items(
-  items: &mut Vec<PageItem>,
-  mut placement: TextItemPlacement,
-  text: &str,
-  style: &TextStyle,
-  hyperlink_url: Option<String>,
-  text_metrics: &mut TextMetrics,
-) {
-  let Some(symbol_font) = style.symbol_font_family.as_deref() else {
-    push_printer_text_portions(items, placement, text, style, hyperlink_url);
-    return;
-  };
-
-  let mut current = String::new();
-  let mut current_symbol = None;
-  for ch in text.chars() {
-    let is_symbol = is_drawingml_symbol_char(ch);
-    if current_symbol == Some(is_symbol) || current_symbol.is_none() {
-      current_symbol = Some(is_symbol);
-      current.push(ch);
-      continue;
-    }
-    placement.x_pt = push_text_segment(
-      items,
-      placement,
-      &current,
-      TextSegmentStyle {
-        style,
-        use_symbol_font: current_symbol == Some(true),
-        symbol_font,
-      },
-      hyperlink_url.clone(),
-      text_metrics,
-    );
-    current.clear();
-    current_symbol = Some(is_symbol);
-    current.push(ch);
-  }
-  if !current.is_empty() {
-    push_text_segment(
-      items,
-      placement,
-      &current,
-      TextSegmentStyle {
-        style,
-        use_symbol_font: current_symbol == Some(true),
-        symbol_font,
-      },
-      hyperlink_url,
-      text_metrics,
-    );
   }
 }
 
@@ -17589,41 +20756,44 @@ fn push_word_spaced_text_items(
   text: &str,
   style: &TextStyle,
   hyperlink_url: Option<String>,
-  extra_per_space: f32,
+  distribution: LineGapDistribution<'_>,
   text_metrics: &mut TextMetrics,
 ) -> f32 {
   let mut x_pt = placement.x_pt;
-  let mut start = 0usize;
-  for (space, _) in text.match_indices(' ') {
-    let end = space + 1;
-    let segment = &text[start..end];
-    push_symbol_split_text_items(
+  let rtl = style
+    .resolved_bidi_level
+    .is_some_and(|level| level % 2 == 1);
+  let segments = text.split_inclusive(' ');
+  let mut place_segment = |segment: &str| {
+    let extra = if segment.ends_with(' ') && *distribution.remaining > 0 {
+      *distribution.remaining -= 1;
+      distribution.extra_per_gap
+    } else {
+      0.0
+    };
+    // In an RTL run the trailing logical space precedes the word visually.
+    let origin = if rtl { x_pt + extra } else { x_pt };
+    push_printer_text_portions(
       items,
-      TextItemPlacement { x_pt, ..placement },
+      TextItemPlacement {
+        x_pt: origin,
+        ..placement
+      },
       segment,
       style,
       hyperlink_url.clone(),
-      text_metrics,
     );
-    x_pt += text_metrics.measure_text(segment, style) + extra_per_space;
-    start = end;
-  }
-  if start < text.len() {
-    let segment = &text[start..];
-    push_symbol_split_text_items(
-      items,
-      TextItemPlacement { x_pt, ..placement },
-      segment,
-      style,
-      hyperlink_url,
-      text_metrics,
-    );
-    x_pt += text_metrics.measure_text(segment, style);
+    x_pt += text_metrics.measure_text(segment, style) + extra;
+  };
+  if rtl {
+    segments.rev().for_each(&mut place_segment);
+  } else {
+    segments.for_each(&mut place_segment);
   }
   x_pt
 }
 
-struct GraphemeDistribution<'a> {
+struct LineGapDistribution<'a> {
   extra_per_gap: f32,
   remaining: &'a mut usize,
 }
@@ -17634,20 +20804,19 @@ fn push_grapheme_distributed_text_items(
   text: &str,
   style: &TextStyle,
   hyperlink_url: Option<String>,
-  distribution: GraphemeDistribution<'_>,
+  distribution: LineGapDistribution<'_>,
   text_metrics: &mut TextMetrics,
 ) -> f32 {
   let mut x_pt = placement.x_pt;
   let mut start = 0usize;
   for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
     let segment = &text[start..end];
-    push_symbol_split_text_items(
+    push_printer_text_portions(
       items,
       TextItemPlacement { x_pt, ..placement },
       segment,
       style,
       hyperlink_url.clone(),
-      text_metrics,
     );
     x_pt += text_metrics.measure_text(segment, style);
     *distribution.remaining = (*distribution.remaining).saturating_sub(1);
@@ -17659,68 +20828,24 @@ fn push_grapheme_distributed_text_items(
   x_pt
 }
 
-#[derive(Clone, Copy)]
-struct TextSegmentStyle<'a> {
-  style: &'a TextStyle,
-  use_symbol_font: bool,
-  symbol_font: &'a str,
-}
-
-fn push_text_segment(
-  items: &mut Vec<PageItem>,
-  placement: TextItemPlacement,
-  text: &str,
-  segment: TextSegmentStyle<'_>,
-  hyperlink_url: Option<String>,
-  text_metrics: &mut TextMetrics,
-) -> f32 {
-  let mut segment_style = segment.style.clone();
-  if segment.use_symbol_font {
-    segment_style.font_family = Some(Arc::from(segment.symbol_font));
-  }
-  segment_style.explicit_symbol_character = segment.use_symbol_font;
-  push_text_item(
-    items,
-    placement,
-    text.to_string(),
-    segment_style.clone(),
-    hyperlink_url,
-  );
-  placement.x_pt + text_metrics.measure_text(text, &segment_style)
-}
-
 fn is_drawingml_symbol_char(ch: char) -> bool {
-  // formatting only to text portions whose UTF-16 high byte is 0xf0.
-  let code = ch as u32;
-  (code & 0xff00) == 0xf000
+  matches!(ch, '\u{f000}'..='\u{f0ff}')
 }
 
 fn bullet_graphic_item(
   bullet: &BulletDisplay,
   image_resources: Option<&HashMap<String, ImageResource>>,
-  x_pt: f32,
-  y_pt: f32,
-  line_height_pt: f32,
-  natural_text_height_pt: f32,
+  origin: (f32, f32),
+  size: (f32, f32),
   shape_hyperlink_url: Option<&str>,
 ) -> Option<ImageItem> {
   let relationship_id = bullet.picture_relationship_id.as_deref()?;
   let resource = image_resources?.get(relationship_id)?;
-  let width_pt =
-    sdk_units::mm100_to_points100(i64::from(bullet.graphic_width_100mm?)) as f32 / 100.0;
-  let height_pt =
-    sdk_units::mm100_to_points100(i64::from(bullet.graphic_height_100mm?)) as f32 / 100.0;
   Some(ImageItem {
-    x_pt,
-    // LibreOffice exposes PowerPoint's two-height rule in
-    // Outliner::ImpCalcBulletArea: GetHeight() is the resolved paragraph line
-    // height while GetTxtHeight() retains the physical font height. Preserve
-    // that distinction with the resolved paragraph advance and the selected
-    // face's ascent/descent; a proportional line spacing such as
-    // tdf114913's inherited 90% changes only the former.
-    y_pt: picture_bullet_y_pt(y_pt, line_height_pt, natural_text_height_pt, height_pt),
-    width_pt,
-    height_pt,
+    x_pt: origin.0,
+    y_pt: origin.1,
+    width_pt: size.0,
+    height_pt: size.1,
     crop: ImageCrop::default(),
     clip_path: Vec::new(),
     rotation_deg: 0.0,
@@ -17747,26 +20872,9 @@ fn picture_bullet_y_pt(
   natural_text_height_pt: f32,
   image_height_pt: f32,
 ) -> f32 {
+  // Proportional spacing changes the resolved line advance independently
+  // of the physical text height used to center the image.
   line_box_top_pt + line_height_pt - (natural_text_height_pt + image_height_pt) / 2.0
-}
-
-fn picture_bullet_x_pt(
-  bullet_x_pt: f32,
-  image_width_pt: f32,
-  visible_line_width_pt: f32,
-  alignment: a::TextAlignmentTypeValues,
-) -> f32 {
-  // When a centered paragraph contains only non-printing text, the picture
-  // bullet is the line's sole visible content. PowerPoint therefore centers
-  // the image itself instead of placing its left edge at the centered text
-  // origin. The Office PDF for fdo90607 exposes this directly: the picture
-  // transform is centered on the slide while each authored 32 pt space has no
-  // printed advance.
-  if alignment == a::TextAlignmentTypeValues::Center && visible_line_width_pt <= f32::EPSILON {
-    bullet_x_pt - image_width_pt / 2.0
-  } else {
-    bullet_x_pt
-  }
 }
 
 fn paragraph_bullet_x(
@@ -17804,6 +20912,7 @@ fn line_height(style: &TextStyle, line_scale: f32) -> f32 {
 struct TextBodyLayoutContext<'a> {
   import: &'a PowerPointImport,
   slide: Option<&'a SlidePersist>,
+  image_resources: Option<&'a HashMap<String, ImageResource>>,
   frame: TextFrame,
   base_style: &'a TextStyle,
   font_reference: Option<&'a FontStyleReference>,
@@ -17817,8 +20926,33 @@ struct PreparedParagraph<'a> {
   inherited_style: TextStyle,
   paragraph_base_style: TextStyle,
   bullet: BulletDisplay,
+  character_bullet: Option<(TextStyle, f32)>,
   line_boxes: ParagraphLineBoxes,
   text_segments: Vec<TextLineSegment<'a>>,
+}
+
+impl PreparedParagraph<'_> {
+  fn edge_spacing(
+    &self,
+    index: usize,
+    count: usize,
+    options: &TextLoweringOptions,
+    metrics: &mut TextMetrics,
+  ) -> [Option<f32>; 2] {
+    let sizes = paragraph_edge_spacing_sizes(
+      &self.text_segments,
+      &self.paragraph_base_style,
+      options,
+      metrics,
+    );
+    let style = &self.paragraph_style;
+    [
+      (index > 0 || options.use_first_last_paragraph_spacing)
+        .then(|| style.spacing_points(style.space_before, sizes.first_pt, options)),
+      (index + 1 < count || options.use_first_last_paragraph_spacing)
+        .then(|| style.spacing_points(style.space_after, sizes.last_pt, options)),
+    ]
+  }
 }
 
 fn prepare_paragraph<'a>(
@@ -17839,30 +20973,71 @@ fn prepare_paragraph<'a>(
   let mut paragraph_base_style = inherited_style.clone();
   apply_text_scale(&mut paragraph_base_style, context.options);
   paragraph_style.apply_diagram_autofit_spacing_scale(paragraph, context.options, &inherited_style);
-  let bullet = paragraph_style.bullet(paragraph);
-  let line_boxes = paragraph_style.line_boxes(column_width, &bullet, paragraph);
-  let text_segments = layout_paragraph_text_segments(
+  let mut bullet = paragraph_style.bullet(paragraph);
+  bullet.graphic_size_100mm =
+    paragraph_graphic_bullet_size_100mm(paragraph, &paragraph_style, &bullet, context);
+  let mut line_boxes = paragraph_style.line_boxes(column_width, &bullet, paragraph);
+  let mut wrapping_line_boxes = line_boxes;
+  let character_bullet = if bullet.is_character()
+    && let Some(label) = bullet.label.as_deref()
+  {
+    let end = paragraph
+      .runs
+      .iter()
+      .position(|run| run.kind == TextRunKind::Break)
+      .unwrap_or(paragraph.runs.len());
+    let style = paragraph_bullet_style(
+      context.import,
+      context.slide,
+      context.options,
+      &paragraph.runs[..end],
+      &inherited_style,
+      &paragraph_base_style,
+      &bullet,
+    );
+    let label = shared_symbol::font_symbol_transport_text(bullet.font.as_deref(), label);
+    let width = text_metrics.measure_text(label.as_ref(), &style);
+    let gap = paragraph_style.indent_pt.abs();
+    // The marker uses the same master-grid advance as the first line it
+    // precedes. Keep the measured glyph width for placement on the printer.
+    let fit_width = text_metrics.powerpoint_wrap_width_pt(label.as_ref(), &style);
+    wrapping_line_boxes.first_bullet_advance_pt = (fit_width - gap).max(0.0);
+    line_boxes.first_bullet_advance_pt = (width - gap).max(0.0);
+    Some((style, width))
+  } else {
+    None
+  };
+  let mut text_segments = layout_paragraph_text_segments(
     TextLineLayoutContext {
       import: context.import,
       slide: context.slide,
       base_style: &inherited_style,
       options: context.options,
-      line_boxes,
+      line_boxes: wrapping_line_boxes,
       slide_number: context.slide_number,
       east_asian_line_break: paragraph_style.east_asian_line_break,
       latin_line_break: paragraph_style.latin_line_break,
       default_tab_size_pt: paragraph_style.default_tab_size_pt,
       tab_stops: &paragraph_style.tab_stops,
       hanging_punctuation: paragraph_style.hanging_punctuation,
+      paragraph_right_to_left: paragraph_style.right_to_left,
     },
     paragraph,
     text_metrics,
   );
+  // The paragraph height and the painted lines use the same resolved faces.
+  for line in text_segments
+    .iter_mut()
+    .flat_map(|segment| &mut segment.lines)
+  {
+    reorder_text_line_bidi(line, paragraph_style.right_to_left, text_metrics);
+  }
   PreparedParagraph {
     paragraph_style,
     inherited_style,
     paragraph_base_style,
     bullet,
+    character_bullet,
     line_boxes,
     text_segments,
   }
@@ -17882,19 +21057,17 @@ fn add_paragraph_height(
     text_segments,
     ..
   } = prepared;
-  let edge_spacing_sizes =
-    paragraph_edge_spacing_sizes(text_segments, paragraph_base_style, options, text_metrics);
-  if paragraph_index > 0 || options.use_first_last_paragraph_spacing {
-    *height += paragraph_style.spacing_points(
-      paragraph_style.space_before,
-      edge_spacing_sizes.first_pt,
-      options,
-    );
-  }
+  let [before, after] =
+    prepared.edge_spacing(paragraph_index, paragraph_count, options, text_metrics);
+  *height += before.unwrap_or_default();
   let mut lines = text_segments.iter().flat_map(|segment| &segment.lines);
-  let last_diagram_line = (paragraph_index + 1 == paragraph_count
-    && options.diagram_font_cell
-    && matches!(paragraph_style.line_spacing, ParagraphLineSpacing::Percent(ratio) if ratio < 1.0))
+  let final_line = (paragraph_index + 1 == paragraph_count
+    && matches!(
+      options.fitted_line_spacing(paragraph_style.line_spacing).0,
+      ParagraphLineSpacing::Percent(ratio)
+        if (options.diagram_font_cell && ratio < 1.0)
+          || (options.table_cell && options.compatible_line_spacing && ratio > 1.0)
+    ))
   .then(|| lines.next_back())
   .flatten();
   for line in lines {
@@ -17906,8 +21079,8 @@ fn add_paragraph_height(
       text_metrics,
     );
   }
-  if let Some(line) = last_diagram_line {
-    *height += diagram_final_line_height(
+  if let Some(line) = final_line {
+    *height += final_line_height_with_font_descent(
       line,
       paragraph_style,
       paragraph_base_style,
@@ -17915,13 +21088,52 @@ fn add_paragraph_height(
       text_metrics,
     );
   }
-  if paragraph_index + 1 < paragraph_count || options.use_first_last_paragraph_spacing {
-    *height += paragraph_style.spacing_points(
-      paragraph_style.space_after,
-      edge_spacing_sizes.last_pt,
-      options,
-    );
+  *height += after.unwrap_or_default();
+}
+
+fn clipped_text_body_height(
+  frame: TextFrame,
+  options: &TextLoweringOptions,
+  paragraphs: &[PreparedParagraph<'_>],
+  metrics: &mut TextMetrics,
+) -> f32 {
+  let (mut cursor, _) = TextCursor::anchored(frame, frame.y_pt, options);
+  let mut height_pt = 0.0_f32;
+  let mut first = true;
+  for (index, paragraph) in paragraphs.iter().enumerate() {
+    let [before, after] = paragraph.edge_spacing(index, paragraphs.len(), options, metrics);
+    if let Some(before) = before {
+      cursor.y_pt += before;
+      advance_text_column_if_needed(&mut cursor, frame, *options, 0.0);
+    }
+    for line in paragraph
+      .text_segments
+      .iter()
+      .flat_map(|segment| &segment.lines)
+    {
+      let line_height = text_line_height(
+        line,
+        &paragraph.paragraph_style,
+        &paragraph.paragraph_base_style,
+        options,
+        metrics,
+      );
+      if !cursor.place_line(frame, *options, line_height, first) {
+        return height_pt;
+      }
+      first = false;
+      cursor.y_pt += line_height;
+      height_pt = height_pt.max(cursor.y_pt - frame.y_pt);
+      advance_text_column_if_needed(&mut cursor, frame, *options, 0.0);
+    }
+    if let Some(after) = after {
+      cursor.y_pt += after;
+      height_pt = height_pt.max(cursor.y_pt - frame.y_pt);
+      advance_text_column_if_needed(&mut cursor, frame, *options, 0.0);
+    }
   }
+  // The tallest column establishes one common anchor across the text box.
+  height_pt
 }
 
 fn estimate_wrapped_text_body_height(
@@ -17957,6 +21169,7 @@ fn prepare_text_body<'a>(
   source_paragraphs: &'a [TextParagraph],
   anchor: a::TextAnchoringTypeValues,
   text_metrics: &mut TextMetrics,
+  advance_grid: PowerPointAdvanceGrid,
 ) -> PreparedTextBody<'a> {
   let column_width = context.options.column_width(context.frame);
   let mut paragraphs = Vec::with_capacity(source_paragraphs.len());
@@ -17980,6 +21193,16 @@ fn prepare_text_body<'a>(
       );
     }
     let style = &prepared.paragraph_style;
+    let baseline_aligned = matches!(
+      style.font_alignment,
+      a::TextFontAlignmentValues::Automatic | a::TextFontAlignmentValues::Baseline
+    );
+    let compatible_printer_cell = context.options.compatible_line_spacing
+      && !context.options.diagram_font_cell
+      && matches!(
+        context.options.fitted_line_spacing(style.line_spacing).0,
+        ParagraphLineSpacing::Default | ParagraphLineSpacing::Percent(1.0)
+      );
     let alignment = if context.options.anchor_center && !centers_block {
       a::TextAlignmentTypeValues::Center
     } else {
@@ -17987,16 +21210,38 @@ fn prepare_text_body<'a>(
     };
     for (segment_index, segment) in prepared.text_segments.iter_mut().enumerate() {
       for (line_index, line) in segment.lines.iter_mut().enumerate() {
-        reorder_text_line_bidi(line, style.right_to_left, text_metrics);
-        let master_width_steps = character_spacing::realize_paint_advances(line, text_metrics);
+        let master_width_steps =
+          character_spacing::realize_paint_advances(line, text_metrics, advance_grid);
+        if baseline_aligned
+          && master_width_steps.is_none()
+          && line.runs.iter().any(|run| {
+            (style.right_to_left && run.style.office_text_array && !run.text.trim().is_empty())
+              || (compatible_printer_cell && uses_arabic_printer_cell(&run.style))
+          })
+        {
+          // Arabic portions can enter a printer cell in an LTR paragraph.
+          // Replay the shared baseline while preserving the shaped advances.
+          for run in line
+            .runs
+            .iter_mut()
+            .filter(|run| !run.style.office_text_array)
+          {
+            run.style.powerpoint_device_baseline = true;
+          }
+        }
         centered &=
           math_line_alignment(line).unwrap_or(alignment) == a::TextAlignmentTypeValues::Center;
         if centered || centers_block {
           let leading = prepared
             .line_boxes
-            .for_line((segment_index == 0 && line_index == 0) || line.after_hard_break)
+            .for_line(segment_index == 0 && line_index == 0, line.after_hard_break)
             .leading_pt;
-          let margins = leading + style.right_margin_pt;
+          let trailing_width = if centers_block && context.options.preserve_warp_trailing_spaces {
+            text_line_ltr_tail_width(line, text_metrics)
+          } else {
+            0.0
+          };
+          let margins = leading + style.right_margin_pt + trailing_width;
           let steps = master_width_steps.map(|n| n + (margins * scale).round() as i64);
           let occupied = steps.map_or(line.width_pt + margins, |n| n as f32 / scale);
           if occupied > widest_pt {
@@ -18012,6 +21257,9 @@ fn prepare_text_body<'a>(
   // frame. Painting retains the actual column width in that uncommon case.
   if needs_height && column_width < 1.0 {
     height_pt = estimate_wrapped_text_body_height(context, source_paragraphs, text_metrics);
+  }
+  if context.options.clip_vertical_overflow && height_pt > context.frame.height_pt {
+    height_pt = clipped_text_body_height(context.frame, context.options, &paragraphs, text_metrics);
   }
   // Anchor the block after wrapping. Each paragraph aligns its own lines
   // within the width occupied by the widest line and its margins.
@@ -18205,19 +21453,26 @@ fn text_line_height(
   })
 }
 
-fn diagram_final_line_height(
+fn final_line_height_with_font_descent(
   line: &TextLine<'_>,
   paragraph: &ParagraphDisplayStyle,
   fallback: &TextStyle,
   options: &TextLoweringOptions,
   metrics: &mut TextMetrics,
 ) -> f32 {
-  // Office stops the SmartArt text block at the physical descent of the
-  // last line, even when successive baselines use compressed advances.
+  // The final line retains its cell descent when the host uses an adjusted
+  // advance between baselines. This also defines the table's minimum height.
   let mut font_edges = |style: &TextStyle| {
-    let natural = metrics.line_vertical_metrics(style).line_height_pt();
+    let natural = powerpoint_text_cell_height(style, options.compatible_line_spacing, metrics);
     let shift = style.baseline_shift_pt;
-    let natural_baseline = raw_baseline_offset(style, natural, metrics) + shift;
+    let natural_baseline = if options.compatible_line_spacing {
+      metrics
+        .powerpoint_single_line_ascent_fraction(style, None)
+        .map(|fraction| natural * fraction)
+    } else {
+      None
+    }
+    .unwrap_or_else(|| raw_baseline_offset(style, natural, metrics) + shift);
     let advance = paragraph.line_height(style, options, metrics);
     let baseline = paragraph.baseline_offset(style, advance, metrics, options) + shift;
     (baseline, natural - natural_baseline - shift)
@@ -18259,43 +21514,14 @@ fn push_office_math_item(
   options: &TextLoweringOptions,
   hyperlink_url: Option<&str>,
 ) {
-  let image = &math.image;
-  let mut x_pt = x_pt - math.paint_padding_pt;
-  let mut y_pt = baseline_y_pt - math.ascent_pt - math.paint_padding_pt;
-  if let Some((center_x, center_y)) = options.rotation_center_pt {
-    let (rotated_x, rotated_y) = rotate_point(
-      x_pt + image.width_pt / 2.0,
-      y_pt + image.height_pt / 2.0,
-      center_x,
-      center_y,
-      options.rotation_deg.to_radians(),
-    );
-    x_pt = rotated_x - image.width_pt / 2.0;
-    y_pt = rotated_y - image.height_pt / 2.0;
-  }
-  items.push(PageItem::Image(ImageItem {
+  items.push(PageItem::Image(math.image_item(
     x_pt,
-    y_pt,
-    width_pt: image.width_pt,
-    height_pt: image.height_pt,
-    crop: ImageCrop::default(),
-    clip_path: Vec::new(),
-    rotation_deg: options.rotation_deg,
-    flip_horizontal: false,
-    flip_vertical: false,
-    data: image.data.clone(),
-    content_type: image.content_type.clone(),
-    blip_compression_state: common::BlipCompressionState::NotApplicable,
-    metafile_monochrome_dib_palette_override: None,
-    metafile_background_color: None,
-    metafile_external_header: None,
-    metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
-    metafile_semantic_text_includes_raster_backdrop: false,
-    alt_text: image.alt_text.clone(),
-    hyperlink_url: hyperlink_url.map(ToString::to_string),
-    floating: false,
-    behind_text: false,
-  }));
+    baseline_y_pt,
+    1.0,
+    options.rotation_deg,
+    options.rotation_center_pt,
+    hyperlink_url,
+  )));
 }
 
 fn push_math_ole_preview_item(
@@ -18348,7 +21574,6 @@ fn transparent_png_1x1() -> Option<Bytes> {
 #[derive(Clone, Debug)]
 struct ParagraphDisplayStyle {
   left_margin_pt: f32,
-  has_explicit_left_margin: bool,
   right_margin_pt: f32,
   indent_pt: f32,
   alignment: a::TextAlignmentTypeValues,
@@ -18382,8 +21607,7 @@ struct BulletDisplay {
   color: Option<Color>,
   picture_relationship_id: Option<String>,
   size: BulletSize,
-  graphic_width_100mm: Option<i32>,
-  graphic_height_100mm: Option<i32>,
+  graphic_size_100mm: Option<(i32, i32)>,
   disabled: bool,
 }
 
@@ -18406,6 +21630,12 @@ struct AutoNumberingState {
 }
 
 impl BulletDisplay {
+  fn graphic_size_pt(&self) -> Option<(f32, f32)> {
+    let (width, height) = self.graphic_size_100mm?;
+    let points = |mm100| sdk_units::mm100_to_points100(i64::from(mm100)) as f32 / 100.0;
+    Some((points(width), points(height)))
+  }
+
   fn is_character(&self) -> bool {
     self.label.is_some() && self.auto_number.is_none() && self.picture_relationship_id.is_none()
   }
@@ -18589,14 +21819,14 @@ fn apply_character_bullet_size(style: &mut TextStyle, size: BulletSize) {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ParagraphLineSpacing {
+pub(super) enum ParagraphLineSpacing {
   Default,
   Percent(f32),
   Points(f32),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-enum ParagraphSpacing {
+pub(super) enum ParagraphSpacing {
   #[default]
   Zero,
   Percent(f32),
@@ -18604,7 +21834,7 @@ enum ParagraphSpacing {
 }
 
 impl ParagraphSpacing {
-  fn points(self, font_size_pt: f32) -> f32 {
+  pub(super) fn points(self, font_size_pt: f32) -> f32 {
     match self {
       Self::Zero => 0.0,
       Self::Percent(ratio) => font_size_pt * ratio,
@@ -18619,7 +21849,6 @@ impl Default for ParagraphDisplayStyle {
   fn default() -> Self {
     Self {
       left_margin_pt: 0.0,
-      has_explicit_left_margin: false,
       right_margin_pt: 0.0,
       indent_pt: 0.0,
       alignment: a::TextAlignmentTypeValues::Left,
@@ -18665,42 +21894,27 @@ fn text_list_default_run_properties(
   style: &TextListParagraphStyle,
 ) -> Option<Box<a::DefaultRunProperties>> {
   match style {
-    TextListParagraphStyle::Default(properties) => properties.default_run_properties.clone(),
-    TextListParagraphStyle::Level(level) => match &level.paragraph_properties {
-      TextListLevelParagraphProperties::Level1(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level2(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level3(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level4(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level5(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level6(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level7(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level8(properties) => {
-        properties.default_run_properties.clone()
-      }
-      TextListLevelParagraphProperties::Level9(properties) => {
-        properties.default_run_properties.clone()
-      }
-    },
+    TextListParagraphStyle::Default(properties) => {
+      let mut properties = properties.default_run_properties.clone()?;
+      // The effective Latin face comes from the matched level, paragraph
+      // or run. PowerPoint does not take a:latin from a:defPPr.
+      properties.latin_font = None;
+      Some(properties)
+    }
+    TextListParagraphStyle::Level(level) => Some(Box::new(
+      TextListParagraphStyleRef::Level(level)
+        .default_run_properties()?
+        .clone(),
+    )),
   }
 }
 
 impl ParagraphDisplayStyle {
   fn from_paragraph(paragraph: &TextParagraph) -> Self {
-    let mut style = Self::default();
+    let mut style = Self {
+      left_margin_pt: units::emu_to_points(i64::from(paragraph.default_left_margin_emu)),
+      ..Self::default()
+    };
     if let Some(master_style) = &paragraph.master_paragraph_style {
       style.apply_text_list_style(master_style);
       style.master_default_run_properties = text_list_default_run_properties(master_style);
@@ -18715,7 +21929,6 @@ impl ParagraphDisplayStyle {
     if let Some(properties) = paragraph.paragraph_properties.as_deref() {
       if let Some(left_margin) = properties.left_margin {
         style.left_margin_pt = units::emu_to_points(i64::from(left_margin));
-        style.has_explicit_left_margin = true;
       }
       if let Some(right_margin) = properties.right_margin {
         style.right_margin_pt = units::emu_to_points(i64::from(right_margin));
@@ -18762,15 +21975,6 @@ impl ParagraphDisplayStyle {
       }
       style.apply_paragraph_bullet_properties(properties);
     }
-    if !style.has_explicit_left_margin
-      && let Some(level) = paragraph.level.filter(|level| *level > 0)
-    {
-      // PowerPoint's application fallback advances unstyled outline levels
-      // by half of the 72 pt default tab interval. This applies when a
-      // package has neither defaultTextStyle nor a level style: lvl="1" in
-      // the Office control begins 36 pt after otherwise identical lvl="0".
-      style.left_margin_pt = 36.0 * f32::from(level);
-    }
     style
   }
 
@@ -18814,7 +22018,6 @@ impl ParagraphDisplayStyle {
   fn apply_text_list_style(&mut self, style: &TextListParagraphStyle) {
     match style {
       TextListParagraphStyle::Default(properties) => {
-        self.has_explicit_left_margin |= properties.left_margin.is_some();
         self.left_margin_pt = properties
           .left_margin
           .map(|value| units::emu_to_points(i64::from(value)))
@@ -18892,7 +22095,6 @@ impl ParagraphDisplayStyle {
   fn apply_level_style(&mut self, properties: &TextListLevelParagraphProperties) {
     macro_rules! apply_level {
       ($properties:expr, $bullet_fn:ident, $choice:ident) => {{
-        self.has_explicit_left_margin |= $properties.left_margin.is_some();
         self.left_margin_pt = $properties
           .left_margin
           .map(|value| units::emu_to_points(i64::from(value)))
@@ -19016,6 +22218,10 @@ impl ParagraphDisplayStyle {
     }
   }
 
+  fn bullet_leading_pt(&self) -> f32 {
+    (self.left_margin_pt + self.indent_pt.min(0.0)).max(0.0)
+  }
+
   fn apply_diagram_autofit_spacing_scale(
     &mut self,
     paragraph: &TextParagraph,
@@ -19058,18 +22264,25 @@ impl ParagraphDisplayStyle {
     bullet: &BulletDisplay,
     paragraph: &TextParagraph,
   ) -> ParagraphLineBoxes {
+    // PowerPoint truncates the inset column width to master units, then
+    // removes the paragraph margins and first-line indent. Alignment still
+    // uses the authored column width.
+    let master_unit = units::POWERPOINT_MASTER_UNIT_PT;
+    let wrap_column_width = (column_width / master_unit).floor() * master_unit;
     // ECMA-376 §21.1.2.2.7. indent changes only the first line.
     // Wrapped lines and explicit breaks use the paragraph's leading margin.
     let line_box = |leading_pt| ParagraphLineBox {
-      width_pt: self.available_width(column_width, leading_pt),
+      wrap_width_pt: self.available_width(wrap_column_width, leading_pt),
       leading_pt,
     };
     ParagraphLineBoxes {
-      first: line_box(if bullet.is_character() {
+      first: line_box(if let Some((width, _)) = bullet.graphic_size_pt() {
+        self.bullet_leading_pt() + self.indent_pt.abs().max(width)
+      } else if bullet.is_character() {
         // The bullet starts at the leftmost of the two indent positions.
         // PowerPoint preserves their separation when it clamps the bullet
         // to the body inset. A short gap also reserves the glyph at paint.
-        (self.left_margin_pt + self.indent_pt.min(0.0)).max(0.0) + self.indent_pt.abs()
+        self.bullet_leading_pt() + self.indent_pt.abs()
       } else {
         self.left_offset(
           bullet.label.is_some()
@@ -19077,6 +22290,7 @@ impl ParagraphDisplayStyle {
         )
       }),
       following: line_box(self.left_margin_pt),
+      first_bullet_advance_pt: 0.0,
     }
   }
 
@@ -19108,7 +22322,7 @@ impl ParagraphDisplayStyle {
     style: &mut TextStyle,
   ) {
     if let Some(properties) = &self.master_default_run_properties {
-      apply_default_run_properties(import, slide, properties, style);
+      apply_default_run_properties(import, slide, None, properties, style);
     }
   }
 
@@ -19125,7 +22339,7 @@ impl ParagraphDisplayStyle {
     .into_iter()
     .flatten()
     {
-      apply_default_run_properties(import, slide, properties, style);
+      apply_default_run_properties(import, slide, None, properties, style);
     }
   }
 
@@ -19141,10 +22355,11 @@ impl ParagraphDisplayStyle {
     // measurement, column fitting and the final line advance.
     let natural_height =
       powerpoint_text_cell_height(style, options.compatible_line_spacing, text_metrics);
-    match self.line_spacing {
-      ParagraphLineSpacing::Default => natural_height * options.line_scale,
-      ParagraphLineSpacing::Percent(ratio) => natural_height * ratio * options.line_scale,
-      ParagraphLineSpacing::Points(points) => points * options.line_scale,
+    let (spacing, line_scale) = options.fitted_line_spacing(self.line_spacing);
+    match spacing {
+      ParagraphLineSpacing::Default => natural_height * line_scale,
+      ParagraphLineSpacing::Percent(ratio) => natural_height * ratio * line_scale,
+      ParagraphLineSpacing::Points(points) => points * line_scale,
     }
   }
 
@@ -19177,23 +22392,54 @@ impl ParagraphDisplayStyle {
     paragraph_mark: Option<&TextStyle>,
     line: &TextLine<'_>,
     height: f32,
+    bottom_aligned: bool,
     metrics: &mut TextMetrics,
   ) -> Option<f32> {
     if line.runs.is_empty()
-      || !matches!(
-        self.font_alignment,
-        a::TextFontAlignmentValues::Automatic | a::TextFontAlignmentValues::Baseline
-      )
+      || (!bottom_aligned
+        && !matches!(
+          self.font_alignment,
+          a::TextFontAlignmentValues::Automatic | a::TextFontAlignmentValues::Baseline
+        ))
     {
       return None;
     }
-    if let Some(mark) = paragraph_mark
+    let (spacing, line_scale) = context.options.fitted_line_spacing(self.line_spacing);
+    let compatible_cell =
+      context.options.compatible_line_spacing && !context.options.diagram_font_cell;
+    let compatible_spacing = compatible_cell
       && matches!(
-        self.line_spacing,
+        spacing,
         ParagraphLineSpacing::Default | ParagraphLineSpacing::Percent(1.0)
-      )
+      );
+    if compatible_cell
+      && let Some(mark) = paragraph_mark
+      && let ParagraphLineSpacing::Percent(ratio) = spacing
+      && ratio > 0.0
+      && ratio != 1.0
+    {
+      // The final line keeps the mixed-face descent when a percentage
+      // changes the height of the compatible cell.
+      let natural_height = height / ratio;
+      if let Some(baseline) =
+        compatible_text_line_baseline(line_scale, Some(mark), line, natural_height, metrics)
+      {
+        return Some(baseline + height - natural_height);
+      }
+    }
+    let printer_line = compatible_spacing
+      && !self.right_to_left
+      && line.runs.len() > 1
+      && line.runs.iter().all(|run| {
+        run.style.office_text_array
+          || run.kind == TextLineRunKind::Tab
+          || (run.kind == TextLineRunKind::Text && run.text.is_empty() && run.trailing_spaces != 0)
+      });
+    if compatible_spacing
+      && !bottom_aligned
+      && (paragraph_mark.is_some() || printer_line)
       && let Some(baseline) =
-        compatible_paragraph_mark_baseline(context.options, mark, line, height, metrics)
+        compatible_text_line_baseline(line_scale, paragraph_mark, line, height, metrics)
     {
       return Some(baseline);
     }
@@ -19203,16 +22449,49 @@ impl ParagraphDisplayStyle {
       }
       let height = self.line_height(&run.style, context.options, metrics);
       // A run's escapement moves its glyphs relative to the common baseline.
+      // Tabs retain their font cell even though they have no glyph array.
+      let printer_tab = printer_line && run.kind == TextLineRunKind::Tab;
       let mut unshifted;
-      let style = if run.style.baseline_shift_pt == 0.0 {
+      let style = if run.style.baseline_shift_pt == 0.0 && !printer_tab {
         &run.style
       } else {
         unshifted = run.style.clone();
         unshifted.baseline_shift_pt = 0.0;
+        unshifted.office_text_array |= printer_tab;
         &unshifted
       };
       offset.max(self.baseline_offset(style, height, metrics, context.options))
     }))
+  }
+
+  fn bottom_alignment_descent(
+    &self,
+    line: &TextLine<'_>,
+    options: &TextLoweringOptions,
+    metrics: &mut TextMetrics,
+  ) -> Option<f32> {
+    if self.font_alignment != a::TextFontAlignmentValues::Bottom
+      || !options.compatible_line_spacing
+      || options.diagram_font_cell
+      || !matches!(
+        options.vertical,
+        None | Some(a::TextVerticalValues::Horizontal)
+      )
+      || !matches!(
+        options.fitted_line_spacing(self.line_spacing).0,
+        ParagraphLineSpacing::Default | ParagraphLineSpacing::Percent(1.0)
+      )
+      || line.runs.len() < 2
+    {
+      return None;
+    }
+    line.runs.iter().try_fold(0.0_f32, |largest, run| {
+      if run.math.is_some() {
+        return None;
+      }
+      let height = self.line_height(&run.style, options, metrics);
+      Some(largest.max(compatible_font_descent(&run.style, height, metrics)?))
+    })
   }
 
   fn baseline_offset(
@@ -19222,27 +22501,29 @@ impl ParagraphDisplayStyle {
     text_metrics: &mut TextMetrics,
     options: &TextLoweringOptions,
   ) -> f32 {
+    let (spacing, line_scale) = options.fitted_line_spacing(self.line_spacing);
     if !options.diagram_font_cell
-      && (style.office_text_array || style.drawingml_text_effects.is_some())
+      && (style.office_text_array
+        || style.drawingml_text_effects.is_some()
+        || ((self.right_to_left || uses_arabic_printer_cell(style))
+          && options.compatible_line_spacing
+          && style.use_windows_font_metrics))
       && matches!(
-        self.line_spacing,
+        spacing,
         ParagraphLineSpacing::Default | ParagraphLineSpacing::Percent(1.0)
       )
       && let Some(ascent) = if options.compatible_line_spacing {
         text_metrics
-          .powerpoint_single_line_ascent_fraction(style)
+          .powerpoint_single_line_ascent_fraction(style, None)
           .map(|fraction| line_height_pt * fraction)
       } else {
-        Some(
-          line_height_pt
-            - text_metrics.line_vertical_metrics(style).descent_pt * options.line_scale,
-        )
+        Some(line_height_pt - text_metrics.line_vertical_metrics(style).descent_pt * line_scale)
       }
     {
       return printer_ascent(ascent) - style.baseline_shift_pt;
     }
     if options.diagram_font_cell
-      && let ParagraphLineSpacing::Percent(ratio) = self.line_spacing
+      && let ParagraphLineSpacing::Percent(ratio) = spacing
       && ratio != 1.0
     {
       // A compressed SmartArt line retains its physical descent until the
@@ -19262,28 +22543,25 @@ impl ParagraphDisplayStyle {
     // PowerPoint preserves the font's descent in a compressed cell until
     // three quarters of the line is needed above the baseline. Expanded
     // explicit spacing always allocates three quarters to the ascent.
-    if matches!(self.line_spacing, ParagraphLineSpacing::Percent(ratio) if ratio != 1.0)
-      || matches!(self.line_spacing, ParagraphLineSpacing::Points(_))
+    if matches!(spacing, ParagraphLineSpacing::Percent(ratio) if ratio != 1.0)
+      || matches!(spacing, ParagraphLineSpacing::Points(_))
     {
       let natural =
         powerpoint_text_cell_height(style, options.compatible_line_spacing, text_metrics)
-          * options.line_scale;
-      let proportional = 0.75 * line_height_pt;
-      let ascent = if line_height_pt <= natural {
-        let descent = if options.compatible_line_spacing {
+          * line_scale;
+      let descent = if line_height_pt <= natural {
+        if options.compatible_line_spacing {
           text_metrics
-            .windows_ascent_fraction(style, None)
+            .powerpoint_single_line_ascent_fraction(style, None)
             .map(|fraction| natural * (1.0 - fraction))
         } else {
-          Some(text_metrics.line_vertical_metrics(style).descent_pt * options.line_scale)
-        };
-        descent.map_or(proportional, |descent| {
-          proportional.max(printer_ascent(line_height_pt - descent))
-        })
+          Some(text_metrics.line_vertical_metrics(style).descent_pt * line_scale)
+        }
       } else {
-        proportional
+        None
       };
-      return ascent - style.baseline_shift_pt;
+      return powerpoint_line_ascent_with_explicit_spacing(line_height_pt, descent)
+        - style.baseline_shift_pt;
     }
     raw_baseline_offset(style, line_height_pt, text_metrics)
   }
@@ -19307,6 +22585,16 @@ impl ParagraphDisplayStyle {
   }
 }
 
+pub(super) fn powerpoint_line_ascent_with_explicit_spacing(
+  line_height: f32,
+  compressed_cell_descent: Option<f32>,
+) -> f32 {
+  let proportional = 0.75 * line_height;
+  compressed_cell_descent.map_or(proportional, |descent| {
+    proportional.max(printer_ascent(line_height - descent))
+  })
+}
+
 fn printer_ascent(points: f32) -> f32 {
   // The line formatter records hundredths of a point before realizing the
   // baseline on the 600-DPI printer. Preserve half-dot ties at that boundary.
@@ -19317,60 +22605,98 @@ fn printer_ascent(points: f32) -> f32 {
 fn compatible_paragraph_mark_style(
   context: ParagraphLoweringContext<'_>,
   properties: &a::EndParagraphRunProperties,
+  inherited_style: &TextStyle,
   line: &TextLine<'_>,
 ) -> Option<TextStyle> {
   if !context.options.compatible_line_spacing || context.options.diagram_font_cell {
     return None;
   }
-  let family = properties.latin_font.as_ref()?.typeface.as_deref()?;
   let last = &line.runs.last()?.style;
-  let family = resolve_theme_font_for_language(
-    context.import,
-    context.slide,
-    family,
-    properties.language.as_deref(),
-  );
-  if line
+  let mut mark = last.clone();
+  mark.language = inherited_style.language.clone();
+  mark.font_family = inherited_style
+    .font_family
+    .clone()
+    .or_else(|| last.font_family.clone());
+  mark.complex_font_family = inherited_style.complex_font_family.clone();
+  // The insertion mark contributes face metrics at the line's effective
+  // size. Its authored size controls the line of an empty paragraph.
+  let properties = RunCommon {
+    font_size: None,
+    baseline: None,
+    ..RunCommon::from(properties)
+  };
+  apply_run_common(context.import, context.slide, None, properties, &mut mark);
+  resolve_powerpoint_run_font_slots(&mut mark, context.import, context.slide, inherited_style);
+  if (mark.powerpoint_arabic_digits
+    || mark
+      .language
+      .as_deref()
+      .is_some_and(drawingml_is_hebrew_language_tag))
+    && let Some(face) = mark.complex_font_family.take()
+  {
+    mark.font_family = Some(face);
+  }
+  line
     .runs
     .iter()
-    .all(|run| run.style.font_family.as_deref() == Some(family))
-  {
-    return None;
-  }
-
-  let mut mark = last.clone();
-  mark.font_family = Some(Arc::from(family));
-  Some(mark)
+    .any(|run| !compatible_line_face_matches(&run.style, &mark))
+    .then_some(mark)
 }
 
-fn compatible_paragraph_mark_baseline(
-  options: &TextLoweringOptions,
-  mark: &TextStyle,
+fn compatible_line_face_matches(left: &TextStyle, right: &TextStyle) -> bool {
+  left.font_family == right.font_family && left.bold == right.bold && left.italic == right.italic
+}
+
+fn compatible_font_descent(
+  style: &TextStyle,
+  height: f32,
+  metrics: &mut TextMetrics,
+) -> Option<f32> {
+  let ascent = metrics.powerpoint_single_line_ascent_fraction(style, None)?;
+  Some(height * (1.0 - ascent))
+}
+
+fn compatible_text_line_baseline(
+  line_scale: f32,
+  mark: Option<&TextStyle>,
   line: &TextLine<'_>,
   height: f32,
   metrics: &mut TextMetrics,
 ) -> Option<f32> {
-  // PowerPoint takes the largest ascent and descent independently, then
-  // scales that combined cell back to the line height. It snaps the shared
-  // baseline directly to a printer dot after combining the faces.
-  let mut ascent = 0.0_f32;
-  let mut descent = 0.0_f32;
-  for style in line
+  let first = &line.runs.first()?.style;
+  let first_size = powerpoint_compatible_cell_font_size(first);
+  let mixed_sizes = line
     .runs
     .iter()
-    .map(|run| &run.style)
-    .chain(std::iter::once(mark))
+    .skip(1)
+    .any(|run| powerpoint_compatible_cell_font_size(&run.style) != first_size);
+  if line.runs.iter().any(|run| run.math.is_some())
+    || (mark.is_none()
+      && !mixed_sizes
+      && line
+        .runs
+        .iter()
+        .skip(1)
+        .all(|run| compatible_line_face_matches(first, &run.style)))
   {
+    return None;
+  }
+  // Combine the largest ascent and descent before fitting the line height.
+  // A retained blank participates at its own size, like a printed run.
+  let mut ascent = 0.0_f32;
+  let mut descent = 0.0_f32;
+  for style in line.runs.iter().map(|run| &run.style).chain(mark) {
     if style.baseline_shift_pt != 0.0 {
       return None;
     }
-    let size = powerpoint_text_cell_height(style, true, metrics) * options.line_scale;
-    let above = size * metrics.powerpoint_single_line_ascent_fraction(style)?;
+    let size = powerpoint_text_cell_height(style, true, metrics) * line_scale;
+    let above = size * metrics.powerpoint_single_line_ascent_fraction(style, None)?;
     ascent = ascent.max(above);
     descent = descent.max(size - above);
   }
   let cell_height = ascent + descent;
-  (cell_height > height + 0.001 && line.runs.iter().all(|run| run.math.is_none()))
+  (cell_height > 0.0 && (mixed_sizes || cell_height > height + 0.001))
     .then(|| powerpoint_printer_edge(height * ascent / cell_height, f64::round))
 }
 
@@ -19386,7 +22712,7 @@ fn raw_baseline_offset(
   }
 }
 
-fn paragraph_line_spacing(line_spacing: &a::LineSpacing) -> ParagraphLineSpacing {
+pub(super) fn paragraph_line_spacing(line_spacing: &a::LineSpacing) -> ParagraphLineSpacing {
   match line_spacing.line_spacing_choice.as_ref() {
     Some(a::LineSpacingChoice::SpacingPercent(spacing)) => {
       ParagraphLineSpacing::Percent(spacing.val.as_ratio() as f32)
@@ -19398,7 +22724,7 @@ fn paragraph_line_spacing(line_spacing: &a::LineSpacing) -> ParagraphLineSpacing
   }
 }
 
-fn paragraph_space_before(space: &a::SpaceBefore) -> ParagraphSpacing {
+pub(super) fn paragraph_space_before(space: &a::SpaceBefore) -> ParagraphSpacing {
   match space.space_before_choice.as_ref() {
     Some(a::SpaceBeforeChoice::SpacingPercent(spacing)) => {
       ParagraphSpacing::Percent(spacing.val.as_ratio() as f32)
@@ -19410,7 +22736,7 @@ fn paragraph_space_before(space: &a::SpaceBefore) -> ParagraphSpacing {
   }
 }
 
-fn paragraph_space_after(space: &a::SpaceAfter) -> ParagraphSpacing {
+pub(super) fn paragraph_space_after(space: &a::SpaceAfter) -> ParagraphSpacing {
   match space.space_after_choice.as_ref() {
     Some(a::SpaceAfterChoice::SpacingPercent(spacing)) => {
       ParagraphSpacing::Percent(spacing.val.as_ratio() as f32)
@@ -19839,40 +23165,31 @@ fn paragraph_graphic_bullet_size_100mm(
   paragraph: &TextParagraph,
   paragraph_style: &ParagraphDisplayStyle,
   bullet: &BulletDisplay,
-  base_style: &TextStyle,
-  options: &TextLoweringOptions,
-  image_resources: Option<&HashMap<String, ImageResource>>,
+  context: TextBodyLayoutContext<'_>,
 ) -> Option<(i32, i32)> {
   let relationship_id = bullet.picture_relationship_id.as_deref()?;
-  let first_char_height =
-    paragraph_first_char_font_size_points100(paragraph, paragraph_style, base_style, options);
-  let mut height_100mm = drawingml_text_size_to_mm100(first_char_height);
-  match bullet.size {
-    BulletSize::FollowText => {
-      height_100mm = (height_100mm as f32 * 0.7).round() as i32;
-    }
-    BulletSize::Percent(percent) => {
-      height_100mm = (height_100mm as f32 * percent / 100.0 * 0.7).round() as i32;
-    }
-    BulletSize::Points100(points100) => {
-      height_100mm = drawingml_text_size_to_mm100(points100);
-    }
-  }
+  let resource = context.image_resources?.get(relationship_id)?;
+  let first_char_height = paragraph_first_char_font_size_points100(
+    paragraph,
+    paragraph_style,
+    context.base_style,
+    context.options,
+  );
+  let font_height = drawingml_text_size_to_mm100(first_char_height);
+  let nominal_height = match bullet.size {
+    BulletSize::FollowText => font_height as f32,
+    BulletSize::Percent(percent) => font_height as f32 * percent / 100.0,
+    BulletSize::Points100(points100) => drawingml_text_size_to_mm100(points100) as f32,
+  };
+  let height_100mm = (nominal_height * 0.7).round() as i32;
   let mut width_100mm = height_100mm;
-  if let Some(aspect_ratio) = image_resources
-    .and_then(|resources| resources.get(relationship_id))
-    .and_then(|resource| image_aspect_ratio(&resource.data))
-    && (aspect_ratio - 1.0).abs() > f32::EPSILON
+  if let Some((width, height)) =
+    crate::common::drawingml_image_tile::raster_dimensions(&resource.data)
+    && height > 0
   {
-    width_100mm = (height_100mm as f32 * aspect_ratio).round() as i32;
+    width_100mm = (height_100mm as f32 * width as f32 / height as f32).round() as i32;
   }
   Some((width_100mm, height_100mm))
-}
-
-fn image_aspect_ratio(data: &[u8]) -> Option<f32> {
-  let image = image::load_from_memory(data).ok()?;
-  let (width, height) = image.dimensions();
-  (height > 0).then_some(width as f32 / height as f32)
 }
 
 fn drawingml_text_size_to_mm100(points100: i32) -> i32 {
@@ -19947,8 +23264,8 @@ fn record_bullet_paragraph(
     font: bullet.font.clone(),
     left_margin_100mm: points_to_100mm(paragraph_style.left_margin_pt),
     indent_100mm: points_to_100mm(paragraph_style.indent_pt),
-    graphic_width_100mm: bullet.graphic_width_100mm,
-    graphic_height_100mm: bullet.graphic_height_100mm,
+    graphic_width_100mm: bullet.graphic_size_100mm.map(|(width, _)| width),
+    graphic_height_100mm: bullet.graphic_size_100mm.map(|(_, height)| height),
   });
 }
 
@@ -20121,18 +23438,20 @@ fn apply_run_properties(
   let Some(properties) = run.run_properties.as_deref() else {
     return;
   };
-  apply_drawingml_run_properties(import, slide, properties, style);
+  apply_drawingml_run_properties(import, slide, None, properties, style);
 }
 
 fn apply_drawingml_run_properties(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
+  font_override: Option<&ThemeFontScheme>,
   properties: &a::RunProperties,
   style: &mut TextStyle,
 ) {
   apply_run_common(
     import,
     slide,
+    font_override,
     RunCommon {
       language: properties.language.as_deref(),
       font_size: properties.font_size,
@@ -20189,12 +23508,14 @@ fn apply_drawingml_run_properties(
 fn apply_default_run_properties(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
+  font_override: Option<&ThemeFontScheme>,
   properties: &a::DefaultRunProperties,
   style: &mut TextStyle,
 ) {
   apply_run_common(
     import,
     slide,
+    font_override,
     RunCommon {
       language: properties.language.as_deref(),
       font_size: properties.font_size,
@@ -20310,9 +23631,26 @@ struct RunCommon<'a> {
   symbol_font: Option<&'a a::SymbolFont>,
 }
 
+impl<'a> From<&'a a::EndParagraphRunProperties> for RunCommon<'a> {
+  fn from(properties: &'a a::EndParagraphRunProperties) -> Self {
+    Self {
+      language: properties.language.as_deref(),
+      font_size: properties.font_size,
+      bold: properties.bold.as_ref().map(|value| value.as_bool()),
+      italic: properties.italic.as_ref().map(|value| value.as_bool()),
+      baseline: properties.baseline,
+      latin_font: properties.latin_font.as_ref(),
+      east_asian_font: properties.east_asian_font.as_ref(),
+      complex_script_font: properties.complex_script_font.as_ref(),
+      ..Self::default()
+    }
+  }
+}
+
 fn apply_run_common(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
+  font_override: Option<&ThemeFontScheme>,
   properties: RunCommon<'_>,
   style: &mut TextStyle,
 ) {
@@ -20320,6 +23658,18 @@ fn apply_run_common(
     style.language = Some(Arc::from(language));
   }
   let theme_language = style.language.clone();
+  let resolve_font = |typeface: &str| {
+    Arc::from(
+      resolve_theme_font_face(
+        import,
+        slide,
+        font_override,
+        typeface,
+        theme_language.as_deref(),
+      )
+      .unwrap_or(typeface),
+    )
+  };
   if let Some(font_size) = properties.font_size {
     let font_size_pt = ooxmlsdk::units::drawingml_text_size_to_points(font_size) as f32;
     if properties.baseline.is_none() && style.baseline_shift_pt != 0.0 {
@@ -20366,64 +23716,41 @@ fn apply_run_common(
     .and_then(|font| font.typeface.as_ref())
     .filter(|typeface| !typeface.is_empty())
   {
-    style.font_family = Some(Arc::from(resolve_theme_font_for_language(
-      import,
-      slide,
-      typeface,
-      theme_language.as_deref(),
-    )));
+    style.font_family = Some(resolve_font(typeface));
   }
   if let Some(typeface) = properties
     .east_asian_font
     .and_then(|font| font.typeface.as_ref())
     .filter(|typeface| !typeface.is_empty())
   {
-    style.east_asia_font_family = Some(Arc::from(resolve_theme_font_for_language(
-      import,
-      slide,
-      typeface,
-      theme_language.as_deref(),
-    )));
+    style.east_asia_font_family = Some(resolve_font(typeface));
   }
   if let Some(typeface) = properties
     .complex_script_font
     .and_then(|font| font.typeface.as_ref())
-    .filter(|typeface| !typeface.is_empty())
+    .filter(|typeface| !typeface.is_empty() || style.powerpoint_font_mode.is_shape_text())
   {
-    style.complex_font_family = Some(Arc::from(resolve_theme_font_for_language(
-      import,
-      slide,
-      typeface,
-      theme_language.as_deref(),
-    )));
+    style.complex_font_family = Some(resolve_font(typeface));
   }
   if let Some(typeface) = properties
     .symbol_font
     .and_then(|font| font.typeface.as_ref())
     .filter(|typeface| !typeface.is_empty())
   {
-    style.symbol_font_family = Some(Arc::from(resolve_theme_font_for_language(
-      import,
-      slide,
-      typeface,
-      theme_language.as_deref(),
-    )));
+    style.symbol_font_family = Some(resolve_font(typeface));
   }
 }
 
-fn resolve_theme_font_for_language<'a>(
+fn resolve_theme_font_face<'a>(
   import: &'a PowerPointImport,
   slide: Option<&SlidePersist>,
-  typeface: &'a str,
+  font_override: Option<&'a ThemeFontScheme>,
+  typeface: &str,
   language: Option<&str>,
-) -> &'a str {
-  // DrawingML themes commonly leave a:ea empty and carry the physical face
-  // in the per-script supplemental table. Run language selects that face;
-  // producers can place the same +mj-ea/+mn-ea token in both a:latin and
-  // a:ea, so resolve every authored run font through the language-aware path.
-  import
-    .resolve_theme_font_for_slide_and_language(slide, typeface, language)
-    .unwrap_or(typeface)
+) -> Option<&'a str> {
+  font_override
+    .and_then(|fonts| fonts.resolve_font_for_language(typeface, language))
+    .or_else(|| import.resolve_theme_font_for_slide_and_language(slide, typeface, language))
 }
 
 fn resolve_theme_font<'a>(import: &'a PowerPointImport, typeface: &'a str) -> &'a str {
@@ -20459,6 +23786,13 @@ fn apply_solid_text_fill(
   {
     style.color = paint.color;
     style.opacity = paint.opacity;
+    if paint.opacity == 0.0
+      && let Some(options) = &mut style.pdf_glyph_outline_options
+    {
+      // Curved WordArt emits the zero-alpha outline and its text carrier.
+      // Preserve the solid brush so this route can identify it.
+      Arc::make_mut(options).fill = Some(common::Fill::Solid(common_rgb(paint.color, 0.0)));
+    }
   }
 }
 
@@ -20472,7 +23806,7 @@ fn apply_text_fill(
   // In particular, a solid run fill must discard a gradient captured from
   // the master style instead of leaving that gradient attached to the glyph
   // outline renderer.
-  clear_searchable_glyph_fill(style);
+  style.clear_searchable_glyph_fill();
   match fill {
     a::RunPropertiesChoice::NoFill(_) => {
       // ECMA-376 Part 1, 20.1.8.44: noFill applies no fill to its parent.
@@ -20484,16 +23818,17 @@ fn apply_text_fill(
     a::RunPropertiesChoice::SolidFill(fill) => apply_solid_text_fill(import, slide, fill, style),
     a::RunPropertiesChoice::GradientFill(fill) => {
       if let Some(fill) = drawingml_text_gradient_fill(import, slide, fill) {
-        set_searchable_glyph_fill(style, fill);
+        style.set_searchable_glyph_fill(fill);
       }
     }
     a::RunPropertiesChoice::PatternFill(fill) => {
-      set_searchable_glyph_fill(
-        style,
-        common::Fill::Pattern(pattern_fill_for_optional_slide(import, slide, fill, None)),
-      );
+      style.set_searchable_glyph_fill(common::Fill::Pattern(pattern_fill_for_optional_slide(
+        import, slide, fill, None,
+      )));
     }
-    a::RunPropertiesChoice::BlipFill(_) => {}
+    a::RunPropertiesChoice::BlipFill(fill) => {
+      style.powerpoint_text_picture_fill = Some(Arc::new((**fill).clone()));
+    }
     // MS-OI29500 §20.1.8.35: Office treats grpFill in rPr as noFill.
     a::RunPropertiesChoice::GroupFill => {
       style.color = RgbColor { r: 0, g: 0, b: 0 };
@@ -20508,7 +23843,7 @@ fn apply_default_text_fill(
   fill: &a::DefaultRunPropertiesChoice,
   style: &mut TextStyle,
 ) {
-  clear_searchable_glyph_fill(style);
+  style.clear_searchable_glyph_fill();
   match fill {
     a::DefaultRunPropertiesChoice::NoFill(_) => {
       // ECMA-376 Part 1, 20.1.8.44: noFill applies no fill to its parent.
@@ -20520,16 +23855,17 @@ fn apply_default_text_fill(
     }
     a::DefaultRunPropertiesChoice::GradientFill(fill) => {
       if let Some(fill) = drawingml_text_gradient_fill(import, slide, fill) {
-        set_searchable_glyph_fill(style, fill);
+        style.set_searchable_glyph_fill(fill);
       }
     }
     a::DefaultRunPropertiesChoice::PatternFill(fill) => {
-      set_searchable_glyph_fill(
-        style,
-        common::Fill::Pattern(pattern_fill_for_optional_slide(import, slide, fill, None)),
-      );
+      style.set_searchable_glyph_fill(common::Fill::Pattern(pattern_fill_for_optional_slide(
+        import, slide, fill, None,
+      )));
     }
-    a::DefaultRunPropertiesChoice::BlipFill(_) => {}
+    a::DefaultRunPropertiesChoice::BlipFill(fill) => {
+      style.powerpoint_text_picture_fill = Some(Arc::new((**fill).clone()));
+    }
     // MS-OI29500 §20.1.8.35: Office treats grpFill in defRPr as noFill.
     a::DefaultRunPropertiesChoice::GroupFill => {
       style.color = RgbColor { r: 0, g: 0, b: 0 };
@@ -20620,6 +23956,28 @@ fn bind_character_gradient(
   }
 }
 
+fn warped_text_ink_bounds(items: &[PageItem], text_metrics: &mut TextMetrics) -> Option<KurboRect> {
+  items
+    .iter()
+    .filter_map(|item| {
+      let PageItem::Text(text) = item else {
+        return None;
+      };
+      common::drawingml_shape_raster::warped_text_glyph_bounds(
+        &common_text_run(text.clone()),
+        text_metrics,
+      )
+    })
+    .reduce(|all, run| all.union(run))
+}
+
+fn has_linear_character_gradient(options: &common::PdfGlyphOutlineOptions) -> bool {
+  [&options.fill, &options.outline_fill]
+    .into_iter()
+    .flatten()
+    .any(|fill| matches!(fill, common::Fill::Gradient(gradient) if gradient.path.is_none()))
+}
+
 fn bind_character_linear_gradients(items: &mut [PageItem], bounds: common::Rect) {
   if bounds.size.width.0 <= 0.0 || bounds.size.height.0 <= 0.0 {
     return;
@@ -20629,11 +23987,7 @@ fn bind_character_linear_gradients(items: &mut [PageItem], bounds: common::Rect)
     let Some(options) = &mut text.style.pdf_glyph_outline_options else {
       continue;
     };
-    let linear =
-      |fill: &common::Fill<'_>| matches!(fill, common::Fill::Gradient(g) if g.path.is_none());
-    if !options.fill.as_ref().is_some_and(linear)
-      && !options.outline_fill.as_ref().is_some_and(linear)
-    {
+    if !has_linear_character_gradient(options) {
       continue;
     }
     let options = Arc::make_mut(options);
@@ -20676,41 +24030,6 @@ fn ensure_searchable_glyph_outlines(style: &mut TextStyle) {
   style.pdf_glyph_outline_options = Some(Arc::new(options));
 }
 
-fn clear_searchable_glyph_fill(style: &mut TextStyle) {
-  let Some(current) = style.pdf_glyph_outline_options.as_deref() else {
-    return;
-  };
-  let mut options = current.clone();
-  if options.fill.take().is_none() {
-    return;
-  }
-  let fill_was_only_outline_reason = style.pdf_glyph_outlines
-    && options.semantic_text_overlay
-    && options.outline_fill.is_none()
-    && options.outline_stroke.is_none()
-    && options.transform.is_none()
-    && options.text_warp.is_none()
-    && style.outline_width_pt <= f32::EPSILON;
-  if fill_was_only_outline_reason {
-    style.pdf_glyph_outlines = false;
-    style.pdf_glyph_outline_options = None;
-  } else {
-    style.pdf_glyph_outline_options = Some(Arc::new(options));
-  }
-}
-
-fn set_searchable_glyph_fill(style: &mut TextStyle, fill: common::Fill<'static>) {
-  ensure_searchable_glyph_outlines(style);
-  style.opacity = 1.0;
-  let mut options = style
-    .pdf_glyph_outline_options
-    .as_deref()
-    .cloned()
-    .unwrap_or_default();
-  options.fill = Some(fill);
-  style.pdf_glyph_outline_options = Some(Arc::new(options));
-}
-
 fn apply_text_outline(
   import: &PowerPointImport,
   slide: Option<&SlidePersist>,
@@ -20736,15 +24055,14 @@ fn apply_text_outline(
     }
     return;
   }
-  // Unlike a shape outline, the DrawingML line definition specifies zero as
-  // the omitted text-outline width. Do not inherit the shape renderer's
-  // 0.75pt convenience default here.
-  style.outline_width_pt = outline
-    .width
-    .map(|width| {
-      units::quantize_points_to_office_print_grid(units::emu_to_points(i64::from(width)))
-    })
-    .unwrap_or(0.0);
+  // PowerPoint snaps a painted character outline to the printer grid and
+  // retains a hairline for zero and sub-dot widths. An authored paint with
+  // no width uses the default pen.
+  if line.width_emu.is_some() || !matches!(line.fill, LineFill::Unspecified) {
+    const TEXT_OUTLINE_HAIRLINE_PT: f32 = 0.14;
+    style.outline_width_pt = units::quantize_points_to_office_print_grid(line_width_points(&line))
+      .max(TEXT_OUTLINE_HAIRLINE_PT);
+  }
   let vector_outline_fill = match &line.fill {
     LineFill::Gradient(fill) => drawingml_text_gradient_fill(import, slide, fill),
     LineFill::Pattern(fill) => Some(common::Fill::Pattern(pattern_fill_for_optional_slide(
@@ -20931,7 +24249,7 @@ fn apply_run_hyperlink_style(
     transformations: Vec::new(),
   });
   if let Some(color) = display_text_paint(import, slide, &color) {
-    clear_searchable_glyph_fill(style);
+    style.clear_searchable_glyph_fill();
     style.color = color.color;
     style.opacity = color.opacity;
   }
@@ -20966,13 +24284,25 @@ struct DisplayStroke {
 fn shape_common_fill(
   import: &PowerPointImport,
   slide: &SlidePersist,
+  shape: &Shape,
   fill: &FillProperties,
+  frame: TextFrame,
 ) -> Option<common::Fill<'static>> {
   if !matches!(fill.kind, FillKind::SlideBackground) {
-    return common_fill_for_optional_slide(import, Some(slide), fill);
+    let mut paint = common_fill_for_optional_slide(import, Some(slide), fill)?;
+    if let common::Fill::Pattern(pattern) = &mut paint {
+      // PowerPoint selects the page-aligned tile at the transformed local
+      // origin. Rotation and flips move that origin without turning the hatch.
+      let near = transform_shape_point(common_point(frame.x_pt, frame.y_pt), frame, shape);
+      pattern.anchor_to_tile_grid(near, common::Point::default());
+    }
+    return Some(paint);
   }
 
-  let Some(background) = resolved_slide_background_fill(import, slide) else {
+  let Some(ResolvedSlideBackground {
+    fill: background, ..
+  }) = resolved_slide_background(import, slide)
+  else {
     let paint = default_page_background_paint();
     return Some(common::Fill::Solid(common_rgb(paint.color, paint.opacity)));
   };
@@ -21073,7 +24403,12 @@ fn line_stroke(
   let (paint, pattern) = match &line.fill {
     LineFill::Solid(color) => (
       color.as_ref().and_then(|color| {
-        display_paint_for_optional_slide(import, slide, color, line.placeholder_color.as_ref())
+        display_paint_for_optional_slide_with_transform_precision(
+          import,
+          slide,
+          color,
+          line.placeholder_color.as_ref(),
+        )
       })?,
       None,
     ),
@@ -21173,11 +24508,9 @@ fn display_paint_for_optional_slide_with_transform_precision(
   color: &Color,
   placeholder_color: Option<&Color>,
 ) -> Option<DisplayPaint> {
-  // Office gradient/effect colors retain precision across ordered transforms,
-  // like format-scheme styles. Office's fixed-output saturation overflow is
-  // observable in both effect images and gradient function endpoints (for
-  // example tdf125551); ECMA-376's satMod attribute prose instead specifies
-  // a 100% limit. Keep this Office behavior explicit, not a normative claim.
+  // Office retains transform precision for outline, gradient and effect
+  // colors. Stroke operands and gradient endpoints expose saturation above
+  // 100% until the channels are clipped at the sRGB conversion.
   let mut scheme_resolver = |token| match slide {
     Some(slide) => import
       .get_scheme_color_record_for_slide(slide, token)
@@ -21234,6 +24567,7 @@ mod tests {
           ..TextStyle::default()
         },
         true,
+        None,
         &|properties, style| {
           if let Some(size) = properties.font_size {
             style.font_size_pt = size as f32 / 100.0;
@@ -21445,8 +24779,16 @@ mod tests {
     );
     let camera =
       common::drawingml_3d::fixed_output_shape_camera_projection(&scene, 0.0, [0.0; 2]).unwrap();
-    let (target, _) =
-      projected_solid_target(frame, frame, None, camera, None, &shape, 96.0 / 72.0).unwrap();
+    let (target, _) = projected_solid_target(
+      frame,
+      frame,
+      None,
+      camera,
+      super::ProjectedSolidSource::SlidePicture,
+      &shape,
+      96.0 / 72.0,
+    )
+    .unwrap();
     assert_eq!(
       (target.mapping.width_px, target.mapping.height_px),
       (185, 121)
@@ -21906,7 +25248,7 @@ mod tests {
               ..Default::default()
             },
           });
-          let bounds = powerpoint_line_shadow_surface_bounds(&[item], frame).unwrap();
+          let bounds = powerpoint_line_surface_bounds(&[item], frame).unwrap();
           let (low, high) = if vertical {
             (bounds.top_pt, bounds.bottom_pt)
           } else {
@@ -22029,7 +25371,7 @@ mod tests {
   }
 
   #[test]
-  fn shape_effect_source_bounds_include_only_the_visible_stroke_outset() {
+  fn simple_glow_allocation_reserves_the_same_pen_for_both_alignments() {
     let item = |alignment| {
       common::DisplayItem::Rect(common::RectItem {
         stroke: Some(common::Stroke {
@@ -22042,12 +25384,12 @@ mod tests {
     };
 
     assert_eq!(
-      effect_source_stroke_outset_pt(&[item(Some(common::StrokeAlignment::Center))]),
+      simple_glow_pen_allowance_pt(&[item(Some(common::StrokeAlignment::Center))]),
       0.5
     );
     assert_eq!(
-      effect_source_stroke_outset_pt(&[item(Some(common::StrokeAlignment::Inside))]),
-      0.0
+      simple_glow_pen_allowance_pt(&[item(Some(common::StrokeAlignment::Inside))]),
+      0.5
     );
   }
 
@@ -22454,7 +25796,12 @@ mod tests {
           trailing_spaces: 0,
         });
       }
-      let width = character_spacing::realize_paint_advances(&mut line, &mut metrics).unwrap();
+      let width = character_spacing::realize_paint_advances(
+        &mut line,
+        &mut metrics,
+        PowerPointAdvanceGrid::Printer,
+      )
+      .unwrap();
       assert_eq!(line.runs.len(), parts.len());
       let cells: Vec<_> = line
         .runs
@@ -22496,7 +25843,7 @@ mod tests {
     let widths = metrics
       .powerpoint_text_paint_advances_pt("test ", 0, &style, &mut Default::default())
       .unwrap()
-      .printer_advances_pt;
+      .advances_pt;
     // 52.5 pt on the master = 437.5 printer dots.
     assert!((widths.iter().sum::<f32>() - 437.0 * 0.12).abs() < 0.001);
 
@@ -22513,7 +25860,7 @@ mod tests {
         &mut Default::default(),
       )
       .unwrap()
-      .printer_advances_pt;
+      .advances_pt;
     // 349.5 pt on the master = 2912.5 printer dots.
     assert!((widths.iter().sum::<f32>() - 2913.0 * 0.12).abs() < 0.001);
   }
@@ -22605,7 +25952,8 @@ mod tests {
     let mut text_metrics = TextMetrics::new();
     let (ink_left, ink_top, _, _) =
       pptx_text_item_ink_bounds(text, &mut text_metrics).expect("glyph ink");
-    let source = powerpoint_text_effect_source_bounds(text, ink_left, ink_top, &mut text_metrics);
+    let source =
+      powerpoint_text_effect_source_bounds(text, ink_left, ink_top, &mut text_metrics, None);
 
     assert!(((source.right_pt - source.left_pt) - (17.4 + 15.36 + 38.4)).abs() < 0.000_1);
     assert!(((source.bottom_pt - source.top_pt) - 1.75 * 38.4).abs() < 0.000_1);
@@ -23053,7 +26401,16 @@ mod tests {
       },
     );
 
-    apply_powerpoint_archival_effects(&mut effects);
+    let mut projected = effects.clone();
+    apply_powerpoint_archival_effects(&mut projected, false);
+    assert!(
+      projected
+        .effects
+        .iter()
+        .all(|effect| !matches!(effect, ImageEffect::OuterShadow { .. }))
+    );
+
+    apply_powerpoint_archival_effects(&mut effects, true);
 
     assert_eq!(effects.effects.len(), 2);
     assert!(matches!(effects.effects[0], ImageEffect::Glow { .. }));
@@ -23062,7 +26419,7 @@ mod tests {
     let mut effect_dag =
       common::drawingml_image_effects::offset_outer_shadow_with_identity(2.0, 3.0, color);
     effect_dag.kind = common::drawingml_image_effects::ImageEffectContainerKind::Tree;
-    apply_powerpoint_archival_effects(&mut effect_dag);
+    apply_powerpoint_archival_effects(&mut effect_dag, true);
     assert!(matches!(
       effect_dag.effects[0],
       ImageEffect::OuterShadow { .. }
@@ -23077,7 +26434,7 @@ mod tests {
       kind: ImageEffectContainerKind::Tree,
       effects: vec![ImageEffect::Grayscale, ImageEffect::SoftEdge(8.0)],
     };
-    apply_powerpoint_archival_effects(&mut chain);
+    apply_powerpoint_archival_effects(&mut chain, true);
     assert_eq!(chain.effects, [ImageEffect::Grayscale]);
 
     let mut siblings = ImageEffectContainer {
@@ -23090,7 +26447,7 @@ mod tests {
         }),
       ],
     };
-    apply_powerpoint_archival_effects(&mut siblings);
+    apply_powerpoint_archival_effects(&mut siblings, true);
     assert!(!siblings.is_identity());
     let [ImageEffect::Identity, ImageEffect::Container(branch)] = siblings.effects.as_slice()
     else {
@@ -23312,14 +26669,26 @@ mod tests {
 
   #[test]
   fn picture_bullet_is_the_centered_content_of_an_empty_visible_line() {
-    assert_eq!(
-      picture_bullet_x_pt(100.0, 20.0, 0.0, a::TextAlignmentTypeValues::Center),
-      90.0
+    let style = ParagraphDisplayStyle::default();
+    let bullet = BulletDisplay {
+      graphic_size_100mm: Some((720, 720)),
+      ..BulletDisplay::default()
+    };
+    let width = bullet.graphic_size_pt().unwrap().0;
+    let leading = style
+      .line_boxes(200.0, &bullet, &TextParagraph::default())
+      .first
+      .leading_pt;
+    let x = paragraph_alignment_offset(
+      200.0,
+      [leading, 0.0],
+      0.0,
+      0.0,
+      a::TextAlignmentTypeValues::Center,
+      true,
     );
-    assert_eq!(
-      picture_bullet_x_pt(100.0, 20.0, 30.0, a::TextAlignmentTypeValues::Center),
-      100.0
-    );
+    let marker = paragraph_bullet_x(x, 0.0, style.bullet_leading_pt() - leading, width, false);
+    assert!((marker + width * 0.5 - 100.0).abs() <= 0.12);
   }
 
   #[test]
@@ -23360,10 +26729,11 @@ mod tests {
 
   #[test]
   fn formatting_run_boundaries_do_not_create_line_break_opportunities() {
-    assert!(text_spans_join_without_break("keywords (", "endpararpr"));
-    assert!(text_spans_join_without_break("endpararpr", ")."));
-    assert!(!text_spans_join_without_break("keywords ", "next"));
-    assert!(!text_spans_join_without_break("word", " next"));
+    let joins = |left, right| text_spans_join_without_break(left, right, std::iter::empty());
+    assert!(joins("keywords (", "endpararpr"));
+    assert!(joins("endpararpr", ")."));
+    assert!(!joins("keywords ", "next"));
+    assert!(!joins("word", " next"));
   }
 
   fn numbered_test_paragraph(level: u8) -> TextParagraph {
@@ -23534,11 +26904,23 @@ mod tests {
     assert!((style.available_width(633.6, bullet_left) - 560.7).abs() < 0.001);
     assert_eq!(style.available_width(50.0, bullet_left), 0.0);
 
-    let unstyled_level_two = ParagraphDisplayStyle::from_paragraph(&TextParagraph {
+    let mut level_two = TextParagraph {
       level: Some(1),
       ..TextParagraph::default()
-    });
-    assert_eq!(unstyled_level_two.left_margin_pt, 36.0);
+    };
+    let built_in = TextListStyle::from_pml_default_text_style(None);
+    level_two.apply_text_styles(Some(&built_in), None, None);
+    assert_eq!(
+      ParagraphDisplayStyle::from_paragraph(&level_two).left_margin_pt,
+      36.0
+    );
+    let authored_empty =
+      TextListStyle::from_pml_default_text_style(Some(&p::DefaultTextStyle::default()));
+    level_two.apply_text_styles(Some(&authored_empty), None, None);
+    assert_eq!(
+      ParagraphDisplayStyle::from_paragraph(&level_two).left_margin_pt,
+      0.0
+    );
     let explicit_zero = ParagraphDisplayStyle::from_paragraph(&TextParagraph {
       level: Some(1),
       paragraph_properties: Some(Box::new(a::ParagraphProperties {
@@ -23577,6 +26959,28 @@ mod tests {
       ..ParagraphDisplayStyle::default()
     };
     assert_eq!(positive_indent.left_offset(false), 18.0);
+  }
+
+  #[test]
+  fn paragraph_wrap_truncates_column_width_before_subtracting_margins() {
+    let style = ParagraphDisplayStyle {
+      left_margin_pt: 0.065,
+      right_margin_pt: 0.04,
+      indent_pt: 0.02,
+      ..ParagraphDisplayStyle::default()
+    };
+    let column_width = 16.7;
+    let lines = style.line_boxes(
+      column_width,
+      &BulletDisplay::default(),
+      &TextParagraph::default(),
+    );
+
+    assert!((lines.first.wrap_width_pt - 16.5).abs() < 0.0001);
+    assert!((lines.following.wrap_width_pt - 16.52).abs() < 0.0001);
+    assert!(
+      (style.available_width(column_width, lines.following.leading_pt) - 16.595).abs() < 0.0001
+    );
   }
 
   #[test]
@@ -23750,7 +27154,7 @@ mod tests {
     };
 
     assert!(diagram_model_shape_suppresses_fill(&model));
-    assert!(diagram_shape_suppresses_fill(&persisted));
+    assert!(diagram_fill_properties(&persisted).is_none());
   }
 
   #[test]
@@ -23963,17 +27367,6 @@ mod tests {
     assert_eq!(resolved.transform.dx.0, 0.0);
     assert_eq!(resolved.transform.dy.0, -1.0);
     assert!(!resolved.mirror_tile);
-  }
-
-  #[test]
-  fn missing_picture_icon_matches_office_fixed_output_pixels() {
-    let image = image::load_from_memory(&missing_picture_icon_png()).unwrap();
-    assert_eq!(image.dimensions(), (4, 5));
-    let rgb = image.to_rgb8();
-    assert_eq!(rgb.get_pixel(0, 0).0, [128, 128, 128]);
-    assert_eq!(rgb.get_pixel(2, 2).0, [255, 0, 0]);
-    assert_eq!(rgb.get_pixel(1, 3).0, [255, 204, 204]);
-    assert_eq!(rgb.get_pixel(3, 4).0, [255, 255, 255]);
   }
 
   #[test]

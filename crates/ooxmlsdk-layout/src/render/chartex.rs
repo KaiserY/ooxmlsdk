@@ -32,6 +32,9 @@ use crate::pptx::drawingml::color::{
 use crate::render::chart::{automatic_chart_title, automatic_series_title, format_chart_number};
 use crate::text_metrics::{TextMetrics, TextVerticalMetrics};
 
+mod geography;
+mod worksheet_histogram;
+
 const DRAWINGML_PERCENT_MAX: i32 = 100_000;
 // Office's fixed-format output spaces linear ChartEx colors over a 42%
 // brightness interval on either side of the authored base color. The
@@ -184,6 +187,7 @@ struct NumericDimension {
 struct StringDimension {
   role: cx::StringDimensionType,
   levels: Vec<SparseLevel<String>>,
+  worksheet_range: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -405,7 +409,7 @@ fn linear_point_color(base: RgbColor, index: usize, count: usize, reversed: bool
 
 pub(crate) fn lower_extended_chart(
   chart_space: &cx::ChartSpace,
-  options: ChartExRenderOptions<'_>,
+  mut options: ChartExRenderOptions<'_>,
   mut formula_resolver: Option<&mut FormulaResolver<'_>>,
 ) -> Vec<PageItem> {
   let data_sets = extract_data_sets(chart_space, &mut formula_resolver);
@@ -433,37 +437,74 @@ pub(crate) fn lower_extended_chart(
     ));
   }
 
+  let title_source = chart_space.chart.chart_title.as_deref();
+  let explicit_title = title_source.map(chart_title_text);
+  let automatic_title = explicit_title.as_deref() == Some("");
+  let resource_font = (options.host == ChartExHost::Excel)
+    .then(|| excel_chart_resource_font(options.ui_language))
+    .flatten();
+  if automatic_title && let Some(font) = resource_font {
+    options.title_style.east_asia_font_family = Some(Arc::from(font));
+  }
   let mut appearance = chart_appearance(chart_space, &options);
   apply_chartex_text_properties(
     &mut appearance.title_style,
-    chart_space
-      .chart
-      .chart_title
-      .as_deref()
-      .and_then(|title| title.tx_pr_text_body.as_deref()),
+    title_source.and_then(|title| title.tx_pr_text_body.as_deref()),
     options.theme,
   );
-  if options.host != ChartExHost::Word
-    && chart_space
-      .chart
-      .chart_title
-      .as_deref()
-      .is_some_and(|title| chart_title_text(title).is_empty())
-  {
+  if options.host != ChartExHost::Word && automatic_title {
     // Office's automatic ChartEx title resource uses the regular UI font;
     // bold is reserved for an authored title text style.
     appearance.title_style.bold = false;
   }
+  let title = explicit_title.map(|text| {
+    if automatic_title {
+      automatic_chart_title(options.ui_language).to_string()
+    } else {
+      text
+    }
+  });
+  if let [map_series] = series.as_slice()
+    && map_series.layout == cx::SeriesLayout::RegionMap
+    && let Some(items) = geography::lower(
+      map_series,
+      map_series
+        .source
+        .data_id
+        .as_ref()
+        .and_then(|id| data_sets.get(&id.val)),
+      chart_space,
+      title.as_deref(),
+      &appearance,
+      &options,
+    )
+  {
+    return items;
+  }
   let frame = options.frame;
+  let chart_bounds = snap_office_chart_rect(PlotRect {
+    x: frame.x_pt,
+    y: frame.y_pt,
+    width: frame.width_pt,
+    height: frame.height_pt,
+  });
+  let legend = chart_space.chart.legend.as_deref();
+  let primary_layout = series.first().map(|series| series.layout);
+  let worksheet_hierarchy_frame = (options.host == ChartExHost::Excel
+    && matches!(
+      primary_layout,
+      Some(cx::SeriesLayout::Sunburst | cx::SeriesLayout::Treemap)
+    )
+    && legend.is_none()
+    && title_source.is_none_or(|title| {
+      title.pos.unwrap_or(cx::SidePos::T) == cx::SidePos::T
+        && title.align.unwrap_or(cx::PosAlign::Ctr) == cx::PosAlign::Ctr
+    }))
+  .then(|| worksheet_hierarchy_frame(chart_bounds));
   let mut items = Vec::new();
   push_gradient_or_solid_rect(
     &mut items,
-    snap_office_chart_rect(PlotRect {
-      x: frame.x_pt,
-      y: frame.y_pt,
-      width: frame.width_pt,
-      height: frame.height_pt,
-    }),
+    worksheet_hierarchy_frame.unwrap_or(chart_bounds),
     appearance.chart_fill,
     appearance.chart_gradient.as_ref(),
     appearance.theme,
@@ -471,16 +512,22 @@ pub(crate) fn lower_extended_chart(
     crate::common::GradientInterpolation::PowerPointGammaSigma,
     appearance.chart_stroke,
   );
+  if options.host == ChartExHost::Excel
+    && let [histogram] = series.as_slice()
+    && histogram.layout == cx::SeriesLayout::ClusteredColumn
+    && worksheet_histogram::lower(
+      &mut items,
+      chart_bounds,
+      histogram,
+      chart_space,
+      &appearance,
+      title.as_deref(),
+      &options,
+    )
+  {
+    return items;
+  }
 
-  let title = chart_space.chart.chart_title.as_deref().map(|title| {
-    let explicit = chart_title_text(title);
-    if explicit.is_empty() {
-      automatic_chart_title(options.ui_language).to_string()
-    } else {
-      explicit
-    }
-  });
-  let legend = chart_space.chart.legend.as_deref();
   let word_chart_text = (options.host == ChartExHost::Word
     && series.first().is_some_and(|series| {
       matches!(
@@ -550,7 +597,18 @@ pub(crate) fn lower_extended_chart(
     && !title_text.is_empty()
     && let Some(slot) = title_slot
   {
-    if has_funnel {
+    if let Some(frame) = worksheet_hierarchy_frame {
+      let baseline = (primary_layout == Some(cx::SeriesLayout::Treemap))
+        .then_some(5.22 + appearance.title_style.font_size_pt * 0.967);
+      push_worksheet_chart_title(
+        &mut items,
+        frame,
+        baseline,
+        title_text,
+        &appearance.title_style,
+        &mut TextMetrics::new(),
+      );
+    } else if has_funnel {
       let width = text_width(title_text, &appearance.title_style);
       // A rich ChartEx title (the PowerPoint host form) retains the text
       // body's centered-anchor inset, while Excel's direct txPr form starts
@@ -655,11 +713,26 @@ pub(crate) fn lower_extended_chart(
     );
   } else if has_hierarchy {
     for series in &series {
+      let worksheet_plot = worksheet_hierarchy_frame.map(|bounds| {
+        worksheet_hierarchy_plot(
+          bounds,
+          title_source,
+          appearance.title_style.font_size_pt,
+          series.layout,
+        )
+      });
       match series.layout {
-        cx::SeriesLayout::Treemap => {
-          lower_treemap(&mut items, plot, series, &appearance, &mut legend_entries)
+        cx::SeriesLayout::Treemap => lower_treemap(
+          &mut items,
+          plot,
+          worksheet_plot,
+          series,
+          &appearance,
+          &mut legend_entries,
+        ),
+        cx::SeriesLayout::Sunburst => {
+          lower_sunburst(&mut items, plot, worksheet_plot, series, &appearance)
         }
-        cx::SeriesLayout::Sunburst => lower_sunburst(&mut items, plot, series, &appearance),
         _ => {}
       }
     }
@@ -697,7 +770,21 @@ pub(crate) fn lower_extended_chart(
         slot
       };
       let mut legend_style = appearance.label_style.clone();
-      if options.host == ChartExHost::PowerPoint
+      if let Some(font) = resource_font
+        && legend.is_some_and(|legend| legend.tx_pr_text_body.is_none())
+      {
+        // Excel assigns the application's East Asian face to its default
+        // legend text box, including authored series names rendered there.
+        legend_style.east_asia_font_family = Some(Arc::from(font));
+        if let Some(style) = options.resources.chart_styles.first() {
+          apply_style_text(
+            &mut legend_style,
+            style.legend_style.text_character_properties_type.as_deref(),
+            &style.legend_style.font_reference,
+            options.theme,
+          );
+        }
+      } else if options.host == ChartExHost::PowerPoint
         && series
           .first()
           .is_some_and(|series| series.layout == cx::SeriesLayout::Waterfall)
@@ -756,9 +843,11 @@ fn extract_data_sets(
           });
         }
         cx::DataChoice::StringDimension(dimension) => {
+          let (levels, worksheet_range) = string_levels(dimension, formula_resolver);
           data_set.strings.push(StringDimension {
             role: dimension.r#type,
-            levels: string_levels(dimension, formula_resolver),
+            levels,
+            worksheet_range,
           });
         }
       }
@@ -827,7 +916,7 @@ fn numeric_levels(
 fn string_levels(
   dimension: &cx::StringDimension,
   formula_resolver: &mut Option<&mut FormulaResolver<'_>>,
-) -> Vec<SparseLevel<String>> {
+) -> (Vec<SparseLevel<String>>, bool) {
   let (cached, formula, direction) = match dimension.string_dimension_choice.as_ref() {
     Some(cx::StringDimensionChoice::Sequence(sequence)) => (
       sequence.string_level.as_slice(),
@@ -843,7 +932,7 @@ fn string_levels(
     .iter()
     .any(|level| !level.chart_string_value.is_empty())
   {
-    return cached
+    let levels = cached
       .iter()
       .map(|level| SparseLevel {
         name: level.name.clone(),
@@ -857,17 +946,18 @@ fn string_levels(
         ),
       })
       .collect();
+    return (levels, false);
   }
   let Some(formula) = formula else {
-    return Vec::new();
+    return (Vec::new(), false);
   };
   let Some(matrix) = formula_resolver
     .as_deref_mut()
     .and_then(|resolver| resolver(formula))
   else {
-    return Vec::new();
+    return (Vec::new(), false);
   };
-  matrix
+  let levels = matrix
     .levels(direction)
     .into_iter()
     .map(|level| SparseLevel {
@@ -875,7 +965,8 @@ fn string_levels(
       format_code: None,
       points: level.into_iter().map(Some).collect(),
     })
-    .collect()
+    .collect();
+  (levels, true)
 }
 
 fn sparse_points<T>(
@@ -899,22 +990,34 @@ fn series_model<'a>(
   data: Option<&DataSet>,
   ui_language: Option<&str>,
 ) -> SeriesModel<'a> {
-  let preferred_role = if matches!(
-    source.layout_id,
-    cx::SeriesLayout::Treemap | cx::SeriesLayout::Sunburst | cx::SeriesLayout::RegionMap
-  ) {
-    cx::NumericDimensionType::Size
-  } else {
-    cx::NumericDimensionType::Val
-  };
-  let dimension = data
-    .and_then(|data| data.numeric(preferred_role))
-    .or_else(|| data.and_then(|data| data.numeric(cx::NumericDimensionType::Val)))
-    .or_else(|| data.and_then(|data| data.numeric(cx::NumericDimensionType::Y)));
+  let dimension = data.and_then(|data| {
+    let preferred = match source.layout_id {
+      cx::SeriesLayout::RegionMap => data
+        .numeric(cx::NumericDimensionType::ColorVal)
+        .or_else(|| data.numeric(cx::NumericDimensionType::Size)),
+      cx::SeriesLayout::Treemap | cx::SeriesLayout::Sunburst => {
+        data.numeric(cx::NumericDimensionType::Size)
+      }
+      _ => None,
+    };
+    preferred
+      .or_else(|| data.numeric(cx::NumericDimensionType::Val))
+      .or_else(|| data.numeric(cx::NumericDimensionType::Y))
+  });
   let level = dimension.and_then(|dimension| dimension.levels.first());
+  let hierarchy = matches!(
+    source.layout_id,
+    cx::SeriesLayout::Sunburst | cx::SeriesLayout::Treemap
+  );
   let categories = data
     .and_then(|data| data.strings(cx::StringDimensionType::Cat))
-    .map(|dimension| dimension.levels.clone())
+    .map(|dimension| {
+      let mut levels = dimension.levels.clone();
+      if hierarchy && dimension.worksheet_range {
+        worksheet_hierarchy_levels(&mut levels);
+      }
+      levels
+    })
     .unwrap_or_default();
   let explicit_name = source
     .text
@@ -953,11 +1056,54 @@ fn series_model<'a>(
   }
 }
 
+fn worksheet_hierarchy_levels(levels: &mut [SparseLevel<String>]) {
+  let point_count = levels.iter().map(SparseLevel::len).max().unwrap_or(0);
+  let mut ancestors = vec![None::<String>; levels.len()];
+  for index in 0..point_count {
+    let Some(deepest) = levels.iter().rposition(|level| {
+      level
+        .points
+        .get(index)
+        .and_then(Option::as_deref)
+        .is_some_and(|name| !name.is_empty())
+    }) else {
+      continue;
+    };
+    for (depth, level) in levels.iter_mut().enumerate().take(deepest + 1) {
+      let Some(point) = level.points.get_mut(index) else {
+        continue;
+      };
+      if point.as_ref().is_none_or(String::is_empty) {
+        point.clone_from(&ancestors[depth]);
+      } else if *point != ancestors[depth] {
+        ancestors[depth].clone_from(point);
+        ancestors[depth + 1..].fill(None);
+      }
+    }
+  }
+  // Worksheet ranges enumerate the outer groups first. Cached ChartEx
+  // levels enumerate the leaves first, including intentional blank leaves.
+  levels.reverse();
+}
+
 fn series_legend_name(series: &SeriesModel<'_>, ui_language: Option<&str>) -> String {
   if series.automatic_name {
     automatic_series_title(ui_language, series.source_index + 1)
   } else {
     series.name.clone()
+  }
+}
+
+fn worksheet_series_legend_name(series: &SeriesModel<'_>, ui_language: Option<&str>) -> String {
+  // The worksheet map and histogram legends use the singular German resource.
+  if series.automatic_name
+    && ui_language
+      .and_then(|tag| tag.split(['-', '_']).next())
+      .is_some_and(|language| language.eq_ignore_ascii_case("de"))
+  {
+    format!("Datenreihe{}", series.source_index + 1)
+  } else {
+    series_legend_name(series, ui_language)
   }
 }
 
@@ -1654,7 +1800,14 @@ fn resolve_cs_axis_stroke(
   theme: ChartExTheme,
   placeholder: Option<RgbColor>,
 ) -> Option<crate::common::Stroke<'static>> {
-  let outline = shape.outline.as_deref()?;
+  resolve_axis_stroke(shape.outline.as_deref()?, theme, placeholder)
+}
+
+fn resolve_axis_stroke(
+  outline: &a::Outline,
+  theme: ChartExTheme,
+  placeholder: Option<RgbColor>,
+) -> Option<crate::common::Stroke<'static>> {
   let fill = outline.outline_choice1.as_ref()?;
   let a::OutlineChoice::SolidFill(fill) = fill else {
     return None;
@@ -2283,6 +2436,18 @@ fn split_automatic_legend_name(name: &str) -> Option<(&str, &str)> {
   .then_some((prefix, ordinal))
 }
 
+fn excel_chart_resource_font(ui_language: Option<&str>) -> Option<&'static str> {
+  match ui_language
+    .and_then(crate::localization::drawingml_theme_script)
+    .as_deref()
+  {
+    Some("Hant") => Some("PMingLiU"),
+    Some("Hans") => Some("DengXian"),
+    Some("Hang") => Some("Malgun Gothic"),
+    _ => None,
+  }
+}
+
 fn chart_title_text(title: &cx::ChartTitle) -> String {
   title
     .text
@@ -2609,7 +2774,7 @@ fn excel_wrapped_value_axis_title_gutter(
   let style = &appearance.axis_title_style;
   let maximum_inline_width =
     (data_plot_height - style.font_size_pt * 4.0).max(style.font_size_pt * 2.0);
-  let columns = wrap_chart_axis_title(&title, maximum_inline_width, style).len();
+  let columns = wrap_chart_text(&title, maximum_inline_width, style, &mut TextMetrics::new()).len();
   // Each additional vertical line advances the automatic title frame by the
   // visible Calibri column width, while the first line is already covered by
   // the ordinary 20.15pt value-title gutter.  waterfall2.xlsx exposes the
@@ -2646,6 +2811,47 @@ fn snap_office_chart_rect(rect: PlotRect) -> PlotRect {
     width: (right - left).max(OFFICE_FIXED_CHART_EDGE_GRID_PT),
     height: (bottom - top).max(OFFICE_FIXED_CHART_EDGE_GRID_PT),
   }
+}
+
+fn worksheet_chart_reserves_title_band(title: Option<&cx::ChartTitle>) -> bool {
+  title.is_some_and(|title| {
+    title.pos.unwrap_or(cx::SidePos::T) == cx::SidePos::T
+      && !title.overlay.is_some_and(|overlay| overlay.as_bool())
+  })
+}
+
+fn worksheet_chart_title_band(title: Option<&cx::ChartTitle>, size: f32) -> f32 {
+  if worksheet_chart_reserves_title_band(title) {
+    size * 1.49
+  } else {
+    0.0
+  }
+}
+
+fn push_worksheet_chart_title(
+  items: &mut Vec<PageItem>,
+  frame: PlotRect,
+  baseline: Option<f32>,
+  title: &str,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) {
+  let size = style.font_size_pt;
+  let mut style = style.clone();
+  style.font_size_pt =
+    (size / OFFICE_FIXED_CHART_EDGE_GRID_PT).round() * OFFICE_FIXED_CHART_EDGE_GRID_PT;
+  style.kerning_minimum_size_pt.get_or_insert(f32::INFINITY);
+  let width = metrics.measure_text(title, &style);
+  push_text_at_baseline(
+    items,
+    (
+      frame.x + (frame.width - width) * 0.5,
+      frame.y + baseline.unwrap_or(size * 1.34),
+    ),
+    title.to_owned(),
+    &style,
+    metrics,
+  );
 }
 
 fn value_axis(chart_space: &cx::ChartSpace) -> Option<&cx::Axis> {
@@ -3003,7 +3209,8 @@ fn lower_axes(
       let (offset_x, offset_y) = axis_title_offset_points(value_axis_title);
       let maximum_inline_width =
         (data_plot.height - style.font_size_pt * 4.0).max(style.font_size_pt * 2.0);
-      let wrapped = wrap_chart_axis_title(&title, maximum_inline_width, &style);
+      let mut metrics = TextMetrics::new();
+      let wrapped = wrap_chart_text(&title, maximum_inline_width, &style, &mut metrics);
       if appearance.host == ChartExHost::Excel && wrapped.len() > 1 {
         // DrawingML `bodyPr/@wrap="square"` wraps against the automatic
         // title box. Excel centers each resulting vertical line on the plot
@@ -3021,7 +3228,6 @@ fn lower_axes(
           data_plot.y + data_plot.height * 0.5 - OFFICE_FIXED_CHART_EDGE_GRID_PT * 2.5 + offset_y;
         let line_advance = appearance.axis_title_style.font_size_pt * 1.227;
         let line_center = (wrapped.len().saturating_sub(1)) as f32 * 0.5;
-        let mut metrics = TextMetrics::new();
         for (index, line) in wrapped.into_iter().enumerate() {
           let width = metrics.measure_text(&line, &style);
           push_centered_rotated_text(
@@ -3040,7 +3246,7 @@ fn lower_axes(
         let (center_x, center_y) = automatic_value_axis_title_center(
           data_plot, scale, value_axis, appearance, &title, &style,
         );
-        let width = TextMetrics::new().measure_text(&title, &style);
+        let width = metrics.measure_text(&title, &style);
         push_centered_rotated_text(
           items,
           (center_x + offset_x, center_y + offset_y),
@@ -3528,8 +3734,12 @@ fn lower_waterfall_chart(
   );
 }
 
-fn wrap_chart_axis_title(text: &str, maximum_width: f32, style: &TextStyle) -> Vec<String> {
-  let mut metrics = TextMetrics::new();
+fn wrap_chart_text(
+  text: &str,
+  maximum_width: f32,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> Vec<String> {
   if metrics.measure_text(text, style) <= maximum_width {
     return vec![text.to_string()];
   }
@@ -4695,16 +4905,19 @@ fn inherited_data_label_text(series: &SeriesModel<'_>, value: f64) -> Option<Str
   (!parts.is_empty()).then(|| parts.join(labels.separator_xsdstring.as_deref().unwrap_or(", ")))
 }
 
-fn source_has_binning(series: &cx::Series) -> bool {
-  series
+fn series_binning(series: &cx::Series) -> Option<&cx::Binning> {
+  let choice = series
     .series_layout_properties
     .as_deref()
-    .and_then(|properties| properties.series_layout_properties_choice.as_ref())
-    .is_some_and(|choice| matches!(choice, cx::SeriesLayoutPropertiesChoice::Binning(_)))
+    .and_then(|properties| properties.series_layout_properties_choice.as_ref())?;
+  match choice {
+    cx::SeriesLayoutPropertiesChoice::Binning(binning) => Some(binning),
+    _ => None,
+  }
 }
 
 fn is_histogram_series(series: &SeriesModel<'_>) -> bool {
-  source_has_binning(series.source)
+  series_binning(series.source).is_some()
 }
 
 pub(crate) fn is_histogram_chart_space(chart_space: &cx::ChartSpace) -> bool {
@@ -4713,7 +4926,7 @@ pub(crate) fn is_histogram_chart_space(chart_space: &cx::ChartSpace) -> bool {
     .iter()
     .any(|series| series.layout_id == cx::SeriesLayout::ParetoLine)
     && series.iter().any(|series| {
-      series.layout_id == cx::SeriesLayout::ClusteredColumn && source_has_binning(series)
+      series.layout_id == cx::SeriesLayout::ClusteredColumn && series_binning(series).is_some()
     })
 }
 
@@ -4744,86 +4957,98 @@ struct HistogramBin {
   count: usize,
 }
 
-fn histogram_bins(values: &[f64], binning: Option<&cx::Binning>) -> Vec<HistogramBin> {
+fn histogram_bins(
+  values: impl IntoIterator<Item = f64>,
+  binning: Option<&cx::Binning>,
+) -> Vec<HistogramBin> {
   let mut values = values
-    .iter()
-    .copied()
+    .into_iter()
     .filter(|value| value.is_finite())
     .collect::<Vec<_>>();
   if values.is_empty() {
     return Vec::new();
   }
-  values.sort_by(f64::total_cmp);
+  values.sort_unstable_by(f64::total_cmp);
   let minimum = values[0];
   let maximum = *values.last().unwrap_or(&minimum);
+  // Excel disables underflow at the sample minimum and overflow at its
+  // maximum. If the thresholds cross, underflow takes precedence.
   let underflow = binning
     .and_then(|binning| binning.underflow.as_deref())
-    .and_then(parse_axis_number);
+    .and_then(parse_axis_number)
+    .filter(|boundary| minimum < *boundary && *boundary <= maximum);
+  let start = underflow.unwrap_or(minimum);
   let overflow = binning
     .and_then(|binning| binning.overflow.as_deref())
-    .and_then(parse_axis_number);
-  let (bin_count, width) = match binning.and_then(|binning| binning.binning_choice.as_ref()) {
-    Some(cx::BinningChoice::Xsddouble(width)) => {
-      let width = width.val.or(width.xml_content).filter(|width| *width > 0.0);
-      let width = width.unwrap_or_else(|| rounded_scott_bin_width(&values));
-      let count = ((maximum - minimum) / width).ceil().max(1.0) as usize;
-      (count, width)
-    }
-    Some(cx::BinningChoice::BinCountXsdunsignedInt(count)) => {
-      let count = count
-        .val
-        .or(count.xml_content)
-        .map(|count| count as usize)
-        .unwrap_or(1)
-        .max(1);
-      (count, ((maximum - minimum) / count as f64).max(1.0))
-    }
-    None => {
-      let width = rounded_scott_bin_width(&values);
-      let count = ((maximum - minimum) / width).ceil().max(1.0) as usize;
-      (count, width)
-    }
-  };
-  let start = underflow.unwrap_or(minimum);
+    .and_then(parse_axis_number)
+    .filter(|boundary| start <= *boundary && *boundary < maximum);
+  let end = overflow.unwrap_or(maximum);
+  let range = end - start;
+  let (bin_count, width, end_limit) =
+    match binning.and_then(|binning| binning.binning_choice.as_ref()) {
+      Some(cx::BinningChoice::BinCountXsdunsignedInt(count)) => {
+        // The authored count includes active underflow and overflow bins.
+        let tail_count = usize::from(underflow.is_some()) + usize::from(overflow.is_some());
+        let total_count = count.val.or(count.xml_content).unwrap_or(1).max(1) as usize;
+        let count = total_count.saturating_sub(tail_count);
+        (count, range / count.max(1) as f64, Some(end))
+      }
+      choice => {
+        let authored_width = match choice {
+          Some(cx::BinningChoice::Xsddouble(width)) => width.val.or(width.xml_content),
+          _ => None,
+        };
+        let width = authored_width
+          .filter(|width| width.is_finite() && *width > 0.0)
+          .unwrap_or_else(|| rounded_scott_bin_width(&values));
+        let count = (range / width).ceil().max(1.0) as usize;
+        (count, width, overflow)
+      }
+    };
+
+  let right_closed = histogram_closed_side(binning) == cx::IntervalClosedSide::R;
+  // Consume the sorted sample in order so a value on a boundary enters one bin.
   let mut bins = Vec::new();
+  let mut consumed = 0;
   if let Some(boundary) = underflow {
+    consumed = if bin_count == 0 && overflow.is_none() {
+      values.len()
+    } else {
+      values.partition_point(|value| *value < boundary || (right_closed && *value == boundary))
+    };
     bins.push(HistogramBin {
       lower: None,
       upper: Some(boundary),
-      count: values.iter().filter(|value| **value <= boundary).count(),
+      count: consumed,
     });
   }
+  let mut lower = start;
   for index in 0..bin_count {
-    let lower = start + index as f64 * width;
-    let upper = if index + 1 == bin_count {
-      overflow
-        .unwrap_or(start + (index + 1) as f64 * width)
-        .max(maximum)
+    let last = index + 1 == bin_count;
+    let next = start + (index + 1) as f64 * width;
+    let upper = if last {
+      end_limit.unwrap_or(next.max(maximum))
     } else {
-      start + (index + 1) as f64 * width
+      next.min(end_limit.unwrap_or(f64::INFINITY))
     };
-    let count = values
-      .iter()
-      .filter(|value| {
-        let above_lower = if index == 0 && underflow.is_none() {
-          **value >= lower
-        } else {
-          **value > lower
-        };
-        above_lower && **value <= upper
-      })
-      .count();
+    let inclusive = right_closed || (last && overflow.is_none());
+    let count =
+      values[consumed..].partition_point(|value| *value < upper || (inclusive && *value == upper));
     bins.push(HistogramBin {
       lower: Some(lower),
       upper: Some(upper),
       count,
     });
+    consumed += count;
+    lower = upper;
   }
   if let Some(boundary) = overflow {
+    // The last bin consumes the rest of the sample, including the case where
+    // the authored total bin count leaves no regular bins.
     bins.push(HistogramBin {
       lower: Some(boundary),
       upper: None,
-      count: values.iter().filter(|value| **value > boundary).count(),
+      count: values.len() - consumed,
     });
   }
   bins
@@ -4876,40 +5101,64 @@ fn histogram_boundary(value: f64, digits: usize) -> String {
   format_chart_number((value * factor).round() / factor, None)
 }
 
-fn histogram_bin_label(bin: &HistogramBin, closed: cx::IntervalClosedSide) -> String {
-  let digits = histogram_boundary_digits(bin);
+fn histogram_closed_side(binning: Option<&cx::Binning>) -> cx::IntervalClosedSide {
+  binning
+    .and_then(|binning| binning.interval_closed)
+    .unwrap_or(cx::IntervalClosedSide::R)
+}
+
+fn histogram_bin_label(
+  bin: &HistogramBin,
+  right_closed: bool,
+  first: bool,
+  last: bool,
+  format_boundary: impl Fn(f64) -> String,
+) -> String {
   match (bin.lower, bin.upper) {
-    (None, Some(upper)) => format!("≤{}", histogram_boundary(upper, digits)),
-    (Some(lower), None) => format!(">{}", histogram_boundary(lower, digits)),
-    (Some(lower), Some(upper)) => match closed {
-      cx::IntervalClosedSide::L => format!(
-        "[{}, {})",
-        histogram_boundary(lower, digits),
-        histogram_boundary(upper, digits)
-      ),
-      cx::IntervalClosedSide::R => format!(
-        "({}, {}]",
-        histogram_boundary(lower, digits),
-        histogram_boundary(upper, digits)
-      ),
-    },
+    (None, Some(upper)) => {
+      let bound = if right_closed { '≤' } else { '<' };
+      format!("{bound} {}", format_boundary(upper))
+    }
+    (Some(lower), None) => {
+      let bound = if right_closed { '>' } else { '≥' };
+      format!("{bound} {}", format_boundary(lower))
+    }
+    (Some(lower), Some(upper)) => {
+      let opening = if first || !right_closed { '[' } else { '(' };
+      let closing = if last || right_closed { ']' } else { ')' };
+      format!(
+        "{opening}{}, {}{closing}",
+        format_boundary(lower),
+        format_boundary(upper)
+      )
+    }
     (None, None) => String::new(),
   }
 }
 
 fn histogram_bin_labels(bins: &[HistogramBin], binning: Option<&cx::Binning>) -> Vec<String> {
-  let closed = binning
-    .and_then(|binning| binning.interval_closed)
-    .unwrap_or(cx::IntervalClosedSide::R);
+  histogram_bin_labels_with(bins, binning, |bin, value| {
+    histogram_boundary(value, histogram_boundary_digits(bin))
+  })
+}
+
+fn histogram_bin_labels_with(
+  bins: &[HistogramBin],
+  binning: Option<&cx::Binning>,
+  format_boundary: impl Fn(&HistogramBin, f64) -> String,
+) -> Vec<String> {
+  let right_closed = histogram_closed_side(binning) == cx::IntervalClosedSide::R;
   bins
     .iter()
     .enumerate()
     .map(|(index, bin)| {
-      let mut label = histogram_bin_label(bin, closed);
-      if index == 0 && bin.lower.is_some() {
-        label.replace_range(..1, "[");
-      }
-      label
+      histogram_bin_label(
+        bin,
+        right_closed,
+        index == 0,
+        index + 1 == bins.len(),
+        |value| format_boundary(bin, value),
+      )
     })
     .collect()
 }
@@ -4945,17 +5194,8 @@ fn lower_histogram_chart(
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
 ) {
-  let binning = series
-    .source
-    .series_layout_properties
-    .as_deref()
-    .and_then(|properties| properties.series_layout_properties_choice.as_ref())
-    .and_then(|choice| match choice {
-      cx::SeriesLayoutPropertiesChoice::Binning(binning) => Some(binning.as_ref()),
-      _ => None,
-    });
-  let values = series.values.iter().copied().flatten().collect::<Vec<_>>();
-  let bins = histogram_bins(&values, binning);
+  let binning = series_binning(series.source);
+  let bins = histogram_bins(series.values.iter().copied().flatten(), binning);
   if bins.is_empty() {
     return;
   }
@@ -5072,73 +5312,80 @@ fn hierarchy(series: &SeriesModel<'_>) -> HierarchyNode {
 #[derive(Clone, Copy, Debug)]
 struct TreemapTile<'a> {
   node: &'a HierarchyNode,
+  sibling_index: usize,
   rect: PlotRect,
 }
 
 fn squarify<'a>(nodes: &'a [HierarchyNode], rect: PlotRect) -> Vec<TreemapTile<'a>> {
   let mut nodes = nodes
     .iter()
-    .filter(|node| node.value > 0.0)
+    .enumerate()
+    .filter(|(_, node)| node.value > 0.0)
     .collect::<Vec<_>>();
-  nodes.sort_by(|left, right| right.value.total_cmp(&left.value));
-  let total = nodes.iter().map(|node| node.value).sum::<f64>();
+  nodes.sort_by(|(_, left), (_, right)| right.value.total_cmp(&left.value));
+  let total = nodes.iter().map(|(_, node)| node.value).sum::<f64>();
   if nodes.is_empty() || total <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
     return Vec::new();
   }
   let scale = f64::from(rect.width * rect.height) / total;
   let mut remaining = rect;
-  let mut row = Vec::<&HierarchyNode>::new();
-  let mut result = Vec::new();
-  while let Some(node) = nodes.first().copied() {
-    let side = remaining.width.min(remaining.height).max(0.1);
-    let current = worst_aspect(&row, side, scale);
-    let mut candidate = row.clone();
-    candidate.push(node);
-    let next = worst_aspect(&candidate, side, scale);
-    if row.is_empty() || next <= current * 1.2 {
-      row.push(node);
-      nodes.remove(0);
+  let mut result = Vec::with_capacity(nodes.len());
+  let mut row_start = 0;
+  let mut row_area = 0.0;
+  let mut row_aspect = f64::INFINITY;
+  for (index, (_, node)) in nodes.iter().enumerate() {
+    let area = node.value * scale;
+    // Descending order makes the first and last areas the two extremes.
+    let max_area = nodes[row_start].1.value * scale;
+    let next_aspect = treemap_row_aspect(row_area + area, area, max_area, remaining);
+    if index == row_start || next_aspect <= row_aspect * 1.2 {
+      row_area += area;
+      row_aspect = next_aspect;
     } else {
-      layout_treemap_row(&row, &mut remaining, scale, &mut result);
-      row.clear();
+      layout_treemap_row(
+        &nodes[row_start..index],
+        &mut remaining,
+        scale,
+        row_area as f32,
+        &mut result,
+      );
+      row_start = index;
+      row_area = area;
+      row_aspect = treemap_row_aspect(area, area, area, remaining);
     }
   }
-  if !row.is_empty() {
-    layout_treemap_row(&row, &mut remaining, scale, &mut result);
-  }
+  layout_treemap_row(
+    &nodes[row_start..],
+    &mut remaining,
+    scale,
+    row_area as f32,
+    &mut result,
+  );
   result
 }
 
-fn worst_aspect(nodes: &[&HierarchyNode], side: f32, scale: f64) -> f64 {
-  if nodes.is_empty() {
-    return f64::INFINITY;
-  }
-  let areas = nodes
-    .iter()
-    .map(|node| node.value * scale)
-    .collect::<Vec<_>>();
-  let sum = areas.iter().sum::<f64>();
-  let minimum = areas.iter().copied().fold(f64::INFINITY, f64::min);
-  let maximum = areas.iter().copied().fold(0.0_f64, f64::max);
+fn treemap_row_aspect(area: f64, min_area: f64, max_area: f64, remaining: PlotRect) -> f64 {
+  let side = remaining.width.min(remaining.height).max(0.1);
   let side_squared = f64::from(side * side);
-  ((side_squared * maximum) / (sum * sum))
-    .max((sum * sum) / (side_squared * minimum.max(f64::EPSILON)))
+  ((side_squared * max_area) / (area * area))
+    .max((area * area) / (side_squared * min_area.max(f64::EPSILON)))
 }
 
 fn layout_treemap_row<'a>(
-  nodes: &[&'a HierarchyNode],
+  nodes: &[(usize, &'a HierarchyNode)],
   remaining: &mut PlotRect,
   scale: f64,
+  area: f32,
   output: &mut Vec<TreemapTile<'a>>,
 ) {
-  let area = nodes.iter().map(|node| node.value * scale).sum::<f64>() as f32;
   if remaining.width >= remaining.height {
     let width = (area / remaining.height.max(0.1)).min(remaining.width);
     let mut y = remaining.y;
-    for node in nodes {
+    for &(sibling_index, node) in nodes {
       let height = (node.value * scale) as f32 / width.max(0.1);
       output.push(TreemapTile {
         node,
+        sibling_index,
         rect: PlotRect {
           x: remaining.x,
           y,
@@ -5153,10 +5400,11 @@ fn layout_treemap_row<'a>(
   } else {
     let height = (area / remaining.width.max(0.1)).min(remaining.height);
     let mut x = remaining.x;
-    for node in nodes {
+    for &(sibling_index, node) in nodes {
       let width = (node.value * scale) as f32 / height.max(0.1);
       output.push(TreemapTile {
         node,
+        sibling_index,
         rect: PlotRect {
           x,
           y: remaining.y,
@@ -5174,18 +5422,24 @@ fn layout_treemap_row<'a>(
 fn lower_treemap(
   items: &mut Vec<PageItem>,
   plot: PlotRect,
+  worksheet_plot: Option<PlotRect>,
   series: &SeriesModel<'_>,
   appearance: &Appearance,
   legend_entries: &mut Vec<(String, RgbColor)>,
 ) {
   let root = hierarchy(series);
+  let worksheet = appearance.host == ChartExHost::Excel;
   let parent_layout = series
     .source
     .series_layout_properties
     .as_deref()
     .and_then(|properties| properties.parent_label_layout.as_ref())
     .map(|layout| layout.parent_label_layout_val)
-    .unwrap_or(cx::ParentLabelLayoutVal::None);
+    .unwrap_or(if worksheet {
+      cx::ParentLabelLayoutVal::Overlapping
+    } else {
+      cx::ParentLabelLayoutVal::None
+    });
   let show_labels = hierarchy_category_labels(series);
   let label_position = series
     .source
@@ -5199,22 +5453,21 @@ fn lower_treemap(
       appearance.point_color(index, root.children.len()),
     )
   }));
-  let layout_plot = PlotRect {
+  let layout_plot = worksheet_plot.unwrap_or(PlotRect {
     x: plot.x + 5.4,
     y: plot.y + 0.27,
     width: (plot.width - 10.8).max(0.1),
     height: (plot.height - 0.54).max(0.1),
-  };
+  });
   let tiles = squarify(&root.children, layout_plot);
+  let mut worksheet_labels = Vec::new();
+  let mut metrics = TextMetrics::new();
   for tile in &tiles {
-    let palette_index = root
-      .children
-      .iter()
-      .position(|node| std::ptr::eq(node, tile.node))
-      .unwrap_or(0);
-    let color = appearance.point_color(palette_index, root.children.len());
+    let color = appearance.point_color(tile.sibling_index, root.children.len());
     lower_treemap_node(
       items,
+      &mut worksheet_labels,
+      &mut metrics,
       tile.node,
       tile.rect,
       TreemapRenderContext {
@@ -5223,10 +5476,12 @@ fn lower_treemap(
         parent_layout,
         show_labels,
         label_position,
+        worksheet,
         appearance,
       },
     );
   }
+  items.extend(worksheet_labels);
 }
 
 #[derive(Clone, Copy)]
@@ -5236,11 +5491,14 @@ struct TreemapRenderContext<'a> {
   parent_layout: cx::ParentLabelLayoutVal,
   show_labels: bool,
   label_position: cx::DataLabelPos,
+  worksheet: bool,
   appearance: &'a Appearance,
 }
 
 fn lower_treemap_node(
   items: &mut Vec<PageItem>,
+  worksheet_labels: &mut Vec<PageItem>,
+  metrics: &mut TextMetrics,
   node: &HierarchyNode,
   rect: PlotRect,
   context: TreemapRenderContext<'_>,
@@ -5251,15 +5509,32 @@ fn lower_treemap_node(
     parent_layout,
     show_labels,
     label_position,
+    worksheet,
     appearance,
   } = context;
-  items.push(rect_item(
-    rect,
-    Some(base),
-    Some((appearance.chart_fill, 1.5)),
-  ));
+  let paint_rect = if worksheet {
+    snap_office_chart_rect(rect)
+  } else {
+    rect
+  };
+  if !worksheet || node.children.is_empty() {
+    items.push(rect_item(
+      paint_rect,
+      Some(base),
+      Some((appearance.chart_fill, 1.5)),
+    ));
+  }
   if node.children.is_empty() {
-    if show_labels {
+    if show_labels && worksheet {
+      push_worksheet_treemap_label(
+        worksheet_labels,
+        node,
+        paint_rect,
+        false,
+        appearance,
+        metrics,
+      );
+    } else if show_labels {
       let style = appearance.data_label_style.clone();
       let inset_x = 7.3;
       let y = if label_position == cx::DataLabelPos::InEnd {
@@ -5276,51 +5551,77 @@ fn lower_treemap_node(
     return;
   }
 
-  let header_height = match parent_layout {
-    cx::ParentLabelLayoutVal::Banner => appearance.data_label_style.font_size_pt * 1.45,
-    cx::ParentLabelLayoutVal::Overlapping => appearance.data_label_style.font_size_pt * 1.15,
-    cx::ParentLabelLayoutVal::None => 0.0,
+  if show_labels && depth == 0 && parent_layout != cx::ParentLabelLayoutVal::None {
+    if worksheet {
+      push_worksheet_treemap_label(
+        worksheet_labels,
+        node,
+        paint_rect,
+        true,
+        appearance,
+        metrics,
+      );
+    } else {
+      push_text(
+        items,
+        rect.x + 7.3,
+        rect.y + 6.4,
+        node.name.clone(),
+        appearance.data_label_style.clone(),
+      );
+    }
+  }
+  let header_height = match (parent_layout, worksheet) {
+    (cx::ParentLabelLayoutVal::Banner, true) if depth == 0 => 18.60,
+    (cx::ParentLabelLayoutVal::Banner, false) => appearance.data_label_style.font_size_pt * 1.45,
+    _ => 0.0,
   }
   .min(rect.height * 0.35);
-  if show_labels && depth == 0 && parent_layout != cx::ParentLabelLayoutVal::None {
-    push_text(
-      items,
-      rect.x + 7.3,
-      rect.y + 6.4,
-      node.name.clone(),
-      appearance.data_label_style.clone(),
-    );
-  }
   let child_rect = PlotRect {
-    x: rect.x,
-    y: rect.y
-      + if parent_layout == cx::ParentLabelLayoutVal::Banner {
-        header_height
-      } else {
-        0.0
-      },
-    width: rect.width,
-    height: (rect.height
-      - if parent_layout == cx::ParentLabelLayoutVal::Banner {
-        header_height
-      } else {
-        0.0
-      })
-    .max(0.1),
+    y: rect.y + header_height,
+    height: (rect.height - header_height).max(0.1),
+    ..rect
   };
   for tile in squarify(&node.children, child_rect) {
     lower_treemap_node(
       items,
+      worksheet_labels,
+      metrics,
       tile.node,
       tile.rect,
       TreemapRenderContext {
-        base,
         depth: depth + 1,
-        parent_layout,
-        show_labels,
-        label_position,
-        appearance,
+        ..context
       },
+    );
+  }
+}
+
+fn push_worksheet_treemap_label(
+  items: &mut Vec<PageItem>,
+  node: &HierarchyNode,
+  rect: PlotRect,
+  parent: bool,
+  appearance: &Appearance,
+  metrics: &mut TextMetrics,
+) {
+  let style = &appearance.data_label_style;
+  let size = style.font_size_pt;
+  let inset = if parent { 3.90 } else { 3.78 };
+  let baseline = if parent {
+    rect.y + 3.40 + size
+  } else {
+    rect.y + rect.height - 6.24
+  };
+  if rect.width >= metrics.measure_text(&node.name, style) + inset * 2.0
+    && rect.height >= size + 6.24
+  {
+    push_text_at_baseline(
+      items,
+      (rect.x + inset, baseline),
+      node.name.clone(),
+      style,
+      metrics,
     );
   }
 }
@@ -5335,22 +5636,64 @@ fn hierarchy_category_labels(series: &SeriesModel<'_>) -> bool {
     .is_some_and(|value| value.as_bool())
 }
 
+fn worksheet_hierarchy_frame(bounds: PlotRect) -> PlotRect {
+  // Independent width, height and anchor moves preserve these four offsets
+  // on the fixed-output worksheet drawing grid.
+  PlotRect {
+    x: bounds.x + 0.36,
+    y: bounds.y - 0.24,
+    width: bounds.width + 0.60,
+    height: bounds.height - 0.60,
+  }
+}
+
+fn worksheet_hierarchy_plot(
+  frame: PlotRect,
+  title: Option<&cx::ChartTitle>,
+  title_size: f32,
+  layout: cx::SeriesLayout,
+) -> PlotRect {
+  if layout == cx::SeriesLayout::Treemap {
+    let title_band = if worksheet_chart_reserves_title_band(title) {
+      3.60 + title_size * 1.23
+    } else {
+      0.0
+    };
+    return snap_office_chart_rect(PlotRect {
+      x: frame.x + 5.76,
+      y: frame.y + 5.76 + title_band,
+      width: (frame.width - 11.64).max(0.0),
+      height: (frame.height - 11.64 - title_band).max(0.0),
+    });
+  }
+  let title_band = worksheet_chart_title_band(title, title_size);
+  PlotRect {
+    x: frame.x + 5.70,
+    y: frame.y + 5.70 + title_band,
+    width: (frame.width - 11.52).max(0.0),
+    height: (frame.height - 11.52 - title_band).max(0.0),
+  }
+}
+
 fn lower_sunburst(
   items: &mut Vec<PageItem>,
   plot: PlotRect,
+  worksheet_plot: Option<PlotRect>,
   series: &SeriesModel<'_>,
   appearance: &Appearance,
 ) {
   let root = hierarchy(series);
   let rings = root.depth().max(1);
-  let (center_y_ratio, radius_ratio) = if appearance.host == ChartExHost::PowerPoint {
+  let (plot, center_y_ratio, radius_ratio) = if let Some(plot) = worksheet_plot {
+    (plot, 0.5, 0.5)
+  } else if appearance.host == ChartExHost::PowerPoint {
     // PowerPoint's Office 2016 sunburst uses the complete compact-title plot
     // and leaves the radial scene fractionally below its geometric centre.
     // The fixed-format Of16-03 reference resolves to a 194.48pt radius around
     // (479.96, 256.94), independently of Excel's worksheet/anchor profile.
-    (0.506_16, 0.500_89)
+    (plot, 0.506_16, 0.500_89)
   } else {
-    (0.5, 0.496_6)
+    (plot, 0.5, 0.496_6)
   };
   let center = (
     plot.x + plot.width * 0.5,
@@ -5370,20 +5713,26 @@ fn lower_sunburst(
   };
   let total = root.value.max(f64::EPSILON);
   let mut angle = -PI * 0.5;
-  let mut top_nodes = root.children.iter().enumerate().collect::<Vec<_>>();
-  top_nodes.sort_by(|left, right| {
-    right
-      .1
-      .value
-      .total_cmp(&left.1.value)
-      .then_with(|| left.0.cmp(&right.0))
-  });
-  for (palette_index, node) in top_nodes {
+  for (palette_index, node) in sunburst_siblings(&root, appearance.host) {
     let sweep = TAU * (node.value / total) as f32;
     let color = appearance.point_color(palette_index, root.children.len());
     lower_sunburst_node(items, node, 0, angle, angle + sweep, color, &mut context);
     angle += sweep;
   }
+}
+
+fn sunburst_siblings(node: &HierarchyNode, host: ChartExHost) -> Vec<(usize, &HierarchyNode)> {
+  let mut siblings = node.children.iter().enumerate().collect::<Vec<_>>();
+  siblings.sort_by(|(left, a), (right, b)| {
+    b.value.total_cmp(&a.value).then_with(|| {
+      if host == ChartExHost::Excel {
+        right.cmp(left)
+      } else {
+        left.cmp(right)
+      }
+    })
+  });
+  siblings
 }
 
 struct SunburstRenderContext<'a> {
@@ -5435,10 +5784,15 @@ fn lower_sunburst_node(
     // while the arc owns only the glyph height. Testing those dimensions in
     // the opposite order drops Office's narrow Leaf 2/6/12/13/16 sectors.
     let mut style = appearance.data_label_style.clone();
+    let worksheet = appearance.host == ChartExHost::Excel;
+    let wrap_radially = worksheet || appearance.host == ChartExHost::Word;
     let width = metrics.measure_text(&node.name, &style);
     let line_height = style.font_size_pt * 1.2;
-    let radial_width = (ring_width - 6.0).max(0.0);
-    let lines = if appearance.host == ChartExHost::Word && radial_width > 0.0 {
+    // Excel gives the text the whole ring. An inset would wrap a
+    // single-line caption even when its measured glyphs fit the band.
+    let radial_width = (ring_width - if worksheet { 0.0 } else { 6.0 }).max(0.0);
+    let needs_wrap = !worksheet || width > radial_width || node.name.contains('\n');
+    let lines = if wrap_radially && needs_wrap && radial_width > 0.0 {
       let spans = [crate::text_layout::StyledTextSpan {
         range: 0..node.name.len(),
         style: &style,
@@ -5460,12 +5814,16 @@ fn lower_sunburst_node(
     } else {
       vec![node.name.as_str()]
     };
-    let word_cell = (appearance.host == ChartExHost::Word)
-      .then(|| metrics.vertical_metrics_for_text(&node.name, &style));
-    let physical_line_height = word_cell.map_or(line_height, |cell| cell.windows_line_height_pt());
+    let font_cell = wrap_radially.then(|| metrics.vertical_metrics_for_text(&node.name, &style));
+    let mut physical_line_height =
+      font_cell.map_or(line_height, |cell| cell.windows_line_height_pt());
+    if worksheet {
+      physical_line_height = (physical_line_height / OFFICE_FIXED_CHART_EDGE_GRID_PT).round()
+        * OFFICE_FIXED_CHART_EDGE_GRID_PT;
+    }
     // The narrow side of a radial text frame is the sector's inner edge.
     // Using only its middle arc admits wrapped labels across adjacent wedges.
-    let available_height = if word_cell.is_some() {
+    let available_height = if appearance.host == ChartExHost::Word {
       (end - start).abs() * inner
     } else {
       arc
@@ -5477,12 +5835,15 @@ fn lower_sunburst_node(
     {
       let x = center.0 + middle.cos() * label_radius;
       let y = center.1 + middle.sin() * label_radius;
-      // Office's fixed-format writer emits rotated sunburst labels as glyph
-      // outlines.  Keeping them out of the PDF text layer also prevents the
-      // radial reading order from corrupting document extraction.
-      style.pdf_glyph_outlines = true;
       let degrees = middle.to_degrees();
-      style.rotation_deg = if (90.0..270.0).contains(&degrees.rem_euclid(360.0)) {
+      let snapped = (degrees / 90.0).round() * 90.0;
+      let cardinal = worksheet && (degrees - snapped).abs() <= 0.001;
+      let degrees = if cardinal { snapped } else { degrees };
+      // The fixed-format writer uses glyph outlines for oblique captions.
+      // A worksheet caption aligned with its print axes can remain text.
+      style.pdf_glyph_outlines = !cardinal;
+      let angle = degrees.rem_euclid(360.0);
+      style.rotation_deg = if (90.0..270.0).contains(&angle) && !(cardinal && angle == 90.0) {
         degrees + 180.0
       } else {
         degrees
@@ -5492,7 +5853,7 @@ fn lower_sunburst_node(
       for (index, line) in lines.into_iter().enumerate() {
         let offset = (index as f32 - (count - 1.0) * 0.5) * physical_line_height;
         let center = (x - rotation.sin() * offset, y + rotation.cos() * offset);
-        let origin_delta = word_cell.map_or(0.0, |cell| {
+        let origin_delta = font_cell.map_or(0.0, |cell| {
           (line_height - physical_line_height) * 0.5 + cell.baseline_offset_pt
             - metrics.baseline_offset_in_line_for_text(line, &style, line_height)
         });
@@ -5515,20 +5876,16 @@ fn lower_sunburst_node(
   if node.children.is_empty() {
     return;
   }
-  let total = node.children.iter().map(|child| child.value).sum::<f64>();
+  let total = if appearance.host == ChartExHost::Excel {
+    node.value
+  } else {
+    node.children.iter().map(|child| child.value).sum::<f64>()
+  };
   if total <= 0.0 {
     return;
   }
   let mut child_start = start;
-  let mut children = node.children.iter().enumerate().collect::<Vec<_>>();
-  children.sort_by(|left, right| {
-    right
-      .1
-      .value
-      .total_cmp(&left.1.value)
-      .then_with(|| left.0.cmp(&right.0))
-  });
-  for (_, child) in children {
+  for (_, child) in sunburst_siblings(node, appearance.host) {
     let sweep = (end - start) * (child.value / total) as f32;
     lower_sunburst_node(
       items,
@@ -5560,21 +5917,9 @@ fn lower_pareto_chart(
   let line = series
     .iter()
     .find(|series| series.layout == cx::SeriesLayout::ParetoLine);
-  let binning = column
-    .source
-    .series_layout_properties
-    .as_deref()
-    .and_then(|properties| properties.series_layout_properties_choice.as_ref())
-    .and_then(|choice| match choice {
-      cx::SeriesLayoutPropertiesChoice::Binning(binning) => Some(binning.as_ref()),
-      _ => None,
-    });
-  let pareto_bins = binning.map(|binning| {
-    histogram_bins(
-      &column.values.iter().copied().flatten().collect::<Vec<_>>(),
-      Some(binning),
-    )
-  });
+  let binning = series_binning(column.source);
+  let pareto_bins =
+    binning.map(|binning| histogram_bins(column.values.iter().copied().flatten(), Some(binning)));
   let mut aggregate = if let Some(bins) = pareto_bins.as_deref() {
     histogram_bin_labels(bins, binning)
       .into_iter()
@@ -6235,20 +6580,9 @@ fn reorder_chartex_text_items(
         .iter()
         .find(|series| series.layout == cx::SeriesLayout::ClusteredColumn)
         .unwrap_or(&series[0]);
-      let binning = column
-        .source
-        .series_layout_properties
-        .as_deref()
-        .and_then(|properties| properties.series_layout_properties_choice.as_ref())
-        .and_then(|choice| match choice {
-          cx::SeriesLayoutPropertiesChoice::Binning(binning) => Some(binning.as_ref()),
-          _ => None,
-        });
+      let binning = series_binning(column.source);
       if let Some(binning) = binning {
-        let bins = histogram_bins(
-          &column.values.iter().copied().flatten().collect::<Vec<_>>(),
-          Some(binning),
-        );
+        let bins = histogram_bins(column.values.iter().copied().flatten(), Some(binning));
         let mut categories = histogram_bin_labels(&bins, Some(binning));
         if has_pareto {
           let mut paired = categories
@@ -6445,6 +6779,7 @@ fn resolved_common_gradient(
     }
   };
   Some(crate::common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -6997,6 +7332,22 @@ fn push_text(items: &mut Vec<PageItem>, x: f32, y: f32, text: String, style: Tex
     pdf_text_segmentation: PdfTextSegmentation::Line,
     source_path: Vec::new(),
   }));
+}
+
+fn push_text_at_baseline(
+  items: &mut Vec<PageItem>,
+  (x, baseline): (f32, f32),
+  text: String,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) {
+  let line = style.font_size_pt * 1.2;
+  let offset = if style.use_windows_font_metrics {
+    metrics.baseline_offset_in_line_with_windows_metrics_for_text(&text, style, line)
+  } else {
+    metrics.baseline_offset_in_line_for_text(&text, style, line)
+  };
+  push_text(items, x, baseline - offset, text, style.clone());
 }
 
 fn text_width(text: &str, style: &TextStyle) -> f32 {
@@ -8120,9 +8471,14 @@ mod tests {
       range: 0..text.len(),
       style: &appearance.data_label_style,
     }];
-    let ordinary_lines =
-      crate::text_layout::break_text_lines(text, &spans, Some(20.55), &mut context.metrics)
-        .expect("ordinary line breaking");
+    let ordinary_lines = crate::text_layout::break_text_lines_with_overflow(
+      text,
+      &spans,
+      Some(20.55),
+      parley::OverflowWrap::Normal,
+      &mut context.metrics,
+    )
+    .expect("ordinary line breaking");
     assert_eq!(text[ordinary_lines[0].clone()].trim(), "Branch");
     for (name, depth, sweep, expected) in [
       ("Branch 1", 0, 2.809466, vec!["Branc", "h 1"]),
@@ -8370,12 +8726,43 @@ mod tests {
       )),
       ..cx::Binning::default()
     };
-    let bins = histogram_bins(&[0.0, 1.0, 2.0, 3.0], Some(&binning));
+    let bins = histogram_bins([0.0, 1.0, 2.0, 3.0], Some(&binning));
     assert_eq!(bins.len(), 2);
     assert_eq!(
       bins.iter().map(|bin| bin.count).collect::<Vec<_>>(),
       vec![2, 2]
     );
+  }
+
+  #[test]
+  fn histogram_thresholds_partition_both_closed_sides() {
+    let cases = [
+      (
+        cx::IntervalClosedSide::R,
+        [2, 2, 1, 1],
+        ["≤ 11", "(11, 13]", "(13, 14]", "> 14"],
+      ),
+      (
+        cx::IntervalClosedSide::L,
+        [1, 2, 1, 2],
+        ["< 11", "[11, 13)", "[13, 14)", "≥ 14"],
+      ),
+    ];
+    let values = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+    for (closed, counts, labels) in cases {
+      let binning = cx::Binning {
+        binning_choice: Some(cx::BinningChoice::Xsddouble(cx::Xsddouble {
+          val: Some(2.0),
+          xml_content: None,
+        })),
+        interval_closed: Some(closed),
+        underflow: Some("11".into()),
+        overflow: Some("14".into()),
+      };
+      let bins = histogram_bins(values, Some(&binning));
+      assert_eq!(bins.iter().map(|bin| bin.count).collect::<Vec<_>>(), counts);
+      assert_eq!(histogram_bin_labels(&bins, Some(&binning)), labels);
+    }
   }
 
   #[test]

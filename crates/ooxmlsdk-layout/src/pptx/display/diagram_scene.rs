@@ -118,7 +118,8 @@ impl<'a> DiagramLayers<'a> {
       } else {
         &[]
       };
-      super::render_shape_effect_raster(
+      let foreground_end = self.shapes.len();
+      let rendered = super::render_shape_effect_raster(
         &mut self.shapes,
         start,
         context,
@@ -131,6 +132,19 @@ impl<'a> DiagramLayers<'a> {
           ..Default::default()
         },
       );
+      if let Some(image) = flat_label_shadow(
+        context,
+        &self.labels[label_start..],
+        compatible_line_spacing,
+      ) {
+        // A translated shadow preserves the foreground and inserts its
+        // shape mask at `start`. The label mask follows that mask and is
+        // occluded by the node's fill and line, just like the shape mask.
+        let shape_mask = rendered && self.shapes.len() > foreground_end;
+        self
+          .shapes
+          .insert(start + usize::from(shape_mask), PageItem::Image(image));
+      }
     }
   }
 
@@ -204,6 +218,51 @@ impl<'a> DiagramLayers<'a> {
       items.extend(self.labels.into_iter().map(|l| l.item));
     }
   }
+}
+
+fn flat_label_shadow(
+  context: super::ShapeEffectRasterContext<'_>,
+  labels: &[DiagramDrawingTextItem],
+  compatible_line_spacing: bool,
+) -> Option<ImageItem> {
+  use super::ShapeEffectSource;
+  use common::drawingml_image_effects::{
+    simple_outer_shadow_translation, unchanged_foreground_backdrop,
+  };
+
+  if context.fixed_output.forbids_transparency
+    || context.scene3d.is_some()
+    || context.shape3d.is_some()
+  {
+    return None;
+  }
+  let ShapeEffectSource::List(list) = context.source? else {
+    return None;
+  };
+  list.outer_shadow.as_ref()?;
+  let resolved = super::resolved_shape_effects(context, context.color_resolver().as_ref());
+  simple_outer_shadow_translation(&unchanged_foreground_backdrop(&resolved)?)?;
+  let items = labels.iter().map(|label| &label.item);
+  let bounds =
+    super::powerpoint_text_shadow_recording_bounds(items.clone(), compatible_line_spacing)?;
+  let source = items
+    .filter(|item| matches!(item, PageItem::Text(text) if !text.style.semantic_only))
+    .filter_map(super::effect_copy_item)
+    .collect();
+  // The shape and its text are separate shadow casters on the same backdrop.
+  super::render_shape_text_shadow_source(
+    source,
+    super::ShapeEffectRasterContext {
+      source: Some(ShapeEffectSource::Resolved(&resolved)),
+      bounds: super::common_rect(
+        bounds.x0 as f32,
+        bounds.y0 as f32,
+        bounds.width() as f32,
+        bounds.height() as f32,
+      ),
+      ..context
+    },
+  )
 }
 
 pub(super) type FlatLabel = (std::ops::Range<usize>, (f32, f32), f32);
@@ -282,14 +341,13 @@ impl<'a> DiagramScene<'a> {
       frame.height,
       region(paint),
     ));
-    if let Some(source) = context.source {
-      let resolver = super::PptxImageEffectColorResolver {
-        import: context.import,
-        slide: Some(context.slide),
-        chart_resource: None,
-        placeholder_color: context.placeholder,
+    if context.source.is_some() {
+      let context = super::ShapeEffectRasterContext {
+        scene3d: Some(self.scene),
+        shape3d: Some(shape),
+        ..context
       };
-      let effects = super::resolved_shape_effects(Some(source), &resolver);
+      let effects = super::resolved_shape_effects(context, context.color_resolver().as_ref());
       let anchor = EffectOutputBounds {
         left_pt: 0.0,
         top_pt: 0.0,

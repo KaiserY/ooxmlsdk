@@ -1,5 +1,6 @@
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
 
+use super::text::{XML_WHITESPACE, decode_xstring_element};
 use crate::units;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,24 +19,20 @@ enum PaperMeasure {
 enum MsPaperSize {
   Letter = 1,
   A4 = 9,
+  A6 = 70,
 }
 
 const DEFAULT_PRINT_SCALE_PERCENT: u32 = 100;
 const OFFICE_LETTER_TO_DEFAULT_A4_SCALE_PERCENT: u32 = 95;
-// Retained for the separate chartsheet origin profile. Worksheets use the
-// integer MapPaperSize calculation and hundredth-inch margin conversion below.
+// Retained for portrait chartsheets. Landscape printer mapping uses the
+// integer MapPaperSize calculation and hundredth-inch margin conversion.
 const OFFICE_DEFAULT_A4_IMAGEABLE_HEIGHT_TRIM_DOTS: f32 = 23.0;
-// Office's landscape chartsheet MapPaperSize controls use a 28-dot logical
-// body-span compensation: with 0.7in left/right margins the chart frame starts
-// at 90.96pt, whereas the worksheet's 23-dot mapping starts it at 91.26pt.
-// Both printer DC physical offsets are zero; this is Excel's mapping term.
-const OFFICE_CHARTSHEET_LANDSCAPE_A4_MAPPING_TRIM_DOTS: f32 = 28.0;
 
 fn office_margin_dots(inches: f64) -> i64 {
   (inches * f64::from(units::OFFICE_FIXED_OUTPUT_DPI)).trunc() as i64
 }
 
-fn office_print_mul_div(value: i64, numerator: i64, denominator: i64) -> i64 {
+pub(super) fn office_print_mul_div(value: i64, numerator: i64, denominator: i64) -> i64 {
   // Win32 MulDiv rounds half integers away from zero, independently of the
   // truncating percentage division performed by MapPaperSize.
   let product = value * numerator;
@@ -43,7 +40,11 @@ fn office_print_mul_div(value: i64, numerator: i64, denominator: i64) -> i64 {
 }
 
 fn office_margin_origin_pt(inches: f64) -> f32 {
-  let dots = office_margin_dots(inches) as f32;
+  office_margin_origin_from_dots(office_margin_dots(inches))
+}
+
+fn office_margin_origin_from_dots(dots: i64) -> f32 {
+  let dots = dots as f32;
   let mut point = (f64::from(dots) * f64::from(units::POINTS_PER_INCH)
     / f64::from(units::OFFICE_FIXED_OUTPUT_DPI)) as f32;
   // Cell paint receives points but floors its origin in device units. Encode
@@ -299,7 +300,6 @@ pub(crate) struct CalcPageSettings {
   pub(crate) paper_size: u32,
   pub(crate) explicit_paper_size: bool,
   requested_custom_paper_size_pt: Option<(f32, f32)>,
-  implicit_microsoft_letter_canvas: bool,
   default_printer_canvas: bool,
   related_printer_letter_canvas: bool,
   pub(crate) valid_printer_settings: bool,
@@ -309,6 +309,7 @@ pub(crate) struct CalcPageSettings {
   pub(crate) fit_to_height: u32,
   pub(crate) horizontal_dpi: u32,
   pub(crate) vertical_dpi: u32,
+  pub(crate) has_custom_print_dpi: bool,
   pub(crate) page_order: Option<x::PageOrderValues>,
   pub(crate) first_page_number: Option<i64>,
   pub(crate) orientation: Option<x::OrientationValues>,
@@ -316,6 +317,8 @@ pub(crate) struct CalcPageSettings {
   pub(crate) vertical_centered: bool,
   pub(crate) print_headings: bool,
   pub(crate) print_grid_lines: bool,
+  pub(crate) black_and_white: bool,
+  pub(crate) draft: bool,
   pub(crate) cell_comments: x::CellCommentsValues,
   pub(crate) header_footer: HeaderFooterModel,
 }
@@ -332,10 +335,6 @@ pub(crate) struct HeaderFooterModel {
   pub(crate) even_footer: Option<String>,
   pub(crate) first_header: Option<String>,
   pub(crate) first_footer: Option<String>,
-  pub(crate) legacy_drawing_relationship_id: Option<String>,
-  pub(crate) drawing_relationship_id: Option<String>,
-  pub(crate) drawing_slot_count: usize,
-  pub(crate) background_picture_relationship_id: Option<String>,
 }
 
 impl Default for CalcPageSettings {
@@ -355,7 +354,6 @@ impl Default for CalcPageSettings {
       paper_size: MsPaperSize::Letter as u32,
       explicit_paper_size: false,
       requested_custom_paper_size_pt: None,
-      implicit_microsoft_letter_canvas: false,
       default_printer_canvas: false,
       related_printer_letter_canvas: false,
       valid_printer_settings: true,
@@ -365,6 +363,7 @@ impl Default for CalcPageSettings {
       fit_to_height: 1,
       horizontal_dpi: units::OFFICE_FIXED_OUTPUT_DPI as u32,
       vertical_dpi: units::OFFICE_FIXED_OUTPUT_DPI as u32,
+      has_custom_print_dpi: false,
       page_order: Some(x::PageOrderValues::DownThenOver),
       first_page_number: None,
       orientation: None,
@@ -372,6 +371,8 @@ impl Default for CalcPageSettings {
       vertical_centered: false,
       print_headings: false,
       print_grid_lines: false,
+      black_and_white: false,
+      draft: false,
       cell_comments: x::CellCommentsValues::None,
       header_footer: HeaderFooterModel::default(),
     }
@@ -383,6 +384,17 @@ impl CalcPageSettings {
     self.first_page_number.map_or(automatic as i64, |first| {
       first.saturating_add(sheet_page_index as i64)
     })
+  }
+
+  pub(crate) fn with_localized_worksheet_margins(mut self, ui_language: &str) -> Self {
+    // With pageMargins omitted, the German display language initializes the
+    // vertical margins to 20 mm. The authoring and number locales are independent.
+    if !self.has_margins && ui_language.split('-').next() == Some("de") {
+      const MM_PER_INCH: f64 = 25.4;
+      self.margin_top_in = 20.0 / MM_PER_INCH;
+      self.margin_bottom_in = self.margin_top_in;
+    }
+    self
   }
 
   pub(crate) fn from_worksheet(
@@ -415,21 +427,17 @@ impl CalcPageSettings {
       .and_then(|properties| properties.fit_to_page)
       .is_some_and(|value| value.as_bool());
     if let Some(print_options) = &worksheet.print_options {
-      settings.apply_print_options(print_options);
-    }
-    settings.header_footer = HeaderFooterModel::from_worksheet(worksheet);
-    // Microsoft Excel writes a pageSetup element for an initialized print
-    // canvas but may omit paperSize. A related DEVMODE whose media flags are
-    // clear supplies no paper size either. SpreadsheetML defaults to Letter;
-    // Office fixed output maps that canvas onto the active default page. A
-    // worksheet with no pageSetup is the counterexample and retains the native
-    // default page. This profile is emitted by both desktop and online Excel.
-    settings.implicit_microsoft_letter_canvas = microsoft_office
-      && worksheet
-        .page_setup
+      let view = worksheet
+        .sheet_views
         .as_ref()
-        .is_some_and(|setup| setup.paper_size.is_none())
-      && !settings.explicit_paper_size;
+        .and_then(|views| views.sheet_view.first());
+      settings.apply_print_options(print_options, view);
+    }
+    settings.header_footer = worksheet
+      .header_footer
+      .as_deref()
+      .map(HeaderFooterModel::from_header_footer)
+      .unwrap_or_default();
     // 61652's omitted paper, explicit Letter, and absent relationship controls
     // produce identical PDFs. Unflagged DEVMODE media bytes do not calibrate
     // an explicit Letter request; explicit paperSize=0 remains unscaled.
@@ -467,6 +475,12 @@ impl CalcPageSettings {
     let mut settings = Self::default();
     if let Some(margins) = &chartsheet.page_margins {
       settings.apply_margins(margins);
+    }
+    // An omitted setup initializes the chart directly on the active A4
+    // canvas. An authored setup with omitted paper retains the legacy
+    // Letter canvas, including its translated origin on the default A4.
+    if chartsheet.chart_sheet_page_setup.is_none() {
+      settings.paper_size = MsPaperSize::A4 as u32;
     }
     if let Some(page_setup) = &chartsheet.chart_sheet_page_setup {
       settings.first_page_number = page_setup
@@ -513,13 +527,17 @@ impl CalcPageSettings {
         settings.paper_size = MsPaperSize::A4 as u32;
         settings.related_printer_letter_canvas = false;
       } else {
-        settings.implicit_microsoft_letter_canvas = true;
+        settings.default_printer_canvas = true;
       }
     }
     if settings.orientation.is_none() {
       settings.orientation = Some(x::OrientationValues::Landscape);
     }
-    settings.header_footer = HeaderFooterModel::from_chartsheet(chartsheet);
+    settings.header_footer = chartsheet
+      .header_footer
+      .as_deref()
+      .map(HeaderFooterModel::from_header_footer)
+      .unwrap_or_default();
     settings
   }
 
@@ -534,43 +552,48 @@ impl CalcPageSettings {
   }
 
   fn apply_page_setup(&mut self, page_setup: &x::PageSetup) {
+    self.default_printer_canvas = page_setup
+      .use_printer_defaults
+      .is_none_or(|value| value.as_bool());
     // ECMA-376 18.3.1.63: useFirstPageNumber enables the value whose schema
     // default is 1. Office tdf163554.xlsx restarts its second sheet this way.
     self.first_page_number = page_setup
       .use_first_page_number
       .is_some_and(|value| value.as_bool())
       .then(|| page_setup.first_page_number.unwrap_or(1));
-    if let Some(paper_size) = page_setup.paper_size {
-      self.paper_size = paper_size;
-      self.explicit_paper_size = true;
-    }
-    // The Printer Settings part contains the printer initialization and
-    // environment state, and pageSetup's r:id is its explicit relationship.
-    // Office fixed-format export treats the schema/default Letter value as
-    // uncalibrated and falls back to the active default paper when that
-    // relationship is absent. Non-default explicit sizes remain
-    // authoritative without a relationship.
-    self.valid_printer_settings = page_setup.id.is_none()
-      && page_setup.paper_size == Some(MsPaperSize::Letter as u32)
-      || page_setup.paper_size.is_none()
-      || page_setup
-        .use_printer_defaults
-        .is_some_and(|value| value.as_bool());
-    if let Some(scale) = page_setup.scale.filter(|scale| *scale > 0) {
-      self.scale = scale;
+    // With printer defaults disabled and no Printer Settings part, Excel
+    // uses the active paper, orientation and zoom. Worksheet print options
+    // such as the starting page number remain separate.
+    if self.default_printer_canvas || page_setup.id.is_some() {
+      if let Some(paper_size) = page_setup.paper_size {
+        self.paper_size = paper_size;
+        self.explicit_paper_size = true;
+      }
+      self.valid_printer_settings = page_setup.paper_size.is_none()
+        || (self.paper_size == MsPaperSize::Letter as u32
+          && (page_setup.id.is_none()
+            || page_setup
+              .use_printer_defaults
+              .is_some_and(|value| value.as_bool())));
+      if let Some(scale) = page_setup.scale.filter(|scale| *scale > 0) {
+        self.scale = scale;
+      }
+      self.orientation = page_setup.orientation;
     }
     self.fit_to_width = page_setup.fit_to_width.unwrap_or(self.fit_to_width);
     self.fit_to_height = page_setup.fit_to_height.unwrap_or(self.fit_to_height);
     self.horizontal_dpi = page_setup.horizontal_dpi.unwrap_or(self.horizontal_dpi);
     self.vertical_dpi = page_setup.vertical_dpi.unwrap_or(self.vertical_dpi);
+    self.has_custom_print_dpi = [page_setup.horizontal_dpi, page_setup.vertical_dpi]
+      .into_iter()
+      .flatten()
+      .any(|dpi| dpi != 0 && dpi != units::OFFICE_FIXED_OUTPUT_DPI as u32);
     self.page_order = page_setup.page_order.or(self.page_order);
-    self.orientation = page_setup.orientation;
+    self.black_and_white = page_setup
+      .black_and_white
+      .is_some_and(|value| value.as_bool());
+    self.draft = page_setup.draft.is_some_and(|value| value.as_bool());
     self.cell_comments = page_setup.cell_comments.unwrap_or_default();
-    // CT_PageSetup defaults usePrinterDefaults to true when pageSetup exists.
-    // An explicit false keeps the authored worksheet canvas (e.g. 56295.xlsx).
-    self.default_printer_canvas = page_setup
-      .use_printer_defaults
-      .is_none_or(|value| value.as_bool());
   }
 
   fn apply_windows_printer_settings(
@@ -611,7 +634,7 @@ impl CalcPageSettings {
     }
   }
 
-  fn apply_print_options(&mut self, print_options: &x::PrintOptions) {
+  fn apply_print_options(&mut self, print_options: &x::PrintOptions, view: Option<&x::SheetView>) {
     self.horizontal_centered = print_options
       .horizontal_centered
       .is_some_and(|value| value.as_bool());
@@ -619,9 +642,20 @@ impl CalcPageSettings {
       .vertical_centered
       .is_some_and(|value| value.as_bool());
     self.print_headings = print_options.headings.is_some_and(|value| value.as_bool());
-    self.print_grid_lines = print_options
-      .grid_lines
-      .is_some_and(|value| value.as_bool());
+    self.print_grid_lines = if print_options
+      .grid_lines_set
+      .is_some_and(|value| !value.as_bool())
+    {
+      // Excel inherits the sheet-view switch when the authored print
+      // grid setting is unset. The screen default displays gridlines.
+      view
+        .and_then(|view| view.show_grid_lines)
+        .is_none_or(|value| value.as_bool())
+    } else {
+      print_options
+        .grid_lines
+        .is_some_and(|value| value.as_bool())
+    };
   }
 
   pub(crate) fn page_size_pt(&self) -> (f32, f32) {
@@ -684,7 +718,7 @@ impl CalcPageSettings {
     // requested Letter canvas resolves onto that default page. Excel maps the
     // worksheet canvas at 95% for the chart fixed-output profile, whether the
     // concrete Letter request came from pageSetup or its related DEVMODE.
-    if (self.explicit_paper_size || self.implicit_microsoft_letter_canvas)
+    if (self.explicit_paper_size || self.default_printer_canvas)
       && self.paper_size == MsPaperSize::Letter as u32
       && self.valid_printer_settings
     {
@@ -694,31 +728,32 @@ impl CalcPageSettings {
     }
   }
 
-  pub(crate) fn fixed_output_paper_scale_percent(&self, has_chart: bool) -> u32 {
+  pub(crate) fn fixed_output_paper_scale_percent(&self) -> u32 {
     // Frozen Office fixed-output profile, backed by independent Golden states:
     // 45540_classic_{Footer,Header}.xlsx require 95% for a related Letter
-    // printer canvas, while 56295.xlsx keeps an unrelated explicit Letter
-    // setup at 100%. barOfPieChart.xlsx and Microsoft's implicit Letter canvas
-    // are the other positive profiles. tdf105272.xlsx is the fit-to-page
-    // counterexample: fit owns the worksheet scale and must not gain 95%.
-    // Initialized pageSetup with usePrinterDefaults (default true) also uses
-    // that paper mapping; explicit false remains the unscaled counterexample.
+    // printer canvas. An unrelated explicit Letter setup that opts out of
+    // printer defaults keeps the active canvas at 100% in 56295.xlsx and
+    // fdo78080.xlsx. Letter with usePrinterDefaults (default true) uses the
+    // printer mapping. Fit-to-page owns the worksheet scale in tdf105272.xlsx.
     if self.fit_to_page {
       return DEFAULT_PRINT_SCALE_PERCENT;
     }
-    if has_chart
-      || self.implicit_microsoft_letter_canvas
-      || self.related_printer_letter_canvas
-      || self.default_printer_canvas
+    if (self.related_printer_letter_canvas || self.default_printer_canvas)
+      && self.printer_default_paper_scale_percent() < DEFAULT_PRINT_SCALE_PERCENT
     {
-      if self.printer_default_paper_scale_percent() < DEFAULT_PRINT_SCALE_PERCENT {
-        self.worksheet_paper_mapping_scale_percent()
-      } else {
-        DEFAULT_PRINT_SCALE_PERCENT
-      }
+      self.worksheet_paper_mapping_scale_percent()
     } else {
       DEFAULT_PRINT_SCALE_PERCENT
     }
+  }
+
+  pub(crate) fn fitted_paper_history_zoom(&self) -> Option<u32> {
+    // Fit-to-page keeps the default printer's mapped body from before fitting.
+    // A following worksheet reuses it at 100%, regardless of the fit zoom.
+    (self.fit_to_page
+      && self.default_printer_canvas
+      && self.printer_default_paper_scale_percent() < DEFAULT_PRINT_SCALE_PERCENT)
+      .then_some(DEFAULT_PRINT_SCALE_PERCENT)
   }
 
   fn worksheet_paper_mapping_scale_percent(&self) -> u32 {
@@ -741,38 +776,17 @@ impl CalcPageSettings {
     (requested_body * 100 / mapped_body - 1).clamp(1, 100) as u32
   }
 
-  pub(crate) fn fixed_output_pagination_paper_scale_percent(&self, has_chart: bool) -> u32 {
-    // Office's two opposite states occur in the same 45540 workbook. The
-    // ordinary Profile sheet keeps worksheet-zoom automatic column breaks
-    // while its visible content is transformed to 95%. The Top Five
-    // Industries chart sheet instead needs the transformed drawing footprint
-    // to determine its single-page extent. Keep this pagination selector
-    // independent from the frozen visible-output selector above.
-    if has_chart {
-      self.fixed_output_paper_scale_percent(true)
-    } else {
-      DEFAULT_PRINT_SCALE_PERCENT
-    }
-  }
-
   pub(crate) fn requested_page_size_pt(&self) -> (f32, f32) {
     let mut requested = self.clone();
     requested.valid_printer_settings = false;
     requested.page_size_pt()
   }
 
-  pub(crate) fn fixed_output_pagination_page_size_pt(&self, has_chart: bool) -> (f32, f32) {
-    // With worksheet-zoom pagination, the requested printer canvas owns the
-    // dimensions before its Letter-to-A4 transform. 59264.xlsx starts its second
-    // horizontal page at K: ten 50.05pt columns fit the Letter body. Chart
-    // pages already paginate with the transformed output-page footprint.
-    // Native implicit/explicit Letter controls at 86/100% paginate fewer rows
-    // than A4 with the same margins, titles, and automatic/manual row sizes.
-    // GraphPaper retains its three pages with the realized manual-row grid;
-    // unconverted cached heights must not select a different paper height.
-    if self.fixed_output_paper_scale_percent(has_chart) < DEFAULT_PRINT_SCALE_PERCENT
-      && self.fixed_output_pagination_paper_scale_percent(has_chart) == DEFAULT_PRINT_SCALE_PERCENT
-    {
+  pub(crate) fn worksheet_pagination_page_size_pt(&self, paper_scale_percent: u32) -> (f32, f32) {
+    // Page breaks follow the worksheet's requested paper and zoom. Native
+    // Excel keeps those breaks with embedded charts present, hidden from
+    // print, or removed. The Letter-to-A4 transform is applied during paint.
+    if paper_scale_percent < DEFAULT_PRINT_SCALE_PERCENT {
       self.requested_page_size_pt()
     } else {
       self.page_size_pt()
@@ -826,6 +840,21 @@ impl CalcPageSettings {
     }
   }
 
+  pub(super) fn fixed_output_grid_top_pt(&self, top_pt: f32) -> f32 {
+    if self.paper_size == MsPaperSize::A6 as u32
+      && self.orientation == Some(x::OrientationValues::Landscape)
+      && !self.valid_printer_settings
+      && self.requested_custom_paper_size_pt.is_none()
+    {
+      // Native A6 landscape uses 601 dots per inch for the grid's top margin.
+      // At 1, 2 and 3 inches the paint starts at printer dots 601, 1202 and
+      // 1803. Replay those integral coordinates on the 600 dpi print grid.
+      office_margin_origin_from_dots((self.margin_top_in * 601.0) as i64)
+    } else {
+      top_pt
+    }
+  }
+
   fn worksheet_paper_mapping_offset_in(
     &self,
     paper_scale_percent: u32,
@@ -842,8 +871,8 @@ impl CalcPageSettings {
         mapping_reference.margin_bottom_in,
       )
     };
-    // The previous printed worksheet owns the cached long-axis body, while
-    // the current worksheet owns the short-axis percentage and authored margin.
+    // The previous printed sheet supplies the cached long-axis body. The
+    // current sheet supplies the short-axis percentage and authored margin.
     // Excel combines the 17.6/297mm paper difference and the unscaled fraction
     // of that cached body using Win32 MulDiv. It converts the sum to inches,
     // rounds to a hundredth, divides by two, then adds the authored margin.
@@ -856,41 +885,22 @@ impl CalcPageSettings {
     ((gap_dots as f64 / dpi * 100.0 + 0.5).trunc() / 100.0) / 2.0
   }
 
-  pub(crate) fn fixed_output_chartsheet_origin_pt(&self) -> (f32, f32) {
+  pub(crate) fn fixed_output_chartsheet_origin_pt(&self, mapping_reference: &Self) -> (f32, f32) {
+    let scale = self.printer_default_paper_scale_percent();
+    if self.orientation == Some(x::OrientationValues::Landscape) {
+      // The body origin follows the shared paper transform. Chart anchors
+      // keep their physical extents, independent of the printer scale.
+      return self.fixed_output_body_origin_pt_with_reference(scale, mapping_reference);
+    }
     let left = self.margin_left_in as f32 * units::POINTS_PER_INCH;
     let top = self.margin_top_in as f32 * units::POINTS_PER_INCH;
-    let scale = self.printer_default_paper_scale_percent() as f32 / 100.0;
-    if self.orientation == Some(x::OrientationValues::Landscape) {
-      // The default-paper centering follows the long paper axis. Chart
-      // anchors retain their physical extents even when this origin moves.
-      let mut portrait = self.clone();
-      portrait.orientation = Some(x::OrientationValues::Portrait);
-      portrait.margin_top_in = self.margin_left_in;
-      portrait.margin_bottom_in = self.margin_right_in;
-      (
-        left
-          + portrait.printer_default_paper_body_offset_y_pt_with_trim(
-            scale,
-            OFFICE_CHARTSHEET_LANDSCAPE_A4_MAPPING_TRIM_DOTS,
-          ),
-        top,
-      )
-    } else {
-      (
-        left,
-        top + self.printer_default_paper_body_offset_y_pt(scale),
-      )
-    }
-  }
-
-  fn printer_default_paper_body_offset_y_pt(&self, scale: f32) -> f32 {
-    self.printer_default_paper_body_offset_y_pt_with_trim(
-      scale,
-      OFFICE_DEFAULT_A4_IMAGEABLE_HEIGHT_TRIM_DOTS,
+    (
+      left,
+      top + self.printer_default_paper_body_offset_y_pt(scale as f32 / 100.0),
     )
   }
 
-  fn printer_default_paper_body_offset_y_pt_with_trim(&self, scale: f32, trim_dots: f32) -> f32 {
+  fn printer_default_paper_body_offset_y_pt(&self, scale: f32) -> f32 {
     if self.printer_default_paper_scale_percent() == DEFAULT_PRINT_SCALE_PERCENT {
       return 0.0;
     }
@@ -900,7 +910,8 @@ impl CalcPageSettings {
     let (_, requested_height) = requested.page_size_pt();
     let vertical_margins =
       (self.margin_top_in + self.margin_bottom_in) as f32 * units::POINTS_PER_INCH;
-    let imageable_trim_pt = trim_dots * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+    let imageable_trim_pt = OFFICE_DEFAULT_A4_IMAGEABLE_HEIGHT_TRIM_DOTS * units::POINTS_PER_INCH
+      / units::OFFICE_FIXED_OUTPUT_DPI;
     let output_body = (output_height - vertical_margins - imageable_trim_pt).max(0.0);
     let requested_body = (requested_height - vertical_margins).max(0.0) * scale;
     ((output_body - requested_body) / 2.0).max(0.0)
@@ -908,43 +919,12 @@ impl CalcPageSettings {
 }
 
 impl HeaderFooterModel {
-  fn from_worksheet(worksheet: &x::Worksheet) -> Self {
-    let mut model = worksheet
-      .header_footer
-      .as_deref()
-      .map(Self::from_header_footer)
-      .unwrap_or_default();
-    model.legacy_drawing_relationship_id = worksheet
-      .legacy_drawing_header_footer
-      .as_ref()
-      .map(|drawing| drawing.id.clone());
-    model.apply_drawing_header_footer(worksheet.drawing_header_footer.as_ref());
-    model.background_picture_relationship_id =
-      worksheet.picture.as_ref().map(|picture| picture.id.clone());
-    model
-  }
-
-  fn from_chartsheet(chartsheet: &x::Chartsheet) -> Self {
-    let mut model = chartsheet
-      .header_footer
-      .as_deref()
-      .map(Self::from_header_footer)
-      .unwrap_or_default();
-    model.legacy_drawing_relationship_id = chartsheet
-      .legacy_drawing_header_footer
-      .as_ref()
-      .map(|drawing| drawing.id.clone());
-    model.apply_drawing_header_footer(chartsheet.drawing_header_footer.as_ref());
-    model.background_picture_relationship_id = chartsheet
-      .picture
-      .as_ref()
-      .map(|picture| picture.id.clone());
-    model
-  }
-
   fn from_header_footer(header_footer: &x::HeaderFooter) -> Self {
-    // HeaderFooterParser tokenizes these strings later; page settings owns the
-    // six text channels and picture relationship state.
+    // With default xml:space, Excel drops literal trailing whitespace. A
+    // preserved or escaped final break still contributes its line box.
+    let decode = |value: &x::XstringType| {
+      decode_xstring_element(value, |text| text.trim_end_matches(XML_WHITESPACE))
+    };
     Self {
       different_odd_even: header_footer
         .different_odd_even
@@ -962,74 +942,28 @@ impl HeaderFooterModel {
       odd_header: header_footer
         .odd_header
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
+        .and_then(|value| decode(&value.0)),
       odd_footer: header_footer
         .odd_footer
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
+        .and_then(|value| decode(&value.0)),
       even_header: header_footer
         .even_header
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
+        .and_then(|value| decode(&value.0)),
       even_footer: header_footer
         .even_footer
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
+        .and_then(|value| decode(&value.0)),
       first_header: header_footer
         .first_header
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
+        .and_then(|value| decode(&value.0)),
       first_footer: header_footer
         .first_footer
         .as_ref()
-        .and_then(|value| value.xml_content.clone()),
-      ..Self::default()
+        .and_then(|value| decode(&value.0)),
     }
-  }
-
-  fn apply_drawing_header_footer(&mut self, drawing: Option<&x::DrawingHeaderFooter>) {
-    if let Some(drawing) = drawing {
-      self.drawing_relationship_id = Some(drawing.r_id.clone());
-      self.drawing_slot_count = [
-        drawing.lho,
-        drawing.lhe,
-        drawing.lhf,
-        drawing.cho,
-        drawing.che,
-        drawing.chf,
-        drawing.rho,
-        drawing.rhe,
-        drawing.rhf,
-        drawing.lfo,
-        drawing.lfe,
-        drawing.lff,
-        drawing.cfo,
-        drawing.cfe,
-        drawing.cff,
-        drawing.rfo,
-        drawing.rfe,
-        drawing.rff,
-      ]
-      .into_iter()
-      .flatten()
-      .count();
-    }
-  }
-
-  pub(crate) fn text_len(&self) -> usize {
-    self.odd_header.as_ref().map_or(0, |value| value.len())
-      + self.odd_footer.as_ref().map_or(0, |value| value.len())
-      + self.even_header.as_ref().map_or(0, |value| value.len())
-      + self.even_footer.as_ref().map_or(0, |value| value.len())
-      + self.first_header.as_ref().map_or(0, |value| value.len())
-      + self.first_footer.as_ref().map_or(0, |value| value.len())
-  }
-  pub(crate) fn has_print_content(&self) -> bool {
-    self.text_len() > 0
-      || self.legacy_drawing_relationship_id.is_some()
-      || self.drawing_relationship_id.is_some()
-      || self.drawing_slot_count > 0
-      || self.background_picture_relationship_id.is_some()
   }
 }
 
@@ -1083,7 +1017,7 @@ mod tests {
           margin_top_in,
           margin_bottom_in: 1.025,
           paper_size: MsPaperSize::Letter as u32,
-          implicit_microsoft_letter_canvas: true,
+          default_printer_canvas: true,
           ..CalcPageSettings::default()
         };
         let top = settings.fixed_output_body_top_pt(paper_scale_percent);
@@ -1116,17 +1050,17 @@ mod tests {
     ] {
       let mut settings = CalcPageSettings {
         paper_size: MsPaperSize::Letter as u32,
-        implicit_microsoft_letter_canvas: true,
+        default_printer_canvas: true,
         valid_printer_settings: true,
         margin_left_in: leading,
         margin_right_in: trailing,
         ..CalcPageSettings::default()
       };
-      assert_eq!(settings.fixed_output_paper_scale_percent(false), percent);
+      assert_eq!(settings.fixed_output_paper_scale_percent(), percent);
       settings.orientation = Some(x::OrientationValues::Landscape);
       settings.margin_top_in = leading;
       settings.margin_bottom_in = trailing;
-      assert_eq!(settings.fixed_output_paper_scale_percent(false), percent);
+      assert_eq!(settings.fixed_output_paper_scale_percent(), percent);
     }
   }
 
@@ -1239,8 +1173,7 @@ mod tests {
     assert_eq!(settings.horizontal_dpi, 600);
     assert_eq!(settings.vertical_dpi, 300);
     assert_eq!(settings.printer_default_paper_scale_percent(), 95);
-    assert_eq!(settings.fixed_output_paper_scale_percent(false), 95);
-    assert_eq!(settings.fixed_output_paper_scale_percent(true), 95);
+    assert_eq!(settings.fixed_output_paper_scale_percent(), 95);
     assert_eq!(width, 595.32);
     assert_eq!(height, 841.92);
     assert!((settings.printer_default_paper_body_offset_y_pt(0.95) - 40.68).abs() < 1.0e-4);
@@ -1296,15 +1229,21 @@ mod tests {
     settings.margin_top_in = 0.75;
     settings.margin_bottom_in = 0.75;
 
-    // Office chart-sheet PDF controls: chart x=90.96pt at these margins.
-    // The worksheet mapper rounds its full gap to 1.13in before halving.
-    // Its f64 0.7 + 1.13 / 2 converts to the same 758-dot origin; the former
-    // continuous 23-dot approximation incorrectly predicted 91.26pt.
-    let chart = settings.fixed_output_chartsheet_origin_pt();
-    let worksheet = settings.fixed_output_body_origin_pt(95);
-    assert!((chart.0 - 90.96).abs() < 0.001);
-    assert!((chart.1 - 54.0).abs() < 0.001);
-    assert!((worksheet.0 - 90.96).abs() < 0.001);
+    // When the previous sheet uses the same paper, its margin sum survives
+    // even though the current chart's authored leading margin still applies.
+    for (margins, origin) in [
+      ((0.7, 0.7), 90.96),
+      ((0.5, 0.5), 91.80),
+      ((0.0, 0.0), 93.48),
+      ((1.0, 1.0), 90.00),
+      ((0.7, 1.5), 89.64),
+    ] {
+      let mut reference = settings.clone();
+      (reference.margin_left_in, reference.margin_right_in) = margins;
+      let chart = settings.fixed_output_chartsheet_origin_pt(&reference);
+      assert!((chart.0 - origin).abs() < 0.001);
+      assert!((chart.1 - 54.0).abs() < 0.001);
+    }
   }
 
   #[test]
@@ -1325,10 +1264,7 @@ mod tests {
           ..Default::default()
         };
         let settings = CalcPageSettings::from_worksheet(&worksheet, true, Some(&printer));
-        assert_eq!(
-          settings.fixed_output_paper_scale_percent(false),
-          expected_scale
-        );
+        assert_eq!(settings.fixed_output_paper_scale_percent(), expected_scale);
         assert_eq!(
           settings.fixed_output_body_top_pt(expected_scale) > 54.0,
           expected_scale == 95
@@ -1361,10 +1297,7 @@ mod tests {
       let settings = CalcPageSettings::from_worksheet(&worksheet, true, Some(&printer));
 
       assert_eq!(settings.page_size_pt(), expected_size);
-      assert_eq!(
-        settings.fixed_output_paper_scale_percent(false),
-        expected_scale
-      );
+      assert_eq!(settings.fixed_output_paper_scale_percent(), expected_scale);
     }
   }
 
@@ -1394,7 +1327,7 @@ mod tests {
     assert_eq!(settings.orientation, Some(x::OrientationValues::Landscape));
     assert_eq!(settings.horizontal_dpi, 1_200);
     assert_eq!(settings.vertical_dpi, 1_200);
-    assert_eq!(settings.fixed_output_paper_scale_percent(false), 100);
+    assert_eq!(settings.fixed_output_paper_scale_percent(), 100);
   }
 
   #[test]
@@ -1425,7 +1358,7 @@ mod tests {
 
     assert_eq!(settings.scale, 83);
     assert!(settings.fit_to_page);
-    assert_eq!(settings.fixed_output_paper_scale_percent(false), 100);
+    assert_eq!(settings.fixed_output_paper_scale_percent(), 100);
   }
 
   #[test]
@@ -1448,12 +1381,11 @@ mod tests {
     let settings = CalcPageSettings::from_worksheet(&worksheet, true, Some(&printer));
     assert_eq!(settings.scale, 47);
     assert_eq!(settings.printer_default_paper_scale_percent(), 95);
-    assert_eq!(settings.fixed_output_paper_scale_percent(false), 95);
-    assert_eq!(settings.fixed_output_paper_scale_percent(true), 95);
+    assert_eq!(settings.fixed_output_paper_scale_percent(), 95);
   }
 
   #[test]
-  fn letter_to_a4_fixed_output_selector_is_frozen_by_state_matrix() {
+  fn letter_to_a4_paint_scale_keeps_requested_worksheet_pagination() {
     let native = CalcPageSettings::default();
 
     let mut unrelated_explicit_letter = native.clone();
@@ -1462,8 +1394,8 @@ mod tests {
     let mut related_letter = unrelated_explicit_letter.clone();
     related_letter.related_printer_letter_canvas = true;
 
-    let mut implicit_microsoft_letter = native.clone();
-    implicit_microsoft_letter.implicit_microsoft_letter_canvas = true;
+    let mut default_printer_letter = native.clone();
+    default_printer_letter.default_printer_canvas = true;
 
     let mut fit_related_letter = related_letter.clone();
     fit_related_letter.fit_to_page = true;
@@ -1472,110 +1404,88 @@ mod tests {
     native_a4.paper_size = MsPaperSize::A4 as u32;
     native_a4.explicit_paper_size = true;
 
-    for (profile, settings, has_chart, expected_output, expected_pagination) in [
-      ("native-default", native, false, 100, 100),
+    for (profile, settings, expected_output) in [
+      ("native-default", native, 100),
       (
         "unrelated-explicit-letter-56295",
-        unrelated_explicit_letter.clone(),
-        false,
-        100,
-        100,
-      ),
-      (
-        "related-letter-45540-profile-sheet",
-        related_letter.clone(),
-        false,
-        95,
-        100,
-      ),
-      (
-        "related-letter-45540-chart-sheet",
-        related_letter,
-        true,
-        95,
-        95,
-      ),
-      (
-        "implicit-microsoft-letter",
-        implicit_microsoft_letter,
-        false,
-        95,
-        100,
-      ),
-      (
-        "fit-related-letter-tdf105272",
-        fit_related_letter,
-        false,
-        100,
-        100,
-      ),
-      (
-        "chart-letter-barOfPieChart",
         unrelated_explicit_letter,
-        true,
-        95,
-        95,
+        100,
       ),
-      ("native-a4", native_a4, true, 100, 100),
+      ("related-letter-45540", related_letter, 95),
+      ("default-printer-letter", default_printer_letter, 95),
+      ("fit-related-letter-tdf105272", fit_related_letter, 100),
+      ("native-a4", native_a4, 100),
     ] {
+      let paint_scale = settings.fixed_output_paper_scale_percent();
       assert_eq!(
-        settings.fixed_output_paper_scale_percent(has_chart),
-        expected_output,
+        paint_scale, expected_output,
         "fixed-output visible paper-scale profile changed: {profile}"
       );
       assert_eq!(
-        settings.fixed_output_pagination_paper_scale_percent(has_chart),
-        expected_pagination,
-        "fixed-output pagination paper-scale profile changed: {profile}"
+        settings.worksheet_pagination_page_size_pt(paint_scale),
+        if expected_output == 95 {
+          (612.0, 792.0)
+        } else {
+          settings.page_size_pt()
+        },
+        "worksheet pagination paper changed: {profile}"
       );
     }
   }
 
   #[test]
-  fn worksheet_printer_defaults_map_letter_canvas_without_charts() {
-    for (use_defaults, expected_scale) in [(None, 95), (Some(true), 95), (Some(false), 100)] {
+  fn worksheet_printer_defaults_map_letter_canvas() {
+    for (paper_size, use_defaults, expected_scale) in [
+      (None, None, 95),
+      (None, Some(true), 95),
+      (None, Some(false), 100),
+      (Some(MsPaperSize::Letter as u32), None, 95),
+      (Some(MsPaperSize::Letter as u32), Some(true), 95),
+      (Some(MsPaperSize::Letter as u32), Some(false), 100),
+      (Some(MsPaperSize::A4 as u32), None, 100),
+    ] {
       let worksheet = x::Worksheet {
         page_setup: Some(x::PageSetup {
-          paper_size: Some(MsPaperSize::Letter as u32),
+          paper_size,
           use_printer_defaults: use_defaults.map(Into::into),
           ..Default::default()
         }),
         ..Default::default()
       };
-      let settings = CalcPageSettings::from_worksheet(&worksheet, false, None);
-      assert_eq!(
-        settings.fixed_output_paper_scale_percent(false),
-        expected_scale
-      );
-      assert_eq!(
-        settings.fixed_output_pagination_paper_scale_percent(false),
-        100
-      );
-      assert_eq!(settings.scale, 100);
-      assert_eq!(
-        settings.fixed_output_body_top_pt(expected_scale) > 54.0,
-        expected_scale < 100
-      );
+      for microsoft_office in [false, true] {
+        let settings = CalcPageSettings::from_worksheet(&worksheet, microsoft_office, None);
+        assert_eq!(settings.page_size_pt(), (595.32, 841.92));
+        assert_eq!(settings.fixed_output_paper_scale_percent(), expected_scale);
+        assert_eq!(settings.scale, 100);
+        assert_eq!(
+          settings.fixed_output_body_top_pt(expected_scale) > 54.0,
+          expected_scale < 100
+        );
+      }
     }
   }
 
   #[test]
-  fn explicit_letter_chart_keeps_the_independent_fixed_output_canvas_scale() {
-    let worksheet = x::Worksheet {
-      page_setup: Some(x::PageSetup {
-        paper_size: Some(MsPaperSize::Letter as u32),
-        scale: Some(100),
-        use_printer_defaults: Some(false.into()),
-        orientation: Some(x::OrientationValues::Portrait),
+  fn worksheet_printer_defaults_control_authored_paper_orientation_and_zoom() {
+    for (use_defaults, size, scale) in [
+      (false, (595.32, 841.92), 100),
+      (true, (1190.52, 841.92), 60),
+    ] {
+      let worksheet = x::Worksheet {
+        page_setup: Some(x::PageSetup {
+          paper_size: Some(8), // A3
+          use_printer_defaults: Some(use_defaults.into()),
+          orientation: Some(x::OrientationValues::Landscape),
+          scale: Some(60),
+          ..Default::default()
+        }),
         ..Default::default()
-      }),
-      ..Default::default()
-    };
-
-    let settings = CalcPageSettings::from_worksheet(&worksheet, false, None);
-    assert_eq!(settings.scale, 100);
-    assert_eq!(settings.fixed_output_paper_scale_percent(false), 100);
-    assert_eq!(settings.fixed_output_paper_scale_percent(true), 95);
+      };
+      let settings = CalcPageSettings::from_worksheet(&worksheet, false, None);
+      assert_eq!(settings.page_size_pt(), size);
+      assert_eq!(settings.scale, scale);
+      assert_eq!(settings.fixed_output_paper_scale_percent(), 100);
+    }
   }
 
   #[test]

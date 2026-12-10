@@ -1,4 +1,4 @@
-//! Office Print's RGB bitmap representation decision and Word source metadata.
+//! Office Print's RGB bitmap representation decision and source metadata.
 //!
 //! Native Print observations separate the photographic histogram score, the
 //! bounded BGR compression estimate, and the JPEG counting stream. Screen's
@@ -180,6 +180,10 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
       // The decoded opaque palette has the same Print decision as its RGB
       // counterpart. The palette itself is not a GDI+ JPEG property item.
       b"PLTE" if length > 0 && length <= 768 && length.is_multiple_of(3) => {}
+      // The suggested background and private ancillary chunks do not add
+      // JPEG property items. GDI+ reports the same three density properties
+      // for the indexed photo with bKGD and cmPP removed or replaced.
+      b"bKGD" if matches!(length, 1 | 2 | 6) => {}
       b"IDAT" => {}
       b"pHYs" if length == 9 => {}
       b"gAMA" if length == 4 => gamma = true,
@@ -193,6 +197,8 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
         // PNG/property/JPEG trials therefore cost60/80/92, not60/80/72.
         return Some(60 + usize::from(gamma || srgb) * 20 + usize::from(srgb) * 12);
       }
+      [ancillary, private, ..]
+        if ancillary.is_ascii_lowercase() && private.is_ascii_lowercase() => {}
       _ => return None,
     }
     position = end;

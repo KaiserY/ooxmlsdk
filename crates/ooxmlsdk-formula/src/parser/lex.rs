@@ -432,6 +432,39 @@ fn formula_number(input: &mut &str) -> WinnowResult<f64> {
   }
 }
 
+pub(crate) fn formula_number_literal(
+  text: &str,
+  parsed: f64,
+  grammar: crate::FormulaGrammar,
+) -> f64 {
+  if !grammar.is_excel() || text.len() <= 15 && !parsed.is_subnormal() {
+    return parsed;
+  }
+  let exponent = text.find(['e', 'E']).unwrap_or(text.len());
+  let excess = text[..exponent]
+    .bytes()
+    .enumerate()
+    .filter(|(_, byte)| byte.is_ascii_digit())
+    .skip_while(|(_, byte)| *byte == b'0')
+    .nth(15);
+  // Discard decimal digits after the fifteenth significant digit before
+  // conversion to binary. Keep the decimal point and exponent in place.
+  let value = if let Some((index, _)) = excess {
+    let mut truncated = String::with_capacity(text.len());
+    truncated.push_str(&text[..index]);
+    truncated.extend(
+      text[index..exponent]
+        .chars()
+        .map(|ch| if ch.is_ascii_digit() { '0' } else { ch }),
+    );
+    truncated.push_str(&text[exponent..]);
+    truncated.parse::<f64>().unwrap_or(parsed)
+  } else {
+    parsed
+  };
+  if value.is_subnormal() { 0.0 } else { value }
+}
+
 fn formula_number_or_row_reference(input: &mut &str) -> WinnowResult<LexTokenKind> {
   if let Some(consumed) = scan_formula_row_range_len(input) {
     *input = &input[consumed..];

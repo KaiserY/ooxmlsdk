@@ -11,14 +11,12 @@ use num_complex::Complex;
 use rustc_hash::FxHashMap;
 
 use crate::calc::CalcEngine;
-use crate::calc::datetime::{
-  civil_from_days, date_serial_with_system, days_from_civil, weekday_index_from_serial,
-};
+use crate::calc::datetime::{date_serial_with_system, weekday_index_from_serial};
 use crate::calc::financial::financial_cum;
 use crate::calc::numeric::{
   CeilingFloorKind, KahanSum, NumericError, approx_add, approx_equal, approx_floor,
   ceiling as numeric_ceiling, floor as numeric_floor, floor_to_i32, formula_mod, formula_subtract,
-  kahan_sum, normalize_formula_number, round_half_away_from_zero, round_to_decimal_places,
+  kahan_sum, normalize_formula_number, round_to_decimal_places,
 };
 use crate::calc::query::{
   FindTextError, QueryOp, QuerySearchType, detect_query_search_type, find_byte_text_position,
@@ -30,7 +28,7 @@ use crate::calc::regression::{
   scalar_state as regression_scalar_state_from_slices,
 };
 use crate::calc::statistics::{
-  PercentileKind, kth_value, mean, mode_slice, percentile_sorted, variance_slice,
+  PercentileKind, kth_value, mean, mode_ms_values, mode_slice, percentile_sorted, variance_slice,
 };
 use crate::calc::text::{leftb, rightb};
 use crate::code::FormulaControlOp;
@@ -46,19 +44,17 @@ use crate::{
 };
 
 mod context;
+mod cube;
 mod engine;
 mod lambda;
 mod query;
 mod stack;
 
-#[cfg(test)]
-pub(crate) use context::valid_date_serial_with_system;
 pub(crate) use context::{
   DatabaseFunction, DatePart, FormulaEvaluator, TimePart, column_index_to_name,
   display_text_from_value, display_text_from_value_with_number_format, error_text,
-  error_text_value, error_value, format_number_with_format_code, parse_date_input,
-  parse_table_reference, qualified_range, range_intersection_value, rtl_cos, rtl_sin, rtl_tan,
-  split_indirect_intersection, timevalue,
+  error_text_value, error_value, parse_date_input, qualified_range, range_intersection_value,
+  resolve_table_reference, rtl_cos, rtl_sin, rtl_tan, split_indirect_intersection, timevalue,
 };
 pub(crate) use engine::{
   FormulaEvaluatorEngine, evaluate_arg_direct, evaluate_formula_text_raw,
@@ -72,15 +68,21 @@ pub(crate) use query::{
 pub(crate) use stack::{EvalArg, EvalArgs, EvalOperand};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct VlookupCacheKey {
+struct LookupCacheKey {
   sheet: SheetId,
   range: CellRange,
-  sorted: bool,
-  lookup: VlookupCacheValue,
+  operation: LookupCacheOperation,
+  lookup: LookupCacheValue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum LookupCacheOperation {
+  Vlookup { sorted: bool },
+  Match { mode: i32 },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum VlookupCacheValue {
+enum LookupCacheValue {
   Number(u64),
   String(String),
   Boolean(bool),
@@ -89,9 +91,9 @@ enum VlookupCacheValue {
 }
 
 #[derive(Default)]
-struct VlookupCache {
+struct LookupCache {
   depth: usize,
-  rows: FxHashMap<VlookupCacheKey, Option<u32>>,
+  results: FxHashMap<LookupCacheKey, Option<u32>>,
   indexes: FxHashMap<VlookupRangeKey, FxHashMap<VlookupIndexValue, u32>>,
 }
 
@@ -109,18 +111,18 @@ pub(super) enum VlookupIndexValue {
 }
 
 thread_local! {
-  static VLOOKUP_CACHE: RefCell<VlookupCache> = RefCell::new(VlookupCache::default());
+  static LOOKUP_CACHE: RefCell<LookupCache> = RefCell::new(LookupCache::default());
 }
 
-struct VlookupCacheScope;
+struct LookupCacheScope;
 
-impl Drop for VlookupCacheScope {
+impl Drop for LookupCacheScope {
   fn drop(&mut self) {
-    VLOOKUP_CACHE.with(|cache| {
+    LOOKUP_CACHE.with(|cache| {
       let mut cache = cache.borrow_mut();
       cache.depth = cache.depth.saturating_sub(1);
       if cache.depth == 0 {
-        cache.rows.clear();
+        cache.results.clear();
         cache.indexes.clear();
       }
     });
@@ -128,61 +130,61 @@ impl Drop for VlookupCacheScope {
 }
 
 pub(crate) fn with_lookup_cache<R>(f: impl FnOnce() -> R) -> R {
-  VLOOKUP_CACHE.with(|cache| {
+  LOOKUP_CACHE.with(|cache| {
     let mut cache = cache.borrow_mut();
     if cache.depth == 0 {
-      cache.rows.clear();
+      cache.results.clear();
       cache.indexes.clear();
     }
     cache.depth += 1;
   });
-  let _scope = VlookupCacheScope;
+  let _scope = LookupCacheScope;
   f()
 }
 
-fn vlookup_cache_key(
+fn lookup_cache_key(
   sheet: SheetId,
   range: CellRange,
-  sorted: bool,
+  operation: LookupCacheOperation,
   lookup: &FormulaValue<'_>,
-) -> Option<VlookupCacheKey> {
+) -> Option<LookupCacheKey> {
+  if !LOOKUP_CACHE.with(|cache| cache.borrow().depth > 0) {
+    return None;
+  }
   let lookup = match lookup {
     FormulaValue::Number(value) if value.is_finite() => {
-      VlookupCacheValue::Number(if *value == 0.0 { 0 } else { value.to_bits() })
+      LookupCacheValue::Number(if *value == 0.0 { 0 } else { value.to_bits() })
     }
-    FormulaValue::String(value) => VlookupCacheValue::String(value.to_string()),
-    FormulaValue::Boolean(value) => VlookupCacheValue::Boolean(*value),
-    FormulaValue::Error(value) => VlookupCacheValue::Error(*value),
-    FormulaValue::Blank => VlookupCacheValue::Blank,
+    FormulaValue::String(value) => LookupCacheValue::String(value.to_string()),
+    FormulaValue::Boolean(value) => LookupCacheValue::Boolean(*value),
+    FormulaValue::Error(value) => LookupCacheValue::Error(*value),
+    FormulaValue::Blank => LookupCacheValue::Blank,
     FormulaValue::Number(_)
     | FormulaValue::Matrix(_)
     | FormulaValue::Reference(_)
     | FormulaValue::RefList(_) => return None,
   };
-  Some(VlookupCacheKey {
+  Some(LookupCacheKey {
     sheet,
     range,
-    sorted,
+    operation,
     lookup,
   })
 }
 
-fn cached_vlookup_row(key: &VlookupCacheKey) -> Option<Option<u32>> {
-  VLOOKUP_CACHE.with(|cache| {
-    let cache = cache.borrow();
-    (cache.depth > 0)
-      .then(|| cache.rows.get(key).copied())
-      .flatten()
-  })
-}
-
-fn cache_vlookup_row(key: VlookupCacheKey, row: Option<u32>) {
-  VLOOKUP_CACHE.with(|cache| {
-    let mut cache = cache.borrow_mut();
-    if cache.depth > 0 {
-      cache.rows.insert(key, row);
-    }
-  });
+fn lookup_with_cache(
+  key: Option<LookupCacheKey>,
+  compute: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+  let Some(key) = key else {
+    return compute();
+  };
+  if let Some(result) = LOOKUP_CACHE.with(|cache| cache.borrow().results.get(&key).copied()) {
+    return result;
+  }
+  let result = compute();
+  LOOKUP_CACHE.with(|cache| cache.borrow_mut().results.insert(key, result));
+  result
 }
 
 fn indexed_vlookup_row(
@@ -191,7 +193,7 @@ fn indexed_vlookup_row(
   range: CellRange,
   lookup: VlookupIndexValue,
 ) -> Option<Option<u32>> {
-  VLOOKUP_CACHE.with(|cache| {
+  LOOKUP_CACHE.with(|cache| {
     let mut cache = cache.borrow_mut();
     if cache.depth == 0 {
       return None;

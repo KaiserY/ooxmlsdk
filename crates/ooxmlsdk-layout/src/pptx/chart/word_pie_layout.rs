@@ -140,10 +140,51 @@ impl Sector {
 pub(super) struct TextShape {
   pub width: i32,
   pub bounds: Bounds,
+  pub text_left_pt: f32,
   pub vertices: Vec<Point>,
   pub attachments: Vec<u8>,
   pub lines: usize,
   pub overflowed_word: bool,
+  pub axis_aligned: bool,
+}
+
+impl TextShape {
+  pub(super) fn with_frame_insets(mut self, horizontal: f64, top: f64, bottom: f64) -> Self {
+    let right = self.lines * 3;
+    let height = self.bounds[3];
+    for (index, (x, y)) in self.vertices.iter_mut().enumerate() {
+      if (right..2 * right).contains(&index) {
+        *x += horizontal;
+      }
+      if *y == height {
+        *y += top + bottom;
+      } else if *y > 0.0 {
+        *y += bottom;
+      }
+    }
+    self.bounds[2] += horizontal;
+    self.bounds[3] += top + bottom;
+    self
+  }
+
+  pub(super) fn rotated(mut self, rotation_deg: f32) -> Self {
+    if rotation_deg.abs() <= f32::EPSILON {
+      return self;
+    }
+    // The label solver's positive Y points up, opposite the text painter.
+    let (sin, cos) = (-f64::from(rotation_deg)).to_radians().sin_cos();
+    for (x, y) in &mut self.vertices {
+      (*x, *y) = (*x * cos - *y * sin, *x * sin + *y * cos);
+    }
+    let [left, bottom, right, top] = point_bounds(&self.vertices);
+    for (x, y) in &mut self.vertices {
+      *x -= left;
+      *y -= bottom;
+    }
+    self.bounds = [0.0, 0.0, right - left, top - bottom];
+    self.axis_aligned = (rotation_deg.abs() - 90.0).abs() <= f32::EPSILON;
+    self
+  }
 }
 
 #[derive(Clone, Debug)]
@@ -226,7 +267,7 @@ impl Label {
         .map(|&(x, y)| (x + self.bounds[0], y + self.bounds[1]))
         .collect(),
       closed: true,
-      rectangle: shape.lines == 1,
+      rectangle: shape.lines == 1 && shape.axis_aligned,
     }
   }
 
@@ -246,6 +287,14 @@ impl Label {
 
   pub fn visible_leader(&self) -> Option<&[Point]> {
     self.leader_visible.then_some(&self.leader_points)
+  }
+
+  pub fn snap_origin_to_cells(&mut self, sector: &Sector, snap_bottom: bool) {
+    let [left, bottom, right, top] = self.bounds;
+    let dx = left.fract();
+    let dy = if snap_bottom { bottom.fract() } else { 0.0 };
+    self.bounds = [left - dx, bottom - dy, right - dx, top - dy];
+    update_leader(self, sector);
   }
 }
 
@@ -945,6 +994,7 @@ struct Layout<'a> {
   maximum_distance: f64,
   seed: u32,
   chart: Bounds,
+  score_label_overlap: bool,
 }
 
 impl Layout<'_> {
@@ -1013,6 +1063,9 @@ impl Layout<'_> {
   }
   fn excluded(&self, a: Object, b: Object) -> bool {
     if a == b || !self.visible(a) || !self.visible(b) {
+      return true;
+    }
+    if !self.score_label_overlap && Self::owner(a).is_some() && Self::owner(b).is_some() {
       return true;
     }
     if let Some(i) = Self::owner(a) {
@@ -1306,7 +1359,7 @@ impl Layout<'_> {
     }
     improved
   }
-  fn initialize(&mut self, moving: &[usize]) -> bool {
+  fn initialize(&mut self, moving: &[usize], label_slots: usize) -> bool {
     // The cluster pass asks for zero-gap distances. Geometry caches retain
     // those conservative box distances until either shape changes version.
     let mut forced = Vec::with_capacity(moving.len());
@@ -1341,7 +1394,7 @@ impl Layout<'_> {
     for (&i, &force) in moving.iter().zip(&forced) {
       self.labels[i].force_leader = force;
     }
-    let count = moving.len() as f64;
+    let count = label_slots as f64;
     let mean_area = area / count;
     if count > 15.0 || mean_area > 1500.0 || longest > 2 {
       self.maximum_distance = (200.0
@@ -1356,7 +1409,14 @@ impl Layout<'_> {
   }
 }
 
-pub(super) fn place(sectors: &[Sector], labels: &mut [Label], obstacles: &[Bounds], chart: Bounds) {
+pub(super) fn place(
+  sectors: &[Sector],
+  labels: &mut [Label],
+  obstacles: &[Bounds],
+  chart: Bounds,
+  deleted_labels: usize,
+  score_label_overlap: bool,
+) {
   let moving: Vec<_> = (0..labels.len())
     .rev()
     .filter(|&i| labels[i].movable)
@@ -1364,6 +1424,10 @@ pub(super) fn place(sectors: &[Sector], labels: &mut [Label], obstacles: &[Bound
   if moving.is_empty() {
     return;
   }
+  // Office retains an explicitly deleted label as an empty search slot.
+  // It contributes to the distance and cooling budgets without entering
+  // the list of rectangles and callouts visited during each iteration.
+  let label_slots = moving.len() + deleted_labels;
   for label in labels.iter_mut() {
     update_leader(label, &sectors[label.sector]);
   }
@@ -1385,18 +1449,19 @@ pub(super) fn place(sectors: &[Sector], labels: &mut [Label], obstacles: &[Bound
     maximum_distance: 200.0,
     seed: 0,
     chart,
+    score_label_overlap,
   };
   // A label that didn't fit inside its wedge can already be clear at its
   // outside anchor. Word retains that anchor until a collision needs layout.
-  if !layout.initialize(&moving) {
+  if !layout.initialize(&moving, label_slots) {
     return;
   }
   let mut total = layout.cost(None);
   let mut best = f64::INFINITY;
-  let maximum_iterations = (moving.len().min(50) * 1000).min(20_000);
-  let best_window = (maximum_iterations as f64 / (10 + moving.len() / 4) as f64).max(500.0);
+  let maximum_iterations = label_slots.min(20) * 1000;
+  let best_window = (maximum_iterations as f64 / (10 + label_slots / 4) as f64).max(500.0);
   let worse_window = best_window / 10.0;
-  let cooling = 1.0 - 1.0 / (moving.len() as f64 * 25.0);
+  let cooling = 1.0 - 1.0 / (label_slots as f64 * 25.0);
   let mut temperature = 2.0;
   let mut last_best = 0;
   let mut last_worse = 0;
@@ -1461,10 +1526,12 @@ mod tests {
     let original = TextShape {
       width: 96,
       bounds: [0.0, 0.0, 63.220_26, 14.646_72],
+      text_left_pt: 0.0,
       vertices: rectangle_vertices([0.0, 0.0, 63.220_26, 14.646_72]).to_vec(),
       attachments: vec![0; 5],
       lines: 1,
       overflowed_word: false,
+      axis_aligned: true,
     };
     let mut narrow = original.clone();
     narrow.width = 87;
@@ -1711,10 +1778,12 @@ mod tests {
     let shape = TextShape {
       width: 20,
       bounds: [0.0, 0.0, 20.0, 10.0],
+      text_left_pt: 0.0,
       vertices: rectangle_vertices([0.0, 0.0, 20.0, 10.0]).to_vec(),
       attachments: vec![0; 5],
       lines: 1,
       overflowed_word: false,
+      axis_aligned: true,
     };
     let mut label = Label::new(0, [-100.0, 30.0, -80.0, 40.0], vec![shape], 0, true, true);
     update_leader(&mut label, &sector);
@@ -1739,6 +1808,7 @@ mod tests {
       maximum_distance: 200.0,
       seed: 0,
       chart: [0.0; 4],
+      score_label_overlap: true,
     };
     let first: Vec<_> = (0..5).map(|_| (layout.random() * 32768.0) as u32).collect();
     assert_eq!(first, [38, 7719, 21238, 2437, 8855]);

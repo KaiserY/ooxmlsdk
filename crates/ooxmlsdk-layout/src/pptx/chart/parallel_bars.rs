@@ -76,7 +76,7 @@ pub(super) fn manual_plot(
   metrics: &mut TextMetrics,
 ) -> (PlotRect, f32) {
   let mut inside = resolved_manual_layout(frame, automatic, layout);
-  let nominal = chart_axis_layout_text(&style.category_label, true);
+  let nominal = chart_layout_text(&style.category_label, true);
   // Even a deleted category axis contributes its label clearance to the outer
   // manual rectangle. Confine that rectangle before locating the inner scene.
   let inset = (0.26
@@ -106,7 +106,7 @@ pub(super) fn increment_budget(
   metrics: &mut TextMetrics,
 ) -> usize {
   let mut plot = final_projection.input;
-  let view = chart.view_3d.expect("parallel bars have a camera");
+  let view = chart.view_3d.expect("3-D bars have a camera");
   let mut projection = final_projection;
   if chart.plot_layout.is_none() || extra_width > 0.0 {
     // PowerPoint selects the unit before the automatic plot loses its 6pt
@@ -117,23 +117,108 @@ pub(super) fn increment_budget(
     } else {
       0.0
     };
-    let height = model_height(view, (plot.height + margin) / (plot.width + margin));
-    let depth = word_category_slot_model_depth(chart, category_count) * height;
-    projection = Chart3DProjection::from_slot_model(view, plot, height, depth);
-    projection.fit_word_parallel_volume(style.stroke_scale);
+    (projection, _) = fit(
+      chart,
+      view,
+      plot,
+      category_count,
+      margin,
+      style.stroke_scale,
+    );
   }
+  increment_budget_for_width(
+    projection.scale * projection.model_width,
+    &style.value_label,
+    metrics,
+  )
+}
+
+pub(super) fn worksheet_scales(
+  chart: &ClusteredColumnChart<'_>,
+  style: &ClusteredColumnStyle,
+  plot: PlotRect,
+  manual: bool,
+  category_count: usize,
+  metrics: &mut TextMetrics,
+) -> Vec<CartesianAxisScales> {
+  // An authored inner plot owns its numeric axis budget. Automatic plots
+  // use the provisional width before the two caption endpoint margins.
+  let view = chart.view_3d.expect("3-D bars have a camera");
+  let (camera, _) = fit(
+    chart,
+    view,
+    plot,
+    category_count,
+    if manual {
+      0.0
+    } else {
+      12.0 * style.stroke_scale
+    },
+    style.stroke_scale,
+  );
+  let width = if camera.right_angle_axes {
+    camera.scale * camera.model_width
+  } else {
+    // Perspective fits the captions along the projected front axis.
+    let y = if chart.category_axis_reversed {
+      plot.top
+    } else {
+      plot.top + plot.height
+    };
+    let start = camera.project(plot.left, y, 0.0);
+    let end = camera.project(plot.left + plot.width, y, 0.0);
+    (end.0 - start.0).abs()
+  };
+  let budget = increment_budget_for_width(width, &style.value_label, metrics);
+  cartesian_axis_scales(
+    chart,
+    style.layout_profile,
+    category_count,
+    budget,
+    budget,
+    None,
+  )
+}
+
+pub(super) fn fit(
+  chart: &ClusteredColumnChart<'_>,
+  view: Chart3DView,
+  plot: PlotRect,
+  category_count: usize,
+  aspect_margin: f32,
+  device: f32,
+) -> (Chart3DProjection, crate::common::Rect) {
+  let height = model_height(
+    view,
+    (plot.height + aspect_margin) / (plot.width + aspect_margin),
+  );
+  // Excel spaces bars on the date axis, but measures their extrusion from
+  // the source category count, including when intervening periods are empty.
+  let depth = word_category_slot_model_depth(chart, category_count) * height;
+  let mut projection = Chart3DProjection::from_slot_model(view, plot, height, depth);
+  let bounds = if view.right_angle_axes {
+    projection.fit_word_parallel_volume(device)
+  } else {
+    projection.fit_perspective_volume(view)
+  };
+  (projection, bounds)
+}
+
+fn increment_budget_for_width(
+  width: f32,
+  value_text: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> usize {
   // Width thresholds at three different nice units track the design width
   // of 7.5 digits across Noto Sans, Arial, Times New Roman and Courier New.
-  let nominal = chart_axis_layout_text(&style.value_label, true);
+  let nominal = chart_layout_text(value_text, true);
   let pitch = 7.5 * word_chart_tick_label_width("0", &nominal, metrics);
-  (projection.scale * projection.model_width / pitch.max(1.0))
-    .floor()
-    .clamp(1.0, 10.0) as usize
+  (width / pitch.max(1.0)).floor().clamp(1.0, 10.0) as usize
 }
 
 pub(super) fn model_height(view: Chart3DView, automatic_aspect: f32) -> f32 {
   if view.height_percent_is_explicit {
-    // barDir swaps the physical axes. PowerPoint stores the reciprocal as a
+    // barDir swaps the physical axes. Office stores the reciprocal as a
     // whole percentage: 70 becomes 142%, and 10 becomes 1000%.
     (10_000.0 / view.height_percent.clamp(5.0, 500.0)).floor() / 100.0
   } else {

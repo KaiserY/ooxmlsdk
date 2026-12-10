@@ -18,8 +18,9 @@ use quick_xml::events::Event;
 use quick_xml::{Writer, events::BytesStart};
 
 use super::drawing::ImageResource;
-use super::worksheet::{CellAddress, CellRange};
+use super::worksheet::{CellAddress, CellRange, CellRect};
 use crate::error::Result;
+use crate::units;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct WorksheetObjectResourceCatalog {
@@ -61,6 +62,7 @@ pub(crate) struct VmlShapeModel {
   pub(crate) text_horizontal_alignment: Option<String>,
   pub(crate) text_vertical_alignment: Option<String>,
   pub(crate) style: Option<String>,
+  pub(crate) worksheet_group_rect: Option<CellRect>,
   pub(crate) object_type: Option<String>,
   pub(crate) image_relationship_id: Option<String>,
   pub(crate) shape_type_reference: Option<String>,
@@ -202,6 +204,7 @@ impl Default for VmlShapeModel {
       text_horizontal_alignment: None,
       text_vertical_alignment: None,
       style: None,
+      worksheet_group_rect: None,
       object_type: None,
       image_relationship_id: None,
       shape_type_reference: None,
@@ -1221,6 +1224,56 @@ fn collect_typed_vml_stroke(model: &mut VmlShapeModel, stroke: &vml::Stroke) {
   }
 }
 
+pub(super) fn vml_style_rect(style: &str) -> Option<(f32, f32, f32, f32)> {
+  let x =
+    vml_style_length_pt(style, "margin-left").or_else(|| vml_style_length_pt(style, "left"))?;
+  let y = vml_style_length_pt(style, "margin-top").or_else(|| vml_style_length_pt(style, "top"))?;
+  let width = vml_style_length_pt(style, "width")?;
+  let height = vml_style_length_pt(style, "height")?;
+  Some((x, y, width, height))
+}
+
+pub(super) fn vml_style_length_pt(style: &str, key: &str) -> Option<f32> {
+  style.split(';').find_map(|part| {
+    let (name, value) = part.split_once(':')?;
+    if name.trim() != key {
+      return None;
+    }
+    parse_vml_length_pt(value.trim())
+  })
+}
+
+pub(super) fn parse_vml_length_pt(value: &str) -> Option<f32> {
+  if let Some(value) = value.strip_suffix("pt") {
+    return value.trim().parse::<f32>().ok();
+  }
+  if let Some(value) = value.strip_suffix("in") {
+    return value
+      .trim()
+      .parse::<f32>()
+      .ok()
+      .map(|value| value * units::POINTS_PER_INCH);
+  }
+  if let Some(value) = value.strip_suffix("px") {
+    return value.trim().parse::<f32>().ok().map(|value| value * 0.75);
+  }
+  if let Some(value) = value.strip_suffix("cm") {
+    return value
+      .trim()
+      .parse::<f32>()
+      .ok()
+      .map(|value| value * units::POINTS_PER_INCH / units::CENTIMETERS_PER_INCH);
+  }
+  if let Some(value) = value.strip_suffix("mm") {
+    return value
+      .trim()
+      .parse::<f32>()
+      .ok()
+      .map(|value| value * units::POINTS_PER_INCH / units::MILLIMETERS_PER_INCH);
+  }
+  value.parse::<f32>().ok()
+}
+
 fn vml_group_shape_models(group: &vml::Group) -> Vec<VmlShapeModel> {
   vml_group_shape_models_with_style(group, group.style.as_deref(), true)
 }
@@ -1362,6 +1415,26 @@ fn vml_group_shape_models_with_style(
     }
   }
 
+  if root_anchor
+    && group_model.anchor.is_none()
+    && let Some((x_pt, y_pt, width_pt, height_pt)) = group_style.and_then(vml_style_rect)
+    && width_pt.is_finite()
+    && height_pt.is_finite()
+    && width_pt > 0.0
+    && height_pt > 0.0
+  {
+    let rect = CellRect {
+      x_pt,
+      y_pt,
+      width_pt,
+      height_pt,
+    };
+    for child in &mut shapes {
+      if child.anchor.is_none() && child.auto_size_picture {
+        child.worksheet_group_rect = Some(rect);
+      }
+    }
+  }
   if group_model.object_type.is_some() || group_model.anchor.is_some() {
     shapes.insert(0, group_model);
   }

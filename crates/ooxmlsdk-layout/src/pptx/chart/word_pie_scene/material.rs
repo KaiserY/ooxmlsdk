@@ -53,6 +53,10 @@ pub(super) fn specular(
   cosine: f64,
   preset: Option<a::PresetMaterialTypeValues>,
 ) -> f64 {
+  let specularity = material_specularity(preset);
+  if specularity == 0.0 {
+    return 0.0;
+  }
   let light = -0.75 / 3.0_f64.sqrt();
   let normal = normal.map(f64::from);
   let normal_light = normal.iter().sum::<f64>() * light;
@@ -60,7 +64,7 @@ pub(super) fn specular(
   let view = camera.view(point, sine, cosine);
   let reflected_view = reflected.iter().zip(view).map(|(r, v)| r * v).sum::<f64>() / 0.75;
   (255.0
-    * f64::from(material_specularity(preset))
+    * f64::from(specularity)
     * 0.75
     * reflected_view
       .max(0.0)

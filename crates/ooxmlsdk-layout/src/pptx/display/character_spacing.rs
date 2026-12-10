@@ -8,6 +8,7 @@ use unicode_script::{Script, UnicodeScript};
 
 use crate::fonts::FontStyleRef;
 use crate::model::TextStyle;
+use crate::text_metrics::PowerPointAdvanceGrid;
 
 use super::{
   PreparedTextRun, TextLine, TextLineLayoutContext, TextLineRun, TextLineRunKind, TextMetrics,
@@ -43,6 +44,7 @@ pub(super) fn wrap_space_kerning(
 pub(super) fn realize_paint_advances(
   line: &mut TextLine<'_>,
   metrics: &mut TextMetrics,
+  grid: PowerPointAdvanceGrid,
 ) -> Option<i64> {
   let mut cursor = crate::text_metrics::PowerPointTextAdvanceCursor::default();
   let mut master_width_steps = Some(0);
@@ -65,7 +67,7 @@ pub(super) fn realize_paint_advances(
     let (group, rest) = remaining.split_at_mut(count);
     remaining = rest;
     if group.len() > 1
-      && let Some(steps) = realize_group(group, metrics, &mut cursor, &mut line.width_pt)
+      && let Some(steps) = realize_group(group, metrics, &mut cursor, &mut line.width_pt, grid)
     {
       if let Some(width) = &mut master_width_steps {
         *width += steps;
@@ -81,6 +83,7 @@ pub(super) fn realize_paint_advances(
           metrics,
           &mut cursor,
           &mut line.width_pt,
+          grid,
         )
       {
         if let Some(width) = &mut master_width_steps {
@@ -113,6 +116,7 @@ fn realize_group(
   metrics: &mut TextMetrics,
   cursor: &mut crate::text_metrics::PowerPointTextAdvanceCursor,
   line_width: &mut f32,
+  grid: PowerPointAdvanceGrid,
 ) -> Option<i64> {
   let (first, rest) = runs.split_first()?;
   let mut text = Cow::Borrowed(first.text.as_str());
@@ -131,8 +135,9 @@ fn realize_group(
     &first.style,
     cursor,
     runs.iter().map(|run| run.text.as_str()),
+    grid,
   )?;
-  let advances = paint.printer_advances_pt;
+  let advances = paint.advances_pt;
   if let [run] = runs {
     *line_width += set_paint_advances(run, advances);
   } else {
@@ -204,11 +209,17 @@ pub(super) fn wrap_collapsed_cells<'a>(
   }
   let segmenter = LineSegmenter::new_auto(options);
   let mut lines = Vec::new();
-  let mut offset = 0;
-  for (paragraph, hard_break) in drawingml_hard_lines(text) {
+  for (line_index, (range, _)) in drawingml_hard_lines(text).into_iter().enumerate() {
+    let offset = range.start;
+    let paragraph = &text[range];
     let mut line_start = edges.binary_search(&offset).ok()?;
     let mut word_start = line_start;
-    let mut line_width = f64::from(context.line_boxes.first.width_pt);
+    let mut line_width = f64::from(
+      context
+        .line_boxes
+        .for_line(line_index == 0, true)
+        .wrap_width_pt,
+    );
     let render = |range: Range<usize>, metrics: &mut TextMetrics| {
       text_line_from_range(text, edges[range.start]..edges[range.end], runs, metrics)
     };
@@ -230,7 +241,7 @@ pub(super) fn wrap_collapsed_cells<'a>(
       if word_start > line_start && positions[fit] - positions[line_start] > line_width + 0.01 {
         lines.push(render(line_start..word_start, metrics));
         line_start = word_start;
-        line_width = f64::from(context.line_boxes.following.width_pt);
+        line_width = f64::from(context.line_boxes.following.wrap_width_pt);
       }
       // Move a whole word to a fresh line before breaking an overlong word.
       // Its final fragment can still share its line with the following word.
@@ -243,28 +254,11 @@ pub(super) fn wrap_collapsed_cells<'a>(
         let next = line_start + count.max(1);
         lines.push(render(line_start..next, metrics));
         line_start = next;
-        line_width = f64::from(context.line_boxes.following.width_pt);
+        line_width = f64::from(context.line_boxes.following.wrap_width_pt);
       }
       word_start = word_end;
     }
     lines.push(render(line_start..word_start, metrics));
-    offset += paragraph.len();
-    if hard_break {
-      // Keep CRLF together, as on the regular DrawingML token path.
-      offset += if text[offset..].starts_with("\r\n") {
-        2
-      } else {
-        text[offset..].chars().next()?.len_utf8()
-      };
-    }
-  }
-  if text.ends_with(['\r', '\n', '\u{2028}', '\u{2029}']) {
-    lines.push(text_line_from_range(
-      text,
-      text.len()..text.len(),
-      runs,
-      metrics,
-    ));
   }
   Some(lines)
 }

@@ -1,6 +1,7 @@
 use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2012_chart as c15;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
+use ooxmlsdk::schemas::schemas_openxmlformats_org_office_document_2006_extended_properties as extended;
 use std::borrow::Cow;
 
 use crate::common::color_math;
@@ -33,6 +34,76 @@ pub enum ChartHostApplication {
   Presentation,
 }
 
+/// Returns up to the requested number of formatted cells. An unavailable
+/// reference returns None, while a resolved blank cell returns empty text.
+pub(crate) type ChartLabelCellText<'a> = dyn Fn(&str, usize) -> Option<Vec<String>> + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ChartModelOptions<'a> {
+  pub(crate) host: ChartHostApplication,
+  pub(crate) ui_language: Option<&'a str>,
+  pub(crate) format_locale: Option<&'a str>,
+  pub(crate) legacy_excel_defaults: bool,
+  pub(crate) label_cell_text: Option<&'a ChartLabelCellText<'a>>,
+}
+
+impl<'a> ChartModelOptions<'a> {
+  pub(crate) fn new(
+    host: ChartHostApplication,
+    ui_language: Option<&'a str>,
+    format_locale: Option<&'a str>,
+  ) -> Self {
+    Self {
+      host,
+      ui_language,
+      format_locale,
+      legacy_excel_defaults: false,
+      label_cell_text: None,
+    }
+  }
+}
+
+pub(crate) fn office_legacy_chart_defaults(
+  properties: &extended::Properties,
+  host: ChartHostApplication,
+) -> bool {
+  // Office selects its pre-2010 chart defaults from an exact producer name
+  // and a major version up to 12. PowerPoint also recognizes its own package
+  // name with the "Office" qualifier.
+  let recognized_application = match properties.application.as_deref() {
+    Some(
+      "Microsoft Office Word"
+      | "Microsoft Excel"
+      | "Microsoft PowerPoint"
+      | "Microsoft Macintosh Word"
+      | "Microsoft Macintosh Excel"
+      | "Microsoft Macintosh PowerPoint",
+    ) => true,
+    Some("Microsoft Office PowerPoint") => host == ChartHostApplication::Presentation,
+    _ => false,
+  };
+  recognized_application
+    && properties
+      .application_version
+      .as_deref()
+      .and_then(|version| version.split_once('.'))
+      .filter(|(major, minor)| {
+        (1..=2).contains(&major.len())
+          && (1..=4).contains(&minor.len())
+          && major.bytes().all(|byte| byte.is_ascii_digit())
+          && minor.bytes().all(|byte| byte.is_ascii_digit())
+      })
+      .and_then(|(major, _)| major.parse::<u8>().ok())
+      .is_some_and(|major| major <= 12)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BarSeriesInversion<'a> {
+  /// An explicit false overrides a negative fill supplied by the extension.
+  pub enabled: Option<bool>,
+  pub solid_fill: Option<&'a a::SolidFill>,
+}
+
 #[derive(Clone, Copy)]
 pub struct ChartSeriesRef<'a> {
   /// `c:ser/c:idx`, used by the classic chart-style formatting algorithm.
@@ -52,6 +123,7 @@ pub struct ChartSeriesRef<'a> {
   /// normal chart-group/series/point override semantics.
   pub data_labels_range: Option<&'a c15::DataLabelsRange>,
   pub chart_shape_properties: Option<&'a c::ChartShapeProperties>,
+  pub bar_inversion: Option<BarSeriesInversion<'a>>,
   pub data_points: &'a [c::DataPoint],
   pub marker: Option<&'a c::Marker>,
   pub smooth: Option<&'a c::Smooth>,
@@ -105,7 +177,7 @@ pub(crate) fn chart_shape_3d_cascade<'a>(
   result
 }
 
-fn chart_shape_3d_colors(
+pub(crate) fn chart_shape_3d_colors(
   shape: Option<&a::Shape3DType>,
   resolver: &impl crate::common::drawingml_image_effects::ImageEffectColorResolver,
 ) -> (
@@ -209,7 +281,11 @@ pub(crate) fn radial_chart_effects(
     .image_effects
     .as_ref()
     .or(theme.image_effects.as_ref());
-  let spatial = host == ChartHostApplication::Presentation && chart.kind == RadialChartKind::Pie3D;
+  let spatial = chart.kind == RadialChartKind::Pie3D;
+  let excel = host == ChartHostApplication::Spreadsheet;
+  let point_surfaces = spatial
+    || (excel && chart.kind == RadialChartKind::Doughnut)
+    || (host == ChartHostApplication::Presentation && chart.kind == RadialChartKind::Pie);
   let mut result = RadialChartEffects {
     point_images: Vec::with_capacity(chart.values.len()),
     shadow_support: spatial && inherited.is_some_and(|effect| effect.has_outer_shadow()),
@@ -223,14 +299,21 @@ pub(crate) fn radial_chart_effects(
       .find(|point| usize::try_from(point.index.val).ok() == Some(index))
       .and_then(|point| point.chart_shape_properties.as_deref());
     let point = chart_shape_effects_from_properties(properties, resolver);
-    if spatial {
+    if point_surfaces {
       result
         .point_3d_styles
         .push(chart_shape_3d_cascade([&point, &series, &theme]));
-      result.shadow_support |= point
-        .image_effects
-        .as_ref()
-        .is_some_and(|effect| effect.has_outer_shadow());
+    }
+    if spatial {
+      // Excel tests the series and formatted point scopes independently.
+      // Clearing only the series or only the points retains the shadow fit.
+      let point_effect = point.image_effects.as_ref().or_else(|| {
+        theme
+          .image_effects
+          .as_ref()
+          .filter(|_| excel && properties.is_some())
+      });
+      result.shadow_support |= point_effect.is_some_and(|effect| effect.has_outer_shadow());
     }
     result
       .point_images
@@ -267,6 +350,7 @@ pub struct CartesianChartGroupDecorations<'a> {
   pub first_series_index: usize,
   pub series_count: usize,
   pub axis_set_index: usize,
+  pub series_lines: Option<&'a c::SeriesLines>,
   pub drop_lines: Option<&'a c::DropLines>,
   pub high_low_lines: Option<&'a c::HighLowLines>,
   pub up_down_bars: Option<&'a c::UpDownBars>,
@@ -447,6 +531,7 @@ pub struct ClusteredColumnSeries<'a> {
   /// as preset dashes, caps, and joins; reducing it to a solid color and width
   /// during shared import loses visible chart geometry.
   pub shape_properties: Option<&'a c::ChartShapeProperties>,
+  pub bar_inversion: Option<BarSeriesInversion<'a>>,
   /// Authored point overrides retained in index form.  A `c:dPt` may carry
   /// any DrawingML fill/outline, including an explicit `a:noFill`; reducing
   /// this list to solid RGB values loses both inheritance and line paint.
@@ -527,6 +612,30 @@ pub struct ClusteredColumnSeries<'a> {
   pub error_bars: Vec<ChartErrorBars<'a>>,
 }
 
+pub(crate) fn resize_default_cartesian_categories(
+  series: &[ClusteredColumnSeries<'_>],
+  categories: &mut Vec<String>,
+) {
+  // Scatter and bubble charts use their own numeric X coordinates. On a
+  // category axis without a supplied sequence, the first caption is "1".
+  let count = if series.iter().all(|series| {
+    matches!(
+      series.kind,
+      ChartSeriesKind::Scatter | ChartSeriesKind::Bubble
+    )
+  }) {
+    0
+  } else {
+    series
+      .iter()
+      .map(|series| series.values.len())
+      .max()
+      .unwrap_or(0)
+  };
+  categories.truncate(count);
+  categories.extend((categories.len() + 1..=count).map(|index| index.to_string()));
+}
+
 #[derive(Clone, Debug)]
 pub struct ChartErrorBars<'a> {
   /// `errDir` is optional in OOXML. Excel's object model defines Y as the
@@ -556,6 +665,7 @@ pub enum ChartErrorBarValues<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClusteredColumnDataLabel<'a> {
   pub point_index: usize,
+  pub show_legend_key: bool,
   pub text: String,
   /// Logical data-label fields in Office's authored order. Office paints
   /// these as separate text runs, which matters when a worksheet page
@@ -575,12 +685,12 @@ pub struct ClusteredColumnDataLabel<'a> {
   /// chart model.
   pub rich_text_runs: Vec<ChartDataLabelTextRun<'a>>,
   pub value_format_code: Option<&'a str>,
+  pub value_format_source_linked: bool,
   pub separator: &'a str,
   pub position: c::DataLabelPositionValues,
   /// True when c:dLblPos was authored at chart-group, series, or point level.
   pub position_explicit: bool,
-  /// Individual `c:dLbl/c:layout/c:manualLayout` position. Group and series
-  /// `c:dLbls` do not own this rectangle.
+  /// Individual label position from `c:layout` or its `c15:layout` fallback.
   pub layout: Option<ChartManualLayout>,
   /// Office 2013 `c15:layout` state. Unlike the compatibility `c:layout`, its
   /// manual layout can retain only `w`/`h`; PowerPoint uses those dimensions
@@ -598,6 +708,9 @@ pub struct ClusteredColumnDataLabel<'a> {
   /// Resolved c:dLbls/c:dLbl shape properties after applying Office's
   /// chart-group < series < point override hierarchy.
   pub shape_properties: Option<&'a c::ChartShapeProperties>,
+  /// Label geometry is stored in the Office 2013 shape extension. Fill
+  /// and stroke can still come from the classic label shape properties.
+  pub preset_geometry: Option<&'a a::PresetGeometry>,
   /// Office 2013's c15:showLeaderLines enables custom-position connectors
   /// for Cartesian charts. The classic switch applies only to radial charts
   /// (MS-OI29500 21.2.2.183), so it must not enable these connectors.
@@ -614,6 +727,17 @@ impl ClusteredColumnDataLabel<'_> {
       return;
     };
     *component = name.to_string();
+    self.text = self.text_components.join(self.separator);
+  }
+
+  pub(crate) fn format_value_component(&mut self, value: f64, code: Option<&str>) {
+    let Some(component) = self
+      .value_component_index
+      .and_then(|index| self.text_components.get_mut(index))
+    else {
+      return;
+    };
+    *component = format_chart_number(value, code);
     self.text = self.text_components.join(self.separator);
   }
 }
@@ -666,6 +790,8 @@ pub struct ClusteredColumnChart<'a> {
   /// includes the resulting generated label shape in automatic axis scaling.
   pub default_text_body_properties: Option<&'a a::BodyProperties>,
   pub title: Option<ChartTitleText>,
+  /// Authored title paragraphs and soft line breaks for measured text layout.
+  pub title_rich_text: Option<&'a c::RichText>,
   pub title_overlay: bool,
   /// Authored outer extents also constrain manual title placement; they do
   /// not resize its fitted text or change the wrapping limit.
@@ -706,6 +832,7 @@ pub struct ClusteredColumnChart<'a> {
   /// Grouped category-axis labels retained independently from the flat
   /// projection above. This is populated only for `c:multiLvlStrCache`.
   pub category_hierarchy: Option<ChartCategoryHierarchy>,
+  pub pivot_source: Option<&'a c::PivotSource>,
   /// Numeric category coordinates retained for a date axis. String
   /// formatting alone loses the spacing and major-unit rhythm Office uses.
   pub category_axis_values: Vec<Option<f64>>,
@@ -739,15 +866,16 @@ pub struct ClusteredColumnChart<'a> {
   /// so retaining the source `a:bodyPr` is the only way to preserve wrapping,
   /// clipping, ellipsis, insets, and anchoring through that generated layer.
   pub legend_text_body_properties: Option<&'a a::BodyProperties>,
-  /// A single cartesian series with c:varyColors enabled exposes one legend
-  /// entry per data point. Office ignores varyColors when multiple series are
-  /// present (MS-OI29500 §21.2.2.227).
+  /// Automatic point colors from c:varyColors in a single cartesian series
+  /// (MS-OI29500 §21.2.2.227).
   pub vary_colors_by_point: bool,
+  /// A single series can have point legend entries with its authored colors.
+  pub legend_by_point: bool,
   pub visible_legend_indices: Vec<usize>,
   /// Zero-based indices of application legend entries suppressed by
-  /// `c:legendEntry/c:delete`. For an ordinary cartesian chart the logical
-  /// entry stream is each series followed by that series' trendlines; a
-  /// vary-colors series contributes its point entries before its trendlines.
+  /// `c:legendEntry/c:delete`. Each host resolves these against its legend
+  /// order. A vary-colors series contributes its point entries before its
+  /// trendlines.
   pub deleted_legend_entry_indices: Vec<usize>,
   pub legend_layout: Option<ChartManualLayout>,
   pub plot_layout: Option<ChartManualLayout>,
@@ -831,6 +959,8 @@ pub struct PieChartModel<'a> {
   /// resolves its individual labels to Center.
   pub data_label_default_position: Option<c::DataLabelPositionValues>,
   pub data_labels: Vec<ClusteredColumnDataLabel<'a>>,
+  /// Explicitly deleted point labels still occupy slots in pie label fitting.
+  pub deleted_point_label_count: usize,
   pub data_label_text_properties: Option<&'a c::TextProperties>,
   pub show_leader_lines: bool,
   /// Authored paint for radial-chart leader lines.  This is independent of
@@ -930,8 +1060,8 @@ pub fn clustered_column_chart_for_ui_language<'a>(
   chart_space: &'a c::ChartSpace,
   ui_language: Option<&str>,
 ) -> Option<ClusteredColumnChart<'a>> {
-  let category_axis_values = chart_numeric_category_values(chart_space);
-  let category_number_format_code = chart_numeric_category_format_code(chart_space);
+  let (category_axis_values, category_number_format_code) =
+    chart_numeric_categories(chart_space, ChartHostApplication::Spreadsheet);
   let bar_chart = chart_space
     .chart
     .plot_area
@@ -1002,22 +1132,28 @@ pub fn clustered_column_chart_for_ui_language<'a>(
         categories: &label_categories,
         values: &values,
         bubble_sizes: None,
-        data_labels_range: &data_labels_range_values(series_ref.data_labels_range),
+        data_labels_range: series_ref.data_labels_range,
       },
       DataLabelDefaults {
         value_format_code: series_number_format_code(series_ref),
         position: c::DataLabelPositionValues::OutsideEnd,
-        supports_percent: false,
+        radial_kind: None,
+        prefer_classic_position: false,
+        inherit_series_shape_for_individual_labels: true,
+        individual_defaults: IndividualDataLabelDefaults::Inherit,
         separator: ", ",
       },
       ChartHostApplication::Spreadsheet,
-    );
+      None,
+    )
+    .labels;
     series.push(ClusteredColumnSeries {
       formatting_index: series_ref.formatting_index,
       name,
       has_explicit_name: series_ref.series_text.is_some(),
       has_nonempty_explicit_name: explicit_name.is_some(),
       shape_properties: series_ref.chart_shape_properties,
+      bar_inversion: series_ref.bar_inversion,
       data_points: &source.data_point,
       name_formula: series_name_formula(series_ref),
       category_formula: series_category_formula(series_ref),
@@ -1060,26 +1196,8 @@ pub fn clustered_column_chart_for_ui_language<'a>(
   }
 
   let has_explicit_categories = !categories.is_empty();
-  if categories.is_empty()
-    && series.iter().any(|series| {
-      !matches!(
-        series.kind,
-        ChartSeriesKind::Scatter | ChartSeriesKind::Bubble
-      )
-    })
-  {
-    let category_count = series
-      .iter()
-      .map(|series| series.values.len())
-      .max()
-      .unwrap_or(0);
-    // LibreOffice VCartesianAxis::getTextLabelString treats a category axis
-    // without an explicit category sequence as a numeric axis. Its first
-    // category is tick value 1.0, so the visible labels are 1, 2, ... rather
-    // than cached series values or an empty label band.
-    categories = (1..=category_count)
-      .map(|index| index.to_string())
-      .collect();
+  if !has_explicit_categories {
+    resize_default_cartesian_categories(&series, &mut categories);
   }
 
   let title = chart_title_text(&chart_space.chart);
@@ -1161,6 +1279,7 @@ pub fn clustered_column_chart_for_ui_language<'a>(
       .as_deref()
       .map(|properties| properties.body_properties.as_ref()),
     title,
+    title_rich_text: chart_title_rich_text(chart_space.chart.title.as_deref()),
     title_overlay: chart_space
       .chart
       .title
@@ -1192,6 +1311,7 @@ pub fn clustered_column_chart_for_ui_language<'a>(
     additional_axis_titles: Vec::new(),
     categories,
     category_hierarchy,
+    pivot_source: chart_space.pivot_source.as_deref(),
     category_axis_values,
     category_number_format_code,
     date_1904: chart_uses_1904_date_system(chart_space),
@@ -1240,6 +1360,7 @@ pub fn clustered_column_chart_for_ui_language<'a>(
       .and_then(|legend| legend.text_properties.as_deref())
       .map(|properties| properties.body_properties.as_ref()),
     vary_colors_by_point,
+    legend_by_point: vary_colors_by_point,
     visible_legend_indices: visible_series_legend_indices(
       chart_space.chart.legend.as_deref(),
       legend_entry_count,
@@ -1278,6 +1399,38 @@ fn plot_area_choice_axis_ids(choice: &c::PlotAreaChoice) -> Option<&[c::AxisId]>
     | c::PlotAreaChoice::DoughnutChart(_)
     | c::PlotAreaChoice::OfPieChart(_) => None,
   }
+}
+
+fn cartesian_axis_id_sets(plot: &c::PlotArea, host: ChartHostApplication) -> Vec<Vec<i32>> {
+  let mut sets: Vec<Vec<i32>> = Vec::new();
+  for ids in plot
+    .plot_area_choice1
+    .iter()
+    .filter_map(plot_area_choice_axis_ids)
+  {
+    if !sets
+      .iter()
+      .any(|set| set.iter().copied().eq(ids.iter().map(|axis| axis.val)))
+    {
+      sets.push(ids.iter().map(|axis| axis.val).collect());
+    }
+  }
+  if host == ChartHostApplication::Spreadsheet && sets.len() > 1 {
+    // Excel orders the numeric axes by their own declarations. Moving a
+    // category axis within an interleaved list does not move its value-axis
+    // definition. The crossAx IDs still bind the plotted coordinate spaces.
+    sets.sort_by_key(|ids| {
+      plot
+        .plot_area_choice2
+        .iter()
+        .position(|axis| {
+          matches!(axis, c::PlotAreaChoice2::ValueAxis(value)
+          if ids.get(1) == Some(&value.axis_id.val))
+        })
+        .unwrap_or(usize::MAX)
+    });
+  }
+  sets
 }
 
 fn cartesian_axis_sets<'a>(
@@ -1392,7 +1545,7 @@ fn category_axis_is_visible(axis: &c::CategoryAxis) -> bool {
     .is_none_or(|delete| delete.val.is_some_and(|value| !value.as_bool()))
 }
 
-fn date_axis_is_visible(axis: &c::DateAxis) -> bool {
+pub(crate) fn date_axis_is_visible(axis: &c::DateAxis) -> bool {
   axis
     .delete
     .as_ref()
@@ -1425,11 +1578,8 @@ fn apply_axis_display_units_to_data_labels(
   fallback_value_axis: Option<&c::ValueAxis>,
 ) {
   for series in series {
-    let axis = axis_sets
-      .get(series.axis_set_index)
-      .and_then(|set| set.vertical_value_axis)
-      .or(fallback_value_axis);
-    let display_unit = axis.map_or(1.0, value_axis_display_unit);
+    let display_unit =
+      series_value_display_unit(axis_sets, fallback_value_axis, series.axis_set_index);
     if !display_unit.is_finite()
       || display_unit <= 0.0
       || (display_unit - 1.0).abs() <= f64::EPSILON
@@ -1437,19 +1587,24 @@ fn apply_axis_display_units_to_data_labels(
       continue;
     }
     for label in &mut series.data_labels {
-      let Some(component_index) = label.value_component_index else {
-        continue;
-      };
       let Some(value) = series.values.get(label.point_index).copied().flatten() else {
         continue;
       };
-      let Some(component) = label.text_components.get_mut(component_index) else {
-        continue;
-      };
-      *component = format_chart_number(value / display_unit, label.value_format_code);
-      label.text = label.text_components.join(label.separator);
+      label.format_value_component(value / display_unit, label.value_format_code);
     }
   }
+}
+
+pub(crate) fn series_value_display_unit(
+  axis_sets: &[CartesianAxisSet<'_>],
+  fallback_value_axis: Option<&c::ValueAxis>,
+  axis_set_index: usize,
+) -> f64 {
+  axis_sets
+    .get(axis_set_index)
+    .and_then(|set| set.vertical_value_axis)
+    .or(fallback_value_axis)
+    .map_or(1.0, value_axis_display_unit)
 }
 
 pub fn cartesian_chart_for_ui_language<'a>(
@@ -1521,30 +1676,57 @@ pub fn cartesian_chart_for_host_locales<'a>(
   ui_language: Option<&str>,
   format_locale: Option<&str>,
 ) -> Option<ClusteredColumnChart<'a>> {
-  let category_axis_values = chart_numeric_category_values(chart_space);
-  let category_number_format_code = chart_numeric_category_format_code(chart_space);
+  import_cartesian_chart(
+    chart_space,
+    ChartModelOptions::new(host, ui_language, format_locale),
+    |_| {},
+  )
+}
+
+pub(crate) fn cartesian_chart_with_plot_groups<'a>(
+  chart_space: &'a c::ChartSpace,
+  options: ChartModelOptions<'_>,
+) -> Option<(ClusteredColumnChart<'a>, Vec<std::ops::Range<usize>>)> {
+  let mut plot_groups = Vec::new();
+  let chart = import_cartesian_chart(chart_space, options, |group| plot_groups.push(group))?;
+  Some((chart, plot_groups))
+}
+
+fn import_cartesian_chart<'a>(
+  chart_space: &'a c::ChartSpace,
+  options: ChartModelOptions<'_>,
+  mut record_plot_group: impl FnMut(std::ops::Range<usize>),
+) -> Option<ClusteredColumnChart<'a>> {
+  let ChartModelOptions {
+    host,
+    ui_language,
+    format_locale,
+    legacy_excel_defaults,
+    ..
+  } = options;
+  let (category_axis_values, category_number_format_code) =
+    chart_numeric_categories(chart_space, host);
   let mut series = Vec::new();
   let mut categories = Vec::new();
   let mut category_hierarchy = None;
   let mut gap_width_percent = 150.0;
   let mut overlap_percent = 0.0;
   let mut vary_colors_requested = false;
-  let mut axis_id_sets = Vec::<Vec<i32>>::new();
+  let axis_id_sets = cartesian_axis_id_sets(&chart_space.chart.plot_area, host);
   let mut surface_groups = Vec::new();
   let mut group_decorations = Vec::new();
   let mut bubble_group_count = 0usize;
 
   for choice in &chart_space.chart.plot_area.plot_area_choice1 {
+    let group_start = series.len();
     let axis_set_index = plot_area_choice_axis_ids(choice)
-      .map(|axes| axes.iter().map(|axis| axis.val).collect::<Vec<_>>())
-      .map(|axis_ids| {
-        axis_id_sets
-          .iter()
-          .position(|candidate| *candidate == axis_ids)
-          .unwrap_or_else(|| {
-            axis_id_sets.push(axis_ids);
-            axis_id_sets.len() - 1
-          })
+      .and_then(|axis_ids| {
+        axis_id_sets.iter().position(|candidate| {
+          candidate
+            .iter()
+            .copied()
+            .eq(axis_ids.iter().map(|axis| axis.val))
+        })
       })
       .unwrap_or_default();
     match choice {
@@ -1561,7 +1743,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         push_cartesian_group_decorations(
           &mut group_decorations,
@@ -1586,7 +1768,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             true,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         let gap_depth_percent = chart
           .gap_depth
@@ -1619,7 +1801,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         // [MS-OI29500] specifies that Office ignores lineChart/c:marker.
         // Marker omission at series scope is `auto`; an explicit series
@@ -1644,7 +1826,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
           chart.data_labels.as_deref(),
           (ChartSeriesKind::Line, grouping(Some(&chart.grouping)), true),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         let gap_depth_percent = chart
           .gap_depth
@@ -1673,7 +1855,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
           chart.data_labels.as_deref(),
           (ChartSeriesKind::Stock, ChartSeriesGrouping::Standard, false),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         push_cartesian_group_decorations(
           &mut group_decorations,
@@ -1694,7 +1876,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
           chart.data_labels.as_deref(),
           (ChartSeriesKind::Radar, ChartSeriesGrouping::Standard, false),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         match chart.radar_style.val {
           c::RadarStyleValues::Marker => {
@@ -1721,7 +1903,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         let style = chart
           .scatter_style
@@ -1744,10 +1926,15 @@ pub fn cartesian_chart_for_host_locales<'a>(
         }
       }
       c::PlotAreaChoice::BarChart(chart) => {
-        vary_colors_requested |= chart
-          .vary_colors
-          .as_ref()
-          .is_some_and(|vary| vary.val.is_none_or(|value| value.as_bool()));
+        // Excel 2010 and later default an omitted or empty varyColors to
+        // true. Older workbook versions require an explicit true.
+        let excel = host == ChartHostApplication::Spreadsheet;
+        let vary_by_default = excel && !legacy_excel_defaults;
+        vary_colors_requested |= chart.vary_colors.as_ref().map_or(vary_by_default, |vary| {
+          vary
+            .val
+            .map_or(!excel || vary_by_default, |value| value.as_bool())
+        });
         gap_width_percent = f64::from(
           chart
             .gap_width
@@ -1777,8 +1964,26 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
+        if let Some(lines) = chart.series_lines.first()
+          && series.get(group_start).is_some_and(|s| {
+            matches!(
+              s.grouping,
+              ChartSeriesGrouping::Stacked | ChartSeriesGrouping::PercentStacked
+            )
+          })
+        {
+          group_decorations.push(CartesianChartGroupDecorations {
+            first_series_index: group_start,
+            series_count: series.len() - group_start,
+            axis_set_index,
+            series_lines: Some(lines),
+            drop_lines: None,
+            high_low_lines: None,
+            up_down_bars: None,
+          });
+        }
       }
       c::PlotAreaChoice::Bar3DChart(chart) => {
         vary_colors_requested |= chart
@@ -1792,11 +1997,24 @@ pub fn cartesian_chart_for_host_locales<'a>(
             .and_then(|gap| gap.val)
             .unwrap_or(150),
         );
+        let group_shape = chart
+          .shape
+          .as_ref()
+          .and_then(|shape| shape.val)
+          .unwrap_or(c::ShapeValues::Box);
         let first_series = series.len();
         append_cartesian_series(
           &mut series,
           (&mut categories, &mut category_hierarchy),
-          chart.bar_chart_series.iter().map(bar_series_ref),
+          chart
+            .bar_chart_series
+            .iter()
+            .map(|series| CartesianSeriesSource {
+              series: bar_series_ref(series),
+              shape_3d: series.shape.as_ref().map_or(group_shape, |shape| {
+                shape.val.unwrap_or(c::ShapeValues::Box)
+              }),
+            }),
           chart.data_labels.as_deref(),
           (
             if chart.bar_direction.val == c::BarDirectionValues::Bar {
@@ -1808,13 +2026,8 @@ pub fn cartesian_chart_for_host_locales<'a>(
             true,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
-        let shape = chart
-          .shape
-          .as_ref()
-          .and_then(|shape| shape.val)
-          .unwrap_or(c::ShapeValues::Box);
         let gap_depth_percent = f64::from(
           chart
             .gap_depth
@@ -1823,7 +2036,6 @@ pub fn cartesian_chart_for_host_locales<'a>(
             .unwrap_or(150),
         );
         for series in &mut series[first_series..] {
-          series.shape_3d = shape;
           series.gap_depth_percent = gap_depth_percent;
         }
       }
@@ -1840,7 +2052,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         surface_groups.push(SurfaceChartGroup {
           first_series_index,
@@ -1868,7 +2080,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             true,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         surface_groups.push(SurfaceChartGroup {
           first_series_index,
@@ -1896,7 +2108,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
             false,
           ),
           axis_set_index,
-          (host, ui_language),
+          options,
         );
         let group_bubble_3d = chart
           .bubble3_d
@@ -1935,28 +2147,17 @@ pub fn cartesian_chart_for_host_locales<'a>(
       | c::PlotAreaChoice::DoughnutChart(_)
       | c::PlotAreaChoice::OfPieChart(_) => {}
     }
+    if group_start < series.len() {
+      record_plot_group(group_start..series.len());
+    }
   }
 
   if series.is_empty() {
     return None;
   }
   let has_explicit_categories = !categories.is_empty();
-  if categories.is_empty()
-    && series.iter().any(|series| {
-      !matches!(
-        series.kind,
-        ChartSeriesKind::Scatter | ChartSeriesKind::Bubble
-      )
-    })
-  {
-    let category_count = series
-      .iter()
-      .map(|series| series.values.len())
-      .max()
-      .unwrap_or(0);
-    categories = (1..=category_count)
-      .map(|index| index.to_string())
-      .collect();
+  if !has_explicit_categories {
+    resize_default_cartesian_categories(&series, &mut categories);
   }
 
   let value_axes = chart_space
@@ -1983,6 +2184,16 @@ pub fn cartesian_chart_for_host_locales<'a>(
     .and_then(|set| set.vertical_value_axis)
     .or(value_axis);
   apply_axis_display_units_to_data_labels(&mut series, &axis_sets, value_axis);
+  // Excel centers categorical 3-D bars and columns within their slots even
+  // when the crossing value axis specifies midCat.
+  let category_axis_shifted = (host == ChartHostApplication::Spreadsheet
+    && category_axis.is_some()
+    && series.iter().all(|series| {
+      series.is_3d && matches!(series.kind, ChartSeriesKind::Bar | ChartSeriesKind::Column)
+    }))
+    || category_crossing_value_axis
+      .and_then(|axis| axis.cross_between.as_ref())
+      .is_none_or(|cross_between| cross_between.val == c::CrossBetweenValues::Between);
   let category_axis_title_source = category_axis
     .and_then(|axis| axis.title.as_deref())
     .or_else(|| date_axis.and_then(|axis| axis.title.as_deref()))
@@ -2020,6 +2231,9 @@ pub fn cartesian_chart_for_host_locales<'a>(
                 .as_deref()
                 .map(|title| (title, axis.axis_position.val))
             })
+          })
+          .filter(|(title, _)| {
+            category_axis_title_source.is_none_or(|primary| !std::ptr::eq(primary, *title))
           })
           .and_then(|(title, position)| {
             additional_axis_title(
@@ -2083,7 +2297,14 @@ pub fn cartesian_chart_for_host_locales<'a>(
   }
   let series_count = series.len();
   let vary_colors_by_point = vary_colors_requested && series_count == 1;
-  let legend_entry_count = if vary_colors_by_point {
+  // Excel enumerates category keys when a single 3-D bar or column series
+  // has point overrides. The group can still report VaryByCategories=false.
+  let legend_by_point = vary_colors_by_point
+    || (host == ChartHostApplication::Spreadsheet
+      && matches!(series.as_slice(), [series] if series.is_3d
+        && matches!(series.kind, ChartSeriesKind::Bar | ChartSeriesKind::Column)
+        && !series.data_points.is_empty()));
+  let legend_entry_count = if legend_by_point {
     categories.len()
   } else {
     series_count
@@ -2099,7 +2320,13 @@ pub fn cartesian_chart_for_host_locales<'a>(
     .any(|series| series.is_3d)
     .then(|| chart_3d_view(&chart_space.chart));
 
-  let title = if host == ChartHostApplication::Presentation
+  let title = if host == ChartHostApplication::Spreadsheet {
+    let named_series = match series.as_slice() {
+      [only] if only.has_explicit_name => Some(only.name.as_str()),
+      _ => None,
+    };
+    excel_chart_title(&chart_space.chart, named_series)
+  } else if host == ChartHostApplication::Presentation
     && (chart_space.chart.title.is_none()
       || has_powerpoint_automatic_title_placeholder(&chart_space.chart))
   {
@@ -2146,14 +2373,21 @@ pub fn cartesian_chart_for_host_locales<'a>(
         None
       }
     }),
-    title_overlay: chart_space.chart.title.as_deref().is_some_and(|title| {
-      title
-        .overlay
-        .as_ref()
-        .map_or(host == ChartHostApplication::Presentation, |overlay| {
-          overlay.val.is_none_or(|value| value.as_bool())
-        })
-    }),
+    title_rich_text: chart_title_rich_text(chart_space.chart.title.as_deref()),
+    title_overlay: chart_space
+      .chart
+      .title
+      .as_deref()
+      .and_then(|title| title.overlay.as_ref())
+      .is_some_and(|overlay| {
+        // PowerPoint reserves the title band when the overlay is absent,
+        // empty, or disabled. Only an explicit true overlaps the plot.
+        overlay
+          .val
+          .map_or(host != ChartHostApplication::Presentation, |value| {
+            value.as_bool()
+          })
+      }),
     title_layout: chart_title_layout(&chart_space.chart),
     title_text_body_properties: chart_title_body_properties(&chart_space.chart),
     title_layout_container_present: chart_space
@@ -2175,6 +2409,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
     additional_axis_titles,
     categories,
     category_hierarchy,
+    pivot_source: chart_space.pivot_source.as_deref(),
     category_axis_values,
     category_number_format_code,
     date_1904: chart_uses_1904_date_system(chart_space),
@@ -2191,9 +2426,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
       .or_else(|| date_axis.and_then(|axis| axis.scaling.orientation.as_ref()))
       .and_then(|orientation| orientation.val)
       == Some(c::OrientationValues::MaxMin),
-    category_axis_shifted: category_crossing_value_axis
-      .and_then(|axis| axis.cross_between.as_ref())
-      .is_none_or(|cross_between| cross_between.val == c::CrossBetweenValues::Between),
+    category_axis_shifted,
     value_axis,
     axis_sets,
     view_3d,
@@ -2215,6 +2448,7 @@ pub fn cartesian_chart_for_host_locales<'a>(
       .and_then(|legend| legend.text_properties.as_deref())
       .map(|properties| properties.body_properties.as_ref()),
     vary_colors_by_point,
+    legend_by_point,
     visible_legend_indices: visible_series_legend_indices(
       chart_space.chart.legend.as_deref(),
       legend_entry_count,
@@ -2252,7 +2486,8 @@ pub(crate) fn chart_has_rounded_corners(
   host: ChartHostApplication,
 ) -> bool {
   // Excel and PowerPoint apply the schema default true to an empty element.
-  // Word requires an explicit true. All three use square corners if absent.
+  // Word requires explicit true. Workbook compatibility supplies Excel's
+  // fallback for an omitted element during worksheet rendering.
   chart_space.rounded_corners.as_ref().is_some_and(|corners| {
     corners
       .val
@@ -2346,6 +2581,13 @@ pub(crate) enum AutomaticChartColorTransform {
   Shade(i32),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AutomaticChartColorRange {
+  IndicesThrough(usize),
+  WordIndicesThrough(usize),
+  WorksheetFormattingSlots(usize),
+}
+
 /// Resolves the automatic series/data-point color defined by the classic
 /// chart styles 1..=48.
 ///
@@ -2362,15 +2604,11 @@ pub(crate) enum AutomaticChartColorTransform {
 pub(crate) fn automatic_chart_series_color(
   chart_style_id: u8,
   formatting_index: usize,
-  maximum_formatting_index: usize,
+  range: AutomaticChartColorRange,
   mut resolve_scheme: impl FnMut(a::SchemeColorValues) -> Option<RgbColor>,
 ) -> Option<RgbColor> {
-  let (scheme, transforms) = automatic_chart_color_components(
-    chart_style_id,
-    formatting_index,
-    maximum_formatting_index,
-    false,
-  );
+  let (scheme, transforms) =
+    automatic_chart_color_components(chart_style_id, formatting_index, range);
   let mut color = resolve_scheme(scheme)?;
   for transform in transforms.into_iter().flatten() {
     color = apply_automatic_chart_color_transform(color, transform);
@@ -2381,8 +2619,7 @@ pub(crate) fn automatic_chart_series_color(
 pub(crate) fn automatic_chart_color_components(
   chart_style_id: u8,
   formatting_index: usize,
-  maximum_formatting_index: usize,
-  whole_percent: bool,
+  range: AutomaticChartColorRange,
 ) -> (
   a::SchemeColorValues,
   [Option<AutomaticChartColorTransform>; 2],
@@ -2404,6 +2641,12 @@ pub(crate) fn automatic_chart_color_components(
       } else {
         PATTERN_1_TINTS[pattern_index]
       };
+      let tint = if matches!(range, AutomaticChartColorRange::WorksheetFormattingSlots(_)) {
+        // Excel selects the base neutral tints in whole percent steps.
+        tint / 1_000 * 1_000
+      } else {
+        tint
+      };
       (
         a::SchemeColorValues::Dark1,
         Some(AutomaticChartColorTransform::Tint(tint)),
@@ -2424,11 +2667,26 @@ pub(crate) fn automatic_chart_color_components(
     _ => unreachable!(),
   };
 
+  let (maximum_formatting_index, whole_percent) = match range {
+    AutomaticChartColorRange::IndicesThrough(maximum) => (maximum, false),
+    AutomaticChartColorRange::WordIndicesThrough(maximum) => (maximum, true),
+    // Excel reserves the next cycle of a patterned palette as soon as
+    // the number of formatting slots reaches a multiple of its width.
+    // A single-accent palette uses the highest formatting index instead.
+    AutomaticChartColorRange::WorksheetFormattingSlots(count) => {
+      let maximum = if pattern_length == 1 {
+        count.saturating_sub(1)
+      } else {
+        count
+      };
+      (maximum, true)
+    }
+  };
   let cycle_index = formatting_index / pattern_length;
   let maximum_cycle_index = maximum_formatting_index.max(formatting_index) / pattern_length;
-  // Word selects an integer step on its 140-percent ramp before shifting
-  // the origin by 70. Two series use -24% and +23%. Word's 2/3/4/6-series
-  // controls retain the transform through subsequent gradient-stop modifiers.
+  // Word and Excel select an integer step on the 140-percent ramp before
+  // shifting the origin by 70. Two cycles use -24% and +23%. This transform
+  // can compose with gradient-stop modifiers.
   let position = (cycle_index as f64 + 1.0) * 140.0 / (maximum_cycle_index as f64 + 2.0);
   let shade_or_tint = ((if whole_percent {
     position.floor()
@@ -2450,7 +2708,7 @@ pub(crate) fn automatic_chart_color_components(
   (scheme, [base_transform, transform])
 }
 
-fn chart_accent_scheme_color(index: usize) -> a::SchemeColorValues {
+pub(crate) fn chart_accent_scheme_color(index: usize) -> a::SchemeColorValues {
   [
     a::SchemeColorValues::Accent1,
     a::SchemeColorValues::Accent2,
@@ -2490,16 +2748,35 @@ pub(crate) fn automatic_linear_series_line_width_scale(chart_space: &c::ChartSpa
   }
 }
 
+struct CartesianSeriesSource<'a> {
+  series: ChartSeriesRef<'a>,
+  shape_3d: c::ShapeValues,
+}
+
+impl<'a> From<ChartSeriesRef<'a>> for CartesianSeriesSource<'a> {
+  fn from(series: ChartSeriesRef<'a>) -> Self {
+    Self {
+      series,
+      shape_3d: c::ShapeValues::Box,
+    }
+  }
+}
+
 fn append_cartesian_series<'a>(
   target: &mut Vec<ClusteredColumnSeries<'a>>,
   category_state: (&mut Vec<String>, &mut Option<ChartCategoryHierarchy>),
-  sources: impl Iterator<Item = ChartSeriesRef<'a>>,
+  sources: impl Iterator<Item: Into<CartesianSeriesSource<'a>>>,
   chart_group_labels: Option<&'a c::DataLabels>,
   series_spec: (ChartSeriesKind, ChartSeriesGrouping, bool),
   axis_set_index: usize,
-  host_locale: (ChartHostApplication, Option<&str>),
+  options: ChartModelOptions<'_>,
 ) {
-  let (host, ui_language) = host_locale;
+  let ChartModelOptions {
+    host,
+    ui_language,
+    label_cell_text,
+    ..
+  } = options;
   let (categories, category_hierarchy) = category_state;
   let (kind, grouping, is_3d) = series_spec;
   let series_prefix = matches!(
@@ -2507,15 +2784,18 @@ fn append_cartesian_series<'a>(
     ChartHostApplication::Wordprocessing | ChartHostApplication::Presentation
   )
   .then(|| crate::localization::office_chart_series_prefix(ui_language));
-  for source in sources {
+  for entry in sources {
+    let CartesianSeriesSource {
+      series: source,
+      shape_3d,
+    } = entry.into();
+    if host == ChartHostApplication::Presentation && series_has_uncached_numeric_reference(source) {
+      continue;
+    }
     let series_index = target.len() + 1;
     let explicit_name = source.series_text.map(|text| {
-      // PowerPoint measures a literal space in the legend. A missing cache
-      // reserves only the key, while a space adds its glyph advance.
-      if host == ChartHostApplication::Presentation
-        && let Some(c::SeriesTextChoice::NumericValue(value)) = text.series_text_choice.as_ref()
-      {
-        value.to_string()
+      if host == ChartHostApplication::Presentation {
+        powerpoint_series_text_value(text)
       } else {
         series_text_value(text)
       }
@@ -2528,7 +2808,7 @@ fn append_cartesian_series<'a>(
       // Missing c:tx instead uses a UI prefix and the stable c:idx + 1,
       // independently of display order. Resolve it before data-label text.
       (Some(_), Some(name)) => name,
-      (Some(prefix), None) => format!("{prefix}{}", source.formatting_index as u64 + 1),
+      (Some(prefix), None) => numbered_office_series_title(prefix, source.formatting_index),
       (None, Some(name)) if !name.is_empty() => name,
       (None, _) => default_series_label(source, series_index, ui_language),
     };
@@ -2562,6 +2842,7 @@ fn append_cartesian_series<'a>(
       has_explicit_name: source.series_text.is_some(),
       has_nonempty_explicit_name,
       shape_properties: source.chart_shape_properties,
+      bar_inversion: source.bar_inversion,
       data_points: source.data_points,
       name_formula: series_name_formula(source),
       category_formula: series_category_formula(source),
@@ -2596,23 +2877,35 @@ fn append_cartesian_series<'a>(
           categories: &label_categories,
           values: &values,
           bubble_sizes: (!bubble_sizes.is_empty()).then_some(bubble_sizes.as_slice()),
-          data_labels_range: &data_labels_range_values(source.data_labels_range),
+          data_labels_range: source.data_labels_range,
         },
         DataLabelDefaults {
           value_format_code: series_number_format_code(source),
           position: default_data_label_position(kind, grouping),
-          supports_percent: false,
+          radial_kind: None,
+          prefer_classic_position: kind == ChartSeriesKind::Line && !is_3d,
+          inherit_series_shape_for_individual_labels: host != ChartHostApplication::Presentation,
+          individual_defaults: if host == ChartHostApplication::Presentation
+            && kind == ChartSeriesKind::Line
+            && !is_3d
+          {
+            IndividualDataLabelDefaults::PositionAndText
+          } else {
+            IndividualDataLabelDefaults::Inherit
+          },
           separator: ", ",
         },
         host,
-      ),
+        label_cell_text,
+      )
+      .labels,
       axis_set_index,
       values,
       number_format_code: series_number_format_code(source),
       kind,
       grouping,
       is_3d,
-      shape_3d: c::ShapeValues::Box,
+      shape_3d,
       gap_depth_percent: 150.0,
       smooth: source
         .smooth
@@ -2653,6 +2946,7 @@ fn push_cartesian_group_decorations<'a>(
     first_series_index,
     series_count,
     axis_set_index,
+    series_lines: None,
     drop_lines,
     high_low_lines,
     up_down_bars,
@@ -2977,7 +3271,7 @@ fn chart_manual_layout(manual: &c::ManualLayout) -> Option<ChartManualLayout> {
 /// MS-OI29500 §21.2.2.78/229 ignores `h` and `w` for fitting and
 /// §21.2.2.104 requires `x` and `y` together. Main chart titles additionally
 /// retain authored outer extents for their position clamp in chart_title_layout.
-fn chart_text_layout(layout: Option<&c::Layout>) -> Option<ChartManualLayout> {
+pub(crate) fn chart_text_layout(layout: Option<&c::Layout>) -> Option<ChartManualLayout> {
   chart_manual_text_layout(layout?.manual_layout.as_deref()?)
 }
 
@@ -3002,64 +3296,79 @@ fn chart_manual_text_layout(manual: &c::ManualLayout) -> Option<ChartManualLayou
 }
 
 fn data_label_text_layout(
-  label: &c::DataLabel,
-  legacy_layout: Option<&c::Layout>,
+  classic_layout: Option<&c::Layout>,
+  extension_layout: Option<&c15::Layout>,
   host: ChartHostApplication,
+  prefer_classic_position: bool,
 ) -> Option<ChartManualLayout> {
   // Word's classic pie formatter uses c:layout for the position, including
   // alongside an empty or conflicting c15:layout. Native extension removal,
   // zero and negative c15-coordinate controls all preserve the legacy box.
   // c15 text-frame dimensions have a separate owner below.
   if host == ChartHostApplication::Wordprocessing {
-    return chart_text_layout(legacy_layout);
+    return chart_text_layout(classic_layout);
   }
-  // Office 2013 introduced c15:layout specifically for a data label or its
-  // parent dLbls object. PowerPoint's empty extension means automatic
-  // placement and supersedes a compatibility c:layout. It emits both forms in
-  // percentage-number-formats.pptx, and its fixed output follows the empty
-  // c15 form rather than applying the stale legacy offset.
-  if let Some(layout) = data_label_extension_layout(label) {
+  if host == ChartHostApplication::Presentation || prefer_classic_position {
+    // PowerPoint and Excel pie and line charts give classic coordinates
+    // priority. The extension's text-frame dimensions resolve separately.
+    return chart_text_layout(classic_layout)
+      .or_else(|| chart_manual_text_layout(extension_layout?.manual_layout.as_deref()?));
+  }
+  if let Some(layout) = extension_layout {
     let manual = layout.manual_layout.as_deref()?;
     if manual.left.is_some() || manual.top.is_some() {
       return chart_manual_text_layout(manual);
     }
     if manual.width.is_some() || manual.height.is_some() {
-      // PowerPoint 2013+ splits a manually sized label across the two
-      // compatibility representations: c15:layout carries the current w/h,
-      // while c:layout retains the x/y factor offset from the automatic
-      // position. tdf146487 is a fixed-output counterexample to treating the
-      // legacy coordinates as stale when the modern layout is non-empty.
-      return chart_text_layout(legacy_layout);
+      // Extension dimensions have a separate owner from the position.
+      return chart_text_layout(classic_layout);
     }
     return None;
   }
-  chart_text_layout(legacy_layout)
+  chart_text_layout(classic_layout)
 }
 
 fn data_label_extension_layout(label: &c::DataLabel) -> Option<&c15::Layout> {
+  data_label_extension_choices(label).find_map(|choice| match choice {
+    c::DLblExtensionChoice::Layout(layout) => Some(layout.as_ref()),
+    _ => None,
+  })
+}
+
+fn data_label_extension_choices(
+  label: &c::DataLabel,
+) -> impl Iterator<Item = &c::DLblExtensionChoice> {
   label
     .d_lbl_extension_list
     .as_ref()
     .into_iter()
     .flat_map(|list| &list.d_lbl_extension)
     .flat_map(|extension| &extension.d_lbl_extension_choice)
-    .find_map(|choice| match choice {
-      c::DLblExtensionChoice::Layout(layout) => Some(layout.as_ref()),
-      _ => None,
-    })
 }
 
 fn data_labels_extension_layout(labels: &c::DataLabels) -> Option<&c15::Layout> {
+  data_labels_extension_choices(labels).find_map(|choice| match choice {
+    c::DLblsExtensionChoice::Layout(layout) => Some(layout.as_ref()),
+    _ => None,
+  })
+}
+
+fn data_labels_extension_choices(
+  labels: &c::DataLabels,
+) -> impl Iterator<Item = &c::DLblsExtensionChoice> {
   labels
     .d_lbls_extension_list
     .as_ref()
     .into_iter()
     .flat_map(|list| &list.d_lbls_extension)
     .flat_map(|extension| &extension.d_lbls_extension_choice)
-    .find_map(|choice| match choice {
-      c::DLblsExtensionChoice::Layout(layout) => Some(layout.as_ref()),
-      _ => None,
-    })
+}
+
+fn data_label_preset_geometry(properties: &c15::ShapeProperties) -> Option<&a::PresetGeometry> {
+  match properties.shape_properties_choice1.as_ref()? {
+    c15::ShapePropertiesChoice::PresetGeometry(preset) => Some(preset),
+    _ => None,
+  }
 }
 
 /// Returns the clustered-column subset whose complete plot and chart-area
@@ -3091,11 +3400,7 @@ pub fn ordinary_clustered_column_chart(
 
 /// Extracts the radial pie-family semantics displayed by Office.
 ///
-/// ECMA-376 permits more than one `c:ser` in `c:pieChart`, but MS-OI29500
-/// §21.2.2.141 specifies that Office displays only the first series. The same
-/// implementation note specifies that `c:varyColors` is ignored when multiple
-/// series are present. Keeping those Office rules here prevents fixed-output
-/// renderers from merging cached series that are not visible.
+/// Extracts the first displayed series and the current Excel palette defaults.
 pub fn pie_chart_model(chart_space: &c::ChartSpace) -> Option<PieChartModel<'_>> {
   pie_chart_model_for_host(chart_space, ChartHostApplication::Spreadsheet)
 }
@@ -3113,115 +3418,212 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
   host: ChartHostApplication,
   ui_language: Option<&str>,
 ) -> Option<PieChartModel<'a>> {
-  let (
-    radial_kind,
-    pie_series,
-    chart_group_labels,
-    first_slice_angle_deg,
-    hole_size_percent,
-    vary_colors,
-    of_pie,
-  ) = chart_space
+  pie_chart_model_with_options(chart_space, ChartModelOptions::new(host, ui_language, None))
+}
+
+pub(crate) fn pie_chart_model_with_options<'a>(
+  chart_space: &'a c::ChartSpace,
+  options: ChartModelOptions<'_>,
+) -> Option<PieChartModel<'a>> {
+  let group = chart_space
     .chart
     .plot_area
     .plot_area_choice1
     .iter()
-    .find_map(|choice| match choice {
-      c::PlotAreaChoice::PieChart(chart) => Some((
-        RadialChartKind::Pie,
-        chart.pie_chart_series.as_slice(),
-        chart.data_labels.as_deref(),
-        chart
-          .first_slice_angle
-          .as_ref()
-          .and_then(|angle| angle.val)
-          .map_or(0.0, f64::from),
-        0.0,
-        chart.vary_colors.as_ref(),
-        None,
-      )),
-      c::PlotAreaChoice::Pie3DChart(chart) => Some((
-        RadialChartKind::Pie3D,
-        chart.pie_chart_series.as_slice(),
-        chart.data_labels.as_deref(),
-        0.0,
-        0.0,
-        chart.vary_colors.as_ref(),
-        None,
-      )),
-      c::PlotAreaChoice::DoughnutChart(chart) => Some((
-        RadialChartKind::Doughnut,
-        chart.pie_chart_series.as_slice(),
-        chart.data_labels.as_deref(),
-        chart
-          .first_slice_angle
-          .as_ref()
-          .and_then(|angle| angle.val)
-          .map_or(0.0, f64::from),
-        f64::from(chart.hole_size.val),
-        chart.vary_colors.as_ref(),
-        None,
-      )),
-      c::PlotAreaChoice::OfPieChart(chart) => Some((
-        if chart.of_pie_type.val == c::OfPieValues::Bar {
-          RadialChartKind::BarOfPie
-        } else {
-          RadialChartKind::PieOfPie
-        },
-        chart.pie_chart_series.as_slice(),
-        chart.data_labels.as_deref(),
-        0.0,
-        0.0,
-        chart.vary_colors.as_ref(),
-        Some(chart.as_ref()),
-      )),
-      _ => None,
-    })?;
+    .find_map(radial_chart_group)?;
+  radial_group_model(chart_space, group, 0, options)
+}
+
+pub(crate) fn worksheet_radial_overlays<'a>(
+  chart_space: &'a c::ChartSpace,
+  options: ChartModelOptions<'_>,
+) -> impl Iterator<Item = PieChartModel<'a>> {
+  let groups = &chart_space.chart.plot_area.plot_area_choice1;
+  use c::PlotAreaChoice::{DoughnutChart, PieChart};
+  let mixed_radial = groups.iter().any(|group| matches!(group, PieChart(_)))
+    && groups.iter().any(|group| matches!(group, DoughnutChart(_)))
+    && groups
+      .iter()
+      .all(|group| matches!(group, DoughnutChart(_) | PieChart(_)));
+  let additional_series = groups
+    .iter()
+    .find_map(radial_chart_group)
+    .filter(|group| group.kind == RadialChartKind::Doughnut && !mixed_radial)
+    .into_iter()
+    .flat_map(move |group| {
+      (1..group.series.len())
+        .filter_map(move |index| radial_group_model(chart_space, group, index, options))
+    });
+  let additional_groups = groups
+    .iter()
+    .skip(1)
+    .filter(move |_| mixed_radial)
+    .filter_map(radial_chart_group)
+    .filter_map(move |group| radial_group_model(chart_space, group, 0, options));
+  additional_series.chain(additional_groups)
+}
+
+#[derive(Clone, Copy)]
+struct RadialChartGroup<'a> {
+  kind: RadialChartKind,
+  series: &'a [c::PieChartSeries],
+  labels: Option<&'a c::DataLabels>,
+  first_slice_angle_deg: f64,
+  hole_size_percent: f64,
+  vary_colors: Option<&'a c::VaryColors>,
+  of_pie: Option<&'a c::OfPieChart>,
+}
+
+fn radial_chart_group(choice: &c::PlotAreaChoice) -> Option<RadialChartGroup<'_>> {
+  let angle_degrees =
+    |angle: Option<&c::FirstSliceAngle>| angle.and_then(|angle| angle.val).map_or(0.0, f64::from);
+  Some(match choice {
+    c::PlotAreaChoice::PieChart(chart) => RadialChartGroup {
+      kind: RadialChartKind::Pie,
+      series: &chart.pie_chart_series,
+      labels: chart.data_labels.as_deref(),
+      first_slice_angle_deg: angle_degrees(chart.first_slice_angle.as_ref()),
+      hole_size_percent: 0.0,
+      vary_colors: chart.vary_colors.as_ref(),
+      of_pie: None,
+    },
+    c::PlotAreaChoice::Pie3DChart(chart) => RadialChartGroup {
+      kind: RadialChartKind::Pie3D,
+      series: &chart.pie_chart_series,
+      labels: chart.data_labels.as_deref(),
+      first_slice_angle_deg: 0.0,
+      hole_size_percent: 0.0,
+      vary_colors: chart.vary_colors.as_ref(),
+      of_pie: None,
+    },
+    c::PlotAreaChoice::DoughnutChart(chart) => RadialChartGroup {
+      kind: RadialChartKind::Doughnut,
+      series: &chart.pie_chart_series,
+      labels: chart.data_labels.as_deref(),
+      first_slice_angle_deg: angle_degrees(chart.first_slice_angle.as_ref()),
+      hole_size_percent: f64::from(chart.hole_size.val),
+      vary_colors: chart.vary_colors.as_ref(),
+      of_pie: None,
+    },
+    c::PlotAreaChoice::OfPieChart(chart) => RadialChartGroup {
+      kind: if chart.of_pie_type.val == c::OfPieValues::Bar {
+        RadialChartKind::BarOfPie
+      } else {
+        RadialChartKind::PieOfPie
+      },
+      series: &chart.pie_chart_series,
+      labels: chart.data_labels.as_deref(),
+      first_slice_angle_deg: 0.0,
+      hole_size_percent: 0.0,
+      vary_colors: chart.vary_colors.as_ref(),
+      of_pie: Some(chart),
+    },
+    _ => return None,
+  })
+}
+
+fn radial_group_model<'a>(
+  chart_space: &'a c::ChartSpace,
+  group: RadialChartGroup<'a>,
+  series_index: usize,
+  options: ChartModelOptions<'_>,
+) -> Option<PieChartModel<'a>> {
+  let ChartModelOptions {
+    host,
+    ui_language,
+    legacy_excel_defaults: excel_2007_defaults,
+    label_cell_text,
+    ..
+  } = options;
+  let RadialChartGroup {
+    kind: radial_kind,
+    series: pie_series,
+    labels: chart_group_labels,
+    first_slice_angle_deg,
+    hole_size_percent,
+    vary_colors,
+    of_pie,
+  } = group;
   let view_3d = (radial_kind == RadialChartKind::Pie3D).then(|| pie_3d_view(&chart_space.chart));
   let first_slice_angle_deg =
     view_3d.map_or(first_slice_angle_deg, |view| f64::from(view.rotate_y_deg));
-  let series = pie_series.first()?;
+  let series = pie_series.get(series_index)?;
   let values = series
     .values
     .as_deref()
     .map(indexed_values)
     .unwrap_or_default();
+  let plot_layout = chart_layout(chart_space.chart.plot_area.layout.as_deref());
+  let preserve_label_spaces = host == ChartHostApplication::Spreadsheet
+    && radial_kind == RadialChartKind::Pie
+    && plot_layout.is_some();
   let mut categories = series
     .category_axis_data
     .as_deref()
-    .map(indexed_category_axis_text_values)
+    .map(|data| indexed_category_axis_labels_with_whitespace(data, preserve_label_spaces).flat)
     .unwrap_or_default();
+  if host == ChartHostApplication::Spreadsheet
+    && let Some(count) = series
+      .category_axis_data
+      .as_deref()
+      .and_then(category_cache_point_count)
+      .map(|count| count.min(values.len()))
+    && count > categories.len()
+  {
+    // Empty slots inside the declared category cache remain empty. Only
+    // categories past that cache use the generated one-based labels.
+    categories.resize_with(count, String::new);
+  }
   let cached_category_count = categories.len();
   if categories.len() < values.len() {
     categories.extend((categories.len() + 1..=values.len()).map(|index| index.to_string()));
   }
   categories.truncate(values.len());
   let series_ref = pie_series_ref(series);
-  let explicit_series_name = series_ref
-    .series_text
-    .map(series_text_value)
-    .filter(|value| !value.is_empty());
-  let series_name = explicit_series_name
-    .clone()
-    .unwrap_or_else(|| default_series_label(series_ref, 1, None));
-  let title = match chart_title_text(&chart_space.chart) {
-    None
-      if chart_space
-        .chart
-        .title
-        .as_deref()
-        .is_some_and(|title| explicit_title_text(title).is_none())
-        && chart_automatic_title_is_visible(&chart_space.chart)
-        && explicit_series_name.is_some() =>
-    {
-      // LibreOffice ChartSpaceConverter::convertFromModel derives the
-      // automatic chart title from an authored series title. Pie-family
-      // charts paint only their first series, so later cached series do not
-      // prevent that first title from becoming the automatic title. Office
-      // does not promote the generated Row/Column fallback to a chart title.
-      Some(ChartTitleText::Explicit(series_name.clone()))
+  let series_text = series_ref.series_text.map(|text| {
+    if host == ChartHostApplication::Presentation {
+      powerpoint_series_text_value(text)
+    } else {
+      series_text_value(text)
     }
-    title => title,
+  });
+  let explicit_series_name = series_text
+    .as_deref()
+    .filter(|value| !value.trim().is_empty());
+  let series_name = if host == ChartHostApplication::Presentation {
+    series_text.clone().unwrap_or_else(|| {
+      let prefix = crate::localization::office_chart_series_prefix(ui_language);
+      numbered_office_series_title(prefix, series_ref.formatting_index)
+    })
+  } else {
+    explicit_series_name
+      .map(str::to_owned)
+      .unwrap_or_else(|| default_series_label(series_ref, series_index + 1, None))
+  };
+  let title = if host == ChartHostApplication::Spreadsheet {
+    excel_chart_title(&chart_space.chart, explicit_series_name)
+  } else if host == ChartHostApplication::Presentation {
+    powerpoint_radial_chart_title(&chart_space.chart, series_text.as_deref())
+  } else {
+    match chart_title_text(&chart_space.chart) {
+      None
+        if chart_space
+          .chart
+          .title
+          .as_deref()
+          .is_some_and(|title| explicit_title_text(title).is_none())
+          && chart_automatic_title_is_visible(&chart_space.chart)
+          && explicit_series_name.is_some() =>
+      {
+        // LibreOffice ChartSpaceConverter::convertFromModel derives the
+        // automatic chart title from an authored series title. Pie-family
+        // charts paint only their first series, so later cached series do not
+        // prevent that first title from becoming the automatic title. Office
+        // does not promote the generated Row/Column fallback to a chart title.
+        Some(ChartTitleText::Explicit(series_name.clone()))
+      }
+      title => title,
+    }
   };
   let series_labels_deleted = series.data_labels.as_deref().is_some_and(|labels| {
     matches!(
@@ -3230,6 +3632,22 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
         if delete.val.is_none_or(|value| value.as_bool())
     )
   });
+  let series_labels = (!series_labels_deleted)
+    .then_some(series.data_labels.as_deref())
+    .flatten();
+  // Excel loads these radial series' label selection as a unit. A series
+  // dLbls containing only formatting still replaces the group selection.
+  let label_defaults = if host == ChartHostApplication::Spreadsheet
+    && matches!(
+      radial_kind,
+      RadialChartKind::Doughnut | RadialChartKind::Pie3D
+    )
+    && series_labels.is_some()
+  {
+    None
+  } else {
+    chart_group_labels
+  };
   let secondary_indices = of_pie
     .map(|chart| of_pie_secondary_indices(chart, &values))
     .unwrap_or_default();
@@ -3245,20 +3663,19 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
     category: crate::localization::office_pie_aggregate_category(ui_language),
     secondary_indices: &secondary_indices,
   });
-  let mut data_labels = resolved_data_labels(
-    if series_labels_deleted {
-      None
-    } else {
-      series.data_labels.as_deref()
-    },
-    chart_group_labels,
+  let ResolvedDataLabels {
+    labels: mut data_labels,
+    deleted_point_label_count,
+  } = resolved_data_labels(
+    series_labels,
+    label_defaults,
     DataLabelSeriesData {
       split_aggregate,
       series_name: &series_name,
       categories: &categories,
       values: &values,
       bubble_sizes: None,
-      data_labels_range: &data_labels_range_values(series_ref.data_labels_range),
+      data_labels_range: series_ref.data_labels_range,
     },
     DataLabelDefaults {
       value_format_code: series_number_format_code(series_ref),
@@ -3267,11 +3684,31 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
       } else {
         c::DataLabelPositionValues::BestFit
       },
-      supports_percent: true,
+      radial_kind: Some(radial_kind),
+      prefer_classic_position: matches!(radial_kind, RadialChartKind::Pie | RadialChartKind::Pie3D),
+      inherit_series_shape_for_individual_labels: true,
+      individual_defaults: if host == ChartHostApplication::Presentation
+        && radial_kind == RadialChartKind::Pie
+      {
+        IndividualDataLabelDefaults::Position
+      } else {
+        IndividualDataLabelDefaults::Inherit
+      },
       separator: ", ",
     },
     host,
+    label_cell_text,
   );
+  if preserve_label_spaces {
+    // The fitted worksheet label keeps authored category spaces while
+    // the legend still uses the ordinary category captions.
+    for category in &mut categories {
+      let trimmed = category.trim();
+      if trimmed.len() != category.len() {
+        *category = trimmed.to_owned();
+      }
+    }
+  }
   // LibreOffice writes a series-level delete marker for doughnut remainder
   // points while retaining chart-group percentage labels. Office applies the
   // group label only to the cached category points; generated remainder
@@ -3383,8 +3820,19 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
       .and_then(|chart| chart.second_pie_size.as_ref())
       .and_then(|size| size.val)
       .map_or(75.0, f64::from),
-    vary_colors: pie_series.len() == 1
-      && vary_colors.is_some_and(|vary| vary.val.is_none_or(|value| value.as_bool())),
+    vary_colors: if host == ChartHostApplication::Spreadsheet {
+      // Excel prints the first serialized pie series even when other
+      // series remain in its collection. Point coloring follows varyColors.
+      // With the 2007 producer defaults an omitted value uses one color.
+      vary_colors
+        .and_then(|vary| vary.val)
+        .map_or(!excel_2007_defaults, |value| value.as_bool())
+    } else {
+      (pie_series.len() == 1
+        || (host == ChartHostApplication::Presentation
+          && matches!(radial_kind, RadialChartKind::Pie | RadialChartKind::Pie3D)))
+        && vary_colors.is_some_and(|vary| vary.val.is_none_or(|value| value.as_bool()))
+    },
     legend_position,
     legend_overlay: legend
       .and_then(|legend| legend.overlay.as_ref())
@@ -3397,7 +3845,7 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
       .map(|properties| properties.body_properties.as_ref()),
     visible_legend_indices,
     legend_layout: legend.and_then(|legend| chart_layout(legend.layout.as_deref())),
-    plot_layout: chart_layout(chart_space.chart.plot_area.layout.as_deref()),
+    plot_layout,
     series_data_labels_deleted: series_labels_deleted,
     data_label_layout_present: series
       .data_labels
@@ -3410,6 +3858,7 @@ pub(crate) fn pie_chart_model_for_host_ui_language<'a>(
       .and_then(data_labels_position)
       .or_else(|| chart_group_labels.and_then(data_labels_position)),
     data_labels,
+    deleted_point_label_count,
     data_label_text_properties,
     show_leader_lines: series
       .data_labels
@@ -3613,8 +4062,18 @@ fn shape_properties_are_visible(properties: &c::ShapeProperties) -> bool {
 struct DataLabelDefaults<'a> {
   value_format_code: Option<&'a str>,
   position: c::DataLabelPositionValues,
-  supports_percent: bool,
+  radial_kind: Option<RadialChartKind>,
+  prefer_classic_position: bool,
+  inherit_series_shape_for_individual_labels: bool,
+  individual_defaults: IndividualDataLabelDefaults,
   separator: &'a str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndividualDataLabelDefaults {
+  Inherit,
+  Position,
+  PositionAndText,
 }
 
 #[derive(Clone, Copy)]
@@ -3630,7 +4089,12 @@ struct DataLabelSeriesData<'a> {
   categories: &'a [String],
   values: &'a [Option<f64>],
   bubble_sizes: Option<&'a [Option<f64>]>,
-  data_labels_range: &'a [String],
+  data_labels_range: Option<&'a c15::DataLabelsRange>,
+}
+
+struct ResolvedDataLabels<'a> {
+  labels: Vec<ClusteredColumnDataLabel<'a>>,
+  deleted_point_label_count: usize,
 }
 
 fn resolved_data_labels<'a>(
@@ -3639,7 +4103,8 @@ fn resolved_data_labels<'a>(
   data: DataLabelSeriesData<'_>,
   defaults: DataLabelDefaults<'a>,
   host: ChartHostApplication,
-) -> Vec<ClusteredColumnDataLabel<'a>> {
+  label_cell_text: Option<&ChartLabelCellText<'_>>,
+) -> ResolvedDataLabels<'a> {
   let DataLabelSeriesData {
     split_aggregate,
     series_name,
@@ -3648,6 +4113,9 @@ fn resolved_data_labels<'a>(
     bubble_sizes,
     data_labels_range,
   } = data;
+  let point_count = values.len() + usize::from(split_aggregate.is_some());
+  let data_labels_range = data_labels_range_values(data_labels_range, label_cell_text, point_count);
+  let supports_percent = defaults.radial_kind.is_some();
   // ECMA-376 Part 1 §21.2.2.49 defines c:dLbls as the settings for an
   // entire series or chart. MS-OI29500 §21.2.2.49 adds the Office override
   // hierarchy: chart-group dLbls < series dLbls < individual dLbl. Expand the
@@ -3656,12 +4124,12 @@ fn resolved_data_labels<'a>(
     separator: defaults.separator,
     position: defaults.position,
     value_format_code: defaults.value_format_code,
-    use_pie_separator_default: defaults.supports_percent,
+    use_pie_separator_default: supports_percent,
     ..ClusteredColumnDataLabelSettings::default()
   };
   apply_data_labels_settings(&mut settings, chart_group_labels);
   apply_data_labels_settings(&mut settings, series_labels);
-  if !defaults.supports_percent {
+  if !supports_percent {
     settings.show_percent = false;
   }
   if bubble_sizes.is_none() {
@@ -3685,11 +4153,18 @@ fn resolved_data_labels<'a>(
     (percentage_total.is_finite() && percentage_total > f64::EPSILON)
       .then(|| word_split_pie_percentages(values, percentage_total, aggregate.secondary_indices))
   } else {
-    (defaults.supports_percent && percentage_values_are_valid && percentage_total > f64::EPSILON)
-      .then(|| largest_remainder_percentages(values, percentage_total))
+    (supports_percent && percentage_values_are_valid && percentage_total > f64::EPSILON).then(
+      || {
+        if host == ChartHostApplication::Spreadsheet && percentage_total.is_finite() {
+          worksheet_pie_percentages(values, percentage_total)
+        } else {
+          largest_remainder_percentages(values, percentage_total)
+        }
+      },
+    )
   };
 
-  let mut point_labels = vec![None; values.len() + usize::from(split_aggregate.is_some())];
+  let mut point_labels = vec![None; point_count];
   if let Some(labels) = series_labels {
     for label in &labels.data_label {
       let Ok(point_index) = usize::try_from(label.index.val) else {
@@ -3701,7 +4176,8 @@ fn resolved_data_labels<'a>(
     }
   }
 
-  values
+  let mut deleted_point_label_count = 0;
+  let labels = values
     .iter().copied().chain(split_aggregate.map(|point| Some(point.value)))
     .enumerate()
     .filter_map(|(point_index, value)| {
@@ -3716,7 +4192,26 @@ fn resolved_data_labels<'a>(
         .or_else(|| chart_group_labels.and_then(data_labels_text_properties));
       let mut custom_chart_text = None;
       if let Some(label) = point_labels[point_index] {
-        if let Some(layout) = data_label_extension_layout(label) {
+        // PowerPoint planar line and pie point labels start at the chart's
+        // default position. A point's own c:dLblPos overrides it below.
+        if defaults.individual_defaults != IndividualDataLabelDefaults::Inherit {
+          point_settings.position = defaults.position;
+          point_settings.position_explicit = false;
+        }
+        if defaults.individual_defaults == IndividualDataLabelDefaults::PositionAndText {
+          // Individual line labels additionally select their own text components.
+          point_settings.show_value = false;
+          point_settings.show_category_name = false;
+          point_settings.show_series_name = false;
+        }
+        // PowerPoint uses the series frame for generated labels. An
+        // individually authored Cartesian label owns its shape properties.
+        if !defaults.inherit_series_shape_for_individual_labels {
+          point_settings.shape_properties = None;
+          point_settings.preset_geometry = None;
+        }
+        let extension_layout = data_label_extension_layout(label);
+        if let Some(layout) = extension_layout {
           text_frame_layout = layout
             .manual_layout
             .as_deref()
@@ -3725,17 +4220,50 @@ fn resolved_data_labels<'a>(
         if label.data_label_choice.iter().any(|choice| {
           matches!(choice, c::DataLabelChoice::Delete(delete) if delete.val.is_none_or(|value| value.as_bool()))
         }) {
+          deleted_point_label_count += 1;
           return None;
         }
-        if let Some(sequence) = label
+        let sequence = label
           .data_label_choice
           .iter()
           .find_map(|choice| match choice {
             c::DataLabelChoice::Sequence(sequence) => Some(sequence.as_ref()),
             _ => None,
-          })
-        {
-          point_layout = data_label_text_layout(label, sequence.layout.as_deref(), host);
+          });
+        if sequence.is_some_and(|sequence| sequence.chart_shape_properties.is_some()) {
+          point_settings.preset_geometry = None;
+        }
+        if let Some(properties) = data_label_extension_choices(label).find_map(|choice| match choice {
+          c::DLblExtensionChoice::ShapeProperties(properties) => Some(properties.as_ref()),
+          _ => None,
+        }) {
+          point_settings.preset_geometry = data_label_preset_geometry(properties);
+        }
+        point_layout = data_label_text_layout(
+          sequence.and_then(|sequence| sequence.layout.as_deref()),
+          extension_layout,
+          host,
+          defaults.prefer_classic_position,
+        );
+        if let Some(sequence) = sequence {
+          if host == ChartHostApplication::Spreadsheet && supports_percent
+            && sequence.chart_text.is_none()
+            && (sequence.show_category_name.is_some() || sequence.show_percent.is_some()
+              || sequence.show_value.is_some() || sequence.show_series_name.is_some()
+              || sequence.show_bubble_size.is_some())
+          {
+            // Excel pie points with a component selection replace the series
+            // selection. A layout-only point inherits the components and key.
+            point_settings.show_category_name = false;
+            point_settings.show_percent = false;
+            point_settings.show_value = false;
+            point_settings.show_series_name = false;
+            point_settings.show_bubble_size = false;
+            point_settings.show_legend_key = false;
+          }
+          if let Some(show) = sequence.show_legend_key.as_ref() {
+            point_settings.show_legend_key = show.val.is_some_and(|value| value.as_bool());
+          }
           if sequence.text_properties.is_some() {
             text_properties = sequence.text_properties.as_deref();
           }
@@ -3789,14 +4317,11 @@ fn resolved_data_labels<'a>(
             },
           )
         });
-      let range_text = if point_settings.show_data_labels_range {
-        data_labels_range
-          .get(point_index)
-          .map(String::as_str)
-          .filter(|value| !value.is_empty())
-      } else {
-        None
-      };
+      let source_range_text = data_labels_range
+        .get(point_index)
+        .map(String::as_str)
+        .filter(|value| !value.is_empty());
+      let range_text = source_range_text.filter(|_| point_settings.show_data_labels_range);
       let point_context = DataLabelPointContext {
         series_name,
         category_name: category,
@@ -3809,11 +4334,22 @@ fn resolved_data_labels<'a>(
         data_labels_range: range_text,
       };
       let custom_text = custom_chart_text.map(|chart_text| {
+        // In Excel the switch adds a generated range field. An authored rich
+        // CELLRANGE field still takes its text from the series with it off.
+        let point_context = DataLabelPointContext {
+          data_labels_range: if label_cell_text.is_some() {
+            source_range_text
+          } else {
+            range_text
+          },
+          ..point_context
+        };
         data_label_chart_text(
           chart_text,
           point_labels[point_index],
           point_context,
           percentage_text.as_deref(),
+          label_cell_text,
         )
       });
       let value_component_index = (custom_text.is_none() && point_settings.show_value).then(|| {
@@ -3847,12 +4383,14 @@ fn resolved_data_labels<'a>(
       };
       Some(ClusteredColumnDataLabel {
         point_index,
+        show_legend_key: point_settings.show_legend_key,
         text,
         text_components,
         series_name_component_index,
         value_component_index,
         rich_text_runs,
         value_format_code: point_settings.value_format_code,
+        value_format_source_linked: point_settings.value_format_source_linked,
         separator,
         position: point_settings.position,
         position_explicit: point_settings.position_explicit,
@@ -3861,11 +4399,16 @@ fn resolved_data_labels<'a>(
         text_properties,
         text_body_properties,
         shape_properties: point_settings.shape_properties,
+        preset_geometry: point_settings.preset_geometry,
         show_custom_leader_lines: point_settings.show_custom_leader_lines,
         leader_line_shape_properties: point_settings.leader_line_shape_properties,
       })
     })
-    .collect()
+    .collect();
+  ResolvedDataLabels {
+    labels,
+    deleted_point_label_count,
+  }
 }
 
 fn percentage_format_has_fractional_placeholder(format_code: &str) -> bool {
@@ -3911,6 +4454,7 @@ fn percentage_format_has_fractional_placeholder(format_code: &str) -> bool {
 struct ClusteredColumnDataLabelSettings<'a> {
   deleted: bool,
   show_value: bool,
+  show_legend_key: bool,
   show_category_name: bool,
   show_series_name: bool,
   show_percent: bool,
@@ -3920,10 +4464,12 @@ struct ClusteredColumnDataLabelSettings<'a> {
   separator_explicit: bool,
   use_pie_separator_default: bool,
   value_format_code: Option<&'a str>,
+  value_format_source_linked: bool,
   percentage_format_code: Option<&'a str>,
   position: c::DataLabelPositionValues,
   position_explicit: bool,
   shape_properties: Option<&'a c::ChartShapeProperties>,
+  preset_geometry: Option<&'a a::PresetGeometry>,
   text_frame_layout: Option<ChartManualLayout>,
   show_custom_leader_lines: bool,
   leader_line_shape_properties: Option<&'a c::ChartShapeProperties>,
@@ -3934,6 +4480,7 @@ impl Default for ClusteredColumnDataLabelSettings<'_> {
     Self {
       deleted: false,
       show_value: false,
+      show_legend_key: false,
       show_category_name: false,
       show_series_name: false,
       show_percent: false,
@@ -3943,8 +4490,10 @@ impl Default for ClusteredColumnDataLabelSettings<'_> {
       separator_explicit: false,
       use_pie_separator_default: false,
       value_format_code: None,
+      value_format_source_linked: true,
       percentage_format_code: None,
       shape_properties: None,
+      preset_geometry: None,
       text_frame_layout: None,
       show_custom_leader_lines: false,
       leader_line_shape_properties: None,
@@ -3974,6 +4523,12 @@ fn apply_data_labels_settings<'a>(
       .manual_layout
       .as_deref()
       .and_then(chart_manual_layout);
+  }
+  if let Some(properties) = data_labels_extension_choices(labels).find_map(|choice| match choice {
+    c::DLblsExtensionChoice::ShapeProperties(properties) => Some(properties.as_ref()),
+    _ => None,
+  }) {
+    settings.preset_geometry = data_label_preset_geometry(properties);
   }
   if let Some(show) = data_labels_show_range(labels) {
     settings.show_data_labels_range = show;
@@ -4040,6 +4595,9 @@ fn apply_data_labels_sequence_settings<'a>(
   settings: &mut ClusteredColumnDataLabelSettings<'a>,
   sequence: &'a c::DataLabelsChoiceSequence,
 ) {
+  if let Some(show) = sequence.show_legend_key.as_ref() {
+    settings.show_legend_key = show.val.is_some_and(|value| value.as_bool());
+  }
   if let Some(show) = sequence.show_value.as_ref() {
     settings.show_value = show.val.is_none_or(|value| value.as_bool());
   }
@@ -4060,16 +4618,7 @@ fn apply_data_labels_sequence_settings<'a>(
     settings.separator_explicit = true;
   }
   if let Some(format) = sequence.numbering_format.as_ref() {
-    let format = format.format_code.as_str();
-    if settings.use_pie_separator_default && settings.show_percent {
-      settings.percentage_format_code = Some(if format.eq_ignore_ascii_case("General") {
-        "0%"
-      } else {
-        format
-      });
-    } else {
-      settings.value_format_code = Some(format);
-    }
+    apply_data_label_numbering_format(settings, format);
   }
   if let Some(position) = sequence.data_label_position.as_ref() {
     settings.position = position.val;
@@ -4162,16 +4711,7 @@ fn apply_data_label_sequence_presentation_settings<'a>(
   sequence: &'a c::DataLabelChoiceSequence,
 ) {
   if let Some(format) = sequence.numbering_format.as_ref() {
-    let format = format.format_code.as_str();
-    if settings.use_pie_separator_default && settings.show_percent {
-      settings.percentage_format_code = Some(if format.eq_ignore_ascii_case("General") {
-        "0%"
-      } else {
-        format
-      });
-    } else {
-      settings.value_format_code = Some(format);
-    }
+    apply_data_label_numbering_format(settings, format);
   }
   if let Some(position) = sequence.data_label_position.as_ref() {
     settings.position = position.val;
@@ -4179,6 +4719,23 @@ fn apply_data_label_sequence_presentation_settings<'a>(
   }
   if let Some(properties) = sequence.chart_shape_properties.as_deref() {
     settings.shape_properties = Some(properties);
+  }
+}
+
+fn apply_data_label_numbering_format<'a>(
+  settings: &mut ClusteredColumnDataLabelSettings<'a>,
+  format: &'a c::NumberingFormat,
+) {
+  let code = format.format_code.as_str();
+  if settings.use_pie_separator_default && settings.show_percent {
+    settings.percentage_format_code = Some(if code.eq_ignore_ascii_case("General") {
+      "0%"
+    } else {
+      code
+    });
+  } else {
+    settings.value_format_code = Some(code);
+    settings.value_format_source_linked = number_format_is_source_linked(Some(format));
   }
 }
 
@@ -4261,6 +4818,30 @@ fn word_split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[u
         .map_or(0.0, |v| v.abs() / total * 100.0)
     })
     .collect::<Vec<_>>();
+  let mut whole = corrected_pie_percentages(&shares);
+  whole.push(secondary.iter().map(|&i| whole[i]).sum());
+  whole
+}
+
+// Excel rounds the individual shares before reconciling the total. Multiplying
+// first preserves the tie order used by its chart labels (2/12 versus 5/12).
+fn worksheet_pie_percentages(values: &[Option<f64>], total: f64) -> Vec<f64> {
+  let shares = values
+    .iter()
+    .map(|value| {
+      let value = value.unwrap_or(0.0);
+      let scaled = value * 100.0;
+      if scaled.is_finite() {
+        scaled / total
+      } else {
+        value / total * 100.0
+      }
+    })
+    .collect::<Vec<_>>();
+  corrected_pie_percentages(&shares)
+}
+
+fn corrected_pie_percentages(shares: &[f64]) -> Vec<f64> {
   let mut whole = shares.iter().map(|value| value.round()).collect::<Vec<_>>();
   let correction = 100 - whole.iter().sum::<f64>() as i64;
   if correction != 0 {
@@ -4273,7 +4854,6 @@ fn word_split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[u
       whole[i] += step;
     }
   }
-  whole.push(secondary.iter().map(|&i| whole[i]).sum());
   whole
 }
 
@@ -4332,6 +4912,7 @@ fn data_label_chart_text<'a>(
   data_label: Option<&'a c::DataLabel>,
   context: DataLabelPointContext<'_>,
   percentage: Option<&str>,
+  label_cell_text: Option<&ChartLabelCellText<'_>>,
 ) -> ResolvedDataLabelChartText<'a> {
   let DataLabelPointContext {
     series_name,
@@ -4371,17 +4952,16 @@ fn data_label_chart_text<'a>(
           run.run_properties.as_deref(),
         ),
         a::ParagraphChoice::Field(field) => {
-          let cached_cell_reference =
-            data_label.and_then(|label| data_label_field_cache_value(label, &field.id));
-          let resolved = if let Some(value) = cached_cell_reference {
-            Cow::Borrowed(value)
+          let field_type = field.r#type.as_deref().map(str::to_ascii_uppercase);
+          let resolved = if label_cell_text.is_some() && field_type.as_deref() == Some("CELLRANGE")
+          {
+            Cow::Borrowed(data_labels_range.unwrap_or_default())
+          } else if let Some(value) =
+            data_label.and_then(|label| data_label_field_text(label, &field.id, label_cell_text))
+          {
+            value
           } else {
-            match field
-              .r#type
-              .as_deref()
-              .map(str::to_ascii_uppercase)
-              .as_deref()
-            {
+            match field_type.as_deref() {
               Some("VALUE") => Cow::Owned(format_chart_number(value, value_format_code)),
               Some("SERIESNAME") => Cow::Borrowed(series_name),
               Some("CATEGORYNAME") => Cow::Borrowed(category_name.unwrap_or_default()),
@@ -4475,29 +5055,29 @@ fn push_data_label_rich_text_run<'a>(
   }
 }
 
-fn data_label_field_cache_value<'a>(label: &'a c::DataLabel, field_id: &str) -> Option<&'a str> {
-  label
-    .d_lbl_extension_list
-    .as_ref()
-    .into_iter()
-    .flat_map(|list| &list.d_lbl_extension)
-    .flat_map(|extension| &extension.d_lbl_extension_choice)
-    .find_map(|choice| match choice {
-      c::DLblExtensionChoice::DataLabelFieldTable(table) => table
-        .data_label_field_table_entry
-        .iter()
-        .find(|entry| entry.text_field_guid.eq_ignore_ascii_case(field_id))
-        .and_then(|entry| entry.data_label_field_table_cache.as_deref())
-        .and_then(|cache| {
-          cache
-            .string_point
-            .iter()
-            .find(|point| point.index == 0)
-            .or_else(|| cache.string_point.first())
-        })
-        .map(|point| point.numeric_value.as_str()),
-      _ => None,
-    })
+fn data_label_field_text<'a>(
+  label: &'a c::DataLabel,
+  field_id: &str,
+  label_cell_text: Option<&ChartLabelCellText<'_>>,
+) -> Option<Cow<'a, str>> {
+  data_label_extension_choices(label).find_map(|choice| {
+    let c::DLblExtensionChoice::DataLabelFieldTable(table) = choice else {
+      return None;
+    };
+    let entry = table
+      .data_label_field_table_entry
+      .iter()
+      .find(|entry| entry.text_field_guid.eq_ignore_ascii_case(field_id))?;
+    if let Some(values) = label_cell_text.and_then(|text| text(&entry.formula, 1)) {
+      return values.into_iter().next().map(Cow::Owned);
+    }
+    let points = &entry.data_label_field_table_cache.as_deref()?.string_point;
+    points
+      .iter()
+      .find(|point| point.index == 0)
+      .or_else(|| points.first())
+      .map(|point| Cow::Borrowed(point.numeric_value.as_str()))
+  })
 }
 
 fn general_chart_number(value: f64) -> String {
@@ -4655,15 +5235,7 @@ pub(crate) fn linear_axis_scale_with_options(
   maximum_auto_increment_count: usize,
   options: LinearAxisScaleOptions,
 ) -> Option<LinearAxisScale> {
-  let mut source_minimum = f64::INFINITY;
-  let mut source_maximum = f64::NEG_INFINITY;
-  for value in values.into_iter().filter(|value| value.is_finite()) {
-    source_minimum = source_minimum.min(value);
-    source_maximum = source_maximum.max(value);
-  }
-  if !source_minimum.is_finite() || !source_maximum.is_finite() {
-    return None;
-  }
+  let (mut source_minimum, mut source_maximum) = linear_axis_source_extent(values)?;
 
   let mut explicit_minimum =
     axis.and_then(|axis| axis.scaling.min_axis_value.as_ref().map(|v| v.val));
@@ -4795,6 +5367,167 @@ pub(crate) fn linear_axis_scale_with_options(
     }
     major_unit = next_nice_increment(major_unit);
   }
+}
+
+pub(crate) fn linear_axis_source_extent(
+  values: impl IntoIterator<Item = f64>,
+) -> Option<(f64, f64)> {
+  let mut minimum = f64::INFINITY;
+  let mut maximum = f64::NEG_INFINITY;
+  for value in values.into_iter().filter(|value| value.is_finite()) {
+    minimum = minimum.min(value);
+    maximum = maximum.max(value);
+  }
+  minimum.is_finite().then_some((minimum, maximum))
+}
+
+pub(crate) fn excel_linear_value_axis_scale(
+  values: impl IntoIterator<Item = f64>,
+  axis: &c::ValueAxis,
+  interval_budget: usize,
+) -> Option<LinearAxisScale> {
+  excel_padded_linear_axis_scale(values, axis, interval_budget, 0.05, 0.5)
+}
+
+pub(crate) fn excel_scatter_axis_scale(
+  values: impl IntoIterator<Item = f64>,
+  axis: &c::ValueAxis,
+  interval_budget: usize,
+) -> Option<LinearAxisScale> {
+  // Scatter axes apply their endpoint reserve to the complete data span,
+  // including enabled error bars. A narrow nonzero span keeps that extent.
+  excel_padded_linear_axis_scale(values, axis, interval_budget, 0.05, 0.0)
+}
+
+pub(crate) fn excel_empty_bubble_axis_scale(
+  values: &[f64],
+  axis: &c::ValueAxis,
+  interval_budget: usize,
+  bubble_scale_percent: f64,
+) -> Option<LinearAxisScale> {
+  let ((lower, upper), extent) = match linear_axis_source_extent(values.iter().copied()) {
+    Some((lower, upper)) if lower < upper => {
+      let extent = if lower > 0.0 && lower / upper < 5.0 / 6.0 {
+        upper
+      } else if upper < 0.0 && upper / lower < 5.0 / 6.0 {
+        -lower
+      } else {
+        upper - lower
+      };
+      ((lower, upper), extent)
+    }
+    // A real constant coordinate keeps the ordinary constant-axis range.
+    Some(_) => return None,
+    None => {
+      let ordinary = excel_linear_value_axis_scale([0.0, 1.0], axis, interval_budget)?;
+      ((0.0, 1.05), ordinary.maximum - ordinary.minimum)
+    }
+  };
+  // A bubble chart reserves half its nominal 30% marker diameter on both
+  // ends of the logical axis, even when every Y coordinate is absent.
+  let reserve = extent * 0.15 * bubble_scale_percent.clamp(0.0, 300.0) / 100.0;
+  excel_padded_linear_axis_scale(
+    [lower - reserve, upper + reserve],
+    axis,
+    interval_budget,
+    0.0,
+    0.5,
+  )
+}
+
+fn excel_padded_linear_axis_scale(
+  values: impl IntoIterator<Item = f64>,
+  axis: &c::ValueAxis,
+  interval_budget: usize,
+  padding_ratio: f64,
+  narrow_minimum_padding_ratio: f64,
+) -> Option<LinearAxisScale> {
+  if axis.scaling.log_base.is_some() {
+    return None;
+  }
+  let mut fixed_minimum = axis.scaling.min_axis_value.as_ref().map(|value| value.val);
+  let mut fixed_maximum = axis.scaling.max_axis_value.as_ref().map(|value| value.val);
+  let (mut source_minimum, mut source_maximum) = match linear_axis_source_extent(values) {
+    Some(extent) => extent,
+    // Excel selects an ordinary padded scale from the unit interval when
+    // every point is blank. A real zero still enters as a degenerate extent.
+    None if fixed_minimum.is_none() && fixed_maximum.is_none() && axis.major_unit.is_none() => {
+      (0.0, 1.0)
+    }
+    None => return None,
+  };
+  let negate = source_minimum < 0.0 && source_maximum <= 0.0;
+  if negate {
+    (source_minimum, source_maximum) = (-source_maximum, -source_minimum);
+    (fixed_minimum, fixed_maximum) = (
+      fixed_maximum.map(|value| -value),
+      fixed_minimum.map(|value| -value),
+    );
+  }
+  let mut minimum = fixed_minimum.unwrap_or(source_minimum);
+  let maximum = fixed_maximum.unwrap_or(source_maximum);
+  if fixed_minimum.is_none() && minimum > 0.0 {
+    minimum = if minimum / maximum < 5.0 / 6.0 {
+      0.0
+    } else {
+      minimum - (maximum - minimum) * narrow_minimum_padding_ratio
+    };
+  }
+  let span = maximum - minimum;
+  if !span.is_finite() || span <= 0.0 {
+    return None;
+  }
+  // Excel allows 5% of the span at each automatic end that can expand. A
+  // fixed endpoint or an automatic zero baseline contributes no padding.
+  // Choose the 1/2/5 unit before rounding the range out to the tick lattice.
+  // With ten provisional intervals, the unit changes from 1 to 2 immediately
+  // above a span of 100/11, even when the rounded limits need eleven intervals.
+  let padding = padding_ratio * span;
+  let lower_padding = if fixed_minimum.is_none() && minimum != 0.0 {
+    padding
+  } else {
+    0.0
+  };
+  let upper_padding = if fixed_maximum.is_none() {
+    padding
+  } else {
+    0.0
+  };
+  let unit = axis
+    .major_unit
+    .as_ref()
+    .map(|value| value.val)
+    .filter(|unit| unit.is_finite() && *unit > 0.0)
+    .unwrap_or_else(|| {
+      nice_increment((span + lower_padding + upper_padding) / interval_budget.clamp(1, 10) as f64)
+    });
+  let origin = fixed_minimum.or(fixed_maximum).unwrap_or(0.0);
+  let minimum = fixed_minimum.unwrap_or_else(|| {
+    if minimum == 0.0 {
+      minimum
+    } else {
+      origin + increment_floor(minimum - lower_padding - origin, unit)
+    }
+  });
+  let maximum = fixed_maximum
+    .unwrap_or_else(|| origin + increment_ceil(maximum + upper_padding - origin, unit));
+  let (minimum, maximum) = if negate {
+    (-maximum, -minimum)
+  } else {
+    (minimum, maximum)
+  };
+  (minimum.is_finite() && maximum.is_finite() && minimum < maximum).then_some(LinearAxisScale {
+    minimum,
+    maximum,
+    major_unit: unit,
+    logarithmic_base: None,
+    reversed: axis
+      .scaling
+      .orientation
+      .as_ref()
+      .and_then(|value| value.val)
+      == Some(c::OrientationValues::MaxMin),
+  })
 }
 
 fn nice_increment(raw: f64) -> f64 {
@@ -5172,10 +5905,7 @@ pub fn fixed_output_texts_for_host_ui_language(
 
   if chart_space.chart.legend.is_some() {
     let cartesian = cartesian_chart_for_host_locales(chart_space, host, ui_language, ui_language);
-    if let Some(chart) = cartesian
-      .as_ref()
-      .filter(|chart| chart.vary_colors_by_point)
-    {
+    if let Some(chart) = cartesian.as_ref().filter(|chart| chart.legend_by_point) {
       for category in chart
         .visible_legend_indices
         .iter()
@@ -5578,7 +6308,7 @@ fn value_axis_is_used_by_3d_group(chart_space: &c::ChartSpace, axis_id: i32) -> 
     })
 }
 
-fn axis_tick_values(scale: LinearAxisScale) -> Vec<f64> {
+pub(crate) fn axis_tick_values(scale: LinearAxisScale) -> Vec<f64> {
   if !scale.minimum.is_finite()
     || !scale.maximum.is_finite()
     || !scale.major_unit.is_finite()
@@ -5753,18 +6483,19 @@ fn effective_axis_number_format_code<'a>(
   let authored = numbering_format
     .map(|format| format.format_code.as_str())
     .filter(|format| !format.is_empty());
-  let source_linked = numbering_format.is_none_or(|format| {
-    format
-      .source_linked
-      .is_none_or(|source_linked| source_linked.as_bool())
-  });
-  if !source_linked {
+  if !number_format_is_source_linked(numbering_format) {
     return authored;
   }
   if percent_scale {
     return Some("0%");
   }
   most_frequent_number_format(source_formats).or(authored)
+}
+
+fn number_format_is_source_linked(format: Option<&c::NumberingFormat>) -> bool {
+  format
+    .and_then(|format| format.source_linked)
+    .is_none_or(|linked| linked.as_bool())
 }
 
 fn most_frequent_number_format<'a>(
@@ -6018,15 +6749,20 @@ fn chart_series_numeric_values(series: ChartSeriesRef<'_>) -> Vec<Option<f64>> {
     return indexed_values(values);
   }
   if let Some(values) = series.y_values {
-    let points = match values.y_values_choice.as_ref() {
+    return match values.y_values_choice.as_ref() {
       Some(c::YValuesChoice::NumberReference(reference)) => reference
         .numbering_cache
         .as_deref()
-        .map(|cache| cache.numeric_point.as_slice()),
-      Some(c::YValuesChoice::NumberLiteral(literal)) => Some(literal.numeric_point.as_slice()),
-      _ => None,
+        .map(|cache| {
+          indexed_numeric_values_with_point_count(&cache.numeric_point, cache.point_count.as_ref())
+        })
+        .unwrap_or_default(),
+      Some(c::YValuesChoice::NumberLiteral(literal)) => indexed_numeric_values_with_point_count(
+        &literal.numeric_point,
+        literal.point_count.as_ref(),
+      ),
+      _ => Vec::new(),
     };
-    return points.map(indexed_numeric_values).unwrap_or_default();
   }
   Vec::new()
 }
@@ -6072,10 +6808,12 @@ fn indexed_bubble_size_values(values: &c::BubbleSize) -> Vec<Option<f64>> {
     Some(c::BubbleSizeChoice::NumberReference(reference)) => reference
       .numbering_cache
       .as_deref()
-      .map(|cache| indexed_numeric_values(&cache.numeric_point))
+      .map(|cache| {
+        indexed_numeric_values_with_point_count(&cache.numeric_point, cache.point_count.as_ref())
+      })
       .unwrap_or_default(),
     Some(c::BubbleSizeChoice::NumberLiteral(literal)) => {
-      indexed_numeric_values(&literal.numeric_point)
+      indexed_numeric_values_with_point_count(&literal.numeric_point, literal.point_count.as_ref())
     }
     None => Vec::new(),
   }
@@ -6134,7 +6872,7 @@ pub(crate) fn format_chart_number(value: f64, format_code: Option<&str>) -> Stri
   general_chart_number(value)
 }
 
-fn is_general_chart_number_format(code: &str) -> bool {
+pub(crate) fn is_general_chart_number_format(code: &str) -> bool {
   // Spreadsheet producers may persist the localized name of built-in format
   // zero. LibreOffice's complete locale-data set currently resolves that
   // keyword to this finite set; its scanner accepts the localized name and
@@ -6285,6 +7023,10 @@ fn uncached_series_label(_series: ChartSeriesRef<'_>, series_index: usize) -> St
   // uses STR_DATA_UNNAMED_SERIES_WITH_INDEX ("Series%NUMBER") for imported
   // OOXML series without a cached label sequence.
   format!("Series{series_index}")
+}
+
+fn numbered_office_series_title(prefix: &str, formatting_index: usize) -> String {
+  format!("{prefix}{}", formatting_index as u64 + 1)
 }
 
 fn default_series_label(
@@ -6689,11 +7431,17 @@ fn chart_title_text(chart: &c::Chart) -> Option<ChartTitleText> {
 }
 
 fn chart_title_vertical_anchor(chart: &c::Chart) -> Option<a::TextAnchoringTypeValues> {
-  let chart_text = chart.title.as_deref()?.chart_text.as_deref()?;
+  chart_title_rich_text(chart.title.as_deref())?
+    .body_properties
+    .anchor
+}
+
+pub(crate) fn chart_title_rich_text(title: Option<&c::Title>) -> Option<&c::RichText> {
+  let chart_text = title?.chart_text.as_deref()?;
   let c::ChartTextChoice::RichText(rich) = chart_text.chart_text_choice.as_ref()? else {
     return None;
   };
-  rich.body_properties.anchor
+  Some(rich)
 }
 
 fn chart_title_body_properties(chart: &c::Chart) -> Option<&a::BodyProperties> {
@@ -6705,12 +7453,7 @@ pub(crate) fn title_body_properties(title: &c::Title) -> Option<&a::BodyProperti
     .text_properties
     .as_deref()
     .map(|text| text.body_properties.as_ref())
-    .or_else(
-      || match title.chart_text.as_deref()?.chart_text_choice.as_ref()? {
-        c::ChartTextChoice::RichText(rich) => Some(rich.body_properties.as_ref()),
-        _ => None,
-      },
-    )
+    .or_else(|| chart_title_rich_text(Some(title)).map(|rich| rich.body_properties.as_ref()))
 }
 
 fn chart_title_layout(chart: &c::Chart) -> Option<ChartManualLayout> {
@@ -6897,16 +7640,12 @@ fn title_text_or_automatic(
     return Some(text);
   }
   // MS-OI29500 §21.2.2.210 gives an omitted c:tx a localized default specific
-  // to the title's parent. Word fixed output materializes that default from a
-  // bare axis c:title and from a formatting-only title. Excel preserves a
-  // formatting-only title whose defRPr is empty as invisible, as demonstrated
-  // by axis_title_rotated.xlsx, while axis_title_rotation.xlsx has authored
-  // character properties and displays the localized default. Keep this host
-  // distinction explicit instead of weakening either counterexample.
+  // to the title's parent. Word and Excel both materialize this caption for a
+  // bare title and for a title whose c:txPr only describes rotation.
   if title.chart_text.is_some() {
     return None;
   }
-  if host != ChartHostApplication::Wordprocessing
+  if host == ChartHostApplication::Presentation
     && !title
       .text_properties
       .as_deref()
@@ -6973,9 +7712,8 @@ pub fn has_powerpoint_generic_title_placeholder(chart: &c::Chart) -> bool {
 
 pub fn has_word_automatic_title_placeholder(chart: &c::Chart) -> bool {
   // MS-OI29500 §2.1.1431 applies autoTitleDeleted only when c:title is absent.
-  // Word fixed output materializes an authored empty c:title from the sole
-  // series title, whereas Excel preserves the same markup as empty. Keep this
-  // host policy outside the shared title parser.
+  // Word fixed output also derives a title from the sole series when an
+  // authored title has a text body with no visible text.
   chart
     .title
     .as_deref()
@@ -6983,10 +7721,53 @@ pub fn has_word_automatic_title_placeholder(chart: &c::Chart) -> bool {
 }
 
 pub fn has_excel_automatic_title_placeholder(chart: &c::Chart) -> bool {
-  // MS-OI29500 §2.1.1431: Office applies autoTitleDeleted only when c:title is
-  // absent. An empty c:title is an authored, empty title in Excel fixed
-  // output, even when it retains editing text properties.
+  // This marker controls Excel's title generation in the absence of c:title.
   chart.title.is_none() && chart_automatic_title_is_visible(chart)
+}
+
+pub(crate) fn excel_chart_title(
+  chart: &c::Chart,
+  named_series: Option<&str>,
+) -> Option<ChartTitleText> {
+  let series_title = || named_series.map(|name| ChartTitleText::Explicit(name.to_owned()));
+  match chart.title.as_deref() {
+    Some(title) if title.chart_text.is_some() => {
+      explicit_title_text(title).map(ChartTitleText::Explicit)
+    }
+    // MS-OI29500 §21.2.2.210 supplies the localized title when the authored
+    // title box leaves c:tx out. A sole named series supplies its own caption.
+    Some(_) => series_title().or(Some(ChartTitleText::Automatic)),
+    None if has_excel_automatic_title_placeholder(chart) => series_title(),
+    None => None,
+  }
+}
+
+fn powerpoint_radial_chart_title(
+  chart: &c::Chart,
+  series_name: Option<&str>,
+) -> Option<ChartTitleText> {
+  if let Some(title) = chart
+    .title
+    .as_deref()
+    .filter(|title| title.chart_text.is_some())
+  {
+    return explicit_title_text(title).map(ChartTitleText::Explicit);
+  }
+  let automatic_deleted = chart
+    .auto_title_deleted
+    .as_ref()
+    .is_some_and(|deleted| deleted.val.is_none_or(|value| value.as_bool()));
+  // PowerPoint uses the displayed series name even when the title box is
+  // absent. The explicit val="0" marker also selects a blank series name.
+  if let Some(name) = series_name.filter(|_| !automatic_deleted) {
+    if !name.trim().is_empty() {
+      return Some(ChartTitleText::Explicit(name.to_owned()));
+    }
+    if chart_automatic_title_is_visible(chart) {
+      return None;
+    }
+  }
+  chart.title.is_some().then_some(ChartTitleText::Automatic)
 }
 
 fn chart_automatic_title_is_visible(chart: &c::Chart) -> bool {
@@ -6999,6 +7780,23 @@ fn chart_automatic_title_is_visible(chart: &c::Chart) -> bool {
     .as_ref()
     .and_then(|value| value.val)
     .is_some_and(|value| !value.as_bool())
+}
+
+fn powerpoint_series_text_value(series_text: &c::SeriesText) -> String {
+  // PowerPoint measures the spaces in a direct name or a single cached
+  // cell. Both the legend key and the painted caption use that width.
+  match series_text.series_text_choice.as_ref() {
+    Some(c::SeriesTextChoice::NumericValue(value)) => return value.to_string(),
+    Some(c::SeriesTextChoice::StringReference(reference)) => {
+      if let Some(cache) = reference.string_cache.as_deref()
+        && let [point] = cache.string_point.as_slice()
+      {
+        return point.numeric_value.clone();
+      }
+    }
+    None => {}
+  }
+  series_text_value(series_text)
 }
 
 fn series_text_value(series_text: &c::SeriesText) -> String {
@@ -7014,17 +7812,24 @@ struct IndexedCategoryLabels {
 }
 
 fn indexed_category_axis_labels(data: &c::CategoryAxisData) -> IndexedCategoryLabels {
+  indexed_category_axis_labels_with_whitespace(data, false)
+}
+
+fn indexed_category_axis_labels_with_whitespace(
+  data: &c::CategoryAxisData,
+  preserve_whitespace: bool,
+) -> IndexedCategoryLabels {
   match data.category_axis_data_choice.as_ref() {
     Some(c::CategoryAxisDataChoice::StringReference(reference)) => IndexedCategoryLabels {
       flat: reference
         .string_cache
         .as_deref()
-        .map(|cache| indexed_string_points(&cache.string_point))
+        .map(|cache| indexed_string_points(&cache.string_point, preserve_whitespace))
         .unwrap_or_default(),
       hierarchy: None,
     },
     Some(c::CategoryAxisDataChoice::StringLiteral(literal)) => IndexedCategoryLabels {
-      flat: indexed_string_points(&literal.string_point),
+      flat: indexed_string_points(&literal.string_point, preserve_whitespace),
       hierarchy: None,
     },
     Some(c::CategoryAxisDataChoice::MultiLevelStringReference(reference)) => reference
@@ -7064,6 +7869,25 @@ fn indexed_category_axis_labels(data: &c::CategoryAxisData) -> IndexedCategoryLa
 
 fn indexed_category_axis_text_values(data: &c::CategoryAxisData) -> Vec<String> {
   indexed_category_axis_labels(data).flat
+}
+
+fn category_cache_point_count(data: &c::CategoryAxisData) -> Option<usize> {
+  let count = match data.category_axis_data_choice.as_ref()? {
+    c::CategoryAxisDataChoice::StringReference(reference) => {
+      reference.string_cache.as_deref()?.point_count.as_ref()
+    }
+    c::CategoryAxisDataChoice::StringLiteral(literal) => literal.point_count.as_ref(),
+    c::CategoryAxisDataChoice::NumberReference(reference) => {
+      reference.numbering_cache.as_deref()?.point_count.as_ref()
+    }
+    c::CategoryAxisDataChoice::NumberLiteral(literal) => literal.point_count.as_ref(),
+    c::CategoryAxisDataChoice::MultiLevelStringReference(reference) => reference
+      .multi_level_string_cache
+      .as_deref()?
+      .point_count
+      .as_ref(),
+  }?;
+  usize::try_from(count.val).ok()
 }
 
 fn multi_level_category_labels(cache: &c::MultiLevelStringCache) -> IndexedCategoryLabels {
@@ -7180,20 +8004,49 @@ fn grouped_category_level(
   groups
 }
 
-fn chart_numeric_category_values(chart_space: &c::ChartSpace) -> Vec<Option<f64>> {
-  series(chart_space)
-    .into_iter()
-    .filter_map(|series| series.category_axis_data)
-    .find_map(indexed_category_axis_numeric_values)
-    .unwrap_or_default()
+fn series_has_uncached_numeric_reference(series: ChartSeriesRef<'_>) -> bool {
+  // PowerPoint fixed output excludes series whose value reference has no
+  // saved cache. A present empty cache or an absent c:val retains the series.
+  matches!(
+    series.values.and_then(|values| values.values_choice.as_ref()),
+    Some(c::ValuesChoice::NumberReference(reference)) if reference.numbering_cache.is_none()
+  )
 }
 
-fn chart_numeric_category_format_code(chart_space: &c::ChartSpace) -> Option<String> {
-  series(chart_space)
-    .into_iter()
-    .filter_map(|series| series.category_axis_data)
-    .find_map(indexed_category_axis_number_format_code)
-    .map(ToOwned::to_owned)
+pub(crate) fn powerpoint_cartesian_series_all_uncached(chart_space: &c::ChartSpace) -> bool {
+  if kind(chart_space) == ChartKind::Pie {
+    return false;
+  }
+  let sources = series(chart_space);
+  !sources.is_empty()
+    && sources
+      .into_iter()
+      .all(series_has_uncached_numeric_reference)
+}
+
+fn chart_numeric_categories(
+  chart_space: &c::ChartSpace,
+  host: ChartHostApplication,
+) -> (Vec<Option<f64>>, Option<String>) {
+  let sources = series(chart_space);
+  let categories = || {
+    sources
+      .iter()
+      .copied()
+      .filter(|source| {
+        host != ChartHostApplication::Presentation
+          || !series_has_uncached_numeric_reference(*source)
+      })
+      .filter_map(|series| series.category_axis_data)
+  };
+  (
+    categories()
+      .find_map(indexed_category_axis_numeric_values)
+      .unwrap_or_default(),
+    categories()
+      .find_map(indexed_category_axis_number_format_code)
+      .map(ToOwned::to_owned),
+  )
 }
 
 fn indexed_category_axis_number_format_code(data: &c::CategoryAxisData) -> Option<&str> {
@@ -7260,7 +8113,7 @@ pub fn date_axis_ticks_with_maximum_auto_increment_count(
 ) -> Option<Vec<ChartCategoryTick>> {
   let axis = chart.date_axis?;
   let scale = date_axis_scale(chart)?;
-  let interval = date_axis_major_interval(axis, scale, maximum_auto_increment_count);
+  let interval = date_axis_major_interval(chart, axis, scale, maximum_auto_increment_count);
   let date_1904 = chart.date_1904;
   let (mut year, mut month, mut day) = chart_date_from_serial(scale.minimum as i64, date_1904)?;
   let (format_code, source_linked) = effective_date_axis_number_format(chart, axis);
@@ -7303,7 +8156,8 @@ pub fn date_axis_minor_tick_positions_with_maximum_auto_increment_count(
 ) -> Option<Vec<f64>> {
   let axis = chart.date_axis?;
   let scale = date_axis_scale(chart)?;
-  let interval = date_axis_minor_interval(axis, scale, maximum_auto_increment_count);
+  let major = date_axis_major_interval(chart, axis, scale, maximum_auto_increment_count);
+  let interval = date_axis_minor_interval(axis, scale, major);
   let date_1904 = chart.date_1904;
   let (mut year, mut month, mut day) = chart_date_from_serial(scale.minimum as i64, date_1904)?;
   let mut positions = Vec::new();
@@ -7335,6 +8189,70 @@ pub fn date_axis_data_position(chart: &ClusteredColumnChart<'_>, serial: f64) ->
   date_axis_data_position_with_shift(chart, serial, false)
 }
 
+/// A bar on an Excel date axis occupies one base period, even when the
+/// source skips months or the printed major increment spans several periods.
+#[derive(Clone, Copy)]
+pub(crate) struct DateBarSlots {
+  first: i64,
+  pub count: usize,
+  unit: c::TimeUnitValues,
+  date_1904: bool,
+}
+
+impl DateBarSlots {
+  pub fn for_chart(chart: &ClusteredColumnChart<'_>) -> Option<Self> {
+    if chart.host != ChartHostApplication::Spreadsheet || !chart.category_axis_shifted {
+      return None;
+    }
+    let scale = date_axis_scale(chart)?;
+    let unit = scale.resolution;
+    let date_1904 = chart.date_1904;
+    let first = Self::period(scale.minimum, unit, date_1904)?;
+    let last = Self::period(scale.maximum, unit, date_1904)?;
+    let count = usize::try_from(last.checked_sub(first)?).ok()?;
+    (count > 0).then_some(Self {
+      first,
+      count,
+      unit,
+      date_1904,
+    })
+  }
+
+  fn period(serial: f64, unit: c::TimeUnitValues, date_1904: bool) -> Option<i64> {
+    if !serial.is_finite() {
+      return None;
+    }
+    let serial = serial.floor() as i64;
+    match unit {
+      c::TimeUnitValues::Days => Some(serial),
+      unit => {
+        let (y, m, _) = chart_date_from_serial(serial, date_1904)?;
+        Some(if unit == c::TimeUnitValues::Years {
+          i64::from(y)
+        } else {
+          i64::from(y) * 12 + i64::from(m) - 1
+        })
+      }
+    }
+  }
+
+  pub fn index(self, serial: f64) -> Option<usize> {
+    let index =
+      usize::try_from(Self::period(serial, self.unit, self.date_1904)?.checked_sub(self.first)?)
+        .ok()?;
+    (index < self.count).then_some(index)
+  }
+}
+
+fn excel_date_line_uses_period_slots(chart: &ClusteredColumnChart<'_>) -> bool {
+  chart.host == ChartHostApplication::Spreadsheet
+    && !chart.series.is_empty()
+    && chart
+      .series
+      .iter()
+      .all(|series| series.kind == ChartSeriesKind::Line)
+}
+
 /// Maps a stock-series date to the center of its shifted category slot.
 ///
 /// Stock high-low lines and up/down bars use the category-axis scale rather
@@ -7356,6 +8274,18 @@ fn date_axis_data_position_with_shift(
     return None;
   }
   let scale = date_axis_scale(chart)?;
+  if scale.resolution != c::TimeUnitValues::Days && excel_date_line_uses_period_slots(chart) {
+    let whole_days = serial.floor();
+    if whole_days < i64::MIN as f64 || whole_days > i64::MAX as f64 {
+      return None;
+    }
+    let (mut year, mut month, mut day) =
+      chart_date_from_serial(whole_days as i64, chart.date_1904)?;
+    align_date_to_resolution_start(&mut year, &mut month, &mut day, scale.resolution);
+    // Excel places line data at the calendar period's tick, even when the
+    // source cell includes a day within the month.
+    return date_axis_position(chart, scale, year, month, day, true);
+  }
   let minimum = date_axis_scaled_serial_value(chart, scale, scale.minimum, false)?;
   let maximum = date_axis_scaled_serial_value(chart, scale, scale.maximum, false)?;
   let value = date_axis_scaled_serial_value(chart, scale, serial, shifted)?;
@@ -7475,6 +8405,7 @@ fn align_date_to_resolution_start(
 }
 
 fn date_axis_major_interval(
+  chart: &ClusteredColumnChart<'_>,
   axis: &c::DateAxis,
   scale: DateAxisScale,
   maximum_auto_increment_count: usize,
@@ -7496,7 +8427,33 @@ fn date_axis_major_interval(
     };
   }
 
-  let maximum_count = maximum_auto_increment_count.max(2).saturating_sub(1) as i64;
+  let maximum_auto_increment_count = maximum_auto_increment_count.max(2);
+  if (chart.host == ChartHostApplication::Presentation || excel_date_line_uses_period_slots(chart))
+    && scale.resolution == c::TimeUnitValues::Months
+    && let Some((first_year, first_month, _)) =
+      chart_date_from_serial(scale.minimum as i64, chart.date_1904)
+    && let Some((last_year, last_month, _)) =
+      chart_date_from_serial(scale.maximum as i64, chart.date_1904)
+  {
+    // The bounds have already been aligned to whole months. The shifted
+    // scale has a final boundary after its last caption, while an on-tick
+    // scale can paint both of its bounds. Compute the actual month stride
+    // for the admitted caption count before considering a year scale.
+    let months =
+      (i64::from(last_year) - i64::from(first_year)) * 12 + i64::from(last_month - first_month);
+    let tick_count = months as u64 + u64::from(!scale.shifted);
+    let count = tick_count
+      .div_ceil(maximum_auto_increment_count as u64)
+      .max(1);
+    if count < 12 {
+      return DateAxisInterval {
+        count: count as i32,
+        unit: c::TimeUnitValues::Months,
+      };
+    }
+  }
+
+  let maximum_count = maximum_auto_increment_count.saturating_sub(1) as i64;
   let day_count = (scale.maximum - scale.minimum).floor().max(1.0) as i64;
   let interval_days = day_count / maximum_count.max(1);
   let (mut unit, days_per_unit) =
@@ -7522,9 +8479,8 @@ fn date_axis_major_interval(
 fn date_axis_minor_interval(
   axis: &c::DateAxis,
   scale: DateAxisScale,
-  maximum_auto_increment_count: usize,
+  major: DateAxisInterval,
 ) -> DateAxisInterval {
-  let major = date_axis_major_interval(axis, scale, maximum_auto_increment_count);
   if let Some(count) = axis
     .minor_unit
     .as_ref()
@@ -7711,11 +8667,7 @@ fn effective_date_axis_number_format<'a>(
   let authored = numbering_format
     .map(|format| format.format_code.as_str())
     .filter(|format| !format.is_empty());
-  let source_linked = numbering_format.is_none_or(|format| {
-    format
-      .source_linked
-      .is_none_or(|source_linked| source_linked.as_bool())
-  });
+  let source_linked = number_format_is_source_linked(numbering_format);
   if source_linked {
     (
       chart.category_number_format_code.as_deref().or(authored),
@@ -7727,6 +8679,10 @@ fn effective_date_axis_number_format<'a>(
 }
 
 fn chart_date_from_serial(serial: i64, date_1904: bool) -> Option<(i32, i32, i32)> {
+  // Leave calendar conversion within the supported signed 32-bit year range.
+  if !(i64::from(i32::MIN) * 366..=i64::from(i32::MAX) * 366).contains(&serial) {
+    return None;
+  }
   let unix_days = serial
     - if date_1904 {
       24_107
@@ -7853,7 +8809,7 @@ fn indexed_values(values: &c::Values) -> Vec<Option<f64>> {
   indexed_numeric_values_with_point_count(points, point_count)
 }
 
-fn indexed_string_points(points: &[c::StringPoint]) -> Vec<String> {
+fn indexed_string_points(points: &[c::StringPoint], preserve_whitespace: bool) -> Vec<String> {
   let length = points
     .iter()
     .filter_map(|point| usize::try_from(point.index).ok())
@@ -7864,7 +8820,12 @@ fn indexed_string_points(points: &[c::StringPoint]) -> Vec<String> {
     let Ok(index) = usize::try_from(point.index) else {
       continue;
     };
-    result[index] = point.numeric_value.trim().to_string();
+    let value = point.numeric_value.trim();
+    result[index] = if preserve_whitespace && !value.is_empty() {
+      point.numeric_value.clone()
+    } else {
+      value.to_owned()
+    };
   }
   result
 }
@@ -7899,8 +8860,18 @@ fn indexed_formatted_numeric_point_texts(
   result
 }
 
-fn data_labels_range_values(range: Option<&c15::DataLabelsRange>) -> Vec<String> {
-  let Some(cache) = range.and_then(|range| range.data_labels_range_chache.as_deref()) else {
+fn data_labels_range_values(
+  range: Option<&c15::DataLabelsRange>,
+  label_cell_text: Option<&ChartLabelCellText<'_>>,
+  point_count: usize,
+) -> Vec<String> {
+  let Some(range) = range else {
+    return Vec::new();
+  };
+  if let Some(values) = label_cell_text.and_then(|text| text(&range.formula, point_count)) {
+    return values;
+  }
+  let Some(cache) = range.data_labels_range_chache.as_deref() else {
     return Vec::new();
   };
   let length = cache
@@ -7908,13 +8879,15 @@ fn data_labels_range_values(range: Option<&c15::DataLabelsRange>) -> Vec<String>
     .iter()
     .filter_map(|point| usize::try_from(point.index).ok())
     .max()
-    .map_or(0, |index| index + 1);
+    .map_or(0, |index| index.saturating_add(1))
+    .min(point_count);
   let mut values = vec![String::new(); length];
   for point in &cache.string_point {
-    let Ok(index) = usize::try_from(point.index) else {
-      continue;
-    };
-    values[index] = point.numeric_value.clone();
+    if let Ok(index) = usize::try_from(point.index)
+      && let Some(value) = values.get_mut(index)
+    {
+      value.clone_from(&point.numeric_value);
+    }
   }
   values
 }
@@ -7975,6 +8948,33 @@ fn bar_series_data_labels_range(series: &c::BarChartSeries) -> Option<&c15::Data
         _ => None,
       },
     )
+}
+
+fn bar_series_inversion(series: &c::BarChartSeries) -> BarSeriesInversion<'_> {
+  use ooxmlsdk::schemas::c14;
+
+  let solid_fill = series
+    .bar_ser_extension_list
+    .iter()
+    .flat_map(|list| &list.bar_ser_extension)
+    .find_map(|extension| {
+      let c::BarSerExtensionChoice::InvertSolidFillFormat(format) =
+        extension.bar_ser_extension_choice.as_ref()?
+      else {
+        return None;
+      };
+      match format.shape_properties.shape_properties_choice2.as_ref()? {
+        c14::ShapePropertiesChoice2::SolidFill(fill) => Some(fill.as_ref()),
+        _ => None,
+      }
+    });
+  BarSeriesInversion {
+    enabled: series
+      .invert_if_negative
+      .as_ref()
+      .map(|flag| flag.val.is_none_or(|value| value.as_bool())),
+    solid_fill,
+  }
 }
 
 fn area_series_data_labels_range(series: &c::AreaChartSeries) -> Option<&c15::DataLabelsRange> {
@@ -8081,6 +9081,7 @@ fn area_series_ref(ser: &c::AreaChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: area_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: None,
     smooth: None,
@@ -8101,6 +9102,7 @@ fn line_series_ref(ser: &c::LineChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: line_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: ser.marker.as_deref(),
     smooth: ser.smooth.as_ref(),
@@ -8121,6 +9123,7 @@ fn radar_series_ref(ser: &c::RadarChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: radar_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: ser.marker.as_deref(),
     smooth: None,
@@ -8141,6 +9144,7 @@ fn scatter_series_ref(ser: &c::ScatterChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: scatter_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: ser.marker.as_deref(),
     smooth: ser.smooth.as_ref(),
@@ -8161,6 +9165,7 @@ fn pie_series_ref(ser: &c::PieChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: pie_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: None,
     smooth: None,
@@ -8181,6 +9186,7 @@ fn bar_series_ref(ser: &c::BarChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: bar_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: Some(bar_series_inversion(ser)),
     data_points: &ser.data_point,
     marker: None,
     smooth: None,
@@ -8201,6 +9207,7 @@ fn surface_series_ref(ser: &c::SurfaceChartSeries) -> ChartSeriesRef<'_> {
     data_labels: None,
     data_labels_range: None,
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &[],
     marker: None,
     smooth: None,
@@ -8221,6 +9228,7 @@ fn bubble_series_ref(ser: &c::BubbleChartSeries) -> ChartSeriesRef<'_> {
     data_labels: ser.data_labels.as_deref(),
     data_labels_range: bubble_series_data_labels_range(ser),
     chart_shape_properties: ser.chart_shape_properties.as_deref(),
+    bar_inversion: None,
     data_points: &ser.data_point,
     marker: None,
     smooth: None,
@@ -8259,20 +9267,43 @@ fn push_chart_text(texts: &mut Vec<String>, chart_text: &c::ChartText) {
 fn push_rich_texts(texts: &mut Vec<String>, paragraphs: &[a::Paragraph]) {
   for paragraph in paragraphs {
     let mut text = String::new();
-    for choice in &paragraph.paragraph_choice {
-      match choice {
-        a::ParagraphChoice::Run(run) => text.push_str(&run.text),
-        a::ParagraphChoice::Field(field) => {
-          if let Some(value) = field.text.as_deref() {
-            text.push_str(value);
-          }
-        }
-        a::ParagraphChoice::Break(_) => {}
-        a::ParagraphChoice::TextMath(math) => text.push_str(&text_math_text(math)),
-        a::ParagraphChoice::AlternateContent(_) => {}
-      }
-    }
+    append_rich_paragraph_text(&mut text, paragraph, "");
     push_unique_text(texts, &text);
+  }
+}
+
+pub(crate) fn chart_title_with_line_breaks(rich: &c::RichText) -> Option<String> {
+  let (first, following) = rich.paragraph.split_first()?;
+  if following.is_empty()
+    && !first
+      .paragraph_choice
+      .iter()
+      .any(|choice| matches!(choice, a::ParagraphChoice::Break(_)))
+  {
+    return None;
+  }
+  let mut title = String::new();
+  append_rich_paragraph_text(&mut title, first, "\n");
+  for paragraph in following {
+    title.push('\n');
+    append_rich_paragraph_text(&mut title, paragraph, "\n");
+  }
+  Some(title)
+}
+
+fn append_rich_paragraph_text(text: &mut String, paragraph: &a::Paragraph, line_break: &str) {
+  for choice in &paragraph.paragraph_choice {
+    match choice {
+      a::ParagraphChoice::Run(run) => text.push_str(&run.text),
+      a::ParagraphChoice::Field(field) => {
+        if let Some(value) = field.text.as_deref() {
+          text.push_str(value);
+        }
+      }
+      a::ParagraphChoice::Break(_) => text.push_str(line_break),
+      a::ParagraphChoice::TextMath(math) => text.push_str(&text_math_text(math)),
+      a::ParagraphChoice::AlternateContent(_) => {}
+    }
   }
 }
 
@@ -8538,6 +9569,29 @@ mod tests {
   };
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
   use ooxmlsdk::sdk::SdkType;
+
+  #[test]
+  fn measured_rich_chart_title_preserves_authored_lines() {
+    let source = c::ChartSpace::from_bytes(
+      br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <c:chart><c:title><c:tx><c:rich><a:bodyPr/>
+          <a:p><a:r><a:t>Title</a:t></a:r></a:p><a:p/>
+          <a:p><a:r><a:t>Title</a:t></a:r><a:br/><a:r><a:t>Detail</a:t></a:r></a:p>
+          <a:p><a:r><a:t>Title</a:t></a:r></a:p>
+        </c:rich></c:tx></c:title><c:plotArea/></c:chart></c:chartSpace>"#,
+    )
+    .unwrap();
+    let rich = super::chart_title_rich_text(source.chart.title.as_deref()).unwrap();
+    assert_eq!(
+      super::chart_title_with_line_breaks(rich).as_deref(),
+      Some("Title\n\nTitle\nDetail\nTitle")
+    );
+    assert_eq!(
+      chart_title_text(&source.chart),
+      Some(ChartTitleText::Explicit("Title TitleDetail".to_owned()))
+    );
+  }
 
   #[test]
   fn main_title_retains_outer_clamp_extents_after_position_validation() {
@@ -9012,8 +10066,11 @@ mod tests {
       ),
     ] {
       for (index, expected) in expected.into_iter().enumerate() {
-        let (scheme, transforms) =
-          super::automatic_chart_color_components(28, index, maximum, true);
+        let (scheme, transforms) = super::automatic_chart_color_components(
+          28,
+          index,
+          super::AutomaticChartColorRange::WordIndicesThrough(maximum),
+        );
         assert_eq!(scheme, super::a::SchemeColorValues::Accent2);
         assert_eq!(transforms, [None, expected]);
       }
@@ -9267,31 +10324,23 @@ mod tests {
     assert_eq!(layout.y_mode, super::ChartLayoutMode::Factor);
     let powerpoint =
       super::pie_chart_model_for_host(&source, super::ChartHostApplication::Presentation).unwrap();
-    assert!(powerpoint.data_labels[0].layout.is_none());
-    let modern = c::ChartSpace::from_bytes(
-      br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c:chart><c:plotArea><c:pieChart><c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls><c:dLbl><c:idx val="0"/><c:layout><c:manualLayout><c:x val="0.2"/><c:y val="0.1"/></c:manualLayout></c:layout><c:extLst><c:ext uri="{CE6537A1-D6FC-4f65-9D91-7224C49458BB}"><c15:layout><c:manualLayout><c:x val="-0.2"/><c:y val="-0.2"/></c:manualLayout></c15:layout></c:ext></c:extLst></c:dLbl><c:showVal val="1"/></c:dLbls><c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit></c:val></c:ser></c:pieChart></c:plotArea></c:chart></c:chartSpace>"#,
-    )
-    .unwrap();
-    let word =
-      super::pie_chart_model_for_host(&modern, super::ChartHostApplication::Wordprocessing)
-        .unwrap();
-    assert_eq!(word.data_labels[0].layout, Some(layout));
-    let powerpoint =
-      super::pie_chart_model_for_host(&modern, super::ChartHostApplication::Presentation).unwrap();
-    assert_eq!(powerpoint.data_labels[0].layout.unwrap().x, Some(-0.2));
-    assert_eq!(powerpoint.data_labels[0].layout.unwrap().y, Some(-0.2));
+    assert_eq!(powerpoint.data_labels[0].layout, Some(layout));
   }
 
   #[test]
   fn cartesian_label_extension_position_preserves_host_ownership() {
-    // Word controls retain c:layout for both an empty c15:layout and one
-    // containing different coordinates. PowerPoint uses the modern position.
-    for modern in [
-      "",
-      r#"<c:manualLayout><c:x val="-0.2"/><c:y val="-0.2"/></c:manualLayout>"#,
+    // Native PowerPoint controls use the same c:layout priority as Word.
+    // They also restore coordinates from c15:layout when it is the only layout.
+    let legacy =
+      r#"<c:layout><c:manualLayout><c:x val="0.2"/><c:y val="0.1"/></c:manualLayout></c:layout>"#;
+    let modern = r#"<c:manualLayout><c:x val="-0.2"/><c:y val="-0.2"/><c:w val="0.4"/><c:h val="0.3"/></c:manualLayout>"#;
+    for (legacy, modern, expected) in [
+      (legacy, "", (0.2, 0.1)),
+      (legacy, modern, (0.2, 0.1)),
+      ("", modern, (-0.2, -0.2)),
     ] {
       let xml = format!(
-        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c:chart><c:plotArea><c:bar3DChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls><c:dLbl><c:idx val="0"/><c:layout><c:manualLayout><c:x val="0.2"/><c:y val="0.1"/></c:manualLayout></c:layout><c:extLst><c:ext uri="{{CE6537A1-D6FC-4f65-9D91-7224C49458BB}}"><c15:layout>{modern}</c15:layout></c:ext></c:extLst></c:dLbl><c:showVal val="1"/></c:dLbls><c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit></c:val></c:ser></c:bar3DChart></c:plotArea></c:chart></c:chartSpace>"#
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:c15="http://schemas.microsoft.com/office/drawing/2012/chart"><c:chart><c:plotArea><c:bar3DChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls><c:dLbl><c:idx val="0"/>{legacy}<c:extLst><c:ext uri="{{CE6537A1-D6FC-4f65-9D91-7224C49458BB}}"><c15:layout>{modern}</c15:layout></c:ext></c:extLst></c:dLbl><c:showVal val="1"/></c:dLbls><c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit></c:val></c:ser></c:bar3DChart></c:plotArea></c:chart></c:chartSpace>"#
       );
       let source = c::ChartSpace::from_bytes(xml.as_bytes()).unwrap();
       let word = super::cartesian_chart_for_host_locales(
@@ -9301,9 +10350,10 @@ mod tests {
         None,
       )
       .unwrap();
-      let layout = word.series[0].data_labels[0].layout.unwrap();
-      assert_eq!(layout.x, Some(0.2));
-      assert_eq!(layout.y, Some(0.1));
+      let word_position = word.series[0].data_labels[0]
+        .layout
+        .map(|layout| (layout.x.unwrap(), layout.y.unwrap()));
+      assert_eq!(word_position, (!legacy.is_empty()).then_some((0.2, 0.1)));
       let powerpoint = super::cartesian_chart_for_host_locales(
         &source,
         super::ChartHostApplication::Presentation,
@@ -9311,13 +10361,13 @@ mod tests {
         None,
       )
       .unwrap();
-      if modern.is_empty() {
-        assert!(powerpoint.series[0].data_labels[0].layout.is_none());
-      } else {
-        let layout = powerpoint.series[0].data_labels[0].layout.unwrap();
-        assert_eq!(layout.x, Some(-0.2));
-        assert_eq!(layout.y, Some(-0.2));
-      }
+      let label = &powerpoint.series[0].data_labels[0];
+      let layout = label.layout.unwrap();
+      assert_eq!((layout.x.unwrap(), layout.y.unwrap()), expected);
+      let dimensions = label
+        .text_frame_layout
+        .map(|size| (size.width.unwrap(), size.height.unwrap()));
+      assert_eq!(dimensions, (!modern.is_empty()).then_some((0.4, 0.3)));
     }
   }
 
@@ -9332,6 +10382,39 @@ mod tests {
         super::word_split_pie_percentages(&values, 4.0 + last, &[3, 4]),
         expected
       );
+    }
+  }
+
+  #[test]
+  fn excel_reconciles_pie_percent_labels_in_point_order() {
+    for (values, expected) in [
+      (["3", "2", "5", "0", "2"], [25, 17, 41, 0, 17]),
+      (["2", "2", "0", "3", "5"], [17, 17, 0, 25, 41]),
+      (["1", "1", "1", "0", "0"], [34, 33, 33, 0, 0]),
+      (
+        ["8.199999999999999", "1.2", "1.2", "1.2", "2.2"],
+        [59, 8, 8, 9, 16],
+      ),
+    ] {
+      let points: String = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| format!(r#"<c:pt idx="{index}"><c:v>{value}</c:v></c:pt>"#))
+        .collect();
+      let xml = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart><c:plotArea><c:pie3DChart><c:ser><c:idx val="0"/><c:order val="0"/>
+          <c:dLbls><c:showPercent val="1"/></c:dLbls><c:val><c:numLit>{points}</c:numLit></c:val>
+        </c:ser></c:pie3DChart></c:plotArea></c:chart></c:chartSpace>"#
+      );
+      let source = c::ChartSpace::from_bytes(xml.as_bytes()).unwrap();
+      let chart = super::pie_chart_model(&source).unwrap();
+      let labels: Vec<_> = chart
+        .data_labels
+        .into_iter()
+        .map(|label| label.text)
+        .collect();
+      assert_eq!(labels, expected.map(|percent| format!("{percent}%")));
     }
   }
 
@@ -9417,7 +10500,18 @@ mod tests {
       fixed_output_texts_for_ui_language(&chart_space, None),
       ["A"]
     );
-    assert!(!pie.vary_colors);
+    assert!(pie.vary_colors);
+    assert!(
+      !super::pie_chart_model_with_options(
+        &chart_space,
+        super::ChartModelOptions {
+          legacy_excel_defaults: true,
+          ..super::ChartModelOptions::new(super::ChartHostApplication::Spreadsheet, None, None)
+        },
+      )
+      .unwrap()
+      .vary_colors
+    );
     assert_eq!(pie.data_point_fills.len(), 1);
   }
 
@@ -9670,6 +10764,40 @@ mod tests {
   }
 
   #[test]
+  fn powerpoint_line_point_labels_use_their_own_position_and_components() {
+    let space = c::ChartSpace::from_bytes(
+      br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart><c:plotArea><c:lineChart><c:grouping val="standard"/><c:ser>
+          <c:idx val="0"/><c:order val="0"/>
+          <c:dLbls>
+            <c:dLbl><c:idx val="0"/><c:showVal val="1"/></c:dLbl>
+            <c:dLbl><c:idx val="1"/><c:dLblPos val="t"/><c:showVal val="1"/></c:dLbl>
+            <c:dLbl><c:idx val="2"/></c:dLbl>
+            <c:dLblPos val="l"/><c:showVal val="1"/>
+          </c:dLbls>
+          <c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt>
+            <c:pt idx="2"><c:v>3</c:v></c:pt><c:pt idx="3"><c:v>4</c:v></c:pt></c:numLit></c:val>
+        </c:ser></c:lineChart></c:plotArea></c:chart>
+      </c:chartSpace>"#,
+    )
+    .expect("line chart");
+    let chart = super::cartesian_chart_for_host_locales(
+      &space,
+      super::ChartHostApplication::Presentation,
+      None,
+      None,
+    )
+    .expect("line chart model");
+    let labels = chart.series[0]
+      .data_labels
+      .iter()
+      .map(|label| (label.point_index, label.position, label.position_explicit))
+      .collect::<Vec<_>>();
+    use c::DataLabelPositionValues::{Left, Right, Top};
+    assert_eq!(labels, [(0, Right, false), (1, Top, true), (3, Left, true)]);
+  }
+
+  #[test]
   fn series_data_label_settings_expand_to_points_before_point_deletes() {
     let chart_space = c::ChartSpace::from_bytes(
       br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:ser><c:idx val="0"/><c:order val="0"/><c:tx><c:v>Revenue</c:v></c:tx><c:dLbls><c:dLbl><c:idx val="1"/><c:delete val="1"/></c:dLbl><c:dLblPos val="outEnd"/><c:showVal val="1"/><c:showCatName val="1"/><c:separator>, </c:separator></c:dLbls><c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"#,
@@ -9829,6 +10957,40 @@ mod tests {
   }
 
   #[test]
+  fn excel_value_axis_selects_the_unit_before_rounding_padded_limits() {
+    let mut axis = c::ValueAxis::default();
+    for (values, budget, expected) in [
+      ([-2.0, 7.09], 10, (-3.0, 8.0, 1.0)),
+      ([-2.0, 7.091], 10, (-4.0, 8.0, 2.0)),
+      ([-2.0, 7.0], 9, (-4.0, 8.0, 2.0)),
+      ([-9.05, 9.12], 10, (-10.0, 12.0, 2.0)),
+      ([0.0, 9.2], 10, (0.0, 10.0, 1.0)),
+    ] {
+      let scale = super::excel_linear_value_axis_scale(values, &axis, budget).unwrap();
+      assert_eq!((scale.minimum, scale.maximum, scale.major_unit), expected);
+    }
+
+    axis.scaling.min_axis_value = Some(c::MinAxisValue { val: -5.5 });
+    let scale = super::excel_linear_value_axis_scale([-5.0, 4.0], &axis, 10).unwrap();
+    assert_eq!(
+      (scale.minimum, scale.maximum, scale.major_unit),
+      (-5.5, 4.5, 1.0)
+    );
+    axis.scaling.min_axis_value = Some(c::MinAxisValue { val: -5.53 });
+    let scale = super::excel_linear_value_axis_scale([-5.0, 4.0], &axis, 10).unwrap();
+    assert_eq!(scale.major_unit, 2.0);
+
+    axis.scaling.min_axis_value = None;
+    axis.scaling.max_axis_value = Some(c::MaxAxisValue { val: 7.0 });
+    axis.major_unit = Some(c::MajorUnit { val: 2.0 });
+    let scale = super::excel_linear_value_axis_scale([-5.0, 7.0], &axis, 10).unwrap();
+    assert_eq!(
+      (scale.minimum, scale.maximum, scale.major_unit),
+      (-7.0, 7.0, 2.0)
+    );
+  }
+
+  #[test]
   fn three_dimensional_linear_scale_keeps_a_value_on_the_increment_border() {
     let scale = linear_axis_scale_with_options(
       [2.0, 2.0, 3.0, 5.0],
@@ -9906,7 +11068,39 @@ mod tests {
   #[test]
   fn three_dimensional_bar_model_preserves_view_shape_and_gap_depth() {
     let chart_space = c::ChartSpace::from_bytes(
-      br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:view3D><c:rotX val="25"/><c:rotY val="35"/><c:hPercent val="120"/><c:depthPercent val="180"/><c:rAngAx val="0"/><c:perspective val="60"/></c:view3D><c:plotArea><c:bar3DChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:pt idx="0"><c:v>5</c:v></c:pt></c:numLit></c:val></c:ser><c:gapDepth val="225"/><c:shape val="pyramidToMax"/><c:axId val="1"/><c:axId val="2"/><c:axId val="3"/></c:bar3DChart><c:catAx><c:axId val="1"/><c:scaling/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx><c:serAx><c:axId val="3"/><c:scaling/><c:axPos val="b"/><c:crossAx val="2"/></c:serAx></c:plotArea></c:chart></c:chartSpace>"#,
+      br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart>
+          <c:view3D>
+            <c:rotX val="25"/><c:rotY val="35"/><c:hPercent val="120"/><c:depthPercent val="180"/>
+            <c:rAngAx val="0"/><c:perspective val="60"/>
+          </c:view3D>
+          <c:plotArea>
+            <c:bar3DChart>
+              <c:barDir val="col"/><c:grouping val="clustered"/>
+              <c:ser>
+                <c:idx val="0"/><c:order val="0"/>
+                <c:cat><c:strLit><c:pt idx="0"><c:v>A</c:v></c:pt></c:strLit></c:cat>
+                <c:val><c:numLit><c:pt idx="0"><c:v>5</c:v></c:pt></c:numLit></c:val>
+              </c:ser>
+              <c:ser>
+                <c:idx val="1"/><c:order val="1"/>
+                <c:val><c:numLit><c:pt idx="0"><c:v>4</c:v></c:pt></c:numLit></c:val>
+                <c:shape val="coneToMax"/>
+              </c:ser>
+              <c:ser>
+                <c:idx val="2"/><c:order val="2"/>
+                <c:val><c:numLit><c:pt idx="0"><c:v>3</c:v></c:pt></c:numLit></c:val>
+                <c:shape/>
+              </c:ser>
+              <c:gapDepth val="225"/><c:shape val="pyramidToMax"/>
+              <c:axId val="1"/><c:axId val="2"/><c:axId val="3"/>
+            </c:bar3DChart>
+            <c:catAx><c:axId val="1"/><c:scaling/><c:axPos val="b"/><c:crossAx val="2"/></c:catAx>
+            <c:valAx><c:axId val="2"/><c:scaling/><c:axPos val="l"/><c:crossAx val="1"/></c:valAx>
+            <c:serAx><c:axId val="3"/><c:scaling/><c:axPos val="b"/><c:crossAx val="2"/></c:serAx>
+          </c:plotArea>
+        </c:chart>
+      </c:chartSpace>"#,
     )
     .expect("chart space");
 
@@ -9919,8 +11113,24 @@ mod tests {
     assert_eq!(view.depth_percent, 180.0);
     assert!(!view.right_angle_axes);
     assert_eq!(view.perspective_half_degrees, 60.0);
-    assert_eq!(chart.series[0].shape_3d, c::ShapeValues::PyramidToMaximum);
-    assert_eq!(chart.series[0].gap_depth_percent, 225.0);
+    assert_eq!(
+      chart
+        .series
+        .iter()
+        .map(|series| series.shape_3d)
+        .collect::<Vec<_>>(),
+      [
+        c::ShapeValues::PyramidToMaximum,
+        c::ShapeValues::ConeToMax,
+        c::ShapeValues::Box,
+      ]
+    );
+    assert!(
+      chart
+        .series
+        .iter()
+        .all(|series| series.gap_depth_percent == 225.0)
+    );
   }
 
   #[test]

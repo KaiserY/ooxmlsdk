@@ -1,4 +1,4 @@
-//! Word's Cartesian 3-D scene uses independently projected raster tiles.
+//! Office's fixed-output 3-D charts use independently projected raster tiles.
 //!
 //! Native GFX Print captures and its tile iterator establish a 512-pixel
 //! limit, balanced tile counts and independent integer device/pixel extents.
@@ -84,39 +84,64 @@ fn tiles(
   Some(tiles)
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct SceneLayers<'a> {
+  pub base_shadow: Option<(usize, &'a super::shadow_plane::ImagePlane)>,
+  pub mesh: Option<&'a super::word_pie_scene::Scene>,
+  pub floor_mesh: Option<&'a super::word_pie_scene::Scene>,
+  pub foreground_start: Option<usize>,
+}
+
 pub(super) fn rasterize(
   items: &[DisplayItem<'static>],
   viewport: Rect,
   printer_size: (u32, u32),
   mapping: PageToRasterMapping,
+  layers: SceneLayers<'_>,
 ) -> Option<RgbaImage> {
+  let (items, foreground) = items.split_at(layers.foreground_start.unwrap_or(items.len()));
+  let render = |mapping| {
+    let mut image = if let Some((wall_count, shadow)) = layers.base_shadow {
+      let (walls, markers) = items.split_at_checked(wall_count)?;
+      let mut image = rasterize_vector_scene_at_mapping(walls, mapping)?;
+      if let Some(floor) = layers.floor_mesh {
+        image::imageops::overlay(&mut image, &floor.rasterize(mapping)?, 0, 0);
+      }
+      image::imageops::overlay(&mut image, &shadow.rasterize(mapping)?, 0, 0);
+      image::imageops::overlay(
+        &mut image,
+        &rasterize_vector_scene_at_mapping(markers, mapping)?,
+        0,
+        0,
+      );
+      image
+    } else {
+      rasterize_vector_scene_at_mapping(items, mapping)?
+    };
+    if let Some(mesh) = layers.mesh {
+      image::imageops::overlay(&mut image, &mesh.rasterize(mapping)?, 0, 0);
+    }
+    if !foreground.is_empty() {
+      image::imageops::overlay(
+        &mut image,
+        &rasterize_vector_scene_at_mapping(foreground, mapping)?,
+        0,
+        0,
+      );
+    }
+    Some(image)
+  };
   if mapping.width_px <= MAXIMUM_TILE_EXTENT && mapping.height_px <= MAXIMUM_TILE_EXTENT {
-    return rasterize_vector_scene_at_mapping(items, mapping);
+    return render(mapping);
   }
   let mut output = RgbaImage::new(mapping.width_px, mapping.height_px);
   for tile in tiles(viewport, printer_size, mapping)? {
-    let image = rasterize_vector_scene_at_mapping(items, tile.mapping)?;
-    image::imageops::replace(&mut output, &image, i64::from(tile.x), i64::from(tile.y));
-  }
-  Some(output)
-}
-
-/// A surface mesh shares the native tiled projection with its enclosing
-/// walls. Those walls are behind the bounded surface; the mesh itself owns
-/// per-sample depth testing. Keep resolved labels outside this raster scene.
-pub(super) fn rasterize_with_mesh(
-  items: &[DisplayItem<'static>],
-  viewport: Rect,
-  printer_size: (u32, u32),
-  mapping: PageToRasterMapping,
-  mesh: &super::word_pie_scene::Scene,
-) -> Option<RgbaImage> {
-  let mut output = RgbaImage::new(mapping.width_px, mapping.height_px);
-  for tile in tiles(viewport, printer_size, mapping)? {
-    let mut image = rasterize_vector_scene_at_mapping(items, tile.mapping)?;
-    let foreground = mesh.rasterize(tile.mapping)?;
-    image::imageops::overlay(&mut image, &foreground, 0, 0);
-    image::imageops::replace(&mut output, &image, i64::from(tile.x), i64::from(tile.y));
+    image::imageops::replace(
+      &mut output,
+      &render(tile.mapping)?,
+      i64::from(tile.x),
+      i64::from(tile.y),
+    );
   }
   Some(output)
 }
@@ -208,6 +233,7 @@ mod tests {
       viewport,
       (3334, 1917),
       mapping(viewport, 1112, 640),
+      SceneLayers::default(),
     )
     .unwrap();
     assert!(image.pixels().all(|pixel| pixel.0 == [33, 66, 99, 255]));

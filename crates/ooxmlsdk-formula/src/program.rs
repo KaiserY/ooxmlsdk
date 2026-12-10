@@ -444,6 +444,45 @@ struct FormulaProgramCheckpoint {
 }
 
 impl FormulaProgram {
+  pub(crate) fn has_relative_cell_references(&self) -> bool {
+    let is_relative = |point: FormulaReferencePoint, flags| {
+      let flags = crate::code::address_flags(point.flags, flags);
+      flags.column_is_relative() || flags.row_is_relative()
+    };
+    self.nodes.iter().any(|node| match &node.kind {
+      FormulaNodeKind::Reference(FormulaReference::Cell(reference)) => {
+        is_relative(reference.target, reference.flags)
+      }
+      FormulaNodeKind::Reference(FormulaReference::Range(reference)) => {
+        is_relative(reference.start, reference.flags) || is_relative(reference.end, reference.flags)
+      }
+      _ => false,
+    })
+  }
+
+  pub(crate) fn offset_defined_name_references(&mut self, caller: CellAddress) -> bool {
+    let mut changed = false;
+    let mut offset = |point: &mut FormulaReferencePoint, flags| {
+      let flags = crate::code::address_flags(point.flags, flags);
+      let address = point.address.offset_defined_name(flags, caller);
+      changed |= address != point.address;
+      point.address = address;
+    };
+    for node in &mut self.nodes {
+      match &mut node.kind {
+        FormulaNodeKind::Reference(FormulaReference::Cell(reference)) => {
+          offset(&mut reference.target, reference.flags);
+        }
+        FormulaNodeKind::Reference(FormulaReference::Range(reference)) => {
+          offset(&mut reference.start, reference.flags);
+          offset(&mut reference.end, reference.flags);
+        }
+        _ => {}
+      }
+    }
+    changed
+  }
+
   pub fn builder() -> FormulaProgramBuilder {
     FormulaProgramBuilder::new()
   }

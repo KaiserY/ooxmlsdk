@@ -13,6 +13,7 @@ pub(crate) mod drawingml_image_crop;
 pub(crate) mod drawingml_image_effects;
 pub(crate) mod drawingml_image_tile;
 mod drawingml_mil_raster;
+pub(crate) mod drawingml_missing_picture;
 pub(crate) use drawingml_mil_raster::flatten_gdiplus_device_path;
 pub(crate) mod drawingml_pattern;
 pub(crate) mod drawingml_preset_data;
@@ -24,6 +25,8 @@ pub(crate) mod drawingml_text_warp;
 mod drawingml_text_warp_data_generated;
 #[doc(hidden)]
 pub mod fixed_output_device;
+#[doc(hidden)]
+pub mod gdiplus_resample;
 mod geom;
 mod style;
 pub mod text_warp_projection;

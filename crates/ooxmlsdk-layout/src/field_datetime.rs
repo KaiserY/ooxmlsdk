@@ -1,12 +1,15 @@
 use crate::localization::canonical_locale;
 use crate::options::FieldUpdateDateTime;
 use icu_calendar::Gregorian;
-use icu_calendar::cal::Japanese;
 use icu_datetime::fieldsets::{T, YMD, YMDE};
 use icu_datetime::input::{Date, DateTime, Time};
 use icu_datetime::options::{TimePrecision, YearStyle};
 use icu_datetime::pattern::{DateTimePattern, FixedCalendarDateTimeNames};
 use icu_datetime::{FixedCalendarDateTimeFormatter, NoCalendarFormatter};
+use ooxmlsdk_formula::calc::number_format::{
+  SpreadsheetNumerals, format_spreadsheet_era_field, spreadsheet_format_locale,
+  spreadsheet_wide_month_name,
+};
 use writeable::TryWriteable;
 
 const ABBREVIATED_DAY_PERIOD_MARKER: char = '\u{e000}';
@@ -276,7 +279,13 @@ pub(crate) fn format_spreadsheet_system_long_date(
     .pattern()
     .to_string()
   };
-  let pattern = spreadsheet_calendar_pattern(&pattern, language, value, compatibility_weekday)?;
+  let pattern = spreadsheet_calendar_pattern(
+    &pattern,
+    language,
+    value,
+    compatibility_weekday,
+    SpreadsheetNumerals::default(),
+  )?;
   format_icu_picture(
     &pattern,
     language,
@@ -510,7 +519,13 @@ pub(crate) fn format_spreadsheet_date_picture(
   fallback_language: Option<&str>,
   value: FieldUpdateDateTime,
 ) -> Option<String> {
-  format_spreadsheet_date_picture_with_weekday(picture, fallback_language, value, None)
+  format_spreadsheet_date_picture_with_weekday(
+    picture,
+    fallback_language,
+    value,
+    None,
+    SpreadsheetNumerals::for_format(picture),
+  )
 }
 
 /// The first 61 days of Excel's 1900 calendar have compatibility weekdays,
@@ -520,13 +535,24 @@ pub(crate) fn format_spreadsheet_date_picture_with_weekday(
   fallback_language: Option<&str>,
   value: FieldUpdateDateTime,
   compatibility_weekday: Option<u8>,
+  numerals: SpreadsheetNumerals,
 ) -> Option<String> {
   let embedded_language = spreadsheet_date_picture_language(picture);
   let language = embedded_language.as_deref().or(fallback_language);
+  let numbered_language = numerals.numbering_system().and_then(|system| {
+    let mut locale = field_locale(language)?;
+    locale.extensions.unicode.keywords.set(
+      icu_locale::extensions::unicode::key!("nu"),
+      icu_locale::extensions::unicode::Value::try_from_str(system).ok()?,
+    );
+    Some(locale.to_string())
+  });
+  let language = numbered_language.as_deref().or(language);
   let anchor = spreadsheet_calendar_anchor(value);
   let picture = spreadsheet_date_picture_to_field_picture(picture, language, anchor)?;
   let (pattern, abbreviate_day_period) = office_picture_to_icu_pattern(&picture, None)?;
-  let pattern = spreadsheet_calendar_pattern(&pattern, language, value, compatibility_weekday)?;
+  let pattern =
+    spreadsheet_calendar_pattern(&pattern, language, value, compatibility_weekday, numerals)?;
   format_icu_picture(&pattern, language, anchor, abbreviate_day_period)
 }
 
@@ -544,6 +570,7 @@ fn spreadsheet_calendar_pattern(
   language: Option<&str>,
   value: FieldUpdateDateTime,
   compatibility_weekday: Option<u8>,
+  numerals: SpreadsheetNumerals,
 ) -> Option<String> {
   let replace_day = spreadsheet_calendar_anchor(value).day != value.day;
   if !replace_day && compatibility_weekday.is_none() {
@@ -576,7 +603,10 @@ fn spreadsheet_calendar_pattern(
       count += 1;
     }
     if ch == 'd' && replace_day {
-      push_icu_quoted_literal(&mut output, &format!("{:0count$}", value.day));
+      push_icu_quoted_literal(
+        &mut output,
+        &numerals.format(format!("{:0count$}", value.day)),
+      );
     } else if ch == 'E'
       && let Some(weekday) = compatibility_weekday
     {
@@ -698,7 +728,10 @@ fn spreadsheet_date_picture_to_field_picture(
           || next_spreadsheet_date_time_field(&chars, index + count) == Some('s');
         if !minute
           && count == 4
-          && let Some(name) = office_spreadsheet_wide_month_name(language, value.month)
+          && let Some(name) = language
+            .and_then(canonical_locale)
+            .as_ref()
+            .and_then(|locale| spreadsheet_wide_month_name(locale, value.month))
         {
           push_icu_quoted_literal(&mut output, name);
         } else if !minute && month_width.is_some_and(|width| width != count) {
@@ -765,7 +798,7 @@ fn spreadsheet_date_picture_to_field_picture(
   saw_date_token.then_some(output)
 }
 
-fn spreadsheet_date_picture_language(picture: &str) -> Option<String> {
+pub(crate) fn spreadsheet_date_picture_language(picture: &str) -> Option<String> {
   let mut chars = picture.chars();
   let mut language = None;
   while let Some(ch) = chars.next() {
@@ -791,11 +824,8 @@ fn spreadsheet_date_picture_language(picture: &str) -> Option<String> {
         };
         // Legacy LCIDs and formatCode16 culture tags select the format
         // language independently of the application's UI/format locale.
-        let resolved = spreadsheet_lcid_language(culture)
-          .map(ToOwned::to_owned)
-          .or_else(|| canonical_locale(culture).map(|_| culture.to_owned()));
-        if resolved.is_some() {
-          language = resolved;
+        if let Some(locale) = spreadsheet_format_locale(culture) {
+          language = Some(locale.to_string());
         }
       }
       _ => {}
@@ -810,49 +840,7 @@ fn spreadsheet_era_field(
   language: Option<&str>,
   value: FieldUpdateDateTime,
 ) -> Option<String> {
-  let locale = field_locale(language)?;
-  if locale.id.language.as_str() != "ja" {
-    // MS-OI29500 2.1.713(f): Office maps both e and ee to yyyy outside
-    // Japan and Taiwan, overriding ECMA-376's two-digit-year rule.
-    // Taiwanese eras require a separate calendar implementation.
-    let taiwanese = locale.id.language.as_str() == "zh"
-      && locale
-        .id
-        .region
-        .is_some_and(|region| region.as_str() == "TW");
-    return (field == 'e' && !taiwanese).then(|| format!("{:04}", value.year));
-  }
-  let date = field_date(value)?.to_calendar(Japanese::new());
-  if field == 'e' {
-    let year = date.era_year().year;
-    // Excel's explicit Gannen format displays the first year as 元; the
-    // calendar data, rather than a fixture-specific date subtraction,
-    // decides the era and the year at every transition.
-    if year == 1
-      && language.is_some_and(|language| language.to_ascii_lowercase().contains("-x-gannen"))
-    {
-      return Some("元".to_owned());
-    }
-    return Some(format!("{year:0width$}", width = width.min(2)));
-  }
-  let pattern =
-    DateTimePattern::try_from_pattern_str(if width == 1 { "GGGGG" } else { "GGGG" }).ok()?;
-  let mut names = FixedCalendarDateTimeNames::<Japanese>::try_new(locale.into()).ok()?;
-  let formatter = names.include_for_pattern(&pattern).ok()?;
-  let datetime = DateTime {
-    date,
-    time: field_time(value)?,
-  };
-  let name = formatter
-    .format(&datetime)
-    .try_write_to_string()
-    .ok()?
-    .into_owned();
-  Some(if width == 2 {
-    name.chars().take(1).collect()
-  } else {
-    name
-  })
+  format_spreadsheet_era_field(field, width, &field_locale(language)?, field_date(value)?)
 }
 
 fn next_spreadsheet_date_time_field(chars: &[char], mut index: usize) -> Option<char> {
@@ -900,60 +888,6 @@ fn push_icu_quoted_literal(output: &mut String, literal: &str) {
     }
   }
   output.push('\'');
-}
-
-fn office_spreadsheet_wide_month_name(language: Option<&str>, month: u8) -> Option<&'static str> {
-  // Excel's sr-Cyrl-BA twelve-month controls and Windows GetLocaleInfoEx
-  // agree on these two regional spellings; CLDR uses Serbia's јун/јул.
-  // Other months, abbreviations, weekdays and scripts remain ICU-owned.
-  let locale = canonical_locale(language?)?;
-  if locale.id.language.as_str() != "sr"
-    || locale
-      .id
-      .region
-      .is_none_or(|region| region.as_str() != "BA")
-    || locale
-      .id
-      .script
-      .is_some_and(|script| script.as_str() != "Cyrl")
-  {
-    return None;
-  }
-  match month {
-    6 => Some("јуни"),
-    7 => Some("јули"),
-    _ => None,
-  }
-}
-
-fn spreadsheet_lcid_language(value: &str) -> Option<&'static str> {
-  // OOXML keeps legacy hexadecimal Windows LCIDs in number-format markers.
-  // ICU4X owns locale data once the identifier is BCP 47; this deliberately
-  // small bridge covers the common Office authoring locales and remains
-  // independent from UI-language selection. Unknown LCIDs fall back to the
-  // caller's format locale instead of silently selecting English.
-  match u32::from_str_radix(value.trim_start_matches('0'), 16).ok()? {
-    0x0404 => Some("zh-TW"),
-    0x0407 => Some("de-DE"),
-    0x0409 => Some("en-US"),
-    0x040c => Some("fr-FR"),
-    0x040e => Some("hu-HU"),
-    0x0410 => Some("it-IT"),
-    0x0411 => Some("ja-JP"),
-    0x0412 => Some("ko-KR"),
-    0x0415 => Some("pl-PL"),
-    0x0416 => Some("pt-BR"),
-    0x0419 => Some("ru-RU"),
-    0x0804 => Some("zh-CN"),
-    0x0809 => Some("en-GB"),
-    0x0816 => Some("pt-PT"),
-    // MS-LCID 2.2: Australian English is distinct from the caller's locale.
-    0x0c09 => Some("en-AU"),
-    0x0c0a => Some("es-ES"),
-    // MS-LCID 2.2: Serbian Cyrillic, Bosnia and Herzegovina.
-    0x1c1a => Some("sr-Cyrl-BA"),
-    _ => None,
-  }
 }
 
 fn office_date_time_locale_profile(

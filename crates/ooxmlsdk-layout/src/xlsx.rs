@@ -1,14 +1,18 @@
 pub(crate) mod chartex;
 mod comments;
+mod conditional_duplicates;
+mod data_model;
 mod display;
 mod drawing;
 mod formula;
 mod icon_set;
 mod import;
+mod mdx_number_format;
 mod model;
 pub(crate) mod object_resources;
 mod office_web_extension_assets;
 mod page_settings;
+mod phonetics;
 mod pivot;
 mod pivot_style;
 mod print;
@@ -18,6 +22,7 @@ mod sheet_objects;
 mod sheet_relationships;
 mod sheet_settings;
 mod sheet_view;
+mod stock_vector_font;
 mod styles;
 mod table;
 mod text;
@@ -47,6 +52,42 @@ pub(crate) fn format_spreadsheet_number(value: f64, format_code: &str) -> String
   // literal/currency sections, percentages, scaling commas and scientific
   // notation so DOCX, PPTX and XLSX charts cannot drift from worksheet text.
   print::rendered_number_text(&value.to_string(), Some(format_code), None, false).0
+}
+
+pub(crate) fn chart_number_with_spacing(value: f64, format_code: &str) -> Option<String> {
+  use print::{NumberFormatLayoutItem, NumberFormatRenderState};
+
+  let parts = print::number_format_layout(
+    &value.to_string(),
+    format_code,
+    NumberFormatRenderState::Number,
+  )?;
+  let mut label = String::new();
+  for part in parts {
+    match part {
+      NumberFormatLayoutItem::Text(text) => label.push_str(&text),
+      // PowerPoint's numeric chart bands and Excel's legacy manual plots
+      // use ordinary spaces for underscores and unused question marks.
+      NumberFormatLayoutItem::Reserve(_) => label.push(' '),
+      NumberFormatLayoutItem::Fill(_) => {}
+    }
+  }
+  Some(label)
+}
+
+pub(crate) fn chart_number_format_color(
+  value: f64,
+  format_code: &str,
+) -> Option<crate::model::RgbColor> {
+  use ooxmlsdk_formula::calc::number_format::{numeric_section_index, split_sections};
+
+  if !format_code.contains('[') {
+    return None;
+  }
+  let sections = split_sections(format_code);
+  let section = sections[numeric_section_index(&sections, value)?];
+  let marker = styles::number_format_color_marker(section)?;
+  styles::number_format_color(marker, &[])
 }
 
 pub fn layout(

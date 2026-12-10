@@ -34,6 +34,7 @@ ooxmlsdk-layout = { version = "0.15.0", path = "crates/ooxmlsdk-layout" }
 ooxmlsdk-pdf = { version = "0.15.0", path = "crates/ooxmlsdk-pdf" }
 ooxmlsdk-visio = { version = "0.15.0", path = "crates/ooxmlsdk-visio" }
 emfsdk = { path = "../emfsdk/crates/emfsdk", features = ["render"] }
+eotrs = "0.1.0"
 olecfsdk = { path = "../olecfsdk/crates/olecfsdk" }
 base64 = "0.23.1"
 bitflags = "2.13.1"
@@ -59,6 +60,7 @@ thiserror = "2.0.21"
 zmij = "1.0.23"
 criterion = "0.8.2"
 encoding_rs = "0.8.35"
+fastrand = "2.5"
 flate2 = "1.1.0"
 pdf-writer = "0.15.0"
 subsetter = { version = "0.2.6", features = ["variable-fonts"] }
@@ -87,6 +89,7 @@ image = { version = "0.25.10", default-features = false, features = [
   "tiff",
   "webp",
 ] }
+moxcms = "0.8.1"
 jpeg-decoder = { version = "0.3.2", default-features = false, features = [
   "platform_independent",
 ] }

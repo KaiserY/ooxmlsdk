@@ -122,12 +122,7 @@ fn defined_matrix(import: &ExcelImport, name_or_formula: &str) -> Option<Formula
         .map(|col| {
           sheet
             .cell_at(CellAddress { col, row })
-            .map(|cell| {
-              cell
-                .cached_value
-                .clone()
-                .unwrap_or_else(|| cell.display_text.clone())
-            })
+            .map(|cell| cell.value_text().to_owned())
             .unwrap_or_default()
         })
         .collect()

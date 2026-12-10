@@ -99,6 +99,18 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     left: FormulaValue<'doc>,
     right: FormulaValue<'doc>,
   ) -> Option<FormulaValue<'doc>> {
+    if self.grammar.is_excel()
+      && matches!(
+        op,
+        FormulaOperator::Add
+          | FormulaOperator::Subtract
+          | FormulaOperator::Multiply
+          | FormulaOperator::Divide
+          | FormulaOperator::Power
+      )
+    {
+      return self.evaluate_excel_arithmetic(op, left, right);
+    }
     if let Some(error) = propagate_binary_error(&left, &right) {
       return Some(FormulaValue::Error(error));
     }
@@ -109,14 +121,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
         return Some(value);
       }
     }
-    let (left, right) = if self.array_context {
-      (left, right)
-    } else {
-      (
-        self.scalar_binary_operand(left),
-        self.scalar_binary_operand(right),
-      )
-    };
+    let (left, right) = self.binary_operands(left, right);
     if let Some(error) = propagate_binary_error(&left, &right) {
       return Some(FormulaValue::Error(error));
     }
@@ -125,31 +130,12 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       FormulaOperator::Subtract => self.numeric_binary(left, right, formula_subtract),
       FormulaOperator::Multiply => self.numeric_binary(left, right, |a, b| a * b),
       FormulaOperator::Divide => {
-        if matches!(left, FormulaValue::Reference(_) | FormulaValue::Matrix(_))
-          || matches!(right, FormulaValue::Reference(_) | FormulaValue::Matrix(_))
-        {
-          return self.map_binary_values(left, right, |evaluator, left, right| {
-            let Some(denominator) = evaluator.number(right) else {
-              return Some(FormulaValue::Error(FormulaErrorValue::Value));
-            };
-            if denominator == 0.0 {
-              Some(FormulaValue::Error(FormulaErrorValue::Div0))
-            } else if let Some(numerator) = evaluator.number(left) {
-              Some(FormulaValue::Number(numerator / denominator))
-            } else {
-              Some(FormulaValue::Error(FormulaErrorValue::Value))
-            }
-          });
-        }
-        let Some(denominator) = self.number(&right) else {
-          return Some(FormulaValue::Error(FormulaErrorValue::Value));
-        };
-        if denominator == 0.0 {
-          Some(FormulaValue::Error(FormulaErrorValue::Div0))
-        } else if let Some(numerator) = self.number(&left) {
-          Some(FormulaValue::Number(numerator / denominator))
+        if arithmetic_has_array_operand(&left, &right) {
+          self.map_binary_values(left, right, |evaluator, left, right| {
+            Some(evaluator.calc_divide(left, right))
+          })
         } else {
-          Some(FormulaValue::Error(FormulaErrorValue::Value))
+          Some(self.calc_divide(&left, &right))
         }
       }
       FormulaOperator::Power => self.numeric_binary(left, right, formula_power),
@@ -204,13 +190,89 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       _ => None,
     }
   }
-}
 
-fn is_matrix_argument(value: &FormulaValue<'_>) -> bool {
-  matches!(
-    value,
-    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
-  )
+  fn binary_operands(
+    &self,
+    left: FormulaValue<'doc>,
+    right: FormulaValue<'doc>,
+  ) -> (FormulaValue<'doc>, FormulaValue<'doc>) {
+    if self.array_context {
+      (left, right)
+    } else {
+      (
+        self.scalar_binary_operand(left),
+        self.scalar_binary_operand(right),
+      )
+    }
+  }
+
+  fn evaluate_excel_arithmetic(
+    &self,
+    op: FormulaOperator,
+    left: FormulaValue<'doc>,
+    right: FormulaValue<'doc>,
+  ) -> Option<FormulaValue<'doc>> {
+    let (left, right) = self.binary_operands(left, right);
+    let evaluate = |evaluator: &Self, left: &FormulaValue<'doc>, right: &FormulaValue<'doc>| {
+      evaluator
+        .excel_arithmetic_value(op, left, right)
+        .unwrap_or_else(FormulaValue::Error)
+    };
+    if arithmetic_has_array_operand(&left, &right) {
+      return self.map_binary_operands(left, right, |evaluator, left, right| {
+        // An absent array element is padding and takes precedence over coercion.
+        Some(match left.zip(right) {
+          Some((left, right)) => evaluate(evaluator, left, right),
+          None => FormulaValue::Error(FormulaErrorValue::NA),
+        })
+      });
+    }
+    Some(evaluate(self, &left, &right))
+  }
+
+  fn excel_arithmetic_value(
+    &self,
+    op: FormulaOperator,
+    left: &FormulaValue<'doc>,
+    right: &FormulaValue<'doc>,
+  ) -> Result<FormulaValue<'doc>, FormulaErrorValue> {
+    let number = |value: &FormulaValue<'doc>| match value {
+      FormulaValue::Error(error) => Err(*error),
+      _ => self.number(value).ok_or(FormulaErrorValue::Value),
+    };
+    // A failed coercion on the left precedes an error carried by the right.
+    let left = number(left)?;
+    let right = number(right)?;
+    let result = match op {
+      FormulaOperator::Add => approx_add(left, right),
+      FormulaOperator::Subtract => formula_subtract(left, right),
+      FormulaOperator::Multiply => left * right,
+      FormulaOperator::Divide if right == 0.0 => return Err(FormulaErrorValue::Div0),
+      FormulaOperator::Divide => left / right,
+      FormulaOperator::Power if left == 0.0 && right == 0.0 => return Err(FormulaErrorValue::Num),
+      FormulaOperator::Power if left == 0.0 && right < 0.0 => return Err(FormulaErrorValue::Div0),
+      FormulaOperator::Power => left.powf(right),
+      _ => unreachable!("Excel arithmetic operator: {op:?}"),
+    };
+    Ok(arithmetic_number_result(result))
+  }
+
+  fn calc_divide(
+    &self,
+    left: &FormulaValue<'doc>,
+    right: &FormulaValue<'doc>,
+  ) -> FormulaValue<'doc> {
+    let Some(denominator) = self.number(right) else {
+      return FormulaValue::Error(FormulaErrorValue::Value);
+    };
+    if denominator == 0.0 {
+      FormulaValue::Error(FormulaErrorValue::Div0)
+    } else if let Some(numerator) = self.number(left) {
+      FormulaValue::Number(numerator / denominator)
+    } else {
+      FormulaValue::Error(FormulaErrorValue::Value)
+    }
+  }
 }
 
 fn formula_power(left: f64, right: f64) -> f64 {

@@ -219,6 +219,11 @@ impl<'p> ProgramSyntaxParser<'p> {
       match token.kind {
         parser::LexTokenKind::Number(value) => {
           self.tokens.advance();
+          let value = parser::formula_number_literal(
+            &self.body[token.start..token.end],
+            value,
+            self.source.context.grammar,
+          );
           return Some(self.builder.number(value));
         }
         parser::LexTokenKind::Error(error) => {
@@ -383,13 +388,18 @@ impl<'p> ProgramSyntaxParser<'p> {
       let args = self.parse_argument_list(None)?;
       let name_text = self.body.get(name.start..name.end)?;
       let name_symbol = self.builder.intern(name_text);
+      let function_name = if parser::external_reference_spans(name_text).is_some() {
+        FormulaFunctionName::External(name_symbol)
+      } else {
+        FormulaFunctionName::Unknown(name_symbol)
+      };
       let mut labels = FormulaNodeLabels::empty();
       if parser::is_volatile_function_name(name_text) {
         labels |= FormulaNodeLabels::VOLATILE;
       }
       return Some(self.builder.push(
         FormulaNodeKind::Function {
-          name: FormulaFunctionName::Unknown(name_symbol),
+          name: function_name,
           args,
         },
         Some(source_span(self.body_start, name)),

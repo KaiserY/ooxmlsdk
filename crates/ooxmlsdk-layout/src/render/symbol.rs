@@ -82,6 +82,48 @@ pub(crate) fn font_symbol_transport_text<'a>(font: Option<&str>, text: &'a str) 
   mapped.map(Cow::Owned).unwrap_or(Cow::Borrowed(text))
 }
 
+/// PowerPoint paints legacy symbol bullets with Windows-1252 glyph selectors.
+/// Unrepresentable characters use their low byte. Line fitting measures the
+/// authored character independently of this paint conversion.
+pub(crate) fn powerpoint_symbol_bullet_paint<'a>(
+  font: Option<&str>,
+  label: Cow<'a, str>,
+) -> Cow<'a, str> {
+  if !symbol_transport_font(font.unwrap_or(""))
+    || label
+      .chars()
+      .all(|character| ('\u{f020}'..='\u{f0ff}').contains(&character))
+  {
+    return label;
+  }
+  Cow::Owned(
+    label
+      .chars()
+      .map(|character| {
+        let mut utf8 = [0; 4];
+        let mut encoded = [0];
+        let (_, _, written) = encoding_rs::WINDOWS_1252
+          .new_encoder()
+          .encode_from_utf8_without_replacement(
+            character.encode_utf8(&mut utf8),
+            &mut encoded,
+            true,
+          );
+        let selector = if written == 1 {
+          u32::from(encoded[0])
+        } else {
+          u32::from(character) & 0xff
+        };
+        if selector < 0x20 {
+          ' '
+        } else {
+          char::from_u32(0xf000 | selector).expect("a legacy symbol selector")
+        }
+      })
+      .collect(),
+  )
+}
+
 fn symbol_font_symbol(code: u32) -> Option<char> {
   Some(match code {
     0x2D => '−',

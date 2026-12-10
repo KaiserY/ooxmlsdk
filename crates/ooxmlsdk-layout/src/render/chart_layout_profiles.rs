@@ -392,28 +392,7 @@ pub(crate) const EXCEL_EXPLICIT_TITLE_SIDE_LEGEND: CartesianLayoutAdjustment =
     ..ZERO_ADJUSTMENT
   };
 
-/// Excel date-line charts with a title, an overlaid top-right legend, and
-/// independent category/value axis titles.
-///
-/// The immutable Office PDF for LibreOffice `tdf118150.xlsx` exposes all 28
-/// monthly ticks across a worksheet page break. Their first/last centers and
-/// constant interval independently determine both plot edges; the vertical
-/// value grid determines the remaining band offsets. These are residual
-/// deltas on top of Excel's generic automatic plot bands, not a source-file
-/// special case.
-pub(crate) const EXCEL_EXPLICIT_DATE_LINE_TOP_RIGHT_OVERLAY: CartesianLayoutAdjustment =
-  CartesianLayoutAdjustment {
-    category_top_ratio: 0.010_99,
-    plot_top_ratio: -0.003_18,
-    plot_bottom_ratio: -0.006_10,
-    plot_left_ratio: -0.014_30,
-    plot_right_ratio: 0.075_85,
-    ..ZERO_ADJUSTMENT
-  };
-
-/// Leftward residual for the vertical value-axis title in the matching
-/// date-line profile. The title occupies its own band outside the tick-label
-/// ink; applying this separately avoids moving the value ticks themselves.
+/// Excel charts with an explicit title and no legend.
 pub(crate) const EXCEL_TITLE_ONLY: CartesianLayoutAdjustment = CartesianLayoutAdjustment {
   category_top_ratio: 0.020_87,
   plot_top_ratio: 0.018_42,

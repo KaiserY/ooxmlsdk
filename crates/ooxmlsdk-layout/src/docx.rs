@@ -936,29 +936,12 @@ pub fn layout_anchor_pages(
   let anchor_options = LayoutOptions {
     source_file_name: None,
     source_file_path: None,
-    field_user_name: options.field_user_name.clone(),
-    field_user_initials: options.field_user_initials.clone(),
-    field_template_path: options.field_template_path.clone(),
-    linked_styles_template: options.linked_styles_template.clone(),
-    ui_language: options.ui_language.clone(),
-    format_locale: options.format_locale.clone(),
-    default_document_language: options.default_document_language.clone(),
-    automatic_hyphenation_languages: options.automatic_hyphenation_languages.clone(),
-    english_hyphenation_dictionary: options.english_hyphenation_dictionary.clone(),
-    field_update_datetime: options.field_update_datetime,
-    field_open_datetime: options.field_open_datetime,
-    field_update_time_zone: options.field_update_time_zone.clone(),
-    update_fields_at_print: options.update_fields_at_print,
-    print_hidden_text: options.print_hidden_text,
-    include_hidden_slides: options.include_hidden_slides,
-    fixed_output_raster_dpi: options.fixed_output_raster_dpi,
-    native_picture_dpi: options.native_picture_dpi,
-    fixed_output_forbids_transparency: options.fixed_output_forbids_transparency,
     action: LayoutActionOptions {
       paint: false,
       ..options.action
     },
     diagnostics: LayoutDiagnosticsOptions::default(),
+    ..options.clone()
   };
   let layout = layout::layout(&document, &anchor_options)?;
   Ok(
@@ -17704,6 +17687,7 @@ fn drawingml_w14_gradient_fill(
     word_fixed_gradient_interpolation(&stops)
   };
   Some(common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -20882,7 +20866,7 @@ fn wrap_wordprocessing_group(
     | Some(common::DrawingEffectSource::Dag {
       resolved: Some(value),
       ..
-    }) => common::drawingml_image_effects::use_word_group_glow_profile(value),
+    }) => common::drawingml_image_effects::use_office_finite_glow_profile(value),
     _ => {}
   }
   let has_runtime_effects = match &effects {
@@ -22770,43 +22754,23 @@ fn chart_drawing_user_shapes(
   images: &ImageCatalog,
   hyperlinks: &HyperlinkCatalog,
 ) -> Vec<InlineChartUserShape> {
-  user_shapes
-    .user_shapes_choice
-    .iter()
-    .filter_map(|choice| {
-      let (anchor, shape) = match choice {
-        c::UserShapesChoice::RelativeAnchorSize(anchor) => {
-          let cdr::RelativeAnchorSizeChoice::Shape(shape) =
-            anchor.relative_anchor_size_choice.as_ref()?
-          else {
-            return None;
-          };
-          (
-            InlineChartUserShapeAnchor::Relative {
-              from_x: anchor.from_anchor.x_position as f32,
-              from_y: anchor.from_anchor.y_position as f32,
-              to_x: anchor.to_anchor.x_position as f32,
-              to_y: anchor.to_anchor.y_position as f32,
-            },
-            shape.as_ref(),
-          )
-        }
-        c::UserShapesChoice::AbsoluteAnchorSize(anchor) => {
-          let cdr::AbsoluteAnchorSizeChoice::Shape(shape) =
-            anchor.absolute_anchor_size_choice.as_ref()?
-          else {
-            return None;
-          };
-          (
-            InlineChartUserShapeAnchor::Absolute {
-              from_x: anchor.from_anchor.x_position as f32,
-              from_y: anchor.from_anchor.y_position as f32,
-              width_pt: units::emu_to_points(anchor.extent.cx),
-              height_pt: units::emu_to_points(anchor.extent.cy),
-            },
-            shape.as_ref(),
-          )
-        }
+  use crate::render::chart_user_shapes::{ChartShapeAnchor, anchored_shapes};
+
+  anchored_shapes(user_shapes)
+    .filter_map(|(anchor, shape)| {
+      let anchor = match anchor {
+        ChartShapeAnchor::Relative { from, to } => InlineChartUserShapeAnchor::Relative {
+          from_x: from.0 as f32,
+          from_y: from.1 as f32,
+          to_x: to.0 as f32,
+          to_y: to.1 as f32,
+        },
+        ChartShapeAnchor::Absolute { from, extent_emu } => InlineChartUserShapeAnchor::Absolute {
+          from_x: from.0 as f32,
+          from_y: from.1 as f32,
+          width_pt: units::emu_to_points(extent_emu.0),
+          height_pt: units::emu_to_points(extent_emu.1),
+        },
       };
       let (fallback_width_pt, fallback_height_pt) = match anchor {
         InlineChartUserShapeAnchor::Relative {
@@ -23001,8 +22965,11 @@ fn chart_space_shapes(
     .unwrap_or(0);
   let default_placeholder = word_chart_rgb_placeholder(RgbColor::default());
   let automatic_placeholder = |index, maximum| {
-    let (token, transforms) =
-      shared_chart::automatic_chart_color_components(chart_style_id, index, maximum, true);
+    let (token, transforms) = shared_chart::automatic_chart_color_components(
+      chart_style_id,
+      index,
+      shared_chart::AutomaticChartColorRange::WordIndicesThrough(maximum),
+    );
     let base = word_chart_scheme_color(chart_space, chart_theme_colors, token)
       .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))?;
     let mut color = RgbHexColor {
@@ -23292,40 +23259,15 @@ fn chart_space_shapes(
       chart
         .group_decorations
         .iter()
-        .map(
-          |group| crate::pptx::chart::CartesianChartGroupDecorationStyle {
-            drop_lines: drawingml_chart_shape_common_style(
-              group
-                .drop_lines
-                .and_then(|lines| lines.chart_shape_properties.as_deref()),
+        .map(|group| {
+          crate::pptx::chart::CartesianChartGroupDecorationStyle::from_group(group, |properties| {
+            drawingml_chart_shape_common_style(
+              properties,
               chart_theme_colors,
               chart_space.color_map_override.as_deref(),
-            ),
-            high_low_lines: drawingml_chart_shape_common_style(
-              group
-                .high_low_lines
-                .and_then(|lines| lines.chart_shape_properties.as_deref()),
-              chart_theme_colors,
-              chart_space.color_map_override.as_deref(),
-            ),
-            up_bars: drawingml_chart_shape_common_style(
-              group
-                .up_down_bars
-                .and_then(|bars| bars.up_bars.as_deref())
-                .and_then(|bars| bars.chart_shape_properties.as_deref()),
-              chart_theme_colors,
-              chart_space.color_map_override.as_deref(),
-            ),
-            down_bars: drawingml_chart_shape_common_style(
-              group
-                .up_down_bars
-                .and_then(|bars| bars.down_bars.as_deref())
-                .and_then(|bars| bars.chart_shape_properties.as_deref()),
-              chart_theme_colors,
-              chart_space.color_map_override.as_deref(),
-            ),
-          },
-        )
+            )
+          })
+        })
         .collect()
     })
     .unwrap_or_default();
@@ -27520,6 +27462,7 @@ fn drawingml_gradient_fill_with_color_resolver(
     None => (Some(0.0), false, None),
   };
   Some(common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -27871,6 +27814,7 @@ fn image_data_with_effects(
     &resource.data,
     resource.content_type.as_deref(),
     &effects,
+    common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
   ) else {
     return ImportedImageData {
       data: resource.data.clone(),
@@ -31491,6 +31435,7 @@ fn vml_fill_image_with_opacity(
         &resource.data,
         resource.content_type.as_deref(),
         &[ImageEffect::AlphaModulateFixed(opacity)],
+        common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
       )
     });
   let data = recolored_pattern
@@ -35894,6 +35839,7 @@ impl ImageEffectColorResolver for DocxImageEffectColorResolver<'_> {
       &resource.data,
       resource.content_type.as_deref(),
       &effects,
+      common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
     )
   }
 }
@@ -74419,7 +74365,7 @@ mod tests {
     );
     assert_eq!(
       blur_kernel,
-      common::drawingml_image_effects::GlowBlurKernel::WordGroupGaussian
+      common::drawingml_image_effects::GlowBlurKernel::FiniteGaussian
     );
 
     let empty = group("<a:effectLst/>");

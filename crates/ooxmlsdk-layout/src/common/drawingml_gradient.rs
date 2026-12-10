@@ -17,6 +17,70 @@ const OFFICE_DEFAULT_PATH_FOCUS: RelativeRect = RelativeRect {
   bottom: 0.5,
 };
 
+/// Office paints a stop list without shade geometry as a horizontal gradient.
+pub(crate) fn gradient_geometry(fill: &a::GradientFill) -> &a::GradientFillChoice {
+  const HORIZONTAL: a::GradientFillChoice =
+    a::GradientFillChoice::LinearGradientFill(a::LinearGradientFill {
+      angle: None,
+      scaled: None,
+    });
+  fill.gradient_fill_choice.as_ref().unwrap_or(&HORIZONTAL)
+}
+
+/// The Office fixed-output linear brush centers an opaque mirrored ramp.
+/// Moving only its middle stop yields the same sampled PDF function in both
+/// PowerPoint and Excel. An asymmetric or translucent list retains its stops.
+pub(crate) fn normalize_mirrored_linear_stops(stops: &mut [GradientStop<'_>]) -> bool {
+  if let [first, middle, last] = stops
+    && first.position == 0.0
+    && last.position == 1.0
+    && first.color == last.color
+    && first.color.a == u8::MAX
+    && middle.color.a == u8::MAX
+    && middle.position > 0.0
+    && middle.position < 1.0
+  {
+    middle.position = 0.5;
+    true
+  } else {
+    false
+  }
+}
+
+pub(crate) fn linear_gradient_line(
+  bounds: Rect,
+  angle_degrees: f32,
+  scaled: bool,
+) -> (super::Point, super::Point) {
+  let angle = angle_degrees.to_radians();
+  let mut direction_x = angle.cos();
+  let mut direction_y = angle.sin();
+  if scaled {
+    // The angle is the normal of the color field in the unit rectangle.
+    // Apply the inverse transpose of the shape scale. The common width ×
+    // height factor cancels on normalization and avoids division by zero.
+    direction_x *= bounds.size.height.0;
+    direction_y *= bounds.size.width.0;
+  }
+  let length = direction_x.hypot(direction_y).max(f32::EPSILON);
+  direction_x /= length;
+  direction_y /= length;
+  let half_span =
+    (direction_x.abs() * bounds.size.width.0 + direction_y.abs() * bounds.size.height.0) / 2.0;
+  let center_x = bounds.origin.x.0 + bounds.size.width.0 / 2.0;
+  let center_y = bounds.origin.y.0 + bounds.size.height.0 / 2.0;
+  (
+    crate::model::common_point(
+      center_x - direction_x * half_span,
+      center_y - direction_y * half_span,
+    ),
+    crate::model::common_point(
+      center_x + direction_x * half_span,
+      center_y + direction_y * half_span,
+    ),
+  )
+}
+
 /// Resolves the style-link pass of MS-OI29500 2.1.1284. Gradient properties
 /// merge only with another gradient. Stop lists and present relative rectangles
 /// replace their inherited counterparts as whole elements; shade attributes

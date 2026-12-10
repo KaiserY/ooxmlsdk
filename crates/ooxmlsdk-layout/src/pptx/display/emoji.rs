@@ -221,5 +221,5 @@ fn bitmap_source_cell(text: &TextItem, metrics: &mut TextMetrics) -> EffectOutpu
       );
     }
   }
-  powerpoint_text_effect_source_bounds(text, 0.0, 0.0, metrics)
+  powerpoint_text_effect_source_bounds(text, 0.0, 0.0, metrics, None)
 }

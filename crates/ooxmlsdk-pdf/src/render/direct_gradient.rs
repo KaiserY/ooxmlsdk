@@ -393,7 +393,9 @@ fn resolve(
   bounds: common::Rect,
   path_profile: PathGradientProfile,
 ) -> Result<ResolvedGradient> {
-  let sampled = if path_profile.office_document == Some(crate::PdfDocumentKind::Pptx) {
+  let powerpoint = path_profile.office_document == Some(crate::PdfDocumentKind::Pptx);
+  let reflected_chart = gradient.reflect_linear_tile_for_pdf && gradient.path.is_none();
+  let sampled = if powerpoint || reflected_chart {
     powerpoint_sigma_stops(gradient)
   } else {
     None
@@ -454,15 +456,16 @@ fn resolve(
     stops.push(last);
   }
 
-  // PowerPoint's top-to-bottom brush covers the preceding reflected interval.
+  // Excel chart brushes and PowerPoint's top-to-bottom brush cover the preceding tile.
   // PDFium samples the complete axial function, so this changes the visible
   // color steps even when all painted points lie in the second half.
   let reflect_stops = !sampled_mirror
-    && path_profile.office_document == Some(crate::PdfDocumentKind::Pptx)
     && gradient.path.is_none()
-    && gradient
-      .angle_degrees
-      .is_some_and(|angle| angle.rem_euclid(360.0) == 90.0)
+    && (reflected_chart
+      || (powerpoint
+        && gradient
+          .angle_degrees
+          .is_some_and(|angle| angle.rem_euclid(360.0) == 90.0)))
     && matches!(
       gradient.interpolation,
       common::GradientInterpolation::LinearSrgb | common::GradientInterpolation::PowerPointPreset

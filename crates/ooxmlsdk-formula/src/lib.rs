@@ -1,6 +1,7 @@
 mod address;
 pub mod calc;
 mod code;
+mod cube;
 mod dependency;
 mod error;
 mod evaluator;
@@ -14,6 +15,7 @@ pub mod symbol;
 mod value;
 
 pub use address::*;
+pub use cube::{LocalCube, LocalCubeColumn, LocalCubeSum, LocalCubeTable};
 pub use dependency::*;
 pub use error::{FormulaError, Result};
 pub use model::*;

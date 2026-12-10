@@ -105,11 +105,14 @@ impl EffectProperties {
     properties
   }
 
-  pub(crate) fn from_pml_shape_properties_choice(choice: &p::ShapePropertiesChoice3) -> Self {
-    let mut properties = match choice {
-      p::ShapePropertiesChoice3::EffectList(list) => Self::from_effect_list(list),
-      p::ShapePropertiesChoice3::EffectDag(dag) => Self::from_effect_dag(dag),
-    };
+  pub(crate) fn from_direct_effect_list(list: &a::EffectList) -> Self {
+    let mut properties = Self::from_effect_list(list);
+    properties.clears_inherited = true;
+    properties
+  }
+
+  pub(crate) fn from_direct_effect_dag(dag: &a::EffectDag) -> Self {
+    let mut properties = Self::from_effect_dag(dag);
     properties.clears_inherited = true;
     properties
   }
@@ -117,12 +120,10 @@ impl EffectProperties {
   pub(crate) fn from_pml_group_shape_properties_choice(
     choice: &p::GroupShapePropertiesChoice2,
   ) -> Self {
-    let mut properties = match choice {
-      p::GroupShapePropertiesChoice2::EffectList(list) => Self::from_effect_list(list),
-      p::GroupShapePropertiesChoice2::EffectDag(dag) => Self::from_effect_dag(dag),
-    };
-    properties.clears_inherited = true;
-    properties
+    match choice {
+      p::GroupShapePropertiesChoice2::EffectList(list) => Self::from_direct_effect_list(list),
+      p::GroupShapePropertiesChoice2::EffectDag(dag) => Self::from_direct_effect_dag(dag),
+    }
   }
 
   pub(crate) fn from_effect_style_choice(choice: &a::EffectStyleChoice) -> Self {

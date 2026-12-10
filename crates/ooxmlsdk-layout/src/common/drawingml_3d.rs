@@ -296,6 +296,8 @@ pub(crate) struct Static3dTextGeometry {
   bevel_profile_tolerance_px: Option<f32>,
   /// Distance from the widened silhouette to the authored PowerPoint path.
   pub(crate) bevel_pen_radius_px: Option<f32>,
+  /// The PowerPoint bevel carries both the fill and its outline material.
+  pub(crate) bevel_has_stroked_fill: bool,
   bevel_pen_center: Option<Box<Static3dTextGeometry>>,
   /// The smooth convex WPS outline was expanded from its source centerline.
   shape_outline_widened: bool,
@@ -651,6 +653,7 @@ impl Static3dTextGeometry {
       source_coverage_path,
       bevel_profile_tolerance_px: None,
       bevel_pen_radius_px: None,
+      bevel_has_stroked_fill: false,
       bevel_pen_center: None,
       shape_outline_widened: false,
       solid_on_right,
@@ -1884,7 +1887,7 @@ pub(crate) fn powerpoint_text_has_solid_depth(shape: &a::Shape3DType) -> bool {
   shape_has_bevel_height(shape) || static_3d_extrusion_depth_pt(shape) > f32::EPSILON
 }
 
-fn contour_width_pt(shape: &a::Shape3DType) -> f32 {
+pub(crate) fn contour_width_pt(shape: &a::Shape3DType) -> f32 {
   shape
     .contour_width
     .map_or(0.0, |value| value.to_emu() as f32 / EMUS_PER_POINT)
@@ -2258,9 +2261,13 @@ impl Static3dGeometryLighting {
   }
 
   fn powerpoint_text_uses_native_bevel_axes(self, preset: Option<a::BevelPresetValues>) -> bool {
-    // PowerPoint's GFX SoftRound profile uses raw X for inset and Y for
-    // height. The 9 × 3 pt text control ends at 9 pt inset and 1 pt height.
-    self == Self::PowerPointText && preset == Some(a::BevelPresetValues::SoftRound)
+    // PowerPoint consumes these text bevel curves with raw X as inset and Y
+    // as height. This controls where the bevel rises clear of its contour.
+    self == Self::PowerPointText
+      && matches!(
+        preset,
+        Some(a::BevelPresetValues::ArtDeco | a::BevelPresetValues::SoftRound)
+      )
   }
 
   fn uses_native_bevel_axes(self, preset: Option<a::BevelPresetValues>) -> bool {
@@ -2302,6 +2309,7 @@ impl Static3dGeometryLighting {
 pub(crate) enum Static3dShapeRasterization<'a> {
   #[default]
   SourceAntialias,
+  FrontalRectangle(super::Color),
   Multisample8,
   Multisample8MaterialAlpha,
   TiledPlane(&'a PictureTileGrid),
@@ -2431,6 +2439,38 @@ fn apply_static_3d_shape_geometry_impl(
   options: Static3dRenderOptions,
   chart_legend: bool,
 ) {
+  if let Static3dShapeRasterization::FrontalRectangle(fill) = surface.rasterization
+    && let Some(model_surface) = options.model_surface
+    && let [rectangle] = surface.material_geometry.contours.as_slice()
+  {
+    let geometry = surface.material_geometry;
+    let [radius_x, radius_y] = [geometry.page_plane_scale_x, geometry.page_plane_scale_y]
+      .map(|scale| f64::from(contour_width_pt(shape).max(0.0) * 0.5 * scale));
+    let (left, top, right, bottom) = rectangle.bounds;
+    let face = kurbo::Rect::new(left.into(), top.into(), right.into(), bottom.into());
+    let mut paint = RgbaImage::from_pixel(1, 1, Rgba([fill.r, fill.g, fill.b, fill.a]));
+    shade_planar_surface(
+      &mut paint,
+      scene,
+      &ProjectedImageOptions {
+        projection,
+        pixels_per_point: options.pixels_per_point,
+        model_surface,
+        z: model_depth_planes(shape)[0] * options.pixels_per_point,
+        bounds: (0, 0, 0, 0),
+        tint: None,
+      },
+      [0.0, 0.0, 1.0],
+      shape.preset_material,
+      surface.lighting,
+    );
+    let fill = *paint.get_pixel(0, 0);
+    let contour = options.contour_color.map_or(Rgba([0, 0, 0, 255]), |color| {
+      Rgba([color.color.r, color.color.g, color.color.b, color.alpha])
+    });
+    render_frontal_rectangle(image, face, [radius_x, radius_y], fill, contour);
+    return;
+  }
   apply_static_3d_impl(
     image,
     scene,
@@ -2460,6 +2500,54 @@ fn apply_static_3d_shape_geometry_impl(
     },
     None,
   );
+}
+
+fn render_frontal_rectangle(
+  image: &mut RgbaImage,
+  face: kurbo::Rect,
+  [radius_x, radius_y]: [f64; 2],
+  fill: Rgba<u8>,
+  contour: Rgba<u8>,
+) {
+  // The contour extends the zero-depth cap on both sides of its boundary.
+  // Resolve it on the same samples as the fill before compact-output scaling.
+  let outer = face.inflate(radius_x, radius_y);
+  let inner = face.inflate(-radius_x, -radius_y);
+  let mut painted_contour = fill;
+  blend_over(&mut painted_contour, contour);
+  let fill_color = fill.0.map(f32::from);
+  let contour_color = contour.0.map(f32::from);
+  let painted_contour_color = painted_contour.0.map(f32::from);
+  for (x, y, pixel) in image.enumerate_pixels_mut() {
+    let origin = kurbo::Point::new(x.into(), y.into());
+    if inner.contains(origin) && inner.contains(origin + kurbo::Vec2::new(1.0, 1.0)) {
+      *pixel = fill;
+      continue;
+    }
+    let mut pixel_color = TextSurfaceColorAccumulator::default();
+    for (dx, dy) in DIRECT3D_STANDARD_8_SAMPLES {
+      let point = origin + kurbo::Vec2::new(dx.into(), dy.into());
+      if outer.contains(point) {
+        pixel_color.add(if inner.contains(point) {
+          fill_color
+        } else if face.contains(point) {
+          painted_contour_color
+        } else {
+          contour_color
+        });
+      }
+    }
+    *pixel = if let Some((rgb, _)) = pixel_color.resolved() {
+      Rgba([
+        rgb[0].round() as u8,
+        rgb[1].round() as u8,
+        rgb[2].round() as u8,
+        (pixel_color.alpha_sum * 255.0 / DIRECT3D_STANDARD_8_SAMPLES.len() as f32).round() as u8,
+      ])
+    } else {
+      Rgba([0; 4])
+    };
+  }
 }
 
 /// Channels requested from a static text surface.
@@ -3093,7 +3181,7 @@ fn apply_static_3d_impl(
           surface_z: extrusion_back_z_px,
           material: shape.preset_material,
           geometry_lighting,
-          surface_material_texture: geometry_input.surface_material_texture.is_some(),
+          surface_material_texture: geometry_input.surface_material_texture,
           back_face: true,
           height_direction: -1.0,
           fill_material: None,
@@ -3216,7 +3304,7 @@ fn apply_static_3d_impl(
       surface_z: extrusion_front_z_px,
       material: shape.preset_material,
       geometry_lighting,
-      surface_material_texture: geometry_input.surface_material_texture.is_some(),
+      surface_material_texture: geometry_input.surface_material_texture,
       back_face: false,
       height_direction: 1.0,
       fill_material: separated_front_text_materials
@@ -3443,7 +3531,8 @@ fn apply_static_3d_impl(
         composite_text_solid_surfaces(destination, &front_face, surface_input, rasterization);
       };
       match shape_rasterization {
-        Static3dShapeRasterization::SourceAntialias => {
+        Static3dShapeRasterization::SourceAntialias
+        | Static3dShapeRasterization::FrontalRectangle(_) => {
           render(&mut solid, TextSurfaceRasterization::Source);
         }
         Static3dShapeRasterization::Multisample8
@@ -3535,14 +3624,16 @@ fn apply_static_3d_impl(
   // solid mesh resolves its own silhouette in the same eight samples.
   let material_mesh_coverage = match shape_rasterization {
     Static3dShapeRasterization::Multisample8MaterialAlpha => true,
-    Static3dShapeRasterization::Multisample8 => geometry_input
-      .surface_material_texture
-      .is_some_and(|texture| {
-        two_sided_extrusion
-          || texture.has_unlit_label()
-          || geometry_lighting == Static3dGeometryLighting::PowerPointShape
-            && shape_has_bevel_height(shape)
-      }),
+    Static3dShapeRasterization::Multisample8 | Static3dShapeRasterization::TiledMesh(_) => {
+      geometry_input
+        .surface_material_texture
+        .is_some_and(|texture| {
+          two_sided_extrusion
+            || texture.has_unlit_label()
+            || geometry_lighting == Static3dGeometryLighting::PowerPointShape
+              && shape_has_bevel_height(shape)
+        })
+    }
     _ => false,
   };
   if (text_geometry.is_none() || !geometry_lighting.is_text())
@@ -4243,9 +4334,13 @@ fn bevel_segment_parameters(
 fn word_shape_bevel_has_native_axes(preset: Option<a::BevelPresetValues>) -> bool {
   matches!(
     preset.unwrap_or(a::BevelPresetValues::Circle),
-    a::BevelPresetValues::Circle
+    a::BevelPresetValues::ArtDeco
+      | a::BevelPresetValues::Circle
+      | a::BevelPresetValues::Convex
       | a::BevelPresetValues::CoolSlant
       | a::BevelPresetValues::Cross
+      | a::BevelPresetValues::HardEdge
+      | a::BevelPresetValues::Slope
       | a::BevelPresetValues::Riblet
       | a::BevelPresetValues::RelaxedInset
       | a::BevelPresetValues::SoftRound
@@ -4572,7 +4667,10 @@ fn light_rig_surface_specular_incident(
     let mut toward_light = [-direction[0], -direction[1], -direction[2]];
     normalize3(&mut toward_light);
     let normal_light = dot3(normal, toward_light);
-    if blinn_highlight && normal_light <= 0.0 {
+    // GFX retains the halfway-vector highlight at a tangent light. The
+    // contrasting rig's two tangent lights pack a specular value of four
+    // on the frontal powder material.
+    if blinn_highlight && normal_light < 0.0 {
       continue;
     }
     let highlight = if blinn_highlight {
@@ -4798,8 +4896,8 @@ fn light_rig(rig: a::LightRigValues) -> LightRigPreset {
       [0.11; 3],
       [
         rig_light([0.31, 0.32, 0.32], D1),
-        rig_light([0.45; 3], [-0.3539, -0.1505, -0.9231]),
-        rig_light([1.03, 1.02, 1.15], D3),
+        diffuse_rig_light([0.45; 3], [-0.3539, -0.1505, -0.9231]),
+        diffuse_rig_light([1.03, 1.02, 1.15], D3),
         rig_light([0.41, 0.45, 0.48], [-0.5781, 0.7976, 0.1722]),
       ],
       4,
@@ -7899,7 +7997,7 @@ fn shaded_geometry_pixel_with_specular(
 /// representing unity and COLOR1 is ordinary UNORM8. Quantize before texture
 /// modulation/interpolation, not after adding the lit material channels.
 fn word_shape_diffuse_attribute(value: f32) -> f32 {
-  (value * 128.0).floor().clamp(0.0, 255.0) / 128.0
+  f32::from(pack_shape_light_attribute(value, 128.0)) / 128.0
 }
 
 fn word_shape_material_diffuse_attribute(shade: [f32; 3], opacity: f32) -> [f32; 3] {
@@ -7910,7 +8008,11 @@ fn word_shape_material_diffuse_attribute(shade: [f32; 3], opacity: f32) -> [f32;
 }
 
 fn word_shape_specular_attribute(value: f32) -> f32 {
-  (value * 255.0).floor().clamp(0.0, 255.0) / 255.0
+  f32::from(pack_shape_light_attribute(value, 255.0)) / 255.0
+}
+
+fn pack_shape_light_attribute(value: f32, scale: f32) -> u8 {
+  (value * scale).floor().clamp(0.0, 255.0) as u8
 }
 
 fn word_shape_textured_channel(color: u8, diffuse: f32, specular: f32) -> u8 {
@@ -8047,7 +8149,7 @@ struct TextBevelOptions<'a> {
   surface_z: f32,
   material: Option<a::PresetMaterialTypeValues>,
   geometry_lighting: Static3dGeometryLighting,
-  surface_material_texture: bool,
+  surface_material_texture: Option<&'a TextMaterialTexture>,
   back_face: bool,
   height_direction: f32,
   fill_material: Option<&'a RgbaImage>,
@@ -8254,10 +8356,14 @@ fn shade_text_bevel_material_endpoint(
       && !back_face
       && context.geometry.bevel_pen_radius_px.is_none()
       && fresnel > 0
+      && context
+        .options
+        .surface_material_texture
+        .is_none_or(TextMaterialTexture::is_solid_face)
     {
-      // A front bevel without a 2-D pen blends diffuse paint toward white
-      // at glancing angles. A physical pen keeps the diffuse texture factor,
-      // and the surrounding extrusion wall uses that factor as well.
+      // A solid front bevel without a 2-D pen blends toward white at
+      // glancing angles. Gradient and picture materials retain the texture's
+      // diffuse factor through both the bevel and the adjoining wall.
       let white = diffuse_fresnel_weight(dot3(normal, view_direction), fresnel);
       shade = shade.map(|value| value - white);
       specular = specular.map(|value| value + white);
@@ -8278,7 +8384,7 @@ fn shade_text_bevel_material_endpoint(
   } else {
     let specular = legacy_light_rig_surface_specular(scene, normal, view_direction, material);
     let shade = legacy_material_diffuse_shade(scene, normal, material);
-    let textured_material = context.options.surface_material_texture.then(|| {
+    let textured_material = context.options.surface_material_texture.is_some().then(|| {
       let opacity = f32::from(material_surface_alpha(
         1.0,
         normal,
@@ -10597,15 +10703,23 @@ fn composite_text_solid_surfaces_with_tile_samples(
       planar_alpha_factor.is_some_and(|factor| quantize_material_surface_alpha(1.0, factor) == 255)
     })
     .map(|(color, (diffuse, incident))| {
-      // PowerPoint packs the constant lit color on the Gouraud lattice.
-      // Textured paint packs the light attributes before sampling the brush.
+      use a::PresetMaterialTypeValues::{LegacyMetal, Metal, SoftMetal};
+      // PowerPoint packs the diffuse material and its highlight separately.
+      // For solid metal faces, half the highlight enters each vertex color.
       let source = [color.r, color.g, color.b];
-      let (diffuse, specular) =
-        geometry_lighting.shape_material_terms(diffuse, incident, material, source);
+      let specular = word_shape_surface_specular(incident, material, source);
+      let metallic = matches!(material, Some(Metal | LegacyMetal | SoftMetal));
       let rgb: [f32; 3] = std::array::from_fn(|channel| {
-        f32::from(quantize_gouraud_channel(
-          f32::from(source[channel]) / 255.0 * diffuse[channel] + specular[channel],
-        ))
+        let mut lit_diffuse = f32::from(source[channel]) / 255.0 * diffuse[channel];
+        let mut highlight = specular[channel];
+        if metallic {
+          highlight *= 0.5;
+          lit_diffuse += highlight;
+        }
+        let diffuse = u16::from(pack_shape_light_attribute(lit_diffuse, 128.0));
+        let specular = u16::from(pack_shape_light_attribute(highlight, 255.0));
+        let combined = (2 * diffuse + specular).min(256);
+        f32::from((combined * 255 + 128) / 256)
       });
       [rgb[0], rgb[1], rgb[2], 255.0]
     });
@@ -11058,7 +11172,8 @@ fn composite_text_solid_surfaces_with_tile_samples(
         geometry_lighting.is_text() && !matches!(rasterization, TextSurfaceRasterization::Source);
       let powerpoint_bevel_msaa = geometry_lighting == Static3dGeometryLighting::PowerPointShape
         && sample_pattern == TextSurfaceSamplePattern::Direct3dStandard8
-        && source_geometry.bevel_pen_radius_px.is_none()
+        && (source_geometry.bevel_pen_radius_px.is_none()
+          || source_geometry.bevel_has_stroked_fill)
         && triangle.bevel_source.is_some();
       let triangle_left = first_point.0.min(second_point.0).min(third_point.0).floor() as i32;
       let triangle_top = first_point.1.min(second_point.1).min(third_point.1).floor() as i32;
@@ -12615,7 +12730,7 @@ fn text_bevel_triangles(
   // A realized shape texture supplies opacity at the fragment's UV. An empty
   // texel at a bevel vertex or cell midpoint cannot cull the whole triangle:
   // a picture stroke can cross the cell without crossing any of its vertices.
-  let textured_shape = options.surface_material_texture && !geometry_lighting.is_text();
+  let textured_shape = options.surface_material_texture.is_some() && !geometry_lighting.is_text();
   let uniform_paint_opacity = if textured_shape {
     Some(1.0)
   } else {
@@ -13203,8 +13318,8 @@ fn text_bevel_triangles(
     // Picture bevel buffers carry UV and independent packed light colors.
     // Sampling RGB at each vertex and interpolating it loses image detail
     // across the strip even when the independently realized texture exists.
-    let use_textured_material =
-      geometry_lighting != Static3dGeometryLighting::Shape || options.surface_material_texture;
+    let use_textured_material = geometry_lighting != Static3dGeometryLighting::Shape
+      || options.surface_material_texture.is_some();
     let outer_first = project(
       outer_first,
       outer_z,
@@ -13568,7 +13683,9 @@ fn camera_preset(preset: a::PresetCameraValues) -> CameraPreset {
     P::IsometricLeftUp => CameraPreset::angles(true, 19_500_000, 2_700_000, 0),
     P::IsometricOffAxis1Left => CameraPreset::angles(true, 1_080_000, 3_840_000, 0),
     P::IsometricOffAxis1Right => CameraPreset::angles(true, 1_080_000, 20_040_000, 0),
-    P::IsometricOffAxis1Top => CameraPreset::angles(true, 18_078_000, 18_390_000, 3_456_000),
+    // Excel's ThreeDFormat rotation reproduces the preset's bitmap mask
+    // when written explicitly as DrawingML latitude, longitude and roll.
+    P::IsometricOffAxis1Top => CameraPreset::angles(true, 18_075_713, 18_392_745, 3_458_550),
     P::IsometricOffAxis2Left => CameraPreset::angles(true, 1_080_000, 1_560_000, 0),
     P::IsometricOffAxis2Right => CameraPreset::angles(true, 1_080_000, 17_760_000, 0),
     P::IsometricOffAxis2Top => CameraPreset::angles(true, 18_078_000, 3_210_000, 18_144_000),
@@ -13581,7 +13698,7 @@ fn camera_preset(preset: a::PresetCameraValues) -> CameraPreset {
     P::IsometricRightDown => CameraPreset::angles(true, 19_500_000, 18_900_000, 0),
     P::IsometricRightUp => CameraPreset::angles(true, 2_100_000, 18_900_000, 0),
     P::IsometricTopDown => CameraPreset::angles(true, 19_476_000, 2_718_000, 17_988_000),
-    P::IsometricTopUp => CameraPreset::angles(true, 19_476_000, 18_882_000, 3_612_000),
+    P::IsometricTopUp => CameraPreset::angles(true, 19_476_224, 18_883_146, 3_609_745),
     P::LegacyObliqueBottom => CameraPreset::oblique(0.0, 0.5, 50.0, 90.0),
     P::LegacyObliqueBottomLeft => CameraPreset::oblique(-0.5, 0.5, 50.0, 45.0),
     P::LegacyObliqueBottomRight => CameraPreset::oblique(0.5, 0.5, 50.0, 135.0),
@@ -13646,7 +13763,7 @@ fn camera_preset(preset: a::PresetCameraValues) -> CameraPreset {
       CameraPreset::angles(false, 20_940_000, 20_742_000, 21_444_000)
     }
     P::PerspectiveLeft => CameraPreset::angles(false, 0, 1_200_000, 0),
-    P::PerspectiveRelaxed => CameraPreset::angles(false, 18_576_000, 0, 0),
+    P::PerspectiveRelaxed => CameraPreset::angles(false, 18_573_604, 0, 0),
     P::PerspectiveRelaxedModerately => CameraPreset::angles(false, 19_488_000, 0, 0),
     P::PerspectiveRight => CameraPreset::angles(false, 0, 20_400_000, 0),
   }
@@ -14459,6 +14576,7 @@ mod tests {
       source_coverage_path: kurbo::BezPath::new(),
       bevel_profile_tolerance_px: None,
       bevel_pen_radius_px: None,
+      bevel_has_stroked_fill: false,
       bevel_pen_center: None,
       shape_outline_widened: false,
       solid_on_right: true,
@@ -14738,6 +14856,7 @@ mod tests {
       source_coverage_path: kurbo::BezPath::new(),
       bevel_profile_tolerance_px: None,
       bevel_pen_radius_px: None,
+      bevel_has_stroked_fill: false,
       bevel_pen_center: None,
       shape_outline_widened: false,
       solid_on_right: true,
@@ -14751,6 +14870,7 @@ mod tests {
       source_coverage_path: kurbo::BezPath::new(),
       bevel_profile_tolerance_px: None,
       bevel_pen_radius_px: None,
+      bevel_has_stroked_fill: false,
       bevel_pen_center: None,
       shape_outline_widened: false,
       solid_on_right: true,
@@ -16858,6 +16978,7 @@ mod tests {
     )
     .unwrap();
     let scene = scene(a::PresetCameraValues::OrthographicFront);
+    let texture = super::TextMaterialTexture::from_opaque_color(RgbColor { r: 0, g: 0, b: 0 });
     for textured in [false, true] {
       let mut reference = None;
       for color in [[255, 0, 0, 255], [0, 0, 255, 255], [0; 4]] {
@@ -16885,7 +17006,7 @@ mod tests {
             surface_z: 0.0,
             material: Some(a::PresetMaterialTypeValues::WarmMatte),
             geometry_lighting: super::Static3dGeometryLighting::Shape,
-            surface_material_texture: textured,
+            surface_material_texture: textured.then_some(&texture),
             back_face: false,
             height_direction: 1.0,
             fill_material: None,
@@ -16973,7 +17094,7 @@ mod tests {
             surface_z: 0.0,
             material: Some(a::PresetMaterialTypeValues::WarmMatte),
             geometry_lighting: super::Static3dGeometryLighting::Text,
-            surface_material_texture: false,
+            surface_material_texture: None,
             back_face: false,
             height_direction: -1.0,
             fill_material: Some(&source),
@@ -17494,7 +17615,7 @@ mod tests {
             surface_z: -2.5,
             material: Some(material),
             geometry_lighting: Static3dGeometryLighting::Text,
-            surface_material_texture: false,
+            surface_material_texture: None,
             back_face: false,
             height_direction: 1.0,
             fill_material: Some(&source),

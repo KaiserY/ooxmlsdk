@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::Result;
 use crate::localization::OfficeLocaleContext;
@@ -19,8 +19,12 @@ pub(crate) struct ExcelImport {
   pub(crate) styles: StylesCatalog,
   pub(crate) defined_names: DefinedNamesCatalog,
   pub(crate) workbook_catalog: WorkbookCatalog,
+  pub(crate) excel_2007_chart_defaults: bool,
+  pub(crate) legacy_chart_paint_defaults: bool,
   pub(crate) source_file_name: Option<String>,
+  pub(crate) source_file_directory: Option<String>,
   pub(crate) field_update_datetime: Option<crate::options::FieldUpdateDateTime>,
+  pub(super) refreshed_formula_cells: super::formula::RefreshedCells,
   formula_context: FormulaContext,
   relative_formula_context: OnceLock<RelativeFormulaEvaluationContext>,
 }
@@ -37,25 +41,60 @@ impl ExcelImport {
     let workbook_part = package.workbook_part()?;
     let workbook = workbook_part.root_element(package)?.clone();
     let globals = WorkbookGlobals::from_workbook(&workbook);
-    let formula_context = FormulaContext::new(
-      globals.settings.date_1904,
-      options.field_update_datetime,
-      options.ui_language.as_deref(),
-    );
     let workbook_catalog = WorkbookCatalog::from_workbook_part(package, &workbook_part)?;
     let producer = spreadsheet_producer_profile(package, &workbook);
+    // Excel selects the 2007 chart defaults from either producer stamp.
+    // `lowestEdited` describes an earlier editor and does not select them.
+    let excel_2007_chart_defaults = producer.mso_document
+      && (producer.excel_major_version == Some(12)
+        || workbook
+          .file_version
+          .as_ref()
+          .and_then(|version| version.last_edited.as_deref())
+          .is_some_and(|version| version.parse::<u16>() == Ok(4)));
+    // Earlier Excel stamps also retain the square frame and legacy axis pen.
+    let legacy_chart_paint_defaults = excel_2007_chart_defaults
+      || (producer.mso_document && producer.excel_major_version.is_some_and(|major| major < 12));
     let locales = OfficeLocaleContext::new(
       options.ui_language.as_deref(),
       options.format_locale.as_deref(),
       options.default_document_language.as_deref(),
     );
 
-    let mut fragment = WorkbookFragment::new(workbook_part, workbook.clone());
-    let mut sheets = fragment.finalize_import(package, producer, &locales)?;
-    super::formula::recalculate_formula_cells(
+    let mut fragment = WorkbookFragment::new(workbook_part.clone(), workbook.clone());
+    let mut sheets = fragment.finalize_import(
+      package,
+      producer,
+      &locales,
+      options.excel_repair_pivot_captions,
+    )?;
+    let mut formula_context = FormulaContext::new(
+      globals.settings.date_system,
+      options.field_update_datetime,
+      locales.ui_language(),
+    )
+    .with_excel_clock(options.excel_now_serial_millis)
+    .with_format_locale(locales.format_locale())
+    .with_workbook_calculation(&globals.calculation, &sheets)
+    .with_worksheet_geometry(&sheets, &fragment.styles);
+    formula_context.recorded_random_values = options.excel_random_values.clone();
+    formula_context.local_cube =
+      super::data_model::read_local_cube(package, &workbook_part, &sheets).map(Arc::new);
+    let (directory, file) = options
+      .source_file_path
+      .as_deref()
+      .and_then(|path| path.rfind(['/', '\\']).map(|end| path.split_at(end + 1)))
+      .unwrap_or_default();
+    let source_file_name = options
+      .source_file_name
+      .clone()
+      .or_else(|| (!file.is_empty()).then(|| file.to_string()));
+    formula_context.workbook_location = source_file_name
+      .as_ref()
+      .map(|name| format!("{directory}{name}"));
+    let refreshed_formula_cells = super::formula::recalculate_formula_cells(
       &mut sheets,
       &fragment.defined_names,
-      options.source_file_name.as_deref(),
       &workbook_catalog,
       &formula_context,
     );
@@ -65,8 +104,12 @@ impl ExcelImport {
       styles: fragment.styles,
       defined_names: fragment.defined_names,
       workbook_catalog,
-      source_file_name: options.source_file_name.clone(),
+      excel_2007_chart_defaults,
+      legacy_chart_paint_defaults,
+      source_file_name,
+      source_file_directory: (!directory.is_empty()).then(|| directory.to_string()),
       field_update_datetime: options.field_update_datetime,
+      refreshed_formula_cells,
       formula_context,
       relative_formula_context: OnceLock::new(),
     })

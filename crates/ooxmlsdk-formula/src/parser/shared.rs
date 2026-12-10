@@ -1,15 +1,36 @@
 use crate::CellAddress;
+use crate::model::{XLSX_MAX_COLUMN_ZERO_BASED, XLSX_MAX_ROW_ZERO_BASED};
 
 pub(crate) fn translate_shared_formula_text(
   formula: &str,
   origin: CellAddress,
   target: CellAddress,
 ) -> String {
-  let delta_col = i64::from(target.column) - i64::from(origin.column);
-  let delta_row = i64::from(target.row) - i64::from(origin.row);
-  if delta_col == 0 && delta_row == 0 {
+  translate_formula_text(formula, origin, target, false)
+}
+
+pub(crate) fn translate_wrapped_formula_text(
+  formula: &str,
+  origin: CellAddress,
+  target: CellAddress,
+) -> String {
+  translate_formula_text(formula, origin, target, true)
+}
+
+fn translate_formula_text(
+  formula: &str,
+  origin: CellAddress,
+  target: CellAddress,
+  wrap: bool,
+) -> String {
+  if origin == target {
     return formula.to_string();
   }
+  let translation = ReferenceTranslation {
+    columns: i64::from(target.column) - i64::from(origin.column),
+    rows: i64::from(target.row) - i64::from(origin.row),
+    wrap,
+  };
 
   let mut output = String::with_capacity(formula.len());
   let mut index = 0;
@@ -33,8 +54,7 @@ pub(crate) fn translate_shared_formula_text(
           }
           output.push_str(&translate_reference_token(
             &formula[start..index],
-            delta_col,
-            delta_row,
+            translation,
           ));
         } else {
           output.push_str(&formula[start..index]);
@@ -49,11 +69,13 @@ pub(crate) fn translate_shared_formula_text(
           }
           index = next;
         }
-        output.push_str(&translate_reference_token(
-          &formula[start..index],
-          delta_col,
-          delta_row,
-        ));
+        let token = &formula[start..index];
+        if formula[index..].trim_start().starts_with('(') {
+          // Function names such as LOG10 are also syntactically valid A1 cells.
+          output.push_str(token);
+        } else {
+          output.push_str(&translate_reference_token(token, translation));
+        }
       }
       _ => {
         output.push_str(&formula[index..next]);
@@ -85,7 +107,7 @@ fn skip_quoted(source: &str, mut index: usize, quote: char) -> usize {
 }
 
 fn is_formula_token_start(ch: char) -> bool {
-  ch.is_ascii_alphabetic() || ch == '$' || ch == '[' || ch == '_'
+  ch.is_ascii_alphanumeric() || ch == '$' || ch == '[' || ch == '_'
 }
 
 fn is_formula_token_char(ch: char) -> bool {
@@ -96,14 +118,14 @@ fn is_a1_tail_char(ch: char) -> bool {
   ch.is_ascii_alphanumeric() || matches!(ch, '$' | ':' | '.')
 }
 
-fn translate_reference_token(token: &str, delta_col: i64, delta_row: i64) -> String {
+fn translate_reference_token(token: &str, translation: ReferenceTranslation) -> String {
   if token.contains('[') && !token.starts_with('[') {
     return token.to_string();
   }
   let Some((prefix, range)) = split_reference_prefix(token) else {
     return token.to_string();
   };
-  let Some(translated) = translate_a1_range(range, delta_col, delta_row) else {
+  let Some(translated) = translate_a1_range(range, translation) else {
     return token.to_string();
   };
   format!("{prefix}{translated}")
@@ -116,19 +138,45 @@ fn split_reference_prefix(token: &str) -> Option<(&str, &str)> {
   Some(("", token))
 }
 
-fn translate_a1_range(range: &str, delta_col: i64, delta_row: i64) -> Option<String> {
-  let (start, end) = range.split_once(':').unwrap_or((range, ""));
-  let start = translate_a1_reference(start, delta_col, delta_row)?;
-  if end.is_empty() {
-    return Some(start);
+fn translate_a1_range(range: &str, translation: ReferenceTranslation) -> Option<String> {
+  if let Some((start, end)) = range.split_once(':') {
+    let start = A1Reference::parse(start)?;
+    let end = A1Reference::parse(end)?;
+    // Whole-axis syntax only applies to a pair of the same kind. A bare
+    // column name, row number, or mixed endpoint can have other meanings.
+    if (start.col == 0) != (end.col == 0) || (start.row == 0) != (end.row == 0) {
+      return None;
+    }
+    let start = translate_a1_reference(start, translation)?;
+    let end = translate_a1_reference(end, translation)?;
+    return Some(format!("{start}:{end}"));
   }
-  let end = translate_a1_reference(end, delta_col, delta_row)?;
-  Some(format!("{start}:{end}"))
+  let parsed = A1Reference::parse(range)?;
+  if parsed.col == 0 || parsed.row == 0 {
+    return None;
+  }
+  translate_a1_reference(parsed, translation)
 }
 
-fn translate_a1_reference(reference: &str, delta_col: i64, delta_row: i64) -> Option<String> {
-  let parsed = A1Reference::parse(reference)?;
-  Some(parsed.translate(delta_col, delta_row).format())
+fn translate_a1_reference(
+  parsed: A1Reference,
+  translation: ReferenceTranslation,
+) -> Option<String> {
+  let whole_axis = parsed.col == 0 || parsed.row == 0;
+  if (translation.wrap || whole_axis) && (parsed.col > SHEET_COLUMNS || parsed.row > SHEET_ROWS) {
+    return None;
+  }
+  Some(parsed.translate(translation).format())
+}
+
+const SHEET_COLUMNS: u32 = XLSX_MAX_COLUMN_ZERO_BASED + 1;
+const SHEET_ROWS: u32 = XLSX_MAX_ROW_ZERO_BASED + 1;
+
+#[derive(Clone, Copy)]
+struct ReferenceTranslation {
+  columns: i64,
+  rows: i64,
+  wrap: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,7 +190,7 @@ struct A1Reference {
 impl A1Reference {
   fn parse(reference: &str) -> Option<Self> {
     let mut chars = reference.chars().peekable();
-    let absolute_col = chars.next_if_eq(&'$').is_some();
+    let absolute_start = chars.next_if_eq(&'$').is_some();
     let mut col = 0u32;
     while chars.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
       let ch = chars.next()?.to_ascii_uppercase();
@@ -150,7 +198,13 @@ impl A1Reference {
         .saturating_mul(26)
         .saturating_add(ch as u32 - 'A' as u32 + 1);
     }
-    let absolute_row = chars.next_if_eq(&'$').is_some();
+    let absolute_col = col != 0 && absolute_start;
+    let absolute_row = if col == 0 {
+      absolute_start
+    } else {
+      chars.next_if_eq(&'$').is_some()
+    };
+    let has_row = chars.peek().is_some_and(|ch| ch.is_ascii_digit());
     let mut row = 0u32;
     while chars.peek().is_some_and(|ch| ch.is_ascii_digit()) {
       let ch = chars.next()?;
@@ -158,7 +212,10 @@ impl A1Reference {
         .saturating_mul(10)
         .saturating_add(ch as u32 - '0' as u32);
     }
-    (col > 0 && row > 0 && chars.next().is_none()).then_some(Self {
+    if chars.next().is_some() || (row == 0 && (has_row || absolute_row || col == 0)) {
+      return None;
+    }
+    Some(Self {
       absolute_col,
       col,
       absolute_row,
@@ -166,36 +223,49 @@ impl A1Reference {
     })
   }
 
-  fn translate(self, delta_col: i64, delta_row: i64) -> Self {
+  fn translate(self, translation: ReferenceTranslation) -> Self {
     Self {
       absolute_col: self.absolute_col,
-      col: if self.absolute_col {
+      col: if self.col == 0 || self.absolute_col {
         self.col
       } else {
-        translate_one_based_index(self.col, delta_col)
+        translate_one_based_index(
+          self.col,
+          translation.columns,
+          SHEET_COLUMNS,
+          translation.wrap,
+        )
       },
       absolute_row: self.absolute_row,
-      row: if self.absolute_row {
+      row: if self.row == 0 || self.absolute_row {
         self.row
       } else {
-        translate_one_based_index(self.row, delta_row)
+        translate_one_based_index(self.row, translation.rows, SHEET_ROWS, translation.wrap)
       },
     }
   }
 
   fn format(self) -> String {
+    let col_prefix = if self.absolute_col { "$" } else { "" };
+    let col = column_name(self.col);
+    if self.row == 0 {
+      return format!("{col_prefix}{col}");
+    }
     format!(
-      "{}{}{}{}",
-      if self.absolute_col { "$" } else { "" },
-      column_name(self.col),
+      "{col_prefix}{col}{}{}",
       if self.absolute_row { "$" } else { "" },
       self.row
     )
   }
 }
 
-fn translate_one_based_index(index: u32, delta: i64) -> u32 {
-  u32::try_from((i64::from(index) + delta).max(1)).unwrap_or(u32::MAX)
+fn translate_one_based_index(index: u32, delta: i64, limit: u32, wrap: bool) -> u32 {
+  let shifted = i64::from(index) + delta;
+  if wrap {
+    // Excel relative formula offsets wrap at the grid bounds (MS-XLSB RgceLocRel).
+    return ((shifted - 1).rem_euclid(i64::from(limit)) + 1) as u32;
+  }
+  u32::try_from(shifted.max(1)).unwrap_or(u32::MAX)
 }
 
 fn column_name(mut col: u32) -> String {
@@ -206,4 +276,22 @@ fn column_name(mut col: u32) -> String {
     col /= 26;
   }
   chars.into_iter().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn range_threshold_references_wrap_at_the_grid_edges() {
+    let origin = CellAddress { column: 6, row: 4 };
+    assert_eq!(
+      translate_wrapped_formula_text(
+        "LOG10($F$5) + F5 + $F4 + G$5",
+        origin,
+        CellAddress::default(),
+      ),
+      "LOG10($F$5) + XFD1 + $F1048576 + A$5"
+    );
+  }
 }

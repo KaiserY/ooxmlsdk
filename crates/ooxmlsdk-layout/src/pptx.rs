@@ -2,6 +2,7 @@ mod activex;
 pub(crate) mod chart;
 mod display;
 pub(crate) mod drawingml;
+mod embedded_fonts;
 mod gradient;
 mod import;
 mod legacy_diagram_text;
@@ -13,6 +14,12 @@ mod shape;
 mod shape_group_context;
 mod slide;
 mod slide_fragment;
+
+pub(crate) use display::{
+  DrawingmlFixedOutputShape, DrawingmlFixedOutputTarget, effective_text_3d,
+  render_drawingml_fixed_output_shape, render_drawingml_text_camera, resolved_text_camera_style,
+  text_items_ink_bounds,
+};
 
 use ooxmlsdk::parts::presentation_document::PresentationDocument;
 
@@ -121,6 +128,7 @@ impl<'a> PresentationLayout<'a> {
       .format_locale
       .clone()
       .or_else(|| options.ui_language.clone());
+    import.shape_font_substitutions = options.powerpoint_shape_font_substitutions.clone();
     Ok(Self { import, options })
   }
 

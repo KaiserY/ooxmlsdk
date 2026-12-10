@@ -34,6 +34,9 @@ use crate::calc::financial::{
   financial_xnpv,
 };
 use crate::calc::matrix::{determinant, lup_decompose, lup_solve, matrix_multiply};
+use crate::calc::number_format::{
+  FormulaNumberDisplay, FormulaTextFormat, format_number_picture, format_text_date_time,
+};
 use crate::calc::numeric::{
   CeilingFloorKind, KahanSum, NumericError, approx_ceil, approx_floor, ceiling_excel_legacy,
   even_odd, floor_excel_legacy, floor_to_i32, floor_to_u16, floor_to_u32, floor_to_usize,
@@ -59,17 +62,17 @@ use crate::calc::statistics::{
 };
 use crate::calc::text::{
   baht_text, clean_formula_text, full_width_like_jis, half_width_like_asc, leftb, legacy_char_text,
-  legacy_text_code, proper_formula_text, rightb, roman_text_libreoffice, rot13_formula_text,
-  text_byte_len, trim_formula_text,
+  legacy_text_code, office_boolean_text, proper_formula_text, rightb, roman_text_libreoffice,
+  rot13_formula_text, text_byte_len, trim_formula_text,
 };
 use crate::calc::units::convert_unit;
 use crate::evaluator::{
   DatabaseFunction, DatePart, EvalArg, IfsAggregate, TimePart, column_index_to_name, compare_text,
-  display_text_from_value, error_text_value, format_number_with_format_code, rtl_cos, rtl_sin,
-  rtl_tan, timevalue,
+  display_text_from_value, error_text_value, rtl_cos, rtl_sin, rtl_tan, timevalue,
 };
 use crate::model::{XLSX_MAX_COLUMN_ZERO_BASED, XLSX_MAX_ROW_ZERO_BASED};
 use crate::program::{FormulaNodeKind, FormulaReference};
+use crate::value::is_matrix_argument;
 use crate::{
   CellAddress, CellRange, DateSystem, FormulaErrorValue, FormulaGrammar, FormulaOperator,
   FormulaValue, MAX_EXPANDED_RANGE_CELLS, PivotDataRequest, PivotFieldFilter, QualifiedRange,
@@ -182,9 +185,9 @@ fn evaluate_function_reader<'doc>(
     FormulaFunctionId::Countblank if args.len() == 1 => Some(FormulaValue::Number(
       evaluator.count_blank(&args.first_value()?) as f64,
     )),
-    FormulaFunctionId::Mode => evaluate_mode_reader(evaluator, args),
-    FormulaFunctionId::ModeDotSngl => evaluate_mode_ms_reader(evaluator, args, true),
-    FormulaFunctionId::ModeDotMult => evaluate_mode_ms_reader(evaluator, args, false),
+    FormulaFunctionId::Mode | FormulaFunctionId::ModeDotSngl | FormulaFunctionId::ModeDotMult => {
+      evaluate_mode_reader(evaluator, args, function)
+    }
     FormulaFunctionId::Sumif if (2..=3).contains(&args.len()) => evaluator.evaluate_ifs_reader(
       args,
       Some(if args.len() == 3 { 2 } else { 0 }),
@@ -607,20 +610,26 @@ fn evaluate_function_reader<'doc>(
     FormulaFunctionId::Coth if args.len() == 1 => {
       scalar_numeric_unary_arg(evaluator, args, |value| 1.0 / value.tanh())
     }
-    FormulaFunctionId::Asin if args.len() == 1 => {
-      scalar_numeric_unary_arg(evaluator, args, f64::asin)
-    }
+    FormulaFunctionId::Asin if args.len() == 1 => scalar_numeric_unary_checked_arg(
+      evaluator,
+      args,
+      |value| (-1.0..=1.0).contains(&value).then(|| value.asin()),
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::Value),
+    ),
     FormulaFunctionId::Asinh if args.len() == 1 => {
       scalar_numeric_unary_arg(evaluator, args, f64::asinh)
     }
-    FormulaFunctionId::Acos if args.len() == 1 => {
-      scalar_numeric_unary_arg(evaluator, args, f64::acos)
-    }
+    FormulaFunctionId::Acos if args.len() == 1 => scalar_numeric_unary_checked_arg(
+      evaluator,
+      args,
+      |value| (-1.0..=1.0).contains(&value).then(|| value.acos()),
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::Value),
+    ),
     FormulaFunctionId::Acosh if args.len() == 1 => scalar_numeric_unary_checked_arg(
       evaluator,
       args,
       |value| (value >= 1.0).then(|| value.acosh()),
-      FormulaErrorValue::IllegalArgument,
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument),
     ),
     FormulaFunctionId::Acot if args.len() == 1 => {
       scalar_numeric_unary_arg(evaluator, args, |value| {
@@ -634,13 +643,13 @@ fn evaluate_function_reader<'doc>(
       evaluator,
       args,
       |value| (value.abs() < 1.0).then(|| value.atanh()),
-      FormulaErrorValue::IllegalArgument,
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument),
     ),
     FormulaFunctionId::Acoth if args.len() == 1 => scalar_numeric_unary_checked_arg(
       evaluator,
       args,
       |value| (value.abs() > 1.0).then(|| (1.0 / value).atanh()),
-      FormulaErrorValue::IllegalArgument,
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument),
     ),
     FormulaFunctionId::Atan2 if args.len() == 2 => {
       let atan2_arg = |value: FormulaValue<'doc>| match value {
@@ -697,13 +706,13 @@ fn evaluate_function_reader<'doc>(
       evaluator,
       args,
       |value| (value > 0.0).then(|| value.ln()),
-      FormulaErrorValue::IllegalArgument,
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument),
     ),
     FormulaFunctionId::Log10 if args.len() == 1 => scalar_numeric_unary_checked_arg(
       evaluator,
       args,
       |value| (value > 0.0).then(|| value.log10()),
-      FormulaErrorValue::IllegalArgument,
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument),
     ),
     FormulaFunctionId::Log if (1..=2).contains(&args.len()) => {
       let arg_values = (0..args.len())
@@ -712,11 +721,11 @@ fn evaluate_function_reader<'doc>(
       if evaluator.array_context && arg_values.iter().any(is_matrix_argument) {
         return if args.len() == 1 {
           map_numeric_array_values(evaluator, &arg_values, FormulaErrorValue::Value, |values| {
-            evaluate_log_values(values[0], 10.0)
+            evaluate_log_values(values[0], 10.0, evaluator.grammar)
           })
         } else {
           map_numeric_array_values(evaluator, &arg_values, FormulaErrorValue::Value, |values| {
-            evaluate_log_values(values[0], values[1])
+            evaluate_log_values(values[0], values[1], evaluator.grammar)
           })
         };
       }
@@ -732,14 +741,14 @@ fn evaluate_function_reader<'doc>(
       } else {
         10.0
       };
-      Some(evaluate_log_values(value, base))
+      Some(evaluate_log_values(value, base, evaluator.grammar))
     }
     FormulaFunctionId::Sumsq => evaluate_sumsq_reader(args),
     FormulaFunctionId::Sumx2my2 if args.len() == 2 => evaluate_sumx2_reader(evaluator, args, false),
     FormulaFunctionId::Sumx2py2 if args.len() == 2 => evaluate_sumx2_reader(evaluator, args, true),
     FormulaFunctionId::Sumxmy2 if args.len() == 2 => evaluate_sumxmy2_reader(evaluator, args),
     FormulaFunctionId::Devsq => evaluate_devsq_reader(args),
-    FormulaFunctionId::Avedev => evaluate_avedev_reader(args),
+    FormulaFunctionId::Avedev => evaluate_avedev_reader(evaluator.grammar, args),
     FormulaFunctionId::Stdev | FormulaFunctionId::StdevDotS => {
       evaluate_stdev_reader(evaluator, args, true, false)
     }
@@ -1646,10 +1655,9 @@ fn evaluate_function_reader<'doc>(
       evaluate_yield_reader(evaluator, args)
     }
     FormulaFunctionId::Yield => Some(FormulaValue::Error(FormulaErrorValue::Value)),
-    FormulaFunctionId::Randbetween if args.len() == 2 => {
-      evaluate_randbetween_reader(evaluator, args)
+    FormulaFunctionId::Rand | FormulaFunctionId::Randbetween => {
+      evaluate_scalar_random(evaluator, function, args, None)
     }
-    FormulaFunctionId::Randbetween => Some(FormulaValue::Error(FormulaErrorValue::Value)),
     FormulaFunctionId::Randarray if args.len() <= 5 => evaluate_randarray_reader(evaluator, args),
     FormulaFunctionId::Subtotal if args.len() >= 2 => evaluator.evaluate_subtotal_reader(args),
     FormulaFunctionId::Subtotal => Some(FormulaValue::Error(FormulaErrorValue::Value)),
@@ -2299,34 +2307,32 @@ fn evaluate_n_value<'doc>(
 fn evaluate_mode_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
+  function: FormulaFunctionId,
 ) -> Option<FormulaValue<'doc>> {
+  let legacy = !evaluator.grammar.is_excel();
+  let plain_mode = function == FormulaFunctionId::Mode;
+  // All three Excel functions visit values in row order. Keep the Calc
+  // compatibility functions' column traversal and MODE's separate tie rule.
+  let column_major = legacy && !plain_mode;
   let mut values = Vec::new();
   for index in 0..args.len() {
-    if let Err(error) = collect_mode_numbers(evaluator, args.value(index)?, &mut values) {
+    if let Err(error) =
+      collect_mode_numbers(evaluator, args.value(index)?, &mut values, column_major)
+    {
       return Some(FormulaValue::Error(error));
     }
   }
-  mode_slice(&values)
-    .map(FormulaValue::Number)
-    .or(Some(FormulaValue::Error(FormulaErrorValue::NA)))
-}
-
-fn evaluate_mode_ms_reader<'doc>(
-  evaluator: &EvalContext<'_, 'doc>,
-  args: FunctionArgReader<'_, '_, 'doc>,
-  single: bool,
-) -> Option<FormulaValue<'doc>> {
-  let mut values = Vec::new();
-  for index in 0..args.len() {
-    if let Err(error) = collect_mode_ms_numbers(evaluator, args.value(index)?, &mut values) {
-      return Some(FormulaValue::Error(error));
-    }
+  if legacy && plain_mode {
+    return Some(mode_slice(&values).map_or(
+      FormulaValue::Error(FormulaErrorValue::NA),
+      FormulaValue::Number,
+    ));
   }
   let modes = match mode_ms_values(&values) {
     Some(modes) => modes,
     None => return Some(FormulaValue::Error(FormulaErrorValue::NA)),
   };
-  if single || !evaluator.array_context {
+  if function != FormulaFunctionId::ModeDotMult || !evaluator.array_context {
     return Some(FormulaValue::Number(modes[0]));
   }
   Some(FormulaValue::Matrix(
@@ -2337,20 +2343,24 @@ fn evaluate_mode_ms_reader<'doc>(
   ))
 }
 
-fn collect_mode_ms_numbers<'doc>(
+fn collect_mode_numbers<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   value: FormulaValue<'doc>,
   values: &mut Vec<f64>,
+  column_major: bool,
 ) -> std::result::Result<(), FormulaErrorValue> {
   match value {
     FormulaValue::Reference(reference) if reference.range.cell_count_hint() == 1 => {
       match evaluator.first_value(&FormulaValue::Reference(reference)) {
         FormulaValue::Number(value) => values.push(value),
         FormulaValue::Error(error) => return Err(error),
+        FormulaValue::Boolean(_) | FormulaValue::String(_) if evaluator.grammar.is_excel() => {}
         _ => return Err(FormulaErrorValue::Value),
       }
     }
-    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {
+    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
+      if column_major =>
+    {
       let matrix = evaluator.matrix_values(&value);
       let columns = matrix.first().map_or(0, Vec::len);
       for column in 0..columns {
@@ -2361,28 +2371,6 @@ fn collect_mode_ms_numbers<'doc>(
             Some(_) | None => {}
           }
         }
-      }
-    }
-    FormulaValue::Number(value) => values.push(value),
-    FormulaValue::Error(error) => return Err(error),
-    FormulaValue::Blank | FormulaValue::Boolean(_) | FormulaValue::String(_) => {
-      return Err(FormulaErrorValue::Value);
-    }
-  }
-  Ok(())
-}
-
-fn collect_mode_numbers<'doc>(
-  evaluator: &EvalContext<'_, 'doc>,
-  value: FormulaValue<'doc>,
-  values: &mut Vec<f64>,
-) -> std::result::Result<(), FormulaErrorValue> {
-  match value {
-    FormulaValue::Reference(reference) if reference.range.cell_count_hint() == 1 => {
-      match evaluator.first_value(&FormulaValue::Reference(reference)) {
-        FormulaValue::Number(value) => values.push(value),
-        FormulaValue::Error(error) => return Err(error),
-        _ => return Err(FormulaErrorValue::Value),
       }
     }
     FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {
@@ -2396,6 +2384,7 @@ fn collect_mode_numbers<'doc>(
     }
     FormulaValue::Number(value) => values.push(value),
     FormulaValue::Error(error) => return Err(error),
+    FormulaValue::Boolean(_) | FormulaValue::String(_) if evaluator.grammar.is_excel() => {}
     FormulaValue::Blank | FormulaValue::Boolean(_) | FormulaValue::String(_) => {
       return Err(FormulaErrorValue::Value);
     }
@@ -3609,190 +3598,87 @@ fn evaluate_text_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
   let value = evaluator.scalar_value(args.value(0)?);
-  let format_value = args.value(1)?;
-  match format_value {
-    FormulaValue::Boolean(_) | FormulaValue::Blank => {
+  let format = match evaluator.scalar_value(args.value(1)?) {
+    FormulaValue::Boolean(_) => {
       return Some(FormulaValue::Error(FormulaErrorValue::Value));
     }
     FormulaValue::Error(error) => return Some(FormulaValue::Error(error)),
-    _ => {}
+    FormulaValue::Blank => Cow::Borrowed(""),
+    FormulaValue::String(format) => format,
+    value => Cow::Owned(display_text_from_value(&value)),
+  };
+  if let FormulaValue::Error(error) = value {
+    return Some(FormulaValue::Error(error));
   }
-  let format = evaluator.text(&format_value);
+  let Some(format) = FormulaTextFormat::parse(
+    &format,
+    evaluator.book.format_locale.as_deref(),
+    evaluator.book.ui_language.as_deref(),
+  ) else {
+    return Some(FormulaValue::Error(FormulaErrorValue::Value));
+  };
+  let format_number = |number| {
+    format_text_number(
+      number,
+      &format,
+      evaluator.book.date_system,
+      evaluator.book.ui_language.as_deref(),
+    )
+  };
   match value {
-    FormulaValue::Error(error) => Some(FormulaValue::Error(error)),
-    FormulaValue::Boolean(_) => Some(FormulaValue::String(Cow::Owned(display_text_from_value(
-      &value,
+    FormulaValue::Boolean(value) => Some(FormulaValue::String(format.render_text(Cow::Borrowed(
+      office_boolean_text(evaluator.book.ui_language.as_deref(), value),
     )))),
-    FormulaValue::String(ref text) if text.is_empty() => {
-      Some(FormulaValue::String(Cow::Borrowed("")))
-    }
     FormulaValue::String(ref text) => {
-      if let Some(number) = evaluator.date_number_from_scalar(&value)
-        && let Some(text) = format_text_date(number, &format, evaluator.book.date_system)
+      if let Some(number) = evaluator
+        .date_number_from_scalar(&value)
+        .or_else(|| evaluator.number(&value))
       {
-        return Some(FormulaValue::String(Cow::Owned(text)));
+        return format_number(number);
       }
-      Some(FormulaValue::String(Cow::Owned(text.to_string())))
+      Some(FormulaValue::String(format.render_text(text.clone())))
     }
-    FormulaValue::Blank => format_text_number(0.0, &format, evaluator.book.date_system),
+    FormulaValue::Blank => format_number(0.0),
     value => {
       let Some(number) = evaluator.number(&value) else {
         return Some(FormulaValue::Error(FormulaErrorValue::Value));
       };
-      format_text_number(number, &format, evaluator.book.date_system)
+      format_number(number)
     }
   }
 }
 
 fn format_text_number<'doc>(
   number: f64,
-  format: &str,
+  format: &FormulaTextFormat<'_>,
   date_system: DateSystem,
+  ui_language: Option<&str>,
 ) -> Option<FormulaValue<'doc>> {
-  if let Some(text) = format_text_date(number, format, date_system) {
-    return Some(FormulaValue::String(Cow::Owned(text)));
-  }
-  Some(FormulaValue::String(Cow::Owned(
-    format_number_with_format_code(number, format)
-      .unwrap_or_else(|| display_text_from_value(&FormulaValue::Number(number))),
-  )))
-}
-
-fn format_text_date(number: f64, format: &str, date_system: DateSystem) -> Option<String> {
-  let lower = format.to_ascii_lowercase();
-  if !(lower.contains('y')
-    || lower.contains('d')
-    || lower.contains('h')
-    || lower.contains('s')
-    || lower.contains('m'))
-  {
-    return None;
-  }
-  let day = number.floor();
-  if !day.is_finite() {
-    return None;
-  }
-  let mut milliseconds = ((number - day) * 86_400_000.0).round() as i64;
-  let day_adjust = milliseconds.div_euclid(86_400_000);
-  milliseconds = milliseconds.rem_euclid(86_400_000);
-  let serial = day as i32 + day_adjust as i32;
-  // TEXT displays Excel's January 0, while calendar arithmetic still uses
-  // the real date underlying serial zero (December 31, 1899).
-  let (year, month, date) = if date_system == DateSystem::Date1900 && serial == 0 {
-    (1900, 1, 0)
-  } else {
-    date_from_serial_with_system(serial, date_system)?
+  let negative_1900_serial = number < 0.0 && date_system == DateSystem::Date1900;
+  let (number, section) = match format.format_number(number) {
+    Some(FormulaNumberDisplay::Formatted(text)) => {
+      return Some(FormulaValue::String(Cow::Owned(text)));
+    }
+    Some(FormulaNumberDisplay::Picture(number, section)) => (number, section),
+    None => return Some(FormulaValue::Error(FormulaErrorValue::Value)),
   };
-  let hour = milliseconds / 3_600_000;
-  let minute = (milliseconds % 3_600_000) / 60_000;
-  let second = (milliseconds % 60_000) / 1_000;
-  let millisecond = milliseconds % 1_000;
-  let mut output = String::new();
-  let chars = format.chars().collect::<Vec<_>>();
-  let mut index = 0usize;
-  while index < chars.len() {
-    let ch = chars[index];
-    // Number-format LITERAL-CHAR is a backslash plus the next character
-    // (MS-OI29500, 18.8.30). Consume the marker before interpreting date
-    // tokens; a quoted string below keeps its characters literally.
-    if ch == '\\'
-      && let Some(literal) = chars.get(index + 1)
-    {
-      output.push(*literal);
-      index += 2;
-      continue;
-    }
-    if ch == '"' {
-      let quote_width = if chars.get(index + 1).is_some_and(|next| *next == '"') {
-        2
-      } else {
-        1
-      };
-      index += quote_width;
-      while index < chars.len() {
-        if chars[index] == '"'
-          && (quote_width == 1 || chars.get(index + 1).is_some_and(|next| *next == '"'))
-        {
-          index += quote_width;
-          break;
-        }
-        output.push(chars[index]);
-        index += 1;
-      }
-      continue;
-    }
-    if ch == '.'
-      && chars
-        .get(index + 1..index + 4)
-        .is_some_and(|tail| tail == ['0', '0', '0'])
-    {
-      output.push_str(&format!(".{millisecond:03}"));
-      index += 4;
-      continue;
-    }
-    let upper = ch.to_ascii_uppercase();
-    if matches!(upper, 'Y' | 'M' | 'D' | 'H' | 'S') {
-      let start = index;
-      while index < chars.len() && chars[index].to_ascii_uppercase() == upper {
-        index += 1;
-      }
-      let len = index - start;
-      match upper {
-        'Y' if len <= 2 => output.push_str(&format!("{:02}", year.rem_euclid(100))),
-        'Y' => output.push_str(&format!("{year:04}")),
-        'M' if len >= 3 => output.push_str(month_abbrev(month)),
-        'M' if month_token_is_minute(&chars, start, index) => {
-          output.push_str(&format!("{minute:0len$}"))
-        }
-        'M' => output.push_str(&format!("{month:0len$}")),
-        'D' => output.push_str(&format!("{date:0len$}")),
-        'H' => output.push_str(&format!("{hour:0len$}")),
-        'S' => output.push_str(&format!("{second:0len$}")),
-        _ => {}
-      }
-      continue;
-    }
-    output.push(ch);
-    index += 1;
-  }
-  Some(output)
-}
-
-fn month_token_is_minute(chars: &[char], start: usize, end: usize) -> bool {
-  if chars
-    .get(start.wrapping_sub(1))
-    .is_some_and(|ch| *ch == ':')
-    || chars.get(end).is_some_and(|ch| *ch == ':')
-  {
-    return true;
-  }
-  chars[..start]
-    .iter()
-    .rev()
-    .find_map(|ch| match ch.to_ascii_uppercase() {
-      'H' | 'S' => Some(true),
-      'Y' | 'D' => Some(false),
-      _ => None,
-    })
-    .unwrap_or(false)
-}
-
-fn month_abbrev(month: u32) -> &'static str {
-  match month {
-    1 => "Jan",
-    2 => "Feb",
-    3 => "Mar",
-    4 => "Apr",
-    5 => "May",
-    6 => "Jun",
-    7 => "Jul",
-    8 => "Aug",
-    9 => "Sep",
-    10 => "Oct",
-    11 => "Nov",
-    12 => "Dec",
-    _ => "",
-  }
+  let formatted = match format_text_date_time(
+    number,
+    section,
+    date_system,
+    negative_1900_serial,
+    ui_language,
+    format.numerals,
+  ) {
+    Ok(None) => format_number_picture(number, section, format.numerals),
+    Ok(Some(text)) => Ok(Some(text)),
+    Err(_) => Err(()),
+  };
+  let Ok(text) = formatted else {
+    return Some(FormulaValue::Error(FormulaErrorValue::Value));
+  };
+  let text = text.unwrap_or_else(|| display_text_from_value(&FormulaValue::Number(number)));
+  Some(FormulaValue::String(Cow::Owned(text)))
 }
 
 fn textjoin_delimiters<'doc>(
@@ -4176,10 +4062,10 @@ fn evaluate_mina_maxa_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   max: bool,
 ) -> Option<FormulaValue<'doc>> {
-  let mut values = Vec::new();
-  for index in 0..args.len() {
-    collect_a_numbers(evaluator, args.value(index)?, &mut values)?;
-  }
+  let values = match collect_a_numbers(evaluator, args)? {
+    Ok(values) => values,
+    Err(error) => return Some(FormulaValue::Error(error)),
+  };
   if values.is_empty() {
     return Some(FormulaValue::Number(0.0));
   }
@@ -4194,10 +4080,10 @@ fn evaluate_averagea_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
-  let mut values = Vec::new();
-  for index in 0..args.len() {
-    collect_a_numbers(evaluator, args.value(index)?, &mut values)?;
-  }
+  let values = match collect_a_numbers(evaluator, args)? {
+    Ok(values) => values,
+    Err(error) => return Some(FormulaValue::Error(error)),
+  };
   if values.is_empty() {
     return Some(FormulaValue::Error(FormulaErrorValue::Div0));
   }
@@ -4208,31 +4094,41 @@ fn evaluate_averagea_reader<'doc>(
 
 fn collect_a_numbers<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
-  value: FormulaValue<'doc>,
-  values: &mut Vec<f64>,
-) -> Option<()> {
-  match value {
-    FormulaValue::Error(_) => return None,
-    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {
-      for value in evaluator.matrix_values(&value).into_iter().flatten() {
-        match value {
-          FormulaValue::Number(value) => values.push(value),
-          FormulaValue::Boolean(value) => values.push(if value { 1.0 } else { 0.0 }),
-          FormulaValue::String(_) => values.push(0.0),
-          FormulaValue::Blank => {}
-          FormulaValue::Error(_) => return None,
-          FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {}
+  args: FunctionArgReader<'_, '_, 'doc>,
+) -> Option<Result<Vec<f64>, FormulaErrorValue>> {
+  let excel = evaluator.grammar.is_excel();
+  let mut values = Vec::new();
+  for index in 0..args.len() {
+    let value = args.value(index)?;
+    match value {
+      FormulaValue::Error(error) => return excel.then_some(Err(error)),
+      FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {
+        // Excel's A aggregates coerce logical and text cells in references.
+        // Computed arrays and array constants contribute their numeric elements.
+        let numeric_elements_only = excel && matches!(value, FormulaValue::Matrix(_));
+        for value in evaluator.matrix_values(&value).into_iter().flatten() {
+          match value {
+            FormulaValue::Number(value) => values.push(value),
+            FormulaValue::Boolean(value) if !numeric_elements_only => {
+              values.push(if value { 1.0 } else { 0.0 });
+            }
+            FormulaValue::String(_) if !numeric_elements_only => values.push(0.0),
+            FormulaValue::Error(error) => return excel.then_some(Err(error)),
+            _ => {}
+          }
         }
       }
+      FormulaValue::Number(value) => values.push(value),
+      FormulaValue::Boolean(value) => values.push(if value { 1.0 } else { 0.0 }),
+      FormulaValue::String(_) => match evaluator.number(&value) {
+        Some(number) => values.push(number),
+        None if excel => return Some(Err(FormulaErrorValue::Value)),
+        None => values.push(0.0),
+      },
+      FormulaValue::Blank => values.push(0.0),
     }
-    FormulaValue::Number(value) => values.push(value),
-    FormulaValue::Boolean(value) => values.push(if value { 1.0 } else { 0.0 }),
-    FormulaValue::String(text) => {
-      values.push(evaluator.number(&FormulaValue::String(text)).unwrap_or(0.0))
-    }
-    FormulaValue::Blank => values.push(0.0),
   }
-  Some(())
+  Some(Ok(values))
 }
 
 fn evaluate_sumx2_reader<'doc>(
@@ -4325,6 +4221,7 @@ fn evaluate_devsq_reader<'doc>(
 }
 
 fn evaluate_avedev_reader<'doc>(
+  grammar: FormulaGrammar,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
   let values = match args.numeric_aggregate(true)? {
@@ -4332,7 +4229,10 @@ fn evaluate_avedev_reader<'doc>(
     Err(error) => return Some(FormulaValue::Error(error)),
   };
   if values.is_empty() {
-    return Some(FormulaValue::Error(FormulaErrorValue::Div0));
+    return Some(FormulaValue::Error(numeric_domain_error(
+      grammar,
+      FormulaErrorValue::Div0,
+    )));
   }
   let mean = mean_number_slice(&values);
   Some(FormulaValue::Number(
@@ -4347,11 +4247,10 @@ fn evaluate_stdev_reader<'doc>(
   text_as_zero: bool,
 ) -> Option<FormulaValue<'doc>> {
   let values = if text_as_zero {
-    let mut values = Vec::new();
-    for index in 0..args.len() {
-      collect_a_numbers(evaluator, args.value(index)?, &mut values)?;
+    match collect_a_numbers(evaluator, args)? {
+      Ok(values) => values,
+      Err(error) => return Some(FormulaValue::Error(error)),
     }
-    values
   } else {
     match args.numeric_aggregate(true)? {
       Ok(values) => values,
@@ -4370,11 +4269,10 @@ fn evaluate_variance_reader<'doc>(
   text_as_zero: bool,
 ) -> Option<FormulaValue<'doc>> {
   let values = if text_as_zero {
-    let mut values = Vec::new();
-    for index in 0..args.len() {
-      collect_a_numbers(evaluator, args.value(index)?, &mut values)?;
+    match collect_a_numbers(evaluator, args)? {
+      Ok(values) => values,
+      Err(error) => return Some(FormulaValue::Error(error)),
     }
-    values
   } else {
     match args.numeric_aggregate(true)? {
       Ok(values) => values,
@@ -4418,23 +4316,31 @@ fn evaluate_large_small_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   large: bool,
 ) -> Option<FormulaValue<'doc>> {
-  let mut values = large_small_values(evaluator, &args.array_value(0)?);
-  if values.is_empty() {
+  let mut values = match large_small_values(evaluator, args.array_value(0)?) {
+    Ok(values) => values,
+    Err(error) => return Some(FormulaValue::Error(error)),
+  };
+  let excel = evaluator.grammar.is_excel();
+  if values.is_empty() && !excel {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   }
+  let domain_error = numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument);
   values.sort_by(f64::total_cmp);
   let ranks = evaluator.matrix_values(&args.array_value(1)?);
   let evaluate_rank = |rank: &FormulaValue<'doc>, values: &[f64]| -> FormulaValue<'doc> {
+    if excel && let FormulaValue::Error(error) = rank {
+      return FormulaValue::Error(*error);
+    }
     let Some(rank) = evaluator.number(rank) else {
       return FormulaValue::Error(FormulaErrorValue::Value);
     };
-    let rank = if large { rank.ceil() } else { rank.floor() };
-    if rank < 1.0 {
-      return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
+    if excel && (!rank.is_finite() || rank < 1.0 || rank > values.len() as f64) {
+      return FormulaValue::Error(domain_error);
     }
+    let rank = if large { rank.ceil() } else { rank.floor() };
     let index = rank as usize;
     if index == 0 || index > values.len() {
-      return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
+      return FormulaValue::Error(domain_error);
     }
     let index = if large {
       values.len() - index
@@ -4464,35 +4370,32 @@ fn evaluate_large_small_reader<'doc>(
 
 fn large_small_values<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
-  value: &FormulaValue<'doc>,
-) -> Vec<f64> {
+  value: FormulaValue<'doc>,
+) -> Result<Vec<f64>, FormulaErrorValue> {
+  let excel = evaluator.grammar.is_excel();
+  let mut values = Vec::new();
+  let mut push = |value: FormulaValue<'doc>| match value {
+    FormulaValue::Number(value) => {
+      values.push(value);
+      Ok(())
+    }
+    FormulaValue::Error(error) if excel => Err(error),
+    _ => Ok(()),
+  };
   match value {
     FormulaValue::Reference(reference) => evaluator
-      .range_values(reference)
+      .range_values(&reference)
       .into_iter()
-      .filter_map(|value| match value {
-        FormulaValue::Number(value) => Some(value),
-        _ => None,
-      })
-      .collect(),
+      .try_for_each(&mut push)?,
     FormulaValue::RefList(ranges) => ranges
-      .iter()
-      .flat_map(|range| evaluator.range_values(range))
-      .filter_map(|value| match value {
-        FormulaValue::Number(value) => Some(value),
-        _ => None,
-      })
-      .collect(),
-    FormulaValue::Matrix(rows) => rows
-      .iter()
-      .flatten()
-      .filter_map(|value| match value {
-        FormulaValue::Number(value) => Some(*value),
-        _ => None,
-      })
-      .collect(),
-    value => evaluator.number(value).into_iter().collect(),
+      .into_iter()
+      .flat_map(|range| evaluator.range_values(&range))
+      .try_for_each(&mut push)?,
+    FormulaValue::Matrix(rows) => rows.into_iter().flatten().try_for_each(&mut push)?,
+    FormulaValue::Error(error) if excel => return Err(error),
+    value => values.extend(evaluator.number(&value)),
   }
+  Ok(values)
 }
 
 fn evaluate_trimmean_reader<'doc>(
@@ -4634,10 +4537,13 @@ fn evaluate_sumproduct_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
+  let excel = evaluator.grammar.is_excel();
   let matrices = (0..args.len())
     .map(|index| {
-      let value = args.array_value(index).unwrap_or(FormulaValue::Number(0.0));
-      Some(evaluator.matrix_values(&value))
+      let value = args
+        .array_value(index)
+        .or_else(|| (!excel).then_some(FormulaValue::Number(0.0)))?;
+      evaluator.try_matrix_values(&value)
     })
     .collect::<Option<Vec<_>>>()?;
   let first = matrices.first()?;
@@ -4653,6 +4559,14 @@ fn evaluate_sumproduct_reader<'doc>(
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   }
   let scalar_product = rows == 1 && columns == 1;
+  if excel
+    && scalar_product
+    && matrices
+      .iter()
+      .any(|matrix| matches!(matrix[0][0], FormulaValue::Blank))
+  {
+    return Some(FormulaValue::Error(FormulaErrorValue::Value));
+  }
   let mut total = 0.0;
   let mut compensation = 0.0;
   for row in 0..rows {
@@ -4661,14 +4575,16 @@ fn evaluate_sumproduct_reader<'doc>(
       for matrix in &matrices {
         match &matrix[row][column] {
           FormulaValue::Number(value) => product = product.map(|current| current * value),
-          FormulaValue::Boolean(value) => {
+          FormulaValue::Boolean(value) if !excel => {
             product = product.map(|current| current * if *value { 1.0 } else { 0.0 });
           }
           FormulaValue::Error(error) => return Some(FormulaValue::Error(*error)),
-          FormulaValue::String(value) if scalar_product && !value.is_empty() => {
+          FormulaValue::String(value) if !excel && scalar_product && !value.is_empty() => {
             return Some(FormulaValue::Error(FormulaErrorValue::Value));
           }
-          FormulaValue::Blank | FormulaValue::String(_) => product = None,
+          FormulaValue::Blank | FormulaValue::Boolean(_) | FormulaValue::String(_) => {
+            product = None
+          }
           FormulaValue::Matrix(_) | FormulaValue::Reference(_) | FormulaValue::RefList(_) => {}
         }
       }
@@ -5608,10 +5524,22 @@ fn date_part_value<'doc>(
   value: &FormulaValue<'doc>,
   part: DatePart,
 ) -> FormulaValue<'doc> {
-  let Some(serial) = evaluator
-    .date_number_from_scalar(value)
-    .map(|value| value.floor() as i32)
-  else {
+  let scalar = evaluator.first_value(value);
+  if let FormulaValue::Error(error) = scalar {
+    return FormulaValue::Error(error);
+  }
+  let serial = if matches!(value, FormulaValue::String(_)) {
+    evaluator.date_number_from_scalar(value).or_else(|| {
+      evaluator
+        .grammar
+        .is_excel()
+        .then(|| evaluator.number(&scalar))
+        .flatten()
+    })
+  } else {
+    evaluator.number(&scalar)
+  };
+  let Some(serial) = serial.map(|value| value.floor() as i32) else {
     return FormulaValue::Error(FormulaErrorValue::Value);
   };
   if serial < 0 && evaluator.book.date_system != DateSystem::LibreOffice {
@@ -6293,6 +6221,12 @@ fn evaluate_dollar_reader<'doc>(
       Some(evaluator.dollar_value(value, digits))
     });
   }
+  if evaluator.grammar.is_excel() {
+    return Some(evaluator.dollar_value(
+      &evaluator.scalar_binary_operand(value),
+      &evaluator.scalar_binary_operand(digits),
+    ));
+  }
   Some(evaluator.dollar_value(&value, &digits))
 }
 
@@ -6414,13 +6348,10 @@ fn evaluate_cell_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
   let info_type = evaluator.text(&args.value(0)?).to_ascii_uppercase();
-  let reference = if args.len() == 2 {
-    args
-      .value(1)
-      .and_then(|value| evaluator.as_reference(&value))
-  } else {
-    None
-  };
+  let reference_value = args.value(1);
+  let reference = reference_value
+    .as_ref()
+    .and_then(|value| evaluator.as_reference(value));
   let sheet = reference
     .as_ref()
     .map(|reference| evaluator.range_sheet(reference))
@@ -6445,11 +6376,14 @@ fn evaluate_cell_reader<'doc>(
       address.row + 1
     )))),
     "FILENAME" => {
-      let file = evaluator
+      let location = evaluator
         .book
         .source_file_name
         .as_deref()
         .unwrap_or("workbook.xlsx");
+      let (directory, file) = location
+        .rfind(['/', '\\'])
+        .map_or(("", location), |end| location.split_at(end + 1));
       let sheet_name = evaluator
         .book
         .sheet_names
@@ -6458,7 +6392,7 @@ fn evaluate_cell_reader<'doc>(
         .map(|binding| binding.name.as_ref())
         .unwrap_or("");
       Some(FormulaValue::String(Cow::Owned(format!(
-        "[{file}]{sheet_name}"
+        "{directory}[{file}]{sheet_name}"
       ))))
     }
     "CONTENTS" => Some(evaluator.book.cell_value(sheet, address)),
@@ -6469,7 +6403,31 @@ fn evaluate_cell_reader<'doc>(
         _ => "v",
       },
     ))),
-    "WIDTH" => Some(FormulaValue::Number(0.0)),
+    "WIDTH" => {
+      let (sheet, address) = if let Some(reference) = reference.as_ref() {
+        if reference.end_sheet_name.is_some() {
+          return Some(FormulaValue::Error(FormulaErrorValue::Value));
+        }
+        if let Some(name) = reference.sheet_name.as_ref()
+          && evaluator.book.sheet_id_by_name(&name.0).is_none()
+        {
+          return None;
+        }
+        (sheet, address)
+      } else if args.len() == 1 || args.is_missing(1) {
+        evaluator.book.active_cell.unwrap_or((sheet, address))
+      } else {
+        return Some(FormulaValue::Error(match reference_value? {
+          FormulaValue::Error(error) => error,
+          _ => FormulaErrorValue::Value,
+        }));
+      };
+      let width = evaluator.book.column_width(sheet, address.column)?;
+      Some(FormulaValue::Matrix(vec![vec![
+        FormulaValue::Number(f64::from(width.characters)),
+        FormulaValue::Boolean(width.is_default),
+      ]]))
+    }
     "PREFIX" => Some(FormulaValue::String(Cow::Borrowed(""))),
     "PROTECT" | "COLOR" | "PARENTHESES" => Some(FormulaValue::Number(0.0)),
     "FORMAT" => Some(FormulaValue::String(Cow::Borrowed("G"))),
@@ -6525,9 +6483,16 @@ fn evaluate_address_reader<'doc>(
         FormulaGrammar::OpenFormula | FormulaGrammar::CalcA1 => ".",
         FormulaGrammar::ExcelA1 | FormulaGrammar::ExcelR1C1 => "!",
       };
-      format!("{}{}", quote_sheet_name_for_reference(&sheet), separator)
+      format!(
+        "{}{}",
+        quote_sheet_name_for_reference(&sheet, evaluator.grammar),
+        separator
+      )
     } else {
-      format!("{}!", quote_sheet_name_for_reference(&sheet))
+      format!(
+        "{}!",
+        quote_sheet_name_for_reference(&sheet, evaluator.grammar)
+      )
     })
   } else {
     None
@@ -8339,9 +8304,36 @@ fn evaluate_frequency_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
-  let data = evaluator.value_numbers(&args.array_value(0)?);
-  let bins = evaluator.value_numbers(&args.array_value(1)?);
+  let excel = matches!(
+    evaluator.grammar,
+    FormulaGrammar::ExcelA1 | FormulaGrammar::ExcelR1C1
+  );
+  // Legacy Excel evaluates nested scalar expressions in the data argument
+  // before applying FREQUENCY to their result. Explicit array formulas
+  // continue to evaluate the argument elementwise in their own context.
+  let data = if excel {
+    args.value(0)?
+  } else {
+    args.array_value(0)?
+  };
+  let data = if excel {
+    match excel_frequency_data(evaluator, data) {
+      Ok(numbers) => numbers,
+      Err(error) => return Some(FormulaValue::Error(error)),
+    }
+  } else {
+    evaluator.value_numbers(&data)
+  };
+  let bins = args.array_value(1)?;
+  let bins = if excel && matches!(bins, FormulaValue::Blank | FormulaValue::String(_)) {
+    Vec::new()
+  } else {
+    evaluator.value_numbers(&bins)
+  };
   frequency_counts(data, &bins)
+    // Excel returns a zero for each bin and the overflow bin when the
+    // input contains no numbers. Calc's empty-data error is a distinct rule.
+    .or_else(|| excel.then(|| vec![0; bins.len() + 1]))
     .map(|counts| {
       FormulaValue::Matrix(
         counts
@@ -8351,6 +8343,39 @@ fn evaluate_frequency_reader<'doc>(
       )
     })
     .or(Some(FormulaValue::Error(FormulaErrorValue::Value)))
+}
+
+fn excel_frequency_data<'doc>(
+  evaluator: &EvalContext<'_, 'doc>,
+  data: FormulaValue<'doc>,
+) -> Result<Vec<f64>, FormulaErrorValue> {
+  // Excel ignores logical and text entries in the counted data and
+  // propagates a data error. Its bins accept logical cutoffs and ignore
+  // errors, so keep the two argument conversions distinct.
+  let mut numbers = Vec::new();
+  match data {
+    FormulaValue::Reference(range) => {
+      evaluator.push_range_numeric_aggregate_values(&range, &mut numbers)?;
+    }
+    FormulaValue::RefList(ranges) => {
+      for range in ranges {
+        evaluator.push_range_numeric_aggregate_values(&range, &mut numbers)?;
+      }
+    }
+    FormulaValue::Matrix(rows) => {
+      for value in rows.into_iter().flatten() {
+        match value {
+          FormulaValue::Number(number) => numbers.push(number),
+          FormulaValue::Error(error) => return Err(error),
+          _ => {}
+        }
+      }
+    }
+    FormulaValue::Number(number) => numbers.push(number),
+    FormulaValue::Error(error) => return Err(error),
+    _ => {}
+  }
+  Ok(numbers)
 }
 
 fn evaluate_prob_reader<'doc>(
@@ -8482,8 +8507,15 @@ fn map_numeric_array_values<'doc>(
   Some(FormulaValue::Matrix(result))
 }
 
-fn evaluate_log_values<'doc>(value: f64, base: f64) -> FormulaValue<'doc> {
-  if value > 0.0 && base > 0.0 && base != 1.0 {
+fn evaluate_log_values<'doc>(value: f64, base: f64, grammar: FormulaGrammar) -> FormulaValue<'doc> {
+  if value <= 0.0 || base <= 0.0 || !value.is_finite() || !base.is_finite() {
+    FormulaValue::Error(numeric_domain_error(
+      grammar,
+      FormulaErrorValue::IllegalArgument,
+    ))
+  } else if base == 1.0 && grammar.is_excel() {
+    FormulaValue::Error(FormulaErrorValue::Div0)
+  } else if base != 1.0 {
     FormulaValue::Number(value.log(base))
   } else {
     FormulaValue::Error(FormulaErrorValue::IllegalArgument)
@@ -9503,22 +9535,67 @@ fn evaluate_npv_reader<'doc>(
   Some(FormulaValue::Number(total.finish()))
 }
 
-fn evaluate_randbetween_reader<'doc>(
+pub(crate) fn evaluate_scalar_random<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
+  function: FormulaFunctionId,
   args: FunctionArgReader<'_, '_, 'doc>,
+  recorded: Option<f64>,
 ) -> Option<FormulaValue<'doc>> {
+  if function == FormulaFunctionId::Rand {
+    return Some(
+      if args.is_empty() && recorded.is_none_or(|n| (0.0..1.0).contains(&n)) {
+        FormulaValue::Number(recorded.unwrap_or_else(|| evaluator.engine.random.borrow_mut().f64()))
+      } else {
+        FormulaValue::Error(FormulaErrorValue::Value)
+      },
+    );
+  }
+  if args.len() != 2 {
+    return Some(FormulaValue::Error(FormulaErrorValue::Value));
+  }
   let Some(min) = evaluator.number(&args.value(0)?) else {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   };
   let Some(max) = evaluator.number(&args.value(1)?) else {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   };
-  let min = min.ceil();
-  let max = max.ceil();
-  if min > max {
+  if !min.is_finite() || !max.is_finite() || min > max {
     return Some(FormulaValue::Error(FormulaErrorValue::Num));
   }
-  Some(FormulaValue::Number(min))
+  // Excel returns the rounded-up lower bound when an ordered interval
+  // contains no integer, e.g. RANDBETWEEN(1.2,1.9) = 2.
+  let min = min.ceil();
+  let max = max.floor().max(min);
+  if let Some(draw) = recorded {
+    return Some(if draw.fract() == 0.0 && (min..=max).contains(&draw) {
+      FormulaValue::Number(draw)
+    } else {
+      FormulaValue::Error(FormulaErrorValue::Num)
+    });
+  }
+  Some(FormulaValue::Number(random_integer(
+    &mut evaluator.engine.random.borrow_mut(),
+    min,
+    max,
+  )))
+}
+
+fn random_integer(rng: &mut fastrand::Rng, min: f64, max: f64) -> f64 {
+  if min >= i64::MIN as f64 && max < -(i64::MIN as f64) {
+    rng.i64(min as i64..=max as i64) as f64
+  } else {
+    random_real(rng, min, max).floor()
+  }
+}
+
+fn random_real(rng: &mut fastrand::Rng, min: f64, max: f64) -> f64 {
+  if min == max {
+    return min;
+  }
+  let unit = rng.f64();
+  // Convex interpolation also handles opposite finite bounds whose
+  // difference would overflow.
+  ((1.0 - unit) * min + unit * max).clamp(min, max)
 }
 
 fn evaluate_randarray_reader<'doc>(
@@ -9534,17 +9611,24 @@ fn evaluate_randarray_reader<'doc>(
     .filter(|_| !args.is_missing(4))
     .and_then(|_| args.value(4))
     .is_some_and(|value| evaluator.truthy(&value));
-  if min > max {
+  if !min.is_finite()
+    || !max.is_finite()
+    || min > max
+    || integer && (min.fract() != 0.0 || max.fract() != 0.0)
+  {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   }
-  let value = if integer { min.ceil() } else { min };
-  if integer && value > max {
-    return Some(FormulaValue::Error(FormulaErrorValue::Value));
-  }
-  let fill = FormulaValue::Number(value);
+  let mut rng = evaluator.engine.random.borrow_mut();
+  let mut draw = || {
+    FormulaValue::Number(if integer {
+      random_integer(&mut rng, min, max)
+    } else {
+      random_real(&mut rng, min, max)
+    })
+  };
   Some(FormulaValue::Matrix(
     (0..rows)
-      .map(|_| (0..columns).map(|_| fill.clone()).collect())
+      .map(|_| (0..columns).map(|_| draw()).collect())
       .collect(),
   ))
 }
@@ -11909,7 +11993,7 @@ fn evaluate_logical_aggregate_reader<'doc>(
             LogicalAggregate::Xor => true_count += usize::from(item),
           }
         }
-        FormulaValue::String(_) if direct_scalar => {
+        FormulaValue::String(_) if direct_scalar && !evaluator.grammar.is_excel() => {
           return Some(FormulaValue::Error(FormulaErrorValue::Value));
         }
         FormulaValue::Blank | FormulaValue::String(_) => {}
@@ -11993,6 +12077,19 @@ fn scalar_numeric_unary_checked_arg<'doc>(
   error: FormulaErrorValue,
 ) -> Option<FormulaValue<'doc>> {
   let value = args.value(0)?;
+  let apply = |evaluator: &EvalContext<'_, 'doc>, value: &FormulaValue<'doc>| {
+    if let FormulaValue::Error(error) = value {
+      return Some(FormulaValue::Error(*error));
+    }
+    let Some(value) = evaluator.number(value) else {
+      return Some(FormulaValue::Error(FormulaErrorValue::Value));
+    };
+    Some(match op(value) {
+      Some(result) if result.is_finite() => FormulaValue::Number(result),
+      Some(_) => FormulaValue::Error(FormulaErrorValue::Value),
+      None => FormulaValue::Error(error),
+    })
+  };
   if (evaluator.array_context
     && matches!(
       value,
@@ -12000,39 +12097,17 @@ fn scalar_numeric_unary_checked_arg<'doc>(
     ))
     || matches!(value, FormulaValue::Matrix(_))
   {
-    return evaluator.map_unary_values(value, |evaluator, value| {
-      if let FormulaValue::Error(error) = value {
-        return Some(FormulaValue::Error(*error));
-      }
-      let Some(value) = evaluator.number(value) else {
-        return Some(FormulaValue::Error(FormulaErrorValue::Value));
-      };
-      Some(match op(value) {
-        Some(result) if result.is_finite() => FormulaValue::Number(result),
-        Some(_) => FormulaValue::Error(FormulaErrorValue::Value),
-        None => FormulaValue::Error(error),
-      })
-    });
+    return evaluator.map_unary_values(value, apply);
   }
-  let value = evaluator.scalar_binary_operand(value);
-  if let FormulaValue::Error(error) = value {
-    return Some(FormulaValue::Error(error));
-  }
-  let Some(value) = evaluator.number(&value) else {
-    return Some(FormulaValue::Error(FormulaErrorValue::Value));
-  };
-  Some(match op(value) {
-    Some(result) if result.is_finite() => FormulaValue::Number(result),
-    Some(_) => FormulaValue::Error(FormulaErrorValue::Value),
-    None => FormulaValue::Error(error),
-  })
+  apply(evaluator, &evaluator.scalar_binary_operand(value))
 }
 
-fn is_matrix_argument(value: &FormulaValue<'_>) -> bool {
-  matches!(
-    value,
-    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
-  )
+fn numeric_domain_error(grammar: FormulaGrammar, legacy: FormulaErrorValue) -> FormulaErrorValue {
+  if grammar.is_excel() {
+    FormulaErrorValue::Num
+  } else {
+    legacy
+  }
 }
 
 fn single_raw_reference<'doc>(
@@ -12185,11 +12260,30 @@ fn expand_two_digit_year(year: i32) -> i32 {
   if year >= 30 { 1900 + year } else { 2000 + year }
 }
 
-fn quote_sheet_name_for_reference(sheet: &str) -> String {
-  if sheet
-    .chars()
-    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-  {
+fn quote_sheet_name_for_reference(sheet: &str, grammar: FormulaGrammar) -> String {
+  let unquoted = if grammar.is_excel() {
+    let external = sheet
+      .strip_prefix('[')
+      .and_then(|name| name.split_once(']'));
+    let valid_name_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '.');
+    let name = external.map_or(sheet, |(_, name)| name);
+    let bare_name = name
+      .chars()
+      .next()
+      .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+      && name.chars().all(valid_name_char)
+      && !name.eq_ignore_ascii_case("R")
+      && !name.eq_ignore_ascii_case("C")
+      && CellAddress::parse_a1(name).is_err()
+      && crate::parser::r1c1_reference_to_a1(name, CellAddress::default()).is_none();
+    bare_name
+      && external.is_none_or(|(book, _)| !book.is_empty() && book.chars().all(valid_name_char))
+  } else {
+    sheet
+      .chars()
+      .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+  };
+  if unquoted {
     return sheet.to_string();
   }
   format!("'{}'", sheet.replace('\'', "''"))

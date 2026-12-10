@@ -1,7 +1,11 @@
 use super::*;
 
 pub(super) fn applies(chart: &ClusteredColumnChart<'_>, style: &ClusteredColumnStyle) -> bool {
+  let Some(kind) = chart.series.first().map(|series| series.kind) else {
+    return false;
+  };
   style.layout_profile == ChartLayoutProfile::PowerPoint
+    && matches!(kind, ChartSeriesKind::Column | ChartSeriesKind::Line)
     && chart.view_3d.is_some_and(|v| {
       !v.right_angle_axes && (0.0..90.0).contains(&v.rotate_y_deg) && v.rotate_x_deg >= 0.0
     })
@@ -15,19 +19,27 @@ pub(super) fn applies(chart: &ClusteredColumnChart<'_>, style: &ClusteredColumnS
       chart.legend_position,
       None | Some(ChartLegendPosition::Right)
     )
-    && chart.series.iter().all(|s| {
-      s.kind == ChartSeriesKind::Column && s.grouping == ChartSeriesGrouping::Standard && s.is_3d
-    })
+    && chart
+      .series
+      .iter()
+      .all(|s| s.kind == kind && s.grouping == ChartSeriesGrouping::Standard && s.is_3d)
 }
 
 pub(super) fn model(chart: &ClusteredColumnChart<'_>, categories: usize) -> (f32, f32) {
+  slot_model(chart.series.len(), categories, categories)
+}
+
+pub(super) fn slot_model(series: usize, categories: usize, intervals: usize) -> (f32, f32) {
   // Each depth row and category occupies a logical slot. Height is the
   // integer mean of the two counts, including for authored HeightPercent.
-  let series = chart.series.len();
   (
-    ((series + categories) / 2) as f32 / categories as f32,
+    ((series + intervals) / 2) as f32 / categories as f32,
     series as f32 / categories as f32,
   )
+}
+
+pub(super) fn side_caption_inset(width: f32, line: f32, device: f32) -> f32 {
+  6.5 * device + width + 0.5 * line
 }
 
 pub(super) fn value_budget(
@@ -39,7 +51,7 @@ pub(super) fn value_budget(
 ) -> usize {
   let device = style.stroke_scale;
   let legend = if !chart.legend_overlay && chart.legend_position.is_some() {
-    word_filled_legend_metrics(
+    filled_legend_metrics(
       chart.series.iter().map(|s| s.name.as_str()),
       &style.legend,
       device,
@@ -63,7 +75,7 @@ pub(super) fn value_budget(
     plot.height / plot.width,
     model(chart, categories),
   );
-  maximum_word_initial_increment_count(
+  maximum_natural_line_increment_count(
     camera.vertical_axis_length(plot, false),
     word_chart_natural_line_height(metrics.vertical_metrics_for_text("0", &style.value_label)),
   )
@@ -71,7 +83,7 @@ pub(super) fn value_budget(
 
 pub(super) struct Layout {
   pub plot: PlotRect,
-  pub category: Option<WordHorizontalCategoryLabels>,
+  pub category: Option<HorizontalCategoryLabels>,
   pub series: SeriesAxisLayout,
 }
 
@@ -116,7 +128,7 @@ pub(super) fn layout(
       .iter()
       .map(|s| word_chart_tick_label_width(&s.name, &style.series_label, metrics))
       .fold(0.0_f32, f32::max);
-    6.5 * device + width + 0.5 * natural_line
+    side_caption_inset(width, natural_line, device)
   } else {
     11.0 * device
   };
@@ -156,24 +168,18 @@ pub(super) fn layout(
       let end = camera.project(plot.left + plot.width, y, 0.0);
       let pitch = (end.0 - front.0).abs() / categories as f32;
       let padding = style.category_label.font_size_pt * 0.6;
-      let rotation = axis
-        .text_properties
-        .as_deref()
-        .and_then(|p| p.body_properties.rotation)
-        .filter(|angle| *angle != -60_000_000)
-        .map(|_| category_axis_text_rotation_degrees(axis.text_properties.as_deref()))
-        .unwrap_or_else(|| {
-          let width = chart
-            .categories
-            .iter()
-            .flat_map(|label| label.split_whitespace())
-            .map(|word| word_chart_tick_label_width(word, &style.category_label, metrics))
-            .fold(0.0_f32, f32::max);
-          let line = word_chart_natural_line_height(
-            metrics.vertical_metrics_for_text("0", &style.category_label),
-          );
-          word_automatic_category_label_rotation(width, line, pitch - padding)
-        });
+      let line = word_chart_natural_line_height(
+        metrics.vertical_metrics_for_text("0", &style.category_label),
+      );
+      let rotation = projected_category_label_rotation(
+        axis,
+        &chart.categories,
+        1,
+        pitch - padding,
+        line,
+        &style.category_label,
+        metrics,
+      );
       let labels = word_horizontal_category_label_layout_with_padding(
         axis,
         &chart.categories,

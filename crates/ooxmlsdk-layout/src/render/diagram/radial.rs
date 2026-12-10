@@ -174,18 +174,14 @@ impl Orbit {
       .skip(usize::from(center.is_some()))
       .filter(|(child, _)| !child.is_connector);
     let count = satellites.clone().count();
-    let span = f64::from(algorithm.span_angle);
-    let start = f64::from(algorithm.start_angle);
-    let closed = span.abs() % 360.0 == 0.0;
-    let intervals = if closed { count } else { (count - 1).max(1) };
+    let closed = closes_cycle(algorithm);
     let mut orbit = Self {
       frame,
       center_size: center.as_ref().map_or(Size::ZERO, Ellipse::bounds_size),
       spokes: Vec::with_capacity(count),
       minimum: 0.0,
     };
-    for (i, (child, &size)) in satellites.enumerate() {
-      let angle = start + span * i as f64 / intervals as f64;
+    for ((child, &size), angle) in satellites.zip(cycle_angles(algorithm, count)) {
       let ray = direction(angle);
       let ellipse = Ellipse::new(
         size,
@@ -370,13 +366,55 @@ struct BoxCycle {
 }
 
 fn cycle_angles(algorithm: &LayoutAlgorithm, count: usize) -> impl Iterator<Item = f64> {
-  let step = f64::from(algorithm.span_angle) / count as f64;
+  let intervals = count
+    .saturating_sub(usize::from(!closes_cycle(algorithm)))
+    .max(1);
+  let span = f64::from(algorithm.span_angle);
   let start = f64::from(algorithm.start_angle);
-  (0..count).map(move |index| start + index as f64 * step)
+  (0..count).map(move |index| start + span * index as f64 / intervals as f64)
+}
+
+fn closes_cycle(algorithm: &LayoutAlgorithm) -> bool {
+  algorithm.span_angle.abs() % 360.0 == 0.0
 }
 
 fn box_edge(size: Size, ray: Vec2) -> f64 {
   (size.width / (2.0 * ray.x.abs())).min(size.height / (2.0 * ray.y.abs()))
+}
+
+fn box_neighbor_diameter(slots: &[(Vec2, Size)], spacing: f64, closed: bool) -> f64 {
+  let mut minimum = 0.0_f64;
+  for (i, &(from, a)) in slots.iter().enumerate() {
+    for (offset, &(to, b)) in slots[i + 1..].iter().enumerate() {
+      let chord = to - from;
+      let length = chord.hypot();
+      let ray = chord / length;
+      let closes_ring = closed && i == 0 && offset == slots.len() - 2;
+      let mut clearance = if offset == 0 || closes_ring {
+        spacing
+      } else {
+        0.0
+      };
+      // In a triangle the closing pair must also pass the overlap check.
+      if closes_ring && slots.len() == 3 {
+        clearance = clearance.max(0.0);
+      }
+      minimum = minimum.max(2.0 * (box_edge(a, ray) + box_edge(b, ray) + clearance) / length);
+    }
+  }
+  minimum
+}
+
+fn box_orbit_bounds(center: Size, slots: &[(Vec2, Size)], scale: f64, diameter: f64) -> Rect {
+  slots.iter().fold(
+    Rect::from_center_size(Point::ORIGIN, center * scale),
+    |bounds, &(ray, size)| {
+      bounds.union(Rect::from_center_size(
+        (ray * (diameter / 2.0)).to_point(),
+        size * scale,
+      ))
+    },
+  )
 }
 
 fn fit_box_cycle(
@@ -403,34 +441,8 @@ fn fit_box_cycle(
   if slots.iter().any(|(_, s)| s.width <= 0.0 || s.height <= 0.0) {
     return None;
   }
-  let mut minimum = 0.0_f64;
-  for (i, &(from, a)) in slots.iter().enumerate() {
-    for (offset, &(to, b)) in slots[i + 1..].iter().enumerate() {
-      let chord = to - from;
-      let length = chord.hypot();
-      let ray = chord / length;
-      let closes_ring = i == 0 && offset == count - 2;
-      let mut clearance = if offset == 0 || closes_ring {
-        f64::from(sibling_spacing)
-      } else {
-        0.0
-      };
-      // In a triangle, the first and last nodes also have a node between
-      // them in placement order, so their boxes must pass the overlap check.
-      if closes_ring && count == 3 {
-        clearance = clearance.max(0.0);
-      }
-      minimum = minimum.max(2.0 * (box_edge(a, ray) + box_edge(b, ray) + clearance) / length);
-    }
-  }
-  let bounds = |scale: f64, diameter: f64| {
-    slots.iter().fold(Rect::ZERO, |bounds, &(ray, size)| {
-      bounds.union(Rect::from_center_size(
-        (ray * (diameter / 2.0)).to_point(),
-        size * scale,
-      ))
-    })
-  };
+  let minimum = box_neighbor_diameter(&slots, sibling_spacing.into(), true);
+  let bounds = |scale, diameter| box_orbit_bounds(Size::ZERO, &slots, scale, diameter);
   let upper = diameter_bound(
     frame.size(),
     count,
@@ -693,7 +705,7 @@ pub(super) fn fit_box_transitions(
       size,
       cycle.scale,
       transition.angle,
-      RadialConnector {
+      RadialConnector::Fitted {
         label_scale: 1.0,
         connection_distance: transition.distance as f32,
       },
@@ -750,6 +762,265 @@ fn place_connector(
   node.connector_angle_deg = angle as f32;
   node.shape_rotation_deg = node.connector_angle_deg;
   node.radial_connector = Some(connector);
+}
+
+struct CompositeSlot {
+  frame: Size,
+  nominal: Size,
+  customized: Rect,
+}
+
+impl CompositeSlot {
+  fn measure(
+    group: &DiagramShapeNode,
+    (width, height): (f32, f32),
+    constraints: &[DiagramConstraint],
+    rules: &[DiagramRule],
+  ) -> Option<Self> {
+    let algorithm = group.algorithms.iter().rev().find(|algorithm| {
+      algorithm.kind == dgm::AlgorithmValues::Composite && algorithm.aspect_ratio.is_none()
+    })?;
+    if group.has_geometry
+      || group.children.is_empty()
+      || group
+        .children
+        .iter()
+        .any(|child| !child.children.is_empty())
+      || width <= 0.0
+      || height <= 0.0
+    {
+      return None;
+    }
+    let mut probe = group.clone();
+    probe.width = width;
+    // Width-relative circles can be taller than the provisional cycle slot.
+    // Let their authored dimensions resolve before fitting the whole orbit.
+    probe.height = height.max(width);
+    probe.composite_anchor_scale = Some(1.0);
+    composite::scale_move_with_labels(&mut probe);
+    let mut inherited = constraints.to_vec();
+    inherited.extend_from_slice(&group.constraints);
+    composite_layout_tree(&mut probe, algorithm.clone(), &inherited, rules, None);
+    let mut slots = probe.children.iter().map(|child| {
+      let size = Size::new(child.width.into(), child.height.into());
+      let rect = Rect::from_origin_size(Point::new(child.x.into(), child.y.into()), size);
+      let (sx, sy) = child.custom_scale;
+      let adjusted = Rect::from_center_size(
+        rect.center(),
+        Size::new(size.width * f64::from(sx), size.height * f64::from(sy)),
+      );
+      (rect, adjusted)
+    });
+    let (first, adjusted) = slots.next()?;
+    let (nominal, customized) = slots.fold((first, adjusted), |(bounds, expanded), (a, b)| {
+      (bounds.union(a), expanded.union(b))
+    });
+    (nominal.width() > 0.0 && nominal.height() > 0.0).then_some(Self {
+      frame: Size::new(width.into(), probe.height.into()),
+      nominal: nominal.size(),
+      customized,
+    })
+  }
+
+  fn place(self, group: &mut DiagramShapeNode, center: Point, scale: f64) {
+    let origin = center - self.customized.center().to_vec2() * scale;
+    place_box(group, Rect::from_origin_size(origin, self.frame * scale));
+    group.composite_anchor_scale = Some(1.0);
+    composite::scale_move_with_labels(group);
+  }
+}
+
+fn has_named_group_spoke(
+  center: &DiagramShapeNode,
+  group: &DiagramShapeNode,
+  connector: &DiagramShapeNode,
+) -> bool {
+  let has_ellipse = |node: &DiagramShapeNode, name: Option<&str>| {
+    node
+      .children
+      .iter()
+      .any(|child| Some(child.internal_name.as_str()) == name && is_ellipse(child))
+  };
+  is_automatic_straight_connector(connector, dgm::ElementValues::ParentTransition)
+    && connector.algorithms.iter().any(|algorithm| {
+      algorithm.kind == dgm::AlgorithmValues::Connector
+        && algorithm.connector_dimension == Some(dgm::ConnectorDimensionValues::OneDimension)
+        && has_ellipse(center, algorithm.connector_source_node.as_deref())
+        && has_ellipse(group, algorithm.connector_destination_node.as_deref())
+    })
+}
+
+pub(super) fn fit_grouped_spokes(
+  node: &mut DiagramShapeNode,
+  algorithm: &LayoutAlgorithm,
+  size: impl Fn(&DiagramShapeNode) -> (f32, f32),
+  properties: &HashMap<dgm::ConstraintValues, f32>,
+  has_diameter: bool,
+  constraints: &[DiagramConstraint],
+  rules: &[DiagramRule],
+) -> bool {
+  use dgm::ConstraintValues as C;
+  let [center, ring @ ..] = node.children.as_slice() else {
+    return false;
+  };
+  let (pairs, remaining) = ring.as_chunks::<2>();
+  if pairs.is_empty()
+    || !remaining.is_empty()
+    || algorithm.rotation_path_along_path
+    || node.width <= 0.0
+    || node.height <= 0.0
+    || !pairs.iter().all(|pair| {
+      let group = usize::from(pair[0].is_connector);
+      has_named_group_spoke(center, &pair[group], &pair[1 - group])
+    })
+  {
+    return false;
+  }
+  let measure = |group| CompositeSlot::measure(group, size(group), constraints, rules);
+  let Some(center_slot) = measure(center) else {
+    return false;
+  };
+  let Some(satellites) = pairs
+    .iter()
+    .map(|pair| measure(&pair[usize::from(pair[0].is_connector)]))
+    .collect::<Option<Vec<_>>>()
+  else {
+    return false;
+  };
+  let closed = closes_cycle(algorithm);
+  let spacing = |key| f64::from(properties.get(&key).copied().unwrap_or_default());
+  let slots: Vec<_> = cycle_angles(algorithm, pairs.len())
+    .zip(&satellites)
+    .map(|(angle, slot)| (direction(angle), slot.nominal))
+    .collect();
+  let mut minimum = box_neighbor_diameter(&slots, spacing(C::SiblingSpacing), closed);
+  for &(ray, satellite) in &slots {
+    let clearance =
+      box_edge(center_slot.nominal, ray) + spacing(C::Spacing) + box_edge(satellite, ray);
+    minimum = minimum.max(2.0 * clearance);
+  }
+  let frame = Size::new(node.width.into(), node.height.into());
+  let cap = authored_diameter(properties, has_diameter);
+  let upper = diameter_bound(
+    frame,
+    slots.len() - usize::from(!closed),
+    algorithm.start_angle.into(),
+    algorithm.span_angle.into(),
+  )
+  .min(cap.unwrap_or(f64::INFINITY));
+  let fits = |scale, diameter| {
+    let span = box_orbit_bounds(center_slot.nominal, &slots, scale, diameter);
+    span.width() <= frame.width && span.height() <= frame.height
+  };
+  let Some((scale, diameter)) = cap
+    .filter(|&diameter| diameter >= minimum && fits(1.0, diameter))
+    .map(|diameter| (1.0, diameter))
+    .or_else(|| fit_orbit(1.0, upper, minimum, fits))
+  else {
+    return false;
+  };
+  // Fit the untweaked groups first. Center the tweaked composite bounds
+  // around the same orbit before applying the authored position offsets.
+  let customized: Vec<_> = slots
+    .iter()
+    .zip(&satellites)
+    .map(|(&(ray, _), slot)| (ray, slot.customized.size()))
+    .collect();
+  let bounds = box_orbit_bounds(center_slot.customized.size(), &customized, scale, diameter);
+  let origin = Point::ORIGIN + frame.to_vec2() / 2.0 - bounds.center().to_vec2();
+  let (center, ring) = node
+    .children
+    .split_first_mut()
+    .expect("first node is the center");
+  center_slot.place(center, origin, scale);
+  let (pairs, _) = ring.as_chunks_mut::<2>();
+  for (([first, second], slot), (ray, _)) in pairs.iter_mut().zip(satellites).zip(slots) {
+    let (group, connector) = if first.is_connector {
+      (second, first)
+    } else {
+      (first, second)
+    };
+    slot.place(group, origin + ray * (diameter / 2.0), scale);
+    place_shape(
+      connector,
+      (origin + ray * (diameter / 4.0)).to_vec2(),
+      size(connector),
+      scale,
+    );
+    connector.radial_connector = Some(RadialConnector::BetweenGroups);
+  }
+  true
+}
+
+pub(super) fn attach_grouped_spokes(node: &mut DiagramShapeNode, x: f32, y: f32) {
+  let Some((center, ring)) = node.children.split_first_mut() else {
+    return;
+  };
+  let (pairs, _) = ring.as_chunks_mut::<2>();
+  if !pairs.first().is_some_and(|pair| {
+    pair
+      .iter()
+      .any(|child| matches!(child.radial_connector, Some(RadialConnector::BetweenGroups)))
+  }) {
+    return;
+  }
+  // Names are local to each group. A customized satellite can move past its
+  // neighbors, so distance from the old connector cannot identify its owner.
+  let bounds = |group: &DiagramShapeNode, name: Option<&str>| {
+    let child = group
+      .children
+      .iter()
+      .find(|child| Some(child.internal_name.as_str()) == name)?;
+    Some((
+      DiagramNamedBounds::at(child, x + group.x, y + group.y),
+      shape_rotation_degrees(child),
+    ))
+  };
+  for [first, second] in pairs {
+    let (group, connector) = if first.is_connector {
+      (second, first)
+    } else {
+      (first, second)
+    };
+    let (Some((from, _)), Some((to, rotation))) = (
+      bounds(center, connector.connector_source_node.as_deref()),
+      bounds(group, connector.connector_destination_node.as_deref()),
+    ) else {
+      continue;
+    };
+    let shortest = connector.connector_route_shortest_distance;
+    let start = diagram_bounds_attachment(
+      &from,
+      connector.connector_begin_points.as_deref(),
+      diagram_bounds_center(&to),
+      shortest,
+    );
+    // The spoke leaves the source site's layout box and stops at the
+    // destination ellipse. The source can paint an independent shape.
+    let (source_x, source_y) = diagram_bounds_center(&from);
+    let (end_x, end_y) = diagram_bounds_center(&to);
+    let delta = Vec2::new((source_x - end_x).into(), (source_y - end_y).into());
+    let distance = delta.hypot();
+    let end = if distance > 0.0 {
+      let ray = delta / distance;
+      let inset = Ellipse::new((to.width, to.height), rotation.into()).edge(ray);
+      (
+        end_x + (ray.x * inset) as f32,
+        end_y + (ray.y * inset) as f32,
+      )
+    } else {
+      (end_x, end_y)
+    };
+    let dx = end.0 - start.0;
+    let dy = end.1 - start.1;
+    connector.width = dx.hypot(dy);
+    connector.x = start.0 - x + (dx - connector.width) * 0.5;
+    connector.y = start.1 - y + (dy - connector.height) * 0.5;
+    connector.connector_angle_deg = dy.atan2(dx).to_degrees();
+    connector.connector_start_override =
+      Some((start.0 - x - connector.x, start.1 - y - connector.y));
+    connector.connector_end_override = Some((end.0 - x - connector.x, end.1 - y - connector.y));
+  }
 }
 
 pub(super) fn fit_radial_ellipses(
@@ -828,7 +1099,7 @@ pub(super) fn fit_radial_spokes(
       slot,
       scale,
       spoke.angle - 90.0,
-      RadialConnector {
+      RadialConnector::Fitted {
         label_scale,
         connection_distance: gap as f32,
       },
@@ -889,7 +1160,7 @@ pub(super) fn fit_cycle_transitions(
       connector_size,
       scale,
       direction.atan2().to_degrees(),
-      RadialConnector {
+      RadialConnector::Fitted {
         label_scale: 1.0,
         connection_distance: gap as f32,
       },

@@ -1,3 +1,4 @@
+use ooxmlsdk::schemas::cdr;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_powerpoint_2010_main as p14;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
@@ -5,7 +6,6 @@ use ooxmlsdk::units::DrawingmlPercentageValue;
 
 use crate::docx::ImageCrop;
 
-use super::drawingml::color::Color;
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::graphical_object_frame_context::GraphicalObjectFrameContext;
 use super::drawingml::line::LineProperties;
@@ -20,19 +20,20 @@ use super::slide::{
   normalize_vml_shape_id,
 };
 
-#[derive(Debug)]
-pub(crate) struct PPTShapeGroupContext {
+pub(crate) struct PPTShapeGroupContext<'a> {
   shape_location: ShapeLocation,
   graphic_shape: Option<PptShape>,
   pub(super) ole_fallbacks: std::collections::HashMap<u32, p::OleObject>,
+  pub(super) is_null_relationship: Option<&'a dyn Fn(&str) -> bool>,
 }
 
-impl PPTShapeGroupContext {
+impl PPTShapeGroupContext<'_> {
   pub(crate) fn new(shape_location: ShapeLocation) -> Self {
     Self {
       shape_location,
       graphic_shape: None,
       ole_fallbacks: Default::default(),
+      is_null_relationship: None,
     }
   }
 
@@ -202,13 +203,19 @@ impl PPTShapeGroupContext {
     apply_transform_2d(&mut shape.shape, transform);
     if self.shape_location == ShapeLocation::Slide
       && !slide_persist.is_notes
-      && application_properties.placeholder_shape.is_some()
+      && shape.shape.sub_type.is_some_and(|kind| {
+        !matches!(
+          kind,
+          p::PlaceholderValues::DateAndTime
+            | p::PlaceholderValues::Footer
+            | p::PlaceholderValues::SlideNumber
+        )
+      })
       && shape.shape.placeholder.is_none()
       && transform.is_none_or(|transform| transform.extents.is_none())
     {
-      // An unmatched placeholder without authored bounds has no shape to
-      // display. Treating the missing frame as zero width breaks and emits
-      // the original text even though Office has no output for that object.
+      // Footer slots keep a collapsed frame when they have no layout match.
+      // The other unmatched placeholders need authored extents to paint.
       shape.shape.hidden = true;
     }
     if source
@@ -313,14 +320,11 @@ impl PPTShapeGroupContext {
       &mut shape.shape,
       group.group_shape_properties.transform_group.as_deref(),
     );
-    if let Some(fill) = import_group_fill_properties(
-      group
-        .group_shape_properties
-        .group_shape_properties_choice1
-        .as_ref(),
-    ) {
-      shape.shape.fill_properties = Some(fill);
-    }
+    shape.shape.fill_properties = group
+      .group_shape_properties
+      .group_shape_properties_choice1
+      .as_ref()
+      .map(FillProperties::from_pml_group_shape_fill);
     shape.shape.effect_properties = group
       .group_shape_properties
       .group_shape_properties_choice2
@@ -447,6 +451,15 @@ impl PPTShapeGroupContext {
           blip.blip_choice.clone(),
           image_resource,
         );
+        if let Some(record) = shape.shape.picture.as_mut()
+          && record.image_resource.is_none()
+          && let (Some(id), Some(is_null)) = (
+            record.embed_relationship_id.as_deref(),
+            self.is_null_relationship,
+          )
+        {
+          record.null_embed = is_null(id);
+        }
       } else {
         // Apache POI bug 62929 retains an empty p:blipFill as an
         // XSLFPictureShape with no data, link, or crop. Keep that picture
@@ -654,36 +667,53 @@ fn apply_application_media(
   }
 }
 
-pub(crate) fn apply_shape_properties(shape: &mut Shape, properties: &p::ShapeProperties) {
-  // ShapePropertiesContext owns fill/line/effect state before the PPT shape is
-  // converted to drawing objects.
-  if let Some(geometry) = properties
-    .shape_properties_choice1
-    .as_ref()
-    .map(import_custom_shape_geometry)
-  {
-    shape.set_custom_shape_geometry(geometry);
-  }
-  if let Some(fill) = properties
-    .shape_properties_choice2
-    .as_ref()
-    .and_then(import_fill_properties)
-  {
-    shape.fill_properties = Some(fill);
-  }
-  if let Some(line) = properties
-    .outline
-    .as_deref()
-    .and_then(import_line_properties)
-  {
-    shape.line_properties = Some(line);
-  }
-  if let Some(effect) = properties.shape_properties_choice3.as_ref() {
-    shape.effect_properties = Some(EffectProperties::from_pml_shape_properties_choice(effect));
-  }
-  shape.scene3d = properties.scene3_d_type.as_deref().cloned();
-  shape.shape3d = properties.shape3_d_type.as_deref().cloned();
+// Presentation and chart drawings wrap the same DrawingML children in
+// namespace-specific spPr types.
+macro_rules! shape_properties_importers {
+  ($($method:ident($schema:ident, $fill:ident)),+ $(,)?) => {
+    $(
+      pub(crate) fn $method(shape: &mut Shape, properties: &$schema::ShapeProperties) {
+        if let Some(geometry) = properties.shape_properties_choice1.as_ref() {
+          shape.set_custom_shape_geometry(match geometry {
+            $schema::ShapePropertiesChoice::CustomGeometry(geometry) => {
+              CustomShapeGeometry::Custom(geometry.clone())
+            }
+            $schema::ShapePropertiesChoice::PresetGeometry(geometry) => {
+              CustomShapeGeometry::Preset(geometry.clone())
+            }
+          });
+        }
+        if let Some(fill) = properties.shape_properties_choice2.as_ref() {
+          shape.fill_properties = Some(FillProperties::$fill(fill));
+        }
+        if let Some(line) = properties.outline.as_deref().and_then(LineProperties::from_dml_outline) {
+          shape.line_properties = Some(line);
+        }
+        if let Some(effect) = properties.shape_properties_choice3.as_ref() {
+          shape.effect_properties = Some(match effect {
+            $schema::ShapePropertiesChoice3::EffectList(list) => {
+              EffectProperties::from_direct_effect_list(list)
+            }
+            $schema::ShapePropertiesChoice3::EffectDag(dag) => {
+              EffectProperties::from_direct_effect_dag(dag)
+            }
+          });
+        }
+        if let Some(scene) = properties.scene3_d_type.as_deref() {
+          shape.scene3d = Some(scene.clone());
+        }
+        if let Some(surface) = properties.shape3_d_type.as_deref() {
+          shape.shape3d = Some(surface.clone());
+        }
+      }
+    )+
+  };
 }
+
+shape_properties_importers!(
+  apply_shape_properties(p, from_pml_shape_fill),
+  apply_chart_shape_properties(cdr, from_chart_shape_fill),
+);
 
 pub(super) fn picture_source_crop(fill: &p::BlipFill) -> ImageCrop {
   let Some(rect) = &fill.source_rectangle else {
@@ -708,88 +738,7 @@ fn drawingml_percent_ratio(value: Option<&DrawingmlPercentageValue>) -> f32 {
   value.map(|value| value.as_ratio() as f32).unwrap_or(0.0)
 }
 
-fn import_custom_shape_geometry(choice: &p::ShapePropertiesChoice) -> CustomShapeGeometry {
-  // custGeom/prstGeom populate CustomShapeProperties before createAndInsert;
-  // do not lower preset geometry to PDF path data during import.
-  match choice {
-    p::ShapePropertiesChoice::CustomGeometry(geometry) => {
-      CustomShapeGeometry::Custom(geometry.clone())
-    }
-    p::ShapePropertiesChoice::PresetGeometry(geometry) => {
-      CustomShapeGeometry::Preset(geometry.clone())
-    }
-  }
-}
-
-fn import_fill_properties(choice: &p::ShapePropertiesChoice2) -> Option<FillProperties> {
-  match choice {
-    p::ShapePropertiesChoice2::NoFill(_) => Some(FillProperties {
-      kind: FillKind::None,
-      placeholder_color: None,
-    }),
-    p::ShapePropertiesChoice2::SolidFill(fill) => Some(FillProperties {
-      kind: FillKind::Solid(import_solid_fill_color(fill)),
-      placeholder_color: None,
-    }),
-    p::ShapePropertiesChoice2::GroupFill => Some(FillProperties {
-      kind: FillKind::Group,
-      placeholder_color: None,
-    }),
-    p::ShapePropertiesChoice2::GradientFill(fill) => Some(FillProperties {
-      kind: FillKind::Gradient(fill.clone()),
-      placeholder_color: None,
-    }),
-    p::ShapePropertiesChoice2::BlipFill(fill) => Some(FillProperties {
-      kind: FillKind::bitmap(fill),
-      placeholder_color: None,
-    }),
-    p::ShapePropertiesChoice2::PatternFill(fill) => Some(FillProperties {
-      kind: FillKind::Pattern(fill.clone()),
-      placeholder_color: None,
-    }),
-  }
-}
-
-fn import_group_fill_properties(
-  choice: Option<&p::GroupShapePropertiesChoice>,
-) -> Option<FillProperties> {
-  match choice? {
-    p::GroupShapePropertiesChoice::NoFill(_) => Some(FillProperties {
-      kind: FillKind::None,
-      placeholder_color: None,
-    }),
-    p::GroupShapePropertiesChoice::SolidFill(fill) => Some(FillProperties {
-      kind: FillKind::Solid(import_solid_fill_color(fill)),
-      placeholder_color: None,
-    }),
-    p::GroupShapePropertiesChoice::GroupFill => Some(FillProperties {
-      kind: FillKind::Group,
-      placeholder_color: None,
-    }),
-    p::GroupShapePropertiesChoice::GradientFill(fill) => Some(FillProperties {
-      kind: FillKind::Gradient(fill.clone()),
-      placeholder_color: None,
-    }),
-    p::GroupShapePropertiesChoice::BlipFill(fill) => Some(FillProperties {
-      kind: FillKind::bitmap(fill),
-      placeholder_color: None,
-    }),
-    p::GroupShapePropertiesChoice::PatternFill(fill) => Some(FillProperties {
-      kind: FillKind::Pattern(fill.clone()),
-      placeholder_color: None,
-    }),
-  }
-}
-
-fn import_line_properties(outline: &a::Outline) -> Option<LineProperties> {
-  LineProperties::from_dml_outline(outline)
-}
-
-fn import_solid_fill_color(fill: &a::SolidFill) -> Option<Color> {
-  Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)
-}
-
-fn apply_transform_2d(shape: &mut Shape, transform: Option<&a::Transform2D>) {
+pub(super) fn apply_transform_2d(shape: &mut Shape, transform: Option<&a::Transform2D>) {
   let Some(transform) = transform else {
     return;
   };

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::common::fixed_output_device::PageCoordinates;
-use crate::model::{BorderDashPattern, PageItem, common_rect};
+use crate::model::{BorderDashPattern, PageItem, RectItem, RgbColor, TextItem, common_rect};
 use crate::text_metrics::TextMetrics;
 use crate::{common, units};
 
@@ -9,40 +9,63 @@ use super::{CellBorderPaint, CellRect};
 
 type BorderAxis = (bool, i64, [u8; 3]);
 type BorderSegments = BTreeMap<BorderAxis, Vec<(i64, i64)>>;
+type SolidBandSegments = BTreeMap<(bool, i64, i64), Vec<(i64, i64)>>;
 
-/// Pictures truncate the page offset independently of their fractional
-/// worksheet anchor. Native PDF margin controls distinguish this from
-/// rounding the combined origin. The EMR_BITBLT's integer snapshot bounds
-/// do not replace the fractional picture bounds in the PDF stream.
-pub(super) fn printer_picture_page_origin(x_pt: f32, y_pt: f32) -> (f32, f32) {
-  let truncate = |point: f32| {
-    // This input is already a worksheet FLOAT. Promoting its representation
-    // error to double before truncation turns93.6pt into779 dots instead of
-    //780. Native margin phases0/.03/.09/.15pt establish the same origin
-    // until the next complete600dpi pixel.
-    let dots = (point * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH).floor();
-    dots * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
-  };
-  (truncate(x_pt), truncate(y_pt))
+/// The worksheet print device truncates the page offset independently of
+/// sheet geometry, including cell paint and fractional picture anchors.
+pub(super) fn printer_page_origin(x_pt: f32, y_pt: f32) -> (f32, f32) {
+  (printer_page_offset_pt(x_pt), printer_page_offset_pt(y_pt))
 }
 
-/// Excel emits an extra cosmetic GDI line for unscaled, solid thin borders.
-/// Native 13-style controls distinguish this from the same eight-dot filled
-/// band at 95%, and from medium/thick borders. The PDF exporter realizes the
-/// zero-width pen as 0.14pt, with square caps and a half-source-pixel inset.
+pub(super) fn printer_page_offset_pt(point: f32) -> f32 {
+  // Keep origins on an integral dot after FLOAT conversion or addition.
+  // A 36pt margin and the 41.76pt centered offset can add to 77.759995pt.
+  // Truncating that representation loses the final dot on GraphPaper.
+  let dots = point * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH;
+  let points = |dots| dots * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let boundary = points(dots.round());
+  if (point - boundary).abs() <= point.abs() * f32::EPSILON {
+    boundary
+  } else {
+    points(dots.floor())
+  }
+}
+
+/// Native cell text and fills share the eight-pixel page paint phase.
+pub(super) fn cell_paint_clip(page: CellRect) -> CellRect {
+  let (x, y) = printer_page_origin(page.x_pt, page.y_pt);
+  let inset = 8.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  CellRect {
+    x_pt: x + inset,
+    y_pt: y + inset,
+    width_pt: units::quantize_points_to_office_print_grid(page.width_pt),
+    height_pt: units::quantize_points_to_office_print_grid(page.height_pt),
+  }
+}
+
+/// Excel emits a cosmetic GDI line for hair borders at every zoom and for
+/// unscaled, solid thin borders. The fixed-output pen is 0.14pt, with square
+/// caps and a half-source-pixel inset.
 pub(super) fn render_cosmetic_cell_borders(
   items: &mut Vec<PageItem>,
   paints: &[CellBorderPaint],
   print_scale: f32,
   page: CellRect,
-  physical_page: CellRect,
+  device: Option<PageCoordinates>,
 ) {
-  if print_scale != 1.0 {
+  if print_scale != 1.0
+    && !paints.iter().any(|paint| {
+      paint
+        .borders
+        .sides()
+        .into_iter()
+        .flatten()
+        .any(|border| border.width_pt == 0.5)
+    })
+  {
     return;
   }
-  let Some(device) =
-    PageCoordinates::for_standard_size(physical_page.width_pt, physical_page.height_pt)
-  else {
+  let Some(device) = device else {
     return;
   };
   // Keep producer coordinates integral while joining adjacent/duplicated
@@ -53,12 +76,16 @@ pub(super) fn render_cosmetic_cell_borders(
     for (border, vertical, band) in
       super::single_cell_border_bands(rect, paint.borders, print_scale)
     {
-      if border.compound
-        || border.width_pt != 1.0
-        || border.dash_pattern != BorderDashPattern::Solid
-      {
+      let cosmetic_weight = border.width_pt == 0.5 || print_scale == 1.0 && border.width_pt == 1.0;
+      if border.compound || !cosmetic_weight || border.dash_pattern != BorderDashPattern::Solid {
         continue;
       }
+      let Some(band) = paint
+        .clip
+        .map_or(Some(band), |clip| super::clip_cell_rect(band, clip))
+      else {
+        continue;
+      };
       let (coordinate, start, end) = if vertical {
         (band.x_pt, band.y_pt, band.y_pt + band.height_pt)
       } else {
@@ -67,31 +94,99 @@ pub(super) fn render_cosmetic_cell_borders(
       runs
         .entry((
           vertical,
-          source_text_coordinate(coordinate),
+          source_printer_coordinate(coordinate),
           [border.color.r, border.color.g, border.color.b],
         ))
         .or_default()
-        .push((source_text_coordinate(start), source_text_coordinate(end)));
+        .push((
+          source_printer_coordinate(start),
+          source_printer_coordinate(end),
+        ));
     }
   }
-  for ((vertical, coordinate, color), mut segments) in runs {
-    segments.sort_unstable();
-    let mut merged: Option<(i64, i64)> = None;
-    for (start, end) in segments {
-      if let Some((old_start, old_end)) = merged {
-        if start <= old_end {
-          merged = Some((old_start, old_end.max(end)));
-          continue;
-        }
-        push_cosmetic_line(
-          items, &device, vertical, coordinate, old_start, old_end, color,
-        );
-      }
-      merged = Some((start, end));
-    }
-    if let Some((start, end)) = merged {
+  for ((vertical, coordinate, color), segments) in runs {
+    coalesce_segments(segments, |start, end| {
       push_cosmetic_line(items, &device, vertical, coordinate, start, end, color);
+    });
+  }
+}
+
+fn coalesce_segments(mut segments: Vec<(i64, i64)>, mut emit: impl FnMut(i64, i64)) {
+  segments.sort_unstable();
+  let mut merged: Option<(i64, i64)> = None;
+  for (start, end) in segments {
+    if let Some((old_start, old_end)) = merged {
+      if start <= old_end {
+        merged = Some((old_start, old_end.max(end)));
+        continue;
+      }
+      emit(old_start, old_end);
     }
+    merged = Some((start, end));
+  }
+  if let Some((start, end)) = merged {
+    emit(start, end);
+  }
+}
+
+/// Join collinear opaque border bands while preserving the order of inks.
+/// A shared edge supplied by both adjacent cells is one printer band.
+pub(super) fn coalesce_solid_cell_borders(items: &mut Vec<PageItem>, start: usize) {
+  let mut bands = SolidBandSegments::new();
+  let mut ink = None;
+  for item in items.split_off(start) {
+    let opaque = match &item {
+      PageItem::Rect(rect) if rect.fill_opacity == 1.0 && rect.stroke.is_none() => rect.fill_color,
+      _ => None,
+    };
+    if opaque != ink {
+      if let Some(color) = ink {
+        emit_solid_band_segments(items, std::mem::take(&mut bands), color);
+      }
+      ink = opaque;
+    }
+    if let PageItem::Rect(rect) = item
+      && opaque.is_some()
+    {
+      let left = source_printer_coordinate(rect.x_pt);
+      let top = source_printer_coordinate(rect.y_pt);
+      let right = source_printer_coordinate(rect.x_pt + rect.width_pt);
+      let bottom = source_printer_coordinate(rect.y_pt + rect.height_pt);
+      let (axis, span) = if bottom - top > right - left {
+        ((true, left, right), (top, bottom))
+      } else {
+        ((false, top, bottom), (left, right))
+      };
+      bands.entry(axis).or_default().push(span);
+    } else {
+      items.push(item);
+    }
+  }
+  if let Some(color) = ink {
+    emit_solid_band_segments(items, bands, color);
+  }
+}
+
+fn emit_solid_band_segments(items: &mut Vec<PageItem>, bands: SolidBandSegments, color: RgbColor) {
+  let pt = |dots: i64| dots as f32 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  for ((vertical, cross, cross_end), segments) in bands {
+    coalesce_segments(segments, |start, end| {
+      let (x_pt, y_pt, width_pt, height_pt) = if vertical {
+        (pt(cross), pt(start), pt(cross_end - cross), pt(end - start))
+      } else {
+        (pt(start), pt(cross), pt(end - start), pt(cross_end - cross))
+      };
+      items.push(PageItem::Rect(RectItem {
+        x_pt,
+        y_pt,
+        width_pt,
+        height_pt,
+        fill_color: Some(color),
+        fill_opacity: 1.0,
+        stroke: None,
+        stroke_opacity: 1.0,
+      }));
+    });
   }
 }
 
@@ -154,17 +249,55 @@ fn push_cosmetic_line(
   }));
 }
 
+pub(super) fn push_print_grid_band(
+  items: &mut Vec<PageItem>,
+  device: Option<&PageCoordinates>,
+  vertical: bool,
+  coordinate: f32,
+  start: f32,
+  end: f32,
+  thickness: f32,
+) {
+  if end <= start {
+    return;
+  }
+  if let Some(device) = device {
+    push_cosmetic_line(
+      items,
+      device,
+      vertical,
+      source_printer_coordinate(coordinate),
+      source_printer_coordinate(start),
+      source_printer_coordinate(end),
+      [0; 3],
+    );
+  }
+  let (x_pt, y_pt, width_pt, height_pt) = if vertical {
+    (coordinate, start, thickness, end - start)
+  } else {
+    (start, coordinate, end - start, thickness)
+  };
+  items.push(PageItem::Rect(RectItem {
+    x_pt,
+    y_pt,
+    width_pt,
+    height_pt,
+    fill_color: Some(RgbColor { r: 0, g: 0, b: 0 }),
+    fill_opacity: 1.0,
+    stroke: None,
+    stroke_opacity: 1.0,
+  }));
+}
+
 /// Replay ordinary cell paint after layout, border arbitration and clipping.
 /// Excel's native PDF EMF uses the same exclusive frame as Word. Applying its
 /// transform to row heights or widths instead would also change pagination.
 pub(super) fn replay_cell_paint(
   items: &mut [PageItem],
-  physical_page: CellRect,
+  device: Option<PageCoordinates>,
   text_metrics: &mut TextMetrics,
 ) {
-  let Some(device) =
-    PageCoordinates::for_standard_size(physical_page.width_pt, physical_page.height_pt)
-  else {
+  let Some(device) = device else {
     return;
   };
   for item in items {
@@ -176,26 +309,14 @@ pub(super) fn replay_cell_paint(
       PageItem::Text(text)
         if text.style.rotation_deg == 0.0 && text.style.baseline_shift_pt == 0.0 =>
       {
-        let baseline_offset = if text.style.use_windows_font_metrics {
-          text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
-            &text.text,
-            &text.style,
-            text.line_height_pt,
-          )
-        } else {
-          text_metrics.baseline_offset_in_line_for_text(
-            &text.text,
-            &text.style,
-            text.line_height_pt,
-          )
-        };
+        let baseline_offset = cell_text_baseline_offset(text, text_metrics);
         // GDI string references are integral printer coordinates. Quantize
         // the actual baseline, rather than the font-dependent line-box top;
         // retain the realized font size and character advances unchanged.
         let baseline = text.y_pt + baseline_offset;
         let (x, y) = device.map_device_point(
-          source_text_coordinate(text.x_pt),
-          source_text_coordinate(baseline),
+          source_printer_coordinate(text.x_pt),
+          source_printer_coordinate(baseline),
         );
         text.x_pt = x;
         text.y_pt = y - baseline_offset;
@@ -211,7 +332,84 @@ pub(super) fn replay_cell_paint(
   }
 }
 
-fn source_text_coordinate(point: f32) -> i64 {
+pub(super) fn continuation_text_background(
+  text: &TextItem,
+  text_metrics: &mut TextMetrics,
+) -> Option<RectItem> {
+  let dpi = units::OFFICE_FIXED_OUTPUT_DPI;
+  let snap = units::quantize_points_to_office_print_grid;
+  let metrics = text_metrics.gdi_printer_cell_metrics(&text.text, &text.style, dpi)?;
+  let width = text
+    .style
+    .semantic_character_advances_pt
+    .as_deref()
+    .map(|advances| advances.iter().sum())
+    .or_else(|| {
+      text_metrics
+        .gdi_printer_text_extents_pt(&text.text, &text.style, dpi)
+        .map(|extent| extent.unpositioned_width_pt)
+    })?;
+  let baseline = snap(text.y_pt + cell_text_baseline_offset(text, text_metrics));
+  // The continuation's opaque text box is anchored to the same source
+  // pixel as the complete glyph run, with the Windows ascent and descent.
+  let rect = super::intersect_cell_paint_rect(
+    CellRect {
+      x_pt: snap(text.x_pt),
+      y_pt: baseline - metrics.ascent_pt,
+      width_pt: width,
+      height_pt: metrics.ascent_pt + metrics.descent_pt,
+    },
+    text.paint_clip?,
+  );
+  (rect.width_pt > 0.0 && rect.height_pt > 0.0).then_some(RectItem {
+    x_pt: rect.x_pt,
+    y_pt: rect.y_pt,
+    width_pt: rect.width_pt,
+    height_pt: rect.height_pt,
+    fill_color: Some(RgbColor {
+      r: 255,
+      g: 255,
+      b: 255,
+    }),
+    fill_opacity: 1.0,
+    stroke: None,
+    stroke_opacity: 1.0,
+  })
+}
+
+pub(super) fn cell_text_baseline_offset(text: &TextItem, text_metrics: &mut TextMetrics) -> f32 {
+  if text.style.use_windows_font_metrics {
+    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
+      &text.text,
+      &text.style,
+      text.line_height_pt,
+    )
+  } else {
+    text_metrics.baseline_offset_in_line_for_text(&text.text, &text.style, text.line_height_pt)
+  }
+}
+
+pub(super) fn replay_cell_icon(bounds: CellRect, device: Option<PageCoordinates>) -> CellRect {
+  let Some(device) = device else {
+    return bounds;
+  };
+  // The bitmap's integral printer origin and size replay with the same page
+  // frame as the cell fill. Each edge may land on a different PDF device dot.
+  let (x_pt, y_pt, width_pt, height_pt) = device.map_device_bitmap_rectangle((
+    source_printer_coordinate(bounds.x_pt),
+    source_printer_coordinate(bounds.y_pt),
+    source_printer_coordinate(bounds.width_pt),
+    source_printer_coordinate(bounds.height_pt),
+  ));
+  CellRect {
+    x_pt,
+    y_pt,
+    width_pt,
+    height_pt,
+  }
+}
+
+fn source_printer_coordinate(point: f32) -> i64 {
   (f64::from(point) * units::OFFICE_FIXED_OUTPUT_DPI as f64 / units::POINTS_PER_INCH as f64).round()
     as i64
 }
@@ -250,17 +448,19 @@ mod tests {
       (0.09, 420.0, 600.0),
       (0.15, 421.0, 601.0),
     ] {
-      let (x, y) = printer_picture_page_origin(50.4 + phase, 72.0 + phase);
+      let (x, y) = printer_page_origin(50.4 + phase, 72.0 + phase);
       assert!((x - expected_x * 0.12).abs() < 0.0001);
       assert!((y - expected_y * 0.12).abs() < 0.0001);
     }
     // Actual continuation-page FLOAT origins: the double-promotion path
     // incorrectly removed one complete printer pixel at these boundaries.
     for (phase, expected) in [(0.0, 780.0), (0.03, 780.0), (0.09, 780.0), (0.15, 781.0)] {
-      let (_, y) = printer_picture_page_origin(50.4, 93.6 + phase);
+      let (_, y) = printer_page_origin(50.4, 93.6 + phase);
       assert!((y - expected * 0.12).abs() < 0.0001);
     }
-    assert!((printer_picture_page_origin(54.0, 111.6).1 - 111.6).abs() < 0.0001);
+    assert!((printer_page_origin(54.0, 111.6).1 - 111.6).abs() < 0.0001);
+    assert_eq!(printer_page_origin(21.96, 54.0), (21.96, 54.0));
+    assert_eq!(printer_page_origin(21.95, 54.0), (21.84, 54.0));
   }
 
   #[test]
@@ -334,11 +534,13 @@ mod tests {
             ..Default::default()
           },
           shear: None,
+          clip: None,
         })
         .collect::<Vec<_>>();
       paints.push(paints[0]);
       let mut items = Vec::new();
-      render_cosmetic_cell_borders(&mut items, &paints, scale, page, page);
+      let device = PageCoordinates::for_standard_size(page.width_pt, page.height_pt);
+      render_cosmetic_cell_borders(&mut items, &paints, scale, page, device);
       assert_eq!(
         items.len(),
         expected,
@@ -361,7 +563,9 @@ mod tests {
       stroke: None,
       stroke_opacity: 1.0,
     })];
-    replay_cell_paint(&mut items, landscape_a4(), &mut TextMetrics::new());
+    let page = landscape_a4();
+    let device = PageCoordinates::for_standard_size(page.width_pt, page.height_pt);
+    replay_cell_paint(&mut items, device, &mut TextMetrics::new());
     let PageItem::Rect(rect) = &items[0] else {
       panic!("rectangle retained");
     };
@@ -397,7 +601,9 @@ mod tests {
       pdf_text_segmentation: PdfTextSegmentation::Line,
       source_path: vec![7, 2],
     })];
-    replay_cell_paint(&mut items, landscape_a4(), &mut metrics);
+    let page = landscape_a4();
+    let device = PageCoordinates::for_standard_size(page.width_pt, page.height_pt);
+    replay_cell_paint(&mut items, device, &mut metrics);
     let PageItem::Text(text) = &items[0] else {
       panic!("text retained");
     };

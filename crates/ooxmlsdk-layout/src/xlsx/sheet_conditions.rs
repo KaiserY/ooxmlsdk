@@ -1,6 +1,8 @@
 use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2009_9_main as x14;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
 
+use super::worksheet::{CellAddress, CellRange};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SheetConditionCatalog {
   pub(crate) conditional_formats: Vec<ConditionalFormatModel>,
@@ -10,9 +12,25 @@ pub(crate) struct SheetConditionCatalog {
   pub(crate) extension_conditions: SheetConditionExtensionCatalog,
 }
 
+impl SheetConditionCatalog {
+  pub(super) fn sparkline_targets(&self) -> impl Iterator<Item = CellAddress> + '_ {
+    self
+      .extension_conditions
+      .sparkline_groups
+      .iter()
+      .flat_map(|group| &group.sparklines.sparkline)
+      .filter_map(|sparkline| sparkline_source(sparkline).map(|(target, _)| target))
+  }
+}
+
+pub(super) fn sparkline_source(sparkline: &x14::Sparkline) -> Option<(CellAddress, &str)> {
+  let target = CellAddress::parse_a1(sparkline.reference_sequence.first()?)?;
+  Some((target, sparkline.formula.as_deref()?))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ConditionalFormatModel {
-  pub(crate) sequence_of_references: Vec<String>,
+  pub(crate) ranges: Vec<CellRange>,
   pub(crate) pivot: bool,
   pub(crate) rules: Vec<ConditionalFormatRuleModel>,
   pub(crate) has_extensions: bool,
@@ -155,7 +173,7 @@ pub(crate) struct DataValidationModel {
 pub(crate) struct SheetConditionExtensionCatalog {
   pub(crate) conditional_formats: Vec<ExtendedConditionalFormatModel>,
   pub(crate) data_validations: Vec<ExtendedDataValidationModel>,
-  pub(crate) sparkline_groups: Vec<SparklineGroupModel>,
+  pub(crate) sparkline_groups: Vec<x14::SparklineGroup>,
   pub(crate) ignored_errors: Vec<IgnoredErrorsModel>,
   pub(crate) slicer_refs: usize,
   pub(crate) protected_ranges: usize,
@@ -167,7 +185,7 @@ pub(crate) struct SheetConditionExtensionCatalog {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExtendedConditionalFormatModel {
-  pub(crate) sequence_of_references: Vec<String>,
+  pub(crate) ranges: Vec<CellRange>,
   pub(crate) pivot: bool,
   pub(crate) rules: Vec<ExtendedConditionalFormatRuleModel>,
   pub(crate) has_extensions: bool,
@@ -210,16 +228,6 @@ pub(crate) struct ExtendedDataValidationModel {
   pub(crate) sequence_of_references: Vec<String>,
   pub(crate) formula1: Option<String>,
   pub(crate) formula2: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SparklineGroupModel {
-  pub(crate) sparklines: usize,
-  pub(crate) formula: Option<String>,
-  pub(crate) sparkline_formula_text_len: usize,
-  pub(crate) reference_text_len: usize,
-  pub(crate) color_count: usize,
-  pub(crate) flag_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -284,12 +292,9 @@ impl SheetConditionExtensionCatalog {
             );
           }
           Some(x::WorksheetExtensionChoice::SparklineGroups(groups)) => {
-            catalog.sparkline_groups.extend(
-              groups
-                .sparkline_group
-                .iter()
-                .map(SparklineGroupModel::from_sparkline_group),
-            );
+            catalog
+              .sparkline_groups
+              .extend(groups.sparkline_group.iter().cloned());
           }
           Some(x::WorksheetExtensionChoice::SlicerList(slicers)) => {
             catalog.slicer_refs += slicers.slicer_ref.len();
@@ -320,10 +325,18 @@ impl SheetConditionExtensionCatalog {
   }
 }
 
+fn conditional_ranges(references: &[String]) -> Vec<CellRange> {
+  references
+    .iter()
+    .flat_map(|reference| reference.split_whitespace())
+    .filter_map(CellRange::parse_a1_range)
+    .collect()
+}
+
 impl ConditionalFormatModel {
   fn from_conditional_format(format: &x::ConditionalFormatting) -> Self {
     Self {
-      sequence_of_references: format.sequence_of_references.clone().unwrap_or_default(),
+      ranges: conditional_ranges(format.sequence_of_references.as_deref().unwrap_or_default()),
       pivot: format.pivot.is_some_and(|value| value.as_bool()),
       rules: format
         .conditional_formatting_rule
@@ -579,7 +592,7 @@ impl DataValidationModel {
 impl ExtendedConditionalFormatModel {
   fn from_conditional_format(format: &x14::ConditionalFormatting) -> Self {
     Self {
-      sequence_of_references: format.reference_sequence.clone().unwrap_or_default(),
+      ranges: conditional_ranges(format.reference_sequence.as_deref().unwrap_or_default()),
       pivot: format.pivot.is_some_and(|value| value.as_bool()),
       rules: format
         .conditional_formatting_rule
@@ -650,61 +663,6 @@ impl ExtendedDataValidationModel {
         .data_validation_forumla2
         .as_ref()
         .map(|formula| formula.formula.clone()),
-    }
-  }
-}
-
-impl SparklineGroupModel {
-  fn from_sparkline_group(group: &x14::SparklineGroup) -> Self {
-    Self {
-      sparklines: group.sparklines.sparkline.len(),
-      formula: group.formula.clone(),
-      sparkline_formula_text_len: group
-        .sparklines
-        .sparkline
-        .iter()
-        .map(|sparkline| {
-          sparkline
-            .formula
-            .as_ref()
-            .as_ref()
-            .map_or(0, |value| value.len())
-        })
-        .sum(),
-      reference_text_len: group
-        .sparklines
-        .sparkline
-        .iter()
-        .flat_map(|sparkline| sparkline.reference_sequence.iter())
-        .map(|reference| reference.len())
-        .sum(),
-      color_count: usize::from(group.series_color.is_some())
-        + usize::from(group.negative_color.is_some())
-        + usize::from(group.axis_color.is_some())
-        + usize::from(group.markers_color.is_some())
-        + usize::from(group.first_marker_color.is_some())
-        + usize::from(group.last_marker_color.is_some())
-        + usize::from(group.high_marker_color.is_some())
-        + usize::from(group.low_marker_color.is_some()),
-      flag_count: usize::from(group.manual_max.is_some())
-        + usize::from(group.manual_min.is_some())
-        + usize::from(group.line_weight.is_some())
-        + usize::from(group.r#type.is_some())
-        + usize::from(group.display_empty_cells_as.is_some())
-        + usize::from(group.min_axis_type.is_some())
-        + usize::from(group.max_axis_type.is_some())
-        + bool_attr_count([
-          group.date_axis,
-          group.markers,
-          group.high,
-          group.low,
-          group.first,
-          group.last,
-          group.negative,
-          group.display_x_axis,
-          group.display_hidden,
-          group.right_to_left,
-        ]),
     }
   }
 }

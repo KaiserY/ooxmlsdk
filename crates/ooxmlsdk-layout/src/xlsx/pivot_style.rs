@@ -333,23 +333,29 @@ fn light2_differential(
   element: x::TableStyleValues,
   accent: u32,
 ) -> Option<PresetPivotDifferential> {
+  // Resolve each region through its dxfId in POI's presetTableStyles.xml.
+  // The row-stripe edges and group-heading font also match the native
+  // PivotStyleLight2 stripe and row-header controls.
   let dxf = match element {
     x::TableStyleValues::WholeTable => PresetPivotDifferential::new()
+      .font(1, 0.0)
+      .horizontal(accent, 0.799_981_688_894_314_4),
+    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
       .font(1, 0.0)
       .bold()
       .top(accent, 0.0)
       .bottom(accent, 0.0),
-    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
+    x::TableStyleValues::TotalRow => PresetPivotDifferential::new()
       .font(1, 0.0)
       .bold()
       .fill(0, 0.0)
       .top(accent, 0.0)
       .bottom(accent, 0.0),
-    x::TableStyleValues::TotalRow => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstRowStripe => PresetPivotDifferential::new()
       .fill(accent, 0.799_981_688_894_314_4)
       .top(accent, 0.599_993_896_298_104_8)
       .bottom(accent, 0.599_993_896_298_104_8),
-    x::TableStyleValues::FirstRowStripe => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstColumnStripe => PresetPivotDifferential::new()
       .fill(accent, 0.799_981_688_894_314_4)
       .left(accent, 0.599_993_896_298_104_8)
       .right(accent, 0.599_993_896_298_104_8)
@@ -357,20 +363,17 @@ fn light2_differential(
       .bottom(accent, 0.599_993_896_298_104_8)
       .horizontal(accent, 0.599_993_896_298_104_8)
       .vertical(accent, 0.599_993_896_298_104_8),
-    x::TableStyleValues::FirstColumnStripe | x::TableStyleValues::SecondSubtotalRow => {
+    x::TableStyleValues::FirstSubtotalRow | x::TableStyleValues::FirstRowSubheading => {
       PresetPivotDifferential::new().font(1, 0.0).bold()
     }
-    x::TableStyleValues::FirstSubtotalRow | x::TableStyleValues::FirstRowSubheading => {
+    x::TableStyleValues::SecondSubtotalRow | x::TableStyleValues::SecondRowSubheading => {
       PresetPivotDifferential::new().font(accent, 0.0)
     }
-    x::TableStyleValues::SecondRowSubheading | x::TableStyleValues::PageFieldLabels => {
+    x::TableStyleValues::PageFieldLabels | x::TableStyleValues::PageFieldValues => {
       PresetPivotDifferential::new()
         .top(accent, 0.0)
         .bottom(accent, 0.0)
     }
-    x::TableStyleValues::PageFieldValues => PresetPivotDifferential::new()
-      .font(1, 0.0)
-      .horizontal(accent, 0.799_981_688_894_314_4),
     _ => return None,
   };
   Some(dxf)
@@ -656,54 +659,52 @@ fn medium_accent_differential(
   );
   let (subheading_bottom_theme, subheading_bottom_tint) =
     accent.map_or((0, -0.149_998_474_074_526_2), |accent| (accent, 0.0));
-  let (subheading_horizontal_theme, subheading_horizontal_tint) = accent
-    .map_or((0, -0.149_998_474_074_526_2), |accent| {
-      (accent, 0.399_975_585_192_419_2)
-    });
+  // The preset uses zero-based DXFs: the whole table has dark text and a
+  // light rule (12), while the header carries the solid fill (11).
   let dxf = match element {
     x::TableStyleValues::WholeTable => PresetPivotDifferential::new()
+      .font(1, 0.0)
+      .horizontal(soft_theme, soft_tint),
+    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
       .font(0, 0.0)
       .fill(base_theme, base_tint)
       .horizontal(base_theme, base_tint),
-    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
+    x::TableStyleValues::TotalRow => PresetPivotDifferential::new()
       .font(1, 0.0)
       .bold()
       .top_double(base_theme, base_tint),
-    x::TableStyleValues::TotalRow => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstRowStripe => PresetPivotDifferential::new()
       .top(base_theme, base_tint)
       .bottom(base_theme, base_tint)
       .horizontal(base_theme, base_tint),
-    x::TableStyleValues::FirstRowStripe => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstColumnStripe => PresetPivotDifferential::new()
       .left(base_theme, base_tint)
       .right(base_theme, base_tint),
-    x::TableStyleValues::FirstColumnStripe => PresetPivotDifferential::new().font(0, 0.0).bold(),
-    x::TableStyleValues::FirstHeaderCell => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstHeaderCell => PresetPivotDifferential::new().font(0, 0.0).bold(),
+    x::TableStyleValues::FirstSubtotalRow => PresetPivotDifferential::new()
       .font(0, 0.0)
       .bold()
       .fill(strong_fill_theme, strong_fill_tint),
-    x::TableStyleValues::SecondSubtotalRow => {
-      PresetPivotDifferential::new().bottom(soft_rule_theme, soft_rule_tint)
-    }
-    x::TableStyleValues::FirstSubtotalRow => PresetPivotDifferential::new()
+    x::TableStyleValues::SecondSubtotalRow => PresetPivotDifferential::new()
       .font(1, 0.0)
       .bold()
       .fill(0, -0.149_998_474_074_526_2),
-    x::TableStyleValues::FirstColumnSubheading => PresetPivotDifferential::new()
+    x::TableStyleValues::FirstColumnSubheading => {
+      PresetPivotDifferential::new().bottom(soft_rule_theme, soft_rule_tint)
+    }
+    x::TableStyleValues::FirstRowSubheading => PresetPivotDifferential::new()
       .font(0, 0.0)
       .fill(strong_fill_theme, strong_fill_tint)
       .bottom(soft_theme, soft_tint)
-      .horizontal(subheading_horizontal_theme, subheading_horizontal_tint),
-    x::TableStyleValues::FirstRowSubheading => PresetPivotDifferential::new()
+      .horizontal(strong_fill_theme, strong_fill_tint),
+    x::TableStyleValues::SecondRowSubheading => PresetPivotDifferential::new()
       .fill(soft_theme, soft_tint)
       .bottom(subheading_bottom_theme, subheading_bottom_tint),
-    x::TableStyleValues::SecondRowSubheading | x::TableStyleValues::PageFieldLabels => {
+    x::TableStyleValues::PageFieldLabels | x::TableStyleValues::PageFieldValues => {
       PresetPivotDifferential::new()
         .top(soft_theme, soft_tint)
         .bottom(soft_theme, soft_tint)
     }
-    x::TableStyleValues::PageFieldValues => PresetPivotDifferential::new()
-      .font(1, 0.0)
-      .horizontal(soft_theme, soft_tint),
     _ => return None,
   };
   Some(dxf)
@@ -728,19 +729,19 @@ fn medium_framed_differential(
   });
   let dxf = match element {
     x::TableStyleValues::WholeTable => PresetPivotDifferential::new()
+      .fill(0, 0.0)
+      .top_medium(frame_theme, frame_tint),
+    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
       .font(0, 0.0)
       .bold()
       .fill(header_fill_theme, header_fill_tint)
-      .top_medium(frame_theme, frame_tint),
-    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
-      .font(1, 0.0)
-      .bold()
       .top(frame_theme, accent.map_or(0.0, |_| frame_tint))
       .bottom_medium(frame_theme, frame_tint),
     x::TableStyleValues::TotalRow => PresetPivotDifferential::new()
-      .top(body_rule_theme, body_rule_tint)
-      .bottom(body_rule_theme, body_rule_tint)
-      .horizontal(body_rule_theme, body_rule_tint),
+      .bold()
+      .top(frame_theme, frame_tint)
+      .bottom(frame_theme, frame_tint)
+      .horizontal(frame_theme, frame_tint),
     x::TableStyleValues::FirstRowStripe => {
       let dxf = PresetPivotDifferential::new();
       if accent.is_some() {
@@ -928,77 +929,63 @@ fn dark_base_differential(
   element: x::TableStyleValues,
   accent: Option<u32>,
 ) -> Option<PresetPivotDifferential> {
-  let (dark_theme, dark_tint, mid_theme, mid_tint, light_theme, light_tint) = accent.map_or(
+  // Native TableStyleElements for Dark1, Dark2 and Dark7 share these
+  // regions. Dark1 draws its palette from the primary text and background.
+  let body_theme = accent.unwrap_or(0);
+  let heading_theme = accent.unwrap_or(1);
+  let (body_tint, heading_tint, stripe_tint, rule_tint) = if accent.is_some() {
     (
-      1,
+      0.599_993_896_298_104_8,
+      -0.499_984_740_745_262,
+      0.399_975_585_192_419_2,
+      0.799_981_688_894_314_4,
+    )
+  } else {
+    (
+      -0.249_977_111_117_893,
       0.499_984_740_745_262,
-      0,
       -0.349_986_266_670_735_8,
-      0,
       -0.149_998_474_074_526_2,
-    ),
-    |accent| {
-      (
-        accent,
-        -0.499_984_740_745_262,
-        accent,
-        0.399_975_585_192_419_2,
-        accent,
-        0.799_981_688_894_314_4,
-      )
-    },
-  );
-  let whole_fill = accent.map_or((1, 0.499_984_740_745_262), |accent| {
-    (accent, -0.499_984_740_745_262)
-  });
-  let whole_bottom = (accent.unwrap_or(0), 0.0);
-  let stripe_bottom = accent.map_or((0, -0.349_986_266_670_735_8), |accent| {
-    (accent, 0.799_981_688_894_314_4)
-  });
+    )
+  };
+  let heading = PresetPivotDifferential::new()
+    .font(0, 0.0)
+    .fill(heading_theme, heading_tint);
   let dxf = match element {
     x::TableStyleValues::WholeTable => PresetPivotDifferential::new()
-      .font(0, 0.0)
-      .bold()
-      .fill(whole_fill.0, whole_fill.1)
-      .bottom(whole_bottom.0, whole_bottom.1)
-      .horizontal(dark_theme, dark_tint),
-    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
-      .font(0, 0.0)
-      .bold()
-      .fill(dark_theme, dark_tint),
-    x::TableStyleValues::TotalRow => PresetPivotDifferential::new().fill(mid_theme, mid_tint),
-    x::TableStyleValues::SecondRowStripe => PresetPivotDifferential::new()
-      .left(light_theme, light_tint)
-      .right(light_theme, light_tint),
-    x::TableStyleValues::SecondColumnStripe => PresetPivotDifferential::new()
       .font(1, 0.0)
+      .fill(body_theme, body_tint)
+      .horizontal(body_theme, rule_tint),
+    x::TableStyleValues::HeaderRow => heading
       .bold()
-      .bottom(stripe_bottom.0, stripe_bottom.1),
-    x::TableStyleValues::FirstSubtotalRow => PresetPivotDifferential::new()
-      .font(1, 0.0)
-      .bold()
-      .fill(light_theme, light_tint)
-      .top(mid_theme, mid_tint)
-      .bottom(mid_theme, mid_tint),
-    x::TableStyleValues::FirstRowSubheading => PresetPivotDifferential::new().font(1, 0.0).bold(),
-    x::TableStyleValues::SecondRowSubheading => PresetPivotDifferential::new()
-      .font(0, 0.0)
-      .bold()
-      .fill(dark_theme, dark_tint)
-      .horizontal(dark_theme, dark_tint),
-    x::TableStyleValues::PageFieldLabels => PresetPivotDifferential::new()
-      .font(0, 0.0)
-      .fill(dark_theme, dark_tint)
-      .horizontal(dark_theme, dark_tint),
-    x::TableStyleValues::PageFieldValues => {
-      let (fill_theme, fill_tint) = accent.map_or((0, -0.249_977_111_117_893), |accent| {
-        (accent, 0.599_993_896_298_104_8)
-      });
-      PresetPivotDifferential::new()
-        .font(1, 0.0)
-        .fill(fill_theme, fill_tint)
-        .horizontal(light_theme, light_tint)
+      .bottom(body_theme, 0.0)
+      .horizontal(heading_theme, heading_tint),
+    x::TableStyleValues::TotalRow => heading.bold(),
+    x::TableStyleValues::SecondRowStripe => {
+      PresetPivotDifferential::new().fill(body_theme, stripe_tint)
     }
+    x::TableStyleValues::SecondColumnStripe => PresetPivotDifferential::new()
+      .left(body_theme, rule_tint)
+      .right(body_theme, rule_tint),
+    x::TableStyleValues::FirstSubtotalRow => {
+      PresetPivotDifferential::new().font(1, 0.0).bold().bottom(
+        body_theme,
+        if accent.is_some() {
+          rule_tint
+        } else {
+          stripe_tint
+        },
+      )
+    }
+    x::TableStyleValues::FirstRowSubheading => PresetPivotDifferential::new()
+      .font(1, 0.0)
+      .bold()
+      .fill(body_theme, rule_tint)
+      .top(body_theme, stripe_tint)
+      .bottom(body_theme, stripe_tint),
+    x::TableStyleValues::SecondRowSubheading => PresetPivotDifferential::new().font(1, 0.0).bold(),
+    x::TableStyleValues::PageFieldLabels => heading.bold().horizontal(heading_theme, heading_tint),
+    x::TableStyleValues::PageFieldValues => heading.horizontal(heading_theme, heading_tint),
     _ => return None,
   };
   Some(dxf)

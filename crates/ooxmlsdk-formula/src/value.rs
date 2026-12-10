@@ -35,6 +35,13 @@ impl<'a> FormulaValue<'a> {
   }
 }
 
+pub(crate) fn is_matrix_argument(value: &FormulaValue<'_>) -> bool {
+  matches!(
+    value,
+    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
+  )
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum FormulaErrorValue {
   Null,

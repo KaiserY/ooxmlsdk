@@ -1,7 +1,20 @@
+mod cell_border_pattern;
+mod cell_fonts;
+mod cell_gradient;
+mod chart_title;
+mod diagram;
+mod dialog_controls;
 mod fixed_output_device;
+mod monochrome;
+mod phonetic_text;
+mod pivot_chart;
+mod print_headings;
+mod sparkline;
+mod web_extension;
+mod worksheet_camera;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -10,45 +23,77 @@ use icu_segmenter::{
   GraphemeClusterSegmenter, LineSegmenter, LineSegmenterBorrowed, options::LineBreakOptions,
 };
 use image::codecs::png::PngEncoder;
-use image::{ColorType, GenericImageView, ImageEncoder, imageops::FilterType};
+use image::{ColorType, GenericImageView, ImageEncoder};
 use kurbo::{Affine, Rect as KurboRect};
-use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2008_diagram as dsp;
 use ooxmlsdk::schemas::schemas_microsoft_com_vml as vml;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
-use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_diagram as dgm;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
+use ooxmlsdk_formula::calc::number_format::trim_general_fraction;
 use ooxmlsdk_formula::calc::numeric::round_to_decimal_places;
+use skrifa::MetadataProvider;
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
+use unicode_script::{Script, UnicodeScript};
 
 use crate::common;
 use crate::common::drawingml_image_effects::{
   ImageEffect, ImageEffectColorResolver, ResolvedEffectColor,
 };
+use crate::common::fixed_output_device::PageCoordinates;
+use crate::docx::{DrawingmlMathLayout, drawingml_math_layout};
 use crate::model::{
-  BorderStyle, ImageCrop, ImageItem, LineItem, LineItemKind, LinkAreaItem, PageItem, PageSetup,
-  PdfTextSegmentation, RectItem, RgbColor, TextItem, TextStyle, common_page_setup, common_point,
-  common_rect, common_rgb, common_stroke_from_border, common_text_style,
-  drawingml_kerning_minimum_size_pt,
+  BorderDashPattern, BorderStyle, ImageCrop, ImageItem, LineItem, LineItemKind, LinkAreaItem,
+  PageItem, PageSetup, PdfTextSegmentation, RectItem, RgbColor, TextItem, TextStyle,
+  common_page_setup, common_point, common_rect, common_rgb, common_stroke_from_border,
+  common_text_style, drawingml_kerning_minimum_size_pt,
 };
 use crate::options::LayoutOptions;
-use crate::render::{chart as shared_chart, diagram as shared_diagram, emf_wmf};
-use crate::text_layout::{StyledTextSpan, break_text_lines};
+use crate::render::chart::AutomaticChartColorRange;
+use crate::render::{chart as shared_chart, emf_wmf};
+use crate::text_layout::{
+  InlineTextLine, StyledTextSpan, break_text_lines_with_inline_boxes,
+  break_text_lines_with_overflow,
+};
 use crate::text_metrics::TextMetrics;
 use crate::units;
 
+use super::drawing::excel_unrotated_anchor_rect;
 use super::import::ExcelImport;
-use super::print::{CalcPrintDocument, CalcPrintPage, fixed_output_content_scale};
-use super::worksheet::{CalcSheet, CellAddress, CellRange, CellRect};
-use crate::pptx::chart::{
-  CartesianChartGroupDecorationStyle, ChartFrame, ChartLayoutProfile, ClusteredColumnStyle,
-  RadialChartStyle, lower_clustered_column_chart, lower_radial_chart, solid_chart_shape_style,
+use super::object_resources::{parse_vml_length_pt, vml_style_rect};
+use super::pivot::CachedPivotIndent;
+use super::print::{
+  CalcPrintColorScaleFill, CalcPrintDocument, CalcPrintPage, NumberFormatColor,
+  WORKSHEET_MINIMUM_LEADING_MARGIN_DOTS, fixed_output_content_scale,
 };
-use crate::pptx::drawingml::color::{Color, ResolvedColor, RgbHexColor, SchemeColor};
+use super::worksheet::{
+  CalcCell, CalcSheet, CellAddress, CellRange, CellRect, FixedOutputControlGeometry,
+  VmlPictureAnchorGrid, XLSX_MAX_COLUMN, XLSX_MAX_ROW,
+};
+use crate::pptx::chart::excel_chart::{RadialLayoutHost, WorksheetCategoryLayout};
+use crate::pptx::chart::{
+  CartesianChartGroupDecorationStyle, ChartBoxStyle, ChartFrame, ChartLayoutProfile,
+  ChartTitleParagraphStyle, ChartTitleRichStyle, ClusteredColumnStyle, ExcelChartPrintSamples,
+  RadialChartDecoration, RadialChartStyle, WorksheetChartPrint, WorksheetPlotSurface, excel_3d,
+  excel_chart, excel_date_line, lower_clustered_column_chart_with_title_paint,
+  lower_radial_chart_with_overlays, solid_chart_shape_style, worksheet_3d,
+};
+use crate::pptx::drawingml::color::{
+  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbHexColor, SchemeColor,
+};
 use crate::pptx::drawingml::fill::FillKind;
-use crate::pptx::drawingml::line::LineFill;
+use crate::pptx::drawingml::line::{LineFill, LineProperties};
 
 const XLSX_HEADER_FOOTER_LINE_HEIGHT_PT: f32 = 12.0;
+const XLSX_CLASSIC_CHART_BORDER: RgbColor = RgbColor {
+  r: 0x86,
+  g: 0x86,
+  b: 0x86,
+};
+const XLSX_CHART_FRAME_PLACEHOLDER: RgbColor = RgbColor {
+  r: 0x89,
+  g: 0x89,
+  b: 0x89,
+};
 // Excel's fixed-output frame for header/footer sections whose
 // alignWithMargins flag is false. The immutable 45540 classic/form PDFs keep
 // this 0.75in frame across sheet margins of 0, 0.25, 0.5, and 0.75in; the
@@ -60,41 +105,36 @@ const XLSX_UNALIGNED_HEADER_FOOTER_INSET_PT: f32 = 0.75 * crate::units::POINTS_P
 // side plus one gridline pixel. Use the two 96dpi pixels as the text inset;
 // this is distinct from Calc's 20-twip SvxMarginItem implementation detail.
 const XLSX_CELL_TEXT_INSET_PT: f32 = 2.0 * crate::units::POINTS_PER_CSS_PIXEL;
-const XLSX_GRID_LINE_WIDTH_PT: f32 = 0.25;
+const XLSX_PRINTER_TEXT_EDGE_RESERVE_DOTS: usize = 3;
+const XLSX_GRID_DOT_PT: f32 = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+const XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT: f32 = 8.0 * XLSX_GRID_DOT_PT;
+const WORKSHEET_MINIMUM_LEADING_MARGIN_PT: f32 =
+  WORKSHEET_MINIMUM_LEADING_MARGIN_DOTS as f32 * XLSX_GRID_DOT_PT;
 // Excel emits an authored DrawingML `a:ln w="0"` as a printable hairline
 // rather than suppressing the line. The Office reference PDF records that
 // device hairline as 0.14pt.
-const XLSX_CHART_HAIRLINE_WIDTH_PT: f32 = 0.14;
-// Microsoft Excel fixed-output evidence from the Open XML SDK `Youtube.xlsx`
-// and `Bing.xlsx` WebExtension fixtures: the 96x96 fallback bitmap represents
-// a 16x16 logical-pixel add-in placeholder. Excel centers it in the content
-// anchor and prints it at 11.52pt.
-const XLSX_WEB_EXTENSION_PLACEHOLDER_SIZE_PT: f32 = 11.52;
-const XLSX_WEB_EXTENSION_PLACEHOLDER_RASTER_PX: u32 = 31;
-// Excel's content-add-in host canvas is offset from the worksheet cell grid
-// by one 96dpi pixel horizontally and one-and-a-half pixels vertically. Both
-// independent Office fixed outputs place the centered placeholder at exactly
-// [404.16, 520.80, 415.68, 532.32] for the shared fixture anchor.
-const XLSX_WEB_EXTENSION_HOST_OFFSET_X_PT: f32 = -units::POINTS_PER_CSS_PIXEL;
-const XLSX_WEB_EXTENSION_HOST_OFFSET_Y_PT: f32 = 1.5 * units::POINTS_PER_CSS_PIXEL;
-
+const XLSX_DRAWINGML_HAIRLINE_WIDTH_PT: f32 = 0.14;
 #[derive(Clone, Copy, Debug)]
 struct ChartTextClipSlack {
   left_em: f32,
   right_em: f32,
+  clip_vertically: bool,
 }
 
 const DEFAULT_CHART_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
   left_em: 0.5,
   right_em: 0.5,
+  clip_vertically: false,
 };
+const DATA_BAR_PRINTER_INSET_PT: f32 =
+  8.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
 // Excel 16 retains a histogram category text object on both worksheet pages
 // when its centered category slot straddles the horizontal page boundary.
 // SimpleHistogram.xlsx needs one additional tenth of an em on the continuation
 // page; the paint clip still prevents glyph ink from escaping the page.
 const CHARTEX_HISTOGRAM_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
   left_em: 0.6,
-  right_em: 0.5,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Excel retains a waterfall legend label in the continuation-page PDF text
 // layer even when its complete glyph ink falls just outside the printable
@@ -103,50 +143,75 @@ const CHARTEX_HISTOGRAM_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack
 // from becoming visible.
 const CHARTEX_WATERFALL_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
   left_em: 1.0,
-  right_em: 0.5,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Office emits an automatic Pareto legend resource and its ordinal as separate
 // text runs. At a page boundary the 0.3em band retains the ordinal run while
 // leaving the preceding localized resource on the marker's page.
 const CHARTEX_PARETO_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
   left_em: 0.3,
-  right_em: 0.5,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 const INDEXED_SCATTER_TITLE_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
-  left_em: 0.5,
   right_em: 0.0,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Microsoft Excel 365 fixed output for `tdf122915.xlsx` retains a data-label
 // text object whose 10pt origin is 6.854pt beyond the worksheet page clip.
 // The paint clip still hides the glyph ink; this slack only preserves the PDF
 // text-layer object for the matching explicit-title indexed-scatter profile.
 const EXPLICIT_TITLE_INDEXED_SCATTER_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
-  left_em: 0.5,
   right_em: 0.7,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Excel's modern single-series scatter profile retains the terminal x-axis
 // tick on both worksheet pages when its 9pt text origin is 6.45pt beyond the
 // logical clip. Keep the three-quarter-em boundary band attached to the same
 // derived-title profile that owns this chart's plot and label geometry.
 const MODERN_DERIVED_TITLE_SCATTER_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
-  left_em: 0.5,
   right_em: 0.75,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Office fixed-output evidence from `ser_labels.xlsx` and `tdf134553.xlsx`:
 // a separate data-label field whose origin is just beyond a worksheet page
 // clip remains in the PDF text layer.
 const MULTICOMPONENT_DATA_LABEL_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
-  left_em: 0.5,
   right_em: 0.6,
+  ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 
 #[derive(Clone, Copy, Debug)]
 struct CalcCellOutputArea {
   align_rect: CellRect,
   fit_width_pt: f32,
+  indent_width_pt: f32,
   clip_rect: CellRect,
   left_clip_pt: f32,
   right_clip_pt: f32,
+}
+
+enum CalcCellText<'a> {
+  Text(Cow<'a, str>),
+  OverflowReplacement {
+    text: String,
+    format: Option<NumberFormatHashPlacement>,
+  },
+}
+
+impl AsRef<str> for CalcCellText<'_> {
+  fn as_ref(&self) -> &str {
+    match self {
+      Self::Text(text) => text,
+      Self::OverflowReplacement { text, .. } => text,
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+struct NumberFormatHashPlacement {
+  slots: usize,
+  leading_spaces: usize,
+  advance_pt: f32,
 }
 
 pub(crate) fn lower_to_layout_document(
@@ -159,6 +224,7 @@ pub(crate) fn lower_to_layout_document(
   // continuation page repeats the same work thousands of times.
   let mut text_metrics = TextMetrics::new();
   let print_document = CalcPrintDocument::from_import(import);
+  let shape_raster_scales = WorksheetShapeRasterScales::from_pages(&print_document.pages);
   let debug_records = if options.diagnostics.collect_debug_records {
     print_document
       .pages
@@ -179,6 +245,7 @@ pub(crate) fn lower_to_layout_document(
         setup,
         &mut text_metrics,
         options.fixed_output_raster_dpi,
+        &shape_raster_scales,
       ),
     )
   }));
@@ -236,7 +303,7 @@ fn xlsx_print_page_debug_record(
     },
     common::DebugProperty {
       name: "pagination_paper_scale_percent".into(),
-      value: common::DebugValue::Integer(i64::from(page.pagination_paper_scale_percent)),
+      value: common::DebugValue::Integer(100),
     },
     common::DebugProperty {
       name: "drawing_anchors".into(),
@@ -422,7 +489,14 @@ fn print_page_items(
   page: &CalcPrintPage<'_>,
   setup: PageSetup,
 ) -> Vec<PageItem> {
-  print_page_items_with_metrics(import, page, setup, &mut TextMetrics::new(), None)
+  print_page_items_with_metrics(
+    import,
+    page,
+    setup,
+    &mut TextMetrics::new(),
+    None,
+    &WorksheetShapeRasterScales::default(),
+  )
 }
 
 fn print_page_items_with_metrics(
@@ -431,27 +505,17 @@ fn print_page_items_with_metrics(
   setup: PageSetup,
   text_metrics: &mut TextMetrics,
   fixed_output_raster_dpi: Option<u32>,
+  shape_raster_scales: &WorksheetShapeRasterScales<'_>,
 ) -> Vec<PageItem> {
   let mut items = Vec::new();
-  let raster_dpi = fixed_output_raster_dpi.unwrap_or(units::OFFICE_FIXED_OUTPUT_RASTER_DPI as u32);
+  let raster_dpi = fixed_output_raster_dpi
+    .filter(|&dpi| dpi > 0)
+    .unwrap_or(units::OFFICE_FIXED_OUTPUT_RASTER_DPI as u32);
   // Keep the authored worksheet zoom and paper mapping separate in the
   // model; Excel truncates their composed content percentage at the output
   // device before both grid placement and font realization.
   let zoom_scale = fixed_output_content_scale(page.zoom, page.paper_scale_percent);
-  let heading_width = if page.page_settings.print_headings {
-    page
-      .sheet
-      .fixed_output_column_range_width_pt(1, 1, zoom_scale)
-  } else {
-    0.0
-  };
-  let heading_height = if page.page_settings.print_headings {
-    page
-      .sheet
-      .fixed_output_row_range_height_pt(1, 1, zoom_scale)
-  } else {
-    0.0
-  };
+  let (heading_width, heading_height) = page.heading_size_pt;
   let repeat_width = effective_repeated_columns(page)
     .map(|range| {
       page
@@ -472,76 +536,139 @@ fn print_page_items_with_metrics(
     .area
     .map(|area| page.sheet.fixed_output_range_rect(area, zoom_scale))
     .map_or((0.0, 0.0), |rect| (rect.width_pt, rect.height_pt));
-  // On a portrait worksheet's short paper axis, Excel centers the realized
-  // printer grid. Native zoom/margin controls retain that distance when the
-  // Letter canvas maps onto A4. The mapped long axis (landscape) and
-  // chartsheets retain their separate pre-mapping centering distance.
-  let paper_scale = page.paper_scale_percent as f32 / 100.0;
-  let centering_scale = page.zoom as f32 / 100.0;
-  let center_realized_grid = page.sheet.sheet_type == super::worksheet::SheetType::Worksheet
-    && page.page_settings.orientation != Some(x::OrientationValues::Landscape);
-  let (centering_width, centering_output_scale) = if !page.page_settings.horizontal_centered {
-    (0.0, 1.0)
-  } else if center_realized_grid {
-    (heading_width + repeat_width + area_size.0, 1.0)
+  let chartsheet = page.sheet.sheet_type == super::worksheet::SheetType::Chartsheet;
+  let (sheet_origin_x, sheet_origin_y) = if chartsheet {
+    page
+      .page_settings
+      .fixed_output_chartsheet_origin_pt(page.paper_mapping_settings)
+  } else {
+    page
+      .page_settings
+      .fixed_output_body_origin_pt_with_reference(
+        page.paper_scale_percent,
+        page.paper_mapping_settings,
+      )
+  };
+  let right_to_left = page.sheet.right_to_left();
+  let worksheet = page.sheet.sheet_type == super::worksheet::SheetType::Worksheet;
+  // Office's 0–22 dot margin controls clamp the printed grid and drawings
+  // at the leading side, including centered and mirrored worksheets.
+  // Header and footer positions still use their authored horizontal margins.
+  let (left_margin, right_margin, body_sheet_origin_x) = if !worksheet {
+    (setup.margin_left_pt, setup.margin_right_pt, sheet_origin_x)
+  } else if right_to_left {
+    (
+      setup.margin_left_pt,
+      setup
+        .margin_right_pt
+        .max(WORKSHEET_MINIMUM_LEADING_MARGIN_PT),
+      sheet_origin_x,
+    )
   } else {
     (
-      heading_width / paper_scale
-        + effective_repeated_columns(page).map_or(0.0, |range| {
-          page
-            .sheet
-            .fixed_output_centering_width_pt(range, centering_scale)
-        })
-        + page.area.map_or(0.0, |range| {
-          page
-            .sheet
-            .fixed_output_centering_width_pt(range, centering_scale)
-        }),
-      paper_scale,
+      setup
+        .margin_left_pt
+        .max(WORKSHEET_MINIMUM_LEADING_MARGIN_PT),
+      setup.margin_right_pt,
+      sheet_origin_x.max(WORKSHEET_MINIMUM_LEADING_MARGIN_PT),
     )
   };
-  let horizontal_centering = if page.page_settings.horizontal_centered {
-    calc_axis_centering_offset(
-      true,
-      setup.width_pt
-        - units::quantize_points_to_office_print_grid(setup.margin_left_pt)
-        - units::quantize_points_to_office_print_grid(setup.margin_right_pt),
-      centering_width,
-    )
+  // Excel truncates both physical margins to printer dots before dividing
+  // the free space on a centered worksheet. Starting the centered grid
+  // from those same margins preserves which side receives an odd dot.
+  let (left_margin, right_margin, body_sheet_origin_x) =
+    if worksheet && page.page_settings.horizontal_centered {
+      let (left, right) = fixed_output_device::printer_page_origin(left_margin, right_margin);
+      let origin = fixed_output_device::printer_page_offset_pt(body_sheet_origin_x);
+      (left, right, origin)
+    } else {
+      (left_margin, right_margin, body_sheet_origin_x)
+    };
+  let drawing_sheet_origin_y = if worksheet && page.page_settings.vertical_centered {
+    fixed_output_device::printer_page_offset_pt(sheet_origin_y)
   } else {
-    0.0
+    sheet_origin_y
   };
+  let body_sheet_origin_y = if worksheet {
+    page
+      .page_settings
+      .fixed_output_grid_top_pt(drawing_sheet_origin_y)
+  } else {
+    drawing_sheet_origin_y
+  };
+  let body_width = repeat_width + area_size.0;
   let horizontal_centering = if page.page_settings.horizontal_centered {
+    let landscape = page.page_settings.orientation == Some(x::OrientationValues::Landscape);
+    let center_landscape_grid = worksheet && landscape && !right_to_left;
+    let (width, scale) = if worksheet && (!landscape || center_landscape_grid) {
+      (heading_width + body_width, 1.0)
+    } else {
+      let paper_scale = page.paper_scale_percent as f32 / 100.0;
+      let worksheet_scale = page.zoom as f32 / 100.0;
+      let width = |range| {
+        page
+          .sheet
+          .fixed_output_centering_width_pt(range, worksheet_scale)
+      };
+      (
+        heading_width / paper_scale
+          + effective_repeated_columns(page).map_or(0.0, width)
+          + page.area.map_or(0.0, width),
+        paper_scale,
+      )
+    };
+    // A landscape worksheet centers its realized column grid between the
+    // mapped leading origin and the physical trailing margin. The drawing
+    // clip adds eight dots to that grid before paint, so its independently
+    // measured centering offset is four dots from the clip's center.
+    let leading = if center_landscape_grid {
+      body_sheet_origin_x
+    } else {
+      left_margin
+    };
+    let (leading, trailing) = if worksheet {
+      (leading, right_margin)
+    } else {
+      (
+        units::quantize_points_to_office_print_grid(leading),
+        units::quantize_points_to_office_print_grid(right_margin),
+      )
+    };
+    let offset = calc_axis_centering_offset(true, setup.width_pt - leading - trailing, width);
     page
       .sheet
-      .fixed_output_centering_offset_pt(horizontal_centering * centering_output_scale)
+      .fixed_output_centering_offset_pt(offset * scale, center_landscape_grid)
   } else {
     0.0
   };
-  let vertical_centering = calc_axis_centering_offset(
-    page.page_settings.vertical_centered,
-    setup.height_pt - setup.margin_top_pt - setup.margin_bottom_pt,
-    heading_height + repeat_height + area_size.1,
-  );
-  let right_to_left = sheet_right_to_left(page.sheet);
-  let body_width = repeat_width + area_size.0;
+  let vertical_centering = if page.page_settings.vertical_centered {
+    let height = heading_height + repeat_height + area_size.1;
+    if page.sheet.sheet_type == super::worksheet::SheetType::Worksheet {
+      // The mapped origin already consumes part of the printable height.
+      // Center the cell grid in the remaining span, including the paint inset
+      // on both edges. GraphPaper's Letter-to-A4 and asymmetric A4 controls
+      // distinguish the mapped origin and the inset independently.
+      let available = setup.height_pt
+        - body_sheet_origin_y
+        - fixed_output_device::printer_page_offset_pt(setup.margin_bottom_pt);
+      let offset = calc_axis_centering_offset(true, available, height);
+      page.sheet.fixed_output_centering_offset_pt(offset, true)
+    } else {
+      calc_axis_centering_offset(
+        true,
+        setup.height_pt - setup.margin_top_pt - setup.margin_bottom_pt,
+        height,
+      )
+    }
+  } else {
+    0.0
+  };
   let body_origin_x = if right_to_left {
     // Mirrored worksheets remain anchored to the physical right margin;
     // paper scaling changes column extents, not that page-edge reference.
-    setup.width_pt - setup.margin_right_pt - horizontal_centering - heading_width - body_width
+    setup.width_pt - right_margin - horizontal_centering - heading_width - body_width
   } else {
-    (if page.sheet.sheet_type == super::worksheet::SheetType::Chartsheet {
-      page.page_settings.fixed_output_chartsheet_origin_pt().0
-    } else {
-      page
-        .page_settings
-        .fixed_output_body_origin_pt_with_reference(
-          page.paper_scale_percent,
-          page.paper_mapping_settings,
-        )
-        .0
-    }) + horizontal_centering
-      + heading_width
+    body_sheet_origin_x + horizontal_centering + heading_width
   };
   let repeated_origin_x = if right_to_left {
     body_origin_x + area_size.0
@@ -553,46 +680,71 @@ fn print_page_items_with_metrics(
   } else {
     body_origin_x + repeat_width
   };
-  let body_origin_y = if page.sheet.sheet_type == super::worksheet::SheetType::Chartsheet {
-    page.page_settings.fixed_output_chartsheet_origin_pt().1
-  } else {
-    page
-      .page_settings
-      .fixed_output_body_origin_pt_with_reference(
-        page.paper_scale_percent,
-        page.paper_mapping_settings,
-      )
-      .1
-  } + vertical_centering
-    + heading_height;
+  let body_origin_y = body_sheet_origin_y + vertical_centering + heading_height;
   let physical_page = CellRect {
     x_pt: 0.0,
     y_pt: 0.0,
     width_pt: setup.width_pt,
     height_pt: setup.height_pt,
   };
+  let printable_width = (setup.width_pt
+    - right_margin
+    - if right_to_left {
+      left_margin
+    } else {
+      body_sheet_origin_x
+    }
+    - heading_width)
+    .max(0.0);
+  // A column wider than one page gets its own page slice. Excel gives that
+  // column the printable width for cell paint and edit layout on the slice.
+  let fill_width = if worksheet && page.area.is_some_and(|area| area.start.col == area.end.col) {
+    body_width.min(printable_width)
+  } else {
+    body_width
+  };
   let fill_page = CellRect {
-    x_pt: body_origin_x,
+    x_pt: if right_to_left {
+      body_origin_x + (body_width - fill_width)
+    } else {
+      body_origin_x
+    },
     y_pt: body_origin_y,
-    width_pt: body_width,
+    width_pt: fill_width,
     height_pt: repeat_height + area_size.1,
+  };
+  let body_layout = CellAreaRenderLayout {
+    origin_x_pt: main_origin_x,
+    origin_y_pt: body_origin_y + repeat_height,
+    zoom_scale,
+    printable_width_pt: printable_width,
+    physical_page,
+    fill_page,
+    camera_device: None,
   };
   // ECMA-376 §18.3.1.46 defines these as the printed page header and
   // footer. Keep the PDF content stream in the same semantic order exposed
   // by Microsoft Office fixed output: header, sheet body, then footer.
-  render_header_or_footer(
-    &mut items,
-    HeaderFooterRenderContext {
-      page,
+  let header_footer = HeaderFooterRenderContext {
+    page,
+    setup,
+    horizontal_edges: header_footer_horizontal_edges(
       setup,
-      content_scale: zoom_scale,
-      header: true,
-      styles: &import.styles,
-      source_file_name: import.source_file_name.as_deref(),
-      field_update_datetime: import.field_update_datetime,
-    },
-    text_metrics,
-  );
+      if chartsheet {
+        setup.margin_left_pt
+      } else {
+        sheet_origin_x
+      },
+      page.page_settings.header_footer.align_with_margins,
+    ),
+    content_scale: zoom_scale,
+    header: true,
+    styles: &import.styles,
+    source_file_name: import.source_file_name.as_deref(),
+    source_file_directory: import.source_file_directory.as_deref(),
+    field_update_datetime: import.field_update_datetime,
+  };
+  render_header_or_footer(&mut items, header_footer, text_metrics);
 
   if let Some(area) = repeat_corner_for_page(page) {
     render_cell_area(
@@ -604,9 +756,7 @@ fn print_page_items_with_metrics(
       CellAreaRenderLayout {
         origin_x_pt: repeated_origin_x,
         origin_y_pt: body_origin_y,
-        zoom_scale,
-        physical_page,
-        fill_page,
+        ..body_layout
       },
       text_metrics,
     );
@@ -619,11 +769,8 @@ fn print_page_items_with_metrics(
       &page.repeated_row_cells,
       area,
       CellAreaRenderLayout {
-        origin_x_pt: main_origin_x,
         origin_y_pt: body_origin_y,
-        zoom_scale,
-        physical_page,
-        fill_page,
+        ..body_layout
       },
       text_metrics,
     );
@@ -637,10 +784,7 @@ fn print_page_items_with_metrics(
       area,
       CellAreaRenderLayout {
         origin_x_pt: repeated_origin_x,
-        origin_y_pt: body_origin_y + repeat_height,
-        zoom_scale,
-        physical_page,
-        fill_page,
+        ..body_layout
       },
       text_metrics,
     );
@@ -652,103 +796,108 @@ fn print_page_items_with_metrics(
       page,
       &page.cells,
       area,
-      CellAreaRenderLayout {
-        origin_x_pt: main_origin_x,
-        origin_y_pt: body_origin_y + repeat_height,
-        zoom_scale,
-        physical_page,
-        fill_page,
-      },
+      body_layout,
       text_metrics,
     );
     if page.page_settings.print_headings {
-      render_headings(
+      let headings_start = items.len();
+      print_headings::render(
         &mut items,
         page,
         area,
-        HeadingRenderLayout {
-          row_header_x_pt: if right_to_left {
-            body_origin_x + body_width
-          } else {
-            setup.margin_left_pt
-          },
-          row_header_y_pt: body_origin_y + repeat_height,
-          col_header_x_pt: main_origin_x,
-          col_header_y_pt: body_origin_y - heading_height,
-          zoom_scale,
-        },
+        fill_page,
+        physical_page,
+        import.styles.default_font_text_style(),
+        text_metrics,
+      );
+      fixed_output_device::replay_cell_paint(
+        &mut items[headings_start..],
+        body_layout.paint_device(),
+        text_metrics,
       );
     }
   }
 
-  if let Some(area) = repeat_corner_for_page(page) {
-    push_print_drawing_area(
-      &mut items,
-      import,
-      page,
-      setup,
-      DrawingAreaRenderLayout {
-        area: Some(area),
-        origin_x_pt: repeated_origin_x,
-        origin_y_pt: body_origin_y,
-        zoom_scale,
-        raster_dpi,
-      },
-    );
-  }
-  if let Some(area) = repeat_columns_for_page(page) {
-    push_print_drawing_area(
-      &mut items,
-      import,
-      page,
-      setup,
-      DrawingAreaRenderLayout {
-        area: Some(area),
-        origin_x_pt: repeated_origin_x,
-        origin_y_pt: body_origin_y + repeat_height,
-        zoom_scale,
-        raster_dpi,
-      },
-    );
-  }
-  if let Some(area) = repeat_rows_for_page(page) {
-    push_print_drawing_area(
-      &mut items,
-      import,
-      page,
-      setup,
-      DrawingAreaRenderLayout {
-        area: Some(area),
-        origin_x_pt: main_origin_x,
-        origin_y_pt: body_origin_y,
-        zoom_scale,
-        raster_dpi,
-      },
-    );
-  }
-  push_print_drawing_area(
-    &mut items,
-    import,
-    page,
-    setup,
-    DrawingAreaRenderLayout {
+  // Excel's draft setting suppresses the drawing layer after pagination.
+  if !page.page_settings.draft {
+    let drawing_origin_y = drawing_sheet_origin_y + vertical_centering + heading_height;
+    let body = DrawingAreaRenderLayout {
       area: page.area,
       origin_x_pt: main_origin_x,
-      origin_y_pt: body_origin_y + repeat_height,
+      origin_y_pt: drawing_origin_y + repeat_height,
       zoom_scale,
       raster_dpi,
-    },
-  );
+      body_width_limit_pt: (printable_width - repeat_width).max(0.0),
+    };
+    let repeated_areas = [
+      (
+        repeat_corner_for_page(page),
+        repeated_origin_x,
+        drawing_origin_y,
+      ),
+      (
+        repeat_columns_for_page(page),
+        repeated_origin_x,
+        body.origin_y_pt,
+      ),
+      (repeat_rows_for_page(page), main_origin_x, drawing_origin_y),
+    ];
+    for (area, origin_x_pt, origin_y_pt) in repeated_areas {
+      if let Some(area) = area {
+        push_print_drawing_area(
+          &mut items,
+          import,
+          page,
+          setup,
+          DrawingAreaRenderLayout {
+            area: Some(area),
+            origin_x_pt,
+            origin_y_pt,
+            ..body
+          },
+          shape_raster_scales,
+          text_metrics,
+        );
+      }
+    }
+    push_print_drawing_area(
+      &mut items,
+      import,
+      page,
+      setup,
+      body,
+      shape_raster_scales,
+      text_metrics,
+    );
+
+    if page.area.is_some()
+      && (page.page_settings.print_grid_lines || page.page_settings.print_headings)
+    {
+      // Excel paints the outer frame over the drawing layer, including when
+      // a picture covers the entire visible range on a continuation page.
+      let frame_start = items.len();
+      render_print_grid_frame(
+        &mut items,
+        CellRect {
+          x_pt: fill_page.x_pt - if right_to_left { 0.0 } else { heading_width },
+          y_pt: fill_page.y_pt - heading_height,
+          width_pt: fill_page.width_pt + heading_width,
+          height_pt: fill_page.height_pt + heading_height,
+        },
+        physical_page,
+      );
+      fixed_output_device::replay_cell_paint(
+        &mut items[frame_start..],
+        body_layout.paint_device(),
+        text_metrics,
+      );
+    }
+  }
   render_header_or_footer(
     &mut items,
     HeaderFooterRenderContext {
-      page,
-      setup,
-      content_scale: zoom_scale,
       header: false,
-      styles: &import.styles,
-      source_file_name: import.source_file_name.as_deref(),
-      field_update_datetime: import.field_update_datetime,
+      ..header_footer
     },
     text_metrics,
   );
@@ -762,15 +911,203 @@ struct DrawingAreaRenderLayout {
   origin_y_pt: f32,
   zoom_scale: f32,
   raster_dpi: u32,
+  body_width_limit_pt: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ClippedDrawingColumn {
+  index: u32,
+  right_pt: f32,
+  excess_pt: f32,
+}
+
+impl ClippedDrawingColumn {
+  fn marker_x_pt(self, marker: &super::drawing::DrawingMarkerModel, x_pt: f32, scale: f32) -> f32 {
+    match u32::try_from(marker.column)
+      .ok()
+      .and_then(|col| col.checked_add(1))
+    {
+      Some(col) if col == self.index => {
+        // Bound the whole marker and recover its authored subpixel
+        // remainder before allocating the resized image samples.
+        let fraction =
+          super::worksheet::drawing_marker_fraction_pt(marker.column_offset_emu, scale);
+        x_pt.min(self.right_pt + fraction)
+      }
+      Some(col) if col > self.index => x_pt - self.excess_pt,
+      _ => x_pt,
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct XlsxPictureOutputProfile {
+struct XlsxDrawingOutputProfile {
+  page_size: common::Size,
+  clip: common::Rect,
+  text_ink: Option<KurboRect>,
   zoom_scale: f32,
   raster_dpi: u32,
+  black_and_white: bool,
+}
+
+#[derive(Default)]
+struct WorksheetShapeRasterScales<'a> {
+  by_extent: HashMap<(i64, i64), Vec<(&'a super::drawing::DrawingObjectModel, f32)>>,
+  checkbox_extents: HashMap<CheckboxBitmapSource, (u64, u64)>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct CheckboxBitmapSource {
+  width_px: u32,
+  height_px: u32,
+  painter_height_px: u32,
+  state: i64,
+}
+
+impl CheckboxBitmapSource {
+  fn new(
+    shape: &super::object_resources::VmlShapeModel,
+    geometry: FixedOutputControlGeometry,
+  ) -> Option<Self> {
+    let state = shape.checked.unwrap_or(0);
+    (0..=2).contains(&state).then_some(Self {
+      width_px: geometry.source_width_px,
+      height_px: geometry.source_height_px,
+      painter_height_px: geometry.painter_height_px,
+      state,
+    })
+  }
+}
+
+impl<'a> WorksheetShapeRasterScales<'a> {
+  fn from_pages(pages: &[CalcPrintPage<'a>]) -> Self {
+    let mut result = Self::default();
+    for sheet_pages in pages.chunk_by(|left, right| std::ptr::eq(left.sheet, right.sheet)) {
+      let page = &sheet_pages[0];
+      let scale = fixed_output_content_scale(page.zoom, page.paper_scale_percent);
+      result.collect_checkbox_extents(sheet_pages, scale);
+      if !sheet_pages.iter().any(|page| page.drawing_anchor_count > 0) {
+        continue;
+      }
+      let scale = scale.min(1.0);
+      for anchor in page
+        .sheet
+        .resources
+        .drawings
+        .iter()
+        .flat_map(|drawing| &drawing.anchors)
+      {
+        if !anchor.prints_with_sheet() {
+          continue;
+        }
+        let object = &anchor.object;
+        if let Some(extent) = Self::authored_extent(object) {
+          let shapes = result.by_extent.entry(extent).or_default();
+          if let Some((_, maximum)) = shapes
+            .iter_mut()
+            .find(|(other, _)| Self::same_geometry(other, object))
+          {
+            *maximum = (*maximum).max(scale);
+          } else {
+            shapes.push((object, scale));
+          }
+        }
+      }
+    }
+    result
+  }
+
+  fn collect_checkbox_extents(&mut self, pages: &[CalcPrintPage<'_>], scale: f32) {
+    let sheet = pages[0].sheet;
+    for shape in sheet
+      .resources
+      .object_resources
+      .vml_drawings
+      .iter()
+      .flat_map(|drawing| &drawing.shapes)
+    {
+      if shape.image_relationship_id.is_some()
+        || !sheet.vml_shape_prints_with_sheet(shape)
+        || legacy_vml_form_control_kind(sheet, shape) != Some(LegacyVmlFormControlKind::Checkbox)
+        || !pages
+          .iter()
+          .any(|page| vml_shape_intersects_area(sheet, page.area, shape))
+      {
+        continue;
+      }
+      let Some(geometry) = sheet.fixed_output_control_geometry(shape, scale) else {
+        continue;
+      };
+      let Some(source) = CheckboxBitmapSource::new(shape, geometry) else {
+        continue;
+      };
+      // Office can share the resized source across controls with identical
+      // printer pixels and different projected extents. Its shared image
+      // retains the resolution required by the larger placement.
+      let (width, height) = geometry.extent_hundredths_px;
+      self
+        .checkbox_extents
+        .entry(source)
+        .and_modify(|extent| *extent = (extent.0.max(width), extent.1.max(height)))
+        .or_insert((width, height));
+    }
+  }
+
+  fn authored_extent(object: &super::drawing::DrawingObjectModel) -> Option<(i64, i64)> {
+    (object.kind == super::drawing::DrawingObjectKind::Shape
+      && object.scene3d.is_some()
+      && object
+        .shape3d
+        .as_ref()
+        .is_some_and(|shape| shape.bevel_top.is_some())
+      && object.rotation_deg == 0.0)
+      .then_some(object.transform_extent_emu)
+      .flatten()
+  }
+
+  fn same_geometry(
+    left: &super::drawing::DrawingObjectModel,
+    right: &super::drawing::DrawingObjectModel,
+  ) -> bool {
+    left.geometry == right.geometry
+      && left.scene3d == right.scene3d
+      && left.shape3d == right.shape3d
+  }
+
+  fn preferred(&self, object: &super::drawing::DrawingObjectModel, current: f32) -> f32 {
+    Self::authored_extent(object)
+      .and_then(|extent| self.by_extent.get(&extent))
+      .and_then(|scales| {
+        scales
+          .iter()
+          .find(|(other, _)| Self::same_geometry(other, object))
+      })
+      .map_or(current, |(_, scale)| current.max(*scale))
+  }
 }
 
 impl DrawingAreaRenderLayout {
+  fn clipped_body_column(self, page: &CalcPrintPage<'_>) -> Option<ClippedDrawingColumn> {
+    let area = self.area.filter(|&area| {
+      page.area == Some(area)
+        && area.start.col == area.end.col
+        && page.sheet.uses_printer_column_pagination()
+    })?;
+    let width_pt = self.area_width(page);
+    let excess_pt = width_pt - self.body_width_limit_pt;
+    if self.body_width_limit_pt <= 0.0 || excess_pt <= XLSX_GRID_DOT_PT / 2.0 {
+      return None;
+    }
+    let left_pt = page
+      .sheet
+      .fixed_output_column_offset_pt(area.start.col, self.zoom_scale);
+    Some(ClippedDrawingColumn {
+      index: area.start.col,
+      right_pt: left_pt + self.body_width_limit_pt,
+      excess_pt,
+    })
+  }
+
   fn page_transform(self, page: &CalcPrintPage<'_>) -> SheetPageTransform {
     let source = self
       .area
@@ -780,23 +1117,26 @@ impl DrawingAreaRenderLayout {
       .with_horizontal_order(
         self.origin_x_pt,
         self.area_width(page),
-        sheet_right_to_left(page.sheet),
+        page.sheet.right_to_left(),
       )
   }
 
-  fn fixed_output_drawing_page_transform(self, page: &CalcPrintPage<'_>) -> SheetPageTransform {
-    let printer_picture_grid = page.sheet.uses_fixed_output_picture_marker_grid();
+  fn fixed_output_drawing_page_transform(
+    self,
+    page: &CalcPrintPage<'_>,
+    printer_drawing_grid: bool,
+  ) -> SheetPageTransform {
     let source = self.area.map_or_else(CellRect::default, |area| {
       let logical = page.sheet.range_rect(area);
       CellRect {
-        x_pt: if printer_picture_grid {
+        x_pt: if printer_drawing_grid {
           page
             .sheet
             .fixed_output_column_offset_pt(area.start.col, self.zoom_scale)
         } else {
           logical.x_pt * self.zoom_scale
         },
-        y_pt: if printer_picture_grid {
+        y_pt: if printer_drawing_grid {
           page
             .sheet
             .fixed_output_row_offset_pt(area.start.row, self.zoom_scale)
@@ -808,8 +1148,8 @@ impl DrawingAreaRenderLayout {
         ..CellRect::default()
       }
     });
-    let (origin_x_pt, origin_y_pt) = if printer_picture_grid {
-      fixed_output_device::printer_picture_page_origin(self.origin_x_pt, self.origin_y_pt)
+    let (origin_x_pt, origin_y_pt) = if printer_drawing_grid {
+      fixed_output_device::printer_page_origin(self.origin_x_pt, self.origin_y_pt)
     } else {
       (self.origin_x_pt, self.origin_y_pt)
     };
@@ -818,7 +1158,7 @@ impl DrawingAreaRenderLayout {
     SheetPageTransform::new(origin_x_pt, origin_y_pt, 1.0, source).with_horizontal_order(
       origin_x_pt,
       self.area_width(page),
-      sheet_right_to_left(page.sheet),
+      page.sheet.right_to_left(),
     )
   }
 
@@ -854,11 +1194,22 @@ impl DrawingAreaRenderLayout {
       },
       |area| {
         let rect = page.sheet.fixed_output_range_rect(area, self.zoom_scale);
+        // Printed gridlines occupy the outer eight-dot band themselves.
+        // Without a printed grid, the drawing clip includes that band.
+        let trailing_band = if page.page_settings.print_grid_lines {
+          0.0
+        } else {
+          8.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
+        };
         CellRect {
           x_pt: self.origin_x_pt,
           y_pt: self.origin_y_pt,
-          width_pt: rect.width_pt,
-          height_pt: rect.height_pt,
+          width_pt: if self.clipped_body_column(page).is_some() {
+            self.body_width_limit_pt
+          } else {
+            rect.width_pt
+          } + trailing_band,
+          height_pt: rect.height_pt + trailing_band,
         }
       },
     )
@@ -871,13 +1222,47 @@ fn push_print_drawing_area(
   page: &CalcPrintPage<'_>,
   setup: PageSetup,
   layout: DrawingAreaRenderLayout,
+  shape_raster_scales: &WorksheetShapeRasterScales<'_>,
+  text_metrics: &mut TextMetrics,
 ) {
-  let mut drawing_items = print_page_drawingml_items(import, page, setup, layout);
-  drawing_items.extend(print_page_vml_image_items(page, layout));
-  drawing_items.extend(print_page_vml_shape_items(page, layout));
+  let clip = layout.clip_rect(page, setup);
+  let mut drawing_items = print_page_drawingml_items(
+    import,
+    page,
+    setup,
+    layout,
+    clip,
+    shape_raster_scales,
+    text_metrics,
+  );
+  sparkline::push_print_area(&mut drawing_items, import, page, layout, setup);
+  let vml_images_start = drawing_items.len();
+  drawing_items.extend(print_page_vml_image_items(page, layout, clip));
+  let vml_shapes_start = drawing_items.len();
+  drawing_items.extend(print_page_vml_shape_items(
+    import,
+    page,
+    layout,
+    shape_raster_scales,
+  ));
+  let vml_text_start = drawing_items.len();
   drawing_items.extend(print_page_vml_text_items(page, layout));
   if drawing_items.is_empty() {
     return;
+  }
+  if page.page_settings.black_and_white {
+    monochrome::paint_drawing(
+      &mut drawing_items[vml_images_start..vml_shapes_start],
+      monochrome::Drawing::Picture,
+    );
+    monochrome::paint_drawing(
+      &mut drawing_items[vml_shapes_start..vml_text_start],
+      monochrome::Drawing::Shape,
+    );
+    monochrome::paint_drawing(
+      &mut drawing_items[vml_text_start..],
+      monochrome::Drawing::Text,
+    );
   }
 
   // Calc invokes PrintArea independently for the repeated corner, title
@@ -885,7 +1270,6 @@ fn push_print_drawing_area(
   // map offset and paint region from that exact cell area, so each drawing
   // pass has parent-space clipping distinct from the printable page margins.
   // Header/footer paint remains outside these groups.
-  let clip = layout.clip_rect(page, setup);
   items.push(PageItem::Group {
     mask: None,
     clip: Some(common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt).into()),
@@ -901,77 +1285,184 @@ fn print_page_drawingml_items(
   page: &CalcPrintPage<'_>,
   setup: PageSetup,
   layout: DrawingAreaRenderLayout,
+  page_clip_rect: CellRect,
+  shape_raster_scales: &WorksheetShapeRasterScales<'_>,
+  text_metrics: &mut TextMetrics,
 ) -> Vec<PageItem> {
+  use super::drawing::{DrawingAnchorKind, DrawingObjectKind};
+
   let mut items = Vec::new();
+  let mut anchor_text = Vec::new();
+  let mut text_effect_metrics = None;
+  let black_and_white = page.page_settings.black_and_white;
+  let output = XlsxDrawingOutputProfile {
+    page_size: common::Size {
+      width: common::Pt(setup.width_pt),
+      height: common::Pt(setup.height_pt),
+    },
+    clip: common_rect(
+      page_clip_rect.x_pt,
+      page_clip_rect.y_pt,
+      page_clip_rect.width_pt,
+      page_clip_rect.height_pt,
+    ),
+    text_ink: None,
+    raster_dpi: layout.raster_dpi,
+    zoom_scale: layout.zoom_scale,
+    black_and_white,
+  };
   let legacy_output_scale = page
     .sheet
     .uses_legacy_excel12_fixed_output_grid()
     .then_some(layout.zoom_scale);
-  let printer_picture_grid = page.sheet.uses_fixed_output_picture_marker_grid();
-  let mut page_clip_rect = layout.clip_rect(page, setup);
-  if page.sheet.uses_indexed_scatter_print_grid() {
-    page_clip_rect.width_pt += super::print::INDEXED_SCATTER_HORIZONTAL_CLIP_EXTENSION_PT;
-  }
+  let printer_drawing_grid = page.sheet.uses_fixed_output_drawing_marker_grid();
+  let legacy_themed_markers = page.sheet.uses_legacy_themed_drawing_marker_grid();
+  let normal_font_markers = page.sheet.uses_normal_font_drawing_marker_grid();
+  let clipped_column = layout.clipped_body_column(page);
   for drawing in &page.sheet.resources.drawings {
     for anchor in &drawing.anchors {
-      if anchor.object.hidden
-        || !anchor.print_with_sheet
-        || !drawing_anchor_intersects_area(page.sheet, layout.area, anchor)
-      {
+      if !anchor.prints_with_sheet() {
         continue;
       }
+      let intersects_area = drawing_anchor_intersects_area(page.sheet, layout.area, anchor);
+      let continuation_outline = if !intersects_area && layout.area.is_some() {
+        worksheet_pie_3d_frame_outline(import, drawing, anchor)
+      } else {
+        None
+      };
+      if !intersects_area && continuation_outline.is_none() {
+        continue;
+      }
+      let chart = drawing.chart_for_anchor(anchor);
+      let chart_space = chart.and_then(|catalog| catalog.chart_space.as_deref());
+      // Legacy themed worksheet charts share the printer's page grid.
+      // Native absolute-anchor controls retain their EMU position and
+      // subtract the realized row offset at each page break.
+      let printer_chart_markers = chart_space.is_some() && page.sheet.uses_bounded_chart_markers();
+      let is_picture = anchor.object.kind == super::drawing::DrawingObjectKind::Picture;
+      let uses_picture_markers =
+        is_picture || super::drawing::is_web_extension_graphic_frame(&anchor.object);
+      let two_cell_printer_markers =
+        anchor.kind == super::drawing::DrawingAnchorKind::TwoCell && printer_drawing_grid;
+      let metafile_blip_effects = !anchor.object.image_effects.is_empty()
+        && drawing
+          .image_for_anchor(anchor)
+          .is_some_and(|image| emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf));
+      // Raster pictures and effect surfaces use both bounded printer
+      // endpoints. Changing the image encoding preserves the anchor grid.
+      let bounded_picture_markers = uses_picture_markers
+        && ((two_cell_printer_markers
+          && (anchor.object.shape_effects.is_some() || metafile_blip_effects))
+          || normal_font_markers
+          || legacy_themed_markers
+          || drawing
+            .image_for_anchor(anchor)
+            .is_some_and(super::drawing::ImageResource::is_bitmap));
+      let printer_picture = uses_picture_markers
+        && match anchor.kind {
+          super::drawing::DrawingAnchorKind::OneCell => {
+            // An implicit legacy sheet default preserves the same Normal
+            // font anchor mapping as an explicitly authored default width.
+            legacy_themed_markers || (printer_drawing_grid && bounded_picture_markers)
+          }
+          super::drawing::DrawingAnchorKind::TwoCell => printer_drawing_grid,
+          super::drawing::DrawingAnchorKind::Absolute => false,
+        };
+      let printer_shape = match (anchor.object.kind, anchor.kind) {
+        (DrawingObjectKind::Shape, DrawingAnchorKind::OneCell) => printer_drawing_grid,
+        (DrawingObjectKind::Shape, DrawingAnchorKind::TwoCell) => {
+          (printer_drawing_grid && (!anchor.object.text_box || clipped_column.is_some()))
+            || page.sheet.uses_mac_excel12_shape_markers()
+        }
+        // Resolve the group's worksheet markers before projecting its
+        // children from the authored chOff/chExt coordinate space.
+        (DrawingObjectKind::GroupShape, DrawingAnchorKind::TwoCell) => printer_drawing_grid,
+        (DrawingObjectKind::GraphicFrame, DrawingAnchorKind::TwoCell)
+          if anchor.object.diagram_relationships.is_some() =>
+        {
+          page.sheet.uses_bounded_chart_markers() || normal_font_markers
+        }
+        _ => false,
+      };
+      // The Mac Excel 12 rectangle controls keep the Normal font's marker
+      // grid when only the printer sentinel or cached shape transform changes.
+      let bounded_printer_markers =
+        printer_chart_markers || printer_shape || (printer_picture && bounded_picture_markers);
       let output_scale = legacy_output_scale.or_else(|| {
-        ((printer_picture_grid
-          && (anchor.kind == super::drawing::DrawingAnchorKind::TwoCell
-            || (anchor.kind == super::drawing::DrawingAnchorKind::OneCell
-              && page
-                .sheet
-                .uses_modern_excel_arial_fixed_output_picture_grid()))
-          && anchor.object.kind == super::drawing::DrawingObjectKind::Picture)
+        (bounded_printer_markers
+          || printer_picture
           || (page.sheet.uses_unprofiled_excel_font_grid()
             && anchor.object.graphic_uri.as_deref()
               == Some("http://schemas.openxmlformats.org/drawingml/2006/chart")))
         .then_some(layout.zoom_scale)
       });
       let page_transform = if output_scale.is_some() {
-        layout.fixed_output_drawing_page_transform(page)
+        layout.fixed_output_drawing_page_transform(
+          page,
+          printer_drawing_grid || printer_chart_markers || printer_picture,
+        )
       } else {
         layout.page_transform(page)
       };
-      let Some((x_pt, y_pt, width_pt, height_pt)) =
-        anchor_rect_in_coordinate_space_pt(page.sheet, anchor, output_scale)
-      else {
+      let clipped_markers =
+        clipped_column.filter(|_| two_cell_printer_markers && bounded_printer_markers);
+      let Some(placement) = anchor_rect_in_coordinate_space_pt(
+        page.sheet,
+        anchor,
+        output_scale,
+        bounded_printer_markers,
+        clipped_markers,
+      ) else {
         continue;
       };
-      if width_pt <= 0.0 || height_pt <= 0.0 {
+      let source_rect = placement.rect;
+      if source_rect.width_pt <= 0.0 || source_rect.height_pt <= 0.0 {
         continue;
       }
-      let source_rect = CellRect {
-        x_pt,
-        y_pt,
-        width_pt,
-        height_pt,
-      };
       let drawing_rect = page_transform.rect(source_rect);
+      if let Some(outline) = continuation_outline {
+        // A centered chart frame can cross a worksheet break even when the
+        // chart itself ends above the next page. Keep its complete path for
+        // the drawing clip and skip lowering the off-page plot and text.
+        let start = items.len();
+        items.extend(lower_chart_frame_outline(
+          ChartPrintScale(layout.zoom_scale),
+          drawing_rect,
+          page_clip_rect,
+          outline,
+        ));
+        if black_and_white {
+          monochrome::paint_drawing(&mut items[start..], monochrome::Drawing::Chart);
+        }
+        continue;
+      }
+      if worksheet_camera::push_items(
+        &mut items,
+        import,
+        page.sheet,
+        &anchor.object,
+        drawing_rect,
+        output,
+        text_metrics,
+      ) {
+        continue;
+      }
       if push_page_drawing_anchor_image_items(
         &mut items,
         import,
         drawing,
         anchor,
         drawing_rect,
-        XlsxPictureOutputProfile {
-          zoom_scale: layout.zoom_scale,
-          raster_dpi: layout.raster_dpi,
-        },
+        output,
+        placement.used_bounded_markers,
       ) {
         continue;
       }
-      push_page_drawing_anchor_shape_items(import, drawing, &mut items, anchor, drawing_rect);
-      push_page_drawing_anchor_diagram_items(drawing, &mut items, anchor, drawing_rect);
+      let shape_start = items.len();
       push_page_drawing_anchor_text_items(
         import,
         drawing,
-        &mut items,
+        &mut anchor_text,
         anchor,
         DrawingAnchorPageGeometry {
           source_rect,
@@ -985,17 +1476,72 @@ fn print_page_drawingml_items(
             height_pt: setup.height_pt,
           },
           zoom_scale: layout.zoom_scale,
+          raster_dpi: layout.raster_dpi,
           chartsheet: page.sheet.sheet_type == super::worksheet::SheetType::Chartsheet,
+          clipped_print_column: clipped_markers.is_some() && placement.used_bounded_markers,
         },
       );
+      let mut shape_output = output;
+      if !anchor_text.is_empty()
+        && WorksheetShapeRasterScales::authored_extent(&anchor.object).is_some()
+        && let Some((left, top, right, bottom)) = crate::pptx::text_items_ink_bounds(
+          &anchor_text,
+          text_effect_metrics.get_or_insert_with(TextMetrics::new),
+        )
+      {
+        shape_output.text_ink = Some(KurboRect::new(
+          f64::from(left),
+          f64::from(top),
+          f64::from(right),
+          f64::from(bottom),
+        ));
+      }
+      push_page_drawing_anchor_shape_items(
+        import,
+        drawing,
+        &mut items,
+        anchor,
+        drawing_rect,
+        shape_output,
+        shape_raster_scales.preferred(&anchor.object, output.zoom_scale),
+      );
+      diagram::push_page_drawing_anchor_diagram_items(
+        import,
+        drawing,
+        &mut items,
+        anchor,
+        drawing_rect,
+        output,
+      );
+      let text_start = items.len();
+      items.append(&mut anchor_text);
+      materialize_xlsx_drawing_text_effects(
+        &mut items,
+        text_start,
+        output,
+        &mut text_effect_metrics,
+      );
+      if black_and_white {
+        if chart.is_some() {
+          monochrome::paint_drawing(&mut items[shape_start..], monochrome::Drawing::Chart);
+        } else {
+          monochrome::paint_drawing(
+            &mut items[shape_start..text_start],
+            monochrome::Drawing::Shape,
+          );
+          monochrome::paint_drawing(&mut items[text_start..], monochrome::Drawing::Text);
+        }
+      }
     }
   }
   items
 }
 
 fn print_page_vml_shape_items(
+  import: &ExcelImport,
   page: &CalcPrintPage<'_>,
   layout: DrawingAreaRenderLayout,
+  raster_scales: &WorksheetShapeRasterScales<'_>,
 ) -> Vec<PageItem> {
   let mut items = Vec::new();
   for shape in page
@@ -1006,9 +1552,7 @@ fn print_page_vml_shape_items(
     .iter()
     .flat_map(|drawing| drawing.shapes.iter())
   {
-    if shape.hidden
-      || !page.sheet.vml_note_prints_in_place(shape)
-      || !shape.print_object
+    if !page.sheet.vml_shape_prints_with_sheet(shape)
       || shape.image_relationship_id.is_some()
       || shape.kind == super::object_resources::VmlShapeKind::Group
       || !vml_shape_intersects_area(page.sheet, layout.area, shape)
@@ -1018,29 +1562,71 @@ fn print_page_vml_shape_items(
     let Some(rect) = fixed_output_vml_shape_rect(page, layout, shape) else {
       continue;
     };
-    match legacy_vml_form_control_kind(shape) {
+    match legacy_vml_form_control_kind(page.sheet, shape) {
+      Some(LegacyVmlFormControlKind::Dialog) => {
+        dialog_controls::push_dialog(&mut items, shape, rect, layout.zoom_scale);
+        continue;
+      }
+      Some(LegacyVmlFormControlKind::DialogButton) => {
+        dialog_controls::push_button(&mut items, shape, rect, layout.zoom_scale);
+        continue;
+      }
+      Some(LegacyVmlFormControlKind::WorksheetButton) => {
+        push_vml_worksheet_button_items(&mut items, import, page, layout, shape, rect);
+        continue;
+      }
       Some(LegacyVmlFormControlKind::Checkbox) => {
-        if push_vml_printer_checkbox_items(&mut items, page, layout, shape).is_none() {
+        if push_vml_printer_checkbox_items(&mut items, page, layout, shape, raster_scales).is_none()
+        {
           push_vml_checkbox_items(&mut items, shape, rect);
         }
         continue;
       }
-      Some(LegacyVmlFormControlKind::OptionButton) => {
-        let rect = legacy_vml_form_control_snapshot_rect(
-          page.sheet.uses_legacy_excel12_vml_control_snapshot_grid(),
-          LegacyVmlFormControlKind::OptionButton,
-          rect,
+      Some(
+        kind @ (LegacyVmlFormControlKind::OptionButton | LegacyVmlFormControlKind::GroupBox),
+      ) => {
+        let group_box = kind == LegacyVmlFormControlKind::GroupBox;
+        let legacy_snapshot = page.sheet.uses_legacy_excel12_vml_control_snapshot_grid();
+        let printer = page
+          .sheet
+          .fixed_output_control_geometry(shape, layout.zoom_scale)
+          .map(|geometry| (geometry, layout.zoom_scale));
+        let host = printer.map_or_else(
+          || {
+            let (min_width, min_height) = if group_box { (5, 5) } else { (19, 15) };
+            if legacy_snapshot {
+              let mut rect = legacy_vml_form_control_snapshot_rect(true, kind, rect);
+              // The legacy Forms window keeps the final printer row and
+              // the Frame reserves two more dots at its far horizontal edge.
+              rect.height_pt += XLSX_GRID_DOT_PT;
+              if group_box {
+                rect.width_pt += 2.0 * XLSX_GRID_DOT_PT;
+              }
+              LegacyVmlControlHost::at_dpi(rect, (min_width, min_height), layout.raster_dpi as f32)
+            } else {
+              LegacyVmlControlHost::new(rect, min_width, min_height)
+            }
+          },
+          |(geometry, _)| {
+            let (width_px, height_px) =
+              vml_printer_control_half_open_output_size(geometry, layout.raster_dpi);
+            LegacyVmlControlHost {
+              rect: vml_printer_control_page_rect(page, layout, geometry.rect),
+              width_px,
+              height_px,
+            }
+          },
         );
-        push_vml_option_button_items(&mut items, shape, LegacyVmlControlHost::new(rect, 19, 15));
+        if group_box {
+          let legacy_scale = legacy_snapshot.then_some(layout.zoom_scale);
+          push_vml_group_box_items(&mut items, shape, host, printer, legacy_scale);
+        } else {
+          push_vml_option_button_items(&mut items, shape, host, printer.map(|(_, scale)| scale));
+        }
         continue;
       }
-      Some(LegacyVmlFormControlKind::GroupBox) => {
-        let rect = legacy_vml_form_control_snapshot_rect(
-          page.sheet.uses_legacy_excel12_vml_control_snapshot_grid(),
-          LegacyVmlFormControlKind::GroupBox,
-          rect,
-        );
-        push_vml_group_box_items(&mut items, shape, LegacyVmlControlHost::new(rect, 5, 5));
+      Some(LegacyVmlFormControlKind::SpinButton) => {
+        push_vml_spin_button_items(&mut items, page, layout, shape, rect);
         continue;
       }
       None => {}
@@ -1074,9 +1660,13 @@ fn print_page_vml_shape_items(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LegacyVmlFormControlKind {
+  Dialog,
+  DialogButton,
+  WorksheetButton,
   Checkbox,
   OptionButton,
   GroupBox,
+  SpinButton,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1088,10 +1678,25 @@ struct LegacyVmlControlHost {
 
 impl LegacyVmlControlHost {
   fn new(rect: CellRect, minimum_width_px: u32, minimum_height_px: u32) -> Self {
+    Self::at_dpi(
+      rect,
+      (minimum_width_px, minimum_height_px),
+      units::OFFICE_FIXED_OUTPUT_RASTER_DPI,
+    )
+  }
+
+  fn at_dpi(rect: CellRect, minimum_size: (u32, u32), dpi: f32) -> Self {
+    // The shape retains its inclusive printer rectangle. Snapshot allocation
+    // stops on the last in-bounds sample when that extent is an exact pixel.
+    let samples = |length: f32, minimum: u32| {
+      (length.mul_add(dpi / units::POINTS_PER_INCH, -1.0e-4))
+        .floor()
+        .max(minimum as f32) as u32
+    };
     Self {
       rect,
-      width_px: vml_control_snapshot_pixels(rect.width_pt, minimum_width_px),
-      height_px: vml_control_snapshot_pixels(rect.height_pt, minimum_height_px),
+      width_px: samples(rect.width_pt, minimum_size.0),
+      height_px: samples(rect.height_pt, minimum_size.1),
     }
   }
 
@@ -1104,15 +1709,28 @@ impl LegacyVmlControlHost {
 }
 
 fn legacy_vml_form_control_kind(
+  sheet: &CalcSheet,
   shape: &super::object_resources::VmlShapeModel,
 ) -> Option<LegacyVmlFormControlKind> {
   let object_type = shape.object_type.as_deref()?;
-  if object_type.eq_ignore_ascii_case("Checkbox") {
+  if object_type.eq_ignore_ascii_case("Dialog") {
+    Some(LegacyVmlFormControlKind::Dialog)
+  } else if object_type.eq_ignore_ascii_case("Button") {
+    Some(
+      if sheet.sheet_type == super::worksheet::SheetType::Dialogsheet {
+        LegacyVmlFormControlKind::DialogButton
+      } else {
+        LegacyVmlFormControlKind::WorksheetButton
+      },
+    )
+  } else if object_type.eq_ignore_ascii_case("Checkbox") {
     Some(LegacyVmlFormControlKind::Checkbox)
   } else if object_type.eq_ignore_ascii_case("Radio") {
     Some(LegacyVmlFormControlKind::OptionButton)
   } else if object_type.eq_ignore_ascii_case("GBox") {
     Some(LegacyVmlFormControlKind::GroupBox)
+  } else if object_type.eq_ignore_ascii_case("Spin") {
+    Some(LegacyVmlFormControlKind::SpinButton)
   } else {
     None
   }
@@ -1139,7 +1757,7 @@ fn legacy_vml_form_control_snapshot_rect(
   let x_inset_dots = match kind {
     LegacyVmlFormControlKind::OptionButton => 2.0,
     LegacyVmlFormControlKind::GroupBox => 1.0,
-    LegacyVmlFormControlKind::Checkbox => 0.0,
+    _ => 0.0,
   };
   let y_pt = floor_to_device(rect.y_pt);
   let bottom_pt = ceil_to_device(rect.y_pt + rect.height_pt);
@@ -1156,27 +1774,23 @@ fn push_vml_printer_checkbox_items(
   page: &CalcPrintPage<'_>,
   layout: DrawingAreaRenderLayout,
   shape: &super::object_resources::VmlShapeModel,
+  raster_scales: &WorksheetShapeRasterScales<'_>,
 ) -> Option<()> {
   // Native state controls share the same indicator geometry. The checked
   // glyph and mixed interior are painted on that source before resampling.
-  let interior_gray = match shape.checked.unwrap_or(0) {
-    0 | 1 => 255,
-    2 => 128,
-    _ => return None,
-  };
   let geometry = page
     .sheet
     .fixed_output_control_geometry(shape, layout.zoom_scale)?;
-  let output_width = vml_printer_checkbox_output_pixels(
-    geometry.source_width_px,
-    geometry.rect.width_pt,
-    layout.raster_dpi,
-  );
-  let output_height = vml_printer_checkbox_output_pixels(
-    geometry.source_height_px,
-    geometry.rect.height_pt,
-    layout.raster_dpi,
-  );
+  let source = CheckboxBitmapSource::new(shape, geometry)?;
+  let interior_gray = if source.state == 2 { 128 } else { 255 };
+  let (width, height) = raster_scales
+    .checkbox_extents
+    .get(&source)
+    .copied()
+    .unwrap_or(geometry.extent_hundredths_px);
+  let output_width = vml_printer_control_output_pixels(source.width_px, width, layout.raster_dpi);
+  let output_height =
+    vml_printer_control_output_pixels(source.height_px, height, layout.raster_dpi);
   let image = vml_checkbox_printer_bitmap(
     geometry.source_width_px,
     geometry.source_height_px,
@@ -1184,52 +1798,315 @@ fn push_vml_printer_checkbox_items(
     output_width,
     output_height,
     interior_gray,
-    shape.checked == Some(1),
+    source.state == 1,
   )?;
   let data = encode_vml_control_snapshot_png(image)?;
+  let rect = vml_printer_control_page_rect(page, layout, geometry.rect);
+  push_vml_control_snapshot_image(items, rect, data);
+  push_vml_checkable_control_text_item(items, shape, rect, false, None);
+  Some(())
+}
+
+fn vml_printer_control_page_rect(
+  page: &CalcPrintPage<'_>,
+  layout: DrawingAreaRenderLayout,
+  rect: CellRect,
+) -> CellRect {
   let start = layout
     .area
     .map_or(CellAddress { col: 1, row: 1 }, |area| area.start);
   let rect = CellRect {
-    x_pt: layout.origin_x_pt + geometry.rect.x_pt
+    x_pt: layout.origin_x_pt + rect.x_pt
       - page
         .sheet
         .fixed_output_column_offset_pt(start.col, layout.zoom_scale),
-    y_pt: layout.origin_y_pt + geometry.rect.y_pt
+    y_pt: layout.origin_y_pt + rect.y_pt
       - page
         .sheet
         .fixed_output_row_offset_pt(start.row, layout.zoom_scale),
-    ..geometry.rect
+    ..rect
   };
-  let rect = sheet_horizontal_rect(
+  sheet_horizontal_rect(
     rect,
     layout.origin_x_pt,
     layout.area_width(page),
-    sheet_right_to_left(page.sheet),
-  );
-  push_vml_control_snapshot_image(items, rect, data);
-  push_vml_checkable_control_text_item(items, shape, rect, false);
-  Some(())
+    page.sheet.right_to_left(),
+  )
 }
 
-fn vml_printer_checkbox_output_pixels(
+fn vml_printer_control_output_pixels(
   source_pixels: u32,
-  physical_extent_pt: f32,
+  extent_hundredths_px: u64,
   raster_dpi: u32,
 ) -> u32 {
   // MSO 6a37c8 obtains effective DPI from the physical shape transform.
   // Keep the observed 275ppi trigger; the caller's fixed-output quality owns
   // the target density. Sample directly from the printer bitmap once: a
   // second resize of the 200ppi intermediate loses the Screen pixel phase.
-  // Preserve its f32 operation order at integer bitmap-size boundaries.
-  let effective_dpi = source_pixels as f32 / (physical_extent_pt / units::POINTS_PER_INCH);
-  if effective_dpi > 275.0 {
-    (source_pixels as f32 * raster_dpi as f32 / effective_dpi)
-      .trunc()
-      .max(1.0) as u32
-  } else {
+  let hundredths_px_per_inch = u128::from(units::OFFICE_FIXED_OUTPUT_DPI as u32) * 100;
+  let extent = u128::from(extent_hundredths_px);
+  if u128::from(source_pixels) * hundredths_px_per_inch <= extent * 275 {
     source_pixels
+  } else {
+    (extent * u128::from(raster_dpi) / hundredths_px_per_inch).clamp(1, u128::from(u32::MAX)) as u32
   }
+}
+
+fn vml_printer_control_half_open_output_size(
+  geometry: super::worksheet::FixedOutputControlGeometry,
+  dpi: u32,
+) -> (u32, u32) {
+  // Frames and buttons allocate a half-open bitmap at exact sampling
+  // boundaries. The projected PDF rectangle still includes the last dot.
+  let (width, height) = geometry.extent_hundredths_px;
+  (
+    vml_printer_control_output_pixels(geometry.source_width_px, width.saturating_sub(1), dpi),
+    vml_printer_control_output_pixels(geometry.source_height_px, height.saturating_sub(1), dpi),
+  )
+}
+
+fn push_vml_worksheet_button_items(
+  items: &mut Vec<PageItem>,
+  import: &ExcelImport,
+  page: &CalcPrintPage<'_>,
+  layout: DrawingAreaRenderLayout,
+  shape: &super::object_resources::VmlShapeModel,
+  fallback_rect: CellRect,
+) {
+  let scale = layout.zoom_scale;
+  let geometry = page.sheet.fixed_output_control_geometry(shape, scale);
+  let (rect, source, output, far_endpoint) = if let Some(geometry) = geometry {
+    (
+      vml_printer_control_page_rect(page, layout, geometry.rect),
+      (geometry.source_width_px, geometry.source_height_px),
+      vml_printer_control_half_open_output_size(geometry, layout.raster_dpi),
+      u32::from(geometry.painter_height_px > geometry.source_height_px),
+    )
+  } else {
+    let pixels = |length: f32, dpi: f32| (length * dpi / units::POINTS_PER_INCH).max(1.0) as u32;
+    (
+      fallback_rect,
+      (
+        pixels(
+          fallback_rect.width_pt / scale,
+          units::OFFICE_FIXED_OUTPUT_DPI,
+        ),
+        pixels(
+          fallback_rect.height_pt / scale,
+          units::OFFICE_FIXED_OUTPUT_DPI,
+        ),
+      ),
+      (
+        pixels(fallback_rect.width_pt, layout.raster_dpi as f32),
+        pixels(fallback_rect.height_pt, layout.raster_dpi as f32),
+      ),
+      u32::from(scale != 1.0),
+    )
+  };
+  let (width, height) = (source.0 + far_endpoint, source.1 + far_endpoint);
+  // The 600dpi Forms skin uses a fixed corner profile. At 400% Excel
+  // embeds its unfiltered host bitmap, which exposes the discrete spans.
+  // Smaller hosts clamp the horizontal and vertical corner diameters
+  // independently. The one-dot outline follows both steps of each span.
+  const CORNER_DIAMETER: u32 = 83;
+  const CORNER_INSETS: [u32; 37] = [
+    37, 31, 28, 25, 23, 22, 20, 18, 17, 16, 15, 13, 12, 11, 11, 10, 9, 8, 7, 7, 6, 6, 5, 4, 4, 3,
+    3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+  ];
+  let corner_width = width.min(CORNER_DIAMETER);
+  let corner_height = height.min(CORNER_DIAMETER);
+  let corner_inset = |row: u32| {
+    let index = row.saturating_mul(CORNER_DIAMETER) / corner_height;
+    let inset = CORNER_INSETS.get(index as usize).copied().unwrap_or(0);
+    (inset * corner_width + CORNER_DIAMETER / 2) / CORNER_DIAMETER
+  };
+  let classify = |x: u32, y: u32| {
+    let side = x.min(width - x - 1);
+    let end = y.min(height - y - 1);
+    let inset = corner_inset(end);
+    (
+      end > 0 && side >= (inset + 1).max(corner_inset(end - 1)),
+      side >= inset,
+    )
+  };
+  if let Some(data) = vml_control_printer_area_bitmap(
+    source,
+    output,
+    [0, 0, i64::from(source.0), i64::from(source.1)],
+    255,
+    ControlBitmapAlpha::Straight,
+    &classify,
+  )
+  .and_then(encode_vml_control_snapshot_png)
+  {
+    push_vml_control_snapshot_image(items, rect, data);
+  }
+
+  // A worksheet button keeps its caption in the associated hidden
+  // DrawingML shape. The VML textbox carries the fallback caption.
+  let drawing = super::sheet_objects::vml_shape_id(shape).and_then(|id| {
+    page
+      .sheet
+      .resources
+      .drawings
+      .iter()
+      .flat_map(|drawing| &drawing.anchors)
+      .map(|anchor| &anchor.object)
+      .find(|object| object.id == Some(id) && object.text_body_properties.is_some())
+  });
+  let (caption, mut style, mut text_layout) = if let Some(drawing) = drawing {
+    (
+      drawing.text.as_str(),
+      drawing_object_text_style(import, drawing).unwrap_or_default(),
+      drawing_object_text_layout(drawing, scale),
+    )
+  } else {
+    (
+      shape.text.as_str(),
+      vml_shape_text_style(shape, 11.0, 1.0),
+      DrawingTextLayout {
+        alignment: a::TextAlignmentTypeValues::Center,
+        anchor: a::TextAnchoringTypeValues::Center,
+        content_scale: scale,
+        ..Default::default()
+      },
+    )
+  };
+  style.use_windows_font_metrics = true;
+  text_layout.scale_realized_font = true;
+  render_drawing_text(
+    items,
+    caption,
+    rect,
+    Some(style),
+    Some(text_layout),
+    None,
+    None,
+  );
+}
+
+fn push_vml_spin_button_items(
+  items: &mut Vec<PageItem>,
+  page: &CalcPrintPage<'_>,
+  layout: DrawingAreaRenderLayout,
+  shape: &super::object_resources::VmlShapeModel,
+  fallback_rect: CellRect,
+) {
+  let geometry = page
+    .sheet
+    .fixed_output_control_geometry(shape, layout.zoom_scale);
+  let (mut rect, source_size, output_size, extra_painter_endpoint) = geometry.map_or_else(
+    || {
+      let host = LegacyVmlControlHost::new(fallback_rect, 1, 2);
+      let size = (host.width_px, host.height_px);
+      (
+        host.rect,
+        (size.0.saturating_mul(3), size.1.saturating_mul(3)),
+        size,
+        false,
+      )
+    },
+    |geometry| {
+      let rect = vml_printer_control_page_rect(page, layout, geometry.rect);
+      let source = (geometry.source_width_px, geometry.source_height_px);
+      let output = if shape.disable_3d {
+        // Excel keeps the monochrome control on the native printer grid.
+        source
+      } else {
+        (
+          vml_printer_control_output_pixels(
+            source.0,
+            geometry.extent_hundredths_px.0,
+            layout.raster_dpi,
+          ),
+          vml_printer_control_output_pixels(
+            source.1,
+            geometry.extent_hundredths_px.1,
+            layout.raster_dpi,
+          ),
+        )
+      };
+      (rect, source, output, geometry.painter_height_px > source.1)
+    },
+  );
+  rect.x_pt += units::quantize_points_to_office_print_grid(layout.origin_x_pt) - layout.origin_x_pt;
+  rect.y_pt += units::quantize_points_to_office_print_grid(layout.origin_y_pt) - layout.origin_y_pt;
+  if let Some(data) = vml_spin_button_bitmap(
+    source_size,
+    output_size,
+    shape.disable_3d,
+    extra_painter_endpoint,
+  )
+  .and_then(encode_vml_control_snapshot_png)
+  {
+    push_vml_control_snapshot_image(items, rect, data);
+  }
+}
+
+fn vml_spin_button_bitmap(
+  source_size: (u32, u32),
+  output_size: (u32, u32),
+  flat: bool,
+  extra_painter_endpoint: bool,
+) -> Option<image::RgbaImage> {
+  let (width, height) = source_size;
+  let split = height / 2;
+  let axis_x = PrinterBitmapAreaAxis::new(width, output_size.0)?;
+  let axis_y = PrinterBitmapAreaAxis::new(height, output_size.1)?;
+  let face = if flat { 255 } else { 240 };
+  let shadow_width = 2 - u32::from(extra_painter_endpoint);
+  let paint = |x: u32, y: u32| {
+    let upper = y < split;
+    let (top, bottom) = if upper { (0, split) } else { (split, height) };
+    // The printer snapshot has one light inner edge and two dark far
+    // edges, including the divider between the two button faces.
+    if flat {
+      if x == 0 || x == width - 1 || y == 0 || y + 1 == split || y + 2 >= height {
+        return [0];
+      }
+    } else {
+      if y == top {
+        return [face];
+      }
+      if x == 0 {
+        return [if y + 1 == split { 0 } else { face }];
+      }
+      if x + shadow_width >= width || y + shadow_width >= bottom || (upper && y + 2 == split) {
+        return [160];
+      }
+      if x == 1 || y == top + 1 {
+        return [255];
+      }
+    }
+    let button_height = bottom - top;
+    let short_side = button_height.min(width);
+    let half_base = (short_side / 4).saturating_sub(u32::from(flat));
+    let arrow_height = half_base + (short_side + 16) / 32 + 1;
+    let arrow_top = top + (button_height - half_base) / 2 + u32::from(!upper);
+    let row = y.saturating_sub(arrow_top);
+    let inside_arrow = y >= arrow_top && row < arrow_height && {
+      let depth = if upper { row } else { arrow_height - row - 1 };
+      x.abs_diff((width - 1) / 2) <= depth.min(half_base)
+    };
+    [if inside_arrow { 0 } else { face }]
+  };
+  Some(image::RgbaImage::from_fn(
+    output_size.0,
+    output_size.1,
+    |x, y| {
+      let [gray] = if source_size == output_size {
+        paint(x, y)
+      } else {
+        printer_bitmap_area_sample(
+          (x, y),
+          (axis_x, axis_y),
+          [0, 0, u64::from(width), u64::from(height)],
+          &paint,
+        )
+      };
+      image::Rgba([gray, gray, gray, 255])
+    },
+  ))
 }
 
 fn push_vml_checkbox_items(
@@ -1253,7 +2130,7 @@ fn push_vml_checkbox_items(
   };
   let image_rect = vml_checkbox_image_rect(rect, compact_indicator_only);
   push_vml_control_snapshot_image(items, image_rect, data);
-  push_vml_checkable_control_text_item(items, shape, rect, false);
+  push_vml_checkable_control_text_item(items, shape, rect, false, None);
 }
 
 fn push_vml_control_snapshot_image(items: &mut Vec<PageItem>, rect: CellRect, data: Bytes) {
@@ -1286,26 +2163,33 @@ fn push_vml_option_button_items(
   items: &mut Vec<PageItem>,
   shape: &super::object_resources::VmlShapeModel,
   host: LegacyVmlControlHost,
+  printer_scale: Option<f32>,
 ) {
   // MS-OFORMS models an OptionButton as a checkable MorphData control, and
   // Office fixed output materializes the legacy Forms host as a transparent
   // 200ppi snapshot plus a semantic caption. Keeping those two layers
   // separate matches the existing Checkbox contract and, unlike the generic
   // VML shapetype, preserves both the indicator and searchable text.
-  if let Some(data) =
-    vml_option_button_snapshot_png(host, shape.checked.unwrap_or(0), shape.disable_3d)
-  {
+  if let Some(data) = vml_option_button_snapshot_png(
+    host,
+    shape.checked.unwrap_or(0),
+    shape.disable_3d,
+    printer_scale.unwrap_or(1.0),
+  ) {
     push_vml_control_snapshot_image(items, host.rect, data);
   }
-  push_vml_checkable_control_text_item(items, shape, host.rect, true);
+  push_vml_checkable_control_text_item(items, shape, host.rect, true, printer_scale);
 }
 
 fn push_vml_group_box_items(
   items: &mut Vec<PageItem>,
   shape: &super::object_resources::VmlShapeModel,
   host: LegacyVmlControlHost,
+  printer: Option<(FixedOutputControlGeometry, f32)>,
+  legacy_scale: Option<f32>,
 ) {
-  let mut style = vml_shape_text_style(shape, 10.0);
+  let printer_scale = printer.map(|(_, scale)| scale);
+  let mut style = vml_shape_text_style(shape, 10.0, printer_scale.unwrap_or(1.0));
   let mut text_metrics = TextMetrics::new();
   apply_legacy_vml_gdi_text_metrics(&mut text_metrics, &shape.text, &mut style);
   let caption_width_pt = style
@@ -1313,10 +2197,39 @@ fn push_vml_group_box_items(
     .as_deref()
     .map(|advances| advances.iter().sum())
     .unwrap_or_else(|| text_metrics.measure_text(&shape.text, &style));
-  if let Some(data) = vml_group_box_snapshot_png(host, caption_width_pt, shape.disable_3d) {
+  let bitmap = match (printer, legacy_scale) {
+    (Some((geometry, scale)), _) if shape.disable_3d => vml_printer_group_box_snapshot(
+      host,
+      (geometry.source_width_px, geometry.source_height_px),
+      geometry.painter_height_px > geometry.source_height_px,
+      caption_width_pt,
+      scale,
+    )
+    .and_then(encode_vml_control_snapshot_png),
+    (None, Some(scale)) => {
+      let nominal_pixels = |extent: f32| (extent / (scale * XLSX_GRID_DOT_PT)).round() as u32;
+      vml_printer_group_box_snapshot(
+        host,
+        (
+          nominal_pixels(host.rect.width_pt),
+          nominal_pixels(host.rect.height_pt),
+        ),
+        (scale - 1.0).abs() > f32::EPSILON,
+        caption_width_pt,
+        scale,
+      )
+      .and_then(encode_vml_control_snapshot_png)
+    }
+    _ => vml_group_box_snapshot_png(host, caption_width_pt, shape.disable_3d),
+  };
+  if let Some(data) = bitmap {
     push_vml_control_snapshot_image(items, host.rect, data);
   }
-  push_vml_group_box_text_item(items, shape, host.rect, style);
+  let line_height = text_metrics
+    .vertical_metrics_for_text(&shape.text, &style)
+    .line_height_pt()
+    .max(1.0);
+  push_vml_group_box_text_item(items, shape, host.rect, style, line_height, printer_scale);
 }
 
 fn push_vml_group_box_text_item(
@@ -1324,23 +2237,38 @@ fn push_vml_group_box_text_item(
   shape: &super::object_resources::VmlShapeModel,
   rect: CellRect,
   style: TextStyle,
+  line_height: f32,
+  printer_scale: Option<f32>,
 ) {
   if shape.text.trim().is_empty() {
     return;
   }
-  let line_height = TextMetrics::new()
-    .vertical_metrics_for_text(&shape.text, &style)
-    .line_height_pt()
-    .max(1.0);
-  let leading_inset = vml_checkable_control_caption_inset_pt();
   // A Frame caption straddles the top border. LibreOffice's Excel importer
   // documents the same ownership by moving the GroupBox top up by half the
   // font height before creating the native control. The regular drawing-text
   // inset then places the glyph box on the Office fixed-output baseline.
-  let text_top = rect.y_pt - line_height / 2.0 + XLSX_CELL_TEXT_INSET_PT;
+  let (leading_inset, top_inset) = printer_scale.map_or_else(
+    || {
+      (
+        vml_checkable_control_caption_inset_pt(),
+        -line_height / 2.0 + XLSX_CELL_TEXT_INSET_PT,
+      )
+    },
+    |scale| {
+      // The Frame lays out its caption on the unscaled bitmap's integer
+      // printer grid before applying the page transform. Its chrome offsets
+      // also depend on the print scale, as the non-unit snapshots show.
+      let padding = vml_printer_control_font_padding_pt(style.font_size_pt / scale);
+      let inset = |chrome_dots| {
+        units::quantize_points_to_office_print_grid(padding + chrome_dots * XLSX_GRID_DOT_PT)
+          * scale
+      };
+      (inset(67.0 * scale - 4.0), inset(6.0 - 41.0 * scale))
+    },
+  );
   items.push(PageItem::Text(TextItem {
     x_pt: rect.x_pt + leading_inset,
-    y_pt: text_top,
+    y_pt: rect.y_pt + top_inset,
     line_height_pt: line_height,
     drawingml_text_effect_anchor: None,
     paint_clip: None,
@@ -1362,9 +2290,10 @@ fn vml_option_button_snapshot_png(
   host: LegacyVmlControlHost,
   checked: i64,
   flat: bool,
+  print_scale: f32,
 ) -> Option<Bytes> {
   let mut image = image::RgbaImage::new(host.width_px, host.height_px);
-  draw_vml_option_button_indicator(&mut image, host, checked, flat);
+  draw_vml_option_button_indicator(&mut image, host, checked, flat, print_scale);
   encode_vml_control_snapshot_png(image)
 }
 
@@ -1373,6 +2302,7 @@ fn draw_vml_option_button_indicator(
   host: LegacyVmlControlHost,
   checked: i64,
   flat: bool,
+  print_scale: f32,
 ) {
   const SAMPLES: u32 = 8;
   // Windows paints the real radio with a hinted Marlett glyph. Its half-open
@@ -1389,7 +2319,8 @@ fn draw_vml_option_button_indicator(
   // MSForms' flat checked glyph fills the inner window more than the classic
   // user32 radio dot; the Office snapshot exposes an eight-pixel diameter.
   const DOT_RADIUS_PX: f32 = 4.0;
-  let raster_pixel_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_RASTER_DPI;
+  let raster_pixel_pt =
+    print_scale * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_RASTER_DPI;
   let center_x_pt = INDICATOR_CENTER_X_PX * raster_pixel_pt;
   let center_y_pt = host.rect.height_pt / 2.0;
   let outer_radius_pt = OUTER_RADIUS_PX * raster_pixel_pt;
@@ -1445,6 +2376,48 @@ fn draw_vml_option_button_indicator(
       image.put_pixel(x, y, image::Rgba([value, value, value, alpha]));
     }
   }
+}
+
+fn vml_printer_group_box_snapshot(
+  host: LegacyVmlControlHost,
+  (width, height): (u32, u32),
+  has_extra_painter_endpoint: bool,
+  caption_width_pt: f32,
+  print_scale: f32,
+) -> Option<image::RgbaImage> {
+  let horizontal = PrinterBitmapAreaAxis::new(width, host.width_px)?;
+  let vertical = PrinterBitmapAreaAxis::new(height, host.height_px)?;
+  // The monochrome frame has an eight-dot border. The extra painter
+  // endpoint at non-unit zoom leaves one fewer dot at the far edges.
+  let border = 8;
+  let far_border = border - u32::from(has_extra_painter_endpoint);
+  // Measure the caption gap with scaled font and padding on the bitmap.
+  let caption_dots = (caption_width_pt / XLSX_GRID_DOT_PT).round() as u32;
+  let gap_start = (50.0 * print_scale).round() as u32;
+  let gap_padding = (70.0 * print_scale).round() as u32;
+  let gap = gap_start
+    ..gap_start
+      .saturating_add(caption_dots)
+      .saturating_add(gap_padding);
+  let pixel = |x, y| {
+    let side = x < border || x >= width.saturating_sub(far_border);
+    let lower = y >= height.saturating_sub(far_border);
+    let upper = y < border && (caption_dots == 0 || !gap.contains(&x));
+    [if side || lower || upper { 255 } else { 0 }]
+  };
+  Some(image::RgbaImage::from_fn(
+    host.width_px,
+    host.height_px,
+    |x, y| {
+      let [alpha] = printer_bitmap_area_sample(
+        (x, y),
+        (horizontal, vertical),
+        [0, 0, u64::from(width), u64::from(height)],
+        &pixel,
+      );
+      image::Rgba([0, 0, 0, alpha])
+    },
+  ))
 }
 
 fn vml_group_box_snapshot_png(
@@ -1503,19 +2476,6 @@ fn vml_group_box_snapshot_png(
   encode_vml_control_snapshot_png(image)
 }
 
-fn vml_control_snapshot_pixels(length_pt: f32, minimum: u32) -> u32 {
-  // The host rectangle is emitted on Office's 600dpi PDF grid while its
-  // transparent control bitmap is allocated on a 200dpi integer grid. When
-  // the conversion lands exactly on a bitmap edge, Office retains the last
-  // in-bounds pixel rather than allocating a new transparent column/row.
-  (length_pt.mul_add(
-    units::OFFICE_FIXED_OUTPUT_RASTER_DPI / units::POINTS_PER_INCH,
-    -1.0e-4,
-  ))
-  .floor()
-  .max(minimum as f32) as u32
-}
-
 fn encode_vml_control_snapshot_png(image: image::RgbaImage) -> Option<Bytes> {
   let mut png = Cursor::new(Vec::new());
   PngEncoder::new(&mut png)
@@ -1564,12 +2524,13 @@ fn push_vml_checkable_control_text_item(
   shape: &super::object_resources::VmlShapeModel,
   rect: CellRect,
   legacy_gdi_host: bool,
+  printer_scale: Option<f32>,
 ) {
   if shape.text.trim().is_empty() {
     return;
   }
 
-  let mut style = vml_shape_text_style(shape, 10.0);
+  let mut style = vml_shape_text_style(shape, 10.0, printer_scale.unwrap_or(1.0));
   let mut text_metrics = TextMetrics::new();
   if legacy_gdi_host {
     apply_legacy_vml_gdi_text_metrics(&mut text_metrics, &shape.text, &mut style);
@@ -1583,14 +2544,22 @@ fn push_vml_checkable_control_text_item(
   } else {
     (style.font_size_pt * 1.15).max(1.0)
   };
+  let spare_height = rect.height_pt - line_height;
+  // The modern text viewport centers the entire line before clipping,
+  // including lines taller than the host.
+  let spare_height = if printer_scale.is_some() {
+    spare_height
+  } else {
+    spare_height.max(0.0)
+  };
   let text_top = match shape
     .text_vertical_alignment
     .as_deref()
     .map(str::to_ascii_lowercase)
     .as_deref()
   {
-    Some("center") => rect.y_pt + (rect.height_pt - line_height).max(0.0) / 2.0,
-    Some("bottom") => rect.y_pt + (rect.height_pt - line_height).max(0.0),
+    Some("center") => rect.y_pt + spare_height / 2.0,
+    Some("bottom") => rect.y_pt + spare_height,
     _ => rect.y_pt,
   };
 
@@ -1598,7 +2567,11 @@ fn push_vml_checkable_control_text_item(
   // rectangle: its label begins 14 logical screen pixels from the leading
   // edge. Independent Checkbox and OptionButton fixtures expose the same
   // physical caption inset after Excel's print-device quantization.
-  let leading_inset = vml_checkable_control_caption_inset_pt();
+  let leading_inset = printer_scale.map_or_else(vml_checkable_control_caption_inset_pt, |scale| {
+    units::quantize_points_to_office_print_grid(
+      64.0 * XLSX_GRID_DOT_PT * scale + vml_printer_control_font_padding_pt(style.font_size_pt),
+    )
+  });
   let available_width = (rect.width_pt - leading_inset).max(0.0);
   let text_width = style
     .semantic_character_advances_pt
@@ -1640,6 +2613,10 @@ fn vml_checkable_control_caption_inset_pt() -> f32 {
   units::quantize_points_to_office_print_grid(14.0 * units::POINTS_PER_CSS_PIXEL)
 }
 
+fn vml_printer_control_font_padding_pt(font_size_pt: f32) -> f32 {
+  3.0 * XLSX_GRID_DOT_PT * font_size_pt
+}
+
 fn apply_legacy_vml_gdi_text_metrics(
   text_metrics: &mut TextMetrics,
   text: &str,
@@ -1657,6 +2634,7 @@ fn apply_legacy_vml_gdi_text_metrics(
 fn vml_shape_text_style(
   shape: &super::object_resources::VmlShapeModel,
   default_font_size_pt: f32,
+  print_scale: f32,
 ) -> TextStyle {
   // VML control font sizes are twips. LibreOffice's VmlDrawing control
   // conversion (`drawingfragment.cxx::convertControlFontData`) applies the
@@ -1667,11 +2645,12 @@ fn vml_shape_text_style(
       .font_family
       .as_deref()
       .map(Arc::<str>::from),
-    font_size_pt: units::quantize_points_to_office_print_grid(
+    font_size_pt: super::text::fixed_output_font_size_pt(
       shape
         .text_style
         .font_size_twips
         .map_or(default_font_size_pt, |twips| twips as f32 / 20.0),
+      print_scale,
     ),
     bold: shape.text_style.bold,
     italic: shape.text_style.italic,
@@ -1737,11 +2716,12 @@ fn vml_checkbox_printer_bitmap(
   // fixed-output image writer: both Print/Screen densities, two widths and
   // all three states retain the same 600dpi indicator before filtering.
   if source_width.max(source_height) >= 420
-    && let Some(image) = vml_checkbox_printer_area_bitmap(
+    && let Some(image) = vml_control_printer_area_bitmap(
       (source_width, source_height),
       (output_width, output_height),
       [LEADING, top, LEADING + INK_SIZE, top + INK_SIZE],
       interior_gray,
+      ControlBitmapAlpha::BlackMatte,
       &classify,
     )
   {
@@ -1788,84 +2768,120 @@ fn vml_checkbox_printer_bitmap(
   Some(image)
 }
 
-fn vml_checkbox_printer_area_bitmap(
+#[derive(Clone, Copy)]
+struct PrinterBitmapAreaAxis {
+  step: u64,
+  reciprocal: u64,
+}
+
+impl PrinterBitmapAreaAxis {
+  const ONE: u64 = 1 << 16;
+
+  fn new(source: u32, output: u32) -> Option<Self> {
+    let step = (u64::from(source) * Self::ONE).checked_div(u64::from(output))?;
+    let reciprocal = (u64::from(output) * Self::ONE).checked_div(u64::from(source))?;
+    (step > 0 && reciprocal > 0).then_some(Self { step, reciprocal })
+  }
+
+  fn coverage(self, output: u32, first: u64, end: u64) -> impl Iterator<Item = (u32, u64)> {
+    let start = u64::from(output) * self.step;
+    let stop = start + self.step;
+    ((start / Self::ONE).max(first)..stop.div_ceil(Self::ONE).min(end)).map(move |sample| {
+      let overlap = stop
+        .min((sample + 1) * Self::ONE)
+        .saturating_sub(start.max(sample * Self::ONE));
+      (sample as u32, overlap)
+    })
+  }
+
+  fn component(self, sum: u64) -> u8 {
+    ((sum * self.reciprocal + (1 << 31)) >> 32).min(u64::from(u8::MAX)) as u8
+  }
+}
+
+fn printer_bitmap_area_sample<const CHANNELS: usize>(
+  (x, y): (u32, u32),
+  (horizontal, vertical): (PrinterBitmapAreaAxis, PrinterBitmapAreaAxis),
+  [left, top, right, bottom]: [u64; 4],
+  pixel: &impl Fn(u32, u32) -> [u8; CHANNELS],
+) -> [u8; CHANNELS] {
+  // GDI+ rounds each separable pass after applying the independently
+  // truncated 16.16 coverage and normalization factors.
+  let mut sums = [0; CHANNELS];
+  for (source_y, y_coverage) in vertical.coverage(y, top, bottom) {
+    let mut row = [0; CHANNELS];
+    for (source_x, x_coverage) in horizontal.coverage(x, left, right) {
+      for (sum, channel) in row.iter_mut().zip(pixel(source_x, source_y)) {
+        *sum += u64::from(channel) * x_coverage;
+      }
+    }
+    for (sum, channel) in sums.iter_mut().zip(row) {
+      *sum += u64::from(horizontal.component(channel)) * y_coverage;
+    }
+  }
+  sums.map(|sum| vertical.component(sum))
+}
+
+#[derive(Clone, Copy)]
+enum ControlBitmapAlpha {
+  Straight,
+  BlackMatte,
+}
+
+fn vml_control_printer_area_bitmap(
   source_size: (u32, u32),
   output_size: (u32, u32),
   ink_bounds: [i64; 4],
   interior_gray: u8,
+  alpha_encoding: ControlBitmapAlpha,
   classify: &impl Fn(u32, u32) -> (bool, bool),
 ) -> Option<image::RgbaImage> {
-  const ONE: u64 = 1 << 16;
-  let axis = |source, output| {
-    let step = u64::from(source) * ONE / u64::from(output);
-    let reciprocal = u64::from(output) * ONE / u64::from(source);
-    (step > 0 && reciprocal > 0).then_some((step, reciprocal))
-  };
-  let (x_step, x_reciprocal) = axis(source_size.0, output_size.0)?;
-  let (y_step, y_reciprocal) = axis(source_size.1, output_size.1)?;
+  let x_axis = PrinterBitmapAreaAxis::new(source_size.0, output_size.0)?;
+  let y_axis = PrinterBitmapAreaAxis::new(source_size.1, output_size.1)?;
   let [left, top, right, bottom] = ink_bounds;
   let left = left.clamp(0, i64::from(source_size.0)) as u64;
   let right = right.clamp(0, i64::from(source_size.0)) as u64;
   let top = top.clamp(0, i64::from(source_size.1)) as u64;
   let bottom = bottom.clamp(0, i64::from(source_size.1)) as u64;
-  let overlap = |start: u64, end: u64, sample: u64| {
-    end
-      .min((sample + 1) * ONE)
-      .saturating_sub(start.max(sample * ONE))
-  };
-  let byte = |value: u64, reciprocal: u64| {
-    ((value * reciprocal + (1 << 31)) >> 32).min(u64::from(u8::MAX)) as u8
-  };
-  // Use GDI+'s independently truncated Q16 coverage/normalization factors
-  // and round once per separable pass. Only the bounded 40x40 ink support
-  // can contribute: no full printer bitmap or intermediate is allocated.
-  let mut image = image::RgbaImage::new(output_size.0, output_size.1);
-  let first_x = (left * ONE / x_step).min(u64::from(output_size.0)) as u32;
-  let last_x = (right * ONE).div_ceil(x_step).min(u64::from(output_size.0)) as u32;
-  let first_y = (top * ONE / y_step).min(u64::from(output_size.1)) as u32;
-  let last_y = (bottom * ONE)
-    .div_ceil(y_step)
+  let one = PrinterBitmapAreaAxis::ONE;
+  // Sample only the painted portion of the control bitmap.
+  let first_x = (left * one / x_axis.step).min(u64::from(output_size.0)) as u32;
+  let last_x = (right * one)
+    .div_ceil(x_axis.step)
+    .min(u64::from(output_size.0)) as u32;
+  let first_y = (top * one / y_axis.step).min(u64::from(output_size.1)) as u32;
+  let last_y = (bottom * one)
+    .div_ceil(y_axis.step)
     .min(u64::from(output_size.1)) as u32;
-  let sample = |x, y| {
-    let x_start = u64::from(x) * x_step;
-    let x_end = x_start + x_step;
-    let y_start = u64::from(y) * y_step;
-    let y_end = y_start + y_step;
-    let mut gray_sum = 0;
-    let mut alpha_sum = 0;
-    for source_y in (y_start / ONE).max(top)..((y_end - 1) / ONE + 1).min(bottom) {
-      let mut gray_row = 0;
-      let mut alpha_row = 0;
-      for source_x in (x_start / ONE).max(left)..((x_end - 1) / ONE + 1).min(right) {
-        let (interior, opaque) = classify(source_x as u32, source_y as u32);
-        let weight = overlap(x_start, x_end, source_x);
-        if interior {
-          gray_row += u64::from(interior_gray) * weight;
-        }
-        if opaque {
-          alpha_row += u64::from(u8::MAX) * weight;
-        }
-      }
-      let weight = overlap(y_start, y_end, source_y);
-      gray_sum += u64::from(byte(gray_row, x_reciprocal)) * weight;
-      alpha_sum += u64::from(byte(alpha_row, x_reciprocal)) * weight;
-    }
-    let alpha = byte(alpha_sum, y_reciprocal);
-    let associated = byte(gray_sum, y_reciprocal);
-    // The native ARGB readback and black-matte PDF transport each truncate
-    // their conversion. Skipping this round trip loses one color byte at
-    // partially covered interiors, independently of the exact alpha plane.
-    let gray = if alpha == 0 {
-      0
-    } else {
-      let straight = u32::from(associated) * 255 / u32::from(alpha);
-      (straight * u32::from(alpha) / 255) as u8
-    };
-    image::Rgba([gray, gray, gray, alpha])
+  let pixel = |x, y| {
+    let (interior, opaque) = classify(x, y);
+    [
+      if interior { interior_gray } else { 0 },
+      if opaque { 255 } else { 0 },
+    ]
   };
+  let mut image = image::RgbaImage::new(output_size.0, output_size.1);
   for y in first_y..last_y {
     for x in first_x..last_x {
-      image.put_pixel(x, y, sample(x, y));
+      let [associated, alpha] =
+        printer_bitmap_area_sample((x, y), (x_axis, y_axis), [left, top, right, bottom], &pixel);
+      // Native ARGB readback and black-matte PDF transport each truncate
+      // their conversion, independently of the alpha plane.
+      let gray = if alpha == 0 {
+        0
+      } else {
+        let alpha = u32::from(alpha);
+        let straight = u32::from(associated) * 255 / alpha;
+        let matte = straight * alpha / 255;
+        match alpha_encoding {
+          // Worksheet button streams declare a black matte. In a straight
+          // PNG, recover the color that composites to this quantized sample.
+          ControlBitmapAlpha::Straight => ((matte * 255 + alpha / 2) / alpha) as u8,
+          // Checkbox snapshots retain their established RGB byte transport.
+          ControlBitmapAlpha::BlackMatte => matte as u8,
+        }
+      };
+      image.put_pixel(x, y, image::Rgba([gray, gray, gray, alpha]));
     }
   }
   Some(image)
@@ -3011,37 +4027,7 @@ fn vml_round_rectangle_geometry(
   }
   .clamp(0.0, 1.0);
   let radius = rect.width_pt.min(rect.height_pt) * 0.5 * fraction;
-  let kappa = 0.552_284_8;
-  let width = rect.width_pt;
-  let height = rect.height_pt;
-  let commands = vec![
-    common::PathCommand::MoveTo(common_point(radius, 0.0)),
-    common::PathCommand::LineTo(common_point(width - radius, 0.0)),
-    common::PathCommand::CubicTo {
-      control1: common_point(width - radius + radius * kappa, 0.0),
-      control2: common_point(width, radius - radius * kappa),
-      end: common_point(width, radius),
-    },
-    common::PathCommand::LineTo(common_point(width, height - radius)),
-    common::PathCommand::CubicTo {
-      control1: common_point(width, height - radius + radius * kappa),
-      control2: common_point(width - radius + radius * kappa, height),
-      end: common_point(width - radius, height),
-    },
-    common::PathCommand::LineTo(common_point(radius, height)),
-    common::PathCommand::CubicTo {
-      control1: common_point(radius - radius * kappa, height),
-      control2: common_point(0.0, height - radius + radius * kappa),
-      end: common_point(0.0, height - radius),
-    },
-    common::PathCommand::LineTo(common_point(0.0, radius)),
-    common::PathCommand::CubicTo {
-      control1: common_point(0.0, radius - radius * kappa),
-      control2: common_point(radius - radius * kappa, 0.0),
-      end: common_point(radius, 0.0),
-    },
-    common::PathCommand::Close,
-  ];
+  let commands = rounded_rectangle_commands(rect.width_pt, rect.height_pt, radius, radius);
   Some(crate::docx::InlineShapeGeometry::Path {
     preset: None,
     paths: vec![common::DrawingPath {
@@ -3052,6 +4038,44 @@ fn vml_round_rectangle_geometry(
     }],
     outline: None,
   })
+}
+
+fn rounded_rectangle_commands(
+  width: f32,
+  height: f32,
+  rx: f32,
+  ry: f32,
+) -> Vec<common::PathCommand> {
+  let kappa = 0.552_284_8;
+
+  vec![
+    common::PathCommand::MoveTo(common_point(rx, 0.0)),
+    common::PathCommand::LineTo(common_point(width - rx, 0.0)),
+    common::PathCommand::CubicTo {
+      control1: common_point(width - rx + rx * kappa, 0.0),
+      control2: common_point(width, ry - ry * kappa),
+      end: common_point(width, ry),
+    },
+    common::PathCommand::LineTo(common_point(width, height - ry)),
+    common::PathCommand::CubicTo {
+      control1: common_point(width, height - ry + ry * kappa),
+      control2: common_point(width - rx + rx * kappa, height),
+      end: common_point(width - rx, height),
+    },
+    common::PathCommand::LineTo(common_point(rx, height)),
+    common::PathCommand::CubicTo {
+      control1: common_point(rx - rx * kappa, height),
+      control2: common_point(0.0, height - ry + ry * kappa),
+      end: common_point(0.0, height - ry),
+    },
+    common::PathCommand::LineTo(common_point(0.0, ry)),
+    common::PathCommand::CubicTo {
+      control1: common_point(0.0, ry - ry * kappa),
+      control2: common_point(rx - rx * kappa, 0.0),
+      end: common_point(rx, 0.0),
+    },
+    common::PathCommand::Close,
+  ]
 }
 
 fn calc_axis_centering_offset(enabled: bool, available_pt: f32, content_pt: f32) -> f32 {
@@ -3075,15 +4099,6 @@ fn page_setup_from_calc(page: &CalcPrintPage<'_>) -> PageSetup {
   setup
 }
 
-fn sheet_right_to_left(sheet: &CalcSheet) -> bool {
-  sheet
-    .metrics
-    .views
-    .views
-    .first()
-    .is_some_and(|view| view.right_to_left == Some(true))
-}
-
 fn sheet_horizontal_rect(
   mut rect: CellRect,
   origin_x_pt: f32,
@@ -3099,22 +4114,44 @@ fn sheet_horizontal_rect(
   rect
 }
 
-fn neighboring_column(column: u32, toward_right: bool, right_to_left: bool) -> Option<u32> {
-  if toward_right != right_to_left {
-    column.checked_add(1).filter(|column| *column <= 16_384)
-  } else {
-    column.checked_sub(1).filter(|column| *column >= 1)
-  }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct CellAreaRenderLayout {
   origin_x_pt: f32,
   origin_y_pt: f32,
   zoom_scale: f32,
+  printable_width_pt: f32,
   physical_page: CellRect,
+  camera_device: Option<PageCoordinates>,
   // Repeated rows/columns and the main area share one outer fill clip.
   fill_page: CellRect,
+}
+
+impl CellAreaRenderLayout {
+  fn paint_device(self) -> Option<PageCoordinates> {
+    self.camera_device.or_else(|| {
+      PageCoordinates::for_standard_size(self.physical_page.width_pt, self.physical_page.height_pt)
+    })
+  }
+
+  fn merged_wrap_rect(self, sheet: &CalcSheet, range: CellRange, mut rect: CellRect) -> CellRect {
+    if rect.width_pt <= self.printable_width_pt {
+      return rect;
+    }
+    // Printer pagination gives an oversized column a single print band.
+    // Excel wraps a merged value across the sum of those realized column
+    // spans before replaying the same lines on each horizontal continuation.
+    let removed_width = (range.start.col..=range.end.col)
+      .map(|column| {
+        let width = sheet.fixed_output_column_range_width_pt(column, column, self.zoom_scale);
+        (width - self.printable_width_pt).max(0.0)
+      })
+      .sum::<f32>();
+    if sheet.right_to_left() {
+      rect.x_pt += removed_width;
+    }
+    rect.width_pt -= removed_width;
+    rect
+  }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3136,12 +4173,16 @@ impl SheetPageTransform {
   }
 
   fn rect(self, rect: CellRect) -> CellRect {
+    let left = f64::from(rect.x_pt);
+    let top = f64::from(rect.y_pt);
+    // Carry the anchor extent into the page transform before adding its
+    // position. A distant marker must not change the bitmap's density.
     let bounds = common::drawingml_geometry::transform_rect_bounds(
       KurboRect::new(
-        f64::from(rect.x_pt),
-        f64::from(rect.y_pt),
-        f64::from(rect.x_pt + rect.width_pt),
-        f64::from(rect.y_pt + rect.height_pt),
+        left,
+        top,
+        left + f64::from(rect.width_pt),
+        top + f64::from(rect.height_pt),
       ),
       self.0,
     );
@@ -3178,11 +4219,67 @@ fn render_cell_area(
 ) {
   let cell_paint_start = items.len();
   let area_rect = page.sheet.fixed_output_range_rect(area, layout.zoom_scale);
-  let page_clip_rect = CellRect {
+  let painted_area = CellRect {
     x_pt: layout.origin_x_pt,
     y_pt: layout.origin_y_pt,
     width_pt: area_rect.width_pt,
     height_pt: area_rect.height_pt,
+  };
+  let fill_page = layout.fill_page;
+  let limit_cell_width = painted_area.x_pt < fill_page.x_pt - XLSX_GRID_DOT_PT / 2.0
+    || painted_area.x_pt + painted_area.width_pt
+      > fill_page.x_pt + fill_page.width_pt + XLSX_GRID_DOT_PT / 2.0;
+  let clip_to_page_width = |cell: CellRect| {
+    intersect_cell_paint_rect(
+      cell,
+      common_rect(
+        fill_page.x_pt,
+        cell.y_pt,
+        fill_page.width_pt,
+        cell.height_pt,
+      ),
+    )
+  };
+  let page_clip_rect = if limit_cell_width {
+    clip_to_page_width(painted_area)
+  } else {
+    painted_area
+  };
+  let page_paint_clip = fixed_output_device::cell_paint_clip(page_clip_rect);
+  let fill_paint_clip = if limit_cell_width {
+    cell_background_device_rect(fill_page, fill_page)
+  } else {
+    fixed_output_device::cell_paint_clip(fill_page)
+  };
+  let cell_area_grid = cell_background_device_rect(page_clip_rect, fill_page);
+  let right_to_left = page.sheet.right_to_left();
+  // Excel initializes conditional styles for a horizontal print slice when
+  // any saved rule reaches its first column or a column farther right.
+  // Overflow from an earlier cell then uses that cell's matching rules.
+  // A slice past all rule columns instead paints the underlying cell style.
+  let scans_conditional_styles = page
+    .sheet
+    .metrics
+    .conditions
+    .conditional_formats
+    .iter()
+    .filter(|format| !format.rules.is_empty())
+    .flat_map(|format| &format.ranges)
+    .any(|range| range.end.col >= area.start.col);
+  let following_border_row = (!page.sheet.resources.tables.is_empty()
+    && page.area.is_some_and(|body| body.end.row == area.end.row)
+    && area.end.row < XLSX_MAX_ROW
+    && page.sheet.row_height_pt(area.end.row + 1) > 0.0)
+    .then_some(area.end.row + 1);
+  let following_border_column = (!limit_cell_width
+    && page.area == Some(area)
+    && area.end.col < XLSX_MAX_COLUMN
+    && !page.sheet.resources.tables.is_empty())
+  .then_some(area.end.col + 1);
+  let forward_alignment = if right_to_left {
+    x::HorizontalAlignmentValues::Right
+  } else {
+    x::HorizontalAlignmentValues::Left
   };
   let rotated_page_clip = if page.has_explicit_print_area {
     layout.fill_page
@@ -3200,29 +4297,81 @@ fn render_cell_area(
     }
   };
   // Office starts its search for strings spilling from earlier columns at
-  // the first data column on this page, or the page's last column when the
-  // page contains only overflow. The tdf124816 continuation and explicit
-  // K/R print-area controls retain different strings with identical glyph
-  // positions. A value anywhere in the page's row range moves this boundary;
-  // empty strings/formulas and hidden numbers count, formatting alone does not.
+  // the first data column on this page, or its last column on pages with
+  // only overflow. Authored cell records and row spans can move the scan
+  // past that column. The 45540 span controls keep the second page while
+  // hiding the last word. The 54206 controls expose the same paint boundary.
+  // A table owns its intersecting columns even on a row band with no
+  // stored values. Shortening the table above that band removes the spill.
+  let table_columns = page
+    .sheet
+    .resources
+    .tables
+    .iter()
+    .filter_map(|table| table.range)
+    .filter(|range| range.intersects(area))
+    .map(|range| range.start.col.max(area.start.col));
   let first_data_column = cells
     .iter()
-    .filter(|cell| {
-      area.contains(cell.address)
-        && (!cell.text.is_empty()
-          || cell.formula
-          || cell.data_type.is_some()
-          || !cell.rich_text_runs.is_empty())
-    })
+    .filter(|cell| area.contains(cell.address) && cell.has_scan_value())
     .map(|cell| cell.address.col)
-    .min()
-    .unwrap_or(area.end.col);
+    .chain(table_columns)
+    .min();
+  let following_horizontal_page = area.start.col > 1;
+  let scan_end_column = if following_horizontal_page
+    && page.area == Some(area)
+    && first_data_column.is_none()
+    && page.drawing_anchor_count == 0
+    && page.text_overflow_end_column >= area.start.col
+  {
+    // A cached report can reserve more columns than the overflow reaches.
+    // Scan only through the overflow extent on the last text-only slice.
+    // A drawing on that slice owns the full print band.
+    area.end.col.min(page.text_overflow_end_column)
+  } else {
+    area.end.col
+  };
+  let row_span_end = page.sheet.metrics.row_span_end;
+  let scan_after_row_spans = following_horizontal_page && row_span_end >= scan_end_column;
+  let scan_start_column = first_data_column.unwrap_or_else(|| {
+    if scan_after_row_spans {
+      // A saved span can continue beyond this page. Excel starts the
+      // overflow search after the full span, even on an empty page band.
+      return row_span_end.saturating_add(1).min(XLSX_MAX_COLUMN);
+    }
+    let scan_tail = CellRange::new(
+      CellAddress {
+        col: scan_end_column,
+        row: area.start.row,
+      },
+      CellAddress {
+        col: if following_horizontal_page {
+          XLSX_MAX_COLUMN
+        } else {
+          scan_end_column
+        },
+        row: area.end.row,
+      },
+    );
+    scan_end_column
+      .checked_add(1)
+      .filter(|column| *column <= XLSX_MAX_COLUMN)
+      .filter(|_| {
+        page
+          .sheet
+          .has_nondefault_direct_cell_formatting_in_range(&import.styles, scan_tail)
+      })
+      .unwrap_or(scan_end_column)
+  });
   let overflow_scan_area = CellRange::new(
     CellAddress {
-      col: first_data_column,
+      col: scan_start_column,
       row: area.start.row,
     },
-    area.end,
+    CellAddress {
+      col: scan_end_column.max(scan_start_column),
+      row: area.end.row,
+    },
   );
   let overflow_scan_rect = page
     .sheet
@@ -3235,18 +4384,28 @@ fn render_cell_area(
     },
     layout.origin_x_pt,
     area_rect.width_pt,
-    sheet_right_to_left(page.sheet),
+    right_to_left,
   );
   let occupied_cells = calc_occupied_text_cells(cells);
-  let has_drawing_canvas = page
-    .sheet
-    .resources
-    .drawings
-    .iter()
-    .any(|drawing| !drawing.anchors.is_empty());
+  let oblique_text_rows = page
+    .oblique_text_rows
+    .as_deref()
+    .filter(|_| page.area == Some(area));
+  let drawing_crosses_trailing_edge = page.trailing_text_column.is_some()
+    && page.starts_print_area_row
+    && !page.has_explicit_print_area
+    && print_drawing_crosses_trailing_column_edge(page.sheet, area);
   let mut deferred_edit_text_items = Vec::new();
   let mut cell_background_items = Vec::new();
+  let mut diagonal_items = Vec::new();
   let mut border_paints = Vec::new();
+  let paint_graphics = !page.page_settings.draft;
+  let print_grid = paint_graphics && page.page_settings.print_grid_lines;
+  let black_and_white = page.page_settings.black_and_white;
+  let paint_color_graphics = paint_graphics && !black_and_white;
+  let mut grid_paint_exclusions = Vec::new();
+  let mut grid_text_overflow = Vec::new();
+  let mut named_pivot_borders = Vec::new();
   let mut conditional_eval_cache = super::print::ConditionalFormatEvalCache::default();
   let cell_baseline_grid = page
     .sheet
@@ -3258,7 +4417,8 @@ fn render_cell_area(
       // already selected for this profile; retain the same font-box owner
       // vertically instead of centering natural font metrics in the line.
       (page.sheet.uses_unprofiled_excel_font_grid()
-        || page.sheet.uses_modern_excel_arial10_cell_text_grid())
+        || page.sheet.uses_modern_excel_arial10_cell_text_grid()
+        || page.sheet.uses_implicit_chartsheet_print_grid())
       .then_some(ExcelCellBaselineGrid::ExplicitNormalFont)
     })
     .or_else(|| {
@@ -3268,35 +4428,105 @@ fn render_cell_area(
         .then_some(ExcelCellBaselineGrid::LegacyExcel12Japanese)
     });
   let bottom_cell_baseline_grid = cell_baseline_grid.or_else(|| {
-    // Explicit Calibri11 Normal publishes the same independent printer/
-    // screen row-lower cache as the other explicit Normal fonts. Native
-    // bottom controls establish this owner without extending TOP/CENTER.
-    (import.styles.normal_style_uses_explicit_calibri_11()
+    // The themed printer grid also uses the Normal font's device
+    // conversion for bottom-aligned cells sharing a row with larger text.
+    ((page.sheet.uses_legacy_excel12_themed_print_grid()
+      || import.styles.normal_style_uses_explicit_calibri_11()
+      || import.styles.normal_style_uses_theme_east_asian_font()
+      || (page.sheet.uses_printer_cell_text_horizontal_grid()
+        && import.styles.default_font_uses_theme()))
       && page.sheet.fixed_output_row_lower_grid().is_some())
     .then_some(ExcelCellBaselineGrid::ExplicitNormalFont)
   });
-  let printer_normal_descent_px = bottom_cell_baseline_grid.and_then(|_| {
-    let mut style = import.styles.default_font_text_style();
-    super::text::scale_text_style_for_fixed_output(&mut style, layout.zoom_scale);
-    let char_set = if import.styles.font_charset_for_cell(None) == Some(2) {
-      2
-    } else {
-      0
-    };
-    super::worksheet::printer_font_vertical_metrics(&style, char_set, text_metrics)
-      .map(|metrics| metrics.descent_px)
-  });
+  // In the legacy themed grid, strings and centered values use the cell
+  // font's inset. Other formatted numbers keep their existing fit width.
+  let legacy_theme_insets = page.sheet.uses_legacy_excel12_themed_print_grid()
+    && import.styles.normal_style_uses_theme_east_asian_font();
+  let legacy_theme_text_insets = legacy_theme_insets
+    || (page.sheet.uses_legacy_calibri_default_columns()
+      && import.styles.normal_style_uses_theme_east_asian_font());
+  let themed_printer_edit_grid = (page.sheet.uses_printer_cell_text_horizontal_grid()
+    && import.styles.default_font_uses_theme())
+    || (legacy_theme_insets && bottom_cell_baseline_grid.is_some());
+  let mut normal_font_metrics = None;
+  let mut printer_normal_metrics = |text_metrics: &mut TextMetrics| {
+    *normal_font_metrics.get_or_insert_with(|| {
+      let mut style = import.styles.default_font_text_style();
+      super::text::scale_text_style_for_fixed_output(&mut style, layout.zoom_scale);
+      let char_set = if import.styles.font_charset_for_cell(None) == Some(2) {
+        2
+      } else {
+        0
+      };
+      super::worksheet::printer_font_vertical_metrics(&style, char_set, text_metrics)
+    })
+  };
+  let printer_normal_descent_px = bottom_cell_baseline_grid
+    .and_then(|_| printer_normal_metrics(text_metrics))
+    .map(|metrics| metrics.descent_px);
+  let mut olap_lower_extent = None;
   for cell in cells {
+    let trailing_border_row = cell.address.row > area.end.row;
+    if trailing_border_row && !(area.start.col..=area.end.col).contains(&cell.address.col) {
+      continue;
+    }
     let merged_range = page.sheet.merged_range_for_cell(cell.address);
     let table_builtin_style = super::table::builtin_table_style_for_address(
       &page.sheet.resources.tables,
       &import.styles,
       cell.address,
     );
-    let pivot_builtin_style =
-      super::pivot::pivot_builtin_style_for_address(page.sheet, &import.styles, cell.address);
-    let mut alignment = import.styles.alignment_for_cell(cell.style_index);
-    if pivot_builtin_style.left_align {
+    let pivot_builtin_style = super::pivot::pivot_builtin_style_for_address(
+      page.sheet,
+      &import.styles,
+      cell.address,
+      cell.pivot_title_field,
+    );
+    let in_area = area.contains(cell.address);
+    // The table style can initialize border paint in the first column
+    // beyond this slice, even at the end of an explicit print area.
+    let following_table_edge = following_border_column == Some(cell.address.col)
+      && (table_builtin_style.borders.left.is_some()
+        || table_builtin_style.borders.top.is_some()
+        || table_builtin_style.outline_borders.left.is_some());
+    let legacy_pivot = legacy_theme_insets && pivot_builtin_style.cached_report;
+    let named_pivot_grid = legacy_pivot && pivot_builtin_style.border_precedence.is_some();
+    let preceding_pivot_edge = named_pivot_grid
+      && !page.has_explicit_print_area
+      && first_data_column.is_none()
+      && cell.address.col + 1 == area.start.col;
+    if trailing_border_row && pivot_builtin_style.borders.top.is_none() {
+      continue;
+    }
+    let printer_general_number =
+      page.sheet.uses_printer_general_number_grid() && calc_cell_is_general_number(cell);
+    // General in legacy themed workbooks uses the same digit slots and
+    // quarter-digit insets as the modern printer grid. In 48539.xlsx a
+    // one-pixel increase in the stored width adds a digit to the same value.
+    let printer_text_grid = page.sheet.uses_printer_cell_text_horizontal_grid()
+      || printer_general_number
+      || pivot_builtin_style.olap_report
+      || legacy_pivot;
+    let mut alignment = import
+      .styles
+      .text_alignment_for_cell(cell.style_index, cell.phonetics.is_some());
+    let cached_indent = pivot_builtin_style.cached_indent;
+    let saved_horizontal = alignment.and_then(|alignment| alignment.horizontal);
+    let keep_cached_pivot_alignment = pivot_builtin_style.preserves_saved_alignment()
+      && matches!(
+        saved_horizontal,
+        Some(
+          x::HorizontalAlignmentValues::Right
+            | x::HorizontalAlignmentValues::Center
+            | x::HorizontalAlignmentValues::CenterContinuous
+        )
+      );
+    let keep_numeric_pivot_alignment = pivot_builtin_style.left_align
+      && import.styles.has_explicit_ui_language()
+      && calc_cell_is_value(cell)
+      && saved_horizontal != Some(x::HorizontalAlignmentValues::Left);
+    let keep_pivot_alignment = keep_cached_pivot_alignment || keep_numeric_pivot_alignment;
+    if pivot_builtin_style.left_align && cached_indent.is_none() && !keep_pivot_alignment {
       let mut pivot_alignment = alignment.unwrap_or_default();
       pivot_alignment.horizontal = Some(x::HorizontalAlignmentValues::Left);
       alignment = Some(pivot_alignment);
@@ -3307,19 +4537,73 @@ fn render_cell_area(
       alignment = Some(pivot_alignment);
     }
     let mut borders = table_builtin_style.borders;
-    // Direct cell paint wins over the named style; tableBorderDxfId then
-    // overrides the perimeter, even over a thicker direct cell border.
-    merge_cell_borders(
-      &mut borders,
-      import.styles.borders_for_cell(cell.style_index),
-    );
+    let saved_borders = import.styles.borders_for_cell(cell.style_index);
+    // A top edge on the immediately following row suppresses the named
+    // table style's bottom edge at the end of the current print band.
+    // The next row still owns its top edge on its own page.
+    if borders.bottom.is_some()
+      && cell.address.row == area.end.row
+      && let Some(row) = following_border_row
+      && following_row_has_top_border(
+        import,
+        page.sheet,
+        CellAddress {
+          row,
+          col: cell.address.col,
+        },
+        scans_conditional_styles,
+        &mut conditional_eval_cache,
+      )
+    {
+      borders.bottom = None;
+    }
+    // tableBorderDxfId overrides the table's perimeter, including thicker
+    // directly authored cell borders. Cached pivots use their saved edges.
+    merge_cell_borders(&mut borders, saved_borders);
     merge_cell_borders(&mut borders, table_builtin_style.outline_borders);
     merge_cell_borders(&mut borders, pivot_builtin_style.borders);
+    let mut border_precedence = pivot_builtin_style.border_precedence;
+    if pivot_builtin_style.cached_report
+      && let Some(precedence) = &mut border_precedence
+    {
+      merge_cell_borders(&mut borders, saved_borders);
+      for (rank, border) in precedence.sides.iter_mut().zip(saved_borders.sides()) {
+        if border.is_some() {
+          *rank = u8::MAX;
+        }
+      }
+    }
     if let Some(format_id) = cell.pivot_format_id
       && let Some(pivot_borders) = import.styles.differential_borders(format_id)
     {
       merge_cell_borders(&mut borders, pivot_borders);
+      if let Some(precedence) = &mut border_precedence {
+        for (rank, border) in precedence.sides.iter_mut().zip(pivot_borders.sides()) {
+          if border.is_some() {
+            *rank = 0;
+          }
+        }
+      }
     }
+    let conditional = if scans_conditional_styles {
+      conditional_cell_style(
+        import,
+        page.sheet,
+        ConditionalCell {
+          address: cell.address,
+          text: &cell.text,
+          data_type: cell.data_type,
+          color_scale_fill: cell.color_scale_fill,
+        },
+        &mut conditional_eval_cache,
+      )
+    } else {
+      ConditionalCellStyle::default()
+    };
+    if let Some(conditional_borders) = conditional.borders {
+      merge_cell_borders(&mut borders, conditional_borders);
+    }
+    let diagonal_borders = borders;
     let shear = cell_border_shear(alignment.and_then(|a| a.text_rotation), borders);
     // The upper horizontal edge of a slanted cell lies outside Office's
     // print clip on the first printed row. A6:C9 controls omit the same
@@ -3327,23 +4611,35 @@ fn render_cell_area(
     if shear.is_some() && cell.address.row == area.start.row {
       borders.top = None;
     }
-    if area.contains(cell.address) {
+    let mut oversize_border = None;
+    if paint_graphics
+      && (in_area
+        || trailing_border_row
+        || preceding_pivot_edge
+        || following_table_edge && borders.left.is_some())
+    {
       // Merged cells keep individual perimeter segments. Office suppresses
       // internal edges but does not stretch the anchor's borders over the
       // merged rectangle; covered cells still contribute their outer edges.
       if let Some(merged) = merged_range {
-        if cell.address.col != merged.start.col {
-          borders.left = None;
-        }
-        if cell.address.col != merged.end.col {
-          borders.right = None;
-        }
-        if cell.address.row != merged.start.row {
-          borders.top = None;
-        }
-        if cell.address.row != merged.end.row {
-          borders.bottom = None;
-        }
+        borders = borders.on_merged_perimeter(merged, cell.address);
+      }
+      if trailing_border_row {
+        borders = super::styles::BorderRecord {
+          top: borders.top,
+          ..Default::default()
+        };
+      }
+      if preceding_pivot_edge {
+        // The ending horizontal rules retain their inclusive printer dot
+        // at the start of an automatic text-overflow page.
+        borders.left = None;
+        borders.right = None;
+      }
+      if following_table_edge {
+        let leading = borders.left;
+        borders = super::styles::BorderRecord::default();
+        borders.set_side(usize::from(right_to_left), leading);
       }
       let rect = page
         .sheet
@@ -3357,23 +4653,74 @@ fn render_cell_area(
           },
           layout.origin_x_pt,
           area_rect.width_pt,
-          sheet_right_to_left(page.sheet),
+          right_to_left,
         );
+        let uses_print_band =
+          limit_cell_width && area.start.col == area.end.col && !preceding_pivot_edge;
+        let rect = if uses_print_band {
+          // The clipped column's outside edge is an authored border on the
+          // physical band. Its full thickness can straddle the fill clip.
+          oversize_border = Some(border_paints.len());
+          clip_to_page_width(rect)
+        } else {
+          rect
+        };
+        if let Some(precedence) = border_precedence.filter(|style| style.sides != [0; 4]) {
+          named_pivot_borders.push((border_paints.len(), precedence));
+        }
         border_paints.push(CellBorderPaint {
           rect,
           borders,
           shear,
+          clip: if following_table_edge {
+            // The off-page cell contributes its edge up to the last
+            // printer dot. Its perpendicular rules do not close the ends.
+            let row = cell_border_device_rect(rect, fill_page);
+            Some(CellRect {
+              x_pt: 0.0,
+              width_pt: layout.physical_page.width_pt,
+              height_pt: row.height_pt + XLSX_GRID_DOT_PT,
+              ..row
+            })
+          } else if preceding_pivot_edge {
+            Some(CellRect {
+              x_pt: if right_to_left {
+                cell_area_grid.x_pt + cell_area_grid.width_pt - XLSX_GRID_DOT_PT
+              } else {
+                cell_area_grid.x_pt
+              },
+              width_pt: XLSX_GRID_DOT_PT,
+              ..cell_area_grid
+            })
+          } else {
+            (named_pivot_grid || limit_cell_width && !uses_print_band).then_some(cell_area_grid)
+          },
         });
       }
+    }
+    if trailing_border_row {
+      continue;
     }
     if merged_range.is_some_and(|merged| cell.address != merged.start) {
       continue;
     }
-    let rect = page
+    let mut rect = page
       .sheet
       .fixed_output_cell_rect(cell.address, layout.zoom_scale);
     if rect.width_pt <= 0.0 || rect.height_pt <= 0.0 {
       continue;
+    }
+    if !page.has_explicit_print_area
+      && cell.address.col < area.start.col
+      && merged_range.is_none()
+      && rect.width_pt > layout.printable_width_pt
+    {
+      // In the implicit overflow scan an oversized column occupies its
+      // physical print band. Keep the trailing edge registered to the next
+      // column and replay the text from the band's leading edge. Native
+      // width and margin controls move that edge with the printable width.
+      rect.x_pt += rect.width_pt - layout.printable_width_pt;
+      rect.width_pt = layout.printable_width_pt;
     }
     let CellRect {
       x_pt,
@@ -3389,21 +4736,62 @@ fn render_cell_area(
       },
       layout.origin_x_pt,
       area_rect.width_pt,
-      sheet_right_to_left(page.sheet),
+      page.sheet.right_to_left(),
     );
-    // FillInfo retains one column on either side of ScOutputData's logical
-    // range, but DrawStrings and DrawEdit paint only through mnX2. The extra
-    // cell remains useful as occupied/overflow context and may contribute
-    // text that extends left into the page; it does not own ordinary cell
-    // paint on this page.
-    let scan_context_only = !area.contains(cell.address);
-    let owns_merged_text = page
-      .sheet
-      .merged_range_for_cell(cell.address)
-      .is_some_and(|merged| merged.intersects(area));
-    if scan_context_only
-      && !owns_merged_text
-      && cell.address.col < area.start.col
+    // Cells outside the logical range supply overflow context. A merge
+    // anchor also owns the pieces of its rectangle on subsequent pages.
+    let scan_context_only = !in_area;
+    let owns_merged_content = merged_range.is_some_and(|merged| merged.intersects(area));
+    if paint_graphics
+      && (!scan_context_only || owns_merged_content)
+      && let Some(mut diagonal) = diagonal_borders.diagonal
+    {
+      if black_and_white {
+        diagonal.style.color = RgbColor::default();
+      }
+      let cell = CellRect {
+        x_pt,
+        y_pt,
+        width_pt,
+        height_pt,
+      };
+      let start = diagonal_items.len();
+      cell_border_pattern::paint_diagonal(
+        &mut diagonal_items,
+        cell_border_device_rect(cell, layout.fill_page),
+        diagonal_borders,
+        diagonal,
+        layout.zoom_scale,
+        rotated_page_clip,
+        shear,
+      );
+      if let Some(shear) = shear {
+        shear_cell_paint(&mut diagonal_items[start..], cell, shear, rotated_page_clip);
+      }
+    }
+    let preceding_cell =
+      scan_context_only && !owns_merged_content && cell.address.col < area.start.col;
+    // The oblique row scan begins at the first rotated cell and reaches the
+    // last rotated cell on the far side of a page break. Between those
+    // edges and the page body the fast text path retains its operators.
+    let oblique_scan_cell = scan_context_only
+      && merged_range.is_none()
+      && oblique_text_rows
+        .and_then(|rows| rows.get(&cell.address.row))
+        .is_some_and(|columns| {
+          if preceding_cell {
+            cell.address.col > *columns.start()
+          } else {
+            cell.address.col < *columns.end()
+          }
+        });
+    // A text-only overflow page reads the persisted cell format of a cached
+    // report. Continuations with report cells still paint their pivot style.
+    let pivot_report_continuation = preceding_cell && legacy_pivot && first_data_column.is_some();
+    let use_saved_pivot_font =
+      preceding_cell && pivot_builtin_style.cached_report && first_data_column.is_none();
+    if preceding_cell
+      && !oblique_scan_cell
       && (calc_cell_is_value(cell) || calc_cell_is_logical_value(cell))
       && !alignment
         .and_then(|a| a.text_rotation)
@@ -3419,71 +4807,96 @@ fn render_cell_area(
         width_pt,
         height_pt,
       };
-      let reaches_scan = if page.sheet.uses_printer_cell_text_horizontal_grid() {
-        printer_cell_clip_reaches_overflow_scan(
-          printer_cell_text_clip_rect(rect, layout.fill_page),
-          page_clip_rect,
-          overflow_scan_rect,
-        )
+      let clip = if printer_text_grid {
+        printer_cell_text_clip_rect(rect, layout.fill_page)
       } else {
-        rect_intersects_clip(
-          x_pt,
-          y_pt,
-          x_pt + width_pt,
-          y_pt + height_pt,
-          overflow_scan_rect,
-        )
+        rect
       };
-      if !reaches_scan {
+      if !printer_cell_clip_reaches_overflow_scan(clip, page_clip_rect, overflow_scan_rect) {
         continue;
       }
     }
-    if !scan_context_only {
+    if paint_color_graphics && (!scan_context_only || owns_merged_content) {
       let fill_start = cell_background_items.len();
-      let solid = |color| super::styles::FillRecord {
-        color: Some(color),
-        ..Default::default()
-      };
-      let fill = conditional_fill(import, page.sheet, cell, &mut conditional_eval_cache)
-        .or_else(|| {
-          cell
-            .pivot_format_id
-            .and_then(|id| import.styles.differential_fill(id))
-        })
-        .or_else(|| pivot_builtin_style.fill.map(solid))
-        .or_else(|| {
-          // A visible cell fill overrides both builtin and custom table
-          // styles. "No fill" leaves table stripes visible, including when
-          // the cell XF explicitly sets applyFill with fillId zero.
-          let fill = import.styles.fill_for_cell(cell.style_index);
-          (fill.color.is_some() || fill.pattern.is_some()).then_some(fill)
-        })
-        .or_else(|| table_builtin_style.fill.map(solid))
-        .unwrap_or_else(|| import.styles.fill_for_cell(cell.style_index));
-      if let Some(pattern) = fill.pattern {
-        cell_background_items.push(PageItem::Path(common::PathItem {
-          bounds: common_rect(x_pt, y_pt, width_pt, height_pt),
-          points: vec![
-            common_point(x_pt, y_pt),
-            common_point(x_pt + width_pt, y_pt),
-            common_point(x_pt + width_pt, y_pt + height_pt),
-            common_point(x_pt, y_pt + height_pt),
-          ],
-          commands: Vec::new(),
-          closed: true,
-          fill: common::Fill::Pattern(pattern),
-          stroke: None,
-        }));
-      } else if let Some(fill_color) = fill.color
-        && let Some(fill_rect) = fixed_output_solid_cell_fill_rect(
-          CellRect {
-            x_pt,
-            y_pt,
-            width_pt,
-            height_pt,
+      let base_fill = || {
+        pivot_builtin_style.fill.map_or_else(
+          || {
+            let fill = import.styles.fill_for_cell(cell.style_index);
+            // Table styles layer over Normal and can explicitly clear its
+            // background. A different cell fill still takes precedence.
+            if let Some(table_fill) = table_builtin_style.fill
+              && !import.styles.cell_fill_overrides_table(cell.style_index)
+              && let Some(table_fill) = table_fill.resolve(&import.styles)
+            {
+              return table_fill.with_pattern_background_from(|| fill);
+            }
+            fill
           },
-          layout.fill_page,
+          super::styles::FillRecord::solid,
         )
+      };
+      let pivot_fill = || {
+        cell
+          .pivot_format_id
+          .and_then(|id| import.styles.differential_fill(id))
+          .map_or_else(&base_fill, |fill| {
+            fill.with_pattern_background_from(base_fill)
+          })
+      };
+      let fill = conditional.fill.map_or_else(&pivot_fill, |fill| {
+        fill.with_pattern_background_from(pivot_fill)
+      });
+      let masks_grid = print_grid && shear.is_none();
+      let cell_rect = CellRect {
+        x_pt,
+        y_pt,
+        width_pt,
+        height_pt,
+      };
+      let fragment_clip = merged_range
+        .filter(|merged| !area.contains(merged.start) || !area.contains(merged.end))
+        .map(|_| cell_area_grid)
+        .or(limit_cell_width.then_some(cell_area_grid));
+      let gradient_paint = fill.gradient.as_ref().and_then(|gradient| {
+        let (rect, paint) = cell_gradient::paint(
+          gradient,
+          cell_rect,
+          layout.fill_page,
+          fill_paint_clip,
+          merged_range.is_some(),
+          shear,
+        )?;
+        let rect = match fragment_clip {
+          Some(clip) => clip_cell_rect(rect, clip)?,
+          None => rect,
+        };
+        Some((rect, paint))
+      });
+      let fill_rect = if fill.gradient.is_some() {
+        gradient_paint.as_ref().map(|(rect, _)| *rect)
+      } else if fill.color.is_some()
+        || (masks_grid || fragment_clip.is_some()) && fill.pattern.is_some()
+      {
+        fixed_output_solid_cell_fill_rect(
+          cell_rect,
+          layout.fill_page,
+          if named_pivot_grid {
+            cell_area_grid
+          } else {
+            fragment_clip.unwrap_or(fill_paint_clip)
+          },
+        )
+      } else {
+        None
+      };
+      if let Some((rect, gradient)) = gradient_paint {
+        cell_background_items.push(cell_background_path(rect, gradient));
+      } else if let Some(pattern) = fill.pattern
+        && let Some(rect) = fragment_clip.map_or(Some(cell_rect), |_| fill_rect)
+      {
+        cell_background_items.push(cell_background_path(rect, common::Fill::Pattern(pattern)));
+      } else if let Some(fill_color) = fill.color
+        && let Some(fill_rect) = fill_rect
       {
         cell_background_items.push(PageItem::Rect(RectItem {
           x_pt: fill_rect.x_pt,
@@ -3496,15 +4909,13 @@ fn render_cell_area(
           stroke_opacity: 1.0,
         }));
       }
+      if masks_grid && let Some(fill_rect) = fill_rect {
+        grid_paint_exclusions.push(fill_rect);
+      }
       if let Some(shear) = shear {
         shear_cell_paint(
           &mut cell_background_items[fill_start..],
-          CellRect {
-            x_pt,
-            y_pt,
-            width_pt,
-            height_pt,
-          },
+          cell_rect,
           shear,
           rotated_page_clip,
         );
@@ -3520,42 +4931,84 @@ fn render_cell_area(
       width_pt,
       height_pt,
     };
-    if !scan_context_only && let Some(bar) = cell.data_bar {
-      render_cell_data_bar(
-        items,
-        bar,
-        cell_rect,
-        layout.zoom_scale,
-        sheet_right_to_left(page.sheet),
-      );
+    let cell_rect = if limit_cell_width && !scan_context_only && merged_range.is_none() {
+      clip_to_page_width(cell_rect)
+    } else if page.trailing_text_column == Some(cell.address.col)
+      && !owns_merged_content
+      && alignment.is_some_and(|alignment| alignment.wrap_text)
+      && cell_rect.width_pt > layout.printable_width_pt
+    {
+      // An empty leading slice can retain the following wrapped cell only
+      // if it fits the printable width that owns that cell on its own page.
+      // A wider print band or shorter wrapped text recovers the operator.
+      CellRect {
+        x_pt: if right_to_left {
+          cell_rect.x_pt + cell_rect.width_pt - layout.printable_width_pt
+        } else {
+          cell_rect.x_pt
+        },
+        width_pt: layout.printable_width_pt,
+        ..cell_rect
+      }
+    } else {
+      cell_rect
+    };
+    if paint_color_graphics
+      && !scan_context_only
+      && let Some(bar) = cell.data_bar
+    {
+      let rtl = page.sheet.right_to_left();
+      let bar_rect = if bar.legacy || pivot_builtin_style.olap_report {
+        // Legacy bars and the OLAP edit grid reserve eight leading printer
+        // dots before the data bar's own padding. The trailing edge stays fixed.
+        let inset = DATA_BAR_PRINTER_INSET_PT;
+        CellRect {
+          x_pt: cell_rect.x_pt + if rtl { 0.0 } else { inset },
+          width_pt: (cell_rect.width_pt - inset).max(0.0),
+          ..cell_rect
+        }
+      } else {
+        cell_rect
+      };
+      render_cell_data_bar(items, bar, bar_rect, layout.zoom_scale, rtl);
     }
     let mut measurement_style = import.styles.text_style_for_cell(cell.style_index);
-    let direct_font_color = import
-      .styles
-      .direct_nondefault_font_color_for_cell(cell.style_index);
+    let cell_font_color = measurement_style.color;
+    let direct_font_color = if table_builtin_style.text_color.is_some() {
+      import.styles.table_font_color_for_cell(cell.style_index)
+    } else {
+      import
+        .styles
+        .direct_nondefault_font_color_for_cell(cell.style_index)
+    };
     super::table::apply_builtin_table_text_style(
       table_builtin_style,
       &import.styles,
       &mut measurement_style,
     );
-    super::pivot::apply_builtin_pivot_text_style(
-      pivot_builtin_style,
-      &import.styles,
-      &mut measurement_style,
-    );
+    if !use_saved_pivot_font {
+      super::pivot::apply_builtin_pivot_text_style(
+        pivot_builtin_style,
+        &import.styles,
+        &mut measurement_style,
+      );
+    }
     if let Some(color) = direct_font_color {
       measurement_style.color = color;
     }
     if let Some(color) = cell.number_format_color {
-      measurement_style.color = color;
+      measurement_style.color = match color {
+        NumberFormatColor::CellFont => cell_font_color,
+        NumberFormatColor::Explicit(color) => color,
+      };
     }
-    apply_conditional_text_style(
-      import,
-      page.sheet,
-      cell,
-      &mut measurement_style,
-      &mut conditional_eval_cache,
-    );
+    measurement_style.spreadsheet_emoji_selector_glyphs =
+      super::text::uses_emoji_selector_glyphs(&cell.rendered_text);
+    if let Some(id) = conditional.font_id {
+      import
+        .styles
+        .apply_differential_text_style(id, &mut measurement_style);
+    }
     // sc/source/ui/view/output2.cxx ScDrawStringsVars::SetPattern(). Calc's
     // print map mode scales cell geometry and the font used for measurement.
     if let Some(format_id) = cell.pivot_format_id {
@@ -3571,15 +5024,21 @@ fn render_cell_area(
       print_scale: layout.zoom_scale,
     };
     super::text::scale_text_style_for_fixed_output(&mut measurement_style, layout.zoom_scale);
-    if let Some(spacing_pt) = text_metrics.gdi_synthetic_bold_character_spacing_pt(
+    let synthetic_bold_spacing = text_metrics.gdi_synthetic_bold_character_spacing_pt(
       &cell.rendered_text,
       &measurement_style,
       units::OFFICE_FIXED_OUTPUT_DPI,
-    ) {
+    );
+    if let Some(spacing_pt) = synthetic_bold_spacing {
       // Office's SimHei controls match integer device advances plus GDI's
       // one-pixel synthetic-bold expansion, independently of font size.
       measurement_style.character_spacing_pt = spacing_pt;
-    } else if page.sheet.uses_legacy_excel12_fixed_output_grid()
+    } else if !pivot_builtin_style.olap_report
+      && (page.sheet.uses_legacy_excel12_fixed_output_grid()
+        || cell.number_format_layout.is_some()
+          && (legacy_pivot
+            || legacy_theme_insets
+              && cell.number_format_state == super::print::NumberFormatRenderState::Text))
       && let Some(spacing_pt) = text_metrics.gdi_uniform_device_character_spacing_pt(
         &cell.rendered_text,
         &measurement_style,
@@ -3594,56 +5053,168 @@ fn render_cell_area(
       // normal shaping path above.
       measurement_style.character_spacing_pt = spacing_pt;
     }
-    if !scan_context_only {
-      render_cell_icon_set(
-        items,
-        cell,
-        cell_rect,
-        import
-          .styles
-          .icon_set_print_metrics(measurement_style.font_size_pt),
-      );
-    }
-    if cell.rendered_text.is_empty()
-      || cell.icon_set.is_some_and(|icon_set| !icon_set.show_value)
-      || cell.data_bar.is_some_and(|bar| !bar.show_value)
-    {
+    let icon = cell
+      .icon_set
+      .and_then(|selection| selection.icon)
+      .filter(|_| paint_color_graphics && !scan_context_only)
+      .map(|icon| {
+        let expanded = has_legacy_western_icon_slot(&font_print_context.style, text_metrics);
+        let mut metrics = import.styles.icon_set_print_metrics(
+          measurement_style.font_size_pt,
+          layout.zoom_scale,
+          expanded,
+        );
+        if metrics.expanded
+          && let Some(inset) = printer_cell_text_inset_pt(&measurement_style, text_metrics)
+        {
+          metrics.leading_inset_pt = inset;
+        }
+        (icon, metrics)
+      });
+    let hide_value = cell.rendered_text.is_empty()
+      || cell.icon_set.is_some_and(|selection| !selection.show_value)
+      || cell.data_bar.is_some_and(|bar| !bar.show_value);
+    if hide_value && icon.is_none() {
       continue;
     }
-    let alignment_indent = alignment.map_or(0i64, |alignment| {
-      i64::from(alignment.indent.unwrap_or(0)) + i64::from(alignment.relative_indent.unwrap_or(0))
+    let mut horizontal_alignment = calc_cell_horizontal_alignment(cell, alignment);
+    let centered_pivot_button = matches!(
+      horizontal_alignment,
+      x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous
+    ) && alignment.is_some_and(|align| align.wrap_text)
+      && cached_indent.is_some_and(|indent| indent != CachedPivotIndent::NoDrill);
+    let cached_indent = cached_indent.map(|indent| {
+      // Left and centered edit text reserve space for the drill button.
+      if horizontal_alignment == x::HorizontalAlignmentValues::Left || centered_pivot_button {
+        indent
+      } else {
+        CachedPivotIndent::NoDrill
+      }
     });
+    let use_font_insets = printer_text_grid
+      || (legacy_theme_text_insets
+        && (cell.number_format_state == super::print::NumberFormatRenderState::Text
+          || matches!(
+            horizontal_alignment,
+            x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous
+          )));
+    let cell_text_inset = (use_font_insets
+      || cached_indent.is_some_and(|indent| indent != CachedPivotIndent::NoDrill))
+    .then(|| printer_cell_text_inset_pt(&measurement_style, text_metrics))
+    .flatten()
+    .map(|inset| {
+      // Synthetic bold in the cached report reserves an additional
+      // printer dot for each horizontal inset, including a drill slot's.
+      if legacy_pivot && synthetic_bold_spacing.is_some() {
+        inset + XLSX_GRID_DOT_PT
+      } else {
+        inset
+      }
+    });
+    let cached_pivot_spacing = cached_indent.map(|indent| {
+      if indent == CachedPivotIndent::NoDrill {
+        return (0.0, 0.0);
+      }
+      let button_limit_dots = printer_normal_metrics(text_metrics)
+        .map_or(67.0, |metrics| (0.7 * metrics.height_px()).floor());
+      let button_rect = if centered_pivot_button {
+        // A vertical merge centers the caption within its full span. The
+        // drill button still takes its size from the first worksheet row.
+        CellRect {
+          height_pt: page.sheet.fixed_output_row_range_height_pt(
+            cell.address.row,
+            cell.address.row,
+            layout.zoom_scale,
+          ),
+          ..cell_rect
+        }
+      } else {
+        cell_rect
+      };
+      cached_pivot_caption_spacing(
+        indent,
+        button_rect,
+        layout.fill_page,
+        cell_text_inset.unwrap_or(XLSX_CELL_TEXT_INSET_PT),
+        button_limit_dots,
+      )
+    });
+    let alignment_indent = alignment.map_or(0, super::styles::AlignmentRecord::indent_levels);
     let alignment_indent_pt = if alignment_indent > 0 {
       // The reference Normal-font indent is independent of worksheet zoom.
       // relativeIndent reaching this point came from a differential format
       // and adjusts the same count of three-space increments.
-      import
+      let normal_increment = import
         .styles
-        .fixed_output_alignment_indent_increment_pt(text_metrics)
-        * alignment_indent as f32
+        .fixed_output_alignment_indent_increment_pt(text_metrics);
+      let increment = cached_pivot_spacing.map_or_else(
+        || {
+          pivot_builtin_style
+            .alignment_indent_increment_pt(normal_increment, font_print_context.style.font_size_pt)
+        },
+        |(_, extra_indent)| normal_increment + extra_indent,
+      );
+      increment * alignment_indent as f32
     } else {
       0.0
     };
-    let pivot_text_indent_pt = pivot_builtin_style.text_indent_pt() * layout.zoom_scale;
-    let text_indent_pt = pivot_text_indent_pt + alignment_indent_pt;
-    let cell_text_rect = if page.sheet.uses_printer_cell_text_horizontal_grid() {
-      excel_printer_cell_text_horizontal_rect(
-        cell_rect,
-        layout.fill_page,
-        alignment.is_some_and(|alignment| alignment.wrap_text),
-        calc_cell_horizontal_alignment(cell, alignment),
-        &measurement_style,
-        text_metrics,
+    let pivot_text_indent_pt = if keep_pivot_alignment && !centered_pivot_button {
+      // Saved and General alignment use the cell's own text area.
+      0.0
+    } else {
+      cached_pivot_spacing.map_or_else(
+        || {
+          pivot_builtin_style
+            .text_indent_pt(font_print_context.style.font_size_pt, layout.zoom_scale)
+        },
+        |(drill_slot, _)| drill_slot,
       )
+    };
+    let text_indent_pt = pivot_text_indent_pt + alignment_indent_pt;
+    let center_across_end = (horizontal_alignment
+      == x::HorizontalAlignmentValues::CenterContinuous
+      && merged_range.is_none())
+    .then(|| {
+      page
+        .sheet
+        .center_across_end_column(cell.address, &import.styles)
+    })
+    .filter(|&end| end > cell.address.col);
+    let text_bounds = if let Some(end) = center_across_end {
+      let span_width =
+        page
+          .sheet
+          .fixed_output_column_range_width_pt(cell.address.col, end, layout.zoom_scale);
+      CellRect {
+        x_pt: if right_to_left {
+          x_pt + width_pt - span_width
+        } else {
+          x_pt
+        },
+        width_pt: span_width,
+        ..cell_rect
+      }
+    } else if let Some(merged) = merged_range
+      && alignment
+        .is_some_and(|alignment| alignment.wrap_text && alignment.text_rotation.unwrap_or(0) == 0)
+    {
+      layout.merged_wrap_rect(page.sheet, merged, cell_rect)
     } else {
       cell_rect
     };
+    let cell_text_rect = excel_printer_cell_text_horizontal_rect(
+      text_bounds,
+      layout.fill_page,
+      alignment.is_some_and(|alignment| alignment.wrap_text),
+      horizontal_alignment,
+      cell_text_inset.filter(|_| use_font_insets),
+    );
     let text_cell_rect = if text_indent_pt > 0.0 {
       // Indentation owns the full origin displacement, even beyond a narrow
       // cell. Keep the signed fitting capacity until neighbor overflow is
       // resolved; clamping the origin would paint a different cell's text.
       let inset = text_indent_pt;
-      let leading_shift = match calc_cell_horizontal_alignment(cell, alignment) {
+      let leading_shift = match horizontal_alignment {
         x::HorizontalAlignmentValues::Right => 0.0,
         x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous => {
           // Applied indent is limited to left/right/distributed in ECMA-376.
@@ -3656,14 +5227,37 @@ fn render_cell_area(
       };
       CellRect {
         x_pt: cell_text_rect.x_pt + leading_shift,
-        width_pt: cell_text_rect.width_pt - inset,
+        width_pt: cell_text_rect.width_pt
+          - if horizontal_alignment == x::HorizontalAlignmentValues::Distributed {
+            inset + alignment_indent_pt
+          } else {
+            inset
+          },
         ..cell_text_rect
       }
     } else {
       cell_text_rect
     };
+    // The icon takes one slot from numeric fitting. Excel keeps the ordinary
+    // center and trailing anchors, and moves left-aligned text past the slot.
+    let text_cell_rect = if let Some((_, metrics)) = icon {
+      let slot = metrics.width_pt;
+      let shift = match horizontal_alignment {
+        x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous => {
+          slot / 2.0
+        }
+        _ => slot,
+      };
+      CellRect {
+        x_pt: text_cell_rect.x_pt + shift,
+        width_pt: text_cell_rect.width_pt - slot,
+        ..text_cell_rect
+      }
+    } else {
+      text_cell_rect
+    };
     let original_print_font_size_pt = measurement_style.font_size_pt;
-    apply_plain_cell_shrink_to_fit(
+    let plain_shrink_to_fit = apply_plain_cell_shrink_to_fit(
       cell,
       alignment,
       text_cell_rect,
@@ -3679,39 +5273,63 @@ fn render_cell_area(
         .map(|size| size * shrink_scale);
     }
     let render_style = measurement_style.clone();
-    let cell_clip_rect = if page.sheet.uses_printer_cell_text_horizontal_grid() {
-      printer_cell_text_clip_rect(cell_rect, layout.fill_page)
+    let cell_clip_rect = if use_font_insets {
+      printer_cell_text_clip_rect(text_bounds, layout.fill_page)
     } else {
       // Indentation moves the text origin, not the occupied cell's paint
       // boundary. Native PDFs retain over-indented text operators beneath
       // the original cell clip, including when fitting capacity is negative.
       cell_text_rect
     };
-    let output_area = calc_cell_output_area(
-      CalcCellOutputContext {
-        sheet: page.sheet,
-        occupied_cells: &occupied_cells,
-        text_metrics,
-      },
-      cell,
-      text_cell_rect,
-      cell_clip_rect,
-      &measurement_style,
-      alignment,
-      layout.zoom_scale,
-    );
-    let rendered_text = calc_cell_visible_text(
+    let cell_output = |rect, alignment, text_width_pt, text_metrics: &mut TextMetrics| {
+      calc_cell_output_area(
+        CalcCellOutputContext {
+          sheet: page.sheet,
+          occupied_cells: &occupied_cells,
+          text_metrics,
+          printer_text_grid,
+          text_width_pt,
+          center_across_end,
+        },
+        cell,
+        rect,
+        cell_clip_rect,
+        &measurement_style,
+        alignment,
+        layout.zoom_scale,
+      )
+    };
+    let mut output_area = cell_output(text_cell_rect, alignment, None, text_metrics);
+    output_area.indent_width_pt = alignment_indent_pt;
+    let visible_text = calc_cell_visible_text(
       page.sheet,
       cell,
       &measurement_style,
       output_area,
       alignment,
       text_metrics,
+      printer_text_grid,
     );
-    let horizontal_alignment = calc_cell_horizontal_alignment(cell, alignment);
-    let formula_text_layout = cell.formula
-      && !(calc_cell_is_logical_value(cell)
-        && alignment.is_some_and(|alignment| alignment.wrap_text && alignment.shrink_to_fit));
+    let rendered_text = visible_text.as_ref();
+    let overflow_replacement = matches!(&visible_text, CalcCellText::OverflowReplacement { .. });
+    let single_line =
+      alignment.is_none_or(|align| !align.wrap_text && align.text_rotation.unwrap_or(0) == 0);
+    // The printer centers overflow replacements independently of the value's
+    // alignment. A literal hash entered as text retains its authored alignment.
+    if overflow_replacement && single_line && !rendered_text.is_empty() {
+      horizontal_alignment = x::HorizontalAlignmentValues::Center;
+      output_area.align_rect = excel_printer_cell_text_horizontal_rect(
+        text_bounds,
+        layout.fill_page,
+        false,
+        horizontal_alignment,
+        printer_cell_text_inset_pt(&measurement_style, text_metrics),
+      );
+    }
+    // The printer lays out an unrotated formula result like a literal,
+    // including the glyph advances, overflow and wrapped line geometry.
+    let rotated_formula =
+      cell.formula && alignment.is_some_and(|alignment| alignment.text_rotation.unwrap_or(0) != 0);
     // Native automatic/cache/manual-height and plain/rich controls limit
     // wrapped payload to the realized row box too. Automatic row measurement
     // happens before the printer's edit layout; it can still leave a last
@@ -3721,46 +5339,75 @@ fn render_cell_area(
       || alignment.is_some_and(|alignment| alignment.wrap_text);
     let mut rendered_text_items = Vec::new();
     let mut number_layout_rendered = false;
-    let cell_text_baseline_grid = cell_baseline_grid.or_else(|| {
-      (alignment.is_none_or(|alignment| {
+    let plain_bottom_text = alignment.is_none_or(|alignment| {
+      alignment.text_rotation.unwrap_or(0) == 0
+        && !alignment.shrink_to_fit
+        && alignment
+          .vertical
+          .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom)
+    }) && merged_range.is_none_or(|range| range.start.row == range.end.row);
+    let olap_row_lower_extent = if pivot_builtin_style.olap_report
+      && plain_bottom_text
+      && cell.rich_text_runs.is_empty()
+      && alignment.is_none_or(|alignment| !alignment.wrap_text)
+    {
+      *olap_lower_extent.get_or_insert_with(|| {
+        let style = import.styles.default_font_text_style();
+        let metrics = super::worksheet::printer_font_vertical_metrics(&style, 0, text_metrics)?;
+        // The OLAP font box scales its nine-dot lower allowance. The
+        // four-dot baseline origin stays on the fixed-output device grid.
+        let printer_lower_px = ((metrics.descent_px + 9.0) * layout.zoom_scale).round() + 4.0;
+        Some(super::worksheet::FixedOutputRowLowerExtent { printer_lower_px })
+      })
+    } else {
+      None
+    };
+    // A theme and a direct assignment of the same cell face share the
+    // printer baseline. This includes single-line top/center text in merges.
+    let themed_printer_alignment = themed_printer_edit_grid
+      && alignment.is_some_and(|alignment| {
         alignment.text_rotation.unwrap_or(0) == 0
           && !alignment.shrink_to_fit
-          && alignment
-            .vertical
-            .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom)
-      }) && merged_range.is_none_or(|range| range.start.row == range.end.row))
-      .then_some(bottom_cell_baseline_grid)
-      .flatten()
+          && (!alignment.wrap_text
+            || merged_range.is_none_or(|range| range.start.row == range.end.row))
+          && matches!(
+            alignment.vertical,
+            Some(x::VerticalAlignmentValues::Center | x::VerticalAlignmentValues::Top)
+          )
+      });
+    let cell_text_baseline_grid = cell_baseline_grid.or_else(|| {
+      if olap_row_lower_extent.is_some() || themed_printer_alignment {
+        Some(ExcelCellBaselineGrid::ExplicitNormalFont)
+      } else {
+        plain_bottom_text
+          .then_some(bottom_cell_baseline_grid)
+          .flatten()
+      }
     });
     let track_bottom_line_extents = cell_text_baseline_grid
       == Some(ExcelCellBaselineGrid::ExplicitNormalFont)
-      && merged_range.is_some_and(|range| range.start.row == range.end.row)
+      && merged_range.is_some()
       && (alignment.is_some_and(|alignment| alignment.wrap_text)
         || (!cell.rich_text_runs.is_empty()
           && cell.number_format_layout.is_none()
-          && rendered_text.as_ref() == cell.text.as_ref()))
+          && rendered_text == cell.text.as_ref()))
       && alignment.is_none_or(|alignment| {
         alignment.text_rotation.unwrap_or(0) == 0
           && alignment
             .vertical
             .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom)
-      })
-      && !formula_text_layout;
+      });
     let track_center_line_extents = cell_text_baseline_grid
       == Some(ExcelCellBaselineGrid::ExplicitNormalFont)
-      && merged_range.is_none_or(|range| range.start.row == range.end.row)
       && alignment.is_some_and(|alignment| {
         alignment.vertical == Some(x::VerticalAlignmentValues::Center)
           && alignment.text_rotation.unwrap_or(0) == 0
           && !alignment.shrink_to_fit
           && (alignment.wrap_text || !cell.rich_text_runs.is_empty())
-      })
-      && (!formula_text_layout || calc_cell_is_value(cell));
-    let track_top_line_extents = cell_baseline_grid
+      });
+    let track_top_line_extents = cell_text_baseline_grid
       == Some(ExcelCellBaselineGrid::ExplicitNormalFont)
-      && merged_range.is_none_or(|range| range.start.row == range.end.row)
       && !cell.rich_text_runs.is_empty()
-      && !formula_text_layout
       && alignment.is_some_and(|alignment| {
         alignment.vertical == Some(x::VerticalAlignmentValues::Top)
           && alignment.wrap_text
@@ -3775,10 +5422,8 @@ fn render_cell_area(
     // General/@ and color-only controls retain the rich runs; reserve/fill
     // controls flatten them, including wrapped and RTL text. A spacing layout
     // that cannot be placed below still needs the plain cell-font fallback.
-    if !cell.rich_text_runs.is_empty()
-      && cell.number_format_layout.is_none()
-      && rendered_text.as_ref() == cell.text.as_ref()
-    {
+    let renders_rich_text = cell.retains_rich_text(rendered_text);
+    if renders_rich_text {
       text_layout_result = render_cell_rich_text(
         &mut rendered_text_items,
         cell.rich_text_runs,
@@ -3790,7 +5435,7 @@ fn render_cell_area(
           alignment,
           horizontal_alignment,
           hyperlink_url: hyperlink_url.clone(),
-          formula: formula_text_layout,
+          formula: rotated_formula,
           default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
           font_print_context: Some(font_print_context.clone()),
           clip_wrapped_text,
@@ -3806,7 +5451,7 @@ fn render_cell_area(
       .number_format_layout
       .as_deref()
       .is_some_and(|number_layout| {
-        if rendered_text.as_ref() != cell.rendered_text {
+        if overflow_replacement || rendered_text != cell.rendered_text {
           return false;
         }
         let Some(result) = render_number_format_layout(
@@ -3814,6 +5459,14 @@ fn render_cell_area(
           NumberFormatCellLayout {
             items: number_layout,
             value_state: cell.number_format_state,
+            fill_end_inset_pt: if printer_text_grid
+              && cell_text_inset.is_some()
+              && horizontal_alignment != x::HorizontalAlignmentValues::Right
+            {
+              XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT
+            } else {
+              0.0
+            },
           },
           output_area.align_rect,
           &render_style,
@@ -3823,7 +5476,7 @@ fn render_cell_area(
             alignment,
             horizontal_alignment,
             hyperlink_url: hyperlink_url.clone(),
-            formula: formula_text_layout,
+            formula: rotated_formula,
             default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
             font_print_context: Some(font_print_context.clone()),
             clip_wrapped_text,
@@ -3843,9 +5496,10 @@ fn render_cell_area(
     {
       // Number-format spacing is measured on the same printer font grid as text.
     } else {
+      let first_item = rendered_text_items.len();
       text_layout_result = render_cell_text(
         &mut rendered_text_items,
-        rendered_text.as_ref(),
+        rendered_text,
         output_area.align_rect,
         render_style,
         CellTextRenderOptions {
@@ -3854,7 +5508,7 @@ fn render_cell_area(
           alignment,
           horizontal_alignment,
           hyperlink_url: hyperlink_url.clone(),
-          formula: formula_text_layout,
+          formula: cell.formula,
           default_line_height_pt: page.sheet.default_text_line_height_pt() * layout.zoom_scale,
           font_print_context: Some(font_print_context.clone()),
           clip_wrapped_text,
@@ -3865,24 +5519,67 @@ fn render_cell_area(
         },
         text_metrics,
       );
+      if let CalcCellText::OverflowReplacement {
+        format: Some(format),
+        ..
+      } = visible_text
+        && let [PageItem::Text(item)] = &mut rendered_text_items[first_item..]
+      {
+        // Start at the same point as a complete centered run of hashes.
+        // Reserved slots and the unpainted tail still own their place in it.
+        let overhang = excel_printer_cell_text_overhang_pt(&item.style, text_metrics);
+        item.x_pt = cell_text_x_pt(
+          output_area.align_rect,
+          format.slots as f32 * format.advance_pt + overhang,
+          horizontal_alignment,
+          format.leading_spaces as f32 * format.advance_pt,
+        );
+        if rendered_text.contains(' ') {
+          item.style.semantic_character_advances_pt =
+            Some(vec![format.advance_pt; rendered_text.len()].into());
+          item.style.office_text_array = true;
+        }
+      }
     }
-    if let (Some(grid), Some(normal_descent_px)) =
-      (cell_text_baseline_grid, printer_normal_descent_px)
-    {
+    let normal_descent_px = printer_normal_descent_px
+      .or_else(|| (olap_row_lower_extent.is_some() || themed_printer_alignment).then_some(0.0));
+    if let (Some(grid), Some(normal_descent_px)) = (cell_text_baseline_grid, normal_descent_px) {
       let vertically_merged = merged_range.is_some_and(|merged| merged.start.row < merged.end.row);
-      let row_lower_extent = (grid == ExcelCellBaselineGrid::ExplicitNormalFont
-        && !vertically_merged
-        && alignment
-          .and_then(|alignment| alignment.vertical)
-          .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom))
-      .then(|| {
-        page
-          .sheet
-          .fixed_output_row_lower_extent(cell.address.row, layout.zoom_scale, |row| {
-            printer_row_lower_extent(page.sheet, row, &import.styles, layout.zoom_scale)
-          })
-      })
-      .flatten();
+      let merged_last_line_lower_px = text_layout_result
+        .last_line_lower_px
+        .filter(|_| track_bottom_line_extents)
+        .map(|lower| {
+          if vertically_merged {
+            // The vertical merge uses the scaled edit-line descent against
+            // its bottom edge. Sell and Buy keep the two-dot edit allowance
+            // on the reference device before applying the sheet zoom.
+            (lower - (2.0 * layout.zoom_scale).round()).max(0.0)
+          } else if rendered_text_items.iter().any(|item| {
+            matches!(item, PageItem::Text(text)
+              if super::text::automatic_vertical_alignment(&text.style).is_some())
+          }) {
+            // The horizontal edit frame adds its bottom band when a run
+            // carries automatic escapement. Keep the runs' relative baselines.
+            lower + 4.0
+          } else {
+            lower
+          }
+        });
+      let row_lower_extent = olap_row_lower_extent.or_else(|| {
+        (grid == ExcelCellBaselineGrid::ExplicitNormalFont
+          && !vertically_merged
+          && alignment
+            .and_then(|alignment| alignment.vertical)
+            .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom))
+        .then(|| {
+          page
+            .sheet
+            .fixed_output_row_lower_extent(cell.address.row, layout.zoom_scale, |row| {
+              printer_row_lower_extent(page.sheet, row, &import.styles, layout.zoom_scale)
+            })
+        })
+        .flatten()
+      });
       let top_baseline_offset_px = text_layout_result.top_edit_first_upper_px.or_else(|| {
         (grid == ExcelCellBaselineGrid::ExplicitNormalFont
           && alignment.and_then(|alignment| alignment.vertical)
@@ -3904,11 +5601,20 @@ fn render_cell_area(
           &mut rendered_text_items,
           cell_rect,
           layout.fill_page,
-          merged_range.is_some_and(|range| range.start.col < range.end.col),
+          merged_range.is_some(),
           block,
           text_metrics,
         )
       }) {
+        let centered_line_extents_px = (grid == ExcelCellBaselineGrid::ExplicitNormalFont
+          && single_line
+          && !renders_rich_text
+          && alignment.is_some_and(|alignment| {
+            alignment.vertical == Some(x::VerticalAlignmentValues::Center)
+              && !alignment.shrink_to_fit
+          }))
+        .then(|| cell_text_scaled_printer_line_extents_px(&font_print_context, text_metrics))
+        .flatten();
         align_excel_printer_cell_text_vertically(
           &mut rendered_text_items,
           ExcelCellVerticalAlignmentContext {
@@ -3921,43 +5627,269 @@ fn render_cell_area(
             grid_profile: grid,
             row_lower_extent,
             top_baseline_offset_px,
-            merged_last_line_lower_px: track_bottom_line_extents
-              .then_some(text_layout_result.last_line_lower_px)
-              .flatten(),
+            centered_line_extents_px,
+            themed_direct_centering: themed_printer_alignment && merged_range.is_none(),
+            merged_last_line_lower_px,
           },
           text_metrics,
         );
       }
     }
+    if let Some((icon, mut metrics)) = icon {
+      if metrics.expanded
+        && let Some(PageItem::Text(text)) = rendered_text_items.first()
+        && text.style.rotation_deg == 0.0
+        && let Some(font) =
+          super::worksheet::printer_font_vertical_metrics(&measurement_style, 0, text_metrics)
+      {
+        let baseline =
+          text.y_pt + fixed_output_device::cell_text_baseline_offset(text, text_metrics);
+        let descent = font.descent_px * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+        metrics.bottom_inset_pt =
+          (cell_rect.y_pt + cell_rect.height_pt - baseline - descent).max(0.0);
+      }
+      render_cell_icon_set(
+        items,
+        icon,
+        cell_rect,
+        metrics,
+        cell
+          .icon_set
+          .filter(|selection| !selection.show_value)
+          .and_then(|_| alignment.and_then(|alignment| alignment.horizontal)),
+        pivot_builtin_style.olap_report,
+        layout,
+      );
+    }
+    if hide_value {
+      continue;
+    }
     if !number_layout_rendered {
       reorder_cell_text_items(
         &mut rendered_text_items,
         alignment.and_then(|alignment| alignment.reading_order),
-        rendered_text.as_ref(),
+        rendered_text,
         output_area.align_rect,
         horizontal_alignment,
         text_metrics,
       );
     }
+    let direct_string = !owns_merged_content
+      && !number_layout_rendered
+      && cell.rich_text_runs.is_empty()
+      && !calc_cell_is_value(cell)
+      && !calc_cell_is_logical_value(cell)
+      && alignment.is_none_or(|a| !a.wrap_text && a.text_rotation.unwrap_or(0) == 0);
+    let formatted_string = number_layout_rendered
+      && single_line
+      && cell.number_format_state == super::print::NumberFormatRenderState::Text;
+    let owner_spills_beyond_page = !scan_context_only
+      && (direct_string || formatted_string)
+      && (output_area.clip_rect.x_pt + 1.0e-4 < page_clip_rect.x_pt
+        || output_area.clip_rect.x_pt + output_area.clip_rect.width_pt
+          > page_clip_rect.x_pt + page_clip_rect.width_pt + 1.0e-4);
+    let rich_text_can_spill = renders_rich_text
+      && alignment.is_none_or(|a| !a.wrap_text && a.text_rotation.unwrap_or(0) == 0);
+    let owner_rich_text_spills = !scan_context_only
+      && rich_text_can_spill
+      && rendered_text_items.iter().any(|item| {
+        let PageItem::Text(text) = item else {
+          return false;
+        };
+        let (left, _, right, _) = text_item_bounds(text, text_metrics);
+        left < page_clip_rect.x_pt - 1.0e-4
+          || right > page_clip_rect.x_pt + page_clip_rect.width_pt + 1.0e-4
+      });
+    if let Some(index) = oversize_border
+      && (owner_spills_beyond_page || owner_rich_text_spills)
+    {
+      let border = &mut border_paints[index];
+      let clip_end = output_area.clip_rect.x_pt + output_area.clip_rect.width_pt;
+      let border_end = border.rect.x_pt + border.rect.width_pt;
+      // The print band keeps its outer border on rows whose text fits. A
+      // string that spills into an available neighbor drops the crossed
+      // edge, as in the 89- and 90-character controls.
+      for item in &rendered_text_items {
+        if let PageItem::Text(text) = item {
+          let (left, _, right, _) = text_item_bounds(text, text_metrics);
+          if output_area.clip_rect.x_pt < border.rect.x_pt && left < border.rect.x_pt {
+            border.borders.left = None;
+          }
+          if clip_end > border_end && right > border_end {
+            border.borders.right = None;
+          }
+        }
+      }
+    }
+    let overflow_clip = calc_cell_overflow_paint_clip(output_area, alignment).map(|mut clip| {
+      if legacy_pivot && use_font_insets && !right_to_left {
+        // The text scissor skips the leading eight-dot band on both axes.
+        let inset = 8.0 * XLSX_GRID_DOT_PT;
+        clip.x_pt += inset;
+        clip.y_pt += inset;
+        clip.width_pt = (clip.width_pt - inset).max(0.0);
+        clip.height_pt = (clip.height_pt - inset).max(0.0);
+      }
+      clip
+    });
+    let oblique_rotation = alignment.filter(|alignment| alignment.has_oblique_rotation());
+    let clockwise_clip = oblique_rotation.is_some_and(|alignment| {
+      matches!(alignment.text_rotation, Some(91..=179))
+        && !alignment.wrap_text
+        && !cell.formula
+        && !renders_rich_text
+        && merged_range.is_none()
+        && !borders.sides().iter().any(Option::is_some)
+    });
+    let rotated_cell_clip = oblique_rotation
+      .filter(|_| !page.has_explicit_print_area || oblique_text_rows.is_some())
+      .map(|_| {
+        oblique_cell_print_clip(
+          output_area.clip_rect,
+          page_paint_clip,
+          clockwise_clip.then_some(rendered_text_items.as_slice()),
+          text_metrics,
+        )
+      });
+    let retain_rotated_continuation = (preceding_cell || clockwise_clip && scan_context_only)
+      && rotated_cell_clip.is_some_and(|clip| clip.width_pt > f32::EPSILON);
+    let retain_oblique_flat_value = oblique_scan_cell
+      && !renders_rich_text
+      && alignment
+        .is_none_or(|alignment| !alignment.wrap_text && alignment.text_rotation.unwrap_or(0) == 0)
+      && overflow_clip.is_none()
+      && matches!(rendered_text_items.as_slice(), [PageItem::Text(text)] if {
+        let width = text_metrics.measure_text(&text.text, &text.style);
+        width + 2.0 * cell_text_inset.unwrap_or(XLSX_CELL_TEXT_INSET_PT) <= cell_rect.width_pt
+      });
+    let scan_reached = preceding_cell
+      && !direct_string
+      && printer_cell_clip_reaches_overflow_scan(
+        output_area.clip_rect,
+        page_clip_rect,
+        overflow_scan_rect,
+      );
+    let preceding_rich_text = preceding_cell && rich_text_can_spill;
+    // Reserved text advances can reach the scan without a painted glyph
+    // entering it. Excel keeps the complete operator on an automatic split.
+    let retain_formatted_continuation =
+      !page.has_explicit_print_area && formatted_string && scan_reached;
+    // Excel scans the complete edit string on a continuation page. A blocker
+    // at the first scanned column stops the string before it enters the scan.
+    // Once reached, the page clips every portion of the same cell together.
+    let retain_rich_continuation = preceding_rich_text
+      && scan_reached
+      && overflow_clip.is_none_or(|clip| {
+        clip.x_pt + clip.width_pt > overflow_scan_rect.x_pt + 1.0e-4
+          && clip.x_pt < overflow_scan_rect.x_pt + overflow_scan_rect.width_pt - 1.0e-4
+      })
+      && rendered_text_items.iter().any(|item| {
+        matches!(item, PageItem::Text(text)
+          if text_item_intersects_rect(text, overflow_scan_rect, text_metrics))
+      });
+    let retains_direct_continuation = |text: &TextItem, text_metrics: &mut TextMetrics| {
+      // A terminal cell in a shorter stored row can cross an intervening
+      // blank column when the other row spans move the scan past this band.
+      let scan = if first_data_column.is_none()
+        && !page.has_explicit_print_area
+        && scan_after_row_spans
+        && cell.address.col + 1 < area.start.col
+        && page
+          .sheet
+          .row_at(cell.address.row)
+          .is_some_and(|row| row.span_end_column == cell.address.col)
+      {
+        page_clip_rect
+      } else {
+        overflow_scan_rect
+      };
+      // Continuation scans use the same device extent as placement, including
+      // italic overhang. Excel scans centered strings from their actual origin
+      // and scans trailing-aligned strings as if they were aligned forward.
+      let width = measure_fixed_output_cell_text(&text.text, &text.style, text_metrics);
+      let use_painted_origin = horizontal_alignment == forward_alignment
+        || matches!(
+          horizontal_alignment,
+          x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous
+        );
+      let (rect, fit_alignment) = if use_painted_origin {
+        (text_cell_rect, alignment)
+      } else {
+        (
+          excel_printer_cell_text_horizontal_rect(
+            cell_rect,
+            layout.fill_page,
+            false,
+            forward_alignment,
+            cell_text_inset,
+          ),
+          Some(super::styles::AlignmentRecord {
+            horizontal: Some(forward_alignment),
+            ..Default::default()
+          }),
+        )
+      };
+      let output = cell_output(rect, fit_alignment, Some(width), text_metrics);
+      if !printer_cell_clip_reaches_overflow_scan(output.clip_rect, page_clip_rect, scan) {
+        return false;
+      }
+      let x = if use_painted_origin {
+        text.x_pt
+      } else {
+        cell_text_x_pt(output.align_rect, width, forward_alignment, 0.0)
+      };
+      rect_intersects_clip(
+        x,
+        text.y_pt,
+        x + width,
+        text.y_pt + text.line_height_pt,
+        scan,
+      )
+    };
+    let horizontally_split_merge_clip = merged_range
+      .filter(|merged| {
+        printer_text_grid
+          && owns_merged_content
+          && (merged.start.col < area.start.col || merged.end.col > area.end.col)
+      })
+      .map(|_| cell_border_device_rect(cell_rect, layout.fill_page));
+    // Excel retains fitted text in some continuation cells that cross the
+    // paper edge. The narrower worksheet clip still controls their ink.
+    let physical_edge = if right_to_left {
+      layout.physical_page.x_pt
+    } else {
+      layout.physical_page.x_pt + layout.physical_page.width_pt
+    };
+    let retain_trailing_fit = plain_shrink_to_fit
+      && !page.has_explicit_print_area
+      && area.start.col > 1
+      && cell.address.col > area.end.col
+      && cell_rect.x_pt < physical_edge
+      && cell_rect.x_pt + cell_rect.width_pt > physical_edge;
     rendered_text_items.retain_mut(|item| {
       let PageItem::Text(text) = item else {
         return false;
       };
+      if black_and_white {
+        monochrome::black_text(&mut text.style);
+      }
       text.source_path = vec![
         cell.address.row.saturating_sub(1) as usize,
         cell.address.col.saturating_sub(1) as usize,
       ];
-      if owns_merged_text {
+      if owns_merged_content {
         text.page_culling_bounds = Some(common_rect(x_pt, y_pt, width_pt, height_pt));
       }
       if page.has_explicit_print_area
+        && rotated_cell_clip.is_none()
         && alignment
           .and_then(|a| a.text_rotation)
           .is_some_and(|r| (1..=180).contains(&r))
       {
         // The Office angle matrices omit rotated strings wholly outside an
         // explicit print area and clip the ink of intersecting strings.
-        if !owns_merged_text && !text_item_intersects_rect(text, rotated_page_clip, text_metrics) {
+        if !owns_merged_content && !text_item_intersects_rect(text, rotated_page_clip, text_metrics)
+        {
           return false;
         }
         text.paint_clip = Some(common_rect(
@@ -3967,80 +5899,220 @@ fn render_cell_area(
           rotated_page_clip.height_pt,
         ));
       }
-      if scan_context_only {
-        if !owns_merged_text && cell.address.col < area.start.col {
-          // Earlier cells contribute only text that reaches this page through
-          // unoccupied columns. A long string blocked by another cell must
-          // not reappear on a later page just because its full glyph payload
-          // intersects that page.
-          let clip = output_area.clip_rect;
-          let clip_reaches_scan = if page.sheet.uses_printer_cell_text_horizontal_grid() {
-            printer_cell_clip_reaches_overflow_scan(clip, page_clip_rect, overflow_scan_rect)
-          } else {
-            rect_intersects_clip(
-              clip.x_pt,
-              clip.y_pt,
-              clip.x_pt + clip.width_pt,
-              clip.y_pt + clip.height_pt,
-              overflow_scan_rect,
-            )
-          };
-          if !clip_reaches_scan
-            || !text_item_intersects_rect(text, overflow_scan_rect, text_metrics)
-          {
-            return false;
-          }
+      if let Some(clip) = horizontally_split_merge_clip {
+        // Each page retains the merged text run. Its visible portion is the
+        // merged cell's printer rectangle intersected with the page paint clip.
+        intersect_text_paint_clip(text, clip);
+        intersect_text_paint_clip(text, page_paint_clip);
+      } else if scan_context_only {
+        let retain_continuation = retain_rotated_continuation
+          || retain_oblique_flat_value
+          || retain_rich_continuation
+          || retain_formatted_continuation
+          || (preceding_cell && direct_string && retains_direct_continuation(text, text_metrics));
+        if preceding_cell
+          && !retain_continuation
+          && (direct_string
+            || preceding_rich_text
+            || !scan_reached
+            || !text_item_intersects_rect(text, overflow_scan_rect, text_metrics))
+        {
+          return false;
         }
-        // Office fixed output keeps physical-page culling independent from
-        // the logical worksheet print clip. Apache POI 49156.xlsx proves both
-        // boundaries: its first vertical page band owns searchable K-column
-        // operators whose ink is wholly hidden by the A1:J78 clip, while the
-        // next band omits its K-column values. Text that actually overflows
-        // into a page band remains owned by that band on every page.
-        // Explicit print areas can retain hidden physical-page payloads.
-        // A drawing crossing an automatic break uses the continuous printable
-        // canvas too: 58325_db.xlsx retains its following wide cell's complete
-        // title alongside the split OLE picture. Ordinary cell-only pages
-        // (53282.xlsx, 48495.xlsx) retain the snapped column boundary.
-        let (text_left, _, text_right, _) = text_item_bounds(text, text_metrics);
-        let text_fits_printable_width = text_left
-          >= page.page_settings.margin_left_in as f32 * units::POINTS_PER_INCH
-          && text_right
-            <= layout.physical_page.width_pt
-              - page.page_settings.margin_right_in as f32 * units::POINTS_PER_INCH;
-        if !owns_merged_text
-          && !scan_context_text_belongs_to_page(
-            text,
-            page_clip_rect,
-            layout.physical_page,
-            page.starts_print_area_row
-              && (page.has_explicit_print_area
-                || (has_drawing_canvas && text_fits_printable_width)),
-            text_metrics,
-          )
+        // On an empty body Excel can emit the first trailing value column
+        // even across a blank gap or past the edge of the physical page.
+        // An ordinary unwrapped caption keeps its entire payload when it
+        // overflows neighboring cells on an implicit print range.
+        let retain_trailing_value = page.trailing_text_column == Some(cell.address.col)
+          && alignment.is_none_or(|alignment| alignment.text_rotation.unwrap_or(0) == 0)
+          && (calc_cell_is_value(cell)
+            || calc_cell_is_logical_value(cell)
+            || (direct_string && !page.has_explicit_print_area)
+            || (output_area.left_clip_pt <= f32::EPSILON
+              && output_area.right_clip_pt <= f32::EPSILON
+              && output_area.clip_rect.width_pt <= cell_clip_rect.width_pt));
+        let retain_trailing_text = retain_trailing_value || retain_trailing_fit;
+        // In 49156.xlsx the explicit area has an empty first row band that
+        // retains K's clipped values, then a populated band that drops them.
+        // Only a drawing crossing an automatic break also uses the physical
+        // printable width. 58325_db.xlsx retains the wide following title
+        // alongside the split OLE picture.
+        let retain_physical_text =
+          drawing_crosses_trailing_edge && page.trailing_text_column == Some(cell.address.col) && {
+            let (text_left, _, text_right, _) = text_item_bounds(text, text_metrics);
+            text_left >= page.page_settings.margin_left_in as f32 * units::POINTS_PER_INCH
+              && text_right
+                <= layout.physical_page.width_pt
+                  - page.page_settings.margin_right_in as f32 * units::POINTS_PER_INCH
+          };
+        // A following centered caption can start before the page edge, but
+        // an occupied neighbor keeps its text clip on the following page.
+        let following_clip_reaches_page = preceding_cell
+          || !direct_string
+          || retain_physical_text
+          || overflow_clip.is_none_or(|clip| {
+            printer_cell_clip_reaches_overflow_scan(clip, page_clip_rect, page_clip_rect)
+          });
+        if !owns_merged_content
+          && !retain_trailing_text
+          && !retain_continuation
+          && (!following_clip_reaches_page
+            || !scan_context_text_belongs_to_page(
+              text,
+              page_clip_rect,
+              layout.physical_page,
+              retain_physical_text,
+              text_metrics,
+            ))
         {
           return false;
         }
         // Office repeats the complete text payload on every page intersecting
         // a merged area, even when its glyphs lie outside the physical page.
         // The page clip controls ink; it does not remove this merged owner.
-        text.paint_clip = Some(common_rect(
-          page_clip_rect.x_pt,
-          page_clip_rect.y_pt,
-          page_clip_rect.width_pt,
-          page_clip_rect.height_pt,
-        ));
+        let default_clip = if retain_oblique_flat_value
+          || preceding_cell && (direct_string || retain_rich_continuation || formatted_string)
+        {
+          page_paint_clip
+        } else {
+          page_clip_rect
+        };
+        let rect = rotated_cell_clip.unwrap_or(default_clip);
+        let clip = common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt);
+        if retain_trailing_text || retain_continuation {
+          text.page_culling_bounds = Some(clip);
+        }
+        intersect_text_paint_clip(text, rect);
+      } else if merged_range.is_some_and(|merged| !area.contains(merged.end)) {
+        // The page owning the merged cell keeps its full text payload and
+        // clips the ink at the same boundary as the continuation pages.
+        intersect_text_paint_clip(text, page_clip_rect);
       }
-      if let Some(clip) = calc_cell_overflow_paint_clip(output_area, alignment) {
+      if owner_spills_beyond_page || owner_rich_text_spills {
+        // Both formatters emit the complete text payload beneath the page clip.
+        if owner_rich_text_spills && text.page_culling_bounds.is_none() {
+          text.page_culling_bounds = Some(common_rect(
+            page_paint_clip.x_pt,
+            page_paint_clip.y_pt,
+            page_paint_clip.width_pt,
+            page_paint_clip.height_pt,
+          ));
+        }
+        intersect_text_paint_clip(text, page_paint_clip);
+      }
+      if let Some(clip) = overflow_clip {
         // Office keeps the complete text operators even when this cell clip
         // hides a rich portion or an overwide indent completely. Paint-trace
         // tools can omit those operators; PDFium and the native PDF stream
         // independently confirm that their semantic payload remains owned.
         intersect_text_paint_clip(text, clip);
       }
+      if let Some(clip) = rotated_cell_clip {
+        if clip.width_pt <= f32::EPSILON {
+          return false;
+        }
+        if retain_rotated_continuation
+          && preceding_cell
+          && !clockwise_clip
+          && clip.width_pt <= XLSX_GRID_DOT_PT + 1.0e-4
+        {
+          // The one-dot clip includes the page boundary. The rotated cell
+          // is registered to the preceding side of that boundary.
+          let phase = if right_to_left {
+            XLSX_GRID_DOT_PT
+          } else {
+            -XLSX_GRID_DOT_PT
+          };
+          text.x_pt += phase;
+          if let Some((x, _)) = &mut text.rotation_center_pt {
+            *x += phase;
+          }
+        }
+        intersect_text_paint_clip(text, clip);
+      }
       true
     });
-    if page.sheet.merged_range_for_cell(cell.address).is_some() {
+    if print_grid
+      && merged_range.is_none()
+      && !rendered_text_items.is_empty()
+      && alignment
+        .and_then(|alignment| alignment.text_rotation)
+        .is_none_or(|rotation| rotation == 0)
+    {
+      // The overflow scan reserves neighboring cells including the space for
+      // text insets. Print-grid suppression follows the realized string within
+      // that reservation, so a short label can leave the grid edge visible.
+      let left = (cell_clip_rect.x_pt - output_area.clip_rect.x_pt).max(0.0);
+      let right = (output_area.clip_rect.x_pt + output_area.clip_rect.width_pt
+        - cell_clip_rect.x_pt
+        - cell_clip_rect.width_pt)
+        .max(0.0);
+      if left > 1.0e-4 || right > 1.0e-4 {
+        let reserved = cell_border_device_rect(
+          CellRect {
+            x_pt: cell_rect.x_pt - left,
+            width_pt: cell_rect.width_pt + left + right,
+            ..cell_rect
+          },
+          layout.fill_page,
+        );
+        let mut text_left = f32::INFINITY;
+        let mut text_right = f32::NEG_INFINITY;
+        for item in &rendered_text_items {
+          if let PageItem::Text(text) = item {
+            let (left, _, right, _) = text_item_bounds(text, text_metrics);
+            text_left = text_left.min(left);
+            text_right = text_right.max(right);
+          }
+        }
+        let start = text_left.max(reserved.x_pt);
+        let end = text_right.min(reserved.x_pt + reserved.width_pt);
+        if end > start {
+          grid_text_overflow.push(CellRect {
+            x_pt: start,
+            width_pt: end - start,
+            ..reserved
+          });
+        }
+      }
+    }
+    if printer_text_grid && (measurement_style.underline || renders_rich_text) {
+      append_printer_cell_underlines(
+        &mut rendered_text_items,
+        cell_rect,
+        layout.fill_page,
+        calc_cell_is_value(cell),
+        text_metrics,
+      );
+    }
+    if let Some(phonetics) = cell
+      .phonetics
+      .filter(|phonetics| !phonetics.runs.is_empty())
+    {
+      let mut style = import.styles.phonetic_text_style(phonetics.font_id);
+      if black_and_white {
+        style.color = RgbColor::default();
+      }
+      super::text::scale_text_style_for_fixed_output(&mut style, layout.zoom_scale);
+      phonetic_text::add_readings(
+        &mut rendered_text_items,
+        &cell.text,
+        phonetics,
+        &style,
+        text_metrics,
+      );
+    }
+    if preceding_cell && direct_string && !pivot_report_continuation {
+      for item in rendered_text_items {
+        if let PageItem::Text(text) = &item
+          && let Some(background) =
+            fixed_output_device::continuation_text_background(text, text_metrics)
+        {
+          items.push(PageItem::Rect(background));
+        }
+        items.push(item);
+      }
+    } else if merged_range.is_some() {
       // Spreadsheet fixed output has a direct-string pass followed by an
       // edit-layout pass. LibreOffice's LayoutStrings marks edit-engine cells
       // and PrintArea calls DrawEdit only after DrawStrings; the immutable
@@ -4064,40 +6136,147 @@ fn render_cell_area(
   // Cell formatting does not block strings spilling into empty neighbours.
   // Native solid/no-fill controls paint all backgrounds before strings;
   // interleaving them by cell would erase an earlier cell's overflow text.
+  coalesce_solid_cell_backgrounds(&mut cell_background_items);
   items.splice(cell_paint_start..cell_paint_start, cell_background_items);
   items.append(&mut deferred_edit_text_items);
   // Office paints cell borders after the backgrounds and strings. A later
   // filled cell must not erase its neighbor's right or bottom border.
-  fixed_output_device::render_cosmetic_cell_borders(
-    items,
-    &border_paints,
-    layout.zoom_scale,
-    layout.fill_page,
-    layout.physical_page,
-  );
-  let grid_exclusions = render_cell_border_grid(
+  items.append(&mut diagonal_items);
+  resolve_named_pivot_cell_borders(&mut border_paints, &named_pivot_borders);
+  render_cell_border_grid(
     items,
     &mut border_paints,
-    layout.zoom_scale,
-    layout.fill_page,
+    layout,
     rotated_page_clip,
+    black_and_white,
+    print_grid.then_some(&mut grid_paint_exclusions),
   );
-  if page.page_settings.print_grid_lines {
+  if print_grid {
     render_grid(
       items,
       page,
       area,
-      layout.origin_x_pt,
-      layout.origin_y_pt,
-      layout.zoom_scale,
-      &grid_exclusions,
+      layout,
+      page_clip_rect,
+      &grid_text_overflow,
+      &grid_paint_exclusions,
     );
   }
   fixed_output_device::replay_cell_paint(
     &mut items[cell_paint_start..],
-    layout.physical_page,
+    layout.paint_device(),
     text_metrics,
   );
+}
+
+fn append_printer_cell_underlines(
+  items: &mut Vec<PageItem>,
+  cell: CellRect,
+  page: CellRect,
+  numeric: bool,
+  text_metrics: &mut TextMetrics,
+) {
+  use x::UnderlineValues::{Double, DoubleAccounting, SingleAccounting};
+
+  let mode = |item: &PageItem| {
+    let PageItem::Text(text) = item else {
+      return None;
+    };
+    (text.style.underline && text.style.rotation_deg == 0.0 && text.style.baseline_shift_pt == 0.0)
+      .then_some(text.style.spreadsheet_underline)
+      .flatten()
+  };
+  let last_accounting = items
+    .iter()
+    .rposition(|item| matches!(mode(item), Some(SingleAccounting | DoubleAccounting)));
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let snap = units::quantize_points_to_office_print_grid;
+  let mut bands = Vec::new();
+  for (index, item) in items.iter_mut().enumerate() {
+    let Some(underline @ (Double | DoubleAccounting | SingleAccounting)) = mode(item) else {
+      continue;
+    };
+    let PageItem::Text(text) = item else {
+      continue;
+    };
+    let is_accounting = underline != Double;
+    let char_set = if text.style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
+      2
+    } else {
+      0
+    };
+    let Some(font) =
+      super::worksheet::printer_font_vertical_metrics(&text.style, char_set, text_metrics)
+    else {
+      continue;
+    };
+    // Accounting underlines span the cell's printer text box for strings
+    // and logical values. Numbers and ordinary double underlines follow
+    // each text portion. Wrapped accounting cells use their final line.
+    let (left, right) = if is_accounting && !numeric {
+      let Some(inset) = printer_cell_text_inset_pt(&text.style, text_metrics) else {
+        continue;
+      };
+      text.style.underline = false;
+      if Some(index) != last_accounting {
+        continue;
+      }
+      let rect = printer_cell_text_horizontal_rect(cell, page, false, inset);
+      (
+        rect.x_pt + XLSX_CELL_TEXT_INSET_PT,
+        rect.x_pt + rect.width_pt - XLSX_CELL_TEXT_INSET_PT - dot,
+      )
+    } else {
+      (
+        snap(text.x_pt),
+        snap(text.x_pt + text_metrics.measure_text(&text.text, &text.style)),
+      )
+    };
+    // The ordinary double band fits just above the GDI descent boundary.
+    // The accounting double band begins at that boundary. Subdivide the
+    // descent into three bands with a one-dot gap allowance between strokes.
+    let thickness_px = if underline == SingleAccounting {
+      super::text::printer_single_underline_thickness_px(&text.style, text_metrics)
+    } else {
+      super::text::double_underline_thickness_px(font.descent_px)
+    };
+    let offset_px = if is_accounting {
+      font.descent_px
+    } else {
+      (font.descent_px - 3.0 * thickness_px - 1.0).max(0.0)
+    };
+    let baseline =
+      snap(text.y_pt + fixed_output_device::cell_text_baseline_offset(text, text_metrics));
+    text.style.underline = false;
+    let mut push_band = |offset_px| {
+      let rect = CellRect {
+        x_pt: left,
+        y_pt: baseline + offset_px * dot,
+        width_pt: right - left,
+        height_pt: thickness_px * dot,
+      };
+      let rect = text
+        .paint_clip
+        .map_or(rect, |clip| intersect_cell_paint_rect(rect, clip));
+      if rect.width_pt > 0.0 && rect.height_pt > 0.0 {
+        bands.push(RectItem {
+          x_pt: rect.x_pt,
+          y_pt: rect.y_pt,
+          width_pt: rect.width_pt,
+          height_pt: rect.height_pt,
+          fill_color: Some(text.style.underline_color.unwrap_or(text.style.color)),
+          fill_opacity: text.style.opacity,
+          stroke: None,
+          stroke_opacity: 1.0,
+        });
+      }
+    };
+    push_band(offset_px);
+    if underline != SingleAccounting {
+      push_band(offset_px + 2.0 * thickness_px + 1.0);
+    }
+  }
+  items.extend(bands.into_iter().map(PageItem::Rect));
 }
 
 fn cell_border_shear(rotation: Option<u32>, borders: super::styles::BorderRecord) -> Option<f32> {
@@ -4120,7 +6299,7 @@ fn shear_cell_paint(items: &mut [PageItem], cell: CellRect, shear: f32, page: Ce
   let bottom =
     cell.y_pt + cell.height_pt + 4.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   for item in items {
-    let (mut points, fill) = match item {
+    let (mut points, fill, stroke) = match item {
       PageItem::Rect(rect) => {
         let Some(color) = rect.fill_color else {
           continue;
@@ -4133,6 +6312,7 @@ fn shear_cell_paint(items: &mut [PageItem], cell: CellRect, shear: f32, page: Ce
             (rect.x_pt, rect.y_pt + rect.height_pt),
           ],
           common::Fill::Solid(common_rgb(color, rect.fill_opacity)),
+          None,
         )
       }
       PageItem::Path(path) if path.commands.is_empty() => (
@@ -4141,7 +6321,8 @@ fn shear_cell_paint(items: &mut [PageItem], cell: CellRect, shear: f32, page: Ce
           .iter()
           .map(|point| (point.x.0, point.y.0))
           .collect(),
-        path.fill.clone(),
+        std::mem::take(&mut path.fill),
+        path.stroke.take(),
       ),
       _ => continue,
     };
@@ -4150,49 +6331,8 @@ fn shear_cell_paint(items: &mut [PageItem], cell: CellRect, shear: f32, page: Ce
     }
     // Sheared cell paint can extend across adjacent columns, but still obeys
     // the worksheet's print clip. Clip the polygon, not its unrotated cell.
-    for (axis, edge, lower) in [
-      (0, page.x_pt, true),
-      (0, page.x_pt + page.width_pt, false),
-      (1, page.y_pt, true),
-      (1, page.y_pt + page.height_pt, false),
-    ] {
-      let mut clipped = Vec::new();
-      if let Some(&last) = points.last() {
-        let coordinate = |point: (f32, f32)| if axis == 0 { point.0 } else { point.1 };
-        let inside = |point| {
-          if lower {
-            coordinate(point) >= edge
-          } else {
-            coordinate(point) <= edge
-          }
-        };
-        let mut previous = last;
-        for &current in &points {
-          if inside(previous) != inside(current) {
-            let ratio =
-              (edge - coordinate(previous)) / (coordinate(current) - coordinate(previous));
-            clipped.push((
-              previous.0 + ratio * (current.0 - previous.0),
-              previous.1 + ratio * (current.1 - previous.1),
-            ));
-          }
-          if inside(current) {
-            clipped.push(current);
-          }
-          previous = current;
-        }
-      }
-      points = clipped;
-    }
-    let (left, top, right, bottom) = points.iter().fold(
-      (
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NEG_INFINITY,
-      ),
-      |(left, top, right, bottom), &(x, y)| (left.min(x), top.min(y), right.max(x), bottom.max(y)),
-    );
+    clip_cell_polygon(&mut points, page);
+    let (left, top, right, bottom) = cell_polygon_bounds(&points);
     *item = PageItem::Path(common::PathItem {
       bounds: if points.is_empty() {
         common_rect(0.0, 0.0, 0.0, 0.0)
@@ -4206,33 +6346,159 @@ fn shear_cell_paint(items: &mut [PageItem], cell: CellRect, shear: f32, page: Ce
       commands: Vec::new(),
       closed: true,
       fill,
-      stroke: None,
+      stroke,
     });
   }
 }
 
-fn fixed_output_solid_cell_fill_rect(cell: CellRect, page: CellRect) -> Option<CellRect> {
-  // Office's solid cell backgrounds have a device-space paint origin, separate
-  // from text alignment. Alternating-color controls at 50/100/200% retain four
-  // 600dpi dots after the truncated margin and another four before the page
-  // clip. Rectangles include their final device dot, so adjacent fills overlap
-  // by one dot. The later cell owns that shared edge.
-  let dpi = units::OFFICE_FIXED_OUTPUT_DPI;
-  let dot = units::POINTS_PER_INCH / dpi;
-  let origin_x = (page.x_pt * dpi / units::POINTS_PER_INCH).floor() * dot;
-  let origin_y = (page.y_pt * dpi / units::POINTS_PER_INCH).floor() * dot;
-  let snap = units::quantize_points_to_office_print_grid;
-  let left = (origin_x + 4.0 * dot + snap(cell.x_pt - page.x_pt)).max(origin_x + 8.0 * dot);
-  let top = (origin_y + 4.0 * dot + snap(cell.y_pt - page.y_pt)).max(origin_y + 8.0 * dot);
-  let right = (origin_x + 5.0 * dot + snap(cell.x_pt + cell.width_pt - page.x_pt))
-    .min(origin_x + 8.0 * dot + snap(page.width_pt));
-  let bottom = (origin_y + 5.0 * dot + snap(cell.y_pt + cell.height_pt - page.y_pt))
-    .min(origin_y + 8.0 * dot + snap(page.height_pt));
-  (right > left && bottom > top).then_some(CellRect {
-    x_pt: left,
-    y_pt: top,
-    width_pt: right - left,
-    height_pt: bottom - top,
+fn clip_cell_polygon(points: &mut Vec<(f32, f32)>, clip: CellRect) {
+  for (vertical, edge, lower) in [
+    (false, clip.x_pt, true),
+    (false, clip.x_pt + clip.width_pt, false),
+    (true, clip.y_pt, true),
+    (true, clip.y_pt + clip.height_pt, false),
+  ] {
+    let coordinate = |point: (f32, f32)| if vertical { point.1 } else { point.0 };
+    let inside = |point| {
+      if lower {
+        coordinate(point) >= edge
+      } else {
+        coordinate(point) <= edge
+      }
+    };
+    if points.iter().copied().all(inside) {
+      continue;
+    }
+    let mut clipped = Vec::with_capacity(points.len() + 1);
+    let mut previous = *points.last().unwrap();
+    for &current in points.iter() {
+      if inside(previous) != inside(current) {
+        let ratio = (edge - coordinate(previous)) / (coordinate(current) - coordinate(previous));
+        clipped.push((
+          previous.0 + ratio * (current.0 - previous.0),
+          previous.1 + ratio * (current.1 - previous.1),
+        ));
+      }
+      if inside(current) {
+        clipped.push(current);
+      }
+      previous = current;
+    }
+    *points = clipped;
+  }
+}
+
+fn cell_polygon_bounds(points: &[(f32, f32)]) -> (f32, f32, f32, f32) {
+  points.iter().fold(
+    (
+      f32::INFINITY,
+      f32::INFINITY,
+      f32::NEG_INFINITY,
+      f32::NEG_INFINITY,
+    ),
+    |(left, top, right, bottom), &(x, y)| (left.min(x), top.min(y), right.max(x), bottom.max(y)),
+  )
+}
+
+fn coalesce_solid_cell_backgrounds(items: &mut Vec<PageItem>) {
+  // Excel paints contiguous solid fills as one region. Join adjacent cells
+  // across each row first, then join rows with the same completed span.
+  for horizontal in [true, false] {
+    let mut kept = 0usize;
+    for index in 0..items.len() {
+      if kept > 0
+        && let PageItem::Rect(next) = items[index]
+        && let PageItem::Rect(previous) = &mut items[kept - 1]
+        && join_solid_cell_background(previous, next, horizontal)
+      {
+        continue;
+      }
+      if kept != index {
+        items.swap(kept, index);
+      }
+      kept += 1;
+    }
+    items.truncate(kept);
+  }
+}
+
+fn join_solid_cell_background(previous: &mut RectItem, next: RectItem, horizontal: bool) -> bool {
+  if previous.fill_color != next.fill_color {
+    return false;
+  }
+  let (start, extent, next_start, next_extent) = if horizontal {
+    if previous.y_pt != next.y_pt || previous.height_pt != next.height_pt {
+      return false;
+    }
+    (
+      &mut previous.x_pt,
+      &mut previous.width_pt,
+      next.x_pt,
+      next.width_pt,
+    )
+  } else {
+    if previous.x_pt != next.x_pt || previous.width_pt != next.width_pt {
+      return false;
+    }
+    (
+      &mut previous.y_pt,
+      &mut previous.height_pt,
+      next.y_pt,
+      next.height_pt,
+    )
+  };
+  let end = *start + *extent;
+  let next_end = next_start + next_extent;
+  if next_start > end || *start > next_end {
+    return false;
+  }
+  *start = start.min(next_start);
+  *extent = end.max(next_end) - *start;
+  true
+}
+
+fn fixed_output_solid_cell_fill_rect(
+  cell: CellRect,
+  page: CellRect,
+  clip: CellRect,
+) -> Option<CellRect> {
+  clip_cell_rect(cell_background_device_rect(cell, page), clip)
+}
+
+fn cell_background_device_rect(cell: CellRect, page: CellRect) -> CellRect {
+  // Background rectangles include their final printer dot. Adjacent fills
+  // overlap at that dot and the later cell owns the shared edge.
+  let mut rect = cell_border_device_rect(cell, page);
+  rect.width_pt += XLSX_GRID_DOT_PT;
+  rect.height_pt += XLSX_GRID_DOT_PT;
+  rect
+}
+
+fn clip_cell_rect(rect: CellRect, clip: CellRect) -> Option<CellRect> {
+  let clip = common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt);
+  let rect = intersect_cell_paint_rect(rect, clip);
+  (rect.width_pt > 0.0 && rect.height_pt > 0.0).then_some(rect)
+}
+
+fn cell_background_path(rect: CellRect, fill: common::Fill<'static>) -> PageItem {
+  let CellRect {
+    x_pt,
+    y_pt,
+    width_pt,
+    height_pt,
+  } = rect;
+  PageItem::Path(common::PathItem {
+    bounds: common_rect(x_pt, y_pt, width_pt, height_pt),
+    points: vec![
+      common_point(x_pt, y_pt),
+      common_point(x_pt + width_pt, y_pt),
+      common_point(x_pt + width_pt, y_pt + height_pt),
+      common_point(x_pt, y_pt + height_pt),
+    ],
+    commands: Vec::new(),
+    closed: true,
+    fill,
+    stroke: None,
   })
 }
 
@@ -4287,11 +6553,11 @@ fn scan_context_text_belongs_to_page(
   text: &TextItem,
   print_clip: CellRect,
   physical_page: CellRect,
-  starts_print_area_row: bool,
+  retain_physical_text: bool,
   text_metrics: &mut TextMetrics,
 ) -> bool {
   text_item_intersects_rect(text, print_clip, text_metrics)
-    || (starts_print_area_row && text_item_intersects_rect(text, physical_page, text_metrics))
+    || (retain_physical_text && text_item_intersects_rect(text, physical_page, text_metrics))
 }
 
 fn render_cell_data_bar(
@@ -4309,7 +6575,7 @@ fn render_cell_data_bar(
   };
   // Office's data bars keep a small horizontal inset and twice that inset
   // vertically. The gradient finishes at a 85% white tint, not transparency.
-  let inset = 0.96 * scale;
+  let inset = DATA_BAR_PRINTER_INSET_PT * if bar.legacy { 1.0 } else { scale };
   let width = (rect.width_pt - 2.0 * inset).max(0.0);
   let height = (rect.height_pt - 4.0 * inset).max(0.0);
   let x = |fraction: f32| rect.x_pt + inset + width * if rtl { 1.0 - fraction } else { fraction };
@@ -4401,18 +6667,26 @@ fn render_cell_data_bar(
   }
 }
 
+fn has_legacy_western_icon_slot(style: &TextStyle, text_metrics: &mut TextMetrics) -> bool {
+  // A cell font resolved to Calibri uses the same slot through a direct or
+  // themed assignment. A font resolved to SimSun uses the compact slot, even
+  // when the workbook's Normal font and the conditional rule are unchanged.
+  style.font_family.is_some()
+    && text_metrics.cached_text_face(style).is_some_and(|data| {
+      skrifa::FontRef::from_index(&data.data, data.index)
+        .is_ok_and(|face| face.charmap().map('中').is_none())
+    })
+}
+
 fn render_cell_icon_set(
   items: &mut Vec<PageItem>,
-  cell: &super::print::CalcPrintCell<'_>,
+  (icon_set, icon_index): (super::sheet_conditions::IconSetType, usize),
   rect: CellRect,
   metrics: super::styles::IconSetPrintMetrics,
+  icon_alignment: Option<x::HorizontalAlignmentValues>,
+  olap_report: bool,
+  layout: CellAreaRenderLayout,
 ) {
-  let Some((icon_set, icon_index)) = cell.icon_set.and_then(|selection| selection.icon) else {
-    return;
-  };
-  let Some(data) = super::icon_set::icon_png(icon_set, icon_index) else {
-    return;
-  };
   // Calc's drawIconSets uses the effective font height and a separate pair of
   // device-unit insets. StylesCatalog supplies the corresponding Office
   // print-device geometry for the legacy and current theme generations.
@@ -4424,21 +6698,62 @@ fn render_cell_icon_set(
   };
   let width = metrics.width_pt * scale;
   let height = metrics.height_pt * scale;
-  if width <= f32::EPSILON || height <= f32::EPSILON {
-    return;
-  }
-  items.push(PageItem::Image(ImageItem {
-    x_pt: rect.x_pt + metrics.leading_inset_pt,
-    y_pt: rect.y_pt + rect.height_pt - metrics.bottom_inset_pt - height,
+  // An icon drawn without its value uses the cell's explicit alignment.
+  // When the value is shown, its icon retains the leading margin.
+  let x_offset = match icon_alignment {
+    Some(x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous) => {
+      (rect.width_pt - width) / 2.0
+    }
+    Some(x::HorizontalAlignmentValues::Right) => rect.width_pt - width - metrics.leading_inset_pt,
+    _ => metrics.leading_inset_pt,
+  };
+  let x_offset = x_offset.max(0.0);
+  let origin_phase = if olap_report {
+    0.5 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
+  } else {
+    0.0
+  };
+  let mut bounds = CellRect {
+    x_pt: rect.x_pt + x_offset + origin_phase,
+    y_pt: rect.y_pt + rect.height_pt - metrics.bottom_inset_pt - height + origin_phase,
     width_pt: width,
     height_pt: height,
+  };
+  if metrics.expanded
+    || matches!(
+      icon_alignment,
+      Some(
+        x::HorizontalAlignmentValues::Center
+          | x::HorizontalAlignmentValues::CenterContinuous
+          | x::HorizontalAlignmentValues::Right
+      )
+    )
+  {
+    bounds = fixed_output_device::replay_cell_icon(bounds, layout.paint_device());
+  }
+  if bounds.width_pt <= f32::EPSILON || bounds.height_pt <= f32::EPSILON {
+    return;
+  }
+  let icon = (olap_report || metrics.expanded)
+    .then(|| super::icon_set::matted_office_icon_png(icon_set, icon_index))
+    .flatten()
+    .map(|data| (data, common::EXCEL_CONDITIONAL_ICON_PNG_CONTENT_TYPE))
+    .or_else(|| super::icon_set::icon_png(icon_set, icon_index).map(|data| (data, "image/png")));
+  let Some((data, content_type)) = icon else {
+    return;
+  };
+  items.push(PageItem::Image(ImageItem {
+    x_pt: bounds.x_pt,
+    y_pt: bounds.y_pt,
+    width_pt: bounds.width_pt,
+    height_pt: bounds.height_pt,
     crop: ImageCrop::default(),
     clip_path: Vec::new(),
     rotation_deg: 0.0,
     flip_horizontal: false,
     flip_vertical: false,
     data,
-    content_type: Some("image/png".to_string()),
+    content_type: Some(content_type.to_string()),
     blip_compression_state: common::BlipCompressionState::NotApplicable,
     metafile_monochrome_dib_palette_override: None,
     metafile_background_color: None,
@@ -4457,18 +6772,7 @@ fn calc_occupied_text_cells(
 ) -> HashMap<(u32, u32), bool> {
   cells
     .iter()
-    .filter(|cell| {
-      // Occupancy belongs to the stored value, not its displayed format.
-      // Native controls block on hidden numbers, empty strings and empty
-      // formula results, but retain overflow through an empty numeric cell.
-      !cell.text.is_empty()
-        || !cell.rendered_text.is_empty()
-        || cell.formula
-        || matches!(
-          cell.data_type,
-          Some(x::CellValues::String | x::CellValues::SharedString | x::CellValues::InlineString)
-        )
-    })
+    .filter(|cell| cell.owns_cell_value())
     .map(|cell| ((cell.address.row, cell.address.col), true))
     .collect()
 }
@@ -4477,6 +6781,9 @@ struct CalcCellOutputContext<'a> {
   sheet: &'a CalcSheet,
   occupied_cells: &'a HashMap<(u32, u32), bool>,
   text_metrics: &'a mut TextMetrics,
+  printer_text_grid: bool,
+  text_width_pt: Option<f32>,
+  center_across_end: Option<u32>,
 }
 
 fn calc_cell_output_area(
@@ -4488,23 +6795,116 @@ fn calc_cell_output_area(
   alignment: Option<super::styles::AlignmentRecord>,
   zoom_scale: f32,
 ) -> CalcCellOutputArea {
-  let text_width_pt = context
-    .text_metrics
-    .measure_text(&cell.rendered_text, style);
-  let needed_width_pt = text_width_pt + XLSX_CELL_TEXT_INSET_PT * 2.0;
+  use super::print::{NumberFormatLayoutItem, NumberFormatRenderState};
+
+  let direct_number_layout = cell.number_format_layout.as_deref().filter(|_| {
+    calc_cell_is_value(cell) && !alignment.is_some_and(|alignment| alignment.wrap_text)
+  });
+  let direct_text_layout = cell.number_format_layout.as_deref().filter(|_| {
+    cell.number_format_state == super::print::NumberFormatRenderState::Text
+      && alignment
+        .is_none_or(|alignment| !alignment.wrap_text && alignment.text_rotation.unwrap_or(0) == 0)
+  });
+  let direct_fill = direct_number_layout.filter(|items| {
+    alignment
+      .is_none_or(|align| align.text_rotation.unwrap_or(0) == 0 && align.reading_order != Some(2))
+      && items
+        .iter()
+        .any(|item| matches!(item, NumberFormatLayoutItem::Fill(_)))
+      && !cell
+        .rendered_text
+        .chars()
+        .any(|ch| matches!(bidi_class(ch), BidiClass::R | BidiClass::AL))
+  });
+  let horizontal = calc_cell_horizontal_alignment(cell, alignment);
+  let right_aligned = horizontal == x::HorizontalAlignmentValues::Right;
+  let printer_insets = context.printer_text_grid
+    && (right_aligned || direct_fill.is_some())
+    && printer_cell_text_inset_pt(style, context.text_metrics).is_some();
+  let plain_printer_value = context.printer_text_grid
+    && cell.number_format_layout.is_none()
+    && alignment.is_none_or(|align| {
+      !align.wrap_text && !align.shrink_to_fit && align.text_rotation.unwrap_or(0) == 0
+    });
+  let measure_printer_advance = plain_printer_value
+    && matches!(
+      cell.number_format_state,
+      NumberFormatRenderState::DateTime | NumberFormatRenderState::Error
+    );
+  let text_width_pt = if let Some(width) = context.text_width_pt {
+    width
+  } else if cell.retains_rich_text(&cell.rendered_text)
+    && !cell.formula
+    && alignment.is_none_or(|alignment| {
+      !alignment.wrap_text && matches!(alignment.text_rotation.unwrap_or(0), 0..=89 | 91..=179)
+    })
+  {
+    if let Some(degrees) = alignment
+      .and_then(|alignment| alignment.text_rotation)
+      .and_then(super::text::cell_text_rotation_degrees)
+    {
+      // The projected rich line owns its neighbor clip as well as its print
+      // extent. The cell font alone can clip the wider rich portions early.
+      rotated_cell_print_width_pt(
+        &cell.rendered_text,
+        cell.rich_text_runs,
+        style,
+        degrees,
+        rect.height_pt,
+        zoom_scale,
+        context.text_metrics,
+      )
+    } else {
+      measure_unwrapped_rich_cell_text(cell.rich_text_runs, style, zoom_scale, context.text_metrics)
+    }
+  } else if let Some(layout) = direct_fill.or(direct_text_layout) {
+    // Measure the fixed strings. A printer fill consumes the remaining
+    // space, and the reserved advances are added separately below.
+    layout
+      .iter()
+      .filter(|item| matches!(item, NumberFormatLayoutItem::Text(_)))
+      .map(|item| measure_number_format_item(item, style, context.text_metrics))
+      .sum()
+  } else if measure_printer_advance {
+    measure_fixed_output_cell_text(&cell.rendered_text, style, context.text_metrics)
+  } else {
+    measure_cell_text(&cell.rendered_text, style, context.text_metrics)
+  };
+  let reserved_width_pt: f32 = direct_number_layout
+    .or(direct_text_layout)
+    .into_iter()
+    .flatten()
+    .filter(|item| matches!(item, NumberFormatLayoutItem::Reserve(_)))
+    .map(|item| measure_number_format_item(item, style, context.text_metrics))
+    .sum();
+  // Excel checks the complete numeric format, including the underscore's
+  // unpainted character. A reserved layout that just fills the printer's
+  // text width still overflows, as the 12/12.125-character ramp shows.
+  let fit_padding_pt = if direct_fill.is_some() && printer_insets {
+    // Native fills fit against the trailing printer edge with one dot of
+    // clearance for the two anchored runs to meet at the width boundary.
+    XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT - XLSX_GRID_DOT_PT
+  } else if reserved_width_pt > 0.0 && context.sheet.uses_printer_cell_text_horizontal_grid() {
+    XLSX_GRID_DOT_PT
+  } else if measure_printer_advance
+    || (plain_printer_value && cell.number_format_state == NumberFormatRenderState::Number)
+  {
+    // Fixed output leaves the same trailing reserve for a complete value
+    // and its replacement slots, including localized error strings.
+    XLSX_PRINTER_TEXT_EDGE_RESERVE_DOTS as f32 * XLSX_GRID_DOT_PT
+  } else {
+    0.0
+  };
+  let needed_width_pt =
+    text_width_pt + reserved_width_pt + fit_padding_pt + XLSX_CELL_TEXT_INSET_PT * 2.0;
   // The eight-dot leading phase belongs to the left/center origins. Right
   // alignment removes it from its positioning rectangle, but not from the
   // font's available width. Native date-column controls retain the complete
-  // date at 10.078125 characters and use hashes at 10.0 characters.
+  // date at 10.078125 characters and use hashes at 10.0 characters. Cached
+  // OLAP reports use the same fitting grid even without the worksheet grid.
   let fit_width_pt = rect.width_pt
-    + if context.sheet.uses_printer_cell_text_horizontal_grid()
-      && calc_cell_horizontal_alignment(cell, alignment) == x::HorizontalAlignmentValues::Right
-      && context
-        .text_metrics
-        .excel_cell_text_inset_pt(style)
-        .is_some()
-    {
-      8.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
+    + if right_aligned && printer_insets {
+      XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT
     } else {
       0.0
     };
@@ -4514,8 +6914,7 @@ fn calc_cell_output_area(
       // receives a nonnegative box, with the full trailing displacement for
       // right alignment; the signed capacity below owns overflow search.
       x_pt: rect.x_pt
-        + if calc_cell_horizontal_alignment(cell, alignment) == x::HorizontalAlignmentValues::Right
-        {
+        + if right_aligned {
           rect.width_pt.min(0.0)
         } else {
           0.0
@@ -4524,6 +6923,7 @@ fn calc_cell_output_area(
       ..rect
     },
     fit_width_pt,
+    indent_width_pt: 0.0,
     clip_rect,
     left_clip_pt: 0.0,
     right_clip_pt: 0.0,
@@ -4533,17 +6933,29 @@ fn calc_cell_output_area(
   }
 
   let missing_width_pt = needed_width_pt - fit_width_pt;
-  let (mut left_missing_pt, mut right_missing_pt) =
-    calc_cell_missing_width_by_alignment(missing_width_pt, cell, alignment);
+  let (mut left_missing_pt, mut right_missing_pt) = match horizontal {
+    x::HorizontalAlignmentValues::Right => (missing_width_pt, 0.0),
+    x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous => {
+      let left = missing_width_pt / 2.0;
+      (left, missing_width_pt - left)
+    }
+    _ => (0.0, missing_width_pt),
+  };
 
   if !calc_cell_is_value(cell)
     && !calc_cell_is_logical_value(cell)
     && !alignment.is_some_and(|alignment| alignment.wrap_text)
   {
-    let right_to_left = sheet_right_to_left(context.sheet);
-    let mut right_col = cell.address.col;
+    let right_to_left = context.sheet.right_to_left();
+    let mut right_col = if right_to_left {
+      cell.address.col
+    } else {
+      context.center_across_end.unwrap_or(cell.address.col)
+    };
     while right_missing_pt > 0.0
-      && let Some(next_col) = neighboring_column(right_col, true, right_to_left)
+      && let Some(next_col) = context
+        .sheet
+        .neighboring_visible_column(right_col, !right_to_left)
       && output_column_available(
         context.sheet,
         context.occupied_cells,
@@ -4562,15 +6974,19 @@ fn calc_cell_output_area(
       right_missing_pt -= column_width_pt;
     }
     let mut left_col = if right_to_left {
-      context
-        .sheet
-        .merged_range_for_cell(cell.address)
-        .map_or(cell.address.col, |range| range.end.col)
+      context.center_across_end.unwrap_or_else(|| {
+        context
+          .sheet
+          .merged_range_for_cell(cell.address)
+          .map_or(cell.address.col, |range| range.end.col)
+      })
     } else {
       cell.address.col
     };
     while left_missing_pt > 0.0
-      && let Some(next_col) = neighboring_column(left_col, false, right_to_left)
+      && let Some(next_col) = context
+        .sheet
+        .neighboring_visible_column(left_col, right_to_left)
       && output_column_available(
         context.sheet,
         context.occupied_cells,
@@ -4607,40 +7023,63 @@ fn calc_cell_overflow_paint_clip(
     .then_some(output.clip_rect)
 }
 
+fn oblique_cell_print_clip(
+  cell: CellRect,
+  page: CellRect,
+  clockwise_items: Option<&[PageItem]>,
+  text_metrics: &mut TextMetrics,
+) -> CellRect {
+  let mut clip = fixed_output_device::cell_paint_clip(cell);
+  clip.x_pt += XLSX_GRID_DOT_PT;
+  if let Some(items) = clockwise_items {
+    // The clockwise printer box ends two dots earlier and can extend
+    // towards the preceding column when the rotated run reaches its edge.
+    let right = clip.x_pt + clip.width_pt - 2.0 * XLSX_GRID_DOT_PT;
+    for item in items {
+      if let PageItem::Text(text) = item {
+        let (left, _, _, _) = text_item_bounds(text, text_metrics);
+        clip.x_pt = clip
+          .x_pt
+          .min(fixed_output_device::printer_page_offset_pt(left));
+      }
+    }
+    clip.width_pt = (right - clip.x_pt).max(0.0);
+  }
+  // A counterclockwise cell can keep one dot at the next slice's leading
+  // edge. A preceding or following cell's full text stays under its clip.
+  intersect_cell_paint_rect(
+    clip,
+    common_rect(
+      page.x_pt,
+      page.y_pt,
+      page.width_pt + XLSX_GRID_DOT_PT,
+      page.height_pt,
+    ),
+  )
+}
+
 fn intersect_text_paint_clip(text: &mut TextItem, clip: CellRect) {
-  let Some(existing) = text.paint_clip else {
-    text.paint_clip = Some(common_rect(
-      clip.x_pt,
-      clip.y_pt,
-      clip.width_pt,
-      clip.height_pt,
-    ));
-    return;
-  };
-  let left = existing.origin.x.0.max(clip.x_pt);
-  let top = existing.origin.y.0.max(clip.y_pt);
-  let right = (existing.origin.x.0 + existing.size.width.0).min(clip.x_pt + clip.width_pt);
-  let bottom = (existing.origin.y.0 + existing.size.height.0).min(clip.y_pt + clip.height_pt);
+  let clip = text
+    .paint_clip
+    .map_or(clip, |existing| intersect_cell_paint_rect(clip, existing));
   text.paint_clip = Some(common_rect(
-    left,
-    top,
-    (right - left).max(0.0),
-    (bottom - top).max(0.0),
+    clip.x_pt,
+    clip.y_pt,
+    clip.width_pt,
+    clip.height_pt,
   ));
 }
 
-fn calc_cell_missing_width_by_alignment(
-  missing_width_pt: f32,
-  cell: &super::print::CalcPrintCell<'_>,
-  alignment: Option<super::styles::AlignmentRecord>,
-) -> (f32, f32) {
-  match calc_cell_horizontal_alignment(cell, alignment) {
-    x::HorizontalAlignmentValues::Right => (missing_width_pt, 0.0),
-    x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous => {
-      let left = missing_width_pt / 2.0;
-      (left, missing_width_pt - left)
-    }
-    _ => (0.0, missing_width_pt),
+fn intersect_cell_paint_rect(rect: CellRect, clip: common::Rect) -> CellRect {
+  let left = rect.x_pt.max(clip.origin.x.0);
+  let top = rect.y_pt.max(clip.origin.y.0);
+  let right = (rect.x_pt + rect.width_pt).min(clip.origin.x.0 + clip.size.width.0);
+  let bottom = (rect.y_pt + rect.height_pt).min(clip.origin.y.0 + clip.size.height.0);
+  CellRect {
+    x_pt: left,
+    y_pt: top,
+    width_pt: (right - left).max(0.0),
+    height_pt: (bottom - top).max(0.0),
   }
 }
 
@@ -4650,9 +7089,9 @@ fn apply_plain_cell_shrink_to_fit(
   rect: CellRect,
   style: &mut TextStyle,
   text_metrics: &mut TextMetrics,
-) {
+) -> bool {
   let Some(alignment) = alignment else {
-    return;
+    return false;
   };
   if !alignment.shrink_to_fit
     || alignment.wrap_text
@@ -4662,13 +7101,13 @@ fn apply_plain_cell_shrink_to_fit(
     || cell.number_format_layout.is_some()
     || cell.rendered_text.contains(['\n', '\r'])
   {
-    return;
+    return false;
   }
 
   let available_width_pt = (rect.width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(0.0);
   let text_width_pt = text_metrics.measure_text(&cell.rendered_text, style);
   let Some(percent) = cell_shrink_to_fit_percent(text_width_pt, available_width_pt) else {
-    return;
+    return true;
   };
 
   let scale = percent as f32 / 100.0;
@@ -4688,6 +7127,7 @@ fn apply_plain_cell_shrink_to_fit(
   style.automatic_escapement_complex_font_size_pt = style
     .automatic_escapement_complex_font_size_pt
     .map(shrink_size);
+  true
 }
 
 fn cell_shrink_to_fit_percent(text_width_pt: f32, available_width_pt: f32) -> Option<u32> {
@@ -4747,9 +7187,7 @@ fn output_column_available(
   row: u32,
 ) -> bool {
   let address = CellAddress { col: column, row };
-  !occupied_cells.contains_key(&(row, column))
-    && !sheet.is_covered_merged_cell(address)
-    && sheet.column_width_pt(column) > f32::EPSILON
+  !occupied_cells.contains_key(&(row, column)) && !sheet.is_covered_merged_cell(address)
 }
 
 fn calc_cell_visible_text<'a>(
@@ -4759,82 +7197,267 @@ fn calc_cell_visible_text<'a>(
   output_area: CalcCellOutputArea,
   alignment: Option<super::styles::AlignmentRecord>,
   text_metrics: &mut TextMetrics,
-) -> std::borrow::Cow<'a, str> {
-  if calc_cell_requires_date_hashes(cell) {
-    return std::borrow::Cow::Owned(calc_cell_overflow_hash_text(
+  printer_text_grid: bool,
+) -> CalcCellText<'a> {
+  let single_line =
+    alignment.is_none_or(|align| !align.wrap_text && align.text_rotation.unwrap_or(0) == 0);
+  let hash_indent_pt = if single_line {
+    output_area.indent_width_pt
+  } else {
+    0.0
+  };
+  // Indentation can make a value overflow. Excel centers the replacement
+  // across the full cell and fills its width while keeping format reserves.
+  let hash_width_pt = output_area.fit_width_pt + hash_indent_pt;
+  if cell.number_format_state == super::print::NumberFormatRenderState::InvalidDate {
+    return calc_cell_overflow_hash_text(
       style,
-      output_area.fit_width_pt,
+      hash_width_pt,
       text_metrics,
-      1,
-    ));
+      printer_text_grid,
+      0,
+      None,
+      false,
+    );
   }
-  if output_area.left_clip_pt <= f32::EPSILON && output_area.right_clip_pt <= f32::EPSILON {
-    return std::borrow::Cow::Borrowed(&cell.rendered_text);
+  let general_number = calc_cell_is_general_number(cell);
+  let character_limit = if general_number && sheet.uses_printer_general_number_grid() {
+    excel_general_character_limit(
+      output_area.fit_width_pt,
+      cell.rendered_text.starts_with('-'),
+      style,
+      text_metrics,
+    )
+  } else {
+    None
+  };
+  if character_limit == Some(0)
+    && single_line
+    && output_area.indent_width_pt == 0.0
+    && alignment.is_none_or(|alignment| {
+      !alignment.shrink_to_fit
+        && alignment
+          .horizontal
+          .is_none_or(|horizontal| horizontal == x::HorizontalAlignmentValues::General)
+    })
+  {
+    // Below the first General digit slot Excel omits formula results. A
+    // stored number retains a centered digit or hash when its printer clip
+    // has space beyond the four leading and five trailing dots.
+    let clip_width_dots = (output_area.clip_rect.width_pt / XLSX_GRID_DOT_PT).round();
+    if cell.formula || clip_width_dots <= 9.0 {
+      return CalcCellText::Text(Cow::Borrowed(""));
+    }
+    let replacement = if matches!(cell.rendered_text.as_bytes(), [b'0'..=b'9']) {
+      &cell.rendered_text
+    } else {
+      "#"
+    };
+    return CalcCellText::OverflowReplacement {
+      text: replacement.to_owned(),
+      format: None,
+    };
+  }
+  let exceeds_character_limit =
+    character_limit.is_some_and(|limit| cell.rendered_text.chars().count() > limit);
+  if output_area.left_clip_pt <= f32::EPSILON
+    && output_area.right_clip_pt <= f32::EPSILON
+    && !exceeds_character_limit
+  {
+    return CalcCellText::Text(Cow::Borrowed(&cell.rendered_text));
   }
   if calc_cell_is_logical_value(cell) {
     // Logical/error values cannot borrow empty neighboring cells. In fixed
-    // output they use hashes unless shrinkToFit selects text layout; a cell
-    // too narrow for even one hash is blank. Numeric overflow keeps its
-    // existing minimum of one hash, and authored strings keep their text.
+    // output they use hashes unless shrinkToFit selects text layout. A cell
+    // too narrow for even one hash is blank.
     if alignment.is_some_and(|alignment| alignment.shrink_to_fit) {
-      return std::borrow::Cow::Borrowed(&cell.rendered_text);
+      return CalcCellText::Text(Cow::Borrowed(&cell.rendered_text));
     }
-    return std::borrow::Cow::Owned(calc_cell_overflow_hash_text(
+    return calc_cell_overflow_hash_text(
       style,
-      output_area.fit_width_pt,
+      hash_width_pt,
       text_metrics,
+      printer_text_grid,
       0,
-    ));
+      None,
+      false,
+    );
   }
   if calc_cell_is_value(cell) {
-    if cell.number_format_state == super::print::NumberFormatRenderState::General
-      && let Some(text) =
-        calc_fit_general_number_text(cell, style, output_area.fit_width_pt, text_metrics)
-    {
-      return std::borrow::Cow::Owned(text);
-    }
-    return if calc_cell_value_can_hash(cell) {
-      std::borrow::Cow::Owned(calc_cell_overflow_hash_text(
+    if general_number
+      && let Some(text) = calc_fit_general_number_text(
+        cell,
         style,
         output_area.fit_width_pt,
+        character_limit,
         text_metrics,
-        1,
-      ))
+      )
+    {
+      return CalcCellText::Text(Cow::Owned(text));
+    }
+    return if calc_cell_value_can_hash(cell) {
+      // Formatted numbers and dates share the logical-value hash grid, even
+      // at the first slot. General retains its single-character fallback.
+      let minimum_count = usize::from(
+        general_number || cell.number_format_state == super::print::NumberFormatRenderState::Raw,
+      );
+      calc_cell_overflow_hash_text(
+        style,
+        if !single_line
+          && sheet.uses_printer_cell_text_horizontal_grid()
+          && cell_number_format_reserves_space(cell)
+        {
+          output_area.align_rect.width_pt
+        } else {
+          hash_width_pt
+        },
+        text_metrics,
+        printer_text_grid,
+        minimum_count,
+        cell.number_format_layout.as_deref().filter(|_| single_line),
+        hash_indent_pt > 0.0,
+      )
     } else {
-      std::borrow::Cow::Borrowed(&cell.rendered_text)
+      CalcCellText::Text(Cow::Borrowed(&cell.rendered_text))
     };
   }
-  // strings with a clip region from GetOutputArea/Clip. krilla text extraction
-  // exposes full glyph payloads even when clipped, so trim the extracted text
-  // to the visible prefix/suffix while keeping the same clip decision.
-  if super::pivot::pivot_table_contains_address(sheet, cell.address) {
-    clipped_string_text(cell, style, output_area, text_metrics)
-      .map(std::borrow::Cow::Owned)
-      .unwrap_or_else(|| std::borrow::Cow::Borrowed(cell.rendered_text.as_str()))
-  } else {
-    std::borrow::Cow::Borrowed(cell.rendered_text.as_str())
-  }
+  // Office retains the complete caption beneath the cell clip. The
+  // fallback pivot grid still fits its payload before lowering to the page.
+  CalcCellText::Text(
+    if !printer_text_grid && super::pivot::pivot_table_contains_address(sheet, cell.address) {
+      clipped_string_text(cell, style, output_area, text_metrics)
+        .map(Cow::Owned)
+        .unwrap_or_else(|| Cow::Borrowed(cell.rendered_text.as_str()))
+    } else {
+      Cow::Borrowed(cell.rendered_text.as_str())
+    },
+  )
 }
 
-fn calc_cell_requires_date_hashes(cell: &super::print::CalcPrintCell<'_>) -> bool {
-  cell.number_format_state == super::print::NumberFormatRenderState::DateTime
-    && cell
-      .text
-      .trim()
-      .parse::<f64>()
-      .is_ok_and(|value| value < 0.0)
+fn cell_number_format_reserves_space(cell: &super::print::CalcPrintCell<'_>) -> bool {
+  cell
+    .number_format_layout
+    .iter()
+    .flatten()
+    .any(|item| matches!(item, super::print::NumberFormatLayoutItem::Reserve(_)))
 }
 
 fn calc_cell_overflow_hash_text(
   style: &TextStyle,
   cell_width_pt: f32,
   text_metrics: &mut TextMetrics,
+  printer_text_grid: bool,
   minimum_count: usize,
+  layout: Option<&[super::print::NumberFormatLayoutItem]>,
+  fill_hash_slots: bool,
+) -> CalcCellText<'static> {
+  let dpi = units::OFFICE_FIXED_OUTPUT_DPI;
+  let printer_count = text_metrics
+    .gdi_printer_text_extents_pt("#", style, dpi)
+    .map(|extent| (extent.unpositioned_width_pt, 0.0))
+    .or_else(|| {
+      if !style.bold {
+        return None;
+      }
+      // The single hash's shaped outline excludes the synthetic-bold
+      // advance. Reuse the same printer adjustment as the painted run.
+      let unspaced = TextStyle {
+        character_spacing_pt: 0.0,
+        ..style.clone()
+      };
+      let spacing = text_metrics.gdi_synthetic_bold_character_spacing_pt("##", &unspaced, dpi)?;
+      let advance = measure_cell_text("#", &unspaced, text_metrics) + spacing;
+      // The synthesized digit gains a printer dot before computing the
+      // quarter-digit insets. The SimSun width ramp gains a hash only
+      // after both of the larger insets fit on the print grid.
+      let regular = TextStyle {
+        bold: false,
+        ..unspaced
+      };
+      let inset_increase =
+        printer_cell_digit_width_pt(&regular, text_metrics).map_or(0.0, |width| {
+          let dots = (width / XLSX_GRID_DOT_PT).round();
+          (((dots + 1.0) / 4.0).ceil() - (dots / 4.0).ceil()) * XLSX_GRID_DOT_PT
+        });
+      Some((advance, 2.0 * inset_increase))
+    })
+    .and_then(|(advance_pt, inset_increase)| {
+      // The printer rectangle already expresses the quarter-digit insets
+      // through the common cell inset. Older rectangles use raw cell widths.
+      let inset = if printer_text_grid {
+        XLSX_CELL_TEXT_INSET_PT
+      } else {
+        printer_cell_text_inset_pt(style, text_metrics).unwrap_or(XLSX_CELL_TEXT_INSET_PT)
+      };
+      let available_width_pt = cell_width_pt - 2.0 * inset - inset_increase;
+      let count = excel_printer_character_limit(available_width_pt, advance_pt)?;
+      let count = if available_width_pt > f32::EPSILON {
+        count.max(minimum_count)
+      } else {
+        0
+      };
+      Some((count, advance_pt))
+    });
+  let (slots, advance_pt) = printer_count.unwrap_or_else(|| {
+    let hash_width_pt = text_metrics.measure_text("#", style);
+    let available_width_pt = (cell_width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(0.0);
+    (
+      calc_cell_overflow_hash_count(available_width_pt, hash_width_pt, minimum_count),
+      hash_width_pt,
+    )
+  });
+  if let Some(layout) = layout
+    && advance_pt.is_finite()
+    && advance_pt > 0.0
+  {
+    let mut text = number_format_overflow_hashes(layout, slots);
+    if fill_hash_slots {
+      text.extend(std::iter::repeat_n('#', slots - text.len()));
+    }
+    let leading_spaces = text.len() - text.trim_start_matches(' ').len();
+    text.truncate(text.trim_end_matches(' ').len());
+    text.drain(..leading_spaces.min(text.len()));
+    return CalcCellText::OverflowReplacement {
+      text,
+      format: Some(NumberFormatHashPlacement {
+        slots,
+        leading_spaces,
+        advance_pt,
+      }),
+    };
+  }
+  CalcCellText::OverflowReplacement {
+    text: "#".repeat(slots),
+    format: None,
+  }
+}
+
+fn number_format_overflow_hashes(
+  layout: &[super::print::NumberFormatLayoutItem],
+  slots: usize,
 ) -> String {
-  let hash_width_pt = text_metrics.measure_text("#", style);
-  let available_width_pt = (cell_width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(0.0);
-  let count = calc_cell_overflow_hash_count(available_width_pt, hash_width_pt, minimum_count);
-  "#".repeat(count)
+  use super::print::NumberFormatLayoutItem;
+
+  // Excel hashes the visible format payload. Each underscore reserves one
+  // empty slot and fill characters occupy only the unused width of a value
+  // that fits. Restrict the converted payload to the printer's slot budget.
+  let mut text = String::new();
+  for item in layout {
+    if text.len() == slots {
+      break;
+    }
+    match item {
+      NumberFormatLayoutItem::Text(value) => {
+        text.extend(std::iter::repeat_n(
+          '#',
+          value.chars().count().min(slots - text.len()),
+        ));
+      }
+      NumberFormatLayoutItem::Reserve(_) => text.push(' '),
+      NumberFormatLayoutItem::Fill(_) => {}
+    }
+  }
+  text
 }
 
 fn calc_cell_overflow_hash_count(
@@ -4864,6 +7487,11 @@ fn calc_cell_is_logical_value(cell: &super::print::CalcPrintCell<'_>) -> bool {
   )
 }
 
+fn calc_cell_is_general_number(cell: &super::print::CalcPrintCell<'_>) -> bool {
+  cell.number_format_state == super::print::NumberFormatRenderState::General
+    && calc_cell_is_value(cell)
+}
+
 fn calc_cell_is_value(cell: &super::print::CalcPrintCell<'_>) -> bool {
   matches!(
     cell.number_format_state,
@@ -4872,6 +7500,8 @@ fn calc_cell_is_value(cell: &super::print::CalcPrintCell<'_>) -> bool {
       | super::print::NumberFormatRenderState::Number
       | super::print::NumberFormatRenderState::Percent
       | super::print::NumberFormatRenderState::DateTime
+      | super::print::NumberFormatRenderState::InvalidDate
+      | super::print::NumberFormatRenderState::ElapsedTime
   ) && cell.text.as_ref().parse::<f64>().is_ok()
 }
 
@@ -4883,6 +7513,8 @@ fn calc_cell_value_can_hash(cell: &super::print::CalcPrintCell<'_>) -> bool {
       | super::print::NumberFormatRenderState::Number
       | super::print::NumberFormatRenderState::Percent
       | super::print::NumberFormatRenderState::DateTime
+      | super::print::NumberFormatRenderState::InvalidDate
+      | super::print::NumberFormatRenderState::ElapsedTime
       | super::print::NumberFormatRenderState::UnsupportedFormatCode
   )
 }
@@ -4928,10 +7560,49 @@ fn clipped_string_text(
   (end > 0 && end < text.len()).then(|| text[..end].to_string())
 }
 
+fn excel_general_character_limit(
+  fit_width_pt: f32,
+  negative: bool,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> Option<usize> {
+  // The decimal point occupies a digit slot. The leading sign uses its
+  // own printer advance, so credit back the unused part of its slot.
+  // Proportional advances still own the final fit inside the cell insets.
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let digit_width = printer_cell_digit_width_pt(style, text_metrics)?;
+  let sign_room = if negative {
+    digit_width - (measure_cell_text("-", style, text_metrics) / dot).round() * dot
+  } else {
+    0.0
+  };
+  // The italic device overhang occupies space without advancing a digit.
+  let overhang = excel_printer_cell_text_overhang_pt(style, text_metrics);
+  excel_printer_character_limit(
+    fit_width_pt - 2.0 * XLSX_CELL_TEXT_INSET_PT - overhang + sign_room,
+    digit_width,
+  )
+}
+
+fn excel_printer_character_limit(available_width_pt: f32, advance_pt: f32) -> Option<usize> {
+  if !available_width_pt.is_finite() || !advance_pt.is_finite() {
+    return None;
+  }
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let width_dots = (available_width_pt / dot).round() as usize;
+  let advance_dots = (advance_pt / dot).round() as usize;
+  // Slots fit strictly inside the two-dot edge reserve. The Arial 12 and
+  // 55% zoom controls lose a slot at exact equality.
+  width_dots
+    .saturating_sub(XLSX_PRINTER_TEXT_EDGE_RESERVE_DOTS)
+    .checked_div(advance_dots)
+}
+
 fn calc_fit_general_number_text(
   cell: &super::print::CalcPrintCell<'_>,
   style: &TextStyle,
   column_width_pt: f32,
+  character_limit: Option<usize>,
   text_metrics: &mut TextMetrics,
 ) -> Option<String> {
   let value = cell.text.as_ref().parse::<f64>().ok()?;
@@ -4942,22 +7613,40 @@ fn calc_fit_general_number_text(
   if available_width <= f32::EPSILON {
     return None;
   }
-  for significant_digits in (1..=15).rev() {
-    let text = format_general_number_with_significant_digits(value, significant_digits);
-    if (value == 0.0 || text != "0") && text_metrics.measure_text(&text, style) <= available_width {
-      return Some(text);
+  let printer_limit = character_limit.is_some();
+  let character_limit = character_limit.unwrap_or(usize::MAX);
+  let mut fits = |text: &str| {
+    text.len() <= character_limit && measure_cell_text(text, style, text_metrics) <= available_width
+  };
+  let small = value != 0.0 && value.abs() < 1.0e-4;
+  // Start with the precision of the unbounded General representation.
+  // An exact small decimal can be fixed in a wide cell, but when it
+  // cannot fit the printer chooses scientific rather than rounding it
+  // to a different fixed decimal.
+  if !printer_limit || (!small && !cell.rendered_text.contains('E')) {
+    let max_fixed_digits = if printer_limit {
+      10 - usize::from(value.abs() < 1.0)
+    } else {
+      15
+    };
+    for significant_digits in (0..=max_fixed_digits).rev() {
+      let text = format_general_number_with_significant_digits(value, significant_digits);
+      if (value == 0.0 || text != "0") && fits(&text) {
+        return Some(text);
+      }
     }
   }
   // General may use an exponent when fixed decimals cannot fit. Current
   // Office 57914.xlsx and escape-unicode.xlsx show 1E+09 and 1.16E+09 here;
   // hashes are reserved for widths that cannot fit even the shortest form.
-  for significant_digits in (1..=15).rev() {
+  let max_scientific_digits = if printer_limit { 6 } else { 15 };
+  for significant_digits in (1..=max_scientific_digits).rev() {
     let text = format_general_scientific_with_significant_digits(value, significant_digits);
-    if text_metrics.measure_text(&text, style) <= available_width {
+    if fits(&text) {
       return Some(text);
     }
   }
-  None
+  (printer_limit && small && fits("0")).then(|| "0".to_string())
 }
 
 fn format_general_number_with_significant_digits(value: f64, significant_digits: usize) -> String {
@@ -4978,16 +7667,7 @@ fn format_general_number_with_significant_digits(value: f64, significant_digits:
   // General narrows its precision to fit the cell, but keeps the same
   // decimal tie policy as explicit number formats (52348.xlsx: 600.25 -> 600.3).
   let rounded = round_to_decimal_places(value, i32::try_from(decimals).unwrap_or(i32::MAX));
-  let mut text = format!("{rounded:.decimals$}");
-  if text.contains('.') {
-    while text.ends_with('0') {
-      text.pop();
-    }
-    if text.ends_with('.') {
-      text.pop();
-    }
-  }
-  if text == "-0" { "0".to_string() } else { text }
+  trim_general_fraction(format!("{rounded:.decimals$}"))
 }
 
 fn format_general_scientific_with_significant_digits(
@@ -5083,7 +7763,16 @@ fn push_cell_bidi_line(
     .map(|text| text.text.as_str())
     .collect::<String>();
   let bidi = BidiInfo::new(&logical_text, Some(base_level));
-  let Some(paragraph) = bidi.paragraphs.first().filter(|_| bidi.has_rtl()) else {
+  let links = line
+    .iter()
+    .map(|item| cell_fonts::linked_portions(&item.text, &item.style, text_metrics))
+    .collect::<Vec<_>>();
+  let has_linked_fonts = links.iter().any(Option::is_some);
+  let Some(paragraph) = bidi
+    .paragraphs
+    .first()
+    .filter(|_| bidi.has_rtl() || has_linked_fonts)
+  else {
     items.extend(line.iter().cloned().map(PageItem::Text));
     return;
   };
@@ -5091,26 +7780,61 @@ fn push_cell_bidi_line(
   let mut segments = Vec::new();
   let mut segment_levels = Vec::new();
   let mut start = 0usize;
-  for text in line {
+  for (text, links) in line.iter().zip(links) {
     let end = start + text.text.len();
-    let mut offset = start;
-    while offset < end {
-      let level = levels[offset];
-      let next = logical_text[offset..end]
-        .char_indices()
-        .skip(1)
-        .find(|(index, _)| levels[offset + index] != level)
-        .map_or(end, |(index, _)| offset + index);
-      let mut segment = text.clone();
-      segment.text = logical_text[offset..next].to_string();
-      // Shaping owns glyph order and mirroring within a uniform portion.
-      // Keeping the source text intact also preserves searchable PDF text.
-      segment.style.resolved_bidi_level = Some(level.number());
-      segment.paragraph_bidi = base_level.is_rtl();
-      let width = text_metrics.measure_text(&segment.text, &segment.style);
-      segments.push((segment, width));
-      segment_levels.push(level);
-      offset = next;
+    let default = [cell_fonts::FontPortion {
+      range: 0..text.text.len(),
+      fallback: None,
+    }];
+    let baseline = has_linked_fonts.then(|| {
+      text.y_pt
+        + text_metrics.baseline_offset_in_line_for_text(
+          &text.text,
+          &text.style,
+          text.line_height_pt,
+        )
+    });
+    for portion in links.as_deref().unwrap_or(&default) {
+      let mut offset = start + portion.range.start;
+      let portion_end = start + portion.range.end;
+      while offset < portion_end {
+        let level = levels[offset];
+        let next = logical_text[offset..portion_end]
+          .char_indices()
+          .skip(1)
+          .find(|(index, _)| levels[offset + index] != level)
+          .map_or(portion_end, |(index, _)| offset + index);
+        let mut segment = text.clone();
+        segment.text = logical_text[offset..next].to_string();
+        // Shaping owns glyph order and mirroring within a uniform portion.
+        // Keeping the source text intact also preserves searchable PDF text.
+        segment.style.resolved_bidi_level = Some(level.number());
+        segment.paragraph_bidi = base_level.is_rtl();
+        let width = if let Some(baseline) = baseline {
+          portion.apply(&mut segment.style);
+          segment.style.semantic_character_advances_pt = None;
+          let width = if let Some((style, width)) =
+            fixed_output_gdi_cell_text_style(&segment.text, &segment.style, text_metrics)
+          {
+            segment.style = Box::new(style);
+            width
+          } else {
+            text_metrics.measure_text(&segment.text, &segment.style)
+          };
+          segment.y_pt = baseline
+            - text_metrics.baseline_offset_in_line_for_text(
+              &segment.text,
+              &segment.style,
+              segment.line_height_pt,
+            );
+          width
+        } else {
+          text_metrics.measure_text(&segment.text, &segment.style)
+        };
+        segments.push((segment, width));
+        segment_levels.push(level);
+        offset = next;
+      }
     }
     start = end;
   }
@@ -5149,45 +7873,72 @@ fn render_cell_rich_text(
     );
   }
   let first_item = items.len();
+  let rotation_deg = match options
+    .alignment
+    .and_then(|alignment| alignment.text_rotation)
+    .unwrap_or(0)
+  {
+    rotation @ 1..=90 => -(rotation as f32),
+    rotation @ 91..=180 => rotation as f32 - 90.0,
+    255 => 90.0,
+    _ => 0.0,
+  };
+  // The unwrapped edit formatter lays out the source runs first. An isolated
+  // LF is skipped by the text-output cursor, while later runs keep their
+  // planned advances and character counts. A CR or a break inside a run is
+  // consumed with zero paint advance.
+  let mut paint_cursor = (!options.formula && runs.iter().any(|run| run.text == "\n"))
+    .then(|| runs.iter().flat_map(|run| run.text.chars()).peekable());
   let mut rendered_runs = runs
     .iter()
     .filter_map(|run| {
-      let text = run.text.replace(['\r', '\n'], "");
-      if text.is_empty() {
+      let (source_text, mut style, width_pt) = layout_unwrapped_rich_cell_run(
+        run,
+        &base_style,
+        print_scale,
+        rotation_deg,
+        options.formula,
+        text_metrics,
+      );
+      let text = if let Some(cursor) = &mut paint_cursor {
+        let count = run.text.chars().count();
+        let paint = if count == 1 && cursor.peek() == Some(&'\n') {
+          String::new()
+        } else {
+          cursor.by_ref().take(count).collect::<String>()
+        };
+        let leading_break = paint.starts_with('\n');
+        let paint = super::text::unwrapped_cell_text(&paint);
+        if paint != source_text {
+          style =
+            fixed_output_rich_cell_run_style(&base_style, run, &paint, print_scale, text_metrics);
+          style.rotation_deg = rotation_deg;
+          if (rotation_deg == 0.0 || leading_break)
+            && let Some((paint_style, _)) =
+              fixed_output_gdi_cell_text_style(&paint, &style, text_metrics)
+          {
+            style = paint_style;
+          }
+        }
+        let mut paint = paint.into_owned();
+        if leading_break
+          && !paint.is_empty()
+          && let Some(advances) = &style.semantic_character_advances_pt
+        {
+          paint.insert(0, ' ');
+          style.semantic_character_advances_pt = Some(
+            std::iter::once(0.0)
+              .chain(advances.iter().copied())
+              .collect(),
+          );
+        }
+        paint
+      } else {
+        source_text.into_owned()
+      };
+      if text.is_empty() && width_pt <= f32::EPSILON {
         return None;
       }
-      let mut style = xlsx_rich_text_run_style(&base_style, run, print_scale);
-      if run.has_properties {
-        style.character_spacing_pt = text_metrics
-          .gdi_synthetic_bold_character_spacing_pt(&text, &style, units::OFFICE_FIXED_OUTPUT_DPI)
-          .unwrap_or(0.0);
-      }
-      if let Some(rotation) = options
-        .alignment
-        .and_then(|alignment| alignment.text_rotation)
-      {
-        style.rotation_deg = match rotation {
-          1..=90 => -(rotation as f32),
-          91..=180 => rotation as f32 - 90.0,
-          255 => 90.0,
-          _ => 0.0,
-        };
-      }
-      // Unrotated rich text uses the same printer edit portions with or
-      // without wrapping. Native mixed-font/NBSP and identical-style split
-      // controls pin both each portion's device extent and its paint advances.
-      let width_pt = if !options.formula && style.rotation_deg.abs() <= f32::EPSILON {
-        if let Some((gdi_style, width)) =
-          fixed_output_gdi_cell_text_style(&text, &style, text_metrics)
-        {
-          style = gdi_style;
-          width
-        } else {
-          text_metrics.measure_text(&text, &style)
-        }
-      } else {
-        text_metrics.measure_text(&text, &style)
-      };
       let line_height = cell_rich_text_run_line_height_pt(&style, run, &options, text_metrics);
       Some((text, style, width_pt, line_height))
     })
@@ -5276,6 +8027,10 @@ fn render_cell_rich_text(
     ));
 
   for (text, style, width_pt, _) in rendered_runs.drain(..) {
+    if text.is_empty() {
+      x_pt += width_pt;
+      continue;
+    }
     let preserve_text_portion = !text.is_ascii() && !calc_text_can_shape_as_line(&text);
     let run_baseline_offset_pt =
       text_metrics.baseline_offset_in_line_for_text(&text, &style, line_height)
@@ -5304,7 +8059,14 @@ fn render_cell_rich_text(
     }));
     x_pt += width_pt;
   }
-  position_rotated_cell_text(&mut items[first_item..], rect, &options, text_metrics);
+  let preserve_run_origins = !options.formula && rotation_deg.abs() < 90.0;
+  position_rotated_cell_text(
+    &mut items[first_item..],
+    rect,
+    &options,
+    preserve_run_origins,
+    text_metrics,
+  );
   CellTextLayoutResult {
     last_line_lower_px,
     top_edit_first_upper_px: None,
@@ -5313,6 +8075,60 @@ fn render_cell_rich_text(
       first_upper_px,
     }),
   }
+}
+
+pub(super) fn measure_unwrapped_rich_cell_text(
+  runs: &[super::workbook::SharedStringRun],
+  base_style: &TextStyle,
+  print_scale: f32,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  runs
+    .iter()
+    .map(|run| {
+      layout_unwrapped_rich_cell_run(run, base_style, print_scale, 0.0, false, text_metrics).2
+    })
+    .sum()
+}
+
+fn layout_unwrapped_rich_cell_run<'a>(
+  run: &'a super::workbook::SharedStringRun,
+  base_style: &TextStyle,
+  print_scale: f32,
+  rotation_deg: f32,
+  formula: bool,
+  text_metrics: &mut TextMetrics,
+) -> (Cow<'a, str>, TextStyle, f32) {
+  let text = super::text::unwrapped_cell_text(&run.text);
+  let mut style =
+    fixed_output_rich_cell_run_style(base_style, run, &text, print_scale, text_metrics);
+  style.rotation_deg = rotation_deg;
+  // Native mixed-font and split-portion controls expose the same device
+  // advances between portions in horizontal and oblique unwrapped lines.
+  if !formula
+    && rotation_deg.abs() < 90.0
+    && let Some((style, width_pt)) = fixed_output_gdi_cell_text_style(&text, &style, text_metrics)
+  {
+    return (text, style, width_pt);
+  }
+  let width_pt = text_metrics.measure_text(&text, &style);
+  (text, style, width_pt)
+}
+
+fn fixed_output_rich_cell_run_style(
+  base_style: &TextStyle,
+  run: &super::workbook::SharedStringRun,
+  text: &str,
+  print_scale: f32,
+  text_metrics: &mut TextMetrics,
+) -> TextStyle {
+  let mut style = xlsx_rich_text_run_style(base_style, run, print_scale);
+  if run.has_properties {
+    style.character_spacing_pt = text_metrics
+      .gdi_synthetic_bold_character_spacing_pt(text, &style, units::OFFICE_FIXED_OUTPUT_DPI)
+      .unwrap_or(0.0);
+  }
+  style
 }
 
 #[derive(Default)]
@@ -5379,6 +8195,7 @@ fn combine_cell_printer_line_extents(
 
 struct CellRichTextLine {
   portions: Vec<(String, TextStyle, f32)>,
+  range: std::ops::Range<usize>,
   height_pt: f32,
   baseline_offset_pt: f32,
   printer_lower_px: Option<f32>,
@@ -5410,12 +8227,8 @@ fn render_wrapped_cell_rich_text(
     }
     let start = text.len();
     text.push_str(&run.text);
-    let mut style = xlsx_rich_text_run_style(&base_style, run, print_scale);
-    if run.has_properties {
-      style.character_spacing_pt = text_metrics
-        .gdi_synthetic_bold_character_spacing_pt(&run.text, &style, units::OFFICE_FIXED_OUTPUT_DPI)
-        .unwrap_or(0.0);
-    }
+    let style =
+      fixed_output_rich_cell_run_style(&base_style, run, &run.text, print_scale, text_metrics);
     let height_pt = cell_rich_text_run_line_height_pt(&style, run, &options, text_metrics);
     let printer_extents_px = options
       .track_printer_line_extents
@@ -5453,6 +8266,8 @@ fn render_wrapped_cell_rich_text(
     .alignment
     .and_then(|alignment| alignment.text_rotation)
     .unwrap_or(0);
+  let right_angle = matches!(rotation, 90 | 180);
+  let wrap_padding_direction = right_angle_wrap_padding_direction(rotation, &options);
   // Fixed-output edit layout retains authored portions: each italic portion
   // owns a per-string overhang, even when its font matches its neighbor.
   // Runs still do not create word-break opportunities. Preserve the natural
@@ -5469,7 +8284,7 @@ fn render_wrapped_cell_rich_text(
       measuring_spans.push((range.clone(), style));
     }
   }
-  let fixed_output_styles = (rotation == 0).then(|| {
+  let fixed_output_styles = (rotation == 0 || right_angle).then(|| {
     measuring_spans
       .iter()
       .map(|(_, style)| {
@@ -5491,12 +8306,13 @@ fn render_wrapped_cell_rich_text(
     .and_then(|family| text_metrics.auxiliary_font_coverage(family));
   let ranges = wrapped_cell_text_ranges(
     &text,
-    (rect.width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(1.0),
+    wrapped_cell_text_width_pt(rect, rotation),
     false,
     auxiliary_coverage.as_deref(),
     true,
     |range| {
-      measuring_spans
+      let mut padding = 0.0_f32;
+      let width = measuring_spans
         .iter()
         .enumerate()
         .map(|(index, (span, style))| {
@@ -5506,6 +8322,11 @@ fn render_wrapped_cell_rich_text(
             let portion = &text[start..end];
             if let Some(styles) = &fixed_output_styles {
               let (device_style, overhang) = &styles[index];
+              if right_angle {
+                let (width, inset) = right_angle_wrap_extent(portion, device_style, text_metrics);
+                padding = padding.max(inset);
+                return width + overhang;
+              }
               text_metrics
                 .gdi_printer_text_extents_pt(portion, device_style, units::OFFICE_FIXED_OUTPUT_DPI)
                 .map_or_else(
@@ -5519,7 +8340,12 @@ fn render_wrapped_cell_rich_text(
             0.0
           }
         })
-        .sum()
+        .sum::<f32>();
+      if right_angle {
+        units::quantize_points_to_office_print_grid(width + padding * wrap_padding_direction)
+      } else {
+        width
+      }
     },
   );
   let mut lines = Vec::with_capacity(ranges.len());
@@ -5651,6 +8477,7 @@ fn render_wrapped_cell_rich_text(
       .flatten();
     lines.push(CellRichTextLine {
       portions,
+      range,
       height_pt,
       baseline_offset_pt,
       printer_lower_px,
@@ -5659,8 +8486,15 @@ fn render_wrapped_cell_rich_text(
   }
 
   let total_height: f32 = lines.iter().map(|line| line.height_pt).sum();
-  let clipped_wrap =
-    options.clip_wrapped_text && rotation == 0 && lines.len() > 1 && total_height > rect.height_pt;
+  let block_extent = if right_angle {
+    right_angle_cell_line_extent(rect, &base_style, text_metrics)
+  } else {
+    rect.height_pt
+  };
+  let clipped_wrap = options.clip_wrapped_text
+    && (rotation == 0 || right_angle)
+    && lines.len() > 1
+    && total_height > block_extent;
   let clip_inset = 4.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   if clipped_wrap {
     // Native fixed-height rich controls select the same leading payload for
@@ -5668,7 +8502,7 @@ fn render_wrapped_cell_rich_text(
     // a larger run on a later line must not enlarge an earlier one.
     // The edit layout retains a line whose origin is inside the full row
     // box. The four-dot paint inset must not remove its searchable payload.
-    let available = cell_text_printer_height_dots(rect.height_pt.max(0.0));
+    let available = cell_text_printer_height_dots(block_extent.max(0.0));
     let mut used = 0.0;
     let mut count = 0;
     for line in &lines {
@@ -5720,10 +8554,44 @@ fn render_wrapped_cell_rich_text(
       })
       .flatten(),
   };
+  let line_alignment = rotated_wrap_line_alignment(&options, rotation);
   for line in lines {
     let width_pt = line.portions.iter().map(|(_, _, width)| *width).sum();
-    let mut x_pt = cell_text_x_pt(rect, width_pt, options.horizontal_alignment, 0.0);
-    for (text, style, width_pt) in line.portions {
+    let mut x_pt = cell_text_x_pt(rect, width_pt, line_alignment, 0.0);
+    let justification = options
+      .line_justification(rotation, cell_line_has_soft_break(&text, line.range.end))
+      .and_then(|mode| {
+        if line
+          .portions
+          .iter()
+          .any(|(_, style, _)| style.semantic_character_advances_pt.is_none())
+        {
+          return None;
+        }
+        // Earlier portions advance by their layout widths, including italic
+        // overhang. The last portion ends at its positioned glyph advance.
+        let (_, last_style, last_width) = line.portions.last()?;
+        let last_advance: f32 = last_style
+          .semantic_character_advances_pt
+          .as_deref()?
+          .iter()
+          .sum();
+        CellLineJustification::new(
+          &text[line.range],
+          rect,
+          width_pt - last_width + last_advance,
+          mode,
+        )
+      });
+    if let Some(justification) = &justification {
+      x_pt += justification.leading_space_pt;
+    }
+    let mut text_offset = 0;
+    for (text, mut style, mut width_pt) in line.portions {
+      if let Some(justification) = &justification {
+        width_pt += justification.apply(&text, text_offset, &mut style);
+        text_offset += text.len();
+      }
       let preserve_text_portion = !text.is_ascii() && !calc_text_can_shape_as_line(&text);
       let run_baseline_offset_pt =
         text_metrics.baseline_offset_in_line_for_text(&text, &style, line.height_pt)
@@ -5754,8 +8622,69 @@ fn render_wrapped_cell_rich_text(
     }
     y_pt += line.height_pt;
   }
-  position_rotated_cell_text(&mut items[first_item..], rect, &options, text_metrics);
+  position_rotated_cell_text(
+    &mut items[first_item..],
+    rect,
+    &options,
+    false,
+    text_metrics,
+  );
   result
+}
+
+fn rotated_cell_run_layout_extents_pt(
+  text: &str,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> (f32, f32) {
+  let mut measurement_style = style.clone();
+  measurement_style.character_spacing_pt = 0.0;
+  measurement_style.kerning_minimum_size_pt = Some(f32::INFINITY);
+  measurement_style.ligatures = Some(common::OpenTypeLigatures::default());
+  text_metrics
+    .excel_rotated_layout_extents_pt(text, &measurement_style)
+    .unwrap_or_else(|| (text_metrics.measure_text(text, style), 0.0))
+}
+
+pub(super) fn rotated_cell_print_width_pt(
+  text: &str,
+  runs: &[super::workbook::SharedStringRun],
+  style: &TextStyle,
+  degrees: f32,
+  row_height_pt: f32,
+  print_scale: f32,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  let mut width = 0.0;
+  let mut height = 0.0_f32;
+  let mut measure = |text: &str, style: &TextStyle| {
+    let text = super::text::unwrapped_cell_text(text);
+    if !text.is_empty() {
+      width += rotated_cell_run_layout_extents_pt(&text, style, text_metrics).0;
+      let charset = if style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
+        2
+      } else {
+        0
+      };
+      height = height.max(
+        super::worksheet::printer_font_line_height_pt(style, charset, text_metrics)
+          .unwrap_or(style.font_size_pt * 1.15),
+      );
+    }
+  };
+  if runs.is_empty() {
+    measure(text, style);
+  } else {
+    for run in runs {
+      let run_style = xlsx_rich_text_run_style(style, run, print_scale);
+      measure(&run.text, &run_style);
+    }
+  }
+  // The writing axis can reach another column until it exits the row band.
+  // The cross-axis extent is shared by every portion of the rotated line.
+  let (sin, cos) = degrees.abs().to_radians().sin_cos();
+  let cos = cos.max(0.0);
+  (width * cos).min(row_height_pt * cos / sin) + height * sin
 }
 
 // Office aligns a rotated text block by its transformed extent. A bordered
@@ -5766,19 +8695,33 @@ fn position_rotated_cell_text(
   items: &mut [PageItem],
   rect: CellRect,
   options: &CellTextRenderOptions,
+  preserve_run_origins: bool,
   text_metrics: &mut TextMetrics,
 ) {
-  let Some(rotation @ 1..=180) = options.alignment.and_then(|a| a.text_rotation) else {
+  let Some(degrees) = options
+    .alignment
+    .and_then(|alignment| alignment.text_rotation)
+    .and_then(super::text::cell_text_rotation_degrees)
+  else {
     return;
-  };
-  let degrees = if rotation <= 90 {
-    -(rotation as f32)
-  } else {
-    rotation as f32 - 90.0
   };
   let (sin, cos) = degrees.to_radians().sin_cos();
   let sin_abs = sin.abs();
   let cos = cos.max(0.0);
+  let bottom_aligned_direct_rotation = !options.has_outer_border
+    && !options.formula
+    && options.alignment.is_some_and(|alignment| {
+      !alignment.wrap_text
+        && alignment
+          .vertical
+          .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom)
+    });
+  let clockwise_direct = bottom_aligned_direct_rotation
+    && (0.0..90.0).contains(&degrees)
+    && options.horizontal_alignment == x::HorizontalAlignmentValues::Right
+    && !preserve_run_origins
+    && items.len() == 1;
+  let mut clockwise_extent_dots = None;
   // Reset each logical line's portion positions after replacing horizontal
   // printer spacing with the slanted font's positioned device advances.
   let mut previous_baseline = None::<f32>;
@@ -5796,22 +8739,75 @@ fn position_rotated_cell_text(
         portion_shift = 0.0;
       }
       previous_baseline = Some(baseline);
-      let previous_width = text_metrics.measure_text(&text.text, &text.style);
       let mut rotated_style = text.style.clone();
       rotated_style.character_spacing_pt = 0.0;
-      rotated_style.kerning_minimum_size_pt = Some(f32::INFINITY);
+      let edit_after_break = preserve_run_origins
+        && text.text.starts_with(' ')
+        && text
+          .style
+          .semantic_character_advances_pt
+          .as_deref()
+          .and_then(|advances| advances.first())
+          == Some(&0.0);
+      rotated_style.kerning_minimum_size_pt = (!edit_after_break).then_some(f32::INFINITY);
+      rotated_style.semantic_character_advances_pt = None;
       // Worksheet GDI emits one positioned glyph per source character. In
       // particular, Calibri "ti" remains two glyphs in Office's PDF/XPS.
       rotated_style.ligatures = Some(common::OpenTypeLigatures::default());
       text.x_pt += portion_shift;
-      if let Some(advances) =
-        text_metrics.excel_rotated_character_advances_pt(&text.text, &rotated_style, degrees)
-      {
-        portion_shift += advances.iter().sum::<f32>() - previous_width;
+      let measured_text = if edit_after_break {
+        &text.text[1..]
+      } else {
+        &text.text
+      };
+      if let Some(layout) = text_metrics.excel_oblique_text_layout(
+        measured_text,
+        &rotated_style,
+        degrees,
+        edit_after_break,
+      ) {
+        if clockwise_direct {
+          clockwise_extent_dots = Some(layout.extent_dots);
+        }
+        let mut advances = layout.advances_pt;
+        if edit_after_break {
+          advances = std::iter::once(0.0)
+            .chain(advances.iter().copied())
+            .collect();
+        }
+        if !preserve_run_origins {
+          portion_shift +=
+            advances.iter().sum::<f32>() - text_metrics.measure_text(&text.text, &text.style);
+        }
         rotated_style.semantic_character_advances_pt = Some(advances);
         text.style = rotated_style;
       }
     }
+  }
+  if let (Some(extent), [PageItem::Text(text)]) = (clockwise_extent_dots, &mut *items)
+    && let Some((ascent, descent)) =
+      super::worksheet::rotated_printer_font_extents_px(&text.style, text_metrics)
+  {
+    // The clockwise direct path registers the unprojected GDI extent
+    // against the lower-right printer edge. The cross-axis padding uses
+    // the font's quarter-digit inset on the same device.
+    let side = (printer_cell_text_inset_pt(&text.style, text_metrics)
+      .unwrap_or(XLSX_CELL_TEXT_INSET_PT)
+      / XLSX_GRID_DOT_PT)
+      .round();
+    let x = rect.x_pt + rect.width_pt - XLSX_CELL_TEXT_INSET_PT
+      + (3.0 - (extent * cos).floor() - ((ascent + side - 4.0) * sin).floor()) * XLSX_GRID_DOT_PT;
+    let y = rect.y_pt
+      + rect.height_pt
+      + (7.0 - ((extent + side + 2.0) * sin).floor() - ((descent - side - 1.0) * cos).floor())
+        * XLSX_GRID_DOT_PT;
+    text.x_pt = x;
+    text.y_pt = y
+      - fixed_output_device::cell_text_baseline_offset(text, text_metrics)
+      - text.style.baseline_shift_pt;
+    text.style.rotation_deg = degrees;
+    text.rotation_center_pt = Some((x, y));
+    return;
   }
   let mut left = f32::INFINITY;
   let mut top = f32::INFINITY;
@@ -5822,6 +8818,7 @@ fn position_rotated_cell_text(
   let mut line_width = 0.0_f32;
   let mut line_padding = 0.0_f32;
   let mut horizontal_padding = 0.0_f32;
+  let mut printer_font_extents: Option<(f32, f32)> = None;
   for item in items.iter() {
     if let PageItem::Text(text) = item {
       left = left.min(text.x_pt);
@@ -5839,12 +8836,8 @@ fn position_rotated_cell_text(
         line_padding = 0.0;
       }
       line_baseline = Some(baseline);
-      let mut measurement_style = text.style.clone();
-      measurement_style.character_spacing_pt = 0.0;
-      measurement_style.kerning_minimum_size_pt = Some(f32::INFINITY);
-      let (width, padding) = text_metrics
-        .excel_rotated_layout_extents_pt(&text.text, &measurement_style)
-        .unwrap_or_else(|| (text_metrics.measure_text(&text.text, &text.style), 0.0));
+      let (width, padding) =
+        rotated_cell_run_layout_extents_pt(&text.text, &text.style, text_metrics);
       // A rich line owns one inset pair, not one pair per portion. Its
       // positioned paint advances remain independent of this alignment box.
       line_width += width;
@@ -5852,6 +8845,20 @@ fn position_rotated_cell_text(
       horizontal_padding = horizontal_padding.max(padding);
       right = right.max(line_origin + line_width + line_padding);
       bottom = bottom.max(text.y_pt + text.line_height_pt);
+      if bottom_aligned_direct_rotation && degrees > -90.0 && degrees < 0.0 {
+        let charset = if text.style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
+          2
+        } else {
+          0
+        };
+        if let Some(font) =
+          super::worksheet::printer_font_vertical_metrics(&text.style, charset, text_metrics)
+        {
+          let (ascent, descent) = printer_font_extents.get_or_insert((0.0, 0.0));
+          *ascent = ascent.max(font.ascent_px);
+          *descent = descent.max(font.descent_px);
+        }
+      }
     }
   }
   if !left.is_finite() {
@@ -5885,7 +8892,16 @@ fn position_rotated_cell_text(
     cell_text_x_pt(rect, rotated_width, options.horizontal_alignment, 0.0)
   };
   let mut y = y;
-  if sin < 0.0 {
+  if let (Some((ascent, descent)), Some(baseline)) = (printer_font_extents, line_baseline) {
+    // The unwrapped printer formatter rotates the GDI font box and its
+    // padding. Native manual rows keep these baselines at the same distance
+    // from the bottom across different row heights and run fonts.
+    let local_baseline = baseline - top;
+    let leading = ((ascent + 9.0) * sin_abs).floor();
+    let lower = ((descent - 10.0) * cos + 9.0 * sin_abs).floor();
+    x += leading * XLSX_GRID_DOT_PT - local_baseline * sin_abs;
+    y = rect.y_pt + rect.height_pt + (4.0 - lower) * XLSX_GRID_DOT_PT - local_baseline * cos;
+  } else if sin < 0.0 {
     y += width * sin_abs;
   } else {
     x += height * sin_abs;
@@ -5897,10 +8913,26 @@ fn position_rotated_cell_text(
     }
     y += horizontal_padding * sin_abs;
   }
+  let mut first_ascent_delta = None;
   for item in items {
     if let PageItem::Text(text) = item {
       text.x_pt += x - left;
       text.y_pt += y - top;
+      if preserve_run_origins {
+        let charset = if text.style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
+          2
+        } else {
+          0
+        };
+        if let Some(ascent_delta) =
+          super::worksheet::rotated_printer_font_ascent_delta_px(&text.style, charset, text_metrics)
+        {
+          // The original run advances stay on the horizontal font grid.
+          // The slanted font's extra ascent moves each portion across it.
+          let first = *first_ascent_delta.get_or_insert(ascent_delta);
+          text.y_pt += (ascent_delta - first) * XLSX_GRID_DOT_PT;
+        }
+      }
       text.style.rotation_deg = degrees;
       text.rotation_center_pt = Some((x, y));
     }
@@ -5917,22 +8949,17 @@ pub(super) fn xlsx_rich_text_run_style(
     // Printer spacing derived from the cell's synthesized bold face cannot
     // survive a run-font change. The caller recomputes it for the resolved run.
     style.character_spacing_pt = 0.0;
-    // A missing rPr inherits the cell font; a present rPr is a run-font state.
-    // In particular, omitted boolean properties are false and omitted
-    // vertAlign is baseline. This distinction is visible in 45540's footnote:
-    // its first no-rPr portion inherits a superscript cell font, while the
-    // following rPr portion returns to ordinary text.
+    // A run with font properties starts a run-font state. Omitted booleans
+    // default to false and omitted vertAlign uses the baseline.
     super::text::apply_fixed_output_vertical_text_alignment(
       &mut style,
       x::VerticalAlignmentRunValues::Baseline,
     );
     style.bold = run.bold.unwrap_or(false);
     style.italic = run.italic.unwrap_or(false);
-    style.underline = run.underline.unwrap_or(false);
     style.strikethrough = run.strikethrough.unwrap_or(false);
-    // A present rPr starts its own font state. Native Excel controls and
-    // POI XSSFFont#getColor resolve an omitted color to automatic black;
-    // only an absent rPr inherits the cell's color.
+    // Native Excel controls and POI XSSFFont#getColor resolve an omitted
+    // color in the run-font state to automatic black.
     style.color = RgbColor::default();
   }
   if let Some(font_family) = run.font_family.as_deref() {
@@ -5951,8 +8978,8 @@ pub(super) fn xlsx_rich_text_run_style(
   if let Some(italic) = run.italic {
     style.italic = italic;
   }
-  if let Some(underline) = run.underline {
-    style.underline = underline;
+  if run.has_properties || run.underline.is_some() {
+    super::text::apply_underline(&mut style, run.underline);
   }
   if let Some(strikethrough) = run.strikethrough {
     style.strikethrough = strikethrough;
@@ -5970,122 +8997,117 @@ pub(super) fn xlsx_rich_text_run_style(
   style
 }
 
-fn conditional_fill(
+#[derive(Default)]
+struct ConditionalCellStyle {
+  fill: Option<super::styles::FillRecord>,
+  font_id: Option<u32>,
+  borders: Option<super::styles::BorderRecord>,
+}
+
+#[derive(Clone, Copy)]
+struct ConditionalCell<'a> {
+  address: CellAddress,
+  text: &'a str,
+  data_type: Option<x::CellValues>,
+  color_scale_fill: Option<CalcPrintColorScaleFill>,
+}
+
+fn following_row_has_top_border(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  cell: &super::print::CalcPrintCell<'_>,
+  address: CellAddress,
+  scans_conditional_styles: bool,
   cache: &mut super::print::ConditionalFormatEvalCache,
-) -> Option<super::styles::FillRecord> {
-  let mut rules = sheet
-    .metrics
-    .conditions
-    .conditional_formats
-    .iter()
-    .filter(|format| conditional_format_contains_cell(format, cell.address))
-    .flat_map(|format| format.rules.iter().map(move |rule| (format, rule)))
-    .collect::<Vec<_>>();
-  rules.sort_by_key(|(_, rule)| rule.priority);
-  for (format, rule) in rules {
-    if let Some(fill) = cell
-      .color_scale_fill
-      .filter(|fill| fill.priority == rule.priority)
+) -> bool {
+  let cell = sheet.cell_at(address);
+  let style_index = cell.map_or_else(
+    || {
+      sheet
+        .row_style_index(address.row)
+        .or_else(|| sheet.column_style_index(address.col))
+    },
+    |cell| cell.style_index,
+  );
+  if import.styles.borders_for_cell(style_index).top.is_some() {
+    return true;
+  }
+  scans_conditional_styles
+    && conditional_cell_style(
+      import,
+      sheet,
+      ConditionalCell {
+        address,
+        text: cell.map_or("", CalcCell::raw_print_text),
+        data_type: cell.and_then(|cell| cell.data_type),
+        color_scale_fill: None,
+      },
+      cache,
+    )
+    .borders
+    .is_some_and(|borders| borders.top.is_some())
+}
+
+fn conditional_cell_style(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  cell: ConditionalCell<'_>,
+  cache: &mut super::print::ConditionalFormatEvalCache,
+) -> ConditionalCellStyle {
+  let mut style = ConditionalCellStyle::default();
+  for (references, rule) in super::print::conditional_rules_for_cell(sheet, cell.address) {
+    if style.fill.is_none()
+      && let Some(fill) = cell
+        .color_scale_fill
+        .filter(|fill| fill.priority == rule.priority)
     {
-      return Some(super::styles::FillRecord {
+      style.fill = Some(super::styles::FillRecord {
         color: Some(fill.color),
         ..Default::default()
       });
     }
-    if !conditional_rule_matches(
-      import,
-      sheet,
-      &format.sequence_of_references,
-      rule,
-      cell,
-      cache,
-    ) {
+    if (rule.format_id.is_none() && !rule.stop_if_true)
+      || !conditional_rule_matches(import, sheet, references, rule, cell, cache)
+    {
       continue;
     }
-    if let Some(color) = rule
-      .format_id
-      .and_then(|format_id| import.styles.differential_fill(format_id))
-    {
-      return Some(color);
+    if let Some(id) = rule.format_id {
+      if style.fill.is_none() {
+        style.fill = import.styles.differential_fill(id);
+      }
+      if style.font_id.is_none() && import.styles.differential_has_font(id) {
+        style.font_id = Some(id);
+      }
+      if let Some(mut borders) = import.styles.differential_borders(id) {
+        // A lower priority rule can add another edge of the same cell.
+        // Overlapping edges retain the highest priority match.
+        if let Some(higher) = style.borders {
+          merge_cell_borders(&mut borders, higher);
+        }
+        style.borders = Some(borders);
+      }
     }
     if rule.stop_if_true {
       break;
     }
   }
-  None
-}
-
-fn apply_conditional_text_style(
-  import: &ExcelImport,
-  sheet: &CalcSheet,
-  cell: &super::print::CalcPrintCell<'_>,
-  style: &mut TextStyle,
-  cache: &mut super::print::ConditionalFormatEvalCache,
-) {
-  let mut rules = sheet
-    .metrics
-    .conditions
-    .conditional_formats
-    .iter()
-    .filter(|format| conditional_format_contains_cell(format, cell.address))
-    .flat_map(|format| format.rules.iter().map(move |rule| (format, rule)))
-    .collect::<Vec<_>>();
-  // sc/source/filter/oox/condformatbuffer.cxx sorts imported rules by
-  // priority before applying their differential formats.
-  rules.sort_by_key(|(_, rule)| rule.priority);
-  for (format, rule) in rules {
-    if !conditional_rule_matches(
-      import,
-      sheet,
-      &format.sequence_of_references,
-      rule,
-      cell,
-      cache,
-    ) {
-      continue;
-    }
-    if let Some(format_id) = rule
-      .format_id
-      .filter(|format_id| import.styles.differential_has_font(*format_id))
-    {
-      import
-        .styles
-        .apply_differential_text_style(format_id, style);
-      return;
-    }
-    if rule.stop_if_true {
-      break;
-    }
-  }
-}
-
-fn conditional_format_contains_cell(
-  format: &super::sheet_conditions::ConditionalFormatModel,
-  address: CellAddress,
-) -> bool {
-  format.sequence_of_references.iter().any(|references| {
-    references
-      .split_whitespace()
-      .filter_map(CellRange::parse_a1_range)
-      .any(|range| range.contains(address))
-  })
+  style
 }
 
 fn conditional_rule_matches(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
-  cell: &super::print::CalcPrintCell<'_>,
+  cell: ConditionalCell<'_>,
   cache: &mut super::print::ConditionalFormatEvalCache,
 ) -> bool {
   match rule.rule_type {
+    x::ConditionalFormatValues::UniqueValues | x::ConditionalFormatValues::DuplicateValues => {
+      cache.matches_duplicate_rule(sheet, references, cell.address, rule.rule_type)
+    }
     x::ConditionalFormatValues::Top10 | x::ConditionalFormatValues::AboveAverage => {
-      super::print::conditional_statistical_cell_value(cell.text.as_ref(), cell.data_type)
-        .is_some_and(|value| {
+      super::print::conditional_statistical_cell_value(cell.text, cell.data_type).is_some_and(
+        |value| {
           super::print::conditional_numeric_rule_matches(
             import,
             sheet,
@@ -6095,7 +9117,8 @@ fn conditional_rule_matches(
             value,
             cache,
           )
-        })
+        },
+      )
     }
     x::ConditionalFormatValues::CellIs => {
       super::print::conditional_cell_is_matches(import, sheet, references, rule, cell.address)
@@ -6143,6 +9166,29 @@ struct CellTextRenderOptions {
 struct NumberFormatCellLayout<'a> {
   items: &'a [super::print::NumberFormatLayoutItem],
   value_state: super::print::NumberFormatRenderState,
+  fill_end_inset_pt: f32,
+}
+
+pub(super) fn measure_number_format_item(
+  item: &super::print::NumberFormatLayoutItem,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  use super::print::NumberFormatLayoutItem;
+  match item {
+    NumberFormatLayoutItem::Text(text) => {
+      // Formatted portions use the worksheet's unkerned output font.
+      // In Arial, an outline-only measurement tightens adjacent ones and
+      // can make an accounting value appear to fit before it is painted.
+      measure_cell_text(
+        text,
+        &fixed_output_gdi_base_cell_text_style(style),
+        text_metrics,
+      )
+    }
+    NumberFormatLayoutItem::Reserve(ch) => measure_cell_text(&ch.to_string(), style, text_metrics),
+    NumberFormatLayoutItem::Fill(_) => 0.0,
+  }
 }
 
 fn render_number_format_layout(
@@ -6289,28 +9335,27 @@ fn render_number_format_layout(
   }
   let widths = layout
     .iter()
-    .map(|item| match item {
-      NumberFormatLayoutItem::Text(text) => text_metrics.measure_text(text, style),
-      NumberFormatLayoutItem::Reserve(ch) => text_metrics.measure_text(&ch.to_string(), style),
-      NumberFormatLayoutItem::Fill(_) => 0.0,
-    })
+    .map(|item| measure_number_format_item(item, style, text_metrics))
     .collect::<Vec<_>>();
   let fixed_width: f32 = widths.iter().sum();
   let available = (rect.width_pt - 2.0 * XLSX_CELL_TEXT_INSET_PT).max(0.0);
-  if fixed_width > available {
-    return None;
-  }
   let has_fill = layout
     .iter()
     .any(|item| matches!(item, NumberFormatLayoutItem::Fill(_)));
+  if fixed_width > available && has_fill {
+    return None;
+  }
   let fill_width = if has_fill {
-    available - fixed_width
+    // Fill positions its suffix at the trailing printer edge, with the same
+    // adjustment as right-aligned text. Borderline fits can leave no visible
+    // repetitions while retaining both anchored portions.
+    available - fixed_width - formatted.fill_end_inset_pt
   } else {
     0.0
   };
   let mut x = cell_text_x_pt(
     rect,
-    fixed_width + fill_width,
+    if has_fill { available } else { fixed_width },
     options.horizontal_alignment,
     0.0,
   );
@@ -6625,7 +9670,16 @@ fn render_stacked_cell_text(
       let width_pt = text_metrics.measure_text(grapheme, &style);
       let preserve_text_portion = !grapheme.is_ascii() && !calc_text_can_shape_as_line(grapheme);
       items.push(PageItem::Text(TextItem {
-        x_pt: cell_text_x_pt(rect, width_pt, options.horizontal_alignment, 0.0),
+        x_pt: cell_text_x_pt(
+          rect,
+          width_pt,
+          options.horizontal_alignment,
+          if options.horizontal_alignment == x::HorizontalAlignmentValues::Center {
+            -2.0 * XLSX_GRID_DOT_PT
+          } else {
+            0.0
+          },
+        ),
         y_pt,
         line_height_pt: line_height,
         drawingml_text_effect_anchor: None,
@@ -6662,6 +9716,142 @@ fn render_cell_text(
   render_cell_text_with_break_whitespace(items, text, rect, style, (options, false), text_metrics)
 }
 
+fn cell_line_has_soft_break(text: &str, end: usize) -> bool {
+  let tail = text[end..].trim_start_matches([' ', '\t']);
+  !tail.is_empty() && !tail.starts_with(['\r', '\n'])
+}
+
+#[derive(Clone, Copy)]
+enum CellJustificationMode {
+  Justify,
+  Distributed { space_at_edges: bool },
+}
+
+impl CellTextRenderOptions {
+  fn line_justification(&self, rotation: u32, soft_break: bool) -> Option<CellJustificationMode> {
+    if rotation != 0 {
+      return None;
+    }
+    match self.horizontal_alignment {
+      x::HorizontalAlignmentValues::Justify if soft_break => Some(CellJustificationMode::Justify),
+      x::HorizontalAlignmentValues::Distributed => Some(CellJustificationMode::Distributed {
+        space_at_edges: self
+          .alignment
+          .is_some_and(|alignment| alignment.justify_last_line),
+      }),
+      _ => None,
+    }
+  }
+}
+
+struct CellLineJustification {
+  stretch_offsets: Vec<usize>,
+  additional_space_pt: f32,
+  leading_space_pt: f32,
+}
+
+impl CellLineJustification {
+  fn new(
+    text: &str,
+    rect: CellRect,
+    line_width_pt: f32,
+    mode: CellJustificationMode,
+  ) -> Option<Self> {
+    let remaining_pt = rect.width_pt - 2.0 * XLSX_CELL_TEXT_INSET_PT - line_width_pt;
+    if remaining_pt <= 0.0 || text.is_empty() {
+      return None;
+    }
+    let (stretch_offsets, space_at_edges) = match mode {
+      CellJustificationMode::Justify => {
+        let content = text.trim_matches(' ');
+        let start = text.len() - text.trim_start_matches(' ').len();
+        // One share goes to the last space of each contiguous group.
+        let offsets: Vec<_> = content
+          .as_bytes()
+          .windows(2)
+          .enumerate()
+          .filter_map(|(index, pair)| (pair[0] == b' ' && pair[1] != b' ').then_some(start + index))
+          .collect();
+        if offsets.is_empty() {
+          return None;
+        }
+        (offsets, false)
+      }
+      CellJustificationMode::Distributed { space_at_edges } => {
+        let offsets = distributed_cell_spacing_offsets(text.trim_end_matches(' '));
+        // A single word centers. Excel also shares the space with both
+        // margins when the XF requests AddIndent via justifyLastLine.
+        let space_at_edges = space_at_edges || offsets.is_empty();
+        (offsets, space_at_edges)
+      }
+    };
+    let additional_space_pt =
+      remaining_pt / (stretch_offsets.len() + 2 * usize::from(space_at_edges)) as f32;
+    Some(Self {
+      stretch_offsets,
+      additional_space_pt,
+      leading_space_pt: if space_at_edges {
+        additional_space_pt
+      } else {
+        0.0
+      },
+    })
+  }
+
+  fn apply(&self, text: &str, offset: usize, style: &mut TextStyle) -> f32 {
+    let Some(advances) = style.semantic_character_advances_pt.as_mut() else {
+      return 0.0;
+    };
+    let first = self
+      .stretch_offsets
+      .partition_point(|&space| space < offset);
+    let mut spaces = self.stretch_offsets[first..]
+      .iter()
+      .copied()
+      .take_while(|&space| space < offset + text.len())
+      .peekable();
+    if spaces.peek().is_none() {
+      return 0.0;
+    }
+    let mut added_width = 0.0;
+    for ((index, _), advance) in text.char_indices().zip(Arc::make_mut(advances).iter_mut()) {
+      if spaces.next_if_eq(&(offset + index)).is_some() {
+        *advance += self.additional_space_pt;
+        added_width += self.additional_space_pt;
+      }
+    }
+    added_width
+  }
+}
+
+fn distributed_cell_spacing_offsets(text: &str) -> Vec<usize> {
+  let separate = |ch: char| {
+    ch == '\u{a0}'
+      || matches!(
+        ch.script(),
+        Script::Han | Script::Hiragana | Script::Katakana
+      )
+  };
+  let mut offsets = Vec::new();
+  let mut start = 0;
+  for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
+    let cluster = &text[start..end];
+    let left = cluster.chars().next().expect("nonempty grapheme");
+    if let Some(right) = text[end..].chars().next()
+      && right != ' '
+      && (left == ' ' || separate(left) || separate(right))
+    {
+      let last_byte = cluster
+        .char_indices()
+        .next_back()
+        .map_or(0, |(offset, _)| offset);
+      offsets.push(start + last_byte);
+    }
+    start = end;
+  }
+  offsets
+}
+
 fn render_cell_text_with_break_whitespace(
   items: &mut Vec<PageItem>,
   text: &str,
@@ -6696,69 +9886,94 @@ fn render_cell_text_with_break_whitespace(
     text
   };
   let rendered_text;
-  let wrapped_lines;
-  let fixed_output_gdi_paint = !options.formula
-    && alignment
-      .and_then(|alignment| alignment.text_rotation)
-      .unwrap_or(0)
-      == 0;
-  let lines = if wrap_text && !options.formula {
+  let rotation = alignment
+    .and_then(|alignment| alignment.text_rotation)
+    .unwrap_or(0);
+  let fixed_output_gdi_paint = rotation == 0;
+  let right_angle = matches!(rotation, 90 | 180);
+  let lines = if wrap_text && (fixed_output_gdi_paint || right_angle || !options.formula) {
     // ECMA-376 Part 1 §18.8.1 defines wrapText as line-wrapping the cell
     // contents within the cell. Explicit line breaks remain hard paragraph
     // boundaries; Calc's EditEngine then wraps each paragraph to the output
     // width (ScOutputData::DrawEdit in sc/source/ui/view/output2.cxx).
-    wrapped_lines = wrap_cell_text_with_break_whitespace(
+    wrapped_cell_text_ranges_for_style(
       text,
       // Plain and rich edit layouts use the same printer-cell interior.
       // Native width/zoom controls and GDB printer extents separate this
       // geometry from the per-string italic overhang below.
-      (rect.width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(1.0),
+      wrapped_cell_text_width_pt(rect, rotation),
       &style,
       text_metrics,
       preserve_break_whitespace,
-      if fixed_output_gdi_paint {
-        CellTextWrapMetrics::FixedOutput
-      } else {
-        CellTextWrapMetrics::Natural
+      match rotation {
+        0 => CellTextWrapMetrics::FixedOutput,
+        90 | 180 => CellTextWrapMetrics::RightAngle {
+          padding_direction: right_angle_wrap_padding_direction(rotation, &options),
+        },
+        _ => CellTextWrapMetrics::Natural,
       },
       CellTextBreakPolicy::worksheet(options.auxiliary_line_break_font),
-    );
-    wrapped_lines.iter().map(String::as_str).collect::<Vec<_>>()
+    )
+    .into_iter()
+    .map(|range| {
+      let justification =
+        options.line_justification(rotation, cell_line_has_soft_break(text, range.end));
+      (&text[range], justification)
+    })
+    .collect::<Vec<_>>()
   } else if text.contains('\n') || text.contains('\r') {
+    // Preserve the existing flattening for stored strings and formula text.
     rendered_text = if options.formula {
       text.lines().collect::<Vec<_>>().join(" ")
     } else {
       text.lines().collect::<String>()
     };
-    vec![rendered_text.as_str()]
+    vec![(
+      rendered_text.as_str(),
+      options.line_justification(rotation, false),
+    )]
   } else {
-    vec![text.lines().next().unwrap_or(text)]
+    vec![(
+      text.lines().next().unwrap_or(text),
+      options.line_justification(rotation, false),
+    )]
   };
   // Office first limits the edit-layout payload to the fixed row's available
   // lines, then aligns that block. Aligning all source lines would expose the
   // tail of a wrapped value instead of its beginning. Partially visible last
   // lines remain searchable and receive a cell paint clip. The four-dot inset
   // on each edge is the fixed-output text clip, independent of sheet zoom.
+  let block_extent = if right_angle {
+    right_angle_cell_line_extent(rect, &style, text_metrics)
+  } else {
+    rect.height_pt
+  };
   let clipped_wrap = options.clip_wrapped_text
     && wrap_text
-    && !options.formula
-    && alignment
-      .and_then(|alignment| alignment.text_rotation)
-      .unwrap_or(0)
-      == 0
+    && (fixed_output_gdi_paint || right_angle)
     && lines.len() > 1
-    && line_height * lines.len() as f32 > rect.height_pt;
+    && line_height * lines.len() as f32 > block_extent;
   let clip_inset = 4.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   let line_count = if clipped_wrap {
-    cell_text_visible_line_count(rect.height_pt, line_height)
+    cell_text_visible_line_count(block_extent, line_height)
   } else {
     lines.len()
   };
   let lines = &lines[..line_count.min(lines.len())];
+  let vertical_alignment = alignment.and_then(|alignment| alignment.vertical);
   let paint_clip = clipped_wrap.then(|| {
+    // Top-aligned indented edit text retains a partial last glyph down to
+    // the row edge. Native prints put the two clip insets at the top.
+    let clip_top = if alignment.is_some_and(|alignment| {
+      alignment.vertical == Some(x::VerticalAlignmentValues::Top) && alignment.indent_levels() > 0
+    }) {
+      2.0 * clip_inset
+    } else {
+      clip_inset
+    };
     common_rect(
       rect.x_pt + clip_inset,
-      rect.y_pt + clip_inset,
+      rect.y_pt + clip_top,
       (rect.width_pt - 2.0 * clip_inset).max(0.0),
       (rect.height_pt - 2.0 * clip_inset).max(0.0),
     )
@@ -6773,7 +9988,6 @@ fn render_cell_text_with_break_whitespace(
     height_px: height * lines.len().max(1) as f32,
     first_upper_px,
   });
-  let vertical_alignment = alignment.and_then(|alignment| alignment.vertical);
   let mut y_pt = match vertical_alignment {
     Some(x::VerticalAlignmentValues::Center) => rect.y_pt + (rect.height_pt - text_height) / 2.0,
     Some(x::VerticalAlignmentValues::Top) => rect.y_pt,
@@ -6795,8 +10009,21 @@ fn render_cell_text_with_break_whitespace(
       _ => 0.0,
     };
   }
-  for line in lines {
-    let (line_style, full_line_width_pt) = if fixed_output_gdi_paint {
+  let line_alignment = if wrap_text {
+    rotated_wrap_line_alignment(&options, rotation)
+  } else {
+    options.horizontal_alignment
+  };
+  for &(line, justification_mode) in lines {
+    let line = if matches!(
+      justification_mode,
+      Some(CellJustificationMode::Distributed { .. })
+    ) {
+      line.trim_end_matches(' ')
+    } else {
+      line
+    };
+    let (mut line_style, mut full_line_width_pt) = if fixed_output_gdi_paint {
       // Native shared/inline strings and single rich portions have the same
       // glyph positions across fonts, zooms and both horizontal alignments.
       // Wrapping changes line ownership, not the printer font's advances.
@@ -6812,13 +10039,21 @@ fn render_cell_text_with_break_whitespace(
     } else {
       (style.clone(), text_metrics.measure_text(line, &style))
     };
+    let justification = justification_mode.and_then(|mode| {
+      let advances = line_style.semantic_character_advances_pt.as_deref()?;
+      CellLineJustification::new(line, rect, advances.iter().sum(), mode)
+    });
+    if let Some(justification) = &justification {
+      full_line_width_pt += justification.apply(line, 0, &mut line_style);
+    }
+    let leading_offset_pt = justification.map_or(0.0, |line| line.leading_space_pt);
     let preserve_text_portion = !line.is_ascii() && !calc_text_can_shape_as_line(line);
     let line_y_pt = centered_line.map_or(y_pt, |(_, upper)| {
       y_pt + upper * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
         - text_metrics.baseline_offset_in_line_for_text(line, &line_style, line_height)
     });
     items.push(PageItem::Text(TextItem {
-      x_pt: cell_text_x_pt(rect, full_line_width_pt, options.horizontal_alignment, 0.0),
+      x_pt: cell_text_x_pt(rect, full_line_width_pt, line_alignment, leading_offset_pt),
       y_pt: line_y_pt,
       line_height_pt: line_height,
       drawingml_text_effect_anchor: None,
@@ -6844,7 +10079,13 @@ fn render_cell_text_with_break_whitespace(
     }));
     y_pt += line_height;
   }
-  position_rotated_cell_text(&mut items[first_item..], rect, &options, text_metrics);
+  position_rotated_cell_text(
+    &mut items[first_item..],
+    rect,
+    &options,
+    false,
+    text_metrics,
+  );
   CellTextLayoutResult {
     last_line_lower_px: printer_extents_px.map(|(height, upper)| height - upper),
     centered_edit_block,
@@ -6858,26 +10099,37 @@ pub(super) fn cell_text_wrapped_line_count(
   style: &TextStyle,
   text_metrics: &mut TextMetrics,
   auxiliary_line_break_font: Option<&'static str>,
+  measurement: CellTextWrapMetrics,
 ) -> usize {
-  wrap_cell_text_with_break_whitespace(
+  let inset = match measurement {
+    // Excel's worksheet edit frame reserves twelve 192-DPI pixels across
+    // both edges. Verdana width sweeps place the 21/22 and 9/11 line breaks
+    // between the same neighboring column widths as the integer GDI fit.
+    CellTextWrapMetrics::WorksheetScreen {
+      integer_advances: true,
+      synthetic_bold: false,
+    } => 12.0 * units::POINTS_PER_INCH / super::worksheet::OFFICE_WORKSHEET_FONT_DPI,
+    _ => XLSX_CELL_TEXT_INSET_PT * 2.0,
+  };
+  wrapped_cell_text_ranges_for_style(
     text,
-    (cell_width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(1.0),
+    (cell_width_pt - inset).max(1.0),
     style,
     text_metrics,
     false,
-    CellTextWrapMetrics::Natural,
+    measurement,
     CellTextBreakPolicy::worksheet(auxiliary_line_break_font),
   )
   .len()
 }
 
-pub(super) fn rich_cell_screen_last_line_range(
+pub(super) fn rich_cell_screen_line_ranges(
   text: &str,
   spans: &[(std::ops::Range<usize>, TextStyle)],
   cell_width_pt: f32,
   text_metrics: &mut TextMetrics,
   auxiliary_line_break_font: Option<&'static str>,
-) -> Option<std::ops::Range<usize>> {
+) -> Option<Vec<std::ops::Range<usize>>> {
   if !cell_width_pt.is_finite() || cell_width_pt <= 0.0 || text.is_empty() {
     return None;
   }
@@ -6917,7 +10169,7 @@ pub(super) fn rich_cell_screen_last_line_range(
         .sum()
     },
   );
-  known_metrics.then(|| ranges.last().cloned()).flatten()
+  known_metrics.then_some(ranges)
 }
 
 fn wrap_cell_text(
@@ -6937,22 +10189,29 @@ fn wrap_cell_text(
   )
 }
 
-enum CellTextWrapMetrics {
+pub(super) enum CellTextWrapMetrics {
   Natural,
+  WorksheetScreen {
+    synthetic_bold: bool,
+    integer_advances: bool,
+  },
   FixedOutput,
+  RightAngle {
+    padding_direction: f32,
+  },
 }
 
 #[derive(Clone, Copy, Default)]
 struct CellTextBreakPolicy {
   auxiliary_font: Option<&'static str>,
-  emergency: bool,
+  worksheet: bool,
 }
 
 impl CellTextBreakPolicy {
   fn worksheet(auxiliary_font: Option<&'static str>) -> Self {
     Self {
       auxiliary_font,
-      emergency: true,
+      worksheet: true,
     }
   }
 }
@@ -6966,38 +10225,180 @@ fn wrap_cell_text_with_break_whitespace(
   measurement: CellTextWrapMetrics,
   break_policy: CellTextBreakPolicy,
 ) -> Vec<String> {
+  wrapped_cell_text_ranges_for_style(
+    text,
+    available_width_pt,
+    style,
+    text_metrics,
+    preserve_break_whitespace,
+    measurement,
+    break_policy,
+  )
+  .into_iter()
+  .map(|range| text[range].to_string())
+  .collect()
+}
+
+fn wrapped_cell_text_width_pt(rect: CellRect, rotation: u32) -> f32 {
+  // At a right angle the row height is the extent along the writing axis.
+  if matches!(rotation, 90 | 180) {
+    units::quantize_points_to_office_print_grid(rect.height_pt).max(1.0)
+  } else {
+    (rect.width_pt - XLSX_CELL_TEXT_INSET_PT * 2.0).max(1.0)
+  }
+}
+
+fn right_angle_wrap_extent(text: &str, style: &TextStyle, metrics: &mut TextMetrics) -> (f32, f32) {
+  metrics
+    .excel_rotated_layout_extents_pt(text, style)
+    .unwrap_or_else(|| {
+      (
+        metrics.measure_text(text, style),
+        2.0 * XLSX_CELL_TEXT_INSET_PT,
+      )
+    })
+}
+
+fn right_angle_wrap_padding_direction(rotation: u32, options: &CellTextRenderOptions) -> f32 {
+  // A right-aligned, downward edit box uses the far-side inset as extra
+  // fitting space. The worksheet clip still trims the last painted glyphs.
+  if rotation == 180 && options.horizontal_alignment == x::HorizontalAlignmentValues::Right {
+    -1.0
+  } else {
+    1.0
+  }
+}
+
+fn right_angle_cell_line_extent(
+  rect: CellRect,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> f32 {
+  // Each new vertical line starts after the cross-axis edit-box inset.
+  // Retain a partial line once that inset and its starting row fit.
+  rect.width_pt - right_angle_wrap_extent("0", style, metrics).1
+}
+
+fn rotated_wrap_line_alignment(
+  options: &CellTextRenderOptions,
+  rotation: u32,
+) -> x::HorizontalAlignmentValues {
+  use x::VerticalAlignmentValues::{Bottom, Center, Distributed, Justify, Top};
+
+  // The vertical cell alignment owns each line's origin along a vertical
+  // writing axis. Horizontal alignment still positions the whole block.
+  match (rotation, options.alignment.and_then(|a| a.vertical)) {
+    (90 | 180, Some(Center)) => x::HorizontalAlignmentValues::Center,
+    (90, Some(Top | Justify | Distributed)) | (180, None | Some(Bottom)) => {
+      x::HorizontalAlignmentValues::Right
+    }
+    (90 | 180, _) => x::HorizontalAlignmentValues::Left,
+    _ => options.horizontal_alignment,
+  }
+}
+
+fn wrapped_cell_text_ranges_for_style(
+  text: &str,
+  available_width_pt: f32,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+  preserve_break_whitespace: bool,
+  measurement: CellTextWrapMetrics,
+  break_policy: CellTextBreakPolicy,
+) -> Vec<std::ops::Range<usize>> {
   let auxiliary_coverage = break_policy
     .auxiliary_font
     .filter(|_| !text.is_ascii())
     .and_then(|family| text_metrics.auxiliary_font_coverage(family));
   let device_style = fixed_output_gdi_base_cell_text_style(style);
-  let overhang = excel_printer_cell_text_overhang_pt(&device_style, text_metrics);
+  let printer_wrap = matches!(
+    measurement,
+    CellTextWrapMetrics::FixedOutput | CellTextWrapMetrics::RightAngle { .. }
+  );
+  let overhang = if printer_wrap {
+    excel_printer_cell_text_overhang_pt(&device_style, text_metrics)
+  } else {
+    0.0
+  };
+  // The cell endpoints and measured glyph extents use printer dots.
+  // Compare lengths on that grid so an exact fit survives subtraction
+  // at different horizontal origins.
+  let wrap_extent = |width| {
+    if printer_wrap {
+      units::quantize_points_to_office_print_grid(width)
+    } else {
+      width
+    }
+  };
   wrapped_cell_text_ranges(
     text,
-    available_width_pt,
+    wrap_extent(available_width_pt),
     preserve_break_whitespace,
     auxiliary_coverage.as_deref(),
-    break_policy.emergency,
+    break_policy.worksheet,
     |range| {
       let portion = &text[range];
-      if matches!(measurement, CellTextWrapMetrics::Natural) {
-        return text_metrics.measure_text(portion, style);
-      }
-      // Excel's plain wrapped-cell layout uses GetTextExtentPoint32W on
-      // the realized print font. Natural outline widths and pair positioning
-      // can keep a word that does not fit its unpositioned device extent.
-      // Keep the shaping fallback for complex clusters/unavailable metrics.
-      text_metrics
-        .gdi_printer_text_extents_pt(portion, &device_style, units::OFFICE_FIXED_OUTPUT_DPI)
-        .map_or_else(
-          || text_metrics.measure_text(portion, style),
-          |extent| extent.unpositioned_width_pt + overhang,
-        )
+      let device_width = match measurement {
+        CellTextWrapMetrics::Natural => None,
+        CellTextWrapMetrics::WorksheetScreen {
+          synthetic_bold: true,
+          ..
+        } => {
+          let dpi = super::worksheet::OFFICE_WORKSHEET_FONT_DPI;
+          text_metrics
+            .gdi_device_character_advances_pt(portion, &device_style, dpi)
+            .map(|advances| {
+              advances.iter().sum::<f32>() + advances.len() as f32 * units::POINTS_PER_INCH / dpi
+            })
+        }
+        CellTextWrapMetrics::WorksheetScreen {
+          synthetic_bold: false,
+          integer_advances: true,
+        } => text_metrics
+          .gdi_printer_text_extents_pt(
+            portion,
+            &device_style,
+            super::worksheet::OFFICE_WORKSHEET_FONT_DPI,
+          )
+          .map(|extent| extent.unpositioned_width_pt),
+        CellTextWrapMetrics::WorksheetScreen {
+          synthetic_bold: false,
+          integer_advances: false,
+        } => text_metrics
+          .gdi_hinted_text_extents_pt(
+            portion,
+            &device_style,
+            super::worksheet::OFFICE_WORKSHEET_FONT_DPI,
+          )
+          .map(|extent| extent.unpositioned_width_pt),
+        // Excel's plain wrapped-cell print layout measures the unpositioned
+        // GetTextExtentPoint32W extent and the font's print overhang.
+        CellTextWrapMetrics::FixedOutput => Some(
+          cell_fonts::measure_linked_portions(
+            portion,
+            &device_style,
+            text_metrics,
+            fixed_output_cell_portion_width,
+          )
+          .or_else(|| {
+            text_metrics
+              .gdi_printer_text_extents_pt(portion, &device_style, units::OFFICE_FIXED_OUTPUT_DPI)
+              .map(|extent| extent.unpositioned_width_pt + overhang)
+          })
+          // The hinted extent cannot measure synthesized bold. Use the
+          // same per-glyph printer advances as paint and linked portions.
+          .unwrap_or_else(|| fixed_output_cell_portion_width(portion, &device_style, text_metrics)),
+        ),
+        CellTextWrapMetrics::RightAngle { padding_direction } => {
+          let (width, padding) = right_angle_wrap_extent(portion, &device_style, text_metrics);
+          Some(units::quantize_points_to_office_print_grid(
+            width + padding * padding_direction + overhang,
+          ))
+        }
+      };
+      wrap_extent(device_width.unwrap_or_else(|| text_metrics.measure_text(portion, style)))
     },
   )
-  .into_iter()
-  .map(|range| text[range].to_string())
-  .collect()
 }
 
 fn wrapped_cell_text_ranges(
@@ -7005,20 +10406,28 @@ fn wrapped_cell_text_ranges(
   available_width_pt: f32,
   preserve_break_whitespace: bool,
   auxiliary_coverage: Option<&ooxmlsdk_fonts::FontCoverage>,
-  emergency: bool,
+  worksheet: bool,
   mut measure: impl FnMut(std::ops::Range<usize>) -> f32,
 ) -> Vec<std::ops::Range<usize>> {
+  let break_space = |ch: char| ch.is_whitespace() && (!worksheet || ch != '\u{a0}');
   let mut lines = Vec::new();
   let mut paragraph_start = 0;
   for source in text.split('\n') {
     let paragraph = source.strip_suffix('\r').unwrap_or(source);
+    // Wrap Text discards terminal ASCII spaces before fitting and aligning
+    // the paragraph. Leading spaces and nonbreaking spaces keep their width.
+    let paragraph = if worksheet {
+      paragraph.trim_end_matches(' ')
+    } else {
+      paragraph
+    };
     let paragraph_end = paragraph_start + paragraph.len();
     if paragraph.is_empty() || measure(paragraph_start..paragraph_end) <= available_width_pt {
       lines.push(paragraph_start..paragraph_end);
       paragraph_start += source.len() + 1;
       continue;
     }
-    let mut break_points = office_line_break_points(paragraph, auxiliary_coverage);
+    let mut break_points = office_line_break_points(paragraph, auxiliary_coverage, worksheet);
     if break_points.last().copied() != Some(paragraph.len()) {
       break_points.push(paragraph.len());
     }
@@ -7026,22 +10435,29 @@ fn wrapped_cell_text_ranges(
     let mut segment_start = paragraph_start;
     for end in break_points.into_iter().filter(|end| *end > 0) {
       let end = paragraph_start + end;
-      let mut trimmed_end = line_start + text[line_start..end].trim_end().len();
-      let mut overflow = (segment_start > line_start || emergency)
+      let mut trimmed_end = line_start + text[line_start..end].trim_end_matches(break_space).len();
+      let mut overflow = (segment_start > line_start || worksheet)
         && measure(line_start..trimmed_end) > available_width_pt;
       if segment_start > line_start && overflow {
         let previous_end = if preserve_break_whitespace {
           segment_start
         } else {
-          line_start + text[line_start..segment_start].trim_end().len()
+          line_start
+            + text[line_start..segment_start]
+              .trim_end_matches(break_space)
+              .len()
         };
         lines.push(line_start..previous_end);
         let segment = &text[segment_start..end];
-        line_start = segment_start + segment.len() - segment.trim_start().len();
-        trimmed_end = line_start + text[line_start..end].trim_end().len();
-        overflow = emergency && measure(line_start..trimmed_end) > available_width_pt;
+        // A continuation drops ordinary break spaces until it reaches a
+        // nonbreaking space. The nonbreaking space and any following
+        // ordinary space remain part of that line's advance.
+        let remaining = segment.trim_start_matches(break_space);
+        line_start = end - remaining.len();
+        trimmed_end = line_start + text[line_start..end].trim_end_matches(break_space).len();
+        overflow = worksheet && measure(line_start..trimmed_end) > available_width_pt;
       }
-      if emergency && line_start < trimmed_end && overflow {
+      if worksheet && line_start < trimmed_end && overflow {
         // Excel's edit formatter retains the maximum fitted scalar when no
         // legal separator precedes it. Its caller forces at least one scalar
         // when even that character is wider than the cell. Native plain/rich
@@ -7086,7 +10502,8 @@ fn wrapped_cell_text_ranges(
       segment_start = end;
     }
     if line_start < paragraph_end {
-      lines.push(line_start..line_start + text[line_start..paragraph_end].trim_end().len());
+      let line = &text[line_start..paragraph_end];
+      lines.push(line_start..line_start + line.trim_end_matches(break_space).len());
     }
     paragraph_start += source.len() + 1;
   }
@@ -7143,6 +10560,40 @@ fn fitted_cell_text_scalar_count(
   fitted
 }
 
+pub(super) fn measure_fixed_output_cell_text(
+  text: &str,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  cell_fonts::measure_linked_portions(text, style, text_metrics, fixed_output_cell_portion_width)
+    .unwrap_or_else(|| fixed_output_cell_portion_width(text, style, text_metrics))
+}
+
+fn fixed_output_cell_portion_width(
+  text: &str,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  fixed_output_gdi_cell_text_style(text, style, text_metrics)
+    .map(|(_, width_pt)| width_pt)
+    .unwrap_or_else(|| measure_unlinked_cell_text(text, style, text_metrics))
+}
+
+fn measure_cell_text(text: &str, style: &TextStyle, text_metrics: &mut TextMetrics) -> f32 {
+  cell_fonts::measure_linked_portions(text, style, text_metrics, measure_unlinked_cell_text)
+    .unwrap_or_else(|| measure_unlinked_cell_text(text, style, text_metrics))
+}
+
+fn measure_unlinked_cell_text(
+  text: &str,
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  super::stock_vector_font::StockVectorFont::for_style(style)
+    .and_then(|font| font.width_pt(text, style.font_size_pt))
+    .unwrap_or_else(|| text_metrics.measure_text(text, style))
+}
+
 fn fixed_output_gdi_cell_text_style(
   text: &str,
   style: &TextStyle,
@@ -7152,6 +10603,31 @@ fn fixed_output_gdi_cell_text_style(
     return Some((style.clone(), 0.0));
   }
   let mut gdi_style = fixed_output_gdi_base_cell_text_style(style);
+  if let Some(font) = super::stock_vector_font::StockVectorFont::for_style(style)
+    && let Some(advances) = font.printer_advances_pt(text, style.font_size_pt)
+  {
+    // Preserve the device font's advances with an embeddable outline
+    // substitute. Its digit width also sets the substitute's paint scale.
+    let substitute = TextStyle {
+      font_family: Some(Arc::from(
+        ooxmlsdk_fonts::WindowsVectorFont::OUTLINE_SUBSTITUTE,
+      )),
+      font_charset: None,
+      bold: false,
+      italic: false,
+      ..gdi_style.clone()
+    };
+    let substitute_width = text_metrics.measure_text("0", &substitute);
+    if substitute_width > 0.0 {
+      gdi_style.horizontal_scale = font
+        .width_pt("0", style.font_size_pt)
+        .map(|width| width / substitute_width);
+    }
+    let width = advances.iter().sum();
+    gdi_style.semantic_character_advances_pt = Some(advances);
+    gdi_style.office_text_array = true;
+    return Some((gdi_style, width));
+  }
   let advances = text_metrics.excel_unrotated_character_advances_pt(text, &gdi_style)?;
   // Each authored edit portion owns a device extent and a per-string
   // overhang. The overhang advances the next portion as well as contributing
@@ -7199,6 +10675,7 @@ fn excel_printer_cell_text_overhang_pt(style: &TextStyle, text_metrics: &mut Tex
 fn office_line_break_points(
   text: &str,
   auxiliary_coverage: Option<&ooxmlsdk_fonts::FontCoverage>,
+  worksheet: bool,
 ) -> Vec<usize> {
   thread_local! {
     // Parley, Typst, and LibreOffice's BreakIterator all derive soft wrapping
@@ -7208,6 +10685,27 @@ fn office_line_break_points(
   }
 
   let mut points = LINE_SEGMENTER.with(|segmenter| segmenter.segment_str(text).collect::<Vec<_>>());
+  let bytes = text.as_bytes();
+  if worksheet {
+    // Native worksheet width ramps break at the space on either side of
+    // ASCII punctuation. With no space, these punctuation marks stay with
+    // the following ASCII word and the emergency fit can consume more of it.
+    // Keep the independent auxiliary-font boundaries added below.
+    points.retain(|&index| {
+      !bytes.get(index).is_some_and(u8::is_ascii_alphanumeric)
+        || !matches!(
+          bytes.get(index.saturating_sub(1)),
+          Some(b'!' | b'/' | b'?' | b'|' | b'}')
+        )
+    });
+    points.extend(
+      bytes
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0] == b' ' && pair[1].is_ascii_graphic())
+        .map(|(index, _)| index + 1),
+    );
+  }
   if let Some(coverage) = auxiliary_coverage {
     // Native Excel augments its authoring-language codepage classification
     // with the application auxiliary font's cmap. This is independent of
@@ -7232,29 +10730,7 @@ fn office_line_break_points(
       if let Some((previous_char, previous_class)) = previous
         && (previous_class || current_class)
         && !matches!(previous_char, '(' | '[' | '{' | '（' | '［' | '｛')
-        && !matches!(
-          current,
-          '!'
-            | '%'
-            | ')'
-            | ','
-            | '.'
-            | ':'
-            | ';'
-            | '?'
-            | ']'
-            | '}'
-            | '！'
-            | '％'
-            | '）'
-            | '，'
-            | '．'
-            | '：'
-            | '；'
-            | '？'
-            | '］'
-            | '｝'
-        )
+        && !excel_closing_punctuation(current)
       {
         points.push(offset);
       }
@@ -7266,31 +10742,64 @@ fn office_line_break_points(
     // end a line. Native font/width controls split “X” after “ and before ”,
     // while straight ASCII quotes keep their quoted word together. The
     // default Unicode quotation rules do not provide these opportunities.
+    // A following closer remains attached to the quote. The native
+    // right-margin controls move `”),` together at the width threshold.
     // Keep combining sequences intact when adding the Office boundaries.
     let mut start = 0;
     for end in GraphemeClusterSegmenter::new().segment_str(text).skip(1) {
       if matches!(&text[start..end], "\u{201c}" | "\u{201d}") {
-        points.extend([start, end]);
+        points.push(start);
+        if !worksheet
+          || !text[end..]
+            .chars()
+            .next()
+            .is_some_and(excel_closing_punctuation)
+        {
+          points.push(end);
+        }
       }
       start = end;
     }
   }
   // LibreOffice i18npool line.txt customization i#83229 restores a break
-  // after the embedded hyphen in a numeric range; default ICU LB25 treats
-  // `100-199` as one token. Office's Excel output follows the same behavior.
-  let bytes = text.as_bytes();
-  points.extend(
-    (1..bytes.len().saturating_sub(1))
-      .filter(|index| {
-        bytes[*index] == b'-'
-          && bytes[*index - 1].is_ascii_digit()
-          && bytes[*index + 1].is_ascii_digit()
-      })
-      .map(|index| index + 1),
-  );
+  // after the ASCII hyphen in a numeric range. Excel's worksheet controls
+  // also break there for numeric suffixes after Latin, Cyrillic and CJK
+  // letters. A Unicode hyphen keeps its ordinary line-break behavior.
+  points.extend(text.match_indices('-').filter_map(|(offset, _)| {
+    let previous = text[..offset].chars().next_back()?;
+    let numeric_suffix = bytes.get(offset + 1).is_some_and(u8::is_ascii_digit);
+    let word_prefix = previous.is_ascii_digit() || worksheet && previous.is_alphanumeric();
+    (word_prefix && numeric_suffix).then_some(offset + 1)
+  }));
   points.sort_unstable();
   points.dedup();
   points
+}
+
+fn excel_closing_punctuation(character: char) -> bool {
+  matches!(
+    character,
+    '!'
+      | '%'
+      | ')'
+      | ','
+      | '.'
+      | ':'
+      | ';'
+      | '?'
+      | ']'
+      | '}'
+      | '！'
+      | '％'
+      | '）'
+      | '，'
+      | '．'
+      | '：'
+      | '；'
+      | '？'
+      | '］'
+      | '｝'
+  )
 }
 
 fn repeat_cell_text_to_fill(
@@ -7302,11 +10811,12 @@ fn repeat_cell_text_to_fill(
   if text.is_empty() || width_pt <= f32::EPSILON {
     return text.to_string();
   }
-  let text_width_pt = text_metrics.measure_text(text, style);
+  let text_width_pt = fixed_output_cell_portion_width(text, style, text_metrics);
   if text_width_pt <= f32::EPSILON {
     return text.to_string();
   }
-  let repeat_count = (width_pt / text_width_pt).ceil().max(1.0) as usize;
+  let interior_pt = width_pt - 2.0 * XLSX_CELL_TEXT_INSET_PT;
+  let repeat_count = (interior_pt / text_width_pt).floor().max(1.0) as usize;
   text.repeat(repeat_count)
 }
 
@@ -7334,19 +10844,15 @@ struct CellBorderPaint {
   rect: CellRect,
   borders: super::styles::BorderRecord,
   shear: Option<f32>,
+  clip: Option<CellRect>,
 }
 
-fn border_sides(borders: super::styles::BorderRecord) -> [Option<BorderStyle>; 4] {
-  [borders.left, borders.right, borders.top, borders.bottom]
-}
-
-fn set_border_side(borders: &mut super::styles::BorderRecord, side: usize, border: BorderStyle) {
-  match side {
-    0 => borders.left = Some(border),
-    1 => borders.right = Some(border),
-    2 => borders.top = Some(border),
-    _ => borders.bottom = Some(border),
-  }
+#[derive(Clone, Copy)]
+struct CellBorderRenderContext {
+  scale: f32,
+  page: CellRect,
+  device: Option<common::fixed_output_device::PageCoordinates>,
+  clip: Option<CellRect>,
 }
 
 fn border_plane(paint: &CellBorderPaint) -> (u32, i64) {
@@ -7362,47 +10868,134 @@ fn border_device_coordinate(value: f32) -> i64 {
   (value * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH).round() as i64
 }
 
-fn resolve_double_cell_borders(paints: &mut [CellBorderPaint]) {
-  let mut edges: HashMap<[i64; 6], Vec<(usize, usize, BorderStyle)>> = HashMap::new();
-  for (index, paint) in paints.iter().enumerate() {
-    let r = paint.rect;
-    let plane = border_plane(paint);
-    for (side, border) in border_sides(paint.borders).into_iter().enumerate() {
-      let Some(border) = border else { continue };
-      let (coordinate, start, end) = match side {
-        0 => (r.x_pt, r.y_pt, r.y_pt + r.height_pt),
-        1 => (r.x_pt + r.width_pt, r.y_pt, r.y_pt + r.height_pt),
-        2 => (r.y_pt, r.x_pt, r.x_pt + r.width_pt),
-        _ => (r.y_pt + r.height_pt, r.x_pt, r.x_pt + r.width_pt),
-      };
-      let key = [
-        i64::from(side < 2),
-        border_device_coordinate(coordinate),
-        border_device_coordinate(start),
-        border_device_coordinate(end),
-        i64::from(plane.0),
-        plane.1,
-      ];
-      edges.entry(key).or_default().push((index, side, border));
+fn cell_border_edge_key(paint: &CellBorderPaint, side: usize) -> [i64; 6] {
+  let r = paint.rect;
+  let (shear, anchor) = border_plane(paint);
+  let (coordinate, start, end) = match side {
+    0 => (r.x_pt, r.y_pt, r.y_pt + r.height_pt),
+    1 => (r.x_pt + r.width_pt, r.y_pt, r.y_pt + r.height_pt),
+    2 => (r.y_pt, r.x_pt, r.x_pt + r.width_pt),
+    _ => (r.y_pt + r.height_pt, r.x_pt, r.x_pt + r.width_pt),
+  };
+  [
+    i64::from(side < 2),
+    border_device_coordinate(coordinate),
+    border_device_coordinate(start),
+    border_device_coordinate(end),
+    i64::from(shear),
+    anchor,
+  ]
+}
+
+fn resolve_named_pivot_cell_borders(
+  paints: &mut [CellBorderPaint],
+  named: &[(usize, super::pivot::PivotBorderPrecedence)],
+) {
+  if named.is_empty() {
+    return;
+  }
+  let mut edges = Vec::new();
+  for &(index, precedence) in named {
+    let paint = &paints[index];
+    for (side, (border, rank)) in paint
+      .borders
+      .sides()
+      .into_iter()
+      .zip(precedence.sides)
+      .enumerate()
+    {
+      if border.is_some() && rank > 0 {
+        let key = (precedence.table_start, cell_border_edge_key(paint, side));
+        edges.push((key, index, side, rank));
+      }
     }
   }
-  for edge in edges.values() {
-    // Double beats even thick single borders. Equal double styles use
-    // Office's color brightness, independently of which cell owns them.
-    // Keep the winner on both sides for consistent corner geometry.
-    let winner = edge
-      .iter()
-      .filter(|entry| entry.2.compound)
-      .min_by_key(|entry| double_border_color_priority(entry.2.color));
-    if let Some(winner) = winner {
-      for &(index, side, _) in edge {
-        set_border_side(&mut paints[index].borders, side, winner.2);
+  edges.sort_unstable_by_key(|entry| entry.0);
+  for coincident in edges.chunk_by(|left, right| left.0 == right.0) {
+    // The native custom pivot style probes swap both width and brightness.
+    // A heading edge wins over a stripe edge, and a stripe edge wins over
+    // the whole-table rule, regardless of which cell supplies the edge.
+    let rank = coincident.iter().map(|entry| entry.3).max().unwrap_or(0);
+    for &(_, index, side, candidate_rank) in coincident {
+      if candidate_rank < rank {
+        paints[index].borders.set_side(side, None);
       }
     }
   }
 }
 
-fn double_border_color_priority(color: RgbColor) -> (u16, u8, u8) {
+/// Resolve both authored sides to one ink before painting thin pens or filled bands.
+fn resolve_shared_cell_borders(paints: &mut [CellBorderPaint]) -> bool {
+  let flat_solid = |paint: &CellBorderPaint, border: BorderStyle| {
+    paint.shear.is_none() && border.dash_pattern == BorderDashPattern::Solid
+  };
+  let mut first_solid = None;
+  let mut mixed_solids = false;
+  let mut has_double = false;
+  for paint in paints.iter() {
+    for border in paint.borders.sides().into_iter().flatten() {
+      if border.compound {
+        has_double = true;
+      } else if flat_solid(paint, border) {
+        mixed_solids |= *first_solid.get_or_insert(border) != border;
+      }
+    }
+    if mixed_solids && has_double {
+      break;
+    }
+  }
+  if !has_double && !mixed_solids {
+    return false;
+  }
+
+  // Double beats every single weight. Among solid single rules, Excel
+  // compares weight first. Equal weights share the double-color ordering.
+  let weight = |border: BorderStyle| {
+    if border.compound {
+      f32::INFINITY
+    } else {
+      border.width_pt
+    }
+  };
+  let mut edges: HashMap<[i64; 6], BorderStyle> = HashMap::new();
+  for paint in paints.iter() {
+    for (side, border) in paint.borders.sides().into_iter().enumerate() {
+      if let Some(border) = border
+        && (border.compound || (mixed_solids && flat_solid(paint, border)))
+      {
+        edges
+          .entry(cell_border_edge_key(paint, side))
+          .and_modify(|winner| {
+            if weight(border)
+              .total_cmp(&weight(*winner))
+              .then_with(|| {
+                cell_border_color_priority(winner.color)
+                  .cmp(&cell_border_color_priority(border.color))
+              })
+              .is_gt()
+            {
+              *winner = border;
+            }
+          })
+          .or_insert(border);
+      }
+    }
+  }
+  for paint in paints {
+    for (side, border) in paint.borders.sides().into_iter().enumerate() {
+      if let Some(border) = border
+        && let Some(&winner) = edges.get(&cell_border_edge_key(paint, side))
+        && (winner.compound || flat_solid(paint, border))
+      {
+        // Both cells still need the edge to construct their corners.
+        paint.borders.set_side(side, Some(winner));
+      }
+    }
+  }
+  has_double
+}
+
+fn cell_border_color_priority(color: RgbColor) -> (u16, u8, u8) {
   // Office's swapped-color and one-channel ramps establish this integer
   // brightness, including exact ties. Dividing by eight before comparing
   // loses the distinction between red 127 and blue 255.
@@ -7423,7 +11016,7 @@ fn color_double_border_junctions(
     std::collections::BTreeMap::new();
   for paint in paints.iter().filter(|paint| paint.shear.is_none()) {
     let r = cell_border_device_rect(paint.rect, page);
-    for (side, border) in border_sides(paint.borders).into_iter().enumerate() {
+    for (side, border) in paint.borders.sides().into_iter().enumerate() {
       let Some(border) = border else { continue };
       // Directions at the node are up, down, left, right.
       let endpoints = match side {
@@ -7443,7 +11036,7 @@ fn color_double_border_junctions(
           .entry((border_device_coordinate(y), border_device_coordinate(x)))
           .or_default();
         if node[direction].is_none_or(|old| {
-          double_border_color_priority(border.color) < double_border_color_priority(old.color)
+          cell_border_color_priority(border.color) < cell_border_color_priority(old.color)
         }) {
           node[direction] = Some(border);
         }
@@ -7485,7 +11078,7 @@ fn color_double_border_junctions(
       for (col, horizontal) in [left, right].into_iter().enumerate() {
         let color = [vertical.color, horizontal.color]
           .into_iter()
-          .min_by_key(|color| double_border_color_priority(*color))
+          .min_by_key(|color| cell_border_color_priority(*color))
           .unwrap();
         recolor_border_region(
           items,
@@ -7566,81 +11159,116 @@ fn recolor_border_region(items: &mut Vec<PageItem>, region: CellRect, color: Rgb
 fn render_cell_border_grid(
   items: &mut Vec<PageItem>,
   paints: &mut [CellBorderPaint],
-  scale: f32,
-  page: CellRect,
+  layout: CellAreaRenderLayout,
   rotated_clip: CellRect,
-) -> Vec<CellRect> {
-  let has_double = paints.iter().any(|paint| {
-    border_sides(paint.borders)
+  black_and_white: bool,
+  mut grid_exclusions: Option<&mut Vec<CellRect>>,
+) {
+  let CellAreaRenderLayout {
+    zoom_scale: scale,
+    fill_page: page,
+    ..
+  } = layout;
+  let has_double = resolve_shared_cell_borders(paints);
+  if black_and_white {
+    // Resolve competing authored borders before changing their paint. The
+    // double-border gaps stay unpainted while each visible rail prints black.
+    for paint in paints.iter_mut() {
+      let borders = &mut paint.borders;
+      for border in [
+        &mut borders.left,
+        &mut borders.right,
+        &mut borders.top,
+        &mut borders.bottom,
+      ]
       .into_iter()
       .flatten()
-      .any(|border| border.compound)
-  });
-  if !has_double {
-    for paint in paints {
-      let start = items.len();
-      render_cell_borders(items, paint.rect, paint.borders, scale, page);
-      if let Some(shear) = paint.shear {
-        shear_cell_paint(&mut items[start..], paint.rect, shear, rotated_clip);
+      {
+        border.color = RgbColor::default();
       }
     }
-    return Vec::new();
   }
+  let device = layout.paint_device();
+  fixed_output_device::render_cosmetic_cell_borders(items, paints, scale, page, device);
+  let context = |paint: &CellBorderPaint| CellBorderRenderContext {
+    scale,
+    page,
+    device: if paint.shear.is_none() { device } else { None },
+    clip: paint.clip,
+  };
+  let mut gaps: HashMap<_, Vec<_>> = HashMap::new();
   if has_double {
-    resolve_double_cell_borders(paints);
-  }
-  let mut gaps = Vec::new();
-  let mut grid_exclusions = Vec::new();
-  if has_double {
-    for paint in paints.iter() {
+    for paint in paints
+      .iter()
+      .filter(|paint| has_compound_border(paint.borders))
+    {
       let rect = cell_border_device_rect(paint.rect, page);
-      let (bands, cell_gaps) = compound_border_geometry(rect, paint.borders, scale);
-      gaps.extend(cell_gaps.into_iter().map(|gap| (border_plane(paint), gap)));
-      if paint.shear.is_none() {
-        grid_exclusions.extend(
-          bands
-            .into_iter()
-            .filter(|band| band.0.compound)
-            .map(|band| band.2),
-        );
-      }
+      let (_, cell_gaps) = compound_border_geometry(rect, paint.borders, scale);
+      gaps
+        .entry(border_plane(paint))
+        .or_default()
+        .extend(cell_gaps);
     }
   }
   let border_start = items.len();
   for paint in paints.iter() {
-    let mut cell_items = Vec::new();
-    render_cell_borders(&mut cell_items, paint.rect, paint.borders, scale, page);
-    if has_double {
-      let plane = border_plane(paint);
-      for &(gap_plane, gap) in &gaps {
-        if plane == gap_plane {
-          subtract_border_gap(&mut cell_items, gap);
-        }
-      }
-    }
+    let start = items.len();
+    render_cell_borders(
+      items,
+      paint.rect,
+      paint.borders,
+      context(paint),
+      gaps.get(&border_plane(paint)).map_or(&[], Vec::as_slice),
+      if paint.shear.is_none() {
+        grid_exclusions.as_deref_mut()
+      } else {
+        None
+      },
+    );
     if let Some(shear) = paint.shear {
-      shear_cell_paint(&mut cell_items, paint.rect, shear, rotated_clip);
+      shear_cell_paint(&mut items[start..], paint.rect, shear, rotated_clip);
     }
-    items.append(&mut cell_items);
   }
-  let mut border_items = items.split_off(border_start);
-  color_double_border_junctions(&mut border_items, paints, scale, page);
-  items.append(&mut border_items);
-  grid_exclusions
+  if has_double {
+    let mut border_items = items.split_off(border_start);
+    color_double_border_junctions(&mut border_items, paints, scale, page);
+    items.append(&mut border_items);
+  } else if items.len() > border_start + 1
+    && paints.iter().all(|paint| {
+      paint.shear.is_none()
+        && paint
+          .borders
+          .sides()
+          .into_iter()
+          .flatten()
+          .all(|border| border.dash_pattern == BorderDashPattern::Solid)
+    })
+  {
+    fixed_output_device::coalesce_solid_cell_borders(items, border_start);
+  }
+}
+
+fn has_compound_border(borders: super::styles::BorderRecord) -> bool {
+  borders
+    .sides()
+    .into_iter()
+    .flatten()
+    .any(|border| border.compound)
 }
 
 fn cell_border_device_rect(rect: CellRect, page: CellRect) -> CellRect {
   let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-  let grid = |position: f32, origin: f32| {
-    (origin * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH).floor() * dot
-      + 4.0 * dot
-      + units::quantize_points_to_office_print_grid(position - origin)
+  let (left, top) = fixed_output_device::printer_page_origin(page.x_pt, page.y_pt);
+  let grid = |position: f32, origin: f32, printer_origin: f32| {
+    printer_origin + 4.0 * dot + units::quantize_points_to_office_print_grid(position - origin)
   };
+  let x_pt = grid(rect.x_pt, page.x_pt, left);
+  let y_pt = grid(rect.y_pt, page.y_pt, top);
   CellRect {
-    x_pt: grid(rect.x_pt, page.x_pt),
-    y_pt: grid(rect.y_pt, page.y_pt),
-    width_pt: grid(rect.x_pt + rect.width_pt, page.x_pt) - grid(rect.x_pt, page.x_pt),
-    height_pt: grid(rect.y_pt + rect.height_pt, page.y_pt) - grid(rect.y_pt, page.y_pt),
+    x_pt,
+    y_pt,
+    width_pt: grid(rect.x_pt + rect.width_pt, page.x_pt, left) - x_pt,
+    height_pt: grid(rect.y_pt + rect.height_pt, page.y_pt, top) - y_pt,
   }
 }
 
@@ -7671,6 +11299,9 @@ fn printer_cell_clip_reaches_overflow_scan(
   // string remains owned. G7/G10/G11 and 58747 N1 end at the page's leading
   // boundary and remain absent. Test physical intersection strictly, then
   // reach of the search boundary inclusively, on the owning printer grid.
+  // The same device boundary applies when the cell's font uses unsnapped
+  // layout coordinates. A floating-point remainder at an occupied edge
+  // must not give the preceding caption an empty paint clip on this page.
   right > device(page_clip.x_pt)
     && left < device(page_clip.x_pt + page_clip.width_pt)
     && right >= device(scan.x_pt)
@@ -7684,13 +11315,11 @@ fn excel_printer_cell_text_horizontal_rect(
   page: CellRect,
   wrap_text: bool,
   horizontal_alignment: x::HorizontalAlignmentValues,
-  style: &TextStyle,
-  text_metrics: &mut TextMetrics,
+  inset: Option<f32>,
 ) -> CellRect {
-  let Some(inset) = text_metrics.excel_cell_text_inset_pt(style) else {
+  let Some(inset) = inset else {
     return cell;
   };
-  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   // Native Arial/Calibri/DengXian 8/11/20-point controls establish a quarter
   // digit inset from the realized cell font, not a fixed Normal-font margin.
   // The rotated AutoFit path independently uses the same quarter-digit rule.
@@ -7701,9 +11330,68 @@ fn excel_printer_cell_text_horizontal_rect(
     // grid boundary minus the quarter-digit inset and the string advance.
     // Wrapped edit text retains this phase, as native left/right witnesses
     // establish independently of the string's per-portion overhang.
-    rect.width_pt = (rect.width_pt - 8.0 * dot).max(0.0);
+    rect.width_pt = (rect.width_pt - XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT).max(0.0);
   }
   rect
+}
+
+fn cached_pivot_caption_spacing(
+  indent: CachedPivotIndent,
+  cell: CellRect,
+  page: CellRect,
+  text_inset_pt: f32,
+  button_limit_dots: f32,
+) -> (f32, f32) {
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let row_dots = (cell_border_device_rect(cell, page).height_pt / dot).round();
+  // The button uses half the row's interior and two more printer dots, up
+  // to the limit from the workbook's Normal font. The current cell font
+  // supplies the insets on both sides of that advance.
+  let button_advance = (((row_dots - 4.0).max(0.0) * 0.5).floor() + 2.0).min(button_limit_dots);
+  let drill_slot = button_advance * dot + 2.0 * text_inset_pt;
+  let extra_indent = if indent == CachedPivotIndent::WideDrill {
+    (button_advance * 0.5).floor() * dot
+  } else {
+    0.0
+  };
+  (drill_slot, extra_indent)
+}
+
+pub(super) fn printer_cell_text_leading_inset_pt(
+  style: &TextStyle,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  printer_cell_text_inset_pt(style, text_metrics).map_or(XLSX_CELL_TEXT_INSET_PT, |inset| {
+    inset + XLSX_PRINTER_TEXT_TRAILING_ADJUSTMENT_PT
+  })
+}
+
+fn printer_cell_text_inset_pt(style: &TextStyle, text_metrics: &mut TextMetrics) -> Option<f32> {
+  if let Some(font) = super::stock_vector_font::StockVectorFont::for_style(style) {
+    return font
+      .printer_advance_pt(b'0', style.font_size_pt)
+      .map(|width| (width / (4.0 * XLSX_GRID_DOT_PT)).ceil() * XLSX_GRID_DOT_PT);
+  }
+  text_metrics.excel_cell_text_inset_pt(style).or_else(|| {
+    // Synthetic bold keeps the same Normal-style inset in Office. The
+    // added printer advance affects the run's width rather than padding.
+    if style.character_spacing_pt.abs() > f32::EPSILON || style.bold {
+      let style = TextStyle {
+        character_spacing_pt: 0.0,
+        bold: false,
+        ..style.clone()
+      };
+      text_metrics.excel_cell_text_inset_pt(&style)
+    } else {
+      None
+    }
+  })
+}
+
+fn printer_cell_digit_width_pt(style: &TextStyle, text_metrics: &mut TextMetrics) -> Option<f32> {
+  super::stock_vector_font::StockVectorFont::for_style(style)
+    .and_then(|font| font.printer_advance_pt(b'0', style.font_size_pt))
+    .or_else(|| text_metrics.excel_cell_digit_width_pt(style))
 }
 
 fn printer_cell_text_horizontal_rect(
@@ -7747,6 +11435,8 @@ struct ExcelCellVerticalAlignmentContext {
   grid_profile: ExcelCellBaselineGrid,
   row_lower_extent: Option<super::worksheet::FixedOutputRowLowerExtent>,
   top_baseline_offset_px: Option<f32>,
+  centered_line_extents_px: Option<(f32, f32)>,
+  themed_direct_centering: bool,
   merged_last_line_lower_px: Option<f32>,
 }
 
@@ -7809,7 +11499,7 @@ fn printer_row_lower_extent(
   for cell in &row.cells {
     let address = cell.address()?;
     let style_index = sheet.effective_cell_style_index_at(address);
-    if !participates(styles.alignment_for_cell(style_index))
+    if !participates(styles.text_alignment_for_cell(style_index, cell.phonetics.is_some()))
       || sheet
         .merged_range_for_cell(address)
         .is_some_and(|merged| merged.start.row < merged.end.row)
@@ -7830,9 +11520,6 @@ fn printer_row_lower_extent(
         continue;
       }
       let style = xlsx_rich_text_run_style(&nominal, run, 1.0);
-      if style.baseline_shift_pt.abs() > f32::EPSILON {
-        return None;
-      }
       let lower = if let Some((_, lower)) = rich_fonts.iter().find(|(font, _)| font == &style) {
         *lower
       } else {
@@ -7852,7 +11539,7 @@ fn align_excel_printer_centered_edit_text(
   items: &mut [PageItem],
   cell: CellRect,
   page: CellRect,
-  horizontally_merged: bool,
+  merged: bool,
   block: CellCenteredEditBlock,
   text_metrics: &mut TextMetrics,
 ) -> bool {
@@ -7871,13 +11558,13 @@ fn align_excel_printer_centered_edit_text(
   let grid = cell_border_device_rect(cell, page);
   let cell_height_px = (grid.height_pt / dot).round();
   // Native final-draw caches retain the four-dot origin band for both
-  // formatters, but a horizontal merge removes eight dots from its usable
+  // formatters, but a merge removes eight dots from its usable
   // height. Signed integer division also keeps overflowing blocks centered.
   // Collapsing these bands to an origin adjustment is equivalent only when
   // the block fits: a237-dot block in a240-dot merged row has232 usable dots
   // and -2 leading dots, rather than the simplified formula's +1.
   let origin = grid.y_pt + 4.0 * dot;
-  let edit_height_px = cell_height_px - if horizontally_merged { 8.0 } else { 0.0 };
+  let edit_height_px = cell_height_px - if merged { 8.0 } else { 0.0 };
   let leading_px = ((edit_height_px - block.height_px) / 2.0).trunc();
   let desired = origin + (leading_px + block.first_upper_px) * dot;
   let actual = items
@@ -7919,6 +11606,8 @@ fn align_excel_printer_cell_text_vertically(
     grid_profile,
     row_lower_extent,
     top_baseline_offset_px,
+    centered_line_extents_px,
+    themed_direct_centering,
     merged_last_line_lower_px,
   } = context;
   let Some(PageItem::Text(text)) = items.first() else {
@@ -7938,13 +11627,10 @@ fn align_excel_printer_cell_text_vertically(
         || portion.style.bold != text.style.bold
         || portion.style.italic != text.style.italic))
       || portion.style.rotation_deg.abs() > f32::EPSILON
-      || portion.style.baseline_shift_pt.abs() > f32::EPSILON
+      || (portion.style.baseline_shift_pt.abs() > f32::EPSILON
+        && (row_lower_extent.is_none()
+          || super::text::automatic_vertical_alignment(&portion.style).is_none()))
   }) {
-    return;
-  }
-  if text.style.rotation_deg.abs() > f32::EPSILON
-    || text.style.baseline_shift_pt.abs() > f32::EPSILON
-  {
     return;
   }
   let char_set = if text.style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
@@ -7974,7 +11660,7 @@ fn align_excel_printer_cell_text_vertically(
   }
   let grid = cell_border_device_rect(cell, page);
   let cell_height_px = (grid.height_pt / dot).round();
-  let baselines = items
+  let (first_baseline, last_baseline) = items
     .iter()
     .filter_map(|item| {
       let PageItem::Text(portion) = item else {
@@ -7986,25 +11672,39 @@ fn align_excel_printer_cell_text_vertically(
             &portion.text,
             &portion.style,
             portion.line_height_pt,
-          ),
+          )
+          // The row font box describes the common baseline. Add back
+          // automatic escapement to locate it even when every run is raised
+          // or lowered, then translate the block without changing the shift.
+          + portion.style.baseline_shift_pt,
       )
     })
-    .collect::<Vec<_>>();
-  let first_baseline = baselines.iter().copied().fold(f32::INFINITY, f32::min);
-  let last_baseline = baselines.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-  if let Some(row_lower_extent) = row_lower_extent {
+    .fold(
+      (f32::INFINITY, f32::NEG_INFINITY),
+      |(first, last), baseline| (first.min(baseline), last.max(baseline)),
+    );
+  let authored_bottom = cell.y_pt + cell.height_pt;
+  let merged_edit_baseline = merged_last_line_lower_px.map(|lower| authored_bottom - lower * dot);
+  let bottom_stacked = alignment.and_then(|alignment| alignment.text_rotation) == Some(255)
+    && vertical.is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom);
+  let bottom_baseline = if bottom_stacked {
+    // Upright slots have their own lower font box even when a neighboring
+    // rich value supplies a taller row and a different ordinary baseline.
+    Some(authored_bottom - (metrics.descent_px + 2.0) * dot)
+  } else if let Some(row_lower_extent) = row_lower_extent {
     // The row cache publishes its shared baseline from the ordinary
     // formatter bottom, eight printer dots below the authored row endpoint.
     // A horizontal merge changes its later edit rectangle, not this shared
     // owner. Native direct and edit producers independently establish both.
-    let authored_bottom = cell.y_pt + cell.height_pt;
     let row_baseline = authored_bottom + (8.0 - row_lower_extent.printer_lower_px) * dot;
     // The merged edit block has its own last-line lower extent measured
     // from the authored endpoint. Compare baselines, not lower extents that
     // have different rectangle owners; this also preserves clipped lines.
-    let desired_last_baseline = merged_last_line_lower_px.map_or(row_baseline, |lower| {
-      row_baseline.min(authored_bottom - lower * dot)
-    });
+    Some(merged_edit_baseline.map_or(row_baseline, |baseline| row_baseline.min(baseline)))
+  } else {
+    merged_edit_baseline.filter(|_| vertically_merged)
+  };
+  if let Some(desired_last_baseline) = bottom_baseline {
     let offset = desired_last_baseline - last_baseline;
     for item in items {
       if let PageItem::Text(text) = item {
@@ -8014,12 +11714,23 @@ fn align_excel_printer_cell_text_vertically(
     return;
   }
   let line_advance_px = ((last_baseline - first_baseline) / dot).round();
+  let available_height_px = cell_height_px - line_advance_px;
+  let centered_line_extents_px = centered_line_extents_px
+    .filter(|(height_px, _)| themed_direct_centering || *height_px > available_height_px);
   let Some(baseline_offset_px) = top_baseline_offset_px
     .map(|offset| 4.0 + offset)
     .or_else(|| {
+      // The direct formatter centers its padded printer font box.
+      // Its signed half-space floors to a dot, including when the row is
+      // shorter than a single line. The wrapped edit formatter truncates.
+      centered_line_extents_px.map(|(height_px, upper_px)| {
+        4.0 + upper_px + ((available_height_px - height_px) / 2.0).floor()
+      })
+    })
+    .or_else(|| {
       excel_printer_cell_baseline_offset_px(
         vertical,
-        cell_height_px - line_advance_px,
+        available_height_px,
         metrics,
         normal_descent_px,
         grid_profile,
@@ -8047,9 +11758,23 @@ fn align_excel_printer_cell_text_vertically(
     row_baseline_pt.min(cell.y_pt + cell.height_pt - lower * dot - (last_baseline - first_baseline))
   });
   let offset = desired_baseline_pt - first_baseline;
+  let centered_overflow_clip = centered_line_extents_px
+    .filter(|(height_px, _)| themed_direct_centering && *height_px > available_height_px)
+    .map(|_| {
+      // The direct formatter keeps the complete text beneath a row clip.
+      let inset = 4.0 * dot;
+      CellRect {
+        y_pt: grid.y_pt + inset,
+        height_pt: (grid.height_pt - 2.0 * inset).max(0.0),
+        ..fixed_output_device::cell_paint_clip(page)
+      }
+    });
   for item in items {
     if let PageItem::Text(text) = item {
       text.y_pt += offset;
+      if let Some(clip) = centered_overflow_clip {
+        intersect_text_paint_clip(text, clip);
+      }
     }
   }
 }
@@ -8105,7 +11830,7 @@ fn compound_border_geometry(
   };
   let half = |width: f32| ((width / dot).round() / 2.0).floor() * dot;
   let rail = fixed_output_cell_border_width_pt(1.0, scale);
-  let sides = border_sides(borders);
+  let sides = borders.sides();
   let mut bands = Vec::new();
   let mut gaps = Vec::new();
   for (side, border) in sides.into_iter().enumerate() {
@@ -8206,88 +11931,53 @@ fn compound_border_geometry(
   (bands, gaps)
 }
 
-fn subtract_border_gap(items: &mut Vec<PageItem>, gap: CellRect) {
-  let old = std::mem::take(items);
-  items.reserve(old.len());
-  for item in old {
-    let PageItem::Rect(rect) = item else {
-      items.push(item);
-      continue;
-    };
-    let left = rect.x_pt.max(gap.x_pt);
-    let top = rect.y_pt.max(gap.y_pt);
-    let right = (rect.x_pt + rect.width_pt).min(gap.x_pt + gap.width_pt);
-    let bottom = (rect.y_pt + rect.height_pt).min(gap.y_pt + gap.height_pt);
-    if right <= left + 1.0e-4 || bottom <= top + 1.0e-4 {
-      items.push(PageItem::Rect(rect));
-      continue;
-    }
-    for (x, y, w, h) in [
-      (rect.x_pt, rect.y_pt, rect.width_pt, top - rect.y_pt),
-      (
-        rect.x_pt,
-        bottom,
-        rect.width_pt,
-        rect.y_pt + rect.height_pt - bottom,
-      ),
-      (rect.x_pt, top, left - rect.x_pt, bottom - top),
-      (right, top, rect.x_pt + rect.width_pt - right, bottom - top),
-    ] {
-      if w > 1.0e-4 && h > 1.0e-4 {
-        items.push(PageItem::Rect(RectItem {
-          x_pt: x,
-          y_pt: y,
-          width_pt: w,
-          height_pt: h,
-          ..rect
-        }));
-      }
-    }
-  }
-}
-
 fn render_cell_borders(
   items: &mut Vec<PageItem>,
   rect: CellRect,
   borders: super::styles::BorderRecord,
-  print_scale: f32,
-  page: CellRect,
+  context: CellBorderRenderContext,
+  adjacent_gaps: &[CellRect],
+  mut grid_exclusions: Option<&mut Vec<CellRect>>,
 ) {
-  let rect = cell_border_device_rect(rect, page);
-  if border_sides(borders)
-    .into_iter()
-    .flatten()
-    .any(|border| border.compound)
-  {
-    let (bands, gaps) = compound_border_geometry(rect, borders, print_scale);
-    let mut cell_items = Vec::new();
+  let rect = cell_border_device_rect(rect, context.page);
+  let clipped = |band| {
+    context
+      .clip
+      .map_or(Some(band), |clip| clip_cell_rect(band, clip))
+  };
+  if has_compound_border(borders) {
+    let (bands, gaps) = compound_border_geometry(rect, borders, context.scale);
+    if let Some(exclusions) = grid_exclusions {
+      // The authored double border owns the entire band, including its gap.
+      exclusions.extend(bands.iter().filter_map(|&(_, _, band)| clipped(band)));
+      exclusions.extend(gaps.iter().copied().filter_map(clipped));
+    }
     for (border, vertical, band) in bands {
-      push_cell_border_rect(
-        &mut cell_items,
+      cell_border_pattern::paint_band(
+        items,
         border,
-        print_scale,
         vertical,
-        page,
-        RectItem {
-          x_pt: band.x_pt,
-          y_pt: band.y_pt,
-          width_pt: band.width_pt,
-          height_pt: band.height_pt,
-          fill_color: Some(border.color),
-          fill_opacity: 1.0,
-          stroke: None,
-          stroke_opacity: 1.0,
-        },
+        band,
+        context,
+        gaps.iter().chain(adjacent_gaps).copied(),
       );
     }
-    for gap in gaps {
-      subtract_border_gap(&mut cell_items, gap);
+  } else {
+    for (border, vertical, band) in single_cell_border_bands(rect, borders, context.scale) {
+      if let Some(exclusions) = grid_exclusions.as_deref_mut()
+        && let Some(clipped_band) = clipped(band)
+      {
+        exclusions.push(clipped_band);
+      }
+      cell_border_pattern::paint_band(
+        items,
+        border,
+        vertical,
+        band,
+        context,
+        adjacent_gaps.iter().copied(),
+      );
     }
-    items.append(&mut cell_items);
-    return;
-  }
-  for (border, vertical, band) in single_cell_border_bands(rect, borders, print_scale) {
-    push_cell_border_rect(items, border, print_scale, vertical, page, band);
   }
 }
 
@@ -8295,9 +11985,10 @@ fn single_cell_border_bands(
   rect: CellRect,
   borders: super::styles::BorderRecord,
   print_scale: f32,
-) -> impl Iterator<Item = (BorderStyle, bool, RectItem)> {
+) -> impl Iterator<Item = (BorderStyle, bool, CellRect)> {
   let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-  border_sides(borders)
+  let sides = borders.sides();
+  sides
     .into_iter()
     .enumerate()
     .filter_map(move |(side, border)| {
@@ -8305,103 +11996,47 @@ fn single_cell_border_bands(
       let width = fixed_output_cell_border_width_pt(border.width_pt, print_scale);
       let half = ((width / dot).round() / 2.0).floor() * dot;
       let vertical = side < 2;
+      let (first_side, last_side) = if vertical { (2, 3) } else { (0, 1) };
+      let exact_ends = cell_border_pattern::uses_device_endpoints(border);
+      // An isolated patterned edge starts at the cell edge and includes
+      // its last device dot. Perpendicular rules still close their corners.
+      let before = if exact_ends && sides[first_side].is_none() {
+        0.0
+      } else {
+        half
+      };
+      let after = if exact_ends && sides[last_side].is_none() {
+        dot
+      } else {
+        width - half
+      };
+      let extension = if exact_ends { before + after } else { width };
       let (x, y, w, h) = if vertical {
         (
           rect.x_pt + if side == 1 { rect.width_pt } else { 0.0 } - half,
-          rect.y_pt - half,
+          rect.y_pt - before,
           width,
-          rect.height_pt + width,
+          rect.height_pt + extension,
         )
       } else {
         (
-          rect.x_pt - half,
+          rect.x_pt - before,
           rect.y_pt + if side == 3 { rect.height_pt } else { 0.0 } - half,
-          rect.width_pt + width,
+          rect.width_pt + extension,
           width,
         )
       };
       Some((
         border,
         vertical,
-        RectItem {
+        CellRect {
           x_pt: x,
           y_pt: y,
           width_pt: w,
           height_pt: h,
-          fill_color: Some(border.color),
-          fill_opacity: 1.0,
-          stroke: None,
-          stroke_opacity: 1.0,
         },
       ))
     })
-}
-
-fn push_cell_border_rect(
-  items: &mut Vec<PageItem>,
-  border: BorderStyle,
-  print_scale: f32,
-  vertical: bool,
-  page: CellRect,
-  rect: RectItem,
-) {
-  if border.dash_pattern != crate::model::BorderDashPattern::Dashed {
-    items.push(PageItem::Rect(rect));
-    return;
-  }
-  // Excel's dashed patterns use the thin weight as their length unit even
-  // for medium borders. Quantize the complete period independently: at 95%
-  // thin dashes are 2.76pt on / 0.84pt off, and at 45% 1.32pt / 0.36pt.
-  let medium = border.width_pt > 1.0;
-  let unit = 0.96 * print_scale;
-  let snap = units::quantize_points_to_office_print_grid;
-  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-  let dash = snap(unit * if medium { 9.0 } else { 3.0 }).max(dot);
-  let period = snap(unit * if medium { 12.0 } else { 4.0 }).max(dash + dot);
-  // The unscaled thin-dash path has a four-dot brush origin. The scaled and
-  // medium paths start at device zero. A shifted-margin Office control keeps
-  // the same dash positions: restarting at each cell would break continuity.
-  let origin = if !medium && print_scale == 1.0 {
-    4.0 * dot
-  } else {
-    0.0
-  };
-  let (start, length) = if vertical {
-    (rect.y_pt, rect.height_pt)
-  } else {
-    (rect.x_pt, rect.width_pt)
-  };
-  // A merged cell can span thousands of columns or rows. Expand only the
-  // visible page interval, retaining the absolute pattern phase at its clip.
-  let allowance = if vertical {
-    rect.width_pt
-  } else {
-    rect.height_pt
-  };
-  let (clip_start, clip_length) = if vertical {
-    (page.y_pt, page.height_pt)
-  } else {
-    (page.x_pt, page.width_pt)
-  };
-  let end = (start + length).min(clip_start + clip_length + allowance);
-  let start = start.max(clip_start - allowance);
-  let mut position = origin + ((start - origin) / period).floor() * period;
-  while position < end {
-    let left = position.max(start);
-    let right = (position + dash).min(end);
-    if right > left {
-      let mut segment = rect;
-      if vertical {
-        segment.y_pt = left;
-        segment.height_pt = right - left;
-      } else {
-        segment.x_pt = left;
-        segment.width_pt = right - left;
-      }
-      items.push(PageItem::Rect(segment));
-    }
-    position += period;
-  }
 }
 
 fn fixed_output_cell_border_width_pt(authored_width_pt: f32, print_scale: f32) -> f32 {
@@ -8417,6 +12052,9 @@ fn fixed_output_cell_border_width_pt(authored_width_pt: f32, print_scale: f32) -
   // controls at 45/95/100/150% distinguish this from scaling 1/2/3pt: a 95%
   // medium border is 1.80pt, while a 45% thin border remains 0.48pt (49156).
   let printer_dot_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  if authored_width_pt == 0.5 {
+    return printer_dot_pt;
+  }
   units::quantize_points_to_office_print_grid(authored_width_pt * 0.96 * print_scale)
     .max(printer_dot_pt)
 }
@@ -8425,6 +12063,9 @@ fn merge_cell_borders(
   target: &mut super::styles::BorderRecord,
   source: super::styles::BorderRecord,
 ) {
+  if source.diagonal.is_some() {
+    target.diagonal = source.diagonal;
+  }
   if source.left.is_some() {
     target.left = source.left;
   }
@@ -8439,166 +12080,191 @@ fn merge_cell_borders(
   }
 }
 
-fn push_grid_line(items: &mut Vec<PageItem>, exclusions: &[CellRect], line: LineItem) {
-  if exclusions.is_empty() {
-    items.push(PageItem::Line(line));
-    return;
-  }
-  let vertical = line.x1_pt == line.x2_pt;
-  let (start, end, cross) = if vertical {
-    (line.y1_pt, line.y2_pt, line.x1_pt)
-  } else {
-    (line.x1_pt, line.x2_pt, line.y1_pt)
-  };
-  let mut intervals = vec![(start, end)];
-  for rect in exclusions {
-    let (low, high, near, far) = if vertical {
-      (
-        rect.y_pt,
-        rect.y_pt + rect.height_pt,
-        rect.x_pt,
-        rect.x_pt + rect.width_pt,
-      )
-    } else {
-      (
-        rect.x_pt,
-        rect.x_pt + rect.width_pt,
-        rect.y_pt,
-        rect.y_pt + rect.height_pt,
-      )
-    };
-    if cross + line.width_pt / 2.0 <= near || cross - line.width_pt / 2.0 >= far {
-      continue;
-    }
-    intervals = intervals
-      .into_iter()
-      .flat_map(|(a, b)| {
-        if b <= low || a >= high {
-          vec![(a, b)]
-        } else {
-          [(a, low.max(a)), (high.min(b), b)]
-            .into_iter()
-            .filter(|(a, b)| b > a)
-            .collect()
-        }
-      })
-      .collect();
-  }
-  for (a, b) in intervals {
-    let mut segment = line;
+struct PrintGridExclusions<'a> {
+  merges: &'a [CellRect],
+  text_overflow: &'a [CellRect],
+  painted_regions: &'a [CellRect],
+}
+
+fn push_grid_line(
+  items: &mut Vec<PageItem>,
+  device: Option<&common::fixed_output_device::PageCoordinates>,
+  exclusions: &PrintGridExclusions<'_>,
+  vertical: bool,
+  coordinate: f32,
+  extent: (f32, f32),
+) {
+  let (start, end) = extent;
+  let extents = |rect: &CellRect| {
     if vertical {
-      segment.y1_pt = a;
-      segment.y2_pt = b;
+      (rect.x_pt, rect.width_pt, rect.y_pt, rect.height_pt)
     } else {
-      segment.x1_pt = a;
-      segment.x2_pt = b;
+      (rect.y_pt, rect.height_pt, rect.x_pt, rect.width_pt)
     }
-    items.push(PageItem::Line(segment));
+  };
+  let interior = exclusions
+    .merges
+    .iter()
+    .chain(
+      vertical
+        .then_some(exclusions.text_overflow)
+        .into_iter()
+        .flatten(),
+    )
+    .filter_map(|rect| {
+      let (cross, width, along, length) = extents(rect);
+      // Preserve the outer edges of a merged or overflowing span. Grid
+      // segments restart after the printed dot at the row boundary.
+      (coordinate > cross + 1.0e-4 && coordinate < cross + width - 1.0e-4)
+        .then_some((along + XLSX_GRID_DOT_PT, along + length + XLSX_GRID_DOT_PT))
+    });
+  // Borders and fills own any print-grid dots they overlap, including the
+  // outer dots of a filled cell. A white fill hides the same rules as color.
+  let painted = exclusions.painted_regions.iter().filter_map(|rect| {
+    let (cross, width, along, length) = extents(rect);
+    (coordinate < cross + width - 1.0e-4 && coordinate + XLSX_GRID_DOT_PT > cross + 1.0e-4)
+      .then_some((along, along + length))
+  });
+  let mut gaps = interior
+    .chain(painted)
+    .filter(|&(from, to)| from < end && to > start)
+    .collect::<Vec<_>>();
+  gaps.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+  let mut cursor = start;
+  for (from, to) in gaps {
+    fixed_output_device::push_print_grid_band(
+      items,
+      device,
+      vertical,
+      coordinate,
+      cursor,
+      from,
+      XLSX_GRID_DOT_PT,
+    );
+    cursor = cursor.max(to);
   }
+  fixed_output_device::push_print_grid_band(
+    items,
+    device,
+    vertical,
+    coordinate,
+    cursor,
+    end,
+    XLSX_GRID_DOT_PT,
+  );
 }
 
 fn render_grid(
   items: &mut Vec<PageItem>,
   page: &CalcPrintPage<'_>,
   area: super::worksheet::CellRange,
-  origin_x_pt: f32,
-  origin_y_pt: f32,
-  zoom_scale: f32,
-  exclusions: &[CellRect],
+  layout: CellAreaRenderLayout,
+  page_clip_rect: CellRect,
+  text_overflow: &[CellRect],
+  painted_regions: &[CellRect],
 ) {
-  let width = page.sheet.range_rect(area).width_pt * zoom_scale;
-  let height = page.sheet.range_rect(area).height_pt * zoom_scale;
-  let color = RgbColor { r: 0, g: 0, b: 0 };
-  let mut x = origin_x_pt;
+  let source = page.sheet.fixed_output_range_rect(area, layout.zoom_scale);
+  if source.width_pt <= 0.0 || source.height_pt <= 0.0 {
+    return;
+  }
+  let right_to_left = page.sheet.right_to_left();
+  let grid = cell_border_device_rect(page_clip_rect, layout.fill_page);
+  let merge_rects = page
+    .sheet
+    .merged_ranges()
+    .iter()
+    .filter(|range| range.intersects(area))
+    .map(|&range| {
+      let merge = page.sheet.fixed_output_range_rect(range, layout.zoom_scale);
+      let rect = sheet_horizontal_rect(
+        CellRect {
+          x_pt: layout.origin_x_pt + merge.x_pt - source.x_pt,
+          y_pt: layout.origin_y_pt + merge.y_pt - source.y_pt,
+          ..merge
+        },
+        layout.origin_x_pt,
+        source.width_pt,
+        right_to_left,
+      );
+      cell_border_device_rect(rect, layout.fill_page)
+    })
+    .collect::<Vec<_>>();
+  let exclusions = PrintGridExclusions {
+    merges: &merge_rects,
+    text_overflow,
+    painted_regions,
+  };
+  let device = layout.paint_device();
+  let right = grid.x_pt + grid.width_pt;
+  let bottom = grid.y_pt + grid.height_pt;
   for col in area.start.col..=area.end.col + 1 {
-    if col > area.start.col {
-      x += page.sheet.column_width_pt(col - 1) * zoom_scale;
+    let offset = page
+      .sheet
+      .fixed_output_column_offset_pt(col, layout.zoom_scale)
+      - source.x_pt;
+    let realized = units::quantize_points_to_office_print_grid(offset);
+    if realized > grid.width_pt + XLSX_GRID_DOT_PT / 2.0 {
+      continue;
     }
-    let paint_x = if sheet_right_to_left(page.sheet) {
-      origin_x_pt * 2.0 + width - x
+    let x = if right_to_left {
+      right - realized
     } else {
-      x
+      grid.x_pt + realized
     };
     push_grid_line(
       items,
-      exclusions,
-      LineItem {
-        x1_pt: paint_x,
-        y1_pt: origin_y_pt,
-        x2_pt: paint_x,
-        y2_pt: origin_y_pt + height,
-        width_pt: XLSX_GRID_LINE_WIDTH_PT,
-        color,
-        kind: LineItemKind::Stroke,
-      },
+      device.as_ref(),
+      &exclusions,
+      true,
+      x,
+      (grid.y_pt, bottom + XLSX_GRID_DOT_PT),
     );
   }
-  let mut y = origin_y_pt;
   for row in area.start.row..=area.end.row + 1 {
-    if row > area.start.row {
-      y += page.sheet.row_height_pt(row - 1) * zoom_scale;
-    }
+    let offset = page
+      .sheet
+      .fixed_output_row_offset_pt(row, layout.zoom_scale)
+      - source.y_pt;
+    let y = grid.y_pt + units::quantize_points_to_office_print_grid(offset);
     push_grid_line(
       items,
-      exclusions,
-      LineItem {
-        x1_pt: origin_x_pt,
-        y1_pt: y,
-        x2_pt: origin_x_pt + width,
-        y2_pt: y,
-        width_pt: XLSX_GRID_LINE_WIDTH_PT,
-        color,
-        kind: LineItemKind::Stroke,
-      },
+      device.as_ref(),
+      &exclusions,
+      false,
+      y,
+      (grid.x_pt, right + XLSX_GRID_DOT_PT),
     );
   }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct HeadingRenderLayout {
-  row_header_x_pt: f32,
-  row_header_y_pt: f32,
-  col_header_x_pt: f32,
-  col_header_y_pt: f32,
-  zoom_scale: f32,
-}
-
-fn render_headings(
-  items: &mut Vec<PageItem>,
-  page: &CalcPrintPage<'_>,
-  area: super::worksheet::CellRange,
-  layout: HeadingRenderLayout,
-) {
-  let mut x = layout.col_header_x_pt;
-  for col in area.start.col..=area.end.col {
-    let width = page.sheet.column_width_pt(col) * layout.zoom_scale;
-    let paint_x = if sheet_right_to_left(page.sheet) {
-      let total_width = page.sheet.range_rect(area).width_pt * layout.zoom_scale;
-      layout.col_header_x_pt * 2.0 + total_width - x - width
-    } else {
-      x
-    };
-    items.push(header_text(
-      paint_x + XLSX_CELL_TEXT_INSET_PT,
-      layout.col_header_y_pt,
-      column_label(col),
-    ));
-    x += width;
+fn render_print_grid_frame(items: &mut Vec<PageItem>, frame: CellRect, page: CellRect) {
+  if frame.width_pt <= 0.0 || frame.height_pt <= 0.0 {
+    return;
   }
-  let mut y = layout.row_header_y_pt;
-  for row in area.start.row..=area.end.row {
-    let height = page.sheet.row_height_pt(row) * layout.zoom_scale;
-    items.push(header_text(
-      layout.row_header_x_pt + XLSX_CELL_TEXT_INSET_PT,
-      y,
-      row.to_string(),
-    ));
-    y += height;
+  let device =
+    common::fixed_output_device::PageCoordinates::for_standard_size(page.width_pt, page.height_pt);
+  let (left, top) = fixed_output_device::printer_page_origin(frame.x_pt, frame.y_pt);
+  let right = left + units::quantize_points_to_office_print_grid(frame.width_pt);
+  let bottom = top + units::quantize_points_to_office_print_grid(frame.height_pt);
+  // The outside print frame uses an eight-dot band based at the page
+  // margin. The cosmetic grid runs through its center with a one-dot fill.
+  let thickness = 8.0 * XLSX_GRID_DOT_PT;
+  for (vertical, coordinate, start, end) in [
+    (false, top, left, right + thickness),
+    (true, left, top, bottom + thickness),
+    (false, bottom, left, right + thickness),
+    (true, right, top, bottom + thickness),
+  ] {
+    fixed_output_device::push_print_grid_band(
+      items,
+      device.as_ref(),
+      vertical,
+      coordinate,
+      start,
+      end,
+      thickness,
+    );
   }
-}
-
-fn header_text(x_pt: f32, y_pt: f32, text: String) -> PageItem {
-  styled_header_text(x_pt, y_pt, text, TextStyle::default())
 }
 
 fn styled_header_text(x_pt: f32, y_pt: f32, text: String, style: TextStyle) -> PageItem {
@@ -8648,56 +12314,11 @@ fn push_page_drawing_anchor_image_items(
   drawing: &super::drawing::DrawingResourceCatalog,
   anchor: &super::drawing::DrawingAnchorModel,
   rect: CellRect,
-  profile: XlsxPictureOutputProfile,
+  profile: XlsxDrawingOutputProfile,
+  used_bounded_markers: bool,
 ) -> bool {
   if super::drawing::is_web_extension_graphic_frame(&anchor.object) {
-    let placeholder = anchor
-      .object
-      .id
-      .and_then(|object_id| drawing.web_extension_fallback_images.get(&object_id))
-      .and_then(|relationship_id| drawing.image_resources.get(relationship_id))
-      .and_then(web_extension_placeholder_png)
-      .map(|placeholder_data| {
-        let placeholder_size = XLSX_WEB_EXTENSION_PLACEHOLDER_SIZE_PT * profile.zoom_scale;
-        ImageItem {
-          x_pt: rect.x_pt
-            + (rect.width_pt - placeholder_size) / 2.0
-            + XLSX_WEB_EXTENSION_HOST_OFFSET_X_PT * profile.zoom_scale,
-          y_pt: rect.y_pt
-            + (rect.height_pt - placeholder_size) / 2.0
-            + XLSX_WEB_EXTENSION_HOST_OFFSET_Y_PT * profile.zoom_scale,
-          width_pt: placeholder_size,
-          height_pt: placeholder_size,
-          crop: ImageCrop::default(),
-          clip_path: Vec::new(),
-          rotation_deg: 0.0,
-          flip_horizontal: false,
-          flip_vertical: false,
-          data: placeholder_data,
-          content_type: Some("image/png".to_string()),
-          blip_compression_state: common::BlipCompressionState::NotApplicable,
-          metafile_monochrome_dib_palette_override: None,
-          metafile_background_color: None,
-          metafile_external_header: None,
-          metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
-          metafile_semantic_text_includes_raster_backdrop: false,
-          alt_text: anchor
-            .object
-            .description
-            .clone()
-            .or_else(|| anchor.object.name.clone()),
-          hyperlink_url: None,
-          floating: false,
-          behind_text: false,
-        }
-      });
-    if let Some(placeholder) = placeholder {
-      // Excel's fixed-format stream paints the content-add-in placeholder
-      // twice at the same bounds. Preserve that observable multiset: the
-      // strict golden contract intentionally detects a missing occurrence.
-      items.push(PageItem::Image(placeholder.clone()));
-      items.push(PageItem::Image(placeholder));
-    }
+    web_extension::push_page_items(items, drawing, &anchor.object, rect, profile);
     return true;
   }
   if anchor.object.kind == super::drawing::DrawingObjectKind::GroupShape {
@@ -8720,17 +12341,83 @@ fn push_page_drawing_anchor_image_items(
   ) {
     return false;
   }
-  let Some(relationship_id) = anchor.object.relationship_id.as_deref() else {
+  let Some(resource) = drawing.image_for_anchor(anchor) else {
+    if anchor.object.kind == super::drawing::DrawingObjectKind::Picture {
+      let (message, font_family) = crate::localization::drawingml_missing_picture_message(
+        Some(import.styles.output_ui_language()),
+        None,
+      );
+      let object = &anchor.object;
+      let start = items.len();
+      let transform = drawing_object_path_transform(rect, object);
+      common::drawingml_missing_picture::MissingPicture {
+        frame: common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
+        rotation_deg: drawing_object_visual_rotation_degrees(object),
+        flip_horizontal: object.flip_horizontal,
+        flip_vertical: object.flip_vertical,
+        screen: profile.raster_dpi == units::CSS_PIXELS_PER_INCH as u32,
+        message: &message,
+        font_family,
+        alt_text: object.description.clone().or_else(|| object.name.clone()),
+        hyperlink_url: drawing_object_hyperlink_url(drawing, object).map(Into::into),
+      }
+      .paint(items, |bounds| {
+        let outline = CellRect {
+          x_pt: bounds.origin.x.0,
+          y_pt: bounds.origin.y.0,
+          width_pt: bounds.size.width.0,
+          height_pt: bounds.size.height.0,
+        };
+        (
+          drawing_rect_bounds(outline, transform),
+          common::drawingml_geometry::transform_commands(
+            rectangular_path_commands(outline),
+            transform,
+          ),
+        )
+      });
+      if profile.black_and_white {
+        monochrome::paint_drawing(&mut items[start..], monochrome::Drawing::Picture);
+      }
+    }
     return false;
   };
-  let Some(resource) = drawing.image_resources.get(relationship_id) else {
-    return false;
+  // The Normal-font conversion already rounds each whole marker and restores
+  // its fractional offset. On sheets without that conversion, use the
+  // printer grid for the two realized JPEG endpoints.
+  let rect = if !used_bounded_markers
+    && anchor.object.kind == super::drawing::DrawingObjectKind::Picture
+    && anchor.kind == super::drawing::DrawingAnchorKind::TwoCell
+    && anchor.object.rotation_deg == 0.0
+    && anchor.object.scene3d.is_none()
+    && resource.is_jpeg()
+  {
+    let snap = units::quantize_points_to_office_print_grid;
+    let x = snap(rect.x_pt);
+    let y = snap(rect.y_pt);
+    CellRect {
+      x_pt: x,
+      y_pt: y,
+      width_pt: snap(rect.x_pt + rect.width_pt) - x,
+      height_pt: snap(rect.y_pt + rect.height_pt) - y,
+    }
+  } else {
+    rect
   };
   let hyperlink_url = drawing_object_hyperlink_url(drawing, &anchor.object);
   let clip_path = drawing_object_clip_path(rect, &anchor.object);
-  let (image_data, image_content_type) =
-    xlsx_image_data_with_effects(import, drawing, resource, &anchor.object);
+  let (image_data, image_content_type) = xlsx_image_data_with_effects(
+    import,
+    drawing,
+    resource,
+    &anchor.object,
+    Some((rect, profile.raster_dpi)),
+  );
+  let flattened_metafile_effect =
+    image_content_type.as_deref() == Some(common::EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE);
   let item_start = items.len();
+  let transform = drawing_object_path_transform(rect, &anchor.object);
+  push_xlsx_picture_backdrop(import, items, &anchor.object, rect, transform);
   items.extend(drawingml_image_fill_items(
     &anchor.object,
     DrawingMlImageFillInput {
@@ -8748,13 +12435,14 @@ fn push_page_drawing_anchor_image_items(
         .or_else(|| anchor.object.name.clone()),
       hyperlink_url: hyperlink_url.as_deref().map(ToString::to_string),
     },
+    Some((transform, profile)),
   ));
   push_xlsx_picture_outline(
     import,
     items,
     &anchor.object,
     rect,
-    drawing_object_path_transform(rect, &anchor.object),
+    transform,
     profile.zoom_scale,
   );
   if anchor.object.kind == super::drawing::DrawingObjectKind::Picture {
@@ -8763,10 +12451,57 @@ fn push_page_drawing_anchor_image_items(
       items,
       item_start,
       &anchor.object,
-      drawing_rect_bounds(rect, drawing_object_path_transform(rect, &anchor.object)),
+      drawing_rect_bounds(rect, transform),
       drawing_object_visual_rotation_degrees(&anchor.object),
       XlsxShapeEffectSource::Picture(profile),
     );
+    if used_bounded_markers
+      && anchor.kind == super::drawing::DrawingAnchorKind::TwoCell
+      && (anchor.object.shape_effects.is_some()
+        || flattened_metafile_effect
+        || resource.content_type.as_deref() == Some("image/png"))
+      && !drawing_object_has_path_transform(&anchor.object)
+      && anchor.object.scene3d.is_none()
+      && anchor.object.image_tile.is_none()
+      && anchor.object.image_crop == ImageCrop::default()
+      && let Some(image) = items[item_start..].iter_mut().find_map(|item| match item {
+        PageItem::Image(image)
+          if image.x_pt == rect.x_pt
+            && image.y_pt == rect.y_pt
+            && image.width_pt == rect.width_pt
+            && image.height_pt == rect.height_pt =>
+        {
+          Some(image)
+        }
+        _ => None,
+      })
+    {
+      // Excel records the foreground's printer spans and bottom ordinate
+      // at PDF matrix precision. Effects sample the original bounds above.
+      let page_height = units::quantize_points_to_office_print_grid(profile.page_size.height.0);
+      [image.x_pt, image.y_pt, image.width_pt, image.height_pt] = units::office_image_matrix_bounds(
+        page_height,
+        rect.x_pt,
+        page_height - rect.y_pt - rect.height_pt,
+        rect.width_pt,
+        rect.height_pt,
+      );
+      if flattened_metafile_effect {
+        image.height_pt += 0.5 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+      }
+      image.clip_path = drawing_object_clip_path(
+        CellRect {
+          x_pt: image.x_pt,
+          y_pt: image.y_pt,
+          width_pt: image.width_pt,
+          height_pt: image.height_pt,
+        },
+        &anchor.object,
+      );
+    }
+  }
+  if profile.black_and_white {
+    monochrome::paint_drawing(&mut items[item_start..], printed_image_kind(&anchor.object));
   }
   false
 }
@@ -8774,14 +12509,26 @@ fn push_page_drawing_anchor_image_items(
 fn print_page_vml_image_items(
   page: &CalcPrintPage<'_>,
   layout: DrawingAreaRenderLayout,
+  clip: CellRect,
 ) -> Vec<PageItem> {
   let mut items = Vec::new();
+  let camera_fallback_ids: HashSet<_> = page
+    .sheet
+    .resources
+    .drawings
+    .iter()
+    .flat_map(|drawing| &drawing.anchors)
+    .filter_map(|anchor| anchor.object.camera_tool.as_ref()?.shape_id.as_deref())
+    .collect();
   for drawing in &page.sheet.resources.object_resources.vml_drawings {
     for shape in &drawing.shapes {
-      if shape.hidden || !shape.print_object || !page.sheet.vml_note_prints_in_place(shape) {
-        continue;
-      }
-      if !vml_shape_intersects_area(page.sheet, layout.area, shape) {
+      if !page.sheet.vml_shape_prints_with_sheet(shape)
+        || shape
+          .shape_id
+          .as_deref()
+          .or(shape.id.as_deref())
+          .is_some_and(|id| camera_fallback_ids.contains(id))
+      {
         continue;
       }
       let Some(relationship_id) = shape
@@ -8794,59 +12541,78 @@ fn print_page_vml_image_items(
       let Some(resource) = drawing.image_resources.get(relationship_id) else {
         continue;
       };
-      let Some(rect) = fixed_output_vml_shape_rect(page, layout, shape) else {
-        continue;
+      let embedded_picture = shape.image_relationship_id.is_some()
+        && shape
+          .object_type
+          .as_deref()
+          .is_some_and(|value| value.eq_ignore_ascii_case("Pict"));
+      let control = embedded_picture
+        .then(|| page.sheet.control_for_vml_shape(shape))
+        .flatten();
+      let ole = embedded_picture
+        .then(|| page.sheet.metrics.objects.ole_object_for_vml_shape(shape))
+        .flatten();
+      let profile = if control.is_some() {
+        common::MetafileFixedOutputProfile::ExcelVmlControl
+      } else if ole.is_some() {
+        common::MetafileFixedOutputProfile::ExcelVmlOlePreview
+      } else if embedded_picture {
+        common::MetafileFixedOutputProfile::ExcelVmlPicture
+      } else {
+        common::MetafileFixedOutputProfile::Default
+      };
+      let worksheet_picture = embedded_picture
+        .then(|| {
+          fixed_output_vml_worksheet_picture_rect(
+            page,
+            layout,
+            shape,
+            control.and_then(|control| control.anchor.as_ref()),
+            ole.is_some_and(|object| object.anchor.is_none()),
+          )
+        })
+        .flatten();
+      let rect = if let Some(rect) = worksheet_picture {
+        // Page clipping and intersection use the projected printer geometry.
+        // A child that crosses a break is replayed in both drawing passes.
+        if !rect_intersects_clip(
+          rect.x_pt,
+          rect.y_pt,
+          rect.x_pt + rect.width_pt,
+          rect.y_pt + rect.height_pt,
+          clip,
+        ) {
+          continue;
+        }
+        rect
+      } else {
+        if !vml_shape_intersects_area(page.sheet, layout.area, shape) {
+          continue;
+        }
+        let Some(rect) = fixed_output_vml_shape_rect(page, layout, shape) else {
+          continue;
+        };
+        if embedded_picture {
+          excel_vml_picture_fixed_output_rect(
+            rect,
+            page
+              .sheet
+              .uses_legacy_excel12_vml_picture_snapshot_grid(shape),
+          )
+        } else {
+          rect
+        }
       };
       items.extend(vml_image_items(
         shape,
         resource,
         rect,
         layout.zoom_scale,
-        page
-          .sheet
-          .uses_legacy_excel12_vml_picture_snapshot_grid(shape),
+        profile,
       ));
     }
   }
   items
-}
-
-fn web_extension_placeholder_png(resource: &super::drawing::ImageResource) -> Option<Bytes> {
-  let mut source = image::load_from_memory(&resource.data).ok()?.to_rgba8();
-  let is_standard_content_add_in_placeholder = source.width() == 96
-    && source.height() == 96
-    && source.pixels().all(|pixel| {
-      (pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 255)
-        || (pixel[0] == 0 && pixel[1] == 115 && pixel[2] == 198 && pixel[3] == 255)
-    });
-  if is_standard_content_add_in_placeholder {
-    return super::office_web_extension_assets::content_add_in_placeholder_png().map(Bytes::from);
-  }
-  // Both Open XML SDK content-add-in fixtures carry this exact DrawingML
-  // fallback effect: <a:clrChange> maps opaque black to black with alpha=0.
-  // The supported MCE branch is a WebExtension graphic frame, so apply the
-  // fallback picture's stable placeholder semantics without reparsing MCE.
-  for pixel in source.pixels_mut() {
-    if pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 {
-      pixel[3] = 0;
-    }
-  }
-  let placeholder = image::imageops::resize(
-    &source,
-    XLSX_WEB_EXTENSION_PLACEHOLDER_RASTER_PX,
-    XLSX_WEB_EXTENSION_PLACEHOLDER_RASTER_PX,
-    FilterType::Nearest,
-  );
-  let mut png = Cursor::new(Vec::new());
-  PngEncoder::new(&mut png)
-    .write_image(
-      placeholder.as_raw(),
-      placeholder.width(),
-      placeholder.height(),
-      ColorType::Rgba8.into(),
-    )
-    .ok()?;
-  Some(Bytes::from(png.into_inner()))
 }
 
 fn push_group_image_items(
@@ -8856,7 +12622,7 @@ fn push_group_image_items(
   group: &super::drawing::DrawingObjectModel,
   rect: CellRect,
   parent_transform: Affine,
-  profile: XlsxPictureOutputProfile,
+  profile: XlsxDrawingOutputProfile,
 ) {
   let group_transform = parent_transform * drawing_object_path_transform(rect, group);
   for (child, child_rect) in drawing_group_child_rects(group, rect) {
@@ -8872,77 +12638,170 @@ fn push_group_image_items(
       );
       continue;
     }
-    if !matches!(
-      child.kind,
-      super::drawing::DrawingObjectKind::Picture
-        | super::drawing::DrawingObjectKind::Shape
-        | super::drawing::DrawingObjectKind::ConnectionShape
-    ) {
-      continue;
-    }
-    let Some(relationship_id) = child.relationship_id.as_deref() else {
-      continue;
-    };
-    let Some(resource) = drawing.image_resources.get(relationship_id) else {
-      continue;
-    };
-    let transform = group_transform * drawing_object_path_transform(child_rect, child);
-    let center = transform
-      * kurbo::Point::new(
-        f64::from(child_rect.x_pt + child_rect.width_pt / 2.0),
-        f64::from(child_rect.y_pt + child_rect.height_pt / 2.0),
-      );
-    let x_axis =
-      common::drawingml_geometry::transform_vector(kurbo::Vec2::new(1.0, 0.0), transform);
-    let y_axis =
-      common::drawingml_geometry::transform_vector(kurbo::Vec2::new(0.0, 1.0), transform);
-    let width_pt = child_rect.width_pt * x_axis.hypot() as f32;
-    let height_pt = child_rect.height_pt * y_axis.hypot() as f32;
-    let determinant = x_axis.x * y_axis.y - x_axis.y * y_axis.x;
-    let rotation_deg = x_axis.y.atan2(x_axis.x).to_degrees() as f32;
-    let hyperlink_url = drawing_object_hyperlink_url(drawing, child);
-    let (image_data, image_content_type) =
-      xlsx_image_data_with_effects(import, drawing, resource, child);
-    let item_start = items.len();
-    items.extend(drawingml_image_fill_items(
-      child,
-      DrawingMlImageFillInput {
-        rect: CellRect {
-          x_pt: center.x as f32 - width_pt / 2.0,
-          y_pt: center.y as f32 - height_pt / 2.0,
-          width_pt,
-          height_pt,
-        },
-        clip_path: drawing_object_clip_path_with_transform(child_rect, child, transform),
-        authored_rotation_deg: rotation_deg,
-        authored_flip_horizontal: false,
-        authored_flip_vertical: determinant < 0.0,
-        data: image_data,
-        content_type: image_content_type,
-        alt_text: child.description.clone().or_else(|| child.name.clone()),
-        hyperlink_url: hyperlink_url.as_deref().map(ToString::to_string),
-      },
-    ));
-    push_xlsx_picture_outline(
-      import,
+    push_transformed_drawing_image(
+      (import, drawing),
       items,
       child,
       child_rect,
-      transform,
-      profile.zoom_scale,
+      group_transform,
+      profile,
     );
-    if child.kind == super::drawing::DrawingObjectKind::Picture {
-      finish_xlsx_shape_effects(
-        (import, drawing),
-        items,
-        item_start,
-        child,
-        drawing_rect_bounds(child_rect, transform),
-        affine_rotation_degrees(transform),
-        XlsxShapeEffectSource::Picture(profile),
-      );
-    }
   }
+}
+
+fn push_transformed_drawing_image(
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
+  items: &mut Vec<PageItem>,
+  object: &super::drawing::DrawingObjectModel,
+  rect: CellRect,
+  parent_transform: Affine,
+  profile: XlsxDrawingOutputProfile,
+) {
+  if !matches!(
+    object.kind,
+    super::drawing::DrawingObjectKind::Picture
+      | super::drawing::DrawingObjectKind::Shape
+      | super::drawing::DrawingObjectKind::ConnectionShape
+  ) || object.relationship_id.is_none()
+  {
+    return;
+  }
+  let transform = parent_transform * drawing_object_path_transform(rect, object);
+  let frame = XlsxImageFillFrame {
+    object,
+    rect,
+    transform,
+  };
+  let Some(image_items) = transformed_drawing_image_items(
+    resources,
+    frame,
+    drawing_object_clip_path_with_transform(rect, object, transform),
+  ) else {
+    return;
+  };
+  let item_start = items.len();
+  push_xlsx_picture_backdrop(resources.0, items, object, rect, transform);
+  items.extend(image_items);
+  push_xlsx_picture_outline(
+    resources.0,
+    items,
+    object,
+    rect,
+    transform,
+    profile.zoom_scale,
+  );
+  if object.kind == super::drawing::DrawingObjectKind::Picture {
+    finish_xlsx_shape_effects(
+      resources,
+      items,
+      item_start,
+      object,
+      drawing_rect_bounds(rect, transform),
+      affine_rotation_degrees(transform),
+      XlsxShapeEffectSource::Picture(profile),
+    );
+  }
+  if profile.black_and_white {
+    monochrome::paint_drawing(&mut items[item_start..], printed_image_kind(object));
+  }
+}
+
+#[derive(Clone, Copy)]
+struct XlsxImageFillFrame<'a> {
+  object: &'a super::drawing::DrawingObjectModel,
+  rect: CellRect,
+  transform: Affine,
+}
+
+fn transformed_drawing_image_items(
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
+  frame: XlsxImageFillFrame<'_>,
+  clip_path: Vec<common::PathCommand>,
+) -> Option<Vec<PageItem>> {
+  let (import, drawing) = resources;
+  let XlsxImageFillFrame {
+    object,
+    rect,
+    transform,
+  } = frame;
+  let resource = drawing
+    .image_resources
+    .get(object.relationship_id.as_deref()?)?;
+  let center = transform
+    * kurbo::Point::new(
+      f64::from(rect.x_pt + rect.width_pt / 2.0),
+      f64::from(rect.y_pt + rect.height_pt / 2.0),
+    );
+  let x_axis = common::drawingml_geometry::transform_vector(kurbo::Vec2::new(1.0, 0.0), transform);
+  let y_axis = common::drawingml_geometry::transform_vector(kurbo::Vec2::new(0.0, 1.0), transform);
+  let width_pt = rect.width_pt * x_axis.hypot() as f32;
+  let height_pt = rect.height_pt * y_axis.hypot() as f32;
+  let determinant = x_axis.x * y_axis.y - x_axis.y * y_axis.x;
+  let rotation_deg = x_axis.y.atan2(x_axis.x).to_degrees() as f32;
+  let hyperlink_url = drawing_object_hyperlink_url(drawing, object);
+  let (image_data, image_content_type) =
+    xlsx_image_data_with_effects(import, drawing, resource, object, None);
+  Some(drawingml_image_fill_items(
+    object,
+    DrawingMlImageFillInput {
+      rect: CellRect {
+        x_pt: center.x as f32 - width_pt / 2.0,
+        y_pt: center.y as f32 - height_pt / 2.0,
+        width_pt,
+        height_pt,
+      },
+      clip_path,
+      authored_rotation_deg: rotation_deg,
+      authored_flip_horizontal: false,
+      authored_flip_vertical: determinant < 0.0,
+      data: image_data,
+      content_type: image_content_type,
+      alt_text: object.description.clone().or_else(|| object.name.clone()),
+      hyperlink_url: hyperlink_url.as_deref().map(ToString::to_string),
+    },
+    None,
+  ))
+}
+
+fn printed_image_kind(object: &super::drawing::DrawingObjectModel) -> monochrome::Drawing {
+  if object.kind == super::drawing::DrawingObjectKind::Picture {
+    monochrome::Drawing::Picture
+  } else {
+    monochrome::Drawing::Shape
+  }
+}
+
+fn push_xlsx_picture_backdrop(
+  import: &ExcelImport,
+  items: &mut Vec<PageItem>,
+  object: &super::drawing::DrawingObjectModel,
+  rect: CellRect,
+  transform: Affine,
+) {
+  if object.kind != super::drawing::DrawingObjectKind::Picture
+    || (object.fill_color.is_none()
+      && object.fill_pattern.is_none()
+      && object.fill_gradient.is_none())
+  {
+    return;
+  }
+  let fill = drawing_object_common_fill(import, object, rect, transform);
+  if matches!(fill, common::Fill::None) {
+    return;
+  }
+  let mut commands = drawing_object_clip_path_with_transform(rect, object, transform);
+  if commands.is_empty() {
+    commands =
+      common::drawingml_geometry::transform_commands(rectangular_path_commands(rect), transform);
+  }
+  items.push(PageItem::Path(common::PathItem {
+    bounds: drawing_rect_bounds(rect, transform),
+    points: Vec::new(),
+    commands,
+    closed: true,
+    fill,
+    stroke: None,
+  }));
 }
 
 fn push_xlsx_picture_outline(
@@ -9051,13 +12910,231 @@ struct DrawingMlImageFillInput {
 fn drawingml_image_fill_items(
   object: &super::drawing::DrawingObjectModel,
   input: DrawingMlImageFillInput,
+  shape_output: Option<(Affine, XlsxDrawingOutputProfile)>,
 ) -> Vec<PageItem> {
-  drawingml_blip_fill_items(
+  let rect = input.rect;
+  let images = drawingml_blip_fill_items(
     object.image_crop,
     object.image_tile.as_deref(),
     object.image_rotate_with_shape,
     input,
-  )
+  );
+  let (Some((transform, output)), [PageItem::Image(image)]) = (shape_output, images.as_slice())
+  else {
+    return images;
+  };
+  if object.kind != super::drawing::DrawingObjectKind::Shape || object.image_tile.is_some() {
+    return images;
+  }
+  let Some(paths) = drawing_object_fill_paths(rect, object) else {
+    return images;
+  };
+  use common::DrawingPathFillMode::{LightenLess, None as NoFill, Normal};
+  use common::drawingml_geometry::{kurbo_point, mapped_path_elements};
+  if !paths
+    .iter()
+    .any(|path| !matches!(path.fill_mode, NoFill | Normal))
+  {
+    return images;
+  }
+  let mut shaded_samples = None;
+  let mut printer_samples = None;
+  paths
+    .into_iter()
+    .filter(|path| path.fill_mode != NoFill)
+    .enumerate()
+    .filter_map(|(index, path)| {
+      let mut image = image.clone();
+      image.clip_path = common::drawingml_geometry::transform_commands(path.commands, transform);
+      if path.fill_mode != Normal {
+        let data = if image.metafile_fixed_output_profile
+          == common::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture
+        {
+          let bounds = kurbo::Shape::bounding_box(&kurbo::BezPath::from_vec(mapped_path_elements(
+            &image.clip_path,
+            kurbo_point,
+          )));
+          let clip = output.clip;
+          let x = f64::from(clip.origin.x.0);
+          let y = f64::from(clip.origin.y.0);
+          let visible = bounds.intersect(KurboRect::new(
+            x,
+            y,
+            x + f64::from(clip.size.width.0),
+            y + f64::from(clip.size.height.0),
+          ));
+          if visible.is_zero_area() {
+            return None;
+          }
+          // The highlight across the top of the cube is a clipped printer
+          // bitmap. The side still references the complete picture surface.
+          let top_face = (path.fill_mode == LightenLess
+            && image.rotation_deg == 0.0
+            && !image.flip_horizontal
+            && !image.flip_vertical
+            && image.crop == ImageCrop::default())
+          .then_some(visible);
+          let sample_cache = if top_face.is_some() {
+            &mut printer_samples
+          } else {
+            &mut shaded_samples
+          };
+          let samples = sample_cache.get_or_insert_with(|| {
+            use common::drawingml_shape_raster::{
+              EXCEL_EFFECT_HAIRLINE_COVERAGE, FixedOutputMetafileEffectRaster,
+            };
+            let raster = FixedOutputMetafileEffectRaster::new(
+              [rect.width_pt, rect.height_pt],
+              output.raster_dpi as f32,
+            )?
+            .with_classic_emf_antialiasing(EXCEL_EFFECT_HAIRLINE_COVERAGE);
+            if top_face.is_some() {
+              raster.render_printer_samples(&image.data, image.content_type.as_deref())
+            } else {
+              raster.render_effect_samples(&image.data, image.content_type.as_deref())
+            }
+          });
+          samples.as_ref().and_then(|samples| {
+            shaded_metafile_face(
+              &mut image,
+              samples,
+              path.fill_mode,
+              top_face,
+              output.raster_dpi,
+            )
+            .map(|data| (data, common::EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE))
+          })
+        } else {
+          common::drawingml_image_effects::shade_bitmap_fill(
+            &image.data,
+            image.content_type.as_deref(),
+            path.fill_mode,
+          )
+          .map(|data| (data, "image/png"))
+        };
+        if let Some((data, content_type)) = data {
+          image.data = data.into();
+          image.content_type = Some(content_type.into());
+          image.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::Default;
+        }
+      }
+      if index > 0 {
+        image.alt_text = None;
+        image.hyperlink_url = None;
+      }
+      Some(PageItem::Image(image))
+    })
+    .collect()
+}
+
+fn shaded_metafile_face(
+  image: &mut ImageItem,
+  samples: &image::RgbaImage,
+  fill_mode: common::DrawingPathFillMode,
+  visible: Option<KurboRect>,
+  dpi: u32,
+) -> Option<Vec<u8>> {
+  use common::drawingml_image_effects::{encode_effect_png, shade_bitmap_samples};
+  use common::drawingml_shape_raster::{
+    associate_effect_rgb_with_black_matte, resize_premultiplied_rgba_area,
+    resize_premultiplied_rgba_area_window,
+  };
+
+  let reduce = dpi as f32 / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+  let (mut pixels, placement) = if let Some(visible) = visible {
+    let left = f64::from(image.x_pt);
+    let top = f64::from(image.y_pt);
+    let clipped = visible.intersect(KurboRect::new(
+      left,
+      top,
+      left + f64::from(image.width_pt),
+      top + f64::from(image.height_pt),
+    ));
+    let x_density = f64::from(samples.width()) / f64::from(image.width_pt);
+    let y_density = f64::from(samples.height()) / f64::from(image.height_pt);
+    let x0 = ((clipped.x0 - left) * x_density).round() as u32;
+    let y0 = ((clipped.y0 - top) * y_density).round() as u32;
+    let x1 = (((clipped.x1 - left) * x_density).round() as u32).min(samples.width());
+    let y1 = (((clipped.y1 - top) * y_density).round() as u32).min(samples.height());
+    let width = x1.checked_sub(x0)?;
+    let height = y1.checked_sub(y0)?;
+    if width == 0 || height == 0 {
+      return None;
+    }
+    let target = [width, height].map(|dots| ((dots as f32 - 0.5) * reduce).floor().max(1.0) as u32);
+    // The printer records the visible face window. Its horizontal source
+    // edges are snapped to the metafile's device frame and projected between
+    // the first and last source sample centers.
+    let reference_pitch = emfsdk::render::metafile_image_bounds(&image.data).map(|bounds| {
+      let reference = f64::from(bounds.pixels[2].saturating_sub(1).max(1));
+      f64::from(samples.width().saturating_sub(1).max(1)) / reference
+    });
+    let snap_x = |edge: u32| {
+      let edge_coordinate = f64::from(edge);
+      reference_pitch
+        .filter(|_| edge < samples.width())
+        .map_or(edge_coordinate, |pitch| {
+          (edge_coordinate / pitch).round() * pitch
+        })
+    };
+    // The bottom of a shaded printer strip uses the last complete bitmap
+    // sample. The surface allocation still includes the terminal sample.
+    let y_inset = if height as f32 * reduce > 1.0 {
+      1.0 / f64::from(reduce)
+    } else {
+      0.0
+    };
+    let window = KurboRect::new(
+      snap_x(x0),
+      f64::from(y0) + 0.5,
+      snap_x(x1),
+      f64::from(y1) - y_inset + 0.5,
+    );
+    let window = if window.x1 <= window.x0 || window.y1 <= window.y0 {
+      KurboRect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1))
+    } else {
+      window
+    };
+    let left = window.x0.floor() as u32;
+    let top = window.y0.floor() as u32;
+    let right = (window.x1.ceil() as u32).min(samples.width());
+    let bottom = (window.y1.ceil() as u32).min(samples.height());
+    let mut pixels =
+      image::imageops::crop_imm(samples, left, top, right - left, bottom - top).to_image();
+    shade_bitmap_samples(&mut pixels, fill_mode);
+    let window = window - kurbo::Vec2::new(f64::from(left), f64::from(top));
+    (
+      resize_premultiplied_rgba_area_window(&pixels, target[0], target[1], window),
+      Some(clipped),
+    )
+  } else {
+    let target = [image.width_pt, image.height_pt].map(|points| {
+      (points * dpi as f32 / units::POINTS_PER_INCH)
+        .floor()
+        .max(1.0) as u32
+    });
+    let mut pixels = samples.clone();
+    shade_bitmap_samples(&mut pixels, fill_mode);
+    (
+      resize_premultiplied_rgba_area(&pixels, target[0], target[1]),
+      None,
+    )
+  };
+  associate_effect_rgb_with_black_matte(&mut pixels);
+  let data = encode_effect_png(&pixels)?;
+  if let Some(bounds) = placement {
+    image.x_pt = bounds.x0 as f32;
+    image.y_pt = bounds.y0 as f32;
+    image.width_pt = bounds.width() as f32;
+    image.height_pt = bounds.height() as f32;
+  } else {
+    // The side's bitmap matrix ends at the final printer sample center.
+    let half_dot = 0.5 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+    if image.height_pt > half_dot {
+      image.height_pt -= half_dot;
+    }
+  }
+  Some(data)
 }
 
 fn drawingml_blip_fill_items(
@@ -9084,6 +13161,11 @@ fn drawingml_blip_fill_items(
   };
   let flip_horizontal = rotate_with_shape && authored_flip_horizontal;
   let flip_vertical = rotate_with_shape && authored_flip_vertical;
+  let metafile_fixed_output_profile = if emfsdk::detect_format(&data) == Some(emfsdk::Format::Emf) {
+    common::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture
+  } else {
+    common::MetafileFixedOutputProfile::Default
+  };
   let make_item = |placement: common::drawingml_image_tile::ImageTilePlacement| {
     PageItem::Image(ImageItem {
       x_pt: placement.x_pt,
@@ -9101,7 +13183,7 @@ fn drawingml_blip_fill_items(
       metafile_monochrome_dib_palette_override: None,
       metafile_background_color: None,
       metafile_external_header: None,
-      metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
+      metafile_fixed_output_profile,
       metafile_semantic_text_includes_raster_backdrop: false,
       alt_text: alt_text.clone(),
       hyperlink_url: hyperlink_url.clone(),
@@ -9153,19 +13235,11 @@ fn drawingml_blip_fill_items(
 fn vml_image_items(
   shape: &super::object_resources::VmlShapeModel,
   resource: &super::drawing::ImageResource,
-  mut rect: CellRect,
+  rect: CellRect,
   fixed_output_scale: f32,
-  legacy_excel12_snapshot_grid: bool,
+  profile: common::MetafileFixedOutputProfile,
 ) -> Vec<PageItem> {
   let is_fill = shape.image_relationship_id.is_none() && shape.fill_image_relationship_id.is_some();
-  let is_embedded_picture = !is_fill
-    && shape
-      .object_type
-      .as_deref()
-      .is_some_and(|value| value.eq_ignore_ascii_case("Pict"));
-  if is_embedded_picture {
-    rect = excel_vml_picture_fixed_output_rect(rect, legacy_excel12_snapshot_grid);
-  }
   let recolored_pattern = is_fill
     .then(|| recolor_vml_pattern_image(shape, &resource.data))
     .flatten();
@@ -9230,11 +13304,7 @@ fn vml_image_items(
       metafile_monochrome_dib_palette_override: None,
       metafile_background_color: None,
       metafile_external_header: None,
-      metafile_fixed_output_profile: if is_embedded_picture {
-        crate::common::MetafileFixedOutputProfile::ExcelVmlPicture
-      } else {
-        crate::common::MetafileFixedOutputProfile::Default
-      },
+      metafile_fixed_output_profile: profile,
       metafile_semantic_text_includes_raster_backdrop: false,
       alt_text: None,
       hyperlink_url: None,
@@ -9244,7 +13314,7 @@ fn vml_image_items(
   };
   if !is_fill {
     let image = make_item(rect, ImageCrop::default());
-    if !is_embedded_picture {
+    if !profile.is_excel_vml_picture() {
       return vec![image];
     }
     let commands = rectangular_path_commands(rect);
@@ -9476,6 +13546,8 @@ fn push_page_drawing_anchor_shape_items(
   items: &mut Vec<PageItem>,
   anchor: &super::drawing::DrawingAnchorModel,
   rect: CellRect,
+  output: XlsxDrawingOutputProfile,
+  raster_scale: f32,
 ) {
   if !matches!(
     anchor.object.kind,
@@ -9487,16 +13559,80 @@ fn push_page_drawing_anchor_shape_items(
   }
   if anchor.object.kind == super::drawing::DrawingObjectKind::GroupShape {
     push_group_shape_items(
-      import,
-      drawing,
+      (import, drawing),
       items,
       &anchor.object,
       rect,
       Affine::IDENTITY,
       None,
+      (XlsxShapeEffectSource::Vector(None), output.clip),
     );
     return;
   }
+  if raster_scale > output.zoom_scale {
+    // Office's full workbook print can reuse the same beveled face from a
+    // sheet with a larger print zoom. Render at that resolution while the
+    // shape and its outline still use one uniform drawing transform.
+    let factor = raster_scale / output.zoom_scale;
+    let center = (f64::from(rect.x_pt), f64::from(rect.y_pt));
+    let to_raster = Affine::scale_about(f64::from(factor), center);
+    let raster_rect = CellRect {
+      width_pt: rect.width_pt * factor,
+      height_pt: rect.height_pt * factor,
+      ..rect
+    };
+    let raster_output = XlsxDrawingOutputProfile {
+      page_size: common::Size {
+        width: common::Pt(output.page_size.width.0 * factor),
+        height: common::Pt(output.page_size.height.0 * factor),
+      },
+      clip: common_rect(
+        rect.x_pt + (output.clip.origin.x.0 - rect.x_pt) * factor,
+        rect.y_pt + (output.clip.origin.y.0 - rect.y_pt) * factor,
+        output.clip.size.width.0 * factor,
+        output.clip.size.height.0 * factor,
+      ),
+      text_ink: output
+        .text_ink
+        .map(|ink| to_raster.transform_rect_bbox(ink)),
+      zoom_scale: raster_scale,
+      ..output
+    };
+    let mut samples = Vec::new();
+    push_drawing_anchor_leaf_shape(
+      import,
+      drawing,
+      &mut samples,
+      anchor,
+      raster_rect,
+      raster_output,
+    );
+    if let [PageItem::Image(image)] = samples.as_mut_slice() {
+      let to_page = to_raster.inverse();
+      let origin = to_page * kurbo::Point::new(f64::from(image.x_pt), f64::from(image.y_pt));
+      image.x_pt = origin.x as f32;
+      image.y_pt = origin.y as f32;
+      image.width_pt /= factor;
+      image.height_pt /= factor;
+      image.clip_path = common::drawingml_geometry::transform_commands(
+        std::mem::take(&mut image.clip_path),
+        to_page,
+      );
+      items.extend(samples);
+      return;
+    }
+  }
+  push_drawing_anchor_leaf_shape(import, drawing, items, anchor, rect, output);
+}
+
+fn push_drawing_anchor_leaf_shape(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  items: &mut Vec<PageItem>,
+  anchor: &super::drawing::DrawingAnchorModel,
+  rect: CellRect,
+  output: XlsxDrawingOutputProfile,
+) {
   let item_start = items.len();
   let shape_transform = drawing_object_path_transform(rect, &anchor.object);
   let transformed_bounds = common::drawingml_geometry::transform_rect_bounds(
@@ -9514,6 +13650,10 @@ fn push_page_drawing_anchor_shape_items(
     transformed_bounds.width() as f32,
     transformed_bounds.height() as f32,
   );
+  let stroke = shape_stroke(import, &anchor.object).map(|mut pen| {
+    pen.width_pt *= output.zoom_scale;
+    pen
+  });
   if let Some(geometry) = anchor.object.geometry.as_ref() {
     let (paths, outline) = match geometry {
       super::drawing::DrawingGeometryModel::Custom { geometry, outline } => (
@@ -9540,7 +13680,6 @@ fn push_page_drawing_anchor_shape_items(
     let Some(paths) = paths else {
       return;
     };
-    let stroke = shape_stroke(import, &anchor.object);
     for mut path in paths {
       path.commands = common::drawingml_geometry::transform_commands(
         std::mem::take(&mut path.commands),
@@ -9584,7 +13723,7 @@ fn push_page_drawing_anchor_shape_items(
       &anchor.object,
       path_bounds,
       affine_rotation_degrees(shape_transform),
-      XlsxShapeEffectSource::Vector,
+      XlsxShapeEffectSource::Vector(Some(output)),
     );
     return;
   }
@@ -9595,7 +13734,7 @@ fn push_page_drawing_anchor_shape_items(
     || anchor.object.shape_style_refs.is_some()
     || drawing_object_has_path_transform(&anchor.object)
   {
-    let stroke = shape_stroke(import, &anchor.object).map(|stroke| {
+    let stroke = stroke.map(|stroke| {
       drawing_object_common_stroke(import, &anchor.object, stroke, rect, shape_transform, None)
     });
     let commands = common::drawingml_geometry::transform_commands(
@@ -9627,7 +13766,7 @@ fn push_page_drawing_anchor_shape_items(
       height_pt: rect.height_pt,
       fill_color: drawing_object_solid_fill_color(import, &anchor.object),
       fill_opacity: 1.0,
-      stroke: shape_stroke(import, &anchor.object),
+      stroke,
       stroke_opacity: 1.0,
     }));
   }
@@ -9638,52 +13777,90 @@ fn push_page_drawing_anchor_shape_items(
     &anchor.object,
     path_bounds,
     affine_rotation_degrees(shape_transform),
-    XlsxShapeEffectSource::Vector,
+    XlsxShapeEffectSource::Vector(Some(output)),
   );
 }
 
+enum XlsxGroupFill<'a> {
+  Paint(common::Fill<'static>),
+  Image {
+    frame: XlsxImageFillFrame<'a>,
+    clip: common::Rect,
+  },
+}
+
 fn push_group_shape_items(
-  import: &ExcelImport,
-  drawing: &super::drawing::DrawingResourceCatalog,
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
   items: &mut Vec<PageItem>,
   group: &super::drawing::DrawingObjectModel,
   rect: CellRect,
   parent_transform: Affine,
-  inherited_group_fill: Option<&common::Fill<'static>>,
+  inherited_group_fill: Option<&XlsxGroupFill<'_>>,
+  target: (XlsxShapeEffectSource, common::Rect),
 ) {
+  let import = resources.0;
+  let (child_effect_source, clip) = target;
   let item_start = items.len();
   let group_transform = parent_transform * drawing_object_path_transform(rect, group);
-  let authored_group_fill = drawing_object_common_fill(import, group, rect, group_transform);
+  let authored_group_fill;
   let group_fill = if group.use_group_fill {
-    inherited_group_fill.cloned()
-  } else if matches!(authored_group_fill, common::Fill::None) {
-    None
+    inherited_group_fill
   } else {
-    Some(authored_group_fill)
+    authored_group_fill = if group.relationship_id.is_some() {
+      XlsxGroupFill::Image {
+        frame: XlsxImageFillFrame {
+          object: group,
+          rect,
+          transform: group_transform,
+        },
+        clip,
+      }
+    } else {
+      XlsxGroupFill::Paint(drawing_object_common_fill(
+        import,
+        group,
+        rect,
+        group_transform,
+      ))
+    };
+    Some(&authored_group_fill)
   };
   for (child, child_rect) in drawing_group_child_rects(group, rect) {
     if child.kind == super::drawing::DrawingObjectKind::GroupShape {
       push_group_shape_items(
-        import,
-        drawing,
+        resources,
         items,
         child,
         child_rect,
         group_transform,
-        group_fill.as_ref(),
+        group_fill,
+        target,
       );
+    } else if child.kind == super::drawing::DrawingObjectKind::Picture {
+      if !child.hidden
+        && let XlsxShapeEffectSource::Chart(output) = child_effect_source
+      {
+        push_transformed_drawing_image(
+          resources,
+          items,
+          child,
+          child_rect,
+          group_transform,
+          output,
+        );
+      }
     } else if matches!(
       child.kind,
       super::drawing::DrawingObjectKind::Shape | super::drawing::DrawingObjectKind::ConnectionShape
     ) {
       push_drawing_object_shape(
-        import,
-        drawing,
+        resources,
         items,
         child,
         child_rect,
         group_transform,
-        group_fill.as_ref(),
+        group_fill,
+        child_effect_source,
       );
     }
   }
@@ -9697,7 +13874,7 @@ fn push_group_shape_items(
     group_transform,
   );
   finish_xlsx_shape_effects(
-    (import, drawing),
+    resources,
     items,
     item_start,
     group,
@@ -9752,14 +13929,15 @@ fn drawing_group_child_rects(
 }
 
 fn push_drawing_object_shape(
-  import: &ExcelImport,
-  drawing: &super::drawing::DrawingResourceCatalog,
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
   items: &mut Vec<PageItem>,
   object: &super::drawing::DrawingObjectModel,
   rect: CellRect,
   parent_transform: Affine,
-  group_fill: Option<&common::Fill<'static>>,
+  group_fill: Option<&XlsxGroupFill<'_>>,
+  effect_source: XlsxShapeEffectSource,
 ) {
+  let import = resources.0;
   let item_start = items.len();
   let transform = parent_transform * drawing_object_path_transform(rect, object);
   let bounds = common::drawingml_geometry::transform_rect_bounds(
@@ -9808,6 +13986,48 @@ fn push_drawing_object_shape(
       | super::drawing::DrawingGeometryModel::Preset { outline, .. } => outline.as_deref(),
     });
   let stroke = shape_stroke(import, object);
+  let fill = if object.use_group_fill {
+    match group_fill {
+      Some(XlsxGroupFill::Paint(fill)) => fill.clone(),
+      Some(XlsxGroupFill::Image { frame, clip })
+        if rect_intersects_clip(
+          bounds.x0 as f32,
+          bounds.y0 as f32,
+          bounds.x1 as f32,
+          bounds.y1 as f32,
+          CellRect {
+            x_pt: clip.origin.x.0,
+            y_pt: clip.origin.y.0,
+            width_pt: clip.size.width.0,
+            height_pt: clip.size.height.0,
+          },
+        ) =>
+      {
+        // Each child clips the same image in the group's coordinates.
+        let clip_path = match &paths {
+          Some(paths) => paths
+            .iter()
+            .filter(|path| path.fill_mode != common::DrawingPathFillMode::None)
+            .flat_map(|path| path.commands.iter().cloned())
+            .collect(),
+          None => rectangular_path_commands(rect),
+        };
+        if !clip_path.is_empty()
+          && let Some(images) = transformed_drawing_image_items(
+            resources,
+            *frame,
+            common::drawingml_geometry::transform_commands(clip_path, transform),
+          )
+        {
+          items.extend(images);
+        }
+        common::Fill::None
+      }
+      Some(XlsxGroupFill::Image { .. }) | None => common::Fill::None,
+    }
+  } else {
+    drawing_object_common_fill(import, object, rect, transform)
+  };
   if let Some(paths) = paths {
     for mut path in paths {
       path.commands = common::drawingml_geometry::transform_commands(path.commands, transform);
@@ -9820,11 +14040,7 @@ fn push_drawing_object_shape(
         points: Vec::new(),
         commands: path.commands,
         closed,
-        fill: path
-          .fill_mode
-          .apply_to_fill(drawing_object_effective_common_fill(
-            import, object, rect, transform, group_fill,
-          )),
+        fill: path.fill_mode.apply_to_fill(fill.clone()),
         stroke: if path.stroke {
           stroke.map(|stroke| {
             drawing_object_common_stroke(import, object, stroke, rect, transform, outline)
@@ -9835,13 +14051,13 @@ fn push_drawing_object_shape(
       }));
     }
     finish_xlsx_shape_effects(
-      (import, drawing),
+      resources,
       items,
       item_start,
       object,
       path_bounds,
       affine_rotation_degrees(transform),
-      XlsxShapeEffectSource::Vector,
+      effect_source,
     );
     return;
   }
@@ -9863,18 +14079,18 @@ fn push_drawing_object_shape(
     points: Vec::new(),
     commands,
     closed: true,
-    fill: drawing_object_effective_common_fill(import, object, rect, transform, group_fill),
+    fill,
     stroke: stroke
       .map(|stroke| drawing_object_common_stroke(import, object, stroke, rect, transform, outline)),
   }));
   finish_xlsx_shape_effects(
-    (import, drawing),
+    resources,
     items,
     item_start,
     object,
     path_bounds,
     affine_rotation_degrees(transform),
-    XlsxShapeEffectSource::Vector,
+    effect_source,
   );
 }
 
@@ -9903,9 +14119,97 @@ fn drawing_rect_bounds(rect: CellRect, transform: Affine) -> common::Rect {
 
 #[derive(Clone, Copy, Debug)]
 enum XlsxShapeEffectSource {
-  Vector,
+  Vector(Option<XlsxDrawingOutputProfile>),
+  Chart(XlsxDrawingOutputProfile),
   Group,
-  Picture(XlsxPictureOutputProfile),
+  Picture(XlsxDrawingOutputProfile),
+}
+
+fn xlsx_shape_effects<'a>(
+  import: &'a ExcelImport,
+  drawing: &'a super::drawing::DrawingResourceCatalog,
+  object: &super::drawing::DrawingObjectModel,
+) -> Option<(
+  common::drawingml_image_effects::ImageEffectContainer,
+  XlsxImageEffectColorResolver<'a>,
+)> {
+  use common::drawingml_image_effects as effects;
+
+  let theme = object
+    .shape_style_refs
+    .as_ref()
+    .filter(|_| object.shape_effects.is_none())
+    .and_then(|style| {
+      let reference = &style.effect_reference;
+      import
+        .styles
+        .theme_effect_style(reference.index)
+        .map(|style| (style, reference.placeholder_color.as_ref()))
+    });
+  let resolver = XlsxImageEffectColorResolver {
+    import,
+    image_resources: &drawing.image_resources,
+    chart_resource: None,
+    placeholder_color: theme.and_then(|(_, placeholder)| placeholder).cloned(),
+  };
+  let mut graph = match object.shape_effects.as_ref() {
+    Some(common::DrawingEffectSource::List { source, .. }) => {
+      effects::from_effect_list(source, None, &resolver)
+    }
+    Some(common::DrawingEffectSource::Dag { source, .. }) => {
+      effects::from_effect_dag(source, None, &resolver)
+    }
+    Some(common::DrawingEffectSource::VmlShapeShadow { effects, .. }) => effects.clone(),
+    Some(common::DrawingEffectSource::VmlTextShadow(_)) => return None,
+    None => {
+      if let Some(list) = theme.and_then(|(style, _)| style.effect_list.as_ref()) {
+        effects::from_effect_list(list, None, &resolver)
+      } else if let Some(dag) = theme.and_then(|(style, _)| style.effect_dag.as_ref()) {
+        effects::from_effect_dag(dag, None, &resolver)
+      } else {
+        effects::ImageEffectContainer {
+          kind: effects::ImageEffectContainerKind::Sibling,
+          effects: Vec::new(),
+        }
+      }
+    }
+  };
+  if object.scene3d.is_some() || object.shape3d.is_some() {
+    effects::suppress_soft_edge(&mut graph);
+  }
+  Some((graph, resolver))
+}
+
+pub(super) fn worksheet_picture_effect_print_bounds(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+  width_pt: f32,
+  height_pt: f32,
+) -> Option<common::drawingml_image_effects::EffectOutputBounds> {
+  use common::drawingml_image_effects as effects;
+
+  let object = &anchor.object;
+  if object.kind != super::drawing::DrawingObjectKind::Picture
+    || drawing_object_has_path_transform(object)
+  {
+    return None;
+  }
+  let (graph, _) = xlsx_shape_effects(import, drawing, object)?;
+  let backdrop = effects::unchanged_foreground_backdrop(&graph)?;
+  let flat = object.scene3d.is_none() && object.shape3d.is_none();
+  let extends_print_range = match backdrop.effects.as_slice() {
+    [ImageEffect::OuterShadow { transform, .. }] => flat && transform.is_positive_axis_aligned(),
+    [ImageEffect::Reflection(_)] => flat,
+    [ImageEffect::Glow { .. }] => drawing
+      .image_for_anchor(anchor)
+      .is_some_and(|image| emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf)),
+    _ => false,
+  };
+  if !extends_print_range {
+    return None;
+  }
+  effects::container_output_bounds(&graph, width_pt, height_pt)
 }
 
 fn finish_xlsx_shape_effects(
@@ -9918,75 +14222,145 @@ fn finish_xlsx_shape_effects(
   source: XlsxShapeEffectSource,
 ) {
   let (import, drawing) = resources;
+  if let XlsxShapeEffectSource::Chart(output) = source {
+    for item in &mut items[content_start..] {
+      if let PageItem::Path(path) = item
+        && let Some(stroke) = &mut path.stroke
+      {
+        stroke.width.0 *= output.zoom_scale;
+      }
+    }
+  }
   let children_source = matches!(source, XlsxShapeEffectSource::Group);
   let picture_profile = match source {
     XlsxShapeEffectSource::Picture(profile) => Some(profile),
-    XlsxShapeEffectSource::Vector | XlsxShapeEffectSource::Group => None,
+    XlsxShapeEffectSource::Vector(_)
+    | XlsxShapeEffectSource::Chart(_)
+    | XlsxShapeEffectSource::Group => None,
   };
-  let effect_reference = object
-    .shape_effects
-    .is_none()
-    .then_some(object.shape_style_refs.as_ref())
-    .flatten()
-    .map(|style| &style.effect_reference);
-  let theme_effects = effect_reference.and_then(|reference| {
-    import
-      .styles
-      .theme_effect_style(reference.index)
-      .map(|effects| (effects, reference.placeholder_color.as_ref()))
+  // A picture camera projects the flat bitmap even when sp3d is absent.
+  let flat_picture = a::Shape3DType::default();
+  let static_shape = object.scene3d.as_deref().zip(
+    object
+      .shape3d
+      .as_deref()
+      .or(picture_profile.map(|_| &flat_picture)),
+  );
+  let Some((mut effects, resolver)) = xlsx_shape_effects(import, drawing, object) else {
+    return;
+  };
+  if effects.effects.is_empty() && static_shape.is_none() {
+    return;
+  }
+  let metafile_picture = picture_profile.filter(|_| {
+    items[content_start..].iter().any(|item| {
+      matches!(item, PageItem::Image(image) if image.metafile_fixed_output_profile
+        == common::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture)
+    })
   });
-  if object.shape_effects.is_none()
-    && theme_effects.is_none()
-    && (object.scene3d.is_none() || object.shape3d.is_none())
+  if metafile_picture.is_some() {
+    common::drawingml_image_effects::configure_powerpoint_reflection(&mut effects);
+  }
+  if let XlsxShapeEffectSource::Chart(output) = source
+    && static_shape.is_none()
+    && let [PageItem::Path(path)] = &items[content_start..]
   {
-    return;
+    let mut backdrop = effects.clone();
+    common::drawingml_image_effects::rotate_container_with_shape(&mut backdrop, rotation_degrees);
+    if let Some(image) = crate::pptx::chart::worksheet_chart_shape_backdrop(
+      path,
+      &backdrop,
+      output.raster_dpi as f32,
+      output.zoom_scale,
+    ) {
+      items.insert(content_start, PageItem::Image(image));
+      return;
+    }
   }
-  let resolver = XlsxImageEffectColorResolver {
-    import,
-    image_resources: &drawing.image_resources,
-    chart_resource: None,
-    placeholder_color: theme_effects
-      .and_then(|(_, placeholder)| placeholder)
-      .cloned(),
+  let static_shape = static_shape.map(|(scene, shape)| {
+    let resolve = |color| {
+      resolver
+        .resolve(color)
+        .map(|paint| common::drawingml_3d::Static3dColor {
+          color: paint.color,
+          alpha: paint.alpha,
+        })
+    };
+    let extrusion = resolve(
+      shape
+        .extrusion_color
+        .as_deref()
+        .and_then(|color| color.extrusion_color_choice.as_ref())
+        .and_then(Color::from_extrusion_color_choice),
+    );
+    let contour = resolve(
+      shape
+        .contour_color
+        .as_deref()
+        .and_then(|color| color.contour_color_choice.as_ref())
+        .and_then(Color::from_contour_color_choice),
+    );
+    (scene, shape, extrusion, contour)
+  });
+  let output = match source {
+    XlsxShapeEffectSource::Vector(output) => output,
+    XlsxShapeEffectSource::Picture(output) => Some(output),
+    XlsxShapeEffectSource::Chart(_) | XlsxShapeEffectSource::Group => None,
   };
-  let mut effects = match object.shape_effects.as_ref() {
-    Some(common::DrawingEffectSource::List { source, .. }) => {
-      common::drawingml_image_effects::from_effect_list(source, None, &resolver)
-    }
-    Some(common::DrawingEffectSource::Dag { source, .. }) => {
-      common::drawingml_image_effects::from_effect_dag(source, None, &resolver)
-    }
-    Some(common::DrawingEffectSource::VmlShapeShadow { effects, .. }) => effects.clone(),
-    Some(common::DrawingEffectSource::VmlTextShadow(_)) => return,
-    None => match theme_effects {
-      Some((properties, _)) if properties.effect_list.is_some() => {
-        common::drawingml_image_effects::from_effect_list(
-          properties
-            .effect_list
-            .as_ref()
-            .expect("checked effect list"),
-          None,
-          &resolver,
-        )
-      }
-      Some((properties, _)) if properties.effect_dag.is_some() => {
-        common::drawingml_image_effects::from_effect_dag(
-          properties.effect_dag.as_ref().expect("checked effect DAG"),
-          None,
-          &resolver,
-        )
-      }
-      _ => common::drawingml_image_effects::ImageEffectContainer {
-        kind: common::drawingml_image_effects::ImageEffectContainerKind::Sibling,
-        effects: Vec::new(),
+  if let Some(output) = output
+    && (static_shape.is_some()
+      || matches!(
+        common::drawingml_image_effects::standalone_shape_effect(&effects),
+        Some(ImageEffect::SoftEdge(_))
+      ))
+  {
+    let (scene, extrusion, contour) = static_shape
+      .map_or((None, None, None), |(scene, shape, extrusion, contour)| {
+        (Some((scene, shape)), extrusion, contour)
+      });
+    let picture_path = picture_profile.and_then(|_| {
+      items[content_start..].iter().find_map(|item| {
+        let PageItem::Image(image) = item else {
+          return None;
+        };
+        Some(if image.clip_path.is_empty() {
+          common::drawingml_shape_raster::static_3d_picture_frame(
+            common_rect(image.x_pt, image.y_pt, image.width_pt, image.height_pt),
+            image.rotation_deg,
+          )
+        } else {
+          image.clip_path.clone()
+        })
+      })
+    });
+    let mut fixed_output_effects = effects.clone();
+    common::drawingml_image_effects::scale_container_pixel_lengths(
+      &mut fixed_output_effects,
+      output.zoom_scale,
+    );
+    if crate::pptx::render_drawingml_fixed_output_shape(
+      items,
+      content_start,
+      crate::pptx::DrawingmlFixedOutputShape {
+        size: output.page_size,
+        target: crate::pptx::DrawingmlFixedOutputTarget::Worksheet {
+          clip: output.clip,
+          zoom: output.zoom_scale,
+          text_ink: output.text_ink,
+        },
+        bounds: content_bounds,
+        raster_dpi: output.raster_dpi,
+        rotation_degrees,
+        camera_shape_rotation_degrees: object.rotation_deg,
+        picture_path: picture_path.as_deref(),
+        scene,
+        effects: &fixed_output_effects,
+        extrusion,
+        contour,
       },
-    },
-  };
-  if object.scene3d.is_some() || object.shape3d.is_some() {
-    common::drawingml_image_effects::suppress_soft_edge(&mut effects);
-  }
-  if effects.effects.is_empty() && (object.scene3d.is_none() || object.shape3d.is_none()) {
-    return;
+    ) {
+      return;
+    }
   }
   common::drawingml_image_effects::rotate_container_with_shape(&mut effects, rotation_degrees);
   if let Some(profile) = picture_profile {
@@ -10020,26 +14394,61 @@ fn finish_xlsx_shape_effects(
     right_pt: content_bounds.size.width.0,
     bottom_pt: content_bounds.size.height.0,
   };
-  let mut picture_paint_bounds = anchor_bounds;
-  let output_bounds = if picture_profile.is_some() {
-    let paint = &mut picture_paint_bounds;
-    if let Some(stroke) = common::drawingml_stroke::display_items_stroke_bounds(&display_items) {
-      paint.left_pt = paint
-        .left_pt
-        .min(stroke.origin.x.0 - content_bounds.origin.x.0);
-      paint.top_pt = paint
-        .top_pt
-        .min(stroke.origin.y.0 - content_bounds.origin.y.0);
-      paint.right_pt = paint
-        .right_pt
-        .max(stroke.origin.x.0 + stroke.size.width.0 - content_bounds.origin.x.0);
-      paint.bottom_pt = paint
-        .bottom_pt
-        .max(stroke.origin.y.0 + stroke.size.height.0 - content_bounds.origin.y.0);
-    }
+  let mut paint_bounds = anchor_bounds;
+  let keep_painted_outline = picture_profile.is_some();
+  if keep_painted_outline
+    && let Some(stroke) = common::drawingml_stroke::display_items_stroke_bounds(&display_items)
+  {
+    let left = stroke.origin.x.0 - content_bounds.origin.x.0;
+    let top = stroke.origin.y.0 - content_bounds.origin.y.0;
+    paint_bounds.left_pt = paint_bounds.left_pt.min(left);
+    paint_bounds.top_pt = paint_bounds.top_pt.min(top);
+    paint_bounds.right_pt = paint_bounds.right_pt.max(left + stroke.size.width.0);
+    paint_bounds.bottom_pt = paint_bounds.bottom_pt.max(top + stroke.size.height.0);
+  }
+  let picture_shadow = picture_profile
+    .filter(|_| preserve_vector_source)
+    .and_then(|profile| {
+      let [
+        ImageEffect::OuterShadow {
+          blur_radius_px,
+          bounds_radius_scale,
+          bounds_radius_offset_px,
+          blur_kernel,
+          transform,
+          ..
+        },
+      ] = effects.effects.as_mut_slice()
+      else {
+        return None;
+      };
+      if !transform.is_positive_axis_aligned() {
+        return None;
+      }
+      let radius_px = blur_radius_px.mul_add(*bounds_radius_scale, *bounds_radius_offset_px);
+      let divisor =
+        common::drawingml_image_effects::direct2d_balanced_blur_prescale_divisor(radius_px);
+      let density = profile.raster_dpi as f32 / units::POINTS_PER_INCH / divisor as f32;
+      let radius_pt = radius_px * units::POINTS_PER_CSS_PIXEL;
+      let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+      let guarded_radius =
+        (common::drawingml_shape_raster::office_printer_blur_dots(radius_pt) + 1.0) * dot * density;
+      let sample_caster = !transform.is_translation() && guarded_radius.round() > guarded_radius;
+      if sample_caster {
+        // Rounding the guard outward reserves a terminal sample for the
+        // Gaussian after the picture affine moves the caster.
+        *blur_kernel = common::drawingml_image_effects::ShadowBlurKernel::WordPictureGaussian;
+      }
+      Some((radius_pt, density, sample_caster))
+    });
+  let output_bounds = if effects.effects.is_empty() {
+    // An independently authored 3-D scene still has a source surface when
+    // the 2-D effect list is empty.
+    Some(paint_bounds)
+  } else if keep_painted_outline {
     common::drawingml_image_effects::container_output_bounds_with_anchor(
       &effects,
-      picture_paint_bounds,
+      paint_bounds,
       anchor_bounds,
     )
   } else {
@@ -10052,25 +14461,8 @@ fn finish_xlsx_shape_effects(
   let Some(output_bounds) = output_bounds else {
     return;
   };
-  let picture_shadow = picture_profile
-    .filter(|_| preserve_vector_source)
-    .and_then(|profile| {
-      common::drawingml_image_effects::simple_outer_shadow_translation(&effects).map(|shadow| {
-        // Excel picture radius/zoom/height controls use the same balanced
-        // Gaussian tiers as Word and PowerPoint; bitmap dimensions and
-        // source-image resolution do not choose the tier.
-        let divisor = common::drawingml_image_effects::direct2d_balanced_blur_prescale_divisor(
-          shadow.blur_radius_px,
-        );
-        let pixels_per_point = profile.raster_dpi as f32 / units::POINTS_PER_INCH / divisor as f32;
-        (shadow, pixels_per_point)
-      })
-    });
-  let static_padding = object
-    .scene3d
-    .as_deref()
-    .zip(object.shape3d.as_deref())
-    .map(|(scene, shape)| {
+  let static_padding = static_shape
+    .map(|(scene, shape, _, _)| {
       common::drawingml_3d::output_padding(
         common::drawingml_3d::camera_projection(scene, object.rotation_deg),
         shape,
@@ -10095,23 +14487,53 @@ fn finish_xlsx_shape_effects(
       height: common::Pt(relative_bottom - relative_top),
     },
   };
-  let picture_sample_bounds = picture_shadow.map(|(shadow, pixels_per_point)| {
-    common::drawingml_shape_raster::office_shape_shadow_bitmap_sample_bounds(
+  let picture_sample_bounds = if let Some(((radius_pt, density, sample_caster), profile)) =
+    picture_shadow.zip(picture_profile)
+  {
+    use common::drawingml_shape_raster as raster;
+
+    let full = raster::office_shape_shadow_bitmap_sample_bounds(
       content_bounds,
       output_bounds,
-      shadow.blur_radius_px * units::POINTS_PER_CSS_PIXEL,
-      pixels_per_point,
-    )
-  });
-  if let Some((sample, (shadow, pixels_per_point))) = picture_sample_bounds.zip(picture_shadow) {
+      radius_pt,
+      density,
+    );
+    let sample = raster::clip_fixed_output_effect_sample(full, radius_pt, density, profile.clip);
+    let clipped = sample != full;
+    if (clipped || sample_caster)
+      && let [effect] = effects.effects.as_slice()
+      && let Some(shadow) = rasterize_projected_xlsx_shadow(
+        &display_items,
+        content_bounds,
+        sample,
+        radius_pt,
+        density,
+        effect,
+        !clipped,
+      )
+      && let Some(image) = xlsx_drawing_effect_image(
+        &shadow,
+        sample,
+        object.description.clone().or_else(|| object.name.clone()),
+      )
+    {
+      items.insert(content_start, image);
+      return;
+    }
+    Some(sample)
+  } else {
+    None
+  };
+  if let Some((sample, (radius_pt, pixels_per_point, _))) =
+    picture_sample_bounds.zip(picture_shadow)
+  {
     // The shadow blurs the complete caster before translating it. Its final
     // output bounds alone can omit the caster or clip the untranslated blur,
     // especially when the distance exceeds the picture's height.
-    let radius_pt = shadow.blur_radius_px * units::POINTS_PER_CSS_PIXEL;
-    let left = relative_left.min(picture_paint_bounds.left_pt - radius_pt);
-    let top = relative_top.min(picture_paint_bounds.top_pt - radius_pt);
-    let right = relative_right.max(picture_paint_bounds.right_pt + radius_pt);
-    let bottom = relative_bottom.max(picture_paint_bounds.bottom_pt + radius_pt);
+    let left = relative_left.min(paint_bounds.left_pt - radius_pt);
+    let top = relative_top.min(paint_bounds.top_pt - radius_pt);
+    let right = relative_right.max(paint_bounds.right_pt + radius_pt);
+    let bottom = relative_bottom.max(paint_bounds.bottom_pt + radius_pt);
     let required = common_rect(
       content_bounds.origin.x.0 + left,
       content_bounds.origin.y.0 + top,
@@ -10127,7 +14549,9 @@ fn finish_xlsx_shape_effects(
     raster_bounds = excel_fixed_output_backdrop_bounds(raster_bounds);
   }
   let mut raster_source_bounds = raster_bounds;
-  if let Some((shadow, _)) = picture_shadow {
+  if picture_shadow.is_some()
+    && let Some(shadow) = common::drawingml_image_effects::simple_outer_shadow_translation(&effects)
+  {
     // A pure translation commutes with Gaussian convolution. Native picture
     // distance/phase controls rasterize the translated caster once: resolving
     // its coverage first and bilinearly shifting that A8 texture introduces
@@ -10145,12 +14569,22 @@ fn finish_xlsx_shape_effects(
       raster_bounds,
       &effects,
     )
-  } else if let Some((_, pixels_per_point)) = picture_shadow {
+  } else if let Some((_, pixels_per_point, _)) = picture_shadow {
     common::drawingml_shape_raster::rasterize_vector_items_for_effects_at_fixed_output_pixels_per_point(
       &display_items,
       raster_source_bounds,
       &effects,
       pixels_per_point,
+    )
+  } else if preserve_vector_source
+    && common::drawingml_image_effects::contains_reflection(&effects)
+    && let Some(profile) = metafile_picture
+  {
+    common::drawingml_shape_raster::rasterize_vector_items_for_effects_at_fixed_output_pixels_per_point(
+      &display_items,
+      raster_bounds,
+      &effects,
+      profile.raster_dpi as f32 / units::POINTS_PER_INCH,
     )
   } else if preserve_vector_source {
     // Excel's fixed-format writer keeps the unchanged foreground as vector
@@ -10175,119 +14609,139 @@ fn finish_xlsx_shape_effects(
   let Some(mut raster) = raster else {
     return;
   };
-  if let Some((scene, shape)) = object.scene3d.as_deref().zip(object.shape3d.as_deref()) {
-    let extrusion_color = shape
-      .extrusion_color
-      .as_deref()
-      .and_then(|color| color.extrusion_color_choice.as_ref())
-      .and_then(Color::from_extrusion_color_choice)
-      .and_then(|color| resolver.resolve(Some(color)))
-      .map(|color| common::drawingml_3d::Static3dColor {
-        color: color.color,
-        alpha: color.alpha,
-      });
-    let contour_color = shape
-      .contour_color
-      .as_deref()
-      .and_then(|color| color.contour_color_choice.as_ref())
-      .and_then(Color::from_contour_color_choice)
-      .and_then(|color| resolver.resolve(Some(color)))
-      .map(|color| common::drawingml_3d::Static3dColor {
-        color: color.color,
-        alpha: color.alpha,
-      });
-    common::drawingml_3d::apply_static_3d(
+  if let Some((scene, shape, extrusion_color, contour_color)) = static_shape {
+    let projection = common::drawingml_3d::camera_projection(scene, object.rotation_deg);
+    let options = common::drawingml_3d::Static3dRenderOptions {
+      extrusion_color: extrusion_color.or(automatic_extrusion_color),
+      contour_color,
+      pixels_per_point: raster.pixels_per_point,
+      model_surface: Some(common::drawingml_3d::Static3dSurface {
+        left_px: (content_bounds.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
+        top_px: (content_bounds.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
+        width_px: content_bounds.size.width.0 * raster.pixels_per_point,
+        height_px: content_bounds.size.height.0 * raster.pixels_per_point,
+      }),
+    };
+    common::drawingml_3d::apply_static_3d(&mut raster.image, scene, projection, shape, options);
+  }
+  if !effects.effects.is_empty() {
+    common::drawingml_image_effects::scale_container_pixel_lengths(
+      &mut effects,
+      raster.pixels_per_point / (96.0 / 72.0),
+    );
+    common::drawingml_image_effects::apply_container_to_padded_image_with_sources(
       &mut raster.image,
-      scene,
-      common::drawingml_3d::camera_projection(scene, object.rotation_deg),
-      shape,
-      common::drawingml_3d::Static3dRenderOptions {
-        extrusion_color: extrusion_color.or(automatic_extrusion_color),
-        contour_color,
-        pixels_per_point: raster.pixels_per_point,
-        model_surface: Some(common::drawingml_3d::Static3dSurface {
-          left_px: (content_bounds.origin.x.0 - raster_bounds.origin.x.0) * raster.pixels_per_point,
-          top_px: (content_bounds.origin.y.0 - raster_bounds.origin.y.0) * raster.pixels_per_point,
-          width_px: content_bounds.size.width.0 * raster.pixels_per_point,
-          height_px: content_bounds.size.height.0 * raster.pixels_per_point,
-        }),
+      &effects,
+      (content_bounds.origin.x.0 - raster_source_bounds.origin.x.0) * raster.pixels_per_point,
+      (content_bounds.origin.y.0 - raster_source_bounds.origin.y.0) * raster.pixels_per_point,
+      content_bounds.size.width.0 * raster.pixels_per_point,
+      content_bounds.size.height.0 * raster.pixels_per_point,
+      common::drawingml_image_effects::ImageEffectSourceImages {
+        fill: raster.fill_image.as_ref(),
+        line: raster.line_image.as_ref(),
+        fill_line: raster.fill_line_image.as_ref(),
+        children: raster.children_image.as_ref(),
+        effect_mask: None,
+        reflection_paint: None,
+        bounds: Default::default(),
       },
     );
   }
-  common::drawingml_image_effects::scale_container_pixel_lengths(
-    &mut effects,
-    raster.pixels_per_point / (96.0 / 72.0),
-  );
-  common::drawingml_image_effects::apply_container_to_padded_image_with_sources(
-    &mut raster.image,
-    &effects,
-    if picture_profile.is_some() {
-      (content_bounds.origin.x.0 - raster_source_bounds.origin.x.0) * raster.pixels_per_point
-    } else {
-      -relative_left * raster.pixels_per_point
-    },
-    if picture_profile.is_some() {
-      (content_bounds.origin.y.0 - raster_source_bounds.origin.y.0) * raster.pixels_per_point
-    } else {
-      -relative_top * raster.pixels_per_point
-    },
-    content_bounds.size.width.0 * raster.pixels_per_point,
-    content_bounds.size.height.0 * raster.pixels_per_point,
-    common::drawingml_image_effects::ImageEffectSourceImages {
-      fill: raster.fill_image.as_ref(),
-      line: raster.line_image.as_ref(),
-      fill_line: raster.fill_line_image.as_ref(),
-      children: raster.children_image.as_ref(),
-      effect_mask: None,
-      reflection_paint: None,
-      bounds: Default::default(),
-    },
-  );
   let mut image_bounds = raster_bounds;
   if let Some(sample) = picture_sample_bounds {
-    let bounds = |rect: common::Rect| common::drawingml_image_effects::EffectOutputBounds {
-      left_pt: rect.origin.x.0,
-      top_pt: rect.origin.y.0,
-      right_pt: rect.origin.x.0 + rect.size.width.0,
-      bottom_pt: rect.origin.y.0 + rect.size.height.0,
-    };
-    let Some(target) = common::drawingml_image_effects::effect_bitmap_target_with_rounding_modes(
-      bounds(sample),
-      bounds(raster_bounds),
-      raster.pixels_per_point,
-      raster.image.width(),
-      raster.image.height(),
-      common::drawingml_image_effects::EffectBitmapTargetRounding {
-        offset_x: common::drawingml_image_effects::EffectBitmapOffsetRounding::Nearest,
-        offset_y: common::drawingml_image_effects::EffectBitmapOffsetRounding::Nearest,
-        extent: common::drawingml_image_effects::EffectBitmapExtentRounding::Ceil,
-      },
-    ) else {
+    if !raster.crop_to_office_sample(sample, raster_bounds) {
       return;
-    };
-    raster.image = image::imageops::crop_imm(
-      &raster.image,
-      target.left_px,
-      target.top_px,
-      target.width_px,
-      target.height_px,
-    )
-    .to_image();
+    }
     image_bounds = sample;
   }
+  let alt_text = object.description.clone().or_else(|| object.name.clone());
+  let Some(effect_image) = xlsx_drawing_effect_image(&raster.image, image_bounds, alt_text) else {
+    return;
+  };
+  if preserve_vector_source {
+    items.insert(content_start, effect_image);
+  } else {
+    items.truncate(content_start);
+    items.push(effect_image);
+  }
+}
+
+fn rasterize_projected_xlsx_shadow(
+  items: &[common::DisplayItem<'static>],
+  picture: common::Rect,
+  sample: common::Rect,
+  radius_pt: f32,
+  density: f32,
+  effect: &ImageEffect,
+  complete_caster: bool,
+) -> Option<image::RgbaImage> {
+  use common::drawingml_image_effects as effects;
+  use common::drawingml_shape_raster as raster;
+
+  if sample.size.width.0 <= 0.0 || sample.size.height.0 <= 0.0 {
+    return None;
+  }
+  let ImageEffect::OuterShadow { color, .. } = effect else {
+    return None;
+  };
+  let frame = KurboRect::from_origin_size(
+    (f64::from(picture.origin.x.0), f64::from(picture.origin.y.0)),
+    (
+      f64::from(picture.size.width.0),
+      f64::from(picture.size.height.0),
+    ),
+  );
+  let projection = effects::outer_shadow_caster_transform(effect, frame)?;
+  // A page split draws the transformed caster into the clipped tile before
+  // evaluating its Gaussian. Samples outside that allocation are transparent.
+  let mut caster = raster::rasterize_transformed_vector_items_at_mapping(
+    items,
+    raster::PageToRasterMapping {
+      width_px: raster::raster_pixel_extent(sample.size.width.0, density),
+      height_px: raster::raster_pixel_extent(sample.size.height.0, density),
+      scale_x: density,
+      scale_y: density,
+      translate_x: -sample.origin.x.0 * density,
+      translate_y: -sample.origin.y.0 * density,
+      text_hinting: None,
+    },
+    raster::RasterPrimitiveAntialiasing::PerPrimitive,
+    projection,
+  )?;
+  let radius_px = radius_pt * density;
+  if complete_caster {
+    // Reserve the finite blur's support on the far edges of an enclosed
+    // caster. A page tile cut through the picture paints to the boundary.
+    let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+    let guard =
+      ((raster::office_printer_blur_dots(radius_pt) + 1.0) * dot * density).round() as u32;
+    let stride = caster.width() as usize * 4;
+    let width = caster.width().saturating_sub(guard) as usize * 4;
+    let last_row = caster.height().saturating_sub(guard) as usize * stride;
+    let (paint, padding) = caster.as_mut().split_at_mut(last_row);
+    padding.fill(0);
+    for row in paint.chunks_exact_mut(stride) {
+      row[width..].fill(0);
+    }
+  }
+  Some(effects::blur_projected_shadow(&caster, radius_px, *color))
+}
+
+fn xlsx_drawing_effect_image(
+  image: &image::RgbaImage,
+  image_bounds: common::Rect,
+  alt_text: Option<String>,
+) -> Option<PageItem> {
   let mut png = Cursor::new(Vec::new());
-  if PngEncoder::new(&mut png)
+  PngEncoder::new(&mut png)
     .write_image(
-      raster.image.as_raw(),
-      raster.image.width(),
-      raster.image.height(),
+      image.as_raw(),
+      image.width(),
+      image.height(),
       ColorType::Rgba8.into(),
     )
-    .is_err()
-  {
-    return;
-  }
-  let effect_image = PageItem::Image(ImageItem {
+    .ok()?;
+  Some(PageItem::Image(ImageItem {
     x_pt: image_bounds.origin.x.0,
     y_pt: image_bounds.origin.y.0,
     width_pt: image_bounds.size.width.0,
@@ -10305,17 +14759,202 @@ fn finish_xlsx_shape_effects(
     metafile_external_header: None,
     metafile_fixed_output_profile: crate::common::MetafileFixedOutputProfile::Default,
     metafile_semantic_text_includes_raster_backdrop: false,
-    alt_text: object.description.clone().or_else(|| object.name.clone()),
+    alt_text,
     hyperlink_url: None,
     floating: false,
     behind_text: false,
-  });
-  if preserve_vector_source {
-    items.insert(content_start, effect_image);
-  } else {
-    items.truncate(content_start);
-    items.push(effect_image);
+  }))
+}
+
+fn materialize_xlsx_drawing_text_effects(
+  items: &mut Vec<PageItem>,
+  start: usize,
+  output: XlsxDrawingOutputProfile,
+  metrics: &mut Option<TextMetrics>,
+) {
+  let mut index = start;
+  while index < items.len() {
+    let effect = match &mut items[index] {
+      PageItem::Group { items, .. } => {
+        materialize_xlsx_drawing_text_effects(items, 0, output, metrics);
+        None
+      }
+      PageItem::Text(text) if text.style.drawingml_text_static3d.is_some() => {
+        crate::pptx::render_drawingml_text_camera(
+          &mut items[index],
+          metrics.get_or_insert_with(TextMetrics::new),
+          output.clip,
+          output.raster_dpi,
+        );
+        None
+      }
+      PageItem::Text(text) if text.style.drawingml_text_effects.is_some() => {
+        xlsx_drawing_text_effect_image(
+          text,
+          output.zoom_scale,
+          output.raster_dpi,
+          metrics.get_or_insert_with(TextMetrics::new),
+        )
+      }
+      _ => None,
+    };
+    if let Some((above_text, image)) = effect {
+      items.insert(index + usize::from(above_text), image);
+      index += 1;
+    }
+    index += 1;
   }
+}
+
+fn xlsx_drawing_text_effect_image(
+  text: &mut TextItem,
+  zoom: f32,
+  raster_dpi: u32,
+  metrics: &mut TextMetrics,
+) -> Option<(bool, PageItem)> {
+  use common::drawingml_image_effects as effects;
+
+  let authored = text.style.drawingml_text_effects.take()?;
+  let overlay = effects::unchanged_foreground_overlay(&authored);
+  let above_text = overlay.is_some();
+  let mut effect = overlay.or_else(|| effects::unchanged_foreground_backdrop(&authored))?;
+  let source = common_display_item(PageItem::Text(text.clone()));
+  let warped = if let common::DisplayItem::Text(run) = &source {
+    common::drawingml_shape_raster::warped_text_effect_geometry(run, metrics)
+  } else {
+    None
+  };
+  // Screen and Print alpha ramps give a quarter of the shape-shadow blur
+  // radius for character shadows. The caption offset ramp keeps about a
+  // third of the authored distance in the worksheet's effect surface.
+  for effect in &mut effect.effects {
+    match effect {
+      ImageEffect::InnerShadow { blur_radius_px, .. } => *blur_radius_px *= 0.25,
+      ImageEffect::OuterShadow {
+        blur_radius_px,
+        distance_px,
+        ..
+      } => {
+        *blur_radius_px *= 0.25;
+        if warped.is_none() {
+          *distance_px /= 3.0;
+        }
+      }
+      _ => {}
+    }
+  }
+  effects::scale_container_pixel_lengths(&mut effect, zoom);
+  effects::rotate_container_with_shape(&mut effect, text.style.rotation_deg);
+  if let Some(path) = warped.as_ref()
+    && let [shadow @ ImageEffect::OuterShadow { blur_radius_px, .. }] = effect.effects.as_slice()
+    && *blur_radius_px <= f32::EPSILON
+    && let Some(image) = xlsx_warped_text_shadow(&source, path, shadow, raster_dpi)
+  {
+    return Some((false, image));
+  }
+  let (left, top, right, bottom) = warped.as_ref().map_or_else(
+    || text_item_bounds(text, metrics),
+    |path| {
+      // A WordArt effect casts from the warped ink. Using the searchable
+      // line's rectangle crops the caster when the two frames diverge.
+      let bounds = common::drawingml_stroke::path_paint_bounds(path);
+      (
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.origin.x.0 + bounds.size.width.0,
+        bounds.origin.y.0 + bounds.size.height.0,
+      )
+    },
+  );
+  let width = right - left;
+  let height = bottom - top;
+  let output = effects::container_output_bounds(&effect, width, height)?;
+  let x = output.left_pt.min(0.0);
+  let y = output.top_pt.min(0.0);
+  let bounds = common_rect(
+    left + x,
+    top + y,
+    output.right_pt.max(width) - x,
+    output.bottom_pt.max(height) - y,
+  );
+  let mut raster =
+    common::drawingml_shape_raster::rasterize_vector_items_for_effects_at_fixed_output_pixels_per_point(
+      &[source], bounds, &effect, raster_dpi as f32 / units::POINTS_PER_INCH,
+    )?;
+  let density = raster.pixels_per_point;
+  effects::scale_container_pixel_lengths(&mut effect, density * units::POINTS_PER_CSS_PIXEL);
+  effects::apply_container_to_padded_image_with_sources(
+    &mut raster.image,
+    &effect,
+    -x * density,
+    -y * density,
+    width * density,
+    height * density,
+    effects::ImageEffectSourceImages {
+      fill: raster.fill_image.as_ref(),
+      line: raster.line_image.as_ref(),
+      fill_line: raster.fill_line_image.as_ref(),
+      children: raster.children_image.as_ref(),
+      ..Default::default()
+    },
+  );
+  Some((
+    above_text,
+    xlsx_drawing_effect_image(&raster.image, bounds, None)?,
+  ))
+}
+
+fn xlsx_warped_text_shadow(
+  source: &common::DisplayItem<'static>,
+  path: &common::PathItem<'static>,
+  shadow: &ImageEffect,
+  raster_dpi: u32,
+) -> Option<PageItem> {
+  use common::drawingml_image_effects as effects;
+  use common::drawingml_shape_raster as raster;
+
+  let caster = path.bounds;
+  let x = caster.origin.x.0;
+  let y = caster.origin.y.0;
+  let to_rect = |rect: common::Rect| {
+    KurboRect::from_origin_size(
+      (f64::from(rect.origin.x.0), f64::from(rect.origin.y.0)),
+      (f64::from(rect.size.width.0), f64::from(rect.size.height.0)),
+    )
+  };
+  // The warped glyph frame fixes the alignment pivot. The shadow bitmap
+  // encloses the projected frame with its pen, including the blank corners.
+  let projection = effects::outer_shadow_caster_transform(shadow, to_rect(caster))?;
+  let ink = common::drawingml_geometry::transform_rect_bounds(
+    to_rect(common::drawingml_stroke::path_paint_bounds(path)),
+    projection,
+  );
+  let density = raster::fixed_output_effect_pixels_per_point(
+    ink.width() as f32,
+    ink.height() as f32,
+    raster_dpi as f32 / units::POINTS_PER_INCH,
+  );
+  let sample = raster::office_shape_shadow_bitmap_sample_bounds(
+    caster,
+    effects::EffectOutputBounds {
+      left_pt: ink.x0 as f32 - x,
+      top_pt: ink.y0 as f32 - y,
+      right_pt: ink.x1 as f32 - x,
+      bottom_pt: ink.y1 as f32 - y,
+    },
+    0.0,
+    density,
+  );
+  let image = rasterize_projected_xlsx_shadow(
+    std::slice::from_ref(source),
+    caster,
+    sample,
+    0.0,
+    density,
+    shadow,
+    false,
+  )?;
+  xlsx_drawing_effect_image(&image, sample, None)
 }
 
 fn drawing_object_has_path_transform(object: &super::drawing::DrawingObjectModel) -> bool {
@@ -10336,10 +14975,19 @@ fn drawing_object_clip_path_with_transform(
   object: &super::drawing::DrawingObjectModel,
   transform: Affine,
 ) -> Vec<common::PathCommand> {
-  let Some(geometry) = object.geometry.as_ref() else {
-    return Vec::new();
-  };
-  let paths = match geometry {
+  drawing_object_fill_paths(rect, object)
+    .into_iter()
+    .flatten()
+    .filter(|path| path.fill_mode != common::DrawingPathFillMode::None)
+    .flat_map(|path| common::drawingml_geometry::transform_commands(path.commands, transform))
+    .collect()
+}
+
+fn drawing_object_fill_paths(
+  rect: CellRect,
+  object: &super::drawing::DrawingObjectModel,
+) -> Option<Vec<common::DrawingPath>> {
+  match object.geometry.as_ref()? {
     super::drawing::DrawingGeometryModel::Custom { geometry, .. } => {
       common::drawingml_custom_geometry::paths(
         geometry,
@@ -10358,13 +15006,7 @@ fn drawing_object_clip_path_with_transform(
         rect.height_pt,
       )
     }
-  };
-  paths
-    .into_iter()
-    .flatten()
-    .filter(|path| path.fill_mode != common::DrawingPathFillMode::None)
-    .flat_map(|path| common::drawingml_geometry::transform_commands(path.commands, transform))
-    .collect()
+  }
 }
 
 fn drawing_object_path_transform(
@@ -10412,485 +15054,36 @@ fn drawing_object_visual_rotation_degrees(object: &super::drawing::DrawingObject
     .map_or(object.rotation_deg, |_| 0.0)
 }
 
-fn push_page_drawing_anchor_diagram_items(
-  drawing: &super::drawing::DrawingResourceCatalog,
-  items: &mut Vec<PageItem>,
-  anchor: &super::drawing::DrawingAnchorModel,
+fn drawing_object_text_rect(
   rect: CellRect,
-) {
-  if anchor.object.kind != super::drawing::DrawingObjectKind::GraphicFrame {
-    return;
-  }
-  let Some(relationship_id) = anchor.object.relationship_id.as_deref() else {
-    return;
-  };
-  let Some(data) = drawing
-    .diagrams
-    .data_parts
-    .iter()
-    .find(|data| data.relationship_id.as_deref() == Some(relationship_id))
-    .or_else(|| drawing.diagrams.data_parts.first())
-  else {
-    return;
-  };
-  let Some(data_model) = data.data_model.as_deref() else {
-    return;
-  };
-  let bounds = shared_diagram::DiagramBounds {
-    x: rect.x_pt,
-    y: rect.y_pt,
-    width: rect.width_pt,
-    height: rect.height_pt,
-  };
-  if let Some(persisted) = persisted_diagram_drawing(&drawing.diagrams, data_model)
-    && push_persisted_diagram_items(items, persisted, bounds)
-  {
-    return;
-  }
-  for shape in shared_diagram::layout_shapes(
-    data_model,
-    drawing
-      .diagrams
-      .layout_parts
-      .iter()
-      .find_map(|layout| layout.layout.as_deref()),
-    None,
-    None,
-    bounds,
-    RgbColor {
-      r: 0x4f,
-      g: 0x81,
-      b: 0xbd,
-    },
-  ) {
-    push_diagram_shape_items(items, &shape);
-  }
-}
+  object: &super::drawing::DrawingObjectModel,
+) -> CellRect {
+  use super::drawing::DrawingGeometryModel;
 
-fn persisted_diagram_drawing<'a>(
-  diagrams: &'a super::drawing::DiagramResourceCatalog,
-  data: &dgm::DataModelRoot,
-) -> Option<&'a dsp::Drawing> {
-  let relationship_id = data
-    .data_model_extension_list
-    .as_ref()?
-    .data_model_extension
-    .iter()
-    .find_map(
-      |extension| match extension.data_model_extension_choice.as_ref()? {
-        a::DataModelExtensionChoice::DataModelExtensionBlock(block) => block.rel_id.as_deref(),
-        _ => None,
-      },
-    )?;
-  diagrams
-    .drawing_parts
-    .iter()
-    .find(|drawing| drawing.relationship_id.as_deref() == Some(relationship_id))
-    .and_then(|drawing| drawing.drawing.as_deref())
-}
-
-fn push_persisted_diagram_items(
-  items: &mut Vec<PageItem>,
-  drawing: &dsp::Drawing,
-  bounds: shared_diagram::DiagramBounds,
-) -> bool {
-  let content_bounds = persisted_diagram_content_bounds(drawing);
-  let start_len = items.len();
-  for choice in &drawing.shape_tree.shape_tree_choice {
-    match choice {
-      dsp::ShapeTreeChoice::Shape(shape) => {
-        push_persisted_diagram_shape(items, shape, bounds, content_bounds);
-      }
-      dsp::ShapeTreeChoice::GroupShape(group) => {
-        push_persisted_diagram_group(items, group, bounds, content_bounds);
-      }
+  worksheet_geometry_text_rect(rect, |width_emu, height_emu| match &object.geometry {
+    Some(DrawingGeometryModel::Custom { geometry, .. }) => {
+      common::drawingml_custom_geometry::text_rectangle(geometry, width_emu, height_emu)
     }
-  }
-  items.len() > start_len
-}
-
-fn push_persisted_diagram_group(
-  items: &mut Vec<PageItem>,
-  group: &dsp::GroupShape,
-  bounds: shared_diagram::DiagramBounds,
-  content_bounds: Option<(i64, i64, i64, i64)>,
-) {
-  for choice in &group.group_shape_choice {
-    match choice {
-      dsp::GroupShapeChoice::Shape(shape) => {
-        push_persisted_diagram_shape(items, shape, bounds, content_bounds);
-      }
-      dsp::GroupShapeChoice::GroupShape(group) => {
-        push_persisted_diagram_group(items, group, bounds, content_bounds);
-      }
+    Some(DrawingGeometryModel::Preset { geometry, .. }) => {
+      common::drawingml_preset_geometry::text_rectangle(geometry, width_emu, height_emu)
     }
-  }
+    None => None,
+  })
 }
 
-fn push_persisted_diagram_shape(
-  items: &mut Vec<PageItem>,
-  shape: &dsp::Shape,
-  bounds: shared_diagram::DiagramBounds,
-  content_bounds: Option<(i64, i64, i64, i64)>,
-) {
-  let Some((x, y, width, height)) = transform_bounds_pt(
-    shape.shape_properties.transform2_d.as_deref(),
-    bounds,
-    content_bounds,
-  ) else {
-    return;
-  };
-  let shape_bounds = shared_diagram::DiagramBounds {
-    x,
-    y,
-    width,
-    height,
-  };
-  if let Some(paths) = shared_diagram::drawing_shape_paths(&shape.shape_properties, shape_bounds) {
-    for path in paths {
-      let closed = path
-        .commands
-        .iter()
-        .any(|command| matches!(command, common::PathCommand::Close));
-      let mut stroke = common_stroke_from_border(BorderStyle::default(), 1.0);
-      if let Some(outline) = shape.shape_properties.outline.as_deref() {
-        common::drawingml_stroke::apply_outline_style(&mut stroke, outline);
-      }
-      items.push(PageItem::Path(common::PathItem {
-        bounds: common_rect(x, y, width, height),
-        points: Vec::new(),
-        commands: path.commands,
-        closed,
-        fill: path.fill_mode.apply_to_fill(common::Fill::Solid(common_rgb(
-          RgbColor {
-            r: 0x4f,
-            g: 0x81,
-            b: 0xbd,
-          },
-          1.0,
-        ))),
-        stroke: path.stroke.then_some(stroke),
-      }));
-    }
-  }
-  let Some(text_body) = shape.text_body.as_deref() else {
-    return;
-  };
-  let text = dml_paragraph_texts(&text_body.paragraph);
-  if text.trim().is_empty() {
-    return;
-  }
-  let (text_x, text_y, text_width, text_height) =
-    transform_bounds_pt_dsp(shape.transform2_d.as_deref(), bounds, content_bounds)
-      .unwrap_or((x, y, width, height));
-  render_drawing_text(
-    items,
-    &text,
-    CellRect {
-      x_pt: text_x,
-      y_pt: text_y,
-      width_pt: text_width,
-      height_pt: text_height,
-    },
-    persisted_diagram_text_style(text_body),
-    None,
-    text_body.body_properties.preset_text_warp.as_deref(),
-    None,
-  );
-}
-
-fn persisted_diagram_text_style(text_body: &dsp::TextBody) -> Option<TextStyle> {
-  let mut style = TextStyle::default();
-  let mut changed = false;
-  for choice in text_body
-    .paragraph
-    .iter()
-    .flat_map(|paragraph| paragraph.paragraph_choice.iter())
-  {
-    if let a::ParagraphChoice::Run(run) = choice
-      && let Some(properties) = run.run_properties.as_deref()
-    {
-      if let Some(font_size) = properties.font_size {
-        style.font_size_pt = font_size as f32 / 100.0;
-        changed = true;
-      }
-      break;
-    }
-  }
-  changed.then_some(style)
-}
-
-fn dml_paragraph_texts(paragraphs: &[a::Paragraph]) -> String {
-  paragraphs
-    .iter()
-    .map(|paragraph| {
-      paragraph
-        .paragraph_choice
-        .iter()
-        .filter_map(|choice| match choice {
-          a::ParagraphChoice::Run(run) => Some(run.text.as_str()),
-          a::ParagraphChoice::Field(field) => field.text.as_deref(),
-          _ => None,
-        })
-        .collect::<String>()
-    })
-    .filter(|line| !line.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
-}
-
-fn transform_bounds_pt(
-  transform: Option<&a::Transform2D>,
-  bounds: shared_diagram::DiagramBounds,
-  content_bounds: Option<(i64, i64, i64, i64)>,
-) -> Option<(f32, f32, f32, f32)> {
-  let transform = transform?;
-  let offset = transform.offset.as_ref()?;
-  let extents = transform.extents.as_ref()?;
-  transform_bounds_from_emu(
-    offset.x.to_emu(),
-    offset.y.to_emu(),
-    extents.cx.to_emu(),
-    extents.cy.to_emu(),
-    bounds,
-    content_bounds,
-  )
-}
-
-fn transform_bounds_pt_dsp(
-  transform: Option<&dsp::Transform2D>,
-  bounds: shared_diagram::DiagramBounds,
-  content_bounds: Option<(i64, i64, i64, i64)>,
-) -> Option<(f32, f32, f32, f32)> {
-  let transform = transform?;
-  let offset = transform.offset.as_ref()?;
-  let extents = transform.extents.as_ref()?;
-  transform_bounds_from_emu(
-    offset.x.to_emu(),
-    offset.y.to_emu(),
-    extents.cx.to_emu(),
-    extents.cy.to_emu(),
-    bounds,
-    content_bounds,
-  )
-}
-
-fn transform_bounds_from_emu(
-  x_emu: i64,
-  y_emu: i64,
-  width_emu: i64,
-  height_emu: i64,
-  bounds: shared_diagram::DiagramBounds,
-  content_bounds: Option<(i64, i64, i64, i64)>,
-) -> Option<(f32, f32, f32, f32)> {
-  let (min_x, min_y, max_x, max_y) =
-    content_bounds.unwrap_or((x_emu, y_emu, x_emu + width_emu, y_emu + height_emu));
-  let transform = common::drawingml_geometry::group_child_affine(
-    kurbo::Point::new(f64::from(bounds.x), f64::from(bounds.y)),
-    kurbo::Vec2::new(f64::from(bounds.width), f64::from(bounds.height)),
-    kurbo::Point::new(min_x as f64, min_y as f64),
-    kurbo::Vec2::new((max_x - min_x).max(1) as f64, (max_y - min_y).max(1) as f64),
-  );
-  let transformed = common::drawingml_geometry::transform_rect_bounds(
-    kurbo::Rect::new(
-      x_emu as f64,
-      y_emu as f64,
-      x_emu as f64 + width_emu as f64,
-      y_emu as f64 + height_emu as f64,
-    ),
-    transform,
-  );
-  Some((
-    transformed.x0 as f32,
-    transformed.y0 as f32,
-    transformed.width() as f32,
-    transformed.height() as f32,
-  ))
-}
-
-fn persisted_diagram_content_bounds(drawing: &dsp::Drawing) -> Option<(i64, i64, i64, i64)> {
-  let mut bounds = None;
-  for choice in &drawing.shape_tree.shape_tree_choice {
-    collect_persisted_diagram_bounds(choice, &mut bounds);
-  }
-  bounds
-}
-
-fn collect_persisted_diagram_bounds(
-  choice: &dsp::ShapeTreeChoice,
-  bounds: &mut Option<(i64, i64, i64, i64)>,
-) {
-  match choice {
-    dsp::ShapeTreeChoice::Shape(shape) => {
-      if let Some(transform) = shape.shape_properties.transform2_d.as_deref()
-        && let (Some(offset), Some(extents)) = (&transform.offset, &transform.extents)
-      {
-        let shape_bounds = (
-          offset.x.to_emu(),
-          offset.y.to_emu(),
-          offset.x.to_emu() + extents.cx.to_emu(),
-          offset.y.to_emu() + extents.cy.to_emu(),
-        );
-        *bounds = Some(match *bounds {
-          Some((min_x, min_y, max_x, max_y)) => (
-            min_x.min(shape_bounds.0),
-            min_y.min(shape_bounds.1),
-            max_x.max(shape_bounds.2),
-            max_y.max(shape_bounds.3),
-          ),
-          None => shape_bounds,
-        });
-      }
-    }
-    dsp::ShapeTreeChoice::GroupShape(group) => {
-      collect_persisted_group_bounds(group, bounds);
-    }
-  }
-}
-
-fn collect_persisted_group_bounds(
-  group: &dsp::GroupShape,
-  bounds: &mut Option<(i64, i64, i64, i64)>,
-) {
-  for child in &group.group_shape_choice {
-    match child {
-      dsp::GroupShapeChoice::Shape(shape) => {
-        if let Some(transform) = shape.shape_properties.transform2_d.as_deref()
-          && let (Some(offset), Some(extents)) = (&transform.offset, &transform.extents)
-        {
-          let shape_bounds = (
-            offset.x.to_emu(),
-            offset.y.to_emu(),
-            offset.x.to_emu() + extents.cx.to_emu(),
-            offset.y.to_emu() + extents.cy.to_emu(),
-          );
-          *bounds = Some(match *bounds {
-            Some((min_x, min_y, max_x, max_y)) => (
-              min_x.min(shape_bounds.0),
-              min_y.min(shape_bounds.1),
-              max_x.max(shape_bounds.2),
-              max_y.max(shape_bounds.3),
-            ),
-            None => shape_bounds,
-          });
-        }
-      }
-      dsp::GroupShapeChoice::GroupShape(group) => collect_persisted_group_bounds(group, bounds),
-    }
-  }
-}
-
-fn push_diagram_shape_items(items: &mut Vec<PageItem>, shape: &shared_diagram::DiagramShape) {
-  if shape.draw_geometry {
-    if shape.is_connector
-      && shape.connector_dimension == dgm::ConnectorDimensionValues::OneDimension
-    {
-      let mut stroke = common_stroke_from_border(
-        BorderStyle {
-          color: shape.line_fill.unwrap_or_default(),
-          ..BorderStyle::default()
-        },
-        1.0,
-      );
-      if let Some(outline) = shape
-        .shape_properties
-        .as_deref()
-        .and_then(|properties| properties.outline.as_deref())
-      {
-        common::drawingml_stroke::apply_outline_style(&mut stroke, outline);
-      }
-      shape.apply_connector_ends(&mut stroke);
-      items.push(PageItem::Path(common::PathItem {
-        bounds: common_rect(shape.x, shape.y, shape.width, shape.height),
-        points: Vec::new(),
-        commands: shape.connector_commands(),
-        closed: false,
-        fill: common::Fill::None,
-        stroke: Some(stroke),
-      }));
-    } else if let Some(paths) = shape.drawing_paths() {
-      for path in paths {
-        let closed = path
-          .commands
-          .iter()
-          .any(|command| matches!(command, common::PathCommand::Close));
-        items.push(PageItem::Path(common::PathItem {
-          bounds: common_rect(shape.x, shape.y, shape.width, shape.height),
-          points: Vec::new(),
-          commands: path.commands,
-          closed,
-          fill: path
-            .fill_mode
-            .apply_to_fill(common::Fill::Solid(common_rgb(shape.fill, 1.0))),
-          stroke: path.stroke.then(|| {
-            let mut stroke = common_stroke_from_border(
-              BorderStyle {
-                color: shape.line_fill.unwrap_or_default(),
-                ..BorderStyle::default()
-              },
-              1.0,
-            );
-            if let Some(outline) = shape
-              .shape_properties
-              .as_deref()
-              .and_then(|properties| properties.outline.as_deref())
-            {
-              common::drawingml_stroke::apply_outline_style(&mut stroke, outline);
-            }
-            stroke
-          }),
-        }));
-      }
-    } else {
-      items.push(PageItem::Rect(RectItem {
-        x_pt: shape.x,
-        y_pt: shape.y,
-        width_pt: shape.width,
-        height_pt: shape.height,
-        fill_color: Some(shape.fill),
-        fill_opacity: 1.0,
-        stroke: Some(BorderStyle::default()),
-        stroke_opacity: 1.0,
-      }));
-    }
-  }
-  let text = diagram_text_body_text(&shape.text_body);
-  if !text.trim().is_empty() {
-    render_drawing_text(
-      items,
-      &text,
-      CellRect {
-        x_pt: shape.x,
-        y_pt: shape.y,
-        width_pt: shape.width,
-        height_pt: shape.height,
-      },
-      None,
-      None,
-      shape
-        .text_body
-        .body_properties
-        .as_deref()
-        .and_then(|properties| properties.preset_text_warp.as_deref()),
-      None,
-    );
-  }
-}
-
-fn diagram_text_body_text(text_body: &shared_diagram::DiagramTextBody) -> String {
-  text_body
-    .paragraphs
-    .iter()
-    .map(|paragraph| {
-      paragraph
-        .runs
-        .iter()
-        .map(|run| run.text.as_str())
-        .collect::<String>()
-    })
-    .filter(|line| !line.trim().is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
+fn worksheet_geometry_text_rect(
+  rect: CellRect,
+  text_rect: impl FnOnce(f64, f64) -> Option<KurboRect>,
+) -> CellRect {
+  let emus_per_point = ooxmlsdk::units::EMUS_PER_POINT as f64;
+  let width_emu = f64::from(rect.width_pt) * emus_per_point;
+  let height_emu = f64::from(rect.height_pt) * emus_per_point;
+  text_rect(width_emu, height_emu).map_or(rect, |text_rect| CellRect {
+    x_pt: rect.x_pt + (text_rect.x0 / emus_per_point) as f32,
+    y_pt: rect.y_pt + (text_rect.y0 / emus_per_point) as f32,
+    width_pt: (text_rect.width() / emus_per_point) as f32,
+    height_pt: (text_rect.height() / emus_per_point) as f32,
+  })
 }
 
 #[derive(Clone, Copy)]
@@ -10901,7 +15094,9 @@ struct DrawingAnchorPageGeometry {
   page_clip_rect: CellRect,
   physical_page_rect: CellRect,
   zoom_scale: f32,
+  raster_dpi: u32,
   chartsheet: bool,
+  clipped_print_column: bool,
 }
 
 fn push_page_drawing_anchor_text_items(
@@ -10918,34 +15113,23 @@ fn push_page_drawing_anchor_text_items(
     page_clip_rect,
     physical_page_rect,
     zoom_scale,
-    chartsheet,
+    clipped_print_column,
+    ..
   } = geometry;
-  let text_rect = page_transform.rect(if anchor.object.text_upright {
-    drawing_object_visual_bounds(source_rect, &anchor.object)
-  } else {
-    source_rect
-  });
   if anchor.object.kind == super::drawing::DrawingObjectKind::GroupShape {
     push_group_text_items(
-      import,
-      drawing,
+      (import, drawing),
       items,
       &anchor.object,
       drawing_rect,
       Affine::IDENTITY,
       zoom_scale,
+      false,
     );
     return;
   }
-  if let Some(chart_items) = lower_drawing_chart(
-    import,
-    drawing,
-    anchor,
-    drawing_rect,
-    page_clip_rect,
-    zoom_scale,
-    chartsheet,
-  ) && !chart_items.is_empty()
+  if let Some(chart_items) = lower_drawing_chart(import, drawing, anchor, geometry)
+    && !chart_items.is_empty()
   {
     items.extend(chart_items);
     return;
@@ -10954,24 +15138,41 @@ fn push_page_drawing_anchor_text_items(
   if text.trim().is_empty() {
     return;
   }
+  let object = &anchor.object;
+  let text_rect = page_transform.rect(if object.text_upright {
+    drawing_object_visual_bounds(source_rect, object)
+  } else if drawing_object_visual_rotation_degrees(object) == 0.0 && object.text_rotation_deg == 0.0
+  {
+    drawing_object_text_rect(source_rect, object)
+  } else {
+    source_rect
+  });
   let hyperlink_url = drawing_object_hyperlink_url(drawing, &anchor.object);
+  let mut layout = drawing_object_text_layout(object, zoom_scale);
+  layout.scale_realized_font = true;
+  layout.clipped_print_column = clipped_print_column;
+  if object.kind == super::drawing::DrawingObjectKind::Shape && !object.text_box {
+    // The rectangular controls add 0.64–0.74 pt to the nominal Home run
+    // before fitting, at both print zooms. Text boxes fit their actual width.
+    layout.wrap_reserve_pt = 6.0 * XLSX_GRID_DOT_PT;
+  }
   let mut text_items = Vec::new();
   if !render_drawing_rich_text(
-    import,
+    (import, drawing),
     &mut text_items,
-    &anchor.object,
+    object,
     text_rect,
-    drawing_object_text_layout(&anchor.object, zoom_scale),
-    anchor.object.text_warp.as_deref(),
+    layout,
+    object.text_warp(),
     hyperlink_url.as_deref(),
   ) {
     render_drawing_text(
       &mut text_items,
       &text,
       text_rect,
-      drawing_object_text_style(import, &anchor.object),
-      Some(drawing_object_text_layout(&anchor.object, zoom_scale)),
-      anchor.object.text_warp.as_deref(),
+      drawing_object_text_style(import, object),
+      Some(layout),
+      object.text_warp(),
       hyperlink_url.as_deref(),
     );
   }
@@ -10983,16 +15184,50 @@ fn push_page_drawing_anchor_text_items(
   // Charts have separate, evidenced boundary rules in
   // `clip_chart_items_to_rect`.
   let mut text_metrics = TextMetrics::new();
-  text_items.retain(|item| match item {
-    PageItem::Text(text) => drawing_text_run_belongs_to_print_page(
-      text,
-      physical_page_rect,
-      page_clip_rect,
-      &mut text_metrics,
-    ),
-    _ => true,
-  });
-  items.extend(text_items);
+  for item in text_items {
+    let PageItem::Text(mut text) = item else {
+      items.push(item);
+      continue;
+    };
+    let belongs = |text: &TextItem, metrics: &mut TextMetrics| {
+      drawing_text_run_belongs_to_print_page(text, physical_page_rect, page_clip_rect, metrics)
+    };
+    if !belongs(&text, &mut text_metrics) {
+      continue;
+    }
+    // On a horizontal continuation Excel culls each dash-delimited printer
+    // portion independently, after wrapping and positioning the full line.
+    let is_dash =
+      |ch| crate::text_layout::is_drawingml_printer_dash(ch) || matches!(ch, '‐' | '\u{ad}');
+    if text.style.rotation_deg == 0.0
+      && !text.paragraph_bidi
+      && !text.style.pdf_glyph_outlines
+      && text.style.semantic_character_advances_pt.is_none()
+      && text.text.contains(is_dash)
+      && (text.x_pt < page_clip_rect.x_pt
+        || text.x_pt + text_metrics.measure_text(&text.text, &text.style)
+          > page_clip_rect.x_pt + page_clip_rect.width_pt)
+    {
+      let source = std::mem::take(&mut text.text);
+      let mut x = text.x_pt;
+      for portion in crate::text_layout::drawingml_printer_text_portions(&source, is_dash) {
+        let trimmed = portion.trim_start_matches(' ');
+        let leading = &portion[..portion.len() - trimmed.len()];
+        text.x_pt = x + text_metrics.measure_text(leading, &text.style);
+        x += text_metrics.measure_text(portion, &text.style);
+        if trimmed.is_empty() || trimmed.starts_with('\u{ad}') {
+          continue;
+        }
+        text.text.clear();
+        text.text.push_str(trimmed);
+        if belongs(&text, &mut text_metrics) {
+          items.push(PageItem::Text(text.clone()));
+        }
+      }
+    } else {
+      items.push(PageItem::Text(text));
+    }
+  }
 }
 
 fn drawing_text_run_belongs_to_print_page(
@@ -11040,54 +15275,87 @@ fn drawing_text_glyph_origin_intersects_page(
 }
 
 fn push_group_text_items(
-  import: &ExcelImport,
-  drawing: &super::drawing::DrawingResourceCatalog,
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
   items: &mut Vec<PageItem>,
   group: &super::drawing::DrawingObjectModel,
   rect: CellRect,
   parent_transform: Affine,
   content_scale: f32,
+  chart_shape: bool,
 ) {
   let group_transform = parent_transform * drawing_object_path_transform(rect, group);
   for (child, child_rect) in drawing_group_child_rects(group, rect) {
     if child.kind == super::drawing::DrawingObjectKind::GroupShape {
       push_group_text_items(
-        import,
-        drawing,
+        resources,
         items,
         child,
         child_rect,
         group_transform,
         content_scale,
+        chart_shape,
       );
-      continue;
-    }
-    if child.text.trim().is_empty() {
       continue;
     }
     let mut child_items = Vec::new();
-    let hyperlink_url = drawing_object_hyperlink_url(drawing, child);
-    if !render_drawing_rich_text(
-      import,
+    let hyperlink_url = drawing_object_hyperlink_url(resources.1, child);
+    push_drawing_object_text(
+      resources,
       &mut child_items,
       child,
       child_rect,
-      drawing_object_text_layout(child, content_scale),
-      child.text_warp.as_deref(),
+      content_scale,
+      chart_shape,
       hyperlink_url.as_deref(),
-    ) {
-      render_drawing_text(
-        &mut child_items,
-        &child.text,
-        child_rect,
-        drawing_object_text_style(import, child),
-        Some(drawing_object_text_layout(child, content_scale)),
-        child.text_warp.as_deref(),
-        hyperlink_url.as_deref(),
-      );
-    }
+    );
     transform_group_text_items(&mut child_items, group_transform, child_rect);
     items.extend(child_items);
+  }
+}
+
+fn push_drawing_object_text(
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
+  items: &mut Vec<PageItem>,
+  object: &super::drawing::DrawingObjectModel,
+  rect: CellRect,
+  content_scale: f32,
+  chart_shape: bool,
+  hyperlink_url: Option<&str>,
+) {
+  if object.text.trim().is_empty() {
+    return;
+  }
+  let mut layout = drawing_object_text_layout(object, content_scale);
+  layout.chart_shape = chart_shape;
+  if chart_shape && !layout.upright {
+    // Lay out the body inside its preset or custom text rectangle while the
+    // full anchor continues to provide the text rotation center.
+    let text_rect = drawing_object_text_rect(rect, object);
+    let left = text_rect.x_pt - rect.x_pt;
+    let top = text_rect.y_pt - rect.y_pt;
+    layout.left_inset_pt += left;
+    layout.top_inset_pt += top;
+    layout.right_inset_pt += rect.width_pt - text_rect.width_pt - left;
+    layout.bottom_inset_pt += rect.height_pt - text_rect.height_pt - top;
+  }
+  if !render_drawing_rich_text(
+    resources,
+    items,
+    object,
+    rect,
+    layout,
+    object.text_warp(),
+    hyperlink_url,
+  ) {
+    render_drawing_text(
+      items,
+      &object.text,
+      rect,
+      drawing_object_text_style(resources.0, object),
+      Some(layout),
+      object.text_warp(),
+      hyperlink_url,
+    );
   }
 }
 
@@ -11100,6 +15368,17 @@ fn transform_group_text_items(items: &mut [PageItem], transform: Affine, rect: C
       f64::from(rect.y_pt + rect.height_pt / 2.0),
     );
   for item in items {
+    if let PageItem::Image(image) = item {
+      let center = transform
+        * kurbo::Point::new(
+          f64::from(image.x_pt + image.width_pt / 2.0),
+          f64::from(image.y_pt + image.height_pt / 2.0),
+        );
+      image.x_pt = center.x as f32 - image.width_pt / 2.0;
+      image.y_pt = center.y as f32 - image.height_pt / 2.0;
+      image.rotation_deg += parent_rotation_deg;
+      continue;
+    }
     let PageItem::Text(text) = item else {
       continue;
     };
@@ -11153,24 +15432,379 @@ fn transform_group_text_items(items: &mut [PageItem], transform: Affine, rect: C
   }
 }
 
+#[derive(Clone, Copy)]
+struct ChartPrintScale(f32);
+
+impl ChartPrintScale {
+  fn chart_rect(self, page_rect: CellRect) -> CellRect {
+    if self.0 == 1.0 {
+      return page_rect;
+    }
+    SheetPageTransform::new(0.0, 0.0, self.0.recip(), CellRect::default()).rect(page_rect)
+  }
+
+  fn frame(self, page_rect: CellRect) -> ChartFrame {
+    let rect = self.chart_rect(page_rect);
+    ChartFrame {
+      x_pt: rect.x_pt,
+      y_pt: rect.y_pt,
+      width_pt: rect.width_pt,
+      height_pt: rect.height_pt,
+    }
+  }
+
+  fn compose(self, items: Vec<PageItem>, page_clip: Option<CellRect>) -> Vec<PageItem> {
+    if self.0 == 1.0 || items.is_empty() {
+      return items;
+    }
+    vec![PageItem::Group {
+      mask: None,
+      clip: page_clip
+        .map(|clip| common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt).into()),
+      transform: Some(common_transform_from_affine(Affine::scale(f64::from(
+        self.0,
+      )))),
+      blend_mode: common::BlendMode::Normal,
+      opacity: 1.0,
+      items,
+    }]
+  }
+}
+
+fn uses_default_classic_chart_frame(
+  resource: &super::drawing::ChartResourceCatalog,
+  chart: &c::ChartSpace,
+) -> bool {
+  resource.styles == 0 && chart.chart_space_choice.is_none() && chart.shape_properties.is_none()
+}
+
+fn has_flat_chart_area_scene(properties: &c::ShapeProperties) -> bool {
+  use crate::common::drawingml_3d::{camera_projection, shape_has_physical_surface};
+  properties
+    .shape3_d_type
+    .as_deref()
+    .is_some_and(|shape| !shape_has_physical_surface(shape))
+    && properties
+      .scene3_d_type
+      .as_deref()
+      .and_then(|scene| camera_projection(scene, 0.0).page_roll_degrees())
+      .is_some_and(|rotation| rotation.abs() <= f32::EPSILON)
+}
+
+fn embedded_pie_3d_chart_area_style(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  chart: &c::ChartSpace,
+) -> common::ShapeStyle<'static> {
+  let properties = chart.shape_properties.as_deref();
+  if uses_default_classic_chart_frame(resource, chart) {
+    // Without an authored frame the classic worksheet chart uses the theme's
+    // background and Subtle pen. The pen is also used to reserve its outset.
+    let background = xlsx_chart_scheme_rgb(a::SchemeColorValues::Light1, None, import, resource);
+    let mut style = solid_chart_shape_style(background, None);
+    style.stroke = xlsx_classic_chart_frame_stroke(import, resource);
+    return style;
+  }
+  if properties.is_none() && resource.styles == 0 && xlsx_chart_style_id(chart).unwrap_or(2) == 2 {
+    // The legacy alternate style 102 resolves to the same plain chart
+    // background as style 2, with a 0.75pt automatic outline.
+    let background = xlsx_chart_scheme_rgb(a::SchemeColorValues::Light1, None, import, resource);
+    return solid_chart_shape_style(background, Some((XLSX_CLASSIC_CHART_BORDER, 0.75)));
+  }
+  let classic_frame = properties.is_some() && resource.styles == 0;
+  let implicit_fill = properties
+    .filter(|properties| {
+      properties.shape_properties_choice3.is_some() || has_flat_chart_area_scene(properties)
+    })
+    .and_then(|_| xlsx_chart_scheme_rgb(a::SchemeColorValues::Light1, None, import, resource));
+  xlsx_shape_style(
+    properties,
+    import,
+    resource,
+    solid_chart_shape_style(
+      implicit_fill,
+      classic_frame.then_some((RgbColor::default(), 0.5)),
+    ),
+  )
+}
+
+pub(super) fn worksheet_pie_3d_frame_outset_pt(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+) -> f32 {
+  worksheet_pie_3d_frame_outline(import, drawing, anchor)
+    .map_or(0.0, |(stroke, _)| stroke.width.0 * 0.5)
+}
+
+pub(super) fn worksheet_doughnut_effect_bounds(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+  width: f32,
+  height: f32,
+) -> Option<common::drawingml_image_effects::EffectOutputBounds> {
+  let resource = drawing.chart_for_anchor(anchor)?;
+  let space = resource.chart_space.as_deref()?;
+  if !matches!(
+    space.chart.plot_area.plot_area_choice1.as_slice(),
+    [c::PlotAreaChoice::DoughnutChart(_)]
+  ) {
+    return None;
+  }
+  let effects = xlsx_chart_area_effects(
+    space,
+    &XlsxImageEffectColorResolver {
+      import,
+      image_resources: &drawing.image_resources,
+      chart_resource: Some(resource),
+      placeholder_color: None,
+    },
+  )?;
+  common::drawingml_image_effects::container_output_bounds(&effects, width, height)
+}
+
+fn xlsx_chart_has_rounded_corners(import: &ExcelImport, chart: &c::ChartSpace) -> bool {
+  if chart.rounded_corners.is_none() {
+    return !import.legacy_chart_paint_defaults;
+  }
+  shared_chart::chart_has_rounded_corners(chart, shared_chart::ChartHostApplication::Spreadsheet)
+}
+
+fn worksheet_pie_3d_frame_outline(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+) -> Option<(common::Stroke<'static>, bool)> {
+  let resource = drawing.chart_for_anchor(anchor)?;
+  let chart = resource.chart_space.as_deref()?;
+  if !chart.chart.plot_area.plot_area_choice1.iter().any(
+    |kind| matches!(kind, c::PlotAreaChoice::Pie3DChart(pie) if !pie.pie_chart_series.is_empty()),
+  ) {
+    return None;
+  }
+  let common::ShapeStyleValue::Paint(stroke) =
+    embedded_pie_3d_chart_area_style(import, resource, chart).stroke
+  else {
+    return None;
+  };
+  if stroke.width.0 <= 0.0
+    || stroke.alignment == Some(common::StrokeAlignment::Inside)
+    || (stroke.color.a == 0 && stroke.pattern.is_none() && stroke.gradient.is_none())
+  {
+    return None;
+  }
+  let rounded = xlsx_chart_has_rounded_corners(import, chart);
+  Some((stroke, rounded))
+}
+
+fn lower_chart_frame_outline(
+  scale: ChartPrintScale,
+  rect: CellRect,
+  page_clip: CellRect,
+  (stroke, rounded): (common::Stroke<'static>, bool),
+) -> Vec<PageItem> {
+  let mut outline = crate::pptx::chart::lower_chart_area(
+    scale.frame(rect),
+    &common::ShapeStyle {
+      fill: common::ShapeStyleValue::NoPaint,
+      stroke: common::ShapeStyleValue::Paint(stroke),
+    },
+    rounded,
+  );
+  let clip = scale.chart_rect(page_clip);
+  outline.retain(|item| {
+    let PageItem::Path(path) = item else {
+      return false;
+    };
+    let Some(bounds) = path
+      .stroke
+      .as_ref()
+      .and_then(|stroke| common::drawingml_stroke::path_stroke_bounds(path, stroke))
+    else {
+      return false;
+    };
+    rect_intersects_clip(
+      bounds.origin.x.0,
+      bounds.origin.y.0,
+      bounds.origin.x.0 + bounds.size.width.0,
+      bounds.origin.y.0 + bounds.size.height.0,
+      clip,
+    )
+  });
+  scale.compose(outline, None)
+}
+
+fn push_drawing_chart_link(
+  items: &mut Vec<PageItem>,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+  rect: CellRect,
+  clip: CellRect,
+) {
+  let Some(url) = drawing_object_hyperlink_url(drawing, &anchor.object) else {
+    return;
+  };
+  let left = rect.x_pt.max(clip.x_pt);
+  let top = rect.y_pt.max(clip.y_pt);
+  let right = (rect.x_pt + rect.width_pt).min(clip.x_pt + clip.width_pt);
+  let bottom = (rect.y_pt + rect.height_pt).min(clip.y_pt + clip.height_pt);
+  if right > left && bottom > top {
+    items.push(PageItem::LinkArea(LinkAreaItem {
+      x_pt: left,
+      y_pt: top,
+      width_pt: right - left,
+      height_pt: bottom - top,
+      hyperlink_url: url.into_owned(),
+    }));
+  }
+}
+
 fn lower_drawing_chart(
   import: &ExcelImport,
   drawing: &super::drawing::DrawingResourceCatalog,
   anchor: &super::drawing::DrawingAnchorModel,
-  rect: CellRect,
-  page_clip_rect: CellRect,
-  drawing_scale: f32,
-  chartsheet: bool,
+  geometry: DrawingAnchorPageGeometry,
 ) -> Option<Vec<PageItem>> {
-  if anchor.object.kind != super::drawing::DrawingObjectKind::GraphicFrame {
-    return None;
+  let resource = drawing.chart_for_anchor(anchor)?;
+  let mut items =
+    lower_drawing_chart_content(import, drawing, anchor, geometry, resource).unwrap_or_default();
+  let frame = geometry.drawing_rect;
+  let page = geometry.page_clip_rect;
+  let clip = intersect_cell_paint_rect(
+    frame,
+    common_rect(page.x_pt, page.y_pt, page.width_pt, page.height_pt),
+  );
+  if let Some(user_drawing) = &resource.user_shapes
+    && clip.width_pt > 0.0
+    && clip.height_pt > 0.0
+  {
+    let mut overlay = Vec::new();
+    let resources = (import, &user_drawing.resources);
+    let output = XlsxDrawingOutputProfile {
+      page_size: common::Size {
+        width: common::Pt(geometry.physical_page_rect.width_pt),
+        height: common::Pt(geometry.physical_page_rect.height_pt),
+      },
+      clip: common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt),
+      zoom_scale: geometry.zoom_scale,
+      raster_dpi: geometry.raster_dpi,
+      text_ink: None,
+      black_and_white: false,
+    };
+    let effect_source = XlsxShapeEffectSource::Chart(output);
+    for (anchor, object) in &user_drawing.anchors {
+      if object.hidden {
+        continue;
+      }
+      let Some(bounds) = anchor.bounds(
+        (f64::from(frame.width_pt), f64::from(frame.height_pt)),
+        f64::from(units::emu_to_points_f32(geometry.zoom_scale)),
+      ) else {
+        continue;
+      };
+      let (x_pt, y_pt, width_pt, height_pt) = excel_unrotated_anchor_rect(
+        (
+          frame.x_pt + bounds.x0 as f32,
+          frame.y_pt + bounds.y0 as f32,
+          bounds.width() as f32,
+          bounds.height() as f32,
+        ),
+        object.rotation_deg,
+      );
+      let rect = CellRect {
+        x_pt,
+        y_pt,
+        width_pt,
+        height_pt,
+      };
+      if object.kind == super::drawing::DrawingObjectKind::Picture {
+        push_transformed_drawing_image(
+          resources,
+          &mut overlay,
+          object,
+          rect,
+          Affine::IDENTITY,
+          output,
+        );
+        continue;
+      }
+      if object.kind == super::drawing::DrawingObjectKind::GroupShape {
+        push_group_shape_items(
+          resources,
+          &mut overlay,
+          object,
+          rect,
+          Affine::IDENTITY,
+          None,
+          (effect_source, output.clip),
+        );
+        push_group_text_items(
+          resources,
+          &mut overlay,
+          object,
+          rect,
+          Affine::IDENTITY,
+          geometry.zoom_scale,
+          true,
+        );
+        continue;
+      }
+      push_drawing_object_shape(
+        resources,
+        &mut overlay,
+        object,
+        rect,
+        Affine::IDENTITY,
+        None,
+        effect_source,
+      );
+      push_drawing_object_text(
+        resources,
+        &mut overlay,
+        object,
+        rect,
+        geometry.zoom_scale,
+        true,
+        None,
+      );
+    }
+    if !overlay.is_empty() {
+      items.push(PageItem::Group {
+        clip: Some(common::GroupClip::Rect(output.clip)),
+        mask: None,
+        transform: None,
+        blend_mode: common::BlendMode::Normal,
+        opacity: 1.0,
+        items: overlay,
+      });
+    }
   }
-  let relationship_id = anchor.object.relationship_id.as_deref()?;
-  let resource = drawing
-    .charts
-    .iter()
-    .chain(drawing.extended_charts.iter())
-    .find(|chart| chart.relationship_id.as_deref() == Some(relationship_id))?;
+  (!items.is_empty()).then_some(items)
+}
+
+fn lower_drawing_chart_content(
+  import: &ExcelImport,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+  geometry: DrawingAnchorPageGeometry,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> Option<Vec<PageItem>> {
+  let DrawingAnchorPageGeometry {
+    drawing_rect: rect,
+    page_transform,
+    page_clip_rect,
+    zoom_scale: drawing_scale,
+    raster_dpi,
+    chartsheet,
+    ..
+  } = geometry;
+  let raster_dpi = raster_dpi as f32;
+  let [_, _, _, _, page_x, page_y] = page_transform.0.as_coeffs();
+  let worksheet_origin =
+    |scale: ChartPrintScale| [page_x / f64::from(scale.0), page_y / f64::from(scale.0)];
+  let worksheet_pattern_offset =
+    |scale: ChartPrintScale| common_point(page_x as f32 / scale.0, page_y as f32 / scale.0);
   if let Some(chart_space) = resource.extended_chart_space.as_deref() {
     let text_clip_slack = if crate::render::chartex::is_histogram_chart_space(chart_space) {
       CHARTEX_HISTOGRAM_TEXT_CLIP_SLACK
@@ -11200,12 +15834,19 @@ fn lower_drawing_chart(
   }
   let chart_space = resource.chart_space.as_deref()?;
   let chart_style = xlsx_chart_style_id(chart_space);
+  let ui_language = import.styles.output_ui_language();
+  let japanese_title = ui_language.split('-').next() == Some("ja");
+  let automatic_title = shared_chart::automatic_chart_title(Some(ui_language));
+  let apply_generated_title_font =
+    |style: &mut TextStyle, title: Option<&shared_chart::ChartTitleText>| {
+      if japanese_title && matches!(title, Some(shared_chart::ChartTitleText::Automatic)) {
+        style.language = Some(Arc::from(ui_language));
+        apply_xlsx_drawing_theme_east_asian_font(style, None, import);
+      }
+    };
 
   if !shared_chart::has_series(chart_space) {
-    // Office's tdf107586 PDF contains the chart-area fill and border only.
-    // A title without any series must not become generic drawing text when
-    // the data-bearing chart model returns None. Authored empty series are
-    // distinct from absent series and continue through the ordinary path.
+    // Office retains the area of a chart without series.
     let style = xlsx_shape_style(
       chart_space.shape_properties.as_deref(),
       import,
@@ -11253,160 +15894,92 @@ fn lower_drawing_chart(
       DEFAULT_CHART_TEXT_CLIP_SLACK,
       &[],
     );
-    if let Some(hyperlink_url) = drawing_object_hyperlink_url(drawing, &anchor.object) {
-      let left = rect.x_pt.max(page_clip_rect.x_pt);
-      let top = rect.y_pt.max(page_clip_rect.y_pt);
-      let right = (rect.x_pt + rect.width_pt).min(page_clip_rect.x_pt + page_clip_rect.width_pt);
-      let bottom = (rect.y_pt + rect.height_pt).min(page_clip_rect.y_pt + page_clip_rect.height_pt);
-      if right > left && bottom > top {
-        items.push(PageItem::LinkArea(LinkAreaItem {
-          x_pt: left,
-          y_pt: top,
-          width_pt: right - left,
-          height_pt: bottom - top,
-          hyperlink_url: hyperlink_url.into_owned(),
-        }));
-      }
+    if chart_space
+      .pivot_source
+      .as_deref()
+      .is_some_and(|source| super::pivot::pivot_chart_has_no_assigned_fields(import, source))
+    {
+      pivot_chart::push_empty_chart_labels(
+        &mut items,
+        import,
+        anchor.object.name.as_deref(),
+        rect,
+        page_clip_rect,
+        drawing_scale,
+      );
     }
+    push_drawing_chart_link(&mut items, drawing, anchor, rect, page_clip_rect);
     return Some(items);
   }
 
-  if let Some(mut chart) = shared_chart::pie_chart_model(chart_space) {
-    if chart_space.chart.title.is_none()
-      && matches!(chart.title, Some(shared_chart::ChartTitleText::Automatic))
-    {
-      chart.title = None;
-    }
-    if chart.title.is_none() && excel_empty_automatic_title_is_visible(chart_space) {
-      // ChartSpaceConverter::convertFromModel keeps an authored empty title
-      // container when autoTitleDeleted is false. A real series title was
-      // already promoted by pie_chart_model; when none exists, Office/Calc
-      // materialize the localized generic chart-title resource instead.
-      chart.title = Some(shared_chart::ChartTitleText::Automatic);
-    }
-    let mut title_style = import.styles.default_chart_text_style();
-    title_style.font_size_pt = 14.0;
-    title_style.bold = true;
-    let mut label_style = import.styles.default_chart_text_style();
-    label_style.font_size_pt = 10.0;
-    if let Some(typeface) = xlsx_chart_latin_typeface(chart_space) {
-      let typeface = Arc::from(import.styles.resolve_drawingml_theme_font(typeface));
-      title_style.font_family = Some(Arc::clone(&typeface));
-      label_style.font_family = Some(typeface);
-    }
-    if let Some(properties) = chart_space.text_properties.as_deref() {
-      apply_xlsx_chart_text_properties(&mut title_style, properties, import);
-      apply_xlsx_chart_text_properties(&mut label_style, properties, import);
-    }
-    if let Some(properties) = chart_space
-      .chart
-      .title
-      .as_deref()
-      .and_then(|title| title.text_properties.as_deref())
-    {
-      apply_xlsx_chart_text_properties(&mut title_style, properties, import);
-    }
-    if let Some(title) = chart_space.chart.title.as_deref() {
-      apply_xlsx_chart_rich_title_properties(&mut title_style, title, import);
-    }
-    let mut legend_label_style = label_style.clone();
-    if let Some(properties) = chart_space
-      .chart
-      .legend
-      .as_deref()
-      .and_then(|legend| legend.text_properties.as_deref())
-    {
-      apply_xlsx_chart_text_properties(&mut legend_label_style, properties, import);
-    }
-    let mut data_label_style = label_style;
-    if let Some(properties) = chart.data_label_text_properties {
-      apply_xlsx_chart_text_properties(&mut data_label_style, properties, import);
-    }
-    let point_colors: Vec<RgbColor> = (0..chart.values.len())
-      .map(|index| {
+  let label_cell_text = |formula: &str, count| chart_label_cell_text(import, formula, count);
+  let chart_options = shared_chart::ChartModelOptions {
+    host: shared_chart::ChartHostApplication::Spreadsheet,
+    ui_language: Some(ui_language),
+    format_locale: import.styles.output_format_locale(),
+    legacy_excel_defaults: import.legacy_chart_paint_defaults,
+    label_cell_text: Some(&label_cell_text),
+  };
+  let radial_options = shared_chart::ChartModelOptions {
+    ui_language: None,
+    legacy_excel_defaults: import.excel_2007_chart_defaults,
+    ..chart_options
+  };
+  if let Some(mut chart) = shared_chart::pie_chart_model_with_options(chart_space, radial_options) {
+    chart.rounded_corners = xlsx_chart_has_rounded_corners(import, chart_space);
+    let overlays: Vec<_> =
+      shared_chart::worksheet_radial_overlays(chart_space, radial_options).collect();
+    let combined_radial = overlays.iter().any(|overlay| overlay.kind != chart.kind);
+    let doughnut = chart.kind == shared_chart::RadialChartKind::Doughnut && !combined_radial;
+    let embedded_pie_3d = !chartsheet && chart.kind == shared_chart::RadialChartKind::Pie3D;
+    let radial_host = if chartsheet {
+      RadialLayoutHost::Chartsheet
+    } else {
+      RadialLayoutHost::Worksheet
+    };
+    let automatic_pie =
+      excel_chart::uses_automatic_radial_layout(&chart, combined_radial, radial_host);
+    let manual_planar_pie =
+      !chartsheet && excel_chart::uses_manual_planar_pie_layout(&chart, combined_radial);
+    let excel_pie_3d = excel_chart::uses_pie_3d_layout(&chart);
+    // Linked chart styles supply paint while worksheet radial charts share
+    // the automatic plot and legend bands.
+    let linked_radial_layout =
+      !chartsheet && resource.styles > 0 && automatic_pie && !combined_radial;
+    let excel_radial_layout = (chartsheet
+      || embedded_pie_3d
+      || manual_planar_pie
+      || resource.styles == 0
+      || linked_radial_layout)
+      .then_some(radial_host);
+    let automatic_radial_layout = excel_radial_layout.is_some() && automatic_pie;
+    let worksheet_radial_layout =
+      automatic_radial_layout && excel_radial_layout == Some(RadialLayoutHost::Worksheet);
+    let worksheet_doughnut_layout = worksheet_radial_layout && doughnut;
+    let worksheet_fitted_labels = worksheet_radial_layout
+      && !combined_radial
+      && chart.kind == shared_chart::RadialChartKind::Pie
+      && excel_chart::reserves_radial_label_space(&chart);
+    let classic_radial_paint = worksheet_radial_layout && !linked_radial_layout;
+    let classic_pie_label_typeface = (!chartsheet
+      && !combined_radial
+      && chart.kind == shared_chart::RadialChartKind::Pie
+      && resource.styles == 0
+      && !resource.has_theme_override)
+      .then(|| {
         chart
-          .data_point_fills
-          .iter()
-          .find(|fill| fill.index as usize == index)
-          .and_then(|fill| xlsx_chart_solid_fill_color(fill.fill, import, resource))
-          .or_else(|| {
-            chart
-              .series_solid_fill
-              .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
-          })
-          .or_else(|| {
-            let (formatting_index, maximum_formatting_index) = if chart.vary_colors {
-              (index, chart.values.len().saturating_sub(1))
-            } else {
-              (
-                chart.series_formatting_index,
-                chart.maximum_series_formatting_index,
-              )
-            };
-            xlsx_automatic_chart_color(
-              chart_space,
-              import,
-              resource,
-              chart_style.unwrap_or(2),
-              formatting_index,
-              maximum_formatting_index,
-            )
-          })
-          .unwrap_or_default()
-      })
-      .collect();
-    let inherited_point_style = xlsx_chart_shape_style(
-      chart.series_shape_properties,
-      import,
-      resource,
-      common::ShapeStyle::default(),
-    );
-    let point_styles = (0..chart.values.len())
-      .map(|index| {
-        let automatic_fill = xlsx_automatic_chart_fill_style(
-          import,
-          resource,
-          chart_style.unwrap_or(2),
-          chart.kind == shared_chart::RadialChartKind::Pie3D,
-          point_colors[index],
-        );
-        let inherited_fill = inherited_point_style
-          .fill
-          .resolve_over(&automatic_fill)
-          .clone();
-        chart
-          .data_points
-          .iter()
-          .find(|point| usize::try_from(point.index.val).ok() == Some(index))
-          .map(|point| {
-            xlsx_chart_shape_style(
-              point.chart_shape_properties.as_deref(),
-              import,
-              resource,
-              common::ShapeStyle {
-                fill: inherited_fill.clone(),
-                stroke: inherited_point_style.stroke.clone(),
-              },
-            )
-          })
-          .unwrap_or_else(|| common::ShapeStyle {
-            fill: inherited_fill,
-            stroke: inherited_point_style.stroke.clone(),
-          })
-      })
-      .collect();
-    let data_label_fill_colors = chart
-      .data_labels
-      .iter()
-      .map(|label| {
-        label
-          .shape_properties
-          .and_then(shared_chart::chart_shape_solid_fill)
-          .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
-      })
-      .collect();
-    let (data_label_styles, data_label_rich_text_styles) =
-      xlsx_chart_data_label_host_styles(&chart.data_labels, &data_label_style, import);
+          .data_label_text_properties
+          .and_then(chart_text_properties_latin_typeface)
+          .or_else(|| xlsx_chart_latin_typeface(chart_space))
+          .unwrap_or("+mn-lt")
+      });
+    let print_scaled = embedded_pie_3d
+      || manual_planar_pie
+      || linked_radial_layout
+      || (!chartsheet && (combined_radial || doughnut));
+    let chart_scale = ChartPrintScale(if print_scaled { drawing_scale } else { 1.0 });
+    let frame = chart_scale.frame(rect);
+    let chart_clip = chart_scale.chart_rect(page_clip_rect);
     let chart_effect_resolver = XlsxImageEffectColorResolver {
       import,
       image_resources: &drawing.image_resources,
@@ -11416,29 +15989,300 @@ fn lower_drawing_chart(
         transformations: Vec::new(),
       })),
     };
-    let theme_effects = shared_chart::chart_shape_effects_from_theme_style(
-      shared_chart::automatic_chart_data_point_effect_style_index(chart_style.unwrap_or(2))
-        .and_then(|index| xlsx_chart_effect_style_source(resource, import, index)),
-      &chart_effect_resolver,
-    );
-    let effects = shared_chart::radial_chart_effects(
-      &chart,
-      theme_effects,
-      &chart_effect_resolver,
-      shared_chart::ChartHostApplication::Spreadsheet,
-    );
-    let mut items = lower_radial_chart(
-      ChartFrame {
-        x_pt: rect.x_pt,
-        y_pt: rect.y_pt,
-        width_pt: rect.width_pt,
-        height_pt: rect.height_pt,
-      },
-      &chart,
-      shared_chart::automatic_chart_title(Some(import.styles.output_ui_language())),
-      &RadialChartStyle {
+    let title_decoration = if doughnut || manual_planar_pie {
+      let title = chart_space
+        .chart
+        .title
+        .as_deref()
+        .and_then(|title| title.chart_shape_properties.as_deref());
+      xlsx_chart_box_style(title, import, resource, &chart_effect_resolver, doughnut)
+    } else {
+      ChartBoxStyle::default()
+    };
+    let decoration = RadialChartDecoration {
+      title: title_decoration,
+      area_effects: (doughnut || embedded_pie_3d)
+        .then(|| xlsx_chart_area_effects(chart_space, &chart_effect_resolver))
+        .flatten(),
+      flat_area_scene: embedded_pie_3d
+        && chart_space
+          .shape_properties
+          .as_deref()
+          .is_some_and(has_flat_chart_area_scene),
+    };
+    let build_style = |chart: &mut shared_chart::PieChartModel<'_>| {
+      if (automatic_radial_layout || excel_pie_3d)
+        && matches!(chart.title, Some(shared_chart::ChartTitleText::Explicit(_)))
+        && let Some(text) = shared_chart::chart_title_rich_text(chart_space.chart.title.as_deref())
+          .and_then(shared_chart::chart_title_with_line_breaks)
+      {
+        chart.title = Some(shared_chart::ChartTitleText::Explicit(text));
+      }
+      let mut title_style = import.styles.default_chart_text_style();
+      apply_generated_title_font(&mut title_style, chart.title.as_ref());
+      title_style.font_size_pt = if worksheet_radial_layout
+        || excel_pie_3d
+        || (chartsheet && chart.kind == shared_chart::RadialChartKind::Pie)
+      {
+        18.0
+      } else {
+        14.0
+      };
+      title_style.bold = true;
+      let mut label_style = import.styles.default_chart_text_style();
+      label_style.font_size_pt = 10.0;
+      let classic_style = chart_style.unwrap_or(2);
+      let dark_radial_style =
+        (classic_radial_paint || chartsheet) && (41..=48).contains(&classic_style);
+      if worksheet_radial_layout {
+        label_style.kerning_minimum_size_pt = Some(f32::INFINITY);
+      }
+      if dark_radial_style {
+        let color = xlsx_classic_chart_light_text(import, resource);
+        label_style.color = color;
+        title_style.color = color;
+      }
+      if let Some(typeface) = xlsx_chart_latin_typeface(chart_space) {
+        let typeface = Arc::from(import.styles.resolve_drawingml_theme_font(typeface));
+        title_style.font_family = Some(Arc::clone(&typeface));
+        label_style.font_family = Some(typeface);
+      }
+      if let Some(properties) = chart_space.text_properties.as_deref() {
+        apply_xlsx_chart_text_properties(&mut title_style, properties, import);
+        apply_xlsx_chart_text_properties(&mut label_style, properties, import);
+      }
+      if let Some(properties) = chart_space
+        .chart
+        .title
+        .as_deref()
+        .and_then(|title| title.text_properties.as_deref())
+      {
+        apply_xlsx_chart_text_properties(&mut title_style, properties, import);
+      }
+      if let Some(title) = chart_space.chart.title.as_deref() {
+        apply_xlsx_chart_rich_title_properties(&mut title_style, title, import);
+      }
+      let mut legend_label_style = label_style.clone();
+      if excel_pie_3d {
+        legend_label_style.kerning_minimum_size_pt = Some(f32::INFINITY);
+        legend_label_style.ligatures.get_or_insert_default();
+      }
+      if let Some(properties) = chart_space
+        .chart
+        .legend
+        .as_deref()
+        .and_then(|legend| legend.text_properties.as_deref())
+      {
+        if doughnut && let Some(properties) = chart_default_run_properties(properties).next() {
+          apply_xlsx_drawing_default_run_properties(&mut legend_label_style, properties, import);
+        } else {
+          apply_xlsx_chart_text_properties(&mut legend_label_style, properties, import);
+        }
+      }
+      let mut data_label_style = label_style;
+      if excel_pie_3d {
+        data_label_style.kerning_minimum_size_pt = Some(f32::INFINITY);
+        data_label_style.ligatures.get_or_insert_default();
+      }
+      if let Some(properties) = chart.data_label_text_properties {
+        apply_xlsx_chart_text_properties(&mut data_label_style, properties, import);
+      }
+      let point_colors: Vec<RgbColor> = (0..chart.values.len())
+        .map(|index| {
+          chart
+            .data_point_fills
+            .iter()
+            .find(|fill| fill.index as usize == index)
+            .and_then(|fill| xlsx_chart_solid_fill_color(fill.fill, import, resource))
+            .or_else(|| {
+              chart
+                .series_solid_fill
+                .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
+            })
+            .or_else(|| {
+              let (formatting_index, color_range) = if chart.vary_colors {
+                let count = chart.values.len();
+                let range = if classic_radial_paint || doughnut || embedded_pie_3d {
+                  AutomaticChartColorRange::WorksheetFormattingSlots(count)
+                } else {
+                  AutomaticChartColorRange::IndicesThrough(count.saturating_sub(1))
+                };
+                (index, range)
+              } else {
+                (
+                  chart.series_formatting_index,
+                  AutomaticChartColorRange::IndicesThrough(chart.maximum_series_formatting_index),
+                )
+              };
+              xlsx_automatic_chart_color(
+                chart_space,
+                import,
+                resource,
+                classic_style,
+                formatting_index,
+                color_range,
+              )
+            })
+            .unwrap_or_default()
+        })
+        .collect();
+      let light_separator = (9..=16).contains(&classic_style);
+      let point_outline = (classic_radial_paint && light_separator)
+        .then(|| xlsx_chart_scheme_rgb(a::SchemeColorValues::Dark1, Some(5_000), import, resource))
+        .flatten()
+        .map(|color| (color, 0.75));
+      let mut point_fallback = solid_chart_shape_style(None, point_outline);
+      if chartsheet && excel_pie_3d && resource.styles == 0 && light_separator {
+        // ECMA-376 §21.2.3.46 uses the subtle line with the light theme color
+        // as the placeholder for 3-D points in classic styles 9 through 16.
+        point_fallback.stroke = xlsx_chart_subtle_stroke(
+          import,
+          resource,
+          &xlsx_chart_tinted_scheme_color(a::SchemeColorValues::Light1, None),
+        );
+      }
+      if import.excel_2007_chart_defaults
+        && chart.kind == shared_chart::RadialChartKind::Pie
+        && !chart.vary_colors
+        && point_outline.is_none()
+      {
+        // Excel 2007's single-color pie keeps the fill continuous between
+        // slices. An explicit series or point outline still overrides it.
+        point_fallback.stroke = common::ShapeStyleValue::NoPaint;
+      }
+      let inherited_point_style = xlsx_chart_shape_style(
+        chart.series_shape_properties,
+        import,
+        resource,
+        point_fallback,
+      );
+      let point_styles = (0..chart.values.len())
+        .map(|index| {
+          let automatic_fill = xlsx_automatic_chart_fill_style(
+            import,
+            resource,
+            classic_style,
+            chart.kind == shared_chart::RadialChartKind::Pie3D,
+            point_colors[index],
+          );
+          let inherited_fill = inherited_point_style
+            .fill
+            .resolve_over(&automatic_fill)
+            .clone();
+          chart
+            .data_points
+            .iter()
+            .find(|point| usize::try_from(point.index.val).ok() == Some(index))
+            .map(|point| {
+              xlsx_chart_shape_style(
+                point.chart_shape_properties.as_deref(),
+                import,
+                resource,
+                common::ShapeStyle {
+                  fill: inherited_fill.clone(),
+                  stroke: inherited_point_style.stroke.clone(),
+                },
+              )
+            })
+            .unwrap_or_else(|| common::ShapeStyle {
+              fill: inherited_fill,
+              stroke: inherited_point_style.stroke.clone(),
+            })
+        })
+        .collect();
+      let (data_label_shape_styles, data_label_fill_colors) =
+        if manual_planar_pie || worksheet_doughnut_layout || worksheet_fitted_labels {
+          let styles = chart
+            .data_labels
+            .iter()
+            .map(|label| {
+              label.shape_properties.map(|properties| {
+                xlsx_chart_shape_style(
+                  Some(properties),
+                  import,
+                  resource,
+                  common::ShapeStyle::default(),
+                )
+              })
+            })
+            .collect();
+          (styles, Vec::new())
+        } else {
+          let colors = chart
+            .data_labels
+            .iter()
+            .map(|label| {
+              label
+                .shape_properties
+                .and_then(shared_chart::chart_shape_solid_fill)
+                .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
+            })
+            .collect();
+          (Vec::new(), colors)
+        };
+      let (mut data_label_styles, mut data_label_rich_text_styles) =
+        xlsx_chart_data_label_host_styles(
+          &chart.data_labels,
+          &data_label_style,
+          classic_pie_label_typeface,
+          import,
+        );
+      if embedded_pie_3d || excel_pie_3d || doughnut || manual_planar_pie || worksheet_fitted_labels
+      {
+        // Excel lays out the embedded chart with nominal printer fonts, then
+        // applies the worksheet print factor. At 85%, the 16pt title starts
+        // with a 133-dot character height at 600 DPI, which prints at 13.566pt
+        // before the PDF coordinate snap.
+        if !worksheet_doughnut_layout {
+          super::text::scale_text_style_for_fixed_output(&mut title_style, 1.0);
+        }
+        legend_label_style.drawingml_nominal_font_size_pt = Some(legend_label_style.font_size_pt);
+        super::text::scale_text_style_for_fixed_output(&mut legend_label_style, 1.0);
+        for style in std::iter::once(&mut data_label_style)
+          .chain(data_label_styles.iter_mut().flatten())
+          .chain(data_label_rich_text_styles.iter_mut().flatten())
+        {
+          style.drawingml_nominal_font_size_pt = Some(style.font_size_pt);
+          if !worksheet_doughnut_layout {
+            super::text::scale_text_style_for_fixed_output(style, 1.0);
+          }
+        }
+      }
+      let theme_effects = shared_chart::chart_shape_effects_from_theme_style(
+        shared_chart::automatic_chart_data_point_effect_style_index(classic_style)
+          .and_then(|index| xlsx_chart_effect_style_source(resource, import, index)),
+        &chart_effect_resolver,
+      );
+      let effects = shared_chart::radial_chart_effects(
+        chart,
+        theme_effects,
+        &chart_effect_resolver,
+        shared_chart::ChartHostApplication::Spreadsheet,
+      );
+      RadialChartStyle {
         layout_profile: ChartLayoutProfile::Excel,
-        fixed_output_raster_dpi: crate::units::OFFICE_FIXED_OUTPUT_RASTER_DPI,
+        excel_radial_layout,
+        presentation_surface_page: None,
+        fixed_output_raster_dpi: raster_dpi,
+        worksheet_pattern_offset: Some(worksheet_pattern_offset(chart_scale)),
+        worksheet_print: (embedded_pie_3d || excel_pie_3d || doughnut).then_some(
+          WorksheetChartPrint {
+            page_size: [
+              geometry.physical_page_rect.width_pt,
+              geometry.physical_page_rect.height_pt,
+            ],
+            samples: ExcelChartPrintSamples::for_chart(chartsheet, excel_pie_3d, frame),
+            lossless_scene: false,
+            page_clip: excel_pie_3d.then_some(common_rect(
+              chart_clip.x_pt,
+              chart_clip.y_pt,
+              chart_clip.width_pt,
+              chart_clip.height_pt,
+            )),
+            sheet_origin: worksheet_origin(chart_scale),
+            scale: chart_scale.0,
+          },
+        ),
         title: title_style,
         legend: legend_label_style,
         data_label: data_label_style,
@@ -11452,7 +16296,7 @@ fn lower_drawing_chart(
         pie_3d_shadow_support: effects.shadow_support,
         split_connector: None,
         data_label_fill_colors,
-        data_label_shape_styles: Vec::new(),
+        data_label_shape_styles,
         data_label_image_effects: Vec::new(),
         leader_line_style: xlsx_chart_shape_style(
           chart.leader_line_shape_properties,
@@ -11460,123 +16304,336 @@ fn lower_drawing_chart(
           resource,
           common::ShapeStyle::default(),
         ),
-        legend_frame_style: xlsx_chart_shape_style(
-          chart_space
-            .chart
-            .legend
-            .as_deref()
-            .and_then(|legend| legend.chart_shape_properties.as_deref()),
+        legend_frame_style: xlsx_legend_frame(
+          chart_space,
           import,
           resource,
-          common::ShapeStyle::default(),
+          &chart_effect_resolver,
+          doughnut,
         ),
-        chart_area_style: xlsx_shape_style(
-          chart_space.shape_properties.as_deref(),
-          import,
-          resource,
-          common::ShapeStyle::default(),
-        ),
+        chart_area_style: if embedded_pie_3d {
+          embedded_pie_3d_chart_area_style(import, resource, chart_space)
+        } else {
+          xlsx_shape_style(
+            chart_space.shape_properties.as_deref(),
+            import,
+            resource,
+            if classic_radial_paint || dark_radial_style {
+              let color = xlsx_chart_scheme_rgb(
+                xlsx_classic_chart_background_role(classic_style),
+                None,
+                import,
+                resource,
+              );
+              solid_chart_shape_style(
+                color,
+                (!dark_radial_style).then_some((XLSX_CLASSIC_CHART_BORDER, 0.75)),
+              )
+            } else {
+              common::ShapeStyle::default()
+            },
+          )
+        },
         plot_area_style: xlsx_shape_style(
           chart_space.chart.plot_area.shape_properties.as_deref(),
           import,
           resource,
           common::ShapeStyle::default(),
         ),
-      },
+      }
+    };
+    let style = build_style(&mut chart);
+    let overlays: Vec<_> = overlays
+      .into_iter()
+      .map(|mut chart| {
+        let style = build_style(&mut chart);
+        (chart, style)
+      })
+      .collect();
+    let mut items = lower_radial_chart_with_overlays(
+      frame,
+      &chart,
+      automatic_title,
+      &style,
+      &overlays,
+      &decoration,
     );
     resolve_xlsx_chart_background_image(import, resource, &mut items);
     if !items.is_empty() {
       let mut metrics = TextMetrics::new();
       clip_chart_items_to_rect(
         &mut items,
-        page_clip_rect,
+        chart_clip,
         &mut metrics,
-        DEFAULT_CHART_TEXT_CLIP_SLACK,
+        ChartTextClipSlack {
+          clip_vertically: excel_pie_3d,
+          ..DEFAULT_CHART_TEXT_CLIP_SLACK
+        },
         &[],
       );
-      if let Some(hyperlink_url) = drawing_object_hyperlink_url(drawing, &anchor.object) {
-        let left = rect.x_pt.max(page_clip_rect.x_pt);
-        let top = rect.y_pt.max(page_clip_rect.y_pt);
-        let right = (rect.x_pt + rect.width_pt).min(page_clip_rect.x_pt + page_clip_rect.width_pt);
-        let bottom =
-          (rect.y_pt + rect.height_pt).min(page_clip_rect.y_pt + page_clip_rect.height_pt);
-        if right > left && bottom > top {
-          items.push(PageItem::LinkArea(LinkAreaItem {
-            x_pt: left,
-            y_pt: top,
-            width_pt: right - left,
-            height_pt: bottom - top,
-            hyperlink_url: hyperlink_url.into_owned(),
-          }));
-        }
-      }
+      // The worksheet print clip keeps scaled chart text in the page stream.
+      let mut items = chart_scale.compose(
+        items,
+        (doughnut || embedded_pie_3d || worksheet_fitted_labels).then_some(page_clip_rect),
+      );
+      push_drawing_chart_link(&mut items, drawing, anchor, rect, page_clip_rect);
       return Some(items);
     }
   }
 
-  let mut chart = shared_chart::cartesian_chart_for_locales(
-    chart_space,
-    Some(import.styles.output_ui_language()),
-    import.styles.output_format_locale(),
-  )?;
-  let rect = if chart.date_axis.is_some()
-    && chart
-      .plot_layout
-      .is_some_and(|layout| layout.targets_inner_plot)
-  {
-    // The authored inner date-plot profile is resolved on Excel's worksheet
-    // drawing grid. Its graphic frame begins on the leading edge of the
-    // one-pixel gridline included by ECMA-376 Part 1 §18.3.1.13.
-    CellRect {
-      x_pt: rect.x_pt - units::POINTS_PER_CSS_PIXEL * drawing_scale,
-      ..rect
-    }
-  } else {
-    rect
-  };
-  let has_visible_empty_automatic_title = excel_empty_automatic_title_is_visible(chart_space);
-  if chart_space.chart.title.is_none()
-    && matches!(chart.title, Some(shared_chart::ChartTitleText::Automatic))
-  {
-    chart.title = None;
-  } else if chart.title.is_none()
-    && chart_space
-      .chart
-      .title
-      .as_deref()
-      .is_some_and(|title| title.chart_text.is_none())
-    && chart.series.len() == 1
+  let (mut chart, plot_groups) =
+    shared_chart::cartesian_chart_with_plot_groups(chart_space, chart_options)?;
+  chart.rounded_corners = xlsx_chart_has_rounded_corners(import, chart_space);
+  let radar_chart = chart
+    .series
+    .iter()
+    .all(|series| series.kind == shared_chart::ChartSeriesKind::Radar);
+  let automatic_scatter = crate::pptx::chart::excel_scatter::uses_automatic_layout(&chart);
+  let manual_scatter = crate::pptx::chart::excel_scatter::uses_manual_plot(&chart);
+  let combined_axis_sets =
+    crate::pptx::chart::excel_scatter::CategoryScatterAxisSets::from_chart(&chart);
+  let dual_scatter = automatic_scatter && chart.axis_sets.len() == 2;
+  let classic_scatter = automatic_scatter
+    && chart_style.is_none()
     && chart
       .series
-      .first()
-      .is_some_and(|series| series.has_explicit_name)
-  {
-    chart.title = chart
-      .series
-      .first()
-      .map(|series| shared_chart::ChartTitleText::Explicit(series.name.clone()));
-  } else if has_visible_empty_automatic_title && chart.title.is_none() {
-    chart.title = Some(shared_chart::ChartTitleText::Automatic);
-  }
+      .iter()
+      .all(|series| series.kind == shared_chart::ChartSeriesKind::Scatter);
+  let automatic_date_line = excel_date_line::uses_automatic_layout(&chart);
+  let chartsheet_columns = chartsheet && excel_chart::has_column_axes(&chart);
+  let manual_category_axes = chartsheet && excel_chart::has_manual_planar_category_axes(&chart);
+  let has_authored_automatic_title = chart_space
+    .chart
+    .title
+    .as_deref()
+    .is_some_and(|title| title.chart_text.is_none());
   // Excel supplies default series names independently of the title, data
   // range orientation, and chart style. Do not leak shared Row/Column labels
   // into unnamed series in the fixed-format output.
   apply_excel_automatic_series_names(&mut chart, Some(import.styles.output_ui_language()));
-  resolve_hidden_chart_values(import, chart_space, &mut chart);
+  resolve_chart_references(import, chart_space, &mut chart);
+  resolve_data_label_number_formats(import, &mut chart);
   apply_excel_chart_missing_value_treatment(chart_space, chart_style.is_some(), &mut chart);
   apply_excel_scatter_smoothing_default(chart_style.is_some(), &mut chart);
+  let worksheet_perspective = !chartsheet && excel_3d::uses_automatic_layout(&chart);
+  let category_3d = worksheet_3d::category_scene_kind(&chart, chartsheet).is_some();
+  let perspective_chartsheet_columns =
+    chartsheet && category_3d && chart.view_3d.is_some_and(|view| !view.right_angle_axes);
+  let parallel_chartsheet_columns =
+    category_3d && worksheet_3d::parallel_column_chartsheet(&chart, chartsheet);
+  let (scene_origin_x, scene_origin_y) = if parallel_chartsheet_columns {
+    // These chartsheets truncate the page translation to printer dots.
+    // The chart anchor retains its own physical offsets and dimensions.
+    let (x, y) = fixed_output_device::printer_page_origin(page_x as f32, page_y as f32);
+    (f64::from(x), f64::from(y))
+  } else {
+    (page_x, page_y)
+  };
+  let rect = CellRect {
+    x_pt: rect.x_pt + (scene_origin_x - page_x) as f32,
+    y_pt: rect.y_pt + (scene_origin_y - page_y) as f32,
+    ..rect
+  };
+  let worksheet_category_3d = !chartsheet && category_3d;
+  let worksheet_3d = worksheet_perspective || worksheet_category_3d;
+  let measured_3d = worksheet_perspective
+    || category_3d
+    || (chartsheet && excel_3d::uses_chartsheet_layout(&chart));
+  let chartsheet_date_combo = chartsheet && excel_date_line::uses_chartsheet_date_combo(&chart);
+  let worksheet_category_layout = if chartsheet {
+    chartsheet_date_combo.then_some(WorksheetCategoryLayout::DualValueAxes)
+  } else {
+    excel_chart::worksheet_category_layout(
+      &chart,
+      common_rect(
+        page_clip_rect.x_pt,
+        page_clip_rect.y_pt,
+        page_clip_rect.width_pt,
+        page_clip_rect.height_pt,
+      ),
+      resource.styles == 0 && chart_style.unwrap_or(2) == 2,
+    )
+    .filter(|layout| {
+      matches!(
+        layout,
+        WorksheetCategoryLayout::Line
+          | WorksheetCategoryLayout::Columns
+          | WorksheetCategoryLayout::Bars { .. }
+          | WorksheetCategoryLayout::DualValueAxes
+      ) || chart.title.is_none()
+        || resource.styles == 0
+    })
+  };
+  let embedded_area = matches!(
+    worksheet_category_layout,
+    Some(WorksheetCategoryLayout::Area { .. })
+  );
+  let embedded_columns = worksheet_category_layout == Some(WorksheetCategoryLayout::Columns);
+  let classic_worksheet_line =
+    worksheet_category_layout == Some(WorksheetCategoryLayout::ClassicLine);
+  let worksheet_line_bands =
+    worksheet_category_layout.is_some_and(|layout| layout.measures_line_bands(&chart));
+  let worksheet_line_data_table =
+    worksheet_category_layout == Some(WorksheetCategoryLayout::LineDataTable);
+  let worksheet_data_table =
+    worksheet_category_layout.is_some_and(WorksheetCategoryLayout::has_data_table_bands);
+  let embedded_bars = matches!(
+    worksheet_category_layout,
+    Some(WorksheetCategoryLayout::Bars { .. })
+  );
+  let embedded_dual_axes =
+    worksheet_category_layout == Some(WorksheetCategoryLayout::DualValueAxes);
+  let embedded_pivot_chart = matches!(
+    worksheet_category_layout,
+    Some(WorksheetCategoryLayout::PivotColumns { .. } | WorksheetCategoryLayout::PivotBars { .. })
+  );
+  if embedded_pivot_chart {
+    super::pivot::localize_pivot_chart_empty_members(
+      import,
+      &mut chart,
+      chart_space
+        .editing_language
+        .as_ref()
+        .map(|language| language.val.as_str()),
+    );
+  }
+  // Excel measures these embedded charts before composing the worksheet
+  // print factor with their finished geometry and fonts.
+  let legacy_inner_category_layout = !chartsheet
+    && import.excel_2007_chart_defaults
+    && excel_chart::has_manual_inner_category_layout(&chart);
+  let composed_category_chart = legacy_inner_category_layout
+    || classic_worksheet_line
+    || worksheet_line_bands
+    || worksheet_data_table
+    || embedded_columns
+    || embedded_bars
+    || worksheet_3d;
+  let chart_scale = ChartPrintScale(
+    if automatic_scatter
+      || automatic_date_line
+      || embedded_pivot_chart
+      || composed_category_chart
+      || embedded_dual_axes
+    {
+      drawing_scale
+    } else {
+      1.0
+    },
+  );
+  let drawing_scale = drawing_scale / chart_scale.0;
+  let worksheet_category_layout = if embedded_pivot_chart || embedded_bars {
+    let clip = chart_scale.chart_rect(page_clip_rect);
+    let page_clip = common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt);
+    worksheet_category_layout.map(|layout| match layout {
+      WorksheetCategoryLayout::PivotColumns { .. } => {
+        WorksheetCategoryLayout::PivotColumns { page_clip }
+      }
+      WorksheetCategoryLayout::PivotBars { .. } => WorksheetCategoryLayout::PivotBars { page_clip },
+      WorksheetCategoryLayout::Bars { .. } => WorksheetCategoryLayout::Bars { page_clip },
+      layout => layout,
+    })
+  } else {
+    worksheet_category_layout
+  };
+  let authored_title = chart_space.chart.title.as_deref();
+  let classic_rich_titles = (embedded_bars || embedded_columns)
+    && resource.styles == 0
+    && !import.excel_2007_chart_defaults;
+  let legacy_worksheet_title = authored_title.filter(|title| {
+    (embedded_columns || classic_worksheet_line)
+      && resource.styles == 0
+      && title.chart_text.is_some()
+  });
+  if embedded_bars && let Some(title) = authored_title {
+    // A supplied title reserves the band. Newer generated titles overlay
+    // the plot when the source leaves the overlay switch unset.
+    chart.title_overlay = title
+      .overlay
+      .as_ref()
+      .and_then(|overlay| overlay.val)
+      .map_or(
+        !import.excel_2007_chart_defaults && title.chart_text.is_none(),
+        |value| value.as_bool(),
+      );
+    if title.chart_text.is_none()
+      && chart_space
+        .chart
+        .auto_title_deleted
+        .as_ref()
+        .and_then(|deleted| deleted.val)
+        .is_some_and(|deleted| deleted.as_bool())
+    {
+      chart.title = Some(shared_chart::ChartTitleText::Automatic);
+    }
+  } else if let Some(title) = legacy_worksheet_title {
+    // Legacy worksheet titles reserve space unless overlap was
+    // explicitly enabled. Omitted and empty overlay elements agree in Excel.
+    chart.title_overlay = title
+      .overlay
+      .as_ref()
+      .and_then(|overlay| overlay.val)
+      .is_some_and(|value| value.as_bool());
+  } else if (embedded_area || embedded_columns)
+    && !import.excel_2007_chart_defaults
+    && chart_space
+      .chart
+      .title
+      .as_deref()
+      .is_some_and(|title| title.overlay.is_none())
+  {
+    // Newer Excel overlays the title by default in these worksheet layouts.
+    // Its 2007 format defaults leave room above the plot.
+    chart.title_overlay = true;
+  }
+  // Excel applies the numeric style in the 33–48 family even when the
+  // chart part also links a chart style and color palette.
+  let classic_cartesian_style = chart_style.filter(|style| {
+    (33..=48).contains(style)
+      && ((!chartsheet
+        && chart.view_3d.is_none()
+        && chart.series.iter().all(|series| !series.is_3d))
+        || (chartsheet && category_3d))
+  });
+  let classic_surface_style =
+    classic_cartesian_style.or_else(|| embedded_area.then_some(chart_style.unwrap_or(2)));
+  let dark_classic_style = classic_surface_style.is_some_and(|style| style >= 41);
+  let measured_category_pens = chartsheet_columns
+    || manual_category_axes
+    || (chartsheet && excel_chart::has_manual_inner_bar_layout(&chart))
+    || worksheet_category_layout.is_some()
+    || dual_scatter
+    || legacy_inner_category_layout
+    || classic_cartesian_style.is_some();
   let maximum_series_formatting_index = chart
     .series
     .iter()
     .map(|series| series.formatting_index)
     .max()
     .unwrap_or(0);
+  let series_color_range = if (worksheet_category_layout.is_some() || dual_scatter)
+    && (classic_cartesian_style.is_some() || resource.styles == 0)
+  {
+    AutomaticChartColorRange::WorksheetFormattingSlots(
+      maximum_series_formatting_index.saturating_add(1),
+    )
+  } else {
+    AutomaticChartColorRange::IndicesThrough(maximum_series_formatting_index)
+  };
   let series_colors: Vec<RgbColor> = chart
     .series
     .iter()
     .map(|series| {
-      series
-        .solid_fill
+      // A closed area resolves its automatic fill independently of the
+      // authored outline. Linear series still use their outline color.
+      let fill = if embedded_area {
+        series
+          .shape_properties
+          .and_then(shared_chart::chart_shape_solid_fill)
+      } else {
+        series.solid_fill
+      };
+      fill
         .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
         .or_else(|| {
           xlsx_automatic_chart_color(
@@ -11585,7 +16642,7 @@ fn lower_drawing_chart(
             resource,
             chart_style.unwrap_or(2),
             series.formatting_index,
-            maximum_series_formatting_index,
+            series_color_range,
           )
         })
         .unwrap_or_default()
@@ -11608,29 +16665,24 @@ fn lower_drawing_chart(
   let automatic_series_marker_strokes = series_colors
     .iter()
     .copied()
-    .map(|color| xlsx_automatic_chart_marker_stroke_style(import, resource, color))
-    .collect::<Vec<_>>();
-  let series_point_styles = chart
-    .series
-    .iter()
-    .map(|series| {
-      (0..series.values.len())
-        .map(|point_index| {
-          series
-            .data_points
-            .iter()
-            .rev()
-            .find(|point| usize::try_from(point.index.val).ok() == Some(point_index))
-            .map(|point| {
-              xlsx_chart_shape_style(
-                point.chart_shape_properties.as_deref(),
-                import,
-                resource,
-                common::ShapeStyle::default(),
-              )
-            })
-        })
-        .collect::<Vec<_>>()
+    .zip(&chart.series)
+    .map(|(color, series)| {
+      if worksheet_line_data_table {
+        // A marker with its own fill can still have an automatic outline.
+        // Resolve that outline from the chart palette and formatting slot.
+        let color = xlsx_automatic_chart_color(
+          chart_space,
+          import,
+          resource,
+          chart_style.unwrap_or(2),
+          series.formatting_index,
+          series_color_range,
+        )
+        .unwrap_or(color);
+        solid_chart_shape_style(None, Some((color, 1.0))).stroke
+      } else {
+        xlsx_automatic_chart_marker_stroke_style(import, resource, color)
+      }
     })
     .collect::<Vec<_>>();
   let series_point_colors = chart
@@ -11650,7 +16702,7 @@ fn lower_drawing_chart(
             resource,
             chart_style.unwrap_or(2),
             point_index,
-            maximum_point_index,
+            AutomaticChartColorRange::IndicesThrough(maximum_point_index),
           )
         })
         .collect()
@@ -11707,7 +16759,18 @@ fn lower_drawing_chart(
     })
     .collect();
   let mut title_style = import.styles.default_chart_text_style();
-  title_style.font_size_pt = if has_visible_empty_automatic_title || chart_style.is_none() {
+  apply_generated_title_font(&mut title_style, chart.title.as_ref());
+  title_style.font_size_pt = if embedded_area
+    || (chartsheet && category_3d && resource.styles == 0)
+    || (chartsheet && resource.styles == 0 && excel_3d::uses_chartsheet_date_line_layout(&chart))
+    || (chartsheet_date_combo && resource.styles == 0)
+    || has_authored_automatic_title
+    || chart_style.is_none()
+    || ((embedded_bars
+      || (worksheet_category_3d && chart.series[0].kind == shared_chart::ChartSeriesKind::Bar))
+      && resource.styles == 0)
+    || (legacy_worksheet_title.is_some() && chart_style.is_some_and(|style| style <= 32))
+  {
     18.0
   } else {
     14.0
@@ -11715,14 +16778,14 @@ fn lower_drawing_chart(
   title_style.bold = true;
   let mut label_style = import.styles.default_chart_text_style();
   label_style.font_size_pt = 10.0;
-  if chartsheet {
-    // Excel's standalone chart auto-layout measures and paints labels without
+  if chartsheet || worksheet_category_layout.is_some() || dual_scatter {
+    // Excel's measured chart auto-layout measures and paints labels without
     // OpenType pair kerning. Office legend-width controls for Gill Sans MT,
     // Arial and Calibri match their unkerned advances; authored `a:rPr/@kern`
     // below may still override this automatic default.
     label_style.kerning_minimum_size_pt = Some(f32::INFINITY);
   }
-  if resource.styles > 0 {
+  if resource.styles > 0 && classic_cartesian_style.is_none() {
     // The checked-in Office ChartStyle 201 family uses tx1 with lumMod=65%
     // and lumOff=35% for title/axis/legend font references. Legacy charts
     // without a ChartStyle relationship retain untransformed black tx1.
@@ -11733,6 +16796,16 @@ fn lower_drawing_chart(
     };
     title_style.color = transformed_text;
     label_style.color = transformed_text;
+  }
+  if dark_classic_style && (classic_cartesian_style.is_some() || resource.styles == 0) {
+    let color = xlsx_classic_chart_light_text(import, resource);
+    label_style.color = color;
+    title_style.color = color;
+  } else if classic_cartesian_style.is_some()
+    && let Some(color) = xlsx_chart_scheme_rgb(a::SchemeColorValues::Dark1, None, import, resource)
+  {
+    label_style.color = color;
+    title_style.color = color;
   }
   if let Some(typeface) = xlsx_chart_latin_typeface(chart_space) {
     // ECMA-376 DrawingML chart text commonly stores a theme placeholder such
@@ -11748,18 +16821,33 @@ fn lower_drawing_chart(
     apply_xlsx_chart_text_properties(&mut title_style, properties, import);
     apply_xlsx_chart_text_properties(&mut label_style, properties, import);
   }
-  if let Some(properties) = chart_space
-    .chart
-    .title
-    .as_deref()
-    .and_then(|title| title.text_properties.as_deref())
-  {
-    apply_xlsx_chart_text_properties(&mut title_style, properties, import);
-  }
-  if let Some(title) = chart_space.chart.title.as_deref() {
+  let mut title_rich_style = None;
+  if let Some(title) = authored_title {
+    if classic_rich_titles && let Some(rich) = chart.title_rich_text {
+      apply_xlsx_classic_rich_title_defaults(&mut title_style, rich);
+    }
+    if let Some(properties) = title.text_properties.as_deref() {
+      apply_xlsx_chart_text_properties(&mut title_style, properties, import);
+    }
+    let worksheet_rich_title = !chartsheet && excel_chart::has_automatic_rich_title(&chart);
+    if (parallel_chartsheet_columns || worksheet_rich_title)
+      && let Some(rich) = chart.title_rich_text
+    {
+      title_rich_style = xlsx_chart_rich_title_style(
+        rich,
+        &title_style,
+        import,
+        worksheet_rich_title && chart.plot_layout.is_some(),
+      );
+    }
     apply_xlsx_chart_rich_title_properties(&mut title_style, title, import);
   }
   let mut legend_label_style = label_style.clone();
+  if perspective_chartsheet_columns {
+    // The native legend reserves the separate glyph advances before
+    // assigning the remaining width to the perspective viewport.
+    legend_label_style.ligatures.get_or_insert_default();
+  }
   if let Some(properties) = chart_space
     .chart
     .legend
@@ -11768,6 +16856,22 @@ fn lower_drawing_chart(
   {
     apply_xlsx_chart_text_properties(&mut legend_label_style, properties, import);
   }
+  let legend_entry_styles = chart_space
+    .chart
+    .legend
+    .as_deref()
+    .into_iter()
+    .flat_map(|legend| &legend.legend_entry)
+    .filter_map(|entry| {
+      let Some(c::LegendEntryChoice::TextProperties(properties)) = &entry.legend_entry_choice
+      else {
+        return None;
+      };
+      let mut style = legend_label_style.clone();
+      apply_xlsx_chart_text_properties(&mut style, properties, import);
+      Some((entry.index.val as usize, style))
+    })
+    .collect();
   let table_label = chart
     .data_table
     .and_then(|table| table.text_properties.as_deref())
@@ -11777,51 +16881,127 @@ fn lower_drawing_chart(
       Arc::new(text_style)
     });
   let mut category_label_style = label_style.clone();
-  if let Some(properties) = chart
-    .category_axis
-    .and_then(|axis| axis.text_properties.as_deref())
-    .or_else(|| {
-      chart
-        .date_axis
-        .and_then(|axis| axis.text_properties.as_deref())
-    })
-    .or_else(|| {
-      chart
-        .series
-        .iter()
-        .all(|series| {
-          matches!(
-            series.kind,
-            shared_chart::ChartSeriesKind::Scatter | shared_chart::ChartSeriesKind::Bubble
-          )
-        })
-        .then(|| {
-          chart
-            .value_axis
-            .and_then(|axis| axis.text_properties.as_deref())
-        })
-        .flatten()
-    })
-  {
+  let horizontal_text_properties = if automatic_scatter {
+    chart
+      .horizontal_value_axis
+      .and_then(|axis| axis.text_properties.as_deref())
+  } else {
+    chart
+      .category_axis
+      .and_then(|axis| axis.text_properties.as_deref())
+      .or_else(|| {
+        chart
+          .date_axis
+          .and_then(|axis| axis.text_properties.as_deref())
+      })
+      .or_else(|| {
+        chart
+          .series
+          .iter()
+          .all(|series| {
+            matches!(
+              series.kind,
+              shared_chart::ChartSeriesKind::Scatter | shared_chart::ChartSeriesKind::Bubble
+            )
+          })
+          .then(|| {
+            chart
+              .value_axis
+              .and_then(|axis| axis.text_properties.as_deref())
+          })
+          .flatten()
+      })
+  };
+  if let Some(properties) = horizontal_text_properties {
     apply_xlsx_chart_text_properties(&mut category_label_style, properties, import);
   }
+  if embedded_pivot_chart {
+    // Native PivotChart captions keep separate glyphs for letter pairs such
+    // as Calibri's tt. Measurement and paint must agree at a wrap boundary.
+    category_label_style
+      .ligatures
+      .get_or_insert_with(Default::default);
+  }
   let mut value_label_style = label_style.clone();
+  // Adding a visible scale, legend or optional grid to an embedded radar
+  // can activate the classic style. The hidden scale of the gallery layout
+  // still measures with the value-axis role from the linked style part.
+  if radar_chart
+    && chart.legend_position.is_none()
+    && chart.value_axis.is_some_and(|axis| {
+      !crate::pptx::chart::value_axis_is_visible(axis) && axis.minor_gridlines.is_none()
+    })
+    && chart
+      .category_axis
+      .is_none_or(|axis| axis.major_gridlines.is_none() && axis.minor_gridlines.is_none())
+    && let Some(size) = resource.radar_value_axis_font_size
+  {
+    value_label_style.font_size_pt = size as f32 / 100.0;
+  }
   if let Some(properties) = chart
     .value_axis
     .and_then(|axis| axis.text_properties.as_deref())
   {
     apply_xlsx_chart_text_properties(&mut value_label_style, properties, import);
   }
-  let category_axis_title_style = xlsx_chart_axis_title_style(
+  let mut category_axis_title_style = xlsx_chart_axis_title_style(
     &label_style,
     shared_chart::category_axis_title_source(&chart),
+    classic_rich_titles,
     import,
   );
-  let value_axis_title_style = xlsx_chart_axis_title_style(
+  let mut value_axis_title_style = xlsx_chart_axis_title_style(
     &label_style,
     shared_chart::value_axis_title_source(&chart),
+    classic_rich_titles,
     import,
   );
+  let worksheet_scatter_x_label = combined_axis_sets
+    .filter(|sets| !chartsheet && sets.scatter == 0)
+    .and_then(|sets| {
+      let axis = chart.axis_sets[sets.scatter].horizontal_value_axis?;
+      let mut numeric_label = label_style.clone();
+      if let Some(properties) = axis.text_properties.as_deref() {
+        apply_xlsx_chart_text_properties(&mut numeric_label, properties, import);
+      }
+      // Use the composed worksheet and paper scale. In the A4 export a
+      // 90% worksheet with the 95% paper mapping prints at 85%.
+      for style in [
+        &mut numeric_label,
+        &mut category_label_style,
+        &mut value_label_style,
+        &mut category_axis_title_style,
+        &mut value_axis_title_style,
+        &mut legend_label_style,
+      ] {
+        crate::docx::quantize_word_fixed_output_text_style(style);
+        style.font_size_pt *= drawing_scale;
+        style.complex_font_size_pt = style.complex_font_size_pt.map(|size| size * drawing_scale);
+      }
+      Some(numeric_label)
+    });
+  let realize_planar_captions = automatic_date_line
+    || (!chartsheet && excel_date_line::has_planar_date_axis(&chart))
+    || (chartsheet_columns && manual_category_axes);
+  if realize_planar_captions || parallel_chartsheet_columns {
+    let realize = |style: &mut TextStyle| {
+      style.drawingml_nominal_font_size_pt = Some(style.font_size_pt);
+      crate::docx::quantize_word_fixed_output_text_style(style);
+    };
+    for style in [
+      &mut legend_label_style,
+      &mut category_axis_title_style,
+      &mut value_axis_title_style,
+    ] {
+      realize(style);
+    }
+    // The 3D scene measures its tick captions at the authored size and
+    // realizes the printer font when it paints the positioned glyphs.
+    if realize_planar_captions {
+      realize(&mut category_label_style);
+      realize(&mut value_label_style);
+    }
+  }
   let additional_axis_title_styles = chart
     .additional_axis_titles
     .iter()
@@ -11829,6 +17009,7 @@ fn lower_drawing_chart(
       xlsx_chart_axis_title_style(
         &label_style,
         Some((title.source, title.automatic_rotation_deg)),
+        classic_rich_titles,
         import,
       )
     })
@@ -11845,49 +17026,148 @@ fn lower_drawing_chart(
   if let Some(properties) = chart.data_label_text_properties {
     apply_xlsx_chart_text_properties(&mut data_label_style, properties, import);
   }
-  let (data_label_styles, data_label_rich_text_styles): (Vec<_>, Vec<_>) = chart
+  if chartsheet_columns && manual_category_axes {
+    crate::docx::quantize_word_fixed_output_text_style(&mut data_label_style);
+  }
+  let (mut data_label_styles, data_label_rich_text_styles): (Vec<_>, Vec<_>) = chart
     .series
     .iter()
-    .map(|series| xlsx_chart_data_label_host_styles(&series.data_labels, &data_label_style, import))
+    .map(|series| {
+      xlsx_chart_data_label_host_styles(&series.data_labels, &data_label_style, None, import)
+    })
     .unzip();
-  let title_fill_color = chart_space
+  if chartsheet_columns && manual_category_axes {
+    for style in data_label_styles.iter_mut().flatten().flatten() {
+      crate::docx::quantize_word_fixed_output_text_style(style);
+    }
+  }
+  let (data_label_fill_colors, data_label_shape_styles) = chart
+    .series
+    .iter()
+    .map(|series| {
+      if embedded_columns || (!chartsheet && series.kind == shared_chart::ChartSeriesKind::Scatter)
+      {
+        let shapes = series
+          .data_labels
+          .iter()
+          .map(|label| {
+            label.shape_properties.map(|properties| {
+              Box::new(xlsx_chart_shape_style(
+                Some(properties),
+                import,
+                resource,
+                common::ShapeStyle::default(),
+              ))
+            })
+          })
+          .collect();
+        (Vec::new(), shapes)
+      } else {
+        let fills = series
+          .data_labels
+          .iter()
+          .map(|label| {
+            label
+              .shape_properties
+              .and_then(shared_chart::chart_shape_solid_fill)
+              .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
+          })
+          .collect();
+        (fills, Vec::new())
+      }
+    })
+    .unzip();
+  let title_properties = chart_space
     .chart
     .title
     .as_deref()
-    .and_then(|title| title.chart_shape_properties.as_deref())
-    .and_then(
-      |properties| match properties.chart_shape_properties_choice2.as_ref()? {
-        c::ChartShapePropertiesChoice2::SolidFill(fill) => {
-          xlsx_chart_solid_fill_color(fill, import, resource)
-        }
-        c::ChartShapePropertiesChoice2::GradientFill(fill) => {
-          xlsx_chart_first_gradient_fill_color(fill, import, resource)
-        }
-        _ => None,
-      },
+    .and_then(|title| title.chart_shape_properties.as_deref());
+  let legacy_3d_pens = import.legacy_chart_paint_defaults
+    && ((worksheet_3d && uses_default_classic_chart_frame(resource, chart_space))
+      || (perspective_chartsheet_columns && resource.styles == 0));
+  let classic_axis_stroke = (classic_cartesian_style.is_some() || legacy_3d_pens)
+    .then(|| xlsx_classic_chart_frame_stroke(import, resource));
+  // Inline column charts resolve automatic axes and frames from the theme's
+  // Subtle line. The frame always uses the gray placeholder. Excel 2010 and
+  // later use black for the axis placeholder in this style family.
+  let inline_theme_pens = embedded_columns
+    && resource.styles == 0
+    && classic_cartesian_style.is_none()
+    && matches!(
+      chart_space.chart_space_choice.as_ref(),
+      None | Some(c::ChartSpaceChoice::CStyle(_))
     );
-  let gridline_color = chart
+  let subtle_pen =
+    |color| xlsx_chart_subtle_stroke(import, resource, &xlsx_chart_rgb_placeholder(color));
+  let neutral_chart_line =
+    if let Some(common::ShapeStyleValue::Paint(stroke)) = &classic_axis_stroke {
+      RgbColor {
+        r: stroke.color.r,
+        g: stroke.color.g,
+        b: stroke.color.b,
+      }
+    } else if legacy_inner_category_layout && !classic_worksheet_line {
+      RgbColor {
+        r: 124,
+        g: 124,
+        b: 124,
+      }
+    } else {
+      XLSX_CLASSIC_CHART_BORDER
+    };
+  let automatic_axis_width = if embedded_pivot_chart || chartsheet_date_combo {
+    0.5
+  } else if legacy_inner_category_layout || classic_cartesian_style.is_some() {
+    xlsx_chart_subtle_line_width(import, resource)
+  } else {
+    0.75
+  };
+  let (axis_pen_color, axis_pen_width) = if (embedded_columns || embedded_bars)
+    && resource.styles == 0
+  {
+    // Unlinked worksheet bars and columns use the theme's Subtle line width. The
+    // theme-less chart uses a one-point black automatic pen for both axes
+    // and the grid. An authored line can replace either property alone.
+    xlsx_chart_subtle_line(import, resource).map_or((RgbColor { r: 0, g: 0, b: 0 }, 1.0), |line| {
+      (
+        if inline_theme_pens {
+          if import.legacy_chart_paint_defaults {
+            XLSX_CHART_FRAME_PLACEHOLDER
+          } else {
+            RgbColor::default()
+          }
+        } else {
+          neutral_chart_line
+        },
+        line
+          .width_emu
+          .map_or(automatic_axis_width, units::emu_to_points),
+      )
+    })
+  } else {
+    (neutral_chart_line, automatic_axis_width)
+  };
+  let value_gridline_properties = chart
     .value_axis
     .and_then(|axis| axis.major_gridlines.as_deref())
-    .and_then(|gridlines| gridlines.chart_shape_properties.as_deref())
+    .and_then(|gridlines| gridlines.chart_shape_properties.as_deref());
+  let gridline_color = value_gridline_properties
     .and_then(shared_chart::chart_shape_outline_solid_fill)
     .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
     .unwrap_or_else(|| {
       // ECMA's omitted legacy chart style resolves to style 2. LibreOffice's
       // ChartSpaceModel likewise initializes mnStyle to 2 before parsing an
       // optional c:style element.
-      if chartsheet {
+      if measured_category_pens {
+        neutral_chart_line
+      } else if chartsheet {
         RgbColor {
           r: 137,
           g: 137,
           b: 137,
         }
       } else if chart_style.unwrap_or(2) == 2 {
-        RgbColor {
-          r: 0x86,
-          g: 0x86,
-          b: 0x86,
-        }
+        neutral_chart_line
       } else {
         RgbColor {
           r: 0xd9,
@@ -11896,13 +17176,211 @@ fn lower_drawing_chart(
         }
       }
     });
-  let value_gridline_width_pt = chart
-    .value_axis
-    .and_then(|axis| axis.major_gridlines.as_deref())
-    .and_then(|gridlines| gridlines.chart_shape_properties.as_deref())
+  let value_gridline_width_pt = value_gridline_properties
     .and_then(xlsx_chart_outline_width_pt)
-    .or(chartsheet.then_some(0.5))
+    .or(automatic_date_line.then_some(0.5))
+    .or((chartsheet && !chartsheet_columns).then_some(0.5))
     .or_else(|| chart_style.is_none().then_some(0.75 * drawing_scale));
+  let mut planar_axis_strokes: [common::ShapeStyleValue<common::Stroke<'static>>; 2] =
+    Default::default();
+  let mut category_major_gridline_stroke = None;
+  let chart_pen = |properties, color| {
+    let mut fallback = solid_chart_shape_style(None, Some((color, axis_pen_width)));
+    if let Some(stroke) = &classic_axis_stroke {
+      fallback.stroke = stroke.resolve_over(&fallback.stroke).clone();
+    } else if inline_theme_pens {
+      fallback.stroke = subtle_pen(color).resolve_over(&fallback.stroke).clone();
+    }
+    if embedded_pivot_chart && let common::ShapeStyleValue::Paint(stroke) = &mut fallback.stroke {
+      stroke.cap = Some(common::StrokeCap::Round);
+      stroke.join = Some(common::StrokeJoin::Round);
+    }
+    let mut pen = xlsx_chart_shape_style(properties, import, resource, fallback).stroke;
+    if let common::ShapeStyleValue::Paint(stroke) = &mut pen {
+      stroke.width.0 *= drawing_scale;
+    }
+    pen
+  };
+  let table_properties = chart
+    .data_table
+    .and_then(|table| table.chart_shape_properties.as_deref());
+  let table_border = table_properties
+    .filter(|properties| properties.outline.is_some())
+    .map(|properties| chart_pen(Some(properties), gridline_color));
+  let table_label_fill = table_properties
+    .filter(|_| worksheet_data_table)
+    .and_then(shared_chart::chart_shape_solid_fill)
+    .and_then(|fill| xlsx_chart_solid_paint(fill, import, resource));
+  let mut value_major_gridline_stroke = Default::default();
+  let secondary_value_axis = (embedded_dual_axes || dual_scatter || manual_category_axes)
+    .then(|| chart.axis_sets.get(1)?.vertical_value_axis)
+    .flatten()
+    .map(|axis| {
+      let mut label = label_style.clone();
+      if let Some(properties) = &axis.text_properties {
+        apply_xlsx_chart_text_properties(&mut label, properties, import);
+      }
+      crate::pptx::chart::SecondaryValueAxisStyle {
+        label,
+        outline: chart_pen(axis.chart_shape_properties.as_deref(), neutral_chart_line),
+        major_grid: chart_pen(
+          axis
+            .major_gridlines
+            .as_deref()
+            .and_then(|grid| grid.chart_shape_properties.as_deref()),
+          neutral_chart_line,
+        ),
+      }
+    });
+  let grid_pen = |properties| {
+    if let common::ShapeStyleValue::Paint(stroke) = chart_pen(properties, gridline_color) {
+      Some(stroke)
+    } else {
+      None
+    }
+  };
+  let mut category_minor_gridline_stroke = None;
+  let category_paint = chart
+    .category_axis
+    .map(|axis| {
+      (
+        axis.chart_shape_properties.as_deref(),
+        axis.major_gridlines.as_deref(),
+        axis.minor_gridlines.as_deref(),
+      )
+    })
+    .or_else(|| {
+      chart
+        .date_axis
+        .filter(|_| measured_3d || chartsheet_date_combo)
+        .map(|axis| {
+          (
+            axis.chart_shape_properties.as_deref(),
+            axis.major_gridlines.as_deref(),
+            axis.minor_gridlines.as_deref(),
+          )
+        })
+    });
+  if (measured_category_pens || measured_3d)
+    && let Some((category, value)) = category_paint.zip(chart.value_axis)
+  {
+    // The value grid and the two axes own independent pens, including
+    // properties that supply only a width or suppress just the line fill.
+    planar_axis_strokes = [
+      chart_pen(category.0, axis_pen_color),
+      chart_pen(value.chart_shape_properties.as_deref(), axis_pen_color),
+    ];
+    value_major_gridline_stroke = chart_pen(value_gridline_properties, axis_pen_color);
+    if (chartsheet_columns
+      || manual_category_axes
+      || legacy_inner_category_layout
+      || measured_3d
+      || (worksheet_category_layout.is_some() && !embedded_pivot_chart))
+      && let Some(grid) = category.1
+      && let common::ShapeStyleValue::Paint(stroke) =
+        chart_pen(grid.chart_shape_properties.as_deref(), axis_pen_color)
+    {
+      category_major_gridline_stroke = Some(stroke);
+    }
+    category_minor_gridline_stroke = category
+      .2
+      .and_then(|grid| grid_pen(grid.chart_shape_properties.as_deref()));
+  }
+  let frame = chart_scale.frame(rect);
+  let worksheet_print_geometry = || {
+    let clip = chart_scale.chart_rect(page_clip_rect);
+    WorksheetChartPrint {
+      page_size: [
+        geometry.physical_page_rect.width_pt,
+        geometry.physical_page_rect.height_pt,
+      ],
+      samples: ExcelChartPrintSamples::for_chart(chartsheet, worksheet_category_3d, frame),
+      lossless_scene: false,
+      scale: chart_scale.0,
+      sheet_origin: [scene_origin_x, scene_origin_y]
+        .map(|origin| origin / f64::from(chart_scale.0)),
+      page_clip: Some(common_rect(
+        clip.x_pt,
+        clip.y_pt,
+        clip.width_pt,
+        clip.height_pt,
+      )),
+    }
+  };
+  let worksheet_print = measured_3d.then(worksheet_print_geometry);
+  let worksheet_series_axis = chart
+    .axis_sets
+    .first()
+    .and_then(|axes| axes.series_axis)
+    .filter(|_| measured_3d)
+    .map(|axis| excel_3d::SeriesAxisPens {
+      series_outline: chart_pen(axis.chart_shape_properties.as_deref(), axis_pen_color),
+      series_major_grid: axis
+        .major_gridlines
+        .as_deref()
+        .and_then(|grid| grid_pen(grid.chart_shape_properties.as_deref())),
+      series_minor_grid: axis
+        .minor_gridlines
+        .as_deref()
+        .and_then(|grid| grid_pen(grid.chart_shape_properties.as_deref())),
+    });
+  if (automatic_scatter || manual_scatter)
+    && let Some((x, y)) = chart.horizontal_value_axis.zip(chart.value_axis)
+  {
+    let axis_color = if dual_scatter || classic_scatter || manual_scatter {
+      neutral_chart_line
+    } else {
+      RgbColor {
+        r: 191,
+        g: 191,
+        b: 191,
+      }
+    };
+    for (index, axis) in [x, y].into_iter().enumerate() {
+      planar_axis_strokes[index] = chart_pen(axis.chart_shape_properties.as_deref(), axis_color);
+    }
+    if dual_scatter || manual_scatter {
+      value_major_gridline_stroke = chart_pen(value_gridline_properties, gridline_color);
+    }
+    if let Some(grid) = &x.major_gridlines
+      && let common::ShapeStyleValue::Paint(stroke) =
+        chart_pen(grid.chart_shape_properties.as_deref(), gridline_color)
+    {
+      category_major_gridline_stroke = Some(stroke);
+    }
+  }
+  let mut value_minor_gridline = None;
+  if (embedded_bars || measured_3d)
+    && let Some(grid) = chart
+      .value_axis
+      .and_then(|axis| axis.minor_gridlines.as_deref())
+    && let common::ShapeStyleValue::Paint(stroke) =
+      chart_pen(grid.chart_shape_properties.as_deref(), axis_pen_color)
+  {
+    value_minor_gridline = Some(stroke);
+  }
+  if radar_chart && let Some(axis) = chart.value_axis {
+    if let Some(outline) = axis
+      .chart_shape_properties
+      .as_deref()
+      .and_then(|properties| properties.outline.as_deref())
+    {
+      planar_axis_strokes[1] =
+        xlsx_chart_outline_style(outline, import, resource, Default::default());
+    }
+    if let Some(grid) = &axis.minor_gridlines {
+      let stroke = xlsx_chart_shape_style(
+        grid.chart_shape_properties.as_deref(),
+        import,
+        resource,
+        solid_chart_shape_style(None, Some((gridline_color, 0.75))),
+      )
+      .stroke;
+      if let common::ShapeStyleValue::Paint(stroke) = stroke {
+        value_minor_gridline = Some(stroke);
+      }
+    }
+  }
   let axis_line_width_pt = chart
     .date_axis
     .and_then(|axis| axis.chart_shape_properties.as_deref())
@@ -11913,7 +17391,9 @@ fn lower_drawing_chart(
         .and_then(|axis| axis.chart_shape_properties.as_deref())
         .and_then(xlsx_chart_outline_width_pt)
     })
-    .or(chartsheet.then_some(0.5))
+    .or(automatic_date_line.then_some(0.5))
+    .or_else(|| embedded_pivot_chart.then_some(automatic_axis_width * drawing_scale))
+    .or((chartsheet && !chartsheet_columns).then_some(0.5))
     .or_else(|| chart_style.is_none().then_some(0.75 * drawing_scale));
   let category_major_gridline = chart.date_axis.and_then(|axis| {
     let properties = axis
@@ -11943,14 +17423,12 @@ fn lower_drawing_chart(
     .and_then(shared_chart::shape_properties_outline_solid_fill)
     .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
     .or_else(|| {
-      if chart_style.is_none() {
+      if dark_classic_style {
+        None
+      } else if measured_category_pens || measured_3d || chart_style.is_none() {
         // The legacy default-style chart area keeps the same neutral-gray
         // automatic line transform as its major gridlines.
-        Some(RgbColor {
-          r: 0x86,
-          g: 0x86,
-          b: 0x86,
-        })
+        Some(neutral_chart_line)
       } else {
         (chart_style == Some(2)).then_some(
           if chart.title.is_none()
@@ -11974,16 +17452,97 @@ fn lower_drawing_chart(
         )
       }
     });
+  let automatic_line_width_pt = xlsx_chart_automatic_line_width_pt(import, resource, chart_space);
+  // ECMA-376 §21.2.3.46 Table 5 supplies the placeholder for the theme's
+  // Subtle line on filled series. Apply direct series and point paint later.
+  let legacy_series_stroke = match chart_style {
+    Some(9..=16) if !chartsheet && resource.styles == 0 => Some(SchemeColor {
+      value: a::SchemeColorValues::Light1,
+      transformations: Vec::new(),
+    }),
+    Some(style @ 35..=40) if classic_cartesian_style.is_some() => Some(SchemeColor {
+      value: shared_chart::chart_accent_scheme_color(usize::from(style - 35)),
+      transformations: vec![ColorTransformation {
+        kind: ColorTransformationKind::Shade,
+        value: Some(50_000),
+      }],
+    }),
+    _ => None,
+  }
+  .map(|color| xlsx_chart_subtle_stroke(import, resource, &Color::Scheme(color)))
+  .unwrap_or_default();
   let series_styles = chart
     .series
     .iter()
-    .map(|series| {
-      xlsx_chart_shape_style(
-        series.shape_properties,
-        import,
-        resource,
-        common::ShapeStyle::default(),
-      )
+    .zip(&automatic_series_marker_strokes)
+    .map(|(series, automatic_marker_pen)| {
+      let mut fallback = if embedded_pivot_chart && chart_style == Some(13) {
+        // The legacy style-13 series and their legend keys share a light
+        // half-point outline. An authored series outline overrides it.
+        let outline = RgbColor {
+          r: 249,
+          g: 249,
+          b: 249,
+        };
+        let mut fallback = solid_chart_shape_style(None, Some((outline, 0.5)));
+        if let common::ShapeStyleValue::Paint(stroke) = &mut fallback.stroke {
+          stroke.cap = Some(common::StrokeCap::Round);
+          stroke.join = Some(common::StrokeJoin::Round);
+        }
+        fallback
+      } else {
+        let stroke = if matches!(
+          series.kind,
+          shared_chart::ChartSeriesKind::Column
+            | shared_chart::ChartSeriesKind::Bar
+            | shared_chart::ChartSeriesKind::Area
+        ) && (!series.is_3d
+          || worksheet_3d && series.kind == shared_chart::ChartSeriesKind::Bar)
+        {
+          legacy_series_stroke.clone()
+        } else {
+          common::ShapeStyleValue::Unspecified
+        };
+        common::ShapeStyle {
+          stroke,
+          ..Default::default()
+        }
+      };
+      if (series.kind == shared_chart::ChartSeriesKind::Line
+        && worksheet_category_layout.is_some_and(WorksheetCategoryLayout::measures_line_markers)
+        || dual_scatter
+        || classic_scatter)
+        && let common::ShapeStyleValue::Paint(marker_pen) = automatic_marker_pen
+      {
+        // The automatic line uses the same theme stroke color as its marker.
+        // Series width and authored stroke properties remain independent.
+        let mut stroke = marker_pen.clone();
+        stroke.width.0 = automatic_line_width_pt;
+        if dual_scatter {
+          stroke.cap = Some(common::StrokeCap::Round);
+          stroke.join = Some(common::StrokeJoin::Round);
+        }
+        fallback.stroke = common::ShapeStyleValue::Paint(stroke);
+      }
+      let mut paint = xlsx_chart_shape_style(series.shape_properties, import, resource, fallback);
+      if worksheet_scatter_x_label.is_some()
+        && series.kind == shared_chart::ChartSeriesKind::Line
+        && series.line_width_pt.is_none()
+        && let common::ShapeStyleValue::Paint(stroke) = &mut paint.stroke
+      {
+        stroke.width.0 = automatic_line_width_pt;
+      }
+      paint
+    })
+    .collect::<Vec<_>>();
+  let series_point_styles = chart
+    .series
+    .iter()
+    .zip(&series_styles)
+    .map(|(series, style)| {
+      (0..series.values.len())
+        .map(|index| xlsx_chart_point_style(series, style, index, import, resource))
+        .collect::<Vec<_>>()
     })
     .collect::<Vec<_>>();
   let series_marker_styles = chart
@@ -12143,6 +17702,39 @@ fn lower_drawing_chart(
         .collect()
     })
     .collect();
+  let trendline_label_styles = chart
+    .series
+    .iter()
+    .map(|series| {
+      series
+        .trendlines
+        .iter()
+        .map(|trendline| {
+          (series.kind == shared_chart::ChartSeriesKind::Scatter
+            && trendline
+              .trendline_type
+              .val
+              .unwrap_or(c::TrendlineValues::Linear)
+              == c::TrendlineValues::Linear
+            && crate::pptx::chart::trendline_label::is_displayed(
+              trendline,
+              Some(!import.excel_2007_chart_defaults),
+            ))
+          .then(|| {
+            let mut style = label_style.clone();
+            if let Some(label) = trendline.trendline_label.as_deref() {
+              if let Some(properties) = label.text_properties.as_deref() {
+                apply_xlsx_chart_text_properties(&mut style, properties, import);
+              }
+            } else {
+              style.font_size_pt = 9.0;
+            }
+            style
+          })
+        })
+        .collect()
+    })
+    .collect();
   let error_bar_styles = chart
     .series
     .iter()
@@ -12151,11 +17743,13 @@ fn lower_drawing_chart(
         .error_bars
         .iter()
         .map(|error_bars| {
+          let automatic_pen = (series.kind == shared_chart::ChartSeriesKind::Scatter)
+            .then_some((RgbColor::default(), 0.75));
           xlsx_chart_shape_style(
             error_bars.shape_properties,
             import,
             resource,
-            common::ShapeStyle::default(),
+            solid_chart_shape_style(None, automatic_pen),
           )
         })
         .collect()
@@ -12164,125 +17758,140 @@ fn lower_drawing_chart(
   let group_decoration_styles = chart
     .group_decorations
     .iter()
-    .map(|group| CartesianChartGroupDecorationStyle {
-      drop_lines: xlsx_chart_shape_style(
-        group
-          .drop_lines
-          .and_then(|lines| lines.chart_shape_properties.as_deref()),
-        import,
-        resource,
-        common::ShapeStyle::default(),
-      ),
-      high_low_lines: xlsx_chart_shape_style(
-        group
-          .high_low_lines
-          .and_then(|lines| lines.chart_shape_properties.as_deref()),
-        import,
-        resource,
-        common::ShapeStyle::default(),
-      ),
-      up_bars: xlsx_chart_shape_style(
-        group
-          .up_down_bars
-          .and_then(|bars| bars.up_bars.as_deref())
-          .and_then(|bars| bars.chart_shape_properties.as_deref()),
-        import,
-        resource,
-        common::ShapeStyle::default(),
-      ),
-      down_bars: xlsx_chart_shape_style(
-        group
-          .up_down_bars
-          .and_then(|bars| bars.down_bars.as_deref())
-          .and_then(|bars| bars.chart_shape_properties.as_deref()),
-        import,
-        resource,
-        common::ShapeStyle::default(),
-      ),
+    .map(|group| {
+      CartesianChartGroupDecorationStyle::from_group(group, |properties| {
+        xlsx_chart_shape_style(properties, import, resource, common::ShapeStyle::default())
+      })
     })
     .collect();
-  let chart_area_style = xlsx_shape_style(
-    chart_space.shape_properties.as_deref(),
-    import,
-    resource,
-    solid_chart_shape_style(
-      chart_space
-        .shape_properties
-        .as_deref()
-        .and_then(shared_chart::shape_properties_solid_fill)
-        .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource)),
-      chart_area_stroke_color
-        .or(chartsheet.then_some(RgbColor {
-          r: 137,
-          g: 137,
-          b: 137,
-        }))
-        .map(|color| {
-          (
-            color,
-            chart_space
-              .shape_properties
-              .as_deref()
-              .and_then(xlsx_shape_outline_width_pt)
-              .unwrap_or(if chartsheet {
-                0.5
-              } else {
-                0.75 * drawing_scale
-              }),
-          )
-        }),
-    ),
+  let automatic_chart_fill = (worksheet_category_layout.is_some()
+    || worksheet_category_3d
+    || perspective_chartsheet_columns
+    || dual_scatter
+    || legacy_inner_category_layout)
+    .then_some(RgbColor {
+      r: 255,
+      g: 255,
+      b: 255,
+    });
+  let chart_area_properties = chart_space.shape_properties.as_deref();
+  let plot_area_properties = chart_space.chart.plot_area.shape_properties.as_deref();
+  let worksheet_plot_surface = plot_area_properties
+    .filter(|properties| {
+      !chartsheet
+        && chart.view_3d.is_none()
+        && properties.scene3_d_type.is_some()
+        && properties.shape3_d_type.is_some()
+    })
+    .map(|properties| {
+      let (extrusion_color, contour_color) = shared_chart::chart_shape_3d_colors(
+        properties.shape3_d_type.as_deref(),
+        &chart_effect_resolver,
+      );
+      WorksheetPlotSurface {
+        solid: common::drawingml_3d::Static3dStyleParts {
+          scene: properties.scene3_d_type.clone(),
+          shape: properties.shape3_d_type.clone(),
+          extrusion_color,
+          contour_color,
+        },
+        print: worksheet_print_geometry(),
+      }
+    });
+  let mut chart_area_default = solid_chart_shape_style(
+    automatic_chart_fill,
+    chart_area_stroke_color
+      .or_else(|| {
+        chartsheet.then_some(if chartsheet_date_combo {
+          neutral_chart_line
+        } else {
+          XLSX_CHART_FRAME_PLACEHOLDER
+        })
+      })
+      .map(|color| {
+        let width = chart_area_properties
+          .and_then(xlsx_shape_outline_width_pt)
+          .unwrap_or(
+            if embedded_bars && import.excel_2007_chart_defaults && resource.styles == 0 {
+              xlsx_chart_subtle_line_width(import, resource) * drawing_scale
+            } else if chartsheet && !chartsheet_columns {
+              0.5
+            } else {
+              automatic_axis_width * drawing_scale
+            },
+          );
+        (color, width)
+      }),
   );
-  let plot_area_style = xlsx_shape_style(
-    chart_space.chart.plot_area.shape_properties.as_deref(),
-    import,
-    resource,
-    solid_chart_shape_style(
-      chart_space
-        .chart
-        .plot_area
-        .shape_properties
-        .as_deref()
-        .and_then(shared_chart::shape_properties_solid_fill)
-        .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource)),
-      chart_space
-        .chart
-        .plot_area
-        .shape_properties
-        .as_deref()
-        .and_then(shared_chart::shape_properties_outline_solid_fill)
-        .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
-        .map(|color| {
-          (
-            color,
-            chart_space
-              .chart
-              .plot_area
-              .shape_properties
-              .as_deref()
-              .and_then(xlsx_shape_outline_width_pt)
-              .unwrap_or(0.75 * drawing_scale),
-          )
-        }),
-    ),
+  let mut plot_area_default = solid_chart_shape_style(
+    automatic_chart_fill,
+    plot_area_properties
+      .and_then(shared_chart::shape_properties_outline_solid_fill)
+      .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
+      .map(|color| {
+        let width = plot_area_properties
+          .and_then(xlsx_shape_outline_width_pt)
+          .unwrap_or(automatic_axis_width * drawing_scale);
+        (color, width)
+      }),
   );
-  let mut items = lower_clustered_column_chart(
-    ChartFrame {
-      x_pt: rect.x_pt,
-      y_pt: rect.y_pt,
-      width_pt: rect.width_pt,
-      height_pt: rect.height_pt,
-    },
+  if let Some(style) = classic_surface_style {
+    let area_color =
+      xlsx_chart_tinted_scheme_color(xlsx_classic_chart_background_role(style), None);
+    chart_area_default.fill = xlsx_classic_chart_surface_fill(import, resource, style, area_color)
+      .resolve_over(&chart_area_default.fill)
+      .clone();
+    plot_area_default.fill = xlsx_classic_chart_surface_fill(
+      import,
+      resource,
+      style,
+      xlsx_classic_chart_plot_color(style),
+    )
+    .resolve_over(&plot_area_default.fill)
+    .clone();
+  }
+  let chart_area_theme_stroke = classic_axis_stroke
+    .or_else(|| {
+      (worksheet_category_3d && uses_default_classic_chart_frame(resource, chart_space))
+        .then(|| xlsx_classic_chart_frame_stroke(import, resource))
+    })
+    .or_else(|| inline_theme_pens.then(|| subtle_pen(XLSX_CHART_FRAME_PLACEHOLDER)));
+  if let Some(stroke) = chart_area_theme_stroke {
+    if dark_classic_style {
+      chart_area_default.stroke = common::ShapeStyleValue::NoPaint;
+    } else if let common::ShapeStyleValue::Paint(mut stroke) = stroke {
+      stroke.width.0 *= drawing_scale;
+      chart_area_default.stroke = common::ShapeStyleValue::Paint(stroke);
+    } else {
+      chart_area_default.stroke = stroke.resolve_over(&chart_area_default.stroke).clone();
+    }
+  }
+  let chart_area_style =
+    xlsx_shape_style(chart_area_properties, import, resource, chart_area_default);
+  let plot_area_style = xlsx_shape_style(plot_area_properties, import, resource, plot_area_default);
+  let mut items = lower_clustered_column_chart_with_title_paint(
+    frame,
     &chart,
-    shared_chart::automatic_chart_title(Some(import.styles.output_ui_language())),
+    automatic_title,
     &ClusteredColumnStyle {
+      print_scale: chart_scale.0,
       layout_profile: ChartLayoutProfile::Excel,
-      fixed_output_raster_dpi: crate::units::OFFICE_FIXED_OUTPUT_RASTER_DPI,
+      plot_groups,
+      fixed_output_raster_dpi: raster_dpi,
       chartsheet,
+      worksheet_category_layout,
+      pivot_field_buttons: match worksheet_category_layout {
+        Some(WorksheetCategoryLayout::Columns | WorksheetCategoryLayout::PivotColumns { .. }) => {
+          pivot_chart::field_buttons(import, chart_space, drawing_scale)
+        }
+        _ => None,
+      },
+      worksheet_pattern_offset: (!chartsheet).then(|| worksheet_pattern_offset(chart_scale)),
+      excel_2007_chart_defaults: import.excel_2007_chart_defaults,
       chart_style_id: chart_style.unwrap_or(2),
       modern_excel_profile: chart_style.is_some(),
       stroke_scale: drawing_scale,
-      automatic_line_width_pt: xlsx_chart_automatic_line_width_pt(import, resource, chart_space),
+      automatic_line_width_pt,
       has_explicit_title: chart_space
         .chart
         .title
@@ -12301,15 +17910,21 @@ fn lower_drawing_chart(
         0.0
       },
       title: title_style,
-      title_fill_color,
+      title_rich_style,
+      title_fill_color: None,
       label: legend_label_style.clone(),
+      table_border,
+      table_label_fill,
       table_label,
       legend: legend_label_style,
+      legend_entry_styles,
       category_axis_title: category_axis_title_style,
       value_axis_title: value_axis_title_style,
       additional_axis_titles: additional_axis_title_styles,
       category_label: category_label_style,
+      worksheet_scatter_x_label,
       value_label: value_label_style,
+      secondary_value_axis,
       series_label: series_label_style,
       data_label: data_label_style,
       data_label_styles,
@@ -12334,14 +17949,19 @@ fn lower_drawing_chart(
         .collect(),
       gridline_color,
       value_gridline_width_pt,
-      planar_axis_strokes: Default::default(),
+      value_major_gridline_stroke,
+      planar_axis_strokes,
       axis_line_width_pt,
       category_axis_line_color: None,
       value_axis_line_color: None,
       category_major_gridline,
       category_minor_gridline,
-      value_minor_gridline: None,
-      category_major_gridline_stroke: None,
+      value_minor_gridline,
+      category_major_gridline_stroke,
+      category_minor_gridline_stroke,
+      worksheet_3d_print: worksheet_print,
+      worksheet_plot_surface,
+      worksheet_series_axis,
       series_axis_strokes: Vec::new(),
       series_colors,
       series_point_colors,
@@ -12358,36 +17978,20 @@ fn lower_drawing_chart(
       series_point_effect_styles,
       series_point_marker_effect_styles,
       trendline_styles,
+      trendline_label_styles,
       error_bar_styles,
       group_decoration_styles,
       series_point_styles,
       surface_band_colors,
       surface_band_styles: Vec::new(),
-      data_label_fill_colors: chart
-        .series
-        .iter()
-        .map(|series| {
-          series
-            .data_labels
-            .iter()
-            .map(|label| {
-              label
-                .shape_properties
-                .and_then(shared_chart::chart_shape_solid_fill)
-                .and_then(|fill| xlsx_chart_solid_fill_color(fill, import, resource))
-            })
-            .collect()
-        })
-        .collect(),
-      legend_frame_style: xlsx_chart_shape_style(
-        chart_space
-          .chart
-          .legend
-          .as_deref()
-          .and_then(|legend| legend.chart_shape_properties.as_deref()),
+      data_label_fill_colors,
+      data_label_shape_styles,
+      legend_frame_style: xlsx_legend_frame(
+        chart_space,
         import,
         resource,
-        common::ShapeStyle::default(),
+        &chart_effect_resolver,
+        false,
       ),
       chart_area_style,
       plot_area_style,
@@ -12421,6 +18025,23 @@ fn lower_drawing_chart(
         resource,
         solid_chart_shape_style(None, None),
       ),
+    },
+    &|items, bounds, axis_title| {
+      let (properties, rotation) = axis_title
+        .map_or((title_properties, 0.0), |(title, rotation)| {
+          (title.chart_shape_properties.as_deref(), rotation)
+        });
+      if let Some(properties) = properties {
+        chart_title::paint(
+          items,
+          bounds,
+          properties,
+          import,
+          resource,
+          chart_scale.0,
+          rotation,
+        );
+      }
     },
   );
   resolve_xlsx_chart_background_image(import, resource, &mut items);
@@ -12486,6 +18107,23 @@ fn lower_drawing_chart(
     EXPLICIT_TITLE_INDEXED_SCATTER_TEXT_CLIP_SLACK
   } else if modern_derived_title_scatter_text {
     MODERN_DERIVED_TITLE_SCATTER_TEXT_CLIP_SLACK
+  } else if matches!(
+    worksheet_category_layout,
+    Some(WorksheetCategoryLayout::PivotBars { .. })
+  ) {
+    // Rotated axis labels are retained within a font em of the horizontal
+    // clip. Their hierarchy also clips paint to the chart's own frame.
+    ChartTextClipSlack {
+      left_em: 1.0,
+      ..DEFAULT_CHART_TEXT_CLIP_SLACK
+    }
+  } else if embedded_bars && import.excel_2007_chart_defaults {
+    // The 95% horizontal bar controls retain a caption whose last glyph
+    // ends 5.40pt before the continuation edge and omit it at 6.72pt.
+    ChartTextClipSlack {
+      left_em: 0.6,
+      ..DEFAULT_CHART_TEXT_CLIP_SLACK
+    }
   } else if multicomponent_data_labels {
     // Excel retains a boundary text field in the PDF text layer when its
     // origin is up to 0.6em beyond a horizontal worksheet clip; the clip
@@ -12495,6 +18133,12 @@ fn lower_drawing_chart(
   } else {
     DEFAULT_CHART_TEXT_CLIP_SLACK
   };
+  let text_clip = ChartTextClipSlack {
+    // Chart titles and legends can fall on separate vertical print pages.
+    // Retain text whose layout box reaches the worksheet clip.
+    clip_vertically: chartsheet || composed_category_chart || manual_scatter,
+    ..text_boundary_slack_em
+  };
   let mut metrics = TextMetrics::new();
   let right_truncated_date_ticks = shared_chart::date_axis_ticks(&chart)
     .unwrap_or_default()
@@ -12503,51 +18147,20 @@ fn lower_drawing_chart(
     .collect::<Vec<_>>();
   clip_chart_items_to_rect(
     &mut items,
-    page_clip_rect,
+    chart_scale.chart_rect(page_clip_rect),
     &mut metrics,
-    text_boundary_slack_em,
+    text_clip,
     &right_truncated_date_ticks,
   );
-  if let Some(hyperlink_url) = drawing_object_hyperlink_url(drawing, &anchor.object) {
-    let left = rect.x_pt.max(page_clip_rect.x_pt);
-    let top = rect.y_pt.max(page_clip_rect.y_pt);
-    let right = (rect.x_pt + rect.width_pt).min(page_clip_rect.x_pt + page_clip_rect.width_pt);
-    let bottom = (rect.y_pt + rect.height_pt).min(page_clip_rect.y_pt + page_clip_rect.height_pt);
-    if right > left && bottom > top {
-      items.push(PageItem::LinkArea(LinkAreaItem {
-        x_pt: left,
-        y_pt: top,
-        width_pt: right - left,
-        height_pt: bottom - top,
-        hyperlink_url: hyperlink_url.into_owned(),
-      }));
-    }
-  }
+  // A worksheet print clip and uniform coordinate scale can share the page
+  // stream. Keep ordinary chart text in that stream with its own font.
+  let mut items = chart_scale.compose(
+    items,
+    (embedded_pivot_chart || composed_category_chart || automatic_date_line || automatic_scatter)
+      .then_some(page_clip_rect),
+  );
+  push_drawing_chart_link(&mut items, drawing, anchor, rect, page_clip_rect);
   Some(items)
-}
-
-fn excel_empty_automatic_title_is_visible(chart_space: &c::ChartSpace) -> bool {
-  let Some(title) = chart_space.chart.title.as_deref() else {
-    return false;
-  };
-  if title.chart_text.is_some() {
-    return false;
-  }
-  let explicitly_retained = chart_space
-    .chart
-    .auto_title_deleted
-    .as_ref()
-    .is_some_and(|deleted| deleted.val.is_some_and(|value| !value.as_bool()));
-  let overlay_placeholder = title
-    .overlay
-    .as_ref()
-    .is_some_and(|overlay| overlay.val.is_none_or(|value| value.as_bool()))
-    && chart_space
-      .chart
-      .auto_title_deleted
-      .as_ref()
-      .is_none_or(|deleted| deleted.val.is_some_and(|value| !value.as_bool()));
-  explicitly_retained || overlay_placeholder
 }
 
 fn apply_excel_chart_missing_value_treatment(
@@ -12601,80 +18214,109 @@ fn apply_excel_automatic_series_names(
   chart: &mut shared_chart::ClusteredColumnChart<'_>,
   ui_language: Option<&str>,
 ) {
-  for (index, series) in chart.series.iter_mut().enumerate() {
-    if series.has_explicit_name {
+  let prefix = crate::localization::office_chart_series_prefix(ui_language);
+  let pivot_chart = chart.pivot_source.is_some();
+  for series in &mut chart.series {
+    if series.has_explicit_name
+      && (pivot_chart
+        || !series
+          .name_formula
+          .is_some_and(unqualified_chart_series_reference))
+    {
       continue;
     }
-    let shared_name = shared_chart::automatic_series_title(ui_language, index + 1);
-    // Excel's synthesized legend labels are `Series1` / `系列1`; Word and
-    // PowerPoint retain their host-specific spaced labels in the shared model.
-    let excel_name = shared_name.replace(' ', "");
-    series.name.clone_from(&excel_name);
+    // A bare name or cell address cannot anchor a chart formula to a
+    // workbook sheet. Excel discards its cache and uses the stable c:idx.
+    series.has_explicit_name = false;
+    series.has_nonempty_explicit_name = false;
+    series.name = format!("{prefix}{}", series.formatting_index as u64 + 1);
     for label in &mut series.data_labels {
-      label.update_series_name(&excel_name);
+      label.update_series_name(&series.name);
     }
   }
 }
 
-fn resolve_hidden_chart_values(
+fn unqualified_chart_series_reference(formula: &str) -> bool {
+  let formula = formula.trim();
+  let formula = formula.strip_prefix('=').unwrap_or(formula);
+  if formula.contains('!') {
+    return false;
+  }
+  if CellRange::parse_a1_range(formula).is_some() {
+    return true;
+  }
+  let mut name = formula.chars();
+  name
+    .next()
+    .is_some_and(|character| character.is_alphabetic() || matches!(character, '_' | '\\'))
+    && name.all(|character| character.is_alphanumeric() || matches!(character, '_' | '.' | '\\'))
+    && !formula.eq_ignore_ascii_case("TRUE")
+    && !formula.eq_ignore_ascii_case("FALSE")
+}
+
+fn resolve_chart_references(
   import: &ExcelImport,
   chart_space: &c::ChartSpace,
   chart: &mut shared_chart::ClusteredColumnChart<'_>,
 ) {
-  // ECMA-376 21.2.2.146: false means the chart is not restricted to visible
-  // cells. Excel/LibreOffice caches may contain only visible points even when
-  // the backing range includes hidden rows, so the workbook is authoritative
-  // for this explicit mode. Missing/invalid references retain the cache.
   let include_hidden_cells = chart_space
     .chart
     .plot_visible_only
     .as_ref()
     .and_then(|value| value.val)
     .is_some_and(|value| !value.as_bool());
-  let mut resolved_any = false;
-  let mut resolved_categories_from_reference = false;
-  let mut name_replacements = Vec::new();
+  let pivot_chart = chart.pivot_source.is_some();
   for series in &mut chart.series {
-    if !series.has_nonempty_explicit_name
+    // PivotCharts cache an assembled measure/member caption. Plain chart
+    // references assemble the formatted values in worksheet order.
+    if series.has_explicit_name
+      && (!pivot_chart || !series.has_nonempty_explicit_name)
       && let Some(formula) = series.name_formula
-      && let Some(name) = chart_reference_text_values(import, formula)
-        .and_then(|values| values.into_iter().find(|value| !value.is_empty()))
+      && let Some(mut values) = chart_reference_text_values(import, formula, true)
     {
-      let old_name = std::mem::replace(&mut series.name, name);
-      series.has_nonempty_explicit_name = true;
+      // A linked blank name has an empty label and still keeps its legend
+      // key. Excel only synthesizes an automatic series label for absent tx.
+      values.retain(|value| !value.is_empty());
+      let mut name = values.join(" ");
+      // A worksheet series reference contributes at most 255 UTF-16 code
+      // units. The literal XML name keeps its own full text.
+      const LINKED_SERIES_NAME_LIMIT: usize = 255;
+      if name.len() > LINKED_SERIES_NAME_LIMIT {
+        let mut units = 0;
+        if let Some(end) = name.char_indices().find_map(|(offset, character)| {
+          units += character.len_utf16();
+          (units > LINKED_SERIES_NAME_LIMIT).then_some(offset)
+        }) {
+          name.truncate(end);
+        }
+      }
+      series.name = name;
+      series.has_nonempty_explicit_name = !series.name.trim().is_empty();
       for label in &mut series.data_labels {
         label.update_series_name(&series.name);
       }
-      name_replacements.push((old_name, series.name.clone()));
     }
 
-    let values_missing = series.values.is_empty() || series.values.iter().all(Option::is_none);
-    if (include_hidden_cells || values_missing)
-      && let Some(formula) = series.value_formula
-      && let Some(values) = chart_reference_numeric_values(import, formula)
-    {
-      series.values = values;
-      resolved_any = true;
-    }
-
-    let x_values_missing =
-      series.x_values.is_empty() || series.x_values.iter().all(Option::is_none);
-    if (include_hidden_cells || x_values_missing)
-      && let Some(formula) = series.x_value_formula
-      && let Some(values) = chart_reference_numeric_values(import, formula)
-    {
-      series.x_values = values;
-      resolved_any = true;
-    }
-
-    let bubble_sizes_missing =
-      series.bubble_sizes.is_empty() || series.bubble_sizes.iter().all(Option::is_none);
-    if (include_hidden_cells || bubble_sizes_missing)
-      && let Some(formula) = series.bubble_size_formula
-      && let Some(values) = chart_reference_numeric_values(import, formula)
-    {
-      series.bubble_sizes = values;
-      resolved_any = true;
+    update_chart_numeric_reference(
+      import,
+      series.value_formula,
+      &mut series.values,
+      include_hidden_cells,
+      !pivot_chart,
+      chart_series_cell_number,
+    );
+    for (formula, cache) in [
+      (series.x_value_formula, &mut series.x_values),
+      (series.bubble_size_formula, &mut series.bubble_sizes),
+    ] {
+      update_chart_numeric_reference(
+        import,
+        formula,
+        cache,
+        include_hidden_cells,
+        !pivot_chart,
+        chart_cell_number,
+      );
     }
 
     for error_bars in &mut series.error_bars {
@@ -12687,34 +18329,33 @@ fn resolve_hidden_chart_values(
       else {
         continue;
       };
-      let positive_missing =
-        positive_values.is_empty() || positive_values.iter().all(Option::is_none);
-      if (include_hidden_cells || positive_missing)
-        && let Some(formula) = *positive_formula
-        && let Some(values) = chart_reference_numeric_values(import, formula)
-      {
-        *positive_values = values;
-        resolved_any = true;
-      }
-      let negative_missing =
-        negative_values.is_empty() || negative_values.iter().all(Option::is_none);
-      if (include_hidden_cells || negative_missing)
-        && let Some(formula) = *negative_formula
-        && let Some(values) = chart_reference_numeric_values(import, formula)
-      {
-        *negative_values = values;
-        resolved_any = true;
+      for (formula, cache) in [
+        (*positive_formula, positive_values),
+        (*negative_formula, negative_values),
+      ] {
+        update_chart_numeric_reference(
+          import,
+          formula,
+          cache,
+          include_hidden_cells,
+          !pivot_chart,
+          chart_cell_number,
+        );
       }
     }
   }
 
-  if let Some(shared_chart::ChartTitleText::Explicit(title)) = chart.title.as_mut() {
-    for (old_name, new_name) in name_replacements {
-      if title == &old_name {
-        title.clone_from(&new_name);
-        break;
-      }
-    }
+  if chart_space
+    .chart
+    .title
+    .as_deref()
+    .is_none_or(|source| source.chart_text.is_none())
+  {
+    let named_series = match chart.series.as_slice() {
+      [only] if only.has_explicit_name => Some(only.name.as_str()),
+      _ => None,
+    };
+    chart.title = shared_chart::excel_chart_title(&chart_space.chart, named_series);
   }
 
   let category_formula = chart
@@ -12733,7 +18374,7 @@ fn resolve_hidden_chart_values(
     // intentional sparse/blank labels). Only reconstruct categories when the
     // package supplied no usable cache at all.
     && !chart.has_explicit_categories
-    && let Some(categories) = chart_reference_text_values(import, &formula)
+    && let Some(categories) = chart_reference_text_values(import, &formula, false)
     && !categories.is_empty()
   {
     chart.category_axis_values =
@@ -12741,25 +18382,9 @@ fn resolve_hidden_chart_values(
     chart.cached_category_count = categories.len();
     chart.categories = categories;
     chart.has_explicit_categories = true;
-    resolved_any = true;
-    resolved_categories_from_reference = true;
   }
-  if resolved_any
-    && !resolved_categories_from_reference
-    && chart
-      .categories
-      .iter()
-      .all(|value| value.parse::<usize>().is_ok())
-  {
-    let category_count = chart
-      .series
-      .iter()
-      .map(|series| series.values.len())
-      .max()
-      .unwrap_or(0);
-    chart.categories = (1..=category_count)
-      .map(|index| index.to_string())
-      .collect();
+  if !chart.has_explicit_categories {
+    shared_chart::resize_default_cartesian_categories(&chart.series, &mut chart.categories);
   }
 }
 
@@ -12767,35 +18392,154 @@ fn chart_reference_sheet_and_range<'a>(
   import: &'a ExcelImport,
   formula: &str,
 ) -> Option<(&'a CalcSheet, CellRange)> {
-  let (sheet_name, _) = formula.rsplit_once('!')?;
+  let (sheet_name, range) = local_worksheet_reference(formula)?;
+  let sheet = import
+    .sheets
+    .iter()
+    .find(|sheet| sheet.name == sheet_name)?;
+  Some((sheet, range))
+}
+
+fn local_worksheet_reference(formula: &str) -> Option<(String, CellRange)> {
+  let (sheet_name, address) = formula.rsplit_once('!')?;
   // External workbook references require link resolution and must keep using
   // the embedded chart cache until that ownership is modeled.
   if sheet_name.contains('[') || sheet_name.contains(']') {
     return None;
   }
   let sheet_name = sheet_name.trim().trim_matches('\'').replace("''", "'");
-  let sheet = import
-    .sheets
-    .iter()
-    .find(|sheet| sheet.name == sheet_name)?;
-  let range = CellRange::parse_a1_range(formula)?;
-  Some((sheet, range))
+  let range = CellRange::parse_a1_range(address)?;
+  Some((sheet_name, range))
+}
+
+fn update_chart_numeric_reference(
+  import: &ExcelImport,
+  formula: Option<&str>,
+  cache: &mut Vec<Option<f64>>,
+  include_hidden_cells: bool,
+  plain_chart: bool,
+  cell_number: fn(&CalcCell) -> Option<f64>,
+) {
+  let Some((sheet, mut range)) =
+    formula.and_then(|formula| chart_reference_sheet_and_range(import, formula))
+  else {
+    return;
+  };
+  // Excel omits the terminal table totals row from a vertical series
+  // range. A direct reference to the totals cell and a range extending
+  // past the table both plot that value.
+  if plain_chart
+    && range.start.col == range.end.col
+    && range.start.row < range.end.row
+    && sheet.resources.tables.iter().any(|table| {
+      table.totals_rows > 0
+        && table.range.is_some_and(|table_range| {
+          range.end.row == table_range.end.row && table_range.contains(range.end)
+        })
+    })
+  {
+    range.end.row -= 1;
+  }
+  // The local range owns the points when visibility cannot change its shape.
+  // A cache can encode a filtered subset when the worksheet hides rows or
+  // columns. Retain that subset unless the chart explicitly includes them.
+  if include_hidden_cells
+    || cache.iter().all(Option::is_none)
+    || (plain_chart
+      && (range.start.col..=range.end.col).all(|col| sheet.column_width_pt(col) > 0.0)
+      && (range.start.row..=range.end.row).all(|row| sheet.row_height_pt(row) > 0.0))
+  {
+    *cache = chart_range_numeric_values(sheet, range, cell_number);
+  } else if !import.refreshed_formula_cells.is_empty() {
+    refresh_chart_numeric_cache(import, sheet, range, cache, cell_number);
+  }
+}
+
+fn refresh_chart_numeric_cache(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  range: CellRange,
+  cache: &mut [Option<f64>],
+  cell_number: fn(&CalcCell) -> Option<f64>,
+) {
+  let rows = range.start.row..=range.end.row;
+  let columns = range.start.col..=range.end.col;
+  let width = columns.clone().count();
+  let refreshed = |address| {
+    import
+      .refreshed_formula_cells
+      .contains(&(sheet.workbook_index, address))
+  };
+  let row_visible = |row| sheet.row_height_pt(row) > 0.0;
+  let column_visible = |col| sheet.column_width_pt(col) > 0.0;
+  // Visible-only caches can index the full rectangle or omit hidden rows
+  // and columns. Patch only points whose range position can be recovered.
+  if rows.clone().count().checked_mul(width) == Some(cache.len()) {
+    for (index, value) in cache.iter_mut().enumerate() {
+      let address = CellAddress {
+        row: range.start.row + (index / width) as u32,
+        col: range.start.col + (index % width) as u32,
+      };
+      if refreshed(address) && row_visible(address.row) && column_visible(address.col) {
+        *value = sheet.cell_at(address).and_then(cell_number);
+      }
+    }
+  } else {
+    let rows: Vec<_> = rows.filter(|&row| row_visible(row)).collect();
+    let columns: Vec<_> = columns.filter(|&col| column_visible(col)).collect();
+    if rows.len().checked_mul(columns.len()) == Some(cache.len()) {
+      let addresses = rows
+        .into_iter()
+        .flat_map(|row| columns.iter().map(move |&col| CellAddress { row, col }));
+      for (value, address) in cache.iter_mut().zip(addresses) {
+        if refreshed(address) {
+          *value = sheet.cell_at(address).and_then(cell_number);
+        }
+      }
+    }
+  }
+}
+
+fn chart_cell_number(cell: &CalcCell) -> Option<f64> {
+  cell
+    .cached_value
+    .as_deref()
+    .and_then(|value| value.parse::<f64>().ok())
+}
+
+fn chart_series_cell_number(cell: &CalcCell) -> Option<f64> {
+  match cell.data_type {
+    // The ordinate from a local chart reference is zero for text and ordinary
+    // Excel errors. Empty cells and #N/A keep the missing-point treatment.
+    Some(x::CellValues::Error) => (cell.cached_value.as_deref()? != "#N/A").then_some(0.0),
+    Some(x::CellValues::SharedString | x::CellValues::InlineString | x::CellValues::String) => {
+      Some(0.0)
+    }
+    _ => chart_cell_number(cell),
+  }
 }
 
 fn chart_reference_numeric_values(import: &ExcelImport, formula: &str) -> Option<Vec<Option<f64>>> {
   let (sheet, range) = chart_reference_sheet_and_range(import, formula)?;
+  Some(chart_range_numeric_values(sheet, range, chart_cell_number))
+}
+
+fn chart_range_numeric_values(
+  sheet: &CalcSheet,
+  range: CellRange,
+  cell_number: fn(&CalcCell) -> Option<f64>,
+) -> Vec<Option<f64>> {
   let mut values = Vec::new();
   for row in range.start.row..=range.end.row {
     for col in range.start.col..=range.end.col {
       values.push(
         sheet
           .cell_at(CellAddress { col, row })
-          .and_then(|cell| cell.cached_value.as_deref())
-          .and_then(|value| value.parse::<f64>().ok()),
+          .and_then(cell_number),
       );
     }
   }
-  Some(values)
+  values
 }
 
 fn chart_reference_number_format_code(import: &ExcelImport, formula: &str) -> Option<String> {
@@ -12820,20 +18564,108 @@ fn chart_reference_number_format_code(import: &ExcelImport, formula: &str) -> Op
   None
 }
 
-fn chart_reference_text_values(import: &ExcelImport, formula: &str) -> Option<Vec<String>> {
-  let (sheet, range) = chart_reference_sheet_and_range(import, formula)?;
-  let mut values = Vec::new();
-  for row in range.start.row..=range.end.row {
-    for col in range.start.col..=range.end.col {
-      values.push(
-        sheet
-          .cell_at(CellAddress { col, row })
-          .map(|cell| cell.display_text.clone())
-          .unwrap_or_default(),
-      );
+fn resolve_data_label_number_formats(
+  import: &ExcelImport,
+  chart: &mut shared_chart::ClusteredColumnChart<'_>,
+) {
+  for series in &mut chart.series {
+    if series.data_labels.is_empty() {
+      continue;
+    }
+    let worksheet_values = series
+      .value_formula
+      .and_then(|formula| chart_reference_sheet_and_range(import, formula));
+    let display_unit = shared_chart::series_value_display_unit(
+      &chart.axis_sets,
+      chart.value_axis,
+      series.axis_set_index,
+    );
+    for label in &mut series.data_labels {
+      if !label.value_format_source_linked || label.value_component_index.is_none() {
+        continue;
+      }
+      let format = worksheet_values
+        .and_then(|(sheet, range)| {
+          let columns = (range.end.col - range.start.col + 1) as usize;
+          let row = u32::try_from(label.point_index / columns).ok()?;
+          if row > range.end.row - range.start.row {
+            return None;
+          }
+          let address = CellAddress {
+            col: range.start.col + (label.point_index % columns) as u32,
+            row: range.start.row + row,
+          };
+          let style = sheet.effective_cell_style_index_at(address);
+          Some(
+            import
+              .styles
+              .number_format_code_for_cell(style)
+              .unwrap_or("General"),
+          )
+        })
+        .or(series.number_format_code);
+      if let Some(format) = format
+        && Some(format) != label.value_format_code
+        && let Some(value) = series.values.get(label.point_index).copied().flatten()
+      {
+        label.format_value_component(value / display_unit, Some(format));
+      }
     }
   }
-  Some(values)
+}
+
+fn chart_reference_text_values(
+  import: &ExcelImport,
+  formula: &str,
+  format_numbers: bool,
+) -> Option<Vec<String>> {
+  let (sheet, range) = chart_reference_sheet_and_range(import, formula)?;
+  Some(chart_range_text_values(
+    import,
+    sheet,
+    range,
+    format_numbers,
+    usize::MAX,
+  ))
+}
+
+fn chart_label_cell_text(import: &ExcelImport, formula: &str, count: usize) -> Option<Vec<String>> {
+  let (sheet_name, range) = local_worksheet_reference(formula)?;
+  let Some(sheet) = import
+    .sheets
+    .iter()
+    .find(|sheet| sheet.name.eq_ignore_ascii_case(&sheet_name))
+  else {
+    // Excel prints the lookup error for an A1 reference to a missing sheet.
+    // A saved #REF! without an A1 reference continues to use its label cache.
+    return Some(vec!["#REF!".to_owned(); count]);
+  };
+  Some(chart_range_text_values(import, sheet, range, true, count))
+}
+
+fn chart_range_text_values(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  range: CellRange,
+  format_numbers: bool,
+  count: usize,
+) -> Vec<String> {
+  (range.start.row..=range.end.row)
+    .flat_map(|row| (range.start.col..=range.end.col).map(move |col| CellAddress { col, row }))
+    .take(count)
+    .map(|address| {
+      sheet
+        .cell_at(address)
+        .map(|cell| {
+          if format_numbers {
+            cell.number_formatted_text(&import.styles).into_owned()
+          } else {
+            cell.display_text.clone()
+          }
+        })
+        .unwrap_or_default()
+    })
+    .collect()
 }
 
 fn xlsx_chart_latin_typeface(chart_space: &c::ChartSpace) -> Option<&str> {
@@ -12890,11 +18722,7 @@ fn apply_xlsx_chart_rich_title_properties(
   title: &c::Title,
   import: &ExcelImport,
 ) {
-  let Some(c::ChartTextChoice::RichText(rich)) = title
-    .chart_text
-    .as_deref()
-    .and_then(|text| text.chart_text_choice.as_ref())
-  else {
+  let Some(rich) = shared_chart::chart_title_rich_text(Some(title)) else {
     return;
   };
   let Some(paragraph) = rich.paragraph.first() else {
@@ -12922,9 +18750,123 @@ fn apply_xlsx_chart_rich_title_properties(
   }
 }
 
+fn xlsx_chart_rich_title_style(
+  rich: &c::RichText,
+  base: &TextStyle,
+  import: &ExcelImport,
+  include_single_run: bool,
+) -> Option<ChartTitleRichStyle> {
+  let first = rich.paragraph.first()?;
+  if !include_single_run
+    && rich.paragraph.len() == 1
+    && let [a::ParagraphChoice::Run(run)] = first.paragraph_choice.as_slice()
+    && !run.text.contains(['\r', '\n'])
+    && first
+      .paragraph_properties
+      .as_deref()
+      .is_none_or(|properties| {
+        properties.alignment.is_none()
+          && properties.line_spacing.is_none()
+          && properties.space_before.is_none()
+          && properties.space_after.is_none()
+      })
+  {
+    return None;
+  }
+  if rich
+    .paragraph
+    .iter()
+    .flat_map(|paragraph| &paragraph.paragraph_choice)
+    .any(|choice| matches!(choice, a::ParagraphChoice::TextMath(_)))
+  {
+    return None;
+  }
+  let finish = |mut style: TextStyle| {
+    style.drawingml_nominal_font_size_pt = Some(style.font_size_pt);
+    style.apply_drawingml_automatic_escapement(true);
+    crate::docx::quantize_word_fixed_output_text_style(&mut style);
+    style
+  };
+  let paragraphs = rich
+    .paragraph
+    .iter()
+    .map(|paragraph| {
+      let mut paragraph_style = base.clone();
+      if let Some(properties) = paragraph
+        .paragraph_properties
+        .as_deref()
+        .and_then(|properties| properties.default_run_properties.as_deref())
+      {
+        apply_xlsx_default_run_properties(&mut paragraph_style, properties, import);
+      }
+      let resolve = |properties: Option<&a::RunProperties>| {
+        let mut style = paragraph_style.clone();
+        if let Some(properties) = properties {
+          apply_xlsx_run_properties(&mut style, properties, import);
+        }
+        finish(style)
+      };
+      let choices = paragraph
+        .paragraph_choice
+        .iter()
+        .map(|choice| match choice {
+          a::ParagraphChoice::Run(run) => Some(resolve(run.run_properties.as_deref())),
+          a::ParagraphChoice::Field(field) => Some(resolve(field.run_properties.as_deref())),
+          a::ParagraphChoice::Break(line) => Some(resolve(line.run_properties.as_deref())),
+          _ => None,
+        })
+        .collect();
+      let mut end = paragraph_style;
+      if let Some(properties) = paragraph.end_paragraph_run_properties.as_deref() {
+        if let Some(size) = properties.font_size.filter(|size| *size > 0) {
+          end.font_size_pt = size as f32 / 100.0;
+        }
+        if let Some(bold) = &properties.bold {
+          end.bold = bold.as_bool();
+        }
+        if let Some(italic) = &properties.italic {
+          end.italic = italic.as_bool();
+        }
+        if let Some(typeface) = properties
+          .latin_font
+          .as_ref()
+          .and_then(|font| font.typeface.as_deref())
+          .filter(|typeface| !typeface.trim().is_empty())
+        {
+          end.font_family = Some(Arc::from(
+            import.styles.resolve_drawingml_theme_font(typeface),
+          ));
+        }
+      }
+      let end = Some(finish(end));
+      ChartTitleParagraphStyle { choices, end }
+    })
+    .collect();
+  Some(ChartTitleRichStyle {
+    default: finish(base.clone()),
+    paragraphs,
+  })
+}
+
+fn apply_xlsx_classic_rich_title_defaults(style: &mut TextStyle, rich: &c::RichText) {
+  // A paragraph's default run properties select the chart's existing font
+  // role even when the properties element has no attributes.
+  if rich.paragraph.iter().all(|paragraph| {
+    paragraph
+      .paragraph_properties
+      .as_ref()
+      .is_none_or(|properties| properties.default_run_properties.is_none())
+  }) {
+    style.font_size_pt = 18.0;
+    style.font_family = Some(Arc::from("Arial"));
+    style.bold = false;
+  }
+}
+
 fn xlsx_chart_axis_title_style(
   base_style: &TextStyle,
   source: Option<(&c::Title, f32)>,
+  classic_rich_titles: bool,
   import: &ExcelImport,
 ) -> TextStyle {
   let mut style = base_style.clone();
@@ -12935,12 +18877,33 @@ fn xlsx_chart_axis_title_style(
     return style;
   };
   style.rotation_deg = automatic_rotation_deg;
+  if classic_rich_titles && let Some(rich) = shared_chart::chart_title_rich_text(Some(title)) {
+    apply_xlsx_classic_rich_title_defaults(&mut style, rich);
+  }
+  if title.chart_text.is_none() {
+    // The editing locale selects the Han face for a generated title while
+    // kana retains the Japanese supplemental theme face.
+    style.drawingml_japanese_font_family = import
+      .styles
+      .drawingml_minor_east_asian_font_for_language(Some("ja-JP"))
+      .map(Arc::from);
+  }
   if let Some(properties) = title.text_properties.as_deref() {
     apply_xlsx_chart_text_properties(&mut style, properties, import);
   }
   apply_xlsx_chart_rich_title_properties(&mut style, title, import);
-  if let Some(rotation) = shared_chart::title_rotation_degrees(title) {
-    style.rotation_deg = rotation;
+  if let Some(body) = excel_chart::axis_title_body(title) {
+    let writing_angle = match body.vertical {
+      Some(a::TextVerticalValues::Horizontal) => Some(0.0),
+      Some(a::TextVerticalValues::Vertical) => Some(90.0),
+      Some(a::TextVerticalValues::Vertical270) => Some(-90.0),
+      _ => None,
+    };
+    if writing_angle.is_some() || body.rotation.is_some() {
+      let rotation = body.rotation.map_or(0.0, |angle| angle as f32 / 60_000.0);
+      style.rotation_deg =
+        (rotation + writing_angle.unwrap_or_default() + 180.0).rem_euclid(360.0) - 180.0;
+    }
   }
   style
 }
@@ -12948,16 +18911,47 @@ fn xlsx_chart_axis_title_style(
 fn xlsx_chart_data_label_host_styles(
   labels: &[shared_chart::ClusteredColumnDataLabel<'_>],
   base_style: &TextStyle,
+  classic_pie_typeface: Option<&str>,
   import: &ExcelImport,
 ) -> (Vec<Option<TextStyle>>, Vec<Vec<TextStyle>>) {
   let mut label_styles = Vec::with_capacity(labels.len());
   let mut rich_text_styles = Vec::with_capacity(labels.len());
+  let apply_label_kerning = |style: &mut TextStyle, kerning| {
+    if let Some(minimum) = drawingml_kerning_minimum_size_pt(kerning) {
+      style.kerning_minimum_size_pt = Some(minimum);
+    }
+  };
   for label in labels {
     let mut label_style = base_style.clone();
-    if let Some(properties) = label.text_properties {
-      apply_xlsx_chart_text_properties(&mut label_style, properties, import);
+    if let Some(defaults) = label
+      .text_properties
+      .and_then(|properties| chart_default_run_properties(properties).next())
+    {
+      apply_xlsx_default_run_properties(&mut label_style, defaults, import);
+      apply_label_kerning(&mut label_style, defaults.kerning);
     }
-    label_styles.push(label.text_properties.is_some().then(|| label_style.clone()));
+    let builtin_family = classic_pie_typeface
+      .filter(|_| label.rich_text_runs.is_empty())
+      .and_then(|inherited| {
+        // With a classic chart theme, generated pie captions use Office's
+        // chart font scheme for these placeholders. Explicit family names
+        // and chart theme overrides follow the normal font resolution.
+        match label
+          .text_properties
+          .and_then(chart_text_properties_latin_typeface)
+          .unwrap_or(inherited)
+        {
+          "+mn-lt" => Some("Calibri"),
+          "+mj-lt" => Some("Cambria"),
+          _ => None,
+        }
+      });
+    if let Some(family) = builtin_family {
+      label_style.font_family = Some(Arc::from(family));
+    }
+    label_styles.push(
+      (label.text_properties.is_some() || builtin_family.is_some()).then(|| label_style.clone()),
+    );
     rich_text_styles.push(
       label
         .rich_text_runs
@@ -12966,9 +18960,11 @@ fn xlsx_chart_data_label_host_styles(
           let mut style = label_style.clone();
           if let Some(properties) = run.paragraph_default_run_properties {
             apply_xlsx_default_run_properties(&mut style, properties, import);
+            apply_label_kerning(&mut style, properties.kerning);
           }
           if let Some(properties) = run.run_properties {
             apply_xlsx_run_properties(&mut style, properties, import);
+            apply_label_kerning(&mut style, properties.kerning);
           }
           style
         })
@@ -12986,6 +18982,14 @@ fn apply_xlsx_default_run_properties(
   if let Some(size) = properties.font_size.filter(|size| *size > 0) {
     style.font_size_pt = size as f32 / 100.0;
   }
+  apply_xlsx_drawing_common_run_properties(
+    style,
+    properties.capital,
+    properties.spacing.map(|spacing| spacing.to_points() as f32),
+    properties
+      .baseline
+      .map(|baseline| baseline.as_drawingml_percent() as f32),
+  );
   if let Some(bold) = properties.bold.as_ref() {
     style.bold = bold.as_bool();
   }
@@ -13002,8 +19006,27 @@ fn apply_xlsx_default_run_properties(
       import.styles.resolve_drawingml_theme_font(typeface),
     ));
   }
+  if let Some(language) = properties.language.as_deref() {
+    style.language = Some(Arc::from(language));
+  }
+  apply_xlsx_drawing_script_fonts(
+    style,
+    properties.east_asian_font.as_ref(),
+    properties.complex_script_font.as_ref(),
+    properties.symbol_font.as_ref(),
+    import,
+  );
   if let Some(color) = default_run_properties_color(properties, import) {
     style.color = color;
+  }
+  apply_xlsx_text_decorations(style, properties.underline, properties.strike);
+  if let Some(fill) = properties.default_run_properties_choice4.as_ref() {
+    style.underline_color = match fill {
+      a::DefaultRunPropertiesChoice4::UnderlineFillText => None,
+      a::DefaultRunPropertiesChoice4::UnderlineFill(fill) => {
+        xlsx_drawing_underline_fill_color(fill, import)
+      }
+    };
   }
 }
 
@@ -13015,6 +19038,14 @@ fn apply_xlsx_run_properties(
   if let Some(size) = properties.font_size.filter(|size| *size > 0) {
     style.font_size_pt = size as f32 / 100.0;
   }
+  apply_xlsx_drawing_common_run_properties(
+    style,
+    properties.capital,
+    properties.spacing.map(|spacing| spacing.to_points() as f32),
+    properties
+      .baseline
+      .map(|baseline| baseline.as_drawingml_percent() as f32),
+  );
   if let Some(bold) = properties.bold.as_ref() {
     style.bold = bold.as_bool();
   }
@@ -13031,90 +19062,20 @@ fn apply_xlsx_run_properties(
       import.styles.resolve_drawingml_theme_font(typeface),
     ));
   }
+  if let Some(language) = properties.language.as_deref() {
+    style.language = Some(Arc::from(language));
+  }
+  apply_xlsx_drawing_script_fonts(
+    style,
+    properties.east_asian_font.as_ref(),
+    properties.complex_script_font.as_ref(),
+    properties.symbol_font.as_ref(),
+    import,
+  );
   if let Some(color) = run_properties_color(properties, import) {
     style.color = color;
   }
-}
-
-fn apply_xlsx_drawing_default_run_properties(
-  style: &mut TextStyle,
-  properties: &a::DefaultRunProperties,
-  import: &ExcelImport,
-) {
-  apply_xlsx_default_run_properties(style, properties, import);
-  if let Some(language) = properties.language.as_deref() {
-    style.language = Some(Arc::from(language));
-  }
-  if let Some(minimum_size_pt) = drawingml_kerning_minimum_size_pt(properties.kerning) {
-    style.kerning_minimum_size_pt = Some(minimum_size_pt);
-  }
-  apply_xlsx_drawing_common_run_properties(
-    style,
-    properties.underline,
-    properties.strike,
-    properties.capital,
-    properties.spacing.map(|spacing| spacing.to_points() as f32),
-    properties
-      .baseline
-      .map(|baseline| baseline.as_drawingml_percent() as f32),
-  );
-  apply_xlsx_drawing_script_fonts(
-    style,
-    properties.east_asian_font.as_ref(),
-    properties.complex_script_font.as_ref(),
-    properties.symbol_font.as_ref(),
-    import,
-  );
-  if let Some(a::DefaultRunPropertiesChoice::SolidFill(fill)) =
-    properties.default_run_properties_choice1.as_ref()
-    && let Some(color) = xlsx_drawing_text_solid_fill_color(fill, import)
-  {
-    style.color = color;
-  }
-  if let Some(fill) = properties.default_run_properties_choice4.as_ref() {
-    style.underline_color = match fill {
-      a::DefaultRunPropertiesChoice4::UnderlineFillText => None,
-      a::DefaultRunPropertiesChoice4::UnderlineFill(fill) => {
-        xlsx_drawing_underline_fill_color(fill, import)
-      }
-    };
-  }
-}
-
-fn apply_xlsx_drawing_run_properties(
-  style: &mut TextStyle,
-  properties: &a::RunProperties,
-  import: &ExcelImport,
-) {
-  apply_xlsx_run_properties(style, properties, import);
-  if let Some(language) = properties.language.as_deref() {
-    style.language = Some(Arc::from(language));
-  }
-  if let Some(minimum_size_pt) = drawingml_kerning_minimum_size_pt(properties.kerning) {
-    style.kerning_minimum_size_pt = Some(minimum_size_pt);
-  }
-  apply_xlsx_drawing_common_run_properties(
-    style,
-    properties.underline,
-    properties.strike,
-    properties.capital,
-    properties.spacing.map(|spacing| spacing.to_points() as f32),
-    properties
-      .baseline
-      .map(|baseline| baseline.as_drawingml_percent() as f32),
-  );
-  apply_xlsx_drawing_script_fonts(
-    style,
-    properties.east_asian_font.as_ref(),
-    properties.complex_script_font.as_ref(),
-    properties.symbol_font.as_ref(),
-    import,
-  );
-  if let Some(a::RunPropertiesChoice::SolidFill(fill)) = properties.run_properties_choice1.as_ref()
-    && let Some(color) = xlsx_drawing_text_solid_fill_color(fill, import)
-  {
-    style.color = color;
-  }
+  apply_xlsx_text_decorations(style, properties.underline, properties.strike);
   if let Some(fill) = properties.run_properties_choice4.as_ref() {
     style.underline_color = match fill {
       a::RunPropertiesChoice4::UnderlineFillText => None,
@@ -13125,20 +19086,154 @@ fn apply_xlsx_drawing_run_properties(
   }
 }
 
-fn apply_xlsx_drawing_common_run_properties(
+fn apply_xlsx_text_decorations(
   style: &mut TextStyle,
   underline: Option<a::TextUnderlineValues>,
   strike: Option<a::TextStrikeValues>,
-  capital: Option<a::TextCapsValues>,
-  spacing_pt: Option<f32>,
-  baseline_percent: Option<f32>,
 ) {
   if let Some(underline) = underline {
     style.underline = underline != a::TextUnderlineValues::None;
+    style.drawingml_underline = style.underline.then_some(common::DrawingmlUnderline {
+      kind: underline,
+      clip_bottom_pt: None,
+    });
   }
   if let Some(strike) = strike {
     style.strikethrough = strike != a::TextStrikeValues::NoStrike;
   }
+}
+
+fn apply_xlsx_drawing_default_run_properties(
+  style: &mut TextStyle,
+  properties: &a::DefaultRunProperties,
+  import: &ExcelImport,
+) {
+  apply_xlsx_default_run_properties(style, properties, import);
+  if let Some(outline) = properties.outline.as_deref() {
+    apply_drawing_text_pen(style, outline, import);
+  }
+  if let Some(minimum_size_pt) = drawingml_kerning_minimum_size_pt(properties.kerning) {
+    style.kerning_minimum_size_pt = Some(minimum_size_pt);
+  }
+  if properties.default_run_properties_choice1.is_some() {
+    style.clear_searchable_glyph_fill();
+  }
+  match properties.default_run_properties_choice1.as_ref() {
+    Some(a::DefaultRunPropertiesChoice::NoFill(_)) => style.opacity = 0.0,
+    Some(a::DefaultRunPropertiesChoice::SolidFill(fill)) => {
+      apply_xlsx_drawing_text_solid_fill(style, fill, import);
+    }
+    Some(a::DefaultRunPropertiesChoice::GradientFill(fill)) => {
+      apply_xlsx_drawing_text_gradient_fill(style, fill, import);
+    }
+    _ => {}
+  }
+}
+
+fn apply_drawing_text_pen(style: &mut TextStyle, outline: &a::Outline, import: &ExcelImport) {
+  if matches!(outline.outline_choice1, Some(a::OutlineChoice::NoFill(_))) {
+    style.outline_width_pt = 0.0;
+    style.outline_color = None;
+    let has_glyph_fill = style
+      .pdf_glyph_outline_options
+      .as_ref()
+      .is_some_and(|options| options.fill.is_some());
+    style.pdf_glyph_outlines = has_glyph_fill || style.drawingml_text_static3d.is_some();
+    if let Some(options) = &mut style.pdf_glyph_outline_options {
+      let options = Arc::make_mut(options);
+      options.outline_stroke = None;
+      options.outline_fill = None;
+      options.semantic_text_overlay &= has_glyph_fill;
+    }
+    return;
+  }
+  let mut options = style
+    .pdf_glyph_outline_options
+    .as_deref()
+    .cloned()
+    .unwrap_or_default();
+  let fill = match outline.outline_choice1.as_ref() {
+    Some(a::OutlineChoice::NoFill(_)) => None,
+    Some(a::OutlineChoice::SolidFill(fill)) => fill
+      .solid_fill_choice
+      .as_ref()
+      .and_then(Color::from_solid_fill_choice)
+      .and_then(|color| xlsx_drawing_text_paint(color, import))
+      .map(common::Fill::Solid),
+    Some(a::OutlineChoice::PatternFill(fill)) => {
+      drawing_object_pattern_fill(import, fill, None).map(common::Fill::Pattern)
+    }
+    Some(a::OutlineChoice::GradientFill(fill)) => {
+      drawing_text_gradient(import, fill).map(common::Fill::Gradient)
+    }
+    None => options.outline_fill.clone(),
+  };
+  let mut pen = options.outline_stroke.take().unwrap_or_default();
+  pen.width = common::Pt(
+    xlsx_outline_width_pt(Some(outline)).map_or(style.outline_width_pt, |w| {
+      units::quantize_points_to_office_print_grid(w).max(XLSX_DRAWINGML_HAIRLINE_WIDTH_PT)
+    }),
+  );
+  if pen.width.0 <= 0.0 {
+    return;
+  }
+  let color = match &fill {
+    Some(common::Fill::Solid(color)) => Some(*color),
+    Some(common::Fill::Gradient(g)) => g.stops.first().map(|s| s.color),
+    Some(common::Fill::Pattern(p)) => Some(p.foreground),
+    _ => None,
+  }
+  .unwrap_or(pen.color);
+  pen.color = color;
+  common::drawingml_stroke::apply_outline_style(&mut pen, outline);
+  style.kerning_minimum_size_pt.get_or_insert(f32::INFINITY);
+  style.outline_width_pt = pen.width.0;
+  style.outline_color = Some(RgbColor {
+    r: color.r,
+    g: color.g,
+    b: color.b,
+  });
+  style.outline_opacity = f32::from(color.a) / 255.0;
+  options.outline_fill = fill;
+  options.outline_stroke = Some(pen);
+  options.semantic_text_overlay = style.drawingml_text_static3d.is_none();
+  style.pdf_glyph_outlines = true;
+  style.pdf_glyph_outline_options = Some(Arc::new(options));
+}
+
+fn apply_xlsx_drawing_run_properties(
+  style: &mut TextStyle,
+  properties: &a::RunProperties,
+  import: &ExcelImport,
+) {
+  apply_xlsx_run_properties(style, properties, import);
+  if let Some(outline) = properties.outline.as_deref() {
+    apply_drawing_text_pen(style, outline, import);
+  }
+  if let Some(minimum_size_pt) = drawingml_kerning_minimum_size_pt(properties.kerning) {
+    style.kerning_minimum_size_pt = Some(minimum_size_pt);
+  }
+  if properties.run_properties_choice1.is_some() {
+    style.clear_searchable_glyph_fill();
+  }
+  match properties.run_properties_choice1.as_ref() {
+    Some(a::RunPropertiesChoice::NoFill(_)) => style.opacity = 0.0,
+    Some(a::RunPropertiesChoice::SolidFill(fill)) => {
+      apply_xlsx_drawing_text_solid_fill(style, fill, import);
+    }
+    Some(a::RunPropertiesChoice::GradientFill(fill)) => {
+      apply_xlsx_drawing_text_gradient_fill(style, fill, import);
+    }
+    _ => {}
+  }
+}
+
+fn apply_xlsx_drawing_common_run_properties(
+  style: &mut TextStyle,
+  capital: Option<a::TextCapsValues>,
+  spacing_pt: Option<f32>,
+  baseline_percent: Option<f32>,
+) {
   if let Some(capital) = capital {
     style.uppercase = capital == a::TextCapsValues::All;
     style.small_caps = capital == a::TextCapsValues::Small;
@@ -13226,15 +19321,24 @@ fn xlsx_chart_text_solid_fill_color(fill: &a::SolidFill, import: &ExcelImport) -
   })
 }
 
-fn xlsx_drawing_text_solid_fill_color(
+fn apply_xlsx_drawing_text_solid_fill(
+  style: &mut TextStyle,
   fill: &a::SolidFill,
   import: &ExcelImport,
-) -> Option<RgbColor> {
-  let color = fill
+) {
+  if let Some(color) = fill
     .solid_fill_choice
     .as_ref()
-    .and_then(Color::from_solid_fill_choice)?;
-  xlsx_drawing_text_color(color, import)
+    .and_then(Color::from_solid_fill_choice)
+    .and_then(|color| xlsx_drawing_text_paint(color, import))
+  {
+    style.color = RgbColor {
+      r: color.r,
+      g: color.g,
+      b: color.b,
+    };
+    style.opacity = f32::from(color.a) / 255.0;
+  }
 }
 
 fn xlsx_drawing_underline_fill_color(
@@ -13249,20 +19353,29 @@ fn xlsx_drawing_underline_fill_color(
 }
 
 fn xlsx_drawing_text_color(color: Color, import: &ExcelImport) -> Option<RgbColor> {
-  let mut scheme_resolver = |value| {
-    let index = xlsx_scheme_color_index(value)?;
-    let color = import.styles.theme_color(index, 0.0)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
-  };
-  let color = color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, None)?;
+  let color = xlsx_drawing_text_paint(color, import)?;
   Some(RgbColor {
     r: color.r,
     g: color.g,
     b: color.b,
   })
+}
+
+fn xlsx_drawing_text_paint(color: Color, import: &ExcelImport) -> Option<common::Color> {
+  let resolved = color.resolve_rgb_preserving_transform_precision(
+    &mut |value| xlsx_theme_scheme_color(import, value),
+    None,
+  )?;
+  Some(xlsx_drawing_rgba(resolved))
+}
+
+fn xlsx_theme_scheme_color(import: &ExcelImport, value: a::SchemeColorValues) -> Option<Color> {
+  let index = xlsx_scheme_color_index(value)?;
+  let color = import.styles.theme_color(index, 0.0)?;
+  Some(Color::RgbHex(RgbHexColor {
+    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    transformations: Vec::new(),
+  }))
 }
 
 fn xlsx_scheme_color_index(value: a::SchemeColorValues) -> Option<u32> {
@@ -13309,10 +19422,18 @@ fn clip_chart_item_to_rect(
   right_truncated_texts: &[String],
 ) -> bool {
   match item {
-    // Excel clips chart text at horizontal worksheet page boundaries, while
-    // retaining text objects that only extend beyond the vertical printable
-    // area in the PDF text layer.
     PageItem::Text(text) => {
+      if text_boundary_slack.clip_vertically {
+        let (top, bottom) = if let Some(bounds) = text.page_culling_bounds {
+          (bounds.origin.y.0, bounds.origin.y.0 + bounds.size.height.0)
+        } else {
+          let (_, top, _, bottom) = text_item_bounds(text, metrics);
+          (top, bottom)
+        };
+        if bottom <= clip.y_pt || top >= clip.y_pt + clip.height_pt {
+          return false;
+        }
+      }
       let clip_right = clip.x_pt + clip.width_pt;
       let mut measured_width = metrics.measure_text(&text.text, &text.style);
       let (mut left, mut right) = chart_text_horizontal_bounds(text, measured_width);
@@ -13326,7 +19447,10 @@ fn clip_chart_item_to_rect(
         // chart labels eligible for the clipped-text path below.
         return false;
       }
-      if right > clip_right && matches!(text.text.chars().last(), Some(',' | ';')) {
+      if right > clip_right
+        && text.text.len() > 1
+        && matches!(text.text.chars().last(), Some(',' | ';'))
+      {
         // Office writes data-label fields as separate runs. At a worksheet
         // page boundary the separator glyph can be outside the clip even
         // though the preceding series-name run still intersects it.
@@ -13350,10 +19474,15 @@ fn clip_chart_item_to_rect(
         } else {
           text.style.font_size_pt * text_boundary_slack.right_em
         };
-      let retained =
-        right + left_boundary_slack >= clip.x_pt && left <= clip_right + right_boundary_slack;
+      let retained = text.page_culling_bounds.map_or_else(
+        || right + left_boundary_slack >= clip.x_pt && left <= clip_right + right_boundary_slack,
+        |bounds| {
+          bounds.origin.x.0 + bounds.size.width.0 >= clip.x_pt && bounds.origin.x.0 <= clip_right
+        },
+      );
       if retained {
         if right > clip_right
+          && text.page_culling_bounds.is_none()
           && text.style.rotation_deg.abs() <= f32::EPSILON
           && is_date_axis_tick
           && text.x_pt < clip_right
@@ -13374,12 +19503,7 @@ fn clip_chart_item_to_rect(
         // clipped chart text operators in the PDF stream, so preserve the
         // object and carry the real clip to the PDF backend instead of using
         // a semantic-only surrogate with different baseline semantics.
-        text.paint_clip = Some(common_rect(
-          clip.x_pt,
-          clip.y_pt,
-          clip.width_pt,
-          clip.height_pt,
-        ));
+        intersect_text_paint_clip(text, clip);
       }
       retained
     }
@@ -13425,10 +19549,38 @@ fn clip_chart_item_to_rect(
       path.bounds.origin.y.0 + path.bounds.size.height.0,
       clip,
     ),
-    PageItem::Group { items, .. } => {
+    PageItem::Group {
+      items, transform, ..
+    } => {
+      // Reexpress the incoming clip in the child coordinates. The outer
+      // drawing group still owns the exact page-space clipping path.
+      let local_clip = transform.map_or(clip, |transform| {
+        let transform = Affine::new([
+          f64::from(transform.m11),
+          f64::from(transform.m12),
+          f64::from(transform.m21),
+          f64::from(transform.m22),
+          f64::from(transform.dx.0),
+          f64::from(transform.dy.0),
+        ]);
+        if transform.determinant().abs() <= f64::EPSILON {
+          return clip;
+        }
+        let rect = KurboRect::from_origin_size(
+          (f64::from(clip.x_pt), f64::from(clip.y_pt)),
+          (f64::from(clip.width_pt), f64::from(clip.height_pt)),
+        );
+        let local = common::drawingml_geometry::transform_rect_bounds(rect, transform.inverse());
+        CellRect {
+          x_pt: local.x0 as f32,
+          y_pt: local.y0 as f32,
+          width_pt: local.width() as f32,
+          height_pt: local.height() as f32,
+        }
+      });
       clip_chart_items_to_rect(
         items,
-        clip,
+        local_clip,
         metrics,
         text_boundary_slack,
         right_truncated_texts,
@@ -13528,16 +19680,21 @@ fn xlsx_chart_solid_fill_color(
   import: &ExcelImport,
   resource: &super::drawing::ChartResourceCatalog,
 ) -> Option<RgbColor> {
-  let color = fill
-    .solid_fill_choice
-    .as_ref()
-    .and_then(Color::from_solid_fill_choice)?;
-  let color = xlsx_chart_effect_color_with_placeholder(color, import, resource, None)?;
+  let color = xlsx_chart_solid_paint(fill, import, resource)?;
   Some(RgbColor {
     r: color.r,
     g: color.g,
     b: color.b,
   })
+}
+
+fn xlsx_chart_solid_paint(
+  fill: &a::SolidFill,
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> Option<common::Color> {
+  let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+  xlsx_chart_effect_color_with_placeholder(color, import, resource, None)
 }
 
 fn xlsx_chart_gradient_fill(
@@ -13547,7 +19704,7 @@ fn xlsx_chart_gradient_fill(
   placeholder_color: Option<&Color>,
   preserve_saturation_overflow: bool,
 ) -> Option<common::Fill<'static>> {
-  let stops = fill
+  let mut stops = fill
     .gradient_stop_list
     .as_ref()?
     .gradient_stop
@@ -13576,7 +19733,7 @@ fn xlsx_chart_gradient_fill(
   if stops.is_empty() {
     return None;
   }
-  let (angle_degrees, scaled, path) = match fill.gradient_fill_choice.as_ref()? {
+  let (angle_degrees, scaled, path) = match common::drawingml_gradient::gradient_geometry(fill) {
     a::GradientFillChoice::LinearGradientFill(linear) => (
       Some(linear.angle.unwrap_or_default() as f32 / 60_000.0),
       linear.scaled.as_ref().is_some_and(|value| value.as_bool()),
@@ -13592,9 +19749,27 @@ fn xlsx_chart_gradient_fill(
       )),
     ),
   };
-  let interpolation = office_drawing_gradient_interpolation(stops.len());
+  // Excel fixed output stitches linear color and opacity functions for
+  // translucent axial chart fills and linear color functions for interior
+  // stops. An opaque two-stop ramp spanning the full tile uses gamma/sigma.
+  let interpolation = if path.is_none() && stops.iter().any(|stop| stop.color.a < 255) {
+    common::GradientInterpolation::LinearSrgb
+  } else if path.is_none()
+    && common::drawingml_gradient::normalize_mirrored_linear_stops(&mut stops)
+  {
+    common::GradientInterpolation::PowerPointGammaSigma
+  } else if path.is_none()
+    && stops
+      .iter()
+      .any(|stop| stop.position > 0.0 && stop.position < 1.0)
+  {
+    common::GradientInterpolation::LinearSrgb
+  } else {
+    office_drawing_gradient_interpolation(stops.len())
+  };
   Some(common::Fill::Gradient(common::GradientFill {
-    transform_as_normal: false,
+    reflect_linear_tile_for_pdf: path.is_none(),
+    transform_as_normal: path.is_none(),
     opaque_for_pdf: false,
     stops,
     angle_degrees,
@@ -13675,6 +19850,128 @@ fn xlsx_chart_blip_fill(fill: &a::BlipFill) -> common::Fill<'static> {
   }
 }
 
+fn xlsx_chart_point_style(
+  series: &shared_chart::ClusteredColumnSeries<'_>,
+  series_style: &common::ShapeStyle<'_>,
+  point_index: usize,
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> Option<common::ShapeStyle<'static>> {
+  use common::ShapeStyleValue::{Paint, Unspecified};
+
+  let point = series
+    .data_points
+    .iter()
+    .rev()
+    .find(|point| usize::try_from(point.index.val).ok() == Some(point_index));
+  let inversion = series.bar_inversion.filter(|inversion| {
+    !series.is_3d
+      && series.values[point_index].is_some_and(|value| value < 0.0)
+      && matches!(
+        series_style.fill,
+        Unspecified | Paint(common::Fill::Solid(_))
+      )
+      && point
+        .and_then(|point| point.invert_if_negative.as_ref())
+        .map(|flag| flag.val.is_none_or(|value| value.as_bool()))
+        .or(inversion.enabled)
+        .unwrap_or(inversion.solid_fill.is_some())
+  });
+  if point.is_none() && inversion.is_none() {
+    return None;
+  }
+  let mut style = xlsx_chart_shape_style(
+    point.and_then(|point| point.chart_shape_properties.as_deref()),
+    import,
+    resource,
+    common::ShapeStyle::default(),
+  );
+  if let Some(inversion) = inversion {
+    // An active negative color replaces the point fill. The outline still
+    // inherits independently. Excel adds a black pen to a white negative
+    // bar whose point and series supply no outline.
+    let white = common::Color {
+      r: 255,
+      g: 255,
+      b: 255,
+      a: 255,
+    };
+    let fill = inversion
+      .solid_fill
+      .and_then(|fill| xlsx_chart_solid_paint(fill, import, resource))
+      .unwrap_or(white);
+    style.fill = Paint(common::Fill::Solid(fill));
+    if fill == white
+      && matches!(style.stroke, Unspecified)
+      && !matches!(series_style.stroke, Paint(_))
+    {
+      style.stroke = Paint(common::Stroke {
+        color: common::Color {
+          r: 0,
+          g: 0,
+          b: 0,
+          a: 255,
+        },
+        width: common::Pt(0.75),
+        ..Default::default()
+      });
+    }
+  }
+  Some(style)
+}
+
+fn xlsx_legend_frame(
+  chart: &c::ChartSpace,
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  resolver: &XlsxImageEffectColorResolver<'_>,
+  render_solid: bool,
+) -> ChartBoxStyle {
+  let properties = chart
+    .chart
+    .legend
+    .as_deref()
+    .and_then(|legend| legend.chart_shape_properties.as_deref());
+  xlsx_chart_box_style(properties, import, resource, resolver, render_solid)
+}
+
+fn xlsx_chart_box_style(
+  properties: Option<&c::ChartShapeProperties>,
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  resolver: &XlsxImageEffectColorResolver<'_>,
+  render_solid: bool,
+) -> ChartBoxStyle {
+  let effects = shared_chart::chart_shape_effects_from_properties(properties, resolver);
+  ChartBoxStyle {
+    paint: xlsx_chart_shape_style(properties, import, resource, common::ShapeStyle::default()),
+    solid: if render_solid {
+      shared_chart::chart_shape_3d_cascade([&effects])
+    } else {
+      Default::default()
+    },
+    effects: effects.image_effects,
+  }
+}
+
+fn xlsx_chart_area_effects(
+  chart: &c::ChartSpace,
+  resolver: &XlsxImageEffectColorResolver<'_>,
+) -> Option<common::drawingml_image_effects::ImageEffectContainer> {
+  use common::drawingml_image_effects::{from_effect_dag, from_effect_list};
+  Some(
+    match chart
+      .shape_properties
+      .as_deref()?
+      .shape_properties_choice3
+      .as_ref()?
+    {
+      c::ShapePropertiesChoice3::EffectList(list) => from_effect_list(list, None, resolver),
+      c::ShapePropertiesChoice3::EffectDag(dag) => from_effect_dag(dag, None, resolver),
+    },
+  )
+}
+
 fn xlsx_chart_shape_style(
   properties: Option<&c::ChartShapeProperties>,
   import: &ExcelImport,
@@ -13687,13 +19984,11 @@ fn xlsx_chart_shape_style(
   if let Some(fill) = properties.chart_shape_properties_choice2.as_ref() {
     fallback.fill = match fill {
       c::ChartShapePropertiesChoice2::NoFill(_) => common::ShapeStyleValue::NoPaint,
-      c::ChartShapePropertiesChoice2::SolidFill(fill) => fill
-        .solid_fill_choice
-        .as_ref()
-        .and_then(Color::from_solid_fill_choice)
-        .and_then(|color| xlsx_chart_effect_color_with_placeholder(color, import, resource, None))
-        .map(|color| common::ShapeStyleValue::Paint(common::Fill::Solid(color)))
-        .unwrap_or(fallback.fill),
+      c::ChartShapePropertiesChoice2::SolidFill(fill) => {
+        xlsx_chart_solid_paint(fill, import, resource)
+          .map(|color| common::ShapeStyleValue::Paint(common::Fill::Solid(color)))
+          .unwrap_or(fallback.fill)
+      }
       c::ChartShapePropertiesChoice2::GradientFill(fill) => {
         xlsx_chart_gradient_fill(fill, import, resource, None, false)
           .map(common::ShapeStyleValue::Paint)
@@ -13725,11 +20020,7 @@ fn xlsx_shape_style(
   if let Some(fill) = properties.shape_properties_choice2.as_ref() {
     fallback.fill = match fill {
       c::ShapePropertiesChoice2::NoFill(_) => common::ShapeStyleValue::NoPaint,
-      c::ShapePropertiesChoice2::SolidFill(fill) => fill
-        .solid_fill_choice
-        .as_ref()
-        .and_then(Color::from_solid_fill_choice)
-        .and_then(|color| xlsx_chart_effect_color_with_placeholder(color, import, resource, None))
+      c::ShapePropertiesChoice2::SolidFill(fill) => xlsx_chart_solid_paint(fill, import, resource)
         .map(|color| common::ShapeStyleValue::Paint(common::Fill::Solid(color)))
         .unwrap_or(fallback.fill),
       c::ShapePropertiesChoice2::GradientFill(fill) => {
@@ -13765,10 +20056,14 @@ fn xlsx_chart_outline_style(
   let (explicit_color, pattern, gradient) = match outline.outline_choice1.as_ref() {
     Some(a::OutlineChoice::NoFill(_)) => return common::ShapeStyleValue::NoPaint,
     Some(a::OutlineChoice::SolidFill(fill)) => {
-      let Some(color) = xlsx_chart_solid_fill_color(fill, import, resource) else {
+      let Some(color) = xlsx_chart_solid_paint(fill, import, resource) else {
         return fallback;
       };
-      (Some(common_rgb(color, 1.0)), None, None)
+      // A transparent axis does not replace the coincident major gridline.
+      if color.a == 0 {
+        return common::ShapeStyleValue::NoPaint;
+      }
+      (Some(color), None, None)
     }
     Some(a::OutlineChoice::PatternFill(fill)) => {
       let pattern = xlsx_chart_pattern_fill(fill, import, resource, None, false);
@@ -13783,7 +20078,16 @@ fn xlsx_chart_outline_style(
       let color = gradient.stops.first().map(|stop| stop.color);
       (color, None, Some(gradient))
     }
-    None => return fallback,
+    None => {
+      let Some(mut stroke) = fallback_stroke else {
+        return fallback;
+      };
+      if let Some(width) = xlsx_outline_width_pt(Some(outline)) {
+        stroke.width = common::Pt(width);
+      }
+      common::drawingml_stroke::apply_outline_style_over_inherited(&mut stroke, outline);
+      return common::ShapeStyleValue::Paint(stroke);
+    }
   };
   let Some(mut stroke) = fallback_stroke.or_else(|| {
     explicit_color.map(|color| common::Stroke {
@@ -13819,30 +20123,9 @@ fn xlsx_shape_outline_width_pt(properties: &c::ShapeProperties) -> Option<f32> {
 fn xlsx_outline_width_pt(outline: Option<&a::Outline>) -> Option<f32> {
   let width_emu = outline?.width?;
   Some(if width_emu <= 0 {
-    XLSX_CHART_HAIRLINE_WIDTH_PT
+    XLSX_DRAWINGML_HAIRLINE_WIDTH_PT
   } else {
     units::emu_to_points(i64::from(width_emu))
-  })
-}
-
-fn xlsx_chart_first_gradient_fill_color(
-  fill: &a::GradientFill,
-  import: &ExcelImport,
-  resource: &super::drawing::ChartResourceCatalog,
-) -> Option<RgbColor> {
-  let color = fill
-    .gradient_stop_list
-    .as_ref()?
-    .gradient_stop
-    .first()?
-    .gradient_stop_choice
-    .as_ref()
-    .and_then(Color::from_gradient_stop_choice)?;
-  let color = xlsx_chart_effect_color_with_placeholder(color, import, resource, None)?;
-  Some(RgbColor {
-    r: color.r,
-    g: color.g,
-    b: color.b,
   })
 }
 
@@ -13873,7 +20156,7 @@ fn xlsx_chart_color_with_placeholder_policy(
     r: color.r,
     g: color.g,
     b: color.b,
-    a: ((color.alpha.clamp(0, 100_000) as u32 * u32::from(u8::MAX)) / 100_000) as u8,
+    a: ((color.alpha.clamp(0, 100_000) as u32 * u32::from(u8::MAX) + 50_000) / 100_000) as u8,
   })
 }
 
@@ -13927,6 +20210,95 @@ fn xlsx_chart_theme_color_index(value: a::ColorSchemeIndexValues) -> u32 {
   }
 }
 
+fn xlsx_chart_scheme_rgb(
+  scheme: a::SchemeColorValues,
+  tint: Option<i32>,
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> Option<RgbColor> {
+  let color = xlsx_chart_tinted_scheme_color(scheme, tint);
+  let resolved = xlsx_chart_effect_color_with_placeholder(color, import, resource, None)?;
+  Some(RgbColor {
+    r: resolved.r,
+    g: resolved.g,
+    b: resolved.b,
+  })
+}
+
+fn xlsx_chart_tinted_scheme_color(scheme: a::SchemeColorValues, tint: Option<i32>) -> Color {
+  Color::Scheme(SchemeColor {
+    value: scheme,
+    transformations: tint
+      .map(|value| ColorTransformation {
+        kind: ColorTransformationKind::Tint,
+        value: Some(value),
+      })
+      .into_iter()
+      .collect(),
+  })
+}
+
+fn xlsx_chart_rgb_placeholder(color: RgbColor) -> Color {
+  Color::RgbHex(RgbHexColor {
+    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    transformations: Vec::new(),
+  })
+}
+
+fn xlsx_classic_chart_background_role(style: u8) -> a::SchemeColorValues {
+  match style {
+    33..=40 => a::SchemeColorValues::Light1,
+    41..=48 => a::SchemeColorValues::Dark1,
+    _ => a::SchemeColorValues::Background1,
+  }
+}
+
+fn xlsx_classic_chart_plot_color(style: u8) -> Color {
+  // ECMA-376 §21.2.3.46 Table 3 supplies the placeholder. Excel also uses
+  // the 20% DrawingML tint for the six accents, as in LibreOffice's
+  // spPlotArea2dFills. The theme's own fill transforms are applied afterward.
+  let (role, tint) = match style {
+    33..=34 => (a::SchemeColorValues::Dark1, Some(20_000)),
+    35..=40 => (
+      shared_chart::chart_accent_scheme_color(usize::from(style - 35)),
+      Some(20_000),
+    ),
+    41..=48 => (a::SchemeColorValues::Dark1, Some(95_000)),
+    _ => (xlsx_classic_chart_background_role(style), None),
+  };
+  xlsx_chart_tinted_scheme_color(role, tint)
+}
+
+fn xlsx_classic_chart_surface_fill(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  style: u8,
+  placeholder: Color,
+) -> common::ShapeStyleValue<common::Fill<'static>> {
+  use common::ShapeStyleValue;
+
+  if style >= 33 || resource.styles == 0 {
+    let fill = xlsx_chart_themed_fill(import, resource, 1, &placeholder);
+    if !matches!(fill, ShapeStyleValue::Unspecified) {
+      return fill;
+    }
+  }
+  xlsx_chart_effect_color_with_placeholder(placeholder, import, resource, None)
+    .map(|color| ShapeStyleValue::Paint(common::Fill::Solid(color)))
+    .unwrap_or_default()
+}
+
+fn xlsx_classic_chart_light_text(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> RgbColor {
+  xlsx_chart_scheme_rgb(a::SchemeColorValues::Light1, None, import, resource).unwrap_or(RgbColor {
+    r: 255,
+    g: 255,
+    b: 255,
+  })
+}
+
 fn xlsx_chart_effect_style_source<'a>(
   resource: &'a super::drawing::ChartResourceCatalog,
   import: &'a ExcelImport,
@@ -13947,50 +20319,46 @@ fn xlsx_automatic_chart_fill_style(
   placeholder: RgbColor,
 ) -> common::ShapeStyleValue<common::Fill<'static>> {
   let index = shared_chart::automatic_chart_data_point_fill_style_index(chart_style_id, is_3d);
+  xlsx_chart_themed_fill(
+    import,
+    resource,
+    index,
+    &xlsx_chart_rgb_placeholder(placeholder),
+  )
+}
+
+fn xlsx_chart_themed_fill(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  index: u32,
+  placeholder: &Color,
+) -> common::ShapeStyleValue<common::Fill<'static>> {
   let Some(fill) = resource
     .theme_format_scheme
     .as_ref()
     .and_then(|scheme| scheme.get_fill_style(index))
     .or_else(|| import.styles.theme_fill_style(index))
-    .cloned()
   else {
     return common::ShapeStyleValue::Unspecified;
   };
-  let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!(
-      "{:02X}{:02X}{:02X}",
-      placeholder.r, placeholder.g, placeholder.b
-    ),
-    transformations: Vec::new(),
-  });
-  let fill = fill.with_placeholder_color(Some(placeholder));
   let resolved = match &fill.kind {
     FillKind::None => Some(common::Fill::None),
-    FillKind::Solid(color) => color
-      .as_ref()
-      .or(fill.placeholder_color.as_ref())
-      .and_then(|color| {
-        xlsx_chart_color_with_placeholder_policy(
-          color.clone(),
-          import,
-          resource,
-          fill.placeholder_color.as_ref(),
-          true,
-        )
-      })
-      .map(common::Fill::Solid),
-    FillKind::Gradient(gradient) => xlsx_chart_gradient_fill(
-      gradient,
+    FillKind::Solid(color) => xlsx_chart_color_with_placeholder_policy(
+      color.as_ref().unwrap_or(placeholder).clone(),
       import,
       resource,
-      fill.placeholder_color.as_ref(),
+      Some(placeholder),
       true,
-    ),
+    )
+    .map(common::Fill::Solid),
+    FillKind::Gradient(gradient) => {
+      xlsx_chart_gradient_fill(gradient, import, resource, Some(placeholder), true)
+    }
     FillKind::Pattern(pattern) => Some(common::Fill::Pattern(xlsx_chart_pattern_fill(
       pattern,
       import,
       resource,
-      fill.placeholder_color.as_ref(),
+      Some(placeholder),
       true,
     ))),
     FillKind::Blip(blip) => Some(xlsx_chart_blip_fill(&blip.source)),
@@ -14007,7 +20375,25 @@ fn xlsx_chart_automatic_line_width_pt(
   resource: &super::drawing::ChartResourceCatalog,
   chart_space: &c::ChartSpace,
 ) -> f32 {
-  let subtle_theme_width = resource
+  xlsx_chart_subtle_line_width(import, resource)
+    * shared_chart::automatic_linear_series_line_width_scale(chart_space)
+}
+
+fn xlsx_chart_subtle_line_width(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> f32 {
+  xlsx_chart_subtle_line(import, resource)
+    .and_then(|line| line.width_emu)
+    .map(units::emu_to_points)
+    .unwrap_or(0.75)
+}
+
+fn xlsx_chart_subtle_line<'a>(
+  import: &'a ExcelImport,
+  resource: &'a super::drawing::ChartResourceCatalog,
+) -> Option<&'a LineProperties> {
+  resource
     .theme_format_scheme
     .as_ref()
     .and_then(|scheme| {
@@ -14018,10 +20404,6 @@ fn xlsx_chart_automatic_line_width_pt(
         .styles
         .theme_line_style(shared_chart::AUTOMATIC_CHART_DATA_POINT_LINE_STYLE_INDEX)
     })
-    .and_then(|line| line.width_emu)
-    .map(units::emu_to_points)
-    .unwrap_or(0.75);
-  subtle_theme_width * shared_chart::automatic_linear_series_line_width_scale(chart_space)
 }
 
 fn xlsx_automatic_chart_marker_stroke_style(
@@ -14029,68 +20411,49 @@ fn xlsx_automatic_chart_marker_stroke_style(
   resource: &super::drawing::ChartResourceCatalog,
   placeholder: RgbColor,
 ) -> common::ShapeStyleValue<common::Stroke<'static>> {
-  let Some(line) = resource
-    .theme_format_scheme
-    .as_ref()
-    .and_then(|scheme| {
-      scheme.get_line_style(shared_chart::AUTOMATIC_CHART_DATA_POINT_LINE_STYLE_INDEX)
-    })
-    .or_else(|| {
-      import
-        .styles
-        .theme_line_style(shared_chart::AUTOMATIC_CHART_DATA_POINT_LINE_STYLE_INDEX)
-    })
-    .cloned()
-  else {
+  xlsx_chart_subtle_stroke(import, resource, &xlsx_chart_rgb_placeholder(placeholder))
+}
+
+fn xlsx_classic_chart_frame_stroke(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+) -> common::ShapeStyleValue<common::Stroke<'static>> {
+  // The classic axis, major grid and chart frame share this theme pen.
+  let placeholder = xlsx_chart_tinted_scheme_color(a::SchemeColorValues::Dark1, Some(75_000));
+  xlsx_chart_subtle_stroke(import, resource, &placeholder)
+}
+
+fn xlsx_chart_subtle_stroke(
+  import: &ExcelImport,
+  resource: &super::drawing::ChartResourceCatalog,
+  placeholder: &Color,
+) -> common::ShapeStyleValue<common::Stroke<'static>> {
+  let Some(line) = xlsx_chart_subtle_line(import, resource) else {
     return common::ShapeStyleValue::Unspecified;
   };
-  let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!(
-      "{:02X}{:02X}{:02X}",
-      placeholder.r, placeholder.g, placeholder.b
-    ),
-    transformations: Vec::new(),
-  });
-  let line = line.with_placeholder_color(Some(placeholder));
   let (color, pattern, gradient) = match &line.fill {
     LineFill::None => return common::ShapeStyleValue::NoPaint,
     LineFill::Unspecified => return common::ShapeStyleValue::Unspecified,
     LineFill::Solid(color) => {
-      let Some(color) = color
-        .clone()
-        .or_else(|| line.placeholder_color.clone())
-        .and_then(|color| {
-          xlsx_chart_color_with_placeholder_policy(
-            color,
-            import,
-            resource,
-            line.placeholder_color.as_ref(),
-            true,
-          )
-        })
-      else {
+      let Some(color) = xlsx_chart_color_with_placeholder_policy(
+        color.as_ref().unwrap_or(placeholder).clone(),
+        import,
+        resource,
+        Some(placeholder),
+        true,
+      ) else {
         return common::ShapeStyleValue::Unspecified;
       };
       (color, None, None)
     }
     LineFill::Pattern(fill) => {
-      let pattern = xlsx_chart_pattern_fill(
-        fill,
-        import,
-        resource,
-        line.placeholder_color.as_ref(),
-        true,
-      );
+      let pattern = xlsx_chart_pattern_fill(fill, import, resource, Some(placeholder), true);
       (pattern.foreground, Some(pattern), None)
     }
     LineFill::Gradient(fill) => {
-      let Some(common::Fill::Gradient(gradient)) = xlsx_chart_gradient_fill(
-        fill,
-        import,
-        resource,
-        line.placeholder_color.as_ref(),
-        true,
-      ) else {
+      let Some(common::Fill::Gradient(gradient)) =
+        xlsx_chart_gradient_fill(fill, import, resource, Some(placeholder), true)
+      else {
         return common::ShapeStyleValue::Unspecified;
       };
       let color = gradient
@@ -14120,31 +20483,26 @@ fn xlsx_automatic_chart_color(
   resource: &super::drawing::ChartResourceCatalog,
   chart_style_id: u8,
   formatting_index: usize,
-  maximum_formatting_index: usize,
+  range: AutomaticChartColorRange,
 ) -> Option<RgbColor> {
-  shared_chart::automatic_chart_series_color(
-    chart_style_id,
-    formatting_index,
-    maximum_formatting_index,
-    |token| {
-      let mapped =
-        shared_chart::scheme_color_token(chart_space.color_map_override.as_deref(), token)?;
-      if let Some(scheme) = resource.theme_color_scheme.as_ref() {
-        let color = scheme.get_color(mapped)?.clone();
-        let resolved = xlsx_chart_effect_color_with_placeholder(color, import, resource, None)?;
-        return Some(RgbColor {
-          r: resolved.r,
-          g: resolved.g,
-          b: resolved.b,
-        });
-      }
-      let theme_index = xlsx_chart_theme_color_index(mapped);
-      import
-        .styles
-        .theme_color(theme_index, 0.0)
-        .or_else(|| xlsx_default_chart_theme_color(theme_index))
-    },
-  )
+  shared_chart::automatic_chart_series_color(chart_style_id, formatting_index, range, |token| {
+    let mapped =
+      shared_chart::scheme_color_token(chart_space.color_map_override.as_deref(), token)?;
+    if let Some(scheme) = resource.theme_color_scheme.as_ref() {
+      let color = scheme.get_color(mapped)?.clone();
+      let resolved = xlsx_chart_effect_color_with_placeholder(color, import, resource, None)?;
+      return Some(RgbColor {
+        r: resolved.r,
+        g: resolved.g,
+        b: resolved.b,
+      });
+    }
+    let theme_index = xlsx_chart_theme_color_index(mapped);
+    import
+      .styles
+      .theme_color(theme_index, 0.0)
+      .or_else(|| xlsx_default_chart_theme_color(theme_index))
+  })
 }
 
 fn xlsx_default_chart_theme_color(index: u32) -> Option<RgbColor> {
@@ -14236,8 +20594,22 @@ struct DrawingRichTextLine {
   indent_pt: f32,
   bullet_label: Option<String>,
   fallback_style: TextStyle,
-  portions: Vec<(String, TextStyle)>,
-  preserve_empty: bool,
+  portions: Vec<DrawingRichTextPortion>,
+}
+
+struct DrawingRichTextPortion {
+  text: String,
+  style: TextStyle,
+  math: Option<Box<DrawingmlMathLayout>>,
+}
+
+impl DrawingRichTextPortion {
+  fn width(&self, text_metrics: &mut TextMetrics, math_scale: f32) -> f32 {
+    self.math.as_ref().map_or_else(
+      || text_metrics.measure_text(&self.text, &self.style),
+      |math| math.width_pt * math_scale,
+    )
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14398,38 +20770,100 @@ fn drawing_east_asian_number(value: i32) -> String {
 fn wrap_drawing_rich_text_line(
   line: DrawingRichTextLine,
   maximum_width_pt: f32,
+  chart_shape: bool,
   text_metrics: &mut TextMetrics,
 ) -> Vec<DrawingRichTextLine> {
+  use crate::pptx::chart::{
+    ChartLabelWrapping, chart_text_line_ranges, word_chart_tick_label_width,
+  };
+
   if line.portions.is_empty() || maximum_width_pt <= 0.0 {
+    return vec![line];
+  }
+
+  if !chart_shape
+    && line
+      .portions
+      .iter()
+      .map(|portion| portion.width(text_metrics, 1.0))
+      .sum::<f32>()
+      <= maximum_width_pt
+  {
     return vec![line];
   }
 
   let mut text = String::new();
   let mut portion_ranges = Vec::with_capacity(line.portions.len());
-  for (portion, _) in &line.portions {
+  let mut spans = Vec::with_capacity(line.portions.len());
+  let mut boxes = Vec::new();
+  for (index, portion) in line.portions.iter().enumerate() {
     let start = text.len();
-    text.push_str(portion);
-    portion_ranges.push(start..text.len());
+    text.push_str(&portion.text);
+    let range = start..text.len();
+    if let Some(math) = &portion.math {
+      boxes.push(parley::InlineBox {
+        id: index as u64,
+        kind: parley::InlineBoxKind::InFlow,
+        index: start,
+        width: math.width_pt,
+        height: math.ascent_pt + math.descent_pt,
+        baseline: Some(math.ascent_pt),
+        vertical_align: parley::VerticalAlign::BASELINE,
+      });
+    } else {
+      spans.push(StyledTextSpan {
+        range: range.clone(),
+        style: &portion.style,
+      });
+    }
+    portion_ranges.push(range);
   }
-  let full_width = line
-    .portions
-    .iter()
-    .map(|(portion, style)| text_metrics.measure_text(portion, style))
-    .sum::<f32>();
-  if full_width <= maximum_width_pt {
-    return vec![line];
-  }
-
-  let spans = line
-    .portions
-    .iter()
-    .zip(&portion_ranges)
-    .map(|((_, style), range)| StyledTextSpan {
-      range: range.clone(),
-      style,
+  let ranges = if boxes.is_empty() {
+    let ranges = if chart_shape {
+      Some(
+        chart_text_line_ranges(
+          &text,
+          maximum_width_pt,
+          ChartLabelWrapping {
+            keep_trailing_whitespace: true,
+            ..Default::default()
+          },
+          |range| {
+            spans
+              .iter()
+              .filter_map(|span| {
+                let from = range.start.max(span.range.start);
+                let to = range.end.min(span.range.end);
+                (from < to)
+                  .then(|| word_chart_tick_label_width(&text[from..to], span.style, text_metrics))
+              })
+              .sum()
+          },
+        )
+        .0,
+      )
+    } else {
+      break_text_lines_with_overflow(
+        &text,
+        &spans,
+        Some(maximum_width_pt),
+        parley::style::OverflowWrap::BreakWord,
+        text_metrics,
+      )
+    };
+    ranges.map(|ranges| {
+      ranges
+        .into_iter()
+        .map(|text_range| InlineTextLine {
+          text_range,
+          inline_boxes: Vec::new(),
+        })
+        .collect()
     })
-    .collect::<Vec<_>>();
-  let Some(ranges) = break_text_lines(&text, &spans, Some(maximum_width_pt), text_metrics) else {
+  } else {
+    break_text_lines_with_inline_boxes(&text, &spans, &boxes, maximum_width_pt, text_metrics)
+  };
+  let Some(ranges) = ranges else {
     return vec![line];
   };
   if ranges.len() <= 1 {
@@ -14437,19 +20871,32 @@ fn wrap_drawing_rich_text_line(
   }
 
   let mut wrapped = Vec::with_capacity(ranges.len());
-  for (line_index, range) in ranges.into_iter().enumerate() {
+  let mut source_portions = line.portions.into_iter().map(Some).collect::<Vec<_>>();
+  for (line_index, output_line) in ranges.into_iter().enumerate() {
+    let range = output_line.text_range;
     let source = &text[range.clone()];
     let leading = source.len() - source.trim_start_matches(char::is_whitespace).len();
-    let trailing_end = source.trim_end_matches(char::is_whitespace).len();
     let content_start = range.start + leading;
-    let content_end = range.start + trailing_end;
+    let visible_end = range.start + source.trim_end_matches(char::is_whitespace).len();
+    let content_end = if chart_shape { range.end } else { visible_end };
     let mut portions = Vec::new();
-    if content_start < content_end {
-      for ((_, style), portion_range) in line.portions.iter().zip(&portion_ranges) {
+    for (index, (portion, portion_range)) in
+      source_portions.iter_mut().zip(&portion_ranges).enumerate()
+    {
+      if output_line.inline_boxes.contains(&(index as u64)) {
+        portions.extend(portion.take());
+      } else {
         let start = content_start.max(portion_range.start);
         let end = content_end.min(portion_range.end);
-        if start < end {
-          portions.push((text[start..end].to_string(), style.clone()));
+        if start < end
+          && start < visible_end
+          && let Some(portion) = portion
+        {
+          portions.push(DrawingRichTextPortion {
+            text: text[start..end].to_string(),
+            style: portion.style.clone(),
+            math: None,
+          });
         }
       }
     }
@@ -14462,19 +20909,72 @@ fn wrap_drawing_rich_text_line(
         .then(|| line.bullet_label.clone())
         .flatten(),
       fallback_style: line.fallback_style.clone(),
-      preserve_empty: line.preserve_empty && portions.is_empty(),
       portions,
     });
   }
   wrapped
 }
 
+fn ellipsize_chart_drawing_line(
+  line: &mut DrawingRichTextLine,
+  maximum_width_pt: f32,
+  metrics: &mut TextMetrics,
+) {
+  use crate::pptx::chart::{ellipsize_chart_line_by_width, word_chart_tick_label_width};
+
+  if line.portions.iter().any(|portion| portion.math.is_some()) {
+    return;
+  }
+  const ELLIPSIS: &str = "\u{2026}";
+  let text: String = line
+    .portions
+    .iter()
+    .map(|portion| portion.text.as_str())
+    .collect();
+  let fitted = ellipsize_chart_line_by_width(&text, maximum_width_pt, |candidate| {
+    let prefix = candidate.strip_suffix(ELLIPSIS).unwrap_or(candidate);
+    let mut remaining = prefix.len();
+    let mut width = 0.0;
+    let mut last_style = &line.fallback_style;
+    for portion in &line.portions {
+      if remaining == 0 {
+        break;
+      }
+      let length = remaining.min(portion.text.len());
+      width += word_chart_tick_label_width(&portion.text[..length], &portion.style, metrics);
+      last_style = &portion.style;
+      remaining -= length;
+    }
+    width + word_chart_tick_label_width(ELLIPSIS, last_style, metrics)
+  });
+  let Some(prefix) = fitted.strip_suffix(ELLIPSIS) else {
+    line.portions.clear();
+    return;
+  };
+  let mut remaining = prefix.len();
+  line.portions.retain_mut(|portion| {
+    let length = remaining.min(portion.text.len());
+    portion.text.truncate(length);
+    remaining -= length;
+    length > 0
+  });
+  if let Some(last) = line.portions.last_mut() {
+    last.text.push_str(ELLIPSIS);
+  } else {
+    line.portions.push(DrawingRichTextPortion {
+      text: ELLIPSIS.to_owned(),
+      style: line.fallback_style.clone(),
+      math: None,
+    });
+  }
+}
+
 fn render_drawing_rich_text(
-  import: &ExcelImport,
+  resources: (&ExcelImport, &super::drawing::DrawingResourceCatalog),
   items: &mut Vec<PageItem>,
   object: &super::drawing::DrawingObjectModel,
   rect: CellRect,
-  layout: DrawingTextLayout,
+  mut layout: DrawingTextLayout,
   text_warp: Option<&a::PresetTextWarp>,
   hyperlink_url: Option<&str>,
 ) -> bool {
@@ -14482,7 +20982,27 @@ fn render_drawing_rich_text(
     return false;
   }
 
-  let base_style = drawing_object_rich_text_base_style(import, object);
+  let (import, drawing) = resources;
+  let effect_resolver = XlsxImageEffectColorResolver {
+    import,
+    image_resources: &drawing.image_resources,
+    chart_resource: None,
+    placeholder_color: None,
+  };
+  let mut base_style = drawing_object_rich_text_base_style(import, object);
+  if let Some((scene, shape)) = object.text_camera() {
+    let style = crate::pptx::resolved_text_camera_style(
+      scene,
+      shape.unwrap_or(&a::Shape3DType::default()),
+      |color| effect_resolver.resolve(color),
+    );
+    base_style.drawingml_text_static3d = Some(style);
+    base_style.pdf_glyph_outlines = true;
+    base_style.pdf_glyph_outline_options = Some(Arc::new(common::PdfGlyphOutlineOptions {
+      semantic_text_overlay: false,
+      ..Default::default()
+    }));
+  }
   let mut lines = Vec::<DrawingRichTextLine>::new();
   let mut has_underline = false;
   let mut has_character_spacing = false;
@@ -14490,6 +21010,7 @@ fn render_drawing_rich_text(
   let mut has_run_style_variation = false;
   let mut has_paragraph_alignment_variation = false;
   let mut has_auto_numbering = false;
+  let mut has_math = false;
   let mut auto_numbering = DrawingAutoNumberingState::default();
   for paragraph in &object.text_paragraphs {
     has_paragraph_alignment_variation |=
@@ -14512,8 +21033,25 @@ fn render_drawing_rich_text(
       import,
     );
     let mut fallback_style = paragraph_style.clone();
-    if let Some(font_size) = paragraph.empty_line_font_size_points100 {
-      fallback_style.font_size_pt = font_size as f32 / 100.0;
+    if let Some(mark) = paragraph.end_run_properties.as_deref() {
+      if let Some(size) = mark.font_size {
+        fallback_style.font_size_pt = size as f32 / 100.0;
+      }
+      if let Some(family) = mark
+        .latin_font
+        .as_ref()
+        .and_then(|font| font.typeface.as_deref())
+      {
+        fallback_style.font_family = Some(Arc::from(
+          import.styles.resolve_drawingml_theme_font(family),
+        ));
+      }
+      if let Some(bold) = &mark.bold {
+        fallback_style.bold = bold.as_bool();
+      }
+      if let Some(italic) = &mark.italic {
+        fallback_style.italic = italic.as_bool();
+      }
     }
     let numbered = paragraph.auto_number.is_some();
     let left_margin_pt = if numbered {
@@ -14552,12 +21090,64 @@ fn render_drawing_rich_text(
       bullet_label: None,
       fallback_style: fallback_style.clone(),
       portions: Vec::new(),
-      preserve_empty: numbered,
     });
+    let display_math = matches!(paragraph.runs.as_slice(), [run] if run.math_source.is_some());
     for run in &paragraph.runs {
+      if let Some(source) = run.math_source.as_deref() {
+        let wrap_width = (layout.word_wrap && display_math).then(|| {
+          layout.nominal_wrap_width(
+            rect.width_pt
+              - layout.left_inset_pt
+              - layout.right_inset_pt
+              - left_margin_pt
+              - right_margin_pt,
+          )
+        });
+        let mut style = paragraph_style.clone();
+        style.font_size_pt = units::quantize_points_to_office_print_grid(style.font_size_pt);
+        if let Some(math) = drawingml_math_layout(
+          source,
+          &style,
+          display_math,
+          wrap_width,
+          &|properties, style| {
+            apply_xlsx_drawing_run_properties(style, properties, import);
+            style.font_size_pt = units::quantize_points_to_office_print_grid(style.font_size_pt);
+          },
+        ) {
+          let line = lines.last_mut().expect("drawing text line");
+          if display_math {
+            use ooxmlsdk::schemas::m::JustificationValues;
+            line.alignment = Some(match math.alignment {
+              JustificationValues::Left => a::TextAlignmentTypeValues::Left,
+              JustificationValues::Center | JustificationValues::CenterGroup => {
+                a::TextAlignmentTypeValues::Center
+              }
+              JustificationValues::Right => a::TextAlignmentTypeValues::Right,
+            });
+          }
+          line.portions.push(DrawingRichTextPortion {
+            text: String::new(),
+            style: math.style.clone(),
+            math: Some(Box::new(math)),
+          });
+        }
+        has_math = true;
+        continue;
+      }
       let mut style = paragraph_style.clone();
       if let Some(properties) = run.run_properties.as_deref() {
         apply_xlsx_drawing_run_properties(&mut style, properties, import);
+        if let Some(a::RunPropertiesChoice2::EffectList(list)) =
+          properties.run_properties_choice2.as_ref()
+          && (list.inner_shadow.is_some() || list.outer_shadow.is_some())
+        {
+          style.drawingml_text_effects = Some(common::drawingml_image_effects::from_effect_list(
+            list,
+            None,
+            &effect_resolver,
+          ));
+        }
       }
       apply_xlsx_drawing_theme_east_asian_font(
         &mut style,
@@ -14581,7 +21171,6 @@ fn render_drawing_rich_text(
             bullet_label: None,
             fallback_style: fallback_style.clone(),
             portions: Vec::new(),
-            preserve_empty: numbered,
           });
         }
         if !part.is_empty() {
@@ -14589,7 +21178,11 @@ fn render_drawing_rich_text(
             .last_mut()
             .expect("drawing text line")
             .portions
-            .push((part.to_string(), style.clone()));
+            .push(DrawingRichTextPortion {
+              text: part.to_string(),
+              style: style.clone(),
+              math: None,
+            });
         }
       }
     }
@@ -14604,87 +21197,165 @@ fn render_drawing_rich_text(
       lines[index].bullet_label = bullet_label;
     }
   }
-  lines.retain(|line| !line.portions.is_empty() || line.preserve_empty);
+  let has_empty_line = lines.iter().any(|line| line.portions.is_empty());
   if (!has_underline
+    && !layout.chart_shape
     && !has_character_spacing
     && !has_run_style_variation
     && !has_paragraph_alignment_variation
-    && !has_auto_numbering)
+    && !has_auto_numbering
+    && !has_math
+    && !has_empty_line
+    && first_run_style.as_ref().is_none_or(|style| {
+      style.drawingml_text_effects.is_none()
+        && !style.pdf_glyph_outlines
+        && style.opacity == 1.0
+        && style.kerning_minimum_size_pt == base_style.kerning_minimum_size_pt
+    }))
     || lines.is_empty()
   {
     return false;
   }
 
   let item_start = items.len();
-  let mut vertical_rotation_deg = None;
-  for line in &mut lines {
-    let rotation = configure_drawing_text_style(&mut line.fallback_style, layout);
-    vertical_rotation_deg.get_or_insert(rotation);
-    for (_, style) in &mut line.portions {
-      configure_drawing_text_style(style, layout);
-    }
-  }
-  let vertical_rotation_deg = vertical_rotation_deg.unwrap_or_default();
-  // The same body/shape transform applies to every portion. The first value
-  // above therefore represents the writing direction for the whole frame.
-  let vertical_text = vertical_rotation_deg != 0.0;
+  let vertical_text = layout.vertical_rotation_deg() != 0.0;
   let mut text_metrics = TextMetrics::new();
+  let realize_line_styles = |line: &mut DrawingRichTextLine| {
+    configure_drawing_text_style(&mut line.fallback_style, layout);
+    for portion in &mut line.portions {
+      configure_drawing_text_style(&mut portion.style, layout);
+    }
+  };
+  if layout.clipped_print_column {
+    lines.iter_mut().for_each(realize_line_styles);
+  }
   if layout.word_wrap && !vertical_text {
     lines = lines
       .into_iter()
       .flat_map(|line| {
-        let maximum_width_pt = (rect.width_pt
+        let width_pt = rect.width_pt
           - layout.left_inset_pt
           - layout.right_inset_pt
           - line.left_margin_pt
-          - line.right_margin_pt)
-          .max(0.0);
-        wrap_drawing_rich_text_line(line, maximum_width_pt, &mut text_metrics)
+          - line.right_margin_pt;
+        // Worksheet zoom changes the printed glyph size after the authored
+        // text box resolves its wraps. Rounding the em before wrapping can
+        // push a fitting final word onto an unprinted line.
+        wrap_drawing_rich_text_line(
+          line,
+          layout.wrap_width(width_pt),
+          layout.chart_shape,
+          &mut text_metrics,
+        )
       })
       .collect();
   }
-  let line_heights = lines
-    .iter()
+  let rotated_chart_text = layout.chart_shape && layout.follows_shape_rotation();
+  let mut line_metrics = lines
+    .iter_mut()
     .map(|line| {
-      if line.portions.is_empty() {
+      // A chart drawing measures its Windows line box at the nominal size.
+      // The fixed-output glyph size is realized only when painting the runs.
+      let chart_metrics = (layout.chart_shape
+        && !rotated_chart_text
+        && !vertical_text
+        && line.portions.iter().all(|portion| portion.math.is_none()))
+      .then(|| chart_drawing_line_metrics(line, layout.content_scale, &mut text_metrics));
+      if !layout.clipped_print_column {
+        realize_line_styles(line);
+      }
+      if let Some((height, ascent)) = chart_metrics {
+        return (height, Some(ascent));
+      }
+      let height = if line.portions.is_empty() {
         drawing_text_line_height(&line.fallback_style, &mut text_metrics)
       } else {
         line
           .portions
           .iter()
-          .map(|(_, style)| drawing_text_line_height(style, &mut text_metrics))
+          .map(|portion| {
+            portion.math.as_ref().map_or_else(
+              || drawing_text_line_height(&portion.style, &mut text_metrics),
+              |math| (math.ascent_pt + math.descent_pt) * layout.content_scale,
+            )
+          })
           .fold(1.0_f32, f32::max)
-      }
+      };
+      (height, None)
     })
     .collect::<Vec<_>>();
-  let available_height = (rect.height_pt - layout.top_inset_pt - layout.bottom_inset_pt).max(0.0);
-  let text_height = line_heights.iter().sum::<f32>();
-  let vertical_offset = match layout.anchor {
-    a::TextAnchoringTypeValues::Center => (available_height - text_height).max(0.0) / 2.0,
-    a::TextAnchoringTypeValues::Bottom => (available_height - text_height).max(0.0),
-    a::TextAnchoringTypeValues::Top
-    | a::TextAnchoringTypeValues::Justified
-    | a::TextAnchoringTypeValues::Distributed => 0.0,
-  };
-  let mut line_y = rect.y_pt + layout.top_inset_pt + vertical_offset;
-  for (line_index, (line, line_height)) in lines.into_iter().zip(line_heights).enumerate() {
+  if layout.anchor_center && !vertical_text {
+    let content_scale = layout.content_scale;
+    layout.center_body(
+      rect.width_pt,
+      lines.iter().map(|line| {
+        line.left_margin_pt
+          + line.right_margin_pt
+          + line
+            .portions
+            .iter()
+            .map(|portion| portion.width(&mut text_metrics, content_scale))
+            .sum::<f32>()
+      }),
+    );
+  }
+  if !vertical_text {
+    let count = layout.visible_line_count(rect, line_metrics.iter().map(|&(height, _)| height));
+    if layout.chart_shape
+      && count < lines.len()
+      && object
+        .text_body_properties
+        .as_deref()
+        .and_then(|body| body.vertical_overflow)
+        == Some(a::TextVerticalOverflowValues::Ellipsis)
+    {
+      let line = &mut lines[count - 1];
+      let width = rect.width_pt
+        - layout.left_inset_pt
+        - layout.right_inset_pt
+        - line.left_margin_pt
+        - line.right_margin_pt;
+      ellipsize_chart_drawing_line(line, width, &mut text_metrics);
+    }
+    line_metrics.truncate(count);
+  }
+  let text_height = line_metrics.iter().map(|&(height, _)| height).sum();
+  let mut line_y = layout.text_start_y(rect, text_height);
+  for (line_index, (line, (line_height, chart_ascent))) in
+    lines.into_iter().zip(line_metrics).enumerate()
+  {
     let y = if vertical_text {
       rect.y_pt + (rect.height_pt - line_height) / 2.0
     } else {
       line_y
     };
-    if !vertical_text && y > rect.y_pt + rect.height_pt - layout.bottom_inset_pt {
+    if !vertical_text && layout.clip_vertical_overflow && y > layout.text_bottom(rect) {
       break;
     }
     let portions = line
       .portions
       .into_iter()
-      .map(|(text, style)| {
-        let width = text_metrics.measure_text(&text, &style);
-        (text, style, width)
+      .map(|mut portion| {
+        let DrawingRichTextPortion { text, style, math } = &mut portion;
+        let width = if math.is_none()
+          && !vertical_text
+          && (style.drawingml_text_static3d.is_some() || style.outline_width_pt > 0.0)
+          && let Some((width, advances)) = text_metrics.worksheet_wordart_advances(text, style)
+        {
+          style.semantic_character_advances_pt = Some(advances);
+          width
+        } else {
+          portion.width(&mut text_metrics, layout.content_scale)
+        };
+        (portion, width)
       })
       .collect::<Vec<_>>();
-    let text_width = portions.iter().map(|(_, _, width)| *width).sum::<f32>();
+    let text_width = portions.iter().map(|(_, width)| *width).sum::<f32>();
+    let outlined = portions.iter().any(|(portion, _)| {
+      let style = &portion.style;
+      style.semantic_character_advances_pt.is_some()
+        && (style.drawingml_text_static3d.is_some() || style.outline_width_pt > 0.0)
+    });
     let available_width = if vertical_text {
       (rect.height_pt - layout.top_inset_pt - layout.bottom_inset_pt).max(0.0)
     } else {
@@ -14696,33 +21367,61 @@ fn render_drawing_rich_text(
         .max(0.0)
     };
     let paragraph_left = layout.left_inset_pt + line.left_margin_pt;
-    let aligned_offset = match line.alignment.unwrap_or(layout.alignment) {
-      a::TextAlignmentTypeValues::Center => {
-        paragraph_left + (available_width - text_width).max(0.0) / 2.0
-      }
-      a::TextAlignmentTypeValues::Right => paragraph_left + (available_width - text_width).max(0.0),
-      _ => paragraph_left,
-    };
+    let aligned_offset = paragraph_left
+      + layout.horizontal_alignment_shift(
+        line.alignment.unwrap_or(layout.alignment),
+        available_width - text_width,
+      );
     let mut x = if vertical_text {
       rect.x_pt + (rect.width_pt - text_width) / 2.0 + line_index as f32 * line_height
+    } else if outlined {
+      rect.x_pt + units::quantize_points_to_office_print_grid(aligned_offset)
     } else {
       rect.x_pt + aligned_offset
     };
-    let common_baseline_offset = portions
-      .iter()
-      .map(|(text, style, _)| {
-        text_metrics.baseline_offset_in_line_for_text(text, style, line_height)
-          + style.baseline_shift_pt
-      })
-      .fold(0.0_f32, f32::max);
+    let baseline = |text: &str, style: &TextStyle, metrics: &mut TextMetrics| {
+      let ascent = if (outlined || layout.chart_shape) && style.use_windows_font_metrics {
+        metrics.baseline_offset_in_line_with_windows_metrics_for_text(text, style, line_height)
+      } else {
+        metrics.baseline_offset_in_line_for_text(text, style, line_height)
+      };
+      ascent + style.baseline_shift_pt
+    };
+    let common_baseline_offset = chart_ascent.unwrap_or_else(|| {
+      portions
+        .iter()
+        .map(|(portion, _)| {
+          let DrawingRichTextPortion { text, style, math } = portion;
+          if let Some(math) = math {
+            math.ascent_pt * layout.content_scale
+          } else if layout.chart_shape {
+            let metrics = text_metrics.vertical_metrics_for_text(text, style);
+            if rotated_chart_text {
+              // Rotated chart text uses the Windows ascent, truncated to a
+              // printer dot before mapping the glyph outlines around the anchor.
+              (metrics.baseline_offset_pt / XLSX_GRID_DOT_PT).floor() * XLSX_GRID_DOT_PT
+            } else {
+              metrics.ascent_pt
+            }
+          } else {
+            baseline(text, style, &mut text_metrics)
+          }
+        })
+        .fold(0.0_f32, f32::max)
+    });
+    let common_baseline_offset = if layout.chart_shape && chart_ascent.is_none() {
+      units::quantize_points_to_office_print_grid(y + common_baseline_offset) - y
+    } else if outlined {
+      units::quantize_points_to_office_print_grid(common_baseline_offset)
+    } else {
+      common_baseline_offset
+    };
     if let Some(label) = line.bullet_label {
       let bullet_style = portions
         .first()
-        .map(|(_, style, _)| style.clone())
+        .map(|(portion, _)| portion.style.clone())
         .unwrap_or_else(|| line.fallback_style.clone());
-      let bullet_baseline_offset =
-        text_metrics.baseline_offset_in_line_for_text(&label, &bullet_style, line_height)
-          + bullet_style.baseline_shift_pt;
+      let bullet_baseline_offset = baseline(&label, &bullet_style, &mut text_metrics);
       let preserve_text_portion = !label.is_ascii() && !calc_text_can_shape_as_line(&label);
       items.push(PageItem::Text(TextItem {
         x_pt: x + line.indent_pt,
@@ -14750,10 +21449,38 @@ fn render_drawing_rich_text(
         source_path: Vec::new(),
       }));
     }
-    for (text, style, width) in portions {
-      let run_baseline_offset =
-        text_metrics.baseline_offset_in_line_for_text(&text, &style, line_height)
-          + style.baseline_shift_pt;
+    for (
+      DrawingRichTextPortion {
+        text,
+        mut style,
+        math,
+      },
+      width,
+    ) in portions
+    {
+      if let Some(math) = math {
+        let rotation_center = (style.rotation_deg != 0.0).then_some((
+          rect.x_pt + rect.width_pt / 2.0,
+          rect.y_pt + rect.height_pt / 2.0,
+        ));
+        items.push(PageItem::Image(math.image_item(
+          x,
+          y + common_baseline_offset,
+          layout.content_scale,
+          style.rotation_deg,
+          rotation_center,
+          hyperlink_url,
+        )));
+        x += width;
+        continue;
+      }
+      if !vertical_text
+        && layout.clip_vertical_overflow
+        && let Some(underline) = &mut style.drawingml_underline
+      {
+        underline.clip_bottom_pt = Some(rect.y_pt + rect.height_pt);
+      }
+      let run_baseline_offset = baseline(&text, &style, &mut text_metrics);
       let preserve_text_portion = !text.is_ascii() && !calc_text_can_shape_as_line(&text);
       items.push(PageItem::Text(TextItem {
         x_pt: x,
@@ -14799,50 +21526,81 @@ fn render_drawing_text(
 ) {
   let item_start = items.len();
   let mut style = style.unwrap_or_default();
-  let layout = layout.unwrap_or_default();
-  let vertical_rotation_deg = configure_drawing_text_style(&mut style, layout);
-  let vertical_text = vertical_rotation_deg != 0.0;
+  let mut layout = layout.unwrap_or_default();
+  let vertical_text = layout.vertical_rotation_deg() != 0.0;
   let mut text_metrics = TextMetrics::new();
-  let line_height = drawing_text_line_height(&style, &mut text_metrics);
-  let available_width = if vertical_text {
+  if layout.clipped_print_column {
+    configure_drawing_text_style(&mut style, layout);
+  }
+  let mut available_width = if vertical_text {
     (rect.height_pt - layout.top_inset_pt - layout.bottom_inset_pt).max(0.0)
   } else {
     (rect.width_pt - layout.left_inset_pt - layout.right_inset_pt).max(0.0)
   };
   let mut lines = if layout.word_wrap {
-    wrap_cell_text(text, available_width, &style, &mut text_metrics)
+    let nominal_width = layout.wrap_width(available_width);
+    text
+      .lines()
+      .flat_map(|paragraph| {
+        if text_metrics.measure_text(paragraph, &style) <= nominal_width {
+          return vec![paragraph.to_owned()];
+        }
+        let spans = [StyledTextSpan {
+          range: 0..paragraph.len(),
+          style: &style,
+        }];
+        break_text_lines_with_overflow(
+          paragraph,
+          &spans,
+          Some(nominal_width),
+          parley::style::OverflowWrap::BreakWord,
+          &mut text_metrics,
+        )
+        .map_or_else(
+          || wrap_cell_text(paragraph, nominal_width, &style, &mut text_metrics),
+          |ranges| {
+            ranges
+              .into_iter()
+              .map(|range| paragraph[range].trim_end().to_owned())
+              .collect()
+          },
+        )
+      })
+      .collect()
   } else {
     text.lines().map(ToString::to_string).collect::<Vec<_>>()
   };
+  if !layout.clipped_print_column {
+    configure_drawing_text_style(&mut style, layout);
+  }
+  let natural_line_height = drawing_text_line_height(&style, &mut text_metrics);
+  let line_height = natural_line_height * layout.line_spacing_scale;
   lines.retain(|line| !line.is_empty());
-  let available_height = (rect.height_pt - layout.top_inset_pt - layout.bottom_inset_pt).max(0.0);
+  if !vertical_text {
+    lines.truncate(layout.visible_line_count(rect, std::iter::repeat_n(line_height, lines.len())));
+  }
+  if layout.anchor_center && !vertical_text {
+    available_width = layout.center_body(
+      rect.width_pt,
+      lines
+        .iter()
+        .map(|line| text_metrics.measure_text(line, &style)),
+    );
+  }
   let text_height = line_height * lines.len() as f32;
-  let vertical_offset = match layout.anchor {
-    a::TextAnchoringTypeValues::Center => (available_height - text_height).max(0.0) / 2.0,
-    a::TextAnchoringTypeValues::Bottom => (available_height - text_height).max(0.0),
-    a::TextAnchoringTypeValues::Top
-    | a::TextAnchoringTypeValues::Justified
-    | a::TextAnchoringTypeValues::Distributed => 0.0,
-  };
+  let text_top = layout.text_start_y(rect, text_height);
   for (index, line) in lines.into_iter().enumerate() {
     let y = if vertical_text {
       rect.y_pt + (rect.height_pt - line_height) / 2.0
     } else {
-      rect.y_pt + layout.top_inset_pt + vertical_offset + index as f32 * line_height
+      text_top + index as f32 * line_height
     };
-    if !vertical_text && y > rect.y_pt + rect.height_pt - layout.bottom_inset_pt {
+    if !vertical_text && layout.clip_vertical_overflow && y > layout.text_bottom(rect) {
       break;
     }
     let text_width = text_metrics.measure_text(&line, &style);
-    let aligned_offset = match layout.alignment {
-      a::TextAlignmentTypeValues::Center => {
-        layout.left_inset_pt + (available_width - text_width).max(0.0) / 2.0
-      }
-      a::TextAlignmentTypeValues::Right => {
-        layout.left_inset_pt + (available_width - text_width).max(0.0)
-      }
-      _ => layout.left_inset_pt,
-    };
+    let aligned_offset = layout.left_inset_pt
+      + layout.horizontal_alignment_shift(layout.alignment, available_width - text_width);
     let x = if vertical_text {
       rect.x_pt + (rect.width_pt - text_width) / 2.0 + index as f32 * line_height
     } else {
@@ -14850,8 +21608,8 @@ fn render_drawing_text(
     };
     items.push(PageItem::Text(TextItem {
       x_pt: x,
-      y_pt: y,
-      line_height_pt: line_height,
+      y_pt: y + (line_height - natural_line_height),
+      line_height_pt: natural_line_height,
       drawingml_text_effect_anchor: None,
       paint_clip: None,
       page_culling_bounds: None,
@@ -14873,40 +21631,47 @@ fn render_drawing_text(
   apply_drawing_text_warp(&mut items[item_start..], text_warp, rect, &mut text_metrics);
 }
 
-fn configure_drawing_text_style(style: &mut TextStyle, layout: DrawingTextLayout) -> f32 {
+fn configure_drawing_text_style(style: &mut TextStyle, layout: DrawingTextLayout) {
   let effect_font_size_pt = style.drawingml_nominal_font_size_pt;
-  super::text::scale_text_style_for_fixed_output(style, layout.content_scale);
+  if layout.scale_realized_font {
+    // The worksheet drawing replays a realized font through its page
+    // transform. At 61%, Calibri's 92-dot em prints at 6.744 pt and Arial's
+    // 75-dot em at 5.496 pt. The DrawingML operator stores fifths of a dot.
+    super::text::scale_text_style_for_fixed_output(style, 1.0);
+    let operator_unit = XLSX_GRID_DOT_PT / 5.0;
+    let sizes = std::iter::once(&mut style.font_size_pt).chain(&mut style.complex_font_size_pt);
+    for size in sizes {
+      *size = (*size * layout.content_scale / operator_unit).round() * operator_unit;
+    }
+    style.baseline_shift_pt *= layout.content_scale;
+  } else {
+    super::text::scale_text_style_for_fixed_output(style, layout.content_scale);
+  }
   style.character_spacing_pt *= layout.content_scale;
+  if layout.content_scale != 1.0
+    && style.outline_width_pt > 0.0
+    && let Some(options) = &mut style.pdf_glyph_outline_options
+    && let Some(stroke) = &mut Arc::make_mut(options).outline_stroke
+  {
+    stroke.width.0 = (stroke.width.0 * layout.content_scale).max(XLSX_DRAWINGML_HAIRLINE_WIDTH_PT);
+    style.outline_width_pt = stroke.width.0;
+  }
   if let Some(effect_font_size_pt) = effect_font_size_pt {
     style.drawingml_nominal_font_size_pt = Some(units::quantize_points_to_office_print_grid(
       effect_font_size_pt * layout.content_scale,
     ));
   }
-  let vertical_rotation_deg = match layout.vertical {
-    Some(a::TextVerticalValues::Vertical | a::TextVerticalValues::EastAsianVetical) => 90.0,
-    Some(a::TextVerticalValues::Vertical270) => 270.0,
-    _ => 0.0,
-  };
+  let vertical_rotation_deg = layout.vertical_rotation_deg();
   style.rotation_deg = if layout.upright {
     vertical_rotation_deg
   } else {
     vertical_rotation_deg + layout.text_rotation_deg + layout.shape_rotation_deg
   };
-  if !layout.upright && layout.shape_rotation_deg.rem_euclid(360.0).abs() > f32::EPSILON {
-    // Excel's fixed-format writer paints text in rotated worksheet shapes as
-    // vector glyph outlines (the Office reference PDF contains no font or
-    // extractable text for these runs). Keep bodyPr-only rotation independent:
-    // this rule belongs to the owning worksheet shape transform.
+  if layout.follows_shape_rotation() {
+    // Shape rotation makes Excel paint the glyphs as paths. A run with a
+    // character outline still carries the searchable layer set by its pen.
     style.pdf_glyph_outlines = true;
-    let mut options = style
-      .pdf_glyph_outline_options
-      .as_deref()
-      .cloned()
-      .unwrap_or_default();
-    options.semantic_text_overlay = false;
-    style.pdf_glyph_outline_options = Some(Arc::new(options));
   }
-  vertical_rotation_deg
 }
 
 fn drawing_text_line_height(style: &TextStyle, text_metrics: &mut TextMetrics) -> f32 {
@@ -14916,6 +21681,33 @@ fn drawing_text_line_height(style: &TextStyle, text_metrics: &mut TextMetrics) -
         / units::OFFICE_FIXED_OUTPUT_DPI
     })
     .unwrap_or_else(|| (style.font_size_pt * 1.15).max(1.0))
+}
+
+fn chart_drawing_line_metrics(
+  line: &DrawingRichTextLine,
+  scale: f32,
+  text_metrics: &mut TextMetrics,
+) -> (f32, f32) {
+  let runs = line
+    .portions
+    .iter()
+    .map(|portion| (portion.text.as_str(), &portion.style))
+    .chain(
+      line
+        .portions
+        .is_empty()
+        .then_some(("Mg", &line.fallback_style)),
+    );
+  let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
+  for (text, style) in runs {
+    let metrics = text_metrics.vertical_metrics_for_text(text, style);
+    ascent = ascent.max(metrics.baseline_offset_pt);
+    descent = descent.max(metrics.windows_line_height_pt() - metrics.baseline_offset_pt);
+  }
+  (
+    units::quantize_points_to_office_print_grid((ascent + descent) * scale),
+    ascent * scale,
+  )
 }
 
 fn apply_drawing_text_warp(
@@ -14934,6 +21726,7 @@ fn apply_drawing_text_warp(
     common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
     text_metrics,
     false,
+    None,
   );
 }
 
@@ -14941,8 +21734,10 @@ fn apply_drawing_text_warp(
 struct DrawingTextLayout {
   alignment: a::TextAlignmentTypeValues,
   anchor: a::TextAnchoringTypeValues,
+  anchor_center: bool,
   vertical: Option<a::TextVerticalValues>,
   word_wrap: bool,
+  wrap_reserve_pt: f32,
   left_inset_pt: f32,
   top_inset_pt: f32,
   right_inset_pt: f32,
@@ -14951,6 +21746,104 @@ struct DrawingTextLayout {
   shape_rotation_deg: f32,
   upright: bool,
   content_scale: f32,
+  line_spacing_scale: f32,
+  chart_shape: bool,
+  clip_vertical_overflow: bool,
+  scale_realized_font: bool,
+  clipped_print_column: bool,
+}
+
+impl DrawingTextLayout {
+  fn follows_shape_rotation(self) -> bool {
+    !self.upright && self.shape_rotation_deg.rem_euclid(360.0).abs() > f32::EPSILON
+  }
+
+  fn horizontal_alignment_shift(self, alignment: a::TextAlignmentTypeValues, space: f32) -> f32 {
+    // With wrapping disabled, WordArt's searchable text keeps its paragraph
+    // alignment even when the glyph string extends past the shape frame.
+    let space = if self.word_wrap {
+      space.max(0.0)
+    } else {
+      space
+    };
+    match alignment {
+      a::TextAlignmentTypeValues::Center => space / 2.0,
+      a::TextAlignmentTypeValues::Right => space,
+      _ => 0.0,
+    }
+  }
+
+  fn nominal_wrap_width(self, available: f32) -> f32 {
+    (available / self.content_scale.max(f32::EPSILON) - self.wrap_reserve_pt).max(0.0)
+  }
+
+  fn wrap_width(self, available: f32) -> f32 {
+    if self.clipped_print_column {
+      (available - self.wrap_reserve_pt * self.content_scale).max(0.0)
+    } else {
+      self.nominal_wrap_width(available)
+    }
+  }
+
+  fn visible_line_count(
+    self,
+    rect: CellRect,
+    heights: impl ExactSizeIterator<Item = f32>,
+  ) -> usize {
+    if !(self.clipped_print_column || self.chart_shape) || !self.clip_vertical_overflow {
+      return heights.len();
+    }
+    // Fit the visible lines before applying the text anchor. A compact
+    // centered label keeps its first line even when the insets leave less
+    // than one line's height.
+    let available = self.text_bottom(rect) - rect.y_pt - self.top_inset_pt;
+    heights
+      .scan(0.0, |used, height| {
+        *used += height;
+        Some(*used)
+      })
+      .take_while(|&used| used <= available)
+      .count()
+      .max(1)
+  }
+
+  fn vertical_rotation_deg(self) -> f32 {
+    match self.vertical {
+      Some(a::TextVerticalValues::Vertical | a::TextVerticalValues::EastAsianVetical) => 90.0,
+      Some(a::TextVerticalValues::Vertical270) => 270.0,
+      _ => 0.0,
+    }
+  }
+
+  fn text_bottom(self, rect: CellRect) -> f32 {
+    rect.y_pt + rect.height_pt - self.bottom_inset_pt
+  }
+
+  fn text_start_y(self, rect: CellRect, text_height: f32) -> f32 {
+    let top = rect.y_pt + self.top_inset_pt;
+    let remaining = self.text_bottom(rect) - top - text_height;
+    let remaining = if self.clip_vertical_overflow && !self.clipped_print_column {
+      remaining.max(0.0)
+    } else {
+      remaining
+    };
+    top
+      + match self.anchor {
+        a::TextAnchoringTypeValues::Center => remaining / 2.0,
+        a::TextAnchoringTypeValues::Bottom => remaining,
+        _ => 0.0,
+      }
+  }
+
+  fn center_body(&mut self, width_pt: f32, line_widths: impl Iterator<Item = f32>) -> f32 {
+    let widest_pt = line_widths.fold(0.0_f32, f32::max);
+    let available_pt = (width_pt - self.left_inset_pt - self.right_inset_pt).max(0.0);
+    let centered_width_pt = available_pt.min(widest_pt);
+    let padding_pt = (available_pt - centered_width_pt) * 0.5;
+    self.left_inset_pt += padding_pt;
+    self.right_inset_pt += padding_pt;
+    centered_width_pt
+  }
 }
 
 impl Default for DrawingTextLayout {
@@ -14958,8 +21851,10 @@ impl Default for DrawingTextLayout {
     Self {
       alignment: a::TextAlignmentTypeValues::Left,
       anchor: a::TextAnchoringTypeValues::Top,
+      anchor_center: false,
       vertical: None,
       word_wrap: true,
+      wrap_reserve_pt: 0.0,
       left_inset_pt: XLSX_CELL_TEXT_INSET_PT,
       top_inset_pt: XLSX_CELL_TEXT_INSET_PT,
       right_inset_pt: XLSX_CELL_TEXT_INSET_PT,
@@ -14968,6 +21863,11 @@ impl Default for DrawingTextLayout {
       shape_rotation_deg: 0.0,
       upright: false,
       content_scale: 1.0,
+      line_spacing_scale: 1.0,
+      chart_shape: false,
+      clip_vertical_overflow: true,
+      scale_realized_font: false,
+      clipped_print_column: false,
     }
   }
 }
@@ -14981,8 +21881,10 @@ fn drawing_object_text_layout(
     anchor: object
       .text_anchor
       .unwrap_or(a::TextAnchoringTypeValues::Top),
+    anchor_center: object.text_anchor_center,
     vertical: object.text_vertical,
     word_wrap: object.text_word_wrap,
+    wrap_reserve_pt: 0.0,
     text_rotation_deg: object.text_rotation_deg,
     shape_rotation_deg: drawing_object_visual_rotation_degrees(object),
     upright: object.text_upright,
@@ -15003,6 +21905,16 @@ fn drawing_object_text_layout(
       .map_or(XLSX_CELL_TEXT_INSET_PT, units::emu_to_points)
       * content_scale,
     content_scale,
+    line_spacing_scale: 1.0,
+    chart_shape: false,
+    scale_realized_font: false,
+    clipped_print_column: false,
+    clip_vertical_overflow: object.text_body_properties.as_deref().is_none_or(|body| {
+      matches!(
+        body.vertical_overflow,
+        Some(a::TextVerticalOverflowValues::Clip | a::TextVerticalOverflowValues::Ellipsis)
+      )
+    }),
   }
 }
 
@@ -15181,10 +22093,10 @@ fn print_page_vml_text_items(
     .iter()
     .flat_map(|drawing| drawing.shapes.iter())
   {
-    if shape.hidden || !shape.print_object || !page.sheet.vml_note_prints_in_place(shape) {
+    if !page.sheet.vml_shape_prints_with_sheet(shape) {
       continue;
     }
-    if legacy_vml_form_control_kind(shape).is_some() {
+    if legacy_vml_form_control_kind(page.sheet, shape).is_some() {
       // Legacy Forms captions are owned by their native control renderer:
       // checkable labels sit beside an indicator and a GroupBox label cuts a
       // gap through the top frame. A generic VML textbox would duplicate the
@@ -15208,6 +22120,7 @@ fn print_page_vml_text_items(
       Some(vml_shape_text_style(
         shape,
         TextStyle::default().font_size_pt,
+        1.0,
       )),
       None,
       None,
@@ -15276,75 +22189,6 @@ fn drawing_hyperlink_action_url(action: &str) -> Option<String> {
     .map(|jump| format!("ooxmlsdk-pdf-action://hlinkshowjump/{jump}"))
 }
 
-fn vml_shape_rect(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-) -> Option<(f32, f32, f32, f32)> {
-  // Modern worksheet OLE/control records pair their Choice objectPr anchor
-  // with the VML preview by shapeId. Apache POI deliberately prefers that
-  // copy over the anchorless AlternateContent fallback. Only when no modern
-  // object anchor exists does the VML ClientData/CSS snapshot own placement.
-  if let Some(rect) = sheet.object_anchor_rect_pt(shape) {
-    return Some(rect);
-  }
-  // Spreadsheet VML ClientData anchors are the cell-relative placement
-  // authority. The CSS margin box is a cached absolute snapshot and can
-  // disagree after Excel has recalculated column/row geometry. LibreOffice's
-  // ShapeAnchor::calcAnchorRectEmu likewise uses the ClientData from/to cells
-  // for ANCHOR_VML and falls back only when no client anchor is available.
-  shape
-    .anchor
-    .and_then(|anchor| vml_anchor_rect(sheet, shape, anchor))
-    .or_else(|| shape.style.as_deref().and_then(vml_style_rect))
-}
-
-fn vml_anchor_rect(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  anchor: super::object_resources::VmlClientAnchor,
-) -> Option<(f32, f32, f32, f32)> {
-  let x1 = vml_anchor_x(sheet, shape, anchor.from_col, anchor.from_col_offset_px);
-  let y1 = vml_anchor_y(sheet, shape, anchor.from_row, anchor.from_row_offset_px);
-  let x2 = vml_anchor_x(sheet, shape, anchor.to_col, anchor.to_col_offset_px);
-  let y2 = vml_anchor_y(sheet, shape, anchor.to_row, anchor.to_row_offset_px);
-  if x2 < x1 || y2 < y1 {
-    return None;
-  }
-  Some((x1, y1, x2 - x1, y2 - y1))
-}
-
-fn vml_anchor_x(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  zero_based_col: u32,
-  offset_px: i32,
-) -> f32 {
-  let col = zero_based_col.saturating_add(1);
-  let cell = sheet.cell_rect(super::worksheet::CellAddress { col, row: 1 });
-  let next_cell = sheet.cell_rect(super::worksheet::CellAddress {
-    col: col.saturating_add(1),
-    row: 1,
-  });
-  let x = cell.x_pt + sheet.vml_anchor_offset_pt(shape, offset_px, true);
-  x.min(next_cell.x_pt - units::twips_to_points(1.0))
-}
-
-fn vml_anchor_y(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  zero_based_row: u32,
-  offset_px: i32,
-) -> f32 {
-  let row = zero_based_row.saturating_add(1);
-  let cell = sheet.cell_rect(super::worksheet::CellAddress { col: 1, row });
-  let next_cell = sheet.cell_rect(super::worksheet::CellAddress {
-    col: 1,
-    row: row.saturating_add(1),
-  });
-  let y = cell.y_pt + sheet.vml_anchor_offset_pt(shape, offset_px, false);
-  y.min(next_cell.y_pt - units::twips_to_points(1.0))
-}
-
 fn fixed_output_vml_shape_rect(
   page: &CalcPrintPage<'_>,
   layout: DrawingAreaRenderLayout,
@@ -15408,12 +22252,12 @@ fn fixed_output_vml_shape_rect(
       rect,
       layout.origin_x_pt,
       layout.area_width(page),
-      sheet_right_to_left(page.sheet),
+      page.sheet.right_to_left(),
     );
     return (rect.width_pt > 0.0 && rect.height_pt > 0.0).then_some(rect);
   }
 
-  let (x_pt, y_pt, width_pt, height_pt) = vml_shape_rect(page.sheet, shape)?;
+  let (x_pt, y_pt, width_pt, height_pt) = page.sheet.vml_shape_rect_pt(shape, 0.0)?;
   if width_pt <= 0.0 || height_pt <= 0.0 {
     return None;
   }
@@ -15421,6 +22265,79 @@ fn fixed_output_vml_shape_rect(
     layout
       .page_transform(page)
       .rect_from_xywh(x_pt, y_pt, width_pt, height_pt),
+  )
+}
+
+fn fixed_output_vml_worksheet_picture_rect(
+  page: &CalcPrintPage<'_>,
+  layout: DrawingAreaRenderLayout,
+  shape: &super::object_resources::VmlShapeModel,
+  control_anchor: Option<&super::sheet_objects::ObjectAnchorModel>,
+  vml_ole: bool,
+) -> Option<CellRect> {
+  let sheet = page.sheet;
+  // A worksheet control's controlPr owns the printer frame for its VML
+  // preview. Reuse the Forms marker grid even if the VML snapshot omits
+  // AutoPict. Its extent already includes the last device dot.
+  if let Some(rect) = control_anchor
+    .and_then(|anchor| sheet.fixed_output_control_picture_rect_pt(anchor, layout.zoom_scale))
+  {
+    return Some(
+      layout
+        .fixed_output_drawing_page_transform(page, true)
+        .rect(rect),
+    );
+  }
+  let legacy_snapshot = sheet.uses_legacy_excel12_vml_picture_snapshot_grid(shape);
+  let use_picture_anchor = shape.auto_size_picture || sheet.control_for_vml_shape(shape).is_some();
+  if !(legacy_snapshot
+    || (use_picture_anchor || vml_ole) && sheet.uses_fixed_output_drawing_marker_grid())
+    || sheet.object_anchor_rect_pt(shape).is_some()
+  {
+    return None;
+  }
+  let ole_preview_grid = vml_ole && !shape.auto_size_picture;
+  let mut rect = if let Some(anchor) = shape.anchor {
+    let grid = if legacy_snapshot {
+      VmlPictureAnchorGrid::LegacySnapshot
+    } else if ole_preview_grid {
+      VmlPictureAnchorGrid::OlePreview
+    } else {
+      VmlPictureAnchorGrid::NormalFont
+    };
+    sheet.fixed_output_vml_client_picture_rect_pt(anchor, layout.zoom_scale, grid)?
+  } else {
+    let group = shape.worksheet_group_rect?;
+    let (x, y, width, height) = vml_style_rect(shape.style.as_deref()?)?;
+    let projected = sheet.fixed_output_vml_group_rect_pt(group, layout.zoom_scale)?;
+    // The root's endpoints move with the worksheet grid. Its children
+    // retain their relative positions and sizes inside that printer frame.
+    let scale_x = projected.width_pt / group.width_pt;
+    let scale_y = projected.height_pt / group.height_pt;
+    CellRect {
+      x_pt: projected.x_pt + (x - group.x_pt) * scale_x,
+      y_pt: projected.y_pt + (y - group.y_pt) * scale_y,
+      width_pt: width * scale_x,
+      height_pt: height * scale_y,
+    }
+  };
+  if rect.width_pt <= 0.0 || rect.height_pt <= 0.0 {
+    return None;
+  }
+  // Pict includes its final device dot on each axis. Legacy snapshots
+  // carry that endpoint through zoom with their nominal anchor offsets.
+  let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
+    * if legacy_snapshot || ole_preview_grid {
+      layout.zoom_scale
+    } else {
+      1.0
+    };
+  rect.width_pt += dot;
+  rect.height_pt += dot;
+  Some(
+    layout
+      .fixed_output_drawing_page_transform(page, true)
+      .rect(rect),
   )
 }
 
@@ -15450,56 +22367,6 @@ fn fixed_output_vml_anchor_y(
   let next = sheet.fixed_output_row_offset_pt(row.saturating_add(1), scale);
   let y = base + sheet.vml_anchor_offset_pt(shape, offset_px, false) * scale;
   y.min(next - units::twips_to_points(1.0) * scale)
-}
-
-fn vml_style_rect(style: &str) -> Option<(f32, f32, f32, f32)> {
-  let x =
-    vml_style_length_pt(style, "margin-left").or_else(|| vml_style_length_pt(style, "left"))?;
-  let y = vml_style_length_pt(style, "margin-top").or_else(|| vml_style_length_pt(style, "top"))?;
-  let width = vml_style_length_pt(style, "width")?;
-  let height = vml_style_length_pt(style, "height")?;
-  Some((x, y, width, height))
-}
-
-fn vml_style_length_pt(style: &str, key: &str) -> Option<f32> {
-  style.split(';').find_map(|part| {
-    let (name, value) = part.split_once(':')?;
-    if name.trim() != key {
-      return None;
-    }
-    parse_vml_length_pt(value.trim())
-  })
-}
-
-fn parse_vml_length_pt(value: &str) -> Option<f32> {
-  if let Some(value) = value.strip_suffix("pt") {
-    return value.trim().parse::<f32>().ok();
-  }
-  if let Some(value) = value.strip_suffix("in") {
-    return value
-      .trim()
-      .parse::<f32>()
-      .ok()
-      .map(|value| value * units::POINTS_PER_INCH);
-  }
-  if let Some(value) = value.strip_suffix("px") {
-    return value.trim().parse::<f32>().ok().map(|value| value * 0.75);
-  }
-  if let Some(value) = value.strip_suffix("cm") {
-    return value
-      .trim()
-      .parse::<f32>()
-      .ok()
-      .map(|value| value * units::POINTS_PER_INCH / units::CENTIMETERS_PER_INCH);
-  }
-  if let Some(value) = value.strip_suffix("mm") {
-    return value
-      .trim()
-      .parse::<f32>()
-      .ok()
-      .map(|value| value * units::POINTS_PER_INCH / units::MILLIMETERS_PER_INCH);
-  }
-  value.parse::<f32>().ok()
 }
 
 fn shape_stroke(
@@ -15588,35 +22455,21 @@ fn resolve_xlsx_chart_background_image(
   else {
     return;
   };
-  // Both classic chart lowerers emit their chart-area rectangle first.
-  let Some(PageItem::Path(path)) = items.first_mut() else {
+  // The chart-area path precedes plot paint and can follow a raster shadow.
+  let Some((index, path)) = items
+    .iter_mut()
+    .enumerate()
+    .find_map(|(index, item)| match item {
+      PageItem::Path(path) => Some((index, path)),
+      _ => None,
+    })
+  else {
     return;
   };
   if !matches!(path.fill, common::Fill::Image { .. }) {
     return;
   }
-  let resolver = XlsxImageEffectColorResolver {
-    import,
-    image_resources: &chart.image_resources,
-    chart_resource: Some(chart),
-    placeholder_color: None,
-  };
-  let effects = common::drawingml_image_effects::from_blip_choices(
-    &blip.blip_choice,
-    resource.content_type.as_deref(),
-    &resolver,
-  );
-  let (data, content_type) = if effects.is_empty() {
-    (resource.data.clone(), resource.content_type.clone())
-  } else {
-    common::drawingml_image_effects::apply(
-      &resource.data,
-      resource.content_type.as_deref(),
-      &effects,
-    )
-    .map(|data| (Bytes::from(data), Some("image/png".to_string())))
-    .unwrap_or_else(|| (resource.data.clone(), resource.content_type.clone()))
-  };
+  let (data, content_type) = xlsx_chart_image_data(import, chart, blip, resource);
   let bounds = path.bounds;
   let tile = super::drawing::shape_blip_tile(fill);
   let images = drawingml_blip_fill_items(
@@ -15646,7 +22499,38 @@ fn resolve_xlsx_chart_background_image(
   if !images.is_empty() {
     path.fill = common::Fill::None;
     // The outline and plot content remain above the background image.
-    items.splice(0..0, images);
+    items.splice(index..index, images);
+  }
+}
+
+fn xlsx_chart_image_data(
+  import: &ExcelImport,
+  chart: &super::drawing::ChartResourceCatalog,
+  blip: &a::Blip,
+  resource: &super::drawing::ImageResource,
+) -> (Bytes, Option<String>) {
+  let resolver = XlsxImageEffectColorResolver {
+    import,
+    image_resources: &chart.image_resources,
+    chart_resource: Some(chart),
+    placeholder_color: None,
+  };
+  let effects = common::drawingml_image_effects::from_blip_choices(
+    &blip.blip_choice,
+    resource.content_type.as_deref(),
+    &resolver,
+  );
+  if effects.is_empty() {
+    (resource.data.clone(), resource.content_type.clone())
+  } else {
+    common::drawingml_image_effects::apply(
+      &resource.data,
+      resource.content_type.as_deref(),
+      &effects,
+      common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
+    )
+    .map(|data| (Bytes::from(data), Some("image/png".to_string())))
+    .unwrap_or_else(|| (resource.data.clone(), resource.content_type.clone()))
   }
 }
 
@@ -15655,6 +22539,7 @@ fn xlsx_image_data_with_effects(
   drawing: &super::drawing::DrawingResourceCatalog,
   resource: &super::drawing::ImageResource,
   object: &super::drawing::DrawingObjectModel,
+  sampling: Option<(CellRect, u32)>,
 ) -> (Bytes, Option<String>) {
   let effects = xlsx_image_effects(
     import,
@@ -15665,12 +22550,49 @@ fn xlsx_image_data_with_effects(
   if effects.is_empty() {
     return (resource.data.clone(), resource.content_type.clone());
   }
+  if object.image_tile.is_none()
+    && object.image_crop == ImageCrop::default()
+    && emfsdk::detect_format(&resource.data) == Some(emfsdk::Format::Emf)
+    && let Some((rect, dpi)) = sampling
+    && let Some(raster) = common::drawingml_shape_raster::FixedOutputMetafileEffectRaster::new(
+      [rect.width_pt, rect.height_pt],
+      dpi as f32,
+    )
+    && let Some(data) = raster
+      .with_classic_emf_antialiasing(common::drawingml_shape_raster::EXCEL_EFFECT_HAIRLINE_COVERAGE)
+      .render(&resource.data, resource.content_type.as_deref(), |image| {
+        common::drawingml_image_effects::apply_to_image(image, &effects);
+      })
+  {
+    return (
+      data.into(),
+      Some(common::EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE.into()),
+    );
+  }
+  use common::drawingml_image_effects::ImageEffectColorSpace;
+  let (content_type, color_space) = if matches!(effects.as_slice(), [ImageEffect::Duotone(..)]) {
+    (
+      common::EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE,
+      ImageEffectColorSpace::EmbeddedIcc,
+    )
+  } else if effects
+    .iter()
+    .any(|effect| matches!(effect, ImageEffect::BiLevel(_)))
+  {
+    (
+      common::EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE,
+      ImageEffectColorSpace::FixedOutputSamples,
+    )
+  } else {
+    ("image/png", ImageEffectColorSpace::SourceSamples)
+  };
   common::drawingml_image_effects::apply(
     resource.data.as_ref(),
     resource.content_type.as_deref(),
     &effects,
+    color_space,
   )
-  .map(|data| (Bytes::from(data), Some("image/png".to_string())))
+  .map(|data| (Bytes::from(data), Some(content_type.to_owned())))
   .unwrap_or_else(|| (resource.data.clone(), resource.content_type.clone()))
 }
 
@@ -15698,17 +22620,21 @@ impl XlsxImageEffectColorResolver<'_> {
         self.placeholder_color.as_ref(),
       )?
     };
+    Some(Self::resolved_effect_color(color))
+  }
+
+  fn resolved_effect_color(color: ResolvedColor) -> ResolvedEffectColor {
     // Native chart and picture shadow controls round effect opacity to A8.
     // Ordinary drawing paint truncates instead; preserve the percentage until
     // this effect boundary so 43% and 50% become 110 and 128, respectively.
-    Some(ResolvedEffectColor {
+    ResolvedEffectColor {
       color: RgbColor {
         r: color.r,
         g: color.g,
         b: color.b,
       },
       alpha: ((color.alpha.clamp(0, 100_000) as u32 * 255 + 50_000) / 100_000) as u8,
-    })
+    }
   }
 }
 
@@ -15730,7 +22656,17 @@ impl ImageEffectColorResolver for XlsxImageEffectColorResolver<'_> {
   }
 
   fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_duotone_choice(choice))
+    let color = Color::from_duotone_choice(choice)?;
+    if self.chart_resource.is_some() {
+      return self.resolve(Some(color));
+    }
+    // Worksheet picture tints and saturation modulation share one color
+    // transform. Conversion to the duotone endpoint clips the RGB channels.
+    let color = color.resolve_rgb_preserving_transform_precision(
+      &mut |value| xlsx_theme_scheme_color(self.import, value),
+      self.placeholder_color.as_ref(),
+    )?;
+    Some(Self::resolved_effect_color(color))
   }
 
   fn solid_fill(&self, choice: &a::SolidFillChoice) -> Option<ResolvedEffectColor> {
@@ -15792,6 +22728,7 @@ impl ImageEffectColorResolver for XlsxImageEffectColorResolver<'_> {
       &resource.data,
       resource.content_type.as_deref(),
       &effects,
+      common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
     )
   }
 }
@@ -15909,19 +22846,6 @@ fn drawing_object_theme_solid_fill(
     .map(common::Fill::Solid)
 }
 
-fn drawing_object_effective_common_fill(
-  import: &ExcelImport,
-  object: &super::drawing::DrawingObjectModel,
-  rect: CellRect,
-  transform: Affine,
-  group_fill: Option<&common::Fill<'static>>,
-) -> common::Fill<'static> {
-  if object.use_group_fill {
-    return group_fill.cloned().unwrap_or(common::Fill::None);
-  }
-  drawing_object_common_fill(import, object, rect, transform)
-}
-
 fn drawing_object_common_stroke(
   import: &ExcelImport,
   object: &super::drawing::DrawingObjectModel,
@@ -15982,13 +22906,10 @@ fn drawing_object_gradient_fill(
   drawing_object_gradient_fill_with_placeholder(import, gradient, rect, shape_transform, None)
 }
 
-fn drawing_object_gradient_fill_with_placeholder(
-  import: &ExcelImport,
+fn drawing_gradient_stops(
   gradient: &a::GradientFill,
-  rect: CellRect,
-  shape_transform: Affine,
-  placeholder_color: Option<&Color>,
-) -> Option<common::Fill<'static>> {
+  mut resolve: impl FnMut(Color) -> Option<common::Color>,
+) -> Option<Vec<common::GradientStop<'static>>> {
   let mut stops = gradient
     .gradient_stop_list
     .as_ref()?
@@ -15999,7 +22920,7 @@ fn drawing_object_gradient_fill_with_placeholder(
         .gradient_stop_choice
         .as_ref()
         .and_then(Color::from_gradient_stop_choice)
-        .and_then(|color| xlsx_drawing_color_with_placeholder(color, import, placeholder_color))?;
+        .and_then(&mut resolve)?;
       Some(common::GradientStop {
         position: stop.position.as_ratio() as f32,
         color,
@@ -16010,6 +22931,78 @@ fn drawing_object_gradient_fill_with_placeholder(
   if stops.is_empty() {
     return None;
   }
+  // DrawingML assigns each stop its own position. Excel accepts producers
+  // which serialize the far stop first, including character outlines.
+  stops.sort_by(|left, right| left.position.total_cmp(&right.position));
+  Some(stops)
+}
+
+fn apply_xlsx_drawing_text_gradient_fill(
+  style: &mut TextStyle,
+  fill: &a::GradientFill,
+  import: &ExcelImport,
+) {
+  let Some(mut gradient) = drawing_text_gradient(import, fill) else {
+    return;
+  };
+  // Excel shares the chart brush's reflected tile for character fills.
+  // Opaque two-stop ramps use the same sampled gamma/sigma interpolation.
+  if gradient.path.is_none() {
+    gradient.reflect_linear_tile_for_pdf = true;
+    if gradient.stops.iter().all(|stop| stop.color.a == 255) {
+      gradient.interpolation = office_drawing_gradient_interpolation(gradient.stops.len());
+    }
+  }
+  style.set_searchable_glyph_fill(common::Fill::Gradient(gradient));
+}
+
+fn drawing_text_gradient(
+  import: &ExcelImport,
+  gradient: &a::GradientFill,
+) -> Option<common::GradientFill<'static>> {
+  let stops = drawing_gradient_stops(gradient, |color| xlsx_drawing_text_paint(color, import))?;
+  let (angle_degrees, scaled, path) = match common::drawingml_gradient::gradient_geometry(gradient)
+  {
+    a::GradientFillChoice::LinearGradientFill(linear) => (
+      Some(linear.angle.unwrap_or_default() as f32 / 60_000.0),
+      linear.scaled.as_ref().is_some_and(|value| value.as_bool()),
+      None,
+    ),
+    a::GradientFillChoice::PathGradientFill(path) => (
+      None,
+      false,
+      Some(common::drawingml_gradient::resolve_path_gradient(
+        gradient,
+        path,
+        common::Transform::default(),
+      )),
+    ),
+  };
+  Some(common::GradientFill {
+    stops,
+    angle_degrees,
+    scaled,
+    path,
+    line: None,
+    definition_bounds: None,
+    interpolation: common::GradientInterpolation::LinearSrgb,
+    rotate_with_shape: None,
+    reflect_linear_tile_for_pdf: false,
+    transform_as_normal: false,
+    opaque_for_pdf: false,
+  })
+}
+
+fn drawing_object_gradient_fill_with_placeholder(
+  import: &ExcelImport,
+  gradient: &a::GradientFill,
+  rect: CellRect,
+  shape_transform: Affine,
+  placeholder_color: Option<&Color>,
+) -> Option<common::Fill<'static>> {
+  let mut stops = drawing_gradient_stops(gradient, |color| {
+    xlsx_drawing_color_with_placeholder(color, import, placeholder_color)
+  })?;
   normalize_excel_2007_accent1_fill_style3(&mut stops);
 
   let local_bounds = common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt);
@@ -16063,6 +23056,7 @@ fn drawing_object_gradient_fill_with_placeholder(
 
   let interpolation = office_drawing_gradient_interpolation(stops.len());
   Some(common::Fill::Gradient(common::GradientFill {
+    reflect_linear_tile_for_pdf: false,
     transform_as_normal: false,
     opaque_for_pdf: false,
     stops,
@@ -16201,12 +23195,16 @@ fn xlsx_drawing_color_with_placeholder(
   placeholder_color: Option<&Color>,
 ) -> Option<common::Color> {
   let color = xlsx_drawing_resolved_color_with_placeholder(color, import, placeholder_color)?;
-  Some(common::Color {
+  Some(xlsx_drawing_rgba(color))
+}
+
+fn xlsx_drawing_rgba(color: ResolvedColor) -> common::Color {
+  common::Color {
     r: color.r,
     g: color.g,
     b: color.b,
     a: ((color.alpha.clamp(0, 100_000) as u32 * u32::from(u8::MAX)) / 100_000) as u8,
-  })
+  }
 }
 
 fn xlsx_drawing_resolved_color_with_placeholder(
@@ -16214,15 +23212,10 @@ fn xlsx_drawing_resolved_color_with_placeholder(
   import: &ExcelImport,
   placeholder_color: Option<&Color>,
 ) -> Option<ResolvedColor> {
-  let mut scheme_resolver = |value| {
-    let index = xlsx_scheme_color_index(value)?;
-    let color = import.styles.theme_color(index, 0.0)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
-  };
-  color.resolve_rgb(&mut scheme_resolver, placeholder_color)
+  color.resolve_rgb(
+    &mut |value| xlsx_theme_scheme_color(import, value),
+    placeholder_color,
+  )
 }
 
 fn xlsx_drawing_rgb_color(color: Color, import: &ExcelImport) -> Option<RgbColor> {
@@ -16285,74 +23278,78 @@ fn xlsx_gradient_transform(bounds: common::Rect, transform: Affine) -> common::T
   }
 }
 
-fn anchor_rect_pt(
-  sheet: &CalcSheet,
-  anchor: &super::drawing::DrawingAnchorModel,
-) -> Option<(f32, f32, f32, f32)> {
-  anchor_rect_in_coordinate_space_pt(sheet, anchor, None)
+struct DrawingAnchorPlacement {
+  rect: CellRect,
+  used_bounded_markers: bool,
 }
 
 fn anchor_rect_in_coordinate_space_pt(
   sheet: &CalcSheet,
   anchor: &super::drawing::DrawingAnchorModel,
   output_scale: Option<f32>,
-) -> Option<(f32, f32, f32, f32)> {
+  bound_markers_to_cells: bool,
+  clipped_column: Option<ClippedDrawingColumn>,
+) -> Option<DrawingAnchorPlacement> {
   let marker_position = |marker| match output_scale {
-    Some(scale) => sheet.fixed_output_drawing_marker_position_pt(marker, scale),
-    None => sheet.marker_position_pt(marker),
+    Some(scale) => {
+      if bound_markers_to_cells
+        && let Some(position) = sheet.fixed_output_bounded_drawing_marker_position_pt(marker, scale)
+      {
+        let (x, y) = position;
+        // In a single-column print band, the printer bounds both markers
+        // to the realized cell. The text box then wraps and centers in
+        // that width, and a picture samples the resized marker rectangle.
+        let x = clipped_column.map_or(x, |clip| clip.marker_x_pt(marker, x, scale));
+        return ((x, y), true);
+      }
+      (
+        sheet.fixed_output_drawing_marker_position_pt(marker, scale),
+        false,
+      )
+    }
+    None => (sheet.marker_position_pt(marker), false),
   };
   let length_pt = |emu| units::emu_to_points(emu) * output_scale.unwrap_or(1.0);
-  let rect = match anchor.kind {
+  let (rect, used_bounded_markers) = match anchor.kind {
     super::drawing::DrawingAnchorKind::TwoCell => {
       let from = anchor.from.as_ref()?;
       let to = anchor.to.as_ref()?;
-      let (x1, y1) = marker_position(from);
-      let (x2, y2) = marker_position(to);
-      Some((x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs()))
+      let ((x1, y1), bounded_from) = marker_position(from);
+      let ((x2, y2), bounded_to) = marker_position(to);
+      (
+        (x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs()),
+        bounded_from && bounded_to,
+      )
     }
     super::drawing::DrawingAnchorKind::OneCell => {
       let from = anchor.from.as_ref()?;
-      let (x, y) = marker_position(from);
+      let ((x, y), bounded) = marker_position(from);
       let (cx, cy) = anchor.extent?;
-      // Native Arial printer controls give one-cell and two-cell pictures
+      // Native printer controls give one-cell and two-cell pictures
       // the same mapped start marker. Only a one-cell picture retains its
       // explicit EMU extent; it does not contract with the containing cells.
-      Some((x, y, length_pt(cx), length_pt(cy)))
+      ((x, y, length_pt(cx), length_pt(cy)), bounded)
     }
     super::drawing::DrawingAnchorKind::Absolute => {
       let (x, y) = anchor.position?;
       let (cx, cy) = anchor.extent?;
-      Some((length_pt(x), length_pt(y), length_pt(cx), length_pt(cy)))
+      (
+        (length_pt(x), length_pt(y), length_pt(cx), length_pt(cy)),
+        false,
+      )
     }
-  }?;
-  Some(excel_unrotated_anchor_rect(
-    rect,
-    anchor.object.rotation_deg,
-  ))
-}
-
-fn excel_unrotated_anchor_rect(
-  (x, y, width, height): (f32, f32, f32, f32),
-  rotation_deg: f32,
-) -> (f32, f32, f32, f32) {
-  // Excel rewrites the from/to markers of rotated drawings to the bounding
-  // cells of a quarter-turned rectangle in these two angular ranges. Restore
-  // the unrotated shape rectangle before applying a:xfrm rotation. This is the
-  // same threshold and center-preserving width/height swap used by Calc's OOXML
-  // drawing importer (tdf#83593).
-  let rotation_deg = rotation_deg.rem_euclid(360.0);
-  if (45.0..135.0).contains(&rotation_deg) || (225.0..315.0).contains(&rotation_deg) {
-    let center_x = x + width / 2.0;
-    let center_y = y + height / 2.0;
-    (
-      center_x - height / 2.0,
-      center_y - width / 2.0,
-      height,
-      width,
-    )
-  } else {
-    (x, y, width, height)
-  }
+  };
+  let (x_pt, y_pt, width_pt, height_pt) =
+    excel_unrotated_anchor_rect(rect, anchor.object.rotation_deg);
+  Some(DrawingAnchorPlacement {
+    rect: CellRect {
+      x_pt,
+      y_pt,
+      width_pt,
+      height_pt,
+    },
+    used_bounded_markers,
+  })
 }
 
 fn drawing_anchor_intersects_area(
@@ -16363,22 +23360,54 @@ fn drawing_anchor_intersects_area(
   let Some(area) = area else {
     return true;
   };
-  let Some((x_pt, y_pt, width_pt, height_pt)) = anchor_rect_pt(sheet, anchor) else {
-    return false;
-  };
-  let bounds = drawing_object_visual_bounds(
-    CellRect {
-      x_pt,
-      y_pt,
-      width_pt,
-      height_pt,
-    },
-    &anchor.object,
-  );
-  tuple_rect_intersects_cell_rect(
-    (bounds.x_pt, bounds.y_pt, bounds.width_pt, bounds.height_pt),
-    sheet.range_rect(area),
+  drawing_anchor_visual_rect(sheet, anchor).is_some_and(|bounds| {
+    tuple_rect_intersects_cell_rect(
+      (bounds.x_pt, bounds.y_pt, bounds.width_pt, bounds.height_pt),
+      sheet.range_rect(area),
+    )
+  })
+}
+
+fn drawing_anchor_visual_rect(
+  sheet: &CalcSheet,
+  anchor: &super::drawing::DrawingAnchorModel,
+) -> Option<CellRect> {
+  let rect = anchor_rect_in_coordinate_space_pt(sheet, anchor, None, false, None)?.rect;
+  Some(
+    anchor
+      .object
+      .projected_drawing_bounds(rect)
+      .unwrap_or_else(|| drawing_object_visual_bounds(rect, &anchor.object)),
   )
+}
+
+fn print_drawing_crosses_trailing_column_edge(sheet: &CalcSheet, area: CellRange) -> bool {
+  let page = sheet.range_rect(area);
+  let edge = page.x_pt + page.width_pt;
+  let crosses = |bounds: (f32, f32, f32, f32)| {
+    bounds.0 + bounds.2 > edge && tuple_rect_intersects_cell_rect(bounds, page)
+  };
+  sheet
+    .resources
+    .drawings
+    .iter()
+    .flat_map(|drawing| &drawing.anchors)
+    .filter(|anchor| anchor.prints_with_sheet())
+    .filter_map(|anchor| drawing_anchor_visual_rect(sheet, anchor))
+    .map(|bounds| (bounds.x_pt, bounds.y_pt, bounds.width_pt, bounds.height_pt))
+    .chain(
+      // An OLE preview is painted through VML while its matching DrawingML
+      // placeholder is hidden. Hidden placeholders never own the page clip.
+      sheet
+        .resources
+        .object_resources
+        .vml_drawings
+        .iter()
+        .flat_map(|drawing| &drawing.shapes)
+        .filter(|shape| sheet.vml_shape_prints_with_sheet(shape))
+        .filter_map(|shape| sheet.vml_shape_rect_pt(shape, 0.0)),
+    )
+    .any(crosses)
 }
 
 fn vml_shape_intersects_area(
@@ -16389,7 +23418,7 @@ fn vml_shape_intersects_area(
   let Some(area) = area else {
     return true;
   };
-  let Some(shape_rect) = vml_shape_rect(sheet, shape) else {
+  let Some(shape_rect) = sheet.vml_shape_rect_pt(shape, 0.0) else {
     return false;
   };
   tuple_rect_intersects_cell_rect(shape_rect, sheet.range_rect(area))
@@ -16506,10 +23535,12 @@ fn hyperlink_for_cell(
 struct HeaderFooterRenderContext<'a, 'data> {
   page: &'a CalcPrintPage<'data>,
   setup: PageSetup,
+  horizontal_edges: (f32, f32),
   content_scale: f32,
   header: bool,
   styles: &'a super::styles::StylesCatalog,
   source_file_name: Option<&'a str>,
+  source_file_directory: Option<&'a str>,
   field_update_datetime: Option<crate::options::FieldUpdateDateTime>,
 }
 
@@ -16554,10 +23585,12 @@ fn render_header_footer_line(
   let HeaderFooterRenderContext {
     page,
     setup,
+    horizontal_edges: (left_edge_pt, right_edge_pt),
     content_scale,
     header,
     styles,
     source_file_name,
+    source_file_directory,
     field_update_datetime,
   } = context;
   let date = field_update_datetime.and_then(|value| {
@@ -16566,13 +23599,17 @@ fn render_header_footer_line(
   let time = field_update_datetime.and_then(|value| {
     crate::field_datetime::format_office_short_time(styles.output_format_locale(), value)
   });
+  let mut default_style = styles.header_footer_default_text_style();
+  if !header {
+    default_style.color = RgbColor::default();
+  }
   for (align, value) in split_header_footer_sections(text) {
     if value.is_empty() {
       continue;
     }
-    let runs = parse_header_footer_runs(
+    let portion = parse_header_footer_portion(
       &value,
-      styles.default_font_text_style(),
+      default_style.clone(),
       HeaderFooterFieldValues {
         page_number: page
           .page_settings
@@ -16580,13 +23617,15 @@ fn render_header_footer_line(
         total_pages: page.total_pages,
         sheet_name: &page.sheet.name,
         file_name: source_file_name.unwrap_or(""),
+        file_directory: source_file_directory.unwrap_or(""),
         date: date.as_deref(),
         time: time.as_deref(),
         theme_heading_font: styles.header_footer_theme_font(true),
         theme_body_font: styles.header_footer_theme_font(false),
+        theme_colors: styles.theme_colors,
       },
     );
-    if runs.is_empty() {
+    if portion.runs.is_empty() {
       continue;
     }
     let font_scale = if page.page_settings.header_footer.scale_with_doc {
@@ -16594,7 +23633,20 @@ fn render_header_footer_line(
     } else {
       1.0
     };
-    let mut lines = split_header_footer_lines(runs);
+    let mut lines = split_header_footer_lines(portion.runs);
+    let edit_footer_inset_pt = if !header
+      && portion.has_underline_control
+      && let [line] = lines.as_slice()
+      && let [run] = line.as_slice()
+    {
+      super::worksheet::printer_font_vertical_metrics(&run.style, 0, text_metrics).map(|metrics| {
+        units::quantize_points_to_office_print_grid(
+          (metrics.descent_px + 7.0) * XLSX_GRID_DOT_PT * font_scale,
+        )
+      })
+    } else {
+      None
+    };
     let line_advances = lines
       .iter()
       .map(|line| {
@@ -16607,15 +23659,28 @@ fn render_header_footer_line(
       .collect::<Vec<_>>();
     for line in &mut lines {
       for run in line.iter_mut() {
+        if page.page_settings.black_and_white {
+          monochrome::black_text(&mut run.style);
+        }
         run.style.font_size_pt =
-          fixed_output_header_font_size_pt(run.style.font_size_pt, font_scale);
+          super::text::fixed_output_font_size_pt(run.style.font_size_pt, font_scale);
       }
-      trim_header_footer_line_end_spaces(line);
     }
     if lines.len() == 1
-      && render_plain_header_footer_line(items, &lines[0], &context, align, text_metrics)
+      && render_uniform_header_footer_line(
+        items,
+        &lines[0],
+        &context,
+        align,
+        &default_style,
+        edit_footer_inset_pt,
+        text_metrics,
+      )
     {
       continue;
+    }
+    for line in &mut lines {
+      trim_header_footer_line_end_spaces(line);
     }
     let line_heights = lines
       .iter()
@@ -16641,30 +23706,36 @@ fn render_header_footer_line(
           .sum::<f32>()
         - line_heights.last().copied().unwrap_or(0.0)
     };
-    let (left_edge_pt, right_edge_pt) =
-      header_footer_horizontal_edges(setup, page.page_settings.header_footer.align_with_margins);
     for ((line, line_height_pt), line_advance_pt) in
       lines.into_iter().zip(line_heights).zip(line_advances)
     {
-      let total_width = line
-        .iter()
-        .map(|run| text_metrics.measure_text(&run.text, &run.style))
-        .sum::<f32>();
+      let runs = line
+        .into_iter()
+        .filter(|run| !run.text.is_empty())
+        .map(|run| {
+          let (paint, width) =
+            header_footer_run_style_and_width(&run.text, &run.style, text_metrics);
+          (run, paint, width)
+        })
+        .collect::<Vec<_>>();
+      let total_width = runs.iter().map(|(_, _, width)| width).sum::<f32>();
       let mut x = match align {
         HeaderFooterAlign::Left => left_edge_pt,
-        HeaderFooterAlign::Center => (setup.width_pt - total_width) / 2.0,
+        HeaderFooterAlign::Center => (left_edge_pt + right_edge_pt - total_width) / 2.0,
         HeaderFooterAlign::Right => right_edge_pt - total_width,
       };
-      for run in line {
-        if run.text.is_empty() {
-          continue;
-        }
-        let width = text_metrics.measure_text(&run.text, &run.style);
+      for (run, paint, width) in runs {
+        let y = if paint.legacy_excel_header_font_name.is_some() {
+          y_pt + header_footer_baseline_offset(&run.text, &run.style, line_height_pt, text_metrics)
+            - header_footer_baseline_offset(&run.text, &paint, line_height_pt, text_metrics)
+        } else {
+          y_pt
+        };
         items.push(styled_header_text_with_line_height(
           x,
-          y_pt,
+          y,
           run.text,
-          run.style,
+          paint,
           line_height_pt,
         ));
         x += width;
@@ -16674,45 +23745,75 @@ fn render_header_footer_line(
   }
 }
 
-fn render_plain_header_footer_line(
+fn render_uniform_header_footer_line(
   items: &mut Vec<PageItem>,
   line: &[HeaderFooterTextRun],
   context: &HeaderFooterRenderContext<'_, '_>,
   align: HeaderFooterAlign,
+  default_style: &TextStyle,
+  edit_footer_inset_pt: Option<f32>,
   text_metrics: &mut TextMetrics,
 ) -> bool {
   let [run] = line else {
     return false;
   };
-  // Native descriptor/colour/line controls distinguish the uniform GDI
-  // path from edit layout. Keep complex text and italic portions on the
-  // existing path until their own printer contracts are established.
-  if !run.text.is_ascii() || run.style.italic {
+  // Measure the decoded blanks. For the final section, XML whitespace
+  // handling has already removed literal trailing blanks in default mode.
+  let text = run.text.as_str();
+  if text.trim_matches(' ').is_empty() || !text.chars().all(|ch| ch <= '\u{ff}') {
     return false;
   }
-  let Some(metrics) = super::worksheet::printer_font_vertical_metrics(&run.style, 0, text_metrics)
+  let mut style = run.style.clone();
+  if style.font_family != default_style.font_family
+    && style.font_family.as_deref().is_some_and(|family| {
+      !family.eq_ignore_ascii_case("Tms Rmn") && !family.eq_ignore_ascii_case("MS Serif")
+    })
+    && !text_metrics.has_exact_ascii_face(&style)
+  {
+    // The printer substitutes the Roman or Swiss face according to the
+    // workbook's Normal font. Latin text keeps the requested weight.
+    let roman = default_style
+      .font_family
+      .as_deref()
+      .is_some_and(|name| name.eq_ignore_ascii_case("Times New Roman"))
+      || matches!(
+        default_style.font_family_class,
+        Some(ooxmlsdk_fonts::FontFamilyClass::Serif | ooxmlsdk_fonts::FontFamilyClass::OldStyle)
+      );
+    style.font_family = Some(Arc::from(if roman { "Times New Roman" } else { "Arial" }));
+  }
+  let Some(metrics) = super::worksheet::printer_font_vertical_metrics(&style, 0, text_metrics)
   else {
     return false;
   };
-  let measurement_style = fixed_output_gdi_base_cell_text_style(&run.style);
-  let Some(extent) = text_metrics.gdi_printer_text_extents_pt(
-    &run.text,
-    &measurement_style,
-    units::OFFICE_FIXED_OUTPUT_DPI,
-  ) else {
-    return false;
+  let (mut paint, measured_width) = header_footer_run_style_and_width(text, &style, text_metrics);
+  let width = if paint.legacy_excel_header_font_name.is_none()
+    && paint.semantic_character_advances_pt.is_some()
+  {
+    measured_width
+  } else {
+    let measurement_style = fixed_output_gdi_base_cell_text_style(&style);
+    let Some(extent) = text_metrics.gdi_printer_text_extents_pt(
+      text,
+      &measurement_style,
+      units::OFFICE_FIXED_OUTPUT_DPI,
+    ) else {
+      return false;
+    };
+    extent.unpositioned_width_pt + excel_printer_cell_text_overhang_pt(&style, text_metrics)
   };
   let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   let setup = context.setup;
-  let (left, right) = header_footer_horizontal_edges(
-    setup,
-    context.page.page_settings.header_footer.align_with_margins,
-  );
-  let width = extent.unpositioned_width_pt;
+  let (left, right) = context.horizontal_edges;
+  // An underline command selects the edit layout for the whole portion,
+  // even when it occurs after the last printable character.
+  let edit_footer = edit_footer_inset_pt.is_some();
   let x = match align {
     HeaderFooterAlign::Left => left + 8.0 * dot,
-    HeaderFooterAlign::Center => (setup.width_pt - width - 8.0 * dot) / 2.0,
-    HeaderFooterAlign::Right => right - width - 8.0 * dot,
+    HeaderFooterAlign::Center => {
+      (left + right - width - if edit_footer { 2.0 * dot } else { 8.0 * dot }) / 2.0
+    }
+    HeaderFooterAlign::Right => right - width - if edit_footer { 0.0 } else { 8.0 * dot },
   };
   // Native single-portion baselines use the realized GDI metrics and fixed
   // printer bands, independently of tight glyph boxes. The 8/15-dot bands
@@ -16720,38 +23821,102 @@ fn render_plain_header_footer_line(
   let baseline = if context.header {
     setup.header_distance_pt + (metrics.ascent_px + metrics.external_leading_px + 8.0) * dot
   } else {
-    setup.height_pt - setup.footer_distance_pt - (metrics.descent_px + 15.0) * dot
+    setup.height_pt
+      - setup.footer_distance_pt
+      - edit_footer_inset_pt.unwrap_or((metrics.descent_px + 15.0) * dot)
   };
-  let line_height = text_metrics.inline_text_box_height(&run.style);
-  let baseline_offset = if run.style.use_windows_font_metrics {
-    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
-      &run.text,
-      &run.style,
-      line_height,
-    )
-  } else {
-    text_metrics.baseline_offset_in_line_for_text(&run.text, &run.style, line_height)
-  };
+  let line_height = text_metrics.inline_text_box_height(&style);
+  let baseline_offset = header_footer_baseline_offset(text, &paint, line_height, text_metrics);
+  if context.header && paint.underline && width > 0.0 {
+    let decoration = text_metrics.text_decoration_metrics(&paint);
+    let snap = units::quantize_points_to_office_print_grid;
+    items.push(PageItem::Rect(RectItem {
+      x_pt: x,
+      y_pt: baseline + snap(decoration.underline_offset_pt),
+      width_pt: width,
+      height_pt: snap(decoration.underline_width_pt).max(dot),
+      fill_color: Some(paint.underline_color.unwrap_or(paint.color)),
+      fill_opacity: paint.opacity,
+      stroke: None,
+      stroke_opacity: 1.0,
+    }));
+    paint.underline = false;
+  }
   items.push(styled_header_text_with_line_height(
     x,
     baseline - baseline_offset,
-    run.text.clone(),
-    run.style.clone(),
+    text.to_owned(),
+    paint,
     line_height,
   ));
   true
 }
 
-fn fixed_output_header_font_size_pt(size_pt: f32, scale: f32) -> f32 {
-  // Excel scales header/footer point sizes through an integral twip before
-  // creating the printer font. Office's 48-size matrix at 45/71/90/100%
-  // distinguishes both boundaries: 8pt at 71% becomes 114 twips and 48
-  // printer dots (5.76pt); 6pt becomes 85 twips and 35 dots (4.20pt).
-  let twips = (size_pt * scale * units::TWIPS_PER_POINT).round();
-  let dots = (twips * units::OFFICE_FIXED_OUTPUT_DPI
-    / (units::TWIPS_PER_POINT * units::POINTS_PER_INCH))
-    .round();
-  dots * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI
+fn header_footer_baseline_offset(
+  text: &str,
+  style: &TextStyle,
+  line_height: f32,
+  text_metrics: &mut TextMetrics,
+) -> f32 {
+  if style.use_windows_font_metrics {
+    text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(text, style, line_height)
+  } else {
+    text_metrics.baseline_offset_in_line_for_text(text, style, line_height)
+  }
+}
+
+fn header_footer_run_style_and_width(
+  text: &str,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> (TextStyle, f32) {
+  let paint = header_footer_paint_style(text, style, metrics);
+  if paint.legacy_excel_header_font_name.is_none()
+    && text.chars().all(|ch| ch <= '\u{ff}')
+    && let Some(run) = fixed_output_gdi_cell_text_style(text, &paint, metrics)
+  {
+    return run;
+  }
+  (paint, metrics.measure_text(text, style))
+}
+
+fn header_footer_paint_style(
+  text: &str,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> TextStyle {
+  let mut paint = style.clone();
+  let Some(family) = style.font_family.as_deref() else {
+    return paint;
+  };
+  // At small sizes Excel emits the legacy bitmap font's name in a Type 1
+  // resource. The PDF's sans-serif substitute paints on the worksheet's
+  // original printer advances. The larger sizes use scalable Times New Roman.
+  if paint.font_size_pt >= 9.6 || !text.is_ascii() || paint.bold || paint.italic {
+    return paint;
+  }
+  let name = if family.eq_ignore_ascii_case("Tms Rmn") {
+    "Tms Rmn"
+  } else if family.eq_ignore_ascii_case("MS Serif") {
+    "MS Serif"
+  } else {
+    return paint;
+  };
+  let mut device_font = style.clone();
+  device_font.font_family = Some(Arc::from("Times New Roman"));
+  let Some(advances) =
+    metrics.gdi_device_character_advances_pt(text, &device_font, units::OFFICE_FIXED_OUTPUT_DPI)
+  else {
+    return paint;
+  };
+  paint.font_family = Some(Arc::from("Arial"));
+  paint.legacy_excel_header_font_name = Some(name);
+  // A nearest-dot conversion can round the nominal worksheet font up.
+  // The smaller substituted PDF font uses the preceding printer dot.
+  paint.font_size_pt = (paint.font_size_pt - XLSX_GRID_DOT_PT).max(XLSX_GRID_DOT_PT);
+  paint.semantic_character_advances_pt = Some(advances);
+  paint.office_text_array = true;
+  paint
 }
 
 fn fixed_output_header_line_advance_pt(
@@ -16767,9 +23932,15 @@ fn fixed_output_header_line_advance_pt(
   units::quantize_points_to_office_print_grid(height * scale)
 }
 
-fn header_footer_horizontal_edges(setup: PageSetup, align_with_margins: bool) -> (f32, f32) {
+fn header_footer_horizontal_edges(
+  setup: PageSetup,
+  left_margin_pt: f32,
+  align_with_margins: bool,
+) -> (f32, f32) {
   if align_with_margins {
-    (setup.margin_left_pt, setup.width_pt - setup.margin_right_pt)
+    // The mapped worksheet keeps the physical trailing margin and moves
+    // the leading margin along the long paper axis.
+    (left_margin_pt, setup.width_pt - setup.margin_right_pt)
   } else {
     let left = XLSX_UNALIGNED_HEADER_FOOTER_INSET_PT.min(setup.width_pt / 2.0);
     (left, setup.width_pt - left)
@@ -16824,9 +23995,8 @@ fn push_header_footer_section(
   buffer: &mut String,
 ) {
   if !buffer.is_empty() {
-    // Leading/trailing line breaks are authored empty lines. In particular,
-    // a footer's final empty line contributes its inherited font height to
-    // the bottom-aligned block; trimming it moves every visible line down.
+    // Preserve breaks after import. In particular, a final line from an
+    // escaped break contributes its font height to the bottom-aligned block.
     output.push((align, std::mem::take(buffer)));
   }
 }
@@ -16837,16 +24007,23 @@ struct HeaderFooterFieldValues<'a> {
   total_pages: usize,
   sheet_name: &'a str,
   file_name: &'a str,
+  file_directory: &'a str,
   date: Option<&'a str>,
   time: Option<&'a str>,
   theme_heading_font: Option<&'a str>,
   theme_body_font: Option<&'a str>,
+  theme_colors: super::styles::ThemeColorPalette,
 }
 
 #[derive(Clone, Debug)]
 struct HeaderFooterTextRun {
   text: String,
   style: TextStyle,
+}
+
+struct HeaderFooterPortion {
+  runs: Vec<HeaderFooterTextRun>,
+  has_underline_control: bool,
 }
 
 fn trim_header_footer_line_end_spaces(line: &mut [HeaderFooterTextRun]) {
@@ -16866,7 +24043,7 @@ fn trim_header_footer_line_end_spaces(line: &mut [HeaderFooterTextRun]) {
 fn split_header_footer_lines(runs: Vec<HeaderFooterTextRun>) -> Vec<Vec<HeaderFooterTextRun>> {
   let mut lines = vec![Vec::<HeaderFooterTextRun>::new()];
   for run in runs {
-    for (index, text) in run.text.split('\n').enumerate() {
+    for (index, text) in run.text.split(['\r', '\n']).enumerate() {
       if index > 0 {
         lines.push(Vec::new());
       }
@@ -16887,15 +24064,16 @@ fn split_header_footer_lines(runs: Vec<HeaderFooterTextRun>) -> Vec<Vec<HeaderFo
   lines
 }
 
-fn parse_header_footer_runs(
+fn parse_header_footer_portion(
   text: &str,
   mut style: TextStyle,
   fields: HeaderFooterFieldValues<'_>,
-) -> Vec<HeaderFooterTextRun> {
+) -> HeaderFooterPortion {
   // ECMA-376 18.3.1.46 stores formatted header/footer text in one control
   // string. This mirrors LibreOffice HeaderFooterParser: style state changes
   // flush the current range, while fields inherit the active font model.
   let mut runs = Vec::new();
+  let mut has_underline_control = false;
   let mut output = String::new();
   let mut chars = text.chars().peekable();
   while let Some(ch) = chars.next() {
@@ -16908,6 +24086,7 @@ fn parse_header_footer_runs(
       Some('N' | 'n') => output.push_str(&fields.total_pages.to_string()),
       Some('A' | 'a') => output.push_str(fields.sheet_name),
       Some('F' | 'f') => output.push_str(fields.file_name),
+      Some('Z' | 'z') => output.push_str(fields.file_directory),
       // Header/footer fields use the supplied local clock and format locale,
       // independent of UI language and the workbook's 1900/1904 date system.
       Some(ch @ ('D' | 'd')) => match fields.date {
@@ -16919,6 +24098,7 @@ fn parse_header_footer_runs(
         None => output.push(ch),
       },
       Some('&') => output.push('&'),
+      Some(' ') => {}
       Some('L' | 'l' | 'C' | 'c' | 'R' | 'r') => {}
       Some('"') => {
         let mut descriptor = String::new();
@@ -16952,16 +24132,12 @@ fn parse_header_footer_runs(
         }
       }
       Some('K' | 'k') => {
-        let color = chars.by_ref().take(6).collect::<String>();
-        if color.len() == 6 && color.chars().all(|value| value.is_ascii_hexdigit()) {
+        let mut suffix = chars.clone();
+        let code = suffix.by_ref().take(6).collect::<String>();
+        if let Some(color) = fields.theme_colors.header_footer_color(&code) {
           push_header_footer_run(&mut runs, &mut output, &style);
-          if let Ok(rgb) = u32::from_str_radix(&color, 16) {
-            style.color = RgbColor {
-              r: (rgb >> 16) as u8,
-              g: (rgb >> 8) as u8,
-              b: rgb as u8,
-            };
-          }
+          style.color = color;
+          chars = suffix;
         }
       }
       Some(ch) if ch.is_ascii_digit() => {
@@ -16986,6 +24162,7 @@ fn parse_header_footer_runs(
       Some('U' | 'u' | 'E' | 'e') => {
         push_header_footer_run(&mut runs, &mut output, &style);
         style.underline = !style.underline;
+        has_underline_control = true;
       }
       Some('S' | 's') => {
         push_header_footer_run(&mut runs, &mut output, &style);
@@ -16996,7 +24173,10 @@ fn parse_header_footer_runs(
     }
   }
   push_header_footer_run(&mut runs, &mut output, &style);
-  runs
+  HeaderFooterPortion {
+    runs,
+    has_underline_control,
+  }
 }
 
 fn push_header_footer_run(
@@ -17375,16 +24555,17 @@ mod drawing_page_tests {
 
   #[test]
   fn printer_checkbox_resampling_uses_physical_extent_and_dpi_threshold() {
-    assert_eq!(vml_printer_checkbox_output_pixels(157, 8.742, 200), 24);
-    assert_eq!(vml_printer_checkbox_output_pixels(114, 6.3732, 200), 17);
-    assert_eq!(vml_printer_checkbox_output_pixels(108, 6.0348, 200), 16);
+    assert_eq!(vml_printer_control_output_pixels(157, 7_285, 200), 24);
+    assert_eq!(vml_printer_control_output_pixels(114, 5_311, 200), 17);
+    assert_eq!(vml_printer_control_output_pixels(108, 5_029, 200), 16);
+    assert_eq!(vml_printer_control_output_pixels(132, 12_600, 200), 42);
     // Screen quality owns the direct source-to-final sample count. These
     // physical extents are the independent tdf161365 checkbox frame.
-    assert_eq!(vml_printer_checkbox_output_pixels(129, 15.48, 96), 20);
-    assert_eq!(vml_printer_checkbox_output_pixels(119, 14.28, 96), 19);
+    assert_eq!(vml_printer_control_output_pixels(129, 12_900, 96), 20);
+    assert_eq!(vml_printer_control_output_pixels(119, 11_900, 96), 19);
     // Each axis retains the source at or below the configured threshold.
-    assert_eq!(vml_printer_checkbox_output_pixels(275, 72.0, 200), 275);
-    assert_eq!(vml_printer_checkbox_output_pixels(276, 72.0, 200), 200);
+    assert_eq!(vml_printer_control_output_pixels(275, 60_000, 200), 275);
+    assert_eq!(vml_printer_control_output_pixels(276, 60_000, 200), 200);
   }
 
   #[test]
@@ -17692,7 +24873,7 @@ mod drawing_page_tests {
       ..super::super::object_resources::VmlShapeModel::default()
     };
 
-    let style = vml_shape_text_style(&shape, 11.0);
+    let style = vml_shape_text_style(&shape, 11.0, 1.0);
 
     assert_eq!(style.font_family.as_deref(), Some("Tahoma"));
     assert!((style.font_size_pt - 8.04).abs() < 0.001);
@@ -17773,7 +24954,7 @@ mod drawing_page_tests {
     };
     let host = LegacyVmlControlHost::new(rect, 19, 15);
     let unchecked =
-      vml_option_button_snapshot_png(host, 0, true).expect("unchecked option snapshot");
+      vml_option_button_snapshot_png(host, 0, true, 1.0).expect("unchecked option snapshot");
     let unchecked = image::load_from_memory(&unchecked)
       .expect("option snapshot PNG")
       .to_rgba8();
@@ -17782,7 +24963,8 @@ mod drawing_page_tests {
     assert!(unchecked.get_pixel(11, 28).0[0] > 240);
     assert_eq!(unchecked.get_pixel(11, 28).0[3], u8::MAX);
 
-    let checked = vml_option_button_snapshot_png(host, 1, true).expect("checked option snapshot");
+    let checked =
+      vml_option_button_snapshot_png(host, 1, true, 1.0).expect("checked option snapshot");
     let checked = image::load_from_memory(&checked)
       .expect("option snapshot PNG")
       .to_rgba8();
@@ -17910,13 +25092,14 @@ mod drawing_page_tests {
         width_pt: 61.824 * scale,
         height_pt: 8.0 * 12.48 * scale,
       };
+      let clip = fixed_output_device::cell_paint_clip(page);
       for (row, expected) in [expected_first, expected_second].into_iter().enumerate() {
         let cell = CellRect {
           y_pt: y + row as f32 * 12.48 * scale,
           height_pt: 12.48 * scale,
           ..page
         };
-        let rect = fixed_output_solid_cell_fill_rect(cell, page).unwrap();
+        let rect = fixed_output_solid_cell_fill_rect(cell, page, clip).unwrap();
         let bounds = [
           rect.x_pt,
           rect.y_pt,
@@ -17937,7 +25120,8 @@ mod drawing_page_tests {
             height_pt: 12.48 * scale,
             ..page
           },
-          page
+          page,
+          clip,
         )
         .is_none()
       );
@@ -18021,8 +25205,7 @@ mod drawing_page_tests {
         page,
         false,
         x::HorizontalAlignmentValues::Left,
-        &style,
-        &mut metrics,
+        printer_cell_text_inset_pt(&style, &mut metrics),
       );
       let x = cell_text_x_pt(rect, 0.0, x::HorizontalAlignmentValues::Left, 0.0);
       assert!(
@@ -18100,8 +25283,7 @@ mod drawing_page_tests {
         page,
         false,
         x::HorizontalAlignmentValues::Left,
-        &style,
-        &mut metrics,
+        printer_cell_text_inset_pt(&style, &mut metrics),
       );
       let clip = printer_cell_text_clip_rect(cell, page);
       assert!((clip.x_pt + clip.width_pt - page.x_pt).abs() < 0.0001);
@@ -18176,8 +25358,7 @@ mod drawing_page_tests {
           page,
           false,
           alignment,
-          &style,
-          &mut metrics,
+          printer_cell_text_inset_pt(&style, &mut metrics),
         );
         let x = cell_text_x_pt(rect, advance_dots * 0.12, alignment, 0.0);
         // The rectangle owns the alignment phase. Native centering also
@@ -18317,6 +25498,8 @@ mod drawing_page_tests {
             grid_profile: ExcelCellBaselineGrid::ExplicitNormalFont,
             row_lower_extent: None,
             top_baseline_offset_px: None,
+            centered_line_extents_px: None,
+            themed_direct_centering: false,
             merged_last_line_lower_px: None,
           },
           &mut metrics,
@@ -18633,6 +25816,8 @@ mod drawing_page_tests {
           grid_profile: ExcelCellBaselineGrid::ExplicitNormalFont,
           row_lower_extent: None,
           top_baseline_offset_px: result.top_edit_first_upper_px,
+          centered_line_extents_px: None,
+          themed_direct_centering: false,
           merged_last_line_lower_px: None,
         },
         &mut metrics,
@@ -18893,6 +26078,8 @@ mod drawing_page_tests {
               printer_lower_px: lower_dots,
             }),
             top_baseline_offset_px: None,
+            centered_line_extents_px: None,
+            themed_direct_centering: false,
             merged_last_line_lower_px: merged.then_some(edit_lower),
           },
           &mut metrics,
@@ -18984,6 +26171,8 @@ mod drawing_page_tests {
               printer_lower_px: row_lower_px + 8.0,
             }),
             top_baseline_offset_px: None,
+            centered_line_extents_px: None,
+            themed_direct_centering: false,
             merged_last_line_lower_px: result.last_line_lower_px,
           },
           &mut metrics,
@@ -19227,12 +26416,14 @@ mod drawing_page_tests {
         origin_x_pt: 0.0,
         origin_y_pt: 0.0,
         zoom_scale: 1.0,
+        printable_width_pt: f32::INFINITY,
         fill_page,
         physical_page: CellRect {
           width_pt: 595.32,
           height_pt: 841.92,
           ..CellRect::default()
         },
+        camera_device: None,
       },
       &mut metrics,
     );
@@ -19400,6 +26591,7 @@ mod drawing_page_tests {
           origin_x_pt: 50.4,
           origin_y_pt: 54.0,
           zoom_scale: 1.0,
+          printable_width_pt: f32::INFINITY,
           fill_page: CellRect {
             x_pt: 50.4,
             y_pt: 54.0,
@@ -19411,6 +26603,7 @@ mod drawing_page_tests {
             width_pt: 595.32,
             height_pt: 841.92,
           },
+          camera_device: None,
         },
         &mut metrics,
       );
@@ -19483,6 +26676,7 @@ mod drawing_page_tests {
             origin_x_pt: 36.0,
             origin_y_pt: 36.0,
             zoom_scale: 1.0,
+            printable_width_pt: f32::INFINITY,
             fill_page: CellRect {
               x_pt: 36.0,
               y_pt: 36.0,
@@ -19494,6 +26688,7 @@ mod drawing_page_tests {
               width_pt: 595.32,
               height_pt: 841.92,
             },
+            camera_device: None,
           },
           &mut metrics,
         );
@@ -19510,6 +26705,15 @@ mod drawing_page_tests {
           assert!(heading.page_culling_bounds.is_some());
           let common = common_text_run(heading.clone());
           assert_eq!(common.page_culling_bounds, heading.page_culling_bounds);
+          if !area.contains(merged.start) || !area.contains(merged.end) {
+            let bounds = page.sheet.fixed_output_range_rect(area, 1.0);
+            let device =
+              common::fixed_output_device::PageCoordinates::for_standard_size(595.32, 841.92)
+                .unwrap();
+            let (x, y, width, height) =
+              device.map_rectangle((36.0, 36.0, bounds.width_pt, bounds.height_pt));
+            assert_eq!(heading.paint_clip, Some(common_rect(x, y, width, height)));
+          }
         }
         if area.start.col > 1 {
           assert!(
@@ -19518,7 +26722,6 @@ mod drawing_page_tests {
             )
           );
           if let Some(heading) = heading {
-            assert!(heading.paint_clip.is_some());
             off_page_heading |= text_item_bounds(heading, &mut metrics).2 < 0.0;
           }
         }
@@ -19644,6 +26847,7 @@ mod drawing_page_tests {
       ChartTextClipSlack {
         left_em: 0.0,
         right_em: 0.6,
+        ..DEFAULT_CHART_TEXT_CLIP_SLACK
       },
       &[],
     ));
@@ -19776,13 +26980,12 @@ mod drawing_page_tests {
     assert_eq!(text.style.rotation_deg, 45.0);
     assert_eq!(text.rotation_center_pt, Some((60.0, 35.0)));
     assert!(text.style.pdf_glyph_outlines);
-    assert_eq!(
-      text
+    assert!(
+      !text
         .style
         .pdf_glyph_outline_options
         .as_deref()
-        .map(|options| options.semantic_text_overlay),
-      Some(false)
+        .is_some_and(|options| options.semantic_text_overlay)
     );
   }
 
@@ -20134,6 +27337,9 @@ mod drawing_page_tests {
       },
     ];
 
+    // DrawingML assigns each stop its own position. Excel accepts producers
+    // which serialize the far stop first, including character outlines.
+    stops.sort_by(|left, right| left.position.total_cmp(&right.position));
     normalize_excel_2007_accent1_fill_style3(&mut stops);
 
     assert_eq!(
@@ -20205,6 +27411,7 @@ mod cell_alignment_tests {
       let output = CalcCellOutputArea {
         align_rect: CellRect::default(),
         fit_width_pt: 0.0,
+        indent_width_pt: 0.0,
         clip_rect: CellRect::default(),
         left_clip_pt,
         right_clip_pt,
@@ -20269,7 +27476,7 @@ mod cell_alignment_tests {
       cell.text = std::borrow::Cow::Borrowed(raw);
       let width = metrics.measure_text(expected, &style) + XLSX_CELL_TEXT_INSET_PT * 2.0 + 0.01;
       assert_eq!(
-        calc_fit_general_number_text(&cell, &style, width, &mut metrics).as_deref(),
+        calc_fit_general_number_text(&cell, &style, width, None, &mut metrics).as_deref(),
         Some(expected),
         "{raw} in {width}pt"
       );
@@ -20277,10 +27484,10 @@ mod cell_alignment_tests {
     let mut cell = print_cell(super::super::print::NumberFormatRenderState::General);
     cell.text = std::borrow::Cow::Borrowed("999999999");
     let width = metrics.measure_text("1", &style) + XLSX_CELL_TEXT_INSET_PT * 2.0 + 0.01;
-    assert!(calc_fit_general_number_text(&cell, &style, width, &mut metrics).is_none());
+    assert!(calc_fit_general_number_text(&cell, &style, width, None, &mut metrics).is_none());
     cell.text = std::borrow::Cow::Borrowed("0");
     assert_eq!(
-      calc_fit_general_number_text(&cell, &style, width, &mut metrics).as_deref(),
+      calc_fit_general_number_text(&cell, &style, width, None, &mut metrics).as_deref(),
       Some("0")
     );
   }
@@ -20371,12 +27578,14 @@ mod cell_alignment_tests {
   ) -> super::super::print::CalcPrintCell<'static> {
     super::super::print::CalcPrintCell {
       address: CellAddress { col: 1, row: 1 },
+      pivot_title_field: None,
       text: std::borrow::Cow::Borrowed("value"),
       data_type: None,
       style_index: None,
       pivot_format_id: None,
       rendered_text: "value".to_string(),
       rich_text_runs: &[],
+      phonetics: None,
       number_format_state: state,
       number_format_color: None,
       number_format_layout: None,
@@ -20466,14 +27675,16 @@ mod cell_alignment_tests {
         clip,
         false,
         x::HorizontalAlignmentValues::Right,
-        &style,
-        &mut metrics,
+        printer_cell_text_inset_pt(&style, &mut metrics),
       );
       let output = calc_cell_output_area(
         CalcCellOutputContext {
           sheet: &sheet,
           occupied_cells: &occupied,
           text_metrics: &mut metrics,
+          printer_text_grid: sheet.uses_printer_cell_text_horizontal_grid(),
+          text_width_pt: None,
+          center_across_end: None,
         },
         &cell,
         align,
@@ -20482,10 +27693,12 @@ mod cell_alignment_tests {
         None,
         1.0,
       );
-      let visible = calc_cell_visible_text(&sheet, &cell, &style, output, None, &mut metrics);
+      let visible =
+        calc_cell_visible_text(&sheet, &cell, &style, output, None, &mut metrics, false);
       if fits {
-        assert_eq!(visible, "2001/10/20", "{dots} dots");
+        assert_eq!(visible.as_ref(), "2001/10/20", "{dots} dots");
       } else {
+        let visible = visible.as_ref();
         assert!(visible.chars().all(|c| c == '#'), "{dots} dots: {visible}");
       }
     }
@@ -20537,11 +27750,6 @@ mod cell_alignment_tests {
         units::quantize_points_to_office_print_grid(5.0)
       );
     }
-    assert_eq!(neighboring_column(3, true, false), Some(4));
-    assert_eq!(neighboring_column(3, true, true), Some(2));
-    assert_eq!(neighboring_column(3, false, true), Some(4));
-    assert_eq!(neighboring_column(1, true, true), None);
-    assert_eq!(neighboring_column(16_384, false, true), None);
   }
 
   #[test]
@@ -20621,6 +27829,7 @@ mod cell_alignment_tests {
                   origin_x_pt: 54.0,
                   origin_y_pt: 72.0,
                   zoom_scale: 0.63,
+                  printable_width_pt: f32::INFINITY,
                   fill_page: CellRect {
                     x_pt: 54.0,
                     y_pt: 72.0,
@@ -20632,6 +27841,7 @@ mod cell_alignment_tests {
                     width_pt: 595.32,
                     height_pt: 841.92,
                   },
+                  camera_device: None,
                 },
                 &mut metrics,
               );
@@ -20707,7 +27917,8 @@ mod cell_alignment_tests {
           r#"
         <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <sheetViews><sheetView workbookViewId="0" rightToLeft="{right_to_left}"/></sheetViews>
-          <cols><col min="1" max="5" width="10" customWidth="1"/></cols>
+          <cols><col min="1" max="5" width="10" customWidth="1"/>
+          <col min="6" max="7" width="10" hidden="1" customWidth="1"/></cols>
           <sheetData/>{merge}
         </worksheet>"#
         )
@@ -20726,6 +27937,23 @@ mod cell_alignment_tests {
         &[],
         &super::super::styles::StylesCatalog::default(),
         Default::default(),
+      );
+      let forward_neighbor = if right_to_left { 2 } else { 4 };
+      let backward_neighbor = if right_to_left { 4 } else { 2 };
+      assert_eq!(
+        sheet.neighboring_visible_column(3, !right_to_left),
+        Some(forward_neighbor)
+      );
+      assert_eq!(
+        sheet.neighboring_visible_column(3, right_to_left),
+        Some(backward_neighbor)
+      );
+      assert_eq!(sheet.neighboring_visible_column(5, true), Some(8));
+      assert_eq!(sheet.neighboring_visible_column(8, false), Some(5));
+      assert_eq!(sheet.neighboring_visible_column(1, false), None);
+      assert_eq!(
+        sheet.neighboring_visible_column(XLSX_MAX_COLUMN, true),
+        None
       );
       let address = CellAddress { col: 2, row: 1 };
       let mut rect = sheet.fixed_output_cell_rect(address, 1.0);
@@ -20747,6 +27975,9 @@ mod cell_alignment_tests {
           sheet: &sheet,
           occupied_cells: &occupied,
           text_metrics: &mut metrics,
+          printer_text_grid: sheet.uses_printer_cell_text_horizontal_grid(),
+          text_width_pt: None,
+          center_across_end: None,
         },
         &cell,
         rect,
@@ -20863,6 +28094,9 @@ mod cell_alignment_tests {
                   sheet: &sheet,
                   occupied_cells: &occupied,
                   text_metrics: &mut metrics,
+                  printer_text_grid: sheet.uses_printer_cell_text_horizontal_grid(),
+                  text_width_pt: None,
+                  center_across_end: None,
                 },
                 &cell,
                 rect,
@@ -20873,7 +28107,16 @@ mod cell_alignment_tests {
               );
               assert_eq!(output.clip_rect, rect);
               assert_eq!(
-                calc_cell_visible_text(&sheet, &cell, &style, output, alignment, &mut metrics),
+                calc_cell_visible_text(
+                  &sheet,
+                  &cell,
+                  &style,
+                  output,
+                  alignment,
+                  &mut metrics,
+                  false
+                )
+                .as_ref(),
                 displayed[index],
                 "{text}, width={width}, horizontal={horizontal:?}, wrap={wrap_text}"
               );
@@ -20896,6 +28139,9 @@ mod cell_alignment_tests {
         sheet: &sheet,
         occupied_cells: &HashMap::new(),
         text_metrics: &mut metrics,
+        printer_text_grid: sheet.uses_printer_cell_text_horizontal_grid(),
+        text_width_pt: None,
+        center_across_end: None,
       },
       &cell,
       rect,
@@ -20906,7 +28152,7 @@ mod cell_alignment_tests {
     );
     assert!(output.clip_rect.width_pt > rect.width_pt);
     assert_eq!(
-      calc_cell_visible_text(&sheet, &cell, &style, output, None, &mut metrics),
+      calc_cell_visible_text(&sheet, &cell, &style, output, None, &mut metrics, false).as_ref(),
       "VERDADERO"
     );
   }
@@ -21523,6 +28769,7 @@ mod cell_alignment_tests {
             NumberFormatCellLayout {
               items: &layout,
               value_state: NumberFormatRenderState::Number,
+              fill_end_inset_pt: 0.0,
             },
             CellRect {
               x_pt: 10.0,
@@ -21588,6 +28835,7 @@ mod cell_alignment_tests {
         NumberFormatCellLayout {
           items: &layout,
           value_state,
+          fill_end_inset_pt: 0.0,
         },
         cell,
         &printed,
@@ -21709,7 +28957,8 @@ mod cell_alignment_tests {
         &mut items,
         NumberFormatCellLayout {
           items: &layout,
-          value_state: NumberFormatRenderState::Number
+          value_state: NumberFormatRenderState::Number,
+          fill_end_inset_pt: 0.0,
         },
         CellRect {
           x_pt: 10.0,
@@ -21809,6 +29058,7 @@ mod cell_alignment_tests {
             NumberFormatCellLayout {
               items: &layout,
               value_state: NumberFormatRenderState::Number,
+              fill_end_inset_pt: 0.0,
             },
             rect,
             &style,
@@ -21889,6 +29139,7 @@ mod cell_alignment_tests {
           NumberFormatCellLayout {
             items: &layout,
             value_state: super::super::print::NumberFormatRenderState::Text,
+            fill_end_inset_pt: 0.0,
           },
           rect,
           &style,
@@ -23004,8 +30255,14 @@ mod cell_alignment_tests {
             bottom: Some(border),
             ..Default::default()
           },
-          scale,
-          page,
+          CellBorderRenderContext {
+            scale,
+            page,
+            device: None,
+            clip: None,
+          },
+          &[],
+          None,
         );
         let mut rails = items
           .iter()
@@ -23027,23 +30284,35 @@ mod cell_alignment_tests {
   }
 
   #[test]
-  fn shared_double_borders_override_single_weights_and_choose_the_darker_color() {
+  fn shared_cell_borders_use_weight_then_color_on_both_axes() {
     let black = RgbColor { r: 0, g: 0, b: 0 };
     let red = RgbColor { r: 255, g: 0, b: 0 };
-    for vertical in [false, true] {
-      for first_double in [false, true] {
-        for other_width in [1.0, 3.0] {
-          let double = BorderStyle {
-            color: black,
-            compound: true,
-            width_pt: 2.0,
-            ..Default::default()
-          };
-          let single = BorderStyle {
-            color: red,
-            width_pt: other_width,
-            ..Default::default()
-          };
+    let solid = |width_pt, color| BorderStyle {
+      color,
+      width_pt,
+      ..Default::default()
+    };
+    let double_black = BorderStyle {
+      compound: true,
+      ..solid(2.0, black)
+    };
+    let double_red = BorderStyle {
+      color: red,
+      ..double_black
+    };
+    let thin_black = solid(1.0, black);
+    let thin_red = solid(1.0, red);
+    let medium_red = solid(2.0, red);
+    let thick_red = solid(3.0, red);
+    for (first, second, expected) in [
+      (double_black, thin_red, double_black),
+      (double_black, thick_red, double_black),
+      (double_black, double_red, double_black),
+      (thin_black, thin_red, thin_black),
+      (thin_black, medium_red, medium_red),
+    ] {
+      for vertical in [false, true] {
+        for pair in [[first, second], [second, first]] {
           let mut paints = [CellBorderPaint {
             rect: CellRect {
               x_pt: 12.0,
@@ -23053,6 +30322,7 @@ mod cell_alignment_tests {
             },
             borders: Default::default(),
             shear: None,
+            clip: None,
           }; 2];
           if vertical {
             paints[1].rect.x_pt += 24.0;
@@ -23060,35 +30330,13 @@ mod cell_alignment_tests {
             paints[1].rect.y_pt += 12.0;
           }
           let sides = if vertical { [1, 0] } else { [3, 2] };
-          set_border_side(
-            &mut paints[0].borders,
-            sides[0],
-            if first_double { double } else { single },
-          );
-          set_border_side(
-            &mut paints[1].borders,
-            sides[1],
-            if first_double { single } else { double },
-          );
-          resolve_double_cell_borders(&mut paints);
-          for (paint, side) in paints.iter().zip(sides) {
-            let border = border_sides(paint.borders)[side].unwrap();
-            assert!(border.compound);
-            assert_eq!(border.color, black);
+          for ((paint, side), border) in paints.iter_mut().zip(sides).zip(pair) {
+            paint.borders.set_side(side, Some(border));
           }
-          set_border_side(
-            &mut paints[1].borders,
-            sides[1],
-            BorderStyle {
-              color: red,
-              ..double
-            },
-          );
-          resolve_double_cell_borders(&mut paints);
-          assert_eq!(
-            border_sides(paints[0].borders)[sides[0]].unwrap().color,
-            black
-          );
+          assert_eq!(resolve_shared_cell_borders(&mut paints), expected.compound);
+          for (paint, side) in paints.iter().zip(sides) {
+            assert_eq!(paint.borders.sides()[side], Some(expected));
+          }
         }
       }
     }
@@ -23122,7 +30370,7 @@ mod cell_alignment_tests {
               ..Default::default()
             };
             let mut borders = super::super::styles::BorderRecord::default();
-            set_border_side(&mut borders, if row == 0 { 3 } else { 2 }, border);
+            borders.set_side(if row == 0 { 3 } else { 2 }, Some(border));
             CellBorderPaint {
               rect: CellRect {
                 x_pt: 12.0,
@@ -23132,10 +30380,11 @@ mod cell_alignment_tests {
               },
               borders,
               shear: None,
+              clip: None,
             }
           })
           .collect::<Vec<_>>();
-        resolve_double_cell_borders(&mut paints);
+        resolve_shared_cell_borders(&mut paints);
         assert_eq!(paints[0].borders.bottom.unwrap().color, rgb(expected));
         assert_eq!(paints[1].borders.top.unwrap().color, rgb(expected));
       }
@@ -23176,13 +30425,24 @@ mod cell_alignment_tests {
             right: Some(border),
             top: Some(border),
             bottom: Some(border),
+            ..Default::default()
           },
           shear: None,
+          clip: None,
         }
       })
       .collect::<Vec<_>>();
     let mut items = Vec::new();
-    render_cell_border_grid(&mut items, &mut paints, 1.0, page, page);
+    let layout = CellAreaRenderLayout {
+      origin_x_pt: 0.0,
+      origin_y_pt: 0.0,
+      zoom_scale: 1.0,
+      printable_width_pt: f32::INFINITY,
+      physical_page: page,
+      fill_page: page,
+      camera_device: None,
+    };
+    render_cell_border_grid(&mut items, &mut paints, layout, page, false, None);
     let ink = |x, y| {
       items.iter().rev().find_map(|item| match item {
         PageItem::Rect(r)
@@ -23233,8 +30493,14 @@ mod cell_alignment_tests {
         }),
         ..Default::default()
       },
-      1.0,
-      page,
+      CellBorderRenderContext {
+        scale: 1.0,
+        page,
+        device: None,
+        clip: None,
+      },
+      &[],
+      None,
     );
     let last = items
       .iter()
@@ -23261,6 +30527,7 @@ mod cell_alignment_tests {
       right: Some(border),
       top: Some(border),
       bottom: Some(border),
+      ..Default::default()
     };
     let page = CellRect {
       x_pt: 0.0,
@@ -23280,11 +30547,29 @@ mod cell_alignment_tests {
           },
           borders,
           shear: None,
+          clip: None,
         });
       }
     }
     let mut items = Vec::new();
-    let exclusions = render_cell_border_grid(&mut items, &mut paints, 1.0, page, page);
+    let mut exclusions = Vec::new();
+    let layout = CellAreaRenderLayout {
+      origin_x_pt: 0.0,
+      origin_y_pt: 0.0,
+      zoom_scale: 1.0,
+      printable_width_pt: f32::INFINITY,
+      physical_page: page,
+      fill_page: page,
+      camera_device: None,
+    };
+    render_cell_border_grid(
+      &mut items,
+      &mut paints,
+      layout,
+      page,
+      false,
+      Some(&mut exclusions),
+    );
     let ink = |x: f32, y: f32| {
       items.iter().any(|item| match item {
         PageItem::Rect(r) => {
@@ -23307,19 +30592,19 @@ mod cell_alignment_tests {
     let mut grid = Vec::new();
     push_grid_line(
       &mut grid,
-      &exclusions,
-      LineItem {
-        x1_pt: 36.0,
-        y1_pt: 0.0,
-        x2_pt: 36.0,
-        y2_pt: 60.0,
-        width_pt: 0.5,
-        color: black,
-        kind: LineItemKind::Stroke,
+      None,
+      &PrintGridExclusions {
+        merges: &[],
+        text_overflow: &[],
+        painted_regions: &exclusions,
       },
+      true,
+      36.48,
+      (0.0, 60.0),
     );
+    assert_eq!(grid.len(), 2);
     assert!(grid.iter().all(|item| match item {
-      PageItem::Line(line) => line.y2_pt <= 11.04 || line.y1_pt >= 37.92,
+      PageItem::Rect(rect) => rect.y_pt + rect.height_pt <= 11.04 || rect.y_pt >= 37.92,
       _ => false,
     }));
   }
@@ -23386,8 +30671,14 @@ mod cell_alignment_tests {
             height_pt: 8.37,
           },
           borders,
-          0.95,
-          page,
+          CellBorderRenderContext {
+            scale: 0.95,
+            page,
+            device: None,
+            clip: None,
+          },
+          &[],
+          None,
         );
       }
       let (PageItem::Rect(a), PageItem::Rect(b)) = (&first[0], &second[0]) else {
@@ -23448,6 +30739,7 @@ mod cell_alignment_tests {
         origin_x_pt: fill_page.x_pt,
         origin_y_pt: fill_page.y_pt,
         zoom_scale: 1.0,
+        printable_width_pt: f32::INFINITY,
         fill_page,
         physical_page: CellRect {
           x_pt: 0.0,
@@ -23455,6 +30747,7 @@ mod cell_alignment_tests {
           width_pt: 600.0,
           height_pt: 800.0,
         },
+        camera_device: None,
       },
       &mut TextMetrics::new(),
     );
@@ -23567,6 +30860,7 @@ mod cell_alignment_tests {
             origin_x_pt: fill_page.x_pt,
             origin_y_pt: fill_page.y_pt,
             zoom_scale: 1.0,
+            printable_width_pt: f32::INFINITY,
             fill_page,
             physical_page: CellRect {
               x_pt: 0.0,
@@ -23574,6 +30868,7 @@ mod cell_alignment_tests {
               width_pt: 600.0,
               height_pt: 800.0,
             },
+            camera_device: None,
           },
           &mut TextMetrics::new(),
         );
@@ -23621,27 +30916,28 @@ mod cell_alignment_tests {
     };
     let render = |start, length, scale, vertical| {
       let mut items = Vec::new();
-      push_cell_border_rect(
+      cell_border_pattern::paint_band(
         &mut items,
         border,
-        scale,
         vertical,
         CellRect {
-          x_pt: 0.0,
-          y_pt: 0.0,
-          width_pt: 600.0,
-          height_pt: 800.0,
-        },
-        RectItem {
           x_pt: if vertical { 50.4 } else { start },
           y_pt: if vertical { start } else { 50.4 },
           width_pt: if vertical { 0.96 } else { length },
           height_pt: if vertical { length } else { 0.96 },
-          fill_color: Some(border.color),
-          fill_opacity: 1.0,
-          stroke: None,
-          stroke_opacity: 1.0,
         },
+        CellBorderRenderContext {
+          scale,
+          page: CellRect {
+            x_pt: 0.0,
+            y_pt: 0.0,
+            width_pt: 600.0,
+            height_pt: 800.0,
+          },
+          device: None,
+          clip: None,
+        },
+        std::iter::empty(),
       );
       items
         .into_iter()
@@ -23723,15 +31019,6 @@ mod cell_alignment_tests {
     assert_eq!(rect.y_pt, 237.72);
     assert!((rect.width_pt - 14.76).abs() < 1.0e-5);
     assert!((rect.height_pt - 26.76).abs() < 1.0e-5);
-  }
-
-  #[test]
-  fn negative_date_serials_render_as_hashes_even_when_the_date_text_fits() {
-    let mut cell = print_cell(super::super::print::NumberFormatRenderState::DateTime);
-    cell.text = std::borrow::Cow::Borrowed("-1");
-    assert!(calc_cell_requires_date_hashes(&cell));
-    cell.text = std::borrow::Cow::Borrowed("1");
-    assert!(!calc_cell_requires_date_hashes(&cell));
   }
 
   #[test]
@@ -23975,6 +31262,24 @@ mod cell_alignment_tests {
   }
 
   #[test]
+  fn worksheet_wrap_keeps_adjacent_punctuation_with_the_word() {
+    // Native Excel ramps distinguish emergency fitting of the uninterrupted
+    // token from a break at an authored space at the same cell width.
+    let lines = |text: &str, worksheet| {
+      wrapped_cell_text_ranges(text, 6.0, false, None, worksheet, |range| {
+        text[range].chars().count() as f32
+      })
+      .into_iter()
+      .map(|range| text[range].to_string())
+      .collect::<Vec<_>>()
+    };
+    assert_eq!(lines("Soco/Ent", true), ["Soco/E", "nt"]);
+    assert_eq!(lines("Soco /Ent", true), ["Soco", "/Ent"]);
+    assert_eq!(lines("Soco( Ent", true), ["Soco(", "Ent"]);
+    assert_eq!(lines("Soco/Ent", false), ["Soco/", "Ent"]);
+  }
+
+  #[test]
   fn wrapped_cell_emergency_breaks_match_native_scalars_including_combining_marks() {
     let style = TextStyle {
       font_family: Some(Arc::from("Arial")),
@@ -24075,12 +31380,12 @@ mod cell_alignment_tests {
       let text = format!("Test c{character}lmn");
       let start = "Test c".len();
       let end = start + character.len_utf8();
-      let enabled = office_line_break_points(&text, Some(&coverage));
+      let enabled = office_line_break_points(&text, Some(&coverage), true);
       assert!(
         enabled.contains(&start) && enabled.contains(&end),
         "{character}"
       );
-      let disabled = office_line_break_points(&text, None);
+      let disabled = office_line_break_points(&text, None, true);
       assert!(
         !disabled.contains(&start) && !disabled.contains(&end),
         "{character}"
@@ -24088,7 +31393,7 @@ mod cell_alignment_tests {
     }
     for character in ['a', '7', 'Ā', 'ı'] {
       let text = format!("Test c{character}lmn");
-      let points = office_line_break_points(&text, Some(&coverage));
+      let points = office_line_break_points(&text, Some(&coverage), true);
       assert!(!points.contains(&"Test c".len()), "{character}");
       assert!(
         !points.contains(&("Test c".len() + character.len_utf8())),
@@ -24097,14 +31402,18 @@ mod cell_alignment_tests {
     }
     for character in ['ä', 'α'] {
       let text = format!("Test ({character})nnn");
-      let points = office_line_break_points(&text, Some(&coverage));
+      let points = office_line_break_points(&text, Some(&coverage), true);
       assert!(!points.contains(&"Test (".len()));
       assert!(!points.contains(&("Test (".len() + character.len_utf8())));
     }
     let decomposed = "Test ca\u{301}lmn";
-    assert!(!office_line_break_points(decomposed, Some(&coverage)).contains(&"Test ca".len()));
+    assert!(
+      !office_line_break_points(decomposed, Some(&coverage), true).contains(&"Test ca".len())
+    );
     let precomposed = "Test cá\u{301}lmn";
-    assert!(office_line_break_points(precomposed, Some(&coverage)).contains(&"Test cá".len()));
+    assert!(
+      office_line_break_points(precomposed, Some(&coverage), true).contains(&"Test cá".len())
+    );
   }
 
   #[test]
@@ -24209,7 +31518,7 @@ mod header_footer_tests {
       ),
     ] {
       for (size, expected) in sizes.into_iter().zip(expected) {
-        let actual = fixed_output_header_font_size_pt(size, scale);
+        let actual = super::super::text::fixed_output_font_size_pt(size, scale);
         assert!(
           (actual - expected).abs() < 1.0e-5,
           "{size} at {scale}: {actual}"
@@ -24239,7 +31548,7 @@ mod header_footer_tests {
       time: Some("16:04"),
       ..Default::default()
     };
-    let runs = parse_header_footer_runs("&&D &D&B&T&B &&T", TextStyle::default(), fields);
+    let runs = parse_header_footer_portion("&&D &D&B&T&B &&T", TextStyle::default(), fields).runs;
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[0].text, "&D 2026/9/11");
     assert!(!runs[0].style.bold);
@@ -24247,11 +31556,12 @@ mod header_footer_tests {
     assert!(runs[1].style.bold);
     assert_eq!(runs[2].text, " &T");
     assert!(!runs[2].style.bold);
-    let unavailable = parse_header_footer_runs(
+    let unavailable = parse_header_footer_portion(
       "&D/&T/&d/&t",
       TextStyle::default(),
       HeaderFooterFieldValues::default(),
-    );
+    )
+    .runs;
     assert_eq!(unavailable[0].text, "D/T/d/t");
   }
 
@@ -24292,18 +31602,18 @@ mod header_footer_tests {
       ..PageSetup::default()
     };
 
-    let aligned = header_footer_horizontal_edges(setup, true);
+    let aligned = header_footer_horizontal_edges(setup, setup.margin_left_pt, true);
     assert!((aligned.0 - 50.4).abs() < 0.001);
     assert!((aligned.1 - 523.32).abs() < 0.001);
 
-    let unaligned = header_footer_horizontal_edges(setup, false);
+    let unaligned = header_footer_horizontal_edges(setup, setup.margin_left_pt, false);
     assert!((unaligned.0 - 54.0).abs() < 0.001);
     assert!((unaligned.1 - 541.32).abs() < 0.001);
   }
 
   #[test]
   fn header_footer_font_descriptor_and_size_apply_to_fields() {
-    let runs = parse_header_footer_runs(
+    let runs = parse_header_footer_portion(
       "&\"Times New Roman,Regular\"&12&A",
       TextStyle::default(),
       HeaderFooterFieldValues {
@@ -24313,7 +31623,8 @@ mod header_footer_tests {
         file_name: "book.xlsx",
         ..Default::default()
       },
-    );
+    )
+    .runs;
 
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].text, "Sheet1");
@@ -24326,7 +31637,7 @@ mod header_footer_tests {
 
   #[test]
   fn header_footer_theme_font_descriptors_select_heading_and_body_faces() {
-    let runs = parse_header_footer_runs(
+    let runs = parse_header_footer_portion(
       "&\"+,Bold\"Heading&\"-,Regular\"Body",
       TextStyle::default(),
       HeaderFooterFieldValues {
@@ -24334,7 +31645,8 @@ mod header_footer_tests {
         theme_body_font: Some("SimSun"),
         ..Default::default()
       },
-    );
+    )
+    .runs;
 
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0].text, "Heading");
@@ -24347,7 +31659,7 @@ mod header_footer_tests {
 
   #[test]
   fn header_footer_style_changes_create_separate_runs() {
-    let runs = parse_header_footer_runs(
+    let runs = parse_header_footer_portion(
       "plain&Bbold&B&P/&N",
       TextStyle::default(),
       HeaderFooterFieldValues {
@@ -24357,7 +31669,8 @@ mod header_footer_tests {
         file_name: "book.xlsx",
         ..Default::default()
       },
-    );
+    )
+    .runs;
 
     assert_eq!(runs.len(), 3);
     assert_eq!(runs[0].text, "plain");
@@ -24370,10 +31683,10 @@ mod header_footer_tests {
 
   #[test]
   fn header_footer_line_breaks_preserve_styles_fields_and_empty_lines() {
-    let sections = split_header_footer_sections("&R&20Title\n&8Page &P&B of &N\n\nEnd\n");
+    let sections = split_header_footer_sections("&R&20Title\r&8Page &P&B of &N\r\nEnd\n");
     assert_eq!(sections.len(), 1);
     assert!(matches!(sections[0].0, HeaderFooterAlign::Right));
-    let runs = parse_header_footer_runs(
+    let runs = parse_header_footer_portion(
       &sections[0].1,
       TextStyle::default(),
       HeaderFooterFieldValues {
@@ -24383,7 +31696,8 @@ mod header_footer_tests {
         file_name: "book.xlsx",
         ..Default::default()
       },
-    );
+    )
+    .runs;
     let lines = split_header_footer_lines(runs);
     let text = lines
       .iter()
@@ -24407,11 +31721,12 @@ mod header_footer_tests {
   #[test]
   fn header_footer_line_end_spaces_keep_internal_gaps_and_empty_line_fonts() {
     let sections = split_header_footer_sections("&R&BTitle &BYear   &16   \n\n");
-    let runs = parse_header_footer_runs(
+    let runs = parse_header_footer_portion(
       &sections[0].1,
       TextStyle::default(),
       HeaderFooterFieldValues::default(),
-    );
+    )
+    .runs;
     let mut lines = split_header_footer_lines(runs);
     for line in &mut lines {
       trim_header_footer_line_end_spaces(line);
@@ -24427,22 +31742,28 @@ mod header_footer_tests {
   }
 
   #[test]
-  fn header_footer_file_field_uses_the_callers_workbook_name() {
+  fn header_footer_file_fields_use_the_callers_workbook_name_and_path() {
     let fields = HeaderFooterFieldValues {
       page_number: 1,
       total_pages: 1,
       sheet_name: "Sheet1",
       file_name: "45540_classic_Footer.xlsx",
+      file_directory: "C:\\Books\\",
       ..Default::default()
     };
-    let runs = parse_header_footer_runs("&F", TextStyle::default(), fields);
+    let runs = parse_header_footer_portion("&Z&F", TextStyle::default(), fields).runs;
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].text, "45540_classic_Footer.xlsx");
+    assert_eq!(runs[0].text, "C:\\Books\\45540_classic_Footer.xlsx");
 
     let unavailable = HeaderFooterFieldValues {
       file_name: "",
+      file_directory: "",
       ..fields
     };
-    assert!(parse_header_footer_runs("&F", TextStyle::default(), unavailable).is_empty());
+    assert!(
+      parse_header_footer_portion("&Z&F", TextStyle::default(), unavailable)
+        .runs
+        .is_empty()
+    );
   }
 }

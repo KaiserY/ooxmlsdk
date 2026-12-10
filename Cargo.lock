@@ -322,6 +322,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "eotrs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a29ca6c04508c81e6750395a64972f3375f2e02a1495f24162a0e847df8147"
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1375,7 +1381,10 @@ version = "0.15.0"
 dependencies = [
  "bitflags 2.13.2",
  "encoding_rs",
+ "fastrand",
+ "icu_calendar",
  "icu_collator",
+ "icu_datetime",
  "icu_locale",
  "icu_properties",
  "libm",
@@ -1390,6 +1399,7 @@ dependencies = [
  "statrs",
  "thiserror",
  "winnow",
+ "writeable",
 ]
 
 [[package]]
@@ -1402,6 +1412,8 @@ dependencies = [
  "cssparser",
  "emfsdk",
  "encoding_rs",
+ "eotrs",
+ "flate2",
  "html5ever",
  "hypher",
  "icu_calendar",
@@ -1414,6 +1426,7 @@ dependencies = [
  "jiff",
  "kurbo",
  "linesweeper",
+ "moxcms",
  "olecfsdk",
  "ooxmlsdk",
  "ooxmlsdk-fonts",
@@ -1421,6 +1434,7 @@ dependencies = [
  "parley",
  "png",
  "quick-xml",
+ "roxmltree 0.21.1",
  "rustc-hash",
  "skrifa 0.46.2",
  "smallvec",

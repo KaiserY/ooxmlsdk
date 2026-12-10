@@ -1,14 +1,14 @@
+use std::{collections::BTreeMap, sync::Arc};
+
 use ooxmlsdk::parts::presentation_document::PresentationDocument;
 use ooxmlsdk::parts::presentation_part::PresentationPart;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
 use crate::error::Result;
+use crate::fonts::EmbeddedFontSet;
 use crate::options::FieldUpdateDateTime;
 
 use super::drawingml::color::Color;
-use super::drawingml::fill::FillProperties;
-use super::drawingml::line::LineProperties;
-use super::drawingml::shape_properties::EffectProperties;
 use super::drawingml::table::{TableStyle, TableStyleList};
 use super::drawingml::text_body::TextBody;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
@@ -29,6 +29,8 @@ pub(crate) struct PowerPointImport {
   pub(crate) embed_true_type_fonts: bool,
   pub(crate) save_subset_fonts: bool,
   pub(crate) embedded_font_typefaces: Vec<String>,
+  pub(crate) embedded_fonts: Option<Arc<EmbeddedFontSet>>,
+  pub(crate) shape_font_substitutions: Option<Arc<BTreeMap<String, String>>>,
   pub(crate) actual_slide_persist: Option<usize>,
   pub(crate) actual_slide_persist_context: Option<Box<SlidePersist>>,
   pub(crate) table_style_list_path: Option<String>,
@@ -68,6 +70,8 @@ impl PowerPointImport {
       embed_true_type_fonts: false,
       save_subset_fonts: false,
       embedded_font_typefaces: Vec::new(),
+      embedded_fonts: None,
+      shape_font_substitutions: None,
       actual_slide_persist: None,
       actual_slide_persist_context: None,
       table_style_list_path: None,
@@ -227,31 +231,23 @@ impl PowerPointImport {
     color.resolve_rgb(&mut scheme_resolver, placeholder_color)
   }
 
-  pub(crate) fn get_theme_fill_style(&self, index: u32) -> Option<FillProperties> {
+  pub(crate) fn get_theme_latin_font(
+    &self,
+    slide: Option<&SlidePersist>,
+    index: a::FontCollectionIndexValues,
+  ) -> Option<&str> {
     self
-      .get_current_theme_ptr()
-      .and_then(|theme| theme.format_scheme.get_fill_style(index))
-      .cloned()
-  }
-
-  pub(crate) fn get_theme_line_style(&self, index: u32) -> Option<LineProperties> {
-    self
-      .get_current_theme_ptr()
-      .and_then(|theme| theme.format_scheme.get_line_style(index))
-      .cloned()
-  }
-
-  pub(crate) fn get_theme_effect_style(&self, index: u32) -> Option<EffectProperties> {
-    self
-      .get_current_theme_ptr()
-      .and_then(|theme| theme.format_scheme.get_effect_style(index))
-      .cloned()
-  }
-
-  pub(crate) fn get_theme_latin_font(&self, index: a::FontCollectionIndexValues) -> Option<&str> {
-    self
-      .get_current_theme_ptr()
+      .get_theme_for_slide(slide)
       .and_then(|theme| theme.font_scheme.latin_font(index))
+  }
+
+  pub(crate) fn shape_font_substitute(&self, family: &str) -> Option<&str> {
+    self
+      .shape_font_substitutions
+      .as_deref()?
+      .iter()
+      .find(|(requested, _)| requested.eq_ignore_ascii_case(family))
+      .map(|(_, resolved)| resolved.as_str())
   }
 
   pub(crate) fn resolve_theme_font(&self, placeholder: &str) -> Option<&str> {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ooxmlsdk::common::{MediaDataPart, RelationshipRef};
@@ -37,7 +38,7 @@ use super::drawingml::line::{LineFill, LineProperties};
 use super::drawingml::shape::{LegacyVmlFillImage, LegacyVmlGeometry, Shape, ShapeMapEntry};
 use super::drawingml::text_body::{TextBody, TextParagraph, TextRun, TextRunKind};
 use super::drawingml::text_list_style::TextListStyle;
-use super::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
+use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
 use super::import::PowerPointImport;
 // a 28000 x 21000 mm100 master page when exporting a presentation with no page
 // property value. Kept here until the full sd import defaults are ported.
@@ -116,7 +117,7 @@ pub(crate) struct SlidePersist {
   pub(crate) background_properties: Option<BackgroundProperties>,
   pub(crate) default_text_style: Option<TextListStyle>,
   pub(crate) title_text_style: Option<TextListStyle>,
-  pub(crate) body_text_style: Option<TextListStyle>,
+  pub(crate) body_text_style: Option<Arc<TextListStyle>>,
   pub(crate) notes_text_style: Option<TextListStyle>,
   pub(crate) other_text_style: Option<TextListStyle>,
   pub(crate) header_footer: HeaderFooter,
@@ -183,6 +184,7 @@ pub(crate) struct ActiveXControlRecord {
 pub(crate) struct ChartResource {
   pub(crate) path: Option<String>,
   pub(crate) chart_space: c::ChartSpace,
+  pub(crate) legacy_defaults: bool,
   pub(crate) drawing: Option<ChartDrawingResource>,
   pub(crate) embedded_package: Option<BinaryResource>,
   pub(crate) image_resources: HashMap<String, ImageResource>,
@@ -279,6 +281,7 @@ pub(crate) struct ThemeOverrideResource {
   pub(crate) path: Option<String>,
   pub(crate) theme_override: a::ThemeOverride,
   pub(crate) color_scheme: Option<ThemeColorScheme>,
+  pub(crate) font_scheme: Option<ThemeFontScheme>,
   pub(crate) format_scheme: Option<ThemeFormatScheme>,
   pub(crate) image_resources: HashMap<String, ImageResource>,
 }
@@ -475,17 +478,31 @@ pub(super) fn related_images<'a>(
     })
 }
 
-fn chart_resource(package: &PresentationDocument, chart_part: &ChartPart) -> Result<ChartResource> {
-  let drawing_part = chart_part.chart_drawing_part(package);
+fn chart_resource(
+  package: &PresentationDocument,
+  chart_part: &ChartPart,
+  legacy_defaults: bool,
+) -> Result<ChartResource> {
+  let mut chart_space = chart_part.root_element(package)?.clone();
+  let drawing_part = chart_space
+    .user_shapes_reference
+    .as_ref()
+    .and_then(|reference| {
+      chart_part
+        .related_parts_of_type::<_, ChartDrawingPart>(package)
+        .find(|part| part.relationship_id() == reference.id)
+    });
   let embedded_package_part = chart_part.embedded_package_part(package);
   let theme_override_part = chart_part.theme_override_part(package);
   let chart_style_parts: Vec<_> = chart_part.chart_style_parts(package).collect();
   let chart_color_style_parts: Vec<_> = chart_part.chart_color_style_parts(package).collect();
   let image_resources = related_images(package, chart_part).collect();
+  super::chart::defaults::apply(&mut chart_space, legacy_defaults);
 
   Ok(ChartResource {
     path: chart_part.path(package).map(str::to_string),
-    chart_space: chart_part.root_element(package)?.clone(),
+    chart_space,
+    legacy_defaults,
     drawing: drawing_part
       .as_ref()
       .map(|part| chart_drawing_resource(package, part))
@@ -563,16 +580,16 @@ fn theme_override_resource(
   part: &ThemeOverridePart,
 ) -> Result<ThemeOverrideResource> {
   let image_resources = related_images(package, part).collect();
+  let source = part.root_element(package)?;
   Ok(ThemeOverrideResource {
     path: part.path(package).map(str::to_string),
-    theme_override: part.root_element(package)?.clone(),
-    color_scheme: part
-      .root_element(package)?
+    theme_override: source.clone(),
+    color_scheme: source
       .color_scheme
       .as_deref()
       .map(ThemeColorScheme::from_dml),
-    format_scheme: part
-      .root_element(package)?
+    font_scheme: source.font_scheme.as_deref().map(ThemeFontScheme::from_dml),
+    format_scheme: source
       .format_scheme
       .as_deref()
       .map(ThemeFormatScheme::from_dml),
@@ -622,7 +639,10 @@ pub(crate) struct BackgroundProperties {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BackgroundKind {
-  Properties(FillProperties),
+  Properties {
+    fill: FillProperties,
+    shade_to_title: bool,
+  },
   StyleReference {
     style_index: u32,
     placeholder_color: Option<Color>,
@@ -639,10 +659,8 @@ pub(crate) struct HeaderFooter {
 
 impl Default for HeaderFooter {
   fn default() -> Self {
-    // CT_HeaderFooter defaults every visibility flag to true. This is also
-    // the effective default when the optional p:hf element is absent: an
-    // existing slide-level placeholder remains enabled unless a declaration
-    // explicitly disables its slot.
+    // CT_HeaderFooter defaults every visibility flag to true. Use the
+    // same defaults when the master omits the optional p:hf element.
     Self {
       slide_number: true,
       header: true,
@@ -664,10 +682,6 @@ impl HeaderFooter {
       footer: header_footer.footer.is_none_or(|value| value.as_bool()),
       date_time: header_footer.date_time.is_none_or(|value| value.as_bool()),
     }
-  }
-
-  pub(crate) fn has_visible_slot(&self) -> bool {
-    self.slide_number || self.header || self.footer || self.date_time
   }
 }
 
@@ -984,9 +998,12 @@ impl SlidePersist {
     self.title_text_style = Some(TextListStyle::from_pml_title_style(
       styles.and_then(|styles| styles.title_style.as_deref()),
     ));
-    self.body_text_style = styles
-      .and_then(|styles| styles.body_style.as_deref())
-      .map(TextListStyle::from_pml_body_style);
+    self.body_text_style = Some(
+      match styles.and_then(|styles| styles.body_style.as_deref()) {
+        Some(style) => Arc::new(TextListStyle::from_pml_body_style(style)),
+        None => TextListStyle::builtin_body_style(),
+      },
+    );
     self.other_text_style = styles
       .and_then(|styles| styles.other_style.as_deref())
       .map(TextListStyle::from_pml_other_style);
@@ -1070,10 +1087,22 @@ impl SlidePersist {
     // oox/source/ppt/slidefragmenthandler.cxx resolve graphicFrame targets
     // against the owning fragment. Cache targets here before inherited
     // master/layout shapes are cloned into another relationship scope.
+    let mut legacy_chart_defaults = None;
     for related in part.related_parts_of_type::<_, ChartPart>(package) {
+      let legacy_defaults = *legacy_chart_defaults.get_or_insert_with(|| {
+        package
+          .extended_file_properties_part()
+          .and_then(|part| part.root_element(package).ok())
+          .is_some_and(|properties| {
+            crate::render::chart::office_legacy_chart_defaults(
+              properties,
+              crate::render::chart::ChartHostApplication::Presentation,
+            )
+          })
+      });
       self.chart_resources.insert(
         related.relationship_id().to_owned(),
-        chart_resource(package, related.part())?,
+        chart_resource(package, related.part(), legacy_defaults)?,
       );
     }
     for related in part.related_parts_of_type::<_, ExtendedChartPart>(package) {
@@ -1581,6 +1610,32 @@ impl SlidePersist {
     &self,
     sub_type: Option<p::PlaceholderValues>,
   ) -> Option<&TextListStyle> {
+    // Ordinary shapes use the presentation defaults. The master otherStyle
+    // must not replace the separate color and font supplied by a:fontRef.
+    self
+      .placeholder_text_list_style(sub_type)
+      .or(self.default_text_style.as_ref())
+  }
+
+  pub(crate) fn shape_base_latin_font(
+    &self,
+    sub_type: Option<p::PlaceholderValues>,
+  ) -> Option<&'static str> {
+    // An unassigned face in a title, body or authored presentation style
+    // starts in Arial. The built-in presentation style uses the minor face.
+    (!self.is_notes
+      && (self.placeholder_text_list_style(sub_type).is_some()
+        || self
+          .default_text_style
+          .as_ref()
+          .is_some_and(|style| !style.builtin_presentation_defaults)))
+    .then_some("Arial")
+  }
+
+  fn placeholder_text_list_style(
+    &self,
+    sub_type: Option<p::PlaceholderValues>,
+  ) -> Option<&TextListStyle> {
     match sub_type {
       Some(p::PlaceholderValues::Title | p::PlaceholderValues::CenteredTitle) => {
         self.title_text_style.as_ref()
@@ -1591,31 +1646,11 @@ impl SlidePersist {
         if self.is_notes {
           self.notes_text_style.as_ref()
         } else {
-          self.body_text_style.as_ref()
+          self.body_text_style.as_deref()
         }
       }
-      Some(
-        p::PlaceholderValues::DateAndTime
-        | p::PlaceholderValues::SlideNumber
-        | p::PlaceholderValues::Footer
-        | p::PlaceholderValues::Header
-        | p::PlaceholderValues::Chart
-        | p::PlaceholderValues::Table
-        | p::PlaceholderValues::ClipArt
-        | p::PlaceholderValues::Diagram
-        | p::PlaceholderValues::Media
-        | p::PlaceholderValues::SlideImage
-        | p::PlaceholderValues::Picture,
-      )
-      | None => {
-        // LibreOffice PPTShape::addShape uses the presentation default text
-        // style for an ordinary shape that owns a text body. `otherStyle` is
-        // selected only by its no-text-body fallback, so applying it here
-        // would incorrectly override the shape's a:fontRef color.
-        self.default_text_style.as_ref()
-      }
+      _ => None,
     }
-    .or(self.default_text_style.as_ref())
   }
 
   pub(crate) fn apply_color_map_override(&mut self, override_map: &p::ColorMapOverride) {
@@ -1642,8 +1677,11 @@ impl SlidePersist {
     // createXShapes applies text styles, creates shapes, then resolves
     // connector maps. Rust keeps a drawing model instead of UNO XShapes.
     self.apply_text_styles(import);
+    let theme = import
+      .get_current_theme_ptr()
+      .map(|theme| &theme.format_scheme);
     for shape in &mut self.shapes {
-      shape.create_and_insert(import);
+      shape.create_and_insert(theme);
     }
     self.rebuild_shape_maps();
     self.create_connector_shape_connection();
@@ -2202,7 +2240,6 @@ mod tests {
     assert!(header_footer.header);
     assert!(header_footer.footer);
     assert!(header_footer.date_time);
-    assert!(HeaderFooter::default().has_visible_slot());
   }
 
   #[test]

@@ -18,8 +18,12 @@ pub(super) struct RasterAxis {
 
 impl RasterAxis {
   pub(super) fn new(position: f32, size: f32, dpi: f32) -> Option<Self> {
+    Self::from_origin(position, size, dpi, 0.0)
+  }
+
+  fn from_origin(position: f32, size: f32, dpi: f32, origin: f64) -> Option<Self> {
     const DOT: f64 = 72.0 / 600.0;
-    let left = f64::from(position);
+    let left = f64::from(position) - origin;
     let right = left + f64::from(size);
     let near = ((left / DOT).floor() - 2.0) * DOT;
     let far = ((right / DOT).ceil() + 2.0) * DOT;
@@ -30,7 +34,7 @@ impl RasterAxis {
       return None;
     }
     Some(Self {
-      near: near as f32,
+      near: (near + origin) as f32,
       span: span as f32,
       pixels: pixels as u32,
       // The bitmap encloses both endpoints, but the solid retains the ratio
@@ -40,14 +44,27 @@ impl RasterAxis {
   }
 }
 
-pub(super) fn lower(
+#[derive(Clone, Copy)]
+pub(super) enum SolidOutput {
+  Chart,
+  Worksheet(super::WorksheetChartPrint),
+  WorksheetPlot(super::WorksheetChartPrint),
+  ChartsheetKey,
+}
+
+pub(super) fn lower_in_chart(
   path: &PathItem<'static>,
   scene: &a::Scene3DType,
   shape: &a::Shape3DType,
   extrusion_color: Option<Static3dColor>,
   contour_color: Option<Static3dColor>,
   output_dpi: f32,
+  output: SolidOutput,
 ) -> Option<ImageItem> {
+  let worksheet = match output {
+    SolidOutput::Worksheet(print) | SolidOutput::WorksheetPlot(print) => Some(print),
+    _ => None,
+  };
   let mut physical = path.clone();
   if physical.commands.is_empty() {
     let (first, rest) = physical.points.split_first()?;
@@ -90,11 +107,12 @@ pub(super) fn lower(
     ));
   }
   let mut contour_color = contour_color;
-  // Outlined gradient polygons paint their pen in the cap texture. Native
-  // thick-pen controls retain the widened silhouette and do not add another
-  // line-width of independent contour around it.
+  // Outlined gradient polygons and Excel chartsheet keys retain the pen in
+  // the cap texture. The chartsheet's GFX draw uses the widened mesh without
+  // an independent tube, even when the legend key's pen is visible.
   if let Some(stroke) = &path.stroke
     && !matches!(path.fill, crate::common::Fill::Gradient(_))
+    && !matches!(output, SolidOutput::ChartsheetKey)
   {
     if solid.contour_width.is_some_and(|w| w.to_emu() > 0) {
       return None;
@@ -112,18 +130,19 @@ pub(super) fn lower(
     });
   }
   let projection = drawingml_3d::camera_projection(scene, 0.0);
-  let output = drawingml_3d::projected_output_bounds(
+  let projected = drawingml_3d::projected_output_bounds(
     projection,
     &solid,
     model_bounds.size.width.0,
     model_bounds.size.height.0,
   );
-  let left = model_bounds.origin.x.0 + output.left_pt;
-  let top = model_bounds.origin.y.0 + output.top_pt;
-  let w = output.right_pt - output.left_pt;
-  let h = output.bottom_pt - output.top_pt;
-  let mut x = RasterAxis::new(left, w, output_dpi)?;
-  let mut y = RasterAxis::new(top, h, output_dpi)?;
+  let left = model_bounds.origin.x.0 + projected.left_pt;
+  let top = model_bounds.origin.y.0 + projected.top_pt;
+  let w = projected.right_pt - projected.left_pt;
+  let h = projected.bottom_pt - projected.top_pt;
+  let [origin_x, origin_y] = worksheet.map_or([0.0; 2], |print| print.sheet_origin);
+  let mut x = RasterAxis::from_origin(left, w, output_dpi, origin_x)?;
+  let mut y = RasterAxis::from_origin(top, h, output_dpi, origin_y)?;
   // Independent Word screen-quality exports place the larger filled polygon
   // directly on its output lattice; keys and small polygons take the same
   // printer-resolution path as small bubble surfaces.
@@ -134,8 +153,8 @@ pub(super) fn lower(
     output_dpi
   };
   if printer_surface {
-    x = RasterAxis::new(left, w, dpi)?;
-    y = RasterAxis::new(top, h, dpi)?;
+    x = RasterAxis::from_origin(left, w, dpi, origin_x)?;
+    y = RasterAxis::from_origin(top, h, dpi, origin_y)?;
   }
   let (width, height) = (x.pixels, y.pixels);
   if !crate::common::drawingml_shape_raster::fixed_output_effect_raster_size_fits(width, height) {
@@ -234,29 +253,62 @@ pub(super) fn lower(
     &solid,
     options,
   );
-  let display_bounds = super::common_rect(
+  let mut display_bounds = super::common_rect(
     raster_bounds.origin.x.0,
     raster_bounds.origin.y.0,
     x.span * (1.0 - 0.5 / width as f32),
     y.span * (1.0 - 0.5 / height as f32),
   );
+  if let SolidOutput::WorksheetPlot(print) = output
+    && let Some(clip) = print.page_clip
+  {
+    super::worksheet_scene_intersection(raster_bounds, clip)?;
+    let dot = 72.0 / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+    let printer_size = ((x.span / dot).round() as u32, (y.span / dot).round() as u32);
+    if let Some((clipped, bounds)) =
+      super::clip_worksheet_scene_bitmap(&image, raster_bounds, printer_size, clip, true)
+    {
+      image = clipped;
+      display_bounds = bounds;
+    }
+  }
   // Existing Office fixed-output bitmap policy: integer twips, inclusive
   // device endpoints. Keep the 600-DPI mesh independent of this resample.
   let extent = |pt: f32| {
     (((f64::from((pt * 20.0).floor()) * f64::from(output_dpi) / 1440.0).ceil() - 1.0).max(1.0))
       as u32
   };
-  let mut output = super::chart_raster_image_with_target(
-    &image,
-    display_bounds,
-    printer_surface.then(|| {
-      (
-        extent(display_bounds.size.width.0),
-        extent(display_bounds.size.height.0),
-      )
-    }),
-    None,
-  )?;
+  let target = printer_surface.then(|| {
+    (
+      extent(display_bounds.size.width.0),
+      extent(display_bounds.size.height.0),
+    )
+  });
+  let display_bounds = worksheet.map_or(display_bounds, |print| {
+    let scale = print.scale;
+    let [left, top, width, height] = crate::units::office_image_matrix_bounds(
+      print.page_size[1],
+      display_bounds.origin.x.0 * scale,
+      print.page_size[1] - (display_bounds.origin.y.0 + display_bounds.size.height.0) * scale,
+      display_bounds.size.width.0 * scale,
+      display_bounds.size.height.0 * scale,
+    );
+    super::common_rect(left / scale, top / scale, width / scale, height / scale)
+  });
+  if worksheet.is_some() && !printer_surface {
+    // Excel exports the sector's RGB already associated with black. Keep
+    // its independent A8 mask and the chart's completed raster dimensions.
+    for pixel in image.pixels_mut() {
+      let alpha = u16::from(pixel[3]);
+      for channel in &mut pixel.0[..3] {
+        *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+      }
+    }
+    let mut output = super::chart_raster_image(&image, display_bounds)?;
+    output.content_type = Some(crate::common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE.to_owned());
+    return Some(output);
+  }
+  let mut output = super::chart_raster_image_with_target(&image, display_bounds, target, None)?;
   if printer_surface {
     output.content_type = Some("application/vnd.ooxmlsdk.wordprocessing-chart-3d+png".to_owned());
   }
@@ -333,7 +385,8 @@ mod tests {
           ..Default::default()
         }),
       };
-      let key = lower(&path, &scene, &shape, None, None, 200.0).unwrap();
+      let key =
+        lower_in_chart(&path, &scene, &shape, None, None, 200.0, SolidOutput::Chart).unwrap();
       let raw = image::load_from_memory(&key.data).unwrap();
       assert_eq!((raw.width(), raw.height()), (printer, printer));
       for (actual, native) in [

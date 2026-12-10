@@ -31,6 +31,7 @@ pub(crate) struct ControlModel {
   pub(crate) relationship_id: String,
   pub(crate) name: Option<String>,
   pub(crate) has_control_properties: bool,
+  pub(crate) print_with_sheet: Option<bool>,
   pub(crate) property_flags: usize,
   pub(crate) property_text_len: usize,
   pub(crate) anchor: Option<ObjectAnchorModel>,
@@ -88,31 +89,54 @@ impl SheetObjectCatalog {
 
   pub(crate) fn anchor_for_shape_id(&self, shape_id: u32) -> Option<&ObjectAnchorModel> {
     self
+      .ole_object_for_shape_id(shape_id)
+      .and_then(|object| object.anchor.as_ref())
+      .or_else(|| self.control_for_shape_id(shape_id)?.anchor.as_ref())
+  }
+
+  fn ole_object_for_shape_id(&self, shape_id: u32) -> Option<&OleObjectModel> {
+    self
       .ole_objects
       .iter()
       .find(|object| object.shape_id == shape_id)
-      .and_then(|object| object.anchor.as_ref())
-      .or_else(|| {
-        self
-          .controls
-          .iter()
-          .find(|control| control.shape_id == shape_id)
-          .and_then(|control| control.anchor.as_ref())
-      })
+  }
+
+  fn control_for_shape_id(&self, shape_id: u32) -> Option<&ControlModel> {
+    self
+      .controls
+      .iter()
+      .find(|control| control.shape_id == shape_id)
   }
 
   pub(crate) fn anchor_for_vml_shape(
     &self,
     shape: &super::object_resources::VmlShapeModel,
   ) -> Option<&ObjectAnchorModel> {
-    shape
-      .shape_id
-      .as_deref()
-      .into_iter()
-      .chain(shape.id.as_deref())
-      .find_map(vml_shape_numeric_id)
-      .and_then(|shape_id| self.anchor_for_shape_id(shape_id))
+    self.anchor_for_shape_id(vml_shape_id(shape)?)
   }
+
+  pub(super) fn control_for_vml_shape(
+    &self,
+    shape: &super::object_resources::VmlShapeModel,
+  ) -> Option<&ControlModel> {
+    self.control_for_shape_id(vml_shape_id(shape)?)
+  }
+
+  pub(super) fn ole_object_for_vml_shape(
+    &self,
+    shape: &super::object_resources::VmlShapeModel,
+  ) -> Option<&OleObjectModel> {
+    self.ole_object_for_shape_id(vml_shape_id(shape)?)
+  }
+}
+
+pub(super) fn vml_shape_id(shape: &super::object_resources::VmlShapeModel) -> Option<u32> {
+  shape
+    .shape_id
+    .as_deref()
+    .into_iter()
+    .chain(shape.id.as_deref())
+    .find_map(vml_shape_numeric_id)
 }
 
 fn vml_shape_numeric_id(value: &str) -> Option<u32> {
@@ -216,6 +240,8 @@ impl ControlModel {
       relationship_id: control.id.clone(),
       name: control.name.clone(),
       has_control_properties: properties.is_some(),
+      print_with_sheet: properties
+        .map(|properties| properties.print.is_none_or(|value| value.as_bool())),
       property_flags: properties.map_or(0, |properties| {
         bool_attr_count([
           properties.locked,

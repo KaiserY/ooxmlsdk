@@ -15,7 +15,10 @@ readme.workspace = true
 [dependencies]
 bitflags = { workspace = true }
 encoding_rs = { workspace = true }
+fastrand = { workspace = true }
+icu_calendar = { workspace = true }
 icu_collator = { workspace = true }
+icu_datetime = { workspace = true }
 icu_locale = { workspace = true }
 icu_properties = { workspace = true }
 libm = { workspace = true }
@@ -30,3 +33,4 @@ smallvec = { workspace = true }
 statrs = { workspace = true }
 thiserror = { workspace = true }
 winnow = { workspace = true }
+writeable = { workspace = true }

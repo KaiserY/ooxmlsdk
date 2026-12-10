@@ -1,19 +1,28 @@
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ooxmlsdk::parts::PartRef;
 use ooxmlsdk::parts::pivot_table_part::PivotTablePart;
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
+use ooxmlsdk::schemas::c::PivotSource;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
 
+use super::import::ExcelImport;
 use super::print::rendered_number_text_for_locale;
 use super::styles::BorderRecord;
 use super::styles::StylesCatalog;
 use super::styles::TableStyleRecord;
-use super::text::decode_excel_escaped_text;
+use super::text::{decode_excel_escaped_text, inline_string_text};
 use super::workbook::SharedStringModel;
-use super::worksheet::{CalcSheet, CellAddress, CellRange};
+use super::worksheet::{
+  CalcRow, CalcSheet, CellAddress, CellRange, OFFICE_WORKSHEET_FONT_DPI, worksheet_row_cells,
+};
 use crate::error::Result;
+use crate::localization::OfficeStringCatalog;
 use crate::model::{BorderStyle, RgbColor, TextStyle};
+use crate::render::chart::ClusteredColumnChart;
+use crate::text_metrics::TextMetrics;
+use crate::units::POINTS_PER_INCH;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PivotTableCatalog {
@@ -24,7 +33,7 @@ pub(crate) struct PivotTableCatalog {
 pub(crate) struct PivotTableModel {
   pub(crate) name: String,
   pub(crate) cache_id: u32,
-  pub(crate) refresh_on_load: bool,
+  pub(crate) rebuild_on_load: bool,
   pub(crate) location_reference: String,
   pub(crate) printable_location_reference: String,
   pub(crate) output_geometry: PivotOutputGeometry,
@@ -47,6 +56,12 @@ pub(crate) struct PivotTableModel {
   pub(crate) filters: usize,
   pub(crate) formats: usize,
   pub(crate) compact: bool,
+  olap_cache: bool,
+  column_field_indents: Vec<u32>,
+  column_subheading_spans: Vec<Vec<Range<u32>>>,
+  item_print_titles: bool,
+  row_field_layouts: Vec<PivotAxisFieldLayout>,
+  zero_compact_indent: bool,
   pub(crate) row_grand_totals: bool,
   pub(crate) column_grand_totals: bool,
   pub(crate) data_caption: String,
@@ -58,17 +73,20 @@ pub(crate) struct PivotTableModel {
   pub(crate) error_caption: Option<String>,
   pub(crate) show_error: bool,
   pub(crate) row_field_indexes: Vec<i32>,
+  generated_blank_row_fields: Vec<usize>,
   pub(crate) column_field_indexes: Vec<i32>,
   pub(crate) row_field_names: Vec<String>,
   pub(crate) column_field_names: Vec<String>,
   pub(crate) row_field_number_format_ids: Vec<Option<u32>>,
   pub(crate) column_field_number_format_ids: Vec<Option<u32>>,
   pub(crate) data_field_names: Vec<String>,
-  pub(crate) data_field_number_format_ids: Vec<Option<u32>>,
+  data_field_number_format_ids: Vec<Option<u32>>,
   pub(crate) data_cell_text_overrides: Vec<PivotDataCellTextOverride>,
+  pub(crate) worksheet_report: Option<WorksheetPivotReport>,
+  worksheet_refresh: HashMap<CellAddress, WorksheetPivotValue>,
   pub(crate) page_field_models: Vec<PivotPageFieldModel>,
-  pub(crate) format_models: Vec<PivotTableFormatModel>,
-  pub(crate) format_item_names: Vec<Vec<String>>,
+  format_models: Vec<PivotTableFormatModel>,
+  format_item_names: Vec<Vec<String>>,
   pub(crate) format_row_lines: Vec<PivotFormatLineData>,
   pub(crate) format_column_lines: Vec<PivotFormatLineData>,
   pub(crate) builtin_frame_ranges: Vec<PivotFrameRange>,
@@ -87,6 +105,23 @@ pub(crate) struct PivotPageFieldModel {
 pub(crate) struct PivotDataCellTextOverride {
   pub(crate) address: CellAddress,
   pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WorksheetPivotReport {
+  pub(crate) range: CellRange,
+  pub(crate) data_start: CellAddress,
+  pub(crate) row_field: String,
+  pub(crate) data_source_field: String,
+  pub(crate) grand_total_row: Option<u32>,
+  autofit_columns: bool,
+  row_header_dropdown: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum WorksheetPivotValue {
+  Caption(String),
+  Number(f64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,29 +147,23 @@ pub(crate) struct PivotOutputGeometry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PivotTableFormatModel {
-  pub(crate) format_id: Option<u32>,
-  pub(crate) kind: PivotTableFormatKind,
-  pub(crate) data_only: bool,
-  pub(crate) label_only: bool,
-  pub(crate) outline: bool,
-  pub(crate) field_position: Option<u32>,
-  pub(crate) selections: Vec<PivotTableFormatSelection>,
+struct PivotTableFormatModel {
+  format_id: u32,
+  kind: PivotTableFormatKind,
+  selections: Vec<PivotTableFormatSelection>,
+  selection_count: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum PivotTableFormatKind {
-  #[default]
-  None,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PivotTableFormatKind {
   Data,
   Label,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PivotTableFormatSelection {
-  pub(crate) selected: bool,
-  pub(crate) field: u32,
-  pub(crate) item_indexes: Vec<u32>,
+struct PivotTableFormatSelection {
+  dimension: i32,
+  item_indexes: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,9 +172,27 @@ pub(crate) struct PivotBuiltinCellStyle {
   pub(crate) text_color: Option<RgbColor>,
   pub(crate) bold: bool,
   pub(crate) left_align: bool,
-  pub(crate) indent_level: u32,
+  pub(crate) cached_report: bool,
+  indent_level: u32,
+  pub(crate) olap_report: bool,
+  zero_compact_indent: bool,
+  pub(crate) cached_indent: Option<CachedPivotIndent>,
   pub(crate) borders: BorderRecord,
+  pub(crate) border_precedence: Option<PivotBorderPrecedence>,
   differential_format_ids: [Option<u32>; 28],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CachedPivotIndent {
+  NoDrill,
+  Drill,
+  WideDrill,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PivotBorderPrecedence {
+  pub(crate) table_start: CellAddress,
+  pub(crate) sides: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,40 +203,53 @@ pub(crate) struct PivotRenderGeometry {
   pub(crate) data_start: CellAddress,
 }
 
+impl PivotRenderGeometry {
+  fn page_field_column(self, page_fields: usize, column_offset: u32) -> Option<CellRange> {
+    let last_row_offset = u32::try_from(page_fields.checked_sub(1)?).unwrap_or(u32::MAX);
+    let start = CellAddress {
+      col: self.whole_range.start.col + column_offset,
+      row: self.whole_range.start.row,
+    };
+    Some(CellRange::new(
+      start,
+      CellAddress {
+        row: start.row.saturating_add(last_row_offset),
+        ..start
+      },
+    ))
+  }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PivotFormatLineData {
   line: u32,
   position: u32,
   field_position: usize,
   indent_level: u32,
+  grand_total: bool,
   fields: Vec<PivotFormatFieldData>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct PivotRowFieldLayout {
-  column_offset: u32,
-  indent_level: u32,
+struct PivotAxisFieldLayout {
+  offset: u32,
+  packed_levels: u32,
+  show_drill: bool,
+}
+
+impl PivotAxisFieldLayout {
+  fn indent_level(self) -> u32 {
+    self.packed_levels + u32::from(self.show_drill)
+  }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PivotFormatFieldData {
   dimension: i32,
-  name: String,
   index: i32,
-  is_set: bool,
   is_member: bool,
   subtotal: bool,
-  grand_total: bool,
   continues: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PivotFormatOutputField {
-  dimension: i32,
-  name: String,
-  index: i32,
-  matches_all: bool,
-  set: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,13 +257,6 @@ pub(crate) struct PivotFrameRange {
   range: CellRange,
   horizontal_inner: bool,
   field_frame: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PivotFormatLineMatch {
-  Exact,
-  Maybe,
-  None,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -265,20 +318,36 @@ impl PartialEq for PivotCacheItemValue {
 
 impl Eq for PivotCacheItemValue {}
 
-pub(crate) fn pivot_format_id_for_address(sheet: &CalcSheet, address: CellAddress) -> Option<u32> {
+pub(crate) fn rebuilt_pivot_format_id_for_address(
+  sheet: &CalcSheet,
+  address: CellAddress,
+) -> Option<u32> {
   let mut format_id = None;
   for pivot in &sheet.resources.pivot_tables.tables {
-    if !pivot_render_geometry(pivot).table_range.contains(address) {
+    let geometry = &pivot.output_geometry;
+    if pivot.format_models.is_empty() || !geometry.table_range.contains(address) {
       continue;
     }
+    let kind = if geometry.result_range.contains(address) {
+      PivotTableFormatKind::Data
+    } else {
+      PivotTableFormatKind::Label
+    };
+    let row_line = pivot_format_axis_line_at(
+      &pivot.format_row_lines,
+      geometry.data_start.row,
+      address.row,
+    );
+    let column_line = pivot_format_axis_line_at(
+      &pivot.format_column_lines,
+      geometry.data_start.col,
+      address.col,
+    );
     for format in &pivot.format_models {
-      if !pivot_format_kind_contains_address(pivot, format.kind, address)
-        || !pivot_format_selection_matches(sheet, pivot, format, address)
+      if format.kind == kind
+        && pivot_format_selection_matches(pivot, format, address, row_line, column_line)
       {
-        continue;
-      }
-      if let Some(id) = format.format_id {
-        format_id = Some(id);
+        format_id = Some(format.format_id);
       }
     }
   }
@@ -294,17 +363,107 @@ pub(crate) fn pivot_table_contains_address(sheet: &CalcSheet, address: CellAddre
     .any(|pivot| pivot_render_geometry(pivot).table_range.contains(address))
 }
 
-pub(crate) fn pivot_builtin_style_for_address(
-  sheet: &CalcSheet,
-  styles: &StylesCatalog,
-  address: CellAddress,
-) -> PivotBuiltinCellStyle {
-  let Some(pivot) = sheet
+pub(super) fn chart_pivot_table<'book, 'chart>(
+  import: &'book ExcelImport,
+  source: &'chart PivotSource,
+) -> Option<(&'book PivotTableModel, &'chart str)> {
+  let (sheet_reference, table_name) = source.pivot_table_name.rsplit_once('!')?;
+  let (workbook, sheet_name) = sheet_reference
+    .trim_matches('\'')
+    .strip_prefix('[')?
+    .split_once(']')?;
+  let sheet_name = sheet_name.replace("''", "'");
+  let table = import
+    .sheets
+    .iter()
+    .find(|sheet| sheet.name.eq_ignore_ascii_case(&sheet_name))?
     .resources
     .pivot_tables
     .tables
     .iter()
-    .find(|pivot| pivot_render_geometry(pivot).whole_range.contains(address))
+    .find(|table| table.name.eq_ignore_ascii_case(table_name))?;
+  Some((table, workbook))
+}
+
+pub(super) fn pivot_chart_has_no_assigned_fields(
+  import: &ExcelImport,
+  source: &PivotSource,
+) -> bool {
+  // Excel resolves the local table even after the workbook has been renamed.
+  // Assigning a report filter alone suppresses the empty chart instructions.
+  chart_pivot_table(import, source).is_some_and(|(pivot, _)| {
+    pivot.row_fields == 0
+      && pivot.column_fields == 0
+      && pivot.page_fields == 0
+      && pivot.data_fields == 0
+  })
+}
+
+pub(super) fn localize_pivot_chart_empty_members(
+  import: &ExcelImport,
+  chart: &mut ClusteredColumnChart<'_>,
+  chart_language: Option<&str>,
+) {
+  let stored = OfficeStringCatalog::for_ui_language(chart_language).excel_pivot_blank();
+  let localized = OfficeStringCatalog::for_ui_language(Some(import.styles.output_ui_language()))
+    .excel_pivot_blank();
+  if stored == localized {
+    return;
+  }
+  let Some((hierarchy, source)) = chart.category_hierarchy.as_mut().zip(chart.pivot_source) else {
+    return;
+  };
+  let Some((pivot, workbook)) = chart_pivot_table(import, source) else {
+    return;
+  };
+  if import
+    .source_file_name
+    .as_deref()
+    .and_then(|name| name.rsplit(['/', '\\']).next())
+    .is_some_and(|name| !name.eq_ignore_ascii_case(workbook))
+  {
+    return;
+  }
+  let level_count = hierarchy.levels.len();
+  if level_count != pivot.row_field_indexes.len() {
+    return;
+  }
+  // The chart cache stores leaf-first levels. The PivotTable's row fields
+  // are ordered from the outer heading to its innermost member.
+  let mut leaf_changed = false;
+  for field in &pivot.generated_blank_row_fields {
+    let level = level_count - 1 - field;
+    for group in &mut hierarchy.levels[level].groups {
+      if group.text == stored {
+        localized.clone_into(&mut group.text);
+        leaf_changed |= level == 0;
+      }
+    }
+  }
+  if leaf_changed {
+    chart.categories = hierarchy.expanded_level(0);
+  }
+}
+
+pub(crate) fn pivot_builtin_style_for_address(
+  sheet: &CalcSheet,
+  styles: &StylesCatalog,
+  address: CellAddress,
+  title_field: Option<PivotPrintTitleField>,
+) -> PivotBuiltinCellStyle {
+  let Some((pivot, geometry)) = sheet
+    .resources
+    .pivot_tables
+    .tables
+    .iter()
+    .map(|pivot| (pivot, pivot_render_geometry(pivot)))
+    .find(|(pivot, geometry)| {
+      // A page-field value can extend past a one-column report body.
+      geometry.whole_range.contains(address)
+        || geometry
+          .page_field_column(pivot.page_fields, 1)
+          .is_some_and(|range| range.contains(address))
+    })
   else {
     return PivotBuiltinCellStyle::default();
   };
@@ -319,18 +478,19 @@ pub(crate) fn pivot_builtin_style_for_address(
     // however, still has styled filter labels/values.
     return PivotBuiltinCellStyle::default();
   }
-  let geometry = pivot_render_geometry(pivot);
   let mut style =
     pivot_named_style_for_address(pivot, styles, geometry, address).unwrap_or_else(|| {
-      if pivot.refresh_on_load {
+      if pivot.rebuild_on_load {
         pivot_fallback_style_for_address(pivot, geometry, address)
       } else {
-        // A non-refreshing PivotTable is already materialized in the worksheet.
-        // Keep those persisted cell styles and layer only an explicitly named
-        // table style or the PivotTable's differential formats on top of them.
+        // The cached report carries the worksheet's persisted cell styles.
         PivotBuiltinCellStyle::default()
       }
     });
+  let inside_report = geometry.table_range.contains(address);
+  style.olap_report = pivot.olap_cache && inside_report;
+  style.cached_report = !pivot.rebuild_on_load && inside_report;
+  let repeated_row_field = title_field.and_then(PivotPrintTitleField::row);
   if pivot.data_fields > 0
     && pivot.style_name.as_deref() == Some("PivotStyleLight16")
     && pivot_grand_total_row_at_address(pivot, geometry, address)
@@ -340,17 +500,216 @@ pub(crate) fn pivot_builtin_style_for_address(
     // that bold result layer.
     style.bold = true;
   }
-  style.left_align |= pivot_label_line_at_address(pivot, geometry, address);
-  style.indent_level = pivot_label_indent_level_at_address(pivot, geometry, address);
+  if pivot.rebuild_on_load
+    || pivot.style_name.is_some()
+    || pivot.olap_cache
+    || title_field.is_some()
+  {
+    style.left_align |=
+      title_field.is_some() || pivot_label_line_at_address(pivot, geometry, address);
+    style.indent_level = repeated_row_field
+      .and_then(|field| pivot.row_field_layouts.get(field))
+      .map(|layout| layout.indent_level())
+      .unwrap_or_else(|| pivot_label_indent_level_at_address(pivot, geometry, address));
+    style.zero_compact_indent =
+      styles.has_explicit_ui_language() && pivot.zero_compact_indent && style.indent_level > 0;
+  }
+  style.cached_indent = match title_field {
+    Some(PivotPrintTitleField::Column(level)) => {
+      cached_pivot_column_indent(pivot, geometry, address, Some(level))
+    }
+    _ => cached_pivot_row_indent(pivot, geometry, address, repeated_row_field)
+      .or_else(|| cached_pivot_column_indent(pivot, geometry, address, None)),
+  };
   style
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PivotPrintTitleField {
+  Row(usize),
+  Column(usize),
+}
+
+impl PivotPrintTitleField {
+  pub(crate) fn row(self) -> Option<usize> {
+    match self {
+      Self::Row(level) => Some(level),
+      Self::Column(_) => None,
+    }
+  }
+}
+
+pub(crate) struct PivotItemPrintTitle {
+  pub(crate) source: CellAddress,
+  pub(crate) target: CellAddress,
+  pub(crate) field: PivotPrintTitleField,
+}
+
+pub(crate) fn pivot_item_print_titles(
+  sheet: &CalcSheet,
+  area: CellRange,
+) -> Vec<PivotItemPrintTitle> {
+  let mut titles = Vec::new();
+  for pivot in &sheet.resources.pivot_tables.tables {
+    if !pivot.item_print_titles {
+      continue;
+    }
+    let geometry = pivot_render_geometry(pivot);
+    if !geometry.table_range.intersects(area) {
+      continue;
+    }
+    if area.start.row > geometry.data_start.row
+      && area.start.row <= geometry.table_range.end.row
+      && sheet.row_height_pt(area.start.row) > 0.0
+    {
+      let row = area.start.row;
+      let index = (row - geometry.data_start.row) as usize;
+      let label_end = pivot
+        .format_row_lines
+        .get(index)
+        .and_then(|line| pivot.row_field_layouts.get(line.field_position))
+        .map_or(geometry.data_start.col, |layout| {
+          geometry.table_range.start.col.saturating_add(layout.offset)
+        });
+      // A packed column shows the deepest active caption before a break.
+      // Starting with the deepest field also leaves a new label's column
+      // to the data already printed on this row.
+      let mut previous_column = None;
+      for (level, previous) in repeated_pivot_members(&pivot.format_row_lines, index).rev() {
+        let Some(layout) = pivot.row_field_layouts.get(level) else {
+          continue;
+        };
+        let col = geometry.table_range.start.col.saturating_add(layout.offset);
+        let target = CellAddress { col, row };
+        if previous_column == Some(col)
+          || col >= label_end.min(geometry.data_start.col)
+          || !area.contains(target)
+          || sheet.column_width_pt(col) <= 0.0
+        {
+          continue;
+        }
+        previous_column = Some(col);
+        let source = CellAddress {
+          col,
+          row: pivot_shifted_axis_line(
+            previous.line,
+            pivot.output_geometry.data_start.row,
+            geometry.data_start.row,
+          ),
+        };
+        titles.push(PivotItemPrintTitle {
+          source,
+          target,
+          field: PivotPrintTitleField::Row(level),
+        });
+      }
+    }
+    if area.start.col > geometry.data_start.col
+      && let Some(col) = (area.start.col..=area.end.col.min(geometry.table_range.end.col))
+        .find(|&col| sheet.column_width_pt(col) > 0.0)
+    {
+      let index = (col - geometry.data_start.col) as usize;
+      for (level, previous) in repeated_pivot_members(&pivot.format_column_lines, index) {
+        let row = pivot_column_header_start(pivot, geometry) + level as u32;
+        let target = CellAddress { row, col };
+        if area.contains(target) && geometry.table_range.contains(target) {
+          let source = CellAddress {
+            row,
+            col: pivot_shifted_axis_line(
+              previous.line,
+              pivot.output_geometry.data_start.col,
+              geometry.data_start.col,
+            ),
+          };
+          titles.push(PivotItemPrintTitle {
+            source,
+            target,
+            field: PivotPrintTitleField::Column(level),
+          });
+        }
+      }
+    }
+  }
+  titles
+}
+
+fn repeated_pivot_members(
+  lines: &[PivotFormatLineData],
+  index: usize,
+) -> impl DoubleEndedIterator<Item = (usize, &PivotFormatLineData)> {
+  let level_count = lines.get(index).map_or(0, |line| line.field_position);
+  (0..level_count).filter_map(move |level| {
+    lines[..index]
+      .iter()
+      .rev()
+      .find(|line| {
+        line
+          .fields
+          .get(level)
+          .is_some_and(|field| field.is_member && !field.subtotal)
+      })
+      .map(|line| (level, line))
+  })
+}
+
+fn pivot_column_header_start(pivot: &PivotTableModel, geometry: PivotRenderGeometry) -> u32 {
+  geometry
+    .data_start
+    .row
+    .saturating_sub(pivot.column_field_indexes.len() as u32)
+}
+
 impl PivotBuiltinCellStyle {
-  pub(crate) fn text_indent_pt(self) -> f32 {
-    // sc/source/core/data/dpoutput.cxx::ScDPOutput::outputRowHeader reserves
-    // 13 logical screen pixels for every packed row-field level and for the
-    // expand/collapse affordance on a non-terminal field.
-    self.indent_level as f32 * 13.0 * crate::units::POINTS_PER_CSS_PIXEL
+  pub(crate) fn preserves_saved_alignment(&self) -> bool {
+    // A stored column label with a drillable hierarchy still uses the
+    // header's report-owned placement. Terminal labels retain their XF.
+    self.cached_report && self.indent_level == 0
+  }
+
+  pub(crate) fn has_paint(self) -> bool {
+    self.fill.is_some()
+      || self.borders.left.is_some()
+      || self.borders.right.is_some()
+      || self.borders.top.is_some()
+      || self.borders.bottom.is_some()
+  }
+
+  pub(crate) fn alignment_indent_increment_pt(
+    self,
+    normal_increment_pt: f32,
+    font_size_pt: f32,
+  ) -> f32 {
+    if self.zero_compact_indent {
+      // With a visible drill indentation and an explicit zero compact
+      // increment, Excel includes an extra font-sized spacing allowance plus
+      // two device dots per authored indent. Arial and SimSun size controls
+      // separate this allowance from the Normal font's three-space advance.
+      normal_increment_pt
+        + crate::units::quantize_points_to_office_print_grid(font_size_pt * 0.28)
+        + 2.0 * crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI
+    } else {
+      normal_increment_pt
+    }
+  }
+
+  pub(crate) fn text_indent_pt(self, font_size_pt: f32, scale: f32) -> f32 {
+    use crate::units;
+
+    if self.indent_level == 0 {
+      return 0.0;
+    }
+    if self.olap_report {
+      // The legacy OLAP indicator keeps its slot with printDrill disabled.
+      // Native 8/11/14pt controls reserve 60/80/100 unscaled printer dots.
+      let screen_em = (font_size_pt / units::POINTS_PER_CSS_PIXEL).round();
+      let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+      units::quantize_points_to_office_print_grid(
+        self.indent_level as f32 * (screen_em + 1.0) * 5.0 * dot * scale,
+      )
+    } else {
+      // DataPilot spaces packed field levels by 13 logical screen pixels.
+      self.indent_level as f32 * 13.0 * units::POINTS_PER_CSS_PIXEL * scale
+    }
   }
 }
 
@@ -379,11 +738,9 @@ pub(crate) fn pivot_print_address(sheet: &CalcSheet, address: CellAddress) -> Op
     if !location.contains(address) {
       continue;
     }
-    if !pivot.refresh_on_load {
-      // The worksheet cells are Excel's last materialized PivotTable report.
-      // Workbooks.Open followed by ExportAsFixedFormat preserves those cells
-      // unless refreshOnLoad is true; moving them to a reconstructed
-      // DataPilot geometry drops captions and changes column widths.
+    if !pivot.rebuild_on_load {
+      // Cached output keeps the worksheet's materialized report in its
+      // original geometry, including the label and style regions.
       return Some(address);
     }
     let mut print_address = address;
@@ -472,7 +829,7 @@ const PIVOT_STYLE_PRECEDENCE: [x::TableStyleValues; 28] = [
 ];
 
 pub(crate) fn pivot_render_geometry(pivot: &PivotTableModel) -> PivotRenderGeometry {
-  if pivot.refresh_on_load {
+  if pivot.rebuild_on_load {
     return PivotRenderGeometry {
       whole_range: pivot.output_geometry.whole_range,
       table_range: pivot.output_geometry.table_range,
@@ -502,45 +859,94 @@ pub(crate) fn pivot_render_geometry(pivot: &PivotTableModel) -> PivotRenderGeome
   }
 }
 
-fn pivot_named_style_for_address(
+impl PivotTableModel {
+  pub(super) fn data_number_format_id(&self, address: CellAddress) -> Option<u32> {
+    let geometry = pivot_render_geometry(self);
+    if !self.rebuild_on_load || !geometry.result_range.contains(address) {
+      return None;
+    }
+    let formats = &self.data_field_number_format_ids;
+    let last_field = formats.len().checked_sub(1)?;
+    if last_field == 0 || self.data_layout_axis == PivotDataLayoutAxis::Hidden {
+      return formats[0];
+    }
+    let (lines, start, position) = match self.data_layout_axis {
+      PivotDataLayoutAxis::Rows => (&self.format_row_lines, geometry.data_start.row, address.row),
+      PivotDataLayoutAxis::Columns | PivotDataLayoutAxis::Hidden => (
+        &self.format_column_lines,
+        geometry.data_start.col,
+        address.col,
+      ),
+    };
+    // The values field can repeat for every group and grand total. The saved
+    // axis items carry its measure index even when those columns are split
+    // across printed pages.
+    let index = (self.data_fields == formats.len())
+      .then(|| pivot_format_axis_line_at(lines, start, position))
+      .flatten()
+      .and_then(|line| {
+        line
+          .fields
+          .iter()
+          .find(|field| field.dimension == PIVOT_FORMAT_DATA_DIMENSION)
+      })
+      .and_then(|field| usize::try_from(field.index).ok())
+      .unwrap_or_else(|| (position.saturating_sub(start) as usize).min(last_field));
+    formats.get(index).copied().flatten()
+  }
+}
+
+pub(crate) fn pivot_named_style_for_address(
   pivot: &PivotTableModel,
   styles: &StylesCatalog,
   geometry: PivotRenderGeometry,
   address: CellAddress,
 ) -> Option<PivotBuiltinCellStyle> {
   let name = pivot.style_name.as_deref()?;
+  let mut result = PivotBuiltinCellStyle {
+    border_precedence: Some(PivotBorderPrecedence {
+      table_start: geometry.table_range.start,
+      sides: [0; 4],
+    }),
+    ..PivotBuiltinCellStyle::default()
+  };
   if let Some(custom) = styles.table_style(name) {
-    return Some(custom_pivot_style_for_address(
-      pivot, styles, custom, geometry, address,
-    ));
+    apply_custom_pivot_style(&mut result, pivot, styles, custom, geometry, address);
+    return Some(result);
   }
   let preset = super::pivot_style::PresetPivotStyle::from_name(name)?;
-  let mut result = PivotBuiltinCellStyle::default();
-  for element_type in PIVOT_STYLE_PRECEDENCE {
+  for (index, element_type) in PIVOT_STYLE_PRECEDENCE.into_iter().enumerate() {
+    let Some(differential) = preset.differential(element_type) else {
+      continue;
+    };
     let Some(region) =
       pivot_style_element_region(pivot, geometry, address, element_type, (1, 1), (1, 1))
     else {
       continue;
     };
-    let Some(differential) = preset.differential(element_type) else {
-      continue;
-    };
-    merge_preset_pivot_differential(&mut result, styles, differential, region, address);
+    merge_preset_pivot_differential(
+      &mut result,
+      styles,
+      differential,
+      region,
+      address,
+      pivot_style_border_priority(element_type, index),
+    );
   }
   Some(result)
 }
 
-fn custom_pivot_style_for_address(
+fn apply_custom_pivot_style(
+  result: &mut PivotBuiltinCellStyle,
   pivot: &PivotTableModel,
   styles: &StylesCatalog,
   style: &TableStyleRecord,
   geometry: PivotRenderGeometry,
   address: CellAddress,
-) -> PivotBuiltinCellStyle {
+) {
   let row_stripes = pivot_style_stripe_sizes(style, true);
   let column_stripes = pivot_style_stripe_sizes(style, false);
-  let mut result = PivotBuiltinCellStyle::default();
-  for element_type in PIVOT_STYLE_PRECEDENCE {
+  for (index, element_type) in PIVOT_STYLE_PRECEDENCE.into_iter().enumerate() {
     let Some(element) = style
       .elements
       .iter()
@@ -561,9 +967,25 @@ fn custom_pivot_style_for_address(
     let Some(format_id) = element.format_id else {
       continue;
     };
-    merge_custom_pivot_differential(&mut result, styles, format_id, region, address);
+    merge_custom_pivot_differential(
+      result,
+      styles,
+      format_id,
+      region,
+      address,
+      pivot_style_border_priority(element_type, index),
+    );
   }
-  result
+}
+
+fn pivot_style_border_priority(element_type: x::TableStyleValues, index: usize) -> u8 {
+  if element_type == x::TableStyleValues::TotalRow {
+    // Excel lets the grand total's rule cover a coincident subtotal rule,
+    // even when the subtotal's border is thicker or darker.
+    u8::MAX - 1
+  } else {
+    index as u8 + 1
+  }
 }
 
 fn pivot_style_stripe_sizes(style: &TableStyleRecord, rows: bool) -> (u32, u32) {
@@ -639,34 +1061,22 @@ fn pivot_style_element_region(
       },
     )
   });
-  let page_field_rows = u32::try_from(pivot.page_fields.saturating_sub(1)).unwrap_or(u32::MAX);
+  let row_stripe_body = CellRange::new(
+    CellAddress {
+      col: table.start.col,
+      ..geometry.result_range.start
+    },
+    geometry.result_range.end,
+  );
   let region = match element_type {
-    x::TableStyleValues::WholeTable => Some(geometry.whole_range),
-    x::TableStyleValues::PageFieldLabels if pivot.page_fields > 0 => Some(CellRange::new(
-      geometry.whole_range.start,
-      CellAddress {
-        col: geometry.whole_range.start.col,
-        row: geometry
-          .whole_range
-          .start
-          .row
-          .saturating_add(page_field_rows),
-      },
-    )),
-    x::TableStyleValues::PageFieldValues if pivot.page_fields > 0 => Some(CellRange::new(
-      CellAddress {
-        col: geometry.whole_range.start.col + 1,
-        row: geometry.whole_range.start.row,
-      },
-      CellAddress {
-        col: geometry.whole_range.start.col + 1,
-        row: geometry
-          .whole_range
-          .start
-          .row
-          .saturating_add(page_field_rows),
-      },
-    )),
+    x::TableStyleValues::WholeTable if table.contains(address) => Some(table),
+    x::TableStyleValues::WholeTable => {
+      let labels = geometry.page_field_column(pivot.page_fields, 0)?;
+      let values = geometry.page_field_column(pivot.page_fields, 1)?;
+      Some(CellRange::new(labels.start, values.end))
+    }
+    x::TableStyleValues::PageFieldLabels => geometry.page_field_column(pivot.page_fields, 0),
+    x::TableStyleValues::PageFieldValues => geometry.page_field_column(pivot.page_fields, 1),
     x::TableStyleValues::FirstColumnStripe if pivot.style_show_column_stripes => {
       pivot_stripe_region(geometry.result_range, address, false, true, column_stripes)
     }
@@ -674,10 +1084,10 @@ fn pivot_style_element_region(
       pivot_stripe_region(geometry.result_range, address, false, false, column_stripes)
     }
     x::TableStyleValues::FirstRowStripe if pivot.style_show_row_stripes => {
-      pivot_stripe_region(geometry.result_range, address, true, true, row_stripes)
+      pivot_stripe_region(row_stripe_body, address, true, true, row_stripes)
     }
     x::TableStyleValues::SecondRowStripe if pivot.style_show_row_stripes => {
-      pivot_stripe_region(geometry.result_range, address, true, false, row_stripes)
+      pivot_stripe_region(row_stripe_body, address, true, false, row_stripes)
     }
     x::TableStyleValues::LastColumn
       if pivot.style_show_last_column && pivot.column_grand_totals =>
@@ -686,15 +1096,34 @@ fn pivot_style_element_region(
     }
     x::TableStyleValues::FirstColumn if pivot.style_show_row_headers => row_labels,
     x::TableStyleValues::HeaderRow if pivot.style_show_column_headers => header,
-    x::TableStyleValues::TotalRow if pivot.row_grand_totals => Some(single_row(table.end.row)),
+    x::TableStyleValues::TotalRow if pivot.row_grand_totals => {
+      // The saved row items identify explicit totals, and a single measure
+      // can also occupy the implicit total row of a column-only report.
+      if pivot.row_fields > 0 && (pivot.rebuild_on_load || pivot.format_row_lines.is_empty()) {
+        Some(single_row(table.end.row))
+      } else {
+        pivot_grand_total_row_at_address(pivot, geometry, address).then(|| single_row(address.row))
+      }
+    }
     x::TableStyleValues::FirstHeaderCell
       if pivot.style_show_row_headers && pivot.style_show_column_headers =>
     {
-      pivot_range_intersection(row_labels?, header?)
+      let mut corner = header?;
+      // The bottom header row holds the field captions. The corner element
+      // covers the row-label columns above those captions.
+      if corner.start.row == corner.end.row {
+        return None;
+      }
+      corner.end.row -= 1;
+      pivot_range_intersection(row_labels?, corner)
     }
     x::TableStyleValues::FirstSubtotalColumn
     | x::TableStyleValues::SecondSubtotalColumn
-    | x::TableStyleValues::ThirdSubtotalColumn => {
+    | x::TableStyleValues::ThirdSubtotalColumn
+      if pivot.data_fields > 0 =>
+    {
+      // A label-only report can have subtotal captions without any
+      // aggregate values to which the subtotal-column style applies.
       let level = pivot_style_level(element_type);
       pivot_column_style_line(pivot, geometry, address, true, level).map(single_column)
     }
@@ -712,7 +1141,9 @@ fn pivot_style_element_region(
     }
     x::TableStyleValues::FirstRowSubheading
     | x::TableStyleValues::SecondRowSubheading
-    | x::TableStyleValues::ThirdRowSubheading => {
+    | x::TableStyleValues::ThirdRowSubheading
+      if pivot.style_show_row_headers =>
+    {
       let level = pivot_style_level(element_type);
       pivot_row_subheading_cell(pivot, geometry, address, level)
     }
@@ -813,15 +1244,13 @@ fn pivot_row_style_line(
   subtotal: bool,
   style_level: usize,
 ) -> Option<u32> {
-  pivot.format_row_lines.iter().find_map(|line| {
-    let rendered = pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.row,
-      geometry.data_start.row,
-    );
-    (rendered == address.row && pivot_format_line_style_level(line, subtotal) == Some(style_level))
-      .then_some(rendered)
-  })
+  let line = pivot_format_axis_line_at(
+    &pivot.format_row_lines,
+    geometry.data_start.row,
+    address.row,
+  )?;
+  (pivot_format_line_style_position(line, subtotal).map(|level| level.min(2)) == Some(style_level))
+    .then_some(address.row)
 }
 
 fn pivot_column_style_line(
@@ -831,15 +1260,13 @@ fn pivot_column_style_line(
   subtotal: bool,
   style_level: usize,
 ) -> Option<u32> {
-  pivot.format_column_lines.iter().find_map(|line| {
-    let rendered = pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.col,
-      geometry.data_start.col,
-    );
-    (rendered == address.col && pivot_format_line_style_level(line, subtotal) == Some(style_level))
-      .then_some(rendered)
-  })
+  let line = pivot_format_axis_line_at(
+    &pivot.format_column_lines,
+    geometry.data_start.col,
+    address.col,
+  )?;
+  (pivot_format_line_style_position(line, subtotal).map(|level| level.min(2)) == Some(style_level))
+    .then_some(address.col)
 }
 
 fn pivot_row_subheading_cell(
@@ -848,38 +1275,40 @@ fn pivot_row_subheading_cell(
   address: CellAddress,
   style_level: usize,
 ) -> Option<CellRange> {
-  pivot.format_row_lines.iter().find_map(|line| {
-    let row = pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.row,
-      geometry.data_start.row,
-    );
-    let col = pivot_shifted_axis_line(
-      line.position,
-      pivot.output_geometry.table_start.col,
-      geometry.table_range.start.col,
-    );
-    if row != address.row || pivot_format_line_style_level(line, false) != Some(style_level) {
-      return None;
-    }
-    let nested_block_heading = line
-      .fields
-      .iter()
-      .skip(line.field_position.saturating_add(1))
-      .all(|field| field.continues);
-    let region = if nested_block_heading {
-      CellRange::new(
-        CellAddress { col, row },
-        CellAddress {
-          col: geometry.table_range.end.col,
-          row,
-        },
-      )
-    } else {
-      CellRange::single(CellAddress { col, row })
-    };
-    region.contains(address).then_some(region)
-  })
+  let line = pivot_format_axis_line_at(
+    &pivot.format_row_lines,
+    geometry.data_start.row,
+    address.row,
+  )?;
+  let level = pivot_format_line_style_position(line, false)?;
+  // Excel uses the first row subheading for the outermost field and
+  // alternates the second and third styles for deeper group headings.
+  if (if level == 0 { 0 } else { 1 + (level - 1) % 2 }) != style_level {
+    return None;
+  }
+  let row = address.row;
+  let col = pivot_shifted_axis_line(
+    line.position,
+    pivot.output_geometry.table_start.col,
+    geometry.table_range.start.col,
+  );
+  let nested_block_heading = line
+    .fields
+    .iter()
+    .skip(line.field_position.saturating_add(1))
+    .all(|field| field.continues);
+  let region = if nested_block_heading {
+    CellRange::new(
+      CellAddress { col, row },
+      CellAddress {
+        col: geometry.table_range.end.col,
+        row,
+      },
+    )
+  } else {
+    CellRange::single(CellAddress { col, row })
+  };
+  region.contains(address).then_some(region)
 }
 
 fn pivot_column_subheading_cell(
@@ -888,41 +1317,93 @@ fn pivot_column_subheading_cell(
   address: CellAddress,
   style_level: usize,
 ) -> Option<CellRange> {
-  pivot.format_column_lines.iter().find_map(|line| {
-    let col = pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.col,
-      geometry.data_start.col,
-    );
-    let row = pivot_shifted_axis_line(
-      line.position,
-      pivot.output_geometry.table_start.row,
-      geometry.table_range.start.row,
-    );
-    if col != address.col || pivot_format_line_style_level(line, false) != Some(style_level) {
-      return None;
-    }
-    let nested_block_heading = line
-      .fields
-      .iter()
-      .skip(line.field_position.saturating_add(1))
-      .all(|field| field.continues);
-    let region = if nested_block_heading {
-      CellRange::new(
-        CellAddress { col, row },
-        CellAddress {
-          col,
-          row: geometry.table_range.end.row,
-        },
-      )
-    } else {
-      CellRange::single(CellAddress { col, row })
-    };
-    region.contains(address).then_some(region)
-  })
+  if !pivot.column_subheading_spans.is_empty() {
+    return cached_column_subheading_span(pivot, geometry, address, style_level);
+  }
+  let line = pivot_format_axis_line_at(
+    &pivot.format_column_lines,
+    geometry.data_start.col,
+    address.col,
+  )?;
+  if pivot_format_line_style_position(line, false).map(|level| level.min(2)) != Some(style_level) {
+    return None;
+  }
+  let col = address.col;
+  let row = pivot_shifted_axis_line(
+    line.position,
+    pivot.output_geometry.table_start.row,
+    geometry.table_range.start.row,
+  );
+  let nested_block_heading = line
+    .fields
+    .iter()
+    .skip(line.field_position.saturating_add(1))
+    .all(|field| field.continues);
+  let region = if nested_block_heading {
+    CellRange::new(
+      CellAddress { col, row },
+      CellAddress {
+        col,
+        row: geometry.table_range.end.row,
+      },
+    )
+  } else {
+    CellRange::single(CellAddress { col, row })
+  };
+  region.contains(address).then_some(region)
 }
 
-fn pivot_format_line_style_level(line: &PivotFormatLineData, subtotal: bool) -> Option<usize> {
+fn cached_column_subheading_span(
+  pivot: &PivotTableModel,
+  geometry: PivotRenderGeometry,
+  address: CellAddress,
+  style_level: usize,
+) -> Option<CellRange> {
+  let level = address
+    .row
+    .checked_sub(pivot_column_header_start(pivot, geometry))? as usize;
+  if level.min(2) != style_level || !geometry.table_range.contains(address) {
+    return None;
+  }
+  let column = address.col.checked_sub(geometry.data_start.col)?;
+  let spans = pivot.column_subheading_spans.get(level)?;
+  let span = spans
+    .get(spans.partition_point(|span| span.end <= column))
+    .filter(|span| span.contains(&column))?;
+  Some(CellRange::new(
+    CellAddress {
+      col: geometry.data_start.col + span.start,
+      row: address.row,
+    },
+    CellAddress {
+      col: (geometry.data_start.col + span.end - 1).min(geometry.table_range.end.col),
+      row: address.row,
+    },
+  ))
+}
+
+fn column_subheading_spans(lines: &[PivotFormatLineData], level: usize) -> Vec<Range<u32>> {
+  // Later measures repeat the group's caption without storing another member.
+  let mut groups = lines
+    .iter()
+    .enumerate()
+    .filter(|(_, line)| line.field_position <= level || line.grand_total)
+    .peekable();
+  let mut spans = Vec::new();
+  while let Some((first, line)) = groups.next() {
+    if line
+      .fields
+      .get(level)
+      .is_some_and(|field| field.is_member && !field.subtotal)
+    {
+      let end = groups.peek().map_or(lines.len(), |(next, _)| *next);
+      spans.push(first as u32..end as u32);
+    }
+  }
+  spans
+}
+
+fn pivot_format_line_style_position(line: &PivotFormatLineData, subtotal: bool) -> Option<usize> {
   let field = if subtotal {
     line.fields.iter().position(|field| field.subtotal)?
   } else {
@@ -937,7 +1418,7 @@ fn pivot_format_line_style_level(line: &PivotFormatLineData, subtotal: bool) -> 
     }
     line.field_position
   };
-  Some(field.min(2))
+  Some(field)
 }
 
 fn pivot_shifted_axis_line(line: u32, imported_start: u32, rendered_start: u32) -> u32 {
@@ -954,6 +1435,7 @@ fn merge_custom_pivot_differential(
   format_id: u32,
   region: CellRange,
   address: CellAddress,
+  precedence: u8,
 ) {
   if let Some(slot) = result
     .differential_format_ids
@@ -962,24 +1444,29 @@ fn merge_custom_pivot_differential(
   {
     *slot = Some(format_id);
   }
-  if let Some(fill) = styles.differential_fill_color(format_id) {
+  if let Some(fill) = styles
+    .differential_fill_record(format_id)
+    .and_then(|fill| fill.color)
+  {
     result.fill = Some(fill);
   }
   let Some(border) = styles.differential_borders(format_id) else {
     return;
   };
-  if address.col == region.start.col && border.left.is_some() {
-    result.borders.left = border.left;
-  }
-  if address.col == region.end.col && border.right.is_some() {
-    result.borders.right = border.right;
-  }
-  if address.row == region.start.row && border.top.is_some() {
-    result.borders.top = border.top;
-  }
-  if address.row == region.end.row && border.bottom.is_some() {
-    result.borders.bottom = border.bottom;
-  }
+  let (vertical, horizontal) = styles.differential_inner_borders(format_id);
+  let sides = pivot_region_border_sides(
+    [
+      border.left,
+      border.right,
+      border.top,
+      border.bottom,
+      vertical,
+      horizontal,
+    ],
+    region,
+    address,
+  );
+  merge_pivot_style_borders(result, sides.map(|side| side.map(Some)), precedence);
 }
 
 fn merge_preset_pivot_differential(
@@ -988,6 +1475,7 @@ fn merge_preset_pivot_differential(
   differential: super::pivot_style::PresetPivotDifferential,
   region: CellRange,
   address: CellAddress,
+  precedence: u8,
 ) {
   if let Some(color) = differential.font_color {
     result.text_color = styles.theme_color(color.theme, color.tint);
@@ -999,49 +1487,91 @@ fn merge_preset_pivot_differential(
     result.fill = styles.theme_color(color.theme, color.tint);
   }
   let borders = differential.borders;
-  if address.col == region.start.col {
-    merge_preset_border(&mut result.borders.left, styles, borders.left);
-  }
-  if address.col == region.end.col {
-    merge_preset_border(&mut result.borders.right, styles, borders.right);
-  }
-  if address.row == region.start.row {
-    merge_preset_border(&mut result.borders.top, styles, borders.top);
-  }
-  if address.row == region.end.row {
-    merge_preset_border(&mut result.borders.bottom, styles, borders.bottom);
-  }
-  if address.row > region.start.row {
-    merge_preset_border(&mut result.borders.top, styles, borders.horizontal);
-  }
-  if address.col > region.start.col {
-    merge_preset_border(&mut result.borders.left, styles, borders.vertical);
+  let sides = pivot_region_border_sides(
+    [
+      borders.left,
+      borders.right,
+      borders.top,
+      borders.bottom,
+      borders.vertical,
+      borders.horizontal,
+    ],
+    region,
+    address,
+  );
+  merge_pivot_style_borders(
+    result,
+    sides.map(|side| resolve_preset_border(styles, side)),
+    precedence,
+  );
+}
+
+fn pivot_region_border_sides<T: Default + Copy>(
+  [left, right, top, bottom, vertical, horizontal]: [T; 6],
+  region: CellRange,
+  address: CellAddress,
+) -> [T; 4] {
+  [
+    if address.col == region.start.col {
+      left
+    } else {
+      vertical
+    },
+    if address.col == region.end.col {
+      right
+    } else {
+      T::default()
+    },
+    if address.row == region.start.row {
+      top
+    } else {
+      horizontal
+    },
+    if address.row == region.end.row {
+      bottom
+    } else {
+      T::default()
+    },
+  ]
+}
+
+fn merge_pivot_style_borders(
+  result: &mut PivotBuiltinCellStyle,
+  sides: [Option<Option<BorderStyle>>; 4],
+  precedence: u8,
+) {
+  for (index, side) in sides.into_iter().enumerate() {
+    if let Some(border) = side {
+      result.borders.set_side(index, border);
+      if let Some(priority) = &mut result.border_precedence {
+        priority.sides[index] = if border.is_some() { precedence } else { 0 };
+      }
+    }
   }
 }
 
-fn merge_preset_border(
-  target: &mut Option<BorderStyle>,
+// The outer option records whether the style specifies this side. An
+// explicit no-line differential can clear an earlier region's border.
+fn resolve_preset_border(
   styles: &StylesCatalog,
   border: super::pivot_style::PresetBorderSide,
-) {
+) -> Option<Option<BorderStyle>> {
   match border {
-    super::pivot_style::PresetBorderSide::Inherit => {}
-    super::pivot_style::PresetBorderSide::NoLine => *target = None,
+    super::pivot_style::PresetBorderSide::Inherit => None,
+    super::pivot_style::PresetBorderSide::NoLine => Some(None),
     super::pivot_style::PresetBorderSide::Line(line) => {
-      let Some(color) = styles.theme_color(line.color.theme, line.color.tint) else {
-        return;
-      };
+      let color = styles.theme_color(line.color.theme, line.color.tint)?;
       let (width_pt, compound) = match line.weight {
         super::pivot_style::PresetBorderWeight::Thin => (1.0, false),
         super::pivot_style::PresetBorderWeight::Medium => (2.0, false),
         super::pivot_style::PresetBorderWeight::Double => (2.0, true),
       };
-      *target = Some(BorderStyle {
+      Some(Some(BorderStyle {
         width_pt,
         color,
         compound,
         ..BorderStyle::default()
-      });
+      }))
     }
   }
 }
@@ -1053,28 +1583,18 @@ fn pivot_fallback_style_for_address(
 ) -> PivotBuiltinCellStyle {
   let mut style = PivotBuiltinCellStyle::default();
   if geometry.result_range.contains(address) {
-    style.bold = pivot
-      .format_row_lines
-      .iter()
-      .find(|line| {
-        pivot_shifted_axis_line(
-          line.line,
-          pivot.output_geometry.data_start.row,
-          geometry.data_start.row,
-        ) == address.row
-      })
-      .is_some_and(pivot_format_line_has_subtotal)
-      || pivot
-        .format_column_lines
-        .iter()
-        .find(|line| {
-          pivot_shifted_axis_line(
-            line.line,
-            pivot.output_geometry.data_start.col,
-            geometry.data_start.col,
-          ) == address.col
-        })
-        .is_some_and(pivot_format_line_has_subtotal);
+    style.bold = pivot_format_axis_line_at(
+      &pivot.format_row_lines,
+      geometry.data_start.row,
+      address.row,
+    )
+    .is_some_and(pivot_format_line_has_subtotal)
+      || pivot_format_axis_line_at(
+        &pivot.format_column_lines,
+        geometry.data_start.col,
+        address.col,
+      )
+      .is_some_and(pivot_format_line_has_subtotal);
   }
   style.borders = pivot_builtin_borders_for_address(pivot, address);
   style
@@ -1085,28 +1605,123 @@ fn pivot_label_line_at_address(
   geometry: PivotRenderGeometry,
   address: CellAddress,
 ) -> bool {
-  pivot.format_row_lines.iter().any(|line| {
+  pivot_format_axis_line_at(
+    &pivot.format_row_lines,
+    geometry.data_start.row,
+    address.row,
+  )
+  .is_some_and(|line| {
     pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.row,
-      geometry.data_start.row,
-    ) == address.row
-      && pivot_shifted_axis_line(
-        line.position,
-        pivot.output_geometry.table_start.col,
-        geometry.table_range.start.col,
-      ) == address.col
-  }) || pivot.format_column_lines.iter().any(|line| {
-    pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.col,
-      geometry.data_start.col,
+      line.position,
+      pivot.output_geometry.table_start.col,
+      geometry.table_range.start.col,
     ) == address.col
-      && pivot_shifted_axis_line(
-        line.position,
-        pivot.output_geometry.table_start.row,
-        geometry.table_range.start.row,
-      ) == address.row
+  }) || pivot_format_axis_line_at(
+    &pivot.format_column_lines,
+    geometry.data_start.col,
+    address.col,
+  )
+  .is_some_and(|line| {
+    pivot_shifted_axis_line(
+      line.position,
+      pivot.output_geometry.table_start.row,
+      geometry.table_range.start.row,
+    ) == address.row
+  })
+}
+
+fn cached_pivot_row_indent(
+  pivot: &PivotTableModel,
+  geometry: PivotRenderGeometry,
+  address: CellAddress,
+  repeated_row_field: Option<usize>,
+) -> Option<CachedPivotIndent> {
+  if pivot.rebuild_on_load
+    || !geometry.table_range.contains(address)
+    || address.col >= geometry.data_start.col
+  {
+    return None;
+  }
+  let column = address.col - geometry.table_range.start.col;
+  let packed_report = geometry.data_start.col - geometry.table_range.start.col == 1;
+  let layouts = &pivot.row_field_layouts;
+  let position = repeated_row_field.or_else(|| {
+    let line = pivot_format_axis_line_at(
+      &pivot.format_row_lines,
+      geometry.data_start.row,
+      address.row,
+    )?;
+    if packed_report {
+      let field = line.fields.get(line.field_position)?;
+      return (field.is_member && !field.subtotal).then_some(line.field_position);
+    }
+    // A tabular report can show several new row members on the same line.
+    // Select the field whose layout actually owns this worksheet column.
+    line
+      .fields
+      .iter()
+      .zip(layouts)
+      .position(|(field, layout)| field.is_member && !field.subtotal && layout.offset == column)
+  })?;
+  let layout = layouts.get(position)?;
+  if layout.offset != column && !packed_report {
+    return None;
+  }
+  // The saved cell alignment owns the hierarchy distance. Keep one drill
+  // slot for the label column, including leaves below its drillable rows.
+  let show_drill = layouts
+    .iter()
+    .any(|field| field.offset == column && field.show_drill);
+  if !show_drill {
+    Some(CachedPivotIndent::NoDrill)
+  } else if pivot.zero_compact_indent && layout.offset == column && layout.packed_levels > 0 {
+    Some(CachedPivotIndent::WideDrill)
+  } else {
+    Some(CachedPivotIndent::Drill)
+  }
+}
+
+fn cached_pivot_column_indent(
+  pivot: &PivotTableModel,
+  geometry: PivotRenderGeometry,
+  address: CellAddress,
+  repeated_column_field: Option<usize>,
+) -> Option<CachedPivotIndent> {
+  if pivot.rebuild_on_load
+    || pivot.olap_cache
+    || !geometry.table_range.contains(address)
+    || address.row >= geometry.data_start.row
+  {
+    return None;
+  }
+  let line = pivot_format_axis_line_at(
+    &pivot.format_column_lines,
+    geometry.data_start.col,
+    address.col,
+  )?;
+  let level = repeated_column_field.or_else(|| {
+    let level = address
+      .row
+      .checked_sub(pivot_column_header_start(pivot, geometry))? as usize;
+    let field = line.fields.get(level)?;
+    (field.is_member && field.dimension >= 0).then_some(level)
+  })?;
+  let show_drill = pivot.column_field_indents.get(level).copied()? > 0;
+  let drill_here = if repeated_column_field.is_some() {
+    // The copy at a horizontal page break takes its button slot from
+    // the destination column. A subtotal carries the title without one.
+    line.fields.iter().any(|field| field.is_member)
+  } else {
+    pivot
+      .column_field_indexes
+      .iter()
+      .skip(level + 1)
+      .any(|&field| field >= 0)
+  };
+  Some(if show_drill && drill_here {
+    CachedPivotIndent::Drill
+  } else {
+    CachedPivotIndent::NoDrill
   })
 }
 
@@ -1115,41 +1730,74 @@ fn pivot_label_indent_level_at_address(
   geometry: PivotRenderGeometry,
   address: CellAddress,
 ) -> u32 {
-  let row_indent = pivot
-    .format_row_lines
-    .iter()
-    .find(|line| {
-      pivot_shifted_axis_line(
-        line.line,
-        pivot.output_geometry.data_start.row,
-        geometry.data_start.row,
-      ) == address.row
-        && pivot_shifted_axis_line(
-          line.position,
-          pivot.output_geometry.table_start.col,
-          geometry.table_range.start.col,
-        ) == address.col
-    })
-    .map_or(0, |line| line.indent_level);
+  let row_indent = pivot_format_axis_line_at(
+    &pivot.format_row_lines,
+    geometry.data_start.row,
+    address.row,
+  )
+  .filter(|line| {
+    pivot_shifted_axis_line(
+      line.position,
+      pivot.output_geometry.table_start.col,
+      geometry.table_range.start.col,
+    ) == address.col
+  })
+  .map_or(0, |line| line.indent_level);
   if row_indent > 0 {
     return row_indent;
   }
-  pivot
-    .format_column_lines
-    .iter()
-    .find(|line| {
-      pivot_shifted_axis_line(
-        line.line,
-        pivot.output_geometry.data_start.col,
-        geometry.data_start.col,
-      ) == address.col
-        && pivot_shifted_axis_line(
-          line.position,
-          pivot.output_geometry.table_start.row,
-          geometry.table_range.start.row,
-        ) == address.row
-    })
-    .map_or(0, |line| line.indent_level)
+  if pivot.olap_cache {
+    let Some(level) = address
+      .row
+      .checked_sub(pivot_column_header_start(pivot, geometry))
+    else {
+      return 0;
+    };
+    let Some(column) = pivot_format_axis_line_at(
+      &pivot.format_column_lines,
+      geometry.data_start.col,
+      address.col,
+    ) else {
+      return 0;
+    };
+    let level = level as usize;
+    if pivot.item_print_titles && level < column.field_position {
+      return column.indent_level;
+    }
+    return column
+      .fields
+      .get(level)
+      .filter(|field| field.is_member && !field.subtotal)
+      .and_then(|_| pivot.column_field_indents.get(level).copied())
+      .unwrap_or(0);
+  }
+  pivot_format_axis_line_at(
+    &pivot.format_column_lines,
+    geometry.data_start.col,
+    address.col,
+  )
+  .filter(|line| {
+    // A synthetic Values field does not add a drill button to the cached
+    // source caption. Repeated print captions reserve their button separately.
+    if !pivot.rebuild_on_load
+      && !line
+        .fields
+        .iter()
+        .skip(line.field_position + 1)
+        .any(|field| field.dimension != PIVOT_FORMAT_DATA_DIMENSION)
+    {
+      return false;
+    }
+    let row = pivot_shifted_axis_line(
+      line.position,
+      pivot.output_geometry.table_start.row,
+      geometry.table_range.start.row,
+    );
+    row == address.row
+      || (pivot.item_print_titles
+        && (pivot_column_header_start(pivot, geometry)..row).contains(&address.row))
+  })
+  .map_or(0, |line| line.indent_level)
 }
 
 fn pivot_grand_total_row_at_address(
@@ -1157,14 +1805,23 @@ fn pivot_grand_total_row_at_address(
   geometry: PivotRenderGeometry,
   address: CellAddress,
 ) -> bool {
-  pivot.format_row_lines.iter().any(|line| {
-    pivot_shifted_axis_line(
-      line.line,
-      pivot.output_geometry.data_start.row,
-      geometry.data_start.row,
-    ) == address.row
-      && line.fields.iter().any(|field| field.grand_total)
-  })
+  // In a saved column-only report, the sole result row summarizes the
+  // whole row axis. Excel applies TotalRow even without a grand row item.
+  if !pivot.rebuild_on_load
+    && pivot.row_grand_totals
+    && pivot.row_fields == 0
+    && pivot.column_fields > 0
+    && pivot.data_fields == 1
+    && geometry.result_range.start.row == geometry.result_range.end.row
+  {
+    return address.row == geometry.data_start.row && geometry.table_range.contains(address);
+  }
+  pivot_format_axis_line_at(
+    &pivot.format_row_lines,
+    geometry.data_start.row,
+    address.row,
+  )
+  .is_some_and(|line| line.grand_total)
 }
 
 fn pivot_format_line_has_subtotal(line: &PivotFormatLineData) -> bool {
@@ -1244,206 +1901,75 @@ fn pivot_frame_border(width_twips: u16) -> BorderStyle {
   }
 }
 
-fn pivot_format_kind_contains_address(
-  pivot: &PivotTableModel,
-  kind: PivotTableFormatKind,
-  address: CellAddress,
-) -> bool {
-  let geometry = pivot_render_geometry(pivot);
-  match kind {
-    PivotTableFormatKind::Data => geometry.result_range.contains(address),
-    PivotTableFormatKind::Label => {
-      geometry.table_range.contains(address) && !geometry.result_range.contains(address)
-    }
-    PivotTableFormatKind::None => false,
-  }
+fn pivot_format_axis_line_at(
+  lines: &[PivotFormatLineData],
+  rendered_start: u32,
+  position: u32,
+) -> Option<&PivotFormatLineData> {
+  let offset = position.checked_sub(rendered_start)?;
+  lines.get(offset as usize)
 }
 
 fn pivot_format_selection_matches(
-  _sheet: &CalcSheet,
   pivot: &PivotTableModel,
   format: &PivotTableFormatModel,
   address: CellAddress,
+  row_line: Option<&PivotFormatLineData>,
+  column_line: Option<&PivotFormatLineData>,
 ) -> bool {
-  let max_selection_indexes = format
-    .selections
-    .iter()
-    .map(|selection| selection.item_indexes.len().max(1))
-    .max()
-    .unwrap_or(1);
-  (0..max_selection_indexes).any(|selection_index| {
-    pivot_format_selection_index_matches(pivot, format, address, selection_index)
+  (0..format.selection_count).any(|selection_index| {
+    let matches =
+      |line| pivot_format_line_matches(line, format, selection_index, &pivot.format_item_names);
+    match format.kind {
+      PivotTableFormatKind::Data => {
+        row_line.map_or(pivot.format_row_lines.is_empty(), matches)
+          && column_line.map_or(pivot.format_column_lines.is_empty(), matches)
+      }
+      PivotTableFormatKind::Label => {
+        row_line
+          .filter(|line| line.position == address.col)
+          .is_some_and(matches)
+          || column_line
+            .filter(|line| line.position == address.row)
+            .is_some_and(matches)
+      }
+    }
   })
 }
 
-fn pivot_format_selection_index_matches(
-  pivot: &PivotTableModel,
-  format: &PivotTableFormatModel,
-  address: CellAddress,
-  selection_index: usize,
-) -> bool {
-  let row_fields =
-    pivot_format_output_fields(&pivot.row_field_indexes, format, pivot, selection_index);
-  let column_fields =
-    pivot_format_output_fields(&pivot.column_field_indexes, format, pivot, selection_index);
-  match format.kind {
-    PivotTableFormatKind::Data => {
-      let row_match = pivot_format_line_match_for_data_axis(
-        pivot
-          .format_row_lines
-          .iter()
-          .find(|line| line.line == address.row),
-        &row_fields,
-        pivot.format_row_lines.is_empty(),
-      );
-      let column_match = pivot_format_line_match_for_data_axis(
-        pivot
-          .format_column_lines
-          .iter()
-          .find(|line| line.line == address.col),
-        &column_fields,
-        pivot.format_column_lines.is_empty(),
-      );
-      row_match != PivotFormatLineMatch::None && column_match != PivotFormatLineMatch::None
-    }
-    PivotTableFormatKind::Label => {
-      pivot_format_label_line_matches(
-        pivot
-          .format_row_lines
-          .iter()
-          .find(|line| line.line == address.row && line.position == address.col),
-        &row_fields,
-      ) || pivot_format_label_line_matches(
-        pivot
-          .format_column_lines
-          .iter()
-          .find(|line| line.line == address.col && line.position == address.row),
-        &column_fields,
-      )
-    }
-    PivotTableFormatKind::None => false,
-  }
-}
-
-fn pivot_format_output_fields(
-  field_indexes: &[i32],
-  format: &PivotTableFormatModel,
-  pivot: &PivotTableModel,
-  selection_index: usize,
-) -> Vec<PivotFormatOutputField> {
-  field_indexes
-    .iter()
-    .map(|dimension| {
-      let mut output = PivotFormatOutputField {
-        dimension: *dimension,
-        name: String::new(),
-        index: -1,
-        matches_all: false,
-        set: false,
-      };
-      let Some(selection) = format
-        .selections
-        .iter()
-        .find(|selection| pivot_format_selection_dimension(selection) == *dimension)
-      else {
-        return output;
-      };
-      if selection.item_indexes.is_empty() {
-        output.matches_all = true;
-      } else {
-        output.index =
-          if selection.item_indexes.len() > 1 && selection.item_indexes.len() > selection_index {
-            selection.item_indexes[selection_index] as i32
-          } else {
-            selection.item_indexes[0] as i32
-          };
-        output.name = if *dimension == PIVOT_FORMAT_DATA_DIMENSION {
-          "DATA".to_string()
-        } else {
-          pivot
-            .format_item_names
-            .get(selection.field as usize)
-            .and_then(|items| items.get(output.index as usize))
-            .cloned()
-            .unwrap_or_default()
-        };
-      }
-      output.set = true;
-      output
-    })
-    .collect()
-}
-
-fn pivot_format_selection_dimension(selection: &PivotTableFormatSelection) -> i32 {
-  if selection.field == (PIVOT_FORMAT_DATA_DIMENSION as u32) {
-    PIVOT_FORMAT_DATA_DIMENSION
-  } else {
-    selection.field as i32
-  }
-}
-
-fn pivot_format_line_match_for_data_axis(
-  line: Option<&PivotFormatLineData>,
-  output_fields: &[PivotFormatOutputField],
-  axis_has_no_fields: bool,
-) -> PivotFormatLineMatch {
-  if axis_has_no_fields {
-    return PivotFormatLineMatch::Exact;
-  }
-  line
-    .map(|line| pivot_format_check_line(line, output_fields, PivotTableFormatKind::Data))
-    .unwrap_or(PivotFormatLineMatch::None)
-}
-
-fn pivot_format_label_line_matches(
-  line: Option<&PivotFormatLineData>,
-  output_fields: &[PivotFormatOutputField],
-) -> bool {
-  line
-    .map(|line| {
-      pivot_format_check_line(line, output_fields, PivotTableFormatKind::Label)
-        == PivotFormatLineMatch::Exact
-    })
-    .unwrap_or(false)
-}
-
-fn pivot_format_check_line(
+fn pivot_format_line_matches(
   line: &PivotFormatLineData,
-  output_fields: &[PivotFormatOutputField],
-  kind: PivotTableFormatKind,
-) -> PivotFormatLineMatch {
-  if line.fields.is_empty() && output_fields.is_empty() {
-    return PivotFormatLineMatch::Exact;
-  }
-  let mut matches = 0usize;
-  let mut maybe = 0usize;
-  for (field, output) in line.fields.iter().zip(output_fields.iter()) {
-    let mut field_match = false;
-    let mut field_maybe = false;
-    if field.dimension == output.dimension {
-      if output.set {
-        field_match = (output.matches_all && !field.subtotal)
-          || (field.dimension == PIVOT_FORMAT_DATA_DIMENSION && field.index == output.index)
-          || (field.dimension != PIVOT_FORMAT_DATA_DIMENSION && field.name == output.name);
-      } else if kind == PivotTableFormatKind::Data && !field.is_member && !field.continues {
-        field_match = true;
-      } else {
-        field_maybe = true;
-      }
+  format: &PivotTableFormatModel,
+  selection_index: usize,
+  item_names: &[Vec<String>],
+) -> bool {
+  line.fields.iter().all(|field| {
+    let Some(selection) = format
+      .selections
+      .iter()
+      .find(|selection| selection.dimension == field.dimension)
+    else {
+      return format.kind == PivotTableFormatKind::Data;
+    };
+    let names = item_names.get(field.dimension as usize);
+    let name = |index: i32| {
+      names
+        .and_then(|names| names.get(index as usize))
+        .map_or("", String::as_str)
+    };
+    let index = selection
+      .item_indexes
+      .get(selection_index)
+      .or_else(|| selection.item_indexes.first())
+      .map_or(-1, |&index| index as i32);
+    if selection.item_indexes.is_empty() && !field.subtotal {
+      true
+    } else if field.dimension == PIVOT_FORMAT_DATA_DIMENSION {
+      field.index == index
+    } else {
+      name(field.index) == name(index)
     }
-    if !field_match && !field_maybe {
-      return PivotFormatLineMatch::None;
-    }
-    matches += usize::from(field_match);
-    maybe += usize::from(field_maybe);
-  }
-  if matches == line.fields.len() {
-    PivotFormatLineMatch::Exact
-  } else if matches + maybe == line.fields.len() {
-    PivotFormatLineMatch::Maybe
-  } else {
-    PivotFormatLineMatch::None
-  }
+  })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1565,7 +2091,7 @@ fn pivot_source_cell_value(
     Some(x::CellValues::InlineString) => cell
       .inline_string
       .as_deref()
-      .map(pivot_inline_string_text)
+      .map(inline_string_text)
       .unwrap_or_default(),
     Some(x::CellValues::Boolean) => {
       let value = cell
@@ -1592,7 +2118,7 @@ fn pivot_source_cell_value(
     PivotCacheItemValue::Empty
   } else if cell.data_type == Some(x::CellValues::Error) {
     PivotCacheItemValue::Error(text)
-  } else if cell.data_type.is_none() {
+  } else if matches!(cell.data_type, None | Some(x::CellValues::Number)) {
     text
       .parse::<f64>()
       .map(PivotCacheItemValue::Value)
@@ -1600,22 +2126,6 @@ fn pivot_source_cell_value(
   } else {
     PivotCacheItemValue::String(text)
   }
-}
-
-fn pivot_inline_string_text(value: &x::InlineString) -> String {
-  if let Some(text) = &value.text
-    && let Some(content) = &text.xml_content
-  {
-    return decode_excel_escaped_text(content);
-  }
-
-  decode_excel_escaped_text(
-    &value
-      .run
-      .iter()
-      .filter_map(|run| run.text.xml_content.as_deref())
-      .collect::<String>(),
-  )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1632,9 +2142,50 @@ pub(crate) struct PivotTableImportContext<'a> {
   pub(crate) shared_strings: &'a [SharedStringModel],
   pub(crate) styles: &'a StylesCatalog,
   pub(crate) date_1904: bool,
+  pub(crate) repair_captions: bool,
 }
 
 impl PivotTableCatalog {
+  pub(crate) fn apply_worksheet_refresh(
+    &mut self,
+    rows: &mut [CalcRow],
+    positions: &HashMap<CellAddress, (usize, usize)>,
+    styles: &StylesCatalog,
+    digit_width_px: Option<u32>,
+  ) -> Vec<(u32, f64)> {
+    let mut widths = Vec::new();
+    for pivot in &mut self.tables {
+      let updates = std::mem::take(&mut pivot.worksheet_refresh);
+      if updates.is_empty()
+        || !updates.keys().all(|address| {
+          positions
+            .get(address)
+            .is_some_and(|&(row, cell)| rows[row].cells[cell].formula.is_none())
+        })
+      {
+        continue;
+      }
+      for (address, value) in updates {
+        let (row, cell) = positions[&address];
+        let cell = &mut rows[row].cells[cell];
+        let (text, data_type) = match value {
+          WorksheetPivotValue::Caption(text) => (text, x::CellValues::String),
+          WorksheetPivotValue::Number(value) => (value.to_string(), x::CellValues::Number),
+        };
+        cell.cached_value = Some(text.clone());
+        cell.display_text = text;
+        cell.data_type = Some(data_type);
+        cell.rich_text_runs.clear();
+      }
+      if let (Some(report), Some(digit_width_px)) = (&pivot.worksheet_report, digit_width_px)
+        && report.autofit_columns
+      {
+        widths.extend(report.autofit(pivot, rows, positions, styles, digit_width_px));
+      }
+    }
+    widths
+  }
+
   pub(crate) fn from_parts(
     package: &SpreadsheetDocument,
     parts: &[PivotTablePart],
@@ -1649,40 +2200,464 @@ impl PivotTableCatalog {
   }
 }
 
+impl WorksheetPivotReport {
+  fn from_definition(
+    definition: &x::PivotTableDefinition,
+    cache_field_names: &[String],
+  ) -> Option<Self> {
+    let [row] = definition.row_fields.as_ref()?.field.as_slice() else {
+      return None;
+    };
+    let [data] = definition.data_fields.as_ref()?.data_field.as_slice() else {
+      return None;
+    };
+    if definition
+      .column_fields
+      .as_ref()
+      .is_some_and(|fields| !fields.field.is_empty())
+      || definition
+        .page_fields
+        .as_ref()
+        .is_some_and(|fields| !fields.page_field.is_empty())
+      || definition.location.first_data_row != 1
+      || definition.location.first_data_column != 1
+      || definition.location.first_header_row > 1
+    {
+      return None;
+    }
+    let range = CellRange::parse_a1_range(&definition.location.reference)?;
+    let data_start = CellAddress {
+      col: range.start.col + 1,
+      row: range.start.row + 1,
+    };
+    if data_start.col != range.end.col || data_start.row > range.end.row {
+      return None;
+    }
+    let (last, details) = definition.row_items.as_ref()?.row_item.split_last()?;
+    if details.len() as u32 != range.end.row - data_start.row
+      || details
+        .iter()
+        .any(|item| item.item_type.unwrap_or_default() != x::ItemValues::Data)
+      || !matches!(
+        last.item_type.unwrap_or_default(),
+        x::ItemValues::Grand | x::ItemValues::Data
+      )
+    {
+      return None;
+    }
+    let row_index = usize::try_from(row.index).ok()?;
+    let field = definition
+      .pivot_fields
+      .as_ref()
+      .and_then(|fields| fields.pivot_field.get(row_index));
+    let row_field = field
+      .and_then(|field| field.name.as_ref())
+      .or_else(|| cache_field_names.get(row_index))?;
+    Some(Self {
+      range,
+      data_start,
+      row_field: decode_excel_escaped_text(row_field),
+      data_source_field: decode_excel_escaped_text(cache_field_names.get(data.field as usize)?),
+      grand_total_row: (last.item_type == Some(x::ItemValues::Grand)).then_some(range.end.row),
+      autofit_columns: definition
+        .use_auto_formatting
+        .is_some_and(|value| value.as_bool())
+        && definition
+          .apply_width_height_formats
+          .is_some_and(|value| value.as_bool()),
+      row_header_dropdown: definition.show_headers.is_none_or(|value| value.as_bool())
+        && field
+          .and_then(|field| field.show_drop_downs)
+          .is_none_or(|value| value.as_bool()),
+    })
+  }
+
+  fn refresh(
+    &self,
+    package: &SpreadsheetDocument,
+    definition: &x::PivotTableDefinition,
+    cache: &x::PivotCacheDefinition,
+    context: PivotTableImportContext<'_>,
+    cache_field_items: &[Vec<String>],
+  ) -> Option<HashMap<CellAddress, WorksheetPivotValue>> {
+    let data_field = definition.data_fields.as_ref()?.data_field.first()?;
+    let row_index = usize::try_from(definition.row_fields.as_ref()?.field.first()?.index).ok()?;
+    let row_field = definition
+      .pivot_fields
+      .as_ref()?
+      .pivot_field
+      .get(row_index)?;
+    if data_field
+      .subtotal
+      .unwrap_or(x::DataConsolidateFunctionValues::Sum)
+      != x::DataConsolidateFunctionValues::Sum
+      || data_field.show_data_as.unwrap_or_default() != x::ShowDataAsValues::Normal
+      || row_field.auto_sort_scope.is_some()
+      || definition
+        .pivot_filters
+        .as_ref()
+        .is_some_and(|filters| !filters.pivot_filter.is_empty())
+      || pivot_cache_field_grouped(cache).get(row_index) == Some(&true)
+    {
+      return None;
+    }
+    // Reuse the saved report layout while the source still has its recorded
+    // set of row members. A new or removed member requires regenerating it.
+    let source = pivot_source_cache_table(package, cache, context, None).ok()??;
+    let mut totals = HashMap::<&str, f64>::new();
+    let mut grand_total = 0.0;
+    for row in &source.rows {
+      let PivotCacheItemValue::String(member) = row.get(row_index)? else {
+        return None;
+      };
+      let PivotCacheItemValue::Value(value) = row.get(data_field.field as usize)? else {
+        return None;
+      };
+      *totals.entry(member).or_default() += value;
+      grand_total += value;
+    }
+    let row_items = &definition.row_items.as_ref()?.row_item;
+    let detail_count = row_items.len() - usize::from(self.grand_total_row.is_some());
+    let cache_values = pivot_cache_field_item_values(cache);
+    let mut updates = HashMap::new();
+    for (index, item) in row_items[..detail_count].iter().enumerate() {
+      let property = item.member_property_index.first()?;
+      let member_index = usize::try_from(property.val.unwrap_or(0)).ok()?;
+      let PivotCacheItemValue::String(member) = pivot_row_item_cache_value(
+        definition,
+        row_index,
+        member_index,
+        cache_field_items,
+        &cache_values,
+      )?
+      else {
+        return None;
+      };
+      let total = totals
+        .remove(member.as_str())
+        .filter(|value| value.is_finite())?;
+      updates.insert(
+        CellAddress {
+          row: self.data_start.row + index as u32,
+          ..self.data_start
+        },
+        WorksheetPivotValue::Number(total),
+      );
+    }
+    if !totals.is_empty() || !grand_total.is_finite() {
+      return None;
+    }
+    let default_captions =
+      crate::localization::office_excel_pivot_captions(context.styles.output_ui_language());
+    let row_header = if definition
+      .show_headers
+      .is_some_and(|value| !value.as_bool())
+    {
+      Some("")
+    } else {
+      definition.row_header_caption.as_deref().or_else(|| {
+        (definition.compact.is_none_or(|value| value.as_bool())
+          && row_field.compact.is_none_or(|value| value.as_bool()))
+        .then_some(default_captions?.0)
+      })
+    };
+    if let Some(caption) = row_header {
+      updates.insert(
+        self.range.start,
+        WorksheetPivotValue::Caption(decode_excel_escaped_text(caption)),
+      );
+    }
+    if let Some(caption) = data_field.name.as_deref().filter(|name| !name.is_empty()) {
+      updates.insert(
+        CellAddress {
+          row: self.range.start.row,
+          ..self.data_start
+        },
+        WorksheetPivotValue::Caption(decode_excel_escaped_text(caption)),
+      );
+    }
+    if let Some(row) = self.grand_total_row {
+      updates.insert(
+        CellAddress {
+          row,
+          ..self.data_start
+        },
+        WorksheetPivotValue::Number(grand_total),
+      );
+      if let Some(caption) = definition
+        .grand_total_caption
+        .as_deref()
+        .or(default_captions.map(|captions| captions.1))
+      {
+        updates.insert(
+          CellAddress {
+            row,
+            ..self.range.start
+          },
+          WorksheetPivotValue::Caption(decode_excel_escaped_text(caption)),
+        );
+      }
+    }
+    Some(updates)
+  }
+
+  fn autofit(
+    &self,
+    pivot: &PivotTableModel,
+    rows: &[CalcRow],
+    positions: &HashMap<CellAddress, (usize, usize)>,
+    styles: &StylesCatalog,
+    normal_digit_px: u32,
+  ) -> Vec<(u32, f64)> {
+    let mut metrics = TextMetrics::new();
+    let geometry = pivot_render_geometry(pivot);
+    (self.range.start.col..=self.range.end.col)
+      .filter_map(|col| {
+        let mut max_width = 0.0_f32;
+        for row in self.range.start.row..=self.range.end.row {
+          let address = CellAddress { col, row };
+          let Some(&(row_index, cell_index)) = positions.get(&address) else {
+            continue;
+          };
+          let cell = &rows[row_index].cells[cell_index];
+          let text = cell.number_formatted_text(styles);
+          if text.is_empty() {
+            continue;
+          }
+          let mut style = styles.text_style_for_cell(cell.style_index);
+          if let Some(pivot_style) = pivot_named_style_for_address(pivot, styles, geometry, address)
+          {
+            apply_builtin_pivot_text_style(pivot_style, styles, &mut style);
+          }
+          style.kerning_minimum_size_pt = Some(f32::INFINITY);
+          style.ligatures = Some(crate::common::OpenTypeLigatures::default());
+          let pixel_pt = POINTS_PER_INCH / OFFICE_WORKSHEET_FONT_DPI;
+          let px = |points: f32| (points / pixel_pt).round();
+          // AutoFit selects a whole-pixel LOGFONT before measuring linked
+          // glyphs. At 11pt the device em is 29px, including the Hangul fallback.
+          style.font_size_pt = px(style.font_size_pt) * pixel_pt;
+          let digit = metrics.excel_gdi_text_extent_pt("0", &style, OFFICE_WORKSHEET_FONT_DPI)?;
+          for line in text.lines().filter(|line| !line.is_empty()) {
+            let extent =
+              metrics.excel_gdi_text_extent_pt(line, &style, OFFICE_WORKSHEET_FONT_DPI)?;
+            let extent_px = px(extent);
+            // Excel AutoFit uses an even digit-width inset. Wider strings add
+            // padding in units of 1/256 of the Normal font's maximum digit.
+            let inset = 2.0 * (px(digit) / 2.0).ceil();
+            let extra = (extent_px * normal_digit_px as f32 / 256.0).ceil();
+            let dropdown = if self.row_header_dropdown && address == self.range.start {
+              33.0
+            } else {
+              0.0
+            };
+            let width = extent_px + inset + (extra - 8.0).max(0.0) + dropdown;
+            max_width = max_width.max(width);
+          }
+        }
+        (max_width > 0.0).then_some((
+          col,
+          (f64::from(max_width) / f64::from(normal_digit_px)).min(255.0),
+        ))
+      })
+      .collect()
+  }
+}
+
+fn repaired_pivot_captions(
+  definition: &x::PivotTableDefinition,
+  cache: &x::PivotCacheDefinition,
+  context: PivotTableImportContext<'_>,
+  strings: &OfficeStringCatalog,
+  row_lines: &[PivotFormatLineData],
+  column_lines: &[PivotFormatLineData],
+  row_layouts: &[PivotAxisFieldLayout],
+) -> HashMap<CellAddress, WorksheetPivotValue> {
+  let Some(grand_total) = strings.excel_repaired_pivot_grand_total() else {
+    return HashMap::new();
+  };
+  let Some(range) = CellRange::parse_a1_range(&definition.location.reference) else {
+    return HashMap::new();
+  };
+  let location = &definition.location;
+  // Repair refreshes labels in Excel's persisted cell grid. Its location
+  // offsets locate the cached rows and columns independently of Calc's
+  // regenerated layout geometry.
+  let data_row = range.start.row.saturating_add(location.first_data_row);
+  let data_column = range.start.col.saturating_add(location.first_data_column);
+  let column_header_row = range.start.row.saturating_add(location.first_header_row);
+  let total = definition
+    .grand_total_caption
+    .as_deref()
+    .unwrap_or(grand_total);
+  let blank = strings.excel_pivot_blank();
+  let mut captions = HashMap::new();
+  if definition.show_headers.is_none_or(bool::from) {
+    if !row_lines.is_empty() && location.first_data_row > 0 {
+      captions.insert(
+        CellAddress {
+          row: data_row - 1,
+          ..range.start
+        },
+        (
+          "Row Labels",
+          definition
+            .row_header_caption
+            .as_deref()
+            .unwrap_or(strings.pivot_row_labels()),
+        ),
+      );
+    }
+    if definition
+      .column_fields
+      .as_ref()
+      .is_some_and(|fields| fields.field.iter().any(|field| field.index >= 0))
+    {
+      captions.insert(
+        CellAddress {
+          col: data_column,
+          ..range.start
+        },
+        (
+          "Column Labels",
+          definition
+            .column_header_caption
+            .as_deref()
+            .unwrap_or(strings.pivot_column_labels()),
+        ),
+      );
+    }
+  }
+  for (row, line) in (data_row..=range.end.row).zip(row_lines) {
+    if line.grand_total {
+      captions.insert(CellAddress { row, ..range.start }, ("Grand Total", total));
+    }
+    for (field, layout) in line.fields.iter().zip(row_layouts) {
+      if pivot_format_member_is_blank(definition, cache, field) {
+        captions.insert(
+          CellAddress {
+            row,
+            col: range.start.col + layout.offset,
+          },
+          ("(blank)", blank),
+        );
+      }
+    }
+  }
+  for (col, line) in (data_column..=range.end.col).zip(column_lines) {
+    if line.grand_total {
+      captions.insert(
+        CellAddress {
+          col,
+          row: column_header_row,
+        },
+        ("Grand Total", total),
+      );
+    }
+    for (row, field) in (column_header_row..data_row).zip(&line.fields) {
+      if pivot_format_member_is_blank(definition, cache, field) {
+        captions.insert(CellAddress { col, row }, ("(blank)", blank));
+      }
+    }
+  }
+  stored_pivot_cells(context.current_worksheet, range)
+    .filter_map(|(address, cell)| {
+      let (cached_caption, replacement) = captions.get(&address)?;
+      if cell.cell_formula.is_some() {
+        return None;
+      }
+      let PivotCacheItemValue::String(text) = pivot_source_cell_value(cell, context.shared_strings)
+      else {
+        return None;
+      };
+      (text == *cached_caption && text != *replacement).then(|| {
+        (
+          address,
+          WorksheetPivotValue::Caption(decode_excel_escaped_text(replacement)),
+        )
+      })
+    })
+    .collect()
+}
+
+fn stored_pivot_cells(
+  worksheet: &x::Worksheet,
+  range: CellRange,
+) -> impl Iterator<Item = (CellAddress, &x::Cell)> {
+  ooxmlsdk_formula::worksheet_rows_with_numbers(worksheet)
+    .filter(move |(row, _)| (range.start.row..=range.end.row).contains(row))
+    .flat_map(|(row_index, row)| worksheet_row_cells(row_index, row))
+    .filter(move |(address, _)| range.contains(*address))
+}
+
+fn has_saved_pivot_results(worksheet: &x::Worksheet, location: &x::Location) -> bool {
+  let Some(mut range) = CellRange::parse_a1_range(&location.reference) else {
+    return false;
+  };
+  range.start.row = range.start.row.saturating_add(location.first_data_row);
+  range.start.col = range.start.col.saturating_add(location.first_data_column);
+  stored_pivot_cells(worksheet, range).any(|(_, cell)| {
+    cell.cell_formula.is_none() && (cell.cell_value.is_some() || cell.inline_string.is_some())
+  })
+}
+
+fn pivot_format_member_is_blank(
+  definition: &x::PivotTableDefinition,
+  cache: &x::PivotCacheDefinition,
+  field: &PivotFormatFieldData,
+) -> bool {
+  if !field.is_member {
+    return false;
+  }
+  let dimension = field.dimension as usize;
+  let Some(member) = pivot_definition_member(definition, dimension, field.index as usize) else {
+    return false;
+  };
+  let Some(index) = member.index.filter(|_| member.item_name.is_none()) else {
+    return false;
+  };
+  let item = cache
+    .cache_fields
+    .cache_field
+    .get(dimension)
+    .filter(|field| field.field_group.is_none())
+    .and_then(|field| field.shared_items.as_ref())
+    .and_then(|items| items.shared_items_choice.get(index as usize));
+  matches!(item, Some(x::SharedItemsChoice::MissingItem(item)) if item.caption.is_none())
+}
+
 impl PivotTableModel {
   fn from_part(
     package: &SpreadsheetDocument,
     part: &PivotTablePart,
     context: PivotTableImportContext<'_>,
   ) -> Result<Self> {
-    let cache_definition = part
-      .pivot_table_cache_definition_part(package)
-      .and_then(|part| part.root_element(package).ok().cloned());
-    let cache_field_names = cache_definition
+    let cache_part = part.pivot_table_cache_definition_part(package);
+    let cache_definition = cache_part
       .as_ref()
+      .and_then(|part| part.root_element(package).ok());
+    let external_cache =
+      cache_definition.filter(|cache| cache.cache_source.r#type == x::SourceValues::External);
+    let olap_cache = external_cache.filter(|cache| cache.cache_hierarchies.is_some());
+    // Fixed output uses the materialized report for external sources.
+    // A refresh request cannot update it without the source connection.
+    let refresh_on_load = external_cache.is_none()
+      && cache_definition.is_some_and(|cache| {
+        cache.enable_refresh.is_none_or(|value| value.as_bool())
+          && cache.refresh_on_load.is_some_and(|value| value.as_bool())
+      });
+    let cache_field_names = cache_definition
       .map(pivot_cache_field_names)
       .unwrap_or_default();
     let cache_field_items = cache_definition
-      .as_ref()
       .map(pivot_cache_field_items)
       .unwrap_or_default();
-    let cache_field_item_values = cache_definition
-      .as_ref()
-      .map(pivot_cache_field_item_values)
-      .unwrap_or_default();
     let cache_field_number_format_ids = cache_definition
-      .as_ref()
       .map(pivot_cache_field_number_format_ids)
       .unwrap_or_default();
-    let cache_field_grouped = cache_definition
-      .as_ref()
-      .map(pivot_cache_field_grouped)
-      .unwrap_or_default();
     let source_field_number_format_ids = cache_definition
-      .as_ref()
       .map(|cache| pivot_cache_source_number_format_ids(package, cache).unwrap_or_default())
       .unwrap_or_default();
-    let source_field_names = cache_definition.as_ref().map_or(Ok(Vec::new()), |cache| {
+    let source_field_names = cache_definition.map_or(Ok(Vec::new()), |cache| {
       pivot_cache_current_sheet_source_field_names(
         cache,
         context.current_sheet_name,
@@ -1694,44 +2669,49 @@ impl PivotTableModel {
         Ok,
       )
     })?;
-    let source_field_number_format_codes = source_field_number_format_ids
-      .iter()
-      .map(|id| {
-        id.and_then(|id| {
-          context
-            .styles
-            .number_format_code(id)
-            .map(ToString::to_string)
-        })
-      })
-      .collect::<Vec<_>>();
-    let source_cache = cache_definition.as_ref().and_then(|cache| {
-      pivot_source_cache_table(package, cache, context.shared_strings)
-        .ok()
-        .flatten()
-    });
-    let cache_records = if let Some(cache_part) = part.pivot_table_cache_definition_part(package) {
-      cache_part
-        .pivot_table_cache_records_part(package)
-        .and_then(|records_part| records_part.root_element(package).ok().cloned())
-    } else {
-      None
-    };
     let calculated_cache_fields = cache_definition
-      .as_ref()
       .map(calculated_cache_field_indexes)
       .unwrap_or_default();
     let stale_source_data_fields = cache_definition
-      .as_ref()
       .map(|cache| stale_source_data_field_indexes(cache, &source_field_names))
       .unwrap_or_default();
     let definition = part.root_element(package)?;
+    let style_name = definition
+      .pivot_table_style
+      .as_ref()
+      .and_then(|style| style.name.clone())
+      .or_else(|| definition.pivot_table_style_name.clone())
+      .filter(|name| !name.is_empty());
     let has_cache_definition_part = !cache_field_names.is_empty();
     let unsupported_data_field_positions = unsupported_data_field_positions(
       definition.data_fields.as_ref(),
       &calculated_cache_fields,
       &stale_source_data_fields,
     );
+    let refresh_cache = cache_definition.filter(|_| refresh_on_load);
+    let repair = refresh_cache
+      .filter(|cache| {
+        context.repair_captions
+          && cache.cache_source.r#type == x::SourceValues::Worksheet
+          && unsupported_data_field_positions.is_empty()
+      })
+      .and_then(|cache| {
+        let strings =
+          OfficeStringCatalog::for_ui_language(Some(context.styles.output_ui_language()));
+        strings.excel_repaired_pivot_grand_total()?;
+        Some((cache, strings))
+      });
+    // A saved worksheet report with an explicit "None" PivotTable style
+    // retains its worksheet formatting during fixed output, including XFs
+    // for the subtotal rows. Repair refreshes also reuse the saved grid.
+    let use_saved_report = repair.is_some()
+      || (style_name.is_none()
+        && definition.pivot_table_style.is_some()
+        && unsupported_data_field_positions.is_empty()
+        && refresh_cache
+          .is_some_and(|cache| cache.cache_source.r#type == x::SourceValues::Worksheet)
+        && has_saved_pivot_results(context.current_worksheet, &definition.location));
+    let rebuild_on_load = refresh_on_load && !use_saved_report;
     let (data_fields, unsupported_data_fields) = data_field_counts(
       definition.data_fields.as_ref(),
       &unsupported_data_field_positions,
@@ -1747,20 +2727,65 @@ impl PivotTableModel {
     let output_geometry = pivot_output_geometry(definition, &printable_location_reference);
     let row_field_indexes = row_field_indexes(definition.row_fields.as_ref());
     let column_field_indexes = column_field_indexes(definition.column_fields.as_ref());
-    let row_field_layouts = pivot_row_field_layouts(definition);
+    let generated_blank_row_fields = cache_definition.map_or_else(Vec::new, |cache| {
+      row_field_indexes
+        .iter()
+        .enumerate()
+        .filter_map(|(position, &field)| {
+          let index = usize::try_from(field).ok()?;
+          let items = cache
+            .cache_fields
+            .cache_field
+            .get(index)?
+            .shared_items
+            .as_ref()?;
+          let has_missing = items.shared_items_choice.iter().any(|item| {
+            matches!(item, x::SharedItemsChoice::MissingItem(item) if item.caption.is_none())
+          });
+          if !has_missing {
+            return None;
+          }
+          let has_literal = cache_field_items
+            .get(index)?
+            .iter()
+            .any(|text| matches!(text.as_str(), "(blank)" | "(空白)"));
+          (!has_literal).then_some(position)
+        })
+        .collect()
+    });
+    // Differential formats are reapplied when the report is rebuilt. A
+    // cached report already stores their visible result in its cell XFs.
+    let format_models = if rebuild_on_load {
+      pivot_table_format_models(definition)
+    } else {
+      Vec::new()
+    };
     let show_drill = definition.show_drill.is_none_or(|value| value.as_bool());
-    let format_item_names = cache_field_items.clone();
+    let field_shows_drill = |field_index, has_following_field| {
+      show_drill
+        && olap_cache.map_or(has_following_field, |cache| {
+          olap_field_can_drill(cache, field_index)
+        })
+    };
+    let row_field_layouts = pivot_row_field_layouts(definition, field_shows_drill);
+    let column_field_layouts = column_field_indexes
+      .iter()
+      .enumerate()
+      .map(|(position, &index)| PivotAxisFieldLayout {
+        offset: position as u32,
+        packed_levels: 0,
+        show_drill: field_shows_drill(index, position + 1 < column_field_indexes.len()),
+      })
+      .collect::<Vec<_>>();
     let format_row_lines = pivot_format_axis_lines(
       definition
         .row_items
         .as_ref()
         .map(|items| items.row_item.as_slice()),
       &row_field_indexes,
-      &format_item_names,
       &output_geometry,
       PivotFormatAxis::Row,
       &row_field_layouts,
-      show_drill,
     );
     let format_column_lines = pivot_format_axis_lines(
       definition
@@ -1768,12 +2793,19 @@ impl PivotTableModel {
         .as_ref()
         .map(|items| items.row_item.as_slice()),
       &column_field_indexes,
-      &format_item_names,
       &output_geometry,
       PivotFormatAxis::Column,
-      &[],
-      show_drill,
+      &column_field_layouts,
     );
+    let column_subheading_spans = if !rebuild_on_load
+      && let Some((&PIVOT_FORMAT_DATA_DIMENSION, fields)) = column_field_indexes.split_last()
+    {
+      (0..fields.len())
+        .map(|level| column_subheading_spans(&format_column_lines, level))
+        .collect()
+    } else {
+      Vec::new()
+    };
     let builtin_frame_ranges = pivot_builtin_frame_ranges(
       definition,
       &output_geometry,
@@ -1792,17 +2824,71 @@ impl PivotTableModel {
       &cache_field_number_format_ids,
       &source_field_number_format_ids,
     );
+    let worksheet_report = unsupported_data_field_positions
+      .is_empty()
+      .then(|| WorksheetPivotReport::from_definition(definition, &cache_field_names))
+      .flatten();
+    let mut worksheet_refresh = if let (Some(report), Some(cache)) =
+      (worksheet_report.as_ref(), refresh_cache)
+      && context.styles.has_explicit_ui_language()
+    {
+      report
+        .refresh(package, definition, cache, context, &cache_field_items)
+        .unwrap_or_default()
+    } else {
+      HashMap::new()
+    };
+    if let Some((cache, strings)) = repair {
+      worksheet_refresh.extend(repaired_pivot_captions(
+        definition,
+        cache,
+        context,
+        strings,
+        &format_row_lines,
+        &format_column_lines,
+        &row_field_layouts,
+      ));
+    }
+    let is_count = definition
+      .data_fields
+      .as_ref()
+      .and_then(|fields| fields.data_field.first())
+      .is_some_and(|field| field.subtotal == Some(x::DataConsolidateFunctionValues::Count));
+    let data_cell_text_overrides =
+      if let Some(cache) = refresh_cache.filter(|_| is_count && rebuild_on_load) {
+        let source_cache = pivot_source_cache_table(package, cache, context, cache.record_count)
+          .ok()
+          .flatten();
+        let records = cache_part
+          .and_then(|part| part.pivot_table_cache_records_part(package))
+          .and_then(|part| part.root_element(package).ok());
+        let source_field_number_format_codes = source_field_number_format_ids
+          .iter()
+          .map(|id| {
+            id.and_then(|id| context.styles.number_format_code(id))
+              .map(ToString::to_string)
+          })
+          .collect::<Vec<_>>();
+        pivot_count_data_cell_text_overrides(
+          definition,
+          PivotCountOverrideContext {
+            records,
+            source_cache: source_cache.as_ref(),
+            cache_field_items: &cache_field_items,
+            cache_field_item_values: &pivot_cache_field_item_values(cache),
+            cache_field_grouped: &pivot_cache_field_grouped(cache),
+            source_field_number_format_codes: &source_field_number_format_codes,
+            date_1904: context.date_1904,
+            format_locale: context.styles.output_format_locale(),
+          },
+        )
+      } else {
+        Vec::new()
+      };
     Ok(Self {
       name: definition.name.clone(),
       cache_id: definition.cache_id,
-      // Excel's Workbooks.Open path does not refresh a PivotTable unless its
-      // cache explicitly requests RefreshOnFileOpen/refreshOnLoad.  Retain
-      // that boundary so fixed-format output can use the persisted worksheet
-      // report instead of unconditionally rebuilding it like DataPilot.
-      refresh_on_load: cache_definition
-        .as_ref()
-        .and_then(|cache| cache.refresh_on_load)
-        .is_some_and(|value| value.as_bool()),
+      rebuild_on_load,
       location_reference: definition.location.reference.clone(),
       printable_location_reference,
       output_geometry,
@@ -1811,11 +2897,18 @@ impl PivotTableModel {
       first_data_column: definition.location.first_data_column,
       calculated_only_data_fields,
       data_layout_axis,
-      style_name: definition
-        .pivot_table_style
-        .as_ref()
-        .and_then(|style| style.name.clone())
-        .or_else(|| definition.pivot_table_style_name.clone()),
+      style_name,
+      olap_cache: olap_cache.is_some(),
+      column_field_indents: column_field_layouts
+        .iter()
+        .map(|layout| layout.indent_level())
+        .collect(),
+      column_subheading_spans,
+      item_print_titles: definition
+        .item_print_titles
+        .is_some_and(|value| value.as_bool()),
+      row_field_layouts,
+      zero_compact_indent: definition.indent == Some(0),
       style_show_row_headers: definition
         .pivot_table_style
         .as_ref()
@@ -1900,6 +2993,7 @@ impl PivotTableModel {
         .map(decode_excel_escaped_text),
       show_error: definition.show_error.is_some_and(|value| value.as_bool()),
       row_field_indexes,
+      generated_blank_row_fields,
       column_field_indexes,
       row_field_names: row_field_names(definition.row_fields.as_ref(), &cache_field_names),
       column_field_names: column_field_names(definition.column_fields.as_ref(), &cache_field_names),
@@ -1911,27 +3005,19 @@ impl PivotTableModel {
         &unsupported_data_field_positions,
       ),
       data_field_number_format_ids: data_field_number_format_ids(
-        definition,
-        &cache_field_number_format_ids,
-        &source_field_number_format_ids,
+        definition.data_fields.as_ref(),
         &unsupported_data_field_positions,
       ),
-      data_cell_text_overrides: pivot_count_data_cell_text_overrides(
-        definition,
-        PivotCountOverrideContext {
-          records: cache_records.as_ref(),
-          source_cache: source_cache.as_ref(),
-          cache_field_items: &cache_field_items,
-          cache_field_item_values: &cache_field_item_values,
-          cache_field_grouped: &cache_field_grouped,
-          source_field_number_format_codes: &source_field_number_format_codes,
-          date_1904: context.date_1904,
-          format_locale: context.styles.output_format_locale(),
-        },
-      ),
+      data_cell_text_overrides,
+      worksheet_report,
+      worksheet_refresh,
       page_field_models: page_field_models(definition, &cache_field_names, &cache_field_items),
-      format_models: pivot_table_format_models(definition),
-      format_item_names,
+      format_item_names: if format_models.is_empty() {
+        Vec::new()
+      } else {
+        cache_field_items
+      },
+      format_models,
       format_row_lines,
       format_column_lines,
       builtin_frame_ranges,
@@ -2174,7 +3260,8 @@ fn pivot_source_field_names_from_worksheet(
 fn pivot_source_cache_table(
   package: &SpreadsheetDocument,
   cache: &x::PivotCacheDefinition,
-  shared_strings: &[SharedStringModel],
+  context: PivotTableImportContext<'_>,
+  record_count: Option<u32>,
 ) -> Result<Option<PivotSourceCacheTable>> {
   let Some(x::CacheSourceChoice::WorksheetSource(source)) =
     cache.cache_source.cache_source_choice.as_ref()
@@ -2188,6 +3275,17 @@ fn pivot_source_cache_table(
   let Some(source_range) = CellRange::parse_a1_range(reference) else {
     return Ok(None);
   };
+  let source_table = |worksheet: &x::Worksheet| {
+    PivotSourceCacheTable::from_worksheet_source(
+      worksheet,
+      source_range,
+      record_count,
+      context.shared_strings,
+    )
+  };
+  if sheet_name.eq_ignore_ascii_case(context.current_sheet_name) {
+    return Ok(Some(source_table(context.current_worksheet)));
+  }
   let workbook_part = package.workbook_part()?;
   let workbook = workbook_part.root_element(package)?.clone();
   let Some((workbook_sheet_index, workbook_sheet)) = workbook
@@ -2195,7 +3293,7 @@ fn pivot_source_cache_table(
     .sheet
     .iter()
     .enumerate()
-    .find(|(_, sheet)| sheet.name == sheet_name)
+    .find(|(_, sheet)| sheet.name.eq_ignore_ascii_case(sheet_name))
   else {
     return Ok(None);
   };
@@ -2208,13 +3306,7 @@ fn pivot_source_cache_table(
   let Some(worksheet_part) = worksheet_part else {
     return Ok(None);
   };
-  let worksheet = worksheet_part.root_element(package)?.clone();
-  Ok(Some(PivotSourceCacheTable::from_worksheet_source(
-    &worksheet,
-    source_range,
-    cache.record_count,
-    shared_strings,
-  )))
+  Ok(Some(source_table(worksheet_part.root_element(package)?)))
 }
 
 fn source_column_number_format_id(
@@ -2363,8 +3455,8 @@ fn pivot_table_format_models(definition: &x::PivotTableDefinition) -> Vec<PivotT
   formats
     .format
     .iter()
-    .map(|format| {
-      // PivotTableFormat::importFormat/importPivotArea/finalizeImport.
+    .filter_map(|format| {
+      let format_id = format.format_id?;
       let pivot_area = &format.pivot_area;
       let data_only = pivot_area.data_only.is_none_or(|value| value.as_bool());
       let label_only = pivot_area.label_only.is_some_and(|value| value.as_bool());
@@ -2373,33 +3465,31 @@ fn pivot_table_format_models(definition: &x::PivotTableDefinition) -> Vec<PivotT
       } else if label_only {
         PivotTableFormatKind::Label
       } else {
-        PivotTableFormatKind::None
+        return None;
       };
-      PivotTableFormatModel {
-        format_id: format.format_id,
-        kind,
-        data_only,
-        label_only,
-        outline: pivot_area.outline.is_none_or(|value| value.as_bool()),
-        field_position: pivot_area.field_position,
-        selections: pivot_area
-          .pivot_area_references
-          .as_ref()
-          .map(|references| {
-            references
-              .pivot_area_reference
-              .iter()
-              .filter_map(|reference| {
-                Some(PivotTableFormatSelection {
-                  selected: reference.selected.is_none_or(|value| value.as_bool()),
-                  field: reference.field?,
-                  item_indexes: reference.field_item.iter().map(|item| item.val).collect(),
-                })
-              })
-              .collect()
+      let selections: Vec<_> = pivot_area
+        .pivot_area_references
+        .iter()
+        .flat_map(|references| &references.pivot_area_reference)
+        .filter_map(|reference| {
+          Some(PivotTableFormatSelection {
+            dimension: reference.field? as i32,
+            item_indexes: reference.field_item.iter().map(|item| item.val).collect(),
           })
-          .unwrap_or_default(),
-      }
+        })
+        .collect();
+      let selection_count = selections
+        .iter()
+        .map(|selection| selection.item_indexes.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+      Some(PivotTableFormatModel {
+        format_id,
+        kind,
+        selections,
+        selection_count,
+      })
     })
     .collect()
 }
@@ -2407,11 +3497,9 @@ fn pivot_table_format_models(definition: &x::PivotTableDefinition) -> Vec<PivotT
 fn pivot_format_axis_lines(
   items: Option<&[x::RowItem]>,
   field_indexes: &[i32],
-  item_names: &[Vec<String>],
   geometry: &PivotOutputGeometry,
   axis: PivotFormatAxis,
-  row_field_layouts: &[PivotRowFieldLayout],
-  show_drill: bool,
+  field_layouts: &[PivotAxisFieldLayout],
 ) -> Vec<PivotFormatLineData> {
   let Some(items) = items.filter(|_| !field_indexes.is_empty()) else {
     return Vec::new();
@@ -2420,62 +3508,103 @@ fn pivot_format_axis_lines(
     .iter()
     .enumerate()
     .map(|(index, item)| {
-      let field_position = match axis {
-        PivotFormatAxis::Row => pivot_format_row_field_position(item, field_indexes),
-        PivotFormatAxis::Column => pivot_format_column_field_position(item, field_indexes),
-      };
-      let fields = pivot_format_item_fields(item, field_indexes, item_names);
-      let (line, position, indent_level) = match axis {
-        PivotFormatAxis::Row => {
-          let layout = usize::try_from(field_position)
-            .ok()
-            .and_then(|position| row_field_layouts.get(position))
-            .copied()
-            .unwrap_or_default();
-          let member = usize::try_from(field_position)
-            .ok()
-            .and_then(|position| fields.get(position))
-            .is_some_and(|field| field.is_member && !field.subtotal);
-          (
-            geometry.data_start.row + index as u32,
-            geometry.table_start.col + layout.column_offset,
-            if member { layout.indent_level } else { 0 },
-          )
-        }
-        PivotFormatAxis::Column => {
-          let member = usize::try_from(field_position)
-            .ok()
-            .and_then(|position| fields.get(position))
-            .is_some_and(|field| field.is_member && !field.subtotal);
-          (
-            geometry.data_start.col + index as u32,
-            geometry.table_start.row + geometry.header_rows + field_position,
-            u32::from(
-              member
-                && show_drill
-                && usize::try_from(field_position)
-                  .ok()
-                  .is_some_and(|position| position + 1 < field_indexes.len()),
-            ),
-          )
-        }
+      let field_position =
+        (item.repeated_item_count.unwrap_or(0) as usize).min(field_indexes.len() - 1);
+      let fields = pivot_format_item_fields(item, field_indexes);
+      let layout = field_layouts
+        .get(field_position)
+        .copied()
+        .unwrap_or_default();
+      let member = fields
+        .get(field_position)
+        .is_some_and(|field| field.is_member && !field.subtotal);
+      let (line, position) = match axis {
+        PivotFormatAxis::Row => (
+          geometry.data_start.row + index as u32,
+          geometry.table_start.col + layout.offset,
+        ),
+        PivotFormatAxis::Column => (
+          geometry.data_start.col + index as u32,
+          geometry.table_start.row + geometry.header_rows + layout.offset,
+        ),
       };
       PivotFormatLineData {
         line,
         position,
-        field_position: usize::try_from(field_position).unwrap_or(usize::MAX),
-        indent_level,
+        field_position,
+        indent_level: if member { layout.indent_level() } else { 0 },
+        grand_total: item.item_type == Some(x::ItemValues::Grand),
         fields,
       }
     })
     .collect()
 }
 
-fn pivot_row_field_layouts(definition: &x::PivotTableDefinition) -> Vec<PivotRowFieldLayout> {
+fn olap_field_can_drill(cache: &x::PivotCacheDefinition, field_index: i32) -> bool {
+  let Some((hierarchy, level)) = olap_field_hierarchy_level(cache, field_index) else {
+    return false;
+  };
+  if hierarchy.measure.is_some_and(|value| value.as_bool())
+    || hierarchy.set.is_some_and(|value| value.as_bool())
+    || hierarchy.attribute.is_some_and(|value| value.as_bool())
+  {
+    return false;
+  }
+  // The lower level can be omitted from the displayed axis. A second axis
+  // entry, such as the data-layout field, does not add an OLAP level.
+  let levels = hierarchy.count as usize;
+  let saved_levels = hierarchy
+    .fields_usage
+    .as_ref()
+    .map_or(0, |usage| usage.field_usage.len());
+  level < levels.max(saved_levels).saturating_sub(1)
+}
+
+fn olap_field_hierarchy_level(
+  cache: &x::PivotCacheDefinition,
+  field_index: i32,
+) -> Option<(&x::CacheHierarchy, usize)> {
+  let field = cache
+    .cache_fields
+    .cache_field
+    .get(usize::try_from(field_index).ok()?)?;
+  if field
+    .member_property_field
+    .is_some_and(|value| value.as_bool())
+  {
+    return None;
+  }
+  let hierarchies = &cache.cache_hierarchies.as_ref()?.cache_hierarchy;
+  let usage_level = |hierarchy: &x::CacheHierarchy| {
+    hierarchy
+      .fields_usage
+      .as_ref()?
+      .field_usage
+      .iter()
+      .position(|usage| usage.index == field_index)
+  };
+  if let Some(hierarchy) = field
+    .hierarchy
+    .and_then(|index| usize::try_from(index).ok())
+    .and_then(|index| hierarchies.get(index))
+  {
+    let level = usage_level(hierarchy).or_else(|| field.level.map(|level| level as usize))?;
+    return Some((hierarchy, level));
+  }
+  // Older grouped caches can retain the level only in fieldsUsage, whose
+  // ordered entries map the cache fields back to the hierarchy.
+  hierarchies
+    .iter()
+    .find_map(|hierarchy| usage_level(hierarchy).map(|level| (hierarchy, level)))
+}
+
+fn pivot_row_field_layouts(
+  definition: &x::PivotTableDefinition,
+  field_shows_drill: impl Fn(i32, bool) -> bool,
+) -> Vec<PivotAxisFieldLayout> {
   let Some(row_fields) = definition.row_fields.as_ref() else {
     return Vec::new();
   };
-  let show_drill = definition.show_drill.is_none_or(|value| value.as_bool());
   let mut column_offset = 0u32;
   let mut packed_indent = 0u32;
   let field_count = row_fields.field.len();
@@ -2484,10 +3613,10 @@ fn pivot_row_field_layouts(definition: &x::PivotTableDefinition) -> Vec<PivotRow
     .iter()
     .enumerate()
     .map(|(position, field)| {
-      let last = position + 1 == field_count;
-      let layout = PivotRowFieldLayout {
-        column_offset,
-        indent_level: packed_indent + u32::from(show_drill && !last),
+      let layout = PivotAxisFieldLayout {
+        offset: column_offset,
+        packed_levels: packed_indent,
+        show_drill: field_shows_drill(field.index, position + 1 < field_count),
       };
       if pivot_row_field_is_compact(definition, field) {
         packed_indent = packed_indent.saturating_add(1);
@@ -2702,21 +3831,7 @@ fn pivot_field_cell_frame_ranges(
   ranges
 }
 
-fn pivot_format_row_field_position(item: &x::RowItem, field_indexes: &[i32]) -> u32 {
-  let field_count = field_indexes.len().max(1) as u32;
-  item.repeated_item_count.unwrap_or(0).min(field_count - 1)
-}
-
-fn pivot_format_column_field_position(item: &x::RowItem, field_indexes: &[i32]) -> u32 {
-  let field_count = field_indexes.len().max(1) as u32;
-  item.repeated_item_count.unwrap_or(0).min(field_count - 1)
-}
-
-fn pivot_format_item_fields(
-  item: &x::RowItem,
-  field_indexes: &[i32],
-  item_names: &[Vec<String>],
-) -> Vec<PivotFormatFieldData> {
+fn pivot_format_item_fields(item: &x::RowItem, field_indexes: &[i32]) -> Vec<PivotFormatFieldData> {
   let item_type = item.item_type.unwrap_or_default();
   let subtotal_item = pivot_format_item_is_subtotal(item_type);
   let explicit_fields = u32::try_from(item.member_property_index.len()).unwrap_or(u32::MAX);
@@ -2738,28 +3853,11 @@ fn pivot_format_item_fields(
       } else {
         pivot_format_member_index(item, field_position)
       };
-      let name = if *dimension == PIVOT_FORMAT_DATA_DIMENSION {
-        "DATA".to_string()
-      } else {
-        usize::try_from(*dimension)
-          .ok()
-          .and_then(|dimension| item_names.get(dimension))
-          .and_then(|names| {
-            usize::try_from(index)
-              .ok()
-              .and_then(|index| names.get(index))
-          })
-          .cloned()
-          .unwrap_or_default()
-      };
       PivotFormatFieldData {
         dimension: *dimension,
-        name,
         index,
-        is_set: !continues,
         is_member: item_type == x::ItemValues::Data && !continues,
         subtotal: subtotal_item && field_position == subtotal_position,
-        grand_total: item_type == x::ItemValues::Grand,
         continues,
       }
     })
@@ -3140,14 +4238,7 @@ fn pivot_row_item_cache_value(
   cache_field_items: &[Vec<String>],
   cache_field_item_values: &[Vec<PivotCacheItemValue>],
 ) -> Option<PivotCacheItemValue> {
-  let cache_index = definition
-    .pivot_fields
-    .as_ref()
-    .and_then(|fields| fields.pivot_field.get(field_index))
-    .and_then(|field| field.items.as_ref())
-    .and_then(|items| items.item.get(member_index))
-    .and_then(|item| item.index)
-    .map(|index| index as usize)?;
+  let cache_index = pivot_definition_member(definition, field_index, member_index)?.index? as usize;
   cache_field_item_values
     .get(field_index)
     .and_then(|items| items.get(cache_index))
@@ -3158,6 +4249,22 @@ fn pivot_row_item_cache_value(
         .and_then(|items| items.get(cache_index))
         .map(|text| PivotCacheItemValue::String(text.clone()))
     })
+}
+
+fn pivot_definition_member(
+  definition: &x::PivotTableDefinition,
+  field_index: usize,
+  member_index: usize,
+) -> Option<&x::Item> {
+  definition
+    .pivot_fields
+    .as_ref()?
+    .pivot_field
+    .get(field_index)?
+    .items
+    .as_ref()?
+    .item
+    .get(member_index)
 }
 
 fn pivot_cache_page_filters(
@@ -3312,7 +4419,7 @@ fn pivot_member_display_text(
         &value.to_string(),
         number_format_code,
         None,
-        date_1904,
+        ooxmlsdk_formula::DateSystem::excel_compatible(date_1904),
         format_locale,
       )
       .0
@@ -3322,7 +4429,7 @@ fn pivot_member_display_text(
         &serial.to_string(),
         number_format_code,
         None,
-        date_1904,
+        ooxmlsdk_formula::DateSystem::excel_compatible(date_1904),
         format_locale,
       )
       .0
@@ -3866,48 +4973,19 @@ fn data_field_default_name(
 }
 
 fn data_field_number_format_ids(
-  definition: &x::PivotTableDefinition,
-  cache_field_number_format_ids: &[Option<u32>],
-  source_field_number_format_ids: &[Option<u32>],
+  data_fields: Option<&x::DataFields>,
   unsupported_data_field_positions: &[usize],
 ) -> Vec<Option<u32>> {
-  definition
-    .data_fields
-    .as_ref()
+  // MS-OI29500 18.10.1.22: an omitted measure format uses the default.
+  // Source field formats describe the labels, not the aggregated values.
+  data_fields
     .map(|fields| {
       fields
         .data_field
         .iter()
         .enumerate()
         .filter(|(position, _)| !unsupported_data_field_positions.contains(position))
-        .map(|(_, data_field)| data_field)
-        .map(|data_field| {
-          data_field
-            .number_format_id
-            .filter(|id| *id != 0)
-            .or_else(|| {
-              definition
-                .pivot_fields
-                .as_ref()
-                .and_then(|fields| fields.pivot_field.get(data_field.field as usize))
-                .and_then(|field| field.number_format_id)
-                .filter(|id| *id != 0)
-            })
-            .or_else(|| {
-              cache_field_number_format_ids
-                .get(data_field.field as usize)
-                .copied()
-                .flatten()
-                .filter(|id| *id != 0)
-            })
-            .or_else(|| {
-              source_field_number_format_ids
-                .get(data_field.field as usize)
-                .copied()
-                .flatten()
-                .filter(|id| *id != 0)
-            })
-        })
+        .map(|(_, data_field)| data_field.number_format_id)
         .collect()
     })
     .unwrap_or_default()
@@ -4070,8 +5148,13 @@ mod tests {
           (7, RgbColor { r: 0, g: 0, b: 255 }),
         ] {
           assert_eq!(
-            pivot_builtin_style_for_address(sheet, &import.styles, CellAddress { row, col: 1 })
-              .fill,
+            pivot_builtin_style_for_address(
+              sheet,
+              &import.styles,
+              CellAddress { row, col: 1 },
+              None
+            )
+            .fill,
             Some(expected)
           );
         }
@@ -4081,7 +5164,8 @@ mod tests {
           pivot_builtin_style_for_address(
             sheet,
             &import.styles,
-            CellAddress::parse_a1(address).unwrap()
+            CellAddress::parse_a1(address).unwrap(),
+            None,
           )
           .fill
           .is_some(),
@@ -4090,8 +5174,12 @@ mod tests {
       } else {
         for row in 3..=20 {
           for col in 1..=3 {
-            let style =
-              pivot_builtin_style_for_address(sheet, &import.styles, CellAddress { row, col });
+            let style = pivot_builtin_style_for_address(
+              sheet,
+              &import.styles,
+              CellAddress { row, col },
+              None,
+            );
             assert!(
               style.fill.is_none() && style.text_color.is_none() && !style.bold,
               "{name} row={row} col={col}"

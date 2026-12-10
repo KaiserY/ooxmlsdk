@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
 use ooxmlsdk::parts::table_definition_part::TableDefinitionPart;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
@@ -5,7 +7,7 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
 use crate::error::Result;
 use crate::model::{BorderStyle, RgbColor, TextStyle};
 
-use super::styles::{BorderRecord, StylesCatalog, TableStyleRecord};
+use super::styles::{BorderRecord, FillRecord, StylesCatalog, TableStyleRecord};
 use super::worksheet::{CalcRow, CellAddress, CellRange};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,16 +20,13 @@ pub(crate) struct TableResourceCatalog {
   pub(crate) table_type: Option<x::TableValues>,
   pub(crate) header_rows: u32,
   pub(crate) totals_rows: u32,
-  pub(crate) header_row_format_id: Option<u32>,
-  pub(crate) data_format_id: Option<u32>,
-  pub(crate) totals_row_format_id: Option<u32>,
   pub(crate) border_format_id: Option<u32>,
   pub(crate) columns: Vec<TableColumnModel>,
-  pub(crate) has_auto_filter: bool,
   pub(crate) has_sort_state: bool,
   pub(crate) style: TableStyleModel,
   pub(crate) has_extensions: bool,
   pub(crate) query_tables: usize,
+  filtered_data_rows: Option<RangeInclusive<u32>>,
   hidden_rows: Vec<u32>,
 }
 
@@ -39,9 +38,6 @@ pub(crate) struct TableColumnModel {
   pub(crate) totals_row_function: Option<x::TotalsRowFunctionValues>,
   pub(crate) totals_row_label: Option<String>,
   pub(crate) query_table_field_id: Option<u32>,
-  pub(crate) header_row_format_id: Option<u32>,
-  pub(crate) data_format_id: Option<u32>,
-  pub(crate) totals_row_format_id: Option<u32>,
   pub(crate) has_calculated_formula: bool,
   pub(crate) has_totals_formula: bool,
   pub(crate) has_xml_column_properties: bool,
@@ -58,23 +54,52 @@ pub(crate) struct TableStyleModel {
 }
 
 impl TableResourceCatalog {
+  pub(super) fn query_table_range(&self) -> Option<CellRange> {
+    self
+      .range
+      .filter(|_| self.table_type == Some(x::TableValues::QueryTable))
+  }
+
   pub(crate) fn from_part(
     package: &SpreadsheetDocument,
     part: &TableDefinitionPart,
   ) -> Result<Self> {
     let table = part.root_element(package)?;
+    let range = CellRange::parse_a1_range(&table.reference);
+    let header_rows = table.header_row_count.unwrap_or(1);
+    let totals_rows = table.totals_row_count.unwrap_or(0);
+    let filtered_data_rows = range.and_then(|range| {
+      let filter = table.auto_filter.as_ref()?;
+      // A table can show filter buttons while all criteria are cleared.
+      if !filter
+        .filter_column
+        .iter()
+        .any(|column| column.filter_column_choice.is_some())
+      {
+        return None;
+      }
+      let filtered = CellRange::parse_a1_range(filter.reference.as_deref()?)?;
+      let first = range
+        .start
+        .row
+        .saturating_add(header_rows)
+        .max(filtered.start.row);
+      let last = range
+        .end
+        .row
+        .saturating_sub(totals_rows)
+        .min(filtered.end.row);
+      (first <= last).then_some(first..=last)
+    });
     Ok(Self {
       id: table.id,
       name: table.name.clone(),
       display_name: table.display_name.clone(),
       reference: table.reference.clone(),
-      range: CellRange::parse_a1_range(&table.reference),
+      range,
       table_type: table.table_type,
-      header_rows: table.header_row_count.unwrap_or(1),
-      totals_rows: table.totals_row_count.unwrap_or(0),
-      header_row_format_id: table.header_row_format_id,
-      data_format_id: table.data_format_id,
-      totals_row_format_id: table.totals_row_format_id,
+      header_rows,
+      totals_rows,
       border_format_id: table.border_format_id,
       columns: table
         .table_columns
@@ -82,7 +107,6 @@ impl TableResourceCatalog {
         .iter()
         .map(TableColumnModel::from_table_column)
         .collect(),
-      has_auto_filter: table.auto_filter.is_some(),
       has_sort_state: table.sort_state.is_some(),
       style: table
         .table_style_info
@@ -91,6 +115,7 @@ impl TableResourceCatalog {
         .unwrap_or_default(),
       has_extensions: table.table_extension_list.is_some(),
       query_tables: part.query_table_parts(package).count(),
+      filtered_data_rows,
       hidden_rows: Vec::new(),
     })
   }
@@ -108,6 +133,15 @@ impl TableResourceCatalog {
       .collect();
     self.hidden_rows.sort_unstable();
     self.hidden_rows.dedup();
+  }
+
+  pub(super) fn filtered_rows(&self) -> &[u32] {
+    let Some(range) = &self.filtered_data_rows else {
+      return &[];
+    };
+    let start = self.hidden_rows.partition_point(|row| row < range.start());
+    let end = self.hidden_rows.partition_point(|row| row <= range.end());
+    &self.hidden_rows[start..end]
   }
 
   fn visible_row_offset(&self, start: u32, row: u32) -> u32 {
@@ -138,14 +172,46 @@ impl TableResourceCatalog {
   }
 }
 
+// ECMA-376's table style precedence applies subsequent regions over earlier ones.
+const TABLE_STYLE_PRECEDENCE: [x::TableStyleValues; 13] = [
+  x::TableStyleValues::WholeTable,
+  x::TableStyleValues::FirstColumnStripe,
+  x::TableStyleValues::SecondColumnStripe,
+  x::TableStyleValues::FirstRowStripe,
+  x::TableStyleValues::SecondRowStripe,
+  x::TableStyleValues::LastColumn,
+  x::TableStyleValues::FirstColumn,
+  x::TableStyleValues::HeaderRow,
+  x::TableStyleValues::TotalRow,
+  x::TableStyleValues::FirstHeaderCell,
+  x::TableStyleValues::LastHeaderCell,
+  x::TableStyleValues::FirstTotalCell,
+  x::TableStyleValues::LastTotalCell,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TableFill {
+  Solid(RgbColor),
+  Differential(u32),
+}
+
+impl TableFill {
+  pub(super) fn resolve(self, styles: &StylesCatalog) -> Option<FillRecord> {
+    match self {
+      Self::Solid(color) => Some(FillRecord::solid(color)),
+      Self::Differential(id) => styles.differential_fill_record(id).cloned(),
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BuiltinTableCellStyle {
-  pub(crate) fill: Option<RgbColor>,
+  pub(crate) fill: Option<TableFill>,
   pub(crate) text_color: Option<RgbColor>,
   pub(crate) bold: bool,
   pub(crate) borders: BorderRecord,
   pub(crate) outline_borders: BorderRecord,
-  differential_format_ids: [Option<u32>; 16],
+  font_format_ids: [Option<u32>; TABLE_STYLE_PRECEDENCE.len()],
 }
 
 pub(crate) fn builtin_table_style_for_address(
@@ -197,7 +263,7 @@ fn table_style_for_address(
   if let Some(style) = styles.table_style(name) {
     return custom_table_style(table, styles, style, range, address);
   }
-  let mut result = match name {
+  match name {
     "TableStyleLight1" => light1_style(table, styles, range, address),
     "TableStyleLight2" => light_accent_outline_style(table, styles, range, address, 4),
     "TableStyleLight3" => light_accent_outline_style(table, styles, range, address, 5),
@@ -268,7 +334,13 @@ fn table_style_for_address(
       9,
       Some((9, 0.799_981_688_894_314_4)),
     ),
-    "TableStyleMedium9" => medium9_style(table, styles, range, address),
+    "TableStyleMedium8" => medium_inner_grid_style(table, styles, range, address, 1),
+    "TableStyleMedium9" => medium_inner_grid_style(table, styles, range, address, 4),
+    "TableStyleMedium10" => medium_inner_grid_style(table, styles, range, address, 5),
+    "TableStyleMedium11" => medium_inner_grid_style(table, styles, range, address, 6),
+    "TableStyleMedium12" => medium_inner_grid_style(table, styles, range, address, 7),
+    "TableStyleMedium13" => medium_inner_grid_style(table, styles, range, address, 8),
+    "TableStyleMedium14" => medium_inner_grid_style(table, styles, range, address, 9),
     "TableStyleMedium21" => medium_dark_header_style(table, styles, range, address, 9),
     "TableStyleMedium22" => medium_tinted_grid_style(table, styles, range, address, 1),
     "TableStyleMedium23" => medium_tinted_grid_style(table, styles, range, address, 4),
@@ -279,62 +351,7 @@ fn table_style_for_address(
     "TableStyleMedium28" => medium_tinted_grid_style(table, styles, range, address, 9),
     "TableStyleDark11" => dark_split_accent_style(table, styles, range, address, 8, 9),
     _ => BuiltinTableCellStyle::default(),
-  };
-  merge_direct_table_differentials(&mut result, table, range, address);
-  result
-}
-
-fn merge_direct_table_differentials(
-  result: &mut BuiltinTableCellStyle,
-  table: &TableResourceCatalog,
-  range: CellRange,
-  address: CellAddress,
-) {
-  // ECMA-376 18.5.1.2 and 18.5.1.3 assign these DXFs to the
-  // header/data/totals regions. Apply the table record first and the
-  // column-specific record second.
-  let table_format_id = if is_header(table, range, address) {
-    table.header_row_format_id
-  } else if is_total(table, range, address) {
-    table.totals_row_format_id
-  } else {
-    table.data_format_id
-  };
-  if let Some(format_id) = table_format_id {
-    merge_direct_cell_differential(result, format_id);
   }
-
-  let Some(column) = address
-    .col
-    .checked_sub(range.start.col)
-    .and_then(|offset| table.columns.get(offset as usize))
-  else {
-    return;
-  };
-  let column_format_id = if is_header(table, range, address) {
-    column.header_row_format_id
-  } else if is_total(table, range, address) {
-    column.totals_row_format_id
-  } else {
-    column.data_format_id
-  };
-  if let Some(format_id) = column_format_id {
-    merge_direct_cell_differential(result, format_id);
-  }
-}
-
-fn merge_direct_cell_differential(result: &mut BuiltinTableCellStyle, format_id: u32) {
-  if let Some(slot) = result
-    .differential_format_ids
-    .iter_mut()
-    .find(|slot| slot.is_none())
-  {
-    *slot = Some(format_id);
-  }
-  // Table/column region DXFs retain formatting for table operations; their
-  // cached fills and borders do not repaint existing cells. Office controls
-  // retain the table stripe and grid even without an explicit cell style.
-  // Authored tableStyleElement DXFs are applied separately below.
 }
 
 fn custom_table_style(
@@ -344,31 +361,10 @@ fn custom_table_style(
   table_range: CellRange,
   address: CellAddress,
 ) -> BuiltinTableCellStyle {
-  // ECMA-376 table style elements use the specification precedence captured
-  // by POI's TableStyleType: later elements override earlier ones. Resolve
-  // each applicable region first, then merge its DXF in that order.
-  const PRECEDENCE: [x::TableStyleValues; 13] = [
-    x::TableStyleValues::WholeTable,
-    x::TableStyleValues::FirstColumnStripe,
-    x::TableStyleValues::SecondColumnStripe,
-    x::TableStyleValues::FirstRowStripe,
-    x::TableStyleValues::SecondRowStripe,
-    x::TableStyleValues::LastColumn,
-    x::TableStyleValues::FirstColumn,
-    x::TableStyleValues::HeaderRow,
-    x::TableStyleValues::TotalRow,
-    x::TableStyleValues::FirstHeaderCell,
-    x::TableStyleValues::LastHeaderCell,
-    x::TableStyleValues::FirstTotalCell,
-    x::TableStyleValues::LastTotalCell,
-  ];
-
   let mut result = BuiltinTableCellStyle::default();
-  // Office totalsRowFunction.xlsx retains its custom totalRow's bold teal
-  // font over the column totalsRowDxfId's cached regular black font. Seed
-  // those column/table formats before applying the authored style regions.
-  merge_direct_table_differentials(&mut result, table, table_range, address);
-  for element_type in PRECEDENCE {
+  // Excel paints existing table cells from the cell XF and the style's
+  // regions. The table and column DXFs retain formatting for table edits.
+  for (slot, element_type) in TABLE_STYLE_PRECEDENCE.into_iter().enumerate() {
     let Some(element) = style
       .elements
       .iter()
@@ -384,6 +380,7 @@ fn custom_table_style(
     let Some(format_id) = element.format_id else {
       continue;
     };
+    result.font_format_ids[slot] = styles.differential_has_font(format_id).then_some(format_id);
     merge_custom_table_differential(&mut result, styles, format_id, region, address);
   }
   result
@@ -459,7 +456,6 @@ fn table_style_element_region(
         address,
         true,
         element_type == x::TableStyleValues::FirstRowStripe,
-        table.header_rows,
       )
     }
     x::TableStyleValues::FirstColumnStripe | x::TableStyleValues::SecondColumnStripe
@@ -472,7 +468,6 @@ fn table_style_element_region(
         address,
         false,
         element_type == x::TableStyleValues::FirstColumnStripe,
-        0,
       )
     }
     _ => None,
@@ -487,8 +482,13 @@ fn stripe_region(
   address: CellAddress,
   rows: bool,
   first: bool,
-  leading_rows: u32,
 ) -> Option<CellRange> {
+  // Both stripe types apply to the data body, including their region edges.
+  let first_row = table_range.start.row.saturating_add(table.header_rows);
+  let last_row = table_range.end.row.checked_sub(table.totals_rows)?;
+  if !(first_row..=last_row).contains(&address.row) {
+    return None;
+  }
   let first_type = if rows {
     x::TableStyleValues::FirstRowStripe
   } else {
@@ -508,16 +508,10 @@ fn stripe_region(
   };
   let first_size = size(first_type);
   let second_size = size(second_type);
-  let start = if rows {
-    table_range.start.row.saturating_add(leading_rows)
+  let (start, target, end) = if rows {
+    (first_row, address.row, last_row)
   } else {
-    table_range.start.col
-  };
-  let target = if rows { address.row } else { address.col };
-  let end = if rows {
-    table_range.end.row
-  } else {
-    table_range.end.col
+    (table_range.start.col, address.col, table_range.end.col)
   };
   let period = first_size.saturating_add(second_size);
   if target < start || target > end || period == 0 {
@@ -567,11 +561,11 @@ fn stripe_region(
     CellRange::new(
       CellAddress {
         col: stripe_start,
-        row: table_range.start.row,
+        row: first_row,
       },
       CellAddress {
         col: stripe_end,
-        row: table_range.end.row,
+        row: last_row,
       },
     )
   })
@@ -584,43 +578,26 @@ fn merge_custom_table_differential(
   region: CellRange,
   address: CellAddress,
 ) {
-  if let Some(slot) = result
-    .differential_format_ids
-    .iter_mut()
-    .find(|slot| slot.is_none())
-  {
-    *slot = Some(format_id);
+  if styles.differential_fill_record(format_id).is_some() {
+    result.fill = Some(TableFill::Differential(format_id));
   }
-  if let Some(fill) = styles.differential_fill_color(format_id) {
-    result.fill = Some(fill);
-  }
-  let Some(border) = styles.differential_borders(format_id) else {
+  let Some([left, right, top, bottom, vertical, horizontal]) =
+    styles.differential_border_edits(format_id)
+  else {
     return;
   };
-  if address.col == region.start.col && border.left.is_some() {
-    result.borders.left = border.left;
-  }
-  if address.col == region.end.col && border.right.is_some() {
-    result.borders.right = border.right;
-  }
-  if address.row == region.start.row && border.top.is_some() {
-    result.borders.top = border.top;
-  }
-  if address.row == region.end.row && border.bottom.is_some() {
-    result.borders.bottom = border.bottom;
-  }
-  let (vertical, horizontal) = styles.differential_inner_borders(format_id);
-  if address.col > region.start.col && vertical.is_some() {
-    result.borders.left = vertical;
-  }
-  if address.col < region.end.col && vertical.is_some() {
-    result.borders.right = vertical;
-  }
-  if address.row > region.start.row && horizontal.is_some() {
-    result.borders.top = horizontal;
-  }
-  if address.row < region.end.row && horizontal.is_some() {
-    result.borders.bottom = horizontal;
+  for (side, (on_edge, edge, inside)) in [
+    (address.col == region.start.col, left, vertical),
+    (address.col == region.end.col, right, vertical),
+    (address.row == region.start.row, top, horizontal),
+    (address.row == region.end.row, bottom, horizontal),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    if let Some(line) = if on_edge { edge } else { inside } {
+      result.borders.set_side(side, line);
+    }
   }
 }
 
@@ -630,12 +607,11 @@ fn light1_style(
   range: CellRange,
   address: CellAddress,
 ) -> BuiltinTableCellStyle {
-  // LibreOffice defaulttablestyles.inc, generated from ECMA-376
-  // presetTableStyles.xml: Light1 uses bold dk1 for headers/totals/edge
-  // columns, a dk1 rule around the table, and a shaded lt1 first stripe.
+  // Light1's whole-table DXF draws the top and bottom of the range.
+  // Header and total rows add their own rules at the data boundary.
   let dark1 = styles.theme_color(1, 0.0);
   let mut result = BuiltinTableCellStyle {
-    borders: horizontal_table_rule(range, address, dark1, 1.0),
+    borders: horizontal_outer_table_rules(range, address, dark1, 1.0),
     ..BuiltinTableCellStyle::default()
   };
   if is_header(table, range, address) {
@@ -648,9 +624,13 @@ fn light1_style(
     result.borders.top = border(dark1, 1.0, false);
   } else {
     apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
-    if is_first_row_stripe(table, range, address) {
-      result.fill = styles.theme_color(0, -0.149_998_474_074_526_2);
-    }
+    apply_first_table_stripe_fill(
+      table,
+      range,
+      address,
+      styles.theme_color(0, -0.149_998_474_074_526_2),
+      &mut result,
+    );
   }
   result
 }
@@ -686,7 +666,7 @@ fn light_accent_grid_style(
   apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
 
   if is_header(table, range, address) {
-    result.fill = accent;
+    result.fill = accent.map(TableFill::Solid);
     result.text_color = light1;
     result.bold = true;
   } else if is_total(table, range, address) {
@@ -747,7 +727,6 @@ fn light_tinted_grid_style(
     borders: grid_table_rules(accent, 1.0),
     ..BuiltinTableCellStyle::default()
   };
-  apply_first_table_stripe_fill(table, range, address, stripe, &mut result);
   apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
   if is_header(table, range, address) {
     result.bold = true;
@@ -755,6 +734,8 @@ fn light_tinted_grid_style(
   } else if is_total(table, range, address) {
     result.bold = true;
     result.borders.top = border(accent, 1.0, true);
+  } else {
+    apply_first_table_stripe_fill(table, range, address, stripe, &mut result);
   }
   result
 }
@@ -772,7 +753,12 @@ fn medium_header_fill_style(
   let accent = styles.theme_color(accent_theme, 0.0);
   let light1 = styles.theme_color(0, 0.0);
   let dark1 = styles.theme_color(1, 0.0);
-  let rule = styles.theme_color(accent_theme, 0.399_975_585_192_419_2);
+  // Medium1 specifies untinted Dark1 for the whole-table borders.
+  let rule = if accent_theme == 1 {
+    dark1
+  } else {
+    styles.theme_color(accent_theme, 0.399_975_585_192_419_2)
+  };
   let stripe = stripe_theme.and_then(|(theme, tint)| styles.theme_color(theme, tint));
   let mut result = BuiltinTableCellStyle {
     text_color: dark1,
@@ -782,7 +768,7 @@ fn medium_header_fill_style(
   apply_first_table_stripe_fill(table, range, address, stripe, &mut result);
   apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
   if is_header(table, range, address) {
-    result.fill = accent;
+    result.fill = accent.map(TableFill::Solid);
     result.text_color = light1;
     result.bold = true;
   } else if is_total(table, range, address) {
@@ -815,12 +801,12 @@ fn medium_dark_header_style(
   if (table.style.show_first_column && address.col == range.start.col)
     || (table.style.show_last_column && address.col == range.end.col)
   {
-    result.fill = accent;
+    result.fill = accent.map(TableFill::Solid);
     result.text_color = light1;
     result.bold = true;
   }
   if is_header(table, range, address) {
-    result.fill = accent;
+    result.fill = accent.map(TableFill::Solid);
     result.text_color = light1;
     result.bold = true;
     result.borders.bottom = border(dark1, 2.0, false);
@@ -856,7 +842,7 @@ fn medium_tinted_grid_style(
     )
   };
   let mut result = BuiltinTableCellStyle {
-    fill,
+    fill: fill.map(TableFill::Solid),
     text_color: dark1,
     borders: grid_table_rules(grid, 1.0),
     ..BuiltinTableCellStyle::default()
@@ -887,7 +873,9 @@ fn dark_split_accent_style(
   let dark1 = styles.theme_color(1, 0.0);
   let light1 = styles.theme_color(0, 0.0);
   let mut result = BuiltinTableCellStyle {
-    fill: styles.theme_color(body_theme, 0.799_981_688_894_314_4),
+    fill: styles
+      .theme_color(body_theme, 0.799_981_688_894_314_4)
+      .map(TableFill::Solid),
     ..BuiltinTableCellStyle::default()
   };
   apply_first_table_stripe_fill(
@@ -899,7 +887,7 @@ fn dark_split_accent_style(
   );
   apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
   if is_header(table, range, address) {
-    result.fill = styles.theme_color(header_theme, 0.0);
+    result.fill = styles.theme_color(header_theme, 0.0).map(TableFill::Solid);
     result.text_color = light1;
   } else if is_total(table, range, address) {
     result.text_color = dark1;
@@ -927,7 +915,7 @@ fn medium2_style(
     ..BuiltinTableCellStyle::default()
   };
   if is_header(table, range, address) {
-    result.fill = accent1;
+    result.fill = accent1.map(TableFill::Solid);
     result.text_color = light1;
     result.bold = true;
   } else if is_total(table, range, address) {
@@ -940,46 +928,54 @@ fn medium2_style(
   } else {
     apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
     if is_first_row_stripe(table, range, address) {
-      result.fill = styles.theme_color(4, 0.799_981_688_894_314_4);
+      result.fill = styles
+        .theme_color(4, 0.799_981_688_894_314_4)
+        .map(TableFill::Solid);
     }
   }
   result
 }
 
-fn medium9_style(
+fn medium_inner_grid_style(
   table: &TableResourceCatalog,
   styles: &StylesCatalog,
   range: CellRange,
   address: CellAddress,
+  theme: u32,
 ) -> BuiltinTableCellStyle {
-  // Office Medium9 has thin internal rules, a thick header bottom and a
-  // thick totals top, with no outer frame. FilterColumn's printer mapping
-  // renders these at 0.96/2.76pt (100%) and 0.36/1.20pt (45%): retain the
-  // nominal thin/thick weights here and let fixed output apply that mapping.
-  let accent1 = styles.theme_color(4, 0.0);
-  let light1 = styles.theme_color(0, 0.0);
-  let dark1 = styles.theme_color(1, 0.0);
+  // Medium8–14 share white inner rules, including the thick header and
+  // totals separators. Medium8 uses shades of Light1 for its body bands.
+  let accent = styles.theme_color(theme, 0.0);
+  let light = styles.theme_color(0, 0.0);
+  let (base, stripe) = if theme == 1 {
+    (
+      styles.theme_color(0, -0.149_998_474_074_526_2),
+      styles.theme_color(0, -0.349_986_266_670_735_8),
+    )
+  } else {
+    (
+      styles.theme_color(theme, 0.799_981_688_894_314_4),
+      styles.theme_color(theme, 0.599_993_896_298_104_8),
+    )
+  };
   let mut result = BuiltinTableCellStyle {
-    fill: styles.theme_color(4, 0.799_981_688_894_314_4),
-    borders: inner_table_rules(range, address, light1, 1.0),
-    text_color: dark1,
+    fill: base.map(TableFill::Solid),
+    borders: inner_table_rules(range, address, light, 1.0),
+    text_color: styles.theme_color(1, 0.0),
     ..BuiltinTableCellStyle::default()
   };
+  apply_first_table_stripe_fill(table, range, address, stripe, &mut result);
+  apply_emphasized_edge_columns(table, range, address, light, &mut result);
   if is_header(table, range, address) {
-    result.fill = accent1;
-    result.text_color = light1;
     result.bold = true;
-    result.borders.bottom = border(light1, 3.0, false);
+    result.borders.bottom = border(light, 3.0, false);
   } else if is_total(table, range, address) {
-    result.fill = accent1;
-    result.text_color = light1;
     result.bold = true;
-    result.borders.top = border(light1, 3.0, false);
-  } else {
-    apply_emphasized_edge_columns(table, range, address, dark1, &mut result);
-    if is_first_row_stripe(table, range, address) {
-      result.fill = styles.theme_color(4, 0.599_993_896_298_104_8);
-    }
+    result.borders.top = border(light, 3.0, false);
+  }
+  if result.bold {
+    result.fill = accent.map(TableFill::Solid);
+    result.text_color = light;
   }
   result
 }
@@ -1042,7 +1038,7 @@ fn apply_first_table_stripe_fill(
   result: &mut BuiltinTableCellStyle,
 ) {
   if is_first_row_stripe(table, range, address) || is_first_column_stripe(table, range, address) {
-    result.fill = fill;
+    result.fill = fill.map(TableFill::Solid);
   }
 }
 
@@ -1053,19 +1049,6 @@ fn border(color: Option<RgbColor>, width_pt: f32, compound: bool) -> Option<Bord
     compound,
     ..BorderStyle::default()
   })
-}
-
-fn horizontal_table_rule(
-  _range: CellRange,
-  _address: CellAddress,
-  color: Option<RgbColor>,
-  width_pt: f32,
-) -> BorderRecord {
-  BorderRecord {
-    top: border(color, width_pt, false),
-    bottom: border(color, width_pt, false),
-    ..BorderRecord::default()
-  }
 }
 
 fn outer_table_rules(
@@ -1080,6 +1063,7 @@ fn outer_table_rules(
     right: (address.col == range.end.col).then_some(line).flatten(),
     top: (address.row == range.start.row).then_some(line).flatten(),
     bottom: (address.row == range.end.row).then_some(line).flatten(),
+    ..Default::default()
   }
 }
 
@@ -1104,6 +1088,7 @@ fn grid_table_rules(color: Option<RgbColor>, width_pt: f32) -> BorderRecord {
     right: line,
     top: line,
     bottom: line,
+    ..Default::default()
   }
 }
 
@@ -1119,6 +1104,7 @@ fn all_table_rules(
     right: (address.col == range.end.col).then_some(line).flatten(),
     top: line,
     bottom: line,
+    ..Default::default()
   }
 }
 
@@ -1134,6 +1120,7 @@ fn inner_table_rules(
     right: (address.col < range.end.col).then_some(line).flatten(),
     top: (address.row > range.start.row).then_some(line).flatten(),
     bottom: (address.row < range.end.row).then_some(line).flatten(),
+    ..Default::default()
   }
 }
 
@@ -1142,7 +1129,7 @@ pub(crate) fn apply_builtin_table_text_style(
   styles: &StylesCatalog,
   text_style: &mut TextStyle,
 ) {
-  for format_id in style.differential_format_ids.into_iter().flatten() {
+  for format_id in style.font_format_ids.into_iter().flatten() {
     styles.apply_differential_text_style(format_id, text_style);
   }
   if let Some(color) = style.text_color {
@@ -1157,14 +1144,11 @@ impl TableColumnModel {
   fn from_table_column(column: &x::TableColumn) -> Self {
     Self {
       id: column.id,
-      name: column.name.clone(),
+      name: super::text::decode_excel_escaped_text(&column.name),
       unique_name: column.unique_name.clone(),
       totals_row_function: column.totals_row_function,
       totals_row_label: column.totals_row_label.clone(),
       query_table_field_id: column.query_table_field_id,
-      header_row_format_id: column.header_row_differential_formatting_id,
-      data_format_id: column.data_format_id,
-      totals_row_format_id: column.totals_row_differential_formatting_id,
       has_calculated_formula: column.calculated_column_formula.is_some(),
       has_totals_formula: column.totals_row_formula.is_some(),
       has_xml_column_properties: column.xml_column_properties.is_some(),
@@ -1176,7 +1160,12 @@ impl TableColumnModel {
 impl TableStyleModel {
   fn from_table_style_info(style: &x::TableStyleInfo) -> Self {
     Self {
-      name: style.name.clone(),
+      // TableStyleInfo uses ST_Xstring. The matching stylesheet definition
+      // uses xsd:string and can store the same newline as an XML character ref.
+      name: style
+        .name
+        .as_deref()
+        .map(super::text::decode_excel_escaped_text),
       show_first_column: style.show_first_column.is_some_and(|value| value.as_bool()),
       show_last_column: style.show_last_column.is_some_and(|value| value.as_bool()),
       show_row_stripes: style.show_row_stripes.is_some_and(|value| value.as_bool()),
@@ -1191,9 +1180,7 @@ impl TableStyleModel {
 mod tests {
   use std::sync::Arc;
 
-  use super::super::styles::{
-    DifferentialFormatRecord, FillRecord, FontRecord, TableStyleElementRecord,
-  };
+  use super::super::styles::{DifferentialFormatRecord, FontRecord, TableStyleElementRecord};
   use super::*;
 
   fn custom_table(style_name: &str) -> TableResourceCatalog {
@@ -1209,12 +1196,8 @@ mod tests {
       table_type: None,
       header_rows: 1,
       totals_rows: 1,
-      header_row_format_id: None,
-      data_format_id: None,
-      totals_row_format_id: None,
       border_format_id: None,
       columns: Vec::new(),
-      has_auto_filter: true,
       has_sort_state: false,
       style: TableStyleModel {
         name: Some(style_name.to_string()),
@@ -1223,6 +1206,7 @@ mod tests {
       },
       has_extensions: false,
       query_tables: 0,
+      filtered_data_rows: None,
       hidden_rows: Vec::new(),
     }
   }
@@ -1286,7 +1270,10 @@ mod tests {
       &styles,
       CellAddress { col: 2, row: 1 },
     );
-    assert_eq!(header.fill, Some(blue));
+    assert_eq!(
+      header.fill.and_then(|fill| fill.resolve(&styles)),
+      Some(FillRecord::solid(blue))
+    );
     let mut header_text = TextStyle::default();
     apply_builtin_table_text_style(header, &styles, &mut header_text);
     assert_eq!(header_text.font_family.as_deref(), Some("Arial"));
@@ -1298,91 +1285,28 @@ mod tests {
       &styles,
       CellAddress { col: 2, row: 3 },
     );
-    assert_eq!(first_stripe.fill, Some(blue));
+    assert_eq!(
+      first_stripe.fill.and_then(|fill| fill.resolve(&styles)),
+      Some(FillRecord::solid(blue))
+    );
     let second_stripe = builtin_table_style_for_address(
       std::slice::from_ref(&table),
       &styles,
       CellAddress { col: 2, row: 4 },
     );
-    assert_eq!(second_stripe.fill, Some(red));
-  }
-
-  #[test]
-  fn cached_column_paint_differentials_do_not_override_table_style() {
-    let red = RgbColor { r: 255, g: 0, b: 0 };
-    let blue = RgbColor { r: 0, g: 0, b: 255 };
-    let mut styles = StylesCatalog::default();
-    let cached_border = BorderRecord {
-      left: border(Some(red), 3.0, false),
-      right: border(Some(red), 3.0, false),
-      top: border(Some(red), 3.0, false),
-      bottom: border(Some(red), 3.0, false),
-    };
-    styles.differential_format_records = vec![
-      DifferentialFormatRecord {
-        fill: Some(FillRecord {
-          color: Some(red),
-          ..Default::default()
-        }),
-        border: Some(cached_border),
-        ..DifferentialFormatRecord::default()
-      },
-      DifferentialFormatRecord {
-        fill: Some(FillRecord {
-          color: Some(blue),
-          ..Default::default()
-        }),
-        border: Some(cached_border),
-        ..DifferentialFormatRecord::default()
-      },
-    ];
-    let mut table = custom_table("TableStyleMedium21");
-    let original_fill = builtin_table_style_for_address(
-      std::slice::from_ref(&table),
-      &styles,
-      CellAddress { col: 1, row: 3 },
-    )
-    .fill;
-    table.data_format_id = Some(0);
-    table.columns = (1..=3)
-      .map(|id| TableColumnModel {
-        id,
-        name: format!("Column{id}"),
-        unique_name: None,
-        totals_row_function: None,
-        totals_row_label: None,
-        query_table_field_id: None,
-        header_row_format_id: None,
-        data_format_id: (id == 2).then_some(1),
-        totals_row_format_id: None,
-        has_calculated_formula: false,
-        has_totals_formula: false,
-        has_xml_column_properties: false,
-        has_extensions: false,
-      })
-      .collect();
-
-    let first_column = builtin_table_style_for_address(
-      std::slice::from_ref(&table),
-      &styles,
-      CellAddress { col: 1, row: 3 },
-    );
-    assert_eq!(first_column.fill, original_fill);
-    let second_column = builtin_table_style_for_address(
-      std::slice::from_ref(&table),
-      &styles,
-      CellAddress { col: 2, row: 3 },
-    );
-    assert_eq!(second_column.fill, original_fill);
-    for cell in [first_column, second_column] {
-      assert!(cell.borders.left.is_none());
-      assert!(cell.borders.right.is_none());
-      assert!(cell.borders.top.is_none());
-      assert!(cell.borders.bottom.is_none());
-    }
     assert_eq!(
-      second_column.differential_format_ids[..2],
-      [Some(0), Some(1)]
+      second_stripe.fill.and_then(|fill| fill.resolve(&styles)),
+      Some(FillRecord::solid(red))
+    );
+
+    let totals = builtin_table_style_for_address(
+      std::slice::from_ref(&table),
+      &styles,
+      CellAddress { col: 2, row: 5 },
+    );
+    assert_eq!(
+      totals.fill.and_then(|fill| fill.resolve(&styles)),
+      Some(FillRecord::solid(red))
     );
   }
 
@@ -1476,6 +1400,7 @@ mod tests {
       ("TableStyleLight2", 1.0),
       ("TableStyleLight9", 1.0),
       ("TableStyleLight17", 1.0),
+      ("TableStyleMedium1", 1.0),
       ("TableStyleMedium2", 1.0),
       ("TableStyleMedium21", 2.0),
     ] {
@@ -1486,6 +1411,12 @@ mod tests {
         CellAddress { col: 1, row: 1 },
       );
       assert_eq!(header.borders.top.unwrap().width_pt, top_width, "{name}");
+      if name == "TableStyleMedium1" {
+        assert_eq!(
+          header.borders.top.map(|border| border.color),
+          styles.theme_color(1, 0.0)
+        );
+      }
       if name == "TableStyleLight17" || name == "TableStyleMedium21" {
         assert_eq!(header.borders.bottom.unwrap().width_pt, 2.0, "{name}");
       }
@@ -1630,7 +1561,11 @@ mod tests {
         &styles,
         CellAddress { col: 6, row },
       );
-      assert_eq!(actual.fill, expected, "Medium9 row {row}");
+      assert_eq!(
+        actual.fill,
+        expected.map(TableFill::Solid),
+        "Medium9 row {row}"
+      );
     }
     styles.differential_format_records = [dark, light]
       .into_iter()
@@ -1672,7 +1607,11 @@ mod tests {
         &styles,
         CellAddress { col: 6, row },
       );
-      assert_eq!(actual.fill, expected, "2/3 stripe row {row}");
+      assert_eq!(
+        actual.fill.and_then(|fill| fill.resolve(&styles)),
+        expected.map(FillRecord::solid),
+        "2/3 stripe row {row}"
+      );
     }
     let region = table_style_element_region(
       &table,
@@ -1690,7 +1629,8 @@ mod tests {
       CellAddress { col: 6, row: 19 },
     );
     assert_eq!(
-      actual.fill, light,
+      actual.fill.and_then(|fill| fill.resolve(&styles)),
+      light.map(FillRecord::solid),
       "mixed hiding retains three visible rows in the second stripe"
     );
   }

@@ -9,8 +9,8 @@ use super::shape_properties::EffectProperties;
 use super::table::TableProperties;
 use super::text_body::TextBody;
 use super::text_list_style::TextListStyle;
+use super::theme::ThemeFormatScheme;
 use crate::docx::ImageCrop;
-use crate::pptx::import::PowerPointImport;
 use crate::pptx::slide::{
   BinaryResource, ChartResource, DiagramColorResource, DiagramDataResource, DiagramLayoutResource,
   DiagramStyleResource, ExtendedChartResource, ImageResource, MediaResource, ShapeLocation,
@@ -151,6 +151,7 @@ pub(crate) struct OleObjectRecord {
   pub(crate) image_width: Option<i32>,
   pub(crate) image_height: Option<i32>,
   pub(crate) show_as_icon: bool,
+  pub(crate) drawingml_preview: bool,
   pub(crate) ole_object_choice: Option<p::OleObjectChoice>,
 }
 
@@ -163,6 +164,7 @@ pub(crate) struct PictureRecord {
   pub(crate) blip_choices: Vec<a::BlipChoice>,
   pub(crate) image_resource: Option<ImageResource>,
   pub(crate) empty_blip_fill: bool,
+  pub(crate) null_embed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,8 +311,12 @@ impl Shape {
       .or_else(|| reference.line_properties.clone());
     self.shape_ref_fill_properties = reference
       .actual_fill_properties
-      .clone()
-      .or_else(|| reference.fill_properties.clone());
+      .as_ref()
+      .or(reference.fill_properties.as_ref())
+      // useBgFill belongs to the shape that authored it. A slide
+      // placeholder inherits the layout frame without acquiring this flag.
+      .filter(|fill| !matches!(fill.kind, FillKind::SlideBackground))
+      .cloned();
     self.shape_ref_effect_properties = reference
       .actual_effect_properties
       .clone()
@@ -349,19 +355,19 @@ impl Shape {
     }
   }
 
-  pub(crate) fn create_and_insert(&mut self, import: &PowerPointImport) {
-    self.create_and_insert_with_parent_fill(import, None);
+  pub(crate) fn create_and_insert(&mut self, theme: Option<&ThemeFormatScheme>) {
+    self.create_and_insert_with_parent_fill(theme, None);
   }
 
   fn create_and_insert_with_parent_fill(
     &mut self,
-    import: &PowerPointImport,
+    theme: Option<&ThemeFormatScheme>,
     parent_fill: Option<&FillProperties>,
   ) {
     self.finalize_service_name();
-    self.actual_fill_properties = self.get_actual_fill_properties(import, parent_fill);
-    self.actual_line_properties = self.get_actual_line_properties(import);
-    self.actual_effect_properties = self.get_actual_effect_properties(import);
+    self.actual_fill_properties = self.get_actual_fill_properties(theme, parent_fill);
+    self.actual_line_properties = self.get_actual_line_properties(theme);
+    self.actual_effect_properties = self.get_actual_effect_properties(theme);
     self.finalize_x_shape();
 
     let child_parent_fill = self
@@ -369,7 +375,7 @@ impl Shape {
       .clone()
       .or_else(|| parent_fill.cloned());
     for child in &mut self.children {
-      child.create_and_insert_with_parent_fill(import, child_parent_fill.as_ref());
+      child.create_and_insert_with_parent_fill(theme, child_parent_fill.as_ref());
     }
   }
 
@@ -447,21 +453,21 @@ impl Shape {
     }
   }
 
-  pub(crate) fn get_actual_fill_properties(
+  fn get_actual_fill_properties(
     &self,
-    import: &PowerPointImport,
+    theme: Option<&ThemeFormatScheme>,
     parent_fill: Option<&FillProperties>,
   ) -> Option<FillProperties> {
     // getActualFillProperties applies reference/theme/direct properties, then
     // replaces direct grpFill with the parent group fill when one exists.
     let mut actual = self.shape_ref_fill_properties.clone();
     if let Some(style_refs) = &self.shape_style_refs
-      && let Some(fill_ref) = import
-        .get_theme_fill_style(style_refs.fill_reference.index)
-        .map(|fill| {
-          fill.with_placeholder_color(style_refs.fill_reference.placeholder_color.clone())
-        })
+      && let Some(fill) =
+        theme.and_then(|theme| theme.get_fill_style(style_refs.fill_reference.index))
     {
+      let fill_ref = fill
+        .clone()
+        .with_placeholder_color(style_refs.fill_reference.placeholder_color.clone());
       actual = Some(inherit_fill_properties(fill_ref, actual.as_ref()));
     }
     if let Some(fill) = &self.fill_properties {
@@ -473,27 +479,29 @@ impl Shape {
     actual
   }
 
-  pub(crate) fn get_actual_line_properties(
+  fn get_actual_line_properties(
     &self,
-    import: &PowerPointImport,
+    theme: Option<&ThemeFormatScheme>,
   ) -> Option<LineProperties> {
     let themed = self.shape_style_refs.as_ref().and_then(|refs| {
-      import
-        .get_theme_line_style(refs.line_reference.index)
+      theme?
+        .get_line_style(refs.line_reference.index)
+        .cloned()
         .map(|line| line.with_placeholder_color(refs.line_reference.placeholder_color.clone()))
     });
     let inherited = merge_line_properties(self.shape_ref_line_properties.clone(), themed);
     merge_line_properties(inherited, self.line_properties.clone())
   }
 
-  pub(crate) fn get_actual_effect_properties(
+  fn get_actual_effect_properties(
     &self,
-    import: &PowerPointImport,
+    theme: Option<&ThemeFormatScheme>,
   ) -> Option<EffectProperties> {
     let themed = self
       .shape_style_refs
       .as_ref()
-      .and_then(|refs| import.get_theme_effect_style(refs.effect_reference.index));
+      .and_then(|refs| theme?.get_effect_style(refs.effect_reference.index))
+      .cloned();
     let inherited = merge_effect_properties(self.shape_ref_effect_properties.clone(), themed);
     merge_effect_properties(inherited, self.effect_properties.clone())
   }
@@ -558,35 +566,46 @@ impl Shape {
   }
 
   pub(crate) fn set_shape_style_refs(&mut self, style: &p::ShapeStyle) {
+    self.set_dml_style_references(
+      &style.line_reference,
+      &style.fill_reference,
+      &style.effect_reference,
+      &style.font_reference,
+    );
+  }
+
+  pub(crate) fn set_dml_style_references(
+    &mut self,
+    line: &a::LineReference,
+    fill: &a::FillReference,
+    effect: &a::EffectReference,
+    font: &a::FontReference,
+  ) {
     self.shape_style_refs = Some(ShapeStyleRefs {
       line_reference: ShapeStyleReference {
-        index: style.line_reference.index,
-        placeholder_color: style
-          .line_reference
+        index: line.index,
+        placeholder_color: line
           .line_reference_choice
           .as_ref()
           .and_then(super::color::Color::from_line_reference_choice),
       },
       fill_reference: ShapeStyleReference {
-        index: style.fill_reference.index,
-        placeholder_color: style
-          .fill_reference
+        index: fill.index,
+        placeholder_color: fill
           .fill_reference_choice
           .as_ref()
           .and_then(super::color::Color::from_fill_reference_choice),
       },
       effect_reference: ShapeStyleReference {
-        index: style.effect_reference.index,
-        placeholder_color: style
-          .effect_reference
+        index: effect.index,
+        placeholder_color: effect
           .effect_reference_choice
           .as_ref()
           .and_then(super::color::Color::from_effect_reference_choice),
       },
       font_reference: FontStyleReference {
-        index: style.font_reference.index,
-        placeholder_color: style
-          .font_reference
+        index: font.index,
+        placeholder_color: font
           .font_reference_choice
           .as_ref()
           .and_then(super::color::Color::from_font_reference_choice)
@@ -619,6 +638,7 @@ impl Shape {
       blip_choices,
       image_resource,
       empty_blip_fill,
+      null_embed: false,
     });
   }
 
@@ -631,6 +651,7 @@ impl Shape {
       blip_choices: Vec::new(),
       image_resource: None,
       empty_blip_fill: true,
+      null_embed: false,
     });
   }
 

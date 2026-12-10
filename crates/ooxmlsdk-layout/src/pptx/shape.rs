@@ -24,6 +24,11 @@ impl PptShape {
   }
 
   pub(crate) fn into_shape(mut self, slide_persist: &SlidePersist) -> Shape {
+    if let Some(fill) = &mut self.shape.fill_properties {
+      // Resolve the direct fill before this shape can be copied into a
+      // descendant fragment that reuses the same relationship ID.
+      fill.bind_bitmap(&slide_persist.image_resources);
+    }
     self.set_text_master_styles(slide_persist);
     self.apply_empty_placeholder_text(slide_persist);
     self.shape
@@ -77,6 +82,20 @@ impl PptShape {
     self
       .shape
       .apply_shape_reference_with_text(&reference, inherit_text);
+    if self.shape_location == ShapeLocation::Slide
+      && reference.shape_location == Some(ShapeLocation::Layout)
+      && let Some(body) = &mut self.shape.text_body
+    {
+      // The matched layout supplies the editing prompt. A local text body
+      // replaces these runs while retaining the inherited body properties.
+      for run in body
+        .paragraphs
+        .iter_mut()
+        .flat_map(|paragraph| &mut paragraph.runs)
+      {
+        run.kind = TextRunKind::Placeholder;
+      }
+    }
     self.shape.hidden |= directly_hidden;
     self.shape.set_placeholder(reference);
     mark_referenced(&mut slide_persist.shapes, &path);

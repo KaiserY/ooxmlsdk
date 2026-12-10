@@ -8,15 +8,16 @@ use crate::common::PathCommand;
 use crate::common::{DrawingPath, DrawingPathFillMode};
 
 use super::drawingml_geometry::{
-  append_transformed_arc, append_transformed_quadrant_arc, append_transformed_word_shape_arc,
-  bez_path_commands,
+  append_transformed_arc, append_transformed_quadrant_arc, append_transformed_word_art_arc,
+  append_transformed_word_shape_arc, bez_path_commands,
 };
 
 #[derive(Clone, Copy)]
-enum ArcSubdivision {
+pub(crate) enum ArcSubdivision {
   Adaptive,
   EqualQuadrants,
-  WordShape,
+  CompleteQuarterTurns,
+  PowerPointWordArt,
 }
 
 /// ECMA-376 Part 1 §20.1.9.22: the text rectangle uses the shape's EMU
@@ -64,31 +65,12 @@ pub(crate) fn paths_with_source_viewport(
 ) -> Option<Vec<DrawingPath>> {
   paths_with_arc_subdivision(
     geometry,
-    left,
-    top,
-    width,
-    height,
+    f64::from(left),
+    f64::from(top),
+    f64::from(width),
+    f64::from(height),
     ArcSubdivision::Adaptive,
     source_viewport,
-  )
-}
-
-/// Word's text centerlines use quadrant cubics, not a page-space tolerance.
-pub(crate) fn paths_with_quadrant_arcs(
-  geometry: &a::CustomGeometry,
-  left: f32,
-  top: f32,
-  width: f32,
-  height: f32,
-) -> Option<Vec<DrawingPath>> {
-  paths_with_arc_subdivision(
-    geometry,
-    left,
-    top,
-    width,
-    height,
-    ArcSubdivision::EqualQuadrants,
-    None,
   )
 }
 
@@ -102,27 +84,31 @@ pub(crate) fn paths_with_quarter_turn_arcs(
 ) -> Option<Vec<DrawingPath>> {
   paths_with_arc_subdivision(
     geometry,
-    left,
-    top,
-    width,
-    height,
-    ArcSubdivision::WordShape,
+    f64::from(left),
+    f64::from(top),
+    f64::from(width),
+    f64::from(height),
+    ArcSubdivision::CompleteQuarterTurns,
     None,
   )
 }
 
-fn paths_with_arc_subdivision(
+pub(super) fn paths_with_arc_subdivision(
   geometry: &a::CustomGeometry,
-  left: f32,
-  top: f32,
-  width: f32,
-  height: f32,
+  left: f64,
+  top: f64,
+  width: f64,
+  height: f64,
   arc_subdivision: ArcSubdivision,
   source_viewport: Option<(f64, f64)>,
 ) -> Option<Vec<DrawingPath>> {
   let mut paths = Vec::with_capacity(geometry.path_list.path.len());
-  let (source_width, source_height) =
-    source_viewport.unwrap_or((f64::from(width), f64::from(height)));
+  let word_art = matches!(arc_subdivision, ArcSubdivision::PowerPointWordArt);
+  let (source_width, source_height) = if word_art {
+    (65_536.0, 65_536.0)
+  } else {
+    source_viewport.unwrap_or((width, height))
+  };
   for path in &geometry.path_list.path {
     let mut output = BezPath::new();
     let viewport_width = path
@@ -152,17 +138,17 @@ fn paths_with_arc_subdivision(
       if viewport_width == 0.0 {
         1.0
       } else {
-        f64::from(width) / viewport_width
+        width / viewport_width
       },
       0.0,
       0.0,
       if viewport_height == 0.0 {
         1.0
       } else {
-        f64::from(height) / viewport_height
+        height / viewport_height
       },
-      f64::from(left),
-      f64::from(top),
+      left,
+      top,
     ]);
     let point_coordinates = |point: &a::Point| -> Option<(f64, f64)> {
       Some((
@@ -171,20 +157,26 @@ fn paths_with_arc_subdivision(
       ))
     };
     let mut current = None::<(f64, f64)>;
-    let mut subpath_start = None::<(f64, f64)>;
     for choice in &path.path_choice {
       match choice {
         a::PathChoice::CloseShapePath => {
+          // Office ends the subpath at close. A following segment must start
+          // with moveTo, or the host omits this custom geometry.
+          current.take()?;
           output.close_path();
-          current = subpath_start;
         }
         a::PathChoice::MoveTo(move_to) => {
           let point = point_coordinates(&move_to.point)?;
+          let point = if word_art {
+            (point.0.round(), point.1.round())
+          } else {
+            point
+          };
           output.move_to(map_coordinates * kurbo::Point::new(point.0, point.1));
           current = Some(point);
-          subpath_start = Some(point);
         }
         a::PathChoice::LineTo(line_to) => {
+          current?;
           let point = point_coordinates(&line_to.point)?;
           output.line_to(map_coordinates * kurbo::Point::new(point.0, point.1));
           current = Some(point);
@@ -243,6 +235,18 @@ fn paths_with_arc_subdivision(
             current = Some(end);
             continue;
           }
+          if word_art {
+            let end = append_transformed_word_art_arc(
+              &mut output,
+              start.into(),
+              kurbo::Vec2::new(radius_x, radius_y),
+              angle_radians(start_angle),
+              angle_radians(sweep_angle),
+              map_coordinates,
+            );
+            current = Some((end.x, end.y));
+            continue;
+          }
           let arc = drawingml_arc(start, radius_x, radius_y, start_angle, sweep_angle)?;
           let end = arc.eval(1.0);
           match arc_subdivision {
@@ -250,9 +254,10 @@ fn paths_with_arc_subdivision(
             ArcSubdivision::EqualQuadrants => {
               append_transformed_quadrant_arc(&mut output, arc, map_coordinates);
             }
-            ArcSubdivision::WordShape => {
+            ArcSubdivision::CompleteQuarterTurns => {
               append_transformed_word_shape_arc(&mut output, arc, map_coordinates);
             }
+            ArcSubdivision::PowerPointWordArt => unreachable!(),
           }
           current = Some((end.x, end.y));
         }

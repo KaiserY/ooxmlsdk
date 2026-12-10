@@ -127,7 +127,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     match self.first_value(value) {
       FormulaValue::Number(value) => Some(value),
       FormulaValue::Boolean(value) => Some(if value { 1.0 } else { 0.0 }),
-      FormulaValue::String(value) => formula_number_from_text(&value, self.book.date_system),
+      FormulaValue::String(value) => {
+        formula_number_from_text(&value, self.book.date_system, self.grammar)
+      }
       FormulaValue::Blank => Some(0.0),
       FormulaValue::Error(_) => None,
       FormulaValue::Matrix(_) | FormulaValue::Reference(_) | FormulaValue::RefList(_) => None,

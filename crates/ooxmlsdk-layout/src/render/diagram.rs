@@ -866,16 +866,19 @@ impl DiagramTextBody {
     }
   }
 
-  fn set_vertical_anchor(&mut self, anchor: a::TextAnchoringTypeValues) {
-    let mut body_properties = self.body_properties.clone().unwrap_or_default();
-    body_properties.anchor = Some(anchor);
-    self.body_properties = Some(body_properties);
+  fn set_default_vertical_anchor(&mut self, anchor: a::TextAnchoringTypeValues) {
+    self
+      .body_properties
+      .get_or_insert_with(Default::default)
+      .anchor
+      .get_or_insert(anchor);
   }
 
   fn set_horizontal_anchor_center(&mut self, centered: bool) {
-    let mut body_properties = self.body_properties.clone().unwrap_or_default();
-    body_properties.anchor_center = Some(centered.into());
-    self.body_properties = Some(body_properties);
+    self
+      .body_properties
+      .get_or_insert_with(Default::default)
+      .anchor_center = Some(centered.into());
   }
 
   fn has_child_text(&self) -> bool {
@@ -927,7 +930,12 @@ impl DiagramTextBody {
       paragraph.level = Some(normalized_level);
       let mut properties = paragraph.paragraph_properties.clone().unwrap_or_default();
       properties.level = Some(i32::from(normalized_level));
-      if normalized_level >= start_bullets_at_level {
+      if normalized_level >= start_bullets_at_level
+        && !matches!(
+          properties.paragraph_properties_choice4.as_ref(),
+          Some(a::ParagraphPropertiesChoice4::NoBullet)
+        )
+      {
         if properties.left_margin.is_none() {
           properties.left_margin = Some(
             SMARTART_TX_BULLET_INDENT_EMU
@@ -939,11 +947,13 @@ impl DiagramTextBody {
           properties.indent = Some(-SMARTART_TX_BULLET_INDENT_EMU);
           paragraph.synthesized_bullet_indent = true;
         }
-        properties.paragraph_properties_choice4 = Some(
-          a::ParagraphPropertiesChoice4::CharacterBullet(a::CharacterBullet {
-            char: "\u{2022}".to_string(),
-          }),
-        );
+        properties
+          .paragraph_properties_choice4
+          .get_or_insert_with(|| {
+            a::ParagraphPropertiesChoice4::CharacterBullet(a::CharacterBullet {
+              char: "\u{2022}".to_string(),
+            })
+          });
         is_bullet_list = true;
       } else if properties.paragraph_properties_choice4.is_none() {
         properties.paragraph_properties_choice4 = Some(a::ParagraphPropertiesChoice4::NoBullet);
@@ -1503,7 +1513,8 @@ pub fn layout_shapes(
 #[derive(Clone, Copy)]
 pub(crate) enum DiagramLabelMeasure {
   FitScale { shape_local_extents: bool },
-  RequiredHeight,
+  RequiredHeight { font_linked: bool },
+  WidthFitScale { wrap: bool },
 }
 
 type DiagramLabelFit<'a> = dyn FnMut(&DiagramShape, DiagramLabelMeasure) -> Option<f32> + 'a;
@@ -1580,8 +1591,9 @@ struct DiagramShapeNode {
   hierarchy_children_placed: bool,
   linear_children_placed: bool,
   hierarchy_connector: Option<hierarchy::Connector>,
+  position_offset_fraction: (f32, f32),
   neighbor_offset_fraction: (f32, f32),
-  neighbor_offset_pt: (f32, f32),
+  position_reference_size: (f32, f32),
   move_with: Option<String>,
   custom_scale: (f32, f32),
   algorithms: Vec<LayoutAlgorithm>,
@@ -1630,6 +1642,7 @@ struct DiagramShapeNode {
   outer_linear_size: [Option<f32>; 2],
   outer_user_values: Vec<(dgm::ConstraintValues, f32)>,
   linear_geometry_scale: (f32, f32),
+  linear_connector_slot: bool,
   linear_connector: Option<Box<linear::NamedConnector>>,
   radial_connector: Option<RadialConnector>,
   circular_connector: Option<circular_connector::Dimensions>,
@@ -1638,9 +1651,12 @@ struct DiagramShapeNode {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RadialConnector {
-  label_scale: f32,
-  connection_distance: f32,
+enum RadialConnector {
+  Fitted {
+    label_scale: f32,
+    connection_distance: f32,
+  },
+  BetweenGroups,
 }
 
 // Word measures automatic block-arrow clearances from the source and
@@ -1678,6 +1694,7 @@ struct DiagramRule {
   point_type: Option<dgm::ElementValues>,
   value: f32,
   child_factor: Option<f32>,
+  self_growth_factor: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1848,6 +1865,10 @@ pub(crate) struct CachedTextNode<'a> {
 }
 
 impl CachedTextNode<'_> {
+  pub(crate) fn geometry_properties(&self) -> &dgm::PropertySet {
+    self.separate_geometry.unwrap_or(self.properties)
+  }
+
   pub(crate) fn palette_fill(&self, palette: &dyn DiagramPalette) -> Option<(RgbColor, f32)> {
     let (color, opacity) = palette.paint(
       DiagramPaintChannel::Text,
@@ -2077,8 +2098,9 @@ fn build_diagram_shape_tree(
       hierarchy_children_placed: false,
       linear_children_placed: false,
       hierarchy_connector: None,
+      position_offset_fraction: (0.0, 0.0),
       neighbor_offset_fraction: (0.0, 0.0),
-      neighbor_offset_pt: (0.0, 0.0),
+      position_reference_size: (0.0, 0.0),
       move_with: None,
       custom_scale: (1.0, 1.0),
       algorithms: Vec::new(),
@@ -2127,6 +2149,7 @@ fn build_diagram_shape_tree(
       outer_linear_size: [None; 2],
       outer_user_values: Vec::new(),
       linear_geometry_scale: (1.0, 1.0),
+      linear_connector_slot: false,
       linear_connector: None,
       radial_connector: None,
       circular_connector: None,
@@ -2387,6 +2410,35 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       }
       return;
     }
+    // ECMA-376 21.4.2.14 / L.4.15.2.1: forEach selects data points;
+    // presName and presAssocID together identify their presentation. Different
+    // choose branches can have different names, so a position in the data
+    // sequence is not an index in each per-name presentation vector.
+    // Use the complete associated presentation graph when it is available.
+    // Older/sample models without that graph retain the template traversal.
+    if let Some(points) = self.for_each_data_points(for_each) {
+      let old_point = self.iteration_point;
+      let old_index = self.current_index;
+      let old_step = self.current_step;
+      let old_count = self.current_count;
+      self.current_step = 1;
+      self.current_count = points.len();
+      for (index, point) in points.into_iter().enumerate() {
+        self.current_index = index;
+        self.iteration_point = Some(point);
+        for choice in &for_each.for_each_choice {
+          self.visit_for_each_choice(choice);
+        }
+      }
+      self.iteration_point = old_point;
+      self.current_index = old_index;
+      self.current_step = old_step;
+      self.current_count = old_count;
+      return;
+    }
+    // Only template traversal has to approximate the last transition from
+    // the loop position. A bound axis can still follow the last point
+    // selected by a stride or count to a sibling outside that selection.
     let hide_last_transition = for_each
       .hide_last_trans
       .as_ref()
@@ -2395,11 +2447,11 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .map(bool::from)
       .unwrap_or(true);
     if hide_last_transition
-      && for_each.axis.as_ref().is_some_and(|axes| {
-        axes
-          .first()
-          .is_some_and(|axis| *axis == dgm::AxisValues::FollowSibling)
-      })
+      && for_each
+        .axis
+        .as_deref()
+        .and_then(|axes| axes.first())
+        .is_some_and(|axis| *axis == dgm::AxisValues::FollowSibling)
       && self.current_index.saturating_add(self.current_step) >= self.current_count
     {
       return;
@@ -2428,32 +2480,6 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .and_then(|starts| starts.first())
       .copied()
       .unwrap_or(1);
-    // ECMA-376 21.4.2.14 / L.4.15.2.1: forEach selects data points;
-    // presName and presAssocID together identify their presentation. Different
-    // choose branches can have different names, so a position in the data
-    // sequence is not an index in each per-name presentation vector.
-    // Use the complete associated presentation graph when it is available.
-    // Older/sample models without that graph retain the template traversal.
-    if let Some(points) = self.for_each_data_points(for_each) {
-      let old_point = self.iteration_point;
-      let old_index = self.current_index;
-      let old_step = self.current_step;
-      let old_count = self.current_count;
-      self.current_step = 1;
-      self.current_count = points.len();
-      for (index, point) in points.into_iter().enumerate() {
-        self.current_index = index;
-        self.iteration_point = Some(point);
-        for choice in &for_each.for_each_choice {
-          self.visit_for_each_choice(choice);
-        }
-      }
-      self.iteration_point = old_point;
-      self.current_index = old_index;
-      self.current_step = old_step;
-      self.current_count = old_count;
-      return;
-    }
     let assistant_indices = (point_type == dgm::ElementValues::Assistant)
       .then(|| self.connected_assistant_template_indices());
     let mut children = 1usize;
@@ -2568,9 +2594,9 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         .filter_map(|index| points.get(index).copied())
         .collect();
     }
-    // A typed self-axis inside an outer data iterator is a filter. An empty
-    // result must not fall back to an unrelated presentation with the same name.
-    if axes == [dgm::AxisValues::_Self] && self.iteration_point.is_some() {
+    // A bound iterator already has its data context. An empty axis selection
+    // (for example, no preceding sibling) should emit no presentation node.
+    if self.iteration_point.is_some() && (points.is_empty() || axes == [dgm::AxisValues::_Self]) {
       return Some(points);
     }
     if points.is_empty() {
@@ -2737,35 +2763,54 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         self.depth_for_condition(self.current_point),
         branch.val.parse::<i32>().unwrap_or_default(),
       ),
-      dgm::FunctionValues::Position => self.compare_condition(
-        branch.operator,
-        self.iteration_position(),
-        branch.val.parse::<i32>().unwrap_or_default(),
-      ),
-      dgm::FunctionValues::ReversePosition => self.compare_condition(
-        branch.operator,
-        self.iteration_reverse_position(),
-        branch.val.parse::<i32>().unwrap_or_default(),
-      ),
-      dgm::FunctionValues::PositionEven => self.compare_condition(
-        branch.operator,
-        i32::from(self.iteration_position() % 2 == 0),
-        branch.val.parse::<i32>().unwrap_or_default(),
-      ),
-      dgm::FunctionValues::PositionOdd => self.compare_condition(
-        branch.operator,
-        i32::from(self.iteration_position() % 2 != 0),
-        branch.val.parse::<i32>().unwrap_or_default(),
-      ),
+      dgm::FunctionValues::Position
+      | dgm::FunctionValues::ReversePosition
+      | dgm::FunctionValues::PositionEven
+      | dgm::FunctionValues::PositionOdd => {
+        let (index, count) = self.condition_position(branch);
+        let position = index.saturating_add(1);
+        let value = match branch.function {
+          dgm::FunctionValues::ReversePosition => count.saturating_sub(index) as i32,
+          dgm::FunctionValues::PositionEven => i32::from(position.is_multiple_of(2)),
+          dgm::FunctionValues::PositionOdd => i32::from(!position.is_multiple_of(2)),
+          _ => position as i32,
+        };
+        self.compare_condition(
+          branch.operator,
+          value,
+          branch.val.parse::<i32>().unwrap_or_default(),
+        )
+      }
     }
   }
 
-  fn iteration_position(&self) -> i32 {
-    self.current_index.saturating_add(1) as i32
-  }
-
-  fn iteration_reverse_position(&self) -> i32 {
-    self.current_count.saturating_sub(self.current_index) as i32
+  fn condition_position(&self, branch: &dgm::DiagramChooseIf) -> (usize, usize) {
+    // A condition on the bound point reads the semantic sibling order even
+    // when the enclosing forEach visits that order in reverse.
+    if branch.axis.as_deref() == Some(&[dgm::AxisValues::_Self])
+      && let Some(point) = self.iteration_point
+      && let Some(parent) = self.parent_connection_for_point(point)
+    {
+      let index = parent.source_position as usize;
+      let mut count = self
+        .connections
+        .connection
+        .iter()
+        .filter(|connection| {
+          connection
+            .r#type
+            .is_none_or(|kind| kind == dgm::ConnectionValues::ParentOf)
+            && connection.source_id == parent.source_id
+        })
+        .count();
+      if count > 1 && point.r#type == Some(dgm::PointValues::SiblingTransition) {
+        count -= 1;
+      }
+      if index < count {
+        return (index, count);
+      }
+    }
+    (self.current_index, self.current_count)
   }
 
   fn compare_condition(
@@ -3072,7 +3117,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         select(sibling);
       }
     } else {
-      for sibling in siblings[..index].iter().rev() {
+      for sibling in &siblings[..index] {
         select(sibling);
       }
     }
@@ -3471,6 +3516,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
             [Child, Descendant] if document => Some(DiagramBranchText::Descendants),
             [Descendant] if !document => Some(DiagramBranchText::Descendants),
             [Child, DescendantOrSelf] if document => Some(DiagramBranchText::RootAndDescendants),
+            [DescendantOrSelf] if !document => Some(DiagramBranchText::RootAndDescendants),
             _ => None,
           }
         })
@@ -3590,6 +3636,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       }
     }
     let preset_geometry = shape_atom.and_then(diagram_layout_preset_geometry);
+    let offset = |value: Option<i32>| value.unwrap_or_default() as f32 / 100_000.0;
     let child = DiagramShapeNode {
       internal_name: name.to_string(),
       text_body,
@@ -3604,16 +3651,16 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       hierarchy_children_placed: false,
       linear_children_placed: false,
       hierarchy_connector: None,
-      neighbor_offset_pt: (0.0, 0.0),
-      neighbor_offset_fraction: presentation_point
-        .property_set
-        .as_ref()
-        .map_or((0.0, 0.0), |p| {
-          (
-            p.neighbor_offset_width.unwrap_or_default() as f32 / 100_000.0,
-            p.neighbor_offset_height.unwrap_or_default() as f32 / 100_000.0,
-          )
-        }),
+      position_offset_fraction: properties.map_or((0.0, 0.0), |p| {
+        (offset(p.factor_width), offset(p.factor_height))
+      }),
+      neighbor_offset_fraction: properties.map_or((0.0, 0.0), |p| {
+        (
+          offset(p.neighbor_offset_width),
+          offset(p.neighbor_offset_height),
+        )
+      }),
+      position_reference_size: (0.0, 0.0),
       move_with: layout_node.move_with.clone(),
       custom_scale: presentation_point
         .property_set
@@ -3688,6 +3735,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       outer_linear_size: [None; 2],
       outer_user_values: Vec::new(),
       linear_geometry_scale: (1.0, 1.0),
+      linear_connector_slot: false,
       linear_connector: None,
       radial_connector: None,
       circular_connector: None,
@@ -4312,6 +4360,13 @@ fn parse_rules(rules: &dgm::RuleList) -> Vec<DiagramRule> {
           rule.r#for == Some(dgm::ConstraintRelationshipValues::Child) && factor.is_finite()
         })
         .map(|factor| factor as f32),
+      self_growth_factor: (rule
+        .r#for
+        .is_none_or(|scope| scope == dgm::ConstraintRelationshipValues::_Self)
+        && rule.val.is_some_and(f64::is_nan)
+        && rule.max.is_none_or(f64::is_nan))
+      .then(|| rule.fact.unwrap_or(1.0) as f32)
+      .filter(|factor| factor.is_finite() && *factor >= 0.0),
     })
     .collect()
 }
@@ -4866,19 +4921,18 @@ fn layout_diagram_shape_tree(root: &mut DiagramShapeNode, label_fit: &mut Diagra
   assign_diagram_font_sync_groups(root, &[]);
   layout_diagram_shape_node(root, None, &[], &[], None, label_fit, &mut HashMap::new());
   apply_diagram_pyramid_adjustments(root);
-  apply_diagram_neighbor_offsets(root, 0.0, 0.0, root.width, root.height);
+  composite::center_customized_descendants(root);
+  apply_diagram_position_offsets(root, 0.0, 0.0, root.width, root.height);
   resolve_diagram_connector_targets(root);
 }
 
-// Neighbor offsets are fractions of the moved shape's laid-out extent.
-// Word constrains the move to the canvas and translates moveWith siblings
-// by the same amount. Apply before attaching connectors to their endpoints.
-fn apply_diagram_neighbor_offsets(node: &mut DiagramShapeNode, x: f32, y: f32, w: f32, h: f32) {
-  if node
-    .children
-    .iter()
-    .any(|child| child.neighbor_offset_pt != (0.0, 0.0))
-  {
+// Position offsets use the original layout slots and clamp against the
+// painted extents. Propagate them to moveWith siblings before connecting
+// arrows to their endpoints.
+fn apply_diagram_position_offsets(node: &mut DiagramShapeNode, x: f32, y: f32, w: f32, h: f32) {
+  if node.children.iter().any(|child| {
+    child.position_offset_fraction != (0.0, 0.0) || child.neighbor_offset_fraction != (0.0, 0.0)
+  }) {
     let limit = |delta: f32, start: f32, size: f32, canvas: f32| {
       if delta < 0.0 {
         delta.max((-start).min(0.0))
@@ -4886,11 +4940,24 @@ fn apply_diagram_neighbor_offsets(node: &mut DiagramShapeNode, x: f32, y: f32, w
         delta.min((canvas - start - size).max(0.0))
       }
     };
+    let linear_algorithm = node
+      .algorithms
+      .iter()
+      .rev()
+      .find(|algorithm| algorithm.kind == dgm::AlgorithmValues::Linear);
     let offsets: Vec<_> = node
       .children
       .iter()
-      .map(|child| {
-        let (dx, dy) = child.neighbor_offset_pt;
+      .enumerate()
+      .map(|(index, child)| {
+        let (own_width, own_height) = child.position_reference_size;
+        let (neighbor_width, neighbor_height) = linear_algorithm
+          .map(|algorithm| linear::neighbor_position_size(node, index, algorithm))
+          .unwrap_or(child.position_reference_size);
+        let dx = child.position_offset_fraction.0 * own_width
+          + child.neighbor_offset_fraction.0 * neighbor_width;
+        let dy = child.position_offset_fraction.1 * own_height
+          + child.neighbor_offset_fraction.1 * neighbor_height;
         if (dx, dy) == (0.0, 0.0) {
           return (dx, dy);
         }
@@ -4901,27 +4968,25 @@ fn apply_diagram_neighbor_offsets(node: &mut DiagramShapeNode, x: f32, y: f32, w
       })
       .collect();
     for index in 0..node.children.len() {
-      let target = node.children[index]
-        .move_with
-        .as_deref()
-        .and_then(|name| {
-          node
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, child)| child.internal_name == name)
-            .min_by_key(|(position, _)| index.abs_diff(*position))
-            .map(|(position, _)| position)
-        })
-        .unwrap_or(index);
+      let target = move_with_target(&node.children, index).unwrap_or(index);
       let (dx, dy) = offsets[target];
       node.children[index].x += dx;
       node.children[index].y += dy;
     }
   }
   for child in &mut node.children {
-    apply_diagram_neighbor_offsets(child, x + child.x, y + child.y, w, h);
+    apply_diagram_position_offsets(child, x + child.x, y + child.y, w, h);
   }
+}
+
+fn move_with_target(children: &[DiagramShapeNode], index: usize) -> Option<usize> {
+  let name = children[index].move_with.as_deref()?;
+  children
+    .iter()
+    .enumerate()
+    .filter(|(_, child)| child.internal_name == name)
+    .min_by_key(|(position, _)| index.abs_diff(*position))
+    .map(|(position, _)| position)
 }
 
 fn apply_diagram_pyramid_adjustments(node: &mut DiagramShapeNode) {
@@ -5136,9 +5201,10 @@ fn apply_direct_node_size_constraints(node: &mut DiagramShapeNode) {
     if !matches!(
       constraint.target,
       dgm::ConstraintValues::Width | dgm::ConstraintValues::Height
-    ) || !constraint
-      .relationship
-      .is_none_or(|relationship| relationship == dgm::ConstraintRelationshipValues::_Self)
+    ) || (node.linear_connector_slot && constraint.target == dgm::ConstraintValues::Width)
+      || !constraint
+        .relationship
+        .is_none_or(|relationship| relationship == dgm::ConstraintRelationshipValues::_Self)
       || (!constraint.for_name.is_empty() && constraint.for_name != node.internal_name)
       || (!constraint.ref_for_name.is_empty() && constraint.ref_for_name != node.internal_name)
       || constraint
@@ -5208,21 +5274,24 @@ fn layout_diagram_shape_node(
     node.resize_about_center(node.height, node.width);
     node.shape_local_extents = true;
   }
-  let assigned_height = node.height * node.custom_scale.1;
+  let (mut scale_x, mut scale_y) = node.custom_scale;
+  if node.shape_local_extents && shape_rotation_degrees(node).rem_euclid(180.0) == 90.0 {
+    // The presentation scale is in the visual slot axes. The preset uses
+    // swapped geometry axes after a quarter turn.
+    std::mem::swap(&mut scale_x, &mut scale_y);
+  }
+  let assigned_height = node.height * scale_y;
   apply_direct_node_size_constraints(node);
-  // Word resolves neighbor moves against the algorithm slot before applying
-  // the independent custom scale. Canvas clipping uses the final frame.
-  if node.neighbor_offset_fraction != (0.0, 0.0) {
-    let (width, height) = node.visual_size();
-    node.neighbor_offset_pt = (
-      node.neighbor_offset_fraction.0 * width,
-      node.neighbor_offset_fraction.1 * height,
-    );
+  if parent_algorithm == Some(dgm::AlgorithmValues::Linear)
+    || node.position_offset_fraction != (0.0, 0.0)
+    || node.neighbor_offset_fraction != (0.0, 0.0)
+  {
+    node.position_reference_size = node.visual_size();
   }
   // Presentation customizations resize about the constraint-selected center.
   // Apply before the text algorithm so wrapping sees the customized frame.
-  let width = node.width * node.custom_scale.0;
-  let height = node.height * node.custom_scale.1;
+  let width = node.width * scale_x;
+  let height = node.height * scale_y;
   node.resize_about_center(width, height);
   let mut constraints = inherited_constraints.to_vec();
   constraints.extend(node.constraints.clone());
@@ -5255,6 +5324,28 @@ fn layout_diagram_shape_node(
       dgm::AlgorithmValues::Text | dgm::AlgorithmValues::Space | dgm::AlgorithmValues::Connector
     )
   });
+  if placement.is_some_and(|algorithm| algorithm.kind == dgm::AlgorithmValues::Composite)
+    && parent_algorithm.is_none_or(|kind| {
+      matches!(
+        kind,
+        dgm::AlgorithmValues::Composite | dgm::AlgorithmValues::Linear
+      )
+    })
+  {
+    // The containing layout measures and aligns the visual slots first.
+    // Text and paint then consume each leaf in its local geometry axes.
+    for child in &mut node.children {
+      if child.children.is_empty() && child.draws_geometry() && !child.is_connector {
+        let (width, height) =
+          composite::rotated_size(child.width, child.height, shape_rotation_degrees(child));
+        if width != child.width || height != child.height {
+          child.resize_about_center(width, height);
+          child.size_constraints_applied = true;
+          child.shape_local_extents = true;
+        }
+      }
+    }
+  }
   let parent_algorithm = placement.map(|algorithm| algorithm.kind);
   let mut font_heights = HashMap::new();
   for child in &mut node.children {
@@ -5270,12 +5361,15 @@ fn layout_diagram_shape_node(
   }
   if let Some(algorithm) =
     placement.filter(|algorithm| algorithm.kind == dgm::AlgorithmValues::Linear)
+    && !node.linear_children_placed
   {
-    if !node.linear_children_placed {
-      linear::align_nested_rows(&mut node.children, node.width, algorithm);
-    }
-    font_height::limit_placed_labels(node, label_fit);
+    linear::align_nested_rows(&mut node.children, node.width, algorithm);
   }
+  font_height::limit_placed_labels(
+    node,
+    parent_algorithm == Some(dgm::AlgorithmValues::Linear),
+    label_fit,
+  );
 }
 
 fn layout_shape_children(
@@ -5295,14 +5389,20 @@ fn layout_shape_children(
         && child.has_spatial_constraint(constraints))
   });
   let mut linear_bounds = None;
+  let mut vertical_alignment = algorithm.vertical_alignment;
   match algorithm.kind {
-    dgm::AlgorithmValues::Composite => composite_layout_tree(
-      node,
-      algorithm.clone(),
-      constraints,
-      rules,
-      Some(measurements),
-    ),
+    dgm::AlgorithmValues::Composite => {
+      let centered = composite_layout_tree(
+        node,
+        algorithm.clone(),
+        constraints,
+        rules,
+        Some(measurements),
+      );
+      if centered && vertical_alignment == Some(AxisAlignment::Center) {
+        vertical_alignment = None;
+      }
+    }
     dgm::AlgorithmValues::Linear => {
       if node.linear_children_placed
         || linear_nested::fit(node, &algorithm, constraints, rules, measurements.label_fit)
@@ -5365,7 +5465,7 @@ fn layout_shape_children(
           )))
       .then_some(AxisAlignment::Center)
     }),
-    algorithm.vertical_alignment.or_else(|| {
+    vertical_alignment.or_else(|| {
       (algorithm.kind == dgm::AlgorithmValues::Linear
         && matches!(
           algorithm.linear_direction,
@@ -5376,21 +5476,6 @@ fn layout_shape_children(
     None,
     linear_bounds,
   );
-  if algorithm.kind == dgm::AlgorithmValues::Composite && measurements.owns_composite_frame() {
-    // Alignment consumes the visual slot. Map painted leaves into their
-    // local geometry frame after the containing composite places them.
-    for child in &mut node.children {
-      if child.children.is_empty() && child.draws_geometry() && !child.is_connector {
-        let (width, height) =
-          composite::rotated_size(child.width, child.height, shape_rotation_degrees(child));
-        if width != child.width || height != child.height {
-          child.resize_about_center(width, height);
-          child.size_constraints_applied = true;
-          child.shape_local_extents = true;
-        }
-      }
-    }
-  }
 }
 
 // Format the label in design coordinates before its containing algorithm fits
@@ -5435,7 +5520,9 @@ fn apply_text_algorithm(
       .vertical = Some(a::TextVerticalValues::Vertical);
   }
   let has_child_text = node.text_body.has_child_text();
-  let anchor_child_text = has_child_text || node.text_body.descendant_text;
+  let anchor_child_text = has_child_text
+    || (node.text_body.descendant_text
+      && node.text_body.branch_text == DiagramBranchText::Descendants);
   let right_to_left = node.text_body.is_right_to_left();
   let has_direct_font_size = node.text_body.has_direct_font_size();
   let font_constraint = |target| {
@@ -5443,7 +5530,7 @@ fn apply_text_algorithm(
       constraint.target == target
         // A relative cap is evaluated after its referenced label fits. The
         // preferred font still supplies the primary and secondary trial sizes.
-        && !font_height::is_primary_font_limit(constraint)
+        && !font_height::is_font_limit(constraint)
         && (constraint.for_name.is_empty() || constraint.for_name == node.internal_name)
         && constraint
           .point_type
@@ -5455,8 +5542,8 @@ fn apply_text_algorithm(
     .map(|(primary, _)| primary)
     .or_else(|| {
       font_constraint(dgm::ConstraintValues::PrimaryFontSize).and_then(|constraint| {
-        if constraint.value > 0.0 {
-          Some(constraint.value)
+        if let Some(size) = font_height::preferred_primary_font_size(constraint, constraints) {
+          Some(size)
         } else if constraint.reference == dgm::ConstraintValues::SecondaryFontSize {
           font_constraint(dgm::ConstraintValues::SecondaryFontSize)
             .map(|secondary| secondary.value * constraint.factor)
@@ -5523,7 +5610,7 @@ fn apply_text_algorithm(
         .unwrap_or(dgm::AutoTextRotationValues::Upright),
       shape_rotation,
     );
-  node.text_body.set_vertical_anchor(
+  node.text_body.set_default_vertical_anchor(
     match node
       .algorithms
       .iter()
@@ -5541,8 +5628,9 @@ fn apply_text_algorithm(
         inherited_vertical_alignment
       })
       // MS-OI29500 §21.4.7.49 defines separate defaults: child text is
-      // top-anchored, parent text is centered. A descendant-only presentation
-      // binding still contains child text even though its list levels are equal.
+      // top-anchored, parent text is centered. A descendant-only list can
+      // contain child text at a single outline level. An independent label
+      // can select a single descendant as its own subject.
       .unwrap_or(if anchor_child_text {
         dgm::TextAnchorVerticalValues::Top
       } else {
@@ -5596,6 +5684,9 @@ fn apply_text_algorithm(
   if let Some(primary_font_size) = font_size {
     let secondary_font_size = match secondary {
       SecondaryFontSize::Points(size) => size,
+      SecondaryFontSize::Relative(scale) if node.text_body.layout_font_fixed => {
+        (primary_font_size * scale).round()
+      }
       SecondaryFontSize::Relative(scale) => primary_font_size * scale,
     };
     node
@@ -5692,12 +5783,16 @@ impl DiagramShapeNode {
     }
   }
 
-  fn customized_slot_scale(&self, horizontal: bool) -> f32 {
-    let own_scale = if horizontal {
+  fn custom_scale_along(&self, horizontal: bool) -> f32 {
+    if horizontal {
       self.custom_scale.0
     } else {
       self.custom_scale.1
-    };
+    }
+  }
+
+  fn customized_slot_scale(&self, horizontal: bool) -> f32 {
+    let own_scale = self.custom_scale_along(horizontal);
     let mut descendant_scale = 1.0_f32;
     if self
       .algorithms
@@ -6051,7 +6146,7 @@ fn composite_layout_tree(
   constraints: &[DiagramConstraint],
   rules: &[DiagramRule],
   measurements: Option<&mut DiagramLayoutMeasurements<'_, '_>>,
-) {
+) -> bool {
   use dgm::ConstraintValues as C;
 
   let mut constraints = expand_constraints_for_children(node, constraints);
@@ -6111,7 +6206,6 @@ fn composite_layout_tree(
       .as_deref()
       .is_some_and(|measurements| measurements.parent_algorithm.is_none());
   let (mut parent_width, mut parent_height) = composite::fit_aspect(node.width, node.height, ratio);
-  let mut properties = composite::properties(node, (parent_width, parent_height));
   for child in &node.children {
     for direct in &child.direct_constraints {
       if !direct_constraint_applies_to_node(direct, child) {
@@ -6127,13 +6221,14 @@ fn composite_layout_tree(
       constraints.push(direct);
     }
   }
+  let mut properties = composite::properties(node, (parent_width, parent_height), &constraints);
   solve_layout_constraints(&constraints, &mut properties);
   if fit_canvas && ratio.is_some() {
     let scale = composite::scale_to_fit(node, &properties, (parent_width, parent_height));
     if scale < 1.0 {
       parent_width *= scale;
       parent_height *= scale;
-      properties = composite::properties(node, (parent_width, parent_height));
+      properties = composite::properties(node, (parent_width, parent_height), &constraints);
       solve_layout_constraints(&constraints, &mut properties);
     }
   }
@@ -6237,37 +6332,7 @@ fn composite_layout_tree(
         .extend(properties_for_child.iter().filter_map(|(&target, &value)| {
           is_user_defined_constraint(target).then_some((target, value))
         }));
-      // The composite resolves a margin that refers to a sibling's size.
-      // Its geometric variables use millimetres; the resulting text margin
-      // is read as points. In Word's saved drawing a 29.414 pt image and
-      // a factor of 1.25 produce a 12.971 pt inset on its neighbour.
-      if !child.text_body.is_empty() {
-        use dgm::ConstraintValues as C;
-        for bound in constraints.iter().filter(|c| {
-          c.for_name == child.internal_name
-            && !c.ref_for_name.is_empty()
-            && c.ref_for_name != c.for_name
-            && matches!(c.reference, C::Width | C::Height)
-            && matches!(
-              c.target,
-              C::LeftMargin | C::TopMargin | C::RightMargin | C::BottomMargin
-            )
-        }) {
-          if child
-            .direct_constraints
-            .iter()
-            .any(|own| own.target == bound.target && own.for_name.is_empty())
-          {
-            continue;
-          }
-          let Some(&length) = properties_for_child.get(&bound.target) else {
-            continue;
-          };
-          child
-            .text_body
-            .set_missing_layout_inset(bound.target, length * GEOMETRY_TO_TEXT_MARGIN);
-        }
-      }
+      composite::apply_resolved_text_insets(child, &constraints, properties_for_child);
       // Only authored/resolved anchor properties constrain placement. A top
       // inferred from ctrY and the old height is not a second top anchor when
       // the canvas bounds an explicitly proportional slot.
@@ -6316,27 +6381,22 @@ fn composite_layout_tree(
         )
       };
       (x, y) = position(width, height);
-      let fixed_aspect = constraints.iter().any(|constraint| {
-        constraint.for_name == child.internal_name
-          && constraint.ref_for_name == child.internal_name
-          && constraint.operator == Some(dgm::BoolOperatorValues::Equal)
-          && constraint.factor > 0.0
-          && matches!(
-            (constraint.target, constraint.reference),
-            (dgm::ConstraintValues::Width, dgm::ConstraintValues::Height)
-              | (dgm::ConstraintValues::Height, dgm::ConstraintValues::Width)
-          )
-      });
-      if fixed_aspect && width > 0.0 && height > 0.0 {
-        // An explicit h=w (or proportional equivalent) keeps its ratio when
-        // the containing canvas bounds the slot. Recompute its anchor with
-        // that fitted size; clipping only h leaves an ellipse above the box.
-        let scale = ((node.width - (x + parent_x_offset).max(0.0)).max(0.0) / width)
-          .min((node.height - (y + parent_y_offset).max(0.0)).max(0.0) / height)
-          .min(1.0);
-        if scale < 1.0 {
-          width *= scale;
-          height *= scale;
+      if let Some(aspect) = composite::constraint_aspect(&child.internal_name, &constraints)
+        && width > 0.0
+        && height > 0.0
+      {
+        // A size cap can cut one dimension of an explicit aspect constraint.
+        // Keep the ratio inside both limits and resolve its anchor again.
+        let available_width = (node.width - (x + parent_x_offset).max(0.0)).max(0.0);
+        let available_height = (node.height - (y + parent_y_offset).max(0.0)).max(0.0);
+        let (fitted_width, fitted_height) = composite::fit_aspect(
+          width.min(available_width),
+          height.min(available_height),
+          Some(aspect),
+        );
+        if fitted_width != width || fitted_height != height {
+          width = fitted_width;
+          height = fitted_height;
           (x, y) = position(width, height);
           fitted_aspect = true;
         }
@@ -6425,16 +6485,15 @@ fn composite_layout_tree(
   if fit_root_width {
     composite::fit_occupied_width(node);
   }
-  // Composite coordinates describe the relative arrangement of the child
-  // extent.  Office and LibreOffice center that complete extent whenever it
-  // fits, including layouts whose children use explicit `t`/`b` constraints
-  // internally (hList1 is the common counterexample to treating those as a
-  // canvas-level anchor).
-  if !fit_by_parent
+  // Office centers the complete extent by default, including composites
+  // with internal top or bottom anchors. An explicit vertAlign="none"
+  // preserves the vertical coordinates supplied by the constraints.
+  let centered = !fit_by_parent
+    && algorithm.vertical_alignment != Some(AxisAlignment::None)
     && vertical_min >= 0.0
     && vertical_min <= vertical_max
-    && vertical_max <= node.height
-  {
+    && vertical_max <= node.height;
+  if centered {
     // The children may already have a nonzero, centered origin from ctrY.
     // Center their full extent, not just its height: adding half the spare
     // height again would translate an already centered layout a second time.
@@ -6452,6 +6511,8 @@ fn composite_layout_tree(
     parent_x_offset,
     parent_width,
   );
+  composite::place_shape_labels(node, &constraints, algorithm.horizontal_alignment);
+  centered
 }
 
 fn apply_constraint_to_layout(
@@ -6698,9 +6759,17 @@ fn constraint_value_points(constraint: &DiagramConstraint) -> f32 {
   }
 }
 
-/// A sibling anchored to a shape whose size depends on both axes can make
-/// the occupied span of a composite differ from its proposed canvas.
-fn content_sized_composite(node: &DiagramShapeNode, horizontal: bool) -> Option<usize> {
+#[derive(Clone, Copy)]
+enum LinearCompositeMeasure {
+  Anchored(usize),
+  BoundedAspect(usize),
+  Visible(usize),
+}
+
+fn content_sized_composite(
+  node: &DiagramShapeNode,
+  horizontal: bool,
+) -> Option<LinearCompositeMeasure> {
   use dgm::ConstraintValues as C;
 
   if node.has_geometry || node.children.is_empty() {
@@ -6738,17 +6807,50 @@ fn content_sized_composite(node: &DiagramShapeNode, horizontal: bool) -> Option<
           && bound.reference == cross
       })
   });
-  anchored.then_some(algorithm)
+  if anchored {
+    // A sibling anchored to a shape sized across both axes can extend past
+    // its proposed canvas.
+    return Some(LinearCompositeMeasure::Anchored(algorithm));
+  }
+  if node.children.iter().any(|child| {
+    child.draws_geometry()
+      && composite::constraint_aspect(&child.internal_name, &node.constraints).is_some()
+      && node.constraints.iter().any(|cap| {
+        cap.for_name == child.internal_name
+          && cap.target == primary
+          && cap.reference == primary
+          && cap.ref_for_name.is_empty()
+          && cap.operator == Some(dgm::BoolOperatorValues::LessThanOrEqualTo)
+      })
+  }) {
+    return Some(LinearCompositeMeasure::BoundedAspect(algorithm));
+  }
+  if !horizontal
+    && node.children.iter().any(|child| !child.children.is_empty())
+    && let Some(geometry) = linear::composite_geometry(node)
+    && node.children[geometry].custom_scale_along(horizontal) < 1.0
+  {
+    // A shrunk backplate and its visible annotation row occupy only their
+    // combined extent. Both still read the unshrunk constraint canvas.
+    return Some(LinearCompositeMeasure::Visible(algorithm));
+  }
+  None
 }
 
 fn composite_primary_bounds(
   child: &DiagramShapeNode,
-  algorithm: &LayoutAlgorithm,
+  measure: LinearCompositeMeasure,
   inherited: &[DiagramConstraint],
   width: f32,
   height: f32,
   horizontal: bool,
 ) -> std::ops::Range<f32> {
+  let (index, visible) = match measure {
+    LinearCompositeMeasure::Anchored(index) => (index, false),
+    LinearCompositeMeasure::BoundedAspect(index) | LinearCompositeMeasure::Visible(index) => {
+      (index, true)
+    }
+  };
   let mut probe = child.clone();
   probe.width = width;
   probe.height = height;
@@ -6756,7 +6858,7 @@ fn composite_primary_bounds(
   constraints.extend_from_slice(&child.constraints);
   layout_shape_children(
     &mut probe,
-    algorithm.clone(),
+    child.algorithms[index].clone(),
     &constraints,
     &[],
     None,
@@ -6769,11 +6871,19 @@ fn composite_primary_bounds(
   );
   let mut bounds = f32::INFINITY..f32::NEG_INFINITY;
   for part in &probe.children {
-    let (start, extent) = if horizontal {
+    if visible && !part.draws_geometry() && part.children.is_empty() {
+      continue;
+    }
+    let (mut start, mut extent) = if horizontal {
       (part.x, part.width)
     } else {
       (part.y, part.height)
     };
+    if visible {
+      let scaled = extent * part.custom_scale_along(horizontal);
+      start += (extent - scaled) * 0.5;
+      extent = scaled;
+    }
     bounds.start = bounds.start.min(start);
     bounds.end = bounds.end.max(start + extent);
   }
@@ -6804,6 +6914,20 @@ fn linear_layout_tree(
     algorithm.linear_direction,
     LinearDirection::Right | LinearDirection::Bottom
   );
+  // Aspect-constrained compound panels use the row height to set their
+  // nominal widths. The connecting slots retain their own widths before
+  // the whole row is fitted uniformly.
+  let fit_composite_aspects = horizontal
+    && node.children.iter().all(|child| {
+      child.is_connector || composite::child_aspect(child).is_some_and(|ratio| ratio > 0.0)
+    })
+    && node.children.iter().any(|child| {
+      child.is_connector
+        && child.direct_constraints.iter().any(|c| {
+          c.target == dgm::ConstraintValues::Diameter
+            && c.reference == dgm::ConstraintValues::ConnectionDistance
+        })
+    });
   if horizontal
     && !reverse
     && let Some(bounds) = linear_overlay::layout(node)
@@ -6833,10 +6957,31 @@ fn linear_layout_tree(
     ]),
   )]);
   let mut constraints = expand_constraints_for_children(node, inherited);
-  for child in &node.children {
+  let scoped_count = constraints.len();
+  let primary_dimension = if horizontal {
+    dgm::ConstraintValues::Width
+  } else {
+    dgm::ConstraintValues::Height
+  };
+  let literal_slots: HashSet<_> = node
+    .children
+    .iter()
+    .filter(|child| linear::has_equal_literal_extent(child, &constraints, primary_dimension))
+    .map(|child| child.internal_name.clone())
+    .collect();
+  for child in &mut node.children {
+    child.linear_connector_slot =
+      horizontal && linear::has_proportional_connector_slot(child, &constraints[..scoped_count]);
     properties.entry(child.internal_name.clone()).or_default();
     for direct in &child.direct_constraints {
-      if !direct_constraint_applies_to_node(direct, child) {
+      if !direct_constraint_applies_to_node(direct, child)
+        || (child.linear_connector_slot && direct.target == dgm::ConstraintValues::Width)
+        || (is_layout_space(child)
+          && constraints.iter().any(|constraint| {
+            constraint.target == direct.target
+              && linear::is_negative_space_preference(constraint, &child.internal_name)
+          }))
+      {
         continue;
       }
       let mut direct = direct.clone();
@@ -6859,8 +7004,9 @@ fn linear_layout_tree(
   // offsets and cross-name references.
   for constraint in &constraints {
     if constraint.reference_relationship == Some(dgm::ConstraintRelationshipValues::Child)
-      && constraint.reference_point_type.is_some()
       && !constraint.ref_for_name.is_empty()
+      && (constraint.ref_for_name != constraint.for_name
+        || constraint.reference_point_type.is_some())
     {
       continue;
     }
@@ -6877,10 +7023,10 @@ fn linear_layout_tree(
     else {
       continue;
     };
-    // A spacer advances the layout cursor by its solved signed dimension.
-    // Its referenced or literal extent participates in the fit before the
-    // final shape dimensions are clamped. Negative advances overlap slots.
-    if is_pure_sibling_space(child)
+    // A spacer's signed extent and a leaf's authored equal slot both enter
+    // the fit as lengths. An unqualified equality supplies no new length.
+    if (is_layout_space(child)
+      || (constraint.target == primary_dimension && literal_slots.contains(&constraint.for_name)))
       && properties
         .get(&constraint.for_name)
         .is_some_and(|values| values.contains_key(&constraint.target))
@@ -6997,7 +7143,7 @@ fn linear_layout_tree(
           dependency = true;
           break;
         }
-        if !dependency && child.is_empty_group() {
+        if !dependency && (child.is_empty_group() || linear::is_invisible_space(child)) {
           let scale_down_empty_spacing = if horizontal {
             properties
               .get(child.internal_name.as_str())
@@ -7034,9 +7180,23 @@ fn linear_layout_tree(
   };
   let mut total_primary = 0.0;
   let mut slots = Vec::with_capacity(node.children.len());
+  let mut fitted_shape_groups = 0;
+  let mut shape_group_column = !horizontal;
+  let text_width = if horizontal
+    && shrink_names.is_empty()
+    && algorithm.fallback_dimension != dgm::FallbackDimensionValues::TwoDimension
+  {
+    linear::preferred_equal_text_width(node, &constraints, &properties, label_fit)
+  } else {
+    None
+  };
   for child in &node.children {
     let child_properties = properties.get(child.internal_name.as_str());
-    let width = child.outer_linear_size[0]
+    let width = text_width
+      .as_ref()
+      .filter(|fit| fit.name == child.internal_name)
+      .map(|fit| fit.preferred)
+      .or(child.outer_linear_size[0])
       .or_else(|| {
         child_properties
           .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Width))
@@ -7048,22 +7208,51 @@ fn linear_layout_tree(
           .and_then(|properties| layout_property_value(properties, dgm::ConstraintValues::Height))
       })
       .unwrap_or(base_height);
+    let (width, height) = composite::fit_aspect(
+      width,
+      height,
+      fit_composite_aspects
+        .then(|| composite::child_aspect(child))
+        .flatten(),
+    );
     let measure = content_sized_composite(child, horizontal);
     let mut primary = if horizontal { width } else { height };
-    if let Some(index) = measure {
-      let bounds = composite_primary_bounds(
-        child,
-        &child.algorithms[index],
-        inherited,
-        width,
-        height,
-        horizontal,
-      );
+    if let Some(measure) = measure {
+      let bounds = composite_primary_bounds(child, measure, inherited, width, height, horizontal);
       primary = bounds.end - bounds.start;
     }
-    let slot_scale = child.customized_slot_scale(horizontal);
+    let sole_shape = match child.children.as_slice() {
+      [shape]
+        if !horizontal
+          && !child.has_geometry
+          && shape.children.is_empty()
+          && composite::child_aspect(child).is_none()
+          && linear::composite_geometry(child).is_some() =>
+      {
+        Some(shape)
+      }
+      _ => None,
+    };
+    if sole_shape.is_some() {
+      fitted_shape_groups += 1;
+    } else if !is_pure_sibling_space(child) {
+      shape_group_column = false;
+    }
+    let slot_scale = if let Some(shape) = sole_shape {
+      child.custom_scale_along(horizontal) * shape.custom_scale_along(horizontal)
+    } else if child.children.is_empty() && child.draws_geometry() && !child.is_connector {
+      // A directly painted leaf advances by its customized extent, including
+      // when it shrinks. A composite can still occupy its full group slot.
+      child.custom_scale_along(horizontal)
+    } else if let Some(scale) = linear::customized_cross_scale(child, [width, height], horizontal) {
+      scale
+    } else {
+      child.customized_slot_scale(horizontal)
+    };
     total_primary += f64::from(primary) * f64::from(slot_scale);
-    let (width, height) = if horizontal {
+    let (width, height) = if matches!(measure, Some(LinearCompositeMeasure::Visible(_))) {
+      (width, height)
+    } else if horizontal {
       (primary, height)
     } else {
       (width, primary)
@@ -7085,7 +7274,32 @@ fn linear_layout_tree(
   } else {
     1.0
   };
-  if algorithm.fallback_dimension == dgm::FallbackDimensionValues::TwoDimension {
+  const MAX_FALLBACK_SCALE: f32 = 1023.0 / 1024.0;
+  if shape_group_column && fitted_shape_groups > 0 {
+    // The column's fitted slots use the full-size shape's customized extent.
+    // The search retains one of its 1024 steps even when those extents fit.
+    height_scale = height_scale.min(MAX_FALLBACK_SCALE);
+  } else if height_scale < 1.0
+    && slots
+      .iter()
+      .zip(&node.children)
+      .any(|((_, _, _, measure), child)| {
+        matches!(measure, Some(LinearCompositeMeasure::Anchored(_)))
+          && child.children.iter().any(|part| {
+            part.text_body.branch_text == DiagramBranchText::Descendants
+              && part.text_body.paragraphs.len() > 1
+              && !part.text_body.is_empty()
+          })
+      })
+  {
+    // A fitted composite column repeats its geometry fit when an anchored
+    // descendant label contains several paragraphs. This pass uses the fitted
+    // slots as its inputs and retains the same final search step.
+    height_scale *= MAX_FALLBACK_SCALE;
+  }
+  if fit_composite_aspects
+    || algorithm.fallback_dimension == dgm::FallbackDimensionValues::TwoDimension
+  {
     if horizontal {
       height_scale = width_scale;
     } else {
@@ -7094,12 +7308,24 @@ fn linear_layout_tree(
   }
   space_width *= width_scale;
   space_height *= height_scale;
+  let restored_text_width = text_width.as_ref().and_then(|fit| {
+    fit
+      .restore_width(node, width_scale, &constraints, label_fit)
+      .map(|width| (fit.name, width))
+  });
   let mut cursor = if reverse {
     if horizontal { node.width } else { node.height }
   } else {
     0.0
   };
-  let has_measured_slots = slots.iter().any(|slot| slot.3.is_some());
+  let proportional_connectors = node
+    .children
+    .iter()
+    .any(|child| child.linear_connector_slot);
+  let align_to_slots = proportional_connectors
+    || slots
+      .iter()
+      .any(|(_, _, slot_scale, measurement)| *slot_scale < 1.0 || measurement.is_some());
   let mut span = f32::INFINITY..f32::NEG_INFINITY;
   for (child, (mut width, mut height, slot_scale, measure)) in node.children.iter_mut().zip(slots) {
     let child_properties = properties.get(child.internal_name.as_str());
@@ -7107,21 +7333,26 @@ fn linear_layout_tree(
       width *= width_scale;
       height *= height_scale;
     }
+    if let Some((_, restored)) =
+      restored_text_width.filter(|(name, _)| *name == child.internal_name)
+    {
+      width = restored;
+    }
     let mut occupied = 0.0..if horizontal { width } else { height };
-    if let Some(index) = measure {
-      let algorithm = &child.algorithms[index];
+    if let Some(measure) = measure {
       let canvas = occupied.end;
-      occupied = composite_primary_bounds(child, algorithm, inherited, width, height, horizontal);
+      occupied = composite_primary_bounds(child, measure, inherited, width, height, horizontal);
       let extent = occupied.end - occupied.start;
       // A rigid sibling may extend beyond its slot even after fitting the
       // whole row. Fit that composite again without resizing its neighbours.
-      if extent - canvas > 1.0 / 12_700.0 {
+      if matches!(measure, LinearCompositeMeasure::Anchored(_)) && extent - canvas > 1.0 / 12_700.0
+      {
         if horizontal {
           width *= canvas / extent;
         } else {
           height *= canvas / extent;
         }
-        occupied = composite_primary_bounds(child, algorithm, inherited, width, height, horizontal);
+        occupied = composite_primary_bounds(child, measure, inherited, width, height, horizontal);
       }
     }
     let extent = occupied.end - occupied.start;
@@ -7189,6 +7420,13 @@ fn linear_layout_tree(
     }
     child.width = width.max(0.0);
     child.height = height.max(0.0);
+    if (fit_composite_aspects && !child.is_connector)
+      || literal_slots.contains(&child.internal_name)
+    {
+      // The literal width belonged to the row. After fitting and swapping
+      // axes for a quarter turn, applying it again would shorten the shape.
+      child.size_constraints_applied = true;
+    }
     if child.is_connector {
       child.connector_angle_deg = connector_angle;
     }
@@ -7199,7 +7437,10 @@ fn linear_layout_tree(
     };
     cursor += if reverse { -spacing } else { spacing };
   }
-  has_measured_slots.then_some(LinearBounds { horizontal, span })
+  if proportional_connectors {
+    font_height::fit_equal_height_labels(node, &constraints[..scoped_count], rules, label_fit);
+  }
+  align_to_slots.then_some(LinearBounds { horizontal, span })
 }
 
 fn layout_fit_scale(available: f32, preferred: f64) -> f32 {
@@ -7440,6 +7681,21 @@ fn cycle_layout_tree(
   let has_diameter = cycle_constraints
     .iter()
     .any(|c| c.target == dgm::ConstraintValues::Diameter && c.for_name.is_empty());
+  if algorithm.center_shape_mapping_first_node
+    && let Some(canvas) =
+      parent_properties.filter(|p| p.contains_key(&dgm::ConstraintValues::Spacing))
+    && radial::fit_grouped_spokes(
+      node,
+      &algorithm,
+      raw_child_size,
+      canvas,
+      has_diameter,
+      constraints,
+      rules,
+    )
+  {
+    return;
+  }
   if !algorithm.center_shape_mapping_first_node
     && let Some(canvas) =
       parent_properties.filter(|p| p.contains_key(&dgm::ConstraintValues::SiblingSpacing))
@@ -7483,6 +7739,7 @@ fn cycle_layout_tree(
         constraints,
         rules,
         label_fit,
+        1.0,
       );
       return;
     }
@@ -7689,27 +7946,40 @@ fn connector_layout_tree(
   }
   node.connector_route = algorithm.connector_route;
   // MS-OI29500 §2.1.1639 (ST_ParameterId) gives generated connectors a 2D
-  // body and a destination arrow by default. The radial layout supplies
-  // the geometric slot for the generated body.
-  let radial = node.radial_connector.is_some();
-  node.connector_dimension = algorithm.connector_dimension.unwrap_or(if radial {
-    dgm::ConnectorDimensionValues::TwoDimension
-  } else {
-    dgm::ConnectorDimensionValues::OneDimension
-  });
+  // body and a destination arrow by default. A fitted slot supplies the
+  // measured distance between the source and destination.
+  let fitted = match node.radial_connector {
+    Some(RadialConnector::Fitted {
+      label_scale,
+      connection_distance,
+    }) => Some((connection_distance, label_scale)),
+    _ if node.linear_connector_slot => Some((node.width, 1.0)),
+    _ => None,
+  };
+  node.connector_dimension = algorithm
+    .connector_dimension
+    .unwrap_or(if fitted.is_some() {
+      dgm::ConnectorDimensionValues::TwoDimension
+    } else {
+      dgm::ConnectorDimensionValues::OneDimension
+    });
   node.connector_bend_at_end = algorithm.connector_bend_at_end;
   node.connector_begin_arrow = algorithm.connector_begin_arrow;
-  node.connector_end_arrow = algorithm.connector_end_arrow.unwrap_or(radial);
+  node.connector_end_arrow = algorithm.connector_end_arrow.unwrap_or(fitted.is_some());
   node.connector_begin_points = connector_point_set_name(algorithm.connector_begin_points);
   node.connector_end_points = connector_point_set_name(algorithm.connector_end_points);
   node.connector_source_node = algorithm.connector_source_node;
   node.connector_destination_node = algorithm.connector_destination_node;
   node.connector_route_shortest_distance = algorithm.connector_route_shortest_distance;
+  if node.linear_connector_slot {
+    node.shape_rotation_deg += node.connector_angle_deg;
+  }
   let node_name = node.internal_name.as_str();
   let mut applicable_constraints: Vec<_> = constraints
     .iter()
     .filter(|constraint| {
       (constraint.for_name.is_empty() || constraint.for_name == node_name)
+        && (!node.linear_connector_slot || constraint.target != dgm::ConstraintValues::Width)
         && constraint
           .point_type
           .is_none_or(|point_type| diagram_element_type_matches(node.data_node_type, point_type))
@@ -7723,10 +7993,13 @@ fn connector_layout_tree(
     node
       .direct_constraints
       .iter()
-      .filter(|constraint| direct_constraint_applies_to_node(constraint, node))
+      .filter(|constraint| {
+        direct_constraint_applies_to_node(constraint, node)
+          && (!node.linear_connector_slot || constraint.target != dgm::ConstraintValues::Width)
+      })
       .cloned(),
   );
-  let resolved = connector_properties(node, &applicable_constraints, None);
+  let resolved = connector_properties(node, &applicable_constraints, fitted.map(|(gap, _)| gap));
   let mut width = resolved(dgm::ConstraintValues::Width)
     .unwrap_or(node.width)
     .max(0.0);
@@ -7734,7 +8007,7 @@ fn connector_layout_tree(
     .unwrap_or(node.height)
     .max(0.0);
   let mut drawn_height = height;
-  if let Some(radial) = node.radial_connector {
+  if let Some((gap, label_scale)) = fitted {
     let head = resolved(dgm::ConstraintValues::ArrowheadHeight).unwrap_or(height);
     let stem = resolved(dgm::ConstraintValues::StemThickness)
       .unwrap_or(0.6 * height)
@@ -7742,12 +8015,19 @@ fn connector_layout_tree(
     let head_length = resolved(dgm::ConstraintValues::ArrowheadWidth)
       .unwrap_or(0.5 * height)
       .max(0.0);
-    let gap = radial.connection_distance;
     let begin = resolved(dgm::ConstraintValues::BeginningPadding)
-      .unwrap_or(RADIAL_BEGIN_PAD * gap)
+      .unwrap_or(if node.linear_connector_slot {
+        0.0
+      } else {
+        RADIAL_BEGIN_PAD * gap
+      })
       .max(0.0);
     let end = resolved(dgm::ConstraintValues::EndPadding)
-      .unwrap_or(RADIAL_END_PAD * gap)
+      .unwrap_or(if node.linear_connector_slot {
+        0.0
+      } else {
+        RADIAL_END_PAD * gap
+      })
       .max(0.0);
     width = (gap - begin - end).max(0.0);
     // Even when the two padded ends cross, Word places the zero-length
@@ -7759,13 +8039,16 @@ fn connector_layout_tree(
     drawn_height = block_connector_geometry(
       node,
       width,
-      head * radial.label_scale,
-      stem * radial.label_scale,
-      head_length * radial.label_scale,
+      head * label_scale,
+      stem * label_scale,
+      head_length * label_scale,
     );
+  } else if matches!(node.radial_connector, Some(RadialConnector::BetweenGroups)) {
+    width = node.width;
+    drawn_height = node.height;
   }
   node.resize_about_center(width, drawn_height);
-  if radial && node.connector_dimension == dgm::ConnectorDimensionValues::OneDimension {
+  if fitted.is_some() && node.connector_dimension == dgm::ConnectorDimensionValues::OneDimension {
     // The padded line runs along the slot's width, including when the head
     // makes the slot taller than it is wide.
     let (sin, cos) = node.connector_angle_deg.to_radians().sin_cos();
@@ -7784,7 +8067,7 @@ fn connector_layout_tree(
     .unwrap_or_default()
     .abs();
   drop(resolved);
-  if radial
+  if fitted.is_some()
     && node.connector_dimension == dgm::ConnectorDimensionValues::TwoDimension
     && node.preset_geometry.is_some()
     && let Some(index) = connector_label_index(node)
@@ -7845,7 +8128,14 @@ fn connector_layout_tree(
   }
   if node.data_node_type == Some(dgm::ElementValues::SiblingTransition)
     && node.draws_geometry()
-    && node.connector_route == DiagramConnectorRoute::Straight
+    && (node.connector_route == DiagramConnectorRoute::Straight
+      || (matches!(
+        node.connector_route,
+        DiagramConnectorRoute::Curve | DiagramConnectorRoute::LongCurve
+      ) && applicable_constraints.iter().any(|c| {
+        c.target == dgm::ConstraintValues::Diameter
+          && c.reference == dgm::ConstraintValues::ConnectionDistance
+      })))
     && node.connector_source_node.is_some()
     && node.connector_destination_node.is_some()
     && algorithm.connector_dimension != Some(dgm::ConnectorDimensionValues::Custom)
@@ -7889,8 +8179,13 @@ fn connector_properties<'a>(
     (dgm::ConstraintValues::Right, node.width),
     (dgm::ConstraintValues::Bottom, node.height),
   ]);
-  let connection_distance =
-    connection_distance.or(node.radial_connector.map(|r| r.connection_distance));
+  let connection_distance = connection_distance.or(match node.radial_connector {
+    Some(RadialConnector::Fitted {
+      connection_distance,
+      ..
+    }) => Some(connection_distance),
+    _ => None,
+  });
   if let Some(gap) = connection_distance {
     base_properties.insert(C::ArrowheadHeight, node.height);
     base_properties.insert(C::ConnectionDistance, gap);
@@ -8268,8 +8563,11 @@ fn child_contains_data_node_type(
 // Empty `sp` elements can own an authored inter-node width. An ordinary
 // visible shape using `sp` is a no-op shape, not a spacer (ECMA §21.4.7.1).
 fn is_pure_sibling_space(node: &DiagramShapeNode) -> bool {
+  node.data_node_type == Some(dgm::ElementValues::SiblingTransition) && is_layout_space(node)
+}
+
+fn is_layout_space(node: &DiagramShapeNode) -> bool {
   node.is_empty_group()
-    && node.data_node_type == Some(dgm::ElementValues::SiblingTransition)
     && node
       .algorithms
       .iter()
@@ -8919,16 +9217,22 @@ fn collect_diagram_named_bounds(
   let x = parent_x + node.x;
   let y = parent_y + node.y;
   if !node.internal_name.is_empty() {
-    output.push(DiagramNamedBounds {
-      name: node.internal_name.clone(),
-      x,
-      y,
-      width: node.width,
-      height: node.height,
-    });
+    output.push(DiagramNamedBounds::at(node, parent_x, parent_y));
   }
   for child in &node.children {
     collect_diagram_named_bounds(child, x, y, output);
+  }
+}
+
+impl DiagramNamedBounds {
+  fn at(node: &DiagramShapeNode, parent_x: f32, parent_y: f32) -> Self {
+    Self {
+      name: node.internal_name.clone(),
+      x: parent_x + node.x,
+      y: parent_y + node.y,
+      width: node.width,
+      height: node.height,
+    }
   }
 }
 
@@ -8941,7 +9245,10 @@ fn resolve_diagram_connector_targets_in_node(
 ) {
   let x = parent_x + node.x;
   let y = parent_y + node.y;
-  if node.is_connector && !attached {
+  let group_attached = matches!(node.radial_connector, Some(RadialConnector::BetweenGroups))
+    && node.connector_start_override.is_some()
+    && node.connector_end_override.is_some();
+  if node.is_connector && !attached && !group_attached {
     let connector_center = (x + node.width / 2.0, y + node.height / 2.0);
     let source = node
       .connector_source_node
@@ -8994,6 +9301,7 @@ fn resolve_diagram_connector_targets_in_node(
       dimensions.place(node);
     }
   }
+  radial::attach_grouped_spokes(node, x, y);
   if !node
     .children
     .iter()
@@ -9328,7 +9636,7 @@ mod tests {
       node.width = 12.0;
       node.height = 10.0;
       node.connector_angle_deg = 30.0;
-      node.radial_connector = Some(RadialConnector {
+      node.radial_connector = Some(RadialConnector::Fitted {
         label_scale: 0.75,
         connection_distance: 8.0,
       });

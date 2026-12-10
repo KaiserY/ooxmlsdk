@@ -210,13 +210,20 @@ impl ThemeFontScheme {
     placeholder: &str,
     language: Option<&str>,
   ) -> Option<&str> {
-    if let Some(font) = self.resolve_font(placeholder) {
-      return Some(font);
-    }
+    self
+      .resolve_font(placeholder)
+      .or_else(|| self.supplemental_font_for_language(placeholder, language))
+  }
+
+  pub(crate) fn supplemental_font_for_language(
+    &self,
+    placeholder: &str,
+    language: Option<&str>,
+  ) -> Option<&str> {
     let script = language.and_then(language_script)?;
     let supplemental_fonts = match placeholder {
-      "+mj-ea" | "majorEastAsia" => &self.major_supplemental_fonts,
-      "+mn-ea" | "minorEastAsia" => &self.minor_supplemental_fonts,
+      "+mj-ea" | "majorEastAsia" | "+mj-cs" | "majorBidi" => &self.major_supplemental_fonts,
+      "+mn-ea" | "minorEastAsia" | "+mn-cs" | "minorBidi" => &self.minor_supplemental_fonts,
       _ => return None,
     };
     supplemental_fonts

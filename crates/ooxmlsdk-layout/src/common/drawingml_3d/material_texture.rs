@@ -367,6 +367,10 @@ impl TextMaterialTexture {
     self.powerpoint_fixed_solid_face
   }
 
+  pub(super) fn is_solid_face(&self) -> bool {
+    self.powerpoint_fixed_solid_face.is_some() || self.associated.dimensions() == (1, 1)
+  }
+
   /// A flat picture filters its painted texture before camera projection.
   /// The texture stores premultiplied color, so the mask scales all channels.
   pub(crate) fn soften_picture_edges(&mut self, radius_pt: f32, plan: TextMaterialTexturePlan) {

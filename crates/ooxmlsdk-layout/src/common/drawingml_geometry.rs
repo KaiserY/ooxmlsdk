@@ -24,6 +24,40 @@ pub(crate) fn rectangle_path_commands(bounds: Rect) -> Vec<PathCommand> {
   ]
 }
 
+pub(crate) fn axis_aligned_rectangle_path_bounds(commands: &[PathCommand]) -> Option<Rect> {
+  use PathCommand::{Close, LineTo, MoveTo};
+  let [
+    MoveTo(first),
+    LineTo(second),
+    LineTo(third),
+    LineTo(fourth),
+    closing @ ..,
+  ] = commands
+  else {
+    return None;
+  };
+  if (closing != [Close] && closing != [LineTo(*first), Close])
+    || first.x == third.x
+    || first.y == third.y
+  {
+    return None;
+  }
+  let horizontal_first =
+    first.y == second.y && second.x == third.x && third.y == fourth.y && fourth.x == first.x;
+  let vertical_first =
+    first.x == second.x && second.y == third.y && third.x == fourth.x && fourth.y == first.y;
+  (horizontal_first || vertical_first).then(|| Rect {
+    origin: Point {
+      x: Pt(first.x.0.min(third.x.0)),
+      y: Pt(first.y.0.min(third.y.0)),
+    },
+    size: super::Size {
+      width: Pt((first.x.0 - third.x.0).abs()),
+      height: Pt((first.y.0 - third.y.0).abs()),
+    },
+  })
+}
+
 pub(crate) fn append_transformed_arc(path: &mut BezPath, arc: Arc, transform: Affine) {
   arc.to_cubic_beziers(
     CURVE_APPROXIMATION_TOLERANCE_PT,
@@ -64,6 +98,50 @@ pub(crate) fn append_transformed_word_shape_arc(path: &mut BezPath, arc: Arc, tr
       transform,
     );
   }
+}
+
+/// Builds the WordArt arc in its square viewport before scaling it into the
+/// elliptical shape frame. GFX keeps the FLOAT end of each cubic as the next
+/// segment's starting point. The resulting device points feed its path lookup.
+pub(super) fn append_transformed_word_art_arc(
+  path: &mut BezPath,
+  start: kurbo::Point,
+  radius: kurbo::Vec2,
+  mut angle: f64,
+  sweep: f64,
+  transform: Affine,
+) -> kurbo::Point {
+  let quarter = std::f64::consts::FRAC_PI_2;
+  let direction = sweep.signum();
+  let mut remaining = sweep.abs().min(std::f64::consts::TAU);
+  let full_turn = remaining == std::f64::consts::TAU;
+  let mut current = start;
+  let float_point =
+    |point: kurbo::Point| kurbo::Point::new(f64::from(point.x as f32), f64::from(point.y as f32));
+  for _ in 0..4 {
+    if remaining <= 0.0 {
+      break;
+    }
+    let step = remaining.min(quarter);
+    remaining -= step;
+    let (sin, cos) = angle.sin_cos();
+    let center = current - kurbo::Vec2::new(cos * radius.x, sin * radius.y);
+    let arc = Arc::new(center, radius, angle, direction * step, 0.0);
+    arc.to_cubic_beziers(radius.x.max(radius.y), |first, second, end| {
+      current = if full_turn && remaining <= 0.0 {
+        start
+      } else {
+        float_point(end)
+      };
+      path.curve_to(
+        transform * float_point(first),
+        transform * float_point(second),
+        transform * current,
+      );
+    });
+    angle += direction * quarter;
+  }
+  current
 }
 
 pub(crate) fn bez_path_commands(path: BezPath) -> Vec<PathCommand> {

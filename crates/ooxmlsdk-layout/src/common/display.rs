@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use kurbo::{Affine, BezPath, PathEl, Point as KurboPoint, flatten};
-use ooxmlsdk::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main as w;
+use ooxmlsdk::schemas::{
+  schemas_openxmlformats_org_drawingml_2006_main as a,
+  schemas_openxmlformats_org_wordprocessingml_2006_main as w,
+};
 use ooxmlsdk_fonts::{FontId, ShapedGlyph, ShapedRun};
 
 use crate::common::{Color, Fill, Insets, Point, Pt, Rect, Size, Stroke, Transform};
@@ -122,9 +125,9 @@ pub struct CompositingGroup<'doc> {
   pub transform: Option<Transform>,
   pub blend_mode: BlendMode,
   pub opacity: f32,
-  /// Allow an otherwise-identity wrapper to paint directly into its parent
-  /// content stream. Most groups remain isolated because that boundary is
-  /// significant to extraction, tagging, and compositing.
+  /// Allow a clipped or uniformly scaled group with identity compositing to
+  /// paint directly into its parent content stream. Most groups remain
+  /// isolated because that boundary affects extraction, tagging, and paint.
   pub flatten_identity: bool,
   /// Whether nested text belongs to the enclosing text line for PDF baseline
   /// and clipping ownership. Drawing-layer ordering containers set this to
@@ -271,10 +274,18 @@ pub enum MetafileFixedOutputProfile {
   Default,
   /// PowerPoint embedded-object replacement picture.
   PowerPointOlePreview,
+  /// PowerPoint embedded-object replacement loaded from `p:pic`.
+  PowerPointDrawingMlOlePreview,
   /// A PowerPoint picture carrying a classic WMF.
   PowerPointWmfPicture,
   /// Excel VML `ObjectType="Pict"` replacement graphics, including OLE icons.
   ExcelVmlPicture,
+  /// The VML snapshot of an Excel worksheet control.
+  ExcelVmlControl,
+  /// The stored VML preview of an Excel worksheet OLE object.
+  ExcelVmlOlePreview,
+  /// An Excel DrawingML picture or picture fill with classic EMF layers.
+  ExcelDrawingMlEmfPicture,
   /// Word inline VML pictures, including embedded-object replacement graphics.
   WordInlineVmlPicture,
   /// Word floating VML pictures, including embedded-object replacement graphics.
@@ -298,7 +309,14 @@ impl MetafileFixedOutputProfile {
   pub const fn is_powerpoint_picture(self) -> bool {
     matches!(
       self,
-      Self::PowerPointOlePreview | Self::PowerPointWmfPicture
+      Self::PowerPointOlePreview | Self::PowerPointDrawingMlOlePreview | Self::PowerPointWmfPicture
+    )
+  }
+
+  pub const fn is_excel_vml_picture(self) -> bool {
+    matches!(
+      self,
+      Self::ExcelVmlPicture | Self::ExcelVmlControl | Self::ExcelVmlOlePreview
     )
   }
 
@@ -328,6 +346,71 @@ pub enum BlipCompressionState {
   HighQualityPrint,
   None,
 }
+
+/// Layout-generated PNG carrying Office's color and alpha planes for a black PDF matte.
+/// Stock icons retain their original RGB samples at fully transparent pixels.
+pub const OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.office-black-matted+png";
+
+/// Office's fixed-output missing-picture icon. Screen and Print use the
+/// same physical frame and different RGB sample planes.
+#[doc(hidden)]
+pub fn office_missing_picture_icon_samples(screen: bool) -> (u32, u32, &'static [u8]) {
+  const PRINT_RGB: [u8; 60] = [
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, // row 1
+    128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 2
+    128, 128, 128, 255, 255, 255, 255, 0, 0, 255, 255, 255, // row 3
+    128, 128, 128, 255, 204, 204, 255, 255, 255, 255, 255, 255, // row 4
+    128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 5
+  ];
+  const SCREEN_RGB: [u8; 12] = [
+    128, 128, 128, 128, 128, 128, // row 1
+    128, 128, 128, 255, 0, 0, // row 2
+  ];
+  if screen {
+    (2, 2, &SCREEN_RGB)
+  } else {
+    (4, 5, &PRINT_RGB)
+  }
+}
+
+/// The final PowerPoint shape-overlay bitmap on its fixed-output sampling grid.
+pub const POWERPOINT_SHAPE_OVERLAY_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.powerpoint-shape-overlay+png";
+
+/// A stock Excel conditional-format icon before fixed-output sampling.
+pub const EXCEL_CONDITIONAL_ICON_PNG_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-conditional-icon+png";
+
+/// A chart raster whose separate color and coverage planes are kept lossless.
+pub const OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.office-chart-marker+png";
+
+/// A worksheet sparkline on its final fixed-output sampling grid.
+pub const EXCEL_SPARKLINE_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-sparkline+png";
+
+/// Layout-generated PNG carrying a worksheet picture's resolved color effect.
+pub const EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-picture-effect+png";
+
+/// An Excel metafile effect after printer sampling and black matte association.
+pub const EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-metafile-effect+png";
+
+/// An Excel metafile projected with its 3-D backdrop effects.
+pub const EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-metafile-scene+png";
+
+/// A PowerPoint JPEG whose source rectangle is realized on the PDF raster grid.
+#[doc(hidden)]
+pub const POWERPOINT_CROPPED_JPEG_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.powerpoint-cropped+jpeg";
+
+/// A PowerPoint Screen PNG with a source rectangle on the PDF raster grid.
+#[doc(hidden)]
+pub const POWERPOINT_CROPPED_PNG_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.powerpoint-cropped+png";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageItem<'doc> {
@@ -398,6 +481,17 @@ pub struct ImageCrop {
   pub top: f32,
   pub right: f32,
   pub bottom: f32,
+}
+
+impl ImageCrop {
+  /// Returns the independently rounded source origin and extent in pixels.
+  pub fn source_pixel_rect(self, (width, height): (u32, u32)) -> [u32; 4] {
+    use super::drawingml_image_crop::source_interval;
+
+    let (left, width) = source_interval(width, self.left, self.right);
+    let (top, height) = source_interval(height, self.top, self.bottom);
+    [left, top, width, height]
+  }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -765,13 +859,36 @@ pub enum PowerPointFontMode {
   #[default]
   Default,
   ShapeText,
+  /// A horizontal Western text body uses the font's legacy kerning pairs.
+  SimpleShapeText,
   AutomaticNumber,
+}
+
+impl PowerPointFontMode {
+  pub fn is_shape_text(self) -> bool {
+    matches!(self, Self::ShapeText | Self::SimpleShapeText)
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawingmlUnderline {
+  pub kind: a::TextUnderlineValues,
+  /// Lower edge of the worksheet text box in the run's local coordinates.
+  pub clip_bottom_pt: Option<f32>,
+}
+
+impl DrawingmlUnderline {
+  pub fn is_double(self) -> bool {
+    self.kind == a::TextUnderlineValues::Double
+  }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextStyle<'doc> {
   pub embedded_fonts: Option<Arc<crate::fonts::EmbeddedFontSet>>,
   pub font_family: Option<Cow<'doc, str>>,
+  /// A small Excel header/footer device font uses a legacy PDF resource name.
+  pub legacy_excel_header_font_name: Option<&'static str>,
   pub high_ansi_font_family: Option<Cow<'doc, str>>,
   /// Document-scoped substitute preferred before generic system fallbacks.
   pub fallback_font_family: Option<Cow<'doc, str>>,
@@ -840,8 +957,10 @@ pub struct TextStyle<'doc> {
   /// Explicit distances in points between consecutive input-character
   /// origins for semantic GDI replacement text.
   pub semantic_character_advances_pt: Option<Arc<[f32]>>,
-  /// Office cell GDI paint owns integer font widths and PDF text adjustments.
+  /// Office GDI text arrays own integer font widths and PDF text adjustments.
   pub office_text_array: bool,
+  /// Map this portion's baseline through the same PowerPoint device as its line's text arrays.
+  pub powerpoint_device_baseline: bool,
   pub word_chart_text: bool,
   pub shaping_context: Option<Arc<TextShapingContext>>,
   pub kashida_expansions: Option<Arc<[KashidaExpansion]>>,
@@ -882,6 +1001,14 @@ pub struct TextStyle<'doc> {
   /// lowering to the fixed-format writer.
   pub wordprocessingml_bitmap_revisions: Option<Arc<[Option<u32>; 3]>>,
   pub powerpoint_font_mode: PowerPointFontMode,
+  pub powerpoint_arabic_digits: bool,
+  /// Use Excel's Chinese printer glyph links for kana.
+  pub spreadsheet_kana_glyph_fallback: bool,
+  /// Resolve the chart's East Asian slot by glyph coverage.
+  pub spreadsheet_chart_east_asia_glyph_fallback: bool,
+  pub spreadsheet_emoji_selector_glyphs: bool,
+  /// Link missing Han glyphs from Latin faces through SimSun.
+  pub simsun_han_glyph_fallback: bool,
   /// Word's missing-Han fallback, independently of the shared font-slot table.
   pub wordprocessingml_han_fallback: bool,
   /// Word's geometric-symbol glyph fallback, separate from font-slot choice.
@@ -937,6 +1064,8 @@ pub struct TextStyle<'doc> {
   pub strikethrough: bool,
   pub uppercase: bool,
   pub small_caps: bool,
+  /// Realized em for the synthesized lowercase portion of a small-cap run.
+  pub small_caps_size: Option<Pt>,
   pub hidden: bool,
   pub rotation_degrees: f32,
   pub color: Color,
@@ -949,6 +1078,7 @@ pub struct TextStyle<'doc> {
   /// Logical UTF-8 end of the underline, independent of other paint.
   pub wordprocessing_underline_end: Option<usize>,
   pub underline_color: Option<Color>,
+  pub drawingml_underline: Option<DrawingmlUnderline>,
 }
 
 impl TextStyle<'_> {
@@ -997,7 +1127,7 @@ pub struct PdfGlyphOutlineOptions {
   /// resolved fill here lets the PDF backend clip the authored gradient or
   /// pattern to the warped glyph outlines.
   pub fill: Option<Fill<'static>>,
-  /// Image placements for a legacy VML WordArt brush. The PDF writer clips
+  /// Image placements for an image-filled WordArt brush. The PDF writer clips
   /// these page-space tiles to the warped glyph outlines.
   pub image_fill: Option<Arc<Vec<ImageItem<'static>>>>,
   /// The Word 2010 text fill carries a nonzero authored `w14:alpha`
@@ -1155,6 +1285,7 @@ pub struct TextFollowPath {
   pub scale: f64,
   pub(crate) sampler: Arc<super::text_warp_projection::TextFollowPathSampler>,
   pub(crate) translation: Point,
+  pub(crate) source_reference_y_pt: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

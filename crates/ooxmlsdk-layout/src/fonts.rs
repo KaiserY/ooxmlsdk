@@ -11,8 +11,11 @@ use ooxmlsdk_fonts::{
 };
 use rustc_hash::FxHashMap as HashMap;
 use skrifa::{
-  MetadataProvider,
-  raw::{FontRef, TableProvider},
+  GlyphId, MetadataProvider,
+  raw::{
+    FontRef, TableProvider,
+    tables::kern::{Kern, SubtableKind},
+  },
 };
 
 use crate::common;
@@ -41,6 +44,13 @@ impl Eq for EmbeddedFontSet {}
 struct EmbeddedFont {
   id: Arc<str>,
   data: FontBytes,
+  powerpoint_pdf_alias: Option<usize>,
+}
+
+pub(crate) struct EmbeddedFontSource {
+  pub name: String,
+  pub data: Vec<u8>,
+  pub powerpoint_pdf_alias: Option<usize>,
 }
 
 impl Hash for EmbeddedFontSet {
@@ -51,18 +61,38 @@ impl Hash for EmbeddedFontSet {
 
 impl EmbeddedFontSet {
   pub(crate) fn new(sources: Vec<(String, Vec<u8>)>) -> Option<Arc<Self>> {
+    Self::from_sources(sources.into_iter().map(|(name, data)| EmbeddedFontSource {
+      name,
+      data,
+      powerpoint_pdf_alias: None,
+    }))
+  }
+
+  pub(crate) fn from_sources(
+    sources: impl IntoIterator<Item = EmbeddedFontSource>,
+  ) -> Option<Arc<Self>> {
     let fonts = sources
       .into_iter()
-      .filter_map(|(name, data)| {
-        FontRef::from_index(&data, 0).ok()?;
-        let mut hash = DefaultHasher::new();
-        name.hash(&mut hash);
-        data.hash(&mut hash);
-        Some(EmbeddedFont {
-          id: Arc::from(format!("embedded-ooxml:{:016x}:{name}", hash.finish())),
-          data: data.into(),
-        })
-      })
+      .filter_map(
+        |EmbeddedFontSource {
+           name,
+           data,
+           powerpoint_pdf_alias,
+         }| {
+          FontRef::from_index(&data, 0).ok()?;
+          let mut hash = DefaultHasher::new();
+          name.hash(&mut hash);
+          data.hash(&mut hash);
+          if let Some(alias) = powerpoint_pdf_alias {
+            alias.hash(&mut hash);
+          }
+          Some(EmbeddedFont {
+            id: Arc::from(format!("embedded-ooxml:{:016x}:{name}", hash.finish())),
+            data: data.into(),
+            powerpoint_pdf_alias,
+          })
+        },
+      )
       .collect::<Vec<_>>();
     if fonts.is_empty() {
       return None;
@@ -107,6 +137,8 @@ pub struct FontFaceData {
   pub synthetic_bold: bool,
   pub synthetic_italic: bool,
   pub document_embedded: bool,
+  /// PowerPoint's private font registration number in a fixed-output export.
+  pub powerpoint_pdf_alias: Option<usize>,
   pub named_instance: Option<Arc<ooxmlsdk_fonts::NamedFontInstance>>,
   balanced_cjk_cells: bool,
   id: Arc<str>,
@@ -225,6 +257,10 @@ pub trait FontStyleRef {
   fn complex_font_family(&self) -> Option<&str> {
     self.font_family()
   }
+  /// The complex-script slot before selecting a default family.
+  fn configured_complex_font_family(&self) -> Option<&str> {
+    self.complex_font_family()
+  }
   fn font_size_pt(&self) -> f32;
   fn complex_font_size_pt(&self) -> Option<f32> {
     None
@@ -267,6 +303,9 @@ pub trait FontStyleRef {
   fn bold(&self) -> bool;
   fn italic(&self) -> bool;
   fn small_caps(&self) -> bool;
+  fn small_caps_size_pt(&self) -> Option<f32> {
+    None
+  }
   fn kerning_enabled(&self) -> bool {
     true
   }
@@ -306,6 +345,24 @@ pub trait FontStyleRef {
   }
   fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
     common::PowerPointFontMode::Default
+  }
+
+  fn powerpoint_arabic_digits(&self) -> bool {
+    false
+  }
+
+  fn spreadsheet_kana_glyph_fallback(&self) -> bool {
+    false
+  }
+  fn spreadsheet_chart_east_asia_glyph_fallback(&self) -> bool {
+    false
+  }
+  fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
+    false
+  }
+
+  fn simsun_han_glyph_fallback(&self) -> bool {
+    false
   }
 
   fn wordprocessingml_han_fallback(&self) -> bool {
@@ -475,6 +532,10 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
     (**self).complex_font_family()
   }
 
+  fn configured_complex_font_family(&self) -> Option<&str> {
+    (**self).configured_complex_font_family()
+  }
+
   fn font_size_pt(&self) -> f32 {
     (**self).font_size_pt()
   }
@@ -544,6 +605,9 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   fn small_caps(&self) -> bool {
     (**self).small_caps()
   }
+  fn small_caps_size_pt(&self) -> Option<f32> {
+    (**self).small_caps_size_pt()
+  }
 
   fn kerning_enabled(&self) -> bool {
     (**self).kerning_enabled()
@@ -586,6 +650,24 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   }
   fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
     (**self).powerpoint_font_mode()
+  }
+
+  fn powerpoint_arabic_digits(&self) -> bool {
+    (**self).powerpoint_arabic_digits()
+  }
+
+  fn spreadsheet_kana_glyph_fallback(&self) -> bool {
+    (**self).spreadsheet_kana_glyph_fallback()
+  }
+  fn spreadsheet_chart_east_asia_glyph_fallback(&self) -> bool {
+    (**self).spreadsheet_chart_east_asia_glyph_fallback()
+  }
+  fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
+    (**self).spreadsheet_emoji_selector_glyphs()
+  }
+
+  fn simsun_han_glyph_fallback(&self) -> bool {
+    (**self).simsun_han_glyph_fallback()
   }
 
   fn wordprocessingml_han_fallback(&self) -> bool {
@@ -815,7 +897,8 @@ pub(crate) fn script_scan_options(
 ) -> ScriptScanOptions {
   ScriptScanOptions {
     small_caps,
-    powerpoint_shape_text: style.powerpoint_font_mode() == common::PowerPointFontMode::ShapeText,
+    powerpoint_shape_text: style.powerpoint_font_mode().is_shape_text(),
+    powerpoint_arabic_digits: style.powerpoint_arabic_digits(),
     wordprocessingml_font_slots: style.wordprocessingml_font_slots(),
     wordprocessingml_complex_numbering: style.wordprocessingml_complex_numbering(),
     wordprocessingml_no_break_hyphen: style.wordprocessingml_no_break_hyphen(),
@@ -1013,6 +1096,39 @@ fn registered_font_has_arabic_charset(
   Some(face.os2().ok()?.ul_code_page_range_1()? & (1 << 6) != 0)
 }
 
+pub(crate) fn arabic_text_runs_join(
+  (left, left_style): (&str, &TextStyle),
+  (right, right_style): (&str, &TextStyle),
+) -> bool {
+  use icu_properties::{
+    CodePointMapData,
+    props::{JoiningType, Script},
+  };
+
+  let joining = CodePointMapData::<JoiningType>::new();
+  let previous = left
+    .chars()
+    .rev()
+    .find(|&ch| joining.get(ch) != JoiningType::Transparent);
+  let next = right
+    .chars()
+    .find(|&ch| joining.get(ch) != JoiningType::Transparent);
+  let (Some(previous), Some(next)) = (previous, next) else {
+    return false;
+  };
+  let scripts = CodePointMapData::<Script>::new();
+  (scripts.get(previous) == Script::Arabic || scripts.get(next) == Script::Arabic)
+    && matches!(
+      joining.get(previous),
+      JoiningType::DualJoining | JoiningType::LeftJoining | JoiningType::JoinCausing
+    )
+    && matches!(
+      joining.get(next),
+      JoiningType::DualJoining | JoiningType::RightJoining | JoiningType::JoinCausing
+    )
+    && arabic_shaping_properties_match(left_style, right_style)
+}
+
 pub(crate) fn arabic_shaping_properties_match(left: &TextStyle, right: &TextStyle) -> bool {
   let script = Some(TextScript::Arabic);
   let same_family = match (
@@ -1023,12 +1139,9 @@ pub(crate) fn arabic_shaping_properties_match(left: &TextStyle, right: &TextStyl
     (None, None) => true,
     _ => false,
   };
-  // Word ends Arabic joining at an authored font, size, emphasis, spacing
-  // or scaling change,
-  // even when different missing families resolve to the same fallback face.
-  // Paint, language and baseline changes retain the joining context. Compare
-  // the selected properties, so an unused ASCII font change in a w:rtl run
-  // cannot interrupt its complex-script text.
+  // Compare the complex-script properties that own Arabic joining. An
+  // authored font change creates a boundary even when both names resolve to
+  // the same fallback face. Paint changes retain the shaping context.
   same_family
     && effective_font_size_pt(left, script) == effective_font_size_pt(right, script)
     && effective_bold(left, script) == effective_bold(right, script)
@@ -1253,9 +1366,12 @@ impl FontStyleRef for TextStyle {
 
   fn complex_font_family(&self) -> Option<&str> {
     self
-      .complex_font_family
-      .as_deref()
+      .configured_complex_font_family()
       .or_else(|| self.font_family())
+  }
+
+  fn configured_complex_font_family(&self) -> Option<&str> {
+    self.complex_font_family.as_deref()
   }
 
   fn font_size_pt(&self) -> f32 {
@@ -1335,6 +1451,9 @@ impl FontStyleRef for TextStyle {
   fn small_caps(&self) -> bool {
     self.small_caps
   }
+  fn small_caps_size_pt(&self) -> Option<f32> {
+    self.powerpoint_small_caps_size_pt()
+  }
 
   fn kerning_enabled(&self) -> bool {
     self
@@ -1379,6 +1498,24 @@ impl FontStyleRef for TextStyle {
   }
   fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
     self.powerpoint_font_mode
+  }
+
+  fn powerpoint_arabic_digits(&self) -> bool {
+    self.powerpoint_arabic_digits
+  }
+
+  fn spreadsheet_kana_glyph_fallback(&self) -> bool {
+    self.spreadsheet_kana_glyph_fallback
+  }
+  fn spreadsheet_chart_east_asia_glyph_fallback(&self) -> bool {
+    self.spreadsheet_chart_east_asia_glyph_fallback
+  }
+  fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
+    self.spreadsheet_emoji_selector_glyphs
+  }
+
+  fn simsun_han_glyph_fallback(&self) -> bool {
+    self.simsun_han_glyph_fallback
   }
 
   fn wordprocessingml_han_fallback(&self) -> bool {
@@ -1586,9 +1723,12 @@ impl FontStyleRef for common::TextStyle<'_> {
 
   fn complex_font_family(&self) -> Option<&str> {
     self
-      .complex_font_family
-      .as_deref()
+      .configured_complex_font_family()
       .or_else(|| self.font_family())
+  }
+
+  fn configured_complex_font_family(&self) -> Option<&str> {
+    self.complex_font_family.as_deref()
   }
 
   fn font_size_pt(&self) -> f32 {
@@ -1671,6 +1811,9 @@ impl FontStyleRef for common::TextStyle<'_> {
   fn small_caps(&self) -> bool {
     self.small_caps
   }
+  fn small_caps_size_pt(&self) -> Option<f32> {
+    self.small_caps_size.map(|size| size.0)
+  }
 
   fn kerning_enabled(&self) -> bool {
     self.kerning_minimum_size.is_none_or(|minimum| {
@@ -1721,6 +1864,24 @@ impl FontStyleRef for common::TextStyle<'_> {
   }
   fn powerpoint_font_mode(&self) -> common::PowerPointFontMode {
     self.powerpoint_font_mode
+  }
+
+  fn powerpoint_arabic_digits(&self) -> bool {
+    self.powerpoint_arabic_digits
+  }
+
+  fn spreadsheet_kana_glyph_fallback(&self) -> bool {
+    self.spreadsheet_kana_glyph_fallback
+  }
+  fn spreadsheet_chart_east_asia_glyph_fallback(&self) -> bool {
+    self.spreadsheet_chart_east_asia_glyph_fallback
+  }
+  fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
+    self.spreadsheet_emoji_selector_glyphs
+  }
+
+  fn simsun_han_glyph_fallback(&self) -> bool {
+    self.simsun_han_glyph_fallback
   }
 
   fn wordprocessingml_han_fallback(&self) -> bool {
@@ -3001,7 +3162,7 @@ impl FontResolver {
       resolved.font_id.clone(),
       (resolved.synthetic_bold, resolved.synthetic_italic),
     );
-    self.font_face_data_from_registry(&registry, &resolved.font_id)
+    self.font_face_data_from_registry(&registry, &resolved.font_id, style.embedded_fonts())
   }
 
   pub fn cached_text_face(&mut self, style: &(impl FontStyleRef + ?Sized)) -> Option<FontFaceData> {
@@ -3539,6 +3700,16 @@ impl FontResolver {
       };
       let mut options =
         ShapeOptions::from_request(&request, direction_override.unwrap_or(direction));
+      let powerpoint_pair_kerning = style.powerpoint_font_mode()
+        == common::PowerPointFontMode::SimpleShapeText
+        && options.direction == TextDirection::LeftToRight
+        && matches!(script_run.script, TextScript::Latin | TextScript::Common)
+        && options
+          .features
+          .iter_mut()
+          .rev()
+          .find(|feature| feature.tag == "kern")
+          .is_some_and(|feature| std::mem::take(&mut feature.value) != 0);
       // Completed Word lines add authored pitch on the source device grid,
       // after glyph placement. Keep it separate from the design advance so
       // the device owner rounds the font and the pitch independently.
@@ -3558,6 +3729,7 @@ impl FontResolver {
       options.wordprocessingml_blank_separators = style.wordprocessingml_font_slots();
       options.wordprocessingml_no_break_hyphen = style.wordprocessingml_no_break_hyphen();
       options.wordprocessingml_fixed_cjk_metrics = style.wordprocessingml_font_slots();
+      options.spreadsheet_emoji_selector_glyphs = style.spreadsheet_emoji_selector_glyphs();
       options.horizontal_scale = style.horizontal_scale();
       options.preserve_default_ignorables = !segment_text.is_empty()
         && ((style.wordprocessing_nominal_control_metrics()
@@ -3583,6 +3755,8 @@ impl FontResolver {
         } else {
           nominal_small_caps
         }));
+      } else if options.small_caps {
+        options.small_caps_size_pt = style.small_caps_size_pt().map(FontSize);
       }
       options.preserve_arabic_mark_components =
         style.wordprocessingml_font_slots() && script_run.script == TextScript::Arabic;
@@ -3670,9 +3844,12 @@ impl FontResolver {
           .map(|(font_id, bold, italic)| (font_id, (bold, italic))),
       );
       for run in &runs {
-        let _ = self.font_face_data_from_registry(&registry, &run.font_id);
+        let _ = self.font_face_data_from_registry(&registry, &run.font_id, style.embedded_fonts());
       }
       for run in &mut runs {
+        if powerpoint_pair_kerning && let Some(face) = self.font_data_cache.get(&run.font_id) {
+          apply_powerpoint_pair_kerning(run, face, style.horizontal_scale());
+        }
         if powerpoint_spacing {
           apply_powerpoint_character_spacing(run, style.character_spacing_pt());
         }
@@ -3837,11 +4014,19 @@ impl FontResolver {
     &mut self,
     registry: &FontRegistry<'static>,
     font_id: &FontId,
+    embedded: Option<&Arc<EmbeddedFontSet>>,
   ) -> Option<FontFaceData> {
     if self.font_data_cache.contains_key(font_id) {
       return self.font_face_data(font_id);
     }
-    let face = font_face_data_from_registry_binary(font_id, registry)?;
+    let mut face = font_face_data_from_registry_binary(font_id, registry)?;
+    if let Some(embedded) = embedded {
+      face.powerpoint_pdf_alias = embedded
+        .fonts
+        .iter()
+        .find(|font| font.id == font_id.0)
+        .and_then(|font| font.powerpoint_pdf_alias);
+    }
     self.font_data_cache.insert(font_id.clone(), face.clone());
     self.font_face_data(font_id)
   }
@@ -3864,6 +4049,59 @@ pub fn decoration_metrics(
   style: &(impl FontStyleRef + ?Sized),
 ) -> Option<ooxmlsdk_fonts::DecorationMetrics> {
   FontResolver::default().decoration_metrics(style)
+}
+
+/// The PowerPoint Western text path uses the first horizontal OpenType
+/// format-0 kern subtable. Keep the other shaping features and apply each
+/// pair's full advance before either layout or PDF rounds the positions.
+fn apply_powerpoint_pair_kerning(
+  run: &mut ShapedRun<'_, '_>,
+  face: &FontFaceData,
+  horizontal_scale: f32,
+) {
+  let Ok(font) = FontRef::from_index(face.data.as_slice(), face.index) else {
+    return;
+  };
+  let (Ok(table @ Kern::Ot(_)), Ok(head)) = (font.kern(), font.head()) else {
+    return;
+  };
+  let Some(pairs) = table
+    .subtables()
+    .filter_map(Result::ok)
+    .find_map(|subtable| {
+      if subtable.is_horizontal()
+        && !subtable.is_cross_stream()
+        && let Ok(SubtableKind::Format0(pairs)) = subtable.kind()
+      {
+        Some(pairs)
+      } else {
+        None
+      }
+    })
+  else {
+    return;
+  };
+  let scale = run.font_size_pt.0 * horizontal_scale / f32::from(head.units_per_em().max(1));
+  let glyphs = run.glyphs.to_mut();
+  for next in 1..glyphs.len() {
+    let left = &glyphs[next - 1];
+    let right = &glyphs[next];
+    // A printed dash starts or ends a text portion. Native Calibri controls
+    // kern AV and keep K before the hyphen at its unkerned cell width.
+    if left.source_char != right.source_char
+      && [left.source_char, right.source_char]
+        .into_iter()
+        .flatten()
+        .any(crate::text_layout::is_drawingml_printer_dash)
+    {
+      continue;
+    }
+    if let Some(units) = pairs.kerning(GlyphId::new(left.glyph_id), GlyphId::new(right.glyph_id)) {
+      let adjustment = units as f32 * scale;
+      glyphs[next - 1].x_advance_pt += adjustment;
+      run.advance_pt += adjustment;
+    }
+  }
 }
 
 /// PowerPoint adds pitch to the logical end of each shaped cluster. A
@@ -4074,6 +4312,12 @@ fn script_font_family_for_slot(
       style
         .drawingml_japanese_font_family()
         .or_else(|| style.east_asia_font_family())
+        .or_else(|| {
+          style
+            .spreadsheet_kana_glyph_fallback()
+            .then(|| style.font_family())
+            .flatten()
+        })
     } else {
       style.east_asia_font_family()
     }
@@ -4088,13 +4332,49 @@ fn script_font_family_for_slot(
   }
   match script {
     Some(TextScript::Han | TextScript::Hiragana | TextScript::Katakana | TextScript::Hangul) => {
-      east_asia_family()
+      let family = east_asia_family();
+      if style.powerpoint_font_mode().is_shape_text()
+        && family.is_some_and(is_drawingml_east_asia_theme_font)
+      {
+        style.font_family()
+      } else {
+        family
+      }
     }
-    Some(TextScript::Arabic | TextScript::Hebrew | TextScript::Devanagari | TextScript::Thai) => {
-      style.complex_font_family()
+    Some(TextScript::EastAsianSymbol) => east_asia_family()
+      .filter(|family| !is_drawingml_east_asia_theme_font(family))
+      .or_else(|| style.complex_font_family())
+      .or_else(|| style.font_family()),
+    Some(
+      script
+      @ (TextScript::Arabic | TextScript::Hebrew | TextScript::Devanagari | TextScript::Thai),
+    ) => {
+      if style.powerpoint_font_mode().is_shape_text() {
+        style
+          .configured_complex_font_family()
+          .or_else(|| powerpoint_default_complex_font(script))
+      } else {
+        style.complex_font_family()
+      }
     }
     _ => style.font_family(),
   }
+}
+
+pub(crate) fn powerpoint_default_complex_font(script: TextScript) -> Option<&'static str> {
+  match script {
+    TextScript::Arabic | TextScript::Hebrew => Some("Arial"),
+    TextScript::Devanagari => Some("Mangal"),
+    TextScript::Thai => Some("Leelawadee UI"),
+    _ => None,
+  }
+}
+
+pub(crate) fn is_drawingml_east_asia_theme_font(family: &str) -> bool {
+  matches!(
+    family,
+    "+mn-ea" | "+mj-ea" | "minorEastAsia" | "majorEastAsia"
+  )
 }
 
 fn symbol_charset_for_slot(
@@ -4220,9 +4500,24 @@ fn script_fallback_font_family_for_slot(
     Some(TextScript::Han | TextScript::Hiragana | TextScript::Katakana | TextScript::Hangul) => {
       style.east_asia_fallback_font_family()
     }
-    Some(TextScript::Arabic | TextScript::Hebrew | TextScript::Devanagari | TextScript::Thai) => {
-      style.complex_fallback_font_family()
+    Some(TextScript::EastAsianSymbol) => {
+      let primary = script_font_family_for_slot(style, script, wordprocessingml_font_slot);
+      style
+        .complex_font_family()
+        .filter(|family| Some(*family) != primary)
+        .or_else(|| style.fallback_font_family())
     }
+    Some(TextScript::Arabic | TextScript::Hebrew) => {
+      style.complex_fallback_font_family().or_else(|| {
+        // PowerPoint substitutes Calibri for an unavailable named RTL face.
+        // An empty slot instead uses the script's default family.
+        style
+          .powerpoint_font_mode()
+          .is_shape_text()
+          .then_some("Calibri")
+      })
+    }
+    Some(TextScript::Devanagari | TextScript::Thai) => style.complex_fallback_font_family(),
     Some(TextScript::Other) => None,
   }
 }
@@ -4306,6 +4601,7 @@ fn wordprocessingml_east_asia_font_mapping(
 ) -> bool {
   style.wordprocessingml_font_slots()
     && !style.wordprocessingml_reference_font()
+    && !style.spreadsheet_chart_east_asia_glyph_fallback()
     && slot == Some(WordprocessingFontSlot::EastAsia)
 }
 
@@ -4538,6 +4834,33 @@ fn apply_wordprocessingml_east_asia_font_mapping(
   }
 }
 
+fn office_cjk_glyph_fallback(
+  style: &(impl FontStyleRef + ?Sized),
+  script: Option<TextScript>,
+) -> bool {
+  match script {
+    Some(TextScript::Han) => {
+      style.wordprocessingml_han_fallback() || style.simsun_han_glyph_fallback()
+    }
+    Some(TextScript::Hangul) => style.wordprocessingml_han_fallback(),
+    _ => false,
+  }
+}
+
+fn office_han_kana_fallback(
+  style: &(impl FontStyleRef + ?Sized),
+  script: Option<TextScript>,
+) -> bool {
+  let powerpoint = style.powerpoint_font_mode() != common::PowerPointFontMode::Default;
+  match script {
+    Some(TextScript::Han) => powerpoint,
+    Some(TextScript::Hiragana | TextScript::Katakana) => {
+      powerpoint || style.spreadsheet_kana_glyph_fallback()
+    }
+    _ => false,
+  }
+}
+
 fn build_style_font_registry_for_slot(
   style: &(impl FontStyleRef + ?Sized),
   script: Option<TextScript>,
@@ -4731,43 +5054,31 @@ fn build_style_font_registry_for_slot(
         .register_system_query_fonts(&mapped)
         .unwrap_or_default();
     }
-    let powerpoint = style.powerpoint_font_mode() != common::PowerPointFontMode::Default;
-    if script == Some(TextScript::Han)
-      && (style.wordprocessingml_han_fallback() || powerpoint)
-      && registry.resolve(&request).is_ok_and(|primary| {
-        !primary.metrics.vertical.wordprocessingml_cjk_line_metrics
-          && (style.wordprocessingml_han_fallback()
-            || registered_font_is_proportional_serif(&registry, &primary.font_id))
-      })
+    let office_cjk_fallback = office_cjk_glyph_fallback(style, script);
+    let office_han_fallback = office_cjk_fallback && script == Some(TextScript::Han);
+    if (office_han_fallback || office_han_kana_fallback(style, script))
+      && let Ok(primary) = registry.resolve(&request)
+      && !primary.metrics.vertical.wordprocessingml_cjk_line_metrics
     {
-      // Native ordinary-run controls (UI zh-CN/zh-TW/en-US, modes12/15)
-      // link missing Han from non-CJK logical fonts to SimSun. A CJK font
-      // retains its different missing-glyph chain: MS Mincho's missing 块
-      // still links to Microsoft YaHei. Keep both primary coverage and
-      // authored family-specific links first. PowerPoint uses this same
-      // link for proportional serif faces; sans and fixed-pitch faces
-      // keep the default link to Microsoft YaHei.
-      let insertion = registry
-        .book
-        .fallback_chains
-        .iter()
-        .position(|chain| chain.requested_family.is_none())
-        .unwrap_or(registry.book.fallback_chains.len());
-      registry.book.fallback_chains.insert(
-        insertion,
-        FontFallbackChain {
-          script: Some(TextScript::Han),
-          families: vec![Cow::Borrowed("SimSun")],
-          ..Default::default()
-        },
-      );
-      let mut fallback = request.clone();
-      fallback.family = Some(Cow::Borrowed("SimSun"));
-      registry
-        .register_system_query_fonts(&fallback)
-        .unwrap_or_default();
+      // Word and Simplified Chinese Excel headers link missing Han to SimSun.
+      // PowerPoint applies its proportional serif link to both Han and kana.
+      // Excel's Chinese print path shares the kana link: Calibri and Arial
+      // link to Microsoft YaHei and Times New Roman to SimSun. An authored
+      // CJK font such as MS Gothic retains its covered glyphs.
+      let family = if office_han_fallback
+        || registered_font_is_proportional_serif(&registry, &primary.font_id)
+      {
+        Some("SimSun")
+      } else if matches!(script, Some(TextScript::Hiragana | TextScript::Katakana)) {
+        Some("Microsoft YaHei")
+      } else {
+        None
+      };
+      if let Some(family) = family {
+        register_office_cjk_glyph_link(&mut registry, &request, family);
+      }
     }
-    if style.wordprocessingml_han_fallback()
+    if office_cjk_fallback
       && script == Some(TextScript::Hangul)
       && registry.resolve(&request).is_ok_and(|primary| {
         !primary.metrics.vertical.wordprocessingml_cjk_line_metrics
@@ -4788,25 +5099,7 @@ fn build_style_font_registry_for_slot(
       // Fixed Mincho, Meiryo and YaHei retain their Malgun Gothic links;
       // code-page/Japanese classification alone cannot distinguish them.
       // Keep primary glyph coverage and existing family-specific chains first.
-      let insertion = registry
-        .book
-        .fallback_chains
-        .iter()
-        .position(|chain| chain.requested_family.is_none())
-        .unwrap_or(registry.book.fallback_chains.len());
-      registry.book.fallback_chains.insert(
-        insertion,
-        FontFallbackChain {
-          script: Some(TextScript::Hangul),
-          families: vec![Cow::Borrowed("Batang")],
-          ..Default::default()
-        },
-      );
-      let mut fallback = request.clone();
-      fallback.family = Some(Cow::Borrowed("Batang"));
-      registry
-        .register_system_query_fonts(&fallback)
-        .unwrap_or_default();
+      register_office_cjk_glyph_link(&mut registry, &request, "Batang");
     }
     if wordprocessingml_east_asia_font_mapping(style, wordprocessingml_font_slot)
       && registry
@@ -4835,6 +5128,32 @@ fn build_style_font_registry_for_slot(
     }
     registry
   })
+}
+
+fn register_office_cjk_glyph_link(
+  registry: &mut FontRegistry<'static>,
+  request: &FontRequest<'_>,
+  family: &'static str,
+) {
+  let insertion = registry
+    .book
+    .fallback_chains
+    .iter()
+    .position(|chain| chain.requested_family.is_none())
+    .unwrap_or(registry.book.fallback_chains.len());
+  registry.book.fallback_chains.insert(
+    insertion,
+    FontFallbackChain {
+      script: request.script,
+      families: vec![Cow::Borrowed(family)],
+      ..Default::default()
+    },
+  );
+  let mut fallback = request.clone();
+  fallback.family = Some(Cow::Borrowed(family));
+  registry
+    .register_system_query_fonts(&fallback)
+    .unwrap_or_default();
 }
 
 fn registered_font_is_proportional_serif(registry: &FontRegistry<'_>, font_id: &FontId) -> bool {
@@ -4900,6 +5219,7 @@ fn font_face_data_from_registry_binary(
     document_embedded: registry.sources.iter().any(|source| {
       matches!(source, FontSource::EmbeddedOoxml { id, .. } if id.as_ref() == font_id.0.as_ref())
     }),
+    powerpoint_pdf_alias: None,
     named_instance: registry.face(font_id)?.named_instance.clone(),
     balanced_cjk_cells,
     id: font_id.0.clone(),
@@ -4912,8 +5232,8 @@ struct FontFaceKey {
   family: Option<String>,
   wordprocessingml_font_slots: bool,
   wordprocessingml_unlisted_unicode_family: bool,
-  powerpoint_han_fallback: bool,
-  wordprocessingml_han_fallback: bool,
+  office_han_kana_fallback: bool,
+  office_cjk_glyph_fallback: bool,
   wordprocessingml_symbol_fallback: bool,
   fallback_family: Option<String>,
   family_class: Option<FontFamilyClass>,
@@ -4951,10 +5271,8 @@ impl FontFaceKey {
         wordprocessingml_font_slot,
       )
       .is_some(),
-      powerpoint_han_fallback: style.powerpoint_font_mode() != common::PowerPointFontMode::Default
-        && script == Some(TextScript::Han),
-      wordprocessingml_han_fallback: style.wordprocessingml_han_fallback()
-        && matches!(script, Some(TextScript::Han | TextScript::Hangul)),
+      office_han_kana_fallback: office_han_kana_fallback(style, script),
+      office_cjk_glyph_fallback: office_cjk_glyph_fallback(style, script),
       wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback()
         && script.is_some(),
       fallback_family: script_fallback_font_family_for_slot(
@@ -5007,12 +5325,8 @@ impl FontFaceKey {
       && self.wordprocessingml_unlisted_unicode_family
         == wordprocessingml_unlisted_unicode_family(style, script, wordprocessingml_font_slot)
           .is_some()
-      && self.powerpoint_han_fallback
-        == (style.powerpoint_font_mode() != common::PowerPointFontMode::Default
-          && script == Some(TextScript::Han))
-      && self.wordprocessingml_han_fallback
-        == (style.wordprocessingml_han_fallback()
-          && matches!(script, Some(TextScript::Han | TextScript::Hangul)))
+      && self.office_han_kana_fallback == office_han_kana_fallback(style, script)
+      && self.office_cjk_glyph_fallback == office_cjk_glyph_fallback(style, script)
       && self.wordprocessingml_symbol_fallback
         == (style.wordprocessingml_symbol_fallback() && script.is_some())
       && self.fallback_family.as_deref()

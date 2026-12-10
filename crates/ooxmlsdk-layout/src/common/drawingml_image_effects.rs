@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
 use image::codecs::png::PngEncoder;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder, ImageReader};
+use kurbo::Affine;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::units::DrawingmlPercentageValue;
 
@@ -155,6 +156,8 @@ pub(crate) enum GlowSpreadKernel {
   /// Office's positive `alphaOutset` graph: alpha ceiling, the internal
   /// three-box alpha blur, then a second alpha ceiling.
   AlphaOutset,
+  /// A projected texture preserves coverage between adjacent outset radii.
+  FractionalAlphaOutset,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,18 +169,13 @@ pub(crate) enum GlowSpreadRadiusRounding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GlowBlurKernel {
   Gaussian,
-  /// A standalone WordprocessingShape glow uses a finite Gaussian with
-  /// `sigma = R / 6`, support `floor(R / 2)`, and an A8 intermediate between
-  /// its horizontal and vertical passes.
-  WordShapeGaussian,
+  /// The public blur after alphaOutset uses floor(R / 2) support,
+  /// sigma R / 6 and an A8 intermediate between its two passes.
+  FiniteGaussian,
   /// A projected Word run uses the same small-radius WPS profile, but its
   /// first Balanced large-radius tier has a separately observable effective
   /// alphaOutset/Gaussian split on the fixed 200-DPI surface.
   WordStatic3dGaussian,
-  /// Word's WPG glow uses the public DrawingML blur stage after alphaOutset.
-  /// Its finite Gaussian is separable, materializes an A8 horizontal pass,
-  /// then runs the vertical pass over those quantized samples.
-  WordGroupGaussian,
   // Retained only as a LibreOffice comparison control in unit tests.
   #[cfg(test)]
   Stack,
@@ -1202,7 +1200,7 @@ pub(crate) struct ImageEffectTransform {
 }
 
 impl ImageEffectTransform {
-  const IDENTITY: Self = Self {
+  pub(crate) const IDENTITY: Self = Self {
     scale_x: 1.0,
     scale_y: 1.0,
     skew_x: 0.0,
@@ -1215,9 +1213,57 @@ impl ImageEffectTransform {
     self.is_translation() && self.shift_x_px == 0.0 && self.shift_y_px == 0.0
   }
 
-  fn is_translation(self) -> bool {
+  pub(crate) fn is_positive_axis_aligned(self) -> bool {
+    self.skew_x == 0.0 && self.skew_y == 0.0 && self.scale_x > 0.0 && self.scale_y > 0.0
+  }
+
+  pub(crate) fn is_translation(self) -> bool {
     self.scale_x == 1.0 && self.scale_y == 1.0 && self.skew_x == 0.0 && self.skew_y == 0.0
   }
+}
+
+/// Projects the vector caster in the page plane before a host applies the
+/// blur. The authored displacement is in CSS pixels while the path is in pt.
+pub(crate) fn outer_shadow_caster_transform(
+  effect: &ImageEffect,
+  bounds: kurbo::Rect,
+) -> Option<kurbo::Affine> {
+  let ImageEffect::OuterShadow {
+    transform,
+    alignment,
+    direction_degrees,
+    distance_px,
+    distance_mode,
+    ..
+  } = effect
+  else {
+    return None;
+  };
+  let points_per_pixel = f64::from(crate::units::POINTS_PER_CSS_PIXEL);
+  let shift = kurbo::Vec2::new(
+    f64::from(transform.shift_x_px) * points_per_pixel,
+    f64::from(transform.shift_y_px) * points_per_pixel,
+  );
+  let linear = kurbo::Affine::new([
+    f64::from(transform.scale_x),
+    f64::from(transform.skew_y),
+    f64::from(transform.skew_x),
+    f64::from(transform.scale_y),
+    0.0,
+    0.0,
+  ]);
+  let anchor = kurbo::Vec2::new(
+    bounds.x0 + bounds.width() * f64::from(alignment.0),
+    bounds.y0 + bounds.height() * f64::from(alignment.1),
+  );
+  let (sin, cos) = f64::from(*direction_degrees).to_radians().sin_cos();
+  let distance = f64::from(*distance_px) * points_per_pixel;
+  let offset = kurbo::Vec2::new(cos * distance, sin * distance);
+  let projection = Affine::translate(anchor + shift) * linear * Affine::translate(-anchor);
+  Some(match distance_mode {
+    ShadowDistanceMode::PostTransformOffset => Affine::translate(offset) * projection,
+    ShadowDistanceMode::PreTransformOffset => projection * Affine::translate(offset),
+  })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1518,6 +1564,10 @@ pub(crate) fn fixed_output_text_shadow_length_scale(length_px: f32, scale: f32) 
   fixed_output_text_effect_length_scale(length_px, scale, 0.4)
 }
 
+pub(crate) fn fixed_output_text_glow_length_scale(length_px: f32, scale: f32) -> f32 {
+  fixed_output_text_effect_length_scale(length_px, scale, 1.0)
+}
+
 pub(crate) fn from_wordprocessing_text_effects(
   glow: Option<WordprocessingTextGlow>,
   shadow: Option<WordprocessingTextShadow>,
@@ -1557,7 +1607,7 @@ pub(crate) fn from_wordprocessing_text_effects(
     WordprocessingTextEffectHost::Static3d => GlowSpreadKernel::AlphaOutset,
   };
   let glow_blur_kernel = match host {
-    WordprocessingTextEffectHost::FlatText => GlowBlurKernel::WordShapeGaussian,
+    WordprocessingTextEffectHost::FlatText => GlowBlurKernel::FiniteGaussian,
     WordprocessingTextEffectHost::Static3d => GlowBlurKernel::WordStatic3dGaussian,
   };
   let glow_effect = glow.map(|glow| ImageEffect::Glow {
@@ -1565,13 +1615,13 @@ pub(crate) fn from_wordprocessing_text_effects(
     raster_length_scale: match host {
       WordprocessingTextEffectHost::FlatText => glow.raster_length_scale,
       WordprocessingTextEffectHost::Static3d => {
-        fixed_output_text_effect_length_scale(glow.radius_px, glow.raster_length_scale, 1.0)
+        fixed_output_text_glow_length_scale(glow.radius_px, glow.raster_length_scale)
       }
     },
     bounds_radius_scale: match host {
       WordprocessingTextEffectHost::FlatText => glow.geometry_length_scale,
       WordprocessingTextEffectHost::Static3d => {
-        fixed_output_text_effect_length_scale(glow.radius_px, glow.geometry_length_scale, 1.0)
+        fixed_output_text_glow_length_scale(glow.radius_px, glow.geometry_length_scale)
       }
     },
     bounds_radius_offset_px: glow_terminal_bounds_px,
@@ -2925,19 +2975,43 @@ fn image_effect_blend_mode(mode: a::BlendModeValues) -> ImageEffectBlendMode {
   }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ImageEffectColorSpace {
+  SourceSamples,
+  FixedOutputSamples,
+  EmbeddedIcc,
+}
+
 pub(crate) fn apply(
   data: &[u8],
   content_type: Option<&str>,
   effects: &[ImageEffect],
+  color_space: ImageEffectColorSpace,
 ) -> Option<Vec<u8>> {
-  let raster_data = emf_wmf::decode_metafile_as_raster(data, content_type)
-    .ok()
-    .flatten()
-    .map(|raster| raster.data);
-  let image_data = raster_data.as_deref().unwrap_or(data);
-  let mut image = image::load_from_memory(image_data).ok()?.to_rgba8();
-  apply_to_image(&mut image, effects);
+  let image = rasterize_with_effects(data, content_type, effects, color_space)?;
+  encode_effect_png(&image)
+}
 
+pub(crate) fn shade_bitmap_fill(
+  data: &[u8],
+  content_type: Option<&str>,
+  mode: super::DrawingPathFillMode,
+) -> Option<Vec<u8>> {
+  let mut image =
+    rasterize_with_effects(data, content_type, &[], ImageEffectColorSpace::EmbeddedIcc)?;
+  shade_bitmap_samples(&mut image, mode);
+  encode_effect_png(&image)
+}
+
+pub(crate) fn shade_bitmap_samples(image: &mut image::RgbaImage, mode: super::DrawingPathFillMode) {
+  for pixel in image.pixels_mut() {
+    let [r, g, b, a] = pixel.0;
+    let shaded = mode.apply_to_color(super::Color { r, g, b, a });
+    pixel.0 = [shaded.r, shaded.g, shaded.b, shaded.a];
+  }
+}
+
+pub(crate) fn encode_effect_png(image: &image::RgbaImage) -> Option<Vec<u8>> {
   let mut output = Vec::new();
   PngEncoder::new(Cursor::new(&mut output))
     .write_image(
@@ -2948,6 +3022,100 @@ pub(crate) fn apply(
     )
     .ok()?;
   Some(output)
+}
+
+fn rasterize_with_effects(
+  data: &[u8],
+  content_type: Option<&str>,
+  effects: &[ImageEffect],
+  color_space: ImageEffectColorSpace,
+) -> Option<image::RgbaImage> {
+  let raster_data = emf_wmf::decode_metafile_as_raster(data, content_type)
+    .ok()
+    .flatten()
+    .map(|raster| raster.data);
+  let data = raster_data.as_deref().unwrap_or(data);
+  let mut image = match color_space {
+    ImageEffectColorSpace::SourceSamples => image::load_from_memory(data).ok()?.into_rgba8(),
+    ImageEffectColorSpace::FixedOutputSamples => decode_fixed_output_bitmap(data)?,
+    ImageEffectColorSpace::EmbeddedIcc => decode_effect_bitmap_in_srgb(data)?,
+  };
+  apply_to_image(&mut image, effects);
+  Some(image)
+}
+
+pub(super) fn decode_fixed_output_bitmap(data: &[u8]) -> Option<image::RgbaImage> {
+  // Reuse the accurate JPEG IDCT of ordinary Office pictures. Recoloring
+  // after another IDCT can change which source pixels cross a hard threshold.
+  if let Some(rgb) = crate::render::jpeg_islow::decode_rgb(data) {
+    Some(DynamicImage::ImageRgb8(rgb).to_rgba8())
+  } else if let Some(gray) = crate::render::jpeg_islow::decode_gray(data) {
+    Some(DynamicImage::ImageLuma8(gray).to_rgba8())
+  } else {
+    Some(image::load_from_memory(data).ok()?.into_rgba8())
+  }
+}
+
+fn decode_effect_bitmap_in_srgb(data: &[u8]) -> Option<image::RgbaImage> {
+  let mut decoder = ImageReader::new(Cursor::new(data))
+    .with_guessed_format()
+    .ok()?
+    .into_decoder()
+    .ok()?;
+  let mut limits = image::Limits::default();
+  limits.reserve(decoder.total_bytes()).ok()?;
+  decoder.set_limits(limits).ok()?;
+  let profile = decoder
+    .icc_profile()
+    .ok()
+    .flatten()
+    .and_then(|bytes| moxcms::ColorProfile::new_from_slice(&bytes).ok());
+  let decoded = DynamicImage::from_decoder(decoder).ok()?;
+  let grayscale = decoded.color().channel_count() <= 2;
+  let mut image = decoded.into_rgba8();
+  if let Some(profile) = profile {
+    let srgb = moxcms::ColorProfile::new_srgb();
+    if grayscale
+      && profile.color_space == moxcms::DataColorSpace::Gray
+      && let Ok(transform) = profile.create_transform_8bit(
+        moxcms::Layout::Gray,
+        &srgb,
+        moxcms::Layout::Rgb,
+        Default::default(),
+      )
+    {
+      // Realize the grayscale tone curve before applying color effects.
+      // Every input is one of 256 samples. The lookup preserves the source
+      // alpha and avoids allocating another image plane.
+      let values: [u8; 256] = std::array::from_fn(|index| index as u8);
+      let mut colors = [[0; 3]; 256];
+      if transform
+        .transform(&values, colors.as_flattened_mut())
+        .is_ok()
+      {
+        for pixel in image.pixels_mut() {
+          let color = colors[usize::from(pixel[0])];
+          pixel.0[..3].copy_from_slice(&color);
+        }
+      }
+    } else if profile.color_space == moxcms::DataColorSpace::Rgb
+      && let Ok(transform) = profile.create_transform_8bit(
+        moxcms::Layout::Rgba,
+        &srgb,
+        moxcms::Layout::Rgba,
+        Default::default(),
+      )
+    {
+      let mut converted = image::RgbaImage::new(image.width(), image.height());
+      if transform
+        .transform(image.as_raw(), converted.as_mut())
+        .is_ok()
+      {
+        image = converted;
+      }
+    }
+  }
+  Some(image)
 }
 
 /// Realizes Direct2D-style linear DPI compensation with a hard border.
@@ -3016,7 +3184,7 @@ pub(crate) fn dpi_compensate_linear_hard_with_source_phase(
   ))
 }
 
-fn bilinear_sample_premultiplied_hard(
+pub(crate) fn bilinear_sample_premultiplied_hard(
   source: &image::RgbaImage,
   x: f32,
   y: f32,
@@ -4395,14 +4563,9 @@ pub(crate) fn quantize_outer_shadow_geometry_for_raster(
   }
 }
 
-/// Uses Word's complete WPG glow alpha graph.
-///
-/// A pre-registered Office matrix over eight radii and eight disjoint source
-/// topologies makes built-in `glow(R)` byte-identical to the explicit chain
-/// `alphaOutset(R/2) -> blur(R/2, grow=1)` in all 64 pairs.  The alpha-outset
-/// stage is kept distinct from the later public Gaussian blur because their
-/// numerical kernels are independently observable.
-pub(crate) fn use_word_group_glow_profile(container: &mut ImageEffectContainer) {
+/// Word shapes and groups and PowerPoint's simple backdrop use the same
+/// alphaOutset(R/2) and finite Gaussian blur(R/2) on the effect bitmap.
+pub(crate) fn use_office_finite_glow_profile(container: &mut ImageEffectContainer) {
   for effect in &mut container.effects {
     match effect {
       ImageEffect::Glow {
@@ -4415,42 +4578,11 @@ pub(crate) fn use_word_group_glow_profile(container: &mut ImageEffectContainer) 
         *spread_ratio = 0.5;
         *spread_kernel = GlowSpreadKernel::AlphaOutset;
         *spread_radius_rounding = GlowSpreadRadiusRounding::Inward;
-        *blur_kernel = GlowBlurKernel::WordGroupGaussian;
+        *blur_kernel = GlowBlurKernel::FiniteGaussian;
       }
       ImageEffect::AlphaModulate(container)
       | ImageEffect::Blend { container, .. }
-      | ImageEffect::Container(container) => use_word_group_glow_profile(container),
-      _ => {}
-    }
-  }
-}
-
-/// Uses Word's standalone WPS glow alpha graph.
-///
-/// Independent fixed-output radius, alpha, and source-coverage controls make
-/// this the same explicit `alphaOutset(R/2) -> blur(R/2, grow=1)` topology as a
-/// WPG glow, but with a distinct public Gaussian. The WPS Gaussian derives its
-/// sigma from the unquantized authored radius rather than from its integer
-/// support. Keeping it separate prevents WPG and shape-host calibration from
-/// changing one another.
-pub(crate) fn use_word_shape_glow_profile(container: &mut ImageEffectContainer) {
-  for effect in &mut container.effects {
-    match effect {
-      ImageEffect::Glow {
-        spread_ratio,
-        spread_kernel,
-        spread_radius_rounding,
-        blur_kernel,
-        ..
-      } => {
-        *spread_ratio = 0.5;
-        *spread_kernel = GlowSpreadKernel::AlphaOutset;
-        *spread_radius_rounding = GlowSpreadRadiusRounding::Inward;
-        *blur_kernel = GlowBlurKernel::WordShapeGaussian;
-      }
-      ImageEffect::AlphaModulate(container)
-      | ImageEffect::Blend { container, .. }
-      | ImageEffect::Container(container) => use_word_shape_glow_profile(container),
+      | ImageEffect::Container(container) => use_office_finite_glow_profile(container),
       _ => {}
     }
   }
@@ -4500,7 +4632,7 @@ pub(crate) fn bind_wordprocessing_glow_mask(container: &mut ImageEffectContainer
   for effect in &mut container.effects {
     match effect {
       ImageEffect::Glow { blur_kernel, .. } => {
-        *blur_kernel = GlowBlurKernel::WordShapeGaussian;
+        *blur_kernel = GlowBlurKernel::FiniteGaussian;
         let glow = std::mem::replace(effect, ImageEffect::Identity);
         *effect = ImageEffect::Container(ImageEffectContainer {
           kind: ImageEffectContainerKind::Tree,
@@ -4630,18 +4762,12 @@ pub(crate) fn raster_fill_image(
   data: &[u8],
   content_type: Option<&str>,
   effects: &[ImageEffect],
+  color_space: ImageEffectColorSpace,
 ) -> Option<ImageEffectFill> {
-  let raster_data = emf_wmf::decode_metafile_as_raster(data, content_type)
-    .ok()
-    .flatten()
-    .map(|raster| raster.data);
-  let image_data = raster_data.as_deref().unwrap_or(data);
-  let mut image = image::load_from_memory(image_data).ok()?.to_rgba8();
-  apply_to_image(&mut image, effects);
-  Some(ImageEffectFill::Image(image))
+  rasterize_with_effects(data, content_type, effects, color_space).map(ImageEffectFill::Image)
 }
 
-fn apply_to_image(image: &mut image::RgbaImage, effects: &[ImageEffect]) {
+pub(crate) fn apply_to_image(image: &mut image::RgbaImage, effects: &[ImageEffect]) {
   let bounds = PixelBounds {
     left: 0.0,
     top: 0.0,
@@ -4755,7 +4881,14 @@ fn apply_to_image_with_source_context(
       continue;
     }
     if let ImageEffect::FillOverlay { fill, blend_mode } = effect {
-      apply_fill_overlay_on_raster(image, fill, *blend_mode, effect_source.anchor, raster_scale);
+      apply_fill_overlay_on_raster(
+        image,
+        fill,
+        *blend_mode,
+        effect_source.anchor,
+        raster_scale,
+        None,
+      );
       continue;
     }
     if let ImageEffect::Fill(fill) = effect {
@@ -4957,7 +5090,9 @@ fn apply_to_image_with_source_context(
         }
         ImageEffect::AlphaReplace(alpha) => a = *alpha,
         ImageEffect::BiLevel(threshold) => {
-          let value = if srgb_luminance(r, g, b) >= *threshold {
+          // Like duotone, the threshold reads the truncated brightness of
+          // the decoded sample. Grayscale output uses its own byte rounding.
+          let value = if weighted_srgb_luminance(r, g, b) / 10_000 >= u32::from(*threshold) {
             u8::MAX
           } else {
             0
@@ -5228,29 +5363,62 @@ pub(crate) fn source_over(destination: &mut image::Rgba<u8>, source: &image::Rgb
   destination.0[3] = ((alpha_numerator + 127) / 255) as u8;
 }
 
+pub(super) fn apply_clipped_fill_overlay(
+  image: &mut image::RgbaImage,
+  effect: &ImageEffect,
+  anchor: ImageEffectContentBounds,
+  scale: EffectRasterScale,
+  coverage: &[u8],
+) -> Option<()> {
+  let ImageEffect::FillOverlay { fill, blend_mode } = effect else {
+    return None;
+  };
+  apply_fill_overlay_on_raster(
+    image,
+    fill,
+    *blend_mode,
+    PixelBounds {
+      left: anchor.left_px,
+      top: anchor.top_px,
+      right: anchor.left_px + anchor.width_px,
+      bottom: anchor.top_px + anchor.height_px,
+    },
+    scale,
+    Some(coverage),
+  );
+  Some(())
+}
+
 fn apply_fill_overlay_on_raster(
   image: &mut image::RgbaImage,
   fill: &ImageEffectFill,
   blend_mode: ImageEffectBlendMode,
   bounds: PixelBounds,
   scale: EffectRasterScale,
+  coverage: Option<&[u8]>,
 ) {
-  if matches!(fill, ImageEffectFill::None) {
+  if coverage.is_none() && matches!(fill, ImageEffectFill::None) {
     return;
   }
-  let width = image.width().max(1);
-  let height = image.height().max(1);
-  for y in 0..height {
-    for x in 0..width {
-      let overlay = sample_fill_at(
-        fill,
-        (x as f32 + 0.5) / scale.x - bounds.left,
-        (y as f32 + 0.5) / scale.y - bounds.top,
-        bounds.width(),
-        bounds.height(),
-      );
-      blend_fill_pixel(image.get_pixel_mut(x, y), overlay, blend_mode);
+  for (index, (x, y, pixel)) in image.enumerate_pixels_mut().enumerate() {
+    let alpha = coverage.map_or(255, |coverage| u16::from(coverage[index]));
+    if alpha == 0 {
+      *pixel = image::Rgba([0; 4]);
+      continue;
     }
+    let mut overlay = sample_fill_at(
+      fill,
+      (x as f32 + 0.5) / scale.x - bounds.left,
+      (y as f32 + 0.5) / scale.y - bounds.top,
+      bounds.width(),
+      bounds.height(),
+    );
+    if alpha != 255 {
+      let apply_coverage = |opacity: u8| ((u16::from(opacity) * alpha + 127) / 255) as u8;
+      pixel[3] = apply_coverage(pixel[3]);
+      overlay.alpha = apply_coverage(overlay.alpha);
+    }
+    blend_fill_pixel(pixel, overlay, blend_mode);
   }
 }
 
@@ -5553,6 +5721,7 @@ struct GlowImageOptions {
 enum GlowColorAlphaMode {
   Straight,
   BlackMatteAssociated,
+  UndilatedSource,
 }
 
 /// Resolves one isolated glow directly into PDF's black-Matte sample model.
@@ -5596,6 +5765,35 @@ pub(crate) fn black_matte_associated_single_glow_surface(
   ))
 }
 
+/// Blur a chart marker's shadow on the two axes of its receiver texture.
+pub(crate) fn chart_shadow_texture(
+  source: &image::RgbaImage,
+  radius: f32,
+  scale: EffectRasterScale,
+  color: ResolvedEffectColor,
+  independent_color_coverage: bool,
+  spread_kernel: GlowSpreadKernel,
+) -> image::RgbaImage {
+  glow_image_on_raster(
+    source,
+    GlowImageOptions {
+      radius_px: radius,
+      spread_ratio: 0.5,
+      spread_kernel,
+      spread_radius_rounding: GlowSpreadRadiusRounding::Inward,
+      blur_kernel: GlowBlurKernel::FiniteGaussian,
+      color,
+      alpha_outset_surface_scale: AlphaOutsetSurfaceScale::default(),
+      color_alpha_mode: if independent_color_coverage {
+        GlowColorAlphaMode::UndilatedSource
+      } else {
+        GlowColorAlphaMode::Straight
+      },
+    },
+    scale,
+  )
+}
+
 fn glow_image(source: &image::RgbaImage, options: GlowImageOptions) -> image::RgbaImage {
   glow_image_on_raster(source, options, EffectRasterScale::default())
 }
@@ -5632,6 +5830,26 @@ fn glow_image_on_raster(
   let alpha = image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
     image::Luma([source.get_pixel(x, y).0[3]])
   });
+  let alpha_outset = |x: f32, y: f32| {
+    if spread_kernel == GlowSpreadKernel::FractionalAlphaOutset {
+      fractional_alpha_outset_mask(&alpha, x, y)
+    } else {
+      alpha_outset_mask(&alpha, x, y, true)
+    }
+  };
+  let rgb = [color.color.r, color.color.g, color.color.b];
+  let color_coverage =
+    (matches!(color_alpha_mode, GlowColorAlphaMode::UndilatedSource) && rgb != [0; 3]).then(|| {
+      // The colored 3-D receiver blurs its source color before the alpha
+      // outset. The expanded part of the shadow can therefore be black.
+      finite_gaussian_blur_alpha_with_sigma(
+        &alpha,
+        finite_glow_blur_support(radius_px * raster_scale.x),
+        radius_px / 6.0 * raster_scale.x,
+        finite_glow_blur_support(radius_px * raster_scale.y),
+        radius_px / 6.0 * raster_scale.y,
+      )
+    });
   let glow_alpha = if radius_px > f32::EPSILON {
     match blur_kernel {
       GlowBlurKernel::Gaussian => {
@@ -5640,11 +5858,9 @@ fn glow_image_on_raster(
           GlowSpreadKernel::Disk | GlowSpreadKernel::WordFlatAlphaOutset => {
             dilate_nontransparent_alpha_ellipse(&alpha, spread_x, spread_y)
           }
-          GlowSpreadKernel::AlphaOutset => alpha_outset_mask(
-            &alpha,
+          GlowSpreadKernel::AlphaOutset | GlowSpreadKernel::FractionalAlphaOutset => alpha_outset(
             radius_px * spread_ratio * alpha_outset_surface_scale.x,
             radius_px * spread_ratio * alpha_outset_surface_scale.y,
-            true,
           ),
         };
         // Win2D's local official documentation defines the finite Gaussian
@@ -5656,23 +5872,19 @@ fn glow_image_on_raster(
           radius_px / 6.0 * raster_scale.y,
         )
       }
-      GlowBlurKernel::WordShapeGaussian => {
+      GlowBlurKernel::FiniteGaussian => {
         let spread = match spread_kernel {
           GlowSpreadKernel::Square => dilate_nontransparent_alpha_xy(&alpha, spread_x, spread_y),
           GlowSpreadKernel::Disk | GlowSpreadKernel::WordFlatAlphaOutset => {
             dilate_nontransparent_alpha_ellipse(&alpha, spread_x, spread_y)
           }
-          GlowSpreadKernel::AlphaOutset => alpha_outset_mask(
-            &alpha,
+          GlowSpreadKernel::AlphaOutset | GlowSpreadKernel::FractionalAlphaOutset => alpha_outset(
             radius_px * spread_ratio * alpha_outset_surface_scale.x,
             radius_px * spread_ratio * alpha_outset_surface_scale.y,
-            true,
           ),
         };
-        let blur_radius_x =
-          word_shape_glow_blur_device_radius(radius_px * alpha_outset_surface_scale.x);
-        let blur_radius_y =
-          word_shape_glow_blur_device_radius(radius_px * alpha_outset_surface_scale.y);
+        let blur_radius_x = finite_glow_blur_support(radius_px * alpha_outset_surface_scale.x);
+        let blur_radius_y = finite_glow_blur_support(radius_px * alpha_outset_surface_scale.y);
         finite_gaussian_blur_alpha_with_sigma(
           &spread,
           blur_radius_x,
@@ -5699,12 +5911,9 @@ fn glow_image_on_raster(
               profile_y.spread_radius_px.floor() as usize,
             )
           }
-          GlowSpreadKernel::AlphaOutset => alpha_outset_mask(
-            &alpha,
-            profile_x.spread_radius_px,
-            profile_y.spread_radius_px,
-            true,
-          ),
+          GlowSpreadKernel::AlphaOutset | GlowSpreadKernel::FractionalAlphaOutset => {
+            alpha_outset(profile_x.spread_radius_px, profile_y.spread_radius_px)
+          }
         };
         finite_gaussian_blur_alpha_with_sigma(
           &spread,
@@ -5712,37 +5921,6 @@ fn glow_image_on_raster(
           profile_x.sigma_px,
           profile_y.blur_support_px,
           profile_y.sigma_px,
-        )
-      }
-      GlowBlurKernel::WordGroupGaussian => {
-        let spread = match spread_kernel {
-          GlowSpreadKernel::Square => dilate_nontransparent_alpha_xy(&alpha, spread_x, spread_y),
-          GlowSpreadKernel::Disk | GlowSpreadKernel::WordFlatAlphaOutset => {
-            dilate_nontransparent_alpha_ellipse(&alpha, spread_x, spread_y)
-          }
-          GlowSpreadKernel::AlphaOutset => alpha_outset_mask(
-            &alpha,
-            radius_px * spread_ratio * alpha_outset_surface_scale.x,
-            radius_px * spread_ratio * alpha_outset_surface_scale.y,
-            true,
-          ),
-        };
-        // The blur support is integral, but its Gaussian parameter is not.
-        // Word's WPG Print/Screen radius controls (including both sides of
-        // the 5.76pt density boundary) retain sigma = mapped radius / 6.
-        // The rounded bitmap dimensions own the mapping on each axis, just
-        // as they do for alphaOutset. All 20 independent rectangle edge
-        // profiles agree byte-for-byte; deriving sigma from floor(support)
-        // instead sharpens the blur. Explicit public blur graphs retain
-        // their separate radius contract.
-        let radius_x = radius_px * alpha_outset_surface_scale.x;
-        let radius_y = radius_px * alpha_outset_surface_scale.y;
-        finite_gaussian_blur_alpha_with_sigma(
-          &spread,
-          word_group_public_blur_device_radius(radius_x * 0.5),
-          radius_x / 6.0,
-          word_group_public_blur_device_radius(radius_y * 0.5),
-          radius_y / 6.0,
         )
       }
       #[cfg(test)]
@@ -5758,11 +5936,9 @@ fn glow_image_on_raster(
           GlowSpreadKernel::Disk | GlowSpreadKernel::WordFlatAlphaOutset => {
             dilate_nontransparent_alpha_ellipse(&alpha, spread_radius_x, spread_radius_y)
           }
-          GlowSpreadKernel::AlphaOutset => alpha_outset_mask(
-            &alpha,
+          GlowSpreadKernel::AlphaOutset | GlowSpreadKernel::FractionalAlphaOutset => alpha_outset(
             radius_px * spread_ratio * alpha_outset_surface_scale.x,
             radius_px * spread_ratio * alpha_outset_surface_scale.y,
-            true,
           ),
         };
         let width = blurred.width() as usize;
@@ -5784,7 +5960,12 @@ fn glow_image_on_raster(
     let glow_alpha = glow_alpha.get_pixel(x, y).0[0];
     let alpha = ((u16::from(glow_alpha) * u16::from(color.alpha) + 127) / 255) as u8;
     let rgb = match color_alpha_mode {
-      GlowColorAlphaMode::Straight => [color.color.r, color.color.g, color.color.b],
+      GlowColorAlphaMode::Straight | GlowColorAlphaMode::UndilatedSource => {
+        color_coverage.as_ref().map_or(rgb, |mask| {
+          let coverage = u16::from(mask.get_pixel(x, y).0[0]);
+          rgb.map(|channel| ((u16::from(channel) * coverage + 127) / 255) as u8)
+        })
+      }
       GlowColorAlphaMode::BlackMatteAssociated => {
         // Direct2D keeps the unattenuated A8 glow coverage until it resolves
         // the BGRA target. Office's complete 6-color x 2-host x 5-saturation
@@ -5811,7 +5992,7 @@ fn glow_image_on_raster(
 /// Quantizes the public blur support in Word's standalone WPS glow graph.
 /// Office radius controls at both 200-DPI and 100-DPI surface tiers pin the
 /// support to half the mapped glow radius, truncated toward zero.
-fn word_shape_glow_blur_device_radius(radius_px: f32) -> usize {
+fn finite_glow_blur_support(radius_px: f32) -> usize {
   if radius_px.is_finite() {
     (radius_px.max(0.0) * 0.5).floor() as usize
   } else {
@@ -5835,7 +6016,7 @@ struct WordStatic3dGlowAxisProfile {
 /// the first large tier; six independent glyph topologies then select the
 /// large tier's `R/3` outset and `2R/3` finite Gaussian on both training and
 /// holdout inputs. Keep this host-specific: ordinary WPS and flat run glows
-/// have independent edge-profile controls and retain `WordShapeGaussian`.
+/// have independent edge-profile controls and retain `FiniteGaussian`.
 fn word_static_3d_glow_axis_profile(radius_px: f32) -> WordStatic3dGlowAxisProfile {
   let radius_px = if radius_px.is_finite() {
     radius_px.max(0.0)
@@ -5861,20 +6042,9 @@ fn word_static_3d_glow_axis_profile(radius_px: f32) -> WordStatic3dGlowAxisProfi
   } else {
     WordStatic3dGlowAxisProfile {
       spread_radius_px: public_blur_radius_px,
-      blur_support_px: word_shape_glow_blur_device_radius(radius_px),
+      blur_support_px: finite_glow_blur_support(radius_px),
       sigma_px: radius_px / 6.0,
     }
-  }
-}
-
-/// Quantizes Word's public blur support after the authored length is mapped to
-/// device pixels.  The corresponding Microsoft WPF implementation converts
-/// the scaled radius to an unsigned integer, which truncates a positive value.
-fn word_group_public_blur_device_radius(radius_px: f32) -> usize {
-  if radius_px.is_finite() {
-    radius_px.max(0.0).floor() as usize
-  } else {
-    0
   }
 }
 
@@ -6549,9 +6719,7 @@ fn outer_shadow_image_with_scale(
   let transform = raster_scale.transform(transform);
   let blur_radius_x_px = blur_radius_px * raster_scale.x;
   let blur_radius_y_px = blur_radius_px * raster_scale.y;
-  let alpha = image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
-    image::Luma([source.get_pixel(x, y).0[3]])
-  });
+  let alpha = caster_alpha(source);
   let gaussian = |alpha: image::GrayImage| {
     if blur_radius_px <= f32::EPSILON {
       alpha
@@ -6614,7 +6782,17 @@ fn outer_shadow_image_with_scale(
       }
     }
   };
-  image::RgbaImage::from_fn(source.width(), source.height(), |x, y| {
+  colorize_shadow_alpha(&alpha, color)
+}
+
+fn caster_alpha(source: &image::RgbaImage) -> image::GrayImage {
+  image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
+    image::Luma([source.get_pixel(x, y).0[3]])
+  })
+}
+
+fn colorize_shadow_alpha(alpha: &image::GrayImage, color: ResolvedEffectColor) -> image::RgbaImage {
+  image::RgbaImage::from_fn(alpha.width(), alpha.height(), |x, y| {
     image::Rgba([
       color.color.r,
       color.color.g,
@@ -6622,6 +6800,36 @@ fn outer_shadow_image_with_scale(
       ((u16::from(alpha.get_pixel(x, y).0[0]) * u16::from(color.alpha) + 127) / 255) as u8,
     ])
   })
+}
+
+pub(crate) fn blur_projected_shadow(
+  caster: &image::RgbaImage,
+  radius_px: f32,
+  color: ResolvedEffectColor,
+) -> image::RgbaImage {
+  blur_projected_shadow_xy(caster, (radius_px, radius_px), color)
+}
+
+pub(crate) fn blur_projected_shadow_xy(
+  caster: &image::RgbaImage,
+  (radius_x, radius_y): (f32, f32),
+  color: ResolvedEffectColor,
+) -> image::RgbaImage {
+  let support = |radius: f32| {
+    if radius.is_finite() {
+      radius.floor() as usize
+    } else {
+      0
+    }
+  };
+  let blurred = floating_point_gaussian_blur_alpha_xy(
+    &caster_alpha(caster),
+    support(radius_x),
+    direct2d_gaussian_sigma(radius_x),
+    support(radius_y),
+    direct2d_gaussian_sigma(radius_y),
+  );
+  colorize_shadow_alpha(&blurred, color)
 }
 
 /// Converts DrawingML's authored shadow blur radius to Direct2D's Gaussian
@@ -6898,7 +7106,7 @@ fn blur_rgba_premultiplied_xy(
   })
 }
 
-pub(crate) fn standalone_soft_edge_radius(effects: &ImageEffectContainer) -> Option<f32> {
+pub(crate) fn standalone_shape_effect(effects: &ImageEffectContainer) -> Option<&ImageEffect> {
   let [ImageEffect::Container(main)] = effects.effects.as_slice() else {
     return None;
   };
@@ -6908,7 +7116,14 @@ pub(crate) fn standalone_soft_edge_radius(effects: &ImageEffectContainer) -> Opt
     return None;
   }
   match main.effects.as_slice() {
-    [ImageEffect::SoftEdge(radius)] if *radius > 0.0 => Some(*radius),
+    [effect] => Some(effect),
+    _ => None,
+  }
+}
+
+pub(crate) fn standalone_soft_edge_radius(effects: &ImageEffectContainer) -> Option<f32> {
+  match standalone_shape_effect(effects) {
+    Some(ImageEffect::SoftEdge(radius)) if *radius > 0.0 => Some(*radius),
     _ => None,
   }
 }
@@ -7195,6 +7410,34 @@ fn alpha_outset_mask(
   })
 }
 
+fn fractional_alpha_outset_mask(source: &image::GrayImage, x: f32, y: f32) -> image::GrayImage {
+  let lo_x = x.floor();
+  let lo_y = y.floor();
+  let fx = x - lo_x;
+  let fy = y - lo_y;
+  let mut coverage = vec![0.0; source.as_raw().len()];
+  for (rx, wx) in [(lo_x, 1.0 - fx), (lo_x + 1.0, fx)] {
+    for (ry, wy) in [(lo_y, 1.0 - fy), (lo_y + 1.0, fy)] {
+      let weight = wx * wy;
+      if weight > 0.0 {
+        let mask = alpha_outset_mask(source, rx, ry, true);
+        for (output, alpha) in coverage.iter_mut().zip(mask.into_raw()) {
+          *output += f32::from(alpha) * weight;
+        }
+      }
+    }
+  }
+  image::GrayImage::from_raw(
+    source.width(),
+    source.height(),
+    coverage
+      .into_iter()
+      .map(|alpha| alpha.round() as u8)
+      .collect(),
+  )
+  .expect("outset keeps the source texture dimensions")
+}
+
 fn apply_alpha_outset(image: &mut image::RgbaImage, radius_x_px: f32, radius_y_px: f32) {
   if radius_x_px.abs() <= f32::EPSILON && radius_y_px.abs() <= f32::EPSILON {
     return;
@@ -7252,7 +7495,7 @@ fn weighted_srgb_luminance(r: u8, g: u8, b: u8) -> u32 {
   u32::from(r) * 2_126 + u32::from(g) * 7_152 + u32::from(b) * 722
 }
 
-fn srgb_luminance(r: u8, g: u8, b: u8) -> u8 {
+pub(crate) fn srgb_luminance(r: u8, g: u8, b: u8) -> u8 {
   ((weighted_srgb_luminance(r, g, b) + 5_000) / 10_000) as u8
 }
 
@@ -7890,7 +8133,7 @@ mod tests {
             spread_ratio: 0.5,
             spread_kernel: super::GlowSpreadKernel::AlphaOutset,
             spread_radius_rounding: GlowSpreadRadiusRounding::Inward,
-            blur_kernel: super::GlowBlurKernel::WordShapeGaussian,
+            blur_kernel: super::GlowBlurKernel::FiniteGaussian,
             color: ResolvedEffectColor {
               color: RgbColor {
                 r: 255,
@@ -8741,7 +8984,7 @@ mod tests {
       ] if (*spread_ratio - 0.5).abs() <= f32::EPSILON
         && *spread_kernel == super::GlowSpreadKernel::WordFlatAlphaOutset
         && *spread_radius_rounding == super::GlowSpreadRadiusRounding::Inward
-        && *blur_kernel == super::GlowBlurKernel::WordShapeGaussian
+        && *blur_kernel == super::GlowBlurKernel::FiniteGaussian
     ));
   }
 
@@ -9273,7 +9516,7 @@ mod tests {
     assert!(matches!(&bound.effects[2], ImageEffect::Container(masked)
     if matches!(masked.effects.as_slice(), [
       ImageEffect::SourceReference(ImageEffectSourceReference::EffectMask),
-      ImageEffect::Glow { blur_kernel: super::GlowBlurKernel::WordShapeGaussian, .. }
+      ImageEffect::Glow { blur_kernel: super::GlowBlurKernel::FiniteGaussian, .. }
     ])));
     let before_binding = bound.clone();
     super::bind_wordprocessing_reflection_paint(&mut bound);
@@ -9401,7 +9644,7 @@ mod tests {
         spread_ratio: 0.0,
         spread_kernel: super::GlowSpreadKernel::AlphaOutset,
         spread_radius_rounding: super::GlowSpreadRadiusRounding::Outward,
-        blur_kernel: super::GlowBlurKernel::WordShapeGaussian,
+        blur_kernel: super::GlowBlurKernel::FiniteGaussian,
         color: ResolvedEffectColor {
           color: RgbColor {
             r: 255,
@@ -9714,7 +9957,7 @@ mod tests {
       }],
     };
 
-    super::use_word_group_glow_profile(&mut effects);
+    super::use_office_finite_glow_profile(&mut effects);
 
     assert!(matches!(
       effects.effects.as_slice(),
@@ -9722,7 +9965,7 @@ mod tests {
         spread_ratio,
         spread_kernel: super::GlowSpreadKernel::AlphaOutset,
         spread_radius_rounding: super::GlowSpreadRadiusRounding::Inward,
-        blur_kernel: super::GlowBlurKernel::WordGroupGaussian,
+        blur_kernel: super::GlowBlurKernel::FiniteGaussian,
         ..
       }] if (*spread_ratio - 0.5).abs() <= f32::EPSILON
     ));
@@ -9761,7 +10004,7 @@ mod tests {
             spread_ratio: 0.5,
             spread_kernel: super::GlowSpreadKernel::AlphaOutset,
             spread_radius_rounding: super::GlowSpreadRadiusRounding::Inward,
-            blur_kernel: super::GlowBlurKernel::WordGroupGaussian,
+            blur_kernel: super::GlowBlurKernel::FiniteGaussian,
             color: ResolvedEffectColor {
               color: RgbColor {
                 r: 255,
@@ -9814,7 +10057,7 @@ mod tests {
       }],
     };
 
-    super::use_word_shape_glow_profile(&mut effects);
+    super::use_office_finite_glow_profile(&mut effects);
 
     assert!(matches!(
       effects.effects.as_slice(),
@@ -9822,7 +10065,7 @@ mod tests {
         spread_ratio,
         spread_kernel: super::GlowSpreadKernel::AlphaOutset,
         spread_radius_rounding: super::GlowSpreadRadiusRounding::Inward,
-        blur_kernel: super::GlowBlurKernel::WordShapeGaussian,
+        blur_kernel: super::GlowBlurKernel::FiniteGaussian,
         ..
       }] if (*spread_ratio - 0.5).abs() <= f32::EPSILON
     ));
@@ -9850,7 +10093,7 @@ mod tests {
   #[test]
   fn word_shape_gaussian_matches_the_office_radius_five_edge_profile() {
     let mapped_radius = 5.0 * 200.0 / 72.0;
-    assert_eq!(super::word_shape_glow_blur_device_radius(mapped_radius), 6);
+    assert_eq!(super::finite_glow_blur_support(mapped_radius), 6);
 
     // This is the straight edge after the independently calibrated
     // alphaOutset stage. The expected values are the 100%-alpha Office PDF
@@ -9873,11 +10116,11 @@ mod tests {
     let below_transition = 10.02 * pixels_per_point;
     let above_transition = 10.03 * pixels_per_point;
     assert_eq!(
-      super::word_shape_glow_blur_device_radius(below_transition * vertical_surface_scale),
+      super::finite_glow_blur_support(below_transition * vertical_surface_scale),
       6
     );
     assert_eq!(
-      super::word_shape_glow_blur_device_radius(above_transition * vertical_surface_scale),
+      super::finite_glow_blur_support(above_transition * vertical_surface_scale),
       7
     );
 
@@ -9901,9 +10144,9 @@ mod tests {
 
   #[test]
   fn word_group_public_blur_matches_the_office_finite_gaussian_control() {
-    assert_eq!(super::word_group_public_blur_device_radius(0.0), 0);
-    assert_eq!(super::word_group_public_blur_device_radius(3.999_999), 3);
-    assert_eq!(super::word_group_public_blur_device_radius(4.0), 4);
+    assert_eq!(super::finite_glow_blur_support(0.0), 0);
+    assert_eq!(super::finite_glow_blur_support(7.999_998), 3);
+    assert_eq!(super::finite_glow_blur_support(8.0), 4);
 
     // Office training control B4/l3.  The source was independently exported
     // through clrRepl, alphaCeiling, and alphaFloor controls before the blur

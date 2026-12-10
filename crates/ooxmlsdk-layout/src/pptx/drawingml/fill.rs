@@ -1,4 +1,4 @@
-use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
+use ooxmlsdk::schemas::{a, cdr, p};
 
 use std::collections::HashMap;
 
@@ -65,10 +65,10 @@ impl FillKind {
 
 // These schema choices all carry the same DrawingML fill alternatives.
 macro_rules! drawingml_fill_choices {
-  ($($method:ident($choice:ident)),+ $(,)?) => {
+  ($schema:ident, $($method:ident($choice:ident)),+ $(,)?) => {
     $(
-      pub(crate) fn $method(choice: &a::$choice) -> Self {
-        use a::$choice as Choice;
+      pub(crate) fn $method(choice: &$schema::$choice) -> Self {
+        use $schema::$choice as Choice;
         Self {
           kind: match choice {
             Choice::NoFill(_) => FillKind::None,
@@ -93,6 +93,7 @@ impl FillProperties {
   }
 
   drawingml_fill_choices!(
+    a,
     from_fill_overlay_choice(FillOverlayChoice),
     from_fill_choice(FillPropertiesChoice),
     from_fill_style_choice(FillStyleListChoice),
@@ -100,6 +101,12 @@ impl FillProperties {
     from_table_properties_choice(TablePropertiesChoice),
     from_table_cell_properties_choice(TableCellPropertiesChoice),
   );
+  drawingml_fill_choices!(
+    p,
+    from_pml_shape_fill(ShapePropertiesChoice2),
+    from_pml_group_shape_fill(GroupShapePropertiesChoice),
+  );
+  drawingml_fill_choices!(cdr, from_chart_shape_fill(ShapePropertiesChoice2));
 
   pub(crate) fn from_dml_fill_properties(properties: &a::FillProperties) -> Option<Self> {
     properties

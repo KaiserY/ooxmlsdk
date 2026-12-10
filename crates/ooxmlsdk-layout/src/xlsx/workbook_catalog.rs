@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
 use ooxmlsdk::parts::calculation_chain_part::CalculationChainPart;
 use ooxmlsdk::parts::cell_metadata_part::CellMetadataPart;
 use ooxmlsdk::parts::custom_data_properties_part::CustomDataPropertiesPart;
@@ -23,26 +26,25 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2017_richdata2
 use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2018_threadedcomments as tc;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_spreadsheetml_2022_featurepropertybag as xfpb;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
+use ooxmlsdk::sdk::SdkPartDescriptor;
+use ooxmlsdk_formula::{
+  ExternalCachedCell, FormulaDependency, SheetId, parse_formula_text, read_external_workbook_cache,
+};
 
+use super::mdx_number_format::{MdxNumberFormat, mdx_number_formats};
 use crate::error::{LayoutError, Result};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct WorkbookCatalog {
   pub(crate) external_links: Vec<ExternalLinkModel>,
-  pub(crate) external_cached_cells: Vec<ExternalCachedCell>,
+  pub(crate) external_cached_cells: Vec<ExternalCachedCell<'static>>,
+  pub(crate) external_cached_sheets: BTreeMap<usize, BTreeSet<String>>,
   pub(crate) external_defined_names: Vec<ExternalDefinedName>,
+  discarded_external_link_indices: Range<usize>,
   pub(crate) xml_maps: Option<XmlMapsModel>,
   pub(crate) persons: Vec<PersonModel>,
   pub(crate) revisions: Option<RevisionHeadersModel>,
   pub(crate) relationship_resources: WorkbookRelationshipResources,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ExternalCachedCell {
-  pub(crate) link_index: usize,
-  pub(crate) sheet_name: String,
-  pub(crate) reference: String,
-  pub(crate) value: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -264,6 +266,8 @@ pub(crate) struct CalculationChainResource {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CellMetadataResource {
   pub(crate) dynamic_array_indices: Vec<u32>,
+  pub(crate) spill_errors: BTreeMap<u32, ooxmlsdk_formula::SpillErrorExtent>,
+  pub(crate) mdx_number_formats: HashMap<u32, MdxNumberFormat>,
   pub(crate) metadata_types: usize,
   pub(crate) metadata_strings: usize,
   pub(crate) mdx_records: usize,
@@ -300,7 +304,7 @@ impl WorkbookCatalog {
           .collect::<Vec<_>>()
       })
       .unwrap_or_default();
-    let external_parts =
+    let (external_parts, discarded_external_link_indices) =
       ordered_external_workbook_parts(package, workbook_part, &external_reference_ids);
     let person_parts = workbook_part
       .workbook_person_parts(package)
@@ -314,14 +318,17 @@ impl WorkbookCatalog {
       .iter()
       .map(|part| ExternalLinkModel::from_part(package, part))
       .collect::<Result<Vec<_>>>()?;
-    let external_cached_cells = external_parts
-      .iter()
-      .enumerate()
-      .map(|(index, part)| external_cached_cells_from_part(package, part, index + 1))
-      .collect::<Result<Vec<_>>>()?
-      .into_iter()
-      .flatten()
-      .collect();
+    let mut external_cached_cells = Vec::new();
+    let mut external_cached_sheets = BTreeMap::new();
+    for (index, part) in external_parts.iter().enumerate() {
+      let link = part.root_element(package)?;
+      if let Some(x::ExternalLinkChoice::ExternalBook(book)) = &link.external_link_choice {
+        let link_index = index + 1;
+        let (sheets, cells) = read_external_workbook_cache(book, link_index);
+        external_cached_cells.extend(cells);
+        external_cached_sheets.insert(link_index, sheets);
+      }
+    }
     let external_defined_names = external_parts
       .iter()
       .enumerate()
@@ -334,7 +341,9 @@ impl WorkbookCatalog {
     Ok(Self {
       external_links,
       external_cached_cells,
+      external_cached_sheets,
       external_defined_names,
+      discarded_external_link_indices,
       xml_maps: xml_maps_part
         .as_ref()
         .map(|part| XmlMapsModel::from_part(package, part))
@@ -350,18 +359,37 @@ impl WorkbookCatalog {
       relationship_resources,
     })
   }
+
+  pub(super) fn uses_discarded_external_link(&self, sheet: SheetId, formula: &str) -> bool {
+    !self.discarded_external_link_indices.is_empty()
+      && formula.contains('[')
+      && parse_formula_text(sheet, formula)
+        .dependencies
+        .iter()
+        .any(|dependency| {
+          let FormulaDependency::External(reference) = dependency else {
+            return false;
+          };
+          reference
+            .book
+            .as_deref()
+            .and_then(|book| book.parse::<usize>().ok())
+            .is_some_and(|index| self.discarded_external_link_indices.contains(&index))
+        })
+  }
 }
 
 fn ordered_external_workbook_parts(
   package: &SpreadsheetDocument,
   workbook_part: &WorkbookPart,
   reference_ids: &[String],
-) -> Vec<ExternalWorkbookPart> {
+) -> (Vec<ExternalWorkbookPart>, Range<usize>) {
   let parts = workbook_part
     .external_workbook_parts(package)
+    .filter(|part| part.content_type(package) == Some(ExternalWorkbookPart::CONTENT_TYPE))
     .collect::<Vec<_>>();
   if reference_ids.is_empty() {
-    return parts;
+    return (parts, 0..0);
   }
 
   let mut ordered = Vec::with_capacity(parts.len());
@@ -374,61 +402,17 @@ fn ordered_external_workbook_parts(
       ordered.push(part.clone());
     }
   }
-  for part in parts {
-    if !ordered.iter().any(|ordered_part| ordered_part == &part) {
-      ordered.push(part);
-    }
-  }
-  ordered
-}
-
-fn external_cached_cells_from_part(
-  package: &SpreadsheetDocument,
-  part: &ExternalWorkbookPart,
-  link_index: usize,
-) -> Result<Vec<ExternalCachedCell>> {
-  let link = part.root_element(package)?;
-  let Some(x::ExternalLinkChoice::ExternalBook(book)) = &link.external_link_choice else {
-    return Ok(Vec::new());
-  };
-  let sheet_names = book
-    .sheet_names
-    .as_ref()
-    .map(|names| {
-      names
-        .sheet_name
-        .iter()
-        .map(|name| name.val.clone().unwrap_or_default())
-        .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-  let Some(data_set) = &book.sheet_data_set else {
-    return Ok(Vec::new());
-  };
-  let mut cells = Vec::new();
-  for sheet_data in &data_set.external_sheet_data {
-    let sheet_name = sheet_names
-      .get(sheet_data.sheet_id as usize)
-      .cloned()
-      .unwrap_or_else(|| sheet_data.sheet_id.to_string());
-    for row in &sheet_data.external_row {
-      for cell in &row.external_cell {
-        if let Some(value) = cell
-          .xstring
-          .as_ref()
-          .and_then(|value| value.0.xml_content.clone())
-        {
-          cells.push(ExternalCachedCell {
-            link_index,
-            sheet_name: sheet_name.clone(),
-            reference: cell.cell_reference.clone(),
-            value,
-          });
-        }
+  // Excel compacts the external workbook table when repair drops a part
+  // with the wrong content type. Formulas beyond that table keep their cache.
+  let discarded_indices = (ordered.len() + 1)..(reference_ids.len() + 1);
+  if discarded_indices.is_empty() {
+    for part in parts {
+      if !ordered.iter().any(|ordered_part| ordered_part == &part) {
+        ordered.push(part);
       }
     }
   }
-  Ok(cells)
+  (ordered, discarded_indices)
 }
 
 fn external_defined_names_from_part(
@@ -739,7 +723,7 @@ impl WorkbookRelationshipResources {
         .transpose()?,
       cell_metadata: cell_metadata_part
         .as_ref()
-        .map(|part| CellMetadataResource::from_part(package, part))
+        .map(|part| CellMetadataResource::from_part(package, workbook_part, part))
         .transpose()?,
       volatile_dependencies: volatile_dependencies_part
         .as_ref()
@@ -1183,7 +1167,11 @@ impl CalculationChainResource {
 }
 
 impl CellMetadataResource {
-  fn from_part(package: &SpreadsheetDocument, part: &CellMetadataPart) -> Result<Self> {
+  fn from_part(
+    package: &SpreadsheetDocument,
+    workbook_part: &WorkbookPart,
+    part: &CellMetadataPart,
+  ) -> Result<Self> {
     let metadata = part.root_element(package)?;
     let cell_blocks = metadata
       .cell_metadata
@@ -1209,6 +1197,8 @@ impl CellMetadataResource {
     });
     Ok(Self {
       dynamic_array_indices: ooxmlsdk_formula::dynamic_array_metadata_indices(metadata),
+      spill_errors: ooxmlsdk_formula::spill_error_metadata(package, workbook_part, metadata)?,
+      mdx_number_formats: mdx_number_formats(metadata),
       metadata_types: metadata
         .metadata_types
         .as_ref()

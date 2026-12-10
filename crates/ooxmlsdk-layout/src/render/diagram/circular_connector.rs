@@ -14,25 +14,23 @@ pub(super) struct Dimensions {
 
 impl Dimensions {
   pub(super) fn from_properties(properties: &HashMap<C, f32>) -> Option<Self> {
-    let diameter = *properties.get(&C::Diameter)?;
-    let height = *properties.get(&C::Height)?;
-    (diameter != 0.0 && height > 0.0).then(|| Self {
+    if properties
+      .get(&C::Height)
+      .is_some_and(|height| *height <= 0.0)
+    {
+      return None;
+    }
+    Self::from_lengths(|target| properties.get(&target).copied())
+  }
+
+  pub(super) fn from_lengths(get: impl Fn(C) -> Option<f32>) -> Option<Self> {
+    let diameter = get(C::Diameter)?;
+    let height = get(C::Height)?;
+    (diameter.is_finite() && diameter != 0.0 && height.is_finite() && height >= 0.0).then(|| Self {
       diameter,
-      stem: properties
-        .get(&C::StemThickness)
-        .copied()
-        .unwrap_or(0.6 * height)
-        .max(0.0),
-      head_height: properties
-        .get(&C::ArrowheadHeight)
-        .copied()
-        .unwrap_or(height)
-        .max(0.0),
-      head_length: properties
-        .get(&C::ArrowheadWidth)
-        .copied()
-        .unwrap_or(0.5 * height)
-        .max(0.0),
+      stem: get(C::StemThickness).unwrap_or(0.6 * height).max(0.0),
+      head_height: get(C::ArrowheadHeight).unwrap_or(height).max(0.0),
+      head_length: get(C::ArrowheadWidth).unwrap_or(0.5 * height).max(0.0),
     })
   }
 
@@ -131,10 +129,15 @@ impl Dimensions {
       }
       // The head length is a chord, while the pads are distances along the
       // arc. PowerPoint's saved circularArrow guides keep that distinction.
-      let tip = 2.0
-        * (f64::from(self.head_length) / (2.0 * radius))
-          .min(1.0)
-          .asin();
+      let head_length = f64::from(self.head_length);
+      // A zero-width transition still draws the minimum 0.1 mm arrow.
+      // The guides use that limit while the outer box retains its diameter.
+      let minimum = if stem == 0.0 && head == 0.0 && head_length == 0.0 {
+        0.1 * 72.0 / 25.4
+      } else {
+        0.0
+      };
+      let tip = 2.0 * (head_length.max(minimum) / (2.0 * radius)).min(1.0).asin();
       let preset = if both {
         first += turn * tip;
         a::ShapeTypeValues::LeftRightCircularArrow
@@ -148,11 +151,11 @@ impl Dimensions {
         preset,
         width,
         vec![
-          stem / width,
+          stem.max(minimum) / width,
           tip.to_degrees(),
           angle(last - turn * tip),
           angle(first),
-          (head - stem * 0.5).max(0.0) / width,
+          (head.max(minimum) - stem.max(minimum) * 0.5).max(0.0) / width,
         ],
       )
     };

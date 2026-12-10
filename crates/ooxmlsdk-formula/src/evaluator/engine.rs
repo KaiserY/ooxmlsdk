@@ -20,9 +20,12 @@ pub(crate) fn evaluate_parsed_formula_raw<'doc>(
   if !formula.unsupported.is_empty() {
     return Some(FormulaValue::Error(FormulaErrorValue::Error));
   }
-  if let Some(value) =
-    book.evaluate_special_formula_text(current_sheet, current_cell, formula.source.as_ref())
-  {
+  if let Some(value) = book.evaluate_special_formula_text(
+    current_sheet,
+    current_cell,
+    formula.source.as_ref(),
+    formula.grammar,
+  ) {
     return Some(value);
   }
   if formula.grammar == FormulaGrammar::OpenFormula
@@ -96,6 +99,9 @@ impl<'book, 'engine, 'doc> FormulaEvaluatorEngine<'book, 'engine, 'doc> {
     program: &FormulaProgram,
     borrowed_source: Option<&'doc str>,
   ) -> Option<FormulaValue<'doc>> {
+    self
+      .engine
+      .start_formula(self.book.random_seed, self.current_sheet, self.current_cell);
     let evaluator = self.compat_evaluator();
     evaluate_program_with_context(program, borrowed_source, &evaluator)
   }
@@ -213,25 +219,40 @@ pub(super) fn evaluate_node_operand<'doc>(
       let name = crate::code::function_name_cow(program, borrowed_source, node.span, *name)?;
       let function = crate::function::resolve_function_name(name.as_ref());
       let eval_args = EvalArgs::new(program, args, borrowed_source);
+      if let Some(cube) = evaluator.book.local_cube.as_deref()
+        && let Some(function) = super::cube::CubeFunction::from_name(&name)
+      {
+        return function
+          .evaluate(cube, eval_args, evaluator)
+          .map(EvalOperand::Value);
+      }
+      if evaluator.call_depth == 0
+        && let Some(
+          random @ (crate::function::FormulaFunctionId::Rand
+          | crate::function::FormulaFunctionId::Randbetween),
+        ) = function
+        && let Some(draws) = evaluator
+          .book
+          .recorded_random_draws(evaluator.current_sheet, evaluator.current_cell)
+        && let Some(draw) = recorded_draw_for_node(draws, program, id)
+      {
+        let args = crate::function::FunctionArgs::new_lazy(eval_args).reader(evaluator);
+        return crate::function::evaluate_scalar_random(evaluator, random, args, Some(draw))
+          .map(EvalOperand::Value);
+      }
       if let Some(value) = super::lambda::evaluate_function_operand(&name, eval_args, evaluator) {
         return value;
       }
-      if matches!(
-        crate::code::control_for_function(function),
-        Some(FormulaControlOp::LetBind)
-      ) {
-        return evaluate_let_control(eval_args, evaluator);
-      }
-      let value = match crate::code::control_for_function(function) {
+      match crate::code::control_for_function(function) {
         Some(control) => evaluate_control_call(control, eval_args, evaluator),
         None => crate::function::evaluate_function(
           evaluator,
           function,
           &name,
           crate::function::FunctionArgs::new_lazy(eval_args),
-        ),
-      }?;
-      Some(EvalOperand::Value(value))
+        )
+        .map(EvalOperand::Value),
+      }
     }
     FormulaNodeKind::Array(span) => {
       let elements = program.array_elements(*span)?;
@@ -258,6 +279,41 @@ pub(super) fn evaluate_node_operand<'doc>(
       )
     }
     FormulaNodeKind::Unsupported(_) => None,
+  }
+}
+
+fn recorded_draw_for_node(
+  draws: &RecordedRandomDraws,
+  program: &FormulaProgram,
+  id: FormulaExprId,
+) -> Option<f64> {
+  match draws {
+    RecordedRandomDraws::Scalar(bits) => (program.root == Some(id)).then(|| f64::from_bits(*bits)),
+    RecordedRandomDraws::Calls(values) => {
+      // The evaluator may visit the right operand first. Bind each observation
+      // to the source call, independent of evaluation order and skipped branches.
+      let start = program.nodes.get(id.0 as usize)?.span?.start;
+      let index = program
+        .nodes
+        .iter()
+        .filter(|node| {
+          let FormulaNodeKind::Function { name, .. } = node.kind else {
+            return false;
+          };
+          node.span.is_some_and(|span| span.start < start)
+            && crate::code::function_name_cow(program, None, node.span, name).is_some_and(|name| {
+              matches!(
+                crate::function::resolve_function_name(&name),
+                Some(
+                  crate::function::FormulaFunctionId::Rand
+                    | crate::function::FormulaFunctionId::Randbetween
+                )
+              )
+            })
+        })
+        .count();
+      values.get(index)?.map(f64::from_bits)
+    }
   }
 }
 
@@ -344,46 +400,62 @@ fn evaluate_control_call<'doc>(
   control: FormulaControlOp,
   args: EvalArgs<'_, 'doc>,
   evaluator: &FormulaEvaluator<'_, 'doc>,
-) -> Option<FormulaValue<'doc>> {
-  match control {
-    FormulaControlOp::IfJump => evaluate_if_control(args, evaluator),
+) -> Option<EvalOperand<'doc>> {
+  let value = match control {
+    FormulaControlOp::IfJump => return evaluate_if_operand(args, evaluator),
     FormulaControlOp::IfErrorJump => evaluate_if_error_control(args, evaluator, false),
     FormulaControlOp::IfNaJump => evaluate_if_error_control(args, evaluator, true),
     FormulaControlOp::ChooseJump => evaluate_choose_control(args, evaluator),
     FormulaControlOp::IfsJump => evaluate_ifs_control(args, evaluator),
     FormulaControlOp::SwitchJump => evaluate_switch_control(args, evaluator),
-    FormulaControlOp::LetBind => evaluate_let_control(args, evaluator)?.into_value(evaluator),
-  }
+    FormulaControlOp::LetBind => return evaluate_let_control(args, evaluator),
+  }?;
+  Some(EvalOperand::Value(value))
 }
 
-fn evaluate_if_control<'doc>(
+fn evaluate_if_operand<'doc>(
   args: EvalArgs<'_, 'doc>,
   evaluator: &FormulaEvaluator<'_, 'doc>,
-) -> Option<FormulaValue<'doc>> {
+) -> Option<EvalOperand<'doc>> {
   let condition = evaluate_arg_direct(args.get(0)?, evaluator)?;
-  let if_value = |arg: Option<EvalArg<'_, 'doc>>, default: FormulaValue<'doc>| {
-    let Some(arg) = arg else {
-      return Some(default);
-    };
-    evaluate_arg_direct(arg, evaluator)
+  let excel = matches!(
+    evaluator.grammar,
+    FormulaGrammar::ExcelA1 | FormulaGrammar::ExcelR1C1
+  );
+  // Legacy Excel intersects a range in a scalar condition, but keeps a
+  // computed array such as FREQUENCY(...) > 0 elementwise. Evaluate each
+  // branch in its original context so scalar range expressions still
+  // intersect as they would without the array condition.
+  let array_condition = match &condition {
+    FormulaValue::Matrix(rows) if excel => rows.len() != 1 || rows[0].len() != 1,
+    FormulaValue::Reference(reference) if excel => {
+      evaluator.array_context
+        && (reference.range.start != reference.range.end || reference.end_sheet_name.is_some())
+    }
+    FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => {
+      evaluator.array_context
+    }
+    _ => false,
   };
-  if evaluator.array_context
-    && matches!(
-      condition,
-      FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
-    )
-  {
-    let true_value = if_value(args.get(1), FormulaValue::Boolean(true))?;
-    let false_value = if_value(args.get(2), FormulaValue::Boolean(false))?;
-    return evaluator.map_if_values(condition, true_value, false_value);
+  if array_condition {
+    let branch = |index, default| match args.get(index) {
+      Some(arg) => evaluate_arg_direct(arg, evaluator),
+      None => Some(FormulaValue::Boolean(default)),
+    };
+    return evaluator
+      .map_if_values(condition, branch(1, true)?, branch(2, false)?)
+      .map(EvalOperand::Value);
   }
   if let FormulaValue::Error(error) = evaluator.first_value(&condition) {
-    return Some(FormulaValue::Error(error));
+    return Some(EvalOperand::Value(FormulaValue::Error(error)));
   }
-  if evaluator.truthy(&condition) {
-    if_value(args.get(1), FormulaValue::Boolean(true))
-  } else {
-    if_value(args.get(2), FormulaValue::Boolean(false))
+  let test = evaluator.truthy(&condition);
+  let selected = if test { 1 } else { 2 };
+  match args.get(selected) {
+    // A scalar Excel IF can return a lambda for the caller to invoke.
+    Some(arg) if excel => super::lambda::evaluate_argument(arg, evaluator),
+    Some(arg) => evaluate_arg_direct(arg, evaluator).map(EvalOperand::Value),
+    None => Some(EvalOperand::Value(FormulaValue::Boolean(test))),
   }
 }
 

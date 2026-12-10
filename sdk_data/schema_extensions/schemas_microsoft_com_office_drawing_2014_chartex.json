@@ -1,4 +1,31 @@
 {
+  "Enums": [
+    {
+      "Name": "EntityTypeEnum",
+      "AddFacets": [
+        {
+          "Value": "Continent",
+          "Version": "Office2016",
+          "Aliases": ["continent"]
+        },
+        {
+          "Value": "CountryRegion",
+          "Version": "Office2016",
+          "Aliases": ["countryRegion"]
+        },
+        {
+          "Value": "Ocean",
+          "Version": "Office2016",
+          "Aliases": ["ocean"]
+        },
+        {
+          "Name": "CountryRegions",
+          "Value": "countryRegions",
+          "Version": "Office2016"
+        }
+      ]
+    }
+  ],
   "Types": [
     {
       "ClassName": "AxisId",

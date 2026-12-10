@@ -22,6 +22,38 @@ pub struct MetafileTextRun {
   pub advances: Option<Vec<f32>>,
 }
 
+impl From<emfsdk::render::MetafileTextRun> for MetafileTextRun {
+  fn from(run: emfsdk::render::MetafileTextRun) -> Self {
+    Self {
+      text: metafile_semantic_text(run.text, run.font_family.as_deref()),
+      x: run.x,
+      y: run.y,
+      rotation_degrees: run.rotation_degrees,
+      font_size: run.font_size,
+      font_family: run.font_family,
+      bold: run.bold,
+      italic: run.italic,
+      color: run.color,
+      clip: run.clip,
+      width: run.width,
+      advances: run.advances,
+    }
+  }
+}
+
+/// SetWinMetaFileBits reference DC from the configured Windows Office host.
+pub const OFFICE_REFERENCE_WMF_CONVERSION: WmfConversionProfile = WmfConversionProfile {
+  dpi: [140, 140],
+  device_pixels: [3840, 2160],
+  device_millimeters: [697, 392],
+  // Conversion and playback DCs each select the initial System face.
+  initial_system_font: Some(WmfSystemFontProfile {
+    conversion_height_px: 20,
+    playback_height_px: 16,
+    char_set: 134,
+  }),
+};
+
 pub fn decode_metafile_as_raster(
   data: &[u8],
   content_type: Option<&str>,
@@ -116,23 +148,7 @@ pub fn extract_metafile_text_runs_with_options(
     // Apache POI WithEmbeded.xlsx as one image, while the AlphaBlend
     // tdf133035 counterexample retains its following text as PDF text.
     .filter(|run| include_raster_backdrop || !run.requires_raster_backdrop)
-    .map(|run| {
-      let text = metafile_semantic_text(run.text, run.font_family.as_deref());
-      MetafileTextRun {
-        text,
-        x: run.x,
-        y: run.y,
-        rotation_degrees: run.rotation_degrees,
-        font_size: run.font_size,
-        font_family: run.font_family,
-        bold: run.bold,
-        italic: run.italic,
-        color: run.color,
-        clip: run.clip,
-        width: run.width,
-        advances: run.advances,
-      }
-    })
+    .map(MetafileTextRun::from)
     .collect()
 }
 

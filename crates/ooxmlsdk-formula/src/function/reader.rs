@@ -97,6 +97,7 @@ impl<'args, 'eval, 'doc> FunctionArgReader<'args, 'eval, 'doc> {
     text_error: bool,
   ) -> Option<std::result::Result<Vec<f64>, FormulaErrorValue>> {
     let mut values = Vec::new();
+    let excel = self.evaluator.grammar.is_excel();
     for index in 0..self.len() {
       if self.is_missing(index) {
         continue;
@@ -125,6 +126,9 @@ impl<'args, 'eval, 'doc> FunctionArgReader<'args, 'eval, 'doc> {
           for value in rows.iter().flatten() {
             match value {
               FormulaValue::Blank | FormulaValue::String(_) => {}
+              // Excel applies the array's element types here. A logical
+              // value is coerced when supplied as a direct argument.
+              FormulaValue::Boolean(_) if excel => {}
               value => {
                 if let Err(error) = self.evaluator.push_direct_numeric_aggregate_value(
                   value.clone(),

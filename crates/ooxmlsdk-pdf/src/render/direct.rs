@@ -13,13 +13,13 @@ use rustc_hash::FxHashMap as HashMap;
 use skrifa::MetadataProvider;
 
 use super::direct_conformance::{ConformanceObjects, DirectConformance};
-use super::direct_font::{DirectFontSet, RegisteredGlyph};
+use super::direct_font::{DirectFontSet, RegisteredGlyph, TextFontNames};
 use super::direct_form::DirectFormSet;
 use super::direct_glyph::{GlyphOutlinePlacement, build_glyph_outline_path};
 use super::direct_gradient::{
   DirectGradientSet, GradientOpacity, RegisteredGradient, RegisteredGradientPattern,
 };
-use super::direct_image::DirectImageSet;
+use super::direct_image::{DirectImageSet, RegisteredImage};
 use super::direct_link::DirectPageLinks;
 use super::direct_outline::DirectOutline;
 use super::direct_path_gradient::{PathGradientProfile, PathGradientRasterSampling};
@@ -662,6 +662,7 @@ fn write_page_document(
     let mut page_tags = tagging.as_ref().map(|_| DirectPageTags::default());
     if let Some(paint_page) = paint_page {
       let mut writer = PreparedPageWriter {
+        engine_kind: document.engine_kind,
         options,
         resources: &mut resources,
         fonts: &mut fonts,
@@ -836,28 +837,40 @@ fn observe_raster_displays(
   options: &PdfOptions,
   image_policy: &mut ImageSet,
 ) {
+  let mut excel_screen_pictures = Vec::new();
   for page in &paint.pages {
     for item in page
       .items
       .iter()
       .filter(|item| super::paint::paint_item_intersects_page(item, page.width_pt, page.height_pt))
     {
-      observe_raster_display_item(item, options, image_policy, true);
+      observe_raster_display_item(
+        item,
+        options,
+        image_policy,
+        &mut excel_screen_pictures,
+        true,
+      );
     }
   }
+  image_policy.plan_excel_screen_pictures(&excel_screen_pictures, options);
 }
 
-fn observe_raster_display_item(
-  item: &super::paint::PaintItem<'_>,
+fn observe_raster_display_item<'a, 'doc>(
+  item: &'a super::paint::PaintItem<'doc>,
   options: &PdfOptions,
   image_policy: &mut ImageSet,
+  excel_screen_pictures: &mut Vec<super::image::ExcelScreenPicture<'a, 'doc>>,
   page_coordinates: bool,
 ) {
   match item {
     super::paint::PaintItem::Image(image) => {
-      let Some(display_size_pt) =
-        expanded_image_display_size(image.width_pt, image.height_pt, image.crop)
-      else {
+      let materialized_outsets = image.materialized_crop_outsets(options);
+      let Some(display_size_pt) = expanded_image_display_size(
+        image.width_pt,
+        image.height_pt,
+        materialized_outsets.unwrap_or(image.crop),
+      ) else {
         return;
       };
       match options.office_fixed_output_kind() {
@@ -865,13 +878,19 @@ fn observe_raster_display_item(
           image_policy.observe_powerpoint_picture(image, display_size_pt)
         }
         Some(crate::PdfDocumentKind::Xlsx) => {
-          image_policy.observe_excel_png_display(
-            &image.data,
-            image.content_type.as_deref(),
-            options,
-            display_size_pt,
-            image.blip_compression_state,
-          );
+          if materialized_outsets.is_none() {
+            if options.optimize_for == crate::PdfOptimizeFor::Screen {
+              excel_screen_pictures.push((image, display_size_pt));
+            } else {
+              image_policy.observe_excel_picture_display(
+                &image.data,
+                image.content_type.as_deref(),
+                options,
+                display_size_pt,
+                image.blip_compression_state,
+              );
+            }
+          }
         }
         Some(crate::PdfDocumentKind::Docx) => {
           image_policy.observe_word_jpeg_display(
@@ -905,6 +924,7 @@ fn observe_raster_display_item(
           item,
           options,
           image_policy,
+          excel_screen_pictures,
           page_coordinates && transform.is_none(),
         );
       }
@@ -1267,6 +1287,7 @@ fn display_items_need_preparation(items: &[common::DisplayItem<'static>]) -> boo
     }
     common::DisplayItem::Group(group) => {
       !group.flatten_identity
+        || group.transform.is_some()
         || (group.opacity - 1.0).abs() > f32::EPSILON
         || display_items_need_preparation(&group.items)
     }
@@ -1279,6 +1300,7 @@ fn display_items_need_preparation(items: &[common::DisplayItem<'static>]) -> boo
 }
 
 struct PreparedPageWriter<'a> {
+  engine_kind: common::LayoutEngineKind,
   options: &'a PdfOptions,
   resources: &'a mut PageResources,
   fonts: &'a mut DirectFontSet,
@@ -1338,7 +1360,8 @@ fn write_prepared_item(
           transform.dy.0,
         ]);
       }
-      if *flatten_identity && alpha == u8::MAX && transform.is_none() {
+      let is_coordinate_scale = transform.is_none_or(is_uniform_scale_about_origin);
+      if *flatten_identity && alpha == u8::MAX && is_coordinate_scale {
         for child in items {
           write_prepared_item(content, child, writer)?;
         }
@@ -1401,21 +1424,70 @@ fn write_prepared_item(
   }
 }
 
+fn is_uniform_scale_about_origin(transform: common::Transform) -> bool {
+  transform.m11 > 0.0
+    && transform.m11 == transform.m22
+    && transform.m12 == 0.0
+    && transform.m21 == 0.0
+    && transform.dx.0 == 0.0
+    && transform.dy.0 == 0.0
+}
+
 fn write_isolated_prepared_group(
   content: &mut Content,
   items: &[super::paint::PaintItem<'_>],
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
+  // A captured worksheet range uses a uniform child scale to set its Form
+  // coordinates. Keep that scale in the Form matrix so tiling patterns and text
+  // objects both inherit it. A scale in the content stream moves the paths
+  // but leaves the Form's pattern matrices in the previous coordinates.
+  let (items, local_frame) = match items {
+    [
+      super::paint::PaintItem::Group {
+        mask: None,
+        clip: Some(common::GroupClip::Rect(clip)),
+        transform: Some(transform),
+        blend_mode: common::BlendMode::Normal,
+        opacity,
+        flatten_identity: true,
+        items,
+      },
+    ] if writer.engine_kind == common::LayoutEngineKind::Xlsx
+      && *opacity == 1.0
+      && is_uniform_scale_about_origin(*transform) =>
+    {
+      (items.as_slice(), Some((*transform, *clip)))
+    }
+    _ => (items, None),
+  };
+  let group_bounds = local_frame.map_or(Ok(writer.group_bounds), |(transform, _)| {
+    group_local_bounds(writer.group_bounds, transform)
+  })?;
   let (name, id) = writer.forms.allocate(writer.refs)?;
   let mut resources = PageResources::new(
-    writer.group_bounds,
+    group_bounds,
     IDENTITY_TRANSFORM,
     path_gradient_profile(writer.options),
   );
   let mut group_content = Content::with_settings(Settings { pretty: false });
   group_content.save_state();
+  if let Some((transform, clip)) = local_frame {
+    let scale = transform.m11;
+    group_content
+      .rect(
+        clip.origin.x.0 / scale,
+        clip.origin.y.0 / scale,
+        clip.size.width.0 / scale,
+        clip.size.height.0 / scale,
+      )
+      .clip_nonzero()
+      .end_path();
+  }
+  let annotation_start = writer.page_links.len();
   {
     let mut group_writer = PreparedPageWriter {
+      engine_kind: writer.engine_kind,
       options: writer.options,
       resources: &mut resources,
       fonts: &mut *writer.fonts,
@@ -1430,16 +1502,25 @@ fn write_isolated_prepared_group(
       requires_actual_text_for_private_use: writer.requires_actual_text_for_private_use,
       page_width_pt: writer.page_width_pt,
       page_height_pt: writer.page_height_pt,
-      group_bounds: writer.group_bounds,
+      group_bounds,
     };
     for item in items {
       write_prepared_item(&mut group_content, item, &mut group_writer)?;
     }
   }
   group_content.restore_state();
+  let matrix = if let Some((transform, _)) = local_frame {
+    writer
+      .page_links
+      .transform_since(annotation_start, transform)?;
+    Some([transform.m11, 0.0, 0.0, transform.m22, 0.0, 0.0])
+  } else {
+    None
+  };
   writer.forms.register(
     id,
-    writer.group_bounds,
+    group_bounds,
+    matrix,
     group_content.finish().into_vec(),
     resources,
     writer.options.compress_content_streams,
@@ -1455,7 +1536,7 @@ fn write_prepared_image(
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
   if let Some(drawing) = &image.metafile_drawing {
-    return write_metafile_vector_drawing(content, image, drawing);
+    return write_metafile_vector_drawing(content, image, drawing, writer);
   }
   if let Some(bitmap) = &image.font_bitmap {
     return write_registered_raster_image(
@@ -1561,10 +1642,7 @@ fn write_missing_image_placeholder(
   // Word rasterizes the same missing-picture icon at different resolutions
   // for Print and Screen export. Embedded, linked and empty blips share this
   // policy; the authored placeholder frame and icon extents stay unchanged.
-  let icon = match writer.options.optimize_for {
-    PdfOptimizeFor::Print => missing_image_icon_for_print(),
-    PdfOptimizeFor::Screen => missing_image_icon_for_screen(),
-  };
+  let icon = missing_image_icon(writer.options.optimize_for);
   let icon = writer.images.register(icon, || writer.refs.alloc())?;
   writer.resources.register_image(&icon.name, icon.id);
   content
@@ -1582,57 +1660,25 @@ fn write_missing_image_placeholder(
   Ok(())
 }
 
-fn missing_image_icon_for_print() -> PreparedRasterImage {
-  static ICON: OnceLock<PreparedRasterImage> = OnceLock::new();
-  ICON
+fn missing_image_icon(optimize_for: PdfOptimizeFor) -> PreparedRasterImage {
+  static PRINT: OnceLock<PreparedRasterImage> = OnceLock::new();
+  static SCREEN: OnceLock<PreparedRasterImage> = OnceLock::new();
+  let screen = optimize_for == PdfOptimizeFor::Screen;
+  let cache = if screen { &SCREEN } else { &PRINT };
+  cache
     .get_or_init(|| {
-      const PIXELS: [u8; 60] = [
-        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, // row 1
-        128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 2
-        128, 128, 128, 255, 255, 255, 255, 0, 0, 255, 255, 255, // row 3
-        128, 128, 128, 255, 204, 204, 255, 255, 255, 255, 255, 255, // row 4
-        128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 5
-      ];
+      let (width, height, pixels) =
+        ooxmlsdk_layout::common::office_missing_picture_icon_samples(screen);
       PreparedRasterImage::new(DirectRasterImage {
-        width: 4,
-        height: 5,
+        width,
+        height,
         color_space: DirectRasterColorSpace::Rgb,
         bits_per_component: 8,
         encoding: DirectRasterEncoding::Sampled {
           pixels: Arc::new(PdfRasterPixels {
-            width: 4,
-            height: 5,
-            rgb: PIXELS.to_vec(),
-            alpha: None,
-            icc_profile: None,
-          }),
-        },
-        interpolate: false,
-        soft_mask_interpolate: false,
-        matte: None,
-      })
-    })
-    .clone()
-}
-
-fn missing_image_icon_for_screen() -> PreparedRasterImage {
-  static ICON: OnceLock<PreparedRasterImage> = OnceLock::new();
-  ICON
-    .get_or_init(|| {
-      const PIXELS: [u8; 12] = [
-        128, 128, 128, 128, 128, 128, // row 1
-        128, 128, 128, 255, 0, 0, // row 2
-      ];
-      PreparedRasterImage::new(DirectRasterImage {
-        width: 2,
-        height: 2,
-        color_space: DirectRasterColorSpace::Rgb,
-        bits_per_component: 8,
-        encoding: DirectRasterEncoding::Sampled {
-          pixels: Arc::new(PdfRasterPixels {
-            width: 2,
-            height: 2,
-            rgb: PIXELS.to_vec(),
+            width,
+            height,
+            rgb: pixels.to_vec(),
             alpha: None,
             icc_profile: None,
           }),
@@ -1796,12 +1842,36 @@ fn write_metafile_bitmap_picture(
   picture: &emfsdk::render::MetafileBitmapPicture,
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
-  let bitmap = &picture.bitmap;
-  let Some((display_width, display_height)) =
-    expanded_image_display_size(image.width_pt, image.height_pt, image.crop)
+  let Some(display_size) = expanded_image_display_size(image.width_pt, image.height_pt, image.crop)
   else {
     return Ok(());
   };
+  let registered = register_metafile_bitmap(image, picture, display_size, writer)?;
+  write_transformed_image_content(
+    content,
+    image,
+    image.width_pt,
+    image.height_pt,
+    image.crop,
+    |content, width, height, local_transform| {
+      content
+        .transform(local_transform)
+        .rect(0.0, 0.0, width, height)
+        .clip_nonzero()
+        .end_path();
+      paint_metafile_bitmap(content, picture, &registered, width, height);
+      Ok(())
+    },
+  )
+}
+
+fn register_metafile_bitmap(
+  image: &super::paint::ImageItem<'_>,
+  picture: &emfsdk::render::MetafileBitmapPicture,
+  display_size: (f32, f32),
+  writer: &mut PreparedPageWriter<'_>,
+) -> Result<RegisteredImage> {
+  let bitmap = &picture.bitmap;
   // Apply the document's picture codec and resolution policy to source samples.
   let data = writer.image_policy.retain_metafile_stream(&bitmap.data);
   let prepared = writer.image_policy.raster_direct(
@@ -1809,14 +1879,28 @@ fn write_metafile_bitmap_picture(
     Some(bitmap.content_type),
     writer.options,
     None,
-    (display_width * bitmap.width, display_height * bitmap.height),
+    (
+      display_size.0 * bitmap.width,
+      display_size.1 * bitmap.height,
+    ),
     image.blip_compression_state,
   )?;
   let registered = writer.images.register(prepared, || writer.refs.alloc())?;
   writer
     .resources
     .register_image(&registered.name, registered.id);
-  // Native Word's EMF+ Half sampling shifts the source window by half a
+  Ok(registered)
+}
+
+fn paint_metafile_bitmap(
+  content: &mut Content,
+  picture: &emfsdk::render::MetafileBitmapPicture,
+  registered: &RegisteredImage,
+  width: f32,
+  height: f32,
+) {
+  let bitmap = &picture.bitmap;
+  // Native EMF+ Half sampling shifts the source window by half a
   // pixel. For an unmodified full-source picture its far edge is clipped
   // to the source bounds. None/HighSpeed retain the full extent. Preserve
   // the destination origin; this sampling state does not move the host.
@@ -1827,50 +1911,36 @@ fn write_metafile_bitmap_picture(
       1.0
     }
   };
-  write_transformed_image_content(
-    content,
-    image,
-    image.width_pt,
-    image.height_pt,
-    image.crop,
-    |content, width, height, local_transform| {
-      let draw_width = width * bitmap.width * sample_fraction(picture.source_size[0]);
-      let draw_height = height * bitmap.height * sample_fraction(picture.source_size[1]);
-      content
-        .transform(local_transform)
-        .rect(0.0, 0.0, width, height)
-        .clip_nonzero()
-        .end_path()
-        .transform([
-          if bitmap.flip_horizontal {
-            -draw_width
-          } else {
-            draw_width
-          },
-          0.0,
-          0.0,
-          if bitmap.flip_vertical {
-            draw_height
-          } else {
-            -draw_height
-          },
-          width * bitmap.x
-            + if bitmap.flip_horizontal {
-              draw_width
-            } else {
-              0.0
-            },
-          height * bitmap.y
-            + if bitmap.flip_vertical {
-              0.0
-            } else {
-              draw_height
-            },
-        ])
-        .x_object(Name(&registered.name));
-      Ok(())
-    },
-  )
+  let draw_width = width * bitmap.width * sample_fraction(picture.source_size[0]);
+  let draw_height = height * bitmap.height * sample_fraction(picture.source_size[1]);
+  content
+    .transform([
+      if bitmap.flip_horizontal {
+        -draw_width
+      } else {
+        draw_width
+      },
+      0.0,
+      0.0,
+      if bitmap.flip_vertical {
+        draw_height
+      } else {
+        -draw_height
+      },
+      width * bitmap.x
+        + if bitmap.flip_horizontal {
+          draw_width
+        } else {
+          0.0
+        },
+      height * bitmap.y
+        + if bitmap.flip_vertical {
+          0.0
+        } else {
+          draw_height
+        },
+    ])
+    .x_object(Name(&registered.name));
 }
 
 fn write_prepared_metafile(
@@ -1894,9 +1964,31 @@ fn write_prepared_metafile(
   }
 
   let render_options = super::metafile::render_options_for_image(image, writer.options);
+  if writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx)
+    && image.metafile_fixed_output_profile
+      == common::MetafileFixedOutputProfile::PowerPointDrawingMlOlePreview
+    && let Some(mut picture) =
+      emfsdk::render::extract_powerpoint_gray_wmf_bitmap_picture(&image.data, render_options)
+  {
+    picture.bitmap.content_type = super::image::POWERPOINT_GRAY_METAFILE_DIB_CONTENT_TYPE;
+    return write_metafile_bitmap_picture(content, image, &picture, writer);
+  }
   let word_fixed_output = writer.options.is_word_fixed_output();
   let word_wmf =
     word_fixed_output && emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Wmf);
+  let powerpoint_wmf = writer.options.office_fixed_output_kind()
+    == Some(crate::PdfDocumentKind::Pptx)
+    && image.metafile_fixed_output_profile
+      == common::MetafileFixedOutputProfile::PowerPointWmfPicture;
+  let mut vector_options = render_options;
+  if powerpoint_wmf {
+    // The vector playback keeps the fractional placeable frame in the
+    // reference viewport. Raster playback resolves its own sample grid.
+    vector_options.wmf_conversion_profile = Some(emfsdk::render::WmfConversionProfile {
+      initial_system_font: None,
+      ..super::metafile::OFFICE_REFERENCE_WMF_CONVERSION
+    });
+  }
   // All WMF layers share the VML printer rectangle, including partial DIBs.
   let vector_image = word_wmf
     .then(|| super::metafile::fixed_output_paint_image(image, writer.options))
@@ -1917,19 +2009,26 @@ fn write_prepared_metafile(
   if let Some(picture) = bitmap_picture {
     return write_metafile_bitmap_picture(content, vector_image, &picture, writer);
   }
-  if word_wmf
-    && let Ok(Some(layers)) = emfsdk::render::extract_word_wmf_picture_layers(
+  let picture_layers = if word_wmf {
+    emfsdk::render::extract_word_wmf_picture_layers(
       &image.data,
       emfsdk::render::RenderOptions {
         word_emf_vector_pens: true,
         ..render_options
       },
     )
+  } else if writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Xlsx)
+    && image.metafile_fixed_output_profile.is_excel_vml_picture()
   {
+    emfsdk::render::extract_classic_emf_picture_layers(&image.data, render_options)
+  } else {
+    Ok(None)
+  };
+  if let Ok(Some(layers)) = picture_layers {
     for layer in layers {
       match layer {
         emfsdk::render::MetafilePictureLayer::Drawing(drawing) => {
-          write_metafile_vector_drawing(content, vector_image, &drawing)?
+          write_metafile_vector_drawing(content, vector_image, &drawing, writer)?
         }
         emfsdk::render::MetafilePictureLayer::Bitmap(picture) => {
           write_metafile_bitmap_picture(content, vector_image, &picture, writer)?
@@ -1938,18 +2037,22 @@ fn write_prepared_metafile(
     }
     return Ok(());
   }
-  if (image.metafile_fixed_output_profile.is_word_emf_picture() || word_wmf)
-    && let Ok(Some(drawing)) =
-      ooxmlsdk_layout::render::emf_wmf::extract_metafile_vector_drawing_with_options(
-        &image.data,
-        image.content_type.as_deref(),
-        ooxmlsdk_layout::render::emf_wmf::RenderOptions {
-          word_emf_vector_pens: true,
-          ..render_options
-        },
-      )
-  {
-    return write_metafile_vector_drawing(content, vector_image, &drawing);
+  let vector_drawing = if powerpoint_wmf {
+    emfsdk::render::extract_powerpoint_wmf_picture_drawing(&image.data, vector_options)
+  } else if image.metafile_fixed_output_profile.is_word_emf_picture() || word_wmf {
+    emfsdk::render::extract_metafile_vector_drawing_with_options(
+      &image.data,
+      image.content_type.as_deref(),
+      emfsdk::render::RenderOptions {
+        word_emf_vector_pens: true,
+        ..render_options
+      },
+    )
+  } else {
+    Ok(None)
+  };
+  if let Ok(Some(drawing)) = vector_drawing {
+    return write_metafile_vector_drawing(content, vector_image, &drawing, writer);
   }
   if word_wmf
     && !image.metafile_semantic_text_includes_raster_backdrop
@@ -1963,7 +2066,7 @@ fn write_prepared_metafile(
         },
       )
   {
-    write_metafile_vector_drawing(content, vector_image, &prefix.drawing)?;
+    write_metafile_vector_drawing(content, vector_image, &prefix.drawing, writer)?;
     let mut tail = vector_image.clone();
     let data = writer
       .image_policy
@@ -1986,7 +2089,7 @@ fn write_prepared_metafile(
   if let Ok(Some(fills)) = emfsdk::render::extract_metafile_fill_operations(
     &image.data,
     image.content_type.as_deref(),
-    render_options,
+    vector_options,
   ) {
     return write_metafile_vector_fills(content, vector_image, &fills);
   }
@@ -2007,7 +2110,7 @@ fn write_prepared_metafile(
     super::metafile::native_paint_size(image).unwrap_or((image.width_pt, image.height_pt));
   if matches!(
     writer.options.images.optimization_policy,
-    crate::PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(crate::PdfDocumentKind::Docx)
+    PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(crate::PdfDocumentKind::Docx)
   ) && let Some(bitmap) =
     ooxmlsdk_layout::render::emf_wmf::extract_metafile_full_bitmap_with_options(
       &image.data,
@@ -2052,9 +2155,12 @@ fn write_prepared_raster_image(
     return Ok(());
   }
 
-  let Some((display_width_pt, display_height_pt)) =
-    expanded_image_display_size(paint_width_pt, paint_height_pt, image.crop)
-  else {
+  let materialized_outsets = image.materialized_crop_outsets(writer.options);
+  let Some((display_width_pt, display_height_pt)) = expanded_image_display_size(
+    paint_width_pt,
+    paint_height_pt,
+    materialized_outsets.unwrap_or(image.crop),
+  ) else {
     return Ok(());
   };
 
@@ -2067,11 +2173,31 @@ fn write_prepared_raster_image(
   } else {
     (display_width_pt, display_height_pt)
   };
+  if let Some(outsets) = materialized_outsets {
+    let prepared =
+      writer
+        .image_policy
+        .cropped_picture_bitmap(image, writer.options, display_size)?;
+    let mut cropped = image.clone();
+    cropped.crop = outsets;
+    return write_registered_raster_image(
+      content,
+      &cropped,
+      writer,
+      prepared,
+      paint_width_pt,
+      paint_height_pt,
+    );
+  }
   let prepared = writer.image_policy.raster_direct(
     &image.data,
     image.content_type.as_deref(),
     writer.options,
-    metafile_render_options,
+    metafile_render_options.map(|replay| super::image::MetafileRasterOptions {
+      replay,
+      excel_vml_control: image.metafile_fixed_output_profile
+        == common::MetafileFixedOutputProfile::ExcelVmlControl,
+    }),
     display_size,
     image.blip_compression_state,
   )?;
@@ -2138,32 +2264,55 @@ fn write_registered_raster_image(
   paint_width_pt: f32,
   paint_height_pt: f32,
 ) -> Result<()> {
+  let kind = writer.options.office_fixed_output_kind();
+  let excel_jpeg = kind == Some(crate::PdfDocumentKind::Xlsx)
+    && (matches!(
+      &prepared.direct().encoding,
+      super::image::DirectRasterEncoding::Dct { .. }
+    ) || super::image::raster_format(&image.data, image.content_type.as_deref())
+      == Some(image::ImageFormat::Jpeg));
+  let samples = [prepared.direct().width, prepared.direct().height];
   let registered = writer.images.register(prepared, || writer.refs.alloc())?;
   writer
     .resources
     .register_image(&registered.name, registered.id);
 
-  if writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx)
+  if (kind == Some(crate::PdfDocumentKind::Pptx) || excel_jpeg)
     && image.crop == super::paint::ImageCrop::default()
     && image.rotation_deg == 0.0
     && !image.flip_horizontal
     && !image.flip_vertical
   {
-    // PowerPoint positions the bitmap in bottom-up PDF space. Translating the
-    // frame and then scaling in page-top space can select a different sample row.
-    use ooxmlsdk_layout::units::office_pdf_matrix_number;
+    // Office positions these bitmaps in bottom-up PDF space. Translating the
+    // frame in page-top space can select a different sample row.
+    use ooxmlsdk_layout::units::{office_pdf_matrix_number, office_raster_edges};
     let page_height = writer.page_height_pt;
+    let (left, bottom, width, height) = if excel_jpeg {
+      // Realize Excel's printer span before rounding the PDF coefficients.
+      let [left, top, right, bottom] = office_raster_edges(
+        [f64::from(image.x_pt), f64::from(image.y_pt)],
+        [f64::from(paint_width_pt), f64::from(paint_height_pt)],
+        samples,
+      );
+      (left, bottom, right - left, bottom - top)
+    } else {
+      (
+        image.x_pt,
+        image.y_pt + paint_height_pt,
+        paint_width_pt,
+        paint_height_pt,
+      )
+    };
     return write_image_in_clip(content, image, paint_width_pt, paint_height_pt, |content| {
-      let pdf_bottom = page_height - (image.y_pt + paint_height_pt);
       content
         .transform([1.0, 0.0, 0.0, -1.0, 0.0, page_height])
         .transform([
-          office_pdf_matrix_number(paint_width_pt),
+          office_pdf_matrix_number(width),
           0.0,
           0.0,
-          office_pdf_matrix_number(paint_height_pt),
-          office_pdf_matrix_number(image.x_pt),
-          office_pdf_matrix_number(pdf_bottom),
+          office_pdf_matrix_number(height),
+          office_pdf_matrix_number(left),
+          office_pdf_matrix_number(page_height - bottom),
         ])
         .x_object(Name(&registered.name));
       Ok(())
@@ -2290,6 +2439,30 @@ fn write_metafile_vector_drawing(
   content: &mut Content,
   image: &super::paint::ImageItem<'_>,
   drawing: &ooxmlsdk_layout::render::emf_wmf::MetafileVectorDrawing,
+  writer: &mut PreparedPageWriter<'_>,
+) -> Result<()> {
+  write_metafile_drawing_content(
+    content,
+    image,
+    drawing,
+    |content, picture, width, height| {
+      let registered = register_metafile_bitmap(image, picture, (width, height), writer)?;
+      paint_metafile_bitmap(content, picture, &registered, width, height);
+      Ok(())
+    },
+  )
+}
+
+fn write_metafile_drawing_content(
+  content: &mut Content,
+  image: &super::paint::ImageItem<'_>,
+  drawing: &ooxmlsdk_layout::render::emf_wmf::MetafileVectorDrawing,
+  mut paint_bitmap: impl FnMut(
+    &mut Content,
+    &emfsdk::render::MetafileBitmapPicture,
+    f32,
+    f32,
+  ) -> Result<()>,
 ) -> Result<()> {
   use ooxmlsdk_layout::render::emf_wmf::MetafileVectorDraw;
   // Reject incomplete/non-finite caller input before touching the stream.
@@ -2299,7 +2472,7 @@ fn write_metafile_vector_drawing(
         fill,
         clip,
         excluded_clip,
-      } => (&fill.subpaths, clip, excluded_clip),
+      } => (fill.subpaths.as_slice(), clip, excluded_clip),
       MetafileVectorDraw::Stroke {
         subpaths,
         width,
@@ -2307,16 +2480,16 @@ fn write_metafile_vector_drawing(
         excluded_clip,
         ..
       } => {
-        if width
-          .iter()
-          .any(|value| !value.is_finite() || *value <= 0.0)
-        {
-          return Err(PdfError::Writer(
-            "metafile vector drawing has an invalid pen width".into(),
-          ));
-        }
-        (subpaths, clip, excluded_clip)
+        validate_metafile_pen_width(*width)?;
+        (subpaths.as_slice(), clip, excluded_clip)
       }
+      MetafileVectorDraw::Curve { stroke, clip, .. } => {
+        if let Some(stroke) = stroke {
+          validate_metafile_pen_width(stroke.width)?;
+        }
+        (&[][..], clip, &None)
+      }
+      MetafileVectorDraw::Bitmap { clip, .. } => (&[][..], clip, &None),
     };
     if subpaths
       .iter()
@@ -2358,6 +2531,9 @@ fn write_metafile_vector_drawing(
             excluded_clip,
             ..
           } => (clip, excluded_clip),
+          MetafileVectorDraw::Curve { clip, .. } | MetafileVectorDraw::Bitmap { clip, .. } => {
+            (clip, &None)
+          }
         };
         content.save_state();
         if let Some(edges) = clip {
@@ -2408,6 +2584,7 @@ fn write_metafile_vector_drawing(
             color,
             width,
             line_cap,
+            dotted,
             interior_clip,
             closed,
             ..
@@ -2420,29 +2597,15 @@ fn write_metafile_vector_drawing(
               }
               .end_path();
             }
-            // A cosmetic pen is one recording-device pixel, before the two
-            // independent picture axes. Scaling the CTM retains that ellipse
-            // under anisotropic pictures; a scalar page-space width does not.
-            content
-              .transform(scale(draw_width * width[0], draw_height * width[1]))
-              .set_line_width(1.0)
-              .set_line_cap(match line_cap {
-                ooxmlsdk_layout::render::emf_wmf::MetafileVectorLineCap::Flat => {
-                  LineCapStyle::ButtCap
-                }
-                ooxmlsdk_layout::render::emf_wmf::MetafileVectorLineCap::Round => {
-                  LineCapStyle::RoundCap
-                }
-                ooxmlsdk_layout::render::emf_wmf::MetafileVectorLineCap::Square => {
-                  LineCapStyle::ProjectingSquareCap
-                }
-              })
-              .set_line_join(LineJoinStyle::RoundJoin)
-              .set_stroke_rgb(
-                f32::from(color[0]) / 255.0,
-                f32::from(color[1]) / 255.0,
-                f32::from(color[2]) / 255.0,
-              );
+            set_metafile_pen(
+              content,
+              *color,
+              *line_cap,
+              [draw_width * width[0], draw_height * width[1]],
+            );
+            if *dotted {
+              content.set_dash_pattern([1.0, 1.0], 0.0);
+            }
             if append_metafile_vector_path(
               content,
               subpaths,
@@ -2453,12 +2616,88 @@ fn write_metafile_vector_drawing(
               content.stroke();
             }
           }
+          MetafileVectorDraw::Bitmap { picture, .. } => {
+            paint_bitmap(content, picture, draw_width, draw_height)?;
+          }
+          MetafileVectorDraw::Curve {
+            path, fill, stroke, ..
+          } => {
+            if let Some(color) = fill {
+              content
+                .save_state()
+                .transform(scale(draw_width, draw_height));
+              super::direct_svg::append_tiny_path(content, path)?;
+              content
+                .set_fill_rgb(
+                  f32::from(color[0]) / 255.0,
+                  f32::from(color[1]) / 255.0,
+                  f32::from(color[2]) / 255.0,
+                )
+                .fill_nonzero()
+                .restore_state();
+            }
+            if let Some(stroke) = stroke {
+              let [x, y] = stroke.width;
+              let outline = path
+                .clone()
+                .transform(usvg::tiny_skia_path::Transform::from_scale(
+                  x.recip(),
+                  y.recip(),
+                ))
+                .ok_or_else(|| PdfError::Writer("invalid metafile curve coordinates".into()))?;
+              set_metafile_pen(
+                content,
+                stroke.color,
+                emfsdk::render::MetafileVectorLineCap::Flat,
+                [draw_width * x, draw_height * y],
+              );
+              super::direct_svg::append_tiny_path(content, &outline)?;
+              content.stroke();
+            }
+          }
         }
         content.restore_state();
       }
       Ok(())
     },
   )
+}
+
+fn validate_metafile_pen_width(width: [f32; 2]) -> Result<()> {
+  if width
+    .into_iter()
+    .any(|value| !value.is_finite() || value <= 0.0)
+  {
+    return Err(PdfError::Writer(
+      "metafile vector drawing has an invalid pen width".into(),
+    ));
+  }
+  Ok(())
+}
+
+fn set_metafile_pen(
+  content: &mut Content,
+  color: [u8; 3],
+  line_cap: emfsdk::render::MetafileVectorLineCap,
+  width: [f32; 2],
+) {
+  use emfsdk::render::MetafileVectorLineCap;
+  // A cosmetic pen is one recording-device pixel before the two independent
+  // picture axes. Scale the CTM to keep that footprint under anisotropic host transforms.
+  content
+    .transform(scale(width[0], width[1]))
+    .set_line_width(1.0)
+    .set_line_cap(match line_cap {
+      MetafileVectorLineCap::Flat => LineCapStyle::ButtCap,
+      MetafileVectorLineCap::Round => LineCapStyle::RoundCap,
+      MetafileVectorLineCap::Square => LineCapStyle::ProjectingSquareCap,
+    })
+    .set_line_join(LineJoinStyle::RoundJoin)
+    .set_stroke_rgb(
+      f32::from(color[0]) / 255.0,
+      f32::from(color[1]) / 255.0,
+      f32::from(color[2]) / 255.0,
+    );
 }
 
 fn append_metafile_vector_path(
@@ -2729,6 +2968,12 @@ fn write_prepared_text(
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
   ensure_ordinary_text_supported(text)?;
+  let baseline_device_coordinates = text
+    .item
+    .style
+    .powerpoint_device_baseline
+    .then(|| powerpoint_text_device_coordinates(text, writer))
+    .flatten();
   let portion_rotations = text
     .portions
     .iter()
@@ -2763,7 +3008,7 @@ fn write_prepared_text(
     None
   };
   let paints_glyphs =
-    !text.item.text.is_empty() && super::paint::text_has_visible_glyph_paint(&text.item.style);
+    !text.item.text.is_empty() && super::paint::text_emits_glyphs(&text.item.style);
   if text.item.text.is_empty()
     && !text.portions.iter().any(|portion| {
       portion.highlight.is_some() || portion.underline.is_some() || portion.strikethrough.is_some()
@@ -2772,8 +3017,26 @@ fn write_prepared_text(
     return Ok(());
   }
 
-  let glyph_semantic_text =
-    super::paint::prepared_pdf_semantic_text(text, writer.options.office_fixed_output_kind());
+  let office_kind = writer.options.office_fixed_output_kind();
+  let word_line = word_text_uses_fixed_output(text, writer);
+  let font_names = match (office_kind, text.item.style.pdf_font_family()) {
+    (Some(crate::PdfDocumentKind::Docx), family)
+      if (word_line && family.is_some())
+        || ooxmlsdk_layout::fonts::FontStyleRef::wordprocessingml_font_slots(&text.item.style) =>
+    {
+      // Generated Word leaders retain their own placement and use Word's
+      // resource spelling without taking a story-level family alias.
+      TextFontNames::Word(family.filter(|_| word_line))
+    }
+    (Some(crate::PdfDocumentKind::Pptx), Some(family)) => TextFontNames::PowerPoint(family),
+    (Some(crate::PdfDocumentKind::Xlsx), Some(family)) => text
+      .item
+      .style
+      .legacy_excel_header_font_name
+      .map_or(TextFontNames::Excel(family), TextFontNames::ExcelHeader),
+    _ => TextFontNames::Physical,
+  };
+  let glyph_semantic_text = super::paint::prepared_pdf_semantic_text(text, office_kind);
 
   let color = text.item.style.color;
   if paints_glyphs {
@@ -2819,13 +3082,29 @@ fn write_prepared_text(
       // Shaping can split one physical face by script or whitespace. Those
       // bookkeeping boundaries must not reset Office's PDF width accumulator.
       let word_glyph_runs = if !outlined
-        && (word_text_uses_fixed_output(text, writer) || text_uses_office_array(text, writer))
+        && !text.item.style.spreadsheet_emoji_selector_glyphs
+        && (word_line || text_uses_office_array(text, writer))
       {
         super::paint::merge_word_font_runs(variation_glyph_runs.as_ref())
       } else {
         Cow::Borrowed(variation_glyph_runs.as_ref())
       };
+      let worksheet_axis = (text.item.style.spreadsheet_emoji_selector_glyphs
+        && !outlined
+        && text.item.style.rotation_deg == 0.0
+        && horizontal_scale == 1.0
+        && writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Xlsx))
+      .then(|| {
+        common::fixed_output_device::PageCoordinates::for_standard_size(
+          writer.page_width_pt,
+          writer.page_height_pt,
+        )
+      })
+      .flatten()
+      .map(|page| page.horizontal_text_origin(portion.x_pt));
       for run in word_glyph_runs.as_ref() {
+        let replayed = worksheet_axis.map(|axis| replay_worksheet_mixed_text_run(run, axis));
+        let run = replayed.as_ref().unwrap_or(run);
         let remapped_glyphs = super::paint::remap_glyph_text_ranges(
           &run.glyphs,
           &text.item.text,
@@ -2869,9 +3148,9 @@ fn write_prepared_text(
               writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx)
             });
             let semantic_run = PreparedTextRun {
-              word_font_family: None,
-              word_font_names: false,
-              metafile_system_font: text.item.style.metafile_system_font,
+              font_names: TextFontNames::Physical,
+              metafile_font: text.item.style.metafile_font,
+              windows_vector_font: text.item.style.windows_vector_font(),
               portion,
               run,
               semantic_text: run_semantic_text,
@@ -2881,6 +3160,7 @@ fn write_prepared_text(
               color: super::paint::RgbColor { r: 0, g: 0, b: 0 },
               kind: PreparedTextRunKind::TransparentSemanticOverlay,
               device_coordinates: powerpoint_device,
+              baseline_device_coordinates: None,
               upright_run_offset_pt: 0.0,
               word_text_spacing: false,
               office_text_spacing: powerpoint_device.is_some(),
@@ -2909,21 +3189,9 @@ fn write_prepared_text(
           write_run(
             content,
             PreparedTextRun {
-              metafile_system_font: text.item.style.metafile_system_font,
-              word_font_family: word_text_uses_fixed_output(text, writer)
-                .then(|| text.item.style.pdf_font_family())
-                .flatten(),
-              // Generated Word leaders preserve their own glyph positions
-              // as Portion text. Font naming follows the Word story, not its
-              // line grouping, device widths, rotation or legacy aliases.
-              word_font_names: ooxmlsdk_layout::fonts::FontStyleRef::wordprocessingml_font_slots(
-                &text.item.style,
-              ) && matches!(
-                writer.options.images.optimization_policy,
-                PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(
-                  crate::PdfDocumentKind::Docx
-                )
-              ),
+              metafile_font: text.item.style.metafile_font,
+              windows_vector_font: text.item.style.windows_vector_font(),
+              font_names,
               portion,
               run,
               semantic_text: run_semantic_text,
@@ -2946,10 +3214,10 @@ fn write_prepared_text(
                 PreparedTextRunKind::Ordinary
               },
               device_coordinates: text_device_coordinates(text, writer),
+              baseline_device_coordinates,
               upright_run_offset_pt: text.item.style.wordprocessing_upright_run_offset_pt,
-              word_text_spacing: word_text_uses_fixed_output(text, writer)
-                || word_tab_leader_uses_fixed_output(text, writer),
-              office_text_spacing: word_text_uses_fixed_output(text, writer)
+              word_text_spacing: word_line || word_tab_leader_uses_fixed_output(text, writer),
+              office_text_spacing: word_line
                 || word_tab_leader_uses_fixed_output(text, writer)
                 || text_uses_office_array(text, writer),
               word_leader_spacing_scale: text
@@ -2981,18 +3249,29 @@ fn write_prepared_text(
     }
     if paints_portion {
       if let Some(underline) = portion.underline.as_ref() {
-        write_prepared_text_decoration(
-          content,
-          underline,
-          text.item.decoration_span_start_x_pt.is_some()
-            || text.item.style.office_text_array
-            || ooxmlsdk_layout::fonts::FontStyleRef::powerpoint_font_mode(&text.item.style)
-              == common::PowerPointFontMode::ShapeText
-            || text.item.wordprocessing_line_metrics.is_some(),
-        )?;
+        let paint = if let Some(drawingml) = text
+          .item
+          .style
+          .drawingml_underline
+          .filter(|underline| underline.is_double())
+        {
+          TextDecorationPaint::DoubleUnderline {
+            clip_bottom_pt: drawingml.clip_bottom_pt,
+          }
+        } else if text.item.decoration_span_start_x_pt.is_some()
+          || text.item.style.office_text_array
+          || ooxmlsdk_layout::fonts::FontStyleRef::powerpoint_font_mode(&text.item.style)
+            .is_shape_text()
+          || text.item.wordprocessing_line_metrics.is_some()
+        {
+          TextDecorationPaint::UnderlineBand
+        } else {
+          TextDecorationPaint::Stroke
+        };
+        write_prepared_text_decoration(content, underline, paint)?;
       }
       if let Some(strikethrough) = portion.strikethrough.as_ref() {
-        write_prepared_text_decoration(content, strikethrough, false)?;
+        write_prepared_text_decoration(content, strikethrough, TextDecorationPaint::Stroke)?;
       }
     }
     match (&portion.link, text.item.hyperlink_url.as_deref()) {
@@ -3038,9 +3317,9 @@ enum PreparedTextRunKind {
 }
 
 struct PreparedTextRun<'a> {
-  word_font_family: Option<&'a str>,
-  word_font_names: bool,
-  metafile_system_font: bool,
+  font_names: TextFontNames<'a>,
+  metafile_font: super::paint::MetafileFont,
+  windows_vector_font: Option<ooxmlsdk_fonts::WindowsVectorFont>,
   portion: &'a super::paint::PaintTextPortion,
   run: &'a super::paint::PaintGlyphFontRun,
   semantic_text: &'a str,
@@ -3050,6 +3329,7 @@ struct PreparedTextRun<'a> {
   color: super::paint::RgbColor,
   kind: PreparedTextRunKind,
   device_coordinates: Option<common::wordprocessing_device::PageCoordinates>,
+  baseline_device_coordinates: Option<common::wordprocessing_device::PageCoordinates>,
   upright_run_offset_pt: f32,
   word_text_spacing: bool,
   office_text_spacing: bool,
@@ -3079,17 +3359,27 @@ fn write_prepared_follow_path_font_run_as_text(
     text_run.horizontal_scale,
   )?;
   let mut cursor_y = text_run.portion.baseline_y;
+  let powerpoint = writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx);
   for glyph in text_run.glyphs {
     let origin_x =
       cursor_x + glyph.x_offset * text_run.run.font_size_pt * text_run.horizontal_scale;
     let origin_y = cursor_y - glyph.y_offset * text_run.run.font_size_pt;
-    let transform = super::direct_glyph::follow_path_glyph_transform(
-      warp,
-      glyph,
-      kurbo::Point::new(f64::from(origin_x), f64::from(origin_y)),
-      f64::from(glyph.x_advance * text_run.run.font_size_pt * text_run.horizontal_scale),
-      cell,
-    );
+    let powerpoint_space = powerpoint
+      && text_run
+        .semantic_text
+        .get(glyph.text_range.clone())
+        .is_some_and(|text| text.chars().all(char::is_whitespace));
+    let transform = if powerpoint_space {
+      None
+    } else {
+      super::direct_glyph::follow_path_glyph_transform(
+        warp,
+        glyph,
+        kurbo::Point::new(f64::from(origin_x), f64::from(origin_y)),
+        f64::from(glyph.x_advance * text_run.run.font_size_pt * text_run.horizontal_scale),
+        cell,
+      )
+    };
     if let Some(transform) = transform {
       // Only the source origin is needed by the font serializer. Cloning
       // the enclosing portion here would copy its complete glyph arrays for
@@ -3314,13 +3604,28 @@ fn text_uses_office_array(
   writer: &PreparedPageWriter<'_>,
 ) -> bool {
   text.item.style.office_text_array
-    && text.item.style.rotation_deg.abs() <= f32::EPSILON
-    && matches!(
-      writer.options.images.optimization_policy,
-      PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(
-        crate::PdfDocumentKind::Xlsx | crate::PdfDocumentKind::Pptx
-      )
+    && match writer.options.office_fixed_output_kind() {
+      // Excel uses the same glyph arrays for cell text and quarter-turn
+      // category captions. Keep the overflow ellipsis in its caption's run.
+      Some(crate::PdfDocumentKind::Xlsx) => true,
+      Some(crate::PdfDocumentKind::Pptx) => text.item.style.rotation_deg.abs() <= f32::EPSILON,
+      _ => false,
+    }
+}
+
+fn powerpoint_text_device_coordinates(
+  text: &super::paint::PaintText<'_>,
+  writer: &PreparedPageWriter<'_>,
+) -> Option<common::wordprocessing_device::PageCoordinates> {
+  (text.item.style.rotation_deg.abs() <= f32::EPSILON
+    && writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx))
+  .then(|| {
+    common::fixed_output_device::PageCoordinates::for_powerpoint_slide(
+      writer.page_width_pt,
+      writer.page_height_pt,
     )
+  })
+  .flatten()
 }
 
 fn text_device_coordinates(
@@ -3328,13 +3633,9 @@ fn text_device_coordinates(
   writer: &PreparedPageWriter<'_>,
 ) -> Option<common::wordprocessing_device::PageCoordinates> {
   if text.item.style.office_text_array
-    && text.item.style.rotation_deg.abs() <= f32::EPSILON
-    && writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx)
+    && let Some(device) = powerpoint_text_device_coordinates(text, writer)
   {
-    return common::fixed_output_device::PageCoordinates::for_powerpoint_slide(
-      writer.page_width_pt,
-      writer.page_height_pt,
-    );
+    return Some(device);
   }
   // Number portions share their Word line's page-space origin but retain
   // their own horizontal segmentation and font resource policy. Coordinate
@@ -3352,15 +3653,35 @@ fn text_device_coordinates(
   common::wordprocessing_device::page_coordinates(writer.page_width_pt, writer.page_height_pt)
 }
 
+fn replay_worksheet_mixed_text_run(
+  run: &super::paint::PaintGlyphFontRun,
+  axis: common::fixed_output_device::TextAxisOrigin,
+) -> super::paint::PaintGlyphFontRun {
+  // The cell origin is already positioned on the page. Replay cumulative
+  // advances from that origin so each font or punctuation portion keeps its
+  // place on the output device, including text outside the physical page.
+  let mut output = run.clone();
+  let mut next_source = f64::from(run.x_offset_pt);
+  let mut previous = axis.glyph_advance(run.x_offset_pt);
+  output.x_offset_pt = previous;
+  for glyph in &mut output.glyphs {
+    next_source += f64::from(glyph.x_advance) * f64::from(run.font_size_pt);
+    let next = axis.glyph_advance(next_source as f32);
+    glyph.x_advance = (next - previous) / run.font_size_pt;
+    previous = next;
+  }
+  output
+}
+
 fn write_prepared_font_run_as_text(
   content: &mut Content,
   text_run: PreparedTextRun<'_>,
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
   let PreparedTextRun {
-    word_font_family,
-    word_font_names,
-    metafile_system_font,
+    font_names,
+    metafile_font,
+    windows_vector_font,
     portion,
     run,
     semantic_text,
@@ -3370,6 +3691,7 @@ fn write_prepared_font_run_as_text(
     color,
     kind,
     device_coordinates,
+    baseline_device_coordinates,
     upright_run_offset_pt,
     word_text_spacing: _,
     office_text_spacing,
@@ -3394,27 +3716,40 @@ fn write_prepared_font_run_as_text(
     && glyphs
       .windows(2)
       .all(|pair| pair[0].text_range != pair[1].text_range);
+  let powerpoint = writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx);
   let handle = if kind == PreparedTextRunKind::TransparentBitmapSemanticOverlay {
     writer
       .fonts
       .register_bitmap_semantic_face(&run.font_face, office_text_spacing, || writer.refs.alloc())?
-  } else if metafile_system_font {
+  } else if metafile_font != super::paint::MetafileFont::Outline {
+    writer.fonts.register_metafile_face(
+      &run.font_face,
+      metafile_font,
+      office_text_spacing,
+      || writer.refs.alloc(),
+    )?
+  } else if let Some(font) = windows_vector_font {
     writer
       .fonts
-      .register_metafile_system_face(&run.font_face, office_text_spacing, || writer.refs.alloc())?
+      .register_windows_vector_face(&run.font_face, font, office_text_spacing, || {
+        writer.refs.alloc()
+      })?
+  } else if let Some(index) = run.font_face.powerpoint_pdf_alias
+    && powerpoint
+  {
+    writer
+      .fonts
+      .register_powerpoint_embedded_face(&run.font_face, index, || writer.refs.alloc())?
   } else {
     // PowerPoint stores integer PDF widths for both simple and CID fonts.
     // Use the same widths for TJ compensation so coincident glyphs stay at
     // one origin even in readers that round nominal widths internally.
-    let integer_widths = office_text_spacing
-      || writer.options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx);
-    writer.fonts.register_text_face(
-      &run.font_face,
-      integer_widths,
-      word_font_family,
-      word_font_names,
-      || writer.refs.alloc(),
-    )?
+    let integer_widths = office_text_spacing || powerpoint;
+    writer
+      .fonts
+      .register_text_face(&run.font_face, integer_widths, font_names, || {
+        writer.refs.alloc()
+      })?
   };
   let word_winansi_control = if word_winansi_control.is_some()
     && writer
@@ -3432,7 +3767,8 @@ fn write_prepared_font_run_as_text(
   };
   let resource_name = resource_name.to_vec();
   writer.resources.register_font(&resource_name, font_id);
-  let baseline_y = device_coordinates
+  let baseline_y = baseline_device_coordinates
+    .or(device_coordinates)
     // Word maps the record's initial origin to the PDF device once. Its
     // vertical text displacements remain in 600-DPI font coordinates.
     .map(|device| {
@@ -3464,7 +3800,7 @@ fn write_prepared_font_run_as_text(
     italic: run.font_face.synthetic_italic,
     color,
     font_size_pt: office_output_font_size_pt,
-    office_bold_width: word_fixed_output || powerpoint_fixed_output,
+    office_bold_width: writer.options.office_fixed_output_kind().is_some(),
     baseline_y,
   };
   if kind != PreparedTextRunKind::Ordinary {
@@ -3710,9 +4046,13 @@ fn write_prepared_glyph_outline_run(
     )?;
   }
 
-  let fill = options
-    .and_then(|options| options.fill.clone())
-    .unwrap_or_else(|| fallback_glyph_fill(&text.item.style));
+  let fallback;
+  let fill = if let Some(fill) = options.and_then(|options| options.fill.as_ref()) {
+    fill
+  } else {
+    fallback = fallback_glyph_fill(&text.item.style);
+    &fallback
+  };
   let paint_context = GlyphOutlinePaintContext {
     text,
     portion,
@@ -3720,7 +4060,7 @@ fn write_prepared_glyph_outline_run(
     options,
     word_gradient_path_bounds,
   };
-  write_glyph_outline_fill(content, paint_context, &path, &fill, writer)?;
+  write_glyph_outline_fill(content, paint_context, &path, fill, writer)?;
 
   if let Some(stroke) = stroke.as_ref() {
     write_glyph_outline_stroke(content, paint_context, &path, stroke, writer)?;
@@ -3732,8 +4072,11 @@ fn write_prepared_glyph_outline_run(
   let authored_outline = stroke.is_some()
     && (text.item.style.outline_color.is_some()
       || options.is_some_and(|options| options.outline_stroke.is_some()));
-  let brush_painted =
-    matches!(fill, common::Fill::Gradient(_) | common::Fill::Pattern(_)) || authored_outline;
+  let brush_painted = matches!(
+    fill,
+    common::Fill::Gradient(_) | common::Fill::Pattern(_) | common::Fill::Texture(_)
+  ) || authored_outline
+    || options.is_some_and(|options| options.image_fill.is_some());
   if !semantic_text_overlay || !powerpoint || !brush_painted {
     return Ok(semantic_text_overlay);
   }
@@ -3941,10 +4284,11 @@ fn write_glyph_outline_fill(
         true,
       )
     }
+    common::Fill::Texture(texture) => write_texture_fill(content, texture, writer, |content| {
+      append_path_commands(content, path.commands());
+    }),
     common::Fill::Theme(_) => unsupported("unresolved theme outlined glyph fills"),
-    common::Fill::Image { .. } | common::Fill::Texture(_) => {
-      unsupported("image outlined glyph fills")
-    }
+    common::Fill::Image { .. } => unsupported("unresolved image outlined glyph fills"),
   }
 }
 
@@ -4285,10 +4629,16 @@ fn write_prepared_text_highlight(
   Ok(())
 }
 
+enum TextDecorationPaint {
+  Stroke,
+  UnderlineBand,
+  DoubleUnderline { clip_bottom_pt: Option<f32> },
+}
+
 fn write_prepared_text_decoration(
   content: &mut Content,
   line: &super::paint::PaintStrokeLine,
-  filled_underline: bool,
+  paint: TextDecorationPaint,
 ) -> Result<()> {
   if ![
     line.x1_pt,
@@ -4305,37 +4655,57 @@ fn write_prepared_text_decoration(
       "text decoration contains invalid line geometry".to_string(),
     ));
   }
-  if filled_underline {
-    // Word lines (including preserved tabs) and Excel GDI cell strings export
-    // filled printer-grid bands beginning at the OpenType underline top. A
-    // centered PDF stroke covers a different row with the same nominal width.
-    let width_pt = ooxmlsdk_layout::units::quantize_points_to_office_print_grid(line.width_pt).max(
-      ooxmlsdk_layout::units::POINTS_PER_INCH / ooxmlsdk_layout::units::OFFICE_FIXED_OUTPUT_DPI,
-    );
+  if matches!(paint, TextDecorationPaint::Stroke) {
     content.save_state();
-    set_prepared_fill_rgb(content, line.color);
+    set_prepared_stroke_rgb(content, line.color);
     content
-      .rect(
-        line.x1_pt.min(line.x2_pt),
-        line.y1_pt,
-        (line.x2_pt - line.x1_pt).abs(),
-        width_pt,
-      )
-      .fill_nonzero();
-    content.restore_state();
+      .set_line_width(line.width_pt)
+      .set_line_cap(LineCapStyle::ButtCap)
+      .set_line_join(LineJoinStyle::MiterJoin)
+      .set_dash_pattern(std::iter::empty(), 0.0)
+      .move_to(line.x1_pt, line.y1_pt)
+      .line_to(line.x2_pt, line.y2_pt)
+      .stroke()
+      .restore_state();
     return Ok(());
   }
+  use ooxmlsdk_layout::units::{
+    OFFICE_FIXED_OUTPUT_DPI, POINTS_PER_INCH, quantize_points_to_office_print_grid,
+  };
+  let quantize = quantize_points_to_office_print_grid;
+  let dot_pt = POINTS_PER_INCH / OFFICE_FIXED_OUTPUT_DPI;
+  let thickness_pt = quantize(line.width_pt).max(dot_pt);
+  let start_pt = line.x1_pt.min(line.x2_pt);
+  let end_pt = line.x1_pt.max(line.x2_pt);
+  let (left_pt, right_pt, top_pt, band_pt, second_top_pt) =
+    if let TextDecorationPaint::DoubleUnderline { clip_bottom_pt } = paint {
+      // Excel uses a band of half the printer pen's dot count, rounding up.
+      // The pair extends one pen thickness on each side of the single-band top.
+      let top_pt = line.y1_pt - thickness_pt;
+      if clip_bottom_pt.is_some_and(|bottom| top_pt >= bottom) {
+        return Ok(());
+      }
+      let thickness_dots = (thickness_pt / dot_pt).round();
+      let band_pt = (thickness_dots / 2.0).ceil() * dot_pt;
+      (
+        quantize(start_pt),
+        quantize(end_pt),
+        top_pt,
+        band_pt,
+        Some(line.y1_pt + thickness_pt - band_pt),
+      )
+    } else {
+      // Word lines and Excel GDI cell strings start at the OpenType underline top.
+      (start_pt, end_pt, line.y1_pt, thickness_pt, None)
+    };
   content.save_state();
-  set_prepared_stroke_rgb(content, line.color);
-  content
-    .set_line_width(line.width_pt)
-    .set_line_cap(LineCapStyle::ButtCap)
-    .set_line_join(LineJoinStyle::MiterJoin)
-    .set_dash_pattern(std::iter::empty(), 0.0)
-    .move_to(line.x1_pt, line.y1_pt)
-    .line_to(line.x2_pt, line.y2_pt)
-    .stroke()
-    .restore_state();
+  set_prepared_fill_rgb(content, line.color);
+  let width_pt = right_pt - left_pt;
+  content.rect(left_pt, top_pt, width_pt, band_pt);
+  if let Some(second_top_pt) = second_top_pt {
+    content.rect(left_pt, second_top_pt, width_pt, band_pt);
+  }
+  content.fill_nonzero().restore_state();
   Ok(())
 }
 
@@ -5045,7 +5415,7 @@ fn direct_text_requires_glyph_outlines(style: &super::paint::TextStyle<'_>) -> b
 fn ensure_ordinary_text_supported(text: &super::paint::PaintText<'_>) -> Result<()> {
   let style = &text.item.style;
   let outlined = direct_text_requires_glyph_outlines(style);
-  let paints_glyphs = super::paint::text_has_visible_glyph_paint(style);
+  let paints_glyphs = super::paint::text_emits_glyphs(style);
   if style.hidden {
     return unsupported("hidden text painting");
   }
@@ -5582,14 +5952,9 @@ fn write_texture_fill(
   writer: &mut PreparedPageWriter<'_>,
   append_path: impl FnOnce(&mut Content),
 ) -> Result<()> {
-  let prepared = writer.image_policy.raster_direct(
-    &texture.bytes,
-    texture.content_type.as_deref(),
-    writer.options,
-    None,
-    (texture.tile_size.width.0, texture.tile_size.height.0),
-    texture.blip_compression_state,
-  )?;
+  let prepared = writer
+    .image_policy
+    .texture_direct(texture, writer.options)?;
   let pattern = writer.patterns.register_texture(
     texture,
     prepared,
@@ -5820,7 +6185,11 @@ fn write_prepared_polyline(
       content.save_state();
       set_alpha(content, writer.resources, writer.refs, None, Some(fill.a))?;
       set_fill_color(content, fill);
-      append_prepared_polyline(content, path);
+      if writer.engine_kind != common::LayoutEngineKind::Pptx
+        || !append_powerpoint_rectangle(content, path.commands, writer.page_height_pt)
+      {
+        append_prepared_polyline(content, path);
+      }
       content.fill_even_odd();
       content.restore_state();
     }
@@ -6418,7 +6787,11 @@ fn write_path_item(
       content.save_state();
       set_alpha(content, writer.resources, writer.refs, None, Some(fill.a))?;
       set_fill_color(content, fill);
-      append_path(content, path);
+      if writer.engine_kind != common::LayoutEngineKind::Pptx
+        || !append_powerpoint_rectangle(content, &path.commands, writer.page_height_pt)
+      {
+        append_path(content, path);
+      }
       content.fill_even_odd();
       content.restore_state();
     }
@@ -6439,6 +6812,27 @@ fn write_path_item(
     (None, None) => {}
   }
   Ok(())
+}
+
+fn append_powerpoint_rectangle(
+  content: &mut Content,
+  commands: &[common::PathCommand],
+  page_height: f32,
+) -> bool {
+  use ooxmlsdk_layout::units::office_pdf_matrix_number;
+  let Some(rect) = super::paint::rectangular_path_clip(commands) else {
+    return false;
+  };
+  // Office writes each rectangle operand to five significant digits in
+  // bottom-up PDF coordinates.
+  content.transform([1.0, 0.0, 0.0, -1.0, 0.0, page_height]);
+  content.rect(
+    office_pdf_matrix_number(rect.x_pt),
+    office_pdf_matrix_number(page_height - rect.y_pt - rect.height_pt),
+    office_pdf_matrix_number(rect.width_pt),
+    office_pdf_matrix_number(rect.height_pt),
+  );
+  true
 }
 
 fn append_path(content: &mut Content, path: &common::PathItem<'static>) {
@@ -8599,7 +8993,7 @@ mod tests {
       128, 128, 128, 255, 204, 204, 255, 255, 255, 255, 255, 255, // row 4
       128, 128, 128, 255, 255, 255, 255, 255, 255, 255, 255, 255, // row 5
     ];
-    let icon = missing_image_icon_for_print();
+    let icon = missing_image_icon(PdfOptimizeFor::Print);
     let direct = icon.direct();
 
     assert_eq!((direct.width, direct.height), (4, 5));
@@ -8621,7 +9015,7 @@ mod tests {
       128, 128, 128, 128, 128, 128, // row 1
       128, 128, 128, 255, 0, 0, // row 2
     ];
-    let icon = missing_image_icon_for_screen();
+    let icon = missing_image_icon(PdfOptimizeFor::Screen);
     let direct = icon.direct();
 
     assert_eq!((direct.width, direct.height), (2, 2));
@@ -9023,6 +9417,7 @@ mod tests {
           width: [0.1, 0.05],
           interior_clip: None,
           line_cap: ooxmlsdk_layout::render::emf_wmf::MetafileVectorLineCap::Square,
+          dotted: false,
           closed: false,
           clip: Some([0.25, 0.0, 0.75, 1.0]),
           excluded_clip: None,
@@ -9030,7 +9425,12 @@ mod tests {
       ],
     };
     let mut content = Content::with_settings(Settings { pretty: false });
-    write_metafile_vector_drawing(&mut content, &paint_metafile_item(), &drawing).unwrap();
+    let no_bitmaps = |_: &mut Content,
+                      _: &emfsdk::render::MetafileBitmapPicture,
+                      _: f32,
+                      _: f32| { unreachable!("vector-only fixture") };
+    write_metafile_drawing_content(&mut content, &paint_metafile_item(), &drawing, no_bitmaps)
+      .unwrap();
     let stream = String::from_utf8(content.finish().into_vec()).unwrap();
     let tokens = stream
       .split_ascii_whitespace()
@@ -9048,7 +9448,10 @@ mod tests {
     };
     width[0] = f32::NAN;
     let mut content = Content::with_settings(Settings { pretty: false });
-    assert!(write_metafile_vector_drawing(&mut content, &paint_metafile_item(), &invalid).is_err());
+    assert!(
+      write_metafile_drawing_content(&mut content, &paint_metafile_item(), &invalid, no_bitmaps)
+        .is_err()
+    );
     assert!(
       content.finish().is_empty(),
       "invalid input must not leave partial output"
@@ -11745,7 +12148,7 @@ mod tests {
       color: super::super::paint::RgbColor { r: 0, g: 0, b: 0 },
     };
     assert!(matches!(
-      write_prepared_text_decoration(&mut invalid_content, &invalid, false),
+      write_prepared_text_decoration(&mut invalid_content, &invalid, TextDecorationPaint::Stroke),
       Err(PdfError::Writer(message)) if message.contains("text decoration")
     ));
     assert!(invalid_content.finish().into_vec().is_empty());
@@ -13199,6 +13602,7 @@ mod tests {
         width: Pt(12.0),
         height: Pt(18.0),
       },
+      raster_sample_size: None,
       origin: common::Point {
         x: Pt(3.0),
         y: Pt(5.0),

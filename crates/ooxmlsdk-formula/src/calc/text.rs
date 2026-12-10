@@ -1,5 +1,21 @@
 use encoding_rs::WINDOWS_1252;
+use icu_locale::{Locale, LocaleCanonicalizer};
 use icu_properties::{CodePointMapData, props::GeneralCategory};
+
+/// Translate a computed logical value using Excel's UI language.
+pub fn office_boolean_text(ui_language: Option<&str>, value: bool) -> &'static str {
+  let mut locale = ui_language.and_then(|tag| tag.trim().replace('_', "-").parse::<Locale>().ok());
+  if let Some(locale) = &mut locale {
+    LocaleCanonicalizer::new_extended().canonicalize(locale);
+  }
+  let words = match locale.as_ref().map(|locale| locale.id.language.as_str()) {
+    Some("de") => ["FALSCH", "WAHR"],
+    Some("es") => ["FALSO", "VERDADERO"],
+    Some("fr") => ["FAUX", "VRAI"],
+    _ => ["FALSE", "TRUE"],
+  };
+  words[usize::from(value)]
+}
 
 pub fn trim_formula_text(value: &str) -> String {
   // ECMA-376 §18.17.7.329 defines space as U+0020. Tabs, line breaks and

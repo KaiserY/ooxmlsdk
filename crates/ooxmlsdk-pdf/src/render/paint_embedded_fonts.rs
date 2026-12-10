@@ -1,4 +1,4 @@
-//! Word's bitmap realization for CFF and variable font faces.
+//! Office's bitmap realization for CFF and variable font faces.
 //!
 //! The private CFF versus TrueType and bitmap-option controls distinguish this
 //! branch from ordinary font substitution. Font rasters are glyph surfaces,
@@ -28,6 +28,7 @@ const MAX_BITMAP_PIXELS: u64 = 16_777_216;
 pub(super) struct FontBitmaps {
   bitmap_missing_fonts: bool,
   variable_fonts: bool,
+  powerpoint: bool,
   kinds: HashMap<FontFaceCacheKey, BitmapFontKind>,
   instances: HashMap<(FontFaceCacheKey, u32), RasterInstance>,
 }
@@ -89,6 +90,13 @@ impl FontBitmaps {
     }
   }
 
+  pub(super) fn for_powerpoint() -> Self {
+    Self {
+      powerpoint: true,
+      ..Self::default()
+    }
+  }
+
   fn kind(&mut self, face: &FontFaceData) -> BitmapFontKind {
     *self.kinds.entry(face.cache_key()).or_insert_with(|| {
       let Ok(font) = FontRef::from_index(face.data.as_slice(), face.index) else {
@@ -122,6 +130,12 @@ impl FontBitmaps {
   }
 
   fn needs_bitmap(&mut self, text: &PaintText<'_>, run: &super::PaintGlyphFontRun) -> bool {
+    if self.powerpoint {
+      // The archival writer rasterizes private CFF faces and retains its
+      // independent searchable font. Private TrueType remains vector text.
+      return run.font_face.powerpoint_pdf_alias.is_some()
+        && matches!(self.kind(&run.font_face), BitmapFontKind::Cff { .. });
+    }
     match self.kind(&run.font_face) {
       BitmapFontKind::Ordinary => false,
       BitmapFontKind::Variable => self.variable_fonts,
@@ -153,6 +167,15 @@ impl FontBitmaps {
     for item in items {
       match item {
         PaintItem::Text(text) => {
+          if self.powerpoint
+            && !text
+              .portions
+              .iter()
+              .flat_map(|portion| portion.glyphs.iter().flatten())
+              .any(|run| run.font_face.powerpoint_pdf_alias.is_some())
+          {
+            continue;
+          }
           if let Some(realized) =
             self.realize_text(text, quality, page_width_pt, page_height_pt, metrics)
           {
@@ -195,15 +218,19 @@ impl FontBitmaps {
   ) -> Option<PaintItem<'doc>> {
     let (images, baseline, semantic_x) =
       self.images(text, quality, page_width_pt, page_height_pt)?;
-    let carrier_family = text
-      .portions
-      .iter()
-      .flat_map(|portion| portion.glyphs.iter().flatten())
-      .find_map(|run| match self.kind(&run.font_face) {
-        BitmapFontKind::Cff { carrier_family, .. } => Some(carrier_family),
-        _ => None,
-      })
-      .unwrap_or("Calibri");
+    let carrier_family = if self.powerpoint {
+      "Calibri"
+    } else {
+      text
+        .portions
+        .iter()
+        .flat_map(|portion| portion.glyphs.iter().flatten())
+        .find_map(|run| match self.kind(&run.font_face) {
+          BitmapFontKind::Cff { carrier_family, .. } => Some(carrier_family),
+          _ => None,
+        })
+        .unwrap_or("Calibri")
+    };
     let mut semantic = text.item.clone();
     semantic.x_pt = semantic_x;
     if semantic.text.starts_with(' ') {
@@ -228,6 +255,7 @@ impl FontBitmaps {
     semantic.style.opacity = 0.0;
     semantic.style.bitmap_semantic_text = true;
     semantic.style.semantic_character_advances_pt = None;
+    semantic.style.powerpoint_device_baseline |= self.powerpoint;
     // Resolve the physical replacement independently of the source's font
     // slots. Its requested PDF name remains Calibri, even where the GDI
     // charset/family mapper selected another physical face.
@@ -332,7 +360,14 @@ impl FontBitmaps {
       PdfOptimizeFor::Screen => 300.0,
       PdfOptimizeFor::Print => 600.0,
     };
-    let device = common::wordprocessing_device::page_coordinates(page_width_pt, page_height_pt)?;
+    let device = if self.powerpoint {
+      common::fixed_output_device::PageCoordinates::for_powerpoint_slide(
+        page_width_pt,
+        page_height_pt,
+      )
+    } else {
+      common::wordprocessing_device::page_coordinates(page_width_pt, page_height_pt)
+    }?;
     let mut images = Vec::new();
     let mut semantic_baseline = None;
     let mut semantic_x = None;
@@ -363,9 +398,17 @@ impl FontBitmaps {
         semantic_x.get_or_insert(origin_x);
         let upem = f32::from(font.head().ok()?.units_per_em());
         let os2 = font.os2().ok()?;
-        let ascent = f32::from(os2.us_win_ascent()) / upem;
-        let cell_height = (f32::from(os2.us_win_ascent()) + f32::from(os2.us_win_descent())) / upem;
-        // The font is selected in Word's 600-DPI reference DC. Natural
+        let ascent = f32::from(os2.us_win_ascent());
+        let cell_height = ascent + f32::from(os2.us_win_descent());
+        let scale_metric = |units: f32, em: f32| {
+          if self.powerpoint {
+            // Preserve half-dot ties in the Win cell of a private CFF face.
+            (units * em / upem).round()
+          } else {
+            (units / upem * em).round()
+          }
+        };
+        // The font is selected in the 600-DPI reference DC. Natural
         // character cells own the bitmap extent, independently of the ideal
         // advances used to position the separately rasterized glyphs.
         let printer_em = (run.font_size_pt * 600.0 / 72.0).round();
@@ -384,25 +427,34 @@ impl FontBitmaps {
             Some(total + natural.advance_width(GlyphId::new(glyph.glyph_id))?.round() as i64)
           })?
         };
-        let ascent_px = (ascent * printer_em).round() as i64;
-        let height_px = (cell_height * printer_em).round() as i64;
-        // Installed CFF portions share the completed line baseline with
-        // neighbouring vector text. The private/variable route retains its
-        // separately established source-cell metric contract.
-        let installed_cff = !variable && !run.font_face.document_embedded;
-        let source_y = common::wordprocessing_device::source_coordinate(if installed_cff {
-          text.baseline_y
+        let ascent_px = scale_metric(ascent, printer_em) as i64;
+        let height_px = scale_metric(cell_height, printer_em) as i64;
+        let (source_baseline, baseline_pt) = if self.powerpoint {
+          // The bitmap and its searchable text share the ordinary slide
+          // text origin, including its fractional source-device position.
+          let baseline = portion.baseline_y;
+          (baseline, device.map_point(0.0, baseline).1)
         } else {
-          text.item.y_pt
-        });
-        let baseline_px = source_y
-          + if installed_cff || text.item.origin_is_baseline {
-            0
+          // Installed Word CFF shares the completed line baseline with
+          // vector text. Private and variable faces can use the source cell.
+          let installed_cff = !variable && !run.font_face.document_embedded;
+          let y = if installed_cff {
+            text.baseline_y
           } else {
-            ascent_px
+            text.item.y_pt
           };
-        semantic_baseline.get_or_insert(baseline_px as f32 * 0.12);
-        let baseline_pt = device.map_device_point(0, baseline_px).1;
+          let baseline_px = common::wordprocessing_device::source_coordinate(y)
+            + if installed_cff || text.item.origin_is_baseline {
+              0
+            } else {
+              ascent_px
+            };
+          (
+            baseline_px as f32 * 0.12,
+            device.map_device_point(0, baseline_px).1,
+          )
+        };
+        semantic_baseline.get_or_insert(source_baseline);
         let ascent_pt = device.map_device_point(0, ascent_px).1;
         // MSO's bitmap allocator reserves one average glyph beyond the text.
         // Keep replay FLOAT division/multiplication before pixel truncation:
@@ -429,7 +481,7 @@ impl FontBitmaps {
           return None;
         }
         let mut alpha = vec![0; width as usize * height as usize];
-        let baseline = (ascent * ppem as f32).round();
+        let baseline = scale_metric(ascent, ppem as f32);
         let mut cursor = 0.0;
         for glyph in glyphs {
           if let Some(bitmap) = self.glyph(&run.font_face, ppem, glyph.glyph_id)? {

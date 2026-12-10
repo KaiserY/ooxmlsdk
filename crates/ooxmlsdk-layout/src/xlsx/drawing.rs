@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
+use ooxmlsdk::parts::chart_drawing_part::ChartDrawingPart;
 use ooxmlsdk::parts::chart_part::ChartPart;
 use ooxmlsdk::parts::diagram_colors_part::DiagramColorsPart;
 use ooxmlsdk::parts::diagram_data_part::DiagramDataPart;
@@ -11,6 +12,7 @@ use ooxmlsdk::parts::drawings_part::DrawingsPart;
 use ooxmlsdk::parts::extended_chart_part::ExtendedChartPart;
 use ooxmlsdk::parts::image_part::ImagePart;
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
+use ooxmlsdk::parts::web_extension_part::WebExtensionPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2008_diagram as dsp;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2012_chart_style as cs;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2014_chartex as cx;
@@ -18,6 +20,7 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_diagram as dgm;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_spreadsheet_drawing as xdr;
+use ooxmlsdk::schemas::{a14, cdr};
 use ooxmlsdk::sdk::SdkPart;
 
 use crate::common;
@@ -27,6 +30,7 @@ use crate::pptx::drawingml::color::{Color, RgbHexColor, SchemeColor};
 use crate::pptx::drawingml::shape::{FontStyleReference, ShapeStyleReference, ShapeStyleRefs};
 use crate::pptx::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
 use crate::render::chart as shared_chart;
+use crate::render::chart_user_shapes::{ChartDrawingObject, ChartShapeAnchor, anchored_objects};
 
 use super::normalize_hyperlink_target;
 
@@ -38,16 +42,32 @@ pub(crate) struct DrawingResourceCatalog {
   pub(crate) diagrams: DiagramResourceCatalog,
   pub(crate) images: usize,
   pub(crate) image_resources: HashMap<String, ImageResource>,
-  pub(crate) web_extension_fallback_images: HashMap<u32, String>,
+  pub(crate) web_extension_snapshots: HashMap<String, ImageResource>,
   pub(crate) hyperlink_targets: HashMap<String, String>,
   pub(crate) custom_xml_parts: usize,
-  pub(crate) web_extensions: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ImageResource {
   pub(crate) data: Bytes,
   pub(crate) content_type: Option<String>,
+}
+
+impl ImageResource {
+  pub(super) fn is_bitmap(&self) -> bool {
+    self.is_jpeg()
+      || matches!(
+        self.content_type.as_deref(),
+        Some("image/png" | "image/gif" | "image/bmp" | "image/x-ms-bmp" | "image/tiff")
+      )
+  }
+
+  pub(super) fn is_jpeg(&self) -> bool {
+    matches!(
+      self.content_type.as_deref(),
+      Some("image/jpeg" | "image/jpg")
+    )
+  }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +81,12 @@ pub(crate) struct DrawingAnchorModel {
   pub(crate) edit_as: Option<xdr::EditAsValues>,
   pub(crate) lock_with_sheet: bool,
   pub(crate) print_with_sheet: bool,
+}
+
+impl DrawingAnchorModel {
+  pub(crate) fn prints_with_sheet(&self) -> bool {
+    self.print_with_sheet && !self.object.hidden
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +118,8 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) hyperlink_invalid_url: Option<String>,
   pub(crate) hyperlink_action: Option<String>,
   pub(crate) graphic_uri: Option<String>,
+  pub(crate) camera_tool: Option<a14::CameraTool>,
+  pub(crate) diagram_relationships: Option<Box<dgm::RelationshipIds>>,
   pub(crate) text: String,
   pub(crate) text_paragraphs: Vec<DrawingTextParagraphModel>,
   pub(crate) text_font_size_points100: Option<i32>,
@@ -103,11 +131,13 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) text_italic: Option<bool>,
   pub(crate) text_alignment: Option<a::TextAlignmentTypeValues>,
   pub(crate) text_anchor: Option<a::TextAnchoringTypeValues>,
+  pub(crate) text_anchor_center: bool,
   pub(crate) text_vertical: Option<a::TextVerticalValues>,
   pub(crate) text_rotation_deg: f32,
   pub(crate) text_upright: bool,
   pub(crate) text_word_wrap: bool,
-  pub(crate) text_warp: Option<Box<a::PresetTextWarp>>,
+  pub(crate) text_box: bool,
+  pub(crate) text_body_properties: Option<Box<a::BodyProperties>>,
   pub(crate) text_left_inset_emu: Option<i64>,
   pub(crate) text_top_inset_emu: Option<i64>,
   pub(crate) text_right_inset_emu: Option<i64>,
@@ -152,7 +182,7 @@ pub(crate) struct DrawingTextParagraphModel {
   pub(crate) right_margin_emu: Option<i32>,
   pub(crate) indent_emu: Option<i32>,
   pub(crate) auto_number: Option<DrawingTextAutoNumberModel>,
-  pub(crate) empty_line_font_size_points100: Option<i32>,
+  pub(crate) end_run_properties: Option<Box<a::EndParagraphRunProperties>>,
   pub(crate) list_default_run_properties: Option<Box<a::DefaultRunProperties>>,
   pub(crate) level_default_run_properties: Option<Box<a::DefaultRunProperties>>,
   pub(crate) paragraph_default_run_properties: Option<Box<a::DefaultRunProperties>>,
@@ -168,6 +198,7 @@ pub(crate) struct DrawingTextAutoNumberModel {
 pub(crate) struct DrawingTextRunModel {
   pub(crate) text: String,
   pub(crate) run_properties: Option<Box<a::RunProperties>>,
+  pub(crate) math_source: Option<Box<a14::TextMath>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -225,14 +256,22 @@ pub(crate) struct ChartResourceCatalog {
   pub(crate) chartex_data_sets: usize,
   pub(crate) chartex_series: usize,
   pub(crate) has_chart_drawing: bool,
+  pub(crate) user_shapes: Option<Box<ChartUserDrawing>>,
   pub(crate) has_embedded_package: bool,
   pub(crate) images: usize,
   pub(crate) has_theme_override: bool,
   pub(crate) image_resources: HashMap<String, ImageResource>,
   pub(crate) theme_color_scheme: Option<ThemeColorScheme>,
   pub(crate) theme_format_scheme: Option<ThemeFormatScheme>,
+  pub(crate) radar_value_axis_font_size: Option<i32>,
   pub(crate) styles: usize,
   pub(crate) color_styles: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChartUserDrawing {
+  pub(crate) anchors: Vec<(ChartShapeAnchor, DrawingObjectModel)>,
+  pub(crate) resources: DrawingResourceCatalog,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -258,7 +297,7 @@ pub(crate) struct DiagramDataCatalog {
   pub(crate) background: bool,
   pub(crate) whole: bool,
   pub(crate) extension_markers: usize,
-  pub(crate) images: usize,
+  pub(crate) image_resources: HashMap<String, ImageResource>,
   pub(crate) slides: usize,
   pub(crate) worksheets: usize,
   pub(crate) text_len: usize,
@@ -266,6 +305,7 @@ pub(crate) struct DiagramDataCatalog {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiagramLayoutCatalog {
+  pub(crate) relationship_id: Option<String>,
   pub(crate) layout: Option<Box<dgm::LayoutDefinition>>,
   pub(crate) titles: usize,
   pub(crate) descriptions: usize,
@@ -289,6 +329,7 @@ pub(crate) struct DiagramLayoutCatalog {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiagramStyleCatalog {
+  pub(crate) relationship_id: Option<String>,
   pub(crate) style: Option<Box<dgm::StyleDefinition>>,
   pub(crate) titles: usize,
   pub(crate) descriptions: usize,
@@ -301,6 +342,7 @@ pub(crate) struct DiagramStyleCatalog {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DiagramColorCatalog {
+  pub(crate) relationship_id: Option<String>,
   pub(crate) colors: Option<Box<dgm::ColorsDefinition>>,
   pub(crate) titles: usize,
   pub(crate) descriptions: usize,
@@ -325,6 +367,27 @@ pub(crate) struct DiagramDrawingCatalog {
 }
 
 impl DrawingResourceCatalog {
+  pub(super) fn image_for_anchor(&self, anchor: &DrawingAnchorModel) -> Option<&ImageResource> {
+    self
+      .image_resources
+      .get(anchor.object.relationship_id.as_deref()?)
+  }
+
+  pub(crate) fn chart_for_anchor(
+    &self,
+    anchor: &DrawingAnchorModel,
+  ) -> Option<&ChartResourceCatalog> {
+    if anchor.object.kind != DrawingObjectKind::GraphicFrame {
+      return None;
+    }
+    let relationship_id = anchor.object.relationship_id.as_deref()?;
+    self
+      .charts
+      .iter()
+      .chain(&self.extended_charts)
+      .find(|chart| chart.relationship_id.as_deref() == Some(relationship_id))
+  }
+
   pub(crate) fn from_part(
     package: &SpreadsheetDocument,
     part: &DrawingsPart,
@@ -348,8 +411,7 @@ impl DrawingResourceCatalog {
       .collect::<Vec<_>>();
     let diagrams = DiagramResourceCatalog::from_part(package, part)?;
     let image_resources = collect_image_resources(package, part);
-    let web_extension_fallback_images =
-      collect_web_extension_fallback_images(&anchors, &image_resources);
+    let web_extension_snapshots = collect_web_extension_snapshots(package, part);
     let hyperlink_targets = collect_hyperlink_targets(package, part);
     let images = image_resources.len();
     Ok(Self {
@@ -374,10 +436,9 @@ impl DrawingResourceCatalog {
       diagrams,
       images,
       image_resources,
-      web_extension_fallback_images,
+      web_extension_snapshots,
       hyperlink_targets,
       custom_xml_parts: part.custom_xml_parts(package).count(),
-      web_extensions: part.web_extension_parts(package).count(),
     })
   }
 }
@@ -390,61 +451,25 @@ pub(crate) fn is_web_extension_graphic_frame(object: &DrawingObjectModel) -> boo
     && object.graphic_uri.as_deref() == Some(WEB_EXTENSION_GRAPHIC_URI)
 }
 
-fn collect_web_extension_fallback_images(
-  anchors: &[DrawingAnchorModel],
-  image_resources: &HashMap<String, ImageResource>,
-) -> HashMap<u32, String> {
-  let mut referenced_images = std::collections::HashSet::new();
-  for anchor in anchors {
-    collect_object_image_relationships(&anchor.object, image_resources, &mut referenced_images);
-  }
-  let mut fallback_ids = image_resources
-    .keys()
-    .filter(|relationship_id| !referenced_images.contains(*relationship_id))
-    .cloned()
-    .collect::<Vec<_>>();
-  fallback_ids.sort_by(|left, right| {
-    let left_number = left
-      .strip_prefix("rId")
-      .and_then(|suffix| suffix.parse::<u32>().ok());
-    let right_number = right
-      .strip_prefix("rId")
-      .and_then(|suffix| suffix.parse::<u32>().ok());
-    left_number.cmp(&right_number).then_with(|| left.cmp(right))
-  });
-  let web_extension_ids = anchors
-    .iter()
-    .filter_map(|anchor| {
-      is_web_extension_graphic_frame(&anchor.object)
-        .then_some(anchor.object.id)
-        .flatten()
+fn collect_web_extension_snapshots(
+  package: &SpreadsheetDocument,
+  part: &DrawingsPart,
+) -> HashMap<String, ImageResource> {
+  part
+    .related_parts_of_type::<_, WebExtensionPart>(package)
+    .filter_map(|related| {
+      let extension = related.part();
+      let snapshot = extension.root_element(package).ok()?.snapshot.as_deref()?;
+      let id = snapshot.embed.as_deref().or(snapshot.link.as_deref())?;
+      let image = extension
+        .related_parts_of_type::<_, ImagePart>(package)
+        .find(|image| image.relationship_id() == id)?;
+      Some((
+        related.relationship_id().to_string(),
+        image_resource(package, image.part())?,
+      ))
     })
-    .collect::<Vec<_>>();
-
-  // Open XML SDK's WebExtension fixture generator emits one fallback `xdr:pic`
-  // image relationship for each `we:webextensionref`. MCE correctly promotes
-  // the supported graphic-frame branch for Microsoft 365, leaving those image
-  // relationships otherwise unreferenced. Only pair them when the one-to-one
-  // invariant holds, so unrelated orphaned package data cannot become visible.
-  if web_extension_ids.len() != fallback_ids.len() {
-    return HashMap::new();
-  }
-  web_extension_ids.into_iter().zip(fallback_ids).collect()
-}
-
-fn collect_object_image_relationships(
-  object: &DrawingObjectModel,
-  image_resources: &HashMap<String, ImageResource>,
-  referenced: &mut std::collections::HashSet<String>,
-) {
-  if let Some(relationship_id) = object.relationship_id.as_ref()
-    && image_resources.contains_key(relationship_id)
-  {
-    referenced.insert(relationship_id.clone());
-  }
-  for child in &object.children {
-    collect_object_image_relationships(child, image_resources, referenced);
-  }
+    .collect()
 }
 
 fn collect_image_resources<P>(
@@ -459,21 +484,22 @@ where
     .filter_map(|related_part| {
       Some((
         related_part.relationship_id().to_string(),
-        ImageResource {
-          data: related_part.part().try_data_bytes(package).ok()?,
-          content_type: related_part
-            .part()
-            .content_type(package)
-            .map(str::to_string),
-        },
+        image_resource(package, related_part.part())?,
       ))
     })
     .collect()
 }
 
+fn image_resource(package: &SpreadsheetDocument, part: &ImagePart) -> Option<ImageResource> {
+  Some(ImageResource {
+    data: part.try_data_bytes(package).ok()?,
+    content_type: part.content_type(package).map(str::to_string),
+  })
+}
+
 fn collect_hyperlink_targets(
   package: &SpreadsheetDocument,
-  part: &DrawingsPart,
+  part: &impl SdkPart,
 ) -> HashMap<String, String> {
   part
     .hyperlink_relationships(package)
@@ -596,7 +622,80 @@ impl DrawingMarkerModel {
   }
 }
 
+pub(super) fn excel_unrotated_anchor_rect(
+  (x, y, width, height): (f32, f32, f32, f32),
+  rotation_deg: f32,
+) -> (f32, f32, f32, f32) {
+  // Worksheet and chart drawings store the center and dimensions of the
+  // quarter-turned rectangle when the angle is closer to vertical. Restore
+  // its local dimensions before applying the full DrawingML rotation.
+  let rotation_deg = rotation_deg.rem_euclid(360.0);
+  if (45.0..135.0).contains(&rotation_deg) || (225.0..315.0).contains(&rotation_deg) {
+    let center_x = x + width / 2.0;
+    let center_y = y + height / 2.0;
+    (
+      center_x - height / 2.0,
+      center_y - width / 2.0,
+      height,
+      width,
+    )
+  } else {
+    (x, y, width, height)
+  }
+}
+
 impl DrawingObjectModel {
+  pub(super) fn text_warp(&self) -> Option<&a::PresetTextWarp> {
+    self
+      .text_body_properties
+      .as_deref()?
+      .preset_text_warp
+      .as_deref()
+      .filter(|warp| warp.preset != a::TextShapeValues::TextNoShape)
+  }
+
+  pub(super) fn text_camera(&self) -> Option<(&a::Scene3DType, Option<&a::Shape3DType>)> {
+    let body = self.text_body_properties.as_deref()?;
+    let scene = body.scene3_d_type.as_deref()?;
+    // ECMA-376 §20.1.5.8 keeps flatTx in the text plane even if bodyPr
+    // contains a rotated camera.
+    let shape = match &body.body_properties_choice2 {
+      Some(a::BodyPropertiesChoice2::FlatText(_)) => return None,
+      Some(a::BodyPropertiesChoice2::Shape3DType(shape)) => Some(shape.as_ref()),
+      None => None,
+    };
+    crate::pptx::effective_text_3d(body).then_some((scene, shape))
+  }
+
+  pub(super) fn projected_drawing_bounds(
+    &self,
+    rect: super::worksheet::CellRect,
+  ) -> Option<super::worksheet::CellRect> {
+    let (scene, shape) = if self.kind == DrawingObjectKind::Picture {
+      (self.scene3d.as_deref()?, self.shape3d.as_deref())
+    } else {
+      self.text_camera()?
+    };
+    let camera = common::drawingml_3d::powerpoint_fixed_output_camera_projection(
+      scene,
+      self.rotation_deg,
+      rect.width_pt,
+      rect.height_pt,
+    );
+    let bounds = common::drawingml_3d::projected_output_bounds(
+      camera,
+      shape.unwrap_or(&a::Shape3DType::default()),
+      rect.width_pt,
+      rect.height_pt,
+    );
+    Some(super::worksheet::CellRect {
+      x_pt: rect.x_pt + bounds.left_pt,
+      y_pt: rect.y_pt + bounds.top_pt,
+      width_pt: bounds.right_pt - bounds.left_pt,
+      height_pt: bounds.bottom_pt - bounds.top_pt,
+    })
+  }
+
   fn from_two_cell_choice(choice: &xdr::TwoCellAnchorChoice) -> Self {
     match choice {
       xdr::TwoCellAnchorChoice::Shape(shape) => Self::from_shape(shape),
@@ -640,10 +739,118 @@ impl DrawingObjectModel {
     }
   }
 
+  fn worksheet_chart_shape(shape: &cdr::Shape) -> xdr::Shape {
+    let properties = &shape
+      .non_visual_shape_properties
+      .non_visual_drawing_properties;
+    xdr::Shape {
+      non_visual_shape_properties: Box::new(xdr::NonVisualShapeProperties {
+        non_visual_drawing_properties: Box::new(worksheet_chart_non_visual(properties)),
+        ..Default::default()
+      }),
+      shape_properties: Box::new(worksheet_chart_shape_properties(&shape.shape_properties)),
+      shape_style: shape.style.as_deref().map(worksheet_chart_shape_style),
+      text_body: shape.text_body.as_ref().map(|text| {
+        Box::new(xdr::TextBody {
+          body_properties: text.body_properties.clone(),
+          list_style: text.list_style.clone(),
+          paragraph: text.paragraph.clone(),
+        })
+      }),
+      ..Default::default()
+    }
+  }
+
+  fn worksheet_chart_picture(picture: &cdr::Picture) -> xdr::Picture {
+    let fill = &picture.blip_fill;
+    xdr::Picture {
+      r#macro: picture.r#macro.clone(),
+      non_visual_picture_properties: Box::new(xdr::NonVisualPictureProperties {
+        non_visual_drawing_properties: Box::new(worksheet_chart_non_visual(
+          &picture
+            .non_visual_picture_properties
+            .non_visual_drawing_properties,
+        )),
+        ..Default::default()
+      }),
+      blip_fill: Some(Box::new(xdr::BlipFill {
+        rotate_with_shape: None,
+        blip: fill.blip.clone(),
+        source_rectangle: fill.source_rectangle.clone(),
+        blip_fill_choice: fill.blip_fill_choice.as_ref().map(|mode| match mode {
+          cdr::BlipFillChoice::Tile(tile) => xdr::BlipFillChoice::Tile(tile.clone()),
+          cdr::BlipFillChoice::Stretch(stretch) => xdr::BlipFillChoice::Stretch(stretch.clone()),
+        }),
+      })),
+      shape_properties: Box::new(worksheet_chart_shape_properties(&picture.shape_properties)),
+      shape_style: picture.style.as_deref().map(worksheet_chart_shape_style),
+      ..Default::default()
+    }
+  }
+
+  fn worksheet_chart_group(group: &cdr::GroupShape) -> xdr::GroupShape {
+    let properties = &group
+      .non_visual_group_shape_properties
+      .non_visual_drawing_properties;
+    let source = &group.group_shape_properties;
+    xdr::GroupShape {
+      non_visual_group_shape_properties: Box::new(xdr::NonVisualGroupShapeProperties {
+        non_visual_drawing_properties: Box::new(worksheet_chart_non_visual(properties)),
+        ..Default::default()
+      }),
+      group_shape_properties: Box::new(xdr::GroupShapeProperties {
+        transform_group: source.transform_group.clone(),
+        group_shape_properties_choice1: source.group_shape_properties_choice1.as_ref().map(
+          |fill| {
+            use cdr::GroupShapePropertiesChoice as From;
+            use xdr::GroupShapePropertiesChoice as To;
+            match fill {
+              From::NoFill(fill) => To::NoFill(fill.clone()),
+              From::SolidFill(fill) => To::SolidFill(fill.clone()),
+              From::GradientFill(fill) => To::GradientFill(fill.clone()),
+              From::BlipFill(fill) => To::BlipFill(fill.clone()),
+              From::PatternFill(fill) => To::PatternFill(fill.clone()),
+              From::GroupFill => To::GroupFill,
+            }
+          },
+        ),
+        group_shape_properties_choice2: source.group_shape_properties_choice2.as_ref().map(
+          |effects| match effects {
+            cdr::GroupShapePropertiesChoice2::EffectList(list) => {
+              xdr::GroupShapePropertiesChoice2::EffectList(list.clone())
+            }
+            cdr::GroupShapePropertiesChoice2::EffectDag(dag) => {
+              xdr::GroupShapePropertiesChoice2::EffectDag(dag.clone())
+            }
+          },
+        ),
+        scene3_d_type: source.scene3_d_type.clone(),
+        ..Default::default()
+      }),
+      group_shape_choice: group
+        .group_shape_choice
+        .iter()
+        .filter_map(|child| match child {
+          cdr::GroupShapeChoice::Shape(shape) => Some(xdr::GroupShapeChoice::Shape(Box::new(
+            Self::worksheet_chart_shape(shape),
+          ))),
+          cdr::GroupShapeChoice::GroupShape(group) => Some(xdr::GroupShapeChoice::GroupShape(
+            Box::new(Self::worksheet_chart_group(group)),
+          )),
+          cdr::GroupShapeChoice::Picture(picture) => Some(xdr::GroupShapeChoice::Picture(
+            Box::new(Self::worksheet_chart_picture(picture)),
+          )),
+          _ => None,
+        })
+        .collect(),
+    }
+  }
+
   fn from_shape(shape: &xdr::Shape) -> Self {
     let properties = &shape
       .non_visual_shape_properties
       .non_visual_drawing_properties;
+    let blip_fill = shape_blip_fill(&shape.shape_properties);
     Self {
       kind: DrawingObjectKind::Shape,
       id: Some(properties.id),
@@ -651,7 +858,7 @@ impl DrawingObjectModel {
       description: properties.description.clone(),
       hidden: properties.hidden.is_some_and(|value| value.as_bool()),
       macro_name: shape.r#macro.clone(),
-      relationship_id: shape_blip_fill(&shape.shape_properties)
+      relationship_id: blip_fill
         .and_then(|fill| fill.blip.as_deref())
         .and_then(blip_relationship_id),
       hyperlink_relationship_id: hyperlink_relationship_id(
@@ -660,6 +867,8 @@ impl DrawingObjectModel {
       hyperlink_invalid_url: hyperlink_invalid_url(properties.hyperlink_on_click.as_deref()),
       hyperlink_action: hyperlink_action(properties.hyperlink_on_click.as_deref()),
       graphic_uri: None,
+      camera_tool: None,
+      diagram_relationships: None,
       text: shape
         .text_body
         .as_deref()
@@ -704,6 +913,12 @@ impl DrawingObjectModel {
         .text_body
         .as_deref()
         .and_then(|text_body| text_body.body_properties.anchor),
+      text_anchor_center: shape.text_body.as_deref().is_some_and(|text_body| {
+        text_body
+          .body_properties
+          .anchor_center
+          .is_some_and(bool::from)
+      }),
       text_vertical: shape
         .text_body
         .as_deref()
@@ -726,11 +941,15 @@ impl DrawingObjectModel {
           .wrap
           .is_none_or(|wrap| wrap == a::TextWrappingValues::Square)
       }),
-      text_warp: shape
+      text_box: shape
+        .non_visual_shape_properties
+        .non_visual_shape_drawing_properties
+        .text_box
+        .is_some_and(bool::from),
+      text_body_properties: shape
         .text_body
-        .as_deref()
-        .and_then(|text_body| text_body.body_properties.preset_text_warp.clone())
-        .filter(|warp| warp.preset != a::TextShapeValues::TextNoShape),
+        .as_ref()
+        .map(|body| body.body_properties.clone()),
       text_left_inset_emu: shape.text_body.as_deref().map(|text_body| {
         text_body
           .body_properties
@@ -763,7 +982,7 @@ impl DrawingObjectModel {
       fill_color: shape_fill_color(&shape.shape_properties),
       fill_pattern: shape_fill_pattern(&shape.shape_properties),
       fill_gradient: shape_fill_gradient(&shape.shape_properties),
-      no_fill: shape_no_fill(&shape.shape_properties),
+      no_fill: blip_fill.is_some() || shape_no_fill(&shape.shape_properties),
       use_group_fill: shape_uses_group_fill(&shape.shape_properties),
       line_color: shape_line_color(&shape.shape_properties),
       line_pattern: shape_line_pattern(&shape.shape_properties),
@@ -773,20 +992,10 @@ impl DrawingObjectModel {
       rotation_deg: transform_rotation_deg(shape.shape_properties.transform2_d.as_deref()),
       flip_horizontal: transform_flip_horizontal(shape.shape_properties.transform2_d.as_deref()),
       flip_vertical: transform_flip_vertical(shape.shape_properties.transform2_d.as_deref()),
-      image_crop: shape_blip_fill(&shape.shape_properties)
-        .map(drawingml_blip_crop)
-        .unwrap_or_default(),
-      image_tile: shape_blip_fill(&shape.shape_properties).and_then(shape_blip_tile),
-      image_rotate_with_shape: shape_blip_fill(&shape.shape_properties).is_some_and(|fill| {
-        fill
-          .rotate_with_shape
-          .as_ref()
-          .is_some_and(|value| value.as_bool())
-      }),
-      image_effects: shape_blip_fill(&shape.shape_properties)
-        .and_then(|fill| fill.blip.as_deref())
-        .map(|blip| blip.blip_choice.clone())
-        .unwrap_or_default(),
+      image_crop: blip_fill.map(drawingml_blip_crop).unwrap_or_default(),
+      image_tile: blip_fill.and_then(shape_blip_tile),
+      image_rotate_with_shape: blip_fill.is_some_and(shape_blip_rotates),
+      image_effects: shape_blip_effects(blip_fill),
       shape_effects: xdr_shape_effects(&shape.shape_properties),
       scene3d: shape.shape_properties.scene3_d_type.clone(),
       shape3d: shape.shape_properties.shape3_d_type.clone(),
@@ -803,6 +1012,7 @@ impl DrawingObjectModel {
     let properties = &group
       .non_visual_group_shape_properties
       .non_visual_drawing_properties;
+    let blip_fill = group_blip_fill(&group.group_shape_properties);
     Self {
       kind: DrawingObjectKind::GroupShape,
       id: Some(properties.id),
@@ -810,13 +1020,17 @@ impl DrawingObjectModel {
       description: properties.description.clone(),
       hidden: properties.hidden.is_some_and(|value| value.as_bool()),
       macro_name: None,
-      relationship_id: None,
+      relationship_id: blip_fill
+        .and_then(|fill| fill.blip.as_deref())
+        .and_then(blip_relationship_id),
       hyperlink_relationship_id: hyperlink_relationship_id(
         properties.hyperlink_on_click.as_deref(),
       ),
       hyperlink_invalid_url: hyperlink_invalid_url(properties.hyperlink_on_click.as_deref()),
       hyperlink_action: hyperlink_action(properties.hyperlink_on_click.as_deref()),
       graphic_uri: None,
+      camera_tool: None,
+      diagram_relationships: None,
       text: group_shape_text(group),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
@@ -828,6 +1042,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -836,7 +1051,8 @@ impl DrawingObjectModel {
       text_rotation_deg: 0.0,
       text_upright: false,
       text_word_wrap: false,
-      text_warp: None,
+      text_box: false,
+      text_body_properties: None,
       text_len: group_shape_text_len(group),
       child_objects: group.group_shape_choice.len(),
       has_style: false,
@@ -872,10 +1088,10 @@ impl DrawingObjectModel {
         .and_then(|transform| transform.vertical_flip)
         .map(bool::from)
         .unwrap_or(false),
-      image_crop: ImageCrop::default(),
-      image_tile: None,
-      image_rotate_with_shape: false,
-      image_effects: Vec::new(),
+      image_crop: blip_fill.map(drawingml_blip_crop).unwrap_or_default(),
+      image_tile: blip_fill.and_then(shape_blip_tile),
+      image_rotate_with_shape: blip_fill.is_some_and(shape_blip_rotates),
+      image_effects: shape_blip_effects(blip_fill),
       shape_effects: group
         .group_shape_properties
         .group_shape_properties_choice2
@@ -944,6 +1160,16 @@ impl DrawingObjectModel {
       hyperlink_invalid_url: hyperlink_invalid_url(properties.hyperlink_on_click.as_deref()),
       hyperlink_action: hyperlink_action(properties.hyperlink_on_click.as_deref()),
       graphic_uri: Some(frame.graphic.graphic_data.uri.clone()),
+      camera_tool: None,
+      diagram_relationships: frame
+        .graphic
+        .graphic_data
+        .graphic_data_choice
+        .iter()
+        .find_map(|choice| match choice {
+          a::GraphicDataChoice::RelationshipIds(relationships) => Some(relationships.clone()),
+          _ => None,
+        }),
       text: String::new(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
@@ -955,6 +1181,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -963,7 +1190,8 @@ impl DrawingObjectModel {
       text_rotation_deg: 0.0,
       text_upright: false,
       text_word_wrap: false,
-      text_warp: None,
+      text_box: false,
+      text_body_properties: None,
       child_objects: frame.graphic.graphic_data.graphic_data_choice.len(),
       has_style: false,
       shape_style_refs: None,
@@ -1037,6 +1265,8 @@ impl DrawingObjectModel {
       hyperlink_invalid_url: hyperlink_invalid_url(properties.hyperlink_on_click.as_deref()),
       hyperlink_action: hyperlink_action(properties.hyperlink_on_click.as_deref()),
       graphic_uri: None,
+      camera_tool: None,
+      diagram_relationships: None,
       text: String::new(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
@@ -1048,6 +1278,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -1056,7 +1287,8 @@ impl DrawingObjectModel {
       text_rotation_deg: 0.0,
       text_upright: false,
       text_word_wrap: false,
-      text_warp: None,
+      text_box: false,
+      text_body_properties: None,
       child_objects: 0,
       has_style: shape.shape_style.is_some(),
       shape_style_refs: shape.shape_style.as_deref().map(xdr_shape_style_refs),
@@ -1122,6 +1354,28 @@ impl DrawingObjectModel {
       hyperlink_invalid_url: hyperlink_invalid_url(properties.hyperlink_on_click.as_deref()),
       hyperlink_action: hyperlink_action(properties.hyperlink_on_click.as_deref()),
       graphic_uri: None,
+      camera_tool: picture
+        .non_visual_picture_properties
+        .non_visual_picture_drawing_properties
+        .non_visual_picture_properties_extension_list
+        .as_ref()
+        .and_then(|list| {
+          list
+            .non_visual_picture_properties_extension
+            .iter()
+            .find_map(|extension| {
+              match extension
+                .non_visual_picture_properties_extension_choice
+                .as_ref()?
+              {
+                a::NonVisualPicturePropertiesExtensionChoice::CameraTool(camera) => {
+                  Some(camera.clone())
+                }
+                _ => None,
+              }
+            })
+        }),
+      diagram_relationships: None,
       text: String::new(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
@@ -1133,6 +1387,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -1141,14 +1396,15 @@ impl DrawingObjectModel {
       text_rotation_deg: 0.0,
       text_upright: false,
       text_word_wrap: false,
-      text_warp: None,
+      text_box: false,
+      text_body_properties: None,
       child_objects: 0,
       has_style: picture.shape_style.is_some(),
       shape_style_refs: picture.shape_style.as_deref().map(xdr_shape_style_refs),
-      fill_color: None,
-      fill_pattern: None,
-      fill_gradient: None,
-      no_fill: false,
+      fill_color: shape_fill_color(&picture.shape_properties),
+      fill_pattern: shape_fill_pattern(&picture.shape_properties),
+      fill_gradient: shape_fill_gradient(&picture.shape_properties),
+      no_fill: shape_no_fill(&picture.shape_properties),
       use_group_fill: false,
       line_color: shape_line_color(&picture.shape_properties),
       line_pattern: shape_line_pattern(&picture.shape_properties),
@@ -1206,6 +1462,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -1231,6 +1488,8 @@ impl DrawingObjectModel {
       hyperlink_invalid_url: None,
       hyperlink_action: None,
       graphic_uri: None,
+      camera_tool: None,
+      diagram_relationships: None,
       text: String::new(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
@@ -1242,6 +1501,7 @@ impl DrawingObjectModel {
       text_italic: None,
       text_alignment: None,
       text_anchor: None,
+      text_anchor_center: false,
       text_left_inset_emu: None,
       text_top_inset_emu: None,
       text_right_inset_emu: None,
@@ -1250,7 +1510,8 @@ impl DrawingObjectModel {
       text_rotation_deg: 0.0,
       text_upright: false,
       text_word_wrap: false,
-      text_warp: None,
+      text_box: false,
+      text_body_properties: None,
       child_objects: 0,
       has_style: false,
       shape_style_refs: None,
@@ -1295,6 +1556,79 @@ impl DrawingObjectModel {
   }
 }
 
+fn worksheet_chart_non_visual(
+  properties: &cdr::NonVisualDrawingProperties,
+) -> xdr::NonVisualDrawingProperties {
+  xdr::NonVisualDrawingProperties {
+    id: properties.id,
+    name: properties.name.clone(),
+    description: properties.description.clone(),
+    hidden: properties.hidden,
+    hyperlink_on_click: properties.hyperlink_on_click.clone(),
+    ..Default::default()
+  }
+}
+
+fn worksheet_chart_shape_properties(source: &cdr::ShapeProperties) -> xdr::ShapeProperties {
+  xdr::ShapeProperties {
+    transform2_d: source.transform2_d.clone(),
+    shape_properties_choice1: source.shape_properties_choice1.as_ref().map(
+      |geometry| match geometry {
+        cdr::ShapePropertiesChoice::CustomGeometry(geometry) => {
+          xdr::ShapePropertiesChoice::CustomGeometry(geometry.clone())
+        }
+        cdr::ShapePropertiesChoice::PresetGeometry(geometry) => {
+          xdr::ShapePropertiesChoice::PresetGeometry(geometry.clone())
+        }
+      },
+    ),
+    shape_properties_choice2: source
+      .shape_properties_choice2
+      .as_ref()
+      .map(|fill| match fill {
+        cdr::ShapePropertiesChoice2::NoFill(fill) => {
+          xdr::ShapePropertiesChoice2::NoFill(fill.clone())
+        }
+        cdr::ShapePropertiesChoice2::SolidFill(fill) => {
+          xdr::ShapePropertiesChoice2::SolidFill(fill.clone())
+        }
+        cdr::ShapePropertiesChoice2::GradientFill(fill) => {
+          xdr::ShapePropertiesChoice2::GradientFill(fill.clone())
+        }
+        cdr::ShapePropertiesChoice2::BlipFill(fill) => {
+          xdr::ShapePropertiesChoice2::BlipFill(fill.clone())
+        }
+        cdr::ShapePropertiesChoice2::PatternFill(fill) => {
+          xdr::ShapePropertiesChoice2::PatternFill(fill.clone())
+        }
+        cdr::ShapePropertiesChoice2::GroupFill => xdr::ShapePropertiesChoice2::GroupFill,
+      }),
+    outline: source.outline.clone(),
+    shape_properties_choice3: source.shape_properties_choice3.as_ref().map(
+      |effects| match effects {
+        cdr::ShapePropertiesChoice3::EffectList(effects) => {
+          xdr::ShapePropertiesChoice3::EffectList(effects.clone())
+        }
+        cdr::ShapePropertiesChoice3::EffectDag(effects) => {
+          xdr::ShapePropertiesChoice3::EffectDag(effects.clone())
+        }
+      },
+    ),
+    scene3_d_type: source.scene3_d_type.clone(),
+    shape3_d_type: source.shape3_d_type.clone(),
+    ..Default::default()
+  }
+}
+
+fn worksheet_chart_shape_style(style: &cdr::Style) -> Box<xdr::ShapeStyle> {
+  Box::new(xdr::ShapeStyle {
+    line_reference: style.line_reference.clone(),
+    fill_reference: style.fill_reference.clone(),
+    effect_reference: style.effect_reference.clone(),
+    font_reference: style.font_reference.clone(),
+  })
+}
+
 fn picture_blip_crop(blip_fill: &xdr::BlipFill) -> ImageCrop {
   let source = blip_fill.source_rectangle.as_ref();
   ImageCrop {
@@ -1322,6 +1656,27 @@ fn shape_blip_fill(properties: &xdr::ShapeProperties) -> Option<&a::BlipFill> {
     xdr::ShapePropertiesChoice2::BlipFill(fill) => Some(fill),
     _ => None,
   }
+}
+
+fn group_blip_fill(properties: &xdr::GroupShapeProperties) -> Option<&a::BlipFill> {
+  match properties.group_shape_properties_choice1.as_ref()? {
+    xdr::GroupShapePropertiesChoice::BlipFill(fill) => Some(fill),
+    _ => None,
+  }
+}
+
+fn shape_blip_rotates(fill: &a::BlipFill) -> bool {
+  fill
+    .rotate_with_shape
+    .as_ref()
+    .is_some_and(|value| value.as_bool())
+}
+
+fn shape_blip_effects(fill: Option<&a::BlipFill>) -> Vec<a::BlipChoice> {
+  fill
+    .and_then(|fill| fill.blip.as_deref())
+    .map(|blip| blip.blip_choice.clone())
+    .unwrap_or_default()
 }
 
 pub(super) fn shape_blip_tile(fill: &a::BlipFill) -> Option<Box<a::Tile>> {
@@ -1391,8 +1746,7 @@ fn transform_flip_vertical(transform: Option<&a::Transform2D>) -> bool {
 }
 
 fn blip_relationship_id(blip: &a::Blip) -> Option<String> {
-  // blips as the primary graphic with a bitmap fallback. Preserve that owner
-  // choice here instead of always taking the fallback r:embed.
+  // Use the SVG representation first when the blip supplies one.
   blip
     .blip_extension_list
     .as_ref()
@@ -1431,6 +1785,8 @@ fn graphic_frame_relationship_id(frame: &xdr::GraphicFrame) -> Option<String> {
       a::GraphicDataChoice::RelationshipIds(relationship_ids) => {
         Some(relationship_ids.data_part.to_string())
       }
+      // A webextensionref owns the static snapshot. Excel shows its stock
+      // placeholder for the older inline webextension spelling.
       a::GraphicDataChoice::WebExtensionReference(reference) => Some(reference.r_id.to_string()),
       _ => None,
     })
@@ -1478,7 +1834,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
   text_body
     .paragraph
     .iter()
-    .filter_map(|paragraph| {
+    .map(|paragraph| {
       let layout = xdr_text_paragraph_layout(text_body, paragraph);
       let runs = paragraph
         .paragraph_choice
@@ -1487,6 +1843,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
           a::ParagraphChoice::Run(run) if !run.text.is_empty() => Some(DrawingTextRunModel {
             text: run.text.clone(),
             run_properties: run.run_properties.clone(),
+            math_source: None,
           }),
           a::ParagraphChoice::Field(field) => field
             .text
@@ -1495,21 +1852,24 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
             .map(|text| DrawingTextRunModel {
               text: text.clone(),
               run_properties: field.run_properties.clone(),
+              math_source: None,
             }),
           a::ParagraphChoice::Break(line_break) => Some(DrawingTextRunModel {
             text: "\n".to_string(),
             run_properties: line_break.run_properties.clone(),
+            math_source: None,
           }),
-          a::ParagraphChoice::TextMath(_) | a::ParagraphChoice::AlternateContent(_) => None,
-          a::ParagraphChoice::Run(_) => None,
+          a::ParagraphChoice::TextMath(math) => Some(DrawingTextRunModel {
+            text: String::new(),
+            run_properties: None,
+            math_source: Some(Box::new(math.clone())),
+          }),
+          a::ParagraphChoice::AlternateContent(_) | a::ParagraphChoice::Run(_) => None,
         })
         .collect::<Vec<_>>();
-      if runs.is_empty() && layout.auto_number.is_none() {
-        return None;
-      }
       let direct = paragraph.paragraph_properties.as_deref();
       let list_style = text_body.list_style.as_deref();
-      Some(DrawingTextParagraphModel {
+      DrawingTextParagraphModel {
         runs,
         alignment: xdr_text_paragraph_alignment(text_body, paragraph),
         level: layout.level,
@@ -1517,10 +1877,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
         right_margin_emu: layout.right_margin_emu,
         indent_emu: layout.indent_emu,
         auto_number: layout.auto_number,
-        empty_line_font_size_points100: paragraph
-          .end_paragraph_run_properties
-          .as_deref()
-          .and_then(|properties| properties.font_size),
+        end_run_properties: paragraph.end_paragraph_run_properties.clone(),
         list_default_run_properties: list_style
           .and_then(|style| style.default_paragraph_properties.as_deref())
           .and_then(|properties| properties.default_run_properties.clone()),
@@ -1530,7 +1887,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
           .map(Box::new),
         paragraph_default_run_properties: direct
           .and_then(|properties| properties.default_run_properties.clone()),
-      })
+      }
     })
     .collect()
 }
@@ -1988,7 +2345,9 @@ fn dml_paragraph_text(paragraph: &a::Paragraph) -> Option<String> {
         }
       }
       a::ParagraphChoice::Break(_) => text.push('\n'),
-      a::ParagraphChoice::TextMath(_) => {}
+      a::ParagraphChoice::TextMath(math) => {
+        text.push_str(&crate::render::math::text_math_text(math))
+      }
       a::ParagraphChoice::AlternateContent(_) => {}
     }
   }
@@ -2308,10 +2667,17 @@ impl DiagramResourceCatalog {
       .map(|related| (related.relationship_id().to_string(), related.into_part()))
       .collect::<Vec<_>>();
     let layout_parts = part
-      .diagram_layout_definition_parts(package)
+      .related_parts_of_type::<_, DiagramLayoutDefinitionPart>(package)
+      .map(|related| (related.relationship_id().to_string(), related.into_part()))
       .collect::<Vec<_>>();
-    let style_parts = part.diagram_style_parts(package).collect::<Vec<_>>();
-    let color_parts = part.diagram_colors_parts(package).collect::<Vec<_>>();
+    let style_parts = part
+      .related_parts_of_type::<_, DiagramStylePart>(package)
+      .map(|related| (related.relationship_id().to_string(), related.into_part()))
+      .collect::<Vec<_>>();
+    let color_parts = part
+      .related_parts_of_type::<_, DiagramColorsPart>(package)
+      .map(|related| (related.relationship_id().to_string(), related.into_part()))
+      .collect::<Vec<_>>();
     let drawing_parts = part
       .related_parts_of_type::<_, DiagramPersistLayoutPart>(package)
       .map(|related| (related.relationship_id().to_string(), related.into_part()))
@@ -2325,15 +2691,15 @@ impl DiagramResourceCatalog {
         .collect::<Result<Vec<_>>>()?,
       layout_parts: layout_parts
         .iter()
-        .map(|part| DiagramLayoutCatalog::from_part(package, part))
+        .map(|(id, part)| DiagramLayoutCatalog::from_part(package, id.clone(), part))
         .collect::<Result<Vec<_>>>()?,
       style_parts: style_parts
         .iter()
-        .map(|part| DiagramStyleCatalog::from_part(package, part))
+        .map(|(id, part)| DiagramStyleCatalog::from_part(package, id.clone(), part))
         .collect::<Result<Vec<_>>>()?,
       color_parts: color_parts
         .iter()
-        .map(|part| DiagramColorCatalog::from_part(package, part))
+        .map(|(id, part)| DiagramColorCatalog::from_part(package, id.clone(), part))
         .collect::<Result<Vec<_>>>()?,
       drawing_parts: drawing_parts
         .iter()
@@ -2356,7 +2722,7 @@ impl DiagramDataCatalog {
       Self::from_data_model(Some(relationship_id), data_model)
     };
     Ok(Self {
-      images: part.image_parts(package).count(),
+      image_resources: collect_image_resources(package, part),
       slides: part.slide_parts(package).count(),
       worksheets: part.worksheet_parts(package).count(),
       ..model
@@ -2428,12 +2794,17 @@ impl DiagramDataCatalog {
 }
 
 impl DiagramLayoutCatalog {
-  fn from_part(package: &SpreadsheetDocument, part: &DiagramLayoutDefinitionPart) -> Result<Self> {
+  fn from_part(
+    package: &SpreadsheetDocument,
+    relationship_id: String,
+    part: &DiagramLayoutDefinitionPart,
+  ) -> Result<Self> {
     let model = {
       let layout = part.root_element(package)?;
       Self::from_layout(layout)
     };
     Ok(Self {
+      relationship_id: Some(relationship_id),
       images: part.image_parts(package).count(),
       ..model
     })
@@ -2470,9 +2841,14 @@ impl DiagramLayoutCatalog {
 }
 
 impl DiagramStyleCatalog {
-  fn from_part(package: &SpreadsheetDocument, part: &DiagramStylePart) -> Result<Self> {
+  fn from_part(
+    package: &SpreadsheetDocument,
+    relationship_id: String,
+    part: &DiagramStylePart,
+  ) -> Result<Self> {
     let style = part.root_element(package)?;
     Ok(Self {
+      relationship_id: Some(relationship_id),
       style: Some(Box::new(style.clone())),
       titles: style.style_definition_title.len(),
       descriptions: style.style_label_description.len(),
@@ -2502,9 +2878,14 @@ impl DiagramStyleCatalog {
 }
 
 impl DiagramColorCatalog {
-  fn from_part(package: &SpreadsheetDocument, part: &DiagramColorsPart) -> Result<Self> {
+  fn from_part(
+    package: &SpreadsheetDocument,
+    relationship_id: String,
+    part: &DiagramColorsPart,
+  ) -> Result<Self> {
     let colors = part.root_element(package)?;
     Ok(Self {
+      relationship_id: Some(relationship_id),
       colors: Some(Box::new(colors.clone())),
       titles: colors.color_definition_title.len(),
       descriptions: colors.color_transform_description.len(),
@@ -2562,6 +2943,40 @@ impl DiagramDrawingCatalog {
   }
 }
 
+impl ChartUserDrawing {
+  fn from_part(package: &SpreadsheetDocument, part: &ChartDrawingPart) -> Option<Box<Self>> {
+    let anchors = anchored_objects(part.root_element(package).ok()?)
+      .map(|(anchor, object)| {
+        let object = match object {
+          ChartDrawingObject::Shape(shape) => {
+            DrawingObjectModel::from_shape(&DrawingObjectModel::worksheet_chart_shape(shape))
+          }
+          ChartDrawingObject::Group(group) => {
+            DrawingObjectModel::from_group_shape(&DrawingObjectModel::worksheet_chart_group(group))
+          }
+          ChartDrawingObject::Picture(picture) => {
+            DrawingObjectModel::from_picture(&DrawingObjectModel::worksheet_chart_picture(picture))
+          }
+        };
+        (anchor, object)
+      })
+      .collect::<Vec<_>>();
+    if anchors.is_empty() {
+      return None;
+    }
+    // Relationship identifiers belong to the chart drawing, independently
+    // of the worksheet drawing and of the chart part itself.
+    Some(Box::new(Self {
+      anchors,
+      resources: DrawingResourceCatalog {
+        image_resources: collect_image_resources(package, part),
+        hyperlink_targets: collect_hyperlink_targets(package, part),
+        ..Default::default()
+      },
+    }))
+  }
+}
+
 impl ChartResourceCatalog {
   pub(crate) fn from_chart_part(
     package: &SpreadsheetDocument,
@@ -2569,16 +2984,47 @@ impl ChartResourceCatalog {
     part: &ChartPart,
     ui_language: Option<&str>,
   ) -> Result<Self> {
-    let model = {
-      let chart_space = part.root_element(package)?;
-      Self::from_chart_space(Some(relationship_id), chart_space, ui_language)
-    };
+    let chart_space = part.root_element(package)?;
+    let model = Self::from_chart_space(Some(relationship_id), chart_space, ui_language);
+    let user_shapes = chart_space
+      .user_shapes_reference
+      .as_ref()
+      .and_then(|reference| {
+        part
+          .related_parts_of_type::<_, ChartDrawingPart>(package)
+          .find(|part| part.relationship_id() == reference.id)
+          .and_then(|part| ChartUserDrawing::from_part(package, part.part()))
+      });
     let image_resources = collect_image_resources(package, part);
     let theme_override = part
       .theme_override_part(package)
       .and_then(|part| part.root_element(package).ok());
+    let radar_value_axis_font_size = model
+      .chart_space
+      .as_deref()
+      .filter(|space| {
+        space
+          .chart
+          .plot_area
+          .plot_area_choice1
+          .iter()
+          .any(|group| matches!(group, c::PlotAreaChoice::RadarChart(_)))
+      })
+      .and_then(|_| {
+        part.chart_style_parts(package).find_map(|part| {
+          part
+            .root_element(package)
+            .ok()?
+            .value_axis
+            .text_character_properties_type
+            .as_deref()?
+            .font_size
+            .filter(|size| *size > 0)
+        })
+      });
     Ok(Self {
       has_chart_drawing: part.chart_drawing_part(package).is_some(),
+      user_shapes,
       has_embedded_package: part.embedded_package_part(package).is_some(),
       images: image_resources.len(),
       has_theme_override: theme_override.is_some(),
@@ -2589,6 +3035,7 @@ impl ChartResourceCatalog {
       theme_format_scheme: theme_override
         .and_then(|theme| theme.format_scheme.as_deref())
         .map(ThemeFormatScheme::from_dml),
+      radar_value_axis_font_size,
       styles: part.chart_style_parts(package).count(),
       color_styles: part.chart_color_style_parts(package).count(),
       ..model
@@ -3101,7 +3548,11 @@ mod tests {
     assert!(model.text_paragraphs[1].runs.is_empty());
     assert_eq!(model.text_paragraphs[1].level, 1);
     assert_eq!(
-      model.text_paragraphs[1].empty_line_font_size_points100,
+      model.text_paragraphs[1]
+        .end_run_properties
+        .as_ref()
+        .unwrap()
+        .font_size,
       Some(1100)
     );
     assert_eq!(
@@ -3167,44 +3618,18 @@ mod tests {
   }
 
   #[test]
-  fn web_extension_frames_pair_only_with_the_complete_unused_fallback_set() {
-    let web_extension = |id| DrawingAnchorModel {
-      kind: DrawingAnchorKind::TwoCell,
-      object: DrawingObjectModel {
-        kind: DrawingObjectKind::GraphicFrame,
-        id: Some(id),
-        graphic_uri: Some(WEB_EXTENSION_GRAPHIC_URI.to_string()),
-        ..DrawingObjectModel::unknown()
-      },
-      from: None,
-      to: None,
-      position: None,
-      extent: None,
-      edit_as: None,
-      lock_with_sheet: true,
-      print_with_sheet: true,
-    };
-    let resource = || ImageResource {
-      data: Bytes::new(),
-      content_type: Some("image/png".to_string()),
-    };
-    let anchors = vec![web_extension(2), web_extension(3)];
-    let resources = HashMap::from([
-      ("rId4".to_string(), resource()),
-      ("rId2".to_string(), resource()),
-    ]);
-
+  fn web_extension_snapshot_relationship_requires_a_reference() {
+    let standard = graphic_frame(
+      br#"<a:graphicData xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" uri="http://schemas.microsoft.com/office/webextensions/webextension/2010/11"><we:webextensionref r:id="rId7"/></a:graphicData>"#,
+    );
+    let inline = graphic_frame(
+      br#"<a:graphicData xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" uri="http://schemas.microsoft.com/office/webextensions/webextension/2010/11"><we:webextension r:id="rId8"/></a:graphicData>"#,
+    );
     assert_eq!(
-      collect_web_extension_fallback_images(&anchors, &resources),
-      HashMap::from([(2, "rId2".to_string()), (3, "rId4".to_string())])
+      graphic_frame_relationship_id(&standard).as_deref(),
+      Some("rId7")
     );
-
-    let mut incomplete = resources;
-    incomplete.insert("orphan".to_string(), resource());
-    assert!(
-      collect_web_extension_fallback_images(&anchors, &incomplete).is_empty(),
-      "an unrelated orphan image must not be rendered as a WebExtension fallback"
-    );
+    assert_eq!(graphic_frame_relationship_id(&inline), None);
   }
 
   #[test]

@@ -1,5 +1,15 @@
 use crate::DateSystem;
 
+/// Calendar and clock pictures in Excel end at 9999-12-31. Elapsed
+/// totals such as [h] do not need a calendar day.
+pub fn is_displayable_calendar_day(day: i64, system: DateSystem) -> bool {
+  match system {
+    DateSystem::Date1900 | DateSystem::Date1900Strict => (0..=2_958_465).contains(&day),
+    DateSystem::Date1904 => (0..=2_957_003).contains(&day),
+    DateSystem::LibreOffice => true,
+  }
+}
+
 pub fn weekday_index_from_serial(serial: i64) -> usize {
   let days_since_unix = if serial < 60 {
     serial - 25_568
@@ -55,6 +65,76 @@ pub fn date_serial_with_system(
   date_serial_from_days(days, date_system)
 }
 
+pub(crate) fn valid_date_serial_with_system(
+  year: i32,
+  month: i32,
+  day: i32,
+  date_system: DateSystem,
+) -> Option<f64> {
+  let days = days_from_civil(year, month, day)?;
+  let (actual_year, actual_month, actual_day) = civil_from_days(days)?;
+  if actual_year != year || actual_month != month as u32 || actual_day != day as u32 {
+    return None;
+  }
+  date_serial_from_days(days, date_system)
+}
+
+/// Reads the ISO date and time value of a SpreadsheetML cell with type `d`.
+pub fn spreadsheetml_date_serial(value: &str, date_system: DateSystem) -> Option<f64> {
+  let value = value.trim();
+  let (date, time) = match value.split_once('T') {
+    Some((date, time)) => (Some(date), Some(time)),
+    None if value.contains(':') => (None, Some(value)),
+    None => (Some(value), None),
+  };
+  let date = if let Some(date) = date {
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let year = iso_digits(year, 4)?;
+    if year == 0 {
+      return None;
+    }
+    valid_date_serial_with_system(
+      year,
+      iso_digits(month, 2)?,
+      iso_digits(day, 2)?,
+      date_system,
+    )?
+  } else {
+    0.0
+  };
+  let time = time.map_or(Some(0.0), spreadsheetml_time_fraction)?;
+  Some(date + time)
+}
+
+fn iso_digits(value: &str, length: usize) -> Option<i32> {
+  if value.len() != length || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  value.parse().ok()
+}
+
+fn spreadsheetml_time_fraction(time: &str) -> Option<f64> {
+  let time = time.strip_suffix('Z').unwrap_or(time);
+  let mut parts = time.split(':');
+  let hour = iso_digits(parts.next()?, 2)?;
+  let minute = iso_digits(parts.next()?, 2)?;
+  let seconds = parts.next().unwrap_or("00");
+  if hour >= 24 || minute >= 60 || parts.next().is_some() {
+    return None;
+  }
+  let whole_seconds = iso_digits(seconds.split('.').next()?, 2)?;
+  if whole_seconds >= 60
+    || !seconds
+      .bytes()
+      .all(|byte| byte.is_ascii_digit() || byte == b'.')
+  {
+    return None;
+  }
+  let seconds = seconds.parse::<f64>().ok()?;
+  Some((f64::from(hour * 3_600 + minute * 60) + seconds) / 86_400.0)
+}
+
 pub fn normalized_date_components(year: i32, month: i32, day: i32) -> Option<(i32, u32, u32)> {
   let month_index = month - 1;
   let normalized_year = year + month_index.div_euclid(12);
@@ -75,7 +155,7 @@ fn date_serial_from_days(days: i64, date_system: DateSystem) -> Option<f64> {
       serial
     }
     DateSystem::Date1904 => days - days_from_civil(1904, 1, 1)?,
-    DateSystem::LibreOffice => days - days_from_civil(1899, 12, 30)?,
+    DateSystem::Date1900Strict | DateSystem::LibreOffice => days - days_from_civil(1899, 12, 30)?,
   };
   Some(serial as f64)
 }
@@ -102,7 +182,9 @@ pub fn date_from_serial_with_system(
       civil_from_days(base + i64::from(adjusted))
     }
     DateSystem::Date1904 => civil_from_days(days_from_civil(1904, 1, 1)? + i64::from(serial)),
-    DateSystem::LibreOffice => civil_from_days(days_from_civil(1899, 12, 30)? + i64::from(serial)),
+    DateSystem::Date1900Strict | DateSystem::LibreOffice => {
+      civil_from_days(days_from_civil(1899, 12, 30)? + i64::from(serial))
+    }
   }
 }
 
@@ -128,7 +210,7 @@ pub fn basis_o_datetime_text(serial: f64) -> Option<String> {
 pub fn weeks_mode_one_index(serial: i32, date_system: DateSystem) -> Option<i64> {
   let null_date_days = match date_system {
     DateSystem::Date1900 => date_to_days(1899, 12, 31)?,
-    DateSystem::LibreOffice => date_to_days(1899, 12, 30)?,
+    DateSystem::Date1900Strict | DateSystem::LibreOffice => date_to_days(1899, 12, 30)?,
     DateSystem::Date1904 => date_to_days(1904, 1, 1)?,
   };
   Some((i64::from(serial) + null_date_days - 1).div_euclid(7))

@@ -2,8 +2,8 @@ use std::borrow::Cow;
 
 use crate::function::resolve_function_name;
 use crate::program::{
-  FormulaExprId, FormulaNodeKind, FormulaNodeLabels, FormulaProgram, FormulaReference,
-  FormulaSheetReference,
+  FormulaExprId, FormulaFunctionName, FormulaNodeKind, FormulaNodeLabels, FormulaProgram,
+  FormulaReference, FormulaSheetReference,
 };
 use crate::{CellAddress, QualifiedRange, SheetId};
 
@@ -162,6 +162,14 @@ fn dependencies_from_program_node<'doc>(
       dependencies_from_program_node(sheet, program, *right, dependencies)?;
     }
     FormulaNodeKind::Function { name, args } => {
+      if let FormulaFunctionName::External(symbol) = *name
+        && let Some(source) = program.symbols.get(symbol)
+        && let Some(reference) = crate::parser::external_reference_spans(source)
+      {
+        dependencies.push(FormulaDependency::External(
+          external_reference_id_from_spans(source, None, reference),
+        ));
+      }
       let volatile = node.metadata.labels.contains(FormulaNodeLabels::VOLATILE)
         || crate::code::function_name_cow(program, None, node.span, *name)
           .and_then(|name| resolve_function_name(name.as_ref()))

@@ -39,7 +39,8 @@ pub(super) fn layout(node: &mut DiagramShapeNode) -> Option<LinearBounds> {
   })?;
   let source = &font_link.ref_for_name;
   let font_bound = node.height / millimeters_to_points(font_link.factor);
-  let (font_size, _) = font_height::fit_primary_font(node, &constraints, source, font_bound)?;
+  let (minimum, preferred) = font_height::primary_font_bounds(node, &constraints, source)?;
+  let font_size = font_bound.floor().clamp(minimum, preferred);
   let mut heights = font_height::solve_fonts(&constraints, source, font_size);
   let height_constraints: Vec<_> = constraints
     .iter()

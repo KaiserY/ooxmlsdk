@@ -1,5 +1,10 @@
+use std::cmp::Ordering;
+
+use super::query::compare_xlookup_values;
 use super::*;
+use crate::calc::datetime::valid_date_serial_with_system;
 use crate::function::FunctionArgReader;
+use crate::value::is_matrix_argument;
 
 mod coerce;
 mod display;
@@ -8,7 +13,7 @@ mod reference;
 
 pub(crate) use display::{
   display_text_from_value, display_text_from_value_with_number_format, error_text,
-  error_text_value, error_value, format_number_with_format_code,
+  error_text_value, error_value,
 };
 
 #[derive(Clone)]
@@ -83,7 +88,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     if text.is_empty() {
       return FormulaValue::Error(FormulaErrorValue::Value);
     }
-    let parsed = formula_number_from_text(text, self.book.date_system);
+    let parsed = formula_number_from_text(text, self.book.date_system, self.grammar);
     parsed
       .map(FormulaValue::Number)
       .unwrap_or(FormulaValue::Error(FormulaErrorValue::Value))
@@ -95,9 +100,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     true_value: FormulaValue<'doc>,
     false_value: FormulaValue<'doc>,
   ) -> Option<FormulaValue<'doc>> {
-    let conditions = self.matrix_values(&condition);
-    let true_values = self.matrix_values(&true_value);
-    let false_values = self.matrix_values(&false_value);
+    let conditions = self.try_matrix_values(&condition)?;
+    let true_values = self.try_matrix_values(&true_value)?;
+    let false_values = self.try_matrix_values(&false_value)?;
     let (condition_rows, condition_columns) = matrix_dimensions(&conditions);
     let (true_rows, true_columns) = matrix_dimensions(&true_values);
     let (false_rows, false_columns) = matrix_dimensions(&false_values);
@@ -146,8 +151,8 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     fallback: FormulaValue<'doc>,
     na_only: bool,
   ) -> Option<FormulaValue<'doc>> {
-    let values = self.matrix_values(&value);
-    let fallbacks = self.matrix_values(&fallback);
+    let values = self.try_matrix_values(&value)?;
+    let fallbacks = self.try_matrix_values(&fallback)?;
     let (value_rows, value_columns) = matrix_dimensions(&values);
     let (fallback_rows, fallback_columns) = matrix_dimensions(&fallbacks);
     if value_rows == 0 || value_columns == 0 || fallback_rows == 0 || fallback_columns == 0 {
@@ -186,12 +191,50 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     value: &FormulaValue<'doc>,
     digits: &FormulaValue<'doc>,
   ) -> FormulaValue<'doc> {
+    let excel = self.grammar.is_excel();
+    if excel && let FormulaValue::Error(error) = value {
+      return FormulaValue::Error(*error);
+    }
     let Some(value) = self.number(value) else {
       return FormulaValue::Error(FormulaErrorValue::Value);
     };
+    if excel && let FormulaValue::Error(error) = digits {
+      return FormulaValue::Error(*error);
+    }
     let Some(digits) = self.number(digits) else {
       return FormulaValue::Error(FormulaErrorValue::Value);
     };
+    if excel {
+      // Excel accepts 127 fractional places. Rounding a finite double to
+      // 10^309 or a higher place always produces zero.
+      if !digits.is_finite() || digits.trunc() > 127.0 {
+        return FormulaValue::Error(FormulaErrorValue::Value);
+      }
+      let digits = digits.trunc().max(-309.0) as i32;
+      let value = if digits < 0 {
+        normalize_formula_number(round_to_decimal_places(value, digits))
+      } else {
+        value
+      };
+      let uses_yuan = self
+        .book
+        .format_locale
+        .as_deref()
+        .and_then(crate::calc::number_format::spreadsheet_format_locale)
+        .and_then(|locale| locale.id.region)
+        .is_some_and(|region| region.as_str() == "CN");
+      let prefix = match (uses_yuan, value < 0.0) {
+        (true, true) => "¥-",
+        (true, false) => "¥",
+        (false, true) => "-$",
+        (false, false) => "$",
+      };
+      let magnitude = crate::calc::number_format::format_fixed_decimal_magnitude(
+        value.abs(),
+        digits.max(0) as usize,
+      );
+      return FormulaValue::String(Cow::Owned(group_dollar_digits(prefix, &magnitude)));
+    }
     let Some(digits) = floor_to_i32(approx_floor(digits)) else {
       return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
     };
@@ -372,7 +415,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     match self.first_value(value) {
       FormulaValue::String(text) => match timevalue(&text) {
         FormulaValue::Number(value) => Some(value),
-        _ => formula_number_from_text(&text, self.book.date_system),
+        _ => formula_number_from_text(&text, self.book.date_system, self.grammar),
       },
       value => self.number(&value),
     }
@@ -547,15 +590,15 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
           return row;
         }
       }
-      let key = vlookup_cache_key(sheet, reference.range, sorted, lookup);
-      if let Some(row) = key.as_ref().and_then(cached_vlookup_row) {
-        return row;
-      }
-      let row = self.vlookup_plain_reference_row_index(lookup, reference, sorted);
-      if let Some(key) = key {
-        cache_vlookup_row(key, row);
-      }
-      return row;
+      let key = lookup_cache_key(
+        sheet,
+        reference.range,
+        LookupCacheOperation::Vlookup { sorted },
+        lookup,
+      );
+      return lookup_with_cache(key, || {
+        self.vlookup_plain_reference_row_index(lookup, reference, sorted)
+      });
     }
     let sheet = self.range_sheet(reference);
     let start_row = reference.range.start.row.min(reference.range.end.row);
@@ -713,8 +756,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     } else {
       let (search_vector, index_map) = lookup_search_vector_omitting_errors(&data_vector);
       let search_slice = search_vector.as_deref().unwrap_or(&data_vector);
-      let Some(search_index) = lookup_binary_search(self, search_slice, &plan, true, false, false)
-      else {
+      let Some(search_index) = lookup_sorted_at_most_index(self, search_slice, &plan, false) else {
         return Some(FormulaValue::Error(FormulaErrorValue::NA));
       };
       index_map
@@ -799,7 +841,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     if !(2..=3).contains(&args.len()) {
       return None;
     }
-    let lookup = self.first_value(&args.value(0)?);
+    let lookup = args.value(0)?;
     let data = args.value(1)?;
     let (vector, index_map, data_vertical) = match &data {
       FormulaValue::Reference(reference) => self.lookup_reference_vector(reference)?,
@@ -813,49 +855,52 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       .value(2)
       .and_then(|value| self.number(&value))
       .unwrap_or(1.0) as i32;
-    let index = if mode == -1
-      || (mode == 1
-        && (matches!(lookup, FormulaValue::String(_)) || (index_map.is_some() && !data_vertical)))
-    {
-      match_range_linear_index(self, &lookup, &vector, mode)
-    } else {
-      match mode {
-        0 => search_vector(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::Equal,
-          LookupSearchMode::Forward,
-          true,
-        ),
-        1 => search_vector(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::LessOrEqual,
-          LookupSearchMode::BinaryAscending,
-          false,
-        ),
-        -1 => search_vector(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::GreaterOrEqual,
-          LookupSearchMode::BinaryDescending,
-          false,
-        ),
-        _ => return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument)),
+    if !(-1..=1).contains(&mode) {
+      return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+    }
+    let reference = match &data {
+      FormulaValue::Reference(reference)
+        if self.book.query_cell_values.is_empty() && self.book.query_empty_cells.is_empty() =>
+      {
+        Some((self.range_sheet(reference), reference.range))
       }
+      _ => None,
     };
-    let index = index.map(|index| {
-      index_map
-        .as_ref()
-        .and_then(|indices| indices.get(index).copied())
-        .unwrap_or(index)
-    });
-    index
-      .map(|index| FormulaValue::Number(index as f64 + 1.0))
-      .or(Some(FormulaValue::Error(FormulaErrorValue::NA)))
+    let locate = |evaluator: &Self, lookup: &FormulaValue<'doc>| {
+      let key = reference.and_then(|(sheet, range)| {
+        lookup_cache_key(sheet, range, LookupCacheOperation::Match { mode }, lookup)
+      });
+      let index = lookup_with_cache(key, || {
+        let index = if mode == -1
+          || (mode == 1
+            && (matches!(lookup, FormulaValue::String(_))
+              || (index_map.is_some() && !data_vertical)))
+        {
+          match_range_linear_index(evaluator, lookup, &vector, mode)
+        } else {
+          match_index(evaluator, lookup, &vector, mode == 1)
+        }?;
+        let position = index_map
+          .as_ref()
+          .and_then(|indices| indices.get(index).copied())
+          .unwrap_or(index);
+        u32::try_from(position).ok()
+      });
+      Some(
+        index.map_or(FormulaValue::Error(FormulaErrorValue::NA), |index| {
+          FormulaValue::Number(f64::from(index) + 1.0)
+        }),
+      )
+    };
+    if self.grammar.is_excel() && self.array_context && is_matrix_argument(&lookup) {
+      return self.map_unary_values(lookup, locate);
+    }
+    let lookup = if self.grammar.is_excel() && self.current_cell.is_some() {
+      self.first_value(&self.scalar_binary_operand(lookup))
+    } else {
+      self.first_value(&lookup)
+    };
+    locate(self, &lookup)
   }
 
   pub(crate) fn evaluate_xmatch_reader(
@@ -878,86 +923,13 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       .and_then(|value| self.number(&value))
       .unwrap_or(1.0) as i32;
     let search = LookupSearchMode::from_excel(search_mode)?;
-    if matches!(match_mode, 2 | 3)
-      && matches!(
-        search,
-        LookupSearchMode::BinaryAscending | LookupSearchMode::BinaryDescending
-      )
-    {
-      return Some(FormulaValue::Error(FormulaErrorValue::Value));
-    }
-    let index = match match_mode {
-      0 => search_vector_with_type(
-        self,
-        &lookup,
-        &vector,
-        QueryOp::Equal,
-        search,
-        QuerySearchType::Normal,
-        SearchVectorFlags::new(true, false).with_first_exact(),
-      ),
-      -1 => search_vector_with_type(
-        self,
-        &lookup,
-        &vector,
-        QueryOp::Equal,
-        search,
-        QuerySearchType::Normal,
-        SearchVectorFlags::new(true, true).with_first_exact(),
-      )
-      .or_else(|| {
-        search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::LessOrEqual,
-          search,
-          QuerySearchType::Normal,
-          SearchVectorFlags::new(false, true),
-        )
-      }),
-      1 => search_vector_with_type(
-        self,
-        &lookup,
-        &vector,
-        QueryOp::Equal,
-        search,
-        QuerySearchType::Normal,
-        SearchVectorFlags::new(true, true).with_first_exact(),
-      )
-      .or_else(|| {
-        search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::GreaterOrEqual,
-          search,
-          QuerySearchType::Normal,
-          SearchVectorFlags::new(false, true),
-        )
-      }),
-      2 | 3 => search_vector_with_type(
-        self,
-        &lookup,
-        &vector,
-        QueryOp::Equal,
-        search,
-        if !matches!(lookup, FormulaValue::String(_)) {
-          QuerySearchType::Normal
-        } else if match_mode == 2 && may_be_wildcard(self.text(&lookup).as_ref()) {
-          QuerySearchType::Wildcard
-        } else if match_mode == 3 && may_be_regex(self.text(&lookup).as_ref()) {
-          QuerySearchType::Regex
-        } else {
-          QuerySearchType::Normal
-        },
-        SearchVectorFlags::new(true, false).with_first_exact(),
-      ),
-      _ => return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument)),
-    };
-    index
-      .map(|index| FormulaValue::Number(index as f64 + 1.0))
-      .or(Some(FormulaValue::Error(FormulaErrorValue::NA)))
+    Some(
+      match xlookup_index(self, &lookup, &vector, match_mode, search) {
+        Ok(Some(index)) => FormulaValue::Number(index as f64 + 1.0),
+        Ok(None) => FormulaValue::Error(FormulaErrorValue::NA),
+        Err(error) => FormulaValue::Error(error),
+      },
+    )
   }
 
   pub(crate) fn evaluate_xlookup_reader(
@@ -992,88 +964,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       .and_then(|value| self.number(&value))
       .unwrap_or(1.0) as i32;
     let search = LookupSearchMode::from_excel(search_mode)?;
-    if matches!(match_mode, 2 | 3)
-      && matches!(
-        search,
-        LookupSearchMode::BinaryAscending | LookupSearchMode::BinaryDescending
-      )
-    {
-      return Some(FormulaValue::Error(FormulaErrorValue::Value));
-    }
-    let index = if matches!(lookup, FormulaValue::Blank) && match_mode == 0 {
-      vector
-        .iter()
-        .position(|value| matches!(value, FormulaValue::Blank))
-    } else {
-      match match_mode {
-        0 => search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::Equal,
-          search,
-          QuerySearchType::Normal,
-          SearchVectorFlags::new(true, true).with_first_exact(),
-        ),
-        -1 => search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::Equal,
-          search,
-          QuerySearchType::Normal,
-          SearchVectorFlags::new(true, true).with_first_exact(),
-        )
-        .or_else(|| {
-          search_vector_with_type(
-            self,
-            &lookup,
-            &vector,
-            QueryOp::LessOrEqual,
-            search,
-            QuerySearchType::Normal,
-            SearchVectorFlags::new(false, true),
-          )
-        }),
-        1 => search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::Equal,
-          search,
-          QuerySearchType::Normal,
-          SearchVectorFlags::new(true, true).with_first_exact(),
-        )
-        .or_else(|| {
-          search_vector_with_type(
-            self,
-            &lookup,
-            &vector,
-            QueryOp::GreaterOrEqual,
-            search,
-            QuerySearchType::Normal,
-            SearchVectorFlags::new(false, true),
-          )
-        }),
-        2 | 3 => search_vector_with_type(
-          self,
-          &lookup,
-          &vector,
-          QueryOp::Equal,
-          search,
-          if !matches!(lookup, FormulaValue::String(_)) {
-            QuerySearchType::Normal
-          } else if match_mode == 2 && may_be_wildcard(self.text(&lookup).as_ref()) {
-            QuerySearchType::Wildcard
-          } else if match_mode == 3 && may_be_regex(self.text(&lookup).as_ref()) {
-            QuerySearchType::Regex
-          } else {
-            QuerySearchType::Normal
-          },
-          SearchVectorFlags::new(true, true).with_first_exact(),
-        ),
-        _ => return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument)),
-      }
+    let index = match xlookup_index(self, &lookup, &vector, match_mode, search) {
+      Ok(index) => index,
+      Err(error) => return Some(FormulaValue::Error(error)),
     };
     let Some(index) = index else {
       let value = args
@@ -1406,11 +1299,14 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     let mut criteria_sets = Vec::with_capacity(criteria_len / 2);
     let mut result_shape = (1usize, 1usize);
     let mut result_len = 1usize;
+    let excel_count = self.grammar.is_excel() && aggregate == IfsAggregate::Count;
     let criteria_end = criteria_start.checked_add(criteria_len)?;
     for range_index in (criteria_start..criteria_end).step_by(2) {
       let range = args.query_source(range_index)?;
       let (rows, columns) = range.dimensions();
-      if rows == 0 || columns == 0 || !range.is_rectangular() {
+      if !range.is_rectangular()
+        || (rows == 0 || columns == 0) && !(excel_count && range.reference_dimensions().is_some())
+      {
         return Some(FormulaValue::Error(FormulaErrorValue::Value));
       }
       let criteria_value = args.value(range_index + 1)?;
@@ -1449,9 +1345,23 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       );
     }
 
+    let align_references = excel_count
+      && criteria_ranges
+        .iter()
+        .all(|range| range.reference_dimensions().is_some());
+    let dimensions_of = |source: &QueryValueSource<'doc>| {
+      if align_references {
+        source
+          .reference_dimensions()
+          .unwrap_or_else(|| source.dimensions())
+      } else {
+        source.dimensions()
+      }
+    };
+    let authored_dimensions = dimensions_of(criteria_ranges.first()?);
     if criteria_ranges
-      .windows(2)
-      .any(|window| window[0].dimensions() != window[1].dimensions())
+      .iter()
+      .any(|source| dimensions_of(source) != authored_dimensions)
     {
       return Some(FormulaValue::Error(FormulaErrorValue::Value));
     }
@@ -1465,7 +1375,24 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     {
       return Some(FormulaValue::Error(FormulaErrorValue::Error));
     }
-    let dimensions = criteria_ranges.first()?.dimensions();
+    let (dimensions, outside_data) = if align_references {
+      // Match row and column offsets from the authored ranges. Whole-column
+      // arguments often have different populated bounds. Evaluate their
+      // shared populated window and account for the remaining blank cells.
+      let dimensions = criteria_ranges
+        .iter()
+        .map(QueryValueSource::extent_from_reference_start)
+        .fold((1, 1), |(rows, columns), (r, c)| {
+          (rows.max(r), columns.max(c))
+        });
+      for source in &mut criteria_ranges {
+        *source = source.resized_from_authored_start(dimensions.0, dimensions.1)?;
+      }
+      let cells = |(rows, columns): (usize, usize)| rows as u64 * columns as u64;
+      (dimensions, cells(authored_dimensions) - cells(dimensions))
+    } else {
+      (authored_dimensions, 0)
+    };
     let main_values = if let Some(main_range) = main_range {
       let values = args.query_source(main_range)?;
       let values = if values.dimensions() != dimensions {
@@ -1487,25 +1414,31 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
 
     let mut outputs = Vec::with_capacity(result_len);
     for criteria_index in 0..result_len {
-      let mut count = 0.0;
+      let criteria = criteria_sets
+        .iter()
+        .map(|plans| &plans[if plans.len() == 1 { 0 } else { criteria_index }])
+        .collect::<Vec<_>>();
+      let mut count = if outside_data > 0
+        && criteria
+          .iter()
+          .all(|plan| plan.matches(self, &FormulaValue::Blank, false))
+      {
+        outside_data as f64
+      } else {
+        0.0
+      };
       let mut sum = KahanSum::default();
       let mut minmax = None::<f64>;
       for row in 0..dimensions.0 {
         for column in 0..dimensions.1 {
-          let matches_all =
-            criteria_ranges
-              .iter()
-              .zip(criteria_sets.iter())
-              .all(|(range, criteria)| {
-                let criteria = if criteria.len() == 1 {
-                  &criteria[0]
-                } else {
-                  &criteria[criteria_index]
-                };
-                range
-                  .value_at(self, row, column)
-                  .is_some_and(|cell| criteria.matches(self, &cell.value, cell.query_empty))
-              });
+          let matches_all = criteria_ranges
+            .iter()
+            .zip(&criteria)
+            .all(|(range, criteria)| {
+              range
+                .value_at(self, row, column)
+                .is_some_and(|cell| criteria.matches(self, &cell.value, cell.query_empty))
+            });
           if !matches_all {
             continue;
           }
@@ -2284,6 +2217,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       Ok(calc) => calc,
       Err(error) => return Some(FormulaValue::Error(ets_error_value(error))),
     };
+    if self.grammar.is_excel() && matches!(kind, EtsKind::Add | EtsKind::PiAdd | EtsKind::StatAdd) {
+      calc.fit_excel_nonseasonal_trend();
+    }
     match kind {
       EtsKind::Season => Some(FormulaValue::Number(calc.samples_in_period as f64)),
       EtsKind::StatAdd | EtsKind::StatMult => {
@@ -2512,10 +2448,15 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     right: FormulaValue<'doc>,
     op: impl Fn(f64, f64) -> f64 + Copy,
   ) -> Option<FormulaValue<'doc>> {
-    if matches!(left, FormulaValue::Reference(_) | FormulaValue::Matrix(_))
-      || matches!(right, FormulaValue::Reference(_) | FormulaValue::Matrix(_))
-    {
-      return self.map_numeric_binary(left, right, op);
+    if arithmetic_has_array_operand(&left, &right) {
+      return self.map_binary_values(left, right, |_, left, right| {
+        Some(
+          arithmetic_operator_matrix_number(left)
+            .zip(arithmetic_operator_matrix_number(right))
+            .map(|(left, right)| arithmetic_number_result(op(left, right)))
+            .unwrap_or(FormulaValue::Error(FormulaErrorValue::Value)),
+        )
+      });
     }
     let Some(left) = self.number(&left) else {
       return Some(FormulaValue::Error(FormulaErrorValue::Value));
@@ -2523,59 +2464,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     let Some(right) = self.number(&right) else {
       return Some(FormulaValue::Error(FormulaErrorValue::Value));
     };
-    let result = op(left, right);
-    if result.is_finite() {
-      Some(FormulaValue::Number(normalize_formula_number(result)))
-    } else {
-      Some(FormulaValue::Error(FormulaErrorValue::Num))
-    }
-  }
-
-  pub(crate) fn map_numeric_binary(
-    &self,
-    left: FormulaValue<'doc>,
-    right: FormulaValue<'doc>,
-    op: impl Fn(f64, f64) -> f64 + Copy,
-  ) -> Option<FormulaValue<'doc>> {
-    let left_matrix = self.matrix_values(&left);
-    let right_matrix = self.matrix_values(&right);
-    let left_rows = left_matrix.len();
-    let left_columns = left_matrix.first().map_or(0, Vec::len);
-    let right_rows = right_matrix.len();
-    let right_columns = right_matrix.first().map_or(0, Vec::len);
-    if left_rows == 0 || left_columns == 0 || right_rows == 0 || right_columns == 0 {
-      return Some(FormulaValue::Error(FormulaErrorValue::Value));
-    }
-    let rows = matrix_binary_extent(left_rows, right_rows, self.grammar);
-    let columns = matrix_binary_extent(left_columns, right_columns, self.grammar);
-
-    let mut result = Vec::with_capacity(rows);
-    for row in 0..rows {
-      let mut result_row = Vec::with_capacity(columns);
-      for column in 0..columns {
-        let left = matrix_binary_item(&left_matrix, row, column);
-        let right = matrix_binary_item(&right_matrix, row, column);
-        result_row.push(if let Some(error) = propagate_binary_error(left, right) {
-          FormulaValue::Error(error)
-        } else if let Some((left, right)) =
-          arithmetic_operator_matrix_number(left).zip(arithmetic_operator_matrix_number(right))
-        {
-          let value = op(left, right);
-          if value.is_finite() {
-            FormulaValue::Number(normalize_formula_number(value))
-          } else {
-            FormulaValue::Error(FormulaErrorValue::Num)
-          }
-        } else {
-          FormulaValue::Error(FormulaErrorValue::Value)
-        });
-      }
-      result.push(result_row);
-    }
-    if rows == 1 && columns == 1 {
-      return result.into_iter().next()?.into_iter().next();
-    }
-    Some(FormulaValue::Matrix(result))
+    Some(arithmetic_number_result(op(left, right)))
   }
 
   pub(crate) fn map_binary_values(
@@ -2584,8 +2473,30 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     right: FormulaValue<'doc>,
     op: impl Fn(&Self, &FormulaValue<'doc>, &FormulaValue<'doc>) -> Option<FormulaValue<'doc>> + Copy,
   ) -> Option<FormulaValue<'doc>> {
-    let left_matrix = self.matrix_values(&left);
-    let right_matrix = self.matrix_values(&right);
+    self.map_binary_operands(left, right, |evaluator, left, right| {
+      let missing = FormulaValue::Error(FormulaErrorValue::NA);
+      let left = left.unwrap_or(&missing);
+      let right = right.unwrap_or(&missing);
+      if let Some(error) = propagate_binary_error(left, right) {
+        Some(FormulaValue::Error(error))
+      } else {
+        op(evaluator, left, right)
+      }
+    })
+  }
+
+  fn map_binary_operands(
+    &self,
+    left: FormulaValue<'doc>,
+    right: FormulaValue<'doc>,
+    op: impl Fn(
+      &Self,
+      Option<&FormulaValue<'doc>>,
+      Option<&FormulaValue<'doc>>,
+    ) -> Option<FormulaValue<'doc>>,
+  ) -> Option<FormulaValue<'doc>> {
+    let left_matrix = self.try_matrix_values(&left)?;
+    let right_matrix = self.try_matrix_values(&right)?;
     let left_rows = left_matrix.len();
     let left_columns = left_matrix.first().map_or(0, Vec::len);
     let right_rows = right_matrix.len();
@@ -2602,11 +2513,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       for column in 0..columns {
         let left = matrix_binary_item(&left_matrix, row, column);
         let right = matrix_binary_item(&right_matrix, row, column);
-        result_row.push(if let Some(error) = propagate_binary_error(left, right) {
-          FormulaValue::Error(error)
-        } else {
-          op(self, left, right)?
-        });
+        result_row.push(op(self, left, right)?);
       }
       result.push(result_row);
     }
@@ -2621,7 +2528,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     value: FormulaValue<'doc>,
     op: impl Fn(&Self, &FormulaValue<'doc>) -> Option<FormulaValue<'doc>> + Copy,
   ) -> Option<FormulaValue<'doc>> {
-    let matrix = self.matrix_values(&value);
+    let matrix = self.try_matrix_values(&value)?;
     let rows = matrix.len();
     let columns = matrix.first().map_or(0, Vec::len);
     if rows == 0 || columns == 0 {
@@ -2759,6 +2666,27 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       FormulaValue::Matrix(rows) => rows.clone(),
       value => vec![vec![value.clone()]],
     }
+  }
+
+  pub(crate) fn try_matrix_values(
+    &self,
+    value: &FormulaValue<'doc>,
+  ) -> Option<Vec<Vec<FormulaValue<'doc>>>> {
+    let exceeds_limit = |reference: &QualifiedRange<'doc>| {
+      reference.range.cell_count_hint() > MAX_EXPANDED_RANGE_CELLS
+    };
+    if self.grammar.is_excel()
+      && match value {
+        FormulaValue::Reference(reference) => exceeds_limit(reference),
+        FormulaValue::RefList(references) => references.iter().any(exceeds_limit),
+        _ => false,
+      }
+    {
+      // An unmaterialized range has unknown computed elements. Propagate
+      // unsupported evaluation through IFERROR and preserve the cell cache.
+      return None;
+    }
+    Some(self.matrix_values(value))
   }
 
   pub(crate) fn lookup_reference_vector(
@@ -2930,50 +2858,30 @@ pub(crate) fn rtl_tan(value: f64) -> f64 {
   }
 }
 
-#[derive(Clone, Copy)]
-struct SearchVectorFlags {
-  exact_type: bool,
-  match_empty: bool,
-  first_exact: bool,
-}
-
-impl SearchVectorFlags {
-  fn new(exact_type: bool, match_empty: bool) -> Self {
-    Self {
-      exact_type,
-      match_empty,
-      first_exact: false,
-    }
-  }
-
-  fn with_first_exact(mut self) -> Self {
-    self.first_exact = true;
-    self
-  }
-}
-
-fn search_vector<'doc>(
+fn match_index<'doc>(
   evaluator: &FormulaEvaluator<'_, 'doc>,
   lookup: &FormulaValue<'doc>,
   vector: &[FormulaValue<'doc>],
-  op: QueryOp,
-  mode: LookupSearchMode,
-  exact_type: bool,
+  approximate: bool,
 ) -> Option<usize> {
   let search_type = if let FormulaValue::String(text) = lookup {
     detect_query_search_type(evaluator.book.formula_search_type, text)
   } else {
     QuerySearchType::Normal
   };
-  search_vector_with_type(
-    evaluator,
-    lookup,
-    vector,
-    op,
-    mode,
-    search_type,
-    SearchVectorFlags::new(exact_type, false),
-  )
+  if !approximate {
+    let plan = LookupPlan::new(lookup, QueryOp::Equal, search_type, true, false, false);
+    return vector.iter().position(|candidate| {
+      lookup_types_compatible(evaluator, lookup, candidate)
+        && plan.matches(evaluator, candidate, false)
+    });
+  }
+  if search_type != QuerySearchType::Normal {
+    return None;
+  }
+  let plan = LookupPlan::new(lookup, QueryOp::LessOrEqual, search_type, true, true, false);
+  lookup_sorted_at_most_index(evaluator, vector, &plan, true)
+    .or_else(|| match_approximate_fallback(evaluator, vector, &plan))
 }
 
 fn match_range_linear_index<'doc>(
@@ -3044,124 +2952,127 @@ fn match_range_linear_index<'doc>(
   found.filter(|index| lookup_candidate_type_matches(&plan, &vector[*index]))
 }
 
-fn search_vector_with_type<'doc>(
+fn xlookup_index<'doc>(
   evaluator: &FormulaEvaluator<'_, 'doc>,
   lookup: &FormulaValue<'doc>,
   vector: &[FormulaValue<'doc>],
-  op: QueryOp,
-  mode: LookupSearchMode,
-  search_type: QuerySearchType,
-  flags: SearchVectorFlags,
-) -> Option<usize> {
-  let range_lookup = !matches!(op, QueryOp::Equal | QueryOp::NotEqual);
-  let plan = LookupPlan::new(
-    lookup,
-    op,
-    search_type,
-    true,
-    range_lookup,
-    flags.match_empty,
-  );
-  match mode {
-    LookupSearchMode::BinaryAscending | LookupSearchMode::BinaryDescending => {
-      if search_type != QuerySearchType::Normal {
-        return None;
-      }
-      let sorted_ascending = matches!(mode, LookupSearchMode::BinaryAscending);
-      lookup_binary_search(
-        evaluator,
-        vector,
-        &plan,
-        sorted_ascending,
-        true,
-        flags.first_exact,
-      )
-      .or_else(|| range_lookup.then(|| lookup_best_range_match(evaluator, vector, &plan))?)
-    }
+  match_mode: i32,
+  search: LookupSearchMode,
+) -> Result<Option<usize>, FormulaErrorValue> {
+  let approximation = match match_mode {
+    -1 => Some(Ordering::Less),
+    1 => Some(Ordering::Greater),
+    0 | 2 | 3 => None,
+    _ => return Err(FormulaErrorValue::IllegalArgument),
+  };
+  if matches!(match_mode, 2 | 3)
+    && matches!(
+      search,
+      LookupSearchMode::BinaryAscending | LookupSearchMode::BinaryDescending
+    )
+  {
+    return Err(FormulaErrorValue::Value);
+  }
+  if let FormulaValue::Error(error) = lookup {
+    return Err(*error);
+  }
+  let search_type = match (match_mode, lookup) {
+    (2, FormulaValue::String(pattern)) if may_be_wildcard(pattern) => QuerySearchType::Wildcard,
+    (3, FormulaValue::String(pattern)) if may_be_regex(pattern) => QuerySearchType::Regex,
+    _ => QuerySearchType::Normal,
+  };
+  if search_type != QuerySearchType::Normal {
+    let plan = LookupPlan::new(lookup, QueryOp::Equal, search_type, true, false, false);
+    let matches = |candidate: &FormulaValue<'doc>| {
+      matches!(candidate, FormulaValue::String(_)) && plan.matches(evaluator, candidate, false)
+    };
+    return Ok(if search == LookupSearchMode::Reverse {
+      vector.iter().rposition(matches)
+    } else {
+      vector.iter().position(matches)
+    });
+  }
+  let indices = 0..vector.len();
+  Ok(match search {
     LookupSearchMode::Forward => {
-      let mut found = None;
-      for (index, candidate) in vector.iter().enumerate() {
-        if flags.exact_type && !lookup_types_compatible(evaluator, lookup, candidate) {
-          continue;
-        }
-        if plan.matches(evaluator, candidate, false) {
-          match op {
-            QueryOp::Equal => {
-              found = Some(index);
-              break;
-            }
-            QueryOp::LessOrEqual => {
-              if lookup_candidate_type_matches(&plan, candidate)
-                && found.is_none_or(|found_index| {
-                  lookup_compare_cells(evaluator, candidate, &vector[found_index]) >= 0
-                })
-              {
-                found = Some(index);
-              }
-            }
-            QueryOp::GreaterOrEqual => {
-              if lookup_candidate_type_matches(&plan, candidate)
-                && found.is_none_or(|found_index| {
-                  lookup_compare_cells(evaluator, candidate, &vector[found_index]) <= 0
-                })
-              {
-                found = Some(index);
-              }
-            }
-            _ => {
-              if lookup_candidate_type_matches(&plan, candidate) {
-                found = Some(index);
-              }
-            }
-          }
-        }
-      }
-      found
+      xlookup_linear_index(evaluator, lookup, vector, indices, approximation)
     }
     LookupSearchMode::Reverse => {
-      let mut found = None;
-      for (index, candidate) in vector.iter().enumerate().rev() {
-        if flags.exact_type && !lookup_types_compatible(evaluator, lookup, candidate) {
-          continue;
-        }
-        if plan.matches(evaluator, candidate, false) {
-          match op {
-            QueryOp::Equal => {
-              found = Some(index);
-              break;
-            }
-            QueryOp::LessOrEqual => {
-              if lookup_candidate_type_matches(&plan, candidate)
-                && found.is_none_or(|found_index| {
-                  lookup_compare_cells(evaluator, candidate, &vector[found_index]) > 0
-                })
-              {
-                found = Some(index);
-              }
-            }
-            QueryOp::GreaterOrEqual => {
-              if lookup_candidate_type_matches(&plan, candidate)
-                && found.is_none_or(|found_index| {
-                  lookup_compare_cells(evaluator, candidate, &vector[found_index]) < 0
-                })
-              {
-                found = Some(index);
-              }
-            }
-            _ => {
-              if lookup_candidate_type_matches(&plan, candidate) {
-                found = Some(index);
-              }
-            }
-          }
-        }
-      }
-      found
+      xlookup_linear_index(evaluator, lookup, vector, indices.rev(), approximation)
     }
+    LookupSearchMode::BinaryAscending | LookupSearchMode::BinaryDescending => xlookup_binary_index(
+      evaluator,
+      lookup,
+      vector,
+      search == LookupSearchMode::BinaryAscending,
+      approximation,
+    ),
+  })
+}
+
+fn xlookup_linear_index<'doc>(
+  evaluator: &FormulaEvaluator<'_, 'doc>,
+  lookup: &FormulaValue<'doc>,
+  vector: &[FormulaValue<'doc>],
+  indices: impl Iterator<Item = usize>,
+  approximation: Option<Ordering>,
+) -> Option<usize> {
+  let mut best = None;
+  for index in indices {
+    let candidate = &vector[index];
+    let Some(ordering) = compare_xlookup_values(evaluator, candidate, lookup) else {
+      continue;
+    };
+    if ordering == Ordering::Equal {
+      return Some(index);
+    }
+    if Some(ordering) == approximation
+      && best.is_none_or(|previous| {
+        compare_xlookup_values(evaluator, &vector[previous], candidate) == approximation
+      })
+    {
+      best = Some(index);
+    }
+  }
+  best
+}
+
+fn xlookup_binary_index<'doc>(
+  evaluator: &FormulaEvaluator<'_, 'doc>,
+  lookup: &FormulaValue<'doc>,
+  vector: &[FormulaValue<'doc>],
+  ascending: bool,
+  approximation: Option<Ordering>,
+) -> Option<usize> {
+  let mut low = 0;
+  let mut high = vector.len();
+  let mut exact = None;
+  while low < high {
+    // Excel probes the lower midpoint and keeps looking toward the first ascending
+    // or last descending exact match.
+    let mid = low + (high - low - 1) / 2;
+    let ordering = compare_xlookup_values(evaluator, &vector[mid], lookup)?;
+    if ordering == Ordering::Equal {
+      exact = Some(mid);
+    }
+    if (ordering == Ordering::Less) == ascending {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if exact.is_some() {
+    return exact;
+  }
+  // Use the physical neighbor at the insertion point, including mixed cell types.
+  if (approximation? == Ordering::Greater) == ascending {
+    (low < vector.len()).then_some(low)
+  } else {
+    low.checked_sub(1)
   }
 }
 
-fn lookup_best_range_match<'doc>(
+fn match_approximate_fallback<'doc>(
   evaluator: &FormulaEvaluator<'_, 'doc>,
   vector: &[FormulaValue<'doc>],
   plan: &LookupPlan<'doc>,
@@ -3172,34 +3083,21 @@ fn lookup_best_range_match<'doc>(
     {
       continue;
     }
-    let replace = match (plan.op(), found) {
-      (QueryOp::LessOrEqual, Some(found_index)) => {
-        lookup_compare_cells(evaluator, candidate, &vector[found_index]) > 0
-      }
-      (QueryOp::GreaterOrEqual, Some(found_index)) => {
-        lookup_compare_cells(evaluator, candidate, &vector[found_index]) < 0
-      }
-      (_, Some(_)) => false,
-      (_, None) => true,
-    };
-    if replace {
+    if found
+      .is_none_or(|previous| lookup_compare_cells(evaluator, candidate, &vector[previous]) > 0)
+    {
       found = Some(index);
     }
   }
   found
 }
 
-fn lookup_binary_search<'doc>(
+fn lookup_sorted_at_most_index<'doc>(
   evaluator: &FormulaEvaluator<'_, 'doc>,
   vector: &[FormulaValue<'doc>],
   plan: &LookupPlan<'doc>,
-  sorted_ascending: bool,
   empty_is_less: bool,
-  first_exact: bool,
 ) -> Option<usize> {
-  if vector.is_empty() {
-    return None;
-  }
   let mut low = 0usize;
   let mut high = vector.len();
   let mut exact = None;
@@ -3210,50 +3108,21 @@ fn lookup_binary_search<'doc>(
       exact = Some(mid);
       break;
     }
-    if sorted_ascending {
-      if cmp < 0 {
-        low = mid + 1;
-      } else {
-        high = mid;
-      }
-    } else if cmp > 0 {
+    if cmp < 0 {
       low = mid + 1;
     } else {
       high = mid;
     }
   }
-  if let Some(mut index) = exact {
-    if first_exact && sorted_ascending {
-      while index > 0 && lookup_same_match_value(&vector[index], &vector[index - 1]) {
-        index -= 1;
-      }
-    } else {
-      while index + 1 < vector.len() && lookup_same_match_value(&vector[index], &vector[index + 1])
-      {
-        index += 1;
-      }
+  let index = if let Some(mut index) = exact {
+    while index + 1 < vector.len() && lookup_same_match_value(&vector[index], &vector[index + 1]) {
+      index += 1;
     }
-    return lookup_binary_result_index(vector, plan, index);
-  }
-  if plan.op() == QueryOp::Equal {
-    return None;
-  }
-  let index = match (sorted_ascending, plan.op()) {
-    (true, QueryOp::LessOrEqual) => low.checked_sub(1),
-    (true, QueryOp::GreaterOrEqual) => (low < vector.len()).then_some(low),
-    (false, QueryOp::LessOrEqual) => (low < vector.len()).then_some(low),
-    (false, QueryOp::GreaterOrEqual) => low.checked_sub(1),
-    _ => None,
-  }?;
-  lookup_binary_result_index(vector, plan, index)
-}
-
-fn lookup_binary_result_index<'doc>(
-  vector: &[FormulaValue<'doc>],
-  plan: &LookupPlan<'doc>,
-  index: usize,
-) -> Option<usize> {
-  (lookup_candidate_type_matches(plan, vector.get(index)?)).then_some(index)
+    index
+  } else {
+    low.checked_sub(1)?
+  };
+  lookup_candidate_type_matches(plan, &vector[index]).then_some(index)
 }
 
 fn lookup_candidate_type_matches(plan: &LookupPlan<'_>, candidate: &FormulaValue<'_>) -> bool {
@@ -3440,7 +3309,7 @@ fn matrix_can_broadcast(
 }
 
 fn matrix_binary_extent(left: usize, right: usize, grammar: FormulaGrammar) -> usize {
-  if matches!(grammar, FormulaGrammar::ExcelA1 | FormulaGrammar::ExcelR1C1) {
+  if grammar.is_excel() {
     // Office keeps the union of operand shapes; missing non-singleton elements
     // are #N/A (DynamicArrayFixture.xlsx F25:F28), not truncated or repeated.
     left.max(right)
@@ -3457,11 +3326,10 @@ fn matrix_binary_item<'a, 'doc>(
   matrix: &'a [Vec<FormulaValue<'doc>>],
   row: usize,
   column: usize,
-) -> &'a FormulaValue<'doc> {
+) -> Option<&'a FormulaValue<'doc>> {
   matrix
     .get(if matrix.len() == 1 { 0 } else { row })
     .and_then(|row| row.get(if row.len() == 1 { 0 } else { column }))
-    .unwrap_or(&FormulaValue::Error(FormulaErrorValue::NA))
 }
 
 fn formula_error_matches(value: &FormulaValue<'_>, na_only: bool) -> bool {
@@ -3657,6 +3525,22 @@ fn arithmetic_operator_matrix_number(value: &FormulaValue<'_>) -> Option<f64> {
     FormulaValue::Boolean(value) => Some(if *value { 1.0 } else { 0.0 }),
     FormulaValue::Blank => Some(0.0),
     _ => None,
+  }
+}
+
+fn arithmetic_has_array_operand(left: &FormulaValue<'_>, right: &FormulaValue<'_>) -> bool {
+  matches!(
+    (left, right),
+    (FormulaValue::Reference(_) | FormulaValue::Matrix(_), _)
+      | (_, FormulaValue::Reference(_) | FormulaValue::Matrix(_))
+  )
+}
+
+fn arithmetic_number_result<'doc>(result: f64) -> FormulaValue<'doc> {
+  if result.is_finite() {
+    FormulaValue::Number(normalize_formula_number(result))
+  } else {
+    FormulaValue::Error(FormulaErrorValue::Num)
   }
 }
 
@@ -3979,6 +3863,13 @@ fn aggregate_function_value<'doc>(
     12 => {
       let mut values = values;
       percentile_sorted(&mut values, 0.5, PercentileKind::Inc)
+    }
+    13 if evaluator.grammar.is_excel() => {
+      return Some(
+        mode_ms_values(&values)
+          .and_then(|modes| modes.first().copied())
+          .ok_or(FormulaErrorValue::NA),
+      );
     }
     13 => mode_slice(&values),
     14 => kth_value(values, k?.ceil(), true),
@@ -4466,24 +4357,25 @@ pub(crate) fn column_index_to_name(mut column: u32) -> String {
   name.into_iter().rev().collect()
 }
 
-pub(crate) fn parse_table_reference<'doc>(
+pub(crate) fn resolve_table_reference<'doc>(
   book: &FormulaEvaluationBook<'doc>,
   text: &str,
   current_sheet: SheetId,
   current_address: Option<CellAddress>,
-) -> Option<QualifiedRange<'doc>> {
+) -> Option<Result<QualifiedRange<'doc>, FormulaErrorValue>> {
   let selection = crate::parser::parse_table_reference_selection(text)?;
   let table = if selection.table_name.is_empty() {
     // MS-XLSX 2.2.2: an omitted table identifier refers to the table that
     // contains this formula cell, including its header and totals rows.
-    let address = current_address?;
-    book.tables.values().find(|table| {
-      table.sheet == current_sheet
-        && address.column >= table.range.start.column.min(table.range.end.column)
-        && address.column <= table.range.start.column.max(table.range.end.column)
-        && address.row >= table.range.start.row.min(table.range.end.row)
-        && address.row <= table.range.start.row.max(table.range.end.row)
-    })?
+    let Some(table) = current_address.and_then(|address| {
+      book
+        .tables
+        .values()
+        .find(|table| table.sheet == current_sheet && cell_in_range(address, &table.range))
+    }) else {
+      return Some(Err(FormulaErrorValue::Ref));
+    };
+    table
   } else {
     book
       .tables
@@ -4501,14 +4393,14 @@ pub(crate) fn parse_table_reference<'doc>(
     range.start.column = table.range.start.column + first;
     range.end.column = table.range.start.column + last;
   }
-  Some(QualifiedRange {
+  Some(Ok(QualifiedRange {
     sheet: table.sheet,
     sheet_name: None,
     end_sheet_name: None,
     range,
     start_flags: AddressFlags::default(),
     end_flags: AddressFlags::default(),
-  })
+  }))
 }
 
 fn table_reference_item_range(
@@ -4611,9 +4503,13 @@ fn first_error_in_value<'doc>(value: &FormulaValue<'doc>) -> Option<FormulaValue
 }
 
 fn format_dollar_value(value: f64, digits: usize) -> String {
-  let sign = if value.is_sign_negative() { "-" } else { "" };
+  let prefix = if value.is_sign_negative() { "-$" } else { "$" };
   let formatted = format!("{:.*}", digits, value.abs());
-  let (integer, fraction) = formatted.split_once('.').unwrap_or((&formatted, ""));
+  group_dollar_digits(prefix, &formatted)
+}
+
+fn group_dollar_digits(prefix: &str, formatted: &str) -> String {
+  let (integer, fraction) = formatted.split_once('.').unwrap_or((formatted, ""));
   let mut grouped = String::new();
   for (index, ch) in integer.chars().rev().enumerate() {
     if index > 0 && index % 3 == 0 {
@@ -4622,10 +4518,10 @@ fn format_dollar_value(value: f64, digits: usize) -> String {
     grouped.push(ch);
   }
   let integer = grouped.chars().rev().collect::<String>();
-  if digits == 0 {
-    format!("{sign}${integer}")
+  if fraction.is_empty() {
+    format!("{prefix}{integer}")
   } else {
-    format!("{sign}${integer}.{fraction}")
+    format!("{prefix}{integer}.{fraction}")
   }
 }
 
@@ -4959,24 +4855,11 @@ fn english_month_number(text: &str) -> Option<u8> {
   }
 }
 
-pub(crate) fn valid_date_serial_with_system(
-  year: i32,
-  month: i32,
-  day: i32,
+pub(crate) fn formula_number_from_text(
+  text: &str,
   date_system: DateSystem,
+  grammar: FormulaGrammar,
 ) -> Option<f64> {
-  if !(1..=12).contains(&month) || day < 1 {
-    return None;
-  }
-  let days = days_from_civil(year, month, day)?;
-  let (actual_year, actual_month, actual_day) = civil_from_days(days)?;
-  if actual_year != year || actual_month != month as u32 || actual_day != day as u32 {
-    return None;
-  }
-  date_serial_with_system(year, month, day, date_system)
-}
-
-pub(crate) fn formula_number_from_text(text: &str, date_system: DateSystem) -> Option<f64> {
   let text = text.trim();
   if text.is_empty() {
     return None;
@@ -4986,7 +4869,7 @@ pub(crate) fn formula_number_from_text(text: &str, date_system: DateSystem) -> O
     .ok()
     .or_else(|| crate::parser::grouped_formula_number(text))
     .or_else(|| parse_date_time_number(text, date_system))
-    .or_else(|| parse_permissive_excel_number(text))
+    .or_else(|| parse_permissive_excel_number(text, grammar.is_excel()))
 }
 
 fn parse_date_time_number(text: &str, date_system: DateSystem) -> Option<f64> {
@@ -5003,7 +4886,7 @@ fn parse_date_time_number(text: &str, date_system: DateSystem) -> Option<f64> {
   }
 }
 
-fn parse_permissive_excel_number(text: &str) -> Option<f64> {
+fn parse_permissive_excel_number(text: &str, excel: bool) -> Option<f64> {
   let mut previous_was_digit = false;
   let mut whitespace_after_digit = false;
   for ch in text.chars() {
@@ -5017,49 +4900,39 @@ fn parse_permissive_excel_number(text: &str) -> Option<f64> {
     previous_was_digit = ch.is_ascii_digit();
     whitespace_after_digit = false;
   }
-  let mut text = text
+  let compact = text
     .chars()
     .filter(|ch| !ch.is_whitespace())
     .collect::<String>();
-  let percent_count = text.chars().rev().take_while(|ch| *ch == '%').count();
-  if percent_count != 0 {
-    text.truncate(text.len() - percent_count);
-  }
-
-  let mut consumed_sign = false;
-  let sign = if let Some(rest) = text.strip_prefix('+') {
-    text = rest.to_string();
-    consumed_sign = true;
-    ""
-  } else if let Some(rest) = text.strip_prefix('-') {
-    text = rest.to_string();
-    consumed_sign = true;
-    "-"
-  } else {
-    ""
-  };
-  if let Some(rest) = text.strip_prefix('$') {
-    text = rest.to_string();
-  }
-  if consumed_sign && (text.starts_with('+') || text.starts_with('-')) {
-    return None;
-  }
-  let sign = if sign.is_empty() && !consumed_sign {
-    if let Some(rest) = text.strip_prefix('+') {
-      text = rest.to_string();
-      ""
-    } else if let Some(rest) = text.strip_prefix('-') {
-      text = rest.to_string();
-      "-"
-    } else {
-      ""
-    }
-  } else {
+  let parentheses = excel
+    .then(|| compact.strip_prefix('(')?.strip_suffix(')'))
+    .flatten();
+  let text = parentheses.unwrap_or(&compact);
+  let mantissa = text.trim_end_matches('%');
+  let percent_count = text.len() - mantissa.len();
+  let mut text = mantissa;
+  let mut sign = text.strip_prefix(['+', '-']).map(|rest| {
+    let sign = text.as_bytes()[0];
+    text = rest;
     sign
-  };
-  if text.is_empty() || text.starts_with(',') || text.matches('$').count() != 0 {
+  });
+  if let Some(rest) = text.strip_prefix(|ch| ch == '$' || excel && matches!(ch, '¥' | '€')) {
+    if excel && percent_count != 0 {
+      return None;
+    }
+    text = rest;
+    if sign.is_none() {
+      sign = text.strip_prefix(['+', '-']).map(|rest| {
+        let sign = text.as_bytes()[0];
+        text = rest;
+        sign
+      });
+    }
+  }
+  if text.starts_with(['+', '-', ',']) || parentheses.is_some() && sign.is_some() {
     return None;
   }
+  let mut numeric = Cow::Borrowed(text);
   if text.contains(',') {
     let mantissa_end = text.find(['e', 'E']).unwrap_or(text.len());
     let mantissa = &text[..mantissa_end];
@@ -5079,12 +4952,14 @@ fn parse_permissive_excel_number(text: &str) -> Option<f64> {
     {
       return None;
     }
-    text = text.replace(',', "");
+    numeric = Cow::Owned(text.replace(',', ""));
   }
-  format!("{sign}{text}")
-    .parse::<f64>()
-    .ok()
-    .map(|value| value / 100_f64.powi(percent_count as i32))
+  let magnitude = numeric.parse::<f64>().ok()? / 100_f64.powi(percent_count as i32);
+  Some(if parentheses.is_some() || sign == Some(b'-') {
+    -magnitude
+  } else {
+    magnitude
+  })
 }
 
 fn push_unique_qualified_range<'doc>(

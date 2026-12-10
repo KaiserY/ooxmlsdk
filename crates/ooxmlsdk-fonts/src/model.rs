@@ -501,8 +501,27 @@ impl<'a> FontRegistry<'a> {
     request: &FontRequest<'_>,
   ) -> usize {
     let mut registered = 0usize;
-    let platform_fonts = font_timing("platform font query", || {
-      platform_system_query_fonts(query_family, request)
+    let (platform_fonts, regular_family_alias) = font_timing("platform font query", || {
+      let fonts = platform_system_query_fonts(query_family, request);
+      if fonts.is_empty()
+        && let PlatformFontQueryFamily::Name(name) = query_family
+        && let Some(family) = regular_family_name(name)
+      {
+        let normalized = normalize_family(name);
+        if !self
+          .book
+          .faces
+          .iter()
+          .any(|face| family_matches_names(face, std::slice::from_ref(&normalized)))
+        {
+          // An authored "Calibri Regular" selects the installed family with
+          // the run's weight and slant. Its regular face omits the subfamily
+          // from name ID 4, so an exact full-name query finds no match.
+          let query = PlatformFontQueryFamily::Name(family.to_owned());
+          return (platform_system_query_fonts(&query, request), true);
+        }
+      }
+      (fonts, false)
     });
     for platform_font in platform_fonts {
       let mut face = (*platform_font.face).clone();
@@ -513,7 +532,7 @@ impl<'a> FontRegistry<'a> {
           .postscript_name
           .as_deref()
           .is_some_and(|name| normalized_family_eq_normalized(name, &normalized));
-        if postscript_match {
+        if postscript_match || regular_family_alias {
           push_unique_string(&mut face.family_names, family.clone());
         } else if !family_matches_names(&face, std::slice::from_ref(&normalized)) {
           continue;
@@ -2295,6 +2314,9 @@ pub struct ShapeOptions<'a> {
   /// Retain nominal glyph metrics for explicitly measured nonprinting text.
   /// Consumers remain responsible for omitting its ink at output.
   pub preserve_default_ignorables: bool,
+  /// Retain the advances of redundant emoji presentation selectors in
+  /// worksheet fixed output.
+  pub spreadsheet_emoji_selector_glyphs: bool,
   /// Word keeps literal U+2028/U+2029 in the selected face. If that face
   /// lacks the character, use a blank half-em instead of a symbol fallback.
   /// Existing glyphs (including visible control glyphs) survive.
@@ -2330,6 +2352,7 @@ impl Default for ShapeOptions<'_> {
       preserve_arabic_mark_components: false,
       wordprocessingml_arabic_lookup_order: false,
       preserve_default_ignorables: false,
+      spreadsheet_emoji_selector_glyphs: false,
       wordprocessingml_blank_separators: false,
       wordprocessingml_no_break_hyphen: false,
       wordprocessingml_fixed_cjk_metrics: false,
@@ -2358,6 +2381,7 @@ impl<'a> ShapeOptions<'a> {
       preserve_arabic_mark_components: false,
       wordprocessingml_arabic_lookup_order: false,
       preserve_default_ignorables: false,
+      spreadsheet_emoji_selector_glyphs: false,
       wordprocessingml_blank_separators: false,
       wordprocessingml_no_break_hyphen: false,
       wordprocessingml_fixed_cjk_metrics: false,
@@ -2618,6 +2642,19 @@ impl<'book> ResolvedFont<'book> {
     if !normalization_barriers.is_empty() {
       return Err(FontError::ShapingFailed);
     }
+    if options.spreadsheet_emoji_selector_glyphs
+      && text.contains("\u{fe0f}\u{fe0f}")
+      && let Some(blank) = invisible_glyph
+    {
+      realize_spreadsheet_emoji_selectors(
+        text,
+        runtime_face,
+        shape_size,
+        horizontal_scale,
+        blank,
+        &mut glyphs,
+      );
+    }
     if tracking.abs() > f32::EPSILON {
       // ECMA-376 Part 1 §17.3.2.35 adds pitch after each character. A
       // combining mark can produce another glyph in the base's source
@@ -2818,6 +2855,8 @@ pub struct ScriptScanOptions {
   pub app_script: TextScript,
   pub small_caps: bool,
   pub powerpoint_shape_text: bool,
+  /// Realize Western decimal digits through the complex font in Arabic text.
+  pub powerpoint_arabic_digits: bool,
   /// Apply the explicit WordprocessingML rFonts slot classification before
   /// falling back to Unicode Script for Common characters.
   pub wordprocessingml_font_slots: bool,
@@ -2856,6 +2895,7 @@ impl Default for ScriptScanOptions {
       app_script: TextScript::Common,
       small_caps: false,
       powerpoint_shape_text: false,
+      powerpoint_arabic_digits: false,
       wordprocessingml_font_slots: false,
       wordprocessingml_complex_numbering: false,
       wordprocessingml_no_break_hyphen: false,
@@ -2909,12 +2949,12 @@ fn small_caps_script_direction_runs(
     let cluster = &text[range.clone()];
     // ISO/IEC 29500-1 §17.3.2.33 limits the synthesized form to lowercase
     // letters and leaves non-alphabetic characters unchanged. Word's fixed
-    // output also keeps digits and punctuation at the authored size, while
-    // whitespace uses the reduced advance of the surrounding small-cap text.
+    // output also keeps digits and punctuation at the authored size. Its
+    // blanks use the reduced em; PowerPoint keeps the full advance for blanks.
     // Classify a complete grapheme so a lowercase base and its combining
     // marks are never shaped at different sizes.
-    let reduced =
-      cluster.chars().any(char::is_lowercase) || cluster.chars().all(char::is_whitespace);
+    let reduced = cluster.chars().any(char::is_lowercase)
+      || (!options.powerpoint_shape_text && cluster.chars().all(char::is_whitespace));
     if let Some(active) = active_reduced
       && active != reduced
     {
@@ -3090,7 +3130,11 @@ fn script_direction_runs_for_slot_segment_into(
         neighbor,
         TextScript::Han | TextScript::Hiragana | TextScript::Katakana | TextScript::Hangul
       );
-      if east_asian && (' '..='~').contains(&ch) {
+      if matches!(ch, '§' | '¨' | '°' | '±' | '´' | '×' | '÷') {
+        // ECMA-376 §21.1.2.3 assigns these Latin-1 gaps to the East Asian
+        // font slot. PowerPoint paints them separately from the Latin run.
+        Some(TextScript::EastAsianSymbol)
+      } else if east_asian && (' '..='~').contains(&ch) {
         Some(TextScript::Latin)
       } else if !ch.is_ascii()
         && (('\u{3000}'..='\u{303f}').contains(&ch)
@@ -3105,6 +3149,7 @@ fn script_direction_runs_for_slot_segment_into(
         })
       } else {
         strong_text_script(ch, options)
+          .or_else(|| (neighbor == TextScript::EastAsianSymbol).then_some(leading_script))
       }
     } else {
       strong_text_script(ch, options)
@@ -3628,6 +3673,34 @@ pub enum FontCharset {
   Other(u8),
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WindowsVectorFont {
+  Roman,
+  Modern,
+  Script,
+}
+
+impl WindowsVectorFont {
+  pub const OUTLINE_SUBSTITUTE: &'static str = "Arial";
+
+  pub fn from_family(family: &str, charset: Option<FontCharset>) -> Option<Self> {
+    if charset != Some(FontCharset::Oem) {
+      return None;
+    }
+    [Self::Roman, Self::Modern, Self::Script]
+      .into_iter()
+      .find(|font| font.family().eq_ignore_ascii_case(family))
+  }
+
+  pub const fn family(self) -> &'static str {
+    match self {
+      Self::Roman => "Roman",
+      Self::Modern => "Modern",
+      Self::Script => "Script",
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TextDirection {
   #[default]
@@ -3649,6 +3722,7 @@ pub enum TextScript {
   Hiragana,
   Katakana,
   Hangul,
+  EastAsianSymbol,
   Arabic,
   Hebrew,
   Devanagari,
@@ -3658,16 +3732,22 @@ pub enum TextScript {
 
 const DEFAULT_OFFICE_ALIASES: &[(&str, &str)] = &[
   ("Courier", "Courier New"),
-  // Windows FontSubstitutes resolves these legacy GDI names to Arial.
-  // Native Word controls retain Helvetica as a logical PDF name while
-  // embedding Arial; this name mapping precedes missing-face metadata.
+  // Office fixed output realizes Helvetica and Helv with scalable Arial.
+  // Windows lists Arial for Helvetica and bitmap MS Sans Serif for Helv.
   ("Helvetica", "Arial"),
   ("Helv", "Arial"),
   // Windows exposes this legacy GDI name through the system FontSubstitutes
   // table. Office therefore resolves authored `Times` text to the installed
   // Times New Roman face before fixed-format export.
   ("Times", "Times New Roman"),
+  // Word, Excel and PowerPoint use the same scalable substitute for the
+  // legacy Tms Rmn bitmap alias.
+  ("Tms Rmn", "Times New Roman"),
   ("TimesNewRomanPSMT", "Times New Roman"),
+  // Windows FontSubstitutes registers the English GB2312 aliases. The
+  // localized names with that suffix use the application's missing-face path.
+  ("KaiTi_GB2312", "KaiTi"),
+  ("FangSong_GB2312", "FangSong"),
   // Office documents can store the Simplified Chinese localized family name,
   // while the same installed face is commonly exposed by platform APIs under its
   // English family name.
@@ -4122,6 +4202,12 @@ fn normalize_family(value: &str) -> String {
     .filter(|ch| !ch.is_ascii_whitespace() && *ch != '-' && *ch != '_')
     .flat_map(char::to_lowercase)
     .collect()
+}
+
+fn regular_family_name(value: &str) -> Option<&str> {
+  let (family, style) = value.trim().rsplit_once(char::is_whitespace)?;
+  let family = family.trim_end();
+  (!family.is_empty() && style.eq_ignore_ascii_case("regular")).then_some(family)
 }
 
 fn family_matches_names(face: &FontFaceInfo<'_>, target_names: &[String]) -> bool {
@@ -5495,6 +5581,16 @@ fn first_strong_text_script(text: &str, options: ScriptScanOptions) -> Option<Te
 }
 
 fn strong_text_script(ch: char, options: ScriptScanOptions) -> Option<TextScript> {
+  if options.powerpoint_arabic_digits {
+    if ch.is_ascii_digit() {
+      return Some(TextScript::Arabic);
+    }
+    if matches!(ch, '-' | '.') {
+      // The numeric font does not carry over to Western separators. An
+      // independently resolved RTL portion can still use its complex face.
+      return Some(TextScript::Latin);
+    }
+  }
   let ch = if options.wordprocessingml_no_break_hyphen && ch == '\u{2011}' {
     '-'
   } else {
@@ -5842,6 +5938,66 @@ fn glyph_text_range(text: &str, infos: &[harfrust::GlyphInfo], index: usize) -> 
   start.min(text.len())..end.min(text.len())
 }
 
+fn realize_spreadsheet_emoji_selectors(
+  text: &str,
+  face: &RuntimeFace,
+  size: FontSize,
+  scale: f32,
+  hidden_glyph: u32,
+  glyphs: &mut [ShapedGlyph],
+) {
+  const SELECTOR: char = '\u{fe0f}';
+  const PRINT_DOT_PT: f32 = 72.0 / 600.0;
+  let units = face
+    .skrifa()
+    .head()
+    .map(|head| f32::from(head.units_per_em()))
+    .unwrap_or(1.0);
+  let selector_glyph = face
+    .skrifa()
+    .charmap()
+    .map(SELECTOR)
+    .unwrap_or(SkrifaGlyphId::NOTDEF);
+  let advance = face
+    .skrifa()
+    .glyph_metrics(SkrifaSize::unscaled(), face.location())
+    .advance_width(selector_glyph)
+    .unwrap_or_default();
+  let width = (advance / units * size.0 / PRINT_DOT_PT).round() * PRINT_DOT_PT * scale;
+  for cluster in glyphs.chunk_by_mut(|left, right| left.text_range == right.text_range) {
+    let range = cluster[0].text_range.clone();
+    let source = &text[range.clone()];
+    let without_selectors = source.trim_end_matches(SELECTOR);
+    let first_extra = range.start + without_selectors.len() + SELECTOR.len_utf8();
+    if without_selectors.is_empty() || first_extra >= range.end {
+      continue;
+    }
+    let extra = text[first_extra..range.end].char_indices().rev();
+    let mut start = range.end;
+    for (glyph, (offset, selector)) in cluster.iter_mut().rev().zip(extra) {
+      if glyph.glyph_id != hidden_glyph || glyph.x_advance_pt != 0.0 {
+        break;
+      }
+      start = first_extra + offset;
+      // A face without a nominal selector uses the missing-glyph advance,
+      // with the blank outline of the selector in the native export.
+      if selector_glyph != SkrifaGlyphId::NOTDEF {
+        glyph.glyph_id = selector_glyph.to_u32();
+      }
+      glyph.cluster = start as u32;
+      glyph.text_range = start..start + selector.len_utf8();
+      glyph.source_char = Some(selector);
+      glyph.x_advance_pt = width;
+    }
+    for glyph in cluster
+      .iter_mut()
+      .filter(|glyph| glyph.text_range.start == range.start)
+    {
+      glyph.text_range.end = start;
+    }
+  }
+}
+
 #[derive(Clone, Debug)]
 struct SourceTextRange {
   shaped: Range<usize>,
@@ -6066,7 +6222,7 @@ fn harf_direction(direction: TextDirection) -> Option<HarfDirection> {
 
 fn harf_script(script: TextScript) -> Option<HarfScript> {
   match script {
-    TextScript::Common => Some(script::COMMON),
+    TextScript::Common | TextScript::EastAsianSymbol => Some(script::COMMON),
     TextScript::Latin => Some(script::LATIN),
     TextScript::Cyrillic => Some(script::CYRILLIC),
     TextScript::Greek => Some(script::GREEK),
@@ -6123,6 +6279,28 @@ mod tests {
       selected.push(resolved.font_id);
     }
     assert_eq!(selected[0], selected[1]);
+  }
+
+  #[test]
+  fn platform_regular_family_name_preserves_bold_and_italic() {
+    if !platform_has_font("Calibri", "Calibri-BoldItalic") {
+      return;
+    }
+    let mut registry = FontRegistry::new();
+    let mut request = FontRequest {
+      family: Some(Cow::Borrowed("Calibri")),
+      bold: true,
+      italic: true,
+      ..Default::default()
+    };
+    registry.register_system_query_fonts(&request).unwrap();
+    let expected = registry.resolve(&request).unwrap().font_id;
+    request.family = Some(Cow::Borrowed(" CALIBRI   regular "));
+    registry.register_system_query_fonts(&request).unwrap();
+    let actual = registry.resolve(&request).unwrap();
+    assert_eq!(actual.font_id, expected);
+    let face = registry.face(&actual.font_id).unwrap();
+    assert_eq!(face.postscript_name.as_deref(), Some("Calibri-BoldItalic"));
   }
 
   #[test]
@@ -6730,21 +6908,23 @@ mod tests {
   }
 
   #[test]
-  fn default_office_policy_maps_windows_times_alias() {
+  fn default_office_policy_maps_windows_times_aliases() {
     let mut registry = FontRegistry::with_default_policy();
     registry.register_face(
       FontSource::System,
       FontFaceInfo::synthetic("times-new-roman", "Times New Roman"),
     );
 
-    let request = FontRequest {
-      family: Some(Cow::Borrowed("Times")),
-      ..FontRequest::default()
-    };
-    let resolved = registry.resolve(&request).unwrap();
+    for family in ["Times", "Tms Rmn"] {
+      let request = FontRequest {
+        family: Some(Cow::Borrowed(family)),
+        ..FontRequest::default()
+      };
+      let resolved = registry.resolve(&request).unwrap();
 
-    assert_eq!(resolved.font_id, FontId(Arc::from("times-new-roman")));
-    assert_eq!(resolved.resolved_family, Cow::Borrowed("Times New Roman"));
+      assert_eq!(resolved.font_id, FontId(Arc::from("times-new-roman")));
+      assert_eq!(resolved.resolved_family, Cow::Borrowed("Times New Roman"));
+    }
   }
 
   #[test]

@@ -1,26 +1,36 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{ControlFlow, RangeInclusive};
 use std::sync::Arc;
 
+use super::drawing::excel_unrotated_anchor_rect;
 use super::import::ExcelImport;
 use super::model::split_defined_name_ranges;
-use super::page_settings::CalcPageSettings;
-use super::pivot::pivot_print_address;
+use super::page_settings::{CalcPageSettings, office_print_mul_div};
+use super::pivot::{PivotPrintTitleField, pivot_print_address};
 use super::styles::DefinedNameBuiltin;
-use super::worksheet::{CalcCell, CalcRow, CalcSheet, CellAddress, CellRange, SheetType};
+use super::worksheet::{
+  CalcCell, CalcRow, CalcSheet, CellAddress, CellRange, SheetType, XLSX_MAX_COLUMN, XLSX_MAX_ROW,
+};
 use crate::localization::OfficeStringCatalog;
 use crate::model::{RgbColor, TextStyle};
 use crate::text_metrics::TextMetrics;
 use crate::units;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
+use ooxmlsdk_formula::DateSystem;
+use ooxmlsdk_formula::calc::datetime::{date_from_serial_with_system, is_displayable_calendar_day};
+use ooxmlsdk_formula::calc::number_format::{
+  DateTimeFormatError, NumberFormatAtom, SpreadsheetNumerals, format_dbnum_general,
+  format_elapsed_time_with_numerals, format_fixed_decimal_magnitude, format_general_number,
+  number_format_atoms, numeric_general_fallback,
+  numeric_section_index as number_format_section_index,
+  rounded_calendar_time_picture_with_numerals, scientific_mantissa_and_exponent,
+  selected_numeric_section, split_sections as split_number_format_sections,
+};
 use ooxmlsdk_formula::calc::numeric::round_to_decimal_places;
+use ooxmlsdk_formula::calc::text::office_boolean_text;
 const ZOOM_MIN: u32 = 10;
-// Excel's indexed-scatter printer profile retains one four-pixel band at the
-// authored 300dpi in each horizontal page clip. The band extends the paint
-// clip; it does not change the column pagination or drawing origin.
-pub(super) const INDEXED_SCATTER_HORIZONTAL_CLIP_EXTENSION_PT: f32 = 0.96;
-const XLSX_MAX_COLUMN: u32 = 16_384;
-const XLSX_MAX_ROW: u32 = 1_048_576;
+pub(super) const WORKSHEET_MINIMUM_LEADING_MARGIN_DOTS: i64 = 8;
 const CALC_CELL_TEXT_MARGIN_PT: f32 = 4.0;
 // LibreOffice sc/source/ui/view/printfun.cxx::ScPrintFunc::CalcZoom applies
 // this interoperability adjustment for width-only fit-to-page output.
@@ -56,11 +66,14 @@ pub(crate) struct CalcPrintPage<'a> {
   /// Worksheet print zoom before the fixed-output paper transform.
   pub(crate) zoom: u32,
   pub(crate) paper_scale_percent: u32,
-  pub(crate) pagination_paper_scale_percent: u32,
+  pub(super) heading_size_pt: (f32, f32),
   pub(crate) page_settings: &'a CalcPageSettings,
-  /// Margins retained from the preceding printed worksheet's printer context.
+  /// Margins retained from the preceding printed sheet's printer context.
   pub(crate) paper_mapping_settings: &'a CalcPageSettings,
   pub(crate) area: Option<CellRange>,
+  pub(super) text_overflow_end_column: u32,
+  pub(super) oblique_text_rows: Option<Arc<ObliqueTextRows>>,
+  pub(crate) trailing_text_column: Option<u32>,
   pub(crate) repeated_rows: Option<CellRange>,
   pub(crate) repeated_columns: Option<CellRange>,
   pub(crate) cells: Vec<Arc<CalcPrintCell<'a>>>,
@@ -69,6 +82,45 @@ pub(crate) struct CalcPrintPage<'a> {
   pub(crate) repeated_corner_cells: Vec<Arc<CalcPrintCell<'a>>>,
   pub(crate) drawing_anchor_count: usize,
   pub(crate) chart_count: usize,
+}
+
+impl<'a> CalcPrintPage<'a> {
+  pub(super) fn linked_picture_source(
+    import: &'a ExcelImport,
+    sheet: &'a CalcSheet,
+    area: CellRange,
+  ) -> Self {
+    Self {
+      sheet,
+      sheet_page_index: 0,
+      starts_print_area_row: true,
+      has_explicit_print_area: true,
+      page_number: 1,
+      total_pages: 1,
+      zoom: 100,
+      paper_scale_percent: 100,
+      heading_size_pt: (0.0, 0.0),
+      page_settings: &sheet.page_settings,
+      paper_mapping_settings: &sheet.page_settings,
+      area: Some(area),
+      text_overflow_end_column: 0,
+      oblique_text_rows: None,
+      trailing_text_column: None,
+      repeated_rows: None,
+      repeated_columns: None,
+      cells: print_cells_for_area(
+        import,
+        sheet,
+        area,
+        &mut ConditionalFormatEvalCache::default(),
+      ),
+      repeated_row_cells: Vec::new(),
+      repeated_column_cells: Vec::new(),
+      repeated_corner_cells: Vec::new(),
+      drawing_anchor_count: 0,
+      chart_count: 0,
+    }
+  }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -81,19 +133,75 @@ pub(crate) struct CalcPrintNamedRanges {
 #[derive(Clone, Debug)]
 pub(crate) struct CalcPrintCell<'a> {
   pub(crate) address: CellAddress,
+  pub(crate) pivot_title_field: Option<PivotPrintTitleField>,
   pub(crate) text: Cow<'a, str>,
   pub(crate) data_type: Option<x::CellValues>,
   pub(crate) style_index: Option<u32>,
   pub(crate) pivot_format_id: Option<u32>,
   pub(crate) rendered_text: String,
   pub(crate) rich_text_runs: &'a [super::workbook::SharedStringRun],
+  pub(super) phonetics: Option<&'a super::phonetics::PhoneticText>,
   pub(crate) number_format_state: NumberFormatRenderState,
-  pub(crate) number_format_color: Option<RgbColor>,
+  pub(crate) number_format_color: Option<NumberFormatColor>,
   pub(crate) number_format_layout: Option<Vec<NumberFormatLayoutItem>>,
   pub(crate) formula: bool,
   pub(crate) icon_set: Option<CalcPrintIconSet>,
   pub(crate) data_bar: Option<CalcPrintDataBar>,
   pub(crate) color_scale_fill: Option<CalcPrintColorScaleFill>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumberFormatColor {
+  CellFont,
+  Explicit(RgbColor),
+}
+
+impl CalcPrintCell<'_> {
+  fn paint_only(address: CellAddress, style_index: Option<u32>) -> Self {
+    Self {
+      address,
+      pivot_title_field: None,
+      text: Cow::Borrowed(""),
+      data_type: None,
+      style_index,
+      pivot_format_id: None,
+      rendered_text: String::new(),
+      rich_text_runs: &[],
+      phonetics: None,
+      number_format_state: NumberFormatRenderState::Raw,
+      number_format_color: None,
+      number_format_layout: None,
+      formula: false,
+      icon_set: None,
+      data_bar: None,
+      color_scale_fill: None,
+    }
+  }
+
+  pub(crate) fn owns_cell_value(&self) -> bool {
+    // A cached empty string or formula still owns its cell. A formatting
+    // placeholder neither blocks overflow nor prevents a repeated item.
+    !self.text.is_empty()
+      || !self.rendered_text.is_empty()
+      || self.formula
+      || matches!(
+        self.data_type,
+        Some(x::CellValues::String | x::CellValues::SharedString | x::CellValues::InlineString)
+      )
+  }
+
+  pub(super) fn retains_rich_text(&self, rendered_text: &str) -> bool {
+    !self.rich_text_runs.is_empty()
+      && self.number_format_layout.is_none()
+      && rendered_text == self.text
+  }
+
+  pub(super) fn has_scan_value(&self) -> bool {
+    !self.text.is_empty()
+      || self.formula
+      || self.data_type.is_some()
+      || !self.rich_text_runs.is_empty()
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +214,7 @@ pub(crate) struct CalcPrintDataBar {
   pub(crate) axis_color: RgbColor,
   pub(crate) gradient: bool,
   pub(crate) show_value: bool,
+  pub(crate) legacy: bool,
   pub(crate) direction: ooxmlsdk::schemas::x14::DataBarDirectionValues,
 }
 
@@ -131,6 +240,8 @@ pub(crate) enum NumberFormatRenderState {
   Number,
   Percent,
   DateTime,
+  ElapsedTime,
+  InvalidDate,
   UnsupportedFormatCode,
 }
 
@@ -147,6 +258,24 @@ struct CalcPrintDrawingSummary {
   charts: usize,
 }
 
+struct CalcPrintAreas {
+  ranges: Vec<CellRange>,
+  implicit_fit_range: Option<CellRange>,
+  has_implicit_used_range: bool,
+  text_overflow_end_column: u32,
+}
+
+type ObliqueTextRows = BTreeMap<u32, RangeInclusive<u32>>;
+
+impl CalcPrintAreas {
+  fn fit_ranges(&self) -> &[CellRange] {
+    self
+      .implicit_fit_range
+      .as_ref()
+      .map_or(self.ranges.as_slice(), std::slice::from_ref)
+  }
+}
+
 impl<'a> CalcPrintDocument<'a> {
   pub(crate) fn from_import(import: &'a ExcelImport) -> Self {
     // This is the first ScPrintFunc-shaped owner. Full range, break, and page
@@ -159,20 +288,43 @@ impl<'a> CalcPrintDocument<'a> {
       let mut conditional_eval_cache = ConditionalFormatEvalCache::default();
       let mut prepared_cells = HashMap::new();
       let named_ranges = CalcPrintNamedRanges::from_import(import, sheet);
-      let areas = print_areas_for_sheet(import, sheet, &named_ranges, &mut text_metrics);
-      let scale = print_scale_state(import, sheet, &areas, &named_ranges, &mut text_metrics);
+      let paper_scale_percent = if sheet.sheet_type == SheetType::Chartsheet {
+        100
+      } else {
+        sheet.page_settings.fixed_output_paper_scale_percent()
+      };
+      let pagination_page_size = sheet
+        .page_settings
+        .worksheet_pagination_page_size_pt(paper_scale_percent);
+      let page_column_capacity = fixed_zoom_column_capacity(sheet, pagination_page_size);
+      let print_areas = print_areas_for_sheet(
+        import,
+        sheet,
+        &named_ranges,
+        page_column_capacity,
+        &mut text_metrics,
+      );
+      let areas = &print_areas.ranges;
+      let scale = print_scale_state(
+        import,
+        sheet,
+        &print_areas,
+        &named_ranges,
+        &mut text_metrics,
+      );
+      let heading_size_pt = sheet.print_heading_size_pt(
+        last_print_heading_row(areas, &named_ranges),
+        fixed_output_content_scale(scale.zoom, paper_scale_percent),
+      );
       let page_areas = page_areas_for_sheet(
         import,
         sheet,
-        &areas,
+        areas,
         &named_ranges,
         CalcPrintPageCanvas {
-          zoom_percent: fixed_output_content_scale(
-            scale.zoom,
-            scale.pagination_paper_scale_percent,
-          ) * 100.0,
+          zoom_percent: scale.zoom as f32,
           top_down: scale.top_down,
-          page_size_pt: None,
+          page_size_pt: pagination_page_size,
         },
         &mut text_metrics,
       );
@@ -181,14 +333,15 @@ impl<'a> CalcPrintDocument<'a> {
         sheet,
         page_areas,
         &named_ranges,
-        scale.skip_empty,
+        print_areas.has_implicit_used_range,
+        page_column_capacity,
         &mut text_metrics,
       );
       let preflight_page_count = scale.preflight.map_or(page_areas.len(), |canvas| {
         let preflight_areas = page_areas_for_sheet(
           import,
           sheet,
-          &areas,
+          areas,
           &named_ranges,
           canvas,
           &mut text_metrics,
@@ -198,27 +351,101 @@ impl<'a> CalcPrintDocument<'a> {
           sheet,
           preflight_areas,
           &named_ranges,
-          scale.skip_empty,
+          print_areas.has_implicit_used_range,
+          page_column_capacity,
           &mut text_metrics,
         )
         .len()
       });
       let first_sheet_page = pages.len();
+      let oblique_text_rows = oblique_text_rows_by_print_area(import, sheet, areas, &page_areas);
+      let implicit_column_ends = if print_areas.has_implicit_used_range {
+        page_areas
+          .iter()
+          .filter_map(|(area, _)| area.map(|area| (area.start.col, area.end.col)))
+          .collect::<HashMap<_, _>>()
+      } else {
+        HashMap::new()
+      };
+      let mut first_value_rows = None;
       for (sheet_page_index, (area, drawing_summary)) in page_areas.into_iter().enumerate() {
+        let oblique_rows = area.and_then(|area| {
+          oblique_text_rows
+            .iter()
+            .find(|(range, _)| range.contains(area.start) && range.contains(area.end))
+            .map(|(_, rows)| rows)
+        });
         let starts_print_area_row = area.is_some_and(|page_area| {
           areas.iter().any(|print_area| {
             print_area.contains(page_area.start) && page_area.start.row == print_area.start.row
           })
         });
-        let cells = area
+        let (cells, trailing_text_column) = area
           .map(|area| {
-            print_cells_for_area_with_cache(
+            let mut scan_area = page_cell_scan_area(with_trailing_pivot_border_row(sheet, area));
+            if let Some(rows) = oblique_rows {
+              for (_, columns) in rows.range(area.start.row..=area.end.row) {
+                scan_area.end.col = scan_area.end.col.max(*columns.end());
+              }
+            }
+            if print_areas.has_implicit_used_range && area.start.col > 1 {
+              let zoom = fixed_output_content_scale(scale.zoom, paper_scale_percent);
+              let width_pt = sheet.page_settings.page_size_pt().0;
+              let last_column = print_areas.ranges[0].end.col;
+              // Include the cells across the paper edge for the continuation
+              // text scan. Their paint still uses the logical print rectangle.
+              while scan_area.end.col < last_column
+                && sheet.fixed_output_column_range_width_pt(area.start.col, scan_area.end.col, zoom)
+                  < width_pt
+              {
+                scan_area.end.col += 1;
+              }
+            }
+            let mut cells = print_cells_for_area_with_cache(
               import,
               sheet,
-              page_cell_scan_area(area),
+              scan_area,
               &mut conditional_eval_cache,
               &mut prepared_cells,
-            )
+            );
+            append_pivot_item_print_titles(
+              import,
+              sheet,
+              area,
+              &mut cells,
+              &mut conditional_eval_cache,
+              &mut prepared_cells,
+            );
+            let next_column_end = if starts_print_area_row {
+              None
+            } else {
+              implicit_column_ends.get(&(area.end.col + 1)).copied()
+            };
+            let trailing_text_column = first_trailing_print_text_column(
+              sheet,
+              area,
+              &cells,
+              &mut first_value_rows,
+              next_column_end,
+            );
+            if let Some(col) = trailing_text_column
+              && col > scan_area.end.col
+            {
+              let trailing_area = CellRange::new(
+                CellAddress { col, ..area.start },
+                CellAddress { col, ..area.end },
+              );
+              let mut trailing_cells = print_cells_for_area_with_cache(
+                import,
+                sheet,
+                trailing_area,
+                &mut conditional_eval_cache,
+                &mut prepared_cells,
+              );
+              trailing_cells.retain(|cell| trailing_area.contains(cell.address));
+              cells = merge_print_cells_by_scan_order(cells, trailing_cells);
+            }
+            (cells, trailing_text_column)
           })
           .unwrap_or_default();
         let repeated_row_cells = repeat_rows_for_page(area, named_ranges.repeat_rows)
@@ -263,13 +490,16 @@ impl<'a> CalcPrintDocument<'a> {
           page_number: pages.len() + 1,
           total_pages: 0,
           zoom: scale.zoom,
-          paper_scale_percent: scale.paper_scale_percent,
-          pagination_paper_scale_percent: scale.pagination_paper_scale_percent,
+          paper_scale_percent,
+          heading_size_pt,
           page_settings: &sheet.page_settings,
           paper_mapping_settings: &sheet.page_settings,
           repeated_rows: named_ranges.repeat_rows,
           repeated_columns: named_ranges.repeat_columns,
           area,
+          text_overflow_end_column: print_areas.text_overflow_end_column,
+          oblique_text_rows: oblique_rows.cloned(),
+          trailing_text_column,
           cells,
           repeated_row_cells,
           repeated_column_cells,
@@ -292,27 +522,95 @@ impl<'a> CalcPrintDocument<'a> {
   }
 }
 
-fn assign_paper_mapping_settings<'a>(pages: &mut [CalcPrintPage<'a>]) {
-  let mut previous = None::<(((f32, f32), u32), &'a CalcPageSettings)>;
+fn oblique_text_rows_by_print_area(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  areas: &[CellRange],
+  pages: &[(Option<CellRange>, CalcPrintDrawingSummary)],
+) -> Vec<(CellRange, Arc<ObliqueTextRows>)> {
+  if pages.len() < 2 {
+    return Vec::new();
+  }
+  let oblique_styles: HashSet<u32> = import
+    .styles
+    .cell_xfs
+    .iter()
+    .enumerate()
+    .filter(|(_, format)| {
+      format.apply_alignment
+        && format
+          .alignment
+          .is_some_and(|alignment| alignment.has_oblique_rotation())
+    })
+    .map(|(index, _)| index as u32)
+    .collect();
+  if oblique_styles.is_empty() {
+    return Vec::new();
+  }
+  areas
+    .iter()
+    .copied()
+    .filter(|&area| {
+      pages.iter().filter_map(|(page, _)| *page).any(|page| {
+        area.contains(page.start)
+          && area.contains(page.end)
+          && (page.start.col > area.start.col || page.end.col < area.end.col)
+      })
+    })
+    .filter_map(|area| {
+      let mut rows = ObliqueTextRows::new();
+      visit_physical_print_cells(sheet, area, |_, address, row, cell| {
+        if area.contains(address)
+          && !row.hidden
+          && oblique_styles.contains(&cell.style_index.unwrap_or_default())
+          && cell.has_value()
+          && !column_hidden(sheet, address.col)
+        {
+          rows
+            .entry(address.row)
+            .and_modify(|columns| {
+              *columns = address.col.min(*columns.start())..=address.col.max(*columns.end());
+            })
+            .or_insert(address.col..=address.col);
+        }
+      });
+      (!rows.is_empty()).then(|| (area, Arc::new(rows)))
+    })
+    .collect()
+}
+
+fn assign_paper_mapping_settings(pages: &mut [CalcPrintPage<'_>]) {
+  let mut previous = None;
   for sheet_pages in pages.chunk_by_mut(|a, b| std::ptr::eq(a.sheet, b.sheet)) {
     let page = &sheet_pages[0];
-    if page.sheet.sheet_type != super::worksheet::SheetType::Worksheet
-      || page.paper_scale_percent >= 100
-    {
-      previous = None;
+    let worksheet = page.sheet.sheet_type == SheetType::Worksheet;
+    let worksheet_mapping = worksheet && page.paper_scale_percent < 100;
+    let landscape_chart_mapping = page.sheet.sheet_type == SheetType::Chartsheet
+      && page.page_settings.orientation == Some(x::OrientationValues::Landscape)
+      && page.page_settings.printer_default_paper_scale_percent() < 100;
+    let worksheet_history_zoom = if worksheet_mapping {
+      Some(page.zoom)
+    } else if worksheet {
+      page.page_settings.fitted_paper_history_zoom()
+    } else {
+      None
+    };
+    let previous = previous.replace((page.page_settings, worksheet_history_zoom));
+    if !worksheet_mapping && !landscape_chart_mapping {
       continue;
     }
-    let requested_context = (page.page_settings.requested_page_size_pt(), page.zoom);
-    // Native alternating-margin and hidden-sheet controls retain the previous
-    // printed worksheet's margins, then replace that context for the next
-    // worksheet. Different paper/orientation or requested print zoom initializes
-    // its own context. Native20/21 controls reset it even though both realize
-    // 19% after paper mapping. Returning to an earlier context does not restore
-    // an older cached margin. All pages of one sheet share the same reference.
+    // Landscape chart sheets reuse the preceding paper body at authored 100%
+    // and after fit-to-page output. A manual zoom creates a separate canvas.
+    // Worksheets key the cache on their own zoom and device resolution.
     let settings = previous
-      .filter(|(context, _)| *context == requested_context)
-      .map_or(page.page_settings, |(_, settings)| settings);
-    previous = Some((requested_context, page.page_settings));
+      .filter(|(settings, zoom)| {
+        (if landscape_chart_mapping {
+          settings.fit_to_page || settings.scale == 100
+        } else {
+          *zoom == Some(page.zoom) && !page.page_settings.has_custom_print_dpi
+        }) && settings.requested_page_size_pt() == page.page_settings.requested_page_size_pt()
+      })
+      .map_or(page.page_settings, |(settings, _)| settings);
     for page in sheet_pages {
       page.paper_mapping_settings = settings;
     }
@@ -337,88 +635,57 @@ fn printable_page_areas(
   sheet: &CalcSheet,
   page_areas: Vec<Option<CellRange>>,
   named_ranges: &CalcPrintNamedRanges,
-  skip_empty: bool,
+  has_implicit_used_range: bool,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
 ) -> Vec<(Option<CellRange>, CalcPrintDrawingSummary)> {
-  let ordinary_used_range = sheet.used_range(&import.styles);
-  let uses_formatted_extent =
-    implicit_header_footer_uses_formatted_cell_extent(import, sheet, named_ranges);
-  let keep_empty_explicit_pages = !named_ranges.resolved_print_areas.is_empty();
-  let page_states = page_areas
-    .iter()
+  let mut pages = page_areas
+    .into_iter()
     .map(|area| {
-      let drawing_summary = drawing_summary_for_area(sheet, *area);
-      let empty = area.is_some_and(|area| print_area_is_empty(import, sheet, area, text_metrics))
-        && drawing_summary.anchors == 0
-        && drawing_summary.charts == 0
-        && [
-          repeat_rows_for_page(*area, named_ranges.repeat_rows),
-          repeat_columns_for_page(*area, named_ranges.repeat_columns),
-          repeat_corner_for_page(*area, named_ranges.repeat_rows, named_ranges.repeat_columns),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|titles| print_area_is_empty(import, sheet, titles, text_metrics));
-      (drawing_summary, empty)
+      let drawing_summary = drawing_summary_for_area(import, sheet, area);
+      (area, drawing_summary)
     })
     .collect::<Vec<_>>();
-  let last_implicit_printable_page = (!keep_empty_explicit_pages)
-    .then(|| page_states.iter().rposition(|(_, empty)| !empty))
-    .flatten();
-  // Headers alone do not make an implicit empty page printable. Retain blank
-  // explicit continuations, holes before later paint, repeated-title paint,
-  // and directly formatted horizontal header/footer continuations. Apply the
-  // same selection to the preliminary and realized printer canvases.
-  page_areas
-    .into_iter()
-    .zip(page_states)
-    .enumerate()
-    .filter_map(|(index, (area, (drawing_summary, empty)))| {
-      let implicit_page_before_content =
-        last_implicit_printable_page.is_some_and(|last| index < last);
-      let keep_formatted_page = area.is_some_and(|area| {
-        keep_formatted_horizontal_header_footer_page(
-          uses_formatted_extent,
-          ordinary_used_range,
+  if !named_ranges.resolved_print_areas.is_empty() {
+    return pages;
+  }
+
+  // Only the trailing empty suffix of an implicit print range is skipped.
+  // A drawing or repeated title can keep that suffix printable.
+  while pages.last().is_some_and(|(area, drawings)| {
+    drawings.anchors == 0
+      && drawings.charts == 0
+      && area.is_some_and(|area| {
+        print_area_is_empty(
+          import,
+          sheet,
           area,
-          sheet.has_nondefault_direct_cell_formatting_in_range(&import.styles, area),
+          has_implicit_used_range,
+          page_column_capacity,
+          text_metrics,
         )
-      });
-      (!should_skip_empty_print_page(
-        skip_empty,
-        empty,
-        implicit_page_before_content,
-        keep_formatted_page,
-        keep_empty_explicit_pages,
-      ))
-      .then_some((area, drawing_summary))
-    })
-    .collect()
-}
-
-fn should_skip_empty_print_page(
-  skip_empty: bool,
-  empty: bool,
-  implicit_page_before_content: bool,
-  keep_implicit_header_footer_page: bool,
-  keep_empty_explicit_pages: bool,
-) -> bool {
-  skip_empty
-    && empty
-    && !implicit_page_before_content
-    && !keep_implicit_header_footer_page
-    && !keep_empty_explicit_pages
-}
-
-fn keep_formatted_horizontal_header_footer_page(
-  uses_formatted_extent: bool,
-  ordinary_used_range: Option<CellRange>,
-  page_area: CellRange,
-  has_nondefault_direct_cell_formatting: bool,
-) -> bool {
-  uses_formatted_extent
-    && has_nondefault_direct_cell_formatting
-    && ordinary_used_range.is_some_and(|used| page_area.start.col > used.end.col)
+      })
+      && [
+        repeat_rows_for_page(*area, named_ranges.repeat_rows),
+        repeat_columns_for_page(*area, named_ranges.repeat_columns),
+        repeat_corner_for_page(*area, named_ranges.repeat_rows, named_ranges.repeat_columns),
+      ]
+      .into_iter()
+      .flatten()
+      .all(|titles| {
+        print_area_is_empty(
+          import,
+          sheet,
+          titles,
+          has_implicit_used_range,
+          page_column_capacity,
+          text_metrics,
+        )
+      })
+  }) {
+    pages.pop();
+  }
+  pages
 }
 
 fn page_cell_scan_area(area: CellRange) -> CellRange {
@@ -442,12 +709,121 @@ fn page_cell_scan_area(area: CellRange) -> CellRange {
   )
 }
 
+fn first_trailing_print_text_column(
+  sheet: &CalcSheet,
+  area: CellRange,
+  cells: &[Arc<CalcPrintCell<'_>>],
+  first_value_rows: &mut Option<BTreeMap<u32, u32>>,
+  next_column_end: Option<u32>,
+) -> Option<u32> {
+  if area.end.col >= XLSX_MAX_COLUMN
+    || cells
+      .iter()
+      .any(|cell| area.contains(cell.address) && cell.has_scan_value())
+  {
+    return None;
+  }
+  let next = area.end.col + 1;
+  // Excel can write one clipped text column on a page whose body has no
+  // values. The search reaches past empty columns and remembers earlier
+  // rows when a vertical break splits the band. Only cells in this page's
+  // own rows are drawn. Hidden values still bound the trailing column search.
+  let first_rows = first_value_rows.get_or_insert_with(|| {
+    let mut rows = BTreeMap::new();
+    for (row_position, row) in sheet.rows.iter().enumerate() {
+      let row_index = row.row_index.unwrap_or(row_position as u32 + 1);
+      for (cell_position, cell) in row.cells.iter().enumerate() {
+        if !cell.has_value() {
+          continue;
+        }
+        let address = cell.address().unwrap_or(CellAddress {
+          col: cell_position as u32 + 1,
+          row: row_index,
+        });
+        if let Some(address) = pivot_print_address(sheet, address) {
+          let first_row = rows.entry(address.col).or_insert(address.row);
+          *first_row = (*first_row).min(address.row);
+        }
+      }
+    }
+    rows
+  });
+  let column = first_rows
+    .range(next..=XLSX_MAX_COLUMN)
+    .find_map(|(&column, &row)| (row <= area.end.row).then_some(column))?;
+  // When the neighboring horizontal band starts with values in the first
+  // printed row, that band owns its text on the later vertical slices as
+  // well. This also holds when only a later column supplies the first row.
+  if next_column_end
+    .is_some_and(|end| column <= end && first_rows.range(next..=end).any(|(_, &row)| row == 1))
+  {
+    return None;
+  }
+  (!hidden_print_body_has_values(sheet, area)).then_some(column)
+}
+
+fn hidden_print_body_has_values(sheet: &CalcSheet, area: CellRange) -> bool {
+  let has_hidden_columns = sheet
+    .metrics
+    .columns
+    .iter()
+    .any(|column| column.hidden && column.first <= area.end.col && column.last >= area.start.col);
+  let body = sheet.range_rect(area);
+  sheet
+    .rows_intersecting_print_area(area)
+    .filter(|(_, row)| row.hidden || has_hidden_columns)
+    .any(|(row_index, row)| {
+      row.cells.iter().enumerate().any(|(cell_position, cell)| {
+        if !cell.has_value() {
+          return false;
+        }
+        let address = cell.address().unwrap_or(CellAddress {
+          col: cell_position as u32 + 1,
+          row: row_index,
+        });
+        let hidden_column = column_hidden(sheet, address.col);
+        if !(row.hidden || hidden_column) {
+          return false;
+        }
+        let Some(print_address) = pivot_print_address(sheet, address) else {
+          return false;
+        };
+        if !area.contains(print_address) {
+          return false;
+        }
+        // The column search counts hidden values within the body, beyond
+        // the leading edge. Hidden rows coinciding with the top or bottom
+        // of the printed row band have already collapsed out of that band.
+        let rect = sheet.cell_rect_with_merge(print_address, false);
+        let device_extent = units::quantize_points_to_office_print_grid;
+        (!hidden_column || device_extent(rect.x_pt - body.x_pt) > 0.0)
+          && (!row.hidden || {
+            let above = rect.y_pt - body.y_pt;
+            // Prefix sums can leave a subpixel residual on a collapsed row.
+            device_extent(above) > 0.0 && device_extent(body.height_pt - above) > 0.0
+          })
+      })
+    })
+}
+
+fn with_trailing_pivot_border_row(sheet: &CalcSheet, mut area: CellRange) -> CellRange {
+  let next_row = area.end.row + 1;
+  // A named PivotTable stripe can begin on the next page while its top
+  // border crosses the current page edge. Keep that row as border context.
+  if next_row <= XLSX_MAX_ROW
+    && sheet.resources.pivot_tables.tables.iter().any(|pivot| {
+      let range = super::pivot::pivot_render_geometry(pivot).whole_range;
+      pivot.style_name.is_some() && range.intersects(area) && range.end.row >= next_row
+    })
+  {
+    area.end.row = next_row;
+  }
+  area
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CalcPrintScaleState {
   zoom: u32,
-  paper_scale_percent: u32,
-  pagination_paper_scale_percent: u32,
-  skip_empty: bool,
   top_down: bool,
   preflight: Option<CalcPrintPageCanvas>,
 }
@@ -456,13 +832,13 @@ struct CalcPrintScaleState {
 struct CalcPrintPageCanvas {
   zoom_percent: f32,
   top_down: bool,
-  page_size_pt: Option<(f32, f32)>,
+  page_size_pt: (f32, f32),
 }
 
 fn print_scale_state(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  areas: &[CellRange],
+  areas: &CalcPrintAreas,
   named_ranges: &CalcPrintNamedRanges,
   text_metrics: &mut TextMetrics,
 ) -> CalcPrintScaleState {
@@ -471,87 +847,27 @@ fn print_scale_state(
     // Office keeps both dimensions when paper, margins or orientation change.
     return CalcPrintScaleState {
       zoom: 100,
-      paper_scale_percent: 100,
-      pagination_paper_scale_percent: 100,
-      skip_empty: true,
       top_down: true,
       preflight: None,
     };
   }
-  // UpdatePages, CalcZoom. Full page-size based CalcPages is a later bridge;
-  // this keeps the exact branch ownership and forced-break constraints.
-  let forced_break_min_columns = sheet
-    .metrics
-    .column_breaks
-    .iter()
-    .filter(|br| br.manual)
-    .count()
-    + 1;
-  let forced_break_min_rows = sheet
-    .metrics
-    .row_breaks
-    .iter()
-    .filter(|br| br.manual)
-    .count()
-    + 1;
-  // ECMA-376 keeps the fit-to-pages mode bit in sheetPr/pageSetUpPr,
-  // separately from pageSetup's width/height operands. LibreOffice mirrors
-  // that split in PageSettingsModel::mbFitToPages and uses PageScale whenever
-  // the mode bit is false. Do not infer the mode from stale or inactive
-  // fitToWidth/fitToHeight values: Excel's 49156.xlsx is the counterexample,
-  // with scale="47", fitToHeight="2", and no pageSetUpPr.
-  let fit_to_page =
-    sheet.page_settings.fit_to_page || sheet.metrics.settings.properties.page_setup.fit_to_page;
-  let (fit_to_width, fit_to_height) = if fit_to_page
-    && sheet.page_settings.fit_to_width == 0
-    && sheet.page_settings.fit_to_height == 0
-  {
-    // fitToWidth/fitToHeight from 1/1 defaults. If generated OOXML fields
-    // collapse absent fitToWidth together with fitToHeight="0", preserve the
-    // imported "fit to 1 page wide, unlimited height" behavior.
-    (1, 0)
-  } else {
-    (
-      sheet.page_settings.fit_to_width,
-      sheet.page_settings.fit_to_height,
-    )
-  };
+  let (fit_to_width, fit_to_height) = fit_page_limits(sheet);
   let mut zoom = sheet.page_settings.scale;
-  let mut auto_page_columns = forced_break_min_columns.max(1);
-  let mut auto_page_rows = forced_break_min_rows.max(1);
   let top_down = matches!(
     sheet.page_settings.page_order,
     Some(x::PageOrderValues::DownThenOver) | None
   );
   let mut preflight = None;
 
-  if fit_to_page && (fit_to_width > 0 || fit_to_height > 0) {
-    // PageSettingsConverter writes OOXML fitToWidth/fitToHeight directly to
-    // ScaleToPagesX/Y with 0 preserved as "unlimited" for that axis.
-    auto_page_columns = if fit_to_width == 0 {
-      0
-    } else {
-      usize::try_from(fit_to_width)
-        .ok()
-        .unwrap_or(auto_page_columns)
-        .max(forced_break_min_columns)
-    };
-    auto_page_rows = if fit_to_height == 0 {
-      0
-    } else {
-      usize::try_from(fit_to_height)
-        .ok()
-        .unwrap_or(auto_page_rows)
-        .max(forced_break_min_rows)
-    };
+  if fit_to_width > 0 || fit_to_height > 0 {
     zoom = fit_zoom_to_pages(
       import,
       sheet,
       areas,
       named_ranges,
-      auto_page_columns,
-      auto_page_rows,
+      (fit_to_width, fit_to_height),
       sheet.page_settings.page_size_pt(),
+      text_metrics,
     );
     let requested_page_size = sheet.page_settings.requested_page_size_pt();
     if requested_page_size != sheet.page_settings.page_size_pt() {
@@ -561,12 +877,12 @@ fn print_scale_state(
           sheet,
           areas,
           named_ranges,
-          auto_page_columns,
-          auto_page_rows,
+          (fit_to_width, fit_to_height),
           requested_page_size,
+          text_metrics,
         ) as f32,
         top_down,
-        page_size_pt: Some(requested_page_size),
+        page_size_pt: requested_page_size,
       });
     }
     // ECMA-376 pageSetup says fitToWidth/fitToHeight override scale. Keep the
@@ -577,7 +893,14 @@ fn print_scale_state(
     if zoom < 100
       && fit_to_width > 0
       && fit_to_height == 0
-      && actual_row_page_count(import, sheet, areas, named_ranges, zoom, text_metrics) > 1
+      && actual_row_page_count(
+        import,
+        sheet,
+        &areas.ranges,
+        named_ranges,
+        zoom,
+        text_metrics,
+      ) > 1
     {
       let adjusted_zoom = ((zoom as f32) * LIBREOFFICE_FIT_TO_WIDTH_ZOOM_FACTOR)
         .floor()
@@ -586,11 +909,18 @@ fn print_scale_state(
         && actual_row_page_count(
           import,
           sheet,
-          areas,
+          &areas.ranges,
           named_ranges,
           adjusted_zoom,
           text_metrics,
-        ) < actual_row_page_count(import, sheet, areas, named_ranges, zoom, text_metrics)
+        ) < actual_row_page_count(
+          import,
+          sheet,
+          &areas.ranges,
+          named_ranges,
+          zoom,
+          text_metrics,
+        )
       {
         zoom = adjusted_zoom;
       }
@@ -598,29 +928,8 @@ fn print_scale_state(
   } else if sheet.page_settings.scale > 0 {
     zoom = sheet.page_settings.scale.max(ZOOM_MIN);
   }
-  // Paper conversion is an output-device transform, not the serialized
-  // worksheet zoom. Keep it sheet-level so continuation pages preserve a
-  // chart/printer canvas even when that individual page has no chart anchor.
-  // The page splitter consumes the composed float because the transformed
-  // content footprint determines page boundaries, but `zoom` remains the
-  // authored/fit-derived worksheet value.
-  let has_chart = sheet
-    .resources
-    .drawings
-    .iter()
-    .any(|drawing| !drawing.charts.is_empty() || !drawing.extended_charts.is_empty());
-  let paper_scale_percent = sheet
-    .page_settings
-    .fixed_output_paper_scale_percent(has_chart);
-  let pagination_paper_scale_percent = sheet
-    .page_settings
-    .fixed_output_pagination_paper_scale_percent(has_chart);
-
   CalcPrintScaleState {
     zoom,
-    paper_scale_percent,
-    pagination_paper_scale_percent,
-    skip_empty: true,
     top_down,
     preflight,
   }
@@ -634,6 +943,7 @@ fn actual_row_page_count(
   zoom: u32,
   text_metrics: &mut TextMetrics,
 ) -> usize {
+  let heading_height = sheet.print_heading_size_pt(1, zoom as f32 * 0.01).1;
   areas
     .iter()
     .map(|area| {
@@ -645,73 +955,199 @@ fn actual_row_page_count(
           breaks: &sheet.metrics.row_breaks,
           by_row: true,
           repeat: named_ranges.repeat_rows,
+          heading_extent_pt: heading_height,
           zoom_percent: zoom as f32,
-          page_size_pt: None,
+          page_size_pt: sheet.page_settings.page_size_pt(),
           text_metrics,
         },
       )
+      .ranges
       .len()
     })
     .sum::<usize>()
     .max(1)
 }
 
+fn fit_page_limits(sheet: &CalcSheet) -> (usize, usize) {
+  // The mode in sheetPr/pageSetUpPr activates the width and height operands.
+  // In fixed zoom mode, pageSetup can still carry inactive fit settings.
+  if !fit_to_page_enabled(sheet) {
+    return (0, 0);
+  }
+  match (
+    sheet.page_settings.fit_to_width,
+    sheet.page_settings.fit_to_height,
+  ) {
+    // Preserve width-only fit when both imported operands are zero.
+    (0, 0) => (1, 0),
+    (width, height) => (width as usize, height as usize),
+  }
+}
+
 fn fit_zoom_to_pages(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  areas: &[CellRange],
+  areas: &CalcPrintAreas,
   named_ranges: &CalcPrintNamedRanges,
-  page_columns: usize,
-  page_rows: usize,
+  (page_columns, page_rows): (usize, usize),
   page_size_pt: (f32, f32),
+  text_metrics: &mut TextMetrics,
 ) -> u32 {
-  let Some(area) = areas.first().copied() else {
-    return 100;
-  };
   let content = print_content_size_for_page(&sheet.page_settings, page_size_pt);
   let repeat_width = named_ranges
     .repeat_columns
     .map(|range| sheet.range_rect(range).width_pt)
     .unwrap_or(0.0);
-  let repeat_height = named_ranges
-    .repeat_rows
-    .map(|range| sheet.range_rect(range).height_pt)
-    .unwrap_or(0.0);
   let page_width = (content.0 - repeat_width).max(1.0);
-  let page_height =
-    (print_row_capacity_pt(&sheet.page_settings, page_size_pt.1) - repeat_height).max(1.0);
-  let fit_area = fit_scale_area(import, sheet, area, named_ranges);
-  let area_rect = sheet.range_rect(fit_area);
-  let width_zoom = if page_columns > 0 && area_rect.width_pt > 0.0 {
-    (page_width * page_columns as f32 * 100.0 / area_rect.width_pt).floor() as u32
+  let page_height = print_row_capacity_pt(&sheet.page_settings, page_size_pt.1);
+  let last_heading_row = last_print_heading_row(&areas.ranges, named_ranges);
+  let fit_axis =
+    |fit_area: CellRange, by_row: bool, page_count: usize, text_metrics: &mut TextMetrics| {
+      // Office chooses the largest whole percentage that fits the realized
+      // printer grid. Its vertical fit estimate reserves the scaled title
+      // height on every trial page. The final slices prepend titles only
+      // when they precede the body of that page.
+      let (mut low, mut high) = (ZOOM_MIN, 100u32);
+      while low < high {
+        let candidate = (low + high).div_ceil(2);
+        let scale = candidate as f32 * 0.01;
+        let (heading_width, heading_height) = sheet.print_heading_size_pt(last_heading_row, scale);
+        let heading_extent_pt = if by_row {
+          heading_height
+            + named_ranges.repeat_rows.map_or(0.0, |rows| {
+              sheet.pagination_row_range_height_pt(rows, scale)
+            })
+        } else {
+          heading_width
+        };
+        let slices = split_range_by_page_metrics(
+          import,
+          sheet,
+          fit_area,
+          PageMetricSplit {
+            breaks: &[],
+            by_row,
+            repeat: (!by_row).then_some(named_ranges.repeat_columns).flatten(),
+            heading_extent_pt,
+            zoom_percent: candidate as f32,
+            page_size_pt,
+            text_metrics: &mut *text_metrics,
+          },
+        );
+        if slices.ranges.len() <= page_count && (by_row || !slices.oversized_item) {
+          low = candidate;
+        } else {
+          high = candidate - 1;
+        }
+      }
+      low
+    };
+  // The most restrictive authored print area determines the shared zoom.
+  let print_headings = sheet.page_settings.print_headings;
+  let measure_columns = sheet.uses_printer_column_pagination() || print_headings;
+  let fit_multiple_printer_columns = page_columns > 1
+    && sheet.uses_printer_column_pagination()
+    && !print_headings
+    && named_ranges.repeat_columns.is_none();
+  areas
+    .fit_ranges()
+    .iter()
+    .copied()
+    .map(|fit_area| {
+      let area_rect = sheet.range_rect(fit_area);
+      let width_zoom = if fit_multiple_printer_columns {
+        fitted_printer_column_zoom(sheet, fit_area, page_columns, page_size_pt.0)
+      } else if page_columns > 0 && measure_columns {
+        fit_axis(fit_area, false, page_columns, text_metrics)
+      } else if page_columns > 0 && area_rect.width_pt > 0.0 {
+        (page_width * page_columns as f32 * 100.0 / area_rect.width_pt).floor() as u32
+      } else {
+        100
+      };
+      let height_zoom = if page_rows > 0 && (print_headings || named_ranges.repeat_rows.is_some()) {
+        fit_axis(fit_area, true, page_rows, text_metrics)
+      } else if page_rows > 0 && area_rect.height_pt > 0.0 {
+        (page_height * page_rows as f32 * 100.0 / area_rect.height_pt).floor() as u32
+      } else {
+        100
+      };
+      width_zoom.min(height_zoom).clamp(ZOOM_MIN, 100)
+    })
+    .min()
+    .unwrap_or(100)
+}
+
+fn fitted_printer_column_zoom(
+  sheet: &CalcSheet,
+  area: CellRange,
+  page_count: usize,
+  page_width_pt: f32,
+) -> u32 {
+  let settings = &sheet.page_settings;
+  let minimum_margin =
+    WORKSHEET_MINIMUM_LEADING_MARGIN_DOTS as f64 / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
+  let (mut left, mut right) = (settings.margin_left_in, settings.margin_right_in);
+  if sheet.right_to_left() {
+    right = right.max(minimum_margin);
   } else {
-    100
-  };
-  let height_zoom = if page_rows > 0 && area_rect.height_pt > 0.0 {
-    (page_height * page_rows as f32 * 100.0 / area_rect.height_pt).floor() as u32
-  } else {
-    100
-  };
-  let metric_zoom = width_zoom.min(height_zoom).clamp(ZOOM_MIN, 100);
-  if metric_zoom < 100 {
-    return metric_zoom;
+    left = left.max(minimum_margin);
   }
-  100
+  let capacity = printer_axis_capacity_dots(page_width_pt, left, right);
+  let page_count = page_count.min((area.end.col - area.start.col + 1) as usize) as i64;
+  let allowed = capacity * page_count;
+  let dots_per_point = units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH;
+  let mut zoom = 100;
+  loop {
+    let (mut total, mut used, mut waste, mut breaks) = (0, 0, 0, 0);
+    for column in area.start.col..=area.end.col {
+      let width = (sheet.printer_column_width_at_zoom_pt(column, zoom as f32) * dots_per_point)
+        .round() as i64;
+      total += width;
+      if used + width >= capacity {
+        waste += capacity - used;
+        breaks += 1;
+        used = 0;
+      }
+      used += width;
+    }
+    if total + waste <= allowed || zoom == ZOOM_MIN {
+      return zoom;
+    }
+    // Excel's fit measurement starts at 100% and includes unused space at
+    // column breaks. It estimates the next scale with the average unused
+    // space for each requested break, then measures the scaled grid again.
+    let estimated = total + (waste / breaks.max(1)) * (page_count - 1);
+    zoom = office_print_mul_div(allowed, i64::from(zoom), estimated.max(1))
+      .clamp(i64::from(ZOOM_MIN), i64::from(zoom - 1)) as u32;
+  }
 }
 
 fn fit_scale_area(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  area: CellRange,
-  named_ranges: &CalcPrintNamedRanges,
+  mut range: CellRange,
+  text_overflow_end: u32,
 ) -> CellRange {
-  if !named_ranges.resolved_print_areas.is_empty() {
-    return area;
+  // A chart-area shadow contributes to the fit range. Series and legend
+  // effects stay inside the drawing's frame.
+  for drawing in &sheet.resources.drawings {
+    for anchor in drawing
+      .anchors
+      .iter()
+      .filter(|anchor| anchor.prints_with_sheet())
+    {
+      if anchor.object.kind == super::drawing::DrawingObjectKind::GraphicFrame
+        && let Some(bounds) = drawing_effect_cell_range(import, sheet, drawing, anchor)
+      {
+        range = range.union_address(bounds.end);
+      }
+    }
   }
-  implicit_used_range(import, sheet, named_ranges).map_or(area, |used| {
-    let range = CellRange::new(CellAddress { col: 1, row: 1 }, used.end);
-    extend_print_area_for_merges(sheet, range)
-  })
+  let mut range = extend_print_area_for_merges(sheet, range);
+  // Excel's fitted implicit range includes every cell reached by overflowing
+  // text. The fit and the page breaks use the same measured overflow.
+  range.end.col = range.end.col.max(text_overflow_end);
+  range
 }
 
 #[cfg(test)]
@@ -743,19 +1179,53 @@ fn print_row_capacity_pt(page_settings: &CalcPageSettings, page_height_pt: f32) 
   // at 50/100/200% keep this physical allowance unchanged; print/screen PDF
   // quality also has no effect. Each margin is truncated on the device grid
   // before subtraction: 0.740 and 0.739 inches distinguish that boundary.
-  let dpi = f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI);
-  let points_per_inch = f64::from(crate::units::POINTS_PER_INCH);
-  let page_dots = (f64::from(page_height_pt) * dpi / points_per_inch).round();
-  let top_dots = (page_settings.margin_top_in * dpi).floor();
-  let bottom_dots = (page_settings.margin_bottom_in * dpi).floor();
-  ((page_dots - top_dots - bottom_dots - 8.0) * points_per_inch / dpi).max(1.0) as f32
+  printer_axis_capacity_pt(
+    page_height_pt,
+    page_settings.margin_top_in,
+    page_settings.margin_bottom_in,
+  )
 }
 
-fn drawing_summary_for_area(sheet: &CalcSheet, area: Option<CellRange>) -> CalcPrintDrawingSummary {
+fn printer_axis_capacity_pt(
+  page_extent_pt: f32,
+  leading_margin_in: f64,
+  trailing_margin_in: f64,
+) -> f32 {
+  let dots = printer_axis_capacity_dots(page_extent_pt, leading_margin_in, trailing_margin_in);
+  (dots as f64 * f64::from(units::POINTS_PER_INCH) / f64::from(units::OFFICE_FIXED_OUTPUT_DPI))
+    .max(1.0) as f32
+}
+
+fn printer_axis_capacity_dots(
+  page_extent_pt: f32,
+  leading_margin_in: f64,
+  trailing_margin_in: f64,
+) -> i64 {
+  let dpi = f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI);
+  let points_per_inch = f64::from(crate::units::POINTS_PER_INCH);
+  let page_dots = (f64::from(page_extent_pt) * dpi / points_per_inch).round();
+  let leading_dots = (leading_margin_in * dpi).floor();
+  let trailing_dots = (trailing_margin_in * dpi).floor();
+  (page_dots - leading_dots - trailing_dots - 8.0).clamp(1.0, f64::from(i32::MAX)) as i64
+}
+
+fn drawing_summary_for_area(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  area: Option<CellRange>,
+) -> CalcPrintDrawingSummary {
   let mut summary = CalcPrintDrawingSummary::default();
   for drawing in &sheet.resources.drawings {
     for anchor in &drawing.anchors {
-      if !anchor_intersects_area(sheet, anchor, area) {
+      if !anchor.prints_with_sheet() {
+        continue;
+      }
+      let stroke_outset_pt = if area.is_some() {
+        super::display::worksheet_pie_3d_frame_outset_pt(import, drawing, anchor)
+      } else {
+        0.0
+      };
+      if !anchor_intersects_area(sheet, drawing, anchor, area, stroke_outset_pt) {
         continue;
       }
       summary.anchors += 1;
@@ -764,8 +1234,7 @@ fn drawing_summary_for_area(sheet: &CalcSheet, area: Option<CellRange>) -> CalcP
       }
     }
   }
-  // client shapes into the sheet draw layer; sc/source/core/data/documen9.cxx
-  // then treats that draw layer uniformly for print area and page visibility.
+  // Print extent and page occupancy follow the same visibility as paint.
   for shape in sheet
     .resources
     .object_resources
@@ -773,7 +1242,7 @@ fn drawing_summary_for_area(sheet: &CalcSheet, area: Option<CellRange>) -> CalcP
     .iter()
     .flat_map(|drawing| drawing.shapes.iter())
   {
-    if !sheet.vml_note_prints_in_place(shape) || !vml_shape_intersects_area(sheet, shape, area) {
+    if !sheet.vml_shape_prints_with_sheet(shape) || !vml_shape_intersects_area(sheet, shape, area) {
       continue;
     }
     summary.anchors += 1;
@@ -843,37 +1312,67 @@ impl CalcPrintNamedRanges {
 
 fn anchor_intersects_area(
   sheet: &CalcSheet,
+  drawing: &super::drawing::DrawingResourceCatalog,
   anchor: &super::drawing::DrawingAnchorModel,
   area: Option<CellRange>,
+  stroke_outset_pt: f32,
 ) -> bool {
   let Some(area) = area else {
     return true;
   };
-  drawing_anchor_cell_range(sheet, anchor)
+  drawing_anchor_cell_range(sheet, drawing, anchor, stroke_outset_pt)
     .map(|range| range.intersects(area))
     .unwrap_or_else(|| anchor_belongs_to_area(anchor.from.as_ref(), Some(area)))
+}
+
+fn implicit_print_used_range(import: &ExcelImport, sheet: &CalcSheet) -> Option<CellRange> {
+  let column_paint_ends = sheet
+    .metrics
+    .column_paint_rows
+    .iter()
+    .enumerate()
+    .filter(|&(_, &row)| row > 0)
+    .map(|(column, &row)| CellAddress {
+      col: column as u32,
+      row,
+    });
+  column_paint_ends
+    .chain(sheet.metrics.row_paint_ends.iter().copied())
+    .fold(sheet.used_range(&import.styles), |used, address| {
+      Some(used.map_or_else(
+        || CellRange::single(address),
+        |range| range.union_address(address),
+      ))
+    })
 }
 
 fn print_areas_for_sheet(
   import: &ExcelImport,
   sheet: &CalcSheet,
   named_ranges: &CalcPrintNamedRanges,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
-) -> Vec<CellRange> {
+) -> CalcPrintAreas {
   if !named_ranges.resolved_print_areas.is_empty() {
     // _xlnm.Print_Area is an explicit output boundary. A merged cell can
     // intersect that boundary without admitting unrelated cells beyond it:
     // Office prints A:F in tdf100034 even though its title merges A1:G1.
     // Merge expansion belongs only to the implicit used-range path below.
-    return named_ranges.resolved_print_areas.clone();
+    return CalcPrintAreas {
+      ranges: named_ranges.resolved_print_areas.clone(),
+      implicit_fit_range: None,
+      has_implicit_used_range: false,
+      text_overflow_end_column: 0,
+    };
   }
-  match implicit_used_range(import, sheet, named_ranges) {
+  match implicit_print_used_range(import, sheet) {
     // Implicit print ranges start at A1; ScDocument::GetPrintArea() only
     // supplies the lower-right used cell. Empty leading rows/columns still
     // participate in page-break calculation and are skipped later by
     // ScDocument::IsPrintEmpty.
     Some(range) => {
-      let mut range = CellRange::new(CellAddress { col: 1, row: 1 }, range.end);
+      let used = CellRange::new(CellAddress { col: 1, row: 1 }, range.end);
+      let mut range = used;
       if pivot_tabular_page_field_area_uses_dimension(sheet)
         && let Some(dimension) = sheet
           .metrics
@@ -887,69 +1386,34 @@ fn print_areas_for_sheet(
       if let Some(attr_end_row) = last_visible_row_attribute(import, sheet, range.end.row) {
         range.end.row = range.end.row.max(attr_end_row);
       }
-      if let Some(drawing_range) = drawing_print_area(sheet) {
+      if let Some(drawing_range) = drawing_print_area(import, sheet) {
         range.end.col = range.end.col.max(drawing_range.end.col);
         range.end.row = range.end.row.max(drawing_range.end.row);
       }
       range = extend_print_area_for_merges(sheet, range);
-      vec![extend_print_area_for_overflow(
-        import,
-        sheet,
-        range,
-        text_metrics,
-      )]
+      let (range, overflow_end) =
+        extend_print_area_for_overflow(import, sheet, range, page_column_capacity, text_metrics);
+      let implicit_fit_range =
+        fit_to_page_enabled(sheet).then(|| fit_scale_area(import, sheet, used, overflow_end));
+      CalcPrintAreas {
+        ranges: vec![range],
+        implicit_fit_range,
+        has_implicit_used_range: true,
+        text_overflow_end_column: overflow_end,
+      }
     }
-    // With skip-empty disabled, a missing document print area still leaves the
-    // default start/end range printable, so header/footer-only sheets export a page.
+    // The default A1 area lets blank worksheets reach the normal page filter.
     None => {
-      vec![drawing_print_area(sheet).unwrap_or(CellRange::single(CellAddress { col: 1, row: 1 }))]
+      let range = drawing_print_area(import, sheet)
+        .unwrap_or(CellRange::single(CellAddress { col: 1, row: 1 }));
+      CalcPrintAreas {
+        ranges: vec![range],
+        implicit_fit_range: None,
+        has_implicit_used_range: false,
+        text_overflow_end_column: 0,
+      }
     }
   }
-}
-
-fn implicit_used_range(
-  import: &ExcelImport,
-  sheet: &CalcSheet,
-  named_ranges: &CalcPrintNamedRanges,
-) -> Option<CellRange> {
-  if implicit_header_footer_uses_formatted_cell_extent(import, sheet, named_ranges) {
-    sheet.used_range_including_direct_cell_formatting(&import.styles)
-  } else {
-    sheet.used_range(&import.styles)
-  }
-}
-
-fn implicit_header_footer_uses_formatted_cell_extent(
-  import: &ExcelImport,
-  sheet: &CalcSheet,
-  named_ranges: &CalcPrintNamedRanges,
-) -> bool {
-  // Fit-to-pages uses the visible body extent for both zoom and pagination.
-  // ExpenseReport's font/number-format-only M cells must neither shrink its
-  // A:L body nor add a header/footer-only page after that body has been fitted.
-  // Fixed-scale printing keeps the wider formatted extent below.
-  if sheet.page_settings.fit_to_page || sheet.metrics.settings.properties.page_setup.fit_to_page {
-    return false;
-  }
-  use_formatted_cell_extent_for_implicit_header_footer(
-    !named_ranges.resolved_print_areas.is_empty(),
-    sheet.page_settings.header_footer.has_print_content(),
-    sheet_body_is_empty(import, sheet),
-  )
-}
-
-fn use_formatted_cell_extent_for_implicit_header_footer(
-  has_explicit_print_area: bool,
-  has_header_footer: bool,
-  body_empty: bool,
-) -> bool {
-  // ECMA-376 Part 1 section 18.3.1.35 and Microsoft's binary Dimensions
-  // records include directly formatted cells in the worksheet used range.
-  // Office paints a configured header/footer on every resulting page, even
-  // when that page's cell body has no ink. Keep this extent separate from the
-  // ordinary visible-body range: tdf131536 has thousands of style-only cells
-  // but no header/footer and must not acquire those trailing pages.
-  !has_explicit_print_area && has_header_footer && !body_empty
 }
 
 fn pivot_tabular_page_field_area_uses_dimension(sheet: &CalcSheet) -> bool {
@@ -978,34 +1442,37 @@ fn extend_print_area_for_merges(sheet: &CalcSheet, mut range: CellRange) -> Cell
       && merged.start.row >= range.start.row
       && merged.start.row <= old_end_row
     {
-      range.end.col = range.end.col.max(merged.end.col);
-      range.end.row = range.end.row.max(merged.end.row);
+      range.end = range.union(merged.implicit_print_merge_extent()).end;
     }
   }
   range
 }
 
-fn drawing_print_area(sheet: &CalcSheet) -> Option<CellRange> {
+fn drawing_print_area(import: &ExcelImport, sheet: &CalcSheet) -> Option<CellRange> {
   // merges ScDrawLayer::GetPrintArea into the sheet print area, and
   // sc/source/core/data/drwlayer.cxx::ScDrawLayer::GetPrintArea maps object
   // bounds back to start/end cells while excluding the hidden layer.
-  let xdr_ranges = sheet
-    .resources
-    .drawings
-    .iter()
-    .flat_map(|drawing| drawing.anchors.iter())
-    .filter(|anchor| !anchor.object.hidden)
-    .filter_map(|anchor| drawing_anchor_cell_range(sheet, anchor));
+  let xdr_ranges = sheet.resources.drawings.iter().flat_map(|drawing| {
+    drawing
+      .anchors
+      .iter()
+      .filter(|anchor| anchor.prints_with_sheet())
+      .filter_map(|anchor| {
+        if let Some(range) = drawing_effect_cell_range(import, sheet, drawing, anchor) {
+          return Some(range);
+        }
+        let stroke_outset_pt =
+          super::display::worksheet_pie_3d_frame_outset_pt(import, drawing, anchor);
+        drawing_anchor_cell_range(sheet, drawing, anchor, stroke_outset_pt)
+      })
+  });
   let vml_ranges = sheet
     .resources
     .object_resources
     .vml_drawings
     .iter()
     .flat_map(|drawing| drawing.shapes.iter())
-    // Notes omitted from the printout must not create pages or enlarge them.
-    .filter(|shape| sheet.vml_note_prints_in_place(shape))
-    // Hidden notes also stay out of the printed area.
-    .filter(|shape| !(shape.hidden && shape.object_type.as_deref() == Some("Note")))
+    .filter(|shape| sheet.vml_shape_prints_with_sheet(shape))
     .filter_map(|shape| vml_shape_cell_range(sheet, shape));
   xdr_ranges.chain(vml_ranges).reduce(|acc, range| {
     CellRange::new(
@@ -1023,23 +1490,71 @@ fn drawing_print_area(sheet: &CalcSheet) -> Option<CellRange> {
 
 fn drawing_anchor_cell_range(
   sheet: &CalcSheet,
+  drawing: &super::drawing::DrawingResourceCatalog,
+  anchor: &super::drawing::DrawingAnchorModel,
+  stroke_outset_pt: f32,
+) -> Option<CellRange> {
+  let (x_pt, y_pt, width_pt, height_pt) = drawing_anchor_rect_pt(sheet, drawing, anchor)?;
+  Some(drawing_bounds_to_cells(
+    sheet,
+    (x_pt - stroke_outset_pt, y_pt - stroke_outset_pt),
+    (
+      x_pt + width_pt + stroke_outset_pt,
+      y_pt + height_pt + stroke_outset_pt,
+    ),
+  ))
+}
+
+fn drawing_effect_cell_range(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  drawing: &super::drawing::DrawingResourceCatalog,
   anchor: &super::drawing::DrawingAnchorModel,
 ) -> Option<CellRange> {
-  let (x_pt, y_pt, width_pt, height_pt) = drawing_anchor_rect_pt(sheet, anchor)?;
-  Some(CellRange::new(
-    CellAddress {
-      col: sheet_column_for_x(sheet, x_pt),
-      row: sheet_row_for_y(sheet, y_pt),
-    },
-    CellAddress {
-      col: sheet_column_for_x(sheet, x_pt + width_pt),
-      row: sheet_row_for_y(sheet, y_pt + height_pt),
-    },
+  use super::drawing::DrawingObjectKind;
+
+  if !matches!(
+    anchor.object.kind,
+    DrawingObjectKind::GraphicFrame | DrawingObjectKind::Picture
+  ) {
+    return None;
+  }
+  let (x, y, width, height) = drawing_anchor_rect_pt(sheet, drawing, anchor)?;
+  let effects = if anchor.object.kind == DrawingObjectKind::Picture {
+    super::display::worksheet_picture_effect_print_bounds(import, drawing, anchor, width, height)?
+  } else {
+    super::display::worksheet_doughnut_effect_bounds(import, drawing, anchor, width, height)?
+  };
+  Some(drawing_bounds_to_cells(
+    sheet,
+    (x + effects.left_pt.min(0.0), y + effects.top_pt.min(0.0)),
+    (
+      x + effects.right_pt.max(width),
+      y + effects.bottom_pt.max(height),
+    ),
   ))
+}
+
+fn drawing_bounds_to_cells(
+  sheet: &CalcSheet,
+  (left, top): (f32, f32),
+  (right, bottom): (f32, f32),
+) -> CellRange {
+  CellRange::new(
+    CellAddress {
+      col: sheet_column_for_x(sheet, left),
+      row: sheet_row_for_y(sheet, top),
+    },
+    CellAddress {
+      col: sheet_column_for_x(sheet, right),
+      row: sheet_row_for_y(sheet, bottom),
+    },
+  )
 }
 
 fn drawing_anchor_rect_pt(
   sheet: &CalcSheet,
+  drawing: &super::drawing::DrawingResourceCatalog,
   anchor: &super::drawing::DrawingAnchorModel,
 ) -> Option<(f32, f32, f32, f32)> {
   // ECMA-376 Part 1 20.5.2.1, 20.5.2.24, and 20.5.2.33 make the
@@ -1047,12 +1562,25 @@ fn drawing_anchor_rect_pt(
   // replaces a top-level shape's imported position and size with the anchor
   // rectangle before adding it to the draw layer. An inner a:xfrm can contain
   // stale coordinates and must not extend the worksheet print area.
+  let bounded_chart_markers = sheet.uses_bounded_chart_markers()
+    && drawing
+      .chart_for_anchor(anchor)
+      .is_some_and(|chart| chart.chart_space.is_some());
+  let marker_position = |marker| {
+    if bounded_chart_markers
+      && let Some(position) = sheet.bounded_print_extent_marker_position_pt(marker)
+    {
+      position
+    } else {
+      sheet.marker_position_pt(marker)
+    }
+  };
   let rect = match anchor.kind {
     super::drawing::DrawingAnchorKind::TwoCell => {
       let from = anchor.from.as_ref()?;
       let to = anchor.to.as_ref()?;
-      let (x1, y1) = sheet.marker_position_pt(from);
-      let (x2, y2) = sheet.marker_position_pt(to);
+      let (x1, y1) = marker_position(from);
+      let (x2, y2) = marker_position(to);
       Some((
         x1.min(x2),
         y1.min(y2),
@@ -1062,7 +1590,7 @@ fn drawing_anchor_rect_pt(
     }
     super::drawing::DrawingAnchorKind::OneCell => {
       let from = anchor.from.as_ref()?;
-      let (x, y) = sheet.marker_position_pt(from);
+      let (x, y) = marker_position(from);
       let (cx, cy) = anchor.extent?;
       Some((x, y, units::emu_to_points(cx), units::emu_to_points(cy)))
     }
@@ -1077,7 +1605,20 @@ fn drawing_anchor_rect_pt(
       ))
     }
   }?;
-  let (x, y, width, height) = excel_unrotated_drawing_bounds(rect, anchor.object.rotation_deg);
+  let (x, y, width, height) = excel_unrotated_anchor_rect(rect, anchor.object.rotation_deg);
+  // A camera can carry paint beyond the final anchor cell. Excel
+  // includes those rows and columns in the implicit printable range.
+  if let Some(bounds) = anchor
+    .object
+    .projected_drawing_bounds(super::worksheet::CellRect {
+      x_pt: x,
+      y_pt: y,
+      width_pt: width,
+      height_pt: height,
+    })
+  {
+    return Some((bounds.x_pt, bounds.y_pt, bounds.width_pt, bounds.height_pt));
+  }
   Some(rotated_drawing_bounds(
     x,
     y,
@@ -1085,28 +1626,6 @@ fn drawing_anchor_rect_pt(
     height,
     anchor.object.rotation_deg,
   ))
-}
-
-fn excel_unrotated_drawing_bounds(
-  (x, y, width, height): (f32, f32, f32, f32),
-  rotation_deg: f32,
-) -> (f32, f32, f32, f32) {
-  // sc/source/filter/oox/drawingfragment.cxx (tdf#83593): Excel rewrites
-  // drawing anchors using a quarter-turn in these angular ranges. Restore the
-  // unrotated center-preserving rectangle before applying the authored angle.
-  let rotation_deg = rotation_deg.rem_euclid(360.0);
-  if (45.0..135.0).contains(&rotation_deg) || (225.0..315.0).contains(&rotation_deg) {
-    let center_x = x + width / 2.0;
-    let center_y = y + height / 2.0;
-    (
-      center_x - height / 2.0,
-      center_y - width / 2.0,
-      height,
-      width,
-    )
-  } else {
-    (x, y, width, height)
-  }
 }
 
 fn rotated_drawing_bounds(
@@ -1154,7 +1673,9 @@ fn vml_shape_cell_range(
   sheet: &CalcSheet,
   shape: &super::object_resources::VmlShapeModel,
 ) -> Option<CellRange> {
-  let (x_pt, y_pt, width_pt, height_pt) = vml_shape_rect_pt(sheet, shape)?;
+  // Include the last twip of a cell-relative anchor when finding its end cell.
+  let (x_pt, y_pt, width_pt, height_pt) =
+    sheet.vml_shape_rect_pt(shape, units::twips_to_points(1.0))?;
   Some(CellRange::new(
     CellAddress {
       col: sheet_column_for_x(sheet, x_pt),
@@ -1165,120 +1686,6 @@ fn vml_shape_cell_range(
       row: sheet_row_for_y(sheet, y_pt + height_pt),
     },
   ))
-}
-
-fn vml_shape_rect_pt(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-) -> Option<(f32, f32, f32, f32)> {
-  sheet.object_anchor_rect_pt(shape).or_else(|| {
-    shape
-      .style
-      .as_deref()
-      .and_then(vml_style_rect_pt)
-      .or_else(|| {
-        shape
-          .anchor
-          .and_then(|anchor| vml_anchor_rect_pt(sheet, shape, anchor))
-      })
-  })
-}
-
-fn vml_anchor_rect_pt(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  anchor: super::object_resources::VmlClientAnchor,
-) -> Option<(f32, f32, f32, f32)> {
-  let x1 = vml_anchor_x_pt(sheet, shape, anchor.from_col, anchor.from_col_offset_px);
-  let y1 = vml_anchor_y_pt(sheet, shape, anchor.from_row, anchor.from_row_offset_px);
-  let x2 = vml_anchor_x_pt(sheet, shape, anchor.to_col, anchor.to_col_offset_px);
-  let y2 = vml_anchor_y_pt(sheet, shape, anchor.to_row, anchor.to_row_offset_px);
-  if x2 < x1 || y2 < y1 {
-    return None;
-  }
-  Some((
-    x1,
-    y1,
-    x2 - x1 + units::twips_to_points(1.0),
-    y2 - y1 + units::twips_to_points(1.0),
-  ))
-}
-
-fn vml_anchor_x_pt(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  zero_based_col: u32,
-  offset_px: i32,
-) -> f32 {
-  let col = zero_based_col.saturating_add(1);
-  let cell = sheet.cell_rect(CellAddress { col, row: 1 });
-  let next_cell = sheet.cell_rect(CellAddress {
-    col: col.saturating_add(1),
-    row: 1,
-  });
-  // ShapeAnchor::importVmlAnchor marks offsets as CellAnchorType::Pixel, and
-  // calcCellAnchorEmu clamps them to the next cell minus one twip.
-  (cell.x_pt + sheet.vml_anchor_offset_pt(shape, offset_px, true))
-    .min(next_cell.x_pt - units::twips_to_points(1.0))
-}
-
-fn vml_anchor_y_pt(
-  sheet: &CalcSheet,
-  shape: &super::object_resources::VmlShapeModel,
-  zero_based_row: u32,
-  offset_px: i32,
-) -> f32 {
-  let row = zero_based_row.saturating_add(1);
-  let cell = sheet.cell_rect(CellAddress { col: 1, row });
-  let next_cell = sheet.cell_rect(CellAddress {
-    col: 1,
-    row: row.saturating_add(1),
-  });
-  (cell.y_pt + sheet.vml_anchor_offset_pt(shape, offset_px, false))
-    .min(next_cell.y_pt - units::twips_to_points(1.0))
-}
-
-fn vml_style_rect_pt(style: &str) -> Option<(f32, f32, f32, f32)> {
-  let x = vml_style_length_pt(style, "margin-left")?;
-  let y = vml_style_length_pt(style, "margin-top")?;
-  let width = vml_style_length_pt(style, "width")?;
-  let height = vml_style_length_pt(style, "height")?;
-  Some((x, y, width, height))
-}
-
-fn vml_style_length_pt(style: &str, key: &str) -> Option<f32> {
-  style.split(';').find_map(|part| {
-    let (name, value) = part.split_once(':')?;
-    if name.trim() != key {
-      return None;
-    }
-    parse_vml_length_pt(value.trim())
-  })
-}
-
-fn parse_vml_length_pt(value: &str) -> Option<f32> {
-  if let Some(value) = value.strip_suffix("pt") {
-    return value.trim().parse::<f32>().ok();
-  }
-  if let Some(value) = value.strip_suffix("in") {
-    return value
-      .trim()
-      .parse::<f32>()
-      .ok()
-      .map(|value| value * units::POINTS_PER_INCH);
-  }
-  if let Some(value) = value.strip_suffix("px") {
-    return value
-      .trim()
-      .parse::<f32>()
-      .ok()
-      .map(vml_screen_pixel_to_pt_f32);
-  }
-  value.parse::<f32>().ok()
-}
-
-fn vml_screen_pixel_to_pt_f32(value: f32) -> f32 {
-  value * units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH
 }
 
 fn sheet_column_for_x(sheet: &CalcSheet, x_pt: f32) -> u32 {
@@ -1307,11 +1714,13 @@ fn extend_print_area_for_overflow(
   import: &ExcelImport,
   sheet: &CalcSheet,
   mut range: CellRange,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
-) -> CellRange {
+) -> (CellRange, u32) {
   // sc/source/core/data/table1.cxx ExtendPrintArea/MaybeAddExtraColumn.
   // A text cell can extend the implicit print area to the right when the next
   // cells are empty and the string does not fit into its own column.
+  let mut overflow_end = 0;
   for (row_position, row) in sheet.rows.iter().enumerate() {
     let row_index = row.row_index.unwrap_or(row_position as u32 + 1);
     if row_index < range.start.row || row_index > range.end.row || row.hidden {
@@ -1331,84 +1740,180 @@ fn extend_print_area_for_overflow(
       if row_cell_has_print_data_at(row, address.col + 1) {
         continue;
       }
-      let style_index = cell.style_index;
-      if import
-        .styles
-        .alignment_for_cell(style_index)
-        .is_some_and(|alignment| alignment.wrap_text)
-      {
-        continue;
-      }
-      let style = import.styles.text_style_for_cell(style_index);
-      let column = text_overflow_end_column(sheet, row, cell, address, &style, text_metrics);
-      if column > range.end.col {
-        range.end.col = column;
+      let (column, _) = text_overflow_end_columns(
+        import,
+        sheet,
+        row,
+        cell,
+        address,
+        page_column_capacity,
+        text_metrics,
+      );
+      if column > address.col {
+        overflow_end = overflow_end.max(column);
+        range.end.col = range.end.col.max(column);
       }
     }
   }
-  range
+  (range, overflow_end)
 }
 
-fn text_overflow_end_column(
+fn fit_to_page_enabled(sheet: &CalcSheet) -> bool {
+  sheet.page_settings.fit_to_page || sheet.metrics.settings.properties.page_setup.fit_to_page
+}
+
+fn fixed_zoom_column_capacity(sheet: &CalcSheet, page_size_pt: (f32, f32)) -> f32 {
+  if fit_to_page_enabled(sheet) {
+    // Fit derives its zoom from the final print extent.
+    return f32::INFINITY;
+  }
+  let width = print_content_size_for_page(&sheet.page_settings, page_size_pt).0;
+  let zoom_percent = sheet.page_settings.scale.max(ZOOM_MIN) as f32;
+  let heading_width = sheet.print_heading_size_pt(1, zoom_percent / 100.0).0;
+  (width - heading_width).max(1.0) * 100.0 / zoom_percent
+}
+
+fn text_overflow_end_columns(
+  import: &ExcelImport,
   sheet: &CalcSheet,
   row: &CalcRow,
   cell: &CalcCell,
   address: CellAddress,
-  style: &TextStyle,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
-) -> u32 {
-  let needed_width_pt = calc_cached_print_text_width_pt(
-    text_metrics.measure_text(&cell.display_text, style) + CALC_CELL_TEXT_MARGIN_PT,
-  );
-  let column_width = sheet.column_width_pt(address.col);
-  let visible_column_width = oversized_text_column_page_width_pt(sheet, column_width);
-  let mut missing = needed_width_pt - visible_column_width;
-  let mut column = address.col;
-  while missing > 0.0 && column < XLSX_MAX_COLUMN {
-    let next = column.saturating_add(1);
-    if row_cell_has_print_data_at(row, next) {
-      break;
-    }
-    column = next;
-    let width = sheet.column_width_pt(column);
-    if width <= f32::EPSILON {
-      break;
-    }
-    missing -= width;
+) -> (u32, u32) {
+  let alignment = import.styles.alignment_for_cell(cell.style_index);
+  // The implicit print range grows towards higher column indices. A
+  // right-aligned caption does not extend that range, even on an RTL sheet.
+  if alignment.is_some_and(|alignment| {
+    alignment.wrap_text
+      || alignment.text_rotation == Some(255)
+      || alignment.horizontal == Some(x::HorizontalAlignmentValues::Right)
+  }) {
+    return (address.col, address.col);
   }
-  column
-}
-
-fn oversized_text_column_page_width_pt(sheet: &CalcSheet, column_width_pt: f32) -> f32 {
-  let fit_to_page =
-    sheet.page_settings.fit_to_page || sheet.metrics.settings.properties.page_setup.fit_to_page;
-  if fit_to_page {
-    // Fit-to-page owns a metric-derived zoom that depends on the final print
-    // extent. Avoid feeding an approximate capacity back into that extent.
-    return column_width_pt;
-  }
-  let has_chart = sheet
-    .resources
-    .drawings
-    .iter()
-    .any(|drawing| !drawing.charts.is_empty() || !drawing.extended_charts.is_empty());
-  let page_size = sheet
-    .page_settings
-    .fixed_output_pagination_page_size_pt(has_chart);
-  let content_width = print_content_size_for_page(&sheet.page_settings, page_size).0;
-  let zoom = fixed_output_content_scale(
-    sheet.page_settings.scale.max(ZOOM_MIN),
-    sheet
-      .page_settings
-      .fixed_output_pagination_paper_scale_percent(has_chart),
-  )
-  .max(0.01);
-  // Excel evaluates an unwrapped string against each physical horizontal
-  // page band even when its own column is wider than that band. The text is
-  // clipped after the first band, but its remaining measured width keeps the
-  // following otherwise-empty pages printable. A 24pt string in a 255-unit
-  // column is the counterexample to subtracting the complete column width.
-  column_width_pt.min(content_width / zoom)
+  let mut style = import.styles.text_style_for_cell(cell.style_index);
+  let column_width_pt = sheet.column_width_pt(address.col);
+  let rotation = alignment
+    .and_then(|alignment| alignment.text_rotation)
+    .and_then(super::text::cell_text_rotation_degrees);
+  let formatted_text = if rotation.is_none() {
+    import
+      .styles
+      .number_format_code_for_cell(cell.style_index)
+      .filter(|code| code.contains('@'))
+      .and_then(|code| {
+        number_format_layout(&cell.display_text, code, NumberFormatRenderState::Text)
+      })
+  } else {
+    None
+  };
+  let realized_font_width = cell.formula.is_none()
+    && rotation.is_none()
+    && (!cell.rich_text_runs.is_empty()
+      || (style.automatic_escapement_font_size_pt.is_some()
+        && !cell.display_text.contains(['\r', '\n'])));
+  let plain_text =
+    if formatted_text.is_none() && cell.rich_text_runs.is_empty() && cell.phonetics.is_none() {
+      super::text::plain_cell_print_text(&cell.display_text, alignment)
+    } else {
+      Cow::Borrowed(cell.display_text.as_str())
+    };
+  style.spreadsheet_emoji_selector_glyphs = super::text::uses_emoji_selector_glyphs(&plain_text);
+  let mut painted_width_pt = None;
+  let mut text_margin_pt = CALC_CELL_TEXT_MARGIN_PT;
+  let width_pt = if let Some(degrees) = rotation {
+    super::text::scale_text_style_for_fixed_output(&mut style, 1.0);
+    super::display::rotated_cell_print_width_pt(
+      &cell.display_text,
+      &cell.rich_text_runs,
+      &style,
+      degrees,
+      sheet.row_height_pt(address.row),
+      1.0,
+      text_metrics,
+    )
+  } else if let Some(layout) = formatted_text {
+    // The text section's reserved advances can reach a following page
+    // even when the caption's visible glyphs fit on the first page.
+    super::text::scale_text_style_for_fixed_output(&mut style, 1.0);
+    layout
+      .iter()
+      .map(|item| super::display::measure_number_format_item(item, &style, text_metrics))
+      .sum()
+  } else if realized_font_width {
+    // Each run has its own face and size. The base XF can be superscript
+    // while the following run returns to the full normal font size.
+    // On a whole superscript string the realized printer advances can also
+    // add a terminal column, as the long 45540 footnote controls show.
+    super::text::scale_text_style_for_fixed_output(&mut style, 1.0);
+    if cell.rich_text_runs.is_empty() {
+      super::display::measure_fixed_output_cell_text(&plain_text, &style, text_metrics)
+    } else {
+      super::display::measure_unwrapped_rich_cell_text(
+        &cell.rich_text_runs,
+        &style,
+        1.0,
+        text_metrics,
+      )
+    }
+  } else {
+    let nominal_width_pt = text_metrics.measure_text(&plain_text, &style);
+    // A column wider than the print band has its own continuation origin.
+    // Its extent is measured from the physical band, as in the display scan.
+    let printer_width = nominal_width_pt > page_column_capacity
+      && column_width_pt <= page_column_capacity
+      && sheet.uses_printer_cell_text_horizontal_grid()
+      && cell.phonetics.is_none()
+      && alignment.is_none_or(|alignment| !alignment.shrink_to_fit);
+    if printer_width {
+      super::text::scale_text_style_for_fixed_output(&mut style, 1.0);
+      text_margin_pt = super::display::printer_cell_text_leading_inset_pt(&style, text_metrics);
+    }
+    let measure = |text: &str, metrics: &mut TextMetrics| {
+      if printer_width {
+        // A continuation scans its last occupied column. Its extent must
+        // use the advances of the fixed-output run so the last scan can
+        // still reach the text when the nominal font spans another column.
+        super::display::measure_fixed_output_cell_text(text, &style, metrics)
+      } else {
+        metrics.measure_text(text, &style)
+      }
+    };
+    // The layout retains the terminal break's width for centering. Paint
+    // drops the break, so any continuation still needs printable text.
+    let painted = plain_text.trim_end_matches(['\r', '\n']);
+    if painted.len() != plain_text.len() {
+      painted_width_pt = Some(measure(painted, text_metrics));
+    }
+    if printer_width {
+      measure(&plain_text, text_metrics)
+    } else {
+      nominal_width_pt
+    }
+  };
+  // A single wide column can occupy the full page band. The remaining
+  // text extent keeps otherwise empty continuation bands printable.
+  let visible_column_width = column_width_pt.min(page_column_capacity);
+  let end_column = |width_pt| {
+    let needed_width_pt = calc_cached_print_text_width_pt(width_pt + text_margin_pt);
+    let mut missing = needed_width_pt - visible_column_width;
+    let mut column = address.col;
+    while missing > 0.0
+      && let Some(next) = sheet.neighboring_visible_column(column, true)
+      && !row_cell_has_print_data_at(row, next)
+      && !sheet.is_covered_merged_cell(CellAddress {
+        col: next,
+        ..address
+      })
+    {
+      column = next;
+      missing -= sheet.column_width_pt(column);
+    }
+    column
+  };
+  let layout_end = end_column(width_pt);
+  (layout_end, painted_width_pt.map_or(layout_end, end_column))
 }
 
 fn calc_cached_print_text_width_pt(width_pt: f32) -> f32 {
@@ -1432,12 +1937,7 @@ fn row_cell_has_print_data_at(row: &CalcRow, col: u32) -> bool {
       col: cell_position as u32 + 1,
       row: row.row_index.unwrap_or(1),
     });
-    address.col == col
-      && (!cell.display_text.is_empty()
-        || !cell.rich_text_runs.is_empty()
-        || cell.formula.is_some()
-        || cell.cached_value.is_some()
-        || cell.data_type.is_some())
+    address.col == col && cell.has_value()
   })
 }
 
@@ -1445,6 +1945,8 @@ fn print_area_is_empty(
   import: &ExcelImport,
   sheet: &CalcSheet,
   area: CellRange,
+  has_implicit_used_range: bool,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
 ) -> bool {
   // Excel retains pages containing visible cell paint even when their cells
@@ -1469,22 +1971,7 @@ fn print_area_is_empty(
       {
         continue;
       }
-      if !cell.display_text.is_empty()
-        || !cell.rich_text_runs.is_empty()
-        || cell.formula.is_some()
-        || cell.cached_value.is_some()
-        || cell.data_type.is_some()
-      {
-        return false;
-      }
-      let style_index = cell.style_index;
-      let borders = import.styles.borders_for_cell(style_index);
-      if borders.left.is_some()
-        || borders.right.is_some()
-        || borders.top.is_some()
-        || borders.bottom.is_some()
-        || import.styles.fill_for_cell(style_index).color.is_some()
-      {
+      if cell.has_value() || import.styles.cell_has_visible_paint(cell.style_index) {
         return false;
       }
     }
@@ -1503,13 +1990,48 @@ fn print_area_is_empty(
     // break retains that page in Excel fixed output.
     return false;
   }
-  if sheet_area_has_left_text_overflow(import, sheet, area, text_metrics) {
+  if sheet_area_has_left_text_overflow(import, sheet, area, page_column_capacity, text_metrics) {
     return false;
   }
-  if area.end.col <= 2 && area_has_visible_row_attribute(import, sheet, area) {
+  // An unrefreshed query table still has a printable rectangle. Office
+  // retains its pages even when the body and named table style are absent.
+  if sheet
+    .resources
+    .tables
+    .iter()
+    .filter_map(|table| table.query_table_range())
+    .any(|range| {
+      if !range.intersects(area) {
+        return false;
+      }
+      let visible = sheet.range_rect(CellRange {
+        start: CellAddress {
+          col: range.start.col.max(area.start.col),
+          row: range.start.row.max(area.start.row),
+        },
+        end: CellAddress {
+          col: range.end.col.min(area.end.col),
+          row: range.end.row.min(area.end.row),
+        },
+      });
+      visible.width_pt > 0.0 && visible.height_pt > 0.0
+    })
+  {
     return false;
   }
-  true
+  let blank_row_layout = area.end.col <= 2
+    && sheet
+      .rows_intersecting_print_area(area)
+      .any(|(index, row)| {
+        index >= area.start.row && !row.hidden && blank_row_has_different_height(sheet, row)
+      });
+  !(blank_row_layout
+    || sheet.metrics.conditions.sparkline_targets().any(|address| {
+      area.contains(address)
+        && !column_hidden(sheet, address.col)
+        && sheet.row_height_pt(address.row) > 0.0
+    })
+    || (has_implicit_used_range && print_area_has_inherited_paint(import, sheet, area)))
 }
 
 fn last_visible_row_attribute(
@@ -1556,29 +2078,19 @@ fn last_visible_row_attribute(
   last_row
 }
 
-fn area_has_visible_row_attribute(
-  import: &ExcelImport,
-  sheet: &CalcSheet,
-  area: CellRange,
-) -> bool {
-  sheet.rows.iter().any(|row| {
-    let row_index = row.row_index.unwrap_or(1);
-    row_index >= area.start.row
-      && row_index <= area.end.row
-      && row_has_visible_attribute(import, sheet, row)
-  })
+fn blank_row_has_different_height(sheet: &CalcSheet, row: &CalcRow) -> bool {
+  row.cells.is_empty()
+    && !row.custom_height
+    && row.height.is_some_and(|height| {
+      (height as f32 - sheet.metrics.format.default_row_height as f32).abs() > f32::EPSILON
+    })
 }
 
 fn row_has_visible_attribute(import: &ExcelImport, sheet: &CalcSheet, row: &CalcRow) -> bool {
   if row.hidden {
     return false;
   }
-  if row.cells.is_empty()
-    && !row.custom_height
-    && row.height.is_some_and(|height| {
-      (height as f32 - sheet.metrics.format.default_row_height as f32).abs() > f32::EPSILON
-    })
-  {
+  if blank_row_has_different_height(sheet, row) {
     return true;
   }
   let borders = import.styles.borders_for_cell(row.style_index);
@@ -1593,6 +2105,7 @@ fn sheet_area_has_left_text_overflow(
   import: &ExcelImport,
   sheet: &CalcSheet,
   area: CellRange,
+  page_column_capacity: f32,
   text_metrics: &mut TextMetrics,
 ) -> bool {
   if area.start.col <= 1 {
@@ -1617,54 +2130,16 @@ fn sheet_area_has_left_text_overflow(
       // ScDocument::IsPrintEmpty calls ExtendPrintArea() for the columns left
       // of the candidate page. If a left-side string extends into this page,
       // the page is not empty even when it has no cell bodies of its own.
-      let style = import.styles.text_style_for_cell(cell.style_index);
-      text_overflow_end_column(sheet, row, cell, address, &style, text_metrics) >= area.start.col
-    })
-  })
-}
-
-fn sheet_body_is_empty(import: &ExcelImport, sheet: &CalcSheet) -> bool {
-  let has_drawing = sheet
-    .resources
-    .drawings
-    .iter()
-    .flat_map(|drawing| drawing.anchors.iter())
-    .any(|anchor| drawing_anchor_cell_range(sheet, anchor).is_some());
-  if has_drawing {
-    return false;
-  }
-  let has_vml_drawing = sheet
-    .resources
-    .object_resources
-    .vml_drawings
-    .iter()
-    .flat_map(|drawing| drawing.shapes.iter())
-    .any(|shape| {
-      sheet.vml_note_prints_in_place(shape) && vml_shape_cell_range(sheet, shape).is_some()
-    });
-  if has_vml_drawing {
-    return false;
-  }
-  sheet.rows.iter().all(|row| {
-    row.cells.iter().all(|cell| {
-      if cell.address().is_none() {
-        return true;
-      }
-      if !cell.display_text.is_empty()
-        || !cell.rich_text_runs.is_empty()
-        || cell.formula.is_some()
-        || cell.cached_value.is_some()
-        || cell.data_type.is_some()
-      {
-        return false;
-      }
-      let style_index = cell.style_index;
-      let borders = import.styles.borders_for_cell(style_index);
-      borders.left.is_none()
-        && borders.right.is_none()
-        && borders.top.is_none()
-        && borders.bottom.is_none()
-        && import.styles.fill_for_cell(style_index).color.is_none()
+      let (_, painted_end) = text_overflow_end_columns(
+        import,
+        sheet,
+        row,
+        cell,
+        address,
+        page_column_capacity,
+        text_metrics,
+      );
+      painted_end >= area.start.col
     })
   })
 }
@@ -1680,6 +2155,23 @@ fn page_areas_for_sheet(
   if sheet.sheet_type == SheetType::Chartsheet {
     return vec![None];
   }
+  let (heading_width, heading_height) = sheet.print_heading_size_pt(
+    last_print_heading_row(print_areas, named_ranges),
+    canvas.zoom_percent * 0.01,
+  );
+  // A positive fit limit makes Excel choose automatic breaks on that axis.
+  // An unlimited axis still honors manual breaks, including width-only fit.
+  let (fit_to_width, fit_to_height) = fit_page_limits(sheet);
+  let row_breaks = if fit_to_height == 0 {
+    sheet.metrics.row_breaks.as_slice()
+  } else {
+    &[]
+  };
+  let column_breaks = if fit_to_width == 0 {
+    sheet.metrics.column_breaks.as_slice()
+  } else {
+    &[]
+  };
   let mut pages = Vec::new();
   for area in print_areas {
     let row_slices = split_range_by_page_metrics(
@@ -1687,27 +2179,31 @@ fn page_areas_for_sheet(
       sheet,
       *area,
       PageMetricSplit {
-        breaks: &sheet.metrics.row_breaks,
+        breaks: row_breaks,
         by_row: true,
         repeat: named_ranges.repeat_rows,
+        heading_extent_pt: heading_height,
         zoom_percent: canvas.zoom_percent,
         page_size_pt: canvas.page_size_pt,
         text_metrics,
       },
-    );
+    )
+    .ranges;
     let column_slices = split_range_by_page_metrics(
       import,
       sheet,
       *area,
       PageMetricSplit {
-        breaks: &sheet.metrics.column_breaks,
+        breaks: column_breaks,
         by_row: false,
         repeat: named_ranges.repeat_columns,
+        heading_extent_pt: heading_width,
         zoom_percent: canvas.zoom_percent,
         page_size_pt: canvas.page_size_pt,
         text_metrics,
       },
-    );
+    )
+    .ranges;
     if canvas.top_down {
       // bTopDown prints all Y pages for one X page before advancing rightward.
       for column_slice in &column_slices {
@@ -1724,6 +2220,15 @@ fn page_areas_for_sheet(
     }
   }
   pages
+}
+
+fn last_print_heading_row(areas: &[CellRange], named_ranges: &CalcPrintNamedRanges) -> u32 {
+  areas
+    .iter()
+    .chain(named_ranges.repeat_rows.as_ref())
+    .map(|range| range.end.row)
+    .max()
+    .unwrap_or(1)
 }
 
 fn intersect_page_slices(row_slice: CellRange, column_slice: CellRange) -> CellRange {
@@ -1743,9 +2248,15 @@ struct PageMetricSplit<'a> {
   breaks: &'a [super::worksheet::PageBreakModel],
   by_row: bool,
   repeat: Option<CellRange>,
+  heading_extent_pt: f32,
   zoom_percent: f32,
-  page_size_pt: Option<(f32, f32)>,
+  page_size_pt: (f32, f32),
   text_metrics: &'a mut TextMetrics,
+}
+
+struct PageMetricSlices {
+  ranges: Vec<CellRange>,
+  oversized_item: bool,
 }
 
 fn split_range_by_page_metrics(
@@ -1753,7 +2264,7 @@ fn split_range_by_page_metrics(
   sheet: &CalcSheet,
   area: CellRange,
   split: PageMetricSplit<'_>,
-) -> Vec<CellRange> {
+) -> PageMetricSlices {
   let start = if split.by_row {
     area.start.row
   } else {
@@ -1765,40 +2276,76 @@ fn split_range_by_page_metrics(
     area.end.col
   };
   let mut slices = Vec::new();
-  let has_chart = sheet
-    .resources
-    .drawings
-    .iter()
-    .any(|drawing| !drawing.charts.is_empty() || !drawing.extended_charts.is_empty());
-  let page_size = split.page_size_pt.unwrap_or_else(|| {
-    sheet
-      .page_settings
-      .fixed_output_pagination_page_size_pt(has_chart)
-  });
+  let page_size = split.page_size_pt;
   let content_size = print_content_size_for_page(&sheet.page_settings, page_size);
-  let zoom_scale = split.zoom_percent.max(ZOOM_MIN as f32) / 100.0;
+  let zoom_percent = split.zoom_percent.max(ZOOM_MIN as f32);
+  let zoom_scale = zoom_percent / 100.0;
+  let implicit_chartsheet_grid = sheet.uses_implicit_chartsheet_print_grid();
+  let printer_columns = sheet.uses_printer_column_pagination();
+  let dots_per_point =
+    zoom_scale * crate::units::OFFICE_FIXED_OUTPUT_DPI / crate::units::POINTS_PER_INCH;
   let repeat_size = split
     .repeat
     .map(|range| {
       if split.by_row {
-        sheet.fixed_output_row_range_height_pt(range.start.row, range.end.row, zoom_scale)
+        sheet.pagination_row_range_height_pt(range, zoom_scale) / zoom_scale
+      } else if printer_columns {
+        (range.start.col..=range.end.col)
+          .map(|column| sheet.printer_column_width_at_zoom_pt(column, zoom_percent))
+          .sum::<f32>()
           / zoom_scale
       } else {
-        sheet.range_rect(range).width_pt
+        sheet.pagination_column_range_width_pt(range)
       }
     })
     .unwrap_or(0.0);
-  let page_capacity = (if split.by_row {
+  let axis_capacity = if split.by_row {
     print_row_capacity_pt(&sheet.page_settings, page_size.1)
+  } else if printer_columns || implicit_chartsheet_grid {
+    // The eight-dot printer allowance also applies to realized columns.
+    // At 0.6in margins GraphPaper's 95% width misses this boundary by 7 dots.
+    printer_axis_capacity_pt(
+      page_size.0,
+      sheet.page_settings.margin_left_in,
+      sheet.page_settings.margin_right_in,
+    )
   } else {
     content_size.0
-  })
-  .max(1.0)
-    * 100.0
-    / split.zoom_percent.max(ZOOM_MIN as f32);
+  };
+  let page_capacity = (axis_capacity - split.heading_extent_pt).max(1.0) * 100.0 / zoom_percent;
   let mut current_start = start;
   let mut current = start;
   let mut used = 0.0f32;
+  let mut oversized_item = false;
+  // Titles already inside this slice occupy their ordinary row/column
+  // space. Only continuation slices prepend them. Both the title extent
+  // and row/column sizes are unscaled here.
+  let available = |slice_start| {
+    let repeat_is_prepended = split.repeat.is_some_and(|range| {
+      slice_start
+        > if split.by_row {
+          range.end.row
+        } else {
+          range.end.col
+        }
+    });
+    let titles = if repeat_is_prepended {
+      repeat_size
+    } else {
+      0.0
+    };
+    (page_capacity - titles).max(1.0)
+  };
+  let exceeds_page = |extent: f32, capacity: f32| {
+    if split.by_row || printer_columns || implicit_chartsheet_grid {
+      // Compare realized edges, including at a scaled boundary.
+      // Two 50% rows fit at the same device boundary as one 100% row;
+      // floating-point summation must not move that break.
+      (extent * dots_per_point).round() > (capacity * dots_per_point).round()
+    } else {
+      extent > capacity
+    }
+  };
   while current <= end {
     if split
       .breaks
@@ -1809,52 +2356,20 @@ fn split_range_by_page_metrics(
       current_start = current;
       used = 0.0;
     }
-    // Titles already inside this slice occupy their ordinary row/column
-    // space. Only continuation slices prepend them. Both the title extent
-    // and row/column sizes are unscaled here; subtracting the title before
-    // undoing page zoom reserves too much space below 100%.
-    let repeat_is_prepended = split.repeat.is_some_and(|range| {
-      current_start
-        > if split.by_row {
-          range.end.row
-        } else {
-          range.end.col
-        }
-    });
-    let available = (page_capacity
-      - if repeat_is_prepended {
-        repeat_size
-      } else {
-        0.0
-      })
-    .max(1.0);
     let size = if split.by_row {
-      let height = print_row_height_pt(import, sheet, current, &mut *split.text_metrics);
-      if height > sheet.row_height_pt(current) + f32::EPSILON {
-        // Preserve the older uncalibrated AutoFit path. Calibrated rows have
-        // already been measured by the worksheet's shared text/grid owner.
-        height
-      } else {
-        // Pagination realizes each row at worksheet zoom on the same device
-        // grid as paint, before the independent paper transform. Summing raw
-        // heights changes Native's 40-row Letter boundary at 86% to 39 rows.
-        sheet.fixed_output_row_height_pt(current, zoom_scale) / zoom_scale
-      }
+      uncalibrated_wrapped_row_height_pt(import, sheet, current, &mut *split.text_metrics)
+        .unwrap_or_else(|| {
+          // Realize each row at worksheet zoom on the same device grid as
+          // paint, before the independent paper transform. Summing raw
+          // heights changes Native's 40-row Letter boundary at 86% to 39 rows.
+          sheet.pagination_row_height_pt(current, zoom_scale) / zoom_scale
+        })
+    } else if printer_columns {
+      sheet.printer_column_width_at_zoom_pt(current, zoom_percent) / zoom_scale
     } else {
-      sheet.column_width_pt(current)
+      sheet.pagination_column_width_pt(current)
     };
-    let exceeds_page = if split.by_row {
-      // Compare realized row bottoms, not sub-dot accumulation noise.
-      // Two 50% rows fit at the same device boundary as one 100% row;
-      // floating-point summation must not move that break.
-      let dots_per_point = split.zoom_percent.max(ZOOM_MIN as f32) / 100.0
-        * crate::units::OFFICE_FIXED_OUTPUT_DPI
-        / crate::units::POINTS_PER_INCH;
-      ((used + size) * dots_per_point).round() > (available * dots_per_point).round()
-    } else {
-      used + size > available
-    };
-    if used > 0.0 && exceeds_page {
+    if used > 0.0 && exceeds_page(used + size, available(current_start)) {
       // CalcPages first derives every page boundary from the sheet metrics;
       // lcl_SetHidden/IsPrintEmpty then decides whether each complete slice
       // is printable.  Content in the first column after a break therefore
@@ -1864,13 +2379,21 @@ fn split_range_by_page_metrics(
       current_start = current;
       used = 0.0;
     }
+    // Pagination retains an oversized item on its own page. The fit
+    // calculation also needs to know whether its full extent fits.
+    if used == 0.0 {
+      oversized_item |= exceeds_page(size, available(current_start));
+    }
     used += size;
     current += 1;
   }
   if current_start <= end {
     slices.push(axis_slice(area, split.by_row, current_start, end));
   }
-  slices
+  PageMetricSlices {
+    ranges: slices,
+    oversized_item,
+  }
 }
 
 fn manual_page_break_starts_at(
@@ -1886,25 +2409,22 @@ fn manual_page_break_starts_at(
   page_break.manual && page_break.id.checked_add(1) == Some(current) && current > current_start
 }
 
-fn print_row_height_pt(
+fn uncalibrated_wrapped_row_height_pt(
   import: &ExcelImport,
   sheet: &CalcSheet,
   row_index: u32,
   text_metrics: &mut TextMetrics,
-) -> f32 {
+) -> Option<f32> {
+  let row = sheet.row_at(row_index)?;
+  // Calibrated automatic rows already incorporate the worksheet's font
+  // grid, wrapping and Excel's maximum row height. Measuring them again
+  // here can inflate a 409.5 pt row past 600 pt and insert an extra page.
+  if row.custom_height || row.has_automatic_print_height() {
+    return None;
+  }
   let base = sheet.row_height_pt(row_index);
   if base <= f32::EPSILON {
-    return base;
-  }
-  let Some(row) = sheet
-    .rows
-    .iter()
-    .find(|row| row.row_index.unwrap_or(0) == row_index)
-  else {
-    return base;
-  };
-  if row.custom_height {
-    return base;
+    return None;
   }
   let mut height = base;
   for (cell_position, cell) in row.cells.iter().enumerate() {
@@ -1931,7 +2451,7 @@ fn print_row_height_pt(
     }
     let style = import.styles.text_style_for_cell(style_index);
     let line_count = wrapped_print_line_count(
-      &cell.wrapped_text(&import.styles),
+      &cell.number_formatted_text(&import.styles),
       sheet.column_width_pt(address.col),
       &style,
       text_metrics,
@@ -1942,7 +2462,7 @@ fn print_row_height_pt(
       height = height.max(style.font_size_pt * 1.18 * line_count as f32);
     }
   }
-  height
+  (height > base + f32::EPSILON).then_some(height)
 }
 
 fn wrapped_print_line_count(
@@ -2087,7 +2607,6 @@ fn repeat_corner_for_page(
   ))
 }
 
-#[cfg(test)]
 fn print_cells_for_area<'a>(
   import: &'a ExcelImport,
   sheet: &'a CalcSheet,
@@ -2113,158 +2632,338 @@ fn print_cells_for_area_with_cache<'a>(
   let strings = OfficeStringCatalog::for_ui_language(Some(import.styles.output_ui_language()));
   let mut physical_cells = Vec::new();
   let mut occupied = HashSet::new();
-  let mut visit_cell = |row_index: u32, row: &'a super::worksheet::CalcRow| {
-    for (cell_position, cell) in row.cells.iter().enumerate() {
-      let address = cell.address().unwrap_or(CellAddress {
-        col: cell_position as u32 + 1,
-        row: row_index,
-      });
-      let Some(print_address) = pivot_print_address(sheet, address) else {
-        continue;
-      };
-      if !print_cell_intersects_area(sheet, address, print_address, area) {
-        continue;
-      }
-      occupied.insert(print_address);
-      let hidden_column = column_hidden(sheet, address.col);
-      if (row.hidden || hidden_column)
-        && !sheet
-          .merged_range_for_cell(address)
-          .filter(|merged| merged.start == address)
-          .is_some_and(|merged| {
-            // A hidden anchor still owns the text of the visible merged
-            // rectangle. Native Excel row/column controls retain it whenever
-            // both dimensions have visible extent, including a hidden corner.
-            let rect = sheet.range_rect(merged);
-            rect.width_pt > 0.0 && rect.height_pt > 0.0
-          })
-      {
-        continue;
-      }
-      // A preceding cell can be scan context for thousands of horizontal
-      // pages. Its number format, pivot text and conditional result depend
-      // on the immutable sheet, not the page clip. Share the complete result
-      // while retaining each page's exact scan/occupancy order.
-      if let Some(prepared) = prepared_cells.get(&address) {
-        physical_cells.push(Arc::clone(prepared));
-        continue;
-      }
-      let style_index = cell.style_index;
-      let number_format_id = style_index
-        .and_then(|index| import.styles.cell_xfs.get(index as usize))
-        .and_then(|format| format.number_format_id);
-      let number_format_code = number_format_id.and_then(|id| import.styles.number_format_code(id));
-      let conditional_number_format_code = conditional_number_format_code(
+  visit_physical_print_cells(sheet, area, |address, print_address, row, cell| {
+    occupied.insert(print_address);
+    let hidden_column = column_hidden(sheet, address.col);
+    if (row.hidden || hidden_column)
+      && !sheet
+        .merged_range_for_cell(address)
+        .filter(|merged| merged.start == address)
+        .is_some_and(|merged| {
+          // A hidden anchor still owns the text of the visible merged
+          // rectangle. Both of its dimensions need visible extent.
+          let rect = sheet.range_rect(merged);
+          rect.width_pt > 0.0 && rect.height_pt > 0.0
+        })
+    {
+      return;
+    }
+    // The immutable sheet owns number formatting and conditional results.
+    // Reuse the prepared cell when a neighbouring page needs scan context.
+    let prepared = prepared_cells.entry(address).or_insert_with(|| {
+      Arc::new(prepare_print_cell(
         import,
         sheet,
         address,
-        cell.display_text.as_str(),
-        conditional_eval_cache,
-      );
-      let pivot_format_id = super::pivot::pivot_format_id_for_address(sheet, print_address);
-      let pivot_format_number_format_code = pivot_format_id
-        .and_then(|format_id| import.styles.differential_number_format_code(format_id));
-      let pivot_header_number_format_code =
-        pivot_header_number_format_code(import, sheet, print_address);
-      let pivot_number_format_code = pivot_data_number_format_code(import, sheet, print_address);
-      let raw_text =
-        pivot_data_cell_text_override(sheet, print_address).unwrap_or(cell.display_text.as_str());
-      let effective_number_format_code = conditional_number_format_code
-        .or(pivot_format_number_format_code)
-        .or(pivot_header_number_format_code)
-        .or(pivot_number_format_code)
-        .or(number_format_code);
-      let (rendered_text, number_format_state) = rendered_number_text_for_locale(
-        raw_text,
-        effective_number_format_code,
-        cell.data_type,
-        import.globals.settings.date_1904,
-        import.styles.output_format_locale(),
-      );
-      let rendered_text = if number_format_state == NumberFormatRenderState::Boolean {
-        // Logical values are Office UI resources. Their cell type remains
-        // boolean; text spelling TRUE/FALSE and numeric literal formats do
-        // not enter this path and retain their authored contents/alignment.
-        crate::localization::office_boolean_text(
-          Some(import.styles.output_ui_language()),
-          boolean_raw_value(raw_text),
-        )
-        .to_owned()
-      } else if number_format_state == NumberFormatRenderState::Error {
-        // Keep the formula model and conditional evaluation in canonical
-        // error codes; only typed error cells use localized display text.
-        crate::localization::office_spreadsheet_error_text(
-          Some(import.styles.output_ui_language()),
-          &rendered_text,
-        )
-        .to_owned()
-      } else {
-        rendered_text
-      };
-      let number_format_color = effective_number_format_code
-        .and_then(|code| numeric_format_color(code, raw_text, cell.data_type, &import.styles));
-      let number_format_layout = effective_number_format_code
-        .and_then(|code| number_format_layout(raw_text, code, number_format_state));
-      let rendered_text = pivot_display_text(
-        sheet,
         print_address,
-        rendered_text,
-        import.styles.has_explicit_ui_language(),
+        cell,
         strings,
-      );
-      let icon_set = conditional_statistical_cell_value(&cell.display_text, cell.data_type)
-        .and_then(|value| {
-          conditional_icon_set(import, sheet, address, value, conditional_eval_cache)
-        });
-      let color_scale_fill = conditional_statistical_cell_value(&cell.display_text, cell.data_type)
-        .and_then(|value| {
-          conditional_color_scale_fill(import, sheet, address, value, conditional_eval_cache)
-        });
-      let data_bar = conditional_statistical_cell_value(&cell.display_text, cell.data_type)
-        .and_then(|value| {
-          conditional_data_bar(import, sheet, address, value, conditional_eval_cache)
-        });
-      let prepared = Arc::new(CalcPrintCell {
-        address: print_address,
-        text: Cow::Borrowed(cell.display_text.as_str()),
-        data_type: cell.data_type,
-        style_index,
-        pivot_format_id,
-        rendered_text,
-        rich_text_runs: &cell.rich_text_runs,
-        number_format_state,
-        number_format_color,
-        number_format_layout,
-        formula: cell.formula.is_some(),
-        icon_set,
-        data_bar,
-        color_scale_fill,
-      });
-      prepared_cells.insert(address, Arc::clone(&prepared));
-      physical_cells.push(prepared);
-    }
-  };
-  if sheet.resources.pivot_tables.tables.is_empty() {
-    for (row_index, row) in sheet.rows_intersecting_print_area(area) {
-      visit_cell(row_index, row);
-    }
-  } else {
-    // Pivot cache rows may move upward when firstHeaderRow is greater than
-    // one, so their source row can sit outside the output page area.
-    for (row_position, row) in sheet.rows.iter().enumerate() {
-      visit_cell(row.row_index.unwrap_or(row_position as u32 + 1), row);
-    }
-  }
-  let mut virtual_cells = pivot_virtual_print_cells(sheet, area, &occupied, strings);
-  occupied.extend(virtual_cells.iter().map(|cell| cell.address));
-  virtual_cells.extend(table_virtual_print_cells(sheet, area, &occupied));
-  occupied.extend(virtual_cells.iter().map(|cell| cell.address));
-  virtual_cells.extend(inherited_format_print_cells(import, sheet, area, &occupied));
+        conditional_eval_cache,
+      ))
+    });
+    physical_cells.push(Arc::clone(prepared));
+  });
+  let mut virtual_cells = virtual_print_cells(import, sheet, area, &mut occupied);
+  let _ = visit_inherited_print_formats(
+    import,
+    sheet,
+    area,
+    |address, _| !occupied.contains(&address),
+    |address, style| {
+      virtual_cells.push(CalcPrintCell::paint_only(address, style));
+      ControlFlow::Continue(())
+    },
+  );
   virtual_cells.sort_unstable_by_key(|cell| (cell.address.row, cell.address.col));
   merge_print_cells_by_scan_order(
     physical_cells,
     virtual_cells.into_iter().map(Arc::new).collect(),
   )
+}
+
+fn visit_physical_print_cells<'a>(
+  sheet: &'a CalcSheet,
+  area: CellRange,
+  mut visit: impl FnMut(CellAddress, CellAddress, &CalcRow, &'a CalcCell),
+) {
+  let has_rebuilt_pivot = sheet
+    .resources
+    .pivot_tables
+    .tables
+    .iter()
+    .any(|pivot| pivot.rebuild_on_load);
+  let mut visit_row = |row_index: u32, row: &'a CalcRow| {
+    for (cell_position, cell) in row.cells.iter().enumerate() {
+      let address = cell.address().unwrap_or(CellAddress {
+        col: cell_position as u32 + 1,
+        row: row_index,
+      });
+      let print_address = if has_rebuilt_pivot {
+        pivot_print_address(sheet, address)
+      } else {
+        Some(address)
+      };
+      let Some(print_address) = print_address else {
+        continue;
+      };
+      if print_cell_intersects_area(sheet, address, print_address, area) {
+        visit(address, print_address, row, cell);
+      }
+    }
+  };
+  if !has_rebuilt_pivot {
+    for (row_index, row) in sheet.rows_intersecting_print_area(area) {
+      visit_row(row_index, row);
+    }
+  } else {
+    // Pivot cache rows may move upward when firstHeaderRow is greater than
+    // one, so their source row can sit outside the output page area.
+    for (row_position, row) in sheet.rows.iter().enumerate() {
+      visit_row(row.row_index.unwrap_or(row_position as u32 + 1), row);
+    }
+  }
+}
+
+fn prepare_print_cell<'a>(
+  import: &'a ExcelImport,
+  sheet: &'a CalcSheet,
+  address: CellAddress,
+  print_address: CellAddress,
+  cell: &'a CalcCell,
+  strings: &'static OfficeStringCatalog,
+  conditional_eval_cache: &mut ConditionalFormatEvalCache,
+) -> CalcPrintCell<'a> {
+  let style_index = cell.style_index;
+  let cell_text = cell.raw_print_text();
+  let cell_format = style_index.and_then(|index| import.styles.cell_xfs.get(index as usize));
+  let number_format_id = cell_format.and_then(|format| format.number_format_id);
+  let number_format_code = number_format_id.and_then(|id| import.styles.number_format_code(id));
+  let mdx_number_format_code = cell
+    .value_metadata_index
+    .filter(|_| number_format_id.unwrap_or_default() == 0)
+    .and_then(|index| {
+      import
+        .workbook_catalog
+        .relationship_resources
+        .cell_metadata
+        .as_ref()?
+        .mdx_number_formats
+        .get(&index)?
+        .code(&import.styles)
+    });
+  let conditional_number_format_code =
+    conditional_number_format_code(import, sheet, address, cell_text, conditional_eval_cache);
+  let pivot_format_id = super::pivot::rebuilt_pivot_format_id_for_address(sheet, print_address);
+  let pivot_format_number_format_code =
+    pivot_format_id.and_then(|format_id| import.styles.differential_number_format_code(format_id));
+  let pivot_header_number_format_code =
+    pivot_header_number_format_code(import, sheet, print_address);
+  let pivot_number_format_code = pivot_table_for_cell(sheet, print_address)
+    .and_then(|pivot| pivot.data_number_format_id(print_address))
+    .and_then(|id| {
+      // Excel prints the applied style saved on result cells when available.
+      number_format_code
+        .filter(|_| cell_format.is_some_and(|format| format.apply_number_format))
+        .or_else(|| import.styles.number_format_code(id))
+    });
+  let raw_text = pivot_data_cell_text_override(sheet, print_address).unwrap_or(cell_text);
+  let effective_number_format_code = conditional_number_format_code
+    .or(pivot_format_number_format_code)
+    .or(pivot_header_number_format_code)
+    .or(pivot_number_format_code)
+    .or(mdx_number_format_code)
+    .or(number_format_code);
+  let (rendered_text, number_format_state) = rendered_number_text_for_locale(
+    raw_text,
+    effective_number_format_code,
+    cell.data_type,
+    import.globals.settings.date_system,
+    import.styles.output_format_locale(),
+  );
+  let rendered_text = if number_format_state == NumberFormatRenderState::Boolean {
+    // Logical values are Office UI resources. Their cell type remains
+    // boolean; text spelling TRUE/FALSE and numeric literal formats do
+    // not enter this path and retain their authored contents/alignment.
+    office_boolean_text(
+      Some(import.styles.output_ui_language()),
+      boolean_raw_value(raw_text),
+    )
+    .to_owned()
+  } else if number_format_state == NumberFormatRenderState::Error {
+    // Keep the formula model and conditional evaluation in canonical
+    // error codes; only typed error cells use localized display text.
+    crate::localization::office_spreadsheet_error_text(
+      Some(import.styles.output_ui_language()),
+      &rendered_text,
+    )
+    .to_owned()
+  } else {
+    rendered_text
+  };
+  let number_format_color = effective_number_format_code
+    .and_then(|code| numeric_format_color(code, raw_text, cell.data_type, &import.styles));
+  let mut number_format_layout = effective_number_format_code
+    .and_then(|code| number_format_layout(raw_text, code, number_format_state));
+  let mut rendered_text = pivot_display_text(
+    sheet,
+    print_address,
+    rendered_text,
+    import.styles.has_explicit_ui_language(),
+    strings,
+  );
+  if number_format_layout.is_none()
+    && cell.rich_text_runs.is_empty()
+    && cell.phonetics.is_none()
+    && rendered_text.len() > super::text::PLAIN_CELL_PRINT_BUFFER_UNITS
+  {
+    let prefix = super::text::plain_cell_print_text(
+      &rendered_text,
+      import.styles.alignment_for_cell(style_index),
+    );
+    if prefix.len() < rendered_text.len() {
+      rendered_text = prefix.into_owned();
+    }
+  }
+  if sheet
+    .metrics
+    .views
+    .views
+    .first()
+    .is_some_and(|view| view.show_zeros == Some(false))
+    && matches!(cell.data_type, None | Some(x::CellValues::Number))
+    && raw_text.parse::<f64>().ok() == Some(0.0)
+    && !effective_number_format_code.is_some_and(has_explicit_zero_picture)
+  {
+    // Excel hides typed numeric zero after selecting the effective cell
+    // format. An explicit zero section owns the display, including the
+    // accounting dash. The stored value still participates in layout.
+    rendered_text.clear();
+    number_format_layout = None;
+  }
+  let statistical_value = conditional_statistical_cell_value(cell_text, cell.data_type);
+  let icon_set = statistical_value
+    .and_then(|value| conditional_icon_set(import, sheet, address, value, conditional_eval_cache));
+  let color_scale_fill = statistical_value.and_then(|value| {
+    conditional_color_scale_fill(import, sheet, address, value, conditional_eval_cache)
+  });
+  let data_bar = statistical_value
+    .and_then(|value| conditional_data_bar(import, sheet, address, value, conditional_eval_cache));
+  let phonetics = cell
+    .phonetics
+    .as_deref()
+    .filter(|_| rendered_text == cell_text);
+  CalcPrintCell {
+    address: print_address,
+    pivot_title_field: None,
+    text: Cow::Borrowed(cell_text),
+    data_type: cell.data_type,
+    style_index,
+    pivot_format_id,
+    rendered_text,
+    rich_text_runs: &cell.rich_text_runs,
+    phonetics,
+    number_format_state,
+    number_format_color,
+    number_format_layout,
+    formula: cell.formula.is_some(),
+    icon_set,
+    data_bar,
+    color_scale_fill,
+  }
+}
+
+fn has_explicit_zero_picture(code: &str) -> bool {
+  let sections = split_number_format_sections(code);
+  match sections.as_slice() {
+    [_, _, last] => {
+      number_format_atoms(last).is_none_or(|atoms| !atoms.contains(&NumberFormatAtom::Syntax('@')))
+    }
+    [_, _, _, ..] => true,
+    _ => false,
+  }
+}
+
+fn append_pivot_item_print_titles<'a>(
+  import: &'a ExcelImport,
+  sheet: &'a CalcSheet,
+  area: CellRange,
+  cells: &mut Vec<Arc<CalcPrintCell<'a>>>,
+  conditional_eval_cache: &mut ConditionalFormatEvalCache,
+  prepared_cells: &mut HashMap<CellAddress, Arc<CalcPrintCell<'a>>>,
+) {
+  let titles = super::pivot::pivot_item_print_titles(sheet, area);
+  if titles.is_empty() {
+    return;
+  }
+  let cached_positions = sheet
+    .resources
+    .pivot_tables
+    .tables
+    .iter()
+    .all(|pivot| !pivot.rebuild_on_load);
+  let strings = OfficeStringCatalog::for_ui_language(Some(import.styles.output_ui_language()));
+  for title in titles {
+    let repeated_row = title.field.row().is_some();
+    if sheet.is_covered_merged_cell(title.target) {
+      continue;
+    }
+    let slot = cells.binary_search_by_key(&(title.target.row, title.target.col), |cell| {
+      (cell.address.row, cell.address.col)
+    });
+    if let Ok(index) = slot
+      && cells[index].owns_cell_value()
+    {
+      if repeated_row {
+        Arc::make_mut(&mut cells[index]).pivot_title_field = Some(title.field);
+      }
+      continue;
+    }
+    let source_cell = if cached_positions && repeated_row {
+      // Hidden source rows can still supply the active captions. Read
+      // their saved cells by address and reuse ordinary font and value
+      // preparation without collecting them in the source page.
+      let source = sheet.cell_at(title.source).or_else(|| {
+        sheet
+          .row_at(title.source.row)?
+          .cells
+          .get(title.source.col.checked_sub(1)? as usize)
+          .filter(|cell| cell.address().is_none())
+      });
+      source.map(|cell| {
+        Arc::clone(prepared_cells.entry(title.source).or_insert_with(|| {
+          Arc::new(prepare_print_cell(
+            import,
+            sheet,
+            title.source,
+            title.source,
+            cell,
+            strings,
+            conditional_eval_cache,
+          ))
+        }))
+      })
+    } else {
+      print_cells_for_area_with_cache(
+        import,
+        sheet,
+        CellRange::single(title.source),
+        conditional_eval_cache,
+        prepared_cells,
+      )
+      .into_iter()
+      .find(|cell| cell.address == title.source && !cell.rendered_text.is_empty())
+    };
+    let Some(source_cell) = source_cell.filter(|cell| !cell.rendered_text.is_empty()) else {
+      continue;
+    };
+    let mut cell = (*source_cell).clone();
+    cell.address = title.target;
+    cell.pivot_title_field = Some(title.field);
+    match slot {
+      Ok(index) => cells[index] = Arc::new(cell),
+      Err(index) => cells.insert(index, Arc::new(cell)),
+    }
+  }
 }
 
 fn merge_print_cells_by_scan_order<'a>(
@@ -2293,23 +2992,56 @@ fn cell_address_before(left: CellAddress, right: CellAddress) -> bool {
 }
 
 fn pivot_virtual_print_cells<'a>(
+  import: &ExcelImport,
   sheet: &'a CalcSheet,
   area: CellRange,
-  occupied: &HashSet<CellAddress>,
+  occupied: &mut HashSet<CellAddress>,
   strings: &'static OfficeStringCatalog,
 ) -> Vec<CalcPrintCell<'a>> {
   let mut cells = Vec::new();
   for pivot in &sheet.resources.pivot_tables.tables {
-    if !pivot.refresh_on_load {
+    if !pivot.rebuild_on_load {
+      if pivot.style_name.is_some() {
+        // The cached report's named style paints its region, including
+        // blank header cells with no serialized worksheet <c>. Reuse the
+        // existing fill and border renderer within the selected page area.
+        let geometry = super::pivot::pivot_render_geometry(pivot);
+        let range = geometry.whole_range;
+        for row in range.start.row.max(area.start.row)..=range.end.row.min(area.end.row) {
+          if sheet.row_height_pt(row) <= 0.0 {
+            continue;
+          }
+          let row_style = sheet.row_style_index(row);
+          for col in range.start.col.max(area.start.col)..=range.end.col.min(area.end.col) {
+            let address = CellAddress { col, row };
+            if occupied.contains(&address) || sheet.column_width_pt(col) <= 0.0 {
+              continue;
+            }
+            if super::pivot::pivot_named_style_for_address(pivot, &import.styles, geometry, address)
+              .is_some_and(|style| style.has_paint())
+            {
+              occupied.insert(address);
+              cells.push(CalcPrintCell::paint_only(
+                address,
+                row_style.or_else(|| sheet.column_style_index(col)),
+              ));
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if import.styles.has_explicit_ui_language() {
+      // Excel prints the report cells materialized on the worksheet.
+      // The standalone measure caption below belongs to DataPilot output.
       continue;
     }
     let geometry = pivot.output_geometry;
     if !geometry.table_range.intersects(area) {
       continue;
     }
-    // the data description at the top-right corner when the table has one
-    // data result column and no column fields. This is generated by Calc's
-    // DataPilot output and may not exist in the stale OOXML sheetData cache.
+    // Calc's DataPilot emits a data description above the result column when
+    // the report has one measure and no column fields.
     if geometry.data_columns == 1 && pivot.column_field_names.is_empty() {
       let Some(row) = geometry.data_start.row.checked_sub(1) else {
         continue;
@@ -2318,7 +3050,7 @@ fn pivot_virtual_print_cells<'a>(
         col: geometry.data_start.col,
         row,
       };
-      if area.contains(address) && !occupied.contains(&address) {
+      if area.contains(address) && occupied.insert(address) {
         let text = pivot
           .data_field_names
           .first()
@@ -2326,12 +3058,14 @@ fn pivot_virtual_print_cells<'a>(
           .unwrap_or(strings.pivot_empty());
         cells.push(CalcPrintCell {
           address,
+          pivot_title_field: None,
           text: Cow::Borrowed(text),
           data_type: Some(x::CellValues::String),
           style_index: None,
           pivot_format_id: None,
           rendered_text: text.to_string(),
           rich_text_runs: &[],
+          phonetics: None,
           number_format_state: NumberFormatRenderState::Raw,
           number_format_color: None,
           number_format_layout: None,
@@ -2346,15 +3080,70 @@ fn pivot_virtual_print_cells<'a>(
   cells
 }
 
-fn inherited_format_print_cells<'a>(
+fn virtual_print_cells<'a>(
+  import: &ExcelImport,
+  sheet: &'a CalcSheet,
+  area: CellRange,
+  occupied: &mut HashSet<CellAddress>,
+) -> Vec<CalcPrintCell<'a>> {
+  let strings = OfficeStringCatalog::for_ui_language(Some(import.styles.output_ui_language()));
+  let mut cells = pivot_virtual_print_cells(import, sheet, area, occupied, strings);
+  let table_cells = table_virtual_print_cells(sheet, area, occupied);
+  occupied.extend(table_cells.iter().map(|cell| cell.address));
+  cells.extend(table_cells);
+  cells
+}
+
+fn print_area_has_inherited_paint(
   import: &ExcelImport,
   sheet: &CalcSheet,
   area: CellRange,
-  occupied: &HashSet<CellAddress>,
-) -> Vec<CalcPrintCell<'a>> {
-  // Row/column styles also paint cells that have no <c> record. Materialize
-  // only visible blanks on this already paginated area: formatting must not
-  // create values, extend the used range, or become a text-overflow owner.
+) -> bool {
+  let mut occupied = None;
+  visit_inherited_print_formats(
+    import,
+    sheet,
+    area,
+    |address, has_row_style| {
+      // A row style can paint on an existing page past its last cell
+      // block. Only the part within that block keeps a trailing page.
+      let has_extent = if has_row_style {
+        sheet.metrics.inherited_row_paint_extends_to(address)
+      } else {
+        sheet
+          .metrics
+          .column_paint_rows
+          .get(address.col as usize)
+          .is_some_and(|&last_row| address.row <= last_row)
+      };
+      if !has_extent {
+        return false;
+      }
+      // A page with no visible inherited styles needs no occupancy scan.
+      !occupied
+        .get_or_insert_with(|| {
+          let mut occupied = HashSet::new();
+          visit_physical_print_cells(sheet, area, |_, address, _, _| {
+            occupied.insert(address);
+          });
+          virtual_print_cells(import, sheet, area, &mut occupied);
+          occupied
+        })
+        .contains(&address)
+    },
+    |_, _| ControlFlow::Break(()),
+  )
+  .is_break()
+}
+
+fn visit_inherited_print_formats(
+  import: &ExcelImport,
+  sheet: &CalcSheet,
+  area: CellRange,
+  mut accept: impl FnMut(CellAddress, bool) -> bool,
+  mut visit: impl FnMut(CellAddress, Option<u32>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+  // Resolve inherited paint only in visible blanks inside a paginated area.
   let columns = (area.start.col..=area.end.col)
     .filter(|&col| sheet.column_width_pt(col) > 0.0)
     .map(|col| (col, sheet.column_style_index(col)))
@@ -2370,7 +3159,6 @@ fn inherited_format_print_cells<'a>(
     .copied()
     .filter(|&(_, style)| has_paint(style))
     .collect::<Vec<_>>();
-  let mut cells = Vec::new();
   for row in area.start.row..=area.end.row {
     if sheet.row_height_pt(row) <= 0.0 {
       continue;
@@ -2387,28 +3175,26 @@ fn inherited_format_print_cells<'a>(
     };
     for &(col, column_style) in candidates {
       let address = CellAddress { col, row };
-      if occupied.contains(&address) || sheet.is_covered_merged_cell(address) {
+      if !accept(address, row_style.is_some()) {
         continue;
       }
-      cells.push(CalcPrintCell {
-        address,
-        text: Cow::Borrowed(""),
-        data_type: None,
-        style_index: row_style.or(column_style),
-        pivot_format_id: None,
-        rendered_text: String::new(),
-        rich_text_runs: &[],
-        number_format_state: NumberFormatRenderState::Raw,
-        number_format_color: None,
-        number_format_layout: None,
-        formula: false,
-        icon_set: None,
-        data_bar: None,
-        color_scale_fill: None,
-      });
+      let style = row_style.or(column_style);
+      if sheet.merged_range_for_cell(address).is_some_and(|merged| {
+        merged.start != address
+          && import
+            .styles
+            .borders_for_cell(style)
+            .on_merged_perimeter(merged, address)
+            .sides()
+            .iter()
+            .all(Option::is_none)
+      }) {
+        continue;
+      }
+      visit(address, style)?;
     }
   }
-  cells
+  ControlFlow::Continue(())
 }
 
 fn table_virtual_print_cells<'a>(
@@ -2440,22 +3226,7 @@ fn table_virtual_print_cells<'a>(
         if occupied.contains(&address) {
           continue;
         }
-        cells.push(CalcPrintCell {
-          address,
-          text: Cow::Borrowed(""),
-          data_type: None,
-          style_index: None,
-          pivot_format_id: None,
-          rendered_text: String::new(),
-          rich_text_runs: &[],
-          number_format_state: NumberFormatRenderState::Raw,
-          number_format_color: None,
-          number_format_layout: None,
-          formula: false,
-          icon_set: None,
-          data_bar: None,
-          color_scale_fill: None,
-        });
+        cells.push(CalcPrintCell::paint_only(address, None));
       }
     }
   }
@@ -2470,21 +3241,7 @@ fn conditional_number_format_code<'a>(
   cache: &mut ConditionalFormatEvalCache,
 ) -> Option<&'a str> {
   let value = raw.parse::<f64>().ok()?;
-  let mut rules = sheet
-    .metrics
-    .conditions
-    .conditional_formats
-    .iter()
-    .filter(|format| conditional_format_contains_cell(format, address))
-    .flat_map(|format| {
-      format
-        .rules
-        .iter()
-        .map(move |rule| (format.sequence_of_references.as_slice(), rule))
-    })
-    .collect::<Vec<_>>();
-  rules.sort_by_key(|(_, rule)| rule.priority);
-  for (references, rule) in rules {
+  for (references, rule) in conditional_rules_for_cell(sheet, address) {
     if !conditional_numeric_rule_matches(import, sheet, references, rule, address, value, cache) {
       continue;
     }
@@ -2519,22 +3276,15 @@ fn conditional_data_bar(
         .rules
         .iter()
         .filter(|rule| rule.data_bar.is_some() || rule.stop_if_true)
-        .map(move |rule| {
-          (
-            rule.priority,
-            &format.sequence_of_references,
-            Some(rule),
-            None,
-          )
-        })
+        .map(move |rule| (rule.priority, &format.ranges, Some(rule), None))
     })
     .collect::<Vec<_>>();
   for format in extensions {
-    if conditional_references_contain_cell(&format.sequence_of_references, address) {
+    if conditional_references_contain_cell(&format.ranges, address) {
       rules.extend(format.rules.iter().filter_map(|rule| {
         Some((
           rule.priority?,
-          &format.sequence_of_references,
+          &format.ranges,
           None,
           Some(rule.data_bar.as_ref()?),
         ))
@@ -2590,7 +3340,7 @@ fn conditional_data_bar(
 fn evaluate_data_bar(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rules: (
     Option<&x::DataBar>,
     Option<&ooxmlsdk::schemas::x14::DataBar>,
@@ -2599,7 +3349,7 @@ fn evaluate_data_bar(
   value: f64,
   cache: &mut ConditionalFormatEvalCache,
 ) -> Option<CalcPrintDataBar> {
-  use super::sheet_conditions::{IconSetThresholdModel, IconSetThresholdType};
+  use super::sheet_conditions::IconSetThresholdType;
   use ooxmlsdk::schemas::x14::{DataBarAxisPositionValues as Axis, DataBarDirectionValues};
 
   let (base, extended) = rules;
@@ -2608,6 +3358,15 @@ fn evaluate_data_bar(
   let minimum = *stats.sorted_values.first()?;
   let maximum = *stats.sorted_values.last()?;
   let origin = conditional_format_base_address(references, address)?;
+  let context = ConditionalThresholdContext {
+    import,
+    sheet,
+    base: origin,
+    address: origin,
+    minimum,
+    maximum,
+    sorted_values: &stats.sorted_values,
+  };
   let threshold = |index: usize| {
     let legacy = base.and_then(|bar| bar.conditional_format_value_object.get(index));
     let extension = extended.and_then(|bar| bar.conditional_formatting_value_object.get(index));
@@ -2615,7 +3374,7 @@ fn evaluate_data_bar(
     // ClosedXML CFDataBar and CFDataBarNegative have conflicting x14 numeric
     // placeholders, but Office prints the base min/max/percent scale. The
     // automatic endpoint types only exist in x14 and augment that scale.
-    let threshold = match (legacy, extension) {
+    let (threshold_type, source, legacy) = match (legacy, extension) {
       (_, Some(point))
         if matches!(
           point.r#type,
@@ -2623,39 +3382,27 @@ fn evaluate_data_bar(
             | ooxmlsdk::schemas::x14::ConditionalFormattingValueObjectTypeValues::AutoMax
         ) =>
       {
-        IconSetThresholdModel {
-          threshold_type: point.r#type.into(),
-          value: None,
-          greater_than_or_equal: true,
-        }
+        (point.r#type.into(), None, false)
       }
-      (Some(point), _) => IconSetThresholdModel {
-        threshold_type: point.r#type.into(),
-        value: point.val.clone(),
-        greater_than_or_equal: true,
-      },
-      (None, Some(point)) => IconSetThresholdModel {
-        threshold_type: point.r#type.into(),
-        value: point.formula.clone().or_else(|| point.value.clone()),
-        greater_than_or_equal: true,
-      },
+      (Some(point), _) => (point.r#type.into(), point.val.as_deref(), true),
+      (None, Some(point)) => (
+        point.r#type.into(),
+        point.formula.as_deref().or(point.value.as_deref()),
+        false,
+      ),
       _ => return None,
     };
-    let number = match threshold.threshold_type {
+    let number: f64 = match threshold_type {
       IconSetThresholdType::AutomaticMinimum => minimum.min(0.0),
       IconSetThresholdType::AutomaticMaximum => maximum.max(0.0),
-      _ => icon_set_threshold_value(
-        &threshold,
-        IconSetThresholdContext {
-          import,
-          sheet,
-          base: origin,
-          address: origin,
-          minimum,
-          maximum,
-          sorted_values: &stats.sorted_values,
-        },
-      )?,
+      IconSetThresholdType::Number | IconSetThresholdType::Formula if legacy => {
+        // The base cfvo can store a formula in val even with type="num".
+        let source = source?.trim();
+        source.parse().ok().or_else(|| {
+          super::formula::evaluate_range_threshold_formula_as_number(import, sheet, source, origin)
+        })?
+      }
+      _ => conditional_threshold_value(threshold_type, source, context)?,
     };
     number.is_finite().then_some(number)
   };
@@ -2739,6 +3486,7 @@ fn evaluate_data_bar(
       .and_then(|bar| bar.show_value)
       .or_else(|| base.and_then(|bar| bar.show_value))
       .is_none_or(|value| value.as_bool()),
+    legacy: extended.is_none(),
     direction: extended
       .and_then(|bar| bar.direction)
       .unwrap_or(DataBarDirectionValues::Context),
@@ -2754,14 +3502,24 @@ fn data_bar_extent(
   axis: ooxmlsdk::schemas::x14::DataBarAxisPositionValues,
 ) -> Option<(f64, f64, Option<f64>)> {
   use ooxmlsdk::schemas::x14::DataBarAxisPositionValues as Axis;
-  if minimum > maximum || min_length > max_length {
+  // Excel uses the authored order for axis-free bars. A negative span
+  // makes values near the second threshold use the longer end of the scale.
+  if min_length > max_length || (axis != Axis::None && minimum > maximum) {
     return None;
   }
   if axis == Axis::None || (axis == Axis::Automatic && minimum >= 0.0) {
-    let fraction = if maximum == minimum {
-      1.0
-    } else {
+    let fraction = if maximum != minimum {
       ((value - minimum) / (maximum - minimum)).clamp(0.0, 1.0)
+    } else if axis == Axis::None {
+      // Axis-free bars preserve both endpoints even when the threshold values
+      // coincide. A cell equal to the shared threshold uses the midpoint.
+      match value.partial_cmp(&minimum)? {
+        std::cmp::Ordering::Less => 0.0,
+        std::cmp::Ordering::Equal => 0.5,
+        std::cmp::Ordering::Greater => 1.0,
+      }
+    } else {
+      1.0
     };
     return Some((0.0, min_length + fraction * (max_length - min_length), None));
   }
@@ -2807,7 +3565,7 @@ fn conditional_icon_set(
 ) -> Option<CalcPrintIconSet> {
   struct Rule<'a> {
     priority: i32,
-    references: &'a [String],
+    references: &'a [CellRange],
     icon_set: Option<&'a super::sheet_conditions::IconSetModel>,
     stop_rule: Option<&'a super::sheet_conditions::ConditionalFormatRuleModel>,
   }
@@ -2819,13 +3577,13 @@ fn conditional_icon_set(
     .extension_conditions
     .conditional_formats
   {
-    if !conditional_references_contain_cell(&format.sequence_of_references, address) {
+    if !conditional_references_contain_cell(&format.ranges, address) {
       continue;
     }
     rules.extend(format.rules.iter().filter_map(|rule| {
       Some(Rule {
         priority: rule.priority?,
-        references: &format.sequence_of_references,
+        references: &format.ranges,
         icon_set: Some(rule.icon_set.as_ref()?),
         stop_rule: None,
       })
@@ -2844,7 +3602,7 @@ fn conditional_icon_set(
         .filter(|rule| rule.icon_set.is_some() || rule.stop_if_true)
         .map(|rule| Rule {
           priority: rule.priority,
-          references: &format.sequence_of_references,
+          references: &format.ranges,
           icon_set: rule.icon_set.as_ref(),
           stop_rule: rule.stop_if_true.then_some(rule),
         }),
@@ -2903,7 +3661,7 @@ fn conditional_color_scale_fill(
       format.rules.iter().filter_map(|rule| {
         Some((
           rule.priority,
-          format.sequence_of_references.as_slice(),
+          format.ranges.as_slice(),
           rule.color_scale.as_ref()?,
         ))
       })
@@ -2919,7 +3677,7 @@ fn conditional_color_scale_fill(
 fn evaluate_color_scale_rule(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   scale: &super::sheet_conditions::ColorScaleModel,
   address: CellAddress,
   value: f64,
@@ -2933,20 +3691,21 @@ fn evaluate_color_scale_rule(
   let minimum = *stats.sorted_values.first()?;
   let maximum = *stats.sorted_values.last()?;
   let base = conditional_format_base_address(references, address)?;
+  let context = ConditionalThresholdContext {
+    import,
+    sheet,
+    base,
+    address: base,
+    minimum,
+    maximum,
+    sorted_values: &stats.sorted_values,
+  };
   let points = scale
     .points
     .iter()
     .map(|point| {
       Some((
-        color_scale_threshold_value(
-          import,
-          sheet,
-          point,
-          base,
-          minimum,
-          maximum,
-          &stats.sorted_values,
-        )?,
+        conditional_threshold_value(point.threshold_type, point.value.as_deref(), context)?,
         import.styles.spreadsheet_color(&point.color)?,
       ))
     })
@@ -2965,44 +3724,6 @@ fn evaluate_color_scale_rule(
     segment[1].0,
     segment[1].1,
   ))
-}
-
-fn color_scale_threshold_value(
-  import: &ExcelImport,
-  sheet: &CalcSheet,
-  point: &super::sheet_conditions::ColorScalePointModel,
-  base: CellAddress,
-  minimum: f64,
-  maximum: f64,
-  sorted_values: &[f64],
-) -> Option<f64> {
-  use super::sheet_conditions::IconSetThresholdType;
-
-  let numeric = || point.value.as_deref()?.parse::<f64>().ok();
-  match point.threshold_type {
-    IconSetThresholdType::Number => numeric(),
-    IconSetThresholdType::Percent => {
-      numeric().map(|percent| minimum + (maximum - minimum) * percent / 100.0)
-    }
-    IconSetThresholdType::Maximum | IconSetThresholdType::AutomaticMaximum => Some(maximum),
-    IconSetThresholdType::Minimum | IconSetThresholdType::AutomaticMinimum => Some(minimum),
-    IconSetThresholdType::Formula => super::formula::evaluate_relative_formula_as_number(
-      import,
-      sheet,
-      point.value.as_deref()?,
-      base,
-      base,
-    ),
-    IconSetThresholdType::Percentile => {
-      let percentile = numeric()?.clamp(0.0, 100.0) / 100.0;
-      let mut values = sorted_values.to_vec();
-      ooxmlsdk_formula::calc::statistics::percentile_sorted(
-        &mut values,
-        percentile,
-        ooxmlsdk_formula::calc::statistics::PercentileKind::Inc,
-      )
-    }
-  }
 }
 
 fn interpolate_color_scale(
@@ -3031,7 +3752,7 @@ fn interpolate_color_scale(
 fn evaluate_icon_set_rule(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   icon_set: &super::sheet_conditions::IconSetModel,
   address: CellAddress,
   value: f64,
@@ -3046,22 +3767,24 @@ fn evaluate_icon_set_rule(
   let minimum = *stats.sorted_values.first()?;
   let maximum = *stats.sorted_values.last()?;
   let base = conditional_format_base_address(references, address)?;
+  let context = ConditionalThresholdContext {
+    import,
+    sheet,
+    base,
+    address,
+    minimum,
+    maximum,
+    sorted_values: &stats.sorted_values,
+  };
   let thresholds = icon_set
     .thresholds
     .iter()
     .map(|threshold| {
       Some((
-        icon_set_threshold_value(
-          threshold,
-          IconSetThresholdContext {
-            import,
-            sheet,
-            base,
-            address,
-            minimum,
-            maximum,
-            sorted_values: &stats.sorted_values,
-          },
+        conditional_threshold_value(
+          threshold.threshold_type,
+          threshold.value.as_deref(),
+          context,
         )?,
         threshold.greater_than_or_equal,
       ))
@@ -3100,7 +3823,8 @@ fn icon_set_selected_index(value: f64, thresholds: &[(f64, bool)], reverse: bool
   Some(selected)
 }
 
-struct IconSetThresholdContext<'a> {
+#[derive(Clone, Copy)]
+struct ConditionalThresholdContext<'a> {
   import: &'a ExcelImport,
   sheet: &'a CalcSheet,
   base: CellAddress,
@@ -3110,29 +3834,27 @@ struct IconSetThresholdContext<'a> {
   sorted_values: &'a [f64],
 }
 
-fn icon_set_threshold_value(
-  threshold: &super::sheet_conditions::IconSetThresholdModel,
-  context: IconSetThresholdContext<'_>,
+fn conditional_threshold_value(
+  threshold_type: super::sheet_conditions::IconSetThresholdType,
+  source: Option<&str>,
+  context: ConditionalThresholdContext<'_>,
 ) -> Option<f64> {
   use super::sheet_conditions::IconSetThresholdType;
 
-  let numeric = || threshold.value.as_deref()?.parse::<f64>().ok();
-  match threshold.threshold_type {
+  let numeric = || source?.parse::<f64>().ok();
+  match threshold_type {
     IconSetThresholdType::Number => numeric(),
     IconSetThresholdType::Percent => numeric()
       .map(|percent| context.minimum + (context.maximum - context.minimum) * percent / 100.0),
     IconSetThresholdType::Maximum | IconSetThresholdType::AutomaticMaximum => Some(context.maximum),
     IconSetThresholdType::Minimum | IconSetThresholdType::AutomaticMinimum => Some(context.minimum),
-    IconSetThresholdType::Formula => {
-      let formula = threshold.value.as_deref()?;
-      super::formula::evaluate_relative_formula_as_number(
-        context.import,
-        context.sheet,
-        formula,
-        context.base,
-        context.address,
-      )
-    }
+    IconSetThresholdType::Formula => super::formula::evaluate_relative_formula_as_number(
+      context.import,
+      context.sheet,
+      source?,
+      context.base,
+      context.address,
+    ),
     IconSetThresholdType::Percentile => {
       let percentile = numeric()?.clamp(0.0, 100.0) / 100.0;
       let mut values = context.sorted_values.to_vec();
@@ -3145,32 +3867,54 @@ fn icon_set_threshold_value(
   }
 }
 
+pub(super) fn conditional_rules_for_cell(
+  sheet: &CalcSheet,
+  address: CellAddress,
+) -> Vec<(
+  &[CellRange],
+  &super::sheet_conditions::ConditionalFormatRuleModel,
+)> {
+  let mut rules = sheet
+    .metrics
+    .conditions
+    .conditional_formats
+    .iter()
+    .filter(|format| conditional_format_contains_cell(format, address))
+    .flat_map(|format| {
+      format
+        .rules
+        .iter()
+        .map(move |rule| (format.ranges.as_slice(), rule))
+    })
+    .collect::<Vec<_>>();
+  rules.sort_by_key(|(_, rule)| rule.priority);
+  rules
+}
+
 fn conditional_format_contains_cell(
   format: &super::sheet_conditions::ConditionalFormatModel,
   address: CellAddress,
 ) -> bool {
-  conditional_references_contain_cell(&format.sequence_of_references, address)
+  conditional_references_contain_cell(&format.ranges, address)
 }
 
-fn conditional_references_contain_cell(references: &[String], address: CellAddress) -> bool {
-  references.iter().any(|references| {
-    references
-      .split_whitespace()
-      .filter_map(CellRange::parse_a1_range)
-      .any(|range| range.contains(address))
-  })
+fn conditional_references_contain_cell(references: &[CellRange], address: CellAddress) -> bool {
+  references.iter().any(|range| range.contains(address))
 }
 
 pub(super) fn conditional_numeric_rule_matches(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
   address: CellAddress,
   value: f64,
   cache: &mut ConditionalFormatEvalCache,
 ) -> bool {
   match rule.rule_type {
+    x::ConditionalFormatValues::UniqueValues | x::ConditionalFormatValues::DuplicateValues => {
+      cache.matches_duplicate_rule(sheet, references, address, rule.rule_type)
+    }
     x::ConditionalFormatValues::Top10 => {
       conditional_top10_matches(sheet, references, rule, address, value, cache)
     }
@@ -3189,7 +3933,7 @@ pub(super) fn conditional_numeric_rule_matches(
 
 fn conditional_top10_matches(
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
   address: CellAddress,
   value: f64,
@@ -3220,7 +3964,7 @@ fn conditional_top10_matches(
 
 fn conditional_average_matches(
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
   address: CellAddress,
   value: f64,
@@ -3243,7 +3987,7 @@ fn conditional_average_matches(
 pub(super) fn conditional_cell_is_matches(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
   address: CellAddress,
 ) -> bool {
@@ -3342,7 +4086,7 @@ pub(super) fn conditional_text_rule_matches(
 pub(super) fn conditional_expression_matches(
   import: &ExcelImport,
   sheet: &CalcSheet,
-  references: &[String],
+  references: &[CellRange],
   rule: &super::sheet_conditions::ConditionalFormatRuleModel,
   address: CellAddress,
 ) -> bool {
@@ -3356,35 +4100,36 @@ pub(super) fn conditional_expression_matches(
 }
 
 fn conditional_format_base_address(
-  references: &[String],
+  references: &[CellRange],
   address: CellAddress,
 ) -> Option<CellAddress> {
   if !conditional_references_contain_cell(references, address) {
     return None;
   }
-  // The rule has one formula origin across the entire sqref list. Office's
-  // conditional_formatting_multiple_ranges.xlsx colors D1 by comparing it
-  // with E2, translating B2 from the first range's A1 origin. Restarting at
-  // the containing range's D1 would incorrectly compare D1 with B2 instead.
+  // Excel anchors the formula at the top-left corner of the bounding range.
+  // In the native A7/B2 controls, A2 is the origin in either sqref order,
+  // even though neither component contains A2.
   references
     .iter()
-    .flat_map(|references| references.split_whitespace())
-    .filter_map(CellRange::parse_a1_range)
-    .next()
+    .copied()
+    .reduce(CellRange::union)
     .map(|range| range.start)
 }
 
-fn conditional_reference_range(references: &[String], address: CellAddress) -> Option<CellRange> {
+fn conditional_reference_range(
+  references: &[CellRange],
+  address: CellAddress,
+) -> Option<CellRange> {
   references
     .iter()
-    .flat_map(|references| references.split_whitespace())
-    .filter_map(CellRange::parse_a1_range)
     .find(|range| range.contains(address))
+    .copied()
 }
 
 #[derive(Debug, Default)]
 pub(super) struct ConditionalFormatEvalCache {
   ranges: HashMap<CellRange, ConditionalRangeStats>,
+  duplicates: HashMap<Vec<CellRange>, HashMap<CellAddress, bool>>,
 }
 
 pub(super) fn conditional_statistical_cell_value(
@@ -3407,6 +4152,26 @@ struct ConditionalRangeStats {
 }
 
 impl ConditionalFormatEvalCache {
+  pub(super) fn matches_duplicate_rule(
+    &mut self,
+    sheet: &CalcSheet,
+    references: &[CellRange],
+    address: CellAddress,
+    rule_type: x::ConditionalFormatValues,
+  ) -> bool {
+    if !self.duplicates.contains_key(references) {
+      self.duplicates.insert(
+        references.to_vec(),
+        super::conditional_duplicates::evaluate(sheet, references),
+      );
+    }
+    self.duplicates[references]
+      .get(&address)
+      .is_some_and(|&duplicate| {
+        duplicate == (rule_type == x::ConditionalFormatValues::DuplicateValues)
+      })
+  }
+
   fn stats_for_range(&mut self, sheet: &CalcSheet, range: CellRange) -> &ConditionalRangeStats {
     self.ranges.entry(range).or_insert_with(|| {
       // Above-average and top/bottom rules use one invariant population for
@@ -3440,16 +4205,12 @@ fn pivot_display_text(
   sheet: &CalcSheet,
   address: CellAddress,
   text: String,
-  preserve_excel_cache: bool,
+  excel_output: bool,
   strings: &'static OfficeStringCatalog,
 ) -> String {
-  if preserve_excel_cache {
-    // The Office golden path opens workbooks read-only through Workbooks.Open.
-    // Excel does not refresh PivotTable reports through that API, so the
-    // worksheet's persisted captions and member text remain authoritative.
-    // In particular, UI culture is not permission to translate cached labels.
-    // Keep the no-UI branch below as the established LibreOffice DataPilot
-    // compatibility path used by mapped visible-output fixtures.
+  if excel_output {
+    // Worksheet import applies supported Excel refreshes before calculation.
+    // The no-UI path retains the legacy DataPilot caption rules.
     return text;
   }
   if let Some(text) = pivot_page_field_display_text(sheet, address, strings) {
@@ -3464,7 +4225,7 @@ fn pivot_display_text(
   // explicit UI locale into permission to regenerate or translate them.
   // Reconstruct DataPilot captions only for the same refresh path that moves
   // the cached cells into freshly calculated output geometry.
-  if !pivot.refresh_on_load {
+  if !pivot.rebuild_on_load {
     return text;
   }
   if super::pivot::pivot_render_geometry(pivot)
@@ -3597,7 +4358,7 @@ fn pivot_page_field_display_text(
   strings: &'static OfficeStringCatalog,
 ) -> Option<String> {
   for pivot in &sheet.resources.pivot_tables.tables {
-    if !pivot.refresh_on_load {
+    if !pivot.rebuild_on_load {
       continue;
     }
     let page_fields = &pivot.page_field_models;
@@ -3750,7 +4511,7 @@ fn pivot_header_number_format_code<'a>(
   // Field number formats belong to the reconstructed DataPilot output.  For
   // a non-refreshing PivotTable the persisted worksheet cell XF is the
   // visible Office result and may intentionally differ from the cache field.
-  if !pivot.refresh_on_load {
+  if !pivot.rebuild_on_load {
     return None;
   }
   let geometry = super::pivot::pivot_render_geometry(pivot);
@@ -3780,43 +4541,13 @@ fn pivot_header_number_format_code<'a>(
   None
 }
 
-fn pivot_data_number_format_code<'a>(
-  import: &'a ExcelImport,
-  sheet: &CalcSheet,
-  address: CellAddress,
-) -> Option<&'a str> {
-  let pivot = pivot_table_for_cell(sheet, address)?;
-  if !pivot.refresh_on_load {
-    return None;
-  }
-  let geometry = super::pivot::pivot_render_geometry(pivot);
-  let data_start_row = geometry.data_start.row;
-  let data_start_col = geometry.data_start.col;
-  if address.row < data_start_row || address.col < data_start_col {
-    return None;
-  }
-  let data_field_count = pivot.data_field_number_format_ids.len().max(1) as u32;
-  let data_field_index = match pivot.data_layout_axis {
-    super::pivot::PivotDataLayoutAxis::Rows => {
-      (address.row - data_start_row).min(data_field_count - 1)
-    }
-    super::pivot::PivotDataLayoutAxis::Columns | super::pivot::PivotDataLayoutAxis::Hidden => {
-      (address.col - data_start_col).min(data_field_count - 1)
-    }
-  } as usize;
-  pivot
-    .data_field_number_format_ids
-    .get(data_field_index)
-    .and_then(|id| id.and_then(|id| import.styles.number_format_code(id)))
-}
-
 fn pivot_data_cell_text_override(sheet: &CalcSheet, address: CellAddress) -> Option<&str> {
   sheet
     .resources
     .pivot_tables
     .tables
     .iter()
-    .filter(|pivot| pivot.refresh_on_load)
+    .filter(|pivot| pivot.rebuild_on_load)
     .flat_map(|pivot| pivot.data_cell_text_overrides.iter())
     .find(|override_text| override_text.address == address)
     .map(|override_text| override_text.text.as_str())
@@ -3830,7 +4561,13 @@ pub(crate) fn rendered_number_text(
   >,
   date_1904: bool,
 ) -> (String, NumberFormatRenderState) {
-  rendered_number_text_for_locale(raw, format_code, data_type, date_1904, None)
+  rendered_number_text_for_locale(
+    raw,
+    format_code,
+    data_type,
+    DateSystem::excel_compatible(date_1904),
+    None,
+  )
 }
 
 pub(crate) fn rendered_number_text_for_locale(
@@ -3839,7 +4576,7 @@ pub(crate) fn rendered_number_text_for_locale(
   data_type: Option<
     ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main::CellValues,
   >,
-  date_1904: bool,
+  date_system: DateSystem,
   format_locale: Option<&str>,
 ) -> (String, NumberFormatRenderState) {
   match data_type {
@@ -3864,7 +4601,25 @@ pub(crate) fn rendered_number_text_for_locale(
     Some(ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main::CellValues::String)
     | Some(ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main::CellValues::InlineString)
     | Some(ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main::CellValues::SharedString) => {
-      return (raw.to_string(), NumberFormatRenderState::Text);
+      let rendered = format_code
+        .filter(|code| *code != "@")
+        .and_then(text_number_format_picture)
+        .map_or_else(
+          || raw.to_string(),
+          |picture| {
+            let mut text = String::new();
+            for atom in picture {
+              match atom {
+                NumberFormatAtom::Syntax('@') => text.push_str(raw),
+                NumberFormatAtom::Syntax(ch) | NumberFormatAtom::Literal(ch) => text.push(ch),
+                NumberFormatAtom::Reserve(_) => text.push(' '),
+                NumberFormatAtom::Fill(_) => {}
+              }
+            }
+            text
+          },
+        );
+      return (rendered, NumberFormatRenderState::Text);
     }
     _ => {}
   }
@@ -3902,12 +4657,25 @@ pub(crate) fn rendered_number_text_for_locale(
   };
   let sections = split_number_format_sections(format_code);
   let Some(section_index) = number_format_section_index(&sections, value) else {
+    if let Some(number) = numeric_general_fallback(&sections, value) {
+      return (
+        format_general_number(number),
+        NumberFormatRenderState::General,
+      );
+    }
     return (
       raw.to_string(),
       NumberFormatRenderState::UnsupportedFormatCode,
     );
   };
   let section = sections[section_index];
+  let numerals = SpreadsheetNumerals::for_format(format_code);
+  let selected_amount = || selected_numeric_section(&sections, section_index, value).0;
+  if section.contains('[')
+    && let Some(text) = format_dbnum_general(selected_amount(), section, format_locale)
+  {
+    return (text, NumberFormatRenderState::Number);
+  }
   let cleaned_section = strip_number_format_markers(section);
   if sections.len() > 1 && cleaned_section.is_empty() {
     // An explicitly skipped numeric section suppresses the displayed value
@@ -3927,19 +4695,66 @@ pub(crate) fn rendered_number_text_for_locale(
     // under General; only an actual boolean cell is centered.
     return (text, NumberFormatRenderState::Number);
   }
+  let date_1904 = date_system == DateSystem::Date1904;
+  if cleaned_section.contains('[') {
+    let amount = selected_amount();
+    let calendar_language = std::cell::OnceCell::new();
+    match format_elapsed_time_with_numerals(
+      amount,
+      &cleaned_section,
+      date_system,
+      !date_1904 && value < 0.0,
+      numerals,
+      |serial, symbol, width| {
+        let picture: String = std::iter::repeat_n(symbol, width).collect();
+        let language = calendar_language
+          .get_or_init(|| crate::field_datetime::spreadsheet_date_picture_language(section));
+        format_serial_date_time_with_language(
+          serial as f64,
+          &picture,
+          date_system,
+          format_locale,
+          language.as_deref(),
+          SpreadsheetNumerals::default(),
+        )
+      },
+    ) {
+      Ok(Some(text)) => return (text, NumberFormatRenderState::ElapsedTime),
+      Ok(None) => {}
+      Err(DateTimeFormatError::InvalidDate) => {
+        return (raw.to_string(), NumberFormatRenderState::InvalidDate);
+      }
+      Err(DateTimeFormatError::InvalidFormat) => {
+        return (
+          raw.to_string(),
+          NumberFormatRenderState::UnsupportedFormatCode,
+        );
+      }
+    }
+  }
   let format = NumberFormatPattern::parse_section(section, section_index == 1);
   if format.date_time {
-    if let Some(text) = render_elapsed_date_time(value, &format.section) {
-      return (text, NumberFormatRenderState::DateTime);
+    if date_1904 || value >= 0.0 {
+      let amount = selected_amount();
+      if let Some(mut text) = format_serial_date_time_with_language(
+        amount.abs(),
+        section,
+        date_system,
+        format_locale,
+        None,
+        numerals,
+      ) {
+        if amount < 0.0 {
+          text.insert(0, '-');
+        }
+        return (text, NumberFormatRenderState::DateTime);
+      }
     }
-    return (
-      format_serial_date_time(value, section, date_1904, format_locale),
-      NumberFormatRenderState::DateTime,
-    );
+    return (raw.to_string(), NumberFormatRenderState::InvalidDate);
   }
   if format.numeric {
     return (
-      format_decimal_value(value, &format),
+      format_decimal_value(value, &format, numerals),
       if format.percent {
         NumberFormatRenderState::Percent
       } else {
@@ -3953,58 +4768,12 @@ pub(crate) fn rendered_number_text_for_locale(
   )
 }
 
-fn format_general_number(value: f64) -> String {
-  // Excel's General display budget is ten digits, counting the leading zero
-  // of a fraction. Widening a column does not restore the raw double's extra
-  // digits: independent worksheet and pivot controls both retain nine decimal
-  // places for 0.7034962745892106 and 3.6512482151539434.
-  if value == 0.0 {
-    return "0".to_string();
-  }
-  let abs = value.abs();
-  if abs < 1.0e11 {
-    let integer_digits = if abs >= 1.0 {
-      abs.log10().floor() as usize + 1
-    } else {
-      1
-    };
-    let decimals = 10usize.saturating_sub(integer_digits);
-    let rounded = round_to_decimal_places(value, decimals as i32);
-    let fixed = trim_general_fraction(format!("{rounded:.decimals$}"));
-    // Exact small decimals such as 0.000000001 remain fixed. Values needing
-    // more fractional places below 0.0001 use a six-digit scientific mantissa.
-    // An eleven-digit integer is also fixed until rounding carries to 10^11.
-    if rounded.abs() < 1.0e11 && (abs >= 1.0e-4 || fixed.parse::<f64>().ok() == Some(value)) {
-      return fixed;
-    }
-  }
-  let pattern = NumberFormatPattern::parse_section("0.#####E+00", false);
-  let scientific = format_scientific_value(value, &pattern, pattern.scientific.as_ref().unwrap())
-    .unwrap_or_else(|| value.to_string());
-  scientific.split_once('E').map_or_else(
-    || scientific.clone(),
-    |(mantissa, exponent)| format!("{}E{exponent}", trim_general_fraction(mantissa.to_string())),
-  )
-}
-
-fn trim_general_fraction(mut text: String) -> String {
-  if text.contains('.') {
-    while text.ends_with('0') {
-      text.pop();
-    }
-    if text.ends_with('.') {
-      text.pop();
-    }
-  }
-  if text == "-0" { "0".to_string() } else { text }
-}
-
 fn numeric_format_color(
   code: &str,
   raw: &str,
   data_type: Option<x::CellValues>,
   styles: &super::styles::StylesCatalog,
-) -> Option<RgbColor> {
+) -> Option<NumberFormatColor> {
   if !code.contains('[') {
     return None;
   }
@@ -4023,39 +4792,20 @@ fn numeric_format_color(
   }
   let value = raw.parse::<f64>().ok().filter(|value| value.is_finite())?;
   let sections = split_number_format_sections(code);
-  let section = sections[number_format_section_index(&sections, value)?];
-  // ECMA-376 18.8.31: color is a directive of the chosen format section,
-  // not part of the displayed text. Quoted/escaped brackets remain literal.
-  let marker = section.strip_prefix('[')?.split_once(']')?.0;
-  styles.number_format_color(marker)
-}
-
-#[derive(Clone, Debug)]
-enum NumberFormatAtom {
-  Literal(char),
-  Syntax(char),
-  Reserve(char),
-  Fill(char),
-}
-
-fn number_format_atoms(section: &str) -> Option<Vec<NumberFormatAtom>> {
-  let mut atoms = Vec::new();
-  let mut quoted = false;
-  let mut chars = section.chars();
-  while let Some(ch) = chars.next() {
-    atoms.push(match ch {
-      '"' => {
-        quoted = !quoted;
-        continue;
-      }
-      _ if quoted => NumberFormatAtom::Literal(ch),
-      '\\' => NumberFormatAtom::Literal(chars.next()?),
-      '_' => NumberFormatAtom::Reserve(chars.next()?),
-      '*' => NumberFormatAtom::Fill(chars.next()?),
-      _ => NumberFormatAtom::Syntax(ch),
-    });
+  let selected = number_format_section_index(&sections, value)?;
+  let section_color = |section: &str| {
+    let marker = super::styles::number_format_color_marker(section)?;
+    styles.number_format_color(marker)
+  };
+  if let Some(color) = section_color(sections[selected]) {
+    return Some(NumberFormatColor::Explicit(color));
   }
-  (!quoted).then_some(atoms)
+  // A colored format owns the numeric font color even when the selected
+  // section is uncolored. Excel then retains the cell's font color.
+  sections
+    .iter()
+    .any(|section| section_color(section).is_some())
+    .then_some(NumberFormatColor::CellFont)
 }
 
 fn number_layout_atom(atom: &NumberFormatAtom) -> NumberFormatLayoutItem {
@@ -4085,7 +4835,7 @@ fn coalesce_number_layout(items: Vec<NumberFormatLayoutItem>) -> Vec<NumberForma
   result
 }
 
-fn number_format_layout(
+pub(super) fn number_format_layout(
   raw: &str,
   code: &str,
   state: NumberFormatRenderState,
@@ -4098,60 +4848,45 @@ fn number_format_layout(
   ) {
     return None;
   }
+  let needs_layout = |atoms: &[NumberFormatAtom]| {
+    atoms.iter().any(|atom| {
+      matches!(
+        atom,
+        NumberFormatAtom::Reserve(_) | NumberFormatAtom::Fill(_) | NumberFormatAtom::Syntax('?')
+      )
+    }) && atoms
+      .iter()
+      .filter(|atom| matches!(atom, NumberFormatAtom::Fill(_)))
+      .count()
+      <= 1
+  };
+  if state == NumberFormatRenderState::Text {
+    let picture = text_number_format_picture(code)?;
+    return needs_layout(&picture).then(|| {
+      coalesce_number_layout(
+        picture
+          .iter()
+          .map(|atom| {
+            if matches!(atom, NumberFormatAtom::Syntax('@')) {
+              NumberFormatLayoutItem::Text(raw.to_string())
+            } else {
+              number_layout_atom(atom)
+            }
+          })
+          .collect(),
+      )
+    });
+  }
   let sections = split_number_format_sections(code);
-  let text = state == NumberFormatRenderState::Text;
-  let value = if text {
-    0.0
-  } else {
-    raw.parse::<f64>().ok().filter(|v| v.is_finite())?
-  };
-  let index = if text {
-    if sections.len() >= 4 {
-      3
-    } else if sections.len() == 1 {
-      0
-    } else {
-      return None;
-    }
-  } else {
-    number_format_section_index(&sections, value)?
-  };
+  let value = raw.parse::<f64>().ok().filter(|value| value.is_finite())?;
+  let index = number_format_section_index(&sections, value)?;
   let section = strip_number_format_markers(sections[index]);
   let atoms = number_format_atoms(&section)?;
-  if !atoms.iter().any(|atom| {
-    matches!(
-      atom,
-      NumberFormatAtom::Reserve(_) | NumberFormatAtom::Fill(_) | NumberFormatAtom::Syntax('?')
-    )
-  }) || atoms
-    .iter()
-    .filter(|atom| matches!(atom, NumberFormatAtom::Fill(_)))
-    .count()
-    > 1
-  {
+  if !needs_layout(&atoms) {
     return None;
   }
-  if text {
-    if !atoms
-      .iter()
-      .any(|atom| matches!(atom, NumberFormatAtom::Syntax('@')))
-    {
-      return None;
-    }
-    return Some(coalesce_number_layout(
-      atoms
-        .iter()
-        .map(|atom| {
-          if matches!(atom, NumberFormatAtom::Syntax('@')) {
-            NumberFormatLayoutItem::Text(raw.to_string())
-          } else {
-            number_layout_atom(atom)
-          }
-        })
-        .collect(),
-    ));
-  }
   let pattern = NumberFormatPattern::parse_section(&section, index == 1);
+  let numerals = SpreadsheetNumerals::for_format(code);
   // Calendar, scientific and rational pictures retain their existing formatter;
   // their field-width semantics are distinct from decimal placeholders.
   if pattern.date_time
@@ -4182,8 +4917,7 @@ fn number_format_layout(
   }
   let scaled = value.abs() * if pattern.percent { 100.0 } else { 1.0 }
     / 1000_f64.powi(i32::try_from(pattern.scale_commas).ok()?);
-  let rounded = round_to_decimal_places(scaled, decimals as i32);
-  let formatted = format!("{rounded:.decimals$}");
+  let formatted = format_fixed_decimal_magnitude(scaled, decimals);
   let (integer, fraction) = formatted.split_once('.').unwrap_or((&formatted, ""));
   let required_integer = integer_atoms
     .iter()
@@ -4195,7 +4929,7 @@ fn number_format_layout(
     format!("{integer:0>required_integer$}")
   };
   let mut result = Vec::new();
-  if value.is_sign_negative() && index != 1 {
+  if value < 0.0 && index != 1 {
     result.push(NumberFormatLayoutItem::Text("-".into()));
   }
   result.extend(atoms[..integer_start].iter().map(number_layout_atom));
@@ -4217,10 +4951,12 @@ fn number_format_layout(
       .count()
       .min(missing);
     result.extend(std::iter::repeat_n(
-      NumberFormatLayoutItem::Reserve('0'),
+      NumberFormatLayoutItem::Reserve(numerals.digit('0')),
       spaces,
     ));
-    result.push(NumberFormatLayoutItem::Text(group_integer(&integer)));
+    result.push(NumberFormatLayoutItem::Text(
+      numerals.format(group_integer(&integer)).into_owned(),
+    ));
   } else {
     let mut digits = integer.chars().rev();
     let mut reversed = Vec::new();
@@ -4228,11 +4964,13 @@ fn number_format_layout(
       match atom {
         NumberFormatAtom::Syntax('0' | '#' | '?') => {
           if let Some(ch) = digits.next() {
-            reversed.push(NumberFormatLayoutItem::Text(ch.to_string()));
+            reversed.push(NumberFormatLayoutItem::Text(numerals.digit(ch).to_string()));
           } else if matches!(atom, NumberFormatAtom::Syntax('0')) {
-            reversed.push(NumberFormatLayoutItem::Text("0".into()));
+            reversed.push(NumberFormatLayoutItem::Text(
+              numerals.digit('0').to_string(),
+            ));
           } else if matches!(atom, NumberFormatAtom::Syntax('?')) {
-            reversed.push(NumberFormatLayoutItem::Reserve('0'));
+            reversed.push(NumberFormatLayoutItem::Reserve(numerals.digit('0')));
           }
         }
         NumberFormatAtom::Syntax(',') => {}
@@ -4240,7 +4978,12 @@ fn number_format_layout(
       }
     }
     result.push(NumberFormatLayoutItem::Text(
-      digits.collect::<Vec<_>>().into_iter().rev().collect(),
+      digits
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|digit| numerals.digit(digit))
+        .collect(),
     ));
     result.extend(reversed.into_iter().rev());
   }
@@ -4264,9 +5007,9 @@ fn number_format_layout(
       if digit(atom) {
         let (index, ch) = digits.next()?;
         if index < significant {
-          result.push(NumberFormatLayoutItem::Text(ch.to_string()));
+          result.push(NumberFormatLayoutItem::Text(numerals.digit(ch).to_string()));
         } else if matches!(atom, NumberFormatAtom::Syntax('?')) {
-          result.push(NumberFormatLayoutItem::Reserve('0'));
+          result.push(NumberFormatLayoutItem::Reserve(numerals.digit('0')));
         }
       } else {
         result.push(number_layout_atom(atom));
@@ -4282,86 +5025,15 @@ fn number_format_layout(
   Some(coalesce_number_layout(result))
 }
 
-fn number_format_section_index(sections: &[&str], value: f64) -> Option<usize> {
-  // Conditions in the first two sections replace their usual value tests;
-  // a third numeric section handles the remaining values. Use the same
-  // selection for formatting and color (ECMA-376 18.8.31).
-  if sections
-    .iter()
-    .take(2)
-    .any(|section| number_format_condition(section, value).is_some())
-  {
-    sections
-      .iter()
-      .take(3)
-      .enumerate()
-      .find(|(index, section)| match *index {
-        0 => number_format_condition(section, value).unwrap_or({
-          if sections.len() > 2 {
-            value > 0.0
-          } else {
-            value >= 0.0
-          }
-        }),
-        1 => number_format_condition(section, value).unwrap_or(sections.len() <= 2 || value < 0.0),
-        _ => true,
-      })
-      .map(|(index, _)| index)
-  } else {
-    let index = if value.is_sign_negative() && sections.len() > 1 {
-      1
-    } else if value == 0.0 && sections.len() > 2 {
-      2
-    } else {
-      0
-    };
-    (index < sections.len()).then_some(index)
+fn text_number_format_picture(code: &str) -> Option<Vec<NumberFormatAtom>> {
+  if !code.contains(['@', ';']) {
+    return None;
   }
-}
-
-fn number_format_condition(mut section: &str, value: f64) -> Option<bool> {
-  while let Some(rest) = section.strip_prefix('[') {
-    let (marker, remaining) = rest.split_once(']')?;
-    for operator in ["<=", ">=", "<>", "<", ">", "="] {
-      if let Some(operand) = marker.strip_prefix(operator) {
-        let operand = operand.parse::<f64>().ok()?;
-        return Some(match operator {
-          "<=" => value <= operand,
-          ">=" => value >= operand,
-          "<>" => value != operand,
-          "<" => value < operand,
-          ">" => value > operand,
-          _ => value == operand,
-        });
-      }
-    }
-    section = remaining;
-  }
-  None
-}
-
-fn split_number_format_sections(code: &str) -> Vec<&str> {
-  let mut sections = Vec::new();
-  let mut start = 0;
-  let mut in_quote = false;
-  let mut escaped = false;
-  for (index, ch) in code.char_indices() {
-    if escaped {
-      escaped = false;
-      continue;
-    }
-    match ch {
-      '\\' => escaped = true,
-      '"' => in_quote = !in_quote,
-      ';' if !in_quote => {
-        sections.push(&code[start..index]);
-        start = index + ch.len_utf8();
-      }
-      _ => {}
-    }
-  }
-  sections.push(&code[start..]);
-  sections
+  let sections = split_number_format_sections(code);
+  let atoms = number_format_atoms(&strip_number_format_markers(sections.last()?))?;
+  // A final section with @ also acts as a text picture in shorter formats,
+  // including Excel's one-section escaped prefix and suffix.
+  (sections.len() == 4 || atoms.contains(&NumberFormatAtom::Syntax('@'))).then_some(atoms)
 }
 
 fn literal_number_format_section(section: &str) -> Option<String> {
@@ -4395,7 +5067,7 @@ fn literal_number_format_section(section: &str) -> Option<String> {
       _ => return None,
     }
   }
-  if in_quote || escaped || !has_literal {
+  if in_quote || escaped || !has_literal && output.is_empty() {
     return None;
   }
   Some(output)
@@ -4716,7 +5388,11 @@ fn is_ignored_number_format_marker(marker: &str) -> bool {
     || marker.to_ascii_lowercase().starts_with("color")
 }
 
-fn format_decimal_value(value: f64, pattern: &NumberFormatPattern) -> String {
+fn format_decimal_value(
+  value: f64,
+  pattern: &NumberFormatPattern,
+  numerals: SpreadsheetNumerals,
+) -> String {
   let mut value = if pattern.percent {
     value * 100.0
   } else {
@@ -4726,14 +5402,14 @@ fn format_decimal_value(value: f64, pattern: &NumberFormatPattern) -> String {
     value /= 1000_f64.powi(i32::try_from(pattern.scale_commas).unwrap_or(i32::MAX));
   }
   if let Some(scientific) = &pattern.scientific
-    && let Some(text) = format_scientific_value(value, pattern, scientific)
+    && let Some(text) = format_scientific_value(value, pattern, scientific, numerals)
   {
     return text;
   }
   // With one format section, Excel supplies the minus before any authored
   // prefix (for example -AMT 12.50). Only a selected negative section owns
   // the sign itself; a currency or text prefix does not suppress it.
-  let sign = if value.is_sign_negative() && !pattern.suppress_negative_sign {
+  let sign = if value < 0.0 && !pattern.suppress_negative_sign {
     "-"
   } else {
     ""
@@ -4742,7 +5418,7 @@ fn format_decimal_value(value: f64, pattern: &NumberFormatPattern) -> String {
     let mut output = String::new();
     output.push_str(sign);
     output.push_str(&pattern.prefix);
-    output.push_str(&fraction);
+    output.push_str(&numerals.format(&fraction));
     output.push_str(&pattern.suffix);
     return output.trim_end().to_string();
   }
@@ -4750,8 +5426,7 @@ fn format_decimal_value(value: f64, pattern: &NumberFormatPattern) -> String {
   // Office rounds decimal ties away from zero and removes binary scaling
   // noise (decimal-format.xlsx: 1.005 -> 1.01, while 1.004 -> 1.00).
   // Share the spreadsheet ROUND policy before Rust formats the fixed digits.
-  let scaled = round_to_decimal_places(value.abs(), i32::try_from(decimals).unwrap_or(i32::MAX));
-  let formatted = format!("{:.*}", decimals, scaled);
+  let formatted = format_fixed_decimal_magnitude(value.abs(), decimals);
   let (integer, fraction) = formatted.split_once('.').unwrap_or((&formatted, ""));
   let minimum_integer_digits = integer_pattern_tokens(&pattern.integer_pattern)
     .iter()
@@ -4767,24 +5442,28 @@ fn format_decimal_value(value: f64, pattern: &NumberFormatPattern) -> String {
     Cow::Borrowed(integer)
   };
   let integer = if integer_pattern_has_literal_between_placeholders(&pattern.integer_pattern) {
-    render_integer_pattern(&pattern.integer_pattern, &integer)
+    render_integer_pattern(&pattern.integer_pattern, &integer, numerals)
   } else if pattern.grouping {
-    group_integer(&integer)
+    numerals.format(group_integer(&integer)).into_owned()
   } else {
-    integer.to_string()
+    numerals.format(integer).into_owned()
   };
   let (fraction, fraction_includes_suffix) =
-    if let Some(rendered) = render_fraction_pattern(&pattern.section, fraction) {
+    if let Some(rendered) = render_fraction_pattern(&pattern.section, fraction, numerals) {
       (rendered, true)
     } else if pattern.decimals > 0 {
       let mut output = String::from(".");
-      output.push_str(fraction);
+      output.push_str(&numerals.format(fraction));
       (output, false)
     } else {
       (String::new(), false)
     };
   let mut output = String::new();
-  output.push_str(sign);
+  // A decimal that rounds to zero loses the implicit sign. An authored
+  // negative section still contributes its literals around the zero digits.
+  if !sign.is_empty() && formatted.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+    output.push_str(sign);
+  }
   output.push_str(&pattern.prefix);
   output.push_str(&integer);
   output.push_str(&fraction);
@@ -4798,16 +5477,12 @@ fn format_scientific_value(
   value: f64,
   pattern: &NumberFormatPattern,
   scientific: &ScientificNumberFormat,
+  numerals: SpreadsheetNumerals,
 ) -> Option<String> {
   if !value.is_finite() {
     return None;
   }
-  // Separate decimal exponent normalization from binary powi at the source
-  // exponent, so subnormal values such as 5e-324 never divide by 10^-324 = 0.
-  let decimal = format!("{:e}", value.abs());
-  let (mantissa, exponent) = decimal.split_once('e')?;
-  let mut mantissa = mantissa.parse::<f64>().ok()?;
-  let decimal_exponent = exponent.parse::<i32>().ok()?;
+  let (mut mantissa, decimal_exponent) = scientific_mantissa_and_exponent(value)?;
   // Multiple integer placeholders use engineering-style exponent groups.
   // This follows SvNumberformat's nCntPre exponent rescaling.
   let period = i32::try_from(integer_placeholder_count(&pattern.integer_pattern).max(1)).ok()?;
@@ -4830,7 +5505,7 @@ fn format_scientific_value(
     mantissa /= threshold;
     exponent += period;
   }
-  let mantissa = format_decimal_value(mantissa.copysign(value), &mantissa_pattern);
+  let mantissa = format_decimal_value(mantissa.copysign(value), &mantissa_pattern, numerals);
   let sign = if exponent < 0 {
     "-"
   } else if scientific.positive_sign {
@@ -4839,10 +5514,11 @@ fn format_scientific_value(
     ""
   };
   let width = scientific.exponent_width;
+  let exponent = format!("{:0width$}", exponent.unsigned_abs());
   Some(format!(
-    "{mantissa}{}{sign}{:0width$}{}",
+    "{mantissa}{}{sign}{}{}",
     scientific.marker,
-    exponent.unsigned_abs(),
+    numerals.format(&exponent),
     scientific.exponent_suffix
   ))
 }
@@ -5060,7 +5736,7 @@ fn integer_placeholder_count(section: &str) -> usize {
   count
 }
 
-fn render_integer_pattern(pattern: &str, digits: &str) -> String {
+fn render_integer_pattern(pattern: &str, digits: &str, numerals: SpreadsheetNumerals) -> String {
   let tokens = integer_pattern_tokens(pattern);
   let mut output = Vec::new();
   let mut digit_iter = digits.chars().rev();
@@ -5068,9 +5744,9 @@ fn render_integer_pattern(pattern: &str, digits: &str) -> String {
     match *token {
       IntegerPatternToken::Placeholder(ch) => {
         if let Some(digit) = digit_iter.next() {
-          output.push(digit);
+          output.push(numerals.digit(digit));
         } else if ch == '0' {
-          output.push('0');
+          output.push(numerals.digit('0'));
         } else if ch == '?' {
           output.push(' ');
         }
@@ -5078,7 +5754,7 @@ fn render_integer_pattern(pattern: &str, digits: &str) -> String {
       IntegerPatternToken::Literal(ch) => output.push(ch),
     }
   }
-  output.extend(digit_iter);
+  output.extend(digit_iter.map(|digit| numerals.digit(digit)));
   output
     .into_iter()
     .rev()
@@ -5133,33 +5809,50 @@ fn group_integer(value: &str) -> String {
   out.chars().rev().collect()
 }
 
+#[cfg(test)]
 fn format_serial_date_time(
   value: f64,
   code: &str,
   date_1904: bool,
   format_locale: Option<&str>,
 ) -> String {
-  let (seconds, code) = rounded_calendar_time_picture((value - value.floor()) * 86_400.0, code);
+  format_serial_date_time_with_language(
+    value,
+    code,
+    DateSystem::excel_compatible(date_1904),
+    format_locale,
+    None,
+    SpreadsheetNumerals::for_format(code),
+  )
+  .unwrap()
+}
+
+fn format_serial_date_time_with_language(
+  value: f64,
+  code: &str,
+  date_system: DateSystem,
+  format_locale: Option<&str>,
+  calendar_language: Option<&str>,
+  numerals: SpreadsheetNumerals,
+) -> Option<String> {
+  let (seconds, code) =
+    rounded_calendar_time_picture_with_numerals((value - value.floor()) * 86_400.0, code, numerals);
   let day_carry = seconds / 86_400;
   let code = code.as_ref();
   // Excel rounds even a date-only picture to whole seconds. Rounding at the
   // displayed precision can carry into the next calendar day.
-  let days = value.floor() as i64 + day_carry;
+  let days = (value.floor() as i64).checked_add(day_carry)?;
+  if !is_displayable_calendar_day(days, date_system) {
+    return None;
+  }
   let seconds = seconds - day_carry * 86_400;
-  let days_since_unix = if date_1904 {
-    days - 24_107
-  } else if days < 60 {
-    days - 25_568
+  let (year, month, day) = if date_system == DateSystem::Date1900 && days == 0 {
+    (1900, 1, 0)
   } else {
-    days - 25_569
+    date_from_serial_with_system(i32::try_from(days).ok()?, date_system)?
   };
-  let (year, month, day) = match (date_1904, days) {
-    (false, 0) => (1900, 1, 0),
-    (false, 60) => (1900, 2, 29),
-    _ => civil_from_days(days_since_unix),
-  };
-  let compatibility_weekday =
-    (!date_1904 && (0..=60).contains(&days)).then(|| (days + 5).rem_euclid(7) as u8);
+  let compatibility_weekday = (date_system == DateSystem::Date1900 && (0..=60).contains(&days))
+    .then(|| (days + 5).rem_euclid(7) as u8);
   let hour = seconds / 3_600;
   let minute = (seconds % 3_600) / 60;
   let second = seconds % 60;
@@ -5183,14 +5876,14 @@ fn format_serial_date_time(
         compatibility_weekday,
       )
     }) {
-      return text;
+      return Some(text);
     }
   }
   if uses_system_date_time_format(code, "$-F400")
     && let Some(text) = field_value
       .and_then(|value| crate::field_datetime::format_spreadsheet_system_time(format_locale, value))
   {
-    return text;
+    return Some(text);
   }
   if let Some(text) = field_value.and_then(|value| {
     // An ordinary SpreadsheetML formatCode keeps the package's invariant
@@ -5199,79 +5892,23 @@ fn format_serial_date_time(
     // language only through an embedded [$-LCID] marker.
     crate::field_datetime::format_spreadsheet_date_picture_with_weekday(
       code,
-      None,
+      calendar_language,
       value,
       compatibility_weekday,
+      numerals,
     )
   }) {
-    return text;
+    return Some(text);
   }
-  render_date_time_format(
+  Some(render_date_time_format(
     &strip_number_format_markers(code),
-    year,
+    i64::from(year),
     month,
     day,
     hour,
     minute,
     second,
-  )
-}
-
-fn rounded_calendar_time_picture(seconds: f64, code: &str) -> (i64, Cow<'_, str>) {
-  let fields = subsecond_format_fields(code);
-  let Some(precision) = fields.iter().map(|field| field.len() - 1).max() else {
-    return (seconds.round() as i64, Cow::Borrowed(code));
-  };
-  let scale = 10_i64.pow(precision as u32);
-  let ticks = (round_to_decimal_places(seconds, precision as i32) * scale as f64).round() as i64;
-  let fraction = ticks % scale;
-  let mut picture = String::with_capacity(code.len());
-  let mut start = 0;
-  for field in fields {
-    let width = field.len() - 1;
-    let digits = fraction / 10_i64.pow((precision - width) as u32);
-    picture.push_str(&code[start..field.start]);
-    // The shared calendar formatter takes whole seconds. Pass the already
-    // rounded fraction as literal text while keeping its locale/date tokens.
-    picture.push_str(&format!("\".{digits:0width$}\""));
-    start = field.end;
-  }
-  picture.push_str(&code[start..]);
-  (ticks / scale, Cow::Owned(picture))
-}
-
-fn subsecond_format_fields(code: &str) -> Vec<std::ops::Range<usize>> {
-  let mut fields = Vec::new();
-  let mut chars = code.char_indices().peekable();
-  while let Some((start, ch)) = chars.next() {
-    match ch {
-      ';' => break,
-      '\\' | '_' | '*' => {
-        chars.next();
-      }
-      '"' | '[' => {
-        let closing = if ch == '[' { ']' } else { '"' };
-        for (_, ch) in chars.by_ref() {
-          if ch == closing {
-            break;
-          }
-        }
-      }
-      '.' => {
-        let mut end = start + 1;
-        while chars.peek().is_some_and(|(_, ch)| *ch == '0') {
-          chars.next();
-          end += 1;
-        }
-        // MS-OI29500 NFPartSubSecond permits one to three zero digits.
-        if (1..=3).contains(&(end - start - 1)) {
-          fields.push(start..end);
-        }
-      }
-      _ => {}
-    }
-  }
-  fields
+  ))
 }
 
 fn uses_system_long_date_format(code: &str) -> bool {
@@ -5313,165 +5950,16 @@ fn uses_system_date_time_format(code: &str, system_marker: &str) -> bool {
   false
 }
 
-fn render_elapsed_date_time(value: f64, code: &str) -> Option<String> {
-  let clean = strip_number_format_markers(code);
-  let total_seconds = value.abs() * 86_400.0;
-  let rounded_seconds = total_seconds.round() as i64;
-  let sign = if value.is_sign_negative() { "-" } else { "" };
-  let total_hours = rounded_seconds / 3_600;
-  let total_minutes = rounded_seconds / 60;
-  let seconds = rounded_seconds % 60;
-  let minutes = (rounded_seconds / 60) % 60;
-  let hours = (rounded_seconds / 3_600) % 24;
-  let mut output = String::new();
-  output.push_str(sign);
-  let mut rest = clean.as_str();
-  let mut bracket_written = false;
-  while let Some(ch) = rest.chars().next() {
-    // ECMA-376 18.8.31 includes the built-in [h]:mm:ss format as well
-    // as doubled elapsed fields. Read tokens here so quoted or escaped
-    // bracket text cannot turn an ordinary clock format into elapsed time.
-    if let Some((unit, width, mut consumed)) = elapsed_date_time_token(rest) {
-      match unit {
-        ElapsedDateTimeUnit::Hour => {
-          output.push_str(&format_padded_number(total_hours, width));
-        }
-        ElapsedDateTimeUnit::Minute => {
-          output.push_str(&format_padded_number(total_minutes, width));
-        }
-        ElapsedDateTimeUnit::Second => {
-          consumed = render_elapsed_second_token(rest, total_seconds, width, &mut output);
-        }
-      }
-      rest = &rest[consumed..];
-      bracket_written = true;
-    } else if ch == 'h' || ch == 'H' {
-      let count = repeated_char_count(rest, ch);
-      if bracket_written {
-        output.push_str(&format_padded_number(hours, count));
-      }
-      rest = &rest[count..];
-    } else if ch == 'm' || ch == 'M' {
-      let count = repeated_char_count(rest, ch);
-      if bracket_written {
-        output.push_str(&format_padded_number(minutes, count));
-      }
-      rest = &rest[count..];
-    } else if ch == 's' || ch == 'S' {
-      let count = repeated_char_count(rest, ch);
-      if bracket_written {
-        output.push_str(&format_padded_number(seconds, count));
-      }
-      rest = &rest[count..];
-    } else if ch == '"' {
-      let consumed = push_quoted_number_format_literal(rest, &mut output);
-      rest = &rest[consumed..];
-    } else if ch == '\\' {
-      let consumed = push_escaped_number_format_literal(rest, &mut output);
-      rest = &rest[consumed..];
-    } else if matches!(ch, '_' | '*') {
-      let mut chars = rest.chars();
-      chars.next();
-      chars.next();
-      rest = chars.as_str();
-    } else {
-      output.push(ch);
-      rest = &rest[ch.len_utf8()..];
-    }
-  }
-  bracket_written.then_some(output)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ElapsedDateTimeUnit {
-  Hour,
-  Minute,
-  Second,
-}
-
-fn elapsed_date_time_token(rest: &str) -> Option<(ElapsedDateTimeUnit, usize, usize)> {
-  let (field, _) = rest.strip_prefix('[')?.split_once(']')?;
-  let unit = match field.to_ascii_lowercase().as_str() {
-    "h" | "hh" => ElapsedDateTimeUnit::Hour,
-    "m" | "mm" => ElapsedDateTimeUnit::Minute,
-    "s" | "ss" => ElapsedDateTimeUnit::Second,
-    _ => return None,
-  };
-  Some((unit, field.len(), field.len() + 2))
-}
-
-fn render_elapsed_second_token(
-  rest: &str,
-  total_seconds: f64,
-  width: usize,
-  output: &mut String,
-) -> usize {
-  let mut consumed = width + 2;
-  if let Some(fraction) = rest
-    .get(consumed..)
-    .and_then(|suffix| suffix.strip_prefix('.'))
-  {
-    let decimals = fraction
-      .chars()
-      .take_while(|ch| matches!(ch, '0' | '#' | '?'))
-      .count();
-    if decimals > 0 {
-      let minimum_width = width + 1 + decimals;
-      output.push_str(&format!("{total_seconds:0minimum_width$.decimals$}"));
-      consumed += 1 + decimals;
-      return consumed;
-    }
-  }
-  output.push_str(&format_padded_number(total_seconds.round() as i64, width));
-  consumed
-}
-
-fn repeated_char_count(value: &str, first: char) -> usize {
-  value
-    .chars()
-    .take_while(|ch| ch.eq_ignore_ascii_case(&first))
-    .map(char::len_utf8)
-    .sum()
-}
-
-fn format_padded_number(value: i64, width: usize) -> String {
-  if width >= 2 {
-    format!("{value:02}")
-  } else {
-    value.to_string()
-  }
-}
-
-fn push_quoted_number_format_literal(rest: &str, output: &mut String) -> usize {
-  let mut consumed = 1usize;
-  for ch in rest[1..].chars() {
-    consumed += ch.len_utf8();
-    if ch == '"' {
-      return consumed;
-    }
-    output.push(ch);
-  }
-  consumed
-}
-
-fn push_escaped_number_format_literal(rest: &str, output: &mut String) -> usize {
-  let mut chars = rest.chars();
-  let Some(first) = chars.next() else {
-    return 0;
-  };
-  let Some(second) = chars.next() else {
-    return first.len_utf8();
-  };
-  output.push(second);
-  first.len_utf8() + second.len_utf8()
-}
-
 fn fraction_placeholder_count(section: &str) -> Option<usize> {
   let fraction = split_number_format_decimal(section)?.1;
   Some(integer_placeholder_count(fraction))
 }
 
-fn render_fraction_pattern(section: &str, digits: &str) -> Option<String> {
+fn render_fraction_pattern(
+  section: &str,
+  digits: &str,
+  numerals: SpreadsheetNumerals,
+) -> Option<String> {
   let fraction = split_number_format_decimal(section)?.1;
   let mut output = String::new();
   let mut chars = fraction.chars().peekable();
@@ -5517,7 +6005,7 @@ fn render_fraction_pattern(section: &str, digits: &str) -> Option<String> {
         let digit = digit_chars.get(digit_index).copied().unwrap_or('0');
         digit_index += 1;
         if ch == '0' || digit_index <= significant_digits {
-          output.push(digit);
+          output.push(numerals.digit(digit));
         } else if ch == '?' {
           output.push(' ');
         }
@@ -5837,20 +6325,6 @@ fn weekday_index(year: i64, month: u32, day: u32) -> i64 {
   let k = y % 100;
   let j = y / 100;
   (i64::from(day) + ((13 * (m + 1)) / 5) + k + (k / 4) + (j / 4) + (5 * j)) % 7
-}
-
-fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
-  let z = days_since_unix_epoch + 719_468;
-  let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-  let doe = z - era * 146_097;
-  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-  let y = yoe + era * 400;
-  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-  let mp = (5 * doy + 2) / 153;
-  let day = doy - (153 * mp + 2) / 5 + 1;
-  let month = mp + if mp < 10 { 3 } else { -9 };
-  let year = y + i64::from(month <= 2);
-  (year, month as u32, day as u32)
 }
 
 fn column_hidden(sheet: &CalcSheet, col: u32) -> bool {
@@ -6237,34 +6711,46 @@ mod tests {
       } else {
         format!(r#"<mergeCells><mergeCell ref="{merge}"/></mergeCells>"#)
       };
-      let neighbor_xml = if neighbor {
-        format!(r#"<c r="C1" s="0" t="inlineStr"><is><t>{soft}</t></is></c>"#)
-      } else {
-        String::new()
-      };
       let height = if manual { 60 } else { 16 };
-      worksheet.set_data(&mut package, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="3" width="3" customWidth="1"/></cols><sheetData><row r="1" ht="{height}" customHeight="{}"><c r="A1" s="0" t="inlineStr"><is><t>{text}</t></is></c>{neighbor_xml}</row><row r="2" ht="16"/></sheetData>{merge_xml}</worksheet>"#, u8::from(manual)).into_bytes()).unwrap();
-      let import =
-        ExcelImport::import_document(&package, &crate::LayoutOptions::default()).unwrap();
-      let sheet = &import.sheets[0];
-      let base = sheet.row_height_pt(1);
-      // The geometry's explicit-line shortcut must also exclude merges;
-      // testing pagination alone would miss an already enlarged base row.
-      if merge.is_empty() && text == hard {
-        assert!(base > height as f32);
-      } else {
-        assert_eq!(base, height as f32, "{merge} {text:?} {manual} {neighbor}");
-      }
-      let actual = print_row_height_pt(&import, sheet, 1, &mut TextMetrics::new());
-      if merge.is_empty() && text == hard {
-        assert!(actual >= base);
-      } else if !manual && (merge.is_empty() || neighbor) {
+      let mut measure_height = |text: &str, neighbor_text: &str| {
+        let neighbor_xml = if neighbor {
+          format!(r#"<c r="C1" s="0" t="inlineStr"><is><t>{neighbor_text}</t></is></c>"#)
+        } else {
+          String::new()
+        };
+        worksheet.set_data(&mut package, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="15"/><cols><col min="1" max="3" width="3" customWidth="1"/></cols><sheetData><row r="1" ht="{height}" customHeight="{}"><c r="A1" s="0" t="inlineStr"><is><t>{text}</t></is></c>{neighbor_xml}</row><row r="2" ht="16"/></sheetData>{merge_xml}</worksheet>"#, u8::from(manual)).into_bytes()).unwrap();
+        let import =
+          ExcelImport::import_document(&package, &crate::LayoutOptions::default()).unwrap();
+        let sheet = &import.sheets[0];
+        if manual {
+          let row = sheet.row_at(1).unwrap();
+          assert!(row.custom_height);
+          assert_eq!(row.height, Some(f64::from(height)));
+        }
+        let base = sheet.row_height_pt(1);
+        let actual = uncalibrated_wrapped_row_height_pt(&import, sheet, 1, &mut TextMetrics::new())
+          .unwrap_or_else(|| sheet.pagination_row_height_pt(1, 1.0));
+        (base, actual)
+      };
+      let (single_line_base, single_line_height) = measure_height("A", "A");
+      let (base, actual) = measure_height(text, soft);
+      let should_autofit = !manual && (merge.is_empty() || neighbor);
+      if should_autofit {
         assert!(
-          actual > base,
+          actual > single_line_height,
           "{merge} {text:?} {manual} {neighbor}: {actual}"
         );
       } else {
-        assert_eq!(actual, base, "{merge} {text:?} {manual} {neighbor}");
+        // The base geometry and pagination each retain the single-line
+        // height, including when the merged cell has explicit line breaks.
+        assert_eq!(
+          base, single_line_base,
+          "{merge} {text:?} {manual} {neighbor}"
+        );
+        assert_eq!(
+          actual, single_line_height,
+          "{merge} {text:?} {manual} {neighbor}"
+        );
       }
     }
   }
@@ -6495,7 +6981,7 @@ mod tests {
           assert_eq!(
             conditional_top10_matches(
               sheet,
-              &format.sequence_of_references,
+              &format.ranges,
               &format.rules[0],
               CellAddress { col: 1, row },
               f64::from(row),
@@ -6778,13 +7264,7 @@ mod tests {
             row: index as u32 + 3,
           };
           assert_eq!(
-            conditional_cell_is_matches(
-              &import,
-              sheet,
-              &format.sequence_of_references,
-              &format.rules[0],
-              address
-            ),
+            conditional_cell_is_matches(&import, sheet, &format.ranges, &format.rules[0], address),
             expected == b'Y',
             "{operator}: {address:?}"
           );
@@ -6803,6 +7283,28 @@ mod tests {
         assert!((0.0..=1.0).contains(&start) && (0.0..=1.0).contains(&end));
         assert!(axis.is_none_or(|axis| axis.is_finite()));
       }
+    }
+  }
+
+  #[test]
+  fn axis_free_data_bars_keep_both_lengths_when_thresholds_coincide() {
+    use ooxmlsdk::schemas::x14::DataBarAxisPositionValues as Axis;
+    for (value, expected) in [(-0.5, 0.2), (0.0, 0.4), (0.5, 0.6)] {
+      let (start, end, axis) = data_bar_extent(value, 0.0, 0.0, 0.2, 0.6, Axis::None).unwrap();
+      assert_eq!(start, 0.0);
+      assert!((end - expected).abs() < 1.0e-12);
+      assert_eq!(axis, None);
+    }
+  }
+
+  #[test]
+  fn data_bars_without_an_axis_keep_descending_thresholds() {
+    use ooxmlsdk::schemas::x14::DataBarAxisPositionValues as Axis;
+    for (value, expected) in [(-2.0, 0.9), (0.0, 0.9), (1.0, 0.74), (5.0, 0.1), (6.0, 0.1)] {
+      let (start, end, axis) = data_bar_extent(value, 5.0, 0.0, 0.1, 0.9, Axis::None).unwrap();
+      assert_eq!(start, 0.0);
+      assert!((end - expected).abs() < 1.0e-12);
+      assert_eq!(axis, None);
     }
   }
 
@@ -6891,7 +7393,7 @@ mod tests {
   }
 
   #[test]
-  fn fit_zoom_ignores_trailing_font_only_cells_retained_for_headers() {
+  fn fit_zoom_ignores_trailing_font_only_cells_with_headers() {
     use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
     use ooxmlsdk::parts::workbook_styles_part::WorkbookStylesPart;
     use ooxmlsdk::parts::worksheet_part::WorksheetPart;
@@ -6932,25 +7434,23 @@ mod tests {
         resolved_print_areas: if explicit { vec![area] } else { Vec::new() },
         ..Default::default()
       };
-      if header && !explicit {
-        assert_eq!(
-          implicit_used_range(&import, sheet, &named).unwrap().end.col,
-          if tail_style == 1 { 12 } else { 13 }
-        );
-      }
+      let mut text_metrics = TextMetrics::new();
+      let areas = print_areas_for_sheet(&import, sheet, &named, f32::INFINITY, &mut text_metrics);
       zooms.push(fit_zoom_to_pages(
         &import,
         sheet,
-        &[area],
+        &areas,
         &named,
-        1,
-        0,
+        (1, 0),
         sheet.page_settings.page_size_pt(),
+        &mut text_metrics,
       ));
       if !explicit {
-        assert_eq!(CalcPrintDocument::from_import(&import).pages.len(), 1);
-      }
-      if header && !explicit {
+        let fit = CalcPrintDocument::from_import(&import);
+        let expected_end = if tail_style == 1 { 12 } else { 13 };
+        assert_eq!(fit.pages.len(), 1);
+        assert_eq!(fit.pages[0].area.unwrap().end.col, expected_end);
+
         import.sheets[0].page_settings.fit_to_page = false;
         import.sheets[0]
           .metrics
@@ -6958,12 +7458,10 @@ mod tests {
           .properties
           .page_setup
           .fit_to_page = false;
+        let fixed = CalcPrintDocument::from_import(&import);
         assert_eq!(
-          implicit_used_range(&import, &import.sheets[0], &named)
-            .unwrap()
-            .end
-            .col,
-          13
+          fixed.pages.last().unwrap().area.unwrap().end.col,
+          expected_end,
         );
       }
     }
@@ -6974,79 +7472,6 @@ mod tests {
       "visible fill must enlarge the fit extent"
     );
     assert_eq!(zooms[2], zooms[3], "explicit print area keeps blank cells");
-  }
-
-  #[test]
-  fn implicit_header_footer_uses_directly_formatted_cell_extent() {
-    assert!(use_formatted_cell_extent_for_implicit_header_footer(
-      false, true, false
-    ));
-    assert!(!use_formatted_cell_extent_for_implicit_header_footer(
-      false, false, false
-    ));
-    assert!(!use_formatted_cell_extent_for_implicit_header_footer(
-      true, true, false
-    ));
-    assert!(!use_formatted_cell_extent_for_implicit_header_footer(
-      false, true, true
-    ));
-  }
-
-  #[test]
-  fn implicit_header_footer_keeps_only_formatted_horizontal_continuations() {
-    let visible = CellRange::new(
-      CellAddress { col: 1, row: 1 },
-      CellAddress { col: 4, row: 49 },
-    );
-    let horizontal_continuation = CellRange::new(
-      CellAddress { col: 5, row: 1 },
-      CellAddress { col: 9, row: 49 },
-    );
-    assert!(keep_formatted_horizontal_header_footer_page(
-      true,
-      Some(visible),
-      horizontal_continuation,
-      true,
-    ));
-
-    // Profile: the empty page is the bottom-right Cartesian hole, not a new
-    // horizontal band beyond the visible E column.
-    assert!(!keep_formatted_horizontal_header_footer_page(
-      true,
-      Some(CellRange::new(
-        CellAddress { col: 1, row: 1 },
-        CellAddress { col: 5, row: 54 },
-      )),
-      CellRange::new(
-        CellAddress { col: 5, row: 54 },
-        CellAddress { col: 5, row: 54 },
-      ),
-      true,
-    ));
-    // Top Five: a vertical centered-format tail is not a horizontal page.
-    assert!(!keep_formatted_horizontal_header_footer_page(
-      true,
-      Some(visible),
-      CellRange::new(
-        CellAddress { col: 1, row: 45 },
-        CellAddress { col: 8, row: 49 },
-      ),
-      true,
-    ));
-    // Job Source: an explicit but default-equivalent XF does not qualify.
-    assert!(!keep_formatted_horizontal_header_footer_page(
-      true,
-      Some(visible),
-      horizontal_continuation,
-      false,
-    ));
-
-    assert!(!should_skip_empty_print_page(
-      true, true, false, true, false
-    ));
-    assert!(should_skip_empty_print_page(
-      true, true, false, false, false
-    ));
   }
 
   #[test]
@@ -7163,7 +7588,7 @@ mod tests {
         .collect::<String>();
       let paper_attribute =
         paper_size.map_or_else(String::new, |paper| format!(r#" paperSize="{paper}""#));
-      worksheet.set_data(&mut package, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"><sheetFormatPr defaultRowHeight="13" zeroHeight="1" x14ac:dyDescent="0.15"/><cols><col min="1" max="8" width="8" customWidth="1"/></cols><sheetData><row r="1"><c r="A1" s="2" t="inlineStr"><is><t>Title</t></is></c></row><row r="2"><c r="A2" s="2"/></row><row r="3" ht="18"><c r="A3" s="3" t="inlineStr"><is><t>Subtitle</t></is></c></row><row r="4" ht="17" thickBot="1"><c r="A4" s="4"/></row><row r="5"><c r="A5" s="1"/></row><row r="6"><c r="A6" s="1"/></row><row r="7"><c r="A7" s="1"/></row><row r="8" ht="14" thickBot="1"><c r="A8" s="1"/></row><row r="9" ht="7.5" customHeight="1"><c r="A9"/></row>{rows}</sheetData><mergeCells count="3"><mergeCell ref="A1:H2"/><mergeCell ref="A3:H3"/><mergeCell ref="A4:H4"/></mergeCells><pageMargins left="0.75" right="0.75" top="1" bottom="1" header="0.5" footer="0.5"/><pageSetup scale="{zoom}"{paper_attribute}/></worksheet>"#).into_bytes()).unwrap();
+      worksheet.set_data(&mut package, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="13" zeroHeight="1" x14ac:dyDescent="0.15"/><cols><col min="1" max="8" width="8" customWidth="1"/></cols><sheetData><row r="1"><c r="A1" s="2" t="inlineStr"><is><t>Title</t></is></c></row><row r="2"><c r="A2" s="2"/></row><row r="3" ht="18"><c r="A3" s="3" t="inlineStr"><is><t>Subtitle</t></is></c></row><row r="4" ht="17" thickBot="1"><c r="A4" s="4"/></row><row r="5"><c r="A5" s="1"/></row><row r="6"><c r="A6" s="1"/></row><row r="7"><c r="A7" s="1"/></row><row r="8" ht="14" thickBot="1"><c r="A8" s="1"/></row><row r="9" ht="7.5" customHeight="1"><c r="A9"/></row>{rows}</sheetData><mergeCells count="3"><mergeCell ref="A1:H2"/><mergeCell ref="A3:H3"/><mergeCell ref="A4:H4"/></mergeCells><pageMargins left="0.75" right="0.75" top="1" bottom="1" header="0.5" footer="0.5"/><pageSetup scale="{zoom}"{paper_attribute}/></worksheet>"#).into_bytes()).unwrap();
       let import =
         ExcelImport::import_document(&package, &crate::LayoutOptions::default()).unwrap();
       let print = CalcPrintDocument::from_import(&import);
@@ -7286,7 +7711,7 @@ mod tests {
         })
         .collect::<String>();
       let xml = format!(
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="12.48" customHeight="1"/><sheetData>{rows}</sheetData><pageMargins left="0.7" right="0.7" top="{top}" bottom="{bottom}" header="0.3" footer="0.3"/><pageSetup paperSize="9" scale="{zoom}"/></worksheet>"#
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="12.48" customHeight="1"/><sheetData>{rows}</sheetData><pageMargins left="0.7" right="0.7" top="{top}" bottom="{bottom}" header="0.3" footer="0.3"/><pageSetup paperSize="9" scale="{zoom}"/></worksheet>"#
       );
       worksheet.set_data(&mut package, xml.into_bytes()).unwrap();
       let import =
@@ -7328,7 +7753,7 @@ mod tests {
         })
         .collect::<String>();
       let xml = format!(
-        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetFormatPr defaultRowHeight="20" customHeight="1"/><sheetData>{rows}</sheetData><pageMargins left="0.5" right="0.5" top="1" bottom="1" header="0.3" footer="0.3"/><pageSetup paperSize="9" scale="{zoom}"/></worksheet>"#
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="20" customHeight="1"/><sheetData>{rows}</sheetData><pageMargins left="0.5" right="0.5" top="1" bottom="1" header="0.3" footer="0.3"/><pageSetup paperSize="9" scale="{zoom}"/></worksheet>"#
       );
       worksheet.set_data(&mut package, xml.into_bytes()).unwrap();
       let import =
@@ -7384,7 +7809,7 @@ mod tests {
   #[test]
   fn drawing_print_bounds_include_shape_rotation() {
     let anchor = (10.0, 20.0, 90.0, 30.0);
-    let (x, y, width, height) = excel_unrotated_drawing_bounds(anchor, 90.0);
+    let (x, y, width, height) = excel_unrotated_anchor_rect(anchor, 90.0);
     let (x, y, width, height) = rotated_drawing_bounds(x, y, width, height, 90.0);
 
     assert!((x - 10.0).abs() < 0.001);
@@ -7444,11 +7869,12 @@ mod tests {
   #[test]
   fn numeric_format_colors_follow_sections_and_ignore_literal_markers() {
     let styles = super::super::styles::StylesCatalog::default();
-    let red = Some(RgbColor { r: 255, g: 0, b: 0 });
-    let blue = Some(RgbColor { r: 0, g: 0, b: 255 });
+    let red = Some(NumberFormatColor::Explicit(RgbColor { r: 255, g: 0, b: 0 }));
+    let blue = Some(NumberFormatColor::Explicit(RgbColor { r: 0, g: 0, b: 255 }));
+    let cell_font = Some(NumberFormatColor::CellFont);
     for (raw, code, expected) in [
       ("-130", r##"\€#,##0.00;[RED]"-€"#,##0.00"##, red),
-      ("130", r##"\€#,##0.00;[RED]"-€"#,##0.00"##, None),
+      ("130", r##"\€#,##0.00;[RED]"-€"#,##0.00"##, cell_font),
       ("0", "0;[Red]-0;[Blue]0", blue),
       ("-1", "[Red]0", red),
       ("1", "[Color3]0", red),
@@ -7456,8 +7882,9 @@ mod tests {
       ("1", r"\[Red\]0", None),
       ("50", "[Red][<=100]0;[Blue][>100]0", red),
       ("150", "[Red][<=100]0;[Blue][>100]0", blue),
-      ("10", "[Red][<0]0;[Blue][>100]0;0", None),
+      ("10", "[Red][<0]0;[Blue][>100]0;0", cell_font),
       ("-1", "[Red]0;[Blue][<0]0", blue),
+      ("7", "0;0;0;[Red]@", cell_font),
     ] {
       assert_eq!(
         numeric_format_color(code, raw, None, &styles),
@@ -7522,7 +7949,7 @@ mod tests {
         "43486",
         Some(r#""[$-F800]"d-mmm"#),
         None,
-        false,
+        DateSystem::Date1900,
         Some("en-US")
       )
       .0,
@@ -7579,6 +8006,7 @@ mod tests {
       ("0", r#"[=0]"A"\ "B";0"#, "A B"),
       ("0", r#"[=0]"A\B";0"#, r"A\B"),
       ("0.125", r#"[<0]"";0%"#, "13%"),
+      ("1.0854695347222223", "[<0][h]:mm", "1.085469535"),
       (
         "1.25",
         "[=0]?;[<4.16666666666667][hh]:mm:ss;[hh]:mm",
@@ -7609,15 +8037,16 @@ mod tests {
       );
       assert_eq!(
         numeric_format_color(colored, raw, None, &styles),
-        Some(color)
+        Some(NumberFormatColor::Explicit(color))
       );
     }
   }
 
   #[test]
   fn elapsed_time_formats_preserve_totals_padding_and_literal_brackets() {
-    // Preserve the workbook's cached fifteen-digit decimal serial.
+    // Preserve the workbook's cached and authored decimal serials.
     let cached_serial = "3.14159265358979".parse::<f64>().unwrap();
+    let authored_serial = "3.14159".parse::<f64>().unwrap();
     for (value, code, expected) in [
       (1.10538194444444, "[h]:mm:ss", "26:31:45"),
       (1.40650462962963, "[h]:mm:ss", "33:45:22"),
@@ -7632,16 +8061,38 @@ mod tests {
       (0.25 / 86_400.0, "[s].00", "0.25"),
       (0.25 / 86_400.0, "[ss].00", "00.25"),
       (cached_serial, "[ss].00", "271433.61"),
+      (authored_serial, "[h]:mm:ss.000", "75:23:53.376"),
+      (authored_serial, r#"s:m" @ hour "[hh]"#, "53:23 @ hour 1293"),
+      (
+        authored_serial,
+        r#""It was "[h]" [yes, "h"] hours and "mm:ss"#,
+        "It was 75 [yes, 75] hours and 23:53",
+      ),
+      (-1.25, "[h]", "-30"),
       (1.25, r#""[hh] "[h]:mm"#, "[hh] 30:00"),
       (1.25, "_时[h]:mm", "30:00"),
     ] {
       let (text, state) = rendered_number_text(&value.to_string(), Some(code), None, false);
       assert_eq!(text, expected, "{value}: {code}");
-      assert_eq!(state, NumberFormatRenderState::DateTime, "{code}");
+      assert_eq!(state, NumberFormatRenderState::ElapsedTime, "{code}");
     }
     for code in [r#""[hh]" h:mm"#, r"\[hh\] h:mm", "h:mm:ss"] {
-      assert_eq!(render_elapsed_date_time(1.25, code), None, "{code}");
+      assert_eq!(
+        ooxmlsdk_formula::calc::number_format::format_elapsed_time(1.25, code, false, |_, _, _| {
+          None
+        }),
+        Ok(None),
+        "{code}"
+      );
     }
+    assert_eq!(
+      rendered_number_text("-1.25", Some("[h]:mm;([h]:mm)"), None, true),
+      ("(30:00)".to_owned(), NumberFormatRenderState::ElapsedTime)
+    );
+    assert_eq!(
+      rendered_number_text("-1.25", Some("[h]:mm;([h]:mm)"), None, false).1,
+      NumberFormatRenderState::InvalidDate
+    );
   }
 
   #[test]
@@ -7760,7 +8211,7 @@ mod tests {
           "0.56313888888888886",
           Some(r"[$-F400]h:mm:ss\ AM/PM"),
           None,
-          false,
+          DateSystem::Date1900,
           Some(language)
         )
         .0,
@@ -7861,6 +8312,36 @@ mod tests {
   }
 
   #[test]
+  fn calendar_bounds_follow_the_workbook_epoch_and_rounded_time() {
+    for (use_1904, limit) in [(false, 2_958_466.0), (true, 2_957_004.0)] {
+      for code in ["m/d/yyyy", "hh:mm:ss", "[h]:mm:ss"] {
+        for value in [limit - 0.000001, limit, 123456789.0] {
+          assert_eq!(
+            rendered_number_text(&value.to_string(), Some(code), None, use_1904).1,
+            NumberFormatRenderState::InvalidDate
+          );
+        }
+      }
+      assert_eq!(
+        rendered_number_text(&(limit - 0.5).to_string(), Some("m/d/yyyy"), None, use_1904).0,
+        "12/31/9999"
+      );
+      assert_eq!(
+        rendered_number_text("123456789", Some("[h]"), None, use_1904).0,
+        "2962962936"
+      );
+    }
+    assert_eq!(
+      rendered_number_text("-2", Some("m/d/yyyy"), None, true).0,
+      "-1/3/1904"
+    );
+    assert_eq!(
+      rendered_number_text("-2", Some("m/d/yyyy"), None, false).1,
+      NumberFormatRenderState::InvalidDate
+    );
+  }
+
+  #[test]
   fn date_only_pictures_carry_at_the_whole_second_boundary() {
     // Office brackets half a second before midnight at these two serials.
     for (serial, expected_date, expected_time) in [
@@ -7936,14 +8417,18 @@ mod tests {
       "hh:mm:ss*时",
       "hh:mm:ss.0000",
     ] {
-      assert!(subsecond_format_fields(code).is_empty(), "{code}");
+      assert_eq!(
+        ooxmlsdk_formula::calc::number_format::rounded_calendar_time_picture(1.254, code),
+        (1, Cow::Borrowed(code)),
+        "{code}"
+      );
     }
     assert_eq!(
       rendered_number_text_for_locale(
         "37653.170208437499",
         Some(r"[$-0409]dd\-mmm\-yyyy\ hh:mm:ss.000"),
         None,
-        false,
+        DateSystem::Date1900,
         Some("zh-CN")
       )
       .0,
@@ -8005,11 +8490,12 @@ mod tests {
   }
 
   #[test]
-  fn numeric_format_sections_preserve_literal_semicolons() {
+  fn numeric_format_sections_preserve_literal_semicolons_and_spaces() {
     for (raw, code, expected) in [
       ("12", r#"0";kg";-0";kg";0"#, "12;kg"),
       ("-12", r#"0";kg";-0";kg";0"#, "-12;kg"),
       ("12", r"0\;0", "1;2"),
+      ("1", " ", " "),
     ] {
       assert_eq!(
         rendered_number_text(raw, Some(code), None, false).0,
@@ -8025,6 +8511,33 @@ mod tests {
       assert_eq!(
         rendered_number_text("1.26", Some(code), None, false).0,
         "1.30",
+        "{code}"
+      );
+    }
+  }
+
+  #[test]
+  fn spreadsheet_number_pictures_apply_numerals_to_generated_fields() {
+    for (raw, code, expected) in [
+      ("123", "[$-3000401]0", "۱۲۳"),
+      (
+        "12345.6",
+        "[$-3000401]\"v2:\"#,##0.00\" / 3\"",
+        "v2:۱۲,۳۴۵.۶۰ / 3",
+      ),
+      ("123", "[$-en-US,0200]0", "١٢٣"),
+      ("-12.5", "[$-3000401]0.0;[$-2000401](0.0)", "(۱۲.۵)"),
+      ("12345.6", "[$-3000401]0.0E+00", "۱.۲E+۰۴"),
+      (
+        "45566.5",
+        r#"[$-3010401]yyyy-mm-dd" ISO2""#,
+        "۲۰۲۴-۱۰-۰۱ ISO2",
+      ),
+      ("1.523", "[$-3000401][hh]:mm:ss", "۳۶:۳۳:۰۷"),
+    ] {
+      assert_eq!(
+        rendered_number_text(raw, Some(code), None, false).0,
+        expected,
         "{code}"
       );
     }
@@ -8164,7 +8677,7 @@ mod tests {
           serial,
           Some(r#"[$-ja-JP-x-gannen]ggge"年"m"月"d"日";@"#),
           None,
-          date_1904,
+          DateSystem::excel_compatible(date_1904),
           Some("zh-CN"),
         )
         .0,
@@ -8184,17 +8697,36 @@ mod tests {
   #[test]
   fn custom_date_names_keep_package_language_unless_lcid_overrides() {
     assert_eq!(
-      rendered_number_text_for_locale("43961", Some("[$-0409]d-mmm"), None, false, Some("zh-CN"),)
-        .0,
+      rendered_number_text_for_locale(
+        "43961",
+        Some("[$-0409]d-mmm"),
+        None,
+        DateSystem::Date1900,
+        Some("zh-CN"),
+      )
+      .0,
       "10-May"
     );
     assert_eq!(
-      rendered_number_text_for_locale("43961", Some("d-mmm"), None, false, Some("zh-CN"),).0,
+      rendered_number_text_for_locale(
+        "43961",
+        Some("d-mmm"),
+        None,
+        DateSystem::Date1900,
+        Some("zh-CN"),
+      )
+      .0,
       "10-May"
     );
     assert_eq!(
-      rendered_number_text_for_locale("43961", Some("[$-0804]d-mmm"), None, false, Some("en-US"),)
-        .0,
+      rendered_number_text_for_locale(
+        "43961",
+        Some("[$-0804]d-mmm"),
+        None,
+        DateSystem::Date1900,
+        Some("en-US"),
+      )
+      .0,
       "10-5月"
     );
   }

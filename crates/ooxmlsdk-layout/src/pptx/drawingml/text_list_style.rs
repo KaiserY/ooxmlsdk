@@ -1,3 +1,6 @@
+use std::fmt::Write as _;
+use std::sync::{Arc, LazyLock};
+
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 use ooxmlsdk::simple_type::{Coordinate32Value, DrawingmlPercentageValue};
@@ -6,6 +9,7 @@ use ooxmlsdk::simple_type::{Coordinate32Value, DrawingmlPercentageValue};
 pub(crate) struct TextListStyle {
   pub(crate) default_paragraph_properties: Option<Box<a::DefaultParagraphProperties>>,
   pub(crate) levels: Vec<TextListLevelStyle>,
+  pub(crate) builtin_presentation_defaults: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -208,6 +212,7 @@ impl TextListStyle {
           1,
           TextListLevelParagraphProperties::Level1(Box::new(properties)),
         )],
+        ..Self::default()
       };
     };
     Self::from_parts(TextListStyleParts {
@@ -237,6 +242,42 @@ impl TextListStyle {
       level8_paragraph_properties: source.level8_paragraph_properties.clone(),
       level9_paragraph_properties: source.level9_paragraph_properties.clone(),
     })
+  }
+
+  pub(crate) fn builtin_body_style() -> Arc<Self> {
+    // PowerPoint materializes these levels on save when the slide master
+    // omits bodyStyle. Use the same importer as an authored bodyStyle.
+    static STYLE: LazyLock<Arc<TextListStyle>> = LazyLock::new(|| {
+      let mut xml = String::from(
+        r#"<p:bodyStyle xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+      );
+      for (index, size) in [2800, 2400, 2000, 1800, 1800, 1800, 1800, 1800, 1800]
+        .into_iter()
+        .enumerate()
+      {
+        let level = index + 1;
+        let margin = 228_600 + index * 457_200;
+        let before = if index == 0 { 1000 } else { 500 };
+        write!(
+          xml,
+          r#"<a:lvl{level}pPr marL="{margin}" indent="-228600" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1">
+              <a:lnSpc><a:spcPct val="90000"/></a:lnSpc>
+              <a:spcBef><a:spcPts val="{before}"/></a:spcBef>
+              <a:buFont typeface="Arial" panose="020B0604020202020204" pitchFamily="34" charset="0"/>
+              <a:buChar char="•"/>
+              <a:defRPr sz="{size}" kern="1200">
+                <a:solidFill><a:schemeClr val="tx1"/></a:solidFill>
+                <a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/>
+              </a:defRPr>
+            </a:lvl{level}pPr>"#
+        )
+        .expect("writing to a String cannot fail");
+      }
+      xml.push_str("</p:bodyStyle>");
+      let source = xml.parse().expect("valid built-in PowerPoint body style");
+      Arc::new(TextListStyle::from_pml_body_style(&source))
+    });
+    Arc::clone(&STYLE)
   }
 
   pub(crate) fn from_pml_other_style(source: &p::OtherStyle) -> Self {
@@ -271,18 +312,20 @@ impl TextListStyle {
 
   pub(crate) fn from_pml_default_text_style(source: Option<&p::DefaultTextStyle>) -> Self {
     let Some(source) = source else {
-      // With no p:defaultTextStyle, PowerPoint supplies a 12 pt kerning
-      // threshold at every outline level. Saving the presentation writes
-      // kern="1200" to each level. An authored empty style has no threshold.
+      // The built-in presentation style supplies a 12 pt kerning threshold
+      // and advances each outline level by half of the 72 pt tab interval.
+      // Keep these defaults here so title masters and authored empty levels
+      // can use their own paragraph geometry.
       return Self {
         default_paragraph_properties: Some(Box::new(a::DefaultParagraphProperties {
           default_run_properties: Some(Box::new(a::DefaultRunProperties {
-            kerning: Some(1200),
+            kerning: Some(1_200),
             ..Default::default()
           })),
           ..Default::default()
         })),
-        levels: Vec::new(),
+        builtin_presentation_defaults: true,
+        ..Self::default()
       };
     };
     Self::from_parts(TextListStyleParts {
@@ -302,7 +345,7 @@ impl TextListStyle {
   fn from_parts(parts: TextListStyleParts) -> Self {
     let mut style = Self {
       default_paragraph_properties: parts.default_paragraph_properties,
-      levels: Vec::new(),
+      ..Self::default()
     };
     if let Some(properties) = parts.level1_paragraph_properties {
       style.levels.push(TextListLevelStyle::new(
@@ -362,6 +405,7 @@ impl TextListStyle {
   }
 
   pub(crate) fn merge_from(&mut self, source: &Self) {
+    self.builtin_presentation_defaults |= source.builtin_presentation_defaults;
     if let Some(properties) = &source.default_paragraph_properties {
       self.default_paragraph_properties = Some(Box::new(merge_default_paragraph_properties(
         self.default_paragraph_properties.as_deref(),
@@ -383,7 +427,17 @@ impl TextListStyle {
   }
 
   pub(crate) fn is_empty(&self) -> bool {
-    self.default_paragraph_properties.is_none() && self.levels.is_empty()
+    !self.builtin_presentation_defaults
+      && self.default_paragraph_properties.is_none()
+      && self.levels.is_empty()
+  }
+
+  pub(crate) fn default_left_margin_emu(&self, level: Option<u8>) -> i32 {
+    if self.builtin_presentation_defaults {
+      457_200 * i32::from(level.unwrap_or(0))
+    } else {
+      0
+    }
   }
 
   pub(crate) fn paragraph_style_for_level(

@@ -57,6 +57,7 @@ pub(super) struct LeafEffectKey {
   raster_dpi: f32,
   archival: bool,
   outlined_opaque_fill: Option<bool>,
+  flat_shadow_clip: Option<common::Rect>,
   list: bool,
   effects: ImageEffectContainer,
   scene: Option<a::Scene3DType>,
@@ -89,12 +90,13 @@ impl LeafEffectKey {
     }
     Some(Self {
       bounds: context.bounds,
-      slide_size: context.slide.size,
+      slide_size: context.page_size(),
       rotation: context.rotation_degrees,
       camera_rotation: context.camera_shape_rotation_degrees,
       raster_dpi: context.fixed_output.raster_dpi,
       archival: context.fixed_output.forbids_transparency,
       outlined_opaque_fill: context.outlined_opaque_fill,
+      flat_shadow_clip: context.flat_shadow_clip,
       list: context.source.is_some(),
       effects: effects.clone(),
       scene: context.scene3d.cloned(),

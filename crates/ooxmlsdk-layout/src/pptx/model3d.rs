@@ -15,7 +15,6 @@ use image::{ColorType, ImageEncoder, Rgba, RgbaImage, codecs::png::PngEncoder};
 
 pub(crate) const BITMAP_CONTENT_TYPE: &str = "application/vnd.ooxmlsdk.powerpoint-model3d+png";
 const MAX_RASTER_PIXELS: u64 = 16_777_216;
-const POINTS_PER_METER: f64 = 72.0 / 0.0254;
 
 /// Returns `None` for a missing physical density or an unrepresentable target;
 /// callers retain the original preview rather than inventing a source DPI or
@@ -40,10 +39,7 @@ pub(crate) fn realize_object_preview(
     .read_info()
     .ok()?;
   let info = reader.info();
-  let density = info.pixel_dims?;
-  if density.unit != png::Unit::Meter || density.xppu == 0 || density.yppu == 0 {
-    return None;
-  }
+  let physical_size = crate::common::drawingml_image_tile::physical_png_size_pt(info)?;
   let source_size = [info.width, info.height];
   if source_size.contains(&0) || u64::from(info.width) * u64::from(info.height) > MAX_RASTER_PIXELS
   {
@@ -54,11 +50,7 @@ pub(crate) fn realize_object_preview(
     return None;
   }
   let target = target.map(|value| value as u32);
-  let source_density = [density.xppu, density.yppu];
-  let source_pt: [f64; 2] = std::array::from_fn(|axis| {
-    f64::from(source_size[axis]) * POINTS_PER_METER / f64::from(source_density[axis])
-      * parent_scale[axis]
-  });
+  let source_pt: [f64; 2] = std::array::from_fn(|axis| physical_size[axis] * parent_scale[axis]);
   if source_pt
     .into_iter()
     .any(|value| !value.is_finite() || value <= 0.0)

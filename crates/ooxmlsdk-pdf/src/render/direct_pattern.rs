@@ -119,6 +119,10 @@ impl DirectPatternSet {
     let sampling = self.resolved_sampling(fill);
     let (pattern_units, matrix) =
       resolved_pattern_geometry(fill, sampling, origin_x_pt, origin_y_pt, page_height_pt)?;
+    let fill = common::PatternFill {
+      origin_milli_points: None,
+      ..fill
+    };
     let key = PatternKey::Hatch {
       fill,
       sampling,
@@ -255,12 +259,14 @@ impl DirectPatternSet {
   }
 
   fn resolved_sampling(&self, fill: common::PatternFill) -> PatternSampling {
-    if self.engine_kind == common::LayoutEngineKind::Docx
-      && self.optimize_for == PdfOptimizeFor::Screen
+    if matches!(
+      self.engine_kind,
+      common::LayoutEngineKind::Docx | common::LayoutEngineKind::Xlsx
+    ) && self.optimize_for == PdfOptimizeFor::Screen
       && matches!(fill.mask, common::PatternMask::EmfPlusHatch(_))
     {
-      // Word's screen fixed-output path samples one semantic 6pt hatch cell
-      // into a 7x7 bitmap. Its print path samples the same mask into 16x16.
+      // Word and Excel sample one semantic 6pt hatch cell into a 7x7 bitmap
+      // for screen output and a 16x16 bitmap for print output.
       // An exact-config Office matrix covering foreground/background alpha at
       // 0%, 50%, 80%, 99.999%, and 100% keeps this topology invariant: output
       // quality, not transparency, owns the branch. VML Bitmap8 brushes keep
@@ -354,26 +360,23 @@ fn resolved_pattern_geometry(
   let tile_size_pt = fill.tile_size_points() * f32::from(sampling.tile_repetitions);
   let pattern_units = f32::from(sampling.image_size_px);
   let scale = if sampling.image_size_px == 7 && sampling.tile_repetitions == 1 {
-    // Word's PDF serializer writes the exact-config screen lattice at five
+    // The Office PDF serializer writes the screen lattice at five
     // decimal places rather than serializing the longer binary value of 6/7.
     0.857_14
   } else {
     tile_size_pt / pattern_units
   };
-  let phase_x = if fill.page_origin {
-    0.0
-  } else {
-    pattern_origin(origin_x_pt, tile_size_pt)
-  };
+  let [phase_x, phase_y] = fill.origin_points().unwrap_or_else(|| {
+    if fill.page_origin {
+      [0.0, 0.0]
+    } else {
+      [origin_x_pt, origin_y_pt].map(|coordinate| pattern_origin(coordinate, tile_size_pt))
+    }
+  });
   // Layout coordinates are y-down, but PDF pattern matrices are expressed in
   // the parent stream's default y-up user space. This is the same boundary as
   // the page-root reflection and matches Office's fixed-output matrices.
-  let phase_y = page_height_pt
-    - if fill.page_origin {
-      0.0
-    } else {
-      pattern_origin(origin_y_pt, tile_size_pt)
-    };
+  let phase_y = page_height_pt - phase_y;
   let matrix = [scale, 0.0, 0.0, scale, phase_x, phase_y];
   if matrix.into_iter().any(|value| !value.is_finite()) {
     return Err(PdfError::Writer(

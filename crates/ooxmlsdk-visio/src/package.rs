@@ -119,13 +119,15 @@ pub fn add_style(package: &mut VisioPackage, id: u32, name: Option<&str>) -> Res
   write_drawing(package, &drawing)
 }
 
-/// Append a font face the `Character` `Font` cell can name by id.
+/// Append a font face the `Character` `Font` cell can name by id. The name is
+/// written as both `Name` and `NameU`; drawing files identify a font by `NameU`.
 pub fn add_face_name(package: &mut VisioPackage, id: u32, name: &str) -> Result<(), SdkError> {
   let mut drawing = read_drawing(package)?;
   let faces = drawing.face_names.get_or_insert_with(FaceNames::default);
   faces.face_name.push(FaceName {
-    id,
-    name: name.to_string(),
+    id: Some(id),
+    name: Some(name.to_string()),
+    name_u: Some(name.to_string()),
     ..Default::default()
   });
   write_drawing(package, &drawing)

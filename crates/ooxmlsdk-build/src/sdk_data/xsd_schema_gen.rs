@@ -95,6 +95,7 @@ pub(crate) fn gen_visio_schema(
   let mut schema = gen_open_xml_schema_from_xsd(&source, &cfg)?;
   schema.module_name = VISIO_MODULE_NAME.to_string();
   widen_visio_rel(&mut schema);
+  widen_visio_face_name(&mut schema);
   // `Comments` is also a child of the document, so the element binding is not
   // the part-root pass. The comments part still uses that element as its root.
   for schema_type in &mut schema.types {
@@ -160,6 +161,44 @@ fn widen_visio_rel(schema: &mut OpenXmlSchema) {
       property_comments: "Relationship identifier.".to_string(),
       ..Default::default()
     });
+  }
+}
+
+/// Drawing files name a font with `NameU` and omit `ID` and `Name`, as the
+/// `FaceName` reference page and `ms-vsdx.xsd` describe. `visio-main.xsd`
+/// requires `ID` and `Name` and has no `NameU`. Every name stays optional so
+/// that a drawing written with only `ID` and `Name` still opens.
+fn widen_visio_face_name(schema: &mut OpenXmlSchema) {
+  for schema_type in &mut schema.types {
+    if schema_type.class_name != "FaceName" {
+      continue;
+    }
+    for attribute in &mut schema_type.attributes {
+      if matches!(attribute.q_name.as_str(), ":ID" | ":Name") {
+        attribute
+          .validators
+          .retain(|validator| validator.name != "RequiredValidator");
+      }
+    }
+    for (q_name, property_name, property_comments) in [
+      (":NameU", "NameU", "Font name."),
+      (":Panos", "Panos", "Font panose signature."),
+    ] {
+      if schema_type
+        .attributes
+        .iter()
+        .any(|attribute| attribute.q_name == q_name)
+      {
+        continue;
+      }
+      schema_type.attributes.push(OpenXmlSchemaTypeAttribute {
+        q_name: q_name.to_string(),
+        property_name: property_name.to_string(),
+        r#type: "StringValue".to_string(),
+        property_comments: property_comments.to_string(),
+        ..Default::default()
+      });
+    }
   }
 }
 
@@ -1734,6 +1773,35 @@ mod tests {
                 .any(|validator| validator.name == "RequiredValidator")))
     );
     assert_eq!(before, schema_fingerprint(&schemas_dir));
+  }
+
+  #[test]
+  fn visio_face_name_accepts_name_u_without_id_or_name() {
+    let root = workspace_root();
+    let schema = gen_visio_schema(&root.join("data"), &[], &HashMap::new())
+      .expect("load visio schema")
+      .expect("visio-main.xsd is present");
+    let face_name = schema
+      .types
+      .iter()
+      .find(|schema_type| schema_type.class_name == "FaceName")
+      .expect("FaceName");
+
+    for q_name in [":ID", ":Name", ":NameU", ":Panos", ":Panose"] {
+      let matching = face_name
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.q_name == q_name)
+        .collect::<Vec<_>>();
+      assert_eq!(matching.len(), 1, "{q_name}");
+      assert!(
+        matching[0]
+          .validators
+          .iter()
+          .all(|validator| validator.name != "RequiredValidator"),
+        "{q_name}"
+      );
+    }
   }
 
   #[test]

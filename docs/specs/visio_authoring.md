@@ -210,9 +210,13 @@ assigns the next tab `IX`.
 
 ## Fonts and colors
 
-`FaceNames` stores a `FaceName` with `ID` and `Name`. `Colors` stores a
-`ColorEntry` with `IX` and `RGB`. `Character` `Font` can store the face id.
-This layer does not resolve the face to a theme font.
+`FaceNames` stores a `FaceName`. Drawing files identify it by `NameU`, as the
+[element reference](https://learn.microsoft.com/en-us/office/client-developer/visio/facename-element-facenames_type-complextypevisio-xml)
+and `ms-vsdx.xsd` describe, and omit the `ID` and `Name` that `visio-main.xsd`
+requires. The reader accepts either form. The writer stores `ID`, `Name`, and
+`NameU`. `Colors` stores a `ColorEntry` with `IX` and `RGB`. `Character` `Font`
+can store the face id or the font name. This layer does not resolve the face to
+a theme font.
 
 ## Tests
 

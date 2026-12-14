@@ -4,13 +4,10 @@ Visio package editing and stored ShapeSheet values for
 [`ooxmlsdk`](https://crates.io/crates/ooxmlsdk). The crate shares its typed XML
 and package model with the core SDK.
 
-**Status:** experimental workspace crate; publication is deferred. Existing
-authoring tests pass, but six real Apache POI VSDX/VSDM fixtures fail during
-import because the current font model requires `FaceName/@ID` and `@Name`
-instead of the files' `@NameU`. The
-[Microsoft element reference](https://learn.microsoft.com/en-us/office/client-developer/visio/facename-element-facenames_type-complextypevisio-xml)
-also specifies `NameU`. Resolve the Visio schema compatibility gaps before
-publishing this crate.
+**Status:** experimental workspace crate; publication is deferred. Six real
+Apache POI VSDX/VSDM fixtures open, accept a document edit, and reopen after
+saving. Attributes that the schema does not declare, such as `xml:space` on a
+part root, are not kept when that part is rewritten.
 
 ```rust,no_run
 use ooxmlsdk_visio::{Ids, minimal_drawing};

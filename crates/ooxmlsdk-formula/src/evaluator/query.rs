@@ -54,15 +54,24 @@ enum CriteriaOperand<'doc> {
   Text(Cow<'doc, str>),
   Empty,
   NonEmpty,
+  MissingOperand,
   Blank,
   Boolean(bool),
   Error(FormulaErrorValue),
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FieldCriteriaPlan<'doc> {
-  field: usize,
-  criteria: CriteriaPlan<'doc>,
+pub(crate) enum FieldCriteriaPlan<'doc> {
+  Field {
+    field: usize,
+    criteria: CriteriaPlan<'doc>,
+  },
+  Calculated {
+    sheet: SheetId,
+    cell: CellAddress,
+    program: Box<FormulaProgram>,
+    bindings: Vec<(String, usize)>,
+  },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -244,6 +253,28 @@ impl<'doc> QueryValueSource<'doc> {
     }
   }
 
+  fn reference_cell(
+    &self,
+    evaluator: &FormulaEvaluator<'_, 'doc>,
+    row: usize,
+    column: usize,
+  ) -> Option<(SheetId, CellAddress)> {
+    let QueryValueSourceKind::Reference(reference) = &self.kind else {
+      return None;
+    };
+    if row >= self.rows || column >= self.columns {
+      return None;
+    }
+    let range = reference.range;
+    Some((
+      evaluator.range_sheet(reference),
+      CellAddress {
+        row: range.start.row.min(range.end.row) + row as u32,
+        column: range.start.column.min(range.end.column) + column as u32,
+      },
+    ))
+  }
+
   pub(crate) fn value_at(
     &self,
     evaluator: &FormulaEvaluator<'_, 'doc>,
@@ -251,17 +282,8 @@ impl<'doc> QueryValueSource<'doc> {
     column: usize,
   ) -> Option<QueryCell<'doc>> {
     match &self.kind {
-      QueryValueSourceKind::Reference(reference) => {
-        if row >= self.rows || column >= self.columns {
-          return None;
-        }
-        let sheet = evaluator.range_sheet(reference);
-        let start_row = reference.range.start.row.min(reference.range.end.row);
-        let start_column = reference.range.start.column.min(reference.range.end.column);
-        let address = CellAddress {
-          row: start_row + row as u32,
-          column: start_column + column as u32,
-        };
+      QueryValueSourceKind::Reference(_) => {
+        let (sheet, address) = self.reference_cell(evaluator, row, column)?;
         let value = evaluator.book.query_cell_value(
           sheet,
           address,
@@ -305,6 +327,24 @@ impl<'doc> QueryValueSource<'doc> {
   }
 }
 
+// Plain Excel database criteria are prefixes. An explicit equality
+// operator requests a whole-cell match. Only a wildcard after '~' is
+// escaped here, so '~~' denotes two tildes in this grammar.
+fn database_pattern(text: &str, prefix: bool) -> String {
+  let mut out = String::with_capacity(text.len() + 1);
+  let mut chars = text.chars().peekable();
+  while let Some(c) = chars.next() {
+    if c == '~' && !matches!(chars.peek(), Some('*' | '?')) {
+      out.push('~');
+    }
+    out.push(c);
+  }
+  if prefix {
+    out.push('*');
+  }
+  out
+}
+
 impl<'doc> CriteriaPlan<'doc> {
   pub(crate) fn from_criterion(
     evaluator: &FormulaEvaluator<'_, 'doc>,
@@ -328,11 +368,22 @@ impl<'doc> CriteriaPlan<'doc> {
     let value = evaluator.first_value(value);
     if let FormulaValue::String(text) = value {
       let (op, operand) = parse_criteria_operator(text.as_ref());
+      let equality = matches!(op, QueryOp::Equal | QueryOp::NotEqual);
       let trimmed = operand.trim();
       let is_empty_criterion = operand.is_empty();
       let explicit_empty_operator = matches!(text.as_ref(), "=" | "<>");
-      let operand = if let Ok(number) =
-        parse_query_number_format(trimmed, evaluator.book.date_system)
+      let excel = evaluator.grammar.is_excel();
+      let excel_db = database && excel;
+      let operand = if excel_db && explicit_empty_operator {
+        CriteriaOperand::Blank
+      } else if excel
+        && let Some(value) =
+          crate::calc::text::parse_office_boolean(evaluator.book.ui_language.as_deref(), operand)
+      {
+        CriteriaOperand::Boolean(value)
+      } else if let Some(number) = parse_query_number_format(trimmed, evaluator.book.date_system)
+        .ok()
+        .or_else(|| criteria_percentage(trimmed, excel))
       {
         CriteriaOperand::Number {
           value: number,
@@ -340,30 +391,40 @@ impl<'doc> CriteriaPlan<'doc> {
         }
       } else if let Some(error) = criteria_error_value(trimmed) {
         CriteriaOperand::Error(error)
-      } else if !database && is_empty_criterion && matches!(op, QueryOp::Equal | QueryOp::NotEqual)
-      {
+      } else if !database && is_empty_criterion && equality {
         if op == QueryOp::Equal {
           CriteriaOperand::Empty
         } else {
           CriteriaOperand::NonEmpty
         }
+      } else if excel && is_empty_criterion && !equality {
+        // Bare <, >, <= and >= match nothing, even cells containing "".
+        CriteriaOperand::MissingOperand
+      } else if excel_db && equality {
+        CriteriaOperand::Text(Cow::Owned(database_pattern(
+          operand,
+          text.len() == operand.len(),
+        )))
       } else {
         CriteriaOperand::Text(Cow::Owned(operand.to_string()))
       };
-      let search_type = if matches!(operand, CriteriaOperand::Text(_)) {
-        if let CriteriaOperand::Text(pattern) = &operand {
-          detect_query_search_type(evaluator.book.formula_search_type, pattern)
-        } else {
-          QuerySearchType::Normal
+      // Excel orders the literal operand, including any stars and tildes.
+      // Wildcards only apply to equality and inequality tests.
+      let search_type = match &operand {
+        _ if excel && !equality => QuerySearchType::Normal,
+        CriteriaOperand::Text(pattern) if excel_db && pattern.contains(['*', '?', '~']) => {
+          QuerySearchType::Wildcard
         }
-      } else {
-        QuerySearchType::Normal
+        CriteriaOperand::Text(pattern) => {
+          detect_query_search_type(evaluator.book.formula_search_type, pattern)
+        }
+        _ => QuerySearchType::Normal,
       };
       Self {
         op,
         operand,
         search_type,
-        match_whole_cell: evaluator.book.formula_match_whole_cell,
+        match_whole_cell: excel_db || evaluator.book.formula_match_whole_cell,
         case_sensitive: false,
         match_empty: !database
           && ((op == QueryOp::Equal && is_empty_criterion)
@@ -424,7 +485,7 @@ impl<'doc> CriteriaPlan<'doc> {
       }));
     }
     if matches!(candidate, FormulaValue::Error(_)) {
-      return false;
+      return evaluator.grammar.is_excel() && self.op == QueryOp::NotEqual;
     }
     match &self.operand {
       CriteriaOperand::Empty | CriteriaOperand::NonEmpty => {
@@ -450,6 +511,7 @@ impl<'doc> CriteriaPlan<'doc> {
         self.matches_number(evaluator, candidate, *value, source_text)
       }
       CriteriaOperand::Text(pattern) => self.matches_text(evaluator, candidate, pattern),
+      CriteriaOperand::MissingOperand => false,
       CriteriaOperand::Blank => self.compare_ordering(Some(match candidate {
         FormulaValue::Blank => 0,
         _ => return matches!(self.op, QueryOp::NotEqual),
@@ -488,9 +550,11 @@ impl<'doc> CriteriaPlan<'doc> {
         return true;
       }
     }
-    let Some(candidate_number) =
-      criteria_candidate_number(candidate, matches!(self.op, QueryOp::Equal))
-    else {
+    let Some(candidate_number) = criteria_candidate_number(
+      candidate,
+      self.op == QueryOp::Equal,
+      evaluator.grammar.is_excel(),
+    ) else {
       if let Some(source_text) = source_text
         && let FormulaValue::String(candidate_text) = candidate
         && self.op == QueryOp::Equal
@@ -585,11 +649,95 @@ impl<'doc> CriteriaPlan<'doc> {
 
 impl<'doc> FieldCriteriaPlan<'doc> {
   pub(crate) fn new(field: usize, criteria: CriteriaPlan<'doc>) -> Self {
-    Self { field, criteria }
+    Self::Field { field, criteria }
   }
 }
 
 impl<'doc> DatabaseCriteriaPlan<'doc> {
+  pub(super) fn excel(
+    evaluator: &FormulaEvaluator<'_, 'doc>,
+    headers: &[FormulaValue<'doc>],
+    criteria: &QueryValueSource<'doc>,
+  ) -> Self {
+    let mut plan = Self::default();
+    let (rows, columns) = criteria.dimensions();
+    let fields: Vec<_> = (0..columns)
+      .map(|column| {
+        let label = criteria.value_at(evaluator, 0, column)?;
+        let name = evaluator.text(&label.value);
+        if name.is_empty() {
+          return None;
+        }
+        headers
+          .iter()
+          .position(|v| evaluator.text(v).eq_ignore_ascii_case(&name))
+      })
+      .collect();
+    'rows: for row in 1..rows {
+      let mut group = Vec::new();
+      for (column, field) in fields.iter().enumerate() {
+        let Some(cell) = criteria.value_at(evaluator, row, column) else {
+          continue;
+        };
+        let present = database_criterion_cell_present(&cell.value, cell.query_empty);
+        if let Some(field) = field {
+          if !present {
+            continue;
+          }
+          group.push(FieldCriteriaPlan::new(
+            *field,
+            CriteriaPlan::from_database_value(evaluator, &cell.value),
+          ));
+          continue;
+        }
+        // An unmatched or blank heading can introduce a row predicate.
+        // Parse it once, even if its ordinary worksheet value is #NAME?.
+        let Some((sheet, cell)) = criteria.reference_cell(evaluator, row, column) else {
+          continue 'rows;
+        };
+        let Some(formula) = evaluator.book.formulas.get(&(sheet, cell)) else {
+          if present {
+            continue 'rows;
+          }
+          continue;
+        };
+        let parsed = parse_formula(
+          sheet,
+          Cow::Borrowed(formula.text.as_ref()),
+          evaluator.grammar,
+        );
+        let Some(program) = parsed.program.filter(|_| parsed.unsupported.is_empty()) else {
+          continue 'rows;
+        };
+        let bindings = program
+          .nodes
+          .iter()
+          .filter_map(|node| {
+            let FormulaNodeKind::Reference(FormulaReference::Named(reference)) = &node.kind else {
+              return None;
+            };
+            if reference.scope != crate::program::FormulaNameScope::Workbook {
+              return None;
+            }
+            let name = program.symbols.get(reference.name)?;
+            let field = headers.iter().position(
+              |h| matches!(h,FormulaValue::String(label) if label.eq_ignore_ascii_case(name)),
+            )?;
+            Some((name.to_ascii_uppercase(), field))
+          })
+          .collect();
+        group.push(FieldCriteriaPlan::Calculated {
+          sheet,
+          cell,
+          program: Box::new(program),
+          bindings,
+        });
+      }
+      plan.push_group(group);
+    }
+    plan
+  }
+
   pub(crate) fn push_group(&mut self, group: Vec<FieldCriteriaPlan<'doc>>) {
     self.groups.push(group);
   }
@@ -605,14 +753,45 @@ impl<'doc> DatabaseCriteriaPlan<'doc> {
     row: usize,
   ) -> bool {
     self.groups.iter().any(|group| {
-      group.iter().all(|criteria| {
-        database
-          .value_at(evaluator, row, criteria.field)
-          .is_some_and(|cell| {
-            criteria
-              .criteria
-              .matches(evaluator, &cell.value, cell.query_empty)
-          })
+      group.iter().all(|criterion| match criterion {
+        FieldCriteriaPlan::Field { field, criteria } => database
+          .value_at(evaluator, row, *field)
+          .is_some_and(|cell| criteria.matches(evaluator, &cell.value, cell.query_empty)),
+        FieldCriteriaPlan::Calculated {
+          sheet,
+          cell,
+          program,
+          bindings,
+        } => {
+          if evaluator.call_depth >= super::lambda::MAX_CALL_DEPTH
+            || (evaluator.current_sheet == *sheet && evaluator.current_cell == Some(*cell))
+          {
+            return false;
+          }
+          let mut scoped = evaluator.with_current_sheet(*sheet);
+          scoped.current_cell = Some(*cell);
+          scoped.call_depth += 1;
+          for (name, field) in bindings {
+            if let Some(value) = database.value_at(evaluator, row, *field) {
+              scoped
+                .locals
+                .insert(name.clone(), EvalOperand::Value(value.value));
+            }
+          }
+          // Relative A1 references advance one row per record. Absolute
+          // coordinates stay fixed, including references outside the table.
+          let mut program = Cow::Borrowed(program.as_ref());
+          if row > 1 && program.has_relative_cell_references() {
+            program
+              .to_mut()
+              .offset_defined_name_references(CellAddress {
+                row: (row - 1) as u32,
+                column: 0,
+              });
+          }
+          evaluate_program_with_context(&program, None, &scoped)
+            .is_some_and(|value| scoped.truthy(&value))
+        }
       })
     })
   }
@@ -995,17 +1174,30 @@ pub(crate) fn query_candidate_number(value: &FormulaValue<'_>, query_empty: bool
   }
 }
 
-fn criteria_candidate_text_number(value: &FormulaValue<'_>) -> Option<f64> {
-  let FormulaValue::String(text) = value else {
+// Criteria accept one percent sign. Unlike a worksheet expression,
+// "3%%" is a text pattern. Equality also coerces percentage text in cells.
+fn criteria_percentage(text: &str, excel: bool) -> Option<f64> {
+  if !excel {
     return None;
-  };
-  text.trim().parse::<f64>().ok()
+  }
+  let number = text.strip_suffix('%')?.trim_end().parse::<f64>().ok()?;
+  number.is_finite().then_some(number / 100.0)
 }
 
-fn criteria_candidate_number(value: &FormulaValue<'_>, parse_text: bool) -> Option<f64> {
+fn criteria_candidate_number(
+  value: &FormulaValue<'_>,
+  parse_text: bool,
+  excel: bool,
+) -> Option<f64> {
   match value {
     FormulaValue::Number(value) => Some(*value),
-    FormulaValue::String(_) if parse_text => criteria_candidate_text_number(value),
+    FormulaValue::String(text) if parse_text => {
+      let text = text.trim();
+      text
+        .parse::<f64>()
+        .ok()
+        .or_else(|| criteria_percentage(text, excel))
+    }
     _ => None,
   }
 }
@@ -1022,6 +1214,7 @@ fn criteria_error_value(value: &str) -> Option<FormulaErrorValue> {
     "#GETTING_DATA" => Some(FormulaErrorValue::GettingData),
     "#SPILL!" => Some(FormulaErrorValue::Spill),
     "#CALC!" => Some(FormulaErrorValue::Calc),
+    "#BLOCKED!" => Some(FormulaErrorValue::Blocked),
     "#ERROR!" => Some(FormulaErrorValue::Error),
     "#N/IMPL!" => Some(FormulaErrorValue::NotImplemented),
     "#CIRC!" => Some(FormulaErrorValue::CircularReference),
@@ -1065,6 +1258,7 @@ fn formula_error_comparison_code(value: FormulaErrorValue) -> i32 {
     FormulaErrorValue::GettingData => 43,
     FormulaErrorValue::Spill => 44,
     FormulaErrorValue::Calc => 45,
+    FormulaErrorValue::Blocked => 47,
     FormulaErrorValue::Error => i32::MAX,
     FormulaErrorValue::NotImplemented => i32::MAX,
     FormulaErrorValue::CircularReference => 522,

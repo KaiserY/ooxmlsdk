@@ -54,6 +54,7 @@ pub enum FormulaErrorValue {
   GettingData,
   Spill,
   Calc,
+  Blocked,
   Error,
   NotImplemented,
   CircularReference,
@@ -79,6 +80,50 @@ pub enum FormulaErrorValue {
   MatrixSize,
   BadArrayContent,
   LinkFormulaNeedingCheck,
+}
+
+impl FormulaErrorValue {
+  /// Canonical spelling before any display language substitution.
+  pub const fn literal(self) -> &'static str {
+    match self {
+      Self::Null => "#NULL!",
+      Self::Div0 => "#DIV/0!",
+      Self::Value => "#VALUE!",
+      Self::Ref => "#REF!",
+      Self::Name => "#NAME?",
+      Self::Num => "#NUM!",
+      Self::NA => "#N/A",
+      Self::GettingData => "#GETTING_DATA",
+      Self::Spill => "#SPILL!",
+      Self::Calc => "#CALC!",
+      Self::Blocked => "#BLOCKED!",
+      Self::Error => "#ERROR!",
+      Self::NotImplemented => "#N/IMPL!",
+      Self::CircularReference => "#CIRC!",
+      Self::IllegalChar => "Err:501",
+      Self::IllegalArgument => "Err:502",
+      Self::IllegalParameter => "Err:504",
+      Self::Pair => "Err:507",
+      Self::PairExpected => "Err:508",
+      Self::OperatorExpected => "Err:509",
+      Self::VariableExpected => "Err:510",
+      Self::Parameter => "Err:511",
+      Self::CodeOverflow => "Err:512",
+      Self::StringOverflow => "Err:513",
+      Self::StackOverflow => "Err:514",
+      Self::InvalidVariable => "Err:516",
+      Self::InvalidOpcode => "Err:517",
+      Self::InvalidStackValue => "Err:518",
+      Self::InvalidToken => "Err:520",
+      Self::NoConvergence => "Err:523",
+      Self::NoAddin => "Err:530",
+      Self::NoMacro => "Err:531",
+      Self::NestedArray => "Err:533",
+      Self::MatrixSize => "Err:538",
+      Self::BadArrayContent => "Err:539",
+      Self::LinkFormulaNeedingCheck => "Err:540",
+    }
+  }
 }
 
 #[derive(Clone, Debug, PartialEq)]

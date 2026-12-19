@@ -7,6 +7,7 @@ mod drawing;
 mod formula;
 mod icon_set;
 mod import;
+mod legacy;
 mod mdx_number_format;
 mod model;
 pub(crate) mod object_resources;
@@ -37,6 +38,8 @@ use crate::error::Result;
 use crate::options::LayoutOptions;
 
 use import::ExcelImport;
+
+pub use legacy::{layout_binary_workbook, try_layout_excel_flat};
 
 pub(crate) use display::{
   common_transform_from_affine, parse_vml_opacity, parse_vml_ratio,

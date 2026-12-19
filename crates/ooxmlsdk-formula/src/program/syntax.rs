@@ -228,11 +228,7 @@ impl<'p> ProgramSyntaxParser<'p> {
         }
         parser::LexTokenKind::Error(error) => {
           self.tokens.advance();
-          return Some(
-            self
-              .builder
-              .error(crate::code::formula_error_from_lex(error)),
-          );
+          return Some(self.builder.error(error));
         }
         _ => {}
       }
@@ -1053,9 +1049,7 @@ fn lower_parser_word(
     .get(body_start + span.start..body_start + span.end)?;
   match kind {
     parser::SemanticWordKind::Boolean(value) => Some(builder.boolean(value)),
-    parser::SemanticWordKind::Error(value) => {
-      Some(builder.error(crate::code::formula_error_from_lex(value)))
-    }
+    parser::SemanticWordKind::Error(value) => Some(builder.error(value)),
     parser::SemanticWordKind::ReferenceCandidate => {
       // Excel parameter/eta storage names are identifiers. In particular,
       // _xlpm.x is not Calc's sheet-qualified whole column named x.

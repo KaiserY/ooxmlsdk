@@ -246,30 +246,57 @@ pub fn spreadsheet_wide_month_name(locale: &Locale, month: u8) -> Option<&'stati
   }
 }
 
+/// Shared Windows language IDs used by Office run properties and number formats
+/// (MS-LCID §2.2). Leave unrecognized IDs to the caller's locale fallback.
+pub fn windows_language_tag(lid: u16) -> Option<&'static str> {
+  Some(match lid {
+    0x0401 => "ar-SA",
+    0x0404 => "zh-TW",
+    0x0407 => "de-DE",
+    0x0408 => "el-GR",
+    0x0409 => "en-US",
+    0x040c => "fr-FR",
+    0x040d => "he-IL",
+    0x040e => "hu-HU",
+    0x0410 => "it-IT",
+    0x0411 => "ja-JP",
+    0x0412 => "ko-KR",
+    0x0413 => "nl-NL",
+    0x0415 => "pl-PL",
+    0x0416 => "pt-BR",
+    0x0419 => "ru-RU",
+    0x041e => "th-TH",
+    0x041f => "tr-TR",
+    0x0420 => "ur-PK",
+    0x0429 => "fa-IR",
+    0x0801 => "ar-IQ",
+    0x0804 => "zh-CN",
+    0x0809 => "en-GB",
+    0x080a => "es-MX",
+    0x080c => "fr-BE",
+    0x0813 => "nl-BE",
+    0x0816 => "pt-PT",
+    0x0c01 => "ar-EG",
+    0x0c04 => "zh-HK",
+    0x0c09 => "en-AU",
+    0x0c0a => "es-ES",
+    0x0c0c => "fr-CA",
+    0x1004 => "zh-SG",
+    0x100c => "fr-CH",
+    0x1404 => "zh-MO",
+    0x1c1a => "sr-Cyrl-BA",
+    _ => return None,
+  })
+}
+
 /// Resolve the explicit locale in a legacy hexadecimal LCID or a culture tag.
 pub fn spreadsheet_format_locale(culture: &str) -> Option<Locale> {
   let culture = culture.trim();
   let culture = culture.split_once(',').map_or(culture, |(tag, _)| tag);
-  let tag = match u32::from_str_radix(culture, 16).map(|code| code as u16) {
-    Ok(0x0404) => "zh-TW",
-    Ok(0x0407) => "de-DE",
-    Ok(0x0409) => "en-US",
-    Ok(0x040c) => "fr-FR",
-    Ok(0x040e) => "hu-HU",
-    Ok(0x0410) => "it-IT",
-    Ok(0x0411) => "ja-JP",
-    Ok(0x0412) => "ko-KR",
-    Ok(0x0415) => "pl-PL",
-    Ok(0x0416) => "pt-BR",
-    Ok(0x0419) => "ru-RU",
-    Ok(0x0804) => "zh-CN",
-    Ok(0x0809) => "en-GB",
-    Ok(0x0816) => "pt-PT",
-    Ok(0x0c09) => "en-AU",
-    Ok(0x0c0a) => "es-ES",
-    Ok(0x1c1a) => "sr-Cyrl-BA",
-    _ => culture,
-  };
+  let tag = u32::from_str_radix(culture, 16)
+    .ok()
+    .and_then(|code| windows_language_tag(code as u16))
+    .unwrap_or(culture);
   let mut locale = tag.replace('_', "-").parse::<Locale>().ok()?;
   LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
   Some(locale)

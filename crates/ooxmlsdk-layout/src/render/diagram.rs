@@ -5711,7 +5711,11 @@ fn diagram_layout_preset_geometry(shape: &dgm::Shape) -> Option<Box<a::PresetGeo
     shape_guide: adjustments
       .into_iter()
       .filter_map(|adjustment| {
-        drawingml_preset_data::diagram_adjustment(preset, adjustment.index as usize, adjustment.val)
+        drawingml_preset_data::normalized_adjustment(
+          preset,
+          adjustment.index as usize,
+          adjustment.val,
+        )
       })
       .collect(),
   });
@@ -8272,7 +8276,7 @@ fn block_connector_geometry(
             .into_iter()
             .enumerate()
             .filter_map(|(i, value)| {
-              drawingml_preset_data::diagram_adjustment(preset, i + 1, f64::from(value))
+              drawingml_preset_data::normalized_adjustment(preset, i + 1, f64::from(value))
             })
             .collect(),
         }

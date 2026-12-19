@@ -45,6 +45,27 @@ pub fn combination_count(
   )
 }
 
+pub(crate) fn excel_combina(
+  count: f64,
+  chosen: f64,
+  log_gamma: impl Fn(f64) -> f64,
+) -> Option<f64> {
+  // Excel tests for the empty selection before validating the signs.
+  // With repetition, the upper bound applies to n + k - 1, not n.
+  if count.trunc() == 0.0 && chosen.trunc() == 0.0 {
+    return Some(1.0);
+  }
+  let count = count.floor();
+  let chosen = chosen.floor();
+  if count < 1.0 || chosen < 0.0 {
+    return None;
+  }
+  if chosen == 0.0 || count == 1.0 {
+    return Some(1.0);
+  }
+  combination_count(count + chosen - 1.0, chosen, false, log_gamma).filter(|n| n.is_finite())
+}
+
 pub fn permutation_count(count: f64, chosen: f64, log_gamma: impl Fn(f64) -> f64) -> Option<f64> {
   if count < 0.0 || chosen < 0.0 || chosen > count {
     return None;

@@ -480,6 +480,12 @@ impl<'a> EntropyBits<'a> {
   }
 
   fn read_byte(&mut self) -> Option<u8> {
+    // IJG jdhuff.c pads the unfinished MCU with zero bits when the scan
+    // ends early. Only an explicit EOI may supply padding here. A missing
+    // byte or an unexpected restart marker still fails the scan.
+    if self.pending_marker == Some(0xd9) {
+      return Some(0);
+    }
     let byte = *self.data.get(self.offset)?;
     self.offset += 1;
     if byte != 0xff {
@@ -494,7 +500,7 @@ impl<'a> EntropyBits<'a> {
       Some(0xff)
     } else {
       self.pending_marker = Some(marker);
-      None
+      (marker == 0xd9).then_some(0)
     }
   }
 
@@ -533,6 +539,9 @@ fn decode_coefficients(jpeg: &mut ParsedJpeg<'_>) -> Option<()> {
   let mut restart = 0_u8;
 
   for mcu_index in 0..total_mcus {
+    // After finishing the interrupted MCU, the remaining coefficient
+    // blocks are all zero (neutral 128 in every component).
+    let neutral = bits.pending_marker == Some(0xd9);
     let mcu_x = mcu_index % jpeg.frame.mcu_columns;
     let mcu_y = mcu_index / jpeg.frame.mcu_columns;
     for entry in &jpeg.scan {
@@ -540,15 +549,19 @@ fn decode_coefficients(jpeg: &mut ParsedJpeg<'_>) -> Option<()> {
       let vertical_sampling = jpeg.frame.components[entry.component].vertical_sampling;
       for vertical in 0..vertical_sampling {
         for horizontal in 0..horizontal_sampling {
-          let coefficients = decode_block(
-            &mut bits,
-            jpeg.dc_tables[entry.dc_table].as_ref()?,
-            jpeg.ac_tables[entry.ac_table].as_ref()?,
-            &mut dc_predictors[entry.component],
-          )?;
           let component = &mut jpeg.frame.components[entry.component];
-          let quantization = jpeg.quantization_tables[component.quantization_table].as_ref()?;
-          let samples = idct_islow(&coefficients, quantization);
+          let samples = if neutral {
+            [128; 64]
+          } else {
+            let coefficients = decode_block(
+              &mut bits,
+              jpeg.dc_tables[entry.dc_table].as_ref()?,
+              jpeg.ac_tables[entry.ac_table].as_ref()?,
+              &mut dc_predictors[entry.component],
+            )?;
+            let quantization = jpeg.quantization_tables[component.quantization_table].as_ref()?;
+            idct_islow(&coefficients, quantization)
+          };
           let block_x = mcu_x
             .checked_mul(horizontal_sampling)?
             .checked_add(horizontal)?;
@@ -560,6 +573,9 @@ fn decode_coefficients(jpeg: &mut ParsedJpeg<'_>) -> Option<()> {
       }
     }
 
+    if bits.pending_marker == Some(0xd9) && (mcu_index == 0 || jpeg.restart_interval > 0) {
+      return None;
+    }
     if jpeg.restart_interval > 0
       && (mcu_index + 1) % jpeg.restart_interval == 0
       && mcu_index + 1 < total_mcus
@@ -585,7 +601,8 @@ fn decode_block(
   }
   let difference = receive_extend(bits, dc_length)?;
   *dc_predictor = dc_predictor.checked_add(difference)?;
-  coefficients[0] = i16::try_from(*dc_predictor).ok()?;
+  // IJG stores the predictor in a signed 16-bit JCOEF even for damaged DC runs.
+  coefficients[0] = *dc_predictor as i16;
 
   let mut zigzag = 1_usize;
   while zigzag < 64 {
@@ -603,10 +620,10 @@ fn decode_block(
       continue;
     }
     zigzag = zigzag.checked_add(run)?;
-    if zigzag >= 64 || length > 16 {
-      return None;
-    }
-    coefficients[ZIGZAG_TO_NATURAL[zigzag]] = i16::try_from(receive_extend(bits, length)?).ok()?;
+    // jpeg_natural_order repeats the last slot for all 15 possible AC
+    // overruns. Consume the value so the next block starts at the right bit.
+    coefficients[ZIGZAG_TO_NATURAL[zigzag.min(63)]] =
+      i16::try_from(receive_extend(bits, length)?).ok()?;
     zigzag += 1;
   }
   Some(coefficients)
@@ -665,14 +682,27 @@ fn idct_islow(coefficients: &[i16; 64], quantization: &[u16; 64]) -> [u8; 64] {
   const FIX_2_562915447: i64 = 20_995;
   const FIX_3_072711026: i64 = 25_172;
 
-  let dequantize = |index: usize| i64::from(coefficients[index]) * i64::from(quantization[index]);
+  // Match libjpeg-turbo's x86 accurate integer IDCT for out-of-range
+  // samples. Products and butterfly inputs use signed word lanes. The
+  // column pass packs with saturation except for its all-AC-zero shortcut.
+  let dequantize =
+    |index: usize| i64::from(coefficients[index].wrapping_mul(quantization[index] as i16));
+  let word = |value: i64| i64::from(value as i16);
+  let pack = |value: i64| value.clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+  let pass2_offset = (128_i64 << PASS2_BITS) + (1_i64 << (PASS2_BITS - 1));
+  let horizontal_only = coefficients[8..].iter().all(|&value| value == 0);
+  if horizontal_only && coefficients[1..8].iter().all(|&value| value == 0) {
+    let dc = word(dequantize(0) << PASS1_BITS);
+    return [((dc + pass2_offset) >> PASS2_BITS).clamp(0, 255) as u8; 64];
+  }
   let mut workspace = [0_i64; 64];
 
   // Column pass. This follows `jpeg_idct_islow` without algebraic
   // reassociation so every fixed-point rounding boundary stays visible.
   for column in 0..8 {
-    if (1..8).all(|row| coefficients[row * 8 + column] == 0) {
+    if horizontal_only || (1..8).all(|row| coefficients[row * 8 + column] == 0) {
       let dc = dequantize(column) << PASS1_BITS;
+      let dc = if horizontal_only { word(dc) } else { dc };
       for row in 0..8 {
         workspace[row * 8 + column] = dc;
       }
@@ -681,11 +711,9 @@ fn idct_islow(coefficients: &[i16; 64], quantization: &[u16; 64]) -> [u8; 64] {
 
     let mut z2 = dequantize(column);
     let mut z3 = dequantize(4 * 8 + column);
-    z2 <<= CONST_BITS;
-    z3 <<= CONST_BITS;
-    z2 += 1_i64 << (CONST_BITS - PASS1_BITS - 1);
-    let mut tmp0 = z2 + z3;
-    let mut tmp1 = z2 - z3;
+    let rounding = 1_i64 << (CONST_BITS - PASS1_BITS - 1);
+    let mut tmp0 = (word(z2 + z3) << CONST_BITS) + rounding;
+    let mut tmp1 = (word(z2 - z3) << CONST_BITS) + rounding;
 
     z2 = dequantize(2 * 8 + column);
     z3 = dequantize(6 * 8 + column);
@@ -724,25 +752,23 @@ fn idct_islow(coefficients: &[i16; 64], quantization: &[u16; 64]) -> [u8; 64] {
     workspace[4 * 8 + column] = (tmp13 - tmp0) >> shift;
   }
 
+  let workspace = workspace.map(pack);
   let mut output = [0_u8; 64];
-  let pass2_offset = (128_i64 << PASS2_BITS) + (1_i64 << (PASS2_BITS - 1));
   for row in 0..8 {
     let base = row * 8;
-    let mut z2 = workspace[base] + pass2_offset;
+    let mut z2 = workspace[base];
     if workspace[base + 1..base + 8]
       .iter()
       .all(|&value| value == 0)
     {
-      let sample = z2 >> PASS2_BITS;
+      let sample = (z2 + pass2_offset) >> PASS2_BITS;
       output[base..base + 8].fill(sample.clamp(0, 255) as u8);
       continue;
     }
 
     let mut z3 = workspace[base + 4];
-    z2 <<= CONST_BITS;
-    z3 <<= CONST_BITS;
-    let mut tmp0 = z2 + z3;
-    let mut tmp1 = z2 - z3;
+    let mut tmp0 = (word(z2 + z3) + pass2_offset) << CONST_BITS;
+    let mut tmp1 = (word(z2 - z3) + pass2_offset) << CONST_BITS;
     z2 = workspace[base + 2];
     z3 = workspace[base + 6];
     let mut z1 = (z2 + z3) * FIX_0_541196100;
@@ -991,6 +1017,21 @@ mod tests {
     assert_eq!(idct_islow(&coefficients, &quantization), [129; 64]);
     coefficients[0] = -8;
     assert_eq!(idct_islow(&coefficients, &quantization), [127; 64]);
+  }
+
+  #[test]
+  fn damaged_ac_run_consumes_its_value_before_the_next_block() {
+    let mut counts = [0; 16];
+    counts[0] = 1;
+    let dc = HuffmanTable::new(counts, &[0]).unwrap();
+    counts[0] = 2;
+    let ac = HuffmanTable::new(counts, &[0xf0, 0xf1]).unwrap();
+    // DC zero, three runs of 16 zeros, then 15 zeros and +1 overshoot
+    // the block. The next two bits still belong to the next block.
+    let mut bits = EntropyBits::new(&[0b0000_1110]);
+    let block = decode_block(&mut bits, &dc, &ac, &mut 0).unwrap();
+    assert_eq!(block[63], 1);
+    assert_eq!(bits.read_bits(2), Some(2));
   }
 
   #[test]

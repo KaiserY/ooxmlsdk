@@ -4,77 +4,7 @@ use std::sync::Arc;
 use icu_locale::fallback::LocaleFallbacker;
 use icu_locale::{DataLocale, Locale, LocaleCanonicalizer, LocaleDirectionality, LocaleExpander};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OfficeNumberSeparators {
-  pub decimal: char,
-  pub grouping: char,
-}
-
-impl Default for OfficeNumberSeparators {
-  fn default() -> Self {
-    Self {
-      decimal: '.',
-      grouping: ',',
-    }
-  }
-}
-
-impl OfficeNumberSeparators {
-  fn for_format_locale(locale: Option<&str>) -> Self {
-    use icu_decimal::{DecimalFormatter, input::Decimal, parts};
-    use std::fmt;
-    use writeable::{Part, PartsWrite, Writeable};
-
-    // Consume ICU's annotated symbols, independently of its digit shapes,
-    // signs and grouping sizes. This happens once at document import; text
-    // measurement retains its existing per-layout width cache.
-    struct Symbols {
-      value: OfficeNumberSeparators,
-      part: Option<Part>,
-    }
-    impl fmt::Write for Symbols {
-      fn write_str(&mut self, text: &str) -> fmt::Result {
-        if let Some(character) = text.chars().next() {
-          match self.part {
-            Some(parts::DECIMAL) => self.value.decimal = character,
-            Some(parts::GROUP) => self.value.grouping = character,
-            _ => {}
-          }
-        }
-        Ok(())
-      }
-    }
-    impl PartsWrite for Symbols {
-      type SubPartsWrite = Self;
-
-      fn with_part(
-        &mut self,
-        part: Part,
-        mut write: impl FnMut(&mut Self) -> fmt::Result,
-      ) -> fmt::Result {
-        let previous = self.part.replace(part);
-        let result = write(self);
-        self.part = previous;
-        result
-      }
-    }
-
-    let Some(locale) = locale.and_then(canonical_locale) else {
-      return Self::default();
-    };
-    let Ok(formatter) = DecimalFormatter::try_new(locale.into(), Default::default()) else {
-      return Self::default();
-    };
-    let mut number = Decimal::from(1234567);
-    number.multiply_pow10(-1);
-    let mut symbols = Symbols {
-      value: Self::default(),
-      part: None,
-    };
-    let _ = formatter.format(&number).write_to_parts(&mut symbols);
-    symbols.value
-  }
-}
+pub(crate) use ooxmlsdk_formula::calc::number_format::NumberSeparators as OfficeNumberSeparators;
 
 /// The locale dimensions needed while reproducing application output.
 ///
@@ -123,7 +53,7 @@ impl OfficeLocaleContext {
   pub(crate) fn number_separators(&self) -> OfficeNumberSeparators {
     // Word decimal tabs follow the system's number format, not w:lang or
     // w:decimalSymbol (the latter belongs to field-code evaluation).
-    OfficeNumberSeparators::for_format_locale(self.format_locale())
+    OfficeNumberSeparators::for_locale(self.format_locale().and_then(canonical_locale))
   }
 
   pub(crate) fn default_document_language(&self) -> Option<&str> {
@@ -346,6 +276,8 @@ pub(crate) fn office_spreadsheet_error_text<'a>(
   // In particular, es-MX prints #N¡NUM! and fr-CA keeps #GETTING_DATA.
   // Do not infer another regional resource pack from the language alone.
   match (locale.id.to_string().as_str(), error) {
+    ("de-DE", "#BLOCKED!") => "#BLOCKIERT!",
+    ("es-MX", "#BLOCKED!") => "#¡BLOQUEADO!",
     ("de-DE", "#VALUE!") => "#WERT!",
     ("de-DE", "#REF!") => "#BEZUG!",
     ("de-DE", "#NUM!") => "#ZAHL!",
@@ -450,6 +382,21 @@ pub(crate) fn office_chart_trendline_legend_title(
 pub struct OfficeMissingLinkedImageResource {
   pub text: &'static str,
   pub font_family: &'static str,
+}
+
+pub(crate) fn excel_missing_linked_image_resource(
+  ui_language: Option<&str>,
+) -> OfficeMissingLinkedImageResource {
+  if ui_language
+    .and_then(canonical_locale)
+    .is_some_and(|locale| locale.id.language.as_str() == "ja")
+  {
+    return OfficeMissingLinkedImageResource {
+      text: "リンクされたイメージを表示できません。ファイルが移動または削除されたか、名前が変更された可能性があります。リンクに正しいファイル名と場所が指定されていることを確認してください。",
+      font_family: "MS Mincho",
+    };
+  }
+  office_missing_linked_image_resource(ui_language)
 }
 
 #[doc(hidden)]

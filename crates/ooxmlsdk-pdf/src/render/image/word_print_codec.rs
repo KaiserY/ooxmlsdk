@@ -16,13 +16,16 @@ pub(super) enum Selection {
   JpegTrial { limit: usize },
 }
 
+pub(super) fn below_trial_size((width, height): (u32, u32)) -> bool {
+  u64::from(width) * u64::from(height) < (64 * 1024_u64).div_ceil(3)
+}
+
 pub(super) fn select(image: &RgbaImage) -> Selection {
   // The photographic shortcut precedes the 64 KiB small-bitmap check.
   if photographic_score(image) >= 0.5 {
     return Selection::Jpeg;
   }
-  let raw_bytes = u64::from(image.width()) * u64::from(image.height()) * 3;
-  if raw_bytes < 64 * 1024 {
+  if below_trial_size(image.dimensions()) {
     return Selection::Lossless;
   }
   let Some(estimated) = estimated_lossless_size(image) else {
@@ -150,13 +153,13 @@ pub(super) fn estimated_lossless_size(image: &RgbaImage) -> Option<usize> {
 /// established; in particular this is not a blanket TIFF-lossless exception.
 pub(super) fn trial_metadata_size(data: &[u8], format: RasterImageFormat) -> Option<usize> {
   match format {
-    RasterImageFormat::Png => png_trial_metadata_size(data),
+    RasterImageFormat::Png => png_trial_metadata_size(data, false),
     RasterImageFormat::Tiff => tiff_trial_metadata_size(data),
     _ => None,
   }
 }
 
-fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
+pub(super) fn png_trial_metadata_size(data: &[u8], extended_properties: bool) -> Option<usize> {
   if data.get(..8)? != b"\x89PNG\r\n\x1a\n" {
     return None;
   }
@@ -164,6 +167,8 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
   let mut compatible_header = false;
   let mut gamma = false;
   let mut srgb = false;
+  let mut chromaticities = false;
+  let mut timestamp = false;
   loop {
     let header = data.get(position..position.checked_add(8)?)?;
     let length = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
@@ -172,7 +177,7 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
     match &header[4..8] {
       b"IHDR"
         if length == 13
-          && ((chunk[16] == 8 && matches!(chunk[17], 0 | 2))
+          && ((chunk[16] == 8 && matches!(chunk[17], 0 | 2 | 6))
             || (matches!(chunk[16], 1 | 2 | 4 | 8) && chunk[17] == 3)) =>
       {
         compatible_header = true;
@@ -186,6 +191,11 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
       b"bKGD" if matches!(length, 1 | 2 | 6) => {}
       b"IDAT" => {}
       b"pHYs" if length == 9 => {}
+      // Word Screen and PowerPoint Print keep the PNG white point and primaries
+      // as two IFD entries with eight rational values. DateTime adds one
+      // entry and a 20-byte string. Neither property changes the RGB plane.
+      b"cHRM" if extended_properties && length == 32 => chromaticities = true,
+      b"tIME" if extended_properties && length == 7 => timestamp = true,
       b"gAMA" if length == 4 => gamma = true,
       b"sRGB" if length == 1 && chunk[8] <= 3 => srgb = true,
       // GDI+ supplies pixel-unit and X/Y density properties even when pHYs is
@@ -195,7 +205,12 @@ fn png_trial_metadata_size(data: &[u8]) -> Option<usize> {
         // GDI+ also synthesizes that gamma property from sRGB alone; the
         // rendering-intent byte adds one further inline IFD entry. Native
         // PNG/property/JPEG trials therefore cost60/80/92, not60/80/72.
-        return Some(60 + usize::from(gamma || srgb) * 20 + usize::from(srgb) * 12);
+        return Some(
+          60 + usize::from(gamma || srgb) * 20
+            + usize::from(srgb) * 12
+            + usize::from(chromaticities) * (2 * 12 + 8 * 8)
+            + usize::from(timestamp) * (12 + 20),
+        );
       }
       [ancillary, private, ..]
         if ancillary.is_ascii_lowercase() && private.is_ascii_lowercase() => {}
@@ -360,6 +375,45 @@ mod tests {
         assert_eq!(pixels.rgb.as_slice(), source.as_raw().as_slice());
         assert!(!actual.direct().interpolate);
       }
+    }
+  }
+
+  #[test]
+  fn word_screen_png_counts_chromaticity_and_time_properties_once() {
+    for (chroma, time, expected) in [
+      (false, false, 92),
+      (true, false, 180),
+      (false, true, 124),
+      (true, true, 212),
+    ] {
+      let mut data = Vec::new();
+      {
+        let mut encoder = png::Encoder::new(&mut data, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+        let mut writer = encoder.write_header().unwrap();
+        if chroma {
+          let values = [31270_u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+          let bytes: Vec<_> = values.into_iter().flat_map(u32::to_be_bytes).collect();
+          writer
+            .write_chunk(png::chunk::ChunkType(*b"cHRM"), &bytes)
+            .unwrap();
+        }
+        if time {
+          writer
+            .write_chunk(
+              png::chunk::ChunkType(*b"tIME"),
+              &[7, 234, 11, 4, 12, 57, 33],
+            )
+            .unwrap();
+        }
+        writer.write_image_data(&[17, 45, 82, 255]).unwrap();
+      }
+      assert_eq!(png_trial_metadata_size(&data, true), Some(expected));
+      assert_eq!(
+        trial_metadata_size(&data, RasterImageFormat::Png),
+        (!chroma && !time).then_some(92)
+      );
     }
   }
 

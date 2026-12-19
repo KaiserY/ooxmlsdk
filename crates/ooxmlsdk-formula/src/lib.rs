@@ -18,6 +18,7 @@ pub use address::*;
 pub use cube::{LocalCube, LocalCubeColumn, LocalCubeSum, LocalCubeTable};
 pub use dependency::*;
 pub use error::{FormulaError, Result};
+pub use function::excel_future_function_name;
 pub use model::*;
 pub use provider::*;
 pub use value::*;

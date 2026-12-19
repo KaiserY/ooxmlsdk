@@ -153,9 +153,7 @@ fn display_signature(name: &str) -> Option<DisplaySignature> {
   let upper = name.to_ascii_uppercase();
   if upper.starts_with("_XLFN.")
     && !matches!(upper.as_str(), "_XLFN.SINGLE" | "_XLFN.ANCHORARRAY")
-    && !include_str!("excel_future_function_names.txt")
-      .split_ascii_whitespace()
-      .any(|known| known == upper)
+    && crate::excel_future_function_name(&upper).is_none()
   {
     return None;
   }

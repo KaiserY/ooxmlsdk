@@ -1297,6 +1297,7 @@ pub(crate) struct Static3dProjection {
   model_translation_pt: [f32; 2],
   viewport_scale_x: f32,
   viewport_scale_y: f32,
+  model_to_page_scale: f32,
   viewport_translation_x_px: f32,
   viewport_translation_y_px: f32,
   silhouette_translation_x_px: f32,
@@ -1430,6 +1431,13 @@ impl Static3dProjection {
   pub(crate) fn with_viewport_scale(mut self, x: f32, y: f32) -> Self {
     self.viewport_scale_x = x;
     self.viewport_scale_y = y;
+    self
+  }
+
+  /// The sheet passes paths in printed points and depth in model points.
+  /// Undo that unit difference when taking the inverse transpose for light.
+  pub(crate) fn with_model_to_page_scale(mut self, scale: f32) -> Self {
+    self.model_to_page_scale = scale;
     self
   }
 
@@ -1618,6 +1626,7 @@ pub(crate) fn camera_projection(
     model_translation_pt: [0.0; 2],
     viewport_scale_x: 1.0,
     viewport_scale_y: 1.0,
+    model_to_page_scale: 1.0,
     viewport_translation_x_px: 0.0,
     viewport_translation_y_px: 0.0,
     silhouette_translation_x_px: 0.0,
@@ -2283,6 +2292,17 @@ impl Static3dGeometryLighting {
     matches!(self, Self::WordShape | Self::PowerPointShape)
   }
 
+  fn surface_material(self, shape: &a::Shape3DType) -> Option<a::PresetMaterialTypeValues> {
+    // Like legacy matte WordArt walls, PowerPoint's solid shape faces and
+    // walls use matte lighting without darkening at grazing view angles.
+    match (self, shape.preset_material) {
+      (Self::PowerPointShape, Some(a::PresetMaterialTypeValues::LegacyMatte)) => {
+        Some(a::PresetMaterialTypeValues::Matte)
+      }
+      (_, material) => material,
+    }
+  }
+
   fn shape_material_terms(
     self,
     diffuse: [f32; 3],
@@ -2368,16 +2388,25 @@ pub(crate) fn apply_static_3d(
   shape: &a::Shape3DType,
   options: Static3dRenderOptions,
 ) {
-  apply_static_3d_with_source_boundary(image, scene, projection, shape, options, None);
+  apply_static_3d_raster(
+    image,
+    scene,
+    projection,
+    shape,
+    options,
+    None,
+    Static3dGeometryLighting::Shape,
+  );
 }
 
-pub(crate) fn apply_static_3d_with_source_boundary(
+pub(crate) fn apply_static_3d_raster(
   image: &mut RgbaImage,
   scene: &a::Scene3DType,
   projection: Static3dProjection,
   shape: &a::Shape3DType,
   options: Static3dRenderOptions,
   source_boundary: Option<&RasterSourceBoundary>,
+  lighting: Static3dGeometryLighting,
 ) {
   apply_static_3d_impl(
     image,
@@ -2402,7 +2431,7 @@ pub(crate) fn apply_static_3d_with_source_boundary(
       front_outline_material_inset_px: None,
       front_fill_has_authored_transparency: false,
       front_outline_has_authored_transparency: false,
-      lighting: Static3dGeometryLighting::Shape,
+      lighting,
       shape_rasterization: Static3dShapeRasterization::SourceAntialias,
       text_output: Static3dTextOutput::Color,
     },
@@ -2465,7 +2494,7 @@ fn apply_static_3d_shape_geometry_impl(
         tint: None,
       },
       [0.0, 0.0, 1.0],
-      shape.preset_material,
+      surface.lighting.surface_material(shape),
       surface.lighting,
     );
     let fill = *paint.get_pixel(0, 0);
@@ -2721,34 +2750,14 @@ pub(crate) fn apply_static_3d_text_paint(
   shape: &a::Shape3DType,
   options: Static3dRenderOptions,
 ) {
-  apply_static_3d_impl(
+  apply_static_3d_raster(
     image,
     scene,
     projection,
     shape,
     options,
-    Static3dGeometryInput {
-      chart_legend: false,
-      source_boundary: None,
-      two_sided_extrusion: false,
-      geometry: None,
-      surface_material_texture: None,
-      material_geometry: None,
-      page_geometry: None,
-      front_fill_material: None,
-      front_outline_material: None,
-      front_outline_coverage: None,
-      uniform_paint_opacity: None,
-      front_fill_uniform_paint_opacity: None,
-      front_outline_uniform_paint_opacity: None,
-      front_outline_material_inset_px: None,
-      front_fill_has_authored_transparency: false,
-      front_outline_has_authored_transparency: false,
-      lighting: Static3dGeometryLighting::Text,
-      shape_rasterization: Static3dShapeRasterization::SourceAntialias,
-      text_output: Static3dTextOutput::Color,
-    },
     None,
+    Static3dGeometryLighting::Text,
   );
 }
 
@@ -2879,6 +2888,12 @@ fn apply_static_3d_impl(
     model_surface,
   } = options;
   let powerpoint_text = geometry_lighting == Static3dGeometryLighting::PowerPointText;
+  let material = geometry_lighting.surface_material(shape);
+  // In a PowerPoint legacy matte text solid the face keeps its original
+  // paint and the extrusion uses ordinary matte. A grazing side wall has
+  // the same rig-dependent color with both matte presets.
+  let legacy_matte_text =
+    powerpoint_text && material == Some(a::PresetMaterialTypeValues::LegacyMatte);
   let depth_pt = static_3d_extrusion_depth_pt(shape);
   let z_pt = shape
     .z
@@ -2960,7 +2975,7 @@ fn apply_static_3d_impl(
     let terminal_height = back_cap.map_or(1.0, |profile| profile.height);
     extrusion_back_z_px - terminal_height * bevel.height_px
   });
-  let wireframe = shape.preset_material == Some(a::PresetMaterialTypeValues::LegacyWireframe);
+  let wireframe = material == Some(a::PresetMaterialTypeValues::LegacyWireframe);
   // Constant paint and independent labels can supply a complete mesh even
   // when the unprojected source lies outside its destination bitmap.
   let bounds = alpha_bounds(image).or_else(|| {
@@ -3058,7 +3073,7 @@ fn apply_static_3d_impl(
     && let Some(surface_input) = geometry_input.front_surface(
       scene,
       &front,
-      shape.preset_material,
+      material,
       ProjectedImageOptions {
         projection,
         z: planar_front_z_px,
@@ -3100,21 +3115,16 @@ fn apply_static_3d_impl(
         pixels_per_point,
       );
       let back_shade = if word_text_lighting {
-        material_diffuse_shade(
-          scene,
-          back_normal,
-          back_view_direction,
-          shape.preset_material,
-        )
+        material_diffuse_shade(scene, back_normal, back_view_direction, material)
       } else {
-        legacy_material_diffuse_shade(scene, back_normal, shape.preset_material)
+        legacy_material_diffuse_shade(scene, back_normal, material)
       };
       let back_material = Static3dColor {
         alpha: material_surface_alpha(
           f32::from(extrusion.alpha) / 255.0,
           back_normal,
           back_view_direction,
-          shape.preset_material,
+          material,
         ),
         ..extrusion
       };
@@ -3154,7 +3164,7 @@ fn apply_static_3d_impl(
             model_surface,
             pixels_per_point,
             surface_z: extrusion_back_z_px,
-            material: shape.preset_material,
+            material,
             back_face: true,
             height_direction: -1.0,
           },
@@ -3183,7 +3193,7 @@ fn apply_static_3d_impl(
           model_surface,
           pixels_per_point,
           surface_z: extrusion_back_z_px,
-          material: shape.preset_material,
+          material,
           geometry_lighting,
           surface_material_texture: geometry_input.surface_material_texture,
           back_face: true,
@@ -3235,7 +3245,11 @@ fn apply_static_3d_impl(
           ExtrusionOpacitySource::SourceMask
         },
         scene,
-        material: shape.preset_material,
+        material: if legacy_matte_text {
+          Some(a::PresetMaterialTypeValues::Matte)
+        } else {
+          material
+        },
         wireframe,
         geometry_lighting,
         packed_wall_colors: geometry_lighting.uses_shape_material_texture() || powerpoint_text,
@@ -3306,7 +3320,7 @@ fn apply_static_3d_impl(
       model_surface,
       pixels_per_point,
       surface_z: extrusion_front_z_px,
-      material: shape.preset_material,
+      material,
       geometry_lighting,
       surface_material_texture: geometry_input.surface_material_texture,
       back_face: false,
@@ -3336,7 +3350,7 @@ fn apply_static_3d_impl(
       model_surface,
       pixels_per_point,
       surface_z: extrusion_front_z_px,
-      material: shape.preset_material,
+      material,
       back_face: false,
       height_direction: 1.0,
     };
@@ -3439,18 +3453,20 @@ fn apply_static_3d_impl(
     // ordinary 2-D path. Exact-config solid-color controls retain front-face
     // diffuse/specular lighting with extrusion and no top bevel; removing
     // all activating geometry is the separate unlit negative control.
-    shade_planar_surface(
-      &mut front_face,
-      scene,
-      &options,
-      [0.0, 0.0, planar_normal_z],
-      shape.preset_material,
-      if powerpoint_text {
-        Static3dGeometryLighting::WordShape
-      } else {
-        geometry_lighting
-      },
-    );
+    if !legacy_matte_text {
+      shade_planar_surface(
+        &mut front_face,
+        scene,
+        &options,
+        [0.0, 0.0, planar_normal_z],
+        material,
+        if powerpoint_text {
+          Static3dGeometryLighting::WordShape
+        } else {
+          geometry_lighting
+        },
+      );
+    }
     if let Some(geometry) = text_geometry {
       let contour = text_contour;
       // PowerPoint's contour joins the tiled bevel pass. The source-plane
@@ -3528,7 +3544,7 @@ fn apply_static_3d_impl(
         direct_inset_bevel: text_bevel.filter(|_| geometry_lighting.is_text()),
         contour: contour_surface,
         ..geometry_input
-          .front_surface(scene, &front, shape.preset_material, options)
+          .front_surface(scene, &front, material, options)
           .expect("physical text surface")
       };
       let render = |destination: &mut RgbaImage, rasterization| {
@@ -8244,8 +8260,8 @@ fn shade_text_bevel_material_endpoint(
     endpoint.outward,
     normal_xy,
     normal_z,
-    context.geometry.page_plane_scale_x,
-    context.geometry.page_plane_scale_y,
+    context.geometry.page_plane_scale_x * projection.model_to_page_scale,
+    context.geometry.page_plane_scale_y * projection.model_to_page_scale,
     pixels_per_point,
   );
   let normal = lighting_surface_normal(scene, projection, normal);

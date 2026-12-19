@@ -28,18 +28,19 @@ struct FunctionGradientSpec {
 enum FunctionGradientGeometry {
   Axial([f32; 4]),
   Radial([f32; 6]),
+  Elliptical([f32; 6]),
 }
 
 impl FunctionGradientGeometry {
   fn shading_type(&self) -> FunctionShadingType {
     match self {
       Self::Axial(_) => FunctionShadingType::Axial,
-      Self::Radial(_) => FunctionShadingType::Radial,
+      Self::Radial(_) | Self::Elliptical(_) => FunctionShadingType::Radial,
     }
   }
 
   fn is_radial(&self) -> bool {
-    matches!(self, Self::Radial(_))
+    matches!(self, Self::Radial(_) | Self::Elliptical(_))
   }
 }
 
@@ -114,6 +115,7 @@ pub(super) enum RegisteredGradient {
   Shading {
     name: Vec<u8>,
     opacity: GradientOpacity,
+    repeat_opaque_fill: bool,
   },
   Pattern {
     name: Vec<u8>,
@@ -224,6 +226,7 @@ impl DirectGradientSet {
       Ok(RegisteredGradient::Shading {
         name: resource.name.clone(),
         opacity: resource.opacity.clone(),
+        repeat_opaque_fill: self.path_profile.opaque_vector_gradients,
       })
     }
   }
@@ -366,9 +369,13 @@ impl DirectGradientSet {
       );
       if let Some(pattern) = &resource.pattern {
         let mut writer = pdf.shading_pattern(pattern.id);
-        writer
-          .shading_ref(resource.shading_id)
-          .matrix(self.layout_to_stream);
+        let matrix = match resource.spec.geometry {
+          FunctionGradientGeometry::Elliptical(matrix) => {
+            super::direct::concat_transform(self.layout_to_stream, matrix)
+          }
+          _ => self.layout_to_stream,
+        };
+        writer.shading_ref(resource.shading_id).matrix(matrix);
         writer.finish();
       }
       if let Some(mask) = &resource.soft_mask {
@@ -488,6 +495,7 @@ fn resolve(
   let geometry = if let Some(path) = gradient.path {
     match resolve_path_gradient(path, path_profile)? {
       PathGradientResolution::Radial(coords) => FunctionGradientGeometry::Radial(coords),
+      PathGradientResolution::Elliptical(matrix) => FunctionGradientGeometry::Elliptical(matrix),
       PathGradientResolution::Raster => return Ok(ResolvedGradient::Raster { path, stops }),
     }
   } else {
@@ -676,6 +684,9 @@ fn write_function_shading(
     FunctionGradientGeometry::Radial(coords) => {
       shading.coords(coords);
     }
+    FunctionGradientGeometry::Elliptical(_) => {
+      shading.coords([0., 0., 0., 0., 0., 1.]);
+    }
   }
   if gray {
     shading.color_space().device_gray();
@@ -724,8 +735,11 @@ fn write_soft_mask_objects(
   write_function_shading(pdf, mask.shading_id, spec, mask.function.root_id(), true);
 
   let mut content = Content::new();
+  content.save_state();
+  if let FunctionGradientGeometry::Elliptical(matrix) = spec.geometry {
+    content.transform(matrix);
+  }
   content
-    .save_state()
     .shading(Name(mask.shading_name.as_slice()))
     .restore_state();
   let content = content.finish();

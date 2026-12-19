@@ -12,6 +12,26 @@ use crate::render::math::text_math_text;
 
 use super::text_list_style::{TextListParagraphStyle, TextListParagraphStyleRef, TextListStyle};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum ParagraphLineSpacing {
+  #[default]
+  Default,
+  Percent(f32),
+  Points(f32),
+}
+
+pub(crate) fn paragraph_line_spacing(line_spacing: &a::LineSpacing) -> ParagraphLineSpacing {
+  match line_spacing.line_spacing_choice.as_ref() {
+    Some(a::LineSpacingChoice::SpacingPercent(spacing)) => {
+      ParagraphLineSpacing::Percent(spacing.val.as_ratio() as f32)
+    }
+    Some(a::LineSpacingChoice::SpacingPoints(spacing)) => {
+      ParagraphLineSpacing::Points(ooxmlsdk::units::points100_to_points(spacing.val) as f32)
+    }
+    None => ParagraphLineSpacing::Default,
+  }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextBody {
   pub(crate) has_body_properties: bool,
@@ -76,7 +96,7 @@ pub(crate) struct TextParagraph {
   pub(crate) runs: Vec<TextRun>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TextRun {
   pub(crate) text: String,
   pub(crate) kind: TextRunKind,

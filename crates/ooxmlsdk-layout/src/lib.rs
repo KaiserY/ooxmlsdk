@@ -4,6 +4,7 @@ pub mod error;
 mod field_datetime;
 pub mod fonts;
 pub mod hyphenation;
+mod legacy_text;
 #[doc(hidden)]
 pub mod localization;
 mod model;

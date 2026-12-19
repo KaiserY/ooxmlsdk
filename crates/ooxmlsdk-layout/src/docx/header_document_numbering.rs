@@ -130,13 +130,14 @@ impl HeaderDocumentNumbering {
             },
           );
           self.catalog.restore_counter_state(after);
-          properties::header_layout(&paragraph.format, styles)
-            != properties::header_layout(&inherited, styles)
+          let recovered_defaults = styles.uses_office_recovered_paragraph_defaults();
+          properties::header_layout(&paragraph.format, recovered_defaults)
+            != properties::header_layout(&inherited, recovered_defaults)
         } else {
-          paragraph.format.header_layout_differs_from_style
+          paragraph.format.reserves_empty_story_line
         };
-        paragraph.format.header_layout_differs_from_style = different_numbering || different_layout;
-        own_later_section || paragraph.format.header_layout_differs_from_style
+        paragraph.format.reserves_empty_story_line = different_numbering || different_layout;
+        own_later_section || paragraph.format.reserves_empty_story_line
       }
       _ => true,
     };

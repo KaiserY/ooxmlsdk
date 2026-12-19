@@ -4,17 +4,30 @@ use icu_properties::{CodePointMapData, props::GeneralCategory};
 
 /// Translate a computed logical value using Excel's UI language.
 pub fn office_boolean_text(ui_language: Option<&str>, value: bool) -> &'static str {
+  office_boolean_words(ui_language)[usize::from(value)]
+}
+
+pub(crate) fn parse_office_boolean(ui_language: Option<&str>, text: &str) -> Option<bool> {
+  if !text.starts_with(char::is_alphabetic) {
+    return None;
+  }
+  let words = office_boolean_words(ui_language);
+  [true, false]
+    .into_iter()
+    .find(|&v| text.eq_ignore_ascii_case(words[usize::from(v)]))
+}
+
+fn office_boolean_words(ui_language: Option<&str>) -> [&'static str; 2] {
   let mut locale = ui_language.and_then(|tag| tag.trim().replace('_', "-").parse::<Locale>().ok());
   if let Some(locale) = &mut locale {
     LocaleCanonicalizer::new_extended().canonicalize(locale);
   }
-  let words = match locale.as_ref().map(|locale| locale.id.language.as_str()) {
+  match locale.as_ref().map(|locale| locale.id.language.as_str()) {
     Some("de") => ["FALSCH", "WAHR"],
     Some("es") => ["FALSO", "VERDADERO"],
     Some("fr") => ["FAUX", "VRAI"],
     _ => ["FALSE", "TRUE"],
-  };
-  words[usize::from(value)]
+  }
 }
 
 pub fn trim_formula_text(value: &str) -> String {
@@ -166,6 +179,21 @@ pub fn rightb(text: &str, mut count: usize) -> String {
     count -= len;
   }
   chars.into_iter().rev().collect()
+}
+
+// Excel under Chinese regional settings pairs the printable ASCII
+// range with its fullwidth forms. Kana and currency symbols pass through.
+pub(crate) fn chinese_character_width(text: &str, wide: bool) -> String {
+  text
+    .chars()
+    .map(|ch| match (wide, ch) {
+      (true, ' ') => '\u{3000}',
+      (false, '\u{3000}') => ' ',
+      (true, '!'..='~') => char::from_u32(ch as u32 + 0xfee0).unwrap_or(ch),
+      (false, '\u{ff01}'..='\u{ff5e}') => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+      _ => ch,
+    })
+    .collect()
 }
 
 pub fn half_width_like_asc(text: &str) -> String {

@@ -51,11 +51,20 @@ pub(super) fn linked_portions(
   }
   let family = style.font_family.as_deref()?;
   let (primary, western) = if family.eq_ignore_ascii_case("DengXian") || family == "等线" {
-    ("DengXian", "Times New Roman")
+    ("DengXian", Some("Times New Roman"))
   } else if family.eq_ignore_ascii_case("SimSun") || family == "宋体" {
-    ("SimSun", "Times New Roman")
+    ("SimSun", Some("Times New Roman"))
   } else if family.eq_ignore_ascii_case("SimHei") || family == "黑体" {
-    ("SimHei", "Courier New")
+    ("SimHei", Some("Courier New"))
+  } else if text.contains(['\u{2010}', '\u{2011}']) {
+    let primary = if super::super::styles::arial_alias_charset(family).is_some() {
+      "Arial"
+    } else {
+      ["Arial", "Calibri", "Courier New", "Verdana"]
+        .into_iter()
+        .find(|face| family.eq_ignore_ascii_case(face))?
+    };
+    (primary, None)
   } else {
     return None;
   };
@@ -111,14 +120,48 @@ fn covers(coverage: &FontCoverage, text: &str) -> bool {
     .all(|character| coverage.contains_char(character))
 }
 
-fn fallback_family(character: char, western: &'static str) -> Option<&'static str> {
+fn fallback_family(character: char, western: Option<&'static str>) -> Option<&'static str> {
   match character {
+    // Excel links uncovered hyphens and nonbreaking hyphens to the
+    // same math face, including in bold runs.
+    '\u{2010}' | '\u{2011}' => Some("Cambria Math"),
+    '\u{2012}' => western,
+    _ if western.is_none() => None,
     '\u{0250}'..='\u{02af}'
     | '\u{0600}'..='\u{08ff}'
     | '\u{1d00}'..='\u{1dbf}'
     | '\u{fb50}'..='\u{fdff}'
-    | '\u{fe70}'..='\u{feff}' => Some(western),
+    | '\u{fe70}'..='\u{feff}' => western,
     '\u{0100}'..='\u{024f}' | '\u{0400}'..='\u{052f}' | '\u{1e00}'..='\u{1eff}' => Some("Cambria"),
     _ => None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn excel_preserves_covered_hyphens_and_links_missing_ones() {
+    let mut metrics = TextMetrics::new();
+    for (family, text, expected) in [
+      ("Arial", "A‐Z", Some("Cambria Math")),
+      ("Arial Cyr", "A‑Z", Some("Cambria Math")),
+      ("Calibri", "A‐Z", None),
+      ("Calibri", "A‑Z", Some("Cambria Math")),
+      ("Times New Roman", "A‑Z", None),
+      ("SimSun", "A‒Z", Some("Times New Roman")),
+    ] {
+      let style = TextStyle {
+        font_family: Some(family.into()),
+        ..Default::default()
+      };
+      let portions = linked_portions(text, &style, &mut metrics);
+      assert_eq!(
+        portions.and_then(|runs| runs[1].fallback),
+        expected,
+        "{family} {text}"
+      );
+    }
   }
 }

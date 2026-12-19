@@ -5,8 +5,8 @@ use crate::units;
 
 use super::super::worksheet::{CellRange, CellRect, printer_font_vertical_metrics};
 use super::{
-  CalcPrintPage, XLSX_GRID_DOT_PT, column_label, effective_repeated_columns,
-  effective_repeated_rows, fixed_output_content_scale, fixed_output_device, styled_header_text,
+  CalcPrintPage, XLSX_GRID_DOT_PT, column_label, fixed_output_content_scale, fixed_output_device,
+  styled_header_text,
 };
 
 const HEADING_RULE_PT: f32 = 8.0 * XLSX_GRID_DOT_PT;
@@ -64,7 +64,7 @@ pub(super) fn render(
 
   let mut edge = divider;
   let sign = if rtl { -1.0 } else { 1.0 };
-  for range in effective_repeated_columns(page).into_iter().chain([area]) {
+  for range in page.titles.columns.into_iter().chain([area]) {
     for column in range.start.col..=range.end.col {
       let extent = page
         .sheet
@@ -105,7 +105,7 @@ pub(super) fn render(
     (label_left + HEADING_RULE_PT, x + rule_inset)
   };
   let mut edge = y;
-  for range in effective_repeated_rows(page).into_iter().chain([area]) {
+  for range in page.titles.rows.into_iter().chain([area]) {
     for row in range.start.row..=range.end.row {
       let extent = page.sheet.fixed_output_row_height_pt(row, scale);
       if extent <= 0.0 {

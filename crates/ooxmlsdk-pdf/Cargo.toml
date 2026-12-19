@@ -25,6 +25,7 @@ jpeg-encoder = { workspace = true }
 zune-jpeg = { workspace = true }
 jiff = { workspace = true }
 kurbo = { workspace = true }
+olecfsdk = { workspace = true }
 ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-formula = { workspace = true }

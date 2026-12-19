@@ -84,7 +84,14 @@ fn paint(
   let glyph = style.pdf_glyph_outline_options.as_deref();
   let glyph_fill = glyph.and_then(|options| options.fill.as_ref());
   let glyph_stroke = glyph.and_then(|options| options.outline_stroke.as_ref());
-  let width = powerpoint_text_effect_run_advance(text, metrics);
+  let width = if let Some(visible) = style
+    .decoration_end
+    .and_then(|end| text.text.get(..end.offset()))
+  {
+    metrics.measure_text(visible, style)
+  } else {
+    powerpoint_text_effect_run_advance(text, metrics)
+  };
   if width <= 0.0 {
     return Vec::new();
   }
@@ -154,13 +161,17 @@ fn paint(
   };
   let mut layers = vec![PageItem::Path(path)];
   if let (Some(effects), Some(slide)) = (&style.drawingml_text_effects, runtime.slide) {
+    // The underline is a separate path, but its shadow is still a
+    // character effect. Scale both blur and displacement with the line.
+    let mut effects = effects.clone();
+    prepare_run_effect_raster(&mut effects, text, metrics);
     finish_shape_effect_raster(
       &mut layers,
       0,
       ShapeEffectRasterContext {
         resources: super::ShapeEffectResources::Slide { import, slide },
         fixed_output: runtime.fixed_output,
-        source: Some(ShapeEffectSource::Resolved(effects)),
+        source: Some(ShapeEffectSource::Resolved(&effects)),
         bounds,
         rotation_degrees: style.rotation_deg,
         camera_shape_rotation_degrees: 0.0,

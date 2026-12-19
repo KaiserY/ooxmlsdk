@@ -1,6 +1,6 @@
-use super::decimal::{append_literal, render_integral};
+use super::decimal::{append_literal, integral_reversed};
 use super::{NumberFormatAtom, SpreadsheetNumerals, is_digit, round_to_decimal_places};
-use NumberFormatAtom::{Reserve, Syntax};
+use NumberFormatAtom::{Literal, Reserve, Syntax};
 
 const MAX_IMPROPER_NUMERATOR: u64 = u32::MAX as u64;
 
@@ -9,6 +9,32 @@ pub(super) fn format_fraction_picture(
   atoms: &[NumberFormatAtom],
   numerals: SpreadsheetNumerals,
 ) -> Result<Option<String>, ()> {
+  let Some(items) = fraction_atoms(value, atoms, numerals)? else {
+    return Ok(None);
+  };
+  let mut text = String::with_capacity(items.len());
+  for atom in items {
+    append_literal(&mut text, atom);
+  }
+  Ok(Some(text))
+}
+
+/// Render a selected, scaled fraction section for fixed output. Mapped
+/// digits are literals. Missing fields retain the glyph widths that TEXT
+/// converts to ordinary spaces.
+pub fn fraction_layout(
+  value: f64,
+  atoms: &[NumberFormatAtom],
+  numerals: SpreadsheetNumerals,
+) -> Option<Vec<NumberFormatAtom>> {
+  fraction_atoms(value, atoms, numerals).ok().flatten()
+}
+
+fn fraction_atoms(
+  value: f64,
+  atoms: &[NumberFormatAtom],
+  numerals: SpreadsheetNumerals,
+) -> Result<Option<Vec<NumberFormatAtom>>, ()> {
   let Some(slash) = atoms.iter().position(|atom| *atom == Syntax('/')) else {
     return Ok(None);
   };
@@ -67,7 +93,7 @@ fn split_numerator(atoms: &[NumberFormatAtom]) -> (Option<WholePicture<'_>>, &[N
 }
 
 impl FractionPicture<'_> {
-  fn render(&self, value: f64, numerals: SpreadsheetNumerals) -> Result<String, ()> {
+  fn render(&self, value: f64, numerals: SpreadsheetNumerals) -> Result<Vec<NumberFormatAtom>, ()> {
     if !value.is_finite() {
       return Err(());
     }
@@ -83,9 +109,9 @@ impl FractionPicture<'_> {
       integral += 1.0;
       numerator = 0;
     }
-    let mut output = String::new();
+    let mut output = Vec::new();
     if value < 0.0 && (mixed || integral != 0.0 || numerator != 0) {
-      output.push('-');
+      output.push(Literal('-'));
     }
     if let Some(whole) = &self.whole {
       let numerator_required = self.numerator.contains(&Syntax('0'));
@@ -100,10 +126,14 @@ impl FractionPicture<'_> {
           &mut output,
           whole.digits,
           &format!("{integral:.0}"),
-          false,
           numerals,
         );
-        self.reserve_fraction(&mut output, whole, whole_padded || numerator_padded);
+        self.reserve_fraction(
+          &mut output,
+          whole,
+          whole_padded || numerator_padded,
+          numerals,
+        );
         return Ok(output);
       }
       let whole_digits = if integral != 0.0
@@ -113,11 +143,11 @@ impl FractionPicture<'_> {
       } else {
         String::new()
       };
-      render_integral(&mut output, whole.digits, &whole_digits, false, numerals);
+      render_integral(&mut output, whole.digits, &whole_digits, numerals);
       if !whole_digits.is_empty() || whole.digits.contains(&Syntax('0')) {
-        append_atoms(&mut output, whole.separator);
+        output.extend_from_slice(whole.separator);
       } else if whole_padded || numerator_padded {
-        reserve(&mut output, whole.separator.len());
+        reserve(&mut output, whole.separator, numerals);
       }
     }
     let numerator = improper_whole
@@ -127,49 +157,72 @@ impl FractionPicture<'_> {
       .filter(|numerator| mixed || *numerator <= MAX_IMPROPER_NUMERATOR)
       .ok_or(())?;
     let digits = numerator.to_string();
-    render_integral(&mut output, self.numerator, &digits, false, numerals);
-    output.push('/');
+    render_integral(&mut output, self.numerator, &digits, numerals);
+    output.push(Literal('/'));
     self.denominator.render(&mut output, denominator, numerals);
-    render_integral(&mut output, self.suffix, "", false, numerals);
+    render_integral(&mut output, self.suffix, "", numerals);
     Ok(output)
   }
 
-  fn reserve_fraction(&self, output: &mut String, whole: &WholePicture<'_>, reserve_digits: bool) {
+  fn reserve_fraction(
+    &self,
+    output: &mut Vec<NumberFormatAtom>,
+    whole: &WholePicture<'_>,
+    reserve_digits: bool,
+    numerals: SpreadsheetNumerals,
+  ) {
     let denominator = &self.denominator;
     let left_aligned = denominator.digits.first() == Some(&Syntax('?'));
     if reserve_digits || left_aligned {
-      let denominator_width = denominator
-        .digits
-        .iter()
-        .filter(|atom| !left_aligned || **atom != Syntax('#'))
-        .count();
-      reserve(
-        output,
-        whole.separator.len()
-          + self.numerator.len()
-          + 1
-          + denominator.prefix.len()
-          + denominator_width,
-      );
-    } else {
-      reserve(
-        output,
-        denominator
-          .digits
-          .iter()
-          .filter(|atom| **atom == Syntax('?'))
-          .count(),
-      );
+      reserve(output, whole.separator, numerals);
+      reserve(output, self.numerator, numerals);
+      output.push(Reserve('/'));
+      reserve(output, denominator.prefix, numerals);
+    }
+    for &atom in denominator.digits {
+      let keep = if reserve_digits || left_aligned {
+        !left_aligned || atom != Syntax('#')
+      } else {
+        atom == Syntax('?')
+      };
+      if keep {
+        output.push(reservation(atom, numerals));
+      }
     }
     let suffix = self.suffix;
-    let reserved_suffix = suffix.iter().rposition(|atom| *atom == Syntax('?'));
-    if let Some(end) = reserved_suffix {
-      reserve(output, end + 1);
-      append_atoms(output, &suffix[end + 1..]);
+    if let Some(end) = suffix.iter().rposition(|atom| *atom == Syntax('?')) {
+      reserve(output, &suffix[..=end], numerals);
+      output.extend_from_slice(&suffix[end + 1..]);
     } else {
-      append_atoms(output, suffix);
+      output.extend_from_slice(suffix);
     }
   }
+}
+
+fn render_integral(
+  output: &mut Vec<NumberFormatAtom>,
+  atoms: &[NumberFormatAtom],
+  digits: &str,
+  numerals: SpreadsheetNumerals,
+) {
+  let start = output.len();
+  integral_reversed(atoms, digits, false, numerals, |atom| output.push(atom));
+  output[start..].reverse();
+}
+
+fn reservation(atom: NumberFormatAtom, numerals: SpreadsheetNumerals) -> NumberFormatAtom {
+  Reserve(match atom {
+    Syntax('0' | '?' | '#') => numerals.digit('0'),
+    Syntax(ch) | Literal(ch) | Reserve(ch) | NumberFormatAtom::Fill(ch) => ch,
+  })
+}
+
+fn reserve(
+  output: &mut Vec<NumberFormatAtom>,
+  atoms: &[NumberFormatAtom],
+  numerals: SpreadsheetNumerals,
+) {
+  output.extend(atoms.iter().map(|&atom| reservation(atom, numerals)));
 }
 
 fn omit_redundant_zero(whole: &[NumberFormatAtom], numerator: &[NumberFormatAtom]) -> bool {
@@ -231,41 +284,46 @@ impl<'a> DenominatorPicture<'a> {
 
   fn approximate(&self, fraction: f64, improper_whole: Option<u64>) -> (u64, u64) {
     if let Some(fixed) = self.fixed {
-      return (
-        round_to_decimal_places(fraction * fixed as f64, 0) as u64,
-        fixed,
-      );
+      if fixed == 1 {
+        return (round_to_decimal_places(fraction, 0) as u64, fixed);
+      }
+      // Excel applies the rounding tolerance to the fractional part
+      // before multiplying it by the denominator. Use one relative
+      // epsilon at the half step. Decimal ROUND on the product would
+      // carry the residual of 1.15 up to 2/10 instead of 1/10.
+      let scale = fixed as f64;
+      let midpoint = ((fraction * scale).floor() + 0.5) / scale;
+      let adjusted = (fraction + midpoint * f64::EPSILON).min(1.0);
+      return ((adjusted * scale).round() as u64, fixed);
     }
-    let maximum = 10_u64.pow(self.digits.len().min(15) as u32) - 1;
-    approximate_fraction(fraction, maximum, improper_whole)
+    approximate_fraction(fraction, self.digits.len(), improper_whole)
   }
 
-  fn render(&self, output: &mut String, value: u64, numerals: SpreadsheetNumerals) {
-    append_atoms(output, self.prefix);
+  fn render(&self, output: &mut Vec<NumberFormatAtom>, value: u64, numerals: SpreadsheetNumerals) {
+    output.extend_from_slice(self.prefix);
     let digits = value.to_string();
     if self.fixed.is_some() {
       if self.digits.starts_with(&[Syntax('0')]) {
         for atom in self.digits {
           output.push(if *atom == Syntax('0') {
-            numerals.digit('0')
+            Literal(numerals.digit('0'))
           } else {
-            ' '
+            reservation(*atom, numerals)
           });
         }
       } else {
-        output.push_str(&digits);
+        output.extend(digits.chars().map(Literal));
       }
     } else if self.digits.starts_with(&[Syntax('?')]) {
-      output.push_str(&numerals.format(&digits));
+      output.extend(numerals.format(&digits).chars().map(Literal));
       render_integral(
         output,
         self.digits.get(digits.len()..).unwrap_or_default(),
         "",
-        false,
         numerals,
       );
     } else {
-      render_integral(output, self.digits, &digits, false, numerals);
+      render_integral(output, self.digits, &digits, numerals);
     }
   }
 }
@@ -274,13 +332,21 @@ fn is_fixed_digit(atom: &NumberFormatAtom) -> bool {
   matches!(atom, Syntax('0'..='9'))
 }
 
-// Excel keeps the last continued-fraction convergent that fits the picture.
-// It stops once the fractional value is within its decimal tolerance, even
-// when the picture could accommodate more denominator digits.
-fn approximate_fraction(fraction: f64, maximum: u64, improper_whole: Option<u64>) -> (u64, u64) {
-  if fraction == 0.0 {
+/// Approximate the fractional part of a magnitude for an Excel fraction
+/// picture. Supply the whole part for an improper fraction so the combined
+/// numerator respects Excel's limit. The result can carry into the next unit.
+pub fn approximate_fraction(
+  fraction: f64,
+  denominator_digits: usize,
+  improper_whole: Option<u64>,
+) -> (u64, u64) {
+  if !(0.0..=1.0).contains(&fraction) || fraction == 0.0 || denominator_digits == 0 {
     return (0, 1);
   }
+  // Excel keeps the last continued-fraction convergent that fits the picture.
+  // It stops once the fractional value is within its decimal tolerance, even
+  // when the picture could accommodate more denominator digits.
+  let maximum = 10_u64.pow(denominator_digits.min(15) as u32) - 1;
   let (mut previous_numerator, mut previous_denominator) = (1, 0);
   let (mut numerator, mut denominator) = (0, 1);
   let mut reciprocal = 1.0 / fraction;
@@ -309,12 +375,21 @@ fn approximate_fraction(fraction: f64, maximum: u64, improper_whole: Option<u64>
   }
 }
 
-fn append_atoms(output: &mut String, atoms: &[NumberFormatAtom]) {
-  for &atom in atoms {
-    append_literal(output, atom);
-  }
-}
+#[cfg(test)]
+mod tests {
+  use super::super::{SpreadsheetNumerals, format_number_picture};
 
-fn reserve(output: &mut String, count: usize) {
-  output.extend(std::iter::repeat_n(' ', count));
+  #[test]
+  fn fixed_fraction_text_preserves_spacing_and_half_step_rounding() {
+    for (value, pattern, expected) in [
+      (0.0625, "# ??/8", "  1/8"),
+      (0.15, "# ??/10", "  2/10"),
+      (1.15, "# ??/10", "1  1/10"),
+      (1.005, "# ??/100", "1       "),
+      (1.095, "# ??/100", "1 10/100"),
+    ] {
+      let text = format_number_picture(value, pattern, SpreadsheetNumerals::default()).unwrap();
+      assert_eq!(text.as_deref(), Some(expected), "{value} {pattern}");
+    }
+  }
 }

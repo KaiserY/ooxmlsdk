@@ -1,6 +1,69 @@
 //! Legacy Word lines crossing Square drawing wrapping bands.
 use super::*;
 
+fn ole_wrap(item: &InlineItem) -> Option<ImageWrapMode> {
+  let InlineItem::Image(image) = item else {
+    return None;
+  };
+  let crate::docx::ImagePlacement::Floating(placement) = image.placement else {
+    return None;
+  };
+  (image.embedded_object
+    && placement.paint_order.is_office_art()
+    && placement.vertical_relative_to == VerticalImageReference::Paragraph)
+    .then_some(image.contour_owned_wrap.unwrap_or(placement.wrap))
+}
+
+fn body_anchor(flow: FlowContext) -> bool {
+  flow.text_segmentation == TextSegmentation::Body
+    && !flow.inside_paragraph_frame
+    && flow.columns.count == 1
+}
+
+pub(super) fn uses_ole_anchor_origin(
+  paragraph: &crate::docx::Paragraph,
+  flow: FlowContext,
+) -> bool {
+  body_anchor(flow)
+    && paragraph.inlines.iter().any(|item| {
+      matches!(
+        ole_wrap(item),
+        Some(ImageWrapMode::Tight | ImageWrapMode::Through | ImageWrapMode::Square)
+      )
+    })
+}
+
+pub(super) fn ole_anchor_delta(
+  paragraph: &crate::docx::Paragraph,
+  flow: FlowContext,
+  mark_y: f32,
+  mark_height: f32,
+  exclusions: &[WrapExclusion],
+) -> Option<f32> {
+  if !body_anchor(flow)
+    || !paragraph
+      .inlines
+      .iter()
+      .any(|item| ole_wrap(item) == Some(ImageWrapMode::TopBottom))
+  {
+    return None;
+  }
+  // Word positions side-wrapped OLE previews before it restores a displaced
+  // empty anchor mark to the text flow. A sibling square starting inside
+  // that mark clears the provisional cursor down to its own bottom edge.
+  // The final mark can still sit beside it, so body text keeps its own y.
+  let mut original = mark_y;
+  for exclusion in exclusions {
+    if !exclusion.blocks_flow && exclusion.overlaps_vertical_span(mark_y, mark_y + mark_height) {
+      if exclusion.top_pt < mark_y {
+        return None;
+      }
+      original = original.max(exclusion.bottom_pt);
+    }
+  }
+  Some(original - (mark_y + mark_height))
+}
+
 struct Interval {
   top: f32,
   bottom: f32,

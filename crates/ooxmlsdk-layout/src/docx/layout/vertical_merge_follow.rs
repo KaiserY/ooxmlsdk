@@ -312,21 +312,7 @@ mod tests {
           TableRow {
             cells: vec![amount, short, unit],
             height_pt: Some(if first { 13.3 } else { 13.85 }),
-            exact_height: false,
-            repeat_header: false,
-            keep_with_next: false,
-            cant_split: false,
-            cell_spacing: None,
-            grid_before: 0,
-            grid_after: 0,
-            alignment: None,
-            width_before_pt: None,
-            width_after_pt: None,
-            layout: None,
-            borders: None,
-            html_division_offset_pt: 0.0,
-            spacing_shading: None,
-            redline_color: None,
+            ..Default::default()
           }
         })
         .collect(),

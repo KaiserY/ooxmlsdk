@@ -4,7 +4,7 @@ use crate::render::chart::{
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart::ErrorBarDirectionValues;
 use ooxmlsdk_formula::calc::statistics::{mean, variance_slice};
 
-pub(super) struct ErrorBarData<'a> {
+pub(crate) struct ErrorBarData<'a> {
   pub(super) model: &'a ChartErrorBars<'a>,
   data: &'a [Option<f64>],
   mean_center: Option<f64>,
@@ -21,6 +21,16 @@ impl<'a> ErrorBarData<'a> {
       ErrorBarDirectionValues::X => &series.x_values,
       ErrorBarDirectionValues::Y => &series.values,
     };
+    let excel_scatter =
+      host == ChartHostApplication::Spreadsheet && series.kind == ChartSeriesKind::Scatter;
+    Self::from_values(model, data, excel_scatter)
+  }
+
+  pub(crate) fn from_values(
+    model: &'a ChartErrorBars<'a>,
+    data: &'a [Option<f64>],
+    excel_scatter: bool,
+  ) -> Self {
     let mut result = Self {
       model,
       data,
@@ -39,8 +49,6 @@ impl<'a> ErrorBarData<'a> {
       .copied()
       .filter(|v| v.is_finite())
       .collect();
-    let excel_scatter =
-      host == ChartHostApplication::Spreadsheet && series.kind == ChartSeriesKind::Scatter;
     let Some(variance) = variance_slice(&values, excel_scatter) else {
       return result;
     };
@@ -59,11 +67,11 @@ impl<'a> ErrorBarData<'a> {
     result
   }
 
-  pub(super) fn center(&self, point: f64) -> f64 {
+  pub(crate) fn center(&self, point: f64) -> f64 {
     self.mean_center.unwrap_or(point)
   }
 
-  pub(super) fn delta(&self, point_index: usize, positive: bool) -> Option<f64> {
+  pub(crate) fn delta(&self, point_index: usize, positive: bool) -> Option<f64> {
     if !(if positive {
       self.model.show_positive
     } else {

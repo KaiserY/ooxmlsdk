@@ -856,7 +856,7 @@ impl FormulaPrinter<'_> {
       FormulaNodeKind::Text(value) => self.print_text(*value, output)?,
       FormulaNodeKind::Number(value) => print_number(*value, output),
       FormulaNodeKind::Boolean(value) => output.push_str(if *value { "TRUE" } else { "FALSE" }),
-      FormulaNodeKind::Error(value) => output.push_str(error_text(*value)),
+      FormulaNodeKind::Error(value) => output.push_str(value.literal()),
       FormulaNodeKind::Reference(reference) => self.print_reference(reference, output)?,
       FormulaNodeKind::Unary { op, expr } => self.print_unary(*op, *expr, output)?,
       FormulaNodeKind::Binary { op, left, right } => {
@@ -1211,46 +1211,6 @@ fn print_number(value: FormulaNumberLiteral, output: &mut String) {
     FormulaNumberLiteral::Number(value) => {
       let _ = write!(output, "{value}");
     }
-  }
-}
-
-fn error_text(value: FormulaErrorValue) -> &'static str {
-  match value {
-    FormulaErrorValue::Null => "#NULL!",
-    FormulaErrorValue::Div0 => "#DIV/0!",
-    FormulaErrorValue::Value => "#VALUE!",
-    FormulaErrorValue::Ref => "#REF!",
-    FormulaErrorValue::Name => "#NAME?",
-    FormulaErrorValue::Num => "#NUM!",
-    FormulaErrorValue::NA => "#N/A",
-    FormulaErrorValue::GettingData => "#GETTING_DATA",
-    FormulaErrorValue::Spill => "#SPILL!",
-    FormulaErrorValue::Calc => "#CALC!",
-    FormulaErrorValue::Error => "#ERROR!",
-    FormulaErrorValue::NotImplemented => "#N/IMPL!",
-    FormulaErrorValue::CircularReference => "#CIRC!",
-    FormulaErrorValue::IllegalChar => "Err:501",
-    FormulaErrorValue::IllegalArgument => "Err:502",
-    FormulaErrorValue::IllegalParameter => "Err:504",
-    FormulaErrorValue::Pair => "Err:507",
-    FormulaErrorValue::PairExpected => "Err:508",
-    FormulaErrorValue::OperatorExpected => "Err:509",
-    FormulaErrorValue::VariableExpected => "Err:510",
-    FormulaErrorValue::Parameter => "Err:511",
-    FormulaErrorValue::CodeOverflow => "Err:512",
-    FormulaErrorValue::StringOverflow => "Err:513",
-    FormulaErrorValue::StackOverflow => "Err:514",
-    FormulaErrorValue::InvalidVariable => "Err:516",
-    FormulaErrorValue::InvalidOpcode => "Err:517",
-    FormulaErrorValue::InvalidStackValue => "Err:518",
-    FormulaErrorValue::InvalidToken => "Err:520",
-    FormulaErrorValue::NoConvergence => "Err:523",
-    FormulaErrorValue::NoAddin => "Err:530",
-    FormulaErrorValue::NoMacro => "Err:531",
-    FormulaErrorValue::NestedArray => "Err:533",
-    FormulaErrorValue::MatrixSize => "Err:538",
-    FormulaErrorValue::BadArrayContent => "Err:539",
-    FormulaErrorValue::LinkFormulaNeedingCheck => "Err:540",
   }
 }
 

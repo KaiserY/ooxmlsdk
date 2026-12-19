@@ -200,6 +200,17 @@ fn bind_text_metrics(
       rule.kind = LineItemKind::Stroke;
       continue;
     }
+    if let PageItem::LegacyFormCheckBox(control) = item
+      && control.table_cell_resolved_baseline
+      && placement.cell_baseline_reference_pt.is_some()
+    {
+      // The square follows the completed line's common baseline. Preserve
+      // the line origin for its full-height highlight.
+      let baseline = line.baseline(placement, bottom);
+      control.line_top_offset_pt += control.y_pt - baseline;
+      control.y_pt = baseline;
+      continue;
+    }
     let PageItem::Text(text) = item else { continue };
     if text.wordprocessing_effect_host.is_some() {
       // Flattening a floating WPS story does not transfer its baseline to
@@ -214,17 +225,7 @@ fn bind_text_metrics(
   }
 }
 
-/// Recover an authored twip box only when its f32 representation is exact.
-/// An already resolved 1/4096pt box and non-twip geometry keep their owner.
-pub(super) fn frame_width(width: f32) -> f64 {
-  let points = f64::from(width);
-  let twip_points = (points * 20.0).round() / 20.0;
-  if (points * 4096.0).fract() != 0.0 && twip_points as f32 == width {
-    twip_points
-  } else {
-    points
-  }
-}
+pub(super) use common::wordprocessing_device::authored_points as frame_width;
 
 pub(super) fn mixed_math_height(
   items: &[PageItem],
@@ -599,6 +600,18 @@ fn bind_line(
         .all(InlineItem::leaves_host_line_metrics_text_owned)
   } else {
     paragraph_line_spacing_base_covers_line_height(paragraph)
+      // An inline picture on another line does not own this line's text
+      // ascent. The alignment-image check below retains the picture line.
+      || (flow.compatibility_mode == 11
+        && flow.text_segmentation == TextSegmentation::Body
+        && paragraph.list_label.is_none()
+        && paragraph.list_label_image.is_none()
+        && paragraph.inlines.iter().all(|inline| {
+          inline.leaves_host_line_metrics_text_owned()
+            || matches!(inline, InlineItem::Image(image) if body_picf(image, flow))
+        }))
+      || (placement.cell_baseline_reference_pt.is_some()
+        && auto_line_height_is_text_owned(paragraph, flow))
   };
   if (!matches!(paragraph.format.line_height_rule, LineHeightRule::Auto | LineHeightRule::AtLeast)
     && !exact_line)
@@ -683,7 +696,7 @@ fn bind_line(
   let metrics = if flat_effect_line
     || flat_shape_line
     || top_aligned_text
-    || placement.text_extents.has_legacy_equation
+    || placement.text_extents.has_non_text_extents
   {
     Some(WordprocessingLineMetrics {
       ascent_pt: placement
@@ -1023,6 +1036,92 @@ mod tests {
     }
   }
 
+  fn render_cell(paragraph: &crate::docx::Paragraph) -> (Page, f32) {
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      36.0,
+    );
+    flow.text_segmentation = TextSegmentation::TableCell;
+    flow.horizontal_table_cell = true;
+    flow.layout_cell_bounds = Some(FrameBounds {
+      x_pt: 36.0,
+      y_pt: 36.0,
+      width_pt: 400.0,
+      height_pt: 600.0,
+    });
+    let mut page = empty_page(flow.setup, 0);
+    let mut pages = Vec::new();
+    let mut metrics = TextMetrics::new();
+    let (_, next_y) = layout_paragraph(
+      paragraph,
+      flow,
+      ParagraphLayoutTarget {
+        current: &mut page,
+        pages: &mut pages,
+        anchor_pages: None,
+        text_metrics: &mut metrics,
+      },
+      100.0,
+      100.0,
+      0.0,
+    );
+    assert!(pages.is_empty());
+    (page, next_y)
+  }
+
+  #[test]
+  fn legacy_form_checkbox_and_cell_text_share_the_tallest_ascent() {
+    // Native 9pt label baselines are 117.74pt and 126.14pt. Reversing
+    // the two checkboxes leaves the baseline unchanged.
+    let render = |sizes: [f32; 2]| {
+      let style = TextStyle {
+        font_family: Some(Arc::from("Times New Roman")),
+        font_size_pt: 9.0,
+        use_windows_font_metrics: true,
+        ..TextStyle::default()
+      };
+      let Block::Paragraph(mut paragraph) =
+        crate::docx::simple_text_block("Yes".into(), style.clone())
+      else {
+        unreachable!()
+      };
+      for size in sizes {
+        let control =
+          crate::docx::LegacyFormControl::check_box(style.clone(), None, false, Some(size))
+            .unwrap();
+        paragraph
+          .inlines
+          .push(InlineItem::LegacyFormControl(control));
+      }
+      let (page, _) = render_cell(&paragraph);
+      let [
+        PageItem::Text(text),
+        PageItem::LegacyFormCheckBox(first),
+        PageItem::LegacyFormCheckBox(second),
+      ] = page.items.as_slice()
+      else {
+        panic!("expected a label and two checkboxes");
+      };
+      let baseline = common::wordprocessing_device::line_baseline(
+        text.wordprocessing_line_metrics.unwrap(),
+        text.y_pt,
+      )
+      .unwrap();
+      for control in [first, second] {
+        assert!((control.y_pt - baseline).abs() < LAYOUT_EPSILON_PT);
+      }
+      baseline
+    };
+    let small = render([7.0, 9.0]);
+    for pair in [[7.0, 18.0], [18.0, 7.0]] {
+      assert!((render(pair) - small - 8.4).abs() < 0.13);
+    }
+  }
+
   #[test]
   fn numbered_cell_paints_reserved_ascent_without_changing_following_flow() {
     // Word 36-control matrix: Calibri 10/18pt body, bold Times New Roman
@@ -1055,39 +1154,7 @@ mod tests {
         use_windows_font_metrics: true,
         ..TextStyle::default()
       };
-      let mut flow = flow_context(
-        PageSetup::default(),
-        0,
-        SectionColumns::default(),
-        0,
-        0,
-        36.0,
-      );
-      flow.text_segmentation = TextSegmentation::TableCell;
-      flow.horizontal_table_cell = true;
-      flow.layout_cell_bounds = Some(FrameBounds {
-        x_pt: 36.0,
-        y_pt: 36.0,
-        width_pt: 400.0,
-        height_pt: 600.0,
-      });
-      let mut page = empty_page(flow.setup, 0);
-      let mut pages = Vec::new();
-      let mut metrics = TextMetrics::new();
-      let (_, next_y) = layout_paragraph(
-        &paragraph,
-        flow,
-        ParagraphLayoutTarget {
-          current: &mut page,
-          pages: &mut pages,
-          anchor_pages: None,
-          text_metrics: &mut metrics,
-        },
-        100.0,
-        100.0,
-        0.0,
-      );
-      assert!(pages.is_empty());
+      let (page, next_y) = render_cell(&paragraph);
       let baselines = page
         .items
         .iter()

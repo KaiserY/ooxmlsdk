@@ -8,6 +8,8 @@ pub type Result<T> = std::result::Result<T, PdfError>;
 pub enum PdfError {
   #[error(transparent)]
   Ooxml(#[from] ooxmlsdk::common::SdkError),
+  #[error(transparent)]
+  BinaryOffice(#[from] olecfsdk::Error),
 
   #[error(transparent)]
   Layout(#[from] ooxmlsdk_layout::error::LayoutError),

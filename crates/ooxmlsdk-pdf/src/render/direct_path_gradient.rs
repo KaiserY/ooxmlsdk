@@ -31,6 +31,7 @@ pub(super) enum PathGradientRasterSampling {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PathGradientResolution {
   Radial([f32; 6]),
+  Elliptical([f32; 6]),
   Raster,
 }
 
@@ -48,9 +49,21 @@ pub(super) fn resolve(
   let y_scale = transform.m21.hypot(transform.m22);
   let scale = x_scale.max(y_scale).max(1.0);
   let dot = transform.m11 * transform.m21 + transform.m12 * transform.m22;
-  if (x_scale - y_scale).abs() > GEOMETRY_TOLERANCE * scale
-    || dot.abs() > GEOMETRY_TOLERANCE * x_scale.max(1.0) * y_scale.max(1.0)
-  {
+  if dot.abs() > GEOMETRY_TOLERANCE * x_scale.max(1.0) * y_scale.max(1.0) {
+    return Ok(PathGradientResolution::Raster);
+  }
+  if (x_scale - y_scale).abs() > GEOMETRY_TOLERANCE * scale {
+    if profile.office_document == Some(crate::PdfDocumentKind::Pptx) {
+      let center = transform_point(transform, 0.5, 0.5);
+      return Ok(PathGradientResolution::Elliptical([
+        transform.m11 * 0.5,
+        transform.m12 * 0.5,
+        transform.m21 * 0.5,
+        transform.m22 * 0.5,
+        center.x,
+        center.y,
+      ]));
+    }
     return Ok(PathGradientResolution::Raster);
   }
 

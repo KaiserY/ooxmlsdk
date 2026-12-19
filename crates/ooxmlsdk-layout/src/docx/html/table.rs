@@ -249,23 +249,9 @@ impl TableBuilder {
     self.row_style = context.box_style.clone();
     self.row = Some(RawRow {
       model: TableRow {
-        cells: Vec::new(),
         height_pt: context.box_style.height_pt,
-        exact_height: false,
         repeat_header: header,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       },
       spans: Vec::new(),
     });

@@ -1,3 +1,5 @@
+mod binary;
+
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -29,7 +31,7 @@ pub(crate) struct PivotTableCatalog {
   pub(crate) tables: Vec<PivotTableModel>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PivotTableModel {
   pub(crate) name: String,
   pub(crate) cache_id: u32,
@@ -131,7 +133,7 @@ pub(crate) enum PivotPageFieldValue {
   Member(String),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PivotOutputGeometry {
   pub(crate) whole_range: CellRange,
   pub(crate) table_range: CellRange,
@@ -2128,10 +2130,11 @@ fn pivot_source_cell_value(
   }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum PivotDataLayoutAxis {
   Columns,
   Rows,
+  #[default]
   Hidden,
 }
 
@@ -3511,33 +3514,53 @@ fn pivot_format_axis_lines(
       let field_position =
         (item.repeated_item_count.unwrap_or(0) as usize).min(field_indexes.len() - 1);
       let fields = pivot_format_item_fields(item, field_indexes);
-      let layout = field_layouts
-        .get(field_position)
-        .copied()
-        .unwrap_or_default();
-      let member = fields
-        .get(field_position)
-        .is_some_and(|field| field.is_member && !field.subtotal);
-      let (line, position) = match axis {
-        PivotFormatAxis::Row => (
-          geometry.data_start.row + index as u32,
-          geometry.table_start.col + layout.offset,
-        ),
-        PivotFormatAxis::Column => (
-          geometry.data_start.col + index as u32,
-          geometry.table_start.row + geometry.header_rows + layout.offset,
-        ),
-      };
-      PivotFormatLineData {
-        line,
-        position,
+      format_axis_line(
+        geometry,
+        axis,
+        field_layouts,
+        index,
         field_position,
-        indent_level: if member { layout.indent_level() } else { 0 },
-        grand_total: item.item_type == Some(x::ItemValues::Grand),
         fields,
-      }
+        item.item_type == Some(x::ItemValues::Grand),
+      )
     })
     .collect()
+}
+
+fn format_axis_line(
+  geometry: &PivotOutputGeometry,
+  axis: PivotFormatAxis,
+  field_layouts: &[PivotAxisFieldLayout],
+  index: usize,
+  field_position: usize,
+  fields: Vec<PivotFormatFieldData>,
+  grand_total: bool,
+) -> PivotFormatLineData {
+  let layout = field_layouts
+    .get(field_position)
+    .copied()
+    .unwrap_or_default();
+  let member = fields
+    .get(field_position)
+    .is_some_and(|field| field.is_member && !field.subtotal);
+  let (line, position) = match axis {
+    PivotFormatAxis::Row => (
+      geometry.data_start.row + index as u32,
+      geometry.table_start.col + layout.offset,
+    ),
+    PivotFormatAxis::Column => (
+      geometry.data_start.col + index as u32,
+      geometry.table_start.row + geometry.header_rows + layout.offset,
+    ),
+  };
+  PivotFormatLineData {
+    line,
+    position,
+    field_position,
+    indent_level: if member { layout.indent_level() } else { 0 },
+    grand_total,
+    fields,
+  }
 }
 
 fn olap_field_can_drill(cache: &x::PivotCacheDefinition, field_index: i32) -> bool {
@@ -4851,32 +4874,6 @@ impl PivotAxisFields for x::ColumnFields {
   fn fields(&self) -> &[x::Field] {
     &self.field
   }
-}
-
-trait PivotCellRangeFormat {
-  fn to_a1_range_string(self) -> String;
-}
-
-impl PivotCellRangeFormat for CellRange {
-  fn to_a1_range_string(self) -> String {
-    format!(
-      "{}{}:{}{}",
-      column_name(self.start.col),
-      self.start.row,
-      column_name(self.end.col),
-      self.end.row
-    )
-  }
-}
-
-fn column_name(mut col: u32) -> String {
-  let mut chars = Vec::new();
-  while col > 0 {
-    col -= 1;
-    chars.push((b'A' + (col % 26) as u8) as char);
-    col /= 26;
-  }
-  chars.iter().rev().collect()
 }
 
 fn row_field_names(fields: Option<&x::RowFields>, cache_field_names: &[String]) -> Vec<String> {

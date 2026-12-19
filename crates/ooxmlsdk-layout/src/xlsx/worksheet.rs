@@ -161,7 +161,7 @@ struct SheetGeometry {
   drawing_screen_grid: Rc<OnceCell<Option<DrawingScreenGrid>>>,
   row_overrides: Box<[RowGeometry]>,
   scaled_manual_rows: Box<[RowGeometry]>,
-  merged_ranges: Box<[CellRange]>,
+  merged_ranges: Rc<[CellRange]>,
   default_row_height_pt: f32,
   default_visible_row_height_pt: f32,
   quantize_default_row_scale: bool,
@@ -248,8 +248,20 @@ pub(crate) enum SheetType {
   Unresolved,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HeaderFooterPicture {
+  pub name: String,
+  pub size_px: [u32; 2],
+  pub image: super::drawing::ImageResource,
+  pub crop: crate::model::ImageCrop,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SheetResourceCatalog {
+  pub(super) header_footer_pictures: Vec<HeaderFooterPicture>,
+  pub(super) binary_chart: Option<Box<super::legacy::chart::Chart>>,
+  pub(super) binary_notes: Vec<super::legacy::shape::Note>,
+  pub(super) circular_trace: Box<[CellAddress]>,
   pub(crate) drawings: Vec<DrawingResourceCatalog>,
   pub(crate) object_resources: WorksheetObjectResourceCatalog,
   pub(crate) printer_settings: Option<WindowsPrinterSettings>,
@@ -269,6 +281,8 @@ pub(crate) struct SheetMetrics {
   print_heading_metrics: Option<PrintHeadingMetrics>,
   pub(crate) settings: SheetSettingsCatalog,
   pub(crate) views: SheetViewCatalog,
+  /// The importer materialized the formula text for fixed output.
+  pub(super) formula_view: bool,
   pub(crate) format: SheetFormatModel,
   pub(crate) digit_width_pt: f32,
   printer_digit_width_pt: f32,
@@ -296,7 +310,7 @@ pub(crate) struct SheetMetrics {
   mac_excel12_shape_markers: bool,
   legacy_excel12_vml_control_snapshot_grid: bool,
   pub(crate) columns: Vec<ColumnModel>,
-  pub(crate) merged_ranges: Vec<String>,
+  pub(crate) merged_ranges: Rc<[CellRange]>,
   pub(crate) hyperlinks: Vec<HyperlinkModel>,
   pub(crate) row_breaks: Vec<PageBreakModel>,
   pub(crate) column_breaks: Vec<PageBreakModel>,
@@ -364,6 +378,15 @@ struct DrawingScreenRun {
 }
 
 impl DrawingScreenAxis {
+  fn origin_px(&self, cell: u32) -> f64 {
+    let next = self.runs.partition_point(|run| run.first <= cell);
+    if next == 0 {
+      return 0.;
+    }
+    let run = &self.runs[next - 1];
+    run.origin_px + f64::from((cell - run.first).min(run.count)) * run.size_px
+  }
+
   fn push(&mut self, first: u32, count: u32, extent_pt: f32) {
     let size_px = drawing_screen_pixels(extent_pt).floor();
     if count == 0 || !size_px.is_finite() || size_px <= 0.0 {
@@ -386,7 +409,10 @@ impl DrawingScreenAxis {
   }
 
   fn cell_at(&self, points: f32) -> Option<(u32, f64)> {
-    let pixels = drawing_screen_pixels(points).round();
+    self.cell_at_px(drawing_screen_pixels(points).round())
+  }
+
+  fn cell_at_px(&self, pixels: f64) -> Option<(u32, f64)> {
     if !pixels.is_finite() || pixels > self.end_px {
       return None;
     }
@@ -395,6 +421,25 @@ impl DrawingScreenAxis {
     let relative = pixels - run.origin_px;
     let count = ((relative / run.size_px) as u32).min(run.count - 1);
     Some((run.first + count, relative - f64::from(count) * run.size_px))
+  }
+
+  // Excel first expands a too-small frame symmetrically to contain its
+  // margins. The leading edge gets the odd pixel, even across a grid line.
+  fn fit_insets(
+    &self,
+    index: i32,
+    offset: i64,
+    span_px: f32,
+    insets_emu: i64,
+  ) -> Option<(i32, i64)> {
+    let missing = drawing_marker_screen_pixels(insets_emu).round() - f64::from(span_px);
+    if missing <= 0. {
+      return Some((index, offset));
+    }
+    let start = self.origin_px(u32::try_from(index).ok()?.checked_add(1)?)
+      + drawing_marker_screen_pixels(offset).round();
+    let (cell, pixels) = self.cell_at_px((start - (missing * 0.5).ceil()).max(0.))?;
+    Some((i32::try_from(cell - 1).ok()?, drawing_screen_emu(pixels)))
   }
 }
 
@@ -412,6 +457,13 @@ pub(crate) struct FixedOutputControlGeometry {
 struct ControlAnchorAxis {
   device_px: i64,
   projected_hundredths_px: i64,
+}
+
+pub(super) fn initial_column_characters(ui_language: &str) -> u32 {
+  match ui_language.split('-').next() {
+    Some("de" | "es" | "fr") => 10,
+    _ => 8,
+  }
 }
 
 impl PrinterColumnGrid {
@@ -476,11 +528,16 @@ impl PrinterColumnGrid {
           .map(|extent| extent.unpositioned_width_pt)
       })
     };
-    let screen_width = maximum_digit_width(OFFICE_WORKSHEET_FONT_DPI)?;
+    let screen_digit_width_px =
+      match super::text::bitmap_font_strike(style, OFFICE_WORKSHEET_FONT_DPI) {
+        Some(strike) => u32::from(strike.digit_width_px),
+        None => (maximum_digit_width(OFFICE_WORKSHEET_FONT_DPI)? * OFFICE_WORKSHEET_FONT_DPI
+          / units::POINTS_PER_INCH)
+          .round() as u32,
+      };
     let printer_digit_width_pt = maximum_digit_width(units::OFFICE_FIXED_OUTPUT_DPI)?;
-    (screen_width > 0.0 && printer_digit_width_pt > 0.0).then_some(Self {
-      screen_digit_width_px: (screen_width * OFFICE_WORKSHEET_FONT_DPI / units::POINTS_PER_INCH)
-        .round() as u32,
+    (screen_digit_width_px > 0 && printer_digit_width_pt > 0.0).then_some(Self {
+      screen_digit_width_px,
       printer_digit_width_pt,
     })
   }
@@ -517,9 +574,32 @@ impl PrinterColumnGrid {
     // establish quarter-digit side padding and an eight-device-pixel block.
     // 8.43 is a displayed character-width result, not an authored default
     // base: reusing it fails for both baseColWidth=10 and larger Normal fonts.
-    let characters = f64::from(format.base_column_width.unwrap_or(8));
+    self.base_screen_width_px(format.base_column_width.unwrap_or(8))
+  }
+
+  fn base_screen_width_px(self, characters: u32) -> f32 {
+    let characters = f64::from(characters);
     let digit_width = f64::from(self.screen_digit_width_px);
     ((characters * digit_width + self.screen_padding_px()) / 8.0).ceil() as f32 * 8.0
+  }
+
+  fn resolve_binary_columns(self, columns: &mut [ColumnModel], ui_language: &str) {
+    // Excel recognizes an unmarked ColInfo width against its localized
+    // initial grid, then applies DefColWidth to those default columns.
+    // fUserSet and fBestFit retain the authored width even at that size.
+    let initial = self.base_screen_width_px(initial_column_characters(ui_language));
+    for column in columns {
+      if column.custom_width || column.best_fit {
+        continue;
+      }
+      if let Some(width) = column.width {
+        if stored_column_width_to_screen_pixels(width, self.screen_digit_width_px) == initial {
+          column.width = None;
+        } else {
+          column.custom_width = true;
+        }
+      }
+    }
   }
 
   fn screen_padding_px(self) -> f64 {
@@ -545,6 +625,20 @@ fn measure_maximum_digit_width(mut measure: impl FnMut(&str) -> Option<f32>) -> 
   ('0'..='9').try_fold(0.0_f32, |maximum, digit| {
     Some(maximum.max(measure(digit.encode_utf8(&mut [0; 4]))?))
   })
+}
+
+/// XML Spreadsheet widths are in points. Excel snaps them on the Normal
+/// font's screen grid before storing them in 1/256 character units.
+pub(super) fn spreadsheetml_column_width(
+  styles: &StylesCatalog,
+) -> impl Fn(f64) -> f64 + Copy + use<> {
+  let grid = PrinterColumnGrid::from_style(&styles.default_font_text_style())
+    .unwrap_or(PrinterColumnGrid::ARIAL_10);
+  move |pt| {
+    let pixels =
+      (pt * f64::from(OFFICE_WORKSHEET_FONT_DPI) / f64::from(units::POINTS_PER_INCH)).round();
+    (pixels * 256. / f64::from(grid.screen_digit_width_px)).round() / 256.
+  }
 }
 
 pub(super) fn formula_column_widths(
@@ -672,6 +766,7 @@ pub(crate) struct PageBreakModel {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CalcRow {
   pub(crate) row_index: Option<u32>,
+  pub(super) binary_span_start: u16,
   pub(super) span_end_column: u32,
   pub(crate) height: Option<f64>,
   /// MS-XLSX §2.5.3 stores this baseline descent in 96dpi pixels.
@@ -710,7 +805,30 @@ pub(crate) struct CalcCell {
   pub(super) phonetics: Option<Rc<PhoneticText>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl CalcCell {
+  pub(super) fn from_binary_value(
+    address: CellAddress,
+    style: u32,
+    data_type: Option<x::CellValues>,
+    value: Option<String>,
+  ) -> Self {
+    let display_text = if data_type == Some(x::CellValues::Boolean) {
+      boolean_display_text(value.as_deref())
+    } else {
+      value.clone().unwrap_or_default()
+    };
+    Self {
+      address: Some(address),
+      style_index: Some(style),
+      data_type,
+      display_text,
+      cached_value: value,
+      ..Self::default()
+    }
+  }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FormulaModel {
   pub(crate) formula_type: x::CellFormulaValues,
   pub(crate) reference: Option<String>,
@@ -728,6 +846,56 @@ pub(crate) struct FormulaModel {
 }
 
 impl CalcSheet {
+  pub(super) fn from_binary_worksheet(
+    identity: SheetIdentity,
+    page_settings: CalcPageSettings,
+    mut metrics: SheetMetrics,
+    mut rows: Vec<CalcRow>,
+    styles: &StylesCatalog,
+  ) -> Self {
+    metrics.format.mso_document = true;
+    let font = styles.default_font_text_style();
+    metrics.digit_width_pt = quantize_digit_width_to_screen_pixel(measured_digit_width_pt(&font));
+    metrics.default_digit_width_pt = metrics.digit_width_pt;
+    metrics.printer_digit_width_pt = metrics.digit_width_pt;
+    metrics.theme_column_grid = PrinterColumnGrid::from_style(&font);
+    if let Some(grid) = metrics.theme_column_grid {
+      grid.resolve_binary_columns(&mut metrics.columns, styles.output_ui_language());
+      metrics.theme_cell_text_grid = styles.default_font_uses_theme();
+      metrics.unprofiled_excel_font_grid = !metrics.theme_cell_text_grid;
+    }
+    metrics.apply_binary_font_rows(&mut rows, styles);
+    if page_settings.print_headings {
+      metrics.print_heading_metrics = Some(PrintHeadingMetrics::from_styles(styles));
+    }
+    let mut geometry = SheetGeometry::new(&metrics, &rows, None, None);
+    if apply_automatic_text_row_heights(&mut rows, &geometry, &metrics, styles, SheetSource::Biff) {
+      geometry = SheetGeometry::new(&metrics, &rows, None, None);
+    }
+    let cell_positions = cell_positions(&rows);
+    let row_positions = row_positions(&rows);
+    metrics.set_paint_extents(&rows, styles, &row_positions, &cell_positions, |position| {
+      let row = &rows[position];
+      (row.binary_span_start != 0)
+        .then_some((u32::from(row.binary_span_start), row.span_end_column))
+    });
+    Self {
+      workbook_index: identity.workbook_index,
+      name: identity.name,
+      sheet_type: SheetType::Worksheet,
+      state: identity.state,
+      active: identity.active,
+      page_settings,
+      metrics,
+      resources: SheetResourceCatalog::default(),
+      rows,
+      geometry,
+      implicit_chartsheet_print_grid: None,
+      cell_positions,
+      row_positions,
+    }
+  }
+
   pub(crate) fn from_worksheet(
     identity: SheetIdentity,
     worksheet: x::Worksheet,
@@ -774,17 +942,17 @@ impl CalcSheet {
             .implicit_chartsheet_print_grid(styles, identity.active && identity.workbook_index == 0)
         })
         .flatten();
-    let has_legacy_form_controls = resources
+    let mut vml_shapes = resources
       .object_resources
       .vml_drawings
       .iter()
-      .flat_map(|drawing| &drawing.shapes)
-      .any(|shape| {
-        shape
-          .object_type
-          .as_deref()
-          .is_some_and(|object_type| matches!(object_type, "Checkbox" | "Radio" | "GBox"))
-      });
+      .flat_map(|drawing| &drawing.shapes);
+    let has_legacy_form_controls = vml_shapes.clone().any(|shape| {
+      shape
+        .object_type
+        .as_deref()
+        .is_some_and(|object_type| matches!(object_type, "Checkbox" | "Radio" | "GBox"))
+    });
     let has_modern_control_anchors = metrics
       .objects
       .controls
@@ -795,6 +963,15 @@ impl CalcSheet {
       has_legacy_form_controls,
       has_modern_control_anchors,
     );
+    if metrics.legacy_excel12_vml_control_snapshot_grid
+      && metrics.theme_column_grid.is_none()
+      && vml_shapes
+        .any(|shape| shape.object_type.as_deref() == Some("Checkbox") && shape.anchor.is_some())
+    {
+      // A VML-only checkbox projects both its cell and its offset through
+      // the Normal font, including the implicit widths of preceding columns.
+      metrics.theme_column_grid = PrinterColumnGrid::from_style(&styles.default_font_text_style());
+    }
     if metrics.legacy_excel12_vml_control_snapshot_grid
       && styles.normal_style_uses_explicit_arial_10()
       && !metrics.format.custom_height
@@ -915,23 +1092,19 @@ impl CalcSheet {
       .flatten()
       .filter(|dpi| *dpi > 0);
     let mut geometry = SheetGeometry::new(&metrics, &rows, horizontal_dpi, vertical_dpi);
-    if apply_automatic_text_row_heights(&mut rows, &geometry, &metrics, styles) {
+    if apply_automatic_text_row_heights(
+      &mut rows,
+      &geometry,
+      &metrics,
+      styles,
+      SheetSource::SpreadsheetMl,
+    ) {
       geometry = SheetGeometry::new(&metrics, &rows, horizontal_dpi, vertical_dpi);
     }
     let row_positions = row_positions(&rows);
-    metrics.row_span_end = rows
-      .iter()
-      .map(|row| row.span_end_column)
-      .max()
-      .unwrap_or(0);
-    metrics.row_paint_ends = inherited_row_paint_ends(&rows, styles, &row_positions);
-    metrics.column_paint_rows = inherited_column_paint_rows(
-      &worksheet,
-      &metrics.columns,
-      styles,
-      &positions,
-      &row_positions,
-    );
+    metrics.set_paint_extents(&rows, styles, &row_positions, &positions, |position| {
+      worksheet_row_spans(&worksheet.sheet_data.row[position])
+    });
     Self {
       workbook_index: identity.workbook_index,
       name: identity.name,
@@ -956,6 +1129,14 @@ impl CalcSheet {
   ) -> Self {
     let page_settings =
       CalcPageSettings::from_chartsheet(&chartsheet, resources.printer_settings.as_ref());
+    Self::chartsheet(identity, page_settings, resources)
+  }
+
+  pub(super) fn chartsheet(
+    identity: SheetIdentity,
+    page_settings: CalcPageSettings,
+    resources: SheetResourceCatalog,
+  ) -> Self {
     let metrics = SheetMetrics::default();
     let rows = Vec::new();
     let geometry = SheetGeometry::new(&metrics, &rows, None, None);
@@ -1100,7 +1281,7 @@ impl CalcSheet {
         });
       }
     }
-    for merged in &self.geometry.merged_ranges {
+    for merged in self.merged_ranges() {
       // An authored merge is a rectangular worksheet object even when its
       // anchor is blank. Office includes distant blank merges in the implicit
       // print extent (the POI many-merges fixture spans hundreds of pages).
@@ -1560,6 +1741,91 @@ impl CalcSheet {
     }
   }
 
+  pub(super) fn drawing_screen_size_pt(&self, size: [u32; 2], scale: f32) -> [f32; 2] {
+    let axes = self
+      .metrics
+      .normal_font_device_grid()
+      .map(NormalFontDeviceGrid::axes);
+    std::array::from_fn(|i| {
+      axes
+        .and_then(|grid| {
+          fixed_output_drawing_screen_offset_pt(f64::from(size[i]), grid[i], None, scale)
+        })
+        .unwrap_or_else(|| {
+          units::quantize_points_to_office_print_grid(
+            size[i] as f32 * units::POINTS_PER_INCH / OFFICE_WORKSHEET_FONT_DPI * scale,
+          )
+        })
+    })
+  }
+
+  pub(super) fn trace_anchor(&self, at: CellAddress, scale: f32) -> CellRect {
+    let mut rect = self.fixed_output_cell_rect_with_merge(at, false, scale);
+    // Excel divides the integer worksheet dimensions before converting the
+    // offset to the printer grid. A 99-pixel column anchors at pixel 24.
+    let width = self
+      .theme_drawing_screen_column_width_pt(at.col)
+      .or_else(|| self.modern_excel_arial_drawing_screen_column_width_pt(at.col));
+    let height = self.drawing_screen_row_height_pt(at.row);
+    let pixels =
+      |extent: Option<f32>| extent.map(|value| drawing_screen_pixels(value).round() as u32);
+    let [x, y] = self.drawing_screen_size_pt(
+      [
+        pixels(width).unwrap_or_default() / 4,
+        pixels(height).unwrap_or_default() / 2,
+      ],
+      scale,
+    );
+    rect.x_pt += if width.is_some() {
+      x
+    } else {
+      rect.width_pt * 0.25
+    };
+    rect.y_pt += if height.is_some() {
+      y
+    } else {
+      rect.height_pt * 0.5
+    };
+    rect.width_pt = 0.;
+    rect.height_pt = 0.;
+    rect
+  }
+
+  // MS-XLS OfficeArtClientAnchorSheet stores 1/1024 of a column and
+  // 1/256 of a row, measured on the worksheet before printer scaling.
+  pub(super) fn binary_drawing_marker(
+    &self,
+    col: u16,
+    dx: u16,
+    row: u16,
+    dy: u16,
+  ) -> super::drawing::DrawingMarkerModel {
+    let [x, y] = self.binary_marker_offsets_px([col, dx, row, dy]);
+    // The BIFF host caches whole worksheet pixels before mapping
+    // the offset through the Normal font's device ratio.
+    super::drawing::DrawingMarkerModel {
+      column: i32::from(col),
+      column_offset_emu: drawing_screen_emu(x.round()),
+      row: i32::from(row),
+      row_offset_emu: drawing_screen_emu(y.round()),
+    }
+  }
+
+  pub(super) fn binary_marker_offsets_px(&self, [col, dx, row, dy]: [u16; 4]) -> [f64; 2] {
+    let c = u32::from(col) + 1;
+    let r = u32::from(row) + 1;
+    let width = self
+      .theme_drawing_screen_column_width_pt(c)
+      .unwrap_or_else(|| self.column_width_pt(c));
+    let height = self
+      .drawing_screen_row_height_pt(r)
+      .unwrap_or_else(|| self.row_height_pt(r));
+    [
+      drawing_screen_pixels(width) * f64::from(dx as i16) / 1024.,
+      drawing_screen_pixels(height) * f64::from(dy as i16) / 256.,
+    ]
+  }
+
   pub(crate) fn marker_position_pt(
     &self,
     marker: &super::drawing::DrawingMarkerModel,
@@ -1760,9 +2026,17 @@ impl CalcSheet {
     }
   }
 
-  fn drawing_screen_grid(&self) -> Option<DrawingScreenGrid> {
-    // Absolute VML group frames address the 192dpi worksheet cell grid.
-    // Build its spans lazily only for sheets that print these groups.
+  fn drawing_screen_grid(&self) -> Option<&DrawingScreenGrid> {
+    self
+      .geometry
+      .drawing_screen_grid
+      .get_or_init(|| self.build_drawing_screen_grid())
+      .as_ref()
+  }
+
+  fn build_drawing_screen_grid(&self) -> Option<DrawingScreenGrid> {
+    // VML group frames and BIFF chart layout address the worksheet screen grid.
+    // Build its spans lazily only for sheets that need these coordinates.
     self.metrics.theme_column_grid?;
     let default_height = self.metrics.default_drawing_screen_row_height_pt?;
     let implicit_height = if self.metrics.format.zero_height {
@@ -1867,16 +2141,105 @@ impl CalcSheet {
     )
   }
 
+  // Legacy chart auto-layout runs on the worksheet screen grid before
+  // the host maps the two cell markers to the printer.
+  pub(super) fn drawing_screen_extent_px(
+    &self,
+    anchor: &super::drawing::DrawingAnchorModel,
+  ) -> Option<[f32; 2]> {
+    self.drawing_screen_span_px(anchor.from.as_ref()?, anchor.to.as_ref()?)
+  }
+
+  pub(super) fn autofit_text_origin(
+    &self,
+    anchor: &super::drawing::DrawingAnchorModel,
+    insets_emu: [i64; 2],
+  ) -> Option<super::drawing::DrawingMarkerModel> {
+    let start = anchor.from.as_ref()?;
+    let [width, height] = self.drawing_screen_extent_px(anchor)?;
+    let grid = self.drawing_screen_grid()?;
+    let (column, column_offset_emu) =
+      grid
+        .columns
+        .fit_insets(start.column, start.column_offset_emu, width, insets_emu[0])?;
+    let (row, row_offset_emu) =
+      grid
+        .rows
+        .fit_insets(start.row, start.row_offset_emu, height, insets_emu[1])?;
+    Some(super::drawing::DrawingMarkerModel {
+      column,
+      column_offset_emu,
+      row,
+      row_offset_emu,
+    })
+  }
+
+  pub(super) fn drawing_screen_span_px(
+    &self,
+    from: &super::drawing::DrawingMarkerModel,
+    to: &super::drawing::DrawingMarkerModel,
+  ) -> Option<[f32; 2]> {
+    let origin = self.drawing_origin_span_px(from, to)?;
+    let size = [
+      origin[0] + drawing_marker_screen_pixels(to.column_offset_emu)
+        - drawing_marker_screen_pixels(from.column_offset_emu),
+      origin[1] + drawing_marker_screen_pixels(to.row_offset_emu)
+        - drawing_marker_screen_pixels(from.row_offset_emu),
+    ]
+    .map(|v| v.round() as f32);
+    size.iter().all(|&v| v > 0.).then_some(size)
+  }
+
+  pub(super) fn drawing_origin_span_px(
+    &self,
+    from: &super::drawing::DrawingMarkerModel,
+    to: &super::drawing::DrawingMarkerModel,
+  ) -> Option<[f64; 2]> {
+    let grid = self.drawing_screen_grid()?;
+    let position = |m: &super::drawing::DrawingMarkerModel| {
+      let address = marker_address(m);
+      [
+        grid.columns.origin_px(address.col),
+        grid.rows.origin_px(address.row),
+      ]
+    };
+    let start = position(from);
+    let end = position(to);
+    Some(std::array::from_fn(|i| end[i] - start[i]))
+  }
+
+  pub(super) fn bounded_drawing_span_px(
+    &self,
+    from: &super::drawing::DrawingMarkerModel,
+    to: &super::drawing::DrawingMarkerModel,
+  ) -> Option<[f64; 2]> {
+    let grid = self.drawing_screen_grid()?;
+    // Like the printer mapping, clamp only the whole-pixel part of
+    // each offset. A resized cell can be shorter than the saved marker.
+    let bounded = |axis: &DrawingScreenAxis, cell: u32, emu: i64| {
+      let limit = axis.origin_px(cell.saturating_add(1)) - axis.origin_px(cell);
+      let px = drawing_marker_screen_pixels(emu);
+      px.round().min(limit) + (px - px.round())
+    };
+    let offsets = |m: &super::drawing::DrawingMarkerModel| {
+      let address = marker_address(m);
+      [
+        bounded(&grid.columns, address.col, m.column_offset_emu),
+        bounded(&grid.rows, address.row, m.row_offset_emu),
+      ]
+    };
+    let origin = self.drawing_origin_span_px(from, to)?;
+    let start = offsets(from);
+    let end = offsets(to);
+    Some(std::array::from_fn(|i| origin[i] + end[i] - start[i]))
+  }
+
   pub(super) fn fixed_output_vml_group_rect_pt(
     &self,
     rect: CellRect,
     scale: f32,
   ) -> Option<CellRect> {
-    let grid = self
-      .geometry
-      .drawing_screen_grid
-      .get_or_init(|| self.drawing_screen_grid())
-      .as_ref()?;
+    let grid = self.drawing_screen_grid()?;
     let position = |x, y| {
       self.fixed_output_vml_screen_position_pt(
         grid.columns.cell_at(x)?,
@@ -2012,18 +2375,7 @@ impl CalcSheet {
     shape: &super::object_resources::VmlShapeModel,
   ) -> Option<(f32, f32, f32, f32)> {
     let anchor = self.metrics.objects.anchor_for_vml_shape(shape)?;
-    let from = super::drawing::DrawingMarkerModel {
-      column: anchor.from_column,
-      column_offset_emu: anchor.from_column_offset_emu,
-      row: anchor.from_row,
-      row_offset_emu: anchor.from_row_offset_emu,
-    };
-    let to = super::drawing::DrawingMarkerModel {
-      column: anchor.to_column,
-      column_offset_emu: anchor.to_column_offset_emu,
-      row: anchor.to_row,
-      row_offset_emu: anchor.to_row_offset_emu,
-    };
+    let [from, to] = anchor.markers();
     let (x1, y1) = self.marker_position_pt(&from);
     let (x2, y2) = self.marker_position_pt(&to);
     Some((x1.min(x2), y1.min(y2), (x2 - x1).abs(), (y2 - y1).abs()))
@@ -2034,8 +2386,33 @@ impl CalcSheet {
     shape: &super::object_resources::VmlShapeModel,
     scale: f32,
   ) -> Option<FixedOutputControlGeometry> {
-    let anchor = self.metrics.objects.anchor_for_vml_shape(shape)?;
-    let (from, to, percentage) = self.fixed_output_control_axes(anchor, scale)?;
+    let [from, to] = if let Some(anchor) = self.metrics.objects.anchor_for_vml_shape(shape) {
+      anchor.markers()
+    } else if self.uses_legacy_excel12_vml_control_snapshot_grid()
+      && shape.object_type.as_deref() == Some("Checkbox")
+    {
+      shape.anchor?.control_markers()?
+    } else {
+      return None;
+    };
+    self.printed_control_geometry(&from, &to, scale)
+  }
+
+  pub(super) fn drawing_control_geometry(
+    &self,
+    anchor: &super::drawing::DrawingAnchorModel,
+    scale: f32,
+  ) -> Option<FixedOutputControlGeometry> {
+    self.printed_control_geometry(anchor.from.as_ref()?, anchor.to.as_ref()?, scale)
+  }
+
+  fn printed_control_geometry(
+    &self,
+    from: &super::drawing::DrawingMarkerModel,
+    to: &super::drawing::DrawingMarkerModel,
+    scale: f32,
+  ) -> Option<FixedOutputControlGeometry> {
+    let (from, to, percentage) = self.fixed_output_control_axes(from, to, scale)?;
     fixed_output_control_geometry_from_axes(from, to, percentage)
   }
 
@@ -2044,7 +2421,8 @@ impl CalcSheet {
     anchor: &ObjectAnchorModel,
     scale: f32,
   ) -> Option<CellRect> {
-    let (from, to, percentage) = self.fixed_output_control_axes(anchor, scale)?;
+    let [from, to] = anchor.markers();
+    let (from, to, percentage) = self.fixed_output_control_axes(&from, &to, scale)?;
     projected_control_anchor_rect(from, to, percentage).map(|(rect, _)| rect)
   }
 
@@ -2057,7 +2435,8 @@ impl CalcSheet {
 
   fn fixed_output_control_axes(
     &self,
-    anchor: &ObjectAnchorModel,
+    from: &super::drawing::DrawingMarkerModel,
+    to: &super::drawing::DrawingMarkerModel,
     scale: f32,
   ) -> Option<([ControlAnchorAxis; 2], [ControlAnchorAxis; 2], u32)> {
     let grid = self.metrics.normal_font_device_grid().or_else(|| {
@@ -2083,12 +2462,12 @@ impl CalcSheet {
     if percentage == 0 {
       return None;
     }
-    let endpoint = |column, row, x, y| {
-      let column = u32::try_from(column).ok()?.checked_add(1)?;
-      let row = u32::try_from(row).ok()?.checked_add(1)?;
+    let endpoint = |marker: &super::drawing::DrawingMarkerModel| {
+      let column = u32::try_from(marker.column).ok()?.checked_add(1)?;
+      let row = u32::try_from(marker.row).ok()?.checked_add(1)?;
       Some([
         fixed_output_control_axis(
-          x,
+          marker.column_offset_emu,
           (grid.screen_width_px, grid.printer_width_px),
           self.fixed_output_column_range_width_pt(column, column, 1.0),
           (
@@ -2098,7 +2477,7 @@ impl CalcSheet {
           percentage,
         )?,
         fixed_output_control_axis(
-          y,
+          marker.row_offset_emu,
           (grid.screen_height_px, grid.printer_height_px),
           self.fixed_output_row_range_height_pt(row, row, 1.0),
           (
@@ -2109,19 +2488,7 @@ impl CalcSheet {
         )?,
       ])
     };
-    let from = endpoint(
-      anchor.from_column,
-      anchor.from_row,
-      anchor.from_column_offset_emu,
-      anchor.from_row_offset_emu,
-    )?;
-    let to = endpoint(
-      anchor.to_column,
-      anchor.to_row,
-      anchor.to_column_offset_emu,
-      anchor.to_row_offset_emu,
-    )?;
-    Some((from, to, percentage))
+    Some((endpoint(from)?, endpoint(to)?, percentage))
   }
 
   pub(crate) fn column_width_pt(&self, column: u32) -> f32 {
@@ -2147,6 +2514,24 @@ impl CalcSheet {
 
   pub(crate) fn row_height_pt(&self, row_index: u32) -> f32 {
     self.geometry.row_height_pt(row_index)
+  }
+
+  pub(super) fn range_has_visible_cells(&self, range: CellRange) -> bool {
+    if self
+      .geometry
+      .column_range_width_pt(range.start.col, range.end.col)
+      == 0.0
+    {
+      return false;
+    }
+    // Test the actual heights. Subtracting two accumulated f32 offsets
+    // can give a hidden row a small nonzero height far down the sheet.
+    let rows = &self.geometry.row_overrides;
+    let first = rows.partition_point(|r| r.index < range.start.row);
+    let end = rows.partition_point(|r| r.index <= range.end.row);
+    (self.geometry.default_row_height_pt > 0.0
+      && end - first < (range.end.row - range.start.row + 1) as usize)
+      || rows[first..end].iter().any(|r| r.height_pt > 0.0)
   }
 
   pub(crate) fn default_text_line_height_pt(&self) -> f32 {
@@ -2230,29 +2615,9 @@ impl CalcSheet {
   }
 
   pub(super) fn center_across_end_column(&self, start: CellAddress, styles: &StylesCatalog) -> u32 {
-    // Center Across Selection spans adjacent, empty cells with the same
-    // horizontal alignment. Their individual fills and borders still paint.
-    let mut end = start.col;
-    while end < XLSX_MAX_COLUMN {
-      let address = CellAddress {
-        col: end + 1,
-        ..start
-      };
-      let Some(cell) = self.cell_at(address) else {
-        break;
-      };
-      if cell.has_value()
-        || styles
-          .alignment_for_cell(cell.style_index)
-          .and_then(|alignment| alignment.horizontal)
-          != Some(x::HorizontalAlignmentValues::CenterContinuous)
-        || self.merged_range_for_cell(address).is_some()
-      {
-        break;
-      }
-      end = address.col;
-    }
-    end
+    self
+      .geometry
+      .center_across_end_column(start, styles, |address| self.cell_at(address))
   }
 
   pub(super) fn row_at(&self, row: u32) -> Option<&CalcRow> {
@@ -2432,6 +2797,40 @@ fn should_infer_excel14_worksheet_profile(
 }
 
 impl SheetGeometry {
+  fn center_across_end_column<'a>(
+    &self,
+    start: CellAddress,
+    styles: &StylesCatalog,
+    mut cell_at: impl FnMut(CellAddress) -> Option<&'a CalcCell>,
+  ) -> u32 {
+    // Center Across Selection spans adjacent, empty cells with the same
+    // horizontal alignment. Their individual fills and borders still paint.
+    let mut end = start.col;
+    while end < XLSX_MAX_COLUMN {
+      let address = CellAddress {
+        col: end + 1,
+        ..start
+      };
+      let Some(cell) = cell_at(address) else {
+        break;
+      };
+      if cell.has_value()
+        || styles
+          .alignment_for_cell(cell.style_index)
+          .and_then(|alignment| alignment.horizontal)
+          != Some(x::HorizontalAlignmentValues::CenterContinuous)
+        || self
+          .merged_ranges
+          .iter()
+          .any(|range| range.contains(address))
+      {
+        break;
+      }
+      end = address.col;
+    }
+    end
+  }
+
   fn new(
     metrics: &SheetMetrics,
     rows: &[CalcRow],
@@ -2558,12 +2957,16 @@ impl SheetGeometry {
     // Far columns still need printer-dot precision when subtracting two sheet offsets.
     let mut column_offsets_pt = Vec::with_capacity(XLSX_MAX_COLUMN as usize + 1);
     column_offsets_pt.push(0.0);
+    // Excel doubles the realized column pitch in formula view. Doubling
+    // the stored character count instead changes the initial MDW rounding.
+    let pitch = if metrics.formula_view { 2.0 } else { 1.0 };
     for column in 1..=XLSX_MAX_COLUMN {
       let width = quantize_points_to_printer_dpi(
         column_width_from_metrics(metrics, column, default_column_width_pt, stored_column_grid),
         horizontal_dpi,
       );
-      column_offsets_pt.push(column_offsets_pt.last().copied().unwrap_or(0.0) + f64::from(width));
+      column_offsets_pt
+        .push(column_offsets_pt.last().copied().unwrap_or(0.0) + f64::from(width) * pitch);
     }
 
     let default_manual_grid = metrics
@@ -2680,11 +3083,7 @@ impl SheetGeometry {
       drawing_screen_grid: Rc::new(OnceCell::new()),
       row_overrides,
       scaled_manual_rows,
-      merged_ranges: metrics
-        .merged_ranges
-        .iter()
-        .filter_map(|reference| CellRange::parse_a1_range(reference))
-        .collect(),
+      merged_ranges: Rc::clone(&metrics.merged_ranges),
       default_row_height_pt,
       default_visible_row_height_pt,
       quantize_default_row_scale: default_manual_grid.is_some(),
@@ -3101,11 +3500,87 @@ fn worksheet_row_span_block(row: u32) -> u32 {
 }
 
 impl SheetMetrics {
+  // Excel realizes BIFF heights with the current Normal font's device
+  // metrics. Authored rows use the same grid as automatic font extents.
+  fn apply_binary_font_rows(&mut self, rows: &mut [CalcRow], styles: &StylesCatalog) {
+    let Some(height) = automatic_device_font_row_height_pt(styles) else {
+      return;
+    };
+    let columns = RowFontColumn::from_ranges(
+      self
+        .columns
+        .iter()
+        .map(|c| (c.first, c.last, c.style_index)),
+    );
+    let Some(mut grid) = AutomaticRowGrid::for_source(&columns, styles, height, SheetSource::Biff)
+    else {
+      return;
+    };
+    // BIFF Big5 Ming uses a distinct lower-extent conversion. With
+    // 12 pt Normal, Excel maps 6, 8 and 13 screen dots of descent to
+    // 24, 32 and 52 printer dots independently of the row height.
+    if styles.font_records.first().is_some_and(|f| {
+      f.charset == Some(136)
+        && f
+          .name
+          .as_deref()
+          .is_some_and(|n| n == "新細明體" || n.eq_ignore_ascii_case("PMingLiU"))
+        && f.size_pt.is_some_and(|pt| pt.get() == 12.)
+    }) {
+      grid.normal_print_lower_px = grid.normal_screen_lower_px.map(|v| v * 4.);
+    }
+    self.custom_row_print_grid = Some(grid);
+    self.automatic_row_grid = Some(grid);
+    self.row_font_columns = columns;
+    // Keep the screen pitch for two-cell objects before substituting the
+    // printer pitch. BIFF anchors measure fractional rows on the former.
+    self.default_drawing_screen_row_height_pt = Some(if self.format.custom_height {
+      worksheet_device_manual_row_height_pt(self.loaded_default_row_height_pt())
+    } else {
+      let (screen, printer) = grid.row_heights(grid.column_extents, false, false);
+      self.format.default_row_height = f64::from(printer);
+      screen
+    });
+    let mut font_extents = HashMap::new();
+    for row in rows.iter_mut().filter(|row| !row.custom_height) {
+      let fonts = automatic_row_cell_fonts(
+        &row.cells,
+        row.style_index,
+        &self.row_font_columns,
+        styles,
+        &mut font_extents,
+        &self.merged_ranges,
+        &HashMap::new(),
+      );
+      let (screen, printer) = grid.row_heights(fonts, row.thick_top, row.thick_bottom);
+      row.automatic_screen_height_pt = Some(screen);
+      row.automatic_printer_height_pt = Some(printer);
+    }
+  }
+
   fn uses_legacy_calibri_default_columns(&self) -> bool {
     self.legacy_calibri_implicit_columns
       && self.format.mso_document
       && self.format.default_column_width.is_none()
       && self.format.base_column_width.is_none_or(|width| width == 8)
+  }
+
+  fn set_paint_extents<I: IntoIterator<Item = (u32, u32)>>(
+    &mut self,
+    rows: &[CalcRow],
+    styles: &StylesCatalog,
+    row_positions: &[(u32, usize)],
+    cells: &HashMap<CellAddress, (usize, usize)>,
+    spans: impl Fn(usize) -> I,
+  ) {
+    self.row_span_end = rows
+      .iter()
+      .map(|row| row.span_end_column)
+      .max()
+      .unwrap_or(0);
+    self.row_paint_ends = inherited_row_paint_ends(rows, styles, row_positions, cells);
+    self.column_paint_rows =
+      inherited_column_paint_rows(spans, &self.columns, styles, cells, row_positions);
   }
 
   pub(super) fn inherited_row_paint_extends_to(&self, address: CellAddress) -> bool {
@@ -3122,6 +3597,7 @@ fn inherited_row_paint_ends(
   rows: &[CalcRow],
   styles: &StylesCatalog,
   row_positions: &[(u32, usize)],
+  cells: &HashMap<CellAddress, (usize, usize)>,
 ) -> Box<[CellAddress]> {
   let mut paint_by_style = HashMap::new();
   let mut ends = Vec::new();
@@ -3130,17 +3606,22 @@ fn inherited_row_paint_ends(
   for block in row_positions.chunk_by(|&(left, _), &(right, _)| {
     worksheet_row_span_block(left) == worksheet_row_span_block(right)
   }) {
-    let Some(&(last_painted_row, _)) = block.iter().rev().find(|&&(row, position)| {
-      (1..=XLSX_MAX_ROW).contains(&row)
-        && !rows[position].hidden
-        && rows[position].style_index.is_some_and(|style| {
-          *paint_by_style
-            .entry(style)
-            .or_insert_with(|| styles.cell_has_visible_paint(Some(style)))
-        })
-    }) else {
+    let mut painted_rows = block
+      .iter()
+      .rev()
+      .filter(|&&(row, position)| {
+        (1..=XLSX_MAX_ROW).contains(&row)
+          && !rows[position].hidden
+          && rows[position].style_index.is_some_and(|style| {
+            *paint_by_style
+              .entry(style)
+              .or_insert_with(|| styles.cell_has_visible_paint(Some(style)))
+          })
+      })
+      .peekable();
+    if painted_rows.peek().is_none() {
       continue;
-    };
+    }
     let Some(last_column) = block
       .iter()
       .flat_map(|&(_, position)| {
@@ -3159,16 +3640,32 @@ fn inherited_row_paint_ends(
     else {
       continue;
     };
-    ends.push(CellAddress {
-      col: last_column,
-      row: last_painted_row,
-    });
+    // A stored cell owns its format, even when it is a blank clearing the
+    // row border. Its own paint is accounted for in used_range. Only gaps
+    // in the block can extend the printed sheet through row inheritance.
+    let mut end = CellAddress { col: 0, row: 0 };
+    for &(row, _) in painted_rows {
+      let mut col = last_column;
+      while col > end.col && cells.contains_key(&CellAddress { col, row }) {
+        col -= 1;
+      }
+      if col > end.col {
+        end.col = col;
+        end.row = end.row.max(row);
+        if col == last_column {
+          break;
+        }
+      }
+    }
+    if end.col > 0 {
+      ends.push(end);
+    }
   }
   ends.into_boxed_slice()
 }
 
-fn inherited_column_paint_rows(
-  worksheet: &x::Worksheet,
+fn inherited_column_paint_rows<I: IntoIterator<Item = (u32, u32)>>(
+  spans: impl Fn(usize) -> I,
   columns: &[ColumnModel],
   styles: &StylesCatalog,
   cell_positions: &HashMap<CellAddress, (usize, usize)>,
@@ -3209,7 +3706,7 @@ fn inherited_column_paint_rows(
     .filter(|&col| painted[col as usize])
     .collect();
   for &(row_index, position) in row_positions.iter().rev() {
-    for (first, last) in worksheet_row_spans(&worksheet.sheet_data.row[position]) {
+    for (first, last) in spans(position) {
       while let Some(&col) = pending.range(first..=last).next() {
         last_rows[col as usize] = last_rows[col as usize].max(row_index);
         pending.remove(&col);
@@ -3379,6 +3876,28 @@ impl CellAddress {
     }
     (col > 0 && row > 0).then_some(Self { col, row })
   }
+}
+
+impl CellRange {
+  pub(super) fn to_a1_range_string(self) -> String {
+    format!(
+      "{}{}:{}{}",
+      column_name(self.start.col),
+      self.start.row,
+      column_name(self.end.col),
+      self.end.row
+    )
+  }
+}
+
+fn column_name(mut col: u32) -> String {
+  let mut chars = Vec::new();
+  while col > 0 {
+    col -= 1;
+    chars.push((b'A' + (col % 26) as u8) as char);
+    col /= 26;
+  }
+  chars.iter().rev().collect()
 }
 
 impl CellRange {
@@ -4084,6 +4603,7 @@ impl SheetMetrics {
         }),
       },
       views,
+      formula_view: false,
       default_digit_width_pt,
       indexed_scatter_print_grid: false,
       modern_excel_explicit_calibri_grid,
@@ -4145,7 +4665,7 @@ impl SheetMetrics {
           merge_cells
             .merge_cell
             .iter()
-            .map(|merge_cell| merge_cell.reference.clone())
+            .filter_map(|merge_cell| CellRange::parse_a1_range(&merge_cell.reference))
             .collect()
         })
         .unwrap_or_default(),
@@ -4257,6 +4777,11 @@ fn fixed_output_drawing_marker_font_offset_pt(
     None,
     scale,
   )
+}
+
+pub(super) fn drawing_screen_emu(pixels: f64) -> i64 {
+  (pixels * ooxmlsdk::units::EMUS_PER_INCH as f64 / f64::from(OFFICE_WORKSHEET_FONT_DPI)).round()
+    as i64
 }
 
 fn drawing_marker_screen_pixels(offset_emu: i64) -> f64 {
@@ -4627,6 +5152,10 @@ impl SheetResourceCatalog {
     Ok(Self {
       drawings,
       object_resources,
+      binary_chart: None,
+      binary_notes: Vec::new(),
+      circular_trace: Box::default(),
+      header_footer_pictures: Vec::new(),
       printer_settings,
       comments,
       tables,
@@ -4858,21 +5387,18 @@ fn worksheet_rows(
             &merged_ranges,
             &HashMap::new(),
           );
-          let extra_pixels = u8::from(row.thick_top.is_some_and(|value| value.as_bool()))
-            + u8::from(row.thick_bot.is_some_and(|value| value.as_bool()));
-          let screen_height_px = fonts.height_px() + f32::from(extra_pixels);
-          (
-            Some(
-              (screen_height_px * units::POINTS_PER_INCH / OFFICE_WORKSHEET_FONT_DPI)
-                .min(OFFICE_AUTOMATIC_ROW_HEIGHT_LIMIT_PT),
-            ),
-            grid.print_height_from_screen_pixels(screen_height_px),
-          )
+          let (screen, printer) = grid.row_heights(
+            fonts,
+            row.thick_top.is_some_and(|value| value.as_bool()),
+            row.thick_bot.is_some_and(|value| value.as_bool()),
+          );
+          (Some(screen), printer)
         });
       let automatic_screen_height_pt = automatic_row_extents.and_then(|(screen, _)| screen);
       let automatic_printer_height_pt = automatic_row_extents.map(|(_, printer)| printer);
       CalcRow {
         row_index: Some(row_index),
+        binary_span_start: 0,
         span_end_column: worksheet_row_spans(row)
           .map(|(_, last)| last)
           .max()
@@ -4956,7 +5482,7 @@ fn phonetic_font_row_band_px(style: &crate::model::TextStyle) -> Option<f32> {
   } else {
     0
   };
-  let font = device_font_vertical_metrics(&face, worksheet_font_ppem(style), char_set)?;
+  let (_, font) = worksheet_font_metrics(&face, style, worksheet_font_ppem(style), char_set)?;
   // The reading band adds the screen font's Windows ascent and descent
   // and one pixel of clearance above the base text. Convert the complete
   // row to printer dots through the same Normal font grid as other rows.
@@ -5042,6 +5568,13 @@ fn automatic_row_cell_fonts(
       continue;
     };
     let alignment = styles.text_alignment_for_cell(cell.style_index, cell.phonetics.is_some());
+    // At a quarter turn AutoFit uses the projected advance below. The
+    // unrotated font box would impose a second minimum, even on empty
+    // formatted cells. Excel's 18 and 32 pt controls keep the same row
+    // height for blanks, then grow with the width of the first letter.
+    if matches!(alignment.and_then(|a| a.text_rotation), Some(90 | 180)) {
+      continue;
+    }
     let wrapped_content =
       alignment.is_some_and(|alignment| alignment.wrap_text) && cell.has_stored_content();
     let merged = merged_ranges.iter().find(|range| {
@@ -5059,7 +5592,7 @@ fn automatic_row_cell_fonts(
       continue;
     }
     let phonetic_band_px = cell.phonetics.as_ref().and_then(|phonetics| {
-      phonetic_font_row_band_px(&styles.phonetic_text_style(phonetics.font_id))
+      phonetic_font_row_band_px(&styles.indexed_text_style(phonetics.font_id))
     });
     let mut include = |mut font: AutomaticRowExtents| {
       if descent_only {
@@ -5105,11 +5638,18 @@ fn automatic_row_cell_fonts(
   fonts
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetSource {
+  Biff,
+  SpreadsheetMl,
+}
+
 fn apply_automatic_text_row_heights(
   rows: &mut [CalcRow],
   geometry: &SheetGeometry,
   metrics: &SheetMetrics,
   styles: &StylesCatalog,
+  source: SheetSource,
 ) -> bool {
   let Some(grid) = metrics.automatic_row_grid else {
     return false;
@@ -5118,8 +5658,29 @@ fn apply_automatic_text_row_heights(
     grid.print_manual_height_pt(f64::from(OFFICE_AUTOMATIC_ROW_HEIGHT_LIMIT_PT));
   let mut text_metrics = TextMetrics::new();
   let mut font_extents = HashMap::new();
-  let mut wrap_screen_grid = None;
-  let themed_east_asian_normal = styles.normal_style_uses_theme_east_asian_font();
+  let mut screen_grid = None;
+  let mut worksheet_grid = |text_metrics: &mut TextMetrics| {
+    *screen_grid.get_or_insert_with(|| {
+      let normal = styles.default_font_text_style();
+      let columns = metrics
+        .theme_column_grid
+        .or(metrics.legacy_themed_column_grid)
+        .or_else(|| PrinterColumnGrid::from_style(&normal));
+      let increment = text_metrics
+        .gdi_device_character_advances_pt("   ", &normal, OFFICE_WORKSHEET_FONT_DPI)
+        .map_or_else(
+          || styles.fixed_output_alignment_indent_increment_pt(text_metrics),
+          |advances| advances.iter().sum::<f32>(),
+        );
+      (columns, increment)
+    })
+  };
+  // Japanese and Big5 sheets fit on the screen grid. At 192 dpi a
+  // 169-pixel column fits six proportional Japanese glyphs on one line
+  // even when the print device can paint only five.
+  let use_screen_width = styles.normal_style_uses_theme_east_asian_font()
+    || metrics.unprofiled_excel_font_grid
+      && matches!(styles.font_charset_for_cell(None), Some(128 | 136));
   let mut changed = false;
   for row in rows {
     let Some(mut height) = row
@@ -5177,13 +5738,14 @@ fn apply_automatic_text_row_heights(
         geometry.column_width_pt(address.col),
         &mut text_metrics,
         styles.auxiliary_line_break_font(),
+        false,
       )
       .and_then(|mut lines| lines.pop())
       {
         rich_final_lines.insert(address, range);
       }
     }
-    for cell in &row.cells {
+    for (position, cell) in row.cells.iter().enumerate() {
       let Some(address) = cell.address() else {
         continue;
       };
@@ -5196,12 +5758,21 @@ fn apply_automatic_text_row_heights(
         continue;
       }
       let alignment = styles.text_alignment_for_cell(cell.style_index, cell.phonetics.is_some());
-      if alignment.and_then(|a| a.text_rotation) == Some(255) {
+      if let Some(stacked) = alignment.filter(|a| a.text_rotation == Some(255)) {
         let measured = automatic_font_row_extents(styles, cell.style_index).map(|font| {
           let slots = super::display::stacked_cell_text_slot_count(&cell.display_text);
+          // AutoFit measures vertical indentation on the worksheet grid.
+          // Arial 10 reserves 24 screen pixels per level (9 pt at 192 dpi).
+          let levels = stacked.indent_levels();
+          let indent_px = if levels > 0 {
+            let (_, step) = worksheet_grid(&mut text_metrics);
+            step * levels as f32 * OFFICE_WORKSHEET_FONT_DPI / units::POINTS_PER_INCH
+          } else {
+            0.0
+          };
           // Excel retains a two-pixel outer allowance around the upright
           // slots. With a 38-pixel Calibri pitch, twenty slots make 762 px.
-          (font.ascent_px + font.descent_px) * slots as f32 + 2.0
+          (font.ascent_px + font.descent_px) * slots as f32 + 2.0 + indent_px
         });
         if let Some(screen_height) = measured {
           let extra_pixels = u8::from(row.thick_top) + u8::from(row.thick_bottom);
@@ -5231,7 +5802,9 @@ fn apply_automatic_text_row_heights(
             &style,
             font,
             degrees,
-            alignment.wrap_text,
+            alignment
+              .wrap_text
+              .then_some(row.height.unwrap_or_default() as f32),
             &mut text_metrics,
           )
         });
@@ -5258,7 +5831,18 @@ fn apply_automatic_text_row_heights(
       let style = styles.text_style_for_cell(cell.style_index);
       let synthetic_bold = style.bold
         && crate::fonts::cached_text_face(&style).is_some_and(|face| face.synthetic_bold);
-      let width = geometry.column_width_pt(address.col);
+      // Wrapped Center Across Selection fits the same span that paints
+      // the caption. Keep its individual cells for grid and border layout.
+      let end_column =
+        if wrap_alignment.horizontal == Some(x::HorizontalAlignmentValues::CenterContinuous) {
+          let mut following = row.cells[position + 1..].iter();
+          geometry.center_across_end_column(address, styles, |next| {
+            following.find(|other| other.address() == Some(next))
+          })
+        } else {
+          address.col
+        };
+      let width = geometry.column_range_width_pt(address.col, end_column);
       let hidden_column = (width <= 0.0)
         .then(|| {
           metrics
@@ -5274,50 +5858,63 @@ fn apply_automatic_text_row_heights(
       // Hidden columns participate at their stored worksheet widths. A
       // synthesized-bold face adds a screen pixel per glyph during fitting.
       let levels = wrap_alignment.indent_levels();
-      let (width, screen_metrics) =
-        if levels > 0 || hidden_column.is_some() || synthetic_bold || themed_east_asian_normal {
-          let (columns, increment) = wrap_screen_grid.get_or_insert_with(|| {
-            let normal = styles.default_font_text_style();
-            let columns = metrics
-              .theme_column_grid
-              .or(metrics.legacy_themed_column_grid)
-              .or_else(|| PrinterColumnGrid::from_style(&normal));
-            let increment = text_metrics
-              .gdi_device_character_advances_pt("   ", &normal, OFFICE_WORKSHEET_FONT_DPI)
-              .map_or_else(
-                || styles.fixed_output_alignment_indent_increment_pt(&mut text_metrics),
-                |advances| advances.iter().sum(),
-              );
-            (columns, increment)
-          });
-          let screen_width = columns.and_then(|grid| {
-            if let Some(column) = hidden_column {
-              Some(metrics.authored_screen_column_width_pt(Some(column), grid))
-            } else {
-              metrics.screen_column_width_pt(address.col, grid)
-            }
-          });
-          let width = screen_width.unwrap_or(width);
-          if width <= 0.0 {
-            continue;
+      // The Normal font determines the worksheet column width. A Latin
+      // BIFF run with an explicit face still uses its own integer advances
+      // and insets when Normal resolves to an East Asian theme font.
+      let integer_screen = source == SheetSource::Biff
+        && levels == 0
+        && hidden_column.is_none()
+        && (!use_screen_width || styles.cell_overrides_east_asian_font(cell.style_index))
+        && (cell.display_text.is_ascii()
+          || !encoding_rs::WINDOWS_1252.encode(&cell.display_text).2);
+      let (width, screen_metrics) = if levels > 0
+        || hidden_column.is_some()
+        || synthetic_bold
+        || use_screen_width
+        || integer_screen
+      {
+        let (columns, increment) = worksheet_grid(&mut text_metrics);
+        let screen_width = columns.and_then(|grid| {
+          if let Some(column) = hidden_column {
+            Some(metrics.authored_screen_column_width_pt(Some(column), grid))
+          } else if end_column > address.col {
+            Some(
+              (address.col..=end_column)
+                .filter_map(|col| metrics.screen_column_width_pt(col, grid))
+                .sum(),
+            )
+          } else {
+            metrics.screen_column_width_pt(address.col, grid)
           }
-          (width - *increment * levels as f32, screen_width.is_some())
-        } else {
-          (width, false)
-        };
-      let measurement = if screen_metrics {
-        // The native edit-device sweep establishes integer Verdana
-        // advances and a twelve-pixel reserve at 192 dpi.
-        let integer_advances = style
-          .font_family
-          .as_deref()
-          .is_some_and(|family| family.eq_ignore_ascii_case("Verdana"));
-        super::display::CellTextWrapMetrics::WorksheetScreen {
-          synthetic_bold,
-          integer_advances,
+        });
+        let width = screen_width.unwrap_or(width);
+        if width <= 0.0 {
+          continue;
+        }
+        (width - increment * levels as f32, screen_width.is_some())
+      } else {
+        (width, false)
+      };
+      use super::display::CellTextWrapMetrics;
+      let measurement = if !screen_metrics {
+        CellTextWrapMetrics::Natural
+      } else if synthetic_bold {
+        CellTextWrapMetrics::WorksheetSyntheticBold
+      } else if integer_screen {
+        CellTextWrapMetrics::WorksheetInteger {
+          fixed_inset_px: None,
+        }
+      } else if style
+        .font_family
+        .as_deref()
+        .is_some_and(|family| family.eq_ignore_ascii_case("Verdana"))
+      {
+        // The indented Verdana controls reserve twelve screen pixels.
+        CellTextWrapMetrics::WorksheetInteger {
+          fixed_inset_px: Some(12),
         }
       } else {
-        super::display::CellTextWrapMetrics::Natural
+        CellTextWrapMetrics::WorksheetScreen
       };
       let Some(mut block) = automatic_font_row_extents(styles, cell.style_index) else {
         continue;
@@ -5330,6 +5927,7 @@ fn apply_automatic_text_row_heights(
           width,
           &mut text_metrics,
           styles.auxiliary_line_break_font(),
+          integer_screen && screen_metrics,
         ) {
           if let Some((last, [_, ..])) = lines.split_last() {
             // Earlier rich lines contribute their full heights. The last
@@ -5404,7 +6002,7 @@ fn rotated_text_row_height_px(
   style: &crate::model::TextStyle,
   font: AutomaticRowExtents,
   degrees: f32,
-  wrap_text: bool,
+  wrap_height_pt: Option<f32>,
   metrics: &mut TextMetrics,
 ) -> Option<f32> {
   // Office AutoFit measures the screen font before rotating the text block.
@@ -5413,7 +6011,31 @@ fn rotated_text_row_height_px(
   // bold/length controls establish this width independently of the angle.
   let mut digit = rotated_screen_text_width_px("0", style, metrics)?;
   let font_height = font.ascent_px + font.descent_px;
-  let (width, height) = if wrap_text {
+  if let Some(height) = wrap_height_pt
+    && degrees.abs() == 90.0
+    && height.is_finite()
+    && height > 0.0
+    && runs.is_empty()
+  {
+    // A quarter turn makes the saved row height the wrapping extent.
+    // Excel AutoFit keeps the longest resulting line, so changing only
+    // the starting row height can change the final height.
+    let inset = 2.0 * (digit / 4.0).ceil() + 1.0;
+    let available = (height * OFFICE_WORKSHEET_FONT_DPI / units::POINTS_PER_INCH).round() - inset;
+    let lines = super::display::wrapped_cell_text_ranges(
+      text,
+      available.max(1.0),
+      false,
+      None,
+      true,
+      |range| rotated_screen_text_width_px(&text[range], style, metrics).unwrap_or(f32::INFINITY),
+    );
+    let longest = lines.into_iter().try_fold(0.0_f32, |width, range| {
+      Some(width.max(rotated_screen_text_width_px(&text[range], style, metrics)?))
+    })?;
+    return Some(longest.round() + inset);
+  }
+  let (width, height) = if wrap_height_pt.is_some() {
     let width = text.lines().try_fold(0.0_f32, |width, line| {
       Some(width.max(rotated_screen_text_width_px(line, style, metrics)?))
     })?;
@@ -5458,7 +6080,7 @@ fn rotated_screen_text_width_px(
   let pixels_per_point = OFFICE_WORKSHEET_FONT_DPI / units::POINTS_PER_INCH;
   if !face.synthetic_bold
     && let Some(extent) =
-      metrics.gdi_hinted_text_extents_pt(text, &style, OFFICE_WORKSHEET_FONT_DPI)
+      metrics.gdi_printer_text_extents_pt(text, &style, OFFICE_WORKSHEET_FONT_DPI)
   {
     return Some(extent.unpositioned_width_pt * pixels_per_point);
   }
@@ -5659,6 +6281,32 @@ pub(super) fn printer_font_line_extents_px(
   Some((height + reserve, upper))
 }
 
+pub(super) fn printer_script_line_extents_px(
+  style: &crate::model::TextStyle,
+  char_set: u8,
+  text_metrics: &mut TextMetrics,
+) -> Option<(f32, f32)> {
+  let alignment = super::text::automatic_vertical_alignment(style)?;
+  let mut nominal = style.clone();
+  super::text::restore_automatic_escapement(&mut nominal);
+  let (height, upper) = printer_font_line_extents_px(&nominal, char_set, text_metrics)?;
+  let font = printer_font_vertical_metrics(&nominal, char_set, text_metrics)?;
+  let (size, shift) = super::text::vertical_alignment_device_metrics(
+    f32::from(printer_font_ppem(&nominal)),
+    alignment,
+  );
+  nominal.font_size_pt = size * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  let script = printer_font_vertical_metrics(&nominal, char_set, text_metrics)?;
+  // Excel retains the nominal printer box. A raised run moves the
+  // shared baseline down by its excess ascent. Lowering a run leaves
+  // that baseline in place and extends the line below it.
+  let excess = font.script_overflow_px(script, shift);
+  Some((
+    height + excess,
+    upper + if shift > 0.0 { excess } else { 0.0 },
+  ))
+}
+
 fn printer_font_ppem(style: &crate::model::TextStyle) -> u16 {
   (style.font_size_pt * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH)
     .round()
@@ -5714,6 +6362,14 @@ pub(super) struct PrinterFontVerticalMetrics {
 }
 
 impl PrinterFontVerticalMetrics {
+  fn script_overflow_px(self, script: Self, shift_px: f32) -> f32 {
+    if shift_px > 0.0 {
+      (script.ascent_px + shift_px - self.ascent_px).max(0.0)
+    } else {
+      (script.descent_px - shift_px - self.descent_px).max(0.0)
+    }
+  }
+
   pub(super) fn height_px(self) -> f32 {
     self.ascent_px + self.descent_px
   }
@@ -5937,15 +6593,21 @@ struct RowFontColumn {
 
 impl RowFontColumn {
   fn from_worksheet(worksheet: &x::Worksheet) -> Vec<Self> {
-    let mut styled = worksheet
-      .columns
-      .iter()
-      .flat_map(|columns| &columns.column)
-      .filter_map(|column| {
-        let style = Some(column.style?);
-        let first = column.min.max(1);
-        let last = column.max.min(XLSX_MAX_COLUMN);
-        (first <= last).then_some(Self { first, last, style })
+    Self::from_ranges(
+      worksheet
+        .columns
+        .iter()
+        .flat_map(|columns| &columns.column)
+        .map(|column| (column.min, column.max, column.style)),
+    )
+  }
+
+  fn from_ranges(ranges: impl Iterator<Item = (u32, u32, Option<u32>)>) -> Vec<Self> {
+    let mut styled = ranges
+      .filter_map(|(first, last, style)| {
+        let first = first.max(1);
+        let last = last.min(XLSX_MAX_COLUMN);
+        (style.is_some() && first <= last).then_some(Self { first, last, style })
       })
       .collect::<Vec<_>>();
     styled.sort_by_key(|column| column.first);
@@ -6013,7 +6675,21 @@ impl AutomaticRowGrid {
     styles: &StylesCatalog,
     normal_print_height_pt: f32,
   ) -> Option<Self> {
-    let normal_extents = automatic_font_row_extents(styles, None)?;
+    Self::for_source(
+      columns,
+      styles,
+      normal_print_height_pt,
+      SheetSource::SpreadsheetMl,
+    )
+  }
+
+  fn for_source(
+    columns: &[RowFontColumn],
+    styles: &StylesCatalog,
+    normal_print_height_pt: f32,
+    source: SheetSource,
+  ) -> Option<Self> {
+    let cell_extents = automatic_font_row_extents(styles, None)?;
     let normal_style = styles.default_font_text_style();
     let char_set = if normal_style.font_charset == Some(ooxmlsdk_fonts::FontCharset::Symbol) {
       2
@@ -6024,11 +6700,15 @@ impl AutomaticRowGrid {
       printer_font_vertical_metrics(&normal_style, char_set, &mut TextMetrics::new());
     let normal_print_height_px =
       (normal_print_height_pt * units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH).round();
-    // The device conversion belongs to the Normal font, whereas unstyled
-    // cells can select a different font through cellXF0. Preserve the old
-    // row-height owner and measure the new lower ratio independently.
-    let normal_screen_lower_px =
-      automatic_text_font_row_extents(&normal_style, char_set).map(|font| font.descent_px + 1.0);
+    let normal_screen = automatic_text_font_row_extents(&normal_style, char_set);
+    // In BIFF, XF 0 is a style XF. Excel varies both devices with FONT 0
+    // even when XF 0 points at another face. Arial 12 over Helv 10 thus
+    // maps 40 screen pixels to 123 printer dots. Keep the column font separate.
+    let normal_extents = match source {
+      SheetSource::Biff => normal_screen.unwrap_or(cell_extents),
+      SheetSource::SpreadsheetMl => cell_extents,
+    };
+    let normal_screen_lower_px = normal_screen.map(|font| font.descent_px + 1.0);
     let mut extents = AutomaticRowFonts::default();
     let mut column_baseline_descent_px = Some(0.0_f32);
     let mut include = |font: AutomaticRowExtents, style_index| {
@@ -6041,7 +6721,7 @@ impl AutomaticRowGrid {
         });
       }
     };
-    let mut fonts = HashMap::from([(None, Some(normal_extents))]);
+    let mut fonts = HashMap::from([(None, Some(cell_extents))]);
     for column in columns {
       let font = (*fonts
         .entry(column.style)
@@ -6057,6 +6737,19 @@ impl AutomaticRowGrid {
       column_baseline_descent_px,
       column_extents: extents,
     })
+  }
+
+  fn row_heights(
+    self,
+    fonts: AutomaticRowFonts,
+    thick_top: bool,
+    thick_bottom: bool,
+  ) -> (f32, f32) {
+    let extra_pixels = u8::from(thick_top) + u8::from(thick_bottom);
+    let pixels = fonts.height_px() + f32::from(extra_pixels);
+    let screen = (pixels * units::POINTS_PER_INCH / OFFICE_WORKSHEET_FONT_DPI)
+      .min(OFFICE_AUTOMATIC_ROW_HEIGHT_LIMIT_PT);
+    (screen, self.print_height_from_screen_pixels(pixels))
   }
 
   fn print_height_pt(self, fonts: AutomaticRowFonts) -> f32 {
@@ -6122,6 +6815,28 @@ fn worksheet_font_ppem(style: &crate::model::TextStyle) -> u16 {
     .clamp(1.0, f32::from(u16::MAX)) as u16
 }
 
+fn worksheet_font_metrics(
+  face: &skrifa::FontRef<'_>,
+  style: &crate::model::TextStyle,
+  ppem: u16,
+  char_set: u8,
+) -> Option<(f32, PrinterFontVerticalMetrics)> {
+  if let Some(strike) = super::text::bitmap_font_strike_for_ppem(style, ppem) {
+    return Some((
+      f32::from(strike.em_px),
+      PrinterFontVerticalMetrics {
+        ascent_px: f32::from(strike.ascent_px),
+        descent_px: f32::from(strike.descent_px),
+        external_leading_px: 0.0,
+      },
+    ));
+  }
+  Some((
+    f32::from(ppem),
+    device_font_vertical_metrics(face, ppem, char_set)?,
+  ))
+}
+
 fn automatic_text_font_row_extents(
   style: &crate::model::TextStyle,
   char_set: u8,
@@ -6131,17 +6846,17 @@ fn automatic_text_font_row_extents(
   let face_data = crate::fonts::cached_text_face(style)?;
   let face = skrifa::FontRef::from_index(face_data.data.as_slice(), face_data.index).ok()?;
   let ppem = worksheet_font_ppem(style);
-  let font = device_font_vertical_metrics(&face, ppem, char_set)?;
+  let (em, font) = worksheet_font_metrics(&face, style, ppem, char_set)?;
   let units_per_em = f32::from(face.head().ok()?.units_per_em());
   let ascent = font.ascent_px;
   let descent = font.descent_px;
-  let scale = f32::from(ppem) / units_per_em;
-  // Native screen EMFs place Lucida10's baseline29px into a36px row:
-  // its hinted ascent28 exceeds the27px em. Keep that overshoot on both
-  // sides of the row baseline;8/12pt and Arial/TNR/Calibri controls have none.
-  let overshoot = (ascent - f32::from(ppem)).max(0.0);
+  let scale = em / units_per_em;
+  // Native screen EMFs place Lucida 10's baseline 29px into a 36px row.
+  // Its hinted ascent of 28 exceeds the 27px em. Keep that overshoot on
+  // both sides of the row baseline, including for selected bitmap strikes.
+  let overshoot = (ascent - em).max(0.0);
   let mut extents = AutomaticRowExtents::from_device_metrics(
-    f32::from(ppem) + overshoot,
+    em + overshoot,
     descent + overshoot,
     font.external_leading_px,
   );
@@ -6162,15 +6877,13 @@ fn automatic_text_font_row_extents(
   if let Some(alignment) = super::text::automatic_vertical_alignment(style) {
     let (size_px, shift_px) =
       super::text::vertical_alignment_device_metrics(f32::from(ppem), alignment);
-    let script = device_font_vertical_metrics(&face, size_px as u16, char_set)?;
+    let (_, script) = worksheet_font_metrics(&face, style, size_px as u16, char_set)?;
     // Screen AutoFit retains the nominal font box and uses the part of a
     // script that projects past its GDI ascent or descent. Superscript adds
     // the upper excess. Subscript adds its lower excess on both sides.
-    if alignment == x::VerticalAlignmentRunValues::Superscript {
-      extents.ascent_px += (script.ascent_px + shift_px - ascent).max(0.0);
-    } else {
-      let excess = (script.descent_px - shift_px - descent).max(0.0);
-      extents.ascent_px += excess;
+    let excess = font.script_overflow_px(script, shift_px);
+    extents.ascent_px += excess;
+    if alignment == x::VerticalAlignmentRunValues::Subscript {
       extents.descent_px += excess;
     }
   }
@@ -6197,12 +6910,13 @@ fn screen_font_has_row_baseline(style: &crate::model::TextStyle) -> bool {
 pub(super) fn font_participates_in_fixed_output_row_baseline(
   alignment: Option<super::styles::AlignmentRecord>,
 ) -> bool {
+  // Shrink-to-fit affects the painted run. The original bottom-aligned
+  // font still contributes its descent to the common row baseline.
   alignment.is_none_or(|alignment| {
     alignment
       .vertical
       .is_none_or(|vertical| vertical == x::VerticalAlignmentValues::Bottom)
       && alignment.text_rotation.unwrap_or(0) == 0
-      && !alignment.shrink_to_fit
   })
 }
 
@@ -6468,16 +7182,21 @@ fn cell_text(cell: &x::Cell, shared: Option<&SharedStringModel>, value: Option<&
       .as_deref()
       .map(inline_string_text)
       .unwrap_or_default(),
-    Some(x::CellValues::Boolean) => match cell
-      .cell_value
-      .as_ref()
-      .and_then(|value| value.xml_content.as_deref())
-    {
-      Some(value) if boolean_cell_value(value) => "TRUE".to_string(),
-      Some(_) => "FALSE".to_string(),
-      None => String::new(),
-    },
+    Some(x::CellValues::Boolean) => boolean_display_text(
+      cell
+        .cell_value
+        .as_ref()
+        .and_then(|value| value.xml_content.as_deref()),
+    ),
     _ => value.unwrap_or_default().to_owned(),
+  }
+}
+
+fn boolean_display_text(value: Option<&str>) -> String {
+  match value {
+    Some(value) if boolean_cell_value(value) => "TRUE".to_owned(),
+    Some(_) => "FALSE".to_owned(),
+    None => String::new(),
   }
 }
 
@@ -6746,6 +7465,30 @@ mod tests {
   }
 
   #[test]
+  fn vml_checkbox_client_pixels_use_the_normal_grid_before_clamping() {
+    let anchor = super::super::object_resources::VmlClientAnchor {
+      from_col: 1,
+      from_col_offset_px: 11,
+      from_row: 1,
+      from_row_offset_px: 904,
+      to_col: 3,
+      to_col_offset_px: 41,
+      to_row: 3,
+      to_row_offset_px: 1,
+    };
+    let [from, to] = anchor.control_markers().unwrap();
+    let axis = |offset, grid, height| {
+      fixed_output_control_axis(offset, grid, height, (0.0, height), 100)
+        .unwrap()
+        .device_px
+    };
+    assert_eq!(axis(from.column_offset_emu, (15, 46), 50.04), 34);
+    assert_eq!(axis(to.column_offset_emu, (15, 46), 50.04), 126);
+    assert_eq!(axis(from.row_offset_emu, (36, 113), 13.56), 113);
+    assert_eq!(axis(to.row_offset_emu, (36, 113), 13.56), 3);
+  }
+
+  #[test]
   fn printer_checkbox_offsets_clamp_after_each_device_conversion() {
     let axis = fixed_output_control_axis(100 * 12_700, (15, 46), 42.36, (0.36, 19.92), 47).unwrap();
     assert_eq!(axis.device_px, 169);
@@ -6861,19 +7604,7 @@ mod tests {
   fn empty_row(row_index: Option<u32>) -> CalcRow {
     CalcRow {
       row_index,
-      span_end_column: 0,
-      height: None,
-      dy_descent_pt: None,
-      explicit_wrapped_line_count: None,
-      automatic_font_height_pt: None,
-      automatic_screen_height_pt: None,
-      automatic_printer_height_pt: None,
-      custom_height: false,
-      thick_top: false,
-      thick_bottom: false,
-      style_index: None,
-      hidden: false,
-      cells: Vec::new(),
+      ..Default::default()
     }
   }
 
@@ -7082,8 +7813,8 @@ mod tests {
 
   #[test]
   fn automatic_font_boxes_include_native_hinted_ascent_overshoot() {
-    // Independent xlScreen EMFs cover sizes on both sides of Lucida's
-    // hinted ascent > em boundary; the other three families have no overshoot.
+    // Independent xlScreen EMFs and Excel row heights cover both outline
+    // overshoot and bitmap strikes shared across nominal sizes.
     for (family, size, pixels) in [
       ("Lucida Sans Unicode", 8.0, 26.0),
       ("Lucida Sans Unicode", 9.0, 30.0),
@@ -7093,6 +7824,16 @@ mod tests {
       ("Lucida Sans Unicode", 11.0, 36.0),
       ("Lucida Sans Unicode", 12.0, 40.0),
       ("Lucida Sans Unicode", 14.0, 46.0),
+      ("MS Sans Serif", 8.0, 26.0),
+      ("MS Sans Serif", 9.0, 31.0),
+      ("MS Sans Serif", 10.0, 33.0),
+      ("MS Sans Serif", 11.0, 33.0),
+      ("MS Sans Serif", 12.0, 41.0),
+      ("MS Sans Serif", 14.0, 51.0),
+      ("Courier", 9.0, 25.0),
+      ("Courier", 9.5, 31.0),
+      ("Courier", 10.0, 31.0),
+      ("Courier New", 9.5, 33.0),
       ("Times New Roman", 10.0, 35.0),
       ("Arial", 10.0, 34.0),
       ("Calibri", 11.0, 38.0),
@@ -7217,6 +7958,26 @@ mod tests {
         assert_eq!(sheet.vml_anchor_offset_pt(&control, 9, true), 6.75);
       }
     }
+  }
+
+  #[test]
+  fn automatic_text_margins_expand_across_worksheet_cells_on_whole_pixels() {
+    let mut axis = DrawingScreenAxis::default();
+    axis.push(1, 30, 13.5);
+    let top = drawing_screen_emu(16.);
+    let margins = 3_600_000 + 45_720;
+    for (span, row, offset) in [
+      (726., 3, 32.),
+      (727., 3, 32.),
+      (728., 3, 33.),
+      (766., 4, 16.),
+    ] {
+      assert_eq!(
+        axis.fit_insets(4, top, span, margins),
+        Some((row, drawing_screen_emu(offset)))
+      );
+    }
+    assert_eq!(axis.fit_insets(0, top, 1., margins), Some((0, 0)));
   }
 
   #[test]
@@ -7363,6 +8124,21 @@ mod tests {
   }
 
   #[test]
+  fn biff_default_width_recognition_uses_the_ui_grid_before_sheet_defaults() {
+    let columns = |language| {
+      let mut columns = [2722., 2723., 2739., 2740., 2738.].map(|w| ColumnModel {
+        width: Some(w / 256.),
+        ..Default::default()
+      });
+      columns[4].custom_width = true;
+      PrinterColumnGrid::ARIAL_10.resolve_binary_columns(&mut columns, language);
+      columns.map(|c| c.width.is_none())
+    };
+    assert_eq!(columns("es-MX"), [false, true, true, false, false]);
+    assert_eq!(columns("en-US"), [false; 5]);
+  }
+
+  #[test]
   fn excel_stored_column_width_restores_integer_screen_pixels() {
     assert_eq!(stored_column_width_to_screen_pixels(5.0, 15), 75.0);
     assert_eq!(stored_column_width_to_screen_pixels(4.570_312_5, 15), 69.0);
@@ -7502,6 +8278,20 @@ mod tests {
   }
 
   #[test]
+  fn bitmap_normal_font_uses_screen_digits_and_printer_outlines() {
+    let grid = PrinterColumnGrid::from_style(&crate::model::TextStyle {
+      font_family: Some("MS Sans Serif".into()),
+      fallback_font_family: Some("Arial".into()),
+      font_size_pt: 10.0,
+      ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(grid.screen_digit_width_px, 14);
+    assert!((grid.printer_digit_width_pt - 5.52).abs() < 0.001);
+    assert!((grid.default_width_pt(&SheetFormatModel::default()) - 50.52).abs() < 0.001);
+  }
+
+  #[test]
   fn printer_column_font_metrics_match_native_gdi_devices() {
     for (family, size, screen, printer) in [
       ("DengXian", 8.0, 11, 35.0),
@@ -7519,6 +8309,8 @@ mod tests {
       ("Arial", 11.0, 16, 51.0),
       ("Arial", 12.0, 18, 56.0),
       ("Arial", 20.0, 29, 93.0),
+      ("Courier", 9.5, 15, 47.0),
+      ("Courier", 11.0, 16, 55.0),
       ("SimSun", 8.0, 11, 34.0),
       ("SimSun", 10.0, 14, 42.0),
       ("SimSun", 11.0, 15, 46.0),
@@ -9634,7 +10426,8 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
       .unwrap();
     part.set_data(&mut package, br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
       <fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>
-      <cellXfs count="2"><xf fontId="0"/><xf fontId="0" applyAlignment="1"><alignment textRotation="255"/></xf></cellXfs></styleSheet>"#.to_vec()).unwrap();
+      <cellXfs count="3"><xf fontId="0"/><xf fontId="0" applyAlignment="1"><alignment textRotation="255"/></xf>
+      <xf fontId="0" applyAlignment="1"><alignment textRotation="255" horizontal="left" vertical="bottom" indent="2"/></xf></cellXfs></styleSheet>"#.to_vec()).unwrap();
     let styles = StylesCatalog::from_workbook_part(
       &package,
       &workbook,
@@ -9647,6 +10440,7 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
         <row r="1"><c r="A1" s="1" t="inlineStr"><is><t>A</t></is></c></row>
         <row r="2"><c r="A2" s="1" t="inlineStr"><is><t>A B</t></is></c></row>
         <row r="3" ht="30" customHeight="1"><c r="A3" s="1" t="inlineStr"><is><t>ABCDEFGHI</t></is></c></row>
+        <row r="4"><c r="A4" s="2" t="inlineStr"><is><t>A</t></is></c></row>
         </sheetData></worksheet>"#,
     )
     .unwrap();
@@ -9672,6 +10466,8 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
     assert!(three_slots > one_slot * 2.9, "{one_slot}, {three_slots}");
     assert!(three_slots < one_slot * 3.1, "{one_slot}, {three_slots}");
     assert!(sheet.row_height_pt(3) < three_slots);
+    let indented = sheet.row_height_pt(4);
+    assert!(one_slot < indented && indented < three_slots);
   }
 
   #[test]
@@ -9717,7 +10513,7 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
             minimum_height_px: 0.0,
           },
           angle as f32,
-          false,
+          None,
           &mut metrics,
         )
         .unwrap();
@@ -9726,6 +10522,31 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
           "{family} {size} {angle}: {actual} vs {expected}"
         );
       }
+    }
+  }
+
+  #[test]
+  fn rotated_autofit_wraps_on_the_saved_height_before_measuring_the_longest_line() {
+    let style = crate::model::TextStyle {
+      font_family: Some("Arial".into()),
+      font_size_pt: 6.,
+      bold: true,
+      ..Default::default()
+    };
+    let mut metrics = TextMetrics::new();
+    let font = AutomaticRowExtents {
+      ascent_px: 16.,
+      descent_px: 5.,
+      minimum_height_px: 0.,
+    };
+    for (height, text, expected) in [
+      (58.5, "Tolerance Analysis", 152.),
+      (58.5, "Marketing Requirement Change", 105.),
+      (96., "Marketing Requirement Change", 248.),
+    ] {
+      let measured =
+        rotated_text_row_height_px(text, &[], &style, font, -90., Some(height), &mut metrics);
+      assert_eq!(measured, Some(expected), "{text} at {height} pt");
     }
   }
 
@@ -9749,7 +10570,7 @@ Number</t></is></c></row><row r="4" ht="{cache}"><c r="A4" s="2" t="inlineStr"><
         minimum_height_px: 0.0,
       },
       45.0,
-      false,
+      None,
       &mut metrics,
     )
     .expect("Calibri GDI extent");

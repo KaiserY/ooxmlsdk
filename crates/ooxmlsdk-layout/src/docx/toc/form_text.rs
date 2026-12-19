@@ -59,8 +59,7 @@ pub(super) fn refresh(
       styles,
     );
     let text = if form.default_text.is_empty() {
-      style.wordprocessingml_form_text_blank_cell = true;
-      "\u{2002}".repeat(5)
+      blank_form_text(&mut style)
     } else {
       form.default_text.clone()
     };

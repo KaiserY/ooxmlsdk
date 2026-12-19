@@ -9,8 +9,8 @@ use crate::program::{
   FormulaStructuredReferencePart, FormulaStructuredReferenceSpecifier,
 };
 use crate::{
-  AddressFlags, CellAddress, CellRange, FormulaErrorValue, FormulaOperator, FormulaValue,
-  QualifiedRange, SheetId, SheetName, parser,
+  AddressFlags, CellAddress, CellRange, FormulaOperator, FormulaValue, QualifiedRange, SheetId,
+  SheetName, parser,
 };
 
 pub(crate) fn function_name_cow<'doc>(
@@ -434,53 +434,13 @@ pub(crate) fn formula_operator_from_lex(operator: parser::LexOperator) -> Formul
   }
 }
 
-pub(crate) fn formula_error_from_lex(error: parser::LexErrorValue) -> FormulaErrorValue {
-  match error {
-    parser::LexErrorValue::Null => FormulaErrorValue::Null,
-    parser::LexErrorValue::Div0 => FormulaErrorValue::Div0,
-    parser::LexErrorValue::Value => FormulaErrorValue::Value,
-    parser::LexErrorValue::Ref => FormulaErrorValue::Ref,
-    parser::LexErrorValue::Name => FormulaErrorValue::Name,
-    parser::LexErrorValue::Num => FormulaErrorValue::Num,
-    parser::LexErrorValue::NA => FormulaErrorValue::NA,
-    parser::LexErrorValue::GettingData => FormulaErrorValue::GettingData,
-    parser::LexErrorValue::Spill => FormulaErrorValue::Spill,
-    parser::LexErrorValue::Calc => FormulaErrorValue::Calc,
-    parser::LexErrorValue::Error => FormulaErrorValue::Error,
-    parser::LexErrorValue::NotImplemented => FormulaErrorValue::NotImplemented,
-    parser::LexErrorValue::CircularReference => FormulaErrorValue::CircularReference,
-    parser::LexErrorValue::IllegalChar => FormulaErrorValue::IllegalChar,
-    parser::LexErrorValue::IllegalArgument => FormulaErrorValue::IllegalArgument,
-    parser::LexErrorValue::IllegalParameter => FormulaErrorValue::IllegalParameter,
-    parser::LexErrorValue::Pair => FormulaErrorValue::Pair,
-    parser::LexErrorValue::PairExpected => FormulaErrorValue::PairExpected,
-    parser::LexErrorValue::OperatorExpected => FormulaErrorValue::OperatorExpected,
-    parser::LexErrorValue::VariableExpected => FormulaErrorValue::VariableExpected,
-    parser::LexErrorValue::Parameter => FormulaErrorValue::Parameter,
-    parser::LexErrorValue::CodeOverflow => FormulaErrorValue::CodeOverflow,
-    parser::LexErrorValue::StringOverflow => FormulaErrorValue::StringOverflow,
-    parser::LexErrorValue::StackOverflow => FormulaErrorValue::StackOverflow,
-    parser::LexErrorValue::InvalidVariable => FormulaErrorValue::InvalidVariable,
-    parser::LexErrorValue::InvalidOpcode => FormulaErrorValue::InvalidOpcode,
-    parser::LexErrorValue::InvalidStackValue => FormulaErrorValue::InvalidStackValue,
-    parser::LexErrorValue::InvalidToken => FormulaErrorValue::InvalidToken,
-    parser::LexErrorValue::NoConvergence => FormulaErrorValue::NoConvergence,
-    parser::LexErrorValue::NoAddin => FormulaErrorValue::NoAddin,
-    parser::LexErrorValue::NoMacro => FormulaErrorValue::NoMacro,
-    parser::LexErrorValue::NestedArray => FormulaErrorValue::NestedArray,
-    parser::LexErrorValue::MatrixSize => FormulaErrorValue::MatrixSize,
-    parser::LexErrorValue::BadArrayContent => FormulaErrorValue::BadArrayContent,
-    parser::LexErrorValue::LinkFormulaNeedingCheck => FormulaErrorValue::LinkFormulaNeedingCheck,
-  }
-}
-
 pub(crate) fn formula_value_from_array_constant<'doc>(
   value: parser::ArrayConstantValue<'_>,
 ) -> FormulaValue<'doc> {
   match value {
     parser::ArrayConstantValue::Number(value) => FormulaValue::Number(value),
     parser::ArrayConstantValue::Boolean(value) => FormulaValue::Boolean(value),
-    parser::ArrayConstantValue::Error(value) => FormulaValue::Error(formula_error_from_lex(value)),
+    parser::ArrayConstantValue::Error(value) => FormulaValue::Error(value),
     parser::ArrayConstantValue::Text(value) => match value {
       parser::TextLiteral::Borrowed(value) => FormulaValue::String(Cow::Owned(value.into())),
       parser::TextLiteral::Owned(value) => FormulaValue::String(Cow::Owned(value)),

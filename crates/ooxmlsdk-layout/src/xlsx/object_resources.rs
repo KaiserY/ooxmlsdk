@@ -174,6 +174,34 @@ pub(crate) struct VmlClientAnchor {
 }
 
 impl VmlClientAnchor {
+  /// Without controlPr, ClientData supplies whole worksheet pixels.
+  /// Keep oversized offsets until the printer clamps them to their cells.
+  pub(super) fn control_markers(self) -> Option<[super::drawing::DrawingMarkerModel; 2]> {
+    use super::worksheet::drawing_screen_emu;
+    let marker = |column: u32, x: i32, row: u32, y: i32| {
+      Some(super::drawing::DrawingMarkerModel {
+        column: column.try_into().ok()?,
+        column_offset_emu: drawing_screen_emu(f64::from(x)),
+        row: row.try_into().ok()?,
+        row_offset_emu: drawing_screen_emu(f64::from(y)),
+      })
+    };
+    Some([
+      marker(
+        self.from_col,
+        self.from_col_offset_px,
+        self.from_row,
+        self.from_row_offset_px,
+      )?,
+      marker(
+        self.to_col,
+        self.to_col_offset_px,
+        self.to_row,
+        self.to_row_offset_px,
+      )?,
+    ])
+  }
+
   pub(crate) fn cell_range(self) -> CellRange {
     CellRange::new(
       CellAddress {
@@ -1668,12 +1696,9 @@ fn typed_vml_bool(value: xvml::BooleanEntryWithBlankValues, default: bool) -> bo
 }
 
 fn normalize_vml_text(text: &str) -> String {
-  text
-    .split_whitespace()
-    .collect::<Vec<_>>()
-    .join(" ")
-    .trim()
-    .to_string()
+  // HTML spacing collapses ordinary whitespace. A nonbreaking space in
+  // a Forms caption advances even at the start of an mso-spacerun span.
+  text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn collect_xml_namespace_attrs(
@@ -1954,6 +1979,12 @@ mod tests {
 
   #[test]
   fn xml_text_content_is_limited_to_vml_textbox_wildcard_payload() {
+    assert_eq!(
+      normalize_vml_text(&xml_text_content(
+        br#"<div> <span style="mso-spacerun:yes">&#xA0; </span>Label </div>"#
+      )),
+      "\u{a0} Label"
+    );
     assert_eq!(
       normalize_vml_text(&xml_text_content(
         br#"<div>one<![CDATA[ two ]]><span>three &amp; four</span></div>"#

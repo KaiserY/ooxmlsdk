@@ -10,9 +10,11 @@ mod decimal;
 mod fraction;
 mod general;
 mod numerals;
+mod separators;
 
 pub use calendar::{
   format_spreadsheet_era_field, spreadsheet_format_locale, spreadsheet_wide_month_name,
+  windows_language_tag,
 };
 pub(crate) use date_time::format_text_date_time;
 pub use date_time::{
@@ -20,10 +22,13 @@ pub use date_time::{
   format_elapsed_time_with_system,
 };
 use decimal::ScientificPicture;
+pub(crate) use decimal::excel_fixed_magnitude;
 pub use decimal::format_fixed_decimal_magnitude;
+pub use fraction::{approximate_fraction, fraction_layout};
 pub use general::format_dbnum_general;
 use general::{GeneralFormatLocale, SimpleFormulaNumberFormat};
 pub use numerals::SpreadsheetNumerals;
+pub use separators::NumberSeparators;
 
 /// Split a SpreadsheetML format into its value sections. Quoted and escaped
 /// semicolons belong to their section, as do characters inside bracket tags.
@@ -247,12 +252,34 @@ pub fn rounded_calendar_time_picture_with_numerals(
   code: &str,
   numerals: SpreadsheetNumerals,
 ) -> (i64, Cow<'_, str>) {
+  rounded_time_picture(code, numerals, |precision| {
+    rounded_clock_ticks(seconds, precision)
+  })
+}
+
+/// Format an Excel date serial, preserving the date through clock rounding.
+/// The returned seconds are relative to the original day's midnight.
+pub fn rounded_serial_time_picture(
+  serial: f64,
+  code: &str,
+  numerals: SpreadsheetNumerals,
+) -> (i64, Cow<'_, str>) {
+  rounded_time_picture(code, numerals, |precision| {
+    date_time::calendar_clock_ticks(serial, precision)
+  })
+}
+
+fn rounded_time_picture(
+  code: &str,
+  numerals: SpreadsheetNumerals,
+  ticks_for_precision: impl FnOnce(usize) -> i64,
+) -> (i64, Cow<'_, str>) {
   let fields = subsecond_format_fields(code);
   let Some(precision) = fields.iter().map(|field| field.len() - 1).max() else {
-    return (seconds.round() as i64, Cow::Borrowed(code));
+    return (ticks_for_precision(0), Cow::Borrowed(code));
   };
   let scale = 10_i64.pow(precision as u32);
-  let ticks = rounded_clock_ticks(seconds, precision);
+  let ticks = ticks_for_precision(precision);
   let fraction = ticks % scale;
   let mut picture = String::with_capacity(code.len());
   let mut start = 0;
@@ -311,6 +338,12 @@ fn subsecond_format_fields(code: &str) -> Vec<Range<usize>> {
   fields
 }
 
+// Excel retains fifteen significant decimal digits when deciding how a
+// number fits a format. Keep the rounded coefficient in decimal.
+fn display_scientific(value: f64) -> String {
+  format!("{value:.14e}")
+}
+
 /// Format a value in Excel's General picture before fitting to a column.
 pub fn format_general_number(value: f64) -> String {
   if value == 0.0 {
@@ -326,24 +359,60 @@ pub fn format_general_number(value: f64) -> String {
     };
     let decimals = 10usize.saturating_sub(integer_digits);
     let rounded = round_to_decimal_places(value, decimals as i32);
-    let fixed = trim_general_fraction(format!("{rounded:.decimals$}"));
-    // An exact small decimal can remain fixed. A carry to eleven integer
-    // digits, or more fractional places below 10^-4, uses scientific notation.
-    if rounded.abs() < 1.0e11 && (abs >= 1.0e-4 || fixed.parse::<f64>().ok() == Some(value)) {
-      return fixed;
+    // Below 10^-4 Excel uses fixed notation only when the fractional
+    // slots can represent all 15 display digits. Ignore binary arithmetic
+    // noise beyond them without rounding the value used by formulas.
+    if rounded.abs() < 1.0e11
+      && (abs >= 1.0e-4
+        || rounded == value
+        || (rounded != 0.0 && display_scientific(value).parse::<f64>().ok() == Some(rounded)))
+    {
+      return trim_general_fraction(format!("{rounded:.decimals$}"));
     }
   }
-  let Some((mantissa, mut exponent)) = scientific_mantissa_and_exponent(value) else {
+  let Some(scientific) = GeneralScientific::new(value) else {
     return value.to_string();
   };
-  let mut rounded = round_to_decimal_places(mantissa, 5);
-  if rounded >= 10.0 {
-    exponent += 1;
-    rounded = round_to_decimal_places(mantissa / 10.0, 5);
+  scientific.format(scientific.precision())
+}
+
+/// Decimal components shared by General and its narrower print variants.
+#[derive(Clone, Copy)]
+pub struct GeneralScientific {
+  mantissa: f64,
+  exponent: i32,
+}
+
+impl GeneralScientific {
+  pub fn new(value: f64) -> Option<Self> {
+    let (mantissa, exponent) = scientific_mantissa_and_exponent(value)?;
+    Some(Self {
+      mantissa: mantissa.copysign(value),
+      exponent,
+    })
   }
-  let mantissa = trim_general_fraction(format!("{:.5}", rounded.copysign(value)));
-  let sign = if exponent < 0 { '-' } else { '+' };
-  format!("{mantissa}E{sign}{:02}", exponent.unsigned_abs())
+
+  /// Excel reserves room for a third exponent digit starting at 99,
+  /// before rounding the mantissa can carry into the next decade.
+  pub fn precision(self) -> usize {
+    if self.exponent.unsigned_abs() >= 99 {
+      5
+    } else {
+      6
+    }
+  }
+
+  pub fn format(self, significant_digits: usize) -> String {
+    let decimals = significant_digits.clamp(1, 15) - 1;
+    let mut mantissa = round_to_decimal_places(self.mantissa, decimals as i32);
+    let mut exponent = self.exponent;
+    if mantissa.abs() >= 10.0 {
+      mantissa /= 10.0;
+      exponent += 1;
+    }
+    let mantissa = trim_general_fraction(format!("{mantissa:.decimals$}"));
+    format!("{mantissa}E{exponent:+03}")
+  }
 }
 
 pub fn scientific_mantissa_and_exponent(value: f64) -> Option<(f64, i32)> {
@@ -687,4 +756,22 @@ fn parse_condition_marker(marker: &str) -> Option<(&'static str, f64)> {
     }
   }
   None
+}
+
+#[cfg(test)]
+mod tests {
+  use super::format_general_number;
+
+  #[test]
+  fn general_uses_display_precision_for_small_decimals() {
+    for (n, text) in [
+      (1.7010000000000015e-5, "0.00001701"),
+      (-1.7010000000000008e-5, "-0.00001701"),
+      (1.7010000000000062e-5, "1.701E-05"),
+      (1.0000000000000003e-9, "0.000000001"),
+      (1.0000000000000003e-10, "1E-10"),
+    ] {
+      assert_eq!(format_general_number(n), text, "{n}");
+    }
+  }
 }

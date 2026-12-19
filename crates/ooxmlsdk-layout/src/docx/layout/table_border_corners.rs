@@ -73,7 +73,7 @@ pub(super) fn paint(
     h.colors.reverse();
   }
   let mut fill = |bounds, color| {
-    let (x_pt, y_pt, width_pt, height_pt) = word_table_device_rectangle(page, bounds);
+    let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, bounds);
     if width_pt > 0.0 && height_pt > 0.0 {
       page.items.push(PageItem::Fill(FillItem {
         x_pt,
@@ -133,7 +133,7 @@ pub(super) fn trim_outer_opaque_body(
   }
   let left = wordprocessing_table_device::source_coordinate(grid_x - vertical.width_pt / 2.0);
   let right = left + v.widths.into_iter().sum::<i64>();
-  let (x, _, width, _) = word_table_device_rectangle(page, (left, 0, right, 1));
+  let (x, _, width, _) = word_device_rectangle(page, (left, 0, right, 1));
   for item in &mut page.items[body] {
     let PageItem::Fill(fill) = item else { return };
     let end = fill.x_pt + fill.width_pt;
@@ -167,7 +167,7 @@ pub(super) fn cap_opaque_stroked_join(
   };
   let width = ((f64::from(vertical.width_pt) * 20.0).floor() as i64 * 5 / 12).max(1);
   let left = wordprocessing_table_device::source_coordinate(grid_x) - (width + 1) / 2;
-  let (x, _, extent, _) = word_table_device_rectangle(page, (left, 0, left + width, 1));
+  let (x, _, extent, _) = word_device_rectangle(page, (left, 0, left + width, 1));
   let mut caps = smallvec::SmallVec::<[FillItem; 3]>::new();
   for item in &mut page.items[body] {
     let PageItem::Fill(fill) = item else { return };
@@ -243,7 +243,7 @@ pub(super) fn join_double_half(
   let layout_width = (f64::from(vertical.width_pt) * 20.0).floor() as i64 * 5 / 12;
   let left = grid - (layout_width + 1) / 2;
   let right = left + rails.into_iter().sum::<i64>();
-  let (outer_x, _, extent, _) = word_table_device_rectangle(page, (left, 0, right, 1));
+  let (outer_x, _, extent, _) = word_device_rectangle(page, (left, 0, right, 1));
   for item in &mut page.items[body] {
     let PageItem::Fill(fill) = item else {
       unreachable!("checked horizontal strips")
@@ -265,7 +265,7 @@ pub(super) fn join_double_half(
     } else {
       (left, left + rails[0])
     };
-    let (x, _, width, _) = word_table_device_rectangle(page, (start, 0, end, 1));
+    let (x, _, width, _) = word_device_rectangle(page, (start, 0, end, 1));
     for (y, height) in rows {
       page.items.push(PageItem::Fill(FillItem {
         x_pt: x,

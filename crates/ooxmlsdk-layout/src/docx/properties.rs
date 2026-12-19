@@ -18,6 +18,36 @@ use ooxmlsdk::sdk::SdkEnum;
 use ooxmlsdk::units::CoordinateValue;
 use std::sync::Arc;
 
+pub(super) fn set_symbol_character_font(
+  style: &mut TextStyle,
+  family: Arc<str>,
+  alternate: Option<Arc<str>>,
+) {
+  style.font_family = Some(family.clone());
+  style.high_ansi_font_family = Some(family.clone());
+  style.east_asia_font_family = Some(family.clone());
+  style.complex_font_family = Some(family.clone());
+  style.symbol_font_family = Some(family);
+  style.explicit_symbol_character = true;
+  style.fallback_font_family = alternate.clone();
+  style.high_ansi_fallback_font_family = alternate.clone();
+  style.east_asia_fallback_font_family = alternate.clone();
+  style.complex_fallback_font_family = alternate;
+  style.font_family_class = None;
+  style.high_ansi_font_family_class = None;
+  style.east_asia_font_family_class = None;
+  style.complex_font_family_class = None;
+  style.font_charset = None;
+  style.high_ansi_font_charset = None;
+  style.east_asia_font_charset = None;
+  style.complex_font_charset = None;
+  style.font_pitch = None;
+  style.high_ansi_font_pitch = None;
+  style.east_asia_font_pitch = None;
+  style.complex_font_pitch = None;
+  style.wordprocessingml_font_slots = false;
+}
+
 fn ordinary_run_color_identity(
   color: &w::Color,
   theme_colors: &ThemeColors,
@@ -52,9 +82,8 @@ fn ordinary_run_color_identity(
 
 pub(super) fn header_layout(
   format: &ParagraphFormat,
-  styles: &StylesCatalog,
+  recovered_defaults: bool,
 ) -> impl PartialEq + use<> {
-  let recovered_defaults = styles.uses_office_recovered_paragraph_defaults();
   let mut justification = format.justification;
   justification.adjust = match justification.adjust {
     super::ParagraphAdjust::Start => super::ParagraphAdjust::Left,
@@ -121,7 +150,8 @@ pub(super) fn apply_direct_paragraph_format(
   // direct alignment, direction, spacing, pagination, indent or tabs differ.
   // Run/paragraph-mark fonts and merely authoring the same value do not.
   // Compare resolved values before source-presence flags obscure inheritance.
-  let inherited_header_layout = header_layout(&format, styles);
+  let recovered_defaults = styles.uses_office_recovered_paragraph_defaults();
+  let inherited_header_layout = header_layout(&format, recovered_defaults);
   if direct_properties
     .and_then(|properties| properties.numbering_properties())
     .and_then(|properties| properties.numbering_id.as_ref())
@@ -135,8 +165,8 @@ pub(super) fn apply_direct_paragraph_format(
     styles.import_settings,
     &styles.theme_colors,
   );
-  format.header_layout_differs_from_style =
-    header_layout(&format, styles) != inherited_header_layout;
+  format.reserves_empty_story_line =
+    header_layout(&format, recovered_defaults) != inherited_header_layout;
   format
 }
 
@@ -606,19 +636,15 @@ fn merge_run_style_with_policy(
   }
   if let Some(emboss) = properties.emboss() {
     let enabled = emboss.val.is_none_or(|value| value.as_bool());
-    if enabled {
-      style.legacy_relief = LegacyTextRelief::Embossed;
-    } else if style.legacy_relief == LegacyTextRelief::Embossed {
-      style.legacy_relief = LegacyTextRelief::None;
-    }
+    style
+      .legacy_relief
+      .set_effect(LegacyTextRelief::Embossed, enabled);
   }
   if let Some(imprint) = properties.imprint() {
     let enabled = imprint.val.is_none_or(|value| value.as_bool());
-    if enabled {
-      style.legacy_relief = LegacyTextRelief::Engraved;
-    } else if style.legacy_relief == LegacyTextRelief::Engraved {
-      style.legacy_relief = LegacyTextRelief::None;
-    }
+    style
+      .legacy_relief
+      .set_effect(LegacyTextRelief::Engraved, enabled);
   }
   if let Some(complex_script) = properties.complex_script() {
     style.complex_script = Some(complex_script.val.is_none_or(|value| value.as_bool()));
@@ -1004,13 +1030,7 @@ fn merge_run_style_with_policy(
     // displacement from the surrounding text baseline without resizing the
     // font. LibreOffice defers this property until the final run size is
     // known, then imports the same physical displacement as CharEscapement.
-    let position_pt = position.val.to_points() as f32;
-    let previous = style.wordprocessingml_position_pt.replace(position_pt);
-    if style.automatic_escapement_font_size_pt.is_some() {
-      style.baseline_shift_pt += position_pt - previous.unwrap_or(0.0);
-    } else {
-      style.baseline_shift_pt = position_pt;
-    }
+    set_run_position(style, position.val.to_points() as f32);
   }
   if policy.underline
     && let Some(underline) = properties.underline()
@@ -1158,6 +1178,15 @@ pub(super) fn automatic_escapement_glyph_size(
     (half_points - 0.5).ceil()
   };
   ((realized_half_points * 0.5) as f32).max(MIN_ESCAPEMENT_FONT_SIZE_PT)
+}
+
+pub(super) fn set_run_position(style: &mut TextStyle, position_pt: f32) {
+  let previous = style.wordprocessingml_position_pt.replace(position_pt);
+  if style.automatic_escapement_font_size_pt.is_some() {
+    style.baseline_shift_pt += position_pt - previous.unwrap_or(0.0);
+  } else {
+    style.baseline_shift_pt = position_pt;
+  }
 }
 
 pub(super) fn set_font_size_preserving_automatic_escapement(
@@ -1767,10 +1796,7 @@ mod tests {
         styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
-      assert_eq!(
-        got.header_layout_differs_from_style, changed,
-        "{properties}"
-      );
+      assert_eq!(got.reserves_empty_story_line, changed, "{properties}");
     }
   }
 
@@ -1800,7 +1826,7 @@ mod tests {
         styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
-      assert_eq!(got.header_layout_differs_from_style, changed);
+      assert_eq!(got.reserves_empty_story_line, changed);
     }
   }
 
@@ -1844,10 +1870,7 @@ mod tests {
         styles.paragraph_format_with_base(None, ParagraphFormat::default()),
         Some(ParagraphProps::Direct(&direct)),
       );
-      assert_eq!(
-        actual.header_layout_differs_from_style, changed,
-        "{properties}"
-      );
+      assert_eq!(actual.reserves_empty_story_line, changed, "{properties}");
     }
   }
 

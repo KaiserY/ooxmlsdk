@@ -27,6 +27,9 @@ pub mod fixed_output_device;
 #[doc(hidden)]
 pub use ooxmlsdk_render::gdiplus_resample;
 mod geom;
+pub(crate) mod office_art;
+pub(crate) mod office_art_geometry;
+pub(crate) mod office_art_image;
 mod style;
 pub mod text_warp_projection;
 mod units;
@@ -40,12 +43,19 @@ pub use wordprocessing_emphasis::*;
 pub const MISSING_EMBEDDED_PICTURE_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.missing-embedded-picture";
 
+/// Uncached Word binary picture link. Its frame and icon use the legacy
+/// device grid even in a document exported for screen viewing.
+pub const MISSING_DOC_PICTURE_CONTENT_TYPE: &str = "application/vnd.ooxmlsdk.missing-doc-picture";
+
 pub use debug::*;
 pub use display::*;
 pub use drawingml_gradient::{
   bind_path_transform_to_bounds, office_sigma_blend, resolved_stops as resolve_gradient_stops,
 };
-pub use drawingml_stroke::drawingml_triangle_stroke_outline;
+pub use drawingml_stroke::{
+  StrokeMarkerGeometry, drawingml_triangle_stroke_outline, shortened_straight_shaft,
+  stroke_marker_geometries,
+};
 pub use geom::*;
 pub use ooxmlsdk_render::gdiplus_resample::gdiplus_unassociate_rgb;
 pub use style::*;

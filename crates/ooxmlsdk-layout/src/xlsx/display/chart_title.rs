@@ -15,6 +15,28 @@ use super::super::drawing::{ChartResourceCatalog, drawingml_blip_crop};
 use super::super::import::ExcelImport;
 use super::{common_transform_from_affine, xlsx_chart_image_data, xlsx_chart_shape_style};
 
+/// Excel centers the complete line but culls dash-delimited printer
+/// portions independently on horizontal continuation pages.
+pub(super) fn push_centered_line(
+  items: &mut Vec<PageItem>,
+  (center, baseline): (f32, f32),
+  line: &str,
+  style: &super::TextStyle,
+  metrics: &mut super::TextMetrics,
+) {
+  use crate::pptx::chart::push_chart_text_at_baseline;
+  use crate::text_layout::{drawingml_printer_text_portions, is_drawingml_printer_dash};
+  let portions = drawingml_printer_text_portions(line, is_drawingml_printer_dash)
+    .map(|portion| (portion, metrics.measure_text(portion, style)))
+    .collect::<Vec<_>>();
+  let width: f32 = portions.iter().map(|(_, width)| width).sum();
+  let mut x = center - width / 2.0;
+  for (portion, width) in portions {
+    push_chart_text_at_baseline(items, (x, baseline), portion, style, metrics);
+    x += width;
+  }
+}
+
 pub(super) fn paint(
   items: &mut Vec<PageItem>,
   bounds: common::Rect,

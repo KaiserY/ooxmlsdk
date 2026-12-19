@@ -812,13 +812,15 @@ fn fixed_floating_table_section_heights(
     match block {
       Block::Table(table) => {
         let placement = table.placement?;
+        // Margin alignment, like a numeric margin offset, stays fixed when
+        // the anchor moves across columns on the same page. The measured
+        // exclusion above establishes whether both columns are covered.
         if frame.kind != FollowFrameKind::Table
           || !table.split_allowed
           || table.following_text_flow
           || placement.vertical_anchor != FrameVerticalAnchor::Text
           || placement.vertical_offset_pt >= -LAYOUT_EPSILON_PT
           || placement.horizontal_anchor != FrameHorizontalAnchor::Margin
-          || placement.horizontal_alignment.is_some()
           || placement.vertical_alignment.is_some()
           || frame.fragments.iter().any(|fragment| {
             fragment.kind == FrameFragmentKind::TableRow
@@ -1173,20 +1175,10 @@ mod tests {
     columns.explicit_widths_pt[..widths.len()].copy_from_slice(widths);
     columns.explicit_gaps_pt[..widths.len() - 1].fill(36.0);
     crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
       page,
       columns,
       break_kind,
-      discarded_carrier: None,
-      section_properties: None,
-      title_page: false,
-      header_blocks: Vec::new(),
-      footer_blocks: Vec::new(),
-      first_header_blocks: Vec::new(),
-      first_footer_blocks: Vec::new(),
-      even_header_blocks: Vec::new(),
-      even_footer_blocks: Vec::new(),
-      blocks,
+      ..crate::docx::default_section(blocks)
     }
   }
 
@@ -1630,6 +1622,59 @@ mod tests {
   }
 
   #[test]
+  fn margin_aligned_table_stays_at_its_source_height_across_balanced_columns() {
+    let mut document = super::super::footnote_follow::tests::document();
+    document.compatibility_mode = 11;
+    let page = document.page;
+    let mut table = super::super::tests::native_percentage_autofit_table("TABLE", [1.0]);
+    table.layout = TableLayoutMode::Fixed;
+    table.column_widths_pt = vec![300.0];
+    table.preferred_width_pt = Some(300.0);
+    table.borders = None;
+    table.rows.truncate(1);
+    table.placement = Some(FloatingFramePlacement {
+      horizontal_anchor: FrameHorizontalAnchor::Margin,
+      horizontal_alignment: Some(FrameHorizontalAlignment::Left),
+      vertical_anchor: FrameVerticalAnchor::Text,
+      vertical_offset_pt: -4.0,
+      vertical_offset_explicit: true,
+      wrap: FrameWrapMode::Around,
+      ..Default::default()
+    });
+    let blocks = vec![
+      column_test_text("A", 18.0),
+      column_test_text("B", 18.0),
+      Block::Table(table),
+      column_test_text("C", 18.0),
+      column_test_text("D", 18.0),
+    ];
+    document.sections = vec![
+      column_test_section(page, &[126.0, 126.0], SectionBreakKind::NextPage, blocks),
+      column_test_section(page, &[288.0], SectionBreakKind::Continuous, vec![]),
+    ];
+    let mut root = RootFrameLayout::new(&document, &LayoutOptions::default());
+    root.format_body_frames();
+    let bounds = root.current.floating_table_bounds[0].bounds;
+    assert_eq!(bounds.y_pt, page.margin_top_pt + 2.0 * 18.0 - 4.0);
+    let lines = root
+      .frames
+      .iter()
+      .filter(|frame| frame.kind == FollowFrameKind::Paragraph)
+      .map(|frame| (frame.column_index, frame.fragments[0].flow_top_pt.unwrap()))
+      .collect::<Vec<_>>();
+    let bottom = bounds.y_pt + bounds.height_pt;
+    assert_eq!(
+      lines,
+      [
+        (0, page.margin_top_pt),
+        (0, bottom),
+        (1, page.margin_top_pt),
+        (1, bottom)
+      ]
+    );
+  }
+
+  #[test]
   fn balanced_uniform_lines_reserve_each_columns_fixed_fly_gap() {
     let geometry = ColumnGeometry {
       lefts: vec![36.0, 324.0],
@@ -1755,23 +1800,13 @@ mod tests {
       })
     };
     let section = |count, break_kind, blocks| crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
       page,
       columns: SectionColumns {
         count,
         ..Default::default()
       },
       break_kind,
-      discarded_carrier: None,
-      section_properties: None,
-      title_page: false,
-      header_blocks: Vec::new(),
-      footer_blocks: Vec::new(),
-      first_header_blocks: Vec::new(),
-      first_footer_blocks: Vec::new(),
-      even_header_blocks: Vec::new(),
-      even_footer_blocks: Vec::new(),
-      blocks,
+      ..crate::docx::default_section(blocks)
     };
     // Independent Word controls cover odd tails, an unused last column and
     // lower spacing that keeps the physical mean above occupied text. Every

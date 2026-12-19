@@ -31,7 +31,7 @@ fn bitmap_bounds(page: &Page, rectangle: (i64, i64, i64, i64)) -> (f32, f32, f32
   let (left, top, right, bottom) = rectangle;
   wordprocessing_table_device::page_coordinates(page.setup.width_pt, page.setup.height_pt)
     .map_or_else(
-      || word_table_device_rectangle(page, rectangle),
+      || word_device_rectangle(page, rectangle),
       |device| device.map_device_bitmap_rectangle((left, top, right - left, bottom - top)),
     )
 }
@@ -153,7 +153,7 @@ fn square(page: &mut Page, start: i64, cross: i64, horizontal: bool, color: RgbC
 }
 
 fn fill(page: &mut Page, bounds: (i64, i64, i64, i64), color: RgbColor) {
-  let (x_pt, y_pt, width_pt, height_pt) = word_table_device_rectangle(page, bounds);
+  let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, bounds);
   page.items.push(PageItem::Fill(FillItem {
     x_pt,
     y_pt,

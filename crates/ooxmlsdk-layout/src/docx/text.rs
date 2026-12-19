@@ -592,9 +592,9 @@ fn paragraph_model_with_base_impl<'a>(
       super::InlineItem::NoteSeparatorMark(mark) => {
         mark.style.use_windows_font_metrics = use_windows_font_metrics;
       }
-      super::InlineItem::LegacyFormCheckBox(check_box) => {
-        check_box.style.line_vertical_alignment = line_vertical_alignment;
-        check_box.style.use_windows_font_metrics = use_windows_font_metrics;
+      super::InlineItem::LegacyFormControl(control) => {
+        control.style.line_vertical_alignment = line_vertical_alignment;
+        control.style.use_windows_font_metrics = use_windows_font_metrics;
       }
       _ => {}
     }
@@ -741,7 +741,7 @@ fn paragraph_model_with_base_impl<'a>(
       | super::InlineItem::EqArray(_)
       | super::InlineItem::LegacyEquation(_)
       | super::InlineItem::TwoLines(_) => None,
-      super::InlineItem::LegacyFormCheckBox(_) => None,
+      super::InlineItem::LegacyFormControl(_) => None,
       super::InlineItem::Image(_) => None,
       super::InlineItem::Shape(_) => None,
       super::InlineItem::BookmarkStart(_) => None,
@@ -774,11 +774,18 @@ fn paragraph_model_with_base_impl<'a>(
   }
 }
 
-fn resolve_balanced_space_portions(
+pub(super) fn resolve_balanced_space_portions(
   inlines: &mut Vec<super::InlineItem>,
   field_events: &mut [super::ParagraphFieldEvent],
 ) {
   use super::InlineItem;
+
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Neighbor {
+    Ordinary,
+    Wide,
+    BalancedField,
+  }
 
   fn eligible(run: &TextRun) -> bool {
     run
@@ -789,7 +796,7 @@ fn resolve_balanced_space_portions(
       && run.style.right_to_left != Some(true)
       && run.style.wordprocessing_bidi_scopes.is_none()
       && run.style.shaping_context.is_none()
-      && !run.style.wordprocessingml_field_group
+      && (!run.style.wordprocessingml_field_group || run.style.wordprocessingml_button_label)
       && !run.preserve_text_portion
       && run.dynamic_field.is_none()
   }
@@ -820,24 +827,51 @@ fn resolve_balanced_space_portions(
   // Walk the authored neighbors before line fitting splits their text. An
   // inline drawing or equation qualifies the adjacent blank. Floating
   // anchors and bookmarks leave the two surrounding text edges adjacent.
-  fn scan_edge(item: &InlineItem, neighbor: &mut Option<bool>, leading: bool) -> bool {
+  fn scan_edge(item: &InlineItem, neighbor: &mut Option<Neighbor>, leading: bool) -> Neighbor {
     let InlineItem::Text(run) = item else {
       match item {
+        InlineItem::NoteReferenceMark(_) => *neighbor = Some(Neighbor::Wide),
         InlineItem::Image(_) | InlineItem::Shape(_) | InlineItem::DrawingGroupStart(_) => {
           if !item.leaves_host_line_metrics_text_owned() {
-            *neighbor = Some(true);
+            *neighbor = Some(Neighbor::Wide);
           }
         }
         InlineItem::DrawingGroupEnd
         | InlineItem::BookmarkStart(_)
         | InlineItem::LastRenderedPageBreak => {}
-        _ => *neighbor = Some(false),
+        _ => *neighbor = Some(Neighbor::Ordinary),
       }
-      return false;
+      return Neighbor::Ordinary;
     };
-    if !eligible(run) {
-      *neighbor = Some(run.style.wordprocessingml_math_run);
-      return false;
+    // A generated note number acts as an inline object on both sides.
+    // Its eventual decimal or Roman label does not determine blank width.
+    if super::is_note_mark(run.hyperlink_url.as_deref()) {
+      *neighbor = Some(Neighbor::Wide);
+      return Neighbor::Ordinary;
+    }
+    if !eligible(run) || run.style.wordprocessingml_button_label {
+      use crate::model::DynamicFieldKind::{NumPages, Page};
+      // With Word's width balancing enabled, an ordinary blank adjoining
+      // a page number or button label forms its own measured portion.
+      // A trailing blank inside a literal button label also borders the
+      // field delimiter. Interior single spaces keep their ordinary width.
+      *neighbor = Some(
+        if (run.style.wordprocessingml_button_label
+          || matches!(run.dynamic_field, Some(Page { .. } | NumPages { .. })))
+          && !run.text.trim().is_empty()
+        {
+          Neighbor::BalancedField
+        } else if run.style.wordprocessingml_math_run {
+          Neighbor::Wide
+        } else {
+          Neighbor::Ordinary
+        },
+      );
+      return if !leading && run.style.wordprocessingml_button_label && run.text.ends_with(' ') {
+        Neighbor::BalancedField
+      } else {
+        Neighbor::Ordinary
+      };
     }
     let (single_blank, far_character) = if leading {
       (
@@ -850,15 +884,28 @@ fn resolve_balanced_space_portions(
         run.text.chars().next(),
       )
     };
-    let qualifies = single_blank && neighbor.unwrap_or(leading);
+    let qualifies = if single_blank {
+      neighbor.unwrap_or(if leading {
+        Neighbor::Wide
+      } else {
+        Neighbor::Ordinary
+      })
+    } else {
+      Neighbor::Ordinary
+    };
     if let Some(ch) = far_character {
-      *neighbor =
-        Some(ch == ' ' || crate::fonts::wordprocessingml_balanced_space_neighbor(ch, &run.style));
+      *neighbor = Some(
+        if ch == ' ' || crate::fonts::wordprocessingml_balanced_space_neighbor(ch, &run.style) {
+          Neighbor::Wide
+        } else {
+          Neighbor::Ordinary
+        },
+      );
     }
     qualifies
   }
 
-  let mut edges = vec![(false, false); inlines.len()];
+  let mut edges = vec![(Neighbor::Ordinary, Neighbor::Ordinary); inlines.len()];
   let mut previous = None;
   for (item, edge) in inlines.iter().zip(&mut edges) {
     edge.0 = scan_edge(item, &mut previous, true);
@@ -869,7 +916,7 @@ fn resolve_balanced_space_portions(
   }
   if edges
     .iter()
-    .all(|&(leading, trailing)| !leading && !trailing)
+    .all(|&(leading, trailing)| leading == Neighbor::Ordinary && trailing == Neighbor::Ordinary)
     && !inlines.iter().any(|item| {
       matches!(item, InlineItem::Text(run) if eligible(run)
         && run.text.char_indices().any(|(offset, character)|
@@ -901,8 +948,10 @@ fn resolve_balanced_space_portions(
       while spaces.next_if(|&(next, _)| next == end).is_some() {
         end += 1;
       }
-      if !((leading && offset == 0)
-        || (trailing && end == run.text.len())
+      let field_adjacent = (offset == 0 && leading == Neighbor::BalancedField)
+        || (end == run.text.len() && trailing == Neighbor::BalancedField);
+      if !((leading != Neighbor::Ordinary && offset == 0)
+        || (trailing != Neighbor::Ordinary && end == run.text.len())
         || beside_wide_character(&run.text, offset, &run.style)
         || (end > offset + 1 && beside_wide_character(&run.text, end - 1, &run.style)))
       {
@@ -916,6 +965,9 @@ fn resolve_balanced_space_portions(
       let mut blank = run.clone();
       blank.text = run.text[offset..end].to_owned();
       blank.style.wordprocessingml_balanced_space_portion = true;
+      if field_adjacent {
+        blank.style.wordprocessingml_balance_with_run_average = true;
+      }
       output.push(InlineItem::Text(blank));
       start = end;
     }
@@ -1993,6 +2045,14 @@ mod tests {
     use crate::docx::InlineItem;
     use ooxmlsdk::sdk::SdkType;
     let objects = [
+      (r#"<w:r><w:tab/></w:r>"#, [0, 1, 1, 2]),
+      (r#"<w:r><w:endnoteRef/></w:r>"#, [0, 1, 1, 2]),
+      (r#"<w:r><w:footnoteRef/></w:r>"#, [0, 1, 1, 2]),
+      (
+        r#"<w:r><w:footnoteReference w:id="1"/></w:r>"#,
+        [0, 1, 1, 2],
+      ),
+      (r#"<w:r><w:t>i</w:t></w:r>"#, [0, 0, 0, 0]),
       (
         r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
         [0, 1, 1, 2],
@@ -2186,7 +2246,12 @@ mod tests {
         vec![(" ", true), (" ", true), (" ", true), ("B", false)],
       ),
       (vec!["A\n", " B"], vec![("A\n", false), (" B", false)]),
-      (vec!["A\t", " B"], vec![("A\t", false), (" B", false)]),
+      // Word balances the first source blank after an authored tab,
+      // even across a bookmark. A line break above ends that context.
+      (
+        vec!["A\t", " B"],
+        vec![("A\t", false), (" ", true), ("B", false)],
+      ),
     ] {
       for bookmarked in [false, true] {
         let original = parts.concat();
@@ -2283,6 +2348,22 @@ mod tests {
       }
     ));
     assert!(matches!(&inlines[2], InlineItem::BookmarkStart(name) if name == "anchor"));
+
+    let mut unbalanced = vec![run("A\t"), run(" B")];
+    for item in &mut unbalanced {
+      let InlineItem::Text(text) = item else {
+        unreachable!()
+      };
+      text
+        .style
+        .wordprocessingml_balance_single_byte_double_byte_width = false;
+    }
+    resolve_balanced_space_portions(&mut unbalanced, &mut []);
+    assert_eq!(unbalanced.len(), 2);
+    assert!(
+      matches!(&unbalanced[1], InlineItem::Text(text) if text.text == " B"
+      && !text.style.wordprocessingml_balanced_space_portion)
+    );
 
     for variant in 0..5 {
       let mut item = run(" AB");

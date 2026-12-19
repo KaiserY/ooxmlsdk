@@ -4448,7 +4448,7 @@ fn resolved_data_labels<'a>(
   }
 }
 
-fn percentage_format_has_fractional_placeholder(format_code: &str) -> bool {
+pub(crate) fn percentage_format_has_fractional_placeholder(format_code: &str) -> bool {
   let mut quoted = false;
   let mut bracketed = false;
   let mut escaped = false;
@@ -4862,7 +4862,7 @@ fn word_split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[u
 
 // Excel rounds the individual shares before reconciling the total. Multiplying
 // first preserves the tie order used by its chart labels (2/12 versus 5/12).
-fn worksheet_pie_percentages(values: &[Option<f64>], total: f64) -> Vec<f64> {
+pub(crate) fn worksheet_pie_percentages(values: &[Option<f64>], total: f64) -> Vec<f64> {
   let shares = values
     .iter()
     .map(|value| {
@@ -5482,13 +5482,47 @@ fn excel_padded_linear_axis_scale(
   if axis.scaling.log_base.is_some() {
     return None;
   }
-  let mut fixed_minimum = axis.scaling.min_axis_value.as_ref().map(|value| value.val);
-  let mut fixed_maximum = axis.scaling.max_axis_value.as_ref().map(|value| value.val);
+  excel_linear_scale(
+    values,
+    ExcelAxisBounds {
+      minimum: axis.scaling.min_axis_value.as_ref().map(|value| value.val),
+      maximum: axis.scaling.max_axis_value.as_ref().map(|value| value.val),
+      major_unit: axis.major_unit.as_ref().map(|value| value.val),
+      reversed: axis
+        .scaling
+        .orientation
+        .as_ref()
+        .and_then(|value| value.val)
+        == Some(c::OrientationValues::MaxMin),
+    },
+    interval_budget,
+    padding_ratio,
+    narrow_minimum_padding_ratio,
+  )
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExcelAxisBounds {
+  pub minimum: Option<f64>,
+  pub maximum: Option<f64>,
+  pub major_unit: Option<f64>,
+  pub reversed: bool,
+}
+
+pub(crate) fn excel_linear_scale(
+  values: impl IntoIterator<Item = f64>,
+  bounds: ExcelAxisBounds,
+  interval_budget: usize,
+  padding_ratio: f64,
+  narrow_minimum_padding_ratio: f64,
+) -> Option<LinearAxisScale> {
+  let mut fixed_minimum = bounds.minimum;
+  let mut fixed_maximum = bounds.maximum;
   let (mut source_minimum, mut source_maximum) = match linear_axis_source_extent(values) {
     Some(extent) => extent,
     // Excel selects an ordinary padded scale from the unit interval when
     // every point is blank. A real zero still enters as a degenerate extent.
-    None if fixed_minimum.is_none() && fixed_maximum.is_none() && axis.major_unit.is_none() => {
+    None if fixed_minimum.is_none() && fixed_maximum.is_none() && bounds.major_unit.is_none() => {
       (0.0, 1.0)
     }
     None => return None,
@@ -5530,10 +5564,8 @@ fn excel_padded_linear_axis_scale(
   } else {
     0.0
   };
-  let unit = axis
+  let unit = bounds
     .major_unit
-    .as_ref()
-    .map(|value| value.val)
     .filter(|unit| unit.is_finite() && *unit > 0.0)
     .unwrap_or_else(|| {
       nice_increment((span + lower_padding + upper_padding) / interval_budget.clamp(1, 10) as f64)
@@ -5558,12 +5590,7 @@ fn excel_padded_linear_axis_scale(
     maximum,
     major_unit: unit,
     logarithmic_base: None,
-    reversed: axis
-      .scaling
-      .orientation
-      .as_ref()
-      .and_then(|value| value.val)
-      == Some(c::OrientationValues::MaxMin),
+    reversed: bounds.reversed,
   })
 }
 
@@ -7843,9 +7870,9 @@ fn series_text_value(series_text: &c::SeriesText) -> String {
 }
 
 #[derive(Default)]
-struct IndexedCategoryLabels {
-  flat: Vec<String>,
-  hierarchy: Option<ChartCategoryHierarchy>,
+pub(crate) struct IndexedCategoryLabels {
+  pub(crate) flat: Vec<String>,
+  pub(crate) hierarchy: Option<ChartCategoryHierarchy>,
 }
 
 fn indexed_category_axis_labels(data: &c::CategoryAxisData) -> IndexedCategoryLabels {
@@ -7959,7 +7986,14 @@ fn multi_level_category_labels(cache: &c::MultiLevelStringCache) -> IndexedCateg
     })
     .collect::<Vec<_>>();
 
-  // OOXML stores the leaf level first. Build groups from the outside inward
+  grouped_category_labels(&raw_levels, point_count)
+}
+
+pub(crate) fn grouped_category_labels(
+  raw_levels: &[Vec<Option<String>>],
+  point_count: usize,
+) -> IndexedCategoryLabels {
+  // Both importers supply the leaf level first. Build groups from the outside inward
   // so a child group is forcibly split at every parent boundary. This mirrors
   // LibreOffice ExplicitCategoriesProvider and prevents malformed sparse
   // caches from producing a child label that crosses two parent groups.

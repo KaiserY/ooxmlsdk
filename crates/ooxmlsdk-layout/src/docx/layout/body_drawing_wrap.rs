@@ -144,6 +144,20 @@ pub(super) fn capture(
   {
     return None;
   }
+  capture_settled(page, page_index, flow, inline_index, placement, bounds)
+}
+
+/// Freeze a resolved frame for prefix replay. A line-relative DOC textbox
+/// can overlap preceding paragraphs after its own anchor line is settled.
+pub(super) fn capture_settled(
+  page: &mut Page,
+  page_index: usize,
+  flow: FlowContext,
+  inline_index: usize,
+  placement: FloatingImagePlacement,
+  bounds: FrameBounds,
+) -> Option<Reservation> {
+  let vml_square = square_owns_body_wrap(placement, flow);
   let anchor = Anchor {
     section: flow.section_index,
     block: flow.body_source_block_index?,
@@ -153,7 +167,7 @@ pub(super) fn capture(
   // paragraphs on the anchor page. Native page/margin/paragraph controls
   // preserve the picture's settled position while reforming those lines;
   // behindDoc selects paint order independently of the wrap rectangle.
-  let exclusion = if vml_square || drawingml_square {
+  let exclusion = if placement.wrap == ImageWrapMode::Square {
     WrapExclusion {
       left_pt: bounds.x_pt - placement.margin_left_pt,
       right_pt: bounds.x_pt + bounds.width_pt + placement.margin_right_pt,
@@ -178,7 +192,7 @@ pub(super) fn capture(
       bounds.y_pt + bounds.height_pt + placement.margin_bottom_pt,
     )?
   };
-  let exclusion = drawingml_square_wrap_exclusion(
+  let exclusion = square_wrap_exclusion(
     exclusion,
     placement,
     flow,
@@ -400,18 +414,18 @@ pub(super) fn terminal_line_clearance(
   ) + before_pt
 }
 
-pub(super) fn legacy_top_bottom_terminal_clearance(
+pub(super) fn legacy_terminal_clearance(
   line: FrameBounds,
   after_pt: f32,
   flow: FlowContext,
   exclusions: &[WrapExclusion],
-) -> f32 {
+) -> (f32, bool) {
   if flow.compatibility_mode >= 15
     || flow.text_segmentation != TextSegmentation::Body
     || flow.inside_paragraph_frame
     || after_pt <= LAYOUT_EPSILON_PT
   {
-    return line.y_pt;
+    return (line.y_pt, false);
   }
   // Word 2007/2010 includes the terminal paragraph line's lower space in
   // TopBottom collisions. Native empty/visible and one/two/three-line controls
@@ -419,20 +433,33 @@ pub(super) fn legacy_top_bottom_terminal_clearance(
   // GetLowerMarginForFlyIntersect documents the same compatibility boundary.
   // Query the completed line without changing the drawing's physical band,
   // paragraph anchor, line height or the single normal after-space advance.
+  // With a full-width DOC paragraph frame Word fits the complete terminal
+  // line, including its lower space, both above the frame and below it.
+  // Preserve side lanes where a line can still fit beside the frame.
+  let spans_line = |exclusion: &WrapExclusion| {
+    flow.compatibility_mode == 11
+      && exclusion.owner == WrapExclusionOwner::ParagraphFrame
+      && exclusion.left_pt <= line.x_pt + LAYOUT_EPSILON_PT
+      && exclusion.right_pt >= line.x_pt + line.width_pt - LAYOUT_EPSILON_PT
+  };
   let mut y = line.y_pt;
   while let Some(exclusion) = exclusions
     .iter()
     .filter(|exclusion| {
-      exclusion.owner == WrapExclusionOwner::Drawing
-        && exclusion.blocks_flow
-        && exclusion.overlaps_horizontal_span(line.x_pt, line.x_pt + line.width_pt)
+      (spans_line(exclusion)
+        || (exclusion.owner == WrapExclusionOwner::Drawing
+          && exclusion.blocks_flow
+          && exclusion.overlaps_horizontal_span(line.x_pt, line.x_pt + line.width_pt)))
         && exclusion.overlaps_vertical_span(y, y + line.height_pt + after_pt)
     })
     .min_by(|a, b| a.bottom_pt.total_cmp(&b.bottom_pt))
   {
     y = exclusion.bottom_pt;
   }
-  y
+  let below_frame = exclusions
+    .iter()
+    .any(|exclusion| (exclusion.bottom_pt - y).abs() <= LAYOUT_EPSILON_PT && spans_line(exclusion));
+  (y, below_frame)
 }
 
 pub(super) fn install(page: &mut Page, page_index: usize, section_index: usize) {
@@ -1290,6 +1317,55 @@ mod tests {
   }
 
   #[test]
+  fn legacy_frame_clearance_keeps_the_lower_space_only_across_a_blocked_line() {
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      36.0,
+    );
+    flow.compatibility_mode = 11;
+    let line = FrameBounds {
+      x_pt: 72.0,
+      y_pt: 72.0,
+      width_pt: 468.0,
+      height_pt: 17.0,
+    };
+    let mut band = WrapExclusion {
+      left_pt: 60.0,
+      right_pt: 552.0,
+      top_pt: 96.0,
+      bottom_pt: 717.6,
+      side: ImageWrapSide::BothSides,
+      blocks_flow: false,
+      uses_contour: false,
+      contour_band: None,
+      owner: WrapExclusionOwner::ParagraphFrame,
+    };
+    assert_eq!(
+      legacy_terminal_clearance(line, 7.0, flow, &[band]),
+      (72.0, false)
+    );
+    assert_eq!(
+      legacy_terminal_clearance(line, 8.0, flow, &[band]),
+      (717.6, true)
+    );
+    band.left_pt = 144.0;
+    assert_eq!(
+      legacy_terminal_clearance(line, 8.0, flow, &[band]),
+      (72.0, false)
+    );
+    band.left_pt = 60.0;
+    flow.compatibility_mode = 15;
+    assert_eq!(
+      legacy_terminal_clearance(line, 8.0, flow, &[band]),
+      (72.0, false)
+    );
+  }
+
+  #[test]
   fn legacy_top_bottom_lower_space_moves_only_the_terminal_physical_line() {
     let setup = PageSetup::default();
     let mut metrics = TextMetrics::new();
@@ -1395,10 +1471,6 @@ mod tests {
   fn in_two_columns(mut source: DocxDocument, balance: bool) -> DocxDocument {
     source.page.width_pt = 841.85;
     source.sections.push(crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
-      break_kind: SectionBreakKind::NextPage,
-      discarded_carrier: None,
-      section_properties: None,
       page: source.page,
       columns: SectionColumns {
         count: 2,
@@ -1407,14 +1479,7 @@ mod tests {
         balance_on_wrap_follow: balance,
         ..Default::default()
       },
-      title_page: false,
-      header_blocks: Vec::new(),
-      footer_blocks: Vec::new(),
-      first_header_blocks: Vec::new(),
-      first_footer_blocks: Vec::new(),
-      even_header_blocks: Vec::new(),
-      even_footer_blocks: Vec::new(),
-      blocks: std::mem::take(&mut source.blocks),
+      ..crate::docx::default_section(std::mem::take(&mut source.blocks))
     });
     source
   }
@@ -1422,20 +1487,8 @@ mod tests {
   fn in_continuous_sections(mut source: DocxDocument) -> DocxDocument {
     let mut blocks = std::mem::take(&mut source.blocks);
     let prefix = crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
-      break_kind: SectionBreakKind::NextPage,
-      discarded_carrier: None,
-      section_properties: None,
       page: source.page,
-      columns: SectionColumns::default(),
-      title_page: false,
-      header_blocks: Vec::new(),
-      footer_blocks: Vec::new(),
-      first_header_blocks: Vec::new(),
-      first_footer_blocks: Vec::new(),
-      even_header_blocks: Vec::new(),
-      even_footer_blocks: Vec::new(),
-      blocks: vec![blocks.remove(0)],
+      ..crate::docx::default_section(vec![blocks.remove(0)])
     };
     let mut following = prefix.clone();
     following.break_kind = SectionBreakKind::Continuous;

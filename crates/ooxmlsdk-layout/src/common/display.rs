@@ -236,6 +236,11 @@ pub enum PdfTextSegmentation {
   #[default]
   Line,
   WordLine,
+  /// Word script boundaries within a single physical font. Controls stay
+  /// with Western text unless the line contains a wider script.
+  WordScriptRuns {
+    separate_controls: bool,
+  },
   /// A native Word glyph-output effect segment. Keep its blanks and
   /// decorations in one text operation while retaining Word line metrics.
   WordGlyphRun,
@@ -250,7 +255,10 @@ pub enum PdfTextSegmentation {
 
 impl PdfTextSegmentation {
   pub fn is_word_line(self) -> bool {
-    matches!(self, Self::WordLine | Self::WordGlyphRun)
+    matches!(
+      self,
+      Self::WordLine | Self::WordScriptRuns { .. } | Self::WordGlyphRun
+    )
   }
 }
 
@@ -286,8 +294,14 @@ pub enum MetafileFixedOutputProfile {
   ExcelVmlOlePreview,
   /// An Excel DrawingML picture or picture fill with classic EMF layers.
   ExcelDrawingMlEmfPicture,
+  /// A worksheet picture with classic WMF paths and logical pens.
+  ExcelWmfPicture,
   /// Word inline VML pictures, including embedded-object replacement graphics.
   WordInlineVmlPicture,
+  /// A Word binary inline bitmap with a native PICF character baseline.
+  WordInlinePicfBitmap,
+  /// A PICF bitmap whose origin was already centered on a document-grid line.
+  WordGridPicfBitmap,
   /// Word floating VML pictures, including embedded-object replacement graphics.
   WordFloatingVmlPicture,
   /// Word EMF pictures whose classic text is independent of later graphics.
@@ -296,6 +310,8 @@ pub enum MetafileFixedOutputProfile {
   WordVmlEmfPicture,
   /// A VML inline OLE preview whose picture frame is realized on the Word printer.
   WordInlineWmfObject,
+  /// Inline OLE with a static EMF presentation on the GDI+ image frame.
+  WordInlineEmfObject,
   /// The same independent EMF layers in a floating VML host, retaining its
   /// printer-device paint origin separately from the authored layout frame.
   WordFloatingVmlEmfPicture,
@@ -324,21 +340,25 @@ impl MetafileFixedOutputProfile {
   pub const fn is_word_emf_picture(self) -> bool {
     matches!(
       self,
-      Self::WordVmlEmfPicture | Self::WordInlineWmfObject | Self::WordFloatingVmlEmfPicture
+      Self::WordVmlEmfPicture
+        | Self::WordInlineWmfObject
+        | Self::WordInlineEmfObject
+        | Self::WordFloatingVmlEmfPicture
     )
   }
 }
 
-/// Compression metadata of a DrawingML `a:blip`, or its absence on another producer.
+/// Compression metadata of an Office blip, or its absence on another producer.
 ///
 /// The value describes the stored source and remains separate from the PDF
 /// export quality selected by the host application.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum BlipCompressionState {
-  /// The producer has no DrawingML blip, for example a legacy VML picture.
+  /// The producer supplies no blip metadata, for example a legacy VML picture.
   #[default]
   NotApplicable,
-  /// A DrawingML blip exists without an authored compression attribute.
+  /// The blip has no authored compression attribute. This also covers
+  /// original GIFs recovered from an OfficeArt PNG preview.
   Unspecified,
   Email,
   Screen,
@@ -390,6 +410,14 @@ pub const OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE: &str =
 pub const EXCEL_SPARKLINE_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-sparkline+png";
 
+/// A one-bit worksheet control already sampled on its final output grid.
+pub const EXCEL_MONOCHROME_CONTROL_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-monochrome-control+png";
+
+/// A sampled worksheet control with separate black-matted RGB and coverage.
+pub const EXCEL_MATTED_CONTROL_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-matted-control+png";
+
 /// Layout-generated PNG carrying a worksheet picture's resolved color effect.
 pub const EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-picture-effect+png";
@@ -398,9 +426,17 @@ pub const EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE: &str =
 pub const EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-metafile-effect+png";
 
+/// A metafile already resolved on the worksheet's black-and-white print surface.
+pub const EXCEL_METAFILE_GRAYSCALE_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-metafile-grayscale+png";
+
 /// An Excel metafile projected with its 3-D backdrop effects.
 pub const EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-metafile-scene+png";
+
+/// A Word JPEG whose source pixels are cropped before PDF downsampling.
+#[doc(hidden)]
+pub const WORD_CROPPED_JPEG_CONTENT_TYPE: &str = "application/vnd.ooxmlsdk.word-cropped+jpeg";
 
 /// A PowerPoint JPEG whose source rectangle is realized on the PDF raster grid.
 #[doc(hidden)]
@@ -883,12 +919,30 @@ impl DrawingmlUnderline {
   }
 }
 
+/// Logical UTF-8 boundary for line-end decorations. The PDF text itself
+/// still includes the trailing blanks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextDecorationEnd {
+  Underline(usize),
+  UnderlineAndStrike(usize),
+}
+
+impl TextDecorationEnd {
+  pub fn offset(self) -> usize {
+    match self {
+      Self::Underline(end) | Self::UnderlineAndStrike(end) => end,
+    }
+  }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextStyle<'doc> {
   pub embedded_fonts: Option<Arc<crate::fonts::EmbeddedFontSet>>,
   pub font_family: Option<Cow<'doc, str>>,
   /// A small Excel header/footer device font uses a legacy PDF resource name.
   pub legacy_excel_header_font_name: Option<&'static str>,
+  /// A BIFF semibold cell embeds bold outlines under the regular face name.
+  pub spreadsheet_semibold: bool,
   pub high_ansi_font_family: Option<Cow<'doc, str>>,
   /// Document-scoped substitute preferred before generic system fallbacks.
   pub fallback_font_family: Option<Cow<'doc, str>>,
@@ -906,6 +960,8 @@ pub struct TextStyle<'doc> {
   /// The owning OOXML construct explicitly transports one legacy symbol
   /// character rather than applying a symbol face as an ordinary fallback.
   pub explicit_symbol_character: bool,
+  /// A generated presentation marker, separate from the paragraph text.
+  pub drawingml_character_bullet: bool,
   /// Effective WordprocessingML `w:rFonts/@w:hint` for ambiguous font slots.
   pub wordprocessingml_font_hint: Option<ooxmlsdk_fonts::WordprocessingFontTypeHint>,
   pub wordprocessingml_resolved_font_slot: Option<ooxmlsdk_fonts::WordprocessingFontSlot>,
@@ -1007,6 +1063,8 @@ pub struct TextStyle<'doc> {
   /// Resolve the chart's East Asian slot by glyph coverage.
   pub spreadsheet_chart_east_asia_glyph_fallback: bool,
   pub spreadsheet_emoji_selector_glyphs: bool,
+  /// Print a worksheet cell's U+00AD with its nominal glyph and advance.
+  pub spreadsheet_literal_soft_hyphen: bool,
   /// Link missing Han glyphs from Latin faces through SimSun.
   pub simsun_han_glyph_fallback: bool,
   /// Word's missing-Han fallback, independently of the shared font-slot table.
@@ -1021,6 +1079,8 @@ pub struct TextStyle<'doc> {
   /// Omit extra font leading for legacy Word `w:noLeading`, independently
   /// of CJK font-side leading or an authored paragraph line-spacing value.
   pub wordprocessingml_no_leading: bool,
+  /// Use WordPerfect single spacing (one em plus two points).
+  pub wordprocessingml_static_leading: bool,
   /// Enable Word's document-level East Asian punctuation compression.
   pub cjk_punctuation_compression_ratio: f32,
   /// Full-width bracket capacity, including Western East Asian proofing.
@@ -1051,6 +1111,8 @@ pub struct TextStyle<'doc> {
   /// This whitespace-only portion owns a source-qualified balanced blank.
   /// Trial shaping boundaries never infer this qualification.
   pub wordprocessingml_balanced_space_portion: bool,
+  /// For a Western reference face, balance spaces using the painted run's average width.
+  pub wordprocessingml_balance_with_run_average: bool,
   /// Resolved reference face for Word's balanced-space metrics. It does not
   /// replace any of the painted text's font slots.
   pub wordprocessingml_balance_reference_font_family: Option<Arc<str>>,
@@ -1075,8 +1137,10 @@ pub struct TextStyle<'doc> {
   /// Available highlight width from this Word run's aligned origin to the
   /// right edge of its physical line. Text and decorations retain their spans.
   pub wordprocessing_highlight_limit_pt: Option<f32>,
-  /// Logical UTF-8 end of the underline, independent of other paint.
-  pub wordprocessing_underline_end: Option<usize>,
+  /// Thickness of the Word character frame, including spacing and shadow,
+  /// removed from each vertical end of the shared line's shading.
+  pub wordprocessing_highlight_inset_pt: f32,
+  pub decoration_end: Option<TextDecorationEnd>,
   pub underline_color: Option<Color>,
   pub drawingml_underline: Option<DrawingmlUnderline>,
 }

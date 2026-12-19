@@ -374,6 +374,22 @@ pub(super) fn use_word97_line_break_rules(
     .is_some_and(use_word97_line_break_rules_value)
 }
 
+pub(super) fn use_alt_kinsoku_line_break_rules(
+  package: &WordprocessingDocument,
+  main: &MainDocumentPart,
+) -> bool {
+  main
+    .document_settings_part(package)
+    .and_then(|part| part.root_element(package).ok())
+    .and_then(|settings| {
+      settings
+        .compatibility
+        .iter()
+        .find_map(|compatibility| compatibility.use_alt_kinsoku_line_break_rules.as_ref())
+    })
+    .is_some_and(|setting| setting.val.is_none_or(|value| value.as_bool()))
+}
+
 fn use_word97_line_break_rules_value(settings: &w::Settings) -> bool {
   settings
     .compatibility
@@ -390,6 +406,19 @@ pub(super) fn balance_single_byte_double_byte_width(
     .document_settings_part(package)
     .and_then(|part| part.root_element(package).ok())
     .is_some_and(balance_single_byte_double_byte_width_value)
+}
+
+pub(super) fn static_leading(package: &WordprocessingDocument, main: &MainDocumentPart) -> bool {
+  main
+    .document_settings_part(package)
+    .and_then(|part| part.root_element(package).ok())
+    .and_then(|settings| {
+      settings
+        .compatibility
+        .iter()
+        .find_map(|compatibility| compatibility.suppress_top_spacing_word_perfect.as_ref())
+    })
+    .is_some_and(|setting| setting.val.is_none_or(|value| value.as_bool()))
 }
 
 pub(super) fn no_leading(package: &WordprocessingDocument, main: &MainDocumentPart) -> bool {

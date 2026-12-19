@@ -211,7 +211,6 @@ impl ShapeBackdrop {
     }
     if bounds == outline_bounds
       && let Some((clip, zoom, _)) = worksheet_bevel
-      && context.fixed_output.raster_dpi == units::OFFICE_FIXED_OUTPUT_RASTER_DPI
       && let Some(mut target) = worksheet_frontal_bevel_target(
         bounds,
         clip,
@@ -234,7 +233,9 @@ impl ShapeBackdrop {
       target.geometry_mapping = target.mapping;
       return Some(Self {
         target,
-        projection: camera.with_viewport_scale(x_scale / uniform, y_scale / uniform),
+        projection: camera
+          .with_viewport_scale(x_scale / uniform, y_scale / uniform)
+          .with_model_to_page_scale(zoom),
         layer,
         casts_front_text,
       });
@@ -331,9 +332,15 @@ fn worksheet_frontal_bevel_target(
   // then intersects that printer rectangle with the current sheet page.
   let near: [f64; 2] = std::array::from_fn(|i| ((low[i] - origin[i]) / step).floor() - guard_dots);
   let far: [f64; 2] = std::array::from_fn(|i| ((high[i] - origin[i]) / step).ceil() + guard_dots);
-  if (0..2).any(|i| near[i] < 0.0 || far[i] > (extent[i] / step).round() || high[i] <= low[i]) {
+  if (0..2).any(|i| low[i] < origin[i] || high[i] > origin[i] + extent[i] || high[i] <= low[i]) {
     return None;
   }
+  let near_guard = near.map(|v| (guard_dots + v.min(0.0)).max(0.0));
+  let near = near.map(|v| v.max(0.0));
+  let limit: [f64; 2] = std::array::from_fn(|i| (extent[i] / step).round());
+  let far_guard: [f64; 2] =
+    std::array::from_fn(|i| (guard_dots + (limit[i] - far[i]).min(0.0)).max(0.0));
+  let far: [f64; 2] = std::array::from_fn(|i| far[i].min(limit[i]));
   let span: [f64; 2] = std::array::from_fn(|i| far[i] - near[i]);
   let ratio = f64::from(raster_dpi) / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
   // TileIterator's snap_outward_cast admits differences of 1/16 pixel.
@@ -348,11 +355,11 @@ fn worksheet_frontal_bevel_target(
     return None;
   }
   let model_density = (render_ratio / dot) as f32;
-  // The captured mesh is fitted inside symmetric viewport guards. Its
+  // Fit the mesh inside the guards that survive page clipping. Its
   // subpixel coverage is independent of the fractional placement on the page.
-  let guard_px = guard_dots * render_ratio;
-  let scale = |i: usize| (size[i] - 2.0 * guard_px) / (high[i] - low[i]);
-  let translate = |i: usize| (guard_px - low[i] * scale(i)) as f32;
+  let scale =
+    |i: usize| (size[i] - (near_guard[i] + far_guard[i]) * render_ratio) / (high[i] - low[i]);
+  let translate = |i: usize| (near_guard[i] * render_ratio - low[i] * scale(i)) as f32;
   let mapping = raster::PageToRasterMapping {
     width_px: width as u32,
     height_px: height as u32,
@@ -374,8 +381,10 @@ fn worksheet_frontal_bevel_target(
   } else {
     std::array::from_fn(|i| span[i] * step * (1.0 - 0.5 / raster_extent(i, ratio)))
   };
+  // Excel truncates the displayed span at the requested DPI. Rounding
+  // the intermediate printer bitmap first can drop a row in Screen mode.
   let compact_output_size =
-    compact.then(|| size.map(|pixels| ((pixels - 2.0) * ratio).floor().max(1.0) as u32));
+    compact.then(|| display.map(|pt| (pt * ratio / dot).floor().max(1.0) as u32));
   let [left, top, width, height] = units::office_image_matrix_bounds(
     page_height,
     position[0],

@@ -366,6 +366,29 @@ impl SeriesShadowOutput {
   }
 }
 
+pub(crate) fn worksheet_area_shadow(
+  path: &PathItem<'static>,
+  effect: &ImageEffect,
+  clip: Rect,
+  dpi: f32,
+  print_scale: f32,
+) -> Option<ImageItem> {
+  let clip = to_kurbo(clip);
+  let output = SeriesShadowOutput {
+    clip,
+    allocation_clip: clip,
+    dpi,
+    print_scale,
+    pivot: false,
+    legacy_series: false,
+    classic_columns: false,
+    chartsheet: false,
+    exclude_rectangular_casters: false,
+    whole_pixel_stroke: false,
+  };
+  lower_shadow(vec![path.clone()], effect, output)
+}
+
 pub(super) fn chartsheet_area_shadow(
   path: &PathItem<'static>,
   effects: &ImageEffectContainer,

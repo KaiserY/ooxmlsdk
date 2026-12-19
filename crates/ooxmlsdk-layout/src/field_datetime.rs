@@ -497,6 +497,15 @@ fn office_picture_to_icu_pattern(
   Some((output, abbreviate_day_period))
 }
 
+// Windows' abbreviated month names correspond to the stand-alone
+// forms, e.g. German "Jun" and "Dez" instead of "Juni" and "Dez.".
+pub(crate) fn format_short_month_year(
+  language: &str,
+  value: FieldUpdateDateTime,
+) -> Option<String> {
+  format_icu_picture("LLL-yy", Some(language), value, false)
+}
+
 pub(crate) fn format_date_time_picture(
   picture: &str,
   language: Option<&str>,
@@ -636,8 +645,14 @@ fn spreadsheet_date_picture_to_field_picture(
   let mut saw_date_token = false;
   let mut previous_field = None;
   let mut month_width = None;
-  let uses_day_period =
-    picture.to_ascii_lowercase().contains("am/pm") || picture.to_ascii_lowercase().contains("a/p");
+  let lower = picture.to_ascii_lowercase();
+  let chinese_period = picture.starts_with("上午/下午");
+  let uses_day_period = chinese_period || lower.contains("am/pm") || lower.contains("a/p");
+  if chinese_period {
+    push_icu_quoted_literal(&mut output, if value.hour < 12 { "上午" } else { "下午" });
+    index = "上午/下午".chars().count();
+    previous_field = Some('a');
+  }
   while index < chars.len() {
     let ch = chars[index];
     if ch == ';' {

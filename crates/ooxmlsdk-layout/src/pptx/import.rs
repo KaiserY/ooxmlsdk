@@ -15,7 +15,7 @@ use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatSche
 use super::presentation::PresentationFragmentHandler;
 use super::slide::{SlidePersist, SlideSize};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct PowerPointImport {
   pub(crate) themes: Vec<ThemeFragmentRecord>,
   pub(crate) draw_pages: Vec<SlidePersist>,
@@ -52,32 +52,29 @@ pub(crate) struct ThemeFragmentRecord {
   pub(crate) text_body_defaults: Option<TextBody>,
 }
 
+impl ThemeFragmentRecord {
+  pub(super) fn from_dml(path: String, theme: &a::Theme) -> Self {
+    let elements = &theme.theme_elements;
+    Self {
+      path,
+      name: theme.name.clone(),
+      theme_id: theme.theme_id.clone(),
+      color_scheme: ThemeColorScheme::from_dml(&elements.color_scheme),
+      font_scheme: ThemeFontScheme::from_dml(&elements.font_scheme),
+      format_scheme: ThemeFormatScheme::from_dml(&elements.format_scheme),
+      text_body_defaults: TextBody::from_theme_object_defaults(theme.object_defaults.as_deref()),
+    }
+  }
+}
+
 impl PowerPointImport {
   pub(crate) fn import_document(package: &PresentationDocument) -> Result<Self> {
     // PowerPointImport::importDocument resolves the officeDocument part,
     // imports the presentation fragment, then imports presProps when present.
     let presentation_part = package.presentation_part()?;
     let mut import = Self {
-      themes: Vec::new(),
-      draw_pages: Vec::new(),
-      master_pages: Vec::new(),
-      notes_pages: Vec::new(),
-      is_endless: false,
-      is_automatic: false,
       first_slide_number: 1,
-      first_page_name: None,
-      custom_show_name: None,
-      embed_true_type_fonts: false,
-      save_subset_fonts: false,
-      embedded_font_typefaces: Vec::new(),
-      embedded_fonts: None,
-      shape_font_substitutions: None,
-      actual_slide_persist: None,
-      actual_slide_persist_context: None,
-      table_style_list_path: None,
-      table_style_list: None,
-      field_update_datetime: None,
-      field_format_locale: None,
+      ..Self::default()
     };
 
     let mut handler = PresentationFragmentHandler::new(package, presentation_part.clone())?;
@@ -194,12 +191,17 @@ impl PowerPointImport {
       .and_then(|theme| theme.color_scheme.get_color(mapped_token))
   }
 
-  pub(crate) fn get_scheme_color_record_for_slide(
-    &self,
-    slide: &SlidePersist,
+  pub(crate) fn get_scheme_color_record_for_slide<'a>(
+    &'a self,
+    slide: &'a SlidePersist,
     token: a::SchemeColorValues,
-  ) -> Option<&Color> {
+  ) -> Option<&'a Color> {
     let mapped_token = self.get_scheme_color_token_for_slide(slide, token)?;
+    if mapped_token == a::ColorSchemeIndexValues::Hyperlink
+      && let Some(color) = &slide.legacy_hyperlink_color
+    {
+      return Some(color);
+    }
     slide
       .theme_path
       .as_deref()

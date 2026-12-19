@@ -5,7 +5,6 @@ use crate::localization::office_empty_pivot_chart_guidance;
 use crate::model::{PageItem, common_rect};
 use crate::pptx::chart::pivot_buttons::PivotFieldButtons;
 use crate::pptx::chart::{chart_guidance_line_ranges, push_chart_text_at_baseline};
-use crate::text_layout::{drawingml_printer_text_portions, is_drawingml_printer_dash};
 use crate::text_metrics::TextMetrics;
 use crate::xlsx::ExcelImport;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
@@ -138,17 +137,13 @@ pub(super) fn push_empty_chart_labels(
         break;
       }
       let line = text[range].trim_end();
-      // Excel centers the wrapped line, then admits each hyphen-delimited
-      // printer portion independently on horizontal continuation pages.
-      let portions = drawingml_printer_text_portions(line, is_drawingml_printer_dash)
-        .map(|portion| (portion, metrics.measure_text(portion, &style)))
-        .collect::<Vec<_>>();
-      let width: f32 = portions.iter().map(|(_, width)| width).sum();
-      let mut x = center - width / 2.0;
-      for (portion, width) in portions {
-        push_chart_text_at_baseline(&mut labels, (x, baseline), portion, &style, &mut metrics);
-        x += width;
-      }
+      super::chart_title::push_centered_line(
+        &mut labels,
+        (center, baseline),
+        line,
+        &style,
+        &mut metrics,
+      );
     }
   }
   clip_chart_items_to_rect(

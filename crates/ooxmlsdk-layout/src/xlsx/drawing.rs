@@ -28,6 +28,7 @@ use crate::error::Result;
 use crate::model::{ImageCrop, RgbColor};
 use crate::pptx::drawingml::color::{Color, RgbHexColor, SchemeColor};
 use crate::pptx::drawingml::shape::{FontStyleReference, ShapeStyleReference, ShapeStyleRefs};
+use crate::pptx::drawingml::text_body::{ParagraphLineSpacing, paragraph_line_spacing};
 use crate::pptx::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
 use crate::render::chart as shared_chart;
 use crate::render::chart_user_shapes::{ChartDrawingObject, ChartShapeAnchor, anchored_objects};
@@ -36,6 +37,7 @@ use super::normalize_hyperlink_target;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DrawingResourceCatalog {
+  pub(super) binary_anchors: bool,
   pub(crate) anchors: Vec<DrawingAnchorModel>,
   pub(crate) charts: Vec<ChartResourceCatalog>,
   pub(crate) extended_charts: Vec<ChartResourceCatalog>,
@@ -104,7 +106,7 @@ pub(crate) struct DrawingMarkerModel {
   pub(crate) row_offset_emu: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DrawingObjectModel {
   pub(crate) kind: DrawingObjectKind,
   pub(crate) id: Option<u32>,
@@ -122,6 +124,7 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) diagram_relationships: Option<Box<dgm::RelationshipIds>>,
   pub(crate) text: String,
   pub(crate) text_paragraphs: Vec<DrawingTextParagraphModel>,
+  pub(super) binary_text_runs: Box<[super::workbook::SharedStringRun]>,
   pub(crate) text_font_size_points100: Option<i32>,
   pub(crate) text_font_family: Option<String>,
   pub(crate) text_east_asia_font_family: Option<String>,
@@ -154,6 +157,7 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) line_pattern: Option<common::PatternFill>,
   pub(crate) line_gradient: Option<Box<a::GradientFill>>,
   pub(crate) line_width_emu: Option<i32>,
+  pub(super) binary_line: Option<BinaryLineStyle>,
   pub(crate) no_line: bool,
   pub(crate) rotation_deg: f32,
   pub(crate) flip_horizontal: bool,
@@ -161,6 +165,7 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) image_crop: ImageCrop,
   pub(crate) image_tile: Option<Box<a::Tile>>,
   pub(crate) image_rotate_with_shape: bool,
+  pub(super) binary_preview: Option<BinaryPicturePreview>,
   pub(crate) image_effects: Vec<a::BlipChoice>,
   pub(crate) shape_effects: Option<common::DrawingEffectSource>,
   pub(crate) scene3d: Option<Box<a::Scene3DType>>,
@@ -173,8 +178,28 @@ pub(crate) struct DrawingObjectModel {
   pub(crate) geometry: Option<DrawingGeometryModel>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum BinaryPicturePreview {
+  Document,
+  Icon,
+  Control,
+  ControlWithShadow {
+    color: crate::model::RgbColor,
+    opacity: f32,
+    offset_emu: [i32; 2],
+  },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BinaryLineStyle {
+  pub(super) dash: Option<common::StrokeDashPreset>,
+  pub(super) join: common::StrokeJoin,
+  pub(super) cap: common::StrokeCap,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DrawingTextParagraphModel {
+  pub(crate) line_spacing: ParagraphLineSpacing,
   pub(crate) runs: Vec<DrawingTextRunModel>,
   pub(crate) alignment: Option<a::TextAlignmentTypeValues>,
   pub(crate) level: u8,
@@ -203,6 +228,8 @@ pub(crate) struct DrawingTextRunModel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum DrawingGeometryModel {
+  /// Native freeform contours normalized to the unit square.
+  OfficeArt(Vec<common::DrawingPath>),
   Custom {
     geometry: Box<a::CustomGeometry>,
     outline: Option<Box<a::Outline>>,
@@ -213,20 +240,48 @@ pub(crate) enum DrawingGeometryModel {
   },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ListBoxModel {
+  pub(super) source: Option<(usize, super::worksheet::CellRange)>,
+  pub(super) lines: Vec<String>,
+  pub(super) selected: Vec<usize>,
+  pub(super) first: usize,
+  pub(super) visible: usize,
+  pub(super) scroll_limit: Option<u16>,
+  pub(super) flat: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum DrawingObjectKind {
   Shape,
   GroupShape,
   GraphicFrame,
   ConnectionShape,
+  Button,
+  CheckBox {
+    state: u16,
+  },
+  OptionButton {
+    checked: bool,
+    flat: bool,
+  },
+  GroupBox {
+    flat: bool,
+  },
+  SpinButton {
+    flat: bool,
+  },
+  ListBox(Box<ListBoxModel>),
   Picture,
   ContentPart,
+  #[default]
   Unknown,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ChartResourceCatalog {
   pub(crate) relationship_id: Option<String>,
+  pub(super) binary_chart: Option<Box<super::legacy::chart::Chart>>,
   pub(crate) chart_space: Option<Box<c::ChartSpace>>,
   pub(crate) extended_chart_space: Option<Box<cx::ChartSpace>>,
   pub(crate) extended_chart_styles: Vec<cs::ChartStyle>,
@@ -415,6 +470,7 @@ impl DrawingResourceCatalog {
     let hyperlink_targets = collect_hyperlink_targets(package, part);
     let images = image_resources.len();
     Ok(Self {
+      binary_anchors: false,
       anchors,
       charts: chart_parts
         .iter()
@@ -513,7 +569,7 @@ fn collect_hyperlink_targets(
 }
 
 impl DrawingAnchorModel {
-  fn from_choice(choice: &xdr::WorksheetDrawingChoice) -> Self {
+  pub(super) fn from_choice(choice: &xdr::WorksheetDrawingChoice) -> Self {
     match choice {
       xdr::WorksheetDrawingChoice::TwoCellAnchor(anchor) => Self {
         kind: DrawingAnchorKind::TwoCell,
@@ -521,7 +577,7 @@ impl DrawingAnchorModel {
           .two_cell_anchor_choice
           .as_ref()
           .map(DrawingObjectModel::from_two_cell_choice)
-          .unwrap_or_else(DrawingObjectModel::unknown),
+          .unwrap_or_default(),
         from: Some(DrawingMarkerModel::from_from_marker(&anchor.from_marker)),
         to: Some(DrawingMarkerModel::from_to_marker(&anchor.to_marker)),
         position: None,
@@ -544,7 +600,7 @@ impl DrawingAnchorModel {
           .one_cell_anchor_choice
           .as_ref()
           .map(DrawingObjectModel::from_one_cell_choice)
-          .unwrap_or_else(DrawingObjectModel::unknown),
+          .unwrap_or_default(),
         from: Some(DrawingMarkerModel::from_from_marker(&anchor.from_marker)),
         to: None,
         position: None,
@@ -567,7 +623,7 @@ impl DrawingAnchorModel {
           .absolute_anchor_choice
           .as_ref()
           .map(DrawingObjectModel::from_absolute_choice)
-          .unwrap_or_else(DrawingObjectModel::unknown),
+          .unwrap_or_default(),
         from: None,
         to: None,
         position: Some((anchor.position.x, anchor.position.y)),
@@ -588,7 +644,7 @@ impl DrawingAnchorModel {
         kind: DrawingAnchorKind::Absolute,
         object: DrawingObjectModel {
           text_len: 0,
-          ..DrawingObjectModel::unknown()
+          ..DrawingObjectModel::default()
         },
         from: None,
         to: None,
@@ -645,6 +701,13 @@ pub(super) fn excel_unrotated_anchor_rect(
 }
 
 impl DrawingObjectModel {
+  pub(super) fn has_control_preview(&self) -> bool {
+    matches!(
+      self.binary_preview,
+      Some(BinaryPicturePreview::Control | BinaryPicturePreview::ControlWithShadow { .. })
+    )
+  }
+
   pub(super) fn text_warp(&self) -> Option<&a::PresetTextWarp> {
     self
       .text_body_properties
@@ -706,7 +769,7 @@ impl DrawingObjectModel {
       xdr::TwoCellAnchorChoice::ContentPart(part) => Self::from_content_part(&part.relationship_id),
       xdr::TwoCellAnchorChoice::AlternateContent(_) => Self {
         text_len: 0,
-        ..Self::unknown()
+        ..Self::default()
       },
     }
   }
@@ -721,7 +784,7 @@ impl DrawingObjectModel {
       xdr::OneCellAnchorChoice::ContentPart(part) => Self::from_content_part(&part.relationship_id),
       xdr::OneCellAnchorChoice::AlternateContent(_) => Self {
         text_len: 0,
-        ..Self::unknown()
+        ..Self::default()
       },
     }
   }
@@ -874,6 +937,7 @@ impl DrawingObjectModel {
         .as_deref()
         .map(xdr_text_body_text)
         .unwrap_or_default(),
+      binary_text_runs: Box::default(),
       text_paragraphs: shape
         .text_body
         .as_deref()
@@ -987,6 +1051,8 @@ impl DrawingObjectModel {
       line_color: shape_line_color(&shape.shape_properties),
       line_pattern: shape_line_pattern(&shape.shape_properties),
       line_gradient: shape_line_gradient(&shape.shape_properties),
+      binary_line: None,
+      binary_preview: None,
       line_width_emu: shape_line_width_emu(&shape.shape_properties),
       no_line: shape_no_line(&shape.shape_properties),
       rotation_deg: transform_rotation_deg(shape.shape_properties.transform2_d.as_deref()),
@@ -1032,6 +1098,7 @@ impl DrawingObjectModel {
       camera_tool: None,
       diagram_relationships: None,
       text: group_shape_text(group),
+      binary_text_runs: Box::default(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
       text_font_family: None,
@@ -1065,6 +1132,8 @@ impl DrawingObjectModel {
       line_color: None,
       line_pattern: None,
       line_gradient: None,
+      binary_line: None,
+      binary_preview: None,
       line_width_emu: None,
       no_line: false,
       rotation_deg: group
@@ -1171,6 +1240,7 @@ impl DrawingObjectModel {
           _ => None,
         }),
       text: String::new(),
+      binary_text_runs: Box::default(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
       text_font_family: None,
@@ -1203,6 +1273,8 @@ impl DrawingObjectModel {
       line_color: None,
       line_pattern: None,
       line_gradient: None,
+      binary_line: None,
+      binary_preview: None,
       line_width_emu: None,
       no_line: false,
       rotation_deg: frame
@@ -1268,6 +1340,7 @@ impl DrawingObjectModel {
       camera_tool: None,
       diagram_relationships: None,
       text: String::new(),
+      binary_text_runs: Box::default(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
       text_font_family: None,
@@ -1300,6 +1373,8 @@ impl DrawingObjectModel {
       line_color: shape_line_color(&shape.shape_properties),
       line_pattern: shape_line_pattern(&shape.shape_properties),
       line_gradient: shape_line_gradient(&shape.shape_properties),
+      binary_line: None,
+      binary_preview: None,
       line_width_emu: shape_line_width_emu(&shape.shape_properties),
       no_line: shape_no_line(&shape.shape_properties),
       rotation_deg: transform_rotation_deg(shape.shape_properties.transform2_d.as_deref()),
@@ -1377,6 +1452,7 @@ impl DrawingObjectModel {
         }),
       diagram_relationships: None,
       text: String::new(),
+      binary_text_runs: Box::default(),
       text_paragraphs: Vec::new(),
       text_font_size_points100: None,
       text_font_family: None,
@@ -1409,6 +1485,8 @@ impl DrawingObjectModel {
       line_color: shape_line_color(&picture.shape_properties),
       line_pattern: shape_line_pattern(&picture.shape_properties),
       line_gradient: shape_line_gradient(&picture.shape_properties),
+      binary_line: None,
+      binary_preview: None,
       line_width_emu: shape_line_width_emu(&picture.shape_properties),
       no_line: shape_no_line(&picture.shape_properties),
       rotation_deg: transform_rotation_deg(picture.shape_properties.transform2_d.as_deref()),
@@ -1448,99 +1526,7 @@ impl DrawingObjectModel {
     Self {
       kind: DrawingObjectKind::ContentPart,
       relationship_id: Some(relationship_id.to_string()),
-      hyperlink_relationship_id: None,
-      hyperlink_invalid_url: None,
-      hyperlink_action: None,
-      text: String::new(),
-      text_paragraphs: Vec::new(),
-      text_font_size_points100: None,
-      text_font_family: None,
-      text_east_asia_font_family: None,
-      text_complex_font_family: None,
-      text_color: None,
-      text_bold: None,
-      text_italic: None,
-      text_alignment: None,
-      text_anchor: None,
-      text_anchor_center: false,
-      text_left_inset_emu: None,
-      text_top_inset_emu: None,
-      text_right_inset_emu: None,
-      text_bottom_inset_emu: None,
-      text_vertical: None,
-      text_rotation_deg: 0.0,
-      text_upright: false,
-      ..Self::unknown()
-    }
-  }
-
-  fn unknown() -> Self {
-    Self {
-      kind: DrawingObjectKind::Unknown,
-      id: None,
-      name: None,
-      description: None,
-      hidden: false,
-      macro_name: None,
-      text_len: 0,
-      relationship_id: None,
-      hyperlink_relationship_id: None,
-      hyperlink_invalid_url: None,
-      hyperlink_action: None,
-      graphic_uri: None,
-      camera_tool: None,
-      diagram_relationships: None,
-      text: String::new(),
-      text_paragraphs: Vec::new(),
-      text_font_size_points100: None,
-      text_font_family: None,
-      text_east_asia_font_family: None,
-      text_complex_font_family: None,
-      text_color: None,
-      text_bold: None,
-      text_italic: None,
-      text_alignment: None,
-      text_anchor: None,
-      text_anchor_center: false,
-      text_left_inset_emu: None,
-      text_top_inset_emu: None,
-      text_right_inset_emu: None,
-      text_bottom_inset_emu: None,
-      text_vertical: None,
-      text_rotation_deg: 0.0,
-      text_upright: false,
-      text_word_wrap: false,
-      text_box: false,
-      text_body_properties: None,
-      child_objects: 0,
-      has_style: false,
-      shape_style_refs: None,
-      fill_color: None,
-      fill_pattern: None,
-      fill_gradient: None,
-      no_fill: false,
-      use_group_fill: false,
-      line_color: None,
-      line_pattern: None,
-      line_gradient: None,
-      line_width_emu: None,
-      no_line: false,
-      rotation_deg: 0.0,
-      flip_horizontal: false,
-      flip_vertical: false,
-      image_crop: ImageCrop::default(),
-      image_tile: None,
-      image_rotate_with_shape: false,
-      image_effects: Vec::new(),
-      shape_effects: None,
-      scene3d: None,
-      shape3d: None,
-      transform_offset_emu: None,
-      transform_extent_emu: None,
-      group_child_offset_emu: None,
-      group_child_extent_emu: None,
-      children: Vec::new(),
-      geometry: None,
+      ..Self::default()
     }
   }
 
@@ -1870,6 +1856,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
       let direct = paragraph.paragraph_properties.as_deref();
       let list_style = text_body.list_style.as_deref();
       DrawingTextParagraphModel {
+        line_spacing: layout.line_spacing,
         runs,
         alignment: xdr_text_paragraph_alignment(text_body, paragraph),
         level: layout.level,
@@ -1894,6 +1881,7 @@ fn xdr_text_body_paragraphs(text_body: &xdr::TextBody) -> Vec<DrawingTextParagra
 
 #[derive(Default)]
 struct DrawingTextParagraphLayoutModel {
+  line_spacing: ParagraphLineSpacing,
   level: u8,
   left_margin_emu: Option<i32>,
   right_margin_emu: Option<i32>,
@@ -1918,6 +1906,9 @@ fn xdr_text_paragraph_layout(
   macro_rules! apply_properties {
     ($properties:expr, $bullet_field:ident, $bullet_choice:ident) => {{
       let properties = $properties;
+      if let Some(spacing) = properties.line_spacing.as_deref() {
+        layout.line_spacing = paragraph_line_spacing(spacing);
+      }
       if let Some(value) = properties.left_margin {
         layout.left_margin_emu = Some(value);
       }

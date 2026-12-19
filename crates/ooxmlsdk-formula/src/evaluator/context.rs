@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use super::query::compare_xlookup_values;
 use super::*;
 use crate::calc::datetime::valid_date_serial_with_system;
+use crate::calc::number_format::{NumberSeparators, excel_fixed_magnitude};
 use crate::function::FunctionArgReader;
 use crate::value::is_matrix_argument;
 
@@ -12,8 +13,7 @@ mod operator;
 mod reference;
 
 pub(crate) use display::{
-  display_text_from_value, display_text_from_value_with_number_format, error_text,
-  error_text_value, error_value,
+  display_text_from_value, display_text_from_value_with_number_format, error_text, error_value,
 };
 
 #[derive(Clone)]
@@ -88,7 +88,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     if text.is_empty() {
       return FormulaValue::Error(FormulaErrorValue::Value);
     }
-    let parsed = formula_number_from_text(text, self.book.date_system, self.grammar);
+    let parsed = self.number_from_text(text);
     parsed
       .map(FormulaValue::Number)
       .unwrap_or(FormulaValue::Error(FormulaErrorValue::Value))
@@ -129,12 +129,10 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       let mut result_row = Vec::with_capacity(columns);
       for column in 0..columns {
         let condition = &conditions[row.min(condition_rows - 1)][column.min(condition_columns - 1)];
-        result_row.push(match condition {
-          FormulaValue::Error(error) => FormulaValue::Error(*error),
-          condition if self.truthy(condition) => {
-            true_values[row.min(true_rows - 1)][column.min(true_columns - 1)].clone()
-          }
-          _ => false_values[row.min(false_rows - 1)][column.min(false_columns - 1)].clone(),
+        result_row.push(match self.logical_argument(condition) {
+          Err(error) => FormulaValue::Error(error),
+          Ok(true) => true_values[row.min(true_rows - 1)][column.min(true_columns - 1)].clone(),
+          Ok(false) => false_values[row.min(false_rows - 1)][column.min(false_columns - 1)].clone(),
         });
       }
       result.push(result_row);
@@ -186,6 +184,16 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     Some(FormulaValue::Matrix(result))
   }
 
+  fn uses_chinese_format(&self) -> bool {
+    self
+      .book
+      .format_locale
+      .as_deref()
+      .and_then(crate::calc::number_format::spreadsheet_format_locale)
+      .and_then(|locale| locale.id.region)
+      .is_some_and(|region| region.as_str() == "CN")
+  }
+
   pub(crate) fn dollar_value(
     &self,
     value: &FormulaValue<'doc>,
@@ -205,35 +213,18 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       return FormulaValue::Error(FormulaErrorValue::Value);
     };
     if excel {
-      // Excel accepts 127 fractional places. Rounding a finite double to
-      // 10^309 or a higher place always produces zero.
-      if !digits.is_finite() || digits.trunc() > 127.0 {
+      let Some((negative, magnitude)) = excel_fixed_magnitude(value, digits) else {
         return FormulaValue::Error(FormulaErrorValue::Value);
-      }
-      let digits = digits.trunc().max(-309.0) as i32;
-      let value = if digits < 0 {
-        normalize_formula_number(round_to_decimal_places(value, digits))
-      } else {
-        value
       };
-      let uses_yuan = self
-        .book
-        .format_locale
-        .as_deref()
-        .and_then(crate::calc::number_format::spreadsheet_format_locale)
-        .and_then(|locale| locale.id.region)
-        .is_some_and(|region| region.as_str() == "CN");
-      let prefix = match (uses_yuan, value < 0.0) {
+      let prefix = match (self.uses_chinese_format(), negative) {
         (true, true) => "¥-",
         (true, false) => "¥",
         (false, true) => "-$",
         (false, false) => "$",
       };
-      let magnitude = crate::calc::number_format::format_fixed_decimal_magnitude(
-        value.abs(),
-        digits.max(0) as usize,
-      );
-      return FormulaValue::String(Cow::Owned(group_dollar_digits(prefix, &magnitude)));
+      return FormulaValue::String(Cow::Owned(
+        NumberSeparators::default().format(prefix, &magnitude, true),
+      ));
     }
     let Some(digits) = floor_to_i32(approx_floor(digits)) else {
       return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
@@ -390,7 +381,41 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     ))
   }
 
-  pub(crate) fn date_value_from_text(&self, text: &str) -> FormulaValue<'doc> {
+  fn number_from_text(&self, text: &str) -> Option<f64> {
+    let text = text.trim();
+    if text.is_empty() {
+      return None;
+    }
+    text
+      .parse::<f64>()
+      .ok()
+      .or_else(|| crate::parser::grouped_formula_number(text))
+      .or_else(|| {
+        if self.grammar.is_excel() && self.uses_chinese_format() {
+          parse_excel_cn_datetime(text, self.book.date_system, || self.calculation_year())
+        } else {
+          parse_date_time_number(text, self.book.date_system)
+        }
+      })
+      .or_else(|| parse_permissive_excel_number(text, self.grammar.is_excel()))
+  }
+
+  fn calculation_year(&self) -> Option<i32> {
+    // Excel fills an omitted year from the calculation clock. Reuse TODAY's
+    // supplied serial so configured exports replay the recorded refresh date.
+    let FormulaValue::Number(today) = self.evaluate_today()? else {
+      return None;
+    };
+    crate::calc::datetime::date_from_serial_with_system(today as i32, self.book.date_system)
+      .map(|(year, _, _)| year)
+  }
+
+  pub(crate) fn date_time_from_text(&self, text: &str) -> FormulaValue<'doc> {
+    if self.grammar.is_excel() && self.uses_chinese_format() {
+      return parse_excel_cn_datetime(text, self.book.date_system, || self.calculation_year())
+        .map(FormulaValue::Number)
+        .unwrap_or(FormulaValue::Error(FormulaErrorValue::Value));
+    }
     let parsed = datevalue(text, self.book.date_system);
     if !matches!(
       parsed,
@@ -398,16 +423,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     ) {
       return parsed;
     }
-    // Excel fills an omitted year from the calculation clock. Reuse TODAY's
-    // supplied serial so configured exports replay the recorded refresh date.
-    let inferred = (|| {
-      let FormulaValue::Number(today) = self.evaluate_today()? else {
-        return None;
-      };
-      let (year, _, _) =
-        crate::calc::datetime::date_from_serial_with_system(today as i32, self.book.date_system)?;
-      parse_month_date_input(date_input_prefix(text)?, self.book.date_system, Some(year))
-    })();
+    let inferred = date_input_prefix(text).and_then(|date| {
+      parse_month_date_input(date, self.book.date_system, self.calculation_year())
+    });
     inferred.map(FormulaValue::Number).unwrap_or(parsed)
   }
 
@@ -415,7 +433,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     match self.first_value(value) {
       FormulaValue::String(text) => match timevalue(&text) {
         FormulaValue::Number(value) => Some(value),
-        _ => formula_number_from_text(&text, self.book.date_system, self.grammar),
+        _ => self.number_from_text(&text),
       },
       value => self.number(&value),
     }
@@ -506,6 +524,14 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     })
   }
 
+  fn lookup_bounds_error(&self) -> FormulaValue<'doc> {
+    FormulaValue::Error(if self.grammar.is_excel() {
+      FormulaErrorValue::Ref
+    } else {
+      FormulaErrorValue::IllegalArgument
+    })
+  }
+
   pub(crate) fn evaluate_vlookup_value(
     &self,
     lookup: FormulaValue<'doc>,
@@ -518,7 +544,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
         return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
       };
       if rows.first().is_none_or(|row| result_index >= row.len()) {
-        return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
+        return self.lookup_bounds_error();
       }
       let index = vhlookup_matrix_index(self, &lookup, rows, false, sorted);
       let Some(index) = index else {
@@ -534,20 +560,20 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     let Some(reference) = self.as_reference(table) else {
       return FormulaValue::Error(FormulaErrorValue::Value);
     };
-    if reference.range.start.column + result_column - 1 > reference.range.end.column {
-      return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
-    }
+    let Some(column) = reference
+      .range
+      .start
+      .column
+      .checked_add(result_column - 1)
+      .filter(|&column| column <= reference.range.end.column)
+    else {
+      return self.lookup_bounds_error();
+    };
     let index = self.vlookup_reference_row_index(&lookup, &reference, sorted);
     index
       .map(|row| {
         let sheet = self.range_sheet(&reference);
-        self.book.cell_value(
-          sheet,
-          CellAddress {
-            column: reference.range.start.column + result_column - 1,
-            row,
-          },
-        )
+        self.book.cell_value(sheet, CellAddress { column, row })
       })
       .unwrap_or(FormulaValue::Error(FormulaErrorValue::NA))
   }
@@ -562,7 +588,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     let row_index = result_row as usize - 1;
     let matrix = self.matrix_values(table);
     if row_index >= matrix.len() {
-      return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
+      return self.lookup_bounds_error();
     }
     let Some(index) = vhlookup_matrix_index(self, &lookup, &matrix, true, sorted) else {
       return FormulaValue::Error(FormulaErrorValue::NA);
@@ -580,12 +606,22 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     reference: &QualifiedRange<'doc>,
     sorted: bool,
   ) -> Option<u32> {
-    if self.book.query_cell_values.is_empty() && self.book.query_empty_cells.is_empty() {
-      let sheet = self.range_sheet(reference);
-      if !sorted {
-        let plan = LookupPlan::from_criteria_value(self, lookup);
-        if let Some(lookup) = plan.exact_index_value()
-          && let Some(row) = indexed_vlookup_row(self.book, sheet, reference.range, lookup)
+    let excel = self.grammar.is_excel();
+    let sheet = self.range_sheet(reference);
+    let plain = self.book.query_cell_values.is_empty() && self.book.query_empty_cells.is_empty();
+    if plain || excel {
+      if plain && !sorted {
+        let index_value = if excel {
+          match lookup {
+            FormulaValue::Boolean(_) => None,
+            FormulaValue::String(text) if may_be_wildcard(text) => None,
+            _ => vlookup_candidate_index_value(lookup),
+          }
+        } else {
+          LookupPlan::from_criteria_value(self, lookup).exact_index_value()
+        };
+        if let Some(lookup) = index_value
+          && let Some(row) = indexed_vlookup_row(self.book, sheet, reference.range, lookup, excel)
         {
           return row;
         }
@@ -593,14 +629,28 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
       let key = lookup_cache_key(
         sheet,
         reference.range,
-        LookupCacheOperation::Vlookup { sorted },
+        LookupCacheOperation::Vlookup { sorted, excel },
         lookup,
       );
       return lookup_with_cache(key, || {
+        if excel {
+          let start = reference.range.start;
+          let count = start.row.abs_diff(reference.range.end.row) as usize + 1;
+          let first = start.row.min(reference.range.end.row);
+          return excel_lookup_index(self, lookup, count, sorted, |index| {
+            let cell = CellAddress {
+              column: start.column,
+              row: first + index as u32,
+            };
+            self
+              .book
+              .query_cell_value(sheet, cell, self.book.cell_value(sheet, cell))
+          })
+          .map(|offset| first + offset as u32);
+        }
         self.vlookup_plain_reference_row_index(lookup, reference, sorted)
       });
     }
-    let sheet = self.range_sheet(reference);
     let start_row = reference.range.start.row.min(reference.range.end.row);
     let end_row = reference.range.start.row.max(reference.range.end.row);
     let search_column = reference.range.start.column.min(reference.range.end.column);
@@ -1899,6 +1949,9 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     headers: &[FormulaValue<'doc>],
     criteria: &QueryValueSource<'doc>,
   ) -> DatabaseCriteriaPlan<'doc> {
+    if self.grammar.is_excel() {
+      return DatabaseCriteriaPlan::excel(self, headers, criteria);
+    }
     if let Some(plan) = self.database_star_criteria_plan(headers, criteria)
       && !plan.is_empty()
     {
@@ -3632,6 +3685,58 @@ fn lookup_search_vector_omitting_errors<'doc>(
   }
 }
 
+// Excel's range lookup probes the lower midpoint. A hit consumes only
+// its consecutive run, even when a later part of the table is unsorted.
+// Exact lookups instead scan from the start and allow text wildcards.
+fn excel_lookup_index<'doc>(
+  evaluator: &FormulaEvaluator<'_, 'doc>,
+  lookup: &FormulaValue<'doc>,
+  count: usize,
+  sorted: bool,
+  at: impl Fn(usize) -> FormulaValue<'doc>,
+) -> Option<usize> {
+  let lookup = match lookup {
+    FormulaValue::Blank => &FormulaValue::Number(0.0),
+    other => other,
+  };
+  let wildcard = !sorted && matches!(lookup, FormulaValue::String(text) if may_be_wildcard(text));
+  let compare = |index| match (at(index), lookup) {
+    (FormulaValue::Number(a), FormulaValue::Number(b)) => Some(compare_numbers(a, *b).cmp(&0)),
+    (FormulaValue::Boolean(a), FormulaValue::Boolean(b)) => Some(a.cmp(b)),
+    (FormulaValue::String(a), FormulaValue::String(b)) if wildcard => {
+      wildcard_match(b, &a).then_some(Ordering::Equal)
+    }
+    (FormulaValue::String(a), FormulaValue::String(b)) => {
+      Some(compare_text(evaluator, &a, b, false).cmp(&0))
+    }
+    _ => None,
+  };
+  if !sorted {
+    return (0..count).find(|&i| compare(i) == Some(Ordering::Equal));
+  }
+  let (mut low, mut high) = (0, count);
+  while low < high {
+    let mid = low + (high - low - 1) / 2;
+    // Blanks, errors and keys of a different type cannot be a match.
+    let Some((index, order)) = (mid..high).find_map(|i| compare(i).map(|order| (i, order))) else {
+      high = mid;
+      continue;
+    };
+    match order {
+      Ordering::Less => low = index + 1,
+      Ordering::Greater => high = mid,
+      Ordering::Equal => {
+        let mut last = index;
+        while last + 1 < high && compare(last + 1) == Some(Ordering::Equal) {
+          last += 1;
+        }
+        return Some(last);
+      }
+    }
+  }
+  low.checked_sub(1)
+}
+
 fn vhlookup_matrix_index<'doc>(
   evaluator: &FormulaEvaluator<'_, 'doc>,
   lookup: &FormulaValue<'doc>,
@@ -3646,6 +3751,13 @@ fn vhlookup_matrix_index<'doc>(
   };
   if count == 0 {
     return None;
+  }
+  if evaluator.grammar.is_excel() {
+    return excel_lookup_index(evaluator, lookup, count, sorted, |index| {
+      vhlookup_search_cell(matrix, horizontal, index)
+        .cloned()
+        .unwrap_or_default()
+    });
   }
   let lookup_is_text = matches!(lookup, FormulaValue::String(_) | FormulaValue::Blank);
   let mut index = None;
@@ -4505,24 +4617,7 @@ fn first_error_in_value<'doc>(value: &FormulaValue<'doc>) -> Option<FormulaValue
 fn format_dollar_value(value: f64, digits: usize) -> String {
   let prefix = if value.is_sign_negative() { "-$" } else { "$" };
   let formatted = format!("{:.*}", digits, value.abs());
-  group_dollar_digits(prefix, &formatted)
-}
-
-fn group_dollar_digits(prefix: &str, formatted: &str) -> String {
-  let (integer, fraction) = formatted.split_once('.').unwrap_or((formatted, ""));
-  let mut grouped = String::new();
-  for (index, ch) in integer.chars().rev().enumerate() {
-    if index > 0 && index % 3 == 0 {
-      grouped.push(',');
-    }
-    grouped.push(ch);
-  }
-  let integer = grouped.chars().rev().collect::<String>();
-  if fraction.is_empty() {
-    format!("{prefix}{integer}")
-  } else {
-    format!("{prefix}{integer}.{fraction}")
-  }
+  NumberSeparators::default().format(prefix, &formatted, true)
 }
 
 pub(crate) fn timevalue(text: &str) -> FormulaValue<'static> {
@@ -4701,6 +4796,175 @@ fn parse_iso_date_input(text: &str, date_system: DateSystem) -> Option<f64> {
   valid_date_serial_with_system(year, month, day, date_system)
 }
 
+// Excel can place a clock on either side of the date. A twelve-hour
+// suffix is a separate word. Keep elapsed days here, since arithmetic
+// consumes the full serial while DATEVALUE takes only the integer part.
+fn parse_excel_cn_datetime(
+  input: &str,
+  system: DateSystem,
+  calculation_year: impl Fn() -> Option<i32>,
+) -> Option<f64> {
+  let text = input.trim();
+  let meridiem = |s: &str| {
+    if s.eq_ignore_ascii_case("am") || s.eq_ignore_ascii_case("a") {
+      Some(false)
+    } else if s.eq_ignore_ascii_case("pm") || s.eq_ignore_ascii_case("p") {
+      Some(true)
+    } else {
+      None
+    }
+  };
+  let time_start = if let Some(colon) = text.find(':') {
+    Some(text[..colon].rfind(char::is_whitespace).unwrap_or(0))
+  } else if let Some((before, word)) = text.rsplit_once(char::is_whitespace)
+    && meridiem(word).is_some()
+  {
+    Some(before.trim_end().rfind(char::is_whitespace).unwrap_or(0))
+  } else {
+    None
+  };
+  let Some(index) = time_start else {
+    return parse_excel_cn_date(text, system, calculation_year);
+  };
+  let (prefix, rest) = text.split_at(index);
+  fn split_word(s: &str) -> (&str, &str) {
+    s.split_once(char::is_whitespace).unwrap_or((s, ""))
+  }
+  let (clock, tail) = split_word(rest.trim_start());
+  let (word, after) = split_word(tail.trim_start());
+  let suffix = meridiem(word);
+  let trailing = if suffix.is_some() { after } else { tail };
+  let date = match (prefix.trim(), trailing.trim()) {
+    ("", "") => 0.,
+    (date, "") | ("", date) => parse_excel_cn_date(date, system, calculation_year)?,
+    _ => return None,
+  };
+  Some(date + excel_clock_days(clock, suffix)?)
+}
+
+fn excel_clock_days(text: &str, pm: Option<bool>) -> Option<f64> {
+  let field = |s: &str| {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+      return None;
+    }
+    s.parse::<u32>().ok().filter(|n| *n < 10_000)
+  };
+  let (whole, subsecond) = if let Some((whole, frac)) = text.split_once('.') {
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+      return None;
+    }
+    let mut ms = frac
+      .bytes()
+      .take(3)
+      .chain(std::iter::repeat(b'0'))
+      .take(3)
+      .fold(0u32, |v, b| v * 10 + u32::from(b - b'0'));
+    if frac.as_bytes().get(3).is_some_and(|b| *b >= b'5') {
+      ms += 1;
+    }
+    (whole, Some(ms))
+  } else {
+    (text, None)
+  };
+  let mut parts = whole.split(':');
+  let first = field(parts.next()?)?;
+  let (mut hour, minutes, seconds) = match (parts.next(), parts.next()) {
+    (None, None) if pm.is_some() && subsecond.is_none() => (first, 0, 0),
+    (Some(s), None) if subsecond.is_some() => (0, first, field(s)?),
+    (Some(""), None) => (first, 0, 0),
+    (Some(m), None) => (first, field(m)?, 0),
+    (Some(m), Some(s)) if parts.next().is_none() => (first, field(m)?, field(s)?),
+    _ => return None,
+  };
+  // Only one component can overflow its ordinary clock range.
+  if u8::from(hour >= 24) + u8::from(minutes >= 60) + u8::from(seconds >= 60) > 1 {
+    return None;
+  }
+  if let Some(pm) = pm {
+    if hour > 12 {
+      return None;
+    }
+    hour = hour % 12 + 12 * u32::from(pm);
+  }
+  let seconds = hour * 3600 + minutes * 60 + seconds;
+  Some((f64::from(seconds) + f64::from(subsecond.unwrap_or_default()) / 1000.) / 86400.)
+}
+
+// Excel with the China regional format uses Y/M/D for three numbers.
+// English month names have a separate grammar (D-Mon-Y or Mon D, Y).
+fn parse_excel_cn_date(
+  date: &str,
+  system: DateSystem,
+  calculation_year: impl Fn() -> Option<i32>,
+) -> Option<f64> {
+  use DateInputTokenKind::{Month, Number};
+  if date.contains('.') {
+    return None;
+  }
+  let normalized;
+  let date = if date.contains('月') {
+    normalized = date
+      .trim_end_matches(['月', '日'])
+      .replace(['年', '月'], "/");
+    &normalized
+  } else {
+    date
+  };
+  let parts = date_input_tokens(date)?;
+  let [a, b, rest @ ..] = parts.as_slice() else {
+    return None;
+  };
+  let serial = |year, month, day| {
+    if !(1900..=9999).contains(&year) {
+      return None;
+    }
+    if system == DateSystem::Date1900 && (year, month, day) == (1900, 2, 29) {
+      return Some(60.);
+    }
+    valid_date_serial_with_system(year, month, day, system).filter(|n| *n >= 0.)
+  };
+  let year = |value, token: &DateInputToken<'_>| {
+    if token.text.len() <= 2 {
+      expand_two_digit_year(value)
+    } else {
+      value
+    }
+  };
+  let numeric = date.contains(['/', '-']) && !date.contains(',');
+  match (a.kind, b.kind, rest) {
+    (
+      Number(y),
+      Number(m),
+      [
+        DateInputToken {
+          kind: Number(d), ..
+        },
+      ],
+    ) if numeric => serial(year(y, a), m, *d),
+    (Number(d), Month(m), [c]) if !date.contains(',') => {
+      let Number(y) = c.kind else { return None };
+      serial(year(y, c), m.into(), d)
+    }
+    (Month(m), Number(d), [c]) if date.contains(", ") && !numeric => {
+      let Number(y) = c.kind else { return None };
+      serial(year(y, c), m.into(), d)
+    }
+    // Prefer the current year when the pair describes a valid day.
+    // For 31/1 Excel swaps the fields. For 31/2 it uses Feb 1931.
+    (Number(x), Number(y), []) if numeric && x > 0 => {
+      let current = calculation_year()?;
+      serial(current, x, y)
+        .or_else(|| serial(current, y, x))
+        .or_else(|| serial(year(x, a), y, 1))
+    }
+    (Number(d), Month(m), []) => serial(calculation_year()?, m.into(), d),
+    (Month(m), Number(n), []) => {
+      serial(calculation_year()?, m.into(), n).or_else(|| serial(year(n, b), m.into(), 1))
+    }
+    _ => None,
+  }
+}
+
 fn parse_month_date_input(
   text: &str,
   date_system: DateSystem,
@@ -4853,23 +5117,6 @@ fn english_month_number(text: &str) -> Option<u8> {
     "DEC" | "DECEMBER" => Some(12),
     _ => None,
   }
-}
-
-pub(crate) fn formula_number_from_text(
-  text: &str,
-  date_system: DateSystem,
-  grammar: FormulaGrammar,
-) -> Option<f64> {
-  let text = text.trim();
-  if text.is_empty() {
-    return None;
-  }
-  text
-    .parse::<f64>()
-    .ok()
-    .or_else(|| crate::parser::grouped_formula_number(text))
-    .or_else(|| parse_date_time_number(text, date_system))
-    .or_else(|| parse_permissive_excel_number(text, grammar.is_excel()))
 }
 
 fn parse_date_time_number(text: &str, date_system: DateSystem) -> Option<f64> {

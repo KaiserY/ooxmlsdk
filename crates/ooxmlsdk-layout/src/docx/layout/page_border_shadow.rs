@@ -1,9 +1,7 @@
 //! Simple page-border frames and shadows (ECMA-376 17.6.2/7/15/21).
 //! Native independent-side, width, color, missing-side and text-offset controls
 //! distinguish the border's reserved frame from its colored and shadow bands.
-use super::{
-  BorderDashPattern, BorderStyle, FillItem, Page, PageItem, RgbColor, ShadingPaint, units,
-};
+use super::{BorderDashPattern, BorderStyle, Page, RgbColor, push_border_fill as fill, units};
 use crate::docx::CellBordersModel;
 
 const BLACK: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
@@ -202,20 +200,9 @@ pub(super) fn paint(
   true
 }
 
-fn fill(page: &mut Page, (left, top, right, bottom): (f32, f32, f32, f32), color: RgbColor) {
-  if right > left && bottom > top {
-    page.items.push(PageItem::Fill(FillItem {
-      x_pt: left,
-      y_pt: top,
-      width_pt: right - left,
-      height_pt: bottom - top,
-      paint: ShadingPaint::Solid(color),
-    }));
-  }
-}
-
 #[cfg(test)]
 mod tests {
+  use super::super::{PageItem, ShadingPaint};
   use super::*;
   use crate::docx::layout::{PageSetup, empty_page};
 

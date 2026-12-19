@@ -446,10 +446,10 @@ fn evaluate_if_operand<'doc>(
       .map_if_values(condition, branch(1, true)?, branch(2, false)?)
       .map(EvalOperand::Value);
   }
-  if let FormulaValue::Error(error) = evaluator.first_value(&condition) {
-    return Some(EvalOperand::Value(FormulaValue::Error(error)));
-  }
-  let test = evaluator.truthy(&condition);
+  let test = match evaluator.logical_argument(&condition) {
+    Ok(test) => test,
+    Err(error) => return Some(EvalOperand::Value(FormulaValue::Error(error))),
+  };
   let selected = if test { 1 } else { 2 };
   match args.get(selected) {
     // A scalar Excel IF can return a lambda for the caller to invoke.

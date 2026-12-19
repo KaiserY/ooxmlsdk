@@ -1,6 +1,195 @@
 use super::*;
 use crate::common::drawingml_shape_raster::{PageToRasterMapping, resize_premultiplied_rgba};
 
+/// Excel's filled contour is an overhead view of the same surface used
+/// for a free-rotating 3-D chart. Ticks sit on the projected floor.
+pub(crate) struct Contour {
+  camera: Chart3DProjection,
+  rows: usize,
+  columns: usize,
+  outline: Option<RgbColor>,
+  grid: Option<RgbColor>,
+}
+
+impl Contour {
+  pub fn new(plot: PlotRect, view: Chart3DView, rows: usize, columns: usize) -> Self {
+    let aspect = word_surface_model_aspect(rows, columns);
+    let mut camera =
+      Chart3DProjection::perspective_grid(view, plot, plot.height / plot.width, aspect);
+    camera.model_pen_scale = Some(camera.scale * camera.model_width / plot.width);
+    Self {
+      camera,
+      rows,
+      columns,
+      outline: None,
+      grid: None,
+    }
+  }
+
+  pub fn outline(&mut self, color: RgbColor) {
+    self.outline = Some(color);
+  }
+
+  pub fn grid(&mut self, color: RgbColor) {
+    self.grid = Some(color);
+  }
+
+  pub fn floor(&self, column: usize, row: usize) -> (f32, f32) {
+    let plot = self.camera.input;
+    self.camera.project(
+      plot.left + plot.width * column as f32 / (self.columns - 1) as f32,
+      plot.top + plot.height,
+      row as f32 / (self.rows - 1) as f32,
+    )
+  }
+
+  pub fn image(
+    &self,
+    scale: crate::render::chart::LinearAxisScale,
+    value: impl Fn(usize, usize) -> Option<f64>,
+    color: impl Fn(u32) -> RgbColor,
+    print: WorksheetChartPrint,
+    dpi: f32,
+  ) -> Option<ImageItem> {
+    let plot = self.camera.input;
+    let cells = surface_grid(
+      self.rows,
+      self.columns,
+      |column| plot.left + plot.width * column as f32 / (self.columns - 1) as f32,
+      |row| row as f32 / (self.rows - 1) as f32,
+      value,
+    );
+    let camera = self.camera;
+    let mut mesh = cartesian_prism::PrismMesh::new(camera, ChartSpecular::None);
+    mesh.scene = surface_mesh(camera, scale, cells, &[], color);
+    // Coplanar edges and the band faces share the depth buffer and MSAA
+    // samples. Compositing strokes afterward doubles the edge coverage.
+    let radius = camera.pen_width(0.75, 1.) / (2. * camera.scale);
+    let [w, h, d] =
+      [camera.model_width, camera.model_height, camera.model_depth].map(|span| span * 0.5);
+    if let Some(pen) = self.outline {
+      mesh.stroke(
+        &[[-w, h, -d], [-w, h, d], [w, h, d], [w, h, -d], [-w, h, -d]],
+        camera.unlit_pen_color(pen),
+        radius,
+      );
+    }
+    if let Some(pen) = self.grid {
+      for value in crate::render::chart::axis_tick_values(scale) {
+        let ratio = axis_value_ratio(value, scale) as f32;
+        let y = h * (1. - 2. * ratio) * if scale.reversed { -1. } else { 1. };
+        mesh.stroke(
+          &[[-w, y, -d], [-w, y, d], [w, y, d]],
+          camera.unlit_pen_color(pen),
+          radius,
+        );
+      }
+    }
+    chart_3d_scene_image(
+      &[],
+      Some(common_rect(plot.left, plot.top, plot.width, plot.height)),
+      dpi,
+      ChartLayoutProfile::Excel,
+      Some(WorksheetChartPrint {
+        lossless_scene: true,
+        ..print
+      }),
+      word_scene_tiles::SceneLayers {
+        mesh: Some(&mesh.scene),
+        ..Default::default()
+      },
+    )
+  }
+}
+
+/// A parallel category plot in worksheet coordinates. Fit the complete
+/// volume before projecting boxes, grid lines, and label anchors.
+pub(crate) struct ParallelColumns {
+  camera: Chart3DProjection,
+  viewport: crate::common::Rect,
+  items: Vec<PageItem>,
+}
+
+impl ParallelColumns {
+  pub fn new(plot: ChartFrame, view: Chart3DView, depth: f32) -> Self {
+    let area = PlotRect {
+      left: plot.x_pt,
+      top: plot.y_pt,
+      width: plot.width_pt,
+      height: plot.height_pt,
+    };
+    let mut camera =
+      Chart3DProjection::from_slot_grid(view, area, area.height / area.width, (1., depth));
+    let viewport = camera.fit_word_parallel_volume(1.);
+    Self {
+      camera,
+      viewport,
+      items: Vec::new(),
+    }
+  }
+
+  pub fn project(&self, x: f32, y: f32, depth: f32) -> (f32, f32) {
+    self.camera.project(x, y, depth)
+  }
+
+  pub fn axis(&mut self, points: &[(f32, f32, f32)], pen: &crate::common::Stroke<'static>) {
+    word_parallel_lines::lower_styled_axis(&mut self.items, self.camera, points, pen, 1.);
+  }
+
+  pub fn gridline(&mut self, height: f32, pen: &crate::common::Stroke<'static>) {
+    word_parallel_lines::lower_grid(
+      &mut self.items,
+      self.camera,
+      height,
+      false,
+      pen.width.0,
+      1.,
+      pen.color,
+    );
+  }
+
+  pub fn floor(&mut self, pen: &crate::common::Stroke<'static>) {
+    word_parallel_lines::lower_floor_outline(&mut self.items, self.camera, pen, 1., false);
+  }
+
+  pub fn box_marker(
+    &mut self,
+    left_top: (f32, f32),
+    right_bottom: (f32, f32),
+    gap: f32,
+    color: RgbColor,
+  ) {
+    let inset = 0.5 * (1. - 1. / (1. + gap));
+    lower_3d_box(
+      &mut self.items,
+      self.camera,
+      left_top,
+      right_bottom,
+      MarkerDepth {
+        front: inset,
+        back: 1. - inset,
+      },
+      color,
+      ChartSpecular::None,
+    );
+  }
+
+  pub fn finish(self, print: WorksheetChartPrint, dpi: f32) -> Vec<PageItem> {
+    if let Some(image) = chart_3d_scene_image(
+      &self.items,
+      Some(self.viewport),
+      dpi,
+      ChartLayoutProfile::Excel,
+      Some(print),
+      Default::default(),
+    ) {
+      vec![PageItem::Image(image)]
+    } else {
+      self.items
+    }
+  }
+}
+
 pub(crate) fn parallel_column_chartsheet(
   chart: &ClusteredColumnChart<'_>,
   chartsheet: bool,

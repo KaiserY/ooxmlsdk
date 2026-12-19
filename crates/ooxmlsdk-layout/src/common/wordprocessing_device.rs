@@ -15,6 +15,39 @@ pub use line_baseline::{frame as line_frame, realize as line_baseline};
 mod line_advances;
 pub use line_advances::{MAX_IDEAL_ADVANCE, balance_advances, balance_complex_advances};
 
+const WORD97_MEASUREMENT_EM: f64 = 1000.0;
+
+pub(crate) fn legacy_measurement_line_cell(
+  mut metrics: ooxmlsdk_fonts::VerticalMetrics,
+  size_pt: f32,
+) -> ooxmlsdk_fonts::VerticalMetrics {
+  if !size_pt.is_finite() || size_pt <= 0.0 || metrics.font_design_unit_pt <= 0.0 {
+    return metrics;
+  }
+  // Word's legacy measurement font has its own GDI cell. Native repeated
+  // lines and TEXTMETRIC at 1000 ppem agree on independently rounded
+  // ascent, descent and external leading. Paint still uses the real font.
+  let unit = f64::from(size_pt) / WORD97_MEASUREMENT_EM;
+  let measure = |pt: f32| ((f64::from(pt) / unit).round() * unit) as f32;
+  // The layout height may already include hhea's taller box. Rebuild the
+  // GDI cell from its own internal leading before adding external leading.
+  let windows_height = size_pt + metrics.internal_leading_pt;
+  let ascent = measure(metrics.baseline_offset_pt);
+  let descent = measure((windows_height - metrics.baseline_offset_pt).max(0.0));
+  let gap = measure(metrics.external_leading_pt);
+  metrics.font_design_unit_pt = unit as f32;
+  metrics.ascent_pt = ascent;
+  metrics.descent_pt = descent;
+  metrics.windows_line_height_pt = ascent + descent;
+  metrics.internal_leading_pt = ascent + descent - size_pt;
+  metrics.external_leading_pt = gap;
+  metrics.line_gap_pt = gap;
+  metrics.ink_height_pt = ascent + descent;
+  metrics.baseline_offset_pt = ascent;
+  metrics.directwrite_baseline_offset_pt = ascent + gap;
+  metrics
+}
+
 /// Select a verified standard reference DC without replacing the page viewport.
 /// Word retains that DC when the authored size rounds to the same whole-mm
 /// dimensions. Native controls cover the supported stocks in both orientations.
@@ -47,6 +80,18 @@ pub fn page_coordinates(width_pt: f32, height_pt: f32) -> Option<PageCoordinates
     }
   }
   None
+}
+
+/// Recover an authored twip box only when its f32 representation is exact.
+/// An already resolved 1/4096pt box and non-twip geometry keep their owner.
+pub(crate) fn authored_points(value: f32) -> f64 {
+  let points = f64::from(value);
+  let twip_points = (points * 20.0).round() / 20.0;
+  if (points * 4096.0).fract() != 0.0 && twip_points as f32 == value {
+    twip_points
+  } else {
+    points
+  }
 }
 
 /// Convert one integral Word layout point to the source printer coordinate.
@@ -201,7 +246,7 @@ impl MeasurementFont {
     // With that flag disabled (or mode15), the font uses design-unit height.
     // Each face owns its rounded average and integer lfWidth independently.
     let measurement_em = if legacy_font_measurement {
-      1000.0
+      WORD97_MEASUREMENT_EM
     } else {
       units_per_em
     };

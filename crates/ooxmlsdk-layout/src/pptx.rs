@@ -5,6 +5,7 @@ pub(crate) mod drawingml;
 mod embedded_fonts;
 mod gradient;
 mod import;
+mod legacy;
 mod legacy_diagram_text;
 mod model3d;
 mod ole;
@@ -27,6 +28,8 @@ use crate::error::Result;
 use crate::options::LayoutOptions;
 
 use import::PowerPointImport;
+
+pub use legacy::layout_binary_presentation;
 
 #[derive(Clone, Debug, Default)]
 pub struct PptxLayoutSummary {
@@ -122,14 +125,18 @@ pub struct PresentationLayout<'a> {
 
 impl<'a> PresentationLayout<'a> {
   pub fn new(package: &PresentationDocument, options: &'a LayoutOptions) -> Result<Self> {
-    let mut import = PowerPointImport::import_document(package)?;
+    let import = PowerPointImport::import_document(package)?;
+    Ok(Self::from_import(import, options))
+  }
+
+  fn from_import(mut import: PowerPointImport, options: &'a LayoutOptions) -> Self {
     import.field_update_datetime = options.field_update_datetime;
     import.field_format_locale = options
       .format_locale
       .clone()
       .or_else(|| options.ui_language.clone());
     import.shape_font_substitutions = options.powerpoint_shape_font_substitutions.clone();
-    Ok(Self { import, options })
+    Self { import, options }
   }
 
   fn slides(&self) -> impl Iterator<Item = (usize, &slide::SlidePersist)> {

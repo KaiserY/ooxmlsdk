@@ -65,7 +65,7 @@ pub(crate) fn geometry(preset: &a::PresetGeometry) -> a::CustomGeometry {
   geometry
 }
 
-/// Diagram adjustments address the preset's declared guides by one-based index.
+/// Address a preset's declared guides by one-based index.
 pub(crate) fn adjustment_name(preset: a::ShapeTypeValues, index: usize) -> Option<&'static str> {
   generated::definition(preset)
     .adjustments
@@ -73,9 +73,9 @@ pub(crate) fn adjustment_name(preset: a::ShapeTypeValues, index: usize) -> Optio
     .map(|guide| guide.name)
 }
 
-/// dgm:adj stores degrees for a polar angle handle and a normalized ratio for
+/// Convert degrees for a polar angle handle and a normalized ratio for
 /// ordinary adjustments. a:gd uses 60000 angle units/degree or a 100000 scale.
-pub(crate) fn diagram_adjustment(
+pub(crate) fn normalized_adjustment(
   preset: a::ShapeTypeValues,
   index: usize,
   value: f64,

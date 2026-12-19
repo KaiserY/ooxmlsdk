@@ -677,7 +677,7 @@ pub fn lo_integral_phi(x: f64) -> f64 {
   0.5 * erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
-fn lo_taylor(polynomial: &[f64], x: f64) -> f64 {
+fn horner(polynomial: &[f64], x: f64) -> f64 {
   let Some((&last, terms)) = polynomial.split_last() else {
     return 0.0;
   };
@@ -706,7 +706,7 @@ pub fn lo_gauss(x: f64) -> f64 {
       0.00000000000511243,
       -0.00000000000021218,
     ];
-    lo_taylor(&T0, x_abs * x_abs) * x_abs
+    horner(&T0, x_abs * x_abs) * x_abs
   } else if x_short <= 2 {
     const T2: [f64; 24] = [
       0.477_249_868_051_820_8,
@@ -734,7 +734,7 @@ pub fn lo_gauss(x: f64) -> f64 {
       -0.00000000000008634,
       0.00000000000007894,
     ];
-    lo_taylor(&T2, x_abs - 2.0)
+    horner(&T2, x_abs - 2.0)
   } else if x_short <= 4 {
     const T4: [f64; 21] = [
       0.499_968_328_758_166_9,
@@ -759,10 +759,10 @@ pub fn lo_gauss(x: f64) -> f64 {
       0.00000000000143638,
       -0.00000000000045848,
     ];
-    lo_taylor(&T4, x_abs - 4.0)
+    horner(&T4, x_abs - 4.0)
   } else {
     const ASYMPT: [f64; 5] = [-1.0, 1.0, -3.0, 15.0, -105.0];
-    0.5 + lo_phi(x_abs) * lo_taylor(&ASYMPT, 1.0 / (x_abs * x_abs)) / x_abs
+    0.5 + lo_phi(x_abs) * horner(&ASYMPT, 1.0 / (x_abs * x_abs)) / x_abs
   };
   if x < 0.0 { -value } else { value }
 }
@@ -802,6 +802,152 @@ fn bessel_i(x: f64, order: i32) -> f64 {
     }
   }
   result
+}
+
+fn excel_j_seed(x: f64, first: bool) -> f64 {
+  if x < 8. {
+    let t = x * x;
+    let (p, q) = if first {
+      (
+        [
+          72_362_614_232.,
+          -7_895_059_235.,
+          242_396_853.1,
+          -2_972_611.439,
+          15_704.482_60,
+          -30.160_366_06,
+        ],
+        [
+          144_725_228_442.,
+          2_300_535_178.,
+          18_583_304.74,
+          99_447.433_94,
+          376.999_139_7,
+          1.,
+        ],
+      )
+    } else {
+      (
+        [
+          57_568_490_574.,
+          -13_362_590_354.,
+          651_619_640.7,
+          -11_214_424.18,
+          77_392.330_17,
+          -184.905_245_6,
+        ],
+        [
+          57_568_490_411.,
+          1_029_532_985.,
+          9_494_680.718,
+          59_272.648_53,
+          267.853_271_2,
+          1.,
+        ],
+      )
+    };
+    return (if first { x } else { 1. }) * horner(&p, t) / horner(&q, t);
+  }
+  // Excel uses decimal phase and amplitude constants. Substituting
+  // full precision pi changes the worksheet's last printed digits.
+  let (phase, p, q): (f64, &[f64], &[f64]) = if first {
+    (
+      2.356_194_491,
+      // Excel repeats the quadratic coefficient at degree three.
+      // Removing the repeated term changes J1(8) by almost 0.000008.
+      &[
+        1.,
+        0.001_831_05,
+        -0.000_035_163_964_96,
+        -0.000_035_163_964_96,
+        2.457_520_174e-6,
+        -2.403_370_19e-7,
+      ],
+      &[
+        0.046_874_999_95,
+        -0.000_200_269_087_3,
+        8.449_199_096e-6,
+        -8.822_898_7e-7,
+        1.057_874_12e-7,
+      ],
+    )
+  } else {
+    (
+      0.785_398_164,
+      &[
+        1.,
+        -0.001_098_628_267,
+        0.000_027_345_104_07,
+        -2.073_370_639e-6,
+        2.093_887_211e-7,
+      ],
+      &[
+        -0.015_624_999_95,
+        0.000_143_048_876_5,
+        -6.911_147_651e-6,
+        7.621_095_161e-7,
+        -9.349_351_52e-8,
+      ],
+    )
+  };
+  let z = 8. / x;
+  let t = z * z;
+  let (sin, cos) = (x - phase).sin_cos();
+  ((636_619_772. / 1e9) / x).sqrt() * (cos * horner(p, t) - z * sin * horner(q, t))
+}
+
+fn bessel_forward(x: f64, order: i32, mut previous: f64, mut current: f64) -> f64 {
+  let factor = 2.0 / x;
+  for n in 1..order {
+    (previous, current) = (current, f64::from(n) * factor * current - previous);
+  }
+  current
+}
+
+// Excel's worksheet function uses rounded seeds even at J0(0). Keep
+// the mathematical helper independent of the worksheet approximation.
+pub(crate) fn excel_bessel_j(x: f64, order: i32) -> f64 {
+  if order > 9_000_000 || order > 1 && x.abs() < 1e-16 {
+    return bessel_j(x, order);
+  }
+  let z = x.abs();
+  let result = match order {
+    0 => excel_j_seed(z, false),
+    1 => excel_j_seed(z, true),
+    _ if z > f64::from(order) => {
+      bessel_forward(z, order, excel_j_seed(z, false), excel_j_seed(z, true))
+    }
+    _ => {
+      // Miller recurrence. Accumulate J0 + 2(J2 + J4 + ...) for
+      // normalization, rescaling the saved term with its neighbors.
+      let last = (order + (40. * f64::from(order)).sqrt() as i32) & !1;
+      let factor = 2. / z;
+      let (mut current, mut higher) = (1., 0.);
+      let mut sum = 0.;
+      let mut saved = 0.;
+      for k in (1..=last).rev() {
+        (current, higher) = (f64::from(k) * factor * current - higher, current);
+        if current.abs() > 1e10 {
+          current *= 1e-10;
+          higher *= 1e-10;
+          sum *= 1e-10;
+          saved *= 1e-10;
+        }
+        if k == order {
+          saved = higher;
+        }
+        if k % 2 == 1 {
+          sum += current;
+        }
+      }
+      saved / (2. * sum - current)
+    }
+  };
+  if x < 0. && order % 2 == 1 {
+    -result
+  } else {
+    result
+  }
 }
 
 fn bessel_j(x: f64, order: i32) -> f64 {
@@ -951,17 +1097,7 @@ fn bessel_y(x: f64, order: i32) -> f64 {
   match order {
     0 => libm::y0(x),
     1 => libm::y1(x),
-    _ => {
-      let factor = 2.0 / x;
-      let mut previous = libm::y0(x);
-      let mut current = libm::y1(x);
-      for n in 1..order {
-        let next = f64::from(n) * factor * current - previous;
-        previous = current;
-        current = next;
-      }
-      current
-    }
+    _ => bessel_forward(x, order, libm::y0(x), libm::y1(x)),
   }
 }
 
@@ -984,6 +1120,27 @@ mod tests {
       lo_iterate_inverse(|_| 1.0, 0.0, 1.0),
       Err(SpecialError::Num)
     );
+  }
+
+  #[test]
+  fn excel_bessel_j_matches_worksheet_recalculation() {
+    for (x, order, expected) in [
+      (0., 0, 1.000_000_002_831_41),
+      (1., 0, 0.765_197_683_754_859_2),
+      (-4., 1, 0.066_043_327_959_084_73),
+      (3., 4, 0.132_034_183_931_926_15),
+      (7.999_99, 1, 0.234_634_918_607_922_32),
+      (8., 1, 0.234_628_386_507_074_4),
+      (-8., 3, 0.291_125_241_852_536_85),
+      (9., 6, 0.204_312_092_402_755_94),
+      (12.4, 7, -0.217_156_766_684_316_58),
+    ] {
+      let actual = excel_bessel_j(x, order);
+      assert!(
+        (actual - expected).abs() < 1e-14,
+        "J{order}({x}) = {actual}"
+      );
+    }
   }
 
   #[test]

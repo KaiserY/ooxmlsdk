@@ -4,13 +4,30 @@ use super::{
 };
 use NumberFormatAtom::{Fill, Literal, Reserve, Syntax};
 
+// FIXED and DOLLAR truncate the optional places argument. Negative
+// places round before formatting. Every finite double rounds
+// to zero at -309 places.
+pub(crate) fn excel_fixed_magnitude(value: f64, places: f64) -> Option<(bool, String)> {
+  if !places.is_finite() || places.trunc() > 127.0 {
+    return None;
+  }
+  let places = places.trunc().max(-309.0) as i32;
+  let rounded = if places < 0 {
+    crate::calc::numeric::normalize_formula_number(round_to_decimal_places(value, places))
+  } else {
+    value
+  };
+  let magnitude = format_fixed_decimal_magnitude(rounded.abs(), places.max(0) as usize);
+  Some((rounded < 0.0, magnitude))
+}
+
 /// Render a nonnegative magnitude with Excel's display precision.
 pub fn format_fixed_decimal_magnitude(value: f64, decimals: usize) -> String {
   let places = i32::try_from(decimals).unwrap_or(i32::MAX);
   if value.is_finite() && value != 0.0 && value >= 10_f64.powi(15 - places) {
     // Office retains fifteen significant digits and fills remaining digit
     // placeholders with zeros. Keep those digits in decimal through output.
-    let scientific = format!("{value:.14e}");
+    let scientific = super::display_scientific(value);
     let (mantissa, exponent) = scientific.split_once('e').unwrap();
     let point = exponent.parse::<i32>().unwrap() + 1;
     let digits = mantissa.replace('.', "");
@@ -177,56 +194,64 @@ impl DecimalPicture {
   }
 }
 
-pub(super) fn render_integral(
+fn render_integral(
   output: &mut String,
   atoms: &[NumberFormatAtom],
   digits: &str,
   grouping: bool,
   numerals: SpreadsheetNumerals,
 ) {
-  let first = atoms.iter().position(is_digit).unwrap_or(atoms.len());
-  for atom in &atoms[..first] {
-    append_literal(output, *atom);
-  }
   let mut reversed = String::new();
-  let mut rendered_digits = 0;
-  let mut digits = digits.bytes().rev().map(char::from);
-  for &atom in atoms[first..].iter().rev() {
-    if let Syntax(placeholder @ ('0' | '#' | '?')) = atom {
-      let digit = digits.next().or(match placeholder {
-        '0' => Some('0'),
-        '?' => Some(' '),
-        _ => None,
-      });
-      if let Some(digit) = digit {
-        append_grouped_digit(
-          &mut reversed,
-          &mut rendered_digits,
-          numerals.digit(digit),
-          grouping,
-        );
-      }
-    } else {
-      append_literal(&mut reversed, atom);
-    }
-  }
-  for digit in digits {
-    append_grouped_digit(
-      &mut reversed,
-      &mut rendered_digits,
-      numerals.digit(digit),
-      grouping,
-    );
-  }
+  integral_reversed(atoms, digits, grouping, numerals, |atom| {
+    append_literal(&mut reversed, atom)
+  });
   output.extend(reversed.chars().rev());
 }
 
-fn append_grouped_digit(output: &mut String, rendered: &mut usize, digit: char, grouping: bool) {
-  if grouping && *rendered > 0 && rendered.is_multiple_of(3) {
-    output.push(if digit == ' ' { ' ' } else { ',' });
+// Digit fields consume their input from the right. Keep unfilled '?' slots
+// distinct from literal spaces until the caller chooses text or print output.
+pub(super) fn integral_reversed(
+  atoms: &[NumberFormatAtom],
+  digits: &str,
+  grouping: bool,
+  numerals: SpreadsheetNumerals,
+  mut emit: impl FnMut(NumberFormatAtom),
+) {
+  let first = atoms.iter().position(is_digit).unwrap_or(atoms.len());
+  let mut digits = digits.bytes().rev().map(char::from);
+  let mut rendered = 0usize;
+  let mut field = atoms[first..].iter().rev();
+  loop {
+    let digit = match field.next().copied() {
+      Some(Syntax(placeholder @ ('0' | '#' | '?'))) => match (digits.next(), placeholder) {
+        (None, '#') => continue,
+        (None, '0') => Some('0'),
+        (value, _) => value,
+      },
+      Some(atom) => {
+        emit(atom);
+        continue;
+      }
+      None => match digits.next() {
+        Some(value) => Some(value),
+        None => break,
+      },
+    };
+    if grouping && rendered > 0 && rendered.is_multiple_of(3) {
+      emit(if digit.is_some() {
+        Literal(',')
+      } else {
+        Reserve(',')
+      });
+    }
+    emit(digit.map_or(Reserve(numerals.digit('0')), |ch| {
+      Literal(numerals.digit(ch))
+    }));
+    rendered += 1;
   }
-  output.push(digit);
-  *rendered += 1;
+  for &atom in atoms[..first].iter().rev() {
+    emit(atom);
+  }
 }
 
 fn render_decimal_places(

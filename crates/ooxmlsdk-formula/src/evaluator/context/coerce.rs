@@ -1,4 +1,5 @@
 use super::*;
+use crate::calc::text::{office_boolean_text, parse_office_boolean};
 
 impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
   pub(crate) fn first_value(&self, value: &FormulaValue<'doc>) -> FormulaValue<'doc> {
@@ -127,9 +128,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     match self.first_value(value) {
       FormulaValue::Number(value) => Some(value),
       FormulaValue::Boolean(value) => Some(if value { 1.0 } else { 0.0 }),
-      FormulaValue::String(value) => {
-        formula_number_from_text(&value, self.book.date_system, self.grammar)
-      }
+      FormulaValue::String(value) => self.number_from_text(&value),
       FormulaValue::Blank => Some(0.0),
       FormulaValue::Error(_) => None,
       FormulaValue::Matrix(_) | FormulaValue::Reference(_) | FormulaValue::RefList(_) => None,
@@ -142,7 +141,7 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
 
   pub(crate) fn date_number_from_scalar(&self, value: &FormulaValue<'doc>) -> Option<f64> {
     match value {
-      FormulaValue::String(text) => match self.date_value_from_text(text) {
+      FormulaValue::String(text) => match self.date_time_from_text(text) {
         FormulaValue::Number(value) => Some(value),
         _ => None,
       },
@@ -151,13 +150,32 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
   }
 
   pub(crate) fn text(&self, value: &FormulaValue<'doc>) -> String {
-    display_text_from_value(&self.scalar_value(value.clone()))
+    self.text_cow(value).into_owned()
   }
 
   pub(crate) fn text_cow(&self, value: &FormulaValue<'doc>) -> Cow<'doc, str> {
     match self.scalar_value(value.clone()) {
       FormulaValue::String(value) => value,
+      FormulaValue::Boolean(value) if self.grammar.is_excel() => {
+        Cow::Borrowed(office_boolean_text(self.book.ui_language.as_deref(), value))
+      }
       value => Cow::Owned(display_text_from_value(&value)),
+    }
+  }
+
+  // Logical arguments accept the UI's logical words in a text operand. The storage
+  // literals TRUE and FALSE are already typed booleans by this point.
+  pub(crate) fn logical_argument(
+    &self,
+    value: &FormulaValue<'doc>,
+  ) -> Result<bool, FormulaErrorValue> {
+    match self.first_value(value) {
+      FormulaValue::Error(error) => Err(error),
+      FormulaValue::String(text) if self.grammar.is_excel() => {
+        parse_office_boolean(self.book.ui_language.as_deref(), &text)
+          .ok_or(FormulaErrorValue::Value)
+      }
+      value => Ok(self.truthy(&value)),
     }
   }
 

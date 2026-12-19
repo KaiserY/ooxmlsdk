@@ -11,7 +11,9 @@ use quick_xml::{
   name::ResolveResult,
 };
 
-use super::{RunStyleOverrides, StylesCatalog, TextStyle, field_instruction_tokens};
+use super::{
+  RunStyleOverrides, StylesCatalog, TextStyle, button_display_tail, field_instruction_tokens,
+};
 use std::sync::Arc;
 
 const WORD: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -363,23 +365,6 @@ impl Story {
     }
     Some(())
   }
-}
-
-fn button_display_tail(instruction: &str) -> Option<&str> {
-  let mut remaining = instruction.trim_start();
-  for _ in 0..2 {
-    let mut quoted = false;
-    let end = remaining.char_indices().find_map(|(index, character)| {
-      if character == '"' {
-        quoted = !quoted;
-      }
-      (character.is_whitespace() && !quoted).then_some(index)
-    })?;
-    remaining = remaining[end..].trim_start();
-  }
-  // Trailing display whitespace participates in Word statistics even though
-  // the ordinary painted button label trims it.
-  Some(remaining)
 }
 
 fn word_attribute(

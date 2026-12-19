@@ -2,8 +2,26 @@
 //! physical line. Its two sides consume line width even at zero border spacing.
 use super::*;
 
-pub(super) fn inset(border: Option<BorderStyle>) -> f32 {
-  border.map_or(0.0, |b| b.width_pt + b.spacing_pt)
+const DOT: f32 = units::POINTS_PER_INCH / WORD_FIXED_OUTPUT_DPI;
+
+// Vertical line metrics retain the logical BRC extent. The horizontal
+// brush, gap and shadow advance in whole 600 dpi printer dots.
+fn brush_width(border: BorderStyle) -> f32 {
+  if border.width_pt <= 0.0 {
+    return 0.0;
+  }
+  crate::docx::border_bands::device_bands(border)
+    .into_iter()
+    .sum::<i64>() as f32
+    * DOT
+}
+
+fn gap(border: BorderStyle) -> f32 {
+  (border.spacing_pt / DOT).floor() * DOT
+}
+
+pub(super) fn inset(border: BorderStyle) -> f32 {
+  gap(border) + brush_width(border) * if border.shadow { 2.0 } else { 1.0 }
 }
 
 pub(super) struct RunEdges {
@@ -28,7 +46,7 @@ impl RunEdges {
       _ => Some(false),
     };
     Self {
-      inset: inset(border),
+      inset: border.map_or(0.0, inset),
       opens: border.is_some() && inlines[..index].iter().rev().find_map(joins) != Some(true),
       closes: border.is_some() && inlines[index + 1..].iter().find_map(joins) != Some(true),
     }
@@ -54,17 +72,45 @@ struct Frame {
 
 impl Frame {
   fn draw(self, page: &mut Page) {
-    if self.border.dash_pattern != BorderDashPattern::Solid {
-      let half = self.border.spacing_pt + self.border.width_pt * 0.5;
-      let (left, right) = (self.left - half, self.right + half);
-      let (top, bottom) = (self.top - half, self.bottom + half);
-      for (x1, y1, x2, y2) in [
-        (left, top, right, top),
-        (left, bottom, right, bottom),
-        (left, top, left, bottom),
-        (right, top, right, bottom),
-      ] {
-        push_styled_line(page, x1, y1, x2, y2, self.border);
+    let width = brush_width(self.border);
+    let gap = gap(self.border);
+    let border = BorderStyle {
+      width_pt: width,
+      spacing_pt: gap,
+      shadow: false,
+      ..self.border
+    };
+    let (left, right) = (self.left - gap, self.right + gap);
+    let (top, bottom) = (self.top - gap, self.bottom + gap);
+    if self.border.shadow {
+      // Word reserves both edges but paints the black shadow only on the
+      // trailing and bottom sides, offset by one complete brush.
+      push_border_fill(
+        page,
+        (right + width, top, right + 2.0 * width, bottom + width),
+        RgbColor::default(),
+      );
+      push_border_fill(
+        page,
+        (
+          left,
+          bottom + width,
+          right + 2.0 * width,
+          bottom + 2.0 * width,
+        ),
+        RgbColor::default(),
+      );
+    }
+    if border.dash_pattern != BorderDashPattern::Solid {
+      // Each side starts a new dash pattern after its corner.
+      let half = width * 0.5;
+      for y in [top - half, bottom + half] {
+        for (from, to) in [(left - width, left), (left, right), (right, right + width)] {
+          push_styled_line(page, from, y, to, y, border);
+        }
+      }
+      for x in [left - half, right + half] {
+        push_styled_line(page, x, top, x, bottom, border);
       }
     } else {
       push_inline_object_run_border(
@@ -75,7 +121,7 @@ impl Frame {
           self.right - self.left,
           self.bottom - self.top,
         ),
-        self.border,
+        border,
       );
     }
   }
@@ -87,6 +133,7 @@ pub(super) fn paint(page: &mut Page, start: usize, metrics: &mut TextMetrics) {
   for item in &page.items[start..] {
     if let PageItem::Text(text) = item
       && let Some(border) = text.style.word_run_border.flatten()
+      && border.width_pt > 0.0
       && !text.text.is_empty()
     {
       let baseline = text

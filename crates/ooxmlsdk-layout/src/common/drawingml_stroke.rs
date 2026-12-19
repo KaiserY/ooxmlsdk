@@ -397,78 +397,78 @@ fn end_length(value: a::LineEndLengthValues) -> StrokeEndSize {
   }
 }
 
-pub(crate) fn stroke_end_marker_polygons(
-  path: &PathItem<'_>,
+/// A line-end decoration in page coordinates, independent of the shaft dash.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrokeMarkerGeometry {
+  Filled {
+    points: Vec<Point>,
+  },
+  StrokedOpen {
+    points: [Point; 3],
+    width: Pt,
+    bounds: Rect,
+  },
+}
+
+/// Resolve the head and tail of an open path for fixed-output painting.
+pub fn stroke_marker_geometries(
+  commands: &[PathCommand],
+  points: &[Point],
+  closed: bool,
   stroke: &Stroke<'_>,
-) -> Vec<Vec<Point>> {
-  let Some(endpoints) = path_endpoints(path) else {
-    return Vec::new();
+) -> [Option<StrokeMarkerGeometry>; 2] {
+  if stroke.head_end.is_none() && stroke.tail_end.is_none() {
+    return [None, None];
+  }
+  let Some(ends) = open_endpoints(commands, points, closed) else {
+    return [None, None];
+  };
+  let marker = |end: Option<StrokeEnd>, position, outward, curved| {
+    let end = end?;
+    // Word paints a curved open cap as two solid arms, including with a
+    // thin dashed shaft. A fixed-minimum filled arrow would add a spur.
+    let scale = if end.kind == StrokeEndKind::Arrow && curved {
+      MarkerScale::CurvedArrow
+    } else {
+      MarkerScale::FixedOutput
+    };
+    if let Some(points) = marker_polygon(end, position, outward, stroke, scale) {
+      Some(StrokeMarkerGeometry::Filled { points })
+    } else {
+      let cap = stroked_open_arrow(end, position, outward, stroke, scale)?;
+      Some(StrokeMarkerGeometry::StrokedOpen {
+        points: cap.points,
+        width: cap.width,
+        bounds: cap.bounds,
+      })
+    }
   };
   [
-    stroke.head_end.and_then(|marker| {
-      marker_polygon(
-        marker,
-        endpoints.start,
-        endpoints.start_outward,
-        stroke,
-        MarkerScale::FixedOutput,
-      )
-    }),
-    stroke.tail_end.and_then(|marker| {
-      marker_polygon(
-        marker,
-        endpoints.end,
-        endpoints.end_outward,
-        stroke,
-        MarkerScale::FixedOutput,
-      )
-    }),
+    marker(
+      stroke.head_end,
+      ends.start,
+      ends.start_outward,
+      ends.start_curved,
+    ),
+    marker(stroke.tail_end, ends.end, ends.end_outward, ends.end_curved),
   ]
-  .into_iter()
-  .flatten()
-  .collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StrokedOpenArrowMarker {
-  pub(crate) points: [Point; 3],
-  pub(crate) width: Pt,
-  pub(crate) bounds: Rect,
-}
-
-pub(crate) fn stroked_open_arrow_markers(
+pub(crate) fn path_markers(
   path: &PathItem<'_>,
   stroke: &Stroke<'_>,
-) -> Vec<StrokedOpenArrowMarker> {
-  let Some(endpoints) = path_endpoints(path) else {
-    return Vec::new();
-  };
-  [
-    stroke.head_end.and_then(|marker| {
-      stroked_open_arrow(
-        marker,
-        endpoints.start,
-        endpoints.start_outward,
-        stroke,
-        MarkerScale::FixedOutput,
-      )
-    }),
-    stroke.tail_end.and_then(|marker| {
-      stroked_open_arrow(
-        marker,
-        endpoints.end,
-        endpoints.end_outward,
-        stroke,
-        MarkerScale::FixedOutput,
-      )
-    }),
-  ]
-  .into_iter()
-  .flatten()
-  .collect()
+) -> [Option<StrokeMarkerGeometry>; 2] {
+  stroke_marker_geometries(&path.commands, &path.points, path.closed, stroke)
 }
 
-pub(crate) fn stroke_end_shaft_insets(stroke: &Stroke<'_>) -> (f32, f32) {
+struct StrokedOpenArrowMarker {
+  points: [Point; 3],
+  width: Pt,
+  bounds: Rect,
+}
+
+/// Distances removed from either end of a straight shaft before painting open caps.
+fn stroke_end_shaft_insets(stroke: &Stroke<'_>) -> (f32, f32) {
   (
     stroke
       .head_end
@@ -643,11 +643,12 @@ fn triangle_stroke_outline(
 
 pub(crate) fn stroke_end_marker_bounds(path: &PathItem<'_>, stroke: &Stroke<'_>) -> Option<Rect> {
   let mut bounds = None;
-  for polygon in stroke_end_marker_polygons(path, stroke) {
-    bounds = union_optional_rect(bounds, points_bounds(&polygon));
-  }
-  for marker in stroked_open_arrow_markers(path, stroke) {
-    bounds = union_optional_rect(bounds, Some(marker.bounds));
+  for marker in path_markers(path, stroke).into_iter().flatten() {
+    let range = match marker {
+      StrokeMarkerGeometry::Filled { points } => points_bounds(&points),
+      StrokeMarkerGeometry::StrokedOpen { bounds, .. } => Some(bounds),
+    };
+    bounds = union_optional_rect(bounds, range);
   }
   bounds
 }
@@ -715,6 +716,56 @@ fn marker_size_index(size: StrokeEndSize) -> usize {
     StrokeEndSize::Medium => 1,
     StrokeEndSize::Large => 2,
   }
+}
+
+/// Word measures a pseudo-inline decoration in its endpoint coordinate
+/// system. Reserve a device pixel around the local marker rectangle before
+/// rotating it onto the tangent, then include the shaft's half-pen.
+pub(crate) fn inline_marker_bounds(
+  commands: &[PathCommand],
+  stroke: &Stroke<'_>,
+) -> Option<kurbo::Rect> {
+  if stroke.head_end.is_none() && stroke.tail_end.is_none() {
+    return None;
+  }
+  let ends = open_endpoints(commands, &[], false)?;
+  let pixel = f64::from(crate::units::POINTS_PER_CSS_PIXEL);
+  let pen = f64::from(stroke.width.0).max(pixel);
+  let base = pen.max(2.0);
+  let mut bounds: Option<kurbo::Rect> = None;
+  for (marker, (x, y), (dx, dy)) in [
+    (stroke.head_end, ends.start, ends.start_outward),
+    (stroke.tail_end, ends.end, ends.end_outward),
+  ] {
+    let Some(end) = marker.filter(|end| end.kind != StrokeEndKind::None) else {
+      continue;
+    };
+    // Only the outward end face contributes to the line frame. Increasing
+    // the length of a backward-pointing arm does not lift a short arc.
+    let half = |size| f64::from(marker_size_factor(size, false)) * base * 0.5;
+    let (across, front) = match end.kind {
+      StrokeEndKind::Arrow => {
+        let arrow = OfficeArtOpenArrow::from_marker(end);
+        ((f64::from(arrow.half_width) + 0.5) * base, 0.0)
+      }
+      StrokeEndKind::Diamond | StrokeEndKind::Oval => (half(end.width), half(end.length)),
+      _ => (half(end.width), 0.0),
+    };
+    let tangent = kurbo::Affine::new([
+      f64::from(dx),
+      f64::from(dy),
+      -f64::from(dy),
+      f64::from(dx),
+      f64::from(x),
+      f64::from(y),
+    ]);
+    let local = kurbo::Rect::new(0.0, -across, front, across).inflate(pixel, pixel);
+    let rect = tangent
+      .transform_rect_bbox(local)
+      .inflate(pen / 2.0, pen / 2.0);
+    bounds = Some(bounds.map_or(rect, |bounds| bounds.union(rect)));
+  }
+  bounds
 }
 
 struct OfficeArtOpenArrow {
@@ -832,27 +883,35 @@ pub(crate) fn solid_path_pen(path: &PathItem<'_>, stroke: &Stroke<'_>) -> Option
   path_pen_geometry(path, stroke, MarkerScale::SlideSolid)
 }
 
-/// The slide's flat connector carries a round-ended V even below the
-/// minimum cap size. Widen the shaft and cap together so their overlap
-/// paints once, including with a translucent pen.
-pub(crate) fn realize_flat_slide_open_arrow(path: &mut PathItem<'_>) -> Option<()> {
+/// Widen a flat connector and its markers together so their overlap
+/// paints once. A straight V keeps round ends even below the minimum
+/// cap size. A curved shaft sets the angle of its filled triangle.
+pub(crate) fn realize_flat_slide_arrow(path: &mut PathItem<'_>) -> Option<()> {
   let stroke = path.stroke.as_ref()?;
   let ends = [stroke.head_end, stroke.tail_end];
-  if !ends
-    .iter()
-    .flatten()
-    .any(|m| m.kind == StrokeEndKind::Arrow)
+  let kind = if straight_endpoints(path).is_some() {
+    StrokeEndKind::Arrow
+  } else if !path.closed
+    && path
+      .commands
+      .iter()
+      .any(|c| matches!(c, PathCommand::CubicTo { .. }))
+  {
+    StrokeEndKind::Triangle
+  } else {
+    return None;
+  };
+  if !ends.iter().flatten().any(|m| m.kind == kind)
     || ends
       .iter()
       .flatten()
-      .any(|m| !matches!(m.kind, StrokeEndKind::Arrow | StrokeEndKind::None))
+      .any(|m| m.kind != kind && m.kind != StrokeEndKind::None)
     || !matches!(path.fill, super::Fill::None)
     || stroke.gradient.is_some()
     || stroke.pattern.is_some()
   {
     return None;
   }
-  straight_endpoints(path)?;
   let pen = path_pen_geometry(path, stroke, MarkerScale::SlideFlat)?;
   path.bounds = kurbo_rect(pen.bounding_box())?;
   path.commands = super::drawingml_geometry::bez_path_commands(pen);
@@ -861,6 +920,61 @@ pub(crate) fn realize_flat_slide_open_arrow(path: &mut PathItem<'_>) -> Option<(
   path.fill = super::Fill::Solid(stroke.color);
   path.stroke = None;
   Some(())
+}
+
+// The axis of a triangular cap on a curved PowerPoint connector is the
+// chord from its tip to the curve one marker length away. The tangent at
+// the tip can be nearly perpendicular to this chord on tight bends.
+fn slide_triangle_shaft(
+  path: &PathItem<'_>,
+  stroke: &Stroke<'_>,
+  ends: &mut PathEndpoints,
+) -> Option<BezPath> {
+  let elements = path_kurbo_elements(path);
+  let [kurbo::PathEl::MoveTo(first), rest @ ..] = elements.as_slice() else {
+    return None;
+  };
+  if rest
+    .iter()
+    .any(|el| matches!(el, kurbo::PathEl::MoveTo(_) | kurbo::PathEl::ClosePath))
+  {
+    return None;
+  }
+  let mut points = vec![*first];
+  kurbo::flatten(elements, STROKE_BOUNDS_FLATTENING_TOLERANCE_PT, |el| {
+    if let kurbo::PathEl::LineTo(p) = el {
+      points.push(p);
+    }
+  });
+  for (marker, outward) in [
+    (stroke.tail_end, &mut ends.end_outward),
+    (stroke.head_end, &mut ends.start_outward),
+  ] {
+    if let Some(marker) = marker.filter(|m| m.kind == StrokeEndKind::Triangle) {
+      let scale = MarkerScale::SlideFlat;
+      let length = f64::from(marker_dimensions(marker, stroke.width.0, scale).1);
+      let tip = *points.last()?;
+      let i = points.iter().rposition(|p| p.distance(tip) >= length)?;
+      let delta = points[i + 1] - tip;
+      let along = (points[i] - points[i + 1]).normalize();
+      let normal = delta.cross(along);
+      // Intersect this segment with the circle centered at the tip.
+      let step = (length * length - normal * normal).max(0.0).sqrt() - delta.dot(along);
+      let chord = (delta + along * step) / length;
+      *outward = (-chord.x as f32, -chord.y as f32);
+      points.truncate(i + 1);
+      // Bury the shaft half a marker baseline inside the triangle.
+      let inset = length - f64::from(scale.baseline(marker, stroke.width.0)) * 0.5;
+      points.push(tip + chord * inset);
+    }
+    points.reverse();
+  }
+  let mut shaft = BezPath::new();
+  shaft.move_to(points[0]);
+  for p in &points[1..] {
+    shaft.line_to(*p);
+  }
+  Some(shaft)
 }
 
 fn path_pen_geometry(
@@ -902,18 +1016,27 @@ fn path_pen_geometry(
         _ => stroke.width.0,
       })
   };
-  let shaft = inset_straight_shaft(
-    path,
-    arrow_inset(stroke.head_end),
-    arrow_inset(stroke.tail_end),
-  )
-  .map(|(a, b)| {
-    let mut p = BezPath::new();
-    p.move_to(super::drawingml_geometry::kurbo_point(a));
-    p.line_to(super::drawingml_geometry::kurbo_point(b));
-    p
-  })
-  .unwrap_or_else(|| BezPath::from_vec(path_kurbo_elements(path)));
+  let mut ends = path_endpoints(path);
+  let segment = straight_endpoints(path);
+  let shaft = if matches!(scale, MarkerScale::SlideFlat) && segment.is_none() {
+    slide_triangle_shaft(path, stroke, ends.as_mut()?)?
+  } else {
+    segment
+      .and_then(|ends| {
+        inset_straight_shaft(
+          ends,
+          arrow_inset(stroke.head_end),
+          arrow_inset(stroke.tail_end),
+        )
+      })
+      .map(|(a, b)| {
+        let mut p = BezPath::new();
+        p.move_to(super::drawingml_geometry::kurbo_point(a));
+        p.line_to(super::drawingml_geometry::kurbo_point(b));
+        p
+      })
+      .unwrap_or_else(|| BezPath::from_vec(path_kurbo_elements(path)))
+  };
   let mut region = widen(shaft, kurbo_stroke_style(stroke, 1.0));
   let mut merge = |marker: BezPath| -> Option<()> {
     region = linesweeper::binary_op(
@@ -928,7 +1051,7 @@ fn path_pen_geometry(
     .collect();
     Some(())
   };
-  let Some(ends) = path_endpoints(path) else {
+  let Some(ends) = ends else {
     return Some(region);
   };
   for (end, tip, direction) in [
@@ -997,25 +1120,39 @@ pub(crate) fn slide_connector_cap_bounds(
 }
 
 fn straight_endpoints(path: &PathItem<'_>) -> Option<(Point, Point)> {
-  if path.closed {
+  straight_segment(&path.commands, &path.points, path.closed)
+}
+
+fn straight_segment(
+  commands: &[PathCommand],
+  points: &[Point],
+  closed: bool,
+) -> Option<(Point, Point)> {
+  if closed {
     return None;
   }
-  match (path.commands.as_slice(), path.points.as_slice()) {
+  match (commands, points) {
     ([PathCommand::MoveTo(a), PathCommand::LineTo(b)], _) | ([], [a, b]) => Some((*a, *b)),
     _ => None,
   }
 }
 
-pub(crate) fn shortened_straight_shaft(
-  path: &PathItem<'_>,
+/// Clip a straight shaft for the open caps used in fixed output.
+pub fn shortened_straight_shaft(
+  commands: &[PathCommand],
+  points: &[Point],
+  closed: bool,
   stroke: &Stroke<'_>,
 ) -> Option<(Point, Point)> {
   let (head, tail) = stroke_end_shaft_insets(stroke);
-  inset_straight_shaft(path, head, tail)
+  inset_straight_shaft(straight_segment(commands, points, closed)?, head, tail)
 }
 
-fn inset_straight_shaft(path: &PathItem<'_>, head: f32, tail: f32) -> Option<(Point, Point)> {
-  let (start, end) = straight_endpoints(path)?;
+fn inset_straight_shaft(
+  (start, end): (Point, Point),
+  head: f32,
+  tail: f32,
+) -> Option<(Point, Point)> {
   if head <= 0.0 && tail <= 0.0 {
     return None;
   }
@@ -1094,8 +1231,6 @@ fn closed_shape_has_opaque_pen(path: &PathItem<'_>) -> bool {
         && stroke.pattern.is_none()
         && stroke.resolved_dash().is_none()
         && stroke.alignment != Some(StrokeAlignment::Inside)
-        && stroke_end_marker_polygons(path, stroke).is_empty()
-        && stroked_open_arrow_markers(path, stroke).is_empty()
     })
 }
 
@@ -1397,23 +1532,35 @@ pub(crate) fn union_optional_rect(first: Option<Rect>, second: Option<Rect>) -> 
 struct PathEndpoints {
   start: (f32, f32),
   start_outward: (f32, f32),
+  start_curved: bool,
   end: (f32, f32),
   end_outward: (f32, f32),
+  end_curved: bool,
 }
 
 fn path_endpoints(path: &PathItem<'_>) -> Option<PathEndpoints> {
-  if path.closed {
+  open_endpoints(&path.commands, &path.points, path.closed)
+}
+
+fn open_endpoints(
+  commands: &[PathCommand],
+  points: &[Point],
+  closed: bool,
+) -> Option<PathEndpoints> {
+  if closed {
     return None;
   }
-  if path.commands.is_empty() {
-    let [first, ..] = path.points.as_slice() else {
+  if commands.is_empty() {
+    let [first, ..] = points else {
       return None;
     };
-    let last = path.points[path.points.len() - 1];
-    let second = path.points.iter().find(|point| *point != first)?;
-    let penultimate = path.points.iter().rev().find(|point| **point != last)?;
+    let last = points[points.len() - 1];
+    let second = points.iter().find(|point| *point != first)?;
+    let penultimate = points.iter().rev().find(|point| **point != last)?;
     return Some(PathEndpoints {
       start: (first.x.0, first.y.0),
+      start_curved: false,
+      end_curved: false,
       start_outward: normalized_direction(second.x.0, second.y.0, first.x.0, first.y.0)?,
       end: (last.x.0, last.y.0),
       end_outward: normalized_direction(penultimate.x.0, penultimate.y.0, last.x.0, last.y.0)?,
@@ -1423,7 +1570,7 @@ fn path_endpoints(path: &PathItem<'_>) -> Option<PathEndpoints> {
   let mut first_tangent = None;
   let mut current = None;
   let mut last_tangent = None;
-  for command in &path.commands {
+  for command in commands {
     match *command {
       PathCommand::MoveTo(point) => {
         current = Some((point.x.0, point.y.0));
@@ -1435,8 +1582,8 @@ fn path_endpoints(path: &PathItem<'_>) -> Option<PathEndpoints> {
         // A collapsed connector segment does not replace the adjacent
         // nonzero tangent used by the endpoint decoration.
         if start != end {
-          first_tangent.get_or_insert((start, end));
-          last_tangent = Some((start, end));
+          first_tangent.get_or_insert((start, end, false));
+          last_tangent = Some((start, end, false));
         }
         current = Some(end);
       }
@@ -1449,18 +1596,24 @@ fn path_endpoints(path: &PathItem<'_>) -> Option<PathEndpoints> {
         let control1 = (control1.x.0, control1.y.0);
         let control2 = (control2.x.0, control2.y.0);
         let end = (end.x.0, end.y.0);
-        first_tangent.get_or_insert((start, if control1 != start { control1 } else { end }));
-        last_tangent = Some((if control2 != end { control2 } else { start }, end));
+        if let Some(next) = [control1, control2, end].into_iter().find(|p| *p != start) {
+          first_tangent.get_or_insert((start, next, true));
+        }
+        if let Some(prev) = [control2, control1, start].into_iter().find(|p| *p != end) {
+          last_tangent = Some((prev, end, true));
+        }
         current = Some(end);
       }
       PathCommand::Close => return None,
     }
   }
   let first = first?;
-  let (first_from, first_to) = first_tangent?;
-  let (last_from, last) = last_tangent?;
+  let (first_from, first_to, start_curved) = first_tangent?;
+  let (last_from, last, end_curved) = last_tangent?;
   Some(PathEndpoints {
     start: first,
+    start_curved,
+    end_curved,
     start_outward: normalized_direction(first_to.0, first_to.1, first_from.0, first_from.1)?,
     end: last,
     end_outward: normalized_direction(last_from.0, last_from.1, last.0, last.1)?,
@@ -1479,12 +1632,13 @@ enum MarkerScale {
   FixedOutput,
   SlideFlat,
   SlideSolid,
+  CurvedArrow,
 }
 impl MarkerScale {
   fn baseline(self, marker: StrokeEnd, width: f32) -> f32 {
     match self {
       Self::SlideSolid => width,
-      Self::SlideFlat => width.max(2.0),
+      Self::SlideFlat | Self::CurvedArrow => width.max(2.0),
       Self::FixedOutput if marker.kind == StrokeEndKind::Triangle => {
         width.max(MIN_TRIANGLE_BASE_PT)
       }
@@ -1542,33 +1696,39 @@ fn stroked_open_arrow(
   }
   let baseline = scale.baseline(marker, stroke.width.0);
   let radius = stroke.width.0 / 2.0;
-  let (half_width, base_offset, miter_inset) = if matches!(scale, MarkerScale::SlideFlat) {
-    let arrow = OfficeArtOpenArrow::from_marker(marker);
-    let inset = arrow.tip * stroke.width.0;
-    (
-      arrow.half_width * baseline,
-      arrow.length * baseline + inset,
-      inset,
-    )
-  } else {
-    if stroke.width.0 < baseline {
-      return None;
-    }
-    let marker_width = marker_size_factor(marker.width, true) * baseline;
-    let marker_length = marker_size_factor(marker.length, true) * baseline;
-    let half_width = marker_width / 2.0;
-    let base_offset = marker_length + radius;
-    let coefficient = half_width * half_width - radius * radius;
-    let linear = 2.0 * radius * radius * base_offset;
-    let constant = -radius * radius * (half_width * half_width + base_offset * base_offset);
-    let discriminant = linear * linear - 4.0 * coefficient * constant;
-    let miter_inset = if coefficient > f32::EPSILON && discriminant >= 0.0 {
-      (-linear + discriminant.sqrt()) / (2.0 * coefficient)
+  let (half_width, base_offset, miter_inset) =
+    if matches!(scale, MarkerScale::SlideFlat | MarkerScale::CurvedArrow) {
+      let arrow = OfficeArtOpenArrow::from_marker(marker);
+      let inset = arrow.tip
+        * if matches!(scale, MarkerScale::CurvedArrow) {
+          baseline
+        } else {
+          stroke.width.0
+        };
+      (
+        arrow.half_width * baseline,
+        arrow.length * baseline + inset,
+        inset,
+      )
     } else {
-      radius
+      if stroke.width.0 < baseline {
+        return None;
+      }
+      let marker_width = marker_size_factor(marker.width, true) * baseline;
+      let marker_length = marker_size_factor(marker.length, true) * baseline;
+      let half_width = marker_width / 2.0;
+      let base_offset = marker_length + radius;
+      let coefficient = half_width * half_width - radius * radius;
+      let linear = 2.0 * radius * radius * base_offset;
+      let constant = -radius * radius * (half_width * half_width + base_offset * base_offset);
+      let discriminant = linear * linear - 4.0 * coefficient * constant;
+      let miter_inset = if coefficient > f32::EPSILON && discriminant >= 0.0 {
+        (-linear + discriminant.sqrt()) / (2.0 * coefficient)
+      } else {
+        radius
+      };
+      (half_width, base_offset, miter_inset)
     };
-    (half_width, base_offset, miter_inset)
-  };
   let perpendicular = (-outward.1, outward.0);
   let point = |back: f32, across: f32| Point {
     x: Pt(endpoint.0 - outward.0 * back + perpendicular.0 * across),
@@ -1614,7 +1774,7 @@ fn marker_polygon(
 ) -> Option<Vec<Point>> {
   if marker.kind == StrokeEndKind::None
     || marker.kind == StrokeEndKind::Arrow
-      && (matches!(scale, MarkerScale::SlideFlat)
+      && (matches!(scale, MarkerScale::SlideFlat | MarkerScale::CurvedArrow)
         || stroke.width.0 >= scale.baseline(marker, stroke.width.0))
   {
     return None;
@@ -1673,6 +1833,42 @@ fn marker_polygon(
 mod tests {
   use super::*;
   use ooxmlsdk::sdk::SdkType;
+
+  #[test]
+  fn slide_triangle_follows_the_chord_across_a_tight_bend() {
+    let point = |x, y| Point { x: Pt(x), y: Pt(y) };
+    let marker = Some(StrokeEnd {
+      kind: StrokeEndKind::Triangle,
+      width: StrokeEndSize::Medium,
+      length: StrokeEndSize::Medium,
+    });
+    let stroke = Stroke {
+      width: Pt(1.5),
+      tail_end: marker,
+      ..Default::default()
+    };
+    let path = PathItem {
+      commands: vec![
+        PathCommand::MoveTo(point(185., 17.875)),
+        PathCommand::CubicTo {
+          control1: point(92.5, 17.875),
+          control2: point(0., 8.9375),
+          end: point(0., 0.),
+        },
+      ],
+      ..Default::default()
+    };
+    let mut ends = path_endpoints(&path).unwrap();
+    let shaft = slide_triangle_shaft(&path, &stroke, &mut ends).unwrap();
+    let (x, y) = ends.end_outward;
+    // Native fixed output places the base midpoint 6 pt from the tip.
+    assert!((6. * x + 4.82).abs() < 0.03);
+    assert!((6. * y + 3.58).abs() < 0.03);
+    let kurbo::PathEl::LineTo(last) = shaft.elements().last().unwrap() else {
+      panic!()
+    };
+    assert!((last.distance(kurbo::Point::ORIGIN) - 5.).abs() < 0.001);
+  }
 
   #[test]
   fn slide_solid_caps_scale_with_a_one_point_pen() {
@@ -2415,8 +2611,45 @@ mod tests {
     assert_eq!(bounds.origin.y.0, 91.0);
     assert_eq!(bounds.size.height.0, 9.0);
 
-    let markers = stroked_open_arrow_markers(&path, &stroke);
-    assert_eq!(markers.len(), 1);
-    assert!((markers[0].points[1].y.0 - 98.012_35).abs() < 0.000_1);
+    let [None, Some(StrokeMarkerGeometry::StrokedOpen { points, .. })] =
+      path_markers(&path, &stroke)
+    else {
+      panic!("one open tail")
+    };
+    assert!((points[1].y.0 - 98.012_35).abs() < 0.000_1);
+  }
+
+  #[test]
+  fn inline_arrow_uses_local_device_padding_before_rotation() {
+    let commands = [
+      PathCommand::MoveTo(Point {
+        x: Pt(0.0),
+        y: Pt(40.0),
+      }),
+      PathCommand::LineTo(Point::default()),
+    ];
+    let stroke = Stroke {
+      width: Pt(1.0),
+      tail_end: Some(StrokeEnd {
+        kind: StrokeEndKind::Arrow,
+        width: StrokeEndSize::Large,
+        length: StrokeEndSize::Small,
+      }),
+      ..Stroke::default()
+    };
+    let bounds = inline_marker_bounds(&commands, &stroke).unwrap();
+    assert_eq!((bounds.x0, bounds.x1), (-7.25, 7.25));
+    assert_eq!((bounds.y0, bounds.y1), (-1.25, 1.25));
+    let oval = Stroke {
+      width: Pt(6.0),
+      tail_end: Some(StrokeEnd {
+        kind: StrokeEndKind::Oval,
+        width: StrokeEndSize::Small,
+        length: StrokeEndSize::Large,
+      }),
+      ..Stroke::default()
+    };
+    let bounds = inline_marker_bounds(&commands, &oval).unwrap();
+    assert_eq!((bounds.y0, bounds.y1), (-18.75, 3.75));
   }
 }

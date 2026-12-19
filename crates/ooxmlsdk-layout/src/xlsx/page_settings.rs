@@ -23,6 +23,7 @@ enum MsPaperSize {
 }
 
 const DEFAULT_PRINT_SCALE_PERCENT: u32 = 100;
+const MM_PER_INCH: f64 = 25.4;
 const OFFICE_LETTER_TO_DEFAULT_A4_SCALE_PERCENT: u32 = 95;
 // Retained for portrait chartsheets. Landscape printer mapping uses the
 // integer MapPaperSize calculation and hundredth-inch margin conversion.
@@ -380,6 +381,49 @@ impl Default for CalcPageSettings {
 }
 
 impl CalcPageSettings {
+  pub(super) fn application_defaults(ui_language: &str) -> Self {
+    let mut settings = Self::default().with_localized_worksheet_margins(ui_language);
+    settings.paper_size = MsPaperSize::A4 as u32;
+    settings
+  }
+
+  pub(super) fn binary_defaults(ui_language: &str) -> Self {
+    // BIFF stores each margin separately. Initialize from the Office
+    // display language before applying the sheet's individual records.
+    let (horizontal, vertical) = match ui_language.split('-').next() {
+      Some("de" | "fr") => (20.0 / MM_PER_INCH, 25.0 / MM_PER_INCH),
+      _ => (0.75, 1.0),
+    };
+    Self {
+      margin_left_in: horizontal,
+      margin_right_in: horizontal,
+      margin_top_in: vertical,
+      margin_bottom_in: vertical,
+      margin_header_in: 0.5,
+      margin_footer_in: 0.5,
+      // Without HeaderFooter, header insets stay fixed even for sheets
+      // with explicit asymmetric print margins.
+      header_footer: HeaderFooterModel {
+        scale_with_doc: true,
+        ..Default::default()
+      },
+      ..Self::default()
+    }
+  }
+
+  pub(super) fn apply_binary_paper_size(&mut self, paper_size: u16) {
+    if paper_size == 0 {
+      return;
+    }
+    // Excel maps the BIFF Letter canvas onto the active A4 printer even
+    // when a saved Pls record names another medium. Keep the requested
+    // dimensions for pagination and use the shared print transform.
+    self.explicit_paper_size = true;
+    self.paper_size = u32::from(paper_size);
+    self.default_printer_canvas = self.paper_size == MsPaperSize::Letter as u32;
+    self.valid_printer_settings = self.default_printer_canvas;
+  }
+
   pub(crate) fn header_footer_page_number(&self, sheet_page_index: usize, automatic: usize) -> i64 {
     self.first_page_number.map_or(automatic as i64, |first| {
       first.saturating_add(sheet_page_index as i64)
@@ -390,7 +434,6 @@ impl CalcPageSettings {
     // With pageMargins omitted, the German display language initializes the
     // vertical margins to 20 mm. The authoring and number locales are independent.
     if !self.has_margins && ui_language.split('-').next() == Some("de") {
-      const MM_PER_INCH: f64 = 25.4;
       self.margin_top_in = 20.0 / MM_PER_INCH;
       self.margin_bottom_in = self.margin_top_in;
     }
@@ -582,18 +625,22 @@ impl CalcPageSettings {
     }
     self.fit_to_width = page_setup.fit_to_width.unwrap_or(self.fit_to_width);
     self.fit_to_height = page_setup.fit_to_height.unwrap_or(self.fit_to_height);
-    self.horizontal_dpi = page_setup.horizontal_dpi.unwrap_or(self.horizontal_dpi);
-    self.vertical_dpi = page_setup.vertical_dpi.unwrap_or(self.vertical_dpi);
-    self.has_custom_print_dpi = [page_setup.horizontal_dpi, page_setup.vertical_dpi]
-      .into_iter()
-      .flatten()
-      .any(|dpi| dpi != 0 && dpi != units::OFFICE_FIXED_OUTPUT_DPI as u32);
+    self.apply_print_resolution(page_setup.horizontal_dpi, page_setup.vertical_dpi);
     self.page_order = page_setup.page_order.or(self.page_order);
     self.black_and_white = page_setup
       .black_and_white
       .is_some_and(|value| value.as_bool());
     self.draft = page_setup.draft.is_some_and(|value| value.as_bool());
     self.cell_comments = page_setup.cell_comments.unwrap_or_default();
+  }
+
+  pub(super) fn apply_print_resolution(&mut self, horizontal: Option<u32>, vertical: Option<u32>) {
+    self.horizontal_dpi = horizontal.unwrap_or(self.horizontal_dpi);
+    self.vertical_dpi = vertical.unwrap_or(self.vertical_dpi);
+    self.has_custom_print_dpi = [horizontal, vertical]
+      .into_iter()
+      .flatten()
+      .any(|dpi| dpi != 0 && dpi != units::OFFICE_FIXED_OUTPUT_DPI as u32);
   }
 
   fn apply_windows_printer_settings(
@@ -1382,6 +1429,33 @@ mod tests {
     assert_eq!(settings.scale, 47);
     assert_eq!(settings.printer_default_paper_scale_percent(), 95);
     assert_eq!(settings.fixed_output_paper_scale_percent(), 95);
+  }
+
+  #[test]
+  fn omitted_binary_margins_follow_the_display_language() {
+    for lang in ["fr-CA", "de-DE"] {
+      let page = CalcPageSettings::binary_defaults(lang);
+      assert_eq!(office_margin_dots(page.margin_left_in), 472);
+      assert_eq!(office_margin_dots(page.margin_top_in), 590);
+    }
+    for lang in ["en-US", "zh-CN", "ja-JP", "es-MX"] {
+      let page = CalcPageSettings::binary_defaults(lang);
+      assert_eq!(office_margin_dots(page.margin_left_in), 450);
+      assert_eq!(office_margin_dots(page.margin_top_in), 600);
+    }
+  }
+
+  #[test]
+  fn binary_paper_maps_only_letter_to_the_default_a4_printer() {
+    for (paper, scale) in [(0, 100), (1, 95), (5, 100), (9, 100)] {
+      let mut settings = CalcPageSettings::default();
+      settings.apply_binary_paper_size(paper);
+      assert_eq!(settings.explicit_paper_size, paper != 0);
+      if paper != 0 {
+        assert_eq!(settings.paper_size, u32::from(paper));
+      }
+      assert_eq!(settings.fixed_output_paper_scale_percent(), scale);
+    }
   }
 
   #[test]

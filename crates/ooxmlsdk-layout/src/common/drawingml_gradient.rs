@@ -17,6 +17,54 @@ const OFFICE_DEFAULT_PATH_FOCUS: RelativeRect = RelativeRect {
   bottom: 0.5,
 };
 
+/// OfficeArt and VML endpoint fills select an axial preset around either
+/// half-focus. Word uses the midpoint throughout each axial interval.
+pub(crate) fn legacy_linear_stops(
+  primary: Color,
+  secondary: Color,
+  angle: f32,
+  focus: f32,
+) -> Vec<GradientStop<'static>> {
+  let stop = |position, color| GradientStop {
+    position,
+    color,
+    scheme: None,
+  };
+  legacy_linear_ramp(vec![stop(0., primary), stop(1., secondary)], angle, focus)
+}
+
+/// Orient the complete OfficeArt color table before reflecting an axial fill.
+pub(crate) fn legacy_linear_ramp(
+  mut stops: Vec<GradientStop<'static>>,
+  angle: f32,
+  focus: f32,
+) -> Vec<GradientStop<'static>> {
+  let axial = (0.25..=0.75).contains(&focus.abs());
+  let primary_first = if axial {
+    focus > 0.0
+  } else {
+    focus.abs() > 0.5
+  };
+  if primary_first == (angle < 0.) {
+    stops.reverse();
+    for stop in &mut stops {
+      stop.position = 1. - stop.position;
+    }
+  }
+  if axial {
+    for stop in &mut stops {
+      stop.position *= 0.5;
+    }
+    stops.reserve(stops.len().saturating_sub(1));
+    for i in (1..stops.len()).rev() {
+      let mut stop = stops[i - 1].clone();
+      stop.position = 1. - stop.position;
+      stops.push(stop);
+    }
+  }
+  stops
+}
+
 /// Office paints a stop list without shade geometry as a horizontal gradient.
 pub(crate) fn gradient_geometry(fill: &a::GradientFill) -> &a::GradientFillChoice {
   const HORIZONTAL: a::GradientFillChoice =
@@ -807,6 +855,58 @@ pub(crate) fn gamma_correct_color(start: Color, end: Color, blend: f32) -> Color
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn legacy_ramp_reflects_interior_stops_with_their_colors() {
+    let stops = [(0., 1), (0.25, 2), (1., 3)].map(|(position, r)| GradientStop {
+      position,
+      color: Color {
+        r,
+        g: 0,
+        b: 0,
+        a: 255,
+      },
+      scheme: None,
+    });
+    let ramp = legacy_linear_ramp(stops.to_vec(), 0., -0.5);
+    assert_eq!(
+      ramp
+        .iter()
+        .map(|s| (s.position, s.color.r))
+        .collect::<Vec<_>>(),
+      [(0., 3), (0.375, 2), (0.5, 1), (0.625, 2), (1., 3)]
+    );
+  }
+
+  #[test]
+  fn legacy_linear_focus_selects_the_native_endpoint_and_axial_presets() {
+    let yellow = Color {
+      r: 255,
+      g: 255,
+      b: 0,
+      a: 255,
+    };
+    let green = Color {
+      r: 0,
+      g: 176,
+      b: 80,
+      a: 255,
+    };
+    let samples = |focus| {
+      legacy_linear_stops(yellow, green, 0.0, focus)
+        .into_iter()
+        .map(|s| (s.position, s.color))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(samples(0.0), [(0.0, green), (1.0, yellow)]);
+    for focus in [1.0, -1.0] {
+      assert_eq!(samples(focus), [(0.0, yellow), (1.0, green)]);
+    }
+    for focus in [0.25, 0.5, 0.75] {
+      assert_eq!(samples(focus), [(0.0, yellow), (0.5, green), (1.0, yellow)]);
+      assert_eq!(samples(-focus), [(0.0, green), (0.5, yellow), (1.0, green)]);
+    }
+  }
 
   #[test]
   fn office_art_gradient_uses_directional_channel_ratios_and_authored_boundaries() {

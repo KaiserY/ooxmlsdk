@@ -138,7 +138,7 @@ fn push_piece(
   let mut style = style.clone();
   style.wordprocessingml_mail_merge_placeholder = true;
   style.wordprocessingml_field_group = true;
-  let text = run_display_text(text.to_string(), style.clone());
+  let text = run_display_text(text.to_string(), &style);
   if let Some(InlineItem::Text(previous)) = result.last_mut()
     && previous.style == style
     && previous.hyperlink_url.as_deref() == hyperlink_url

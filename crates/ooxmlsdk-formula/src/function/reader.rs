@@ -98,61 +98,58 @@ impl<'args, 'eval, 'doc> FunctionArgReader<'args, 'eval, 'doc> {
   ) -> Option<std::result::Result<Vec<f64>, FormulaErrorValue>> {
     let mut values = Vec::new();
     let excel = self.evaluator.grammar.is_excel();
+    let mut collection_error = None;
     for index in 0..self.len() {
       if self.is_missing(index) {
         continue;
       }
-      let arg = self.value(index)?;
-      match arg {
-        FormulaValue::Reference(ref reference) => {
-          if let Err(error) = self
+      // Excel evaluates scalar arguments before consuming ranges and
+      // arrays. SUM(A1,-B1) therefore reports an error in -B1 before an
+      // error in A1. Keep numeric order and evaluate each argument once.
+      let result = match self.value(index)? {
+        FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
+          if collection_error.is_some() =>
+        {
+          continue;
+        }
+        FormulaValue::Reference(reference) => self
+          .evaluator
+          .push_range_numeric_aggregate_values(&reference, &mut values),
+        FormulaValue::RefList(ranges) => ranges.iter().try_for_each(|range| {
+          self
             .evaluator
-            .push_range_numeric_aggregate_values(reference, &mut values)
-          {
-            return Some(Err(error));
-          }
-        }
-        FormulaValue::RefList(ref ranges) => {
-          for range in ranges {
-            if let Err(error) = self
-              .evaluator
-              .push_range_numeric_aggregate_values(range, &mut values)
-            {
-              return Some(Err(error));
-            }
-          }
-        }
-        FormulaValue::Matrix(ref rows) => {
-          for value in rows.iter().flatten() {
-            match value {
-              FormulaValue::Blank | FormulaValue::String(_) => {}
-              // Excel applies the array's element types here. A logical
-              // value is coerced when supplied as a direct argument.
-              FormulaValue::Boolean(_) if excel => {}
-              value => {
-                if let Err(error) = self.evaluator.push_direct_numeric_aggregate_value(
-                  value.clone(),
-                  text_error,
-                  &mut values,
-                ) {
-                  return Some(Err(error));
-                }
-              }
-            }
-          }
-        }
-        ref value => {
-          if let Err(error) = self.evaluator.push_direct_numeric_aggregate_value(
+            .push_range_numeric_aggregate_values(range, &mut values)
+        }),
+        FormulaValue::Matrix(rows) => rows.iter().flatten().try_for_each(|value| match value {
+          FormulaValue::Blank | FormulaValue::String(_) => Ok(()),
+          // A logical array element keeps its type. Direct arguments
+          // instead participate in numeric coercion.
+          FormulaValue::Boolean(_) if excel => Ok(()),
+          value => self.evaluator.push_direct_numeric_aggregate_value(
             value.clone(),
             text_error,
             &mut values,
-          ) {
+          ),
+        }),
+        value => {
+          if let Err(error) =
+            self
+              .evaluator
+              .push_direct_numeric_aggregate_value(value, text_error, &mut values)
+          {
             return Some(Err(error));
           }
+          continue;
         }
+      };
+      if let Err(error) = result {
+        if !excel {
+          return Some(Err(error));
+        }
+        collection_error = Some(error);
       }
     }
-    Some(Ok(values))
+    Some(collection_error.map_or(Ok(values), Err))
   }
 
   pub(crate) fn count_numbers(self) -> Option<usize> {

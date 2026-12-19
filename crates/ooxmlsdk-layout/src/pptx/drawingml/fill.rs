@@ -24,6 +24,8 @@ pub(crate) enum FillKind {
   Gradient(std::boxed::Box<a::GradientFill>),
   Blip(Box<BitmapFill>),
   Pattern(std::boxed::Box<a::PatternFill>),
+  /// Native OfficeArt brushes already resolved against the slide color scheme.
+  ResolvedBrush(Box<crate::common::Fill<'static>>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +57,13 @@ impl BitmapFill {
 }
 
 impl FillKind {
+  pub(crate) fn resolved_bitmap(source: a::BlipFill, image: Option<ImageResource>) -> Self {
+    Self::Blip(Box::new(BitmapFill {
+      source,
+      image: BitmapImage::PartRelationship(image),
+    }))
+  }
+
   pub(crate) fn bitmap(source: &a::BlipFill) -> Self {
     Self::Blip(Box::new(BitmapFill {
       source: source.clone(),

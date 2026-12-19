@@ -246,6 +246,11 @@ fn collect_text<'a, 'doc>(
   for item in items {
     match item {
       PaintItem::Text(text) => {
+        // An empty end mark has no advance. Leave its paint item in place,
+        // outside the rotated line's device-width calculation.
+        if text.item.text.is_empty() && text.width_pt == 0.0 && quarter_turn_line(text) {
+          continue;
+        }
         let owner = match (text.source_frame_index, text.source_line_index) {
           (Some(frame), Some(line)) => Some(LineOwner::Frame { frame, line }),
           (None, None)
@@ -552,18 +557,30 @@ fn realize_text_baseline(
   }
 }
 
+// A Word cell rotates its finished line about a shared corner. Its local
+// advances still go through Line Services, but the corner owns the origin.
+fn quarter_turn_line(text: &PaintText<'_>) -> bool {
+  text.item.style.rotation_deg.abs() == 90.0
+    && text.item.rotation_center_pt.is_some()
+    && text.item.origin_is_baseline
+    && text.item.pdf_text_segmentation.is_word_line()
+}
+
 fn realize_line_origin(
   texts: &mut [(bool, &mut PaintText<'_>)],
   indices: &[usize],
   variable_numbering: bool,
 ) -> Option<f32> {
+  let first = &texts[*indices.first()?].1.item;
   for &index in indices {
     let (transformed, text) = &texts[index];
     let style = &text.item.style;
     if *transformed
       || (!text.item.pdf_text_segmentation.is_word_line() && !variable_numbering)
       || text.item.paragraph_bidi
-      || style.rotation_deg != 0.0
+      || style.rotation_deg != first.style.rotation_deg
+      || (style.rotation_deg != 0.0
+        && (!quarter_turn_line(text) || text.item.rotation_center_pt != first.rotation_center_pt))
       || style.semantic_only
       || style.horizontal_scale.unwrap_or(1.0) != 1.0
       || independent_outline_geometry(style)
@@ -576,8 +593,10 @@ fn realize_line_origin(
   // paragraph offset. Natural-width eligibility must not own this conversion:
   // native adjacent lines with ordinary and custom character spacing use
   // the same source origin even though their advance realization differs.
-  let first = &texts[*indices.first()?].1.item;
   let source = first.x_pt;
+  if first.style.rotation_deg != 0.0 {
+    return Some(source);
+  }
   let anchor = first.wordprocessing_line_metrics.map_or_else(
     || ((f64::from(source) * 600.0 / 72.0).round() * 72.0 / 600.0) as f32,
     |metrics| realize_frame_origin(source, metrics.frame_origin_offset_x_pt, metrics.alignment),
@@ -611,12 +630,12 @@ fn measure_line(
       || (!text.item.pdf_text_segmentation.is_word_line() && !variable_numbering)
       || text.item.paragraph_bidi
       || style.wordprocessing_kashida.is_some()
-      || style.rotation_deg != 0.0
+      || (style.rotation_deg != 0.0 && !quarter_turn_line(text))
       || style.semantic_only
       || style.horizontal_scale.unwrap_or(1.0) != 1.0
       || !style.character_spacing_pt.is_finite()
       || (style.character_spacing_pt != 0.0
-        && style.wordprocessing_legacy_font_measurement != Some(false))
+        && style.wordprocessing_legacy_font_measurement.is_none())
       || !text.item.word_spacing_pt.is_finite()
       || (text.item.word_spacing_pt != 0.0
         && (style.character_spacing_pt == 0.0 || text.item.word_spacing_pt < 0.0))

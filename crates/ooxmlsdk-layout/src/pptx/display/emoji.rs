@@ -40,6 +40,9 @@ pub(super) fn contains_bitmap_emoji(text: &TextItem) -> bool {
   !text.style.semantic_only
     && !text.style.hidden
     && !text.style.explicit_symbol_character
+    // PowerPoint paints a character bullet with the marker font even
+    // when its Unicode value also has the Emoji property.
+    && !text.style.drawingml_character_bullet
     && text.text.chars().any(is_bitmap_emoji)
     && !text
       .style

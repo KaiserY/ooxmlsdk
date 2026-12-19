@@ -32,17 +32,27 @@ pub(super) fn widths(border: BorderStyle) -> Option<[f32; 5]> {
   })
 }
 
+pub(super) fn device_bands(border: BorderStyle) -> [i64; 5] {
+  device_widths(border).unwrap_or_else(|| {
+    let twips = (f64::from(border.width_pt) * 20.0).floor() as i64;
+    [(twips * 5 / 12).max(1), 0, 0, 0, 0]
+  })
+}
+
 /// Printer bands keep Word's whole-twip then whole-dot conversions separate
 /// from the logical footprint used by line/cell layout.
 pub(super) fn device_widths(border: BorderStyle) -> Option<[i64; 5]> {
   if !border.compound || border.dash_pattern != super::BorderDashPattern::Solid {
     return None;
   }
-  if let Some([a, b, c]) = super::border_3d::device_band_widths(border) {
-    return Some([a, b, c, 0, 0]);
-  }
   use BorderCompoundPattern as P;
   let dots = |points: f64| ((points.max(0.0) * 20.0).floor() as i64 * 5 / 12).max(1);
+  // Word halves the thick rail's printer width for each medium gap
+  // and thin rail, with a one-dot minimum even for an eighth-point pen.
+  let medium = |scale| {
+    let thick = dots(f64::from(border.width_pt) / scale);
+    (thick, (thick / 2).max(1))
+  };
   Some(match border.compound_pattern {
     P::Equal | P::Double => {
       let rail = dots(f64::from(border.width_pt / 3.0));
@@ -59,12 +69,22 @@ pub(super) fn device_widths(border: BorderStyle) -> Option<[i64; 5]> {
     P::ThinThickSmallGap => [dots(f64::from(border.width_pt) - 1.5), 6, 6, 0, 0],
     P::ThickThinSmallGap => [6, 6, dots(f64::from(border.width_pt) - 1.5), 0, 0],
     P::ThinThickThinSmallGap => [6, 6, dots(f64::from(border.width_pt) - 3.0), 6, 6],
+    P::ThinThickMediumGap | P::ThickThinMediumGap => {
+      let (thick, thin) = medium(2.0);
+      if border.compound_pattern == P::ThinThickMediumGap {
+        [thick, thin, thin, 0, 0]
+      } else {
+        [thin, thin, thick, 0, 0]
+      }
+    }
     P::ThinThickThinMediumGap => {
-      let thick = dots(f64::from(border.width_pt) / 3.0);
-      let thin = (thick / 2).max(1);
+      let (thick, thin) = medium(3.0);
       [thin, thin, thick, thin, thin]
     }
-    _ => return None,
+    P::ThreeDEmboss | P::ThreeDEngrave => {
+      let [a, b, c] = super::border_3d::device_band_widths(border)?;
+      [a, b, c, 0, 0]
+    }
   })
 }
 

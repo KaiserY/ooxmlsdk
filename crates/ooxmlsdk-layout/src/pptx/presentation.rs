@@ -12,9 +12,7 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 use crate::error::Result;
 use crate::fonts::EmbeddedFontSet;
 
-use super::drawingml::text_body::TextBody;
 use super::drawingml::text_list_style::TextListStyle;
-use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
 use super::embedded_fonts;
 use super::import::{PowerPointImport, ThemeFragmentRecord};
 use super::slide::{
@@ -510,7 +508,8 @@ impl PresentationFragmentHandler {
     }
     let theme = theme_part.root_element(package)?;
     let images = super::slide::related_images(package, &theme_part).collect();
-    let mut format_scheme = ThemeFormatScheme::from_dml(&theme.theme_elements.format_scheme);
+    let mut fragment = ThemeFragmentRecord::from_dml(path.clone(), theme);
+    let format_scheme = &mut fragment.format_scheme;
     for fill in format_scheme
       .fill_styles
       .iter_mut()
@@ -518,15 +517,7 @@ impl PresentationFragmentHandler {
     {
       fill.bind_bitmap(&images);
     }
-    import.themes.push(ThemeFragmentRecord {
-      path: path.clone(),
-      name: theme.name.clone(),
-      theme_id: theme.theme_id.clone(),
-      color_scheme: ThemeColorScheme::from_dml(&theme.theme_elements.color_scheme),
-      font_scheme: ThemeFontScheme::from_dml(&theme.theme_elements.font_scheme),
-      format_scheme,
-      text_body_defaults: TextBody::from_theme_object_defaults(theme.object_defaults.as_deref()),
-    });
+    import.themes.push(fragment);
     Ok(Some(path))
   }
 

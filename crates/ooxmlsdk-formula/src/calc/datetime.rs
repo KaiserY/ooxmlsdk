@@ -293,7 +293,13 @@ pub fn yearfrac(start: i32, end: i32, basis: i32) -> Option<f64> {
   if start == end {
     return Some(0.0);
   }
-  let (year1, month1, day1) = date_from_serial(start)?;
+  // Excel day counts start at January 0. Using the civil date December 31
+  // changes both the 30/360 numerator and the first year of a leap-day average.
+  let (year1, month1, day1) = if start == 0 {
+    (1900, 1, 0)
+  } else {
+    date_from_serial(start)?
+  };
   let (year2, month2, day2) = date_from_serial(end)?;
   let day_diff = match basis {
     0 => {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -35,7 +36,7 @@ use super::activex::ActiveXControlState;
 use super::drawingml::color::{Color, RgbHexColor};
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::line::{LineFill, LineProperties};
-use super::drawingml::shape::{LegacyVmlFillImage, LegacyVmlGeometry, Shape, ShapeMapEntry};
+use super::drawingml::shape::{LegacyGeometry, LegacyVmlFillImage, Shape, ShapeMapEntry};
 use super::drawingml::text_body::{TextBody, TextParagraph, TextRun, TextRunKind};
 use super::drawingml::text_list_style::TextListStyle;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
@@ -137,11 +138,11 @@ pub(crate) struct SlidePersist {
   pub(crate) diagram_layout_resources: HashMap<String, DiagramLayoutResource>,
   pub(crate) diagram_style_resources: HashMap<String, DiagramStyleResource>,
   pub(crate) diagram_color_resources: HashMap<String, DiagramColorResource>,
-  pub(crate) diagram_drawing_resources: HashMap<String, DiagramDrawingResource>,
   pub(crate) embedded_object_resources: HashMap<String, BinaryResource>,
   pub(crate) embedded_package_resources: HashMap<String, BinaryResource>,
   pub(crate) media_resources: HashMap<String, MediaResource>,
   pub(crate) hyperlink_targets: HashMap<String, String>,
+  pub(crate) legacy_hyperlink_color: Option<Color>,
   pub(crate) active_x_controls: HashMap<String, ActiveXControlState>,
   pub(crate) active_x_controls_by_shape: HashMap<String, ActiveXControlRecord>,
   pub(crate) active_x_preview_shapes_by_relationship: HashMap<String, usize>,
@@ -324,10 +325,24 @@ impl ChartColorStyleResource {
 pub(crate) struct DiagramDataResource {
   pub(crate) path: Option<String>,
   pub(crate) model: dgm::DataModelRoot,
+  pub(crate) drawing: Option<Rc<DiagramDrawingResource>>,
   pub(crate) image_resources: HashMap<String, ImageResource>,
 }
 
 impl DiagramDataResource {
+  pub(crate) fn drawing_ids(model: &dgm::DataModelRoot) -> impl Iterator<Item = &str> {
+    model
+      .data_model_extension_list
+      .iter()
+      .flat_map(|list| &list.data_model_extension)
+      .filter_map(
+        |extension| match extension.data_model_extension_choice.as_ref()? {
+          a::DataModelExtensionChoice::DataModelExtensionBlock(block) => block.rel_id.as_deref(),
+          _ => None,
+        },
+      )
+  }
+
   pub(crate) fn has_payload(&self) -> bool {
     self.path.as_ref().is_some_and(|path| !path.is_empty())
       || structured_resource_present(&self.model)
@@ -979,11 +994,11 @@ impl SlidePersist {
       diagram_layout_resources: HashMap::new(),
       diagram_style_resources: HashMap::new(),
       diagram_color_resources: HashMap::new(),
-      diagram_drawing_resources: HashMap::new(),
       embedded_object_resources: HashMap::new(),
       embedded_package_resources: HashMap::new(),
       media_resources: HashMap::new(),
       hyperlink_targets: HashMap::new(),
+      legacy_hyperlink_color: None,
       active_x_controls: HashMap::new(),
       active_x_controls_by_shape: HashMap::new(),
       active_x_preview_shapes_by_relationship: HashMap::new(),
@@ -1111,17 +1126,34 @@ impl SlidePersist {
         extended_chart_resource(package, related.part())?,
       );
     }
+    // Resolve the persisted drawing in the data model's original scope.
+    // A master and a slide can use the same id for different drawings.
+    let mut drawings = HashMap::new();
+    for related in part.related_parts_of_type::<_, DiagramPersistLayoutPart>(package) {
+      drawings.insert(
+        related.relationship_id().to_owned(),
+        Rc::new(DiagramDrawingResource {
+          path: related.path(package).map(str::to_string),
+          drawing: related.root_element(package)?.clone(),
+          image_resources: related_images(package, related.part()).collect(),
+        }),
+      );
+    }
     for related in part.related_parts_of_type::<_, DiagramDataPart>(package) {
       let mut images = HashMap::new();
       for (id, image) in related_images(package, related.part()) {
         self.image_resources.insert(id.clone(), image.clone());
         images.insert(id, image);
       }
+      let model = related.root_element(package)?;
+      let drawing =
+        DiagramDataResource::drawing_ids(model).find_map(|id| drawings.get(id).cloned());
       self.diagram_data_resources.insert(
         related.relationship_id().to_owned(),
         DiagramDataResource {
           path: related.path(package).map(str::to_string),
-          model: related.root_element(package)?.clone(),
+          model: model.clone(),
+          drawing,
           image_resources: images,
         },
       );
@@ -1153,16 +1185,6 @@ impl SlidePersist {
         },
       );
     }
-    for related in part.related_parts_of_type::<_, DiagramPersistLayoutPart>(package) {
-      self.diagram_drawing_resources.insert(
-        related.relationship_id().to_owned(),
-        DiagramDrawingResource {
-          path: related.path(package).map(str::to_string),
-          drawing: related.root_element(package)?.clone(),
-          image_resources: related_images(package, related.part()).collect(),
-        },
-      );
-    }
     for related_part in part.related_parts_of_type::<_, EmbeddedObjectPart>(package) {
       let relationship_id = related_part.relationship_id().to_string();
       if let Some(resource) = binary_resource(package, related_part.part()) {
@@ -1190,7 +1212,6 @@ impl SlidePersist {
     self.diagram_layout_resources = reference.diagram_layout_resources.clone();
     self.diagram_style_resources = reference.diagram_style_resources.clone();
     self.diagram_color_resources = reference.diagram_color_resources.clone();
-    self.diagram_drawing_resources = reference.diagram_drawing_resources.clone();
     self.embedded_object_resources = reference.embedded_object_resources.clone();
     self.embedded_package_resources = reference.embedded_package_resources.clone();
     self.media_resources = reference.media_resources.clone();
@@ -1288,7 +1309,7 @@ impl SlidePersist {
           shape.flip_v = flip
             .split_whitespace()
             .any(|value| value.eq_ignore_ascii_case("y"));
-          shape.legacy_vml_geometry = Some(geometry);
+          shape.legacy_geometry = Some(geometry);
           if diagram_ink {
             // PowerPoint prints an ink-bearing diagram member's VML centerline
             // with a black device hairline, independent of the pen or frame size.
@@ -1845,7 +1866,7 @@ fn attach_vml_ole_preview(
 fn vml_preview_geometry(
   model: &crate::xlsx::object_resources::VmlShapeModel,
   (left, top, width, height): (f32, f32, f32, f32),
-) -> Option<LegacyVmlGeometry> {
+) -> Option<LegacyGeometry> {
   use crate::xlsx::object_resources::VmlShapeKind;
   let preset = match model.kind {
     VmlShapeKind::Rectangle => Some(a::ShapeTypeValues::Rectangle),
@@ -1858,7 +1879,7 @@ fn vml_preview_geometry(
     && let Some(group) = &model.diagram_group
     && let Some((x, y, _, _)) = vml_absolute_rectangle(group.style.as_deref())
   {
-    return Some(LegacyVmlGeometry::DiagramPrimitive {
+    return Some(LegacyGeometry::DiagramPrimitive {
       preset: Box::new(if preset == a::ShapeTypeValues::RoundRectangle {
         crate::docx::vml_round_rectangle_preset(model.arc_size.as_deref())
       } else {
@@ -1871,7 +1892,7 @@ fn vml_preview_geometry(
     });
   }
   use ooxmlsdk::schemas::schemas_microsoft_com_office_office::ConnectorValues;
-  Some(LegacyVmlGeometry::Paths {
+  Some(LegacyGeometry::Paths {
     paths: crate::xlsx::vml_shape_drawing_paths(model, width, height)?,
     diagram_connector: model.diagram_group.is_some()
       && model.connector_type.unwrap_or_default() != ConnectorValues::None,

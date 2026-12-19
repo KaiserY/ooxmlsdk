@@ -47,44 +47,7 @@ pub(crate) enum LexOperator {
   Percent,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LexErrorValue {
-  Null,
-  Div0,
-  Value,
-  Ref,
-  Name,
-  Num,
-  NA,
-  GettingData,
-  Spill,
-  Calc,
-  Error,
-  NotImplemented,
-  CircularReference,
-  IllegalChar,
-  IllegalArgument,
-  IllegalParameter,
-  Pair,
-  PairExpected,
-  OperatorExpected,
-  VariableExpected,
-  Parameter,
-  CodeOverflow,
-  StringOverflow,
-  StackOverflow,
-  InvalidVariable,
-  InvalidOpcode,
-  InvalidStackValue,
-  InvalidToken,
-  NoConvergence,
-  NoAddin,
-  NoMacro,
-  NestedArray,
-  MatrixSize,
-  BadArrayContent,
-  LinkFormulaNeedingCheck,
-}
+pub(crate) use crate::FormulaErrorValue as LexErrorValue;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LexLogicalFunction {
@@ -555,6 +518,8 @@ fn formula_hash_error_literal(input: &str) -> Option<(&'static str, LexErrorValu
     Some(("#N/A", LexErrorValue::NA))
   } else if input.starts_with("#SPILL!") {
     Some(("#SPILL!", LexErrorValue::Spill))
+  } else if input.starts_with("#BLOCKED!") {
+    Some(("#BLOCKED!", LexErrorValue::Blocked))
   } else if input.starts_with("#CALC!") {
     Some(("#CALC!", LexErrorValue::Calc))
   } else if input.starts_with("#ERROR!") {

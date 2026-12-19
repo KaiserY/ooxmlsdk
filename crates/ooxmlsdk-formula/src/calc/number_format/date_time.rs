@@ -61,6 +61,20 @@ enum Part {
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
+pub(super) fn calendar_clock_ticks(serial: f64, precision: usize) -> i64 {
+  // Excel adds half a display unit to the full serial, then extracts
+  // successive clock fields. Reordering these steps changes boundary ties.
+  let scale = 10_i64.pow(precision as u32);
+  let rounded = serial + 0.5 / (SECONDS_PER_DAY * scale) as f64;
+  let day = rounded.floor();
+  let carry = (day - serial.floor()) as i64;
+  let hours = (rounded - day) * 24.0;
+  let minutes = hours.fract() * 60.0;
+  let seconds = minutes.fract() * 60.0;
+  (carry * SECONDS_PER_DAY + hours as i64 * 3600 + minutes as i64 * 60) * scale
+    + (seconds * scale as f64) as i64
+}
+
 struct DateTimePicture {
   parts: Vec<Part>,
   locale: Option<Locale>,
@@ -248,7 +262,11 @@ impl DateTimePicture {
       .unwrap_or(0);
     let scale = 10_i64.pow(precision as u32);
     let raw_seconds = time * SECONDS_PER_DAY as f64;
-    let ticks = rounded_clock_ticks(raw_seconds, precision);
+    let ticks = if elapsed || signed_calendar {
+      rounded_clock_ticks(raw_seconds, precision)
+    } else {
+      calendar_clock_ticks(serial_value, precision)
+    };
     let seconds = ticks / scale;
     let fraction = ticks % scale;
     let first_day = if elapsed { 0 } else { day as i64 };

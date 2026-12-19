@@ -1,4 +1,4 @@
-//! Device enclosures of positioned and inline VML groups.
+//! Device enclosures of VML groups and pseudo-inline OfficeArt shapes.
 
 use super::*;
 
@@ -168,14 +168,45 @@ fn positioned_group_outsets(
   width_pt: f32,
   height_pt: f32,
 ) -> Option<[f32; 4]> {
-  let mut outsets = [0.0_f32; 4];
-  for item in children {
+  let children = children.iter().map(|item| {
     let InlineItem::Shape(shape) = item else {
       return None;
     };
     let ImagePlacement::Floating(_) = shape.placement else {
       return None;
     };
+    Some((shape, child_offset(shape, root, width_pt, height_pt)))
+  });
+  device_outsets(
+    children,
+    (style.horizontal_offset_pt, style.vertical_offset_pt),
+    (width_pt, height_pt),
+    style.absolute_position,
+  )
+}
+
+/// A pseudo-inline OfficeArt freeform has a single child at the origin.
+/// Its line frame must include the stroke and any controls outside the SPA.
+pub(super) fn inline_shape_outsets(shape: &InlineShape) -> Option<[f32; 4]> {
+  device_outsets(
+    std::iter::once(Some((shape, (0.0, 0.0)))),
+    (0.0, 0.0),
+    (shape.width_pt, shape.height_pt),
+    false,
+  )
+}
+
+type PositionedShape<'a> = (&'a InlineShape, (f32, f32));
+
+fn device_outsets<'a>(
+  children: impl Iterator<Item = Option<PositionedShape<'a>>>,
+  (origin_x, origin_y): (f32, f32),
+  (width_pt, height_pt): (f32, f32),
+  absolute_position: bool,
+) -> Option<[f32; 4]> {
+  let mut outsets = [0.0_f32; 4];
+  for child in children {
+    let (shape, (x, y)) = child?;
     if shape.rotation_deg != 0.0
       || shape.effects.is_some()
       || shape.static3d.is_some()
@@ -184,26 +215,28 @@ fn positioned_group_outsets(
       || shape.text_box_resizes_to_fit
       || shape.text_warp.is_some()
       || shape.fill_image.is_some()
-      || shape
-        .stroke_override
-        .as_ref()
-        .is_some_and(|stroke| stroke.head_end.is_some() || stroke.tail_end.is_some())
+      || (!matches!(shape.placement, ImagePlacement::Inline)
+        && shape
+          .stroke_override
+          .as_ref()
+          .is_some_and(|stroke| stroke.head_end.is_some() || stroke.tail_end.is_some()))
     {
       return None;
     }
     let pen = shape.stroke.map_or(0.0, |stroke| {
       stroke.width_pt.max(units::POINTS_PER_CSS_PIXEL)
     });
-    let (x, y) = child_offset(shape, root, width_pt, height_pt);
+    let inline = matches!(shape.placement, ImagePlacement::Inline);
     let grid = f64::from(units::POINTS_PER_CSS_PIXEL);
     let transform = Affine::scale(1.0 / grid)
-      * Affine::translate((
-        f64::from(style.horizontal_offset_pt + x),
-        f64::from(style.vertical_offset_pt + y),
-      ));
+      * Affine::translate((f64::from(origin_x + x), f64::from(origin_y + y)));
     let mut include = |bounds: kurbo::Rect, stroked: bool| {
       let axis = |near: f64, far: f64| {
-        let (near, far) = if stroked {
+        let (near, far) = if stroked && inline {
+          // A pseudo-inline path reserves the pixel containing the far
+          // stroke edge even when it falls exactly on a device boundary.
+          (near.floor(), far.floor() + 1.0)
+        } else if stroked {
           (near.floor(), far.ceil())
         } else {
           let near = near.round();
@@ -212,7 +245,7 @@ fn positioned_group_outsets(
           // pixel on each axis, even with both fill and stroke switched off.
           (
             near,
-            if style.absolute_position {
+            if absolute_position {
               far
             } else {
               far.max(near + 1.0)
@@ -223,8 +256,8 @@ fn positioned_group_outsets(
       };
       let (x0, x1) = axis(bounds.x0, bounds.x1);
       let (y0, y1) = axis(bounds.y0, bounds.y1);
-      let left = f64::from(style.horizontal_offset_pt);
-      let top = f64::from(style.vertical_offset_pt);
+      let left = f64::from(origin_x);
+      let top = f64::from(origin_y);
       for (extent, candidate) in outsets.iter_mut().zip([
         left - x0,
         top - y0,
@@ -237,6 +270,14 @@ fn positioned_group_outsets(
     // Curves and mitered joins can extend beyond the authored rectangle.
     if let InlineShapeGeometry::Path { paths, .. } = &shape.geometry {
       for path in paths {
+        if inline
+          && path
+            .commands
+            .iter()
+            .all(|cmd| matches!(cmd, common::PathCommand::MoveTo(_)))
+        {
+          continue;
+        }
         let path_geometry = BezPath::from_vec(common::drawingml_geometry::mapped_path_elements(
           &path.commands,
           common::drawingml_geometry::kurbo_point,
@@ -260,10 +301,18 @@ fn positioned_group_outsets(
           path_geometry.control_box()
         };
         include(bounds, path.stroke && pen > 0.0);
+        if inline
+          && path.stroke
+          && let Some(stroke) = shape.stroke_override.as_deref()
+          && let Some(markers) =
+            common::drawingml_stroke::inline_marker_bounds(&path.commands, stroke)
+        {
+          include(transform.transform_rect_bbox(markers), true);
+        }
       }
       continue;
     }
-    if pen == 0.0 && !style.absolute_position {
+    if pen == 0.0 && !absolute_position {
       let rect = kurbo::Rect::new(
         0.0,
         0.0,
@@ -273,9 +322,8 @@ fn positioned_group_outsets(
       include(transform.transform_rect_bbox(rect), false);
       continue;
     }
-    let (left, right) =
-      vml_device_axis_outsets(style.horizontal_offset_pt + x, shape.width_pt, pen);
-    let (top, bottom) = vml_device_axis_outsets(style.vertical_offset_pt + y, shape.height_pt, pen);
+    let (left, right) = vml_device_axis_outsets(origin_x + x, shape.width_pt, pen);
+    let (top, bottom) = vml_device_axis_outsets(origin_y + y, shape.height_pt, pen);
     for (extent, candidate) in outsets.iter_mut().zip([
       left - x,
       top - y,

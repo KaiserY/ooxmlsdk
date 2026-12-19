@@ -19,13 +19,14 @@ mod diagram_font_fit;
 mod diagram_scene;
 mod emf_plus_picture;
 pub(super) use diagram_font_fit::diagram_label_fit;
+mod anchor_offset;
 mod eq_array;
 mod footnote_columns;
 mod footnote_follow;
 mod legacy_equation;
 mod legacy_picture_nonoverlap;
 mod legacy_square_wrap;
-mod nonwrapping_anchor;
+mod office_art_extrusion;
 mod page_border_art;
 mod page_border_bands;
 mod page_border_shadow;
@@ -97,14 +98,15 @@ use crate::docx::{
   ImageWrapSide, InlineChart, InlineChartUserShapeAnchor, InlineDrawingGroup,
   InlineHorizontalRuleAlignment, InlineHorizontalRuleWidth, InlineItem, InlineShape,
   InlineShapeGeometry, InlineShapeImageFill, InlineShapeImageFillMode, LegacyTextRelief,
-  LineBreakClear, LineHeightRule, LineNumbering, NoteNumberingSpec, NoteSeparatorMark,
-  PRESERVED_WORD_TEXT_TAB, PageBorderArt, PageBorderDisplay, PageBottomHyphenation, PageSetup,
-  ParagraphAlignment, ParagraphBordersModel, PositionalTab, PositionalTabBase, RgbColor,
-  RubyAlignment, RubyInline, SectionBreakKind, SectionColumns, ShadingPaint, TabLeader, TabStop,
-  TabStopAlignment, Table, TableAlignment, TableBordersModel, TableCell, TableCellSpacing,
-  TableCellVerticalAlignment, TableLayoutMode, TableRow, TextBoxVerticalAlignment,
-  TextBoxWritingMode, TextRun, TextStyle, VerticalImageAlignment, VerticalImageReference,
-  VerticalTextFlow, paragraph_is_effectively_empty,
+  LineBreakClear, LineHeightRule, LineNumbering, NoteNumberingSpec,
+  NoteReferenceKind as PageNoteKind, NoteSeparatorMark, PRESERVED_WORD_TEXT_TAB, PageBorderArt,
+  PageBorderDisplay, PageBottomHyphenation, PageSetup, ParagraphAlignment, ParagraphBordersModel,
+  PositionalTab, PositionalTabBase, RgbColor, RubyAlignment, RubyInline, SectionBreakKind,
+  SectionColumns, ShadingPaint, TabLeader, TabStop, TabStopAlignment, Table, TableAlignment,
+  TableBordersModel, TableCell, TableCellSpacing, TableCellVerticalAlignment, TableLayoutMode,
+  TableRow, TextBoxVerticalAlignment, TextBoxWritingMode, TextRun, TextStyle,
+  VerticalImageAlignment, VerticalImageReference, VerticalTextFlow, page_note_link_parts,
+  paragraph_is_effectively_empty,
 };
 use crate::error::Result;
 use crate::fonts::{
@@ -329,6 +331,71 @@ fn inline_text_height(style: &TextStyle, text_metrics: &mut TextMetrics) -> f32 
     .max(style.line_height_override_pt.unwrap_or_default())
 }
 
+#[derive(Clone, Copy)]
+struct FormControlMetrics {
+  width_pt: f32,
+  ascent_pt: f32,
+  descent_pt: f32,
+}
+
+impl FormControlMetrics {
+  fn measure(control: &crate::docx::LegacyFormControl, text_metrics: &mut TextMetrics) -> Self {
+    let style = &control.style;
+    let height = inline_text_height(style, text_metrics);
+    let ascent = if style.use_windows_font_metrics {
+      text_metrics
+        .line_vertical_metrics(style)
+        .directwrite_baseline_offset_pt
+    } else {
+      text_metrics.baseline_offset_in_line(style, height)
+    };
+    match control.kind {
+      crate::docx::LegacyFormControlKind::CheckBox(_) => Self {
+        width_pt: height,
+        ascent_pt: ascent,
+        descent_pt: height - ascent,
+      },
+      crate::docx::LegacyFormControlKind::EmptyDropDown => {
+        // Empty Word dropdowns reserve a five-em field with no printed glyphs.
+        // Native 6–36pt controls give these minimum extents about the baseline.
+        // The surrounding line can still supply a taller ascent or descent.
+        let em = style.font_size_pt;
+        Self {
+          width_pt: 5.0 * em,
+          ascent_pt: ascent.max(0.967 * em),
+          descent_pt: (height - ascent).max(0.386 * em),
+        }
+      }
+    }
+  }
+
+  fn include(self, line: &mut WordLineTextExtents) -> f32 {
+    let height = self.ascent_pt + self.descent_pt;
+    line.ascent_pt = line.ascent_pt.max(self.ascent_pt);
+    line.descent_pt = line.descent_pt.max(self.descent_pt);
+    line.line_spacing_height_pt = line.line_spacing_height_pt.max(height);
+    line.has_text = true;
+    line.has_non_text_extents = true;
+    height
+  }
+}
+
+fn horizontal_text_cell_height(
+  style: &TextStyle,
+  metrics: crate::text_metrics::TextVerticalMetrics,
+) -> f32 {
+  // The horizontal Word line cell retains the larger of the Windows
+  // ascent + descent and the complete hhea line, including its gap.
+  // GDI TEXTMETRIC and Word's face/weight controls distinguish the two.
+  if style.wordprocessingml_font_slots && style.use_windows_font_metrics {
+    metrics
+      .line_height_pt()
+      .max(metrics.windows_line_height_pt())
+  } else {
+    metrics.line_height_pt()
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct WordLineTextExtents {
   ascent_pt: f32,
@@ -348,7 +415,7 @@ struct WordLineTextExtents {
   has_blank_line_metrics: bool,
   has_intrinsic_leading_above: bool,
   has_rotated_run: bool,
-  has_legacy_equation: bool,
+  has_non_text_extents: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -443,7 +510,7 @@ impl WordLineTextExtents {
     self.has_text |= other.has_text;
     self.has_intrinsic_leading_above |= other.has_intrinsic_leading_above;
     self.has_spacing_excluded_portion = true;
-    self.has_legacy_equation |= other.has_legacy_equation;
+    self.has_non_text_extents |= other.has_non_text_extents;
   }
 
   fn include_ignored_blank(&mut self, portion: TextPortion<'_>, text_metrics: &mut TextMetrics) {
@@ -547,19 +614,10 @@ impl WordLineTextExtents {
         effective_font_size_pt(style, None),
         metrics.windows_line_height_pt(),
       )
-    } else if style.wordprocessingml_font_slots && style.use_windows_font_metrics {
-      // Word's horizontal line cell includes the complete Windows ascent
-      // and descent when that cell exceeds hhea's total. GDI TEXTMETRIC and
-      // native face/size/spacing controls distinguish this internal leading
-      // from the external gap. Retain a larger hhea total, the existing
-      // Windows baseline, and the separate vertical-text frame policy.
-      metrics
-        .line_height_pt()
-        .max(metrics.windows_line_height_pt())
     } else {
-      metrics.line_height_pt()
+      horizontal_text_cell_height(style, metrics)
     };
-    let border = text_run_borders::inset(style.word_run_border.flatten());
+    let border = paragraph_border_layout_extent(style.word_run_border.flatten());
     self.ascent_pt = self
       .ascent_pt
       .max((default_baseline_pt + line_shift_pt + border).max(0.0));
@@ -734,7 +792,7 @@ fn paragraph_base_line_style(paragraph: &crate::docx::Paragraph) -> TextStyle {
 
     InlineItem::LegacyEquation(equation) => Some(equation.style.clone()),
     InlineItem::TwoLines(combined) => combined.runs.first().map(|run| run.style.clone()),
-    InlineItem::LegacyFormCheckBox(check_box) => Some(check_box.style.clone()),
+    InlineItem::LegacyFormControl(control) => Some(control.style.clone()),
     InlineItem::Image(_)
     | InlineItem::Shape(_)
     | InlineItem::DrawingGroupStart(_)
@@ -1105,6 +1163,16 @@ fn paragraph_single_line_height(
     // compatibility branch for note portions does not affect the font box.
     extents.include_mixed_vertical(TextPortion::new(style, text), 0, text_metrics);
     return extents.height_pt();
+  }
+  if paragraph.inlines.is_empty() {
+    // A bare paragraph mark is a font portion of its own. Word's 10/12 pt
+    // Book Antiqua controls use the Windows cell for regular marks and the
+    // hhea cell for bold marks. Keep object-only lines on their own strut.
+    return horizontal_text_cell_height(
+      base_line_style,
+      text_metrics.line_vertical_metrics(base_line_style),
+    )
+    .max(base_line_style.line_height_override_pt.unwrap_or_default());
   }
   let visible_text_height =
     paragraph
@@ -1715,16 +1783,17 @@ fn word_auto_line_height(style: &TextStyle) -> f32 {
 }
 
 fn auto_line_height_is_text_owned(paragraph: &crate::docx::Paragraph, flow: FlowContext) -> bool {
+  let mixed_cell = table_cell_uses_mixed_auto_metrics(paragraph, flow);
   matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
     // Ordinary footnote/endnote lines have the same run-owned auto spacing
     // as body lines. A larger reference on the first line must not become
     // a minimum for every continuation line in the note's reserved height.
     && (paragraph.format.drawingml_diagram_story
       || matches!(flow.text_segmentation, TextSegmentation::Body | TextSegmentation::Notes)
-      // A mixed-size ordinary cell has the same per-line ownership. Its
+      // A cell with mixed sizes or positions has the same per-line ownership. Its
       // separately retained baseline reference keeps shrinking continuation
       // boxes from changing the paragraph's source coordinate system.
-      || table_cell_uses_natural_mixed_text_metrics(paragraph, flow))
+      || mixed_cell)
     && !flow.inside_paragraph_frame
     && !paragraph.format.wordprocessing_shape_story
     && !paragraph.format.word_text_frame_story
@@ -1743,6 +1812,10 @@ fn auto_line_height_is_text_owned(paragraph: &crate::docx::Paragraph, flow: Flow
       // modes, and independent East Asian font slots. A break's own empty
       // line and non-text frame minima keep their separate consumers.
       InlineItem::Text(run) => run.style.line_height_override_pt.is_none(),
+      // The image contributes to its own physical line. A following line
+      // of smaller type keeps the same run-owned height as in a text cell.
+      InlineItem::Image(image) => mixed_cell && ordinary_inline_picture(image),
+      InlineItem::LegacyFormControl(_) => mixed_cell,
       InlineItem::BookmarkStart(_) | InlineItem::SequenceCounter(_)
       | InlineItem::FormWidgetStart(_)
       | InlineItem::FormWidgetEnd(_)
@@ -1814,10 +1887,7 @@ fn include_text_height(
     // A number can contribute an independent, unscaled ascent, but its
     // body's text box still uses the authored auto multiple. The first-line
     // NumberingLineMetrics branch above already owns that combined box.
-    paragraph
-      .format
-      .line_height_pt
-      .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
+    auto_text_line_multiple(paragraph)
   } else {
     proportional_auto_text_line_spacing_multiple(paragraph, flow)
   };
@@ -1870,6 +1940,15 @@ fn proportional_auto_line_spacing_gap_below(
   (base_line_height - natural_line_height).max(0.0)
 }
 
+fn auto_text_line_multiple(paragraph: &crate::docx::Paragraph) -> Option<f32> {
+  // MS-DOC LSPD permits a zero multiple. Word paints each physical line
+  // at the same origin and advances to the next paragraph without a gap.
+  paragraph
+    .format
+    .line_height_pt
+    .filter(|multiple| multiple.is_finite() && *multiple >= 0.0)
+}
+
 fn proportional_auto_text_line_spacing_multiple(
   paragraph: &crate::docx::Paragraph,
   flow: FlowContext,
@@ -1880,10 +1959,7 @@ fn proportional_auto_text_line_spacing_multiple(
   {
     return None;
   }
-  paragraph
-    .format
-    .line_height_pt
-    .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
+  auto_text_line_multiple(paragraph)
 }
 
 fn proportional_auto_baseline_uses_text_line_spacing(
@@ -1912,12 +1988,44 @@ fn paragraph_line_spacing_base_covers_line_height(paragraph: &crate::docx::Parag
 struct CharacterPictureSpacing {
   grid_pitch_pt: Option<f32>,
   rule: CharacterPictureLineRule,
+  has_body_picf: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum CharacterPictureLineRule {
   Auto(f32),
   AtLeast(f32),
+}
+
+fn ordinary_inline_picture(image: &crate::docx::InlineImage) -> bool {
+  image.placement == crate::docx::ImagePlacement::Inline
+    && image.line_box == crate::docx::InlineImageLineBox::CharacterLike
+    && image.inline_baseline_gap_pt.is_none()
+}
+
+fn inline_picf_bitmap(image: &crate::docx::InlineImage) -> bool {
+  image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordInlinePicfBitmap
+    && ordinary_inline_picture(image)
+}
+
+fn body_picf(image: &crate::docx::InlineImage, flow: FlowContext) -> bool {
+  flow.compatibility_mode == 11
+    && flow.text_segmentation == TextSegmentation::Body
+    && image.picture_paint_size_pt.is_some()
+    && ordinary_inline_picture(image)
+}
+
+fn has_inline_shape_frame(shape: &InlineShape) -> bool {
+  matches!(shape.placement, crate::docx::ImagePlacement::Inline)
+    && shape
+      .inline_frame_size_pt
+      .is_some_and(|(width, height)| width > 0.0 && height > 0.0)
+}
+
+fn independent_word_text_frame(paragraph: &crate::docx::Paragraph, flow: FlowContext) -> bool {
+  paragraph.format.word_text_frame_story
+    && flow.text_segmentation == TextSegmentation::TableCell
+    && flow.layout_cell_bounds.is_none()
 }
 
 fn character_picture_spacing(
@@ -1936,18 +2044,43 @@ fn character_picture_spacing(
       )
     })
     .flatten();
-  let has_positioned_picture = paragraph.inlines.iter().any(|inline| {
-    matches!(inline, InlineItem::Image(image)
-      if image.placement == crate::docx::ImagePlacement::Inline
-        && image.line_box == crate::docx::InlineImageLineBox::LegacyImageRunPosition)
-  });
+  let mut has_positioned_picture = false;
+  let mut has_inline_picture = false;
+  let mut has_inline_frame = false;
+  let mut has_picf = false;
+  for inline in &paragraph.inlines {
+    if let InlineItem::Image(image) = inline
+      && image.placement == crate::docx::ImagePlacement::Inline
+    {
+      has_inline_picture = true;
+      has_picf |= body_picf(image, flow);
+      if image.line_box == crate::docx::InlineImageLineBox::LegacyImageRunPosition {
+        has_positioned_picture = true;
+        break;
+      }
+    } else if matches!(inline, InlineItem::Shape(shape) if has_inline_shape_frame(shape)) {
+      has_inline_frame = true;
+    }
+  }
+  if !has_inline_picture && !has_inline_frame {
+    return None;
+  }
   let ordinary_body = flow.text_segmentation == TextSegmentation::Body;
   let ordinary_cell =
     flow.text_segmentation == TextSegmentation::TableCell && flow.horizontal_table_cell;
+  let mixed_cell =
+    ordinary_cell && grid_pitch_pt.is_none() && table_cell_uses_mixed_auto_metrics(paragraph, flow);
+  // The local cursor in a legacy textbox starts at the line top. Its
+  // positioned previews and text share the same ascent as a body line,
+  // even though the frame uses TableCell segmentation for wrapping.
+  let positioned_frame = has_positioned_picture && independent_word_text_frame(paragraph, flow);
+  // On a single-spaced PICF line the image owns the ascent and adjacent
+  // text supplies the descent. Keep their shared baseline through paint.
+  let resolve_single_spacing = has_positioned_picture || mixed_cell || has_picf || has_inline_frame;
   let rule = match paragraph.format.line_height_rule {
     LineHeightRule::Auto => {
       let multiple = paragraph.format.line_height_pt.unwrap_or(1.0);
-      if !multiple.is_finite() || !(multiple > 1.0 || (has_positioned_picture && multiple == 1.0)) {
+      if !multiple.is_finite() || !(multiple > 1.0 || (resolve_single_spacing && multiple == 1.0)) {
         return None;
       }
       CharacterPictureLineRule::Auto(multiple)
@@ -1957,14 +2090,14 @@ fn character_picture_spacing(
     }
     _ => return None,
   };
-  if !(ordinary_body || ordinary_cell)
-    || ((ordinary_cell || grid_pitch_pt.is_some()) && !has_positioned_picture)
+  if !(ordinary_body || ordinary_cell || positioned_frame)
+    || ((ordinary_cell || grid_pitch_pt.is_some()) && !resolve_single_spacing)
     || flow.inside_paragraph_frame
     || (paragraph.list_label.is_some() && !matches!(rule, CharacterPictureLineRule::AtLeast(_)))
     || paragraph.list_label_image.is_some()
     || paragraph.format.office_recovered_line_height
     || paragraph.format.wordprocessing_shape_story
-    || paragraph.format.word_text_frame_story
+    || (paragraph.format.word_text_frame_story && !positioned_frame)
     || paragraph.format.wordprocessing_group_shape_story
     || (!ordinary_cell
       && !paragraph.inlines.iter().any(
@@ -1973,24 +2106,22 @@ fn character_picture_spacing(
   {
     return None;
   }
-  let mut has_picture = false;
   let supported = paragraph.inlines.iter().all(|inline| {
     if let InlineItem::Image(image) = inline
       && image.placement == crate::docx::ImagePlacement::Inline
     {
-      let character_picture = (image.picture_frame_clips_image
-        && image.line_box == crate::docx::InlineImageLineBox::CharacterLike
-        && image.inline_baseline_gap_pt.is_none())
-        || image.line_box == crate::docx::InlineImageLineBox::LegacyImageRunPosition;
-      has_picture |= character_picture;
-      character_picture
+      ((image.picture_frame_clips_image || mixed_cell) && ordinary_inline_picture(image))
+        || body_picf(image, flow)
+        || image.line_box == crate::docx::InlineImageLineBox::LegacyImageRunPosition
     } else {
-      inline.leaves_host_line_metrics_text_owned()
+      matches!(inline, InlineItem::Shape(shape) if has_inline_shape_frame(shape))
+        || inline.leaves_host_line_metrics_text_owned()
     }
   });
-  (supported && has_picture).then_some(CharacterPictureSpacing {
+  supported.then_some(CharacterPictureSpacing {
     grid_pitch_pt,
     rule,
+    has_body_picf: has_picf,
   })
 }
 
@@ -2254,13 +2385,9 @@ fn include_numbering_label_height(
   let numbering_height = if paragraph.format.numbering_level_font_size_set {
     numbering_portion_height
   } else {
-    paragraph
-      .format
-      .line_height_pt
-      .filter(|multiple| multiple.is_finite() && *multiple > 0.0)
-      .map_or(numbering_portion_height, |multiple| {
-        numbering_portion_height * multiple
-      })
+    auto_text_line_multiple(paragraph).map_or(numbering_portion_height, |multiple| {
+      numbering_portion_height * multiple
+    })
   };
   resolved_height.max(numbering_height)
 }
@@ -2556,7 +2683,25 @@ fn ltr_numbering_body_left(
     // between the number and paragraph text. It does not align that
     // text to the level's hanging-indent stop: tdf95495's "A.1 " ends
     // before the stop, and Word continues immediately after the space.
-    label_end + text_metrics.measure_text(" ", label_style)
+    // Binary LVL ixchFollow is a separate space in the high ANSI face,
+    // even when Word uses an East Asian ASCII face for the number itself.
+    let mut suffix;
+    let style = if label_style.wordprocessing_legacy_font_measurement.is_some()
+      && label_style.high_ansi_font_family.is_some()
+      && label_style.high_ansi_font_family != label_style.font_family
+    {
+      suffix = label_style.clone();
+      suffix
+        .font_family
+        .clone_from(&label_style.high_ansi_font_family);
+      suffix
+        .fallback_font_family
+        .clone_from(&label_style.high_ansi_fallback_font_family);
+      &suffix
+    } else {
+      label_style
+    };
+    label_end + text_metrics.measure_text(" ", style)
   } else if label_follow.is_none() {
     // w:suff="nothing" continues directly after the number, even while
     // that number still fits inside the reserved hanging-indent area.
@@ -2782,7 +2927,7 @@ fn inline_drawing_line_height_for_portion(
   paragraph: &crate::docx::Paragraph,
   text_frame: TextFrame,
   text_metrics: &mut TextMetrics,
-  body_chart: bool,
+  use_windows_descent: bool,
 ) -> f32 {
   if matches!(text_frame.line_height_rule, LineHeightRule::Exact) {
     return portion_height_pt;
@@ -2798,7 +2943,10 @@ fn inline_drawing_line_height_for_portion(
         .unwrap_or(text_frame.base_line_height),
     );
   }
-  if legacy_inline_object_owns_line_box(paragraph, text_frame) || text_frame.picture_only_cell {
+  if legacy_inline_object_owns_line_box(paragraph, text_frame)
+    || text_frame.picture_only_cell
+    || text_frame.single_picture_line_minimum_pt.is_some()
+  {
     // Writer's SwTextFormatter::InsertPortion() implements
     // MS_WORD_COMP_MIN_LINE_HEIGHT_BY_FLY through compatibility mode 14 by
     // replacing both line ascent and height with the last as-character
@@ -2832,13 +2980,14 @@ fn inline_drawing_line_height_for_portion(
   // SwLineLayout::MaxAscentDescent(), keeping fly-content ascent/descent and
   // ordinary text descent as independent maxima.
   let strut = inline_drawing_text_strut(paragraph, text_metrics);
-  let descent = if body_chart && matches!(text_frame.line_height_rule, LineHeightRule::Auto) {
-    // Mixed text/chart lines use the Windows cell descent. Calibri at
-    // 10.5 pt contributes 550/2048 em below the chart baseline in Word.
-    (strut.windows_line_height_pt - strut.baseline_offset_pt).max(0.0)
-  } else {
-    strut.descent_pt
-  };
+  let descent =
+    if use_windows_descent && matches!(text_frame.line_height_rule, LineHeightRule::Auto) {
+      // A mixed picture or chart line uses the Windows cell's descent below
+      // its shared baseline. The typographic descent can differ for Calibri.
+      (strut.windows_line_height_pt - strut.baseline_offset_pt).max(0.0)
+    } else {
+      strut.descent_pt
+    };
   portion_height_pt + descent
 }
 
@@ -2907,7 +3056,7 @@ fn inline_image_line_height(
   text_metrics: &mut TextMetrics,
 ) -> f32 {
   if let Some(minimum) = text_frame.single_picture_line_minimum_pt {
-    // A single ordinary body picture owns the tall line's complete frame.
+    // A single ordinary picture owns the tall line's complete frame.
     // Word's 6/10/24pt mark controls retain the same following baseline in
     // modes12/15, for both EMF and PNG. The mark supplies a minimum for
     // short pictures and a proportional spacing basis, not an extra descent
@@ -2995,11 +3144,18 @@ fn inline_image_line_height(
     );
   }
   if metrics.content_bottom_gap_pt >= 0.0 || metrics.drawingml_character_picture {
-    return inline_drawing_line_height(
+    let portion_height = inline_drawing_portion_line_height(
       metrics.frame_height_pt,
       paragraph,
       text_frame,
       text_metrics,
+    );
+    return inline_drawing_line_height_for_portion(
+      portion_height,
+      paragraph,
+      text_frame,
+      text_metrics,
+      metrics.line_box == crate::docx::InlineImageLineBox::CharacterLike,
     );
   }
   if matches!(text_frame.line_height_rule, LineHeightRule::Exact) {
@@ -3296,7 +3452,15 @@ fn soft_break_after_inline_object_height(
     TextPortion::new(style, "\n"),
     text_metrics,
   );
-  Some(object.height_pt.max(break_height) + gap_below_pt)
+  // A manual break contributes its own minimum, but it must not replace
+  // the snapped picture advance with the raw picture height in a grid cell.
+  let height = object.height_pt.max(break_height);
+  let height = if flow.text_segmentation == TextSegmentation::TableCell {
+    inline_object_line_metrics_for_flow(height, paragraph, flow).height_pt
+  } else {
+    height
+  };
+  Some(height + gap_below_pt)
 }
 
 fn nonfinal_inline_object_only_line_height(
@@ -3353,7 +3517,10 @@ fn nonfinal_inline_object_only_line_height(
   // portion. That rule is about the current physical line, not the complete
   // paragraph. It also runs after the ordinary font/grid minimum has been
   // established, so the following-line grid floor must not restore it.
-  let bypass_grid = legacy_line_has_only_inline_drawing && !object.has_grid_diagram;
+  let bypass_grid = legacy_line_has_only_inline_drawing
+    && !object.has_grid_diagram
+    && !(flow.text_segmentation == TextSegmentation::TableCell
+      && line_text_extents.has_explicit_line_break);
   let object_height_pt = if bypass_grid {
     object.height_pt
   } else {
@@ -3452,7 +3619,11 @@ fn character_picture_line_height(
 ) -> Option<CharacterPictureLineHeight> {
   if let Some(spacing) = frame.character_picture_spacing
     && object.height_pt > LAYOUT_EPSILON_PT
-    && (text.has_text || frame.table_cell_full_line_fit)
+    && (text.has_text || frame.table_cell_full_line_fit
+      // A tall PICF wrapped onto a line of its own has no text descent.
+      // The paragraph mark still supplies the minimum for a short picture.
+      || (is_final_line && spacing.has_body_picf && object.height_pt > frame.base_line_height
+        && matches!(spacing.rule, CharacterPictureLineRule::Auto(1.0))))
   {
     return Some(spacing.line(object, text).0);
   }
@@ -3952,6 +4123,9 @@ fn paragraph_has_only_inline_drawing_content(paragraph: &crate::docx::Paragraph)
   let mut saw_drawing = false;
   for inline in &paragraph.inlines {
     match inline {
+      // A leading break belongs to the preceding page or column. Its
+      // follow still consists entirely of the inline drawing.
+      InlineItem::PageBreak | InlineItem::ColumnBreak if !saw_drawing => {}
       InlineItem::Image(image) => {
         saw_drawing |= matches!(image.placement, crate::docx::ImagePlacement::Inline);
       }
@@ -3979,7 +4153,7 @@ fn paragraph_has_only_inline_drawing_content(paragraph: &crate::docx::Paragraph)
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::PageBreak
       | InlineItem::ColumnBreak => return false,
     }
@@ -4238,16 +4412,52 @@ fn table_cell_picture_only_paragraph(paragraph: &crate::docx::Paragraph) -> bool
     })
 }
 
-fn cell_owned_drawingml_object(placement: FloatingImagePlacement, flow: FlowContext) -> bool {
+fn retains_wrapped_anchor_mark(inline: &InlineItem, flow: FlowContext) -> bool {
+  let (placement, image) = match inline {
+    InlineItem::Image(image) => (image.placement, Some(image)),
+    InlineItem::Shape(shape) => (shape.placement, None),
+    _ => return false,
+  };
+  let crate::docx::ImagePlacement::Floating(placement) = placement else {
+    return false;
+  };
+  // A top/bottom OfficeArt body anchor keeps its paragraph mark below
+  // the drawing. Word gives pictures, shapes and lines the same mark.
+  if placement.wrap == ImageWrapMode::TopBottom
+    && placement.paint_order.is_office_art()
+    && flow.text_segmentation == TextSegmentation::Body
+  {
+    return true;
+  }
+  let Some(image) = image else { return false };
+  match placement.wrap {
+    ImageWrapMode::TopBottom => {
+      image.embedded_object || cell_owned_floating_object(placement, flow)
+    }
+    ImageWrapMode::Square => cell_owned_floating_object(placement, flow),
+    _ => false,
+  }
+}
+
+fn cell_owned_floating_object(placement: FloatingImagePlacement, flow: FlowContext) -> bool {
   flow.text_segmentation == TextSegmentation::TableCell
     && flow.horizontal_table_cell
     && !flow.inside_paragraph_frame
-    && !placement.behind_text
-    && placement.paint_order.is_drawing_ml()
+    && (placement.paint_order.is_drawing_ml() || placement.paint_order.is_office_art())
+    // FSPA wrapping on either paint layer contributes to cell height.
+    // This includes Through, even when the cell doesn't capture its edges.
+    && (!placement.behind_text
+      || (placement.paint_order.is_office_art()
+        && !matches!(placement.wrap, ImageWrapMode::Inline | ImageWrapMode::None)))
     && effective_layout_in_cell(placement, flow)
 }
 
-fn drawingml_square_wrap_exclusion(
+fn captures_cell_picture(placement: FloatingImagePlacement) -> bool {
+  matches!(placement.wrap, ImageWrapMode::Square | ImageWrapMode::Tight)
+    || (placement.paint_order.is_office_art() && placement.wrap == ImageWrapMode::TopBottom)
+}
+
+fn square_wrap_exclusion(
   mut exclusion: WrapExclusion,
   placement: FloatingImagePlacement,
   flow: FlowContext,
@@ -4256,10 +4466,11 @@ fn drawingml_square_wrap_exclusion(
 ) -> WrapExclusion {
   let body = flow.text_segmentation == TextSegmentation::Body
     && !flow.inside_paragraph_frame
-    && placement.paint_order.is_drawing_ml();
-  if (!body && !cell_owned_drawingml_object(placement, flow))
+    && (placement.paint_order.is_drawing_ml() || placement.paint_order.is_office_art());
+  if (!body && !cell_owned_floating_object(placement, flow))
     || placement.wrap != ImageWrapMode::Square
-    || placement.wrap_side != ImageWrapSide::BothSides
+    || (placement.wrap_side != ImageWrapSide::BothSides
+      && (body || !placement.paint_order.is_office_art()))
   {
     return exclusion;
   }
@@ -4277,7 +4488,8 @@ fn drawingml_square_wrap_exclusion(
   // Native body controls admit a360twip lane and reject359twips, for both
   // textboxes and ordinary shapes in modes12/14/15. Cells instead reject
   // 360twips and admit361twips. Preserve those separate boundaries and the
-  // physical object rectangle; Word's minimum is a text-wrap lane policy.
+  // physical object rectangle. In a binary table even Largest and a
+  // single requested side must leave a usable lane outside the picture frame.
   let unusable = |gap: f32| {
     let twips = (gap * units::TWIPS_PER_POINT).round();
     if body { twips < 360.0 } else { twips <= 360.0 }
@@ -4306,10 +4518,15 @@ fn single_picture_line_minimum(
   // paragraph-mark controls give a lone tall picture its precise height,
   // including in consecutive picture paragraphs. Actual cells and WPS text
   // frames retain their separate line metrics.
-  let legacy_textbox_story = paragraph.format.word_text_frame_story
-    && flow.text_segmentation == TextSegmentation::TableCell
-    && flow.layout_cell_bounds.is_none();
-  if (flow.text_segmentation != TextSegmentation::Body && !legacy_textbox_story)
+  let legacy_textbox_story = independent_word_text_frame(paragraph, flow);
+  let legacy_repeating_story = flow.compatibility_mode < 15
+    && matches!(
+      flow.text_segmentation,
+      TextSegmentation::RepeatingSlot | TextSegmentation::FooterSlot
+    );
+  if (flow.text_segmentation != TextSegmentation::Body
+    && !legacy_textbox_story
+    && !legacy_repeating_story)
     || !matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
   {
     return None;
@@ -4346,11 +4563,11 @@ fn single_picture_line_minimum(
       _ => return None,
     }
   }
-  // Native body controls retain the same following baseline with ordinary
+  // Native body and binary header controls retain the same advance with ordinary
   // spaces/tabs after the picture; NBSP and visible text retain text descent.
   // Floating anchors do not supply a character-like portion to this line
   // (ECMA-376 20.4.2.3), even when they share the picture's paragraph.
-  // A single ordinary picture shares its body line with the
+  // A single ordinary picture shares its line with the
   // paragraph mark. Word retains the font strut when the picture is shorter
   // and aligns the picture bottom with that strut's bottom. Native VML
   // pict/object controls share the DrawingML rule in modes12/15; clipping
@@ -4585,6 +4802,22 @@ fn line_real_height(
     return line_height.max(following_line_height_pt);
   }
   line_height
+}
+
+fn line_advance_after_suppression(
+  paragraph: &crate::docx::Paragraph,
+  height: f32,
+  suppressed: f32,
+) -> f32 {
+  // An explicit zero multiple consumes text without advancing the cursor.
+  // Keep any independent minimum from an object or document grid.
+  if paragraph.format.line_height_rule == LineHeightRule::Auto
+    && paragraph.format.line_height_pt == Some(0.0)
+  {
+    (height - suppressed).max(0.0)
+  } else {
+    (height - suppressed).max(LAYOUT_EPSILON_PT)
+  }
 }
 
 #[derive(Clone, Debug)]
@@ -4946,9 +5179,10 @@ pub(crate) struct LineBox {
 
 #[derive(Clone, Debug)]
 struct LineNumberBox {
-  item_start: usize,
+  item_end: usize,
   y_pt: f32,
   height_pt: f32,
+  baseline_pt: Option<f32>,
   wordprocessing_line_metrics: Option<common::WordprocessingLineMetrics>,
 }
 
@@ -4968,6 +5202,7 @@ pub(crate) struct Page {
   footnote_item_indices: Vec<usize>,
   footnote_column_owner: Option<usize>,
   footnote_column_plans: Vec<Rc<footnote_columns::Plan>>,
+  column_footnote_reservations: Option<Rc<footnote_columns::legacy::Reservations>>,
   prepared_column_footnotes: Option<Rc<footnote_columns::Plan>>,
   footnote_plans: Vec<FootnotePlan>,
   pending_footnote_follows: Vec<Rc<FootnotePage>>,
@@ -4984,6 +5219,7 @@ pub(crate) struct Page {
   cell_drawing_wraps: Vec<CellDrawingWrap>,
   ignored_cell_drawing_wraps: Vec<CellDrawingAnchor>,
   preseeded_backward_wrap: Option<PreseededBackwardWrap>,
+  office_art_anchor_delta_pt: f32,
   floating_table_bounds: Vec<FloatingTableBounds>,
   header_drawing_bounds: Vec<HeaderDrawingBounds>,
   repeating_wrap_exclusion_catalog: RepeatingWrapExclusionCatalog,
@@ -5249,14 +5485,7 @@ struct DynamicFieldAlignedTab {
   decimal_symbols: Option<crate::localization::OfficeNumberSeparators>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PdfTextSegmentation {
-  Line,
-  WordLine,
-  WordGlyphRun,
-  Portion,
-  AutomaticHyphen,
-}
+pub(crate) use crate::common::PdfTextSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WordShapeEffectTransport {
@@ -5648,6 +5877,15 @@ enum TextSegmentation {
 }
 
 impl TextSegmentation {
+  fn pdf_segmentation(self) -> PdfTextSegmentation {
+    match self {
+      Self::DrawingLayer => PdfTextSegmentation::Portion,
+      Self::Body | Self::RepeatingSlot | Self::FooterSlot | Self::TableCell | Self::Notes => {
+        PdfTextSegmentation::WordLine
+      }
+    }
+  }
+
   fn is_repeating_slot(self) -> bool {
     matches!(self, Self::RepeatingSlot | Self::FooterSlot)
   }
@@ -5713,6 +5951,61 @@ struct ResolvedTabStop {
   automatic: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TabMargin {
+  Line,
+  Frame(f32),
+  Legacy,
+  Positioned,
+}
+
+impl ResolvedTabStop {
+  fn positioned_margin(self, line_right: f32) -> TabMargin {
+    // A positional or mirrored center/right stop outside the line keeps
+    // its own coordinate when the aligned span is settled.
+    if self.x_pt > line_right
+      && matches!(
+        self.alignment,
+        TabStopAlignment::Center | TabStopAlignment::Right
+      )
+    {
+      TabMargin::Positioned
+    } else {
+      TabMargin::Line
+    }
+  }
+
+  fn margin(self, bidi: bool, line_right: f32, frame: &TextFrame) -> TabMargin {
+    // Compare authored edges on the twip grid. One twip inside the indent
+    // still fits to the line. At the edge Word 97–2010 keeps the whole span.
+    let twips = |pt: f32| (pt * 20.0).round();
+    if self.automatic || bidi || twips(self.x_pt) < twips(line_right) {
+      return self.positioned_margin(line_right);
+    }
+    if frame.compatibility_mode < 15 {
+      return TabMargin::Legacy;
+    }
+    if self.alignment == TabStopAlignment::Right {
+      return self.positioned_margin(line_right);
+    }
+    // Word 2013+ can use the right indent up to the frame edge. A stop
+    // beyond the frame yields to the line again. Wrap exclusions do not
+    // establish an authored indent.
+    if matches!(
+      self.alignment,
+      TabStopAlignment::Center | TabStopAlignment::Decimal(_)
+    ) && frame.paragraph_indent_right_pt > 0.0
+      && twips(line_right) == twips(frame.default_line_right)
+    {
+      let right = frame.default_line_right + frame.paragraph_indent_right_pt;
+      if twips(self.x_pt) <= twips(right) {
+        return TabMargin::Frame(right);
+      }
+    }
+    TabMargin::Line
+  }
+}
+
 #[derive(Clone, Debug)]
 struct PendingAlignedTab {
   stop: ResolvedTabStop,
@@ -5723,7 +6016,7 @@ struct PendingAlignedTab {
   style: TextStyle,
   item_start_index: usize,
   field_result_tab: bool,
-  legacy_margin_span: bool,
+  margin: TabMargin,
   paragraph_bidi: bool,
 }
 
@@ -5795,40 +6088,65 @@ impl TableCellPictureWrap {
   }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableCellWrapScope {
+  Table,
+  Rows,
+}
+
 fn legacy_page_owned_cell_picture_wrap(
   image: &crate::docx::InlineImage,
   mut placement: FloatingImagePlacement,
   compatibility_mode: u16,
-) -> bool {
+) -> Option<TableCellWrapScope> {
   // A contour proxy replaces the picture's line exclusion, not its source
   // anchoring or the table's fly-with-spaces clearance (tdf162541).
   placement.wrap = image.contour_owned_wrap.unwrap_or(placement.wrap);
-  compatibility_mode < 15
-    && !effective_layout_in_cell_with_mode(
+  if compatibility_mode >= 15
+    || effective_layout_in_cell_with_mode(
       placement,
       TextSegmentation::TableCell,
       compatibility_mode,
     )
-    && placement.paint_order.is_drawing_ml()
-    && matches!(
-      placement.wrap,
-      ImageWrapMode::Square | ImageWrapMode::Tight | ImageWrapMode::Through
-    )
+  {
+    return None;
+  }
+  match placement.wrap {
+    ImageWrapMode::None | ImageWrapMode::Inline => None,
+    _ if placement.paint_order.is_office_art() => Some(TableCellWrapScope::Rows),
+    ImageWrapMode::Square | ImageWrapMode::Tight | ImageWrapMode::Through
+      if placement.paint_order.is_drawing_ml() =>
+    {
+      Some(TableCellWrapScope::Table)
+    }
+    _ => None,
+  }
 }
 
-fn table_has_page_owned_wrapping_picture(table: &Table, compatibility_mode: u16) -> bool {
-  table.rows.iter().flat_map(|row| &row.cells).any(|cell| {
-    cell.blocks.iter().any(|block| {
-      let Block::Paragraph(paragraph) = block else {
-        return false;
-      };
-      paragraph.inlines.iter().any(|inline| {
-        matches!(inline, InlineItem::Image(image)
-          if matches!(image.placement, crate::docx::ImagePlacement::Floating(placement)
-            if legacy_page_owned_cell_picture_wrap(image, placement, compatibility_mode)))
+fn table_cell_picture_wrap_scope(
+  table: &Table,
+  compatibility_mode: u16,
+) -> Option<TableCellWrapScope> {
+  table
+    .rows
+    .iter()
+    .flat_map(|row| &row.cells)
+    .find_map(|cell| {
+      cell.blocks.iter().find_map(|block| {
+        let Block::Paragraph(paragraph) = block else {
+          return None;
+        };
+        paragraph.inlines.iter().find_map(|inline| {
+          let InlineItem::Image(image) = inline else {
+            return None;
+          };
+          let crate::docx::ImagePlacement::Floating(placement) = image.placement else {
+            return None;
+          };
+          legacy_page_owned_cell_picture_wrap(image, placement, compatibility_mode)
+        })
       })
     })
-  })
 }
 
 fn collect_table_cell_picture_wraps(items: &[PageItem], exclusions: &mut Vec<WrapExclusion>) {
@@ -5857,6 +6175,18 @@ struct TableCellWrapOrigin {
   y: f32,
 }
 
+impl TableCellWrapOrigin {
+  fn capture(page: usize, current: &Page, y: f32) -> Self {
+    Self {
+      page,
+      item: current.items.len(),
+      fragment: current.frame_fragments.len(),
+      influence: current.frame_influences.len(),
+      y,
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PreseededBackwardWrap {
   target_block_index: usize,
@@ -5868,6 +6198,7 @@ struct PreseededBackwardWrap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WrapExclusionOwner {
   Drawing,
+  OfficeArtTextFrame,
   RepeatingPageOwnedCellDrawing,
   VmlBodyDrawing,
   DisplacedHeaderDrawing,
@@ -5887,6 +6218,7 @@ impl WrapExclusionOwner {
     matches!(
       self,
       Self::Drawing
+        | Self::OfficeArtTextFrame
         | Self::RepeatingPageOwnedCellDrawing
         | Self::VmlBodyDrawing
         | Self::DisplacedHeaderDrawing
@@ -5944,13 +6276,20 @@ impl WrapExclusion {
       && matches!(
         self.owner,
         WrapExclusionOwner::Drawing
+          | WrapExclusionOwner::OfficeArtTextFrame
           | WrapExclusionOwner::VmlBodyDrawing
           | WrapExclusionOwner::ParagraphTextFrame
       )
   }
 
   fn reaches_line_top(&self, top_pt: f32) -> bool {
-    self.bottom_pt > top_pt || (self.uses_contour && self.bottom_pt == top_pt && top_pt.is_finite())
+    // The last twip of a DOC textbox's square enclosure still excludes
+    // text at the top of the anchor line. Compare the two layout edges
+    // after cancelling the roundoff from the aligned frame's outsets.
+    self.bottom_pt > top_pt
+      || (self.uses_contour && self.bottom_pt == top_pt && top_pt.is_finite())
+      || (self.owner == WrapExclusionOwner::OfficeArtTextFrame
+        && ((top_pt - self.bottom_pt) * units::TWIPS_PER_POINT).round() == 0.0)
   }
 
   fn overlaps_vertical_span(&self, top_pt: f32, bottom_pt: f32) -> bool {
@@ -6178,14 +6517,21 @@ pub(crate) fn layout_common_document(
   document: &DocxDocument,
   options: &LayoutOptions,
 ) -> common::LayoutDocument<'static> {
-  match layout(document, options) {
-    Ok(layout) => into_common_document(layout, options),
+  match try_layout_common_document(document, options) {
+    Ok(layout) => layout,
     Err(_) => common::LayoutDocument {
       engine_kind: common::LayoutEngineKind::Docx,
       options: common_layout_options(options),
       ..Default::default()
     },
   }
+}
+
+pub(crate) fn try_layout_common_document(
+  document: &DocxDocument,
+  options: &LayoutOptions,
+) -> Result<common::LayoutDocument<'static>> {
+  layout(document, options).map(|layout| into_common_document(layout, options))
 }
 
 fn into_common_document(
@@ -7528,7 +7874,7 @@ fn push_docx_picture_frame_layers(
         if !placement.picture_clips_image
           && *preset == Some(crate::docx::a::ShapeTypeValues::Rectangle)
           && frame.rotation_deg == 0.0
-          && matches!(frame.placement, crate::docx::ImagePlacement::Floating(p) if p.paint_order.is_vml())
+          && matches!(frame.placement, crate::docx::ImagePlacement::Floating(p) if p.paint_order.is_legacy_drawing())
           && let [
             common::PathCommand::MoveTo(a),
             common::PathCommand::LineTo(b),
@@ -9346,7 +9692,7 @@ fn finish_docx_drawing_effect_pass(
     projection,
   }) = host.effects
     && host.static3d.is_none()
-    && let Some(shadow) = vml_shadow::vector_backdrop(
+    && let Some(shadow) = vml_shadow::backdrop(
       &items[content_start..],
       effects,
       *obscured,
@@ -13793,13 +14139,7 @@ fn into_common_text_run(item: TextItem) -> common::TextRun<'static> {
     word_spacing_pt: item.word_spacing_pt,
     preserve_text_portion: item.preserve_text_portion,
     decoration_span_start_x: item.decoration_span_start_x_pt.map(common::Pt),
-    pdf_text_segmentation: match item.pdf_text_segmentation {
-      PdfTextSegmentation::Line => common::PdfTextSegmentation::Line,
-      PdfTextSegmentation::WordLine => common::PdfTextSegmentation::WordLine,
-      PdfTextSegmentation::WordGlyphRun => common::PdfTextSegmentation::WordGlyphRun,
-      PdfTextSegmentation::Portion => common::PdfTextSegmentation::Portion,
-      PdfTextSegmentation::AutomaticHyphen => common::PdfTextSegmentation::AutomaticHyphen,
-    },
+    pdf_text_segmentation: item.pdf_text_segmentation,
     source: None,
   }
 }
@@ -13828,14 +14168,33 @@ fn word_fixed_output_common_text_style(mut style: TextStyle) -> common::TextStyl
   if !vml_fitted_outline {
     crate::docx::quantize_word_fixed_output_text_style(&mut style);
   }
+  let shaded_border = style.highlight.and(style.word_run_border.flatten());
   let mut realized = common_text_style(style);
+  if let Some(border) = shaded_border {
+    realized.wordprocessing_highlight_inset_pt = text_run_borders::inset(border);
+  }
   realized.layout_font_sizes = Some(layout_font_sizes);
   realized
 }
 
 fn into_common_image_item(item: ImageItem) -> common::ImageItem<'static> {
   let mut bounds = common_rect(item.x_pt, item.y_pt, item.width_pt, item.height_pt);
-  if item.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordInlineWmfObject {
+  if item.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordInlineVmlPicture
+    && item.inline_baseline_participant
+    && matches!(
+      item.content_type.as_deref(),
+      Some("image/x-emf" | "image/emf")
+    )
+  {
+    bounds.origin.x.0 = word_fixed_output_even_printer_grid_pt(item.x_pt);
+    bounds.origin.y.0 = word_fixed_output_even_printer_grid_pt(item.y_pt);
+  }
+  if matches!(
+    item.metafile_fixed_output_profile,
+    common::MetafileFixedOutputProfile::WordInlineWmfObject
+      | common::MetafileFixedOutputProfile::WordInlineEmfObject
+  ) {
+    bounds.origin.x.0 = word_fixed_output_even_printer_grid_pt(item.x_pt);
     bounds.origin.y.0 = super::vml_picture::inline_object_printer_top(
       item.y_pt,
       item.height_pt,
@@ -13847,10 +14206,40 @@ fn into_common_image_item(item: ImageItem) -> common::ImageItem<'static> {
     && item.rotation_deg == 0.0
     && !item.flip_horizontal
     && !item.flip_vertical
-    && item.crop == ImageCrop::default()
+    // Negative crop fractions expand the picture frame. Word snaps this
+    // frame to the printer grid before recovering the source rectangle.
+    && [item.crop.left,item.crop.right,item.crop.top,item.crop.bottom].iter().all(|edge| *edge<=0.0)
     && super::vml_picture::bitmap_goal_twips(&item.data).is_some()
   {
     bounds = super::vml_picture::inline_paint_bounds(bounds);
+  }
+  // Detaching a textbox's pictures from the outer baseline pass preserves
+  // their own line's signed gap and printer coordinates.
+  if item.inline_baseline_participant
+    || (!item.floating
+      && item.metafile_fixed_output_profile
+        == common::MetafileFixedOutputProfile::WordInlinePicfBitmap)
+  {
+    use common::MetafileFixedOutputProfile;
+    bounds = match item.metafile_fixed_output_profile {
+      MetafileFixedOutputProfile::WordInlineVmlPicture
+        if matches!(
+          item.content_type.as_deref(),
+          Some("image/x-wmf" | "image/wmf")
+        ) =>
+      {
+        bounds.origin.y.0 =
+          super::vml_picture::inline_metafile_line_top(bounds, item.inline_baseline_gap_pt);
+        bounds
+      }
+      MetafileFixedOutputProfile::WordInlinePicfBitmap => {
+        super::vml_picture::inline_bitmap_line_bounds(bounds, item.inline_baseline_gap_pt)
+      }
+      MetafileFixedOutputProfile::WordGridPicfBitmap => {
+        super::vml_picture::grid_bitmap_bounds(bounds)
+      }
+      _ => bounds,
+    };
   }
   if item.content_type.as_deref() == Some("application/vnd.ooxmlsdk.wordprocessing-chart-3d+png")
     && item.rotation_deg.abs() <= f32::EPSILON
@@ -14292,6 +14681,7 @@ struct PageCheckpoint {
   cell_drawing_wraps_len: usize,
   ignored_cell_drawing_wraps_len: usize,
   preseeded_backward_wrap: Option<PreseededBackwardWrap>,
+  office_art_anchor_delta_pt: f32,
   floating_table_bounds_len: usize,
   header_drawing_bounds_len: usize,
   repeating_wrap_exclusions_len: usize,
@@ -14733,6 +15123,19 @@ impl<'a> RootFrameLayout<'a> {
   ) -> FlowContext {
     let document = self.document;
     let section = &document.sections[section_index];
+    // Word restarts at a newSection boundary even on the same page. A
+    // section with numbering off also ends a continuous numbering sequence.
+    if previous_flow.is_none_or(|flow| flow.section_index != section_index)
+      && let Some(numbering) = section.page.line_numbering
+      && (section.restart_line_numbers
+        || section_index == 0
+        || document.sections[section_index - 1]
+          .page
+          .line_numbering
+          .is_none())
+    {
+      self.next_line_number = first_line_number(numbering);
+    }
     let inherited_flow = previous_flow.and_then(|previous| {
       if previous.section_index == section_index {
         // Block-zero replay already owns its actual column and page origin.
@@ -15033,13 +15436,12 @@ impl<'a> RootFrameLayout<'a> {
         ..repeating_slots
       }
     };
-    let physical_page_bottom = body_content_limits_for_page(
+    let physical_limits = body_content_limits_for_page(
       self.current.setup,
       physical_slots,
       page_number,
       self.current.section_page_index,
-    )
-    .1;
+    );
     let flow = flow_context(
       frame.setup,
       frame.section_index,
@@ -15052,7 +15454,7 @@ impl<'a> RootFrameLayout<'a> {
       0,
       self.document.default_tab_stop_pt,
     );
-    body_flow_with_physical_page_bottom(
+    body_flow_with_page_limits(
       FlowContext {
         section_first_page_fragment_start: starts_on_previous_section_page
           .then_some(self.current.frame_fragments.len()),
@@ -15067,7 +15469,7 @@ impl<'a> RootFrameLayout<'a> {
         ..flow
       },
       page_number,
-      Some(physical_page_bottom),
+      physical_limits,
     )
   }
 
@@ -15149,7 +15551,7 @@ impl<'a> RootFrameLayout<'a> {
       activate_pending_floating_table_follows_for_current(&mut self.current, &mut self.pages);
       self.seed_current_repeating_wrap_exclusions();
       let body_top = body_content_limits_for_page(
-        section.page,
+        self.current.setup,
         repeating_slot_state(self.document, section_index, &mut self.text_metrics),
         self.pages.len() + 1,
         0,
@@ -15431,11 +15833,9 @@ impl<'a> RootFrameLayout<'a> {
         self.orphaned_keep_chain_checkpoint(blocks, index, start_index, checkpoint, keep_chain)
         && replayed_keep_chains.insert((kept_checkpoint.block_index, kept_checkpoint.page_index))
       {
-        // A following paragraph's footnote allocation can displace its entire
-        // legal prefix after the heading's height-only preflight succeeded.
-        // ECMA-376 17.3.1.15 then keeps the preceding chain with that paragraph.
-        // Replay from its real checkpoint rather than reserving every following
-        // note up front: a later callout may leave a valid prefix on this page.
+        // A footnote can displace a paragraph's legal prefix after preflight.
+        // A kept group of table rows can likewise move the whole table.
+        // Replay the preceding keep chain from its actual checkpoint.
         self
           .restore_layout_checkpoint(&kept_checkpoint)
           .expect("kept paragraph checkpoint");
@@ -15470,12 +15870,21 @@ impl<'a> RootFrameLayout<'a> {
     if checkpoint.flow.text_segmentation != TextSegmentation::Body
       || checkpoint.flow.columns.count != 1
       || keep_chain.exceeds_page
-      || !matches!(blocks.get(block_index), Some(Block::Paragraph(paragraph))
-        if paragraph.format.frame.is_none()
-          && !paragraph_starts_with_explicit_flow_break(paragraph))
     {
       return None;
     }
+    let kind = match blocks.get(block_index)? {
+      Block::Paragraph(paragraph)
+        if paragraph.format.frame.is_none()
+          && !paragraph_starts_with_explicit_flow_break(paragraph) =>
+      {
+        FollowFrameKind::Paragraph
+      }
+      Block::Table(table) if table.placement.is_none() && !table.page_break_before => {
+        FollowFrameKind::Table
+      }
+      _ => return None,
+    };
     let previous_index = block_index.checked_sub(1)?;
     if !matches!(blocks.get(previous_index), Some(Block::Paragraph(paragraph))
       if paragraph.format.keep_with_next && paragraph.format.frame.is_none())
@@ -15483,7 +15892,7 @@ impl<'a> RootFrameLayout<'a> {
       return None;
     }
     let first_frame = self.frames[checkpoint.frames_len..].iter().find(|frame| {
-      frame.kind == FollowFrameKind::Paragraph
+      frame.kind == kind
         && frame.section_index == checkpoint.section_index
         && frame.block_index == Some(block_index)
     })?;
@@ -15561,6 +15970,14 @@ impl<'a> RootFrameLayout<'a> {
     flow: &mut FlowContext,
   ) {
     let pending = pending_block_footnote_ids(block, self.document, &self.emitted_footnotes);
+    if !pending.is_empty()
+      && footnote_columns::legacy::applies(self.document, *flow)
+      && self.format_legacy_column_notes(&pending, flow, |root, flow| {
+        root.format_block_pass(block_index, neighbors, block, keep_chain, flow);
+      })
+    {
+      return;
+    }
     if keep_chain.exceeds_page && !pending.is_empty() {
       footnote_follow::plan_kept_body_suffix(self, block_index, &pending, *flow);
     }
@@ -15732,7 +16149,17 @@ impl<'a> RootFrameLayout<'a> {
       self.current.paragraph_footnote_plan = Some(Arc::new(plan));
       *flow = restore_body_content_bottom(initial_flow);
       self.format_block_pass(block_index, neighbors, block, keep_chain, flow);
-      let actual = self.paragraph_footnote_references(&pending, start_page);
+      let actual = self.footnote_reference_locations(
+        &pending,
+        start_page,
+        |index, page, item, top, height| {
+          let keep_top = match block {
+            Block::Table(table) => table_footnote_keep_top(table, page, item).unwrap_or(top),
+            _ => top,
+          };
+          (index, keep_top, height + (top - keep_top))
+        },
+      );
       if actual.len() != pending.len() {
         // Let the repeated-plan guard restore the ordinary path.
         continue;
@@ -15900,6 +16327,17 @@ impl<'a> RootFrameLayout<'a> {
     pending: &[i64],
     start_page: usize,
   ) -> HashMap<i64, (usize, f32, f32)> {
+    self.footnote_reference_locations(pending, start_page, |index, _, _, top, height| {
+      (index, top, height)
+    })
+  }
+
+  fn footnote_reference_locations<T>(
+    &self,
+    pending: &[i64],
+    start_page: usize,
+    location: impl Fn(usize, &Page, usize, f32, f32) -> T,
+  ) -> HashMap<i64, T> {
     let mut result = HashMap::default();
     for (page_index, page) in self
       .pages
@@ -15931,7 +16369,9 @@ impl<'a> RootFrameLayout<'a> {
           .unwrap_or_else(|| line_bounds.map_or(text.y_pt, |bounds| bounds.y_pt));
         let height = line_bounds.map_or(text.line_height_pt, |bounds| bounds.height_pt)
           + line_fragment.map_or(0.0, |fragment| fragment.paragraph_spacing_after_pt.max(0.0));
-        result.entry(id).or_insert((page_index, top, height));
+        result
+          .entry(id)
+          .or_insert_with(|| location(page_index, page, item_index, top, height));
       }
     }
     result
@@ -15954,7 +16394,9 @@ impl<'a> RootFrameLayout<'a> {
       *flow,
       &mut self.text_metrics,
     );
-    let block_flow = if let Some(plan) = &self.current.paragraph_footnote_plan {
+    let block_flow = if self.current.column_footnote_reservations.is_some() {
+      footnote_columns::legacy::reserve(&self.current, self.pages.len(), *flow)
+    } else if let Some(plan) = &self.current.paragraph_footnote_plan {
       apply_paragraph_footnote_reservation(*flow, self.pages.len(), plan)
     } else if let Some(plan) =
       footnote_follow::plan_for_block(&self.current, block, self.document, &self.emitted_footnotes)
@@ -16023,13 +16465,12 @@ impl<'a> RootFrameLayout<'a> {
         },
       );
     }
-    let materialize_negative_fly_master =
-      block_uses_preseeded_negative_fly_master(block, &self.current);
-    if !materialize_negative_fly_master {
+    let materialize_reserved_table = block_uses_preseeded_floating_table(block, &self.current);
+    if !materialize_reserved_table && !self.has_reserved_paragraph_frame(block, block_index, *flow)
+    {
       *flow = self.advance_if_past_body(*flow, Some(block));
     }
-    let retain_negative_fly_master =
-      self.preseed_negative_floating_table_for_split_anchor(neighbors, block, *flow);
+    let retain_reserved_table = self.preseed_backward_floating_table(neighbors, block, *flow);
     *flow = self.preseed_backward_top_bottom_shape(block_index, neighbors, block, *flow);
     let transition = self.follow_transition_start(*flow);
     let frame_start = self.frame_segment_start(*flow);
@@ -16105,20 +16546,22 @@ impl<'a> RootFrameLayout<'a> {
     } else {
       self.format_reserved_page_footnotes(block, frame_start.page_index, footnote_start_flow);
     }
-    footnote_boss_format(
-      block,
-      self.document,
-      FootnoteEmission {
-        emitted_footnotes: &mut self.emitted_footnotes,
-        emitted_footnote_order: &mut self.emitted_footnote_order,
-      },
-      *flow,
-      FootnoteLayoutTarget {
-        current: &mut self.current,
-        pages: &mut self.pages,
-        text_metrics: &mut self.text_metrics,
-      },
-    );
+    if self.current.column_footnote_reservations.is_none() {
+      footnote_boss_format(
+        block,
+        self.document,
+        FootnoteEmission {
+          emitted_footnotes: &mut self.emitted_footnotes,
+          emitted_footnote_order: &mut self.emitted_footnote_order,
+        },
+        *flow,
+        FootnoteLayoutTarget {
+          current: &mut self.current,
+          pages: &mut self.pages,
+          text_metrics: &mut self.text_metrics,
+        },
+      );
+    }
     *flow = restore_body_content_bottom(*flow);
     // When the flag is set, the next sibling is the already-probed fly.  It
     // must be materialized on this master before the ordinary next-line
@@ -16129,9 +16572,10 @@ impl<'a> RootFrameLayout<'a> {
     // A restored column checkpoint can already own the same reservation,
     // so this paragraph need not have installed it itself. As at block entry,
     // materialize that fly before testing the next real text line's height.
-    if !retain_negative_fly_master
+    if !retain_reserved_table
       && let Some(next) = neighbors.next_sibling
-      && !block_uses_preseeded_negative_fly_master(next, &self.current)
+      && !block_uses_preseeded_floating_table(next, &self.current)
+      && !self.has_reserved_paragraph_frame(next, block_index + 1, *flow)
     {
       *flow = self.advance_if_past_body(*flow, Some(next));
     }
@@ -16368,7 +16812,7 @@ impl<'a> RootFrameLayout<'a> {
     flow
   }
 
-  fn preseed_negative_floating_table_for_split_anchor(
+  fn preseed_backward_floating_table(
     &mut self,
     neighbors: BlockNeighbors<'_>,
     block: &Block,
@@ -16378,15 +16822,9 @@ impl<'a> RootFrameLayout<'a> {
     let (Block::Paragraph(paragraph), Some(Block::Table(table))) = (block, next) else {
       return false;
     };
-    let Some(placement) = table.placement else {
-      return false;
-    };
     if flow.text_segmentation != TextSegmentation::Body
       || paragraph.format.frame.is_some()
-      || !table.split_allowed
-      || placement.vertical_anchor != FrameVerticalAnchor::Text
-      || placement.vertical_offset_pt >= -LAYOUT_EPSILON_PT
-      || frame_wrap_blocks_flow(placement.wrap)
+      || backward_floating_table_placement(table).is_none()
     {
       return false;
     }
@@ -16482,26 +16920,21 @@ impl<'a> RootFrameLayout<'a> {
     else {
       return false;
     };
-    let mut reflow_exclusions =
-      std::borrow::Cow::Borrowed(probe_current.wrap_exclusions.as_slice());
-    extend_legacy_empty_paragraph_floating_table_lower_space(
-      paragraph,
-      probe_flow,
-      spacing_after_pt,
-      &mut reflow_exclusions,
-    );
-    let Some(reflow_y) = split_fly_anchor_line_reflow_target(
+    let Some(mut query) = paragraph_wrap_exclusion(exclusion, probe_flow) else {
+      return false;
+    };
+    query.top_pt -= legacy_table_lower_space(probe_flow, spacing_after_pt);
+    if split_fly_anchor_line_reflow_target(
       line_y,
       line_height,
       text_frame.default_line_left,
       text_frame.default_line_right,
       probe_flow.content_bottom,
       trailing_extent,
-      &reflow_exclusions,
-    ) else {
-      return false;
-    };
-    if reflow_y <= line_y + LAYOUT_EPSILON_PT {
+      query,
+    )
+    .is_none()
+    {
       return false;
     }
     extend_wrap_exclusions_unique(&mut self.current.wrap_exclusions, &[exclusion]);
@@ -16607,7 +17040,9 @@ impl<'a> RootFrameLayout<'a> {
     let mut line_number_context = LineNumberPageContext {
       numbering: line_numbering,
       style: &line_number_style,
+      paragraph,
       content_left_pt: flow.content_left_pt,
+      content_width: flow.content_width,
       next_number: &mut self.next_line_number,
       last_page_index: &mut self.last_line_number_page_index,
       text_metrics: &mut self.text_metrics,
@@ -16649,6 +17084,28 @@ impl<'a> RootFrameLayout<'a> {
       },
       &mut line_number_context,
     );
+  }
+
+  fn has_reserved_paragraph_frame(&self, block: &Block, index: usize, flow: FlowContext) -> bool {
+    // The frame already cleared its preceding line. Admitting a second,
+    // fictitious line here would push the frame off its reserved page.
+    flow.compatibility_mode == 11
+      && block_is_paragraph_frame(block)
+      && self
+        .current
+        .body_drawing_wraps
+        .as_deref()
+        .is_some_and(|catalog| {
+          catalog
+            .block_reservation(
+              FlowContext {
+                body_source_block_index: Some(index),
+                ..flow
+              },
+              self.pages.len(),
+            )
+            .is_some()
+        })
   }
 
   fn advance_if_past_body(&mut self, flow: FlowContext, next: Option<&Block>) -> FlowContext {
@@ -23088,7 +23545,7 @@ fn paragraph_outline_text(paragraph: &crate::docx::Paragraph) -> String {
         InlineItem::PositionalTab(_) => None,
         InlineItem::Image(_)
         | InlineItem::Shape(_)
-        | InlineItem::LegacyFormCheckBox(_)
+        | InlineItem::LegacyFormControl(_)
         | InlineItem::DrawingGroupStart(_)
         | InlineItem::DrawingGroupEnd
         | InlineItem::BookmarkStart(_)
@@ -23312,6 +23769,7 @@ fn line_number_boxes_for_block(
   page: &Page,
   item_start: usize,
   fragment_start: usize,
+  mark_style: &TextStyle,
   text_metrics: &mut TextMetrics,
 ) -> Vec<LineNumberBox> {
   let item_end = page.items.len();
@@ -23329,20 +23787,29 @@ fn line_number_boxes_for_block(
     })
     .filter_map(|fragment| {
       let bounds = fragment.bounds?;
-      if let Some((y_pt, height_pt, wordprocessing_line_metrics)) =
-        line_number_text_metrics_for_items(&page.items, fragment.item_start, fragment.item_end)
-      {
-        return Some(LineNumberBox {
-          item_start: fragment.item_start,
-          y_pt,
-          height_pt,
-          wordprocessing_line_metrics,
-        });
+      let items = &page.items[fragment.item_start..fragment.item_end];
+      if let Some(line) = line_number_text_box(items, fragment.item_end, bounds.y_pt) {
+        return Some(line);
       }
+      // Without a painted text run the inline picture's bottom or the
+      // paragraph mark supplies the baseline. Centering the label in the
+      // full advance would include the extra leading of a spaced line.
+      let baseline = items
+        .iter()
+        .filter_map(inline_alignment_image)
+        .map(|image| image.y_pt + image.height_pt + image.inline_baseline_gap_pt)
+        .reduce(f32::max)
+        .unwrap_or_else(|| {
+          let mark = text_metrics
+            .wordprocessingml_paragraph_mark_line_metrics(mark_style)
+            .unwrap_or_else(|| text_metrics.line_vertical_metrics_for_text(" ", mark_style));
+          bounds.y_pt + mark.directwrite_baseline_offset_pt
+        });
       Some(LineNumberBox {
-        item_start: fragment.item_start,
+        item_end: fragment.item_end,
         y_pt: bounds.y_pt,
         height_pt: bounds.height_pt,
+        baseline_pt: Some(baseline),
         wordprocessing_line_metrics: None,
       })
     })
@@ -23353,9 +23820,10 @@ fn line_number_boxes_for_block(
       line_boxes_for_items(&page.items, item_start, item_end, text_metrics)
         .into_iter()
         .map(|line| LineNumberBox {
-          item_start: line.item_start,
+          item_end: line.item_end,
           y_pt: line.y_pt,
           height_pt: line.height_pt,
+          baseline_pt: None,
           wordprocessing_line_metrics: None,
         }),
     );
@@ -23367,7 +23835,9 @@ fn line_number_boxes_for_block(
 struct LineNumberPageContext<'a> {
   numbering: LineNumbering,
   style: &'a TextStyle,
+  paragraph: &'a crate::docx::Paragraph,
   content_left_pt: f32,
+  content_width: f32,
   next_number: &'a mut i32,
   last_page_index: &'a mut Option<usize>,
   text_metrics: &'a mut TextMetrics,
@@ -23393,10 +23863,15 @@ fn add_line_numbers_to_page(
   }
   *context.last_page_index = Some(page_index);
 
-  let line_boxes =
-    line_number_boxes_for_block(page, item_start, fragment_start, context.text_metrics);
+  let line_boxes = line_number_boxes_for_block(
+    page,
+    item_start,
+    fragment_start,
+    &context.paragraph.base_style,
+    context.text_metrics,
+  );
   let mut items = Vec::new();
-  for line_box in line_boxes {
+  for (index, line_box) in line_boxes.into_iter().enumerate() {
     let number = *context.next_number;
     *context.next_number = context.next_number.saturating_add(1);
     if !displays_line_number(number, context.numbering) {
@@ -23406,7 +23881,19 @@ fn add_line_numbers_to_page(
     let style = context.style.clone();
     let text = number.to_string();
     let width = context.text_metrics.measure_text(&text, &style);
-    let x_pt = (context.content_left_pt - context.numbering.distance_pt - width).max(0.0);
+    let before = if index == 0 {
+      context.paragraph.format.spacing_before_pt
+    } else {
+      0.0
+    };
+    let (left, _) = line_bounds_for_y(
+      context.content_left_pt,
+      context.content_left_pt + context.content_width,
+      line_box.y_pt - before,
+      line_box.height_pt + before,
+      &page.wrap_exclusions,
+    );
+    let x_pt = (left - context.numbering.distance_pt - width).max(0.0);
     // Word paints a line number on the completed body's baseline, even when
     // its character style has a different font/size. It is an adornment of
     // that line, not another font contributing to its height or justification.
@@ -23418,15 +23905,17 @@ fn add_line_numbers_to_page(
           alignment: None,
           ..metrics
         });
+    // The PDF text stream closes each body line with its margin label.
+    // This also keeps a leading superscript with its own text line.
     items.push((
-      line_box.item_start,
+      line_box.item_end,
       PageItem::Text(Box::new(TextItem {
         x_pt,
-        y_pt: line_box.y_pt,
+        y_pt: line_box.baseline_pt.unwrap_or(line_box.y_pt),
         line_height_pt: line_box.height_pt,
         wordprocessing_auto_line_spacing_units: None,
         wordprocessing_line_metrics,
-        origin_is_baseline: false,
+        origin_is_baseline: line_box.baseline_pt.is_some(),
         line_metrics_participant: false,
         paint_clip: None,
         page_culling_bounds: None,
@@ -23451,8 +23940,8 @@ fn add_line_numbers_to_page(
       })),
     ));
   }
-  for (offset, (item_start, item)) in items.into_iter().enumerate() {
-    insert_page_item_with_frame_records(page, item_start + offset, item);
+  for (offset, (item_end, item)) in items.into_iter().enumerate() {
+    insert_page_item_with_frame_records(page, item_end + offset, item);
   }
 }
 
@@ -23493,68 +23982,80 @@ fn insert_page_item_with_frame_records(page: &mut Page, index: usize, item: Page
   }
 }
 
-fn line_number_text_metrics_for_items(
+fn line_number_text_box(
   items: &[PageItem],
-  item_start: usize,
   item_end: usize,
-) -> Option<(f32, f32, Option<common::WordprocessingLineMetrics>)> {
-  items[item_start..item_end]
-    .iter()
-    .find_map(|item| match item {
-      PageItem::SequenceCounter(_) => None,
-      PageItem::Text(text) => Some((
-        text.y_pt,
-        text.line_height_pt,
-        text.wordprocessing_line_metrics,
-      )),
-      PageItem::LegacyFormCheckBox(check_box) => {
-        Some((check_box.y_pt, check_box.line_height_pt, None))
-      }
-      PageItem::Group(items)
-      | PageItem::InlineObjectGroup(items)
-      | PageItem::CompositingGroup { items, .. }
-      | PageItem::IndependentTextFrame(items) => {
-        line_number_text_metrics_for_items(items, 0, items.len())
-      }
-      PageItem::FloatingDrawing { .. } => None,
-      PageItem::Image(_)
-      | PageItem::Rect(_)
-      | PageItem::Fill(_)
-      | PageItem::Line(_)
-      | PageItem::Path(_)
-      | PageItem::Polyline(_) => None,
-    })
+  line_top: f32,
+) -> Option<LineNumberBox> {
+  items.iter().find_map(|item| match item {
+    PageItem::SequenceCounter(_) => None,
+    // Text adjacent to an inline object can already have its baseline
+    // resolved. Preserve that origin to avoid adding the font ascent twice.
+    PageItem::Text(text) => Some(LineNumberBox {
+      item_end,
+      y_pt: if text.origin_is_baseline {
+        line_top
+      } else {
+        text.y_pt
+      },
+      height_pt: text.line_height_pt,
+      baseline_pt: text.origin_is_baseline.then_some(text.y_pt),
+      wordprocessing_line_metrics: text.wordprocessing_line_metrics,
+    }),
+    PageItem::LegacyFormCheckBox(check_box) => Some(LineNumberBox {
+      item_end,
+      y_pt: check_box.y_pt,
+      height_pt: check_box.line_height_pt,
+      baseline_pt: None,
+      wordprocessing_line_metrics: None,
+    }),
+    PageItem::Group(items)
+    | PageItem::InlineObjectGroup(items)
+    | PageItem::CompositingGroup { items, .. }
+    | PageItem::IndependentTextFrame(items) => line_number_text_box(items, item_end, line_top),
+    PageItem::FloatingDrawing { .. } => None,
+    PageItem::Image(_)
+    | PageItem::Rect(_)
+    | PageItem::Fill(_)
+    | PageItem::Line(_)
+    | PageItem::Path(_)
+    | PageItem::Polyline(_) => None,
+  })
 }
 
 fn frame_fragments_for(kind: FollowFrameKind, lines: &[LineBox]) -> Vec<FrameFragment> {
   lines
     .iter()
     .enumerate()
-    .map(|(index, line)| FrameFragment {
-      kind: match kind {
-        FollowFrameKind::Paragraph => FrameFragmentKind::ParagraphLine,
-        FollowFrameKind::Table => FrameFragmentKind::TableRow,
-        FollowFrameKind::Notes => FrameFragmentKind::NoteLine,
-      },
-      split: FragmentSplitKind::Complete,
-      index,
-      row_index: index,
-      cell_index: None,
-      item_start: line.item_start,
-      item_end: line.item_end,
-      bounds: Some(FrameBounds {
-        x_pt: line.x_pt,
-        y_pt: line.y_pt,
-        width_pt: line.width_pt,
-        height_pt: line.height_pt,
-      }),
-      table_cell_non_content_vertical_advance_pt: 0.0,
-      table_cell_wrap_vertical_advance_pt: 0.0,
-      flow_top_pt: None,
-      paragraph_spacing_after_pt: 0.0,
-      content_advance_pt: None,
-    })
+    .map(|(index, line)| frame_fragment_for_line(kind, index, line))
     .collect()
+}
+
+fn frame_fragment_for_line(kind: FollowFrameKind, index: usize, line: &LineBox) -> FrameFragment {
+  FrameFragment {
+    kind: match kind {
+      FollowFrameKind::Paragraph => FrameFragmentKind::ParagraphLine,
+      FollowFrameKind::Table => FrameFragmentKind::TableRow,
+      FollowFrameKind::Notes => FrameFragmentKind::NoteLine,
+    },
+    split: FragmentSplitKind::Complete,
+    index,
+    row_index: index,
+    cell_index: None,
+    item_start: line.item_start,
+    item_end: line.item_end,
+    bounds: Some(FrameBounds {
+      x_pt: line.x_pt,
+      y_pt: line.y_pt,
+      width_pt: line.width_pt,
+      height_pt: line.height_pt,
+    }),
+    table_cell_non_content_vertical_advance_pt: 0.0,
+    table_cell_wrap_vertical_advance_pt: 0.0,
+    flow_top_pt: None,
+    paragraph_spacing_after_pt: 0.0,
+    content_advance_pt: None,
+  }
 }
 
 fn block_frame_influences(
@@ -23569,7 +24070,9 @@ fn block_frame_influences(
   match block {
     Block::Paragraph(paragraph) => {
       let footnote_count = pending_block_footnote_ids(block, document, emitted_footnotes).len();
-      if footnote_count > 0 {
+      // Per-column reservations are resolved during block layout. A page-
+      // wide influence here would restart unrelated preceding columns.
+      if footnote_count > 0 && !footnote_columns::legacy::applies(document, flow) {
         let height = referenced_footnote_area_height(
           block,
           document,
@@ -25066,6 +25569,7 @@ fn empty_section_page(setup: PageSetup, section_index: usize, section_page_index
     footnote_item_indices: Vec::new(),
     footnote_column_owner: None,
     footnote_column_plans: Vec::new(),
+    column_footnote_reservations: None,
     prepared_column_footnotes: None,
     footnote_plans: Vec::new(),
     pending_footnote_follows: Vec::new(),
@@ -25082,6 +25586,7 @@ fn empty_section_page(setup: PageSetup, section_index: usize, section_page_index
     cell_drawing_wraps: Vec::new(),
     ignored_cell_drawing_wraps: Vec::new(),
     preseeded_backward_wrap: None,
+    office_art_anchor_delta_pt: 0.0,
     floating_table_bounds: Vec::new(),
     header_drawing_bounds: Vec::new(),
     repeating_wrap_exclusion_catalog: RepeatingWrapExclusionCatalog::default(),
@@ -25120,6 +25625,7 @@ fn page_checkpoint(page: &Page) -> PageCheckpoint {
     cell_drawing_wraps_len: page.cell_drawing_wraps.len(),
     ignored_cell_drawing_wraps_len: page.ignored_cell_drawing_wraps.len(),
     preseeded_backward_wrap: page.preseeded_backward_wrap,
+    office_art_anchor_delta_pt: page.office_art_anchor_delta_pt,
     floating_table_bounds_len: page.floating_table_bounds.len(),
     header_drawing_bounds_len: page.header_drawing_bounds.len(),
     repeating_wrap_exclusions_len: page.repeating_wrap_exclusions.len(),
@@ -25189,6 +25695,7 @@ fn restore_page_checkpoint(page: &mut Page, checkpoint: PageCheckpoint) {
     .ignored_cell_drawing_wraps
     .truncate(checkpoint.ignored_cell_drawing_wraps_len);
   page.preseeded_backward_wrap = checkpoint.preseeded_backward_wrap;
+  page.office_art_anchor_delta_pt = checkpoint.office_art_anchor_delta_pt;
   page
     .floating_table_bounds
     .truncate(checkpoint.floating_table_bounds_len);
@@ -25701,38 +26208,47 @@ struct ColumnGeometry {
 }
 
 fn effective_horizontal_page_margins(setup: PageSetup, page_index: usize) -> (f32, f32) {
-  let even_page = !page_index.is_multiple_of(2);
-  let (mut left, mut right) = if setup.mirror_margins && even_page {
-    (setup.margin_right_pt, setup.margin_left_pt)
-  } else {
-    (setup.margin_left_pt, setup.margin_right_pt)
-  };
+  horizontal_margins_for_side(
+    setup,
+    page_is_right(page_index + 1, setup.binding_starts_even),
+  )
+}
+
+fn horizontal_margins_for_side(setup: PageSetup, odd: bool) -> (f32, f32) {
+  let (left, right) = (setup.margin_left_pt, setup.margin_right_pt);
+  let gutter = setup.gutter_pt.max(0.0);
   if setup.print_two_on_one {
-    // Word binds two portrait pages along the horizontal edge, but two
-    // landscape pages along the vertical edge. Fixed-format export retains
-    // these logical page margins even though it emits one PDF page per page.
-    if setup.width_pt > setup.height_pt {
-      if even_page {
-        right += setup.gutter_pt.max(0.0);
-      } else {
-        left += setup.gutter_pt.max(0.0);
-      }
-    }
-  } else if !setup.gutter_at_top && setup.gutter_pt > 0.0 {
-    if setup.rtl_gutter || (setup.mirror_margins && even_page) {
-      right += setup.gutter_pt;
+    // Two-up pages bind vertically in landscape. Word puts the authored
+    // right margin at the fold on both pages, even with mirrorMargins off.
+    return if setup.width_pt <= setup.height_pt {
+      (left, right)
+    } else if odd {
+      (right + gutter, left)
     } else {
-      left += setup.gutter_pt;
-    }
+      (left, right + gutter)
+    };
   }
-  (left, right)
+  if setup.gutter_at_top {
+    return (left, right);
+  }
+  // Mirror the complete bound margin pair, including a right-hand gutter.
+  let pair = if setup.rtl_gutter {
+    (left, right + gutter)
+  } else {
+    (left + gutter, right)
+  };
+  if setup.mirror_margins && !odd {
+    (pair.1, pair.0)
+  } else {
+    pair
+  }
 }
 
 fn effective_vertical_page_margins(setup: PageSetup, page_index: usize) -> (f32, f32) {
   let (mut top, mut bottom) = (setup.margin_top_pt, setup.margin_bottom_pt);
   let gutter = setup.gutter_pt.max(0.0);
   if setup.print_two_on_one && setup.width_pt <= setup.height_pt {
-    if page_index.is_multiple_of(2) {
+    if page_is_right(page_index + 1, setup.binding_starts_even) {
       top += gutter;
     } else {
       bottom += gutter;
@@ -25750,7 +26266,12 @@ fn effective_vertical_page_margins(setup: PageSetup, page_index: usize) -> (f32,
 
 fn column_geometry(setup: PageSetup, columns: SectionColumns, page_index: usize) -> ColumnGeometry {
   let count = columns.count.max(1);
-  let (margin_left_pt, margin_right_pt) = effective_horizontal_page_margins(setup, page_index);
+  let (margin_left_pt, mut margin_right_pt) = effective_horizontal_page_margins(setup, page_index);
+  if setup.print_two_on_one && setup.width_pt > setup.height_pt && setup.gutter_at_top {
+    // Word keeps the landscape fold for the origin, borders and repeating
+    // stories. A top gutter leaves the full unguttered width for body text.
+    margin_right_pt -= setup.gutter_pt.max(0.0);
+  }
   let body_width = (setup.width_pt - margin_left_pt - margin_right_pt).max(DEFAULT_FONT_SIZE_PT);
   let (widths, gaps) = if columns.explicit_count == count {
     let raw_gaps = columns
@@ -25851,8 +26372,12 @@ fn advance_section_flow(
     }
     let mut next_flow = flow_with_page_column(next_flow, next_column, current);
     record_column_paint_boundary(current, next_flow);
-    if closes_balanced_frame {
+    if closes_balanced_frame
+      || current.column_footnote_reservations.is_some()
+      || footnote_columns::legacy::has_notes(current, flow.section_index)
+    {
       next_flow = restore_body_content_bottom(next_flow);
+      next_flow = footnote_columns::legacy::reserve(current, pages.len(), next_flow);
     }
     body_drawing_wrap::constrain_flow(current, pages.len(), &mut next_flow);
     (next_flow, next_flow.content_top_pt)
@@ -25876,6 +26401,7 @@ fn advance_section_flow(
     }
     if flow.text_segmentation == TextSegmentation::Body {
       next_page.paragraph_footnote_plan = current.paragraph_footnote_plan.clone();
+      next_page.column_footnote_reservations = current.column_footnote_reservations.clone();
       next_page.body_drawing_wraps = current.body_drawing_wraps.clone();
       body_drawing_wrap::install(&mut next_page, pages.len() + 1, flow.section_index);
     }
@@ -25920,6 +26446,8 @@ fn advance_section_flow(
     );
     if let Some(plan) = &current.paragraph_footnote_plan {
       next_flow = apply_paragraph_footnote_reservation(next_flow, pages.len(), plan);
+    } else if current.column_footnote_reservations.is_some() {
+      next_flow = footnote_columns::legacy::reserve(current, pages.len(), next_flow);
     }
     if flow.text_segmentation == TextSegmentation::Body {
       footnote_follow::activate(current, pages, next_flow.body_content_bottom_pt);
@@ -26095,11 +26623,37 @@ fn prepare_block_flow(
     .remaining_height_pt
     .unwrap_or_default()
     .max(pair_height);
-  if y + required_height <= flow.content_bottom || y <= flow.content_top_pt + LAYOUT_EPSILON_PT {
+  if y + required_height <= flow.content_bottom
+    || y <= flow.content_top_pt + LAYOUT_EPSILON_PT
+    // Row splitting owns chains that cannot fit even on an empty page.
+    || (matches!(block, Block::Table(table) if table.rows.len() > 1)
+      && required_height > flow.content_bottom - flow.content_top_pt + LAYOUT_EPSILON_PT)
+  {
     return position;
   }
   let (context, y_pt) = advance_section_flow(flow, current, pages);
   FlowPosition { context, y_pt }
+}
+
+fn rows_keep_with_next(rows: &[TableRow]) -> bool {
+  !rows.is_empty() && rows.iter().all(|row| row.keep_with_next)
+}
+
+fn table_kept_successor<'a>(
+  table: &Table,
+  next: Option<&'a Block>,
+) -> Option<&'a crate::docx::Paragraph> {
+  // Each row inherits keepNext from its first cell. An unbroken chain
+  // includes the paragraph after the table, even an empty paragraph mark.
+  if let Some(Block::Paragraph(next)) = next
+    && table.placement.is_none()
+    && rows_keep_with_next(&table.rows)
+    && !paragraph_starts_with_explicit_flow_break(next)
+  {
+    Some(next)
+  } else {
+    None
+  }
 }
 
 fn block_should_stay_together(
@@ -26114,15 +26668,7 @@ fn block_should_stay_together(
           && paragraph.format.keep_with_next
           && matches!(next, Some(Block::Paragraph(next)) if !paragraph_starts_with_explicit_flow_break(next)))
     }
-    Block::Table(table) => {
-      // A one-row table inherits keepNext from its first cell paragraph. Word
-      // keeps the entire row with the following body paragraph, including an
-      // empty paragraph mark after the table.
-      table.placement.is_none()
-        && table.rows.len() == 1
-        && table.rows[0].keep_with_next
-        && matches!(next, Some(Block::Paragraph(next)) if !paragraph_starts_with_explicit_flow_break(next))
-    }
+    Block::Table(table) => table_kept_successor(table, next).is_some(),
     Block::Frame(_) => false,
   }
 }
@@ -26179,17 +26725,11 @@ fn keep_group_height(
       + following_prefix(next, text_metrics);
   }
   if let Block::Table(table) = block
-    && table.placement.is_none()
-    && table.rows.len() == 1
-    && table.rows[0].keep_with_next
-    && let Some(Block::Paragraph(next)) = next
-    && !paragraph_starts_with_explicit_flow_break(next)
+    && let Some(next) = table_kept_successor(table, next)
   {
     // The body-block cursor reserves one default line before admitting the
     // next sibling, even when its own font makes a smaller paragraph mark.
-    // Use that same admission height while keeping this row with the next
-    // paragraph; otherwise the row stays on the master and the paragraph is
-    // immediately advanced alone.
+    // Use that same admission height to avoid advancing this paragraph alone.
     height += following_prefix(next, text_metrics).max(DEFAULT_LINE_HEIGHT_PT);
   }
   height
@@ -26372,6 +26912,18 @@ fn estimated_paragraph_content_extents(
   flow: FlowContext,
   text_metrics: &mut TextMetrics,
 ) -> EstimatedParagraphContentExtents {
+  estimated_paragraph_content_extents_from(paragraph, flow, text_metrics, None)
+}
+
+fn estimated_paragraph_content_extents_from(
+  paragraph: &crate::docx::Paragraph,
+  flow: FlowContext,
+  text_metrics: &mut TextMetrics,
+  paragraph_top: Option<f32>,
+) -> EstimatedParagraphContentExtents {
+  let anchor_y = |placement, line_top| {
+    floating_anchor_reference_y(placement, paragraph_top.unwrap_or(line_top), line_top)
+  };
   let (indent_left_pt, indent_right_pt, first_line_indent_pt) =
     resolved_paragraph_indents(paragraph, text_metrics);
   let content_width =
@@ -26871,7 +27423,7 @@ fn estimated_paragraph_content_extents(
             && !segment.chars().all(char::is_whitespace)
           {
             for text in emergency_character_segments(&segment) {
-              let width = text_metrics.measure_text(&text, &run.style);
+              let width = text_metrics.measure_text(text, &run.style);
               if width > fit_content_width(content_height) && text.chars().count() > 1 {
                 for ch in text.chars() {
                   let mut encoded = [0; 4];
@@ -26922,15 +27474,15 @@ fn estimated_paragraph_content_extents(
               }
               x += width;
               line_text_extents
-                .include_ignored_blank(TextPortion::from_run(run, &text), text_metrics);
-              if segment_affects_line_height(&text) {
+                .include_ignored_blank(TextPortion::from_run(run, text), text_metrics);
+              if segment_affects_line_height(text) {
                 line_height = include_text_height(
                   line_height,
                   paragraph,
                   flow,
                   text_frame,
                   &mut line_text_extents,
-                  TextPortion::from_run(run, &text),
+                  TextPortion::from_run(run, text),
                   text_metrics,
                 );
               }
@@ -27062,10 +27614,12 @@ fn estimated_paragraph_content_extents(
           line_height = line_height.max(ruby_height);
         }
       }
-      InlineItem::LegacyFormCheckBox(check_box) => {
-        let size_pt = inline_text_height(&check_box.style, text_metrics);
+      InlineItem::LegacyFormControl(control) => {
+        let metrics = FormControlMetrics::measure(control, text_metrics);
         has_flow_content = true;
-        if x + size_pt > fit_content_right(content_height) && x > fit_content_left(content_height) {
+        if x + metrics.width_pt > fit_content_right(content_height)
+          && x > fit_content_left(content_height)
+        {
           finish_line(
             &mut content_height,
             &mut line_height,
@@ -27076,8 +27630,9 @@ fn estimated_paragraph_content_extents(
           );
           x = 0.0;
         }
-        x += size_pt.min(fit_content_width(content_height));
+        x += metrics.width_pt.min(fit_content_width(content_height));
         if !matches!(text_frame.line_height_rule, LineHeightRule::Exact) {
+          let size_pt = metrics.include(&mut line_text_extents);
           let resolved_size_pt =
             document_grid_line_metrics(size_pt, paragraph, flow.setup, flow.text_segmentation)
               .map_or(size_pt, |metrics| metrics.height_pt);
@@ -27106,7 +27661,10 @@ fn estimated_paragraph_content_extents(
               | TextSegmentation::FooterSlot
           )
         {
-          if placement.behind_text && !line_reference_forces_layout_in_cell(placement, flow) {
+          if placement.behind_text
+            && !cell_owned_floating_object(placement, flow)
+            && !line_reference_forces_layout_in_cell(placement, flow)
+          {
             continue;
           }
           if flow.text_segmentation.is_repeating_slot()
@@ -27117,7 +27675,7 @@ fn estimated_paragraph_content_extents(
           {
             continue;
           }
-          if cell_owned_drawingml_object(placement, flow) && placement.wrap == ImageWrapMode::None {
+          if cell_owned_floating_object(placement, flow) && placement.wrap == ImageWrapMode::None {
             // Native cell controls and Writer lcl_CalcMinCellHeight ignore
             // wrap-through anchors when measuring cell growth. layoutInCell
             // owns their position, not an additional inline height.
@@ -27129,7 +27687,7 @@ fn estimated_paragraph_content_extents(
             flow,
             text_frame.paragraph_indents(),
             x,
-            content_height,
+            anchor_y(placement, content_height),
             metrics.frame_width_pt,
             metrics.frame_height_pt,
           );
@@ -27150,7 +27708,7 @@ fn estimated_paragraph_content_extents(
           } else {
             paragraph_floating_bottom = paragraph_floating_bottom.max(bottom);
           }
-          let clears_anchor_line = cell_owned_drawingml_object(placement, flow)
+          let clears_anchor_line = cell_owned_floating_object(placement, flow)
             && image_y - placement.margin_top_pt < content_height + line_height
             && bottom > content_height
             && (placement.wrap == ImageWrapMode::TopBottom
@@ -27160,7 +27718,7 @@ fn estimated_paragraph_content_extents(
                   flow.content_left_pt + indent_left_pt + fit_content_right(content_height),
                   content_height,
                   line_height,
-                  &[drawingml_square_wrap_exclusion(
+                  &[square_wrap_exclusion(
                     WrapExclusion {
                       left_pt: frame_x + metrics.content_offset_x_pt - placement.margin_left_pt,
                       right_pt: frame_x
@@ -27232,10 +27790,10 @@ fn estimated_paragraph_content_extents(
           && flow.text_segmentation == TextSegmentation::Body
           && matches!(shape.placement,
             crate::docx::ImagePlacement::Floating(placement)
-              if placement.paint_order.is_vml()
+              if placement.paint_order.is_legacy_drawing()
                 && matches!(placement.wrap, ImageWrapMode::None | ImageWrapMode::Through))
         {
-          // A non-wrapping VML float paints independently of the frame's
+          // A non-wrapping VML or OfficeArt float paints independently of the frame's
           // text lines. Native Word mode11/15 controls keep frame height
           // unchanged for 12/24/48pt rectangles; inline counterparts grow it.
           // Do not fall through to inline object-portion measurement.
@@ -27375,7 +27933,7 @@ fn estimated_paragraph_content_extents(
             flow,
             text_frame.paragraph_indents(),
             x,
-            content_height,
+            anchor_y(placement, content_height),
             metrics.frame_width_pt,
             metrics.frame_height_pt,
           );
@@ -27389,7 +27947,7 @@ fn estimated_paragraph_content_extents(
             )
           };
           let bottom = shape_y + metrics.content_height_pt + placement.margin_bottom_pt;
-          if cell_owned_drawingml_object(placement, flow) && placement.wrap == ImageWrapMode::None {
+          if cell_owned_floating_object(placement, flow) && placement.wrap == ImageWrapMode::None {
             // Native WPS controls keep row growth independent of no-wrap
             // geometry. Vertical alignment still includes the floating bounds
             // (ISO 29500 doNotVertAlignCellWithSp, default behavior). Retain
@@ -27809,22 +28367,21 @@ fn paragraph_spacing_before(
     // w:spacing@before remains effective (large-para-top-margin.docx).
     return 0.0;
   }
-  let cell_floating_anchor = flow.text_segmentation == TextSegmentation::TableCell
-    && matches!(previous, Some(Block::Table(table))
-      if table.placement.is_some() && table.following_text_flow);
-  if (previous.is_none() || cell_floating_anchor)
-    && paragraph.format.spacing_before_auto == Some(true)
+  let floating_anchor = matches!(previous, Some(Block::Table(table))
+  if table.placement.is_some() && match flow.text_segmentation {
+    TextSegmentation::TableCell => table.following_text_flow,
+    TextSegmentation::Body => !table.following_text_flow,
+    _ => false,
+  });
+  let first_paragraph = previous.is_none()
     && (matches!(
       flow.text_segmentation,
       TextSegmentation::DrawingLayer | TextSegmentation::TableCell
-    ) || (flow.text_segmentation == TextSegmentation::Body && flow.section_index == 0))
-  {
-    // DomainMapper suppresses automatic top spacing for the first paragraph
-    // in a shape, the first paragraph in the first section, and the first
-    // paragraph in a table cell. A cell-owned floating table's following
-    // paragraph is its anchor. Word also suppresses that anchor's automatic
-    // upper space when an ordinary paragraph precedes the fly. Inline tables
-    // and explicitly authored upper space retain their separate owners.
+    ) || (flow.text_segmentation == TextSegmentation::Body && flow.section_index == 0));
+  if (first_paragraph || floating_anchor) && paragraph.format.spacing_before_auto == Some(true) {
+    // The paragraph following a floating table is its anchor. Word drops
+    // its automatic upper space in both body and cell stories. Explicit
+    // before space and the preceding paragraph's lower space still apply.
     return 0.0;
   }
   if previous.is_none()
@@ -28079,6 +28636,13 @@ fn paragraph_spacing_after(
   next: Option<&Block>,
   flow: FlowContext,
 ) -> f32 {
+  if paragraph.format.hidden_separator
+    && matches!(next, Some(Block::Table(table)) if table.placement.is_none())
+  {
+    // Word's visible/hidden mark control keeps the preceding text on its
+    // baseline while removing that mark's lower margin before an inline table.
+    return 0.0;
+  }
   if next.is_none()
     && flow.text_segmentation == TextSegmentation::TableCell
     && paragraph.format.contextual_spacing
@@ -28446,11 +29010,6 @@ fn layout_document_block(
         ParagraphShadingContext::for_blocks(previous, paragraph, next, target.text_metrics);
       let mut ignore_top_margin_at_page_start = false;
       if let Some(frame) = paragraph_frame(paragraph) {
-        let mut flow = flow;
-        if floating_frame_page_break_before_applies(&frame, target.current, flow) {
-          (flow, y) = force_page_break(flow, target.current, target.pages);
-        }
-        note_body_content_frame(target.current, flow);
         return layout_floating_frame(
           &frame,
           flow,
@@ -28615,21 +29174,14 @@ fn layout_document_block(
       }
       (table_flow, table_bottom + nested_spacing.carried_after_pt)
     }
-    Block::Frame(frame) => {
-      let mut flow = flow;
-      if floating_frame_page_break_before_applies(frame, target.current, flow) {
-        (flow, y) = force_page_break(flow, target.current, target.pages);
-      }
-      note_body_content_frame(target.current, flow);
-      layout_floating_frame(
-        frame,
-        flow,
-        target.current,
-        target.pages,
-        target.text_metrics,
-        y,
-      )
-    }
+    Block::Frame(frame) => layout_floating_frame(
+      frame,
+      flow,
+      target.current,
+      target.pages,
+      target.text_metrics,
+      y,
+    ),
   }
 }
 
@@ -29000,14 +29552,41 @@ fn paragraph_frame(paragraph: &crate::docx::Paragraph) -> Option<FloatingFrame> 
 
 fn layout_floating_frame(
   frame: &FloatingFrame,
-  flow: FlowContext,
+  mut flow: FlowContext,
   current: &mut Page,
-  pages: &mut [Page],
+  pages: &mut Vec<Page>,
   text_metrics: &mut TextMetrics,
-  y: f32,
+  mut y: f32,
 ) -> (FlowContext, f32) {
-  let width = floating_frame_width(frame, flow, text_metrics);
-  let height = frame_height_for_width(frame, flow, text_metrics, width);
+  if floating_frame_page_break_before_applies(frame, current, flow) {
+    (flow, y) = force_page_break(flow, current, pages);
+  }
+  let measure = |flow, metrics: &mut TextMetrics| {
+    let width = floating_frame_width(frame, flow, metrics);
+    (width, frame_height_for_width(frame, flow, metrics, width))
+  };
+  let (mut width, mut height) = measure(flow, text_metrics);
+  // Word 97–2003 tests the complete bordered frame at the body cursor
+  // before applying its absolute offset. An empty column accepts even an
+  // oversized frame. A replayed reservation has already made this choice.
+  if flow.compatibility_mode == 11
+    && flow.text_segmentation == TextSegmentation::Body
+    && !flow.inside_paragraph_frame
+    && frame.vertical_text_flow.is_none()
+    && !frame.drop_cap
+    && frame.placement.wrap == FrameWrapMode::Around
+    && y > flow.content_top_pt + LAYOUT_EPSILON_PT
+    && ((y + height - flow.content_bottom) * units::TWIPS_PER_POINT).round() > 0.0
+    && current
+      .body_drawing_wraps
+      .as_deref()
+      .and_then(|catalog| catalog.block_reservation(flow, pages.len()))
+      .is_none()
+  {
+    (flow, y) = advance_section_flow(flow, current, pages);
+    (width, height) = measure(flow, text_metrics);
+  }
+  note_body_content_frame(current, flow);
   let cell_baseline_origin = flow.text_segmentation == TextSegmentation::TableCell
     && flow.horizontal_table_cell
     && !flow.table_cell_cursor_is_line_top
@@ -29078,7 +29657,7 @@ fn layout_floating_frame(
     content_width: width,
     inside_paragraph_frame: true,
     paragraph_frame_translation_y_pt: frame.vertical_text_flow.is_none().then_some(frame_y - y),
-    paragraph_frame_numeric_offset_decoded: paragraph_frame_numeric_offset_axes(placement),
+    paragraph_frame_numeric_offset_decoded: paragraph_frame_numeric_offset_axes(placement, flow),
     ..flow
   };
   let writing_transform = frame.vertical_text_flow.map(|direction| {
@@ -29406,6 +29985,12 @@ fn paragraph_frame_table_content_width(
   grid_width: f32,
   compatibility_mode: u16,
 ) -> f32 {
+  // Restore the signed indent that AutoFit will deduct inside this frame.
+  let grid_width = if table.layout == TableLayoutMode::AutoFit {
+    grid_width + automatic_inline_table_indent(table, compatibility_mode)
+  } else {
+    grid_width
+  };
   let Some(row) = table
     .rows
     .first()
@@ -29948,7 +30533,7 @@ fn push_note_separator_mark(
   current: &mut Page,
   mark: &NoteSeparatorMark,
   x_pt: f32,
-  baseline_pt: f32,
+  (line_top_pt, ascent_pt): (f32, f32),
   width_pt: f32,
   text_metrics: &mut TextMetrics,
 ) {
@@ -29956,10 +30541,14 @@ fn push_note_separator_mark(
   // controls place its top at the shared baseline minus OS/2 yStrikeoutPosition;
   // yStrikeoutSize independently owns its filled thickness (600dpi grid).
   let decoration = text_metrics.text_decoration_metrics(&mark.style);
-  let y_pt = units::quantize_points_to_office_print_grid(baseline_pt)
-    - units::quantize_points_to_office_print_grid(decoration.strikethrough_offset_pt);
-  let thickness = units::quantize_points_to_office_print_grid(decoration.strikethrough_width_pt)
-    .max(units::POINTS_PER_INCH / WORD_FIXED_OUTPUT_DPI);
+  // The printer realizes the line origin and ascent separately. Rounding
+  // their point sum shifts the rule by a dot at half-dot section margins.
+  let dots = common::wordprocessing_device::source_coordinate;
+  let left = dots(x_pt);
+  let top = dots(line_top_pt) + dots(ascent_pt) - dots(decoration.strikethrough_offset_pt);
+  let bottom = top + dots(decoration.strikethrough_width_pt).max(1);
+  let (x_pt, y_pt, width_pt, thickness) =
+    word_device_rectangle(current, (left, top, left + dots(width_pt), bottom));
   current.items.push(PageItem::Rect(RectItem {
     x_pt,
     y_pt,
@@ -29982,6 +30571,11 @@ fn footnote_boss_reserve(
   flow: FlowContext,
   text_metrics: &mut TextMetrics,
 ) -> FlowContext {
+  if footnote_columns::legacy::has_notes(existing_page, flow.section_index)
+    && pending_block_footnote_ids(block, document, emitted_footnotes).is_empty()
+  {
+    return footnote_columns::legacy::reserve(existing_page, flow.column_page_index, flow);
+  }
   if let Some(plan) = &existing_page.prepared_column_footnotes {
     return FlowContext {
       content_bottom: flow
@@ -30078,6 +30672,38 @@ fn referenced_footnote_area_measurement(
   let mut measurement = measure_note_stories(&stories, preceding_block, flow, text_metrics);
   measurement.height_pt += separator_height;
   measurement
+}
+
+// In legacy Word a natural row split can leave a single line on the
+// earlier page. If the complete cell fits until its footnote is reserved,
+// Word instead keeps a short widow-controlled paragraph with its callout.
+fn table_footnote_keep_top(table: &Table, page: &Page, item: usize) -> Option<f32> {
+  let fragment = page.frame_fragments.iter().find(|fragment| {
+    fragment.kind == FrameFragmentKind::TableCell
+      && fragment.item_start <= item
+      && item < fragment.item_end
+  })?;
+  if fragment.split != FragmentSplitKind::Complete {
+    return None;
+  }
+  let cell = table
+    .rows
+    .get(fragment.row_index)?
+    .cells
+    .get(fragment.cell_index?)?;
+  let [Block::Paragraph(paragraph)] = cell.blocks.as_slice() else {
+    return None;
+  };
+  if paragraph.format.widow_control == Some(false) {
+    return None;
+  }
+  let long_enough_to_split = page.frame_fragments.iter().any(|line| {
+    line.kind == FrameFragmentKind::ParagraphLine
+      && line.item_start >= fragment.item_start
+      && line.item_end <= fragment.item_end
+      && line.index + 1 >= DEFAULT_ORPHAN_LINES + DEFAULT_WIDOW_LINES
+  });
+  (!long_enough_to_split).then_some(fragment.bounds?.y_pt)
 }
 
 fn pending_block_footnote_ids(
@@ -30752,10 +31378,8 @@ fn align_page_body_vertically(
     let alignment = document
       .sections
       .get(page.section_index)
-      .and_then(|section| section.section_properties.as_ref())
-      .and_then(|section| section.vertical_text_alignment_on_page.as_ref())
-      .map(|alignment| alignment.val)
-      .unwrap_or(w::VerticalJustificationValues::Top);
+      .map(|section| section.page_vertical_alignment)
+      .unwrap_or_default();
     if alignment == w::VerticalJustificationValues::Top {
       continue;
     }
@@ -30834,15 +31458,15 @@ fn align_page_body_vertically(
         // Vertical justification distributes extra space between paragraphs,
         // preserving their wrapped line pitch. Native one-paragraph controls
         // stay at the top: a text line is not a paragraph boundary.
-        let mut starts = frames
-          .iter()
-          .filter(|frame| {
-            frame.page_index == page_index
-              && frame.kind != FollowFrameKind::Notes
-              && body_indices
-                .iter()
-                .any(|index| *index >= frame.item_start && *index < frame.item_end)
-          })
+        let body_frames = frames.iter().filter(|frame| {
+          frame.page_index == page_index
+            && frame.kind != FollowFrameKind::Notes
+            && body_indices
+              .iter()
+              .any(|index| *index >= frame.item_start && *index < frame.item_end)
+        });
+        let mut starts = body_frames
+          .clone()
           .filter_map(|frame| {
             frame
               .lines
@@ -30856,28 +31480,31 @@ fn align_page_body_vertically(
         // Paragraphs connected by one wrap band form one alignment block.
         // Native two/three-paragraph controls keep the text beside the box
         // together, distributing only the later independent paragraph.
-        for item in &page.items {
+        let drawings = page.items.iter().filter_map(|item| {
           let PageItem::FloatingDrawing {
             body_vertical_alignment: Some(alignment),
             ..
           } = item
           else {
-            continue;
+            return None;
           };
-          let bottom = alignment.bounds.y_pt + alignment.bounds.height_pt;
-          let first = frames
-            .iter()
-            .filter(|frame| {
-              frame.page_index == page_index
-                && frame.kind != FollowFrameKind::Notes
-                && body_indices
-                  .iter()
-                  .any(|index| *index >= frame.item_start && *index < frame.item_end)
-            })
+          let bounds = alignment.bounds;
+          Some((bounds.y_pt, bounds.y_pt + bounds.height_pt))
+        });
+        // A paragraph frame has its own text start inside the wrap band.
+        // Splitting there would stretch a paragraph that flows beside it.
+        let paragraph_frames = page
+          .wrap_exclusions
+          .iter()
+          .filter(|wrap| wrap.owner == WrapExclusionOwner::ParagraphFrame && !wrap.blocks_flow)
+          .map(|wrap| (wrap.top_pt, wrap.bottom_pt));
+        for (band_top, bottom) in drawings.chain(paragraph_frames) {
+          let first = body_frames
+            .clone()
             .filter_map(|frame| {
               let top = frame.lines.first()?.y_pt;
               let end = body_frame_flow_bottom(frame)?;
-              (top < bottom && end > alignment.bounds.y_pt).then_some(top)
+              (top < bottom && end > band_top).then_some(top)
             })
             .reduce(f32::min);
           if let Some(first) = first {
@@ -31679,6 +32306,48 @@ struct RepeatingFrameSink<'a> {
   page_index: usize,
   collect_items: bool,
   frames: &'a mut Vec<LayoutFrame>,
+  resolve_page_field: &'a dyn Fn(&DynamicFieldKind) -> Option<String>,
+}
+
+fn repeating_frame_with_measured_page_fields<'a>(
+  block: &'a Block,
+  resolve: &dyn Fn(&DynamicFieldKind) -> Option<String>,
+  page_number_format: FieldNumberFormat,
+) -> Cow<'a, Block> {
+  let Block::Frame(frame) = block else {
+    return Cow::Borrowed(block);
+  };
+  if frame.width_pt.is_some()
+    || !frame.blocks.iter().any(|child| {
+      block_paragraph(Some(child)).is_some_and(|paragraph| {
+        paragraph.inlines.iter().any(|inline| matches!(inline, InlineItem::Text(run)
+          if matches!(&run.dynamic_field, Some(DynamicFieldKind::Page { .. } | DynamicFieldKind::NumPages { .. }))))
+      })
+    })
+  {
+    return Cow::Borrowed(block);
+  }
+  // The frame is placed using its content width. Finishing PAGE after layout
+  // cannot keep its right edge fixed when the number gains a digit.
+  let mut frame = frame.clone();
+  for child in &mut frame.blocks {
+    let Block::Paragraph(paragraph) = child else {
+      continue;
+    };
+    for inline in &mut paragraph.inlines {
+      if let InlineItem::Text(run) = inline
+        && let Some(field) = &run.dynamic_field
+        && let Some(mut value) = resolve(field)
+      {
+        if run.style.uppercase {
+          value = super::word_caps_text(&value, run.style.language.as_deref());
+        }
+        run.text = value;
+        apply_page_number_field_font_context(Some(field), page_number_format, &mut run.style);
+      }
+    }
+  }
+  Cow::Owned(Block::Frame(frame))
 }
 
 fn layout_repeating_blocks_with_frames_into_page(
@@ -31690,7 +32359,16 @@ fn layout_repeating_blocks_with_frames_into_page(
   flow: FlowContext,
   frame_sink: RepeatingFrameSink<'_>,
 ) -> f32 {
+  let frame_start = frame_sink.frames.len();
+  let mut first_float = None;
+  let mut following_flow_items = Vec::new();
   for (block_index, block) in blocks.iter().enumerate() {
+    let resolved = repeating_frame_with_measured_page_fields(
+      block,
+      frame_sink.resolve_page_field,
+      flow.setup.page_number_format,
+    );
+    let block = resolved.as_ref();
     let item_start = page.items.len();
     let fragment_start = page.frame_fragments.len();
     let influence_start = page.frame_influences.len();
@@ -31711,6 +32389,11 @@ fn layout_repeating_blocks_with_frames_into_page(
     );
 
     let item_end = page.items.len();
+    if matches!(block, Block::Frame(_)) && item_end > item_start {
+      first_float.get_or_insert(item_start);
+    } else if first_float.is_some() {
+      following_flow_items.extend(item_start..item_end);
+    }
     let kind = follow_kind_for_block(block);
     let lines = line_boxes_for_items(&page.items, item_start, item_end, text_metrics);
     let mut fragments = page_frame_fragments(
@@ -31758,6 +32441,16 @@ fn layout_repeating_blocks_with_frames_into_page(
       invalidation: FrameInvalidation::Clean,
     });
   }
+  // Word places paragraph frames in source order but paints them over the
+  // ordinary story, including its shading. Keep header and footer separate.
+  if let Some(before) = first_float
+    && !following_flow_items.is_empty()
+  {
+    let order = paint_items_first(page, before, &following_flow_items);
+    for frame in &mut frame_sink.frames[frame_start..] {
+      remap_layout_frame_item_records(frame, &order);
+    }
+  }
   y
 }
 
@@ -31778,7 +32471,7 @@ fn paragraph_uses_wrap_exclusion(exclusion: &WrapExclusion, flow: FlowContext) -
     // Table cells and nested frames retain their own formatting scope.
     return flow.text_segmentation == TextSegmentation::Body
       && !flow.inside_paragraph_frame
-      && exclusion.bottom_pt > flow.content_top_pt + LAYOUT_EPSILON_PT;
+      && exclusion.reaches_line_top(flow.content_top_pt);
   }
   if flow.table_cell_in_header_footer
     && exclusion.owner == WrapExclusionOwner::RepeatingPageOwnedCellDrawing
@@ -31789,14 +32482,12 @@ fn paragraph_uses_wrap_exclusion(exclusion: &WrapExclusion, flow: FlowContext) -
     // independent mode/layoutInCell/wrap Office controls.
     return false;
   }
-  // Word 2007/2010 header/footer text ignores side wrapping around drawings
-  // and paragraph frames in its own repeating story. Word 2013 enables it;
-  // native mode12/14/15 body/header/footer opposites distinguish this owner
-  // from a generic tab change. Body and table-cell text keep their normal
-  // wrap contract. Retain Page metadata for independent frame placement and
-  // the separate main-story catalog (SwTextFly::InitAnchoredObjList).
+  // In modes 11–14 a header/footer ignores its own floating drawings, even
+  // with top/bottom wrapping. The body still clears them. Mode 15 also
+  // displaces the inline content of the repeating story (Bug50936_3).
+  // Paragraph frames and cell-owned drawings keep their vertical clearance.
   !(exclusion.owner.is_drawing() || exclusion.owner.is_paragraph_frame())
-    || exclusion.blocks_flow
+    || (exclusion.blocks_flow && exclusion.owner != WrapExclusionOwner::Drawing)
     || flow.compatibility_mode >= 15
     || !flow.text_segmentation.is_repeating_slot()
 }
@@ -31822,10 +32513,18 @@ fn paragraph_wrap_exclusion(
   if !paragraph_uses_wrap_exclusion(&exclusion, flow) {
     return None;
   }
+  if exclusion.owner == WrapExclusionOwner::FloatingTable
+    && flow.text_segmentation == TextSegmentation::Body
+    && !flow.inside_paragraph_frame
+  {
+    // A 360-twip lane beside a Word table admits even a short word;
+    // a 359-twip lane clears to the actual bottom of the table.
+    reserve_wrap_side_lanes(&mut exclusion, flow, 360.0);
+  }
   if exclusion.owner == WrapExclusionOwner::HeaderParagraphFrame
     && !exclusion.blocks_flow
     && exclusion.side == ImageWrapSide::BothSides
-    && let Some((left, right)) = paragraph_frame_side_lanes(&exclusion, flow)
+    && let Some((left, right)) = wrap_side_lanes(&exclusion, flow, 1440.0)
   {
     // Native Auto/Around/Tight/Through controls retain every body lane at
     // least one inch wide, including both sides of the same header frame.
@@ -31844,24 +32543,25 @@ fn paragraph_wrap_exclusion(
   Some(exclusion)
 }
 
-fn paragraph_frame_side_lanes(
+fn wrap_side_lanes(
   exclusion: &WrapExclusion,
   flow: FlowContext,
+  minimum_twips: f32,
 ) -> Option<(bool, bool)> {
   let column_left = flow.content_left_pt;
   let column_right = column_left + flow.content_width;
   if !exclusion.overlaps_horizontal_span(column_left, column_right) {
     return None;
   }
-  let unusable = |gap: f32| (gap * units::TWIPS_PER_POINT).round() < 1440.0;
+  let unusable = |gap: f32| (gap * units::TWIPS_PER_POINT).round() < minimum_twips;
   Some((
     !unusable(exclusion.left_pt - column_left),
     !unusable(column_right - exclusion.right_pt),
   ))
 }
 
-fn reserve_paragraph_frame_side_lanes(exclusion: &mut WrapExclusion, flow: FlowContext) {
-  let Some((left, right)) = paragraph_frame_side_lanes(exclusion, flow) else {
+fn reserve_wrap_side_lanes(exclusion: &mut WrapExclusion, flow: FlowContext, minimum_twips: f32) {
+  let Some((left, right)) = wrap_side_lanes(exclusion, flow, minimum_twips) else {
     return;
   };
   if !left {
@@ -31958,29 +32658,7 @@ fn apply_headers_and_footers(
   let total_pages = pages
     .len()
     .saturating_sub(usize::from(document.num_pages_excludes_cover));
-  let has_rich_conditions = [
-    document.header_blocks.as_slice(),
-    document.footer_blocks.as_slice(),
-    document.first_header_blocks.as_slice(),
-    document.first_footer_blocks.as_slice(),
-  ]
-  .into_iter()
-  .chain(document.sections.iter().flat_map(|section| {
-    [
-      section.header_blocks.as_slice(),
-      section.footer_blocks.as_slice(),
-      section.first_header_blocks.as_slice(),
-      section.first_footer_blocks.as_slice(),
-      section.even_header_blocks.as_slice(),
-      section.even_footer_blocks.as_slice(),
-    ]
-  }))
-  .any(super::conditional_field::contains);
-  let page_chapters = if has_rich_conditions {
-    chapter_page_numbers::resolve(pages)
-  } else {
-    Default::default()
-  };
+  let page_chapters = chapter_page_numbers::resolve(pages);
   for (index, page) in pages.iter_mut().enumerate() {
     if page.explicit_empty_page {
       // LibreOffice SwPageFrame::PreparePage() has no lower layout frames for
@@ -32096,6 +32774,7 @@ fn apply_headers_and_footers(
         page_index: index,
         collect_items: collect_frame_items,
         frames: &mut adornment_frames,
+        resolve_page_field: &resolve_operand,
       },
     );
 
@@ -32186,6 +32865,7 @@ fn apply_headers_and_footers(
         page_index: index,
         collect_items: collect_frame_items,
         frames: &mut adornment_frames,
+        resolve_page_field: &resolve_operand,
       },
     );
 
@@ -32335,7 +33015,7 @@ pub(super) fn block_has_visible_body_content(block: &Block) -> bool {
       | InlineItem::TwoLines(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
-      | InlineItem::LegacyFormCheckBox(_) => true,
+      | InlineItem::LegacyFormControl(_) => true,
       InlineItem::PositionalTab(_) => false,
       InlineItem::BookmarkStart(_) | InlineItem::SequenceCounter(_) => false,
       InlineItem::FormWidgetStart(_)
@@ -32482,7 +33162,7 @@ fn wrap_floating_page_item_range(
   // bitmap is hoisted after the body while its frame outline stays in the
   // cell and gets painted beneath that bitmap. Word paints the bitmap, then
   // its outline, above the cell border (tdf160077_layoutInCellC).
-  // A no-wrap WPS textbox owns an independent anchored story, including a
+  // A no-wrap Word textbox owns an independent anchored story, including a
   // noFill textbox represented by one Text item. Keep that story atomic so
   // complete-cell filtering and later line alignment cannot treat its text
   // as ordinary cell content (Native fdo68607 offset/fill/layer controls).
@@ -32711,29 +33391,21 @@ fn remap_page_item_records(page: &mut Page, order: &impl PageItemRangeMap) {
     .collect();
 }
 
-fn paint_row_backgrounds_before_retained_lowers(
-  page: &mut Page,
-  before: usize,
-  backgrounds: &[usize],
-) {
-  if backgrounds.is_empty() {
-    return;
-  }
-  // Stable partition at the physical owner's boundary. A split child fly
-  // was activated on page advance, before this parent's new backgrounds.
-  // Move only those explicitly recorded backgrounds, retaining all child
-  // rules and text in order. Remap frame ownership in the same linear pass.
+// Stable partition at the physical owner's boundary. The selected indices
+// are in display-list order. Remap page records and return the same mapping
+// for any layout frames that were already collected.
+fn paint_items_first(page: &mut Page, before: usize, first: &[usize]) -> PageItemOrder {
   let mut old_to_new = (0..page.items.len()).collect::<Vec<_>>();
   let mut moved = 0;
   for (old, new) in old_to_new.iter_mut().enumerate().skip(before) {
-    if backgrounds.get(moved) == Some(&old) {
+    if first.get(moved) == Some(&old) {
       *new = before + moved;
       moved += 1;
     } else {
-      *new = old + backgrounds.len() - moved;
+      *new = old + first.len() - moved;
     }
   }
-  debug_assert_eq!(moved, backgrounds.len());
+  debug_assert_eq!(moved, first.len());
   let mut destinations = old_to_new.clone();
   for index in 0..destinations.len() {
     while destinations[index] != index {
@@ -32742,13 +33414,12 @@ fn paint_row_backgrounds_before_retained_lowers(
       destinations.swap(index, destination);
     }
   }
-  remap_page_item_records(
-    page,
-    &PageItemOrder {
-      old_to_new,
-      detached: vec![false; page.items.len()],
-    },
-  );
+  let order = PageItemOrder {
+    old_to_new,
+    detached: vec![false; page.items.len()],
+  };
+  remap_page_item_records(page, &order);
+  order
 }
 
 fn retained_following_table_paint_range(
@@ -32912,6 +33583,7 @@ fn floating_paint_order_key(order: FloatingPaintOrder, compatibility_mode: u16) 
     // An imported mixed story has a common normalized key above. Homogeneous
     // or explicitly assembled layout items keep their authored VML ordering.
     super::model::FloatingPaintOrderSource::VmlZIndex(Some(value)) => (1, i64::from(value)),
+    super::model::FloatingPaintOrderSource::OfficeArtZOrder(value) => (1, i64::from(value)),
     super::model::FloatingPaintOrderSource::Unspecified
     | super::model::FloatingPaintOrderSource::VmlZIndex(None) => (2, 0),
   }
@@ -32971,7 +33643,18 @@ fn apply_page_borders(pages: &mut [Page]) {
       }
       continue;
     }
-    if page_border_bands::paint(page, (left, top, right, bottom), borders)
+    if paragraph_border_bands::paint_frame(
+      page,
+      (left, top, right, bottom),
+      ParagraphBordersModel {
+        top: borders.top,
+        right: borders.right,
+        bottom: borders.bottom,
+        left: borders.left,
+        ..Default::default()
+      },
+      paragraph_border_bands::Reference::Page,
+    ) || page_border_bands::paint(page, (left, top, right, bottom), borders)
       || page_border_shadow::paint(page, (left, top, right, bottom), borders)
     {
       continue;
@@ -33640,7 +34323,7 @@ fn resolve_dynamic_field_text(
     // ECMA-376 §17.3.2.5 applies w:caps to the run's displayed result, just
     // as run_display_text does during import. PAGE/PAGEREF/STYLEREF replace
     // that imported text after pagination, before remeasuring/alignment.
-    text.text = text.text.to_uppercase();
+    text.text = super::word_caps_text(&text.text, text.style.language.as_deref());
   }
   if !missing_page_reference {
     apply_page_number_field_font_context(
@@ -33864,12 +34547,14 @@ fn resize_dynamic_field_tab_leaders(items: &mut [PageItem], text_metrics: &mut T
     let Some(anchor) = field.dynamic_field_line_anchor else {
       continue;
     };
-    let rtl_tab = field.paragraph_bidi && anchor.aligned_tab.is_some();
-    if (field.dynamic_field.is_none() && !rtl_tab)
-      || anchor
-        .aligned_tab
-        .is_some_and(|tab| tab.leader == TabLeader::None)
-    {
+    // A normal left tab already spans the prefix and its fixed stop.
+    // A paragraph anchor covers both sides of that tab, so its leftmost
+    // text cannot identify the beginning of the post-tab content.
+    let Some(tab) = anchor.aligned_tab else {
+      continue;
+    };
+    let rtl_tab = field.paragraph_bidi;
+    if (field.dynamic_field.is_none() && !rtl_tab) || tab.leader == TabLeader::None {
       continue;
     }
     let Some((leader_index, leader, fill_char)) = items[..field_index]
@@ -33917,16 +34602,12 @@ fn resize_dynamic_field_tab_leaders(items: &mut [PageItem], text_metrics: &mut T
     } else {
       content_left
     };
-    let leader_layout = anchor
-      .aligned_tab
-      .map_or(TabLeaderLayout::NaturalStart, |tab| tab.leader_layout);
-    let logical_repeat_width = anchor
-      .aligned_tab
-      .map_or(paint_repeat_width, |tab| tab.logical_repeat_width_pt);
+    let leader_layout = tab.leader_layout;
+    let logical_repeat_width = tab.logical_repeat_width_pt;
     if logical_repeat_width <= LAYOUT_EPSILON_PT {
       continue;
     }
-    let start_x_pt = anchor.aligned_tab.map_or(leader.x_pt, |tab| tab.start_x_pt);
+    let start_x_pt = tab.start_x_pt;
     let rtl_grid_first_dot =
       (rtl_tab && leader_layout == TabLeaderLayout::NaturalStart && fill_char == '.')
         .then(|| office_rtl_tab_leader_first_dot_x(aligned_content_x, paint_repeat_width));
@@ -33958,10 +34639,7 @@ fn resize_dynamic_field_tab_leaders(items: &mut [PageItem], text_metrics: &mut T
       };
       word_tab_leader_device_span(left, right, native.source_advance_pt)
     });
-    let count = if anchor
-      .aligned_tab
-      .is_some_and(|tab| tab.inside_field_result)
-    {
+    let count = if tab.inside_field_result {
       0
     } else if let Some((_, count)) = device_span {
       count
@@ -34033,12 +34711,6 @@ fn tab_leader_text_char(text: &TextItem) -> Option<char> {
     .then_some(first)
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-enum PageNoteKind {
-  Footnote,
-  Endnote,
-}
-
 type PageNoteLabels = HashMap<(PageNoteKind, i64), String>;
 
 fn page_note_labels(
@@ -34096,7 +34768,7 @@ fn apply_page_note_labels(document: &mut DocxDocument, labels: &PageNoteLabels) 
     let Some(label) = labels.get(&(kind, id)) else {
       return false;
     };
-    let text = super::run_display_text(label.clone(), run.style.clone());
+    let text = super::run_display_text(label.clone(), &run.style);
     if run.text == text {
       return false;
     }
@@ -34189,7 +34861,7 @@ fn resolve_page_note_numbering(
         continue;
       };
       if let Some(label) = labels.get(&(kind, id)) {
-        text.text = super::run_display_text(label.clone(), text.style.clone());
+        text.text = super::run_display_text(label.clone(), &text.style);
       }
     }
   }
@@ -34210,19 +34882,6 @@ fn format_page_note_number(kind: PageNoteKind, spec: NoteNumberingSpec, value: i
     spec.format
   };
   super::format_numbering_value(value, format, false)
-}
-
-fn page_note_link_parts(url: &str) -> Option<(PageNoteKind, bool, i64)> {
-  let rest = url.strip_prefix("ooxmlsdk-pdf:")?;
-  let (kind, id) = rest.rsplit_once(':')?;
-  let (kind, backlink) = match kind {
-    "footnote-reference" => (PageNoteKind::Footnote, false),
-    "footnote-backlink" => (PageNoteKind::Footnote, true),
-    "endnote-reference" => (PageNoteKind::Endnote, false),
-    "endnote-backlink" => (PageNoteKind::Endnote, true),
-    _ => return None,
-  };
-  Some((kind, backlink, id.parse().ok()?))
 }
 
 #[derive(Clone, Debug)]
@@ -34746,13 +35405,22 @@ fn apply_column_separators(document: &DocxDocument, pages: &mut [Page], frames: 
 }
 
 fn body_flow_for_page(flow: FlowContext, page_number: usize) -> FlowContext {
-  body_flow_with_physical_page_bottom(flow, page_number, None)
+  let limits = body_content_limits_for_page(
+    flow.setup,
+    flow.repeating_slots,
+    page_number,
+    flow.section_page_index,
+  );
+  body_flow_with_page_limits(flow, page_number, limits)
 }
 
-fn body_flow_with_physical_page_bottom(
+// A continuous section changes column and horizontal bounds immediately.
+// Vertical limits belong to the physical page, including its header and
+// footer. Only a page advance selects the next section's vertical margins.
+fn body_flow_with_page_limits(
   mut flow: FlowContext,
   page_number: usize,
-  physical_page_bottom: Option<f32>,
+  (content_top_pt, body_content_bottom_pt): (f32, f32),
 ) -> FlowContext {
   let page_index = page_number.saturating_sub(1);
   if matches!(
@@ -34776,18 +35444,6 @@ fn body_flow_with_physical_page_bottom(
     flow.columns.balanced_height_pt = Some(height_pt);
     flow.columns.pending_balance = None;
   }
-  let (content_top_pt, section_bottom_pt) = body_content_limits_for_page(
-    flow.setup,
-    flow.repeating_slots,
-    page_number,
-    flow.section_page_index,
-  );
-  // A continuous section changes its body frame, but the existing physical
-  // page still owns both its bottom margin and its selected footer. Native
-  // first/default footer-height controls distinguish these owners even when
-  // the sections have identical margins. Keep the new section's slots and
-  // setup for physical follows; a same-page column still retains this limit.
-  let body_content_bottom_pt = physical_page_bottom.unwrap_or(section_bottom_pt);
   let mut content_bottom = body_content_bottom_pt;
   if let Some(height_pt) = flow.columns.balanced_height_pt {
     content_bottom = content_bottom.min(content_top_pt + height_pt.max(DEFAULT_LINE_HEIGHT_PT));
@@ -34817,23 +35473,13 @@ fn body_content_limits_for_page(
   );
 
   if has_header && !setup.top_margin_was_negative {
-    // A floating-only header has no inline mark/frame to impose the slot's
-    // minimum height. Its objects retain their own body-wrap exclusions.
-    // Native page-position and header-distance controls keep that empty
-    // story at the header distance, independently of the floating table.
-    if header_height > LAYOUT_EPSILON_PT {
-      top = top.max(header_slot_bottom(setup));
-    }
-    // ECMA-376 Part 1 §17.6.11 applies the same nonnegative `top` rule to
-    // every page: body text starts below the greater of the specified margin
-    // and the actual header extent. A title-page header is not an exception.
+    // ECMA-376 Part 1 §17.6.11. Native DOC and DOCX controls down to one
+    // twip use the measured story extent, including on a title page.
+    // Floating objects retain their own body-wrap exclusions.
     top = top.max(setup.header_distance_pt.max(0.0) + header_height);
   }
   if has_footer && !setup.bottom_margin_was_negative {
-    let footer_bottom = (setup.height_pt - setup.footer_distance_pt.max(0.0))
-      .max(0.0)
-      .min(setup.height_pt);
-    bottom = bottom.min(footer_slot_top(setup).min((footer_bottom - footer_height).max(0.0)));
+    bottom = bottom.min(footer_content_top(setup, footer_height));
   }
   // ECMA-376 Part 1 §17.6.5 defines `w:linePitch` as the pitch of each
   // document-grid line; it does not move the section's text area. LibreOffice
@@ -34844,20 +35490,6 @@ fn body_content_limits_for_page(
   }
 
   (top, bottom)
-}
-
-fn header_slot_bottom(setup: PageSetup) -> f32 {
-  setup.header_distance_pt.max(0.0)
-    + header_footer_slot_height(setup.margin_top_pt, setup.header_distance_pt)
-}
-
-fn footer_slot_top(setup: PageSetup) -> f32 {
-  let footer_bottom = (setup.height_pt - setup.footer_distance_pt.max(0.0))
-    .max(0.0)
-    .min(setup.height_pt);
-  (footer_bottom - header_footer_slot_height(setup.margin_bottom_pt, setup.footer_distance_pt))
-    .max(0.0)
-    .min(setup.height_pt)
 }
 
 fn footer_content_top(setup: PageSetup, content_height_pt: f32) -> f32 {
@@ -34876,14 +35508,8 @@ fn footer_content_top(setup: PageSetup, content_height_pt: f32) -> f32 {
   top.max(0.0).min(setup.height_pt)
 }
 
-fn header_footer_slot_height(margin_pt: f32, distance_pt: f32) -> f32 {
-  // Header/footer slots are imported from the page margin and distance, not
-  // from the measured content in the header/footer stream.
-  (margin_pt - distance_pt.max(0.0)).max(units::millimeters_to_points(1.0))
-}
-
 fn repeating_blocks_reserve_space(blocks: &[Block], referenced_story: bool) -> bool {
-  // A later section's own default-story reference can give its sole empty
+  // In DOCX a later section's own default reference can give its sole empty
   // paragraph a body-avoidance frame. Word's tdf129582 header-size controls
   // move section 2's body start as that empty mark grows; removing only that
   // section's reference removes the reservation. Otherwise a sole empty
@@ -34891,12 +35517,13 @@ fn repeating_blocks_reserve_space(blocks: &[Block], referenced_story: bool) -> b
   // Footer controls retain the same inactive style-owned placeholder, even
   // when its distance puts it above the final body line. Direct paragraph
   // layout differences, additional paragraphs and whitespace activate either
-  // story; mark fonts and matching direct overrides alone do not.
+  // story. Mark fonts and matching direct overrides alone do not. DOC
+  // imports any stored line before the guard with its reservation intact.
   match blocks {
     [] => false,
     [Block::Paragraph(paragraph)] => {
       referenced_story
-        || paragraph.format.header_layout_differs_from_style
+        || paragraph.format.reserves_empty_story_line
         || block_has_visible_body_content(&blocks[0])
         || paragraph
           .inlines
@@ -35672,20 +36299,28 @@ fn layout_floating_table(
   } else {
     floating_table_position(placement, flow, y, table_width, physical_height)
   };
-  requested_x += floating_table_horizontal_alignment_offset(table, flow);
-  let column_owned_unsplit = table.split_allowed
-    && flow.columns.count > 1
-    && flow.text_segmentation == TextSegmentation::Body
-    && !table.following_text_flow
-    && placement.vertical_anchor == FrameVerticalAnchor::Text;
-  if !effective_table.split_allowed && !column_owned_unsplit {
-    // ECMA-376 Part 4 §14.8.3.10: doNotBreakWrappedTables retains the fly
-    // on its original page by moving its start upward as needed.
+  requested_x = layout.aligned_floating_x(flow, requested_x, table_width);
+  let body_anchor = flow.text_segmentation == TextSegmentation::Body && !table.following_text_flow;
+  let text_anchor = body_anchor && placement.vertical_anchor == FrameVerticalAnchor::Text;
+  let whole_at_anchor = text_anchor && !effective_table.split_allowed;
+  // A bottom-aligned body table already fits against the section margin.
+  // A taller footer shortens text flow but does not move that alignment
+  // edge, even when doNotBreakWrappedTables is set.
+  let anchored_to_margin = body_anchor && floating_table_aligned_to_bottom_margin(placement);
+  if !effective_table.split_allowed && !whole_at_anchor && !anchored_to_margin {
+    // Numeric page and margin positions can extend into the lower margin.
+    // A text-relative master instead travels with its body anchor below.
+    let bottom =
+      if body_anchor && flow.compatibility_mode < 15 && placement.vertical_alignment.is_none() {
+        flow.setup.height_pt
+      } else {
+        flow.content_bottom
+      };
     requested_frame_y = unsplit_floating_table_start_y(
       requested_frame_y,
       layout.frame.total_height,
       flow.content_top_pt,
-      flow.content_bottom,
+      bottom,
     );
   }
   // Wrap exclusions use the resolved grid plus the modern leading border
@@ -35710,7 +36345,7 @@ fn layout_floating_table(
     requested_frame_y = reserved.image_y;
   } else if let Some(probed_y) = probed_floating_table_frame_y(
     current,
-    placement,
+    floating_table_wrap_placement(table, placement),
     requested_exclusion_x,
     table_width,
     layout.frame.total_height,
@@ -35721,27 +36356,23 @@ fn layout_floating_table(
     // a text-relative table from following the lower which it just displaced.
     requested_frame_y = probed_y;
   }
-  if !table.following_text_flow
-    && flow.text_segmentation == TextSegmentation::Body
-    && placement.vertical_anchor == FrameVerticalAnchor::Text
+  if text_anchor
     && y > flow.content_top_pt + LAYOUT_EPSILON_PT
     && let Some(row) = table.rows.first()
   {
     // Resolve settled fly bounds before testing admission: the negative-offset
     // master stays in place when its anchor is replayed around that master.
-    let minimum = if column_owned_unsplit {
+    let minimum = if whole_at_anchor {
       layout.frame.total_height
-    } else if effective_table.split_allowed && row.exact_height {
+    } else if row.exact_height {
       layout.row_height(0)
-    } else if effective_table.split_allowed {
-      layout.minimum_split_fragment_height(0, row)
     } else {
-      0.0
+      layout.minimum_split_fragment_height(0, row)
     };
-    let (fit_top, closing_border) = if column_owned_unsplit {
-      // Native column controls retain the entire table using the anchor's
-      // remaining body budget, then apply tblpY independently. Contextual
-      // no-split is distinct from doNotBreakWrappedTables' upward clamp.
+    let (fit_top, closing_border) = if whole_at_anchor {
+      // Word admits the complete table against the space remaining at the
+      // anchor, then applies tblpY. This holds both for a column and for
+      // doNotBreakWrappedTables, including negative offsets.
       (
         requested_frame_y - placement.vertical_offset_pt,
         table_bottom_border_paint_extent(table),
@@ -35765,7 +36396,12 @@ fn layout_floating_table(
     let deadline = modern_text_anchored_floating_table_content_bottom(flow, placement)
       .unwrap_or(flow.content_bottom);
     let bottom = fit_top + physical_minimum;
-    let exceeds_deadline = if column_owned_unsplit {
+    let exceeds_deadline = if !table.split_allowed {
+      // doNotBreakWrappedTables requires space beyond the complete table.
+      // A fractional auto line can leave clearance of less than half a
+      // twip where an exact line lands on the deadline and moves the fly.
+      !body_flow_exceeds_bottom(deadline, bottom)
+    } else if whole_at_anchor {
       (bottom * units::TWIPS_PER_POINT).round() > (deadline * units::TWIPS_PER_POINT).round()
     } else {
       // The occupied body anchor retains fractional line heights. Word
@@ -35781,7 +36417,7 @@ fn layout_floating_table(
       (flow, y) = advance_section_flow(flow, current, pages);
       (requested_x, requested_frame_y) =
         floating_table_position(placement, flow, y, table_width, physical_height);
-      requested_x += floating_table_horizontal_alignment_offset(table, flow);
+      requested_x = layout.aligned_floating_x(flow, requested_x, table_width);
     }
   }
   let mut frame_y = floating_table_nonoverlap_y(
@@ -35939,6 +36575,7 @@ fn layout_floating_table(
     }
   }
   for (page_index, page) in frame_pages.iter_mut().enumerate() {
+    let last_page = page_index + 1 == total_frame_pages;
     decorate_floating_table_page_bounds(
       page,
       x,
@@ -35948,17 +36585,20 @@ fn layout_floating_table(
       } else {
         page_items_vertical_bounds(&page.items).map_or(flow.content_top_pt, |(top, _)| top)
       },
-      if page_index + 1 == total_frame_pages {
-        Some(bottom_y)
-      } else {
-        None
-      },
+      last_page.then_some(bottom_y),
     );
     if let Some(bounds) = floating_table_frame_bounds(page, table, text_metrics) {
       page.floating_table_bounds.push(FloatingTableBounds {
         bounds,
         paint_item_range: Some((0, page.items.len())),
-        wrap_bottom_extent_pt: following_table_wrap_bottom_extent(page, table, bounds),
+        // A sibling row clears the closing rule in layout coordinates. A
+        // printer-grid snap can move the painted bottom across a touching
+        // row and incorrectly displace it to the side of its own table.
+        wrap_bottom_extent_pt: if table.following_text_flow && last_page {
+          table_bottom_border_paint_extent(table)
+        } else {
+          0.0
+        },
         allow_overlap: table.allow_overlap,
         following_text_flow: table.following_text_flow,
       });
@@ -36116,6 +36756,25 @@ fn contain_legacy_floating_table_master(page: &mut Page, table: &Table, top: f32
   dy
 }
 
+fn floating_table_wrap_placement(
+  table: &Table,
+  mut placement: FloatingFramePlacement,
+) -> FloatingFramePlacement {
+  if table.align_leading_cell_content
+    && !table.following_text_flow
+    && !table.right_to_left
+    && let Some(row) = table.rows.first()
+    && !row_has_separate_borders(table, row)
+    && let Some(last) = row.cells.len().checked_sub(1)
+  {
+    // Legacy placement uses grid bounds. Word wraps at the outside of
+    // the trailing rule, reserving 15 twips on a borderless edge.
+    placement.margin_right_pt +=
+      vertical_border(table, row, last, false).map_or(0.75, |border| border.width_pt * 0.5);
+  }
+  placement
+}
+
 fn floating_table_exclusion_bounds(
   exclusion: WrapExclusion,
   placement: FloatingFramePlacement,
@@ -36143,20 +36802,30 @@ fn floating_table_bounds_match(first: FrameBounds, second: FrameBounds) -> bool 
     && (first.height_pt - second.height_pt).abs() <= LAYOUT_EPSILON_PT
 }
 
-fn block_uses_preseeded_negative_fly_master(block: &Block, page: &Page) -> bool {
+fn backward_floating_table_placement(table: &Table) -> Option<FloatingFramePlacement> {
+  let placement = table.placement?;
+  if frame_wrap_blocks_flow(placement.wrap) {
+    return None;
+  }
+  // An unsplit table at a fixed page or margin position can also cross
+  // the preceding line. The probe checks for an actual intersection on
+  // the same page before reserving a wrap lane.
+  let reaches_back = if placement.vertical_anchor == FrameVerticalAnchor::Text {
+    placement.vertical_offset_pt < -LAYOUT_EPSILON_PT
+  } else {
+    !table.split_allowed && !table.following_text_flow && placement.vertical_offset_explicit
+  };
+  reaches_back.then_some(placement)
+}
+
+fn block_uses_preseeded_floating_table(block: &Block, page: &Page) -> bool {
   let Block::Table(table) = block else {
     return false;
   };
-  let Some(placement) = table.placement else {
+  let Some(placement) = backward_floating_table_placement(table) else {
     return false;
   };
-  if !table.split_allowed
-    || placement.vertical_anchor != FrameVerticalAnchor::Text
-    || placement.vertical_offset_pt >= -LAYOUT_EPSILON_PT
-    || frame_wrap_blocks_flow(placement.wrap)
-  {
-    return false;
-  }
+  let placement = floating_table_wrap_placement(table, placement);
   page
     .wrap_exclusions
     .iter()
@@ -36505,12 +37174,17 @@ fn last_rendered_row_boundary_in_fitting_table_tail(
 }
 
 fn row_contains_internal_last_rendered_page_break(row: &TableRow) -> bool {
-  row.cells.iter().any(|cell| {
-    cell
-      .blocks
-      .iter()
-      .any(block_contains_internal_last_rendered_page_break)
-  })
+  row
+    .cells
+    .iter()
+    .any(cell_contains_internal_last_rendered_page_break)
+}
+
+fn cell_contains_internal_last_rendered_page_break(cell: &TableCell) -> bool {
+  cell
+    .blocks
+    .iter()
+    .any(block_contains_internal_last_rendered_page_break)
 }
 
 fn block_contains_internal_last_rendered_page_break(block: &Block) -> bool {
@@ -36572,11 +37246,18 @@ fn page_has_painted_table_fragment(page: &Page) -> bool {
   })
 }
 
+fn floating_table_aligned_to_bottom_margin(placement: FloatingFramePlacement) -> bool {
+  placement.vertical_anchor == FrameVerticalAnchor::Margin
+    && matches!(
+      placement.vertical_alignment,
+      Some(FrameVerticalAlignment::Bottom | FrameVerticalAlignment::Outside)
+    )
+}
+
 fn effective_floating_table_split_allowed(table: &Table, flow: FlowContext) -> bool {
   if !table.split_allowed {
     return false;
   }
-  // multi-column sections and for bottom-growing body-relative flys.
   if flow.columns.count > 1 {
     return false;
   }
@@ -36586,13 +37267,9 @@ fn effective_floating_table_split_allowed(table: &Table, flow: FlowContext) -> b
   ) {
     return false;
   }
-  let Some(placement) = table.placement else {
-    return table.split_allowed;
-  };
-  !(matches!(
-    placement.vertical_alignment,
-    Some(FrameVerticalAlignment::Bottom) | Some(FrameVerticalAlignment::Outside)
-  ) && matches!(placement.vertical_anchor, FrameVerticalAnchor::Margin))
+  !table
+    .placement
+    .is_some_and(floating_table_aligned_to_bottom_margin)
 }
 
 fn decorate_floating_table_page_bounds(
@@ -36733,7 +37410,7 @@ fn paragraph_frame_wrap_exclusion(
     // usable; when neither fits, the existing line-clear owner moves below
     // the frame. Measure from the column edges after borders and hSpace.
     // This is distinct from a cell Square picture's quarter-inch clearance.
-    reserve_paragraph_frame_side_lanes(&mut exclusion, flow);
+    reserve_wrap_side_lanes(&mut exclusion, flow, 1440.0);
   }
   Some(exclusion)
 }
@@ -36841,6 +37518,7 @@ fn append_floating_table_wrap_exclusion(
   let right_pt = bounds.x_pt + bounds.width_pt;
   let bottom_pt = bounds.y_pt + bounds.height_pt;
   let blocks_flow = frame_wrap_blocks_flow(placement.wrap);
+  let placement = floating_table_wrap_placement(table, placement);
   let exclusion = WrapExclusion {
     left_pt: if blocks_flow {
       0.0
@@ -36883,15 +37561,17 @@ fn floating_table_frame_bounds(
     };
     let mut row_bottom = row.y_pt + row.height_pt;
     if fragment.row_index + 1 == table.rows.len()
-      && let Some(painted_bottom) = final_row_bottom_border_ink_bottom(&page.items, row, table)
+      && !table.following_text_flow
+      && matches!(
+        fragment.split,
+        FragmentSplitKind::Complete | FragmentSplitKind::Follow
+      )
     {
-      // Row frame heights do not all end on the same side of a collapsed
-      // bottom border: authored fixed rows already cover the painted edge,
-      // while an AutoFit row can stop at its inner edge. Use the actual
-      // final-row border ink to extend only a frame that is genuinely short.
-      // The fly page can contain nested content, so arbitrary item ink must
-      // not be allowed to enlarge the outer table frame.
-      row_bottom = row_bottom.max(painted_bottom);
+      // The last collapsed rule may be owned by just one cell or painted in
+      // several bands. Reserve the same extent as row admission, independent
+      // of paint segmentation and printer rounding. A nested follow-text-flow
+      // table already charges this extent to its parent and wrap rectangle.
+      row_bottom += table_bottom_border_paint_extent(table);
     }
     let (leading, trailing) = modern_floating_table_border_halves(table).unwrap_or_default();
     let row_left = row.x_pt - leading;
@@ -36913,83 +37593,6 @@ fn floating_table_frame_bounds(
       y_pt: top_pt,
       width_pt: (right_pt - left_pt).max(0.0),
       height_pt: (bottom_pt - top_pt).max(0.0),
-    })
-}
-
-fn final_row_bottom_border_ink_bottom(
-  items: &[PageItem],
-  row: FrameBounds,
-  table: &Table,
-) -> Option<f32> {
-  if table.following_text_flow {
-    // A layoutInCell/follow-text-flow fly is measured inside its parent
-    // CellFrame, which already consumes the nested table's painted bottom.
-    // Feeding the same ink into this logical frame height double-counts one
-    // border at each nesting level (floattable-multi-nested.docx). The wrap
-    // rectangle has its own paint extent below.
-    return None;
-  }
-  row_bottom_border_ink_bottom(items, row, table)
-}
-
-fn following_table_wrap_bottom_extent(page: &Page, table: &Table, bounds: FrameBounds) -> f32 {
-  if !table.following_text_flow {
-    return 0.0;
-  }
-  let bottom = bounds.y_pt + bounds.height_pt;
-  let ink_bottom = page
-    .frame_fragments
-    .iter()
-    .filter(|fragment| {
-      fragment.kind == FrameFragmentKind::TableRow && fragment.row_index + 1 == table.rows.len()
-    })
-    .filter_map(|fragment| fragment.bounds)
-    .filter_map(|row| row_bottom_border_ink_bottom(&page.items, row, table))
-    .fold(bottom, f32::max);
-  // Native independent 0/.5/2/4pt child-bottom controls place a displaced
-  // sibling row exactly at the closing rule's ink bottom. Retain the logical
-  // frame for parent sizing and add this extent only to the wrap rectangle.
-  (ink_bottom - bottom).max(0.0)
-}
-
-fn row_bottom_border_ink_bottom(
-  items: &[PageItem],
-  row: FrameBounds,
-  table: &Table,
-) -> Option<f32> {
-  let row_right = row.x_pt + row.width_pt;
-  let edge_tolerance = table_bottom_border_paint_extent(table).max(LAYOUT_EPSILON_PT);
-  items
-    .iter()
-    .filter_map(|item| {
-      let row_bottom = row.y_pt + row.height_pt;
-      let (left, right, edge_y, ink_bottom) = match item {
-        PageItem::Group(items) | PageItem::CompositingGroup { items, .. } => {
-          return row_bottom_border_ink_bottom(items, row, table);
-        }
-        PageItem::Line(line) if (line.y1_pt - line.y2_pt).abs() <= LAYOUT_EPSILON_PT => (
-          line.x1_pt.min(line.x2_pt),
-          line.x1_pt.max(line.x2_pt),
-          line.y1_pt,
-          line.y1_pt + line.width_pt / 2.0,
-        ),
-        PageItem::Fill(fill) if fill.width_pt >= fill.height_pt => (
-          fill.x_pt,
-          fill.x_pt + fill.width_pt,
-          fill.y_pt,
-          fill.y_pt + fill.height_pt,
-        ),
-        _ => return None,
-      };
-      (left <= row.x_pt + edge_tolerance
-        && right >= row_right - edge_tolerance
-        && (edge_y - row_bottom).abs() <= edge_tolerance)
-        .then_some(ink_bottom)
-    })
-    .max_by(|first, second| {
-      first
-        .partial_cmp(second)
-        .unwrap_or(std::cmp::Ordering::Equal)
     })
 }
 
@@ -37488,7 +38091,7 @@ fn inline_chart_user_shape_text(user_shape: &crate::docx::InlineChartUserShape) 
         InlineItem::Text(_)
         | InlineItem::NoteReferenceMark(_)
         | InlineItem::NoteSeparatorMark(_)
-        | InlineItem::LegacyFormCheckBox(_)
+        | InlineItem::LegacyFormControl(_)
         | InlineItem::Image(_)
         | InlineItem::Shape(_)
         | InlineItem::DrawingGroupStart(_)
@@ -38697,6 +39300,10 @@ fn table_story_setup(mut setup: PageSetup, in_header_footer: bool) -> PageSetup 
   setup
 }
 
+fn page_owned_repeating_table(table: &Table) -> bool {
+  table.in_header_footer && table.placement.is_some() && !table.following_text_flow
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingBorderSegment {
   x_pt: f32,
@@ -38975,17 +39582,18 @@ impl<'a> TableFrameLayout<'a> {
       }
     }
     y += table_top_cell_spacing_pt(layout.table);
-    let cell_wrap_origin = (!layout.inside_table_cell
+    let cell_wrap_scope = if !layout.inside_table_cell
       && layout.table.placement.is_none()
       && !layout.table.in_header_footer
-      && table_has_page_owned_wrapping_picture(layout.table, flow.compatibility_mode))
-    .then_some(TableCellWrapOrigin {
-      page: pages.len(),
-      item: current.items.len(),
-      fragment: current.frame_fragments.len(),
-      influence: current.frame_influences.len(),
-      y,
-    });
+    {
+      table_cell_picture_wrap_scope(layout.table, flow.compatibility_mode)
+    } else {
+      None
+    };
+    let mut cell_wrap_origins = Vec::new();
+    if cell_wrap_scope.is_some() {
+      cell_wrap_origins.push(TableCellWrapOrigin::capture(pages.len(), current, y));
+    }
     let table_row_keep = layout.table_row_keep_enabled();
     let mut left_border_segment = None;
     let mut right_border_segment = None;
@@ -39119,6 +39727,17 @@ impl<'a> TableFrameLayout<'a> {
           );
           continue 'table_rows;
         }
+        if cell_wrap_scope == Some(TableCellWrapScope::Rows)
+          && row_index > 0
+          && cell_wrap_origins[0].page == pages.len()
+        {
+          // Keep each completed row's ink together. A page-owned OfficeArt
+          // picture can leave a gap between two otherwise contiguous rows.
+          flush_border_segment(current, &mut left_border_segment);
+          flush_border_segment(current, &mut right_border_segment);
+          layout.frame.finish_collapsed_horizontal_paint(current);
+          cell_wrap_origins.push(TableCellWrapOrigin::capture(pages.len(), current, y));
+        }
         let row_frame = layout.row_frame(row, row_index, y);
         let row_top = y;
         y = row_frame.format(current, pages, text_metrics);
@@ -39203,6 +39822,7 @@ impl<'a> TableFrameLayout<'a> {
         let mut remaining_height = row_height;
         let mut content_offset = 0.0;
         let mut cell_content_cursors: Option<Vec<f32>> = None;
+        let mut split_measurements = SplitRowMeasurements::default();
         let mut previous_unconsumed_cell_height: Option<f32> = None;
         let mut fragment_index = 0usize;
         while remaining_height > LAYOUT_EPSILON_PT {
@@ -39393,19 +40013,15 @@ impl<'a> TableFrameLayout<'a> {
           if final_logical_fragment {
             y = y.max(formatted_fragment.visual_bottom_pt);
           }
-          let cell_cursor_lags_physical_cut =
-            cell_content_cursors.as_deref().is_some_and(|cursors| {
-              cursors
-                .iter()
-                .any(|cursor| *cursor + LAYOUT_EPSILON_PT < content_offset + fragment_height)
-            });
-          // An ordinary top-level floating row may need one master-to-follow
-          // recalculation when its last text line ends before the physical
-          // cut. Later follows keep the physical remainder: reusing a stalled
-          // text cursor there would manufacture another full fly follow.
+          // Every page cut can leave a partial line unused, including
+          // consecutive follows of a floating row. The decreasing remainder
+          // check below prevents a stalled cell from adding pages.
           let preserves_unconsumed_cell_stream = formatted_fragment.pending_page_owned_cell_text
-            || (cell_cursor_lags_physical_cut
-              && (layout.table.placement.is_none() || content_offset <= LAYOUT_EPSILON_PT))
+            // A sub-twip gap at the cut can still change the rounded deadline
+            // on the next page. Only charge the actual consumed line heights.
+            || cursors
+              .iter()
+              .any(|cursor| *cursor < content_offset + fragment_height)
             || layout.table.following_text_flow
             || row.cells.iter().any(|cell| {
               cell
@@ -39421,22 +40037,18 @@ impl<'a> TableFrameLayout<'a> {
             });
           if preserves_unconsumed_cell_stream
             && (content_offset <= LAYOUT_EPSILON_PT || !final_logical_fragment)
-            && let Some(cursors) = cell_content_cursors.as_deref()
           {
-            // Writer recalculates each follow row from its unconsumed
-            // cell stream. This is needed both when a nested split fly moves
-            // into its outer follow and when a legacy page-relative fly uses
-            // the bottom margin: in either case the arithmetic row tail can
-            // be shorter than the content which remains after the cut. The
-            // same applies to an ordinary nested row or an unpainted empty
-            // paragraph mark: the physical cut includes unused space after
-            // the last consumed line, not consumed text.
-            // Repeat after later physical cuts too: subtracting their full
-            // available height can leave the final follow shorter than its
-            // last line. A completed final fragment must not manufacture a
-            // further follow from its already accounted padding/borders.
-            let unconsumed_cell_height =
-              layout.remaining_row_height_from_cell_cursors(row_index, row, cursors, text_metrics);
+            // Recalculate the space required by the cell streams after
+            // each cut. A completed follow already includes its padding
+            // and border, so those alone cannot start another page.
+            let unconsumed_cell_height = layout.remaining_row_height_from_cell_cursors(
+              row_index,
+              row,
+              cursors,
+              content_offset > LAYOUT_EPSILON_PT,
+              &mut split_measurements,
+              text_metrics,
+            );
             // A follow row can only gain height from cell content which its
             // preceding fragment actually consumed. If the dominant cell's
             // cursor is stalled, repeating its unchanged lower bound would
@@ -39710,8 +40322,10 @@ impl<'a> TableFrameLayout<'a> {
     flush_border_segment(current, &mut right_border_segment);
     layout.frame.finish_collapsed_horizontal_paint(current);
 
-    if let Some(origin) = cell_wrap_origin.filter(|origin| origin.page == pages.len()) {
-      y = layout.reconcile_cell_picture_wrap(current, origin, y);
+    if let Some(scope) = cell_wrap_scope
+      && cell_wrap_origins[0].page == pages.len()
+    {
+      y = layout.reconcile_cell_picture_wrap(current, &cell_wrap_origins, scope, y);
     }
     (
       flow,
@@ -39724,12 +40338,30 @@ impl<'a> TableFrameLayout<'a> {
   fn reconcile_cell_picture_wrap(
     &self,
     current: &mut Page,
-    origin: TableCellWrapOrigin,
+    origins: &[TableCellWrapOrigin],
+    scope: TableCellWrapScope,
     end_y: f32,
   ) -> f32 {
     let mut exclusions = Vec::new();
-    collect_table_cell_picture_wraps(&current.items[origin.item..], &mut exclusions);
-    let height = end_y - origin.y;
+    collect_table_cell_picture_wraps(&current.items[origins[0].item..], &mut exclusions);
+    // Word keeps every complete DOC row above the floating frame in place.
+    // Include the printed lower rule in the intersection and the page fit.
+    let border = |index| {
+      if scope == TableCellWrapScope::Rows {
+        row_bottom_border_paint_extent(self.table, index)
+      } else {
+        0.0
+      }
+    };
+    let Some((_, origin)) = origins.iter().enumerate().find(|(i, start)| {
+      let bottom = origins.get(i + 1).map_or(end_y, |next| next.y) + border(*i);
+      self
+        .blocking_wrap_exclusion_in(&exclusions, start.y, bottom)
+        .is_some()
+    }) else {
+      return end_y;
+    };
+    let height = end_y + border(self.table.rows.len() - 1) - origin.y;
     let mut cleared_top = origin.y;
     while let Some(exclusion) =
       self.blocking_wrap_exclusion_in(&exclusions, cleared_top, cleared_top + height)
@@ -39749,7 +40381,13 @@ impl<'a> TableFrameLayout<'a> {
     // already positioned page-owned picture fixed. A fitting legacy table
     // moves below it; an oversized table retains its master ink but its next
     // body lower still follows the cleared table extent (tdf162541).
-    if cleared_end <= self.frame.block.content_bottom + LAYOUT_EPSILON_PT {
+    let fits = if scope == TableCellWrapScope::Rows {
+      ((origin.y + height + advance) * units::TWIPS_PER_POINT).round()
+        <= (self.frame.block.content_bottom * units::TWIPS_PER_POINT).round()
+    } else {
+      cleared_end <= self.frame.block.content_bottom + LAYOUT_EPSILON_PT
+    };
+    if fits {
       for item in &mut current.items[origin.item..] {
         shift_page_vertical_body_item_y(item, advance);
       }
@@ -39842,8 +40480,7 @@ impl<'a> TableFrameLayout<'a> {
         frame_width,
         self.frame.total_height,
       );
-      next_flow.content_left_pt =
-        left + floating_table_horizontal_alignment_offset(self.table, next_flow);
+      next_flow.content_left_pt = self.aligned_floating_x(next_flow, left, frame_width);
       next_flow.content_width = frame_width;
     }
     *fragment_start = (pages.len(), current.frame_fragments.len());
@@ -40009,7 +40646,9 @@ impl<'a> TableFrameLayout<'a> {
         row_count -= 1;
         previous_row_index = previous.checked_sub(1);
       }
-      if row_count == repeat_count && start_row_index == 0 {
+      // Retain an authored repeated headline on the master. With no
+      // headline and a preceding block, the first kept group can move whole.
+      if row_count == repeat_count && start_row_index == 0 && (repeat_count > 0 || !has_ind_prev) {
         row_index = old_row_index;
       }
     }
@@ -40289,35 +40928,58 @@ impl<'a> TableFrameLayout<'a> {
     row_index: usize,
     row: &TableRow,
     cursors: &[f32],
+    follow: bool,
+    measured: &mut SplitRowMeasurements,
     text_metrics: &mut TextMetrics,
   ) -> f32 {
-    let mut grid_index = row.grid_before;
+    // layout_for_flow shares row heights while the grid and page setup
+    // survive. Measure this row's cells once per grid, even across many cuts.
+    if !Arc::ptr_eq(&measured.row_heights, &self.frame.row_heights) {
+      measured.row_heights = self.frame.row_heights.clone();
+      measured.cell_heights.clear();
+      let mut grid_index = row.grid_before;
+      for cell in &row.cells {
+        let width = spanned_cell_width(
+          cell,
+          &self.frame.column_widths,
+          &mut grid_index,
+          row_cell_spacing_pt(self.table, row),
+        );
+        let height = if cell.vertical_merge_continue {
+          0.0
+        } else {
+          table_cell_content_height_for_table(
+            cell,
+            cell_measure_width(self.table, row, cell, width),
+            TableCellMeasureContext::from(self.frame.block)
+              .with_cell_borders(self.table, row, cell),
+            self.table.following_text_flow,
+            self.frame.block.compatibility_mode,
+            text_metrics,
+          )
+        };
+        measured.cell_heights.push(height);
+      }
+    }
     let row_top_margin = row_top_cell_margin_extent(row);
     let row_bottom_margin = row_content_bottom_margin(self.table, row_index, row);
     let mut remaining_height: f32 = 0.0;
     for (cell_index, cell) in row.cells.iter().enumerate() {
-      let width = spanned_cell_width(
-        cell,
-        &self.frame.column_widths,
-        &mut grid_index,
-        row_cell_spacing_pt(self.table, row),
-      );
-      if cell.vertical_merge_continue {
+      // A saved break switches the follow to a suffix or one saved
+      // paragraph segment. Its cursor is local to those blocks. The
+      // cached fragment measurement already accounts for that segment.
+      if cell.vertical_merge_continue
+        || (follow
+          && self.table.placement.is_some()
+          && cell_contains_internal_last_rendered_page_break(cell))
+      {
         continue;
       }
       let consumed = cursors.get(cell_index).copied().unwrap_or_default();
-      let cell_remaining = table_cell_content_height_for_table(
-        cell,
-        cell_measure_width(self.table, row, cell, width),
-        TableCellMeasureContext::from(self.frame.block).with_cell_borders(self.table, row, cell),
-        self.table.following_text_flow,
-        self.frame.block.compatibility_mode,
-        text_metrics,
-      ) - consumed
-        - cell.margins.top_pt
-        - cell.margins.bottom_pt
-        + row_top_margin
-        + row_bottom_margin;
+      let cell_remaining =
+        measured.cell_heights[cell_index] - consumed - cell.margins.top_pt - cell.margins.bottom_pt
+          + row_top_margin
+          + row_bottom_margin;
       remaining_height = remaining_height.max(cell_remaining.max(0.0));
     }
     remaining_height
@@ -41242,21 +41904,12 @@ impl<'a> TableFrameLayout<'a> {
             + LAYOUT_EPSILON_PT)
   }
 
-  fn are_body_rows_keep_with_next_from(&self, mut row_index: usize) -> bool {
-    let Some(row) = self.table.rows.get(row_index) else {
-      return false;
-    };
-    if !row.keep_with_next {
-      return false;
-    }
-    row_index += 1;
-    while let Some(row) = self.table.rows.get(row_index) {
-      if !row.keep_with_next {
-        return false;
-      }
-      row_index += 1;
-    }
-    true
+  fn are_body_rows_keep_with_next_from(&self, row_index: usize) -> bool {
+    self
+      .table
+      .rows
+      .get(row_index..)
+      .is_some_and(rows_keep_with_next)
   }
 
   fn format_repeated_header_rows(
@@ -41571,16 +42224,27 @@ impl<'a> TableFrameLayout<'a> {
     y
   }
 
+  fn table_wrap_exclusions<'b>(
+    &self,
+    exclusions: &'b [WrapExclusion],
+  ) -> impl Iterator<Item = &'b WrapExclusion> {
+    // Legacy header tables keep their position across paragraph frames in
+    // the same story. The copy carried to the body still wraps body tables.
+    let ignore_frames = self.table.in_header_footer && self.frame.block.compatibility_mode < 15;
+    exclusions.iter().filter(move |exclusion| {
+      !ignore_frames || exclusion.owner != WrapExclusionOwner::ParagraphFrame
+    })
+  }
+
   fn place_beside_wrap_exclusions(&mut self, current: &Page, y: f32, height_pt: f32) {
     let table_width = self.frame.right_pt - self.frame.left_pt;
     let block_left = self.frame.block.content_left_pt;
     let block_right = block_left + self.frame.block.content_width;
-    let segments = available_line_segments_for_y(
+    let segments = available_line_segments_for_band(
       block_left,
       block_right,
-      y,
-      height_pt.max(TABLE_ROW_MIN_HEIGHT_PT),
-      &current.wrap_exclusions,
+      WrapLineBand::full(y, height_pt.max(TABLE_ROW_MIN_HEIGHT_PT)),
+      self.table_wrap_exclusions(&current.wrap_exclusions),
     );
     if segments.iter().any(|(left, right)| {
       self.frame.left_pt + LAYOUT_EPSILON_PT >= *left
@@ -41639,8 +42303,8 @@ impl<'a> TableFrameLayout<'a> {
   ) -> Option<WrapExclusion> {
     let block_left = self.frame.block.content_left_pt;
     let block_right = block_left + self.frame.block.content_width;
-    exclusions
-      .iter()
+    self
+      .table_wrap_exclusions(exclusions)
       .copied()
       .filter(|exclusion| {
         exclusion.overlaps_vertical_span(top_pt, bottom_pt)
@@ -42191,6 +42855,12 @@ struct RowFragmentLayout<'a> {
   page_owned_wrap_bottom_pt: Option<f32>,
 }
 
+#[derive(Default)]
+struct SplitRowMeasurements {
+  row_heights: Arc<[f32]>,
+  cell_heights: Vec<f32>,
+}
+
 struct RowFragmentFormatResult {
   cell_content_cursors: Vec<Option<f32>>,
   visual_bottom_pt: f32,
@@ -42413,14 +43083,15 @@ impl RowFrame<'_, '_> {
     let text_master_bottom =
       self.text_master_fragment_bottom(current, text_metrics, row_top, row_bottom, content_offset);
     // A physical page cut admits complete lowers. The cut is only an upper
-    // bound on the painted box of an ordinary, top-aligned split picture row.
+    // bound on the painted box of a top-aligned row with inline pictures
+    // or an intermediate text fragment of a floating row.
     // Reuse its already formatted lines and cursors, including empty siblings.
-    let settle_picture_lowers = continues_row
+    let settle_lowers = continues_row
       && text_master_bottom.is_none()
       && paint_bottom_pt.is_none()
       && page_owned_wrap_bottom_pt.is_none()
-      && self.has_inline_picture_row_lowers();
-    let lower_insets = settle_picture_lowers.then(|| {
+      && self.can_settle_row_lowers(fragment_index);
+    let lower_insets = settle_lowers.then(|| {
       let top_border = if fragment_index == 0 {
         row_top_border_space_extent(self.table, self.row_index, self.row)
       } else {
@@ -42827,8 +43498,12 @@ impl RowFrame<'_, '_> {
       },
       text_metrics,
     );
-    if let Some((before, _)) = retained_lower_items {
-      paint_row_backgrounds_before_retained_lowers(current, before, &background_items);
+    if let Some((before, _)) = retained_lower_items
+      && !background_items.is_empty()
+    {
+      // A split child fly was activated on page advance, before its parent's
+      // new backgrounds. Retain all child rules and text in order.
+      paint_items_first(current, before, &background_items);
     }
     RowFragmentFormatResult {
       cell_content_cursors: next_cell_content_cursors,
@@ -42851,14 +43526,29 @@ impl RowFrame<'_, '_> {
     }
   }
 
-  fn has_inline_picture_row_lowers(&self) -> bool {
+  fn supports_split_text(cell: &TableCell) -> bool {
+    cell.text_rotation_deg.is_none() && cell.blocks.iter().all(|block| {
+      matches!(block, Block::Paragraph(p) if cell_text_measure::supports_master_paragraph(p))
+    })
+  }
+
+  fn can_settle_row_lowers(&self, fragment_index: usize) -> bool {
     if self.row.exact_height
-      || self.table.placement.is_some()
       || self.table.following_text_flow
       || row_has_separate_borders(self.table, self.row)
       || row_has_vertical_merge_context(self.table, self.row_index)
     {
       return false;
+    }
+    if self.table.placement.is_some() {
+      // The first fragment uses text_master_fragment_bottom. A follow
+      // already knows the exact interval consumed since the previous cut.
+      return fragment_index > 0
+        && self.row.cells.iter().all(|cell| {
+          cell.vertical_alignment == TableCellVerticalAlignment::Top
+            && Self::supports_split_text(cell)
+            && !cell_contains_internal_last_rendered_page_break(cell)
+        });
     }
     let mut has_picture = false;
     for cell in &self.row.cells {
@@ -42922,13 +43612,11 @@ impl RowFrame<'_, '_> {
     if row_bottom + LAYOUT_EPSILON_PT >= self.bottom()
       || self.row.exact_height
       || self.table.following_text_flow
-      || !self.row.cells.iter().all(|cell| {
-        cell.vertical_merge_continue
-          || (cell.text_rotation_deg.is_none()
-            && cell.blocks.iter().all(|block| {
-            matches!(block, Block::Paragraph(paragraph) if cell_text_measure::supports_master_paragraph(paragraph))
-          }))
-      })
+      || !self
+        .row
+        .cells
+        .iter()
+        .all(|cell| cell.vertical_merge_continue || Self::supports_split_text(cell))
     {
       return None;
     }
@@ -43319,34 +44007,43 @@ impl RowFrame<'_, '_> {
   }
 
   fn horizontal_border_continues_at_position(&self, x: f32, top_edge: bool) -> bool {
+    self
+      .horizontal_borders_at_position(x, top_edge)
+      .iter()
+      .all(Option::is_some)
+  }
+
+  fn horizontal_borders_at_position(&self, x: f32, top_edge: bool) -> [Option<BorderStyle>; 2] {
     let mut position = row_grid_left(self.table_frame, self.row, 0.0);
     if x <= position + LAYOUT_EPSILON_PT
       || x >= self.table_frame.row_grid_end(self.row) - LAYOUT_EPSILON_PT
     {
-      return false;
+      return [None; 2];
     }
     let mut grid = self.row.grid_before;
-    let (mut left, mut right) = (false, false);
+    let mut sides = [None; 2];
     for cell in &self.row.cells {
       let grid_start = grid;
       let end =
         position + spanned_cell_width(cell, &self.table_frame.column_widths, &mut grid, 0.0);
       if position <= x + LAYOUT_EPSILON_PT
         && end >= x - LAYOUT_EPSILON_PT
-        && cell_horizontal_border(self.table, self.row_index, grid_start, cell, top_edge).is_some()
+        && let Some(border) =
+          cell_horizontal_border(self.table, self.row_index, grid_start, cell, top_edge)
       {
-        left |= position < x - LAYOUT_EPSILON_PT;
-        right |= end > x + LAYOUT_EPSILON_PT;
-      }
-      if left && right {
-        return true;
+        if position < x - LAYOUT_EPSILON_PT {
+          sides[0] = Some(border);
+        }
+        if end > x + LAYOUT_EPSILON_PT {
+          sides[1] = Some(border);
+        }
       }
       if end > x + LAYOUT_EPSILON_PT {
-        return false;
+        break;
       }
       position = end;
     }
-    false
+    sides
   }
 
   fn horizontal_border_junction_at_position(
@@ -43506,6 +44203,7 @@ impl RowFrame<'_, '_> {
     let mut left = row_grid_left(self.table_frame, self.row, gap) + paint_offset_x;
     let mut grid = self.row.grid_before;
     for cell in &self.row.cells {
+      let start = grid;
       let width = spanned_cell_width(cell, &self.table_frame.column_widths, &mut grid, gap);
       let mut borders = separate_cell_borders(self.table, self.row, cell);
       if cell.vertical_merge_continue {
@@ -43525,6 +44223,7 @@ impl RowFrame<'_, '_> {
       separate_table_coordinates::paint_cell_borders(
         page,
         (left, top, left + width, bottom),
+        cell_grid_spacing_insets(gap, start, grid, self.table_frame.column_widths.len()),
         cell,
         borders,
       );
@@ -43592,6 +44291,17 @@ impl RowFrame<'_, '_> {
     Some(PageItem::Group(frame.items))
   }
 
+  fn bottom_border_top(&self, row_bottom: f32) -> f32 {
+    // With hidden trailing rows Word paints the closing rule inside the
+    // last visible row. The next paragraph starts at the same position
+    // for every rule width. The vertical sides end at its upper edge.
+    if self.row.inset_bottom_border && self.row_index + 1 == self.table.rows.len() {
+      row_bottom - collapsed_bottom_edge_extent(self.table, self.row)
+    } else {
+      row_bottom
+    }
+  }
+
   fn paint_horizontal_borders(
     &self,
     current: &mut Page,
@@ -43624,6 +44334,7 @@ impl RowFrame<'_, '_> {
       self.paint_separate_borders(current, row_top, row_bottom);
       return;
     }
+    let row_bottom = self.bottom_border_top(row_bottom);
     let coordinates =
       collapsed_table_coordinates::Coordinates::for_row(self.table, self.table_frame, self.row);
     let paint_start = current.items.len();
@@ -43634,7 +44345,6 @@ impl RowFrame<'_, '_> {
     // that same edge at the inset doubles its thickness on every follow.
     let repeated_outer_top = split_follow
       && self.row_index == 0
-      && self.table.placement.is_none()
       && self.table_frame.repeating_header_count == 0
       && row_borders.and_then(|borders| borders.top).is_some();
     let uniform_top = if repeated_outer_top {
@@ -43896,9 +44606,9 @@ impl RowFrame<'_, '_> {
         let (border_left, border_right) = if table_small_gap::is_style(border) {
           (left_pt, right_pt)
         } else {
-          self.inset_horizontal_border_for_bounds(
-            left_pt,
-            right_pt,
+          self.join_horizontal_border(
+            current,
+            (left_pt, row_top, right_pt),
             border,
             true,
             detached_top,
@@ -44132,6 +44842,8 @@ impl RowFrame<'_, '_> {
     border: BorderStyle,
     coordinates: Option<collapsed_table_coordinates::Coordinates>,
   ) {
+    let grid_y = row_bottom
+      - row_recovered_collapsed_bottom_border_extent(self.table, self.row_index, self.row);
     let resolved_bounds = self.uses_solid_cell_horizontal_bounds(border);
     let (border_left, border_right) = if table_small_gap::is_style(border)
       || (!border.compound && border.dash_pattern == BorderDashPattern::FineDashed)
@@ -44143,9 +44855,9 @@ impl RowFrame<'_, '_> {
       // two-row width controls keep the original physical cell endpoints.
       (left_pt, right_pt)
     } else {
-      self.inset_horizontal_border_for_bounds(
-        left_pt,
-        right_pt,
+      self.join_horizontal_border(
+        current,
+        (left_pt, grid_y, right_pt),
         border,
         false,
         false,
@@ -44155,11 +44867,7 @@ impl RowFrame<'_, '_> {
     if border_right <= border_left {
       return;
     }
-    let border_y = horizontal_table_border_center(
-      row_bottom
-        - row_recovered_collapsed_bottom_border_extent(self.table, self.row_index, self.row),
-      border,
-    );
+    let border_y = horizontal_table_border_center(grid_y, border);
     if table_small_gap::is_style(border)
       || (!border.compound
         && matches!(
@@ -44171,6 +44879,34 @@ impl RowFrame<'_, '_> {
         self.patterned_horizontal_border_junction_at_position(border_left, false, false, border);
       let trailing =
         self.patterned_horizontal_border_junction_at_position(border_right, false, false, border);
+      // A terminating double rule owns its full printer span. When
+      // dashSmallGap crosses that span, the next compound rule begins
+      // at its far edge, even if the following row has a thinner divider.
+      if border.dash_pattern == BorderDashPattern::FineDashed
+        && table_small_gap::paint_fine_dash_to_double(
+          current,
+          (border_left, border_y, border_right),
+          border,
+          leading,
+          trailing,
+        )
+      {
+        return;
+      }
+      if table_small_gap::is_style(border)
+        && leading.has_double_above()
+        && let Some(previous) = self.horizontal_borders_at_position(border_left, false)[0]
+        && table_small_gap::paint_after_fine_dash(
+          current,
+          (border_left, border_y, border_right),
+          border,
+          previous,
+          leading,
+          trailing,
+        )
+      {
+        return;
+      }
       push_word_table_patterned_horizontal_border(
         current,
         (border_left, border_y, border_right),
@@ -44408,7 +45144,7 @@ impl RowFrame<'_, '_> {
       // square. Its vertical fill starts below that edge; starting both at the
       // grid coordinate overpaints the corner.
       start: (row_top, top_inset),
-      end_y_pt: row_bottom,
+      end_y_pt: self.bottom_border_top(row_bottom),
       ends_at_table_bottom: self.row_index + 1 == self.table.rows.len(),
       border,
       snap_to_printer_grid: inline_collapsed_row_has_vertical_margin_overlap(self.table, self.row),
@@ -44450,7 +45186,7 @@ impl RowFrame<'_, '_> {
     Some(PendingBorderSegment {
       x_pt: row_grid_right(self.table_frame, self.row, self.cell_spacing_pt()),
       start: (row_top, top_inset),
-      end_y_pt: row_bottom,
+      end_y_pt: self.bottom_border_top(row_bottom),
       ends_at_table_bottom: self.row_index + 1 == self.table.rows.len(),
       border,
       snap_to_printer_grid: inline_collapsed_row_has_vertical_margin_overlap(self.table, self.row),
@@ -44485,24 +45221,30 @@ impl RowFrame<'_, '_> {
   }
 
   fn uses_solid_cell_horizontal_bounds(&self, border: BorderStyle) -> bool {
-    self.table.placement.is_none()
+    // A page-owned legacy header/footer table shares the inline cell's
+    // junctions. A thicker horizontal rule must not extend the far edge.
+    let inline_body = self.table.placement.is_none() && !self.table.in_header_footer;
+    (inline_body || page_owned_repeating_table(self.table))
       && self.table.containing_table_layout.is_none()
-      && !self.table.in_header_footer
       && !self.table.wordprocessing_shape_paint_grid
       && !self.table_frame.direct_text_frame_story_owner
       && !self.table.right_to_left
       && self.table_frame.block.compatibility_mode < 15
-      && (self.table.preferred_width_pct.is_some() || self.table.preferred_width_pt.is_some())
+      // A saved DOC grid fixes the junctions even without a preferred
+      // table width. Unequal side rules have independent half widths.
+      && (self.table.preferred_width_pct.is_some()
+        || self.table.preferred_width_pt.is_some()
+        || saved_grid_alignment_offset(self.table).is_some())
       && self.cell_spacing_pt() == 0.0
       && !border.compound
       && border.relief.is_none()
       && border.dash_pattern == BorderDashPattern::Solid
   }
 
-  fn inset_horizontal_border_for_bounds(
+  fn join_horizontal_border(
     &self,
-    left_pt: f32,
-    right_pt: f32,
+    current: &mut Page,
+    (left_pt, grid_y, right_pt): (f32, f32, f32),
     border: BorderStyle,
     top_edge: bool,
     detached_top: bool,
@@ -44512,11 +45254,45 @@ impl RowFrame<'_, '_> {
       // An inline cell strip ends at its physical junction. An absent
       // perpendicular leaves no gap. At an interior crossing Word retains
       // the wider through solid; the outside endpoints meet the side rail.
-      let inset = |x: f32| {
+      let saved_grid = saved_grid_alignment_offset(self.table).is_some();
+      let mut inset = |x: f32, leading: bool| {
         let junction = self.horizontal_border_junction_at_position(x, top_edge, detached_top);
         let outer = (x - self.table_frame.row_grid_origin(self.row)).abs() <= LAYOUT_EPSILON_PT
           || (x - self.table_frame.row_grid_end(self.row)).abs() <= LAYOUT_EPSILON_PT;
         match (junction.above, junction.below) {
+          (Some(a), Some(b))
+            if saved_grid
+              && collapsed_table_coordinates::simple(Some(a))
+              && collapsed_table_coordinates::simple(Some(b)) =>
+          {
+            // On a saved DOC grid equal-width sides carry the upper pen
+            // through the band. At an interior crossing the horizontal
+            // wins a tie. Paint a shared square only once.
+            if a.width_pt != b.width_pt {
+              return if outer {
+                -a.width_pt.max(b.width_pt) * 0.5
+              } else {
+                0.0
+              };
+            }
+            if !outer && a.width_pt <= border.width_pt {
+              return 0.0;
+            }
+            if outer || leading {
+              push_table_border_line_with_coordinates(
+                current,
+                (x, grid_y, x, grid_y + border.width_pt),
+                a,
+                false,
+                collapsed_table_coordinates::Coordinates::for_vertical_row(
+                  self.table,
+                  self.table_frame,
+                  self.row,
+                ),
+              );
+            }
+            a.width_pt * 0.5
+          }
           (Some(a), Some(b)) if outer => a.width_pt.min(b.width_pt) / 2.0,
           (Some(v), None) | (None, Some(v))
             if outer || !self.horizontal_border_continues_at_position(x, top_edge) =>
@@ -44534,8 +45310,8 @@ impl RowFrame<'_, '_> {
         }
       };
       return (
-        (left_pt + inset(left_pt)).min(right_pt),
-        (right_pt - inset(right_pt)).max(left_pt),
+        (left_pt + inset(left_pt, true)).min(right_pt),
+        (right_pt - inset(right_pt, false)).max(left_pt),
       );
     }
     let (left_pt, right_pt) = if top_edge {
@@ -44925,11 +45701,7 @@ impl CellFrame<'_, '_> {
       // cursor, including exact rows. A saved paginator marker does not
       // override that geometry. Split-fly stories retain their separate path.
       use_cached_break_inside_block: self.table.placement.is_some()
-        && self
-          .cell
-          .blocks
-          .iter()
-          .any(block_contains_internal_last_rendered_page_break),
+        && cell_contains_internal_last_rendered_page_break(self.cell),
     })
   }
 
@@ -45094,7 +45866,7 @@ impl CellFrame<'_, '_> {
         let left = self.left_pt + left.map_or(0.0, |border| border.width_pt / 2.0);
         let right =
           self.left_pt + self.width_pt - right.map_or(0.0, |border| border.width_pt / 2.0);
-        word_table_device_rectangle(
+        word_device_rectangle(
           current,
           (
             wordprocessing_table_device::source_coordinate(left),
@@ -45451,7 +46223,9 @@ fn cell_textbox_has_independent_no_wrap_owner(
   shape: &InlineShape,
   placement: FloatingImagePlacement,
 ) -> bool {
-  shape.wordprocessing_shape_host
+  // OfficeArt and VML text frames also start each line at its own top.
+  // Inheriting the outer cell's resolved baseline loses the font ascent.
+  (shape.wordprocessing_shape_host || shape.vml_text_box.is_some())
     && placement.wrap == ImageWrapMode::None
     && !shape.text_box_blocks.is_empty()
 }
@@ -45471,7 +46245,7 @@ fn blocks_contain_following_text_flow_cell_floating(blocks: &[Block]) -> bool {
         shape.placement,
         crate::docx::ImagePlacement::Floating(placement)
           if placement.layout_in_cell && !placement.behind_text
-            // A no-wrap WPS text box is an independently painted story.
+            // A no-wrap Word text box is an independently painted story.
             // Native foreground/background controls preserve the same cell
             // text follows; the anchor does not make its row indivisible.
             && !cell_textbox_has_independent_no_wrap_owner(shape, placement)
@@ -45484,7 +46258,7 @@ fn blocks_contain_following_text_flow_cell_floating(blocks: &[Block]) -> bool {
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::PositionalTab(_)
       | InlineItem::BookmarkStart(_)
       | InlineItem::SequenceCounter(_)
@@ -46175,26 +46949,33 @@ fn table_column_widths(
   )
 }
 
+fn automatic_inline_table_indent(table: &Table, compatibility_mode: u16) -> f32 {
+  // Automatic inline tables consume the remaining body width after their
+  // indentation. Negative indentation increases that extent. Legacy Word
+  // retains tblInd even for centre/right justification; mode 15 ignores it
+  // there. Native signed-indent, justification and padding controls establish
+  // this separately from the outer edit-edge allowance below.
+  if table.placement.is_none()
+    && table.preferred_width_pt.is_none()
+    && table.preferred_width_pct.is_none()
+    && (compatibility_mode < 15 || table.alignment == TableAlignment::Left)
+  {
+    table.indent_left_pt
+  } else {
+    0.0
+  }
+}
+
 fn table_autofit_content_limit(
   table: &Table,
   content_width: f32,
   compatibility_mode: u16,
   inside_table_cell: bool,
 ) -> f32 {
-  // Automatic inline tables consume the remaining body width after their
-  // indentation. Negative indentation increases that extent. Legacy Word
-  // retains tblInd even for centre/right justification; mode 15 ignores it
-  // there. Native signed-indent, justification and padding controls establish
-  // this separately from the outer edit-edge allowance below.
-  let content_width = if !inside_table_cell
-    && table.placement.is_none()
-    && table.preferred_width_pt.is_none()
-    && table.preferred_width_pct.is_none()
-    && (compatibility_mode < 15 || table.alignment == TableAlignment::Left)
-  {
-    (content_width - table.indent_left_pt).max(0.0)
-  } else {
+  let content_width = if inside_table_cell {
     content_width
+  } else {
+    (content_width - automatic_inline_table_indent(table, compatibility_mode)).max(0.0)
   };
   if compatibility_mode >= 15 && !inside_table_cell && table.placement.is_none() {
     // Modern inline AutoFit frames keep their outside border halves inside
@@ -46228,16 +47009,27 @@ fn table_autofit_content_limit(
   else {
     return content_width;
   };
+  legacy_table_edit_width(table, row, content_width)
+}
+
+// A collapsed legacy table aligns its outer edit edges with the body.
+// Each outer margin includes the border half unless the border is wider.
+fn legacy_table_edit_width(table: &Table, row: &TableRow, content_width: f32) -> f32 {
+  let (leading, trailing) = legacy_table_edit_insets(table, row);
+  content_width + leading + trailing
+}
+
+fn legacy_table_edit_insets(table: &Table, row: &TableRow) -> (f32, f32) {
   let (Some(first), Some(last)) = (row.cells.first(), row.cells.last()) else {
-    return content_width;
+    return (0.0, 0.0);
   };
-  // A legacy inline table aligns its outer edit edges with the body. Native
-  // padding/border controls retain this same containing extent for forced
-  // AutoFit breaking, independently of a dxa or percentage preference.
   let leading = vertical_border(table, row, 0, true).map_or(0.0, |border| border.width_pt / 2.0);
   let trailing = vertical_border(table, row, row.cells.len() - 1, false)
     .map_or(0.0, |border| border.width_pt / 2.0);
-  content_width + first.margins.left_pt.max(leading) + last.margins.right_pt.max(trailing)
+  (
+    first.margins.left_pt.max(leading),
+    last.margins.right_pt.max(trailing),
+  )
 }
 
 fn cell_owned_floating_table_has_fixed_parent(table: &Table) -> bool {
@@ -46283,66 +47075,33 @@ fn table_preferred_width_basis(
   let Some(row) = table.rows.first() else {
     return content_width;
   };
-  let (Some(first_cell), Some(last_cell)) = (row.cells.first(), row.cells.last()) else {
+  let separated = row_has_separate_borders(table, row);
+  if table.placement.is_some() && (table.right_to_left || separated) {
     return content_width;
-  };
-
-  if table.placement.is_some() {
-    if table.in_header_footer || table.right_to_left || row_has_separate_borders(table, row) {
-      return content_width;
-    }
-    // A legacy body fly retains the same print-edge reference as an inline
-    // table. Native mode12/15, float/inline, 25/40/75% and 0/5.4/10pt padding
-    // controls resolve the legacy percentage against the text extent plus
-    // both effective outside paddings. Each padding includes its border half
-    // only when the authored margin is smaller (DomainMapper's edit area).
-    let leading = vertical_border(table, row, 0, true).map_or(0.0, |border| border.width_pt / 2.0);
-    let trailing = vertical_border(table, row, row.cells.len() - 1, false)
-      .map_or(0.0, |border| border.width_pt / 2.0);
-    return content_width
-      + first_cell.margins.left_pt.max(leading)
-      + last_cell.margins.right_pt.max(trailing);
+  }
+  if !separated {
+    // A page-owned header or footer float uses the same outside edit
+    // edges as a body float. A story-relative fly returned above.
+    return legacy_table_edit_width(table, row, content_width);
   }
 
-  // A legacy collapsed table's percentage basis encloses both outside edit
-  // edges. Each cell margin and its border half share one allowance: the
-  // larger wins. Native 50/100%, absent-side, single/compound and three-width
-  // controls distinguish both halves from the old trailing-only allowance.
-  // Keep separated cells on their independently verified complete-border path.
-  let collapsed = !row_has_separate_borders(table, row);
-  let leading_extent = if collapsed {
-    first_cell
-      .margins
-      .left_pt
-      .max(vertical_border(table, row, 0, true).map_or(0.0, |border| border.width_pt / 2.0))
-  } else {
-    first_cell.margins.left_pt
+  // Separated cells include both complete outside borders. At 100% the
+  // trailing cell still retains at least half the adjoining border width.
+  let (Some(first), Some(last)) = (row.cells.first(), row.cells.last()) else {
+    return content_width;
   };
-  let trailing_border_half_pt = if collapsed || table.preferred_width_pct == Some(1.0) {
-    row
-      .cells
-      .len()
-      .checked_sub(1)
-      .and_then(|index| vertical_border(table, row, index, false))
+  let trailing = if table.preferred_width_pct == Some(1.0) {
+    vertical_border(table, row, row.cells.len() - 1, false)
       .map_or(0.0, |border| border.width_pt / 2.0)
   } else {
     0.0
   };
   content_width
-    + leading_extent
-    + last_cell.margins.right_pt.max(trailing_border_half_pt)
+    + first.margins.left_pt
+    + last.margins.right_pt.max(trailing)
     + 2.0 * row_cell_spacing_pt(table, row)
-    + if row_has_separate_borders(table, row) {
-      // Legacy separated cells align their print edges with the body. Both
-      // complete outside cell borders therefore belong to the containing
-      // extent used by percentage tblW. Native 50/80/99/100% controls vary
-      // border widths independently; collapsed borders keep their half-edge
-      // allowance above.
-      separate_table_coordinates::border_width(first_cell.borders.left)
-        + separate_table_coordinates::border_width(last_cell.borders.right)
-    } else {
-      0.0
-    }
+    + (separate_table_coordinates::border_width(first.borders.left)
+      + separate_table_coordinates::border_width(last.borders.right))
 }
 
 fn fixed_table_column_widths(
@@ -46366,8 +47125,15 @@ fn fixed_table_column_widths(
       && !defer_autofit_expansion);
   let preserve_explicit_autofit_width = defer_autofit_expansion
     && (table.preferred_width_pt.is_some() || table.preferred_width_pct.is_some());
-  let preferred_width = if preserve_explicit_autofit_width {
-    autofit_preferred_width(table, preferred_width_basis)
+  let fixed_relative_float = layout == TableLayoutMode::Fixed
+    && !defer_autofit_expansion
+    && table.placement.is_some()
+    && !table.in_header_footer
+    && table.containing_table_layout.is_none()
+    && !table.following_text_flow
+    && table.preferred_width_pct.is_some_and(|width| width > 0.0);
+  let preferred_width = if preserve_explicit_autofit_width || fixed_relative_float {
+    unbounded_table_preferred_width(table, preferred_width_basis)
   } else {
     table_preferred_width(table, preferred_width_basis, allow_width_overflow)
   };
@@ -46387,12 +47153,29 @@ fn fixed_table_column_widths(
       apply_fixed_table_cell_preferred_widths(table, &mut widths, content_width);
     }
     let grid_width = widths.iter().sum::<f32>();
+    if fixed_relative_float && let Some(target) = preferred_width {
+      // Word sizes a fixed body float from its percentage even when the
+      // saved grid is wider. Expansion scales the whole grid. Contraction
+      // distributes only the room above each cell's padding and 1pt minimum.
+      if target < grid_width {
+        let floors = table_column_floors(table, column_count, |_| 1.0);
+        widths = project_table_columns_above_floors(&widths, &floors, target);
+        snap_table_columns_to_twips(&mut widths, &floors, 0);
+      } else {
+        scale_fixed_widths_to_total(&mut widths, target);
+      }
+      return widths;
+    }
     let legacy_inline_story_grid_includes_outer_margins =
       legacy_inline_header_footer_grid_includes_outer_cell_margins(
         table,
         grid_width,
         preferred_width,
       );
+    // Word recomputes a page-owned repeating AutoFit grid from its
+    // percentage and the measured cell minima, even below the saved grid.
+    let page_story_autofit =
+      page_owned_repeating_table(table) && layout == TableLayoutMode::AutoFit;
     let grid_expands_preferred_width = preferred_width
       .is_some_and(|preferred| grid_width > preferred + LAYOUT_EPSILON_PT)
       // A cell-owned fly's absolute width owns its complete frame. Native
@@ -46404,6 +47187,7 @@ fn fixed_table_column_widths(
       && ((layout == TableLayoutMode::Fixed && table.preferred_width_pt.is_none())
         || (table.placement.is_some()
           && table.preferred_width_pct.is_some()
+          && !page_story_autofit
           && modern_floating_table_border_halves(table).is_none())
         || legacy_inline_story_grid_includes_outer_margins);
     if !grid_expands_preferred_width
@@ -46424,12 +47208,8 @@ fn fixed_table_column_widths(
     // cell widths. An absolute fixed tblW proportionally reduces an overwide
     // grid (§17.18.87); native body/group controls also preserve whole-twip
     // columns and distribute the rounding remainder from the leading column.
-    // A relative fixed table can retain its wider grid. A legacy relative
-    // floating table has the same boundary after it
-    // is converted to a frame: DomainMapperTableHandler applies the percentage
-    // to that frame and makes the table consume 100% of it, so an already wider
-    // resolved grid must remain the frame width. Otherwise an explicit table
-    // preferred width constrains and proportionally scales those columns.
+    // An inline relative fixed table or a legacy AutoFit float can retain
+    // its wider grid. A fixed relative body float was resolved above.
     // Modern AutoFit flies resolve their percentage even below the saved grid
     // (native 3/6pt-border controls); the grid is not a minimum on that path.
     // Auto/nil fixed tables retain those requested widths even beyond the
@@ -46473,6 +47253,19 @@ fn fixed_table_column_widths(
   }
 
   if let Some(mut widths) = table_cell_preferred_column_widths(table, column_count, content_width) {
+    // Without a saved grid, fixed legacy percentages scale the cell
+    // preferences to the full requested span, including values over 100%.
+    if layout == TableLayoutMode::Fixed
+      && !constrain_automatic_width_to_content
+      && table.column_widths_pt.is_empty()
+      && table.placement.is_none()
+      && table.containing_table_layout.is_none()
+      && table.preferred_width_pct.is_some()
+      && let Some(target) = table_preferred_width(table, preferred_width_basis, true)
+    {
+      scale_fixed_widths_to_total(&mut widths, target);
+      return widths;
+    }
     if let Some(preferred) = preferred_width {
       scale_widths_to_total(&mut widths, preferred);
     }
@@ -46750,7 +47543,7 @@ fn autofit_table_column_widths(
         })
     });
 
-  let preferred_table_width = autofit_preferred_width(table, preferred_width_basis);
+  let preferred_table_width = unbounded_table_preferred_width(table, preferred_width_basis);
   let mut percentage_row_table_width =
     apply_complete_autofit_percentage_row_widths(table, &mut widths, preferred_table_width);
   let mut percentage_row_rounding_remainder_twips = percentage_row_table_width.map(|preferred| {
@@ -46859,7 +47652,7 @@ fn autofit_table_column_widths(
 
   if !saw_content {
     if let Some(remainder) = percentage_row_rounding_remainder_twips {
-      snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, remainder);
+      snap_table_columns_to_twips(&mut widths, &absolute_minimums, remainder);
     }
     return widths;
   }
@@ -46879,16 +47672,20 @@ fn autofit_table_column_widths(
       && row.grid_before == 0
       && row.grid_after == 0
   });
-  let has_simple_autofit_columns = has_only_auto_rows
+  let has_unspanned_autofit_columns = has_only_auto_rows
     && has_no_row_widths
     && table.rows.iter().all(|row| {
-      !row_has_separate_borders(table, row)
-        && row.cells.len() == column_count
+      row.cells.len() == column_count
         && row
           .cells
           .iter()
           .all(|cell| cell.grid_span.max(1) == 1 && cell.text_rotation_deg.is_none())
     });
+  let has_simple_autofit_columns = has_unspanned_autofit_columns
+    && table
+      .rows
+      .iter()
+      .all(|row| !row_has_separate_borders(table, row));
   // An explicit numeric tblW is not the automatic fit-to-page request.
   // Native independent grid/auto/dxa/pct controls preserve ordinary text
   // word minima beyond the page for both auto and dxa tcW. Automatic tblW
@@ -46928,22 +47725,21 @@ fn autofit_table_column_widths(
     percentage_row_defines_columns = true;
     automatic_percentage_columns = automatic;
   }
-  let has_consistent_cell_widths = !allow_width_overflow
-    && has_simple_autofit_columns
+  let has_consistent_column_preferences = !allow_width_overflow
+    && has_unspanned_autofit_columns
     && table.rows.first().is_some_and(|first| {
       table.rows.iter().all(|row| {
         row.cells.iter().zip(&first.cells).all(|(cell, reference)| {
           cell.preferred_width_pct.is_none()
-            && cell.preferred_width_pt == reference.preferred_width_pt
+            && (cell.preferred_width_pt == reference.preferred_width_pt
+              || (cell.vertical_merge_continue && cell.preferred_width_pt.is_none()))
             // Fixed noWrap has a separate donor-priority floor. Keep its
             // protected_preferred handling in the existing constraint owner.
             && !(cell.no_wrap && cell.preferred_width_pt.is_some_and(|width| width > 0.0))
         })
       })
     });
-  let has_consistent_mixed_cell_widths = has_consistent_cell_widths
-    && table.preferred_width_pt.is_none()
-    && table.preferred_width_pct.is_none()
+  let has_mixed_column_preferences = has_consistent_column_preferences
     && table.rows.first().is_some_and(|first| {
       first
         .cells
@@ -46954,6 +47750,28 @@ fn autofit_table_column_widths(
           .iter()
           .any(|cell| cell.preferred_width_pt.is_some_and(|width| width > 0.0))
     });
+  if has_mixed_column_preferences
+    && table.placement.is_none()
+    && table.preferred_width_pct.is_none()
+    && let Some(preferred) = table.preferred_width_pt.filter(|width| *width > 0.0)
+    && table
+      .rows
+      .iter()
+      .all(|row| row_cell_spacing_pt(table, row) == 0.0)
+    && let Some(fitted) = fit_mixed_absolute_autofit_columns(
+      &table.rows[0],
+      preferred,
+      &absolute_minimums,
+      &absolute_maximums,
+    )
+  {
+    return fitted;
+  }
+  let has_consistent_cell_widths = has_simple_autofit_columns && has_consistent_column_preferences;
+  let has_consistent_mixed_cell_widths = has_simple_autofit_columns
+    && has_mixed_column_preferences
+    && table.preferred_width_pt.is_none()
+    && table.preferred_width_pct.is_none();
   let has_nested_absolute_cell_widths = has_consistent_cell_widths
     && table.placement.is_none()
     && table.containing_table_layout == Some(TableLayoutMode::AutoFit)
@@ -47017,56 +47835,66 @@ fn autofit_table_column_widths(
     if minimum_total > target + LAYOUT_EPSILON_PT {
       let floors = table_forced_break_column_floors(table);
       widths = project_table_columns_above_floors(&absolute_minimums, &floors, target);
-      snap_autofit_columns_to_twips(&mut widths, &floors, 0);
+      snap_table_columns_to_twips(&mut widths, &floors, 0);
     } else if maximum_total > target + LAYOUT_EPSILON_PT {
       widths = project_table_columns_above_floors(&absolute_maximums, &absolute_minimums, target);
-      snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, 0);
+      snap_table_columns_to_twips(&mut widths, &absolute_minimums, 0);
     } else {
       widths = absolute_maximums;
       scale_widths_to_total(&mut widths, target);
-      snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, 0);
+      snap_table_columns_to_twips(&mut widths, &absolute_minimums, 0);
     }
     return widths;
   }
   if table.preferred_width_pt.is_none()
     && table.preferred_width_pct.is_none()
     && has_simple_autofit_columns
-    && table.rows.first().is_some_and(|row| {
-      row.cells.iter().all(|cell| {
-        cell.preferred_width_pt.is_some_and(|width| width > 0.0)
-          && cell.preferred_width_pct.is_none()
-      })
+    && let Some(first) = table.rows.first()
+    && first.cells.iter().all(|cell| {
+      cell.preferred_width_pt.is_some_and(|width| width > 0.0) && cell.preferred_width_pct.is_none()
     })
   {
-    // ECMA-376 Part 1 §17.18.87 starts AutoFit with the fixed row preferences,
-    // then protects each column's word minimum. Native independent fitting/
-    // overflowing grid and tcW controls retain that same first step. In a
-    // modern bounded frame, the outside border halves belong to its budget;
-    // retaining a fitting saved grid would conceal that separate boundary.
-    if !allow_width_overflow {
-      // An unrestricted legacy floating frame already owns its saved grid.
-      // Native floattable-next-leaf-in-section retains those separators and
-      // its child extent despite conflicting tcW; the bounded inline policy
-      // above does not redefine that frame.
+    // ECMA-376 Part 1 §17.18.87 starts AutoFit with fixed row preferences.
+    // Legacy floating frames can retain saved separators while their columns
+    // fit. A word wider than its saved column forces a refit within the same
+    // outside edit edges as an inline table, without moving the frame.
+    let limit = if !allow_width_overflow {
+      Some(forced_break_limit)
+    } else if !constrain_automatic_width_to_content
+      && table.placement.is_some()
+      && table.align_leading_cell_content
+      && !table.in_header_footer
+      && table.containing_table_layout.is_none()
+      && widths
+        .iter()
+        .zip(&absolute_minimums)
+        .any(|(width, minimum)| *minimum > *width + LAYOUT_EPSILON_PT)
+    {
+      Some(legacy_table_edit_width(table, first, content_width))
+    } else {
+      None
+    };
+    if limit.is_some() {
       apply_fixed_table_cell_preferred_widths(table, &mut widths, content_width);
     }
     for (width, minimum) in widths.iter_mut().zip(&absolute_minimums) {
       *width = width.max(*minimum);
     }
-    if !allow_width_overflow && widths.iter().sum::<f32>() > forced_break_limit + LAYOUT_EPSILON_PT
+    if let Some(forced_break_limit) = limit
+      && widths.iter().sum::<f32>() > forced_break_limit + LAYOUT_EPSILON_PT
     {
       if absolute_minimums.iter().sum::<f32>() > forced_break_limit + LAYOUT_EPSILON_PT {
         let floors = table_forced_break_column_floors(table);
         widths =
           project_table_columns_above_floors(&absolute_minimums, &floors, forced_break_limit);
-        snap_autofit_columns_to_twips(&mut widths, &floors, 0);
+        snap_table_columns_to_twips(&mut widths, &floors, 0);
       } else {
         widths =
           project_table_columns_above_floors(&widths, &absolute_minimums, forced_break_limit);
-        snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, 0);
+        snap_table_columns_to_twips(&mut widths, &absolute_minimums, 0);
       }
     } else {
-      snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, 0);
+      snap_table_columns_to_twips(&mut widths, &absolute_minimums, 0);
     }
     return widths;
   }
@@ -47329,13 +48157,13 @@ fn autofit_table_column_widths(
     }
   }
   if let Some(remainder) = percentage_row_rounding_remainder_twips {
-    snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, remainder);
+    snap_table_columns_to_twips(&mut widths, &absolute_minimums, remainder);
   } else if redistributed_absolute_columns {
     // Word's absolute AutoFit donors also close on the integral twip grid.
     // Native cell widths in the independent child-width/empty-fly controls
     // retain the table budget and content floors; leaving fractional donors
     // changes percentage descendants by a complete twip after rounding.
-    snap_autofit_columns_to_twips(&mut widths, &absolute_minimums, 0);
+    snap_table_columns_to_twips(&mut widths, &absolute_minimums, 0);
   }
   widths
 }
@@ -47363,7 +48191,21 @@ fn project_table_columns_above_floors(demands: &[f32], floors: &[f32], target: f
 }
 
 fn table_forced_break_column_floors(table: &Table) -> Vec<f32> {
-  let mut floors = vec![0.0_f32; table_column_count(table)];
+  table_column_floors(table, table_column_count(table), |cell| {
+    cell
+      .blocks
+      .iter()
+      .map(block_forced_break_floor)
+      .fold(0.0, f32::max)
+  })
+}
+
+fn table_column_floors(
+  table: &Table,
+  column_count: usize,
+  content_floor: impl Fn(&TableCell) -> f32,
+) -> Vec<f32> {
+  let mut floors = vec![0.0_f32; column_count];
   for row in &table.rows {
     let mut start = row.grid_before;
     for cell in &row.cells {
@@ -47378,11 +48220,6 @@ fn table_forced_break_column_floors(table: &Table) -> Vec<f32> {
         start + span,
         floors.len(),
       );
-      let lower = cell
-        .blocks
-        .iter()
-        .map(block_forced_break_floor)
-        .fold(0.0, f32::max);
       // Native first-cell/all-cell padding and overlapping-span controls
       // attach structural space to each actual cell's starting grid column.
       // Repeated starts share their maximum; gridBefore/gridAfter have no
@@ -47394,7 +48231,7 @@ fn table_forced_break_column_floors(table: &Table) -> Vec<f32> {
           + right
           + spacing_left
           + spacing_right
-          + lower,
+          + content_floor(cell),
       );
       start += span;
     }
@@ -47529,6 +48366,39 @@ fn apply_mixed_autofit_percentage_column_widths(
   }
   fit_autofit_automatic_columns(widths, &automatic, minimums, maximums, automatic_budget);
   Some((preferred, automatic))
+}
+
+// With a dxa table width Word reserves the authored column preferences
+// before distributing the balance. Varying the saved grid independently
+// leaves the automatic columns unchanged, even with separated borders at
+// zero spacing. If the minima do not fit, keep the normal donor calculation.
+fn fit_mixed_absolute_autofit_columns(
+  row: &TableRow,
+  preferred: f32,
+  minimums: &[f32],
+  maximums: &[f32],
+) -> Option<Vec<f32>> {
+  let mut automatic = Vec::new();
+  let mut widths = minimums.to_vec();
+  let mut available = preferred;
+  for (index, cell) in row.cells.iter().enumerate() {
+    if let Some(width) = cell.preferred_width_pt {
+      widths[index] = width.max(minimums[index]);
+      available -= widths[index];
+    } else {
+      automatic.push(index);
+    }
+  }
+  if available < automatic.iter().map(|&i| minimums[i]).sum::<f32>()
+    || automatic.iter().map(|&i| maximums[i]).sum::<f32>() <= 0.0
+  {
+    return None;
+  }
+  fit_autofit_automatic_columns(&mut widths, &automatic, minimums, maximums, available);
+  let remainder =
+    ((preferred - widths.iter().sum::<f32>()) * units::TWIPS_PER_POINT).round() as i64;
+  snap_table_columns_to_twips(&mut widths, minimums, remainder);
+  Some(widths)
 }
 
 fn fit_autofit_automatic_columns(
@@ -47666,7 +48536,7 @@ fn shrink_autofit_donors(
   requested - remaining
 }
 
-fn snap_autofit_columns_to_twips(
+fn snap_table_columns_to_twips(
   widths: &mut [f32],
   minimums: &[f32],
   preferred_rounding_remainder_twips: i64,
@@ -48027,7 +48897,7 @@ fn fit_nested_automatic_table_columns(
   // When even the intrinsic minima cannot fit, the parent still owns the
   // edit width and the contents must break, as on the ordinary bounded path.
   clamp_widths_to_content(widths, grid_limit);
-  snap_autofit_columns_to_twips(widths, &minimums, 0);
+  snap_table_columns_to_twips(widths, &minimums, 0);
 }
 
 fn paragraph_content_width_range(
@@ -48201,6 +49071,7 @@ fn paragraph_content_width_range_with_flow(
   let mut maximum = f32::NEG_INFINITY;
   let mut current_line = first_line_offset;
   let mut inside_first_line = true;
+  let mut picture_prefix = 0.0;
 
   for (inline_index, inline) in paragraph.inlines.iter().enumerate() {
     match inline {
@@ -48276,7 +49147,7 @@ fn paragraph_content_width_range_with_flow(
                 // SwTextGuess disables hanging punctuation in a table, and
                 // Office fixed output independently keeps legacy Latin
                 // punctuation inside the cell extent.
-                allow_legacy_western: false,
+                legacy_rules: None,
                 enable_open_type_features: false,
                 preceding_language: preceding_wordprocessing_text_language(
                   paragraph,
@@ -48293,7 +49164,7 @@ fn paragraph_content_width_range_with_flow(
             } + continuation
               .map_or(0.0, |continuation| continuation.fit_width_pt);
             intrinsic_minimum.include(
-              segment_minimum,
+              segment_minimum + std::mem::take(&mut picture_prefix),
               InlineCursor {
                 inline_index,
                 text_offset: portion_start,
@@ -48331,8 +49202,8 @@ fn paragraph_content_width_range_with_flow(
         current_line += width;
         intrinsic_minimum.include_atomic(width, inline_index, inside_first_line);
       }
-      InlineItem::LegacyFormCheckBox(check_box) => {
-        let width = inline_text_height(&check_box.style, text_metrics);
+      InlineItem::LegacyFormControl(control) => {
+        let width = FormControlMetrics::measure(control, text_metrics).width_pt;
         current_line += width;
         intrinsic_minimum.include_atomic(width, inline_index, inside_first_line);
       }
@@ -48341,7 +49212,17 @@ fn paragraph_content_width_range_with_flow(
       {
         let width = image_frame_width(image);
         current_line += width;
-        intrinsic_minimum.include_atomic(width, inline_index, inside_first_line);
+        // Word AutoFit keeps a picture with the immediately adjacent word.
+        // A space or an independently breakable CJK character leaves the
+        // picture as its own minimum. The normal run loop measures through
+        // any style changes and ends the portion at the first legal break.
+        if matches!(paragraph.inlines.get(inline_index + 1), Some(InlineItem::Text(run))
+          if run.text.chars().next().is_some_and(|ch| !word_line_break_blank(ch) && !cjk_line_character(ch)))
+        {
+          picture_prefix = width;
+        } else {
+          intrinsic_minimum.include_atomic(width, inline_index, inside_first_line);
+        }
       }
       InlineItem::Shape(shape)
         if matches!(shape.placement, crate::docx::ImagePlacement::Inline) =>
@@ -48519,7 +49400,7 @@ fn grow_spanned_columns_to_width(widths: &mut [f32], preferred_width: f32) {
   }
 }
 
-fn grow_last_spanned_column_to_width(widths: &mut [f32], preferred_width: f32) {
+pub(super) fn grow_last_spanned_column_to_width(widths: &mut [f32], preferred_width: f32) {
   let current = widths.iter().sum::<f32>();
   if current >= preferred_width {
     return;
@@ -48619,8 +49500,8 @@ fn table_preferred_width(
     })
 }
 
-fn autofit_preferred_width(table: &Table, content_width: f32) -> Option<f32> {
-  // An explicit AutoFit tblW is a preferred extent, even when it crosses
+fn unbounded_table_preferred_width(table: &Table, content_width: f32) -> Option<f32> {
+  // An explicit AutoFit or fixed floating tblW is a preferred extent, even when it crosses
   // the text margin. Word's 100/113.2/120-percent controls scale against the
   // containing width (including the legacy outer-cell-margin basis), just
   // like absolute widths. Automatic content growth still has its separate
@@ -48701,6 +49582,30 @@ fn row_alignment_offsets(
   })
 }
 
+fn saved_grid_alignment_offset(table: &Table) -> Option<f32> {
+  table
+    .rows
+    .first()
+    .and_then(|row| row.grid_alignment_offset_pt)
+}
+
+pub(super) fn leading_cell_inset(table: &Table, row: &TableRow) -> f32 {
+  let Some(cell) = row.cells.first() else {
+    return 0.0;
+  };
+  let border_inset = if !row_has_separate_borders(table, row) {
+    cell_horizontal_border_insets(table, row, cell).0
+  } else if table.placement.is_none() && !table.following_text_flow {
+    // A separated body table includes the whole rule and the leading
+    // half owned by the table frame. An odd twip goes to that half.
+    let border = separate_table_coordinates::border_width(cell.borders.left);
+    border + (border * units::TWIPS_PER_POINT / 2.0).ceil() / units::TWIPS_PER_POINT
+  } else {
+    0.0
+  };
+  cell.margins.left_pt + (row_cell_spacing_pt(table, row) + border_inset)
+}
+
 fn table_left_position_for_alignment(
   table: &Table,
   alignment: TableAlignment,
@@ -48712,6 +49617,7 @@ fn table_left_position_for_alignment(
 ) -> f32 {
   let remaining = content_width - table_width;
   let available = remaining.max(0.0);
+  let grid_offset = saved_grid_alignment_offset(table).unwrap_or_default();
   let align_leading_cell_content = table.align_leading_cell_content
     && table
       .placement
@@ -48735,10 +49641,16 @@ fn table_left_position_for_alignment(
         .rows
         .first()
         .and_then(|row| {
-          row
-            .cells
-            .last()
-            .map(|cell| cell.margins.right_pt + row_cell_spacing_pt(table, row))
+          // With a saved DOC grid Word shifts the right-aligned grid by
+          // the leading padding. Varying only the last padding leaves it
+          // stationary, even when the saved indent correction is zero.
+          let padding =
+            if row.grid_alignment_offset_pt.is_some() && !row_has_separate_borders(table, row) {
+              row.cells.first()?.margins.left_pt
+            } else {
+              row.cells.last()?.margins.right_pt
+            };
+          Some(padding + row_cell_spacing_pt(table, row))
         })
         .unwrap_or(0.0)
     } else {
@@ -48808,29 +49720,7 @@ fn table_left_position_for_alignment(
         table
           .rows
           .first()
-          .and_then(|row| row.cells.first())
-          .map(|cell| {
-            cell.margins.left_pt
-              + table.rows.first().map_or(0.0, |row| {
-                let border_inset = if row_has_separate_borders(table, row)
-                  && table.placement.is_none()
-                  && !table.following_text_flow
-                {
-                  // The legacy body anchor is the first cell's print
-                  // edge, including its complete border and the leading
-                  // half owned by the separated-table frame. Word gives
-                  // an odd border twip to that leading half.
-                  let border = separate_table_coordinates::border_width(cell.borders.left);
-                  border + (border * units::TWIPS_PER_POINT / 2.0).ceil() / units::TWIPS_PER_POINT
-                } else if !row_has_separate_borders(table, row) {
-                  cell_horizontal_border_insets(table, row, cell).0
-                } else {
-                  0.0
-                };
-                row_cell_spacing_pt(table, row) + border_inset
-              })
-          })
-          .unwrap_or(0.0)
+          .map_or(0.0, |row| leading_cell_inset(table, row))
       } else {
         0.0
       };
@@ -48871,7 +49761,7 @@ fn table_left_position_for_alignment(
       } else {
         remaining / 2.0
       };
-      content_left + offset
+      content_left + offset + grid_offset
     }
     TableAlignment::Right if table.right_to_left => {
       let leading_skipped_grid_width = if align_leading_skipped_grid {
@@ -48895,7 +49785,7 @@ fn table_left_position_for_alignment(
     // when the text direction is LTR. Native mixed-auto/dxa and fixed-grid
     // controls retain the same right edge; changing the width must not own
     // this padding translation. Floating frames retain their separate owner.
-    TableAlignment::Right => content_left + available + right_cell_margin,
+    TableAlignment::Right => content_left + available + right_cell_margin + grid_offset,
   }
 }
 
@@ -49006,7 +49896,11 @@ fn apply_vertical_merge_content_heights(
         // visible in tdf#59274: its 553-twip master stays exact while the next
         // row grows enough to retain both 20pt paragraphs.
         (Some(_), true) => cell_content_height,
-        (Some(_), false) => cell_content_height,
+        (Some(_), false) => {
+          // The master row's minimum-height border inset still precedes the
+          // merged content when that content makes the span grow.
+          cell_content_height + row_minimum_top_border_space_extent(table, row_index, row)
+        }
         (None, _) => {
           cell_content_height
             + row_top_border_space_extent(table, row_index, row)
@@ -50237,7 +51131,10 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
         left_pt: print_border_left_pt,
         right_pt: print_border_right_pt,
         top_pt: print_border_top_pt,
-        bottom_pt: print_border_bottom_pt,
+        // An interior collapsed rule is normally outside this row. Its
+        // thickness cannot move the start of a bottom-to-top line unless
+        // this row actually reserved it.
+        bottom_pt: print_border_bottom_pt.min(row_bottom_border_extent_pt),
         separate: separate_borders,
       },
     )
@@ -52200,7 +53097,7 @@ fn paragraph_inlines_are_layout_empty(inlines: &[InlineItem]) -> bool {
     | InlineItem::EqArray(_)
     | InlineItem::LegacyEquation(_)
     | InlineItem::TwoLines(_) => false,
-    InlineItem::LegacyFormCheckBox(_) => false,
+    InlineItem::LegacyFormControl(_) => false,
     InlineItem::BookmarkStart(_) | InlineItem::SequenceCounter(_) => true,
     InlineItem::FormWidgetStart(_) | InlineItem::FormWidgetEnd(_) => true,
     InlineItem::DrawingGroupStart(_) | InlineItem::DrawingGroupEnd => true,
@@ -52800,7 +53697,7 @@ fn blocks_contain_page_owned_cell_floating(blocks: &[Block]) -> bool {
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::PositionalTab(_)
       | InlineItem::BookmarkStart(_)
       | InlineItem::SequenceCounter(_)
@@ -53987,11 +54884,12 @@ fn layout_shape_text_box(
       None,
     ),
   };
-  let content_width = if shape.vml_text_fit_path {
-    // A fitpath string is measured as one line before it is scaled onto the
-    // VML path. Keep that source line only as wide as its text needs: using
-    // the generic no-wrap sentinel also centers the run millions of points
-    // away from the shape, so its path never reaches the paint surface.
+  let content_width = if shape.vml_text_fit_path
+    || (shape.text_warp.is_some() && !shape.text_box_word_wrap && !shape.wordprocessing_shape_host)
+  {
+    // Fit paths and unwrapped OfficeArt envelopes use one finite source
+    // line. Centering in the unbounded measurement width otherwise emits
+    // an infinite text origin before the glyph outlines can be fitted.
     bounded_content_width.max(shape_text_box_unwrapped_content_width(
       parent_flow,
       shape,
@@ -54425,6 +55323,11 @@ fn layout_shape_text_box(
     &mut items,
   );
   apply_shape_text_warp(&mut items, shape, rect, text_metrics);
+  if let Some(scene) = shape.office_art_extrusion.as_deref()
+    && let Some(projected) = office_art_extrusion::project(scene, shape, &items, rect, text_metrics)
+  {
+    items = projected;
+  }
   let (rotation_deg, flip_vertical) = shape
     .diagram_text_frame
     .as_ref()
@@ -56282,21 +57185,25 @@ fn apply_shape_text_warp(
       Arc::make_mut(&mut text_warp).boundaries = boundaries;
     }
   }
-  if shape.vml_text_fit_path
-    && let Some(mut fit) = vml_text_path_fit_bounds(items, text_metrics)
-  {
-    if text_warp.boundaries.len() == 1
-      && let Some(source) = &shape.vml_text_path_source
-    {
-      fit.authored_path = source.project(
-        kurbo::Point::new(f64::from(warp_left), f64::from(warp_top)),
-        [
-          (f64::from(warp_width) * 20.0).round() as i32,
-          (f64::from(warp_height) * 20.0).round() as i32,
-        ],
-      );
+  let mut path_rows = None;
+  if shape.vml_text_fit_path {
+    use super::vml_textpath::Source;
+    let origin = kurbo::Point::new(f64::from(warp_left), f64::from(warp_top));
+    let size = [
+      (f64::from(warp_width) * 20.0).round() as i32,
+      (f64::from(warp_height) * 20.0).round() as i32,
+    ];
+    let source = shape.vml_text_path_source.as_deref();
+    if let Some(Source::Rows(rows)) = source {
+      path_rows = vml_path_rows(items, text_metrics, &text_warp, rows, origin, size);
+    } else if let Some(mut fit) = vml_text_path_fit_bounds(items, text_metrics) {
+      if let Some(Source::Single(source)) = source
+        && text_warp.boundaries.len() == 1
+      {
+        fit.authored_path = source.project(origin, size);
+      }
+      Arc::make_mut(&mut text_warp).vml_fit_path = Some(fit);
     }
-    Arc::make_mut(&mut text_warp).vml_fit_path = Some(fit);
   }
   // spt167's six paths form three ink bands separated by two geometric gaps.
   // With VML `trim`, each visible line fills its own path pair; ordinary
@@ -56413,7 +57320,11 @@ fn apply_shape_text_warp(
     options.fill = text_fill.clone();
     options.image_fill = image_fill.clone();
     options.transform = None;
-    let mut item_warp = text_warp.clone();
+    let mut item_warp = path_rows
+      .as_ref()
+      .and_then(|rows| rows.get(rows.partition_point(|(y, _)| *y < text.y_pt - LAYOUT_EPSILON_PT)))
+      .filter(|(y, _)| (*y - text.y_pt).abs() <= LAYOUT_EPSILON_PT)
+      .map_or_else(|| text_warp.clone(), |(_, warp)| warp.clone());
     if let Some((index, (_, top, bottom))) = trim_lines.as_ref().and_then(|lines| {
       lines
         .iter()
@@ -56521,6 +57432,67 @@ fn vml_trim_ink_lines(
   Some(lines)
 }
 
+fn vml_path_rows(
+  items: &[PageItem],
+  text_metrics: &mut TextMetrics,
+  warp: &common::TextWarp,
+  rows: &super::vml_textpath::Rows,
+  origin: kurbo::Point,
+  size: [i32; 2],
+) -> Option<Vec<(f32, Arc<common::TextWarp>)>> {
+  let paths = rows
+    .paths
+    .iter()
+    .map(|p| p.project(origin, size))
+    .collect::<Option<Vec<_>>>()?;
+  let mut lines = Vec::new();
+  let mut scale = if rows.best_fit { f64::INFINITY } else { 1.0 };
+  for group in items.chunk_by(|a, b| {
+    matches!((a, b), (PageItem::Text(a), PageItem::Text(b))
+      if (a.y_pt - b.y_pt).abs() <= LAYOUT_EPSILON_PT)
+  }) {
+    let PageItem::Text(text) = &group[0] else {
+      continue;
+    };
+    let &(index, offset) = rows.lines.get(lines.len())?;
+    let height = text_metrics
+      .vertical_metrics(&text.style)
+      .windows_line_height_pt();
+    let path = paths[index].for_row(offset * height, rows.best_fit, rows.alignment == 0);
+    let fit = vml_text_path_fit_bounds(group, text_metrics)?;
+    if rows.best_fit {
+      scale = scale.min(path.length_pt() / f64::from(fit.advance_width.0));
+    }
+    lines.push((text.y_pt, index, path, fit));
+  }
+  if lines.len() != rows.lines.len() || !scale.is_finite() || scale <= 0.0 {
+    return None;
+  }
+  // Fit the most constrained line, then apply gtextAlign to spare space.
+  lines
+    .into_iter()
+    .map(|(y, index, path, mut fit)| {
+      if rows.alignment != 0 {
+        let width = (path.length_pt() / scale) as f32;
+        let spare = width - fit.advance_width.0;
+        fit.start_x.0 -= match rows.alignment {
+          2 => 0.0,
+          3 => spare,
+          _ => spare * 0.5,
+        };
+        fit.advance_width.0 = width;
+      }
+      fit.authored_path = Some(path);
+      let row = common::TextWarp {
+        boundaries: vec![warp.boundaries.get(index)?.clone()],
+        vml_fit_path: Some(fit),
+        ..warp.clone()
+      };
+      Some((y, Arc::new(row)))
+    })
+    .collect()
+}
+
 fn vml_text_path_fit_bounds(
   items: &[PageItem],
   text_metrics: &mut TextMetrics,
@@ -56573,9 +57545,12 @@ fn center_fitted_vml_shape_text(
   };
   let center_x = placement.horizontal_alignment == Some(HorizontalImageAlignment::Center);
   let center_y = placement.vertical_alignment == Some(VerticalImageAlignment::Center);
+  let path_rows = matches!(
+    shape.vml_text_path_source.as_deref(),
+    Some(super::vml_textpath::Source::Rows(_))
+  );
   if !(center_x || center_y)
-    || !shape.vml_text_fit_shape
-    || shape.vml_text_fit_path
+    || (!path_rows && (!shape.vml_text_fit_shape || shape.vml_text_fit_path))
     || shape.text_upright
     || shape.effects.is_some()
     || shape.stroke.is_some()
@@ -56583,7 +57558,7 @@ fn center_fitted_vml_shape_text(
     // itself imports as Tight. Both non-wrapping model values share this
     // placement owner (apply_vml_wrap_properties).
     || !matches!(placement.wrap, ImageWrapMode::None | ImageWrapMode::Through)
-    || shape.rotation_deg.rem_euclid(90.0) <= f32::EPSILON
+    || (!path_rows && shape.rotation_deg.rem_euclid(90.0) <= f32::EPSILON)
     || shape.text_inset_left_pt != 0.0
     || shape.text_inset_top_pt != 0.0
     || shape.text_inset_right_pt != 0.0
@@ -57727,10 +58702,11 @@ fn blocks_have_cell_wrapped_anchor_text(blocks: &[Block], flow: FlowContext) -> 
         .iter()
         .any(|inline| matches!(inline, InlineItem::Text(run) if !run.text.trim().is_empty()))
         && paragraph.inlines.iter().any(|inline| {
-          matches!(inline, InlineItem::Image(image)
-        if matches!(image.placement, crate::docx::ImagePlacement::Floating(placement)
-          if cell_owned_drawingml_object(placement, flow)
-            && matches!(placement.wrap, ImageWrapMode::Square | ImageWrapMode::Tight)))
+          let InlineItem::Image(image) = inline else {
+            return false;
+          };
+          matches!(image.placement, crate::docx::ImagePlacement::Floating(placement)
+            if cell_owned_floating_object(placement, flow) && captures_cell_picture(placement))
         })
     }
     Block::Frame(_) | Block::Table(_) => false,
@@ -57927,6 +58903,11 @@ fn table_cell_blocks_content_extents(
     }
     match block {
       Block::Paragraph(paragraph) => {
+        // Express the cell print origin relative to this paragraph frame.
+        let mut flow = flow;
+        if let Some(bounds) = &mut flow.layout_cell_print_bounds {
+          bounds.y_pt = -flow_height;
+        }
         let extents = table_cell_paragraph_height(
           BlockNeighbors::for_index(blocks, index),
           paragraph,
@@ -58041,15 +59022,22 @@ fn row_bottom_border_paint_extent(table: &Table, row_index: usize) -> f32 {
     // Separate cell bottoms and the table frame are included in flow height.
     return 0.0;
   }
-  let painted_extent = row
+  if row.inset_bottom_border && row_index + 1 == table.rows.len() {
+    return 0.0;
+  }
+  let painted_extent = collapsed_bottom_edge_extent(table, row);
+  // A border not reserved by the next row's top has already been recovered
+  // in this row's height, and the painter shifts its edge upward accordingly.
+  (painted_extent - row_recovered_collapsed_bottom_border_extent(table, row_index, row)).max(0.0)
+}
+
+fn collapsed_bottom_edge_extent(table: &Table, row: &TableRow) -> f32 {
+  row
     .cells
     .iter()
     .filter_map(|cell| fragment_cell_horizontal_border(table, row, cell, false))
     .map(|border| border.spacing_pt + border.width_pt)
-    .fold(0.0, f32::max);
-  // A border not reserved by the next row's top has already been recovered
-  // in this row's height, and the painter shifts its edge upward accordingly.
-  (painted_extent - row_recovered_collapsed_bottom_border_extent(table, row_index, row)).max(0.0)
+    .fold(0.0, f32::max)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58074,15 +59062,30 @@ fn table_cell_paragraph_height(
   //
   // lcl_CalcHeightOfFirstContentLine(): a split text frame follow that has a
   // master is not measured with its master's upper/lower spacing again.
-  let extents = cell_text_measure::paragraph_extents(paragraph, flow, text_metrics)
-    .unwrap_or_else(|| estimated_paragraph_content_extents(paragraph, flow, text_metrics));
+  let upper = if split_follow_text_frame {
+    0.0
+  } else {
+    paragraph_spacing_before(neighbors.spacing_previous, paragraph, flow)
+  };
   // The paint cursor advances past the resolved top/bottom border outside
   // the text line. A cell's row height must reserve that same extent before
   // its final lines are clipped against the physical row edge.
   let border_context =
     ParagraphBorderContext::for_blocks(neighbors.previous, paragraph, neighbors.next);
-  let border_extent = border_context.top_layout_extent(paragraph)
-    + paragraph_border_layout_extent(border_context.bottom(paragraph));
+  let top_border = border_context.top_layout_extent(paragraph);
+  let border_extent = top_border + paragraph_border_layout_extent(border_context.bottom(paragraph));
+  // Measure from the first line, just as paint does. A paragraph-relative
+  // anchor starts before its upper space. Charging that space to the drawing
+  // as well as the text grows the row twice when the drawing sets its bottom.
+  let extents =
+    cell_text_measure::paragraph_extents(paragraph, flow, text_metrics).unwrap_or_else(|| {
+      let top = -upper - top_border;
+      let mut flow = flow;
+      if let Some(bounds) = &mut flow.layout_cell_print_bounds {
+        bounds.y_pt += top;
+      }
+      estimated_paragraph_content_extents_from(paragraph, flow, text_metrics, Some(top))
+    });
   let content = extents.flow_height.max(extents.paragraph_floating_bottom);
   let min_height = if (paragraph.format.hidden_cell_end_mark && extents.line_count > 0)
     || (flow.horizontal_table_cell && table_cell_picture_only_paragraph(paragraph))
@@ -58108,11 +59111,6 @@ fn table_cell_paragraph_height(
     text_metrics,
   )
   .unwrap_or_default();
-  let upper = if split_follow_text_frame {
-    0.0
-  } else {
-    paragraph_spacing_before(neighbors.spacing_previous, paragraph, flow)
-  };
   let lower = if split_follow_text_frame && !completed_cached_paragraph {
     0.0
   } else {
@@ -58155,6 +59153,51 @@ fn paragraph_line_spacing_excess(paragraph: &crate::docx::Paragraph) -> f32 {
   word_auto_line_height(&paragraph_base_line_style(paragraph)) * (multiple - 1.0)
 }
 
+fn office_art_cell_reference(
+  placement: FloatingImagePlacement,
+  mut flow: FlowContext,
+  paragraph_indents: ParagraphIndents,
+  current_x: f32,
+  cell: FrameBounds,
+  print: FrameBounds,
+) -> (f32, f32) {
+  use HorizontalImageReference as H;
+
+  let reference = placement.horizontal_relative_to;
+  let text_left = flow.content_left_pt;
+  let inner = flow.layout_cell_inner_bounds.unwrap_or(cell);
+  // Shared rules, including a neighbour's border, set the minimum combined
+  // inset. Limit the edit width before adding asymmetric cell padding.
+  flow.content_width = flow.content_width.min(inner.width_pt);
+  let text_right = text_left + flow.content_width;
+  let odd = floating_margin_page_index(flow).is_multiple_of(2);
+  match (reference, odd) {
+    // A DOC character anchor follows the insertion point within the line.
+    // Even centered and right-aligned frames use that zero-width reference.
+    (H::Character, _) => return (current_x, 0.0),
+    (H::Margin, _) => return (text_left, flow.content_width),
+    (H::Column, _) => return floating_column_reference_bounds(placement, flow, paragraph_indents),
+    (H::LeftMargin, _) | (H::InsideMargin, true) | (H::OutsideMargin, false) => {
+      return (inner.x_pt, (text_left - inner.x_pt).max(0.0));
+    }
+    _ => {}
+  }
+
+  // The reference page spans the edit width plus the two margin strips.
+  // Collapsed borders consume padding on each side independently here,
+  // while the edit width already accounts for their combined minimum.
+  let right = cell.x_pt + cell.width_pt;
+  let half_border = (right - inner.x_pt - inner.width_pt).max(0.0);
+  // The print rectangle excludes the full stroke and the authored padding.
+  let padding = right - print.x_pt - print.width_pt - 2.0 * half_border;
+  let trailing = (padding - half_border).max(0.0);
+  if reference == H::Page {
+    (inner.x_pt, (text_right + trailing - inner.x_pt).max(0.0))
+  } else {
+    (text_right, trailing)
+  }
+}
+
 fn floating_image_position(
   placement: FloatingImagePlacement,
   flow: FlowContext,
@@ -58180,6 +59223,16 @@ fn floating_image_position(
       height_pt: 0.0,
     });
     let (base_x, reference_width) = match placement.horizontal_relative_to {
+      _ if placement.paint_order.is_office_art() && flow.horizontal_table_cell => {
+        office_art_cell_reference(
+          placement,
+          flow,
+          paragraph_indents,
+          current_x,
+          cell_bounds,
+          cell_print_bounds,
+        )
+      }
       HorizontalImageReference::Column => {
         floating_column_reference_bounds(placement, flow, paragraph_indents)
       }
@@ -58209,8 +59262,15 @@ fn floating_image_position(
       | HorizontalImageReference::InsideMargin
       | HorizontalImageReference::OutsideMargin => (cell_bounds.x_pt, cell_bounds.width_pt),
     };
+    // In horizontal DOC cells every OfficeArt vertical alignment starts at
+    // the reference top, even Bottom and Outside. A paragraph or line moves
+    // with its anchor. Page and margin alignments share the cell print top.
+    let office_art_aligned = placement.paint_order.is_office_art()
+      && flow.horizontal_table_cell
+      && placement.vertical_alignment.is_some();
     let (base_y, reference_height) = match placement.vertical_relative_to {
       VerticalImageReference::Paragraph | VerticalImageReference::Line => (current_y, 0.0),
+      _ if office_art_aligned => (cell_print_bounds.y_pt, cell_print_bounds.height_pt),
       VerticalImageReference::Page | VerticalImageReference::Margin => {
         // Word's in-cell page and margin references both start at the cell
         // print area. In tdf160077, a 2cm top cell margin moves the picture
@@ -58222,8 +59282,9 @@ fn floating_image_position(
       | VerticalImageReference::InsideMargin
       | VerticalImageReference::OutsideMargin => (cell_bounds.y_pt, cell_bounds.height_pt),
     };
-    let vertical_alignment = if line_reference_forces_layout_in_cell(placement, flow)
-      && placement.vertical_alignment == Some(VerticalImageAlignment::Center)
+    let vertical_alignment = if office_art_aligned
+      || (line_reference_forces_layout_in_cell(placement, flow)
+        && placement.vertical_alignment == Some(VerticalImageAlignment::Center))
     {
       // Word coerces a legacy line-relative center anchor to the first line's
       // top when that line forces the drawing into its table cell.
@@ -58231,6 +59292,27 @@ fn floating_image_position(
     } else {
       placement.vertical_alignment
     };
+    let mut y = base_y
+      + aligned_vertical_offset(vertical_alignment, reference_height, alignment_height)
+      + floating_vertical_position_offset(placement, reference_height);
+    // Wrapped OfficeArt may rise above its anchor paragraph but stops at
+    // the cell's print top. Capture the host before applying child offsets.
+    if placement.paint_order.is_office_art()
+      && placement.wrap != ImageWrapMode::None
+      && (placement.vertical_relative_to == VerticalImageReference::Paragraph
+        || captures_cell_picture(placement))
+      && cell_owned_floating_object(placement, flow)
+    {
+      let remainder = if captures_cell_picture(placement)
+        && placement.vertical_offset_pct.is_none()
+        && vertical_alignment.is_none()
+      {
+        office_art_edge_remainder(placement.vertical_offset_pt).max(0.0)
+      } else {
+        0.0
+      };
+      y = y.max(cell_print_bounds.y_pt + remainder);
+    }
     return floating_group_child_position(
       (
         base_x
@@ -58241,9 +59323,7 @@ fn floating_image_position(
             flow,
           )
           + floating_horizontal_position_offset(placement, reference_width),
-        base_y
-          + aligned_vertical_offset(vertical_alignment, reference_height, alignment_height)
-          + floating_vertical_position_offset(placement, reference_height),
+        y,
       ),
       placement,
       flow,
@@ -58252,6 +59332,16 @@ fn floating_image_position(
 
   let horizontal_reference = effective_horizontal_reference(placement, flow);
   let vertical_reference = effective_vertical_reference(placement, flow);
+  // Binary Word honors top alignment against a paragraph. Other
+  // alignments keep the FSPA offset, including the enclosing stroke.
+  // A line reference still aligns to the actual line origin.
+  let mut placement = placement;
+  if placement.paint_order.is_office_art()
+    && vertical_reference == VerticalImageReference::Paragraph
+    && placement.vertical_alignment != Some(VerticalImageAlignment::Top)
+  {
+    placement.vertical_alignment = None;
+  }
   let (margin_top, margin_bottom) =
     effective_vertical_page_margins(flow.setup, flow.column_page_index);
   let (base_x, reference_width) = match horizontal_reference {
@@ -58394,6 +59484,20 @@ fn floating_shape_position(
     width,
     height,
   );
+  let y_pt = if office_art_body_textbox(shape, placement, flow)
+    && placement.vertical_relative_to == VerticalImageReference::Page
+  {
+    // Page-relative Inside/Outside keep a quarter inch at the corresponding
+    // edge even with zero section margins. Top and Bottom use the sheet edge.
+    match placement.vertical_alignment {
+      Some(VerticalImageAlignment::Inside) => y_pt + 18.0,
+      Some(VerticalImageAlignment::Outside) => y_pt - 18.0,
+      _ => y_pt,
+    }
+  } else {
+    y_pt
+  };
+  let (x_pt, y_pt) = anchor_offset::capture_text_frame(shape, placement, flow, (x_pt, y_pt), size);
   let (x_pt, y_pt) = if shape.wordprocessing_shape_host
     && placement.alignment_extent.is_none()
     && effective_layout_in_cell(placement, flow)
@@ -58705,7 +59809,7 @@ pub(super) fn has_authored_wrap_contour(shape: &crate::docx::InlineShape) -> boo
     .is_some()
 }
 
-fn floating_wrap_polygon_bounds(
+pub(super) fn floating_wrap_polygon_bounds(
   shape: &crate::docx::InlineShape,
   x_pt: f32,
   y_pt: f32,
@@ -58852,6 +59956,13 @@ fn floating_picture_position(
   (x_pt, y_pt)
 }
 
+// Word corrects a captured OfficeArt edge in whole 96 dpi pixels, then
+// clips the remaining overshoot. The opposite edge has its own phase.
+pub(super) fn office_art_edge_remainder(offset: f32) -> f32 {
+  let pixel = units::POINTS_PER_CSS_PIXEL;
+  offset - (offset / pixel).round() * pixel
+}
+
 fn capture_picture_in_cell(
   position: (f32, f32),
   size: (f32, f32),
@@ -58861,7 +59972,7 @@ fn capture_picture_in_cell(
 ) -> (f32, f32) {
   if !effective_layout_in_cell(placement, flow)
     || !flow.horizontal_table_cell
-    || !matches!(placement.wrap, ImageWrapMode::Square | ImageWrapMode::Tight)
+    || !captures_cell_picture(placement)
   {
     return position;
   }
@@ -58870,12 +59981,33 @@ fn capture_picture_in_cell(
   };
   let print = flow.layout_cell_print_bounds.unwrap_or(cell);
   let [left, top, right, _] = effect_extent.map(|value| value.max(0.0));
+  // Binary Word captures a picture inside the cell's border. Native border
+  // width controls move the captured edge by the inner half of the stroke.
+  let horizontal_bounds = if placement.paint_order.is_office_art() {
+    flow.layout_cell_inner_bounds.unwrap_or(cell)
+  } else {
+    cell
+  };
   // ECMA-376 §20.4.2.3 keeps layoutInCell drawings inside their cell. Word
   // captures the visual effect bounds, not the distances to surrounding text.
   // The row can grow downwards, so only its print-top constrains vertical
   // positioning. wrapNone/Through preserve their independent signed offsets.
-  let min_x = cell.x_pt + left;
-  let max_x = (cell.x_pt + cell.width_pt - size.0 - right).max(min_x);
+  let min_x = horizontal_bounds.x_pt + left;
+  let max_x = (horizontal_bounds.x_pt + horizontal_bounds.width_pt - size.0 - right).max(min_x);
+  let (min_x, max_x) = if placement.paint_order.is_office_art()
+    && placement.horizontal_alignment.is_none()
+    && placement.horizontal_offset_pct.is_none()
+  {
+    let start = placement.horizontal_offset_pt;
+    let end = start + size.0;
+    let min = (min_x + office_art_edge_remainder(start).max(0.0)).min(max_x);
+    (
+      min,
+      (max_x + office_art_edge_remainder(end).min(0.0)).max(min),
+    )
+  } else {
+    (min_x, max_x)
+  };
   (
     position.0.clamp(min_x, max_x),
     position.1.max(print.y_pt + top),
@@ -58904,7 +60036,7 @@ fn capture_picture_in_body(
   )
 }
 
-fn capture_vml_picture_paint(
+fn capture_legacy_picture_paint(
   mut frame: FrameBounds,
   placement: FloatingImagePlacement,
   flow: FlowContext,
@@ -58913,14 +60045,18 @@ fn capture_vml_picture_paint(
   if !inside_group
     && flow.text_segmentation == TextSegmentation::Body
     && !flow.inside_paragraph_frame
-    && placement.paint_order.is_vml()
     && !placement.behind_text
-    && matches!(
-      placement.wrap,
-      ImageWrapMode::Square | ImageWrapMode::Tight | ImageWrapMode::TopBottom
-    )
+    && match placement.wrap {
+      ImageWrapMode::Square | ImageWrapMode::Tight | ImageWrapMode::TopBottom => {
+        placement.paint_order.is_legacy_drawing()
+      }
+      // Binary Word also captures through-wrapped FSPA pictures. True
+      // nonwrapping pictures keep their authored off-page portions.
+      ImageWrapMode::Through => placement.paint_order.is_office_art(),
+      _ => false,
+    }
   {
-    // Word captures a wrapping VML picture's painted frame on the physical
+    // Word captures a wrapping legacy picture's painted frame on the physical
     // page. Native full/small, far/near-negative and positive controls for
     // Square/Tight/Through distinguish this from literal nonwrapping pictures.
     // The authored position still owns text wrapping: tdf78902's unchanged
@@ -58975,6 +60111,11 @@ fn floating_horizontal_position_offset(
   placement: FloatingImagePlacement,
   reference_width: f32,
 ) -> f32 {
+  // An aligned FSPA caches the previous absolute position. Its pixel
+  // phase still sets the stroked enclosure, but alignment replaces it.
+  if placement.paint_order.is_office_art() && placement.horizontal_alignment.is_some() {
+    return 0.0;
+  }
   placement
     .horizontal_offset_pct
     .map_or(placement.horizontal_offset_pt, |pct| reference_width * pct)
@@ -58984,6 +60125,9 @@ fn floating_vertical_position_offset(
   placement: FloatingImagePlacement,
   reference_height: f32,
 ) -> f32 {
+  if placement.paint_order.is_office_art() && placement.vertical_alignment.is_some() {
+    return 0.0;
+  }
   placement
     .vertical_offset_pct
     .map_or(placement.vertical_offset_pt, |pct| reference_height * pct)
@@ -59039,7 +60183,7 @@ fn legacy_paragraph_frame_shape_reference_y(
   flow: FlowContext,
   placement: FloatingImagePlacement,
 ) -> Option<f32> {
-  // In Word compatibility modes before 15, VML text/line-relative shapes
+  // In Word compatibility modes before 15, VML and binary OfficeArt shapes
   // inside framePr consume the frame's translation from its original body
   // cursor, not the final inner paragraph top. Native PDF/XPS controls keep
   // this origin when the shape anchor moves between frame paragraphs; mode
@@ -59048,7 +60192,7 @@ fn legacy_paragraph_frame_shape_reference_y(
   // line/from); this legacy rebase is an additional Word layout behavior.
   if flow.compatibility_mode < 15
     && flow.text_segmentation == TextSegmentation::Body
-    && placement.paint_order.is_vml()
+    && placement.paint_order.is_legacy_drawing()
     && matches!(
       placement.vertical_relative_to,
       VerticalImageReference::Paragraph | VerticalImageReference::Line
@@ -59114,6 +60258,26 @@ fn drawingml_body_shape_can_pre_register(
     && !flow.inside_paragraph_frame
 }
 
+fn office_art_body_textbox(
+  shape: &InlineShape,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+) -> bool {
+  placement.paint_order.is_office_art()
+    && shape.word_text_frame
+    && flow.text_segmentation == TextSegmentation::Body
+    && !flow.inside_paragraph_frame
+}
+
+fn office_art_line_textbox(placement: FloatingImagePlacement) -> bool {
+  placement.horizontal_relative_to != HorizontalImageReference::Character
+    && placement.vertical_relative_to == VerticalImageReference::Line
+    && matches!(
+      placement.wrap,
+      ImageWrapMode::TopBottom | ImageWrapMode::Square
+    )
+}
+
 fn shape_uses_initial_line_wrap(
   shape: &crate::docx::InlineShape,
   placement: FloatingImagePlacement,
@@ -59173,7 +60337,7 @@ fn table_cell_drawing_baseline_offset(
     + table_cell_auto_external_leading(paragraph, &style, text_metrics)
 }
 
-fn table_cell_uses_natural_mixed_text_metrics(
+fn table_cell_uses_mixed_auto_metrics(
   paragraph: &crate::docx::Paragraph,
   flow: FlowContext,
 ) -> bool {
@@ -59183,30 +60347,29 @@ fn table_cell_uses_natural_mixed_text_metrics(
     || paragraph.format.wordprocessing_shape_story
     || paragraph.format.word_text_frame_story
     || paragraph.format.line_height_rule != LineHeightRule::Auto
-    || paragraph
-      .format
-      .line_height_pt
-      .is_some_and(|multiple| (multiple - 1.0).abs() > f32::EPSILON)
-    || paragraph.inlines.iter().any(|inline| {
-      matches!(inline, InlineItem::Text(run)
-        if run.style.automatic_escapement_font_size_pt.is_none()
-          && run.style.baseline_shift_pt.abs() > LAYOUT_EPSILON_PT)
-    })
   {
     return false;
   }
-  let first_size = paragraph.inlines.iter().find_map(|inline| match inline {
-    InlineItem::Text(run) if text_run_owns_line_height(run) => Some(run.style.font_size_pt),
+  let mut styles = paragraph.inlines.iter().filter_map(|inline| match inline {
+    InlineItem::LegacyFormControl(control) => Some(&control.style),
+    InlineItem::Text(run)
+      if !run.style.hidden && !run.style.semantic_only && text_run_owns_line_height(run) =>
+    {
+      Some(&run.style)
+    }
     _ => None,
   });
-  first_size.is_some_and(|first_size| {
-    paragraph.inlines.iter().any(|inline| {
-      matches!(inline, InlineItem::Text(run)
-        if text_run_owns_line_height(run)
-          && !run.style.hidden
-          && !run.style.semantic_only
-          && (run.style.font_size_pt - first_size).abs() > f32::EPSILON)
-    })
+  let Some(first) = styles.next() else {
+    return false;
+  };
+  let first_position = first.wordprocessingml_position_pt.unwrap_or(0.0);
+  styles.any(|style| {
+    // Word uses the raised run's ascent for the complete automatic cell
+    // line. A shared manual displacement retains the mark-based baseline.
+    let position = style.wordprocessingml_position_pt.unwrap_or(0.0);
+    (position - first_position).abs() > LAYOUT_EPSILON_PT
+      || (position.abs() <= LAYOUT_EPSILON_PT
+        && (style.font_size_pt - first.font_size_pt).abs() > f32::EPSILON)
   })
 }
 
@@ -59216,9 +60379,7 @@ fn table_cell_mixed_font_baseline_reference(
   first_height: f32,
   text_metrics: &mut TextMetrics,
 ) -> Option<f32> {
-  if flow.layout_cell_bounds.is_none()
-    || !table_cell_uses_natural_mixed_text_metrics(paragraph, flow)
-  {
+  if flow.layout_cell_bounds.is_none() || !table_cell_uses_mixed_auto_metrics(paragraph, flow) {
     return None;
   }
   // The cell cursor was initialized from the first portion, while completed
@@ -59400,7 +60561,7 @@ fn paragraph_initial_floating_image_wrap_exclusions(
             )
             .map(|exclusion| WrapExclusion { owner, ..exclusion });
           }
-          Some(drawingml_square_wrap_exclusion(
+          Some(square_wrap_exclusion(
             WrapExclusion {
               left_pt: image_x - placement.margin_left_pt,
               right_pt: image_x + metrics.content_width_pt + placement.margin_right_pt,
@@ -59431,7 +60592,13 @@ fn paragraph_initial_floating_image_wrap_exclusions(
           // A paragraph/page-owned TopBottom drawing also has a resolvable
           // wrap band before its run is reached. A WPG group's child does not
           // independently acquire the group's full-width exclusion.
-          let top_bottom = !inside_group && drawingml_top_bottom_can_pre_register(placement, flow);
+          let office_art_textbox =
+            !inside_group && has_body_text && office_art_body_textbox(shape, placement, flow);
+          let top_bottom = (!inside_group
+            && drawingml_top_bottom_can_pre_register(placement, flow))
+            || (office_art_textbox
+              && placement.wrap == ImageWrapMode::TopBottom
+              && office_art_line_textbox(placement));
           if !inside_group
             && let Some(reservation) = body_drawings
               .and_then(|(catalog, page)| catalog.reservation(flow, inline_index, page))
@@ -59448,9 +60615,13 @@ fn paragraph_initial_floating_image_wrap_exclusions(
           let vml_square = !inside_group
             && has_body_text
             && body_drawing_wrap::square_owns_body_wrap(placement, flow);
+          let office_art_square = office_art_textbox
+            && placement.wrap == ImageWrapMode::Square
+            && placement.horizontal_relative_to != HorizontalImageReference::Character;
           if !top_bottom
             && !paragraph_owned
             && !vml_square
+            && !office_art_square
             && !shape_uses_initial_line_wrap(shape, placement)
           {
             return None;
@@ -59459,6 +60630,7 @@ fn paragraph_initial_floating_image_wrap_exclusions(
           let anchor_y = if top_bottom
             || paragraph_owned
             || vml_square
+            || office_art_square
             || (shape.vml_text_fit_path
               && placement.vertical_relative_to == VerticalImageReference::Paragraph)
           {
@@ -59540,7 +60712,7 @@ fn paragraph_initial_floating_image_wrap_exclusions(
               bounds.y_pt + bounds.height_pt + placement.margin_bottom_pt,
             );
           }
-          Some(drawingml_square_wrap_exclusion(
+          Some(square_wrap_exclusion(
             WrapExclusion {
               left_pt: bounds.x_pt - placement.margin_left_pt,
               right_pt: bounds.x_pt + bounds.width_pt + placement.margin_right_pt,
@@ -59548,12 +60720,14 @@ fn paragraph_initial_floating_image_wrap_exclusions(
               bottom_pt: bounds.y_pt + bounds.height_pt + placement.margin_bottom_pt,
               side: placement.wrap_side,
               blocks_flow: false,
-              uses_contour: matches!(placement.wrap, ImageWrapMode::Tight),
+              uses_contour: placement.wrap == ImageWrapMode::Tight && !office_art_textbox,
               contour_band: None,
               owner: if paragraph_owned {
                 WrapExclusionOwner::ParagraphTextFrame
               } else if vml_square {
                 WrapExclusionOwner::VmlBodyDrawing
+              } else if office_art_square {
+                WrapExclusionOwner::OfficeArtTextFrame
               } else {
                 WrapExclusionOwner::Drawing
               },
@@ -59570,6 +60744,31 @@ fn paragraph_initial_floating_image_wrap_exclusions(
     .collect()
 }
 
+fn frame_horizontal_margins(flow: FlowContext) -> (f32, f32) {
+  // Paragraph frames and floating tables use the realized binding margins.
+  // Native body/header/footer controls distinguish rtlGutter: it changes the
+  // body reference, but repeating-story floats retain the left binding side.
+  // Ordinary repeating text still uses its own RTL-aware content rectangle.
+  let reference_setup = PageSetup {
+    rtl_gutter: flow.setup.rtl_gutter && !flow.text_segmentation.is_repeating_slot(),
+    ..flow.setup
+  };
+  horizontal_margins_for_side(
+    reference_setup,
+    floating_margin_page_index(flow).is_multiple_of(2),
+  )
+}
+
+fn frame_right_side(alignment: FrameHorizontalAlignment, odd: bool) -> Option<bool> {
+  match alignment {
+    FrameHorizontalAlignment::Left => Some(false),
+    FrameHorizontalAlignment::Right => Some(true),
+    FrameHorizontalAlignment::Inside => Some(!odd),
+    FrameHorizontalAlignment::Outside => Some(odd),
+    FrameHorizontalAlignment::Center => None,
+  }
+}
+
 fn floating_frame_position(
   placement: FloatingFramePlacement,
   flow: FlowContext,
@@ -59580,16 +60779,7 @@ fn floating_frame_position(
 ) -> (f32, f32) {
   let (margin_top, margin_bottom) =
     effective_vertical_page_margins(flow.setup, flow.column_page_index);
-  // Paragraph frames and floating tables use the realized binding margins.
-  // Native body/header/footer controls distinguish rtlGutter: it changes the
-  // body reference, but repeating-story floats retain the left binding side.
-  // Ordinary repeating text still uses its own RTL-aware content rectangle.
-  let reference_setup = PageSetup {
-    rtl_gutter: flow.setup.rtl_gutter && !flow.text_segmentation.is_repeating_slot(),
-    ..flow.setup
-  };
-  let (margin_left, margin_right) =
-    effective_horizontal_page_margins(reference_setup, floating_margin_page_index(flow));
+  let (margin_left, margin_right) = frame_horizontal_margins(flow);
   let (base_x, reference_width) = match placement.horizontal_anchor {
     FrameHorizontalAnchor::Text => (flow.content_left_pt, flow.content_width),
     FrameHorizontalAnchor::Margin => (
@@ -59664,6 +60854,16 @@ fn floating_table_position(
   // In Word a 100pt reduction in table height moves a page- or margin-
   // centered table down 50pt and a bottom-aligned table down 100pt.
   let (x, y) = floating_frame_position(placement, flow, current_y, table_width, table_height, true);
+  if flow.text_segmentation == TextSegmentation::FooterSlot
+    && placement.vertical_anchor == FrameVerticalAnchor::Text
+    && flow.compatibility_mode == 11
+  {
+    // Mode 11 fits the table above the page edge before shifting the
+    // footer up by its measured height. Modes 12 and 14 retain the offset.
+    // Mode 15 wraps the following paragraph during story measurement.
+    let bottom = flow.content_top_pt + flow.setup.footer_distance_pt.max(0.0);
+    return (x, y.min(bottom - table_height));
+  }
   // Body/header flys may overlap the top margin, but their grid cannot start
   // above the physical page. Native page/margin/text anchor controls keep
   // negative offsets until this boundary, independently of cell alignment.
@@ -59682,6 +60882,103 @@ fn floating_table_position(
   }
 }
 
+impl TableFrameLayout<'_> {
+  fn aligned_floating_x(&self, flow: FlowContext, x: f32, frame_width: f32) -> f32 {
+    self.side_aligned_grid_x(flow).map_or_else(
+      || x + floating_table_horizontal_alignment_offset(self.table, flow),
+      |grid_x| {
+        // Translate the physical grid back to its frame origin exactly once.
+        // Legacy left alignment uses the first cell's text edge, while a
+        // modern frame can include both outside border halves.
+        grid_x
+          - table_left_position(
+            self.table,
+            &self.frame.column_widths,
+            0.0,
+            frame_width,
+            self.frame.right_pt - self.frame.left_pt,
+            false,
+          )
+      },
+    )
+  }
+
+  fn side_aligned_grid_x(&self, flow: FlowContext) -> Option<f32> {
+    let table = self.table;
+    let placement = table.placement?;
+    if self.inside_table_cell
+      || table.following_text_flow
+      || table.right_to_left
+      || table.alignment != TableAlignment::Left
+      || table.indent_left_pt != 0.0
+    {
+      return None;
+    }
+    let right = frame_right_side(
+      placement.horizontal_alignment?,
+      floating_margin_page_index(flow).is_multiple_of(2),
+    )?;
+    let row = table.rows.first()?;
+    if row_has_separate_borders(table, row) {
+      return None;
+    }
+    let last = row.cells.len().checked_sub(1)?;
+    let width = self.frame.right_pt - self.frame.left_pt;
+    let legacy = flow.compatibility_mode < 15;
+    let (leading, trailing) = if legacy {
+      (
+        row.cells[0].margins.left_pt,
+        row.cells[last].margins.right_pt,
+      )
+    } else {
+      (0.0, 0.0)
+    };
+    let (left_margin, right_margin) = frame_horizontal_margins(flow);
+    if placement.horizontal_anchor != FrameHorizontalAnchor::Page {
+      if !legacy || !table.in_header_footer {
+        return None;
+      }
+      let (start, end) = match placement.horizontal_anchor {
+        FrameHorizontalAnchor::Text => (
+          flow.content_left_pt,
+          flow.content_left_pt + flow.content_width,
+        ),
+        _ => (left_margin, flow.setup.width_pt - right_margin),
+      };
+      return Some(if right {
+        end + trailing - width
+      } else {
+        start - leading
+      });
+    }
+    // Page-aligned tables sit in the side margin until the print edge
+    // reaches the paper. Word uses the selected side's FromText distance
+    // (at least ten twips) and the rule facing the text. With no rule,
+    // legacy Word reserves one display pixel at each edge.
+    let paper = flow.setup.width_pt;
+    let gap = |value: f32| value.max(units::twips_to_points(10.0));
+    let pixel = units::POINTS_PER_CSS_PIXEL;
+    Some(if right {
+      let border = vertical_border(table, row, 0, true);
+      let inset = border.map_or(if legacy { pixel } else { 0.0 }, |b| b.width_pt * 0.5);
+      let limit = if legacy {
+        paper + trailing
+      } else {
+        paper - vertical_border(table, row, last, false).map_or(pixel, |b| b.width_pt * 0.5)
+      };
+      (paper - right_margin + gap(placement.margin_right_pt) + inset).min(limit - width)
+    } else {
+      let inset = vertical_border(table, row, last, false).map_or(pixel, |b| b.width_pt * 0.5);
+      let limit = if legacy {
+        -leading
+      } else {
+        vertical_border(table, row, 0, true).map_or(0.0, |b| b.width_pt * 0.5)
+      };
+      (left_margin - gap(placement.margin_left_pt) - inset - width).max(limit)
+    })
+  }
+}
+
 fn floating_table_horizontal_alignment_offset(table: &Table, flow: FlowContext) -> f32 {
   if flow.text_segmentation != TextSegmentation::TableCell
     && !table.following_text_flow
@@ -59691,15 +60988,19 @@ fn floating_table_horizontal_alignment_offset(table: &Table, flow: FlowContext) 
       placement.horizontal_alignment == Some(FrameHorizontalAlignment::Center)
     })
   {
-    // Native -20/0/5.4/20pt controls: legacy Word centres the frame including
-    // tblInd, then offsets the grid by that indent. Modern centre anchoring
-    // ignores tblInd. table_left_position still applies its authored offset.
-    return -table.indent_left_pt
-      * if flow.compatibility_mode < 15 {
-        0.5
-      } else {
-        1.0
-      };
+    // table_left_position adds the full tblInd. Modern Word centres the
+    // grid itself. Legacy Word centres the edit area including the indent,
+    // so asymmetric outer padding also shifts the grid by half its difference.
+    if flow.compatibility_mode >= 15 {
+      return -table.indent_left_pt;
+    }
+    let (leading, trailing) = table
+      .rows
+      .first()
+      .filter(|row| !row_has_separate_borders(table, row))
+      .map(|row| legacy_table_edit_insets(table, row))
+      .unwrap_or_default();
+    return (trailing - leading - table.indent_left_pt) * 0.5;
   }
   legacy_ltr_floating_table_right_alignment_offset(table, flow.content_width)
 }
@@ -59718,7 +61019,6 @@ fn legacy_ltr_floating_table_right_alignment_offset(table: &Table, content_width
     && !table.following_text_flow
     && let Some(row) = table.rows.first()
     && !row_has_separate_borders(table, row)
-    && let Some(last) = row.cells.len().checked_sub(1)
   {
     // The legacy body percentage basis includes both outside paddings.
     // Its resolved grid therefore still ends beyond the aligned print edge,
@@ -59726,9 +61026,7 @@ fn legacy_ltr_floating_table_right_alignment_offset(table: &Table, content_width
     // with 0/5.4/10pt margins and 6/12pt borders establish that the trailing
     // allowance is max(cell margin, collapsed border half), just as for the
     // width reference. Width resolution must not also own this translation.
-    let border_half =
-      vertical_border(table, row, last, false).map_or(0.0, |border| border.width_pt / 2.0);
-    return row.cells[last].margins.right_pt.max(border_half);
+    return legacy_table_edit_insets(table, row).1;
   }
   let saved_grid_width = table.column_widths_pt.iter().sum::<f32>();
   if saved_grid_width <= LAYOUT_EPSILON_PT
@@ -60030,10 +61328,22 @@ fn floating_table_collision_adjusted_x(
   }
 }
 
-fn paragraph_frame_numeric_offset_axes(placement: FloatingFramePlacement) -> (bool, bool) {
+fn paragraph_frame_numeric_offset_axes(
+  placement: FloatingFramePlacement,
+  flow: FlowContext,
+) -> (bool, bool) {
+  // Word 97–2003 retains the encoded twip for a text-relative frame.
+  // Body and header controls both distinguish 1 from the Inline sentinel.
+  let legacy_text_offset = flow.compatibility_mode == 11
+    && matches!(
+      flow.text_segmentation,
+      TextSegmentation::Body | TextSegmentation::RepeatingSlot
+    )
+    && placement.vertical_anchor == FrameVerticalAnchor::Text;
   (
     placement.horizontal_alignment.is_none() && placement.horizontal_offset_pt != 0.0,
     placement.vertical_offset_pt != 0.0
+      && !legacy_text_offset
       && (placement.vertical_offset_explicit
         || matches!(placement.vertical_anchor, FrameVerticalAnchor::Text)
         || placement.vertical_alignment.is_none()),
@@ -60048,7 +61358,7 @@ fn paragraph_frame_position(
   frame_height: f32,
   allow_horizontal_overflow: bool,
 ) -> (f32, f32) {
-  let numeric_axes = paragraph_frame_numeric_offset_axes(placement);
+  let numeric_axes = paragraph_frame_numeric_offset_axes(placement, flow);
   // Legacy Word's zero frame coordinate is the binary Inline position
   // (MS-DOC sprmPDyaAbs), not an absolute page top. Native zero/one-twip
   // controls distinguish the sentinel; modern Word keeps explicit zero.
@@ -60089,20 +61399,11 @@ fn paragraph_frame_position(
     && flow.text_segmentation != TextSegmentation::TableCell
   {
     let odd_page = flow.section_page_index.is_multiple_of(2);
-    let right_side = match placement.horizontal_alignment {
-      Some(FrameHorizontalAlignment::Right) => true,
-      Some(FrameHorizontalAlignment::Outside) => odd_page,
-      Some(FrameHorizontalAlignment::Inside) => !odd_page,
-      _ => false,
+    let side = match placement.horizontal_alignment {
+      Some(alignment) => frame_right_side(alignment, odd_page),
+      None => (!numeric_axes.0).then_some(false),
     };
-    let left_side = match placement.horizontal_alignment {
-      Some(FrameHorizontalAlignment::Left) => true,
-      None => !numeric_axes.0,
-      Some(FrameHorizontalAlignment::Outside) => !odd_page,
-      Some(FrameHorizontalAlignment::Inside) => odd_page,
-      _ => false,
-    };
-    if right_side || left_side {
+    if let Some(right_side) = side {
       // MS-DOC sprmPDxaAbs uses zero as the Left alignment sentinel.
       // Native ordinary-frame and drop-cap controls place Page-aligned
       // left/right frames outside the text margin, respecting hSpace until
@@ -60135,6 +61436,13 @@ fn paragraph_frame_position(
   );
   if legacy_inline_position {
     y = current_y;
+  } else if flow.compatibility_mode < 15
+    && paragraph_frame_has_fixed_body_position(placement, flow)
+    && placement.vertical_offset_pt > 0.0
+  {
+    // Word moves the entire frame to keep its lower border on the paper.
+    // Its text-relative drawings consume the resulting displacement.
+    y = y.min((flow.setup.height_pt - frame_height).max(0.0));
   }
   if let Some(logical_margin_x) = logical_margin_x {
     x = logical_margin_x;
@@ -60197,6 +61505,11 @@ fn paragraph_frame_has_fixed_body_position(
 }
 
 fn floating_frame_blocks_flow(frame: &FloatingFrame, flow: FlowContext) -> bool {
+  if flow.compatibility_mode < 15 && flow.text_segmentation.is_repeating_slot() {
+    // Even notBeside frames leave the legacy header/footer cursor at the
+    // anchor. The frame's wrap band is still available to the body.
+    return false;
+  }
   if matches!(
     frame.placement.vertical_anchor,
     FrameVerticalAnchor::Page | FrameVerticalAnchor::Margin
@@ -60477,19 +61790,25 @@ fn floating_shape_metrics(
     // relative-size contract and must not inherit this VML text-axis rule.
     relative_width = None;
   }
-  let square_textbox_outsets = (shape.word_text_frame
+  let aligned = placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some();
+  let relative_size = relative_width.is_some() || relative_height.is_some();
+  let absolute_square = shape.word_text_frame
     && !shape.wordprocessing_shape_host
     && flow.text_segmentation == TextSegmentation::Body
     && !flow.inside_paragraph_frame
     && placement.wrap == ImageWrapMode::Square
-    && relative_width.is_none()
-    && relative_height.is_none())
-  .then(|| crate::docx::vml_textbox_frame_outsets(shape))
-  .flatten();
-  let aligned_outsets = square_textbox_outsets
-    .filter(|_| placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some());
-  let effect_extents = aligned_outsets
+    && !relative_size;
+  let office_art_frame = shape.word_text_frame
+    && placement.paint_order.is_office_art()
+    && (aligned || relative_size || placement.has_percentage_offset());
+  let textbox_outsets = (absolute_square || office_art_frame)
+    .then(|| crate::docx::vml_textbox_frame_outsets(shape))
+    .flatten();
+  let square_textbox_outsets = textbox_outsets.filter(|_| absolute_square);
+  let aligned_outsets = textbox_outsets.filter(|_| aligned);
+  let effect_extents = textbox_outsets
     .as_ref()
+    .filter(|_| aligned || office_art_frame)
     .or(autoshape_outsets.as_ref())
     .map(|extent| {
       [
@@ -60505,6 +61824,13 @@ fn floating_shape_metrics(
       shape.effect_right_pt,
       shape.effect_bottom_pt,
     ]);
+  if office_art_frame {
+    // Word keeps at least one point between the stroke centerlines
+    // after subtracting the enclosure from a relative dimension.
+    let [left, top, right, bottom] = effect_extents;
+    relative_width = relative_width.map(|width| width.max(left + right + 1.0));
+    relative_height = relative_height.map(|height| height.max(top + bottom + 1.0));
+  }
   let mut metrics = floating_shape_metrics_for_sizes(
     shape.width_pt * group_scale_x,
     shape.height_pt * group_scale_y,
@@ -60554,9 +61880,23 @@ fn floating_shape_metrics(
     },
     effect_extents,
   );
+  if office_art_frame
+    && office_art_body_textbox(shape, placement, flow)
+    && placement.horizontal_relative_to == HorizontalImageReference::Page
+    && placement.horizontal_alignment == Some(HorizontalImageAlignment::Left)
+    && (placement.wrap == ImageWrapMode::None
+      || placement.vertical_relative_to != VerticalImageReference::Paragraph)
+  {
+    // Explicit Left aligns the path with the sheet edge. Inside and
+    // wrapping paragraph anchors align the entire stroked enclosure.
+    metrics.content_offset_x_pt = 0.0;
+  }
   let diagram_frame = shape.wordprocessing_diagram_host && shape.canvas_children.is_some();
   if diagram_frame
     || square_textbox_outsets.is_some()
+    || (office_art_frame
+      && ((relative_size && placement.wrap == ImageWrapMode::Square)
+        || placement.wrap == ImageWrapMode::TopBottom))
     || autoshape_outsets.is_some()
     || (shape.word_text_frame
       && !shape.wordprocessing_shape_host
@@ -61142,7 +62482,10 @@ fn floating_page_margins(flow: FlowContext) -> (f32, f32) {
   // ECMA-376 17.15.1.57 mirrorMargins and 17.6.11 pgMar: the drawing's
   // reference rectangles use the realized page margins, including binding
   // gutter, rather than the unmirrored section values.
-  effective_horizontal_page_margins(flow.setup, floating_margin_page_index(flow))
+  horizontal_margins_for_side(
+    flow.setup,
+    floating_margin_page_index(flow).is_multiple_of(2),
+  )
 }
 
 fn horizontal_page_left_width(flow: FlowContext) -> f32 {
@@ -61481,12 +62824,14 @@ impl TextFrame {
             matches!(inline, InlineItem::Shape(shape)
               if shape.wordprocessing_shape_host
                 && matches!(shape.placement, crate::docx::ImagePlacement::Inline))
+              || matches!(inline, InlineItem::Image(image) if inline_picf_bitmap(image))
           })))
       && paragraph.inlines.iter().any(|inline| {
         matches!(inline, InlineItem::Image(image)
           if matches!(image.placement, crate::docx::ImagePlacement::Inline))
           || matches!(inline, InlineItem::Shape(shape)
-            if (shape.chart.is_some() || shape.vml_group_flow_frame.is_some() || shape.wordprocessing_shape_host)
+            if (shape.chart.is_some() || shape.vml_group_flow_frame.is_some()
+              || shape.wordprocessing_shape_host || shape.word_text_frame)
               && matches!(shape.placement, crate::docx::ImagePlacement::Inline))
       })
       && paragraph.inlines.iter().all(|inline| match inline {
@@ -61640,7 +62985,9 @@ impl TextFrame {
       table_cell_line_baseline_reference_pt: table_cell_mixed_font_baseline_reference(
         paragraph,
         flow,
-        base_line_height,
+        // Extra proportional spacing follows the font cell. The initial
+        // cursor never includes half that gap above the first run.
+        base_line_height - proportional_auto_gap_below_pt,
         text_metrics,
       ),
       single_picture_line_minimum_pt: single_picture_line_minimum(paragraph, flow, text_metrics),
@@ -61686,6 +63033,7 @@ impl TextFrame {
       .then(|| {
         self
           .proportional_auto_text_line_spacing_multiple
+          .filter(|&multiple| multiple > 0.0)
           .map(|multiple| {
             if multiple > 1.0 && line_text_extents.has_spacing_excluded_portion {
               // The note's taller natural box still owns glyph alignment.
@@ -61723,6 +63071,7 @@ impl TextFrame {
       .then(|| {
         self
           .proportional_auto_text_line_spacing_multiple
+          .filter(|&multiple| multiple > 0.0)
           .map(|multiple| line_height / multiple)
       })
       .flatten();
@@ -62076,7 +63425,18 @@ fn paragraph_content_width_for_flow(
     // Numbering and drawing stories retain their separate fitting policies.
     flow.content_width - indent_left_pt - indent_right_pt
   } else {
-    paragraph_content_width(flow.content_width, indent_left_pt, indent_right_pt)
+    // MS-DOC sprmPFAdjustRight / ECMA-376 §17.3.1.1. Word fits whole
+    // Normal-style cells to the body column before applying the indents.
+    // A cell or repeating story keeps its own print area.
+    let mut width = flow.content_width;
+    if flow.text_segmentation == TextSegmentation::Body
+      && paragraph.format.adjust_right_indent.unwrap_or(true)
+      && let Some(pitch) = flow.columns.character_pitch_pt
+      && width >= pitch
+    {
+      width = ((width + LAYOUT_EPSILON_PT) / pitch).floor() * pitch;
+    }
+    paragraph_content_width(width, indent_left_pt, indent_right_pt)
   }
 }
 
@@ -62127,8 +63487,10 @@ fn first_line_bounds_for_band(
     && line.left_pt == frame.first_line_left
     && left > line.left_pt + LAYOUT_EPSILON_PT
     && exclusions.iter().any(|exclusion| {
-      exclusion.owner == WrapExclusionOwner::HeaderParagraphFrame
-        && (exclusion.right_pt - left).abs() < LAYOUT_EPSILON_PT
+      matches!(
+        exclusion.owner,
+        WrapExclusionOwner::HeaderParagraphFrame | WrapExclusionOwner::Drawing
+      ) && (exclusion.right_pt - left).abs() < LAYOUT_EPSILON_PT
         && wrap_exclusion_overlaps_band(exclusion, line.left_pt, line.right_pt, band)
     })
   {
@@ -62194,6 +63556,7 @@ struct LineFragment {
 #[derive(Clone, Copy, Debug)]
 struct TextFrameFollow {
   start: InlineCursor,
+  explicit_end: Option<InlineCursor>,
   page_index: usize,
   y_pt: f32,
 }
@@ -62356,7 +63719,7 @@ struct TextFrameState {
   hanging_punctuation: HangingPunctuation,
   // Authored tab boundaries divide the line into independently ordered spans.
   // Keep their item indices until pending tab alignment/leader insertion ends.
-  bidi_tab_starts: Vec<usize>,
+  line_segment_starts: Vec<usize>,
   // A resolved LTR left tab fixes the preceding text and leader. Only the
   // following span supplies spaces for smart fitting and block adjustment.
   line_word_spacing_start_index: Option<usize>,
@@ -62397,7 +63760,7 @@ impl TextFrameState {
       line_has_over_margin_tab: false,
       smart_justify_terminal_overhang_pt: 0.0,
       hanging_punctuation: HangingPunctuation::None,
-      bidi_tab_starts: Vec::new(),
+      line_segment_starts: Vec::new(),
       line_word_spacing_start_index: None,
       implicit_decimal_tab_done: false,
     }
@@ -62500,7 +63863,7 @@ impl TextFrameState {
         current,
         &pending.mark,
         pending.x_pt,
-        line_top_pt + baseline,
+        (line_top_pt, baseline),
         pending.width_pt,
         metrics,
       );
@@ -62524,7 +63887,7 @@ impl TextFrameState {
   }
 
   fn reset_tab_segments(&mut self) {
-    self.bidi_tab_starts.clear();
+    self.line_segment_starts.clear();
     self.line_word_spacing_start_index = None;
   }
 
@@ -62571,7 +63934,7 @@ impl TextFrameState {
     // A terminal RTL tab still delimits a fixed portion when its following
     // span is empty. There is no text in that span to expand. Its boundary
     // must be in the completed (possibly split) bidi item coordinates.
-    if self.bidi_tab_starts.last() == Some(&line_end) {
+    if self.line_segment_starts.last() == Some(&line_end) {
       line_end
     } else {
       self.word_spacing_item_start(line_start)
@@ -62610,8 +63973,11 @@ impl TextFrameState {
       // consume the paragraph before the row follow. Writer's
       // lcl_CalcHeightOfFirstContentLine likewise retains that lower space
       // for a complete one-line text frame. Wrapped first lines pass zero.
-      ((y + fit_height + lower_spacing_pt.max(0.0)) * units::TWIPS_PER_POINT).round()
-        > (active.flow.content_bottom * units::TWIPS_PER_POINT).round()
+      table_cell_line_exceeds_bottom(
+        active.flow,
+        y + fit_height + lower_spacing_pt.max(0.0),
+        active.flow.content_bottom,
+      )
     } else {
       text_line_exceeds_flow_bottom(
         y,
@@ -62658,6 +64024,20 @@ impl TextFrameState {
     line: ParagraphPhysicalLine,
     page: &mut Page,
   ) {
+    if paragraph.format.plain_text.is_some() {
+      let mut start = line.item_start;
+      for end in self
+        .line_segment_starts
+        .iter()
+        .copied()
+        .chain([line.item_end])
+      {
+        if end > start && end <= line.item_end {
+          segment_plain_text_scripts(&mut page.items[start..end]);
+          start = end;
+        }
+      }
+    }
     if paragraph.format.suppress_trailing_space_underlines {
       suppress_line_end_underlines(&mut page.items[line.item_start..line.item_end]);
     }
@@ -62820,7 +64200,35 @@ impl TextFrameState {
     empty_leading_break: bool,
     page: &mut Page,
   ) {
+    // In Plain Text, a form feed or column break ends the lines available
+    // to satisfy a widow on this page, even within the same paragraph.
+    if paragraph.format.plain_text.is_some()
+      && let Some(follow) = self.page_follows.last_mut()
+    {
+      follow.explicit_end.get_or_insert(self.current_position);
+    }
     let first_fragment = self.decoration_fragments.is_empty();
+    // Word counts the physical line terminated by a hard break, even an
+    // empty master whose paragraph spacing moves to the follow.
+    if flow.setup.line_numbering.is_some()
+      && flow.text_segmentation == TextSegmentation::Body
+      && !flow.inside_paragraph_frame
+      && paragraph.format.suppress_line_numbers != Some(true)
+    {
+      let left = line.left_pt.unwrap_or(frame.default_line_left);
+      page.frame_fragments.push(frame_fragment_for_line(
+        FollowFrameKind::Paragraph,
+        self.line_fragments.len(),
+        &LineBox {
+          x_pt: left,
+          y_pt: line.y_pt,
+          width_pt: (line.right_pt.unwrap_or(frame.default_line_right) - left).max(0.0),
+          height_pt: line.height_pt,
+          item_start: line.item_start,
+          item_end: line.item_end,
+        },
+      ));
+    }
     self.note_physical_line(paragraph, flow, frame, line, page);
     if empty_leading_break && let Some(fragment) = self.decoration_fragments.last_mut() {
       // The initial dummy master has no border ink. Subsequent empty
@@ -62870,6 +64278,7 @@ impl TextFrameState {
     }
     self.page_follows.push(TextFrameFollow {
       start: self.current_line_start,
+      explicit_end: None,
       page_index,
       y_pt,
     });
@@ -62897,10 +64306,9 @@ impl TextFrameState {
     let mut previous_start = InlineCursor::default();
     let final_line_index = self.line_fragments.len().checked_sub(1);
     for (index, follow) in self.page_follows.iter().enumerate() {
-      let next_start = self
-        .page_follows
-        .get(index + 1)
-        .map(|next| next.start)
+      let next_start = follow
+        .explicit_end
+        .or_else(|| self.page_follows.get(index + 1).map(|next| next.start))
         .unwrap_or(InlineCursor {
           inline_index: usize::MAX,
           text_offset: usize::MAX,
@@ -63021,6 +64429,7 @@ struct AutoScriptLine {
 
 #[derive(Default)]
 struct AutoScriptSpacingState {
+  plain_text: bool,
   disabled: bool,
   line: Option<AutoScriptLine>,
   previous: Option<AutoScriptEdge>,
@@ -63038,13 +64447,20 @@ impl AutoScriptSpacingState {
           continue;
         };
         for character in run.text.chars() {
-          match auto_script_class(character, paragraph.format.auto_space_like_word95) {
+          match source_script_class(
+            character,
+            paragraph.format.auto_space_like_word95,
+            paragraph.format.plain_text.is_some(),
+          ) {
             AutoScriptClass::EastAsian => east_asian = true,
             AutoScriptClass::Letter | AutoScriptClass::Number => other = true,
             _ => {}
           }
           if east_asian && other {
-            return Self::default();
+            return Self {
+              plain_text: paragraph.format.plain_text.is_some(),
+              ..Self::default()
+            };
           }
         }
       }
@@ -63089,9 +64505,12 @@ impl AutoScriptSpacingState {
     let Some(previous) = self.previous else {
       return 0.0;
     };
-    let Some(current) =
-      auto_script_first_edge(text, style, format.auto_space_like_word95, text_metrics)
+    let Some((character, class)) =
+      script_edge_character(text.chars(), format.auto_space_like_word95, self.plain_text)
     else {
+      return 0.0;
+    };
+    let Some(current) = classified_script_edge(character, style, class, text_metrics) else {
       return 0.0;
     };
     if !auto_script_spacing_enabled(previous.class, current.class, format) {
@@ -63117,12 +64536,10 @@ impl AutoScriptSpacingState {
     self.ensure_line(line);
     // Only the last nontransparent character owns the next boundary. Resolve
     // its cached logical font once per portion, not once per source scalar.
-    if let Some(character) = text
-      .chars()
-      .rev()
-      .find(|&character| auto_script_class(character, word95) != AutoScriptClass::Transparent)
+    if let Some((character, class)) =
+      script_edge_character(text.chars().rev(), word95, self.plain_text)
     {
-      self.previous = auto_script_edge(character, style, word95, text_metrics);
+      self.previous = classified_script_edge(character, style, class, text_metrics);
     }
   }
 
@@ -63131,7 +64548,28 @@ impl AutoScriptSpacingState {
   }
 }
 
+fn source_script_class(ch: char, word95: bool, plain_text: bool) -> AutoScriptClass {
+  let class = auto_script_class(ch, word95);
+  if !plain_text {
+    return class;
+  }
+  // Word's text converter treats square unit symbols like ideographs.
+  // CJK punctuation (including Hangzhou numerals), kana iteration and
+  // length marks, DEL and double-byte western letters create no script gap.
+  match ch {
+    '\u{3300}'..='\u{33ff}' => AutoScriptClass::EastAsian,
+    '\x7f' | '\u{3000}'..='\u{303f}' | 'ゝ' | 'ゞ' | 'ー'..='ヾ' => AutoScriptClass::Boundary,
+    _ if !ch.is_ascii() && class == AutoScriptClass::Letter => AutoScriptClass::Boundary,
+    _ => class,
+  }
+}
+
 fn auto_script_class(character: char, word95: bool) -> AutoScriptClass {
+  // Word's text converter retains these C0 bytes as printable cells. They
+  // separate scripts even when the physical font has no outline for them.
+  if character < ' ' && !matches!(character, '\t'..='\r') {
+    return AutoScriptClass::Boundary;
+  }
   if ('\u{e000}'..='\u{f8ff}').contains(&character) {
     // Candidate until auto_script_edge resolves the authored font slot.
     return AutoScriptClass::EastAsian;
@@ -63226,7 +64664,30 @@ fn auto_script_edge(
   word95: bool,
   text_metrics: &mut TextMetrics,
 ) -> Option<AutoScriptEdge> {
-  let mut class = auto_script_class(character, word95);
+  classified_script_edge(
+    character,
+    style,
+    auto_script_class(character, word95),
+    text_metrics,
+  )
+}
+
+fn auto_script_first_edge(
+  text: &str,
+  style: &TextStyle,
+  word95: bool,
+  text_metrics: &mut TextMetrics,
+) -> Option<AutoScriptEdge> {
+  let (ch, class) = script_edge_character(text.chars(), word95, false)?;
+  classified_script_edge(ch, style, class, text_metrics)
+}
+
+fn classified_script_edge(
+  character: char,
+  style: &TextStyle,
+  mut class: AutoScriptClass,
+  text_metrics: &mut TextMetrics,
+) -> Option<AutoScriptEdge> {
   if matches!(
     class,
     AutoScriptClass::Boundary | AutoScriptClass::Transparent
@@ -63282,20 +64743,15 @@ fn auto_script_edge(
   })
 }
 
-fn auto_script_first_edge(
-  text: &str,
-  style: &TextStyle,
+fn script_edge_character(
+  mut chars: impl Iterator<Item = char>,
   word95: bool,
-  text_metrics: &mut TextMetrics,
-) -> Option<AutoScriptEdge> {
-  for character in text.chars() {
-    match auto_script_class(character, word95) {
-      AutoScriptClass::Transparent => {}
-      AutoScriptClass::Boundary => return None,
-      _ => return auto_script_edge(character, style, word95, text_metrics),
-    }
-  }
-  None
+  plain_text: bool,
+) -> Option<(char, AutoScriptClass)> {
+  chars.find_map(|ch| {
+    let class = source_script_class(ch, word95, plain_text);
+    (class != AutoScriptClass::Transparent).then_some((ch, class))
+  })
 }
 
 fn auto_script_spacing_enabled(
@@ -63330,6 +64786,7 @@ struct HyphenationBreakPolicy {
   discretionary: bool,
   automatic: bool,
   line_has_prefix: bool,
+  trailing_marker: bool,
   legacy_character_window: bool,
   do_not_hyphenate_caps: bool,
   justification: Option<JustifiedHyphenation>,
@@ -63426,7 +64883,8 @@ fn select_hyphenation_break(
     // w:softHyphen may start a new formatting run while its word prefix
     // already belongs to the current line. That run boundary does not erase
     // the authored break; only an actually empty line lacks a prefix.
-    if (prefix.is_empty() && !policy.line_has_prefix) || remainder.chars().all(char::is_whitespace)
+    if (prefix.is_empty() && !policy.line_has_prefix)
+      || (!policy.trailing_marker && remainder.chars().all(char::is_whitespace))
     {
       continue;
     }
@@ -63709,6 +65167,17 @@ fn automatic_hyphenation_moves_word_from_bottom(
   )
 }
 
+fn table_cell_line_exceeds_bottom(flow: FlowContext, bottom: f32, limit: f32) -> bool {
+  // The row cut is on the physical twip grid. Remove the baseline offset
+  // before rounding both edges. Its fractional part can hide a one-twip
+  // overflow or turn a fitting line into a follow.
+  let offset = flow
+    .table_cell_anchor_baseline_offset_pt
+    .unwrap_or_default();
+  ((bottom - offset) * units::TWIPS_PER_POINT).round()
+    > ((limit - offset) * units::TWIPS_PER_POINT).round()
+}
+
 fn text_line_exceeds_flow_bottom(
   y: f32,
   fit_height: f32,
@@ -63871,11 +65340,13 @@ struct ParagraphFormatPass<'a> {
   position: ParagraphLayoutPosition,
   allow_reflow: bool,
   pictures: Option<&'a legacy_picture_nonoverlap::Plan>,
+  table_wrap_line: Option<f32>,
 }
 
 enum ParagraphRetry<'a> {
   LinePictures,
   Pictures(legacy_picture_nonoverlap::Plan),
+  TableWrap(f32),
   Reflow {
     layout: Box<TextFrameLayout<'a>>,
     position: ParagraphLayoutPosition,
@@ -63922,7 +65393,7 @@ fn can_defer_page_break_for_following_floating_anchor(
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::ClearLineBreak(_) => Some(usize::MAX),
       InlineItem::BookmarkStart(_)
       | InlineItem::SequenceCounter(_)
@@ -63970,7 +65441,7 @@ fn can_defer_page_break_for_following_floating_anchor(
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::ClearLineBreak(_) => false,
       InlineItem::BookmarkStart(_)
       | InlineItem::SequenceCounter(_)
@@ -64125,7 +65596,7 @@ fn explicit_break_follow_content(inlines: &[InlineItem], next_inline_index: usiz
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_) => Some(true),
     })
@@ -64165,7 +65636,7 @@ fn floating_anchor_has_following_line_participant(
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_) => Some(true),
+      | InlineItem::LegacyFormControl(_) => Some(true),
     })
     .unwrap_or(false)
 }
@@ -64487,6 +65958,126 @@ impl<'a> TextFrameLayout<'a> {
     }
   }
 
+  fn following_wrap_segments(
+    &self,
+    frame: TextFrame,
+    state: &TextFrameState,
+    y: f32,
+    height: f32,
+    right: f32,
+    exclusions: &[WrapExclusion],
+  ) -> Vec<(f32, f32)> {
+    let mut segments = following_wrap_line_segments_for_y(
+      frame.default_line_left,
+      frame.default_line_right,
+      self.wrap_line_band(
+        frame,
+        y,
+        height,
+        state.line_content_height,
+        state.line_text_extents,
+      ),
+      right,
+      exclusions,
+    );
+    // A numbered continuation restarts its body inset after a drawing.
+    // Word follows the paragraph left indent, independently of both the
+    // hanging offset and the tab following the number.
+    if !segments.is_empty()
+      && frame.compatibility_mode < 15
+      && !state.line_fragments.is_empty()
+      && (self.paragraph.list_label.is_some() || self.paragraph.list_label_image.is_some())
+      && !self.paragraph.format.bidi
+    {
+      let inset = (frame.default_line_left - self.flow.content_left_pt).max(0.0);
+      segments.retain_mut(|(left, right)| {
+        *left += inset;
+        *left < *right
+      });
+    }
+    segments
+  }
+
+  fn advance_wrapped_line(
+    &self,
+    advance: TextLineAdvance<'_>,
+    y: f32,
+    line_height: &mut f32,
+    next_segment: Option<(f32, f32)>,
+    overflow_punctuation: bool,
+    zero_width_bidi_control: bool,
+  ) -> (FlowContext, TextFrame, f32, f32, f32) {
+    let Some((next_left, next_right)) = next_segment else {
+      return self.advance_line(advance, y, line_height);
+    };
+    let TextLineAdvance {
+      current,
+      text_metrics,
+      state: text_state,
+      active: ActiveTextFrame {
+        flow,
+        frame: text_frame,
+      },
+      line_left,
+      line_right,
+      justify,
+      line_item_start_index: start,
+      ..
+    } = advance;
+    let line_item_start_index = *start;
+    finalize_cjk_punctuation_compression(
+      &mut current.items,
+      line_item_start_index,
+      y,
+      line_right,
+      CjkLineCompressionPolicy {
+        following_character: None,
+        compatibility_mode: flow.compatibility_mode,
+        // This is an interior obstacle lane, not the paragraph edge.
+        allow_full_hanging: false,
+        allow_terminal_compression: !justify && overflow_punctuation,
+        overflow_punctuation,
+      },
+      text_metrics,
+    );
+    if (justify || text_state.hanging_punctuation.expands_word_spaces()) && !zero_width_bidi_control
+    {
+      justify_line_items(
+        &mut current.items,
+        LineJustificationContext {
+          item_start: text_state.word_spacing_item_start(line_item_start_index),
+          has_character_grid: text_frame.grid_character_pitch_pt.is_some(),
+          y_pt: y,
+          left_pt: line_left,
+          right_pt: line_right,
+          terminal_overhang_pt: text_state.terminal_overhang_pt(),
+          source_frame_right_pt: Some(
+            text_frame.default_line_right + text_frame.paragraph_indent_right_pt,
+          ),
+          preserve_foreign_tail: false,
+        },
+        self.paragraph.format.justification,
+        text_metrics,
+      );
+    }
+    text_state.smart_justify_terminal_overhang_pt = 0.0;
+    text_state.hanging_punctuation = HangingPunctuation::None;
+    text_state.note_decoration_lane(
+      self.paragraph,
+      flow,
+      ParagraphDecorationLane {
+        item_start: line_item_start_index,
+        left_pt: line_left - text_state.first_line_wrap_indent_pt.max(0.0),
+        right_pt: line_right,
+      },
+    );
+    text_state.first_line_wrap_indent_pt = 0.0;
+    // Side lanes have separate horizontal adjustment spans, but remain one
+    // physical line. Earlier objects and numbering still set the baseline.
+    *start = current.items.len();
+    (flow, text_frame, y, next_left, next_right)
+  }
+
   fn advance_line(
     &self,
     advance: TextLineAdvance<'_>,
@@ -64582,7 +66173,7 @@ impl<'a> TextFrameLayout<'a> {
             )
           }),
         },
-        &mut advance.state.bidi_tab_starts,
+        &mut advance.state.line_segment_starts,
         self.paragraph.format.bidi,
         advance
           .state
@@ -64592,6 +66183,10 @@ impl<'a> TextFrameLayout<'a> {
         advance.text_metrics,
       );
     }
+    let punctuation = WordprocessingOverflowPunctuationPolicy::for_paragraph(
+      &self.paragraph.format,
+      advance.active.flow,
+    );
     let terminal_fit = finalize_cjk_punctuation_compression(
       &mut advance.current.items,
       *advance.line_item_start_index,
@@ -64605,15 +66200,8 @@ impl<'a> TextFrameLayout<'a> {
         compatibility_mode: advance.active.flow.compatibility_mode,
         allow_full_hanging: advance.active.frame.grid_character_pitch_pt.is_none()
           && advance.line_right >= advance.active.frame.default_line_right - LAYOUT_EPSILON_PT,
-        allow_terminal_compression: !advance.justify
-          && paragraph_allows_overflow_punctuation(
-            &self.paragraph.format,
-            advance.active.flow.text_segmentation,
-          ),
-        overflow_punctuation: paragraph_allows_overflow_punctuation(
-          &self.paragraph.format,
-          advance.active.flow.text_segmentation,
-        ),
+        allow_terminal_compression: !advance.justify && punctuation.enabled,
+        overflow_punctuation: punctuation.chinese_overflow(),
       },
       advance.text_metrics,
     );
@@ -64658,18 +66246,7 @@ impl<'a> TextFrameLayout<'a> {
             }),
             preserve_foreign_tail: false,
           },
-          WordprocessingOverflowPunctuationPolicy {
-            enabled: paragraph_allows_overflow_punctuation(
-              &self.paragraph.format,
-              advance.active.flow.text_segmentation,
-            ),
-            allow_legacy_western: allows_legacy_western_overflow_punctuation(
-              advance.active.flow.compatibility_mode,
-              advance.active.flow.text_segmentation,
-            ),
-            enable_open_type_features: self.paragraph.format.enable_open_type_features,
-            preceding_language: WordprocessingTextLanguage::Unknown,
-          },
+          punctuation,
           if advance.active.flow.compatibility_mode < 15 {
             self.paragraph.base_style.cjk_punctuation_compression_ratio > 0.0
           } else {
@@ -64680,7 +66257,9 @@ impl<'a> TextFrameLayout<'a> {
     let expand_spaces = advance.justify || advance.state.hanging_punctuation.expands_word_spaces();
     if !hanging_cjk_adjusted
       && (expand_spaces || advance.state.line_used_shrink_fit)
-      && advance.active.frame.grid_character_pitch_pt.is_none()
+      && (advance.active.frame.grid_character_pitch_pt.is_none()
+        || (advance.active.flow.compatibility_mode == 11
+          && !advance.active.flow.setup.doc_grid_snap_to_chars))
     {
       let item_start = advance.state.completed_line_word_spacing_item_start(
         *advance.line_item_start_index,
@@ -64690,7 +66269,7 @@ impl<'a> TextFrameLayout<'a> {
         &mut advance.current.items,
         LineJustificationContext {
           item_start,
-          has_character_grid: false,
+          has_character_grid: advance.active.frame.grid_character_pitch_pt.is_some(),
           y_pt: y,
           left_pt: advance.line_left,
           right_pt: advance.line_right,
@@ -64822,8 +66401,9 @@ impl<'a> TextFrameLayout<'a> {
     }
     let suppressed_top_spacing_pt =
       exact_suppressed_top_spacing_pt.max(resolved_content_height.suppressed_top_spacing_pt);
-    let effective_line_height = (*line_height - suppressed_top_spacing_pt).max(LAYOUT_EPSILON_PT);
-    let real_height = (line_real_height(
+    let effective_line_height =
+      line_advance_after_suppression(self.paragraph, *line_height, suppressed_top_spacing_pt);
+    let real_height = line_real_height(
       self.paragraph,
       *line_height,
       advance.state.line_fragments.len(),
@@ -64834,8 +66414,9 @@ impl<'a> TextFrameLayout<'a> {
         advance.active.frame.grid_auto_following_line_height_pt
       },
       *advance.line_has_form_widget,
-    ) - suppressed_top_spacing_pt)
-      .max(LAYOUT_EPSILON_PT);
+    );
+    let real_height =
+      line_advance_after_suppression(self.paragraph, real_height, suppressed_top_spacing_pt);
     let real_height = wordprocessing_line_geometry::mixed_math_height(
       &advance.current.items[*advance.line_item_start_index..],
       self.paragraph,
@@ -65101,11 +66682,7 @@ impl<'a> TextFrameLayout<'a> {
     advance.state.table_cell_wrap_vertical_advance_pt += next_dodge.page_owned_advance_pt;
     let next_line_exceeds_bottom =
       if advance.active.flow.text_segmentation == TextSegmentation::TableCell {
-        // The physical row cut and its cell lowers share a source-twip
-        // deadline. A general .1pt tolerance lets the final line cross that
-        // edge by one twip (native nil-bottom covered-row control).
-        ((next_y + next_line_fit_height) * units::TWIPS_PER_POINT).round()
-          > (content_bottom * units::TWIPS_PER_POINT).round()
+        table_cell_line_exceeds_bottom(next_flow, next_y + next_line_fit_height, content_bottom)
       } else {
         text_line_exceeds_flow_bottom(
           next_y,
@@ -65488,8 +67065,14 @@ impl<'a> TextFrameLayout<'a> {
     } else {
       wrap_y
     };
+    // A header frame can narrow the destination line even when a legacy
+    // inline picture fits vertically without clearing the frame.
     let (left, right) = if advance.wrap_frame_size.is_some()
-      && next_flow.compatibility_mode >= 15
+      && (next_flow.compatibility_mode >= 15
+        || advance.wrap_exclusions.iter().any(|exclusion| {
+          exclusion.owner == WrapExclusionOwner::HeaderParagraphFrame
+            && exclusion.overlaps_vertical_span(y, y + next_frame.base_line_height)
+        }))
       && next_flow.text_segmentation == TextSegmentation::Body
       && !next_flow.inside_paragraph_frame
     {
@@ -65637,6 +67220,7 @@ impl<'a> TextFrameLayout<'a> {
     let mut pictures =
       legacy_picture_nonoverlap::prepare(self.paragraph, self.flow, self.frame, position);
     let mut line_pictures = cell_line_picture_wrap::Plan::default();
+    let mut table_wrap_line = None;
     loop {
       // Release the formatting pass stack before retrying the paragraph. A
       // follow can traverse several short columns before it reaches a new page.
@@ -65652,12 +67236,14 @@ impl<'a> TextFrameLayout<'a> {
             position,
             allow_reflow,
             pictures: pictures.as_ref(),
+            table_wrap_line,
           },
           line_pictures: &mut line_pictures,
         },
       ) {
         ControlFlow::Continue(formatted) => return formatted,
         ControlFlow::Break(ParagraphRetry::LinePictures) => {}
+        ControlFlow::Break(ParagraphRetry::TableWrap(top)) => table_wrap_line = Some(top),
         ControlFlow::Break(ParagraphRetry::Pictures(plan)) => {
           pictures = Some(plan);
           line_pictures = cell_line_picture_wrap::Plan::default();
@@ -65697,10 +67283,16 @@ impl<'a> TextFrameLayout<'a> {
       position,
       allow_reflow,
       pictures,
+      table_wrap_line,
     } = pass;
     let mut y = position.y;
     let mut paragraph_anchor_top = position.anchor_top;
     let mut flow = self.flow;
+    if current.office_art_anchor_delta_pt != 0.0
+      && legacy_square_wrap::uses_ole_anchor_origin(paragraph, flow)
+    {
+      paragraph_anchor_top += current.office_art_anchor_delta_pt;
+    }
     let mut text_frame = self.frame;
     let start_item_index = current.items.len();
     let start_pages_len = pages.len();
@@ -65762,6 +67354,16 @@ impl<'a> TextFrameLayout<'a> {
     if let Some(catalog) = current.body_drawing_wraps.as_deref() {
       catalog.include_terminal_collisions(flow, pages.len(), &mut wrap_exclusions);
     }
+    if let Some(top) = table_wrap_line {
+      // Only the terminal line owns SpaceAfter. Keep earlier lines, the
+      // table's physical bounds and the paragraph anchor fixed. Use normal
+      // wrapping so a narrow table can leave room beside it for more text.
+      for exclusion in &mut wrap_exclusions {
+        if exclusion.owner == WrapExclusionOwner::FloatingTable && exclusion.top_pt > top {
+          exclusion.top_pt = (exclusion.top_pt - self.spacing_after_pt).max(top);
+        }
+      }
+    }
     for exclusion in line_pictures.exclusions() {
       extend_paragraph_wrap_exclusions_unique(
         &mut wrap_exclusions,
@@ -65804,8 +67406,8 @@ impl<'a> TextFrameLayout<'a> {
       &initial_drawing_wraps,
       self.wrap_query_flow(flow),
     );
-    let nonwrapping_anchor_offset =
-      nonwrapping_anchor::paragraph_offset(paragraph, flow, text_frame, y, &wrap_exclusions);
+    let mut anchor_offset =
+      anchor_offset::paragraph_offset(paragraph, flow, text_frame, y, &wrap_exclusions);
     let mut text_state = TextFrameState::new();
     text_state.alignment_item_start = start_item_index;
     text_state.initial_page_index = start_pages_len;
@@ -66040,12 +67642,25 @@ impl<'a> TextFrameLayout<'a> {
         text_frame.following_table_wrap_baseline_offset_pt,
       )
     };
-    extend_legacy_empty_paragraph_floating_table_lower_space(
-      paragraph,
-      flow,
-      self.spacing_after_pt,
-      &mut vertical_wrap_exclusions,
-    );
+    // Word's legacy notBeside frames intersect the first body line
+    // including its lower paragraph space. Changing SpaceAfter moves the
+    // cutoff by the same amount without moving the frame or its far edge.
+    if flow.compatibility_mode < 15
+      && flow.text_segmentation == TextSegmentation::Body
+      && !flow.inside_paragraph_frame
+      && self.spacing_after_pt > LAYOUT_EPSILON_PT
+    {
+      let blocks_line = |exclusion: &WrapExclusion| {
+        exclusion.owner == WrapExclusionOwner::ParagraphFrame && exclusion.blocks_flow
+      };
+      if vertical_wrap_exclusions.iter().any(blocks_line) {
+        for exclusion in vertical_wrap_exclusions.to_mut() {
+          if blocks_line(exclusion) {
+            exclusion.top_pt -= self.spacing_after_pt;
+          }
+        }
+      }
+    }
     if first_line_top_border > LAYOUT_EPSILON_PT
       && vertical_wrap_exclusions
         .iter()
@@ -66336,7 +67951,9 @@ impl<'a> TextFrameLayout<'a> {
         paragraph_bidi: paragraph.format.bidi,
         word_spacing_pt: 0.0,
         decoration_span_start_x_pt: None,
-        pdf_text_segmentation: PdfTextSegmentation::Line,
+        // The number and body share Word's fixed-output glyph policy,
+        // including transparent missing PUA glyphs in Unicode faces.
+        pdf_text_segmentation: flow.text_segmentation.pdf_segmentation(),
       })));
       x = default_line_left;
       if blank_list_label {
@@ -66528,20 +68145,17 @@ impl<'a> TextFrameLayout<'a> {
     // Writer's SwTextGuess keep all hanging punctuation out of table cells.
     // The per-segment language is attached below after resolving the last real
     // character's Word language slot.
-    let overflow_punctuation_policy = WordprocessingOverflowPunctuationPolicy {
-      enabled: paragraph_allows_overflow_punctuation(&paragraph.format, flow.text_segmentation),
-      enable_open_type_features: paragraph.format.enable_open_type_features,
-      allow_legacy_western: allows_legacy_western_overflow_punctuation(
-        flow.compatibility_mode,
-        flow.text_segmentation,
-      ) && !paragraph.format.bidi,
-      preceding_language: WordprocessingTextLanguage::Unknown,
-    };
+    let mut overflow_punctuation_policy =
+      WordprocessingOverflowPunctuationPolicy::for_paragraph(&paragraph.format, flow);
+    if paragraph.format.bidi {
+      overflow_punctuation_policy.legacy_rules = None;
+    }
     let mut line_has_tab = false;
     // Ordinary tabs delimit independent bidi regions in LTR paragraphs too.
     // Cache eligibility once; plain LTR paragraphs retain their allocation-free
     // path, while an embedded w:rtl portion must keep the tab's physical gap.
-    let retain_bidi_tab_boundaries = paragraph.format.bidi
+    let retain_tab_boundaries = paragraph.format.plain_text.is_some()
+      || paragraph.format.bidi
       || paragraph.inlines.iter().any(|inline| {
         matches!(inline, InlineItem::Text(run)
           if run.style.right_to_left == Some(true)
@@ -66981,7 +68595,7 @@ impl<'a> TextFrameLayout<'a> {
           line_used_punctuation_fit = false;
           line_has_tab = true;
           if paragraph.format.bidi {
-            text_state.bidi_tab_starts.push(current.items.len());
+            text_state.line_segment_starts.push(current.items.len());
           }
           if matches!(
             tab_stop.alignment,
@@ -67006,7 +68620,7 @@ impl<'a> TextFrameLayout<'a> {
               style: tab.style.clone(),
               item_start_index: current.items.len(),
               field_result_tab: false,
-              legacy_margin_span: false,
+              margin: tab_stop.positioned_margin(line_right),
               paragraph_bidi: paragraph.format.bidi,
             });
           } else {
@@ -67257,7 +68871,7 @@ impl<'a> TextFrameLayout<'a> {
           );
           emitted = true;
         }
-        InlineItem::LegacyFormCheckBox(check_box) => {
+        InlineItem::LegacyFormControl(control) => {
           auto_script_spacing.reset();
           ended_with_explicit_page_break = false;
           flow_blocking_floating_only = false;
@@ -67288,12 +68902,7 @@ impl<'a> TextFrameLayout<'a> {
             text_state.reset_tab_segments();
           }
 
-          // SwFieldFormCheckboxPortion::Format owns one square character
-          // portion whose width and height are the effective text height.
-          // ECMA-376 §17.16.29/§17.16.30 selects the point size on the
-          // imported style; the font metrics select the resulting portion.
-          let size_pt = inline_text_height(&check_box.style, text_metrics);
-          let portion_ascent_pt = text_metrics.baseline_offset_in_line(&check_box.style, size_pt);
+          let metrics = FormControlMetrics::measure(control, text_metrics);
           let fit_line_right = aligned_tab_provisional_line_right(
             pending_tab.as_ref(),
             paragraph
@@ -67301,7 +68910,7 @@ impl<'a> TextFrameLayout<'a> {
               .justification
               .natural_line_right(line_left, line_right),
           );
-          if text_overflows_line(x, size_pt, fit_line_right)
+          if text_overflows_line(x, metrics.width_pt, fit_line_right)
             && x > line_left
             && !tab_over_margin_active
           {
@@ -67346,6 +68955,7 @@ impl<'a> TextFrameLayout<'a> {
             tab_over_margin_active = false;
           }
           if !matches!(text_frame.line_height_rule, LineHeightRule::Exact) {
+            let size_pt = metrics.include(&mut text_state.line_text_extents);
             if at_least_uses_separate_content_height(paragraph, flow) {
               text_state.line_content_height = text_state.line_content_height.max(size_pt);
             }
@@ -67361,24 +68971,29 @@ impl<'a> TextFrameLayout<'a> {
             y,
             baseline_line_height,
           );
-          current.items.push(PageItem::LegacyFormCheckBox(Box::new(
-            LegacyFormCheckBoxItem {
-              x_pt: x,
-              y_pt: y,
-              line_height_pt: baseline_line_height,
-              line_top_offset_pt: -text_frame.drawing_wrap_baseline_offset_pt,
-              size_pt,
-              portion_ascent_pt,
-              table_cell_resolved_baseline: flow.horizontal_table_cell
-                && flow.layout_cell_bounds.is_some(),
-              checked: check_box.checked,
-              style: check_box.style.clone(),
-              hyperlink_url: check_box.hyperlink_url.clone(),
-              rotation_deg: 0.0,
-              rotation_center_pt: None,
-            },
-          )));
-          x += size_pt;
+          if let crate::docx::LegacyFormControlKind::CheckBox(checked) = control.kind {
+            current.items.push(PageItem::LegacyFormCheckBox(Box::new(
+              LegacyFormCheckBoxItem {
+                x_pt: x,
+                y_pt: y,
+                line_height_pt: baseline_line_height,
+                line_top_offset_pt: -text_frame.drawing_wrap_baseline_offset_pt,
+                size_pt: metrics.width_pt,
+                // The box is centered within the font's leading. The line
+                // itself uses the complete DirectWrite ascent.
+                portion_ascent_pt: text_metrics
+                  .baseline_offset_in_line(&control.style, metrics.width_pt),
+                table_cell_resolved_baseline: flow.horizontal_table_cell
+                  && flow.layout_cell_bounds.is_some(),
+                checked,
+                style: control.style.clone(),
+                hyperlink_url: control.hyperlink_url.clone(),
+                rotation_deg: 0.0,
+                rotation_center_pt: None,
+              },
+            )));
+          }
+          x += metrics.width_pt;
           text_state.set_position(InlineCursor::after_inline(inline_index));
           apply_pending_aligned_tab(
             current,
@@ -67435,7 +69050,19 @@ impl<'a> TextFrameLayout<'a> {
               run.dynamic_field,
               Some(DynamicFieldKind::Page { .. } | DynamicFieldKind::NumPages { .. })
             );
-          if marginal_page_field {
+          // A deferred form feed starts a new script span on the same
+          // physical line. An internal CR in a CRLF paragraph only starts
+          // another text object, retaining the automatic script gap.
+          let deferred_break = paragraph
+            .format
+            .plain_text
+            .as_ref()
+            .and_then(|text| text.deferred_break)
+            == Some(inline_index);
+          if deferred_break {
+            text_state.line_segment_starts.push(current.items.len());
+          }
+          if marginal_page_field || deferred_break {
             auto_script_spacing.reset();
           }
           let border =
@@ -67461,6 +69088,12 @@ impl<'a> TextFrameLayout<'a> {
           let mut segments = VecDeque::from(split_auto_script_spacing_segments(
             if flow.text_segmentation == TextSegmentation::DrawingLayer {
               drawing_layer_text_segments_with_offsets(&run.text)
+            } else if paragraph.format.plain_text.is_some() {
+              let dbcs = run.style.wordprocessingml_font_hint
+                == Some(ooxmlsdk_fonts::WordprocessingFontTypeHint::EastAsia);
+              text_segments_with_offsets(split_at_line_controls(&run.text, |text, parts| {
+                push_plain_text_segments(text, dbcs, parts);
+              }))
             } else {
               font_portion_line_segments
                 .get(inline_index)
@@ -67681,18 +69314,13 @@ impl<'a> TextFrameLayout<'a> {
                 inline_index,
                 text_offset: segment.end,
               });
-              flush_text(
-                current,
-                TextPlacement {
-                  x_pt: chunk_x,
-                  y_pt: y,
-                  line_height_pt: text_frame
-                    .text_baseline_line_height_for_text(line_height, text_state.line_text_extents),
-                },
-                &mut chunk,
-                &run.style,
-                &meta,
-              );
+              let placement = TextPlacement {
+                x_pt: chunk_x,
+                y_pt: y,
+                line_height_pt: text_frame
+                  .text_baseline_line_height_for_text(line_height, text_state.line_text_extents),
+              };
+              flush_text(current, placement, &mut chunk, &run.style, &meta);
               x += decimal_tabs::settle_implicit(
                 paragraph,
                 current,
@@ -67719,7 +69347,7 @@ impl<'a> TextFrameLayout<'a> {
               // reaching the edge on the automatic tab grid (native +/-one
               // twip controls). Retain the owner before settling the span.
               let legacy_right_tab_at_margin = pending_tab.as_ref().is_some_and(|tab| {
-                tab.legacy_margin_span && tab.stop.alignment == TabStopAlignment::Right
+                tab.margin == TabMargin::Legacy && tab.stop.alignment == TabStopAlignment::Right
               });
               x = apply_pending_aligned_tab_to_cursor(
                 current,
@@ -67760,8 +69388,8 @@ impl<'a> TextFrameLayout<'a> {
                 text_state.line_used_shrink_fit = false;
                 line_used_punctuation_fit = false;
                 line_has_tab = true;
-                if retain_bidi_tab_boundaries {
-                  text_state.bidi_tab_starts.push(current.items.len());
+                if retain_tab_boundaries {
+                  text_state.line_segment_starts.push(current.items.len());
                 }
                 chunk_x = x;
                 pending_tab = None;
@@ -67807,39 +69435,57 @@ impl<'a> TextFrameLayout<'a> {
               let legacy_tab_over_margin = !paragraph.format.bidi
                 && flow.compatibility_mode < 15
                 && (tab_over_margin_active || (legacy_right_tab_at_margin && x >= line_right));
-              if tab_stop.automatic
-                && !legacy_tab_over_margin
-                && x > line_left + LAYOUT_EPSILON_PT
-                && ((tab_stop.x_pt > line_right
-                  && (tab_has_following_content
-                    || (!paragraph.format.bidi
-                      && flow.text_segmentation != TextSegmentation::DrawingLayer)))
+              let body_tab =
+                !paragraph.format.bidi && flow.text_segmentation != TextSegmentation::DrawingLayer;
+              let following_width = |metrics: &mut TextMetrics| {
+                tab_following_text_width(
+                  paragraph,
+                  inline_index,
+                  segments.front(),
+                  flow.compatibility_mode,
+                  metrics,
+                )
+              };
+              let wrap_tab = if legacy_tab_over_margin || x <= line_left + LAYOUT_EPSILON_PT {
+                false
+              } else if tab_stop.automatic {
+                // A following tab owns its own advance at the exact edge.
+                // A first word that cannot fit takes the automatic tab along.
+                (tab_stop.x_pt > line_right && (tab_has_following_content || body_tab))
                   || (tab_has_following_content
-                    && if !paragraph.format.bidi
-                      && flow.text_segmentation != TextSegmentation::DrawingLayer
-                    {
-                      automatic_tab_following_text_width(
-                        paragraph,
-                        inline_index,
-                        segments.front(),
-                        flow.compatibility_mode,
-                        text_metrics,
-                      )
-                      .map_or(tab_stop.x_pt == line_right, |width| {
+                    && if body_tab {
+                      following_width(text_metrics).map_or(tab_stop.x_pt == line_right, |width| {
                         text_overflows_line(tab_stop.x_pt, width, line_right)
                       })
                     } else {
                       tab_stop.x_pt == line_right
-                    }))
-              {
-                // Word keeps an automatic tab with its first following text
-                // portion. Native mode12/15 controls distinguish this from
-                // explicit left stops and from terminal tabs. Re-resolve the
-                // tab on the follow line instead of consuming it before the
-                // word wraps. A following tab owns its own advance: at the
-                // exact right edge the current tab is consumed, and the next
-                // one starts the follow line. Native modes12/15 distinguish
-                // this from a first text portion, including +/-one twip.
+                    })
+              } else {
+                // Center/right tabs can shrink to zero. If even that leaves
+                // too little room for the first word, Word transfers the tab
+                // and its leader to the follow line. Mode 11 keeps an exact
+                // edge stop on the original line, unlike an interior stop.
+                body_tab
+                  && tab_has_following_content
+                  && matches!(
+                    tab_stop.alignment,
+                    TabStopAlignment::Right | TabStopAlignment::Center
+                  )
+                  && tab_stop.margin(false, line_right, &text_frame) == TabMargin::Line
+                  && following_width(text_metrics)
+                    .is_some_and(|width| text_overflows_line(x, width, line_right))
+              };
+              if wrap_tab {
+                line_ended_with_discretionary_hyphen |= flush_plain_text_wrap_hyphen(
+                  current,
+                  TextPlacement {
+                    x_pt: x,
+                    ..placement
+                  },
+                  run,
+                  &meta,
+                  source_segment.start,
+                );
                 apply_pending_aligned_tab(
                   current,
                   &mut pending_tab,
@@ -67848,7 +69494,52 @@ impl<'a> TextFrameLayout<'a> {
                   line_left,
                   line_right,
                 );
-                (flow, text_frame, y, line_left, line_right) = self.advance_line(
+                // In legacy Word a default tab that crosses a drawing starts
+                // its advance at the next available edge on this same line.
+                // The stop and first word must fit together in that space.
+                let next_wrap_segment = if body_tab
+                  && tab_stop.automatic
+                  && flow.compatibility_mode < 15
+                  && line_right < text_frame.default_line_right
+                {
+                  self
+                    .following_wrap_segments(
+                      text_frame,
+                      &text_state,
+                      y,
+                      line_height,
+                      line_right,
+                      &wrap_exclusions,
+                    )
+                    .into_iter()
+                    .find(|&(left, right)| {
+                      let stop = paragraph_text_tab_stop(
+                        left,
+                        left,
+                        paragraph,
+                        ActiveTextFrame {
+                          flow,
+                          frame: text_frame,
+                        },
+                        None,
+                        false,
+                        explicit_default_word_text_tab,
+                      );
+                      stop.x_pt <= right
+                        && !text_overflows_line(
+                          stop.x_pt,
+                          following_width(text_metrics).unwrap_or_default(),
+                          right,
+                        )
+                    })
+                } else {
+                  None
+                };
+                if next_wrap_segment.is_some() {
+                  pending_smart_justify_continuation = None;
+                  text_state.reset_tab_segments();
+                }
+                (flow, text_frame, y, line_left, line_right) = self.advance_wrapped_line(
                   TextLineAdvance {
                     current,
                     pages,
@@ -67868,6 +69559,9 @@ impl<'a> TextFrameLayout<'a> {
                   },
                   y,
                   &mut line_height,
+                  next_wrap_segment,
+                  overflow_punctuation_policy.chinese_overflow(),
+                  false,
                 );
                 default_line_right = text_frame.default_line_right;
                 paragraph_left = text_frame.paragraph_left;
@@ -67891,19 +69585,8 @@ impl<'a> TextFrameLayout<'a> {
               text_state.line_last_blank_inline = Some(inline_index);
               let leader_start_x = x;
               x = tab_stop.x_pt;
-              // Compare the authored stop and text edge on Word's twip grid.
-              // Their point coordinates can differ by an ULP when the same
-              // edge is reached by adding a tab or subtracting page margins.
-              // Legacy Word lets the explicit edge stop keep its whole span.
-              let legacy_margin_span = !tab_stop.automatic
-                && !paragraph.format.bidi
-                && flow.compatibility_mode < 15
-                && matches!(
-                  tab_stop.alignment,
-                  TabStopAlignment::Left | TabStopAlignment::Right | TabStopAlignment::Center
-                )
-                && (x * 20.0).round() >= (line_right * 20.0).round();
-              if x > line_right || legacy_margin_span {
+              let margin = tab_stop.margin(paragraph.format.bidi, line_right, &text_frame);
+              if x > line_right || margin != TabMargin::Line {
                 tab_over_margin_active = true;
                 text_state.line_has_over_margin_tab |=
                   !paragraph.format.bidi && flow.compatibility_mode < 15;
@@ -67911,8 +69594,8 @@ impl<'a> TextFrameLayout<'a> {
               text_state.line_used_shrink_fit = false;
               line_used_punctuation_fit = false;
               line_has_tab = true;
-              if retain_bidi_tab_boundaries {
-                text_state.bidi_tab_starts.push(current.items.len());
+              if retain_tab_boundaries {
+                text_state.line_segment_starts.push(current.items.len());
               }
               chunk_x = x;
               if matches!(
@@ -67938,7 +69621,7 @@ impl<'a> TextFrameLayout<'a> {
                   style: run.style.clone(),
                   item_start_index: current.items.len(),
                   field_result_tab: meta.dynamic_field.is_some(),
-                  legacy_margin_span,
+                  margin,
                   paragraph_bidi: paragraph.format.bidi,
                 });
               } else {
@@ -67960,10 +69643,13 @@ impl<'a> TextFrameLayout<'a> {
                 );
                 pending_tab = None;
               }
-              if (paragraph.format.wordprocessing_shape_story
+              let align_terminal_tab_extent = (paragraph.format.wordprocessing_shape_story
                 || paragraph.format.word_text_frame_story)
                 && !paragraph.format.wordprocessing_group_shape_story
                 && !paragraph.format.wordprocessing_shape_vertical_text
+                || (flow.text_segmentation == TextSegmentation::Body
+                  && flow.compatibility_mode == 11);
+              if align_terminal_tab_extent
                 && !paragraph.format.bidi
                 && matches!(
                   paragraph.format.alignment,
@@ -67975,11 +69661,10 @@ impl<'a> TextFrameLayout<'a> {
                 && x <= line_right
                 && current.items.len() > line_item_start_index
               {
-                // Native horizontal WPS/VML controls include a fitting terminal
-                // automatic tab in the aligned line's width. A tab past the
-                // right edge is ignored; a later overflowing tab must not
-                // erase an earlier fitting one. Keep allocation separate from
-                // paint: no invisible PDF object is needed to mark this edge.
+                // Horizontal WPS/VML and Word 2003 body text include fitting
+                // terminal automatic tabs in the aligned width. In 52420.doc,
+                // removing underline keeps the alignment and removing tabs
+                // moves it. A later overflowing tab retains the earlier edge.
                 text_state.terminal_tab_extents.push(TerminalTabExtent {
                   page_index: pages.len(),
                   item_index: current.items.len() - 1,
@@ -68073,11 +69758,28 @@ impl<'a> TextFrameLayout<'a> {
               // the next line when that next run is measured at full width.
               enabled: overflow_punctuation_policy.enabled && continuation.is_none(),
               ..terminal_punctuation_policy
-            };
+            }
+            .at_text_end(
+              flow.compatibility_mode,
+              &paragraph.inlines,
+              inline_index,
+              source_segment.end,
+            );
             let mut text_width = grid_width.unwrap_or_else(|| {
               appended_text_width(&chunk, &segment.text, &run.style, text_metrics)
             });
-            let current_fit_text = if continuation.is_some() {
+            // An isolated optional hyphen counts as a following portion
+            // even though its advance is zero. The preceding spaces are
+            // internal to this word for fitting purposes.
+            let trailing_marker = meta.plain_text_import
+              && segment.text.ends_with(plain_text_space)
+              && segments.front().is_some_and(|next| next.text == "\u{ad}");
+            let marker_after_space = meta.plain_text_import
+              && source_segment
+                .text
+                .starts_with(super::hyphenation::SOFT_HYPHEN)
+              && run.text[..segment.start].ends_with(plain_text_space);
+            let current_fit_text = if continuation.is_some() || trailing_marker {
               // Blanks inside a connected token belong to its fit width,
               // even when a formatting boundary falls just before U+00B7.
               segment.text.as_str()
@@ -68118,6 +69820,13 @@ impl<'a> TextFrameLayout<'a> {
                 })
             });
             let mut fit_width_with_continuation = fit_width + continuation_fit_width;
+            // Reserve the marker only when the next segment can wrap.
+            if paragraph.format.plain_text.is_some()
+              && (plain_text_wrap_hyphen(&run.text, source_segment.end)
+                || (trailing_marker && segments.get(1).is_some_and(|next| next.text == "\t")))
+            {
+              fit_width_with_continuation += text_metrics.measure_text("-", &run.style);
+            }
             let connected_word_end = continuation.map(|continuation| continuation.source_end);
             let fit_line_right = aligned_tab_provisional_line_right(
               pending_tab.as_ref(),
@@ -68269,6 +69978,7 @@ impl<'a> TextFrameLayout<'a> {
             // create an otherwise empty line; the next nonblank segment will
             // select a break if it does not fit.
             let elidable_blank_segment = whitespace
+              && !marker_after_space
               && current_fit_text.is_empty()
               && fit_width_with_continuation <= LAYOUT_EPSILON_PT;
             // A terminal control outside an explicit embedding can move the
@@ -68470,7 +70180,12 @@ impl<'a> TextFrameLayout<'a> {
                       discretionary: allow_discretionary_hyphenation,
                       automatic: allow_automatic_hyphenation,
                       line_has_prefix: text_state.line_text_extents.has_text
-                        && x > line_left + LAYOUT_EPSILON_PT,
+                        && x > line_left + LAYOUT_EPSILON_PT
+                        // After a space the last fitting leading marker
+                        // on Word's SimSun grid leaves three quarter-em
+                        // steps. A marker within a word needs only two.
+                        && (!marker_after_space || available_width_pt >= run.style.font_size_pt * 0.75),
+                      trailing_marker,
                       legacy_character_window: flow.compatibility_mode < 15,
                       do_not_hyphenate_caps: flow.hyphenation.do_not_hyphenate_caps,
                       justification: (can_fit_with_shrink && allow_automatic_hyphenation)
@@ -68716,38 +70431,62 @@ impl<'a> TextFrameLayout<'a> {
             }
 
             let mut started_new_line = false;
+            // In Word 2003 a leading tab or inline picture can share the
+            // first word's emergency break. Word's text converter likewise
+            // fills the space after a leading tab with full-width NUL cells.
+            let cut_first_word = overflows_line
+              && (flow.compatibility_mode == 11
+                || (paragraph.format.plain_text.is_some()
+                  && line_has_tab
+                  && segment.text.contains('\0')))
+              && flow.text_segmentation == TextSegmentation::Body
+              && !paragraph.format.bidi
+              && !whitespace
+              && chunk.is_empty()
+              && pending_tab.is_none()
+              && if line_has_tab {
+                current.items[line_item_start_index..].iter().all(|item| {
+                  matches!(item, PageItem::Text(text)
+                    if text.text.is_empty() || text.style.wordprocessing_tab_leader.is_some())
+                })
+              } else {
+                source_segment.start == 0
+                  && matches!(&current.items[line_item_start_index..],
+                    [PageItem::Image(image)] if image.inline_baseline_participant)
+              };
             if overflows_line
               && !fits_with_shrink
               && !fits_pending_smart_justify_continuation
               && fitted_soft_hyphen.is_none()
               && !continuing_emergency_word
+              && !cut_first_word
               && x > line_left
               && !tab_over_margin_active
             {
-              let next_wrap_segments = following_wrap_line_segments_for_y(
-                text_frame.default_line_left,
-                text_frame.default_line_right,
-                self.wrap_line_band(
-                  text_frame,
-                  y,
-                  line_height,
-                  text_state.line_content_height,
-                  text_state.line_text_extents,
-                ),
+              let next_wrap_segments = self.following_wrap_segments(
+                text_frame,
+                &text_state,
+                y,
+                line_height,
                 line_right,
                 &wrap_exclusions,
               );
-              flush_text(
+              let placement = TextPlacement {
+                x_pt: chunk_x,
+                y_pt: y,
+                line_height_pt: text_frame
+                  .text_baseline_line_height_for_text(line_height, text_state.line_text_extents),
+              };
+              flush_text(current, placement, &mut chunk, &run.style, &meta);
+              line_ended_with_discretionary_hyphen |= flush_plain_text_wrap_hyphen(
                 current,
                 TextPlacement {
-                  x_pt: chunk_x,
-                  y_pt: y,
-                  line_height_pt: text_frame
-                    .text_baseline_line_height_for_text(line_height, text_state.line_text_extents),
+                  x_pt: x,
+                  ..placement
                 },
-                &mut chunk,
-                &run.style,
+                run,
                 &meta,
+                source_segment.start,
               );
               apply_pending_aligned_tab(
                 current,
@@ -68789,91 +70528,37 @@ impl<'a> TextFrameLayout<'a> {
                   )
                 })
               };
-              if let Some((next_left, next_right)) = next_wrap_segment {
-                finalize_cjk_punctuation_compression(
-                  &mut current.items,
-                  line_item_start_index,
-                  y,
-                  line_right,
-                  CjkLineCompressionPolicy {
-                    following_character: None,
-                    compatibility_mode: flow.compatibility_mode,
-                    // This is an interior obstacle lane, not the paragraph edge.
-                    allow_full_hanging: false,
-                    allow_terminal_compression: !justify_wrapped_lines
-                      && overflow_punctuation_policy.enabled,
-                    overflow_punctuation: overflow_punctuation_policy.enabled,
-                  },
-                  text_metrics,
-                );
-                if (justify_wrapped_lines || text_state.hanging_punctuation.expands_word_spaces())
-                  && !zero_width_bidi_control
-                {
-                  justify_line_items(
-                    &mut current.items,
-                    LineJustificationContext {
-                      item_start: text_state.word_spacing_item_start(line_item_start_index),
-                      has_character_grid: text_frame.grid_character_pitch_pt.is_some(),
-                      y_pt: y,
-                      left_pt: line_left,
-                      right_pt: line_right,
-                      terminal_overhang_pt: text_state.terminal_overhang_pt(),
-                      source_frame_right_pt: Some(
-                        text_frame.default_line_right + text_frame.paragraph_indent_right_pt,
-                      ),
-                      preserve_foreign_tail: false,
-                    },
-                    self.paragraph.format.justification,
-                    text_metrics,
-                  );
-                }
-                text_state.smart_justify_terminal_overhang_pt = 0.0;
-                text_state.hanging_punctuation = HangingPunctuation::None;
+              if next_wrap_segment.is_some() {
                 pending_smart_justify_continuation = None;
-                text_state.note_decoration_lane(
-                  paragraph,
-                  flow,
-                  ParagraphDecorationLane {
-                    item_start: line_item_start_index,
-                    left_pt: line_left - text_state.first_line_wrap_indent_pt.max(0.0),
-                    right_pt: line_right,
-                  },
-                );
-                text_state.first_line_wrap_indent_pt = 0.0;
-                line_left = next_left;
-                line_right = next_right;
-                x = next_left;
-                // Side lanes have separate horizontal adjustment spans, but
-                // remain one physical line. Keep its content start so earlier
-                // inline objects and numbering still set the shared baseline.
-                line_item_start_index = current.items.len();
-              } else {
-                (flow, text_frame, y, line_left, line_right) = self.advance_line(
-                  TextLineAdvance {
-                    current,
-                    pages,
-                    text_metrics: &mut *text_metrics,
-                    wrap_exclusions: &mut wrap_exclusions,
-                    state: &mut text_state,
-                    active: ActiveTextFrame {
-                      flow,
-                      frame: text_frame,
-                    },
-                    line_left,
-                    line_right,
-                    justify: justify_wrapped_lines && !zero_width_bidi_control,
-                    line_item_start_index: &mut line_item_start_index,
-                    line_has_form_widget: &mut line_has_form_widget,
-                    line_ended_with_discretionary_hyphen: &mut line_ended_with_discretionary_hyphen,
-                  },
-                  y,
-                  &mut line_height,
-                );
-                default_line_right = text_frame.default_line_right;
-                paragraph_left = text_frame.paragraph_left;
-                base_line_height = text_frame.base_line_height;
-                x = line_left;
               }
+              (flow, text_frame, y, line_left, line_right) = self.advance_wrapped_line(
+                TextLineAdvance {
+                  current,
+                  pages,
+                  text_metrics: &mut *text_metrics,
+                  wrap_exclusions: &mut wrap_exclusions,
+                  state: &mut text_state,
+                  active: ActiveTextFrame {
+                    flow,
+                    frame: text_frame,
+                  },
+                  line_left,
+                  line_right,
+                  justify: justify_wrapped_lines && !zero_width_bidi_control,
+                  line_item_start_index: &mut line_item_start_index,
+                  line_has_form_widget: &mut line_has_form_widget,
+                  line_ended_with_discretionary_hyphen: &mut line_ended_with_discretionary_hyphen,
+                },
+                y,
+                &mut line_height,
+                next_wrap_segment,
+                overflow_punctuation_policy.chinese_overflow(),
+                zero_width_bidi_control,
+              );
+              default_line_right = text_frame.default_line_right;
+              paragraph_left = text_frame.paragraph_left;
+              base_line_height = text_frame.base_line_height;
+              x = line_left;
               chunk_x = x;
               text_state.line_used_shrink_fit = false;
               line_used_punctuation_fit = false;
@@ -68885,8 +70570,19 @@ impl<'a> TextFrameLayout<'a> {
               leading_script_spacing = 0.0;
               border_start = border.inset;
               auto_script_spacing.reset();
-              if whitespace {
+              // Spaces after a hidden marker belong to the new line.
+              if whitespace && !marker_after_space {
                 emitted = true;
+                continue;
+              }
+              // A discretionary break may only fit after the word moved to
+              // a new line. Try it there before cutting the word by glyph.
+              if source_segment
+                .text
+                .contains(super::hyphenation::SOFT_HYPHEN)
+                && !run.style.wordprocessingml_literal_soft_hyphen
+              {
+                segments.push_front(source_segment);
                 continue;
               }
               text_width = grid_width.unwrap_or_else(|| {
@@ -68912,19 +70608,25 @@ impl<'a> TextFrameLayout<'a> {
                 .justification
                 .natural_line_right(line_left, line_right),
             );
-            let line_capacity =
-              (fit_line_right - if pending_tab.is_some() { x } else { line_left }).max(
-                if paragraph.format.word_text_frame_story
-                  || paragraph.format.wordprocessing_group_shape_story
-                {
-                  // Emergency cutting must use the same narrow frame as the
-                  // ordinary fit decision. A body-font floor keeps a complete
-                  // Latin token on one line even when only one glyph fits.
-                  LAYOUT_EPSILON_PT
-                } else {
-                  DEFAULT_FONT_SIZE_PT
-                },
-              );
+            // Use the remaining width even when the token would fit a bare follow line.
+            let cut_start = if pending_tab.is_some() || cut_first_word {
+              x
+            } else {
+              line_left
+            };
+            let line_capacity = (fit_line_right - cut_start).max(
+              if cut_first_word
+                || paragraph.format.word_text_frame_story
+                || paragraph.format.wordprocessing_group_shape_story
+              {
+                // Emergency cutting must use the same narrow frame as the
+                // ordinary fit decision. A body-font floor keeps a complete
+                // Latin token on one line even when only one glyph fits.
+                LAYOUT_EPSILON_PT
+              } else {
+                DEFAULT_FONT_SIZE_PT
+              },
+            );
             if !whitespace
               && !continuing_emergency_word
               && pending_tab.is_none()
@@ -68934,6 +70636,7 @@ impl<'a> TextFrameLayout<'a> {
               && emergency_word_has_wrap_obstacle(
                 text_frame.default_line_left,
                 text_frame.default_line_right,
+                flow.compatibility_mode,
                 self.wrap_line_band(
                   text_frame,
                   y,
@@ -68967,27 +70670,23 @@ impl<'a> TextFrameLayout<'a> {
                 &run.style,
                 &meta,
               );
-              let following = following_wrap_line_segments_for_y(
-                text_frame.default_line_left,
-                text_frame.default_line_right,
-                self.wrap_line_band(
+              let following = self
+                .following_wrap_segments(
                   text_frame,
+                  &text_state,
                   y,
                   line_height,
-                  text_state.line_content_height,
-                  text_state.line_text_extents,
-                ),
-                line_right,
-                &physical_wrap_exclusions_at_baseline(
-                  &wrap_exclusions,
-                  text_frame.drawing_wrap_baseline_offset_pt,
-                  text_frame.following_table_wrap_baseline_offset_pt,
-                ),
-              )
-              .into_iter()
-              .find(|&(left, right)| {
-                !text_overflows_line(left, fit_width + continuation_fit_width, right)
-              });
+                  line_right,
+                  &physical_wrap_exclusions_at_baseline(
+                    &wrap_exclusions,
+                    text_frame.drawing_wrap_baseline_offset_pt,
+                    text_frame.following_table_wrap_baseline_offset_pt,
+                  ),
+                )
+                .into_iter()
+                .find(|&(left, right)| {
+                  !text_overflows_line(left, fit_width + continuation_fit_width, right)
+                });
               if let Some((left, right)) = following {
                 line_left = left;
                 line_right = right;
@@ -69040,7 +70739,7 @@ impl<'a> TextFrameLayout<'a> {
               emergency_word_end = Some(end);
             }
             if !tab_over_margin_active
-              && ((fit_width > line_capacity && x <= line_left)
+              && ((fit_width > line_capacity && (x <= line_left || cut_first_word))
                 || (continuing_emergency_word && overflows_line))
               && !whitespace
             {
@@ -69062,13 +70761,69 @@ impl<'a> TextFrameLayout<'a> {
                 x += leading_script_spacing + border_start;
                 chunk_x = x;
               }
+              // Keep source positions while cutting a Plain Text word. A
+              // fetch boundary still separates text objects on a long line,
+              // and a hidden marker still occupies its source bytes.
+              let plain = paragraph.format.plain_text.as_deref();
+              let mut object_breaks = plain
+                .into_iter()
+                .flat_map(|layout| layout.breaks_in(inline_index, segment.start..segment.end))
+                .peekable();
+              let emergency_text = if plain.is_some() {
+                &source_segment.text
+              } else {
+                &segment.text
+              };
               let mut text_offset = segment.start;
-              for text in emergency_character_segments(&segment.text) {
-                let mut width = appended_text_width(&chunk, &text, &run.style, text_metrics);
+              for text in emergency_character_segments(emergency_text) {
+                if object_breaks
+                  .next_if_eq(&(text_offset - segment.start))
+                  .is_some()
+                {
+                  flush_text(
+                    current,
+                    TextPlacement {
+                      x_pt: chunk_x,
+                      y_pt: y,
+                      line_height_pt: text_frame.text_baseline_line_height_for_text(
+                        line_height,
+                        text_state.line_text_extents,
+                      ),
+                    },
+                    &mut chunk,
+                    &run.style,
+                    &meta,
+                  );
+                  chunk_x = x;
+                }
+                if plain.is_some() && text.starts_with(super::hyphenation::SOFT_HYPHEN) {
+                  // A later line can reach a marker beyond the first cut.
+                  // Refit just its suffix, with the prefix already on this
+                  // line, instead of scanning the entire tail at every cut.
+                  if text_state.current_line_start > segment_start
+                    && text_offset > segment.start
+                    && x > line_left
+                    && !text_overflows_line(
+                      x,
+                      text_metrics.measure_text("-", &run.style),
+                      line_right,
+                    )
+                  {
+                    segments.push_front(TextSegment {
+                      text: source_segment.text[text_offset - segment.start..].to_owned(),
+                      start: text_offset,
+                      end: segment.end,
+                    });
+                    break;
+                  }
+                  text_offset += text.len();
+                  continue;
+                }
+                let mut width = appended_text_width(&chunk, text, &run.style, text_metrics);
                 let fit_width = border.inset
                   + appended_line_fit_width(
                     &chunk,
-                    &text,
+                    text,
                     &run.style,
                     overflow_punctuation,
                     text_metrics,
@@ -69242,7 +70997,7 @@ impl<'a> TextFrameLayout<'a> {
                   }
                   continue;
                 }
-                let (natural_overflow, exceeds_pull_limit) = if cjk_compression_fit_candidate(&text)
+                let (natural_overflow, exceeds_pull_limit) = if cjk_compression_fit_candidate(text)
                 {
                   line_cjk_compression_fit(
                     CjkLineFit {
@@ -69260,7 +71015,7 @@ impl<'a> TextFrameLayout<'a> {
                       items: &current.items,
                       item_start: line_item_start_index,
                       chunk: &chunk,
-                      text: &text,
+                      text,
                       style: &run.style,
                     },
                     text_metrics,
@@ -69272,7 +71027,7 @@ impl<'a> TextFrameLayout<'a> {
                   natural_overflow,
                   exceeds_pull_limit,
                   line_used_punctuation_fit,
-                  &text,
+                  text,
                   &run.style,
                 );
                 text_offset += text.len();
@@ -69344,13 +71099,13 @@ impl<'a> TextFrameLayout<'a> {
                   line_has_tab = false;
                   text_state.reset_tab_segments();
                   pending_tab = None;
-                  width = appended_text_width(&chunk, &text, &run.style, text_metrics);
+                  width = appended_text_width(&chunk, text, &run.style, text_metrics);
                 }
 
                 if chunk.is_empty() {
                   chunk_x = x;
                 }
-                chunk.push_str(&text);
+                chunk.push_str(text);
                 x += width;
                 auto_script_spacing.observe_text(
                   AutoScriptLine {
@@ -69358,7 +71113,7 @@ impl<'a> TextFrameLayout<'a> {
                     item_start_index: line_item_start_index,
                     y_pt: y,
                   },
-                  &text,
+                  text,
                   &run.style,
                   paragraph.format.auto_space_like_word95,
                   text_metrics,
@@ -69372,15 +71127,15 @@ impl<'a> TextFrameLayout<'a> {
                 });
                 text_state
                   .line_text_extents
-                  .include_ignored_blank(TextPortion::from_run(run, &text), text_metrics);
-                if segment_affects_line_height(&text) {
+                  .include_ignored_blank(TextPortion::from_run(run, text), text_metrics);
+                if segment_affects_line_height(text) {
                   text_state.line_content_height = include_text_content_height(
                     text_state.line_content_height,
                     paragraph,
                     flow,
                     text_frame,
                     &mut text_state.line_text_extents,
-                    TextPortion::from_run(run, &text),
+                    TextPortion::from_run(run, text),
                     text_metrics,
                   );
                   line_height = include_text_height(
@@ -69389,7 +71144,7 @@ impl<'a> TextFrameLayout<'a> {
                     flow,
                     text_frame,
                     &mut text_state.line_text_extents,
-                    TextPortion::from_run(run, &text),
+                    TextPortion::from_run(run, text),
                     text_metrics,
                   );
                 }
@@ -69440,7 +71195,7 @@ impl<'a> TextFrameLayout<'a> {
               text_state.hanging_punctuation = if grid_width.is_none() && fit.len() < visible.len()
               {
                 let visible_width = appended_text_width(&chunk, visible, &run.style, text_metrics);
-                let western = overflow_punctuation.allow_legacy_western
+                let western = overflow_punctuation.legacy_rules.is_some()
                   && matches!(
                     punctuation_parent_language(&chunk, fit, &run.style, overflow_punctuation),
                     WordprocessingTextLanguage::Other | WordprocessingTextLanguage::Unknown
@@ -69504,11 +71259,10 @@ impl<'a> TextFrameLayout<'a> {
               && !paragraph.format.bidi
               && !run.style.wordprocessingml_vertical_run
               && let Some(first) = visible_segment.chars().next()
-              && crate::fonts::full_width_opening_bracket(first)
+              && preserve_cjk_opening_cell(first, &run.style, text_metrics)
             {
-              // The opening bracket's left bearing faces the margin. Word
-              // keeps its full cell even on a line that compresses interior
-              // brackets. Give that cell the same advance during fit and paint.
+              // The opening mark's left bearing faces the margin. Keep the
+              // full cell during both fit and paint, even under line pressure.
               let (opening, rest) = visible_segment.split_at(first.len_utf8());
               let mut natural = run.style.clone();
               natural.cjk_punctuation_compression_ratio = 0.0;
@@ -69530,6 +71284,41 @@ impl<'a> TextFrameLayout<'a> {
               chunk_x = x;
               visible_segment = rest;
               text_width = text_metrics.measure_text(rest, &run.style);
+            }
+            // Word splits text objects at fetch boundaries and hidden
+            // hyphens only after the entire word has been fitted.
+            if let Some(plain_text) = &paragraph.format.plain_text {
+              let mut start = 0;
+              for end in
+                plain_text.breaks_in(inline_index, source_segment.start..source_segment.end)
+              {
+                let source = source_segment.text.as_str();
+                chunk.push_str(&source[start..end]);
+                let tail = &source[end..];
+                visible_segment = tail
+                  .strip_prefix(super::hyphenation::SOFT_HYPHEN)
+                  .unwrap_or(tail);
+                start = source.len() - visible_segment.len();
+                if chunk.is_empty() {
+                  continue;
+                }
+                let advance = text_metrics.measure_text(&chunk, &run.style);
+                flush_text(
+                  current,
+                  TextPlacement {
+                    x_pt: chunk_x,
+                    y_pt: y,
+                    line_height_pt: text_frame.text_baseline_line_height_for_text(
+                      line_height,
+                      text_state.line_text_extents,
+                    ),
+                  },
+                  &mut chunk,
+                  &run.style,
+                  &meta,
+                );
+                chunk_x += advance;
+              }
             }
             chunk.push_str(visible_segment);
             x += text_width;
@@ -69642,16 +71431,11 @@ impl<'a> TextFrameLayout<'a> {
           if marginal_page_field {
             auto_script_spacing.reset();
           }
-          // A center/right tab aligns every following text portion up to the
-          // next tab or line boundary.  OOXML commonly splits that visual
-          // content across runs (for example TOC \s chapter prefixes followed
-          // by a dynamic PAGEREF), so do not settle the tab at a run boundary.
-          // Bookmarks within that content are transparent to its visual span.
-          let next_inline = paragraph
-            .inlines
-            .iter()
-            .skip(inline_index + 1)
-            .find(|inline| {
+          if pending_tab.is_some() {
+            // An aligned tab includes both text and character-sized drawings
+            // until the next tab or line boundary. Structural markers add no
+            // advance to that span.
+            let next_inline = paragraph.inlines[inline_index + 1..].iter().find(|inline| {
               !matches!(
                 inline,
                 InlineItem::BookmarkStart(_)
@@ -69660,16 +71444,28 @@ impl<'a> TextFrameLayout<'a> {
                   | InlineItem::FormWidgetEnd(_)
               )
             });
-          if !matches!(next_inline, Some(InlineItem::Text(_))) {
-            apply_pending_aligned_tab_in_context(
-              current,
-              &mut pending_tab,
-              text_metrics,
-              y,
-              line_left,
-              line_right,
-              next_inline.is_none(),
-            );
+            let continues_tab = match next_inline {
+              Some(InlineItem::Text(_)) => true,
+              Some(InlineItem::Image(image)) => {
+                matches!(image.placement, crate::docx::ImagePlacement::Inline)
+              }
+              Some(InlineItem::Shape(shape)) => {
+                shape.horizontal_rule.is_none()
+                  && matches!(shape.placement, crate::docx::ImagePlacement::Inline)
+              }
+              _ => false,
+            };
+            if !continues_tab {
+              apply_pending_aligned_tab_in_context(
+                current,
+                &mut pending_tab,
+                text_metrics,
+                y,
+                line_left,
+                line_right,
+                next_inline.is_none(),
+              );
+            }
           }
           if let Some(logical_x) = advance_logical_x {
             // The control shifts the next authored text portion only. Keep
@@ -69929,13 +71725,60 @@ impl<'a> TextFrameLayout<'a> {
           }
           pending_tab = None;
         }
-        InlineItem::Image(image) => {
+        // Text boxes recursively format paragraphs. Keep the picture and
+        // equation temporaries off the parent stack during text/shape layout.
+        InlineItem::Image(image) => (|| {
           if matches!(image.placement, crate::docx::ImagePlacement::Inline) {
             auto_script_spacing.reset();
           }
           ended_with_explicit_page_break = false;
           text_state.set_position(InlineCursor::after_inline(inline_index));
           if let crate::docx::ImagePlacement::Floating(placement) = image.placement {
+            if image.embedded_object
+              && placement.wrap == ImageWrapMode::TopBottom
+              && matches!(
+                placement.vertical_relative_to,
+                VerticalImageReference::Page | VerticalImageReference::Margin
+              )
+              && !placement.behind_text
+              && !emitted
+              && line_item_start_index == current.items.len()
+              && inline_index + 1 == paragraph.inlines.len()
+              && flow.text_segmentation == TextSegmentation::Body
+              && !flow.inside_paragraph_frame
+              && flow.columns.count == 1
+              && y
+                + placement.vertical_offset_pt.max(0.0)
+                + floating_image_metrics(image, placement, flow).frame_height_pt
+                + placement.margin_top_pt
+                + placement.margin_bottom_pt
+                + text_frame.page_fit_height(base_line_height)
+                > flow.content_bottom
+              && page_has_body_region_items(current, flow)
+            {
+              // A top/bottom OLE preview and its empty paragraph mark
+              // fit together at the anchor. The preview is painted from
+              // its page or margin reference after Word chooses that page.
+              (flow, text_frame, y, line_left, line_right, line_height) = self
+                .force_text_page_break(
+                  flow,
+                  TextPageBreakAdvance {
+                    state: &mut text_state,
+                    current,
+                    pages,
+                    text_metrics,
+                    wrap_exclusions: &mut wrap_exclusions,
+                    paragraph_anchor_top: &mut paragraph_anchor_top,
+                    preserve_paragraph_upper_space: true,
+                  },
+                );
+              default_line_right = text_frame.default_line_right;
+              paragraph_left = text_frame.paragraph_left;
+              base_line_height = text_frame.base_line_height;
+              x = line_left;
+              line_item_start_index = current.items.len();
+              text_state.line_content_item_start_index = line_item_start_index;
+            }
             let picture_wrap_owner = floating_picture_wrap_owner(placement, flow);
             let repeating_page_owned_cell_picture =
               picture_wrap_owner == WrapExclusionOwner::RepeatingPageOwnedCellDrawing;
@@ -69950,7 +71793,7 @@ impl<'a> TextFrameLayout<'a> {
             {
               // This source line was consumed by an earlier row fragment.
               // Its independently positioned picture and wrap belong there.
-              continue;
+              return ControlFlow::Continue(());
             }
             // An anchored drawing owns its independent position; a pending
             // inline tab cannot align it as a character portion.
@@ -69960,8 +71803,14 @@ impl<'a> TextFrameLayout<'a> {
               floating_anchor_line_top(flow, paragraph, y, line_height, text_metrics);
             let anchor_y =
               floating_anchor_reference_y(placement, paragraph_anchor_top, line_anchor_top);
+            // A separate contour owns the wrap exclusion. The picture still
+            // uses its authored wrap mode for physical positioning.
+            let paint_placement = FloatingImagePlacement {
+              wrap: image.contour_owned_wrap.unwrap_or(placement.wrap),
+              ..placement
+            };
             let (frame_x, frame_y) = floating_picture_position(
-              placement,
+              paint_placement,
               flow,
               text_frame.paragraph_indents(),
               (x, anchor_y),
@@ -70067,7 +71916,7 @@ impl<'a> TextFrameLayout<'a> {
               // Intrinsic source geometry owns admission. A floating picture
               // adds neither an inline advance nor bitmap work to this probe.
               emitted = true;
-              continue;
+              return ControlFlow::Continue(());
             }
             let source_frame = FrameBounds {
               x_pt: image_x - metrics.content_offset_x_pt,
@@ -70075,8 +71924,12 @@ impl<'a> TextFrameLayout<'a> {
               width_pt: metrics.frame_width_pt,
               height_pt: metrics.frame_height_pt,
             };
-            let paint_frame =
-              capture_vml_picture_paint(source_frame, placement, flow, !drawing_groups.is_empty());
+            let paint_frame = capture_legacy_picture_paint(
+              source_frame,
+              paint_placement,
+              flow,
+              !drawing_groups.is_empty(),
+            );
             let image_item = ImageItem {
               // Add only the capture translation. Subtracting/readding a
               // content inset would perturb untouched owners by an f32 ULP.
@@ -70169,6 +72022,7 @@ impl<'a> TextFrameLayout<'a> {
             if flow.text_segmentation == TextSegmentation::TableCell
               && !flow.inside_paragraph_frame
               && (legacy_page_owned_cell_picture_wrap(image, placement, flow.compatibility_mode)
+                .is_some()
                 || (repeating_page_owned_cell_picture
                   && placement.wrap == ImageWrapMode::TopBottom))
               && let Some(PageItem::FloatingDrawing { table_wrap, .. }) =
@@ -70194,7 +72048,14 @@ impl<'a> TextFrameLayout<'a> {
                       inline_index,
                     })
                 });
-                if !ignored_cell_wrap && (!placement.behind_text || drawingml_body_wrap) {
+                let wraps_text = if placement.paint_order.is_office_art()
+                  && flow.text_segmentation == TextSegmentation::TableCell
+                {
+                  effective_layout_in_cell(placement, flow)
+                } else {
+                  !placement.behind_text || drawingml_body_wrap
+                };
+                if !ignored_cell_wrap && wraps_text {
                   if let Some(mut exclusion) = body_wrap_reservation
                     .map(|reservation| reservation.exclusion)
                     .or_else(|| {
@@ -70333,7 +72194,7 @@ impl<'a> TextFrameLayout<'a> {
                 // Writer still creates a contour/square text exclusion for a
                 // behind-document object when wp:wrapTight/wp:wrapSquare is
                 // present (tdf#128198).
-                let exclusion = drawingml_square_wrap_exclusion(
+                let exclusion = square_wrap_exclusion(
                   WrapExclusion {
                     left_pt: image_x - placement.margin_left_pt,
                     right_pt: image_x + width + placement.margin_right_pt,
@@ -70400,7 +72261,7 @@ impl<'a> TextFrameLayout<'a> {
                   // width fly keeps its usable side segment, and a fly after
                   // already-painted text retains the ordinary reflow path.
                   let previous_y = y;
-                  y = if cell_owned_drawingml_object(placement, flow) {
+                  y = if cell_owned_floating_object(placement, flow) {
                     // Cell text stores a resolved baseline, while pictures
                     // and wrap bands use physical frame coordinates. Reuse
                     // the same conversion as TopBottom: a picture below the
@@ -70428,6 +72289,10 @@ impl<'a> TextFrameLayout<'a> {
                 }
                 (line_left, line_right) =
                   self.line_bounds(text_frame, y, line_height, &wrap_exclusions);
+                // The refreshed bounds describe the wrap edge. The cursor
+                // already includes the first-line inset. Subtracting it
+                // again would move the tab grid and the paragraph shading.
+                text_state.first_line_wrap_indent_pt = 0.0;
                 x = x.max(line_left).min(line_right);
                 line_height = line_height.max(height.min(base_line_height));
               }
@@ -70477,7 +72342,7 @@ impl<'a> TextFrameLayout<'a> {
               }
               emitted = true;
             }
-            continue;
+            return ControlFlow::Continue(());
           }
           if pending_text_page_break {
             (flow, text_frame, y, line_left, line_right, line_height) = self.force_text_page_break(
@@ -70908,7 +72773,7 @@ impl<'a> TextFrameLayout<'a> {
               text_state.set_position(InlineCursor::after_inline(inline_index));
               flow_blocking_floating_only = false;
               emitted = true;
-              continue;
+              return ControlFlow::Continue(());
             }
           }
           let metrics = inline_image_metrics(image);
@@ -70966,8 +72831,21 @@ impl<'a> TextFrameLayout<'a> {
             object_portion_height,
             text_frame,
           );
-          let source_line_height =
-            inline_image_line_height(metrics, paragraph, text_frame, text_metrics);
+          // A picture followed by a manual break occupies its own grid
+          // line. Its ink is centered without the next text line's descent.
+          let source_line_height = if text_frame.table_cell_full_line_fit
+            && flow.setup.adjust_table_line_heights_to_grid
+            && !text_state.line_text_extents.has_text
+            && inline_picf_bitmap(image)
+            && matches!(paragraph.inlines.get(inline_index + 1),
+              Some(InlineItem::Text(run)) if run.text.starts_with('\n'))
+            && paragraph.format.snap_to_grid.unwrap_or(true)
+            && doc_grid_line_pitch_for_segment(flow.setup, flow.text_segmentation, false).is_some()
+          {
+            object_portion_height
+          } else {
+            inline_image_line_height(metrics, paragraph, text_frame, text_metrics)
+          };
           if at_least_uses_separate_content_height(paragraph, flow) {
             text_state.line_content_height = text_state.line_content_height.max(source_line_height);
           }
@@ -71020,6 +72898,7 @@ impl<'a> TextFrameLayout<'a> {
             text_state.reset_tab_segments();
           }
           let object_starts_line = line_item_start_index == current.items.len();
+          let mut profile = image.metafile_fixed_output_profile;
           let image_top = if text_frame.table_cell_full_line_fit
             && !flow.table_cell_cursor_is_line_top
             && text_frame.line_height_rule == LineHeightRule::Exact
@@ -71030,6 +72909,14 @@ impl<'a> TextFrameLayout<'a> {
             y - metrics.content_offset_y_pt
               - metrics.content_height_pt
               - metrics.content_bottom_gap_pt
+          } else if object_starts_line
+            && flow.text_segmentation == TextSegmentation::Body
+            && object_line_metrics.ascent_adjustment_pt > 0.0
+            && inline_picf_bitmap(image)
+            && metrics.frame_height_pt == source_line_height
+          {
+            profile = common::MetafileFixedOutputProfile::WordGridPicfBitmap;
+            super::vml_picture::grid_bitmap_top(y, object_line_metrics.ascent_adjustment_pt)
           } else if let Some(minimum) = text_frame.single_picture_line_minimum_pt
             && metrics.frame_height_pt < minimum
           {
@@ -71077,7 +72964,7 @@ impl<'a> TextFrameLayout<'a> {
               .metafile_semantic_text_includes_raster_backdrop,
             signature_line: image.signature_line.clone().map(Box::new),
             metafile_native_size: image.metafile_native_size,
-            metafile_fixed_output_profile: image.metafile_fixed_output_profile,
+            metafile_fixed_output_profile: profile,
             floating: false,
             behind_text: false,
             logical_effect_bounds: None,
@@ -71117,7 +73004,8 @@ impl<'a> TextFrameLayout<'a> {
           };
           flow_blocking_floating_only = false;
           emitted = true;
-        }
+          ControlFlow::Continue(())
+        })()?,
         InlineItem::Shape(shape) => {
           let mut resolved = diagram_enclosure::resolve(shape, paragraph, flow, text_metrics);
           let mut diagram_items = resolved.as_mut().and_then(|diagram| diagram.items.take());
@@ -71268,6 +73156,15 @@ impl<'a> TextFrameLayout<'a> {
             let has_shape_transform = shape.rotation_deg.abs() > f32::EPSILON
               || shape.flip_horizontal
               || shape.flip_vertical;
+            if let Some(scene) = shape.office_art_extrusion.as_deref()
+              && shape.text_warp.is_none()
+              && let Some(items) =
+                office_art_extrusion::project_shape(scene, shape, paint_rect, shape_transform)
+            {
+              current.items.extend(items);
+              layout_shape_text_box(current, shape_flow, text_metrics, shape, text_rect);
+              return (item_start, current.items.len());
+            }
             if let Some(fill_image) = &shape.fill_image {
               current.items.extend(inline_shape_image_background_item(
                 shape,
@@ -71569,7 +73466,9 @@ impl<'a> TextFrameLayout<'a> {
                 width_pt,
                 height_pt,
                 paragraph_alignment_locked: shape.horizontal_rule.is_some(),
-                fill_color: shape.fill_color,
+                // The background was painted before the image brush, as
+                // in inline_shape_common_fill for non-rectangular paths.
+                fill_color: shape.fill_color.filter(|_| shape.fill_image.is_none()),
                 fill_opacity: 1.0,
                 stroke: shape.stroke,
                 stroke_opacity: 1.0,
@@ -71676,55 +73575,66 @@ impl<'a> TextFrameLayout<'a> {
               let height = metrics.content_height_pt;
               let current_line_anchor_top =
                 floating_anchor_line_top(flow, paragraph, y, line_height, text_metrics);
-              let line_anchor_top =
-                if shape.word_text_frame && shape_uses_initial_line_wrap(shape, placement) {
-                  let initial_line_anchor_top = floating_anchor_line_top(
-                    flow,
-                    paragraph,
-                    undodged_first_line_y,
-                    line_height,
-                    text_metrics,
-                  );
-                  let (_, initial_frame_y) = floating_shape_position(
-                    shape,
+              let office_art_textbox =
+                drawing_groups.is_empty() && office_art_body_textbox(shape, placement, flow);
+              let line_textbox = office_art_textbox
+                && office_art_line_textbox(placement)
+                && paragraph
+                  .inlines
+                  .iter()
+                  .any(|item| matches!(item, InlineItem::Text(run) if !run.text.trim().is_empty()));
+              let line_anchor_top = if line_textbox && pages.len() == start_pages_len {
+                // Reflow around its own textbox may move the anchor run
+                // into the next line. Keep the original line reference.
+                undodged_first_line_y
+              } else if shape.word_text_frame && shape_uses_initial_line_wrap(shape, placement) {
+                let initial_line_anchor_top = floating_anchor_line_top(
+                  flow,
+                  paragraph,
+                  undodged_first_line_y,
+                  line_height,
+                  text_metrics,
+                );
+                let (_, initial_frame_y) = floating_shape_position(
+                  shape,
+                  placement,
+                  flow,
+                  text_frame.paragraph_indents(),
+                  text_frame.first_line_left,
+                  initial_line_anchor_top,
+                  (metrics.frame_width_pt, metrics.frame_height_pt),
+                );
+                let initial_shape_y = if metrics.uses_effect_frame_y {
+                  initial_frame_y
+                    + metrics.content_offset_y_pt
+                    + shape.offset_y_pt * metrics.group_scale_y
+                } else {
+                  adjusted_floating_shape_y(
                     placement,
-                    flow,
-                    text_frame.paragraph_indents(),
-                    text_frame.first_line_left,
-                    initial_line_anchor_top,
-                    (metrics.frame_width_pt, metrics.frame_height_pt),
-                  );
-                  let initial_shape_y = if metrics.uses_effect_frame_y {
-                    initial_frame_y
-                      + metrics.content_offset_y_pt
-                      + shape.offset_y_pt * metrics.group_scale_y
-                  } else {
-                    adjusted_floating_shape_y(
-                      placement,
-                      shape,
-                      initial_frame_y + shape.offset_y_pt * metrics.group_scale_y,
-                    )
-                  };
-                  let initial_wrap_bottom_y = initial_shape_y + height + placement.margin_bottom_pt;
-                  if first_line_word_text_frame_was_dodged_by_own_wrap(
-                    !text_state.line_fragments.is_empty(),
-                    undodged_first_line_y,
-                    y,
-                    initial_wrap_bottom_y,
-                  ) {
-                    // ECMA-376 Part 1 §20.4.3.5 makes a line-relative drawing
-                    // relative to the line containing its anchor character.
-                    // The textbox's pre-registered square/tight exclusion can
-                    // move that line below the textbox, but it cannot move its
-                    // own anchor with it. Writer's to-content object positioner
-                    // uses ToCharTopOfLine() for the same TEXT_LINE case.
-                    initial_line_anchor_top
-                  } else {
-                    current_line_anchor_top
-                  }
+                    shape,
+                    initial_frame_y + shape.offset_y_pt * metrics.group_scale_y,
+                  )
+                };
+                let initial_wrap_bottom_y = initial_shape_y + height + placement.margin_bottom_pt;
+                if first_line_word_text_frame_was_dodged_by_own_wrap(
+                  !text_state.line_fragments.is_empty(),
+                  undodged_first_line_y,
+                  y,
+                  initial_wrap_bottom_y,
+                ) {
+                  // ECMA-376 Part 1 §20.4.3.5 makes a line-relative drawing
+                  // relative to the line containing its anchor character.
+                  // The textbox's pre-registered square/tight exclusion can
+                  // move that line below the textbox, but it cannot move its
+                  // own anchor with it. Writer's to-content object positioner
+                  // uses ToCharTopOfLine() for the same TEXT_LINE case.
+                  initial_line_anchor_top
                 } else {
                   current_line_anchor_top
-                };
+                }
+              } else {
+                current_line_anchor_top
+              };
               let anchor_y = if shape.allow_outside_page
                 && matches!(
                   placement.vertical_relative_to,
@@ -71772,17 +73682,27 @@ impl<'a> TextFrameLayout<'a> {
               } else {
                 placement
               };
-              let (position_flow, anchor_y) = if drawing_groups.is_empty() {
-                nonwrapping_anchor_offset.position(shape, position_placement, flow, anchor_y)
+              let (position_flow, anchor_x, anchor_y) = if drawing_groups.is_empty() {
+                let (position_flow, anchor_y) =
+                  anchor_offset.position(shape, position_placement, flow, anchor_y);
+                let anchor_x = anchor_offset::character_x(
+                  shape,
+                  position_placement,
+                  position_flow,
+                  paragraph,
+                  text_frame,
+                  x,
+                );
+                (position_flow, anchor_x, anchor_y)
               } else {
-                (flow, anchor_y)
+                (flow, x, anchor_y)
               };
               let (shape_x, shape_y) = floating_shape_position(
                 shape,
                 position_placement,
                 position_flow,
                 text_frame.paragraph_indents(),
-                x,
+                anchor_x,
                 anchor_y,
                 (metrics.frame_width_pt, metrics.frame_height_pt),
               );
@@ -71896,28 +73816,33 @@ impl<'a> TextFrameLayout<'a> {
               let (shape_x, shape_paint_y) =
                 capture_custom_vml_wordart_position(shape, metrics, shape_x, shape_paint_y, flow);
               let wrap_bounds = metrics.wrap_bounds(shape_x, shape_paint_y, placement.wrap);
-              let body_wrap_reservation = (drawing_groups.is_empty()
-                && placement.wrap == ImageWrapMode::Square
-                && (placement.paint_order.is_vml()
-                  || (drawingml_body_square_host(shape, placement)
-                    && placement.paint_order.is_drawing_ml())))
-              .then(|| {
-                // Square WPS frames and page- or margin-relative charts also
-                // wrap preceding body paragraphs on their anchor page. Keep
-                // the settled physical rectangle through prefix replay, and
-                // retire that band if the reflow moves its anchor forward.
-                // Native None/Square controls distinguish this from requiring
-                // the complete frame to fit below the anchor's current line.
-                body_drawing_wrap::capture(
-                  current,
-                  pages.len(),
-                  flow,
-                  inline_index,
-                  placement,
-                  wrap_bounds,
-                )
-              })
-              .flatten();
+              let body_wrap_reservation =
+                if line_textbox && placement.wrap == ImageWrapMode::TopBottom {
+                  body_drawing_wrap::capture_settled(
+                    current,
+                    pages.len(),
+                    flow,
+                    inline_index,
+                    placement,
+                    wrap_bounds,
+                  )
+                } else if drawing_groups.is_empty()
+                  && placement.wrap == ImageWrapMode::Square
+                  && (placement.paint_order.is_vml()
+                    || (drawingml_body_square_host(shape, placement)
+                      && placement.paint_order.is_drawing_ml()))
+                {
+                  body_drawing_wrap::capture(
+                    current,
+                    pages.len(),
+                    flow,
+                    inline_index,
+                    placement,
+                    wrap_bounds,
+                  )
+                } else {
+                  None
+                };
               let (shape_x, shape_paint_y) =
                 body_wrap_reservation.map_or((shape_x, shape_paint_y), |reservation| {
                   (
@@ -71992,7 +73917,7 @@ impl<'a> TextFrameLayout<'a> {
                 && !flow.inside_paragraph_frame
                 && shape.word_text_frame
                 && !shape.wordprocessing_shape_host
-                && placement.paint_order.is_vml()
+                && placement.paint_order.is_legacy_drawing()
                 && placement.wrap == ImageWrapMode::Square
                 && (placement.horizontal_alignment.is_some()
                   || placement.vertical_alignment.is_some())
@@ -72038,8 +73963,9 @@ impl<'a> TextFrameLayout<'a> {
                   line_height = line_height.max(height.min(base_line_height));
                 }
                 ImageWrapMode::TopBottom => {
-                  let drawingml_body_wrap = drawing_groups.is_empty()
-                    && drawingml_top_bottom_owns_body_wrap(placement, flow);
+                  let owns_body_wrap = line_textbox
+                    || (drawing_groups.is_empty()
+                      && drawingml_top_bottom_owns_body_wrap(placement, flow));
                   let wrap_entry_y = y;
                   let keep_anchor_line = !placement.behind_text
                     && flow.text_segmentation.is_repeating_slot()
@@ -72047,18 +73973,19 @@ impl<'a> TextFrameLayout<'a> {
                       &paragraph.inlines,
                       inline_index + 1,
                     );
-                  if !placement.behind_text || drawingml_body_wrap {
-                    let bounds =
-                      if shape.wordprocessing_diagram_host && shape.canvas_children.is_some() {
-                        wrap_bounds
-                      } else {
-                        FrameBounds {
-                          x_pt: shape_x,
-                          y_pt: shape_y,
-                          width_pt: width,
-                          height_pt: height,
-                        }
-                      };
+                  if !placement.behind_text || owns_body_wrap {
+                    let bounds = if line_textbox
+                      || (shape.wordprocessing_diagram_host && shape.canvas_children.is_some())
+                    {
+                      wrap_bounds
+                    } else {
+                      FrameBounds {
+                        x_pt: shape_x,
+                        y_pt: shape_y,
+                        width_pt: width,
+                        height_pt: height,
+                      }
+                    };
                     append_vertical_wrap_exclusion(
                       current,
                       flow,
@@ -72067,7 +73994,7 @@ impl<'a> TextFrameLayout<'a> {
                       bounds.x_pt + bounds.width_pt + placement.margin_right_pt,
                       bounds.y_pt + bounds.height_pt + placement.margin_bottom_pt,
                     );
-                    if drawingml_body_wrap {
+                    if owns_body_wrap {
                       // Keep pre-registered later anchors as well as this encountered one.
                       extend_paragraph_wrap_exclusions_unique(
                         &mut wrap_exclusions,
@@ -72136,7 +74063,7 @@ impl<'a> TextFrameLayout<'a> {
                   if !keep_anchor_line {
                     (line_left, line_right) =
                       self.line_bounds(text_frame, y, line_height, &wrap_exclusions);
-                    if !drawingml_body_wrap || (y - wrap_entry_y).abs() > LAYOUT_EPSILON_PT {
+                    if !owns_body_wrap || (y - wrap_entry_y).abs() > LAYOUT_EPSILON_PT {
                       x = line_left;
                       line_height = base_line_height;
                     }
@@ -72210,10 +74137,12 @@ impl<'a> TextFrameLayout<'a> {
                         + placement.margin_bottom_pt,
                       side: placement.wrap_side,
                       blocks_flow: false,
-                      uses_contour: matches!(placement.wrap, ImageWrapMode::Tight),
+                      uses_contour: placement.wrap == ImageWrapMode::Tight && !office_art_textbox,
                       contour_band: None,
                       owner: if displaced_header {
                         WrapExclusionOwner::DisplacedHeaderDrawing
+                      } else if office_art_textbox && placement.wrap == ImageWrapMode::Square {
+                        WrapExclusionOwner::OfficeArtTextFrame
                       } else if drawing_groups.is_empty()
                         && placement.vertical_relative_to == VerticalImageReference::Paragraph
                         && drawingml_body_shape_can_pre_register(shape, placement, flow)
@@ -72225,13 +74154,28 @@ impl<'a> TextFrameLayout<'a> {
                     },
                     |reservation| reservation.exclusion,
                   );
-                  let exclusion = drawingml_square_wrap_exclusion(
+                  let exclusion = square_wrap_exclusion(
                     exclusion,
                     placement,
                     flow,
                     text_frame.default_line_left,
                     text_frame.default_line_right,
                   );
+                  if office_art_textbox && placement.wrap == ImageWrapMode::Square {
+                    anchor_offset.note_wrap(
+                      placement,
+                      &exclusion,
+                      y,
+                      line_height,
+                      self.spacing_after_pt,
+                    );
+                  }
+                  // Text before the anchor can already occupy the second
+                  // segment of this line. Re-querying the first segment
+                  // here would rewind the run following the anchor.
+                  let keep_segment = office_art_textbox
+                    && !floating_shape_started_empty_line
+                    && wrap_exclusions.contains(&exclusion);
                   extend_paragraph_wrap_exclusions_unique(
                     &mut wrap_exclusions,
                     &[exclusion],
@@ -72267,9 +74211,11 @@ impl<'a> TextFrameLayout<'a> {
                     );
                     floating_wrap_advanced_line |= y > previous_y + LAYOUT_EPSILON_PT;
                   }
-                  (line_left, line_right) =
-                    self.line_bounds(text_frame, y, line_height, &wrap_exclusions);
-                  x = x.max(line_left).min(line_right);
+                  if !keep_segment {
+                    (line_left, line_right) =
+                      self.line_bounds(text_frame, y, line_height, &wrap_exclusions);
+                    x = x.max(line_left).min(line_right);
+                  }
                   line_height = line_height.max(height.min(base_line_height));
                 }
                 ImageWrapMode::Through if shape.allow_outside_page => {
@@ -72837,12 +74783,12 @@ impl<'a> TextFrameLayout<'a> {
                     .table_cell_anchor_baseline_offset_pt
                     .unwrap_or(baseline_offset);
                   y - cursor_offset + (minimum - frame_height).max(0.0)
-                } else if shape.chart.is_some() || shape.vml_group_flow_frame.is_some() {
-                  // Charts and VML as-character groups share a bitmap's
-                  // frame-top contract. The table cursor is already a text
-                  // baseline; recover its frame top before positioning the
-                  // inline frame. Native group-height controls retain the
-                  // common object/text ascent in a cell as well as the body.
+                } else if shape.chart.is_some()
+                  || shape.vml_group_flow_frame.is_some()
+                  || shape.word_text_frame
+                {
+                  // Inline charts and legacy frames use the same cell
+                  // baseline-to-frame-top conversion as inline pictures.
                   inline_drawing_top(y, frame_height, paragraph, text_frame, text_metrics)
                 } else {
                   y
@@ -72899,6 +74845,7 @@ impl<'a> TextFrameLayout<'a> {
                 let (shape_item_start, shape_item_end) =
                   place_shape(current, flow, text_metrics, paint_rect);
                 if shape.wordprocessing_shape_host
+                  || has_inline_shape_frame(shape)
                   || shape.vml_group_flow_frame.is_some()
                   || shape.vml_text_fit_path
                 {
@@ -73581,6 +75528,7 @@ impl<'a> TextFrameLayout<'a> {
     }
 
     if emitted && flow_blocking_floating_only && !floating_wrap_advanced_line {
+      y = anchor_offset.mark_top(y);
       // An anchor has no visible text portion to trigger the normal line-fit
       // retry, but its terminal paragraph mark still occupies a line. Square
       // wrapping can register the drawing's exclusion without moving that
@@ -73666,20 +75614,16 @@ impl<'a> TextFrameLayout<'a> {
       && floating_wrap_advanced_line
       && text_state.table_cell_wrap_vertical_advance_pt <= LAYOUT_EPSILON_PT
       && !retain_cached_page_floating_anchor_mark
-      && !paragraph.inlines.iter().any(|inline| {
-        matches!(inline, InlineItem::Image(image)
-          if matches!(image.placement, crate::docx::ImagePlacement::Floating(placement)
-            if cell_owned_drawingml_object(placement, flow)
-              && matches!(placement.wrap, ImageWrapMode::TopBottom | ImageWrapMode::Square)))
-      })
+      && !paragraph
+        .inlines
+        .iter()
+        .any(|inline| retains_wrapped_anchor_mark(inline, flow))
     {
       // A front floating object is anchored to this paragraph's original
       // line. Once top/bottom wrapping has moved the cursor to the object's
       // lower edge, allocating another empty anchor line there double-counts
-      // the paragraph height. Word starts the following paragraph at that
-      // lower edge (tdf125885_WordArt3). A page-owned object moved by its
-      // leading cached boundary is the exception: the boundary relocates the
-      // complete anchor paragraph, including its terminal paragraph-mark line.
+      // the paragraph height (tdf125885_WordArt3). A leading cached page
+      // boundary can also relocate the complete anchor paragraph.
       paragraph_bottom = y;
       y = paragraph_bottom + self.spacing_after_pt;
     } else if emitted {
@@ -73743,7 +75687,7 @@ impl<'a> TextFrameLayout<'a> {
               analysis.line(text_state.current_line_start, text_state.current_position)
             }),
           },
-          &mut text_state.bidi_tab_starts,
+          &mut text_state.line_segment_starts,
           paragraph.format.bidi,
           text_state
             .first_line_alignment_right
@@ -73766,7 +75710,7 @@ impl<'a> TextFrameLayout<'a> {
           allow_full_hanging: text_frame.grid_character_pitch_pt.is_none()
             && line_right >= text_frame.default_line_right - LAYOUT_EPSILON_PT,
           allow_terminal_compression: false,
-          overflow_punctuation: overflow_punctuation_policy.enabled,
+          overflow_punctuation: overflow_punctuation_policy.chinese_overflow(),
         },
         text_metrics,
       );
@@ -73935,15 +75879,17 @@ impl<'a> TextFrameLayout<'a> {
       }
       let suppressed_top_spacing_pt =
         exact_suppressed_top_spacing_pt.max(resolved_content_height.suppressed_top_spacing_pt);
-      let effective_line_height = (line_height - suppressed_top_spacing_pt).max(LAYOUT_EPSILON_PT);
-      let real_height = (line_real_height(
+      let effective_line_height =
+        line_advance_after_suppression(paragraph, line_height, suppressed_top_spacing_pt);
+      let real_height = line_real_height(
         paragraph,
         line_height,
         text_state.line_fragments.len(),
         text_frame.grid_auto_following_line_height_pt,
         line_has_form_widget,
-      ) - suppressed_top_spacing_pt)
-        .max(LAYOUT_EPSILON_PT);
+      );
+      let real_height =
+        line_advance_after_suppression(paragraph, real_height, suppressed_top_spacing_pt);
       let real_height = wordprocessing_line_geometry::mixed_math_height(
         &current.items[line_item_start_index..],
         paragraph,
@@ -73965,6 +75911,17 @@ impl<'a> TextFrameLayout<'a> {
           .line_wrap_clearance_bottom_pt
           .map_or(0.0, |bottom| bottom - y),
       );
+      if flow_blocking_floating_only
+        && floating_wrap_advanced_line
+        && pages.len() == start_pages_len
+        && let Some(exclusions) = current
+          .wrap_exclusions
+          .get(start_current.wrap_exclusions_len..)
+        && let Some(delta) =
+          legacy_square_wrap::ole_anchor_delta(paragraph, flow, y, real_height, exclusions)
+      {
+        current.office_art_anchor_delta_pt += delta;
+      }
       let cleared_y = body_drawing_wrap::terminal_line_clearance(
         FrameBounds {
           x_pt: text_frame.default_line_left,
@@ -73980,7 +75937,7 @@ impl<'a> TextFrameLayout<'a> {
         self.spacing_after_pt,
         &wrap_exclusions,
       );
-      let cleared_y = body_drawing_wrap::legacy_top_bottom_terminal_clearance(
+      let (cleared_y, below_frame) = body_drawing_wrap::legacy_terminal_clearance(
         FrameBounds {
           x_pt: text_frame.default_line_left,
           y_pt: cleared_y,
@@ -74012,12 +75969,16 @@ impl<'a> TextFrameLayout<'a> {
           });
         }
       }
+      let terminal_fit_height = if below_frame {
+        real_height
+      } else {
+        text_frame.page_fit_height_for_text(real_height, text_state.line_text_extents)
+      };
       if self.spacing_after_pt > 0.0
-        && terminal_line_keeps_lower_spacing(current, flow, line_item_start_index)
+        && (below_frame || terminal_line_keeps_lower_spacing(current, flow, line_item_start_index))
         && text_line_exceeds_flow_bottom(
           y,
-          text_frame.page_fit_height_for_text(real_height, text_state.line_text_extents)
-            + self.spacing_after_pt,
+          terminal_fit_height + self.spacing_after_pt,
           flow.content_bottom,
           flow.text_segmentation,
         )
@@ -74158,7 +76119,7 @@ impl<'a> TextFrameLayout<'a> {
         text_metrics,
       )
       .map_or(base_line_height, |height| base_line_height.max(height));
-      y = body_drawing_wrap::legacy_top_bottom_terminal_clearance(
+      let (cleared_y, below_frame) = body_drawing_wrap::legacy_terminal_clearance(
         FrameBounds {
           x_pt: text_frame.default_line_left,
           y_pt: y,
@@ -74169,18 +76130,18 @@ impl<'a> TextFrameLayout<'a> {
         flow,
         &wrap_exclusions,
       );
+      y = cleared_y;
       // An empty mark owns the same paragraph-after space as a visible
       // terminal line in a physical cell or above qualifying footnotes.
       // Ordinary body page bottoms still discard that lower space.
-      let lower_spacing_pt =
-        if terminal_line_keeps_lower_spacing(current, flow, line_item_start_index) {
-          self.spacing_after_pt.max(0.0)
-        } else {
-          0.0
-        };
-      if y + text_frame.page_fit_height(empty_line_height) + lower_spacing_pt > flow.content_bottom
-        && page_has_body_region_items(current, flow)
-      {
+      let fit_height = if below_frame {
+        empty_line_height + self.spacing_after_pt.max(0.0)
+      } else if terminal_line_keeps_lower_spacing(current, flow, line_item_start_index) {
+        text_frame.page_fit_height(empty_line_height) + self.spacing_after_pt.max(0.0)
+      } else {
+        text_frame.page_fit_height(empty_line_height)
+      };
+      if y + fit_height > flow.content_bottom && page_has_body_region_items(current, flow) {
         // An empty paragraph still owns its paragraph-mark line.  When that
         // one physical line cannot fit, Word moves the complete empty text
         // frame to the next layout leaf; consuming it below the old page's
@@ -74260,10 +76221,38 @@ impl<'a> TextFrameLayout<'a> {
       paragraph_bottom = y + empty_line_height;
       y = paragraph_bottom + self.spacing_after_pt;
     }
-    if let Some(replay) = pictures.and_then(|plan| {
-      let master = pages.get(start_pages_len).unwrap_or(current);
-      plan.after_paragraph(&master.frame_fragments[start_current.frame_fragments_len..])
-    }) {
+    let replay = pictures
+      .and_then(|plan| {
+        let master = pages.get(start_pages_len).unwrap_or(current);
+        plan.after_paragraph(&master.frame_fragments[start_current.frame_fragments_len..])
+      })
+      .map(ParagraphRetry::Pictures)
+      .or_else(|| {
+        // Word 2003–2010 tests the final line including its lower space
+        // against floating tables. Only retry for a newly intersected table
+        // once the final line's position and height are known.
+        let lower_space = legacy_table_lower_space(flow, self.spacing_after_pt);
+        if table_wrap_line.is_none()
+          && lower_space > 0.0
+          && pages.len() == start_pages_len
+          && flow.column_index == start_flow.column_index
+          && let Some(line) = text_state.line_fragments.last()
+          && wrap_exclusions.iter().any(|exclusion| {
+            exclusion.owner == WrapExclusionOwner::FloatingTable
+              && exclusion.top_pt >= paragraph_bottom
+              && exclusion.top_pt < paragraph_bottom + lower_space
+              && exclusion.overlaps_horizontal_span(
+                text_frame.default_line_left,
+                text_frame.default_line_right,
+              )
+          })
+        {
+          Some(ParagraphRetry::TableWrap(line.y_pt))
+        } else {
+          None
+        }
+      });
+    if let Some(replay) = replay {
       // Collision placement belongs to both initial wrapping and final paint.
       // Retry only this anchor paragraph from its existing checkpoint after
       // its actual line extents become known; later paragraphs cannot move it.
@@ -74278,7 +76267,7 @@ impl<'a> TextFrameLayout<'a> {
       if let (Some(anchors), Some(len)) = (anchor_pages.as_deref_mut(), start_anchor_pages_len) {
         anchors.truncate(len);
       }
-      return ControlFlow::Break(ParagraphRetry::Pictures(replay));
+      return ControlFlow::Break(replay);
     }
     if reflow_first_line_for_inline_object || (allow_reflow && text_state.first_line_overflows) {
       // Retry the complete first line on the follow, including its text,
@@ -74785,7 +76774,7 @@ fn terminal_wordprocessing_text_run(paragraph: &crate::docx::Paragraph) -> Optio
       | InlineItem::EqArray(_)
       | InlineItem::LegacyEquation(_)
       | InlineItem::TwoLines(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
       | InlineItem::DrawingGroupStart(_)
@@ -75200,6 +77189,80 @@ mod kinsoku_tests {
   use super::*;
 
   #[test]
+  fn plain_text_reserves_an_optional_hyphen_only_at_a_wrap() {
+    let prefix = "甲\u{ad}";
+    for (tail, expected) in [("\tB", true), ("B", true), ("\nB", false), ("", false)] {
+      let text = format!("{prefix}{tail}");
+      assert_eq!(plain_text_wrap_hyphen(&text, prefix.len()), expected);
+    }
+    assert!(!plain_text_wrap_hyphen("甲\u{ad} \tB", "甲\u{ad} ".len()));
+  }
+
+  #[test]
+  fn plain_text_dbcs_tokens_keep_break_controls_and_punctuation() {
+    for (source, expected) in [
+      ("甲中\u{2011}中文", ["甲", "中\u{2011}中", "文"]),
+      ("甲中\u{ad}中文", ["甲", "中\u{ad}中", "文"]),
+      ("d \u{ad}虹文", ["d ", "\u{ad}虹", "文"]),
+      ("甲中?A文", ["甲", "中?A", "文"]),
+      ("甲$中文", ["甲", "$中", "文"]),
+      ("甲€ ?[A文", ["甲", "€ ?[A", "文"]),
+      ("甲A-文", ["甲", "A-", "文"]),
+      ("甲\u{e414}′?文", ["甲", "\u{e414}′?", "文"]),
+      ("甲《乙文", ["甲", "《乙", "文"]),
+      ("甲《 乙文", ["甲", "《 乙", "文"]),
+      ("甲《\u{3000}乙文", ["甲", "《\u{3000}乙", "文"]),
+      ("甲乙?r\u{3000}?文", ["甲", "乙?r\u{3000}?", "文"]),
+      ("甲乙\u{3000}文", ["甲", "乙\u{3000}", "文"]),
+      ("甲(  乙文", ["甲", "(  乙", "文"]),
+      ("甲乙  文", ["甲", "乙  ", "文"]),
+      ("甲乙·丙文", ["甲", "乙·丙", "文"]),
+      ("ﾜs\0・ﾜ", ["ﾜ", "s\0・", "ﾜ"]),
+      ("ﾜs\0｡ﾜ", ["ﾜ", "s\0｡", "ﾜ"]),
+      ("ﾜ\x01\u{80}C・ﾜ", ["ﾜ", "\x01\u{80}C・", "ﾜ"]),
+    ] {
+      let mut parts = Vec::new();
+      push_plain_text_segments(source, true, &mut parts);
+      assert_eq!(parts, expected, "{source:?}");
+    }
+  }
+
+  #[test]
+  fn plain_text_control_boundaries_use_decoded_script_and_keep_hyphens_western() {
+    for ch in ['A', 'é', '·', '\u{ad}', '\u{2011}', '\u{e000}'] {
+      assert!(!plain_text_separates_controls(ch), "{ch:?}");
+    }
+    for ch in ['ā', 'Ω', '€', '。', '中'] {
+      assert!(plain_text_separates_controls(ch), "{ch:?}");
+    }
+  }
+
+  #[test]
+  fn plain_text_dbcs_script_classes_follow_the_text_converter() {
+    for ch in ['\x7f', '〡', 'Ω', 'ü', 'ゞ', 'ー', 'ヾ'] {
+      assert_eq!(
+        source_script_class(ch, false, true),
+        AutoScriptClass::Boundary
+      );
+    }
+    for ch in ['㎜', '㏄', 'ㄅ', '甲', 'ヶ'] {
+      assert_eq!(
+        source_script_class(ch, false, true),
+        AutoScriptClass::EastAsian
+      );
+    }
+  }
+
+  #[test]
+  fn nul_padded_western_text_keeps_accents_inside_the_word() {
+    let text = "ÿ\0ÿ \0‹€ğ\0\0";
+    assert_eq!(
+      text_segments_for_compatibility(text, 15, false),
+      ["ÿ\0ÿ ", "\0‹€ğ\0\0"],
+    );
+  }
+
+  #[test]
   fn fullwidth_period_keeps_its_following_han_in_chinese_and_western_text() {
     for (language, connected) in [
       ("zh-CN", true),
@@ -75332,6 +77395,10 @@ fn text_segments_for_break_options(
   text: &str,
   options: WordprocessingLineBreakOptions,
 ) -> Vec<String> {
+  split_at_line_controls(text, |text, parts| push_line_segments(text, options, parts))
+}
+
+fn split_at_line_controls(text: &str, mut push: impl FnMut(&str, &mut Vec<String>)) -> Vec<String> {
   let mut segments = Vec::new();
   let mut start = 0;
 
@@ -75344,12 +77411,12 @@ fn text_segments_for_break_options(
       continue;
     }
 
-    push_line_segments(&text[start..index], options, &mut segments);
+    push(&text[start..index], &mut segments);
     segments.push(ch.to_string());
     start = index + ch.len_utf8();
   }
 
-  push_line_segments(&text[start..], options, &mut segments);
+  push(&text[start..], &mut segments);
   segments
 }
 
@@ -75357,8 +77424,12 @@ fn text_segments_with_offsets_for_break_options(
   text: &str,
   options: WordprocessingLineBreakOptions,
 ) -> Vec<TextSegment> {
+  text_segments_with_offsets(text_segments_for_break_options(text, options))
+}
+
+fn text_segments_with_offsets(segments: Vec<String>) -> Vec<TextSegment> {
   let mut offset = 0;
-  text_segments_for_break_options(text, options)
+  segments
     .into_iter()
     .map(|text| {
       let start = offset;
@@ -75581,7 +77652,11 @@ fn split_auto_script_spacing_segments(
     let mut start = 0usize;
     let mut previous = None;
     for (index, character) in segment.text.char_indices() {
-      let class = auto_script_class(character, format.auto_space_like_word95);
+      let class = source_script_class(
+        character,
+        format.auto_space_like_word95,
+        format.plain_text.is_some(),
+      );
       match class {
         AutoScriptClass::Transparent => continue,
         AutoScriptClass::Boundary => previous = None,
@@ -75729,16 +77804,20 @@ fn cross_run_unbreakable_continuation_width_impl(
     .enumerate()
     .skip(inline_index.saturating_add(1))
   {
-    // A bookmark is a zero-width source anchor, not a word boundary. Keep its
-    // inline index for anchor paint while looking through it for the same
-    // connected-token fit and emergency-break owner as adjacent text runs.
+    // A DOC floating picture marker can even occur between two letters.
+    // Preserve its CP and paint position, but look through a nonwrapping
+    // anchor for the same connected-token fit used across bookmarks.
     // A MoveWord bottom slot similarly looks through cached page markers;
     // authored breaks still stop the word, and source indices stay intact.
-    if matches!(
-      inline,
-      InlineItem::BookmarkStart(_) | InlineItem::SequenceCounter(_)
-    ) || (policy.skip_cached_page_boundaries
-      && matches!(inline, InlineItem::LastRenderedPageBreak))
+    if matches!(inline, InlineItem::Image(image)
+      if matches!(image.placement, crate::docx::ImagePlacement::Floating(p)
+        if p.paint_order.is_office_art() && p.wrap == ImageWrapMode::None)
+        && image.contour_owned_wrap.is_none())
+      || matches!(
+        inline,
+        InlineItem::BookmarkStart(_) | InlineItem::SequenceCounter(_)
+      )
+      || (policy.skip_cached_page_boundaries && matches!(inline, InlineItem::LastRenderedPageBreak))
     {
       continue;
     }
@@ -75855,7 +77934,13 @@ fn cross_run_unbreakable_continuation_width_impl(
             WordprocessingOverflowPunctuationPolicy {
               preceding_language: preceding_language.unwrap_or(policy.preceding_language),
               ..policy
-            },
+            }
+            .at_text_end(
+              options.compatibility_mode,
+              inlines,
+              following_inline_index,
+              fit_take,
+            ),
             text_metrics,
           )
         })
@@ -75964,25 +78049,90 @@ fn drawing_layer_text_segments_with_offsets(text: &str) -> Vec<TextSegment> {
   output
 }
 
-fn emergency_character_segments(text: &str) -> Vec<String> {
+fn emergency_character_segments(text: &str) -> impl Iterator<Item = &str> {
   let mut start = 0;
   GraphemeClusterSegmenter::new()
     .segment_str(text)
     .skip(1)
-    .filter_map(|end| {
-      let segment = text.get(start..end)?.to_owned();
+    .map(move |end| {
+      let segment = &text[start..end];
       start = end;
-      Some(segment)
+      segment
     })
-    .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
 struct WordprocessingOverflowPunctuationPolicy {
   enabled: bool,
-  allow_legacy_western: bool,
+  legacy_rules: Option<LegacyPunctuationRules>,
   enable_open_type_features: bool,
   preceding_language: WordprocessingTextLanguage,
+}
+
+impl WordprocessingOverflowPunctuationPolicy {
+  fn for_paragraph(format: &crate::docx::ParagraphFormat, flow: FlowContext) -> Self {
+    Self {
+      enabled: paragraph_allows_overflow_punctuation(format, flow.text_segmentation),
+      enable_open_type_features: format.enable_open_type_features,
+      legacy_rules: legacy_punctuation_rules(
+        flow.compatibility_mode,
+        flow.text_segmentation,
+        format.use_alt_kinsoku_line_break_rules,
+      ),
+      preceding_language: WordprocessingTextLanguage::Unknown,
+    }
+  }
+
+  fn chinese_overflow(self) -> bool {
+    // In alternate legacy kinsoku mode Word fits Chinese punctuation inside
+    // the margin. The terminal can still compress before the internal marks.
+    // Japanese, Korean and Western punctuation retain their own hanging lists.
+    self.enabled && !matches!(self.legacy_rules, Some(LegacyPunctuationRules::Alternate))
+  }
+
+  fn allows_language(self, language: WordprocessingTextLanguage) -> bool {
+    match language {
+      WordprocessingTextLanguage::SimplifiedChinese
+      | WordprocessingTextLanguage::TraditionalChinese => self.chinese_overflow(),
+      _ => self.enabled,
+    }
+  }
+
+  fn at_text_end(mut self, mode: u16, inlines: &[InlineItem], index: usize, offset: usize) -> Self {
+    // Binary Word (mode 11) measures a paragraph-final Western stop in
+    // full under compression. The configured Word 12/14 exports retain
+    // hanging. A manual line break still belongs to the paragraph.
+    if mode == 11
+      && self.enabled
+      && self.legacy_rules.is_some()
+      && let Some(InlineItem::Text(run)) = inlines.get(index)
+      && run.style.cjk_punctuation_compression_ratio > 0.0
+      && let Some((prefix, rest)) = run.text.split_at_checked(offset)
+      && rest.chars().all(libreoffice_line_end_elidable_blank)
+      && prefix
+        .trim_end_matches(libreoffice_line_end_elidable_blank)
+        .ends_with(|c: char| c.is_ascii_punctuation())
+      && inlines[index + 1..].iter().all(|inline| match inline {
+        InlineItem::Text(run) => run.text.chars().all(libreoffice_line_end_elidable_blank),
+        InlineItem::BookmarkStart(_)
+        | InlineItem::SequenceCounter(_)
+        | InlineItem::FormWidgetStart(_)
+        | InlineItem::FormWidgetEnd(_)
+        | InlineItem::LastRenderedPageBreak
+        | InlineItem::DrawingGroupEnd => true,
+        _ => false,
+      })
+    {
+      self.legacy_rules = None;
+    }
+    self
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LegacyPunctuationRules {
+  Standard,
+  Alternate,
 }
 
 fn paragraph_allows_overflow_punctuation(
@@ -76005,13 +78155,20 @@ fn paragraph_allows_overflow_punctuation(
     && format.borders.right.is_none()
 }
 
-fn allows_legacy_western_overflow_punctuation(
+fn legacy_punctuation_rules(
   compatibility_mode: u16,
   text_segmentation: TextSegmentation,
-) -> bool {
+  alternate: bool,
+) -> Option<LegacyPunctuationRules> {
   // Native English/Spanish controls distinguish modes 12/14 from mode 15:
   // a terminal comma hangs in the former only with overflowPunct enabled.
-  compatibility_mode < 15 && text_segmentation != TextSegmentation::TableCell
+  if compatibility_mode >= 15 || text_segmentation == TextSegmentation::TableCell {
+    None
+  } else if alternate {
+    Some(LegacyPunctuationRules::Alternate)
+  } else {
+    Some(LegacyPunctuationRules::Standard)
+  }
 }
 
 fn preceding_wordprocessing_text_language(
@@ -76207,7 +78364,7 @@ fn wordprocessing_line_fit_text<'a>(
   let fit = wordprocessing_line_fit_text_unshaped(preceding_text, text, style, policy);
   let visible = text.trim_end_matches(libreoffice_line_end_elidable_blank);
   if fit.len() < visible.len()
-    && policy.allow_legacy_western
+    && policy.legacy_rules.is_some()
     && policy.enable_open_type_features
     && let Some(character) = visible.chars().next_back()
     && text_metrics.wordprocessing_legacy_kerning_uses_glyphs(character, style)
@@ -76279,7 +78436,12 @@ fn is_wordprocessing_overflow_punctuation(
   style: &TextStyle,
   policy: WordprocessingOverflowPunctuationPolicy,
 ) -> bool {
-  match punctuation_parent_language(preceding_text, text_before_punctuation, style, policy) {
+  let language =
+    punctuation_parent_language(preceding_text, text_before_punctuation, style, policy);
+  if !policy.allows_language(language) {
+    return false;
+  }
+  match language {
     WordprocessingTextLanguage::SimplifiedChinese => {
       WORD_SIMPLIFIED_CHINESE_OVERFLOW_PUNCTUATION.contains(character)
     }
@@ -76289,7 +78451,7 @@ fn is_wordprocessing_overflow_punctuation(
     WordprocessingTextLanguage::Japanese => WORD_JAPANESE_OVERFLOW_PUNCTUATION.contains(character),
     WordprocessingTextLanguage::Korean => WORD_KOREAN_OVERFLOW_PUNCTUATION.contains(character),
     WordprocessingTextLanguage::RightToLeftScript => false,
-    _ if policy.allow_legacy_western && style.right_to_left != Some(true) => {
+    _ if style.right_to_left != Some(true) => {
       // Native mode-12/14 controls also keep Latin punctuation inside an
       // explicitly RTL run. Paragraph direction is checked by the caller.
       // A Unicode punctuation category is not Word's hanging set. Native
@@ -76297,7 +78459,16 @@ fn is_wordprocessing_overflow_punctuation(
       // brackets, straight quotes, slashes, daggers and dashes width-bearing.
       // The legacy margin set also includes width-discounted percent/per-mille
       // and currency/degree marks, which are not punctuation categories.
-      WORD_LEGACY_WESTERN_OVERFLOW_PUNCTUATION.contains(character)
+      match policy.legacy_rules {
+        Some(LegacyPunctuationRules::Standard) => {
+          WORD_LEGACY_WESTERN_OVERFLOW_PUNCTUATION.contains(character)
+        }
+        // Word's alternate kinsoku option also changes the legacy Western
+        // list. Native boundary controls keep the percent, per-mille, and
+        // typographic quotation marks inside the fitted line.
+        Some(LegacyPunctuationRules::Alternate) => "!),.:;?]}".contains(character),
+        None => false,
+      }
     }
     _ => false,
   }
@@ -76367,6 +78538,14 @@ fn cjk_compression_fit_candidate(text: &str) -> bool {
   // natural-break rule above.
   (cjk_line_character(base) || base == '─')
     && characters.all(|ch| ch == '︰' || libreoffice_forbidden_line_start_after_text(ch))
+}
+
+fn preserve_cjk_opening_cell(ch: char, style: &TextStyle, metrics: &mut TextMetrics) -> bool {
+  // Curly quotes can also occupy a Western slot or a narrow physical
+  // cell. Only split them from the run if they would actually compress.
+  crate::fonts::full_width_opening_bracket(ch)
+    || (matches!(ch, '‘' | '“')
+      && cjk_punctuation_compression_capacity(ch.encode_utf8(&mut [0; 4]), style, metrics) > 0.0)
 }
 
 fn legacy_opening_group(text: &str) -> bool {
@@ -76509,15 +78688,29 @@ fn line_cjk_compression_fit(fit: CjkLineFit<'_>, text_metrics: &mut TextMetrics)
   // has to fit. Charging its full natural cell against both limits drops
   // the base and mark together one character too early.
   let western_word = legacy_western_word(fit.text);
+  let language = line_break_language(fit.style);
   let budget_text = if fit.compatibility_mode >= 15 {
     fit.text
-  } else if !fit.overflow_punctuation.enabled
+  } else if !fit.overflow_punctuation.allows_language(language)
     && let Some((last, mark)) = fit.text.char_indices().next_back()
     && last != 0
     && libreoffice_forbidden_line_start_after_text(mark)
     && cjk_compression_fit_candidate(fit.text)
     && cjk_punctuation_compression_capacity(&fit.text[last..], fit.style, text_metrics) > 0.0
   {
+    // A centered terminal can give back its trailing bearing after the
+    // break. Word admits it only when the earlier marks can fit its full
+    // advance. A right-bearing closing bracket can use its own compression.
+    if language == WordprocessingTextLanguage::TraditionalChinese
+      && crate::fonts::centered_full_width_punctuation(language, mark)
+      && text_overflows_line(
+        fit.x,
+        appended_text_width(fit.chunk, fit.text, &natural_style, text_metrics),
+        fit.line_right,
+      )
+    {
+      return (true, true);
+    }
     &fit.text[..last]
   } else if fit.overflow_punctuation.enabled && legacy_western_fit_portion(western_word) {
     western_word
@@ -76928,12 +79121,105 @@ fn libreoffice_line_end_elidable_blank(ch: char) -> bool {
   matches!(ch, ' ' | '\u{3000}' | '\u{2006}')
 }
 
+// Word's Plain Text converter uses the decoded character here, even for
+// Latin-1 letters encoded with two bytes. U+2011 represents the single-byte
+// no-break hyphen control. Private-use cells have their own paint layer.
+fn plain_text_separates_controls(ch: char) -> bool {
+  !matches!(ch, '\0'..='\u{ff}' | '\u{2011}' | '\u{e000}'..='\u{f8ff}')
+}
+
+// Tabs and deferred page breaks delimit script runs on a physical line.
+// SimSun can cover both scripts in the same font. Word still starts a new
+// text object at the script boundary, even in portions without controls.
+fn segment_plain_text_scripts(items: &mut [PageItem]) {
+  let separate_controls = items.iter().any(|item| {
+    matches!(item, PageItem::Text(text) if text.text.chars().any(plain_text_separates_controls))
+  });
+  for item in items {
+    if let PageItem::Text(text) = item
+      && (!text.text.is_ascii()
+        || (separate_controls && text.text.bytes().any(|b| b.is_ascii_control())))
+    {
+      text.pdf_text_segmentation = PdfTextSegmentation::WordScriptRuns { separate_controls };
+    }
+  }
+}
+
+// The zh-CN Plain Text converter uses Word's NoLineBreakBefore and
+// NoLineBreakAfter defaults (FarEastLineBreakLanguage 2052, level 0).
+// These govern token boundaries independently of hanging punctuation.
+const WORD_ZH_CN_NO_BREAK_BEFORE: &str = "!%),.:;>?]}¢¨°·ˇˉ―‖’”…‰′″›℃∶、。〃〉》」』】〕〗〞︶︺︾﹀﹄﹚﹜﹞！＂％＇），．：；？］｀｜｝～￠";
+const WORD_ZH_CN_NO_BREAK_AFTER: &str = "$([{£¥·‘“〈《「『【〔〖〝﹙﹛﹝＄（．［｛￡￥";
+
+// CP936 preserves the full advance of an ideographic space, but applies
+// the same line-start and line-end prohibitions across both space widths.
+fn plain_text_space(ch: char) -> bool {
+  matches!(ch, ' ' | '\u{3000}')
+}
+
+fn push_plain_text_segments(text: &str, dbcs: bool, segments: &mut Vec<String>) {
+  use super::hyphenation::SOFT_HYPHEN;
+  // Word's two hyphen controls stay in the token. The hyphenation
+  // search chooses a discretionary break when its prefix fits.
+  // CP932 preserves single-byte 80 as a Western control.
+  let double_byte = |ch: char| !matches!(ch, '\0'..='\u{80}' | SOFT_HYPHEN | '\u{2011}');
+  let mut start = 0;
+  let mut last_non_space = ' ';
+  let mut chars = text.char_indices().peekable();
+  while let Some((_, left)) = chars.next() {
+    let Some(&(end, right)) = chars.peek() else {
+      break;
+    };
+    if !plain_text_space(left) {
+      last_non_space = left;
+    }
+    let boundary = if !dbcs {
+      matches!(left, ' ' | '-')
+    } else if plain_text_space(right)
+      || matches!(left, '\u{2011}' | SOFT_HYPHEN)
+      || right == '\u{2011}'
+      // A space still permits a break before a discretionary marker.
+      || (right == SOFT_HYPHEN && !plain_text_space(left))
+      || WORD_ZH_CN_NO_BREAK_AFTER.contains(last_non_space)
+      || WORD_ZH_CN_NO_BREAK_BEFORE.contains(right)
+      // Word also keeps Japanese middle dots and half-width closing
+      // punctuation with their preceding token in Encoded Text.
+      || matches!(right, '・' | '｡' | '｣' | '､')
+    {
+      false
+    } else {
+      plain_text_space(left) || left == '-' || double_byte(left) || double_byte(right)
+    };
+    if boundary {
+      segments.push(text[start..end].to_owned());
+      start = end;
+    }
+  }
+  if start < text.len() {
+    segments.push(text[start..].to_owned());
+  }
+}
+
 fn push_line_segments(
   text: &str,
   options: WordprocessingLineBreakOptions,
   segments: &mut Vec<String>,
 ) {
   if text.is_empty() {
+    return;
+  }
+  if text.contains('\0') {
+    // Word's text converters treat NUL as a cell in the surrounding
+    // word. Only the East Asian converter allows breaks between DBCS
+    // cells. An accented letter in single-byte text stays in its word.
+    let dbcs = matches!(
+      options.line_break_language,
+      WordprocessingTextLanguage::SimplifiedChinese
+        | WordprocessingTextLanguage::TraditionalChinese
+        | WordprocessingTextLanguage::Japanese
+        | WordprocessingTextLanguage::Korean
+    );
+    push_plain_text_segments(text, dbcs, segments);
     return;
   }
   if libreoffice_preserves_latin_line_token(text) {
@@ -77728,6 +80014,7 @@ fn libreoffice_forbidden_line_start_after_text(ch: char) -> bool {
       | '’'
       | '，'
       | '。'
+      | '．'
       | '、'
       | '；'
       | '：'
@@ -77741,7 +80028,7 @@ fn libreoffice_forbidden_line_start_after_text(ch: char) -> bool {
   )
 }
 
-fn automatic_tab_following_text_width(
+fn tab_following_text_width(
   paragraph: &crate::docx::Paragraph,
   inline_index: usize,
   next_segment: Option<&TextSegment>,
@@ -77802,6 +80089,18 @@ fn automatic_tab_following_text_width(
     {
       return None;
     }
+    // Plain Text can keep the tab and a hyphenated prefix on this line.
+    // The normal line fitter then chooses the last marker that fits.
+    if paragraph.format.plain_text.is_some()
+      && let Some((prefix, suffix)) = text.split_once(super::hyphenation::SOFT_HYPHEN)
+    {
+      let prefix_width = text_metrics.measure_text(prefix, &run.style);
+      return Some(if suffix.is_empty() {
+        prefix_width
+      } else {
+        prefix_width + text_metrics.measure_text("-", &run.style)
+      });
+    }
     let mut width = text_metrics.measure_text(text, &run.style);
     if segment.end == run.text.len()
       && let Some(continuation) = cross_run_unbreakable_continuation_width_for_break_options(
@@ -77842,14 +80141,15 @@ fn next_tab_stop_with_default_origin(
   tab_stops: &[TabStop],
   default_tab_stop_pt: f32,
 ) -> ResolvedTabStop {
-  // A custom stop only one authored twip ahead remains a valid destination.
+  // Negative indents can put the cursor before a zero or negative custom
+  // stop. A stop only one authored twip ahead remains a valid destination.
   // The general layout epsilon would skip it. Compare absolute coordinates,
   // as used when placing the preceding stop, so subtracting the origin cannot
   // introduce a spurious advance past a stop on which the cursor already sits.
   if let Some(stop) = tab_stops
     .iter()
     .copied()
-    .find(|stop| tab_origin_left + stop.position_pt > x.max(tab_origin_left))
+    .find(|stop| tab_origin_left + stop.position_pt > x)
   {
     return ResolvedTabStop {
       x_pt: tab_origin_left + stop.position_pt,
@@ -78122,7 +80422,6 @@ fn wrap_exclusions_at_baseline(
   )
 }
 
-#[cfg(test)]
 fn line_bounds_for_y(
   default_left: f32,
   default_right: f32,
@@ -78218,10 +80517,16 @@ fn following_wrap_line_segments_for_y(
 fn emergency_word_has_wrap_obstacle(
   default_left: f32,
   default_right: f32,
+  compatibility_mode: u16,
   band: WrapLineBand,
   exclusions: &[WrapExclusion],
 ) -> bool {
   exclusions.iter().any(|exclusion| {
+    // In a legacy table lane Word cuts a long token at a character
+    // boundary. Word 2013 and drawing wraps wait for the complete word.
+    if compatibility_mode < 15 && exclusion.owner == WrapExclusionOwner::FloatingTable {
+      return false;
+    }
     let (y, line_height) = band.for_exclusion(exclusion);
     let (left, right) =
       exclusion
@@ -78259,11 +80564,11 @@ fn available_line_segments_for_y(
   )
 }
 
-fn available_line_segments_for_band(
+fn available_line_segments_for_band<'a>(
   default_left: f32,
   default_right: f32,
   band: WrapLineBand,
-  exclusions: &[WrapExclusion],
+  exclusions: impl IntoIterator<Item = &'a WrapExclusion>,
 ) -> Vec<(f32, f32)> {
   let mut segments = vec![(default_left, default_right)];
   for exclusion in exclusions {
@@ -78684,56 +80989,14 @@ fn dodge_first_line_text_wrap_exclusions(
   }
 }
 
-fn extend_legacy_empty_paragraph_floating_table_lower_space(
-  paragraph: &crate::docx::Paragraph,
-  flow: FlowContext,
-  spacing_after_pt: f32,
-  exclusions: &mut std::borrow::Cow<'_, [WrapExclusion]>,
-) {
-  let has_list_label = paragraph.list_label.is_some()
-    || paragraph.list_label_image.is_some()
-    || paragraph
-      .format
-      .suppressed_picture_bullet_owns_numbering_margin;
+fn legacy_table_lower_space(flow: FlowContext, after_pt: f32) -> f32 {
   if flow.compatibility_mode < 15
     && flow.text_segmentation == TextSegmentation::Body
     && !flow.inside_paragraph_frame
-    && spacing_after_pt > LAYOUT_EPSILON_PT
-    && exclusions
-      .iter()
-      .any(|exclusion| exclusion.owner == WrapExclusionOwner::FloatingTable)
-    && !has_list_label
-    && paragraph_is_effectively_empty(paragraph)
-    && paragraph.field_events.iter().all(|event| {
-      matches!(
-        event,
-        crate::docx::ParagraphFieldEvent::Content
-          | crate::docx::ParagraphFieldEvent::PageBreak
-          | crate::docx::ParagraphFieldEvent::BookmarkStart { .. }
-          | crate::docx::ParagraphFieldEvent::BookmarkEnd { .. }
-      )
-    })
-    && paragraph.inlines.iter().all(|inline| match inline {
-      InlineItem::Text(run) => run.text.is_empty(),
-      InlineItem::BookmarkStart(_)
-      | InlineItem::SequenceCounter(_)
-      | InlineItem::LastRenderedPageBreak => true,
-      _ => false,
-    })
   {
-    // Word 2007/2010 includes an empty paragraph's lower space when
-    // intersecting its first line with a floating table. Writer documents
-    // this in SwTextFrame::GetLowerMarginForFlyIntersect(); native controls
-    // distinguish Word 2013 and actual line content. Both ordinary first-line
-    // formatting and the negative-fly preseed must query the same strip,
-    // or a fly touching only lower space never invalidates its anchor.
-    // Shift only this temporary query's top; the physical fly bounds, line
-    // height and paragraph's single normal lower-space advance remain intact.
-    for exclusion in exclusions.to_mut() {
-      if exclusion.owner == WrapExclusionOwner::FloatingTable {
-        exclusion.top_pt -= spacing_after_pt;
-      }
-    }
+    after_pt.max(0.0)
+  } else {
+    0.0
   }
 }
 
@@ -78744,12 +81007,23 @@ fn split_fly_anchor_line_reflow_target(
   default_right: f32,
   content_bottom: f32,
   trailing_extent: f32,
-  exclusions: &[WrapExclusion],
+  exclusion: WrapExclusion,
 ) -> Option<f32> {
-  let reflow_y =
-    dodge_text_wrap_exclusions(line_y, line_height, default_left, default_right, exclusions);
-  (reflow_y > line_y + LAYOUT_EPSILON_PT
-    && reflow_y + line_height + trailing_extent <= content_bottom + LAYOUT_EPSILON_PT)
+  if !exclusion.overlaps_horizontal_span(default_left, default_right)
+    || !exclusion.overlaps_vertical_span(line_y, line_y + line_height)
+  {
+    return None;
+  }
+  // A usable side lane still needs the table preseeded: the text moves
+  // horizontally while the line and its paragraph-relative fly stay put.
+  let reflow_y = dodge_text_wrap_exclusions(
+    line_y,
+    line_height,
+    default_left,
+    default_right,
+    &[exclusion],
+  );
+  (reflow_y + line_height + trailing_extent <= content_bottom + LAYOUT_EPSILON_PT)
     .then_some(reflow_y)
 }
 
@@ -78929,6 +81203,11 @@ impl ParagraphDecoration<'_> {
         .edges
         .bottom
         .then(|| self.border_context.bottom(self.paragraph))
+        .flatten(),
+      // Keep the separator identity when it occupies this fragment's
+      // bottom edge. Its corners still belong to the continuous sides.
+      between: (self.edges.bottom && self.border_context.joins_next)
+        .then_some(self.paragraph.format.borders.between)
         .flatten(),
       left: self
         .edges
@@ -79169,7 +81448,12 @@ fn decorate_paragraph_shading(
           page,
           (
             decoration.x,
-            box_top,
+            box_top
+              - if decoration.edges.top {
+                decoration.border_context.joining_top_spacing(paragraph)
+              } else {
+                0.0
+              },
             decoration.x + decoration.width,
             box_bottom,
           ),
@@ -79317,7 +81601,7 @@ fn suppress_line_end_underlines(items: &mut [PageItem]) {
       if visible.is_empty() {
         text.style.underline = false;
       } else {
-        text.style.wordprocessing_underline_end = Some(visible.len());
+        text.style.decoration_end = Some(common::TextDecorationEnd::Underline(visible.len()));
       }
     }
     if !visible.is_empty() {
@@ -79332,6 +81616,7 @@ fn trim_word_compatible_trailing_blanks(
   text_metrics: &mut TextMetrics,
 ) {
   if paragraph.format.vml_text_path
+    || paragraph.format.plain_text.is_some()
     || paragraph.format.word_wrap == Some(false)
     || paragraph.format.bidi
     || paragraph.format.justification.is_block()
@@ -80299,6 +82584,21 @@ fn align_paragraph_items_with_first_line_right(
           paragraph_item_alignment_line(item, index, text_metrics, line_coordinates)
           && item_y.matches(y)
         {
+          // A standalone bitmap owns this whole line. Mixed text and picture
+          // strips retain a shared advance and must move together.
+          let offset = if alignment == ParagraphAlignment::Center
+            && let Some(image) = inline_alignment_image(item)
+            && matches!(
+              image.metafile_fixed_output_profile,
+              common::MetafileFixedOutputProfile::WordInlinePicfBitmap
+                | common::MetafileFixedOutputProfile::WordGridPicfBitmap
+            )
+            && (line_width - image.width_pt).abs() < LAYOUT_EPSILON_PT
+          {
+            super::vml_picture::centered_bitmap_offset(available, image.width_pt)
+          } else {
+            offset
+          };
           wordprocessing_line_geometry::align(
             item,
             alignment,
@@ -81949,14 +84249,7 @@ fn apply_pending_aligned_tab_in_context(
   if min_x == f32::MAX || max_x <= decimal_symbols.map_or(tab.stop.x_pt, |_| min_x) {
     return 0.0;
   }
-  // SwTabPortion::PostFormat() sums the widths of every portion after a
-  // center/right tab and then stretches the tab portion so the whole following
-  // run, not only the first word, is aligned to the tab position.
-  let tab_right = if tab.stop.x_pt > line_right {
-    tab.stop.x_pt
-  } else {
-    tab.stop.x_pt.min(line_right)
-  };
+  let tab_right = tab.stop.x_pt;
   // Native LTR center/right tabs align the printable span, across run/font
   // boundaries, both at line ends and before another tab. Trailing ASCII
   // spaces remain in paint/extraction, but do not move preceding text.
@@ -82010,24 +84303,18 @@ fn apply_pending_aligned_tab_in_context(
         }
     }
   };
-  if decimal_symbols.is_some() {
-    // Native short/far-stop and wrapped-number controls retain the complete
-    // line's fitting bounds. If the suffix cannot fit after the separator,
-    // reduce the tab's width; never move before the pre-tab cursor.
-    aligned_left = aligned_left
-      .min(line_right - following_width)
-      .max(tab.leader_start_x_pt);
-  }
-  if tab.stop.alignment != TabStopAlignment::Left
-    && (tab.legacy_margin_span || tab.stop.x_pt <= line_right)
-  {
-    // Settling an aligned tab cannot move its following portions before the
-    // pre-tab cursor. A center tab also yields to the trailing margin when
-    // its ideal placement would exceed it. Word's LTR/RTL overflow controls
-    // retain one line in both cases; SwTabPortion::PostFormat implements the
-    // same two bounds. Over-margin compatibility tabs keep their own path.
-    if tab.stop.alignment == TabStopAlignment::Center && !tab.legacy_margin_span {
-      aligned_left = aligned_left.min(line_right - following_width);
+  // A center or decimal tab can shrink to make room for the suffix.
+  // A legacy over-margin span only needs to respect the pre-tab cursor.
+  if tab.stop.alignment != TabStopAlignment::Left && tab.margin != TabMargin::Positioned {
+    if matches!(
+      tab.stop.alignment,
+      TabStopAlignment::Center | TabStopAlignment::Decimal(_)
+    ) {
+      match tab.margin {
+        TabMargin::Line => aligned_left = aligned_left.min(line_right - following_width),
+        TabMargin::Frame(right) => aligned_left = aligned_left.min(right - following_width),
+        TabMargin::Legacy | TabMargin::Positioned => {}
+      }
     }
     aligned_left = aligned_left.max(tab.leader_start_x_pt);
   }
@@ -83025,33 +85312,54 @@ fn adjust_justified_text_span(
   // order for fields and text extraction. A portion moves by the glue to its
   // visual left, not by the spaces earlier in the source string. Otherwise
   // a leftmost RTL portion expands into the unchanged portions to its right.
+  let legacy_contraction = extra_per_space < 0.0 && !justification.modern_wordprocessing;
   let mut visual_indices = items
     .iter()
     .enumerate()
     .skip(start_index)
     .filter_map(|(index, item)| match item {
       PageItem::Text(text) if (text.y_pt - y).abs() < 0.01 => {
-        let visible = if index == last_printable_index {
-          text.text.trim_end_matches(' ')
-        } else if index > last_printable_index {
-          ""
-        } else {
-          &text.text
-        };
-        let leading = if Some(index) == first_text_index {
+        let (adjustable, fixed_prefix) =
+          if legacy_contraction && first_inline_object_index.is_some() {
+            wordprocessing_legacy_space::contractible_text(
+              &items[start_index..],
+              index - start_index,
+              &text.text,
+            )
+          } else {
+            (text.text.as_str(), 0)
+          };
+        let first = Some(index) == first_text_index;
+        let rtl_leading = if first {
           rtl_justified_leading_space_count(text)
-            + if first_inline_object_index.is_some_and(|object| object < index) {
-              0
-            } else {
-              ltr_justified_leading_space_count(text)
-            }
         } else {
           0
+        };
+        let ltr_leading = if first && first_inline_object_index.is_none_or(|object| object >= index)
+        {
+          ltr_justified_leading_space_count(text)
+        } else {
+          0
+        };
+        // The logical tail does not contribute to the justification target.
+        // In bidi text it can still precede another portion in visual order.
+        let advance_spaces = adjustable
+          .matches(' ')
+          .count()
+          .saturating_sub(ltr_leading + rtl_leading);
+        let spaces = if index == last_printable_index {
+          advance_spaces.saturating_sub(adjustable.len() - adjustable.trim_end_matches(' ').len())
+        } else if index > last_printable_index {
+          0
+        } else {
+          advance_spaces
         };
         Some(wordprocessing_legacy_space::Portion {
           index,
           x: text.x_pt,
-          spaces: visible.matches(' ').count().saturating_sub(leading),
+          spaces,
+          advance_spaces,
+          leading: ltr_leading + fixed_prefix,
           adjustment: extra_per_space,
         })
       }
@@ -83060,12 +85368,14 @@ fn adjust_justified_text_span(
           index,
           x: left,
           spaces: 0,
+          advance_spaces: 0,
+          leading: 0,
           adjustment: extra_per_space,
         }
       }),
     })
     .collect::<Vec<_>>();
-  if extra_per_space < 0.0 && !justification.modern_wordprocessing {
+  if legacy_contraction {
     wordprocessing_legacy_space::contract(
       &mut visual_indices,
       items,
@@ -83084,31 +85394,11 @@ fn adjust_justified_text_span(
     };
     text.x_pt += preceding_space_advance;
     text.word_spacing_pt = extra_per_space;
-    let leading_spaces = if Some(index) == first_text_index {
-      let ltr_leading_spaces =
-        if first_inline_object_index.is_some_and(|object_index| object_index < index) {
-          // These blanks follow a fixed inline portion, so they are interior
-          // glue even when they begin the first text formatting portion.
-          0
-        } else {
-          ltr_justified_leading_space_count(text)
-        };
-      // The PDF writer applies one word-spacing value to every space in a
-      // text portion. Cancel it at the logical line start while leaving the
-      // interior glue stretched. Office's stress003 controls with zero, one
-      // and two preserved leading spaces place the first glyph 3 pt apart,
-      // with the same justified right edge.
-      text.x_pt -= ltr_leading_spaces as f32 * extra_per_space;
-      rtl_justified_leading_space_count(text) + ltr_leading_spaces
-    } else {
-      0
-    };
-    preceding_space_advance += text
-      .text
-      .matches(' ')
-      .count()
-      .saturating_sub(leading_spaces) as f32
-      * extra_per_space;
+    // The PDF writer applies one word-spacing value to every blank in
+    // this portion. Offset the origin to keep the leading fixed blanks
+    // at their natural width, including a blank next to an inline PICF.
+    text.x_pt -= portion.leading as f32 * extra_per_space;
+    preceding_space_advance += portion.advance_spaces as f32 * extra_per_space;
   }
 }
 
@@ -83503,6 +85793,21 @@ fn align_character_picture_line_baseline(
         run.y_pt = baseline_pt;
         continue;
       }
+      if object.height_pt > LAYOUT_EPSILON_PT
+        && run.style.use_windows_font_metrics
+        && matches!(
+          run.style.line_vertical_alignment,
+          crate::common::LineVerticalAlignment::Auto
+            | crate::common::LineVerticalAlignment::Baseline
+        )
+      {
+        // The picture and text already share the resolved line ascent. A
+        // centered font box would acquire the painter's common DirectWrite
+        // ascent a second time, moving the text off the picture baseline.
+        run.y_pt = baseline_pt;
+        run.origin_is_baseline = true;
+        continue;
+      }
       let offset = if run.style.use_windows_font_metrics {
         text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
           &run.text,
@@ -83886,7 +86191,7 @@ fn wordprocessing_line_metrics(
       } else {
         text.style.baseline_shift_pt
       };
-      let border = text_run_borders::inset(text.style.word_run_border.flatten());
+      let border = paragraph_border_layout_extent(text.style.word_run_border.flatten());
       Some(WordprocessingLineMetrics {
         ascent_pt: (offset + line_shift_pt + border).max(0.0),
         descent_pt: (metrics.line_height_pt() - offset - line_shift_pt + border).max(0.0),
@@ -84297,13 +86602,29 @@ fn finalize_cjk_punctuation_compression(
     let closing_bracket = crate::fonts::full_width_bracket(mark);
     if !(language == WordprocessingTextLanguage::SimplifiedChinese || traditional)
       || !text_overflows_line(natural_right, 0.0, line_right)
-      || (traditional
-        && (!allow_full_hanging
-          || !overflow_punctuation
-          || (!closing_bracket
-            && !text_overflows_line(natural_right, -total_capacity, line_right))))
     {
       return None;
+    }
+    if traditional {
+      if !allow_full_hanging {
+        return None;
+      }
+      if !overflow_punctuation && compatibility_mode < 15 {
+        // In a constrained legacy line only the trailing half of a
+        // centered mark's removable bearing is available at the margin.
+        // A closing bracket carries its whole bearing on the right.
+        let bearing = if crate::fonts::centered_full_width_punctuation(language, mark) {
+          capacity * 0.5
+        } else {
+          capacity
+        };
+        return Some((index, capacity, (natural_right - line_right).min(bearing)));
+      }
+      if !overflow_punctuation
+        || (!closing_bracket && !text_overflows_line(natural_right, -total_capacity, line_right))
+      {
+        return None;
+      }
     }
     space_contraction = wordprocessing_cjk_justification::SpaceContraction::prepare(
       items,
@@ -84739,6 +87060,7 @@ fn item_alignment_y(
     return Some(image.y_pt + image.height_pt + image.inline_baseline_gap_pt);
   }
   match item {
+    PageItem::Text(text) if text.origin_is_baseline => Some(text.y_pt),
     PageItem::Text(text) => {
       let baseline_offset = if text.style.use_windows_font_metrics {
         text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
@@ -85210,6 +87532,22 @@ fn floating_image_layout_size(
   (width.max(0.0), height.max(0.0))
 }
 
+fn push_border_fill(
+  page: &mut Page,
+  (left, top, right, bottom): (f32, f32, f32, f32),
+  color: RgbColor,
+) {
+  if right > left && bottom > top {
+    page.items.push(PageItem::Fill(FillItem {
+      x_pt: left,
+      y_pt: top,
+      width_pt: right - left,
+      height_pt: bottom - top,
+      paint: ShadingPaint::Solid(color),
+    }));
+  }
+}
+
 fn push_inline_object_run_border(
   items: &mut Vec<PageItem>,
   bounds: (f32, f32, f32, f32),
@@ -85398,6 +87736,11 @@ fn vml_wordart_inline_metrics(
   // Keep unusually wide outlines on their established path: their converted
   // Office bounds have a separate, discontinuous widening behavior.
   const LINE_GRID_PT: f32 = 0.75;
+  if shape.office_art_extrusion.is_some()
+    && let Some(metrics) = office_art_extrusion::inline_metrics(items, shape)
+  {
+    return Some(metrics);
+  }
   if !shape.vml_text_fit_path || shape.stroke.is_some_and(|stroke| stroke.width_pt > 1.0) {
     return None;
   }
@@ -86037,6 +88380,7 @@ fn force_page_break(
     empty_section_page(flow.setup, flow.section_index, next_flow.section_page_index);
   if flow.text_segmentation == TextSegmentation::Body {
     next_page.paragraph_footnote_plan = current.paragraph_footnote_plan.clone();
+    next_page.column_footnote_reservations = current.column_footnote_reservations.clone();
     next_page.body_drawing_wraps = current.body_drawing_wraps.clone();
     body_drawing_wrap::install(&mut next_page, pages.len() + 1, flow.section_index);
   }
@@ -86067,6 +88411,8 @@ fn force_page_break(
   }
   if let Some(plan) = &current.paragraph_footnote_plan {
     next_flow = apply_paragraph_footnote_reservation(next_flow, pages.len(), plan);
+  } else if current.column_footnote_reservations.is_some() {
+    next_flow = footnote_columns::legacy::reserve(current, pages.len(), next_flow);
   }
   next_flow = preserve_paragraph_width_on_follow(flow, next_flow);
   body_drawing_wrap::constrain_flow(current, pages.len(), &mut next_flow);
@@ -86100,6 +88446,7 @@ struct TextChunkMeta<'a> {
   style_ref_numbering_text: Option<&'a Arc<str>>,
   form_widget_id: Option<u32>,
   paragraph_bidi: bool,
+  plain_text_import: bool,
   preserve_text_portion: bool,
   normalize_baseline_shift: bool,
   wordprocessing_auto_line_spacing_units: Option<i32>,
@@ -86147,6 +88494,7 @@ fn text_chunk_meta<'a>(
     style_ref_numbering_text,
     form_widget_id,
     paragraph_bidi: paragraph.format.bidi,
+    plain_text_import: paragraph.format.plain_text.is_some(),
     preserve_text_portion: run.preserve_text_portion,
     normalize_baseline_shift: !automatic_cell_baseline
       && paragraph_uses_only_paragraph_mark_baseline_shift(paragraph),
@@ -86167,7 +88515,7 @@ fn wordprocessing_auto_line_spacing_units(paragraph: &crate::docx::Paragraph) ->
     .line_height_pt
     .or_else(|| paragraph.format.wordprocessing_shape_story.then_some(1.0))?;
   let units = f64::from(multiple) * f64::from(units::WORD_LINE_HEIGHT_UNITS_PER_LINE);
-  if !units.is_finite() || units <= 0.0 || units > f64::from(i32::MAX) {
+  if !units.is_finite() || units < 0.0 || units > f64::from(i32::MAX) {
     return None;
   }
   Some(units.round() as i32)
@@ -86205,6 +88553,16 @@ fn push_text_item(
   style: &TextStyle,
   meta: &TextChunkMeta<'_>,
 ) {
+  let item = positioned_text_item(placement, text, style, meta);
+  page.items.push(PageItem::Text(Box::new(item)));
+}
+
+fn positioned_text_item(
+  placement: TextPlacement,
+  text: String,
+  style: &TextStyle,
+  meta: &TextChunkMeta<'_>,
+) -> TextItem {
   let line_metrics_participant = segment_affects_line_height(&text);
   let mut style = style.clone();
   if meta.normalize_baseline_shift {
@@ -86215,7 +88573,7 @@ fn push_text_item(
     style.baseline_shift_pt = 0.0;
     style.automatic_escapement_baseline_normalized = true;
   }
-  page.items.push(PageItem::Text(Box::new(TextItem {
+  TextItem {
     x_pt: placement.x_pt,
     y_pt: placement.y_pt,
     line_height_pt: placement.line_height_pt,
@@ -86242,16 +88600,38 @@ fn push_text_item(
     word_spacing_pt: 0.0,
     preserve_text_portion: meta.preserve_text_portion,
     decoration_span_start_x_pt: None,
-    pdf_text_segmentation: match meta.segmentation {
-      TextSegmentation::Body => PdfTextSegmentation::WordLine,
-      TextSegmentation::RepeatingSlot | TextSegmentation::FooterSlot => {
-        PdfTextSegmentation::WordLine
-      }
-      TextSegmentation::TableCell => PdfTextSegmentation::WordLine,
-      TextSegmentation::DrawingLayer => PdfTextSegmentation::Portion,
-      TextSegmentation::Notes => PdfTextSegmentation::WordLine,
-    },
-  })));
+    pdf_text_segmentation: meta.segmentation.pdf_segmentation(),
+  }
+}
+
+// A tab or a change of script can wrap after an optional hyphen. A forced
+// break or the end of the run keeps it invisible, even at the right margin.
+fn plain_text_wrap_hyphen(text: &str, offset: usize) -> bool {
+  let (prefix, suffix) = text.split_at(offset);
+  prefix.ends_with(super::hyphenation::SOFT_HYPHEN)
+    && !suffix.is_empty()
+    && !suffix.starts_with('\n')
+}
+
+fn flush_plain_text_wrap_hyphen(
+  page: &mut Page,
+  placement: TextPlacement,
+  run: &TextRun,
+  meta: &TextChunkMeta<'_>,
+  next_offset: usize,
+) -> bool {
+  if !meta.plain_text_import || !plain_text_wrap_hyphen(&run.text, next_offset) {
+    return false;
+  }
+  flush_discretionary_hyphen(
+    page,
+    placement,
+    &mut String::new(),
+    &run.style,
+    meta,
+    super::hyphenation::CandidateKind::Explicit,
+  );
+  true
 }
 
 fn flush_discretionary_hyphen(
@@ -86267,43 +88647,18 @@ fn flush_discretionary_hyphen(
   if !meta.paragraph_bidi {
     chunk.push('-');
   }
-  let mut style = style.clone();
-  if meta.normalize_baseline_shift {
-    style.baseline_shift_pt = 0.0;
-    style.automatic_escapement_baseline_normalized = true;
-  }
-  page.items.push(PageItem::Text(Box::new(TextItem {
-    x_pt: placement.x_pt,
-    y_pt: placement.y_pt,
-    line_height_pt: placement.line_height_pt,
-    wordprocessing_auto_line_spacing_units: meta.wordprocessing_auto_line_spacing_units,
-    wordprocessing_line_metrics: None,
-    origin_is_baseline: false,
-    line_metrics_participant: true,
-    paint_clip: None,
-    page_culling_bounds: None,
-    wordprocessing_effect_host: None,
-    side_ruby: None,
-    wordprocessing_terminal_effect_style: None,
-    text: std::mem::take(chunk),
-    style,
-    rotation_center_pt: None,
-    hyperlink_url: meta.hyperlink_url.map(ToString::to_string),
-    dynamic_field: meta.dynamic_field.cloned(),
-    dynamic_field_line_anchor: None,
-    style_ref_keys: meta.style_ref_keys.to_vec(),
-    style_ref_text: meta.style_ref_text.cloned(),
-    style_ref_numbering_text: meta.style_ref_numbering_text.cloned(),
-    form_widget_id: meta.form_widget_id,
-    paragraph_bidi: meta.paragraph_bidi,
-    word_spacing_pt: 0.0,
-    preserve_text_portion: true,
-    decoration_span_start_x_pt: None,
-    pdf_text_segmentation: match kind {
+  let mut item = positioned_text_item(placement, std::mem::take(chunk), style, meta);
+  item.line_metrics_participant = true;
+  item.preserve_text_portion = true;
+  // Plain Text exports the prefix and hyphen with the normal Word line
+  // transport. Its private-use cells still need their searchable carriers.
+  if !meta.plain_text_import {
+    item.pdf_text_segmentation = match kind {
       super::hyphenation::CandidateKind::Automatic => PdfTextSegmentation::AutomaticHyphen,
       super::hyphenation::CandidateKind::Explicit => PdfTextSegmentation::Portion,
-    },
-  })));
+    };
+  }
+  page.items.push(PageItem::Text(Box::new(item)));
 }
 
 fn push_ruby_text(
@@ -86360,14 +88715,7 @@ fn push_ruby_text(
     word_spacing_pt: 0.0,
     preserve_text_portion: run.preserve_text_portion,
     decoration_span_start_x_pt: None,
-    pdf_text_segmentation: match segmentation {
-      TextSegmentation::Body
-      | TextSegmentation::RepeatingSlot
-      | TextSegmentation::FooterSlot
-      | TextSegmentation::TableCell
-      | TextSegmentation::Notes => PdfTextSegmentation::WordLine,
-      TextSegmentation::DrawingLayer => PdfTextSegmentation::Portion,
-    },
+    pdf_text_segmentation: segmentation.pdf_segmentation(),
   })));
 }
 
@@ -86794,7 +89142,7 @@ fn push_table_border_line_with_coordinates(
         0.0
       };
       let top = if snap_to_printer_grid && (border.width_pt - 0.5).abs() < LAYOUT_EPSILON_PT {
-        snap_word_table_border_to_printer_grid(y1 - border.width_pt / 2.0)
+        word_fixed_output_even_printer_grid_pt(y1 - border.width_pt / 2.0)
       } else {
         y1 - width_pt / 2.0 + phase_pt
       };
@@ -86837,7 +89185,7 @@ fn push_table_border_line_with_coordinates(
   push_styled_line(page, x1, y1, x2, y2, border);
 }
 
-fn word_table_device_rectangle(
+fn word_device_rectangle(
   page: &Page,
   (left, top, right, bottom): (i64, i64, i64, i64),
 ) -> (f32, f32, f32, f32) {
@@ -86935,7 +89283,7 @@ fn push_word_table_compound_device_bands(
         end,
       )
     };
-    let (x_pt, y_pt, width_pt, height_pt) = word_table_device_rectangle(page, bounds);
+    let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, bounds);
     page.items.push(PageItem::Fill(FillItem {
       x_pt,
       y_pt,
@@ -86946,7 +89294,7 @@ fn push_word_table_compound_device_bands(
   }
 }
 
-fn snap_word_table_border_to_printer_grid(value_pt: f32) -> f32 {
+fn word_fixed_output_even_printer_grid_pt(value_pt: f32) -> f32 {
   let dots =
     f64::from(value_pt) * f64::from(WORD_FIXED_OUTPUT_DPI) / f64::from(units::POINTS_PER_INCH);
   // Layout coordinates are f32 and can land a few millionths of a device
@@ -87604,6 +89952,17 @@ struct HorizontalTableBorderJunction {
 }
 
 impl HorizontalTableBorderJunction {
+  fn has_double_above(self) -> bool {
+    !self.is_horizontal_outer
+      && self.above.is_some_and(|b| {
+        b.compound
+          && matches!(
+            b.compound_pattern,
+            BorderCompoundPattern::Equal | BorderCompoundPattern::Double
+          )
+      })
+  }
+
   const fn internal(above: Option<BorderStyle>, below: Option<BorderStyle>) -> Self {
     Self {
       is_horizontal_outer: false,
@@ -87898,6 +90257,29 @@ fn push_word_table_patterned_horizontal_border(
       corner,
     );
   }
+  push_horizontal_fine_dash_tiles(
+    page,
+    device_axis,
+    tile_start_dot,
+    tile_end_dot,
+    cross_start_pt,
+    pattern,
+    border.color,
+  );
+}
+
+fn push_horizontal_fine_dash_tiles(
+  page: &mut Page,
+  device_axis: WordTableDeviceAxis,
+  tile_start_dot: f64,
+  tile_end_dot: f64,
+  cross_start_pt: f32,
+  pattern: WordTableFineDashPattern,
+  color: RgbColor,
+) {
+  if tile_end_dot <= tile_start_dot {
+    return;
+  }
   let period_dots = f64::from(pattern.period_dot_count);
   let Some(full_tile) = word_table_fine_dash_device_bitmap(
     pattern,
@@ -87905,7 +90287,7 @@ fn push_word_table_patterned_horizontal_border(
     pattern.period_dot_count,
     pattern.sample_count,
     true,
-    border.color,
+    color,
   ) else {
     return;
   };
@@ -87944,7 +90326,7 @@ fn push_word_table_patterned_horizontal_border(
     remainder_dots.round() as u32,
     trailing_sample_count,
     true,
-    border.color,
+    color,
   ) {
     let start_pt = device_axis.device_dot_to_output_pt(next_tile_start_dot);
     let end_pt = device_axis.device_dot_to_output_pt(tile_end_dot);
@@ -97983,6 +100365,37 @@ mod tests {
   use ooxmlsdk::schemas::schemas_microsoft_com_vml as v;
 
   #[test]
+  fn empty_word_mark_keeps_the_larger_font_cell_for_each_weight() {
+    let mut metrics = TextMetrics::new();
+    // Native Word controls alternate a visible regular line and an empty
+    // mark. Book Antiqua's regular and bold faces reverse the taller cell.
+    for (family, bold, units) in [
+      ("Book Antiqua", false, 2545),
+      ("Book Antiqua", true, 2469),
+      ("Times New Roman", false, 2355),
+      ("Arial", true, 2355),
+    ] {
+      for size in [10.0, 12.0] {
+        let style = TextStyle {
+          font_family: Some(Arc::from(family)),
+          font_size_pt: size,
+          bold,
+          wordprocessingml_font_slots: true,
+          use_windows_font_metrics: true,
+          ..Default::default()
+        };
+        let paragraph = crate::docx::text_paragraph(Vec::new(), style);
+        let height =
+          super::paragraph_single_line_height(&paragraph, &paragraph.base_style, &mut metrics);
+        assert!(
+          (height - size * units as f32 / 2048.0).abs() < 0.01,
+          "{family} {bold} {size}pt {height}"
+        );
+      }
+    }
+  }
+
+  #[test]
   fn word_line_height_keeps_the_complete_windows_font_cell() {
     // Native Word/GDI controls vary the face, 11/20pt, compatibility14/15,
     // mark font and automatic line multiple. Wide Latin's Windows cell is
@@ -99585,7 +101998,7 @@ mod tests {
                 },
                 WordprocessingOverflowPunctuationPolicy {
                   enabled: overflow,
-                  allow_legacy_western: true,
+                  legacy_rules: Some(LegacyPunctuationRules::Standard),
                   enable_open_type_features: true,
                   preceding_language: WordprocessingTextLanguage::SimplifiedChinese,
                 },
@@ -99657,7 +102070,7 @@ mod tests {
               compatibility_mode: 14,
               overflow_punctuation: WordprocessingOverflowPunctuationPolicy {
                 enabled: false,
-                allow_legacy_western: true,
+                legacy_rules: Some(LegacyPunctuationRules::Standard),
                 enable_open_type_features: false,
                 preceding_language: WordprocessingTextLanguage::Unknown,
               },
@@ -99978,19 +102391,57 @@ mod tests {
   }
 
   #[test]
+  fn cjk_opening_cell_preserves_only_compressible_left_quotes() {
+    let mut metrics = TextMetrics::new();
+    for (family, hint, expected) in [
+      ("SimSun", true, true),
+      ("SimSun", false, false),
+      ("Malgun Gothic", true, false),
+    ] {
+      let style = TextStyle {
+        font_family: Some(family.into()),
+        east_asia_font_family: Some(family.into()),
+        east_asia_language: Some("zh-CN".into()),
+        wordprocessingml_font_slots: true,
+        wordprocessingml_font_hint: hint
+          .then_some(ooxmlsdk_fonts::WordprocessingFontTypeHint::EastAsia),
+        cjk_punctuation_compression_ratio: 1.0,
+        ..Default::default()
+      };
+      for ch in ['‘', '“', '’', '”'] {
+        assert_eq!(
+          preserve_cjk_opening_cell(ch, &style, &mut metrics),
+          expected && matches!(ch, '‘' | '“'),
+          "{family}/{hint}/{ch}"
+        );
+      }
+    }
+  }
+
+  #[test]
   fn cjk_compression_line_boundary_follows_native_language_opposites() {
     let mut metrics = TextMetrics::new();
+    let ordinary = "甲乙丙丁，甲乙丙丁，甲乙丙丁，甲乙丙丁。";
+    let comma = "甲，乙子丙子丁戊己庚，辛壬癸甲乙丙";
+    let period = "甲，乙子丙子丁戊己庚．辛壬癸甲乙丙";
+    let bracket = "甲，乙子丙子丁戊己庚）辛壬癸甲乙丙";
     for family in ["宋体", "ＭＳ 明朝"] {
-      for (language, expected) in [
-        ("en-US", 12),
-        ("zh-CN", 13),
-        ("ko-KR", 12),
-        ("ja-JP", 13),
-        ("zh-TW", 13),
-        ("fr-FR", 12),
+      for (language, text, alternate, width, expected) in [
+        ("en-US", ordinary, false, 125.0, 12),
+        ("zh-CN", ordinary, false, 125.0, 13),
+        ("ko-KR", ordinary, false, 125.0, 12),
+        ("ja-JP", ordinary, false, 125.0, 13),
+        ("zh-TW", ordinary, false, 125.0, 13),
+        ("fr-FR", ordinary, false, 125.0, 12),
+        ("zh-CN", comma, true, 99.0, 9),
+        ("zh-CN", comma, true, 100.0, 11),
+        ("zh-TW", comma, true, 104.0, 9),
+        ("zh-TW", comma, true, 105.0, 11),
+        ("zh-TW", period, true, 104.0, 9),
+        ("zh-TW", bracket, true, 104.0, 11),
       ] {
-        let mut paragraph =
-          early_admission_test_paragraph("甲乙丙丁，甲乙丙丁，甲乙丙丁，甲乙丙丁。");
+        let mut paragraph = early_admission_test_paragraph(text);
+        paragraph.format.use_alt_kinsoku_line_break_rules = alternate;
         let style = TextStyle {
           font_family: Some("Calibri".into()),
           east_asia_font_family: Some(family.into()),
@@ -100014,7 +102465,7 @@ mod tests {
           DEFAULT_TAB_STOP_PT,
         );
         flow.compatibility_mode = 12;
-        flow.content_width = 125.0;
+        flow.content_width = width;
         let mut current = empty_page(flow.setup, 0);
         let mut pages = Vec::new();
         layout_paragraph(
@@ -100039,7 +102490,12 @@ mod tests {
             _ => None,
           })
           .unwrap();
-        assert_eq!(text.text.chars().count(), expected, "{family}/{language}");
+        assert_eq!(
+          text.text.chars().count(),
+          expected,
+          "{family}/{language}/{width} {:?}",
+          text.text
+        );
       }
     }
   }
@@ -100337,7 +102793,7 @@ mod tests {
             };
             let policy = WordprocessingOverflowPunctuationPolicy {
               enabled: true,
-              allow_legacy_western: !modern,
+              legacy_rules: (!modern).then_some(LegacyPunctuationRules::Standard),
               enable_open_type_features,
               preceding_language: WordprocessingTextLanguage::SimplifiedChinese,
             };
@@ -100361,18 +102817,28 @@ mod tests {
     };
     let legacy_body = WordprocessingOverflowPunctuationPolicy {
       enabled: true,
-      allow_legacy_western: allows_legacy_western_overflow_punctuation(13, TextSegmentation::Body),
+      legacy_rules: legacy_punctuation_rules(13, TextSegmentation::Body, false),
       enable_open_type_features: false,
       preceding_language: WordprocessingTextLanguage::Unknown,
     };
     let word_2010_body = WordprocessingOverflowPunctuationPolicy {
-      allow_legacy_western: allows_legacy_western_overflow_punctuation(14, TextSegmentation::Body),
+      legacy_rules: legacy_punctuation_rules(14, TextSegmentation::Body, false),
       ..legacy_body
     };
     let word_2013_body = WordprocessingOverflowPunctuationPolicy {
-      allow_legacy_western: allows_legacy_western_overflow_punctuation(15, TextSegmentation::Body),
+      legacy_rules: legacy_punctuation_rules(15, TextSegmentation::Body, false),
       ..legacy_body
     };
+    let alternate_body = WordprocessingOverflowPunctuationPolicy {
+      legacy_rules: legacy_punctuation_rules(11, TextSegmentation::Body, true),
+      ..legacy_body
+    };
+    for (text, fit) in [("43% ", "43%"), ("43‰ ", "43‰"), ("43, ", "43")] {
+      assert_eq!(
+        wordprocessing_line_fit_text_unshaped("", text, &style, alternate_body),
+        fit
+      );
+    }
     assert_eq!(
       wordprocessing_line_fit_text_unshaped("", "author, ", &style, legacy_body),
       "author"
@@ -100452,10 +102918,7 @@ mod tests {
         "author, ",
         &style,
         WordprocessingOverflowPunctuationPolicy {
-          allow_legacy_western: allows_legacy_western_overflow_punctuation(
-            13,
-            TextSegmentation::TableCell,
-          ),
+          legacy_rules: legacy_punctuation_rules(13, TextSegmentation::TableCell, false,),
           ..legacy_body
         },
       ),
@@ -102238,6 +104701,43 @@ mod tests {
   }
 
   #[test]
+  fn footer_table_fits_before_the_footer_story_is_shifted_up() {
+    let setup = PageSetup {
+      height_pt: 792.0,
+      footer_distance_pt: 35.4,
+      ..PageSetup::default()
+    };
+    let mut footer = flow_context(
+      setup,
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    footer.text_segmentation = TextSegmentation::FooterSlot;
+    footer.content_top_pt = 731.2;
+    for (mode, offset, height, expected) in [
+      (11, 0.05, 50.2, 716.4),
+      (11, 40.0, 50.2, 716.4),
+      (11, -30.0, 50.2, 701.2),
+      (11, 0.05, 26.4, 731.25),
+      (12, 0.05, 50.2, 731.25),
+      (14, 0.05, 50.2, 731.25),
+      (15, 0.05, 50.2, 731.25),
+    ] {
+      footer.compatibility_mode = mode;
+      let placement = FloatingFramePlacement {
+        vertical_anchor: FrameVerticalAnchor::Text,
+        vertical_offset_pt: offset,
+        ..Default::default()
+      };
+      let (_, y) = floating_table_position(placement, footer, footer.content_top_pt, 468.0, height);
+      assert!((y - expected).abs() < 0.01);
+    }
+  }
+
+  #[test]
   fn body_and_header_floating_table_negative_offsets_stop_at_the_physical_page() {
     let setup = PageSetup {
       margin_top_pt: 36.0,
@@ -102545,10 +105045,17 @@ mod tests {
       form_widgets: Vec::new(),
       sections: Vec::new(),
       header_blocks: Vec::new(),
-      footer_blocks: vec![paragraph(vec![
-        run("Latin ", "Calibri"),
-        run("中文", "DengXian"),
-      ])],
+      footer_blocks: vec![
+        Block::Frame(
+          paragraph_frame(&paragraph_frame_picture_control(
+            "Page",
+            r#"<w:framePr w:w="1440" w:wrap="none" w:vAnchor="text" w:xAlign="center" w:y="1"/>"#,
+            None,
+          ))
+          .unwrap(),
+        ),
+        paragraph(vec![run("Latin ", "Calibri"), run("中文", "DengXian")]),
+      ],
       first_header_blocks: Vec::new(),
       first_footer_blocks: Vec::new(),
       footnote_blocks: Vec::new(),
@@ -102574,9 +105081,20 @@ mod tests {
       })
       .collect::<Vec<_>>();
     assert_eq!(footer_items.len(), 2);
+    let float = page
+      .items
+      .iter()
+      .position(|item| matches!(item, PageItem::Text(text) if text.text == "Page"))
+      .unwrap();
+    assert!(float > footer_items[1]);
+    assert!(laid_out.frames.iter().any(|frame| {
+      frame.block_index == Some(0) && frame.item_start == float && frame.item_end == float + 1
+    }));
     assert!(laid_out.frames.iter().any(|frame| {
       frame.page_index == 0
         && frame.kind == FollowFrameKind::Paragraph
+        && frame.block_index == Some(1)
+        && frame.item_end <= float
         && frame.lines.iter().any(|line| {
           footer_items
             .iter()
@@ -102857,6 +105375,44 @@ mod tests {
   }
 
   #[test]
+  fn word_line_numbers_count_the_empty_master_and_skip_suppressed_paragraphs() {
+    use super::footnote_follow::tests::{document, paragraph};
+    let mut input = document();
+    input.page.line_numbering = Some(LineNumbering {
+      count_by: 1,
+      start: 3,
+      distance_pt: 12.0,
+      restart_each_page: false,
+    });
+    let mut suppressed = paragraph("HiddenLabel", false, false);
+    let Block::Paragraph(p) = &mut suppressed else {
+      unreachable!()
+    };
+    p.format.suppress_line_numbers = Some(true);
+    let mut follow = paragraph("Follow", false, false);
+    let Block::Paragraph(p) = &mut follow else {
+      unreachable!()
+    };
+    p.inlines.insert(0, InlineItem::PageBreak);
+    input.blocks = vec![paragraph("First", false, false), suppressed, follow];
+
+    let output = RootFrameLayout::new(&input, &LayoutOptions::default()).format();
+    let text = |page: &Page| {
+      page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+          PageItem::Text(text) => Some(text.text.clone()),
+          _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(output.pages.len(), 2);
+    assert_eq!(text(&output.pages[0]), ["First", "4", "HiddenLabel", "5"]);
+    assert_eq!(text(&output.pages[1]), ["Follow", "6"]);
+  }
+
+  #[test]
   fn split_page_break_moves_its_empty_paragraph_mark_to_the_next_page() {
     let paragraph = |inlines| {
       Block::paragraph(Paragraph {
@@ -102981,22 +105537,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     // Native splitPgBreakAndParaMark controls keep the terminal mark on
@@ -103774,6 +106315,7 @@ mod tests {
       style_ref_numbering_text: None,
       form_widget_id: None,
       paragraph_bidi: false,
+      plain_text_import: false,
       preserve_text_portion: false,
       normalize_baseline_shift: false,
       wordprocessing_auto_line_spacing_units: None,
@@ -106208,12 +108750,14 @@ mod tests {
     assert!(emergency_word_has_wrap_obstacle(
       60.0,
       180.0,
+      15,
       WrapLineBand::full(100.0, 12.0),
       &exclusions
     ));
     assert!(!emergency_word_has_wrap_obstacle(
       60.0,
       180.0,
+      15,
       WrapLineBand::full(160.0, 12.0),
       &exclusions
     ));
@@ -106224,12 +108768,14 @@ mod tests {
     assert!(!emergency_word_has_wrap_obstacle(
       60.0,
       180.0,
+      15,
       WrapLineBand::full(100.0, 12.0),
       &exclusions
     ));
     assert!(emergency_word_has_wrap_obstacle(
       560.0,
       680.0,
+      15,
       WrapLineBand::full(100.0, 12.0),
       &exclusions
     ));
@@ -106359,7 +108905,7 @@ mod tests {
   #[test]
   fn emergency_breaks_keep_extended_grapheme_clusters_together() {
     assert_eq!(
-      emergency_character_segments("a\u{0301}🇨🇳b"),
+      emergency_character_segments("a\u{0301}🇨🇳b").collect::<Vec<_>>(),
       vec!["a\u{0301}", "🇨🇳", "b"]
     );
   }
@@ -112906,6 +115452,35 @@ mod tests {
   }
 
   #[test]
+  fn vml_picture_shadow_keeps_bitmap_resolution_and_modulates_source_alpha() {
+    let mut pixels = image::RgbaImage::new(2, 1);
+    pixels[(0, 0)] = image::Rgba([40, 150, 70, 128]);
+    let data = common::drawingml_image_effects::encode_effect_png(&pixels).unwrap();
+    let bounds = common_rect(10.0, 20.0, 80.0, 40.0);
+    let source = ImageItem::paint_bitmap(bounds, data.into(), "image/png");
+    let effects = common::drawingml_image_effects::offset_outer_shadow_with_identity(
+      -4.0,
+      0.0,
+      common::drawingml_image_effects::ResolvedEffectColor {
+        color: RgbColor { r: 0, g: 0, b: 0 },
+        alpha: 128,
+      },
+    );
+    let shadow =
+      vml_shadow::backdrop(&[PageItem::Image(source)], &effects, false, None, bounds).unwrap();
+    let [PageItem::Image(image)] = shadow.as_slice() else {
+      panic!("one bitmap shadow");
+    };
+    assert!((image.x_pt - 7.0).abs() < LAYOUT_EPSILON_PT);
+    assert!((image.y_pt - 20.0).abs() < LAYOUT_EPSILON_PT);
+    assert_eq!((image.width_pt, image.height_pt), (80.0, 40.0));
+    let mask = image::load_from_memory(&image.data).unwrap().into_rgba8();
+    assert_eq!(mask.dimensions(), (2, 1));
+    assert_eq!(mask[(0, 0)].0, [0, 0, 0, 64]);
+    assert_eq!(mask[(1, 0)].0[3], 0);
+  }
+
+  #[test]
   fn vml_image_brush_background_and_shadow_have_independent_opacity() {
     let mut shape = wordprocessing_test_textbox_shape(0);
     shape.wordprocessing_shape_host = false;
@@ -113008,7 +115583,7 @@ mod tests {
         alpha: 128,
       },
     );
-    let shadow = vml_shadow::vector_backdrop(
+    let shadow = vml_shadow::backdrop(
       &[
         background,
         PageItem::Image(image),
@@ -113083,8 +115658,7 @@ mod tests {
             vec![PageItem::path(stroke_copy), PageItem::path(fill_copy)],
           ] {
             let result =
-              vml_shadow::vector_backdrop(&originals, &effects, obscured, None, path.bounds)
-                .unwrap();
+              vml_shadow::backdrop(&originals, &effects, obscured, None, path.bounds).unwrap();
             let [PageItem::Path(shadow)] = result.as_slice() else {
               panic!("one vector shadow");
             };
@@ -113745,9 +116319,22 @@ mod tests {
     };
     assert_eq!(effective_horizontal_page_margins(rtl, 0), (72.0, 90.0));
 
+    let even_opening = PageSetup {
+      binding_starts_even: true,
+      mirror_margins: true,
+      ..rtl
+    };
+    assert_eq!(
+      effective_horizontal_page_margins(even_opening, 0),
+      (90.0, 72.0)
+    );
+    assert_eq!(
+      effective_horizontal_page_margins(even_opening, 1),
+      (72.0, 90.0)
+    );
     let top = PageSetup {
       gutter_at_top: true,
-      ..setup
+      ..even_opening
     };
     assert_eq!(effective_horizontal_page_margins(top, 0), (72.0, 54.0));
   }
@@ -113791,7 +116378,6 @@ mod tests {
             gutter_pt: 0.0,
             ..setup
           };
-          assert_eq!(header_slot_bottom(setup), header_slot_bottom(unguttered));
           assert_eq!(
             footer_content_top(setup, 13.45),
             footer_content_top(unguttered, 13.45)
@@ -114099,6 +116685,30 @@ mod tests {
             );
           }
         }
+      }
+    }
+  }
+
+  #[test]
+  fn landscape_two_on_one_preserves_the_fold_when_the_top_gutter_widens_body_text() {
+    let setup = PageSetup {
+      width_pt: 792.0,
+      height_pt: 612.0,
+      margin_left_pt: 90.0,
+      margin_right_pt: 60.0,
+      gutter_pt: 36.0,
+      print_two_on_one: true,
+      ..Default::default()
+    };
+    for (page, margins) in [(0, (96.0, 90.0)), (1, (90.0, 96.0))] {
+      for (gutter_at_top, width) in [(false, 606.0), (true, 642.0)] {
+        let page_setup = PageSetup {
+          gutter_at_top,
+          ..setup
+        };
+        assert_eq!(effective_horizontal_page_margins(page_setup, page), margins);
+        let columns = column_geometry(page_setup, SectionColumns::default(), page);
+        assert_eq!((columns.lefts[0], columns.widths[0]), (margins.0, width));
       }
     }
   }
@@ -115112,7 +117722,7 @@ mod tests {
             style,
             item_start_index: 0,
             field_result_tab: false,
-            legacy_margin_span: false,
+            margin: TabMargin::Line,
             paragraph_bidi: bidi,
           });
           let cursor = apply_pending_aligned_tab_to_cursor(
@@ -115141,16 +117751,17 @@ mod tests {
   fn custom_tab_stop_one_twip_ahead_is_not_skipped() {
     // Native consecutive-tab controls select 721twips after 720twips in
     // both paragraph directions. A cursor already on a stop must advance.
-    let stops = [36.0, 36.05, 72.0].map(|position_pt| TabStop {
+    let stops = [-36.0, 0.0, 36.0, 36.05, 72.0].map(|position_pt| TabStop {
       position_pt,
       alignment: TabStopAlignment::Left,
       leader: TabLeader::None,
     });
     for origin in [0.0, 72.0, 100.85] {
-      let next = next_tab_stop(origin + 36.0, origin, &stops, 36.0);
-      assert_eq!(next.x_pt, origin + 36.05);
-      let following = next_tab_stop(next.x_pt, origin, &stops, 36.0);
-      assert_eq!(following.x_pt, origin + 72.0);
+      for pair in stops.windows(2) {
+        let next = next_tab_stop(origin + pair[0].position_pt, origin, &stops, 36.0);
+        assert!(!next.automatic);
+        assert_eq!(next.x_pt, origin + pair[1].position_pt);
+      }
       // An automatic stop is still eligible one twip before the grid.
       for grid in [21.0, 35.95, 36.0] {
         let near = next_tab_stop(origin + grid - 0.05, origin, &[], grid);
@@ -115940,6 +118551,31 @@ mod tests {
         .iter()
         .all(|advance| (*advance - 26.0 * 0.12).abs() < 0.001)
     );
+
+    // With a left tab, the prefix and the page number share the paragraph
+    // anchor. Moving the prefix to the start must not erase the dots.
+    let fixed_leader = (leader.text.clone(), leader.x_pt);
+    for item in &mut page.items[1..] {
+      let PageItem::Text(text) = item else {
+        unreachable!()
+      };
+      if text.dynamic_field.is_none() {
+        text.x_pt = 0.0;
+      }
+      text.dynamic_field_line_anchor = Some(DynamicFieldLineAnchor {
+        position_pt: 0.0,
+        alignment: ParagraphAlignment::Left,
+        aligned_tab: None,
+      });
+    }
+    resize_dynamic_field_tab_leaders(&mut page.items, &mut text_metrics);
+    let PageItem::Text(leader) = &page.items[0] else {
+      unreachable!()
+    };
+    assert_eq!(
+      (&leader.text, leader.x_pt),
+      (&fixed_leader.0, fixed_leader.1)
+    );
   }
 
   #[test]
@@ -116249,7 +118885,7 @@ mod tests {
     let baseline_pt = 120.0;
     let text_y_pt =
       baseline_pt - text_metrics.baseline_offset_in_line_for_text("On", &style, line_height_pt);
-    let mut items = vec![
+    let items = vec![
       PageItem::Text(Box::new(TextItem {
         x_pt: 0.0,
         y_pt: text_y_pt,
@@ -116315,18 +118951,24 @@ mod tests {
       }),
     ];
 
-    align_paragraph_items(
-      &mut items,
-      ParagraphAlignment::Right,
-      &mut text_metrics,
-      300.0,
-    );
-
-    let (PageItem::Text(text), PageItem::Image(image)) = (&items[0], &items[1]) else {
-      panic!("expected text followed by an inline image");
-    };
-    assert!((text.x_pt + text_width_pt - image.x_pt).abs() < 0.001);
-    assert!((image.x_pt + image.width_pt - 300.0).abs() < 0.001);
+    for resolved in [false, true] {
+      let mut line = items.clone();
+      if resolved && let PageItem::Text(text) = &mut line[0] {
+        text.origin_is_baseline = true;
+        text.y_pt = baseline_pt;
+      }
+      align_paragraph_items(
+        &mut line,
+        ParagraphAlignment::Right,
+        &mut text_metrics,
+        300.0,
+      );
+      let (PageItem::Text(text), PageItem::Image(image)) = (&line[0], &line[1]) else {
+        panic!("expected text followed by an inline image");
+      };
+      assert!((text.x_pt + text_width_pt - image.x_pt).abs() < 0.001);
+      assert!((image.x_pt + image.width_pt - 300.0).abs() < 0.001);
+    }
   }
 
   #[test]
@@ -117081,23 +119723,13 @@ mod tests {
     };
     let section =
       |break_kind, discarded_carrier: Option<f32>, blocks| crate::docx::ImportedSection {
-        note_reference_order: Default::default(),
         break_kind,
         discarded_carrier: discarded_carrier.map(|spacing_after_pt| DiscardedSectionCarrier {
           spacing_after_pt,
           style_id: None,
         }),
-        section_properties: None,
         page,
-        columns: SectionColumns::default(),
-        title_page: false,
-        header_blocks: Vec::new(),
-        footer_blocks: Vec::new(),
-        first_header_blocks: Vec::new(),
-        first_footer_blocks: Vec::new(),
-        even_header_blocks: Vec::new(),
-        even_footer_blocks: Vec::new(),
-        blocks,
+        ..crate::docx::default_section(blocks)
       };
     let positions = |pages: &[Page]| {
       pages
@@ -117798,7 +120430,7 @@ mod tests {
     assert_eq!(
       reused_page_section_start_y(60.0, 72.0, SectionBreakKind::Continuous, true),
       72.0,
-      "a changed section margin still bounds the reused-page origin",
+      "the physical page's body top still bounds the reused-page origin",
     );
 
     let current = PageSetup {
@@ -117827,7 +120459,7 @@ mod tests {
   }
 
   #[test]
-  fn continuous_section_retains_physical_page_bottom_until_page_advance() {
+  fn continuous_section_retains_physical_page_limits_until_page_advance() {
     // Native Word's fixed-line controls distinguish both directions of a
     // margin change, the current sheet, and the new section's physical follow.
     for (first_bottom, second_bottom) in [(72.0, 144.0), (144.0, 72.0), (72.0, 36.0)] {
@@ -117842,6 +120474,7 @@ mod tests {
           ..PageSetup::default()
         };
         let next = PageSetup {
+          margin_top_pt: 144.0,
           margin_bottom_pt: second_bottom,
           margin_left_pt: 54.0,
           ..first
@@ -117855,6 +120488,7 @@ mod tests {
           ..SectionColumns::default()
         };
         let mut flow = root.body_flow(document_page_frame(next, 1, columns));
+        assert_eq!(flow.content_top_pt, first.margin_top_pt);
         assert_eq!(flow.body_content_bottom_pt, 792.0 - first_bottom);
         assert_eq!(flow.setup, next, "the next section still owns future pages");
         assert_eq!(flow.content_left_pt, next.margin_left_pt);
@@ -117868,6 +120502,7 @@ mod tests {
         }
         assert_eq!(root.pages.len(), 1);
         assert_eq!(root.current.setup, next);
+        assert_eq!(flow.content_top_pt, next.margin_top_pt);
         assert_eq!(flow.body_content_bottom_pt, 792.0 - second_bottom);
         assert_eq!(flow.content_bottom, flow.body_content_bottom_pt);
       }
@@ -118632,7 +121267,7 @@ mod tests {
   }
 
   #[test]
-  fn split_fly_anchor_reflow_requires_full_width_space_and_a_same_page_line() {
+  fn split_fly_anchor_reflow_preserves_side_lanes_and_requires_a_same_page_line() {
     let exclusion = WrapExclusion {
       left_pt: 40.0,
       right_pt: 460.0,
@@ -118646,7 +121281,7 @@ mod tests {
     };
 
     assert_eq!(
-      split_fly_anchor_line_reflow_target(80.0, 12.0, 36.0, 468.0, 144.0, 10.0, &[exclusion]),
+      split_fly_anchor_line_reflow_target(80.0, 12.0, 36.0, 468.0, 144.0, 10.0, exclusion),
       Some(108.0),
     );
     assert_eq!(
@@ -118657,16 +121292,16 @@ mod tests {
         468.0,
         144.0,
         10.0,
-        &[WrapExclusion {
+        WrapExclusion {
           right_pt: 200.0,
           ..exclusion
-        }],
+        },
       ),
-      None,
+      Some(80.0),
       "usable side space must keep the anchor on its authored line",
     );
     assert_eq!(
-      split_fly_anchor_line_reflow_target(80.0, 12.0, 36.0, 468.0, 120.0, 10.0, &[exclusion],),
+      split_fly_anchor_line_reflow_target(80.0, 12.0, 36.0, 468.0, 120.0, 10.0, exclusion),
       None,
       "a probe that moves the complete anchor past the page must not be preseeded",
     );
@@ -118845,10 +121480,10 @@ mod tests {
     }
     let mut reference = None;
     for (alignment, shift) in [
-      ("top", 0.0),
-      ("center", 291.75),
-      ("bottom", 583.5),
-      ("both", 0.0),
+      (w::VerticalJustificationValues::Top, 0.0),
+      (w::VerticalJustificationValues::Center, 291.75),
+      (w::VerticalJustificationValues::Bottom, 583.5),
+      (w::VerticalJustificationValues::Both, 0.0),
     ] {
       let mut document = early_admission_test_document(100.0, paragraph.clone());
       document.page = PageSetup {
@@ -118862,13 +121497,9 @@ mod tests {
       };
       document.blocks.clear();
       document.sections = vec![crate::docx::ImportedSection {
-        note_reference_order: Default::default(), break_kind: SectionBreakKind::NextPage,
-        discarded_carrier: None,
-        section_properties: Some(w::SectionProperties::from_bytes(format!(r#"<w:sectPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:vAlign w:val="{alignment}"/></w:sectPr>"#).as_bytes()).unwrap()),
-        page: document.page, columns: SectionColumns::default(), title_page: false,
-        header_blocks: Vec::new(), footer_blocks: Vec::new(), first_header_blocks: Vec::new(),
-        first_footer_blocks: Vec::new(), even_header_blocks: Vec::new(), even_footer_blocks: Vec::new(),
-        blocks: vec![Block::paragraph(paragraph.clone())],
+        page_vertical_alignment: alignment,
+        page: document.page,
+        ..crate::docx::default_section(vec![Block::paragraph(paragraph.clone())])
       }];
       let (layout, _) = paginate_document(
         &document,
@@ -118895,7 +121526,7 @@ mod tests {
           assert_eq!(text, before);
           assert!(
             (y - old_y - shift).abs() < 0.001,
-            "{alignment} {text}: {old_y} -> {y}"
+            "{alignment:?} {text}: {old_y} -> {y}"
           );
         }
       } else {
@@ -119512,22 +122143,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
 
@@ -120027,11 +122643,21 @@ mod tests {
       FrameHorizontalAnchor::Page,
     ] {
       let expected = if anchor == FrameHorizontalAnchor::Page {
-        [[0.0, 60.0, 120.0], [0.0, 40.0, 80.0], [0.0, 20.0, 40.0]]
+        [
+          [2.75, 72.0, 141.25],
+          [0.0, 60.0, 120.0],
+          [0.0, 40.0, 80.0],
+          [0.0, 20.0, 40.0],
+        ]
       } else {
-        [[40.0, 60.0, 80.0], [40.0, 40.0, 40.0], [40.0, 20.0, 0.0]]
+        [
+          [40.0, 72.0, 104.0],
+          [40.0, 60.0, 80.0],
+          [40.0, 40.0, 40.0],
+          [40.0, 20.0, 0.0],
+        ]
       };
-      for (i, width) in [60.0, 100.0, 140.0].into_iter().enumerate() {
+      for (i, width) in [36.0, 60.0, 100.0, 140.0].into_iter().enumerate() {
         for (j, alignment) in [
           FrameHorizontalAlignment::Left,
           FrameHorizontalAlignment::Center,
@@ -120131,10 +122757,16 @@ mod tests {
         } else {
           None
         };
-        assert_eq!(
-          legacy_paragraph_frame_shape_reference_y(flow, placement),
-          expected
-        );
+        for paint_order in [
+          FloatingPaintOrder::vml_z_index(Some(6)),
+          FloatingPaintOrder::office_art_z_order(6),
+        ] {
+          placement.paint_order = paint_order;
+          assert_eq!(
+            legacy_paragraph_frame_shape_reference_y(flow, placement),
+            expected
+          );
+        }
       }
     }
     flow.compatibility_mode = 11;
@@ -120263,6 +122895,36 @@ mod tests {
           false,
         );
         assert_eq!(actual, (70.9 - 0.05, expected));
+      }
+    }
+  }
+
+  #[test]
+  fn legacy_body_frame_captures_the_bottom_border_on_paper() {
+    let setup = PageSetup {
+      height_pt: 792.0,
+      margin_top_pt: 43.2,
+      ..Default::default()
+    };
+    let mut flow = flow_context(setup, 0, SectionColumns::default(), 0, 0, 36.0);
+    flow.compatibility_mode = 11;
+    let top = |anchor, height| {
+      let placement = FloatingFramePlacement {
+        vertical_anchor: anchor,
+        vertical_offset_explicit: true,
+        vertical_offset_pt: 48.35,
+        ..Default::default()
+      };
+      paragraph_frame_position(placement, flow, 43.2, 540.0, height, false).1
+    };
+    for (anchor, requested) in [
+      (FrameVerticalAnchor::Page, 48.3),
+      (FrameVerticalAnchor::Margin, 91.5),
+      (FrameVerticalAnchor::Text, 91.55),
+    ] {
+      for height in [680.05, 701.95, 775.0, 810.0] {
+        let last_top = (792.0_f32 - height).max(0.0);
+        assert!((top(anchor, height) - last_top.min(requested)).abs() < 0.001);
       }
     }
   }
@@ -120685,7 +123347,7 @@ mod tests {
         frame.height_pt = authored;
         let mut page = empty_page(flow.setup, 0);
         let (_, cursor) =
-          layout_floating_frame(&frame, flow, &mut page, &mut [], &mut metrics, 72.0);
+          layout_floating_frame(&frame, flow, &mut page, &mut Vec::new(), &mut metrics, 72.0);
         assert_eq!(cursor, 72.0, "a fixed frame does not advance its anchor");
         let cleared = dodge_text_wrap_exclusions(
           80.0,
@@ -121298,7 +123960,14 @@ mod tests {
           outer_borders: ParagraphBordersModel::default(),
         };
         let mut page = empty_page(flow.setup, 0);
-        layout_floating_frame(&frame, flow, &mut page, &mut [], &mut metrics, 100.0);
+        layout_floating_frame(
+          &frame,
+          flow,
+          &mut page,
+          &mut Vec::new(),
+          &mut metrics,
+          100.0,
+        );
         let bottom = page
           .items
           .iter()
@@ -121708,7 +124377,7 @@ mod tests {
             &frame,
             flow,
             &mut page,
-            &mut [],
+            &mut Vec::new(),
             &mut text_metrics,
             flow.content_top_pt,
           );
@@ -121837,6 +124506,24 @@ mod tests {
         assert!(text[0].y_pt < clip.origin.y.0 + clip.size.height.0);
         let last = text.last().unwrap();
         assert!(last.y_pt + last.line_height_pt > clip.origin.y.0 + clip.size.height.0);
+      }
+    }
+  }
+
+  #[test]
+  fn automatic_table_paragraph_frame_preserves_the_signed_autofit_indent() {
+    let mut table = native_percentage_autofit_table("Frame", [0.0]);
+    table.preferred_width_pt = None;
+    for mode in [12, 14, 15] {
+      table.align_leading_cell_content = mode < 15;
+      table.indent_left_pt = 0.0;
+      let width = paragraph_frame_table_content_width(&table, 115.05, mode);
+      for indent in [-6.0, 1.9, 12.0] {
+        table.indent_left_pt = indent;
+        let frame = paragraph_frame_table_content_width(&table, 115.05, mode);
+        assert!((frame - width - indent).abs() < 0.001);
+        let limit = table_autofit_content_limit(&table, frame, mode, false);
+        assert!((limit - 115.05).abs() < 0.001);
       }
     }
   }
@@ -122981,22 +125668,7 @@ mod tests {
       cell_spacing: TableCellSpacing::Collapsed,
       rows: vec![TableRow {
         cells: vec![cell],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut metrics = TextMetrics::new();
@@ -124189,6 +126861,38 @@ mod tests {
         assert!((fill.height_pt - height).abs() < 0.001);
         assert!((fill.x_pt - 98.5).abs() < 0.001);
         assert!((fill.width_pt - 203.0).abs() < 0.001);
+      }
+    }
+  }
+
+  #[test]
+  fn saved_doc_grid_uses_the_leading_edit_edge_and_padding() {
+    let blocks =
+      super::super::html::import_blocks("<table><tr><td>a</td><td>b</td></tr></table>", false);
+    let Block::Table(mut table) = blocks[0].clone() else {
+      panic!("table")
+    };
+    table.align_leading_cell_content = true;
+    table.cell_spacing = TableCellSpacing::Collapsed;
+    table.rows[0].cells[0].borders.left = Some(BorderStyle {
+      width_pt: 9.0,
+      ..Default::default()
+    });
+    table.rows[0].cells[1].margins.right_pt = 9.0;
+    for (padding, inset) in [(0.0, 4.5), (2.85, 4.5), (7.2, 7.2)] {
+      table.rows[0].cells[0].margins.left_pt = padding;
+      let edit = leading_cell_inset(&table, &table.rows[0]);
+      assert_eq!(edit, inset);
+      table.indent_left_pt = -2.85 + edit;
+      table.rows[0].grid_alignment_offset_pt = Some(0.0);
+      for (alignment, expected) in [
+        (TableAlignment::Left, 53.85),
+        (TableAlignment::Center, 86.7),
+        (TableAlignment::Right, 116.7 + padding),
+      ] {
+        table.alignment = alignment;
+        let x = table_left_position(&table, &[153.05, 93.1], 56.7, 306.15, 246.15, false);
+        assert!((x - expected).abs() < 0.001, "{alignment:?} at {x}");
       }
     }
   }
@@ -127409,6 +130113,19 @@ mod tests {
       super::super::OFFICE_FIXED_AUTOMATIC_PARAGRAPH_AFTER_PT
     );
     assert_eq!(paragraph_spacing_before(None, &paragraph, flow), 0.0);
+    let mut floating = native_percentage_autofit_table("FLOAT", [1.0]);
+    floating.placement = Some(FloatingFramePlacement::default());
+    let previous = Block::Table(floating);
+    assert_eq!(
+      paragraph_spacing_before(Some(&previous), &paragraph, flow),
+      0.0
+    );
+    let mut explicit = paragraph.clone();
+    explicit.format.set_automatic_spacing_before(false, false);
+    assert_eq!(
+      paragraph_spacing_before(Some(&previous), &explicit, flow),
+      4.0
+    );
     assert_eq!(
       paragraph_spacing_before(
         None,
@@ -128113,6 +130830,61 @@ mod tests {
   }
 
   #[test]
+  fn unsplit_text_anchored_table_moves_with_its_anchor_at_the_exact_limit() {
+    let mut table = native_percentage_autofit_table("ROW", [1.0]);
+    table.placement = Some(FloatingFramePlacement {
+      vertical_anchor: FrameVerticalAnchor::Text,
+      vertical_offset_pt: 20.05,
+      vertical_offset_explicit: true,
+      ..Default::default()
+    });
+    table.split_allowed = false;
+    table.borders = None;
+    table.layout = TableLayoutMode::Fixed;
+    table.column_widths_pt = vec![100.0];
+    table.preferred_width_pt = Some(100.0);
+    for row in &mut table.rows {
+      row.height_pt = Some(90.6);
+      row.exact_height = true;
+    }
+    let setup = PageSetup {
+      height_pt: 339.0,
+      margin_top_pt: 72.0,
+      margin_bottom_pt: 72.0,
+      ..Default::default()
+    };
+    let flow = FlowContext {
+      compatibility_mode: 11,
+      ..flow_context(
+        setup,
+        0,
+        SectionColumns::default(),
+        0,
+        0,
+        DEFAULT_TAB_STOP_PT,
+      )
+    };
+    let mut metrics = TextMetrics::new();
+    for (anchor, page, top) in [(85.788, 0, 105.838), (85.8, 1, 92.05)] {
+      let mut current = empty_page(setup, 0);
+      let mut pages = Vec::new();
+      layout_floating_table(
+        &table,
+        flow,
+        &mut current,
+        &mut pages,
+        &mut metrics,
+        anchor,
+        0.0,
+      );
+      assert_eq!(pages.len(), page);
+      let bounds = current.floating_table_bounds[0].bounds;
+      assert!((bounds.y_pt - top).abs() < 0.001);
+      assert!((bounds.height_pt - 181.2).abs() < 0.001);
+    }
+  }
+
+  #[test]
   fn unsplit_floating_table_reserves_its_physical_closing_border() {
     let blocks = super::super::html::import_blocks(
       "<table cellpadding='0'><tr><td>A1</td></tr><tr><td>A2</td></tr></table>",
@@ -128736,6 +131508,56 @@ mod tests {
     );
     assert!((page_y - margin_y).abs() <= LAYOUT_EPSILON_PT);
 
+    // A DOC anchor on a later paragraph keeps its own top for text
+    // references. The page and its margins still start at the print top.
+    for (reference, expected) in [
+      (VerticalImageReference::Page, 100.8),
+      (VerticalImageReference::BottomMargin, 100.8),
+      (VerticalImageReference::Paragraph, 114.6),
+      (VerticalImageReference::Line, 114.6),
+    ] {
+      let (_, y) = floating_image_position(
+        FloatingImagePlacement {
+          paint_order: FloatingPaintOrder::office_art_z_order(1),
+          vertical_relative_to: reference,
+          vertical_alignment: Some(VerticalImageAlignment::Outside),
+          wrap: ImageWrapMode::None,
+          ..placement
+        },
+        print_area_below_cell_top,
+        ParagraphIndents::default(),
+        104.4,
+        114.6,
+        34.55,
+        18.55,
+      );
+      assert!((y - expected).abs() < LAYOUT_EPSILON_PT);
+    }
+
+    // DOC controls retain the whole-pixel correction on both paint layers.
+    for behind_text in [false, true] {
+      let picture = FloatingImagePlacement {
+        horizontal_offset_pt: -6.4,
+        vertical_offset_pt: -17.7,
+        wrap: ImageWrapMode::TopBottom,
+        paint_order: FloatingPaintOrder::office_art_z_order(1),
+        behind_text,
+        ..placement
+      };
+      let origin = floating_image_position(
+        picture,
+        flow,
+        ParagraphIndents::default(),
+        90.0,
+        44.1,
+        34.55,
+        18.55,
+      );
+      let (x, y) = capture_picture_in_cell(origin, (34.55, 18.55), [0.0; 4], picture, flow);
+      assert!((x - 84.95).abs() < LAYOUT_EPSILON_PT);
+      assert!((y - 44.4).abs() < LAYOUT_EPSILON_PT);
+    }
+
     // Office cell-capture controls: visual effects stay inside the cell;
     // text distances do not push the picture away from its captured origin.
     for (effects, expected) in [
@@ -128879,6 +131701,50 @@ mod tests {
   }
 
   #[test]
+  fn office_art_picture_paint_capture_preserves_unwrapped_positions() {
+    let flow = flow_context(
+      PageSetup {
+        width_pt: 612.0,
+        height_pt: 792.0,
+        ..PageSetup::default()
+      },
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      36.0,
+    );
+    let source = FrameBounds {
+      x_pt: 160.65,
+      y_pt: 754.9,
+      width_pt: 90.0,
+      height_pt: 39.05,
+    };
+    for wrap in [
+      ImageWrapMode::Square,
+      ImageWrapMode::Tight,
+      ImageWrapMode::Through,
+      ImageWrapMode::TopBottom,
+      ImageWrapMode::None,
+    ] {
+      let placement = FloatingImagePlacement {
+        wrap,
+        paint_order: FloatingPaintOrder::office_art_z_order(1),
+        behind_text: false,
+        ..crate::docx::floating_image_placement(&Default::default())
+      };
+      let paint = capture_legacy_picture_paint(source, placement, flow, false);
+      let expected = if wrap == ImageWrapMode::None {
+        source.y_pt
+      } else {
+        752.95
+      };
+      assert!((paint.y_pt - expected).abs() < 0.001);
+      assert_eq!(paint.x_pt, source.x_pt);
+    }
+  }
+
+  #[test]
   fn vml_picture_paint_capture_matches_native_page_edges_and_preserves_other_owners() {
     let flow = FlowContext {
       compatibility_mode: 12,
@@ -128921,7 +131787,7 @@ mod tests {
         height_pt: height,
       };
       for wrap in [ImageWrapMode::Square, ImageWrapMode::Tight] {
-        let paint = capture_vml_picture_paint(
+        let paint = capture_legacy_picture_paint(
           source,
           FloatingImagePlacement { wrap, ..placement },
           flow,
@@ -128946,7 +131812,7 @@ mod tests {
             _ => {}
           }
           let unchanged =
-            capture_vml_picture_paint(source, opposite_placement, opposite_flow, state == 5);
+            capture_legacy_picture_paint(source, opposite_placement, opposite_flow, state == 5);
           assert_eq!((unchanged.x_pt, unchanged.y_pt), (x, y));
         }
       }
@@ -129523,22 +132389,7 @@ mod tests {
       cell_spacing: TableCellSpacing::Collapsed,
       rows: vec![TableRow {
         cells: vec![cell],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
 
@@ -129991,22 +132842,7 @@ mod tests {
     fn row() -> TableRow {
       TableRow {
         cells: vec![empty_cell(), empty_cell()],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -130690,6 +133526,29 @@ mod tests {
     assert!((resolved_height - tall_natural_height * 1.5).abs() < 0.001);
     assert!((frame.text_baseline_line_height(resolved_height) - tall_natural_height).abs() < 0.001);
     assert!((frame.page_fit_height(resolved_height) - tall_natural_height).abs() < 0.001);
+
+    let mut collapsed = paragraph.clone();
+    collapsed.format.line_height_pt = Some(0.0);
+    let collapsed_frame = TextFrame::new(&collapsed, flow, &mut text_metrics);
+    let collapsed_height = include_text_height(
+      collapsed_frame.base_line_height,
+      &collapsed,
+      flow,
+      collapsed_frame,
+      &mut WordLineTextExtents::default(),
+      TextPortion::from_run(tall_run, &tall_run.text),
+      &mut text_metrics,
+    );
+    assert_eq!(collapsed_height, 0.0);
+    assert_eq!(
+      collapsed_frame.text_baseline_line_height(collapsed_height),
+      0.0
+    );
+    assert_eq!(
+      line_advance_after_suppression(&collapsed, collapsed_height, 0.0),
+      0.0
+    );
+    assert_eq!(wordprocessing_auto_line_spacing_units(&collapsed), Some(0));
 
     let mut inherited = paragraph.clone();
     inherited.format.line_height_set = false;
@@ -134980,6 +137839,7 @@ mod tests {
               style_ref_numbering_text: None,
               form_widget_id: None,
               paragraph_bidi: false,
+              plain_text_import: false,
               preserve_text_portion: false,
               normalize_baseline_shift: false,
               wordprocessing_auto_line_spacing_units: (!exact).then_some(240),
@@ -137599,7 +140459,7 @@ mod tests {
   }
 
   #[test]
-  fn legacy_empty_body_lower_space_intersects_floating_tables_without_changing_line_height() {
+  fn legacy_body_lower_space_intersects_floating_tables_without_changing_line_height() {
     use ooxmlsdk::sdk::SdkType;
 
     let mut metrics = TextMetrics::new();
@@ -137628,7 +140488,7 @@ mod tests {
         &mut crate::docx::FormWidgetIdAllocator::default(),
       );
       let empty = !content.contains("<w:t xml:space") && !content.contains("ANCHOR");
-      for mode in [12, 14, 15] {
+      for mode in [11, 12, 14, 15] {
         let mut flow = flow_context(
           PageSetup::default(),
           0,
@@ -137713,7 +140573,6 @@ mod tests {
             assert_eq!(lines.len(), 1);
             let bounds = lines[0].bounds.unwrap();
             let expected_shift = if mode < 15
-              && empty
               && full_width
               && owner == WrapExclusionOwner::FloatingTable
               && after > 0.0
@@ -137829,13 +140688,14 @@ mod tests {
     assert_eq!(next_flow.section_page_index, 1);
     assert!(next_y > next_flow.content_top_pt + 8.0);
     assert!(next_y < next_flow.content_top_pt + 40.0);
-    let boxes = line_number_boxes_for_block(&current, 0, 0, &mut text_metrics);
+    let boxes =
+      line_number_boxes_for_block(&current, 0, 0, &paragraph.base_style, &mut text_metrics);
     assert_eq!(
       boxes.len(),
       1,
       "the moved paragraph mark retains its line number"
     );
-    assert_eq!(boxes[0].item_start, 0, "indices belong to the follow page");
+    assert_eq!(boxes[0].item_end, 0, "indices belong to the follow page");
     assert!((boxes[0].y_pt - next_flow.content_top_pt).abs() < LAYOUT_EPSILON_PT);
   }
 
@@ -138178,6 +141038,72 @@ mod tests {
         }
         assert!((positions[0].0 - positions[1].0).abs() < 0.01);
         assert!((positions[0].1 - positions[1].1).abs() < 0.01);
+      }
+    }
+  }
+
+  #[test]
+  fn wrapped_aligned_tab_keeps_its_leader_with_the_following_number() {
+    let style = TextStyle {
+      font_family: Some("Courier New".into()),
+      font_size_pt: 10.0,
+      use_windows_font_metrics: true,
+      wordprocessingml_font_slots: true,
+      ..Default::default()
+    };
+    let mut metrics = TextMetrics::new();
+    // Native controls use 25 six-point characters before the tab. Only
+    // legacy modes let an exact margin stop carry the result over the edge.
+    for (mode, stop, wraps) in [(11, 151.0, true), (11, 151.15, false), (15, 151.15, true)] {
+      for alignment in [TabStopAlignment::Right, TabStopAlignment::Center] {
+        let Block::Paragraph(mut paragraph) =
+          crate::docx::simple_text_block(format!("{}\t4", "X".repeat(25)), style.clone())
+        else {
+          panic!()
+        };
+        paragraph.format.tab_stops = vec![TabStop {
+          position_pt: stop,
+          alignment,
+          leader: TabLeader::Dot,
+        }];
+        let flow = FlowContext {
+          compatibility_mode: mode,
+          content_width: 151.15,
+          ..flow_context(
+            PageSetup::default(),
+            0,
+            SectionColumns::default(),
+            0,
+            0,
+            36.0,
+          )
+        };
+        let mut page = empty_page(flow.setup, 0);
+        layout_paragraph(
+          &paragraph,
+          flow,
+          ParagraphLayoutTarget {
+            current: &mut page,
+            pages: &mut Vec::new(),
+            anchor_pages: None,
+            text_metrics: &mut metrics,
+          },
+          flow.content_top_pt,
+          flow.content_top_pt,
+          0.0,
+        );
+        let find = |prefix: char| {
+          page.items.iter().find_map(|item| match item {
+            PageItem::Text(text) if text.text.starts_with(prefix) => Some(text),
+            _ => None,
+          })
+        };
+        let number = find('4').unwrap();
+        assert_eq!(number.y_pt > find('X').unwrap().y_pt + 1.0, wraps);
+        if wraps {
+          assert!((number.y_pt - find('.').expect("follow line leader").y_pt).abs() < 0.1);
+          assert!(number.x_pt > flow.content_left_pt + 140.0);
+        }
       }
     }
   }
@@ -139285,6 +142211,7 @@ mod tests {
       diagram_text_frame: None,
       text_warp: None,
       vml_group_flow_frame: None,
+      office_art_extrusion: None,
       vml_text_fit_shape: false,
       vml_text_fit_path: false,
       vml_text_path_source: None,
@@ -139747,20 +142674,8 @@ mod tests {
         }],
         height_pt: Some(60.0),
         exact_height: true,
-        repeat_header: false,
-        keep_with_next: false,
         cant_split: true,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     });
     let mut blocks = vec![floating_table];
@@ -140051,6 +142966,15 @@ mod tests {
         assert_eq!(
           layout.dodge_wrap_exclusions(&page, 100.0, 18.0),
           if width == 80 { 100.0 } else { 180.0 }
+        );
+        let mut header_table = table.clone();
+        header_table.in_header_footer = true;
+        let header =
+          TableFrameLayout::new(&header_table, block_area(flow), false, false, &mut metrics)
+            .unwrap();
+        assert_eq!(
+          header.blocking_wrap_exclusion_in(&[frame], 100.0, 118.0),
+          (mode >= 15 && width == 400).then_some(frame)
         );
       }
     }
@@ -140406,7 +143330,7 @@ mod tests {
   }
 
   #[test]
-  fn legacy_repeating_text_ignores_drawing_side_wrap_and_preserves_body_obstacle() {
+  fn legacy_repeating_text_ignores_drawing_wrap_and_preserves_body_obstacle() {
     let setup = PageSetup {
       width_pt: 500.0,
       margin_left_pt: 36.0,
@@ -140485,7 +143409,7 @@ mod tests {
       );
       (text, page)
     };
-    for compatibility_mode in [12, 14, 15] {
+    for compatibility_mode in [11, 12, 14, 15] {
       for segmentation in [
         TextSegmentation::Body,
         TextSegmentation::TableCell,
@@ -140505,19 +143429,22 @@ mod tests {
           )
         };
         let (plain, _) = layout(flow, None);
-        let (wrapped, page) = layout(flow, Some(drawing));
-        if compatibility_mode < 15 && segmentation.is_repeating_slot() {
-          assert_eq!(wrapped, plain);
-          let body_flow = FlowContext {
-            text_segmentation: TextSegmentation::Body,
-            ..flow
-          };
-          let retained = repeating_story_body_wrap_exclusions(&page.wrap_exclusions);
-          let (body, _) = layout(body_flow, retained.first().copied());
-          let (plain_body, _) = layout(body_flow, None);
-          assert_ne!(body, plain_body);
-        } else {
-          assert_ne!(wrapped, plain);
+        let vertical = vertical_wrap_exclusion(flow, 80.0, 60.0, 200.0, 200.0).unwrap();
+        for obstacle in [drawing, vertical] {
+          let (wrapped, page) = layout(flow, Some(obstacle));
+          if compatibility_mode < 15 && segmentation.is_repeating_slot() {
+            assert_eq!(wrapped, plain);
+            let body_flow = FlowContext {
+              text_segmentation: TextSegmentation::Body,
+              ..flow
+            };
+            let retained = repeating_story_body_wrap_exclusions(&page.wrap_exclusions);
+            let (body, _) = layout(body_flow, retained.first().copied());
+            let (plain_body, _) = layout(body_flow, None);
+            assert_ne!(body, plain_body);
+          } else {
+            assert_ne!(wrapped, plain);
+          }
         }
         let ordinary_table = WrapExclusion {
           owner: WrapExclusionOwner::FloatingTable,
@@ -140544,7 +143471,7 @@ mod tests {
         line_height_pt: Some(14.0),
         // This selection fixture has a direct line-height override, so even
         // its one-paragraph default footer is an active frame.
-        header_layout_differs_from_style: true,
+        reserves_empty_story_line: true,
         ..Default::default()
       }),
       style_ref_keys: Vec::new(),
@@ -140596,20 +143523,13 @@ mod tests {
       blocks: Vec::new(),
     };
     let section = |title_page| crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
       break_kind: SectionBreakKind::Continuous,
-      discarded_carrier: None,
-      section_properties: None,
       page: document.page,
-      columns: SectionColumns::default(),
       title_page,
-      header_blocks: Vec::new(),
       footer_blocks: vec![empty.clone()],
-      first_header_blocks: Vec::new(),
       first_footer_blocks: vec![empty.clone(); 3],
-      even_header_blocks: Vec::new(),
       even_footer_blocks: vec![empty.clone(); 2],
-      blocks: Vec::new(),
+      ..crate::docx::default_section(Vec::new())
     };
     let mut metrics = TextMetrics::new();
     // Native continuous-section controls: the two titlePg values may differ.
@@ -140658,7 +143578,7 @@ mod tests {
               width_pt: 0.75,
               ..Default::default()
             });
-            paragraph.format.header_layout_differs_from_style = direct_change;
+            paragraph.format.reserves_empty_story_line = direct_change;
             let mut document = early_admission_test_document(30.0, paragraph.clone());
             document.title_page = first;
             let target = match (footer, first) {
@@ -140768,7 +143688,7 @@ mod tests {
     let Block::Paragraph(paragraph) = &mut document.first_header_blocks[0] else {
       unreachable!();
     };
-    paragraph.format.header_layout_differs_from_style = true;
+    paragraph.format.reserves_empty_story_line = true;
     let slots = repeating_slot_state(&document, 0, &mut metrics);
     assert!((body_content_limits_for_page(document.page, slots, 1, 0).0 - 36.7).abs() < 0.01);
     assert!((body_content_limits_for_page(document.page, slots, 3, 2).0 - 64.7).abs() < 0.01);
@@ -140776,7 +143696,7 @@ mod tests {
     let Block::Paragraph(paragraph) = &mut document.first_header_blocks[0] else {
       unreachable!();
     };
-    paragraph.format.header_layout_differs_from_style = false;
+    paragraph.format.reserves_empty_story_line = false;
     paragraph.inlines.push(InlineItem::Text(TextRun {
       text: " ".to_string(),
       style: TextStyle::default(),
@@ -140816,7 +143736,7 @@ mod tests {
     let Block::Paragraph(paragraph) = &mut document.footer_blocks[0] else {
       unreachable!();
     };
-    paragraph.format.header_layout_differs_from_style = true;
+    paragraph.format.reserves_empty_story_line = true;
     let present = repeating_slot_state(&document, 0, &mut metrics);
     assert!(present.default_footer);
     let (_, body_bottom) = body_content_limits_for_page(document.page, present, 1, 0);
@@ -140837,7 +143757,7 @@ mod tests {
       unreachable!();
     };
     paragraph.base_style.font_size_pt = 11.0;
-    paragraph.format.header_layout_differs_from_style = false;
+    paragraph.format.reserves_empty_story_line = false;
     document.even_and_odd_headers = true;
     for own_header in [false, true] {
       for own_footer in [false, true] {
@@ -140863,20 +143783,14 @@ mod tests {
             ));
         }
         let section = crate::docx::ImportedSection {
-          note_reference_order: Default::default(),
-          break_kind: SectionBreakKind::NextPage,
-          discarded_carrier: None,
           section_properties: Some(properties),
           page: document.page,
-          columns: SectionColumns::default(),
-          title_page: false,
           header_blocks: vec![placeholder.clone()],
           footer_blocks: vec![placeholder.clone()],
           first_header_blocks: vec![placeholder.clone()],
           first_footer_blocks: vec![placeholder.clone()],
-          even_header_blocks: Vec::new(),
           even_footer_blocks: vec![placeholder.clone()],
-          blocks: Vec::new(),
+          ..crate::docx::default_section(Vec::new())
         };
         document.sections = vec![section.clone(), section];
         for section_index in [0, 1] {
@@ -140963,6 +143877,31 @@ mod tests {
   }
 
   #[test]
+  fn body_limits_follow_submillimeter_header_and_footer_heights() {
+    let setup = PageSetup {
+      height_pt: 792.0,
+      margin_top_pt: 36.0,
+      margin_bottom_pt: 36.0,
+      header_distance_pt: 36.0,
+      footer_distance_pt: 36.0,
+      ..Default::default()
+    };
+    for (header, footer) in [(0.05, 0.05), (1.0, 0.5), (2.5, 1.5), (4.0, 0.5)] {
+      let slots = RepeatingSlotState {
+        default_header: true,
+        default_header_height_pt: header,
+        default_footer: true,
+        default_footer_height_pt: footer,
+        ..Default::default()
+      };
+      assert_eq!(
+        body_content_limits_for_page(setup, slots, 1, 0),
+        (36.0 + header, 756.0 - footer)
+      );
+    }
+  }
+
+  #[test]
   fn body_limits_do_not_center_the_word_document_grid() {
     let setup = PageSetup {
       margin_top_pt: 72.0,
@@ -141033,7 +143972,6 @@ mod tests {
       ..Default::default()
     };
 
-    assert!((footer_slot_top(setup) - 720.0).abs() < 0.01);
     assert!((footer_content_top(setup, 12.0) - 744.0).abs() < 0.01);
     assert!((footer_content_top(setup, 20.0) - 736.0).abs() < 0.01);
     assert!((footer_content_top(setup, 48.0) - 708.0).abs() < 0.01);
@@ -141759,51 +144697,101 @@ mod tests {
     }
   }
 
+  fn table_note_paragraph(text: &str, ids: &[i64]) -> Block {
+    let style = TextStyle::default();
+    let mut inlines = vec![crate::docx::plain_text_inline(
+      text.to_owned(),
+      style.clone(),
+    )];
+    for &id in ids {
+      crate::docx::push_note_reference(
+        &mut inlines,
+        id,
+        &style,
+        Some(crate::docx::note_reference_url("footnote", id)),
+        &crate::docx::automatic_escapement::Fonts::default(),
+      );
+    }
+    let mut paragraph = crate::docx::text_paragraph(inlines, style);
+    paragraph.footnote_reference_ids = ids.to_vec();
+    paragraph.format.line_height_rule = LineHeightRule::Exact;
+    paragraph.format.line_height_pt = Some(18.0);
+    paragraph.format.widow_control = Some(false);
+    Block::paragraph(paragraph)
+  }
+
+  #[test]
+  fn legacy_cell_note_backfill_keeps_only_short_widow_controlled_paragraphs() {
+    use super::footnote_follow::tests::document;
+    for (lines, widow, first_page_lines) in [
+      (2, None, 0),
+      (2, Some(false), 1),
+      (3, Some(true), 0),
+      (3, Some(false), 2),
+      (4, Some(true), 3),
+    ] {
+      let mut doc = document();
+      doc.compatibility_mode = 11;
+      doc.page.height_pt = 72.0 + 120.0 + 18.0 * lines as f32 + 3.0;
+      doc
+        .footnotes
+        .insert(1, vec![table_note_paragraph("Note\nSecond\nThird", &[])]);
+      let mut before = table_note_paragraph("Before", &[]);
+      let Block::Paragraph(p) = &mut before else {
+        unreachable!()
+      };
+      p.format.line_height_pt = Some(120.0);
+      let text = (1..=lines)
+        .map(|n| format!("L{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+      let mut body = table_note_paragraph(&text, &[1]);
+      let Block::Paragraph(p) = &mut body else {
+        unreachable!()
+      };
+      p.format.widow_control = widow;
+      let mut table = native_percentage_autofit_table("", [1.0]);
+      table.layout = TableLayoutMode::Fixed;
+      table.column_widths_pt = vec![240.0];
+      table.preferred_width_pt = Some(240.0);
+      table.borders = None;
+      table.rows.truncate(1);
+      table.rows[0].cells[0].blocks = vec![body];
+      doc.blocks = vec![before, Block::Table(table)];
+      let result = RootFrameLayout::new(&doc, &LayoutOptions::default()).format();
+      let retained = result.pages[0]
+        .items
+        .iter()
+        .filter(|item| matches!(item, PageItem::Text(text) if text.text.starts_with('L')))
+        .count();
+      assert_eq!(retained, first_page_lines, "lines={lines}, widow={widow:?}");
+      assert_eq!(result.pages.len(), 2);
+      assert!(
+        result.pages[1]
+          .items
+          .iter()
+          .any(|item| { matches!(item, PageItem::Text(text) if text.text == "Note") })
+      );
+    }
+  }
+
+  #[test]
+  fn split_cell_rounds_the_physical_line_edge_before_baseline_translation() {
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    flow.table_cell_anchor_baseline_offset_pt = Some(9.33);
+    let bottom = 687.09 + 9.33;
+    assert!(table_cell_line_exceeds_bottom(flow, bottom, 687.05 + 9.33));
+    assert!(!table_cell_line_exceeds_bottom(flow, bottom, 687.10 + 9.33));
+  }
   #[test]
   fn split_table_keeps_each_footnote_with_its_reference_page() {
-    fn paragraph(text: &str, ids: &[i64]) -> Block {
-      let style = TextStyle::default();
-      let run = |text: String, hyperlink_url| TextRun {
-        text,
-        style: style.clone(),
-        hyperlink_url,
-        dynamic_field: None,
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        preserve_text_portion: false,
-      };
-      let mut runs = vec![run(text.into(), None)];
-      runs.extend(ids.iter().map(|id| {
-        run(
-          id.to_string(),
-          Some(format!("ooxmlsdk-pdf:footnote-reference:{id}")),
-        )
-      }));
-      Block::paragraph(Paragraph {
-        inlines: runs.iter().cloned().map(InlineItem::Text).collect(),
-        field_events: Vec::new(),
-        footnote_reference_ids: ids.to_vec(),
-        endnote_reference_ids: Vec::new(),
-        starts_after_last_rendered_page_break: false,
-        base_style: style,
-        runs,
-        format: Box::new(ParagraphFormat {
-          line_height_rule: LineHeightRule::Exact,
-          line_height_pt: Some(18.0),
-          widow_control: Some(false),
-          ..Default::default()
-        }),
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        list_label: None,
-        list_label_image: None,
-        list_label_style: TextStyle::default(),
-        list_label_hyperlink_url: None,
-        list_label_tab_stop_pt: None,
-      })
-    }
     // Native Word mode12/14 controls place early and late table references
     // with their own page notes, including two references in one split table.
     // A middle page also distinguishes per-page planning from a first/last fix.
@@ -141835,7 +144823,7 @@ mod tests {
           rows: (0..24)
             .map(|row| TableRow {
               cells: vec![TableCell {
-                blocks: vec![paragraph(
+                blocks: vec![table_note_paragraph(
                   &format!("ROW{row}"),
                   &reference_rows
                     .iter()
@@ -141859,71 +144847,33 @@ mod tests {
               }],
               height_pt: Some(18.0),
               exact_height: true,
-              repeat_header: false,
-              keep_with_next: false,
               cant_split: true,
-              cell_spacing: None,
-              grid_before: 0,
-              grid_after: 0,
-              alignment: None,
-              width_before_pt: None,
-              width_after_pt: None,
-              layout: None,
-              borders: None,
-              html_division_offset_pt: 0.0,
-              spacing_shading: None,
-              redline_color: None,
+              ..Default::default()
             })
             .collect(),
         };
-        let document = DocxDocument {
-          num_pages_excludes_cover: false,
-          toc_print_cache: None,
-          page: PageSetup {
-            width_pt: 300.0,
-            height_pt: 240.0,
-            margin_top_pt: 20.0,
-            margin_bottom_pt: 20.0,
-            margin_left_pt: 20.0,
-            margin_right_pt: 20.0,
-            ..Default::default()
-          },
-          page_background_pattern: None,
-          page_background_texture: None,
-          page_background_gradient: None,
-          line_number_style: TextStyle::default(),
-          note_separator_style: TextStyle::default(),
-          footnote_separator_stories: crate::docx::NoteSeparatorStories {
-            separator: vec![paragraph("SEPARATOR", &[])],
-            ..Default::default()
-          },
-          endnote_separator_stories: Default::default(),
-          default_tab_stop_pt: DEFAULT_TAB_STOP_PT,
-          hyphenation: Default::default(),
-          compatibility_mode: mode,
-          justify_lines_with_shrinking: false,
-          do_not_expand_shift_return: false,
-          suppress_top_spacing: false,
-          even_and_odd_headers: false,
-          split_page_break_and_paragraph_mark: false,
-          form_widgets: Vec::new(),
-          sections: Vec::new(),
-          header_blocks: Vec::new(),
-          footer_blocks: Vec::new(),
-          first_header_blocks: Vec::new(),
-          first_footer_blocks: Vec::new(),
-          footnote_blocks: Vec::new(),
-          footnotes: (0..reference_rows.len())
-            .map(|i| (i as i64 + 2, vec![paragraph(&format!("NOTE{i}"), &[])]))
-            .collect(),
-          footnote_numbering: Vec::new(),
-          footnote_positions: Vec::new(),
-          endnotes: Default::default(),
-          endnote_numbering: Vec::new(),
-          endnote_position: w::EndnotePositionValues::DocumentEnd,
-          title_page: false,
-          blocks: vec![Block::Table(table)],
+        let mut document = super::footnote_follow::tests::document();
+        document.page = PageSetup {
+          width_pt: 300.0,
+          height_pt: 240.0,
+          margin_top_pt: 20.0,
+          margin_bottom_pt: 20.0,
+          margin_left_pt: 20.0,
+          margin_right_pt: 20.0,
+          ..Default::default()
         };
+        document.compatibility_mode = mode;
+        document.footnote_separator_stories.separator =
+          vec![table_note_paragraph("SEPARATOR", &[])];
+        document.footnotes = (0..reference_rows.len())
+          .map(|i| {
+            (
+              i as i64 + 2,
+              vec![table_note_paragraph(&format!("NOTE{i}"), &[])],
+            )
+          })
+          .collect();
+        document.blocks = vec![Block::Table(table)];
         let result = RootFrameLayout::new(&document, &LayoutOptions::default()).format();
         assert!(result.pages.len() >= 3);
         for i in 0..reference_rows.len() {
@@ -142966,7 +145916,7 @@ mod tests {
         },
       };
       let mut page = empty_page(PageSetup::default(), 0);
-      push_note_separator_mark(&mut page, &mark, 42.0, 20.0, 144.0, &mut metrics);
+      push_note_separator_mark(&mut page, &mark, 42.0, (0.0, 20.0), 144.0, &mut metrics);
       let [PageItem::Rect(rule)] = page.items.as_slice() else {
         panic!("a filled separator without an additional perimeter stroke");
       };
@@ -143098,22 +146048,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
 
@@ -143192,20 +146127,8 @@ mod tests {
         }],
         height_pt: Some(304.0),
         exact_height: true,
-        repeat_header: false,
-        keep_with_next: false,
         cant_split: true,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut page = empty_page(setup, 0);
@@ -143396,7 +146319,14 @@ mod tests {
   #[test]
   fn centered_floating_table_indent_uses_its_compatibility_frame_owner() {
     for mode in [11, 15] {
-      for indent in [-20.0, 0.0, 5.4, 20.0] {
+      for (indent, padding_left, padding_right, legacy_offset) in [
+        (-20.0, 0.0, 0.0, -10.0),
+        (0.0, 0.0, 0.0, 0.0),
+        (5.4, 0.0, 0.0, 2.7),
+        (20.0, 0.0, 0.0, 10.0),
+        (0.0, 11.0, 2.5, -4.25),
+        (4.0, 2.5, 11.0, 6.25),
+      ] {
         let setup = PageSetup {
           width_pt: 612.0,
           height_pt: 300.0,
@@ -143429,7 +146359,11 @@ mod tests {
           ..Default::default()
         });
         for row in &mut table.rows {
-          row.cells[0].margins = CellMargins::zero();
+          row.cells[0].margins = CellMargins {
+            left_pt: padding_left,
+            right_pt: padding_right,
+            ..CellMargins::zero()
+          };
           row.cells[0].preferred_width_pt = Some(200.0);
           row.cells[0].preferred_width_pct = None;
         }
@@ -143451,7 +146385,7 @@ mod tests {
           .and_then(|fragment| fragment.bounds)
           .unwrap()
           .x_pt;
-        let expected = 206.0 + if mode < 15 { indent / 2.0 } else { 0.0 };
+        let expected = 206.0 + if mode < 15 { legacy_offset } else { 0.0 };
         assert!(
           (left - expected).abs() < 0.001,
           "mode={mode}, indent={indent}: {left}"
@@ -143881,10 +146815,23 @@ mod tests {
     for mode in [12, 15] {
       for width in [100.0, 320.0] {
         for bottom in [230.0, 300.0] {
-          for (wrap, contour_owned_wrap) in [
-            (ImageWrapMode::None, None),
-            (ImageWrapMode::Through, None),
-            (ImageWrapMode::None, Some(ImageWrapMode::Through)),
+          let drawing_ml = FloatingPaintOrder::drawing_ml_relative_height(1);
+          let office_art = FloatingPaintOrder::office_art_z_order(1);
+          for (paint_order, wrap, contour_owned_wrap) in [
+            (drawing_ml, ImageWrapMode::None, None),
+            (drawing_ml, ImageWrapMode::Through, None),
+            (
+              drawing_ml,
+              ImageWrapMode::None,
+              Some(ImageWrapMode::Through),
+            ),
+            (office_art, ImageWrapMode::None, None),
+            (office_art, ImageWrapMode::Tight, None),
+            (
+              office_art,
+              ImageWrapMode::None,
+              Some(ImageWrapMode::Through),
+            ),
           ] {
             for behind_text in [false, true] {
               let setup = PageSetup {
@@ -143948,7 +146895,7 @@ mod tests {
                 layout_in_cell: false,
                 layout_in_cell_forced: false,
                 allow_overlap: true,
-                paint_order: FloatingPaintOrder::drawing_ml_relative_height(1),
+                paint_order,
                 relative_width_to: None,
                 relative_width_pct: None,
                 relative_height_to: None,
@@ -143971,11 +146918,17 @@ mod tests {
               assert!(pages.is_empty());
               let clears = mode < 15
                 && width == 320.0
-                && contour_owned_wrap.unwrap_or(wrap) == ImageWrapMode::Through;
-              let advance = if clears { 80.0 } else { 0.0 };
+                && contour_owned_wrap.unwrap_or(wrap) != ImageWrapMode::None;
+              let advance = if !clears {
+                0.0
+              } else if paint_order.is_office_art() {
+                60.0
+              } else {
+                80.0
+              };
               assert!(
                 (cursor - (180.0 + advance)).abs() < 0.001,
-                "mode={mode}, width={width}, bottom={bottom}, wrap={wrap:?}, behind={behind_text}: {cursor}"
+                "{paint_order:?}, mode={mode}, width={width}, bottom={bottom}, wrap={wrap:?}, behind={behind_text}: {cursor}"
               );
               let row_tops = page
                 .frame_fragments
@@ -143989,9 +146942,14 @@ mod tests {
                 0.0
               };
               assert_eq!(row_tops.len(), 2);
+              let first_advance = if paint_order.is_office_art() {
+                0.0
+              } else {
+                paint_advance
+              };
               for (actual, expected) in row_tops
                 .iter()
-                .zip([40.0 + paint_advance, 60.0 + paint_advance])
+                .zip([40.0 + first_advance, 60.0 + paint_advance])
               {
                 assert!((actual - expected).abs() < 0.001);
               }
@@ -144134,22 +147092,7 @@ mod tests {
       cell_spacing: TableCellSpacing::Collapsed,
       rows: vec![TableRow {
         cells: vec![empty_cell(0.3), empty_cell(0.8)],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut text_metrics = TextMetrics::new();
@@ -144468,22 +147411,7 @@ mod tests {
               }
             })
             .collect(),
-          height_pt: None,
-          exact_height: false,
-          repeat_header: false,
-          keep_with_next: false,
-          cant_split: false,
-          cell_spacing: None,
-          grid_before: 0,
-          grid_after: 0,
-          alignment: None,
-          width_before_pt: None,
-          width_after_pt: None,
-          layout: None,
-          borders: None,
-          html_division_offset_pt: 0.0,
-          spacing_shading: None,
-          redline_color: None,
+          ..Default::default()
         })
         .collect(),
     }
@@ -149041,7 +151969,7 @@ mod tests {
       DEFAULT_TAB_STOP_PT,
     );
     flow.text_segmentation = TextSegmentation::TableCell;
-    for width in [0.0, 0.5, 2.0, 4.0] {
+    for width in [0.0, 0.5, 0.75, 2.0, 4.0] {
       let mut table = native_percentage_autofit_table("wrap", [50.0, 50.0]);
       table.layout = TableLayoutMode::Fixed;
       table.column_widths_pt = vec![100.0, 100.0];
@@ -149073,13 +152001,14 @@ mod tests {
         frame.bounds.height_pt, 40.0,
         "the parent's row-height owner"
       );
-      assert!((frame.wrap_bottom_extent_pt - width).abs() < 0.13);
+      assert_eq!(frame.wrap_bottom_extent_pt, width);
       let exclusion = page
         .wrap_exclusions
         .iter()
         .find(|exclusion| exclusion.owner == WrapExclusionOwner::FollowingFloatingTable)
         .expect("child wrap rectangle");
-      assert!((exclusion.bottom_pt - 112.0 - width).abs() < 0.13);
+      assert_eq!(exclusion.bottom_pt, 112.0 + width);
+      assert!(!exclusion.overlaps_vertical_span(112.0 + width, 150.0));
       let placement = table.placement.unwrap();
       assert!(floating_table_bounds_match(
         frame.wrap_bounds(),
@@ -149669,6 +152598,51 @@ mod tests {
   }
 
   #[test]
+  fn legacy_floating_autofit_refits_columns_when_text_outgrows_the_grid() {
+    let mut table = native_percentage_autofit_table("ExtraWideFirstLabel", [0.2; 5]);
+    table.preferred_width_pt = None;
+    table.column_widths_pt = vec![57.5, 71.9, 114.65, 106.1, 102.95];
+    table.placement = Some(FloatingFramePlacement::default());
+    table.align_leading_cell_content = true;
+    for row in &mut table.rows {
+      for (cell, preferred) in row.cells.iter_mut().zip([59.4, 72.0, 117.0, 108.0, 104.2]) {
+        cell.preferred_width_pt = Some(preferred);
+        cell.preferred_width_pct = None;
+      }
+    }
+    // Word modes 12 and 14 allow both 5.4 pt margins outside the body.
+    let widths = table_column_widths(&table, 5, 453.6, true, 14, false, &mut TextMetrics::new());
+    assert!(
+      (widths.iter().sum::<f32>() - 464.4).abs() < 0.001,
+      "{widths:?}"
+    );
+    assert!((widths[0] - 111.7).abs() < 0.1, "{widths:?}");
+  }
+
+  #[test]
+  fn autofit_picture_and_adjacent_word_share_the_first_minimum() {
+    let mut metrics = TextMetrics::new();
+    for (label, joined) in [
+      ("МАЗАЙ ", true),
+      ("AAAAAA AA", true),
+      (" AAAAA", false),
+      ("漢字", false),
+    ] {
+      let mut paragraph = early_admission_test_paragraph(label);
+      let word = paragraph_content_width_range(&paragraph, &mut metrics);
+      paragraph.inlines.insert(0, character_picture(138.0, 54.75));
+      let combined = paragraph_content_width_range(&paragraph, &mut metrics);
+      let expected = if joined {
+        138.0 + word.minimum_pt
+      } else {
+        138.0
+      };
+      assert!((combined.minimum_pt - expected).abs() < 0.001, "{label:?}");
+      assert!((combined.maximum_pt - word.maximum_pt - 138.0).abs() < 0.001);
+    }
+  }
+
+  #[test]
   fn empty_autofit_paragraphs_keep_body_indents_out_of_native_column_minima() {
     // Native opposite controls retain a 19.8pt first column with these
     // empty numbered/unnumbered paragraphs, including a painted 10000.
@@ -149876,6 +152850,27 @@ mod tests {
     }
     table.rows[0].cells[1].preferred_width_pt = Some(39.6);
     table
+  }
+
+  #[test]
+  fn mixed_absolute_autofit_reserves_fixed_columns_before_sharing_the_balance() {
+    let mut table = native_percentage_autofit_table("", [0.25, 0.5, 0.25]);
+    table.cell_spacing = TableCellSpacing::Separated(0.0);
+    table.borders = None;
+    for row in &mut table.rows {
+      for cell in &mut row.cells {
+        cell.preferred_width_pct = None;
+      }
+      row.cells[2] = row.cells[1].clone();
+    }
+    table.rows[0].cells[0].preferred_width_pt = Some(80.0);
+    table.rows[1].cells[0].vertical_merge_continue = true;
+    table.rows[1].cells[0].blocks.clear();
+    for saved in [90.0, 160.0] {
+      table.column_widths_pt = vec![80.0, saved, 240.0 - saved];
+      let widths = table_column_widths(&table, 3, 432.0, false, 11, false, &mut TextMetrics::new());
+      assert_eq!(widths, [80.0, 120.0, 120.0]);
+    }
   }
 
   #[test]
@@ -150481,7 +153476,7 @@ mod tests {
     widths[2] = minima[2];
     let requested = widths.iter().sum::<f32>() - preferred;
     shrink_autofit_donors(&mut widths, 0..0, &minima, &minima, requested, true);
-    snap_autofit_columns_to_twips(&mut widths, &minima, 0);
+    snap_table_columns_to_twips(&mut widths, &minima, 0);
     for (actual, expected) in widths.iter().zip([47.65, 135.9, 135.9, 142.35, 278.0]) {
       assert!((actual - expected).abs() < 0.001, "{widths:?}");
     }
@@ -152612,6 +155607,65 @@ mod tests {
   }
 
   #[test]
+  fn floating_table_row_retains_text_after_repeated_partial_line_cuts() {
+    // A 72 pt body holds four 16 pt lines. Unused space on the first
+    // four pages would otherwise consume two lines from the last page.
+    let labels: Vec<_> = (1..=19).map(|n| format!("Line{n}")).collect();
+    let mut table = native_percentage_autofit_table(&labels.join("\n"), [1.0]);
+    table.rows.truncate(1);
+    table.placement = Some(FloatingFramePlacement {
+      vertical_anchor: FrameVerticalAnchor::Margin,
+      ..Default::default()
+    });
+    table.borders = None;
+    let Block::Paragraph(paragraph) = &mut table.rows[0].cells[0].blocks[0] else {
+      unreachable!();
+    };
+    paragraph.format.line_height_rule = LineHeightRule::Exact;
+    paragraph.format.line_height_pt = Some(16.0);
+    let setup = PageSetup {
+      height_pt: 216.0,
+      ..Default::default()
+    };
+    let flow = FlowContext {
+      compatibility_mode: 11,
+      ..flow_context(
+        setup,
+        0,
+        SectionColumns::default(),
+        0,
+        0,
+        DEFAULT_TAB_STOP_PT,
+      )
+    };
+    let mut current = empty_page(setup, 0);
+    let mut pages = Vec::new();
+    layout_floating_table(
+      &table,
+      flow,
+      &mut current,
+      &mut pages,
+      &mut TextMetrics::new(),
+      72.0,
+      0.0,
+    );
+    pages.push(current);
+    materialize_pending_floating_table_follows(&mut pages);
+    assert_eq!(pages.len(), 5);
+    for (page, expected) in pages.iter().zip(labels.chunks(4)) {
+      let lines: Vec<_> = page
+        .items
+        .iter()
+        .filter_map(|item| match item {
+          PageItem::Text(text) => Some(text.text.as_str()),
+          _ => None,
+        })
+        .collect();
+      assert_eq!(lines, expected);
+    }
+  }
+
+  #[test]
   fn floating_table_row_split_retains_lines_despite_paragraph_keeps() {
     for widow_control in [None, Some(false), Some(true)] {
       for keep_lines in [false, true] {
@@ -153052,6 +156106,39 @@ mod tests {
   }
 
   #[test]
+  fn hidden_trailing_rows_keep_the_closing_border_inside_the_visible_row() {
+    let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
+    table.rows.truncate(1);
+    table.layout = TableLayoutMode::Fixed;
+    let flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    let mut metrics = TextMetrics::new();
+    for width_pt in [0.5, 1.5, 3.0] {
+      for cell in &mut table.rows[0].cells {
+        cell.borders.bottom = Some(BorderStyle {
+          width_pt,
+          ..Default::default()
+        });
+      }
+      for hidden_tail in [false, true] {
+        table.rows[0].inset_bottom_border = hidden_tail;
+        let layout =
+          TableFrameLayout::new(&table, block_area(flow), false, false, &mut metrics).unwrap();
+        let frame = layout.row_frame(&table.rows[0], 0, 80.0);
+        let extra = if hidden_tail { 0.0 } else { width_pt };
+        assert_eq!(table_bottom_border_paint_extent(&table), extra);
+        assert_eq!(frame.bottom_border_top(100.0), 100.0 + extra - width_pt);
+      }
+    }
+  }
+
+  #[test]
   fn collapsed_border_spacing_is_reserved_once_independently_of_paint_width() {
     let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
     table.layout = TableLayoutMode::Fixed;
@@ -153151,21 +156238,7 @@ mod tests {
           text_rotation_deg: None,
         }],
         height_pt: Some(0.5),
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut borderless = table.clone();
@@ -153239,22 +156312,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let second_cell = table.rows[0].cells[0].clone();
@@ -153422,22 +156480,7 @@ mod tests {
     populated.layout = TableLayoutMode::Fixed;
     populated.rows.push(TableRow {
       cells: vec![empty_cell(), empty_cell()],
-      height_pt: None,
-      exact_height: false,
-      repeat_header: false,
-      keep_with_next: false,
-      cant_split: false,
-      cell_spacing: None,
-      grid_before: 0,
-      grid_after: 0,
-      alignment: None,
-      width_before_pt: None,
-      width_after_pt: None,
-      layout: None,
-      borders: None,
-      html_division_offset_pt: 0.0,
-      spacing_shading: None,
-      redline_color: None,
+      ..Default::default()
     });
     assert_eq!(
       table_column_widths(&populated, 2, 451.0, false, 15, false, &mut text_metrics),
@@ -153569,22 +156612,8 @@ mod tests {
     fn row(cells: Vec<TableCell>) -> TableRow {
       TableRow {
         cells,
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
         grid_before: 1,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -153716,22 +156745,7 @@ mod tests {
       cell_spacing: TableCellSpacing::Collapsed,
       rows: vec![TableRow {
         cells: vec![text_cell("20"), text_cell("Second statement")],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let content_width = 432.0;
@@ -153872,22 +156886,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
 
@@ -154061,6 +157060,39 @@ mod tests {
   }
 
   #[test]
+  fn fixed_floating_percentage_scales_the_grid_above_cell_minimums() {
+    let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
+    table.layout = TableLayoutMode::Fixed;
+    table.preferred_width_pt = None;
+    table.placement = Some(FloatingFramePlacement::default());
+    for cell in table.rows.iter_mut().flat_map(|row| &mut row.cells) {
+      cell.margins.left_pt = 2.75;
+      cell.margins.right_pt = 2.75;
+      cell.preferred_width_pct = None;
+    }
+    // Word's DOC and DOCX controls use a 498.6pt body and 0.5pt rules.
+    // The asymmetric DOC grid distinguishes scaling the entire width
+    // from shrinking only the space above each 6.5pt cell minimum.
+    for (mode, fraction, grid, expected) in [
+      (11, 1.0, [279.15, 279.2], [252.05, 252.05]),
+      (14, 0.75, [279.15, 279.2], [189.05, 189.05]),
+      (15, 1.0, [279.15, 279.2], [249.05, 249.05]),
+      (11, 0.5, [125.0, 375.0], [64.65, 187.4]),
+      (11, 0.8, [125.0, 375.0], [101.45, 301.85]),
+      (11, 1.12, [125.0, 375.0], [141.15, 423.45]),
+    ] {
+      table.align_leading_cell_content = mode < 15;
+      table.preferred_width_pct = Some(fraction);
+      table.column_widths_pt = grid.to_vec();
+      assert_eq!(
+        table_column_widths(&table, 2, 498.6, true, mode, false, &mut TextMetrics::new()),
+        expected,
+        "mode={mode}, fraction={fraction}"
+      );
+    }
+  }
+
+  #[test]
   fn fixed_table_grid_expands_a_smaller_percent_preferred_width() {
     let table = Table {
       recovered_absolute_grid: false,
@@ -154142,22 +157174,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut text_metrics = TextMetrics::new();
@@ -154262,20 +157279,8 @@ mod tests {
         ],
         height_pt: Some(27.65),
         exact_height: true,
-        repeat_header: false,
-        keep_with_next: false,
         cant_split: true,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let mut text_metrics = TextMetrics::new();
@@ -154632,22 +157637,7 @@ mod tests {
       cell_spacing: TableCellSpacing::Collapsed,
       rows: vec![TableRow {
         cells: vec![cell],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let content_width = 468.0;
@@ -154794,22 +157784,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let area = BlockArea {
@@ -154921,6 +157896,51 @@ mod tests {
   }
 
   #[test]
+  fn kept_table_rows_reserve_the_following_empty_paragraph() {
+    let mut table = native_percentage_autofit_table("Kept", [1.0]);
+    for row in &mut table.rows {
+      row.keep_with_next = true;
+    }
+    let mut mark = table.rows[0].cells[0].blocks[0].clone();
+    let Block::Paragraph(paragraph) = &mut mark else {
+      unreachable!()
+    };
+    paragraph.inlines.clear();
+    let flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    let mut metrics = TextMetrics::new();
+    for broken_at in [None, Some(0), Some(1)] {
+      let mut rows = table.clone();
+      if let Some(index) = broken_at {
+        rows.rows[index].keep_with_next = false;
+      }
+      let blocks = [Block::Table(rows), mark.clone()];
+      let height = estimated_block_height(&blocks[0], flow, &mut metrics);
+      let group = keep_group_height(
+        &blocks[0],
+        BlockNeighbors::for_index(&blocks, 0),
+        flow,
+        &mut metrics,
+        false,
+      );
+      assert_eq!(
+        block_should_stay_together(&blocks[0], blocks.get(1), false),
+        broken_at.is_none()
+      );
+      assert_eq!(
+        group >= height + DEFAULT_LINE_HEIGHT_PT,
+        broken_at.is_none()
+      );
+    }
+  }
+
+  #[test]
   fn legacy_overfull_kept_table_retains_its_occupied_master() {
     let setup = PageSetup {
       height_pt: 254.0,
@@ -155008,20 +158028,7 @@ mod tests {
         }],
         height_pt: Some(12.0),
         exact_height: true,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     };
     let area = BlockArea {
@@ -155088,21 +158095,8 @@ mod tests {
           text_rotation_deg: None,
         }],
         height_pt: Some(20.0),
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
         cant_split: true,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -155488,21 +158482,7 @@ mod tests {
           text_rotation_deg: None,
         }],
         height_pt: Some(200.0),
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -155629,60 +158609,15 @@ mod tests {
       rows: vec![
         TableRow {
           cells: vec![cell(false, Some(origin_color))],
-          height_pt: None,
-          exact_height: false,
-          repeat_header: false,
-          keep_with_next: false,
-          cant_split: false,
-          cell_spacing: None,
-          grid_before: 0,
-          grid_after: 0,
-          alignment: None,
-          width_before_pt: None,
-          width_after_pt: None,
-          layout: None,
-          borders: None,
-          html_division_offset_pt: 0.0,
-          spacing_shading: None,
-          redline_color: None,
+          ..Default::default()
         },
         TableRow {
           cells: vec![cell(true, None)],
-          height_pt: None,
-          exact_height: false,
-          repeat_header: false,
-          keep_with_next: false,
-          cant_split: false,
-          cell_spacing: None,
-          grid_before: 0,
-          grid_after: 0,
-          alignment: None,
-          width_before_pt: None,
-          width_after_pt: None,
-          layout: None,
-          borders: None,
-          html_division_offset_pt: 0.0,
-          spacing_shading: None,
-          redline_color: None,
+          ..Default::default()
         },
         TableRow {
           cells: vec![cell(true, None)],
-          height_pt: None,
-          exact_height: false,
-          repeat_header: false,
-          keep_with_next: false,
-          cant_split: false,
-          cell_spacing: None,
-          grid_before: 0,
-          grid_after: 0,
-          alignment: None,
-          width_before_pt: None,
-          width_after_pt: None,
-          layout: None,
-          borders: None,
-          html_division_offset_pt: 0.0,
-          spacing_shading: None,
-          redline_color: None,
+          ..Default::default()
         },
       ],
     };
@@ -155719,20 +158654,8 @@ mod tests {
         cells: vec![cell(continue_merge)],
         height_pt: Some(height_pt),
         exact_height: true,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
         cell_spacing: spacing_pt.map(TableCellSpacing::Separated),
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -156233,6 +159156,33 @@ mod tests {
   }
 
   #[test]
+  fn text_frame_widow_count_stops_at_an_explicit_break() {
+    let mut state = TextFrameState::new();
+    for index in 1..=6 {
+      state.set_position(InlineCursor {
+        inline_index: 0,
+        text_offset: index,
+      });
+      state.finish_line(10.0, 14.0);
+      if index == 3 {
+        state.note_page_follow(1, 10.0, 0);
+      }
+    }
+    assert_eq!(
+      state.page_split_decision(false, 2, 2),
+      TextSplitDecision::Allowed
+    );
+    state.page_follows[0].explicit_end = Some(state.line_fragments[3].end);
+    assert_eq!(
+      state.page_split_decision(false, 2, 2),
+      TextSplitDecision::RebalanceWidow {
+        page_index: 0,
+        line_start: state.line_fragments[2].start,
+      }
+    );
+  }
+
+  #[test]
   fn text_frame_split_policy_rejects_a_widow_transfer_that_would_create_an_orphan() {
     let mut state = TextFrameState::new();
     for index in 0..3 {
@@ -156563,6 +159513,7 @@ mod tests {
         if shape_story {
           assert!(label.page_culling_bounds.is_none());
         } else {
+          assert_eq!(label.pdf_text_segmentation, PdfTextSegmentation::WordLine);
           let owner = label
             .page_culling_bounds
             .expect("body line owns its number");
@@ -159468,6 +162419,23 @@ mod tests {
   }
 
   #[test]
+  fn word_fit_looks_through_a_floating_picture_but_stops_at_an_inline_one() {
+    use crate::docx::{ImagePlacement, InlineImage, plain_text_inline};
+    let text = |value: &str| plain_text_inline(value.into(), TextStyle::default());
+    let mut metrics = TextMetrics::new();
+    let mut continuation = |placement| {
+      let image = InlineImage::plain(Bytes::new(), None, 75.0, 56.25, placement);
+      let items = [text("L"), InlineItem::Image(image), text("orem ipsum")];
+      cross_run_unbreakable_continuation_width(&items, 0, "L", &mut metrics)
+    };
+    let mut placement = wordprocessing_test_relative_shape_placement();
+    placement.paint_order = FloatingPaintOrder::office_art_z_order(1);
+    placement.wrap = ImageWrapMode::None;
+    assert!(continuation(ImagePlacement::Floating(placement)).is_some());
+    assert!(continuation(ImagePlacement::Inline).is_none());
+  }
+
+  #[test]
   fn cross_run_numeric_separator_breaks_follow_run_direction() {
     fn run(text: &str, direction: Option<bool>, size: f32) -> InlineItem {
       InlineItem::Text(TextRun {
@@ -160095,7 +163063,7 @@ mod tests {
     let candidate = "vel. ";
     let overflow_punctuation = WordprocessingOverflowPunctuationPolicy {
       enabled: true,
-      allow_legacy_western: false,
+      legacy_rules: None,
       enable_open_type_features: false,
       preceding_language: WordprocessingTextLanguage::Unknown,
     };
@@ -160247,6 +163215,7 @@ mod tests {
         discretionary: true,
         automatic: true,
         line_has_prefix: true,
+        trailing_marker: false,
         legacy_character_window: false,
         do_not_hyphenate_caps: false,
         justification: None,
@@ -160313,6 +163282,7 @@ mod tests {
       discretionary: true,
       automatic: true,
       line_has_prefix: true,
+      trailing_marker: false,
       legacy_character_window: true,
       do_not_hyphenate_caps: false,
       justification: None,
@@ -160384,7 +163354,7 @@ mod tests {
     };
     let policy = WordprocessingOverflowPunctuationPolicy {
       enabled: true,
-      allow_legacy_western: false,
+      legacy_rules: None,
       enable_open_type_features: false,
       preceding_language: WordprocessingTextLanguage::Unknown,
     };
@@ -160602,6 +163572,96 @@ mod tests {
     }
   }
 
+  fn first_line_with_legacy_spacing(
+    paragraph: &Paragraph,
+    mode: u16,
+    width: f32,
+    metrics: &mut TextMetrics,
+  ) -> String {
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    flow.compatibility_mode = mode;
+    flow.content_width = width;
+    let mut current = empty_page(flow.setup, 0);
+    layout_paragraph(
+      paragraph,
+      flow,
+      ParagraphLayoutTarget {
+        current: &mut current,
+        pages: &mut Vec::new(),
+        anchor_pages: None,
+        text_metrics: metrics,
+      },
+      flow.content_top_pt,
+      flow.content_top_pt,
+      0.0,
+    );
+    let mut first_y = None;
+    let mut first_line = String::new();
+    for item in &current.items {
+      if let PageItem::Text(text) = item {
+        let y = *first_y.get_or_insert(text.y_pt);
+        if (text.y_pt - y).abs() < 0.01 {
+          first_line.push_str(&text.text);
+        }
+      }
+    }
+    first_line
+  }
+
+  #[test]
+  fn binary_word_compression_measures_a_paragraph_final_western_mark_in_full() {
+    let mut metrics = TextMetrics::new();
+    for mode in [11, 12, 14] {
+      for compression in [false, true] {
+        for (pieces, terminal) in [
+          (&["n end."][..], true),
+          (&["n end. ", " "], true),
+          (&["n end", "."], true),
+          (&["n end", ". next"], false),
+          (&["n end.", " next"], false),
+          (&["n end.\nnext"], false),
+        ] {
+          let mut paragraph = early_admission_test_paragraph("");
+          let style = TextStyle {
+            font_family: Some("Arial".into()),
+            high_ansi_font_family: Some("Arial".into()),
+            font_size_pt: 11.0,
+            use_windows_font_metrics: true,
+            cjk_punctuation_compression_ratio: if compression { 1.0 } else { 0.0 },
+            ..Default::default()
+          };
+          paragraph.base_style = style.clone();
+          let InlineItem::Text(template) = paragraph.inlines.remove(0) else {
+            unreachable!()
+          };
+          paragraph.inlines = pieces
+            .iter()
+            .map(|piece| {
+              InlineItem::Text(TextRun {
+                text: (*piece).into(),
+                style: style.clone(),
+                ..template.clone()
+              })
+            })
+            .collect();
+          let first = first_line_with_legacy_spacing(&paragraph, mode, 28.5, &mut metrics);
+          assert_eq!(
+            first.contains("end."),
+            !(mode == 11 && terminal && compression),
+            "mode={mode} compression={compression} {pieces:?} first={first:?}"
+          );
+        }
+      }
+    }
+  }
+
   #[test]
   fn legacy_space_minima_follow_native_font_and_single_retry_boundaries() {
     let mut metrics = TextMetrics::new();
@@ -160642,40 +163702,7 @@ mod tests {
           unreachable!();
         };
         run.style = style;
-        let mut flow = flow_context(
-          PageSetup::default(),
-          0,
-          SectionColumns::default(),
-          0,
-          0,
-          DEFAULT_TAB_STOP_PT,
-        );
-        flow.compatibility_mode = 14;
-        flow.content_width = width;
-        let mut current = empty_page(flow.setup, 0);
-        layout_paragraph(
-          &paragraph,
-          flow,
-          ParagraphLayoutTarget {
-            current: &mut current,
-            pages: &mut Vec::new(),
-            anchor_pages: None,
-            text_metrics: &mut metrics,
-          },
-          flow.content_top_pt,
-          flow.content_top_pt,
-          0.0,
-        );
-        let mut first_y = None;
-        let mut first_line = String::new();
-        for item in &current.items {
-          if let PageItem::Text(text) = item {
-            let y = *first_y.get_or_insert(text.y_pt);
-            if (text.y_pt - y).abs() < 0.01 {
-              first_line.push_str(&text.text);
-            }
-          }
-        }
+        let first_line = first_line_with_legacy_spacing(&paragraph, 14, width, &mut metrics);
         assert_eq!(
           first_line.matches('x').count() == 16,
           full,
@@ -165368,6 +168395,65 @@ mod tests {
   }
 
   #[test]
+  fn word_2003_cuts_only_a_word_touching_the_leading_picture() {
+    let setup = PageSetup {
+      width_pt: 360.0,
+      margin_left_pt: 72.0,
+      margin_right_pt: 72.0,
+      ..Default::default()
+    };
+    let flow = FlowContext {
+      compatibility_mode: 11,
+      ..flow_context(setup, 0, SectionColumns::default(), 0, 0, 36.0)
+    };
+    let style = TextStyle {
+      font_size_pt: 12.0,
+      use_windows_font_metrics: true,
+      ..Default::default()
+    };
+    let word = "qwertyuiopqwertyuiop";
+    for separator in ["", " "] {
+      let Block::Paragraph(mut paragraph) =
+        crate::docx::simple_text_block(format!("{separator}{word}"), style.clone())
+      else {
+        unreachable!()
+      };
+      let InlineItem::Image(mut picture) = character_picture(144.0, 60.0) else {
+        unreachable!()
+      };
+      picture.picture_paint_size_pt = Some((144.0, 60.0));
+      paragraph.inlines.insert(0, InlineItem::Image(picture));
+      let mut page = empty_page(setup, 0);
+      layout_paragraph(
+        &paragraph,
+        flow,
+        ParagraphLayoutTarget {
+          current: &mut page,
+          pages: &mut Vec::new(),
+          anchor_pages: None,
+          text_metrics: &mut TextMetrics::new(),
+        },
+        72.0,
+        72.0,
+        0.0,
+      );
+      let mut text = page.items.iter().filter_map(|item| match item {
+        PageItem::Text(run) if !run.text.trim().is_empty() => Some(run),
+        _ => None,
+      });
+      let first = text.next().unwrap();
+      if separator.is_empty() {
+        assert!(first.origin_is_baseline);
+        assert!((first.y_pt - 132.0).abs() < 0.01);
+        assert_eq!(format!("{}{}", first.text, text.next().unwrap().text), word);
+      } else {
+        assert_eq!(first.text.trim(), word);
+        assert!((first.x_pt - 72.0).abs() < 0.01);
+      }
+    }
+  }
+
+  #[test]
   fn overfull_inline_picture_wraps_before_legacy_soft_break() {
     // Native 42-control width/effect/break matrix: a complete432pt frame
     // fits; 433.5pt and451.5pt frames wrap before the authored break only
@@ -166102,6 +169188,74 @@ mod tests {
   }
 
   #[test]
+  fn vml_text_frame_keeps_positioned_picf_on_its_own_text_baseline() {
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      72.0,
+    );
+    flow.text_segmentation = TextSegmentation::TableCell;
+    let style = TextStyle {
+      font_family: Some("Times New Roman".into()),
+      font_size_pt: 9.0,
+      use_windows_font_metrics: true,
+      wordprocessingml_font_slots: true,
+      ..TextStyle::default()
+    };
+    let Block::Paragraph(mut paragraph) = crate::docx::simple_text_block("X".into(), style) else {
+      unreachable!()
+    };
+    paragraph.format.word_text_frame_story = true;
+    let mut picture = character_picture(21.75, 12.0);
+    let InlineItem::Image(image) = &mut picture else {
+      unreachable!()
+    };
+    image.line_box = crate::docx::InlineImageLineBox::LegacyImageRunPosition;
+    image.inline_baseline_gap_pt = Some(-4.0);
+    image.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::WordInlinePicfBitmap;
+    paragraph.inlines.insert(0, picture);
+    let mut page = empty_page(flow.setup, 0);
+    let mut metrics = TextMetrics::new();
+    layout_paragraph(
+      &paragraph,
+      flow,
+      ParagraphLayoutTarget {
+        current: &mut page,
+        pages: &mut Vec::new(),
+        anchor_pages: None,
+        text_metrics: &mut metrics,
+      },
+      109.567,
+      109.567,
+      0.0,
+    );
+    let baseline = page
+      .items
+      .iter()
+      .find_map(|item| match item {
+        PageItem::Text(text) if text.origin_is_baseline => Some(text.y_pt),
+        _ => None,
+      })
+      .unwrap();
+    detach_nested_inline_baseline_participants(&mut page.items);
+    let image = page
+      .items
+      .into_iter()
+      .find_map(|item| match item {
+        PageItem::Image(image) => Some(image),
+        _ => None,
+      })
+      .unwrap();
+    assert!(!image.inline_baseline_participant);
+    assert!((image.y_pt + 8.0 - baseline).abs() < 0.001);
+    let bounds = into_common_image_item(image).bounds;
+    assert!((bounds.origin.y.0 - 109.9).abs() < 0.001);
+  }
+
+  #[test]
   fn native_legacy_picture_lines_union_ascent_descent_and_font_spacing() {
     // Native Word 36 isolated object controls: same 35.25pt preview, 10/24pt
     // Calibri, 1/6/15pt below-baseline displacement, 100/115/150% spacing,
@@ -166616,6 +169770,7 @@ mod tests {
         diagram_text_frame: None,
         text_warp: None,
         vml_group_flow_frame: None,
+        office_art_extrusion: None,
         vml_text_fit_shape: false,
         vml_text_fit_path: false,
         vml_text_path_source: None,
@@ -167705,6 +170860,17 @@ mod tests {
     ));
 
     paragraph.format.snap_to_grid = Some(false);
+    let mut horizontal = body_flow;
+    horizontal.content_width = 453.5;
+    horizontal.columns.character_pitch_pt = Some(9.0);
+    let width =
+      |p: &crate::docx::Paragraph, flow| paragraph_content_width_for_flow(p, flow, 56.7, 8.5);
+    assert_eq!(width(&paragraph, horizontal), 450.0 - 56.7 - 8.5);
+    paragraph.format.adjust_right_indent = Some(false);
+    assert_eq!(width(&paragraph, horizontal), 453.5 - 56.7 - 8.5);
+    paragraph.format.adjust_right_indent = None;
+    horizontal.text_segmentation = TextSegmentation::TableCell;
+    assert_eq!(width(&paragraph, horizontal), 453.5 - 56.7 - 8.5);
     assert_eq!(
       inline_object_line_metrics_for_flow(58.1, &paragraph, body_flow),
       DocumentGridLineMetrics {
@@ -167919,6 +171085,7 @@ mod tests {
         diagram_text_frame: None,
         text_warp: None,
         vml_group_flow_frame: None,
+        office_art_extrusion: None,
         vml_text_fit_shape: false,
         vml_text_fit_path: false,
         vml_text_path_source: None,
@@ -168865,6 +172032,78 @@ mod tests {
   }
 
   #[test]
+  fn decimal_tabs_respect_the_paragraph_and_frame_edges_to_one_twip() {
+    let style = TextStyle {
+      font_family: Some("Liberation Serif".into()),
+      font_size_pt: 12.0,
+      use_windows_font_metrics: true,
+      wordprocessingml_font_slots: true,
+      ..Default::default()
+    };
+    let Block::Paragraph(mut paragraph) =
+      crate::docx::simple_text_block("Q\t.decimal alignment".to_owned(), style)
+    else {
+      panic!()
+    };
+    paragraph.format.indent_right_pt = 288.0;
+    let mut metrics = TextMetrics::new();
+    // Native Word PDF positions relative to the left margin. With a 468pt
+    // frame the right indent leaves 180pt before the paragraph edge.
+    for (mode, stop, expected) in [
+      (11, 179.95, 88.10),
+      (11, 180.0, 180.05),
+      (14, 400.0, 400.06),
+      (15, 179.95, 88.10),
+      (15, 180.0, 180.05),
+      (15, 468.0, 376.15),
+      (15, 468.05, 88.10),
+    ] {
+      paragraph.format.tab_stops = vec![TabStop {
+        position_pt: stop,
+        alignment: TabStopAlignment::Decimal(Default::default()),
+        leader: TabLeader::None,
+      }];
+      let flow = FlowContext {
+        compatibility_mode: mode,
+        content_width: 468.0,
+        ..flow_context(
+          PageSetup::default(),
+          0,
+          SectionColumns::default(),
+          0,
+          0,
+          DEFAULT_TAB_STOP_PT,
+        )
+      };
+      let mut page = empty_page(flow.setup, 0);
+      layout_paragraph(
+        &paragraph,
+        flow,
+        ParagraphLayoutTarget {
+          current: &mut page,
+          pages: &mut Vec::new(),
+          anchor_pages: None,
+          text_metrics: &mut metrics,
+        },
+        flow.content_top_pt,
+        flow.content_top_pt,
+        0.0,
+      );
+      let x = page
+        .items
+        .iter()
+        .find_map(|item| match item {
+          PageItem::Text(text) if text.text.starts_with('.') => {
+            Some(text.x_pt - flow.content_left_pt)
+          }
+          _ => None,
+        })
+        .expect("aligned decimal separator");
+      assert!((x - expected).abs() < 0.3, "mode={mode} stop={stop} x={x}");
+    }
+  }
+
+  #[test]
   fn decimal_tabs_align_native_numeric_boundaries_across_character_runs() {
     let symbols = crate::localization::OfficeNumberSeparators::default();
     let mut metrics = TextMetrics::new();
@@ -168926,7 +172165,7 @@ mod tests {
           style: base.style.clone(),
           item_start_index: 0,
           field_result_tab: false,
-          legacy_margin_span: false,
+          margin: TabMargin::Line,
           paragraph_bidi: false,
         });
         apply_pending_aligned_tab_in_context(
@@ -169217,7 +172456,7 @@ mod tests {
               style: base.style.clone(),
               item_start_index: 0,
               field_result_tab: false,
-              legacy_margin_span: false,
+              margin: TabMargin::Line,
               paragraph_bidi: bidi,
             });
             apply_pending_aligned_tab_in_context(
@@ -170301,7 +173540,7 @@ mod tests {
         style: TextStyle::default(),
         item_start_index: 0,
         field_result_tab: false,
-        legacy_margin_span: false,
+        margin: TabMargin::Line,
         paragraph_bidi: true,
       });
       apply_pending_aligned_tab(&mut page, &mut tab, &mut metrics, 20.0, 0.0, 300.0);

@@ -31,6 +31,9 @@ pub struct VmlPathProjection {
   sampler: Arc<VmlPathSampler>,
   scale: f64,
   origin: Point,
+  row_offset_pt: f64,
+  extend_ends: bool,
+  stretch_along_path: bool,
 }
 
 impl VmlPathSource {
@@ -46,6 +49,9 @@ impl VmlPathSource {
     let scale = (width / Down(20.0)) / Down(65536.0);
     Some(VmlPathProjection {
       sampler: Arc::new(sampler),
+      row_offset_pt: 0.0,
+      extend_ends: false,
+      stretch_along_path: false,
       scale: scale.0,
       origin: Point::new(
         origin.x - (Down(f64::from(self.origin[0])) * sx * scale).0,
@@ -56,6 +62,19 @@ impl VmlPathSource {
 }
 
 impl VmlPathProjection {
+  pub(crate) fn length_pt(&self) -> f64 {
+    self.sampler.length() * self.scale
+  }
+
+  pub(crate) fn for_row(&self, offset_pt: f32, best_fit: bool, stretch: bool) -> Self {
+    Self {
+      row_offset_pt: f64::from(offset_pt),
+      extend_ends: !best_fit,
+      stretch_along_path: stretch && !best_fit,
+      ..self.clone()
+    }
+  }
+
   pub fn translate(&mut self, dx: f32, dy: f32) {
     self.origin += Vec2::new(f64::from(dx), f64::from(dy));
   }
@@ -73,18 +92,30 @@ impl VmlPathProjection {
     if advance_width <= f64::EPSILON {
       return None;
     }
+    let centerline_y = centerline_y - self.row_offset_pt;
     let position = (Down(ink_center_x) - Down(start_x)) / Down(advance_width);
-    let (center, tangent) = self.sampler.sample(position.0)?;
+    let (center, tangent) = if self.extend_ends {
+      self.sampler.sample_extended(position.0)?
+    } else {
+      self.sampler.sample(position.0)?
+    };
     let scale = (self.sampler.length * Down(self.scale)) / Down(advance_width);
     let x = (Down(tangent.x) * scale).0;
     let y = (Down(tangent.y) * scale).0;
+    // msoalignTextStretch fills the path without scaling the authored em
+    // in the normal direction. BestFit scales the complete glyph instead.
+    let (nx, ny) = if self.stretch_along_path {
+      (-tangent.y, tangent.x)
+    } else {
+      (-y, x)
+    };
     Some(Affine::new([
       x,
       y,
-      -y,
-      x,
-      self.origin.x + center.x * self.scale - x * ink_center_x + y * centerline_y,
-      self.origin.y + center.y * self.scale - y * ink_center_x - x * centerline_y,
+      nx,
+      ny,
+      self.origin.x + center.x * self.scale - x * ink_center_x - nx * centerline_y,
+      self.origin.y + center.y * self.scale - y * ink_center_x - ny * centerline_y,
     ]))
   }
 }
@@ -246,10 +277,16 @@ impl VmlPathSampler {
   }
 
   pub fn sample(&self, position: f64) -> Option<(Point, Vec2)> {
+    self.sample_extended(position.clamp(0.0, 1.0))
+  }
+
+  // At a fixed em, a centered row may exceed its arc. Word continues the
+  // first or last cubic using the endpoint interval's rate of change.
+  fn sample_extended(&self, position: f64) -> Option<(Point, Vec2)> {
     if !position.is_finite() {
       return None;
     }
-    let u = Down(position.clamp(0.0, 1.0)) * Down((self.lookup.len() - 1) as f64);
+    let u = Down(position) * Down((self.lookup.len() - 1) as f64);
     let index = (u.0 as usize).min(self.lookup.len() - 2);
     let fraction = u - Down(index as f64);
     let (first, a) = self.lookup[index];

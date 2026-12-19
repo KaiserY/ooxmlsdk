@@ -1,3 +1,4 @@
+//! Older versions place notes at the bottom of the referencing column.
 //! Word 2013 page footnotes have their own balanced column frame.
 //!
 //! The first reference on a page supplies its automatic column geometry;
@@ -7,8 +8,11 @@
 
 use super::*;
 
+pub(super) mod legacy;
+
 #[derive(Debug)]
 pub(super) struct Plan {
+  body_column: Option<(usize, usize)>,
   ids: Vec<i64>,
   pub height_pt: f32,
   items: Vec<PageItem>,
@@ -94,6 +98,7 @@ pub(super) fn prepare(
     all_ids(page, &pending),
     columns(document, page, flow),
     flow,
+    None,
     metrics,
   );
 }
@@ -113,7 +118,16 @@ pub(super) fn commit(
     .prepared_column_footnotes
     .take()
     .filter(|plan| plan.ids == ids)
-    .or_else(|| build(document, ids, columns(document, page, flow), flow, metrics));
+    .or_else(|| {
+      build(
+        document,
+        ids,
+        columns(document, page, flow),
+        flow,
+        None,
+        metrics,
+      )
+    });
   let Some(plan) = plan else { return false };
   page.footnote_column_owner.get_or_insert(flow.section_index);
   page.footnote_reserved_height_pt = plan.height_pt;
@@ -217,6 +231,7 @@ fn build(
   ids: Vec<i64>,
   columns: SectionColumns,
   flow: FlowContext,
+  body_column: Option<(usize, usize)>,
   metrics: &mut TextMetrics,
 ) -> Option<Rc<Plan>> {
   let measured = trial(
@@ -236,17 +251,19 @@ fn build(
   let mut lower = 0.0;
   let mut upper = measured.height_pt;
   let mut best = measured;
-  for _ in 0..32 {
-    let middle = lower + (upper - lower) * 0.5;
-    if middle <= lower || middle >= upper {
-      break;
-    }
-    let candidate = trial(document, &ids, columns, flow, middle, metrics);
-    if candidate.fits {
-      upper = candidate.height_pt.min(middle);
-      best = candidate;
-    } else {
-      lower = middle;
+  if columns.count > 1 {
+    for _ in 0..32 {
+      let middle = lower + (upper - lower) * 0.5;
+      if middle <= lower || middle >= upper {
+        break;
+      }
+      let candidate = trial(document, &ids, columns, flow, middle, metrics);
+      if candidate.fits {
+        upper = candidate.height_pt.min(middle);
+        best = candidate;
+      } else {
+        lower = middle;
+      }
     }
   }
   let separator_height = footnote_separator_layout_height(document, flow, metrics);
@@ -319,6 +336,7 @@ fn build(
       influence
     }));
   Some(Rc::new(Plan {
+    body_column,
     ids,
     height_pt: height,
     items: separator.items,
@@ -330,47 +348,59 @@ fn build(
 pub(super) fn materialize(document: &DocxDocument, pages: &mut [Page], metrics: &mut TextMetrics) {
   for (index, page) in pages.iter_mut().enumerate() {
     page.prepared_column_footnotes = None;
-    let Some(plan) = page.footnote_column_plans.last().cloned() else {
+    if page.footnote_column_plans.is_empty() {
       continue;
-    };
+    }
     let slots = repeating_slot_state(document, page.section_index, metrics);
     let (_, bottom) =
       body_content_limits_for_page(page.setup, slots, index + 1, page.section_page_index);
-    let top = bottom - plan.height_pt;
-    let offset = page.items.len();
-    for mut item in plan.items.clone() {
-      shift_page_item_y(&mut item, top);
-      page.items.push(item);
+    let plans = std::mem::take(&mut page.footnote_column_plans);
+    let mut latest = Vec::new();
+    for plan in plans.into_iter().rev() {
+      if !latest
+        .iter()
+        .any(|later: &Rc<Plan>| later.body_column == plan.body_column)
+      {
+        latest.push(plan);
+      }
     }
-    page.footnote_item_indices.extend(offset..page.items.len());
-    page
-      .frame_fragments
-      .extend(plan.fragments.iter().cloned().map(|fragment| {
-        let mut fragment = translate_frame_fragment(fragment, 0.0, top);
-        fragment.item_start += offset;
-        fragment.item_end += offset;
-        if fragment.kind == FrameFragmentKind::ParagraphLine {
-          fragment.kind = FrameFragmentKind::NoteLine;
-        }
-        fragment
-      }));
-    page
-      .frame_influences
-      .extend(plan.influences.iter().cloned().map(|mut influence| {
-        influence.item_start += offset;
-        influence.item_end += offset;
-        influence.bounds = influence
-          .bounds
-          .map(|bounds| translate_frame_bounds(bounds, 0.0, top));
-        influence
-      }));
-    page.footnote_area_top_pt = Some(top);
-    page.footnote_flow_bottom_pt = Some(bottom);
-    // All body checkpoint replay is complete before materialization. Earlier
-    // immutable revisions are no longer needed by the returned page.
-    page.footnote_column_plans.clear();
-    page.prepared_column_footnotes = None;
+    for plan in latest.into_iter().rev() {
+      paint(page, &plan, bottom);
+    }
   }
+}
+
+fn paint(page: &mut Page, plan: &Plan, bottom: f32) {
+  let top = bottom - plan.height_pt;
+  let offset = page.items.len();
+  for mut item in plan.items.clone() {
+    shift_page_item_y(&mut item, top);
+    page.items.push(item);
+  }
+  page.footnote_item_indices.extend(offset..page.items.len());
+  page
+    .frame_fragments
+    .extend(plan.fragments.iter().cloned().map(|fragment| {
+      let mut fragment = translate_frame_fragment(fragment, 0.0, top);
+      fragment.item_start += offset;
+      fragment.item_end += offset;
+      if fragment.kind == FrameFragmentKind::ParagraphLine {
+        fragment.kind = FrameFragmentKind::NoteLine;
+      }
+      fragment
+    }));
+  page
+    .frame_influences
+    .extend(plan.influences.iter().cloned().map(|mut influence| {
+      influence.item_start += offset;
+      influence.item_end += offset;
+      influence.bounds = influence
+        .bounds
+        .map(|bounds| translate_frame_bounds(bounds, 0.0, top));
+      influence
+    }));
+  page.footnote_area_top_pt = Some(page.footnote_area_top_pt.map_or(top, |old| old.min(top)));
+  page.footnote_flow_bottom_pt = Some(bottom);
 }
 
 #[cfg(test)]
@@ -380,25 +410,104 @@ mod tests {
 
   fn section(page: PageSetup, count: usize, gap_pt: f32) -> crate::docx::ImportedSection {
     crate::docx::ImportedSection {
-      note_reference_order: Default::default(),
       break_kind: SectionBreakKind::Continuous,
-      discarded_carrier: None,
-      section_properties: None,
       page,
       columns: SectionColumns {
         count,
         gap_pt,
         ..Default::default()
       },
-      title_page: false,
-      header_blocks: Vec::new(),
-      footer_blocks: Vec::new(),
-      first_header_blocks: Vec::new(),
-      first_footer_blocks: Vec::new(),
-      even_header_blocks: Vec::new(),
-      even_footer_blocks: Vec::new(),
-      blocks: Vec::new(),
+      ..crate::docx::default_section(Vec::new())
     }
+  }
+
+  #[test]
+  fn legacy_footnote_columns_follow_callouts_across_columns_and_pages() {
+    let mut document = document();
+    document.compatibility_mode = 11;
+    let mut body = section(document.page, 2, 18.0);
+    body.columns.unbalanced = true;
+    let mut block = paragraph("", false, false);
+    let Block::Paragraph(p) = &mut block else {
+      unreachable!()
+    };
+    let mut run = p.runs.remove(0);
+    p.inlines.clear();
+    for id in 1..=3 {
+      document
+        .footnotes
+        .insert(id, vec![paragraph(&format!("N{id}"), false, false)]);
+      if id == 2 {
+        p.inlines.push(InlineItem::ColumnBreak);
+      } else if id == 3 {
+        p.inlines.push(InlineItem::PageBreak);
+      }
+      run.text = format!("B{id}");
+      run.hyperlink_url = Some(format!("ooxmlsdk-pdf:footnote-reference:{id}"));
+      p.runs.push(run.clone());
+      p.inlines.push(InlineItem::Text(run.clone()));
+      p.footnote_reference_ids.push(id);
+    }
+    body.blocks.push(block);
+    document.blocks = body.blocks.clone();
+    document.sections.push(body);
+    let layout = RootFrameLayout::new(&document, &LayoutOptions::default()).format();
+    assert_eq!(layout.pages.len(), 2);
+    for (page, expected) in layout
+      .pages
+      .iter()
+      .zip([vec![("N1", 36.), ("N2", 189.)], vec![("N3", 36.)]])
+    {
+      let mut notes = Vec::new();
+      let mut separators = 0;
+      for item in &page.items {
+        if let PageItem::Text(text) = item {
+          if text.text.starts_with('N') {
+            notes.push((text.text.as_str(), text.x_pt));
+          } else if text.text == "SEP" {
+            separators += 1;
+          }
+        }
+      }
+      assert_eq!(notes, expected);
+      assert_eq!(separators, notes.len());
+    }
+  }
+
+  #[test]
+  fn legacy_footnote_columns_keep_a_displaced_reference_with_its_note() {
+    let mut document = document();
+    document.compatibility_mode = 14;
+    let mut body = section(document.page, 2, 18.0);
+    body.columns.unbalanced = true;
+    body.blocks = vec![paragraph("prefix", false, false); 10];
+    let mut reference = paragraph("callout", false, false);
+    let Block::Paragraph(p) = &mut reference else {
+      unreachable!()
+    };
+    p.runs[0].hyperlink_url = Some("ooxmlsdk-pdf:footnote-reference:1".into());
+    p.inlines[0] = InlineItem::Text(p.runs[0].clone());
+    p.footnote_reference_ids.push(1);
+    body.blocks.push(reference);
+    document
+      .footnotes
+      .insert(1, vec![paragraph("note", false, false)]);
+    document.blocks = body.blocks.clone();
+    document.sections.push(body);
+    let layout = RootFrameLayout::new(&document, &LayoutOptions::default()).format();
+    assert_eq!(layout.pages.len(), 1);
+    let positions = layout.pages[0]
+      .items
+      .iter()
+      .filter_map(|item| match item {
+        PageItem::Text(text) if text.text != "prefix" => Some((text.text.as_str(), text.x_pt)),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      positions,
+      [("callout", 189.), ("SEP", 189.), ("note", 189.)]
+    );
   }
 
   #[test]

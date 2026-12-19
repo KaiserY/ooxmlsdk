@@ -1,20 +1,139 @@
 use super::*;
 use crate::docx::{ImagePlacement, Paragraph};
 
+fn page_text_frame(
+  shape: &InlineShape,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+) -> bool {
+  placement.paint_order.is_office_art()
+    && shape.word_text_frame
+    && placement.alignment_extent.is_none()
+    && shape.rotation_deg == 0.0
+    && !flow.inside_paragraph_frame
+    && (flow.text_segmentation == TextSegmentation::Body
+      || flow.text_segmentation.is_repeating_slot())
+}
+
+/// An anchor-only line has no glyphs to align later. Its character reference
+/// is the insertion point of the paragraph mark, even for a non-wrapping box.
+pub(super) fn character_x(
+  shape: &InlineShape,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+  paragraph: &Paragraph,
+  frame: TextFrame,
+  cursor: f32,
+) -> f32 {
+  if placement.horizontal_relative_to != HorizontalImageReference::Character
+    || !page_text_frame(shape, placement, flow)
+    || paragraph.list_label.is_some()
+    || floating_anchor_has_following_line_participant(&paragraph.inlines, 0)
+  {
+    return cursor;
+  }
+  match effective_paragraph_alignment(paragraph) {
+    ParagraphAlignment::Center => (frame.first_line_left + frame.default_line_right) * 0.5,
+    ParagraphAlignment::Right => frame.default_line_right,
+    _ => cursor,
+  }
+}
+
+/// Word moves a wrapping OfficeArt text frame inside the physical page in
+/// whole display pixels. Each edge keeps the phase of its own SPA coordinate,
+/// even when the positioning reference is a paragraph or a margin.
+pub(super) fn capture_text_frame(
+  shape: &InlineShape,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+  position: (f32, f32),
+  size: (f32, f32),
+) -> (f32, f32) {
+  if !page_text_frame(shape, placement, flow)
+    || shape.contour_owned_wrap.unwrap_or(placement.wrap) == ImageWrapMode::None
+  {
+    return position;
+  }
+  let (x, y) = position;
+  let (width, height) = size;
+  // Aligned DOC textboxes arrive as a complete device enclosure. Its
+  // edges already include the pen and the cached SPA pixel phase.
+  if (placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some())
+    && flow.compatibility_mode < 15
+    && super::super::vml_textbox_frame_outsets(shape).is_some()
+  {
+    return (
+      x.min(flow.setup.width_pt - width).max(0.0),
+      y.min(flow.setup.height_pt - height).max(0.0),
+    );
+  }
+  // Even a hairline occupies one display pixel for placement. An absent
+  // outline lets the text frame reach the page edge.
+  let inset = shape.stroke.map_or(0.0, |pen| {
+    pen.width_pt.max(units::POINTS_PER_CSS_PIXEL) * 0.5
+  });
+  (
+    capture_axis(
+      x,
+      placement.horizontal_offset_pt,
+      width,
+      flow.setup.width_pt,
+      inset,
+    ),
+    capture_axis(
+      y,
+      placement.vertical_offset_pt,
+      height,
+      flow.setup.height_pt,
+      inset,
+    ),
+  )
+}
+
+fn capture_axis(origin: f32, offset: f32, length: f32, page: f32, inset: f32) -> f32 {
+  // Work in twips so an edge exactly on the pen limit stays on that pixel.
+  let gap = |edge: f32| {
+    const STEP: f32 = units::TWIPS_PER_POINT * units::POINTS_PER_CSS_PIXEL;
+    let phase = (edge * units::TWIPS_PER_POINT).round().rem_euclid(STEP);
+    let steps = ((inset * units::TWIPS_PER_POINT - phase) / STEP).ceil();
+    units::twips_to_points(phase + steps * STEP)
+  };
+  // An oversized frame keeps its near edge on the page.
+  origin
+    .min(page - length - gap(-offset - length))
+    .max(gap(offset))
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Offset {
   x_pt: f32,
   y_pt: f32,
   first_line_y_pt: f32,
+  wrap_bottom_pt: f32,
+  clear_mark: bool,
 }
 
 fn applies(shape: &InlineShape, placement: FloatingImagePlacement, flow: FlowContext) -> bool {
-  flow.compatibility_mode < 15
-    && flow.text_segmentation == TextSegmentation::Body
-    && !flow.inside_paragraph_frame
-    && shape.wordprocessing_shape_host
+  if flow.compatibility_mode >= 15
+    || flow.text_segmentation != TextSegmentation::Body
+    || flow.inside_paragraph_frame
+    || placement.alignment_extent.is_some()
+  {
+    return false;
+  }
+  if placement.paint_order.is_office_art() {
+    // Binary Word uses the first free column position for a textbox even
+    // when that textbox also wraps. Only earlier anchors own this offset.
+    return shape.word_text_frame
+      && matches!(
+        placement.horizontal_relative_to,
+        HorizontalImageReference::Column | HorizontalImageReference::Character
+      )
+      && placement.horizontal_alignment.is_none()
+      && placement.horizontal_offset_pct.is_none();
+  }
+  shape.wordprocessing_shape_host
     && placement.paint_order.is_drawing_ml()
-    && placement.alignment_extent.is_none()
     && placement.wrap == ImageWrapMode::None
     && (placement.horizontal_relative_to == HorizontalImageReference::Column
       || matches!(
@@ -24,6 +143,34 @@ fn applies(shape: &InlineShape, placement: FloatingImagePlacement, flow: FlowCon
 }
 
 impl Offset {
+  /// Word fixes a column-relative drawing before laying out the empty
+  /// paragraph mark. If its own wrap reaches that paragraph (including
+  /// lower spacing), the mark clears the earlier wrap that set the origin.
+  pub(super) fn note_wrap(
+    &mut self,
+    placement: FloatingImagePlacement,
+    exclusion: &WrapExclusion,
+    y: f32,
+    line_height: f32,
+    after: f32,
+  ) {
+    let bottom = y + line_height + after;
+    self.clear_mark |= matches!(
+      placement.horizontal_relative_to,
+      HorizontalImageReference::Column | HorizontalImageReference::Character
+    ) && self.wrap_bottom_pt > y
+      && self.wrap_bottom_pt < bottom
+      && exclusion.overlaps_vertical_span(y, bottom);
+  }
+
+  pub(super) fn mark_top(self, y: f32) -> f32 {
+    if self.clear_mark {
+      self.wrap_bottom_pt.max(y)
+    } else {
+      y
+    }
+  }
+
   pub(super) fn position(
     self,
     shape: &InlineShape,
@@ -73,8 +220,8 @@ pub(super) fn paragraph_offset(
   {
     return Offset::default();
   }
-  // Word <=2010 adds the first real line's fly base to no-wrap WPS anchors.
-  // Wrapping siblings still use their original base, avoiding self feedback.
+  // Word <=2010 adds the first real line's fly base to no-wrap WPS anchors
+  // and column-relative binary textboxes. Resolve it before placing either.
   // See Writer CalcBaseOfstForFly/GetTopForObjPos and native mode11/12/14/15
   // controls. Reuse the complete pre-registered wraps once per paragraph.
   let exclusions = prior_exclusions
@@ -98,7 +245,7 @@ pub(super) fn paragraph_offset(
     base_right,
     &exclusions,
   );
-  let (left, _) = line_bounds_for_band(
+  let (left, right) = line_bounds_for_band(
     base_left,
     base_right,
     WrapLineBand::full(y, frame.base_line_height),
@@ -107,13 +254,32 @@ pub(super) fn paragraph_offset(
   // A purely vertical dummy-line clearance does not change the fly base.
   // Native full-width-only controls keep both offsets zero. An ordinary
   // paragraph indent alone likewise is not an offset caused by wrapping.
-  if left <= base_left + LAYOUT_EPSILON_PT {
+  if left <= base_left + LAYOUT_EPSILON_PT && right >= base_right - LAYOUT_EPSILON_PT {
     return Offset::default();
   }
+  // Only an exclusion that leaves a start to its right can displace a
+  // subsequent anchor mark. A shape covering the right margin only limits
+  // the end of the line. Keep the original line width for sizing the boxes.
+  let wrap_bottom_pt = exclusions
+    .iter()
+    .filter(|exclusion| {
+      exclusion.right_pt < base_right
+        && ((exclusion.right_pt - left).abs() <= LAYOUT_EPSILON_PT
+          || (exclusion.left_pt - right).abs() <= LAYOUT_EPSILON_PT)
+        && exclusion.overlaps_vertical_span(y, y + frame.base_line_height)
+    })
+    .map(|exclusion| exclusion.bottom_pt)
+    .fold(f32::NEG_INFINITY, f32::max);
   Offset {
     x_pt: left - flow.content_left_pt,
-    y_pt: y - line_y,
+    y_pt: if left > base_left + LAYOUT_EPSILON_PT {
+      y - line_y
+    } else {
+      0.0
+    },
     first_line_y_pt: y,
+    wrap_bottom_pt,
+    clear_mark: false,
   }
 }
 
@@ -230,6 +396,20 @@ mod tests {
           );
         }
       }
+    }
+  }
+
+  #[test]
+  fn wrapping_text_frame_preserves_each_edge_phase_and_half_pen() {
+    for (offset, length, inset, expected) in [
+      (-7.85, 144.6, 0.375, 0.4),
+      (-7.85, 144.6, 0.5, 1.15),
+      (-7.5, 144.6, 0.0, 0.0),
+      (450.65, 144.6, 0.375, 449.7),
+      (92.5, 600.0, 0.375, 1.0),
+    ] {
+      let actual = capture_axis(offset, offset, length, 595.3, inset);
+      assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
     }
   }
 

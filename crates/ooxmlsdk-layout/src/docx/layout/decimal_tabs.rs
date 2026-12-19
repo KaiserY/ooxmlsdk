@@ -80,7 +80,7 @@ pub(super) fn settle_implicit(
   if paragraph.format.bidi {
     // Retain the virtual boundary until the completed line reflects its
     // independently ordered tab spans around the paragraph's logical axis.
-    state.bidi_tab_starts.push(line.item_start);
+    state.line_segment_starts.push(line.item_start);
   }
   let first_right = state
     .first_line_alignment_right
@@ -112,7 +112,7 @@ pub(super) fn settle_implicit(
     style: paragraph.base_style.clone(),
     item_start_index: line.item_start,
     field_result_tab: false,
-    legacy_margin_span: false,
+    margin: super::TabMargin::Line,
     paragraph_bidi: paragraph.format.bidi,
   });
   apply_pending_aligned_tab_in_context(

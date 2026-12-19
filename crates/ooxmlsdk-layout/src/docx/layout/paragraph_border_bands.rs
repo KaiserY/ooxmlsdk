@@ -22,7 +22,17 @@ impl Bands {
         return None;
       }
       if border.compound {
-        let widths = super::super::border_bands::device_widths(border)?;
+        let mut widths = super::super::border_bands::device_widths(border)?;
+        // The asymmetric small-gap pens keep the same physical order
+        // on both sides. The trailing painter walks from the far edge.
+        if trailing
+          && matches!(
+            border.compound_pattern,
+            BorderCompoundPattern::ThinThickSmallGap | BorderCompoundPattern::ThickThinSmallGap
+          )
+        {
+          widths.swap(0, 2);
+        }
         return Some(Self {
           widths,
           colors: std::array::from_fn(|i| (i % 2 == 0 && widths[i] > 0).then_some(border.color)),
@@ -73,6 +83,8 @@ fn ordinary_border(border: BorderStyle) -> bool {
       border.compound_pattern,
       BorderCompoundPattern::Equal
         | BorderCompoundPattern::Double
+        | BorderCompoundPattern::ThinThickSmallGap
+        | BorderCompoundPattern::ThickThinSmallGap
         | BorderCompoundPattern::ThinThickThinMediumGap
     ))
     && paragraph_border_device::solid(BorderStyle {
@@ -103,6 +115,49 @@ impl Painter<'_> {
       height_pt: height,
       paint: ShadingPaint::Solid(color),
     }));
+  }
+
+  fn pattern(
+    &mut self,
+    (left, split, right): (i64, i64, i64),
+    (top, bottom): (i64, i64),
+    border: BorderStyle,
+  ) {
+    for (start, end) in [(left, split), (split, right)] {
+      if end <= start {
+        continue;
+      }
+      let (x, y, width, height) =
+        self
+          .device
+          .map_device_rectangle((start, top, end - start, bottom - top));
+      if border.dash_pattern == BorderDashPattern::FineDashed
+        && let Some(axis) = WordTableDeviceAxis::new(self.page.setup.width_pt)
+      {
+        push_horizontal_fine_dash_tiles(
+          self.page,
+          axis,
+          start as f64,
+          end as f64,
+          y,
+          word_table_fine_dash_pattern(border.width_pt),
+          border.color,
+        );
+      } else {
+        let center = y + height / 2.0;
+        push_styled_line(
+          self.page,
+          x,
+          center,
+          x + width,
+          center,
+          BorderStyle {
+            width_pt: height,
+            ..border
+          },
+        );
+      }
+    }
   }
 
   fn horizontal(&mut self, bands: Bands, bounds: (i64, i64, i64, i64), trailing: bool) {
@@ -190,7 +245,51 @@ pub(super) fn paint(
   frame: (f32, f32, f32, f32),
   borders: ParagraphBordersModel,
 ) -> bool {
-  let sources = [borders.top, borders.right, borders.bottom, borders.left];
+  paint_frame(page, frame, borders, Reference::Paragraph)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reference {
+  Paragraph,
+  Picture,
+  Page,
+}
+
+fn horizontal_pattern(border: BorderStyle) -> bool {
+  !border.compound
+    && !border.shadow
+    && matches!(
+      border.dash_pattern,
+      BorderDashPattern::Dotted | BorderDashPattern::FineDashed | BorderDashPattern::Dashed
+    )
+}
+
+pub(super) fn paint_frame(
+  page: &mut Page,
+  frame: (f32, f32, f32, f32),
+  borders: ParagraphBordersModel,
+  reference: Reference,
+) -> bool {
+  let mut sources = [borders.top, borders.right, borders.bottom, borders.left];
+  let patterned =
+    borders.top.is_some_and(horizontal_pattern) || borders.bottom.is_some_and(horizontal_pattern);
+  if patterned {
+    // The horizontal brush owns unequal corners. Measure the same frame
+    // as a solid brush, then apply the pattern across the leading corner
+    // and start a new segment at the trailing side.
+    if borders.left.is_none() && borders.right.is_none() {
+      return false;
+    }
+    for index in [0, 2] {
+      if let Some(border) = &mut sources[index]
+        && horizontal_pattern(*border)
+      {
+        border.dash_pattern = BorderDashPattern::Solid;
+      }
+    }
+  } else if reference != Reference::Paragraph {
+    return false;
+  }
   if sources.iter().all(Option::is_none)
     || ![frame.0, frame.1, frame.2, frame.3]
       .into_iter()
@@ -248,18 +347,40 @@ pub(super) fn paint(
     }
   }
   let [top_space, right_space, bottom_space, left_space] = distances;
-  // Word first realizes the text frame and its twelve-dot horizontal
-  // outsets, independently of border distances and each band's thickness.
-  let inner = (
-    coordinate(frame.0) - 12 - left_space,
-    coordinate(frame.1) - top_space,
-    coordinate(frame.2) + 12 + right_space,
-    coordinate(frame.3) + bottom_space,
+  let [top, right, bottom, left] = bands;
+  let (x1, y1, x2, y2) = (
+    coordinate(frame.0),
+    coordinate(frame.1),
+    coordinate(frame.2),
+    coordinate(frame.3),
   );
+  let inner = match reference {
+    // Word realizes the twelve-dot paragraph outsets independently of
+    // each border distance. PICMID already describes the inner rectangle.
+    Reference::Paragraph => (
+      x1 - 12 - left_space,
+      y1 - top_space,
+      x2 + 12 + right_space,
+      y2 + bottom_space,
+    ),
+    Reference::Picture => (x1, y1, x2, y2),
+    // The page device maps the trailing edge to its output endpoint.
+    Reference::Page if page.setup.borders_offset_from_text => (
+      x1 - left_space,
+      y1 - top_space,
+      x2 + right_space,
+      y2 + bottom_space,
+    ),
+    Reference::Page => (
+      x1 + left_space + left.extent(),
+      y1 + top_space + top.extent(),
+      x2 - right_space - right.extent(),
+      y2 - bottom_space - bottom.extent(),
+    ),
+  };
   if inner.2 <= inner.0 || inner.3 <= inner.1 {
     return false;
   }
-  let [top, right, bottom, left] = bands;
   let outer = (
     inner.0 - left.extent(),
     inner.1 - top.extent(),
@@ -267,38 +388,31 @@ pub(super) fn paint(
     inner.3 + bottom.extent(),
   );
   let mut painter = Painter { page, device };
-  painter.corner(
-    top,
-    left,
-    (outer.0, outer.1, inner.0, inner.1),
-    false,
-    false,
-  );
-  painter.horizontal(top, (inner.0, outer.1, inner.2, inner.1), false);
-  painter.corner(
-    top,
-    right,
-    (inner.2, outer.1, outer.2, inner.1),
-    true,
-    false,
-  );
-  painter.corner(
-    bottom,
-    left,
-    (outer.0, inner.3, inner.0, outer.3),
-    false,
-    true,
-  );
-  painter.horizontal(bottom, (inner.0, inner.3, inner.2, outer.3), true);
-  painter.corner(
-    bottom,
-    right,
-    (inner.2, inner.3, outer.2, outer.3),
-    true,
-    true,
-  );
-  painter.vertical(left, (outer.0, inner.1, inner.0, inner.3), false);
-  painter.vertical(right, (inner.2, inner.1, outer.2, inner.3), true);
+  let between =
+    reference == Reference::Paragraph && borders.between.is_some() && ordinary && !shadow;
+  for (source, band, start, end, trailing) in [
+    (borders.top, top, outer.1, inner.1, false),
+    (borders.bottom, bottom, inner.3, outer.3, true),
+  ] {
+    if between && trailing {
+      // The separator only covers the inner width. The paragraph group's
+      // side brushes continue through both junctions without corner caps.
+      if let Some(border) = source.filter(|border| horizontal_pattern(*border)) {
+        painter.pattern((inner.0, inner.2, inner.2), (start, end), border);
+      } else {
+        painter.horizontal(band, (inner.0, start, inner.2, end), true);
+      }
+    } else if let Some(border) = source.filter(|border| horizontal_pattern(*border)) {
+      painter.pattern((outer.0, inner.2, outer.2), (start, end), border);
+    } else {
+      painter.corner(band, left, (outer.0, start, inner.0, end), false, trailing);
+      painter.horizontal(band, (inner.0, start, inner.2, end), trailing);
+      painter.corner(band, right, (inner.2, start, outer.2, end), true, trailing);
+    }
+  }
+  let side_end = if between { outer.3 } else { inner.3 };
+  painter.vertical(left, (outer.0, inner.1, inner.0, side_end), false);
+  painter.vertical(right, (inner.2, inner.1, outer.2, side_end), true);
   if ordinary && shadow {
     // Paragraph shadows are solid black brushes of the complete BRC extent,
     // including a double rule's gap. Native colored/partial-edge controls
@@ -343,6 +457,11 @@ pub(super) fn shading_rectangle(
   let distance = |border: Option<BorderStyle>| {
     border.map_or(Some(0), |border| {
       paragraph_border_device::distance(BorderStyle {
+        dash_pattern: if horizontal_pattern(border) {
+          BorderDashPattern::Solid
+        } else {
+          border.dash_pattern
+        },
         compound: false,
         shadow: false,
         ..border

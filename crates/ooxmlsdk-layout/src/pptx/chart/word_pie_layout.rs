@@ -1359,15 +1359,11 @@ impl Layout<'_> {
     }
     improved
   }
-  fn initialize(&mut self, moving: &[usize], label_slots: usize) -> bool {
+  fn initialize(&mut self, moving: &mut Vec<usize>, deleted_labels: usize) {
     // The cluster pass asks for zero-gap distances. Geometry caches retain
     // those conservative box distances until either shape changes version.
-    let mut forced = Vec::with_capacity(moving.len());
-    let mut area = 0.0;
-    let mut has_conflict = false;
-    for &i in moving {
-      let label = &self.labels[i];
-      area += (label.bounds[2] - label.bounds[0]) * (label.bounds[3] - label.bounds[1]);
+    let mut conflicts = vec![false; self.labels.len()];
+    for &i in moving.iter() {
       let mut pair_cost = 0.0;
       for a in 0..self.objects.len() {
         if self.objects[a] != Object::Label(i) {
@@ -1382,19 +1378,28 @@ impl Layout<'_> {
           pair_cost += self.pair(b, a, 0.0) * weight;
         }
       }
-      has_conflict |= pair_cost > 0.0;
-      forced.push(pair_cost * 100.0 > 175.0 && pair_cost * 100.0 <= 900.0);
+      let score = pair_cost * 100.0;
+      conflicts[i] = (2.0..=900.0).contains(&score);
+      self.labels[i].force_leader = conflicts[i] && score > 175.0;
     }
+    retain_conflict_neighbors(moving, &conflicts);
+    if moving.is_empty() {
+      return;
+    }
+    let area = moving
+      .iter()
+      .map(|&i| {
+        let [left, bottom, right, top] = self.labels[i].bounds;
+        (right - left) * (top - bottom)
+      })
+      .sum::<f64>();
     let mut longest = 0;
     let mut run = 0;
-    for &force in forced.iter().cycle().take(forced.len() * 2) {
-      run = if force { run + 1 } else { 0 };
-      longest = longest.max(run.min(moving.len()));
+    for label in self.labels.iter().cycle().take(self.labels.len() * 2) {
+      run = if label.force_leader { run + 1 } else { 0 };
+      longest = longest.max(run.min(self.labels.len()));
     }
-    for (&i, &force) in moving.iter().zip(&forced) {
-      self.labels[i].force_leader = force;
-    }
-    let count = label_slots as f64;
+    let count = (moving.len() + deleted_labels) as f64;
     let mean_area = area / count;
     if count > 15.0 || mean_area > 1500.0 || longest > 2 {
       self.maximum_distance = (200.0
@@ -1405,8 +1410,15 @@ impl Layout<'_> {
       .trunc()
       .min(500.0);
     }
-    has_conflict
   }
+}
+
+// LLPieContent::LockDownGoodLabels keeps a clear outside label at its
+// anchor unless an immediate neighbour needs room. Locked labels remain
+// obstacles, but do not consume iterations or change the cooling schedule.
+fn retain_conflict_neighbors(moving: &mut Vec<usize>, conflicts: &[bool]) {
+  let n = conflicts.len();
+  moving.retain(|&i| conflicts[i] || conflicts[(i + n - 1) % n] || conflicts[(i + 1) % n]);
 }
 
 pub(super) fn place(
@@ -1417,7 +1429,7 @@ pub(super) fn place(
   deleted_labels: usize,
   score_label_overlap: bool,
 ) {
-  let moving: Vec<_> = (0..labels.len())
+  let mut moving: Vec<_> = (0..labels.len())
     .rev()
     .filter(|&i| labels[i].movable)
     .collect();
@@ -1427,7 +1439,6 @@ pub(super) fn place(
   // Office retains an explicitly deleted label as an empty search slot.
   // It contributes to the distance and cooling budgets without entering
   // the list of rectangles and callouts visited during each iteration.
-  let label_slots = moving.len() + deleted_labels;
   for label in labels.iter_mut() {
     update_leader(label, &sectors[label.sector]);
   }
@@ -1453,9 +1464,11 @@ pub(super) fn place(
   };
   // A label that didn't fit inside its wedge can already be clear at its
   // outside anchor. Word retains that anchor until a collision needs layout.
-  if !layout.initialize(&moving, label_slots) {
+  layout.initialize(&mut moving, deleted_labels);
+  if moving.is_empty() {
     return;
   }
+  let label_slots = moving.len() + deleted_labels;
   let mut total = layout.cost(None);
   let mut best = f64::INFINITY;
   let maximum_iterations = label_slots.min(20) * 1000;
@@ -1518,6 +1531,15 @@ pub(super) fn place(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn pie_conflicts_unlock_only_the_adjacent_outside_labels() {
+    let mut moving = vec![5, 4, 3, 1, 0];
+    retain_conflict_neighbors(&mut moving, &[true, false, false, false, false, false]);
+    assert_eq!(moving, [5, 1, 0]);
+    retain_conflict_neighbors(&mut moving, &[false; 6]);
+    assert!(moving.is_empty());
+  }
 
   #[test]
   fn equivalent_pie_outlines_reuse_the_first_realized_paragraph() {

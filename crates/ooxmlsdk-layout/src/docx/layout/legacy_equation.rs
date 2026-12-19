@@ -727,7 +727,7 @@ pub(super) fn metrics(
     centered_font_ascent_pt: layout.logical.ascent,
     line_spacing_height_pt: reference.logical.height(),
     has_spacing_excluded_portion: true,
-    has_legacy_equation: true,
+    has_non_text_extents: true,
     has_text: true,
     ..Default::default()
   };

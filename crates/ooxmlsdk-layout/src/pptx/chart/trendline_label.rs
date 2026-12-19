@@ -112,7 +112,7 @@ fn linear_equation(slope: f64, intercept: f64, format_code: Option<&str>) -> Str
   equation
 }
 
-fn format_number(value: f64, format_code: Option<&str>) -> String {
+pub(crate) fn format_number(value: f64, format_code: Option<&str>) -> String {
   if let Some(code) = format_code {
     return format_chart_number(value, Some(code));
   }

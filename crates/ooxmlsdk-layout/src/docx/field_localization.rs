@@ -102,6 +102,36 @@ pub(super) fn localized_scalar_field_error(
   }
 }
 
+// REF \p uses the field language. With a neutral language Word uses
+// separate UI resources, which can differ even in the same locale.
+// PAGEREF has its own labels and also supports an explicit page number.
+pub(super) fn relative_reference(
+  above: bool,
+  language: Option<&str>,
+  ui_language: Option<&str>,
+) -> Option<&'static str> {
+  let tag = language.or(ui_language)?;
+  let locale = crate::localization::canonical_locale(tag)?;
+  let (before, after) = match (locale.id.language.as_str(), language.is_some()) {
+    ("en", _) => ("above", "below"),
+    ("de", _) => ("oben", "unten"),
+    ("fr", true) => ("ci-dessus", "ci-dessous"),
+    ("fr", false) => ("au-dessus", "en dessous"),
+    ("es", true) => ("más atrás", "más adelante"),
+    ("es", false) => ("encima", "below"),
+    ("ja", _) => ("上の", "下の"),
+    ("ko", true) => ("위참조", "아래참조"),
+    ("ko", false) => ("위", "아래"),
+    ("zh", _) => match OfficeStringCatalog::for_ui_language(Some(tag)).resource_locale() {
+      OfficeResourceLocale::SimplifiedChinese => ("见上方", "见下方"),
+      OfficeResourceLocale::TraditionalChinese => ("如上", "如下"),
+      _ => return None,
+    },
+    _ => return None,
+  };
+  Some(if above { before } else { after })
+}
+
 pub(super) fn localized_field_message(
   message: FieldMessage<'_>,
   ui_language: Option<&str>,
@@ -124,6 +154,7 @@ pub(super) fn localized_field_message(
       ("ko", FieldMessage::BookmarkNameNotSpecified) => {
         Some("오류! 책갈피 이름이 지정되어 있지 않습니다.")
       }
+      ("ko", FieldMessage::UndefinedBookmark) => Some("오류! 책갈피가 정의되어 있지 않습니다."),
       ("fr", FieldMessage::UndefinedBookmark) => Some("Erreur! Signet non défini."),
       ("de", FieldMessage::UndefinedBookmark) => Some("Fehler! Textmarke nicht definiert."),
       ("es", FieldMessage::UndefinedBookmark) => Some("¡Error! Marcador no definido."),
@@ -193,7 +224,7 @@ pub(super) fn localized_field_message(
       )
     }
     FieldMessage::MissingStyle(style_name) if is_korean_ui_language(ui_language) => {
-      format!("오류! 여기에 표시할 텍스트에 {style_name} 을(를) 적용하려면 홈 탭을 사용하세요.")
+      format!("오류! 여기에 표시할 텍스트에 {style_name}을(를) 적용하려면 홈 탭을 사용하세요.")
     }
     FieldMessage::MissingStyle(style_name)
       if ui_language
@@ -522,81 +553,88 @@ pub(super) fn canonical_builtin_heading_level(
   Some(level.as_bytes()[0] - b'0')
 }
 
+// DOC records the invariant heading number and DOCX stores a canonical
+// style name. Named STYLEREF instructions use Word's Style.NameLocal.
+pub(super) fn native_heading_names(
+  ui_language: Option<&str>,
+) -> Option<&'static [&'static str; 9]> {
+  macro_rules! headings {
+    ($name:literal) => {
+      &[
+        concat!($name, " 1"),
+        concat!($name, " 2"),
+        concat!($name, " 3"),
+        concat!($name, " 4"),
+        concat!($name, " 5"),
+        concat!($name, " 6"),
+        concat!($name, " 7"),
+        concat!($name, " 8"),
+        concat!($name, " 9"),
+      ]
+    };
+  }
+  let locale = ui_language.and_then(crate::localization::canonical_locale)?;
+  Some(match locale.id.language.as_str() {
+    "en" => headings!("heading"),
+    "de" => headings!("Überschrift"),
+    "ja" => headings!("見出し"),
+    "ko" => headings!("제목"),
+    "zh"
+      if OfficeStringCatalog::for_ui_language(ui_language).resource_locale()
+        == OfficeResourceLocale::TraditionalChinese =>
+    {
+      headings!("標題")
+    }
+    "zh" => headings!("标题"),
+    _ => return None,
+  })
+}
+
 pub(super) fn native_builtin_style_ref_name(
   canonical_name: &str,
   style_type: Option<super::w::StyleValues>,
   ui_language: Option<&str>,
 ) -> Option<NativeBuiltinStyleRef> {
-  if canonical_name.eq_ignore_ascii_case("Date")
-    && style_type == Some(super::w::StyleValues::Paragraph)
-  {
-    let locale = ui_language.and_then(crate::localization::canonical_locale)?;
-    let name = match locale.id.language.as_str() {
-      "en" | "fr" => "Date",
-      "es" => "Fecha",
-      "de" => "Datum",
-      "zh" => "日期",
-      "ja" => "日付",
-      "ko" => "날짜",
-      _ => return None,
-    };
+  use super::w::StyleValues;
+
+  if let Some(level) = canonical_builtin_heading_level(canonical_name, style_type) {
     return Some(NativeBuiltinStyleRef {
-      name,
-      heading_level: None,
+      name: native_heading_names(ui_language)?[usize::from(level - 1)],
+      heading_level: Some(level),
     });
   }
-  // The styles part stores canonical names, while Word's printed STYLEREF
-  // uses Style.NameLocal. Native en/de/zh controls distinguish the display name
-  // (including its spaces) from XML ids and from foreign-UI builtin names.
-  const NAMES: [(&str, &str, Option<u8>); 11] = [
-    ("heading 1", "Überschrift 1", Some(1)),
-    ("heading 2", "Überschrift 2", Some(2)),
-    ("heading 3", "Überschrift 3", Some(3)),
-    ("heading 4", "Überschrift 4", Some(4)),
-    ("heading 5", "Überschrift 5", Some(5)),
-    ("heading 6", "Überschrift 6", Some(6)),
-    ("heading 7", "Überschrift 7", Some(7)),
-    ("heading 8", "Überschrift 8", Some(8)),
-    ("heading 9", "Überschrift 9", Some(9)),
-    ("Subtitle", "Untertitel", None),
-    ("Intense Emphasis", "Intensive Hervorhebung", None),
-  ];
-  let (english, german, heading_level) = NAMES
-    .iter()
-    .find(|(english, _, _)| canonical_name.eq_ignore_ascii_case(english))?;
-  let expected_type = if *english == "Intense Emphasis" {
-    super::w::StyleValues::Character
-  } else {
-    super::w::StyleValues::Paragraph
-  };
-  if style_type != Some(expected_type) {
-    return None;
-  }
-  let locale = ui_language.and_then(crate::localization::canonical_locale)?;
-  let name = match locale.id.language.as_str() {
-    "de" => *german,
-    "en" => *english,
-    "zh" => {
-      const SIMPLIFIED: [&str; 9] = [
-        "标题 1", "标题 2", "标题 3", "标题 4", "标题 5", "标题 6", "标题 7", "标题 8", "标题 9",
-      ];
-      const TRADITIONAL: [&str; 9] = [
-        "標題 1", "標題 2", "標題 3", "標題 4", "標題 5", "標題 6", "標題 7", "標題 8", "標題 9",
-      ];
-      let level = usize::from((*heading_level)?);
-      if OfficeStringCatalog::for_ui_language(ui_language).resource_locale()
-        == OfficeResourceLocale::TraditionalChinese
-      {
-        TRADITIONAL[level - 1]
-      } else {
-        SIMPLIFIED[level - 1]
+  let locale = || ui_language.and_then(crate::localization::canonical_locale);
+  let name = match style_type? {
+    StyleValues::Paragraph if canonical_name.eq_ignore_ascii_case("Date") => {
+      match locale()?.id.language.as_str() {
+        "en" | "fr" => "Date",
+        "es" => "Fecha",
+        "de" => "Datum",
+        "zh" => "日期",
+        "ja" => "日付",
+        "ko" => "날짜",
+        _ => return None,
+      }
+    }
+    StyleValues::Paragraph if canonical_name.eq_ignore_ascii_case("Subtitle") => {
+      match locale()?.id.language.as_str() {
+        "en" => "Subtitle",
+        "de" => "Untertitel",
+        _ => return None,
+      }
+    }
+    StyleValues::Character if canonical_name.eq_ignore_ascii_case("Intense Emphasis") => {
+      match locale()?.id.language.as_str() {
+        "en" => "Intense Emphasis",
+        "de" => "Intensive Hervorhebung",
+        _ => return None,
       }
     }
     _ => return None,
   };
   Some(NativeBuiltinStyleRef {
     name,
-    heading_level: *heading_level,
+    heading_level: None,
   })
 }
 
@@ -677,6 +715,16 @@ pub(super) fn apply_korean_diagnostic_font_slots(
   style.east_asia_font_charset = None;
   style.east_asia_font_pitch = None;
   true
+}
+
+pub(super) fn apply_undefined_bookmark_style(style: &mut TextStyle, ui_language: Option<&str>) {
+  // Native PAGEREF and implicit REF controls toggle the separator's
+  // effective weight, or the begin character's when there is no separator.
+  let bold = !style.bold;
+  let complex_bold = !style.complex_bold.unwrap_or(style.bold);
+  apply_generated_field_message_style(style, FieldMessage::UndefinedBookmark, ui_language);
+  style.bold = bold;
+  style.complex_bold = Some(complex_bold);
 }
 
 pub(super) fn apply_generated_field_message_style(
@@ -836,7 +884,7 @@ fn apply_generated_field_message_style_with_owner(
   }
   if matches!(
     message,
-    FieldMessage::MissingStyle(_) | FieldMessage::NoTextOfStyle
+    FieldMessage::MissingStyle(_) | FieldMessage::NoTextOfStyle | FieldMessage::UndefinedBookmark
   ) && apply_korean_diagnostic_font_slots(style, ui_language)
   {
     // Word's Korean missing-style resource uses bold Batang for Hangul while
@@ -1208,7 +1256,7 @@ mod tests {
     );
     assert_eq!(
       localized_field_message(FieldMessage::MissingStyle("Heading 2"), Some("KO_kr")),
-      "오류! 여기에 표시할 텍스트에 Heading 2 을(를) 적용하려면 홈 탭을 사용하세요."
+      "오류! 여기에 표시할 텍스트에 Heading 2을(를) 적용하려면 홈 탭을 사용하세요."
     );
     for language in ["ja-JP", "ko-KR"] {
       for level in 1..=9 {

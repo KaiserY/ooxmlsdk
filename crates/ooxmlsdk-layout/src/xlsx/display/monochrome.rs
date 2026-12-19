@@ -147,6 +147,13 @@ impl DrawingPaint {
   }
 
   fn raster(&mut self, bytes: &mut Bytes, content_type: &mut Option<String>, tone: Tone) {
+    if tone == Tone::Gray
+      && content_type.as_deref()
+        == Some(crate::common::EXCEL_METAFILE_GRAYSCALE_BITMAP_CONTENT_TYPE)
+    {
+      // The EMF effect pass has already applied grayscale before reduction.
+      return;
+    }
     let data = self.images.entry((bytes.clone(), tone)).or_insert_with(|| {
       let effect = match tone {
         Tone::Gray => ImageEffect::Grayscale,

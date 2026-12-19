@@ -17,6 +17,7 @@ pub(crate) enum LineFill {
   Solid(Option<Color>),
   Gradient(std::boxed::Box<a::GradientFill>),
   Pattern(std::boxed::Box<a::PatternFill>),
+  ResolvedPattern(Box<crate::common::PatternFill>),
 }
 
 impl LineProperties {

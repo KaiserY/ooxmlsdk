@@ -52,9 +52,9 @@ mod stack;
 
 pub(crate) use context::{
   DatabaseFunction, DatePart, FormulaEvaluator, TimePart, column_index_to_name,
-  display_text_from_value, display_text_from_value_with_number_format, error_text,
-  error_text_value, error_value, parse_date_input, qualified_range, range_intersection_value,
-  resolve_table_reference, rtl_cos, rtl_sin, rtl_tan, split_indirect_intersection, timevalue,
+  display_text_from_value, display_text_from_value_with_number_format, error_text, error_value,
+  parse_date_input, qualified_range, range_intersection_value, resolve_table_reference, rtl_cos,
+  rtl_sin, rtl_tan, split_indirect_intersection, timevalue,
 };
 pub(crate) use engine::{
   FormulaEvaluatorEngine, evaluate_arg_direct, evaluate_formula_text_raw,
@@ -77,7 +77,7 @@ struct LookupCacheKey {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum LookupCacheOperation {
-  Vlookup { sorted: bool },
+  Vlookup { sorted: bool, excel: bool },
   Match { mode: i32 },
 }
 
@@ -99,6 +99,7 @@ struct LookupCache {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct VlookupRangeKey {
+  excel: bool,
   sheet: SheetId,
   start: CellAddress,
   end: CellAddress,
@@ -192,6 +193,7 @@ fn indexed_vlookup_row(
   sheet: SheetId,
   range: CellRange,
   lookup: VlookupIndexValue,
+  excel: bool,
 ) -> Option<Option<u32>> {
   LOOKUP_CACHE.with(|cache| {
     let mut cache = cache.borrow_mut();
@@ -202,6 +204,7 @@ fn indexed_vlookup_row(
     let end_row = range.start.row.max(range.end.row);
     let column = range.start.column.min(range.end.column);
     let key = VlookupRangeKey {
+      excel,
       sheet,
       start: CellAddress {
         column,
@@ -215,6 +218,9 @@ fn indexed_vlookup_row(
     let index = cache.indexes.entry(key).or_insert_with(|| {
       let mut index = FxHashMap::default();
       for ((_, address), value) in book.cells.range((sheet, key.start)..=(sheet, key.end)) {
+        if excel && matches!(value, FormulaValue::Boolean(_)) {
+          continue;
+        }
         if let Some(value) = vlookup_candidate_index_value(value) {
           index.entry(value).or_insert(address.row);
         }

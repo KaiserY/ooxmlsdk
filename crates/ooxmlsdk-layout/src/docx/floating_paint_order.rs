@@ -116,7 +116,7 @@ fn normalize_orders(orders: &mut [&mut FloatingPaintOrder]) {
         authored_vml_count += usize::from(value.is_some());
       }
       FloatingPaintOrderSource::DrawingMlRelativeHeight(_) => has_drawing_ml = true,
-      FloatingPaintOrderSource::Unspecified => {}
+      FloatingPaintOrderSource::Unspecified | FloatingPaintOrderSource::OfficeArtZOrder(_) => {}
     }
   }
   // Homogeneous stories retain their existing ordering, including unauthored
@@ -162,7 +162,7 @@ fn normalize_orders(orders: &mut [&mut FloatingPaintOrder]) {
     })
     .collect();
   let mut indices: Vec<usize> = (0..orders.len())
-    .filter(|&index| orders[index].source != FloatingPaintOrderSource::Unspecified)
+    .filter(|&index| orders[index].is_vml() || orders[index].is_drawing_ml())
     .collect();
   indices.sort_by_key(|&index| keys[index]);
   let duplicates = indices
@@ -176,7 +176,7 @@ fn normalize_orders(orders: &mut [&mut FloatingPaintOrder]) {
       FloatingPaintOrderSource::DrawingMlRelativeHeight(_) => {
         !(2..NATIVE_LIMIT).contains(&keys[index])
       }
-      FloatingPaintOrderSource::Unspecified => false,
+      FloatingPaintOrderSource::Unspecified | FloatingPaintOrderSource::OfficeArtZOrder(_) => false,
     });
 
   if needs_repair {
@@ -203,10 +203,8 @@ fn normalize_orders(orders: &mut [&mut FloatingPaintOrder]) {
     }
   }
 
-  for (order, key) in orders.iter_mut().zip(keys) {
-    if order.source != FloatingPaintOrderSource::Unspecified {
-      order.normalized_key = Some(key);
-    }
+  for index in indices {
+    orders[index].normalized_key = Some(keys[index]);
   }
 }
 

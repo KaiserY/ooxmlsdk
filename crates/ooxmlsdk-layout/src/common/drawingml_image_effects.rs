@@ -77,6 +77,12 @@ pub(crate) enum ImageEffect {
     brightness: Option<i32>,
     contrast: Option<i32>,
   },
+  /// OfficeArt fixed-point gain and black level give an affine transform
+  /// of the source bytes. DrawingML's percentage contrast has a different slope.
+  OfficeArtLuminance {
+    gain: f32,
+    offset: f32,
+  },
   Tint {
     hue_degrees: f32,
     amount: f32,
@@ -3011,6 +3017,43 @@ pub(crate) fn shade_bitmap_samples(image: &mut image::RgbaImage, mode: super::Dr
   }
 }
 
+// PowerPoint applies the color key to the fractional source window.
+// The effect surface truncates each extent. The exported picture uses
+// the independently rounded dimensions of the visible source instead.
+pub(crate) fn color_key_crop(
+  data: &[u8],
+  crop: crate::model::ImageCrop,
+  change: ColorChangeEffect,
+) -> Option<Vec<u8>> {
+  use ooxmlsdk_render::gdiplus_resample::gdiplus_bicubic_window;
+  let axis = |length: u32, start: f32, end: f32| {
+    // The binary 16.16 values also pass through Office's 1/1000% grid.
+    let inset = |value: f32| (f64::from(value) * 100_000.).round().max(0.) as u64;
+    let first = inset(start);
+    let remaining = 100_000_u64.checked_sub(first)?.checked_sub(inset(end))?;
+    let position = (first * u64::from(length)) as f64 / 100_000.;
+    let span = (remaining * u64::from(length)) as f64 / 100_000.;
+    (span >= 1.).then_some((position, span))
+  };
+  let mut image = decode_effect_bitmap_in_srgb(data, true)?;
+  if crop == crate::model::ImageCrop::default() {
+    apply_to_image(&mut image, &[ImageEffect::ColorChange(change)]);
+    return encode_effect_png(&image);
+  }
+  let (left, width) = axis(image.width(), crop.left, crop.right)?;
+  let (top, height) = axis(image.height(), crop.top, crop.bottom)?;
+  let size = (width as u32, height as u32);
+  let mut pixels = gdiplus_bicubic_window(&image, [left, top, width, height], size)?;
+  drop(image);
+  apply_to_image(&mut pixels, &[ImageEffect::ColorChange(change)]);
+  let result = gdiplus_bicubic_window(
+    &pixels,
+    [0., 0., f64::from(size.0), f64::from(size.1)],
+    (width.round() as u32, height.round() as u32),
+  )?;
+  encode_effect_png(&result)
+}
+
 pub(crate) fn encode_effect_png(image: &image::RgbaImage) -> Option<Vec<u8>> {
   let mut output = Vec::new();
   PngEncoder::new(Cursor::new(&mut output))
@@ -3038,25 +3081,29 @@ fn rasterize_with_effects(
   let mut image = match color_space {
     ImageEffectColorSpace::SourceSamples => image::load_from_memory(data).ok()?.into_rgba8(),
     ImageEffectColorSpace::FixedOutputSamples => decode_fixed_output_bitmap(data)?,
-    ImageEffectColorSpace::EmbeddedIcc => decode_effect_bitmap_in_srgb(data)?,
+    ImageEffectColorSpace::EmbeddedIcc => decode_effect_bitmap_in_srgb(data, false)?,
   };
   apply_to_image(&mut image, effects);
   Some(image)
 }
 
 pub(super) fn decode_fixed_output_bitmap(data: &[u8]) -> Option<image::RgbaImage> {
-  // Reuse the accurate JPEG IDCT of ordinary Office pictures. Recoloring
-  // after another IDCT can change which source pixels cross a hard threshold.
-  if let Some(rgb) = crate::render::jpeg_islow::decode_rgb(data) {
-    Some(DynamicImage::ImageRgb8(rgb).to_rgba8())
-  } else if let Some(gray) = crate::render::jpeg_islow::decode_gray(data) {
-    Some(DynamicImage::ImageLuma8(gray).to_rgba8())
-  } else {
-    Some(image::load_from_memory(data).ok()?.into_rgba8())
-  }
+  Some(
+    fixed_output_jpeg(data)
+      .or_else(|| image::load_from_memory(data).ok())?
+      .into_rgba8(),
+  )
 }
 
-fn decode_effect_bitmap_in_srgb(data: &[u8]) -> Option<image::RgbaImage> {
+fn fixed_output_jpeg(data: &[u8]) -> Option<DynamicImage> {
+  // Reuse the accurate JPEG IDCT of ordinary Office pictures. Recoloring
+  // after another IDCT can change which source pixels cross a hard threshold.
+  crate::render::jpeg_islow::decode_rgb(data)
+    .map(DynamicImage::ImageRgb8)
+    .or_else(|| crate::render::jpeg_islow::decode_gray(data).map(DynamicImage::ImageLuma8))
+}
+
+fn decode_effect_bitmap_in_srgb(data: &[u8], accurate_jpeg: bool) -> Option<image::RgbaImage> {
   let mut decoder = ImageReader::new(Cursor::new(data))
     .with_guessed_format()
     .ok()?
@@ -3070,7 +3117,11 @@ fn decode_effect_bitmap_in_srgb(data: &[u8]) -> Option<image::RgbaImage> {
     .ok()
     .flatten()
     .and_then(|bytes| moxcms::ColorProfile::new_from_slice(&bytes).ok());
-  let decoded = DynamicImage::from_decoder(decoder).ok()?;
+  let decoded = if accurate_jpeg && let Some(image) = fixed_output_jpeg(data) {
+    image
+  } else {
+    DynamicImage::from_decoder(decoder).ok()?
+  };
   let grayscale = decoded.color().channel_count() <= 2;
   let mut image = decoded.into_rgba8();
   if let Some(profile) = profile {
@@ -4248,6 +4299,7 @@ fn effect_output_geometry_for_domain(
     | ImageEffect::Identity
     | ImageEffect::InnerShadow { .. }
     | ImageEffect::Luminance { .. }
+    | ImageEffect::OfficeArtLuminance { .. }
     | ImageEffect::SoftEdge(_)
     | ImageEffect::Tint { .. } => Some(source),
   }
@@ -4446,6 +4498,7 @@ pub(crate) fn scale_container_pixel_lengths(container: &mut ImageEffectContainer
       | ImageEffect::Hsl { .. }
       | ImageEffect::Identity
       | ImageEffect::Luminance { .. }
+      | ImageEffect::OfficeArtLuminance { .. }
       | ImageEffect::RelativeOffset { .. }
       | ImageEffect::SourceReference(_)
       | ImageEffect::Tint { .. } => {}
@@ -4767,6 +4820,15 @@ pub(crate) fn raster_fill_image(
   rasterize_with_effects(data, content_type, effects, color_space).map(ImageEffectFill::Image)
 }
 
+fn multiply_byte(value: u8, alpha: u8) -> u8 {
+  ((u16::from(value) * u16::from(alpha) + 127) / 255) as u8
+}
+
+/// Straight color after a write to and read from a GDI+ PARGB bitmap.
+pub(crate) fn gdiplus_bitmap_rgb(rgb: [u8; 3], alpha: u8) -> [u8; 3] {
+  super::gdiplus_unassociate_rgb(rgb.map(|channel| multiply_byte(channel, alpha)), alpha)
+}
+
 pub(crate) fn apply_to_image(image: &mut image::RgbaImage, effects: &[ImageEffect]) {
   let bounds = PixelBounds {
     left: 0.0,
@@ -5075,14 +5137,10 @@ fn apply_to_image_with_source_context(
         ImageEffect::PowerPointBlipAlphaModulate(amount) => {
           // PowerPoint reads straight color from the input PARGB bitmap and
           // realizes the new opacity in a second PARGB bitmap before export.
-          let multiply = |c: u8, alpha: u8| ((u16::from(c) * u16::from(alpha) + 127) / 255) as u8;
-          let bitmap_rgb = |rgb: [u8; 3], alpha| {
-            super::gdiplus_unassociate_rgb(rgb.map(|c| multiply(c, alpha)), alpha)
-          };
-          [r, g, b] = bitmap_rgb([r, g, b], a);
+          [r, g, b] = gdiplus_bitmap_rgb([r, g, b], a);
           if let Some(amount) = amount {
-            a = multiply(a, *amount);
-            [r, g, b] = bitmap_rgb([r, g, b], a);
+            a = multiply_byte(a, *amount);
+            [r, g, b] = gdiplus_bitmap_rgb([r, g, b], a);
           }
         }
         ImageEffect::AlphaOutset(_) => {
@@ -5144,6 +5202,10 @@ fn apply_to_image_with_source_context(
           hsl.saturation = (hsl.saturation + *saturation_offset).clamp(0.0, 1.0);
           hsl.lightness = (hsl.lightness + *luminance_offset).clamp(0.0, 1.0);
           [r, g, b] = hsl.to_srgb8();
+        }
+        ImageEffect::OfficeArtLuminance { gain, offset } => {
+          let map = |v: u8| (f32::from(v) * gain + offset).round().clamp(0.0, 255.0) as u8;
+          [r, g, b] = [r, g, b].map(map);
         }
         ImageEffect::Luminance {
           brightness,

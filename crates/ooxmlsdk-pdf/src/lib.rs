@@ -1,4 +1,4 @@
-//! PDF conversion support for Open XML packages.
+//! PDF conversion support for Office documents.
 //!
 //! The crate is intentionally split from layout:
 //!
@@ -7,6 +7,7 @@
 
 mod diagnostics;
 mod error;
+mod legacy;
 mod options;
 mod render;
 mod xlsx;
@@ -29,6 +30,11 @@ pub use diagnostics::{
   PdfTextPortionKind, PdfTextRunDiagnostics,
 };
 pub use error::{PdfError, Result};
+pub use legacy::{
+  convert_doc, convert_doc_file, convert_doc_with_diagnostics, convert_doc_with_font_audit,
+  convert_ppt, convert_ppt_file, convert_ppt_with_diagnostics, convert_ppt_with_font_audit,
+  convert_xls, convert_xls_file, convert_xls_with_diagnostics, convert_xls_with_font_audit,
+};
 pub use ooxmlsdk_layout::docx::{DocxLayoutLineSummary, DocxLayoutRowSummary, DocxLayoutSummary};
 pub use ooxmlsdk_layout::options::FieldUpdateDateTime;
 pub use ooxmlsdk_layout::pptx::{
@@ -58,19 +64,22 @@ pub fn resolve_pdf_options(
   Ok(resolved)
 }
 
-/// Convert a DOCX stream into PDF bytes.
-pub fn convert_docx<R>(reader: R, options: PdfOptions) -> Result<Vec<u8>>
-where
-  R: Read + Seek,
-{
-  let settings = OpenSettings {
+fn office_open_settings() -> OpenSettings {
+  OpenSettings {
     markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
       process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
       target_file_format_version: FileFormatVersion::Microsoft365,
     },
     ..Default::default()
-  };
-  let document = WordprocessingDocument::new_with_settings(reader, settings)?;
+  }
+}
+
+/// Convert a DOCX stream into PDF bytes.
+pub fn convert_docx<R>(reader: R, options: PdfOptions) -> Result<Vec<u8>>
+where
+  R: Read + Seek,
+{
+  let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
   convert_wordprocessing_document(&document, options)
 }
 
@@ -82,14 +91,7 @@ pub fn convert_docx_with_diagnostics<R>(
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = WordprocessingDocument::new_with_settings(reader, settings)?;
+  let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
   let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
   let layout_options = options.take_layout_options();
   let pages = ooxmlsdk_layout::docx::layout_document(&document, &layout_options)?;
@@ -101,14 +103,7 @@ pub fn convert_docx_with_font_audit<R>(reader: R, options: PdfOptions) -> Result
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = WordprocessingDocument::new_with_settings(reader, settings)?;
+  let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
   let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
   let layout_options = options.take_layout_options();
   let pages = ooxmlsdk_layout::docx::layout_document(&document, &layout_options)?;
@@ -135,14 +130,7 @@ where
   R: Read + Seek,
 {
   let mut options = options;
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = WordprocessingDocument::new_with_settings(reader, settings)?;
+  let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
   let mut layout_options = options.take_layout_options();
   layout_options.diagnostics = ooxmlsdk_layout::options::LayoutDiagnosticsOptions {
     collect_debug_records: true,
@@ -163,14 +151,7 @@ pub fn inspect_pptx_layout<R>(reader: R, _options: PdfOptions) -> Result<PptxLay
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = PresentationDocument::new_with_settings(reader, settings)?;
+  let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
   ooxmlsdk_layout::pptx::inspect_layout(&document).map_err(Into::into)
 }
 
@@ -179,14 +160,7 @@ pub fn convert_xlsx<R>(reader: R, options: PdfOptions) -> Result<Vec<u8>>
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = SpreadsheetDocument::new_with_settings(reader, settings)?;
+  let document = SpreadsheetDocument::new_with_settings(reader, office_open_settings())?;
   convert_spreadsheet_document(&document, options)
 }
 
@@ -198,14 +172,7 @@ pub fn convert_xlsx_with_diagnostics<R>(
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = SpreadsheetDocument::new_with_settings(reader, settings)?;
+  let document = SpreadsheetDocument::new_with_settings(reader, office_open_settings())?;
   let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
   let pages = xlsx::layout(&document, &mut options)?;
   render::render_with_diagnostics(&pages, &options)
@@ -216,14 +183,7 @@ pub fn convert_xlsx_with_font_audit<R>(reader: R, options: PdfOptions) -> Result
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = SpreadsheetDocument::new_with_settings(reader, settings)?;
+  let document = SpreadsheetDocument::new_with_settings(reader, office_open_settings())?;
   let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
   let pages = xlsx::layout(&document, &mut options)?;
   render::render_with_font_audit(&pages, &options)
@@ -244,14 +204,7 @@ pub fn convert_pptx<R>(reader: R, options: PdfOptions) -> Result<Vec<u8>>
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = PresentationDocument::new_with_settings(reader, settings)?;
+  let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
   convert_presentation_document(&document, options)
 }
 
@@ -263,14 +216,7 @@ pub fn convert_pptx_with_diagnostics<R>(
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = PresentationDocument::new_with_settings(reader, settings)?;
+  let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
   let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
   let pages = render::layout_presentation(&document, &options)?;
   render::render_with_diagnostics(&pages, &options)
@@ -281,14 +227,7 @@ pub fn convert_pptx_with_font_audit<R>(reader: R, options: PdfOptions) -> Result
 where
   R: Read + Seek,
 {
-  let settings = OpenSettings {
-    markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
-      process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-      target_file_format_version: FileFormatVersion::Microsoft365,
-    },
-    ..Default::default()
-  };
-  let document = PresentationDocument::new_with_settings(reader, settings)?;
+  let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
   let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
   let pages = render::layout_presentation(&document, &options)?;
   render::render_with_font_audit(&pages, &options)

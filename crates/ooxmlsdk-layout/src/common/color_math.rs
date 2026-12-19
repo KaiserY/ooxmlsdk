@@ -1,6 +1,13 @@
 use color::{ColorSpace, Hsl, OpaqueColor, Srgb};
 use ooxmlsdk::units::DRAWINGML_PERCENT_SCALE;
 
+/// Office 2023 defaults in DrawingML scheme order (dk1, lt1, dk2, lt2,
+/// accent1–6, hyperlink, followed hyperlink).
+pub(crate) const OFFICE_THEME_RGB: [u32; 12] = [
+  0x000000, 0xFFFFFF, 0x0E2841, 0xE8E8E8, 0x156082, 0xE97132, 0x196B24, 0x0F9ED5, 0xA02B93,
+  0x4EA72E, 0x467886, 0x96607D,
+];
+
 /// Shared color-space representation used only after OOXML integer values have
 /// crossed their schema/Office compatibility boundary.
 ///

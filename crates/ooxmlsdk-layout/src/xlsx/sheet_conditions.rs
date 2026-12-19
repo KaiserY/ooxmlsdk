@@ -36,7 +36,7 @@ pub(crate) struct ConditionalFormatModel {
   pub(crate) has_extensions: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ConditionalFormatRuleModel {
   pub(crate) rule_type: x::ConditionalFormatValues,
   pub(crate) format_id: Option<u32>,
@@ -53,10 +53,20 @@ pub(crate) struct ConditionalFormatRuleModel {
   pub(crate) equal_average: bool,
   pub(crate) formulas: Vec<String>,
   pub(crate) color_scale: Option<ColorScaleModel>,
-  pub(crate) data_bar: Option<x::DataBar>,
+  pub(crate) data_bar: Option<DataBarModel>,
   pub(crate) extension_id: Option<String>,
   pub(crate) icon_set: Option<IconSetModel>,
   pub(crate) has_extensions: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DataBarModel {
+  pub(crate) min_length: Option<u32>,
+  pub(crate) max_length: Option<u32>,
+  pub(crate) show_value: Option<bool>,
+  pub(crate) thresholds: Vec<IconSetThresholdModel>,
+  pub(crate) color: x::Color,
+  pub(crate) direction: Option<x14::DataBarDirectionValues>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -370,7 +380,18 @@ impl ConditionalFormatRuleModel {
         .filter_map(|formula| formula.xml_content.clone())
         .collect(),
       color_scale: rule.color_scale.as_ref().map(ColorScaleModel::from_base),
-      data_bar: rule.data_bar.as_deref().cloned(),
+      data_bar: rule.data_bar.as_deref().map(|bar| DataBarModel {
+        min_length: bar.min_length,
+        max_length: bar.max_length,
+        show_value: bar.show_value.map(|v| v.as_bool()),
+        thresholds: bar
+          .conditional_format_value_object
+          .iter()
+          .map(IconSetThresholdModel::from_base)
+          .collect(),
+        color: (*bar.color).clone(),
+        direction: None,
+      }),
       extension_id: rule
         .conditional_formatting_rule_extension_list
         .as_ref()
@@ -410,6 +431,16 @@ impl ColorScaleModel {
   }
 }
 
+impl IconSetThresholdModel {
+  fn from_base(threshold: &x::ConditionalFormatValueObject) -> Self {
+    Self {
+      threshold_type: threshold.r#type.into(),
+      value: threshold.val.clone(),
+      greater_than_or_equal: threshold.greater_than_or_equal.is_none_or(|v| v.as_bool()),
+    }
+  }
+}
+
 impl IconSetModel {
   fn from_base(icon_set: &x::IconSet) -> Self {
     Self {
@@ -425,13 +456,7 @@ impl IconSetModel {
       thresholds: icon_set
         .conditional_format_value_object
         .iter()
-        .map(|threshold| IconSetThresholdModel {
-          threshold_type: threshold.r#type.into(),
-          value: threshold.val.clone(),
-          greater_than_or_equal: threshold
-            .greater_than_or_equal
-            .is_none_or(|value| value.as_bool()),
-        })
+        .map(IconSetThresholdModel::from_base)
         .collect(),
       custom_icons: None,
     }

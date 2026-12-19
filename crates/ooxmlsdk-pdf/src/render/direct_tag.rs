@@ -137,6 +137,30 @@ impl DirectPageTags {
   }
 }
 
+// A bitmap rendering and its searchable text describe a single piece of
+// content. Preserve its logical owner, including when the mask is empty.
+pub(super) fn bitmap_text<'a, 'doc>(item: &'a PaintItem<'doc>) -> Option<&'a PaintText<'doc>> {
+  let PaintItem::Group {
+    flatten_identity: true,
+    items,
+    ..
+  } = item
+  else {
+    return None;
+  };
+  let (PaintItem::Text(text), images) = items.split_last()? else {
+    return None;
+  };
+  (text.item.style.bitmap_semantic_text
+    && !text.item.style.pdf_painted_artifact
+    && !text.item.text.is_empty()
+    && text.emits_page_content()
+    && images
+      .iter()
+      .all(|image| matches!(image,PaintItem::Image(i) if i.alt_text.is_none())))
+  .then_some(text)
+}
+
 fn prepared_content_class(item: &PaintItem<'_>) -> ContentClass {
   match item {
     PaintItem::Text(text) if text.item.style.pdf_painted_artifact && text.emits_page_content() => {
@@ -145,6 +169,7 @@ fn prepared_content_class(item: &PaintItem<'_>) -> ContentClass {
     PaintItem::Text(text) if !text.item.text.is_empty() && text.emits_page_content() => {
       ContentClass::Text
     }
+    _ if bitmap_text(item).is_some() => ContentClass::Text,
     _ if paint_item_alt_text(item).is_some() => ContentClass::Other,
     PaintItem::Image(_)
     | PaintItem::Group { .. }
@@ -235,9 +260,15 @@ enum LogicalChild {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum TextAlternative {
+  Description(String),
+  Replacement(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct LogicalNode {
   role: TagRole,
-  alt_text: Option<String>,
+  alternative: Option<TextAlternative>,
   children: Vec<LogicalChild>,
 }
 
@@ -245,7 +276,7 @@ impl LogicalNode {
   fn standard(role: StructRole, children: Vec<LogicalChild>) -> Self {
     Self {
       role: TagRole::Standard(role),
-      alt_text: None,
+      alternative: None,
       children,
     }
   }
@@ -256,7 +287,7 @@ impl LogicalNode {
         name: name.to_vec(),
         fallback,
       },
-      alt_text: None,
+      alternative: None,
       children: vec![child],
     }
   }
@@ -264,7 +295,7 @@ impl LogicalNode {
   fn figure(alt_text: String, mcid: i32) -> Self {
     Self {
       role: TagRole::Standard(StructRole::Figure),
-      alt_text: Some(alt_text),
+      alternative: Some(TextAlternative::Description(alt_text)),
       children: vec![LogicalChild::MarkedContent(mcid)],
     }
   }
@@ -285,7 +316,7 @@ enum TagChild {
 struct TagNode {
   id: Ref,
   role: TagRole,
-  alt_text: Option<String>,
+  alternative: Option<TextAlternative>,
   children: Vec<TagChild>,
 }
 
@@ -339,7 +370,7 @@ impl TagNode {
     Ok(Self {
       id,
       role: logical.role,
-      alt_text: logical.alt_text,
+      alternative: logical.alternative,
       children,
     })
   }
@@ -370,8 +401,14 @@ impl TagNode {
     {
       element.page(page_id);
     }
-    if let Some(alt_text) = &self.alt_text {
-      element.alt(TextStr(alt_text));
+    match &self.alternative {
+      Some(TextAlternative::Description(text)) => {
+        element.alt(TextStr(text));
+      }
+      Some(TextAlternative::Replacement(text)) => {
+        element.actual_text(TextStr(text));
+      }
+      None => {}
     }
     let mut children = element.children();
     for child in &self.children {
@@ -619,79 +656,84 @@ fn build_page_part(
       continue;
     };
     let mut annotations = annotation_children(record, annotation_refs)?;
-    match item {
-      PaintItem::Text(text)
-        if !text.item.style.pdf_painted_artifact
-          && !text.item.text.is_empty()
-          && text.emits_page_content() =>
+    let bitmap = bitmap_text(item);
+    let text = match item {
+      PaintItem::Text(text) if prepared_content_class(item) == ContentClass::Text => {
+        Some(text.as_ref())
+      }
+      _ => bitmap,
+    };
+    if let Some(text) = text {
+      let mut child = tagged_leaf(record.mcid, annotations).ok_or_else(|| {
+        PdfError::Writer(format!(
+          "tagged text paint item {} has no marked-content identifier",
+          record.item_index
+        ))
+      })?;
+      if bitmap.is_some() {
+        // ISO 32000-1 §14.9.4 permits the complete replacement on the
+        // owning Span. Keep nominal glyph advances and ToUnicode intact.
+        let mut span = LogicalNode::standard(StructRole::Span, vec![child]);
+        span.alternative = Some(TextAlternative::Replacement(text.item.text.to_string()));
+        child = LogicalChild::Node(span);
+      }
+      if text.item.style.italic {
+        child = LogicalChild::Node(LogicalNode::custom(b"Em", StructRole::Span, child));
+      }
+      if text.item.style.bold {
+        child = LogicalChild::Node(LogicalNode::custom(b"Strong", StructRole::Span, child));
+      }
+      if let Some(frame_index) = text.tag_source_frame_index()
+        && document
+          .frames
+          .get(frame_index)
+          .is_some_and(|frame| frame.kind == "table")
       {
-        let mut child = tagged_leaf(record.mcid, annotations).ok_or_else(|| {
-          PdfError::Writer(format!(
-            "tagged text paint item {} has no marked-content identifier",
-            record.item_index
-          ))
-        })?;
-        if text.item.style.italic {
-          child = LogicalChild::Node(LogicalNode::custom(b"Em", StructRole::Span, child));
-        }
-        if text.item.style.bold {
-          child = LogicalChild::Node(LogicalNode::custom(b"Strong", StructRole::Span, child));
-        }
-        if let Some(frame_index) = text.tag_source_frame_index()
-          && document
-            .frames
-            .get(frame_index)
-            .is_some_and(|frame| frame.kind == "table")
-        {
-          let (row_index, cell_index, header) = table_cell_position(document, text).unwrap_or((
-            text.tag_source_line_index().unwrap_or(0),
-            0,
-            false,
-          ));
-          push_table_text_child(
-            &mut blocks,
-            frame_index,
-            row_index,
-            cell_index,
-            header,
-            child,
-          );
-          continue;
-        }
+        let (row_index, cell_index, header) = table_cell_position(document, text).unwrap_or((
+          text.tag_source_line_index().unwrap_or(0),
+          0,
+          false,
+        ));
+        push_table_text_child(
+          &mut blocks,
+          frame_index,
+          row_index,
+          cell_index,
+          header,
+          child,
+        );
+        continue;
+      }
 
-        let key = if let Some(frame_index) = text.tag_source_frame_index() {
-          ParagraphTagKey::Frame(frame_index)
-        } else if let Some(path) = text.tag_source_path() {
-          ParagraphTagKey::Source(path.to_vec())
-        } else {
-          ParagraphTagKey::Loose(record.item_index)
-        };
-        let is_note = text
-          .tag_source_frame_index()
-          .and_then(|index| document.frames.get(index))
-          .is_some_and(|frame| frame.kind == "notes");
-        push_paragraph_text_child(&mut blocks, key, is_note, text.item.text.as_ref(), child);
-      }
-      _ => {
-        if let Some(alt_text) = paint_item_alt_text(item) {
-          let mcid = record.mcid.ok_or_else(|| {
-            PdfError::Writer(format!(
-              "tagged figure paint item {} has no marked-content identifier",
-              record.item_index
-            ))
-          })?;
-          let figure = LogicalNode::figure(alt_text.to_string(), mcid);
-          let node = if annotations.is_empty() {
-            figure
-          } else {
-            annotations.push(LogicalChild::Node(figure));
-            LogicalNode::link(annotations)
-          };
-          blocks.push(PageTagBlock::Node(node));
-        } else if !annotations.is_empty() {
-          blocks.push(PageTagBlock::Node(LogicalNode::link(annotations)));
-        }
-      }
+      let key = if let Some(frame_index) = text.tag_source_frame_index() {
+        ParagraphTagKey::Frame(frame_index)
+      } else if let Some(path) = text.tag_source_path() {
+        ParagraphTagKey::Source(path.to_vec())
+      } else {
+        ParagraphTagKey::Loose(record.item_index)
+      };
+      let is_note = text
+        .tag_source_frame_index()
+        .and_then(|index| document.frames.get(index))
+        .is_some_and(|frame| frame.kind == "notes");
+      push_paragraph_text_child(&mut blocks, key, is_note, text.item.text.as_ref(), child);
+    } else if let Some(alt_text) = paint_item_alt_text(item) {
+      let mcid = record.mcid.ok_or_else(|| {
+        PdfError::Writer(format!(
+          "tagged figure paint item {} has no marked-content identifier",
+          record.item_index
+        ))
+      })?;
+      let figure = LogicalNode::figure(alt_text.to_string(), mcid);
+      let node = if annotations.is_empty() {
+        figure
+      } else {
+        annotations.push(LogicalChild::Node(figure));
+        LogicalNode::link(annotations)
+      };
+      blocks.push(PageTagBlock::Node(node));
+    } else if !annotations.is_empty() {
+      blocks.push(PageTagBlock::Node(LogicalNode::link(annotations)));
     }
   }
 
@@ -876,7 +918,7 @@ fn heading_tag_node(level: u16, children: Vec<LogicalChild>) -> LogicalNode {
   };
   LogicalNode {
     role,
-    alt_text: None,
+    alternative: None,
     children,
   }
 }

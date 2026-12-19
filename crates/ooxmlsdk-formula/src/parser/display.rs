@@ -62,17 +62,10 @@ pub(crate) fn display_excel_formula_text(source: &str, ui_language: Option<&str>
         edits.push((token.start, token.end, prefix));
         edits.push((tokens[close].end, tokens[close].end, suffix));
       }
-    } else if include_str!("excel_future_function_names.txt")
-      .split_ascii_whitespace()
-      .any(|known| known == upper)
-    {
+    } else if let Some(function) = crate::excel_future_function_name(&upper) {
       // The MS-XLSX Functions table lists these storage names independently of which
       // functions this evaluator implements. Unknown future names stay intact.
-      let prefix_len = if upper.starts_with("_XLFN._XLWS.") {
-        12
-      } else {
-        6
-      };
+      let prefix_len = upper.len() - function.len();
       edits.push((token.start, token.start + prefix_len, ""));
     }
   }

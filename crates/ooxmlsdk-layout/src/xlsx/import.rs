@@ -30,6 +30,62 @@ pub(crate) struct ExcelImport {
 }
 
 impl ExcelImport {
+  pub(super) fn from_binary_sheets(
+    mut sheets: Vec<CalcSheet>,
+    globals: WorkbookGlobals,
+    styles: StylesCatalog,
+    defined_names: DefinedNamesCatalog,
+    cached_sheets: Vec<super::formula::CachedSheet>,
+    locales: &OfficeLocaleContext,
+    options: &LayoutOptions,
+  ) -> Self {
+    let mut formula_context = FormulaContext::new(
+      globals.settings.date_system,
+      options.field_update_datetime,
+      locales.ui_language(),
+    )
+    .with_excel_clock(options.excel_now_serial_millis)
+    .with_format_locale(locales.format_locale())
+    .with_workbook_calculation(&globals.calculation, &sheets)
+    .with_worksheet_geometry(&sheets, &styles);
+    formula_context.cached_sheets = cached_sheets;
+    let workbook_catalog = WorkbookCatalog::default();
+    formula_context.recorded_random_values = options.excel_random_values.clone();
+    let (source_file_name, source_file_directory) = source_file_location(options);
+    let refreshed_formula_cells = if sheets
+      .iter()
+      .flat_map(|s| &s.rows)
+      .flat_map(|r| &r.cells)
+      .any(|cell| cell.formula.is_some())
+    {
+      super::formula::recalculate_formula_cells(
+        &mut sheets,
+        &defined_names,
+        &workbook_catalog,
+        &formula_context,
+      )
+    } else {
+      Default::default()
+    };
+    let excel_2007_chart_defaults =
+      super::styles::office_2007_theme(globals.settings.default_theme_version);
+    Self {
+      sheets,
+      globals,
+      styles,
+      defined_names,
+      workbook_catalog,
+      excel_2007_chart_defaults,
+      legacy_chart_paint_defaults: true,
+      source_file_name,
+      source_file_directory,
+      field_update_datetime: options.field_update_datetime,
+      refreshed_formula_cells,
+      formula_context,
+      relative_formula_context: OnceLock::new(),
+    }
+  }
+
   pub(crate) fn import_document(
     package: &SpreadsheetDocument,
     options: &LayoutOptions,
@@ -80,18 +136,11 @@ impl ExcelImport {
     formula_context.recorded_random_values = options.excel_random_values.clone();
     formula_context.local_cube =
       super::data_model::read_local_cube(package, &workbook_part, &sheets).map(Arc::new);
-    let (directory, file) = options
-      .source_file_path
-      .as_deref()
-      .and_then(|path| path.rfind(['/', '\\']).map(|end| path.split_at(end + 1)))
-      .unwrap_or_default();
-    let source_file_name = options
-      .source_file_name
-      .clone()
-      .or_else(|| (!file.is_empty()).then(|| file.to_string()));
-    formula_context.workbook_location = source_file_name
-      .as_ref()
-      .map(|name| format!("{directory}{name}"));
+    let (source_file_name, source_file_directory) = source_file_location(options);
+    formula_context.workbook_location = source_file_name.as_ref().map(|name| {
+      let directory = source_file_directory.as_deref().unwrap_or_default();
+      format!("{directory}{name}")
+    });
     let refreshed_formula_cells = super::formula::recalculate_formula_cells(
       &mut sheets,
       &fragment.defined_names,
@@ -107,7 +156,7 @@ impl ExcelImport {
       excel_2007_chart_defaults,
       legacy_chart_paint_defaults,
       source_file_name,
-      source_file_directory: (!directory.is_empty()).then(|| directory.to_string()),
+      source_file_directory,
       field_update_datetime: options.field_update_datetime,
       refreshed_formula_cells,
       formula_context,
@@ -125,6 +174,19 @@ impl ExcelImport {
       )
     })
   }
+}
+
+fn source_file_location(options: &LayoutOptions) -> (Option<String>, Option<String>) {
+  let (directory, file) = options
+    .source_file_path
+    .as_deref()
+    .and_then(|path| path.rfind(['/', '\\']).map(|end| path.split_at(end + 1)))
+    .unwrap_or_default();
+  let name = options
+    .source_file_name
+    .clone()
+    .or_else(|| (!file.is_empty()).then(|| file.to_owned()));
+  (name, (!directory.is_empty()).then(|| directory.to_owned()))
 }
 
 fn spreadsheet_producer_profile(

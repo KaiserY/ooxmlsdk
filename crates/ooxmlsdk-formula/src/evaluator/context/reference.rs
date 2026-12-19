@@ -151,6 +151,18 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
         .or(Some(FormulaValue::Error(FormulaErrorValue::Name)));
     }
     if let Some(sheet_name) = sheet_name {
+      // Keep sparse cells as references until the caller chooses how to
+      // coerce them. IF can test an empty cell and VLOOKUP can use the
+      // ordinary column index without expanding a full-column matrix.
+      if let Some(sheet) = self
+        .book
+        .external_sheet_ids
+        .get(&link_index)
+        .and_then(|sheets| sheets.get(&sheet_name.to_ascii_uppercase()))
+        && let Some(range) = crate::parser::parse_formula_range(*sheet, name)
+      {
+        return Some(FormulaValue::Reference(range));
+      }
       if name.contains(':') {
         let range = QualifiedRange::parse_a1(self.current_sheet, name).ok()?;
         let start_row = range.range.start.row.min(range.range.end.row);
@@ -309,41 +321,35 @@ impl<'a, 'doc> FormulaEvaluator<'a, 'doc> {
     range: &QualifiedRange<'doc>,
   ) -> Vec<(CellAddress, FormulaValue<'doc>)> {
     let sheets = self.range_sheet_ids(range);
-    if range.range.cell_count_hint() > MAX_EXPANDED_RANGE_CELLS {
-      let mut cells = Vec::new();
-      for sheet in sheets {
-        let mut addresses = self
-          .book
-          .cells
-          .range(
-            (sheet, CellAddress { column: 0, row: 0 })
-              ..=(
-                sheet,
-                CellAddress {
-                  column: u32::MAX,
-                  row: u32::MAX,
-                },
-              ),
-          )
-          .filter_map(|((cell_sheet, address), _)| {
-            (*cell_sheet == sheet && cell_in_range(*address, &range.range)).then_some(*address)
-          })
-          .collect::<Vec<_>>();
-        addresses.sort_by_key(|address| (address.row, address.column));
-        cells.extend(
-          addresses
-            .into_iter()
-            .map(|address| (address, self.book.cell_value(sheet, address))),
-        );
-      }
-      return cells;
-    }
-
     let start_row = range.range.start.row.min(range.range.end.row);
     let end_row = range.range.start.row.max(range.range.end.row);
     let start_column = range.range.start.column.min(range.range.end.column);
     let end_column = range.range.start.column.max(range.range.end.column);
     let mut values = Vec::new();
+    if range.range.cell_count_hint() > MAX_EXPANDED_RANGE_CELLS {
+      // CellAddress is ordered by column and then row. A single-column
+      // reference already has the desired order and exact bounds.
+      let first = CellAddress {
+        column: start_column,
+        row: start_row,
+      };
+      let last = CellAddress {
+        column: end_column,
+        row: end_row,
+      };
+      for sheet in sheets {
+        let offset = values.len();
+        for (&(_, address), value) in self.book.cells.range((sheet, first)..=(sheet, last)) {
+          if (start_row..=end_row).contains(&address.row) {
+            values.push((address, value.clone()));
+          }
+        }
+        if start_column != end_column && start_row != end_row {
+          values[offset..].sort_unstable_by_key(|(address, _)| (address.row, address.column));
+        }
+      }
+      return values;
+    }
     for sheet in sheets {
       for row in start_row..=end_row {
         for column in start_column..=end_column {

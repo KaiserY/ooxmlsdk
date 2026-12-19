@@ -126,16 +126,96 @@ pub(super) fn apply_floating_picture_frame(
     return;
   }
   *preset = Some(a::ShapeTypeValues::Rectangle);
+  set_picture_outsets(image, width);
+}
+
+/// The binary picture frame has the same built-in guides as spt75.
+/// Evaluate its two signed half-pens in the 21600 coordinate space before
+/// mapping the path to points. The bitmap itself keeps its original bounds.
+pub(super) fn apply_office_art_picture_frame(
+  image: &mut super::InlineImage,
+  frame: &mut super::InlineShape,
+) {
+  use common::PathCommand::{Close, LineTo, MoveTo};
+  let Some(pen) = frame.stroke else { return };
+  set_picture_outsets(image, pen.width_pt);
+  let Some(pixels) = super::vml_formula_integer(super::word_vml_pen_pixels(pen.width_pt)) else {
+    return;
+  };
+  // The VML guides divide each signed value before mapping it. At a
+  // half-pixel tie the result rounds toward the greater integer.
+  let half = |signed| super::vml_formula_product(signed, 1, 2);
+  let axis = |size: f32| {
+    let span = super::vml_formula_integer(
+      f64::from(size) * f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI)
+        / f64::from(crate::units::POINTS_PER_INCH),
+    )?;
+    let map =
+      |v| super::vml_formula_product(v, 21600, span).map(|value| value as f32 * size / 21600.0);
+    let start = map(half(-pixels.checked_add(1)?)?)?;
+    let end = size + map(half(pixels - 1)?)?;
+    Some((start, end))
+  };
+  let (Some((x0, x1)), Some((y0, y1))) = (axis(frame.width_pt), axis(frame.height_pt)) else {
+    return;
+  };
+  let point = |x, y| common::Point {
+    x: common::Pt(x),
+    y: common::Pt(y),
+  };
+  frame.geometry = super::InlineShapeGeometry::Path {
+    paths: vec![common::DrawingPath {
+      commands: vec![
+        MoveTo(point(x0, y0)),
+        LineTo(point(x0, y1)),
+        LineTo(point(x1, y1)),
+        LineTo(point(x1, y0)),
+        Close,
+      ],
+      ..Default::default()
+    }],
+    outline: None,
+    preset: Some(a::ShapeTypeValues::Rectangle),
+  };
+}
+
+pub(super) fn office_art_picture_outsets(offset: f32, size: f32, outset: f32) -> (f32, f32) {
+  use super::layout::office_art_edge_remainder;
+  (
+    outset + office_art_edge_remainder(offset),
+    outset - office_art_edge_remainder(offset + size),
+  )
+}
+
+fn set_picture_outsets(image: &mut super::InlineImage, width: f32) {
   // Native pen/axis controls distinguish this screen-device enclosure from
   // the 600-DPI painted path. Even an enabled zero-width pen reserves one
   // screen pixel. Existing floating metrics select the joint aligned frame;
   // absolute offsets keep the bitmap origin, independently of these outsets.
-  const DEVICE_STEP_PT: f32 = 72.0 / 96.0;
-  let outset = (width.max(DEVICE_STEP_PT) / DEVICE_STEP_PT).ceil() * DEVICE_STEP_PT;
-  image.effect_left_pt = outset;
-  image.effect_top_pt = outset;
-  image.effect_right_pt = outset;
-  image.effect_bottom_pt = outset;
+  let step = crate::units::POINTS_PER_CSS_PIXEL;
+  let outset = (width.max(step) / step).ceil() * step;
+  let super::ImagePlacement::Floating(placement) = image.placement else {
+    return;
+  };
+  let axis = |aligned: bool, offset: f32, size: f32| {
+    if aligned && placement.paint_order.is_office_art() {
+      // Alignment replaces the cached SPA offsets, but each edge keeps
+      // the remainder from its nearest screen pixel.
+      office_art_picture_outsets(offset, size, outset)
+    } else {
+      (outset, outset)
+    }
+  };
+  (image.effect_left_pt, image.effect_right_pt) = axis(
+    placement.horizontal_alignment.is_some(),
+    placement.horizontal_offset_pt,
+    image.width_pt,
+  );
+  (image.effect_top_pt, image.effect_bottom_pt) = axis(
+    placement.vertical_alignment.is_some(),
+    placement.vertical_offset_pt,
+    image.height_pt,
+  );
 }
 
 pub(super) fn png_goal_twips(data: &[u8]) -> Option<(f64, f64)> {
@@ -249,11 +329,96 @@ pub(super) fn inline_bitmap_size(data: &[u8], width: f32, height: f32) -> Option
 /// twips, realizes origin and extent independently on the 600-DPI printer,
 /// then exports the two endpoints in integral twips.
 /// In particular, rounding a width alone loses the origin's fractional twip.
-pub(super) fn inline_paint_bounds(mut bounds: common::Rect) -> common::Rect {
-  let axis = |origin: f32, extent: f32| {
-    let origin_twips = f64::from((origin * 20.0).round());
-    let first = (origin_twips / 2.4).round();
-    let last = first + (f64::from(extent) / 0.12).round();
+pub(super) fn inline_paint_bounds(bounds: common::Rect) -> common::Rect {
+  let first = |pt: f32| (f64::from((pt * 20.0).round()) / 2.4).round();
+  let height = (f64::from(bounds.size.height.0) / PRINTER_DOT_PT).round();
+  printer_bounds(
+    bounds,
+    first(bounds.origin.x.0),
+    first(bounds.origin.y.0),
+    height,
+  )
+}
+
+/// A centered PICF occupies its scaled printer dots before Word halves
+/// the remaining line width. The character frame used to wrap the line
+/// has already lost the fractional twip and can be one dot narrower.
+pub(super) fn centered_bitmap_offset(available: f32, width: f32) -> f32 {
+  let line = common::wordprocessing_device::source_coordinate(available);
+  let picture = (f64::from(width) / PRINTER_DOT_PT).round() as i64;
+  (((line - picture).max(0) / 2) as f64 * PRINTER_DOT_PT) as f32
+}
+
+const PRINTER_DOT_PT: f64 =
+  crate::units::POINTS_PER_INCH as f64 / crate::units::OFFICE_FIXED_OUTPUT_DPI as f64;
+
+/// Word realizes the grid line's origin and its extra leading separately.
+/// Keep this rounding local to paint so it cannot accumulate across rows.
+pub(super) fn grid_bitmap_top(line_top: f32, leading: f32) -> f32 {
+  use common::wordprocessing_device::source_coordinate;
+  let dots = source_coordinate(line_top) + source_coordinate(leading);
+  (dots as f64 * PRINTER_DOT_PT) as f32
+}
+
+/// The centered top already owns a printer dot. Reconstructing it from
+/// a character baseline can lose that dot at a half-dot image height.
+pub(super) fn grid_bitmap_bounds(bounds: common::Rect) -> common::Rect {
+  let top = common::wordprocessing_device::source_coordinate(bounds.origin.y.0);
+  bitmap_bounds_at_top(bounds, top as f64, picf_bitmap_dots(bounds.size.height.0))
+}
+
+/// PICMID scales twips by thousandths. A half-dot height such as 9.78 pt
+/// need not be a whole twip. Compare the midpoint in the same precision
+/// as the stored extent so widening it cannot move a tie down one dot.
+fn picf_bitmap_dots(extent: f32) -> f64 {
+  let lower = (f64::from(extent) / PRINTER_DOT_PT).floor();
+  let midpoint = ((lower + 0.5) * PRINTER_DOT_PT) as f32;
+  if extent < midpoint {
+    lower
+  } else {
+    lower + 1.0
+  }
+}
+
+/// Inline bitmap lines end at the printer baseline. Preserve the text
+/// position until the line is mapped to dots, then subtract the independently
+/// scaled PICF extent. Consecutive centered pictures share the same boundary
+/// at half-dot ties, even when the image spans an odd number of dots.
+fn inline_picture_bottom_dots(bounds: common::Rect, baseline_gap: f32) -> f64 {
+  use common::wordprocessing_device::{authored_points, source_coordinate_precise};
+  // A picture reaching the baseline has no trailing spacing to shrink.
+  // As in line_baseline::position, an extra dot in the positioned line
+  // stays below the baseline. The line ascent uses 1/4096 pt units, but
+  // the bitmap writer maps the source extent directly to printer dots.
+  let y = f64::from(bounds.origin.y.0);
+  let height = authored_points(bounds.size.height.0);
+  let gap = f64::from(baseline_gap);
+  let ascent = height + gap;
+  let baseline = source_coordinate_precise(y + ascent)
+    .min(source_coordinate_precise(y) + source_coordinate_precise(ascent));
+  baseline as f64 - (gap / PRINTER_DOT_PT).round()
+}
+
+pub(super) fn inline_bitmap_line_bounds(bounds: common::Rect, baseline_gap: f32) -> common::Rect {
+  let bottom = inline_picture_bottom_dots(bounds, baseline_gap);
+  let dots = picf_bitmap_dots(bounds.size.height.0);
+  bitmap_bounds_at_top(bounds, bottom - dots, dots)
+}
+
+pub(super) fn inline_metafile_line_top(bounds: common::Rect, baseline_gap: f32) -> f32 {
+  let height = common::wordprocessing_device::authored_points(bounds.size.height.0);
+  let top = inline_picture_bottom_dots(bounds, baseline_gap) - (height / PRINTER_DOT_PT).round();
+  (top * PRINTER_DOT_PT) as f32
+}
+
+fn bitmap_bounds_at_top(bounds: common::Rect, top: f64, dots: f64) -> common::Rect {
+  let left = (f64::from(bounds.origin.x.0) / PRINTER_DOT_PT - 0.5).ceil();
+  printer_bounds(bounds, left, top, dots)
+}
+
+fn printer_bounds(mut bounds: common::Rect, left: f64, top: f64, height: f64) -> common::Rect {
+  let axis = |first: f64, dots: f64| {
+    let last = first + dots;
     let first_twips = (first * 2.4).round();
     let last_twips = (last * 2.4).round();
     (
@@ -261,8 +426,11 @@ pub(super) fn inline_paint_bounds(mut bounds: common::Rect) -> common::Rect {
       ((last_twips - first_twips) / 20.0) as f32,
     )
   };
-  (bounds.origin.x.0, bounds.size.width.0) = axis(bounds.origin.x.0, bounds.size.width.0);
-  (bounds.origin.y.0, bounds.size.height.0) = axis(bounds.origin.y.0, bounds.size.height.0);
+  (bounds.origin.x.0, bounds.size.width.0) = axis(
+    left,
+    (f64::from(bounds.size.width.0) / PRINTER_DOT_PT).round(),
+  );
+  (bounds.origin.y.0, bounds.size.height.0) = axis(top, height);
   bounds
 }
 
@@ -271,8 +439,7 @@ pub(super) fn inline_paint_bounds(mut bounds: common::Rect) -> common::Rect {
 /// baseline for all of its objects. Its displacement and the PICF picture
 /// height are each mapped to device dots independently.
 pub(super) fn inline_object_printer_top(top: f32, height: f32, baseline_gap: f32) -> f32 {
-  let dot =
-    f64::from(crate::units::POINTS_PER_INCH) / f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI);
+  let dot = PRINTER_DOT_PT;
   let twips_per_dot = dot * f64::from(crate::units::TWIPS_PER_POINT);
   let frame_bottom = f64::from(top) + f64::from(height);
   let baseline_twips = ((frame_bottom + f64::from(baseline_gap)) * 20.0).round();
@@ -343,6 +510,37 @@ pub(super) fn frame_test_image(weight: f32, changes: &[(&str, &str)]) -> super::
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn binary_picture_frame_matches_the_builtin_vml_guides() {
+    for weight in [0.0, 0.05, 0.24, 0.25, 0.75, 0.76, 1.5, 3.0, 6.0] {
+      let mut image = frame_test_image(weight, &[]);
+      let mut frame = *image.picture_frame.take().unwrap();
+      let super::super::InlineShapeGeometry::Path { paths, .. } = frame.geometry else {
+        panic!("VML picture path")
+      };
+      frame.geometry = super::super::InlineShapeGeometry::Rectangle;
+      frame.stroke.as_mut().unwrap().width_pt = weight;
+      apply_office_art_picture_frame(&mut image, &mut frame);
+      let super::super::InlineShapeGeometry::Path { paths: binary, .. } = frame.geometry else {
+        panic!("OfficeArt picture path")
+      };
+      assert_eq!(paths[0].commands.len(), binary[0].commands.len());
+      for (vml, doc) in paths[0].commands.iter().zip(&binary[0].commands) {
+        use common::PathCommand::*;
+        match (vml, doc) {
+          (MoveTo(a), MoveTo(b)) | (LineTo(a), LineTo(b)) => {
+            assert!(
+              (a.x.0 - b.x.0).abs() < 0.001 && (a.y.0 - b.y.0).abs() < 0.001,
+              "{weight} pt: {a:?} vs {b:?}"
+            );
+          }
+          (Close, Close) => {}
+          _ => panic!("picture contour"),
+        }
+      }
+    }
+  }
 
   #[test]
   fn vml_picture_template_keeps_screen_enclosure_and_printer_pen_independent() {
@@ -715,6 +913,103 @@ mod tests {
         scale
       );
       assert_eq!(scaled_dimension_pt(authored, goal), Some(realized));
+    }
+  }
+
+  #[test]
+  fn grid_bitmap_centers_from_the_realized_line_origin() {
+    // Native top-margin sweeps move a 214.75 pt picture in a 215.20 pt
+    // line by one printer dot at the line origin's boundary.
+    for (line_top, dots) in [(70.9, 593), (71.1, 595), (527.8485, 4401)] {
+      assert_eq!(
+        grid_bitmap_top(line_top, 0.2246),
+        (dots as f64 * PRINTER_DOT_PT) as f32
+      );
+    }
+    let mut bounds = common::Rect::default();
+    bounds.origin.y = common::Pt(grid_bitmap_top(399.7989, 3.5999));
+    bounds.size.height = common::Pt(73.5);
+    let bounds = grid_bitmap_bounds(bounds);
+    assert_eq!(bounds.origin.y.0, 403.45);
+    assert_eq!(bounds.size.height.0, 73.55);
+  }
+
+  #[test]
+  fn centered_bitmap_uses_scaled_picf_dots_before_twip_endpoints() {
+    // Word exports of a 10274-twip PICF on a 440.65pt line. The center
+    // shifts by a dot if these widths first pass through the host twips.
+    for (scale, x, width) in [
+      (465, 190.8, 238.9),
+      (472, 189.0, 242.5),
+      (479, 187.2, 246.1),
+      (484, 186.0, 248.65),
+    ] {
+      let scaled = 10274.0 * scale as f32 / 20000.0;
+      let origin = 90.0 + centered_bitmap_offset(440.65, scaled);
+      let bounds = inline_bitmap_line_bounds(
+        common::Rect {
+          origin: common::Point {
+            x: common::Pt(origin),
+            y: common::Pt(0.0),
+          },
+          size: common::Size {
+            width: common::Pt(scaled),
+            height: common::Pt(72.0),
+          },
+        },
+        0.0,
+      );
+      assert_eq!((bounds.origin.x.0, bounds.size.width.0), (x, width));
+    }
+  }
+
+  #[test]
+  fn vml_picture_picf_half_dot_height_has_independent_line_and_paint_rounding() {
+    // 1200-twip JPEG at 16.3% and the adjacent PICMID scale units.
+    for (scale, dots) in [(162, 81.0), (163, 82.0), (164, 82.0)] {
+      let height = 1200.0 * scale as f32 / 20_000.0;
+      assert_eq!(picf_bitmap_dots(height), dots);
+    }
+    // Word exports of a 9000-twip PICF scaled at 27.4%, 28.6% and 29%.
+    for (height, top, bottom) in [
+      (123.3, 70.1, 193.45),
+      (128.7, 69.95, 198.7),
+      (130.5, 70.1, 200.65),
+    ] {
+      let mut bounds = common::Rect::default();
+      bounds.origin.y = common::Pt(70.097_66);
+      bounds.size.height = common::Pt(height);
+      let out = inline_bitmap_line_bounds(bounds, 0.0);
+      assert_eq!(out.origin.y.0, top);
+      assert!((out.origin.y.0 + out.size.height.0 - bottom).abs() < 0.001);
+    }
+  }
+
+  #[test]
+  fn vml_picture_printer_baseline_and_centered_strip() {
+    for (x, expected) in [(193.5, 193.45), (268.5, 268.45), (343.5, 343.45)] {
+      let rect = inline_bitmap_line_bounds(
+        common::Rect {
+          origin: common::Point {
+            x: common::Pt(x),
+            y: common::Pt(280.0371),
+          },
+          size: common::Size {
+            width: common::Pt(75.0),
+            height: common::Pt(56.25),
+          },
+        },
+        0.0,
+      );
+      assert_eq!(
+        [
+          rect.origin.x.0,
+          rect.origin.y.0,
+          rect.size.width.0,
+          rect.size.height.0
+        ],
+        [expected, 279.95, 75.0, 56.3]
+      );
     }
   }
 

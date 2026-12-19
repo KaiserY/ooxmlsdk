@@ -102,13 +102,14 @@ fn can_realize_advances(run: &TextLineRun<'_>) -> bool {
   !run.text.is_empty()
     && run.kind == TextLineRunKind::Text
     && run.math.is_none()
-    && run.style.symbol_font_family.is_none()
+    // prepare_font_runs has already selected a:sym and a:ea.
     && run.style.semantic_character_advances_pt.is_none()
     && (run.text.is_ascii()
-      || run
-        .text
-        .chars()
-        .all(|c| matches!(c.script(), Script::Latin | Script::Common)))
+      || run.text.chars().all(|c| {
+        matches!(c.script(), Script::Latin | Script::Common)
+          || super::east_asian_line_break_script(c)
+          || super::is_drawingml_symbol_char(c)
+      }))
 }
 
 fn realize_group(
@@ -166,14 +167,21 @@ fn set_paint_advances(run: &mut TextLineRun<'_>, advances: Arc<[f32]>) -> f32 {
 /// the physical positions no longer follow that spacing. PowerPoint also
 /// skips a soft break immediately before a collapsed character, even if the
 /// preceding space belongs to a different run.
-pub(super) fn wrap_collapsed_cells<'a>(
+/// East Asian paragraphs use the same Unicode break opportunities on
+/// the master grid even when a shorter run fits at a punctuation boundary.
+pub(super) fn wrap_cells<'a>(
   text: &str,
   runs: &[PreparedTextRun<'a>],
   context: TextLineLayoutContext<'_>,
   emergency: bool,
+  east_asian: bool,
   metrics: &mut TextMetrics,
 ) -> Option<Vec<TextLine<'a>>> {
-  if !runs.iter().any(|run| run.style.character_spacing_pt < 0.0) {
+  let master = east_asian
+    && context.east_asian_line_break
+    && !text.contains('\n')
+    && runs.iter().all(|run| run.style.character_spacing_pt == 0.);
+  if !master && !runs.iter().any(|run| run.style.character_spacing_pt < 0.0) {
     return None;
   }
   let edges: Vec<_> = GraphemeClusterSegmenter::new().segment_str(text).collect();
@@ -186,7 +194,17 @@ pub(super) fn wrap_collapsed_cells<'a>(
     for glyph in shaped.glyphs {
       let byte = run.range.start + glyph.text_range.start;
       let end = edges.partition_point(|&edge| edge <= byte);
-      *positions.get_mut(end)? += f64::from(glyph.x_advance_em * glyph.font_size_pt);
+      *positions.get_mut(end)? += f64::from(if master {
+        crate::text_metrics::powerpoint_master_grid(
+          glyph.x_advance_em
+            * run
+              .style
+              .drawingml_nominal_font_size_pt
+              .unwrap_or(glyph.font_size_pt),
+        )
+      } else {
+        glyph.x_advance_em * glyph.font_size_pt
+      });
       collapsed[end - 1] |= run.style.character_spacing_pt < 0.0;
     }
   }
@@ -199,7 +217,7 @@ pub(super) fn wrap_collapsed_cells<'a>(
     pen += *width;
     *width = pen;
   }
-  if !collapsed.contains(&true) {
+  if !master && !collapsed.contains(&true) {
     return None;
   }
 
@@ -237,6 +255,15 @@ pub(super) fn wrap_collapsed_cells<'a>(
       }
       let word = &text[edges[word_start]..edges[word_end]];
       let trimmed = word.trim_end_matches(is_breakable_wrap_space);
+      // ICU keeps closing punctuation with its preceding character. Allow
+      // the last mark to hang outside the measure, but still paint it.
+      let trimmed = if master && context.hanging_punctuation {
+        trimmed
+          .strip_suffix(super::is_hanging_punctuation)
+          .unwrap_or(trimmed)
+      } else {
+        trimmed
+      };
       let fit = edges.partition_point(|&b| b <= edges[word_start] + trimmed.len()) - 1;
       if word_start > line_start && positions[fit] - positions[line_start] > line_width + 0.01 {
         lines.push(render(line_start..word_start, metrics));

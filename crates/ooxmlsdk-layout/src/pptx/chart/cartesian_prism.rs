@@ -102,9 +102,13 @@ impl PrismMesh {
 
   fn edge(&mut self, a: Vertex, b: Vertex, stroke: Option<(RgbColor, f32)>) {
     if let Some((pen, radius)) = stroke {
-      for tri in word_parallel_lines::tube(&[a, b], radius) {
-        self.triangle(tri, [pen; 3]);
-      }
+      self.stroke(&[a, b], pen, radius);
+    }
+  }
+
+  pub(super) fn stroke(&mut self, path: &[Vertex], pen: RgbColor, radius: f32) {
+    for tri in word_parallel_lines::tube(path, radius) {
+      self.triangle(tri, [pen; 3]);
     }
   }
 

@@ -73,7 +73,7 @@ impl Bands {
     border
       .filter(|border| native_brush(*border))
       .map_or_else(Self::default, |border| Self {
-        widths: vml_picture_borders::device_bands(border),
+        widths: crate::docx::border_bands::device_bands(border),
         colors: vml_picture_borders::band_colors(border),
         shadow: border.shadow,
       })
@@ -242,6 +242,27 @@ pub(super) fn paint(
   borders: ParagraphBordersModel,
   image: &crate::docx::InlineImage,
 ) {
+  if image.rotation_deg == 0.0
+    && !image.flip_horizontal
+    && !image.flip_vertical
+    && (borders
+      .top
+      .is_some_and(|b| b.dash_pattern != BorderDashPattern::Solid)
+      || borders
+        .bottom
+        .is_some_and(|b| b.dash_pattern != BorderDashPattern::Solid))
+  {
+    let mut page = empty_page(setup, 0);
+    if paragraph_border_bands::paint_frame(
+      &mut page,
+      (x, y, x + width, y + height),
+      borders,
+      paragraph_border_bands::Reference::Picture,
+    ) {
+      items.extend(page.items);
+      return;
+    }
+  }
   let start = items.len();
   let [top, right, bottom, left] =
     [borders.top, borders.right, borders.bottom, borders.left].map(Bands::new);

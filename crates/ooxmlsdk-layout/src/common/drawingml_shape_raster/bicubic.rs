@@ -1,5 +1,7 @@
 //! GDI+ HighQualityBicubic sampling of a flat rectangular picture material.
 
+use ooxmlsdk_render::gdiplus_resample::gdiplus_cubic_integral as cubic_integral;
+
 use super::{
   FillRule, ImageItem, RgbaImage, SkTransform, Surface, path_coverage, path_from_commands,
 };
@@ -14,21 +16,6 @@ pub(super) enum PictureBoundary {
 struct FilterSpan {
   start: usize,
   weights: Vec<f32>,
-}
-
-// Integral from zero of the Keys cubic with a = -1. GDI+ impulse images
-// show that each source texel contributes its unit interval under this
-// kernel. On a shrinking axis the support expands with the source footprint.
-fn cubic_integral(x: f64) -> f64 {
-  let t = x.abs().min(2.0);
-  let area = if t <= 1.0 {
-    t + t * t * t * (t * 0.25 - 2.0 / 3.0)
-  } else {
-    // Express the outer segment relative to 2 to retain the small negative lobe.
-    let d = t - 2.0;
-    0.5 - d * d * d * (1.0 / 3.0 + d * 0.25)
-  };
-  area.copysign(x)
 }
 
 fn axis_spans(

@@ -211,6 +211,7 @@ fn push_worksheet_diagram_blip(
     tile.as_deref(),
     fill.rotate_with_shape.is_some_and(bool::from),
     DrawingMlImageFillInput {
+      binary_preview: None,
       rect,
       clip_path,
       authored_rotation_deg: transform.and_then(|t| t.rotation).unwrap_or_default() as f32

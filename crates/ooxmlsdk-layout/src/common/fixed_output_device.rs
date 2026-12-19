@@ -11,6 +11,45 @@ use crate::model::PageSetup;
 pub(super) const SOURCE_DPI: f64 = 600.0;
 const OUTPUT_DPI: f64 = 3000.0;
 
+/// Excel links consecutive DELs together when a linked control borders
+/// the run. Layout sees the complete cell. Rasterization sees only the
+/// resulting text operation after the first DEL splits it.
+pub fn excel_del_linking(text: &str) -> impl FnMut(usize) -> bool + '_ {
+  let linked = |byte: &u8| matches!(byte, 1..=8 | 14..=27);
+  excel_control_runs(text, 0x7f, move |left, right| {
+    left.as_bytes().last().is_some_and(linked) || right.as_bytes().first().is_some_and(linked)
+  })
+}
+
+// Excel resolves adjacent DELs or form feeds as one run. Cache its
+// classification so sequential glyph lookups stay linear.
+pub(crate) fn excel_control_runs<'a, T: Copy + Default + 'a>(
+  text: &'a str,
+  control: u8,
+  classify: impl Fn(&str, &str) -> T + 'a,
+) -> impl FnMut(usize) -> T + 'a {
+  debug_assert!(control.is_ascii_control());
+  let bytes = text.as_bytes();
+  let mut run = 0..0;
+  let mut result = T::default();
+  move |offset| {
+    if bytes.get(offset) != Some(&control) {
+      return T::default();
+    }
+    if !run.contains(&offset) {
+      let left = bytes[..offset].iter().rposition(|&b| b != control);
+      let right = offset
+        + bytes[offset..]
+          .iter()
+          .take_while(|&&b| b == control)
+          .count();
+      run = left.map_or(0, |i| i + 1)..right;
+      result = classify(&text[..run.start], &text[run.end..]);
+    }
+    result
+  }
+}
+
 // Reference DC sizes from the configured Office printer, in portrait order.
 pub(super) const STANDARD_REFERENCES: [([i32; 2], [i32; 2]); 7] = [
   ([5100, 6600], [216, 279]),
@@ -224,6 +263,18 @@ impl PageCoordinates {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn excel_del_linking_respects_the_printer_operation_boundary() {
+    let cell = "A\x07\x7fB\x02\x7f中";
+    assert!(excel_del_linking(cell)(2));
+    let mut operation = excel_del_linking(&cell[2..]);
+    assert!(!operation(0));
+    assert!(operation(3));
+    let mut repeated = excel_del_linking("\x7f\x7f\x7f\x15");
+    assert!(repeated(0) && repeated(1) && repeated(2));
+    assert!(!excel_del_linking("\x1c\x7f\x0b")(1));
+  }
 
   #[test]
   fn powerpoint_replays_each_glyph_advance_at_the_run_origin() {

@@ -170,7 +170,7 @@ impl Dimensions {
         shape_guide: guides
           .into_iter()
           .enumerate()
-          .filter_map(|(i, val)| drawingml_preset_data::diagram_adjustment(preset, i + 1, val))
+          .filter_map(|(i, val)| drawingml_preset_data::normalized_adjustment(preset, i + 1, val))
           .collect(),
       }),
       ..Default::default()

@@ -123,21 +123,55 @@ fn obscured_polygon(shadow: &BezPath, original: &BezPath) -> Option<BezPath> {
   Some(result)
 }
 
-pub(super) fn vector_backdrop(
+pub(super) fn backdrop(
   items: &[PageItem],
   effects: &common::drawingml_image_effects::ImageEffectContainer,
   obscured: bool,
   projection: Option<&common::VmlShadowLayer>,
   bounds: common::Rect,
 ) -> Option<Vec<PageItem>> {
-  use common::drawingml_image_effects::ImageEffect;
+  use common::drawingml_image_effects::{ImageEffect, ImageEffectColorSpace};
   let backdrop = common::drawingml_image_effects::unchanged_foreground_backdrop(effects)?;
   let translation = common::drawingml_image_effects::simple_outer_shadow_translation(&backdrop)?;
-  let [ImageEffect::OuterShadow { color, .. }] = backdrop.effects.as_slice() else {
-    return None;
-  };
   if translation.blur_radius_px != 0.0 {
     return None;
+  }
+  let dx = translation.offset_x_px * units::POINTS_PER_CSS_PIXEL;
+  let dy = translation.offset_y_px * units::POINTS_PER_CSS_PIXEL;
+  let color = translation.color;
+  if let [PageItem::Image(image)] = items
+    && projection.is_none()
+    && image.clip_path.is_empty()
+    && image::guess_format(&image.data).is_ok()
+  {
+    // A sharp picture shadow uses the source alpha at its original
+    // resolution. The foreground retains its own compression and links.
+    let data = common::drawingml_image_effects::apply(
+      &image.data,
+      image.content_type.as_deref(),
+      &[
+        ImageEffect::ColorReplacement(color.color),
+        ImageEffect::AlphaModulateFixed(f32::from(color.alpha) / 255.0),
+      ],
+      ImageEffectColorSpace::SourceSamples,
+    )?;
+    let mut shadow = ImageItem::paint_bitmap(
+      common_rect(
+        image.x_pt + dx,
+        image.y_pt + dy,
+        image.width_pt,
+        image.height_pt,
+      ),
+      data.into(),
+      "image/png",
+    );
+    shadow.crop = image.crop;
+    shadow.rotation_deg = image.rotation_deg;
+    shadow.flip_horizontal = image.flip_horizontal;
+    shadow.flip_vertical = image.flip_vertical;
+    shadow.floating = image.floating;
+    shadow.behind_text = image.behind_text;
+    return Some(vec![PageItem::Image(shadow)]);
   }
   let color = common::Color {
     r: color.color.r,
@@ -164,8 +198,6 @@ pub(super) fn vector_backdrop(
   if paths.is_empty() {
     return None;
   }
-  let dx = translation.offset_x_px * units::POINTS_PER_CSS_PIXEL;
-  let dy = translation.offset_y_px * units::POINTS_PER_CSS_PIXEL;
   for path in &mut paths {
     let filled = !matches!(path.fill, common::Fill::None);
     let caster = || BezPath::from_vec(common::drawingml_stroke::path_kurbo_elements(path));

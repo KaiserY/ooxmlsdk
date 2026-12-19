@@ -1,4 +1,5 @@
 //! Word's inline-picture BRCs, separate from the VML drawing outline.
+use super::border_bands::device_bands;
 use super::{BorderStyle, ImagePlacement, InlineImage, ParagraphBordersModel, RgbColor, v, w, w10};
 
 fn style(
@@ -49,13 +50,6 @@ fn style(
   Some(border)
 }
 
-pub(super) fn device_bands(border: BorderStyle) -> [i64; 5] {
-  super::border_bands::device_widths(border).unwrap_or_else(|| {
-    let twips = (f64::from(border.width_pt) * 20.0).floor() as i64;
-    [(twips * 5 / 12).max(1), 0, 0, 0, 0]
-  })
-}
-
 pub(super) fn band_colors(border: BorderStyle) -> [Option<RgbColor>; 5] {
   if super::border_3d::band_widths(border).is_some() {
     let [a, b, c] = super::border_3d::band_colors(border);
@@ -98,7 +92,7 @@ pub(super) fn layout_height_adjustment(borders: &ParagraphBordersModel) -> f32 {
     .sum()
 }
 
-fn attach(image: &mut InlineImage, borders: ParagraphBordersModel) {
+pub(super) fn attach(image: &mut InlineImage, borders: ParagraphBordersModel) {
   if borders.is_empty() || !matches!(image.placement, ImagePlacement::Inline) {
     // Native absolute-floating counterparts in modes12/15 ignore w10 BRCs.
     // Their independent v:stroke and standard picture template still apply.

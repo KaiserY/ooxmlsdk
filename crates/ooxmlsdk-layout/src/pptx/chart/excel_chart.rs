@@ -83,6 +83,18 @@ pub(crate) enum RadialLayoutHost {
   Worksheet,
 }
 
+pub(crate) fn lower_automatic_title(
+  items: &mut Vec<PageItem>,
+  frame: ChartFrame,
+  title: &str,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) -> f32 {
+  let title = automatic_title(frame, title, style, None, 1., metrics);
+  super::lower_measured_chart_title(items, &title, Some(metrics));
+  title.bounds.height + 6.
+}
+
 pub(super) fn automatic_title(
   frame: ChartFrame,
   title: &str,
@@ -208,13 +220,13 @@ pub(crate) fn has_manual_planar_category_axes(chart: &ClusteredColumnChart<'_>) 
     })
 }
 
-pub(super) fn manual_major_tick_length(metrics: super::TextVerticalMetrics) -> f32 {
+pub(crate) fn manual_major_tick_length(metrics: super::TextVerticalMetrics) -> f32 {
   // Excel's manual category plots use one third of the Windows ascent.
   // Courier New and Calibri separate this metric from natural line height.
   super::word_chart_layout_metric(metrics.baseline_offset_pt) / 3.0
 }
 
-pub(super) fn manual_value_label_gap(metrics: super::TextVerticalMetrics) -> f32 {
+pub(crate) fn manual_value_label_gap(metrics: super::TextVerticalMetrics) -> f32 {
   // Both value axes retain the major-tick clearance plus half the font cell,
   // even when the tick pen is hidden.
   manual_major_tick_length(metrics) + super::word_chart_symbol_line_height(metrics) * 0.5
@@ -293,7 +305,7 @@ struct ManualLegendCaption<'a> {
   natural_line: f32,
 }
 
-pub(super) fn manual_filled_legend_key_gap(key_width: f32, device: f32) -> f32 {
+pub(crate) fn manual_filled_legend_key_gap(key_width: f32, device: f32) -> f32 {
   (key_width * 0.5 - device / 3.0).max(0.0)
 }
 
@@ -577,10 +589,10 @@ impl WorksheetCategoryLayout {
   }
 }
 
-pub(super) struct AxisTitleBox {
+pub(crate) struct AxisTitleBox {
   text: AxisTitleText,
   size: (f32, f32),
-  pub(super) rotated_box: PlotRect,
+  pub(crate) rotated_box: PlotRect,
   pub(super) overlay: bool,
 }
 
@@ -704,7 +716,30 @@ impl AxisTitleBox {
       .as_deref()
       .or(caption)
       .or_else(|| rich.map(|_| ""))?;
-    let body = axis_title_body(source);
+    let overlay = source
+      .overlay
+      .as_ref()
+      .is_some_and(|flag| flag.val.is_none_or(|value| value.as_bool()));
+    Some(Self::from_text(
+      caption,
+      axis_title_body(source),
+      style,
+      maximum_size,
+      device,
+      overlay,
+      metrics,
+    ))
+  }
+
+  pub(crate) fn from_text(
+    caption: &str,
+    body: Option<&a::BodyProperties>,
+    style: &TextStyle,
+    maximum_size: (f32, f32),
+    device: f32,
+    overlay: bool,
+    metrics: &mut TextMetrics,
+  ) -> Self {
     let (text, width, height) = if let Some(body) = body.filter(|body| {
       matches!(
         body.vertical,
@@ -729,7 +764,7 @@ impl AxisTitleBox {
       (AxisTitleText::Lines(layout), width, height)
     };
     let (left, top, right, bottom) = rotated_text_box_offsets(width, height, style.rotation_deg);
-    Some(Self {
+    Self {
       text,
       size: (width, height),
       rotated_box: PlotRect {
@@ -738,14 +773,11 @@ impl AxisTitleBox {
         width: right - left,
         height: bottom - top,
       },
-      overlay: source
-        .overlay
-        .as_ref()
-        .is_some_and(|flag| flag.val.is_none_or(|value| value.as_bool())),
-    })
+      overlay,
+    }
   }
 
-  pub(super) fn side_maximum_size(frame: ChartFrame, rotation_deg: f32) -> (f32, f32) {
+  pub(crate) fn side_maximum_size(frame: ChartFrame, rotation_deg: f32) -> (f32, f32) {
     let (sin, cos) = rotation_deg.to_radians().sin_cos();
     let (sin, cos) = (sin.abs(), cos.abs());
     if cos <= f32::EPSILON {
@@ -796,7 +828,7 @@ impl AxisTitleBox {
     )
   }
 
-  pub(super) fn bottom_band(&self, device: f32) -> f32 {
+  pub(crate) fn bottom_band(&self, device: f32) -> f32 {
     if self.overlay {
       0.0
     } else {
@@ -804,7 +836,7 @@ impl AxisTitleBox {
     }
   }
 
-  pub(super) fn lower_bottom(
+  pub(crate) fn lower_bottom(
     &self,
     items: &mut Vec<PageItem>,
     frame: ChartFrame,
@@ -818,7 +850,7 @@ impl AxisTitleBox {
     self.lower(items, (left, top), device, metrics);
   }
 
-  pub(super) fn lower(
+  pub(crate) fn lower(
     &self,
     items: &mut Vec<PageItem>,
     (left, top): (f32, f32),
@@ -2683,17 +2715,32 @@ impl CategoryAxes {
   }
 }
 
+pub(crate) fn area_shadow_bounds(
+  plot: crate::common::Rect,
+  stroke_scale: f32,
+) -> crate::common::Rect {
+  let snap = crate::units::quantize_points_to_office_print_grid;
+  let left = snap(plot.origin.x.0);
+  let top = snap(plot.origin.y.0);
+  let guard = snap(0.75 * stroke_scale);
+  let right = snap(plot.origin.x.0 + plot.size.width.0) + guard;
+  let bottom = snap(plot.origin.y.0 + plot.size.height.0) + guard;
+  common_rect(left, top, right - left, bottom - top)
+}
+
 pub(super) fn visible_area_shadow_clip(
   plot: PlotRect,
   stroke_scale: f32,
   page_clip: crate::common::Rect,
 ) -> Option<crate::common::Rect> {
-  let snap = crate::units::quantize_points_to_office_print_grid;
-  let left = snap(plot.left);
-  let top = snap(plot.top);
-  let guard = snap(0.75 * stroke_scale);
-  let right = snap(plot.left + plot.width) + guard;
-  let bottom = snap(plot.top + plot.height) + guard;
+  let bounds = area_shadow_bounds(
+    common_rect(plot.left, plot.top, plot.width, plot.height),
+    stroke_scale,
+  );
+  let left = bounds.origin.x.0;
+  let top = bounds.origin.y.0;
+  let right = left + bounds.size.width.0;
+  let bottom = top + bounds.size.height.0;
   let page_left = page_clip.origin.x.0;
   let page_top = page_clip.origin.y.0;
   // A chart can continue on another worksheet page with only its legend.
@@ -2702,7 +2749,7 @@ pub(super) fn visible_area_shadow_clip(
     && bottom > page_top
     && left < page_left + page_clip.size.width.0
     && top < page_top + page_clip.size.height.0)
-    .then(|| common_rect(left, top, right - left, bottom - top))
+    .then_some(bounds)
 }
 
 pub(super) fn category_minor_tick_slots(

@@ -6,6 +6,14 @@ use ooxmlsdk_fonts::{FontRequest, TextScript, ThemeFontKind};
 
 use crate::common::{Point, Pt};
 
+// PowerPoint and Excel substitute this legacy family in OfficeArt text.
+// Excel worksheet cells resolve the same name through a different font path.
+pub(crate) fn resolve_office_art_font(family: &mut String) {
+  if family.eq_ignore_ascii_case("Palatino") {
+    "Palatino Linotype".clone_into(family);
+  }
+}
+
 /// Drawing effect source retained across all host lowerers.
 ///
 /// DOCX, PPTX, XLSX, charts, and diagrams use host-specific `spPr` wrapper
@@ -177,7 +185,16 @@ impl Stroke<'_> {
     if let Some(dash) = &self.dash {
       return Some(dash.clone());
     }
-    let preset = self.preset_dash?;
+    // Some consumers interpret a zero-length dash as a full-width dash.
+    // Keep 1% of the pen width in the generic preset expansion.
+    self.preset_dash_lengths(self.preset_dash?, 0.99)
+  }
+
+  pub(crate) fn preset_dash_lengths(
+    &self,
+    preset: StrokeDashPreset,
+    cap_extension: f32,
+  ) -> Option<Vec<Pt>> {
     let multipliers: &[f32] = match preset {
       StrokeDashPreset::Solid => return None,
       StrokeDashPreset::Dot => &[1.0, 3.0],
@@ -191,30 +208,29 @@ impl Stroke<'_> {
       StrokeDashPreset::SystemDashDot => &[3.0, 1.0, 1.0, 1.0],
       StrokeDashPreset::SystemDashDotDot => &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0],
     };
-    let cap_is_part_of_preset = matches!(self.cap, Some(StrokeCap::Round | StrokeCap::Square));
-    Some(
-      multipliers
-        .iter()
-        .enumerate()
-        .map(|(index, multiplier)| {
-          let multiplier = if cap_is_part_of_preset {
-            // Office preset dash lengths already include round and square
-            // caps. PDF/Kurbo add those caps around the authored centreline,
-            // so mirror LibreOffice's 99%-of-width compensation here. The
-            // small residual avoids a zero-length dash being reinterpreted
-            // as a full-width dash by consumers such as LibreOffice.
-            if index % 2 == 0 {
-              multiplier - 0.99
-            } else {
-              multiplier + 0.99
-            }
-          } else {
-            *multiplier
-          };
-          Pt(multiplier * self.width.0)
-        })
-        .collect(),
-    )
+    Some(self.dash_lengths(multipliers, cap_extension))
+  }
+
+  // Both Office presets and EMF+ custom dashes include the end caps.
+  // PDF and Kurbo add them around the centerline.
+  pub(crate) fn dash_lengths(&self, multipliers: &[f32], cap_extension: f32) -> Vec<Pt> {
+    let extension = if matches!(self.cap, Some(StrokeCap::Round | StrokeCap::Square)) {
+      cap_extension
+    } else {
+      0.0
+    };
+    multipliers
+      .iter()
+      .enumerate()
+      .map(|(index, &multiple)| {
+        let adjusted = if index % 2 == 0 {
+          multiple - extension
+        } else {
+          multiple + extension
+        };
+        Pt(adjusted * self.width.0)
+      })
+      .collect()
   }
 }
 
@@ -262,6 +278,26 @@ pub enum StrokeDashPreset {
   SystemDashDotDot,
 }
 
+impl StrokeDashPreset {
+  /// MS-ODRAW §2.4.15 uses the same repeating units as DrawingML.
+  pub(crate) fn from_office_art(value: u32) -> Option<Self> {
+    Some(match value {
+      0 => Self::Solid,
+      1 => Self::SystemDash,
+      2 => Self::SystemDot,
+      3 => Self::SystemDashDot,
+      4 => Self::SystemDashDotDot,
+      5 => Self::Dot,
+      6 => Self::Dash,
+      7 => Self::LargeDash,
+      8 => Self::DashDot,
+      9 => Self::LargeDashDot,
+      10 => Self::LargeDashDotDot,
+      _ => return None,
+    })
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -279,6 +315,37 @@ mod tests {
       stroke.resolved_dash(),
       Some(vec![Pt((1.0 - 0.99) * 1.8), Pt((1.0 + 0.99) * 1.8)])
     );
+  }
+
+  #[test]
+  fn office_art_dash_dot_uses_the_full_protruding_cap() {
+    let preset = StrokeDashPreset::from_office_art(3).unwrap();
+    for cap in [StrokeCap::Round, StrokeCap::Square, StrokeCap::Flat] {
+      let stroke = Stroke {
+        width: Pt(0.75),
+        cap: Some(cap),
+        ..Stroke::default()
+      };
+      let expected = if cap == StrokeCap::Flat {
+        [2.25, 0.75, 0.75, 0.75]
+      } else {
+        [1.5, 1.5, 0.0, 1.5]
+      };
+      assert_eq!(
+        stroke.preset_dash_lengths(preset, 1.0).unwrap(),
+        expected.map(Pt)
+      );
+    }
+  }
+
+  #[test]
+  fn round_custom_dashes_include_a_full_pen_width() {
+    let stroke = Stroke {
+      width: Pt(0.25),
+      cap: Some(StrokeCap::Round),
+      ..Stroke::default()
+    };
+    assert_eq!(stroke.dash_lengths(&[16.0, 8.0], 1.0), [Pt(3.75), Pt(2.25)]);
   }
 
   #[test]
@@ -378,17 +445,21 @@ pub struct PatternFill {
 pub struct PatternBitmapSampling {
   image_size_px: u8,
   tile_repetitions: u8,
+  /// Reversed worksheet brush axes retain their final sample in screen output.
+  pub reflected_axes: [bool; 2],
 }
 
 impl PatternBitmapSampling {
   pub const NATIVE_8X8: Self = Self {
     image_size_px: 8,
     tile_repetitions: 1,
+    reflected_axes: [false; 2],
   };
 
   pub(crate) const fn from_lattice(image_size_px: u8, tile_repetitions: u8) -> Self {
     Self {
       image_size_px: if image_size_px == 0 { 1 } else { image_size_px },
+      reflected_axes: [false; 2],
       tile_repetitions: if tile_repetitions == 0 {
         1
       } else {

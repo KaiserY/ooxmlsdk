@@ -2,9 +2,7 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2017_model3d as am3d
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
 
-use super::shape::{
-  DiagramRelationshipIds, GraphicDataKind, GraphicDataRecord, OleObjectRecord, PictureRecord, Shape,
-};
+use super::shape::{GraphicDataKind, GraphicDataRecord, OleObjectRecord, PictureRecord, Shape};
 use super::table::TableProperties;
 use crate::docx::ImageCrop;
 use crate::pptx::shape_group_context::picture_source_crop;
@@ -12,7 +10,7 @@ use crate::pptx::slide::SlidePersist;
 
 const PML_OLE_URI: &str = "http://schemas.openxmlformats.org/presentationml/2006/ole";
 const PML_OLE_PURL_URI: &str = "http://purl.oclc.org/ooxml/presentationml/ole";
-const DML_DIAGRAM_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+pub(crate) const DML_DIAGRAM_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
 const DML_DIAGRAM_PURL_URI: &str = "http://purl.oclc.org/ooxml/drawingml/diagram";
 const DML_CHART_URI: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DML_CHART_PURL_URI: &str = "http://purl.oclc.org/ooxml/drawingml/chart";
@@ -113,20 +111,7 @@ fn graphic_data_record(
   let mut record = GraphicDataRecord {
     uri: graphic_data.uri.clone(),
     kind,
-    model3d_object_viewport_emu: None,
-    chart_relationship_id: None,
-    chart_resource: None,
-    extended_chart_resource: None,
-    has_inline_chart_space: false,
-    diagram_relationship_ids: None,
-    diagram_data_resource: None,
-    diagram_layout_resource: None,
-    diagram_style_resource: None,
-    diagram_color_resource: None,
-    legacy_drawing_shape_id: None,
-    ole_object: None,
-    ole_binary_resource: None,
-    embedded_package_resource: None,
+    ..Default::default()
   };
   for choice in &graphic_data.graphic_data_choice {
     match choice {
@@ -158,12 +143,7 @@ fn graphic_data_record(
         record.has_inline_chart_space = true;
       }
       a::GraphicDataChoice::RelationshipIds(relationship_ids) => {
-        record.diagram_relationship_ids = Some(DiagramRelationshipIds {
-          data_part: relationship_ids.data_part.clone(),
-          layout_part: relationship_ids.layout_part.clone(),
-          style_part: relationship_ids.style_part.clone(),
-          color_part: relationship_ids.color_part.clone(),
-        });
+        record.diagram_relationship_ids = Some(relationship_ids.clone());
         record.diagram_data_resource = slide_persist
           .diagram_data_resources
           .get(&relationship_ids.data_part)

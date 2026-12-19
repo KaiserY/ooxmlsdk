@@ -1,3 +1,5 @@
+mod binary;
+
 use std::ops::RangeInclusive;
 
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;

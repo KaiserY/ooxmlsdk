@@ -18,12 +18,15 @@ mod field_refresh_tests;
 mod field_statistics;
 mod fit_text;
 mod floating_paint_order;
+mod font_fallback;
+use font_fallback::WordFontFallback;
 mod header_document_numbering;
 mod html;
 mod html_divisions;
 mod hyphenation;
 mod indentation_recovery;
 mod layout;
+mod legacy;
 mod linked_styles;
 mod linked_textboxes;
 mod listnum_field;
@@ -132,6 +135,10 @@ use field_localization::{
   localized_clean_empty_toc_message, localized_field_message, localized_scalar_field_error,
 };
 use header_document_numbering::{HeaderDocumentNumbering, RepeatingStoryImport};
+pub use legacy::{
+  layout_binary_document, layout_empty_document, try_layout_word_flat_text,
+  try_layout_word_plain_text,
+};
 pub(crate) use model::*;
 use numbering_counters::{LEVEL_COUNT, LevelCounter, NumberingCounterState};
 use package::{
@@ -290,6 +297,7 @@ struct ImportSettings {
   enable_open_type_features: bool,
   auto_space_like_word95: bool,
   strict_first_and_last_chars: bool,
+  use_alt_kinsoku_line_break_rules: bool,
   no_punctuation_kerning: bool,
   fixed_html_paragraph_auto_spacing: bool,
   suppress_spacing_before_after_page_break: bool,
@@ -302,6 +310,7 @@ struct ImportSettings {
   balance_single_byte_double_byte_width: bool,
   wordprocessingml_cjk_line_metrics: bool,
   wordprocessingml_no_leading: bool,
+  wordprocessingml_static_leading: bool,
   field_update_datetime: Option<FieldUpdateDateTime>,
   field_open_datetime: Option<FieldUpdateDateTime>,
   update_fields_at_print: Option<bool>,
@@ -464,6 +473,7 @@ pub(crate) fn extract(
     enable_open_type_features: settings::enable_open_type_features(package, &main),
     auto_space_like_word95: settings::auto_space_like_word95(package, &main),
     strict_first_and_last_chars: settings::strict_first_and_last_chars(package, &main),
+    use_alt_kinsoku_line_break_rules: settings::use_alt_kinsoku_line_break_rules(package, &main),
     no_punctuation_kerning: settings::no_punctuation_kerning(package, &main),
     word97_escapement_rounding: compatibility_mode < 15
       && settings::use_word97_line_break_rules(package, &main),
@@ -486,6 +496,8 @@ pub(crate) fn extract(
     balance_single_byte_double_byte_width,
     wordprocessingml_cjk_line_metrics,
     wordprocessingml_no_leading,
+    wordprocessingml_static_leading: compatibility_mode < 15
+      && settings::static_leading(package, &main),
     field_update_datetime: options.field_update_datetime,
     field_open_datetime: options.field_open_datetime,
     update_fields_at_print: options.update_fields_at_print,
@@ -673,26 +685,14 @@ pub(crate) fn extract(
   }
   for section in &mut sections {
     section.page.background = page_background;
-    section.page.mirror_margins = mirror_margins;
-    section.page.gutter_at_top = gutter_at_top;
-    section.page.print_two_on_one = print_two_on_one;
     section.page.adjust_table_line_heights_to_grid |= adjust_line_height_in_table;
   }
-  if mirror_margins
-    && sections
-      .first()
-      .is_some_and(|section| section.break_kind == SectionBreakKind::EvenPage)
-    && let Some(first_section) = sections.first_mut()
-  {
-    // An initial evenPage sectPr has no preceding filler page, but its first
-    // rendered page is still the logical even page for mirrored margins.
-    // Start the section from the opposite physical margin pair so subsequent
-    // section_page_index parity continues from that logical page.
-    std::mem::swap(
-      &mut first_section.page.margin_left_pt,
-      &mut first_section.page.margin_right_pt,
-    );
-  }
+  resolve_page_binding(
+    &mut sections,
+    mirror_margins,
+    gutter_at_top,
+    print_two_on_one,
+  );
   let (footnote_labels, endnote_labels, footnote_numbering, endnote_numbering) =
     note_reference_labels(package, &main, &sections, styles.locales.format_locale());
   let footnote_positions = footnote_positions(package, &main, &sections);
@@ -2060,7 +2060,7 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
         ) {
           pending_out_of_place_breaks.clear();
         }
-        push_body_table_block(&mut current_blocks, block);
+        push_story_table_block(&mut current_blocks, block);
       }
       BodySectionChoice::AltChunk(alt_chunk) => {
         let Some(relationship_id) = alt_chunk.id.as_deref() else {
@@ -2206,7 +2206,43 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
   complex_fields.finish_story(last_paragraph, styles);
 
   field_story_structure::coalesce(&mut sections, &instruction_section_boundaries);
+  resolve_section_column_balance(&mut sections, no_column_balance);
 
+  linked_textboxes::advance_zero_area_heads(
+    sections
+      .iter_mut()
+      .map(|section| section.blocks.as_mut_slice()),
+    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
+  );
+  sections
+}
+
+// Both Word formats store binding policy on the document. Gutter width
+// and right-to-left placement belong to the individual sections.
+fn resolve_page_binding(
+  sections: &mut [ImportedSection],
+  mirror_margins: bool,
+  gutter_at_top: bool,
+  print_two_on_one: bool,
+) {
+  // An even opening page reverses the binding side, including the gutter.
+  // Later page-number restarts do not reset physical parity.
+  let starts_even = sections.first().is_some_and(|first| {
+    layout::opening_virtual_page_number(first.break_kind, first.page.page_number_start)
+      .is_multiple_of(2)
+  });
+  for section in sections {
+    section.page.mirror_margins = mirror_margins;
+    section.page.gutter_at_top = gutter_at_top;
+    section.page.print_two_on_one = print_two_on_one;
+    section.page.binding_starts_even = starts_even;
+  }
+}
+
+fn resolve_section_column_balance(sections: &mut [ImportedSection], no_column_balance: bool) {
+  // MS-DOC Copts60.fNoColumnBalance and w:noColumnBalance suppress balancing
+  // at continuous section breaks. A page break or the end of the document
+  // leaves the columns at their natural height even without that option.
   for index in 0..sections.len() {
     sections[index].columns.balance_on_wrap_follow = !no_column_balance;
     if sections[index].columns.count <= 1 {
@@ -2216,20 +2252,9 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
       .get(index + 1)
       .is_some_and(|next| next.break_kind == SectionBreakKind::Continuous);
     if no_column_balance || !next_is_continuous {
-      // and sw/source/filter/ww8/ww8par.cxx set DontBalanceTextColumns
-      // from w:noColumnBalance, and for multi-column sections followed by a
-      // non-continuous break or by the end of the section group.
       sections[index].columns.unbalanced = true;
     }
   }
-
-  linked_textboxes::advance_zero_area_heads(
-    sections
-      .iter_mut()
-      .map(|section| section.blocks.as_mut_slice()),
-    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
-  );
-  sections
 }
 
 fn alt_chunk_blocks(
@@ -2639,7 +2664,7 @@ fn refresh_paragraph_story_derivatives(paragraph: &mut Paragraph) {
   }
 }
 
-fn push_body_table_block(blocks: &mut Vec<Block>, mut block: Block) {
+fn push_story_table_block(blocks: &mut Vec<Block>, mut block: Block) {
   let frame = match &block {
     Block::Table(table) => table_paragraph_frame(table),
     Block::Paragraph(_) | Block::Frame(_) => None,
@@ -2963,7 +2988,7 @@ fn paragraph_body_is_effectively_empty(paragraph: &Paragraph) -> bool {
       | InlineItem::TwoLines(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
-      | InlineItem::LegacyFormCheckBox(_) => false,
+      | InlineItem::LegacyFormControl(_) => false,
       InlineItem::BookmarkStart(_) => true,
       InlineItem::FormWidgetStart(_) | InlineItem::FormWidgetEnd(_) => true,
       InlineItem::DrawingGroupStart(_) | InlineItem::DrawingGroupEnd => true,
@@ -3043,18 +3068,21 @@ fn close_section(
   sections.push(ImportedSection {
     break_kind,
     discarded_carrier,
+    restart_line_numbers: section_properties
+      .as_ref()
+      .and_then(|section| section.line_number_type.as_ref())
+      .is_some_and(|numbering| numbering.restart == Some(w::LineNumberRestartValues::NewSection)),
+    page_vertical_alignment: section_properties
+      .as_ref()
+      .and_then(|section| section.vertical_text_alignment_on_page.as_ref())
+      .map(|alignment| alignment.val)
+      .unwrap_or_default(),
     section_properties: section_properties.clone(),
     page,
     columns,
     title_page,
-    header_blocks: Vec::new(),
-    footer_blocks: Vec::new(),
-    first_header_blocks: Vec::new(),
-    first_footer_blocks: Vec::new(),
-    even_header_blocks: Vec::new(),
-    even_footer_blocks: Vec::new(),
     note_reference_order: std::mem::take(note_reference_order),
-    blocks: std::mem::take(current_blocks),
+    ..default_section(std::mem::take(current_blocks))
   });
 
   if let Some(section_properties) = section_properties {
@@ -3067,6 +3095,8 @@ fn default_section(blocks: Vec<Block>) -> ImportedSection {
     break_kind: SectionBreakKind::NextPage,
     discarded_carrier: None,
     section_properties: None,
+    page_vertical_alignment: w::VerticalJustificationValues::Top,
+    restart_line_numbers: false,
     page: default_word_page_setup_with_size(PageSetup::default()),
     columns: SectionColumns::default(),
     title_page: false,
@@ -3304,16 +3334,10 @@ fn section_columns(section: &w::SectionProperties) -> SectionColumns {
         gap_pt,
         right_to_left,
         separator: columns.separator.is_some_and(|value| value.as_bool()),
-        unbalanced: false,
-        balance_on_wrap_follow: true,
-        balanced_height_pt: None,
-        pending_balance: None,
-        completed_content_height_pt: 0.0,
-        completed_column_max_height_pt: 0.0,
-        authored_column_break_on_page: false,
         explicit_count,
         explicit_widths_pt: widths,
         explicit_gaps_pt: gaps,
+        ..SectionColumns::default()
       };
     }
   }
@@ -3327,16 +3351,7 @@ fn section_columns(section: &w::SectionProperties) -> SectionColumns {
     gap_pt,
     right_to_left,
     separator: columns.separator.is_some_and(|value| value.as_bool()),
-    unbalanced: false,
-    balance_on_wrap_follow: true,
-    balanced_height_pt: None,
-    pending_balance: None,
-    completed_content_height_pt: 0.0,
-    completed_column_max_height_pt: 0.0,
-    authored_column_break_on_page: false,
-    explicit_count: 0,
-    explicit_widths_pt: [0.0; 45],
-    explicit_gaps_pt: [0.0; 44],
+    ..SectionColumns::default()
   }
 }
 
@@ -3853,7 +3868,7 @@ fn replace_sdt_block_text(
           if let Some(run_properties) = run_properties {
             run.style = properties::run_style(Some(run_properties), run.style.clone(), styles);
           }
-          run.text = run_display_text(value.take().unwrap_or_default(), run.style.clone());
+          run.text = run_display_text(value.take().unwrap_or_default(), &run.style);
         }
         InlineItem::Shape(shape) => {
           if let Some(children) = &mut shape.canvas_children {
@@ -4627,37 +4642,9 @@ fn apply_note_reference_labels(
   endnote_labels: &HashMap<i64, String>,
 ) {
   for section in sections {
-    apply_note_reference_labels_to_blocks(&mut section.blocks, footnote_labels, endnote_labels);
-    apply_note_reference_labels_to_blocks(
-      &mut section.header_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
-    apply_note_reference_labels_to_blocks(
-      &mut section.footer_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
-    apply_note_reference_labels_to_blocks(
-      &mut section.first_header_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
-    apply_note_reference_labels_to_blocks(
-      &mut section.first_footer_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
-    apply_note_reference_labels_to_blocks(
-      &mut section.even_header_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
-    apply_note_reference_labels_to_blocks(
-      &mut section.even_footer_blocks,
-      footnote_labels,
-      endnote_labels,
-    );
+    for blocks in section.story_blocks_mut() {
+      apply_note_reference_labels_to_blocks(blocks, footnote_labels, endnote_labels);
+    }
   }
 }
 
@@ -4672,23 +4659,18 @@ fn apply_note_reference_labels_to_blocks(
         for inline in canvas_content_inlines_mut(&mut paragraph.inlines) {
           match inline {
             InlineItem::Text(run) => {
-              let Some(url) = run.hyperlink_url.as_deref() else {
+              let Some((kind, false, id)) =
+                run.hyperlink_url.as_deref().and_then(page_note_link_parts)
+              else {
                 continue;
               };
-              if let Some(id) = url
-                .strip_prefix("ooxmlsdk-pdf:footnote-reference:")
-                .and_then(|id| id.parse::<i64>().ok())
-                && let Some(label) = footnote_labels.get(&id)
-              {
+              let labels = match kind {
+                NoteReferenceKind::Footnote => footnote_labels,
+                NoteReferenceKind::Endnote => endnote_labels,
+              };
+              if let Some(label) = labels.get(&id) {
                 apply_note_label_font_context(label, &mut run.style);
-                run.text = run_display_text(label.clone(), run.style.clone());
-              } else if let Some(id) = url
-                .strip_prefix("ooxmlsdk-pdf:endnote-reference:")
-                .and_then(|id| id.parse::<i64>().ok())
-                && let Some(label) = endnote_labels.get(&id)
-              {
-                apply_note_label_font_context(label, &mut run.style);
-                run.text = run_display_text(label.clone(), run.style.clone());
+                run.text = run_display_text(label.clone(), &run.style);
               }
             }
             InlineItem::Shape(shape) => apply_note_reference_labels_to_blocks(
@@ -5133,7 +5115,7 @@ fn resolve_note_reference_marks_in_blocks(blocks: &mut [Block], label: Option<&N
               if let Some(label) = label.filter(|label| label.kind == mark.kind) {
                 apply_note_label_font_context(&label.text, &mut mark.style);
                 resolved.push(InlineItem::Text(TextRun {
-                  text: run_display_text(label.text.clone(), mark.style.clone()),
+                  text: run_display_text(label.text.clone(), &mark.style),
                   // ECMA-376 Part 1 §§17.11.6 and 17.11.13 define the mark as
                   // automatically numbered text at its exact run position.
                   // Keep every authored mark and the style of its owning run;
@@ -5659,18 +5641,16 @@ fn table_model(
   let page_break_before =
     transferred_table_page_break_before(&rows, model_context.nested_table_level);
   let starts_after_last_rendered_page_break = table_starts_after_last_rendered_page_break(&rows);
-  // ECMA-376 Part 4 §14.8.3.10 makes this a document-level compatibility
-  // boundary: floating tables split by default, but an enabled
-  // doNotBreakWrappedTables keeps the whole fly on one page. LibreOffice
-  // SwFlyFrame::IsFlySplitAllowed() applies the same setting before any
-  // master/follow table is created.
-  let split_allowed =
-    placement.is_some() && !env.styles.import_settings.do_not_break_wrapped_tables;
-  let following_text_flow = placement.is_some()
-    && (model_context.nested_table_level >= 2 || model_context.in_header_footer)
-    && !(model_context.in_header_footer
-      && placement
-        .is_some_and(|placement| matches!(placement.vertical_anchor, FrameVerticalAnchor::Page)));
+  // Word honors doNotBreakWrappedTables through compatibility mode 14.
+  // Mode 15 splits the same wrapping table even with this legacy flag set.
+  let settings = &env.styles.import_settings;
+  let split_allowed = placement.is_some()
+    && (settings.compatibility_mode >= 15 || !settings.do_not_break_wrapped_tables);
+  let following_text_flow = floating_table_follows_text_flow(
+    placement,
+    model_context.nested_table_level >= 2,
+    model_context.in_header_footer,
+  );
   let preferred_width_pt = properties
     .and_then(|properties| properties.table_width.as_ref())
     .and_then(table_width_to_points);
@@ -6010,7 +5990,7 @@ pub(super) fn paragraph_starts_after_last_rendered_page_break(inlines: &[InlineI
       | InlineItem::NoteSeparatorMark(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
-      | InlineItem::LegacyFormCheckBox(_) => {
+      | InlineItem::LegacyFormControl(_) => {
         return saw_last_rendered_page_break;
       }
       InlineItem::ClearLineBreak(_) | InlineItem::PageBreak | InlineItem::ColumnBreak => {
@@ -6025,6 +6005,18 @@ pub(super) fn paragraph_starts_after_last_rendered_page_break(inlines: &[InlineI
     }
   }
   false
+}
+
+fn floating_table_follows_text_flow(
+  placement: Option<FloatingFramePlacement>,
+  nested: bool,
+  in_header_footer: bool,
+) -> bool {
+  // A page-relative offset inside a cell uses the cell's print bounds,
+  // including when the parent table is part of a repeating header.
+  placement.is_some_and(|placement| {
+    nested || (in_header_footer && placement.vertical_anchor != FrameVerticalAnchor::Page)
+  })
 }
 
 fn table_position_placement(properties: &w::TablePositionProperties) -> FloatingFramePlacement {
@@ -6291,8 +6283,8 @@ fn table_row_model(
         1.0
       },
     spacing_shading: row_spacing_shading,
-    redline_color: None,
     cells,
+    ..Default::default()
   }
 }
 
@@ -6919,19 +6911,7 @@ fn table_cell_model(
     style.shading,
   );
   if let Some(background) = shading.and_then(ShadingPaint::solid_color) {
-    apply_legacy_text_effect_background_to_blocks(&mut blocks, background);
-  }
-  if direct_non_theme_shading && let Some(background) = shading.and_then(ShadingPaint::solid_color)
-  {
-    // ECMA-376 Part 1 §17.3.2.6 leaves `auto` text color dependent on
-    // its display background. Word resolves automatic text in a solid dark
-    // table cell to white; explicit run colors and character backgrounds stay
-    // authoritative. Paragraph shading does not hide text from the cell's
-    // resolved display background (para-border-in-cell-clip.docx).
-    apply_automatic_text_color_to_blocks(
-      &mut blocks,
-      AutomaticTextColor::ShadedText(automatic_text_color_for_background(background)),
-    );
+    apply_table_cell_background(&mut blocks, background, direct_non_theme_shading);
   }
   let mut margins = properties
     .and_then(|properties| properties.table_cell_margin.as_deref())
@@ -6992,6 +6972,22 @@ fn table_cell_model(
       .or(style.vertical_alignment)
       .unwrap_or_default(),
     text_rotation_deg,
+  }
+}
+
+fn apply_table_cell_background(
+  blocks: &mut [Block],
+  background: RgbColor,
+  resolve_automatic_text: bool,
+) {
+  apply_legacy_text_effect_background_to_blocks(blocks, background);
+  if resolve_automatic_text {
+    // Word resolves `auto` text color against the solid cell background.
+    // Explicit run colors and character backgrounds retain their own paint.
+    apply_automatic_text_color_to_blocks(
+      blocks,
+      AutomaticTextColor::ShadedText(automatic_text_color_for_background(background)),
+    );
   }
 }
 
@@ -7369,6 +7365,11 @@ fn table_layout_mode(layout: &w::TableLayout) -> TableLayoutMode {
 }
 
 const WORD_SHADING_PATTERN_TILE_MILLI_POINTS: u16 = 960;
+const WORD_SHADING_AUTOMATIC_BACKGROUND: RgbColor = RgbColor {
+  r: u8::MAX,
+  g: u8::MAX,
+  b: u8::MAX,
+};
 
 fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPaint {
   use w::ShadingPatternValues as Pattern;
@@ -7396,19 +7397,17 @@ fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPain
     shading.theme_fill_shade.as_deref(),
     theme_colors,
   );
-  let automatic_foreground = RgbColor { r: 0, g: 0, b: 0 };
-  let automatic_background = RgbColor {
-    r: u8::MAX,
-    g: u8::MAX,
-    b: u8::MAX,
-  };
+  word_shading_paint(pattern, foreground, background)
+}
 
+fn word_shading_paint(
+  pattern: w::ShadingPatternValues,
+  foreground: Option<RgbColor>,
+  background: Option<RgbColor>,
+) -> ShadingPaint {
+  use w::ShadingPatternValues as Pattern;
   if let Some(density) = shading_density(pattern) {
-    return ShadingPaint::Solid(blend_shading_colors(
-      foreground.unwrap_or(automatic_foreground),
-      background.unwrap_or(automatic_background),
-      density,
-    ));
+    return word_percentage_shading(foreground, background, density);
   }
 
   match pattern {
@@ -7419,15 +7418,15 @@ fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPain
     // COL_AUTO in CellColorHandler, and Word's Calendar1 fixed output relies
     // on it so later cell paint does not cover conditional table borders.
     Pattern::Clear => background.map_or(ShadingPaint::None, ShadingPaint::Solid),
-    Pattern::Solid => ShadingPaint::Solid(foreground.unwrap_or(automatic_foreground)),
+    Pattern::Solid => ShadingPaint::Solid(foreground.unwrap_or_default()),
     pattern => word_shading_pattern_rows(pattern).map_or(
-      ShadingPaint::Solid(background.unwrap_or(automatic_background)),
+      ShadingPaint::Solid(background.unwrap_or(WORD_SHADING_AUTOMATIC_BACKGROUND)),
       |rows| {
         let mut brush = common::PatternFill::bitmap8(
           rows,
           WORD_SHADING_PATTERN_TILE_MILLI_POINTS,
-          common_rgb(foreground.unwrap_or(automatic_foreground), 1.0),
-          common_rgb(background.unwrap_or(automatic_background), 1.0),
+          common_rgb(foreground.unwrap_or_default(), 1.0),
+          common_rgb(background.unwrap_or(WORD_SHADING_AUTOMATIC_BACKGROUND), 1.0),
         );
         // Word anchors the shading tile at the page origin across cells.
         brush.page_origin = true;
@@ -7437,8 +7436,24 @@ fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPain
   }
 }
 
+fn word_percentage_shading(
+  foreground: Option<RgbColor>,
+  background: Option<RgbColor>,
+  density: u16,
+) -> ShadingPaint {
+  ShadingPaint::Solid(blend_shading_colors(
+    foreground.unwrap_or_default(),
+    background.unwrap_or(WORD_SHADING_AUTOMATIC_BACKGROUND),
+    density,
+  ))
+}
+
 fn text_background_shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPaint {
-  match shading_fill(shading, theme_colors) {
+  text_background_shading(shading_fill(shading, theme_colors))
+}
+
+fn text_background_shading(paint: ShadingPaint) -> ShadingPaint {
+  match paint {
     ShadingPaint::Pattern(pattern) => ShadingPaint::Solid(RgbColor {
       r: pattern.background.r,
       g: pattern.background.g,
@@ -8621,6 +8636,7 @@ fn merge_paragraph_format_with_theme(
   format.enable_open_type_features = import_settings.enable_open_type_features;
   format.auto_space_like_word95 = import_settings.auto_space_like_word95;
   format.strict_first_and_last_chars = import_settings.strict_first_and_last_chars;
+  format.use_alt_kinsoku_line_break_rules = import_settings.use_alt_kinsoku_line_break_rules;
   let Some(properties) = properties else {
     return;
   };
@@ -8705,20 +8721,10 @@ fn merge_paragraph_format_with_theme(
       }
     }
     if let Some(before_auto_spacing) = spacing.before_auto_spacing {
-      // Preserve explicit false independently from the resolved ordinary
-      // spacing. It cancels inherited automatic spacing without erasing an
-      // inherited or sibling w:before value.
-      let enabled = before_auto_spacing.as_bool();
-      format.spacing_before_auto = Some(enabled);
-      if enabled {
-        format.office_recovered_builtin_heading_spacing_before = false;
-      }
-      format.spacing_before_auto_pt =
-        enabled.then_some(if import_settings.fixed_html_paragraph_auto_spacing {
-          OFFICE_FIXED_AUTOMATIC_PARAGRAPH_BEFORE_PT
-        } else {
-          OFFICE_AUTOMATIC_PARAGRAPH_SPACING_PT
-        });
+      format.set_automatic_spacing_before(
+        before_auto_spacing.as_bool(),
+        import_settings.fixed_html_paragraph_auto_spacing,
+      );
     }
     if let Some(after) = spacing.after.as_ref() {
       format.spacing_after_set = true;
@@ -8728,17 +8734,10 @@ fn merge_paragraph_format_with_theme(
       format.spacing_after_lines = Some((after_lines as f32 / 100.0).max(0.0));
     }
     if let Some(after_auto_spacing) = spacing.after_auto_spacing {
-      // Preserve explicit false independently from the resolved ordinary
-      // spacing. It cancels inherited automatic spacing without erasing an
-      // inherited or sibling w:after value.
-      let enabled = after_auto_spacing.as_bool();
-      format.spacing_after_auto = Some(enabled);
-      format.spacing_after_auto_pt =
-        enabled.then_some(if import_settings.fixed_html_paragraph_auto_spacing {
-          OFFICE_FIXED_AUTOMATIC_PARAGRAPH_AFTER_PT
-        } else {
-          OFFICE_AUTOMATIC_PARAGRAPH_SPACING_PT
-        });
+      format.set_automatic_spacing_after(
+        after_auto_spacing.as_bool(),
+        import_settings.fixed_html_paragraph_auto_spacing,
+      );
     }
     if let Some(line) = spacing.line.as_ref() {
       format.line_height_set = true;
@@ -9290,9 +9289,7 @@ fn apply_tab_stops(
     .map(|stop| stop.leader);
   for tab in &tabs.tab_stop {
     if matches!(tab.val, w::TabStopValues::Clear) {
-      let Some(position_pt) = signed_twips_measure_to_points(&tab.position)
-        .filter(|position| position.is_finite() && *position >= 0.0)
-      else {
+      let Some(position_pt) = signed_twips_measure_to_points(&tab.position) else {
         continue;
       };
       format
@@ -9331,8 +9328,7 @@ fn apply_tab_stops(
 }
 
 fn tab_stop_model(tab: &w::TabStop, decimal_symbols: OfficeNumberSeparators) -> Option<TabStop> {
-  let position_pt = signed_twips_measure_to_points(&tab.position)
-    .filter(|position| position.is_finite() && *position >= 0.0)?;
+  let position_pt = signed_twips_measure_to_points(&tab.position)?;
   let alignment = match tab.val {
     w::TabStopValues::Left | w::TabStopValues::Start => TabStopAlignment::Left,
     w::TabStopValues::Decimal => TabStopAlignment::Decimal(decimal_symbols),
@@ -10213,7 +10209,7 @@ struct ComplexFieldState {
   deferred_reference_paragraph_breaks: usize,
   table_depth: usize,
   style_outline_level: Option<u8>,
-  form_check_box: Option<LegacyFormCheckBox>,
+  form_check_box: Option<LegacyFormControl>,
   form_drop_down_value: Option<String>,
   form_text_input: bool,
   form_text_blank_style: Option<TextStyle>,
@@ -10904,7 +10900,7 @@ fn flush_complex_field(
     // ECMA-376 Part 1 §17.16.5.20: the visible value is the checkbox
     // described by ffData, not a cached text result. fldLock controls field
     // recalculation and does not replace that form control with stale text.
-    resolved.push(InlineItem::LegacyFormCheckBox(check_box));
+    resolved.push(InlineItem::LegacyFormControl(check_box));
   } else if closed
     && complex_fields.fields.is_empty()
     && let Some(mut ruby) = eq::ruby(
@@ -11082,7 +11078,7 @@ fn flush_complex_field(
     // MERGEFORMAT has a separate result-format transfer below.
     let mut style = field_code_style(&state.instr, &state.instr_styles, &state.style).clone();
     style.wordprocessingml_mail_merge_placeholder = true;
-    let placeholder = run_display_text(placeholder, style.clone());
+    let placeholder = run_display_text(placeholder, &style);
     push_resolved_field_text(
       &mut resolved,
       placeholder,
@@ -11126,7 +11122,7 @@ fn flush_complex_field(
     // and locked fields on their existing paths.
     let mut style = state.style;
     style.wordprocessingml_mail_merge_placeholder = true;
-    let placeholder = run_display_text(format!("«{field_name}» "), style.clone());
+    let placeholder = run_display_text(format!("«{field_name}» "), &style);
     push_resolved_field_text(
       &mut resolved,
       placeholder,
@@ -11533,13 +11529,8 @@ fn flush_complex_field(
     // producer's en-space cache count and direct formatting on its cached
     // result; the separator character style supplies the cell font.
     // Leave populated, locked and malformed fields on their cache path.
-    style.wordprocessingml_form_text_blank_cell = true;
-    push_resolved_field_text(
-      &mut resolved,
-      "\u{2002}".repeat(5),
-      style,
-      state.hyperlink_url.as_deref(),
-    );
+    let text = blank_form_text(&mut style);
+    push_resolved_field_text(&mut resolved, text, style, state.hyperlink_url.as_deref());
   } else {
     resolved = state.result;
     generated_paragraphs.extend(state.result_reference_events);
@@ -11855,27 +11846,31 @@ fn route_nested_field_result(
   }
 }
 
+// The macro name may be quoted. Preserve the literal label including quotes,
+// repeated blanks and trailing spaces for DOC layout and field statistics.
+fn button_display_tail(instruction: &str) -> Option<&str> {
+  let mut remaining = instruction.trim_start();
+  for _ in 0..2 {
+    let mut quoted = false;
+    let end = remaining.char_indices().find_map(|(index, character)| {
+      if character == '"' {
+        quoted = !quoted;
+      }
+      (character.is_whitespace() && !quoted).then_some(index)
+    })?;
+    remaining = remaining[end..].trim_start();
+  }
+  Some(remaining)
+}
+
 fn button_field_display_text(instr: &str) -> Option<String> {
   let tokens = field_instruction_tokens(instr);
   if tokens
     .first()
     .is_some_and(|name| name.eq_ignore_ascii_case("MACROBUTTON"))
   {
-    // Word paints the text following the macro name literally, including
-    // quotation marks and internal spacing. General field argument parsing
-    // would treat those quotes as delimiters and change the visible label.
-    let mut remaining = instr.trim();
-    for _ in 0..2 {
-      let mut quoted = false;
-      let end = remaining.char_indices().find_map(|(index, ch)| {
-        if ch == '"' {
-          quoted = !quoted;
-        }
-        (ch.is_whitespace() && !quoted).then_some(index)
-      })?;
-      remaining = remaining[end..].trim_start();
-    }
-    return (!remaining.is_empty()).then(|| remaining.to_string());
+    let label = button_display_tail(instr)?.trim_end();
+    return (!label.is_empty()).then(|| label.to_string());
   }
   tokens
     .first()
@@ -11980,10 +11975,8 @@ fn apply_field_hyperlink_url(result: &mut [InlineItem], url: &str) {
           run.hyperlink_url.get_or_insert_with(|| url.to_string());
         }
       }
-      InlineItem::LegacyFormCheckBox(check_box) => {
-        check_box
-          .hyperlink_url
-          .get_or_insert_with(|| url.to_string());
+      InlineItem::LegacyFormControl(control) => {
+        control.hyperlink_url.get_or_insert_with(|| url.to_string());
       }
       InlineItem::Image(_)
       | InlineItem::Shape(_)
@@ -12161,23 +12154,29 @@ fn form_drop_down_value(field_char: &w::FieldChar) -> Option<String> {
       w::FormFieldDataChoice::DropDownListFormField(drop_down) => Some(drop_down.as_ref()),
       _ => None,
     })?;
-  let entries = &drop_down.list_entry_form_field;
-  let selected_index = drop_down
-    .drop_down_list_selection
-    .as_ref()
-    .map(|selection| selection.val)
-    .filter(|index| usize::try_from(*index).is_ok_and(|index| index < entries.len()))
-    .or_else(|| {
-      drop_down
-        .default_drop_down_list_item_index
-        .as_ref()
-        .map(|default| default.val)
-        .filter(|index| usize::try_from(*index).is_ok_and(|index| index < entries.len()))
-    })
-    .unwrap_or(0);
-  entries
-    .get(usize::try_from(selected_index).ok()?)
-    .map(|entry| entry.val.to_string())
+  selected_drop_down_entry(
+    &drop_down.list_entry_form_field,
+    drop_down
+      .drop_down_list_selection
+      .as_ref()
+      .and_then(|selection| usize::try_from(selection.val).ok()),
+    drop_down
+      .default_drop_down_list_item_index
+      .as_ref()
+      .and_then(|default| usize::try_from(default.val).ok()),
+  )
+  .map(|entry| entry.val.to_string())
+}
+
+fn selected_drop_down_entry<T>(
+  entries: &[T],
+  current: Option<usize>,
+  default: Option<usize>,
+) -> Option<&T> {
+  current
+    .and_then(|index| entries.get(index))
+    .or_else(|| default.and_then(|index| entries.get(index)))
+    .or_else(|| entries.first())
 }
 
 fn has_form_text_input(field_char: &w::FieldChar) -> bool {
@@ -12189,6 +12188,11 @@ fn has_form_text_input(field_char: &w::FieldChar) -> bool {
     .form_field_data_choice
     .iter()
     .any(|choice| matches!(choice, w::FormFieldDataChoice::TextInput(_)))
+}
+
+fn blank_form_text(style: &mut TextStyle) -> String {
+  style.wordprocessingml_form_text_blank_cell = true;
+  "\u{2002}".repeat(5)
 }
 
 fn blank_form_text_input(field_char: &w::FieldChar) -> bool {
@@ -12205,9 +12209,9 @@ fn blank_form_text_input(field_char: &w::FieldChar) -> bool {
 
 fn legacy_form_check_box(
   field_char: &w::FieldChar,
-  mut style: TextStyle,
+  style: TextStyle,
   hyperlink_url: Option<String>,
-) -> Option<LegacyFormCheckBox> {
+) -> Option<LegacyFormControl> {
   let w::FieldCharChoice::FormFieldData(form_field) = field_char.field_char_choice.as_ref()? else {
     return None;
   };
@@ -12219,22 +12223,10 @@ fn legacy_form_check_box(
       _ => None,
     })?;
 
-  match check_box.check_box_choice.as_ref()? {
-    w::CheckBoxChoice::FormFieldSize(size) => {
-      let size_pt = size.val.to_points() as f32;
-      if !size_pt.is_finite() || size_pt <= 0.0 {
-        return None;
-      }
-      // ECMA-376 Part 1 §17.16.29: an exact checkbox size overrides the
-      // point size supplied by the run's style hierarchy.
-      style.font_size_pt = size_pt;
-      style.complex_font_size_pt = Some(size_pt);
-    }
-    w::CheckBoxChoice::AutomaticallySizeFormField(_) => {
-      // ECMA-376 Part 1 §17.16.30: sizeAuto uses the point size applied to
-      // the field character through the normal style hierarchy.
-    }
-  }
+  let exact_size = match check_box.check_box_choice.as_ref()? {
+    w::CheckBoxChoice::FormFieldSize(size) => Some(size.val.to_points() as f32),
+    w::CheckBoxChoice::AutomaticallySizeFormField(_) => None,
+  };
 
   let checked = check_box
     .checked
@@ -12256,11 +12248,31 @@ fn legacy_form_check_box(
     })
     .unwrap_or(false);
 
-  Some(LegacyFormCheckBox {
-    checked,
-    style,
-    hyperlink_url,
-  })
+  LegacyFormControl::check_box(style, hyperlink_url, checked, exact_size)
+}
+
+impl LegacyFormControl {
+  fn check_box(
+    mut style: TextStyle,
+    hyperlink_url: Option<String>,
+    checked: bool,
+    exact_size: Option<f32>,
+  ) -> Option<Self> {
+    // ECMA-376 Part 1 §17.16.29–30 and MS-DOC FFData.hps. Both formats
+    // inherit the field marker's point size unless given an exact size.
+    if let Some(size_pt) = exact_size {
+      if !size_pt.is_finite() || size_pt <= 0.0 {
+        return None;
+      }
+      style.font_size_pt = size_pt;
+      style.complex_font_size_pt = Some(size_pt);
+    }
+    Some(Self {
+      kind: LegacyFormControlKind::CheckBox(checked),
+      style,
+      hyperlink_url,
+    })
+  }
 }
 
 fn form_date_time_tokens(field_char: &w::FieldChar) -> Option<Vec<String>> {
@@ -12408,38 +12420,42 @@ fn refreshed_date_time_field_with_context(
   styles: &StylesCatalog,
   preceding_language: Option<&field_language::Context>,
 ) -> Option<String> {
+  format_word_date_time_field(
+    instr,
+    style,
+    styles.import_settings,
+    styles.locales.default_document_language(),
+    preceding_language,
+  )
+}
+
+fn format_word_date_time_field(
+  instr: &str,
+  style: &TextStyle,
+  settings: ImportSettings,
+  document_language: Option<&str>,
+  preceding_language: Option<&field_language::Context>,
+) -> Option<String> {
   let tokens = field_instruction_tokens(instr);
-  let value = if tokens
-    .first()
-    .is_some_and(|name| name.eq_ignore_ascii_case("CREATEDATE"))
-  {
-    styles.import_settings.document_created_datetime?
-  } else if tokens
-    .first()
-    .is_some_and(|name| name.eq_ignore_ascii_case("DATE") || name.eq_ignore_ascii_case("TIME"))
-  {
-    styles
-      .import_settings
+  let name = tokens.first()?;
+  let created = name.eq_ignore_ascii_case("CREATEDATE");
+  let value = if created {
+    settings.document_created_datetime?
+  } else if name.eq_ignore_ascii_case("DATE") || name.eq_ignore_ascii_case("TIME") {
+    settings
       .field_open_datetime
-      .or(styles.import_settings.field_update_datetime)?
+      .or(settings.field_update_datetime)?
   } else {
-    styles.import_settings.field_update_datetime?
+    settings.field_update_datetime?
   };
-  let language = if tokens
-    .first()
-    .is_some_and(|name| name.eq_ignore_ascii_case("CREATEDATE"))
+  let language = if created
     && !tokens.iter().any(|token| token.eq_ignore_ascii_case(r"\@"))
     && let Some(preceding_language) = preceding_language
   {
     // Native simple/complex fields at story start use the authoring locale;
     // preceding non-whitespace text overrides it, across paragraphs too.
     // Explicit pictures and current DATE/TIME retain the code's language.
-    preceding_language.language(
-      styles
-        .locales
-        .default_document_language()
-        .or(style.language.as_deref()),
-    )
+    preceding_language.language(document_language.or(style.language.as_deref()))
   } else {
     style.language.as_deref()
   };
@@ -12522,55 +12538,24 @@ fn refreshed_doc_property_field(instr: &str, styles: &StylesCatalog) -> Option<S
     // set the property and remains cached until that behavior is supported.
     let filename = field_name.eq_ignore_ascii_case("FILENAME");
     let template = field_name.eq_ignore_ascii_case("TEMPLATE");
-    let mut value = if filename || template {
-      let path = if template {
-        &styles.field_template_path
-      } else {
-        &styles.source_file_path
-      }
-      .as_deref()
-      .filter(|path| !path.is_empty());
-      if tokens[1..]
-        .iter()
-        .any(|token| token.eq_ignore_ascii_case(r"\p"))
-      {
-        path?.to_string()
-      } else {
-        path
-          .and_then(|path| path.rsplit(['\\', '/']).next())
-          .filter(|name| !name.is_empty())
-          .map(str::to_string)
-          .or_else(|| {
-            (!template)
-              .then(|| styles.source_file_name.clone())
-              .flatten()
-          })?
-      }
-    } else if field_name.eq_ignore_ascii_case("TITLE") {
+    if filename {
+      return storage_name_field_value(
+        &tokens[1..],
+        styles.source_file_name.as_deref(),
+        styles.source_file_path.as_deref(),
+      );
+    }
+    if template {
+      return storage_name_field_value(&tokens[1..], None, styles.field_template_path.as_deref());
+    }
+    let value = if field_name.eq_ignore_ascii_case("TITLE") {
       styles.title.clone()
     } else if field_name.eq_ignore_ascii_case("AUTHOR") {
       styles.author.clone()?
     } else {
       styles.last_saved_by.clone()?
     };
-    let mut switches = tokens[1..].iter();
-    while let Some(switch) = switches.next() {
-      if (filename || template) && switch.eq_ignore_ascii_case(r"\p") {
-        continue;
-      }
-      if switch != r"\*" {
-        return None;
-      }
-      match switches.next()?.to_ascii_lowercase().as_str() {
-        "upper" => value = value.to_uppercase(),
-        "lower" => value = value.to_lowercase(),
-        "mergeformat" => {}
-        // Preserve authored results for formatting switches whose semantics
-        // are not implemented, including CHARFORMAT's different style source.
-        _ => return None,
-      }
-    }
-    return Some(value);
+    return format_doc_property_field_value(value, &tokens[1..], false);
   }
   if !tokens
     .first()
@@ -12609,6 +12594,50 @@ fn refreshed_doc_property_field(instr: &str, styles: &StylesCatalog) -> Option<S
   } else {
     field_datetime::format_office_short_date(styles.locales.format_locale(), date)
   }
+}
+
+fn storage_name_field_value(
+  switches: &[String],
+  name: Option<&str>,
+  path: Option<&str>,
+) -> Option<String> {
+  let path = path.filter(|path| !path.is_empty());
+  let value = if switches
+    .iter()
+    .any(|token| token.eq_ignore_ascii_case(r"\p"))
+  {
+    path?
+  } else {
+    path
+      .and_then(|path| path.rsplit(['\\', '/']).next())
+      .filter(|name| !name.is_empty())
+      .or(name)?
+  };
+  format_doc_property_field_value(value.to_string(), switches, true)
+}
+
+fn format_doc_property_field_value(
+  mut value: String,
+  switches: &[String],
+  supports_path: bool,
+) -> Option<String> {
+  let mut switches = switches.iter();
+  while let Some(switch) = switches.next() {
+    if supports_path && switch.eq_ignore_ascii_case(r"\p") {
+      continue;
+    }
+    if switch != r"\*" {
+      return None;
+    }
+    match switches.next()?.to_ascii_lowercase().as_str() {
+      "upper" => value = value.to_uppercase(),
+      "lower" => value = value.to_lowercase(),
+      "mergeformat" => {}
+      // CHARFORMAT needs the formatting of the field instruction.
+      _ => return None,
+    }
+  }
+  Some(value)
 }
 
 fn missing_doc_property_field(instr: &str, styles: &StylesCatalog) -> bool {
@@ -13429,7 +13458,7 @@ fn mark_wordprocessing_field_result(inlines: &mut [InlineItem]) {
       InlineItem::NoteReferenceMark(_)
       | InlineItem::NoteSeparatorMark(_)
       | InlineItem::PositionalTab(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
       | InlineItem::BookmarkStart(_)
@@ -13485,7 +13514,7 @@ fn field_result_text(result: &[InlineItem]) -> Option<String> {
       InlineItem::DrawingGroupStart(_) | InlineItem::DrawingGroupEnd => {}
       InlineItem::Image(_)
       | InlineItem::Shape(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::BookmarkStart(_)
       | InlineItem::FormWidgetStart(_)
       | InlineItem::FormWidgetEnd(_) => {}
@@ -14249,7 +14278,7 @@ fn push_simple_field(
       // character format when rebuilding an ordinary merge placeholder.
       let mut style = base_style;
       style.wordprocessingml_mail_merge_placeholder = true;
-      let placeholder = run_display_text(placeholder, style.clone());
+      let placeholder = run_display_text(placeholder, &style);
       push_resolved_field_text(inlines, placeholder, style, None);
       return;
     }
@@ -14912,7 +14941,7 @@ fn push_run_with_character_style_policy(
           push_note_reference(
             inlines,
             reference.id,
-            style.clone(),
+            &style,
             Some(note_reference_url("footnote", reference.id)),
             &styles.automatic_escapement_fonts,
           );
@@ -14934,7 +14963,7 @@ fn push_run_with_character_style_policy(
           push_note_reference(
             inlines,
             reference.id,
-            style.clone(),
+            &style,
             Some(note_reference_url("endnote", reference.id)),
             &styles.automatic_escapement_fonts,
           );
@@ -15473,7 +15502,7 @@ fn ruby_text_runs(items: &[InlineItem]) -> Option<Vec<TextRun>> {
       | InlineItem::TwoLines(_)
       | InlineItem::Image(_)
       | InlineItem::Shape(_)
-      | InlineItem::LegacyFormCheckBox(_)
+      | InlineItem::LegacyFormControl(_)
       | InlineItem::FormWidgetStart(_)
       | InlineItem::FormWidgetEnd(_)
       | InlineItem::LastRenderedPageBreak
@@ -15569,7 +15598,7 @@ fn push_sdt_run(
       base_style
     };
     inlines.push(InlineItem::Text(TextRun {
-      text: run_display_text(value.into_text(), style.clone()),
+      text: run_display_text(value.into_text(), &style),
       style,
       hyperlink_url: hyperlink_url.map(str::to_owned),
       dynamic_field: None,
@@ -16089,7 +16118,7 @@ fn sdt_glossary_placeholder_inlines(
       };
       let style = properties::run_style(run.run_properties.as_deref(), base_style.clone(), styles);
       Some(InlineItem::Text(TextRun {
-        text: run_display_text(hidden_run_text(run, false, false), style.clone()),
+        text: run_display_text(hidden_run_text(run, false, false), &style),
         style,
         hyperlink_url: hyperlink_url.map(str::to_owned),
         dynamic_field: None,
@@ -16491,21 +16520,21 @@ fn push_move_to_run(
 fn push_note_reference(
   inlines: &mut Vec<InlineItem>,
   id: i64,
-  style: TextStyle,
+  style: &TextStyle,
   hyperlink_url: Option<String>,
   fonts: &automatic_escapement::Fonts,
 ) {
   if id < 0 {
     return;
   }
-  let style = note_reference_style(&style, fonts);
+  let style = note_reference_style(style, fonts);
   inlines.push(InlineItem::Text(TextRun {
     // Generated note labels keep the owning run's font contract.  Word uses
     // the legacy Symbol single-byte transport for an explicit Symbol-font
     // reference (for example, decimal 1 is U+F031), just as for authored
     // Symbol text.  Convert at this generated-text boundary so the PDF text
     // mapping still follows the selected face.
-    text: run_display_text(id.to_string(), style.clone()),
+    text: run_display_text(id.to_string(), &style),
     style,
     hyperlink_url,
     dynamic_field: None,
@@ -16556,12 +16585,8 @@ fn note_reference_style(style: &TextStyle, fonts: &automatic_escapement::Fonts) 
       properties::set_font_size_preserving_automatic_escapement(&mut reference_style, size);
     }
   }
-  if reference_style.baseline_shift_pt.abs() <= f32::EPSILON {
-    properties::apply_vertical_text_alignment(
-      &mut reference_style,
-      w::VerticalPositionValues::Superscript,
-    );
-  }
+  // An automatic number supplies only the label. Its run or character
+  // style owns superscript/subscript in both DOC and DOCX.
   // Size/escapement selection above can reset the physical-font shift to
   // the generic fallback. Resolve it while the original cs/rtl owner still
   // selects the script metrics. Native crossed-font references retain the
@@ -16573,6 +16598,23 @@ fn note_reference_style(style: &TextStyle, fonts: &automatic_escapement::Fonts) 
   reference_style.complex_script = Some(false);
   reference_style.right_to_left = Some(false);
   reference_style
+}
+
+fn page_note_link_parts(url: &str) -> Option<(NoteReferenceKind, bool, i64)> {
+  let rest = url.strip_prefix("ooxmlsdk-pdf:")?;
+  let (kind, id) = rest.rsplit_once(':')?;
+  let (kind, backlink) = match kind {
+    "footnote-reference" => (NoteReferenceKind::Footnote, false),
+    "footnote-backlink" => (NoteReferenceKind::Footnote, true),
+    "endnote-reference" => (NoteReferenceKind::Endnote, false),
+    "endnote-backlink" => (NoteReferenceKind::Endnote, true),
+    _ => return None,
+  };
+  Some((kind, backlink, id.parse().ok()?))
+}
+
+fn is_note_mark(url: Option<&str>) -> bool {
+  url.and_then(page_note_link_parts).is_some()
 }
 
 fn note_reference_url(kind: &str, id: i64) -> String {
@@ -16595,7 +16637,7 @@ fn flush_run_text(
   }
   let source = std::mem::take(text);
   if !source.contains('\u{00ad}') {
-    let text = run_display_text(source, style.clone());
+    let text = run_display_text(source, &style);
     push_run_text(inlines, text, style, hyperlink_url, style_ref_keys);
     return;
   }
@@ -16608,7 +16650,7 @@ fn flush_run_text(
       .map_or((portion, false), |prefix| (prefix, true));
     push_run_text(
       inlines,
-      run_display_text(ordinary.into(), style.clone()),
+      run_display_text(ordinary.into(), &style),
       style.clone(),
       hyperlink_url,
       style_ref_keys,
@@ -16618,7 +16660,7 @@ fn flush_run_text(
       literal_style.wordprocessingml_literal_soft_hyphen = true;
       push_run_text(
         inlines,
-        run_display_text("\u{00ad}".into(), literal_style.clone()),
+        run_display_text("\u{00ad}".into(), &literal_style),
         literal_style,
         hyperlink_url,
         style_ref_keys,
@@ -16649,13 +16691,42 @@ fn push_run_text(
   }));
 }
 
-fn run_display_text(text: String, style: TextStyle) -> String {
+fn run_display_text(text: String, style: &TextStyle) -> String {
   let text = if style.uppercase {
-    text.to_uppercase()
+    word_caps_text(&text, style.language.as_deref())
   } else {
     text
   };
-  shared_symbol::font_symbol_transport_text(style.font_family.as_deref(), &text).into_owned()
+  match shared_symbol::font_symbol_transport_text(style.font_family.as_deref(), &text) {
+    Cow::Borrowed(_) => text,
+    Cow::Owned(mapped) => mapped,
+  }
+}
+
+fn word_caps_text(text: &str, language: Option<&str>) -> String {
+  // With Word's default AllowAccentedUppercase off, only French (France)
+  // loses grave, acute and circumflex accents on newly promoted vowels.
+  // Authored capitals, diaereses and French (Belgium/Canada) retain them.
+  let french = language.is_some_and(|tag| tag.eq_ignore_ascii_case("fr-FR"));
+  let turkish = language.is_some_and(|tag| tag.eq_ignore_ascii_case("tr-TR"));
+  text
+    .chars()
+    .map(|ch| match ch {
+      'à' | 'á' | 'â' if french => 'A',
+      'è' | 'é' | 'ê' if french => 'E',
+      'ì' | 'í' | 'î' if french => 'I',
+      'ò' | 'ó' | 'ô' if french => 'O',
+      'ù' | 'ú' | 'û' if french => 'U',
+      'i' if turkish => 'İ',
+      _ => {
+        // All Caps is a display property. Word keeps a single source
+        // character for uppercase mappings that would expand (such as ß).
+        let mut upper = ch.to_uppercase();
+        let first = upper.next().unwrap_or(ch);
+        if upper.next().is_some() { ch } else { first }
+      }
+    })
+    .collect()
 }
 
 fn symbol_text(symbol: &w::SymbolChar) -> Option<char> {
@@ -17946,13 +18017,13 @@ fn first_text_color_in_block(block: &Block) -> Option<RgbColor> {
 enum AutomaticTextColor {
   ShadedText(RgbColor),
   DrawingShape(RgbColor),
-  VmlBackground(RgbColor),
+  Background(RgbColor),
 }
 
 impl AutomaticTextColor {
   fn shaded(self, shading: Option<ShadingPaint>) -> Self {
     match (self, shading.and_then(ShadingPaint::solid_color)) {
-      (Self::VmlBackground(_), Some(background)) => Self::VmlBackground(background),
+      (Self::Background(_), Some(background)) => Self::Background(background),
       _ => self,
     }
   }
@@ -17962,9 +18033,9 @@ impl AutomaticTextColor {
       return;
     }
     style.color = match self {
-      Self::VmlBackground(background) => {
-        // Word uses run shading, then paragraph shading, then the VML
-        // shape's primary fill. Character highlighting is a paint overlay.
+      Self::Background(background) => {
+        // Run and paragraph shading take precedence over the VML shape
+        // fill or DOC page color. Highlighting is a paint overlay.
         wordprocessing_shape_text_color_for_luma(wordprocessing_shape_background_luma(
           style.wordprocessing_run_shading.unwrap_or(background),
         ))
@@ -18048,7 +18119,7 @@ fn apply_automatic_text_color_to_paragraph_parts(
           color.apply_to(&mut run.style);
         }
       }
-      InlineItem::LegacyFormCheckBox(check_box) => color.apply_to(&mut check_box.style),
+      InlineItem::LegacyFormControl(control) => color.apply_to(&mut control.style),
       _ => {}
     }
   }
@@ -18092,8 +18163,8 @@ fn apply_legacy_text_effect_background_to_paragraph_parts(
           run.style.legacy_effect_background = Some(background);
         }
       }
-      InlineItem::LegacyFormCheckBox(check_box) => {
-        check_box.style.legacy_effect_background = Some(background);
+      InlineItem::LegacyFormControl(control) => {
+        control.style.legacy_effect_background = Some(background);
       }
       _ => {}
     }
@@ -18192,8 +18263,8 @@ fn apply_vml_top_to_bottom_line_box_default(blocks: &mut [Block]) {
                 run.style.line_vertical_alignment = alignment;
               }
             }
-            InlineItem::LegacyFormCheckBox(check_box) => {
-              check_box.style.line_vertical_alignment = alignment;
+            InlineItem::LegacyFormControl(control) => {
+              control.style.line_vertical_alignment = alignment;
             }
             InlineItem::ClearLineBreak(_)
             | InlineItem::Image(_)
@@ -19109,6 +19180,7 @@ fn wordprocessing_shape_textbox_frame(
     diagram_text_frame: None,
     text_warp,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -20315,6 +20387,7 @@ fn drawingml_generic_shape_shape(
       .filter(|warp| warp.preset != a::TextShapeValues::TextNoShape)
       .cloned(),
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -20413,7 +20486,20 @@ fn wordprocessing_canvas_shapes(
   children
 }
 
+// Word retains the run's space even with no visible brush. A nil border
+// still clears both the inherited rule and its spacing.
+fn run_border_gap(spacing_pt: f32) -> Option<BorderStyle> {
+  (spacing_pt > 0.0).then_some(BorderStyle {
+    width_pt: 0.0,
+    spacing_pt,
+    ..Default::default()
+  })
+}
+
 fn run_border_style(border: &w::Border, theme_colors: &ThemeColors) -> Option<BorderStyle> {
+  if border.val == w::BorderValues::None {
+    return run_border_gap(border.space.unwrap_or_default() as f32);
+  }
   let mut style = border_style(
     border.val,
     border.size,
@@ -20653,6 +20739,7 @@ fn wordprocessing_canvas_background_shape(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -20869,6 +20956,15 @@ fn wrap_wordprocessing_group(
     }) => common::drawingml_image_effects::use_office_finite_glow_profile(value),
     _ => {}
   }
+  wordprocessing_group_items(children, effects, rotation_deg, placement)
+}
+
+fn wordprocessing_group_items(
+  children: Vec<InlineItem>,
+  effects: Option<common::DrawingEffectSource>,
+  rotation_deg: f32,
+  placement: ImagePlacement,
+) -> Vec<InlineItem> {
   let has_runtime_effects = match &effects {
     Some(common::DrawingEffectSource::List {
       resolved: Some(value),
@@ -21322,6 +21418,7 @@ fn wordprocessing_shape_shape(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -21866,6 +21963,7 @@ fn drawingml_diagram_shape_shape(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -25561,6 +25659,7 @@ fn chart_shape(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -26446,100 +26545,17 @@ fn anchor_wrap_polygon_shape(
   let height_pt = units::emu_to_points(extent.cy);
   let geometry = anchor_wrap_polygon_geometry(anchor, width_pt, height_pt)?;
 
-  Some(InlineShape {
-    source_run_character_indent_unit_pt: None,
-    width_pt,
-    height_pt,
-    run_border: None,
-    inline_frame_size_pt: None,
-    measure_diagram_text_extent: false,
-    effect_left_pt: 0.0,
-    effect_top_pt: 0.0,
-    effect_right_pt: 0.0,
-    effect_bottom_pt: 0.0,
-    geometry,
-    // Column-relative authored contours use the host's content origin.
-    // Native equal-position controls keep their full line lanes unchanged
-    // when effectExtent.l varies, unlike page-relative anchors. Preserve
-    // that separate page contract and leave visible shape effects untouched.
-    offset_x_pt: match placement {
-      ImagePlacement::Floating(placement)
-        if placement.horizontal_relative_to == HorizontalImageReference::Column =>
-      {
-        0.0
-      }
-      _ => effect_extent_left(anchor.effect_extent.as_ref()),
-    },
-    offset_y_pt: effect_extent_top(anchor.effect_extent.as_ref()),
-    rotation_deg: 0.0,
-    flip_horizontal: false,
-    flip_vertical: false,
-    fill_color: None,
-    fill_pattern: None,
-    fill_override: None,
-    additional_fill_colors: Vec::new(),
-    fill_image: None,
-    stroke: None,
-    stroke_pattern: None,
-    stroke_override: None,
-    allow_outside_page: false,
-    vml_line: false,
-    vml_auto_shape: None,
-    vml_autoshape_shaded_faces: false,
-    vml_shape_id: None,
-    vml_next_textbox: None,
-    horizontal_rule: None,
-    placement,
-    chart: None,
-    canvas_children: None,
-    wordprocessing_canvas_host: false,
-    legacy_locked_canvas: false,
-    wordprocessing_text_warp_frame: None,
-    drawingml_text_warp_insets_pt: None,
-    diagram_text_frame: None,
-    text_warp: None,
-    vml_group_flow_frame: None,
-    vml_text_fit_shape: false,
-    vml_text_fit_path: false,
-    vml_text_path_source: None,
-    vml_text_trim: false,
-    text_image_fill: None,
-    text_fill: None,
-    effects: None,
-    static3d: None,
-    wordprocessing_shape_host: false,
-    wordprocessing_diagram_host: false,
-    diagram_projection: None,
-    wordprocessing_shape_effect_pen: None,
-    contour_owned_wrap: None,
-    wordprocessing_shape_id: None,
-    text_box_link: None,
-    wordprocessing_shape_hyperlink_description: None,
-    wordprocessing_group_textbox: false,
-    wordprocessing_table_story_frame: None,
-    wordprocessing_shape_outline_text_inset_pt: 0.0,
-    wordprocessing_canvas_has_background_paint: false,
-    text_upright: false,
-    text_box_writing_mode: TextBoxWritingMode::Horizontal,
-    word_text_frame: false,
-    vml_text_box: None,
-    text_box_blocks: Vec::new(),
-    text_inset_left_pt: 0.0,
-    text_inset_top_pt: 0.0,
-    text_inset_right_pt: 0.0,
-    text_inset_bottom_pt: 0.0,
-    text_box_auto_fit: false,
-    text_box_resizes_to_fit: false,
-    text_box_word_wrap: true,
-    text_box_clip_vertical_overflow: false,
-    text_vertical_alignment: TextBoxVerticalAlignment::Top,
-  })
+  let mut shape = plain_shape_frame(width_pt, height_pt, geometry, placement);
+  // Column-relative contours use the host's content origin.
+  if !matches!(placement, ImagePlacement::Floating(p) if p.horizontal_relative_to == HorizontalImageReference::Column)
+  {
+    shape.offset_x_pt = effect_extent_left(anchor.effect_extent.as_ref());
+  }
+  shape.offset_y_pt = effect_extent_top(anchor.effect_extent.as_ref());
+  Some(shape)
 }
 
 fn rotate_drawing_wrap_polygon(shape: &mut InlineShape, rotation_deg: f32, anchor: &wp::Anchor) {
-  let InlineShapeGeometry::Polyline { points, .. } = &mut shape.geometry else {
-    return;
-  };
   // Picture and WPS contours share their host's content origin and rotation.
   // Explicit offsets fix that origin directly. Alignment instead positions
   // the outer effect frame, so the content starts inside its leading edges.
@@ -26558,6 +26574,13 @@ fn rotate_drawing_wrap_polygon(shape: &mut InlineShape, rotation_deg: f32, ancho
     )
   } else {
     (0.0, 0.0)
+  };
+  rotate_wrap_contour(shape, rotation_deg);
+}
+
+fn rotate_wrap_contour(shape: &mut InlineShape, rotation_deg: f32) {
+  let InlineShapeGeometry::Polyline { points, .. } = &mut shape.geometry else {
+    return;
   };
   let rotation_deg = rotation_deg.rem_euclid(360.0);
   if rotation_deg <= f32::EPSILON {
@@ -26597,6 +26620,10 @@ fn anchor_wrap_polygon_geometry(
   for point in &polygon.line_to {
     points.push(wrap_polygon_point(point.x, point.y, width_pt, height_pt));
   }
+  wrap_polygon_geometry(points)
+}
+
+fn wrap_polygon_geometry(mut points: Vec<(f32, f32)>) -> Option<InlineShapeGeometry> {
   if points.len() < 3 {
     return None;
   }
@@ -27071,6 +27098,7 @@ fn drawingml_picture_frame(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -29054,11 +29082,9 @@ fn vml_rectangle_horizontal_rule(rectangle: &v::Rectangle) -> Option<InlineHoriz
   // omitted value as 100%; an explicit zero selects the authored CSS width.
   // The relative width remains tied to the paragraph/frame and therefore must
   // be resolved later by layout, after column/table/textbox bounds are known.
-  let width = match rectangle.horizontal_percentage {
-    Some(value) if value.abs() <= f32::EPSILON => InlineHorizontalRuleWidth::Fixed,
-    Some(value) => InlineHorizontalRuleWidth::Percent(value.clamp(0.0, 1000.0) / 1000.0),
-    None => InlineHorizontalRuleWidth::Percent(1.0),
-  };
+  let width = InlineHorizontalRuleWidth::from_tenths_percent(
+    rectangle.horizontal_percentage.unwrap_or(1000.0),
+  );
   let alignment = match rectangle.horizontal_alignment.unwrap_or_default() {
     o::HorizontalRuleAlignmentValues::Left => InlineHorizontalRuleAlignment::Left,
     o::HorizontalRuleAlignmentValues::Center => InlineHorizontalRuleAlignment::Center,
@@ -29427,7 +29453,9 @@ fn vml_shape_shape_with_style(
   };
   if let Some(path) = path {
     if fontwork.is_some() {
-      inline.vml_text_path_source = vml_textpath::source(path, &path_options).map(Arc::new);
+      inline.vml_text_path_source = vml_textpath::source(path, &path_options)
+        .map(vml_textpath::Source::Single)
+        .map(Arc::new);
     }
     if let Some(geometry) = vml_path_geometry(path, path_options) {
       inline.geometry = geometry;
@@ -29800,11 +29828,23 @@ fn vml_shape_shadow_effect(
     vml_shadow_offset_points(shadow.offset.as_deref())?
   };
   let layer = vml_shadow_layers(shadow, fill, line, offset)?.primary;
-  let (offset_x_pt, offset_y_pt) = offset;
-  let color = layer.color;
   let projection = (layer.matrix != [1.0, 0.0, 0.0, 1.0]
     || layer.perspective_per_emu != [0.0, 0.0])
   .then(|| Box::new(layer));
+  Some(word_shape_shadow(
+    offset,
+    layer.color,
+    projection,
+    shadow.obscured.is_some_and(|value| value.as_bool()),
+  ))
+}
+
+fn word_shape_shadow(
+  (offset_x_pt, offset_y_pt): (f32, f32),
+  color: common::Color,
+  projection: Option<Box<common::VmlShadowLayer>>,
+  obscured: bool,
+) -> common::DrawingEffectSource {
   let resolved = common::drawingml_image_effects::offset_outer_shadow_with_identity(
     offset_x_pt / units::POINTS_PER_CSS_PIXEL,
     offset_y_pt / units::POINTS_PER_CSS_PIXEL,
@@ -29817,11 +29857,11 @@ fn vml_shape_shadow_effect(
       alpha: color.a,
     },
   );
-  Some(common::DrawingEffectSource::VmlShapeShadow {
+  common::DrawingEffectSource::VmlShapeShadow {
     effects: resolved,
     projection,
-    obscured: shadow.obscured.is_some_and(|value| value.as_bool()),
-  })
+    obscured,
+  }
 }
 
 fn vml_text_shadow_source(
@@ -31135,7 +31175,12 @@ fn word_vml_formula_stroke_width_pt(value: Option<&str>) -> f32 {
     .unwrap_or(VML_DEFAULT_STROKE_WEIGHT_PT);
   let pixels_per_point =
     f64::from(units::OFFICE_FIXED_OUTPUT_DPI) / f64::from(units::POINTS_PER_INCH);
-  ((f64::from(width) * pixels_per_point).ceil() / pixels_per_point) as f32
+  (word_vml_pen_pixels(width) / pixels_per_point) as f32
+}
+
+fn word_vml_pen_pixels(width: f32) -> f64 {
+  (f64::from(width) * f64::from(units::OFFICE_FIXED_OUTPUT_DPI) / f64::from(units::POINTS_PER_INCH))
+    .ceil()
 }
 
 fn vml_formula_values(
@@ -31379,6 +31424,7 @@ fn vml_polyline_shape(polyline: &v::PolyLine, images: &ImageCatalog) -> Option<I
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -31469,37 +31515,71 @@ fn vml_fill_image_with_opacity(
   let resource = images.by_relationship_id.get(relationship_id)?;
   let recolored_pattern =
     crate::xlsx::recolor_typed_vml_pattern_image(fill, resource.data.as_ref());
-  // VML image brushes retain fill opacity independently of the shape's pen
-  // and shadow. Native frame/tile controls multiply the source alpha once;
-  // historical patterns already consume both color opacities while recoloring.
-  let translucent_image = opacity
-    .and_then(crate::xlsx::parse_vml_opacity)
-    .filter(|opacity| {
-      *opacity < 1.0
-        && matches!(
-          fill_type,
-          Some(v::FillTypeValues::Tile | v::FillTypeValues::Frame)
-        )
-    })
-    .and_then(|opacity| {
-      common::drawingml_image_effects::apply(
-        &resource.data,
-        resource.content_type.as_deref(),
-        &[ImageEffect::AlphaModulateFixed(opacity)],
-        common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
-      )
-    });
-  let data = recolored_pattern
-    .or(translucent_image)
-    .map(Bytes::from)
-    .unwrap_or_else(|| resource.data.clone());
-  let content_type = if data.as_ref() == resource.data.as_ref() {
-    resource.content_type.clone()
-  } else {
-    Some("image/png".to_string())
+  let mode = match fill_type {
+    Some(v::FillTypeValues::Tile | v::FillTypeValues::Pattern) => InlineShapeImageFillMode::Tile {
+      size: fill.size.clone(),
+      origin: fill.origin.clone(),
+      position: fill.position.clone(),
+    },
+    _ => match fill.aspect.unwrap_or_default() {
+      v::ImageAspectValues::AtMost => InlineShapeImageFillMode::Contain,
+      v::ImageAspectValues::AtLeast => InlineShapeImageFillMode::Cover,
+      v::ImageAspectValues::Ignore => InlineShapeImageFillMode::Stretch,
+    },
   };
+  // Historical patterns already consume both opacities during recoloring.
+  let opacity = if fill_type == Some(v::FillTypeValues::Pattern) {
+    1.0
+  } else {
+    opacity
+      .and_then(crate::xlsx::parse_vml_opacity)
+      .unwrap_or(1.0)
+  };
+  let (data, content_type) = match recolored_pattern {
+    Some(data) if data.as_slice() != resource.data.as_ref() => {
+      (Bytes::from(data), Some("image/png".to_owned()))
+    }
+    _ => (resource.data.clone(), resource.content_type.clone()),
+  };
+  Some(word_shape_image_fill(
+    data,
+    content_type,
+    mode,
+    fill.rotate.is_some_and(|value| value.as_bool()),
+    opacity,
+  ))
+}
 
-  Some(InlineShapeImageFill {
+fn word_shape_image_fill(
+  mut data: Bytes,
+  mut content_type: Option<String>,
+  mut mode: InlineShapeImageFillMode,
+  rotate_with_shape: bool,
+  opacity: f32,
+) -> InlineShapeImageFill {
+  // MS-OI29500 Part 4 §19.1.2.5(f) and native DOC brushes use the top
+  // left of the image and shape independently for omitted tile coordinates.
+  if let InlineShapeImageFillMode::Tile {
+    origin, position, ..
+  } = &mut mode
+  {
+    origin.get_or_insert_with(|| "0,0".to_owned());
+    position.get_or_insert_with(|| "0,0".to_owned());
+  }
+  // Apply brush opacity to the source samples once, independently of the
+  // shape outline and shadow. Opaque sources retain their original bytes.
+  if opacity < 1.0
+    && let Some(png) = common::drawingml_image_effects::apply(
+      &data,
+      content_type.as_deref(),
+      &[ImageEffect::AlphaModulateFixed(opacity)],
+      common::drawingml_image_effects::ImageEffectColorSpace::SourceSamples,
+    )
+  {
+    data = Bytes::from(png);
+    content_type = Some("image/png".to_owned());
+  }
+  InlineShapeImageFill {
     data,
     content_type,
     blip_compression_state: common::BlipCompressionState::NotApplicable,
@@ -31507,27 +31587,9 @@ fn vml_fill_image_with_opacity(
     rotation_deg: 0.0,
     flip_horizontal: false,
     flip_vertical: false,
-    rotate_with_shape: fill.rotate.is_some_and(|value| value.as_bool()),
-    mode: match fill_type {
-      Some(v::FillTypeValues::Tile | v::FillTypeValues::Pattern) => {
-        InlineShapeImageFillMode::Tile {
-          size: fill.size.clone(),
-          // MS-OI29500 Part4 §19.1.2.5(f) gives Office a zero image
-          // origin, unlike browser VML's center. Native Word controls also
-          // place an omitted position at the shape origin, independently of
-          // an authored origin. Resolve both defaults for every Word image
-          // brush here, including WordArt; retain each authored counterpart.
-          origin: Some(fill.origin.as_deref().unwrap_or("0,0").to_owned()),
-          position: Some(fill.position.as_deref().unwrap_or("0,0").to_owned()),
-        }
-      }
-      _ => match fill.aspect.unwrap_or_default() {
-        v::ImageAspectValues::AtMost => InlineShapeImageFillMode::Contain,
-        v::ImageAspectValues::AtLeast => InlineShapeImageFillMode::Cover,
-        v::ImageAspectValues::Ignore => InlineShapeImageFillMode::Stretch,
-      },
-    },
-  })
+    rotate_with_shape,
+    mode,
+  }
 }
 
 fn vml_inline_shape(
@@ -31674,7 +31736,21 @@ fn vml_shape_frame_with_style(
 ) -> Option<InlineShape> {
   style.layout_in_cell = layout_in_cell;
   let (width_pt, height_pt) = style.size_pt?;
-  Some(InlineShape {
+  let mut shape = plain_shape_frame(width_pt, height_pt, geometry, style.placement());
+  shape.rotation_deg = style.rotation_deg;
+  shape.flip_horizontal = style.flip_horizontal;
+  shape.flip_vertical = style.flip_vertical;
+  shape.allow_outside_page = style.absolute_position;
+  Some(shape)
+}
+
+fn plain_shape_frame(
+  width_pt: f32,
+  height_pt: f32,
+  geometry: InlineShapeGeometry,
+  placement: ImagePlacement,
+) -> InlineShape {
+  InlineShape {
     source_run_character_indent_unit_pt: None,
     width_pt,
     height_pt,
@@ -31688,9 +31764,9 @@ fn vml_shape_frame_with_style(
     geometry,
     offset_x_pt: 0.0,
     offset_y_pt: 0.0,
-    rotation_deg: style.rotation_deg,
-    flip_horizontal: style.flip_horizontal,
-    flip_vertical: style.flip_vertical,
+    rotation_deg: 0.0,
+    flip_horizontal: false,
+    flip_vertical: false,
     fill_color: None,
     fill_pattern: None,
     fill_override: None,
@@ -31699,14 +31775,14 @@ fn vml_shape_frame_with_style(
     stroke: None,
     stroke_pattern: None,
     stroke_override: None,
-    allow_outside_page: style.absolute_position,
+    allow_outside_page: false,
     vml_line: false,
     vml_auto_shape: None,
     vml_autoshape_shaded_faces: false,
     vml_shape_id: None,
     vml_next_textbox: None,
     horizontal_rule: None,
-    placement: style.placement(),
+    placement,
     chart: None,
     canvas_children: None,
     wordprocessing_canvas_host: false,
@@ -31716,6 +31792,7 @@ fn vml_shape_frame_with_style(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -31750,7 +31827,7 @@ fn vml_shape_frame_with_style(
     text_box_word_wrap: true,
     text_box_clip_vertical_overflow: false,
     text_vertical_alignment: TextBoxVerticalAlignment::Top,
-  })
+  }
 }
 
 fn vml_textbox_frame(
@@ -31825,6 +31902,7 @@ fn vml_textbox_frame(
     diagram_text_frame: None,
     text_warp: None,
     vml_group_flow_frame: None,
+    office_art_extrusion: None,
     vml_text_fit_shape: false,
     vml_text_fit_path: false,
     vml_text_path_source: None,
@@ -32626,16 +32704,26 @@ fn embedded_object_image(
     // state. Word follows the WMF in v:imagedata for both Content and Icon,
     // including its paint order and selected fonts. Workbook print caches
     // and native equation data have their own presentation above.
-    enable_word_picture_metafile_text(&mut image);
-    if image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordVmlEmfPicture
-      && word_wmf_preserves_semantic_text(&image)
-      && let Some(size) = object_paint_size
-    {
-      image.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::WordInlineWmfObject;
-      image.picture_paint_size_pt = Some(size);
-    }
+    enable_word_object_metafile_text(&mut image, object_paint_size);
   }
   Some(image)
+}
+
+fn enable_word_object_metafile_text(
+  image: &mut InlineImage,
+  object_paint_size: Option<(f32, f32)>,
+) {
+  enable_word_picture_metafile_text(image);
+  if image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordVmlEmfPicture
+    && let Some(size) = object_paint_size
+  {
+    image.metafile_fixed_output_profile = if word_wmf_preserves_semantic_text(image) {
+      common::MetafileFixedOutputProfile::WordInlineWmfObject
+    } else {
+      common::MetafileFixedOutputProfile::WordInlineEmfObject
+    };
+    image.picture_paint_size_pt = Some(size);
+  }
 }
 
 fn embedded_document_content_preview_paints_metafile_text(
@@ -32659,14 +32747,26 @@ fn embedded_document_content_preview_paints_metafile_text(
   // EMR_EXTTEXTOUTW records, and the configured Office PDF paints them as
   // Times New Roman text, rather than replaying them into a small bitmap.
   // A static icon uses the associated picture's composition check.
-  native_ole.prog_id.as_deref().is_some_and(|prog_id| {
+  native_ole
+    .prog_id
+    .as_deref()
+    .is_some_and(|class| is_document_ole_class(class, content_type))
+}
+
+fn is_document_ole_class(prog_id: &str, content_type: Option<&str>) -> bool {
+  // Visio's EMF previews mix GDI+ images and classic text. Word retains
+  // those labels even after destination-dependent drawing operations.
+  let has_prefix = |prefix: &str| {
     prog_id
-      .get(..11)
-      .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Excel.Sheet"))
-      || prog_id
-        .get(..14)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Word.Document."))
-  })
+      .get(..prefix.len())
+      .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+  };
+  has_prefix("Excel.Sheet")
+    || has_prefix("Word.Document.")
+    || (has_prefix("Visio.Drawing.")
+      && content_type.is_some_and(|ty| {
+        ty.eq_ignore_ascii_case("image/x-emf") || ty.eq_ignore_ascii_case("image/emf")
+      }))
 }
 
 fn embedded_legacy_excel_content_preview(native_ole: &o::OleObject) -> bool {
@@ -33638,7 +33738,7 @@ fn attach_vml_textbox_owner(
     });
   apply_automatic_text_color_to_blocks(
     &mut frame.text_box_blocks,
-    AutomaticTextColor::VmlBackground(background),
+    AutomaticTextColor::Background(background),
   );
   if let Some(owner) = owner {
     // Native VML AutoSize and the inner half-stroke inset belong to the
@@ -33761,8 +33861,8 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
     || placement
       .relative_height_pct
       .is_some_and(|percent| percent > 0.0);
-  let aligned_square = !relative
-    && placement.wrap == ImageWrapMode::Square
+  let aligned_frame = !relative
+    && (placement.wrap == ImageWrapMode::Square || placement.paint_order.is_office_art())
     && (placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some());
   let offset_square = !relative
     && placement.wrap == ImageWrapMode::Square
@@ -33797,7 +33897,7 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
     }
     Some(_) => return None,
   };
-  if !relative && !aligned_square && !offset_square {
+  if !relative && !aligned_frame && !offset_square {
     return None;
   }
   if shape.rotation_deg != 0.0
@@ -33807,7 +33907,7 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
     || placement.group_child_offset_x_pt != 0.0
     || placement.group_child_offset_y_pt != 0.0
     || (!relative
-      && !aligned_square
+      && !aligned_frame
       && shadow_offset.is_none()
       && (placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some()))
   {
@@ -33831,7 +33931,7 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
   // the frame without changing its outsets. Unstroked geometry rounds to the
   // device grid; a pen requires outward bounds including its half width.
   let bounds_pen =
-    if (percentage_position || aligned_square || offset_square) && shape.stroke.is_some() {
+    if (percentage_position || aligned_frame || offset_square) && shape.stroke.is_some() {
       stroke.max(units::POINTS_PER_CSS_PIXEL)
     } else {
       stroke
@@ -34170,80 +34270,57 @@ fn vml_image_data(
     .as_ref()
     .map_or((width_pt, height_pt), |size| size.layout_pt);
 
+  let placement = style.placement();
   Some(InlineImage {
-    contour_owned_wrap: None,
-    source_run_character_indent_unit_pt: None,
-    data: image_data.data,
-    content_type: image_data.content_type,
-    blip_compression_state: common::BlipCompressionState::NotApplicable,
-    picture_frame: None,
-    run_border: None,
-    vml_picture_borders: None,
-    picture_frame_clips_image: false,
     picture_scaled_height_pt: bitmap_size.as_ref().map(|size| size.scaled_height_pt),
     picture_paint_size_pt: bitmap_size.and_then(|size| size.paint_pt),
-    effects: None,
-    static3d: None,
-    width_pt,
-    height_pt,
-    inline_frame_axes_swapped: false,
-    inline_offset_x_pt: 0.0,
-    inline_offset_y_pt: 0.0,
-    effect_left_pt: 0.0,
-    effect_top_pt: 0.0,
-    effect_right_pt: 0.0,
-    effect_bottom_pt: 0.0,
-    inline_baseline_gap_pt: None,
-    line_box: InlineImageLineBox::CharacterLike,
-    office_math_line_layout: None,
-    office_math_display_layout: None,
-    office_math_metrics: None,
     crop: vml_image_crop(data),
     rotation_deg: style.rotation_deg,
     flip_horizontal: style.flip_horizontal,
     flip_vertical: style.flip_vertical,
-    metafile_background_color: None,
-    metafile_external_header: None,
     alt_text: alt_text.or_else(|| data.title.clone()),
-    hyperlink_url: None,
-    semantic_metafile_text: false,
-    metafile_semantic_text_includes_raster_backdrop: false,
-    signature_line: None,
-    semantic_metafile_font_family: None,
-    embedded_object: false,
-    native_ole_equation: None,
-    metafile_native_size: false,
-    metafile_fixed_output_profile: if matches!(style.placement(), ImagePlacement::Inline) {
+    metafile_fixed_output_profile: if matches!(placement, ImagePlacement::Inline) {
       common::MetafileFixedOutputProfile::WordInlineVmlPicture
     } else {
       common::MetafileFixedOutputProfile::WordFloatingVmlPicture
     },
-    placement: style.placement(),
+    ..InlineImage::plain(
+      image_data.data,
+      image_data.content_type,
+      width_pt,
+      height_pt,
+      placement,
+    )
   })
 }
 
 fn vml_image_luminance_effect(data: &v::ImageData) -> Option<ImageEffect> {
-  // VML gain owns image contrast and defaults to 1. Word's canonical picture
-  // watermark writes 19661f (0.3), which is the -70 Office contrast used by
-  // its Washout preset. The non-amplifying interval maps linearly onto
-  // Office's -100..0 contrast control; positive gain amplification has a
-  // different curve and remains untouched until independently established.
-  let contrast = data.gain.as_deref().and_then(|value| {
-    let gain = vml_fixed_or_decimal_number(value)?;
-    (0.0..=1.0)
-      .contains(&gain)
-      .then(|| ((gain - 1.0) * 100.0).round() as i32)
-  });
-  // VML blacklevel is -0.5..0.5, while Office exposes image brightness as
-  // -100..100. Word's canonical 22938f (0.35) therefore becomes +70.
-  let brightness = data.black_level.as_deref().and_then(|value| {
-    let black_level = vml_fixed_or_decimal_number(value)?;
-    Some((black_level.clamp(-0.5, 0.5) * 200.0).round() as i32)
-  });
-  (brightness.is_some() || contrast.is_some()).then_some(ImageEffect::Luminance {
-    brightness,
-    contrast,
-  })
+  legacy_picture_luminance_effect(
+    data.gain.as_deref().and_then(vml_fixed_or_decimal_number),
+    data
+      .black_level
+      .as_deref()
+      .and_then(vml_fixed_or_decimal_number),
+  )
+}
+
+fn legacy_picture_luminance_effect(
+  gain: Option<f32>,
+  black_level: Option<f32>,
+) -> Option<ImageEffect> {
+  // Word applies the black level on both sides of the contrast transform.
+  // Preserve the 16.16 gain itself, including values above unity. Converting
+  // through PictureFormat.Contrast percentages loses source sample precision.
+  let gain = gain.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1.0);
+  let level = black_level
+    .filter(|v| v.is_finite())
+    .unwrap_or(0.0)
+    .clamp(-0.5, 0.5);
+  if gain == 1.0 && level == 0.0 {
+    return None;
+  }
+  let offset = 255.0 * ((0.5 + level) - (0.5 - level) * gain);
+  Some(ImageEffect::OfficeArtLuminance { gain, offset })
 }
 
 fn vml_fixed_or_decimal_number(value: &str) -> Option<f32> {
@@ -37084,6 +37161,8 @@ impl StylesCatalog {
         import_settings.wordprocessingml_cjk_line_metrics;
       catalog.doc_default_run.wordprocessingml_no_leading =
         import_settings.wordprocessingml_no_leading;
+      catalog.doc_default_run.wordprocessingml_static_leading =
+        import_settings.wordprocessingml_static_leading;
       catalog.doc_default_run.cjk_punctuation_compression_ratio = if cjk_punctuation_compression {
         1.0
       } else {
@@ -37193,6 +37272,8 @@ impl StylesCatalog {
       import_settings.wordprocessingml_cjk_line_metrics;
     catalog.doc_default_run.wordprocessingml_no_leading =
       import_settings.wordprocessingml_no_leading;
+    catalog.doc_default_run.wordprocessingml_static_leading =
+      import_settings.wordprocessingml_static_leading;
     catalog.doc_default_run.cjk_punctuation_compression_ratio = if cjk_punctuation_compression {
       1.0
     } else {
@@ -37924,36 +38005,12 @@ impl StylesCatalog {
       .and_then(|substitution| substitution.alternate_family.as_ref())
       .filter(|alternate| !declared_family.eq_ignore_ascii_case(alternate))
       .cloned();
-    let family = Arc::<str>::from(declared_family);
-
     // ECMA-376 Part 1 §17.3.3.30 says w:sym does not use the run's rFonts
     // hierarchy. LibreOffice materializes the declared face into Western,
     // Asian, and complex-script font properties and assigns SYMBOL charset.
     // Preserve only the document-authored w:altName as a substitute: generic
     // PUA font matching is explicitly undesirable in the ECMA contract.
-    style.font_family = Some(family.clone());
-    style.high_ansi_font_family = Some(family.clone());
-    style.east_asia_font_family = Some(family.clone());
-    style.complex_font_family = Some(family.clone());
-    style.symbol_font_family = Some(family);
-    style.explicit_symbol_character = true;
-    style.fallback_font_family = alternate.clone();
-    style.high_ansi_fallback_font_family = alternate.clone();
-    style.east_asia_fallback_font_family = alternate.clone();
-    style.complex_fallback_font_family = alternate;
-    style.font_family_class = None;
-    style.high_ansi_font_family_class = None;
-    style.east_asia_font_family_class = None;
-    style.complex_font_family_class = None;
-    style.font_charset = None;
-    style.high_ansi_font_charset = None;
-    style.east_asia_font_charset = None;
-    style.complex_font_charset = None;
-    style.font_pitch = None;
-    style.high_ansi_font_pitch = None;
-    style.east_asia_font_pitch = None;
-    style.complex_font_pitch = None;
-    style.wordprocessingml_font_slots = false;
+    properties::set_symbol_character_font(style, Arc::from(declared_family), alternate);
   }
 
   fn apply_word_font_table_mappings(&self, style: &mut TextStyle, fonts: Option<&w::RunFonts>) {
@@ -38548,26 +38605,17 @@ fn font_substitution_from_table_entry(font: &w::Font) -> Option<(String, FontSub
   // (testPageref.docx, tdf134572.docx, 52288.docx, and stress004.docx).
   // Other records continue through the more specific font-table/charset
   // mapping below; this legacy branch also accepts absent/broader signatures.
+  let fallback = WordFontFallback::from_table(font, charset);
   let alternate_family = word_font_table_legacy_japanese_fallback(font, charset)
     .map(Arc::from)
     .or(authored_alternate_family)
-    .or_else(|| word_font_table_japanese_default(font, charset).map(Arc::from))
-    .or_else(|| word_font_table_chinese_default(font, charset).map(Arc::from))
-    .or_else(|| word_font_table_symbol_fallback(font, charset).map(Arc::from))
-    .or_else(|| word_font_table_rtl_fallback(font, charset).map(Arc::from))
-    .or_else(|| word_font_table_latin_fallback(font, charset).map(Arc::from))
+    .or_else(|| fallback.japanese_default().map(Arc::from))
+    .or_else(|| fallback.chinese_default().map(Arc::from))
+    .or_else(|| fallback.symbol_default().map(Arc::from))
+    .or_else(|| fallback.rtl_fallback().map(Arc::from))
+    .or_else(|| fallback.latin_fallback().map(Arc::from))
     .or_else(|| unresolved_legacy_latin_font.then(|| Arc::from("Calibri")));
-  let family_class = font
-    .font_family
-    .as_ref()
-    .and_then(|family| match family.val {
-      w::FontFamilyValues::Roman => Some(ooxmlsdk_fonts::FontFamilyClass::Serif),
-      w::FontFamilyValues::Swiss => Some(ooxmlsdk_fonts::FontFamilyClass::SansSerif),
-      w::FontFamilyValues::Modern => Some(ooxmlsdk_fonts::FontFamilyClass::Fixed),
-      w::FontFamilyValues::Decorative => Some(ooxmlsdk_fonts::FontFamilyClass::Decorative),
-      w::FontFamilyValues::Script => Some(ooxmlsdk_fonts::FontFamilyClass::BrushScript),
-      w::FontFamilyValues::Auto => None,
-    });
+  let family_class = fallback.family_class;
   // A raster-font declaration cannot preserve a TrueType DEFAULT_CHARSET
   // record. Word realizes the face anew (Office PDF/EMF and saved font-table
   // controls); keep ordinary ANSI and missing-font substitution unchanged.
@@ -38621,86 +38669,6 @@ fn word_font_table_legacy_japanese_fallback(
   }
 }
 
-fn word_font_table_japanese_default(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> Option<&'static str> {
-  use ooxmlsdk_fonts::FontCharset;
-
-  // Word has a separate name/class-dependent mapper for this legacy face,
-  // including its auto family. Native controls distinguish it from arbitrary
-  // missing Japanese names; retain the preceding legacy mapper's ownership.
-  if font.name.trim().eq_ignore_ascii_case("Arial Unicode MS") {
-    return None;
-  }
-  // ECMA-376 §17.8.2 supplies substitution metadata, not a fixed algorithm.
-  // Native Word PDF/font-table controls select Yu Gothic for a missing
-  // Shift-JIS face, independently of family, PANOSE, pitch and outline kind.
-  // An explicit East Asian charset wins over a contradictory signature.
-  // ANSI/default records instead use Japanese-only CJK code-page coverage;
-  // mixed Chinese/Japanese and symbol repertoires have different owners.
-  let japanese = match charset {
-    Some(FontCharset::ShiftJis) => true,
-    None | Some(FontCharset::Ansi | FontCharset::Other(1)) => {
-      let signature = font.font_signature.as_ref()?;
-      let code_pages = u32::from_str_radix(&signature.code_page_signature0, 16).ok()?;
-      code_pages & 0x20000 != 0
-        && code_pages & !0x201ff == 0
-        && u32::from_str_radix(&signature.code_page_signature1, 16).ok() == Some(0)
-    }
-    _ => false,
-  };
-  // Installed/embedded primary names and authored alternates still precede
-  // this missing-face fallback. Compute it once when importing the font table.
-  japanese.then_some("Yu Gothic")
-}
-
-fn word_font_table_chinese_default(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> Option<&'static str> {
-  use ooxmlsdk_fonts::FontCharset;
-
-  // The existing Arial Unicode MS alias/legacy mapper precedes generic
-  // missing-family metadata. Native alias opposites retain Arial/SimSun,
-  // while a genuinely missing name with this signature uses the CJK default.
-  if font.name.trim().eq_ignore_ascii_case("Arial Unicode MS") {
-    return None;
-  }
-  // Native Word's missing-face controls distinguish an explicit Chinese
-  // charset from ANSI/default records classified by their code-page words.
-  // GB2312 has priority in a mixed Chinese/Japanese/Big5 signature. PANOSE,
-  // pitch and outline flags retain the same family-dependent defaults.
-  let simplified = match charset {
-    Some(FontCharset::Gb2312) => true,
-    Some(FontCharset::ChineseBig5) => false,
-    None | Some(FontCharset::Ansi | FontCharset::Other(1)) => {
-      let signature = font.font_signature.as_ref()?;
-      let code_pages = u32::from_str_radix(&signature.code_page_signature0, 16).ok()?;
-      if code_pages & 0x40000 != 0 {
-        true
-      } else if code_pages & 0x100000 != 0 {
-        false
-      } else {
-        return None;
-      }
-    }
-    _ => return None,
-  };
-  // Word also realizes missing Script and Decorative faces using the
-  // non-Roman Chinese default. An available alternate takes precedence.
-  let roman = font
-    .font_family
-    .as_ref()
-    .is_some_and(|family| family.val == w::FontFamilyValues::Roman);
-  Some(match (simplified, roman) {
-    (true, true) => "SimSun",
-    (false, true) => "PMingLiU",
-    (true, false) => "Microsoft YaHei",
-    (false, false) => "Microsoft JhengHei",
-  })
-}
-
 fn realize_word_font_table_alternate(
   font: &w::Font,
   substitution: &mut FontSubstitution,
@@ -38713,10 +38681,11 @@ fn realize_word_font_table_alternate(
   {
     return;
   }
-  let charset = substitution.charset;
-  let Some(default) = word_font_table_chinese_default(font, charset)
-    .or_else(|| word_font_table_rtl_fallback(font, charset))
-    .or_else(|| word_font_table_latin_fallback(font, charset))
+  let fallback = WordFontFallback::from_table(font, substitution.charset);
+  let Some(default) = fallback
+    .chinese_default()
+    .or_else(|| fallback.rtl_fallback())
+    .or_else(|| fallback.latin_fallback())
   else {
     return;
   };
@@ -38731,186 +38700,37 @@ fn realize_word_font_table_alternate(
   }
 }
 
-fn word_font_table_symbol_fallback(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> Option<&'static str> {
-  use ooxmlsdk_fonts::FontCharset;
-
-  if !matches!(
-    charset,
-    None | Some(FontCharset::Ansi | FontCharset::Other(1) | FontCharset::Symbol)
-  ) {
-    return None;
-  }
-  let signature = font.font_signature.as_ref()?;
-  // ECMA-376 Part 1 §17.8.2 gives the font signature priority over PANOSE
-  // and family. Native Word font-table controls distinguish a symbol-only
-  // signature from a mixed code-page repertoire and from charset=02 alone.
-  if u32::from_str_radix(&signature.code_page_signature0, 16).ok() != Some(0x8000_0000)
-    || u32::from_str_radix(&signature.code_page_signature1, 16).ok() != Some(0)
-  {
-    return None;
-  }
-  let Some(panose) = font.panose1_number.as_ref() else {
-    return Some("Wingdings");
-  };
-  if panose.val.len() != 20 {
-    return None;
-  }
-  let mut digits = [0u8; 10];
-  for (index, digit) in digits.iter_mut().enumerate() {
-    *digit = u8::from_str_radix(panose.val.get(index * 2..index * 2 + 2)?, 16).ok()?;
-  }
-  // Word's native mapper chooses these defaults before GDI realization;
-  // informative non-pictorial PANOSE selects MT Extra, pictorial selects
-  // Symbol, and an entirely unspecified record uses GDI's Wingdings default.
-  // Family, pitch and outline-kind controls retain these choices. Installed
-  // names still resolve before this missing-face alternate, and authored
-  // altName remains authoritative. Do not apply this policy to other scripts
-  // or pretend it implements a general PANOSE distance metric.
-  match digits[0] {
-    0 if digits.iter().all(|digit| *digit == 0) => Some("Wingdings"),
-    0..=4 => Some("MT Extra"),
-    5 => Some("Symbol"),
-    _ => None,
-  }
-}
-
-fn word_font_table_allows_latin_fallback(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> bool {
-  if !matches!(
-    charset,
-    None | Some(ooxmlsdk_fonts::FontCharset::Ansi | ooxmlsdk_fonts::FontCharset::Other(1))
-  ) {
-    return false;
-  }
-  // Keep this Word mapping separate from the general GDI font mapper and
-  // higher-priority RTL/symbol branches. Native missing-face controls choose
-  // Office's Latin defaults for Windows code pages 0..8, including a broad
-  // WGL repertoire, zero coverage and absent signatures. CJK/symbol coverage
-  // and other code-page words retain their independent realization.
-  if let Some(signature) = &font.font_signature {
-    let code_pages = u32::from_str_radix(&signature.code_page_signature0, 16);
-    let Ok(code_pages) = code_pages else {
-      return false;
-    };
-    if code_pages & !0x1ff != 0
-      || (code_pages & 0x60 != 0 && code_pages & 0x1f != 0x1f)
-      || u32::from_str_radix(&signature.code_page_signature1, 16).ok() != Some(0)
-    {
-      return false;
-    }
-  }
-  true
-}
-
 /// The Office Latin substitute table matches the beginning of the requested
 /// face name, including names with style suffixes. Word uses an installed
 /// exact face first. Native controls also exercise these names without a
 /// font-table entry, with an alternate name and with a non-Latin signature.
 fn word_latin_name_substitute(family: &str) -> Option<&'static str> {
+  // Word's PDF uses Century Gothic for these Futura names when the font
+  // is unavailable, including when their saved font metadata differs.
+  if ["Futura Md BT", "Futura Lt BT"]
+    .iter()
+    .any(|name| family.eq_ignore_ascii_case(name))
+  {
+    return Some("Century Gothic");
+  }
   const SUBSTITUTES: &[(&str, &str)] = &[
     ("American Typewriter", "Courier New"),
     ("Apple Chancery", "Courier New"),
+    ("Arial", "Arial"),
     ("Baskerville", "Baskerville Old Face"),
     ("Brush Script", "Brush Script MT"),
+    ("Courier", "Courier New"),
+    ("Times", "Times New Roman"),
   ];
   SUBSTITUTES.iter().find_map(|&(prefix, substitute)| {
-    family
-      .get(..prefix.len())
-      .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-      .then_some(substitute)
+    // Missing FFN names match even without a space before the suffix.
+    // Keep the installed primary family out of its own fallback chain.
+    (!family.eq_ignore_ascii_case(substitute)
+      && family
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix)))
+    .then_some(substitute)
   })
-}
-
-fn word_font_table_range_or_name(font: &w::Font) -> Option<&'static str> {
-  // OpenType OS/2 ulUnicodeRange1 bits 15 and 16 identify Devanagari
-  // and Bengali. Word uses this declaration even for a Latin glyph in a
-  // missing face. Mixed-range and family controls establish the order.
-  let ranges = font
-    .font_signature
-    .as_ref()
-    .and_then(|sig| u32::from_str_radix(&sig.unicode_signature0, 16).ok())
-    .unwrap_or(0);
-  if ranges & (1 << 15) != 0
-    && !font
-      .font_family
-      .as_ref()
-      .is_some_and(|f| f.val == w::FontFamilyValues::Roman)
-  {
-    return Some("Mangal");
-  }
-  if ranges & ((1 << 15) | (1 << 16)) != 0 {
-    return Some("Nirmala UI");
-  }
-  word_latin_name_substitute(font.name.as_str().trim())
-}
-
-fn word_font_table_latin_fallback(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> Option<&'static str> {
-  if !word_font_table_allows_latin_fallback(font, charset) {
-    return None;
-  }
-  if let Some(mapped) = word_font_table_range_or_name(font) {
-    return Some(mapped);
-  }
-  // ECMA-376 §17.8.2 describes font-table substitution metadata. Word's
-  // native family controls select Calibri or Roman Cambria regardless of
-  // PANOSE, pitch, outline flags or document theme. Installed names and
-  // authored altName still precede this missing-face fallback.
-  match font.font_family.as_ref().map(|family| family.val) {
-    None
-    | Some(w::FontFamilyValues::Auto | w::FontFamilyValues::Swiss | w::FontFamilyValues::Modern) => {
-      Some("Calibri")
-    }
-    Some(w::FontFamilyValues::Roman) => Some("Cambria"),
-    _ => None,
-  }
-}
-
-fn word_font_table_rtl_fallback(
-  font: &w::Font,
-  charset: Option<ooxmlsdk_fonts::FontCharset>,
-) -> Option<&'static str> {
-  use ooxmlsdk_fonts::FontCharset;
-
-  // Word's missing-face mapping uses the font table, independently of the
-  // script being shaped. Explicit Arabic/Hebrew charsets select the RTL
-  // defaults even with a broad signature. ANSI/default records can instead
-  // identify an RTL face through csb0 (OpenType OS/2 code-page bits 5/6).
-  // Native Word controls distinguish this from usb0's Unicode coverage and
-  // from PANOSE: neither an Arabic Unicode bit alone nor a serif PANOSE
-  // selects this branch. Do not change the global Arabic glyph fallback.
-  let rtl = match charset {
-    Some(FontCharset::Arabic | FontCharset::Hebrew) => true,
-    None | Some(FontCharset::Ansi | FontCharset::Other(1)) => {
-      let signature = font.font_signature.as_ref()?;
-      let code_pages = u32::from_str_radix(&signature.code_page_signature0, 16).ok()?;
-      // WGL4 covers Windows-1252, 1250, 1251, 1253 and 1254 (bits 0..4).
-      // Word treats that complete repertoire as a general-purpose face,
-      // even when Arabic/Hebrew is also advertised. The all-WGL4 and
-      // missing-Turkish controls distinguish that boundary. Other script
-      // and symbol code pages retain the ordinary matching path.
-      code_pages & 0x60 != 0 && code_pages & 0x1f != 0x1f && code_pages & !0x1ff == 0
-    }
-    _ => false,
-  };
-  if !rtl {
-    return None;
-  }
-  // Office's auto/Swiss and modern defaults differ; pitch alone does not
-  // change them. Roman/script/decorative require separate face matching.
-  // This is a fallback only: installed names and authored altName still win.
-  match font.font_family.as_ref().map(|family| family.val) {
-    None | Some(w::FontFamilyValues::Auto | w::FontFamilyValues::Swiss) => Some("Arial"),
-    Some(w::FontFamilyValues::Modern) => Some("Tahoma"),
-    _ => None,
-  }
 }
 
 fn word_font_signature_supports_ansi_latin(signature: Option<&w::FontSignature>) -> bool {
@@ -38933,25 +38753,7 @@ fn word_font_table_charset(
   if let Some(value) = charset.val.as_deref()
     && let Ok(value) = u8::from_str_radix(value, 16)
   {
-    return Some(match value {
-      0x00 => FontCharset::Ansi,
-      0x02 => FontCharset::Symbol,
-      0x80 => FontCharset::ShiftJis,
-      0x81 => FontCharset::Hangul,
-      0x86 => FontCharset::Gb2312,
-      0x88 => FontCharset::ChineseBig5,
-      0xA1 => FontCharset::Greek,
-      0xA2 => FontCharset::Turkish,
-      0xA3 => FontCharset::Vietnamese,
-      0xB1 => FontCharset::Hebrew,
-      0xB2 => FontCharset::Arabic,
-      0xBA => FontCharset::Baltic,
-      0xCC => FontCharset::Russian,
-      0xDE => FontCharset::Thai,
-      0xEE => FontCharset::EastEurope,
-      0xFF => FontCharset::Oem,
-      value => FontCharset::Other(value),
-    });
+    return Some(font_fallback::charset(value));
   }
   charset.strict_character_set.map(|value| match value {
     w::StrictCharacterSet::ChsAnsi | w::StrictCharacterSet::ChsWindows1252 => FontCharset::Ansi,
@@ -42616,52 +42418,48 @@ fn format_numbering_level_text(
     {
       chars.next();
       let referenced_index = i32::try_from(index - 1).unwrap_or_default();
-      let referenced_level = context
-        .overrides
-        .get(&referenced_index)
-        .and_then(|override_| override_.level.as_ref())
-        .or_else(|| context.abstract_num.levels.get(&referenced_index));
-      // A bullet or unnumbered level has no numeric portion to substitute,
-      // including in legal numbering. Surrounding lvlText punctuation remains.
-      if referenced_level.is_some_and(|v| {
-        matches!(
-          v.format,
-          w::NumberFormatValues::Bullet | w::NumberFormatValues::None
-        )
-      }) {
-        continue;
-      }
-      let referenced_value = if referenced_index == context.level_index {
-        context.current_value
-      } else {
-        context
-          .counters
-          .get(referenced_index as usize)
-          .and_then(LevelCounter::label)
-          .unwrap_or_else(|| {
-            effective_numbering_start(context.abstract_num, context.overrides, referenced_index)
-          })
-      };
-      output.push_str(&referenced_level.map_or_else(
-        || referenced_value.to_string(),
-        |referenced_level| {
-          format_numbering_level_value_localized(
-            referenced_value,
-            referenced_level,
-            // ECMA-376 §17.9.4 applies legal Arabic numbering to every level
-            // referenced by lvlText, including the current level. Preserve
-            // decimalZero's authored Arabic leading-zero presentation while
-            // converting non-Arabic formats such as Roman numerals.
-            level.is_legal,
-            context.language,
-          )
-        },
-      ));
+      context.append_level_reference(&mut output, referenced_index, level.is_legal);
     } else if preserve_non_numerical || is_word_numbering_delimiter(ch) {
       output.push(ch);
     }
   }
   output
+}
+
+impl NumberingLabelFormatContext<'_> {
+  fn append_level_reference(&self, output: &mut String, index: i32, legal: bool) {
+    let level = self
+      .overrides
+      .get(&index)
+      .and_then(|override_| override_.level.as_ref())
+      .or_else(|| self.abstract_num.levels.get(&index));
+    // Bullet and unnumbered levels have no numeric portion to substitute.
+    if level.is_some_and(|level| {
+      matches!(
+        level.format,
+        w::NumberFormatValues::Bullet | w::NumberFormatValues::None
+      )
+    }) {
+      return;
+    }
+    let value = if index == self.level_index {
+      self.current_value
+    } else {
+      self
+        .counters
+        .get(index as usize)
+        .and_then(LevelCounter::label)
+        .unwrap_or_else(|| effective_numbering_start(self.abstract_num, self.overrides, index))
+    };
+    output.push_str(&level.map_or_else(
+      || value.to_string(),
+      |level| {
+        // Legal Arabic numbering applies to all references, including the
+        // current level, while preserving decimalZero's authored padding.
+        format_numbering_level_value_localized(value, level, legal, self.language)
+      },
+    ));
+  }
 }
 
 fn is_word_numbering_delimiter(ch: char) -> bool {
@@ -46017,22 +45815,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }
     }
 
@@ -48320,7 +48103,7 @@ mod tests {
     push_note_reference(
       &mut inlines,
       0,
-      TextStyle::default(),
+      &TextStyle::default(),
       None,
       &automatic_escapement::Fonts::default(),
     );
@@ -48483,7 +48266,7 @@ mod tests {
   }
 
   #[test]
-  fn automatic_note_references_ignore_pitch_without_changing_authored_text() {
+  fn automatic_note_references_keep_the_run_baseline_but_ignore_pitch() {
     for spacing in [-1.0, -0.5, -0.25, -0.05, 0.0, 0.05, 0.25, 0.5] {
       let paragraph = w::Paragraph::from_bytes(
         format!(
@@ -48516,8 +48299,11 @@ mod tests {
         })
         .collect::<Vec<_>>();
       assert_eq!(runs.len(), 3);
-      assert_eq!(runs[0].style.character_spacing_pt, 0.0);
-      assert_eq!(runs[1].style.character_spacing_pt, 0.0);
+      for reference in &runs[..2] {
+        assert_eq!(reference.style.character_spacing_pt, 0.0);
+        assert_eq!(reference.style.font_size_pt, runs[2].style.font_size_pt);
+        assert_eq!(reference.style.baseline_shift_pt, 0.0);
+      }
       assert_eq!(runs[2].style.character_spacing_pt, spacing);
     }
   }
@@ -48528,7 +48314,7 @@ mod tests {
     push_note_reference(
       &mut inlines,
       1,
-      TextStyle {
+      &TextStyle {
         font_family: Some(Arc::from("Symbol")),
         ..TextStyle::default()
       },
@@ -52133,14 +51919,15 @@ mod tests {
   #[test]
   fn tab_stop_identity_preserves_neighboring_twips_through_overlays_and_clears() {
     let tabs = w::Tabs::from_bytes(
-      br#"<w:tabs xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="721"/><w:tab w:val="left" w:pos="722"/><w:tab w:val="left" w:pos="1440"/></w:tabs>"#,
+      br#"<w:tabs xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tab w:val="left" w:pos="-720"/><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="721"/><w:tab w:val="left" w:pos="722"/><w:tab w:val="left" w:pos="1440"/></w:tabs>"#,
     ).unwrap();
     let overlay = w::Tabs::from_bytes(
-      br#"<w:tabs xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tab w:val="right" w:pos="721" w:leader="dot"/><w:tab w:val="clear" w:pos="722"/></w:tabs>"#,
+      br#"<w:tabs xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tab w:val="clear" w:pos="-720"/><w:tab w:val="right" w:pos="721" w:leader="dot"/><w:tab w:val="clear" w:pos="722"/></w:tabs>"#,
     ).unwrap();
     let mut parent = ParagraphFormat::default();
     apply_tab_stops(&mut parent, &tabs, Default::default());
-    assert_eq!(parent.tab_stops.len(), 4);
+    assert_eq!(parent.tab_stops.len(), 5);
+    assert_eq!(parent.tab_stops[0].position_pt, -36.0);
     let mut direct = parent.clone();
     apply_tab_stops(&mut direct, &overlay, Default::default());
     let mut child = ParagraphFormat::default();
@@ -52158,7 +51945,7 @@ mod tests {
       assert_eq!(format.tab_stops[0].alignment, TabStopAlignment::Left);
       assert_eq!(format.tab_stops[1].alignment, TabStopAlignment::Right);
       assert_eq!(format.tab_stops[1].leader, TabLeader::Dot);
-      assert_eq!(format.tab_stop_clear_positions_pt, [36.1]);
+      assert_eq!(format.tab_stop_clear_positions_pt, [-36.0, 36.1]);
     }
   }
 
@@ -57867,6 +57654,33 @@ mod tests {
   }
 
   #[test]
+  fn word_font_table_big5_kai_names_respect_available_alternates() {
+    for (name, alternate, expected) in [
+      ("DFKai-SB", "標楷體", "Microsoft YaHei"),
+      ("標楷體", "DFKai-SB", "Microsoft YaHei"),
+      ("dfkAIabc", "", "Microsoft YaHei"),
+      ("DFKai", "PMingLiU", "PMingLiU"),
+      ("DFKaX", "標楷體", "Microsoft JhengHei"),
+      ("XDFKai-SB", "", "Microsoft JhengHei"),
+      ("標楷體Test", "", "Microsoft JhengHei"),
+      ("KaiTi-TW", "", "KaiTi"),
+      ("KaiTiTest", "", "Microsoft JhengHei"),
+    ] {
+      let xml = format!(
+        r#"<w:font xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:name="{name}"><w:altName w:val="{alternate}"/><w:charset w:val="88"/><w:family w:val="script"/></w:font>"#
+      );
+      let font = w::Font::from_bytes(xml.as_bytes()).unwrap();
+      let (_, mut substitution) = font_substitution_from_table_entry(&font).unwrap();
+      realize_word_font_table_alternate(&font, &mut substitution, |alt| alt == "PMingLiU");
+      assert_eq!(
+        substitution.alternate_family.as_deref(),
+        Some(expected),
+        "{name}"
+      );
+    }
+  }
+
+  #[test]
   fn word_font_table_chinese_defaults_match_native_charset_and_signature_opposites() {
     // Actual Word font-table/PDF controls: explicit GB2312/Big5 override
     // signatures; ANSI records use Chinese code pages, with GB2312 first.
@@ -57907,7 +57721,7 @@ mod tests {
             (false, true) => "PMingLiU",
           });
           assert_eq!(
-            word_font_table_chinese_default(&font, substitution.charset),
+            WordFontFallback::from_table(&font, substitution.charset).chinese_default(),
             expected
           );
           let expected = expected.or(match (charset, signature, family) {
@@ -58025,10 +57839,8 @@ mod tests {
       );
       let font = w::Font::from_bytes(xml.as_bytes()).expect("font table entry");
       assert_eq!(
-        word_font_table_symbol_fallback(
-          &font,
-          word_font_table_charset(font.font_char_set.as_ref())
-        ),
+        WordFontFallback::from_table(&font, word_font_table_charset(font.font_char_set.as_ref()))
+          .symbol_default(),
         None,
         "charset={charset}, code_pages={code_pages}"
       );
@@ -58166,6 +57978,28 @@ mod tests {
         substitution.alternate_family.as_deref(),
         expected,
         "state={label}"
+      );
+    }
+  }
+
+  #[test]
+  fn word_latin_face_prefixes_require_a_complete_initial_name() {
+    for (family, expected) in [
+      ("Times New (W1)", Some("Times New Roman")),
+      ("TIMESxyz", Some("Times New Roman")),
+      ("Courier YY", Some("Courier New")),
+      ("ArialXYZ", Some("Arial")),
+      ("Arial", None),
+      ("Times New Roman", None),
+      ("New Times", None),
+      ("Time New (W1)", None),
+      ("Aria (W1)", None),
+      ("Cour (W1)", None),
+    ] {
+      assert_eq!(
+        super::word_latin_name_substitute(family),
+        expected,
+        "{family}"
       );
     }
   }
@@ -58324,10 +58158,9 @@ mod tests {
         });
         let signature_xml = signature.map_or_else(String::new, |value| format!(r#"<w:sig w:usb0="00000000" w:usb1="00000000" w:usb2="00000000" w:usb3="00000000" w:csb0="{value:08X}" w:csb1="00000000"/>"#));
         let font = w::Font::from_bytes(format!(r#"<w:font xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:name="Missing Japanese Face">{charset_xml}<w:family w:val="roman"/>{signature_xml}</w:font>"#).as_bytes()).unwrap();
-        let actual = word_font_table_japanese_default(
-          &font,
-          word_font_table_charset(font.font_char_set.as_ref()),
-        );
+        let actual =
+          WordFontFallback::from_table(&font, word_font_table_charset(font.font_char_set.as_ref()))
+            .japanese_default();
         let expected = if charset == Some("80")
           || (matches!(charset, None | Some("00" | "01"))
             && matches!(signature, Some(0x20000 | 0x20005)))
@@ -63261,6 +63094,21 @@ mod tests {
   }
 
   #[test]
+  fn word_caps_keep_authored_capitals_and_respect_the_run_language() {
+    for (language, expected) in [
+      ("fr-FR", "ACTIVITE ÉTÉ ÇA À Ä ß"),
+      ("fr-BE", "ACTIVITÉ ÉTÉ ÇA À Ä ß"),
+      ("fr-CA", "ACTIVITÉ ÉTÉ ÇA À Ä ß"),
+      ("tr-TR", "ACTİVİTÉ ÉTÉ ÇA À Ä ß"),
+    ] {
+      assert_eq!(
+        word_caps_text("activité ÉTÉ ça À ä ß", Some(language)),
+        expected
+      );
+    }
+  }
+
+  #[test]
   fn webdings_run_text_uses_symbol_font_transport_codes() {
     let style = TextStyle {
       font_family: Some(Arc::from("Webdings")),
@@ -63268,7 +63116,7 @@ mod tests {
     };
 
     assert_eq!(
-      run_display_text("add text".into(), style),
+      run_display_text("add text".into(), &style),
       "\u{f061}\u{f064}\u{f064}\u{f020}\u{f074}\u{f065}\u{f078}\u{f074}"
     );
   }
@@ -69900,7 +69748,7 @@ mod tests {
       assert_eq!(
         run_display_text(
           "\u{f026}".into(),
-          TextStyle {
+          &TextStyle {
             font_family: Some(Arc::from(family)),
             ..TextStyle::default()
           },
@@ -71422,7 +71270,10 @@ mod tests {
       .as_bytes(),
       TextStyle::default(),
     );
-    assert!(!checked_overrides_default.checked);
+    assert_eq!(
+      checked_overrides_default.kind,
+      crate::docx::LegacyFormControlKind::CheckBox(false)
+    );
 
     let default_state = parse(
       format!(
@@ -71431,7 +71282,10 @@ mod tests {
       .as_bytes(),
       TextStyle::default(),
     );
-    assert!(default_state.checked);
+    assert_eq!(
+      default_state.kind,
+      crate::docx::LegacyFormControlKind::CheckBox(true)
+    );
 
     let omitted_state = parse(
       format!(
@@ -71440,7 +71294,10 @@ mod tests {
       .as_bytes(),
       TextStyle::default(),
     );
-    assert!(!omitted_state.checked);
+    assert_eq!(
+      omitted_state.kind,
+      crate::docx::LegacyFormControlKind::CheckBox(false)
+    );
 
     let present_on_off_element = parse(
       format!(
@@ -71449,7 +71306,10 @@ mod tests {
       .as_bytes(),
       TextStyle::default(),
     );
-    assert!(present_on_off_element.checked);
+    assert_eq!(
+      present_on_off_element.kind,
+      crate::docx::LegacyFormControlKind::CheckBox(true)
+    );
 
     let mut exact_base = TextStyle {
       font_size_pt: 9.0,
@@ -71504,10 +71364,13 @@ mod tests {
       &mut form_widget_ids,
     );
 
-    let [InlineItem::LegacyFormCheckBox(check_box)] = inlines.as_slice() else {
+    let [InlineItem::LegacyFormControl(check_box)] = inlines.as_slice() else {
       panic!("expected one semantic legacy checkbox");
     };
-    assert!(check_box.checked);
+    assert_eq!(
+      check_box.kind,
+      crate::docx::LegacyFormControlKind::CheckBox(true)
+    );
 
     let invalid = w::FieldChar::from_bytes(
       br#"<w:fldChar xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:fldCharType="begin"/>"#,
@@ -71554,7 +71417,7 @@ mod tests {
     assert!(
       !inlines
         .iter()
-        .any(|inline| matches!(inline, InlineItem::LegacyFormCheckBox(_)))
+        .any(|inline| matches!(inline, InlineItem::LegacyFormControl(_)))
     );
   }
 
@@ -72476,7 +72339,7 @@ mod tests {
         | InlineItem::EqArray(_)
         | InlineItem::LegacyEquation(_)
         | InlineItem::TwoLines(_)
-        | InlineItem::LegacyFormCheckBox(_)
+        | InlineItem::LegacyFormControl(_)
         | InlineItem::Shape(_)
         | InlineItem::BookmarkStart(_)
         | InlineItem::FormWidgetStart(_)
@@ -75842,6 +75705,14 @@ mod tests {
       &styles,
     );
     assert_eq!(unchanged.word_run_border, inherited.word_run_border);
+    let spaced = w::RunProperties::from_bytes(br#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:bdr w:val="none" w:space="2" w:shadow="1"/></w:rPr>"#).unwrap();
+    let gap = properties::run_style(Some(&spaced), inherited.clone(), &styles)
+      .word_run_border
+      .flatten()
+      .unwrap();
+    assert_eq!(gap.width_pt, 0.0);
+    assert_eq!(gap.spacing_pt, 2.0);
+    assert!(!gap.shadow);
     let none = properties::run_style(Some(&cleared), inherited, &styles);
     assert_eq!(none.word_run_border, Some(None));
   }
@@ -78365,7 +78236,7 @@ mod tests {
         }
         InlineItem::Image(_)
         | InlineItem::Shape(_)
-        | InlineItem::LegacyFormCheckBox(_)
+        | InlineItem::LegacyFormControl(_)
         | InlineItem::BookmarkStart(_)
         | InlineItem::FormWidgetStart(_)
         | InlineItem::FormWidgetEnd(_)

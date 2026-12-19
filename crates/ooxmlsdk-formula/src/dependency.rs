@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use crate::function::resolve_function_name;
+use crate::evaluator::{EvalArg, FormulaEvaluator, FormulaEvaluatorEngine, evaluate_arg_direct};
+use crate::function::{FormulaFunctionId, resolve_function_name};
 use crate::program::{
   FormulaExprId, FormulaFunctionName, FormulaNodeKind, FormulaNodeLabels, FormulaProgram,
   FormulaReference, FormulaSheetReference,
@@ -138,9 +139,41 @@ pub(crate) fn dependencies_from_program<'doc>(
     return dependencies;
   };
   if let Some(root) = program.root {
-    dependencies_from_program_node(sheet, program, root, &mut dependencies);
+    dependencies_from_program_node(sheet, program, root, &mut dependencies, None);
   }
   dependencies
+}
+
+impl crate::FormulaEvaluationBook<'_> {
+  /// Direct precedents in formula order, following only the selected arm of
+  /// scalar IF expressions. Static dependencies still include both arms.
+  pub fn scalar_precedents(
+    &self,
+    sheet: SheetId,
+    cell: CellAddress,
+    formula: &crate::ParsedFormula<'_>,
+  ) -> Vec<FormulaDependency<'static>> {
+    let Some(program) = &formula.program else {
+      return Vec::new();
+    };
+    let engine = crate::calc::CalcEngine::new();
+    engine.start_formula(self.random_seed, sheet, Some(cell));
+    let context = FormulaEvaluatorEngine {
+      book: self,
+      engine: &engine,
+      current_sheet: sheet,
+      current_cell: Some(cell),
+      grammar: formula.grammar,
+      array_context: false,
+      calc_a1_indirect_bang_reference: false,
+    };
+    let evaluator = context.compat_evaluator();
+    let mut dependencies = Vec::new();
+    if let Some(root) = program.root {
+      dependencies_from_program_node(sheet, program, root, &mut dependencies, Some(&evaluator));
+    }
+    dependencies
+  }
 }
 
 fn dependencies_from_program_node<'doc>(
@@ -148,6 +181,7 @@ fn dependencies_from_program_node<'doc>(
   program: &FormulaProgram,
   id: FormulaExprId,
   dependencies: &mut Vec<FormulaDependency<'doc>>,
+  evaluator: Option<&FormulaEvaluator<'_, '_>>,
 ) -> Option<()> {
   let node = program.node(id)?;
   match &node.kind {
@@ -155,11 +189,11 @@ fn dependencies_from_program_node<'doc>(
       push_reference_dependency(sheet, program, reference, dependencies)?;
     }
     FormulaNodeKind::Unary { expr, .. } => {
-      dependencies_from_program_node(sheet, program, *expr, dependencies)?;
+      dependencies_from_program_node(sheet, program, *expr, dependencies, evaluator)?;
     }
     FormulaNodeKind::Binary { left, right, .. } => {
-      dependencies_from_program_node(sheet, program, *left, dependencies)?;
-      dependencies_from_program_node(sheet, program, *right, dependencies)?;
+      dependencies_from_program_node(sheet, program, *left, dependencies, evaluator)?;
+      dependencies_from_program_node(sheet, program, *right, dependencies, evaluator)?;
     }
     FormulaNodeKind::Function { name, args } => {
       if let FormulaFunctionName::External(symbol) = *name
@@ -170,26 +204,51 @@ fn dependencies_from_program_node<'doc>(
           external_reference_id_from_spans(source, None, reference),
         ));
       }
-      let volatile = node.metadata.labels.contains(FormulaNodeLabels::VOLATILE)
-        || crate::code::function_name_cow(program, None, node.span, *name)
+      let volatile = node.metadata.labels.contains(FormulaNodeLabels::VOLATILE);
+      let function = if volatile && evaluator.is_none() {
+        None
+      } else {
+        crate::code::function_name_cow(program, None, node.span, *name)
           .and_then(|name| resolve_function_name(name.as_ref()))
-          .is_some_and(|function| function.is_volatile());
-      if volatile {
+      };
+      if let Some(context) = evaluator
+        && function == Some(FormulaFunctionId::If)
+      {
+        let args = program.args(*args)?;
+        let id = *args.first()?;
+        dependencies_from_program_node(sheet, program, id, dependencies, evaluator)?;
+        let condition = evaluate_arg_direct(
+          EvalArg {
+            program,
+            id,
+            borrowed_source: None,
+          },
+          context,
+        );
+        if let Some(condition) = condition
+          && let Ok(test) = context.logical_argument(&condition)
+          && let Some(&branch) = args.get(if test { 1 } else { 2 })
+        {
+          dependencies_from_program_node(sheet, program, branch, dependencies, evaluator)?;
+        }
+        return Some(());
+      }
+      if volatile || function.is_some_and(|f| f.is_volatile()) {
         dependencies.push(FormulaDependency::Volatile);
       }
       for arg in program.args(*args)? {
-        dependencies_from_program_node(sheet, program, *arg, dependencies)?;
+        dependencies_from_program_node(sheet, program, *arg, dependencies, evaluator)?;
       }
     }
     FormulaNodeKind::Call { callee, args } => {
-      dependencies_from_program_node(sheet, program, *callee, dependencies)?;
+      dependencies_from_program_node(sheet, program, *callee, dependencies, evaluator)?;
       for arg in program.args(*args)? {
-        dependencies_from_program_node(sheet, program, *arg, dependencies)?;
+        dependencies_from_program_node(sheet, program, *arg, dependencies, evaluator)?;
       }
     }
     FormulaNodeKind::Array(span) => {
       for element in program.array_elements(*span)? {
-        dependencies_from_program_node(sheet, program, *element, dependencies)?;
+        dependencies_from_program_node(sheet, program, *element, dependencies, evaluator)?;
       }
     }
     FormulaNodeKind::Blank

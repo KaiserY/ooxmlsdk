@@ -56,9 +56,49 @@ struct DirectFont {
   objects: FontObjects,
   metadata: FontMetadata,
   glyphs: GlyphRemapper,
+  missing_cells: Option<Box<MissingCells>>,
   codepoints: HashMap<u16, String>,
   advance_widths: HashMap<u16, f32>,
   word_winansi: Option<winansi::WordWinAnsiFont>,
+}
+
+// Many controls or bitmap text cells can share one replacement glyph.
+// Preserve each ToUnicode mapping while subsetting the glyph only once.
+#[derive(Debug)]
+struct MissingCells {
+  gids: Vec<u16>,
+  primary: Vec<u16>,
+  aliases: HashMap<String, u16>,
+}
+
+impl MissingCells {
+  fn new(count: u16) -> Self {
+    let primary: Vec<_> = (0..count).collect();
+    Self {
+      gids: primary.clone(),
+      primary,
+      aliases: HashMap::default(),
+    }
+  }
+
+  fn register(&mut self, gid: u16, alias: Option<&str>) -> Result<u16> {
+    if let Some(cid) = match alias {
+      Some(text) => self.aliases.get(text),
+      None => self.primary.get(usize::from(gid)),
+    } {
+      return Ok(*cid);
+    }
+    let cid = u16::try_from(self.gids.len())
+      .map_err(|_| PdfError::Writer("TrueType subset exceeds the PDF CID range".into()))?;
+    self.gids.push(gid);
+    if let Some(text) = alias {
+      self.aliases.insert(text.into(), cid);
+    } else {
+      debug_assert_eq!(usize::from(gid), self.primary.len());
+      self.primary.push(cid);
+    }
+    Ok(cid)
+  }
 }
 
 // Office preserves these legacy names while embedding the
@@ -66,27 +106,39 @@ struct DirectFont {
 // physical face name.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum OfficeFontAlias {
-  Helvetica(Cow<'static, str>),
+  ArialSubstitute(Cow<'static, str>),
   Times(Cow<'static, str>),
   BitmapCalibri,
   MetafileSystem,
   MsSansSerif,
-  ExcelHeader(&'static str),
+  ExcelSemibold(String),
+  ExcelAlias {
+    face: &'static str,
+    name: &'static str,
+  },
   WindowsVector(ooxmlsdk_fonts::WindowsVectorFont),
   PowerPointEmbedded(usize),
 }
 
 impl OfficeFontAlias {
+  fn spelling(family: &str, canonical: &'static str) -> Cow<'static, str> {
+    if family == canonical {
+      Cow::Borrowed(canonical)
+    } else {
+      Cow::Owned(family.to_owned())
+    }
+  }
+
   fn from_family(family: &str, preserve_spelling: bool) -> Option<Self> {
     let spelling = |canonical| {
-      if !preserve_spelling || family == canonical {
-        Cow::Borrowed(canonical)
+      if preserve_spelling {
+        Self::spelling(family, canonical)
       } else {
-        Cow::Owned(family.to_owned())
+        Cow::Borrowed(canonical)
       }
     };
     if family.eq_ignore_ascii_case("Helvetica") {
-      Some(Self::Helvetica(spelling("Helvetica")))
+      Some(Self::ArialSubstitute(spelling("Helvetica")))
     } else if family.eq_ignore_ascii_case("Times") {
       Some(Self::Times(spelling("Times")))
     } else {
@@ -96,18 +148,22 @@ impl OfficeFontAlias {
 
   fn postscript_name(&self, physical_name: &str) -> Option<Cow<'_, str>> {
     let (family, suffix) = match (self, physical_name) {
-      (Self::Helvetica(name), "ArialMT") | (Self::Times(name), "TimesNewRomanPSMT") => (name, ""),
-      (Self::Helvetica(name), "Arial-ItalicMT")
-      | (Self::Times(name), "TimesNewRomanPS-ItalicMT") => (name, ",Italic"),
-      (Self::Helvetica(name), "Arial-BoldMT") | (Self::Times(name), "TimesNewRomanPS-BoldMT") => {
-        (name, ",Bold")
+      (Self::ArialSubstitute(name), "ArialMT") | (Self::Times(name), "TimesNewRomanPSMT") => {
+        (name, "")
       }
-      (Self::Helvetica(name), "Arial-BoldItalicMT")
+      (Self::ArialSubstitute(name), "Arial-ItalicMT")
+      | (Self::Times(name), "TimesNewRomanPS-ItalicMT") => (name, ",Italic"),
+      (Self::ArialSubstitute(name), "Arial-BoldMT")
+      | (Self::Times(name), "TimesNewRomanPS-BoldMT") => (name, ",Bold"),
+      (Self::ArialSubstitute(name), "Arial-BoldItalicMT")
       | (Self::Times(name), "TimesNewRomanPS-BoldItalicMT") => (name, ",BoldItalic"),
       (Self::BitmapCalibri, "MingLiU-ExtB" | "SimSun") => return Some(Cow::Borrowed("Calibri")),
       (Self::MetafileSystem, "SimSun") => return Some(Cow::Borrowed("Arial")),
       (Self::MsSansSerif, "ArialMT") => return Some(Cow::Borrowed("MS Sans Serif")),
-      (Self::ExcelHeader(name), "ArialMT") => return Some(Cow::Borrowed(name)),
+      (Self::ExcelSemibold(name), _) => return Some(Cow::Borrowed(name)),
+      (Self::ExcelAlias { face, name }, actual) if *face == actual => {
+        return Some(Cow::Borrowed(name));
+      }
       (Self::WindowsVector(font), _) => return Some(Cow::Borrowed(font.family())),
       _ => return None,
     };
@@ -124,16 +180,60 @@ pub(super) enum TextFontNames<'a> {
   Physical,
   Word(Option<&'a str>),
   Excel(&'a str),
-  ExcelHeader(&'static str),
+  ExcelSemibold(&'a super::paint::TextStyle<'a>),
+  ExcelAlias {
+    face: &'static str,
+    name: &'static str,
+  },
   PowerPoint(&'a str),
 }
 
-impl TextFontNames<'_> {
+impl<'a> TextFontNames<'a> {
+  pub(super) fn excel(family: &'a str, fallback: Option<&str>, size_pt: f32) -> Self {
+    // Excel uses localized PostScript names for GDI vertical families
+    // and the fixed GB2312 substitute. Horizontal authored names (even
+    // the Chinese spellings) retain the English PostScript name.
+    let vertical = family.starts_with('@');
+    let explicit = family.eq_ignore_ascii_case("NSimSun") || family == "新宋体";
+    match fallback {
+      Some("Arial") if family.eq_ignore_ascii_case("MS Sans Serif") => Self::ExcelAlias {
+        face: "ArialMT",
+        // Excel retains the bitmap name through the 72-dot strike. The
+        // next strike (80 dots at 600 dpi) carries the outline face name.
+        name: if size_pt <= 8.64 {
+          "MS Sans Serif"
+        } else {
+          "Arial"
+        },
+      },
+      Some("NSimSun") if !explicit => Self::ExcelAlias {
+        face: "NSimSun",
+        name: "新宋体",
+      },
+      Some("SimSun") if vertical => Self::ExcelAlias {
+        face: "SimSun",
+        name: "宋体",
+      },
+      Some("SimHei") if vertical => Self::ExcelAlias {
+        face: "SimHei",
+        name: "黑体",
+      },
+      _ => Self::Excel(family),
+    }
+  }
+
   fn office_alias(self) -> Option<OfficeFontAlias> {
     match self {
-      Self::Physical | Self::Word(None) => None,
-      Self::Word(Some(family)) | Self::Excel(family) => OfficeFontAlias::from_family(family, false),
-      Self::ExcelHeader(name) => Some(OfficeFontAlias::ExcelHeader(name)),
+      Self::Physical | Self::Word(None) | Self::ExcelSemibold(_) => None,
+      // Excel retains the spelling of GDI charset aliases, including the
+      // style suffix, only when the embedded TrueType face is Arial.
+      Self::Excel(family) => ["Arial Cyr", "Arial Tur"]
+        .into_iter()
+        .find(|name| family.eq_ignore_ascii_case(name))
+        .map(|name| OfficeFontAlias::ArialSubstitute(OfficeFontAlias::spelling(family, name)))
+        .or_else(|| OfficeFontAlias::from_family(family, false)),
+      Self::Word(Some(family)) => OfficeFontAlias::from_family(family, false),
+      Self::ExcelAlias { face, name } => Some(OfficeFontAlias::ExcelAlias { face, name }),
       Self::PowerPoint(family) => OfficeFontAlias::from_family(family, true),
     }
   }
@@ -263,6 +363,7 @@ struct FontMetadata {
   serif: bool,
   monospaced: bool,
   word_synthetic_bold_stroke: bool,
+  powerpoint_heavy_regular: bool,
 }
 
 #[derive(Debug, Default)]
@@ -325,7 +426,10 @@ impl DirectFontSet {
     names: TextFontNames<'_>,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
-    let office_alias = names.office_alias();
+    let office_alias = match names {
+      TextFontNames::ExcelSemibold(style) => excel_semibold_alias(face, style),
+      _ => names.office_alias(),
+    };
     let word_names = matches!(names, TextFontNames::Word(_));
     if office_alias.is_none() && !word_names {
       return if integer_widths {
@@ -378,7 +482,7 @@ impl DirectFontSet {
     source.office_alias = match metafile_font {
       super::paint::MetafileFont::StockSystem => Some(OfficeFontAlias::MetafileSystem),
       super::paint::MetafileFont::MsSansSerif => Some(OfficeFontAlias::MsSansSerif),
-      super::paint::MetafileFont::Outline => None,
+      super::paint::MetafileFont::Outline | super::paint::MetafileFont::BitmapSymbol => None,
     };
     self.register_direct_face(source, integer_widths, alloc)
   }
@@ -608,6 +712,7 @@ impl DirectFontSet {
       },
       metadata,
       glyphs: GlyphRemapper::new(),
+      missing_cells: None,
       codepoints: HashMap::default(),
       advance_widths: HashMap::default(),
       word_winansi: None,
@@ -632,7 +737,33 @@ impl DirectFontSet {
         "OpenType glyph ID {glyph_id} exceeds the CID font range"
       ))
     })?;
-    let cid = font.glyphs.remap(glyph_id);
+    let gid = font.glyphs.remap(glyph_id);
+    let bitmap = matches!(font.face.office_alias, Some(OfficeFontAlias::BitmapCalibri));
+    let alias = semantic_text.filter(|text| {
+      if (gid != 0 && !bitmap) || font.metadata.is_cff || text.is_empty() {
+        return false;
+      }
+      let primary = match &font.missing_cells {
+        Some(cells) => cells.primary.get(usize::from(gid)).copied(),
+        None => Some(gid),
+      };
+      primary
+        .and_then(|cid| font.codepoints.get(&cid))
+        .is_some_and(|first| {
+          first != *text
+            && (bitmap
+              || font.missing_cells.is_some()
+              || matches!(first.as_bytes(), [1..=31 | 127])
+              || matches!(text.as_bytes(), [1..=31 | 127]))
+        })
+    });
+    if alias.is_some() && font.missing_cells.is_none() {
+      font.missing_cells = Some(Box::new(MissingCells::new(font.glyphs.num_gids())));
+    }
+    let cid = match &mut font.missing_cells {
+      Some(cells) => cells.register(gid, alias)?,
+      None => gid,
+    };
     let semantic_conflict = if let Some(semantic_text) = semantic_text {
       match font.codepoints.get(&cid) {
         Some(existing) => existing != semantic_text,
@@ -747,16 +878,27 @@ impl DirectFontSet {
       .is_some_and(|font| font.metadata.word_synthetic_bold_stroke)
   }
 
-  pub(super) fn write_objects(&self, pdf: &mut Pdf) -> Result<()> {
+  pub(super) fn powerpoint_heavy_regular(&self, handle: FontHandle) -> bool {
+    self
+      .fonts
+      .get(handle.0)
+      .is_some_and(|font| font.metadata.powerpoint_heavy_regular)
+  }
+
+  pub(super) fn write_objects(
+    &self,
+    pdf: &mut Pdf,
+    mut alloc: impl FnMut() -> Result<Ref>,
+  ) -> Result<()> {
     for font in &self.fonts {
-      font.write(pdf)?;
+      font.write(pdf, &mut alloc)?;
     }
     Ok(())
   }
 }
 
 impl DirectFont {
-  fn write(&self, pdf: &mut Pdf) -> Result<()> {
+  fn write(&self, pdf: &mut Pdf, alloc: &mut impl FnMut() -> Result<Ref>) -> Result<()> {
     let variation_coordinates = self
       .face
       .variations
@@ -826,6 +968,27 @@ impl DirectFont {
       })
       .collect::<Vec<_>>();
 
+    let (widths, map) = if let Some(cells) = &self.missing_cells {
+      let id = alloc()?;
+      let bytes: Vec<_> = cells
+        .gids
+        .iter()
+        .flat_map(|gid| gid.to_be_bytes())
+        .collect();
+      pdf
+        .stream(id, &deflate(&bytes)?)
+        .filter(Filter::FlateDecode);
+      (
+        cells
+          .gids
+          .iter()
+          .map(|&gid| widths[usize::from(gid)])
+          .collect(),
+        Some(id),
+      )
+    } else {
+      (widths, None)
+    };
     let mut cid = pdf.cid_font(self.objects.cid);
     cid
       .subtype(if self.metadata.is_cff {
@@ -837,9 +1000,12 @@ impl DirectFont {
       .system_info(SYSTEM_INFO)
       .font_descriptor(self.objects.descriptor)
       .default_width(0.0);
-    if !self.metadata.is_cff {
+    if let Some(id) = map {
+      cid.cid_to_gid_map_stream(id);
+    } else if !self.metadata.is_cff {
       cid.cid_to_gid_map_predefined(Name(b"Identity"));
     }
+    let count = widths.len();
     cid.widths().consecutive(0, widths).finish();
     cid.finish();
 
@@ -855,7 +1021,7 @@ impl DirectFont {
     }
 
     let mut cmap = UnicodeCmap::new(Name(b"Custom"), SYSTEM_INFO);
-    for cid in 0..self.glyphs.num_gids() {
+    for cid in (0..=u16::MAX).take(count) {
       if let Some(text) = self.codepoints.get(&cid)
         && !text.is_empty()
       {
@@ -1017,12 +1183,7 @@ impl FontMetadata {
       )));
     }
 
-    let postscript_name = face
-      .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
-      .english_or_first()
-      .map(|name| name.to_string())
-      .filter(|name| !name.is_empty())
-      .unwrap_or_else(|| "unknown".to_string());
+    let postscript_name = font_postscript_name(&face).unwrap_or_else(|| "unknown".to_string());
     let postscript_name =
       if let Some(OfficeFontAlias::PowerPointEmbedded(index)) = &face_data.office_alias {
         index.to_string()
@@ -1049,6 +1210,9 @@ impl FontMetadata {
       italic_angle: metrics.italic_angle,
       stem_v: 10.0 + 0.244 * (weight - 50.0),
       monospaced: metrics.is_monospace,
+      powerpoint_heavy_regular: face
+        .os2()
+        .is_ok_and(|os2| powerpoint_heavy_regular(os2.us_weight_class(), os2.fs_selection())),
       // Native Word controls isolate OS/2 weight with identical outlines:
       // 100/200/299/300/301/399/400/401/450/499/500/501/550/600/700.
       // Only regular weights 300 and 400 acquire a PDF synthetic stroke.
@@ -1067,6 +1231,43 @@ impl FontMetadata {
 
 fn word_synthetic_bold_weight(weight: u16) -> bool {
   matches!(weight, 300 | 400)
+}
+
+fn powerpoint_heavy_regular(
+  weight: u16,
+  selection: skrifa::raw::tables::os2::SelectionFlags,
+) -> bool {
+  use skrifa::raw::tables::os2::SelectionFlags;
+  // PowerPoint adds a stroke to Arial Black and Rockwell Extra Bold.
+  // Script MT Bold also sets REGULAR but already has the requested 700 weight.
+  weight > 700
+    && selection.contains(SelectionFlags::REGULAR)
+    && !selection.contains(SelectionFlags::BOLD)
+}
+
+fn font_postscript_name(face: &FontRef<'_>) -> Option<String> {
+  let name = face
+    .localized_strings(skrifa::string::StringId::POSTSCRIPT_NAME)
+    .english_or_first()?
+    .to_string();
+  (!name.is_empty()).then_some(name)
+}
+
+fn excel_semibold_alias(
+  face: &FontFaceData,
+  style: &super::paint::TextStyle<'_>,
+) -> Option<OfficeFontAlias> {
+  // Excel names the resource for the measurement face. Do not rename
+  // linked glyphs or assume any naming convention for bold families.
+  let mut fonts = ooxmlsdk_layout::fonts::FontResolver::default();
+  if fonts.cached_text_face(style)?.id() != face.id() {
+    return None;
+  }
+  let mut regular = style.clone();
+  regular.bold = false;
+  let data = fonts.cached_text_face(&regular)?;
+  let regular = FontRef::from_index(&data.data, data.index).ok()?;
+  font_postscript_name(&regular).map(OfficeFontAlias::ExcelSemibold)
 }
 
 fn word_truetype_font_name<'a>(face: &FontRef<'_>, postscript_name: &'a str) -> &'a str {
@@ -1123,6 +1324,18 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn missing_cells_preserve_existing_and_future_subset_indices() {
+    let mut cells = super::MissingCells::new(2);
+    assert_eq!(cells.register(0, Some("\u{2}")).unwrap(), 2);
+    assert_eq!(cells.register(2, None).unwrap(), 3);
+    assert_eq!(cells.register(0, Some("\u{16}")).unwrap(), 4);
+    assert_eq!(cells.register(0, Some("\u{2}")).unwrap(), 2);
+    assert_eq!(cells.register(1, None).unwrap(), 1);
+    assert_eq!(cells.register(2, None).unwrap(), 3);
+    assert_eq!(cells.gids, [0, 1, 0, 2, 0]);
+  }
+
   use super::TextFontNames::{Excel, Physical, PowerPoint, Word};
   use super::{FontMetadata, font_descriptor_flags};
   use pdf_writer::types::FontFlags;
@@ -1242,6 +1455,22 @@ mod tests {
       );
       assert_eq!(fonts.register_face(&face, &mut allocate).unwrap(), ordinary);
       if family == "SimSun" {
+        // After the first alias, the next physical glyph and its primary
+        // CID have different indices. Both must still round-trip.
+        let mut register = |gid, source| {
+          fonts
+            .register_glyph(carrier, gid, Some(source))
+            .unwrap()
+            .cid
+        };
+        let square = register(1, "□");
+        let first = register(1, "\u{e011}");
+        let second = register(2, "A");
+        assert_ne!(first, square);
+        assert_ne!(first, second);
+        assert_ne!(register(2, "\u{e012}"), second);
+        assert_eq!(register(1, "\u{e011}"), first);
+        assert_eq!(register(2, "A"), second);
         let stock = fonts
           .register_metafile_face(
             &face,
@@ -1274,6 +1503,60 @@ mod tests {
           stock
         );
       }
+    }
+  }
+
+  #[test]
+  fn excel_aliases_only_match_the_selected_physical_face() {
+    use super::TextFontNames;
+    let turkish = TextFontNames::excel("Arial Tur", Some("Arial"), 10.)
+      .office_alias()
+      .unwrap();
+    assert_eq!(
+      turkish.postscript_name("Arial-BoldMT").as_deref(),
+      Some("Arial Tur,Bold")
+    );
+    assert!(turkish.postscript_name("DejaVuSans-Bold").is_none());
+    let cyrillic = TextFontNames::excel("arial cyr", None, 10.)
+      .office_alias()
+      .unwrap();
+    assert_eq!(
+      cyrillic.postscript_name("ArialMT").as_deref(),
+      Some("arial cyr")
+    );
+    assert_eq!(
+      cyrillic.postscript_name("Arial-BoldMT").as_deref(),
+      Some("arial cyr,Bold")
+    );
+    assert!(cyrillic.postscript_name("SimSun").is_none());
+    let small = TextFontNames::excel("MS Sans Serif", Some("Arial"), 8.64)
+      .office_alias()
+      .unwrap();
+    assert_eq!(
+      small.postscript_name("ArialMT").as_deref(),
+      Some("MS Sans Serif")
+    );
+    let bitmap = TextFontNames::excel("MS Sans Serif", Some("Arial"), 9.6)
+      .office_alias()
+      .unwrap();
+    assert_eq!(bitmap.postscript_name("ArialMT").as_deref(), Some("Arial"));
+    assert!(bitmap.postscript_name("DejaVuSans").is_none());
+    let mapped = TextFontNames::excel("Missing Modern", Some("NSimSun"), 11.0)
+      .office_alias()
+      .unwrap();
+    assert_eq!(mapped.postscript_name("NSimSun").as_deref(), Some("新宋体"));
+    assert!(mapped.postscript_name("SimSun").is_none());
+    let vertical = TextFontNames::excel("@SimSun", Some("SimSun"), 11.0)
+      .office_alias()
+      .unwrap();
+    assert_eq!(vertical.postscript_name("SimSun").as_deref(), Some("宋体"));
+    assert!(vertical.postscript_name("NSimSun").is_none());
+    for name in ["NSimSun", "新宋体"] {
+      assert!(
+        TextFontNames::excel(name, Some("NSimSun"), 11.0)
+          .office_alias()
+          .is_none()
+      );
     }
   }
 
@@ -1365,6 +1648,20 @@ mod tests {
       serif: false,
       monospaced: false,
       word_synthetic_bold_stroke: true,
+      powerpoint_heavy_regular: false,
+    }
+  }
+
+  #[test]
+  fn powerpoint_extra_stroke_depends_on_face_weight_and_style_link() {
+    use skrifa::raw::tables::os2::SelectionFlags as Flags;
+    for (weight, flags, expected) in [
+      (700, Flags::REGULAR, false),
+      (800, Flags::REGULAR, true),
+      (900, Flags::REGULAR, true),
+      (900, Flags::BOLD, false),
+    ] {
+      assert_eq!(super::powerpoint_heavy_regular(weight, flags), expected);
     }
   }
 

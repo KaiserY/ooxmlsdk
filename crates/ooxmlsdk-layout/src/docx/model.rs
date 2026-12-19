@@ -125,6 +125,8 @@ pub(crate) struct ImportedSection {
   pub break_kind: SectionBreakKind,
   pub discarded_carrier: Option<DiscardedSectionCarrier>,
   pub section_properties: Option<w::SectionProperties>,
+  pub page_vertical_alignment: w::VerticalJustificationValues,
+  pub restart_line_numbers: bool,
   pub page: PageSetup,
   pub columns: SectionColumns,
   pub title_page: bool,
@@ -137,10 +139,27 @@ pub(crate) struct ImportedSection {
   pub blocks: Vec<Block>,
 }
 
+impl ImportedSection {
+  pub(super) fn story_blocks_mut(&mut self) -> [&mut [Block]; 7] {
+    [
+      &mut self.blocks,
+      &mut self.header_blocks,
+      &mut self.footer_blocks,
+      &mut self.first_header_blocks,
+      &mut self.first_footer_blocks,
+      &mut self.even_header_blocks,
+      &mut self.even_footer_blocks,
+    ]
+  }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SectionColumns {
   pub count: usize,
   pub gap_pt: f32,
+  /// Horizontal grid pitch in the section's Normal style, independent of
+  /// a paragraph's run size and vertical snapToGrid setting.
+  pub character_pitch_pt: Option<f32>,
   /// Section-level flow order; independent of paragraph/text bidi direction.
   pub right_to_left: bool,
   pub separator: bool,
@@ -173,6 +192,7 @@ impl Default for SectionColumns {
     Self {
       count: 1,
       gap_pt: 36.0,
+      character_pitch_pt: None,
       right_to_left: false,
       separator: false,
       unbalanced: false,
@@ -513,7 +533,7 @@ pub(crate) enum TableAlignment {
   Right,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TableRow {
   pub cells: Vec<TableCell>,
   pub height_pt: Option<f32>,
@@ -526,6 +546,11 @@ pub(crate) struct TableRow {
   pub grid_after: usize,
   /// Legacy w:trPr/w:jc; modern Word uses the table alignment.
   pub alignment: Option<TableAlignment>,
+  /// Difference between the saved DOC grid's leading text edge and
+  /// its requested indent when centering or right-aligning the grid.
+  pub grid_alignment_offset_pt: Option<f32>,
+  /// A collapsed bottom edge inside the last visible row takes no extra flow height.
+  pub inset_bottom_border: bool,
   pub width_before_pt: Option<f32>,
   pub width_after_pt: Option<f32>,
   pub layout: Option<TableLayoutMode>,
@@ -703,6 +728,31 @@ impl ParagraphBorderOverrides {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PlainTextLayout {
+  /// First inline after a form feed whose page advance moves to the paragraph end.
+  pub deferred_break: Option<usize>,
+  /// Text object boundaries in source order, by inline index and UTF-8 byte offset.
+  /// These do not create word or line break opportunities.
+  pub object_breaks: Vec<(usize, usize)>,
+}
+
+impl PlainTextLayout {
+  pub fn breaks_in(
+    &self,
+    inline: usize,
+    range: std::ops::Range<usize>,
+  ) -> impl Iterator<Item = usize> + '_ {
+    let first = self
+      .object_breaks
+      .partition_point(|&at| at < (inline, range.start));
+    self.object_breaks[first..]
+      .iter()
+      .take_while(move |&&at| at < (inline, range.end))
+      .map(move |&(_, offset)| offset - range.start)
+  }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ParagraphFormat {
   /// Import-time source restarts retained when Word recovers repeated sizes.
   /// These character offsets belong to this paragraph, not an inherited style.
@@ -831,10 +881,12 @@ pub(crate) struct ParagraphFormat {
   /// Paragraphs in an actual table nested inside the textbox remain ordinary
   /// table-cell stories and deliberately leave this false.
   pub word_text_frame_story: bool,
+  pub plain_text: Option<Arc<PlainTextLayout>>,
   /// w:wordWrap=false selects character-level wrapping. Word also retains
   /// terminal spaces in the alignment width on that LTR paragraph path.
   pub word_wrap: Option<bool>,
   pub snap_to_grid: Option<bool>,
+  pub adjust_right_indent: Option<bool>,
   pub line_vertical_alignment: Option<common::LineVerticalAlignment>,
   pub indent_left_pt: f32,
   pub indent_right_pt: f32,
@@ -884,10 +936,10 @@ pub(crate) struct ParagraphFormat {
   pub justification_set: bool,
   pub bidi: bool,
   pub bidi_set: bool,
-  /// Direct layout properties differ from the paragraph style. Word treats
-  /// the resulting line frame as content in an otherwise empty header/footer;
-  /// matching overrides and run/paragraph-mark fonts do not activate it.
-  pub header_layout_differs_from_style: bool,
+  /// A lone empty paragraph can still reserve a header or footer line.
+  /// In WordprocessingML a direct change to the style's layout activates
+  /// it. A binary header or footer stores the physical paragraph explicitly.
+  pub reserves_empty_story_line: bool,
   /// Presence records an authored/inherited `w:shd`; `None` inside the paint
   /// is represented by [`ShadingPaint::None`] so `w:val="nil"` can cancel an
   /// inherited value without becoming indistinguishable from omission.
@@ -928,6 +980,8 @@ pub(crate) struct ParagraphFormat {
   pub auto_space_like_word95: bool,
   /// Apply the strict Japanese Kinsoku list only to Japanese-language text.
   pub strict_first_and_last_chars: bool,
+  /// Document compatibility option that selects the alternate hanging list.
+  pub use_alt_kinsoku_line_break_rules: bool,
   /// Effective `w:overflowPunct` value. ECMA-376 Part 1 §17.3.1.21
   /// defines omission as true, so `None` is resolved at line layout rather
   /// than collapsed here; an inherited or direct explicit false must remain
@@ -954,6 +1008,29 @@ pub(crate) struct ParagraphFormat {
 }
 
 impl ParagraphFormat {
+  // Explicit false cancels inherited automatic spacing but preserves the
+  // separate absolute value. DOC and DOCX both use the HTML spacing option.
+  pub(super) fn set_automatic_spacing_before(&mut self, enabled: bool, fixed: bool) {
+    self.spacing_before_auto = Some(enabled);
+    if enabled {
+      self.office_recovered_builtin_heading_spacing_before = false;
+    }
+    self.spacing_before_auto_pt = enabled.then_some(if fixed {
+      super::OFFICE_FIXED_AUTOMATIC_PARAGRAPH_BEFORE_PT
+    } else {
+      super::OFFICE_AUTOMATIC_PARAGRAPH_SPACING_PT
+    });
+  }
+
+  pub(super) fn set_automatic_spacing_after(&mut self, enabled: bool, fixed: bool) {
+    self.spacing_after_auto = Some(enabled);
+    self.spacing_after_auto_pt = enabled.then_some(if fixed {
+      super::OFFICE_FIXED_AUTOMATIC_PARAGRAPH_AFTER_PT
+    } else {
+      super::OFFICE_AUTOMATIC_PARAGRAPH_SPACING_PT
+    });
+  }
+
   pub(super) fn clear_frame(&mut self) {
     self.frame = None;
     self.cell_frame_spacing = false;
@@ -1341,7 +1418,7 @@ pub(crate) enum InlineItem {
   EqArray(EqArrayInline),
   LegacyEquation(Box<super::eq::ExpressionInline>),
   TwoLines(TwoLinesInline),
-  LegacyFormCheckBox(LegacyFormCheckBox),
+  LegacyFormControl(LegacyFormControl),
   Image(InlineImage),
   Shape(InlineShape),
   DrawingGroupStart(InlineDrawingGroup),
@@ -1367,7 +1444,7 @@ impl InlineItem {
   pub(crate) fn leaves_host_line_metrics_text_owned(&self) -> bool {
     match self {
       Self::Text(_)
-      | Self::LegacyFormCheckBox(_)
+      | Self::LegacyFormControl(_)
       | Self::ClearLineBreak(_)
       | Self::PositionalTab(_)
       | Self::Ruby(_)
@@ -1419,7 +1496,7 @@ pub(crate) fn canvas_content_inlines_mut(
   }))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum NoteReferenceKind {
   Footnote,
   Endnote,
@@ -1445,9 +1522,15 @@ pub(crate) enum LineBreakClear {
   All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyFormControlKind {
+  CheckBox(bool),
+  EmptyDropDown,
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct LegacyFormCheckBox {
-  pub checked: bool,
+pub(crate) struct LegacyFormControl {
+  pub kind: LegacyFormControlKind,
   pub style: TextStyle,
   pub hyperlink_url: Option<String>,
 }
@@ -1657,6 +1740,63 @@ pub(crate) struct InlineImage {
   pub contour_owned_wrap: Option<ImageWrapMode>,
 }
 
+impl InlineImage {
+  pub(super) fn plain(
+    data: Bytes,
+    content_type: Option<String>,
+    width_pt: f32,
+    height_pt: f32,
+    placement: ImagePlacement,
+  ) -> Self {
+    Self {
+      source_run_character_indent_unit_pt: None,
+      run_border: None,
+      data,
+      metafile_external_header: None,
+      content_type,
+      blip_compression_state: common::BlipCompressionState::NotApplicable,
+      picture_frame: None,
+      vml_picture_borders: None,
+      picture_frame_clips_image: false,
+      picture_paint_size_pt: None,
+      picture_scaled_height_pt: None,
+      effects: None,
+      static3d: None,
+      width_pt,
+      height_pt,
+      inline_frame_axes_swapped: false,
+      inline_offset_x_pt: 0.0,
+      inline_offset_y_pt: 0.0,
+      effect_left_pt: 0.0,
+      effect_top_pt: 0.0,
+      effect_right_pt: 0.0,
+      effect_bottom_pt: 0.0,
+      inline_baseline_gap_pt: None,
+      line_box: InlineImageLineBox::CharacterLike,
+      office_math_line_layout: None,
+      office_math_display_layout: None,
+      office_math_metrics: None,
+      crop: ImageCrop::default(),
+      rotation_deg: 0.0,
+      flip_horizontal: false,
+      flip_vertical: false,
+      metafile_background_color: None,
+      alt_text: None,
+      hyperlink_url: None,
+      semantic_metafile_text: false,
+      metafile_semantic_text_includes_raster_backdrop: false,
+      signature_line: None,
+      semantic_metafile_font_family: None,
+      embedded_object: false,
+      native_ole_equation: None,
+      metafile_native_size: false,
+      metafile_fixed_output_profile: common::MetafileFixedOutputProfile::Default,
+      placement,
+      contour_owned_wrap: None,
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VmlAutoShapeKind {
   Rectangle,
@@ -1684,7 +1824,7 @@ pub(crate) struct InlineShape {
   pub run_border: Option<BorderStyle>,
   pub width_pt: f32,
   pub height_pt: f32,
-  /// Inline line-box size owned by the enclosing `wp:inline` object.
+  /// Inline line-box size owned by `wp:inline` or a pseudo-inline OfficeArt frame.
   ///
   /// A WPG child keeps its mapped child geometry in `width_pt`/`height_pt`,
   /// while the parent `wp:extent` remains the character-like object which
@@ -1756,11 +1896,12 @@ pub(crate) struct InlineShape {
   /// The unpainted root box of an inline VML group still supplies the
   /// character baseline shared with text following that group.
   pub vml_group_flow_frame: Option<RelativeGroupSize>,
+  pub office_art_extrusion: Option<Box<olecfsdk::doc::DocOfficeArtExtrusion>>,
   pub vml_text_fit_shape: bool,
   pub vml_text_fit_path: bool,
   /// Integer textpath controls, independent of the approximate preset used
   /// for unsupported path operators and multi-boundary envelopes.
-  pub vml_text_path_source: Option<Arc<common::text_warp_projection::VmlPathSource>>,
+  pub vml_text_path_source: Option<Arc<super::vml_textpath::Source>>,
   pub vml_text_trim: bool,
   pub text_fill: Option<Box<common::Fill<'static>>>,
   /// Bitmap `v:fill` on legacy WordArt paints the textpath glyphs, not its
@@ -1908,6 +2049,16 @@ pub(crate) enum InlineHorizontalRuleWidth {
   Percent(f32),
   /// `o:hrpct=0` retains the authored CSS width.
   Fixed,
+}
+
+impl InlineHorizontalRuleWidth {
+  pub(super) fn from_tenths_percent(value: f32) -> Self {
+    if value.abs() <= f32::EPSILON {
+      Self::Fixed
+    } else {
+      Self::Percent(value.clamp(0.0, 1000.0) / 1000.0)
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2220,6 +2371,13 @@ impl FloatingPaintOrder {
     }
   }
 
+  pub(crate) const fn office_art_z_order(value: u32) -> Self {
+    Self {
+      source: FloatingPaintOrderSource::OfficeArtZOrder(value),
+      normalized_key: None,
+    }
+  }
+
   pub(crate) fn is_vml(self) -> bool {
     matches!(self.source, FloatingPaintOrderSource::VmlZIndex(_))
   }
@@ -2229,6 +2387,14 @@ impl FloatingPaintOrder {
       self.source,
       FloatingPaintOrderSource::DrawingMlRelativeHeight(_)
     )
+  }
+
+  pub(crate) fn is_office_art(self) -> bool {
+    matches!(self.source, FloatingPaintOrderSource::OfficeArtZOrder(_))
+  }
+
+  pub(crate) fn is_legacy_drawing(self) -> bool {
+    self.is_vml() || self.is_office_art()
   }
 
   pub(crate) fn has_vml_z_index(self) -> bool {
@@ -2244,6 +2410,8 @@ pub(crate) enum FloatingPaintOrderSource {
   /// A missing VML z-index keeps unspecified paint ordering, while retaining
   /// the legacy anchor producer independently of whether this is a text frame.
   VmlZIndex(Option<i32>),
+  /// Position in the binary document's OfficeArt drawing collection.
+  OfficeArtZOrder(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

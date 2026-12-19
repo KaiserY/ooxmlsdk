@@ -6,6 +6,8 @@ pub type Result<T> = std::result::Result<T, LayoutError>;
 pub enum LayoutError {
   #[error(transparent)]
   Ooxml(#[from] ooxmlsdk::common::SdkError),
+  #[error(transparent)]
+  BinaryOffice(#[from] olecfsdk::Error),
   #[error("unsupported layout feature: {0}")]
   Unsupported(String),
   #[error("invalid layout input: {0}")]

@@ -43,6 +43,7 @@ pub(crate) struct SharedStringRun {
   /// `rPr` element inherits the cell font.
   pub(crate) has_properties: bool,
   pub(crate) font_family: Option<String>,
+  pub(crate) east_asia_font_family: Option<String>,
   pub(crate) font_scheme: Option<x::FontSchemeValues>,
   pub(crate) fallback_font_family: Option<String>,
   pub(crate) font_size_pt: Option<f32>,

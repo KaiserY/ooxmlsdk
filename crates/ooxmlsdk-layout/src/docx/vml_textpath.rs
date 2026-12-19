@@ -1,10 +1,91 @@
-//! Preserve authored single-cubic textpaths before preset normalization.
+//! Preserve integer textpath controls before preset normalization.
 
 use super::{
   VmlFormulaValue, VmlPathGeometryOptions, VmlPathToken, vml_formula_integer,
   vml_geometry_environment, vml_path_tokens,
 };
 use crate::common::text_warp_projection::{VmlPathSource, vml_arc_cubics};
+
+#[derive(Clone, Debug)]
+pub(crate) enum Source {
+  Single(VmlPathSource),
+  Rows(Rows),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Rows {
+  pub paths: Vec<VmlPathSource>,
+  pub lines: Vec<(usize, f32)>,
+  pub best_fit: bool,
+  pub alignment: u32,
+}
+
+impl Rows {
+  pub(super) fn plain(text: &str, best_fit: bool, alignment: u32) -> Self {
+    // Without Stretch, TextPlain uses its two edges as independent
+    // baselines. A single row occupies only the upper edge.
+    Self::new(text, [0, 21600].map(Self::horizontal), best_fit, alignment)
+  }
+
+  fn horizontal(y: i32) -> Vec<[i32; 2]> {
+    vec![[0, y], [7200, y], [14400, y], [21600, y]]
+  }
+
+  // MS-ODRAW sptTextButtonCurve. Word's t147 shapetype specifies opposite
+  // sweeps from the polar adjustment, with a diameter between the arcs.
+  pub(super) fn button(
+    text: &str,
+    adjustment: Option<i32>,
+    best_fit: bool,
+    alignment: u32,
+  ) -> Option<Self> {
+    const HALF: i32 = 180 << 16;
+    let angle = adjustment.unwrap_or(HALF).clamp(-HALF, HALF);
+    let sweep = (2 * angle - HALF).rem_euclid(2 * HALF) - 2 * HALF;
+    let arc = |start, sweep| vml_arc_cubics([10800, 10800, 10800, 10800, start, sweep]);
+    let paths = [
+      arc(-angle, sweep)?,
+      Self::horizontal(10800),
+      arc(angle, -sweep)?,
+    ];
+    Some(Self::new(text, paths, best_fit, alignment))
+  }
+
+  fn new<const N: usize>(
+    text: &str,
+    paths: [Vec<[i32; 2]>; N],
+    best_fit: bool,
+    alignment: u32,
+  ) -> Self {
+    let paths = paths
+      .into_iter()
+      .map(|points| VmlPathSource {
+        points,
+        origin: [0; 2],
+        size: [21600; 2],
+      })
+      .collect();
+    // Word assigns spare rows to the earlier paths. Blank lines still
+    // consume their slot, including the common empty diameter.
+    let mut text = text.split('\n');
+    let count = text.clone().count();
+    let mut lines = Vec::new();
+    for index in 0..N {
+      let rows = count / N + usize::from(index < count % N);
+      for row in 0..rows {
+        if text.next().is_some_and(|line| !line.is_empty()) {
+          lines.push((index, row as f32 - (rows - 1) as f32 * 0.5));
+        }
+      }
+    }
+    Self {
+      paths,
+      lines,
+      best_fit,
+      alignment,
+    }
+  }
+}
 
 pub(super) fn source(path: &str, options: &VmlPathGeometryOptions<'_>) -> Option<VmlPathSource> {
   let environment = vml_geometry_environment(options)?;
@@ -82,6 +163,27 @@ pub(super) fn source(path: &str, options: &VmlPathGeometryOptions<'_>) -> Option
 mod tests {
   use super::*;
   use ooxmlsdk::{schemas::schemas_microsoft_com_vml as v, sdk::SdkType};
+
+  #[test]
+  fn button_preserves_empty_rows_and_centers_each_group_on_its_path() {
+    let button = Rows::button("above\n\nbelow", None, true, 1).unwrap();
+    assert_eq!(button.lines, [(0, 0.0), (2, 0.0)]);
+    let button = Rows::button("one\ntwo\nthree\nfour\nfive", None, false, 1).unwrap();
+    assert_eq!(
+      button.lines,
+      [(0, -0.5), (0, 0.5), (1, -0.5), (1, 0.5), (2, 0.0)]
+    );
+    let [upper, middle, lower] = [0, 1, 2].map(|i| {
+      let source = &button.paths[i];
+      let path = source.project(kurbo::Point::ZERO, [7200, 3600]).unwrap();
+      let width = path.length_pt();
+      let center = kurbo::Point::new(width * 0.5, 0.0);
+      path.glyph_transform(0.0, width, center.x, 0.0).unwrap() * center
+    });
+    assert!(upper.y < 1.0);
+    assert!((middle.y - 90.0).abs() < 0.01);
+    assert!(lower.y > 179.0);
+  }
 
   #[test]
   fn native_vml_textpath_keeps_integer_formula_arc_and_rejects_disconnected_bands() {

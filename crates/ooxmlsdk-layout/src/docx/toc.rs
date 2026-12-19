@@ -1701,19 +1701,10 @@ fn resolve_layout_stable_page_reference_run(
   // field importer stores the complete cached result in this run, including
   // any field-owned tab, so replacing the run also removes that stale tab.
   let message = FieldMessage::UndefinedBookmark;
-  // Native code/separator/cache controls show that this application resource
-  // toggles the separator's effective weight, including inherited bold.
-  let bold = !run.style.bold;
-  let complex_bold = !run.style.complex_bold.unwrap_or(run.style.bold);
-  apply_generated_field_message_style(&mut run.style, message, ui_language);
-  run.style.bold = bold;
-  run.style.complex_bold = Some(complex_bold);
+  field_localization::apply_undefined_bookmark_style(&mut run.style, ui_language);
   // This generated run bypasses flush_run_text. Apply the same inherited
   // caps/font transport before it becomes static layout text.
-  run.text = run_display_text(
-    localized_field_message(message, ui_language),
-    run.style.clone(),
-  );
+  run.text = run_display_text(localized_field_message(message, ui_language), &run.style);
   text::apply_wordprocessingml_cjk_text_metrics(&run.text, &mut run.style);
   run.dynamic_field = None;
   true
@@ -1860,7 +1851,7 @@ fn build_missing_reference_result(
     MissingReferenceError::BookmarkNameNotSpecified => FieldMessage::BookmarkNameNotSpecified,
   };
   apply_generated_field_message_style(&mut style, message, ui_language);
-  let text = run_display_text(localized_field_message(message, ui_language), style.clone());
+  let text = run_display_text(localized_field_message(message, ui_language), &style);
   text::apply_wordprocessingml_cjk_text_metrics(&text, &mut style);
   let run = TextRun {
     text: text.clone(),
@@ -4610,22 +4601,7 @@ mod tests {
           vertical_alignment: TableCellVerticalAlignment::Top,
           text_rotation_deg: None,
         }],
-        height_pt: None,
-        exact_height: false,
-        repeat_header: false,
-        keep_with_next: false,
-        cant_split: false,
-        cell_spacing: None,
-        grid_before: 0,
-        grid_after: 0,
-        alignment: None,
-        width_before_pt: None,
-        width_after_pt: None,
-        layout: None,
-        borders: None,
-        html_division_offset_pt: 0.0,
-        spacing_shading: None,
-        redline_color: None,
+        ..Default::default()
       }],
     }
   }

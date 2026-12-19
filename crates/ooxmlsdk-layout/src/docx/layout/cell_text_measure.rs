@@ -72,7 +72,8 @@ pub(super) fn paragraph_extents(
 ) -> Option<EstimatedParagraphContentExtents> {
   if flow.text_segmentation != TextSegmentation::TableCell
     || !flow.horizontal_table_cell
-    || !supports_measurement(paragraph)
+    || paragraph.inlines.is_empty()
+    || !supports_ordinary_content(paragraph, true)
   {
     return None;
   }
@@ -127,17 +128,17 @@ pub(super) fn supports_paragraph(paragraph: &crate::docx::Paragraph) -> bool {
 }
 
 fn supports_measurement(paragraph: &crate::docx::Paragraph) -> bool {
-  !paragraph.inlines.is_empty() && supports_ordinary_content(paragraph)
+  !paragraph.inlines.is_empty() && supports_ordinary_content(paragraph, false)
 }
 
 pub(super) fn supports_master_paragraph(paragraph: &crate::docx::Paragraph) -> bool {
   // Blank paragraphs and text-numbered paragraphs both own physical line
   // frames. A split row can settle on their retained lines before painting
   // its closing edge. Picture bullets have a separate measurement owner.
-  supports_ordinary_content(paragraph)
+  supports_ordinary_content(paragraph, false)
 }
 
-fn supports_ordinary_content(paragraph: &crate::docx::Paragraph) -> bool {
+fn supports_ordinary_content(paragraph: &crate::docx::Paragraph, measure_controls: bool) -> bool {
   // Bookmarks carry source anchors, not text advances. Native joined,
   // split and bookmarked controls retain the same physical cell lines.
   // Let their ordinary text use this formatter too: the fallback estimate
@@ -157,12 +158,14 @@ fn supports_ordinary_content(paragraph: &crate::docx::Paragraph) -> bool {
     || paragraph
       .format
       .suppressed_picture_bullet_owns_numbering_margin
-    || paragraph.inlines.iter().any(|inline| {
-      !matches!(inline, InlineItem::Text(run) if run.dynamic_field.is_none())
-        && !matches!(
-          inline,
-          InlineItem::BookmarkStart(_) | InlineItem::LastRenderedPageBreak
-        )
+    || paragraph.inlines.iter().any(|inline| match inline {
+      InlineItem::Text(run) => run.dynamic_field.is_some(),
+      // PICF previews are ordinary inline portions. Text after a manual
+      // break still needs the formatter's actual line breaks and advances.
+      InlineItem::Image(image) if super::inline_picf_bitmap(image) => false,
+      InlineItem::LegacyFormControl(_) => !measure_controls,
+      InlineItem::BookmarkStart(_) | InlineItem::LastRenderedPageBreak => false,
+      _ => true,
     }))
 }
 

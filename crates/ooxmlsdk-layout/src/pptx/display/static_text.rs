@@ -16,12 +16,13 @@ pub(super) fn render(
     return None;
   };
   let style = first.style.drawingml_text_static3d.as_ref()?;
-  if style.scene.camera.preset != a::PresetCameraValues::OrthographicFront
+  let projection = scene::camera_projection(&style.scene, 0.0);
+  if (style.scene.camera.preset != a::PresetCameraValues::OrthographicFront
+    && !projection.has_oblique_shear())
     || !text_3d_requires_surface(&style.scene, &style.shape)
   {
     return None;
   }
-  let projection = scene::camera_projection(&style.scene, 0.0);
   let frontal = scene::projection_preserves_source_plane_coverage(projection);
   let printer_dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
   let mut graph =
@@ -50,10 +51,7 @@ pub(super) fn render(
       || (!reflection && text.style.drawingml_text_effects != first.style.drawingml_text_effects)
       || text.style.color != first.style.color
       || glyph_paint.is_some_and(|paint| {
-        paint
-          .fill
-          .as_ref()
-          .is_some_and(|fill| !opaque_gradient(fill))
+        paint.fill.as_ref().is_some_and(|fill| !opaque_brush(fill))
           || paint.image_fill.is_some()
           || paint.outline_stroke.is_some()
           || paint.outline_fill.is_some()
@@ -546,12 +544,19 @@ pub(super) fn worksheet_plane(
   Some(image)
 }
 
-fn opaque_gradient(fill: &common::Fill<'_>) -> bool {
-  matches!(
-    fill,
-    common::Fill::Gradient(gradient)
-      if !gradient.stops.is_empty() && gradient.stops.iter().all(|stop| stop.color.a == u8::MAX)
-  )
+fn opaque_brush(fill: &common::Fill<'_>) -> bool {
+  match fill {
+    common::Fill::Gradient(gradient) => {
+      !gradient.stops.is_empty() && gradient.stops.iter().all(|stop| stop.color.a == u8::MAX)
+    }
+    // The mesh supplies its own coverage. A tiled JPEG has no alpha
+    // plane to combine with that coverage.
+    common::Fill::Texture(texture) => matches!(
+      image::guess_format(&texture.bytes),
+      Ok(image::ImageFormat::Jpeg)
+    ),
+    _ => false,
+  }
 }
 
 fn uniform_reflection_paint(

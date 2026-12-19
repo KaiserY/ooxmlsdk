@@ -276,6 +276,24 @@ impl ControlModel {
 }
 
 impl ObjectAnchorModel {
+  pub(super) fn markers(&self) -> [super::drawing::DrawingMarkerModel; 2] {
+    use super::drawing::DrawingMarkerModel;
+    [
+      DrawingMarkerModel {
+        column: self.from_column,
+        column_offset_emu: self.from_column_offset_emu,
+        row: self.from_row,
+        row_offset_emu: self.from_row_offset_emu,
+      },
+      DrawingMarkerModel {
+        column: self.to_column,
+        column_offset_emu: self.to_column_offset_emu,
+        row: self.to_row,
+        row_offset_emu: self.to_row_offset_emu,
+      },
+    ]
+  }
+
   fn from_anchor(anchor: &x::ObjectAnchor) -> Self {
     Self {
       from_column: anchor.from_marker.column_id,

@@ -44,7 +44,8 @@ pub(crate) struct Shape {
   pub(crate) line_properties: Option<LineProperties>,
   pub(crate) fill_properties: Option<FillProperties>,
   pub(crate) custom_shape_properties: CustomShapeProperties,
-  pub(crate) legacy_vml_geometry: Option<LegacyVmlGeometry>,
+  pub(crate) legacy_geometry: Option<LegacyGeometry>,
+  pub(crate) legacy_text_rectangle: Option<kurbo::Rect>,
   pub(crate) legacy_vml_fill: Option<crate::common::Fill<'static>>,
   pub(crate) legacy_vml_stroke: Option<crate::common::Stroke<'static>>,
   pub(crate) legacy_vml_fill_image: Option<LegacyVmlFillImage>,
@@ -113,7 +114,7 @@ pub(crate) enum FrameType {
   Media,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct GraphicDataRecord {
   pub(crate) uri: String,
   pub(crate) kind: GraphicDataKind,
@@ -123,7 +124,7 @@ pub(crate) struct GraphicDataRecord {
   pub(crate) chart_resource: Option<ChartResource>,
   pub(crate) extended_chart_resource: Option<ExtendedChartResource>,
   pub(crate) has_inline_chart_space: bool,
-  pub(crate) diagram_relationship_ids: Option<DiagramRelationshipIds>,
+  pub(crate) diagram_relationship_ids: Option<Box<ooxmlsdk::schemas::dgm::RelationshipIds>>,
   pub(crate) diagram_data_resource: Option<DiagramDataResource>,
   pub(crate) diagram_layout_resource: Option<DiagramLayoutResource>,
   pub(crate) diagram_style_resource: Option<DiagramStyleResource>,
@@ -132,14 +133,6 @@ pub(crate) struct GraphicDataRecord {
   pub(crate) ole_object: Option<OleObjectRecord>,
   pub(crate) ole_binary_resource: Option<BinaryResource>,
   pub(crate) embedded_package_resource: Option<BinaryResource>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DiagramRelationshipIds {
-  pub(crate) data_part: String,
-  pub(crate) layout_part: String,
-  pub(crate) style_part: String,
-  pub(crate) color_part: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -275,7 +268,8 @@ impl Shape {
       line_properties: None,
       fill_properties: None,
       custom_shape_properties: CustomShapeProperties::default(),
-      legacy_vml_geometry: None,
+      legacy_geometry: None,
+      legacy_text_rectangle: None,
       legacy_vml_fill: None,
       legacy_vml_stroke: None,
       legacy_vml_fill_image: None,
@@ -741,7 +735,7 @@ fn inherit_fill_properties(
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum LegacyVmlGeometry {
+pub(crate) enum LegacyGeometry {
   Paths {
     paths: Vec<crate::common::DrawingPath>,
     diagram_connector: bool,

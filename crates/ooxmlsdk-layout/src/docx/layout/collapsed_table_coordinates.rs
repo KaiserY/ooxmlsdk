@@ -31,7 +31,7 @@ fn paint_width(border: Option<BorderStyle>) -> i64 {
   })
 }
 
-fn simple(border: Option<BorderStyle>) -> bool {
+pub(super) fn simple(border: Option<BorderStyle>) -> bool {
   border.is_none_or(|border| {
     !border.compound && border.relief.is_none() && border.dash_pattern == BorderDashPattern::Solid
   })
@@ -156,7 +156,7 @@ impl Coordinates {
       || table.following_text_flow
       || table.right_to_left
       || !matches!(table.alignment, TableAlignment::Left | TableAlignment::Center)
-      || table.in_header_footer
+      || (table.in_header_footer && !legacy_floating_grid)
       || (frame.direct_text_frame_story_owner && !bitmap_story)
       || (frame.full_width_horizontal_borders
         && !legacy_floating_grid

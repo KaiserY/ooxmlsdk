@@ -758,6 +758,18 @@ mod tests {
   }
 
   #[test]
+  fn early_eoi_preserves_decoded_blocks_and_neutralizes_the_missing_tail() {
+    let image = GrayImage::from_pixel(8, 80, image::Luma([192]));
+    let mut jpeg = encode_gray(&image, 90).unwrap();
+    jpeg.truncate(jpeg.len() - 5);
+    assert!(super::super::jpeg_islow::decode_gray(&jpeg).is_none());
+    jpeg.extend_from_slice(&[0xff, 0xd9]);
+    let decoded = super::super::jpeg_islow::decode_gray(&jpeg).unwrap();
+    assert_eq!(decoded.get_pixel(0, 0), image.get_pixel(0, 0));
+    assert_eq!(decoded.get_pixel(0, 79), &image::Luma([128]));
+  }
+
+  #[test]
   fn encoded_baseline_round_trips_through_islow_decoder() {
     let image = RgbaImage::from_fn(19, 17, |x, y| {
       image::Rgba([

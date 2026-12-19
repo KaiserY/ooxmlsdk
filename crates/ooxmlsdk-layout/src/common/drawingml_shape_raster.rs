@@ -149,7 +149,7 @@ pub(crate) fn associate_effect_rgb_with_black_matte(image: &mut RgbaImage) {
   }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct FixedOutputMetafileEffectRaster {
   pub(crate) printer_size: [u32; 2],
   output_scale: f32,
@@ -166,9 +166,13 @@ impl FixedOutputMetafileEffectRaster {
         .round()
         .max(1.0) as u32
     });
+    Self::from_printer_size(printer_size, raster_dpi)
+  }
+
+  pub(crate) fn from_printer_size(printer_size: [u32; 2], raster_dpi: f32) -> Option<Self> {
     (u64::from(printer_size[0]) * u64::from(printer_size[1]) <= 16_777_216).then(|| Self {
       printer_size,
-      output_scale: raster_dpi / printer_dpi,
+      output_scale: raster_dpi / crate::units::OFFICE_FIXED_OUTPUT_DPI,
       classic_emf_hairline_coverage: None,
     })
   }
@@ -179,7 +183,60 @@ impl FixedOutputMetafileEffectRaster {
     content_type: Option<&str>,
     apply: impl FnOnce(&mut RgbaImage),
   ) -> Option<Vec<u8>> {
-    let mut image = self.render_effect_samples(data, content_type)?;
+    use ooxmlsdk_render::gdiplus_resample::{
+      GDIPLUS_BITMAP_AREA_THRESHOLD, resize_gdiplus_straight_rgba_bilinear,
+    };
+    let bitmap = if self.classic_emf_hairline_coverage.is_some() {
+      self.emf_bitmap_surface(data)
+    } else {
+      let options = Self::wmf_effect_options(self.printer_render_options());
+      emfsdk::render::extract_wmf_effect_bitmap_picture(data, options)
+        .and_then(|picture| Self::bitmap_surface(self.printer_size, &picture))
+    };
+    if let Some(mut image) = bitmap {
+      apply(&mut image);
+      let [w, h] = self.printer_size.map(|dots| {
+        (dots as f32 * self.output_scale)
+          .next_down()
+          .floor()
+          .max(1.) as u32
+      });
+      let mut output = if image.width().max(image.height()) < GDIPLUS_BITMAP_AREA_THRESHOLD {
+        resize_gdiplus_straight_rgba_bilinear(image, (w, h))
+      } else {
+        resize_premultiplied_rgba_area(&image, w, h)
+      };
+      associate_effect_rgb_with_black_matte(&mut output);
+      return super::drawingml_image_effects::encode_effect_png(&output);
+    }
+    self.render_vector_effect(data, content_type, self.printer_size, apply)
+  }
+
+  pub(crate) fn render_excel_control(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+    apply: impl FnOnce(&mut RgbaImage),
+  ) -> Option<Vec<u8>> {
+    // The host includes the last printer dot in the exported image.
+    // For the control's internal EMF viewport, a sweep of Excel Screen
+    // exports from 50 to 80% favors the distance to the final scanline.
+    let [width, height] = self.printer_size;
+    self.render_vector_effect(data, content_type, [width, (height - 1).max(1)], apply)
+  }
+
+  fn render_vector_effect(
+    self,
+    data: &[u8],
+    content_type: Option<&str>,
+    printer_size: [u32; 2],
+    apply: impl FnOnce(&mut RgbaImage),
+  ) -> Option<Vec<u8>> {
+    let mut image = Self {
+      printer_size,
+      ..self
+    }
+    .render_effect_samples(data, content_type)?;
     apply(&mut image);
     let horizontal_endpoint = if self.classic_emf_hairline_coverage.is_some() {
       0.5
@@ -194,6 +251,54 @@ impl FixedOutputMetafileEffectRaster {
     let mut image = resize_premultiplied_rgba_area(&image, width, height);
     associate_effect_rgb_with_black_matte(&mut image);
     super::drawingml_image_effects::encode_effect_png(&image)
+  }
+
+  fn emf_bitmap_surface(self, data: &[u8]) -> Option<RgbaImage> {
+    use emfsdk::render::{MetafilePictureLayer, extract_word_emf_picture_layers};
+
+    // Like floating Word pictures, the Excel effect surface maps a
+    // StretchDIBits record against the physical EMF frame. Leave mixed
+    // vector and bitmap recordings to the complete interpreter.
+    let layers = extract_word_emf_picture_layers(data, Default::default()).ok()??;
+    let [MetafilePictureLayer::Bitmap(picture)] = layers.as_slice() else {
+      return None;
+    };
+    Self::bitmap_surface(self.printer_size, picture)
+  }
+
+  fn bitmap_surface(
+    [w, h]: [u32; 2],
+    picture: &emfsdk::render::MetafileBitmapPicture,
+  ) -> Option<RgbaImage> {
+    use ooxmlsdk_render::gdiplus_resample::gdiplus_bilinear_rgba_window;
+
+    let bitmap = &picture.bitmap;
+    if bitmap.flip_horizontal || bitmap.flip_vertical || picture.half_pixel_offset {
+      return None;
+    }
+    if w < 2 || h < 2 {
+      return None;
+    }
+    let source = image::load_from_memory(&bitmap.data).ok()?.into_rgba8();
+    // GDI+ plays to the last printer dot. Sample the source at the
+    // mapped pixel center before applying a second, output-DPI filter.
+    let axis = |dots: u32, start: f32, extent: f32, pixels: u32| {
+      let scale = (dots - 1) as f32;
+      let first = start * scale;
+      let span = extent * scale;
+      let step = pixels as f32 / span;
+      ((0.5 - first) * step, step, first, first + span)
+    };
+    let (x, sx, left, right) = axis(w, bitmap.x, bitmap.width, source.width());
+    let (y, sy, top, bottom) = axis(h, bitmap.y, bitmap.height, source.height());
+    let mut surface = gdiplus_bilinear_rgba_window(&source, (w, h), [x, y], [sx, sy]);
+    let coverage = |index: u32, near: f32, far: f32| {
+      (far.min(index as f32 + 1.) - near.max(index as f32)).clamp(0., 1.)
+    };
+    for (i, j, pixel) in surface.enumerate_pixels_mut() {
+      pixel[3] = (255. * coverage(i, left, right) * coverage(j, top, bottom)).round() as u8;
+    }
+    Some(surface)
   }
 
   pub(crate) fn render_effect_samples(
@@ -227,25 +332,15 @@ impl FixedOutputMetafileEffectRaster {
     content_type: Option<&str>,
     size: [u32; 2],
   ) -> Option<RgbaImage> {
-    use emfsdk::render::{ClassicEmfAntialiasing, RenderOptions};
+    use emfsdk::render::ClassicEmfAntialiasing;
 
     // Office runs the effect on the transparent printer DIB before reducing
     // associated RGB and coverage together for PDF storage.
     let options = self.render_options(size, Some(ClassicEmfAntialiasing::EffectBitmap));
-    let vector = emfsdk::render::extract_wmf_effect_vector_scene(
-      data,
-      RenderOptions {
-        wmf_conversion_profile: Some(emfsdk::render::WmfConversionProfile {
-          initial_system_font: None,
-          ..crate::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION
-        }),
-        ..options
-      },
-      size,
-    )
-    .ok()
-    .flatten();
-    vector
+    let wmf_options = Self::wmf_effect_options(options);
+    emfsdk::render::extract_wmf_effect_vector_scene(data, wmf_options, size)
+      .ok()
+      .flatten()
       .and_then(|(scene, playback_scale)| {
         rasterize_metafile_effect_vector_scene(scene, size, playback_scale)
       })
@@ -258,6 +353,16 @@ impl FixedOutputMetafileEffectRaster {
         .ok()??;
         Some(image::load_from_memory(&dib.data).ok()?.into_rgba8())
       })
+  }
+
+  fn wmf_effect_options(options: emfsdk::render::RenderOptions) -> emfsdk::render::RenderOptions {
+    emfsdk::render::RenderOptions {
+      wmf_conversion_profile: Some(emfsdk::render::WmfConversionProfile {
+        initial_system_font: None,
+        ..crate::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION
+      }),
+      ..options
+    }
   }
 
   fn printer_render_options(self) -> emfsdk::render::RenderOptions {
@@ -726,7 +831,7 @@ pub(crate) fn realize_flat_slide_effect_pens(
   realize_powerpoint_effect_strokes(items, pen_transform, snap_pen)?;
   for item in items {
     if let DisplayItem::Path(path) = item {
-      super::drawingml_stroke::realize_flat_slide_open_arrow(path);
+      super::drawingml_stroke::realize_flat_slide_arrow(path);
     }
   }
   Some(())
@@ -1052,6 +1157,13 @@ pub(crate) fn supports_powerpoint_blurred_vector_source(items: &[DisplayItem<'st
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerPointShadowSnap {
+  None,
+  Pen,
+  Underline,
+}
+
 /// A blurred vector shape is sampled on its actual effect-device grid. Unlike
 /// the allocation bounds, the caster uses the pen width at this grid density.
 pub(crate) fn rasterize_powerpoint_blurred_vector_source(
@@ -1059,7 +1171,7 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
   output_bounds: Rect,
   offset_pt: (f32, f32),
   pixels_per_point: f32,
-  snap_pen: bool,
+  snap: PowerPointShadowSnap,
 ) -> Option<(
   DrawingRaster,
   super::drawingml_image_effects::EffectRasterScale,
@@ -1068,8 +1180,36 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
     return None;
   }
   let mapping = powerpoint_effect_sample_mapping(output_bounds, offset_pt, pixels_per_point)?;
+  // A horizontal underline is recorded as a filled device rectangle.
+  // Its mask has whole rows before the blur even at fractional font sizes.
+  if snap == PowerPointShadowSnap::Underline
+    && let [DisplayItem::Path(path)] = items
+    && path.stroke.is_none()
+    && let Fill::Solid(color) = path.fill
+    && let Some(rect) =
+      super::drawingml_geometry::axis_aligned_rectangle_path_bounds(&path.commands)
+  {
+    let x = |v: f32| (v * mapping.scale_x + mapping.translate_x).round() as u32;
+    let y = |v: f32| (v * mapping.scale_y + mapping.translate_y).round() as u32;
+    let columns = x(rect.origin.x.0)..x(rect.origin.x.0 + rect.size.width.0);
+    let rows = y(rect.origin.y.0)..y(rect.origin.y.0 + rect.size.height.0);
+    let mask = RgbaImage::from_fn(mapping.width_px, mapping.height_px, |x, y| {
+      let alpha = if columns.contains(&x) && rows.contains(&y) {
+        color.a
+      } else {
+        0
+      };
+      image::Rgba([color.r, color.g, color.b, alpha])
+    });
+    return Some(powerpoint_shadow_raster(mask, mapping, pixels_per_point));
+  }
   let mut realized = items.to_vec();
-  realize_flat_slide_effect_pens(&mut realized, mapping.scale_x, mapping.scale_y, snap_pen)?;
+  realize_flat_slide_effect_pens(
+    &mut realized,
+    mapping.scale_x,
+    mapping.scale_y,
+    snap != PowerPointShadowSnap::None,
+  )?;
   let image = rasterize_powerpoint_effect_paint(realized, mapping)?;
   Some(powerpoint_shadow_raster(image, mapping, pixels_per_point))
 }
@@ -3957,6 +4097,16 @@ pub(crate) fn text_geometry_commands(
   Some(text_outline(item, None, metrics)?.commands)
 }
 
+/// PowerPoint obtains the shadow caster with GetGlyphOutlineW(GGO_NATIVE)
+/// at the design em. Even there, TrueType instructions can move a stem by
+/// one or two units. The printer advances still belong to the original run.
+pub(crate) fn powerpoint_text_shadow_commands(
+  item: &TextRun<'static>,
+  metrics: &mut TextMetrics,
+) -> Option<Vec<PathCommand>> {
+  Some(text_outline_with_gdi_contours(item, None, metrics, true)?.commands)
+}
+
 /// A character pen turns the run into vector geometry before PowerPoint
 /// allocates its effect bitmap. Its fill and stroke both contribute alpha.
 pub(crate) fn outlined_text_effect_source(
@@ -4229,8 +4379,9 @@ pub(crate) fn static_3d_raster_source_boundary(
         // Do not silently retain the unshortened centerline as their boundary.
         if item.stroke.as_ref().is_some_and(|stroke| {
           shortened_straight_stroke_path(item, stroke).is_some()
-            || !super::drawingml_stroke::stroke_end_marker_polygons(item, stroke).is_empty()
-            || !super::drawingml_stroke::stroked_open_arrow_markers(item, stroke).is_empty()
+            || super::drawingml_stroke::path_markers(item, stroke)
+              .iter()
+              .any(Option::is_some)
         }) {
           return None;
         }
@@ -5573,6 +5724,15 @@ fn text_outline(
   text_hinting: Option<(RasterTextHinting, f32)>,
   text_metrics: &mut TextMetrics,
 ) -> Option<RasterTextOutline> {
+  text_outline_with_gdi_contours(item, text_hinting, text_metrics, false)
+}
+
+fn text_outline_with_gdi_contours(
+  item: &TextRun<'static>,
+  text_hinting: Option<(RasterTextHinting, f32)>,
+  text_metrics: &mut TextMetrics,
+  gdi_design_em: bool,
+) -> Option<RasterTextOutline> {
   if item.style.semantic_only || item.style.hidden || item.text.is_empty() {
     return Some(RasterTextOutline {
       commands: Vec::new(),
@@ -5658,7 +5818,11 @@ fn text_outline(
       outline.scale = glyph.font_size_pt / units_per_em;
       replay_glyph_outline(path, &mut outline);
     } else if let Some(glyph_outline) = face.outline_glyphs().get(GlyphId::new(glyph.glyph_id)) {
-      if let Some(ppem) = hinted_ppem {
+      if gdi_design_em
+        && let Some(instance) = text_metrics.gdi_design_outline_hinting(face_data, &face)
+      {
+        let _ = glyph_outline.draw(DrawSettings::hinted(instance, false), &mut outline);
+      } else if let Some(ppem) = hinted_ppem {
         let outlines = face.outline_glyphs();
         let preserve_linear_metrics = text_hinting.is_some_and(|(mode, _)| {
           matches!(
@@ -5747,7 +5911,7 @@ pub(crate) fn vml_fitted_text_layout_bounds(
 ) -> Option<kurbo::Rect> {
   let options = item.style.pdf_glyph_outline_options.as_deref()?;
   let warp = options.text_warp.as_deref()?;
-  if !options.vml_fitted_text || warp.vml_fit_path.is_some() || warp.boundaries.len() != 2 {
+  if !options.vml_fitted_text || !matches!(warp.boundaries.len(), 1 | 2) {
     return None;
   }
   let path = transform * warped_text_outline(item, warp, text_metrics)?;
@@ -6024,7 +6188,7 @@ pub(crate) fn apply_explicit_character_advances(
   Some(false)
 }
 
-fn warped_text_outline(
+pub(crate) fn warped_text_outline(
   item: &TextRun<'static>,
   warp: &super::TextWarp,
   text_metrics: &mut TextMetrics,
@@ -6717,7 +6881,11 @@ fn draw_stroke_end_markers(
 ) -> Option<()> {
   let mut paint = solid_paint(stroke.color);
   paint.anti_alias = antialiasing.enabled();
-  for polygon in super::drawingml_stroke::stroke_end_marker_polygons(item, stroke) {
+  let markers = super::drawingml_stroke::path_markers(item, stroke);
+  for marker in markers.iter().flatten() {
+    let super::StrokeMarkerGeometry::Filled { points: polygon } = marker else {
+      continue;
+    };
     let [first, rest @ ..] = polygon.as_slice() else {
       continue;
     };
@@ -6735,15 +6903,22 @@ fn draw_stroke_end_markers(
       pixmap.fill_path(&path, &paint, FillRule::EvenOdd, page_to_raster);
     }
   }
-  for marker in super::drawingml_stroke::stroked_open_arrow_markers(item, stroke) {
-    let [first, middle, last] = marker.points;
+  for marker in markers.into_iter().flatten() {
+    let super::StrokeMarkerGeometry::StrokedOpen {
+      points: [first, middle, last],
+      width,
+      ..
+    } = marker
+    else {
+      continue;
+    };
     let mut builder = PathBuilder::new();
     builder.move_to(first.x.0, first.y.0);
     builder.line_to(middle.x.0, middle.y.0);
     builder.line_to(last.x.0, last.y.0);
     let path = builder.finish()?;
     let sk_stroke = SkStroke {
-      width: marker.width.0,
+      width: width.0,
       line_cap: LineCap::Round,
       line_join: LineJoin::Miter,
       ..SkStroke::default()
@@ -6763,7 +6938,12 @@ fn shortened_straight_stroke_path(
   item: &PathItem<'static>,
   stroke: &Stroke<'static>,
 ) -> Option<Path> {
-  let (start, end) = super::drawingml_stroke::shortened_straight_shaft(item, stroke)?;
+  let (start, end) = super::drawingml_stroke::shortened_straight_shaft(
+    &item.commands,
+    &item.points,
+    item.closed,
+    stroke,
+  )?;
   let mut builder = PathBuilder::new();
   builder.move_to(start.x.0, start.y.0);
   builder.line_to(end.x.0, end.y.0);
@@ -9122,7 +9302,7 @@ mod tests {
         bounds,
         offset,
         density,
-        true,
+        super::PowerPointShadowSnap::Pen,
       )
     };
     let zero = sample(Some(0.0));

@@ -273,8 +273,8 @@ pub struct PdfOptions {
   /// formatting conventions.
   pub default_document_language: Option<String>,
 
-  /// Windows ANSI code page of the application that replays legacy WMF.
-  /// `None` uses the metafile renderer's default charset mapping.
+  /// Windows ANSI code page for legacy WMF and Excel 5/95 print captions.
+  /// `None` retains the default metafile mapping and workbook encoding.
   pub windows_ansi_code_page: Option<u16>,
 
   /// Available automatic hyphenation dictionaries, as BCP 47 language tags.
@@ -304,7 +304,8 @@ pub struct PdfOptions {
   /// SpreadsheetML TODAY(). When absent, Word/Presentation cached fields stay
   /// authoritative and spreadsheet TODAY() uses the evaluator's system clock.
   pub field_update_datetime: Option<ooxmlsdk_layout::options::FieldUpdateDateTime>,
-  /// Word DATE/TIME opening snapshot, independent of later print updates.
+  /// Opening snapshot for Word DATE/TIME and binary PowerPoint slide fields.
+  /// PowerPoint master fields use the separate export-time snapshot.
   /// None retains the ordinary `field_update_datetime` input.
   pub field_open_datetime: Option<ooxmlsdk_layout::options::FieldUpdateDateTime>,
 
@@ -435,6 +436,7 @@ impl PdfOptions {
   pub fn layout_options(&self) -> ooxmlsdk_layout::options::LayoutOptions {
     ooxmlsdk_layout::options::LayoutOptions {
       source_file_name: self.source_file_name.clone(),
+      windows_ansi_code_page: self.windows_ansi_code_page,
       source_file_path: self.source_file_path.clone(),
       field_user_name: self.field_user_name.clone(),
       field_user_initials: self.field_user_initials.clone(),

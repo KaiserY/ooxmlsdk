@@ -9,17 +9,15 @@ use ooxmlsdk::parts::worksheet_part::WorksheetPart;
 use ooxmlsdk::schemas::x;
 
 use crate::calc::CalcEngine;
-use crate::code::{
-  formula_error_from_lex, formula_operator_from_lex, formula_value_from_array_constant,
-};
+use crate::code::{formula_operator_from_lex, formula_value_from_array_constant};
 use crate::dependency::{
   DependencyGraph, DependencyGraphBuilder, ExternalReferenceId, FormulaDependency, cow_span_text,
   dependencies_from_program, external_reference_id_from_spans,
 };
 use crate::evaluator::{
   self, FormulaEvaluator, column_index_to_name, display_text_from_value,
-  display_text_from_value_with_number_format, error_text, error_text_value, error_value,
-  qualified_range, range_intersection_value, split_indirect_intersection,
+  display_text_from_value_with_number_format, error_text, error_value, qualified_range,
+  range_intersection_value, split_indirect_intersection,
 };
 use crate::program::{FormulaDiagnosticKind, FormulaProgram};
 use crate::source::{
@@ -1040,6 +1038,9 @@ pub struct FormulaEvaluationBook<'doc> {
   pub defined_names: BTreeMap<DefinedNameKey, Cow<'doc, str>>,
   pub defined_arrays: BTreeMap<DefinedNameKey, Vec<Vec<FormulaValue<'doc>>>>,
   pub external_cached_cells: BTreeMap<(usize, String, CellAddress), FormulaValue<'doc>>,
+  /// External sheets bound to sparse cells in this evaluation. Their IDs
+  /// are distinct from workbook sheets and do not change SHEETS().
+  pub external_sheet_ids: BTreeMap<usize, BTreeMap<String, SheetId>>,
   /// Each known external workbook maps to the sheet names present in its cache.
   pub external_cached_sheets: BTreeMap<usize, BTreeSet<String>>,
   pub external_defined_names: BTreeMap<(usize, Option<String>, String), Cow<'doc, str>>,
@@ -1143,6 +1144,7 @@ impl<'doc> Default for FormulaEvaluationBook<'doc> {
       defined_names: BTreeMap::new(),
       defined_arrays: BTreeMap::new(),
       external_cached_cells: BTreeMap::new(),
+      external_sheet_ids: BTreeMap::new(),
       external_cached_sheets: BTreeMap::new(),
       external_defined_names: BTreeMap::new(),
       row_states: BTreeMap::new(),
@@ -1662,6 +1664,13 @@ impl<'doc> FormulaEvaluationBook<'doc> {
     address: CellAddress,
   ) -> FormulaValue<'doc> {
     let sheet_name = sheet_name.to_ascii_uppercase();
+    if let Some(sheet) = self
+      .external_sheet_ids
+      .get(&link_index)
+      .and_then(|sheets| sheets.get(&sheet_name))
+    {
+      return self.cell_value(*sheet, address);
+    }
     let key = (link_index, sheet_name, address);
     self
       .external_cached_cells
@@ -1929,7 +1938,7 @@ impl<'doc> FormulaEvaluationBook<'doc> {
       return Some(FormulaValue::Number(number));
     }
     if let Some(error) = crate::parser::formula_error_value(clean) {
-      return Some(FormulaValue::Error(formula_error_from_lex(error)));
+      return Some(FormulaValue::Error(error));
     }
     if clean
       .get(..6)
@@ -3022,7 +3031,7 @@ fn cell_display_text(cell: &x::Cell, shared_strings: &[String]) -> String {
       value.map(str::to_string).unwrap_or_default()
     }
     x::CellValues::Error => value
-      .unwrap_or(error_text_value(FormulaErrorValue::Error))
+      .unwrap_or(FormulaErrorValue::Error.literal())
       .to_string(),
     x::CellValues::SharedString => value
       .and_then(|value| {
@@ -3882,9 +3891,7 @@ fn lower_formula_parser_body<'doc>(
         tokens.push(FormulaToken::Literal(FormulaValue::Number(value)));
       }
       crate::parser::FormulaBodyTokenKind::Error(error) => {
-        tokens.push(FormulaToken::Literal(FormulaValue::Error(
-          formula_error_from_lex(error),
-        )));
+        tokens.push(FormulaToken::Literal(FormulaValue::Error(error)));
       }
       crate::parser::FormulaBodyTokenKind::Operator(operator) => {
         tokens.push(FormulaToken::Operator(formula_operator_from_lex(operator)));
@@ -4630,6 +4637,107 @@ mod tests {
         );
       }
     }
+  }
+
+  #[test]
+  fn datevalue_uses_the_regional_order_and_refresh_year() {
+    for year in [2024, 2026] {
+      let serial = |y, m, d| {
+        crate::calc::datetime::date_serial_with_system(y, m, d, DateSystem::Date1900).unwrap()
+      };
+      let book = FormulaEvaluationBookBuilder::new()
+        .with_format_locale("zh-CN")
+        .with_today_serial(serial(year, 6, 1))
+        .build();
+      let evaluate = |text: &str| {
+        book.evaluate_formula_text(SheetId(1), None, &format!(r#"DATEVALUE("{text}")"#))
+      };
+      for (text, y, m, d) in [
+        ("2020-02-01", 2020, 2, 1),
+        ("01-FEB-2020", 2020, 2, 1),
+        ("01/February/20", 2020, 2, 1),
+        ("Feb 1, 2020", 2020, 2, 1),
+        ("2020年2月1日", 2020, 2, 1),
+        ("FEB-01", year, 2, 1),
+        ("2/1", year, 2, 1),
+        ("31/1", year, 1, 31),
+        ("2020/2", 2020, 2, 1),
+        ("20/2/1", 2020, 2, 1),
+        ("Feb-2020", 2020, 2, 1),
+        ("31/2", 1931, 2, 1),
+      ] {
+        assert_eq!(
+          evaluate(text),
+          Some(FormulaValue::Number(serial(y, m, d))),
+          "{text}"
+        );
+      }
+      assert_eq!(evaluate("1900/2/29"), Some(FormulaValue::Number(60.)));
+      for text in [
+        "2/1/2020",
+        "2020-FEB-01",
+        "2020.2.1",
+        "FEB-1-2020",
+        "2020/2/30",
+        "1899/12/31",
+      ] {
+        assert_eq!(
+          evaluate(text),
+          Some(FormulaValue::Error(FormulaErrorValue::Value)),
+          "{text}"
+        );
+      }
+    }
+  }
+
+  #[test]
+  fn regional_text_coercion_preserves_clock_values_until_datevalue() {
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_format_locale("zh-CN")
+      .with_today_serial(46023.)
+      .build();
+    let evaluate = |formula: &str| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (text, serial) in [
+      ("2019/01", 43466.0_f64),
+      ("18 Jan 2019", 43483.0),
+      ("3:43:09 PM", 56589.0 / 86400.0),
+      ("25:30", 25.5 / 24.0),
+      ("12:60", 13.0 / 24.0),
+      ("15:43.12", 943.12 / 86400.0),
+      ("12:30:05.0005", 45005.001 / 86400.0),
+      ("2019/1/18 3 PM", 43483.625),
+      ("3:30 PM 2019/1/18", 43483.0 + 15.5 / 24.0),
+    ] {
+      for formula in [format!(r#""{text}"+0"#), format!(r#"VALUE("{text}")"#)] {
+        let actual = evaluate(&formula);
+        assert!(
+          matches!(actual, Some(FormulaValue::Number(n)) if (n-serial).abs()<1e-10),
+          "{formula} = {actual:?}"
+        );
+      }
+      assert_eq!(
+        evaluate(&format!(r#"DATEVALUE("{text}")"#)),
+        Some(FormulaValue::Number(serial.floor())),
+        "{text}"
+      );
+    }
+    for text in [
+      "01/18/2019",
+      "3:43AM",
+      "24:60",
+      "10000:00",
+      "2019-01-18T12:00",
+    ] {
+      assert_eq!(
+        evaluate(&format!(r#""{text}"+0"#)),
+        Some(FormulaValue::Error(FormulaErrorValue::Value)),
+        "{text}"
+      );
+    }
+    assert_eq!(
+      evaluate(r#"TEXT("15:43:09","H:MM:ss AM/PM")"#),
+      Some(FormulaValue::String(Cow::Borrowed("3:43:09 PM")))
+    );
   }
 
   #[test]
@@ -5683,6 +5791,64 @@ mod tests {
   }
 
   #[test]
+  fn excel_text_conversion_distinguishes_ui_booleans_and_literal_words() {
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_ui_language("es-MX")
+      .with_format_locale("zh-CN")
+      .build();
+    let evaluate = |f: &str| book.evaluate_formula_text(SheetId(1), None, f);
+    for (formula, text) in [
+      (r#""its "&(2<3)&" blue""#, "its VERDADERO blue"),
+      (r#"CONCAT(TRUE,"TRUE")"#, "VERDADEROTRUE"),
+      (r#"CONCATENATE(1,FALSE)"#, "1FALSO"),
+      ("LOWER(TRUE)", "verdadero"),
+      ("LEFT(TRUE,2)", "VE"),
+      ("RIGHT(TRUE,2)", "RO"),
+      ("T(TRUE)", ""),
+    ] {
+      assert_eq!(
+        evaluate(formula),
+        Some(FormulaValue::String(Cow::Borrowed(text))),
+        "{formula}"
+      );
+    }
+    assert_eq!(
+      evaluate(r#"EXACT(TRUE,"TRUE")"#),
+      Some(FormulaValue::Boolean(false))
+    );
+    assert_eq!(
+      evaluate(r#"IF("falso",1,2)"#),
+      Some(FormulaValue::Number(2.))
+    );
+    assert_eq!(
+      evaluate(r#"IF("Verdadero",1,2)"#),
+      Some(FormulaValue::Number(1.))
+    );
+    for arg in ["tRue", "FALSO ", "0", ""] {
+      assert_eq!(
+        evaluate(&format!(r#"IF("{arg}",1,2)"#)),
+        Some(FormulaValue::Error(FormulaErrorValue::Value))
+      );
+    }
+  }
+
+  #[test]
+  fn scalar_precedents_preserve_condition_order_and_skip_unused_if_arms() {
+    let book = FormulaEvaluationBook::default();
+    let sheet = SheetId(0);
+    let origin = CellAddress { column: 3, row: 3 };
+    for (text, chosen) in [("IF(A1=0,B2,F2)", 1), ("IF(A1=1,B2,F2)", 2)] {
+      let parsed = parse_formula_text(sheet, text);
+      let all = &parsed.dependencies;
+      assert_eq!(all.len(), 3);
+      assert_eq!(
+        book.scalar_precedents(sheet, origin, &parsed),
+        [all[0].clone(), all[chosen].clone()]
+      );
+    }
+  }
+
+  #[test]
   fn evaluates_if_without_evaluating_unused_branch() {
     let mut workbook = WorkbookValueModel {
       identity: WorkbookIdentity {
@@ -5834,6 +6000,14 @@ mod tests {
     assert_eq!(
       eval(&book, CellAddress::parse_a1("C1").ok(), "=RAND()*10+RAND()"),
       FormulaValue::Number(3.25)
+    );
+    assert_eq!(
+      eval(
+        &book,
+        CellAddress::parse_a1("C1").ok(),
+        "CHIINV(RAND(),2)+RAND()"
+      ),
+      eval(&book, None, "CHIINV(0.25,2)+0.75")
     );
     assert_eq!(
       eval(
@@ -6558,6 +6732,58 @@ mod tests {
   }
 
   #[test]
+  fn blocked_macro_errors_propagate_as_values() {
+    let book = FormulaEvaluationBook::default();
+    let eval = |text: &str| book.evaluate_formula_text(SheetId(1), None, text);
+    assert_eq!(
+      eval("#BLOCKED!+1"),
+      Some(FormulaValue::Error(FormulaErrorValue::Blocked))
+    );
+    assert_eq!(
+      eval("ERROR.TYPE(#BLOCKED!)"),
+      Some(FormulaValue::Number(11.0))
+    );
+    assert_eq!(
+      eval("IFERROR(#BLOCKED!,3)"),
+      Some(FormulaValue::Number(3.0))
+    );
+    assert_eq!(eval("IF(1,1,#BLOCKED!)"), Some(FormulaValue::Number(1.0)));
+  }
+
+  #[test]
+  fn sparse_external_references_preserve_blanks_until_coercion() {
+    let book = FormulaEvaluationBook {
+      external_sheet_ids: BTreeMap::from([(2, BTreeMap::from([("REMOTE".into(), SheetId(2))]))]),
+      cells: BTreeMap::from([
+        (
+          (SheetId(2), CellAddress { column: 0, row: 2 }),
+          FormulaValue::Number(7.0),
+        ),
+        (
+          (SheetId(2), CellAddress { column: 1, row: 2 }),
+          FormulaValue::Number(42.0),
+        ),
+      ]),
+      ..FormulaEvaluationBook::default()
+    };
+    let eval =
+      |text: &str| book.evaluate_formula_text(SheetId(1), Some(CellAddress::default()), text);
+    assert_eq!(eval("'[2]Remote'!A1"), Some(FormulaValue::Number(0.0)));
+    assert_eq!(
+      eval(r#"IF('[2]Remote'!A1="",1,2)"#),
+      Some(FormulaValue::Number(1.0))
+    );
+    assert_eq!(
+      eval("VLOOKUP(7,'[2]Remote'!A1:B65536,2,0)"),
+      Some(FormulaValue::Number(42.0))
+    );
+    assert_eq!(
+      eval("VLOOKUP(0,'[2]Remote'!A1:B65536,2,0)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+  }
+
+  #[test]
   fn evaluator_resolves_unicode_external_range_vlookup() {
     let book = FormulaEvaluationBook {
       sheet_names: vec![SheetBinding {
@@ -6829,6 +7055,124 @@ mod tests {
           .collect()
       )),
     );
+  }
+
+  #[test]
+  fn excel_criteria_compare_percentages_as_numbers() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 0 },
+        FormulaValue::Number(0.03),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 1 },
+        FormulaValue::Number(0.04),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 2 },
+        FormulaValue::String(Cow::Borrowed("3%")),
+      )
+      .build();
+    for (formula, expected) in [
+      (r#"SUMIFS(A1:A3,A1:A3,">3%",A1:A3,"<10%")"#, 0.04),
+      (r#"COUNTIF(A1:A3,"3 %")"#, 2.0),
+      (r#"COUNTIF(A1:A3,"0.03")"#, 2.0),
+      (r#"COUNTIF(A1:A3,"3%%")"#, 0.0),
+      (r#"COUNTIF(A1:A3,"*%")"#, 1.0),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, formula),
+        Some(FormulaValue::Number(expected)),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
+  fn excel_criteria_recognize_logical_words_in_the_ui_language() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_ui_language("de-DE")
+      .with_format_locale("en-US")
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 0 },
+        FormulaValue::Boolean(false),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 1 },
+        FormulaValue::String(Cow::Borrowed("FALSE")),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 2 },
+        FormulaValue::String(Cow::Borrowed("A~+C")),
+      )
+      .build();
+    for (formula, expected) in [
+      (r#"COUNTIF(A1,"=falsch")"#, 1.),
+      (r#"COUNTIF(A1,"FALSE")"#, 0.),
+      (r#"COUNTIF(A2,"FALSE")"#, 1.),
+      (r#"COUNTIF(A1,"<TRUE")"#, 0.),
+      (r#"COUNTIF(A2,"<TRUE")"#, 1.),
+      (r#"COUNTIFS(A1,"<WAHR")"#, 1.),
+      (r#"COUNTIF(A2,"<WAHR")"#, 0.),
+      (r#"COUNTIF(A1,"FALSCH ")"#, 0.),
+      (r#"COUNTIF(A3,">A~*B")"#, 1.),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, formula),
+        Some(FormulaValue::Number(expected)),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
+  fn excel_criteria_distinguish_blank_tests_from_incomplete_comparisons() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 0 },
+        FormulaValue::String(Cow::Borrowed("")),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 1 },
+        FormulaValue::Number(0.),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 2 },
+        FormulaValue::Error(FormulaErrorValue::NA),
+      )
+      .build();
+    for (criterion, expected) in [
+      ("=", 1.),
+      ("<>", 3.),
+      ("<", 0.),
+      (">", 0.),
+      ("<=", 0.),
+      (">=", 0.),
+      ("<=0", 1.),
+      ("<A", 1.),
+    ] {
+      let formula = format!(r#"COUNTIF(A1:A4,"{criterion}")"#);
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, &formula),
+        Some(FormulaValue::Number(expected)),
+        "{criterion}"
+      );
+    }
   }
 
   #[test]
@@ -7250,6 +7594,16 @@ mod tests {
       ),
       Some(FormulaValue::Number(0.75))
     );
+  }
+
+  #[test]
+  fn excel_compatibility_names_require_a_catalog_entry() {
+    use crate::excel_future_function_name;
+    assert_eq!(excel_future_function_name("_xlfn.Xor"), Some("XOR"));
+    assert_eq!(excel_future_function_name("_xlfn._xlws.SORT"), Some("SORT"));
+    for name in ["XOR", "_xlfn_XOR", "_xlfn.CUSTOM", "_xlfn.XOR()"] {
+      assert_eq!(excel_future_function_name(name), None);
+    }
   }
 
   #[test]
@@ -7785,6 +8139,226 @@ mod tests {
   }
 
   #[test]
+  fn indirect_dereferences_both_arguments_and_an_empty_flag_selects_r1c1() {
+    let book = FormulaEvaluationBook {
+      cells: BTreeMap::from([
+        (
+          (SheetId(1), CellAddress { column: 0, row: 0 }),
+          FormulaValue::String(Cow::Borrowed("C1")),
+        ),
+        (
+          (SheetId(1), CellAddress { column: 1, row: 0 }),
+          FormulaValue::Boolean(true),
+        ),
+        (
+          (SheetId(1), CellAddress { column: 2, row: 0 }),
+          FormulaValue::Number(7.0),
+        ),
+      ]),
+      ..Default::default()
+    };
+    for formula in ["INDIRECT(A1,B1)", r#"INDIRECT("R1C3",B2)"#] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Number(7.0))
+      );
+    }
+  }
+
+  #[test]
+  fn logical_aggregates_include_sparse_cells_beyond_the_matrix_limit() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_cell(
+        sheet,
+        CellAddress {
+          column: 0,
+          row: 29999,
+        },
+        FormulaValue::Number(-2.0),
+      )
+      .with_cell(
+        sheet,
+        CellAddress {
+          column: 1,
+          row: 27000,
+        },
+        FormulaValue::Boolean(false),
+      )
+      .with_cell(
+        sheet,
+        CellAddress {
+          column: 2,
+          row: 22000,
+        },
+        FormulaValue::Error(FormulaErrorValue::NA),
+      )
+      .build();
+    for (text, expected) in [
+      ("XOR(A1:A30000,1)", false),
+      ("OR(A:A,FALSE)", true),
+      ("AND(B:B,TRUE)", false),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, text),
+        Some(FormulaValue::Boolean(expected)),
+        "{text}"
+      );
+    }
+    assert_eq!(
+      book.evaluate_formula_text(sheet, None, "OR(A1:C30000,TRUE)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+  }
+
+  #[test]
+  fn sparse_range_errors_follow_worksheet_row_order() {
+    let sheet = SheetId(1);
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .with_cell(
+        sheet,
+        CellAddress { column: 0, row: 0 },
+        FormulaValue::Error(FormulaErrorValue::Name),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 1, row: 2 },
+        FormulaValue::Error(FormulaErrorValue::Div0),
+      )
+      .with_cell(
+        sheet,
+        CellAddress {
+          column: 0,
+          row: 29999,
+        },
+        FormulaValue::Error(FormulaErrorValue::NA),
+      )
+      .with_cell(
+        sheet,
+        CellAddress { column: 2, row: 1 },
+        FormulaValue::Error(FormulaErrorValue::Ref),
+      )
+      .build();
+    for expr in ["OR(A2:B30000)", "AND(B30000:A2)"] {
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, expr),
+        Some(FormulaValue::Error(FormulaErrorValue::Div0)),
+        "{expr}"
+      );
+    }
+    assert_eq!(
+      book.evaluate_formula_text(sheet, None, "OR(A30000:A2)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+  }
+
+  #[test]
+  fn excel_logical_aggregates_distinguish_direct_blanks_from_references() {
+    let mut book = FormulaEvaluationBook::default();
+    book.cells.insert(
+      (SheetId(1), CellAddress { column: 0, row: 0 }),
+      FormulaValue::Number(1.0),
+    );
+    for (formula, expected) in [
+      ("AND(TRUE,)", false),
+      ("OR(B1,)", false),
+      ("AND(TRUE,B1)", true),
+      ("AND(TRUE,VLOOKUP(1,A1:B1,2,FALSE))", false),
+      ("ISBLANK(VLOOKUP(1,A1:B1,2,FALSE))", true),
+      (r#"AND(TRUE,"FALSE")"#, false),
+      (r#"AND(TRUE,"x")"#, true),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Boolean(expected)),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
+  fn excel_lookup_coerces_indices_and_searches_typed_keys() {
+    let mut book = FormulaEvaluationBook::default();
+    book.cells.insert(
+      (SheetId(1), CellAddress { column: 0, row: 0 }),
+      FormulaValue::String(Cow::Borrowed("TRUE")),
+    );
+    for (formula, expected) in [
+      (
+        r#"VLOOKUP(1,{1,3;1,4},"29.9e-1","false")"#,
+        FormulaValue::Number(3.0),
+      ),
+      (
+        r#"VLOOKUP(1,{1,3;1,4},2,"TRUE")"#,
+        FormulaValue::Number(4.0),
+      ),
+      (
+        r#"VLOOKUP(1,{1,3},2,"1")"#,
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+      (
+        r#"VLOOKUP(1,{1,3},"TRUE")"#,
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+      (
+        "VLOOKUP(1,{1,3},A1)",
+        FormulaValue::Error(FormulaErrorValue::Ref),
+      ),
+      (
+        "VLOOKUP(1,A1:B2,1E20)",
+        FormulaValue::Error(FormulaErrorValue::Ref),
+      ),
+      (
+        "HLOOKUP(1,{1;3},0.9)",
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+      (
+        r#"HLOOKUP("bl?*",{"a","Bla5";1,2},2,FALSE)"#,
+        FormulaValue::Number(2.0),
+      ),
+      ("HLOOKUP(1,{TRUE,1;3,4},2,FALSE)", FormulaValue::Number(4.0)),
+      (
+        "VLOOKUP(2,{2,0;2,1;2,2;1,3;2,4},2)",
+        FormulaValue::Number(2.0),
+      ),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(expected),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
+  fn excel_lookup_distinguishes_a_scalar_table_from_an_array() {
+    let book = FormulaEvaluationBook::default();
+    for (formula, expected) in [
+      (
+        "VLOOKUP(1,PI(),1)",
+        FormulaValue::Error(FormulaErrorValue::NA),
+      ),
+      (
+        "HLOOKUP(3,3,1,FALSE)",
+        FormulaValue::Error(FormulaErrorValue::NA),
+      ),
+      (
+        r#"VLOOKUP("A","A",1,FALSE)"#,
+        FormulaValue::Error(FormulaErrorValue::Value),
+      ),
+      ("VLOOKUP(2,{2},1)", FormulaValue::Number(2.0)),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(expected),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
   fn evaluation_book_evaluates_reference_lookup_and_text_functions() {
     let book = FormulaEvaluationBook {
       sheet_names: vec![SheetBinding {
@@ -7979,17 +8553,30 @@ mod tests {
       ]),
       ..FormulaEvaluationBook::default()
     };
-    assert_eq!(
-      vlookup_import_shape.evaluate_formula_text(
-        SheetId(1),
-        Some(CellAddress {
-          column: 6,
-          row: 1471
-        }),
-        "VLOOKUP(-1,$B$6:$H$12,4,TRUE)"
+    // Excel's first probe is B9. It skips blank keys to reach B12.
+    for (grammar, expected) in [
+      (
+        FormulaGrammar::ExcelA1,
+        FormulaValue::String(Cow::Borrowed("non-numeric")),
       ),
-      Some(FormulaValue::Error(FormulaErrorValue::NA))
-    );
+      (
+        FormulaGrammar::CalcA1,
+        FormulaValue::Error(FormulaErrorValue::NA),
+      ),
+    ] {
+      assert_eq!(
+        vlookup_import_shape.evaluate_formula_text_with_grammar(
+          SheetId(1),
+          Some(CellAddress {
+            column: 6,
+            row: 1471
+          }),
+          "VLOOKUP(-1,$B$6:$H$12,4,TRUE)",
+          grammar,
+        ),
+        Some(expected)
+      );
+    }
     let quoted_sheet_lookup = FormulaEvaluationBook {
       sheet_names: vec![
         SheetBinding {
@@ -8397,6 +8984,34 @@ mod tests {
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "COMBINA(5,2)"),
       Some(FormulaValue::Number(15.0))
+    );
+    for (formula, expected) in [
+      ("COMBINA(0,0)", 1.0),
+      ("COMBINA(-0.5,0.5)", 1.0),
+      ("COMBINA(3,7)", 36.0),
+      ("COMBINA(2.5,3.9)", 4.0),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Number(expected)),
+        "{formula}"
+      );
+    }
+    for formula in ["COMBINA(0,2)", "COMBINA(5,-0.5)", "COMBIN(3,7)"] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num)),
+        "{formula}"
+      );
+    }
+    assert_eq!(
+      book.evaluate_formula_text_with_grammar(
+        SheetId(1),
+        None,
+        "of:=COMBINA(0;0)",
+        FormulaGrammar::OpenFormula
+      ),
+      Some(FormulaValue::Number(0.0))
     );
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "ROUND(2.675,2)"),
@@ -9003,6 +9618,27 @@ mod tests {
     );
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "RRI(96,10000,-11000)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+    assert_eq!(
+      book.evaluate_formula_text(SheetId(1), None, "RRI(1,-2,3)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+    assert_eq!(
+      book.evaluate_formula_text(SheetId(1), None, "_xlfn.RRI(6,7502,)"),
+      Some(FormulaValue::Number(-1.0))
+    );
+    assert_eq!(
+      book.evaluate_formula_text(SheetId(1), None, "RRI(2,0,0)"),
+      Some(FormulaValue::Number(0.0))
+    );
+    assert_eq!(
+      book.evaluate_formula_text_with_grammar(
+        SheetId(1),
+        None,
+        "of:=RRI(96;10000;-11000)",
+        FormulaGrammar::OpenFormula
+      ),
       Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
     );
     assert_eq!(
@@ -9011,7 +9647,7 @@ mod tests {
         None,
         "PRICE(\"1999-02-15\",\"2007-11-15\",0.0575,,100,2,0)"
       ),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
     );
     assert_eq!(
       book.evaluate_formula_text(
@@ -9019,7 +9655,7 @@ mod tests {
         None,
         "YIELD(DATE(1999,2,15),DATE(2007,11,15),,95.04287,100,2,0)"
       ),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
     );
     let yield_with_default_basis = book
       .evaluate_formula_text(
@@ -9041,7 +9677,7 @@ mod tests {
         None,
         "MDURATION(\"2001-01-01\",\"2006-01-01\",0.08,,2,3)"
       ),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
     );
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "HYPGEOM.DIST(3,2,90,100,0)"),
@@ -9316,6 +9952,83 @@ mod tests {
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "OR()"),
       Some(FormulaValue::Error(FormulaErrorValue::Parameter))
+    );
+  }
+
+  #[test]
+  fn excel_width_conversion_uses_regional_settings_and_utf16_length() {
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_format_locale("zh-CN")
+      .build();
+    for (formula, expected) in [
+      (r#"DBCS("abc ABC~\ ｡ｶﾞﾊﾟｳﾞ")"#, "ａｂｃ　ＡＢＣ～＼　｡ｶﾞﾊﾟｳﾞ"),
+      (
+        r#"ASC("ａｂｃ　ＡＢＣ～＼￥。ガパヴ")"#,
+        "abc ABC~\\￥。ガパヴ",
+      ),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::String(Cow::Borrowed(expected))),
+      );
+    }
+    for name in ["ASC", "DBCS"] {
+      let formula = |n| format!(r#"{name}(REPT("a",{n})&"𠀀")"#);
+      assert!(matches!(
+        book.evaluate_formula_text(SheetId(1), None, &formula(253)),
+        Some(FormulaValue::String(_))
+      ));
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, &formula(254)),
+        Some(FormulaValue::Error(FormulaErrorValue::Value)),
+      );
+    }
+  }
+
+  #[test]
+  fn fixed_uses_the_excel_regional_format_and_argument_rules() {
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_format_locale("zh-CN")
+      .build();
+    for (formula, expected) in [
+      ("FIXED(1234.56789)", "1,234.57"),
+      ("FIXED(1234.56789,,1)", "1234.57"),
+      (r#"FIXED(1234.56789,2,"FALSE")"#, "1,234.57"),
+      ("FIXED(-0.004,2)", "0.00"),
+      ("DOLLAR(-0.004,2)", "¥-0.00"),
+      ("FIXED(1.005,2)", "1.01"),
+      ("FIXED(1.23456789012345,20)", "1.23456789012345000000"),
+      ("FIXED(15,-1.9)", "20"),
+      ("FIXED(123,-300)", "0"),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::String(Cow::Borrowed(expected))),
+        "{formula}"
+      );
+    }
+    for formula in [
+      r#"FIXED("bad")"#,
+      r#"FIXED(1,"bad")"#,
+      r#"FIXED(1,2,"0")"#,
+      "FIXED(1,128)",
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Value)),
+        "{formula}"
+      );
+    }
+    assert_eq!(
+      book.evaluate_formula_text(SheetId(1), None, "FIXED(1,2,1/0)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Div0))
+    );
+    let german = FormulaEvaluationBookBuilder::new()
+      .with_format_locale("de-DE")
+      .build();
+    assert_eq!(
+      german.evaluate_formula_text(SheetId(1), None, "FIXED(1234.56789)"),
+      Some(FormulaValue::String(Cow::Borrowed("1.234,57")))
     );
   }
 
@@ -10545,6 +11258,38 @@ mod tests {
   }
 
   #[test]
+  fn excel_numeric_aggregates_report_scalar_errors_before_collection_errors() {
+    use FormulaErrorValue::{Div0, NA, Ref, Value};
+    let book = FormulaEvaluationBookBuilder::new()
+      .with_cell(
+        SheetId(1),
+        CellAddress::parse_a1("A1").unwrap(),
+        FormulaValue::Error(Ref),
+      )
+      .with_cell(
+        SheetId(1),
+        CellAddress::parse_a1("B1").unwrap(),
+        FormulaValue::Error(Div0),
+      )
+      .build();
+    for (formula, expected) in [
+      ("SUM(A1,B1)", Ref),
+      ("SUM(A1,-B1)", Div0),
+      ("SUM(A1:B1,-B1,NA())", Div0),
+      ("AVERAGE(A1,\"bad\",NA())", Value),
+      ("MIN(A1,{#N/A})", Ref),
+      ("MAX({#N/A},-B1)", Div0),
+      ("PRODUCT(A1,B1,NA())", NA),
+    ] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Error(expected)),
+        "{formula}"
+      );
+    }
+  }
+
+  #[test]
   fn evaluation_book_offset_scalarizes_reference_arguments_like_excel() {
     let book = FormulaEvaluationBookBuilder::new()
       .with_cell(
@@ -10680,15 +11425,131 @@ mod tests {
   }
 
   #[test]
-  fn evaluation_book_chisq_right_tail_inverse_rejects_zero_probability() {
+  fn excel_binomial_quantiles_exclude_probability_endpoints() {
     let book = FormulaEvaluationBookBuilder::new().build();
-
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for formula in [
+      "CRITBINOM(29,A1,0.57)",
+      "BINOM.INV(0,0,0.6)",
+      "CRITBINOM(1,1,0.5)",
+      "CRITBINOM(1,0.2,0)",
+      "BINOM.INV(10,0.75,1)",
+      "CRITBINOM(-0.1,0.1,0.1)",
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num)),
+        "{formula}"
+      );
+    }
     assert_eq!(
-      book.evaluate_formula_text(SheetId(1), None, "CHISQ.INV.RT(0,1)"),
-      Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
+      eval("CRITBINOM(A1,0.265419,0.986734)"),
+      Some(FormulaValue::Number(0.0))
     );
     assert_eq!(
-      book.evaluate_formula_text(SheetId(1), None, "LEGACY.CHIINV(0,5)"),
+      eval("CRITBINOM(43.771172,0.365856,0.964238)"),
+      Some(FormulaValue::Number(21.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(1,0.5,0.5)"),
+      Some(FormulaValue::Number(1.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(2,0.5,0.25)"),
+      Some(FormulaValue::Number(1.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(2,0.5,0.249999)"),
+      Some(FormulaValue::Number(0.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(2,0.5,0.75)"),
+      Some(FormulaValue::Number(1.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(2000,0.5,0.5)"),
+      Some(FormulaValue::Number(1000.0))
+    );
+    assert_eq!(
+      eval("CRITBINOM(2000,0.5,0.999)"),
+      Some(FormulaValue::Number(1069.0))
+    );
+    assert_eq!(
+      eval("BINOM.INV(50000,0.25,0.1)"),
+      Some(FormulaValue::Number(12376.0))
+    );
+  }
+
+  #[test]
+  fn z_test_keeps_small_normal_tails() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for formula in ["ZTEST({1,2,3,4},-7.5,2)", "Z.TEST({1,2,3,4},-7.5,2)"] {
+      let Some(FormulaValue::Number(tail)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!((tail / 7.619853024160475e-24 - 1.0).abs() < 1e-12);
+    }
+    assert_eq!(
+      eval("ZTEST({1,2,3,4},-35.5,2)"),
+      Some(FormulaValue::Number(0.0))
+    );
+    assert_eq!(
+      eval("ZTEST(A1:A2,0,1)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+    for (formula, expected) in [
+      ("ZTEST({1,2},0,0)", FormulaErrorValue::Num),
+      ("Z.TEST({1,2},0,B1)", FormulaErrorValue::Num),
+      ("Z.TEST({1,2},NA())", FormulaErrorValue::NA),
+      ("Z.TEST({1,2},0,NA())", FormulaErrorValue::NA),
+      (r#"Z.TEST({1,2},0,"x")"#, FormulaErrorValue::Value),
+      ("Z.TEST({1,#DIV/0!,2},0)", FormulaErrorValue::Div0),
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(expected)),
+        "{formula}"
+      );
+    }
+    assert_eq!(
+      eval(r#"Z.TEST({1,"abc",TRUE,2},1)"#),
+      eval("Z.TEST({1,2},1)")
+    );
+  }
+
+  #[test]
+  fn chi_square_inverse_preserves_domain_and_operand_errors() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for formula in [
+      "CHISQ.INV.RT(0,1)",
+      "CHIINV(,2)",
+      "CHIINV(A1,B1)",
+      "CHIINV(0.25,0.9)",
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num)),
+        "{formula}"
+      );
+    }
+    assert_eq!(eval("CHIINV(1,2)"), Some(FormulaValue::Number(0.0)));
+    assert_eq!(
+      eval("CHIINV(NA(),2)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+    assert_eq!(
+      eval("CHIINV(0.795099,17.636402)"),
+      eval("CHISQ.INV.RT(0.795099,17)")
+    );
+    assert_eq!(
+      book.evaluate_formula_text_with_grammar(
+        SheetId(1),
+        None,
+        "LEGACY.CHIINV(0;5)",
+        FormulaGrammar::OpenFormula
+      ),
       Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
     );
   }
@@ -10835,6 +11696,91 @@ mod tests {
         "{formula}"
       );
     }
+  }
+
+  #[test]
+  fn excel_database_criteria_preserve_value_types_and_prefixes() {
+    let sheet = SheetId(1);
+    let string = |text| FormulaValue::String(Cow::Borrowed(text));
+    let mut book = FormulaEvaluationBookBuilder::new()
+      .with_sheet(sheet, "Sheet1")
+      .build();
+    for (row, value) in [
+      (0, string("Flag")),
+      (1, string("TRUE")),
+      (2, FormulaValue::Boolean(true)),
+      (3, string("")),
+      (5, string("A~")),
+    ] {
+      book
+        .cells
+        .insert((sheet, CellAddress { row, column: 0 }), value);
+    }
+    for row in 0..=5 {
+      book.cells.insert(
+        (sheet, CellAddress { row, column: 1 }),
+        if row == 0 {
+          string("Id")
+        } else {
+          FormulaValue::Number(f64::from(row))
+        },
+      );
+    }
+    book
+      .cells
+      .insert((sheet, CellAddress { row: 0, column: 3 }), string("Flag"));
+    for (criterion, expected) in [("tru", 1.), ("=TRUE", 2.), ("=", 4.), ("=A~", 5.)] {
+      book.cells.insert(
+        (sheet, CellAddress { row: 1, column: 3 }),
+        string(criterion),
+      );
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, "DGET(A1:B6,2,D1:D2)"),
+        Some(FormulaValue::Number(expected)),
+        "{criterion}"
+      );
+    }
+    book
+      .cells
+      .insert((sheet, CellAddress { row: 1, column: 3 }), string(""));
+    assert_eq!(
+      book.evaluate_formula_text(sheet, None, "DCOUNT(A1:B6,2,D1:D2)"),
+      Some(FormulaValue::Number(3.))
+    );
+  }
+
+  #[test]
+  fn excel_database_calculated_criteria_bind_headers_and_move_relative_rows() {
+    let mut book = database_field_test_book();
+    let sheet = SheetId(1);
+    let address = CellAddress { row: 13, column: 4 };
+    book.cells.insert(
+      (sheet, address),
+      FormulaValue::Error(FormulaErrorValue::Name),
+    );
+    for (predicate, expected) in [
+      ("Age=4", "name4"),
+      ("B2=$B$3", "name2"),
+      ("Children*2=6", "name2"),
+    ] {
+      book.formulas.insert(
+        (sheet, address),
+        FormulaText {
+          text: Cow::Borrowed(predicate),
+          kind: FormulaKind::Normal,
+          reference: None,
+        },
+      );
+      assert_eq!(
+        book.evaluate_formula_text(sheet, None, "DGET(A1:C7,1,E13:E14)"),
+        Some(FormulaValue::String(Cow::Borrowed(expected))),
+        "{predicate}"
+      );
+    }
+    assert_eq!(
+      book.cell_value(sheet, address),
+      FormulaValue::Error(FormulaErrorValue::Name)
+    );
   }
 
   #[test]
@@ -11155,6 +12101,289 @@ mod tests {
     assert_eq!(
       book.evaluate_formula_text(SheetId(1), None, "SUM(COUNTIFS(A1:F1,{\"foo\",\"bar\"}))",),
       Some(FormulaValue::Number(4.0))
+    );
+  }
+
+  #[test]
+  fn excel_weeknum_uses_the_workbook_calendar_and_sunday_by_default() {
+    for (system, formula, expected) in [
+      (DateSystem::Date1900, "WEEKNUM(39516)", 11.0),
+      (DateSystem::Date1900, "WEEKNUM(39516,)", 11.0),
+      (DateSystem::Date1900, "WEEKNUM(39516,2)", 10.0),
+      (DateSystem::Date1900, "WEEKNUM(0)", 0.0),
+      (DateSystem::Date1900, "WEEKNUM(1,21)", 52.0),
+      (DateSystem::Date1900, "WEEKNUM(60,11)", 10.0),
+      (DateSystem::Date1900, "WEEKNUM(366,2)", 54.0),
+      (DateSystem::Date1904, "WEEKNUM(0)", 1.0),
+      (DateSystem::Date1904, "WEEKNUM(0,21)", 53.0),
+    ] {
+      let book = FormulaEvaluationBookBuilder::new()
+        .with_date_system(system)
+        .build();
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Number(expected)),
+        "{system:?} {formula}"
+      );
+    }
+    let book = FormulaEvaluationBookBuilder::new().build();
+    for formula in ["WEEKNUM(-1)", "WEEKNUM(2958466)", "WEEKNUM(39516,-1)"] {
+      assert_eq!(
+        book.evaluate_formula_text(SheetId(1), None, formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num))
+      );
+    }
+  }
+
+  #[test]
+  fn excel_discount_securities_use_the_full_year_fraction() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      (
+        "INTRATE(38294,41834,2776.28,6478.98,1)",
+        0.13761610029002824,
+      ),
+      ("INTRATE(37909,42668,2035.81,6266.5,1)", 0.15951111244854807),
+      ("INTRATE(0,43421,3321.98,9838.64,0)", 0.016501264408990742),
+    ] {
+      let Some(FormulaValue::Number(value)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (value - expected).abs() < 1e-14,
+        "{formula} returned {value}"
+      );
+    }
+    assert_eq!(
+      eval("RECEIVED(40179,40544,100,2,3)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+    assert_eq!(
+      eval("INTRATE(40179,40544,,100,3)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+  }
+
+  #[test]
+  fn treasury_bills_use_actual_days_and_switch_after_half_a_year() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      ("TBILLEQ(40000,40182,0.05)", 0.052009119407238534),
+      ("TBILLEQ(40000,40183,0.05)", 0.0520128354682795),
+      ("TBILLEQ(39448,39814,0.05)", 0.05285727770682813),
+      ("TBILLPRICE(60,426,0.05)", 94.91666666666667),
+      ("TBILLPRICE(45351,45717,0.05)", 94.91666666666667),
+      ("TBILLPRICE(38114,38365,0.05)", 96.51388888888889),
+      ("TBILLYIELD(40000,40180,120)", -1.0 / 3.0),
+    ] {
+      let Some(FormulaValue::Number(actual)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (actual - expected).abs() < 1e-13,
+        "{formula} returned {actual}"
+      );
+    }
+    for formula in [
+      "TBILLEQ(40000,40366,0.05)",
+      "TBILLPRICE(44985,45351,0.05)",
+      "TBILLPRICE(1,1,1)",
+      "TBILLYIELD(1,2,0)",
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num))
+      );
+    }
+    assert_eq!(
+      eval("TBILLPRICE(1,61,)"),
+      Some(FormulaValue::Error(FormulaErrorValue::NA))
+    );
+  }
+
+  #[test]
+  fn bond_price_and_yield_apply_excel_settlement_conventions() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      ("PRICE(39503,43064,0,0.066,100,2,3)", 53.10087492888316),
+      ("PRICE(39507,39691,0.0615,0.02,100,1,2)", 102.00140655370963),
+      (
+        "YIELD(39507,39691,0.0615,97.8,100,1,2)",
+        0.10436521074838535,
+      ),
+      ("YIELD(39503,43064,0,105,100,2,3)", -0.004998916517219171),
+    ] {
+      let Some(FormulaValue::Number(actual)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (actual - expected).abs() < 1e-10,
+        "{formula} returned {actual}"
+      );
+    }
+    assert_eq!(
+      eval("PRICE(-1,39691,0.0615,0.02,100,1,2)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+  }
+
+  #[test]
+  fn odd_redemption_counts_forward_and_accepts_zero_interest() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      (
+        "ODDLPRICE(39484,39615,39369,0,0.0405,100,2,0)",
+        98.5585807564371,
+      ),
+      (
+        "ODDLYIELD(39507,39691,39478,0.0375,99.875,100,4,1)",
+        0.03989774745269459,
+      ),
+      (
+        "ODDLPRICE(39872,39933,39507,0.0375,0.0405,100,1,0)",
+        99.92519245095605,
+      ),
+      (
+        "ODDLPRICE(39904,40025,39507,0.0375,0.0405,100,4,0)",
+        99.83507619244793,
+      ),
+    ] {
+      let Some(FormulaValue::Number(value)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (value - expected).abs() < 1e-12,
+        "{formula} returned {value}"
+      );
+    }
+    assert_eq!(
+      eval("ODDLPRICE(39485,39614,0,0.0375,0.0405,100,2,0)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+  }
+
+  #[test]
+  fn modified_duration_retains_the_printed_significant_digits() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    for (formula, expected) in [
+      (
+        "MDURATION(37325,42853,0.9847573094238711,0.313960702198788,1,2)",
+        "2.39811201966473e0",
+      ),
+      (
+        "MDURATION(40077,40746,0.507269177681701,0.7401364317664251,2,0)",
+        "9.04750130607958e-1",
+      ),
+    ] {
+      let Some(FormulaValue::Number(value)) = book.evaluate_formula_text(SheetId(1), None, formula)
+      else {
+        panic!("{formula}")
+      };
+      assert_eq!(format!("{value:.14e}"), expected, "{formula}");
+    }
+  }
+
+  #[test]
+  fn duration_discounts_from_the_current_coupon_period() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      (
+        "DURATION(39222,43856,0.4772,0.4262,1,1)",
+        2.9905971084690663,
+      ),
+      ("DURATION(37325,42853,0.9848,0.314,1,2)", 3.15070737015283),
+      ("MDURATION(37325,42853,0.9848,0.314,1,2)", 2.397798607422245),
+      ("DURATION(39508,39691,0,0,2,4)", 0.4944444444444444),
+      ("MDURATION(41732,42777,0.05,0.08,2)", 2.5669522631724973),
+    ] {
+      let Some(FormulaValue::Number(value)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (value - expected).abs() < 1e-12,
+        "{formula} returned {value}"
+      );
+    }
+    assert_eq!(
+      eval("DURATION(0,40703,0,0,2,0)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Num))
+    );
+  }
+
+  #[test]
+  fn accrual_counts_coupon_periods_from_the_first_interest_date() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      ("ACCRINT(40088,40181,40873,1,360,2,2)", 779.0),
+      ("ACCRINT(40088,40181,40873,1,360,2,2,FALSE)", 785.0),
+      ("ACCRINT(39507,39721,39951,1,360,4,0)", 439.0),
+      ("ACCRINT(38824,38558,38832,1,360,4,1)", 7.912087912087912),
+      ("ACCRINT(39508,39691,39692,1,360,2,4)", 179.0110497237569),
+      ("ACCRINTM(39625,40337,1,360,1)", 701.6058394160584),
+    ] {
+      let Some(FormulaValue::Number(value)) = eval(formula) else {
+        panic!("{formula}")
+      };
+      assert!(
+        (value - expected).abs() < 1e-9,
+        "{formula} returned {value}"
+      );
+    }
+    for formula in [
+      "ACCRINT(40000,0,40500,1,360,2)",
+      "ACCRINT(1,39691,40125,1,360,2)",
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num))
+      );
+    }
+  }
+
+  #[test]
+  fn excel_toolpak_recalculation_uses_worksheet_errors_and_period_boundaries() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);
+    for (formula, expected) in [
+      ("COUPDAYBS(0,40782,2)", 0.0),
+      ("COUPDAYBS(45,40654,1,0)", 44.0),
+      ("COUPDAYBS(45,40654,1,1)", 45.0),
+      ("COUPDAYSNC(0,40782,2,0)", 57.0),
+      ("COUPPCD(0,40654,1,0)", 0.0),
+      ("AMORDEGRC(12420,39508,39608,356,4,0.19,3)", 1326.0),
+      ("AMORDEGRC(12420,39508,39608,356,5,0.19,3)", 1326.0),
+      ("AMORDEGRC(12064,39573,39782,285,5,0.14,4)", 604.0),
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Number(expected)),
+        "{formula}"
+      );
+    }
+    let Some(FormulaValue::Number(price)) = eval("PRICEDISC(0,39598,0.0534,100,0)") else {
+      panic!("expected a price");
+    };
+    assert!((price + 478.945).abs() < 1e-10);
+    for formula in [
+      "IMAGINARY(\"invalid\")",
+      "COUPNUM(0,40782,2,0)",
+      "COUPDAYBS(-1,40782,2)",
+    ] {
+      assert_eq!(
+        eval(formula),
+        Some(FormulaValue::Error(FormulaErrorValue::Num)),
+        "{formula}"
+      );
+    }
+    assert_eq!(
+      eval("IMAGINARY(TRUE)"),
+      Some(FormulaValue::Error(FormulaErrorValue::Value))
     );
   }
 

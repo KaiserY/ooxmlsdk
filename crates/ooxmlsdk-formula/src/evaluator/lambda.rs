@@ -15,7 +15,7 @@ pub(crate) struct LambdaClosure<'doc> {
 }
 
 // Bound interpreter recursion independently of Excel's operand-stack limit.
-const MAX_CALL_DEPTH: usize = 32;
+pub(super) const MAX_CALL_DEPTH: usize = 32;
 
 fn error<'doc>(value: FormulaErrorValue) -> EvalOperand<'doc> {
   EvalOperand::Value(FormulaValue::Error(value))

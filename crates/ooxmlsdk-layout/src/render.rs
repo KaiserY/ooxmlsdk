@@ -6,4 +6,6 @@ pub mod diagram;
 pub mod emf_wmf;
 pub mod jpeg_islow;
 pub mod math;
+#[doc(hidden)]
+pub mod png;
 pub(crate) mod symbol;

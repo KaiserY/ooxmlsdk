@@ -20,7 +20,15 @@ const MAX_FORMULA_RECALCULATION_PASSES: usize = 12;
 const FORMULA_ZERO_TOLERANCE: f64 = 1.0e-12;
 
 #[derive(Clone, Debug)]
+pub(super) struct CachedSheet {
+  pub link_index: usize,
+  pub name: String,
+  pub cells: Vec<(FormulaAddress, FormulaValue<'static>)>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct FormulaContext {
+  pub(super) cached_sheets: Vec<CachedSheet>,
   pub(super) recorded_random_values: Option<Arc<ooxmlsdk_formula::RecordedRandomValues>>,
   pub(super) local_cube: Option<Arc<ooxmlsdk_formula::LocalCube>>,
   pub(super) workbook_location: Option<String>,
@@ -72,6 +80,7 @@ impl FormulaContext {
     Self {
       date_system,
       workbook_location: None,
+      cached_sheets: Vec::new(),
       today_serial,
       now_serial,
       ui_language: ui_language.map(str::to_owned),
@@ -562,6 +571,37 @@ pub(crate) struct RelativeFormulaEvaluationContext {
 }
 
 impl RelativeFormulaEvaluationContext {
+  pub(super) fn local_precedents(
+    &self,
+    index: usize,
+    cell: CellAddress,
+    formula: String,
+  ) -> Vec<CellRange> {
+    use ooxmlsdk_formula::FormulaDependency;
+    let id = self.sheet_id(index);
+    let parsed = ooxmlsdk_formula::parse_formula_text(id, formula);
+    self
+      .book
+      .scalar_precedents(id, formula_address(cell), &parsed)
+      .into_iter()
+      .filter_map(|dependency| match dependency {
+        FormulaDependency::Cell { sheet, address } if sheet == id => {
+          let at = calc_cell_address(address);
+          Some(CellRange::new(at, at))
+        }
+        FormulaDependency::Range(range)
+          if range.sheet == id && range.sheet_name.is_none() && range.end_sheet_name.is_none() =>
+        {
+          Some(CellRange::new(
+            calc_cell_address(range.range.start),
+            calc_cell_address(range.range.end),
+          ))
+        }
+        _ => None,
+      })
+      .collect()
+  }
+
   pub(crate) fn from_import(
     sheets: &[CalcSheet],
     defined_names: &DefinedNamesCatalog,
@@ -1225,7 +1265,7 @@ fn formula_evaluation_book_from_calc_book(
   book: &FormulaBook,
   context: &FormulaContext,
 ) -> ooxmlsdk_formula::FormulaEvaluationBook<'static> {
-  ooxmlsdk_formula::FormulaEvaluationBook {
+  let mut result = ooxmlsdk_formula::FormulaEvaluationBook {
     date_system: context.date_system,
     recorded_random_values: context.recorded_random_values.clone(),
     local_cube: context.local_cube.clone(),
@@ -1326,7 +1366,31 @@ fn formula_evaluation_book_from_calc_book(
       .collect(),
     pivot_reports: book.pivot_reports.clone(),
     ..ooxmlsdk_formula::FormulaEvaluationBook::default()
+  };
+  if !context.cached_sheets.is_empty() {
+    let start = book
+      .sheet_workbook_indices
+      .iter()
+      .max()
+      .copied()
+      .unwrap_or_default()
+      + 1;
+    for (offset, sheet) in context.cached_sheets.iter().enumerate() {
+      let id = formula_sheet_id(start + offset);
+      result
+        .external_sheet_ids
+        .entry(sheet.link_index)
+        .or_default()
+        .insert(sheet.name.to_ascii_uppercase(), id);
+      result.cells.extend(
+        sheet
+          .cells
+          .iter()
+          .map(|(address, value)| ((id, *address), value.clone())),
+      );
+    }
   }
+  result
 }
 
 fn formula_row_states(
@@ -1424,9 +1488,7 @@ fn calc_value_from_formula_value(
     ooxmlsdk_formula::FormulaValue::Number(value) => Value::Number(value),
     ooxmlsdk_formula::FormulaValue::String(value) => Value::Text(value.into_owned()),
     ooxmlsdk_formula::FormulaValue::Boolean(value) => Value::Bool(value),
-    ooxmlsdk_formula::FormulaValue::Error(value) => {
-      Value::Error(calc_error_text(value).to_string())
-    }
+    ooxmlsdk_formula::FormulaValue::Error(value) => Value::Error(value.literal().to_string()),
     ooxmlsdk_formula::FormulaValue::Blank => Value::Blank,
     ooxmlsdk_formula::FormulaValue::Matrix(rows) => Value::Matrix(
       rows
@@ -1444,7 +1506,11 @@ fn calc_value_from_formula_value(
     }
     ooxmlsdk_formula::FormulaValue::RefList(references) => match references.as_slice() {
       [reference] => calc_value_from_formula_reference(book, reference),
-      _ => Value::Error(calc_error_text(ooxmlsdk_formula::FormulaErrorValue::Value).to_string()),
+      _ => Value::Error(
+        ooxmlsdk_formula::FormulaErrorValue::Value
+          .literal()
+          .to_string(),
+      ),
     },
   }
 }
@@ -1531,7 +1597,7 @@ fn formula_value_truthy(
   }
 }
 
-fn formula_error_value(value: &str) -> ooxmlsdk_formula::FormulaErrorValue {
+pub(super) fn formula_error_value(value: &str) -> ooxmlsdk_formula::FormulaErrorValue {
   match value {
     "#NULL!" => ooxmlsdk_formula::FormulaErrorValue::Null,
     "#DIV/0!" => ooxmlsdk_formula::FormulaErrorValue::Div0,
@@ -1543,48 +1609,9 @@ fn formula_error_value(value: &str) -> ooxmlsdk_formula::FormulaErrorValue {
     "#GETTING_DATA" => ooxmlsdk_formula::FormulaErrorValue::GettingData,
     "#SPILL!" => ooxmlsdk_formula::FormulaErrorValue::Spill,
     "#CALC!" => ooxmlsdk_formula::FormulaErrorValue::Calc,
+    "#BLOCKED!" => ooxmlsdk_formula::FormulaErrorValue::Blocked,
     "Err:502" => ooxmlsdk_formula::FormulaErrorValue::IllegalArgument,
     _ => ooxmlsdk_formula::FormulaErrorValue::Error,
-  }
-}
-
-fn calc_error_text(value: ooxmlsdk_formula::FormulaErrorValue) -> &'static str {
-  match value {
-    ooxmlsdk_formula::FormulaErrorValue::Null => "#NULL!",
-    ooxmlsdk_formula::FormulaErrorValue::Div0 => "#DIV/0!",
-    ooxmlsdk_formula::FormulaErrorValue::Value => "#VALUE!",
-    ooxmlsdk_formula::FormulaErrorValue::Ref => "#REF!",
-    ooxmlsdk_formula::FormulaErrorValue::Name => "#NAME?",
-    ooxmlsdk_formula::FormulaErrorValue::Num => "#NUM!",
-    ooxmlsdk_formula::FormulaErrorValue::NA => "#N/A",
-    ooxmlsdk_formula::FormulaErrorValue::GettingData => "#GETTING_DATA",
-    ooxmlsdk_formula::FormulaErrorValue::Spill => "#SPILL!",
-    ooxmlsdk_formula::FormulaErrorValue::Calc => "#CALC!",
-    ooxmlsdk_formula::FormulaErrorValue::Error => "#ERROR!",
-    ooxmlsdk_formula::FormulaErrorValue::NotImplemented => "#N/IMPL!",
-    ooxmlsdk_formula::FormulaErrorValue::CircularReference => "#CIRC!",
-    ooxmlsdk_formula::FormulaErrorValue::IllegalChar => "Err:501",
-    ooxmlsdk_formula::FormulaErrorValue::IllegalArgument => "Err:502",
-    ooxmlsdk_formula::FormulaErrorValue::IllegalParameter => "Err:504",
-    ooxmlsdk_formula::FormulaErrorValue::Pair => "Err:507",
-    ooxmlsdk_formula::FormulaErrorValue::PairExpected => "Err:508",
-    ooxmlsdk_formula::FormulaErrorValue::OperatorExpected => "Err:509",
-    ooxmlsdk_formula::FormulaErrorValue::VariableExpected => "Err:510",
-    ooxmlsdk_formula::FormulaErrorValue::Parameter => "Err:511",
-    ooxmlsdk_formula::FormulaErrorValue::CodeOverflow => "Err:512",
-    ooxmlsdk_formula::FormulaErrorValue::StringOverflow => "Err:513",
-    ooxmlsdk_formula::FormulaErrorValue::StackOverflow => "Err:514",
-    ooxmlsdk_formula::FormulaErrorValue::InvalidVariable => "Err:516",
-    ooxmlsdk_formula::FormulaErrorValue::InvalidOpcode => "Err:517",
-    ooxmlsdk_formula::FormulaErrorValue::InvalidStackValue => "Err:518",
-    ooxmlsdk_formula::FormulaErrorValue::InvalidToken => "Err:520",
-    ooxmlsdk_formula::FormulaErrorValue::NoConvergence => "Err:523",
-    ooxmlsdk_formula::FormulaErrorValue::NoAddin => "Err:530",
-    ooxmlsdk_formula::FormulaErrorValue::NoMacro => "Err:531",
-    ooxmlsdk_formula::FormulaErrorValue::NestedArray => "Err:533",
-    ooxmlsdk_formula::FormulaErrorValue::MatrixSize => "Err:538",
-    ooxmlsdk_formula::FormulaErrorValue::BadArrayContent => "Err:539",
-    ooxmlsdk_formula::FormulaErrorValue::LinkFormulaNeedingCheck => "Err:540",
   }
 }
 

@@ -10,7 +10,8 @@ use super::{
   resolve_function_name,
 };
 use crate::calc::combinatorics::{
-  combination_count, gcd_number, lcm_number, permutation_count, permutation_with_repetition_count,
+  combination_count, excel_combina, gcd_number, lcm_number, permutation_count,
+  permutation_with_repetition_count,
 };
 use crate::calc::complex::{
   FormulaComplex, binary_suffix, format_complex_number as format_formula_complex_number,
@@ -18,24 +19,25 @@ use crate::calc::complex::{
 };
 use crate::calc::datetime::{
   basis_o_datetime_text, date_from_serial_with_system, date_serial, date_serial_with_system,
-  date_to_days, days360_with_system as date_days360, is_leap_year,
+  date_to_days, days360_with_system as date_days360, is_displayable_calendar_day, is_leap_year,
   is_valid_libreoffice_gregorian_date, iso_weeknum_from_serial_with_system, last_day_of_month,
   normalized_date_components, weekday_index_from_serial, weeks_in_year_from_serial_with_system,
   weeks_mode_one_index, yearfrac as date_yearfrac,
 };
 use crate::calc::financial::{
-  OddPeriodArgs, finance_accrint, finance_accrintm, finance_coupdaybs, finance_coupdays,
-  finance_coupdaysnc, finance_coupncd, finance_coupnum, finance_couppcd, finance_disc,
-  finance_duration, finance_intrate, finance_price, finance_pricedisc, finance_pricemat,
-  finance_received, finance_tbilleq, finance_tbillprice, finance_tbillyield, finance_yield,
-  finance_yielddisc, financial_amordegrc, financial_amorlinc, financial_db, financial_ddb,
-  financial_fv, financial_ipmt, financial_irr, financial_mirr, financial_nper, financial_oddlprice,
-  financial_oddlyield, financial_pmt, financial_rate, financial_vdb, financial_xirr,
-  financial_xnpv,
+  Bond, OddPeriodArgs, TbillKind, excel_accrual, excel_amordegrc, excel_duration, excel_irr,
+  excel_odd_last, excel_present_value, finance_accrint, finance_accrintm, finance_coupdaybs,
+  finance_coupdays, finance_coupdaysnc, finance_coupncd, finance_coupnum, finance_couppcd,
+  finance_disc, finance_duration, finance_intrate, finance_price, finance_pricedisc,
+  finance_pricemat, finance_received, finance_yield, finance_yielddisc, financial_amordegrc,
+  financial_amorlinc, financial_db, financial_ddb, financial_fv, financial_ipmt, financial_irr,
+  financial_mirr, financial_nper, financial_oddlprice, financial_oddlyield, financial_pmt,
+  financial_rate, financial_vdb, financial_xirr, financial_xnpv,
 };
 use crate::calc::matrix::{determinant, lup_decompose, lup_solve, matrix_multiply};
 use crate::calc::number_format::{
-  FormulaNumberDisplay, FormulaTextFormat, format_number_picture, format_text_date_time,
+  FormulaNumberDisplay, FormulaTextFormat, NumberSeparators, excel_fixed_magnitude,
+  format_number_picture, format_text_date_time, spreadsheet_format_locale,
 };
 use crate::calc::numeric::{
   CeilingFloorKind, KahanSum, NumericError, approx_ceil, approx_floor, ceiling_excel_legacy,
@@ -61,14 +63,14 @@ use crate::calc::statistics::{
   rank_value, skewness, trim_mean, variance_slice,
 };
 use crate::calc::text::{
-  baht_text, clean_formula_text, full_width_like_jis, half_width_like_asc, leftb, legacy_char_text,
-  legacy_text_code, office_boolean_text, proper_formula_text, rightb, roman_text_libreoffice,
-  rot13_formula_text, text_byte_len, trim_formula_text,
+  baht_text, chinese_character_width, clean_formula_text, full_width_like_jis, half_width_like_asc,
+  leftb, legacy_char_text, legacy_text_code, office_boolean_text, proper_formula_text, rightb,
+  roman_text_libreoffice, rot13_formula_text, text_byte_len, trim_formula_text,
 };
 use crate::calc::units::convert_unit;
 use crate::evaluator::{
   DatabaseFunction, DatePart, EvalArg, IfsAggregate, TimePart, column_index_to_name, compare_text,
-  display_text_from_value, error_text_value, rtl_cos, rtl_sin, rtl_tan, timevalue,
+  display_text_from_value, rtl_cos, rtl_sin, rtl_tan, timevalue,
 };
 use crate::model::{XLSX_MAX_COLUMN_ZERO_BASED, XLSX_MAX_ROW_ZERO_BASED};
 use crate::program::{FormulaNodeKind, FormulaReference};
@@ -426,11 +428,8 @@ fn evaluate_function_reader<'doc>(
     }
     FormulaFunctionId::Clean if args.len() == 1 => evaluate_clean_reader(evaluator, args),
     FormulaFunctionId::Rept if args.len() == 2 => evaluate_rept_reader(evaluator, args),
-    FormulaFunctionId::Asc if args.len() == 1 => {
-      evaluate_text_transform_reader(evaluator, args, half_width_like_asc)
-    }
-    FormulaFunctionId::Jis if args.len() == 1 => {
-      evaluate_text_transform_reader(evaluator, args, full_width_like_jis)
+    FormulaFunctionId::Asc | FormulaFunctionId::Jis if args.len() == 1 => {
+      evaluate_width_reader(evaluator, args, function == FormulaFunctionId::Jis)
     }
     FormulaFunctionId::Bahttext if args.len() == 1 => evaluate_bahttext_reader(evaluator, args),
     FormulaFunctionId::Roman if (1..=2).contains(&args.len()) => {
@@ -1087,8 +1086,10 @@ fn evaluate_function_reader<'doc>(
     | FormulaFunctionId::FloorDotPrecise => Some(FormulaValue::Error(FormulaErrorValue::Value)),
     FormulaFunctionId::Date if args.len() == 3 => evaluate_date_reader(evaluator, args),
     FormulaFunctionId::Datevalue if args.len() == 1 => {
-      let value = evaluator.date_value_from_text(&evaluator.text(&args.first_value()?));
+      let value = evaluator.date_time_from_text(&evaluator.text(&args.first_value()?));
       Some(match value {
+        // Only DATEVALUE drops the time. TEXT can reformat a time string.
+        FormulaValue::Number(serial) => FormulaValue::Number(serial.floor()),
         FormulaValue::Error(FormulaErrorValue::IllegalArgument) => {
           FormulaValue::Error(FormulaErrorValue::Value)
         }
@@ -1138,7 +1139,9 @@ fn evaluate_function_reader<'doc>(
     }
     FormulaFunctionId::Days360 => Some(FormulaValue::Error(FormulaErrorValue::Value)),
     FormulaFunctionId::Weeks if args.len() == 3 => evaluate_weeks_reader(evaluator, args),
-    FormulaFunctionId::Weeknum if args.len() == 2 => evaluate_weeknum_reader(evaluator, args),
+    FormulaFunctionId::Weeknum if matches!(args.len(), 1 | 2) => {
+      evaluate_weeknum_reader(evaluator, args)
+    }
     FormulaFunctionId::Months if args.len() == 3 => {
       evaluate_months_years_reader(evaluator, args, false)
     }
@@ -1582,26 +1585,26 @@ fn evaluate_function_reader<'doc>(
     FormulaFunctionId::Xirr if (2..=3).contains(&args.len()) => {
       evaluate_xirr_reader(evaluator, args)
     }
-    FormulaFunctionId::Coupdaybs if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Coupdaybs if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Daybs)
     }
-    FormulaFunctionId::Coupdays if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Coupdays if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Days)
     }
-    FormulaFunctionId::Coupdaysnc if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Coupdaysnc if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Daysnc)
     }
-    FormulaFunctionId::Coupncd if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Coupncd if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Ncd)
     }
-    FormulaFunctionId::Coupnum if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Coupnum if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Num)
     }
-    FormulaFunctionId::Couppcd if (4..=5).contains(&args.len()) => {
+    FormulaFunctionId::Couppcd if (3..=4).contains(&args.len()) => {
       evaluate_coupon_reader(evaluator, args, CouponKind::Pcd)
     }
     FormulaFunctionId::Price if (6..=7).contains(&args.len()) => {
-      evaluate_price_reader(evaluator, args)
+      evaluate_bond_reader(evaluator, args, true)
     }
     FormulaFunctionId::Pricedisc if (4..=5).contains(&args.len()) => {
       evaluate_discount_security_reader(evaluator, args, DiscountSecurityKind::Price)
@@ -1621,7 +1624,7 @@ fn evaluate_function_reader<'doc>(
     FormulaFunctionId::Intrate if (4..=5).contains(&args.len()) => {
       evaluate_discount_security_reader(evaluator, args, DiscountSecurityKind::Intrate)
     }
-    FormulaFunctionId::Accrint if (6..=7).contains(&args.len()) => {
+    FormulaFunctionId::Accrint if (6..=8).contains(&args.len()) => {
       evaluate_accrint_reader(evaluator, args, false)
     }
     FormulaFunctionId::Accrintm if (4..=5).contains(&args.len()) => {
@@ -1648,11 +1651,15 @@ fn evaluate_function_reader<'doc>(
     FormulaFunctionId::Amorlinc if (6..=7).contains(&args.len()) => {
       evaluate_amor_reader(evaluator, args, false)
     }
-    FormulaFunctionId::Mduration if (5..=6).contains(&args.len()) => {
-      evaluate_mduration_reader(evaluator, args)
+    FormulaFunctionId::Duration | FormulaFunctionId::Mduration if (5..=6).contains(&args.len()) => {
+      evaluate_duration_reader(
+        evaluator,
+        args,
+        matches!(function, FormulaFunctionId::Mduration),
+      )
     }
     FormulaFunctionId::Yield if (6..=7).contains(&args.len()) => {
-      evaluate_yield_reader(evaluator, args)
+      evaluate_bond_reader(evaluator, args, false)
     }
     FormulaFunctionId::Yield => Some(FormulaValue::Error(FormulaErrorValue::Value)),
     FormulaFunctionId::Rand | FormulaFunctionId::Randbetween => {
@@ -1758,15 +1765,21 @@ fn scalar_number_arg_or_value<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   index: usize,
 ) -> Option<std::result::Result<f64, FormulaErrorValue>> {
-  let value = evaluator.scalar_binary_operand(args.value(index)?);
-  Some(match value {
+  Some(scalar_number_or_value(evaluator, args.value(index)?))
+}
+
+fn scalar_number_or_value<'doc>(
+  evaluator: &EvalContext<'_, 'doc>,
+  value: FormulaValue<'doc>,
+) -> std::result::Result<f64, FormulaErrorValue> {
+  match evaluator.scalar_binary_operand(value) {
     FormulaValue::Error(error) => Err(error),
     value => match evaluator.number(&value) {
       Some(value) if value.is_finite() => Ok(value),
       Some(_) => Err(FormulaErrorValue::Num),
       None => Err(FormulaErrorValue::Value),
     },
-  })
+  }
 }
 
 fn evaluate_rawsubtract_reader<'doc>(
@@ -2031,6 +2044,7 @@ fn evaluate_error_type_value<'doc>(
     FormulaErrorValue::Name => 5.0,
     FormulaErrorValue::Num => 6.0,
     FormulaErrorValue::NA => 7.0,
+    FormulaErrorValue::Blocked => 11.0,
     FormulaErrorValue::GettingData
     | FormulaErrorValue::Spill
     | FormulaErrorValue::Calc
@@ -2107,7 +2121,7 @@ fn evaluate_error_type_raw_reader<'doc>(
       return Some(FormulaValue::Error(FormulaErrorValue::PairExpected));
     }
     FormulaErrorValue::Spill => 541.0,
-    FormulaErrorValue::Calc => 515.0,
+    FormulaErrorValue::Blocked | FormulaErrorValue::Calc => 515.0,
     FormulaErrorValue::Error => 515.0,
     FormulaErrorValue::NotImplemented => 517.0,
     FormulaErrorValue::CircularReference => 522.0,
@@ -2186,6 +2200,45 @@ fn evaluate_fixed_reader<'doc>(
   if !evaluator.array_context && is_multicell_scalar_argument_value(&value_arg) {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   }
+  if evaluator.grammar.is_excel() {
+    let value = match scalar_number_or_value(evaluator, value_arg) {
+      Ok(number) => number,
+      Err(error) => return Some(FormulaValue::Error(error)),
+    };
+    let digits = if args.len() < 2 || args.is_missing(1) {
+      2.0
+    } else {
+      match scalar_number_arg_or_value(evaluator, args, 1)? {
+        Ok(number) => number,
+        Err(error) => return Some(FormulaValue::Error(error)),
+      }
+    };
+    let Some((negative, magnitude)) = excel_fixed_magnitude(value, digits) else {
+      return Some(FormulaValue::Error(FormulaErrorValue::Value));
+    };
+    let no_commas = if args.len() == 3 && !args.is_missing(2) {
+      match logical_scalar_boolean(evaluator, args.value(2)?) {
+        Ok(result) => result.unwrap_or(false),
+        Err(error) => return Some(FormulaValue::Error(error)),
+      }
+    } else {
+      false
+    };
+    // A value rounded to zero loses its sign in FIXED. DOLLAR retains
+    // the sign for the same number of fractional places.
+    let sign = if negative && magnitude.bytes().any(|ch| matches!(ch, b'1'..=b'9')) {
+      "-"
+    } else {
+      ""
+    };
+    let locale = evaluator
+      .book
+      .format_locale
+      .as_deref()
+      .and_then(spreadsheet_format_locale);
+    let text = NumberSeparators::for_locale(locale).format(sign, &magnitude, !no_commas);
+    return Some(FormulaValue::String(Cow::Owned(text)));
+  }
   let Some(value) = evaluator
     .number(&value_arg)
     .or_else(|| crate::parser::grouped_formula_number(&evaluator.text(&value_arg)))
@@ -2212,7 +2265,10 @@ fn evaluate_fixed_reader<'doc>(
   Some(FormulaValue::String(Cow::Owned(if no_commas {
     text
   } else {
-    add_group_separators(&text)
+    let (prefix, magnitude) = text
+      .strip_prefix('-')
+      .map_or(("", text.as_str()), |body| ("-", body));
+    NumberSeparators::default().format(prefix, magnitude, true)
   })))
 }
 
@@ -2222,26 +2278,6 @@ fn is_multicell_scalar_argument_value(value: &FormulaValue<'_>) -> bool {
     FormulaValue::Matrix(rows) => rows.len() != 1 || rows.first().is_some_and(|row| row.len() != 1),
     FormulaValue::RefList(ranges) => ranges.len() != 1 || ranges[0].range.cell_count_hint() != 1,
     _ => false,
-  }
-}
-
-fn add_group_separators(value: &str) -> String {
-  let (sign, body) = value
-    .strip_prefix('-')
-    .map_or(("", value), |body| ("-", body));
-  let (integer, fraction) = body.split_once('.').unwrap_or((body, ""));
-  let mut grouped = String::new();
-  for (index, ch) in integer.chars().rev().enumerate() {
-    if index != 0 && index.is_multiple_of(3) {
-      grouped.push(',');
-    }
-    grouped.push(ch);
-  }
-  let integer = grouped.chars().rev().collect::<String>();
-  if fraction.is_empty() {
-    format!("{sign}{integer}")
-  } else {
-    format!("{sign}{integer}.{fraction}")
   }
 }
 
@@ -2680,9 +2716,7 @@ fn evaluate_trim_reader<'doc>(
             .into_iter()
             .map(|value| match value {
               FormulaValue::Error(error) => FormulaValue::Error(error),
-              value => FormulaValue::String(Cow::Owned(trim_formula_text(
-                &display_text_from_value(&value),
-              ))),
+              value => FormulaValue::String(Cow::Owned(trim_formula_text(&evaluator.text(&value)))),
             })
             .collect()
         })
@@ -2715,9 +2749,7 @@ fn evaluate_clean_reader<'doc>(
           row
             .into_iter()
             .map(|value| {
-              FormulaValue::String(Cow::Owned(clean_formula_text(&display_text_from_value(
-                &value,
-              ))))
+              FormulaValue::String(Cow::Owned(clean_formula_text(&evaluator.text(&value))))
             })
             .collect()
         })
@@ -2732,22 +2764,41 @@ fn evaluate_clean_reader<'doc>(
   ))))
 }
 
-fn evaluate_text_transform_reader<'doc>(
+fn evaluate_width_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
-  transform: fn(&str) -> String,
+  wide: bool,
 ) -> Option<FormulaValue<'doc>> {
   let value = args.value(0)?;
+  let excel = evaluator.grammar.is_excel();
+  let chinese = excel
+    && evaluator
+      .book
+      .format_locale
+      .as_deref()
+      .and_then(spreadsheet_format_locale)
+      .is_some_and(|locale| locale.id.language.as_str() == "zh");
+  let transform = |text: &str| {
+    // The native width functions accept at most 255 UTF-16 code units.
+    if excel && text.encode_utf16().nth(255).is_some() {
+      return FormulaValue::Error(FormulaErrorValue::Value);
+    }
+    FormulaValue::String(Cow::Owned(if chinese {
+      chinese_character_width(text, wide)
+    } else if wide {
+      full_width_like_jis(text)
+    } else {
+      half_width_like_asc(text)
+    }))
+  };
   if evaluator.array_context && is_matrix_argument(&value) {
-    return map_text_unary_value(evaluator, value, |text| {
-      FormulaValue::String(Cow::Owned(transform(text)))
-    });
+    return map_text_unary_value(evaluator, value, transform);
   }
   let text = match strict_text_arg(evaluator, value) {
     Ok(text) => text,
     Err(error) => return Some(FormulaValue::Error(error)),
   };
-  Some(FormulaValue::String(Cow::Owned(transform(&text))))
+  Some(transform(&text))
 }
 
 fn evaluate_rept_reader<'doc>(
@@ -5272,9 +5323,7 @@ fn sort_value_order(
     }
     (FormulaValue::Boolean(left), FormulaValue::Boolean(right)) => left.cmp(right),
     (FormulaValue::Blank, FormulaValue::Blank) => std::cmp::Ordering::Equal,
-    (FormulaValue::Error(left), FormulaValue::Error(right)) => {
-      error_text_value(*left).cmp(error_text_value(*right))
-    }
+    (FormulaValue::Error(left), FormulaValue::Error(right)) => left.literal().cmp(right.literal()),
     (left, right) => sort_value_rank(left).cmp(&sort_value_rank(right)),
   }
 }
@@ -5664,7 +5713,12 @@ fn evaluate_weeknum_reader<'doc>(
   let Some(serial) = evaluator.date_number_from_value(&args.value(0)?) else {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   };
-  let mode = if args.is_missing(1) {
+  let serial = serial.floor() as i32;
+  let system = evaluator.book.date_system;
+  if !is_displayable_calendar_day(i64::from(serial), system) {
+    return Some(FormulaValue::Error(FormulaErrorValue::Num));
+  }
+  let mode = if args.len() == 1 || args.is_missing(1) {
     1
   } else {
     match scalar_number_arg_or_value(evaluator, args, 1)? {
@@ -5672,8 +5726,14 @@ fn evaluate_weeknum_reader<'doc>(
       Err(error) => return Some(FormulaValue::Error(error)),
     }
   };
-  if mode == 21 || mode == 150 {
-    return iso_weeknum_from_serial_with_system(serial.floor() as i32, evaluator.book.date_system)
+  if mode == 21 || (mode == 150 && !evaluator.grammar.is_excel()) {
+    // ISO week boundaries follow the continuous weekday sequence even
+    // before Excel's fictitious 1900-02-29.
+    let calendar = match system {
+      DateSystem::Date1900 => DateSystem::Date1900Strict,
+      _ => system,
+    };
+    return iso_weeknum_from_serial_with_system(serial, calendar)
       .map(|value| FormulaValue::Number(value as f64))
       .or(Some(FormulaValue::Error(FormulaErrorValue::Value)));
   }
@@ -5681,16 +5741,24 @@ fn evaluate_weeknum_reader<'doc>(
     1 => 6,
     2 => 0,
     11..=17 => mode - 11,
-    _ => return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument)),
+    _ => {
+      return Some(FormulaValue::Error(numeric_domain_error(
+        evaluator.grammar,
+        FormulaErrorValue::IllegalArgument,
+      )));
+    }
   };
-  let (year, _, _) =
-    date_from_serial_with_system(serial.floor() as i32, evaluator.book.date_system)?;
-  let year_start_serial = date_serial_with_system(year, 1, 1, evaluator.book.date_system)? as i32;
-  let year_start_days = date_to_days(year, 1, 1)?;
-  let first_day_in_year = (year_start_days - 1).rem_euclid(7) as i32;
+  let (year_start_serial, first_day_in_year) = if system == DateSystem::Date1900 && serial <= 366 {
+    // WEEKNUM counts serial 1 as Sunday and serial 0 as day zero of January.
+    (1, 6)
+  } else {
+    let (year, _, _) = date_from_serial_with_system(serial, system)?;
+    let start = date_serial_with_system(year, 1, 1, system)? as i32;
+    (start, (date_to_days(year, 1, 1)? - 1).rem_euclid(7) as i32)
+  };
   let offset = (first_day_in_year - first_day).rem_euclid(7);
   Some(FormulaValue::Number(
-    ((serial.floor() as i32 - year_start_serial + offset) / 7 + 1) as f64,
+    ((serial - year_start_serial + offset).div_euclid(7) + 1) as f64,
   ))
 }
 
@@ -6531,13 +6599,13 @@ fn evaluate_indirect_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
-  let value = args.value(0)?;
+  let value = evaluator.scalar_value(args.value(0)?);
   if let FormulaValue::Error(error) = value {
     return Some(FormulaValue::Error(error));
   }
   let text = evaluator.text(&value);
   let use_a1 = if args.len() == 2 {
-    let value = args.value(1)?;
+    let value = evaluator.scalar_value(args.value(1)?);
     if let FormulaValue::Error(error) = value {
       return Some(FormulaValue::Error(error));
     }
@@ -6612,6 +6680,7 @@ fn evaluate_indirect_reader<'doc>(
 
 fn indirect_a1_flag(value: &FormulaValue<'_>) -> Option<bool> {
   match value {
+    FormulaValue::Blank => Some(false),
     FormulaValue::Boolean(value) => Some(*value),
     FormulaValue::Number(value) => Some(*value != 0.0),
     FormulaValue::String(value) if value.eq_ignore_ascii_case("TRUE") => Some(true),
@@ -7000,15 +7069,63 @@ fn evaluate_vlookup_reader<'doc>(
 ) -> Option<FormulaValue<'doc>> {
   let lookup = args.value(0)?;
   let table = args.value(1)?;
-  let index = evaluator.number(&args.value(2)?)?.floor();
-  if index < 1.0 {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+  let excel = evaluator.grammar.is_excel();
+  // Excel distinguishes a scalar table argument from a one-element array.
+  // A number (including coercible text) gives #N/A before index validation.
+  if excel {
+    if !evaluator.array_context
+      && let FormulaValue::Error(error) = evaluator.scalar_value(lookup.clone())
+    {
+      return Some(FormulaValue::Error(error));
+    }
+    match &table {
+      FormulaValue::Error(_) => return Some(table),
+      FormulaValue::Number(_) | FormulaValue::Boolean(_) | FormulaValue::String(_) => {
+        return Some(FormulaValue::Error(if evaluator.number(&table).is_some() {
+          FormulaErrorValue::NA
+        } else {
+          FormulaErrorValue::Value
+        }));
+      }
+      _ => {}
+    }
   }
   let sorted = if args.len() == 4 {
-    evaluator.truthy(&args.value(3)?)
+    let range_lookup = args.value(3)?;
+    if excel {
+      match evaluator.logical_argument(&range_lookup) {
+        Ok(value) => value,
+        Err(error) => return Some(FormulaValue::Error(error)),
+      }
+    } else {
+      evaluator.truthy(&range_lookup)
+    }
   } else {
     true
   };
+  let index_arg = args.value(2)?;
+  let index = match evaluator.number(&index_arg) {
+    Some(index) => index.floor(),
+    None if !excel => return None,
+    // Excel reports an unconvertible index obtained from a cell as
+    // #REF!, but a literal expression keeps its own error or #VALUE!.
+    None => {
+      return Some(match index_arg {
+        FormulaValue::Reference(_) | FormulaValue::RefList(_) => {
+          FormulaValue::Error(FormulaErrorValue::Ref)
+        }
+        FormulaValue::Error(_) => index_arg,
+        _ => FormulaValue::Error(FormulaErrorValue::Value),
+      });
+    }
+  };
+  if index < 1.0 || index.is_nan() {
+    return Some(FormulaValue::Error(if excel {
+      FormulaErrorValue::Value
+    } else {
+      FormulaErrorValue::IllegalArgument
+    }));
+  }
   if horizontal {
     Some(evaluator.evaluate_hlookup_value(
       evaluator.scalar_value(lookup),
@@ -7408,7 +7525,11 @@ fn evaluate_bessel_reader<'doc>(
   if order < 0.0 || order > i32::MAX as f64 {
     return Some(FormulaValue::Error(FormulaErrorValue::Num));
   }
-  let value = bessel(kind, x, order as i32);
+  let order = order as i32;
+  let value = match kind {
+    BesselKind::J => crate::calc::special::excel_bessel_j(x, order),
+    _ => bessel(kind, x, order),
+  };
   Some(if value.is_finite() {
     FormulaValue::Number(value)
   } else {
@@ -7526,17 +7647,27 @@ fn evaluate_combin_reader<'doc>(
   if let FormulaValue::Error(error) = chosen_arg {
     return Some(FormulaValue::Error(error));
   }
-  let Some(count) = evaluator.number(&count_arg).map(approx_floor) else {
+  let Some(count) = evaluator.number(&count_arg) else {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   };
-  let Some(chosen) = evaluator.number(&chosen_arg).map(approx_floor) else {
+  let Some(chosen) = evaluator.number(&chosen_arg) else {
     return Some(FormulaValue::Error(FormulaErrorValue::Value));
   };
   let invalid_error = match evaluator.grammar {
     FormulaGrammar::CalcA1 | FormulaGrammar::OpenFormula => FormulaErrorValue::IllegalArgument,
     FormulaGrammar::ExcelA1 | FormulaGrammar::ExcelR1C1 => FormulaErrorValue::Num,
   };
-  combination_count(count, chosen, repetition, log_gamma)
+  let result = if repetition && evaluator.grammar.is_excel() {
+    excel_combina(count, chosen, log_gamma)
+  } else {
+    combination_count(
+      approx_floor(count),
+      approx_floor(chosen),
+      repetition,
+      log_gamma,
+    )
+  };
+  result
     .map(FormulaValue::Number)
     .or(Some(FormulaValue::Error(invalid_error)))
 }
@@ -7901,32 +8032,29 @@ fn evaluate_chisq_inv_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   right_tail: bool,
 ) -> Option<FormulaValue<'doc>> {
-  let p_value = args.value(0)?;
-  let df_value = args.value(1)?;
-  if evaluator.array_context && (is_matrix_argument(&p_value) || is_matrix_argument(&df_value)) {
-    let p_matrix = evaluator.matrix_values(&p_value);
-    let df_matrix = evaluator.matrix_values(&df_value);
-    let rows = p_matrix.len().max(df_matrix.len());
-    let columns = p_matrix
-      .first()
-      .map(Vec::len)
-      .unwrap_or(1)
-      .max(df_matrix.first().map(Vec::len).unwrap_or(1));
-    let mut result = Vec::with_capacity(rows);
-    for row in 0..rows {
-      let mut result_row = Vec::with_capacity(columns);
-      for column in 0..columns {
-        let p = evaluator.number(matrix_item(&p_matrix, row, column)?)?;
-        let df = approx_floor(evaluator.number(matrix_item(&df_matrix, row, column)?)?);
-        result_row.push(chisq_inv_value(p, df, right_tail));
-      }
-      result.push(result_row);
+  let domain_error = numeric_domain_error(evaluator.grammar, FormulaErrorValue::IllegalArgument);
+  evaluate_numeric_args_reader(evaluator, args, FormulaErrorValue::Value, |values| {
+    let p = values[0];
+    let df = approx_floor(values[1]);
+    if df < 1.0
+      || (right_tail && (p <= 0.0 || p > 1.0))
+      || (!right_tail && !(0.0..1.0).contains(&p))
+    {
+      return FormulaValue::Error(domain_error);
     }
-    return Some(FormulaValue::Matrix(result));
-  }
-  let p = evaluator.number(&p_value)?;
-  let df = approx_floor(evaluator.number(&df_value)?);
-  Some(chisq_inv_value(p, df, right_tail))
+    if (right_tail && p == 1.0) || (!right_tail && p == 0.0) {
+      return FormulaValue::Number(0.0);
+    }
+    let distribution = if right_tail {
+      lo_chi_dist
+    } else {
+      lo_chisq_dist_cdf
+    };
+    match lo_iterate_inverse(|x| p - distribution(x, df), df * 0.5, df) {
+      Ok(value) => finite_number_or_num(value),
+      Err(error) => FormulaValue::Error(special_error_value(error)),
+    }
+  })
 }
 
 fn evaluate_chisq_test_reader<'doc>(
@@ -8274,17 +8402,28 @@ fn evaluate_z_test_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
-  let values = evaluator.value_numbers(&args.value(0)?);
+  let sample = args.value(0)?;
+  let values = if evaluator.grammar.is_excel() {
+    match excel_sample_numbers(evaluator, sample) {
+      Ok(values) if values.is_empty() => return Some(FormulaValue::Error(FormulaErrorValue::NA)),
+      Ok(values) => values,
+      Err(error) => return Some(FormulaValue::Error(error)),
+    }
+  } else {
+    evaluator.value_numbers(&sample)
+  };
   if values.len() <= 1 {
     return Some(FormulaValue::Error(FormulaErrorValue::Div0));
   }
-  let x = evaluator.number(&args.value(1)?)?;
-  let sigma = if let Some(value) = args.raw_arg(2).and_then(|_| args.value(2)) {
-    let sigma = evaluator.number(&value)?;
-    if sigma <= 0.0 {
-      return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+  let x = match scalar_number_arg_or_value(evaluator, args, 1)? {
+    Ok(value) => value,
+    Err(error) => return Some(FormulaValue::Error(error)),
+  };
+  let sigma = if args.len() == 3 {
+    match scalar_number_arg_or_value(evaluator, args, 2)? {
+      Ok(value) => value,
+      Err(error) => return Some(FormulaValue::Error(error)),
     }
-    sigma
   } else {
     let variance = variance_slice(&values, true).unwrap_or(0.0);
     if variance == 0.0 {
@@ -8293,11 +8432,23 @@ fn evaluate_z_test_reader<'doc>(
     variance.sqrt()
   };
   if sigma <= 0.0 {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+    return Some(FormulaValue::Error(numeric_domain_error(
+      evaluator.grammar,
+      FormulaErrorValue::IllegalArgument,
+    )));
   }
   let mean = mean_number_slice(&values);
   let z = (mean - x) / (sigma / (values.len() as f64).sqrt());
-  Some(FormulaValue::Number(0.5 - lo_gauss(z)))
+  // Use the opposite tail directly. Subtracting the integral from 0.5
+  // loses the probability entirely for z greater than about eight.
+  let probability = lo_integral_phi(-z);
+  Some(finite_number_or_num(
+    if evaluator.grammar.is_excel() && probability.is_subnormal() {
+      0.0
+    } else {
+      probability
+    },
+  ))
 }
 
 fn evaluate_frequency_reader<'doc>(
@@ -8317,7 +8468,7 @@ fn evaluate_frequency_reader<'doc>(
     args.array_value(0)?
   };
   let data = if excel {
-    match excel_frequency_data(evaluator, data) {
+    match excel_sample_numbers(evaluator, data) {
       Ok(numbers) => numbers,
       Err(error) => return Some(FormulaValue::Error(error)),
     }
@@ -8345,13 +8496,12 @@ fn evaluate_frequency_reader<'doc>(
     .or(Some(FormulaValue::Error(FormulaErrorValue::Value)))
 }
 
-fn excel_frequency_data<'doc>(
+fn excel_sample_numbers<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   data: FormulaValue<'doc>,
 ) -> Result<Vec<f64>, FormulaErrorValue> {
-  // Excel ignores logical and text entries in the counted data and
-  // propagates a data error. Its bins accept logical cutoffs and ignore
-  // errors, so keep the two argument conversions distinct.
+  // Excel ignores text and logical entries in a sample and propagates
+  // errors. FREQUENCY bins have separate coercion rules.
   let mut numbers = Vec::new();
   match data {
     FormulaValue::Reference(range) => {
@@ -8728,9 +8878,11 @@ fn evaluate_numeric_args_reader<'doc>(
   if evaluator.array_context && arg_values.iter().any(is_matrix_argument) {
     return map_numeric_array_values(evaluator, &arg_values, invalid_error, op);
   }
-  let mut values = Vec::with_capacity(args.len());
-  for index in 0..args.len() {
-    match scalar_number_arg_or_value(evaluator, args, index)? {
+  // Reuse the arguments inspected above. Re-reading a volatile expression
+  // would consume another draw before converting the first one.
+  let mut values = Vec::with_capacity(arg_values.len());
+  for value in arg_values {
+    match scalar_number_or_value(evaluator, value) {
       Ok(value) => values.push(value),
       Err(error) => return Some(FormulaValue::Error(error)),
     }
@@ -8948,24 +9100,53 @@ fn evaluate_binom_inv_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
   evaluate_numeric_args_reader(evaluator, args, FormulaErrorValue::Value, |values| {
-    binom_inv_value(values[0], values[1], values[2])
+    binom_inv_value(values[0], values[1], values[2], evaluator.grammar)
   })
 }
 
-fn binom_inv_value<'doc>(n: f64, p: f64, alpha: f64) -> FormulaValue<'doc> {
+fn binom_inv_value<'doc>(
+  n: f64,
+  p: f64,
+  alpha: f64,
+  grammar: FormulaGrammar,
+) -> FormulaValue<'doc> {
+  // Excel accepts zero trials but excludes both endpoints for each
+  // probability. A blank cell in either probability slot coerces to zero.
   let n = approx_floor(n);
-  if n < 0.0 || !(0.0..=1.0).contains(&alpha) || !(0.0..=1.0).contains(&p) {
-    return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
+  let valid_probability = |x| {
+    if grammar.is_excel() {
+      x > 0.0 && x < 1.0
+    } else {
+      (0.0..=1.0).contains(&x)
+    }
+  };
+  if n < 0.0 || !valid_probability(alpha) || !valid_probability(p) {
+    return FormulaValue::Error(numeric_domain_error(
+      grammar,
+      FormulaErrorValue::IllegalArgument,
+    ));
   }
-  if alpha == 0.0 {
+  if n == 0.0 || alpha == 0.0 || p == 0.0 {
     return FormulaValue::Number(0.0);
   }
-  if alpha == 1.0 {
-    return FormulaValue::Number(if p == 0.0 { 0.0 } else { n });
+  if alpha == 1.0 || p == 1.0 {
+    return FormulaValue::Number(n);
   }
   let q = (0.5 - p) + 0.5;
+  // Excel tests the probability of no successes strictly. At that
+  // first jump the inverse returns one. Later CDF jumps are inclusive.
+  if grammar.is_excel() {
+    let zero = (n * (-p).ln_1p()).exp();
+    if alpha <= zero {
+      return FormulaValue::Number(if alpha == zero { 1.0 } else { 0.0 });
+    }
+  }
+  let mut factor = p.max(q).powf(n);
+  // If both ends underflow, recurrence cannot recover from zero.
+  if factor <= f64::MIN_POSITIVE || n > f64::from(u32::MAX) {
+    return binom_quantile_from_beta(n, p, q, alpha);
+  }
   if q > p {
-    let mut factor = q.powf(n);
     let mut sum = factor;
     for i in 0..n as u32 {
       if sum >= alpha {
@@ -8976,7 +9157,6 @@ fn binom_inv_value<'doc>(n: f64, p: f64, alpha: f64) -> FormulaValue<'doc> {
     }
     FormulaValue::Number(n)
   } else {
-    let mut factor = p.powf(n);
     let mut sum = 1.0 - factor;
     for i in 0..n as u32 {
       if sum < alpha {
@@ -8987,6 +9167,33 @@ fn binom_inv_value<'doc>(n: f64, p: f64, alpha: f64) -> FormulaValue<'doc> {
     }
     FormulaValue::Number(0.0)
   }
+}
+
+// Bisect the regularized beta CDF used by BINOM.DIST. Compare the
+// smaller tail directly to avoid subtracting near-unit probabilities.
+fn binom_quantile_from_beta<'doc>(n: f64, p: f64, q: f64, alpha: f64) -> FormulaValue<'doc> {
+  if n >= u64::MAX as f64 {
+    return FormulaValue::Error(FormulaErrorValue::Num);
+  }
+  let (mut low, mut high) = (0u64, n as u64);
+  while low < high {
+    let k = low + (high - low) / 2;
+    let a = n - k as f64;
+    let b = k as f64 + 1.0;
+    let below = if p == 0.5 && a == b {
+      alpha > 0.5
+    } else if alpha <= 0.5 {
+      lo_beta_dist(q, a, b) < alpha
+    } else {
+      lo_beta_dist(p, b, a) > 1.0 - alpha
+    };
+    if below {
+      low = k + 1;
+    } else {
+      high = k;
+    }
+  }
+  FormulaValue::Number(low as f64)
 }
 
 fn evaluate_chisq_dist_reader<'doc>(
@@ -9524,6 +9731,19 @@ fn evaluate_npv_reader<'doc>(
   if rate == -1.0 {
     return Some(FormulaValue::Error(FormulaErrorValue::Div0));
   }
+  if evaluator.grammar.is_excel() {
+    let mut flows = args.value_numbers(1)?;
+    for index in 2..args.len() {
+      flows.extend(args.value_numbers(index)?);
+    }
+    let growth = 1. + rate;
+    let value = excel_present_value(&flows, growth) / growth;
+    return Some(if value.is_finite() {
+      FormulaValue::Number(value)
+    } else {
+      FormulaValue::Error(FormulaErrorValue::Num)
+    });
+  }
   let mut total = KahanSum::default();
   let mut period = 1.0;
   for index in 1..args.len() {
@@ -9888,8 +10108,38 @@ fn evaluate_coupon_reader<'doc>(
   let maturity = finance_date_arg(evaluator, args, 1)?;
   let frequency = finance_i32_arg(evaluator, args, 2)?;
   let basis = optional_number(evaluator, args, 3, 0.0)?.floor() as i32;
-  if settle >= maturity || !matches!(frequency, 1 | 2 | 4) || !(0..=4).contains(&basis) {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+  let excel = evaluator.grammar.is_excel();
+  if settle >= maturity
+    || !matches!(frequency, 1 | 2 | 4)
+    || !(0..=4).contains(&basis)
+    || excel
+      && (settle < 0
+        || !is_displayable_calendar_day(i64::from(maturity), evaluator.book.date_system))
+  {
+    return Some(FormulaValue::Error(financial_invalid_error(evaluator)));
+  }
+  // When the preceding coupon predates the calendar, Excel counts elapsed
+  // days from serial zero. The next payment still follows the maturity date.
+  if excel && settle < 366 && finance_couppcd(settle, maturity, frequency, basis)? < 0 {
+    let value = match kind {
+      CouponKind::Num => return Some(FormulaValue::Error(FormulaErrorValue::Num)),
+      CouponKind::Pcd => 0.0,
+      CouponKind::Daybs | CouponKind::Daysnc => {
+        let (from, to) = if matches!(kind, CouponKind::Daybs) {
+          (0, settle)
+        } else {
+          (settle, finance_coupncd(settle, maturity, frequency, basis)?)
+        };
+        if matches!(basis, 0 | 4) {
+          (date_yearfrac(from, to, basis)? * 360.0).round()
+        } else {
+          f64::from(to - from)
+        }
+      }
+      CouponKind::Days => finance_coupdays(settle, maturity, frequency, basis)?,
+      CouponKind::Ncd => f64::from(finance_coupncd(settle, maturity, frequency, basis)?),
+    };
+    return Some(FormulaValue::Number(value));
   }
   let value = match kind {
     CouponKind::Daybs => finance_coupdaybs(settle, maturity, frequency, basis)?,
@@ -9998,6 +10248,7 @@ enum FinancialArrayArgKind {
   Date,
   Integer,
   Number,
+  Method,
 }
 
 fn financial_array_arg<'doc>(
@@ -10063,6 +10314,9 @@ fn map_financial_array_values<'doc>(
               .map(f64::from),
             FinancialArrayArgKind::Integer => evaluator.number(value).map(|value| value.floor()),
             FinancialArrayArgKind::Number => evaluator.number(value),
+            FinancialArrayArgKind::Method => {
+              boolean_method_argument(evaluator, value).map(f64::from)
+            }
           },
         };
         match number {
@@ -10103,89 +10357,59 @@ fn evaluate_discount_security_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   kind: DiscountSecurityKind,
 ) -> Option<FormulaValue<'doc>> {
-  let invalid_error = financial_invalid_error(evaluator);
-  if evaluator.array_context {
-    let values = [
-      financial_array_arg(args, 0, None)?,
-      financial_array_arg(args, 1, None)?,
-      financial_array_arg(args, 2, None)?,
-      financial_array_arg(args, 3, None)?,
-      financial_array_arg(args, 4, Some(FormulaValue::Number(0.0)))?,
-    ];
-    if values.iter().any(is_matrix_argument) {
-      return map_financial_array_values(
-        evaluator,
-        &values,
-        &[
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Integer,
-        ],
-        invalid_error,
-        |values| {
-          let settle = values[0] as i32;
-          let maturity = values[1] as i32;
-          let basis = values[4] as i32;
-          if !(0..=4).contains(&basis) {
-            return None;
-          }
-          match kind {
-            DiscountSecurityKind::Discount => {
-              finance_disc(settle, maturity, values[2], values[3], basis)
-            }
-            DiscountSecurityKind::Intrate => {
-              finance_intrate(settle, maturity, values[2], values[3], basis)
-            }
-            DiscountSecurityKind::Price => {
-              finance_pricedisc(settle, maturity, values[2], values[3], basis)
-            }
-            DiscountSecurityKind::Received => {
-              finance_received(settle, maturity, values[2], values[3], basis)
-            }
-            DiscountSecurityKind::Yield => {
-              finance_yielddisc(settle, maturity, values[2], values[3], basis)
-            }
-          }
-        },
-      );
-    }
+  use FinancialArrayArgKind::{Date, Integer, Number};
+  let excel = evaluator.grammar.is_excel();
+  if excel && (0..4).any(|index| args.is_missing(index)) {
+    return Some(FormulaValue::Error(FormulaErrorValue::NA));
   }
-  let settle = match financial_date_arg_strict(evaluator, args, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let maturity = match financial_date_arg_strict(evaluator, args, 1, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let first = match financial_number_arg_strict(evaluator, args, 2, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let second = match financial_number_arg_strict(evaluator, args, 3, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let basis = match optional_financial_i32_arg_strict(evaluator, args, 4, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  if !(0..=4).contains(&basis) {
-    return Some(FormulaValue::Error(invalid_error));
-  }
-  let result = match kind {
-    DiscountSecurityKind::Discount => finance_disc(settle, maturity, first, second, basis),
-    DiscountSecurityKind::Intrate => finance_intrate(settle, maturity, first, second, basis),
-    DiscountSecurityKind::Price => finance_pricedisc(settle, maturity, first, second, basis),
-    DiscountSecurityKind::Received => finance_received(settle, maturity, first, second, basis),
-    DiscountSecurityKind::Yield => finance_yielddisc(settle, maturity, first, second, basis),
-  };
-  result
-    .filter(|value| value.is_finite())
-    .map(FormulaValue::Number)
-    .or(Some(FormulaValue::Error(invalid_error)))
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [
+      (Date, None),
+      (Date, None),
+      (Number, None),
+      (Number, None),
+      (Integer, Some(0.0)),
+    ],
+    |values| {
+      let mut settle = values[0] as i32;
+      let mut maturity = values[1] as i32;
+      let first = values[2];
+      let second = values[3];
+      let basis = values[4] as i32;
+      if !(0..=4).contains(&basis) || settle >= maturity || first <= 0.0 || second <= 0.0 {
+        return None;
+      }
+      if excel {
+        let system = evaluator.book.date_system;
+        settle = excel_finance_serial(settle, system)?;
+        maturity = excel_finance_serial(maturity, system)?;
+        // Excel uses YEARFRAC for all five functions. In particular,
+        // actual/actual can span several years of different lengths.
+        let years = date_yearfrac(settle, maturity, basis)?;
+        return match kind {
+          DiscountSecurityKind::Discount => Some((1.0 - first / second) / years),
+          DiscountSecurityKind::Intrate | DiscountSecurityKind::Yield => {
+            Some((second / first - 1.0) / years)
+          }
+          DiscountSecurityKind::Price => Some(second * (1.0 - first * years)),
+          DiscountSecurityKind::Received => {
+            let factor = 1.0 - second * years;
+            (factor > 0.0).then(|| first / factor)
+          }
+        };
+      }
+      let calc = match kind {
+        DiscountSecurityKind::Discount => finance_disc,
+        DiscountSecurityKind::Intrate => finance_intrate,
+        DiscountSecurityKind::Price => finance_pricedisc,
+        DiscountSecurityKind::Received => finance_received,
+        DiscountSecurityKind::Yield => finance_yielddisc,
+      };
+      calc(settle, maturity, first, second, basis)
+    },
+  )
 }
 
 fn evaluate_pricemat_reader<'doc>(
@@ -10265,135 +10489,130 @@ fn evaluate_pricemat_reader<'doc>(
     .or(Some(FormulaValue::Error(invalid_error)))
 }
 
+fn excel_finance_serial(day: i32, system: DateSystem) -> Option<i32> {
+  if !is_displayable_calendar_day(i64::from(day), system) {
+    return None;
+  }
+  match system {
+    DateSystem::Date1904 => day.checked_add(1462),
+    DateSystem::Date1900Strict if day < 61 => day.checked_sub(1),
+    _ => Some(day),
+  }
+}
+
+fn evaluate_financial_arguments<'doc, const N: usize>(
+  evaluator: &EvalContext<'_, 'doc>,
+  args: FunctionArgReader<'_, '_, 'doc>,
+  parameters: [(FinancialArrayArgKind, Option<f64>); N],
+  calculate: impl Fn(&[f64]) -> Option<f64> + Copy,
+) -> Option<FormulaValue<'doc>> {
+  use FinancialArrayArgKind::{Date, Integer, Method, Number};
+  let invalid_error = financial_invalid_error(evaluator);
+  if evaluator.array_context {
+    let values = (0..N)
+      .map(|i| financial_array_arg(args, i, parameters[i].1.map(FormulaValue::Number)))
+      .collect::<Option<Vec<_>>>()?;
+    if values.iter().any(is_matrix_argument) {
+      let kinds = parameters.map(|(kind, _)| kind);
+      return map_financial_array_values(evaluator, &values, &kinds, invalid_error, calculate);
+    }
+  }
+  let mut values = [0.0; N];
+  for (index, (kind, default)) in parameters.into_iter().enumerate() {
+    let value = if args.raw_arg(index).is_none() || args.is_missing(index) {
+      default.ok_or(invalid_error)
+    } else {
+      match kind {
+        Date => financial_date_arg_strict(evaluator, args, index, invalid_error).map(f64::from),
+        Integer => financial_i32_arg_strict(evaluator, args, index, invalid_error).map(f64::from),
+        Number => financial_number_arg_strict(evaluator, args, index, invalid_error),
+        Method => match args.value(index)? {
+          FormulaValue::Error(e) => Err(e),
+          value => boolean_method_argument(evaluator, &value)
+            .map(f64::from)
+            .ok_or(FormulaErrorValue::Value),
+        },
+      }
+    };
+    match value {
+      Ok(value) => values[index] = value,
+      Err(error) => return Some(FormulaValue::Error(error)),
+    }
+  }
+  Some(
+    calculate(&values)
+      .filter(|v| v.is_finite())
+      .map(FormulaValue::Number)
+      .unwrap_or(FormulaValue::Error(invalid_error)),
+  )
+}
+
 fn evaluate_accrint_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
   maturity_only: bool,
 ) -> Option<FormulaValue<'doc>> {
-  let invalid_error = financial_invalid_error(evaluator);
-  if evaluator.array_context {
-    let values = if maturity_only {
-      [
-        financial_array_arg(args, 0, None)?,
-        financial_array_arg(args, 1, None)?,
-        financial_array_arg(args, 2, None)?,
-        financial_array_arg(args, 3, Some(FormulaValue::Number(1000.0)))?,
-        financial_array_arg(args, 4, Some(FormulaValue::Number(0.0)))?,
-      ]
-      .to_vec()
-    } else {
-      [
-        financial_array_arg(args, 0, None)?,
-        financial_array_arg(args, 1, None)?,
-        financial_array_arg(args, 2, None)?,
-        financial_array_arg(args, 3, None)?,
-        financial_array_arg(args, 4, Some(FormulaValue::Number(1000.0)))?,
-        financial_array_arg(args, 5, None)?,
-        financial_array_arg(args, 6, Some(FormulaValue::Number(0.0)))?,
-      ]
-      .to_vec()
-    };
-    if values.iter().any(is_matrix_argument) {
-      let kinds = if maturity_only {
-        vec![
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Integer,
-        ]
-      } else {
-        vec![
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Number,
-          FinancialArrayArgKind::Integer,
-          FinancialArrayArgKind::Integer,
-        ]
-      };
-      return map_financial_array_values(evaluator, &values, &kinds, invalid_error, |values| {
-        if maturity_only {
-          let basis = values[4] as i32;
-          if !(0..=4).contains(&basis) {
-            return None;
-          }
-          finance_accrintm(
-            values[0] as i32,
-            values[1] as i32,
-            values[2],
-            values[3],
-            basis,
-          )
-        } else {
-          let frequency = values[5] as i32;
-          let basis = values[6] as i32;
-          if !(0..=4).contains(&basis) {
-            return None;
-          }
-          finance_accrint(
-            values[0] as i32,
-            values[2] as i32,
-            values[3],
-            values[4],
-            frequency,
-            basis,
-          )
-        }
-      });
+  use FinancialArrayArgKind::{Date, Integer, Method, Number};
+  let calculate = |values: &[f64]| {
+    let issue = values[0] as i32;
+    let offset = if maturity_only { 1 } else { 2 };
+    let settle = values[offset] as i32;
+    let rate = values[offset + 1];
+    let par = values[offset + 2];
+    let basis = values[if maturity_only { 4 } else { 6 }] as i32;
+    if !(0..=4).contains(&basis) || rate <= 0.0 || par <= 0.0 || issue >= settle {
+      return None;
     }
-  }
-  let issue = match financial_date_arg_strict(evaluator, args, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let settle_index = if maturity_only { 1 } else { 2 };
-  if !maturity_only && let Err(error) = financial_date_arg_strict(evaluator, args, 1, invalid_error)
-  {
-    return Some(FormulaValue::Error(error));
-  }
-  let settle = match financial_date_arg_strict(evaluator, args, settle_index, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let rate = match financial_number_arg_strict(evaluator, args, settle_index + 1, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let par = match optional_financial_number_strict(evaluator, args, settle_index + 2, 1000.0) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let basis_index = if maturity_only { 4 } else { 6 };
-  let basis =
-    match optional_financial_i32_arg_strict(evaluator, args, basis_index, 0, invalid_error) {
-      Ok(value) => value,
-      Err(error) => return Some(FormulaValue::Error(error)),
+    if !evaluator.grammar.is_excel() {
+      return if maturity_only {
+        finance_accrintm(issue, settle, rate, par, basis)
+      } else {
+        finance_accrint(issue, settle, rate, par, values[5] as i32, basis)
+      };
+    }
+    let serial = |day| excel_finance_serial(day, evaluator.book.date_system);
+    let issue = serial(issue)?;
+    let settle = serial(settle)?;
+    let fraction = if maturity_only {
+      date_yearfrac(issue, settle, basis)?
+    } else {
+      excel_accrual(
+        issue,
+        serial(values[1] as i32)?,
+        settle,
+        values[5] as i32,
+        basis,
+        values[7] != 0.0,
+      )?
     };
-  if !(0..=4).contains(&basis) {
-    return Some(FormulaValue::Error(invalid_error));
-  }
-  let result = if maturity_only {
-    finance_accrintm(issue, settle, rate, par, basis)
+    Some(par * rate * fraction)
+  };
+  let par = (Number, Some(1000.0));
+  let basis = (Integer, Some(0.0));
+  if maturity_only {
+    evaluate_financial_arguments(
+      evaluator,
+      args,
+      [(Date, None), (Date, None), (Number, None), par, basis],
+      calculate,
+    )
   } else {
-    let frequency = match financial_i32_arg_strict(evaluator, args, 5, invalid_error) {
-      Ok(value) => value,
-      Err(error) => return Some(FormulaValue::Error(error)),
-    };
-    finance_accrint(issue, settle, rate, par, frequency, basis)
-  };
-  result
-    .filter(|value| value.is_finite())
-    .map(FormulaValue::Number)
-    .or(Some(FormulaValue::Error(invalid_error)))
-}
-
-#[derive(Clone, Copy)]
-enum TbillKind {
-  Eq,
-  Price,
-  Yield,
+    evaluate_financial_arguments(
+      evaluator,
+      args,
+      [
+        (Date, None),
+        (Date, None),
+        (Date, None),
+        (Number, None),
+        par,
+        (Integer, None),
+        basis,
+        (Method, Some(1.0)),
+      ],
+      calculate,
+    )
+  }
 }
 
 fn evaluate_tbill_reader<'doc>(
@@ -10401,134 +10620,84 @@ fn evaluate_tbill_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   kind: TbillKind,
 ) -> Option<FormulaValue<'doc>> {
-  let invalid_error = financial_invalid_error(evaluator);
-  if evaluator.array_context {
-    let values = [
-      financial_array_arg(args, 0, None)?,
-      financial_array_arg(args, 1, None)?,
-      financial_array_arg(args, 2, None)?,
-    ];
-    if values.iter().any(is_matrix_argument) {
-      return map_financial_array_values(
-        evaluator,
-        &values,
-        &[
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Date,
-          FinancialArrayArgKind::Number,
-        ],
-        invalid_error,
-        |values| match kind {
-          TbillKind::Eq => finance_tbilleq(values[0] as i32, values[1] as i32, values[2]),
-          TbillKind::Price => finance_tbillprice(values[0] as i32, values[1] as i32, values[2]),
-          TbillKind::Yield => finance_tbillyield(values[0] as i32, values[1] as i32, values[2]),
-        },
-      );
-    }
+  use FinancialArrayArgKind::{Date, Number};
+  let excel = evaluator.grammar.is_excel();
+  if excel && (0..3).any(|index| args.is_missing(index)) {
+    return Some(FormulaValue::Error(FormulaErrorValue::NA));
   }
-  let settle = match financial_date_arg_strict(evaluator, args, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let maturity = match financial_date_arg_strict(evaluator, args, 1, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let value = match financial_number_arg_strict(evaluator, args, 2, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let result = match kind {
-    TbillKind::Eq => finance_tbilleq(settle, maturity, value),
-    TbillKind::Price => finance_tbillprice(settle, maturity, value),
-    TbillKind::Yield => finance_tbillyield(settle, maturity, value),
-  };
-  result
-    .filter(|value| value.is_finite())
-    .map(FormulaValue::Number)
-    .or(Some(FormulaValue::Error(invalid_error)))
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [(Date, None), (Date, None), (Number, None)],
+    |values| {
+      let serial = |v: f64| {
+        if excel {
+          excel_finance_serial(v as i32, evaluator.book.date_system)
+        } else {
+          Some(v as i32)
+        }
+      };
+      kind.calculate(serial(values[0])?, serial(values[1])?, values[2], excel)
+    },
+  )
 }
 
-fn evaluate_yield_reader<'doc>(
+fn evaluate_bond_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
+  price: bool,
 ) -> Option<FormulaValue<'doc>> {
-  if (0..6).any(|index| args.is_missing(index)) {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+  use FinancialArrayArgKind::{Date, Integer, Number};
+  let excel = evaluator.grammar.is_excel();
+  if excel && (0..6).any(|index| args.is_missing(index)) {
+    return Some(FormulaValue::Error(FormulaErrorValue::NA));
   }
-  let settle = evaluator.date_number_from_value(&args.value(0)?)?.floor() as i32;
-  let maturity = evaluator.date_number_from_value(&args.value(1)?)?.floor() as i32;
-  let coupon = evaluator.number(&args.value(2)?)?;
-  let price = evaluator.number(&args.value(3)?)?;
-  let redemption = evaluator.number(&args.value(4)?)?;
-  let frequency = evaluator.number(&args.value(5)?)?.floor() as i32;
-  let basis = args
-    .raw_arg(6)
-    .filter(|_| !args.is_missing(6))
-    .and_then(|_| args.value(6))
-    .and_then(|value| evaluator.number(&value))
-    .map(|value| value.floor() as i32)
-    .unwrap_or(0);
-  if settle >= maturity
-    || coupon < 0.0
-    || price <= 0.0
-    || redemption <= 0.0
-    || !matches!(frequency, 1 | 2 | 4)
-    || !(0..=4).contains(&basis)
-  {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
-  }
-  finance_yield(
-    settle, maturity, coupon, price, redemption, frequency, basis,
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [
+      (Date, None),
+      (Date, None),
+      (Number, None),
+      (Number, None),
+      (Number, None),
+      (Integer, None),
+      (Integer, Some(0.0)),
+    ],
+    |values| {
+      let settle = values[0] as i32;
+      let maturity = values[1] as i32;
+      let rate = values[2];
+      let value = values[3];
+      let redemption = values[4];
+      let frequency = values[5] as i32;
+      let basis = values[6] as i32;
+      if settle >= maturity
+        || rate < 0.0
+        || value < 0.0
+        || (!price && value == 0.0)
+        || redemption <= 0.0
+        || !matches!(frequency, 1 | 2 | 4)
+        || !(0..=4).contains(&basis)
+      {
+        return None;
+      }
+      if excel {
+        let system = evaluator.book.date_system;
+        return Bond {
+          settle: excel_finance_serial(settle, system)?,
+          maturity: excel_finance_serial(maturity, system)?,
+          rate,
+          redemption,
+          frequency,
+          basis,
+        }
+        .price_or_yield(value, price);
+      }
+      let calc = if price { finance_price } else { finance_yield };
+      calc(settle, maturity, rate, value, redemption, frequency, basis)
+    },
   )
-  .map(FormulaValue::Number)
-  .or(Some(FormulaValue::Error(
-    FormulaErrorValue::IllegalArgument,
-  )))
-}
-
-fn evaluate_price_reader<'doc>(
-  evaluator: &EvalContext<'_, 'doc>,
-  args: FunctionArgReader<'_, '_, 'doc>,
-) -> Option<FormulaValue<'doc>> {
-  if (0..6).any(|index| args.is_missing(index)) {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
-  }
-  let settle = evaluator.date_number_from_value(&args.value(0)?)?.floor() as i32;
-  let maturity = evaluator.date_number_from_value(&args.value(1)?)?.floor() as i32;
-  let rate = evaluator.number(&args.value(2)?)?;
-  let yield_value = evaluator.number(&args.value(3)?)?;
-  let redemption = evaluator.number(&args.value(4)?)?;
-  let frequency = evaluator.number(&args.value(5)?)?.floor() as i32;
-  let basis = args
-    .raw_arg(6)
-    .filter(|_| !args.is_missing(6))
-    .and_then(|_| args.value(6))
-    .and_then(|value| evaluator.number(&value))
-    .map(|value| value.floor() as i32)
-    .unwrap_or(0);
-  if settle >= maturity
-    || rate < 0.0
-    || yield_value < 0.0
-    || redemption <= 0.0
-    || !matches!(frequency, 1 | 2 | 4)
-    || !(0..=4).contains(&basis)
-  {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
-  }
-  finance_price(
-    settle,
-    maturity,
-    rate,
-    yield_value,
-    redemption,
-    frequency,
-    basis,
-  )
-  .map(FormulaValue::Number)
-  .or(Some(FormulaValue::Error(
-    FormulaErrorValue::IllegalArgument,
-  )))
 }
 
 fn evaluate_odd_period_reader<'doc>(
@@ -10536,72 +10705,60 @@ fn evaluate_odd_period_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
   price: bool,
 ) -> Option<FormulaValue<'doc>> {
-  let invalid_error = financial_invalid_error(evaluator);
-  if (0..7).any(|index| args.is_missing(index)) {
-    return Some(FormulaValue::Error(invalid_error));
-  }
-  let settle = match financial_date_arg_strict(evaluator, args, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let maturity = match financial_date_arg_strict(evaluator, args, 1, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let last_coupon = match financial_date_arg_strict(evaluator, args, 2, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let rate = match financial_number_arg_strict(evaluator, args, 3, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let value = match financial_number_arg_strict(evaluator, args, 4, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let redemption = match financial_number_arg_strict(evaluator, args, 5, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let frequency = match financial_i32_arg_strict(evaluator, args, 6, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  let basis = match optional_financial_i32_arg_strict(evaluator, args, 7, 0, invalid_error) {
-    Ok(value) => value,
-    Err(error) => return Some(FormulaValue::Error(error)),
-  };
-  if rate <= 0.0
-    || value < 0.0
-    || (!price && value <= 0.0)
-    || redemption <= 0.0
-    || !matches!(frequency, 1 | 2 | 4)
-    || maturity <= settle
-    || settle <= last_coupon
-    || !(0..=4).contains(&basis)
-  {
-    return Some(FormulaValue::Error(invalid_error));
-  }
-  let args = OddPeriodArgs {
-    settle,
-    maturity,
-    last_coupon,
-    rate,
-    value,
-    redemption,
-    frequency,
-    basis,
-  };
-  let result = if price {
-    financial_oddlprice(args)
-  } else {
-    financial_oddlyield(args)
-  };
-  result
-    .filter(|value| value.is_finite())
-    .map(FormulaValue::Number)
-    .or(Some(FormulaValue::Error(invalid_error)))
+  use FinancialArrayArgKind::{Date, Integer, Number};
+  let excel = evaluator.grammar.is_excel();
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [
+      (Date, None),
+      (Date, None),
+      (Date, None),
+      (Number, None),
+      (Number, None),
+      (Number, None),
+      (Integer, None),
+      (Integer, Some(0.0)),
+    ],
+    |values| {
+      let date = |day: f64| {
+        if excel {
+          excel_finance_serial(day as i32, evaluator.book.date_system)
+        } else {
+          Some(day as i32)
+        }
+      };
+      let bond = OddPeriodArgs {
+        settle: date(values[0])?,
+        maturity: date(values[1])?,
+        last_coupon: date(values[2])?,
+        rate: values[3],
+        value: values[4],
+        redemption: values[5],
+        frequency: values[6] as i32,
+        basis: values[7] as i32,
+      };
+      if bond.rate < 0.0
+        || (!excel && bond.rate == 0.0)
+        || bond.value < 0.0
+        || (!price && bond.value == 0.0)
+        || bond.redemption <= 0.0
+        || !matches!(bond.frequency, 1 | 2 | 4)
+        || bond.maturity <= bond.settle
+        || bond.settle <= bond.last_coupon
+        || !(0..=4).contains(&bond.basis)
+      {
+        return None;
+      }
+      if excel {
+        excel_odd_last(bond, price)
+      } else if price {
+        financial_oddlprice(bond)
+      } else {
+        financial_oddlyield(bond)
+      }
+    },
+  )
 }
 
 fn evaluate_amor_reader<'doc>(
@@ -10659,7 +10816,12 @@ fn evaluate_amor_reader<'doc>(
     return Some(FormulaValue::Error(invalid_error));
   }
   let result = if degressive {
-    financial_amordegrc(cost, date, first_period, residual, period, rate, basis)
+    let depreciation = if evaluator.grammar.is_excel() {
+      excel_amordegrc
+    } else {
+      financial_amordegrc
+    };
+    depreciation(cost, date, first_period, residual, period, rate, basis)
   } else {
     financial_amorlinc(cost, date, first_period, residual, period, rate, basis)
   };
@@ -10669,37 +10831,61 @@ fn evaluate_amor_reader<'doc>(
     .or(Some(FormulaValue::Error(invalid_error)))
 }
 
-fn evaluate_mduration_reader<'doc>(
+fn evaluate_duration_reader<'doc>(
   evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
+  modified: bool,
 ) -> Option<FormulaValue<'doc>> {
+  use FinancialArrayArgKind::{Date, Integer, Number};
+  let excel = evaluator.grammar.is_excel();
   if (0..5).any(|index| args.is_missing(index)) {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
+    return Some(FormulaValue::Error(if excel {
+      FormulaErrorValue::NA
+    } else {
+      FormulaErrorValue::IllegalArgument
+    }));
   }
-  let settle = evaluator.date_number_from_value(&args.value(0)?)?.floor() as i32;
-  let maturity = evaluator.date_number_from_value(&args.value(1)?)?.floor() as i32;
-  let coupon = evaluator.number(&args.value(2)?)?;
-  let yield_value = evaluator.number(&args.value(3)?)?;
-  let frequency = evaluator.number(&args.value(4)?)?.floor() as i32;
-  let basis = args
-    .raw_arg(5)
-    .filter(|_| !args.is_missing(5))
-    .and_then(|_| args.value(5))
-    .and_then(|value| evaluator.number(&value))
-    .map(|value| value.floor() as i32)
-    .unwrap_or(0);
-  if settle >= maturity
-    || coupon < 0.0
-    || yield_value < 0.0
-    || !matches!(frequency, 1 | 2 | 4)
-    || !(0..=4).contains(&basis)
-  {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
-  }
-  let duration = finance_duration(settle, maturity, coupon, yield_value, frequency, basis)?;
-  Some(FormulaValue::Number(
-    duration / (1.0 + yield_value / f64::from(frequency)),
-  ))
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [
+      (Date, None),
+      (Date, None),
+      (Number, None),
+      (Number, None),
+      (Integer, None),
+      (Integer, Some(0.0)),
+    ],
+    |values| {
+      let settle = values[0] as i32;
+      let maturity = values[1] as i32;
+      let coupon = values[2];
+      let yield_value = values[3];
+      let frequency = values[4] as i32;
+      let basis = values[5] as i32;
+      if settle >= maturity || coupon < 0.0 || yield_value < 0.0 || !(0..=4).contains(&basis) {
+        return None;
+      }
+      let duration = if excel {
+        let system = evaluator.book.date_system;
+        excel_duration(
+          excel_finance_serial(settle, system)?,
+          excel_finance_serial(maturity, system)?,
+          coupon,
+          yield_value,
+          frequency,
+          basis,
+        )?
+      } else {
+        finance_duration(settle, maturity, coupon, yield_value, frequency, basis)?
+      };
+      Some(if modified {
+        duration / (1.0 + yield_value / f64::from(frequency))
+      } else {
+        duration
+      })
+    },
+  )
 }
 
 fn evaluate_replaceb_reader<'doc>(
@@ -10899,7 +11085,12 @@ fn evaluate_irr_reader<'doc>(
 ) -> Option<FormulaValue<'doc>> {
   let values = evaluator.value_numbers(&args.value(0)?);
   let guess = optional_financial_number(evaluator, args, 1, 0.1)?;
-  financial_irr(&values, guess)
+  let irr = if evaluator.grammar.is_excel() {
+    excel_irr
+  } else {
+    financial_irr
+  };
+  irr(&values, guess)
     .filter(|value| value.is_finite())
     .map(FormulaValue::Number)
     .or(Some(FormulaValue::Error(FormulaErrorValue::Num)))
@@ -10992,21 +11183,29 @@ fn evaluate_ispmt_reader<'doc>(
 }
 
 fn evaluate_rri_reader<'doc>(
-  _evaluator: &EvalContext<'_, 'doc>,
+  evaluator: &EvalContext<'_, 'doc>,
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
-  let periods = args.scalar_number(0)?;
-  let present = args.scalar_number(1)?;
-  let future = args.scalar_number(2)?;
-  if periods <= 0.0 || present == 0.0 {
-    return Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument));
-  }
-  let result = (future / present).powf(1.0 / periods) - 1.0;
-  if result.is_finite() {
-    Some(FormulaValue::Number(result))
-  } else {
-    Some(FormulaValue::Error(FormulaErrorValue::IllegalArgument))
-  }
+  let excel = evaluator.grammar.is_excel();
+  evaluate_financial_arguments(
+    evaluator,
+    args,
+    [(FinancialArrayArgKind::Number, Some(0.0)); 3],
+    |values| {
+      let (periods, present, future) = (values[0], values[1], values[2]);
+      if periods <= 0.0 {
+        return None;
+      }
+      if present == 0.0 {
+        return (excel && future == 0.0).then_some(0.0);
+      }
+      let ratio = future / present;
+      if excel && ratio < 0.0 {
+        return None;
+      }
+      Some(ratio.powf(periods.recip()) - 1.0)
+    },
+  )
 }
 
 fn evaluate_pduration_reader<'doc>(
@@ -11539,7 +11738,11 @@ fn evaluate_complex_unary_value<'doc>(
     return FormulaValue::Error(*error);
   }
   let Some(complex) = parse_complex_number(&evaluator.text(value)) else {
-    return FormulaValue::Error(FormulaErrorValue::Value);
+    return FormulaValue::Error(if matches!(value, FormulaValue::Boolean(_)) {
+      FormulaErrorValue::Value
+    } else {
+      numeric_domain_error(evaluator.grammar, FormulaErrorValue::Value)
+    });
   };
   let value = complex.value();
   match kind {
@@ -11815,39 +12018,6 @@ fn matrix_number_values_strict<'doc>(
     .collect()
 }
 
-fn matrix_item<'doc>(
-  matrix: &'doc [Vec<FormulaValue<'doc>>],
-  row: usize,
-  column: usize,
-) -> Option<&'doc FormulaValue<'doc>> {
-  if matrix.len() == 1 && matrix.first()?.len() == 1 {
-    return matrix.first()?.first();
-  }
-  if matrix.len() == 1 {
-    return matrix.first()?.get(column);
-  }
-  if matrix.first()?.len() == 1 {
-    return matrix.get(row)?.first();
-  }
-  matrix.get(row)?.get(column)
-}
-
-fn chisq_inv_value<'doc>(p: f64, df: f64, right_tail: bool) -> FormulaValue<'doc> {
-  if df < 1.0 || (right_tail && (p <= 0.0 || p > 1.0)) || (!right_tail && !(0.0..1.0).contains(&p))
-  {
-    return FormulaValue::Error(FormulaErrorValue::IllegalArgument);
-  }
-  let result = if right_tail {
-    lo_iterate_inverse(|x| p - lo_chi_dist(x, df), df * 0.5, df)
-  } else {
-    lo_iterate_inverse(|x| p - lo_chisq_dist_cdf(x, df), df * 0.5, df)
-  };
-  match result {
-    Ok(value) => FormulaValue::Number(value),
-    Err(error) => FormulaValue::Error(special_error_value(error)),
-  }
-}
-
 fn covariance_pairs(
   left: &[Vec<FormulaValue<'_>>],
   right: &[Vec<FormulaValue<'_>>],
@@ -11965,39 +12135,41 @@ fn evaluate_logical_aggregate_reader<'doc>(
       arg,
       FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_)
     );
+    // Logical aggregates ignore empty cells. Read sparse references
+    // directly so large ranges need no rectangular matrix.
     let values = match arg {
-      FormulaValue::Reference(_) | FormulaValue::RefList(_) | FormulaValue::Matrix(_) => evaluator
-        .matrix_values(&arg)
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>(),
+      FormulaValue::Reference(range) => evaluator.range_values(&range),
+      FormulaValue::RefList(ranges) => ranges
+        .iter()
+        .flat_map(|r| evaluator.range_values(r))
+        .collect(),
+      FormulaValue::Matrix(rows) => rows.into_iter().flatten().collect(),
       value => vec![value],
     };
     for item in values {
-      match item {
+      let logical = match item {
         FormulaValue::Error(error) => return Some(FormulaValue::Error(error)),
-        FormulaValue::Boolean(item) => {
-          any = true;
-          match aggregate {
-            LogicalAggregate::And => value &= item,
-            LogicalAggregate::Or => value |= item,
-            LogicalAggregate::Xor => true_count += usize::from(item),
+        FormulaValue::Boolean(value) => value,
+        FormulaValue::Number(value) => value != 0.0,
+        // Direct blanks (an omitted argument or an empty lookup result)
+        // count as FALSE. Blank cells in a range do not participate.
+        FormulaValue::Blank if direct_scalar && evaluator.grammar.is_excel() => false,
+        FormulaValue::String(_) if direct_scalar => {
+          if !evaluator.grammar.is_excel() {
+            return Some(FormulaValue::Error(FormulaErrorValue::Value));
           }
+          let Ok(value) = evaluator.logical_argument(&item) else {
+            continue;
+          };
+          value
         }
-        FormulaValue::Number(item) => {
-          any = true;
-          let item = item != 0.0;
-          match aggregate {
-            LogicalAggregate::And => value &= item,
-            LogicalAggregate::Or => value |= item,
-            LogicalAggregate::Xor => true_count += usize::from(item),
-          }
-        }
-        FormulaValue::String(_) if direct_scalar && !evaluator.grammar.is_excel() => {
-          return Some(FormulaValue::Error(FormulaErrorValue::Value));
-        }
-        FormulaValue::Blank | FormulaValue::String(_) => {}
-        FormulaValue::Matrix(_) | FormulaValue::Reference(_) | FormulaValue::RefList(_) => {}
+        _ => continue,
+      };
+      any = true;
+      match aggregate {
+        LogicalAggregate::And => value &= logical,
+        LogicalAggregate::Or => value |= logical,
+        LogicalAggregate::Xor => true_count += usize::from(logical),
       }
     }
   }

@@ -95,7 +95,7 @@ pub(crate) fn recolor_vml_historical_pattern(
   foreground: Color,
   background: Color,
 ) -> Option<Vec<u8>> {
-  vml_historical_pattern_rows(data)?;
+  office_pattern_rows(data)?;
   let mut image = image::load_from_memory(data).ok()?.to_rgba8();
   for pixel in image.pixels_mut() {
     let color = if pixel[0] == 255 {
@@ -112,16 +112,22 @@ pub(crate) fn recolor_vml_historical_pattern(
   Some(output)
 }
 
-/// Decodes VML's historical opaque 8×8 black/white pattern image.
+/// Decodes the opaque 8×8 black/white pattern shared by VML and OfficeArt.
 ///
 /// White bits are foreground bits, independently of palette order or the
 /// first decoded pixel. This polarity is defined by Office's VML behavior and
 /// is also used by LibreOffice's VML importer.
-pub(crate) fn vml_historical_pattern_rows(data: &[u8]) -> Option<[u8; 8]> {
-  let image = image::load_from_memory(data).ok()?.to_rgba8();
-  if image.dimensions() != (8, 8) {
+pub(crate) fn office_pattern_rows(data: &[u8]) -> Option<[u8; 8]> {
+  use image::ImageDecoder;
+  let decoder = image::ImageReader::new(Cursor::new(data))
+    .with_guessed_format()
+    .ok()?
+    .into_decoder()
+    .ok()?;
+  if decoder.dimensions() != (8, 8) {
     return None;
   }
+  let image = image::DynamicImage::from_decoder(decoder).ok()?.to_rgba8();
   let mut rows = [0_u8; 8];
   for (y, row) in rows.iter_mut().enumerate() {
     for x in 0..8 {
@@ -139,6 +145,31 @@ pub(crate) fn vml_historical_pattern_rows(data: &[u8]) -> Option<[u8; 8]> {
   Some(rows)
 }
 
+/// Native OfficeArt uses the DrawingML sampling lattice for the stock
+/// GDI+ masks. Preserve the authored bits for a custom brush.
+pub(crate) fn office_art_pattern(
+  rows: [u8; 8],
+  foreground: Color,
+  background: Color,
+) -> super::PatternFill {
+  use super::PatternFill;
+  use emfsdk::SdkEnumValue;
+  (0..=EmfPlusHatchStyle::SolidDiamond as u32)
+    .filter_map(EmfPlusHatchStyle::from_raw)
+    .find(|style| *style.pattern_rows() == rows)
+    .map_or_else(
+      || {
+        PatternFill::bitmap8(
+          rows,
+          PatternFill::DRAWINGML_TILE_SIZE_MILLI_POINTS,
+          foreground,
+          background,
+        )
+      },
+      |style| PatternFill::drawingml(style, foreground, background),
+    )
+}
+
 /// Builds the page/world-coordinate brush used for an Office VML pattern.
 ///
 /// ECMA-376 and [MS-OI29500]/[MS-OE376] define the general behavior: the
@@ -154,7 +185,7 @@ pub(crate) fn vml_historical_pattern_fill(
   foreground: Color,
   background: Color,
 ) -> Option<super::PatternFill> {
-  let rows = vml_historical_pattern_rows(data)?;
+  let rows = office_pattern_rows(data)?;
   let (rows, tile_size_milli_points, bitmap_sampling) = if gif_uses_global_palette_only(data) {
     (
       WORD_GLOBAL_PALETTE_PATTERN_ROWS,

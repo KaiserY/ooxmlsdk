@@ -268,22 +268,11 @@ pub(super) fn inline_refreshes(
             FieldMessage::ReferenceSourceNotFound
           }
           field_reference::Kind::Implicit => {
-            let bold = !run.style.bold;
-            let complex_bold = !run.style.complex_bold.unwrap_or(run.style.bold);
-            apply_generated_field_message_style(
-              &mut run.style,
-              FieldMessage::UndefinedBookmark,
-              ui_language,
-            );
-            run.style.bold = bold;
-            run.style.complex_bold = Some(complex_bold);
+            field_localization::apply_undefined_bookmark_style(&mut run.style, ui_language);
             FieldMessage::UndefinedBookmark
           }
         };
-        run.text = run_display_text(
-          localized_field_message(message, ui_language),
-          run.style.clone(),
-        );
+        run.text = run_display_text(localized_field_message(message, ui_language), &run.style);
         text::apply_wordprocessingml_cjk_text_metrics(&run.text, &mut run.style);
         run.dynamic_field = None;
         run.hyperlink_url = None;

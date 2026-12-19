@@ -114,6 +114,16 @@ pub(crate) enum LegacyTextRelief {
   Engraved,
 }
 
+impl LegacyTextRelief {
+  pub(crate) fn set_effect(&mut self, effect: Self, enabled: bool) {
+    if enabled {
+      *self = effect;
+    } else if *self == effect {
+      *self = Self::None;
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WordprocessingRunColor {
   #[default]
@@ -324,6 +334,9 @@ pub struct TextStyle {
   /// Resolve the chart's East Asian slot by glyph coverage.
   pub spreadsheet_chart_east_asia_glyph_fallback: bool,
   pub(crate) spreadsheet_emoji_selector_glyphs: bool,
+  pub(crate) spreadsheet_literal_soft_hyphen: bool,
+  /// BIFF semibold uses regular printer metrics before glyph placement.
+  pub(crate) spreadsheet_semibold: bool,
   /// Link missing Han glyphs from Latin faces through SimSun.
   pub simsun_han_glyph_fallback: bool,
   /// Use Word's missing-Han policy for a logical font without CJK charsets.
@@ -337,6 +350,8 @@ pub struct TextStyle {
   pub wordprocessingml_cjk_line_metrics: bool,
   /// Omit the font's extra line leading for legacy Word `w:noLeading`.
   pub wordprocessingml_no_leading: bool,
+  /// Use WordPerfect single spacing (one em plus two points).
+  pub wordprocessingml_static_leading: bool,
   /// Fraction of Word's maximum full-width punctuation compression to apply.
   pub cjk_punctuation_compression_ratio: f32,
   /// Completed-line terminal byte index and independent compression ratio.
@@ -362,6 +377,8 @@ pub struct TextStyle {
   /// This whitespace-only portion owns a source-qualified balanced blank.
   /// Trial shaping boundaries never infer this qualification.
   pub wordprocessingml_balanced_space_portion: bool,
+  /// For a Western reference face, balance spaces using the painted run's average width.
+  pub wordprocessingml_balance_with_run_average: bool,
   /// Import-only OMML boundary for qualifying adjacent ordinary-text blanks.
   /// This does not change font shaping or add space around a math zone.
   pub(crate) wordprocessingml_math_run: bool,
@@ -424,6 +441,9 @@ pub struct TextStyle {
   /// Writer's `SwTextGuess` excludes every field portion from hanging
   /// punctuation even when `w:overflowPunct` is otherwise enabled.
   pub(crate) wordprocessingml_field_group: bool,
+  /// A displayed MACROBUTTON label qualifies adjacent blanks for Word's
+  /// single-byte / double-byte width balancing.
+  pub(crate) wordprocessingml_button_label: bool,
   /// WordprocessingML `w:noProof` excludes this run from automatic proofing,
   /// including automatic hyphenation. Authored discretionary breaks remain.
   pub(crate) wordprocessingml_no_proof: bool,
@@ -470,8 +490,7 @@ pub struct TextStyle {
   pub outline_width_pt: f32,
   pub highlight: Option<RgbColor>,
   pub wordprocessing_highlight_limit_pt: Option<f32>,
-  /// Logical UTF-8 end of the underline on a Word line-final text portion.
-  pub wordprocessing_underline_end: Option<usize>,
+  pub decoration_end: Option<common::TextDecorationEnd>,
   pub(crate) wordprocessing_underline_color_set: bool,
   pub underline_color: Option<RgbColor>,
   pub(crate) drawingml_underline: Option<common::DrawingmlUnderline>,
@@ -750,11 +769,14 @@ impl Default for TextStyle {
       spreadsheet_kana_glyph_fallback: false,
       spreadsheet_chart_east_asia_glyph_fallback: false,
       spreadsheet_emoji_selector_glyphs: false,
+      spreadsheet_literal_soft_hyphen: false,
+      spreadsheet_semibold: false,
       simsun_han_glyph_fallback: false,
       wordprocessingml_han_fallback: false,
       wordprocessingml_symbol_fallback: false,
       wordprocessingml_cjk_line_metrics: false,
       wordprocessingml_no_leading: false,
+      wordprocessingml_static_leading: false,
       cjk_punctuation_compression_ratio: 0.0,
       wordprocessing_terminal_punctuation: None,
       wordprocessing_paired_punctuation_em: 0.0,
@@ -765,6 +787,7 @@ impl Default for TextStyle {
       wordprocessing_upright_run_offset_pt: 0.0,
       wordprocessingml_balance_single_byte_double_byte_width: false,
       wordprocessingml_balanced_space_portion: false,
+      wordprocessingml_balance_with_run_average: false,
       wordprocessingml_math_run: false,
       wordprocessingml_balance_reference_font_family: None,
       wordprocessingml_balance_reference_theme: None,
@@ -786,6 +809,7 @@ impl Default for TextStyle {
       wordprocessingml_field_bold_override: None,
       wordprocessingml_generated_field_diagnostic: false,
       wordprocessingml_field_group: false,
+      wordprocessingml_button_label: false,
       wordprocessingml_no_proof: false,
       wordprocessingml_bitmap_revisions: None,
       wordprocessingml_form_text_blank_cell: false,
@@ -812,7 +836,7 @@ impl Default for TextStyle {
       outline_width_pt: 0.0,
       highlight: None,
       wordprocessing_highlight_limit_pt: None,
-      wordprocessing_underline_end: None,
+      decoration_end: None,
       wordprocessing_underline_color_set: false,
       underline_color: None,
       drawingml_underline_outline: None,
@@ -876,6 +900,8 @@ pub struct PageSetup {
   pub print_two_on_one: bool,
   pub rtl_gutter: bool,
   pub mirror_margins: bool,
+  /// The opening page sets the physical binding side across section restarts.
+  pub binding_starts_even: bool,
   pub top_margin_was_negative: bool,
   pub bottom_margin_was_negative: bool,
   pub header_distance_pt: f32,
@@ -922,6 +948,7 @@ impl Default for PageSetup {
       print_two_on_one: false,
       rtl_gutter: false,
       mirror_margins: false,
+      binding_starts_even: false,
       top_margin_was_negative: false,
       bottom_margin_was_negative: false,
       header_distance_pt: 36.0,
@@ -1211,6 +1238,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     embedded_fonts: style.embedded_fonts,
     font_family: style.font_family.map(|value| Cow::Owned(value.to_string())),
     legacy_excel_header_font_name: style.legacy_excel_header_font_name,
+    spreadsheet_semibold: style.spreadsheet_semibold && style.bold,
     high_ansi_font_family: style
       .high_ansi_font_family
       .map(|value| Cow::Owned(value.to_string())),
@@ -1243,6 +1271,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
       .symbol_font_family
       .map(|value| Cow::Owned(value.to_string())),
     explicit_symbol_character: style.explicit_symbol_character,
+    drawingml_character_bullet: style.drawingml_character_bullet,
     wordprocessingml_font_hint: style.wordprocessingml_font_hint,
     wordprocessingml_resolved_font_slot: style.wordprocessingml_resolved_font_slot,
     wordprocessingml_east_asia_language_is_chinese: style
@@ -1313,11 +1342,13 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     spreadsheet_kana_glyph_fallback: style.spreadsheet_kana_glyph_fallback,
     spreadsheet_chart_east_asia_glyph_fallback: style.spreadsheet_chart_east_asia_glyph_fallback,
     spreadsheet_emoji_selector_glyphs: style.spreadsheet_emoji_selector_glyphs,
+    spreadsheet_literal_soft_hyphen: style.spreadsheet_literal_soft_hyphen,
     simsun_han_glyph_fallback: style.simsun_han_glyph_fallback,
     wordprocessingml_han_fallback: style.wordprocessingml_han_fallback,
     wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback,
     wordprocessingml_cjk_line_metrics: style.wordprocessingml_cjk_line_metrics,
     wordprocessingml_no_leading: style.wordprocessingml_no_leading,
+    wordprocessingml_static_leading: style.wordprocessingml_static_leading,
     cjk_punctuation_compression_ratio,
     cjk_bracket_compression_ratio,
     cjk_quotation_compression_ratio,
@@ -1335,6 +1366,7 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     wordprocessingml_balance_single_byte_double_byte_width: style
       .wordprocessingml_balance_single_byte_double_byte_width,
     wordprocessingml_balanced_space_portion: style.wordprocessingml_balanced_space_portion,
+    wordprocessingml_balance_with_run_average: style.wordprocessingml_balance_with_run_average,
     wordprocessingml_balance_reference_font_family: style
       .wordprocessingml_balance_single_byte_double_byte_width
       .then_some(style.wordprocessingml_balance_reference_font_family)
@@ -1357,7 +1389,8 @@ pub(crate) fn common_text_style(style: TextStyle) -> common::TextStyle<'static> 
     outline_width: common::Pt(style.outline_width_pt),
     highlight: style.highlight.map(|color| common_rgb(color, 1.0)),
     wordprocessing_highlight_limit_pt: style.wordprocessing_highlight_limit_pt,
-    wordprocessing_underline_end: style.wordprocessing_underline_end,
+    wordprocessing_highlight_inset_pt: 0.0,
+    decoration_end: style.decoration_end,
     underline_color: style.underline_color.map(|color| common_rgb(color, 1.0)),
     drawingml_underline: style.drawingml_underline,
   }

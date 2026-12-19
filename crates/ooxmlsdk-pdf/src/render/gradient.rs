@@ -17,10 +17,7 @@ pub(super) fn stops_for_pdf(
 pub(super) fn powerpoint_sigma_stops(
   gradient: &common::GradientFill<'static>,
 ) -> Option<Vec<common::GradientStop<'static>>> {
-  if gradient
-    .path
-    .is_some_and(|path| path.kind != common::GradientPathKind::Circle)
-    || gradient.interpolation != common::GradientInterpolation::PowerPointGammaSigma
+  if gradient.interpolation != common::GradientInterpolation::PowerPointGammaSigma
     || gradient.stops.iter().any(|stop| stop.color.a != 255)
   {
     return None;

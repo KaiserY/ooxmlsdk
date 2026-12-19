@@ -43,8 +43,7 @@ pub(super) struct ImageCatalog {
   pub(super) active_x_text_style_by_relationship_id: HashMap<String, ActiveXTextStyle>,
   pub(super) math_type_by_relationship_id: HashMap<String, super::math_type::MathTypeEquation>,
   pub(super) legacy_excel_font_size_twips_by_relationship_id: HashMap<String, u16>,
-  pub(super) legacy_excel_print_presentations_by_relationship_id:
-    HashMap<String, LegacyExcelPrintPresentation>,
+  pub(super) legacy_excel_print_presentations_by_relationship_id: HashMap<String, WmfPresentation>,
   pub(super) enhanced_print_presentations_by_relationship_id: HashMap<String, Bytes>,
   pub(super) ograph_charts_by_relationship_id: HashMap<String, c::ChartSpace>,
   pub(super) charts_by_relationship_id: HashMap<String, ClassicChartResource>,
@@ -96,14 +95,28 @@ pub(super) struct AltChunkCatalog {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct LegacyExcelPrintPresentation {
+pub(super) struct WmfPresentation {
   pub(super) data: Bytes,
   pub(super) header: crate::render::emf_wmf::WmfExternalHeader,
 }
 
 struct LegacyExcelResources {
   font_size_twips: Option<u16>,
-  print_presentation: Option<LegacyExcelPrintPresentation>,
+  print_presentation: Option<WmfPresentation>,
+}
+
+// MS-DOC §2.1.4.3. The enhanced print metafile precedes the display
+// replacement in both ObjectPool storages and embedded OOXML parts.
+pub(super) fn enhanced_print_presentation(
+  compound: &CompoundFile,
+  storage: &std::path::Path,
+) -> Option<Bytes> {
+  let emf = compound.stream(storage.join("\u{3}EPRINT"))?;
+  if emfsdk::detect_format(emf) != Some(emfsdk::Format::Emf) {
+    return None;
+  }
+  emfsdk::emf::EmfMetafileRef::from_bytes(emf).ok()?;
+  Some(Bytes::copy_from_slice(emf))
 }
 
 fn legacy_excel_resources(compound: &CompoundFile) -> Option<LegacyExcelResources> {
@@ -114,12 +127,12 @@ fn legacy_excel_resources(compound: &CompoundFile) -> Option<LegacyExcelResource
     font_size_twips: biff_default_font_size_twips(workbook),
     print_presentation: compound
       .stream("\u{3}PRINT")
-      .and_then(legacy_excel_print_presentation),
+      .and_then(win16_wmf_presentation),
   })
 }
 
-fn legacy_excel_print_presentation(data: &[u8]) -> Option<LegacyExcelPrintPresentation> {
-  // Excel's PRINT stream stores a Win16 METAFILEPICT followed by its WMF.
+pub(super) fn win16_wmf_presentation(data: &[u8]) -> Option<WmfPresentation> {
+  // Excel PRINT and legacy Word META streams use a Win16 METAFILEPICT followed by its WMF.
   // Native independent substitutions distinguish this print presentation
   // from both screen caches and the workbook's editable/cached cell values.
   let word = |offset| {
@@ -142,7 +155,7 @@ fn legacy_excel_print_presentation(data: &[u8]) -> Option<LegacyExcelPrintPresen
   if size < 24 {
     return None;
   }
-  Some(LegacyExcelPrintPresentation {
+  Some(WmfPresentation {
     data: Bytes::copy_from_slice(metafile.get(..size)?),
     header: crate::render::emf_wmf::WmfExternalHeader {
       width_hundredths_mm: width as u32,
@@ -587,16 +600,10 @@ impl ImageCatalog {
         continue;
       };
       let id = related.relationship_id().to_string();
-      // MS-DOC §2.1.4.3 defines EPRINT as the object's enhanced print metafile. Word uses it
-      // ahead of the VML replacement during fixed-format export, including
-      // when the object's ProgID changes. Both shapes keep the host extent.
-      if let Some(emf) = compound.stream("\u{3}EPRINT")
-        && emfsdk::detect_format(emf) == Some(emfsdk::Format::Emf)
-        && emfsdk::emf::EmfMetafileRef::from_bytes(emf).is_ok()
-      {
+      if let Some(emf) = enhanced_print_presentation(&compound, std::path::Path::new("")) {
         catalog
           .enhanced_print_presentations_by_relationship_id
-          .insert(id.clone(), Bytes::copy_from_slice(emf));
+          .insert(id.clone(), emf);
       }
       let Some(resources) = legacy_excel_resources(&compound) else {
         continue;
@@ -616,7 +623,7 @@ impl ImageCatalog {
       .related_parts_of_type::<_, EmbeddedObjectPart>(package)
       .filter_map(|related| {
         let data = related.part().try_data_bytes(package).ok()?;
-        let file = OgraphFile::from_bytes_compatible(&data).ok()?.value;
+        let file = OgraphFile::from_bytes(&data).ok()?;
         let chart = file.workbook.chart().ok()?;
         Some((
           related.relationship_id().to_string(),
@@ -1008,19 +1015,19 @@ mod tests {
     ];
     let mut stream = vec![8, 0, 0xec, 0x09, 0xf6, 0x04, 0, 0]; // MM_ANISOTROPIC,2540x1270mm100
     stream.extend_from_slice(&metafile);
-    let presentation = super::legacy_excel_print_presentation(&stream).unwrap();
+    let presentation = super::win16_wmf_presentation(&stream).unwrap();
     assert_eq!(presentation.data.as_ref(), metafile);
     assert_eq!(presentation.header.width_hundredths_mm, 2540);
     assert_eq!(presentation.header.height_hundredths_mm, 1270);
     assert_eq!(presentation.header.reference_device_dpi_x, 600);
     assert_eq!(presentation.header.reference_device_dpi_y, 600);
     for prefix in 0..stream.len() {
-      assert!(super::legacy_excel_print_presentation(&stream[..prefix]).is_none());
+      assert!(super::win16_wmf_presentation(&stream[..prefix]).is_none());
     }
     for (offset, value) in [(0, 7i16), (2, 0), (4, -1)] {
       let mut invalid = stream.clone();
       invalid[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-      assert!(super::legacy_excel_print_presentation(&invalid).is_none());
+      assert!(super::win16_wmf_presentation(&invalid).is_none());
     }
     let mut compound = olecfsdk::cfb::CompoundFile::new(olecfsdk::cfb::Version::V3).unwrap();
     compound

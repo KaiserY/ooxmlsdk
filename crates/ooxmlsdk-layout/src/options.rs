@@ -9,6 +9,8 @@ pub struct LayoutOptions {
   /// Refresh worksheet PivotTable captions as Excel does on a repair-mode open.
   pub excel_repair_pivot_captions: bool,
   pub source_file_name: Option<String>,
+  /// Windows ANSI code page for Excel text import and Excel 5/95 labels, sheet names and headers.
+  pub windows_ansi_code_page: Option<u16>,
   /// Opened document path used by Word's FILENAME \\p and Excel's &Z fields.
   /// The path is supplied as text for rendering.
   pub source_file_path: Option<String>,
@@ -74,8 +76,8 @@ pub struct LayoutOptions {
   /// Leaving this unset preserves Word/Presentation cached field results;
   /// spreadsheet TODAY() retains the formula evaluator's system-clock fallback.
   pub field_update_datetime: Option<FieldUpdateDateTime>,
-  /// Word DATE/TIME snapshot established while opening the document.
-  /// Headless Word retains it through later explicit field updates.
+  /// Opening snapshot for Word DATE/TIME and binary PowerPoint slide fields.
+  /// PowerPoint master fields use the separate export-time snapshot.
   /// None uses `field_update_datetime`, preserving existing caller behavior.
   pub field_open_datetime: Option<FieldUpdateDateTime>,
   /// IANA time-zone name used to convert absolute package-property

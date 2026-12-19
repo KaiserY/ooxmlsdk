@@ -46,6 +46,16 @@ pub(crate) fn symbol_transport_font(font: &str) -> bool {
   }
 }
 
+// Adobe Symbol's single-byte repertoire starts at 0x20. Preserve run
+// controls (tab, carriage return), PUA selectors and Unicode symbols.
+pub(crate) fn symbol_transport_character(character: char) -> char {
+  if (' '..='\u{ff}').contains(&character) {
+    char::from_u32(0xf000 | u32::from(character)).expect("a legacy symbol selector")
+  } else {
+    character
+  }
+}
+
 pub(crate) fn font_symbol_transport_text<'a>(font: Option<&str>, text: &'a str) -> Cow<'a, str> {
   if !symbol_transport_font(font.unwrap_or("")) {
     return Cow::Borrowed(text);
@@ -54,16 +64,7 @@ pub(crate) fn font_symbol_transport_text<'a>(font: Option<&str>, text: &'a str) 
   let mut mapped: Option<String> = None;
 
   for (byte_index, character) in text.char_indices() {
-    // LibreOffice's Adobe Symbol table leaves the C0 range undefined and
-    // starts its printable single-byte repertoire at 0x20. Keep run controls
-    // such as WordprocessingML's tab and carriage return as layout controls;
-    // converting them to F0XX would turn them into missing glyphs. Existing
-    // PUA transport codes and already-Unicode characters remain unchanged.
-    let replacement = if (0x20..=0xFF).contains(&(character as u32)) {
-      char::from_u32(0xF000 | character as u32).unwrap_or(character)
-    } else {
-      character
-    };
+    let replacement = symbol_transport_character(character);
     if replacement == character {
       if let Some(output) = mapped.as_mut() {
         output.push(character);

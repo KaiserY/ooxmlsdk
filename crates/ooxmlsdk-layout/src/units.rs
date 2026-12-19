@@ -156,6 +156,14 @@ pub use ooxmlsdk_render::gdiplus_resample::gdiplus_round_down_f32;
 const GDIPLUS_DOTS_PER_POINT: f64 = (600.0_f64 / 72.0).next_down();
 const GDIPLUS_POINTS_PER_DOT: f64 = (72.0_f32 / 600.0) as f64;
 
+/// PowerPoint allocates metafile effects in the GDI+ printer transform.
+/// Its scale places exact half-dot extents just below the rounding boundary.
+pub(crate) fn gdiplus_printer_extent(extent_pt: f32) -> u32 {
+  (f64::from(extent_pt) * GDIPLUS_DOTS_PER_POINT)
+    .round()
+    .max(1.) as u32
+}
+
 fn office_raster_origin_points(origin_dots: f64) -> f32 {
   gdiplus_round_down_f32(f64::from(gdiplus_round_down_f32(origin_dots)) * GDIPLUS_POINTS_PER_DOT)
 }
@@ -384,6 +392,14 @@ pub(crate) fn word_unhosted_3d_screen_raster_dimensions(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn metafile_printer_extent_rounds_half_dots_down() {
+    assert_eq!(
+      [49.5, 50., 52.5, 97.5].map(gdiplus_printer_extent),
+      [412, 417, 437, 812]
+    );
+  }
 
   fn assert_close(actual: Option<f32>, expected: f32) {
     let actual = actual.expect("VML stroke weight");

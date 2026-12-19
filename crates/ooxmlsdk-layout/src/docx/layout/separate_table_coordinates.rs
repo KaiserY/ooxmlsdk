@@ -64,9 +64,28 @@ impl RowVertical {
 pub(super) fn paint_cell_borders(
   page: &mut Page,
   bounds: (f32, f32, f32, f32),
+  spacing: (f32, f32),
   cell: &TableCell,
   borders: CellBordersModel,
 ) {
+  // Word extends top and bottom faces to the grid on each open side.
+  // A vertical rule on that cell keeps its own inset. The background
+  // and text retain the spaced cell bounds in either case.
+  let (left, top, right, bottom) = bounds;
+  let face_bounds = (
+    if borders.left.is_none() {
+      left - spacing.0
+    } else {
+      left
+    },
+    top,
+    if borders.right.is_none() {
+      right + spacing.1
+    } else {
+      right
+    },
+    bottom,
+  );
   let plain = [borders.top, borders.right, borders.bottom, borders.left]
     .into_iter()
     .flatten()
@@ -76,14 +95,14 @@ pub(super) fn paint_cell_borders(
     .filter(|paint| paint.is_visible())
     .filter(|_| plain && (cell.margins.top_pt > 0.0 || cell.margins.bottom_pt > 0.0))
   else {
-    push_separate_table_border_box(page, bounds, borders, false);
+    push_separate_table_border_box(page, face_bounds, borders, false);
     return;
   };
   let device =
     wordprocessing_table_device::page_coordinates(page.setup.width_pt, page.setup.height_pt);
   push_separate_table_border_box_with_device(
     page,
-    bounds,
+    face_bounds,
     CellBordersModel {
       top: borders.top,
       bottom: borders.bottom,
@@ -92,7 +111,6 @@ pub(super) fn paint_cell_borders(
     false,
     device.as_ref(),
   );
-  let (left, top, right, bottom) = bounds;
   let top = top + paint_width(borders.top);
   let bottom = (bottom - paint_width(borders.bottom)).max(top);
   // Native shaded-cell controls paint horizontal faces, bottom/top margin
@@ -233,6 +251,50 @@ mod tests {
   use super::*;
 
   #[test]
+  fn separated_cell_faces_reach_the_grid_only_on_open_sides() {
+    let blocks = crate::docx::html::import_blocks("<table><tr><td>X</td></tr></table>", false);
+    let Block::Table(table) = &blocks[0] else {
+      panic!("table")
+    };
+    let cell = &table.rows[0].cells[0];
+    let rule = BorderStyle {
+      width_pt: 1.0,
+      ..BorderStyle::default()
+    };
+    for (left, right, start, end) in [
+      (None, None, 72.0, 117.0),
+      (Some(rule), None, 78.0, 117.0),
+      (None, Some(rule), 72.0, 114.0),
+      (Some(rule), Some(rule), 78.0, 114.0),
+    ] {
+      let mut page = empty_page(PageSetup::default(), 0);
+      paint_cell_borders(
+        &mut page,
+        (78.0, 60.0, 114.0, 84.0),
+        cell_grid_spacing_insets(6.0, 0, 1, 5),
+        cell,
+        CellBordersModel {
+          top: Some(rule),
+          bottom: Some(rule),
+          left,
+          right,
+        },
+      );
+      let mut faces = 0;
+      for item in &page.items {
+        if let PageItem::Fill(fill) = item
+          && fill.width_pt > fill.height_pt
+        {
+          assert!((fill.x_pt - start).abs() < 0.13);
+          assert!((fill.x_pt + fill.width_pt - end).abs() < 0.13);
+          faces += 1;
+        }
+      }
+      assert_eq!(faces, 2);
+    }
+  }
+
+  #[test]
   fn separated_cell_margin_backgrounds_follow_native_face_order() {
     let blocks =
       crate::docx::html::import_blocks("<table><tr><td><p>Cell</p></td></tr></table>", false);
@@ -269,7 +331,13 @@ mod tests {
       );
       // Native source box481,333..1078,655, borders2dots, margins25dots:
       // horizontal faces, bottom/top background bands, vertical interiors.
-      paint_cell_borders(&mut page, (57.72, 39.96, 129.36, 78.6), &cell, borders);
+      paint_cell_borders(
+        &mut page,
+        (57.72, 39.96, 129.36, 78.6),
+        (3.0, 3.0),
+        &cell,
+        borders,
+      );
       let expected = [
         [57.72, 39.96, 71.664, 0.24],
         [57.72, 78.36, 71.664, 0.24],

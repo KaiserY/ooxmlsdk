@@ -101,17 +101,22 @@ impl DirectOutlinePath {
       .any(|subpath| subpath.last() != Some(&PathEl::ClosePath));
     if compound != common::StrokeCompound::Single
       && has_open_contours
-      && (!matches!(
-        compound,
-        common::StrokeCompound::Double | common::StrokeCompound::Triple
-      ) || !matches!(stroke.cap, None | Some(common::StrokeCap::Flat)))
+      && !matches!(stroke.cap, None | Some(common::StrokeCap::Flat))
     {
       return Err(PdfError::DirectWriterUnsupported {
-        feature: "open compound strokes with asymmetric bands or non-flat caps",
+        feature: "open compound strokes with non-flat caps",
       });
     }
     let expanded = if compound == common::StrokeCompound::Single {
       expand_centered_stroke(&source, stroke, f64::from(stroke.width.0))?
+    } else if has_open_contours
+      && matches!(
+        compound,
+        common::StrokeCompound::ThickThin | common::StrokeCompound::ThinThick
+      )
+      && stroke.resolved_dash().is_none()
+    {
+      expand_open_compound_line(&source, f64::from(stroke.width.0), compound)?
     } else if stroke.resolved_dash().is_some() || has_open_contours {
       // Open flat-cap bands share the same endpoints. Alternating the winding
       // of centered widths leaves transparent gaps without closing the source
@@ -169,6 +174,47 @@ fn expand_symmetric_compound_stroke(
   Ok(result)
 }
 
+fn compound_stroke_boundaries(compound: common::StrokeCompound) -> &'static [f64] {
+  match compound {
+    common::StrokeCompound::Single => &[0.5, -0.5],
+    common::StrokeCompound::Double => &[0.5, 1.0 / 6.0, -1.0 / 6.0, -0.5],
+    common::StrokeCompound::ThickThin => &[0.5, -0.1, -0.3, -0.5],
+    common::StrokeCompound::ThinThick => &[0.5, 0.3, 0.1, -0.5],
+    common::StrokeCompound::Triple => &[0.5, 1.0 / 3.0, 1.0 / 6.0, -1.0 / 6.0, -1.0 / 3.0, -0.5],
+  }
+}
+
+fn expand_open_compound_line(
+  source: &BezPath,
+  width: f64,
+  compound: common::StrokeCompound,
+) -> Result<BezPath> {
+  let [PathEl::MoveTo(start), PathEl::LineTo(end)] = *source.elements() else {
+    return Err(PdfError::DirectWriterUnsupported {
+      feature: "asymmetric compound strokes on open paths other than straight lines",
+    });
+  };
+  validate_stroke_width(width)?;
+  let direction = end - start;
+  let mut result = BezPath::new();
+  if direction.hypot2() <= f64::EPSILON {
+    return Ok(result);
+  }
+  // Positive offsets lie to the left in page coordinates. With flat caps,
+  // all strips share the start and end planes of the original pen.
+  let normal = direction.normalize().turn_90() * -width;
+  for &[near, far] in compound_stroke_boundaries(compound).as_chunks::<2>().0 {
+    let near = normal * near;
+    let far = normal * far;
+    result.move_to(start + near);
+    result.line_to(end + near);
+    result.line_to(end + far);
+    result.line_to(start + far);
+    result.close_path();
+  }
+  Ok(result)
+}
+
 fn expand_solid_compound_stroke(
   source: &BezPath,
   stroke: &common::Stroke<'static>,
@@ -176,15 +222,8 @@ fn expand_solid_compound_stroke(
 ) -> Result<BezPath> {
   let width = f64::from(stroke.width.0);
   validate_stroke_width(width)?;
-  let boundaries: &[f64] = match compound {
-    common::StrokeCompound::Single => &[0.5, -0.5],
-    common::StrokeCompound::Double => &[0.5, 1.0 / 6.0, -1.0 / 6.0, -0.5],
-    common::StrokeCompound::ThickThin => &[0.5, -0.1, -0.3, -0.5],
-    common::StrokeCompound::ThinThick => &[0.5, 0.3, 0.1, -0.5],
-    common::StrokeCompound::Triple => &[0.5, 1.0 / 3.0, 1.0 / 6.0, -1.0 / 6.0, -1.0 / 3.0, -0.5],
-  };
   let mut result = BezPath::new();
-  for (index, multiplier) in boundaries.iter().enumerate() {
+  for (index, multiplier) in compound_stroke_boundaries(compound).iter().enumerate() {
     let boundary = centered_stroke_boundary(source, stroke, width * multiplier)?;
     if index % 2 == 0 {
       result.extend(boundary);
@@ -1318,6 +1357,40 @@ mod tests {
       common::StrokeCompound::Triple,
       &[-3.0, -2.0, -1.0, 1.0, 2.0, 3.0],
     );
+  }
+
+  #[test]
+  fn asymmetric_compound_line_bands_follow_path_direction() {
+    let left = common::Point {
+      x: common::Pt(10.0),
+      y: common::Pt(20.0),
+    };
+    let right = common::Point {
+      x: common::Pt(110.0),
+      ..left
+    };
+    let stroke = common::Stroke {
+      width: common::Pt(5.5),
+      compound: Some(common::StrokeCompound::ThickThin),
+      ..Default::default()
+    };
+    for (start, end, gap_y, thin_y) in [(left, right, 21.1, 22.2), (right, left, 18.9, 17.8)] {
+      let expanded = DirectOutlinePath::from_commands(&[
+        common::PathCommand::MoveTo(start),
+        common::PathCommand::LineTo(end),
+      ])
+      .expanded_stroke(&stroke)
+      .unwrap();
+      let path = common_commands_to_bez_path(expanded.commands());
+      assert_eq!(path.winding(Point::new(60.0, gap_y)), 0);
+      assert_ne!(path.winding(Point::new(60.0, 20.0)), 0);
+      assert_ne!(path.winding(Point::new(60.0, thin_y)), 0);
+      assert_rect_close(
+        path.bounding_box(),
+        Rect::new(10.0, 17.25, 110.0, 22.75),
+        0.001,
+      );
+    }
   }
 
   fn assert_rect_close(actual: Rect, expected: Rect, tolerance: f64) {

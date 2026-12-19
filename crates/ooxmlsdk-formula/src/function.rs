@@ -447,6 +447,7 @@ pub(crate) enum FormulaFunctionId {
   Disc,
   Received,
   Intrate,
+  Duration,
   Mduration,
   Coupdays,
   Coupdaybs,
@@ -511,6 +512,19 @@ impl FormulaFunctionId {
         | Self::Today
     )
   }
+}
+
+/// Return the worksheet spelling of an Excel compatibility name listed
+/// by MS-XLSX. Unregistered names have no built-in binding.
+pub fn excel_future_function_name(storage_name: &str) -> Option<&'static str> {
+  if !storage_name.get(..6)?.eq_ignore_ascii_case("_xlfn.") {
+    return None;
+  }
+  let known = include_str!("parser/excel_future_function_names.txt")
+    .split_ascii_whitespace()
+    .find(|known| known.eq_ignore_ascii_case(storage_name))?;
+  let name = known.strip_prefix("_XLFN.")?;
+  Some(name.strip_prefix("_XLWS.").unwrap_or(name))
 }
 
 pub(crate) fn normalize_function_name(name: &str) -> Cow<'_, str> {
@@ -724,7 +738,7 @@ fn resolve_canonical_function_name(name: &str) -> Option<FormulaFunctionId> {
     "REGEXREPLACE" => Some(FormulaFunctionId::Regexreplace),
     "REPLACEB" => Some(FormulaFunctionId::Replaceb),
     "ASC" => Some(FormulaFunctionId::Asc),
-    "JIS" => Some(FormulaFunctionId::Jis),
+    "DBCS" | "JIS" => Some(FormulaFunctionId::Jis),
     "MEDIAN" => Some(FormulaFunctionId::Median),
     "LARGE" => Some(FormulaFunctionId::Large),
     "SMALL" => Some(FormulaFunctionId::Small),
@@ -869,7 +883,7 @@ fn resolve_canonical_function_name(name: &str) -> Option<FormulaFunctionId> {
     "CHISQDIST" => Some(FormulaFunctionId::Chisqdist),
     "CHISQ.INV" => Some(FormulaFunctionId::ChisqDotInv),
     "CHISQINV" => Some(FormulaFunctionId::Chisqinv),
-    "CHISQ.INV.RT" | "LEGACY.CHIINV" => Some(FormulaFunctionId::ChisqDotInvDotRt),
+    "CHISQ.INV.RT" | "CHIINV" | "LEGACY.CHIINV" => Some(FormulaFunctionId::ChisqDotInvDotRt),
     "CHISQ.TEST" | "CHITEST" | "LEGACY.CHITEST" => Some(FormulaFunctionId::ChisqDotTest),
     "CONFIDENCE.NORM" | "CONFIDENCE" => Some(FormulaFunctionId::ConfidenceDotNorm),
     "CONFIDENCE.T" => Some(FormulaFunctionId::ConfidenceDotT),
@@ -998,6 +1012,7 @@ fn resolve_canonical_function_name(name: &str) -> Option<FormulaFunctionId> {
     "DISC" => Some(FormulaFunctionId::Disc),
     "RECEIVED" => Some(FormulaFunctionId::Received),
     "INTRATE" => Some(FormulaFunctionId::Intrate),
+    "DURATION" => Some(FormulaFunctionId::Duration),
     "MDURATION" => Some(FormulaFunctionId::Mduration),
     "COUPDAYS" => Some(FormulaFunctionId::Coupdays),
     "COUPDAYBS" => Some(FormulaFunctionId::Coupdaybs),

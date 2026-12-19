@@ -314,10 +314,22 @@ pub(super) fn replay_cell_paint(
         // the actual baseline, rather than the font-dependent line-box top;
         // retain the realized font size and character advances unchanged.
         let baseline = text.y_pt + baseline_offset;
-        let (x, y) = device.map_device_point(
-          source_printer_coordinate(text.x_pt),
+        // A DEL suffix is a separate text operation, but its offset is
+        // replayed relative to the original cell string's reference point.
+        let origin = if text.text.starts_with('\x7f') && text.style.office_text_array {
+          text.page_culling_bounds.map_or(text.x_pt, |r| r.origin.x.0)
+        } else {
+          text.x_pt
+        };
+        let (mut x, y) = device.map_device_point(
+          source_printer_coordinate(origin),
           source_printer_coordinate(baseline),
         );
+        if origin != text.x_pt {
+          x += device
+            .map_device_point(source_printer_coordinate(text.x_pt - origin), 0)
+            .0;
+        }
         text.x_pt = x;
         text.y_pt = y - baseline_offset;
         text.paint_clip = text.paint_clip.map(|clip| replay_clip(&device, clip));

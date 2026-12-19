@@ -774,11 +774,15 @@ impl<'a> FontRegistry<'a> {
     self.font_face_data(&resolved.font_id)
   }
 
-  pub fn font_face_data(&self, font_id: &FontId) -> Option<FontFaceData<'_>> {
-    let registered = self
+  fn registered_face_by_id(&self, font_id: &FontId) -> Option<&RegisteredFontFace<'a>> {
+    self
       .faces
       .iter()
-      .find(|registered| registered.font_id().as_ref() == Some(font_id))?;
+      .find(|registered| registered.source.id() == Some(font_id.0.as_ref()))
+  }
+
+  pub fn font_face_data(&self, font_id: &FontId) -> Option<FontFaceData<'_>> {
+    let registered = self.registered_face_by_id(font_id)?;
     Some(FontFaceData {
       font_id: font_id.clone(),
       source: registered.source.clone(),
@@ -791,10 +795,7 @@ impl<'a> FontRegistry<'a> {
   }
 
   pub fn font_face_binary(&self, font_id: &FontId) -> Option<(FontBytes, u32)> {
-    let registered = self
-      .faces
-      .iter()
-      .find(|registered| registered.font_id().as_ref() == Some(font_id))?;
+    let registered = self.registered_face_by_id(font_id)?;
     Some((registered.source.data_handle()?, registered.face_index))
   }
 
@@ -1025,7 +1026,10 @@ impl<'a> FontRegistry<'a> {
           .as_deref()
           .and_then(|face| face.skrifa().charmap().map(' '))
           .is_some_and(|glyph| glyph != SkrifaGlyphId::NOTDEF);
-      let font_index = blank_separator
+      // A NUL imported by Word's text converter occupies the primary
+      // face's .notdef cell. A linked font can map it to a zero-width glyph.
+      let nul_cell = options.wordprocessingml_blank_separators && cluster_text == "\0";
+      let font_index = (blank_separator || nul_cell)
         .then_some(0)
         .or(variant_font)
         .or_else(|| {
@@ -1445,11 +1449,7 @@ impl<'a> FontRegistry<'a> {
   }
 
   fn runtime_face_for_font(&self, font_id: &FontId) -> Option<Arc<RuntimeFace>> {
-    self
-      .faces
-      .iter()
-      .find(|registered| registered.font_id().as_ref() == Some(font_id))?
-      .runtime_face()
+    self.registered_face_by_id(font_id)?.runtime_face()
   }
 
   fn resolved_from_face(
@@ -2001,10 +2001,6 @@ pub struct RegisteredFontFace<'a> {
 }
 
 impl RegisteredFontFace<'_> {
-  fn font_id(&self) -> Option<FontId> {
-    self.source.id().map(|id| FontId(Arc::from(id)))
-  }
-
   fn runtime_face(&self) -> Option<Arc<RuntimeFace>> {
     self
       .runtime_face
@@ -2308,6 +2304,7 @@ pub struct ShapeOptions<'a> {
   /// Word keeps literal U+2028/U+2029 in the selected face. If that face
   /// lacks the character, use a blank half-em instead of a symbol fallback.
   /// Existing glyphs (including visible control glyphs) survive.
+  /// NUL also stays on the selected face with its original advance.
   /// Covered U+2004/U+2006 use Word's unshaped dash fractions when the
   /// selected face has East Asian code pages without Latin GPOS kerning.
   pub wordprocessingml_blank_separators: bool,
@@ -2926,6 +2923,17 @@ pub fn script_direction_runs_with_options(
   }
 }
 
+/// DrawingML §21.1.2.3 assigns these Latin-1 gaps, enclosed characters
+/// and symbols to the East Asian font. Use the same boundaries when
+/// measuring mixed PowerPoint lines and when shaping their glyphs.
+pub fn is_drawingml_east_asian_symbol(ch: char) -> bool {
+  matches!(
+    ch,
+    '§' | '¨' | '°' | '±' | '´' | '×' | '÷'
+      | '\u{2460}'..='\u{266f}' | '\u{2672}'..='\u{27bf}'
+  )
+}
+
 fn small_caps_script_direction_runs(
   text: &str,
   size_pt: FontSize,
@@ -3119,9 +3127,7 @@ fn script_direction_runs_for_slot_segment_into(
         neighbor,
         TextScript::Han | TextScript::Hiragana | TextScript::Katakana | TextScript::Hangul
       );
-      if matches!(ch, '§' | '¨' | '°' | '±' | '´' | '×' | '÷') {
-        // ECMA-376 §21.1.2.3 assigns these Latin-1 gaps to the East Asian
-        // font slot. PowerPoint paints them separately from the Latin run.
+      if is_drawingml_east_asian_symbol(ch) {
         Some(TextScript::EastAsianSymbol)
       } else if east_asian && (' '..='~').contains(&ch) {
         Some(TextScript::Latin)
@@ -5316,6 +5322,8 @@ fn font_metrics_from_skrifa(
       ascent_pt: ascender,
       descent_pt: descender,
       windows_line_height_pt: (windows_ascent + windows_descent).max(ascender + descender),
+      internal_leading_pt: windows_ascent + windows_descent - em_size,
+      external_leading_pt: (directwrite_baseline_offset - baseline_offset).max(0.0),
       baseline_offset_pt: baseline_offset,
       directwrite_baseline_offset_pt: directwrite_baseline_offset,
       line_gap_pt: line_gap,
@@ -8325,6 +8333,26 @@ mod tests {
       ..FontRequest::default()
     };
     assert!(!registry.fallback_families(&request).contains(&"Cambria"));
+  }
+
+  #[test]
+  fn powerpoint_geometric_shapes_use_the_east_asian_slot_between_latin_runs() {
+    let runs = script_direction_runs_with_options(
+      "A•●○■◆ B",
+      FontSize(28.0),
+      ScriptScanOptions {
+        powerpoint_shape_text: true,
+        ..ScriptScanOptions::default()
+      },
+    );
+    assert_eq!(
+      runs.iter().map(|r| r.script).collect::<Vec<_>>(),
+      [
+        TextScript::Latin,
+        TextScript::EastAsianSymbol,
+        TextScript::Latin
+      ]
+    );
   }
 
   #[test]

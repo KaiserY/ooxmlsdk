@@ -360,6 +360,9 @@ pub trait FontStyleRef {
   fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
     false
   }
+  fn spreadsheet_literal_soft_hyphen(&self) -> bool {
+    false
+  }
 
   fn simsun_han_glyph_fallback(&self) -> bool {
     false
@@ -384,6 +387,9 @@ pub trait FontStyleRef {
     None
   }
   fn wordprocessingml_no_leading(&self) -> bool {
+    false
+  }
+  fn wordprocessingml_static_leading(&self) -> bool {
     false
   }
   fn wordprocessingml_font_hint(&self) -> Option<ooxmlsdk_fonts::WordprocessingFontTypeHint> {
@@ -465,6 +471,10 @@ pub trait FontStyleRef {
   }
 
   fn wordprocessingml_balanced_space_portion(&self) -> bool {
+    false
+  }
+
+  fn wordprocessingml_balance_with_run_average(&self) -> bool {
     false
   }
 
@@ -665,6 +675,9 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
     (**self).spreadsheet_emoji_selector_glyphs()
   }
+  fn spreadsheet_literal_soft_hyphen(&self) -> bool {
+    (**self).spreadsheet_literal_soft_hyphen()
+  }
 
   fn simsun_han_glyph_fallback(&self) -> bool {
     (**self).simsun_han_glyph_fallback()
@@ -692,6 +705,9 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   }
   fn wordprocessingml_no_leading(&self) -> bool {
     (**self).wordprocessingml_no_leading()
+  }
+  fn wordprocessingml_static_leading(&self) -> bool {
+    (**self).wordprocessingml_static_leading()
   }
 
   fn wordprocessingml_font_hint(&self) -> Option<ooxmlsdk_fonts::WordprocessingFontTypeHint> {
@@ -784,6 +800,10 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
 
   fn wordprocessingml_balanced_space_portion(&self) -> bool {
     (**self).wordprocessingml_balanced_space_portion()
+  }
+
+  fn wordprocessingml_balance_with_run_average(&self) -> bool {
+    (**self).wordprocessingml_balance_with_run_average()
   }
 
   fn wordprocessingml_balance_reference_font_family(&self) -> Option<&str> {
@@ -1164,6 +1184,34 @@ pub(crate) fn arabic_nonspacing_mark(character: char) -> bool {
     && scripts.contains_script(Script::Arabic)
 }
 
+fn worksheet_soft_hyphen_runs(text: &str, runs: Vec<FontScriptRun>) -> Vec<FontScriptRun> {
+  // Excel prints U+00AD even inside a word. Isolate only that character so
+  // HarfRust can still hide joiners and selectors in the surrounding text.
+  let mut separated = Vec::with_capacity(runs.len());
+  for mut run in runs {
+    let start = run.text_range.start;
+    for (offset, hyphen) in text[run.text_range.clone()].match_indices('\u{00ad}') {
+      let at = start + offset;
+      if run.text_range.start < at {
+        separated.push(FontScriptRun {
+          text_range: run.text_range.start..at,
+          ..run.clone()
+        });
+      }
+      let end = at + hyphen.len();
+      separated.push(FontScriptRun {
+        text_range: at..end,
+        ..run.clone()
+      });
+      run.text_range.start = end;
+    }
+    if !run.text_range.is_empty() {
+      separated.push(run);
+    }
+  }
+  separated
+}
+
 fn wordprocessingml_arabic_joining_break(character: char) -> bool {
   matches!(character, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}')
 }
@@ -1513,6 +1561,9 @@ impl FontStyleRef for TextStyle {
   fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
     self.spreadsheet_emoji_selector_glyphs
   }
+  fn spreadsheet_literal_soft_hyphen(&self) -> bool {
+    self.spreadsheet_literal_soft_hyphen
+  }
 
   fn simsun_han_glyph_fallback(&self) -> bool {
     self.simsun_han_glyph_fallback
@@ -1537,6 +1588,9 @@ impl FontStyleRef for TextStyle {
   }
   fn wordprocessingml_no_leading(&self) -> bool {
     self.wordprocessingml_no_leading
+  }
+  fn wordprocessingml_static_leading(&self) -> bool {
+    self.wordprocessingml_static_leading
   }
 
   fn wordprocessingml_font_hint(&self) -> Option<ooxmlsdk_fonts::WordprocessingFontTypeHint> {
@@ -1639,6 +1693,10 @@ impl FontStyleRef for TextStyle {
 
   fn wordprocessingml_balanced_space_portion(&self) -> bool {
     self.wordprocessingml_balanced_space_portion
+  }
+
+  fn wordprocessingml_balance_with_run_average(&self) -> bool {
+    self.wordprocessingml_balance_with_run_average
   }
 
   fn wordprocessingml_balance_reference_font_family(&self) -> Option<&str> {
@@ -1879,6 +1937,9 @@ impl FontStyleRef for common::TextStyle<'_> {
   fn spreadsheet_emoji_selector_glyphs(&self) -> bool {
     self.spreadsheet_emoji_selector_glyphs
   }
+  fn spreadsheet_literal_soft_hyphen(&self) -> bool {
+    self.spreadsheet_literal_soft_hyphen
+  }
 
   fn simsun_han_glyph_fallback(&self) -> bool {
     self.simsun_han_glyph_fallback
@@ -1899,6 +1960,9 @@ impl FontStyleRef for common::TextStyle<'_> {
   }
   fn wordprocessingml_no_leading(&self) -> bool {
     self.wordprocessingml_no_leading
+  }
+  fn wordprocessingml_static_leading(&self) -> bool {
+    self.wordprocessingml_static_leading
   }
 
   fn wordprocessingml_font_hint(&self) -> Option<ooxmlsdk_fonts::WordprocessingFontTypeHint> {
@@ -1993,6 +2057,10 @@ impl FontStyleRef for common::TextStyle<'_> {
 
   fn wordprocessingml_balanced_space_portion(&self) -> bool {
     self.wordprocessingml_balanced_space_portion
+  }
+
+  fn wordprocessingml_balance_with_run_average(&self) -> bool {
+    self.wordprocessingml_balance_with_run_average
   }
 
   fn wordprocessingml_balance_reference_font_family(&self) -> Option<&str> {
@@ -2119,12 +2187,15 @@ impl WordprocessingPunctuationSpacing {
     }
   }
 
-  fn full_width_side(self, character: char) -> Option<FullWidthPunctuationSide> {
+  fn full_width_side(
+    language: common::WordprocessingTextLanguage,
+    character: char,
+  ) -> Option<FullWidthPunctuationSide> {
     use FullWidthPunctuationSide::{Middle, Right};
     use common::WordprocessingTextLanguage::{SimplifiedChinese, TraditionalChinese};
     // Word uses the proofing language even when the selected font is the same.
     // This bearing governs both natural pair spacing and returnable line pressure.
-    match (self.language, character) {
+    match (language, character) {
       (SimplifiedChinese, '：' | '；' | '！') => Some(Right),
       (TraditionalChinese, '、' | '。' | '，' | '．') => Some(Middle),
       _ => full_width_punctuation_side(character),
@@ -2132,7 +2203,7 @@ impl WordprocessingPunctuationSpacing {
   }
 
   fn compression_side(self, character: char) -> Option<FullWidthPunctuationSide> {
-    self.full_width_side(character).or_else(|| {
+    Self::full_width_side(self.language, character).or_else(|| {
       self
         .quotation_slot
         .then(|| curly_quotation_side(character))
@@ -2147,7 +2218,7 @@ impl WordprocessingPunctuationSpacing {
       self.pair
     };
     enabled
-      .then(|| self.full_width_side(character))
+      .then(|| Self::full_width_side(self.language, character))
       .flatten()
       .or_else(|| {
         self
@@ -2156,6 +2227,14 @@ impl WordprocessingPunctuationSpacing {
           .flatten()
       })
   }
+}
+
+pub(crate) fn centered_full_width_punctuation(
+  language: common::WordprocessingTextLanguage,
+  mark: char,
+) -> bool {
+  WordprocessingPunctuationSpacing::full_width_side(language, mark)
+    == Some(FullWidthPunctuationSide::Middle)
 }
 
 pub(crate) fn wordprocessingml_punctuation_compression_enabled(
@@ -2802,6 +2881,11 @@ pub(crate) fn wordprocessingml_balanced_space_neighbor(
   style: &(impl FontStyleRef + ?Sized),
 ) -> bool {
   use icu_properties::{CodePointMapData, props::EastAsianWidth};
+  // Word balances a source blank on either side of an authored tab,
+  // before the tab is expanded into positioning and optional leaders.
+  if character == '\t' {
+    return true;
+  }
   match CodePointMapData::<EastAsianWidth>::new().get(character) {
     EastAsianWidth::Wide | EastAsianWidth::Fullwidth => true,
     EastAsianWidth::Ambiguous if style.wordprocessingml_font_slots() => {
@@ -2984,7 +3068,67 @@ pub struct FontResolver {
   last_font_metrics: Option<(FontMetricsKey, FontMetrics)>,
 }
 
+pub(crate) fn is_word_default_space_reference(family: &str) -> bool {
+  family.eq_ignore_ascii_case("Times New Roman")
+}
+
+/// The minimum blank and automatic script gap both use one quarter of a
+/// reference cell. Word adds one pitch to that cell (two with width
+/// balancing) before division in 1/4096 pt ideal layout units.
+pub(crate) fn wordprocessing_tracked_quarter_cell(
+  quarter_pt: f32,
+  pitch_pt: f32,
+  balanced: bool,
+) -> f32 {
+  let reference_ideal = (quarter_pt * 16384.0).round() as i64;
+  let pitch_ideal = (pitch_pt * 4096.0).trunc() as i64;
+  ((reference_ideal + (1 + i64::from(balanced)) * pitch_ideal) / 4) as f32 / 4096.0
+}
+
 impl FontResolver {
+  fn word_space_reference_metrics(
+    &mut self,
+    style: &(impl FontStyleRef + ?Sized),
+    family: &str,
+    size_pt: f32,
+  ) -> Option<FontMetrics> {
+    let reference = WordSpaceReferenceStyle::new(style, family, size_pt);
+    self.font_metrics_for_slot(&reference, None, Some(WordprocessingFontSlot::EastAsia))
+  }
+
+  pub(crate) fn has_fullwidth_space_reference(&mut self, style: &TextStyle) -> bool {
+    style.east_asia_font_family().is_some_and(|family| {
+      self
+        .word_space_reference_metrics(style, family, style.font_size_pt())
+        .is_some_and(|metrics| {
+          !metrics.reference_widths.missing_family
+            && metrics.vertical.wordprocessingml_cjk_line_metrics
+        })
+    })
+  }
+
+  fn balanced_space_reference(
+    &mut self,
+    style: &(impl FontStyleRef + ?Sized),
+    size_pt: f32,
+  ) -> Option<BalancedSpaceReference> {
+    let use_run_average = style.wordprocessingml_balance_with_run_average();
+    let family = match style.wordprocessingml_balance_reference_font_family() {
+      Some(reference) => reference,
+      None if use_run_average => style.east_asia_font_family()?,
+      None => return None,
+    };
+    let metrics = self.word_space_reference_metrics(style, family, size_pt)?;
+    if use_run_average && !metrics.vertical.wordprocessingml_cjk_line_metrics {
+      Some(BalancedSpaceReference::RunAverage)
+    } else {
+      metrics
+        .reference_widths
+        .balanced_space_pt
+        .map(BalancedSpaceReference::Fixed)
+    }
+  }
+
   fn wordprocessing_balanced_space_width(
     &mut self,
     style: &(impl FontStyleRef + ?Sized),
@@ -2998,14 +3142,15 @@ impl FontResolver {
     {
       return None;
     }
-    let family = style.wordprocessingml_balance_reference_font_family()?;
-    let reference_style = WordSpaceReferenceStyle::new(style, family, run.font_size_pt.0);
-    let metrics = self.font_metrics_for_slot(
-      &reference_style,
-      None,
-      Some(WordprocessingFontSlot::EastAsia),
-    )?;
-    metrics.reference_widths.balanced_space_pt
+    match self.balanced_space_reference(style, run.font_size_pt.0)? {
+      BalancedSpaceReference::Fixed(width) => Some(width),
+      BalancedSpaceReference::RunAverage => {
+        let painted = self.font_face_data(&run.font_id)?;
+        let face = FontRef::from_index(painted.data.as_slice(), painted.index).ok()?;
+        reference_widths_for_face(&face, run.font_size_pt.0, false, painted.synthetic_bold)
+          .balanced_space_pt
+      }
+    }
   }
 
   pub(crate) fn wordprocessing_auto_script_spacing(
@@ -3041,9 +3186,20 @@ impl FontResolver {
     } else {
       east_asian_slot || metrics.vertical.wordprocessingml_cjk_line_metrics
     };
-    let quarter_em = effective_font_size_pt(style, Some(run.script)) * 0.25;
+    let size = effective_font_size_pt(style, Some(run.script));
+    let quarter_em = size * 0.25;
     let balanced = style.wordprocessingml_balance_single_byte_double_byte_width();
-    let gap = if balanced {
+    // A distributed blank expands toward the same reference as its
+    // natural width. A Western reference uses the painted face average.
+    // Automatic gaps between scripts still use the balanced quarter em.
+    let painted_average = balanced
+      && character == ' '
+      && style.wordprocessingml_balance_with_run_average()
+      && matches!(
+        self.balanced_space_reference(style, size),
+        Some(BalancedSpaceReference::RunAverage)
+      );
+    let gap = if balanced && !painted_average {
       quarter_em
     } else {
       metrics
@@ -3051,13 +3207,7 @@ impl FontResolver {
         .half_average_pt
         .unwrap_or(quarter_em)
     };
-    // Actual unpressured Word on/off arrays include authored tracking in
-    // this reference cell, before quartering it. Balanced cells receive
-    // two source pitch units. Convert pitch once to native ideal units;
-    // integer division preserves the observed signed-pitch boundaries.
-    let reference_ideal = (gap * 16384.0).round() as i64;
-    let pitch_ideal = (style.character_spacing_pt() * 4096.0).trunc() as i64;
-    let gap = ((reference_ideal + (1 + i64::from(balanced)) * pitch_ideal) / 4) as f32 / 4096.0;
+    let gap = wordprocessing_tracked_quarter_cell(gap, style.character_spacing_pt(), balanced);
     Some((east_asian, gap))
   }
 
@@ -3275,6 +3425,38 @@ impl FontResolver {
     text: &str,
     style: &(impl FontStyleRef + ?Sized),
   ) -> Option<ooxmlsdk_fonts::VerticalMetrics> {
+    self.text_vertical_metrics_with_measurement(text, style, false)
+  }
+
+  pub(crate) fn line_vertical_metrics(
+    &mut self,
+    text: Option<&str>,
+    style: &(impl FontStyleRef + ?Sized),
+  ) -> Option<ooxmlsdk_fonts::VerticalMetrics> {
+    let legacy = style
+      .wordprocessing_measurement_profile()
+      .is_some_and(|(legacy, _)| legacy);
+    text
+      .and_then(|text| self.text_vertical_metrics_with_measurement(text, style, legacy))
+      .or_else(|| {
+        let metrics = self.vertical_metrics(style)?;
+        Some(if legacy {
+          crate::common::wordprocessing_device::legacy_measurement_line_cell(
+            metrics,
+            effective_font_size_pt(style, None),
+          )
+        } else {
+          metrics
+        })
+      })
+  }
+
+  fn text_vertical_metrics_with_measurement(
+    &mut self,
+    text: &str,
+    style: &(impl FontStyleRef + ?Sized),
+    legacy: bool,
+  ) -> Option<ooxmlsdk_fonts::VerticalMetrics> {
     let script_runs = script_direction_runs_with_options(
       text,
       FontSize(style.font_size_pt()),
@@ -3293,7 +3475,7 @@ impl FontResolver {
     }
 
     let mut combined: Option<ooxmlsdk_fonts::VerticalMetrics> = None;
-    self.for_each_script_vertical_metric(text, style, &script_runs, |metrics| {
+    self.for_each_script_vertical_metric(text, style, &script_runs, legacy, |metrics| {
       include_vertical_metrics(&mut combined, metrics);
     })?;
     combined
@@ -3304,8 +3486,20 @@ impl FontResolver {
     text: &str,
     style: &(impl FontStyleRef + ?Sized),
     script_runs: &[FontScriptRun],
+    legacy_measurement: bool,
     mut include: impl FnMut(ooxmlsdk_fonts::VerticalMetrics),
   ) -> Option<()> {
+    let mut include = |metrics, script| {
+      let metrics = if legacy_measurement {
+        crate::common::wordprocessing_device::legacy_measurement_line_cell(
+          metrics,
+          effective_font_size_pt(style, script),
+        )
+      } else {
+        metrics
+      };
+      include(metrics);
+    };
     if !script_runs.iter().any(|run| {
       wordprocessingml_realized_line_metrics(
         style,
@@ -3329,6 +3523,7 @@ impl FontResolver {
               wordprocessing_line_metrics_font_slot(style, run.wordprocessingml_font_slot),
             )?
             .vertical,
+          Some(run.script),
         );
       }
       return Some(());
@@ -3366,7 +3561,7 @@ impl FontResolver {
           .font_metrics_for_slot(style, Some(run.script), slot)?
           .vertical
       };
-      include(vertical);
+      include(vertical, Some(run.script));
     }
     Some(())
   }
@@ -3416,7 +3611,12 @@ impl FontResolver {
       script_scan_options(style, style.small_caps()),
     );
     let mut metrics = Vec::new();
-    self.for_each_script_vertical_metric(text, style, &runs, |vertical| metrics.push(vertical))?;
+    let legacy = style
+      .wordprocessing_measurement_profile()
+      .is_some_and(|(legacy, _)| legacy);
+    self.for_each_script_vertical_metric(text, style, &runs, legacy, |vertical| {
+      metrics.push(vertical)
+    })?;
     (!metrics.is_empty()).then_some(metrics)
   }
 
@@ -3636,6 +3836,10 @@ impl FontResolver {
             || style.resolved_bidi_level().is_none()),
       );
     }
+    let worksheet_hyphens = style.spreadsheet_literal_soft_hyphen() && text.contains('\u{00ad}');
+    if worksheet_hyphens {
+      script_runs = worksheet_soft_hyphen_runs(text, script_runs);
+    }
     let mut output = Vec::with_capacity(script_runs.len());
     for mut script_run in script_runs {
       let segment_text = &text[script_run.text_range.clone()];
@@ -3734,7 +3938,7 @@ impl FontResolver {
       options.preserve_default_ignorables = !segment_text.is_empty()
         && ((style.wordprocessing_nominal_control_metrics()
           && segment_text.chars().all(|ch| ch == '\u{202c}'))
-          || (style.wordprocessingml_literal_soft_hyphen()
+          || ((worksheet_hyphens || style.wordprocessingml_literal_soft_hyphen())
             && segment_text.chars().all(|ch| ch == '\u{00ad}')));
       options.small_caps = script_run.small_caps;
       if options.small_caps && style.wordprocessingml_font_slots() {
@@ -5058,14 +5262,23 @@ fn build_style_font_registry_for_slot(
     let office_han_fallback = office_cjk_fallback && script == Some(TextScript::Han);
     if (office_han_fallback || office_han_kana_fallback(style, script))
       && let Ok(primary) = registry.resolve(&request)
-      && !primary.metrics.vertical.wordprocessingml_cjk_line_metrics
     {
+      // Word links missing Han from Yu Gothic and Yu Mincho to SimSun.
+      // Match the realized face, including a Shift-JIS FFN substitution.
+      // MS Gothic, MS Mincho and Meiryo keep their existing links.
+      let yu_link = office_han_fallback
+        && style.wordprocessingml_font_slots()
+        && ["Yu Gothic", "游ゴシック", "Yu Mincho", "游明朝"]
+          .iter()
+          .any(|name| primary.resolved_family.eq_ignore_ascii_case(name));
       // Word and Simplified Chinese Excel headers link missing Han to SimSun.
       // PowerPoint applies its proportional serif link to both Han and kana.
       // Excel's Chinese print path shares the kana link: Calibri and Arial
       // link to Microsoft YaHei and Times New Roman to SimSun. An authored
       // CJK font such as MS Gothic retains its covered glyphs.
-      let family = if office_han_fallback
+      let family = if primary.metrics.vertical.wordprocessingml_cjk_line_metrics {
+        yu_link.then_some("SimSun")
+      } else if office_han_fallback
         || registered_font_is_proportional_serif(&registry, &primary.font_id)
       {
         Some("SimSun")
@@ -5075,7 +5288,7 @@ fn build_style_font_registry_for_slot(
         None
       };
       if let Some(family) = family {
-        register_office_cjk_glyph_link(&mut registry, &request, family);
+        register_office_cjk_glyph_link(&mut registry, &request, family, yu_link);
       }
     }
     if office_cjk_fallback
@@ -5099,7 +5312,7 @@ fn build_style_font_registry_for_slot(
       // Fixed Mincho, Meiryo and YaHei retain their Malgun Gothic links;
       // code-page/Japanese classification alone cannot distinguish them.
       // Keep primary glyph coverage and existing family-specific chains first.
-      register_office_cjk_glyph_link(&mut registry, &request, "Batang");
+      register_office_cjk_glyph_link(&mut registry, &request, "Batang", false);
     }
     if wordprocessingml_east_asia_font_mapping(style, wordprocessingml_font_slot)
       && registry
@@ -5134,13 +5347,19 @@ fn register_office_cjk_glyph_link(
   registry: &mut FontRegistry<'static>,
   request: &FontRequest<'_>,
   family: &'static str,
+  before_named_links: bool,
 ) {
-  let insertion = registry
-    .book
-    .fallback_chains
-    .iter()
-    .position(|chain| chain.requested_family.is_none())
-    .unwrap_or(registry.book.fallback_chains.len());
+  let insertion = if before_named_links {
+    // The default Yu Gothic chain points at Noto Sans CJK JP.
+    0
+  } else {
+    registry
+      .book
+      .fallback_chains
+      .iter()
+      .position(|chain| chain.requested_family.is_none())
+      .unwrap_or(registry.book.fallback_chains.len())
+  };
   registry.book.fallback_chains.insert(
     insertion,
     FontFallbackChain {
@@ -5363,11 +5582,17 @@ struct FontMetrics {
   wordprocessingml_default_charset: Option<ooxmlsdk_fonts::VerticalMetrics>,
 }
 
+enum BalancedSpaceReference {
+  Fixed(f32),
+  RunAverage,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct WordReferenceWidths {
   // Preserve old auto-gap behavior: integral average is halved afterwards.
   half_average_pt: Option<f32>,
   balanced_space_pt: Option<f32>,
+  missing_family: bool,
 }
 
 fn ideal_reference_width(design: u32, units_per_em: u16, size_pt: f32) -> Option<i32> {
@@ -5411,6 +5636,7 @@ fn reference_widths_from_design(
   WordReferenceWidths {
     half_average_pt,
     balanced_space_pt,
+    missing_family: false,
   }
 }
 
@@ -5424,6 +5650,28 @@ fn wordprocessing_reference_widths(
   let Ok(face) = FontRef::from_index(data, resolved.face_index) else {
     return WordReferenceWidths::default();
   };
+  let mut widths = reference_widths_for_face(
+    &face,
+    size,
+    resolved.metrics.vertical.wordprocessingml_cjk_line_metrics,
+    resolved.synthetic_bold,
+  );
+  widths.missing_family = resolved.substitution.as_ref().is_some_and(|substitution| {
+    matches!(
+      substitution.reason,
+      ooxmlsdk_fonts::FontSubstitutionReason::MissingFamily
+        | ooxmlsdk_fonts::FontSubstitutionReason::LastResort
+    )
+  });
+  widths
+}
+
+fn reference_widths_for_face(
+  face: &FontRef<'_>,
+  size: f32,
+  cjk_reference: bool,
+  synthetic_bold: bool,
+) -> WordReferenceWidths {
   let Ok(head) = face.head() else {
     return WordReferenceWidths::default();
   };
@@ -5432,7 +5680,6 @@ fn wordprocessing_reference_widths(
     .ok()
     .and_then(|os2| u32::try_from(os2.x_avg_char_width()).ok())
     .unwrap_or(0);
-  let cjk_reference = resolved.metrics.vertical.wordprocessingml_cjk_line_metrics;
   let fullwidth = if cjk_reference {
     face
       .charmap()
@@ -5453,7 +5700,7 @@ fn wordprocessing_reference_widths(
     head.units_per_em(),
     size,
     cjk_reference,
-    resolved.synthetic_bold,
+    synthetic_bold,
   )
 }
 
@@ -6148,7 +6395,8 @@ mod tests {
               legacy_kerning_uses_glyphs: false,
               reference_widths: WordReferenceWidths {
                 half_average_pt: None,
-                balanced_space_pt: width
+                balanced_space_pt: width,
+                missing_family: false,
               },
               wordprocessingml_default_charset: None,
             }
@@ -7357,6 +7605,24 @@ mod tests {
           .all(|run| run.font_id.0.contains(&name) && !run.approximate),
         "{family}: {runs:?}"
       );
+    }
+    for family in ["Yu Gothic", "Yu Mincho"] {
+      let style = TextStyle {
+        east_asia_font_family: Some(Arc::from(family)),
+        ..base.clone()
+      };
+      let runs = resolver.shape_text_runs("維维護护", &style).unwrap();
+      let name = family.replace(' ', "");
+      assert_eq!(runs.len(), 4, "{family}: {runs:?}");
+      for (run, expected) in runs
+        .iter()
+        .zip([name.as_str(), "SimSun"].into_iter().cycle())
+      {
+        assert!(
+          run.font_id.0.contains(expected) && !run.approximate,
+          "{family}: {runs:?}"
+        );
+      }
     }
     let style = TextStyle {
       east_asia_font_family: Some(Arc::from("MS Mincho")),

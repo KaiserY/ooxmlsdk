@@ -111,7 +111,7 @@ fn resolve_brush(
     }
     let natural = powerpoint_natural_tile_size(&resource.data)?;
     let image =
-      image_data_with_blip_effects(import, slide, resource, &blip.blip_choice, None, None, None);
+      image_data_with_blip_effects(import, slide, resource, &blip.blip_choice, None, None);
     // PowerPoint's glyph brush uses the entire tile sample and a single
     // repeating cell, even when a tile rectangle or flip flag is authored.
     let mut texture = resolved_bitmap_texture(

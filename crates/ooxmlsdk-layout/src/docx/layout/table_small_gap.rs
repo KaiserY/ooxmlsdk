@@ -77,6 +77,132 @@ impl Bands {
   }
 }
 
+fn double_span(x: f32, junction: HorizontalTableBorderJunction) -> Option<(i64, i64)> {
+  if !junction.has_double_above() {
+    return None;
+  }
+  let width = word_table_compound_rails(junction.above?)?
+    .into_iter()
+    .sum::<i64>();
+  let start = wordprocessing_table_device::source_coordinate(x) - (width + 1) / 2;
+  Some((start, start + width))
+}
+
+fn crossed_by_dash(
+  junction: HorizontalTableBorderJunction,
+  width: i64,
+  pattern: WordTableFineDashPattern,
+) -> bool {
+  let below = junction.below.map_or(0, |b| {
+    crate::docx::border_bands::device_bands(b).into_iter().sum()
+  });
+  width > below && i64::from(pattern.thickness_dot_count) > below
+}
+
+pub(super) fn paint_fine_dash_to_double(
+  page: &mut Page,
+  (left, y, right): (f32, f32, f32),
+  border: BorderStyle,
+  leading: HorizontalTableBorderJunction,
+  trailing: HorizontalTableBorderJunction,
+) -> bool {
+  let Some((near, far)) = double_span(right, trailing) else {
+    return false;
+  };
+  let Some(axis) = WordTableDeviceAxis::new(page.setup.width_pt) else {
+    return false;
+  };
+  let Some(perpendicular) = leading.above.filter(|b| {
+    Some(*b) == leading.below && !b.compound && b.dash_pattern == BorderDashPattern::Solid
+  }) else {
+    return false;
+  };
+  let width = crate::docx::border_bands::device_bands(perpendicular)[0];
+  let start = wordprocessing_table_device::source_coordinate(left) + width / 2;
+  if start >= near {
+    return false;
+  }
+  let pattern = word_table_fine_dash_pattern(border.width_pt);
+  let top = wordprocessing_table_device::source_coordinate(y - border.width_pt / 2.0);
+  let (_, top_pt, _, _) = word_device_rectangle(page, (start, top, near, top + 1));
+  push_horizontal_fine_dash_tiles(
+    page,
+    axis,
+    start as f64,
+    near as f64,
+    top_pt,
+    pattern,
+    border.color,
+  );
+  if crossed_by_dash(trailing, far - near, pattern) {
+    // Native double-width sweeps split the crossing at one horizontal
+    // brush width. Each part has its own destination and bitmap sampler.
+    let split = (near + i64::from(pattern.thickness_dot_count)).min(far);
+    for (from, to) in [(near, split), (split, far)] {
+      let dots = (to - from) as u32;
+      if dots == 0 {
+        continue;
+      }
+      if let Some(tile) = word_table_fine_dash_device_bitmap(
+        pattern,
+        from,
+        dots,
+        (dots / 3).max(1),
+        true,
+        border.color,
+      ) {
+        let x = axis.device_dot_to_output_pt(from as f64);
+        let end = axis.device_dot_to_output_pt(to as f64);
+        push_word_table_border_axis_bitmap(
+          page,
+          true,
+          x,
+          top_pt,
+          end - x,
+          pattern.thickness_pt,
+          tile,
+        );
+      }
+    }
+  }
+  true
+}
+
+pub(super) fn paint_after_fine_dash(
+  page: &mut Page,
+  (left, y, right): (f32, f32, f32),
+  border: BorderStyle,
+  previous: BorderStyle,
+  leading: HorizontalTableBorderJunction,
+  trailing: HorizontalTableBorderJunction,
+) -> bool {
+  if previous.dash_pattern != BorderDashPattern::FineDashed {
+    return false;
+  }
+  let Some((near, far)) = double_span(left, leading) else {
+    return false;
+  };
+  let Some(bands) = Bands::from_border(Some(border), false) else {
+    return false;
+  };
+  let start = if crossed_by_dash(
+    leading,
+    far - near,
+    word_table_fine_dash_pattern(previous.width_pt),
+  ) {
+    far
+  } else {
+    near
+  };
+  let end = double_span(right, trailing).map_or_else(
+    || wordprocessing_table_device::source_coordinate(right),
+    |(near, _)| near,
+  );
+  let top = wordprocessing_table_device::source_coordinate(y - border.width_pt / 2.0);
+  horizontal_strip(page, bands, (start, top, end, top + bands.extent()), false);
+  true
+}
+
 pub(super) fn paint_horizontal(
   page: &mut Page,
   (left, y, right): (f32, f32, f32),
@@ -154,7 +280,7 @@ fn fill(page: &mut Page, bounds: (i64, i64, i64, i64), color: Option<RgbColor>) 
   let Some(color) = color.filter(|_| right > left && bottom > top) else {
     return;
   };
-  let (x_pt, y_pt, width_pt, height_pt) = word_table_device_rectangle(page, bounds);
+  let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, bounds);
   page.items.push(PageItem::Fill(FillItem {
     x_pt,
     y_pt,
@@ -360,6 +486,32 @@ mod tests {
   }
 
   #[test]
+  fn fine_dash_crosses_the_whole_double_divider_above_a_thinner_rule() {
+    let fine = word_table_fine_dash_pattern(3.0);
+    for compound_pattern in [BorderCompoundPattern::Equal, BorderCompoundPattern::Double] {
+      let double = BorderStyle {
+        width_pt: 4.5,
+        compound: true,
+        compound_pattern,
+        ..Default::default()
+      };
+      let dotted = BorderStyle {
+        width_pt: 1.5,
+        dash_pattern: BorderDashPattern::Dotted,
+        ..Default::default()
+      };
+      let crossing = HorizontalTableBorderJunction::internal(Some(double), Some(dotted));
+      assert_eq!(double_span(220.6, crossing), Some((1820, 1856)));
+      assert!(crossed_by_dash(crossing, 36, fine));
+      assert!(!crossed_by_dash(
+        HorizontalTableBorderJunction::internal(Some(double), Some(double)),
+        36,
+        fine,
+      ));
+    }
+  }
+
+  #[test]
   fn triple_small_gap_internal_t_join_matches_native_colored_bands() {
     let horizontal = BorderStyle {
       width_pt: 6.0,
@@ -401,15 +553,14 @@ mod tests {
       // sourceY762; 49 painted dots plus one blue row-inset residual.
       for (row, dy) in [3, 9, 24, 40, 46].into_iter().enumerate() {
         for (column, dx) in [3, 9, 24, 40, 46].into_iter().enumerate() {
-          let (x, y, w, h) =
-            word_table_device_rectangle(&page, (530 + dx, 762 + dy, 531 + dx, 763 + dy));
+          let (x, y, w, h) = word_device_rectangle(&page, (530 + dx, 762 + dy, 531 + dx, 763 + dy));
           assert_eq!(
             color_at(&page, x + w / 2.0, y + h / 2.0),
             native[row][if trailing { 4 - column } else { column }]
           );
         }
       }
-      let (x, y, w, h) = word_table_device_rectangle(&page, (533, 811, 534, 812));
+      let (x, y, w, h) = word_device_rectangle(&page, (533, 811, 534, 812));
       assert_eq!(color_at(&page, x + w / 2.0, y + h / 2.0), Some(BLUE));
       assert!(paint_horizontal(
         &mut page,
@@ -503,8 +654,7 @@ mod tests {
     }
     for (row, dy) in [3, 9, 24, 40, 46].into_iter().enumerate() {
       for (column, dx) in [3, 9, 24, 40, 46].into_iter().enumerate() {
-        let (x, y, w, h) =
-          word_table_device_rectangle(&page, (530 + dx, 762 + dy, 531 + dx, 763 + dy));
+        let (x, y, w, h) = word_device_rectangle(&page, (530 + dx, 762 + dy, 531 + dx, 763 + dy));
         assert_eq!(
           color_at(&page, x + w / 2.0, y + h / 2.0),
           native[row][column]

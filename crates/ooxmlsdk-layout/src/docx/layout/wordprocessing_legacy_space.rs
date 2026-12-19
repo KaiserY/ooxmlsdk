@@ -9,6 +9,29 @@ pub(super) fn fits(fit: LineShrinkFit<'_>, metrics: &mut TextMetrics) -> bool {
   fits_with_tail(fit, std::iter::empty(), metrics)
 }
 
+fn inline_bitmap(item: &PageItem) -> bool {
+  matches!(item, PageItem::Image(image) if !image.floating
+    && image.metafile_fixed_output_profile == crate::common::MetafileFixedOutputProfile::WordInlinePicfBitmap)
+}
+
+// Word keeps the single blank touching either side of a PICF bitmap at
+// natural width. Replacing either adjacent blank with an equal-width stop
+// leaves the wrap threshold unchanged. A second blank can still contract.
+pub(super) fn contractible_text<'a>(
+  items: &[PageItem],
+  index: usize,
+  text: &'a str,
+) -> (&'a str, usize) {
+  let leading = usize::from(
+    text.starts_with(' ') && index > 0 && items.get(index - 1).is_some_and(inline_bitmap),
+  );
+  let mut text = &text[leading..];
+  if items.get(index + 1).is_some_and(inline_bitmap) {
+    text = text.strip_suffix(' ').unwrap_or(text);
+  }
+  (text, leading)
+}
+
 fn fits_with_tail<'a>(
   fit: LineShrinkFit<'_>,
   tail: impl Iterator<Item = (&'a str, &'a TextStyle)>,
@@ -37,13 +60,21 @@ fn fits_with_tail<'a>(
       trailing = suffix as f32 * per_space;
     }
   };
-  for item in fit.items.iter().skip(fit.item_start) {
+  let items = &fit.items[fit.item_start..];
+  for (index, item) in items.iter().enumerate() {
     if let PageItem::Text(text) = item {
-      push(&text.text, &text.style);
+      push(contractible_text(items, index, &text.text).0, &text.style);
     }
   }
-  push(fit.chunk, fit.style);
-  push(fit.text, fit.style);
+  if fit.chunk.is_empty() {
+    push(contractible_text(items, items.len(), fit.text).0, fit.style);
+  } else {
+    push(
+      contractible_text(items, items.len(), fit.chunk).0,
+      fit.style,
+    );
+    push(fit.text, fit.style);
+  }
   for (text, style) in tail {
     push(text, style);
   }
@@ -151,6 +182,8 @@ pub(super) struct Portion {
   pub index: usize,
   pub x: f32,
   pub spaces: usize,
+  pub advance_spaces: usize,
+  pub leading: usize,
   pub adjustment: f32,
 }
 
@@ -230,12 +263,16 @@ mod tests {
           index: 0,
           x: 0.0,
           spaces: 5,
+          advance_spaces: 5,
+          leading: 0,
           adjustment: 0.9741211,
         },
         Portion {
           index: 1,
           x: 1.0,
           spaces: 4,
+          advance_spaces: 4,
+          leading: 0,
           adjustment: 0.5786133,
         },
       ];

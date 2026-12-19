@@ -121,6 +121,20 @@ pub fn resize_gdiplus_bilinear(source: RgbaImage, target_size: (u32, u32)) -> Rg
   filter_bilinear(&source, target_size, axes)
 }
 
+/// Sample an axis-aligned window with edge clamping on both axes.
+pub fn gdiplus_bilinear_rgba_window(
+  source: &RgbaImage,
+  target: (u32, u32),
+  origin: [f32; 2],
+  step: [f32; 2],
+) -> RgbaImage {
+  if source.width() == 0 || source.height() == 0 {
+    return RgbaImage::new(target.0, target.1);
+  }
+  let axes = bilinear_axes(source.dimensions(), target, origin, step);
+  filter_bilinear(source, target, axes)
+}
+
 /// Samples a window from the reduced color plane. GDI+'s 24-bit target uses
 /// black for taps that extend beyond the reduced source.
 pub fn gdiplus_bilinear_rgb_window(
@@ -191,9 +205,144 @@ pub fn resize_gdiplus_straight_rgba_bilinear(
   resized
 }
 
+/// Integral from zero of the Keys cubic with a = -1. GDI+ impulse images
+/// show that each source texel contributes its unit interval under this
+/// kernel. On a shrinking axis the support expands with the source footprint.
+pub fn gdiplus_cubic_integral(x: f64) -> f64 {
+  let t = x.abs().min(2.0);
+  let area = if t <= 1.0 {
+    t + t * t * t * (t * 0.25 - 2.0 / 3.0)
+  } else {
+    // Express the outer segment relative to 2 to retain the small negative lobe.
+    let d = t - 2.0;
+    0.5 - d * d * d * (1.0 / 3.0 + d * 0.25)
+  };
+  area.copysign(x)
+}
+
+// GDI+ looks up the integrated Keys filter at the center of each 1/128
+// interval. The sign of the distance matters at an exact table boundary.
+fn cubic_sample_area(distance: f64) -> f64 {
+  gdiplus_cubic_integral(((distance * 128.).floor() + 0.5) / 128.)
+}
+
+struct BicubicAxis {
+  count: u32,
+  origin: f64,
+  step: f64,
+}
+
+impl BicubicAxis {
+  fn taps(&self, index: u32, weights: &mut Vec<(u32, f64)>) {
+    let center = self.origin + (f64::from(index) + 0.5) * self.step;
+    let scale = self.step.max(1.);
+    let first = (center - 2. * scale).floor() as i64;
+    let end = (center + 2. * scale).ceil() as i64;
+    let period = 2 * i64::from(self.count);
+    weights.clear();
+    let edge = |p: i64| cubic_sample_area((p as f64 - center) / scale);
+    let mut left = edge(first);
+    for p in first..end {
+      let right = edge(p + 1);
+      // WrapModeTileFlipXY mirrors the source at each bitmap edge.
+      let sample = p.rem_euclid(period);
+      weights.push((sample.min(period - 1 - sample) as u32, right - left));
+      left = right;
+    }
+  }
+}
+
+fn cubic_pixel(weights: &[(u32, f64)], sample: impl Fn(u32) -> [u8; 4]) -> [u8; 4] {
+  let mut sum = [0.; 4];
+  for &(position, weight) in weights {
+    for (channel, value) in sum.iter_mut().zip(sample(position)) {
+      *channel += weight * f64::from(value);
+    }
+  }
+  sum.map(|v| v.round().clamp(0., 255.) as u8)
+}
+
+/// Draw a source window into a straight RGBA bitmap using the GDI+
+/// HighQualityBicubic image filter. Each axis writes a clamped byte plane.
+/// A single floating point convolution changes hard color-key boundaries.
+pub fn gdiplus_bicubic_window(
+  source: &RgbaImage,
+  [left, top, width, height]: [f64; 4],
+  (tw, th): (u32, u32),
+) -> Option<RgbaImage> {
+  use crate::raster::associate;
+  if tw == 0
+    || th == 0
+    || !(width > 0.
+      && height > 0.
+      && left >= 0.
+      && top >= 0.
+      && left + width <= f64::from(source.width()).next_up()
+      && top + height <= f64::from(source.height()).next_up())
+  {
+    return None;
+  }
+  let x_axis = BicubicAxis {
+    count: source.width(),
+    origin: left,
+    step: width / f64::from(tw),
+  };
+  let y_axis = BicubicAxis {
+    count: source.height(),
+    origin: top,
+    step: height / f64::from(th),
+  };
+  // Only the rows under the vertical filter can contribute to a narrow crop.
+  let radius = 2. * y_axis.step.max(1.);
+  let first = (top - radius).floor() as u32;
+  let end = ((top + height + radius).ceil() as u32).min(source.height());
+  let mut rows = RgbaImage::new(tw, end - first);
+  let mut weights = Vec::new();
+  for x in 0..tw {
+    x_axis.taps(x, &mut weights);
+    for y in first..end {
+      let pixel = cubic_pixel(&weights, |i| associate(source.get_pixel(i, y).0));
+      rows.put_pixel(x, y - first, Rgba(pixel));
+    }
+  }
+  let mut output = RgbaImage::new(tw, th);
+  for y in 0..th {
+    y_axis.taps(y, &mut weights);
+    for x in 0..tw {
+      let [r, g, b, a] = cubic_pixel(&weights, |j| rows.get_pixel(x, j - first).0);
+      let [r, g, b] = gdiplus_unassociate_rgb([r, g, b], a);
+      output.put_pixel(x, y, Rgba([r, g, b, a]));
+    }
+  }
+  Some(output)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bicubic_window_rounds_each_axis_and_reflects_outer_samples() {
+    let source = RgbaImage::from_fn(80, 68, |x, y| {
+      if x >= 2 && y >= 2 {
+        Rgba([0, 255, 0, 255])
+      } else {
+        Rgba([255, 0, 0, 0])
+      }
+    });
+    let result = gdiplus_bicubic_window(&source, [0., 0., 80., 68.], (81, 69)).unwrap();
+    // A8 step responses from PowerPoint's lossless print mask.
+    assert_eq!(
+      [0, 1, 2, 3].map(|x| result.get_pixel(x, 32)[3]),
+      [0, 14, 233, 255]
+    );
+    assert_eq!(
+      [0, 1, 2, 3].map(|y| result.get_pixel(40, y)[3]),
+      [0, 14, 232, 255]
+    );
+    assert!(result.pixels().all(|p| p[0] == 0 && p[2] == 0));
+    assert!(gdiplus_bicubic_window(&source, [0., 0., 80., 0.], (81, 69)).is_none());
+  }
 
   #[test]
   fn bilinear_keeps_both_fixed_point_weights_until_the_final_rounding() {

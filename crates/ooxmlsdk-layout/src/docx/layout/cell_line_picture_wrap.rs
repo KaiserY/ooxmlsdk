@@ -14,7 +14,7 @@ pub(super) struct Plan {
 }
 
 pub(super) fn owns(placement: FloatingImagePlacement, flow: FlowContext) -> bool {
-  cell_owned_drawingml_object(placement, flow)
+  cell_owned_floating_object(placement, flow)
     && flow.layout_cell_bounds.is_some()
     // The table owns pagination of this complete logical cell. Bounded row
     // fragments keep their separate physical-page replay owner.

@@ -257,6 +257,266 @@ pub fn finance_yield(
   }
 }
 
+// Project each payment from the original day so a short February does
+// not move every payment that follows it to the end of the month.
+struct CouponSchedule {
+  month: i32,
+  day: u32,
+  month_end: bool,
+  step: i32,
+}
+
+struct SettlementPeriod {
+  count: i32,
+  elapsed: f64,
+  days: f64,
+}
+
+impl SettlementPeriod {
+  fn time(&self, payment: i32) -> f64 {
+    (f64::from(payment) * self.days - self.elapsed) / self.days
+  }
+
+  // Discount each coupon and the redemption separately on the same par
+  // scale. Cancelling the first discount changes printed duration digits.
+  fn cash_flows(&self, coupon: f64, redemption: f64, growth: f64) -> (f64, f64) {
+    let mut price = 0.0;
+    let mut weighted_time = 0.0;
+    let mut denominator = 1.0;
+    for index in 1..=self.count {
+      let time = self.time(index);
+      denominator = growth.powf(time);
+      price += coupon / denominator;
+      weighted_time += coupon * time / denominator;
+    }
+    price += redemption / denominator;
+    weighted_time += redemption * self.time(self.count) / denominator;
+    (price, weighted_time)
+  }
+
+  fn yield_per_period(&self, coupon: f64, redemption: f64, price: f64) -> Option<f64> {
+    // The time-weighted present value is also minus the derivative of
+    // the dirty price with respect to the log of the growth factor.
+    let mut rate = (coupon + (redemption - price) / f64::from(self.count)) / price;
+    let mut low = -1.0;
+    let mut high = f64::INFINITY;
+    for _ in 0..100 {
+      let (value, weighted_time) = self.cash_flows(coupon, redemption, 1.0 + rate);
+      let diff = value - price;
+      if diff.abs() <= 1e-13 * price {
+        return Some(rate);
+      }
+      if diff > 0.0 {
+        low = rate;
+      } else {
+        high = rate;
+      }
+      let next = rate + diff * (1.0 + rate) / weighted_time;
+      rate = if next > low && next < high {
+        next
+      } else if high.is_finite() {
+        low.midpoint(high)
+      } else {
+        2.0 * rate + 1.0
+      };
+    }
+    None
+  }
+}
+
+impl CouponSchedule {
+  fn new(anchor: i32, frequency: i32) -> Option<Self> {
+    if !is_coupon_frequency(frequency) {
+      return None;
+    }
+    let (year, month, day) = date_from_serial(anchor)?;
+    Some(Self {
+      month: year * 12 + month as i32 - 1,
+      day,
+      month_end: day == last_day_of_month(year, month),
+      step: 12 / frequency,
+    })
+  }
+
+  fn payment(&self, index: i32) -> Option<i32> {
+    let serial_month = self.month + index * self.step;
+    let year = serial_month.div_euclid(12);
+    let month = serial_month.rem_euclid(12) + 1;
+    let last = last_day_of_month(year, month as u32);
+    let day = if self.month_end {
+      last
+    } else {
+      self.day.min(last)
+    };
+    Some(date_serial(year, month, day as i32)? as i32)
+  }
+
+  fn on_or_before(&self, date: i32) -> Option<i32> {
+    let (year, month, _) = date_from_serial(date)?;
+    let index = (year * 12 + month as i32 - 1 - self.month).div_euclid(self.step);
+    Some(index - i32::from(self.payment(index)? > date))
+  }
+
+  fn settlement(&self, settle: i32, basis: i32) -> Option<SettlementPeriod> {
+    let index = self.on_or_before(settle)?;
+    let previous = self.payment(index)?;
+    if previous < 0 || index >= 0 {
+      return None;
+    }
+    let length = if basis == 1 {
+      f64::from(self.payment(index + 1)? - previous)
+    } else {
+      f64::from(finance_days_in_year(basis)?) * f64::from(self.step) / 12.0
+    };
+    let accrued = if settle == previous {
+      0.0
+    } else {
+      accrual_days(previous, settle, basis)?
+    };
+    Some(SettlementPeriod {
+      count: -index,
+      elapsed: accrued,
+      days: length,
+    })
+  }
+}
+
+fn accrual_days(start: i32, end: i32, basis: i32) -> Option<f64> {
+  let days = match basis {
+    0 => {
+      let (y1, m1, d1) = date_from_serial(start)?;
+      let (y2, m2, d2) = date_from_serial(end)?;
+      // Test the unadjusted start day before moving February's last
+      // day to 30. A following 31st can still contribute a full day.
+      let february_end = m1 == 2 && d1 == last_day_of_month(y1, m1);
+      let end_day = if february_end && m2 == 2 && d2 == last_day_of_month(y2, m2) {
+        30
+      } else if d1 >= 30 {
+        d2.min(30)
+      } else {
+        d2
+      };
+      let start_day = if february_end { 30 } else { d1.min(30) };
+      (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + end_day as i32 - start_day as i32
+    }
+    4 => super::datetime::days360(start, end, true)?,
+    _ => end - start,
+  };
+  Some(f64::from(days))
+}
+
+fn odd_coupon_days(start: i32, end: i32, basis: i32) -> Option<f64> {
+  if basis != 0 {
+    return accrual_days(start, end, basis);
+  }
+  // For a complete coupon and the redemption stub Excel adjusts both
+  // ends of the US 30/360 period, including the last day of February.
+  let day_number = |serial| {
+    let (year, month, day) = date_from_serial(serial)?;
+    let adjusted = if month == 2 && day == last_day_of_month(year, month) {
+      30
+    } else {
+      day.min(30)
+    };
+    Some(360 * year + 30 * month as i32 + adjusted as i32)
+  };
+  Some(f64::from(day_number(end)? - day_number(start)?))
+}
+
+pub(crate) fn excel_odd_last(args: OddPeriodArgs, price: bool) -> Option<f64> {
+  let schedule = CouponSchedule::new(args.maturity, args.frequency)?;
+  let count = schedule.settlement(args.last_coupon, args.basis)?.count;
+  let mut payments = CouponSchedule::new(args.last_coupon, args.frequency)?;
+  payments.month_end = false;
+  let mut start = args.last_coupon;
+  let mut full = 0.0;
+  let mut accrued = 0.0;
+  let mut remaining = 0.0;
+  for period in 1..=count {
+    // Work forward from the previous payment. A short month clamps
+    // the next date and that day anchors the following payment.
+    let end = payments.payment(period)?;
+    payments.day = date_from_serial(end)?.2;
+    let limit = if period == count { args.maturity } else { end };
+    let length = odd_coupon_days(start, end, args.basis)?;
+    full += odd_coupon_days(start, limit, args.basis)? / length;
+    if args.settle > limit {
+      accrued += 1.0;
+    } else if args.settle > start {
+      accrued += accrual_days(start, args.settle, args.basis)? / length;
+    }
+    let until = end.min(limit);
+    if args.settle < until {
+      remaining += accrual_days(args.settle.max(start), until, args.basis)? / length;
+    }
+    start = end;
+  }
+  let frequency = f64::from(args.frequency);
+  let coupon = 100.0 * args.rate / frequency;
+  let payoff = args.redemption + coupon * full;
+  if price {
+    Some(payoff / (1.0 + remaining * args.value / frequency) - accrued * coupon)
+  } else {
+    Some((payoff / (args.value + coupon * accrued) - 1.0) * frequency / remaining)
+  }
+}
+
+pub(crate) fn excel_accrual(
+  issue: i32,
+  first_interest: i32,
+  settlement: i32,
+  frequency: i32,
+  basis: i32,
+  from_issue: bool,
+) -> Option<f64> {
+  if first_interest <= 0 || issue < 0 || issue >= settlement {
+    return None;
+  }
+  let schedule = CouponSchedule::new(first_interest, frequency)?;
+  let frequency = f64::from(frequency);
+  let regular = f64::from(finance_days_in_year(basis)?) / frequency;
+  let previous = schedule.payment(-1)?;
+  if previous < 0 {
+    return None;
+  }
+  // Excel uses the coupon ending at first_interest to normalize the
+  // settlement part, including when settlement falls in a later period.
+  let length = if basis == 1 {
+    f64::from(first_interest - previous)
+  } else {
+    regular
+  };
+  let last = if from_issue && settlement > first_interest {
+    schedule.on_or_before(settlement - 1)?
+  } else {
+    -1
+  };
+  let start = schedule.payment(last)?;
+  let mut periods = accrual_days(issue.max(start), settlement, basis)? / length;
+  if issue < start {
+    // Count complete periods arithmetically, then prorate the initial stub.
+    let first = schedule.on_or_before(issue)?;
+    let left = schedule.payment(first)?;
+    if left < 0 {
+      return None;
+    }
+    let aligned = left == issue;
+    if !aligned {
+      let right = schedule.payment(first + 1)?;
+      let denominator = if matches!(basis, 1 | 4) {
+        accrual_days(left, right, basis)?
+      } else {
+        regular
+      };
+      periods += accrual_days(issue, right, basis)? / denominator;
+    }
+    if from_issue {
+      periods += f64::from(last - first - i32::from(!aligned));
+    }
+  }
+  Some(periods / frequency)
+}
+
 pub fn finance_accrint(
   issue: i32,
   settle: i32,
@@ -363,6 +623,71 @@ pub fn finance_intrate(
   Some(((redemption / investment) - 1.0) / finance_year_diff(settle, maturity, basis)?)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TbillKind {
+  Eq,
+  Price,
+  Yield,
+}
+
+impl TbillKind {
+  pub(crate) fn calculate(
+    self,
+    settle: i32,
+    maturity: i32,
+    value: f64,
+    excel: bool,
+  ) -> Option<f64> {
+    if !excel {
+      let calc = match self {
+        Self::Eq => finance_tbilleq,
+        Self::Price => finance_tbillprice,
+        Self::Yield => finance_tbillyield,
+      };
+      return calc(settle, maturity, value);
+    }
+
+    let days = maturity.checked_sub(settle)?;
+    if value <= 0.0 || !(1..=366).contains(&days) {
+      return None;
+    }
+    // A full extra day requires February 29 in the term, counting
+    // settlement but excluding maturity. Serial 60 is Excel's leap day.
+    if days == 366 && settle > 60 {
+      let (year, month, _) = date_from_serial(settle)?;
+      if !is_leap_year(year + i32::from(month > 2)) {
+        return None;
+      }
+    }
+    let days = f64::from(days);
+    match self {
+      Self::Yield => Some((100.0 - value) / value * 360.0 / days),
+      Self::Price => {
+        let price = 100.0 * (1.0 - value * days / 360.0);
+        (price >= 0.0).then_some(price)
+      }
+      Self::Eq if days <= 182.0 => {
+        let balance = 360.0 - value * days;
+        if balance == 0.0 {
+          return Some(0.0);
+        }
+        (balance > 0.0).then_some(365.0 * value / balance)
+      }
+      Self::Eq => {
+        // For a longer term solve the semiannual yield from the
+        // discounted price per 100. Only a 366-day bill uses 366 here.
+        let price = 100.0 - value * 100.0 * days / 360.0;
+        if price <= 0.0 {
+          return None;
+        }
+        let t = days / days.max(365.0);
+        let factor = 2.0 * t - 1.0;
+        Some(2.0 * ((t * t + factor * (100.0 / price - 1.0)).sqrt() - t) / factor)
+      }
+    }
+  }
+}
+
 pub fn finance_tbilleq(settle: i32, maturity: i32, discount: f64) -> Option<f64> {
   let maturity = maturity.checked_add(1)?;
   let days = finance_days360_us(settle, maturity)?;
@@ -401,6 +726,58 @@ pub fn financial_oddlyield(args: OddPeriodArgs) -> Option<f64> {
   yield_value /= args.value + ai * 100.0 * args.rate / frequency;
   yield_value -= 1.0;
   Some(yield_value * frequency / dsci)
+}
+
+pub(crate) fn excel_amordegrc(
+  cost: f64,
+  date: i32,
+  first_period: i32,
+  residual: f64,
+  period: f64,
+  rate: f64,
+  basis: i32,
+) -> Option<f64> {
+  let life = rate.recip().ceil();
+  let coefficient = match life as u32 {
+    0..=2 => return None,
+    3..=4 => 1.5,
+    5..=6 => 2.0,
+    _ => 2.5,
+  };
+  let period = period.floor();
+  let rate = rate * coefficient;
+  let (fraction, periods) = if date == first_period {
+    (1.0, life - 1.0)
+  } else {
+    (yearfrac(date, first_period, basis)?, life)
+  };
+  if period >= periods || cost == residual {
+    return Some(0.0);
+  }
+  // Excel rounds the initial charge once. Subsequent periods use the
+  // unrounded declining balance and split the final two charges equally.
+  let first = (cost * rate * fraction).min(cost - residual).round();
+  if period == 0.0 {
+    return Some(first);
+  }
+  let final_pair = periods - 2.0;
+  let elapsed = period.min(final_pair) - 1.0;
+  let balance = (cost - first) * (1.0 - rate).powf(elapsed);
+  let charge = if period >= final_pair {
+    balance * 0.5
+  } else {
+    balance * rate
+  };
+  let remaining = if period > final_pair {
+    balance - charge
+  } else {
+    balance
+  };
+  Some(if remaining < residual {
+    0.0
+  } else {
+    charge.round()
+  })
 }
 
 pub fn financial_amordegrc(
@@ -465,6 +842,69 @@ pub fn financial_amorlinc(
     0.0
   };
   Some(result.max(0.0))
+}
+
+pub(crate) struct Bond {
+  pub(crate) settle: i32,
+  pub(crate) maturity: i32,
+  pub(crate) rate: f64,
+  pub(crate) redemption: f64,
+  pub(crate) frequency: i32,
+  pub(crate) basis: i32,
+}
+
+impl Bond {
+  pub(crate) fn price_or_yield(&self, value: f64, price: bool) -> Option<f64> {
+    let schedule = CouponSchedule::new(self.maturity, self.frequency)?;
+    let period = schedule.settlement(self.settle, self.basis)?;
+    let frequency = f64::from(self.frequency);
+    let coupon = self.rate * 100.0 / frequency;
+    let accrued = coupon * period.elapsed / period.days;
+    if price {
+      let rate = value / frequency;
+      let total = if period.count == 1 {
+        (self.redemption + coupon) / (1.0 + period.time(1) * rate)
+      } else {
+        period.cash_flows(coupon, self.redemption, 1.0 + rate).0
+      };
+      return Some(total - accrued);
+    }
+    if period.count == 1 {
+      // With one payment remaining, YIELD measures both intervals
+      // directly, even under the actual/360 and actual/365 conventions.
+      let days = if matches!(self.basis, 1..=3) {
+        f64::from(self.maturity - schedule.payment(-1)?)
+      } else {
+        period.days
+      };
+      let remaining = accrual_days(self.settle, self.maturity, self.basis)?;
+      let paid = value + coupon * period.elapsed / days;
+      return Some(((self.redemption + coupon) / paid - 1.0) * days * frequency / remaining);
+    }
+    Some(frequency * period.yield_per_period(coupon, self.redemption, value + accrued)?)
+  }
+}
+
+pub(crate) fn excel_duration(
+  settle: i32,
+  maturity: i32,
+  coupon: f64,
+  yield_value: f64,
+  frequency: i32,
+  basis: i32,
+) -> Option<f64> {
+  let schedule = CouponSchedule::new(maturity, frequency)?;
+  let period = schedule.settlement(settle, basis)?;
+  let frequency = f64::from(frequency);
+  let payment = 100.0 * coupon / frequency;
+  let discount = 1.0 + yield_value / frequency;
+  let maturity_time = period.time(period.count);
+  if coupon == 0.0 {
+    return Some(maturity_time / frequency);
+  }
+
+  let (price, weighted_time) = period.cash_flows(payment, 100.0, discount);
+  Some(weighted_time / price / frequency)
 }
 
 pub fn finance_duration(
@@ -607,6 +1047,54 @@ fn financial_xirr_derivative(values: &[f64], dates: &[f64], rate: f64) -> f64 {
     result -= exponent * values[index] / r.powf(exponent + 1.0);
   }
   result
+}
+
+// Excel accumulates the flows in order from period zero. NPV applies
+// the first period's discount to the complete sum. Moving it inside
+// the loop or cancelling near-opposite terms changes the sign at IRR.
+pub(crate) fn excel_present_value(values: &[f64], growth: f64) -> f64 {
+  let mut sum = 0.;
+  let mut divisor = 1.;
+  for value in values {
+    sum += value / divisor;
+    divisor *= growth;
+  }
+  sum
+}
+
+pub(crate) fn excel_irr(values: &[f64], guess: f64) -> Option<f64> {
+  if guess <= -1. || !values.iter().any(|v| *v < 0.) || !values.iter().any(|v| *v > 0.) {
+    return None;
+  }
+  // Excel's secant iteration operates on the discount factor. Probing
+  // IRR with positive and negative flows shows the initial perturbation
+  // follows the sign of the present value. Check both convergence tests
+  // before returning, especially for large flows and repeated roots.
+  let mut previous = (1. + guess).recip();
+  let mut prior_value = excel_present_value(values, previous.recip());
+  if prior_value == 0. {
+    return Some(previous.recip() - 1.);
+  }
+  let mut factor = previous + 0.001_f64.copysign(prior_value);
+  let mut value = excel_present_value(values, factor.recip());
+  for _ in 0..40 {
+    if value == 0. && factor > 0. {
+      return Some(factor.recip() - 1.);
+    }
+    let next = factor - (factor - previous) * value / (value - prior_value);
+    if !next.is_finite() || next == 0. {
+      return None;
+    }
+    let next_value = excel_present_value(values, next.recip());
+    if next > 0. && (next - factor).abs() < 1e-7 && next_value.abs() < 1e-7 {
+      return Some(next.recip() - 1.);
+    }
+    previous = factor;
+    prior_value = value;
+    factor = next;
+    value = next_value;
+  }
+  None
 }
 
 pub fn financial_irr(values: &[f64], guess: f64) -> Option<f64> {
@@ -1237,6 +1725,29 @@ mod tests {
       date_serial(2008, 5, 15).map(|value| value as i32)
     );
     assert_eq!(finance_coupnum(settle, maturity, 2, 0), Some(6.0));
+  }
+
+  #[test]
+  fn excel_irr_keeps_the_signed_residual_of_the_discounted_cash_flows() {
+    let values = [-70000., 12000., 15000., 18000., 21000., 26000.];
+    for (end, guess, expected) in [
+      (5, 0.1, -2.2301668404037986e-11),
+      (6, 0.1, 1.7978455545908017e-9),
+      (6, 0.05, 2.343560313246835e-11),
+      (3, -0.1, -2.48418542723712e-10),
+      (3, -0.05, -1.6604818382058535e-9),
+    ] {
+      let flows = &values[..end];
+      let growth = 1. + excel_irr(flows, guess).unwrap();
+      let npv = excel_present_value(flows, growth) / growth;
+      assert!(
+        (npv - expected).abs() < 1e-16,
+        "{flows:?} at {guess}: {npv}"
+      );
+    }
+    assert_eq!(excel_irr(&values, -1.), None);
+    assert_eq!(excel_irr(&values[1..], 0.1), None);
+    assert!(excel_irr(&[1., -4., 4.], 0.1).is_some_and(|r| (r - 1.).abs() < 1e-6));
   }
 
   #[test]

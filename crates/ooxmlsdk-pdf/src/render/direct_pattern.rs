@@ -27,6 +27,7 @@ enum PatternKey {
   Hatch {
     fill: common::PatternFill,
     sampling: PatternSampling,
+    cell_bits: [u32; 4],
     matrix_bits: [u32; 6],
   },
   Texture {
@@ -37,8 +38,39 @@ enum PatternKey {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PatternSampling {
-  image_size_px: u8,
+  image_size_px: [u8; 2],
   tile_repetitions: u8,
+}
+
+struct TileGeometry {
+  period: [f32; 2],
+  image: [f32; 2],
+  matrix: [f32; 6],
+}
+
+impl TileGeometry {
+  fn new(period: [f32; 2], matrix: [f32; 6]) -> Self {
+    Self {
+      period,
+      image: period,
+      matrix,
+    }
+  }
+
+  fn powerpoint_wmf([x, y]: [f32; 2], pitch: [f32; 2]) -> Self {
+    // PowerPoint writes the physical tile size in the image transform
+    // and a five-significant-digit period in the tiling dictionary.
+    // Cover the closed far edge even when the period rounded up. The
+    // pattern BBox clips the image at the repeat boundary.
+    let physical = pitch.map(|step| step * 8.);
+    let period = physical.map(ooxmlsdk_layout::units::office_pdf_matrix_number);
+    let image = std::array::from_fn(|i| physical[i].max(period[i].next_up()));
+    Self {
+      period,
+      image,
+      matrix: [1., 0., 0., -1., x, y],
+    }
+  }
 }
 
 #[derive(Debug)]
@@ -89,6 +121,49 @@ impl DirectPatternSet {
     }
   }
 
+  /// A PowerPoint line widened with the stock flat cap has two parallel
+  /// edges. At an exact decimal tie the near and far ends round on opposite
+  /// sides in PDF page space. Quantize the two ends independently. A
+  /// single rounded rectangle loses the fractional edge coverage.
+  pub(super) fn slide_pattern_band(
+    &self,
+    outline: &[common::PathCommand],
+    page_height: f32,
+  ) -> Option<[common::PathCommand; 5]> {
+    use common::PathCommand::{Close, LineTo, MoveTo};
+    use ooxmlsdk_layout::units::office_pdf_matrix_number;
+    if self.engine_kind != common::LayoutEngineKind::Pptx {
+      return None;
+    }
+    let &[
+      MoveTo(mut a),
+      LineTo(mut b),
+      LineTo(mut c),
+      LineTo(mut d),
+      Close,
+    ] = outline
+    else {
+      return None;
+    };
+    let pair = |v: f32| {
+      [
+        office_pdf_matrix_number(v.next_down()),
+        office_pdf_matrix_number(v.next_up()),
+      ]
+    };
+    if a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x {
+      let y_pair = |y: f32| pair(page_height - y).map(|n| page_height - n);
+      [b.y.0, a.y.0] = y_pair(a.y.0);
+      [c.y.0, d.y.0] = y_pair(d.y.0);
+    } else if a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y {
+      [a.x.0, b.x.0] = pair(a.x.0);
+      [d.x.0, c.x.0] = pair(d.x.0);
+    } else {
+      return None;
+    }
+    Some([MoveTo(a), LineTo(b), LineTo(c), LineTo(d), Close])
+  }
+
   pub(super) fn validate(fill: common::PatternFill) -> Result<()> {
     let tile_size_pt = fill.bitmap_tile_size_points();
     let pattern_units = f32::from(fill.bitmap_sampling.image_size_px());
@@ -119,6 +194,51 @@ impl DirectPatternSet {
     let sampling = self.resolved_sampling(fill);
     let (pattern_units, matrix) =
       resolved_pattern_geometry(fill, sampling, origin_x_pt, origin_y_pt, page_height_pt)?;
+    self.register_tile(
+      fill,
+      sampling,
+      TileGeometry::new(pattern_units, matrix),
+      images,
+      refs,
+    )
+  }
+
+  pub(super) fn register_metafile_tile(
+    &mut self,
+    fill: common::PatternFill,
+    origin: [f32; 2],
+    pitch: [f32; 2],
+    images: &mut DirectImageSet,
+    refs: &mut RefAllocator,
+  ) -> Result<RegisteredTilingPattern> {
+    // Word's metafile form is already in y-down coordinates. The pattern
+    // maps a source pixel to each device axis independently.
+    let [x, y] = origin;
+    let [sx, sy] = pitch;
+    if !x.is_finite() || !y.is_finite() || pitch.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+      return Err(PdfError::Writer("invalid metafile tile geometry".into()));
+    }
+    let geometry = if self.engine_kind == common::LayoutEngineKind::Pptx {
+      TileGeometry::powerpoint_wmf(origin, pitch)
+    } else {
+      TileGeometry::new([8.; 2], [sx, 0.0, 0.0, -sy, x, y])
+    };
+    self.register_tile(fill, self.resolved_sampling(fill), geometry, images, refs)
+  }
+
+  fn register_tile(
+    &mut self,
+    fill: common::PatternFill,
+    sampling: PatternSampling,
+    geometry: TileGeometry,
+    images: &mut DirectImageSet,
+    refs: &mut RefAllocator,
+  ) -> Result<RegisteredTilingPattern> {
+    let TileGeometry {
+      period,
+      image: [width, height],
+      matrix,
+    } = geometry;
     let fill = common::PatternFill {
       origin_milli_points: None,
       ..fill
@@ -126,6 +246,7 @@ impl DirectPatternSet {
     let key = PatternKey::Hatch {
       fill,
       sampling,
+      cell_bits: [period[0], period[1], width, height].map(f32::to_bits),
       matrix_bits: matrix.map(f32::to_bits),
     };
     if let Some(pattern) = self.patterns.iter().find(|pattern| pattern.key == key) {
@@ -157,15 +278,15 @@ impl DirectPatternSet {
     let mut content = Content::with_settings(Settings { pretty: false });
     content
       .save_state()
-      .transform([pattern_units, 0.0, 0.0, pattern_units, 0.0, 0.0])
+      .transform([width, 0.0, 0.0, height, 0.0, 0.0])
       .x_object(Name(&image.name))
       .restore_state();
     self.patterns.push(PatternObject {
       key,
       registered: registered.clone(),
       image,
-      pattern_width: pattern_units,
-      pattern_height: pattern_units,
+      pattern_width: period[0],
+      pattern_height: period[1],
       matrix,
       content: content.finish().into_vec(),
     });
@@ -272,12 +393,16 @@ impl DirectPatternSet {
       // quality, not transparency, owns the branch. VML Bitmap8 brushes keep
       // their separately authored sampling topology.
       PatternSampling {
-        image_size_px: 7,
+        // Excel samples a reflected worksheet axis at its full eight pixels.
+        image_size_px: fill
+          .bitmap_sampling
+          .reflected_axes
+          .map(|flip| 7 + u8::from(flip)),
         tile_repetitions: 1,
       }
     } else {
       PatternSampling {
-        image_size_px: fill.bitmap_sampling.image_size_px(),
+        image_size_px: [fill.bitmap_sampling.image_size_px(); 2],
         tile_repetitions: fill.bitmap_sampling.tile_repetitions(),
       }
     }
@@ -345,7 +470,7 @@ fn resolved_pattern_geometry(
   origin_x_pt: f32,
   origin_y_pt: f32,
   page_height_pt: f32,
-) -> Result<(f32, [f32; 6])> {
+) -> Result<([f32; 2], [f32; 6])> {
   if !origin_x_pt.is_finite() || !origin_y_pt.is_finite() || !page_height_pt.is_finite() {
     return Err(PdfError::Writer(
       "tiling-pattern origin and page height must be finite".to_string(),
@@ -358,14 +483,15 @@ fn resolved_pattern_geometry(
   }
 
   let tile_size_pt = fill.tile_size_points() * f32::from(sampling.tile_repetitions);
-  let pattern_units = f32::from(sampling.image_size_px);
-  let scale = if sampling.image_size_px == 7 && sampling.tile_repetitions == 1 {
-    // The Office PDF serializer writes the screen lattice at five
-    // decimal places rather than serializing the longer binary value of 6/7.
-    0.857_14
-  } else {
-    tile_size_pt / pattern_units
-  };
+  let pattern_units = sampling.image_size_px.map(f32::from);
+  // Office serializes the screen pitch 6/7 at five decimal places.
+  let [sx, sy] = sampling.image_size_px.map(|size| {
+    if size == 7 && sampling.tile_repetitions == 1 {
+      0.857_14
+    } else {
+      tile_size_pt / f32::from(size)
+    }
+  });
   let [phase_x, phase_y] = fill.origin_points().unwrap_or_else(|| {
     if fill.page_origin {
       [0.0, 0.0]
@@ -377,7 +503,7 @@ fn resolved_pattern_geometry(
   // the parent stream's default y-up user space. This is the same boundary as
   // the page-root reflection and matches Office's fixed-output matrices.
   let phase_y = page_height_pt - phase_y;
-  let matrix = [scale, 0.0, 0.0, scale, phase_x, phase_y];
+  let matrix = [sx, 0.0, 0.0, sy, phase_x, phase_y];
   if matrix.into_iter().any(|value| !value.is_finite()) {
     return Err(PdfError::Writer(
       "tiling-pattern matrix contains a non-finite value".to_string(),
@@ -394,19 +520,17 @@ fn pattern_tile_image(
   fill: common::PatternFill,
   sampling: PatternSampling,
 ) -> Result<PreparedRasterImage> {
-  let image_size = u32::from(sampling.image_size_px);
-  let pixel_count = usize::try_from(image_size)
-    .ok()
-    .and_then(|size| size.checked_mul(size))
-    .ok_or_else(|| PdfError::Writer("tiling-pattern sample count overflows usize".to_string()))?;
+  let [width, height] = sampling.image_size_px.map(u32::from);
+  let pixel_count = usize::try_from(width * height)
+    .map_err(|_| PdfError::Writer("tiling-pattern sample count overflows usize".to_string()))?;
   let mut rgb = Vec::with_capacity(pixel_count * 3);
   let has_alpha = fill.foreground.a != u8::MAX || fill.background.a != u8::MAX;
   let mut alpha = has_alpha.then(|| Vec::with_capacity(pixel_count));
   let mask_scale = 8 * u32::from(sampling.tile_repetitions);
-  for y in 0..image_size {
-    for x in 0..image_size {
-      let column = x.saturating_mul(mask_scale) / image_size;
-      let row = y.saturating_mul(mask_scale) / image_size;
+  for y in 0..height {
+    for x in 0..width {
+      let column = x.saturating_mul(mask_scale) / width;
+      let row = y.saturating_mul(mask_scale) / height;
       let color = if fill.is_foreground(column as i32, row as i32) {
         fill.foreground
       } else {
@@ -420,14 +544,14 @@ fn pattern_tile_image(
   }
 
   Ok(PreparedRasterImage::new(DirectRasterImage {
-    width: image_size,
-    height: image_size,
+    width,
+    height,
     color_space: DirectRasterColorSpace::Rgb,
     bits_per_component: 8,
     encoding: DirectRasterEncoding::Sampled {
       pixels: Arc::new(PdfRasterPixels {
-        width: image_size,
-        height: image_size,
+        width,
+        height,
         rgb,
         alpha,
         icc_profile: None,
@@ -562,7 +686,7 @@ mod tests {
     assert_eq!(
       pptx_screen.resolved_sampling(fill),
       PatternSampling {
-        image_size_px: 16,
+        image_size_px: [16; 2],
         tile_repetitions: 1,
       }
     );
@@ -575,10 +699,40 @@ mod tests {
     assert_eq!(
       patterns.resolved_sampling(bitmap),
       PatternSampling {
-        image_size_px: 8,
+        image_size_px: [8; 2],
         tile_repetitions: 1,
       }
     );
+  }
+
+  #[test]
+  fn worksheet_screen_hatch_keeps_the_last_sample_on_each_reflected_axis() {
+    let mut fill = common::PatternFill::drawingml(
+      EmfPlusHatchStyle::Weave,
+      color(0, 0, 0, 255),
+      color(255, 255, 255, 255),
+    );
+    let screen = DirectPatternSet::new(
+      false,
+      common::LayoutEngineKind::Xlsx,
+      PdfOptimizeFor::Screen,
+    );
+    let print = DirectPatternSet::new(false, common::LayoutEngineKind::Xlsx, PdfOptimizeFor::Print);
+    for (axes, size) in [
+      ([false, false], [7, 7]),
+      ([true, false], [8, 7]),
+      ([false, true], [7, 8]),
+    ] {
+      fill.bitmap_sampling.reflected_axes = axes;
+      assert_eq!(print.resolved_sampling(fill).image_size_px, [16; 2]);
+      let sampling = screen.resolved_sampling(fill);
+      let image = pattern_tile_image(fill, sampling).unwrap();
+      assert_eq!([image.direct().width, image.direct().height], size);
+      let (units, matrix) = resolved_pattern_geometry(fill, sampling, 0., 0., 792.).unwrap();
+      assert_eq!(units, size.map(|n| n as f32));
+      assert!((matrix[0] * units[0] - 6.).abs() < 0.0001);
+      assert!((matrix[3] * units[1] - 6.).abs() < 0.0001);
+    }
   }
 
   #[test]
@@ -590,7 +744,7 @@ mod tests {
       color(255, 255, 255, 255),
     );
     let sampling = PatternSampling {
-      image_size_px: 8,
+      image_size_px: [8; 2],
       tile_repetitions: 1,
     };
     let local = resolved_pattern_geometry(fill, sampling, 54.0, 87.3, 841.92).unwrap();
@@ -598,7 +752,7 @@ mod tests {
     let first = resolved_pattern_geometry(fill, sampling, 54.0, 87.3, 841.92).unwrap();
     let second = resolved_pattern_geometry(fill, sampling, 106.32, 103.68, 841.92).unwrap();
     assert_eq!(first, second);
-    assert_eq!(first, (8.0, [0.12, 0.0, 0.0, 0.12, 0.0, 841.92]));
+    assert_eq!(first, ([8.0; 2], [0.12, 0.0, 0.0, 0.12, 0.0, 841.92]));
     assert_ne!(first, local);
   }
 

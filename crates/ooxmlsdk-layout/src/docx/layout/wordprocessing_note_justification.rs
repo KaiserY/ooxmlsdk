@@ -2,7 +2,7 @@ use super::{
   LAYOUT_EPSILON_PT, LineJustificationContext, PageItem, TextItem, TextMetrics,
   ltr_justified_leading_space_count, rtl_justified_leading_space_count,
 };
-use crate::docx::JustificationWordSpacing;
+use crate::docx::{JustificationWordSpacing, is_note_mark};
 
 struct Portion {
   index: usize,
@@ -223,19 +223,6 @@ pub(super) fn adjust(
     }
   }
   true
-}
-
-fn is_note_mark(url: Option<&str>) -> bool {
-  url.is_some_and(|url| {
-    [
-      "ooxmlsdk-pdf:footnote-reference:",
-      "ooxmlsdk-pdf:endnote-reference:",
-      "ooxmlsdk-pdf:footnote-backlink:",
-      "ooxmlsdk-pdf:endnote-backlink:",
-    ]
-    .iter()
-    .any(|prefix| url.starts_with(prefix))
-  })
 }
 
 fn note_edge_capacity(text: &TextItem, text_metrics: &mut TextMetrics) -> f32 {

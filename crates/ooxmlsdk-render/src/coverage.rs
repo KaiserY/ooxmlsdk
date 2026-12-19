@@ -35,6 +35,17 @@ pub fn point_sample_mask(
   rule: FillRule,
   origin: [f64; 2],
 ) -> Option<GrayImage> {
+  sample_path(path, width, height, rule, origin, false).map(|(mask, _)| mask)
+}
+
+fn sample_path(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  rule: FillRule,
+  origin: [f64; 2],
+  printer: bool,
+) -> Option<(GrayImage, ScanEdges)> {
   let [origin_x, origin_y] = origin;
   if !origin_x.is_finite() || !origin_y.is_finite() || !path.is_finite() {
     return None;
@@ -65,7 +76,13 @@ pub fn point_sample_mask(
     .take(last as usize)
     .skip(first as usize)
   {
-    edges.crossings(y as f64 + origin_y, origin_x, stride, &mut crossings);
+    edges.crossings(
+      y as f64 + origin_y,
+      origin_x,
+      stride,
+      &mut crossings,
+      printer,
+    );
     let mut left = 0;
     let mut winding = 0;
     for &(right, change) in &crossings {
@@ -79,7 +96,137 @@ pub fn point_sample_mask(
       row[left..].fill(255);
     }
   }
+  Some((mask, edges))
+}
+
+/// TrueType scan conversion rule 1 includes pixel centers on the outline.
+/// The usual half-open winding fill omits the far edge of a stem exactly
+/// on a half pixel. Include those grid-aligned edges in monochrome glyphs.
+/// Enable dropout control for the two-pass Excel printer bitmap scan.
+pub fn truetype_glyph_mask(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  dropout_control: bool,
+) -> Option<GrayImage> {
+  let (mut mask, edges) = sample_path(
+    path,
+    width,
+    height,
+    FillRule::Winding,
+    [0.5; 2],
+    dropout_control,
+  )?;
+  let span = |a: f64, b: f64, limit: u32| {
+    let start = (a.min(b) - 0.5).ceil() as u32;
+    let end = ((a.max(b) + 0.5).floor() as u32).min(limit);
+    start..end
+  };
+  for segment in path.segments() {
+    let PathSeg::Line(line) = segment else {
+      continue;
+    };
+    let (a, b) = (line.p0, line.p1);
+    if a.x == b.x && a.x.fract() == 0.5 && a.x < f64::from(width) {
+      for y in span(a.y, b.y, height) {
+        mask[(a.x as u32, y)][0] = 255;
+      }
+    } else if a.y == b.y && a.y.fract() == 0.5 && a.y < f64::from(height) {
+      for x in span(a.x, b.x, width) {
+        mask[(x, a.y as u32)][0] = 255;
+      }
+    }
+  }
+  if dropout_control {
+    // Collect both passes before painting. A recovered pixel must not
+    // cause a neighboring stub to qualify as a broken stroke.
+    let mut repairs = Vec::new();
+    stroke_dropouts(&edges, &mask, false, &mut repairs);
+    let upright = kurbo::Affine::new([0., 1., -1., 0., f64::from(height), 0.]) * path;
+    stroke_dropouts(&ScanEdges::new(&upright), &mask, true, &mut repairs);
+    for pixel in repairs {
+      mask[pixel][0] = 255;
+    }
+  }
   Some(mask)
+}
+
+// TrueType dropout control. A narrow stroke can cross the interval
+// between two unlit centers. Excel keeps the stroke when it continues
+// on both neighboring scan lines, but leaves isolated tips alone.
+fn stroke_dropouts(
+  edges: &ScanEdges,
+  mask: &GrayImage,
+  vertical: bool,
+  repairs: &mut Vec<(u32, u32)>,
+) {
+  let (width, height) = if vertical {
+    (mask.height(), mask.width())
+  } else {
+    mask.dimensions()
+  };
+  let pixel = |x, y| if vertical { (y, width - 1 - x) } else { (x, y) };
+  let mut repair = |row: u32, start: f64, end: f64, extends_before: bool, extends_after: bool| {
+    let right = start.round() as u32;
+    if right == 0 || right >= width {
+      return;
+    }
+    let mid = f64::from(right);
+    if start <= mid - 0.5 || end >= mid + 0.5 {
+      return;
+    }
+    let lit = |r| mask[pixel(right - 1, r)][0] != 0 || mask[pixel(right, r)][0] != 0;
+    if !lit(row) && (extends_before || lit(row - 1)) && (extends_after || lit(row + 1)) {
+      // Choose the closer center on the 26.6 grid. Ties favor
+      // the left (bottom for the rotated pass).
+      let offset = ((start - mid) * 64.).floor() + ((end - mid) * 64.).floor();
+      repairs.push(pixel(if offset > 0. { right } else { right - 1 }, row));
+    }
+  };
+  let mut hits = Vec::new();
+  let mut tips = Vec::new();
+  for row in 1..height.saturating_sub(1) {
+    let y = f64::from(row) + 0.5;
+    hits.clear();
+    tips.clear();
+    for edge in edges.candidates(y) {
+      let (a, b) = (edge.start(), edge.end());
+      let (lo, hi) = if a.y < b.y { (a, b) } else { (b, a) };
+      if y == hi.y {
+        // Winding excludes the high endpoint. Two edges meeting there
+        // can still bridge a gap exactly like a low-end tangent.
+        tips.push(hi.x);
+      } else if y >= lo.y && y < hi.y {
+        let straight = matches!(edge, PathSeg::Line(_)) && a.x == b.x;
+        hits.push((
+          crossing_x(edge, y),
+          if a.y < b.y { -1 } else { 1 },
+          straight && lo.y <= y - 1.,
+          straight && hi.y >= y + 1.,
+        ));
+      }
+    }
+    tips.sort_unstable_by(f64::total_cmp);
+    for pair in tips.windows(2) {
+      if pair[0] == pair[1] {
+        repair(row, pair[0], pair[1], false, false);
+      }
+    }
+    hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut winding = 0;
+    let mut start = (0., false, false);
+    for &(x, dir, before, after) in &hits {
+      if winding == 0 {
+        start = (x, before, after);
+      }
+      winding += dir;
+      if winding == 0 {
+        // A subpixel stem may cross several rows with neither adjacent
+        // center lit. A straight side can continue through adjacent rows.
+        repair(row, start.0, x, start.1 || before, start.2 || after);
+      }
+    }
+  }
 }
 
 /// Allocates a cleared A8 surface with checked dimensions.
@@ -140,27 +287,34 @@ impl ScanEdges {
     (((y - self.top) * self.scale) as usize).min(self.buckets.len() - 1)
   }
 
-  fn crossings(&self, y: f64, origin: f64, width: usize, out: &mut Vec<(usize, i32)>) {
-    out.clear();
-    for &index in &self.buckets[self.bucket(y)] {
-      let edge = self.edges[index];
+  fn candidates(&self, y: f64) -> impl Iterator<Item = PathSeg> + '_ {
+    self.buckets[self.bucket(y)].iter().map(|&i| self.edges[i])
+  }
+
+  fn at(&self, y: f64) -> impl Iterator<Item = (PathSeg, i32)> + '_ {
+    self.candidates(y).filter_map(move |edge| {
       let (a, b) = (edge.start(), edge.end());
       if y < a.y.min(b.y) || y >= a.y.max(b.y) {
-        continue;
+        return None;
       }
       let sign = if b.y > a.y { -1 } else { 1 };
-      // Retain kurbo's polynomial order and its nearest endpoint fallback when
-      // the computed root lies just outside [0, 1]. The control hull also
-      // supplies the inclusive far endpoint even at a rounding tie.
-      let endpoint = || {
-        if (a.y - y).abs() <= (b.y - y).abs() {
-          0.0
-        } else {
-          1.0
-        }
-      };
+      Some((edge, sign))
+    })
+  }
+
+  fn crossings(
+    &self,
+    y: f64,
+    origin: f64,
+    width: usize,
+    out: &mut Vec<(usize, i32)>,
+    printer: bool,
+  ) {
+    out.clear();
+    for (edge, sign) in self.at(y) {
       let column = match edge {
-        PathSeg::Line(_) => {
+        PathSeg::Line(line) => {
+          let (a, b) = (line.p0, line.p1);
           // Dividing to find the crossing changes the decision for a sample
           // exactly on an almost horizontal line. Search the device columns
           // with the original implicit line equation and endpoint ties.
@@ -182,41 +336,98 @@ impl ScanEdges {
           }
           low
         }
-        PathSeg::Quad(q) => {
-          let roots = solve_quadratic(a.y - y, 2.0 * (q.p1.y - a.y), b.y - 2.0 * q.p1.y + a.y);
-          let t = roots
-            .into_iter()
-            .find(|t| (0.0..=1.0).contains(t))
-            .unwrap_or_else(endpoint);
-          let x = q
-            .eval(t)
-            .x
-            .clamp(a.x.min(b.x).min(q.p1.x), a.x.max(b.x).max(q.p1.x));
-          first_column(x, origin, width)
+        // Select crossings with the original endpoints. Rounding those
+        // endpoints independently can open the contour for a full row.
+        PathSeg::Quad(_) if printer => {
+          first_column(crossing_x(printer_spline(edge), y), origin, width)
         }
-        PathSeg::Cubic(c) => {
-          let roots = solve_cubic(
-            a.y - y,
-            3.0 * (c.p1.y - a.y),
-            3.0 * (c.p2.y - 2.0 * c.p1.y + a.y),
-            b.y - 3.0 * c.p2.y + 3.0 * c.p1.y - a.y,
-          );
-          let t = roots
-            .into_iter()
-            .find(|t| (0.0..=1.0).contains(t))
-            .unwrap_or_else(endpoint);
-          let x = c.eval(t).x.clamp(
-            a.x.min(b.x).min(c.p1.x).min(c.p2.x),
-            a.x.max(b.x).max(c.p1.x).max(c.p2.x),
-          );
-          first_column(x, origin, width)
-        }
+        _ => first_column(crossing_x(edge, y), origin, width),
       };
       if column < width {
         out.push((column, sign));
       }
     }
     out.sort_unstable_by_key(|&(column, _)| column);
+  }
+}
+
+// The GDI monochrome scan converter reduces the precision of long
+// monotone splines. In this range of the control triangle's doubled
+// area, measured in pixels squared, it works on a 1/32 pixel grid.
+// Round the sample and both vectors away from the initial point in
+// each ascending coordinate system. Keep the physical grid fixed by
+// shifting the origin instead of rounding individual sample points.
+fn printer_spline(edge: PathSeg) -> PathSeg {
+  let PathSeg::Quad(q) = edge else { return edge };
+  let u = q.p1 - q.p0;
+  let v = q.p2 - q.p1;
+  if u.x * v.x < 0. || u.y * v.y < 0. {
+    return edge;
+  }
+  // GetGlyphOutlineW controls in 26.6 units show a second precision
+  // boundary at a span of 1024 units (16 pixels). Keep larger curves
+  // outside the measured range on the ordinary scan path.
+  let span = q.p2 - q.p0;
+  let extent = span.x.abs().max(span.y.abs());
+  let min_area = if extent >= 16. { 32. } else { 64. };
+  if extent >= 32. || !(min_area..256.).contains(&u.cross(v).abs()) {
+    return edge;
+  }
+  let axis = |a: f64, b: f64, c: f64| {
+    let scale = if a > c { -32. } else { 32. };
+    let base = (a * scale).floor();
+    let round = |x: f64| (base + ((x - a) * scale).ceil()) / scale;
+    [base / scale, round(b), round(c)]
+  };
+  let x = axis(q.p0.x, q.p1.x, q.p2.x);
+  let y = axis(q.p0.y, q.p1.y, q.p2.y);
+  PathSeg::Quad(kurbo::QuadBez::new(
+    (x[0], y[0]),
+    (x[1], y[1]),
+    (x[2], y[2]),
+  ))
+}
+
+fn crossing_x(edge: PathSeg, y: f64) -> f64 {
+  let (a, b) = (edge.start(), edge.end());
+  // Retain kurbo's polynomial order and its nearest endpoint fallback when
+  // the computed root lies just outside [0, 1]. The control hull also
+  // supplies the inclusive far endpoint even at a rounding tie.
+  let endpoint = || {
+    if (a.y - y).abs() <= (b.y - y).abs() {
+      0.0
+    } else {
+      1.0
+    }
+  };
+  match edge {
+    PathSeg::Line(_) => a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)),
+    PathSeg::Quad(q) => {
+      let roots = solve_quadratic(a.y - y, 2.0 * (q.p1.y - a.y), b.y - 2.0 * q.p1.y + a.y);
+      let t = roots
+        .into_iter()
+        .find(|t| (0.0..=1.0).contains(t))
+        .unwrap_or_else(endpoint);
+      q.eval(t)
+        .x
+        .clamp(a.x.min(b.x).min(q.p1.x), a.x.max(b.x).max(q.p1.x))
+    }
+    PathSeg::Cubic(c) => {
+      let roots = solve_cubic(
+        a.y - y,
+        3.0 * (c.p1.y - a.y),
+        3.0 * (c.p2.y - 2.0 * c.p1.y + a.y),
+        b.y - 3.0 * c.p2.y + 3.0 * c.p1.y - a.y,
+      );
+      let t = roots
+        .into_iter()
+        .find(|t| (0.0..=1.0).contains(t))
+        .unwrap_or_else(endpoint);
+      c.eval(t).x.clamp(
+        a.x.min(b.x).min(c.p1.x).min(c.p2.x),
+        a.x.max(b.x).max(c.p1.x).max(c.p2.x),
+      )
+    }
   }
 }
 
@@ -235,6 +446,108 @@ fn first_column(x: f64, origin: f64, width: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn monochrome_stems_include_pixel_centers_on_both_edges() {
+    use super::{FillRule, point_sample_mask, truetype_glyph_mask};
+    use kurbo::{Rect, Shape};
+    let path = Rect::new(0.5, 0.5, 1.5, 2.5).to_path(0.1);
+    let glyph = truetype_glyph_mask(&path, 3, 3, true).unwrap();
+    assert_eq!(glyph.as_raw(), &[255, 255, 0, 255, 255, 0, 255, 255, 0]);
+    let shape = point_sample_mask(&path, 3, 3, FillRule::Winding, [0.5; 2]).unwrap();
+    assert_eq!(shape.as_raw(), &[255, 0, 0, 255, 0, 0, 0, 0, 0]);
+  }
+
+  #[test]
+  fn dropout_control_reconnects_thin_strokes_in_both_directions() {
+    use kurbo::{Affine, BezPath, Rect, Shape};
+    let mut path = BezPath::new();
+    for rect in [
+      Rect::new(0., 0., 2., 1.),
+      Rect::new(0., 2., 2., 3.),
+      Rect::new(0.6, 1., 1.1, 2.),
+      Rect::new(2.6, 1., 3.1, 2.),
+    ] {
+      path.extend(rect.to_path(0.1));
+    }
+    let plain = super::truetype_glyph_mask(&path, 4, 4, false).unwrap();
+    assert_eq!(plain[(0, 1)][0], 0);
+    let mono = super::truetype_glyph_mask(&path, 4, 4, true).unwrap();
+    assert_eq!(mono[(0, 1)][0], 255);
+    assert_eq!(mono[(1, 1)][0], 0);
+    assert_eq!(mono[(2, 1)][0], 0);
+    let rotated = Affine::new([0., 1., 1., 0., 0., 0.]) * path;
+    let mono = super::truetype_glyph_mask(&rotated, 4, 4, true).unwrap();
+    assert_eq!(mono[(1, 0)][0], 255);
+    assert_eq!(mono[(1, 2)][0], 0);
+  }
+
+  #[test]
+  fn touching_scan_edges_can_bridge_a_stroke() {
+    use kurbo::{BezPath, Rect, Shape};
+    let mut path = BezPath::new();
+    path.extend(Rect::new(0., 0., 1., 1.).to_path(0.1));
+    path.move_to((1.25, 1.5));
+    path.line_to((2., 3.));
+    path.line_to((1., 3.));
+    path.close_path();
+    let reflected = kurbo::Affine::new([1., 0., 0., -1., 0., 3.]) * &path;
+    for outline in [&path, &reflected] {
+      let plain = super::truetype_glyph_mask(outline, 3, 3, false).unwrap();
+      let mono = super::truetype_glyph_mask(outline, 3, 3, true).unwrap();
+      assert_eq!(plain[(1, 1)][0], 0);
+      assert_eq!(mono[(1, 1)][0], 255);
+    }
+  }
+
+  #[test]
+  fn printer_preserves_the_interior_of_a_subpixel_stem() {
+    use kurbo::{Rect, Shape};
+    let path = Rect::new(1., 0.625, 7., 1.25).to_path(0.1);
+    let mask = super::truetype_glyph_mask(&path, 8, 3, true).unwrap();
+    assert_eq!(mask[(3, 0)][0], 255);
+    assert_eq!(mask[(3, 1)][0], 0);
+  }
+
+  #[test]
+  fn printer_rounding_keeps_the_shared_endpoint_on_its_original_row() {
+    let mut path = kurbo::BezPath::new();
+    let top = 1.5 + 1. / 64.;
+    path.move_to((1., top));
+    path.quad_to((15., top + 5.), (20., top + 22.));
+    path.line_to((24., top + 22.));
+    path.line_to((24., top));
+    path.close_path();
+    let mask = super::truetype_glyph_mask(&path, 32, 32, true).unwrap();
+    // Dropout control may preserve the thin upper-left corner. A
+    // mismatched crossing fills even the space beyond the right edge.
+    for x in 24..32 {
+      assert_eq!(mask[(x, 1)][0], 0);
+    }
+  }
+
+  #[test]
+  fn printer_rounds_long_quadratics_relative_to_their_start() {
+    // GDI monochrome control at 32 ppem in a 2048-unit em.
+    let point = |(x, y): (i32, i32)| (f64::from(x) / 64., 32. - f64::from(y) / 64.);
+    for (a, b, c, pixel, normal, printer) in [
+      ((521, 246), (822, 617), (825, 1666), (11, 20), 0, 255),
+      // Contours either side of the 16 pixel threshold.
+      ((285, 1175), (871, 1122), (1308, 808), (15, 16), 0, 0),
+      ((1341, 480), (939, 1189), (405, 1504), (15, 16), 255, 0),
+    ] {
+      let mut path = kurbo::BezPath::new();
+      path.move_to(point(a));
+      path.quad_to(point(b), point(c));
+      path.line_to(point((1984, c.1)));
+      path.line_to(point((1984, a.1)));
+      path.close_path();
+      let plain = super::truetype_glyph_mask(&path, 32, 32, false).unwrap();
+      let mono = super::truetype_glyph_mask(&path, 32, 32, true).unwrap();
+      assert_eq!(plain[pixel][0], normal);
+      assert_eq!(mono[pixel][0], printer);
+    }
+  }
+
   #[test]
   fn curve_winding_index_preserves_open_closed_and_boundary_queries() {
     use kurbo::{BezPath, Point, Shape};
@@ -255,7 +568,7 @@ mod tests {
       let y = f64::from(y) / 4.0;
       for y in [y.next_down(), y, y.next_up()] {
         for origin in [-10.0, -9.75, -9.5, -9.25] {
-          edges.crossings(y, origin, 55, &mut crossings);
+          edges.crossings(y, origin, 55, &mut crossings, false);
           let mut next = 0;
           let mut winding = 0;
           for column in 0..55 {

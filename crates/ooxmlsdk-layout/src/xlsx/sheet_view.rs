@@ -6,7 +6,7 @@ pub(crate) struct SheetViewCatalog {
   pub(crate) has_extensions: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SheetViewModel {
   pub(crate) workbook_view_id: u32,
   pub(crate) view_type: Option<x::SheetViewValues>,

@@ -1,7 +1,7 @@
 use crate::DateSystem;
 
 /// Calendar and clock pictures in Excel end at 9999-12-31. Elapsed
-/// totals such as [h] do not need a calendar day.
+/// totals such as `[h]` do not need a calendar day.
 pub fn is_displayable_calendar_day(day: i64, system: DateSystem) -> bool {
   match system {
     DateSystem::Date1900 | DateSystem::Date1900Strict => (0..=2_958_465).contains(&day),
@@ -285,6 +285,15 @@ pub fn days360_with_system(
 }
 
 pub fn yearfrac(start: i32, end: i32, basis: i32) -> Option<f64> {
+  yearfrac_with_system(start, end, basis, DateSystem::Date1900)
+}
+
+pub(crate) fn yearfrac_with_system(
+  start: i32,
+  end: i32,
+  basis: i32,
+  date_system: DateSystem,
+) -> Option<f64> {
   let (start, end) = if start <= end {
     (start, end)
   } else {
@@ -293,14 +302,14 @@ pub fn yearfrac(start: i32, end: i32, basis: i32) -> Option<f64> {
   if start == end {
     return Some(0.0);
   }
-  // Excel day counts start at January 0. Using the civil date December 31
+  // Excel's 1900 day counts start at January 0. Using the civil date December 31
   // changes both the 30/360 numerator and the first year of a leap-day average.
-  let (year1, month1, day1) = if start == 0 {
+  let (year1, month1, day1) = if start == 0 && date_system == DateSystem::Date1900 {
     (1900, 1, 0)
   } else {
-    date_from_serial(start)?
+    date_from_serial_with_system(start, date_system)?
   };
-  let (year2, month2, day2) = date_from_serial(end)?;
+  let (year2, month2, day2) = date_from_serial_with_system(end, date_system)?;
   let day_diff = match basis {
     0 => {
       let mut day1 = day1 as i32;

@@ -9,9 +9,8 @@
 //! This is an altered, Rust, count-only adaptation of zlib's deflate_slow,
 //! longest_match, build_tree, scan_tree and _tr_flush_block. It implements only
 //! level 6, windowBits 15, memLevel 7/8, default strategy, and a final flush.
-//! It neither produces nor decodes a compressed stream. See:
-//! https://github.com/madler/zlib/blob/v1.3.1/deflate.c
-//! https://github.com/madler/zlib/blob/v1.3.1/trees.c
+//! See [deflate.c](https://github.com/madler/zlib/blob/v1.3.1/deflate.c)
+//! and [trees.c](https://github.com/madler/zlib/blob/v1.3.1/trees.c).
 //!
 //! The three-byte rolling hash, lazy matches, heap tie-breaking, token-buffer
 //! blocks, stored-block availability and bit alignment are all significant.

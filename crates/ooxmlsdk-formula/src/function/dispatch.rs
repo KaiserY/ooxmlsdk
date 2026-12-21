@@ -22,7 +22,7 @@ use crate::calc::datetime::{
   date_to_days, days360_with_system as date_days360, is_displayable_calendar_day, is_leap_year,
   is_valid_libreoffice_gregorian_date, iso_weeknum_from_serial_with_system, last_day_of_month,
   normalized_date_components, weekday_index_from_serial, weeks_in_year_from_serial_with_system,
-  weeks_mode_one_index, yearfrac as date_yearfrac,
+  weeks_mode_one_index, yearfrac as date_yearfrac, yearfrac_with_system,
 };
 use crate::calc::financial::{
   Bond, OddPeriodArgs, TbillKind, excel_accrual, excel_amordegrc, excel_duration, excel_irr,
@@ -6074,7 +6074,7 @@ fn evaluate_yearfrac_reader<'doc>(
     .and_then(|value| evaluator.number(&value))
     .map(|value| value.floor() as i32)
     .unwrap_or(0);
-  date_yearfrac(start, end, basis)
+  yearfrac_with_system(start, end, basis, evaluator.book.date_system)
     .map(FormulaValue::Number)
     .or(Some(FormulaValue::Error(FormulaErrorValue::Num)))
 }
@@ -7527,7 +7527,7 @@ fn evaluate_bessel_reader<'doc>(
   }
   let order = order as i32;
   let value = match kind {
-    BesselKind::J => crate::calc::special::excel_bessel_j(x, order),
+    BesselKind::J if evaluator.grammar.is_excel() => crate::calc::special::excel_bessel_j(x, order),
     _ => bessel(kind, x, order),
   };
   Some(if value.is_finite() {
@@ -8403,7 +8403,8 @@ fn evaluate_z_test_reader<'doc>(
   args: FunctionArgReader<'_, '_, 'doc>,
 ) -> Option<FormulaValue<'doc>> {
   let sample = args.value(0)?;
-  let values = if evaluator.grammar.is_excel() {
+  let excel = evaluator.grammar.is_excel();
+  let values = if excel {
     match excel_sample_numbers(evaluator, sample) {
       Ok(values) if values.is_empty() => return Some(FormulaValue::Error(FormulaErrorValue::NA)),
       Ok(values) => values,
@@ -8439,16 +8440,17 @@ fn evaluate_z_test_reader<'doc>(
   }
   let mean = mean_number_slice(&values);
   let z = (mean - x) / (sigma / (values.len() as f64).sqrt());
-  // Use the opposite tail directly. Subtracting the integral from 0.5
-  // loses the probability entirely for z greater than about eight.
+  // Calc's ScZTest uses its GAUSS approximation, which affects the last
+  // decimal places. Excel evaluates the opposite tail even above z = 8.
+  if !excel {
+    return Some(finite_number_or_num(0.5 - lo_gauss(z)));
+  }
   let probability = lo_integral_phi(-z);
-  Some(finite_number_or_num(
-    if evaluator.grammar.is_excel() && probability.is_subnormal() {
-      0.0
-    } else {
-      probability
-    },
-  ))
+  Some(finite_number_or_num(if probability.is_subnormal() {
+    0.0
+  } else {
+    probability
+  }))
 }
 
 fn evaluate_frequency_reader<'doc>(

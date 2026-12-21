@@ -27,8 +27,10 @@ mod page;
 pub(crate) mod paint;
 pub(crate) mod settings;
 
+use crate::PdfOptions;
 use crate::error::Result;
-use crate::{PdfConversionOutput, PdfFontAuditOutput, PdfOptions};
+
+pub(super) use direct::{render, render_with_diagnostics, render_with_font_audit};
 use ooxmlsdk_layout::common;
 
 pub(crate) fn layout_presentation(
@@ -43,25 +45,4 @@ pub(crate) fn layout_presentation(
   } else {
     Ok(presentation.layout_pages(|_| true))
   }
-}
-
-pub(crate) fn render(
-  document: &common::LayoutDocument<'static>,
-  options: &PdfOptions,
-) -> Result<Vec<u8>> {
-  direct::render(document, options)
-}
-
-pub(crate) fn render_with_diagnostics(
-  document: &common::LayoutDocument<'static>,
-  options: &PdfOptions,
-) -> Result<PdfConversionOutput> {
-  direct::render_with_diagnostics(document, options)
-}
-
-pub(crate) fn render_with_font_audit(
-  document: &common::LayoutDocument<'static>,
-  options: &PdfOptions,
-) -> Result<PdfFontAuditOutput> {
-  direct::render_with_font_audit(document, options)
 }

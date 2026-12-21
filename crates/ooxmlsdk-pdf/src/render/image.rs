@@ -13,8 +13,8 @@ use image::{
   ColorType, DynamicImage, GenericImageView, ImageDecoder, ImageEncoder,
   ImageFormat as RasterImageFormat, ImageReader, Rgba, RgbaImage, imageops::FilterType,
 };
-use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use zune_jpeg::{JpegDecoder, zune_core::colorspace::ColorSpace};
 
 use crate::error::{PdfError, Result};
 use crate::options::{PdfDocumentKind, PdfImageOptimizationPolicy, PdfOptimizeFor, PdfOptions};
@@ -3163,45 +3163,61 @@ fn decode_dynamic_image(data: &[u8], format: RasterImageFormat) -> Result<Decode
 }
 
 fn decode_gdiplus_jpeg(data: &[u8]) -> Result<DecodedRasterImage> {
-  let mut metadata_decoder = ImageReader::with_format(Cursor::new(data), RasterImageFormat::Jpeg)
-    .into_decoder()
-    .map_err(|err| PdfError::Image(format!("failed to open JPEG image: {err}")))?;
-  let orientation = metadata_decoder
-    .orientation()
+  let (mut decoder, metadata) = open_jpeg(data)?;
+  let orientation = decoder
+    .exif()
+    .and_then(|exif| Orientation::from_exif_chunk(exif))
     .unwrap_or(Orientation::NoTransforms);
-  let mut icc_profile = metadata_decoder.icc_profile().unwrap_or_default();
-
-  let mut image = if metadata_decoder.color_type() == image::ColorType::L8
-    && let Some(image) = super::jpeg_islow::decode_gray(data)
-  {
-    DynamicImage::ImageLuma8(image)
-  } else if let Some(image) = super::jpeg_islow::decode_rgb(data) {
-    DynamicImage::ImageRgb8(image)
+  let DirectJpegMetadata {
+    width,
+    height,
+    color_space,
+    mut icc_profile,
+    ..
+  } = metadata;
+  let baseline = match color_space {
+    DirectRasterColorSpace::Gray => {
+      super::jpeg_islow::decode_gray(data).map(DynamicImage::ImageLuma8)
+    }
+    DirectRasterColorSpace::Rgb => super::jpeg_islow::decode_rgb(data).map(DynamicImage::ImageRgb8),
+    DirectRasterColorSpace::Cmyk => None,
+  };
+  let mut image = if let Some(image) = baseline {
+    image
   } else {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
-    let pixels = decoder
+    // Request the original component count. In particular, converting to RGB
+    // inside the decoder would skip the Office CMYK color transform.
+    let output = match color_space {
+      DirectRasterColorSpace::Gray => ColorSpace::Luma,
+      DirectRasterColorSpace::Rgb => ColorSpace::RGB,
+      DirectRasterColorSpace::Cmyk => ColorSpace::CMYK,
+    };
+    decoder.set_options(decoder.options().jpeg_set_out_colorspace(output));
+    let bytes = decoder
+      .output_buffer_size()
+      .ok_or_else(|| PdfError::Image("invalid Office JPEG output dimensions".into()))?;
+    image::Limits::default()
+      .reserve(bytes as u64)
+      .map_err(|err| PdfError::Image(format!("Office JPEG output exceeds image limits: {err}")))?;
+    let mut pixels = decoder
       .decode()
       .map_err(|err| PdfError::Image(format!("failed to decode Office JPEG image: {err}")))?;
-    let info = decoder
-      .info()
-      .ok_or_else(|| PdfError::Image("Office JPEG has no image information".to_string()))?;
-    let dimensions = (u32::from(info.width), u32::from(info.height));
-    match info.pixel_format {
-      jpeg_decoder::PixelFormat::L8 => {
-        image::GrayImage::from_raw(dimensions.0, dimensions.1, pixels).map(DynamicImage::ImageLuma8)
+    match color_space {
+      DirectRasterColorSpace::Gray => {
+        image::GrayImage::from_raw(width, height, pixels).map(DynamicImage::ImageLuma8)
       }
-      jpeg_decoder::PixelFormat::RGB24 => {
-        image::RgbImage::from_raw(dimensions.0, dimensions.1, pixels).map(DynamicImage::ImageRgb8)
+      DirectRasterColorSpace::Rgb => {
+        image::RgbImage::from_raw(width, height, pixels).map(DynamicImage::ImageRgb8)
       }
-      jpeg_decoder::PixelFormat::CMYK32 => {
-        // GDI+ draws these JPEGs on an sRGB surface with the same transform
-        // for unprofiled and ICC-tagged CMYK. The source profile has four
-        // channels and cannot describe the resulting RGB pixels.
+      DirectRasterColorSpace::Cmyk => {
+        // Both Adobe CMYK and decoded YCCK store inverted ink values.
+        // The source four-channel profile does not describe the RGB output.
         icc_profile = None;
-        image::RgbImage::from_raw(dimensions.0, dimensions.1, cmyk::to_rgb(&pixels))
-          .map(DynamicImage::ImageRgb8)
+        for channel in &mut pixels {
+          *channel = !*channel;
+        }
+        image::RgbImage::from_raw(width, height, cmyk::to_rgb(&pixels)).map(DynamicImage::ImageRgb8)
       }
-      jpeg_decoder::PixelFormat::L16 => return decode_dynamic_image(data, RasterImageFormat::Jpeg),
     }
     .ok_or_else(|| PdfError::Image("Office JPEG has an invalid pixel buffer".to_string()))?
   };
@@ -3453,9 +3469,17 @@ struct DirectJpegMetadata {
 }
 
 fn direct_jpeg_metadata(data: &[u8]) -> Result<DirectJpegMetadata> {
-  use zune_jpeg::zune_core::colorspace::ColorSpace;
+  open_jpeg(data).map(|(_, metadata)| metadata)
+}
 
-  let mut decoder = zune_jpeg::JpegDecoder::new(Cursor::new(data));
+fn open_jpeg(data: &[u8]) -> Result<(JpegDecoder<Cursor<&[u8]>>, DirectJpegMetadata)> {
+  // Match the image reader for wide, short scans. Bound decoded bytes
+  // separately so passing through the compressed JPEG needs no pixel buffer.
+  let options = zune_jpeg::zune_core::options::DecoderOptions::default()
+    .set_strict_mode(false)
+    .set_max_width(usize::from(u16::MAX))
+    .set_max_height(usize::from(u16::MAX));
+  let mut decoder = JpegDecoder::new_with_options(Cursor::new(data), options);
   decoder
     .decode_headers()
     .map_err(|error| PdfError::Image(format!("failed to read JPEG headers: {error}")))?;
@@ -3475,7 +3499,7 @@ fn direct_jpeg_metadata(data: &[u8]) -> Result<DirectJpegMetadata> {
       )));
     }
   };
-  Ok(DirectJpegMetadata {
+  let metadata = DirectJpegMetadata {
     width: u32::try_from(width)
       .map_err(|_| PdfError::Image("JPEG width exceeds u32".to_string()))?,
     height: u32::try_from(height)
@@ -3483,7 +3507,8 @@ fn direct_jpeg_metadata(data: &[u8]) -> Result<DirectJpegMetadata> {
     color_space,
     invert_cmyk,
     icc_profile: decoder.icc_profile(),
-  })
+  };
+  Ok((decoder, metadata))
 }
 
 fn prepare_native_jpeg_image(data: Vec<u8>, interpolate: bool) -> Result<PreparedRasterImage> {
@@ -5321,22 +5346,12 @@ fn resize_for_pdf(image: DynamicImage, target_size: (u32, u32)) -> DynamicImage 
 }
 
 fn encode_jpeg(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>> {
-  let rgb = image.to_rgb8();
-  let (width, height) = rgb.dimensions();
-  let width = u16::try_from(width)
-    .map_err(|_| PdfError::Image("JPEG width exceeds 65535 pixels".to_string()))?;
-  let height = u16::try_from(height)
-    .map_err(|_| PdfError::Image("JPEG height exceeds 65535 pixels".to_string()))?;
-  let mut jpeg = Vec::new();
-  let mut encoder = JpegEncoder::new(&mut jpeg, quality);
-  // Office fixed-format JPEG XObjects use conventional 4:2:0 chroma
-  // subsampling. `image`'s encoder currently emits 4:4:4 regardless of the
-  // requested quality, so use an encoder with an explicit sampling contract.
-  encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
-  encoder
-    .encode(rgb.as_raw(), width, height, JpegColorType::Rgb)
-    .map_err(|err| PdfError::Image(format!("failed to encode JPEG image: {err}")))?;
-  Ok(jpeg)
+  match image {
+    DynamicImage::ImageRgba8(rgba) => encode_office_h2v2_jpeg(rgba, quality),
+    DynamicImage::ImageRgb8(rgb) => super::jpeg_islow_encoder::encode_rgb_h2v2(rgb, quality)
+      .ok_or_else(|| PdfError::Image("failed to encode RGB JPEG image".into())),
+    _ => encode_office_h2v2_jpeg(&image.to_rgba8(), quality),
+  }
 }
 
 fn encode_office_h2v2_jpeg(image: &image::RgbaImage, quality: u8) -> Result<Vec<u8>> {
@@ -5569,6 +5584,86 @@ impl Hash for PdfRasterImage {
 mod tests {
   use super::*;
   use image::codecs::{jpeg::JpegEncoder as ImageJpegEncoder, tiff::TiffEncoder};
+  use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress, compress_progressive};
+
+  #[test]
+  fn office_jpeg_keeps_cmyk_ink_polarity_and_uses_the_office_color_table() {
+    // Supply four constant planes directly. APP14 transform 2 marks YCCK,
+    // whose first three channels are the YCbCr representation of the inks.
+    for (transform, samples, inks) in [
+      (0, [255, 255, 255, 255], [0, 0, 0, 0]),
+      (0, [255, 127, 0, 191], [0, 128, 255, 64]),
+      (2, [0, 128, 128, 0], [0, 0, 0, 255]),
+      (2, [76, 85, 255, 255], [255, 0, 0, 0]),
+    ] {
+      let mut data = compress(
+        &samples.repeat(64),
+        8,
+        8,
+        PixelFormat::Cmyk,
+        100,
+        Subsampling::S444,
+      )
+      .unwrap();
+      let app14 = data.windows(5).position(|part| part == b"Adobe").unwrap();
+      data[app14 + 11] = transform;
+      let expected_space = if transform == 2 {
+        ColorSpace::YCCK
+      } else {
+        ColorSpace::CMYK
+      };
+      assert_eq!(
+        open_jpeg(&data).unwrap().0.input_colorspace(),
+        Some(expected_space)
+      );
+      let decoded = decode_gdiplus_jpeg(&data).unwrap();
+      assert!(decoded.icc_profile.is_none());
+      let expected = cmyk::to_rgb(&inks);
+      for pixel in decoded.image.as_rgb8().unwrap().pixels() {
+        for (&sample, &reference) in pixel.0.iter().zip(&expected) {
+          assert!(
+            sample.abs_diff(reference) <= 2,
+            "{inks:?}: {pixel:?} vs {expected:?}"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn lossless_office_jpeg_preserves_wide_grayscale_rows() {
+    let samples: Vec<_> = (0..16_385).map(|x| (x % 251) as u8).collect();
+    let data =
+      libjpeg_turbo_rs::compress_lossless(&samples, samples.len(), 1, PixelFormat::Grayscale)
+        .unwrap();
+    let decoded = decode_gdiplus_jpeg(&data).unwrap();
+    assert_eq!(decoded.image.dimensions(), (16_385, 1));
+    assert_eq!(decoded.image.as_bytes(), samples);
+  }
+
+  #[test]
+  fn progressive_office_jpeg_preserves_gray_and_rgb_dimensions() {
+    for (color, samples, expected) in [
+      (PixelFormat::Grayscale, vec![95], ColorType::L8),
+      (PixelFormat::Rgb, vec![24, 80, 139], ColorType::Rgb8),
+    ] {
+      let data = compress_progressive(
+        &samples.repeat(13 * 7),
+        13,
+        7,
+        color,
+        100,
+        Subsampling::S444,
+      )
+      .unwrap();
+      let decoded = decode_gdiplus_jpeg(&data).unwrap();
+      assert_eq!(decoded.image.dimensions(), (13, 7));
+      assert_eq!(decoded.image.color(), expected);
+      for (&actual, &reference) in decoded.image.as_bytes().iter().zip(samples.iter().cycle()) {
+        assert!(actual.abs_diff(reference) <= 1);
+      }
+    }
+  }
 
   #[test]
   fn stroked_border_sampling_matches_native_screen_and_print_masks() {

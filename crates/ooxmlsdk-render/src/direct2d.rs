@@ -1,12 +1,12 @@
 //! Per-path coverage on the Direct3D standard four-sample lattice.
 //!
-//! D3D11.3 sections 3.2.4, 3.4.1 and 3.5.6 specify fixed-point vertices,
-//! top-left ownership and Direct2D's resolve-before-composite semantics:
-//! https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
-//! This is an explicit coverage profile, not a claim that every Direct2D
-//! render target uses four samples. Curve flattening remains a separate
-//! approximation; the lattice is applied to the expanded path, not its pen
-//! centerline. A single output-sized byte mask replaces a supersampled scene.
+//! Sections 3.2.4, 3.4.1 and 3.5.6 of the [D3D11.3 specification] describe
+//! fixed-point vertices, top-left ownership and Direct2D's resolve-before-composite
+//! semantics. This profile uses four samples per pixel. It flattens curves
+//! separately and applies the lattice to the expanded path. A single
+//! output-sized byte mask replaces a supersampled scene.
+//!
+//! [D3D11.3 specification]: https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm
 
 use image::GrayImage;
 use kurbo::{BezPath, PathEl, Point};

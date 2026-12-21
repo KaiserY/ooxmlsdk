@@ -243,7 +243,7 @@ impl HtmlImporter {
   }
 
   fn start_tag(&mut self, tag: &Tag) {
-    let name = tag.name.as_ref();
+    let name = tag.name.as_str();
     // HTML closes a paragraph at the next block start. In particular, editor
     // output containing <p><p> or <p><table> must not add an empty Word line.
     if html_block_tag(name)
@@ -369,7 +369,7 @@ impl HtmlImporter {
   }
 
   fn end_tag(&mut self, tag: &Tag) {
-    let name = tag.name.as_ref();
+    let name = tag.name.as_str();
     let Some(position) = self
       .contexts
       .iter()
@@ -566,7 +566,7 @@ fn element_context(
   tag: &Tag,
   fixed_paragraph_auto_spacing: bool,
 ) -> ElementContext {
-  let name = tag.name.as_ref();
+  let name = tag.name.as_str();
   let mut context = ElementContext {
     tag: name.to_string(),
     id: attribute_value(&tag.attrs, "id").map(str::to_string),
@@ -694,7 +694,7 @@ fn apply_html_element_defaults(
 }
 
 fn apply_html_presentational_attributes(context: &mut ElementContext, tag: &Tag) {
-  let name = tag.name.as_ref();
+  let name = tag.name.as_str();
   if let Some(direction) = attribute_value(&tag.attrs, "dir") {
     apply_direction(context, direction);
   }
@@ -1006,7 +1006,7 @@ fn html_legacy_font_size_pt(value: &str) -> Option<f32> {
 fn attribute_value<'a>(attributes: &'a [Attribute], name: &str) -> Option<&'a str> {
   attributes
     .iter()
-    .find(|attribute| attribute.name.local.as_ref().eq_ignore_ascii_case(name))
+    .find(|attribute| attribute.name.local.as_str().eq_ignore_ascii_case(name))
     .map(|attribute| attribute.value.as_ref())
 }
 

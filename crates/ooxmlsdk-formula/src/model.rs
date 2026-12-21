@@ -12136,6 +12136,57 @@ mod tests {
   }
 
   #[test]
+  fn bessel_j_uses_the_worksheet_approximation_only_for_excel_grammars() {
+    let book = FormulaEvaluationBookBuilder::new().build();
+    for (grammar, formula, expected) in [
+      (
+        FormulaGrammar::ExcelA1,
+        "BESSELJ(0,0)",
+        1.000_000_002_831_41,
+      ),
+      (
+        FormulaGrammar::ExcelR1C1,
+        "BESSELJ(0,0)",
+        1.000_000_002_831_41,
+      ),
+      (FormulaGrammar::OpenFormula, "of:=BESSELJ(0;0)", 1.0),
+      (FormulaGrammar::CalcA1, "BESSELJ(0;0)", 1.0),
+    ] {
+      let actual = book.evaluate_formula_text_with_grammar(SheetId(1), None, formula, grammar);
+      let Some(FormulaValue::Number(value)) = actual else {
+        panic!("{grammar:?} returned {actual:?}");
+      };
+      assert!(
+        (value - expected).abs() < 1e-14,
+        "{grammar:?} returned {value}"
+      );
+    }
+  }
+
+  #[test]
+  fn yearfrac_uses_the_workbook_calendar_for_serial_zero() {
+    // Native Excel in both workbook calendars and Calc's YEARFRAC example.
+    for (system, expected) in [
+      (DateSystem::Date1900, 108.164_950_266_251_4),
+      (DateSystem::Date1904, 108.162_233_441_338_26),
+      (DateSystem::LibreOffice, 108.165_617_144_137),
+    ] {
+      let book = FormulaEvaluationBookBuilder::new()
+        .with_date_system(system)
+        .build();
+      let Some(FormulaValue::Number(value)) =
+        book.evaluate_formula_text(SheetId(1), None, "YEARFRAC(0,39507,1)")
+      else {
+        panic!("{system:?}");
+      };
+      assert!(
+        (value - expected).abs() < 1e-12,
+        "{system:?} returned {value}"
+      );
+    }
+  }
+
+  #[test]
   fn excel_discount_securities_use_the_full_year_fraction() {
     let book = FormulaEvaluationBookBuilder::new().build();
     let eval = |formula| book.evaluate_formula_text(SheetId(1), None, formula);

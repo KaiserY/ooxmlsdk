@@ -3,10 +3,12 @@
 //! Microsoft fixed output decodes source JPEGs through GDI+. Controlled host
 //! matrices show that its 8-bit samples agree with libjpeg-turbo. The ordinary
 //! Rust decoder intentionally uses stb's faster IDCT, which differs by a few
-//! samples. This module translates the baseline sequential path from the local
-//! Wine/libjpeg sources (`jidctint.c`, `jdcolor.c`) and libjpeg-turbo's
-//! `src/jdsample.c` fancy upsampling, including its alternating half-tie bias.
-//! Inputs outside that proven path return `None` and retain the general decoder.
+//! samples. Unsupported inputs return `None` for the general decoder.
+//!
+//! This software is based in part on the work of the Independent JPEG Group.
+//! The Rust implementation adapts the integer IDCT and color conversion from
+//! IJG 10 and the fancy upsampling rules from libjpeg-turbo. See the crate
+//! README for the changes and the original notices in `licenses/`.
 
 use image::{GrayImage, RgbImage};
 

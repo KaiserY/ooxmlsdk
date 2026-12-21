@@ -10,10 +10,7 @@ use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
 use ooxmlsdk::parts::wordprocessing_document::WordprocessingDocument;
 use ooxmlsdk_layout::{LayoutDocument, LayoutOptions, docx};
 
-use crate::{
-  PdfConversionOutput, PdfDocumentKind, PdfFontAuditOutput, PdfOptions, Result, render,
-  resolve_pdf_options,
-};
+use crate::{PdfConversionOutput, PdfDocumentKind, PdfFontAuditOutput, PdfOptions, Result, render};
 
 const ZIP_LOCAL_HEADER: &[u8] = b"PK\x03\x04";
 
@@ -89,8 +86,8 @@ fn layout_word_reader(
 }
 
 fn word_options(options: PdfOptions) -> Result<(LayoutOptions, PdfOptions)> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
-  Ok((options.take_layout_options(), options))
+  let options = options.resolve_for(PdfDocumentKind::Docx)?.into_effective();
+  Ok((options.layout_options(), options))
 }
 
 /// Convert a binary Excel workbook directly to PDF.
@@ -134,14 +131,17 @@ fn layout_excel_reader(
   let limits = Limits::default();
   let source = limits.read_file(reader)?;
   let fixed_output = options.office_fixed_output_kind() == Some(PdfDocumentKind::Xlsx);
-  let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
+  let options = options.resolve_for(PdfDocumentKind::Xlsx)?.into_effective();
+  let layout = options.layout_options();
   if fixed_output && source.starts_with(ZIP_LOCAL_HEADER) {
     // The signature selects the reader. The package must have an Excel main part.
     let package =
       SpreadsheetDocument::new_with_settings(Cursor::new(source), crate::office_open_settings())?;
-    return Ok((crate::xlsx::layout(&package, &mut options)?, options));
+    return Ok((
+      ooxmlsdk_layout::xlsx::layout_document(&package, &layout)?,
+      options,
+    ));
   }
-  let layout = options.take_layout_options();
   if fixed_output
     && let Some(document) = ooxmlsdk_layout::xlsx::try_layout_excel_flat(&source, &layout)
   {
@@ -156,8 +156,8 @@ fn layout_excel(
   file: &XlsFile,
   options: PdfOptions,
 ) -> Result<(LayoutDocument<'static>, PdfOptions)> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
+  let options = options.resolve_for(PdfDocumentKind::Xlsx)?.into_effective();
+  let layout_options = options.layout_options();
   let document = ooxmlsdk_layout::xlsx::layout_binary_workbook(file, &layout_options)?;
   Ok((document, options))
 }
@@ -195,8 +195,8 @@ fn layout_powerpoint(
   file: &PptFile,
   options: PdfOptions,
 ) -> Result<(LayoutDocument<'static>, PdfOptions)> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
+  let options = options.resolve_for(PdfDocumentKind::Pptx)?.into_effective();
+  let layout_options = options.layout_options();
   let document = ooxmlsdk_layout::pptx::layout_binary_presentation(file, &layout_options)?;
   Ok((document, options))
 }

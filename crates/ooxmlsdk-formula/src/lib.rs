@@ -1,3 +1,6 @@
+//! Spreadsheet formulas, workbook dependencies and calculation for Office documents.
+#![forbid(unsafe_code)]
+
 mod address;
 pub mod calc;
 mod code;

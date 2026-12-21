@@ -22065,7 +22065,6 @@ fn wrap_drawing_rich_text_line(
     if let Some(math) = &portion.math {
       boxes.push(parley::InlineBox {
         id: index as u64,
-        kind: parley::InlineBoxKind::InFlow,
         index: start,
         width: math.width_pt,
         height: math.ascent_pt + math.descent_pt,

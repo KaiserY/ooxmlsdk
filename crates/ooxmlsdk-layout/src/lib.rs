@@ -1,3 +1,8 @@
+//! Layout trees, page selection and display lists for Word, Excel and PowerPoint.
+// rustdoc follows nested OOXML chart and VML types when inferring auto traits.
+#![cfg_attr(doc, recursion_limit = "512")]
+#![forbid(unsafe_code)]
+
 pub mod common;
 pub mod docx;
 pub mod error;

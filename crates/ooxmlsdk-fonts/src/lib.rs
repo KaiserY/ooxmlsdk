@@ -1,8 +1,5 @@
-//! Shared font resolution, metrics, shaping, and usage support.
-//!
-//! The crate follows LibreOffice VCL/EditEngine concepts for font selection,
-//! metrics, fallback, and text layout data. PDF output is a downstream
-//! consumer, not the source of the model.
+//! Shared font discovery, fallback, shaping and text metrics for Office documents.
+#![forbid(unsafe_code)]
 
 mod error;
 mod model;

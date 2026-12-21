@@ -1,27 +1,22 @@
 [package]
 name = "ooxmlsdk-fonts"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.96"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
-description = "Shared font resolution, metrics, shaping, and usage support for ooxmlsdk"
-keywords.workspace = true
-categories.workspace = true
-readme.workspace = true
-
-[features]
-default = []
-ooxml = ["dep:ooxmlsdk"]
+documentation = "https://docs.rs/ooxmlsdk-fonts"
+description = "Font discovery, fallback, shaping and metrics for Office documents"
+keywords = ["fonts", "shaping", "office", "openxml"]
+categories = ["text-processing", "graphics"]
+readme = "README.md"
 
 [dependencies]
 fontique = { workspace = true }
 harfrust = { workspace = true }
 icu_properties = { workspace = true }
 icu_segmenter = { workspace = true }
-ooxmlsdk = { workspace = true, features = ["parts"], optional = true }
 smallvec = { workspace = true }
 skrifa = { workspace = true }
 thiserror = { workspace = true }

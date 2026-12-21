@@ -8,7 +8,7 @@ round-tripping Office Open XML documents such as `.docx`, `.xlsx`, and `.pptx`.
 It provides generated schema types, XML serializers, and strongly typed package
 parts modeled after the .NET [Open XML SDK](https://github.com/dotnet/Open-XML-SDK).
 
-## Usage
+## OOXML editing
 
 ```bash
 cargo add ooxmlsdk
@@ -29,6 +29,31 @@ Typed accessors such as `main_document_part`, `workbook_part`, and
 `presentation_part` expose well-known package parts and their generated root
 elements.
 
+## Office to PDF
+
+[`ooxmlsdk-pdf`](./crates/ooxmlsdk-pdf/README.md) starts at 0.1.0 and
+requires Rust 1.96. It converts DOCX, XLSX, PPTX, DOC, XLS and PPT files to PDF.
+The binary formats use [`olecfsdk`](https://crates.io/crates/olecfsdk) directly.
+Install the fonts used by the source documents for reproducible layout.
+
+```sh
+cargo add ooxmlsdk-pdf
+```
+
+```rust,no_run
+use ooxmlsdk_pdf::{PdfOptions, convert_docx};
+use std::fs::{self, File};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let pdf = convert_docx(File::open("input.docx")?, PdfOptions::default())?;
+    fs::write("output.pdf", pdf)?;
+    Ok(())
+}
+```
+
+See the [PDF release notes](./CHANGELOG.md#ooxmlsdk-pdf) for the companion
+crates and the [SDK release notes](./CHANGELOG.md#ooxmlsdk) for core changes.
+
 ## Visio
 
 The experimental workspace crate
@@ -37,7 +62,7 @@ lookup, and stored ShapeSheet values using the core SDK's types. Real VSDX/VSDM
 import still has schema compatibility gaps, so its publication is deferred.
 See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 
-## Features
+## Core SDK features
 
 - `parts` (default): package-level OOXML read/write APIs
 - `flat-opc`: Wordprocessing Flat OPC read/write helpers; enables `parts`
@@ -45,8 +70,7 @@ See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 - `validators`: optional schema and package validation APIs
 
 Generated schema and XML APIs remain available with `--no-default-features`.
-The minimum supported Rust version is 1.88 for the core crates and 1.92 for
-`ooxmlsdk-pdf`. The workspace uses Rust 2024.
+The core SDK and derive crates require Rust 1.88. The workspace uses Rust 2024.
 
 ## API and compatibility
 

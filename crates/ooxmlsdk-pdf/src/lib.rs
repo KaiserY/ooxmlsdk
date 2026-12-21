@@ -1,16 +1,15 @@
-//! PDF conversion support for Office documents.
+//! Convert Word, Excel and PowerPoint files to PDF.
 //!
-//! The crate is intentionally split from layout:
-//!
-//! 1. `ooxmlsdk-layout` extracts and lays out Office packages.
-//! 2. This crate converts the layout display list to PDF.
+//! Use [`convert_docx`], [`convert_xlsx`] or [`convert_pptx`] for Office Open XML,
+//! and [`convert_doc`], [`convert_xls`] or [`convert_ppt`] for binary Office files.
+//! Both paths lay out pages with `ooxmlsdk-layout` and share the PDF writer.
+#![forbid(unsafe_code)]
 
 mod diagnostics;
 mod error;
 mod legacy;
 mod options;
 mod render;
-mod xlsx;
 
 use std::io::{Read, Seek};
 
@@ -22,6 +21,8 @@ use ooxmlsdk::sdk::{
   FileFormatVersion, MarkupCompatibilityProcessMode, MarkupCompatibilityProcessSettings,
   OpenSettings,
 };
+
+use ooxmlsdk_layout::LayoutDocument;
 
 pub use diagnostics::{
   PdfConversionDiagnostics, PdfConversionOutput, PdfFontAudit, PdfFontAuditIssue,
@@ -50,18 +51,16 @@ pub use options::{
   ResolvedPdfOptions, pdf_option_support,
 };
 
-/// Validate and normalize a requested option set for one OOXML document family.
+/// Validate and normalize a requested option set for one Office document family.
 ///
-/// Conversion entry points call this before layout. Callers that generate test
+/// Conversion entry points apply the same checks before layout. Callers that generate test
 /// plans can use the same function to store the effective configuration and
 /// any implied settings rather than assuming every requested field is active.
 pub fn resolve_pdf_options(
   document_kind: PdfDocumentKind,
   options: &PdfOptions,
 ) -> Result<ResolvedPdfOptions> {
-  let resolved = options.clone().resolve_for(document_kind)?;
-  render::settings::validate_options(resolved.effective())?;
-  Ok(resolved)
+  options.clone().resolve_for(document_kind)
 }
 
 fn office_open_settings() -> OpenSettings {
@@ -72,6 +71,15 @@ fn office_open_settings() -> OpenSettings {
     },
     ..Default::default()
   }
+}
+
+fn layout_docx(
+  document: &WordprocessingDocument,
+  options: PdfOptions,
+) -> Result<(LayoutDocument<'static>, PdfOptions)> {
+  let options = options.resolve_for(PdfDocumentKind::Docx)?.into_effective();
+  let pages = ooxmlsdk_layout::docx::layout_document(document, &options.layout_options())?;
+  Ok((pages, options))
 }
 
 /// Convert a DOCX stream into PDF bytes.
@@ -92,9 +100,7 @@ where
   R: Read + Seek,
 {
   let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::docx::layout_document(&document, &layout_options)?;
+  let (pages, options) = layout_docx(&document, options)?;
   render::render_with_diagnostics(&pages, &options)
 }
 
@@ -104,9 +110,7 @@ where
   R: Read + Seek,
 {
   let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::docx::layout_document(&document, &layout_options)?;
+  let (pages, options) = layout_docx(&document, options)?;
   render::render_with_font_audit(&pages, &options)
 }
 
@@ -115,9 +119,7 @@ pub fn convert_wordprocessing_document(
   document: &WordprocessingDocument,
   options: PdfOptions,
 ) -> Result<Vec<u8>> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Docx, &options)?.into_effective();
-  let layout_options = options.take_layout_options();
-  let pages = ooxmlsdk_layout::docx::layout_document(document, &layout_options)?;
+  let (pages, options) = layout_docx(document, options)?;
   render::render(&pages, &options)
 }
 
@@ -129,9 +131,8 @@ pub fn inspect_docx_layout<R>(reader: R, options: PdfOptions) -> Result<DocxLayo
 where
   R: Read + Seek,
 {
-  let mut options = options;
   let document = WordprocessingDocument::new_with_settings(reader, office_open_settings())?;
-  let mut layout_options = options.take_layout_options();
+  let mut layout_options = options.layout_options();
   layout_options.diagnostics = ooxmlsdk_layout::options::LayoutDiagnosticsOptions {
     collect_debug_records: true,
     collect_reflow_records: true,
@@ -155,6 +156,15 @@ where
   ooxmlsdk_layout::pptx::inspect_layout(&document).map_err(Into::into)
 }
 
+fn layout_xlsx(
+  document: &SpreadsheetDocument,
+  options: PdfOptions,
+) -> Result<(LayoutDocument<'static>, PdfOptions)> {
+  let options = options.resolve_for(PdfDocumentKind::Xlsx)?.into_effective();
+  let pages = ooxmlsdk_layout::xlsx::layout_document(document, &options.layout_options())?;
+  Ok((pages, options))
+}
+
 /// Convert an XLSX stream into PDF bytes.
 pub fn convert_xlsx<R>(reader: R, options: PdfOptions) -> Result<Vec<u8>>
 where
@@ -173,8 +183,7 @@ where
   R: Read + Seek,
 {
   let document = SpreadsheetDocument::new_with_settings(reader, office_open_settings())?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
-  let pages = xlsx::layout(&document, &mut options)?;
+  let (pages, options) = layout_xlsx(&document, options)?;
   render::render_with_diagnostics(&pages, &options)
 }
 
@@ -184,8 +193,7 @@ where
   R: Read + Seek,
 {
   let document = SpreadsheetDocument::new_with_settings(reader, office_open_settings())?;
-  let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
-  let pages = xlsx::layout(&document, &mut options)?;
+  let (pages, options) = layout_xlsx(&document, options)?;
   render::render_with_font_audit(&pages, &options)
 }
 
@@ -194,9 +202,17 @@ pub fn convert_spreadsheet_document(
   document: &SpreadsheetDocument,
   options: PdfOptions,
 ) -> Result<Vec<u8>> {
-  let mut options = resolve_pdf_options(PdfDocumentKind::Xlsx, &options)?.into_effective();
-  let pages = xlsx::layout(document, &mut options)?;
+  let (pages, options) = layout_xlsx(document, options)?;
   render::render(&pages, &options)
+}
+
+fn layout_pptx(
+  document: &PresentationDocument,
+  options: PdfOptions,
+) -> Result<(LayoutDocument<'static>, PdfOptions)> {
+  let options = options.resolve_for(PdfDocumentKind::Pptx)?.into_effective();
+  let pages = render::layout_presentation(document, &options)?;
+  Ok((pages, options))
 }
 
 /// Convert a PPTX stream into PDF bytes.
@@ -217,8 +233,7 @@ where
   R: Read + Seek,
 {
   let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
-  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let pages = render::layout_presentation(&document, &options)?;
+  let (pages, options) = layout_pptx(&document, options)?;
   render::render_with_diagnostics(&pages, &options)
 }
 
@@ -228,8 +243,7 @@ where
   R: Read + Seek,
 {
   let document = PresentationDocument::new_with_settings(reader, office_open_settings())?;
-  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let pages = render::layout_presentation(&document, &options)?;
+  let (pages, options) = layout_pptx(&document, options)?;
   render::render_with_font_audit(&pages, &options)
 }
 
@@ -238,7 +252,6 @@ pub fn convert_presentation_document(
   document: &PresentationDocument,
   options: PdfOptions,
 ) -> Result<Vec<u8>> {
-  let options = resolve_pdf_options(PdfDocumentKind::Pptx, &options)?.into_effective();
-  let pages = render::layout_presentation(document, &options)?;
+  let (pages, options) = layout_pptx(document, options)?;
   render::render(&pages, &options)
 }

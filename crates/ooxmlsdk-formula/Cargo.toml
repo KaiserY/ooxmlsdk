@@ -1,16 +1,16 @@
 [package]
 name = "ooxmlsdk-formula"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation.workspace = true
-description = "SpreadsheetML formula and workbook value model for ooxmlsdk"
-keywords.workspace = true
-categories.workspace = true
-readme.workspace = true
+documentation = "https://docs.rs/ooxmlsdk-formula"
+description = "Spreadsheet formula parsing, dependency tracking and calculation for ooxmlsdk"
+keywords = ["excel", "xlsx", "formula", "spreadsheet", "openxml"]
+categories = ["parser-implementations", "mathematics"]
+readme = "README.md"
 
 [dependencies]
 bitflags = { workspace = true }

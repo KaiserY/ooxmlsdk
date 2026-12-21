@@ -3477,7 +3477,7 @@ pub trait SdkPart:
   >
   where
     P: SdkPackage,
-  {
+{
     self.add_new_part_with_content_type_auto_id::<
       P,
       crate::parts::embedded_control_persistence_binary_data_part::EmbeddedControlPersistenceBinaryDataPart,
@@ -3496,7 +3496,7 @@ pub trait SdkPart:
   >
   where
     P: SdkPackage,
-  {
+{
     self.add_new_part_with_content_type::<
       P,
       crate::parts::embedded_control_persistence_binary_data_part::EmbeddedControlPersistenceBinaryDataPart,
@@ -3514,7 +3514,7 @@ pub trait SdkPart:
   >
   where
     P: SdkPackage,
-  {
+{
     self.add_new_part_with_content_type_and_extension_auto_id::<
       P,
       crate::parts::embedded_control_persistence_binary_data_part::EmbeddedControlPersistenceBinaryDataPart,
@@ -3533,7 +3533,7 @@ pub trait SdkPart:
   >
   where
     P: SdkPackage,
-  {
+{
     self.add_new_part_with_content_type_and_extension::<
       P,
       crate::parts::embedded_control_persistence_binary_data_part::EmbeddedControlPersistenceBinaryDataPart,
@@ -4843,7 +4843,7 @@ where
   >
   where
     P: SdkPackage,
-  {
+{
     <Self as SdkPart>::add_embedded_control_persistence_binary_data_part_by_type(
       self, package, part_type,
     )
@@ -4861,7 +4861,7 @@ where
   >
   where
     P: SdkPackage,
-  {
+{
     <Self as SdkPart>::add_embedded_control_persistence_binary_data_part_by_type_with_id(
       self,
       package,

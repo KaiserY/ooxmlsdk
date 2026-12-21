@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, fmt, mem};
 
 use crate::error::{PdfError, Result};
 
-/// OOXML package family being converted to PDF.
+/// Office application family. Binary inputs use the same options as their OOXML counterparts.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PdfDocumentKind {
   Docx,
@@ -209,7 +209,7 @@ impl ResolvedPdfOptions {
   }
 }
 
-/// Options for OOXML to PDF conversion.
+/// Options for converting Office documents to PDF.
 #[derive(Clone, Debug)]
 pub struct PdfOptions {
   /// Observed Excel scalar random draws. Cells without a draw recalculate normally.
@@ -424,10 +424,6 @@ impl PdfOptions {
     self.images.jpeg_quality.or(self.jpeg_quality)
   }
 
-  pub(crate) fn take_layout_options(&mut self) -> ooxmlsdk_layout::options::LayoutOptions {
-    self.layout_options()
-  }
-
   /// Derive the layout inputs without performing layout or encoding a PDF.
   ///
   /// Use effective options returned by [`crate::resolve_pdf_options`]. A native
@@ -520,6 +516,7 @@ impl PdfOptions {
     resolve_viewer(&effective)?;
     resolve_metadata(&effective)?;
     reject_unimplemented_options(document_kind, &effective)?;
+    crate::render::settings::validate_options(&effective)?;
 
     Ok(ResolvedPdfOptions {
       effective,
@@ -1355,15 +1352,11 @@ mod tests {
   #[test]
   fn layout_transparency_constraint_distinguishes_requested_and_office_profiles() {
     for standard in [PdfStandard::PdfA1a, PdfStandard::PdfA1b] {
-      let mut options = PdfOptions {
+      let options = PdfOptions {
         standards: vec![standard],
         ..PdfOptions::default()
       };
-      assert!(
-        options
-          .take_layout_options()
-          .fixed_output_forbids_transparency
-      );
+      assert!(options.layout_options().fixed_output_forbids_transparency);
     }
 
     for standard in [
@@ -1373,15 +1366,11 @@ mod tests {
       PdfStandard::PdfA4,
       PdfStandard::PdfUa1,
     ] {
-      let mut options = PdfOptions {
+      let options = PdfOptions {
         standards: vec![standard],
         ..PdfOptions::default()
       };
-      assert!(
-        !options
-          .take_layout_options()
-          .fixed_output_forbids_transparency
-      );
+      assert!(!options.layout_options().fixed_output_forbids_transparency);
     }
 
     let mut office_pdf_a3 = PdfOptions {
@@ -1392,7 +1381,7 @@ mod tests {
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx);
     assert!(
       office_pdf_a3
-        .take_layout_options()
+        .layout_options()
         .fixed_output_forbids_transparency
     );
 
@@ -1404,7 +1393,7 @@ mod tests {
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx);
     assert!(
       !office_pdf_ua
-        .take_layout_options()
+        .layout_options()
         .fixed_output_forbids_transparency
     );
   }

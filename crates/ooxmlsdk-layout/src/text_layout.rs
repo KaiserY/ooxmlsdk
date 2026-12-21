@@ -157,6 +157,10 @@ fn paragraph_layout<S: FontStyleRef + ?Sized>(
   text_metrics: &mut TextMetrics,
   context: &mut ParleyTextContext,
 ) -> Option<Layout<()>> {
+  // Parley's style table assigns a u16 index to each span.
+  if spans.len() > usize::from(u16::MAX) + 1 {
+    return None;
+  }
   let mut span_aliases = Vec::with_capacity(spans.len());
   for span in spans {
     let span_text = text.get(span.range.clone())?;
@@ -196,7 +200,7 @@ fn paragraph_layout<S: FontStyleRef + ?Sized>(
     layout_context,
     ..
   } = context;
-  let mut builder = layout_context.style_run_builder(font_context, text, 1.0, false);
+  let mut builder = layout_context.style_run_builder(font_context, 1.0, false);
   builder.reserve(spans.len(), spans.len());
   for (span, aliases) in spans.iter().zip(span_aliases) {
     let mut style = TextStyle::<()>::default();
@@ -219,7 +223,7 @@ fn paragraph_layout<S: FontStyleRef + ?Sized>(
     };
     style.letter_spacing = span.style.character_spacing_pt();
     style.overflow_wrap = overflow_wrap;
-    let style_index = builder.push_style(style);
+    let style_index = builder.push_style(style, None);
     builder.push_style_run(style_index, span.range.clone());
   }
 

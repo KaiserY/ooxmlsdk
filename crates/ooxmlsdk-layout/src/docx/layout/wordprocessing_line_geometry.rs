@@ -525,7 +525,9 @@ fn bind_line(
   let flat_effect_line = matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
     && flow.text_segmentation == TextSegmentation::Body
     && paragraph.format.vertical_text_flow.is_none()
-    && paragraph.list_label.is_none()
+    // A flat effect on a text label still shares the body's baseline.
+    // Keep the ordinary numbering checks for grid, recovery and CJK text.
+    && (paragraph.list_label.is_none() || numbered_text)
     && paragraph.list_label_image.is_none()
     && items.iter().any(|item| {
       matches!(item, PageItem::Text(text)

@@ -2,8 +2,8 @@
 //! is intentionally separate from Word's HTML-to-document layout policy.
 
 use cssparser::{
-  AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseError, Parser, ParserInput,
-  ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, ToCss,
+  AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseError, Parser, ParserState,
+  QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, ToCss,
   Token as CssToken, parse_important,
 };
 
@@ -57,7 +57,7 @@ impl SelectorPart {
 }
 
 impl Selector {
-  fn parse<'i>(input: &mut Parser<'i, '_>) -> Result<Self, ParseError<'i, ()>> {
+  fn parse(input: &mut Parser<'_>) -> Result<Self, ParseError<()>> {
     let mut parts = Vec::new();
     let mut specificity = (0, 0, 0);
     let mut part = SelectorPart::default();
@@ -75,7 +75,7 @@ impl Selector {
           part = SelectorPart::default();
           has_component = false;
         } else if parts.is_empty() || part.direct_parent {
-          return Err(input.new_custom_error(()));
+          return Err(ParseError::custom(()));
         }
         part.direct_parent = true;
         separated = false;
@@ -99,19 +99,19 @@ impl Selector {
         }
         CssToken::Delim('.') => {
           let CssToken::Ident(class) = input.next_including_whitespace()? else {
-            return Err(input.new_custom_error(()));
+            return Err(ParseError::custom(()));
           };
           part.classes.push(class.to_string());
           specificity.1 += 1;
         }
         // Reject an unsupported selector as a whole. For example :hover may
         // never silently become an unconditional rule for the same element.
-        _ => return Err(input.new_custom_error(())),
+        _ => return Err(ParseError::custom(())),
       }
       has_component = true;
     }
     if !has_component {
-      return Err(input.new_custom_error(()));
+      return Err(ParseError::custom(()));
     }
     parts.push(part);
     Ok(Self { parts, specificity })
@@ -148,7 +148,7 @@ impl Stylesheet {
     let mut in_style = false;
     for token in tokens {
       match token {
-        Token::TagToken(tag) if tag.name.as_ref() == "style" => {
+        Token::TagToken(tag) if tag.name.as_str() == "style" => {
           in_style = tag.kind == TagKind::StartTag;
           source.push('\n');
         }
@@ -156,8 +156,7 @@ impl Stylesheet {
         _ => {}
       }
     }
-    let mut input = ParserInput::new(&source);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(&source);
     Self {
       rules: StyleSheetParser::new(&mut parser, &mut Rules)
         .filter_map(Result::ok)
@@ -189,8 +188,7 @@ impl Stylesheet {
       }
     }
     if let Some(inline) = inline {
-      let mut input = ParserInput::new(inline);
-      let mut parser = Parser::new(&mut input);
+      let mut parser = Parser::new(inline);
       for declaration in parse_declarations(&mut parser) {
         declarations.push(((declaration.important, true, (0, 0, 0)), declaration));
       }
@@ -215,18 +213,15 @@ impl<'i> QualifiedRuleParser<'i> for Rules {
   type Prelude = Vec<Selector>;
   type QualifiedRule = Rule;
   type Error = ();
-  fn parse_prelude<'t>(
-    &mut self,
-    input: &mut Parser<'i, 't>,
-  ) -> Result<Self::Prelude, ParseError<'i, ()>> {
+  fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Result<Self::Prelude, ParseError<()>> {
     input.parse_comma_separated(Selector::parse)
   }
-  fn parse_block<'t>(
+  fn parse_block(
     &mut self,
     selectors: Self::Prelude,
     _: &ParserState,
-    input: &mut Parser<'i, 't>,
-  ) -> Result<Rule, ParseError<'i, ()>> {
+    input: &mut Parser<'i>,
+  ) -> Result<Rule, ParseError<()>> {
     Ok(Rule {
       selectors,
       declarations: parse_declarations(input),
@@ -256,12 +251,12 @@ impl<'i> RuleBodyItemParser<'i, Declaration, ()> for Declarations {
 impl<'i> DeclarationParser<'i> for Declarations {
   type Declaration = Declaration;
   type Error = ();
-  fn parse_value<'t>(
+  fn parse_value(
     &mut self,
     name: CowRcStr<'i>,
-    input: &mut Parser<'i, 't>,
+    input: &mut Parser<'i>,
     _: &ParserState,
-  ) -> Result<Declaration, ParseError<'i, ()>> {
+  ) -> Result<Declaration, ParseError<()>> {
     let value = input.parse_until_before(Delimiter::Bang, serialize_value)?;
     let important = input.try_parse(parse_important).is_ok();
     input.expect_exhausted()?;
@@ -273,13 +268,13 @@ impl<'i> DeclarationParser<'i> for Declarations {
   }
 }
 
-fn parse_declarations(input: &mut Parser<'_, '_>) -> Vec<Declaration> {
+fn parse_declarations(input: &mut Parser<'_>) -> Vec<Declaration> {
   RuleBodyParser::new(input, &mut Declarations)
     .filter_map(Result::ok)
     .collect()
 }
 
-fn serialize_value<'i>(input: &mut Parser<'i, '_>) -> Result<String, ParseError<'i, ()>> {
+fn serialize_value(input: &mut Parser<'_>) -> Result<String, ParseError<()>> {
   let mut result = String::new();
   while let Ok(token) = input.next_including_whitespace_and_comments() {
     let token = token.clone();
@@ -291,7 +286,7 @@ fn serialize_value<'i>(input: &mut Parser<'i, '_>) -> Result<String, ParseError<
       CssToken::Function(_) | CssToken::ParenthesisBlock => Some(')'),
       CssToken::SquareBracketBlock => Some(']'),
       CssToken::CurlyBracketBlock => Some('}'),
-      CssToken::BadString(_) | CssToken::BadUrl(_) => return Err(input.new_custom_error(())),
+      CssToken::BadString(_) | CssToken::BadUrl(_) => return Err(ParseError::custom(())),
       _ => None,
     };
     result.push_str(&token.to_css_string());
@@ -309,10 +304,10 @@ mod tests {
 
   #[test]
   fn css_syntax_keeps_quoted_delimiters_and_recovers_after_invalid_declarations() {
-    let mut input = ParserInput::new(
+    let mut input = Parser::new(
       r#"font-family:"Name;With:Delimiters"; broken; color:rgb(1, 2, 3) ! /* comment */ IMPORTANT; font-size: 12pt /* note */;"#,
     );
-    let declarations = parse_declarations(&mut Parser::new(&mut input));
+    let declarations = parse_declarations(&mut input);
     assert_eq!(declarations.len(), 3);
     assert_eq!(declarations[0].value, "\"Name;With:Delimiters\"");
     assert_eq!(declarations[1].name, "color");

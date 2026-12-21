@@ -50,14 +50,14 @@ use ooxmlsdk_layout::common;
 /// Each supported feature is lowered directly into `pdf-writer` objects. A
 /// layout feature that has not been migrated must fail here instead of being
 /// silently omitted or delegated to the legacy backend.
-pub(super) fn render(
+pub(crate) fn render(
   document: &common::LayoutDocument<'static>,
   options: &PdfOptions,
 ) -> Result<Vec<u8>> {
   render_inner(document, options, RenderObservation::None).map(|output| output.pdf)
 }
 
-pub(super) fn render_with_diagnostics(
+pub(crate) fn render_with_diagnostics(
   document: &common::LayoutDocument<'static>,
   options: &PdfOptions,
 ) -> Result<PdfConversionOutput> {
@@ -68,7 +68,7 @@ pub(super) fn render_with_diagnostics(
   })
 }
 
-pub(super) fn render_with_font_audit(
+pub(crate) fn render_with_font_audit(
   document: &common::LayoutDocument<'static>,
   options: &PdfOptions,
 ) -> Result<PdfFontAuditOutput> {

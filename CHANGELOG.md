@@ -18,6 +18,23 @@
 
 ## ooxmlsdk
 
+### 0.17.0
+
+- Replace the core `quick-xml` dependency with a UTF-8 reader. Package parts
+  borrow tags and text. Buffered inputs can split a token across reads.
+- Share generated parsers and attribute writers across schema types.
+- Share numeric parsing with unit values and remove `lexical-parse-float`.
+  Preserve XML Schema spellings for infinities and NaN.
+- Decode UTF-16 relationship and content type metadata when opening packages.
+- Escape `]]>` in element text so decoded character references round-trip.
+
+#### Breaking Changes
+
+- `SdkError::XmlError` and `SdkError::XmlEncodingError` replace `QuickXmlError`,
+  `QuickEncodingError`, `AttrError` and `EscapeError`. Update exhaustive matches.
+- The internal `SdkType::read_inner` hook takes the SDK reader and start tag.
+  Use `from_bytes` or `from_reader` to read a root.
+
 ### 0.16.0
 
 #### Breaking Changes

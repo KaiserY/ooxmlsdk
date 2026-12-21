@@ -91,18 +91,10 @@ fn expand_part_handle_spec(
   }
 
   let handle_ty = quote! { crate::sdk::PartHandle<#ident> };
-  let marker_field_reads = fields.named.iter().map(|field| {
-    let field_ident = field.ident.as_ref().expect("named fields");
-    quote! { let _ = &spec.#field_ident; }
-  });
   let root_method = part_handle_root_method_tokens(&handle_ty, ident, root_info.as_ref());
   let child_methods = part_handle_child_methods_tokens(&handle_ty, &child_infos);
-  let constraint_impl = part_constraint_impl_tokens(&child_infos);
+  let constraint_impl = part_constraint_impl_tokens(ident, fields, &child_infos);
   Ok(quote! {
-    const _: fn(&#ident) = |spec| {
-      #( #marker_field_reads )*
-    };
-
     impl crate::sdk::SdkPart for #handle_ty {
       #constraint_impl
     }
@@ -112,7 +104,21 @@ fn expand_part_handle_spec(
   })
 }
 
-fn part_constraint_impl_tokens(child_infos: &[PartHandleChildInfo]) -> proc_macro2::TokenStream {
+fn part_constraint_impl_tokens(
+  ident: &Ident,
+  fields: &syn::FieldsNamed,
+  child_infos: &[PartHandleChildInfo],
+) -> proc_macro2::TokenStream {
+  // Check the complete marker pattern alongside the constraints. Rust 1.88
+  // skips field reads in closures inside anonymous constants for dead_code.
+  let check_markers = (!fields.named.is_empty()).then(|| {
+    let names = fields
+      .named
+      .iter()
+      .map(|field| field.ident.as_ref().expect("named fields"))
+      .collect::<Vec<_>>();
+    quote! { let _ = |#ident { #( #names, )* }| (#( #names, )*); }
+  });
   let entries = child_infos.iter().map(|child| {
     let attrs = &child.attrs;
     let entry = part_constraint_entry_tokens(child);
@@ -144,9 +150,10 @@ fn part_constraint_impl_tokens(child_infos: &[PartHandleChildInfo]) -> proc_macr
   };
 
   quote! {
-    const CHILD_PART_CONSTRAINTS: &'static [crate::sdk::PartConstraint] = &[
-      #( #entries, )*
-    ];
+    const CHILD_PART_CONSTRAINTS: &'static [crate::sdk::PartConstraint] = {
+      #check_markers
+      &[ #( #entries, )* ]
+    };
 
     #[inline]
     fn child_part_constraint(
@@ -215,11 +222,7 @@ fn part_handle_root_method_tokens(
       let root_element = {
         let storage = crate::sdk::SdkPackage::storage(package);
         let bytes = storage.part_bytes_for_root(part_slot)?;
-        if let Some(bytes) = crate::common::decode_utf16_xml_bytes(&bytes)? {
-          <#root_ty as crate::sdk::SdkType>::from_bytes(&bytes)?
-        } else {
-          <#root_ty as crate::sdk::SdkType>::from_bytes(&bytes)?
-        }
+        crate::common::parse_part_xml::<#root_ty>(&bytes)?
       };
 
       #[cfg(feature = "mce")]

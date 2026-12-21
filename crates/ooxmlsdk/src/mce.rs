@@ -394,7 +394,7 @@ fn decode_mce_attr_value(value: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Sdk
 
   let value = std::str::from_utf8(value)
     .map_err(|err| SdkError::CommonError(format!("invalid MCE attribute value: {err}")))?;
-  let decoded = quick_xml::escape::unescape(value)
+  let decoded = crate::common::decode_attribute(value)
     .map_err(|err| SdkError::CommonError(format!("invalid MCE attribute value: {err}")))?;
   Ok(match decoded {
     std::borrow::Cow::Borrowed(value) => std::borrow::Cow::Borrowed(value.as_bytes()),

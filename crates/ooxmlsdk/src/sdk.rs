@@ -689,6 +689,77 @@ impl SdkTypeRootInfo {
   }
 }
 
+#[inline(always)]
+pub(crate) fn write_child<T: SdkType, const NO_PREFIX: bool>(
+  writer: &mut impl std::io::Write,
+  child: &T,
+  start: &[u8],
+  end: &[u8],
+) -> std::io::Result<()> {
+  writer.write_all(start)?;
+  let empty = if NO_PREFIX {
+    T::write_inner_no_prefix(child, writer)?
+  } else {
+    T::write_inner(child, writer)?
+  };
+  if !empty {
+    writer.write_all(end)?;
+  }
+  Ok(())
+}
+
+// Keep the presence check in the caller. A sparse worksheet can omit
+// most of the attributes on every cell.
+#[inline(always)]
+pub(crate) fn write_enum_attr(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&impl SdkEnum>,
+) -> std::io::Result<()> {
+  if let Some(value) = value {
+    writer.write_all(prefix)?;
+    writer.write_all(value.as_xml_bytes())?;
+    writer.write_all(b"\"")?;
+  }
+  Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn write_string_attr(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&str>,
+) -> std::io::Result<()> {
+  if let Some(value) = value {
+    writer.write_all(prefix)?;
+    crate::common::write_escaped_str(writer, value)?;
+    writer.write_all(b"\"")?;
+  }
+  Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn write_integer_attr<I: itoa::Integer + Into<i128>>(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&I>,
+) -> std::io::Result<()> {
+  if let Some(value) = value {
+    writer.write_all(prefix)?;
+    crate::common::write_integer_value(writer, *value)?;
+    writer.write_all(b"\"")?;
+  }
+  Ok(())
+}
+
+fn read_root<T: SdkType>(
+  reader: &mut crate::common::XmlReader<'_>,
+  root: SdkTypeRootInfo,
+) -> Result<T, crate::common::SdkError> {
+  let (start, empty) = reader.root(root.owner, root.local_name, root.preparse_namespaces)?;
+  T::read_inner(reader, start, empty)
+}
+
 pub trait SdkType: Sized {
   #[doc(hidden)]
   const ROOT_INFO: Option<SdkTypeRootInfo> = None;
@@ -701,36 +772,28 @@ pub trait SdkType: Sized {
       ));
     };
 
-    let mut xml_reader = crate::common::from_bytes_inner(bytes);
-    let (start, empty) =
-      crate::common::read_root_start_borrowed(&mut xml_reader, root.owner, root.local_name)?;
-    let mut read_context = crate::common::ReadContext::default();
-    if root.preparse_namespaces {
-      read_context.enter_root_scope(empty);
-    } else {
-      read_context.enter_root(&start, empty, crate::common::XmlRead::decoder(&xml_reader))?;
-    }
-    Self::read_inner(&mut xml_reader, start, empty, &mut read_context)
+    read_root(&mut crate::common::XmlReader::from_bytes(bytes)?, root)
   }
 
-  #[inline(never)]
-  fn from_reader<R: std::io::BufRead>(reader: R) -> Result<Self, crate::common::SdkError> {
+  #[inline]
+  fn from_reader<R: std::io::BufRead>(mut reader: R) -> Result<Self, crate::common::SdkError> {
     let Some(root) = Self::ROOT_INFO else {
       return Err(crate::common::SdkError::CommonError(
         "SdkType does not support IO deserialization".to_string(),
       ));
     };
-
-    let mut xml_reader = crate::common::from_reader_inner(reader);
-    let (start, empty) =
-      crate::common::read_root_start_io(&mut xml_reader, root.owner, root.local_name)?;
-    let mut read_context = crate::common::ReadContext::default();
-    if root.preparse_namespaces {
-      read_context.enter_root_scope(empty);
-    } else {
-      read_context.enter_root(&start, empty, crate::common::XmlRead::decoder(&xml_reader))?;
+    if let Some((value, consumed)) =
+      crate::common::XmlReader::try_buffered(reader.fill_buf()?, root.local_name, |input| {
+        read_root(input, root)
+      })
+    {
+      reader.consume(consumed);
+      return Ok(value);
     }
-    Self::read_inner(&mut xml_reader, start, empty, &mut read_context)
+    read_root(
+      &mut crate::common::XmlReader::from_reader(&mut reader),
+      root,
+    )
   }
 
   #[inline]
@@ -763,11 +826,11 @@ pub trait SdkType: Sized {
     sdk_type_xml_string(writer)
   }
 
-  fn read_inner<'xml, R: crate::common::XmlRead<'xml>>(
-    _xml_reader: &mut R,
-    _start: quick_xml::events::BytesStart<'xml>,
+  #[doc(hidden)]
+  fn read_inner<'xml>(
+    _xml_reader: &mut crate::common::XmlReader<'xml>,
+    _start: crate::common::StartTag<'xml>,
     _empty: bool,
-    _read_context: &mut crate::common::ReadContext,
   ) -> Result<Self, crate::common::SdkError> {
     Err(crate::common::SdkError::CommonError(
       "SdkType does not support deserialization".to_string(),
@@ -843,13 +906,12 @@ impl<T: SdkType> SdkType for Box<T> {
   }
 
   #[inline]
-  fn read_inner<'xml, R: crate::common::XmlRead<'xml>>(
-    xml_reader: &mut R,
-    start: quick_xml::events::BytesStart<'xml>,
+  fn read_inner<'xml>(
+    xml_reader: &mut crate::common::XmlReader<'xml>,
+    start: crate::common::StartTag<'xml>,
     empty: bool,
-    read_context: &mut crate::common::ReadContext,
   ) -> Result<Self, crate::common::SdkError> {
-    T::read_inner(xml_reader, start, empty, read_context).map(Box::new)
+    T::read_inner(xml_reader, start, empty).map(Box::new)
   }
 
   #[inline]

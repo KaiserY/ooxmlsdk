@@ -23,10 +23,8 @@ mce = ["parts", "ooxmlsdk-derive/mce"]
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 itoa = { workspace = true }
-lexical-parse-float = { workspace = true }
 memchr = { workspace = true }
 ooxmlsdk-derive = { workspace = true }
-quick-xml = { workspace = true }
 regex = { workspace = true, optional = true }
 thiserror = { workspace = true }
 zip = { workspace = true, optional = true }

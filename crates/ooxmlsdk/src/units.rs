@@ -1,3 +1,5 @@
+use crate::common::number::{parse_i32_bytes, parse_i64_bytes, parse_u64_bytes};
+
 pub type EmuValue = i64;
 pub type TwipsValue = i64;
 pub type UnsignedDecimalValue = u64;
@@ -213,7 +215,7 @@ impl Default for TwipsMeasureValue {
 impl TwipsMeasureValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_u64_bytes(value) {
+    if let Some(value) = parse_u64_bytes(value) {
       return Ok(Self::Twips(value));
     }
     parse_positive_universal_measure_bytes(value)
@@ -279,7 +281,7 @@ impl Default for SignedTwipsMeasureValue {
 impl SignedTwipsMeasureValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i64_bytes(value) {
+    if let Some(value) = parse_i64_bytes(value) {
       return Ok(Self::Twips(value));
     }
     parse_universal_measure_bytes(value)
@@ -343,7 +345,7 @@ impl Default for HpsMeasureValue {
 impl HpsMeasureValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_u64_bytes(value) {
+    if let Some(value) = parse_u64_bytes(value) {
       return Ok(Self::HalfPoints(value));
     }
     parse_positive_universal_measure_bytes(value).map(Self::UniversalMeasure)
@@ -405,7 +407,7 @@ impl Default for SignedHpsMeasureValue {
 impl SignedHpsMeasureValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i64_bytes(value) {
+    if let Some(value) = parse_i64_bytes(value) {
       return Ok(Self::HalfPoints(value));
     }
     parse_universal_measure_bytes(value).map(Self::UniversalMeasure)
@@ -467,7 +469,7 @@ impl Default for CoordinateValue {
 impl CoordinateValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i64_bytes(value) {
+    if let Some(value) = parse_i64_bytes(value) {
       return Ok(Self::Emu(value));
     }
     parse_universal_measure_bytes(value).map(Self::UniversalMeasure)
@@ -544,7 +546,7 @@ impl Default for Coordinate32Value {
 impl Coordinate32Value {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i32_bytes(value) {
+    if let Some(value) = parse_i32_bytes(value) {
       return Ok(Self::Emu(value));
     }
     parse_universal_measure_bytes(value).map(Self::UniversalMeasure)
@@ -606,7 +608,7 @@ impl Default for DecimalNumberOrPercentValue {
 impl DecimalNumberOrPercentValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i64_bytes(value) {
+    if let Some(value) = parse_i64_bytes(value) {
       Ok(Self::DecimalNumber(value))
     } else if value.last() == Some(&b'%') {
       parse_percent_string_bytes(value).map(Self::Percent)
@@ -693,7 +695,7 @@ impl Default for DrawingmlPercentageValue {
 impl DrawingmlPercentageValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i32_bytes(value) {
+    if let Some(value) = parse_i32_bytes(value) {
       Ok(Self::Decimal(value))
     } else if value.last() == Some(&b'%') {
       parse_percent_string_bytes(value).map(Self::PercentString)
@@ -767,7 +769,7 @@ impl Default for TextPointValue {
 impl TextPointValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i32_bytes(value) {
+    if let Some(value) = parse_i32_bytes(value) {
       Ok(Self::Points100(value))
     } else {
       parse_universal_measure_bytes(value).map(Self::UniversalMeasure)
@@ -836,7 +838,7 @@ impl Default for TextBulletSizeValue {
 impl TextBulletSizeValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i32_bytes(value) {
+    if let Some(value) = parse_i32_bytes(value) {
       Ok(Self::Decimal(value))
     } else if value.last() == Some(&b'%') {
       parse_percent_string_bytes(value).map(Self::PercentString)
@@ -900,7 +902,7 @@ impl Default for MeasurementOrPercentValue {
 impl MeasurementOrPercentValue {
   #[inline]
   pub fn from_bytes(value: &[u8]) -> Result<Self, UnitParseError> {
-    if let Some(value) = try_parse_i64_bytes(value) {
+    if let Some(value) = parse_i64_bytes(value) {
       Ok(Self::DecimalNumberOrPercent(
         DecimalNumberOrPercentValue::DecimalNumber(value),
       ))
@@ -1450,7 +1452,7 @@ fn parse_bare_drawingml_percentage_decimal_bytes(
     return Err(UnitParseError::InvalidNumber);
   }
 
-  let integer = try_parse_i32_bytes(&digits[..dot_index]).ok_or(UnitParseError::InvalidNumber)?;
+  let integer = parse_i32_bytes(&digits[..dot_index]).ok_or(UnitParseError::InvalidNumber)?;
   if !digits[dot_index + 1..].iter().all(u8::is_ascii_digit) {
     return Err(UnitParseError::InvalidNumber);
   }
@@ -1460,82 +1462,6 @@ fn parse_bare_drawingml_percentage_decimal_bytes(
   } else {
     Ok(integer)
   }
-}
-
-#[inline(always)]
-fn try_parse_u64_bytes(value: &[u8]) -> Option<u64> {
-  let digits = match value {
-    [b'+', rest @ ..] => rest,
-    _ => value,
-  };
-  if digits.is_empty() {
-    return None;
-  }
-
-  let mut parsed: u64 = 0;
-  for &digit in digits {
-    if !digit.is_ascii_digit() {
-      return None;
-    }
-    parsed = parsed
-      .checked_mul(10)?
-      .checked_add(u64::from(digit - b'0'))?;
-  }
-  Some(parsed)
-}
-
-#[inline(always)]
-fn try_parse_i32_bytes(value: &[u8]) -> Option<i32> {
-  let (negative, digits) = match value {
-    [b'-', rest @ ..] => (true, rest),
-    [b'+', rest @ ..] => (false, rest),
-    _ => (false, value),
-  };
-  if digits.is_empty() {
-    return None;
-  }
-
-  let mut parsed: i32 = 0;
-  for &digit in digits {
-    if !digit.is_ascii_digit() {
-      return None;
-    }
-    parsed = parsed.checked_mul(10).and_then(|current| {
-      if negative {
-        current.checked_sub(i32::from(digit - b'0'))
-      } else {
-        current.checked_add(i32::from(digit - b'0'))
-      }
-    })?;
-  }
-  Some(parsed)
-}
-
-#[inline(always)]
-fn try_parse_i64_bytes(value: &[u8]) -> Option<i64> {
-  let (negative, digits) = match value {
-    [b'-', rest @ ..] => (true, rest),
-    [b'+', rest @ ..] => (false, rest),
-    _ => (false, value),
-  };
-  if digits.is_empty() {
-    return None;
-  }
-
-  let mut parsed: i64 = 0;
-  for &digit in digits {
-    if !digit.is_ascii_digit() {
-      return None;
-    }
-    parsed = parsed.checked_mul(10).and_then(|current| {
-      if negative {
-        current.checked_sub(i64::from(digit - b'0'))
-      } else {
-        current.checked_add(i64::from(digit - b'0'))
-      }
-    })?;
-  }
-  Some(parsed)
 }
 
 #[inline]
@@ -1665,7 +1591,7 @@ fn write_decimal_ratio_lexical<W: std::io::Write>(
   if negative && rounded != 0 {
     writer.write_all(b"-")?;
   }
-  write_unsigned_i128_decimal(writer, integer)?;
+  crate::common::write_integer_value(writer, integer)?;
 
   if fraction != 0 {
     let mut digits = [b'0'; MAX_FRACTION_DIGITS];
@@ -1684,24 +1610,6 @@ fn write_decimal_ratio_lexical<W: std::io::Write>(
   }
 
   writer.write_all(suffix.as_bytes())
-}
-
-fn write_unsigned_i128_decimal<W: std::io::Write>(
-  writer: &mut W,
-  mut value: i128,
-) -> std::io::Result<()> {
-  if value == 0 {
-    return writer.write_all(b"0");
-  }
-
-  let mut digits = [0u8; 39];
-  let mut index = digits.len();
-  while value != 0 {
-    index -= 1;
-    digits[index] = b'0' + (value % 10) as u8;
-    value /= 10;
-  }
-  writer.write_all(&digits[index..])
 }
 
 const fn u64_to_i64_saturating(value: u64) -> i64 {

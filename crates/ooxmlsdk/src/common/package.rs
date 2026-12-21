@@ -2903,9 +2903,7 @@ fn relationships_from_flat_opc_part(
   source_path: &str,
   by_path: &HashMap<Box<str>, PartSlot>,
 ) -> Result<RelationshipSet, SdkError> {
-  let relationships = bytes
-    .map(<Relationships as crate::sdk::SdkType>::from_bytes)
-    .transpose()?;
+  let relationships = bytes.map(parse_part_xml::<Relationships>).transpose()?;
   Ok(RelationshipSet::from_relationships(
     relationships,
     source_path,
@@ -2915,14 +2913,12 @@ fn relationships_from_flat_opc_part(
 
 #[cfg(feature = "flat-opc")]
 fn read_flat_opc_parts<R: std::io::BufRead>(reader: R) -> Result<Vec<FlatOpcPart>, SdkError> {
-  let mut xml_reader = super::from_reader_inner(reader);
+  let mut xml_reader = super::XmlReader::from_reader(reader);
   let mut parts = Vec::new();
 
   loop {
     match xml_reader.next_tag_event()? {
-      super::PayloadEvent::Start(start, empty_tag)
-        if qname_matches(start.name().as_ref(), b"part") =>
-      {
+      super::PayloadEvent::Start(start, empty_tag) if qname_matches(start.name(), b"part") => {
         if empty_tag {
           return Err(SdkError::CommonError(
             "Flat OPC part must contain xmlData or binaryData".to_string(),
@@ -2939,25 +2935,20 @@ fn read_flat_opc_parts<R: std::io::BufRead>(reader: R) -> Result<Vec<FlatOpcPart
 }
 
 #[cfg(feature = "flat-opc")]
-fn read_flat_opc_part<R: std::io::BufRead>(
-  xml_reader: &mut super::xml::IoReader<R>,
-  start: quick_xml::events::BytesStart<'static>,
+fn read_flat_opc_part(
+  xml_reader: &mut super::XmlReader<'_>,
+  start: crate::common::StartTag<'_>,
 ) -> Result<FlatOpcPart, SdkError> {
-  let decoder = xml_reader.decoder();
   let mut path = None;
   let mut content_type = None;
 
   for attr in start.attributes() {
     let attr = attr?;
-    if qname_matches(attr.key.as_ref(), b"name") {
-      let value = attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?;
+    if qname_matches(attr.key, b"name") {
+      let value = attr.decode()?;
       path = Some(normalize_flat_opc_part_name(&value));
-    } else if qname_matches(attr.key.as_ref(), b"contentType") {
-      content_type = Some(
-        attr
-          .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?
-          .into_owned(),
-      );
+    } else if qname_matches(attr.key, b"contentType") {
+      content_type = Some(attr.string()?);
     }
   }
 
@@ -2969,13 +2960,11 @@ fn read_flat_opc_part<R: std::io::BufRead>(
 
   loop {
     match xml_reader.next_tag_event()? {
-      super::PayloadEvent::Start(start, empty_tag)
-        if qname_matches(start.name().as_ref(), b"xmlData") =>
-      {
+      super::PayloadEvent::Start(start, empty_tag) if qname_matches(start.name(), b"xmlData") => {
         bytes = Some(read_flat_opc_xml_data(xml_reader, empty_tag)?);
       }
       super::PayloadEvent::Start(start, empty_tag)
-        if qname_matches(start.name().as_ref(), b"binaryData") =>
+        if qname_matches(start.name(), b"binaryData") =>
       {
         bytes = Some(read_flat_opc_binary_data(xml_reader, empty_tag)?);
       }
@@ -2985,7 +2974,7 @@ fn read_flat_opc_part<R: std::io::BufRead>(
           "unsupported Flat OPC part child element".to_string(),
         ));
       }
-      super::PayloadEvent::End(end) if qname_matches(end.name().as_ref(), b"part") => break,
+      super::PayloadEvent::End(end) if qname_matches(end.as_bytes(), b"part") => break,
       super::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC part")),
       _ => {}
     }
@@ -3003,8 +2992,8 @@ fn read_flat_opc_part<R: std::io::BufRead>(
 }
 
 #[cfg(feature = "flat-opc")]
-fn read_flat_opc_xml_data<R: std::io::BufRead>(
-  xml_reader: &mut super::xml::IoReader<R>,
+fn read_flat_opc_xml_data(
+  xml_reader: &mut super::XmlReader<'_>,
   empty_tag: bool,
 ) -> Result<Vec<u8>, SdkError> {
   if empty_tag {
@@ -3017,9 +3006,9 @@ fn read_flat_opc_xml_data<R: std::io::BufRead>(
   loop {
     match xml_reader.next_tag_event()? {
       super::PayloadEvent::Start(start, empty_tag) => {
-        bytes = Some(super::read_outer_xml_io(xml_reader, start, empty_tag)?.into_bytes());
+        bytes = Some(xml_reader.raw_string(start, empty_tag)?.into_bytes());
       }
-      super::PayloadEvent::End(end) if qname_matches(end.name().as_ref(), b"xmlData") => break,
+      super::PayloadEvent::End(end) if qname_matches(end.as_bytes(), b"xmlData") => break,
       super::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC xmlData")),
       _ => {}
     }
@@ -3031,35 +3020,28 @@ fn read_flat_opc_xml_data<R: std::io::BufRead>(
 }
 
 #[cfg(feature = "flat-opc")]
-fn read_flat_opc_binary_data<R: std::io::BufRead>(
-  xml_reader: &mut super::xml::IoReader<R>,
+fn read_flat_opc_binary_data(
+  xml_reader: &mut super::XmlReader<'_>,
   empty_tag: bool,
 ) -> Result<Vec<u8>, SdkError> {
   if empty_tag {
     return Ok(Vec::new());
   }
 
-  let mut text = String::new();
+  let mut compact = Vec::new();
   loop {
     match xml_reader.next()? {
-      super::xml::PayloadEvent::Text(event) => {
-        text.push_str(event.xml10_content()?.as_ref());
+      super::PayloadEvent::Text(event) => {
+        compact.extend(event.bytes().filter(|byte| !byte.is_ascii_whitespace()));
       }
-      super::xml::PayloadEvent::CData(event) => {
-        text.push_str(event.xml10_content()?.as_ref());
-      }
-      super::xml::PayloadEvent::End(end) if qname_matches(end.name().as_ref(), b"binaryData") => {
+      super::PayloadEvent::End(end) if qname_matches(end.as_bytes(), b"binaryData") => {
         break;
       }
-      super::xml::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC binaryData")),
+      super::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC binaryData")),
       _ => {}
     }
   }
 
-  let compact: Vec<u8> = text
-    .bytes()
-    .filter(|byte| !byte.is_ascii_whitespace())
-    .collect();
   base64::Engine::decode(&base64::engine::general_purpose::STANDARD, compact)
     .map_err(|err| SdkError::CommonError(format!("invalid Flat OPC binaryData: {err}")))
 }
@@ -3105,11 +3087,12 @@ fn write_flat_opc_binary_part<W: std::io::Write>(
 
 #[cfg(feature = "flat-opc")]
 fn root_xml_bytes(bytes: &[u8]) -> Result<Vec<u8>, SdkError> {
-  let mut xml_reader = super::from_bytes_inner(bytes);
+  let bytes = super::part_xml_bytes(bytes)?;
+  let mut xml_reader = super::XmlReader::from_bytes(&bytes)?;
   loop {
     match xml_reader.next_tag_event()? {
       super::PayloadEvent::Start(start, empty_tag) => {
-        return Ok(super::read_outer_xml_borrowed(&mut xml_reader, start, empty_tag)?.into_bytes());
+        return Ok(xml_reader.raw_string(start, empty_tag)?.into_bytes());
       }
       super::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC XML part")),
       _ => {}
@@ -3421,7 +3404,7 @@ fn read_required_relationship_entries<R: Read + Seek>(
     .collect::<Vec<_>>();
   for (entry_index, target) in required {
     let bytes = read_archive_entry_by_index(archive, entry_index)?;
-    let relationships = <Relationships as crate::sdk::SdkType>::from_bytes(&bytes);
+    let relationships = parse_part_xml::<Relationships>(&bytes);
     let loaded = LoadedRelationshipEntry {
       entry_index,
       bytes,
@@ -3454,6 +3437,10 @@ fn archive_entry_index(entry_indices: &HashMap<&str, usize>, path: &str) -> Opti
   })
 }
 
+pub(crate) fn parse_part_xml<T: crate::sdk::SdkType>(bytes: &[u8]) -> Result<T, SdkError> {
+  T::from_bytes(&super::part_xml_bytes(bytes)?)
+}
+
 fn read_content_types<R: Read + Seek>(
   archive: &mut zip::ZipArchive<R>,
   entry_indices: &HashMap<&str, usize>,
@@ -3463,10 +3450,7 @@ fn read_content_types<R: Read + Seek>(
     .copied()
     .ok_or(zip::result::ZipError::FileNotFound)?;
   let bytes = read_archive_entry_by_index(archive, entry_index)?;
-  Ok((
-    <Types as crate::sdk::SdkType>::from_bytes(&bytes)?,
-    entry_index,
-  ))
+  Ok((parse_part_xml::<Types>(&bytes)?, entry_index))
 }
 
 fn read_raw_parts(entry_names: &[ArchiveEntryName], content_types: &Types) -> Vec<RawPart> {

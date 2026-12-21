@@ -142,11 +142,11 @@ fn choice_child_read_tokens(
 ) -> proc_macro2::TokenStream {
   let value_tokens = if let Some(child_ty) = ty {
     quote! {
-      <#child_ty as crate::sdk::SdkType>::read_inner(#xml_reader, e, next_empty, read_context)?
+      <#child_ty as crate::sdk::SdkType>::read_inner(#xml_reader, e, next_empty)?
     }
   } else {
     quote! {
-      crate::sdk::SdkType::read_inner(#xml_reader, e, next_empty, read_context)?
+      crate::sdk::SdkType::read_inner(#xml_reader, e, next_empty)?
     }
   };
   let value_tokens = if boxed {
@@ -265,7 +265,6 @@ fn wml_table_stack_read_table_value_tokens() -> proc_macro2::TokenStream {
       let mut __ooxmlsdk_stack = Vec::<__OoxmlsdkWmlTableStackFrame>::new();
       if !parsed_child.__ooxmlsdk_read_inner_stack_start(
         xml_reader,
-        read_context,
         e,
         next_empty,
       )? {
@@ -281,12 +280,12 @@ fn wml_table_stack_read_table_value_tokens() -> proc_macro2::TokenStream {
             match __ooxmlsdk_frame {
               __OoxmlsdkWmlTableStackFrame::Table {
                 value,
-              } => value.__ooxmlsdk_read_inner_stack_next(xml_reader, read_context)?,
+              } => value.__ooxmlsdk_read_inner_stack_next(xml_reader)?,
               __OoxmlsdkWmlTableStackFrame::Row(value) => {
-                value.__ooxmlsdk_read_inner_stack_next(xml_reader, read_context)?
+                value.__ooxmlsdk_read_inner_stack_next(xml_reader)?
               }
               __OoxmlsdkWmlTableStackFrame::Cell(value) => {
-                value.__ooxmlsdk_read_inner_stack_next(xml_reader, read_context)?
+                value.__ooxmlsdk_read_inner_stack_next(xml_reader)?
               }
             }
           };
@@ -483,7 +482,7 @@ fn qname_dispatch_match_arms_inner(
         });
         return quote! {
           #local_name_lit => {
-            match e.name().into_inner() {
+            match e.name() {
               #( #qname_arms )*
               _ => {
                 #mismatch_tokens
@@ -530,7 +529,7 @@ fn qname_dispatch_match_arms_inner(
         .unwrap_or_else(|| quote! {});
       quote! {
         #local_name_lit => {
-          match e.name().into_inner() {
+          match e.name() {
             #( #qname_arms )*
             _ => {
               #default_tokens
@@ -676,20 +675,10 @@ fn write_typed_child_tokens(
 ) -> proc_macro2::TokenStream {
   let child_no_prefix =
     child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-  let start_tag_open = write_start_tag_open_tokens(qname, child_no_prefix);
-  let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-  let write_inner_call = if child_no_prefix {
-    quote! {
-      <#child_ty as crate::sdk::SdkType>::write_inner_no_prefix(#value, writer)?
-    }
-  } else {
-    quote! { <#child_ty as crate::sdk::SdkType>::write_inner(#value, writer)? }
-  };
+  let start = tag_literal(qname, "<", "", child_no_prefix);
+  let end = tag_literal(qname, "</", ">", child_no_prefix);
   quote! {
-    #start_tag_open
-    if !#write_inner_call {
-      #end_tag
-    }
+    crate::sdk::write_child::<#child_ty, #child_no_prefix>(writer, #value, #start, #end)?;
   }
 }
 
@@ -701,8 +690,8 @@ fn write_text_value_content_tokens(
   let simple_type = mapped_simple_type_name(Some(value_ty), qname, false);
   if let Some(kind) = simple_union_effective_type_kind(value_ty, simple_type) {
     write_simple_union_value_tokens(kind, value_expr)
-  } else if let Some(kind) = integer_effective_type_kind(value_ty, simple_type) {
-    write_integer_value_tokens_by_kind(kind, value_expr)
+  } else if integer_effective_type_kind(value_ty, simple_type).is_some() {
+    write_integer_value_tokens(value_expr)
   } else if effective_type_name(value_ty, simple_type)
     .as_deref()
     .is_some_and(is_xml_schema_float_type_name)
@@ -1614,7 +1603,7 @@ fn sequence_option_field_parse_body(
     }
     if let Some(#choice_ty::#variant(value)) = &mut #field_ident {
       value.#option_field_ident = Some(
-        crate::sdk::SdkType::read_inner(xml_reader, e, next_empty, read_context)?
+        crate::sdk::SdkType::read_inner(xml_reader, e, next_empty)?
       );
     }
     #xml_child_slot_assign
@@ -1711,13 +1700,12 @@ fn expand_tuple_wrapper(
 
   Ok(quote! {
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
-      fn read_inner<'xml, R: crate::common::XmlRead<'xml>>(
-        xml_reader: &mut R,
-        start: quick_xml::events::BytesStart<'xml>,
+      fn read_inner<'xml>(
+        xml_reader: &mut crate::common::XmlReader<'xml>,
+        start: crate::common::StartTag<'xml>,
         empty: bool,
-        read_context: &mut crate::common::ReadContext,
       ) -> Result<Self, crate::common::SdkError> {
-        <#inner_ty as crate::sdk::SdkType>::read_inner(xml_reader, start, empty, read_context)
+        <#inner_ty as crate::sdk::SdkType>::read_inner(xml_reader, start, empty)
           .map(Self)
       }
 
@@ -2254,7 +2242,6 @@ fn mce_choice_impl_tokens(
               let value = child_reader.read_text(
                 e.name(),
                 stringify!(#ident),
-                stringify!(#variant),
               )?;
               #value_parse_tokens
             };
@@ -2288,14 +2275,12 @@ fn mce_choice_impl_tokens(
       fn __ooxmlsdk_read_mce_replacement_child(
         child_xml: std::boxed::Box<[u8]>,
       ) -> Result<Option<Self>, crate::common::SdkError> {
-        let mut child_reader = crate::common::from_bytes_inner(child_xml.as_ref());
-        let mut child_read_context = crate::common::ReadContext::default();
-        let read_context = &mut child_read_context;
+        let mut child_reader = crate::common::XmlReader::from_bytes(child_xml.as_ref())?;
         loop {
           match child_reader.next()? {
             crate::common::PayloadEvent::Start(e, next_empty) => {
-              read_context.enter_root(&e, next_empty, child_reader.decoder())?;
-              let event_name = crate::common::xml_local_name(e.name());
+              child_reader.enter_root(&e, next_empty)?;
+              let event_name = e.local_name();
               return Ok(match event_name {
                 #( #parse_replacement_arms )*
                 _ => None,
@@ -2756,12 +2741,6 @@ fn number_range_f64_literal(value: &str) -> proc_macro2::TokenStream {
     .unwrap_or_else(|_| quote! { #value.parse::<f64>().expect("numeric validator bound") })
 }
 
-struct TextChildParseArmOptions {
-  repeated: bool,
-  as_result: bool,
-  list: bool,
-}
-
 fn field_decl_init_tokens(
   owner_ident: &Ident,
   field_ident: &Ident,
@@ -2794,6 +2773,26 @@ fn field_decl_init_tokens(
   }
 }
 
+// The assignment fixes T, including Box<T> through its SdkType impl.
+fn read_child_field(
+  field: &SdkChildField,
+  after: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+  let name = &field.ident;
+  let read = quote! { xml_reader.read_child(e, next_empty)? };
+  if field.repeated {
+    quote! {
+      #name.push(#read);
+      #after
+    }
+  } else {
+    quote! {
+      #name = Some(#read);
+      #after
+    }
+  }
+}
+
 fn sdk_type_read_inner_call_tokens(child_ty: &Type) -> proc_macro2::TokenStream {
   quote! { <#child_ty as crate::sdk::SdkType>::read_inner }
 }
@@ -2808,12 +2807,11 @@ fn sdk_type_read_inner_value_tokens(
         #xml_reader,
         e,
         next_empty,
-        read_context,
       )?
     }
   } else {
     quote! {
-      crate::sdk::SdkType::read_inner(#xml_reader, e, next_empty, read_context)?
+      crate::sdk::SdkType::read_inner(#xml_reader, e, next_empty)?
     }
   }
 }
@@ -2996,21 +2994,20 @@ fn text_child_read_parse_tokens(
           #xml_reader_expr,
           #end_expr,
           #owner_expr,
-          #field_expr,
           |value| <#value_ty>::from_bytes(value).ok(),
           |value| { #parse_value_tokens },
         )?
       };
     }
     return quote! {{
-      let value = #xml_reader_expr.read_text(#end_expr, #owner_expr, #field_expr)?;
+      let value = #xml_reader_expr.read_text(#end_expr, #owner_expr)?;
       #parse_value_tokens
     }};
   }
 
   if is_enum || text_child_is_sdk_enum(value_ty, simple_type) {
     let read_fn = if let Some(value_ty) = value_ty {
-      quote! { crate::common::read_enum_text_child_value::<_, #value_ty> }
+      quote! { crate::common::read_enum_text_child_value::<#value_ty> }
     } else {
       quote! { crate::common::read_enum_text_child_value }
     };
@@ -3019,7 +3016,6 @@ fn text_child_read_parse_tokens(
         #xml_reader_expr,
         #end_expr,
         #owner_expr,
-        #field_expr,
       )?
     };
   }
@@ -3047,7 +3043,6 @@ fn text_child_read_parse_tokens(
         #xml_reader_expr,
         #end_expr,
         #owner_expr,
-        #field_expr,
         |value| <#value_ty>::from_bytes(value).ok(),
         |value| crate::common::parse_text_child_value::<#value_ty>(
           value,
@@ -3067,7 +3062,7 @@ fn text_child_read_parse_tokens(
     field_expr.clone(),
   );
   quote! {{
-    let value = #xml_reader_expr.read_text(#end_expr, #owner_expr, #field_expr)?;
+    let value = #xml_reader_expr.read_text(#end_expr, #owner_expr)?;
     #value_parse_tokens
   }}
 }
@@ -3075,16 +3070,16 @@ fn text_child_read_parse_tokens(
 fn parse_simple_union_attr_tokens(kind: SimpleUnionTypeKind) -> proc_macro2::TokenStream {
   match kind {
     SimpleUnionTypeKind::TwipsMeasure => {
-      quote! { crate::common::parse_twips_measure_attr(&attr, decoder)? }
+      quote! { crate::common::parse_twips_measure_attr(&attr)? }
     }
     SimpleUnionTypeKind::SignedTwipsMeasure => {
-      quote! { crate::common::parse_signed_twips_measure_attr(&attr, decoder)? }
+      quote! { crate::common::parse_signed_twips_measure_attr(&attr)? }
     }
     SimpleUnionTypeKind::DecimalNumberOrPercent => {
-      quote! { crate::common::parse_decimal_number_or_percent_attr(&attr, decoder)? }
+      quote! { crate::common::parse_decimal_number_or_percent_attr(&attr)? }
     }
     SimpleUnionTypeKind::MeasurementOrPercent => {
-      quote! { crate::common::parse_measurement_or_percent_attr(&attr, decoder)? }
+      quote! { crate::common::parse_measurement_or_percent_attr(&attr)? }
     }
   }
 }
@@ -3095,19 +3090,7 @@ fn parse_from_bytes_attr_tokens(
   field_expr: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
   quote! {
-    if let Ok(value) = <#value_ty>::from_bytes(attr.value.as_ref())
-    {
-      value
-    } else {
-      let value =
-        attr.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?;
-      match <#value_ty>::from_bytes(value.as_bytes()) {
-        Ok(value) => value,
-        Err(_) => {
-          return Err(crate::common::invalid_field_value(#owner_expr, #field_expr, value));
-        }
-      }
-    }
+    attr.parse_with(#owner_expr, #field_expr, <#value_ty>::from_bytes)?
   }
 }
 
@@ -3121,7 +3104,6 @@ fn parse_bytes_list_attr_tokens(
   quote! {
     crate::common::parse_bytes_list_attr::<#value_ty, _>(
       &attr,
-      decoder,
       #owner_expr,
       #field_expr,
       #parse,
@@ -3157,8 +3139,8 @@ fn write_list_attr_tokens(
 ) -> proc_macro2::TokenStream {
   let value_write = if let Some(kind) = simple_union_effective_type_kind(value_ty, simple_type) {
     write_simple_union_value_tokens(kind, quote! { value })
-  } else if let Some(kind) = integer_effective_type_kind(value_ty, simple_type) {
-    write_integer_value_tokens_by_kind(kind, quote! { value })
+  } else if integer_effective_type_kind(value_ty, simple_type).is_some() {
+    write_integer_value_tokens(quote! { value })
   } else if effective_type_name(value_ty, simple_type)
     .as_deref()
     .is_some_and(is_xml_schema_float_type_name)
@@ -3193,10 +3175,10 @@ fn parse_float_attr_tokens(
 ) -> Option<proc_macro2::TokenStream> {
   match effective_type_name(value_ty, simple_type).as_deref() {
     Some("SingleValue" | "f32") => Some(quote! {
-      crate::common::parse_f32_attr(&attr, decoder, #owner_expr, #field_expr)?
+      attr.parse_f32(#owner_expr, #field_expr)?
     }),
     Some("DoubleValue" | "f64") => Some(quote! {
-      crate::common::parse_f64_attr(&attr, decoder, #owner_expr, #field_expr)?
+      attr.parse_f64(#owner_expr, #field_expr)?
     }),
     _ => None,
   }
@@ -3230,47 +3212,22 @@ fn write_simple_union_attr_tokens(
 
 fn build_text_child_parse_body(
   owner_ident: &Ident,
-  field_ident: &Ident,
-  qname: &str,
-  field_ty: &Type,
+  field: &SdkTextChildField,
+  target: proc_macro2::TokenStream,
   xml_child_slot_assign: proc_macro2::TokenStream,
-  options: TextChildParseArmOptions,
 ) -> proc_macro2::TokenStream {
-  let value_ty = if options.list {
+  let field_ident = &field.ident;
+  let field_ty = &field.ty;
+  let value_ty = if field.list {
     vec_inner_type(&unwrap_option_type(field_ty))
       .unwrap_or_else(|| unwrap_option_vec_type(field_ty))
   } else {
     unwrap_option_vec_type(field_ty)
   };
-  let simple_type = mapped_simple_type_name(Some(&value_ty), qname, options.list);
+  let simple_type = mapped_simple_type_name(Some(&value_ty), &field.qname, field.list);
   let simple_union_kind = simple_union_effective_type_kind(&value_ty, simple_type);
   let list_is_string_like = is_string_like_effective_type(&value_ty, simple_type);
-  let parse_from_text_tokens = if options.list {
-    quote! {{
-      crate::common::parse_list_value::<#value_ty>(
-        text.as_ref(),
-        stringify!(#owner_ident),
-        stringify!(#field_ident),
-      )?
-    }}
-  } else if let Some(kind) = simple_union_kind {
-    let parse_tokens = parse_simple_union_value_tokens(kind, quote! { value });
-    quote! {{
-      let value = text;
-      #parse_tokens
-    }}
-  } else if is_string_like_effective_type(&value_ty, simple_type) {
-    quote! { text }
-  } else {
-    quote! {{
-      crate::common::parse_text_child_value::<#value_ty>(
-        text.as_ref(),
-        stringify!(#owner_ident),
-        stringify!(#field_ident),
-      )?
-    }}
-  };
-  let empty_value_tokens = if options.list {
+  let empty_value_tokens = if field.list {
     quote! {
       crate::common::parse_list_value::<#value_ty>(
         "",
@@ -3291,15 +3248,18 @@ fn build_text_child_parse_body(
       )?
     }
   };
-  let read_parse_tokens = if options.list {
+  let read_parse_tokens = if field.list {
     if list_is_string_like {
       quote! {{
         let text = xml_reader.read_text(
           e.name(),
           stringify!(#owner_ident),
-          stringify!(#field_ident),
         )?;
-        #parse_from_text_tokens
+        crate::common::parse_list_value::<#value_ty>(
+          text.as_ref(),
+          stringify!(#owner_ident),
+          stringify!(#field_ident),
+        )?
       }}
     } else {
       let parse = parse_bytes_value_tokens(&value_ty, simple_type);
@@ -3308,7 +3268,6 @@ fn build_text_child_parse_body(
           xml_reader,
           e.name(),
           stringify!(#owner_ident),
-          stringify!(#field_ident),
           |value| crate::common::try_parse_bytes_list_value(value, &#parse),
           |value| crate::common::parse_list_value::<#value_ty>(
             value,
@@ -3329,15 +3288,10 @@ fn build_text_child_parse_body(
       quote! { stringify!(#field_ident) },
     )
   };
-  let assign_tokens = if options.repeated {
-    quote! { #field_ident.push(parsed_child); }
+  let assign_tokens = if field.repeated {
+    quote! { #target.push(parsed_child); }
   } else {
-    quote! { #field_ident = Some(parsed_child); }
-  };
-  let finish_tokens = if options.as_result {
-    quote! { Ok(true) }
-  } else {
-    quote! {}
+    quote! { #target = Some(parsed_child); }
   };
 
   quote! {
@@ -3348,7 +3302,6 @@ fn build_text_child_parse_body(
     };
     #assign_tokens
     #xml_child_slot_assign
-    #finish_tokens
   }
 }
 
@@ -3393,8 +3346,8 @@ fn build_text_child_write_tokens(
       write_list_attr_tokens(&inner_ty, simple_type, quote! { #value_expr.as_slice() })
     } else if let Some(kind) = simple_union_effective_type_kind(&inner_ty, simple_type) {
       write_simple_union_value_tokens(kind, value_expr.clone())
-    } else if let Some(kind) = integer_effective_type_kind(&inner_ty, simple_type) {
-      write_integer_value_tokens_by_kind(kind, value_expr.clone())
+    } else if integer_effective_type_kind(&inner_ty, simple_type).is_some() {
+      write_integer_value_tokens(value_expr.clone())
     } else if effective_type_name(&inner_ty, simple_type)
       .as_deref()
       .is_some_and(is_xml_schema_float_type_name)
@@ -3571,11 +3524,7 @@ fn build_any_child_parse_tokens(
     quote! { #field_ident = Some(xml); }
   };
   quote! {
-    let xml = if next_empty {
-      crate::common::XmlRead::read_raw_empty_xml_bytes(xml_reader, e)?
-    } else {
-      crate::common::XmlRead::read_raw_element_xml_bytes(xml_reader, e)?
-    };
+    let xml = xml_reader.raw_bytes(e, next_empty)?;
     #assign
     #xml_child_slot_assign
   }
@@ -3594,15 +3543,11 @@ fn build_choice_any_child_parse_tokens(
       loop {
         match (#xml_reader).next()? {
           crate::common::PayloadEvent::Start(e, empty) => {
-            let xml = if empty {
-              crate::common::XmlRead::read_raw_empty_xml_string(#xml_reader, e)?
-            } else {
-              crate::common::XmlRead::read_raw_element_xml_string(#xml_reader, e)?
-            };
+            let xml = (#xml_reader).raw_string(e, empty)?;
             parsed_child.push(xml);
           }
           crate::common::PayloadEvent::End(end) => {
-            if crate::common::xml_local_name(end.name()) == #local_name_lit {
+            if crate::common::xml_local_name(end.as_bytes()) == #local_name_lit {
               break;
             }
           }
@@ -3630,20 +3575,14 @@ fn build_pure_any_child_parse_tokens(
   };
 
   quote! {
-    let xml = if next_empty {
-      crate::common::XmlRead::read_raw_empty_xml_bytes(xml_reader, e)?
-    } else {
-      crate::common::XmlRead::read_raw_element_xml_bytes(xml_reader, e)?
-    };
+    let xml = xml_reader.raw_bytes(e, next_empty)?;
     #assign
   }
 }
 
 fn build_unmatched_child_tokens() -> proc_macro2::TokenStream {
   quote! {
-    if !next_empty {
-      crate::common::XmlRead::skip_element(xml_reader, e.name())?;
-    }
+    xml_reader.skip_child(&e, next_empty)?;
   }
 }
 
@@ -3740,33 +3679,7 @@ fn expand_helper_struct(
   for field in &child_fields {
     let field_ident = &field.ident;
     let xml_child_slot_assign = quote! { __ooxmlsdk_seen_child = true; };
-    let payload_ty = unwrap_option_vec_type(&field.ty);
-    let child_ty = if let Some(inner_ty) = box_inner_type(&payload_ty) {
-      inner_ty
-    } else {
-      payload_ty.clone()
-    };
-    let parsed_child_expr = if box_inner_type(&payload_ty).is_some() {
-      quote! { std::boxed::Box::new(parsed_child) }
-    } else {
-      quote! { parsed_child }
-    };
-    let build_body = || {
-      let deserialize_call = sdk_type_read_inner_call_tokens(&child_ty);
-      if field.repeated {
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
-          #field_ident.push(#parsed_child_expr);
-          #xml_child_slot_assign
-        }
-      } else {
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
-          #field_ident = Some(#parsed_child_expr);
-          #xml_child_slot_assign
-        }
-      }
-    };
+    let body = read_child_field(field, xml_child_slot_assign);
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     child_decl_tokens.push(decl_tokens);
@@ -3791,7 +3704,7 @@ fn expand_helper_struct(
         });
       }
     }
-    push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, build_body());
+    push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, body);
   }
 
   let mut choice_decl_tokens = Vec::new();
@@ -3841,15 +3754,9 @@ fn expand_helper_struct(
     child_init_tokens.push(init_tokens);
     let parse_body = build_text_child_parse_body(
       ident,
-      field_ident,
-      &field.qname,
-      &field.ty,
+      field,
+      quote! { #field_ident },
       quote! { __ooxmlsdk_seen_child = true; },
-      TextChildParseArmOptions {
-        repeated: field.repeated,
-        as_result: false,
-        list: field.list,
-      },
     );
     push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, parse_body);
   }
@@ -4027,13 +3934,13 @@ fn expand_helper_struct(
 
     loop {
       if let Some((e, next_empty)) = pending_event.take() {
-        let event_name = crate::common::xml_local_name(e.name());
+        let event_name = e.local_name();
         #main_dispatch_tokens_borrowed
       }
 
       match xml_reader.next()? {
         crate::common::PayloadEvent::Start(e, next_empty) => {
-          let event_name = crate::common::xml_local_name(e.name());
+          let event_name = e.local_name();
           #main_dispatch_tokens_borrowed
         }
         crate::common::PayloadEvent::End(e) => {
@@ -4091,11 +3998,10 @@ fn expand_helper_struct(
   Ok(quote! {
     #( #mce_choice_impl_tokens )*
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
-      fn read_inner<'xml, R: crate::common::XmlRead<'xml>>(
-        xml_reader: &mut R,
-        start: quick_xml::events::BytesStart<'xml>,
+      fn read_inner<'xml>(
+        xml_reader: &mut crate::common::XmlReader<'xml>,
+        start: crate::common::StartTag<'xml>,
         empty: bool,
-        read_context: &mut crate::common::ReadContext,
       ) -> Result<Self, crate::common::SdkError> {
         #read_inner_body
       }
@@ -4301,7 +4207,7 @@ fn expand_named_struct(
     || has_mc_process_content_field
     || has_mc_must_understand_field;
   let tracks_xml_child_slot = !mce_fields.is_empty();
-  let end_name_matches = quote! { e.name() == __end_qname };
+  let end_name_matches = quote! { e.as_bytes() == __end_qname };
   let end_qname_decl = quote! { let __end_qname = __ooxmlsdk_element.name(); };
 
   let mut xml_child_slot_by_field = std::collections::HashMap::<String, usize>::new();
@@ -4335,29 +4241,25 @@ fn expand_named_struct(
   let namespace_list_parser_tokens = |attribute: proc_macro2::TokenStream| {
     let parse = if has_xmlns_fields {
       quote! {
-        crate::common::parse_xml_namespace_list(read_context, &xmlns, value.as_bytes())
+        crate::common::parse_xml_namespace_list(&xml_reader.context, &xmlns, value.as_bytes())
       }
     } else {
       quote! {
         crate::common::parse_xml_namespace_list_on(
-          read_context,
+          &xml_reader.context,
           &__ooxmlsdk_element,
           value.as_bytes(),
         )
       }
     };
     quote! {{
-      let value = #attribute.decoded_and_normalized_value(
-        quick_xml::XmlVersion::Implicit1_0,
-        decoder,
-      )?;
+      let value = #attribute.decode()?;
       #parse
     }}
   };
   let mut attr_decl_tokens = Vec::new();
   let mut attr_post_parse_tokens = Vec::new();
   let mut attr_parse_tokens = Vec::new();
-  let mut attr_namespace_parse_tokens = Vec::new();
   let mut attr_namespace_targets = Vec::new();
   let mut attr_write_tokens = Vec::new();
   let mut attr_init_tokens = Vec::new();
@@ -4389,7 +4291,6 @@ fn expand_named_struct(
         quote! {
           crate::common::parse_list_attr::<#value_ty>(
             &attr,
-            decoder,
             stringify!(#ident),
             #name_lit,
           )?
@@ -4411,13 +4312,7 @@ fn expand_named_struct(
         quote! { #name_lit },
       )
     } else if let Some(kind) = integer_kind {
-      parse_integer_attr_tokens_by_kind(
-        kind,
-        quote! { &attr },
-        quote! { decoder },
-        quote! { stringify!(#ident) },
-        quote! { #name_lit },
-      )
+      parse_integer_attr_tokens_by_kind(kind, quote! { stringify!(#ident) }, quote! { #name_lit })
     } else if let Some(parser) = parse_float_attr_tokens(
       &value_ty,
       simple_type,
@@ -4426,12 +4321,10 @@ fn expand_named_struct(
     ) {
       parser
     } else if is_sdk_enum_effective_type(&value_ty, simple_type) {
-      quote! { crate::common::parse_enum_attr::<#value_ty>(&attr, decoder)? }
+      quote! { attr.parse_enum::<#value_ty>()? }
     } else if is_string_like_effective_type(&value_ty, simple_type) {
       quote! {
-        attr
-          .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?
-          .into_owned()
+        attr.string()?
       }
     } else {
       quote! {
@@ -4447,18 +4340,18 @@ fn expand_named_struct(
     let assign_attr_tokens = if let Some(parse_storage_ident) = &parse_storage_ident {
       if field.empty_as_none {
         quote! {
-          if !attr.value.as_ref().is_empty() {
-            #parse_storage_ident = Some(attr.clone());
+          if !attr.value.is_empty() {
+            #parse_storage_ident = Some(attr);
           }
         }
       } else {
         quote! {
-          #parse_storage_ident = Some(attr.clone());
+          #parse_storage_ident = Some(attr);
         }
       }
     } else if field.empty_as_none {
       quote! {
-        if !attr.value.as_ref().is_empty() {
+        if !attr.value.is_empty() {
           #field_ident = Some(#parser);
         }
       }
@@ -4468,9 +4361,8 @@ fn expand_named_struct(
       }
     };
     let primary_dispatch = attribute_qname_dispatch_tokens(&field.name, assign_attr_tokens.clone());
-    attr_parse_tokens.push(primary_dispatch.match_arm.clone());
+    attr_parse_tokens.push(primary_dispatch.match_arm);
     if let Some(namespace_target) = primary_dispatch.namespace_target {
-      attr_namespace_parse_tokens.push(primary_dispatch.match_arm);
       attr_namespace_targets.push(namespace_target);
     }
     let assigned_ident = parse_storage_ident.as_ref().unwrap_or(field_ident);
@@ -4482,9 +4374,8 @@ fn expand_named_struct(
     for read_alias in &field.read_aliases {
       let alias_dispatch =
         attribute_qname_dispatch_tokens(read_alias, assign_read_alias_tokens.clone());
-      attr_parse_tokens.push(alias_dispatch.match_arm.clone());
+      attr_parse_tokens.push(alias_dispatch.match_arm);
       if let Some(namespace_target) = alias_dispatch.namespace_target {
-        attr_namespace_parse_tokens.push(alias_dispatch.match_arm);
         attr_namespace_targets.push(namespace_target);
       }
     }
@@ -4492,7 +4383,7 @@ fn expand_named_struct(
       let parser = namespace_list_parser_tokens(quote! { attr });
       attr_decl_tokens.push(quote! {
         let mut #parse_storage_ident =
-          None::<quick_xml::events::attributes::Attribute<'xml>>;
+          None::<crate::common::Attribute<'_>>;
       });
       attr_post_parse_tokens.push(quote! {
         let #field_ident = if let Some(attr) = #parse_storage_ident {
@@ -4521,86 +4412,90 @@ fn expand_named_struct(
       format!(" {}=\"", field.name).as_bytes(),
       proc_macro2::Span::call_site(),
     );
-    let attr_write_value_tokens = if namespace_list {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        crate::common::write_xml_namespace_list_value(writer, value.as_slice())?;
-        writer.write_all(b"\"")?;
-      }
-    } else if field.list && is_string_like_effective_type(&value_ty, simple_type) {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        crate::common::write_list_str_value(writer, value.as_slice())?;
-        writer.write_all(b"\"")?;
-      }
-    } else if field.list {
-      let write_list_tokens =
-        write_list_attr_tokens(&value_ty, simple_type, quote! { value.as_slice() });
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        #write_list_tokens
-        writer.write_all(b"\"")?;
-      }
-    } else if let Some(kind) = simple_union_kind {
-      write_simple_union_attr_tokens(kind, &attr_prefix_lit, quote! { value })
-    } else if let Some(kind) = integer_kind {
-      let write_value_tokens = write_integer_value_tokens_by_kind(kind, quote! { value });
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        #write_value_tokens
-        writer.write_all(b"\"")?;
-      }
-    } else if effective_type_name(&value_ty, simple_type)
-      .as_deref()
-      .is_some_and(is_xml_schema_float_type_name)
-    {
-      let write_value_tokens =
-        write_xml_schema_float_effective_tokens(quote! { value }, &value_ty, simple_type, "");
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        #write_value_tokens
-        writer.write_all(b"\"")?;
-      }
+    // Common scalar attributes share the presence check and the write
+    // sequence. Keep list and schema-specific spellings below.
+    let scalar_writer = if field.list || namespace_list || simple_union_kind.is_some() {
+      None
+    } else if integer_kind.is_some() {
+      Some(quote! { crate::sdk::write_integer_attr })
     } else if is_string_like_effective_type(&value_ty, simple_type) {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        crate::common::write_escaped_str(writer, value.as_ref())?;
-        writer.write_all(b"\"")?;
-      }
+      Some(quote! { crate::sdk::write_string_attr })
     } else if is_sdk_enum_effective_type(&value_ty, simple_type) {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        writer.write_all(crate::sdk::SdkEnum::as_xml_bytes(value))?;
-        writer.write_all(b"\"")?;
-      }
-    } else if let Some(write_value_tokens) =
-      write_from_bytes_value_tokens(&value_ty, simple_type, quote! { value })
-    {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        #write_value_tokens
-        writer.write_all(b"\"")?;
-      }
+      Some(quote! { crate::sdk::write_enum_attr })
     } else {
-      quote! {
-        writer.write_all(#attr_prefix_lit)?;
-        compile_error!("unmapped XML attribute value type");
-        writer.write_all(b"\"")?;
-      }
+      None
     };
-    if field.optional {
-      attr_write_tokens.push(quote! {
-        if let Some(value) = &self.#field_ident {
-          #attr_write_value_tokens
-        }
-      });
+    if let Some(write) = scalar_writer {
+      let value = if !field.optional {
+        quote! { Some(&self.#field_ident) }
+      } else if is_string_like_effective_type(&value_ty, simple_type) {
+        quote! { self.#field_ident.as_deref() }
+      } else {
+        quote! { self.#field_ident.as_ref() }
+      };
+      attr_write_tokens.push(quote! { #write(writer, #attr_prefix_lit, #value)?; });
     } else {
-      attr_write_tokens.push(quote! {
-        let value = &self.#field_ident;
-        #attr_write_value_tokens
-      });
+      let attr_write_value_tokens = if namespace_list {
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          crate::common::write_xml_namespace_list_value(writer, value.as_slice())?;
+          writer.write_all(b"\"")?;
+        }
+      } else if field.list && is_string_like_effective_type(&value_ty, simple_type) {
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          crate::common::write_list_str_value(writer, value.as_slice())?;
+          writer.write_all(b"\"")?;
+        }
+      } else if field.list {
+        let write_list_tokens =
+          write_list_attr_tokens(&value_ty, simple_type, quote! { value.as_slice() });
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          #write_list_tokens
+          writer.write_all(b"\"")?;
+        }
+      } else if let Some(kind) = simple_union_kind {
+        write_simple_union_attr_tokens(kind, &attr_prefix_lit, quote! { value })
+      } else if effective_type_name(&value_ty, simple_type)
+        .as_deref()
+        .is_some_and(is_xml_schema_float_type_name)
+      {
+        let write_value_tokens =
+          write_xml_schema_float_effective_tokens(quote! { value }, &value_ty, simple_type, "");
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          #write_value_tokens
+          writer.write_all(b"\"")?;
+        }
+      } else if let Some(write_value_tokens) =
+        write_from_bytes_value_tokens(&value_ty, simple_type, quote! { value })
+      {
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          #write_value_tokens
+          writer.write_all(b"\"")?;
+        }
+      } else {
+        quote! {
+          writer.write_all(#attr_prefix_lit)?;
+          compile_error!("unmapped XML attribute value type");
+          writer.write_all(b"\"")?;
+        }
+      };
+      if field.optional {
+        attr_write_tokens.push(quote! {
+          if let Some(value) = &self.#field_ident {
+            #attr_write_value_tokens
+          }
+        });
+      } else {
+        attr_write_tokens.push(quote! {
+          let value = &self.#field_ident;
+          #attr_write_value_tokens
+        });
+      }
     }
-
     if cfg!(feature = "validators") {
       let mut direct_validator_tokens = if simple_union_kind.is_some() {
         Vec::new()
@@ -4756,12 +4651,12 @@ fn expand_named_struct(
     (
       quote! {
         let __ooxmlsdk_root_namespace_scope =
-          read_context.take_root_namespaces_pending();
+          xml_reader.context.take_root_namespaces_pending();
       },
       quote! {
         b"xmlns" => {
           let (uri, known, canonical) =
-            crate::common::parse_xml_namespace_uri(&attr, b"", decoder)?;
+            crate::common::parse_xml_namespace_uri(&attr, b"")?;
           crate::common::XmlNamespace::push_normalized_resolved(
             &mut xmlns,
             &mut __ooxmlsdk_xmlns_state,
@@ -4771,12 +4666,12 @@ fn expand_named_struct(
             canonical,
           );
           if __ooxmlsdk_root_namespace_scope {
-            read_context.declare_namespace_resolved(b"", uri.as_ref(), canonical);
+            xml_reader.context.declare_namespace_resolved(b"", uri.as_ref(), canonical);
           }
         }
         key if key.starts_with(b"xmlns:") => {
           let (uri, known, canonical) =
-            crate::common::parse_xml_namespace_uri(&attr, &key[6..], decoder)?;
+            crate::common::parse_xml_namespace_uri(&attr, &key[6..])?;
           crate::common::XmlNamespace::push_normalized_resolved(
             &mut xmlns,
             &mut __ooxmlsdk_xmlns_state,
@@ -4786,7 +4681,7 @@ fn expand_named_struct(
             canonical,
           );
           if __ooxmlsdk_root_namespace_scope {
-            read_context.declare_namespace_resolved(&key[6..], uri.as_ref(), canonical);
+            xml_reader.context.declare_namespace_resolved(&key[6..], uri.as_ref(), canonical);
           }
         }
       },
@@ -4796,27 +4691,27 @@ fn expand_named_struct(
   };
   let mc_ignorable_assign_tokens = has_mc_ignorable_field.then(|| {
     quote! {
-      __ooxmlsdk_mc_ignorable_attribute = Some(attr.clone());
+      __ooxmlsdk_mc_ignorable_attribute = Some(attr);
     }
   });
   let mc_preserve_attributes_assign_tokens = has_mc_preserve_attributes_field.then(|| {
     quote! {
-      mc_preserve_attributes = Some(attr.value.as_ref().into());
+      mc_preserve_attributes = Some(attr.value.as_bytes().into());
     }
   });
   let mc_preserve_elements_assign_tokens = has_mc_preserve_elements_field.then(|| {
     quote! {
-      mc_preserve_elements = Some(attr.value.as_ref().into());
+      mc_preserve_elements = Some(attr.value.as_bytes().into());
     }
   });
   let mc_process_content_assign_tokens = has_mc_process_content_field.then(|| {
     quote! {
-      mc_process_content = Some(attr.value.as_ref().into());
+      mc_process_content = Some(attr.value.as_bytes().into());
     }
   });
   let mc_must_understand_assign_tokens = has_mc_must_understand_field.then(|| {
     quote! {
-      __ooxmlsdk_mc_must_understand_attribute = Some(attr.clone());
+      __ooxmlsdk_mc_must_understand_attribute = Some(attr);
     }
   });
   for (qname, assign_tokens) in [
@@ -4833,8 +4728,7 @@ fn expand_named_struct(
       continue;
     };
     let dispatch = attribute_qname_dispatch_tokens(qname, assign_tokens);
-    attr_parse_tokens.push(dispatch.match_arm.clone());
-    attr_namespace_parse_tokens.push(dispatch.match_arm);
+    attr_parse_tokens.push(dispatch.match_arm);
     attr_namespace_targets.push(
       dispatch
         .namespace_target
@@ -4844,7 +4738,7 @@ fn expand_named_struct(
   let mc_ignorable_decl_tokens = has_mc_ignorable_field.then(|| {
     quote! {
       let mut __ooxmlsdk_mc_ignorable_attribute =
-        None::<quick_xml::events::attributes::Attribute<'xml>>;
+        None::<crate::common::Attribute<'_>>;
     }
   });
   let mc_preserve_attributes_decl_tokens = has_mc_preserve_attributes_field.then(|| {
@@ -4865,7 +4759,7 @@ fn expand_named_struct(
   let mc_must_understand_decl_tokens = has_mc_must_understand_field.then(|| {
     quote! {
       let mut __ooxmlsdk_mc_must_understand_attribute =
-        None::<quick_xml::events::attributes::Attribute<'xml>>;
+        None::<crate::common::Attribute<'_>>;
     }
   });
   let mc_ignorable_post_parse_tokens = has_mc_ignorable_field.then(|| {
@@ -4900,7 +4794,7 @@ fn expand_named_struct(
   let attribute_dispatch_tokens = |xmlns_tokens: &proc_macro2::TokenStream| {
     if attr_namespace_targets.is_empty() {
       quote! {
-        match attr.key.as_ref() {
+        match attr.key {
           #xmlns_tokens
           #( #attr_parse_tokens )*
           _ => {}
@@ -4908,19 +4802,24 @@ fn expand_named_struct(
       }
     } else {
       quote! {
-        match attr.key.as_ref() {
-          #xmlns_tokens
-          #( #attr_parse_tokens )*
-          key => {
-            match read_context.resolve_attribute_key(
-              &__ooxmlsdk_element,
-              key,
-              __OOXMLSDK_ATTRIBUTE_QNAME_TARGETS,
-            ) {
-              #( #attr_namespace_parse_tokens )*
-              _ => {}
+        let mut key = attr.key;
+        loop {
+          match key {
+            #xmlns_tokens
+            #( #attr_parse_tokens )*
+            _ => {
+              let canonical = xml_reader.context.resolve_attribute_key(
+                &__ooxmlsdk_element,
+                key,
+                __OOXMLSDK_ATTRIBUTE_QNAME_TARGETS,
+              );
+              if !canonical.is_empty() && canonical != key {
+                key = canonical;
+                continue;
+              }
             }
           }
+          break;
         }
       }
     }
@@ -4930,15 +4829,6 @@ fn expand_named_struct(
   {
     quote! {}
   } else {
-    let decoder_decl_tokens = if attr_fields.is_empty()
-      && !has_xmlns_fields
-      && !has_mc_ignorable_field
-      && !has_mc_must_understand_field
-    {
-      quote! {}
-    } else {
-      quote! { let decoder = xml_reader.decoder(); }
-    };
     if has_xmlns_fields {
       quote! {
         let mut xmlns = Vec::<crate::common::XmlNamespace>::new();
@@ -4948,13 +4838,12 @@ fn expand_named_struct(
         #mc_preserve_elements_decl_tokens
         #mc_process_content_decl_tokens
         #mc_must_understand_decl_tokens
-        #decoder_decl_tokens
         #xmlns_preparse_tokens
         if __ooxmlsdk_root_namespace_scope {
           xmlns.reserve((__ooxmlsdk_element.attributes_raw().len() / 64).min(64));
         }
         #attr_namespace_resolve_decl_tokens
-        for attr in __ooxmlsdk_element.attributes().with_checks(false) {
+        for attr in __ooxmlsdk_element.attributes() {
           let attr = attr?;
           #attribute_loop_body_with_xmlns
         }
@@ -4969,9 +4858,8 @@ fn expand_named_struct(
         #mc_preserve_elements_decl_tokens
         #mc_process_content_decl_tokens
         #mc_must_understand_decl_tokens
-        #decoder_decl_tokens
         #attr_namespace_resolve_decl_tokens
-        for attr in __ooxmlsdk_element.attributes().with_checks(false) {
+        for attr in __ooxmlsdk_element.attributes() {
           let attr = attr?;
           #attribute_loop_body_with_xmlns
         }
@@ -4993,33 +4881,7 @@ fn expand_named_struct(
       .copied()
       .unwrap_or_default();
     let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
-    let payload_ty = unwrap_option_vec_type(&field.ty);
-    let child_ty = if let Some(inner_ty) = box_inner_type(&payload_ty) {
-      inner_ty
-    } else {
-      payload_ty.clone()
-    };
-    let parsed_child_expr = if box_inner_type(&payload_ty).is_some() {
-      quote! { std::boxed::Box::new(parsed_child) }
-    } else {
-      quote! { parsed_child }
-    };
-    let build_body = || {
-      let deserialize_call = sdk_type_read_inner_call_tokens(&child_ty);
-      if field.repeated {
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
-          #field_ident.push(#parsed_child_expr);
-          #xml_child_slot_assign
-        }
-      } else {
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
-          #field_ident = Some(#parsed_child_expr);
-          #xml_child_slot_assign
-        }
-      }
-    };
+    let body = read_child_field(field, xml_child_slot_assign);
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     child_decl_tokens.push(decl_tokens);
@@ -5044,7 +4906,7 @@ fn expand_named_struct(
         });
       }
     }
-    push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, build_body());
+    push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, body);
   }
 
   if let Some(first_mce_field) = mce_fields.first() {
@@ -5124,7 +4986,7 @@ fn expand_named_struct(
       mce_slot_contains_tokens.push(quote! {
         crate::common::alternate_content_contains_element(
           &parsed_child,
-          read_context,
+          &xml_reader.context,
           &[#( #contained_elements ),*],
         )?
       });
@@ -5176,7 +5038,7 @@ fn expand_named_struct(
       &mut child_match_tokens_borrowed,
       &first_mce_field.qname,
       quote! {
-        let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
+        let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
         let __mce_target: usize = #mce_target_tokens;
         #( #mce_slot_assign_tokens )* {}
       },
@@ -5220,18 +5082,8 @@ fn expand_named_struct(
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     child_decl_tokens.push(decl_tokens);
     child_init_tokens.push(init_tokens);
-    let parse_body = build_text_child_parse_body(
-      ident,
-      field_ident,
-      &field.qname,
-      &field.ty,
-      xml_child_slot_assign.clone(),
-      TextChildParseArmOptions {
-        repeated: field.repeated,
-        as_result: false,
-        list: field.list,
-      },
-    );
+    let parse_body =
+      build_text_child_parse_body(ident, field, quote! { #field_ident }, xml_child_slot_assign);
     push_qname_dispatch_arm(&mut child_match_tokens_borrowed, &field.qname, parse_body);
   }
 
@@ -5448,7 +5300,6 @@ fn expand_named_struct(
                     xml_reader,
                     e,
                     next_empty,
-                    read_context,
                   )?;
                   #assign_tokens
                   #xml_child_slot_assign
@@ -5464,11 +5315,7 @@ fn expand_named_struct(
                 quote! { #field_ident = Some(#choice_ty::#variant(xml)); }
               };
               let body = quote! {
-                  let xml = if next_empty {
-                    crate::common::XmlRead::read_raw_empty_xml_bytes(xml_reader, e)?
-                  } else {
-                    crate::common::XmlRead::read_raw_element_xml_bytes(xml_reader, e)?
-                  };
+                  let xml = xml_reader.raw_bytes(e, next_empty)?;
                   #assign_tokens
                   #xml_child_slot_assign
               };
@@ -5593,7 +5440,6 @@ fn expand_named_struct(
                 xml_reader,
                 e,
                 next_empty,
-                read_context,
               )?;
               #assign_tokens
               #xml_child_slot_assign
@@ -5615,11 +5461,7 @@ fn expand_named_struct(
               quote! { #field_ident = Some(#choice_ty::#variant(xml)); }
             };
             let parse = quote! {
-              let xml = if next_empty {
-                crate::common::XmlRead::read_raw_empty_xml_bytes(xml_reader, e)?
-              } else {
-                crate::common::XmlRead::read_raw_element_xml_bytes(xml_reader, e)?
-              };
+              let xml = xml_reader.raw_bytes(e, next_empty)?;
               #assign_tokens
               #xml_child_slot_assign
             };
@@ -5792,7 +5634,19 @@ fn expand_named_struct(
         }
       }
     };
-  let text_decl_tokens = if let Some(text_field) = &text_field {
+  let text_leaf = text_field
+    .as_ref()
+    .filter(|_| !has_child_dispatch && !has_choice_dispatch && !has_any_dispatch);
+  let text_decl_tokens = if let Some(text_field) = text_leaf {
+    let field_ident = &text_field.ident;
+    quote! {
+      let #field_ident = if empty_tag {
+        None
+      } else {
+        xml_reader.read_leaf_text(__end_qname, stringify!(#ident))?
+      };
+    }
+  } else if let Some(text_field) = &text_field {
     let field_ident = &text_field.ident;
     let _ = text_field.optional;
     quote! { let mut #field_ident = None; }
@@ -5802,15 +5656,7 @@ fn expand_named_struct(
   let text_read_tokens = if let Some(text_field) = &text_field {
     let field_ident = &text_field.ident;
     quote! {
-      crate::common::DeEvent::FastBytesText(text) => {
-        crate::common::append_fast_bytes_text_field(
-          &mut #field_ident,
-          text,
-          stringify!(#ident),
-          stringify!(#field_ident),
-        )?;
-      }
-      crate::common::DeEvent::Text(text) => {
+      crate::common::PayloadEvent::Text(text) => {
         crate::common::append_de_text_field(&mut #field_ident, text);
       }
     }
@@ -5819,30 +5665,11 @@ fn expand_named_struct(
       quote! {}
     } else {
       quote! {
-        crate::common::DeEvent::FastBytesText(text) => {
-          let mut text_value = None;
-          crate::common::append_fast_bytes_text_field(
-            &mut text_value,
-            text,
-            stringify!(#ident),
-            "#text",
-          )?;
-          let text_value = text_value.unwrap_or_default();
-          let mut handled_text = false;
-          #( #choice_text_parse_tokens )*
-          if !handled_text && !text_value.trim().is_empty() {
-            return Err(crate::common::unexpected_tag(
-              stringify!(#ident),
-              "known child",
-              b"#text",
-            ));
-          }
-        }
-        crate::common::DeEvent::Text(text) => {
+        crate::common::PayloadEvent::Text(text) => {
           let text_value = text.as_ref();
           let mut handled_text = false;
           #( #choice_text_parse_tokens )*
-          if !handled_text && !text.is_blank() {
+          if !handled_text && !text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
             return Err(crate::common::unexpected_tag(
               stringify!(#ident),
               "known child",
@@ -5994,8 +5821,8 @@ fn expand_named_struct(
             write_list_attr_tokens(&inner_ty, None, quote! { value.as_slice() })
           } else if let Some(kind) = simple_union_type_kind(&inner_ty) {
             write_simple_union_value_tokens(kind, quote! { value })
-          } else if let Some(kind) = integer_effective_type_kind(&inner_ty, None) {
-            write_integer_value_tokens_by_kind(kind, quote! { value })
+          } else if integer_effective_type_kind(&inner_ty, None).is_some() {
+            write_integer_value_tokens(quote! { value })
           } else if is_xml_schema_float_type(&inner_ty) {
             write_xml_schema_float_tokens(quote! { value }, &inner_ty)
           } else if is_sdk_enum_effective_type(&inner_ty, None) {
@@ -6021,8 +5848,8 @@ fn expand_named_struct(
             write_list_attr_tokens(&inner_ty, None, quote! { self.#field_ident.as_slice() })
           } else if let Some(kind) = simple_union_type_kind(&inner_ty) {
             write_simple_union_value_tokens(kind, quote! { &self.#field_ident })
-          } else if let Some(kind) = integer_effective_type_kind(&inner_ty, None) {
-            write_integer_value_tokens_by_kind(kind, quote! { &self.#field_ident })
+          } else if integer_effective_type_kind(&inner_ty, None).is_some() {
+            write_integer_value_tokens(quote! { &self.#field_ident })
           } else if is_xml_schema_float_type(&inner_ty) {
             write_xml_schema_float_tokens(quote! { &self.#field_ident }, &inner_ty)
           } else if is_sdk_enum_effective_type(&inner_ty, None) {
@@ -6161,9 +5988,8 @@ fn expand_named_struct(
         .any(|item| matches!(item, SdkTypeChoiceItem::Text { .. }))
     })
   });
-  let tag_decl_tokens_borrowed = quote! {};
   let child_event_name_tokens = quote! {
-    let event_name = crate::common::xml_local_name(e.name());
+    let event_name = e.local_name();
   };
   let stack_attr_assign_tokens = if wml_table_kind.is_some() {
     let mut tokens = Vec::new();
@@ -6214,13 +6040,13 @@ fn expand_named_struct(
   };
   let stack_end_name_matches = match wml_table_kind {
     Some(WmlTableStackKind::Table) => {
-      quote! { crate::common::xml_local_name(e.name()) == b"tbl" }
+      quote! { crate::common::xml_local_name(e.as_bytes()) == b"tbl" }
     }
     Some(WmlTableStackKind::Row) => {
-      quote! { crate::common::xml_local_name(e.name()) == b"tr" }
+      quote! { crate::common::xml_local_name(e.as_bytes()) == b"tr" }
     }
     Some(WmlTableStackKind::Cell) => {
-      quote! { crate::common::xml_local_name(e.name()) == b"tc" }
+      quote! { crate::common::xml_local_name(e.as_bytes()) == b"tc" }
     }
     None => quote! { #end_name_matches },
   };
@@ -6278,7 +6104,7 @@ fn expand_named_struct(
         &mut match_tokens,
         &field.qname,
         quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
+          let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
           #assign_tokens
           #terminal
         },
@@ -6373,7 +6199,6 @@ fn expand_named_struct(
             let mut parsed_child = TableRow::default();
             if parsed_child.__ooxmlsdk_read_inner_stack_start(
               xml_reader,
-              read_context,
               e,
               next_empty,
             )? {
@@ -6417,7 +6242,6 @@ fn expand_named_struct(
         '__ooxmlsdk_table_read: {
           loop {
             match xml_reader.next_tag_event()? {
-              #tag_decl_tokens_borrowed
               crate::common::PayloadEvent::Start(e, next_empty) => {
                 #child_event_name_tokens
                 #phase1_dispatch
@@ -6435,7 +6259,6 @@ fn expand_named_struct(
           }
           loop {
             match xml_reader.next_tag_event()? {
-              #tag_decl_tokens_borrowed
               crate::common::PayloadEvent::Start(e, next_empty) => {
                 #child_event_name_tokens
                 #phase2_dispatch
@@ -6496,7 +6319,7 @@ fn expand_named_struct(
           &mut stack_child_match_tokens,
           &field.qname,
           quote! {
-            let parsed_child = #deserialize_call(xml_reader, e, next_empty, read_context)?;
+            let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
             #assign_tokens
           },
         );
@@ -6575,7 +6398,6 @@ fn expand_named_struct(
                 let mut parsed_child = #child_ty::default();
                 if parsed_child.__ooxmlsdk_read_inner_stack_start(
                   xml_reader,
-                  read_context,
                   e,
                   next_empty,
                 )? {
@@ -6627,34 +6449,12 @@ fn expand_named_struct(
   let borrowed_children_text_loop_tokens = quote! {
     if !empty_tag {
       loop {
-        match xml_reader.next_de_event(stringify!(#ident), "#text")? {
-          crate::common::DeEvent::Start(e, next_empty) => {
-            #child_event_name_tokens
-            #child_choice_dispatch_tokens_borrowed
-          }
-          #text_read_tokens
-          crate::common::DeEvent::End(e) => {
-            if #end_name_matches {
-              break;
-            }
-          }
-          crate::common::DeEvent::Eof => {
-            return Err(crate::common::unexpected_eof(stringify!(#ident)));
-          }
-          _ => {}
-        }
-      }
-    }
-  };
-  let borrowed_children_tag_loop_tokens = quote! {
-    if !empty_tag {
-      loop {
-        match xml_reader.next_tag_event()? {
-          #tag_decl_tokens_borrowed
+        match xml_reader.next_de_event()? {
           crate::common::PayloadEvent::Start(e, next_empty) => {
             #child_event_name_tokens
             #child_choice_dispatch_tokens_borrowed
           }
+          #text_read_tokens
           crate::common::PayloadEvent::End(e) => {
             if #end_name_matches {
               break;
@@ -6663,12 +6463,33 @@ fn expand_named_struct(
           crate::common::PayloadEvent::Eof => {
             return Err(crate::common::unexpected_eof(stringify!(#ident)));
           }
-          _ => {}
         }
       }
     }
   };
-  let borrowed_children_loop_tokens = if wml_table_kind == Some(WmlTableStackKind::Table) {
+
+  let borrowed_children_tag_loop_tokens = if !has_child_dispatch
+    && !has_choice_dispatch
+    && !has_any_dispatch
+  {
+    quote! {
+      if !empty_tag {
+        xml_reader.skip_element(__end_qname)?;
+      }
+    }
+  } else {
+    quote! {
+      if !empty_tag {
+        while let Some((e, next_empty)) = xml_reader.next_child(__end_qname, stringify!(#ident))? {
+          #child_event_name_tokens
+          #child_choice_dispatch_tokens_borrowed
+        }
+      }
+    }
+  };
+  let borrowed_children_loop_tokens = if text_leaf.is_some() {
+    quote! {}
+  } else if wml_table_kind == Some(WmlTableStackKind::Table) {
     table_children_loop_tokens.clone()
   } else if text_field.is_some() || choice_accepts_text {
     borrowed_children_text_loop_tokens.clone()
@@ -6678,7 +6499,6 @@ fn expand_named_struct(
   let stack_children_tag_loop_tokens = quote! {
     loop {
       match xml_reader.next_tag_event()? {
-        #tag_decl_tokens_borrowed
         crate::common::PayloadEvent::Start(e, next_empty) => {
           #child_event_name_tokens
           #stack_child_choice_dispatch_tokens
@@ -6709,7 +6529,6 @@ fn expand_named_struct(
       {
         loop {
           match xml_reader.next_tag_event()? {
-            #tag_decl_tokens_borrowed
             crate::common::PayloadEvent::Start(e, next_empty) => {
               #child_event_name_tokens
               #phase1_dispatch
@@ -6728,7 +6547,6 @@ fn expand_named_struct(
       }
       loop {
         match xml_reader.next_tag_event()? {
-          #tag_decl_tokens_borrowed
           crate::common::PayloadEvent::Start(e, next_empty) => {
             #child_event_name_tokens
             #phase2_dispatch
@@ -6924,7 +6742,6 @@ fn expand_named_struct(
               &mut child_reader,
               e,
               next_empty,
-              read_context,
             )?;
             let action = parsed_child.process_mce_with_context(settings, child_context)?;
             if matches!(action, crate::mce::ElementAction::Normal) {
@@ -6953,33 +6770,15 @@ fn expand_named_struct(
     }
     for field in &text_child_fields {
       let field_ident = &field.ident;
-      let field_ty = &field.ty;
       let targets = qname_match_targets(std::slice::from_ref(&field.qname));
-      let parse_body = build_text_child_parse_body(
-        ident,
-        field_ident,
-        &field.qname,
-        field_ty,
-        quote! {},
-        TextChildParseArmOptions {
-          repeated: field.repeated,
-          as_result: false,
-          list: field.list,
-        },
-      );
-      let merge = if field.repeated {
-        quote! { self.#field_ident.extend(#field_ident); }
-      } else {
-        quote! { self.#field_ident = #field_ident; }
-      };
+      let parse_body =
+        build_text_child_parse_body(ident, field, quote! { self.#field_ident }, quote! {});
       mce_replacement_parse_arms.insert(
         field_ident.to_string(),
         quote! {
           #( #targets )|* => {
-            let mut #field_ident: #field_ty = Default::default();
             let xml_reader = &mut child_reader;
             #parse_body
-            #merge
           }
         },
       );
@@ -7027,14 +6826,12 @@ fn expand_named_struct(
               settings,
               context,
               |child_xml, child_context| {
-                let mut child_reader = crate::common::from_bytes_inner(child_xml.as_ref());
-                let mut child_read_context = crate::common::ReadContext::default();
-                let read_context = &mut child_read_context;
+                let mut child_reader = crate::common::XmlReader::from_bytes(child_xml.as_ref())?;
                 loop {
                   match child_reader.next()? {
                     crate::common::PayloadEvent::Start(e, next_empty) => {
-                      read_context.enter_root(&e, next_empty, child_reader.decoder())?;
-                      let event_name = crate::common::xml_local_name(e.name());
+                      child_reader.enter_root(&e, next_empty)?;
+                      let event_name = e.local_name();
                       match event_name {
                         #( #parse_arms )*
                         _ => {
@@ -7233,20 +7030,18 @@ fn expand_named_struct(
     };
     quote! {
       impl #impl_generics #ident #type_generics #where_clause {
-        pub(crate) fn __ooxmlsdk_read_inner_stack_start<'xml, R: crate::common::XmlRead<'xml>>(
+        pub(crate) fn __ooxmlsdk_read_inner_stack_start<'xml>(
           &mut self,
-          xml_reader: &mut R,
-          read_context: &mut crate::common::ReadContext,
-          __ooxmlsdk_element: quick_xml::events::BytesStart<'xml>,
+          xml_reader: &mut crate::common::XmlReader<'xml>,
+          __ooxmlsdk_element: crate::common::StartTag<'xml>,
           empty_tag: bool,
         ) -> Result<bool, crate::common::SdkError> {
           #stack_read_inner_start_body
         }
 
-        pub(crate) fn __ooxmlsdk_read_inner_stack_next<'xml, R: crate::common::XmlRead<'xml>>(
+        pub(crate) fn __ooxmlsdk_read_inner_stack_next<'xml>(
           &mut self,
-          xml_reader: &mut R,
-          read_context: &mut crate::common::ReadContext,
+          xml_reader: &mut crate::common::XmlReader<'xml>,
         ) -> Result<Option<__OoxmlsdkWmlTableStackFrame>, crate::common::SdkError> {
           #stack_children_loop_tokens
         }
@@ -7464,11 +7259,10 @@ fn expand_named_struct(
     #stack_read_inner_method_tokens
     #stack_write_inner_method_tokens
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
-      fn read_inner<'xml, R: crate::common::XmlRead<'xml>>(
-        xml_reader: &mut R,
-        __ooxmlsdk_element: quick_xml::events::BytesStart<'xml>,
+      fn read_inner<'xml>(
+        xml_reader: &mut crate::common::XmlReader<'xml>,
+        __ooxmlsdk_element: crate::common::StartTag<'xml>,
         empty_tag: bool,
-        read_context: &mut crate::common::ReadContext,
       ) -> Result<Self, crate::common::SdkError> {
         #read_inner_body
       }

@@ -1271,31 +1271,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lexical-parse-float"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52a9f232fbd6f550bc0137dcb5f99ab674071ac2d690ac69704593cb4abbea56"
-dependencies = [
- "lexical-parse-integer",
- "lexical-util",
-]
-
-[[package]]
-name = "lexical-parse-integer"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a7a039f8fb9c19c996cd7b2fcce303c1b2874fe1aca544edc85c4a5f8489b34"
-dependencies = [
- "lexical-util",
-]
-
-[[package]]
-name = "lexical-util"
-version = "1.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2604dd126bb14f13fb5d1bd6a66155079cb9fa655b37f875b3a742c705dbed17"
-
-[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1629,15 +1604,13 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ooxmlsdk"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "base64",
  "bytes",
  "itoa",
- "lexical-parse-float",
  "memchr",
  "ooxmlsdk-derive",
- "quick-xml",
  "regex",
  "thiserror",
  "zip",
@@ -1646,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "ooxmlsdk-build"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "heck",
  "prettyplease",
@@ -1661,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "ooxmlsdk-derive"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "prettyplease",
  "proc-macro2",
@@ -1809,7 +1782,7 @@ dependencies = [
 
 [[package]]
 name = "ooxmlsdk-visio"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "ooxmlsdk",
 ]

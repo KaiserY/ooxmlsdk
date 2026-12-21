@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["KaiserY"]
@@ -26,8 +26,8 @@ categories = ["parser-implementations"]
 readme = "README.md"
 
 [workspace.dependencies]
-ooxmlsdk = { version = "0.16.0", path = "crates/ooxmlsdk", default-features = false }
-ooxmlsdk-derive = { version = "0.16.0", path = "crates/ooxmlsdk-derive" }
+ooxmlsdk = { version = "0.17.0", path = "crates/ooxmlsdk", default-features = false }
+ooxmlsdk-derive = { version = "0.17.0", path = "crates/ooxmlsdk-derive" }
 ooxmlsdk-fonts = { version = "0.1.0", path = "crates/ooxmlsdk-fonts" }
 ooxmlsdk-formula = { version = "0.1.0", path = "crates/ooxmlsdk-formula" }
 ooxmlsdk-layout = { version = "0.1.0", path = "crates/ooxmlsdk-layout" }
@@ -40,7 +40,6 @@ bitflags = "2.13.2"
 bytes = "1.12.2"
 color = "0.3.3"
 itoa = "1.0.18"
-lexical-parse-float = "1.0.6"
 memchr = "2.8.3"
 msoffice-crypto = { version = "0.1.1", features = ["legacy-binary"] }
 quick-xml = "0.41.0"

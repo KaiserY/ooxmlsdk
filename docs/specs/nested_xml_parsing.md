@@ -56,22 +56,18 @@ metadata to push/pop typed parse frames, especially for recursive structures.
 
 The Rust XML ecosystem points to the same event/state-machine model.
 
-- `quick-xml` documents its streaming API as a StAX-style pull reader/writer and
-  explicitly says nested XML depth is tracked by the user. Its event types are
-  zero-copy, and this repository already builds generated readers and writers on
-  top of `quick_xml::events::Event`.
-- `xmlparser` is a low-level pull tokenizer. It is zero-allocation and keeps
-  spans into the original input, but it deliberately does not validate tree
-  structure for callers. It is a useful reference for allocation discipline, not
-  a reason to replace `quick-xml`.
-- `xml-rs` also exposes an `EventReader` pull API with subtree skipping, but it
-  is not a better fit for this repository's current performance path.
-- `roxmltree` builds a read-only tree. That is useful for DOM-style access, but
-  it would add an intermediate untyped tree and duplicate memory before building
-  the generated typed DOM.
+- `quick-xml` provides a pull reader with borrowed events. Callers track
+  nesting. Its event model informed the original generated parser.
+- `xmlparser` keeps spans into the input and leaves tree validation to callers.
+- `xml-rs` provides an event reader with subtree skipping.
+- `roxmltree` builds a read-only tree. That would duplicate the typed DOM here.
 
-The conclusion is to keep `quick-xml` as the tokenizer/event source and move
-schema recursion out of Rust call frames into generated typed state.
+In 0.17, `common/xml/scanner.rs` borrows names and text from validated UTF-8
+parts. `common/xml/stream.rs` applies the same token rules across buffer
+boundaries and retains one token and the open names. Package code converts
+UTF-16 before parsing. Both sources drive the typed frames through
+`common/xml/reader.rs`. The tokenizer checks matching names, while the
+generated Word table frames hold the schema values under construction.
 
 Local source references:
 
@@ -87,16 +83,10 @@ Local source references:
   reference. It keeps table depth, table-cell depth, stream stacks, table
   manager stacks, property stacks, and context stacks.
 
-The target shape is therefore:
+The generated parser consumes events directly.
 
 ```text
-quick_xml::Event -> generated SCC frame stack -> final typed OOXML structs
-```
-
-not:
-
-```text
-quick_xml::Event -> untyped XML DOM -> typed OOXML structs
+PayloadEvent -> generated SCC frame stack -> final typed OOXML structs
 ```
 
 ## Current Recursion Shape
@@ -207,12 +197,8 @@ recursive SCC paths: lower total cost than recursive descent on deep input
   concrete type.
 - Unknown/raw XML handling should stay on the current depth-counted raw helpers
   to avoid building typed frames for data that remains raw.
-- Borrowed parsing must keep `quick_xml::events::BytesStart<'de>` borrowed from
-  the input slice where possible. Do not call `into_owned()` on known recursive
-  starts in the `SliceReader` path.
-- The IO reader can keep its existing owned-event behavior. The package root
-  parse path that matters for round-trip is byte-slice based and should get the
-  zero-copy implementation first.
+- Keep `StartTag<'xml>` borrowed from the input on the slice path. A start
+  tag that outlives a stream buffer needs its own storage.
 - Generated frame constructors should parse attributes immediately from the
   borrowed start event and then drop the event unless the type already needs to
   preserve it. A frame should not store XML event objects just to remember the
@@ -224,7 +210,7 @@ path is selected only at statically marked recursive edges.
 
 The recursive SCC path should outperform the current implementation on deep
 input because it replaces thousands of nested Rust calls with a tight loop over
-`quick_xml::Event`, one `Vec` stack, and generated `match` dispatch. The shallow
+`PayloadEvent`, one `Vec` stack, and generated `match` dispatch. The shallow
 recursive case may pay a small `Vec` push/pop cost, but only for schema types
 inside recursive SCCs.
 
@@ -406,20 +392,15 @@ every entry into the recursive region stack-safe.
 
 ## Zero-Copy Read Mechanics
 
-The borrowed root parse path should use the existing `SliceReader<'de>`:
-
-```rust
-pub fn next(&mut self) -> Result<quick_xml::events::Event<'de>, SdkError>
-```
-
-That keeps event data borrowed from the package XML bytes. The SCC parser should
-consume those events directly:
+The shared `XmlReader<'xml>` yields `PayloadEvent<'xml>`. Slice events can
+borrow the package bytes. Use `next_child` when only child elements matter.
+The generated SCC parser consumes the events directly.
 
 ```text
-Event::Start(e) -> parse attributes from e, push concrete frame
-Event::Empty(e) -> parse attributes from e, finish child immediately
-Event::Text(t)  -> decode only for fields that need text
-Event::End(e)   -> finish top frame
+Start(e, false) -> parse attributes from e, push concrete frame
+Start(e, true)  -> parse attributes from e, finish child immediately
+Text(t)         -> assign normalized text to the typed field
+End(e)          -> finish top frame
 ```
 
 Do not introduce an owned event queue for recursive parsing. The only stack
@@ -430,7 +411,7 @@ field, not into an intermediate XML tree.
 QName dispatch should stay byte based:
 
 ```text
-event.name().as_ref() -> generated byte-string match arms
+start.name() -> generated byte-string match arms
 ```
 
 This preserves the current no-string-allocation matching model.
@@ -459,8 +440,8 @@ struct TableFrame {
 ```
 
 The start event is consumed immediately. The generated frame constructor parses
-attributes from `BytesStart<'de>`, initializes the typed value, and then drops
-the event. The frame should not store `BytesStart` just to remember the element
+attributes from `StartTag<'xml>`, initializes the typed value, and then drops
+the event. The frame should not store `StartTag` just to remember the element
 name; the end tag is known from the frame variant.
 
 The actual generated frame can be just the typed value when that is already the
@@ -510,9 +491,7 @@ step result:
   unknown/raw -> existing depth-counted raw XML helper
 ```
 
-This matches the way `quick-xml` expects callers to track nested depth, but the
-state is generated from schema metadata instead of interpreted from a runtime
-schema table.
+Schema metadata determines the frame transitions at generation time.
 
 ## Codegen Strategy
 
@@ -590,12 +569,9 @@ DOM node, or erased "parsed child" box.
 - Push frames/tasks for every edge inside the same SCC.
 - Keep SCC-external and acyclic edges on the existing generated direct call
   path.
-- Start with the borrowed `SliceReader<'de>` path. The IO path can initially
-  continue to use the existing recursive implementation if it is not used by the
-  package eager root parse path; once the borrowed path is stable, mirror the SCC
-  mechanism for IO.
+- Use the same generated SCC loop for borrowed and buffered input.
 - Use `Vec<FrameEnum>` as the default stack representation.
-- Do not store `BytesStart` in frames. Parse attributes from the start event and
+- Do not store `StartTag` in frames. Parse attributes from the start event and
   drop it.
 - Do not introduce a runtime schema table, untyped DOM, owned event queue, or
   dynamic parser trait.

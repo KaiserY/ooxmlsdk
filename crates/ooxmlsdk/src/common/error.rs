@@ -1,17 +1,12 @@
-use quick_xml::{encoding::EncodingError, escape::EscapeError, events::attributes::AttrError};
 use std::num::{ParseFloatError, ParseIntError};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum SdkError {
-  #[error("quick_xml error")]
-  QuickXmlError(#[from] quick_xml::Error),
-  #[error("quick_xml encoding error")]
-  QuickEncodingError(#[from] EncodingError),
-  #[error("quick_xml attr error")]
-  AttrError(#[from] AttrError),
-  #[error("quick_xml escape error")]
-  EscapeError(#[from] EscapeError),
+  #[error("invalid XML: {0}")]
+  XmlError(&'static str),
+  #[error("invalid UTF-8 in XML: {0}")]
+  XmlEncodingError(#[from] std::str::Utf8Error),
   #[error("ParseIntError")]
   ParseIntError(#[from] ParseIntError),
   #[error("ParseFloatError")]

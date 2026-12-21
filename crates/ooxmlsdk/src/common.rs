@@ -1,6 +1,7 @@
 #[cfg(feature = "parts")]
 pub mod data_part;
 mod error;
+pub(crate) mod number;
 #[cfg(feature = "parts")]
 mod package;
 mod xml;
@@ -15,46 +16,43 @@ pub use error::{
   SdkError, invalid_enum_value, invalid_field_value, missing_field, unexpected_eof, unexpected_tag,
   validation_error,
 };
+pub(crate) use number::{
+  parse_i32_bytes, parse_u32_bytes, write_f32_value, write_f64_value, write_integer_value,
+};
 #[cfg(feature = "parts")]
 pub(crate) use package::{
   NewPartDescriptor, NewPartTargetMode, PackageSaveEntry, PackageToken, PartKey, PartSlot,
   RelationshipInfo, RelationshipSet, SdkPackageStorage, StoredPart, create_package_temp_file,
-  default_part_extension_for_content_type, replace_package_file,
+  default_part_extension_for_content_type, parse_part_xml, replace_package_file,
 };
 #[cfg(feature = "parts")]
 pub use package::{
   ReadAt, ReferenceRelationshipKind, Relationship, RelationshipRef, RelationshipTargetKind,
 };
 #[cfg(feature = "mce")]
-pub(crate) use xml::namespace_uris_match;
+pub(crate) use xml::{decode_attribute, namespace_uris_match};
+
 pub use xml::resolve_relationship_target_path;
 pub use xml::resolve_zip_file_path;
 pub(crate) use xml::{
-  AttributeQNameTarget, DeEvent, PayloadEvent, ReadContext, XmlRead,
-  alternate_content_contains_element, append_de_text_field, append_fast_bytes_text_field,
-  from_bytes_inner, from_reader_inner, parse_bytes_list_attr, parse_decimal_number_or_percent_attr,
-  parse_enum_attr, parse_f32_attr, parse_f64_attr, parse_i8_attr, parse_i16_attr, parse_i32_attr,
-  parse_i32_bytes, parse_i64_attr, parse_list_attr, parse_list_value,
+  Attribute, AttributeQNameTarget, PayloadEvent, ReadContext, StartTag, XmlReader,
+  alternate_content_contains_element, append_de_text_field, parse_bytes_list_attr,
+  parse_decimal_number_or_percent_attr, parse_list_attr, parse_list_value,
   parse_measurement_or_percent_attr, parse_signed_twips_measure_attr, parse_text_child_value,
-  parse_twips_measure_attr, parse_u8_attr, parse_u16_attr, parse_u32_attr, parse_u32_bytes,
-  parse_u64_attr, parse_value, parse_xml_namespace_uri, read_enum_text_child_value,
+  parse_twips_measure_attr, parse_value, parse_xml_namespace_uri, read_enum_text_child_value,
   read_f32_text_child_value, read_f64_text_child_value, read_i8_text_child_value,
   read_i16_text_child_value, read_i32_text_child_value, read_i64_text_child_value,
-  read_root_start_borrowed, read_root_start_io, read_text_child_value, read_u8_text_child_value,
-  read_u16_text_child_value, read_u32_text_child_value, read_u64_text_child_value,
-  write_coordinate_value, write_coordinate32_value, write_decimal_number_or_percent_value,
-  write_drawingml_percentage_value, write_escaped_content_str, write_escaped_str, write_f32_value,
-  write_f64_value, write_hps_measure_value, write_i8_value, write_i16_value, write_i32_value,
-  write_i64_value, write_list_content_str_value, write_list_str_value, write_list_value_with,
-  write_measurement_or_percent_value, write_signed_hps_measure_value,
+  read_text_child_value, read_u8_text_child_value, read_u16_text_child_value,
+  read_u32_text_child_value, read_u64_text_child_value, write_coordinate_value,
+  write_coordinate32_value, write_decimal_number_or_percent_value,
+  write_drawingml_percentage_value, write_escaped_content_str, write_escaped_str,
+  write_hps_measure_value, write_list_content_str_value, write_list_str_value,
+  write_list_value_with, write_measurement_or_percent_value, write_signed_hps_measure_value,
   write_signed_twips_measure_value, write_text_bullet_size_value, write_text_point_value,
-  write_twips_measure_value, write_u8_value, write_u16_value, write_u32_value, write_u64_value,
-  write_xmlns_attr, xml_local_name,
+  write_twips_measure_value, write_xmlns_attr, xml_local_name,
 };
 #[cfg(feature = "parts")]
-pub(crate) use xml::{decode_utf16_xml_bytes, root_element_matches_namespace_local};
-#[cfg(feature = "flat-opc")]
-pub(crate) use xml::{read_outer_xml_borrowed, read_outer_xml_io};
+pub(crate) use xml::{part_xml_bytes, root_element_matches_namespace_local};
 
 #[cfg(feature = "parts")]
 pub(crate) const REL_OFFICE_DOCUMENT: &[u8] =
@@ -376,7 +374,7 @@ pub(crate) fn parse_xml_namespace_list(
 #[inline]
 pub(crate) fn parse_xml_namespace_list_on(
   read_context: &ReadContext,
-  start: &quick_xml::events::BytesStart<'_>,
+  start: &StartTag<'_>,
   value: &[u8],
 ) -> Vec<XmlNamespace> {
   let mut namespaces = Vec::with_capacity(value.len() / 3 + 1);
@@ -593,47 +591,36 @@ pub(crate) fn part_relationships_path(path: &str) -> String {
 mod tests {
   use super::*;
   use crate::sdk::SdkType;
-  use quick_xml::Decoder;
-  use quick_xml::events::attributes::Attribute;
 
   fn with_first_attr<T>(
     xml: &str,
-    f: impl FnOnce(Attribute<'_>, Decoder) -> Result<T, SdkError>,
+    f: impl FnOnce(Attribute<'_>) -> Result<T, SdkError>,
   ) -> Result<T, SdkError> {
-    let mut reader = from_bytes_inner(xml.as_bytes());
+    let mut reader = XmlReader::from_bytes(xml.as_bytes())?;
     let event = reader.next()?;
     let e = match event {
       PayloadEvent::Start(e, _) => e,
       other => panic!("expected start or empty tag, got {other:?}"),
     };
-    let decoder = reader.decoder();
-    let attr = e
-      .attributes()
-      .with_checks(false)
-      .next()
-      .expect("attribute")
-      .unwrap();
-    f(attr, decoder)
+
+    let attr = e.attributes().next().expect("attribute").unwrap();
+    f(attr)
   }
 
   #[test]
   fn integer_attr_parsers_accept_bytes_fast_paths() {
-    let unsigned = with_first_attr(r#"<x val="+42"/>"#, |attr, decoder| {
-      parse_u32_attr(&attr, decoder, "X", "val")
-    })
-    .expect("parse u32");
+    let unsigned =
+      with_first_attr(r#"<x val="+42"/>"#, |attr| attr.parse_u32("X", "val")).expect("parse u32");
     assert_eq!(unsigned, 42);
 
-    let signed = with_first_attr(r#"<x val="-2147483648"/>"#, |attr, decoder| {
-      parse_i32_attr(&attr, decoder, "X", "val")
+    let signed = with_first_attr(r#"<x val="-2147483648"/>"#, |attr| {
+      attr.parse_i32("X", "val")
     })
     .expect("parse i32");
     assert_eq!(signed, i32::MIN);
 
-    let byte = with_first_attr(r#"<x val="255"/>"#, |attr, decoder| {
-      parse_u8_attr(&attr, decoder, "X", "val")
-    })
-    .expect("parse u8");
+    let byte =
+      with_first_attr(r#"<x val="255"/>"#, |attr| attr.parse_u8("X", "val")).expect("parse u8");
     assert_eq!(byte, u8::MAX);
   }
 
@@ -765,7 +752,7 @@ mod tests {
   fn read_context_resolves_root_and_current_element_attribute_aliases() {
     const W: &[u8] = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     let xml = br#"<root xmlns:n="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><n:p n:rsidR="0001"/><n:p xmlns:n="urn:not-word" n:rsidR="0002"/><sheet d3p1:id="rId1" xmlns:d3p1="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></root>"#;
-    let mut reader = from_bytes_inner(xml);
+    let mut reader = XmlReader::from_bytes(xml).unwrap();
     let mut context = ReadContext::default();
     const W_TARGETS: &[AttributeQNameTarget] = &[AttributeQNameTarget::new(
       b"rsidR",
@@ -781,7 +768,7 @@ mod tests {
     let PayloadEvent::Start(root, false) = reader.next().unwrap() else {
       panic!("expected root");
     };
-    context.enter_root(&root, false, reader.decoder()).unwrap();
+    context.enter_root(&root, false).unwrap();
     let first = reader.next().unwrap();
     let PayloadEvent::Start(first, true) = first else {
       panic!("expected first empty paragraph");
@@ -820,13 +807,13 @@ mod tests {
     const W14_BETA_2008: &[u8] = b"http://schemas.microsoft.com/office/word/2008/9/12/wordml";
     const W14_BETA_2009: &[u8] = b"http://schemas.microsoft.com/office/word/2009/2/wordml";
     let xml = br#"<root xmlns:s="http://purl.oclc.org/ooxml/wordprocessingml/main" xmlns:b7="http://schemas.microsoft.com/office/word/2007/5/30/wordml" xmlns:b8="http://schemas.microsoft.com/office/word/2008/9/12/wordml" xmlns:w14="http://schemas.microsoft.com/office/word/2009/2/wordml"><s:p s:rsidR="0001" b7:paraId="00000001" b8:textId="00000002" w14:editId="00000003"/></root>"#;
-    let mut reader = from_bytes_inner(xml);
+    let mut reader = XmlReader::from_bytes(xml).unwrap();
     let mut context = ReadContext::default();
 
     let PayloadEvent::Start(root, false) = reader.next().unwrap() else {
       panic!("expected root");
     };
-    context.enter_root(&root, false, reader.decoder()).unwrap();
+    context.enter_root(&root, false).unwrap();
     let child = reader.next().unwrap();
     let PayloadEvent::Start(_child, true) = child else {
       panic!("expected empty paragraph");

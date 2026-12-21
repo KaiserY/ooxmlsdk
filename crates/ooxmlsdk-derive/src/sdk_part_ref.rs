@@ -497,7 +497,8 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
           return Ok(None);
         }
         let bytes = storage.part_bytes_for_root(part_slot)?;
-        let bytes = bytes.as_ref();
+        let decoded = crate::common::part_xml_bytes(&bytes)?;
+        let bytes = decoded.as_ref();
         if matches!(part.kind(), PartKind::ChartPart)
           && crate::common::root_element_matches_namespace_local(
             bytes,
@@ -507,8 +508,6 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
         {
           return Ok(None);
         }
-        let decoded_bytes = crate::common::decode_utf16_xml_bytes(bytes)?;
-        let bytes = decoded_bytes.as_deref().unwrap_or(bytes);
         match part.kind() {
           #( #root_from_part_key_arms )*
           _ => Ok(None),

@@ -1835,96 +1835,46 @@ fn write_xml_schema_float_effective_tokens(
     Some("xsd:float")
   ) || effective_type_name(float_ty, simple_type)
     .is_some_and(|name| matches!(name.as_str(), "SingleValue" | "f32"));
-  let (positive_infinity, negative_infinity) = if single_precision {
-    (quote! { f32::INFINITY }, quote! { f32::NEG_INFINITY })
+  if single_precision {
+    quote! { crate::common::write_f32_value(writer, *#value_expr)?; }
   } else {
-    (quote! { f64::INFINITY }, quote! { f64::NEG_INFINITY })
-  };
-  let write_finite = if single_precision {
-    quote! { crate::common::write_f32_value(writer, __ooxmlsdk_float_value)?; }
-  } else {
-    quote! { crate::common::write_f64_value(writer, __ooxmlsdk_float_value)?; }
-  };
-
-  quote! {
-    {
-      let __ooxmlsdk_float_value = *#value_expr;
-      if __ooxmlsdk_float_value.is_nan() {
-        writer.write_all(b"NaN")?;
-      } else if __ooxmlsdk_float_value == #positive_infinity {
-        writer.write_all(b"INF")?;
-      } else if __ooxmlsdk_float_value == #negative_infinity {
-        writer.write_all(b"-INF")?;
-      } else {
-        #write_finite
-      }
-    }
+    quote! { crate::common::write_f64_value(writer, *#value_expr)?; }
   }
 }
 
-fn write_integer_value_tokens_by_kind(
-  kind: IntegerTypeKind,
-  value_expr: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-  match kind {
-    IntegerTypeKind::U8 => quote! {
-      crate::common::write_u8_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::I8 => quote! {
-      crate::common::write_i8_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::U16 => quote! {
-      crate::common::write_u16_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::I16 => quote! {
-      crate::common::write_i16_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::U32 => quote! {
-      crate::common::write_u32_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::I32 => quote! {
-      crate::common::write_i32_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::U64 => quote! {
-      crate::common::write_u64_value(writer, *#value_expr)?;
-    },
-    IntegerTypeKind::I64 => quote! {
-      crate::common::write_i64_value(writer, *#value_expr)?;
-    },
-  }
+fn write_integer_value_tokens(value_expr: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+  quote! { crate::common::write_integer_value(writer, *#value_expr)?; }
 }
 
 fn parse_integer_attr_tokens_by_kind(
   kind: IntegerTypeKind,
-  attr_expr: proc_macro2::TokenStream,
-  decoder_expr: proc_macro2::TokenStream,
   owner_expr: proc_macro2::TokenStream,
   field_expr: proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
   match kind {
     IntegerTypeKind::U8 => quote! {
-      crate::common::parse_u8_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_u8(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::I8 => quote! {
-      crate::common::parse_i8_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_i8(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::U16 => quote! {
-      crate::common::parse_u16_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_u16(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::I16 => quote! {
-      crate::common::parse_i16_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_i16(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::U32 => quote! {
-      crate::common::parse_u32_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_u32(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::I32 => quote! {
-      crate::common::parse_i32_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_i32(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::U64 => quote! {
-      crate::common::parse_u64_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_u64(#owner_expr, #field_expr)?
     },
     IntegerTypeKind::I64 => quote! {
-      crate::common::parse_i64_attr(#attr_expr, #decoder_expr, #owner_expr, #field_expr)?
+      attr.parse_i64(#owner_expr, #field_expr)?
     },
   }
 }
@@ -2184,15 +2134,84 @@ mod tests {
     let item_src = extract_derive_item(&source, kind, target)
       .unwrap_or_else(|| panic!("no {kind} derive named {target} found in runtime source"));
     let input = syn::parse_str::<DeriveInput>(&item_src).expect("parse derive input");
-    let tokens = match kind {
-      "SdkEnum" => sdk_enum::expand_sdk_enum(&input).expect("SdkEnum expansion"),
-      "SdkType" => sdk_type::expand_sdk_type(&input).expect("SdkType expansion"),
-      "SdkPart" => sdk_part::expand_sdk_part(&input).expect("SdkPart expansion"),
-      "SdkPartRef" => sdk_part_ref::expand_sdk_part_ref(&input).expect("SdkPartRef expansion"),
-      "SdkPackage" => sdk_package::expand_sdk_package(&input).expect("SdkPackage expansion"),
+    dump_macro_expansion(kind, &input, &expand_one(kind, &input));
+  }
+
+  fn expand_one(kind: &str, input: &DeriveInput) -> proc_macro2::TokenStream {
+    match kind {
+      "SdkEnum" => sdk_enum::expand_sdk_enum(input).expect("SdkEnum expansion"),
+      "SdkType" => sdk_type::expand_sdk_type(input).expect("SdkType expansion"),
+      "SdkPart" => sdk_part::expand_sdk_part(input).expect("SdkPart expansion"),
+      "SdkPartRef" => sdk_part_ref::expand_sdk_part_ref(input).expect("SdkPartRef expansion"),
+      "SdkPackage" => sdk_package::expand_sdk_package(input).expect("SdkPackage expansion"),
+      "SdkXmlNamespace" => {
+        sdk_xml_namespace::expand_sdk_xml_namespace(input).expect("SdkXmlNamespace expansion")
+      }
       other => panic!("unexpected kind: {other}"),
-    };
-    dump_macro_expansion(kind, &input, &tokens);
+    }
+  }
+
+  // Count the output of the SDK derives before rustc's own expansion. This
+  // ignores formatting and counts both delimiters of each group.
+  fn token_count(tokens: proc_macro2::TokenStream) -> usize {
+    tokens
+      .into_iter()
+      .map(|token| match token {
+        proc_macro2::TokenTree::Group(group) => 2 + token_count(group.stream()),
+        _ => 1,
+      })
+      .sum()
+  }
+
+  #[test]
+  #[ignore]
+  fn measure_schema_expansion() {
+    use std::{collections::BTreeMap, path::Path};
+    let mut counts = BTreeMap::<String, (usize, usize)>::new();
+    for dir in ["", "schemas", "parts"] {
+      for entry in fs::read_dir(Path::new(RUNTIME_SRC_DIR).join(dir)).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|ext| ext == "rs") {
+          continue;
+        }
+        let source = fs::read_to_string(path).unwrap();
+        if !source.contains("ooxmlsdk_derive::") {
+          continue;
+        }
+        for item in syn::parse_file(&source).unwrap().items {
+          let attrs = match &item {
+            syn::Item::Struct(item) => &item.attrs,
+            syn::Item::Enum(item) => &item.attrs,
+            _ => continue,
+          };
+          for attr in attrs.iter().filter(|attr| attr.path().is_ident("derive")) {
+            let paths = attr
+              .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+              )
+              .unwrap();
+            for path in paths {
+              if path.segments.len() != 2 || path.segments[0].ident != "ooxmlsdk_derive" {
+                continue;
+              }
+              let kind = path.segments[1].ident.to_string();
+              let input = syn::parse2(quote!(#item)).unwrap();
+              let tokens = expand_one(&kind, &input);
+              let (items, size) = counts.entry(kind).or_default();
+              *items += 1;
+              *size += token_count(tokens);
+            }
+          }
+        }
+      }
+    }
+    let mut total = 0;
+    for (kind, (items, tokens)) in counts {
+      println!("{kind} {items} items, {tokens} tokens");
+      total += tokens;
+    }
+    assert!(total > 0);
+    println!("Total {total} tokens");
   }
 
   fn snapshot_file_stem(input: &DeriveInput) -> String {

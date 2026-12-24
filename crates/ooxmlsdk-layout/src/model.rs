@@ -468,6 +468,8 @@ pub struct TextStyle {
   pub underline: bool,
   pub(crate) spreadsheet_underline: Option<ooxmlsdk::schemas::x::UnderlineValues>,
   pub strikethrough: bool,
+  pub(crate) wordprocessing_double_strike: bool,
+  pub(crate) wordprocessing_underline: w::UnderlineValues,
   pub uppercase: bool,
   pub small_caps: bool,
   pub hidden: bool,
@@ -484,6 +486,9 @@ pub struct TextStyle {
   /// Word's run shading can govern automatic ink even when a highlight
   /// replaces its visible background.
   pub(crate) wordprocessing_run_shading: Option<RgbColor>,
+  /// Authored highlight before combining it with shading for display.
+  /// An explicit "none" clears an inherited highlight but retains shading.
+  pub(crate) wordprocessing_run_highlight: Option<Option<RgbColor>>,
   pub opacity: f32,
   pub outline_color: Option<RgbColor>,
   pub outline_opacity: f32,
@@ -821,6 +826,8 @@ impl Default for TextStyle {
       underline: false,
       spreadsheet_underline: None,
       strikethrough: false,
+      wordprocessing_double_strike: false,
+      wordprocessing_underline: w::UnderlineValues::Single,
       uppercase: false,
       small_caps: false,
       hidden: false,
@@ -829,6 +836,7 @@ impl Default for TextStyle {
       color: RgbColor { r: 0, g: 0, b: 0 },
       wordprocessing_run_color: None,
       wordprocessing_run_shading: None,
+      wordprocessing_run_highlight: None,
       color_is_automatic: true,
       opacity: 1.0,
       outline_color: None,
@@ -978,6 +986,7 @@ pub enum PageBorderArt {
   Holly,
   Gems,
   WeavingAngles,
+  Handmade2,
   CakeSlice,
   PeopleHats,
 }
@@ -1088,8 +1097,16 @@ pub(crate) enum PageItem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DrawingmlTextEffectBounds {
+  /// Logical line box used to position character effects.
+  Line(common::Rect),
+  /// Continuous shadow before bitmap allocation, used by the parent scene.
+  Shadow(common::Rect),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DrawingmlTextEffectAnchor {
-  pub bounds: common::Rect,
+  pub bounds: DrawingmlTextEffectBounds,
   /// Height above the baseline of the largest natural font cell on the line.
   pub ascent_pt: f32,
   /// Printer-aligned ascent of the largest font cell used by character glow.

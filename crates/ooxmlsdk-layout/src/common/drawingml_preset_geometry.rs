@@ -133,6 +133,8 @@ pub(crate) fn office_art_preset(
     62 => Shape::WedgeRoundRectangleCallout,
     65 => Shape::FoldedCorner,
     67 => Shape::DownArrow,
+    69 => Shape::LeftRightArrow,
+    70 => Shape::UpDownArrow,
     79 => Shape::UpArrowCallout,
     84 => Shape::Bevel,
     87 => Shape::LeftBrace,
@@ -271,6 +273,17 @@ pub(crate) fn office_art_preset(
       // DrawingML measures the radius on the shorter side.
       set(1, ratio(1).unwrap_or(1. / 12.) * height / width.min(height));
       set(2, ratio(2).unwrap_or(0.5));
+    }
+    Shape::LeftRightArrow | Shape::UpDownArrow => {
+      // OfficeArt locates the upper-left shoulder. DrawingML wants the
+      // shaft fraction and the tip length in units of the shorter side.
+      let (along, across, length) = if preset == Shape::LeftRightArrow {
+        (1, 2, width)
+      } else {
+        (2, 1, height)
+      };
+      set(1, 1. - 2. * ratio(across).unwrap_or(0.25));
+      set(2, ratio(along).unwrap_or(0.2) * length / width.min(height));
     }
     Shape::RightArrow | Shape::StripedRightArrow | Shape::DownArrow => {
       // The source point is the upper corner of the shaft. The preset
@@ -460,6 +473,27 @@ mod tests {
     let guides = curved.adjust_value_list.unwrap().shape_guide;
     assert_eq!(guides.len(), 3);
     assert_eq!(guides[1].formula, "val -1048241");
+  }
+
+  #[test]
+  fn double_arrow_shoulders_follow_the_office_art_axes() {
+    for (kind, w, h, handles) in [(69, 80., 20., [1620, 8100]), (70, 20., 80., [8100, 1620])] {
+      let guides = |explicit: bool| {
+        let shape = super::office_art_preset(kind, w, h, |index| {
+          explicit.then(|| handles[usize::from(index) - 1])
+        })
+        .unwrap();
+        shape
+          .adjust_value_list
+          .unwrap()
+          .shape_guide
+          .into_iter()
+          .map(|guide| guide.formula)
+          .collect::<Vec<_>>()
+      };
+      assert_eq!(guides(false), ["val 50000", "val 80000"]);
+      assert_eq!(guides(true), ["val 25000", "val 30000"]);
+    }
   }
 
   #[test]

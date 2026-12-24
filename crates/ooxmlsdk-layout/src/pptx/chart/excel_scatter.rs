@@ -4,7 +4,7 @@ use super::{
   axis_value_ratio, cartesian_axis_outline_visible, cartesian_scale_values,
   centered_chart_caption_offset, chart_has_visible_line_legend_entry,
   excel_chart::SideAxisBands,
-  excel_chart::{CategoryLabelSpace, worksheet_category_labels},
+  excel_chart::{CategoryLabelFit, CategoryLabelSpace, worksheet_category_labels},
   lower_horizontal_axis_major_ticks, lower_vertical_axis_major_ticks, major_tick_offsets,
   maximum_natural_line_increment_count, measured_horizontal_legend_height,
   measured_scatter_vertical_insets, push_text, scale_tick_labels, scatter_axis_tick_labels,
@@ -402,7 +402,7 @@ impl<'a> CategoryScatterCaptions<'a> {
           slot_count: count
             .saturating_sub(usize::from(!chart.category_axis_shifted))
             .max(1),
-          measure_whole_slots: true,
+          fit: CategoryLabelFit::WholeSlots,
         },
         natural,
         &style.category_label,

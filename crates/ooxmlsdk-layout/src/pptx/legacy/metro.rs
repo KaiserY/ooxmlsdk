@@ -226,7 +226,7 @@ fn restore_diagram(package: &mut EmbeddedPackage<'_>, shape: &mut Shape) -> Opti
     kind: GraphicDataKind::Diagram,
     diagram_relationship_ids: Some(ids),
     diagram_data_resource: Some(DiagramDataResource {
-      model,
+      model: DiagramDataResource::presentation_model(model),
       path: Some(data),
       drawing: Some(std::rc::Rc::new(drawing)),
       image_resources: Default::default(),

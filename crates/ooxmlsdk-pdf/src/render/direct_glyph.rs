@@ -44,6 +44,34 @@ impl DirectOutlinePath {
     &self.commands
   }
 
+  pub(super) fn realize_word_contours(
+    &mut self,
+    device: common::wordprocessing_device::PageCoordinates,
+  ) {
+    use common::wordprocessing_device::source_coordinate;
+    // Fixed output records the *cubic* control points in integral printer
+    // coordinates. Snapping the TrueType quadratic first changes curvature.
+    let snap = |point: &mut common::Point| {
+      (point.x.0, point.y.0) =
+        device.map_device_point(source_coordinate(point.x.0), source_coordinate(point.y.0));
+    };
+    for command in &mut self.commands {
+      match command {
+        common::PathCommand::MoveTo(p) | common::PathCommand::LineTo(p) => snap(p),
+        common::PathCommand::CubicTo {
+          control1,
+          control2,
+          end,
+        } => {
+          snap(control1);
+          snap(control2);
+          snap(end);
+        }
+        common::PathCommand::Close => {}
+      }
+    }
+  }
+
   pub(super) fn vml_shadowed(&self, shadow: common::VmlTextShadow) -> Option<Self> {
     let source = common_commands_to_bez_path(&self.commands);
     let projected = shadow.project_path(&source)?;
@@ -894,8 +922,8 @@ pub(super) fn build_glyph_outline_path(
         point
       }
     };
-    // Word's outlined-text PDF path begins at the upper-leftmost on-curve
-    // point of each contour and emits contours in reverse font order. The
+    // Word and PowerPoint begin dotted outlines at the upper-leftmost on-curve
+    // point of each contour and emit contours in reverse font order. The
     // starting point is visible with round dotted strokes, so select it in
     // design space before applying the WordArt transform or seam splits.
     let source = if office_dashed_contours {

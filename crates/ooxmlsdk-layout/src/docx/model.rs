@@ -484,15 +484,31 @@ impl TableCellSpacing {
   }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableShapeHost {
+  TextBox,
+  EffectTextBox,
+  GroupOrCanvas,
+}
+
+impl Table {
+  pub(crate) fn uses_shape_paint_grid(&self) -> bool {
+    matches!(
+      self.shape_host,
+      Some(TableShapeHost::GroupOrCanvas | TableShapeHost::EffectTextBox)
+    )
+  }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
   /// The incomplete source grid was rebuilt from absolute row boundaries.
   /// Word preserves these recovered separators and breaks overflowing text
   /// inside them instead of redistributing the normalized grid a second time.
   pub recovered_absolute_grid: bool,
-  /// WPG/WPC table rules use the shape's 600-DPI paint grid. This ownership
-  /// is independent of the table-cell paragraphs and of page EMF replay.
-  pub wordprocessing_shape_paint_grid: bool,
+  /// Only direct textbox tables belong to the drawing story. A real
+  /// nested table retains its cell host, even inside a shape.
+  pub shape_host: Option<TableShapeHost>,
   pub column_widths_pt: Vec<f32>,
   pub preferred_width_pt: Option<f32>,
   pub preferred_width_pct: Option<f32>,
@@ -551,6 +567,8 @@ pub(crate) struct TableRow {
   pub grid_alignment_offset_pt: Option<f32>,
   /// A collapsed bottom edge inside the last visible row takes no extra flow height.
   pub inset_bottom_border: bool,
+  /// The first row continues an adjacent same-style body table (ECMA-376 §17.4.37).
+  pub joins_previous_table: bool,
   pub width_before_pt: Option<f32>,
   pub width_after_pt: Option<f32>,
   pub layout: Option<TableLayoutMode>,
@@ -822,6 +840,8 @@ pub(crate) struct ParagraphFormat {
   /// otherwise empty line on the mark, while direct paragraph-mark formatting
   /// remains authoritative over application-recovered compatibility metrics.
   pub paragraph_mark_font_size_set: bool,
+  /// Direct character style on the terminal mark, independent of the paragraph style.
+  pub paragraph_mark_style_keys: Option<Arc<[Arc<str>]>>,
   /// The final paragraph belongs to a real table cell with `w:hideMark`.
   /// Its terminal mark has no line box, including after an authored soft break.
   /// This is cell ownership, not an inherited paragraph-style property.
@@ -912,6 +932,9 @@ pub(crate) struct ParagraphFormat {
   /// DrawingML bullets reserve the hanging margin without a Word list suffix.
   pub drawingml_character_bullet: bool,
   pub list_label_uses_explicit_tab_stop: bool,
+  /// Authored w:suff="space" has its own font. Literal spaces in w:lvlText
+  /// and the binary list follow character retain their own measurements.
+  pub list_label_space_suffix: bool,
   /// Enabled transitional w:legacy geometry, independent of the tab ruler.
   pub list_label_legacy: Option<LegacyNumberingGeometry>,
   /// w:doNotUseIndentAsNumberingTabStop disables the hanging indent's
@@ -937,8 +960,8 @@ pub(crate) struct ParagraphFormat {
   pub bidi: bool,
   pub bidi_set: bool,
   /// A lone empty paragraph can still reserve a header or footer line.
-  /// In WordprocessingML a direct change to the style's layout activates
-  /// it. A binary header or footer stores the physical paragraph explicitly.
+  /// Import records a physical line here even when run content is absent.
+  /// Slot selection separately accounts for section inheritance.
   pub reserves_empty_story_line: bool,
   /// Presence records an authored/inherited `w:shd`; `None` inside the paint
   /// is represented by [`ShadingPaint::None`] so `w:val="nil"` can cancel an
@@ -2028,8 +2051,17 @@ pub(crate) struct TextBoxLink {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct VmlTextBox {
+  /// Alignment overrides CSS margins for placement but preserves their device phase.
+  pub authored_offset_pt: Option<(f32, f32)>,
   pub insets_pt: [f32; 4],
-  pub inscribed_ellipse: bool,
+  pub rectangle: VmlTextRectangle,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VmlTextRectangle {
+  Frame,
+  Ellipse,
+  Custom { limo: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2159,7 +2191,7 @@ pub(crate) struct InlineChart {
   pub split_connector: Option<common::ShapeStyleValue<common::Stroke<'static>>>,
   pub pie_legend_key_strokes: Vec<common::ShapeStyleValue<common::Stroke<'static>>>,
   pub leader_line_style: common::ShapeStyle<'static>,
-  pub title_fill_color: Option<RgbColor>,
+  pub title_frame_style: common::ShapeStyle<'static>,
   pub legend_frame_style: common::ShapeStyle<'static>,
   pub chart_area_style: common::ShapeStyle<'static>,
   pub plot_area_style: common::ShapeStyle<'static>,
@@ -2214,7 +2246,10 @@ pub(crate) enum InlineShapeImageFillMode {
   },
   Contain,
   Cover,
-  DrawingMlTile(Box<a::Tile>),
+  DrawingMlTile {
+    tile: Box<a::Tile>,
+    natural_size_pt: Option<(f32, f32)>,
+  },
   Tile {
     size: Option<String>,
     origin: Option<String>,

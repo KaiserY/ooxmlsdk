@@ -12,12 +12,26 @@ pub(crate) const POWERPOINT_MASTER_UNIT_PT: f32 = POINTS_PER_INCH / 576.0;
 // 600dpi printer-device grid used by the reference Office environment.
 pub const OFFICE_FIXED_OUTPUT_DPI: f32 = 600.0;
 
+/// PICMID scales twips by thousandths. A half-dot height such as 9.78 pt
+/// need not be a whole twip. Compare the midpoint in the same precision
+/// as the stored extent so widening it cannot move a tie down one dot.
+pub(crate) fn word_picture_dots(extent: f32) -> f64 {
+  const PRINTER_DOT_PT: f64 = POINTS_PER_INCH as f64 / OFFICE_FIXED_OUTPUT_DPI as f64;
+  let lower = (f64::from(extent) / PRINTER_DOT_PT).floor();
+  let midpoint = ((lower + 0.5) * PRINTER_DOT_PT) as f32;
+  if extent < midpoint {
+    lower
+  } else {
+    lower + 1.0
+  }
+}
+
 /// Word maps the near edge and extent of a metafile to printer dots, then
 /// emits the two endpoints in twips, measured from the first dot's center.
 pub fn word_inline_metafile_axis_pt(position: f32, extent: f32) -> (f32, f32) {
   let dot = f64::from(POINTS_PER_INCH) / f64::from(OFFICE_FIXED_OUTPUT_DPI);
   let origin = (f64::from(position) / dot).round();
-  let extent = (f64::from(extent) / dot).round();
+  let extent = word_picture_dots(extent);
   let edge = |dots: f64| (dots * dot * 20.0).round() / 20.0 + dot / 2.0;
   let near = edge(origin);
   (near as f32, (edge(origin + extent) - near) as f32)
@@ -46,11 +60,14 @@ pub(crate) fn office_fixed_output_reduce_bitmap_axis(
   }
 }
 
+// Word WPS, VML and PowerPoint use the same minimum printable pen.
+pub(crate) const OFFICE_FIXED_OUTPUT_HAIRLINE_PT: f32 = 0.14;
+
 // Word's fixed-output VML path writes an authored `strokeweight="0"` as a
 // printable hairline.  The Office reference PDFs serialize that hairline as
 // 0.14pt; keep this separate from the 0.75pt Office default used when the
 // VML weight is omitted ([MS-OI29500] §19.1, strokeweight note).
-pub const OFFICE_VML_HAIRLINE_WIDTH_PT: f32 = 0.14;
+pub const OFFICE_VML_HAIRLINE_WIDTH_PT: f32 = OFFICE_FIXED_OUTPUT_HAIRLINE_PT;
 pub const TWIPS_PER_POINT: f32 = sdk_units::TWIPS_PER_POINT as f32;
 pub const MM100_PER_MILLIMETER: f32 = sdk_units::MM100_PER_MILLIMETER as f32;
 pub const DRAWINGML_MAX_FRACTION_BELOW_ONE: f32 = 0.999;
@@ -361,26 +378,30 @@ pub fn word_static_3d_fixed_output_raster_dimensions(
   Some((dimension(width_pt)?, dimension(height_pt)?))
 }
 
-/// Ordinary W14 text's Screen bitmap, after resolving its printer rectangle.
+/// Ordinary W14 text's export bitmap, after resolving its printer rectangle.
 ///
 /// Native Screen/Print pairs and independent character-size, effect, camera
 /// and paragraph-origin controls establish exclusive far samples here. This
 /// is distinct from a WPS scene's natural, origin-dependent raster window.
-pub(crate) fn word_unhosted_3d_screen_raster_dimensions(
+pub(crate) fn word_unhosted_3d_raster_dimensions(
   width_pt: f32,
   height_pt: f32,
+  dpi: u32,
 ) -> Option<(u32, u32)> {
+  if dpi == 0 {
+    return None;
+  }
   let dimension = |points: f32| {
     if !points.is_finite() || points <= 0.0 {
       return None;
     }
     // Recover the already resolved 600-DPI extent before changing devices;
-    // f32 PDF widths can otherwise cross an exact Screen-sample boundary.
+    // f32 PDF widths can otherwise cross a device sample boundary.
     let printer_dots = (f64::from(points) * 600.0 / 72.0).round();
     if printer_dots > f64::from(i32::MAX) {
       return None;
     }
-    let samples = (printer_dots as u64 * 96)
+    let samples = (printer_dots as u64 * u64::from(dpi))
       .div_ceil(600)
       .saturating_sub(1)
       .max(1);
@@ -399,6 +420,12 @@ mod tests {
       [49.5, 50., 52.5, 97.5].map(gdiplus_printer_extent),
       [412, 417, 437, 812]
     );
+  }
+
+  #[test]
+  fn word_metafile_keeps_a_half_dot_extent_after_f32_storage() {
+    let (top, height) = word_inline_metafile_axis_pt(138.36, 408.90);
+    assert_eq!((top, height), (138.41, 408.95));
   }
 
   fn assert_close(actual: Option<f32>, expected: f32) {
@@ -459,6 +486,23 @@ mod tests {
   }
 
   #[test]
+  fn ordinary_word_3d_print_allocation_excludes_the_far_sample() {
+    // Word Print at 200 DPI with a 600 DPI source and varying contour widths.
+    for (w, h, expected) in [
+      (1279, 348, (426, 115)),
+      (1287, 356, (428, 118)),
+      (1295, 364, (431, 121)),
+      (1303, 372, (434, 123)),
+    ] {
+      assert_eq!(
+        word_unhosted_3d_raster_dimensions(w as f32 * 0.12, h as f32 * 0.12, 200),
+        Some(expected)
+      );
+    }
+    assert!(word_unhosted_3d_raster_dimensions(1.0, 1.0, 0).is_none());
+  }
+
+  #[test]
   fn ordinary_word_3d_screen_allocation_matches_native_printer_rectangles() {
     // Distinct actual Word Screen rectangles from source-derived 18/24/36/
     // 48/72/96pt gradient, solid and spatial-effect controls. The exact68-
@@ -478,17 +522,17 @@ mod tests {
       (168.48, 67.8, (224, 90)),
     ] {
       assert_eq!(
-        word_unhosted_3d_screen_raster_dimensions(width, height),
+        word_unhosted_3d_raster_dimensions(width, height, 96),
         Some(expected),
       );
     }
     assert_eq!(
-      word_unhosted_3d_screen_raster_dimensions(0.01, 0.01),
+      word_unhosted_3d_raster_dimensions(0.01, 0.01, 96),
       Some((1, 1))
     );
-    assert!(word_unhosted_3d_screen_raster_dimensions(f32::NAN, 1.0).is_none());
-    assert!(word_unhosted_3d_screen_raster_dimensions(0.0, 1.0).is_none());
-    assert!(word_unhosted_3d_screen_raster_dimensions(f32::MAX, 1.0).is_none());
+    assert!(word_unhosted_3d_raster_dimensions(f32::NAN, 1.0, 96).is_none());
+    assert!(word_unhosted_3d_raster_dimensions(0.0, 1.0, 96).is_none());
+    assert!(word_unhosted_3d_raster_dimensions(f32::MAX, 1.0, 96).is_none());
   }
 
   #[test]

@@ -101,6 +101,11 @@ pub(super) fn rasterize(
 ) -> Option<RgbaImage> {
   let (items, foreground) = items.split_at(layers.foreground_start.unwrap_or(items.len()));
   let render = |mapping| {
+    // Mesh-only scenes share the same tile boundaries. Render directly into
+    // each tile to preserve the mesh's alpha without an empty vector layer.
+    if items.is_empty() && foreground.is_empty() && layers.base_shadow.is_none() {
+      return layers.mesh?.rasterize(mapping);
+    }
     let mut image = if let Some((wall_count, shadow)) = layers.base_shadow {
       let (walls, markers) = items.split_at_checked(wall_count)?;
       let mut image = rasterize_vector_scene_at_mapping(walls, mapping)?;

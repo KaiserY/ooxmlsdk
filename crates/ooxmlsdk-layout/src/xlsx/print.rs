@@ -1625,10 +1625,10 @@ fn drawing_anchor_rect_pt(
   // replaces a top-level shape's imported position and size with the anchor
   // rectangle before adding it to the draw layer. An inner a:xfrm can contain
   // stale coordinates and must not extend the worksheet print area.
-  let bounded_chart_markers = sheet.uses_bounded_chart_markers()
-    && drawing
-      .chart_for_anchor(anchor)
-      .is_some_and(|chart| chart.chart_space.is_some() || chart.binary_chart.is_some());
+  // The worksheet places classic, extended and binary charts on the same
+  // Normal font grid. Use the same endpoints as the drawing pass.
+  let bounded_chart_markers =
+    sheet.uses_bounded_chart_markers() && drawing.chart_for_anchor(anchor).is_some();
   let marker_position = |marker| {
     if bounded_chart_markers
       && let Some(position) = sheet.bounded_print_extent_marker_position_pt(marker)

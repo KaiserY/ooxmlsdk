@@ -599,33 +599,28 @@ fn light_outline_differential(
   element: x::TableStyleValues,
   accent: u32,
 ) -> Option<PresetPivotDifferential> {
-  let font = -0.249_977_111_117_893;
+  // PivotStyleLight23–28 use DXF 9 for the outline and inside verticals.
+  // Only the two stripe elements (5 and 4) supply background fills.
+  let text = PresetPivotDifferential::new().font(accent, -0.249_977_111_117_893);
+  let stripe = PresetPivotDifferential::new().fill(accent, 0.799_981_688_894_314_4);
   let dxf = match element {
-    x::TableStyleValues::WholeTable => PresetPivotDifferential::new()
-      .font(accent, font)
-      .bottom(accent, 0.0),
-    x::TableStyleValues::HeaderRow => PresetPivotDifferential::new()
-      .font(accent, font)
-      .top(accent, 0.0),
-    x::TableStyleValues::TotalRow
-    | x::TableStyleValues::FirstSubtotalColumn
-    | x::TableStyleValues::FirstSubtotalRow
-    | x::TableStyleValues::SecondSubtotalRow
-    | x::TableStyleValues::FirstColumnStripe => PresetPivotDifferential::new().font(accent, font),
-    x::TableStyleValues::FirstColumn => PresetPivotDifferential::new()
-      .fill(accent, 0.799_981_688_894_314_4)
-      .top(1, 0.499_984_740_745_262)
-      .bottom(1, 0.499_984_740_745_262),
-    x::TableStyleValues::FirstRowStripe => {
-      PresetPivotDifferential::new().fill(accent, 0.799_981_688_894_314_4)
-    }
-    x::TableStyleValues::PageFieldLabels => PresetPivotDifferential::new()
-      .font(accent, font)
+    x::TableStyleValues::WholeTable => text
       .left(accent, 0.0)
       .right(accent, 0.0)
       .top(accent, 0.0)
       .bottom(accent, 0.0)
       .vertical(accent, 0.0),
+    x::TableStyleValues::HeaderRow => text.bottom(accent, 0.0),
+    x::TableStyleValues::TotalRow => text.top(accent, 0.0),
+    x::TableStyleValues::FirstColumn
+    | x::TableStyleValues::FirstSubtotalColumn
+    | x::TableStyleValues::FirstSubtotalRow
+    | x::TableStyleValues::SecondSubtotalRow
+    | x::TableStyleValues::PageFieldLabels => text,
+    x::TableStyleValues::FirstRowStripe => stripe
+      .top(1, 0.499_984_740_745_262)
+      .bottom(1, 0.499_984_740_745_262),
+    x::TableStyleValues::FirstColumnStripe => stripe,
     _ => return None,
   };
   Some(dxf)

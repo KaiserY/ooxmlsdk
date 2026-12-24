@@ -3,14 +3,16 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use pdf_writer::types::{LineCapStyle, LineJoinStyle, TextRenderingMode};
-use pdf_writer::{Content, Finish, Name, Str, TextStr};
+use pdf_writer::{Content, Finish, Name, Settings, Str, TextStr};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use usvg::tiny_skia_path::{Path as TinyPath, PathSegment, Transform};
 
 use super::direct::{PageResources, RefAllocator};
 use super::direct_font::DirectFontSet;
+use super::direct_form::{DirectForm, DirectFormSet};
 use crate::error::{PdfError, Result};
+use crate::options::PdfOptions;
 
 const OFFICE_MATH_VISIBLE_GLYPH_PREFIX: &str = "ooxmlsdk-math-visible-";
 const OFFICE_MATH_SEMANTIC_GLYPH_PREFIX: &str = "ooxmlsdk-math-semantic-";
@@ -47,9 +49,16 @@ pub(super) struct PreparedOfficeMathSvg {
 /// identically.
 pub(super) struct PreparedSvg {
   tree: usvg::Tree,
+  directly_writable: bool,
+  requires_transparency: bool,
 }
 
 impl PreparedSvg {
+  pub(super) fn directly_writable(&self, options: &PdfOptions) -> bool {
+    self.directly_writable
+      && !(self.requires_transparency && options.fixed_output_forbids_transparency())
+  }
+
   pub(super) fn tree(&self) -> &usvg::Tree {
     &self.tree
   }
@@ -66,7 +75,15 @@ pub(super) fn prepare_svg(data: &[u8], options: &usvg::Options) -> Result<Prepar
   let tree = parse_svg_tree(&data, options)
     .map_err(|error| PdfError::Image(format!("failed to decode SVG image: {error}")))?;
   validate_tree_size(&tree, "SVG image")?;
-  Ok(PreparedSvg { tree })
+  // Check once before writing any page resources. Repeated picture references
+  // share the normalized tree and the same compositing decision.
+  let mut requires_transparency = false;
+  let directly_writable = svg_group_is_directly_writable(tree.root(), &mut requires_transparency);
+  Ok(PreparedSvg {
+    tree,
+    directly_writable,
+    requires_transparency,
+  })
 }
 
 fn svg_font_database() -> &'static Arc<usvg::fontdb::Database> {
@@ -516,21 +533,12 @@ pub(super) struct OfficeMathWriteContext<'a> {
 pub(super) struct SvgWriteContext<'a> {
   pub(super) resources: &'a mut PageResources,
   pub(super) refs: &'a mut RefAllocator,
+  pub(super) forms: &'a mut DirectFormSet,
+  pub(super) options: &'a PdfOptions,
 }
 
-/// Returns whether the normalized SVG can be represented directly with PDF
-/// path and graphics-state operators without changing SVG compositing.
-///
-/// Unsupported paint servers, clips, masks, filters, isolated/transparent
-/// groups, and embedded images are intentionally routed to the SVG raster
-/// fallback before any page content or resource is mutated.
-pub(super) fn svg_scene_is_directly_writable(scene: &PreparedSvg) -> bool {
-  svg_group_is_directly_writable(scene.tree().root())
-}
-
-fn svg_group_is_directly_writable(group: &usvg::Group) -> bool {
-  if group.opacity().get() != 1.0
-    || group.blend_mode() != usvg::BlendMode::Normal
+fn svg_group_is_directly_writable(group: &usvg::Group, requires_transparency: &mut bool) -> bool {
+  if group.blend_mode() != usvg::BlendMode::Normal
     || group.isolate()
     || group.clip_path().is_some()
     || group.mask().is_some()
@@ -538,10 +546,22 @@ fn svg_group_is_directly_writable(group: &usvg::Group) -> bool {
   {
     return false;
   }
+  if group.opacity().get() != 1.0 {
+    *requires_transparency = true;
+    if group.abs_layer_bounding_box().is_none() {
+      return false;
+    }
+  }
   group.children().iter().all(|child| match child {
-    usvg::Node::Path(path) => svg_path_is_directly_writable(path),
-    usvg::Node::Text(text) => svg_group_is_directly_writable(text.flattened()),
-    usvg::Node::Group(group) => svg_group_is_directly_writable(group),
+    usvg::Node::Path(path) => {
+      *requires_transparency |= path.fill().is_some_and(|f| f.opacity().get() != 1.0)
+        || path.stroke().is_some_and(|s| s.opacity().get() != 1.0);
+      svg_path_is_directly_writable(path)
+    }
+    usvg::Node::Text(text) => {
+      svg_group_is_directly_writable(text.flattened(), requires_transparency)
+    }
+    usvg::Node::Group(group) => svg_group_is_directly_writable(group, requires_transparency),
     usvg::Node::Image(_) => false,
   })
 }
@@ -562,8 +582,7 @@ pub(super) fn write_svg_scene(
   scene: &PreparedSvg,
   context: &mut SvgWriteContext<'_>,
 ) -> Result<()> {
-  validate_tree_size(scene.tree(), "SVG image")?;
-  if !svg_scene_is_directly_writable(scene) {
+  if !scene.directly_writable(context.options) {
     return unsupported("SVG scene requiring raster compositing");
   }
   write_svg_group(content, scene.tree().root(), context)
@@ -574,10 +593,66 @@ fn write_svg_group(
   group: &usvg::Group,
   context: &mut SvgWriteContext<'_>,
 ) -> Result<()> {
+  let opacity = group.opacity().get();
+  if opacity == 1.0 {
+    return write_svg_children(content, group, context);
+  }
+  // Fold group opacity into a single paint operation when possible. With
+  // siblings or a fill and stroke, paint their overlaps at full strength
+  // inside an isolated form and apply the group opacity only to the result.
+  if let [usvg::Node::Path(path)] = group.children()
+    && (path.fill().is_none() || path.stroke().is_none())
+  {
+    return write_path(content, path, opacity, context.resources, context.refs);
+  }
+  let Some(rect) = group.abs_layer_bounding_box() else {
+    return unsupported("SVG transparency group without a frame");
+  };
+  let bounds = [rect.left(), rect.top(), rect.right(), rect.bottom()];
+  let (name, id) = context.forms.allocate(context.refs)?;
+  let mut layer = Content::with_settings(Settings { pretty: false });
+  let mut resources = PageResources::for_form(bounds, context.options);
+  write_svg_children(
+    &mut layer,
+    group,
+    &mut SvgWriteContext {
+      resources: &mut resources,
+      refs: context.refs,
+      forms: context.forms,
+      options: context.options,
+    },
+  )?;
+  context.forms.register(DirectForm {
+    id,
+    bounds,
+    matrix: None,
+    content: layer.finish().into_vec(),
+    resources,
+    compress: context.options.compress_content_streams,
+    isolated: true,
+  });
+  context.resources.register_x_object(&name, id);
+  content.save_state();
+  super::direct::set_alpha(
+    content,
+    context.resources,
+    context.refs,
+    None,
+    Some(opacity_byte(opacity)),
+  )?;
+  content.x_object(Name(&name)).restore_state();
+  Ok(())
+}
+
+fn write_svg_children(
+  content: &mut Content,
+  group: &usvg::Group,
+  context: &mut SvgWriteContext<'_>,
+) -> Result<()> {
   for child in group.children() {
     match child {
       usvg::Node::Path(path) => {
-        write_path(content, path, context.resources, context.refs)?;
+        write_path(content, path, 1.0, context.resources, context.refs)?;
       }
       usvg::Node::Text(text) => {
         write_svg_group(content, text.flattened(), context)?;
@@ -703,7 +778,7 @@ fn write_group(
   for child in group.children() {
     match child {
       usvg::Node::Path(path) => {
-        write_path(content, path, context.resources, context.refs)?;
+        write_path(content, path, 1.0, context.resources, context.refs)?;
       }
       usvg::Node::Text(text) => write_text(content, text, scene.tree(), context, None)?,
       usvg::Node::Group(child) => {
@@ -821,6 +896,7 @@ fn semantic_clip_path(clip: &usvg::ClipPath) -> Result<&TinyPath> {
 fn write_path(
   content: &mut Content,
   path: &usvg::Path,
+  group_opacity: f32,
   resources: &mut PageResources,
   refs: &mut RefAllocator,
 ) -> Result<()> {
@@ -882,8 +958,8 @@ fn write_path(
     content,
     resources,
     refs,
-    stroke.map(|stroke| opacity_byte(stroke.opacity().get())),
-    fill.map(|fill| opacity_byte(fill.opacity().get())),
+    stroke.map(|stroke| opacity_byte(group_opacity * stroke.opacity().get())),
+    fill.map(|fill| opacity_byte(group_opacity * fill.opacity().get())),
   )?;
   append_tiny_path(content, path.data())?;
   match (fill.map(usvg::Fill::rule), stroke) {

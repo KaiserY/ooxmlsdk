@@ -17,31 +17,7 @@ pub(super) fn transformed_line(
   angle: Option<f32>,
   transform: kurbo::Affine,
 ) -> Option<(common::Point, common::Point)> {
-  if !transform.determinant().is_finite() || transform.determinant().abs() < f64::EPSILON {
-    return None;
-  }
-  let (sin, cos) = f64::from(angle.unwrap_or_default()).to_radians().sin_cos();
-  let [a, b, c, d, _, _] = transform.inverse().as_coeffs();
-  // A scalar linear color field transforms by the inverse transpose.
-  let normal = kurbo::Vec2::new(a * cos + b * sin, c * cos + d * sin);
-  let magnitude = normal.hypot();
-  if magnitude <= f64::EPSILON {
-    return None;
-  }
-  let direction = normal / magnitude;
-  let [a, b, c, d, _, _] = transform.as_coeffs();
-  let span = (direction.dot(kurbo::Vec2::new(a, b)).abs()
-    + direction.dot(kurbo::Vec2::new(c, d)).abs())
-    * 0.5;
-  let center = transform * kurbo::Point::new(0.5, 0.5);
-  let point = |p: kurbo::Point| common::Point {
-    x: common::Pt(p.x as f32),
-    y: common::Pt(p.y as f32),
-  };
-  Some((
-    point(center - direction * span),
-    point(center + direction * span),
-  ))
+  drawingml_gradient::transformed_linear_line(angle, transform, true)
 }
 
 pub(super) fn resolve_radial_endpoints(

@@ -49,9 +49,47 @@ struct Contours {
   ends: Vec<usize>,
 }
 
+fn grid_fitted(scaler: &emfsdk::render::GdiOutlineScaler, glyph: u32) -> Option<Contours> {
+  let points = scaler.glyph_points(glyph)?;
+  if points.len() > MAX_POINTS {
+    return None;
+  }
+  let mut result = Contours::default();
+  result.points.reserve(points.len());
+  result.on_curve.reserve(points.len());
+  for (index, point) in points.enumerate() {
+    result.points.push(GridPoint {
+      x: i64::from(point.x),
+      y: i64::from(point.y),
+    });
+    result.on_curve.push(point.on_curve);
+    if point.end_of_contour {
+      result.ends.push(index);
+    }
+  }
+
+  Some(result)
+}
+
+pub(super) fn hinted_outline(
+  scaler: &emfsdk::render::GdiOutlineScaler,
+  glyph: u32,
+) -> Option<BezPath> {
+  let contours = grid_fitted(scaler, glyph)?;
+  Some(to_path(&contours, 1.0 / 64.0))
+}
+
+pub(super) fn bold_ppem(em: u16) -> u16 {
+  em - ((u32::from(em) * 20).saturating_sub(10) / 1000) as u16
+}
+
 /// Return font-unit coordinates so the consumer retains its existing em,
 /// advance and placement owners. Only static TrueType outlines are admitted.
-pub(super) fn synthetic_bold(font: &FontRef<'_>, glyph: GlyphId) -> Option<BezPath> {
+pub(super) fn synthetic_bold(
+  font: &FontRef<'_>,
+  glyph: GlyphId,
+  hinted: Option<&emfsdk::render::GdiOutlineScaler>,
+) -> Option<BezPath> {
   if font.fvar().is_ok() {
     return None;
   }
@@ -64,18 +102,27 @@ pub(super) fn synthetic_bold(font: &FontRef<'_>, glyph: GlyphId) -> Option<BezPa
   // Native font-driver transformation: remove the vertical bold increment
   // from the requested em, and expand by (increment + 1, increment). The
   // path branch keeps fractional half-strengths, unlike its bitmap branch.
-  let strength = (DESIGN_EM * 20 - 10) / 1000;
-  let mut contours = load(&loca, &glyf, glyph, DESIGN_EM - strength, units, 0)?;
+  let em = if hinted.is_some() { units } else { DESIGN_EM };
+  let ppem = i64::from(bold_ppem(em as u16));
+  let strength = em - ppem;
+  let mut contours = if let Some(scaler) = hinted {
+    grid_fitted(scaler, glyph.to_u32())?
+  } else {
+    load(&loca, &glyf, glyph, ppem, units, 0)?
+  };
   let half = GridPoint {
     x: (strength + 1) * 32,
     y: strength * 32,
   };
+  // Grid-fitted GDI splits an odd vertical increment into whole pixels.
+  // The extra dot goes below the baseline, including on acute joins.
+  let offset = if hinted.is_some() { half.y % 64 } else { 0 };
   let mut start = 0;
   for &end in &contours.ends {
-    embolden(&mut contours.points[start..=end], half);
+    embolden(&mut contours.points[start..=end], half, offset);
     start = end + 1;
   }
-  Some(to_path(&contours, units as f64 / (DESIGN_EM * 64) as f64))
+  Some(to_path(&contours, units as f64 / (em * 64) as f64))
 }
 
 fn load(
@@ -243,7 +290,18 @@ fn normal_offset(edge: GridPoint, half: GridPoint) -> GridPoint {
   }
 }
 
-fn embolden(points: &mut [GridPoint], half: GridPoint) {
+fn embolden(points: &mut [GridPoint], half: GridPoint, offset: i64) {
+  let upper = half.y - offset;
+  let lower = half.y + offset;
+  let normal = |edge: GridPoint| {
+    normal_offset(
+      edge,
+      GridPoint {
+        x: half.x,
+        y: if edge.x > 0 { upper } else { lower },
+      },
+    )
+  };
   if points.len() < 3 {
     return;
   }
@@ -266,8 +324,8 @@ fn embolden(points: &mut [GridPoint], half: GridPoint) {
     let before = original[distinct[(index + distinct.len() - 1) % distinct.len()]];
     let point = original[at];
     let after = original[distinct[(index + 1) % distinct.len()]];
-    let first = normal_offset(point.sub(before), half);
-    let second = normal_offset(after.sub(point), half);
+    let first = normal(point.sub(before));
+    let second = normal(after.sub(point));
     let shifted = if first == second {
       point.add(first)
     } else {
@@ -281,7 +339,11 @@ fn embolden(points: &mut [GridPoint], half: GridPoint) {
     let delta = shifted.sub(point);
     let output = point.add(GridPoint {
       x: delta.x.clamp(-half.x, half.x) + half.x,
-      y: delta.y.clamp(-half.y, half.y) + half.y,
+      y: if delta.y > upper {
+        2 * lower
+      } else {
+        (delta.y + lower).max(0)
+      },
     });
     let end = distinct
       .get(index + 1)
@@ -433,7 +495,7 @@ mod tests {
   fn gdi_synthetic_bold_keeps_duplicate_contours_linear_and_bounded() {
     let half = GridPoint { x: 1312, y: 1280 };
     let mut degenerate = vec![GridPoint::default(); MAX_POINTS];
-    embolden(&mut degenerate, half);
+    embolden(&mut degenerate, half, 0);
     assert!(
       degenerate
         .iter()
@@ -446,7 +508,7 @@ mod tests {
       GridPoint { x: 0, y: 0 },
     ];
     let mut points = original;
-    embolden(&mut points, half);
+    embolden(&mut points, half, 0);
     assert_eq!(points[0], points[3]);
     for (before, after) in original.into_iter().zip(points) {
       assert!((0..=half.x * 2).contains(&(after.x - before.x)));

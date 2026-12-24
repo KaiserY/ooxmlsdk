@@ -937,7 +937,7 @@ impl GdiSyntheticBoldOutlines {
       .entry((face.cache_key(), glyph))
       .or_insert_with(|| {
         let font = FontRef::from_index(face.data.as_ref(), face.index).ok()?;
-        gdi_outline::synthetic_bold(&font, GlyphId::new(glyph))
+        gdi_outline::synthetic_bold(&font, GlyphId::new(glyph), None)
       })
       .as_ref()
   }
@@ -954,6 +954,7 @@ pub struct TextMetrics {
   gdi_hinting_instances: GdiHintingInstanceCache,
   word_natural_instances: WordNaturalMetricCache,
   gdi_bold_outlines: GdiSyntheticBoldOutlines,
+  gdi_design_bold_outlines: GdiSyntheticBoldOutlines,
   excel_cell_digit_widths: HashMap<usize, Option<f32>>,
   auxiliary_font_coverages: HashMap<&'static str, Option<Arc<ooxmlsdk_fonts::FontCoverage>>>,
   last_measure_style: Option<usize>,
@@ -961,6 +962,8 @@ pub struct TextMetrics {
 
 #[derive(Default)]
 struct GdiHintingInstanceCache {
+  natural_symmetric: HashMap<(FontFaceCacheKey, u32), Option<emfsdk::render::GdiOutlineScaler>>,
+  design_bold: HashMap<FontFaceCacheKey, Option<emfsdk::render::GdiOutlineScaler>>,
   instances: HashMap<GdiHintingInstanceKey, HintingInstance>,
   glyph_advances: HashMap<(GdiHintingInstanceKey, u32), (f32, f32)>,
 }
@@ -1819,6 +1822,53 @@ impl TextMetrics {
     self.gdi_bold_outlines.get(face, glyph)
   }
 
+  pub(crate) fn natural_symmetric_outline(
+    &mut self,
+    face: &FontFaceData,
+    glyph: u32,
+    ppem: f32,
+  ) -> Option<kurbo::BezPath> {
+    if face.synthetic_bold || face.synthetic_italic {
+      return None;
+    }
+    let scaler = self
+      .gdi_hinting_instances
+      .natural_symmetric
+      .entry((face.cache_key(), ppem.to_bits()))
+      .or_insert_with(|| {
+        emfsdk::render::GdiOutlineScaler::natural_symmetric(face.data.clone(), face.index, ppem)
+      })
+      .as_ref()?;
+    gdi_outline::hinted_outline(scaler, glyph)
+  }
+
+  pub(crate) fn gdi_design_bold_outline(
+    &mut self,
+    face: &FontFaceData,
+    font: &FontRef<'_>,
+    glyph: u32,
+  ) -> Option<&kurbo::BezPath> {
+    if !face.synthetic_bold {
+      return None;
+    }
+    self
+      .gdi_design_bold_outlines
+      .glyphs
+      .entry((face.cache_key(), glyph))
+      .or_insert_with(|| {
+        let ppem = gdi_outline::bold_ppem(font.head().ok()?.units_per_em());
+        let instance = self
+          .gdi_hinting_instances
+          .design_bold
+          .entry(face.cache_key())
+          .or_insert_with(|| {
+            emfsdk::render::GdiOutlineScaler::monochrome(face.data.clone(), face.index, ppem)
+          });
+        gdi_outline::synthetic_bold(font, GlyphId::new(glyph), instance.as_ref())
+      })
+      .as_ref()
+  }
+
   pub(crate) fn gdi_design_outline_hinting(
     &mut self,
     face: &FontFaceData,
@@ -1877,6 +1927,22 @@ impl TextMetrics {
       .into_iter()
       .collect::<Option<Vec<_>>>()
       .map(Arc::from)
+  }
+
+  /// A linked East Asian face supplies line and effect metrics as well
+  /// as glyphs when PowerPoint cannot resolve a theme font.
+  pub(crate) fn powerpoint_linked_family(
+    &mut self,
+    text: &str,
+    style: &crate::model::TextStyle,
+  ) -> Option<Arc<str>> {
+    let runs = self.fonts.shape_text_runs(text, style)?;
+    let first = runs.first()?;
+    let family = first.diagnostics.fallback_runs.first()?.family.as_deref()?;
+    runs
+      .iter()
+      .all(|run| run.font_id == first.font_id)
+      .then(|| Arc::from(family))
   }
 
   pub(crate) fn same_powerpoint_paint_font(
@@ -2047,7 +2113,8 @@ impl TextMetrics {
       return None;
     }
     let face = FontRef::from_index(&font.data, font.index).ok()?;
-    let units = f32::from(face.head().ok()?.units_per_em());
+    let head = face.head().ok()?;
+    let units = f32::from(head.units_per_em());
     let metrics = face.glyph_metrics(Size::unscaled(), LocationRef::default());
     let nominal = style
       .drawingml_nominal_font_size_pt
@@ -2057,6 +2124,13 @@ impl TextMetrics {
     // a 1/200 pt grid in the PowerPoint text range.
     const STEPS_PER_DOT: i64 = 24;
     const PRINTER_DOT: f32 = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+    // At word starts and when checking synthesized bold widths, an exact
+    // 1023.5 printer dots rounds down and 1024.5 up. The threshold follows
+    // the master line advance, independent of the text box position.
+    let master_dot = |steps: i64| {
+      let below_1024_dots = i64::from(steps < 1024 * STEPS_PER_DOT);
+      (steps + STEPS_PER_DOT / 2 - below_1024_dots).div_euclid(STEPS_PER_DOT)
+    };
     let nearest_dot = |steps: i64| (steps + STEPS_PER_DOT / 2).div_euclid(STEPS_PER_DOT);
     let tracking_steps = (tracking * POWERPOINT_TEXT_STEPS_PER_POINT).round() as i64;
     // Ordinary printed text rounds signed half dots away from zero.
@@ -2074,11 +2148,14 @@ impl TextMetrics {
     };
     let normal_widths = device_widths(style.font_size_pt);
     let caps_widths = small_caps_em.and_then(|(_, printer_em)| device_widths(printer_em));
-    // Without an LTSH linear threshold, TrueType passes through the
-    // rasterizer's 26.6 advance before GDI rounds to printer dots. Linear
-    // advances (e.g. Arial) round directly from the design width.
-    let fixed_advance =
-      face.table_data(Tag::new(b"LTSH")).is_none() && face.table_data(Tag::new(b"glyf")).is_some();
+    // Without LTSH, GDI uses a 26.6 cell only when instructions can
+    // change the advance (head bit 4). Otherwise it rounds directly
+    // from design units, e.g. Curlz MT 'E' at 217 ppem is 115 dots.
+    let fixed_advance = head
+      .flags()
+      .contains(skrifa::raw::tables::head::Flags::INSTRUCTIONS_MAY_ALTER_ADVANCE_WIDTH)
+      && face.table_data(Tag::new(b"LTSH")).is_none()
+      && face.table_data(Tag::new(b"glyf")).is_some();
     let mut cells = text
       .char_indices()
       .zip(&shaped.glyphs)
@@ -2181,29 +2258,26 @@ impl TextMetrics {
       let (dots, steps, offset_pt, character) = cell?;
       master_cursor += steps;
       let mut next = printer_cursor + dots;
-      if character == ' ' {
-        // Native word starts round an exact 1023.5 printer dots down and
-        // 1024.5 up. The boundary is the accumulated line advance, including
-        // kerning, regardless of the absolute position of the text box.
-        let below_1024_dots = i64::from(master_cursor < 1024 * STEPS_PER_DOT);
-        next = (master_cursor + STEPS_PER_DOT / 2 - below_1024_dots).div_euclid(STEPS_PER_DOT);
+      if matches!(character, ' ' | '\u{a0}') {
+        next = master_dot(master_cursor);
       } else {
         // On long words PowerPoint corrects one dot at a time. It pulls the
         // current boundary back once it leads by four rounded dots. It adds a
         // dot before the next cell if that cell would finish six dots behind.
         let drift = next * STEPS_PER_DOT - master_cursor;
-        let following_drift = cells
+        let (next_dots, next_steps) = cells
           .peek()
           .copied()
           .flatten()
-          .map_or(0, |(next_dots, next_steps, _, _)| {
-            next_dots * STEPS_PER_DOT - next_steps
-          });
+          .map_or((0, 0), |(d, s, _, _)| (d, s));
+        let following_drift = next_dots * STEPS_PER_DOT - next_steps;
         let leading_dots = if font.synthetic_bold {
-          // GDI adds a dot to each synthesized bold cell. PowerPoint can
-          // remove two dots when that width and the accumulated rounding
-          // put the boundary five dots ahead of the master advances.
-          (nearest_dot(drift) - 3).max(0)
+          // Each synthesized glyph gains a printer dot. Limit the lead to
+          // three dots and take one off this boundary early if the next
+          // glyph would put the recorder five dots ahead of the master.
+          let lead = next - master_dot(master_cursor);
+          let following_lead = next + next_dots - master_dot(master_cursor + next_steps);
+          (lead - 3).max(i64::from(following_lead >= 5))
         } else {
           i64::from(drift > 3 * STEPS_PER_DOT + STEPS_PER_DOT / 2)
         };
@@ -5238,6 +5312,32 @@ mod tests {
       .powerpoint_text_paint_advances_pt("Th", 0, &style, &mut Default::default())
       .unwrap();
     assert_eq!(&*paint.advances_pt, &[205.0 * 0.12, 214.0 * 0.12]);
+  }
+
+  #[test]
+  fn powerpoint_simulated_bold_corrects_the_boundary_before_the_next_cell() {
+    let mut metrics = TextMetrics::new();
+    let style = crate::model::TextStyle {
+      font_family: Some(Arc::from("Lucida Sans Unicode")),
+      font_size_pt: 48.0,
+      bold: true,
+      ..Default::default()
+    };
+    // PowerPoint's flat vector export places the following i glyphs at
+    // these origins. The last two reach a 4.5-dot lead on either side
+    // of the master grid's half-dot rounding threshold.
+    for (text, index, dots) in [
+      ("Brainstorming", 3, 617),
+      ("Brainstorming", 10, 2119),
+      ("Session", 4, 849),
+      ("WWiaio", 4, 1025),
+    ] {
+      let paint = metrics
+        .powerpoint_text_paint_advances_pt(text, 0, &style, &mut Default::default())
+        .unwrap();
+      let advance = paint.advances_pt[..index].iter().sum::<f32>();
+      assert_eq!((advance / 0.12).round() as i32, dots, "{text}[{index}]");
+    }
   }
 
   #[test]

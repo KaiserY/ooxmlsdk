@@ -720,19 +720,24 @@ pub(crate) fn word_picture_shadow_path_bounds(
 pub(crate) fn simple_outer_shadow_translation(
   container: &ImageEffectContainer,
 ) -> Option<SimpleOuterShadowTranslation> {
-  let [
-    ImageEffect::OuterShadow {
-      blur_radius_px,
-      distance_px,
-      distance_length_scale,
-      bounds_radius_scale,
-      bounds_radius_offset_px,
-      color,
-      direction_degrees,
-      transform,
-      ..
-    },
-  ] = container.effects.as_slice()
+  let [effect] = container.effects.as_slice() else {
+    return None;
+  };
+  outer_shadow_translation(effect)
+}
+
+fn outer_shadow_translation(effect: &ImageEffect) -> Option<SimpleOuterShadowTranslation> {
+  let ImageEffect::OuterShadow {
+    blur_radius_px,
+    distance_px,
+    distance_length_scale,
+    bounds_radius_scale,
+    bounds_radius_offset_px,
+    color,
+    direction_degrees,
+    transform,
+    ..
+  } = effect
   else {
     return None;
   };
@@ -1803,29 +1808,15 @@ pub(crate) fn split_wordprocessing_shadow_of_glow_dpi_stages(
   ))
 }
 
-/// Borrows the completed input and terminal range of a generated WPS
-/// shadow-of-glow branch. This describes output geometry only: it does not
-/// prescribe an intermediate bitmap or change the evaluator's source DPI.
-pub(crate) fn word_shape_shadow_of_glow_source_and_blur_radius(
+/// A generated WPS shadow of a glow can place its caster directly on the
+/// shadow grid when the terminal transform is a translation.
+pub(crate) fn word_shape_shadow_of_glow(
   container: &ImageEffectContainer,
-) -> Option<(&ImageEffectContainer, f32)> {
+) -> Option<(&ImageEffectContainer, SimpleOuterShadowTranslation)> {
   let [ImageEffect::Container(branch)] = container.effects.as_slice() else {
     return None;
   };
-  let [
-    ImageEffect::Container(source),
-    ImageEffect::OuterShadow {
-      blur_radius_px,
-      bounds_radius_scale,
-      bounds_radius_offset_px,
-      distance_px,
-      distance_length_scale,
-      direction_degrees,
-      transform,
-      ..
-    },
-  ] = branch.effects.as_slice()
-  else {
+  let [ImageEffect::Container(source), shadow] = branch.effects.as_slice() else {
     return None;
   };
   if container.kind != ImageEffectContainerKind::Sibling
@@ -1835,19 +1826,25 @@ pub(crate) fn word_shape_shadow_of_glow_source_and_blur_radius(
       source.effects.as_slice(),
       [ImageEffect::Glow { .. }, ImageEffect::Identity]
     )
-    || transform.scale_x != 1.0
-    || transform.scale_y != 1.0
-    || transform.skew_x != 0.0
-    || transform.skew_y != 0.0
-    || transform.shift_x_px != 0.0
-    || transform.shift_y_px != 0.0
-    || !(distance_px * distance_length_scale).is_finite()
-    || !direction_degrees.is_finite()
   {
     return None;
   }
-  let radius = blur_radius_px.mul_add(*bounds_radius_scale, *bounds_radius_offset_px);
-  (radius.is_finite() && radius > f32::EPSILON).then_some((source, radius))
+  let translation = outer_shadow_translation(shadow)?;
+  (translation.blur_radius_px > f32::EPSILON).then_some((source, translation))
+}
+
+/// Consume the pretranslated WPS primitive and its independent aliased mask.
+/// The generated graph was validated by word_shape_shadow_of_glow.
+pub(crate) fn bind_word_shape_shadow_caster(container: &mut ImageEffectContainer) {
+  if let [ImageEffect::Container(branch)] = container.effects.as_mut_slice()
+    && let [
+      ImageEffect::Container(source),
+      ImageEffect::OuterShadow { distance_px, .. },
+    ] = branch.effects.as_mut_slice()
+  {
+    *distance_px = 0.0;
+    bind_wordprocessing_glow_mask(source);
+  }
 }
 
 /// Extracts the generated W14 outer-shadow branch and replaces every copy of
@@ -7190,7 +7187,7 @@ pub(crate) fn standalone_soft_edge_radius(effects: &ImageEffectContainer) -> Opt
   }
 }
 
-fn apply_soft_edge_on_raster(
+pub(super) fn apply_soft_edge_on_raster(
   image: &mut image::RgbaImage,
   radius_px: f32,
   scale: EffectRasterScale,
@@ -7338,7 +7335,7 @@ fn bilinear_sample(source: &image::RgbaImage, x: f32, y: f32) -> image::Rgba<u8>
   image::Rgba(output)
 }
 
-fn bilinear_sample_gray(source: &image::GrayImage, x: f32, y: f32) -> image::Luma<u8> {
+pub(super) fn bilinear_sample_gray(source: &image::GrayImage, x: f32, y: f32) -> image::Luma<u8> {
   if x < -0.5 || y < -0.5 || x > source.width() as f32 - 0.5 || y > source.height() as f32 - 0.5 {
     return image::Luma([0]);
   }
@@ -7447,6 +7444,22 @@ fn alpha_outset_mask(
   radius_y_px: f32,
   positive: bool,
 ) -> image::GrayImage {
+  let mut output = alpha_outset_blur(source, radius_x_px, radius_y_px);
+  for alpha in output.as_mut() {
+    *alpha = u8::from(if positive {
+      *alpha > 0
+    } else {
+      *alpha == u8::MAX
+    }) * u8::MAX;
+  }
+  output
+}
+
+pub(super) fn alpha_outset_blur(
+  source: &image::GrayImage,
+  radius_x_px: f32,
+  radius_y_px: f32,
+) -> image::GrayImage {
   let mut output = image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
     image::Luma([u8::from(source.get_pixel(x, y).0[0] > 0) * u8::MAX])
   });
@@ -7456,20 +7469,19 @@ fn alpha_outset_mask(
   // positive/negative K1-K8 calibration and blind K9-K16 holdouts agree on
   // three ascending horizontal boxes followed by three ascending vertical
   // boxes, with byte rounding after every pass.
-  for radius in alpha_outset_box_radii(radius_x) {
+  for radius in alpha_outset_box_radii(radius_x)
+    .into_iter()
+    .filter(|&r| r != 0)
+  {
     output = rounded_box_blur_axis(&output, radius, true);
   }
-  for radius in alpha_outset_box_radii(radius_y) {
+  for radius in alpha_outset_box_radii(radius_y)
+    .into_iter()
+    .filter(|&r| r != 0)
+  {
     output = rounded_box_blur_axis(&output, radius, false);
   }
-  image::GrayImage::from_fn(source.width(), source.height(), |x, y| {
-    let alpha = output.get_pixel(x, y).0[0];
-    image::Luma([u8::from(if positive {
-      alpha > 0
-    } else {
-      alpha == u8::MAX
-    }) * u8::MAX])
-  })
+  output
 }
 
 fn fractional_alpha_outset_mask(source: &image::GrayImage, x: f32, y: f32) -> image::GrayImage {

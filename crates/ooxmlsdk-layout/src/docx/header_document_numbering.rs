@@ -6,8 +6,8 @@
 //! paragraph, and that the main document and ordinary notes remain separate.
 
 use super::{
-  Block, InlineItem, NumberingCatalog, NumberingCounterState, NumberingFormatMergeContext,
-  NumberingReference, ParagraphFormat, StylesCatalog, TextStyle, layout, properties, w,
+  Block, InlineItem, NumberingCatalog, NumberingFormatMergeContext, NumberingReference,
+  ParagraphFormat, StylesCatalog, TextStyle, layout, properties, w,
 };
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub(super) struct HeaderDocumentNumbering {
 pub(super) struct RepeatingStoryImport<'a> {
   pub styles: &'a StylesCatalog,
   pub numbering: &'a mut HeaderDocumentNumbering,
-  pub own_later_section: bool,
+  pub initial_section: bool,
   pub vml_shape_types: &'a mut Vec<super::v::Shapetype>,
 }
 
@@ -91,19 +91,26 @@ impl HeaderDocumentNumbering {
   pub fn finish_repeating_story(
     &mut self,
     blocks: &mut [Block],
-    before: NumberingCounterState,
     styles: &StylesCatalog,
-    own_later_section: bool,
+    initial_section: bool,
   ) {
-    let active = match blocks {
-      [] => false,
-      [block @ Block::Paragraph(_)]
-        if !layout::block_has_visible_body_content(block)
-          && !matches!(&*block, Block::Paragraph(p) if p.inlines.iter().any(|inline| matches!(inline, InlineItem::Text(run) if !run.text.is_empty()))) =>
-      {
-        let Block::Paragraph(paragraph) = block else {
-          unreachable!()
-        };
+    if blocks.is_empty() {
+      return;
+    }
+    // Word's direct export retains the first section's stored empty paragraphs.
+    // Switching views can remove those references before the export, changing
+    // both the line frame and the numbering of subsequent stories.
+    if let [block] = blocks
+      && !layout::block_has_visible_body_content(block)
+      && let Block::Paragraph(paragraph) = block
+      && !paragraph
+        .inlines
+        .iter()
+        .any(|inline| matches!(inline, InlineItem::Text(run) if !run.text.is_empty()))
+    {
+      if initial_section {
+        paragraph.format.reserves_empty_story_line = true;
+      } else {
         let style_id = paragraph.format.style_id.as_deref();
         let inherited_reference = styles
           .paragraph_numbering_reference(style_id)
@@ -137,17 +144,11 @@ impl HeaderDocumentNumbering {
           paragraph.format.reserves_empty_story_line
         };
         paragraph.format.reserves_empty_story_line = different_numbering || different_layout;
-        own_later_section || paragraph.format.reserves_empty_story_line
       }
-      _ => true,
-    };
-    if active {
-      self.advance_guard(styles);
-    } else {
-      // A style-owned empty placeholder is not stored as a physical story.
-      // It consumes neither its apparent paragraph number nor a guard.
-      self.catalog.restore_counter_state(before);
     }
+    // Only a successfully imported part owns a guard. Inherited slots
+    // reuse their blocks without advancing this subdocument's counters.
+    self.advance_guard(styles);
   }
 }
 
@@ -257,44 +258,48 @@ mod tests {
   }
 
   #[test]
-  fn empty_repeating_story_uses_resolved_list_layout_and_own_section() {
+  fn stored_empty_story_counts_its_paragraph_and_guard() {
     let styles = styles(4);
-    for (properties, content, later, expected) in [
-      ("", "", false, "ix "),
-      (r#"<w:ind w:left="227" w:hanging="227"/>"#, "", false, "ix "),
-      (r#"<w:ind w:left="240" w:hanging="227"/>"#, "", false, "xi "),
-      (
-        r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#,
-        "",
-        false,
-        "x ",
-      ),
-      (
-        "",
-        r#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#,
-        false,
-        "xi ",
-      ),
-      ("", "", true, "xi "),
+    let matching = r#"<w:ind w:left="227" w:hanging="227"/>"#;
+    let changed = r#"<w:ind w:left="240" w:hanging="227"/>"#;
+    let cancelled = r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#;
+    let space = r#"<w:r><w:t xml:space="preserve"> </w:t></w:r>"#;
+    for (properties, content, initial, reserved, expected) in [
+      ("", "", true, true, "xi "),
+      (matching, "", true, true, "xi "),
+      (changed, "", true, true, "xi "),
+      (cancelled, "", true, true, "x "),
+      ("", space, true, false, "xi "),
+      ("", "", false, false, "xi "),
+      (matching, "", false, false, "xi "),
+      (changed, "", false, true, "xi "),
     ] {
       let mut stream = HeaderDocumentNumbering::new(&styles);
       stream.recovered_note_separators(&styles);
       stream.recovered_note_separators(&styles);
-      let before = stream.catalog.counter_state();
       let mut blocks = vec![Block::paragraph(paragraph(
         &mut stream.catalog,
         &styles,
         properties,
         content,
       ))];
-      stream.finish_repeating_story(&mut blocks, before, &styles, later);
+      stream.finish_repeating_story(&mut blocks, &styles, initial);
+      let [Block::Paragraph(p)] = blocks.as_slice() else {
+        unreachable!()
+      };
+      if content.is_empty() {
+        assert_eq!(
+          p.format.reserves_empty_story_line, reserved,
+          "{properties} {initial}"
+        );
+      }
+      let next = paragraph(&mut stream.catalog, &styles, "", "");
       assert_eq!(
-        paragraph(&mut stream.catalog, &styles, "", "")
-          .list_label
-          .as_deref(),
+        next.list_label.as_deref(),
         Some(expected),
-        "{properties} {content} {later}"
+        "{properties} {content} {initial}"
       );
+      assert!(next.format.list_label_space_suffix);
     }
   }
 }

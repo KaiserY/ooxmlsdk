@@ -2,9 +2,11 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct FlatShapeStory {
+pub(super) struct FixedShapeStory {
   pub bottom_pt: f32,
   pub last_paragraph: bool,
+  pub source_frame: bool,
+  pub grouped_extent: Option<[f64; 2]>,
 }
 
 pub(super) struct Placement {
@@ -217,8 +219,13 @@ fn bind_text_metrics(
       // the enclosing paragraph. Its host retains the native paint origin.
       continue;
     }
+    let frame_width = flow
+      .fixed_shape_story
+      .and_then(|story| story.grouped_extent.map(|[width, _]| width))
+      .filter(|_| !text.style.wordprocessing_flat_text_scene)
+      .unwrap_or(placement.frame_width_pt);
     text.wordprocessing_line_metrics = Some(line.paint_metrics(
-      placement.frame_width_pt,
+      frame_width,
       f64::from(flow.content_left_pt) - f64::from(text.x_pt),
       bottom - text.y_pt,
     ));
@@ -302,11 +309,10 @@ pub(super) fn bind(
   placement: Placement,
   text_metrics: &mut TextMetrics,
 ) {
-  let placement = if flow.text_segmentation == TextSegmentation::Body {
+  let placement = if flow.text_segmentation.uses_paragraph_line_metrics() {
     placement
   } else {
-    // Body BRC controls establish this owner; other stories retain their
-    // independent cursor/border contracts.
+    // Tables, drawing text and notes retain their own border geometry.
     Placement {
       border_before: 0.0,
       border_after: 0.0,
@@ -328,7 +334,24 @@ pub(super) fn bind(
   side_ruby::materialize(items, flow, text_metrics);
 }
 
-pub(super) fn realize_flat_shape_line(
+fn projected_scene_run(text: &TextItem, group: bool) -> bool {
+  use common::drawingml_3d;
+  drawingml_3d::resolve_static_3d_style(
+    text.style.drawingml_text_static3d.as_ref(),
+    text.style.wordprocessing_text_3d_parts.as_ref(),
+  )
+  .is_some_and(|style| {
+    let camera = drawingml_3d::camera_projection(&style.scene, text.style.rotation_deg);
+    drawingml_3d::wordprocessing_text_shape_has_effective_3d_geometry(&style.shape)
+      && if group {
+        !camera.parallel && camera.has_independent_horizontal_axis()
+      } else {
+        drawingml_3d::projection_preserves_source_plane_coverage(camera)
+      }
+  })
+}
+
+pub(super) fn realize_shape_scene_line(
   items: &mut [PageItem],
   host: WordprocessingTextEffectHost,
   text_metrics: &mut TextMetrics,
@@ -344,11 +367,27 @@ pub(super) fn realize_flat_shape_line(
   };
   if !items.iter().all(|item| {
     matches!(item, PageItem::Text(text)
-      if text.style.wordprocessing_flat_text_scene
+      if text.style.wordprocessing_flat_text_scene == first.style.wordprocessing_flat_text_scene
         && text.wordprocessing_line_metrics.is_some()
         && text.wordprocessing_effect_host.is_none()
         && !text.origin_is_baseline)
   }) {
+    return;
+  }
+  // The mesh consumes these cells after projection setup. Its effect source
+  // still needs the logical line top, so only commit horizontal advances here.
+  if !first.style.wordprocessing_flat_text_scene {
+    if (host.scene_source_frame.is_some() || host.fixed_group_text)
+      && projected_scene_run(first, host.fixed_group_text)
+    {
+      realize_wordprocessing_shape_line_character_cells_at_origin(
+        items,
+        first.x_pt,
+        None,
+        WordCharacterCellMode::Tracked,
+        text_metrics,
+      );
+    }
     return;
   }
   // GDI retains one local path while the containing drawing moves. Convert
@@ -379,7 +418,7 @@ pub(super) fn realize_flat_shape_line(
   realize_wordprocessing_shape_line_character_cells_at_origin(
     items,
     origin,
-    baseline,
+    Some(baseline),
     WordCharacterCellMode::Tracked,
     text_metrics,
   );
@@ -457,7 +496,7 @@ fn bind_line(
     )
   });
   let exact_line = matches!(paragraph.format.line_height_rule, LineHeightRule::Exact)
-    && (flow.text_segmentation == TextSegmentation::Body || resolved_cell)
+    && (flow.text_segmentation.uses_paragraph_line_metrics() || resolved_cell)
     && (paragraph.list_label_image.is_none() || exact_picture.is_some())
     && paragraph.format.vertical_text_flow.is_none()
     && !paragraph.format.bidi
@@ -474,7 +513,8 @@ fn bind_line(
           || !matches!(text.style.line_vertical_alignment,
             common::LineVerticalAlignment::Auto | common::LineVerticalAlignment::Baseline))
     });
-  // Ordinary body numbers share the completed text line's baseline. Their
+  // Text numbers in both body and repeating stories share the line's
+  // printer frame and baseline. The frame must survive centering. Their
   // ascent reserve is independent of proportional spacing; their descent
   // never replaces the body's. Native cell controls retain that same ascent
   // reserve, but their cursor already includes the provisional body ascent.
@@ -497,7 +537,7 @@ fn bind_line(
     && grid_numbering_uses_body_descent(paragraph, flow))
     || picture_grid_pitch.is_some();
   let numbered_text = matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
-    && (flow.text_segmentation == TextSegmentation::Body
+    && (flow.text_segmentation.uses_paragraph_line_metrics()
       || (resolved_cell
         && placement
           .text_extents
@@ -507,7 +547,7 @@ fn bind_line(
     && (!paragraph.format.office_recovered_line_height || grid_numbering)
     && paragraph.format.vertical_text_flow.is_none()
     && (placement.text_extents.has_text || placement.text_extents.has_blank_line_metrics)
-    && !numbering_body_has_cjk_text(paragraph);
+    && !paragraph_has_cjk_text(paragraph);
   // Picture numbering uses the body font's baseline for automatic and
   // minimum lines. A larger bitmap reserves ascent; proportional leading is
   // below that union. Native independent run/mark/font controls establish
@@ -552,11 +592,10 @@ fn bind_line(
       }
       _ => true,
     });
-  // A fixed WPS body which excludes text from its scene still submits one
-  // completed flat line to Line Services. Its active W14 properties do not
-  // make each run a separate baseline owner. The shape formatter supplies
-  // this provenance only for its untransformed, top-aligned source frame.
-  let flat_shape_line = flow.flat_shape_story.is_some()
+  // Fixed WPS stories submit a completed line to the printer. The
+  // projected glyphs in a physical scene also need its alignment and
+  // baseline before their individual outlines are built.
+  let hosted_shape_line = flow.fixed_shape_story.is_some()
     && paragraph.format.wordprocessing_shape_story
     && matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
     && paragraph.format.vertical_text_flow.is_none()
@@ -566,7 +605,11 @@ fn bind_line(
     && placement.text_extents.has_text
     && items.iter().all(|item| match item {
       PageItem::Text(text) => {
-        text.style.wordprocessing_flat_text_scene
+        (text.style.wordprocessing_flat_text_scene
+          || (flow.fixed_shape_story.is_some_and(|story| {
+            (story.source_frame || story.grouped_extent.is_some())
+              && projected_scene_run(text, story.grouped_extent.is_some())
+          })))
           && text.style.use_windows_font_metrics
           && text.style.rotation_deg == 0.0
           && text.style.baseline_shift_pt == 0.0
@@ -592,7 +635,7 @@ fn bind_line(
       }
       _ => false,
     });
-  let text_owned = if flat_shape_line {
+  let text_owned = if hosted_shape_line {
     true
   } else if minimum || numbered_text || picture_body || exact_line {
     (paragraph.list_label_image.is_none() || picture_body || exact_line)
@@ -617,14 +660,14 @@ fn bind_line(
   };
   if (!matches!(paragraph.format.line_height_rule, LineHeightRule::Auto | LineHeightRule::AtLeast)
     && !exact_line)
-    || (paragraph.format.wordprocessing_shape_story && !flat_shape_line)
+    || (paragraph.format.wordprocessing_shape_story && !hosted_shape_line)
     || paragraph.format.word_text_frame_story
     // Shape text borrows TableCell segmentation and ancestor cell bounds.
     // Its own text-frame formatter owns the baseline; bounds alone do not
     // establish the ordinary table's already-resolved-baseline contract.
     || (flow.text_segmentation == TextSegmentation::TableCell
       && (!flow.horizontal_table_cell || flow.table_cell_cursor_is_line_top)
-      && !flat_shape_line)
+      && !hosted_shape_line)
     // Inline shapes may flatten their own text story directly into these
     // items. Their host paragraph must not replace that story's baseline.
     || !text_owned
@@ -640,7 +683,7 @@ fn bind_line(
       .iter()
       .any(|item| inline_alignment_image(item).is_some())
     // Hosted and transformed effects still have a separate surface owner.
-    || (!flat_effect_line && !flat_shape_line && items.iter().any(|item| {
+    || (!flat_effect_line && !hosted_shape_line && items.iter().any(|item| {
       matches!(item, PageItem::Text(text)
         if text.style.text_glow.is_some()
           || text.style.text_shadow.is_some()
@@ -696,7 +739,7 @@ fn bind_line(
       _ => false,
     });
   let metrics = if flat_effect_line
-    || flat_shape_line
+    || hosted_shape_line
     || top_aligned_text
     || placement.text_extents.has_non_text_extents
   {
@@ -860,11 +903,14 @@ fn bind_line(
     before: placement.before + leading_above,
     after: placement.after + leading_below,
   };
-  if flat_shape_line && let Some(frame_bottom) = placement.closing_shape_bottom_pt {
+  if hosted_shape_line && let Some(frame_bottom) = placement.closing_shape_bottom_pt {
     // Native WPS metric inputs close the last line at the text-frame bottom
     // by enlarging its trailing space. Overflow keeps the ordinary line box.
     // The independently rounded complete height can change residue assigned
     // to ascent/descent; snapping an isolated run cannot recover that result.
+    let frame_bottom = flow.fixed_shape_story.and_then(|story|story.grouped_extent)
+      .filter(|_| matches!(items.first(),Some(PageItem::Text(text)) if !text.style.wordprocessing_flat_text_scene))
+      .map_or(frame_bottom, |[_,height]| flow.content_top_pt + height as f32);
     let extension = (frame_bottom - bottom).max(0.0);
     bottom += extension;
     line.height += extension;

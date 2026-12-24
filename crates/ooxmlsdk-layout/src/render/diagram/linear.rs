@@ -844,12 +844,12 @@ fn fit_font_heights(
           && c.value == f32::INFINITY
       });
       rows.push(if unbounded {
-        unwrapped_labels.extend(child.children.iter().filter(|part| {
-          part.internal_name == source
-            && !part.text_body.is_empty()
-            && !part.text_body.custom_text
-            && !part.text_body.has_direct_font_size()
-        }));
+        unwrapped_labels.extend(
+          child
+            .children
+            .iter()
+            .filter(|part| part.internal_name == source && !part.text_body.is_empty()),
+        );
         None
       } else {
         Some(FontLinkedRow::new(child, extents(child, sizes))?)
@@ -861,12 +861,10 @@ fn fit_font_heights(
     return None;
   }
   let font_budget = (node.height + 1.0 / 12_700.0) / millimeters_to_points(occupied);
-  // A fallback column takes a step below the preferred size. Rows whose
-  // contents are measured can retain it when the text and stack both fit.
   let maximum = if rows.iter().any(Option::is_some) {
     preferred
   } else {
-    preferred.ceil() - 1.0
+    preferred.round()
   };
   let font = font_budget.floor().clamp(minimum, maximum.max(minimum));
   // The explicitly font-linked preferences resolve before same-axis
@@ -902,6 +900,11 @@ fn fit_font_heights(
     // A row with an unbounded height keeps the font-linked shape size.
     // Fit its shared primary font against authored lines before wrapping.
     let mut widths_fit = unwrapped_labels.iter().all(|label| {
+      // PowerPoint tests the preferred size even for authored labels. If
+      // that fails, lowering the layout font cannot shrink fixed-size runs.
+      if font < maximum && (label.text_body.custom_text || label.text_body.has_direct_font_size()) {
+        return true;
+      }
       measure_unwrapped_label(label, &properties, constraints, &node.rules, label_fit)
         .is_none_or(|scale| scale >= 1.0)
     });

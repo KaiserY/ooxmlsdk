@@ -645,7 +645,9 @@ impl DiagramTextBody {
           properties.indent = Some(-indent);
         }
       }
-      if self.auto_fit {
+      if self.auto_fit
+        && (paragraph.runs.is_empty() || paragraph.end_paragraph_run_properties.is_some())
+      {
         // The paragraph mark occupies a full line in an empty bound point.
         // Word fits it at the same trial size as the other generated text.
         paragraph
@@ -995,7 +997,7 @@ impl DiagramTextBody {
       } else {
         algorithm.line_spacing_parent
       }
-      .unwrap_or(90.0);
+      .unwrap_or(DEFAULT_TEXT_LINE_SPACING);
       let space_after = if child {
         algorithm.line_spacing_after_children
       } else {
@@ -1004,13 +1006,7 @@ impl DiagramTextBody {
       .unwrap_or(if child { 15.0 } else { 35.0 });
       let mut properties = paragraph.paragraph_properties.clone().unwrap_or_default();
       if properties.line_spacing.is_none() {
-        properties.line_spacing = Some(Box::new(a::LineSpacing {
-          line_spacing_choice: Some(a::LineSpacingChoice::SpacingPercent(a::SpacingPercent {
-            val: ooxmlsdk::units::DrawingmlPercentageValue::Decimal(
-              (line_spacing * 1_000.0).round().clamp(0.0, 13_200_000.0) as i32,
-            ),
-          })),
-        }));
+        properties.line_spacing = Some(Box::new(algorithm_line_spacing(line_spacing)));
       }
       if properties.space_after.is_none() {
         properties.space_after = Some(Box::new(a::SpaceAfter {
@@ -1854,6 +1850,19 @@ pub(crate) fn presentation_point_palette_fills(
     .collect()
 }
 
+// MS-OI29500 §21.4.7.49 gives both levels the same default.
+const DEFAULT_TEXT_LINE_SPACING: f32 = 90.0;
+
+fn algorithm_line_spacing(percent: f32) -> a::LineSpacing {
+  a::LineSpacing {
+    line_spacing_choice: Some(a::LineSpacingChoice::SpacingPercent(a::SpacingPercent {
+      val: ooxmlsdk::units::DrawingmlPercentageValue::Decimal(
+        (percent * 1_000.0).round().clamp(0.0, 13_200_000.0) as i32,
+      ),
+    })),
+  }
+}
+
 /// MS-ODRAWXML §1.3.4 joins a cached shape's presentation ID to the
 /// text-algorithm node sharing its semantic association. A shape can also
 /// be its own text node. Keep ambiguous sibling associations unresolved.
@@ -1862,9 +1871,54 @@ pub(crate) struct CachedTextNode<'a> {
   properties: &'a dgm::PropertySet,
   pub separate_geometry: Option<&'a dgm::PropertySet>,
   pub body: Option<&'a dgm::TextBody>,
+  text_algorithm: Option<&'a dgm::Algorithm>,
 }
 
 impl CachedTextNode<'_> {
+  pub(crate) fn needs_scaled_text_layout(&self, layout: &dgm::LayoutDefinition) -> bool {
+    use dgm::LayoutNodeChoice as Choice;
+
+    // Only the composite's own children have a frame expressed directly
+    // in the canvas. Nested and linked text slots have a different owner.
+    let Some(name) = self.properties.presentation_name.as_deref() else {
+      return false;
+    };
+    let scaled = [self.properties.width_scale, self.properties.height_scale]
+      .into_iter()
+      .flatten()
+      .any(|value| value >= 0 && value != 100_000);
+    if !scaled
+      || self.body.is_none()
+      || self.text_algorithm.is_none()
+      || self.separate_geometry.is_some()
+    {
+      return false;
+    }
+    let root = &layout.layout_node;
+    let composite = root.layout_node_choice.iter().any(|choice| {
+      matches!(choice, Choice::Algorithm(algorithm) if algorithm.r#type == dgm::AlgorithmValues::Composite)
+    });
+    composite
+      && direct_constraints(root).iter().any(|constraint| {
+        constraint.for_name == name
+          && matches!(
+            constraint.target,
+            dgm::ConstraintValues::Width | dgm::ConstraintValues::Height
+          )
+      })
+  }
+
+  pub(crate) fn line_spacing(&self, child: bool) -> Option<a::LineSpacing> {
+    let parameter = if child {
+      dgm::ParameterIdValues::LineSpacingChildren
+    } else {
+      dgm::ParameterIdValues::LineSpacingParent
+    };
+    Some(algorithm_line_spacing(
+      algorithm_parameter_f32(self.text_algorithm?, parameter).unwrap_or(DEFAULT_TEXT_LINE_SPACING),
+    ))
+  }
+
   pub(crate) fn geometry_properties(&self) -> &dgm::PropertySet {
     self.separate_geometry.unwrap_or(self.properties)
   }
@@ -1892,7 +1946,7 @@ pub(crate) fn cached_text_nodes<'a>(
         && alg.r#type == dgm::AlgorithmValues::Text
         && let Some(name) = node.name.as_deref()
       {
-        text_layouts.insert(name, node);
+        text_layouts.insert(name, (node, alg));
       }
     });
   }
@@ -1940,7 +1994,7 @@ pub(crate) fn cached_text_nodes<'a>(
       .property_set
       .as_deref()?;
     let label = binding
-      .and_then(|(_, layout)| layout.style_label.as_deref())
+      .and_then(|(_, (layout, _))| layout.style_label.as_deref())
       .or(properties.presentation_style_label.as_deref());
     let separate_geometry = binding
       .filter(|(text, _)| text.model_id != point.model_id)
@@ -1958,6 +2012,7 @@ pub(crate) fn cached_text_nodes<'a>(
         properties,
         separate_geometry,
         body,
+        text_algorithm: binding.map(|(_, (_, algorithm))| algorithm),
       },
     ))
   })
@@ -2029,14 +2084,7 @@ fn build_diagram_shape_tree(
         .or_default()
         .push((
           connection.destination_position,
-          PresentationDataBinding {
-            point: data_point,
-            depth: presentation_source_depth(data, data_point.model_id.as_str()),
-            source_order: point_orders
-              .get(data_point.model_id.as_str())
-              .copied()
-              .unwrap_or_default(),
-          },
+          PresentationDataBinding::new(data_point, connections, &point_orders),
         ));
     }
   }
@@ -2053,12 +2101,24 @@ fn build_diagram_shape_tree(
       )
     })
     .collect();
-  let root_presentation = points.iter().find(|point| {
-    point.r#type == Some(dgm::PointValues::Presentation)
-      && associated_data_point(point, &point_by_id)
-        .is_some_and(|point| point.r#type == Some(dgm::PointValues::Document))
-  })?;
-  let root_point = associated_data_point(root_presentation, &point_by_id)?;
+  // PowerPoint can regenerate a diagram from just its semantic graph.
+  // If a presentation is present, preserve its associations and ordering.
+  let rebuild_presentation = !points
+    .iter()
+    .any(|point| point.r#type == Some(dgm::PointValues::Presentation));
+  let root_point = points
+    .iter()
+    .copied()
+    .filter_map(|point| {
+      if rebuild_presentation {
+        Some(point)
+      } else if point.r#type == Some(dgm::PointValues::Presentation) {
+        associated_data_point(point, &point_by_id)
+      } else {
+        None
+      }
+    })
+    .find(|point| point.r#type == Some(dgm::PointValues::Document))?;
   let mut for_each_by_name = HashMap::new();
   visit_layout_atoms(&layout.layout_node, &mut |_, atom| {
     if let LayoutAtom::ForEach(iter) = atom
@@ -2068,6 +2128,7 @@ fn build_diagram_shape_tree(
     }
   });
   let mut visitor = DiagramShapeCreationVisitor {
+    rebuild_presentation,
     point_by_id: &point_by_id,
     point_orders: &point_orders,
     points_by_presentation_name: &points_by_presentation_name,
@@ -2278,6 +2339,7 @@ fn diagram_element_type_matches(
 }
 
 struct DiagramShapeCreationVisitor<'a> {
+  rebuild_presentation: bool,
   point_by_id: &'a HashMap<&'a str, &'a dgm::Point>,
   point_orders: &'a HashMap<&'a str, usize>,
   points_by_presentation_name: &'a HashMap<&'a str, Vec<&'a dgm::Point>>,
@@ -2300,17 +2362,13 @@ struct DiagramShapeCreationVisitor<'a> {
 }
 
 impl<'a> DiagramShapeCreationVisitor<'a> {
-  fn visit_layout_node(&mut self, node: &'a dgm::LayoutNode) {
-    let Some(name) = node.name.as_deref() else {
-      self.visit_layout_node_children(node);
-      return;
-    };
+  fn presentation_for_node(&self, node: &'a dgm::LayoutNode, name: &str) -> Option<&'a dgm::Point> {
     let points = self
       .points_by_presentation_name
       .get(name)
       .map(Vec::as_slice)
       .unwrap_or_default();
-    let new_point = self
+    self
       .iteration_point
       .and_then(|data_point| {
         points.iter().copied().find(|point| {
@@ -2335,7 +2393,19 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
         let point = connected.next()?;
         connected.next().is_none().then_some(point)
       })
-      .or_else(|| self.rebind_parent_transition(node));
+      .or_else(|| self.rebind_parent_transition(node))
+  }
+
+  fn visit_layout_node(&mut self, node: &'a dgm::LayoutNode) {
+    let Some(name) = node.name.as_deref() else {
+      self.visit_layout_node_children(node);
+      return;
+    };
+    let new_point = if self.rebuild_presentation {
+      self.active_data_point()
+    } else {
+      self.presentation_for_node(node, name)
+    };
     let Some(new_point) = new_point else {
       return;
     };
@@ -2533,6 +2603,17 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
 
   fn for_each_data_points(&self, for_each: &dgm::ForEach) -> Option<Vec<&'a dgm::Point>> {
     let axes = for_each.axis.as_deref().filter(|axes| !axes.is_empty())?;
+    let points = self.select_axis_points(
+      axes,
+      for_each.point_type.as_deref(),
+      for_each.hide_last_trans.as_deref(),
+      for_each.start.as_deref(),
+      for_each.count.as_deref(),
+      for_each.step.as_deref(),
+    )?;
+    if self.rebuild_presentation {
+      return Some(points);
+    }
     // Resolve this parent's associations once. Re-scanning every connection
     // for every presentation and semantic point makes repeated layouts cubic.
     let associations: HashSet<_> = self
@@ -2553,46 +2634,6 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .any(|id| !self.point_by_id.contains_key(id))
     {
       return None;
-    }
-    let start = self.active_data_point()?;
-    let mut points = vec![start];
-    for (level, axis) in axes.iter().copied().enumerate() {
-      let point_type = for_each
-        .point_type
-        .as_deref()
-        .and_then(|types| types.get(level))
-        .copied()
-        .unwrap_or_default();
-      let hide_last = for_each
-        .hide_last_trans
-        .as_deref()
-        .and_then(|flags| flags.get(level))
-        .copied()
-        .map(bool::from)
-        .unwrap_or(true);
-      points = self.points_on_axis(&points, axis, point_type, hide_last);
-      let start = for_each
-        .start
-        .as_deref()
-        .and_then(|v| v.get(level))
-        .copied()
-        .unwrap_or(1);
-      let count = for_each
-        .count
-        .as_deref()
-        .and_then(|v| v.get(level))
-        .copied()
-        .unwrap_or_default() as usize;
-      let step = for_each
-        .step
-        .as_deref()
-        .and_then(|v| v.get(level))
-        .copied()
-        .unwrap_or(1);
-      points = iterator_indices(points.len(), start, count, step)
-        .into_iter()
-        .filter_map(|index| points.get(index).copied())
-        .collect();
     }
     // A bound iterator already has its data context. An empty axis selection
     // (for example, no preceding sibling) should emit no presentation node.
@@ -2834,52 +2875,54 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
   }
 
   fn condition_axis_points(&self, branch: &dgm::DiagramChooseIf) -> Vec<&'a dgm::Point> {
-    let Some(start_point) = self.active_data_point() else {
-      return Vec::new();
-    };
-    let Some(axes) = branch.axis.as_deref() else {
-      return Vec::new();
-    };
-    let mut points = vec![start_point];
+    self
+      .select_axis_points(
+        branch.axis.as_deref().unwrap_or_default(),
+        branch.point_type.as_deref(),
+        branch.hide_last_trans.as_deref(),
+        branch.start.as_deref(),
+        branch.count.as_deref(),
+        branch.step.as_deref(),
+      )
+      .unwrap_or_default()
+  }
+
+  // forEach, if and presOf use the same ordered list of axis steps.
+  fn select_axis_points(
+    &self,
+    axes: &[dgm::AxisValues],
+    types: Option<&[dgm::ElementValues]>,
+    hide_last: Option<&[ooxmlsdk::simple_type::BooleanValue]>,
+    starts: Option<&[i32]>,
+    counts: Option<&[u32]>,
+    steps: Option<&[i32]>,
+  ) -> Option<Vec<&'a dgm::Point>> {
+    if axes.is_empty() {
+      return Some(Vec::new());
+    }
+    let mut points = vec![self.active_data_point()?];
     for (level, axis) in axes.iter().copied().enumerate() {
-      let point_type = branch
-        .point_type
-        .as_deref()
-        .and_then(|types| types.get(level))
+      let point_type = types
+        .and_then(|v| v.get(level))
         .copied()
         .unwrap_or_default();
-      let hide_last = branch
-        .hide_last_trans
-        .as_deref()
-        .and_then(|flags| flags.get(level))
+      let hide_last = hide_last
+        .and_then(|v| v.get(level))
         .copied()
-        .map(bool::from)
-        .unwrap_or(true);
+        .is_none_or(bool::from);
       points = self.points_on_axis(&points, axis, point_type, hide_last);
-      let start = branch
-        .start
-        .as_deref()
-        .and_then(|starts| starts.get(level))
-        .copied()
-        .unwrap_or(1);
-      let count = branch
-        .count
-        .as_deref()
-        .and_then(|counts| counts.get(level))
+      let start = starts.and_then(|v| v.get(level)).copied().unwrap_or(1);
+      let count = counts
+        .and_then(|v| v.get(level))
         .copied()
         .unwrap_or_default() as usize;
-      let step = branch
-        .step
-        .as_deref()
-        .and_then(|steps| steps.get(level))
-        .copied()
-        .unwrap_or(1);
+      let step = steps.and_then(|v| v.get(level)).copied().unwrap_or(1);
       points = iterator_indices(points.len(), start, count, step)
         .into_iter()
         .filter_map(|index| points.get(index).copied())
         .collect();
     }
-    points
+    Some(points)
   }
 
   fn points_on_axis(
@@ -3437,6 +3480,33 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     }
   }
 
+  fn layout_bindings(&self, node: &dgm::LayoutNode) -> Vec<PresentationDataBinding<'a>> {
+    let mut bindings = Vec::new();
+    for choice in &node.layout_node_choice {
+      let dgm::LayoutNodeChoice::PresentationOf(binding) = choice else {
+        continue;
+      };
+      let Some(axes) = binding.axis.as_deref() else {
+        continue;
+      };
+      if let Some(points) = self.select_axis_points(
+        axes,
+        binding.point_type.as_deref(),
+        binding.hide_last_trans.as_deref(),
+        binding.start.as_deref(),
+        binding.count.as_deref(),
+        binding.step.as_deref(),
+      ) {
+        bindings.extend(
+          points
+            .into_iter()
+            .map(|point| PresentationDataBinding::new(point, self.connections, self.point_orders)),
+        );
+      }
+    }
+    bindings
+  }
+
   fn append_shape_for_layout_node(
     &mut self,
     layout_node: &'a dgm::LayoutNode,
@@ -3445,17 +3515,22 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
   ) -> Option<Vec<usize>> {
     let shape_atom = self.active_shape_atom(layout_node);
     let active_algorithms = self.active_algorithms(layout_node);
-    let data_points = self
-      .data_by_presentation
-      .get(presentation_point.model_id.as_str());
+    let cached = (!self.rebuild_presentation).then_some(presentation_point);
+    let rebuilt = self
+      .rebuild_presentation
+      .then(|| self.layout_bindings(layout_node));
+    let data_points = rebuilt.as_ref().or_else(|| {
+      self
+        .data_by_presentation
+        .get(presentation_point.model_id.as_str())
+    });
     let mut text_body = DiagramTextBody::default();
     // Presentation-only shapes (for example a process marker or background)
     // own their authored fill, outline and effects just as they own blipFill.
     // A presAssocID alone does not bind the semantic point's shape formatting;
     // the explicit data bindings below retain that separate ownership.
-    let mut shape_properties = presentation_point
-      .shape_properties
-      .as_ref()
+    let mut shape_properties = cached
+      .and_then(|point| point.shape_properties.as_ref())
       .filter(|properties| properties.as_ref() != &dgm::ShapeProperties::default())
       .cloned();
     // Word refreshes presStyleLbl from the active layout when regenerating a
@@ -3486,7 +3561,7 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
       .map(|(styles, label)| styles.lookup(label))
       .unwrap_or_default();
     let style = style.cloned().map(Box::new);
-    let properties = presentation_point.property_set.as_deref();
+    let properties = cached.and_then(|point| point.property_set.as_deref());
     let paint = |channel| {
       self
         .colors
@@ -3501,7 +3576,11 @@ impl<'a> DiagramShapeCreationVisitor<'a> {
     let (text_fill, _) = paint(DiagramPaintChannel::Text);
     // ECMA-376 §21.4.3.4 / L.4.15.2.1: presAssocID identifies the
     // semantic point even when an empty transition has no presOf content.
-    let association = associated_data_point(presentation_point, self.point_by_id);
+    let association = if self.rebuild_presentation {
+      Some(presentation_point)
+    } else {
+      associated_data_point(presentation_point, self.point_by_id)
+    };
     // A binding can walk from the document into a branch or start on its
     // semantic subject. Keep descendant-only slots distinct from mixed ones.
     let branch_text = association
@@ -4057,33 +4136,38 @@ fn associated_data_point<'a>(
     .copied()
 }
 
-fn presentation_source_depth(data: &dgm::DataModelRoot, source_id: &str) -> i32 {
-  let depth = data
-    .connection_list
-    .as_ref()
-    .map(|connections| presentation_source_depth_from_connections(connections, source_id))
-    .unwrap_or_default();
-  if depth == 0 { -1 } else { depth }
-}
-
-fn presentation_source_depth_from_connections(
-  connections: &dgm::ConnectionList,
-  source_id: &str,
-) -> i32 {
-  for connection in &connections.connection {
-    let has_transitions =
-      connection.parent_transition_id.is_some() && connection.sibling_transition_id.is_some();
-    let is_parent_of = connection
-      .r#type
-      .is_none_or(|kind| kind == dgm::ConnectionValues::ParentOf);
-    if has_transitions && is_parent_of && connection.destination_id == source_id {
-      return presentation_source_depth_from_connections(
-        connections,
-        connection.source_id.as_str(),
-      ) + 1;
+impl<'a> PresentationDataBinding<'a> {
+  fn new(
+    point: &'a dgm::Point,
+    connections: &dgm::ConnectionList,
+    orders: &HashMap<&str, usize>,
+  ) -> Self {
+    let mut id = point.model_id.as_str();
+    let mut depth = 0;
+    let mut visited = HashSet::new();
+    while visited.insert(id) {
+      let Some(parent) = connections.connection.iter().find(|c| {
+        c.destination_id == id
+          && c.parent_transition_id.is_some()
+          && c.sibling_transition_id.is_some()
+          && c
+            .r#type
+            .is_none_or(|kind| kind == dgm::ConnectionValues::ParentOf)
+      }) else {
+        break;
+      };
+      id = parent.source_id.as_str();
+      depth += 1;
+    }
+    Self {
+      point,
+      depth: if depth == 0 { -1 } else { depth },
+      source_order: orders
+        .get(point.model_id.as_str())
+        .copied()
+        .unwrap_or_default(),
     }
   }
-  0
 }
 
 fn direction_condition_value(direction: dgm::DirectionValues) -> i32 {
@@ -10286,7 +10370,7 @@ mod tests {
   fn data_iterations_bind_alternating_templates_and_each_following_transition() {
     use ooxmlsdk::sdk::SdkType;
     for count in 1..=8 {
-      for reverse_presentation_order in [false, true] {
+      for (cached, reverse_presentation_order) in [(true, false), (true, true), (false, false)] {
         let mut points = vec![String::from(r#"<dgm:pt modelId="0" type="doc"/>"#)];
         let mut presentation = vec![String::from(
           r#"<dgm:pt modelId="100" type="pres"><dgm:prSet presAssocID="0" presName="root"/></dgm:pt>"#,
@@ -10309,7 +10393,18 @@ mod tests {
           presentation.reverse();
         }
         points.extend(presentation);
-        let data = dgm::DataModelRoot::from_bytes(format!(r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dgm:ptLst>{}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst></dgm:dataModel>"#,points.join("")).as_bytes()).unwrap();
+        let mut data = dgm::DataModelRoot::from_bytes(format!(r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dgm:ptLst>{}</dgm:ptLst><dgm:cxnLst>{connections}</dgm:cxnLst></dgm:dataModel>"#,points.join("")).as_bytes()).unwrap();
+        if !cached {
+          data.point_list.xml_children.retain(|child| {
+            !matches!(child, dgm::PointListChoice::Point(point) if point.r#type == Some(dgm::PointValues::Presentation))
+          });
+          data
+            .connection_list
+            .as_mut()
+            .unwrap()
+            .connection
+            .retain(|connection| connection.r#type == Some(dgm::ConnectionValues::ParentOf));
+        }
         let layout = dgm::LayoutDefinition::from_bytes(br#"
           <dgm:layoutDef xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram">
             <dgm:layoutNode name="root"><dgm:alg type="lin"/><dgm:shape/><dgm:presOf/>

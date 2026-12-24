@@ -2,6 +2,7 @@
 
 use super::ImageItem;
 use crate::common::drawingml_3d::{self, Static3dColor};
+use crate::common::drawingml_image_effects as fx;
 use crate::common::drawingml_shape_raster::{
   PageToRasterMapping, rasterize_vector_scene_at_mapping,
 };
@@ -19,6 +20,45 @@ pub(super) struct RasterAxis {
 impl RasterAxis {
   pub(super) fn new(position: f32, size: f32, dpi: f32) -> Option<Self> {
     Self::from_origin(position, size, dpi, 0.0)
+  }
+
+  // The worksheet printer enclosure and the projected GFX tile have
+  // different sample counts when Excel fits the sheet to a page.
+  fn worksheet_samples(&self, origin: f64, scale: f32) -> u32 {
+    let dot = 72.0 / f64::from(crate::units::OFFICE_FIXED_OUTPUT_DPI);
+    let first = ((f64::from(self.near) - origin) / dot).round();
+    let end = first + (f64::from(self.span) / dot).round();
+    super::chart_tile_axis_samples(first, end, f64::from(scale))
+  }
+
+  fn chart_window(
+    start: &mut f32,
+    end: &mut f32,
+    chart: f32,
+    span: f32,
+    dpi: f32,
+    origin: f64,
+  ) -> Option<Self> {
+    const DOT: f64 = 72.0 / 600.0;
+    let boundary = |v: f32| ((f64::from(v) - origin) / DOT).floor();
+    let lo = ((f64::from(*start) - origin) / DOT).max(boundary(chart));
+    let hi = ((f64::from(*end) - origin) / DOT).min(boundary(chart + span));
+    if hi <= lo {
+      return None;
+    }
+    let scale = f64::from(dpi) / 600.;
+    let pixels = (hi * scale).ceil() - (lo * scale).floor();
+    if !(1.0..=4096.0).contains(&pixels) {
+      return None;
+    }
+    *start = (lo * DOT + origin) as f32;
+    *end = (hi * DOT + origin) as f32;
+    Some(Self {
+      near: (lo.floor() * DOT + origin) as f32,
+      span: ((hi.ceil() - lo.floor()) * DOT) as f32,
+      pixels: pixels as u32,
+      model_radius: pixels * 0.5,
+    })
   }
 
   fn from_origin(position: f32, size: f32, dpi: f32, origin: f64) -> Option<Self> {
@@ -45,11 +85,22 @@ impl RasterAxis {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum SolidOutput {
+pub(super) enum SolidOutput<'a> {
+  WorksheetBox {
+    print: super::WorksheetChartPrint,
+    chart: super::ChartFrame,
+    effects: Option<&'a fx::ImageEffectContainer>,
+  },
   Chart,
   Worksheet(super::WorksheetChartPrint),
   WorksheetPlot(super::WorksheetChartPrint),
   ChartsheetKey,
+}
+
+impl From<Option<super::WorksheetChartPrint>> for SolidOutput<'_> {
+  fn from(print: Option<super::WorksheetChartPrint>) -> Self {
+    print.map_or(Self::Chart, Self::Worksheet)
+  }
 }
 
 pub(super) fn lower_in_chart(
@@ -59,10 +110,12 @@ pub(super) fn lower_in_chart(
   extrusion_color: Option<Static3dColor>,
   contour_color: Option<Static3dColor>,
   output_dpi: f32,
-  output: SolidOutput,
+  output: SolidOutput<'_>,
 ) -> Option<ImageItem> {
   let worksheet = match output {
-    SolidOutput::Worksheet(print) | SolidOutput::WorksheetPlot(print) => Some(print),
+    SolidOutput::Worksheet(print)
+    | SolidOutput::WorksheetPlot(print)
+    | SolidOutput::WorksheetBox { print, .. } => Some(print),
     _ => None,
   };
   let mut physical = path.clone();
@@ -155,15 +208,52 @@ pub(super) fn lower_in_chart(
   if printer_surface {
     x = RasterAxis::from_origin(left, w, dpi, origin_x)?;
     y = RasterAxis::from_origin(top, h, dpi, origin_y)?;
+    if let SolidOutput::Worksheet(print) = output {
+      x.pixels = x.worksheet_samples(origin_x, print.scale);
+      y.pixels = y.worksheet_samples(origin_y, print.scale);
+    }
+  }
+  let guard = 2.0 * (72.0 / crate::units::OFFICE_FIXED_OUTPUT_DPI);
+  let mut camera_near = [left - guard, top - guard];
+  let mut camera_far = [left + w + guard, top + h + guard];
+  // Excel renders a beveled title or legend and its shadow into one
+  // target. Restrict the continuous viewport to chart space before fitting
+  // the mesh. Clipping a finished image changes both edge samples.
+  let mut composite = None;
+  if let SolidOutput::WorksheetBox {
+    chart,
+    effects: Some(effects),
+    ..
+  } = output
+  {
+    let extent = fx::container_output_bounds(effects, w, h)?;
+    camera_near[0] += extent.left_pt.min(0.);
+    camera_near[1] += extent.top_pt.min(0.);
+    camera_far[0] += (extent.right_pt - w).max(0.);
+    camera_far[1] += (extent.bottom_pt - h).max(0.);
+    x = RasterAxis::chart_window(
+      &mut camera_near[0],
+      &mut camera_far[0],
+      chart.x_pt,
+      chart.width_pt,
+      dpi,
+      origin_x,
+    )?;
+    y = RasterAxis::chart_window(
+      &mut camera_near[1],
+      &mut camera_far[1],
+      chart.y_pt,
+      chart.height_pt,
+      dpi,
+      origin_y,
+    )?;
+    composite = Some(effects);
   }
   let (width, height) = (x.pixels, y.pixels);
   if !crate::common::drawingml_shape_raster::fixed_output_effect_raster_size_fits(width, height) {
     return None;
   }
   let pixels_per_point = dpi / 72.0;
-  let guard = 2.0 * (72.0 / crate::units::OFFICE_FIXED_OUTPUT_DPI);
-  let camera_near = [left - guard, top - guard];
-  let camera_far = [left + w + guard, top + h + guard];
   let raster_bounds = super::common_rect(x.near, y.near, x.span, y.span);
   // VF11 is an independent unlit tube, but the bevel's texture retains
   // fill-plus-line paint as well. Native green-quarter-point controls tint
@@ -253,6 +343,19 @@ pub(super) fn lower_in_chart(
     &solid,
     options,
   );
+  if let Some(effects) = composite {
+    let mut graph = effects.clone();
+    fx::scale_container_pixel_lengths(&mut graph, dpi / 96.0);
+    fx::apply_container_to_padded_image_with_sources(
+      &mut image,
+      &graph,
+      (left - camera_near[0]) * sx,
+      (top - camera_near[1]) * sy,
+      w * sx,
+      h * sy,
+      Default::default(),
+    );
+  }
   let mut display_bounds = super::common_rect(
     raster_bounds.origin.x.0,
     raster_bounds.origin.y.0,
@@ -304,9 +407,16 @@ pub(super) fn lower_in_chart(
         *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
       }
     }
-    let mut output = super::chart_raster_image(&image, display_bounds)?;
-    output.content_type = Some(crate::common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE.to_owned());
-    return Some(output);
+    let mut item = super::chart_raster_image(&image, display_bounds)?;
+    item.content_type = Some(
+      if matches!(output, SolidOutput::WorksheetBox { effects: None, .. }) {
+        crate::common::EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE
+      } else {
+        crate::common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE
+      }
+      .to_owned(),
+    );
+    return Some(item);
   }
   let mut output = super::chart_raster_image_with_target(&image, display_bounds, target, None)?;
   if printer_surface {
@@ -319,6 +429,28 @@ pub(super) fn lower_in_chart(
 mod tests {
   use super::*;
   use crate::common::{Color, Fill, PathCommand, Stroke};
+
+  #[test]
+  fn fitted_worksheet_keys_use_the_absolute_phase_of_the_printer_enclosure() {
+    // Two equally wide keys at 86% scale can cover different GFX tiles.
+    let origin = 36.0 / 0.86;
+    let at = |first: f64| {
+      RasterAxis::from_origin(
+        (origin + (first + 2.25) * 0.12) as f32,
+        78.5 * 0.12,
+        600.0,
+        origin,
+      )
+      .unwrap()
+    };
+    let left = at(2265.0);
+    let right = at(2268.0);
+    assert_eq!(left.pixels, 83);
+    assert_eq!(right.pixels, 83);
+    assert_eq!(left.worksheet_samples(origin, 1.0), 83);
+    assert_eq!(left.worksheet_samples(origin, 0.86), 73);
+    assert_eq!(right.worksheet_samples(origin, 0.86), 72);
+  }
 
   #[test]
   fn legend_key_keeps_native_printer_targets_separate_from_pdf_images() {

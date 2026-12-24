@@ -537,7 +537,7 @@ pub(super) fn frame_paint(
     .and_then(|outline| {
       let mut stroke = drawingml_outline_common_stroke(outline, theme)?;
       if outline.width == Some(0) {
-        stroke.width = common::Pt(units::emu_to_points(WORD_FIXED_OUTPUT_HAIRLINE_WIDTH_EMU));
+        stroke.width = common::Pt(units::emu_to_points(WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU));
       }
       // Native Word uses a round join for the whole-diagram rectangle when
       // no join is authored. Preserve an explicit join from a:ln.

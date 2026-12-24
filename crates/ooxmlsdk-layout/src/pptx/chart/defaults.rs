@@ -21,6 +21,14 @@ pub(in crate::pptx) fn apply(chart: &mut c::ChartSpace, legacy: bool) {
   }
   for group in &mut plot.plot_area_choice1 {
     let (vary, labels, series) = match group {
+      c::PlotAreaChoice::LineChart(chart) => {
+        // Only the series controls smoothing. Missing and empty c:smooth
+        // both select straight lines for Office 2007 and curves from 2010.
+        for series in &mut chart.line_chart_series {
+          resolve_boolean(&mut series.smooth, enabled, |element| &mut element.val);
+        }
+        continue;
+      }
       c::PlotAreaChoice::PieChart(chart) => (
         &mut chart.vary_colors,
         &mut chart.data_labels,

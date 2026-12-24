@@ -12,7 +12,7 @@ use crate::pptx::chart::{
   excel_chart::RadialLayoutHost, lower_radial_chart_with_overlays, solid_chart_shape_style,
 };
 use crate::render::chart::{
-  self, ChartLayoutMode, ChartLegendPosition, ChartManualLayout, ChartTitleText,
+  self, Chart3DView, ChartLayoutMode, ChartLegendPosition, ChartManualLayout, ChartTitleText,
   ClusteredColumnDataLabel, PieChartModel, RadialChartKind,
 };
 use crate::xlsx::display::{self, a};
@@ -22,15 +22,22 @@ use olecfsdk::xls::{
 };
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart::DataLabelPositionValues as Position;
 
+// Legend placement uses the continuous projection. A manual plot is
+// fitted on the screen grid, including the wall depth before rotation.
+fn projected_height(view: Chart3DView, diameter: f32, snap: impl Fn(f32) -> f32) -> f32 {
+  let (sin, cos) = view.rotate_x_deg.clamp(0., 90.).to_radians().sin_cos();
+  // The wall occupies one seventh of the diameter at 100% height.
+  let wall = snap(diameter * view.height_percent / 700.);
+  snap(diameter * sin) + snap(wall * cos)
+}
+
+pub(super) fn projected_aspect(view: Chart3DView) -> f32 {
+  projected_height(view, 1., std::convert::identity)
+}
+
 // MS-XLS Pos uses 4000 SPRC across the chart. On import Excel maps the
 // edges relative to the automatic pie and the two remaining margins,
 // then fits the projected cylinder on the screen grid, before printing.
-pub(super) fn projected_aspect(view: crate::render::chart::Chart3DView) -> f32 {
-  let (sin, cos) = view.rotate_x_deg.clamp(0., 90.).to_radians().sin_cos();
-  // The wall occupies one seventh of the diameter at 100% height.
-  sin + cos * view.height_percent / 700.
-}
-
 fn inner_pie_layout(
   model: &PieChartModel<'_>,
   style: &RadialChartStyle,
@@ -89,15 +96,28 @@ fn inner_pie_layout(
   let band = (inside - 2. * title).max(0.);
   let fitted = (band - 2.75 * label_height) * 0.8;
   let minimum = inside * 0.25;
-  let span = fitted.max(minimum).round();
-  let allowance = if fitted <= minimum { 0.72 } else { 1.56 };
+  let clamped = fitted <= minimum;
+  let (span, allowance) = if clamped {
+    // At the floor Excel measures an integer radius, not a diameter.
+    (2. * ((inside + 1.) / 8.).floor(), 0.72)
+  } else {
+    (fitted.round(), 1.56)
+  };
   let scale = (inside - allowance * title).round();
   if scale <= span || title * 2. + span >= inside {
     return None;
   }
-  let center = (h + 1.) * 0.5 + title;
-  let original = source.extent.map_or(h, |(_, dy)| dy / PIXEL);
-  let old_center = 0.5 + (2. / 3.) * title / original;
+  // The snapped minimum also shifts the title clearance. This is an
+  // empirical screen-pixel correction from varying both row markers.
+  let center = if clamped {
+    (h * 0.5).floor() + title + 0.8 + 0.6 * (span - minimum)
+  } else {
+    (h + 1.) * 0.5 + title
+  };
+  let (old_width, old_height) = source
+    .extent
+    .map_or((w, h), |(x, y)| (x / PIXEL, y / PIXEL));
+  let old_center = 0.5 + (2. / 3.) * title / old_height;
   let start = old_center - span * 0.5 / scale;
   let end = old_center + span * 0.5 / scale;
   if start <= 0. || end >= 1. {
@@ -112,26 +132,40 @@ fn inner_pie_layout(
       center + (v - old_center) * scale
     }
   };
-  // Excel rounds each edge independently before fitting. Rounding the
-  // difference instead loses a pixel when both markers cross a grid line.
-  let horizontal = |v: f32| inset + 0.5 + (w - 2. * inset) * v;
+  // The horizontal Pos scale changes with the worksheet anchor and
+  // the saved Chart width, independently of changes in row height.
+  // Approximate the two resize slopes measured with and without the
+  // minimum plot. Keep each rounded edge: even a one-SPRC shift can
+  // change the diameter without changing the authored extent.
+  let across = w - 2. * inset;
+  let horizontal_scale = if clamped {
+    (w + old_width + inset) * 0.5
+  } else {
+    2. * across - old_width - 0.8 * title
+  }
+  .round();
+  let horizontal = |v: f32| ((w + 1.) * 0.5 + (v - 0.5) * horizontal_scale).round();
   let (left, right) = (horizontal(x), horizontal(x + dx));
-  let (top, bottom) = (vertical(y).round(), vertical(y + dy).round());
-  let aspect = projected_aspect(view);
-  let width = (right - left).min((bottom - top) / aspect);
-  let height = width * aspect;
-  if width <= 0. || height <= 0. {
+  let diameter = right - left;
+  let top = vertical(y).round();
+  let available = vertical(y + dy).round() - top;
+  // Keep the authored layout if extrapolating a large resize would
+  // invert the plot or put either edge outside the chart.
+  if diameter <= 0. || available <= 0. || left < 0. || right > w {
     return None;
   }
-  // Keep half-pixel centers and enclose both edges of the cylinder.
-  let edges = |a: f32, b: f32, size: f32, extent: f32| {
-    let center = (a + b).round() * 0.5;
-    let start = (center - size * 0.5).floor();
-    let end = (center + size * 0.5).ceil();
-    (Some(start / extent), Some((end - start) / extent))
-  };
-  let (x, width) = edges(left, right, width, w);
-  let (y, height) = edges(top, bottom, height.round(), h);
+  // Project before scaling down to fit. A continuous aspect ratio
+  // loses several pixels on a shallow pie at adjacent marker positions.
+  let projected = projected_height(view, diameter, f32::round);
+  if projected <= 0. {
+    return None;
+  }
+  let height = projected.min(available);
+  let width = (diameter * height / projected).round();
+  let x = Some(((left + right - width) * 0.5).floor() / w);
+  let y = Some((top + ((available - height) * 0.5).floor()) / h);
+  let width = Some(width / w);
+  let height = Some(height / h);
   Some(ChartManualLayout {
     x,
     y,
@@ -285,6 +319,46 @@ fn drawing_fill(
     ))),
     Source::BlipFill(_) | Source::GroupFill => return None,
   })
+}
+
+pub(in crate::xlsx::display) fn pie_3d_frame_style(
+  import: &ExcelImport,
+  source: &super::Chart,
+) -> Option<common::ShapeStyle<'static>> {
+  source.pie?;
+  source.view?;
+  if source.series.is_empty() {
+    return None;
+  }
+  Some(chart_area_style(
+    import,
+    &ChartResourceCatalog::default(),
+    source,
+  ))
+}
+
+fn chart_area_style(
+  import: &ExcelImport,
+  resources: &ChartResourceCatalog,
+  source: &super::Chart,
+) -> common::ShapeStyle<'static> {
+  shape_style(
+    import,
+    resources,
+    source.frame_drawing_fill.as_ref(),
+    source.frame_outline.as_deref(),
+    solid_chart_shape_style(
+      super::cartesian::fill(source.frame_fill, Some(rgb(0xffffff))),
+      if source
+        .layout
+        .is_some_and(|l| l.flags.contains(CrtLayout12AFlags::LAYOUT_TARGET_INNER))
+      {
+        super::cartesian::outline(source.frame, 0.5)
+      } else {
+        super::frame_outline(source)
+      },
+    ),
+  )
 }
 
 pub(super) fn draw(
@@ -555,23 +629,7 @@ pub(super) fn draw(
       Some((BLACK, if view.is_some() { 0.5 } else { 0.75 })),
     ),
     legend_frame_style: Default::default(),
-    chart_area_style: shape_style(
-      import,
-      &resources,
-      source.frame_drawing_fill.as_ref(),
-      source.frame_outline.as_deref(),
-      solid_chart_shape_style(
-        super::cartesian::fill(source.frame_fill, Some(rgb(0xffffff))),
-        if source
-          .layout
-          .is_some_and(|l| l.flags.contains(CrtLayout12AFlags::LAYOUT_TARGET_INNER))
-        {
-          super::cartesian::outline(source.frame, 0.5)
-        } else {
-          super::frame_outline(source)
-        },
-      ),
-    ),
+    chart_area_style: chart_area_style(import, &resources, source),
     plot_area_style: Default::default(),
   };
   if let Some(layout) =
@@ -624,4 +682,22 @@ pub(super) fn draw(
     items = scene.items;
   }
   paint.items.extend(print.compose(items, None));
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn pie_wall_and_top_round_separately_on_the_worksheet_grid() {
+    let view = Chart3DView {
+      rotate_x_deg: 15.,
+      height_percent: 100.,
+      ..Default::default()
+    };
+    // Excel Chart.PlotArea at successive unconstrained screen widths.
+    for (width, height) in [(577., 228.), (578., 230.), (583., 231.), (584., 231.)] {
+      assert_eq!(projected_height(view, width, f32::round), height);
+    }
+  }
 }

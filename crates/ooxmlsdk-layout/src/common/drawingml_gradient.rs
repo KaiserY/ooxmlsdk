@@ -95,6 +95,47 @@ pub(crate) fn normalize_mirrored_linear_stops(stops: &mut [GradientStop<'_>]) ->
   }
 }
 
+pub(crate) fn transformed_linear_line(
+  angle: Option<f32>,
+  transform: kurbo::Affine,
+  scaled: bool,
+) -> Option<(super::Point, super::Point)> {
+  if !transform.determinant().is_finite() || transform.determinant().abs() < f64::EPSILON {
+    return None;
+  }
+  let (sin, cos) = f64::from(angle.unwrap_or_default()).to_radians().sin_cos();
+  // For a:lin/@scaled (ECMA-376 §20.1.8.41), Word's PDF axis is normal
+  // to the transformed constant-color lines. The unscaled angle is physical
+  // before rotation and reflection. Express it in the unit rectangle first.
+  let (cos, sin) = if scaled {
+    (cos, sin)
+  } else {
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    (cos * a.hypot(b), sin * c.hypot(d))
+  };
+  let [a, b, c, d, _, _] = transform.inverse().as_coeffs();
+  // A scalar linear color field transforms by the inverse transpose.
+  let normal = kurbo::Vec2::new(a * cos + b * sin, c * cos + d * sin);
+  let magnitude = normal.hypot();
+  if magnitude <= f64::EPSILON {
+    return None;
+  }
+  let direction = normal / magnitude;
+  let [a, b, c, d, _, _] = transform.as_coeffs();
+  let span = (direction.dot(kurbo::Vec2::new(a, b)).abs()
+    + direction.dot(kurbo::Vec2::new(c, d)).abs())
+    * 0.5;
+  let center = transform * kurbo::Point::new(0.5, 0.5);
+  let point = |p: kurbo::Point| super::Point {
+    x: super::Pt(p.x as f32),
+    y: super::Pt(p.y as f32),
+  };
+  Some((
+    point(center - direction * span),
+    point(center + direction * span),
+  ))
+}
+
 pub(crate) fn linear_gradient_line(
   bounds: Rect,
   angle_degrees: f32,
@@ -855,6 +896,25 @@ pub(crate) fn gamma_correct_color(start: Color, end: Color, blend: f32) -> Color
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn word_linear_gradient_measures_the_color_planes_before_rotation() {
+    let transform = kurbo::Affine::scale_non_uniform(315.0, 174.0)
+      .then_translate((-157.5, -87.0).into())
+      .then_rotate(37f64.to_radians())
+      .then_translate((290.85, 315.85).into());
+    // Configured Word repeats each end of this rectangle's brush once.
+    // Compare the central third of the PDF shading in page coordinates.
+    for (scaled, expected) in [
+      (false, [266.79, 144.64, 314.91, 487.06]),
+      (true, [312.27, 165.06, 269.43, 466.64]),
+    ] {
+      let (a, b) = transformed_linear_line(Some(45.0), transform, scaled).unwrap();
+      for (actual, want) in [a.x.0, a.y.0, b.x.0, b.y.0].into_iter().zip(expected) {
+        assert!((actual - want).abs() < 0.01, "{actual} vs {want}");
+      }
+    }
+  }
 
   #[test]
   fn legacy_ramp_reflects_interior_stops_with_their_colors() {

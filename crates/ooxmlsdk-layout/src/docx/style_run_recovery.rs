@@ -63,8 +63,14 @@ pub(super) fn import(
       && let RunProps::Style(properties) = layer
       && let Some(highlight) = &properties.highlight
     {
-      entry.run_style.highlight =
-        properties::highlight_color(highlight.val, catalog.import_settings.compatibility_mode);
+      properties::merge_run_background(
+        &mut entry.run_style,
+        None,
+        Some(properties::highlight_color(
+          highlight.val,
+          catalog.import_settings.compatibility_mode,
+        )),
+      );
     }
     catalog.apply_word_font_table_mappings(&mut entry.run_style, layer.run_fonts());
     entry.recovered_run_toggles = InheritedToggles::combine(previous, overrides);
@@ -270,6 +276,24 @@ mod tests {
       TextStyle::default(),
       RunStyleOverrides::default(),
     )
+  }
+
+  #[test]
+  fn paragraph_highlight_and_shading_cascade_independently() {
+    let cyan = Some(super::super::RgbColor {
+      r: 0,
+      g: 255,
+      b: 255,
+    });
+    let green = Some(super::super::RgbColor { r: 0, g: 255, b: 0 });
+    // Equal initial colors must not obscure which property supplied them.
+    let base = r#"<w:highlight w:val="cyan"/><w:shd w:val="clear" w:fill="00FFFF"/>"#;
+    let shade = r#"<w:shd w:val="clear" w:fill="00FF00"/>"#;
+    for (high, expected) in [("", cyan), (r#"<w:highlight w:val="none"/>"#, green)] {
+      let actual = resolved(base, &format!("<w:rPr>{high}{shade}</w:rPr>"));
+      assert_eq!(actual.wordprocessing_run_shading, green);
+      assert_eq!(actual.highlight, expected);
+    }
   }
 
   #[test]

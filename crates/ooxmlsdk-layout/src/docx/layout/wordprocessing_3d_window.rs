@@ -8,7 +8,7 @@ const PRINTER_DPI: f64 = 600.0;
 pub(super) struct SourceFrame {
   local_twips: [f64; 4],
   parent: [f64; 2],
-  insets_twips: [f64; 2],
+  insets_px: [f32; 2],
 }
 
 impl SourceFrame {
@@ -37,8 +37,13 @@ impl SourceFrame {
       ]
       .map(|v| (f64::from(v) * 20.0).round()),
       parent: parent.map(|v| (f64::from(v) * 4096.0).round()),
-      insets_twips: vertical_insets.map(|v| (f64::from(v) * 20.0).round()),
+      insets_px: vertical_insets
+        .map(|v| ((f64::from(v) * 20.0).round() * PRINTER_DPI / 1440.0).round() as f32),
     })
+  }
+
+  pub(super) fn set_text_top_px(&mut self, top: i64) {
+    self.insets_px[0] = top as f32;
   }
 
   pub(super) fn translate(&mut self, dx: f32, dy: f32) {
@@ -66,9 +71,7 @@ impl SourceFrame {
     let origin = [source[0], source[1]].map(|v| (v * 914_400.0 / SOURCE_DPI).round() / 914_400.0);
     let printer = self.device_rect(PRINTER_DPI);
     let s = 1.0 / PRINTER_DPI as f32;
-    let inset = self
-      .insets_twips
-      .map(|v| (v * PRINTER_DPI / 1440.0).round() as f32);
+    let inset = self.insets_px;
     let bounds = [
       0.0,
       (printer[2] - printer[0]) as f32 * s,

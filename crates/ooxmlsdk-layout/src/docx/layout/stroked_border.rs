@@ -12,12 +12,13 @@ struct Junction {
   vertical: BorderStyle,
   horizontal: bool,
   internal: bool,
+  through: bool,
   continuous: bool,
 }
 
 impl Junction {
   fn leading_extent(self) -> i64 {
-    if !self.internal {
+    if self.through || !self.internal {
       THICKNESS
     } else if self.continuous {
       self.width
@@ -163,6 +164,14 @@ fn fill(page: &mut Page, bounds: (i64, i64, i64, i64), color: RgbColor) {
   }));
 }
 
+// Word rounds the table frame and the grid-relative twip offset separately.
+pub(super) fn grid_coordinate(origin: f32, x: f32) -> i64 {
+  wordprocessing_table_device::source_coordinate(origin)
+    + wordprocessing_table_device::source_coordinate_precise(
+      ((f64::from(x) - f64::from(origin)) * 20.0).round() / 20.0,
+    )
+}
+
 pub(super) fn paint_horizontal(
   page: &mut Page,
   bounds: (f32, f32, f32),
@@ -173,18 +182,14 @@ pub(super) fn paint_horizontal(
 ) {
   let (left, y, right) = bounds;
   let cross = wordprocessing_table_device::source_coordinate(y - 1.5);
-  let grid_x = |x: f32| {
-    wordprocessing_table_device::source_coordinate(grid_origin)
-      + wordprocessing_table_device::source_coordinate_precise(
-        ((f64::from(x) - f64::from(grid_origin)) * 20.0).round() / 20.0,
-      )
-  };
+  let grid_x = |x| grid_coordinate(grid_origin, x);
   let corner = |junction: HorizontalTableBorderJunction, x: f32| {
     stronger_border(junction.above, junction.below).map(|vertical| {
       let width = ((f64::from(vertical.width_pt) * 20.0).floor() as i64 * 5 / 12).max(1);
       let painted =
         word_table_compound_rails(vertical).map_or(width, |bands| bands.into_iter().sum());
       let continuous = junction.above.is_some() && junction.above == junction.below;
+      let through = junction.has_horizontal_continuation && !continuous && width == THICKNESS;
       let horizontal = !continuous
         && (vertical.dash_pattern != BorderDashPattern::DashDotStroked
           || (edge == HorizontalTableBorderEdge::Lower && junction.above == Some(vertical)));
@@ -194,6 +199,7 @@ pub(super) fn paint_horizontal(
         vertical,
         horizontal,
         internal: !junction.is_horizontal_outer,
+        through,
         continuous,
       }
     })
@@ -225,8 +231,17 @@ pub(super) fn paint_horizontal(
       vertical,
       horizontal,
       internal,
+      through,
       continuous,
     } = junction;
+    // A T in an unbroken horizontal rule shares one horizontal face.
+    // The following segment draws it and starts a fresh period after it.
+    if through {
+      if is_leading {
+        square(page, start, cross, true, border.color);
+      }
+      continue;
+    }
     let stroked = vertical.dash_pattern == BorderDashPattern::DashDotStroked;
     // A continuous perpendicular keeps its own face across the junction.
     // Native both/above/below controls distinguish this from a one-sided
@@ -274,7 +289,13 @@ pub(super) fn paint_horizontal(
       }
     }
     let square = start + if internal && is_leading { width } else { 0 };
-    self::square(page, square, cross, horizontal, border.color);
+    self::square(
+      page,
+      square,
+      cross,
+      horizontal || (internal && is_leading),
+      border.color,
+    );
     if internal && !is_leading && horizontal && width > THICKNESS {
       Brush::DashDotStroked.strip(
         page,

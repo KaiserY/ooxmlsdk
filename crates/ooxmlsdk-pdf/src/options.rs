@@ -273,9 +273,14 @@ pub struct PdfOptions {
   /// formatting conventions.
   pub default_document_language: Option<String>,
 
-  /// Windows ANSI code page for legacy WMF and Excel 5/95 print captions.
-  /// `None` retains the default metafile mapping and workbook encoding.
+  /// Windows ANSI code page for legacy WMF, Excel 5/95 print captions and
+  /// PowerPoint printer text widths. `None` uses the default metafile mapping,
+  /// workbook encoding and nominal glyph advances.
   pub windows_ansi_code_page: Option<u16>,
+
+  /// Initial System font selected by Word's WMF conversion and playback DCs.
+  /// Unset uses the reference display. Selecting a font in the file overrides it.
+  pub word_wmf_system_font: Option<ooxmlsdk_layout::render::emf_wmf::WmfSystemFontProfile>,
 
   /// Available automatic hyphenation dictionaries, as BCP 47 language tags.
   /// `None` uses the bundled provider's full language set. Set this when
@@ -347,6 +352,7 @@ impl Default for PdfOptions {
       format_locale: None,
       default_document_language: None,
       windows_ansi_code_page: None,
+      word_wmf_system_font: None,
       automatic_hyphenation_languages: None,
       english_hyphenation_dictionary: None,
       update_fields_at_print: None,

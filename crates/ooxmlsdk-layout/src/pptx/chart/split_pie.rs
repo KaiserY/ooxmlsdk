@@ -1,4 +1,4 @@
-//! Word's two plots share a fitted radius and a single set of point frames.
+//! The two plots in Word and Excel share a fitted radius and a single set of point frames.
 //! The extra point represents the secondary total in the primary pie.
 use super::{ChartFrame, PieChartModel, PlotRect, RadialChartKind, WordPieLabelSector};
 
@@ -13,6 +13,7 @@ type Position = (f32, f32);
 pub(super) struct Geometry {
   pub(super) points: Vec<Option<Point>>,
   pub(super) connectors: Vec<(Position, Position)>,
+  pub(super) bar_bounds: Option<PlotRect>,
 }
 
 impl Geometry {
@@ -158,7 +159,17 @@ impl Geometry {
         }
       }
     }
-    Self { points, connectors }
+    let bar_bounds = is_bar.then_some(PlotRect {
+      left: secondary_left,
+      top: cy - secondary_radius,
+      width: secondary_radius,
+      height: 2.0 * secondary_radius,
+    });
+    Self {
+      points,
+      connectors,
+      bar_bounds,
+    }
   }
 }
 

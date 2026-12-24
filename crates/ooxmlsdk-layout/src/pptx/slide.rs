@@ -330,6 +330,44 @@ pub(crate) struct DiagramDataResource {
 }
 
 impl DiagramDataResource {
+  pub(crate) fn presentation_model(mut model: dgm::DataModelRoot) -> dgm::DataModelRoot {
+    // custT freezes the size even when the run has no sz. PowerPoint uses
+    // its default SmartArt size in an unsized paragraph. An explicitly
+    // sized paragraph mark leaves the run at the normal text default.
+    for point in &mut model.point_list.xml_children {
+      let dgm::PointListChoice::Point(point) = point else {
+        continue;
+      };
+      if !point
+        .property_set
+        .as_deref()
+        .and_then(|p| p.text_changed)
+        .is_some_and(bool::from)
+      {
+        continue;
+      }
+      let Some(body) = point.text_body.as_deref_mut() else {
+        continue;
+      };
+      for paragraph in &mut body.paragraph {
+        let [a::ParagraphChoice::Run(run)] = paragraph.paragraph_choice.as_mut_slice() else {
+          continue;
+        };
+        let Some(properties) = run.run_properties.as_deref_mut() else {
+          continue;
+        };
+        if properties.font_size.is_none() && paragraph.paragraph_properties.is_none() {
+          let sized_mark = paragraph
+            .end_paragraph_run_properties
+            .as_deref()
+            .is_some_and(|p| p.font_size.is_some());
+          properties.font_size = Some(if sized_mark { 1800 } else { 3600 });
+        }
+      }
+    }
+    model
+  }
+
   pub(crate) fn drawing_ids(model: &dgm::DataModelRoot) -> impl Iterator<Item = &str> {
     model
       .data_model_extension_list
@@ -1152,7 +1190,7 @@ impl SlidePersist {
         related.relationship_id().to_owned(),
         DiagramDataResource {
           path: related.path(package).map(str::to_string),
-          model: model.clone(),
+          model: DiagramDataResource::presentation_model(model.clone()),
           drawing,
           image_resources: images,
         },
@@ -1457,6 +1495,7 @@ impl SlidePersist {
             control,
             relationship_id,
             resource.clone(),
+            [left_pt, top_pt, width_pt, height_pt],
           )
         }) {
           // `p:control@spid` binds the selected control to this VML preview.
@@ -1489,6 +1528,10 @@ impl SlidePersist {
         }
         let mut shape = Shape::new(super::drawingml::shape::ShapeService::GraphicObject);
         shape.shape_location = Some(self.shape_location);
+        if active_x_control.is_some() {
+          // A separate VML OLE control preview uses the CSS pixel frame.
+          shape.frame_type = super::drawingml::shape::FrameType::Ole;
+        }
         shape.name = active_x_control
           .as_ref()
           .and_then(|record| record.control.name.clone());
@@ -1775,6 +1818,7 @@ fn attach_vml_active_x_preview(
   control: &ActiveXControlRecord,
   relationship_id: &str,
   mut resource: ImageResource,
+  bounds_pt: [f32; 4],
 ) -> bool {
   let Some(control_relationship_id) = control.control.id.as_ref() else {
     return false;
@@ -1785,6 +1829,22 @@ fn attach_vml_active_x_preview(
   let Some(shape) = shapes.get_mut(*shape_index) else {
     return false;
   };
+
+  // PowerPoint also draws the VML object if any corresponding edge of
+  // its replacement picture differs by more than three points. Compare in
+  // EMUs so that a one-unit change at the boundary remains observable.
+  let [x, y, w, h] = bounds_pt.map(points_to_emu).map(i128::from);
+  let dx = i128::from(shape.position.x) - x;
+  let dy = i128::from(shape.position.y) - y;
+  let right = dx + i128::from(shape.size.cx) - w;
+  let bottom = dy + i128::from(shape.size.cy) - h;
+  let tolerance = 3 * i128::from(ooxmlsdk::units::EMUS_PER_POINT);
+  if [dx, dy, right, bottom]
+    .into_iter()
+    .any(|delta| delta.abs() > tolerance)
+  {
+    return false;
+  }
 
   if shape.name.is_none() {
     shape.name = control.control.name.clone();
@@ -2441,13 +2501,22 @@ mod tests {
       metafile_external_header: None,
       metafile_semantic_text_includes_raster_backdrop: true,
     };
-    assert!(attach_vml_active_x_preview(
-      &mut slide.shapes,
-      &slide.active_x_preview_shapes_by_relationship,
-      &record,
-      "rId1",
-      vml_resource.clone(),
-    ));
+    // Neither the origin nor the width differs by three points on its
+    // own. Their sum places the right edge on either side of the limit.
+    for (extra, merged) in [(1, false), (0, true)] {
+      let width = 111 + 333 + 2 * ooxmlsdk::units::EMUS_PER_POINT + extra;
+      assert_eq!(
+        attach_vml_active_x_preview(
+          &mut slide.shapes,
+          &slide.active_x_preview_shapes_by_relationship,
+          &record,
+          "rId1",
+          vml_resource.clone(),
+          [1.0, 0.0, units::emu_to_points(width), 1.0],
+        ),
+        merged
+      );
+    }
     assert_eq!(
       slide.shapes[0].position,
       super::super::drawingml::shape::Point { x: 111, y: 222 }

@@ -34,6 +34,21 @@ fn join_triangles(triangles: &mut Vec<Triangle>, start: Section, end: Section) {
 }
 
 pub(super) fn tube(path: &[Vertex], radius: f32) -> Vec<Triangle> {
+  tube_with_normal(path, radius, None)
+}
+
+/// The front and rear area outlines keep a hexagon vertex in their
+/// own plane. A vertical end and a steep segment share that orientation.
+pub(super) fn perspective_edge(a: Vertex, b: Vertex, radius: f32) -> Vec<Triangle> {
+  let normal = (a[2] == b[2]).then_some([b[1] - a[1], a[0] - b[0], 0.0]);
+  tube_with_normal(&[a, b], radius, normal)
+}
+
+pub(super) fn tube_with_normal(
+  path: &[Vertex],
+  radius: f32,
+  initial: Option<Vertex>,
+) -> Vec<Triangle> {
   let path = path.iter().copied().fold(Vec::new(), |mut points, point| {
     if points.last() != Some(&point) {
       points.push(point);
@@ -54,11 +69,11 @@ pub(super) fn tube(path: &[Vertex], radius: f32) -> Vec<Triangle> {
   // These paths follow the three physical chart axes. Preserve the native
   // initial frame and transport it through each bend; restarting a frame
   // on every edge changes the projected hexagon.
-  let normal = if directions[0][1].abs() > 0.5 {
+  let normal = initial.unwrap_or(if directions[0][1].abs() > 0.5 {
     [0.0, 0.0, 1.0]
   } else {
     [0.0, 1.0, 0.0]
-  };
+  });
   // A sloped area ridge also needs its ring perpendicular to the segment.
   let binormal = cross(directions[0], normal);
   let length = dot(binormal, binormal).sqrt();
@@ -171,7 +186,13 @@ fn lower(
   color: crate::common::Color,
   occlude_with_floor: bool,
 ) {
-  let radius = projection.pen_width(width, minimum) / projection.scale * 0.5;
+  let radius = if projection.camera_distance.is_some() && !projection.right_angle_axes {
+    // The perspective camera scales a model-space pen separately at
+    // every vertex. A screen-space ribbon loses its hexagonal section.
+    width.max(minimum) * projection.model_width / projection.input.width * 0.5
+  } else {
+    projection.pen_width(width, minimum) / projection.scale * 0.5
+  };
   let material = projection.unlit_pen_color(RgbColor {
     r: color.r,
     g: color.g,
@@ -276,10 +297,14 @@ pub(super) fn lower_grid(
   true
 }
 
-fn grid_path(projection: Chart3DProjection, position: f32, horizontal_value: bool) -> [Vertex; 5] {
+pub(super) fn grid_path(
+  projection: Chart3DProjection,
+  position: f32,
+  horizontal_value: bool,
+) -> [Vertex; 5] {
   // Native paths extend across their walls by twice the existing model
   // plane guard (.014 in a100-unit scene), before generating rounded caps.
-  let guard = 0.00014 * projection.model_width;
+  let guard = 2.0 * projection.parallel_plane_guard();
   let [w, h, d] = [
     projection.model_width,
     projection.model_height,
@@ -341,7 +366,7 @@ pub(super) fn lower_grid_over_floor(
   stroke: &crate::common::Stroke<'_>,
   minimum: f32,
 ) -> bool {
-  if !solid_pen(stroke) || stroke.color.a != 255 {
+  if !solid_opaque_pen(stroke) {
     return false;
   }
   let path = grid_path(projection, position, false);
@@ -357,14 +382,151 @@ pub(super) fn lower_grid_over_floor(
   true
 }
 
-pub(super) fn lower_floor_outline(
+fn mesh_pen(
+  scene: &mut word_pie_scene::Scene,
+  p: Chart3DProjection,
+  path: &[Vertex],
+  pen: &crate::common::Stroke<'_>,
+  device: f32,
+  bias: f32,
+) {
+  let color = p.unlit_pen_color(chart_common_color(pen.color));
+  let radius = p.pen_width(pen.width.0, device) / (2.0 * p.scale);
+  for triangle in tube(path, radius) {
+    let screen = triangle.map(|[x, y, z]| {
+      let (x, y) = p.project_model([
+        x - p.model_width * 0.5,
+        y - p.model_height * 0.5,
+        p.model_depth * 0.5 - z,
+      ]);
+      [f64::from(x), f64::from(y)]
+    });
+    scene.projected_triangle(
+      screen,
+      triangle.map(|v| f64::from(v[2] - p.model_depth * 0.5 + bias)),
+      [color; 3],
+      255,
+    );
+  }
+}
+
+pub(super) fn bar_axis(
+  scene: &mut word_pie_scene::Scene,
+  p: Chart3DProjection,
+  points: &[(f32, f32, f32)],
+  pen: &crate::common::Stroke<'_>,
+  device: f32,
+) {
+  // A front-axis pen receives a small positive depth bias over the
+  // coincident floor. The measured transition follows the complete
+  // camera depth range, including the guard planes and the print margin.
+  let span = p.model_depth
+    + 2.0 * p.parallel_plane_guard()
+    + p.model_width * (0.002 + 4.0 * device / p.input.width);
+  mesh_pen(scene, p, &axis_path(p, points), pen, device, 0.00026 * span);
+}
+
+pub(super) fn bar_mesh(
+  chart: &ClusteredColumnChart<'_>,
+  style: &ClusteredColumnStyle,
+  geometry: SeriesPlotGeometry<'_>,
+  scale: crate::render::chart::LinearAxisScale,
+  ticks: &[(f64, String)],
+) -> Option<word_pie_scene::Scene> {
+  use crate::common::ShapeStyleValue;
+  let p = geometry.projection_3d?;
+  let floor = &style.floor_style.stroke;
+  let grid = &style.value_major_gridline_stroke;
+  if !p.right_angle_axes
+    || p.model_pen_scale.is_none()
+    || style.chartsheet
+    || style
+      .planar_axis_strokes
+      .iter()
+      .chain([floor, grid])
+      .any(|s| matches!(s, ShapeStyleValue::Paint(pen) if !solid_opaque_pen(pen)))
+  {
+    return None;
+  }
+  let (mesh, _) = cartesian_prism::boxes(chart, style, geometry, false)?;
+  let mut scene = mesh.scene;
+  scene.snap_to_subpixels = true;
+  if chart.value_axis.is_none_or(|a| a.major_gridlines.is_some())
+    && let ShapeStyleValue::Paint(pen) = grid
+  {
+    for (value, _) in ticks {
+      let x = value_x(*value, scale, geometry.plot);
+      mesh_pen(
+        &mut scene,
+        p,
+        &grid_path(p, x, true),
+        pen,
+        style.stroke_scale,
+        0.0,
+      );
+    }
+  }
+  if let ShapeStyleValue::Paint(pen) = floor {
+    for rim in bar_floor_rims(p) {
+      mesh_pen(&mut scene, p, &rim, pen, style.stroke_scale, 0.0);
+    }
+  }
+  Some(scene)
+}
+
+// A horizontal bar exchanges the floor and side planes. The vertical
+// floor has two rims one plane thickness apart. Each return extends
+// through the back wall, just like the grid.
+fn bar_floor_rims(p: Chart3DProjection) -> [[Vertex; 5]; 2] {
+  let gap = 2.0 * p.parallel_plane_guard();
+  let x = if p.depth_vector().0 >= 0.0 {
+    [0.0, -gap]
+  } else {
+    [p.model_width, p.model_width + gap]
+  };
+  let h = p.model_height;
+  let d = p.model_depth;
+  x.map(|x| {
+    [
+      [x, h, d],
+      [x, h, -gap],
+      [x, 0.0, -gap],
+      [x, 0.0, d],
+      [x, h, d],
+    ]
+  })
+}
+
+pub(super) enum Wall {
+  Floor { occlude: bool },
+  BarFloor,
+  Back,
+}
+
+pub(super) fn replace_wall_outline(
+  items: &mut Vec<PageItem>,
+  index: usize,
+  projection: Chart3DProjection,
+  device: f32,
+  wall: Wall,
+) {
+  if let Some(PageItem::Path(path)) = items.get(index)
+    && let Some(stroke) = path.stroke.clone()
+    && lower_wall_outline(items, projection, &stroke, device, wall)
+    && let Some(PageItem::Path(path)) = items.get_mut(index)
+  {
+    path.stroke = None;
+  }
+}
+
+pub(super) fn lower_wall_outline(
   items: &mut Vec<PageItem>,
   projection: Chart3DProjection,
   stroke: &crate::common::Stroke<'_>,
   device: f32,
-  occlude_with_floor: bool,
+  wall: Wall,
 ) -> bool {
-  if !solid_pen(stroke) || stroke.color.a != 255 {
+  if !solid_opaque_pen(stroke) {
     return false;
   }
   let [w, h, d] = [
@@ -372,13 +534,41 @@ pub(super) fn lower_floor_outline(
     projection.model_height,
     projection.model_depth,
   ];
-  let path = [
-    [0.0, h, d],
-    [0.0, h, 0.0],
-    [w, h, 0.0],
-    [w, h, d],
-    [0.0, h, d],
-  ];
+  let path = match wall {
+    Wall::Floor { .. } => [
+      [0.0, h, d],
+      [0.0, h, 0.0],
+      [w, h, 0.0],
+      [w, h, d],
+      [0.0, h, d],
+    ],
+    Wall::BarFloor => {
+      for rim in bar_floor_rims(projection) {
+        lower(
+          items,
+          projection,
+          &rim,
+          stroke.width.0,
+          device,
+          stroke.color,
+          false,
+        );
+      }
+      return true;
+    }
+    Wall::Back => {
+      // The rear pen shares the grid's far face. Start with a vertical
+      // edge to preserve the orientation of the hexagonal pen at the turn.
+      let z = -2.0 * projection.parallel_plane_guard();
+      [
+        [0.0, 0.0, z],
+        [0.0, h, z],
+        [w, h, z],
+        [w, 0.0, z],
+        [0.0, 0.0, z],
+      ]
+    }
+  };
   lower(
     items,
     projection,
@@ -386,9 +576,23 @@ pub(super) fn lower_floor_outline(
     stroke.width.0,
     device,
     stroke.color,
-    occlude_with_floor,
+    matches!(wall, Wall::Floor { occlude: true }),
   );
   true
+}
+
+fn axis_path(camera: Chart3DProjection, points: &[(f32, f32, f32)]) -> Vec<Vertex> {
+  points
+    .iter()
+    .map(|&(x, y, depth)| {
+      let [x, y, z] = camera.model_point(x, y, depth);
+      [
+        x + camera.model_width * 0.5,
+        y + camera.model_height * 0.5,
+        camera.model_depth * 0.5 - z,
+      ]
+    })
+    .collect()
 }
 
 pub(super) fn lower_styled_axis(
@@ -398,18 +602,8 @@ pub(super) fn lower_styled_axis(
   stroke: &crate::common::Stroke<'static>,
   device: f32,
 ) {
-  if solid_pen(stroke) && stroke.color.a == 255 {
-    let path = points
-      .iter()
-      .map(|&(x, y, depth)| {
-        let [x, y, z] = camera.model_point(x, y, depth);
-        [
-          x + camera.model_width * 0.5,
-          y + camera.model_height * 0.5,
-          camera.model_depth * 0.5 - z,
-        ]
-      })
-      .collect::<Vec<_>>();
+  if solid_opaque_pen(stroke) {
+    let path = axis_path(camera, points);
     lower(
       items,
       camera,
@@ -426,6 +620,10 @@ pub(super) fn lower_styled_axis(
       .collect::<Vec<_>>();
     lower_projected_chart_grid(items, &projected, stroke, Some(camera), device);
   }
+}
+
+pub(super) fn solid_opaque_pen(stroke: &crate::common::Stroke<'_>) -> bool {
+  stroke.color.a == 255 && solid_pen(stroke)
 }
 
 fn solid_pen(stroke: &crate::common::Stroke<'_>) -> bool {
@@ -496,6 +694,18 @@ mod tests {
     for x in 5..35 {
       assert_eq!(image.get_pixel(x, 10).0, [0, 0, 0, 255]);
     }
+  }
+
+  #[test]
+  fn perspective_prism_keeps_the_first_ray_in_the_series_plane() {
+    for b in [[0.0, 1.0, 0.0], [0.8, 0.6, 0.0], [0.6, -0.8, 0.0]] {
+      let edge = perspective_edge([0.0; 3], b, 0.25);
+      let start = edge[0][0];
+      assert_eq!(start[2], 0.0);
+      assert!(dot(start, b).abs() < 1e-6);
+      assert!((dot(start, start) - 0.0625).abs() < 1e-6);
+    }
+    assert!(perspective_edge([0.0; 3], [0.0; 3], 1.0).is_empty());
   }
 
   #[test]

@@ -211,7 +211,7 @@ pub(super) fn import(
     && !compatibility.is_some_and(|options| options.do_not_break_wrapped_tables);
   let mut table = Table {
     recovered_absolute_grid: false,
-    wordprocessing_shape_paint_grid: false,
+    shape_host: None,
     column_widths_pt: if use_cell_widths {
       Vec::new()
     } else {

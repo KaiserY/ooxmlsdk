@@ -14,7 +14,7 @@ pub(super) fn solid(border: BorderStyle) -> bool {
     && border.spacing_pt >= 0.0
 }
 
-fn truncated_dots(points: f32) -> Option<i64> {
+pub(super) fn truncated_dots(points: f32) -> Option<i64> {
   if !points.is_finite() || points < 0.0 {
     return None;
   }

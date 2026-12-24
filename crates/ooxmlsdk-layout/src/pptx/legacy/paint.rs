@@ -350,13 +350,14 @@ fn gradient(properties: &PropertyMap<'_>, context: &SlideContext<'_>) -> Option<
   let secondary = endpoint(0x0183, secondary);
   let ramp = shade_colors(properties, context, primary.a, secondary.a);
   let mut stops;
+  let freeform_brush = kind == 6 && properties.contains_key(&0x0145);
   let geometry = if matches!(kind, 5 | 6) {
     // Concentric fills run from the focus to the outline.
     stops = ramp.unwrap_or_else(|| path_stops(primary, secondary, focus));
     a::GradientFillChoice::PathGradientFill(Box::new(a::PathGradientFill {
-      // MS-ODRAW msofillShadeShape follows the authored outline.
-      // Only msofillShadeCenter uses the bounding rectangle.
-      path: Some(if kind == 6 {
+      // PowerPoint keeps msofillShadeShape on presets, but converts
+      // freeforms with an explicit pVertices array to a rectangle brush.
+      path: Some(if kind == 6 && !freeform_brush {
         a::PathShadeValues::Shape
       } else {
         a::PathShadeValues::Rectangle
@@ -412,40 +413,6 @@ fn gradient(properties: &PropertyMap<'_>, context: &SlideContext<'_>) -> Option<
     gradient_fill_choice: Some(geometry),
     ..Default::default()
   })))
-}
-
-// PowerPoint uses the complete cap width when computing a legacy dash.
-// In particular a round system dot is a zero-length centerline. Resolve
-// the pattern in multiples of the pen width before group placement.
-fn dash_pattern(
-  properties: &PropertyMap<'_>,
-  cap: Option<a::LineCapValues>,
-) -> Option<a::OutlineChoice2> {
-  use ooxmlsdk::simple_type::DrawingmlPercentageValue;
-  let preset = common::StrokeDashPreset::from_office_art(number(properties, 0x01ce)?)?;
-  let pen = common::Stroke {
-    width: common::Pt(1.0),
-    cap: cap.map(|value| match value {
-      a::LineCapValues::Round => common::StrokeCap::Round,
-      a::LineCapValues::Square => common::StrokeCap::Square,
-      a::LineCapValues::Flat => common::StrokeCap::Flat,
-    }),
-    ..Default::default()
-  };
-  let percentage =
-    |value: common::Pt| DrawingmlPercentageValue::Decimal((value.0 * 100_000.) as i32);
-  let lengths = pen.preset_dash_lengths(preset, 1.0)?;
-  Some(a::OutlineChoice2::CustomDash(a::CustomDash {
-    dash_stop: lengths
-      .as_chunks::<2>()
-      .0
-      .iter()
-      .map(|&[dash, space]| a::DashStop {
-        dash_length: percentage(dash),
-        space_length: percentage(space),
-      })
-      .collect(),
-  }))
 }
 
 const BEVEL_EMU: u32 = 13_500;
@@ -585,16 +552,30 @@ pub(super) fn outline(properties: &PropertyMap<'_>) -> Option<Box<a::Outline>> {
     2 => Some(a::LineCapValues::Flat),
     _ => None,
   });
-  let dash = dash_pattern(properties, cap);
+  // MS-ODRAW lineStyle describes the bands of one pen. Preserve the
+  // compound type for the same path expansion as DrawingML outlines.
+  let compound = number(properties, 0x01cd).and_then(|v| match v {
+    1 => Some(a::CompoundLineValues::Double),
+    2 => Some(a::CompoundLineValues::ThickThin),
+    3 => Some(a::CompoundLineValues::ThinThick),
+    4 => Some(a::CompoundLineValues::Triple),
+    _ => None,
+  });
+  // Keep the preset until the final path tells us whether its caps protrude.
+  let dash = number(properties, 0x01ce)
+    .and_then(common::drawingml_stroke::office_art_dash)
+    .filter(|&preset| preset != a::PresetLineDashValues::Solid)
+    .map(|preset| a::OutlineChoice2::PresetDash(a::PresetDash { val: Some(preset) }));
   let join = number(properties, 0x01d6).and_then(|v| match v {
     0 => Some(a::OutlineChoice3::LineJoinBevel),
     1 => Some(a::OutlineChoice3::Miter(a::Miter::default())),
     2 => Some(a::OutlineChoice3::Round),
     _ => None,
   });
-  if dash.is_some() || cap.is_some() || join.is_some() {
+  if dash.is_some() || cap.is_some() || join.is_some() || compound.is_some() {
     let style = outline.get_or_insert_with(Default::default);
     style.cap_type = cap;
+    style.compound_line_type = compound;
     style.outline_choice2 = dash;
     style.outline_choice3 = join;
   }

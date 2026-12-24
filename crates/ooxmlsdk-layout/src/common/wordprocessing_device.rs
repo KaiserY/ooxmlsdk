@@ -10,6 +10,7 @@
 pub use super::fixed_output_device::PageCoordinates;
 
 mod line_baseline;
+pub(crate) use line_baseline::scene_line;
 pub use line_baseline::{frame as line_frame, realize as line_baseline};
 
 mod line_advances;
@@ -53,7 +54,13 @@ pub(crate) fn legacy_measurement_line_cell(
 /// dimensions. Native controls cover the supported stocks in both orientations.
 /// This conservative recognition does not infer other custom-paper profiles.
 pub fn page_coordinates(width_pt: f32, height_pt: f32) -> Option<PageCoordinates> {
-  let size = [width_pt, height_pt];
+  let (dots, mm) = page_reference([width_pt, height_pt])?;
+  let viewport = [width_pt, height_pt]
+    .map(|pt| (f64::from(pt) * super::fixed_output_device::SOURCE_DPI / 72.0).round() as i32);
+  Some(PageCoordinates::from_reference(viewport, dots, mm))
+}
+
+fn page_reference(size: [f32; 2]) -> Option<([i32; 2], [i32; 2])> {
   let millimeters = size.map(|pt| (f64::from(pt) * 25.4 / 72.0).round() as i32);
   let references = super::fixed_output_device::STANDARD_REFERENCES
     .into_iter()
@@ -73,13 +80,30 @@ pub fn page_coordinates(width_pt: f32, height_pt: f32) -> Option<PageCoordinates
       ),
     ] {
       if millimeters == paper_mm {
-        let viewport = size
-          .map(|pt| (f64::from(pt) * super::fixed_output_device::SOURCE_DPI / 72.0).round() as i32);
-        return Some(PageCoordinates::from_reference(viewport, dots, mm));
+        return Some((dots, mm));
       }
     }
   }
   None
+}
+
+/// Fractional origin and size of an SVG canvas in Word's fixed-output picture.
+/// The recording frame spans pixel centers in integer hundredths of a mm,
+/// including a half-pixel at the leading edge. GDI+ playback includes the
+/// final pixel. A square canvas can therefore have different axis scales.
+pub fn svg_picture_frame(page_pt: [f32; 2], canvas_px: [f32; 2]) -> Option<[f32; 4]> {
+  let (dots, mm) = page_reference(page_pt)?;
+  let axis = |i: usize| {
+    let pitch = f64::from(mm[i] * 100) / f64::from(dots[i]);
+    let pixels = f64::from(canvas_px[i]);
+    let start = (-0.5 * pitch).floor();
+    let end = ((pixels - 0.5) * pitch).floor();
+    let span = end - start + pitch;
+    ((-start / span) as f32, (pixels * pitch / span) as f32)
+  };
+  let (x, width) = axis(0);
+  let (y, height) = axis(1);
+  Some([x, y, width, height])
 }
 
 /// Recover an authored twip box only when its f32 representation is exact.
@@ -340,6 +364,23 @@ impl MeasurementFont {
 #[cfg(test)]
 mod tests {
   use super::{MeasurementFont, PageCoordinates, page_coordinates};
+
+  #[test]
+  fn word_svg_playback_uses_independent_reference_axes() {
+    // 198.75pt square pictures in native landscape A5 output. A 112px
+    // square records 474 by 475 hundredths of a millimeter on that DC.
+    let page = [595.32, 419.52];
+    let [x, y, w, h] = super::svg_picture_frame(page, [32.0, 16.0]).unwrap();
+    for (axis, expected) in [x, y, x + w, y + h]
+      .into_iter()
+      .zip([76.252, 80.258, 268.227, 266.626])
+    {
+      assert!((72.0 + axis * 198.75 - expected).abs() < 0.01);
+    }
+    let [_, _, w, h] = super::svg_picture_frame(page, [112.0; 2]).unwrap();
+    assert!(w > h);
+    assert!(super::svg_picture_frame([432.0, 432.0], [32.0; 2]).is_none());
+  }
 
   #[test]
   fn folio_word_pages_retain_the_a3_reference_dc_and_their_own_viewport() {

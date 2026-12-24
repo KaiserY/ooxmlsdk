@@ -44,7 +44,9 @@ pub(super) fn lower(
   let perspective_bar = kind == ChartSeriesKind::Bar && !camera.right_angle_axes;
   let perspective_chartsheet_column =
     style.chartsheet && kind == ChartSeriesKind::Column && !camera.right_angle_axes;
-  let projected_texture = perspective_bar;
+  let parallel_chartsheet_column =
+    worksheet_3d::parallel_column_chartsheet(chart, style.chartsheet);
+  let projected_texture = perspective_bar || parallel_chartsheet_column;
   let plot = camera.input;
   let floor_point = |u: f32, v: f32| {
     if kind == ChartSeriesKind::Bar {
@@ -56,20 +58,36 @@ pub(super) fn lower(
   let (width_px, height_px, category_span, depth_span) = if projected_texture {
     // The receiver uses independent power-of-two texture axes. Camera-yaw and
     // depth controls retain the normalized world coordinates in both axes.
-    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
-      .map(|(u, v)| camera.project_model(floor_point(u, v)));
-    let edge =
-      |a: usize, b: usize| (corners[a].0 - corners[b].0).hypot(corners[a].1 - corners[b].1);
-    let extent = |a, b| {
-      let pixels = (a + b) * 0.5 / crate::units::POINTS_PER_CSS_PIXEL;
+    let extent = |span: f32| {
+      let mut pixels = span / crate::units::POINTS_PER_CSS_PIXEL;
+      // Projected walls request enough texels to enclose the full
+      // edge before selecting the power-of-two allocation.
+      if perspective_bar {
+        pixels = pixels.ceil();
+      }
       // The shadow receiver retains at least 16 texels per axis. A shallow
       // box-bar floor can project to only six screen pixels. Its opacity ramp
       // still traverses the first pair of samples of a 16-texel texture.
       crate::common::drawingml_3d::material_texture_extent(pixels)
         .map(|n| n.clamp(16, TEXTURE_SIZE) as f32)
     };
-    let width = extent(edge(0, 1), edge(2, 3))?;
-    let height = extent(edge(0, 2), edge(1, 3))?;
+    // In a parallel volume the receiver keeps the unforeshortened model
+    // axes. Only the subsequent projection compresses the floor depth.
+    let (width, height) = if parallel_chartsheet_column {
+      (
+        extent(camera.scale * category_extent)?,
+        extent(camera.scale * camera.model_depth)?,
+      )
+    } else {
+      let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(u, v)| camera.project_model(floor_point(u, v)));
+      let edge =
+        |a: usize, b: usize| (corners[a].0 - corners[b].0).hypot(corners[a].1 - corners[b].1);
+      (
+        extent((edge(0, 1) + edge(2, 3)) * 0.5)?,
+        extent((edge(0, 2) + edge(1, 3)) * 0.5)?,
+      )
+    };
     (
       width,
       height,
@@ -163,9 +181,14 @@ pub(super) fn lower(
   let padding = (radius * y_scale.max(1.0)).ceil() as u32 + 1;
   let (width, height) = (width_px as u32, height_px as u32);
   let mut mask = Surface::new(width + 2 * padding, height + 2 * padding)?;
+  // Projected receiver textures rasterize the footprint at texel
+  // centers before dilation and blur. Fractional coverage can add a
+  // whole extra row to the narrow depth axis of a horizontal bar.
+  let mut paint = RasterPaint::solid(AlphaColor::BLACK);
+  paint.anti_alias = !projected_texture;
   mask.fill_path(
     &footprints.finish()?,
-    &RasterPaint::solid(AlphaColor::BLACK),
+    &paint,
     FillRule::Winding,
     Transform::from_translate(padding as f32, padding as f32),
   );
@@ -179,7 +202,13 @@ pub(super) fn lower(
     },
     effect.color,
     false,
-    GlowSpreadKernel::Disk,
+    if perspective_bar {
+      // Along the short texture axis the outermost row retains the
+      // expanded category footprint before the Gaussian pass.
+      GlowSpreadKernel::Square
+    } else {
+      GlowSpreadKernel::Disk
+    },
   );
   let image = image::imageops::crop_imm(&image, padding, padding, width, height).to_image();
   let vertices = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {

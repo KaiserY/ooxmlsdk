@@ -7,7 +7,7 @@ use crate::common::{
   DrawingPath, Pt, Rect, TextFollowPath, TextWarp,
   drawingml_custom_geometry::ArcSubdivision,
   drawingml_geometry::transform_commands,
-  drawingml_text_warp::{TextWarpLine, follow_path_device_paths, set_text_warp},
+  drawingml_text_warp::{TextWarpLine, device_paths, set_text_warp},
   text_warp_projection::common_commands_to_bez_path,
 };
 use crate::model::PageItem;
@@ -91,7 +91,7 @@ pub(super) fn apply(
   }
   // GFX constructs the arc in unit circle coordinates and scales the result
   // to the shape's elliptical frame. The adjustment is a parameter angle.
-  let Some(paths) = follow_path_device_paths(
+  let Some(paths) = device_paths(
     preset,
     0.0,
     0.0,
@@ -195,6 +195,7 @@ pub(super) fn apply(
           paint_bounds,
           boundaries: vec![transform_commands(commands, to_page)],
           word_envelope: false,
+          envelope_samples: None,
           follow_path: Some(path),
           vml_fit_path: None,
           vml_trim_band: None,

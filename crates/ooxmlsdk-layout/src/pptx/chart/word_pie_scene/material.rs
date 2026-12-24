@@ -11,7 +11,10 @@ use crate::common::drawingml_3d::{
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
 pub(super) fn diffuse(projector: &Projector, point: Point3, light: VertexLight) -> ([f64; 3], f64) {
-  if projector.material != Some(a::PresetMaterialTypeValues::Clear) {
+  if !matches!(
+    projector.material,
+    Some(a::PresetMaterialTypeValues::Clear | a::PresetMaterialTypeValues::Metal)
+  ) {
     return (light.diffuse, 255.0);
   }
   let Some(camera) = projector.camera else {
@@ -34,14 +37,15 @@ pub(super) fn diffuse(projector: &Projector, point: Point3, light: VertexLight) 
   let alpha = (255.0 * material_surface_alpha_factor(light.normal, view, projector.material))
     .floor()
     .clamp(0.0, 255.0);
-  let shade = 0.4 + 0.75 / 3.0_f32.sqrt() * (-light.normal.iter().sum::<f32>()).max(0.0);
-  let shade = apply_material_diffuse_fresnel([shade; 3], light.normal, view, projector.material)[0];
-  let channel = |c| quantize_gouraud_channel(f32::from(c) / 255.0 * shade * (alpha / 255.0));
-  let color = super::RgbColor {
-    r: channel(light.source_color.r),
-    g: channel(light.source_color.g),
-    b: channel(light.source_color.b),
-  };
+  // Metal lightens the already lit vertex toward white at grazing angles.
+  // A black cap at 30 degrees returns 16, while a textured cap multiplies
+  // the gradient by this light after interpolating its white vertices.
+  let shade = super::super::office_perspective_chart_diffuse_factor(light.normal);
+  let c = light.source_color;
+  let lit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0 * shade);
+  let [r, g, b] = apply_material_diffuse_fresnel(lit, light.normal, view, projector.material)
+    .map(|v| quantize_gouraud_channel(v * (alpha / 255.0)));
+  let color = super::RgbColor { r, g, b };
   (vertex_rgb(color), f64::from(alpha))
 }
 
@@ -63,13 +67,38 @@ pub(super) fn specular(
   let reflected = normal.map(|n| 2.0 * normal_light * n - light);
   let view = camera.view(point, sine, cosine);
   let reflected_view = reflected.iter().zip(view).map(|(r, v)| r * v).sum::<f64>() / 0.75;
-  (255.0
+  255.0
     * f64::from(specularity)
     * 0.75
     * reflected_view
       .max(0.0)
-      .powf(f64::from(material_specular_power(preset))))
-  .floor()
+      .powf(f64::from(material_specular_power(preset)))
+}
+
+pub(super) fn apply_metal_highlight(
+  vertex: &mut super::Vertex,
+  color: super::RgbColor,
+  incident: f64,
+  textured: bool,
+) {
+  // A solid metal point has a colored specular attribute. On a texture,
+  // native black-to-white ramps retain half the highlight at black and
+  // all of it at white. Split the light across the texture multiplication
+  // and the additive stage so both parts interpolate with the triangle.
+  let reflected = if textured {
+    vertex.specular = incident.floor() * 0.5;
+    [vertex.specular; 3]
+  } else {
+    crate::common::drawingml_3d::shape_surface_specular(
+      [incident as f32; 3],
+      Some(a::PresetMaterialTypeValues::Metal),
+      [color.r, color.g, color.b],
+    )
+    .map(|v| f64::from(v.floor()))
+  };
+  for (diffuse, specular) in vertex.color.iter_mut().zip(reflected) {
+    *diffuse += specular;
+  }
 }
 
 #[cfg(test)]

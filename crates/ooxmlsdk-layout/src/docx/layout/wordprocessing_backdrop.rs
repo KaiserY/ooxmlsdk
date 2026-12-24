@@ -14,11 +14,12 @@ pub(super) struct HostedBackdropInput<'a> {
   pub glow: Option<&'a WordprocessingStatic3dGlowSource>,
   pub ink_origin: (f32, f32),
   pub model: FrameBounds,
+  pub scene_drawable: Option<effects::EffectOutputBounds>,
   pub target_bounds: common::Rect,
   pub target_dimensions: (u32, u32),
   pub target_pixels_per_point: f32,
   pub allocation_pixels_per_point: f32,
-  pub rotation_deg: f32,
+  pub projection: common::drawingml_3d::Static3dProjection,
   pub antialiasing: raster::RasterPrimitiveAntialiasing,
   pub has_reflection: bool,
   pub final_grid: Option<common::drawingml_3d::Static3dTextFinalGrid>,
@@ -38,11 +39,12 @@ pub(super) fn render(input: HostedBackdropInput<'_>) -> Option<HostedBackdropOut
     glow,
     ink_origin,
     model,
+    scene_drawable,
     target_bounds,
     target_dimensions,
     target_pixels_per_point: ppp,
     allocation_pixels_per_point,
-    rotation_deg,
+    projection,
     antialiasing,
     has_reflection,
     final_grid,
@@ -51,13 +53,22 @@ pub(super) fn render(input: HostedBackdropInput<'_>) -> Option<HostedBackdropOut
   // Keep a separate graph so neither UV bounds nor nested finite masks
   // inherit fixed-output guards. The caller's final crop remains unchanged.
   let graph = graph.without_bitmap_allocation_guards();
-  let (complete, source_bounds) = source_geometry(&graph, source, glow.map(|g| g.bounds))?;
-  let bounds = common_rect(
-    ink_origin.0 + complete.left_pt,
-    ink_origin.1 + complete.top_pt,
-    complete.right_pt - complete.left_pt,
-    complete.bottom_pt - complete.top_pt,
-  );
+  let (complete, source_bounds) = source_geometry(&graph, source, glow.map(|g| g.bounds), false)?;
+  let bounds = if let Some(drawable) = scene_drawable {
+    common_rect(
+      drawable.left_pt,
+      drawable.top_pt,
+      drawable.right_pt - drawable.left_pt,
+      drawable.bottom_pt - drawable.top_pt,
+    )
+  } else {
+    common_rect(
+      ink_origin.0 + complete.left_pt,
+      ink_origin.1 + complete.top_pt,
+      complete.right_pt - complete.left_pt,
+      complete.bottom_pt - complete.top_pt,
+    )
+  };
   let target_mapping = raster::PageToRasterMapping {
     width_px: target_dimensions.0,
     height_px: target_dimensions.1,
@@ -82,7 +93,7 @@ pub(super) fn render(input: HostedBackdropInput<'_>) -> Option<HostedBackdropOut
       width_px: model.width_pt * ppp,
       height_px: model.height_pt * ppp,
     },
-    common::drawingml_3d::camera_projection(&style.scene, rotation_deg),
+    projection,
     plane_z_pt,
     allocation_pixels_per_point,
   )?;
@@ -135,10 +146,15 @@ pub(super) fn render(input: HostedBackdropInput<'_>) -> Option<HostedBackdropOut
     None
   };
   let glow_mask = if let Some(glow) = glow {
-    Some(draw(
-      &glow.material,
-      raster::RasterPrimitiveAntialiasing::PerPrimitive,
-    )?)
+    // Word rasterizes the grouped glyph silhouette at the backdrop
+    // texel centers. Alpha outset ceilings every nonzero sample, so
+    // antialiasing the mask here also widens the reflected glow.
+    let sampling = if scene_drawable.is_some() {
+      raster::RasterPrimitiveAntialiasing::Aliased
+    } else {
+      raster::RasterPrimitiveAntialiasing::PerPrimitive
+    };
+    Some(draw(&glow.material, sampling)?)
   } else {
     None
   };
@@ -246,10 +262,11 @@ pub(super) fn render(input: HostedBackdropInput<'_>) -> Option<HostedBackdropOut
   })
 }
 
-fn source_geometry(
+pub(super) fn source_geometry(
   graph: &effects::ImageEffectContainer,
   source: WordprocessingEffectRectangles,
   glow: Option<effects::EffectOutputBounds>,
+  grouped: bool,
 ) -> Option<(
   effects::EffectOutputBounds,
   effects::ImageEffectSourceBounds,
@@ -267,7 +284,7 @@ fn source_geometry(
     } else {
       None
     };
-  if glow.is_some() {
+  if glow.is_some() && !grouped {
     effects::bind_wordprocessing_glow_mask(&mut remaining);
   }
   effects::bind_wordprocessing_reflection_paint(&mut remaining);
@@ -277,7 +294,7 @@ fn source_geometry(
     reflection_paint: Some(source.paint),
     ..Default::default()
   };
-  let complete = effects::container_output_bounds_with_sources(
+  let mut complete = effects::container_output_bounds_with_sources(
     &remaining,
     source.paint,
     source.anchor,
@@ -285,5 +302,12 @@ fn source_geometry(
     source.ramp,
     sources,
   )?;
+  if grouped && glow.is_some() {
+    // Horizontally Word encloses the stroke in the printer's pixel centers.
+    // Vertical metrics already include the adjusted line baseline.
+    let guard = 0.5 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+    complete.left_pt -= guard;
+    complete.right_pt += guard;
+  }
   Some((complete, sources))
 }

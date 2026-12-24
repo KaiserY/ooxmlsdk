@@ -53,13 +53,7 @@ impl AxisTitle {
     let bounds = self.manual.map_or(bounds, |manual| {
       apply_manual_text_layout(frame, bounds, manual)
     });
-    let center = (
-      bounds.left + bounds.width * 0.5,
-      bounds.top + bounds.height * 0.5,
-    );
-    self.text.bounds.left = center.0 - self.text.bounds.width * 0.5;
-    self.text.bounds.top = center.1 - self.text.bounds.height * 0.5;
-    self.text.rotation_center = Some(center);
+    self.text.center_in(bounds);
     self.text.paint_clip = Some(common_rect(
       frame.x_pt,
       frame.y_pt,

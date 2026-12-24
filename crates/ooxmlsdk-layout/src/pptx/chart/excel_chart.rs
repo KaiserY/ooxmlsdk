@@ -305,7 +305,7 @@ struct ManualLegendCaption<'a> {
   natural_line: f32,
 }
 
-pub(crate) fn manual_filled_legend_key_gap(key_width: f32, device: f32) -> f32 {
+pub(crate) fn filled_legend_key_gap(key_width: f32, device: f32) -> f32 {
   (key_width * 0.5 - device / 3.0).max(0.0)
 }
 
@@ -313,11 +313,15 @@ pub(super) fn radial_shadow(
   path: &crate::common::PathItem<'static>,
   effects: &crate::common::drawingml_image_effects::ImageEffectContainer,
   dpi: f32,
+  scale: f32,
 ) -> Option<ImageItem> {
   use crate::common::drawingml_geometry::{transform_commands, transform_rect_bounds};
   use crate::common::drawingml_image_effects as fx;
 
-  if fx::simple_outer_shadow_translation(effects).is_some() {
+  if scale <= 0.0 || !scale.is_finite() {
+    return None;
+  }
+  if scale == 1.0 && fx::simple_outer_shadow_translation(effects).is_some() {
     return printer_chart_backdrop(path, effects, dpi, None);
   }
   // Excel projects a scaled chart-area caster before applying the balanced
@@ -335,7 +339,10 @@ pub(super) fn radial_shadow(
       f64::from(path.bounds.size.height.0),
     ),
   );
-  let transform = fx::outer_shadow_caster_transform(effect, bounds)?;
+  // The chart is still in worksheet coordinates. A separate shadow
+  // bitmap uses page points for both the printer grid and blur tier.
+  let transform =
+    kurbo::Affine::scale(f64::from(scale)) * fx::outer_shadow_caster_transform(effect, bounds)?;
   let bounds = transform_rect_bounds(bounds, transform);
   let mut caster = path.clone();
   caster.bounds = common_rect(
@@ -349,8 +356,12 @@ pub(super) fn radial_shadow(
     let moved = transform * kurbo::Point::new(f64::from(point.x.0), f64::from(point.y.0));
     *point = common_point(moved.x as f32, moved.y as f32);
   }
-  if let Some(stroke) = &mut caster.stroke {
-    stroke.width.0 *= transform.determinant().abs().sqrt() as f32;
+  if matches!(caster.fill, crate::common::Fill::None) {
+    if let Some(stroke) = &mut caster.stroke {
+      stroke.width.0 *= transform.determinant().abs().sqrt() as f32;
+    }
+  } else {
+    caster.stroke = None;
   }
   let mut effects = effects.clone();
   if let fx::ImageEffect::OuterShadow {
@@ -362,7 +373,22 @@ pub(super) fn radial_shadow(
     *transform = fx::ImageEffectTransform::IDENTITY;
     *distance_px = 0.0;
   }
-  printer_chart_backdrop(&caster, &effects, dpi, None)
+  fx::scale_container_pixel_lengths(&mut effects, scale);
+  let shadow = fx::simple_outer_shadow_translation(&effects)?;
+  let divisor = fx::direct2d_balanced_blur_prescale_divisor(shadow.blur_radius_px);
+  let mut image = super::sampled_chart_backdrop(
+    &caster,
+    &effects,
+    shadow,
+    dpi / (72.0 * divisor as f32),
+    None,
+    super::ShadowAllocation::WorksheetRadial,
+  )?;
+  image.x_pt /= scale;
+  image.y_pt /= scale;
+  image.width_pt /= scale;
+  image.height_pt /= scale;
+  Some(image)
 }
 
 pub(super) fn lower_manual_filled_legend(
@@ -446,7 +472,7 @@ pub(super) fn lower_manual_filled_legend(
   let key_x = bounds.left
     + ((bounds.width - key_width - maximum_caption) * 0.5).max(0.0)
     + single_entry_inset;
-  let gap = manual_filled_legend_key_gap(key_width, style.stroke_scale);
+  let gap = filled_legend_key_gap(key_width, style.stroke_scale);
   push_chart_box(items, bounds, &style.legend_frame_style, style.stroke_scale);
   for (index, caption) in captions.into_iter().take(count).enumerate() {
     let center = row_center(index, count);
@@ -1116,6 +1142,31 @@ impl SideAxisBands {
   }
 }
 
+pub(super) fn plot_marker_cell(
+  symbol: c::MarkerStyleValues,
+  frame: ChartFrame,
+  x: f32,
+  y: f32,
+  size: f32,
+) -> (f32, f32, f32) {
+  use c::MarkerStyleValues::{Diamond, Square, Triangle};
+  let dot = super::WORD_FIXED_CHART_DATA_EDGE_GRID_PT;
+  let dots = (size / dot).round();
+  let (side, shift) = match symbol {
+    // The square is a rectangle with a rounded origin and extent. The
+    // polygon vertices use whole, symmetric radii around the data point.
+    Square => (dots * dot, (dots * 0.5 - (size * 0.5 / dot).round()) * dot),
+    Diamond | Triangle => ((dots * 0.5).floor() * 2.0 * dot, 0.0),
+    _ => return (x, y, size),
+  };
+  // The point and chart origin enter the printer grid independently. The
+  // page then places the recorded path relative to the exact chart frame.
+  let center = |point: f32, origin: f32| {
+    origin + ((point / dot).round() - (origin / dot).round()) * dot + shift
+  };
+  (center(x, frame.x_pt), center(y, frame.y_pt), side)
+}
+
 pub(super) fn line_marker_geometry(
   symbol: c::MarkerStyleValues,
   x: f32,
@@ -1504,7 +1555,6 @@ pub(crate) fn worksheet_category_layout(
     });
   if category.axis_position.val != c::AxisPositionValues::Top
     && left_value_axis
-    && chart.title_rotation_deg.abs() <= f32::EPSILON
     && chart.category_axis_title_layout.is_none()
     && chart.value_axis_title_layout.is_none()
     && (matches!(chart.legend_position, None | Some(ChartLegendPosition::Top))
@@ -1613,22 +1663,106 @@ pub(super) fn measure_category_label_band(
   // lblOffset changes the gap by a quarter cell per 100%, with a 3pt minimum
   // step. The natural font line still spaces additional wrapped lines.
   let cell = word_chart_symbol_line_height(vertical);
-  let offset = axis
-    .label_offset
-    .as_ref()
-    .and_then(|offset| offset.val)
-    .unwrap_or(100);
-  let gap = 2.0 * manual_major_tick_length(vertical)
-    + (f32::from(offset) / 100.0 - 1.0) * (cell * 0.25).max(3.0 * device);
+  let gap = category_caption_gap(vertical, axis.label_offset.as_ref(), device);
   labels.band_height += cell - labels.natural_line + gap - labels.label_gap;
   labels.label_gap = gap;
+}
+
+/// A sheet category is aligned with its fitted, unkerned width. Excel
+/// rounds cumulative origins and glyph size separately on the printer.
+pub(crate) fn push_oblique_category(
+  items: &mut Vec<PageItem>,
+  metrics: &mut TextMetrics,
+  (center, axis_y): (f32, f32),
+  angle: f32,
+  text: &str,
+  design: &TextStyle,
+) {
+  if text.is_empty() {
+    return;
+  }
+  let face = metrics.vertical_metrics_for_text(text, design);
+  let mut paint = design.clone();
+  crate::docx::quantize_word_fixed_output_text_style(&mut paint);
+  paint.rotation_deg = angle;
+  let width = if let Some((width, advances)) = chart_device_advances(text, design, metrics) {
+    paint.semantic_character_advances_pt = Some(advances);
+    width
+  } else {
+    metrics.measure_text(text, design)
+  };
+  let (x, y, pivot) = category_label_origin(
+    center,
+    axis_y + category_caption_gap(face, None, 1.),
+    width,
+    word_chart_symbol_line_height(face),
+    angle,
+  );
+  let baseline =
+    super::excel_chart_text_baseline_adjustment(face.baseline_offset_pt, metrics, text, &paint);
+  push_text_with_rotation_center(items, x, y + baseline, text.to_owned(), paint, pivot);
+}
+
+pub(super) fn category_caption_gap(
+  vertical: super::TextVerticalMetrics,
+  offset: Option<&c::LabelOffset>,
+  device: f32,
+) -> f32 {
+  let offset = offset.and_then(|offset| offset.val).unwrap_or(100);
+  let cell = word_chart_symbol_line_height(vertical);
+  2.0 * manual_major_tick_length(vertical)
+    + (f32::from(offset) / 100.0 - 1.0) * (cell * 0.25).max(3.0 * device)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorksheetValueTicks {
+  pub device: Option<crate::common::fixed_output_device::PageCoordinates>,
+  pub linked_format: Option<String>,
+}
+
+/// The worksheet first records the tick at 600 DPI, then replays its
+/// scaled font vector and advances on the page device. Adjacent ticks
+/// can gain or lose one output dot even at the same nominal font size.
+pub(super) fn replay_value_tick(
+  device: crate::common::fixed_output_device::PageCoordinates,
+  scale: f32,
+  (x, y): (f32, f32),
+  text: &str,
+  style: &mut TextStyle,
+  metrics: &mut TextMetrics,
+) -> (f32, f32) {
+  let baseline = (y + super::chart_caption_baseline_offset(metrics, text, style)) * scale;
+  let mut paint = super::worksheet_scene_caption_style(text, style, metrics);
+  let height = device.map_font_height_at_baseline(baseline, paint.font_size_pt * scale);
+  if height <= 0.0 || scale <= 0.0 {
+    return (x, y);
+  }
+  if let Some(advances) = &mut paint.semantic_character_advances_pt {
+    let origin = device.horizontal_text_origin(x * scale);
+    for advance in std::sync::Arc::make_mut(advances) {
+      *advance = origin.glyph_advance(*advance * scale) / scale;
+    }
+  }
+  paint.font_size_pt = height / scale;
+  let (left, base) = device.map_point(x * scale, baseline);
+  *style = paint;
+  (
+    left / scale,
+    base / scale - super::chart_caption_baseline_offset(metrics, text, style),
+  )
+}
+
+pub(super) enum CategoryLabelFit {
+  Automatic,
+  WholeSlots,
+  Manual { device: f32 },
 }
 
 pub(super) struct CategoryLabelSpace {
   pub(super) width: f32,
   pub(super) height: f32,
   pub(super) slot_count: usize,
-  pub(super) measure_whole_slots: bool,
+  pub(super) fit: CategoryLabelFit,
 }
 
 pub(super) fn worksheet_category_labels(
@@ -1643,7 +1777,7 @@ pub(super) fn worksheet_category_labels(
     width: plot_width,
     height: available_height,
     slot_count,
-    measure_whole_slots,
+    fit,
   } = space;
   let authored_skip = axis
     .tick_label_skip
@@ -1674,7 +1808,7 @@ pub(super) fn worksheet_category_labels(
   // Office divides the axis into a whole number of available label
   // positions before distributing the source categories among them.
   let automatic_skip = |pitch: f32| {
-    if measure_whole_slots {
+    if matches!(fit, CategoryLabelFit::WholeSlots) {
       return (pitch / slot_width.max(f32::EPSILON)).ceil().max(1.0) as usize;
     }
     let capacity = (plot_width / pitch.max(f32::EPSILON)).floor() as usize;
@@ -1715,17 +1849,41 @@ pub(super) fn worksheet_category_labels(
   let wrap = axis
     .text_properties
     .as_deref()
-    .and_then(|text| text.body_properties.wrap)
-    .map_or(authored_rotation.is_none(), |wrap| {
-      wrap != a::TextWrappingValues::None
-    });
+    .and_then(|text| text.body_properties.wrap);
+  let wrap_horizontal = wrap.map_or(authored_rotation.is_none(), |wrap| {
+    wrap != a::TextWrappingValues::None
+  });
+  // In a manual inner plot the two-tick gap and Windows cell locate
+  // rotated captions. At a quarter turn explicit wrapping turns lines
+  // into columns, spaced by the font's natural line height.
+  let (natural_line, label_gap, column_width) = if let CategoryLabelFit::Manual { device } = fit
+    && rotation.abs() > f32::EPSILON
+  {
+    let face = metrics.vertical_metrics_for_text("0", style);
+    let gap = category_caption_gap(face, axis.label_offset.as_ref(), device);
+    if rotation.abs() == 90.0
+      && authored_rotation.is_some()
+      && wrap != Some(a::TextWrappingValues::None)
+    {
+      (natural_line, gap, Some((available_height - gap).max(0.0)))
+    } else {
+      (word_chart_symbol_line_height(face), gap, None)
+    }
+  } else {
+    (natural_line, category_label_gap(axis, natural_line), None)
+  };
   let lines = categories
     .iter()
     .enumerate()
     .map(|(index, text)| {
       if index % skip != 0 || text.is_empty() {
         Vec::new()
-      } else if rotation.abs() <= f32::EPSILON && wrap && maximum_width > slot_width * skip as f32 {
+      } else if let Some(width) = column_width {
+        word_chart_text_lines(text, style, width, metrics)
+      } else if rotation.abs() <= f32::EPSILON
+        && wrap_horizontal
+        && maximum_width > slot_width * skip as f32
+      {
         word_chart_text_lines(text, style, slot_width * skip as f32, metrics)
       } else {
         vec![text.clone()]
@@ -1734,7 +1892,7 @@ pub(super) fn worksheet_category_labels(
     .collect::<Vec<_>>();
   let mut labels = HorizontalCategoryLabels {
     natural_line,
-    label_gap: category_label_gap(axis, natural_line),
+    label_gap,
     rotation,
     lines,
     alignment_widths: Vec::new(),
@@ -1750,13 +1908,15 @@ pub(super) fn worksheet_category_labels(
     // The aligned prefix owns the band and the generated ellipsis can hang
     // past the tick.
     let width_limit = ((available_height - cross_extent) / sin).max(0.0);
-    fit_category_label_width(
-      &mut labels,
-      a::TextVerticalOverflowValues::Ellipsis,
-      width_limit,
-      style,
-      metrics,
-    );
+    if column_width.is_none() {
+      fit_category_label_width(
+        &mut labels,
+        a::TextVerticalOverflowValues::Ellipsis,
+        width_limit,
+        style,
+        metrics,
+      );
+    }
     let width = (0..labels.lines.len())
       .step_by(skip)
       .map(|index| labels.alignment_width(index, style, metrics))

@@ -257,7 +257,7 @@ mod tests {
     };
     Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![53.0; 3],
       preferred_width_pt: Some(159.0),
       preferred_width_pct: None,

@@ -44,13 +44,13 @@ pub(super) fn paint(
   import: &ExcelImport,
   chart: &ChartResourceCatalog,
   print_scale: f32,
-  rotation_deg: f32,
+  (rotation_deg, pivot): (f32, common::Point),
 ) {
   let mut style = xlsx_chart_shape_style(Some(properties), import, chart, Default::default());
   let rotation = (rotation_deg.abs() > f32::EPSILON).then(|| {
     Affine::rotate_about(
       f64::from(rotation_deg.to_radians()),
-      (f64::from(bounds.origin.x.0), f64::from(bounds.origin.y.0)),
+      (f64::from(pivot.x.0), f64::from(pivot.y.0)),
     )
   });
   if let common::ShapeStyleValue::Paint(common::Fill::Gradient(gradient)) = &mut style.fill
@@ -153,16 +153,14 @@ fn image_texture(
   {
     Some(a::BlipFillChoice::Stretch(stretch)) => {
       let target = stretch.fill_rectangle.as_ref().map_or(bounds, |rect| {
-        let offset = |value: Option<ooxmlsdk::simple_type::DrawingmlPercentageValue>| {
-          value.map_or(0.0, |value| value.as_ratio() as f32)
-        };
-        let left = offset(rect.left) * width;
-        let top = offset(rect.top) * height;
+        let inset = super::super::drawing::drawingml_fill_insets(rect);
+        let left = inset.left * width;
+        let top = inset.top * height;
         common_rect(
           x + left,
           y + top,
-          width - left - offset(rect.right) * width,
-          height - top - offset(rect.bottom) * height,
+          width - left - inset.right * width,
+          height - top - inset.bottom * height,
         )
       });
       let left = x.max(target.origin.x.0);

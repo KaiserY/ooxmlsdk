@@ -27,12 +27,15 @@ fn serialize_font_width_ratio(ratio: f64) -> f32 {
 /// Native ordinary leader operations serialize Tc with three significant
 /// digits, after computing it using the unserialized LOGFONT width ratio.
 /// This is independent of the five-digit text matrix and RTL TD operations.
-pub(super) fn serialize_leader_character_spacing(spacing: f32) -> f32 {
+/// PowerPoint retains at least two decimal places even for large adjustments
+/// such as lead bytes measured against a double-byte printer code page.
+pub(super) fn serialize_character_spacing(spacing: f32, powerpoint: bool) -> f32 {
   if spacing == 0.0 || !spacing.is_finite() {
     return spacing;
   }
   let spacing = f64::from(spacing);
-  let scale = 10.0_f64.powi(2 - spacing.abs().log10().floor() as i32);
+  let places = 2 - spacing.abs().log10().floor() as i32;
+  let scale = 10.0_f64.powi(if powerpoint { places.max(2) } else { places });
   ((spacing * scale).round() / scale) as f32
 }
 
@@ -97,6 +100,13 @@ mod tests {
   use super::{OfficeTextPositioning, font_horizontal_scale_from_average};
 
   #[test]
+  fn powerpoint_tc_keeps_hundredths_for_wide_printer_adjustments() {
+    for (value, expected) in [(-12.69379, -12.69), (-1.48267, -1.48), (0.02928, 0.0293)] {
+      assert_eq!(super::serialize_character_spacing(value, true), expected);
+    }
+  }
+
+  #[test]
   fn native_leader_tc_uses_three_significant_digits() {
     for (value, expected) in [
       (0.05088, 0.0509),
@@ -105,7 +115,7 @@ mod tests {
       (-2.94912, -2.95),
       (0.0, 0.0),
     ] {
-      assert_eq!(super::serialize_leader_character_spacing(value), expected);
+      assert_eq!(super::serialize_character_spacing(value, false), expected);
     }
   }
 

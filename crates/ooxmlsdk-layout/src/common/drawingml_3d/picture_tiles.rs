@@ -115,6 +115,29 @@ impl PictureTileGrid {
     })
   }
 
+  /// A diagram member covers only part of the shared projection. Keep
+  /// the enclosing printer cuts when rendering into its local bitmap.
+  pub(crate) fn cropped(mut self, origin: [f32; 2], size: [u32; 2]) -> Self {
+    for (axis, start, span) in [
+      (&mut self.x, origin[0], size[0]),
+      (&mut self.y, origin[1], size[1]),
+    ] {
+      axis.retain_mut(|tile| {
+        let left = tile.raster_start.max(start);
+        let right = tile.raster_end.min(start + span as f32);
+        if left >= right {
+          return false;
+        }
+        tile.surface_start += (left - tile.raster_start) * tile.surface_per_pixel - start;
+        tile.surface_end -= (tile.raster_end - right) * tile.surface_per_pixel + start;
+        tile.raster_start = left - start;
+        tile.raster_end = right - start;
+        true
+      });
+    }
+    self
+  }
+
   pub(super) fn mesh_targets(
     &self,
   ) -> impl Iterator<Item = ([u32; 2], Static3dTextFinalGrid)> + '_ {
@@ -159,6 +182,22 @@ impl PictureTileGrid {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn member_crop_preserves_the_scene_tile_boundary() {
+    let grid = PictureTileGrid::powerpoint_mesh([3598, 1375], [1200, 459])
+      .unwrap()
+      .cropped([350.0, -16.0], [200, 120]);
+    let tiles = grid.mesh_targets().collect::<Vec<_>>();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].0, [0, 16]);
+    assert_eq!(tiles[0].1.width_px, 50);
+    assert_eq!(tiles[1].0, [50, 16]);
+    assert_eq!(tiles[1].1.width_px, 150);
+    let cut = 1200.0 * 1200.0 / 3598.0 - 350.0;
+    assert!((tiles[1].1.source_left_px - cut).abs() < 0.0001);
+    assert!((tiles[0].1.source_left_px + tiles[0].1.source_width_px - cut).abs() < 0.0001);
+  }
 
   #[test]
   fn powerpoint_mesh_maps_the_last_interval_onto_the_remaining_pixels() {

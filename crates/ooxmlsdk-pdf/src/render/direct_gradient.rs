@@ -2,12 +2,12 @@ use pdf_writer::types::{FunctionShadingType, MaskType};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref};
 
 use super::direct::RefAllocator;
+use super::direct_path_gradient::RasterGradient;
 use super::direct_path_gradient::{
   PathGradientProfile, PathGradientRasterSampling, PathGradientResolution, rasterize,
   resolve as resolve_path_gradient, validate_raster,
 };
 use super::gradient::{linear_line, powerpoint_sigma_stops, stops_for_pdf};
-use super::image::PreparedRasterImage;
 use crate::error::{PdfError, Result};
 use ooxmlsdk_layout::common;
 
@@ -115,13 +115,13 @@ pub(super) enum RegisteredGradient {
   Shading {
     name: Vec<u8>,
     opacity: GradientOpacity,
-    repeat_opaque_fill: bool,
+    rectangle: Option<super::paint::PaintClipRect>,
   },
   Pattern {
     name: Vec<u8>,
     opacity: GradientOpacity,
   },
-  Raster(PreparedRasterImage),
+  Raster(RasterGradient),
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +131,7 @@ pub(super) enum RegisteredGradientPattern {
     name: Vec<u8>,
     opacity: GradientOpacity,
   },
-  Raster(PreparedRasterImage),
+  Raster(RasterGradient),
 }
 
 #[derive(Debug)]
@@ -166,7 +166,7 @@ impl DirectGradientSet {
       raster_sampling: PathGradientRasterSampling::BoundedPixelsPerPoint(2.0),
     };
     if let ResolvedGradient::Raster { path, stops } = resolve(gradient, bounds, profile)? {
-      validate_raster(path, &stops, bounds, profile)?;
+      validate_raster(path, &stops, bounds, profile, false)?;
     }
     Ok(())
   }
@@ -226,7 +226,22 @@ impl DirectGradientSet {
       Ok(RegisteredGradient::Shading {
         name: resource.name.clone(),
         opacity: resource.opacity.clone(),
-        repeat_opaque_fill: self.path_profile.opaque_vector_gradients,
+        // PowerPoint records rectangular axial fills as a PDF rectangle.
+        // Quarter turns can leave a few ULPs of skew in transformed corners.
+        rectangle: commands
+          .filter(|_| self.path_profile.office_document == Some(crate::PdfDocumentKind::Pptx))
+          .and_then(|path| {
+            super::paint::rectangular_path_clip_by(path, |a, b| {
+              let scale = bounds
+                .size
+                .width
+                .0
+                .max(bounds.size.height.0)
+                .max(a.abs())
+                .max(b.abs());
+              (a - b).abs() <= 2. * f32::EPSILON * scale
+            })
+          }),
       })
     }
   }

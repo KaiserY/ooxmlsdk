@@ -183,9 +183,6 @@ impl FixedOutputMetafileEffectRaster {
     content_type: Option<&str>,
     apply: impl FnOnce(&mut RgbaImage),
   ) -> Option<Vec<u8>> {
-    use ooxmlsdk_render::gdiplus_resample::{
-      GDIPLUS_BITMAP_AREA_THRESHOLD, resize_gdiplus_straight_rgba_bilinear,
-    };
     let bitmap = if self.classic_emf_hairline_coverage.is_some() {
       self.emf_bitmap_surface(data)
     } else {
@@ -201,11 +198,7 @@ impl FixedOutputMetafileEffectRaster {
           .floor()
           .max(1.) as u32
       });
-      let mut output = if image.width().max(image.height()) < GDIPLUS_BITMAP_AREA_THRESHOLD {
-        resize_gdiplus_straight_rgba_bilinear(image, (w, h))
-      } else {
-        resize_premultiplied_rgba_area(&image, w, h)
-      };
+      let mut output = resize_printer_bitmap(image, (w, h));
       associate_effect_rgb_with_black_matte(&mut output);
       return super::drawingml_image_effects::encode_effect_png(&output);
     }
@@ -793,7 +786,7 @@ pub(crate) fn rasterize_powerpoint_blurred_line_source(
   ))
 }
 
-fn realize_powerpoint_effect_strokes(
+pub(crate) fn realize_powerpoint_effect_strokes(
   items: &mut [DisplayItem<'static>],
   transform: super::drawingml_device_stroke::DeviceStrokeTransform,
   snap: bool,
@@ -831,7 +824,7 @@ pub(crate) fn realize_flat_slide_effect_pens(
   realize_powerpoint_effect_strokes(items, pen_transform, snap_pen)?;
   for item in items {
     if let DisplayItem::Path(path) = item {
-      super::drawingml_stroke::realize_flat_slide_arrow(path);
+      super::drawingml_stroke::realize_flat_arrow(path);
     }
   }
   Some(())
@@ -1160,6 +1153,7 @@ pub(crate) fn supports_powerpoint_blurred_vector_source(items: &[DisplayItem<'st
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PowerPointShadowSnap {
   None,
+  Glyph,
   Pen,
   Underline,
 }
@@ -1208,9 +1202,19 @@ pub(crate) fn rasterize_powerpoint_blurred_vector_source(
     &mut realized,
     mapping.scale_x,
     mapping.scale_y,
-    snap != PowerPointShadowSnap::None,
+    matches!(
+      snap,
+      PowerPointShadowSnap::Pen | PowerPointShadowSnap::Underline
+    ),
   )?;
-  let image = rasterize_powerpoint_effect_paint(realized, mapping)?;
+  // Glyph components often overlap after synthetic bold expansion. Their
+  // shared ink remains opaque, even where an even-odd shape would have a hole.
+  let rule = if snap == PowerPointShadowSnap::Glyph {
+    FillRule::Winding
+  } else {
+    FillRule::EvenOdd
+  };
+  let image = powerpoint_effect_paint(realized, mapping, rule)?;
   Some(powerpoint_shadow_raster(image, mapping, pixels_per_point))
 }
 
@@ -1266,7 +1270,7 @@ pub(crate) fn powerpoint_effect_sample_mapping(
   })
 }
 
-fn powerpoint_shadow_raster(
+pub(crate) fn powerpoint_shadow_raster(
   image: RgbaImage,
   mapping: PageToRasterMapping,
   pixels_per_point: f32,
@@ -1343,6 +1347,14 @@ pub(crate) fn rasterize_powerpoint_effect_paint(
   realized: Vec<DisplayItem<'static>>,
   mapping: PageToRasterMapping,
 ) -> Option<RgbaImage> {
+  powerpoint_effect_paint(realized, mapping, FillRule::EvenOdd)
+}
+
+fn powerpoint_effect_paint(
+  realized: Vec<DisplayItem<'static>>,
+  mapping: PageToRasterMapping,
+  rule: FillRule,
+) -> Option<RgbaImage> {
   let device = SkTransform::from_row(
     mapping.scale_x,
     0.0,
@@ -1369,8 +1381,8 @@ pub(crate) fn rasterize_powerpoint_effect_paint(
         {
           // A single uniform fill needs only its coverage. Scan the fixed
           // device edges directly, avoiding 32 RGBA samples per output pixel.
-          let mask = super::drawingml_mil_raster::rasterize_even_odd_8x4_path(
-            &flattened, width, height, color.a,
+          let mask = super::drawingml_mil_raster::rasterize_8x4_path(
+            &flattened, width, height, color.a, rule,
           )?;
           return Some(RgbaImage::from_fn(width, height, |x, y| {
             image::Rgba([
@@ -1880,8 +1892,20 @@ fn enclosing_source_grid_mapping(
   let scale = dpi / 72.0;
   let axis = |near: f32, length: f32, anchor: f32| {
     let local = (f64::from(near) - f64::from(anchor)) * scale;
-    let first = local.floor();
-    let last = (local + f64::from(length) * scale).ceil();
+    // Subtracting the page anchor from f32 page coordinates can leave an
+    // integral printer edge just outside its dot. Account for the precision
+    // of the operands before enclosing genuinely fractional edges.
+    let tolerance =
+      f64::from(near.abs() + anchor.abs() + length.abs()) * f64::from(f32::EPSILON) * scale;
+    let integral = |value: f64| {
+      if (value - value.round()).abs() <= tolerance {
+        value.round()
+      } else {
+        value
+      }
+    };
+    let first = integral(local).floor();
+    let last = integral(local + f64::from(length) * scale).ceil();
     let size = last - first;
     let translation = -f64::from(anchor) * scale - first;
     (size.is_finite()
@@ -2197,17 +2221,18 @@ pub(crate) fn rasterize_word_shape_effect_source_via_base_surface(
     // the independently rounded reduced bitmap allocation.
     let scale_x = target_width_px as f32 / base_surface_bounds.size.width.0;
     let scale_y = target_height_px as f32 / base_surface_bounds.size.height.0;
-    let image = rasterize_vector_items_at_mapping(
+    let mapping = PageToRasterMapping {
+      width_px: target_width_px,
+      height_px: target_height_px,
+      scale_x,
+      scale_y,
+      translate_x: -base_surface_bounds.origin.x.0 * scale_x,
+      translate_y: -base_surface_bounds.origin.y.0 * scale_y,
+      text_hinting: None,
+    };
+    let image = rasterize_picture_at_mapping(
       items,
-      PageToRasterMapping {
-        width_px: target_width_px,
-        height_px: target_height_px,
-        scale_x,
-        scale_y,
-        translate_x: -base_surface_bounds.origin.x.0 * scale_x,
-        translate_y: -base_surface_bounds.origin.y.0 * scale_y,
-        text_hinting: None,
-      },
+      mapping,
       RasterPrimitiveAntialiasing::ExactAliasedFill,
     )?;
     return Some(DrawingRaster {
@@ -2374,6 +2399,20 @@ fn apply_wpf_grayscale_alpha_correction(image: &mut RgbaImage) {
     let table_f2 = (f2 * 255.0).round().clamp(0.0, 255.0) as u16;
     let luminance = (u16::from(pixel[0]) + u16::from(pixel[1]) * 2 + u16::from(pixel[2])) >> 2;
     pixel[3] = (table_f1 + ((table_f2 * luminance) >> 8)).min(255) as u8;
+  }
+}
+
+/// GDI+ switches kernels according to the original printer surface.
+pub(crate) fn resize_printer_bitmap(image: RgbaImage, (width, height): (u32, u32)) -> RgbaImage {
+  use ooxmlsdk_render::gdiplus_resample::{
+    GDIPLUS_BITMAP_AREA_THRESHOLD, resize_gdiplus_straight_rgba_bilinear,
+  };
+  if image.dimensions() == (width, height) {
+    image
+  } else if image.width().max(image.height()) < GDIPLUS_BITMAP_AREA_THRESHOLD {
+    resize_gdiplus_straight_rgba_bilinear(image, (width, height))
+  } else {
+    resize_premultiplied_rgba_area(&image, width, height)
   }
 }
 
@@ -2863,8 +2902,13 @@ impl<'a> ShapeSurfacePaint<'a> {
         crate::model::RgbColor { r, g, b },
       ));
     }
-    // An unoutlined rectangle fills the complete gradient texture domain.
-    super::drawingml_geometry::axis_aligned_rectangle_path_bounds(&path.commands)?;
+    // PowerPoint gives an opaque linear gradient the same silhouette as
+    // a solid of the same shape. Let the bevel mesh clip the brush once,
+    // including on sloping and curved edges. A rectangle already covers
+    // its texture domain even when the paint itself is translucent.
+    if self.uniform_opacity() != Some(1.0) {
+      super::drawingml_geometry::axis_aligned_rectangle_path_bounds(&path.commands)?;
+    }
     unclipped_fill_material_texture(path, plan)
   }
 
@@ -3191,6 +3235,114 @@ pub(crate) fn realize_flat_slide_picture_outline(
   }
 }
 
+/// Beyond eight pixels of Gaussian sigma the picture's inset mask is painted
+/// on a reduced grid. The unfiltered blip still owns color and final alpha.
+/// A moving interior edge advances in pairs of output pixels, with opposite
+/// phases for even and odd supports. The blur's input padding sets that phase.
+pub(crate) fn apply_word_picture_soft_edge(
+  image: &mut RgbaImage,
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  radius_pt: f32,
+  pixels_per_point: f32,
+) {
+  use super::drawingml_image_effects::{
+    EffectRasterScale, apply_soft_edge_on_raster, bilinear_sample_gray, soft_edge_mask,
+  };
+
+  let radius = radius_pt * pixels_per_point;
+  let support_x = radius_pt * mapping.scale_x;
+  let support_y = radius_pt * mapping.scale_y;
+  if support_x.max(support_y) <= 24.0
+    || radius > image.width().min(image.height()) as f32
+    || !radius.is_finite()
+  {
+    apply_soft_edge_on_raster(image, radius, EffectRasterScale::default());
+    return;
+  }
+  let (width_px, sx, left) = reduced_soft_edge_axis(mapping.width_px, support_x);
+  let (height_px, sy, top) = reduced_soft_edge_axis(mapping.height_px, support_y);
+  let reduced = PageToRasterMapping {
+    width_px,
+    height_px,
+    scale_x: mapping.scale_x * sx,
+    scale_y: mapping.scale_y * sy,
+    translate_x: (mapping.translate_x + left) * sx,
+    translate_y: (mapping.translate_y + top) * sy,
+    text_hinting: None,
+  };
+  if fixed_output_effect_raster_size_fits(width_px, height_px)
+    && let Some(source) =
+      rasterize_picture_at_mapping(items, reduced, RasterPrimitiveAntialiasing::PerPrimitive)
+  {
+    let mask = soft_edge_mask(
+      &source,
+      radius_pt,
+      EffectRasterScale {
+        x: reduced.scale_x,
+        y: reduced.scale_y,
+      },
+    );
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+      let sample = bilinear_sample_gray(
+        &mask,
+        (x as f32 + left + 0.5).mul_add(sx, -0.5),
+        (y as f32 + top + 0.5).mul_add(sy, -0.5),
+      );
+      pixel[3] = ((u16::from(pixel[3]) * u16::from(sample[0]) + 127) / 255) as u8;
+    }
+  } else {
+    apply_soft_edge_on_raster(image, radius, EffectRasterScale::default());
+  }
+}
+
+fn reduced_soft_edge_axis(length: u32, support: f32) -> (u32, f32, f32) {
+  let guard = support.floor() + 1.0;
+  let extent = length as f32 + 2.0 * guard;
+  let reduced = (extent * 0.5).ceil() as u32;
+  (reduced, reduced as f32 / extent, guard)
+}
+
+fn supports_bicubic_picture(image: &ImageItem<'_>) -> bool {
+  image.rotation_degrees.abs() <= f32::EPSILON
+    && image
+      .crop
+      .is_none_or(|crop| crop == super::ImageCrop::default())
+}
+
+/// A flat Word picture samples its texture on the completed filter grid.
+/// The GDI+ scanline phase applies to the picture, independently of its mask.
+pub(crate) fn rasterize_picture_at_mapping(
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  fallback: RasterPrimitiveAntialiasing,
+) -> Option<RgbaImage> {
+  if let [DisplayItem::Image(image)] = items
+    && supports_bicubic_picture(image)
+  {
+    let source = decode_effect_image_item(image, Some([mapping.width_px, mapping.height_px]))?;
+    let mut target = Surface::new(mapping.width_px, mapping.height_px)?;
+    let transform = SkTransform::from_row(
+      mapping.scale_x,
+      0.0,
+      0.0,
+      mapping.scale_y,
+      mapping.translate_x,
+      mapping.translate_y,
+    );
+    bicubic::draw_picture(
+      &mut target,
+      &source,
+      image,
+      transform,
+      0.0,
+      bicubic::PictureBoundary::Effect,
+    )?;
+    return Some(target.into_rgba());
+  }
+  rasterize_vector_items_at_mapping(items, mapping, fallback)
+}
+
 /// Paint layers making up a picture's 3-D face, in DrawingML paint order.
 #[derive(Clone, Copy)]
 pub(crate) struct PictureSurfacePaint<'a> {
@@ -3240,11 +3392,7 @@ impl<'a> PictureSurfacePaint<'a> {
   }
 
   pub(crate) fn supports_material_texture(self) -> bool {
-    self
-      .image
-      .crop
-      .is_none_or(|crop| crop == super::ImageCrop::default())
-      && self.image.rotation_degrees.abs() <= f32::EPSILON
+    supports_bicubic_picture(self.image)
   }
 
   pub(crate) fn slide_texture(
@@ -3490,27 +3638,177 @@ fn composite_raster_sample_band(
   }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GlowPathProfile {
+  PowerPoint,
+  Word,
+  WordRotated,
+}
+
+pub(crate) struct WordGlowSource {
+  pub(crate) image: RgbaImage,
+  pub(crate) local_outset: bool,
+}
+
+pub(crate) fn rasterize_word_glow_source(
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  angle_degrees: f32,
+  radius_pt: f32,
+) -> Option<WordGlowSource> {
+  if let Some(image) = rotated_word_glow_outset(items, mapping, angle_degrees, radius_pt) {
+    return Some(WordGlowSource {
+      image,
+      local_outset: true,
+    });
+  }
+  let profile = if angle_degrees.abs() > f32::EPSILON {
+    GlowPathProfile::WordRotated
+  } else {
+    GlowPathProfile::Word
+  };
+  let mut image = rasterize_glow_source(items, mapping, profile)?;
+  if profile == GlowPathProfile::WordRotated
+    && matches!(items,[DisplayItem::Path(path)] if path.stroke.is_some())
+  {
+    // The path is drawn into the source before Word reserves the border
+    // for both filters. Clip projecting miters to that source rectangle.
+    let inset = |scale: f32, size: u32| {
+      ((radius_pt * scale * 0.5).floor() as u32)
+        .saturating_mul(2)
+        .min(size / 2)
+    };
+    let dx = inset(mapping.scale_x, image.width()) as usize;
+    let dy = inset(mapping.scale_y, image.height()) as usize;
+    let bottom = image.height() as usize - dy;
+    let stride = image.width() as usize * 4;
+    for (y, row) in image.as_mut().chunks_exact_mut(stride).enumerate() {
+      if y < dy || y >= bottom {
+        row.fill(0);
+      } else {
+        row[..4 * dx].fill(0);
+        row[stride - 4 * dx..].fill(0);
+      }
+    }
+  }
+  Some(WordGlowSource {
+    image,
+    local_outset: false,
+  })
+}
+
+/// When rotation and the two bitmap scales do not commute, Word draws
+/// the aliased path on its own axes. It rotates the byte-valued box blur
+/// into the target before thresholding it for the final Gaussian.
+fn rotated_word_glow_outset(
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  angle_degrees: f32,
+  radius_pt: f32,
+) -> Option<RgbaImage> {
+  use super::drawingml_image_effects::{alpha_outset_blur, bilinear_sample_gray};
+
+  let [DisplayItem::Path(path)] = items else {
+    return None;
+  };
+  if angle_degrees.rem_euclid(90.0) == 0.0
+    || (mapping.scale_x - mapping.scale_y).abs() <= f32::EPSILON
+    || !valid_raster_mapping(mapping)
+    || !fixed_output_effect_raster_size_fits(mapping.width_px, mapping.height_px)
+  {
+    return None;
+  }
+  let unrotate = Affine::rotate(-f64::from(angle_degrees).to_radians());
+  let outline = path_from_commands(&path.commands, &path.points, path.closed)?;
+  let bounds = (unrotate * raster_outline(&outline)).bounding_box();
+  let sx = f64::from(mapping.scale_x);
+  let sy = f64::from(mapping.scale_y);
+  let rx = radius_pt * mapping.scale_x * 0.5;
+  let ry = radius_pt * mapping.scale_y * 0.5;
+  // One transparent pixel for bilinear sampling beyond the blur support.
+  let padding_x = f64::from(rx.floor()) + 2.0;
+  let padding_y = f64::from(ry.floor()) + 2.0;
+  let local = PageToRasterMapping {
+    width_px: (bounds.width() * sx + 2.0 * padding_x).ceil() as u32,
+    height_px: (bounds.height() * sy + 2.0 * padding_y).ceil() as u32,
+    translate_x: (padding_x - bounds.x0 * sx) as f32,
+    translate_y: (padding_y - bounds.y0 * sy) as f32,
+    ..mapping
+  };
+  if !valid_raster_mapping(local)
+    || !fixed_output_effect_raster_size_fits(local.width_px, local.height_px)
+  {
+    return None;
+  }
+  let image = rasterize_aliased_glow_path(path, local, GlowPathProfile::Word, unrotate)?;
+  let alpha = GrayImage::from_fn(local.width_px, local.height_px, |x, y| {
+    image::Luma([image.get_pixel(x, y).0[3]])
+  });
+  let blur = alpha_outset_blur(&alpha, rx, ry);
+  let to_local = Affine::translate((
+    0.5 - f64::from(mapping.translate_x),
+    0.5 - f64::from(mapping.translate_y),
+  ))
+  .then_scale_non_uniform(sx.recip(), sy.recip())
+  .then_rotate(-f64::from(angle_degrees).to_radians())
+  .then_scale_non_uniform(sx, sy)
+  .then_translate(
+    (
+      f64::from(local.translate_x) - 0.5,
+      f64::from(local.translate_y) - 0.5,
+    )
+      .into(),
+  );
+  Some(RgbaImage::from_fn(
+    mapping.width_px,
+    mapping.height_px,
+    |x, y| {
+      let p = to_local * KurboPoint::new(f64::from(x), f64::from(y));
+      let alpha = bilinear_sample_gray(&blur, p.x as f32, p.y as f32).0[0];
+      image::Rgba([0, 0, 0, alpha])
+    },
+  ))
+}
+
 pub(crate) fn rasterize_powerpoint_glow_source(
   items: &[DisplayItem<'static>],
   mapping: PageToRasterMapping,
 ) -> Option<RgbaImage> {
+  rasterize_glow_source(items, mapping, GlowPathProfile::PowerPoint)
+}
+
+fn rasterize_glow_source(
+  items: &[DisplayItem<'static>],
+  mapping: PageToRasterMapping,
+  profile: GlowPathProfile,
+) -> Option<RgbaImage> {
   if let [DisplayItem::Path(path)] = items
-    && let Some(image) = rasterize_powerpoint_aliased_glow_path(path, mapping)
+    && let Some(image) = rasterize_aliased_glow_path(path, mapping, profile, Affine::IDENTITY)
   {
     return Some(image);
   }
-  let mut items = items.to_vec();
-  realize_effect_minimum_strokes(&mut items, mapping.scale_x);
-  rasterize_vector_items_at_mapping(
-    &items,
-    mapping,
-    RasterPrimitiveAntialiasing::ExactAliasedFill,
-  )
+  match profile {
+    // Word has already resolved the pen on the physical effect grid.
+    GlowPathProfile::Word | GlowPathProfile::WordRotated => {
+      rasterize_vector_items_at_mapping(items, mapping, RasterPrimitiveAntialiasing::GdiPlusAliased)
+    }
+    GlowPathProfile::PowerPoint => {
+      let mut items = items.to_vec();
+      realize_effect_minimum_strokes(&mut items, mapping.scale_x);
+      rasterize_vector_items_at_mapping(
+        &items,
+        mapping,
+        RasterPrimitiveAntialiasing::ExactAliasedFill,
+      )
+    }
+  }
 }
 
-fn rasterize_powerpoint_aliased_glow_path(
+fn rasterize_aliased_glow_path(
   item: &PathItem<'static>,
   mapping: PageToRasterMapping,
+  profile: GlowPathProfile,
+  source_transform: Affine,
 ) -> Option<RgbaImage> {
   if item.stroke.as_ref().is_some_and(|pen| {
     (pen.width.0 * mapping.scale_x).round() > 1.0
@@ -3518,6 +3816,7 @@ fn rasterize_powerpoint_aliased_glow_path(
   }) {
     return None;
   }
+  let [xx, yx, xy, yy, dx, dy] = source_transform.as_coeffs().map(|v| v as f32);
   let transform = SkTransform::from_row(
     mapping.scale_x,
     0.0,
@@ -3525,10 +3824,21 @@ fn rasterize_powerpoint_aliased_glow_path(
     mapping.scale_y,
     mapping.translate_x,
     mapping.translate_y,
-  );
+  )
+  .pre_concat(SkTransform::from_row(xx, yx, xy, yy, dx, dy));
   let source = path_from_commands(&item.commands, &item.points, item.closed)?;
   let device = raster_outline(&source.transform(transform)?);
-  let flattened = super::flatten_gdiplus_device_path(&device)?;
+  // Straight WPS contours round to the nearest sixteenth of a pixel.
+  // Curves first pass through the GDI+ cubic flattening grid.
+  let curved = device
+    .elements()
+    .iter()
+    .any(|p| matches!(p, kurbo::PathEl::CurveTo(..) | kurbo::PathEl::QuadTo(..)));
+  let flattened = if profile != GlowPathProfile::PowerPoint && !curved {
+    super::drawingml_mil_raster::flatten_device_path_at_origin(&device, 0.5)?
+  } else {
+    super::flatten_gdiplus_device_path(&device)?
+  };
   let mut pixmap = Surface::new(mapping.width_px, mapping.height_px)?;
   if !matches!(item.fill, Fill::None) {
     let commands = super::drawingml_geometry::path_elements_to_commands(flattened.iter());
@@ -3544,12 +3854,31 @@ fn rasterize_powerpoint_aliased_glow_path(
     )?;
   }
   if let Some(stroke) = &item.stroke {
-    let mut coverage = empty_mask(mapping.width_px, mapping.height_px)?;
-    for segment in flattened.segments() {
-      if let kurbo::PathSeg::Line(line) = segment {
-        paint_aliased_hairline_coverage(&mut coverage, line);
+    let coverage = if profile == GlowPathProfile::WordRotated
+      && curved
+      && matches!(stroke.join, Some(super::StrokeJoin::Miter { .. }) | None)
+    {
+      // GDI+ joins the segments of the flattened device path. The
+      // widened contour is quantized again before sampling its fill.
+      let pen = super::drawingml_stroke::kurbo_stroke_style(stroke, mapping.scale_x);
+      let outline = expand_stroke(flattened.iter(), &pen, &StrokeOpts::default(), 0.01);
+      let outline = super::flatten_gdiplus_device_path(&outline)?;
+      point_sample_mask(
+        &outline,
+        mapping.width_px,
+        mapping.height_px,
+        FillRule::Winding,
+        [0.5; 2],
+      )?
+    } else {
+      let mut coverage = empty_mask(mapping.width_px, mapping.height_px)?;
+      for segment in flattened.segments() {
+        if let kurbo::PathSeg::Line(line) = segment {
+          paint_aliased_hairline_coverage(&mut coverage, line, profile);
+        }
       }
-    }
+      coverage
+    };
     paint_stroke_mask(
       &mut pixmap,
       &coverage,
@@ -3565,14 +3894,24 @@ fn rasterize_powerpoint_aliased_glow_path(
 /// A one-pixel aliased GDI+ pen marks the pixel diamonds touched by each
 /// flattened segment. The x range over one row needs only the endpoints
 /// clipped to that row and the crossing of its center.
-fn paint_aliased_hairline_coverage(mask: &mut GrayImage, line: kurbo::Line) {
+fn paint_aliased_hairline_coverage(
+  mask: &mut GrayImage,
+  line: kurbo::Line,
+  profile: GlowPathProfile,
+) {
+  // At exact diamond contacts Word excludes the far column and row.
+  // PowerPoint covers both sides of the boundary.
+  let end_exclusive = |v: f64| match profile {
+    GlowPathProfile::Word | GlowPathProfile::WordRotated => v.ceil(),
+    GlowPathProfile::PowerPoint => v.floor() + 1.0,
+  };
   let (top, bottom) = if line.p0.y <= line.p1.y {
     (line.p0, line.p1)
   } else {
     (line.p1, line.p0)
   };
   let first_row = (top.y - 1.0).ceil().max(0.0) as usize;
-  let last_row = bottom.y.floor().min(f64::from(mask.height()) - 1.0);
+  let last_row = (end_exclusive(bottom.y) - 1.0).min(f64::from(mask.height()) - 1.0);
   if last_row < first_row as f64 {
     return;
   }
@@ -3600,7 +3939,7 @@ fn paint_aliased_hairline_coverage(mask: &mut GrayImage, line: kurbo::Line) {
       (left, right)
     };
     let start = (left - 0.5).ceil().clamp(0.0, width as f64) as usize;
-    let end = ((right - 0.5).floor() + 1.0).clamp(0.0, width as f64) as usize;
+    let end = end_exclusive(right - 0.5).clamp(0.0, width as f64) as usize;
     if start < end {
       mask.as_mut()[row * width + start..row * width + end].fill(255);
     }
@@ -4162,9 +4501,10 @@ pub(crate) fn static_3d_text_geometry(
   item: &TextRun<'static>,
   raster_bounds: Rect,
   pixels_per_point: f32,
+  gdi_design_em: bool,
 ) -> Option<super::drawingml_3d::Static3dTextGeometryPaths> {
   let mut text_metrics = TextMetrics::new();
-  let outline = text_outline(item, None, &mut text_metrics)?;
+  let outline = text_outline_with_gdi_contours(item, None, &mut text_metrics, gdi_design_em)?;
   let geometry = super::drawingml_3d::Static3dTextGeometryPaths::from_page_path_for_direct3d9(
     &outline.commands,
     raster_bounds,
@@ -5811,7 +6151,11 @@ fn text_outline_with_gdi_contours(
       .pdf_glyph_outline_options
       .as_ref()
       .is_some_and(|options| options.gdi_synthetic_bold)
-      && let Some(path) = text_metrics.gdi_synthetic_bold_outline(face_data, glyph.glyph_id)
+      && let Some(path) = (if gdi_design_em {
+        text_metrics.gdi_design_bold_outline(face_data, &face, glyph.glyph_id)
+      } else {
+        text_metrics.gdi_synthetic_bold_outline(face_data, glyph.glyph_id)
+      })
     {
       // The native glyph path is built at the design em, even when the
       // surrounding bitmap uses a different sampling density.
@@ -5907,6 +6251,7 @@ pub(crate) struct VmlWordartPaintBounds {
 pub(crate) fn vml_fitted_text_layout_bounds(
   item: &TextRun<'static>,
   transform: Affine,
+  pen: f32,
   text_metrics: &mut TextMetrics,
 ) -> Option<kurbo::Rect> {
   let options = item.style.pdf_glyph_outline_options.as_deref()?;
@@ -5915,9 +6260,8 @@ pub(crate) fn vml_fitted_text_layout_bounds(
     return None;
   }
   let path = transform * warped_text_outline(item, warp, text_metrics)?;
-  // Reuse the native collector's cubic control-point enclosure. There is no
-  // pen on this route; stroked/effected shapes keep their existing owner.
-  super::vml_path_bounds::stroked_bounds(&path, 0.0, 0.0)
+  // Collect cubic control points and project any miters at the layout pen width.
+  super::vml_path_bounds::stroked_bounds(&path, pen, 8.0)
 }
 
 /// Unstroked warped glyph bounds, shared by all lines of a legacy text brush.
@@ -6020,7 +6364,13 @@ pub(crate) fn vml_wordart_paint_bounds(
   let mut bounds = path.bounding_box();
   let stroke = options.outline_stroke.as_ref();
   let width = stroke.map_or(item.style.outline_width.0, |stroke| stroke.width.0);
-  let layout_bounds = if width > f32::EPSILON {
+  let stroked = width > f32::EPSILON;
+  let paired = warp.boundaries.len() == 2
+    && warp
+      .vml_fit_path
+      .as_ref()
+      .is_some_and(|fit| fit.authored_path.is_some());
+  let layout_bounds = if stroked || paired {
     // The inline formatter measures its path on a 96-DPI device, retaining
     // fractional pen widths above its one-pixel minimum (native 1pt is
     // 4/3px). Only the final enclosure is integral; its bounds are
@@ -6029,8 +6379,20 @@ pub(crate) fn vml_wordart_paint_bounds(
     let local_device = Affine::scale(1.0 / 0.75)
       * Affine::translate((-f64::from(host.origin.x.0), -f64::from(host.origin.y.0)));
     let device_path = local_device * &path;
-    let pen = (width / 0.75).max(1.0);
-    super::vml_path_bounds::stroked_bounds(&device_path, pen, 8.0).map(|bounds| {
+    let pen = if stroked {
+      (width / 0.75).max(1.0)
+    } else {
+      0.0
+    };
+    super::vml_path_bounds::stroked_bounds(&device_path, pen, 8.0).map(|mut bounds| {
+      if !stroked {
+        // The unoutlined envelope includes the preceding normalized path
+        // unit on its near edges. At the origin this reserves one device
+        // pixel, even for a flat path with no painted pen.
+        let unit = f64::from(host.size.width.0.max(host.size.height.0)) / (65536.0 * 0.75);
+        bounds.x0 -= unit;
+        bounds.y0 -= unit;
+      }
       // The shadow also belongs to the device enclosure. Combining its
       // fractional painted extent after snapping the foreground loses a
       // device row and moves subsequent paragraphs upwards.
@@ -7712,6 +8074,33 @@ mod tests {
   use super::{SkTransform, Surface};
 
   #[test]
+  fn glow_hairline_uses_the_host_rule_at_pixel_diamond_contacts() {
+    use super::{GlowPathProfile, paint_aliased_hairline_coverage};
+    for (profile, both) in [
+      (GlowPathProfile::Word, false),
+      (GlowPathProfile::PowerPoint, true),
+    ] {
+      for horizontal in [true, false] {
+        let point = |t| if horizontal { (t, 2.0) } else { (2.0, t) };
+        let line = kurbo::Line::new(point(0.25), point(3.75));
+        let mut mask = image::GrayImage::new(4, 4);
+        paint_aliased_hairline_coverage(&mut mask, line, profile);
+        assert_eq!(mask.get_pixel(1, 1)[0], 255);
+        assert_eq!(mask.get_pixel(2, 2)[0] == 255, both);
+      }
+    }
+  }
+
+  #[test]
+  fn soft_edge_reduction_pads_before_halving_the_bitmap() {
+    for (support, guard, width) in [(24.5, 25.0, 220), (25.5, 26.0, 221)] {
+      let (pixels, scale, offset) = super::reduced_soft_edge_axis(389, support);
+      assert_eq!((pixels, offset), (width, guard));
+      assert_eq!(scale, width as f32 / (389.0 + 2.0 * guard));
+    }
+  }
+
+  #[test]
   fn triangle_stroke_applies_translucent_paint_once_including_device_masks() {
     use crate::common::{
       DrawingMlDeviceStroke, StrokeCap, StrokeEnd, StrokeEndKind, StrokeEndSize,
@@ -8119,6 +8508,20 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn locked_canvas_integral_stroke_bounds_do_not_gain_an_extra_pixel() {
+    let origin = Point {
+      x: Pt(90.0),
+      y: Pt(143.77),
+    };
+    let bounds = rect(origin.x.0 - 0.36, origin.y.0 - 0.36, 428.28, 315.72);
+    let mapping = super::enclosing_source_grid_mapping(bounds, origin, 600.0, None).unwrap();
+    assert_eq!((mapping.width_px, mapping.height_px), (3569, 2631));
+    let wider = rect(bounds.origin.x.0, bounds.origin.y.0, 428.281, 315.72);
+    let mapping = super::enclosing_source_grid_mapping(wider, origin, 600.0, None).unwrap();
+    assert_eq!((mapping.width_px, mapping.height_px), (3570, 2631));
   }
 
   #[test]

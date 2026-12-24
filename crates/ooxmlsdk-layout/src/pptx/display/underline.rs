@@ -1,35 +1,5 @@
 use super::*;
 
-/// a:uLn and a:ln use CT_LineProperties with different element names.
-/// Normalize at import so both paints use the same theme and pen resolution.
-pub(super) fn outline(line: &a::Underline) -> a::Outline {
-  a::Outline {
-    width: line.width,
-    cap_type: line.cap_type,
-    compound_line_type: line.compound_line_type,
-    alignment: line.alignment,
-    outline_choice1: line.underline_choice1.clone().map(|fill| match fill {
-      a::UnderlineChoice::NoFill(v) => a::OutlineChoice::NoFill(v),
-      a::UnderlineChoice::SolidFill(v) => a::OutlineChoice::SolidFill(v),
-      a::UnderlineChoice::GradientFill(v) => a::OutlineChoice::GradientFill(v),
-      a::UnderlineChoice::PatternFill(v) => a::OutlineChoice::PatternFill(v),
-    }),
-    outline_choice2: line.underline_choice2.clone().map(|dash| match dash {
-      a::UnderlineChoice2::PresetDash(v) => a::OutlineChoice2::PresetDash(v),
-      a::UnderlineChoice2::CustomDash(v) => a::OutlineChoice2::CustomDash(v),
-    }),
-    outline_choice3: line.underline_choice3.clone().map(|join| match join {
-      a::UnderlineChoice3::Round => a::OutlineChoice3::Round,
-      a::UnderlineChoice3::LineJoinBevel => a::OutlineChoice3::LineJoinBevel,
-      a::UnderlineChoice3::Miter(v) => a::OutlineChoice3::Miter(v),
-    }),
-    head_end: line.head_end.clone(),
-    tail_end: line.tail_end.clone(),
-    line_properties_extension_list: line.line_properties_extension_list.clone(),
-    ..Default::default()
-  }
-}
-
 fn needs_separate_paint(style: &TextStyle) -> bool {
   style.underline
     && (style.drawingml_underline_outline.is_some()
@@ -48,21 +18,72 @@ pub(super) fn materialize(
   import: &PowerPointImport,
   runtime: TextLoweringRuntime<'_>,
   metrics: &mut TextMetrics,
+  column_width: f32,
 ) {
   for item in &mut items[start..] {
     if let PageItem::Group { items, .. } = item {
-      materialize(items, 0, import, runtime, metrics);
+      materialize(items, 0, import, runtime, metrics, column_width);
     }
   }
   let Some(first) = items[start..]
     .iter()
-    .position(|item| matches!(item, PageItem::Text(text) if needs_separate_paint(&text.style)))
+    .position(|item| matches!(item, PageItem::Text(text) if text.style.underline))
   else {
     return;
   };
   // Keep the original text as a sibling. Wrapping a searchable run and its
   // decoration together places the text inside a PDF Form XObject.
+  let mut row = UnderlineRow::default();
   for mut item in items.split_off(start + first) {
+    if let PageItem::Text(text) = &mut item
+      && text.style.underline
+      && text.style.powerpoint_font_mode.is_shape_text()
+      && text.style.rotation_deg == 0.0
+      && text.paint_clip.is_none()
+      && !needs_separate_paint(&text.style)
+      && !text
+        .style
+        .drawingml_underline
+        .is_some_and(common::DrawingmlUnderline::is_double)
+    {
+      let width = advance(text, metrics);
+      let baseline = text.y_pt + pptx_text_baseline_offset(text, metrics);
+      if row.bands.last().is_some_and(|last| {
+        (last.x_pt + last.width_pt - text.x_pt).abs() >= 0.01
+          || (row.baseline - baseline).abs() >= 0.01
+      }) {
+        row.flush(items, column_width);
+      }
+      if width > 0.0 {
+        let style = &mut *text.style;
+        let decoration = metrics.powerpoint_text_decoration_metrics(style, text.line_height_pt);
+        row.baseline = baseline;
+        row.offset += decoration.underline_offset_pt * width;
+        row.thickness += decoration.underline_width_pt * width;
+        row.length += width;
+        let color = style.underline_color.unwrap_or(style.color);
+        if let Some(last) = row.bands.last_mut()
+          && last.fill_color == Some(color)
+        {
+          last.width_pt += width;
+        } else {
+          row.bands.push(RectItem {
+            x_pt: text.x_pt,
+            y_pt: 0.,
+            width_pt: width,
+            height_pt: 0.,
+            fill_color: Some(color),
+            fill_opacity: 1.,
+            stroke: None,
+            stroke_opacity: 1.,
+          });
+        }
+        style.underline = false;
+      }
+      items.push(item);
+      continue;
+    }
+    row.flush(items, column_width);
     let layers = match &mut item {
       PageItem::Text(text) if needs_separate_paint(&text.style) => {
         paint(text, import, runtime, metrics)
@@ -71,6 +92,79 @@ pub(super) fn materialize(
     };
     items.push(item);
     items.extend(layers);
+  }
+  row.flush(items, column_width);
+}
+
+// PowerPoint measures a continuous underline across changes in size and
+// face. Its vertical metrics are weighted by advance, then snapped once to
+// the print grid. Only changes of ink start another band.
+#[derive(Default)]
+struct UnderlineRow {
+  baseline: f32,
+  length: f32,
+  thickness: f32,
+  offset: f32,
+  bands: Vec<RectItem>,
+}
+
+impl UnderlineRow {
+  fn flush(&mut self, items: &mut Vec<PageItem>, column_width: f32) {
+    if self.bands.is_empty() {
+      return;
+    }
+    let top =
+      self.baseline + units::quantize_points_to_office_print_grid(self.offset / self.length);
+    let height = units::quantize_points_to_office_print_grid(self.thickness / self.length);
+    for mut band in self.bands.drain(..) {
+      band.y_pt = top;
+      band.height_pt = height;
+      // Equal subdivisions span at most one quarter of the inner text
+      // frame. Overflowing bands fall back to a rectangle. Keep collinear
+      // vertices for the fractional edge coverage of a long, thin band.
+      let width = band.width_pt;
+      if width > column_width * 0.25
+        && width <= column_width
+        && let Some(color) = band.fill_color
+      {
+        use common::PathCommand::{Close, LineTo, MoveTo};
+        let count = (4. * width / column_width).ceil() as usize;
+        let x = |i| band.x_pt + width * i as f32 / count as f32;
+        let mut commands = Vec::with_capacity(count * 2 + 3);
+        commands.push(MoveTo(common_point(band.x_pt, top)));
+        commands.extend((1..=count).map(|i| LineTo(common_point(x(i), top))));
+        commands.extend(
+          (0..=count)
+            .rev()
+            .map(|i| LineTo(common_point(x(i), top + height))),
+        );
+        commands.push(Close);
+        items.push(PageItem::Path(common::PathItem {
+          bounds: common_rect(band.x_pt, top, width, height),
+          commands,
+          closed: true,
+          fill: common::Fill::Solid(common_rgb(color, 1.)),
+          ..Default::default()
+        }));
+      } else {
+        items.push(PageItem::Rect(band));
+      }
+    }
+    self.length = 0.;
+    self.offset = 0.;
+    self.thickness = 0.;
+  }
+}
+
+fn advance(text: &TextItem, metrics: &mut TextMetrics) -> f32 {
+  let style = &text.style;
+  if let Some(visible) = style
+    .decoration_end
+    .and_then(|end| text.text.get(..end.offset()))
+  {
+    metrics.measure_text(visible, style)
+  } else {
+    powerpoint_text_effect_run_advance(text, metrics)
   }
 }
 
@@ -84,14 +178,7 @@ fn paint(
   let glyph = style.pdf_glyph_outline_options.as_deref();
   let glyph_fill = glyph.and_then(|options| options.fill.as_ref());
   let glyph_stroke = glyph.and_then(|options| options.outline_stroke.as_ref());
-  let width = if let Some(visible) = style
-    .decoration_end
-    .and_then(|end| text.text.get(..end.offset()))
-  {
-    metrics.measure_text(visible, style)
-  } else {
-    powerpoint_text_effect_run_advance(text, metrics)
-  };
+  let width = advance(text, metrics);
   if width <= 0.0 {
     return Vec::new();
   }

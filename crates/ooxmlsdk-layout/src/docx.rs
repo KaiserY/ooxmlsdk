@@ -126,6 +126,7 @@ use crate::render::chart as shared_chart;
 use crate::render::math as shared_math;
 use crate::render::symbol as shared_symbol;
 use crate::units;
+use crate::xlsx::object_resources::VmlShadowSource;
 
 pub(crate) use custom_xml::CustomXmlBindings;
 use field_localization::{
@@ -217,10 +218,9 @@ const WML_MIN_BORDER_WIDTH_PT: f32 = 0.25;
 const WML_SMALL_GAP_FIXED_COMPONENT_PT: f32 = 0.75;
 const WML_LARGE_GAP_FIXED_RAILS_PT: f32 = 2.25;
 const DRAWINGML_DEFAULT_LINE_WIDTH_EMU: i64 = 0;
-// [MS-OI29500] §20.1.2.2.24(e) makes a visible DrawingML line whose
-// width is omitted or zero one output-device unit wide. Word's fixed output
-// realizes that hairline as 0.75pt (9,525 EMU).
-const WORD_FIXED_OUTPUT_HAIRLINE_WIDTH_EMU: i64 = 9_525;
+// A visible WPS, picture or SmartArt outline with no direct or theme width uses
+// Word's 0.75pt default. A canvas whole-format line also uses it for zero.
+const WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU: i64 = 9_525;
 const SOURCE_RECTANGLE_CROP_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.source-rectangle-crop+png";
 // [MS-OI29500] §19.1.2.19(c) overrides the ECMA one-point default for
@@ -630,6 +630,9 @@ pub(crate) fn extract(
       )
     })
     .unwrap_or_else(|| vec![default_section(Vec::new())]);
+  if compatibility_mode < 15 && !split_page_break_and_paragraph_mark {
+    resolve_continuous_section_page_breaks(&mut sections);
+  }
   section_fields::bind(&mut sections);
   let mut toc_print_cache = refresh_tables_of_contents(
     &mut sections,
@@ -727,6 +730,9 @@ pub(crate) fn extract(
     &mut form_widget_ids,
     &mut header_numbering,
   );
+  for section in &mut sections {
+    layout::bind_repeating_mark_fields(section, styles.locales.ui_language());
+  }
   apply_note_reference_labels(&mut sections, &footnote_labels, &endnote_labels);
   floating_paint_order::normalize_sections(&mut sections);
   if let Some(cache) = toc_print_cache.as_mut() {
@@ -1262,7 +1268,7 @@ fn resolve_section_repeating_blocks(
     let mut story = RepeatingStoryImport {
       styles,
       numbering,
-      own_later_section: section_index > 0,
+      initial_section: section_index == 0,
       vml_shape_types: &mut vml_shape_types,
     };
     section.even_header_blocks = header_blocks(
@@ -1804,7 +1810,18 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
   };
 
   let mut choices = BodySectionChoices::new(body, custom_xml_bindings);
-  while let Some(choice) = choices.next() {
+  let mut previous_table_style = None;
+  // Word supplies the final body mark after an inline table. An omitted
+  // mark and an explicit empty paragraph have the same page-fit boundary.
+  // Import it through the ordinary paragraph path so the document defaults
+  // determine its height, independently of the last cell's paragraph.
+  let terminal = w::Paragraph::default();
+  while let Some(choice) = choices.next().or_else(|| {
+    previous_table_style
+      .is_some()
+      .then_some(BodySectionChoice::Paragraph(&terminal))
+  }) {
+    let preceding_style = previous_table_style.take();
     match choice {
       BodySectionChoice::Paragraph(paragraph) => {
         let empty_deleted_prefix = paragraph_mark_joins_following(paragraph)
@@ -2060,6 +2077,14 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
         ) {
           pending_out_of_place_breaks.clear();
         }
+        if let Block::Table(model) = &mut block
+          && model.placement.is_none()
+          && let Some(first) = model.rows.first_mut()
+        {
+          let style = styles.effective_table_style_id(table_style_id(table));
+          first.joins_previous_table = preceding_style == Some(style);
+          previous_table_style = Some(style);
+        }
         push_story_table_block(&mut current_blocks, block);
       }
       BodySectionChoice::AltChunk(alt_chunk) => {
@@ -2215,6 +2240,22 @@ fn body_sections(body: &w::Body, env: BodySectionEnv<'_>) -> Vec<ImportedSection
     styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
   );
   sections
+}
+
+fn resolve_continuous_section_page_breaks(sections: &mut [ImportedSection]) {
+  // In modes 12–14 with an unsplit mark Word consumes a terminal page
+  // break on the section delimiter itself. Keep that paragraph's line.
+  // A break before a discarded delimiter still starts a new page.
+  // In mode 15 Word keeps the page break even though it ignores the flag.
+  for index in 1..sections.len() {
+    if sections[index].break_kind == SectionBreakKind::Continuous
+      && sections[index - 1].discarded_carrier.is_none()
+      && let Some(Block::Paragraph(carrier)) = sections[index - 1].blocks.last_mut()
+      && matches!(carrier.inlines.last(), Some(InlineItem::PageBreak))
+    {
+      carrier.inlines.pop();
+    }
+  }
 }
 
 // Both Word formats store binding policy on the document. Gutter width
@@ -3363,11 +3404,27 @@ struct BlockContentControls<'a> {
   in_header_footer: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-struct BlockContentParagraphBase {
-  format: ParagraphFormat,
-  run_style: TextStyle,
-  run_overrides: RunStyleOverrides,
+#[derive(Clone, Copy)]
+enum BlockContentParagraphBase<'a> {
+  TextBox(&'a TextStyle),
+  Cell {
+    style: &'a TableCellStyle,
+    at_end: bool,
+  },
+}
+
+impl BlockContentParagraphBase<'_> {
+  // Each enclosing control must reach the cell boundary for a deleted
+  // delimiter to leave the implicit final paragraph mark in this cell.
+  fn child(self, last: bool) -> Self {
+    match self {
+      Self::Cell { style, at_end } => Self::Cell {
+        style,
+        at_end: at_end && last,
+      },
+      Self::TextBox(_) => self,
+    }
+  }
 }
 
 fn sdt_block_blocks(
@@ -3388,7 +3445,7 @@ fn sdt_block_blocks_with_base(
   images: &ImageCatalog,
   hyperlinks: &HyperlinkCatalog,
   controls: BlockContentControls<'_>,
-  paragraph_base: Option<&BlockContentParagraphBase>,
+  paragraph_base: Option<BlockContentParagraphBase<'_>>,
 ) -> Vec<Block> {
   let BlockContentControls {
     custom_xml_bindings,
@@ -3471,7 +3528,9 @@ fn sdt_block_blocks_with_base(
   }
 
   let mut boundary_bookmarks = BlockBoundaryBookmarks::default();
-  for choice in &content.sdt_content_block_choice {
+  let children = &content.sdt_content_block_choice;
+  for (index, choice) in children.iter().enumerate() {
+    let paragraph_base = paragraph_base.map(|base| base.child(index + 1 == children.len()));
     let block_start = blocks.len();
     match choice {
       w::SdtContentBlockChoice::Paragraph(paragraph) => {
@@ -3613,7 +3672,7 @@ fn custom_xml_block_blocks_with_base(
   images: &ImageCatalog,
   hyperlinks: &HyperlinkCatalog,
   controls: BlockContentControls<'_>,
-  paragraph_base: Option<&BlockContentParagraphBase>,
+  paragraph_base: Option<BlockContentParagraphBase<'_>>,
 ) -> Vec<Block> {
   let BlockContentControls {
     custom_xml_bindings,
@@ -3624,7 +3683,9 @@ fn custom_xml_block_blocks_with_base(
   } = controls;
   let mut blocks = Vec::new();
   let mut boundary_bookmarks = BlockBoundaryBookmarks::default();
-  for choice in &custom_xml.custom_xml_block_choice {
+  let children = &custom_xml.custom_xml_block_choice;
+  for (index, choice) in children.iter().enumerate() {
+    let paragraph_base = paragraph_base.map(|base| base.child(index + 1 == children.len()));
     let block_start = blocks.len();
     match choice {
       w::CustomXmlBlockChoice::Paragraph(paragraph) => {
@@ -3718,7 +3779,7 @@ struct BlockContentParagraphEnv<'a> {
   complex_fields: &'a mut ComplexFieldImportState,
   table_depth: usize,
   in_header_footer: bool,
-  paragraph_base: Option<&'a BlockContentParagraphBase>,
+  paragraph_base: Option<BlockContentParagraphBase<'a>>,
 }
 
 fn block_content_paragraph_model(
@@ -3738,21 +3799,27 @@ fn block_content_paragraph_model(
     paragraph_base,
   } = env;
   let deleted_paragraph_mark = paragraph_mark_is_deleted(paragraph);
-  let numbering_state = deleted_paragraph_mark.then(|| numbering.counter_state());
+  let implicit_cell_end = matches!(
+    paragraph_base,
+    Some(BlockContentParagraphBase::Cell { at_end: true, .. })
+  ) && paragraph_mark_joins_following(paragraph);
+  let numbering_state =
+    (deleted_paragraph_mark && !implicit_cell_end).then(|| numbering.counter_state());
+  let mut state = ParagraphImportState::in_story(form_widget_ids, complex_fields, table_depth);
+  state.implicit_cell_end = implicit_cell_end;
   let mut model = if let Some(base) = paragraph_base {
-    paragraph_model_with_base_in_story(
-      paragraph,
-      styles,
-      numbering,
-      images,
-      hyperlinks,
-      ParagraphImportBase {
-        format: base.format.clone(),
-        run_style: base.run_style.clone(),
-        run_overrides: base.run_overrides,
+    let base = match base {
+      BlockContentParagraphBase::TextBox(style) => ParagraphImportBase {
+        run_style: style.clone(),
         custom_xml_bindings: Some(custom_xml_bindings),
+        ..Default::default()
       },
-      ParagraphImportState::in_story(form_widget_ids, complex_fields, table_depth),
+      BlockContentParagraphBase::Cell { style, .. } => {
+        table_cell_paragraph_base(style, styles, custom_xml_bindings, deleted_paragraph_mark)
+      }
+    };
+    paragraph_model_with_base_in_story(
+      paragraph, styles, numbering, images, hyperlinks, base, state,
     )
   } else {
     paragraph_model_in_story(
@@ -3762,21 +3829,21 @@ fn block_content_paragraph_model(
       images,
       hyperlinks,
       custom_xml_bindings,
-      ParagraphImportState::in_story(form_widget_ids, complex_fields, table_depth),
+      state,
     )
   };
   if !in_header_footer {
     apply_recovered_body_paragraph_defaults(paragraph, styles, &mut model);
   }
-  if deleted_paragraph_mark && paragraph_body_is_effectively_empty(&model) {
+  if let Some(numbering_state) = numbering_state
+    && paragraph_body_is_effectively_empty(&model)
+  {
     // ECMA-376 Part 1 §17.13.5.21 makes a move-source paragraph mark a
     // revision of that paragraph's existence. When all of its contents are
     // moveFrom/deleted too, the paragraph is absent from the current story
     // even inside block SDT/customXml content. A moved mark with later,
     // non-moved content remains visible, as the standard explicitly permits.
-    numbering.restore_counter_state(
-      numbering_state.expect("deleted block-content paragraph captured numbering state"),
-    );
+    numbering.restore_counter_state(numbering_state);
     return None;
   }
   Some(model)
@@ -3934,6 +4001,21 @@ fn apply_recovered_paragraph_defaults(
   if !styles.uses_office_recovered_paragraph_defaults() {
     return;
   }
+  if !styles.has_styles_part && !styles.import_settings.has_settings_part {
+    // When Word supplies the whole template, the mark beside a lone inline
+    // shape or horizontal rule keeps the realized font's CJK side leading.
+    // An empty repeating paragraph retains this same line after inheritance.
+    // The font capability check leaves Latin-only mark faces unchanged.
+    let empty_story_line = repeating_story && model.inlines.is_empty();
+    if empty_story_line
+      || matches!(model.inlines.as_slice(), [InlineItem::Shape(shape)]
+        if matches!(shape.placement, ImagePlacement::Inline)
+          && (shape.wordprocessing_shape_host || shape.horizontal_rule.is_some()))
+    {
+      model.base_style.wordprocessingml_cjk_line_metrics = true;
+      model.format.reserves_empty_story_line |= empty_story_line;
+    }
+  }
   if !repeating_story
     && !paragraph_has_recoverable_main_story_content(model)
     && model
@@ -4012,28 +4094,39 @@ fn paragraph_has_recoverable_main_story_content(paragraph: &Paragraph) -> bool {
     })
 }
 
-fn paragraph_has_recoverable_document_grid_content(paragraph: &Paragraph) -> bool {
+fn paragraph_has_recoverable_document_grid_content(
+  paragraph: &Paragraph,
+  section_properties_missing: bool,
+) -> bool {
   paragraph_has_recoverable_main_story_content(paragraph)
     || paragraph.inlines.iter().any(|inline| match inline {
       InlineItem::Image(image) => matches!(image.placement, ImagePlacement::Inline),
-      InlineItem::Shape(shape) => matches!(shape.placement, ImagePlacement::Inline),
+      // Isolated inline WPS frames with and without a textbox establish
+      // a 312-twip grid only in an implicit section. With an explicit
+      // sectPr the same 2..48pt frames fit the mark without creating a grid.
+      InlineItem::Shape(shape) => {
+        (section_properties_missing || !shape.wordprocessing_shape_host)
+          && matches!(shape.placement, ImagePlacement::Inline)
+      }
       _ => false,
     })
 }
 
-fn blocks_have_recoverable_document_grid_content(blocks: &[Block]) -> bool {
+fn blocks_have_recoverable_document_grid_content(
+  blocks: &[Block],
+  section_properties_missing: bool,
+) -> bool {
   blocks.iter().any(|block| match block {
     Block::Paragraph(paragraph) => {
       // The grid belongs to the section (ECMA-376 §17.6.5), independently
       // of its paragraph styles. Native missing-sectPr controls recover the
       // same grid for absent, undefined, Normal and custom pStyle references.
-      paragraph_has_recoverable_document_grid_content(paragraph)
+      paragraph_has_recoverable_document_grid_content(paragraph, section_properties_missing)
     }
     Block::Table(table) => table.rows.iter().any(|row| {
-      row
-        .cells
-        .iter()
-        .any(|cell| blocks_have_recoverable_document_grid_content(&cell.blocks))
+      row.cells.iter().any(|cell| {
+        blocks_have_recoverable_document_grid_content(&cell.blocks, section_properties_missing)
+      })
     }),
     // A frame is an independent story. Its text can use the containing
     // section grid, but it does not establish that an otherwise empty main
@@ -4058,7 +4151,20 @@ fn should_recover_office_document_grid(
       .locales
       .default_document_resource_locale()
       .is_simplified_chinese()
-    && blocks_have_recoverable_document_grid_content(blocks)
+    && blocks_have_recoverable_document_grid_content(blocks, section_properties_missing)
+}
+
+fn finish_repeating_blocks(story: &mut RepeatingStoryImport<'_>, blocks: &mut Vec<Block>) {
+  let styles = story.styles;
+  story
+    .numbering
+    .finish_repeating_story(blocks, styles, story.initial_section);
+  apply_recovered_repeating_story_paragraph_defaults(styles, blocks);
+  normalize_repeating_story_frames(blocks);
+  linked_textboxes::advance_zero_area_heads(
+    std::iter::once(blocks.as_mut_slice()),
+    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
+  );
 }
 
 fn header_blocks(
@@ -4097,7 +4203,6 @@ fn header_blocks(
   .ok()?;
   images.vml_shape_types = std::mem::take(story.vml_shape_types);
   let styles = story.styles;
-  let before = story.numbering.catalog.counter_state();
   let numbering = &mut story.numbering.catalog;
   let mut complex_fields = ComplexFieldImportState::default();
   let mut blocks = Vec::new();
@@ -4179,15 +4284,7 @@ fn header_blocks(
   boundary_bookmarks.finish(&mut blocks);
   complex_fields.finish_story(last_block_paragraph_mut(&mut blocks), styles);
   normalize_complex_field_paragraph_breaks(&mut blocks);
-  story
-    .numbering
-    .finish_repeating_story(&mut blocks, before, styles, story.own_later_section);
-  apply_recovered_repeating_story_paragraph_defaults(styles, &mut blocks);
-  normalize_repeating_story_frames(&mut blocks);
-  linked_textboxes::advance_zero_area_heads(
-    std::iter::once(blocks.as_mut_slice()),
-    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
-  );
+  finish_repeating_blocks(story, &mut blocks);
   Some(blocks)
 }
 
@@ -4227,7 +4324,6 @@ fn footer_blocks(
   .ok()?;
   images.vml_shape_types = std::mem::take(story.vml_shape_types);
   let styles = story.styles;
-  let before = story.numbering.catalog.counter_state();
   let numbering = &mut story.numbering.catalog;
   let mut complex_fields = ComplexFieldImportState::default();
   let mut blocks = Vec::new();
@@ -4309,15 +4405,7 @@ fn footer_blocks(
   boundary_bookmarks.finish(&mut blocks);
   complex_fields.finish_story(last_block_paragraph_mut(&mut blocks), styles);
   normalize_complex_field_paragraph_breaks(&mut blocks);
-  story
-    .numbering
-    .finish_repeating_story(&mut blocks, before, styles, story.own_later_section);
-  apply_recovered_repeating_story_paragraph_defaults(styles, &mut blocks);
-  normalize_repeating_story_frames(&mut blocks);
-  linked_textboxes::advance_zero_area_heads(
-    std::iter::once(blocks.as_mut_slice()),
-    styles.default_tab_stop_pt.unwrap_or(DEFAULT_TAB_STOP_PT),
-  );
+  finish_repeating_blocks(story, &mut blocks);
   Some(blocks)
 }
 
@@ -5458,6 +5546,14 @@ fn recover_incomplete_autofit_absolute_grid(
   true
 }
 
+fn table_style_id(table: &w::Table) -> Option<&str> {
+  table
+    .table_properties
+    .as_deref()
+    .and_then(|properties| properties.table_style.as_ref())
+    .map(|style| style.val.as_str())
+}
+
 fn table_model(
   table: &w::Table,
   env: &mut TableModelEnv<'_>,
@@ -5474,9 +5570,7 @@ fn table_model(
   let right_to_left = properties
     .and_then(|properties| properties.bi_di_visual.as_ref())
     .is_some_and(|bidi| on_off_only_value(bidi.val));
-  let table_style_id = properties
-    .and_then(|properties| properties.table_style.as_ref())
-    .map(|style| style.val.as_str());
+  let table_style_id = table_style_id(table);
   let table_style = env.styles.table_style(table_style_id);
   let table_look = properties
     .and_then(|properties| properties.table_look.as_ref())
@@ -5700,7 +5794,7 @@ fn table_model(
     .map_or(table_style.indent_left_pt, table_indentation_to_points);
   let mut model = Table {
     recovered_absolute_grid,
-    wordprocessing_shape_paint_grid: false,
+    shape_host: None,
     column_widths_pt: grid_column_widths_pt,
     preferred_width_pt,
     preferred_width_pct,
@@ -5917,6 +6011,10 @@ fn default_table_cell_margins(has_styles_part: bool) -> CellMargins {
   }
 }
 
+fn is_normal_table_name(name: &str) -> bool {
+  name.eq_ignore_ascii_case("Normal Table") || name.eq_ignore_ascii_case("Table Normal")
+}
+
 fn resolved_table_style_cell_margins(
   styles: &StylesCatalog,
   table_style_id: Option<&str>,
@@ -5934,10 +6032,7 @@ fn resolved_table_style_cell_margins(
     .and_then(|style_id| styles.styles.get(style_id))
     .is_some_and(|entry| {
       matches!(entry.style_type, Some(w::StyleValues::Table))
-        && !entry
-          .name
-          .as_deref()
-          .is_some_and(|name| name.eq_ignore_ascii_case("Normal Table"))
+        && !entry.name.as_deref().is_some_and(is_normal_table_name)
     });
   table_style.cell_margins.unwrap_or_else(|| {
     // Without a serialized default/base style carrying the TableNormal
@@ -6661,6 +6756,27 @@ fn whole_cell_html_division_vertical_margins(
   divisions.cell_vertical(common_id?)
 }
 
+fn table_cell_paragraph_base<'a>(
+  style: &TableCellStyle,
+  styles: &StylesCatalog,
+  bindings: &'a CustomXmlBindings,
+  deleted_mark: bool,
+) -> ParagraphImportBase<'a> {
+  // A deleted terminal mark or move source (ECMA-376 §17.13.5.15/21)
+  // retains document paragraph metrics, including through block controls.
+  // Table style run properties still apply to the surviving contents.
+  ParagraphImportBase {
+    format: if deleted_mark {
+      styles.doc_default_paragraph.clone()
+    } else {
+      style.paragraph_format.clone()
+    },
+    run_style: style.run_style.clone(),
+    run_overrides: style.run_overrides,
+    custom_xml_bindings: Some(bindings),
+  }
+}
+
 fn table_cell_model(
   cell: &w::TableCell,
   sdt_properties: Option<&w::SdtProperties>,
@@ -6684,11 +6800,6 @@ fn table_cell_model(
     .and_then(|exceptions| exceptions.table_cell_margin_default.as_deref())
     .map(|margins| table_cell_margin_default_with_base(margins, base_margins))
     .unwrap_or(base_margins);
-  let block_paragraph_base = BlockContentParagraphBase {
-    format: style.paragraph_format.clone(),
-    run_style: style.run_style.clone(),
-    run_overrides: style.run_overrides,
-  };
   let mut blocks = Vec::new();
   let mut boundary_bookmarks = BlockBoundaryBookmarks::default();
   let mut pending_out_of_place_breaks = Vec::new();
@@ -6708,18 +6819,6 @@ fn table_cell_model(
         // deleted mark's inherited font/format on its earlier text.
         let paragraph = table_cell_paragraph_with_surviving_mark(paragraph, &mut choices);
         let paragraph = paragraph.as_ref();
-        let paragraph_base_format = if paragraph_mark_is_deleted(paragraph) {
-          // ECMA-376 Part 1 §17.13.5.21 makes w:pPr/w:rPr/w:moveFrom a
-          // revision of the paragraph mark itself. In Word's final-view fixed
-          // output the hidden move-source line keeps the document-default
-          // paragraph metrics; the table style's paragraph overlay belongs to
-          // the current (move-to) cell story. TC-table-DnD-move.docx is the
-          // counterexample: both tables use Table Grid, but only the source
-          // rows retain the 259/240 line multiple and 160-twip lower spacing.
-          context.styles.doc_default_paragraph.clone()
-        } else {
-          style.paragraph_format.clone()
-        };
         let mut paragraph_state = ParagraphImportState::in_story(
           context.form_widget_ids,
           context.complex_fields,
@@ -6733,16 +6832,22 @@ fn table_cell_model(
           context.numbering,
           context.images,
           context.hyperlinks,
-          ParagraphImportBase {
-            format: paragraph_base_format,
-            run_style: style.run_style.clone(),
-            run_overrides: style.run_overrides,
-            custom_xml_bindings: Some(context.custom_xml_bindings),
-          },
+          table_cell_paragraph_base(
+            &style,
+            context.styles,
+            context.custom_xml_bindings,
+            paragraph_mark_is_deleted(paragraph),
+          ),
           paragraph_state,
         );
         if !context.in_header_footer {
           apply_recovered_table_cell_paragraph_defaults(paragraph, context.styles, &mut model);
+        }
+        // A nested Word 2013+ row inherits the normal two-line widow rule.
+        // An explicit or style-provided opt-out still takes precedence.
+        if context.nested_table_level > 1 && context.styles.import_settings.compatibility_mode >= 15
+        {
+          model.format.widow_control.get_or_insert(true);
         }
         // In a table, only the first paragraph of the row's first cell can
         // supply its frame. Word keeps later paragraphs in the cell flow,
@@ -6818,7 +6923,10 @@ fn table_cell_model(
           table_depth: context.nested_table_level,
           in_header_footer: context.in_header_footer,
         },
-        Some(&block_paragraph_base),
+        Some(BlockContentParagraphBase::Cell {
+          style: &style,
+          at_end: choices.peek().is_none(),
+        }),
       )),
       w::TableCellChoice::CustomXmlBlock(custom_xml) => {
         blocks.extend(custom_xml_block_blocks_with_base(
@@ -6834,7 +6942,10 @@ fn table_cell_model(
             table_depth: context.nested_table_level,
             in_header_footer: context.in_header_footer,
           },
-          Some(&block_paragraph_base),
+          Some(BlockContentParagraphBase::Cell {
+            style: &style,
+            at_end: choices.peek().is_none(),
+          }),
         ));
       }
       w::TableCellChoice::BookmarkStart(bookmark) => boundary_bookmarks.start(bookmark),
@@ -6907,7 +7018,7 @@ fn table_cell_model(
   let direct_shading = properties.and_then(|properties| properties.shading.as_ref());
   let direct_non_theme_shading = direct_shading.is_some_and(|shading| shading.theme_fill.is_none());
   let shading = resolved_table_cell_shading(
-    direct_shading.map(|shading| shading_fill(shading, &context.styles.theme_colors)),
+    direct_shading.map(|shading| table_cell_shading_fill(shading, &context.styles.theme_colors)),
     style.shading,
   );
   if let Some(background) = shading.and_then(ShadingPaint::solid_color) {
@@ -7372,6 +7483,18 @@ const WORD_SHADING_AUTOMATIC_BACKGROUND: RgbColor = RgbColor {
 };
 
 fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPaint {
+  resolve_shading_fill(shading, theme_colors, false)
+}
+
+fn table_cell_shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPaint {
+  resolve_shading_fill(shading, theme_colors, true)
+}
+
+fn resolve_shading_fill(
+  shading: &w::Shading,
+  theme_colors: &ThemeColors,
+  cell: bool,
+) -> ShadingPaint {
   use w::ShadingPatternValues as Pattern;
 
   // CT_Shd requires @val, but Word recovers producer output that omits it as
@@ -7383,20 +7506,27 @@ fn shading_fill(shading: &w::Shading, theme_colors: &ThemeColors) -> ShadingPain
     return ShadingPaint::None;
   }
 
-  let foreground = resolve_optional_shading_color(
+  let foreground = resolve_word_color(
     shading.color.as_deref(),
     shading.theme_color,
     shading.theme_tint.as_deref(),
     shading.theme_shade.as_deref(),
     theme_colors,
   );
-  let background = resolve_optional_shading_color(
+  let background = resolve_word_color(
     shading.fill.as_deref(),
     shading.theme_fill,
     shading.theme_fill_tint.as_deref(),
     shading.theme_fill_shade.as_deref(),
     theme_colors,
   );
+  // A clear cell brush with an explicit foreground is still an active
+  // brush. Word paints its automatic background white, covering overflow
+  // from earlier cells even on colored paper. With both colors automatic
+  // the brush stays transparent. Nil cancels the brush in either case.
+  if cell && pattern == Pattern::Clear && foreground.is_some() && background.is_none() {
+    return ShadingPaint::Solid(WORD_SHADING_AUTOMATIC_BACKGROUND);
+  }
   word_shading_paint(pattern, foreground, background)
 }
 
@@ -7461,27 +7591,6 @@ fn text_background_shading(paint: ShadingPaint) -> ShadingPaint {
     }),
     paint => paint,
   }
-}
-
-fn resolve_optional_shading_color(
-  explicit: Option<&str>,
-  theme: Option<w::ThemeColorValues>,
-  tint: Option<&str>,
-  shade: Option<&str>,
-  theme_colors: &ThemeColors,
-) -> Option<RgbColor> {
-  let themed = theme.and_then(|value| theme_colors.resolve_wordprocessing(value));
-  let mut resolved = themed.or_else(|| explicit.and_then(parse_hex_color))?;
-  if themed.is_some() {
-    // [MS-OI29500] §17.4.32(a): Word gives tint precedence when both
-    // transforms are authored.
-    if let Some(tint) = tint {
-      resolved = apply_word_tint(resolved, tint);
-    } else if let Some(shade) = shade {
-      resolved = apply_word_shade(resolved, shade);
-    }
-  }
-  Some(resolved)
 }
 
 fn blend_shading_colors(foreground: RgbColor, background: RgbColor, density: u16) -> RgbColor {
@@ -8130,16 +8239,7 @@ fn page_border_style(
     // unsupported compound patterns that still use the equal-rail fallback.
     style.compound_pattern = BorderCompoundPattern::Double;
   }
-  if matches!(
-    value,
-    w::BorderValues::BasicWideMidline
-      | w::BorderValues::MapleMuffins
-      | w::BorderValues::Holly
-      | w::BorderValues::Gems
-      | w::BorderValues::WeavingAngles
-      | w::BorderValues::CakeSlice
-      | w::BorderValues::PeopleHats
-  ) {
+  if value == w::BorderValues::BasicWideMidline || page_border_resource(value).is_some() {
     // ECMA-376 CT_Border/@sz measures *art* border width in whole points;
     // ordinary line borders use eighths of a point.
     style.width_pt = size.unwrap_or(1).clamp(1, 31) as f32;
@@ -8173,6 +8273,21 @@ fn page_border_art(borders: &w::PageBorders) -> Option<PageBorderArt> {
     .then_some(art)
 }
 
+// Resources supporting partial frames. BasicWideMidline uses the separate
+// uniform four-sided line renderer.
+fn page_border_resource(value: w::BorderValues) -> Option<PageBorderArt> {
+  match value {
+    w::BorderValues::Holly => Some(PageBorderArt::Holly),
+    w::BorderValues::MapleMuffins => Some(PageBorderArt::MapleMuffins),
+    w::BorderValues::Gems => Some(PageBorderArt::Gems),
+    w::BorderValues::WeavingAngles => Some(PageBorderArt::WeavingAngles),
+    w::BorderValues::Handmade2 => Some(PageBorderArt::Handmade2),
+    w::BorderValues::CakeSlice => Some(PageBorderArt::CakeSlice),
+    w::BorderValues::PeopleHats => Some(PageBorderArt::PeopleHats),
+    _ => None,
+  }
+}
+
 fn page_border_art_projection(borders: &w::PageBorders) -> Option<(Option<PageBorderArt>, f32)> {
   let edges = [
     borders.top_border.as_ref().map(|b| (b.val, b.size)),
@@ -8180,17 +8295,11 @@ fn page_border_art_projection(borders: &w::PageBorders) -> Option<(Option<PageBo
     borders.bottom_border.as_ref().map(|b| (b.val, b.size)),
     borders.right_border.as_ref().map(|b| (b.val, b.size)),
   ];
-  if !edges.iter().flatten().any(|(value, _)| {
-    matches!(
-      value,
-      w::BorderValues::Holly
-        | w::BorderValues::MapleMuffins
-        | w::BorderValues::Gems
-        | w::BorderValues::WeavingAngles
-        | w::BorderValues::CakeSlice
-        | w::BorderValues::PeopleHats
-    )
-  }) {
+  if !edges
+    .iter()
+    .flatten()
+    .any(|(value, _)| page_border_resource(*value).is_some())
+  {
     return None;
   }
   let (_, size) = *edges
@@ -8198,15 +8307,10 @@ fn page_border_art_projection(borders: &w::PageBorders) -> Option<(Option<PageBo
     .flatten()
     .find(|(value, _)| page_border_value_is_art(*value))?;
   let (last, _) = edges.into_iter().flatten().next_back()?;
-  let art = match last {
-    w::BorderValues::Holly => Some(PageBorderArt::Holly),
-    w::BorderValues::MapleMuffins => Some(PageBorderArt::MapleMuffins),
-    w::BorderValues::Gems => Some(PageBorderArt::Gems),
-    w::BorderValues::WeavingAngles => Some(PageBorderArt::WeavingAngles),
-    w::BorderValues::CakeSlice => Some(PageBorderArt::CakeSlice),
-    w::BorderValues::PeopleHats => Some(PageBorderArt::PeopleHats),
-    value if !page_border_value_is_art(value) => None,
-    _ => return None,
+  let art = if page_border_value_is_art(last) {
+    Some(page_border_resource(last)?)
+  } else {
+    None
   };
   // Word's Border.ArtWidth is shared and comes from the first art entry.
   // PDF/EMF resource playback instead selects the final authored entry;
@@ -18036,9 +18140,7 @@ impl AutomaticTextColor {
       Self::Background(background) => {
         // Run and paragraph shading take precedence over the VML shape
         // fill or DOC page color. Highlighting is a paint overlay.
-        wordprocessing_shape_text_color_for_luma(wordprocessing_shape_background_luma(
-          style.wordprocessing_run_shading.unwrap_or(background),
-        ))
+        automatic_run_color(style.wordprocessing_run_shading.or(Some(background)))
       }
       Self::ShadedText(color) | Self::DrawingShape(color) if style.highlight.is_none() => color,
       _ => return,
@@ -18522,9 +18624,11 @@ fn prepare_wordprocessing_shape_story(
       // table_model() already applies the independent missing-Styles table
       // recovery, and those paragraphs must retain table grid semantics.
       Block::Table(table) => {
-        if inside_wordprocessing_group {
-          table.wordprocessing_shape_paint_grid = true;
-        }
+        table.shape_host = Some(if inside_wordprocessing_group {
+          TableShapeHost::GroupOrCanvas
+        } else {
+          TableShapeHost::TextBox
+        });
       }
     }
   }
@@ -18541,7 +18645,10 @@ fn prepare_word_text_frame_story(blocks: &mut Vec<Block>) {
         paragraph.format.clear_frame();
         paragraph.format.word_text_frame_story = true;
       }
-      Block::Table(table) => flatten_table_cell_paragraph_frames(&mut table.rows),
+      Block::Table(table) => {
+        table.shape_host = Some(TableShapeHost::TextBox);
+        flatten_table_cell_paragraph_frames(&mut table.rows);
+      }
       Block::Frame(_) => unreachable!("paragraph frames were flattened"),
     }
   }
@@ -18586,7 +18693,7 @@ fn wordprocessing_shape_actual_line_stroke(
       wps::ShapePropertiesChoice::CustomGeometry(_) => None,
     }
   });
-  drawingml_actual_line_stroke(
+  let mut stroke = drawingml_actual_line_stroke(
     shape
       .shape_properties
       .as_deref()
@@ -18598,7 +18705,12 @@ fn wordprocessing_shape_actual_line_stroke(
     &styles.theme_lines,
     &styles.theme_colors,
     preset,
-  )
+    WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32,
+  )?;
+  // Native w=0 and w=1 use the same printable hairline. Apply the floor
+  // to paint only, preserving the authored geometry and textbox inset.
+  stroke.width.0 = stroke.width.0.max(units::OFFICE_FIXED_OUTPUT_HAIRLINE_PT);
+  Some(stroke)
 }
 
 fn wordprocessing_shape_actual_static3d(
@@ -18995,7 +19107,10 @@ fn wordprocessing_canvas_choice_textbox_frames(
           // WPC has a separate textbox walk from WPG. Its table paint still
           // belongs to the drawing renderer, independently of paragraph layout.
           frame.wordprocessing_group_textbox = true;
-          mark_wordprocessing_shape_table_paint(&mut frame.text_box_blocks);
+          mark_wordprocessing_shape_table_paint(
+            &mut frame.text_box_blocks,
+            TableShapeHost::GroupOrCanvas,
+          );
           frame
         })
         .collect()
@@ -19005,11 +19120,28 @@ fn wordprocessing_canvas_choice_textbox_frames(
   }
 }
 
-fn mark_wordprocessing_shape_table_paint(blocks: &mut [Block]) {
+fn wordprocessing_shape_has_backdrop(effects: Option<&common::DrawingEffectSource>) -> bool {
+  let effects = match effects {
+    Some(
+      common::DrawingEffectSource::List {
+        resolved: Some(effects),
+        ..
+      }
+      | common::DrawingEffectSource::Dag {
+        resolved: Some(effects),
+        ..
+      },
+    ) => effects,
+    _ => return false,
+  };
+  common::drawingml_image_effects::unchanged_foreground_backdrop(effects).is_some()
+}
+
+fn mark_wordprocessing_shape_table_paint(blocks: &mut [Block], host: TableShapeHost) {
   for block in blocks {
     match block {
-      Block::Table(table) => table.wordprocessing_shape_paint_grid = true,
-      Block::Frame(frame) => mark_wordprocessing_shape_table_paint(&mut frame.blocks),
+      Block::Table(table) => table.shape_host = Some(host),
+      Block::Frame(frame) => mark_wordprocessing_shape_table_paint(&mut frame.blocks, host),
       Block::Paragraph(_) => {}
     }
   }
@@ -19138,6 +19270,17 @@ fn wordprocessing_shape_textbox_frame(
     properties.camera_adjusted_rotation_deg(mapped.rotation_deg)
   };
 
+  let effects = properties.effects(&context.styles.theme_colors, Some(context.images));
+  if !context.inside_wordprocessing_group
+    && text_box
+      .blocks
+      .iter()
+      .any(|block| matches!(block, Block::Table(_)))
+    && wordprocessing_shape_has_backdrop(effects.as_ref())
+  {
+    mark_wordprocessing_shape_table_paint(&mut text_box.blocks, TableShapeHost::EffectTextBox);
+  }
+
   Some(InlineShape {
     source_run_character_indent_unit_pt: None,
     width_pt,
@@ -19187,7 +19330,7 @@ fn wordprocessing_shape_textbox_frame(
     vml_text_trim: false,
     text_image_fill: None,
     text_fill: text_fill.map(Box::new),
-    effects: properties.effects(&context.styles.theme_colors, Some(context.images)),
+    effects,
     static3d,
     wordprocessing_shape_host: true,
     wordprocessing_diagram_host: false,
@@ -20118,6 +20261,34 @@ fn drawingml_generic_text_shape_shape(
   )
 }
 
+// Word realizes the painted rectangle's edges in canvas-local printer dots.
+// Snap the far edges independently before resolving corner radii, text insets
+// and effects. The host, picture frames and unpainted text boxes keep their
+// own transforms. A rotated path still needs its outward device enclosure.
+fn snap_locked_canvas_rectangle(
+  rect: &mut DrawingMlMappedRect,
+  stroke: Option<&mut common::Stroke<'_>>,
+) {
+  let snap = crate::units::quantize_points_to_office_print_grid;
+  let left = snap(rect.x_pt);
+  let top = snap(rect.y_pt);
+  let right = snap(rect.x_pt + rect.width_pt);
+  let bottom = snap(rect.y_pt + rect.height_pt);
+  if right <= left || bottom <= top {
+    return;
+  }
+  rect.x_pt = left;
+  rect.y_pt = top;
+  rect.width_pt = right - left;
+  rect.height_pt = bottom - top;
+  if let Some(stroke) = stroke
+    && stroke.width.0 > 0.0
+  {
+    stroke.width.0 =
+      snap(stroke.width.0).max(units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI);
+  }
+}
+
 fn drawingml_generic_shape_shape(
   shape_properties: &a::ShapeProperties,
   shape_style: Option<&a::ShapeStyle>,
@@ -20165,6 +20336,7 @@ fn drawingml_generic_shape_shape(
     &context.styles.theme_lines,
     &context.styles.theme_colors,
     properties.preset_geometry().map(|geometry| geometry.preset),
+    DRAWINGML_DEFAULT_LINE_WIDTH_EMU as i32,
   );
   let stroke = stroke_override
     .as_ref()
@@ -20217,7 +20389,7 @@ fn drawingml_generic_shape_shape(
     transform.raw_coordinates,
     transform.fallback_size,
   )?;
-  let mapped = transform.map_rect(
+  let mut mapped = transform.map_rect(
     (offset_x_pt, offset_y_pt, width_pt, height_pt),
     (
       properties.rotation_deg(),
@@ -20225,6 +20397,19 @@ fn drawingml_generic_shape_shape(
       properties.flip_vertical(),
     ),
   );
+  if transform.legacy_locked_canvas
+    && mapped.rotation_deg == 0.0
+    && picture_fill.is_none()
+    && (stroke_override.is_some() || !drawingml_shape_properties_has_no_fill(&properties))
+    && properties.preset_geometry().is_some_and(|geometry| {
+      matches!(
+        geometry.preset,
+        a::ShapeTypeValues::Rectangle | a::ShapeTypeValues::RoundRectangle
+      )
+    })
+  {
+    snap_locked_canvas_rectangle(&mut mapped, stroke_override.as_mut());
+  }
   let (offset_x_pt, offset_y_pt, width_pt, height_pt) =
     (mapped.x_pt, mapped.y_pt, mapped.width_pt, mapped.height_pt);
   if let Some(text_box) = &mut text_box {
@@ -20653,7 +20838,7 @@ fn wordprocessing_canvas_background_paint(
     .and_then(|outline| {
       let mut stroke = drawingml_outline_common_stroke(outline, &styles.theme_colors)?;
       if outline.width.unwrap_or_default() == 0 {
-        stroke.width = common::Pt(units::emu_to_points(WORD_FIXED_OUTPUT_HAIRLINE_WIDTH_EMU));
+        stroke.width = common::Pt(units::emu_to_points(WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU));
       }
       Some(stroke)
     });
@@ -21785,7 +21970,7 @@ fn drawingml_diagram_shape_shape(
     })
   };
   let fill_image = drawingml_diagram_shape_image_fill(&shape.shape_properties, context.images);
-  let stroke_override = drawingml_actual_line_stroke_with_default_width(
+  let stroke_override = drawingml_actual_line_stroke(
     shape.shape_properties.outline.as_deref(),
     shape
       .shape_style
@@ -21794,7 +21979,7 @@ fn drawingml_diagram_shape_shape(
     &context.styles.theme_lines,
     &context.styles.theme_colors,
     properties.preset_geometry().map(|geometry| geometry.preset),
-    WORD_FIXED_OUTPUT_HAIRLINE_WIDTH_EMU as i32,
+    WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32,
   );
   let stroke = stroke_override
     .as_ref()
@@ -23837,6 +24022,36 @@ fn chart_space_shapes(
     chart_theme_colors,
     chart_space.color_map_override.as_deref(),
   );
+  let scheme_color = |token| {
+    word_chart_scheme_color(chart_space, chart_theme_colors, token)
+      .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))
+  };
+  // Word uses the same Subtle theme pen on the classic chart frame,
+  // axes and major grids. A direct outline belongs only to its own element.
+  let axis_base = scheme_color(if chart_style_id <= 32 {
+    a::SchemeColorValues::Text1
+  } else {
+    a::SchemeColorValues::Dark1
+  })
+  .unwrap_or_default();
+  // A missing format scheme has no Subtle pen. Word's unthemed axes
+  // and grids use a black one-point line even with an empty a:ln.
+  let frame_color = word_chart_frame_color(
+    axis_base,
+    chart_theme_lines,
+    chart_theme_colors,
+    chart_space.color_map_override.as_deref(),
+  );
+  let automatic_axis_color = if chart_theme_lines.get(1).is_some() {
+    frame_color
+  } else {
+    RgbColor::default()
+  };
+  let automatic_axis_pen = common::Stroke {
+    color: common_rgb(automatic_axis_color, 1.0),
+    width: common::Pt(chart_theme_lines.width_pt(1).unwrap_or(1.0)),
+    ..Default::default()
+  };
   let mut chart_area_style = drawingml_chart_area_common_style(
     chart_space.shape_properties.as_deref(),
     chart_theme_colors,
@@ -23853,13 +24068,11 @@ fn chart_space_shapes(
         41..=48 => a::SchemeColorValues::Dark1,
         _ => a::SchemeColorValues::Background1,
       };
-      let color = word_chart_scheme_color(chart_space, chart_theme_colors, token)
-        .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))
-        .unwrap_or(RgbColor {
-          r: if dark_chart_area { 0 } else { 255 },
-          g: if dark_chart_area { 0 } else { 255 },
-          b: if dark_chart_area { 0 } else { 255 },
-        });
+      let color = scheme_color(token).unwrap_or(RgbColor {
+        r: if dark_chart_area { 0 } else { 255 },
+        g: if dark_chart_area { 0 } else { 255 },
+        b: if dark_chart_area { 0 } else { 255 },
+      });
       chart_area_style.fill = common::ShapeStyleValue::Paint(common::Fill::Solid(common::Color {
         r: color.r,
         g: color.g,
@@ -23894,31 +24107,29 @@ fn chart_space_shapes(
     common::ShapeStyleValue::Unspecified
   ) && (1..=40).contains(&chart_style_id)
   {
-    // ECMA-376 Part 1 §21.2.3.46, Table 2: the classic chart-area
-    // outline is the theme's Subtle line with a 75% tint of tx1 (1..32)
-    // or dk1 (33..40). Resolve it before choosing the chart renderer so
-    // radial charts receive the same default as Cartesian charts.
-    let token = if chart_style_id <= 32 {
-      a::SchemeColorValues::Text1
-    } else {
-      a::SchemeColorValues::Dark1
-    };
-    if let Some(color) = word_chart_scheme_color(chart_space, chart_theme_colors, token)
-      .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))
-    {
-      let [r, g, b] = color_math::drawingml_tint_srgb8([color.r, color.g, color.b], 75_000);
-      chart_area_style.stroke = common::ShapeStyleValue::Paint(common::Stroke {
-        width: common::Pt(chart_theme_lines.width_pt(1).unwrap_or(0.5)),
-        color: common::Color { r, g, b, a: 255 },
-        ..common::Stroke::default()
-      });
-    }
+    // ECMA-376 Part 1 §21.2.3.46, Table 2. The frame defaults to a
+    // half-point outline when the theme has no Subtle line.
+    chart_area_style.stroke = common::ShapeStyleValue::Paint(common::Stroke {
+      width: common::Pt(chart_theme_lines.width_pt(1).unwrap_or(0.5)),
+      color: common_rgb(frame_color, 1.0),
+      ..Default::default()
+    });
   }
+  let plot_properties = chart_space.chart.plot_area.shape_properties.as_deref();
   let mut plot_area_style = drawingml_chart_area_common_style(
-    chart_space.chart.plot_area.shape_properties.as_deref(),
+    plot_properties,
     chart_theme_colors,
     chart_space.color_map_override.as_deref(),
   );
+  // Word gives an explicitly painted plot frame a 0.75 pt pen when w
+  // is omitted. An explicit zero is still a hairline.
+  if let common::ShapeStyleValue::Paint(stroke) = &mut plot_area_style.stroke
+    && plot_properties
+      .and_then(|p| p.outline.as_deref())
+      .is_some_and(|line| line.width.is_none())
+  {
+    stroke.width = common::Pt(0.75);
+  }
   if cartesian.is_some()
     && chart_space.chart.view3_d.is_some()
     && matches!(plot_area_style.fill, common::ShapeStyleValue::Unspecified)
@@ -23979,23 +24190,49 @@ fn chart_space_shapes(
     chart_theme_colors,
     chart_space.color_map_override.as_deref(),
   );
+  let title_properties = chart_space
+    .chart
+    .title
+    .as_deref()
+    .and_then(|title| title.chart_shape_properties.as_deref());
+  let mut title_frame_style = drawingml_chart_shape_common_style(
+    title_properties,
+    chart_theme_colors,
+    chart_space.color_map_override.as_deref(),
+  );
   let mut image_fills = BTreeMap::new();
   if let Some(resource) = chart_resource {
     let images = ImageCatalog {
       by_relationship_id: resource.image_resources.clone(),
       ..ImageCatalog::default()
     };
+    let mut bind_image =
+      |role: &str, fill: &a::BlipFill, style: &mut common::ShapeStyle<'static>| {
+        let Some(image) =
+          drawingml_blip_shape_image_fill_with_theme(fill, &images, chart_theme_colors)
+        else {
+          return;
+        };
+        // Each area owns its crop/tile settings even when it shares an image relationship.
+        let key = format!("docx-chart-image/{role}");
+        style.fill = common::ShapeStyleValue::Paint(common::Fill::Image {
+          relationship_id: Some(Cow::Owned(key.clone())),
+          tile: matches!(fill.blip_fill_choice, Some(a::BlipFillChoice::Tile(_))),
+        });
+        image_fills.insert(key, image);
+      };
+    if let Some(c::ChartShapePropertiesChoice2::BlipFill(fill)) =
+      title_properties.and_then(|p| p.chart_shape_properties_choice2.as_ref())
+    {
+      bind_image("title", fill, &mut title_frame_style);
+    }
     for (role, properties, style) in [
       (
         "chart",
         chart_space.shape_properties.as_deref(),
         &mut chart_area_style,
       ),
-      (
-        "plot",
-        chart_space.chart.plot_area.shape_properties.as_deref(),
-        &mut plot_area_style,
-      ),
+      ("plot", plot_properties, &mut plot_area_style),
       (
         "floor",
         chart_space
@@ -24029,45 +24266,22 @@ fn chart_space_shapes(
       else {
         continue;
       };
-      let Some(image) =
-        drawingml_blip_shape_image_fill_with_theme(fill, &images, chart_theme_colors)
-      else {
-        continue;
-      };
-      // Each area owns its crop/tile settings even when it shares an image relationship.
-      let key = format!("docx-chart-image/{role}");
-      style.fill = common::ShapeStyleValue::Paint(common::Fill::Image {
-        relationship_id: Some(Cow::Owned(key.clone())),
-        tile: matches!(fill.blip_fill_choice, Some(a::BlipFillChoice::Tile(_))),
-      });
-      image_fills.insert(key, image);
+      bind_image(role, fill, style);
     }
   }
-  let title_fill_color = chart_space
-    .chart
-    .title
-    .as_deref()
-    .and_then(|title| title.chart_shape_properties.as_deref())
-    .and_then(
-      |properties| match properties.chart_shape_properties_choice2.as_ref()? {
-        c::ChartShapePropertiesChoice2::SolidFill(fill) => word_chart_solid_fill_color(
-          fill,
-          chart_theme_colors,
-          chart_space.color_map_override.as_deref(),
-        ),
-        c::ChartShapePropertiesChoice2::GradientFill(fill) => word_chart_first_gradient_fill_color(
-          fill,
-          chart_theme_colors,
-          chart_space.color_map_override.as_deref(),
-        ),
-        _ => None,
-      },
-    );
   let chart_font = shared_chart::fixed_output_latin_font_family(chart_space)
     .map(|typeface| styles.theme_fonts.resolve_drawingml_typeface(typeface))
     .or_else(|| styles.theme_fonts.minor_high_ansi.clone())
     .or_else(|| styles.theme_fonts.minor_ascii.clone());
   let mut label_style = word_chart_label_style(chart_font, 10.0, styles);
+  // Establish the style default before applying chart, element and run paint.
+  if let Some(color) = scheme_color(if (41..=48).contains(&chart_style_id) {
+    a::SchemeColorValues::Light1
+  } else {
+    a::SchemeColorValues::Text1
+  }) {
+    label_style.color = color;
+  }
   let mut title_style = TextStyle {
     font_size_pt: 18.0,
     bold: true,
@@ -24280,25 +24494,24 @@ fn chart_space_shapes(
           .and_then(|gridlines| gridlines.chart_shape_properties.as_deref())
       })
   });
-  let gridline_color = value_gridline_properties
-    .and_then(shared_chart::chart_shape_outline_solid_fill)
-    .and_then(|fill| {
-      word_chart_solid_fill_color(
-        fill,
-        chart_theme_colors,
-        chart_space.color_map_override.as_deref(),
-      )
-    })
-    .unwrap_or(RgbColor {
-      r: 134,
-      g: 134,
-      b: 134,
-    });
+  let axis_color = |properties: Option<&c::ChartShapeProperties>| {
+    properties
+      .and_then(shared_chart::chart_shape_outline_solid_fill)
+      .and_then(|fill| {
+        word_chart_solid_fill_color(
+          fill,
+          chart_theme_colors,
+          chart_space.color_map_override.as_deref(),
+        )
+      })
+      .unwrap_or(automatic_axis_color)
+  };
+  let gridline_color = axis_color(value_gridline_properties);
   // ECMA-376 21.2.3.46 Table 1: axes and major gridlines inherit the
   // Subtle theme line. A missing direct width is not a fixed .75pt pen.
   let value_gridline_width_pt = value_gridline_properties
     .and_then(chart_shape_outline_width_pt)
-    .or_else(|| chart_theme_lines.width_pt(1));
+    .or(Some(automatic_axis_pen.width.0));
   let axis_line_width_pt = cartesian
     .as_ref()
     .and_then(|chart| {
@@ -24317,26 +24530,7 @@ fn chart_space_shapes(
         })
     })
     .and_then(chart_shape_outline_width_pt)
-    .or_else(|| chart_theme_lines.width_pt(1));
-  // Axis and gridline spPr belong to independent chart elements. Native
-  // Word retains its automatic RGB134 axis ink when a major grid is made
-  // RGB191 or red; importing the grid's color as axis ink loses that cascade.
-  let axis_color = |properties: Option<&c::ChartShapeProperties>| {
-    properties
-      .and_then(shared_chart::chart_shape_outline_solid_fill)
-      .and_then(|fill| {
-        word_chart_solid_fill_color(
-          fill,
-          chart_theme_colors,
-          chart_space.color_map_override.as_deref(),
-        )
-      })
-      .unwrap_or(RgbColor {
-        r: 134,
-        g: 134,
-        b: 134,
-      })
-  };
+    .or(Some(automatic_axis_pen.width.0));
   let series_axis_strokes = cartesian
     .as_ref()
     .map(|chart| {
@@ -24344,19 +24538,12 @@ fn chart_space_shapes(
         .axis_sets
         .iter()
         .map(|axes| {
-          let properties = axes.series_axis?.chart_shape_properties.as_deref();
-          let mut stroke = word_chart_category_major_gridline_stroke(
-            properties,
+          word_chart_axis_stroke(
+            axes.series_axis?.chart_shape_properties.as_deref(),
             chart_theme_colors,
             chart_space.color_map_override.as_deref(),
-          )?;
-          if properties
-            .and_then(|properties| properties.outline.as_deref())
-            .is_none_or(|outline| outline.width.is_none())
-          {
-            stroke.width = common::Pt(chart_theme_lines.width_pt(1).unwrap_or(0.75));
-          }
-          Some(stroke)
+            &automatic_axis_pen,
+          )
         })
         .collect()
     })
@@ -24428,10 +24615,11 @@ fn chart_space_shapes(
   });
   let category_major_gridline_stroke = cartesian.as_ref().and_then(|chart| {
     let grid = chart.category_axis?.major_gridlines.as_deref()?;
-    word_chart_category_major_gridline_stroke(
+    word_chart_axis_stroke(
       grid.chart_shape_properties.as_deref(),
       chart_theme_colors,
       chart_space.color_map_override.as_deref(),
+      &automatic_axis_pen,
     )
   });
   let mut shape = chart_shape(width_pt, height_pt, 0.0, placement, None);
@@ -24509,7 +24697,7 @@ fn chart_space_shapes(
     pie_legend_key_strokes,
     split_connector,
     leader_line_style,
-    title_fill_color,
+    title_frame_style,
     legend_frame_style,
     chart_area_style,
     plot_area_style,
@@ -24554,23 +24742,6 @@ fn word_chart_solid_fill_color(
     r: color.r,
     g: color.g,
     b: color.b,
-  })
-}
-
-fn word_chart_first_gradient_fill_color(
-  fill: &a::GradientFill,
-  theme_colors: &ThemeColors,
-  color_map: Option<&c::ColorMapOverride>,
-) -> Option<RgbColor> {
-  let common::Fill::Gradient(fill) =
-    drawingml_chart_gradient_fill_with_placeholder(fill, theme_colors, color_map, None)?
-  else {
-    return None;
-  };
-  fill.stops.first().map(|stop| RgbColor {
-    r: stop.color.r,
-    g: stop.color.g,
-    b: stop.color.b,
   })
 }
 
@@ -24663,6 +24834,42 @@ fn word_chart_other_line_stroke(
   Some(stroke)
 }
 
+fn word_chart_tinted_placeholder(color: RgbColor, tint: i32) -> Color {
+  Color::RgbHex(RgbHexColor {
+    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    transformations: vec![ColorTransformation {
+      kind: ColorTransformationKind::Tint,
+      value: Some(tint),
+    }],
+  })
+}
+
+fn word_chart_frame_color(
+  base: RgbColor,
+  lines: &ThemeLineStyles,
+  colors: &ThemeColors,
+  map: Option<&c::ColorMapOverride>,
+) -> RgbColor {
+  // Keep the axis tint and Subtle line transforms in the same color chain.
+  // A classic theme's 95% shade changes the default gray from 137 to 134.
+  if let Some(outline) = lines.get(1)
+    && let Some(pen) = drawingml_outline_common_stroke_with_placeholder(
+      outline,
+      colors,
+      Some(&word_chart_tinted_placeholder(base, 75_000)),
+      map,
+    )
+  {
+    return RgbColor {
+      r: pen.color.r,
+      g: pen.color.g,
+      b: pen.color.b,
+    };
+  }
+  let [r, g, b] = color_math::drawingml_tint_srgb8([base.r, base.g, base.b], 75_000);
+  RgbColor { r, g, b }
+}
+
 fn word_chart_minor_gridline_stroke(
   gridlines: &c::MinorGridlines,
   chart_space: &c::ChartSpace,
@@ -24682,17 +24889,14 @@ fn word_chart_minor_gridline_stroke(
       )
     })
     .unwrap_or_default();
-  let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-    transformations: vec![ColorTransformation {
-      kind: ColorTransformationKind::Tint,
-      value: Some(if (41..=48).contains(&chart_style_id) {
-        10_000
-      } else {
-        50_000
-      }),
-    }],
-  });
+  let placeholder = word_chart_tinted_placeholder(
+    color,
+    if (41..=48).contains(&chart_style_id) {
+      10_000
+    } else {
+      50_000
+    },
+  );
   let direct = gridlines
     .chart_shape_properties
     .as_deref()
@@ -24727,40 +24931,24 @@ fn word_chart_minor_gridline_stroke(
   Some(stroke)
 }
 
-fn word_chart_category_major_gridline_stroke(
+fn word_chart_axis_stroke(
   properties: Option<&c::ChartShapeProperties>,
   theme_colors: &ThemeColors,
   color_map: Option<&c::ColorMapOverride>,
+  automatic: &common::Stroke<'static>,
 ) -> Option<common::Stroke<'static>> {
   let outline = properties.and_then(|properties| properties.outline.as_deref());
-  if let Some(outline) = outline.filter(|outline| outline.outline_choice1.is_some()) {
-    return drawingml_outline_common_stroke_with_placeholder(
-      outline,
-      theme_colors,
-      None,
-      color_map,
-    );
-  }
-  // Category and value major grids share Word's automatic axis pen. Retain
-  // independent direct components: a category-grid color must not inherit
-  // an explicitly colored value grid. Native isolated red/width controls
-  // also establish that NoFill suppresses only the authored grid.
-  let mut stroke = common::Stroke {
-    color: common::Color {
-      r: 134,
-      g: 134,
-      b: 134,
-      a: 255,
-    },
-    width: common::Pt(
-      outline
-        .and_then(|outline| outline.width)
-        .map_or(0.75, |width| units::emu_to_points(i64::from(width))),
-    ),
-    ..Default::default()
-  };
+  let mut stroke = automatic.clone();
   if let Some(outline) = outline {
-    common::drawingml_stroke::apply_outline_style(&mut stroke, outline);
+    if outline.outline_choice1.is_some() {
+      stroke =
+        drawingml_outline_common_stroke_with_placeholder(outline, theme_colors, None, color_map)?;
+    } else {
+      common::drawingml_stroke::apply_outline_style(&mut stroke, outline);
+    }
+    stroke.width = outline.width.map_or(automatic.width, |width| {
+      common::Pt(units::emu_to_points(i64::from(width)))
+    });
   }
   Some(stroke)
 }
@@ -24998,7 +25186,7 @@ fn extended_chart_shapes(
     pie_legend_key_strokes: Vec::new(),
     split_connector: None,
     leader_line_style: common::ShapeStyle::default(),
-    title_fill_color: None,
+    title_frame_style: Default::default(),
     legend_frame_style: common::ShapeStyle::default(),
     chart_area_style: common::ShapeStyle::default(),
     plot_area_style: common::ShapeStyle::default(),
@@ -26541,9 +26729,9 @@ fn anchor_wrap_polygon_shape(
   placement: ImagePlacement,
 ) -> Option<InlineShape> {
   let extent = &anchor.extent;
-  let width_pt = units::emu_to_points(extent.cx);
-  let height_pt = units::emu_to_points(extent.cy);
-  let geometry = anchor_wrap_polygon_geometry(anchor, width_pt, height_pt)?;
+  let width_pt = wordprocessing_twip_host_emu_to_points(extent.cx);
+  let height_pt = wordprocessing_twip_host_emu_to_points(extent.cy);
+  let geometry = anchor_wrap_polygon_geometry(anchor)?;
 
   let mut shape = plain_shape_frame(width_pt, height_pt, geometry, placement);
   // Column-relative contours use the host's content origin.
@@ -26595,30 +26783,30 @@ fn rotate_wrap_contour(shape: &mut InlineShape, rotation_deg: f32) {
     .then_translate(center.into());
   for (x, y) in points {
     let point = transform * kurbo::Point::new(f64::from(*x), f64::from(*y));
-    *x = point.x as f32;
-    *y = point.y as f32;
+    // After rotation Word rounds the vertices to the closest twip.
+    // Keep the subsequent intersections with the line band fractional.
+    let twips = f64::from(units::TWIPS_PER_POINT);
+    *x = (point.x * twips).round() as f32 / units::TWIPS_PER_POINT;
+    *y = (point.y * twips).round() as f32 / units::TWIPS_PER_POINT;
   }
 }
 
-fn anchor_wrap_polygon_geometry(
-  anchor: &wp::Anchor,
-  width_pt: f32,
-  height_pt: f32,
-) -> Option<InlineShapeGeometry> {
+fn anchor_wrap_polygon_geometry(anchor: &wp::Anchor) -> Option<InlineShapeGeometry> {
   let polygon = match anchor.anchor_choice.as_ref()? {
     wp::AnchorChoice::WrapTight(tight) => tight.wrap_polygon.as_ref(),
     wp::AnchorChoice::WrapThrough(through) => through.wrap_polygon.as_ref(),
     _ => return None,
   };
   let mut points = Vec::with_capacity(polygon.line_to.len() + 2);
-  points.push(wrap_polygon_point(
-    polygon.start_point.x,
-    polygon.start_point.y,
-    width_pt,
-    height_pt,
-  ));
-  for point in &polygon.line_to {
-    points.push(wrap_polygon_point(point.x, point.y, width_pt, height_pt));
+  let point = |x, y| {
+    (
+      wrap_polygon_coordinate(x, anchor.extent.cx),
+      wrap_polygon_coordinate(y, anchor.extent.cy),
+    )
+  };
+  points.push(point(polygon.start_point.x, polygon.start_point.y));
+  for vertex in &polygon.line_to {
+    points.push(point(vertex.x, vertex.y));
   }
   wrap_polygon_geometry(points)
 }
@@ -26637,15 +26825,17 @@ fn wrap_polygon_geometry(mut points: Vec<(f32, f32)>) -> Option<InlineShapeGeome
   })
 }
 
-fn wrap_polygon_point(x: i64, y: i64, width_pt: f32, height_pt: f32) -> (f32, f32) {
-  const WRAP_POLYGON_COORDINATE_SCALE: f32 = 21_600.0;
+fn wrap_polygon_coordinate(value: i64, extent_emu: i64) -> f32 {
   // MS-OI29500 20.4.2.9/14 uses a 21600-unit frame. Word's authored contour
   // already refers to the cropped picture canvas, as in Writer's
   // GraphicImport::createGraphicObject/correctCrop boundary. Source cropping
   // belongs to image paint; applying it again here changes the wrap lanes.
-  let x = x as f32 / WRAP_POLYGON_COORDINATE_SCALE;
-  let y = y as f32 / WRAP_POLYGON_COORDINATE_SCALE;
-  (x * width_pt, y * height_pt)
+  // Convert the host extent to whole twips before applying the signed
+  // coordinate. Both divisions truncate toward zero, including points
+  // outside the shape. Keep the product wide for untrusted coordinates.
+  let extent = extent_emu / sdk_units::EMUS_PER_TWIP;
+  let twips = i128::from(value) * i128::from(extent) / 21_600;
+  units::twips_to_points(twips as f32)
 }
 
 fn wordprocessing_group_host_placement(
@@ -26996,33 +27186,27 @@ fn drawingml_picture_frame(
   transform: DrawingMlGroupTransform,
   theme_colors: &ThemeColors,
 ) -> Option<InlineShape> {
-  let properties = DrawingMlShapeProperties::Picture(
-    picture
-      .shape_properties
-      .as_deref()
-      .cloned()
-      .unwrap_or_default(),
-  );
+  let mut properties = picture
+    .shape_properties
+    .as_deref()
+    .cloned()
+    .unwrap_or_default();
+  if let Some(line) = &mut properties.outline {
+    // An explicit zero still requests a device hairline.
+    line
+      .width
+      .get_or_insert(WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32);
+  }
+  let properties = DrawingMlShapeProperties::Picture(properties);
   let fill_override = drawingml_shape_properties_common_fill(&properties, theme_colors);
   let fill_color = drawingml_shape_properties_fill_color(&properties, theme_colors);
   let fill_pattern = drawingml_shape_properties_pattern_fill(&properties, theme_colors);
   let stroke_override = properties
     .outline()
     .and_then(|outline| drawingml_outline_common_stroke(outline, theme_colors));
-  let stroke = stroke_override.as_ref().map(|stroke| BorderStyle {
-    width_pt: stroke.width.0,
-    spacing_pt: 0.0,
-    color: RgbColor {
-      r: stroke.color.r,
-      g: stroke.color.g,
-      b: stroke.color.b,
-    },
-    compound: false,
-    compound_pattern: BorderCompoundPattern::Equal,
-    dash_pattern: BorderDashPattern::Solid,
-    shadow: false,
-    relief: None,
-  });
+  let stroke = stroke_override
+    .as_ref()
+    .map(drawingml_border_style_from_common_stroke);
   let mut geometry = properties
     .geometry_kind()
     .unwrap_or(InlineShapeGeometry::Rectangle);
@@ -27293,7 +27477,7 @@ fn drawingml_blip_shape_image_fill_with_theme(
   let relationship_id = image_properties.relationship_id.as_deref()?;
   let resource = images.by_relationship_id.get(relationship_id)?;
   let image_data = image_data_with_effects(resource, &image_properties.effects);
-  let mode = drawingml_image_fill_mode(blip_fill);
+  let mode = drawingml_image_fill_mode(blip_fill, &resource.data);
   // Word clips the source bitmap before mapping it into the independent
   // stretch destination. Reuse picture import's pixel-interval rounding;
   // empty srcRect and destination-only outsets retain the original bytes.
@@ -27329,7 +27513,7 @@ fn drawingml_blip_shape_image_fill_with_theme(
   })
 }
 
-fn drawingml_image_fill_mode(fill: &a::BlipFill) -> InlineShapeImageFillMode {
+fn drawingml_image_fill_mode(fill: &a::BlipFill, source: &[u8]) -> InlineShapeImageFillMode {
   match fill.blip_fill_choice.as_ref() {
     Some(a::BlipFillChoice::Stretch(stretch)) => {
       let rectangle = stretch.fill_rectangle.as_ref();
@@ -27343,9 +27527,15 @@ fn drawingml_image_fill_mode(fill: &a::BlipFill) -> InlineShapeImageFillMode {
         bottom: edge(rectangle.and_then(|rect| rect.bottom.as_ref())),
       }
     }
-    Some(a::BlipFillChoice::Tile(tile)) => InlineShapeImageFillMode::DrawingMlTile(tile.clone()),
     // Office treats an omitted bitmap mode on a shape fill as tiled.
-    None => InlineShapeImageFillMode::DrawingMlTile(Box::default()),
+    choice => InlineShapeImageFillMode::DrawingMlTile {
+      tile: if let Some(a::BlipFillChoice::Tile(tile)) = choice {
+        tile.clone()
+      } else {
+        Box::default()
+      },
+      natural_size_pt: common::drawingml_image_tile::source_size_pt(source),
+    },
   }
 }
 
@@ -28010,27 +28200,33 @@ fn wordprocessing_shape_automatic_text_color(
   let luma = match properties.fill()? {
     DrawingMlFillProperties::Solid(fill) => resolve_drawingml_solid_fill(fill, theme_colors)
       .filter(|color| color.opacity >= 1.0 - f32::EPSILON)
-      .map(|color| wordprocessing_shape_background_luma(color.color)),
+      .map(|color| wordprocessing_background_luma(color.color)),
     DrawingMlFillProperties::Gradient(fill) => {
       wordprocessing_linear_gradient_background_luma(fill, theme_colors)
     }
     DrawingMlFillProperties::NoFill | DrawingMlFillProperties::Pattern(_) => None,
   };
-  luma
-    .map(wordprocessing_shape_text_color_for_luma)
-    .or_else(|| {
-      // Preserve the separate policy for translucent and non-linear brushes.
-      drawingml_shape_properties_fill_color(&properties, theme_colors)
-        .map(automatic_text_color_for_background)
-    })
+  luma.map(wordprocessing_text_color_for_luma).or_else(|| {
+    // Preserve the separate policy for translucent and non-linear brushes.
+    drawingml_shape_properties_fill_color(&properties, theme_colors)
+      .map(automatic_text_color_for_background)
+  })
 }
 
-fn wordprocessing_shape_background_luma(color: RgbColor) -> f64 {
+fn automatic_run_color(shading: Option<RgbColor>) -> RgbColor {
+  // A highlight overlays the shading without changing the automatic ink.
+  shading
+    .map(wordprocessing_background_luma)
+    .map(wordprocessing_text_color_for_luma)
+    .unwrap_or(RgbColor { r: 0, g: 0, b: 0 })
+}
+
+fn wordprocessing_background_luma(color: RgbColor) -> f64 {
   f64::from(299 * u32::from(color.r) + 587 * u32::from(color.g) + 114 * u32::from(color.b))
 }
 
-fn wordprocessing_shape_text_color_for_luma(luma: f64) -> RgbColor {
-  // Word WPS controls use encoded RGB luma, not WCAG's linear-light contrast.
+fn wordprocessing_text_color_for_luma(luma: f64) -> RgbColor {
+  // Word run shading and WPS fills use encoded RGB luma.
   // The neutral transition is 60/256 on the normalized [0,1] range. Native
   // gray59/60 and the separating RGB pairs at luma59.765/59.766 pin both the
   // channel weighting and this normalization independently of a text anchor.
@@ -28067,7 +28263,7 @@ fn wordprocessing_linear_gradient_background_luma(
       )?;
       (color.opacity >= 1.0 - f32::EPSILON).then_some((
         stop.position.as_ratio(),
-        wordprocessing_shape_background_luma(color.color),
+        wordprocessing_background_luma(color.color),
       ))
     })
     .collect::<Option<Vec<_>>>()?;
@@ -28125,28 +28321,11 @@ fn drawingml_actual_line_stroke(
   theme_lines: &ThemeLineStyles,
   theme_colors: &ThemeColors,
   preset: Option<a::ShapeTypeValues>,
-) -> Option<common::Stroke<'static>> {
-  drawingml_actual_line_stroke_with_default_width(
-    direct,
-    reference,
-    theme_lines,
-    theme_colors,
-    preset,
-    DRAWINGML_DEFAULT_LINE_WIDTH_EMU as i32,
-  )
-}
-
-fn drawingml_actual_line_stroke_with_default_width(
-  direct: Option<&a::Outline>,
-  reference: Option<&a::LineReference>,
-  theme_lines: &ThemeLineStyles,
-  theme_colors: &ThemeColors,
-  preset: Option<a::ShapeTypeValues>,
   default_width_emu: i32,
 ) -> Option<common::Stroke<'static>> {
   let mut actual = drawingml_actual_line_outline(direct, reference, theme_lines)?;
-  // Resolve direct/theme inheritance first. In SmartArt an omitted width
-  // uses the 0.75pt Office default; an explicit zero remains a device pen.
+  // Resolve both sources before supplying the host default. An explicit
+  // zero overrides a theme width and keeps its device-pen semantics.
   actual.width.get_or_insert(default_width_emu);
   let placeholder_color = reference
     .and_then(|reference| reference.line_reference_choice.as_ref())
@@ -28456,6 +28635,39 @@ fn finish_vml_picture_group(
     }),
   );
   inlines.push(InlineItem::DrawingGroupEnd);
+  if let Some(frame) = vml_floating_group_inline_frame(group) {
+    inlines.push(InlineItem::Shape(frame));
+  }
+}
+
+fn vml_floating_group_inline_frame(group: &v::Group) -> Option<InlineShape> {
+  // Paint stays in the floating group. Word also reserves one character
+  // for the first child without absolute or relative positioning. Its
+  // mapped extent, without pen or shadow, advances the line and can wrap
+  // the following picture. Further children do not add to that advance.
+  let style = group.group_choice.iter().find_map(|choice| {
+    let style = match choice {
+      v::GroupChoice::Line(line) => Cow::Owned(vml_group_line_frame_style(line)?),
+      v::GroupChoice::Arc(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::Curve(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::Oval(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::Rectangle(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::RoundRectangle(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::PolyLine(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      v::GroupChoice::Shape(shape) => Cow::Borrowed(shape.style.as_deref()?),
+      _ => return None,
+    };
+    (!vml_style_is_hidden(Some(&style)) && !vml_image_style(Some(&style)).absolute_position)
+      .then_some(style)
+  })?;
+  let mapped = VmlGroupTransform::from_group(group)?.child_style(Some(&style))?;
+  let (width, height) = vml_image_style(Some(&mapped)).size_pt?;
+  Some(plain_shape_frame(
+    width,
+    height,
+    InlineShapeGeometry::Rectangle,
+    ImagePlacement::Inline,
+  ))
 }
 
 fn vml_group_autofit_viewport(
@@ -28606,10 +28818,11 @@ fn vml_shape_textbox_shape_types(shape: &v::Shape) -> Vec<&v::Shapetype> {
 fn vml_document_shape_types(body: &w::Body) -> Vec<v::Shapetype> {
   let mut shape_types = Vec::new();
   for choice in &body.body_choice {
-    let w::BodyChoice::Paragraph(paragraph) = choice else {
-      continue;
-    };
-    shape_types.extend(vml_paragraph_shape_types(paragraph).into_iter().cloned());
+    // VML type IDs are shared across the story. A paragraph after a
+    // table can refer to a shape type declared inside one of its cells.
+    BodySectionChoice::from(choice).visit_paragraphs(0, &mut |paragraph, _| {
+      shape_types.extend(vml_paragraph_shape_types(paragraph).into_iter().cloned());
+    });
   }
   shape_types
 }
@@ -28696,6 +28909,7 @@ fn push_picture_choice_shapes(
     w::PictureChoice::Arc(shape) => {
       if let Some(shape) = vml_special_shape(
         crate::xlsx::object_resources::vml_arc_model(shape),
+        shape.vml_shadow(),
         shape.style.as_deref(),
         Some(images),
       ) {
@@ -28705,6 +28919,7 @@ fn push_picture_choice_shapes(
     w::PictureChoice::Curve(shape) => {
       if let Some(shape) = vml_special_shape(
         crate::xlsx::object_resources::vml_curve_model(shape),
+        shape.vml_shadow(),
         shape.style.as_deref(),
         Some(images),
       ) {
@@ -28714,6 +28929,7 @@ fn push_picture_choice_shapes(
     w::PictureChoice::Line(shape) => {
       if let Some(shape) = vml_special_shape(
         crate::xlsx::object_resources::vml_line_model(shape),
+        shape.vml_shadow(),
         shape.style.as_deref(),
         Some(images),
       ) {
@@ -28723,6 +28939,7 @@ fn push_picture_choice_shapes(
     w::PictureChoice::Oval(shape) => {
       if let Some(shape) = vml_special_shape(
         crate::xlsx::object_resources::vml_oval_model(shape),
+        shape.vml_shadow(),
         shape.style.as_deref(),
         Some(images),
       ) {
@@ -28815,6 +29032,7 @@ fn push_group_child_shapes_with_transform(
           .and_then(|transform| transform.child_anchor_style(group_style, shape.style.as_deref()));
         if let Some(shape) = vml_special_shape(
           crate::xlsx::object_resources::vml_arc_model(shape),
+          shape.vml_shadow(),
           style.as_deref().or(shape.style.as_deref()),
           Some(images),
         ) {
@@ -28826,6 +29044,7 @@ fn push_group_child_shapes_with_transform(
           .and_then(|transform| transform.child_anchor_style(group_style, shape.style.as_deref()));
         if let Some(shape) = vml_special_shape(
           crate::xlsx::object_resources::vml_curve_model(shape),
+          shape.vml_shadow(),
           style.as_deref().or(shape.style.as_deref()),
           Some(images),
         ) {
@@ -28839,6 +29058,7 @@ fn push_group_child_shapes_with_transform(
           transform.and_then(|transform| transform.child_anchor_style(group_style, child_style));
         if let Some(shape) = vml_special_shape(
           crate::xlsx::object_resources::vml_line_model(shape),
+          shape.vml_shadow(),
           style.as_deref().or(child_style),
           Some(images),
         ) {
@@ -28850,6 +29070,7 @@ fn push_group_child_shapes_with_transform(
           .and_then(|transform| transform.child_anchor_style(group_style, shape.style.as_deref()));
         if let Some(shape) = vml_special_shape(
           crate::xlsx::object_resources::vml_oval_model(shape),
+          shape.vml_shadow(),
           style.as_deref().or(shape.style.as_deref()),
           Some(images),
         ) {
@@ -28974,6 +29195,7 @@ fn word_vml_common_fill(
 
 fn vml_special_shape(
   model: crate::xlsx::object_resources::VmlShapeModel,
+  shadow: Option<&v::Shadow>,
   style: Option<&str>,
   images: Option<&ImageCatalog>,
 ) -> Option<InlineShape> {
@@ -29040,6 +29262,7 @@ fn vml_special_shape(
   shape.fill_override = Some(Box::new(fill_override));
   shape.stroke_override = stroke_override.map(Box::new);
   apply_vml_model_wrap(&mut shape, &model);
+  shape.effects = vml_primitive_shadow(shadow, &shape);
   if !model.text.is_empty() {
     shape.text_box_blocks = vec![simple_text_block(model.text, TextStyle::default())];
   }
@@ -29159,16 +29382,7 @@ fn vml_rectangle_shape_with_style(
   });
   shape.stroke_override = crate::xlsx::vml_shape_common_stroke(&model).map(Box::new);
   apply_vml_model_wrap(&mut shape, &model);
-  shape.effects = rectangle
-    .rectangle_choice
-    .iter()
-    .find_map(|choice| match choice {
-      v::RectangleChoice::Shadow(shadow) => Some(shadow.as_ref()),
-      _ => None,
-    })
-    .and_then(|shadow| {
-      vml_shape_shadow_effect(shadow, shape.fill_color, shape.stroke.map(|s| s.color))
-    });
+  shape.effects = vml_primitive_shadow(rectangle.vml_shadow(), &shape);
   shape.horizontal_rule = vml_rectangle_horizontal_rule(rectangle);
   shape.vml_shape_id = rectangle.id.as_deref().map(Arc::from);
   shape.vml_auto_shape = Some(vml_auto_shape(VmlAutoShapeKind::Rectangle, style));
@@ -29189,6 +29403,7 @@ fn vml_round_rectangle_shape_with_style(
 ) -> Option<InlineShape> {
   let mut shape = vml_special_shape(
     crate::xlsx::object_resources::vml_round_rectangle_model(round_rectangle),
+    round_rectangle.vml_shadow(),
     style,
     Some(images),
   )?;
@@ -29214,16 +29429,6 @@ fn vml_round_rectangle_shape_with_style(
     outline: None,
     preset: Some(preset.preset),
   };
-  shape.effects = round_rectangle
-    .round_rectangle_choice
-    .iter()
-    .find_map(|choice| match choice {
-      v::RoundRectangleChoice::Shadow(shadow) => Some(shadow.as_ref()),
-      _ => None,
-    })
-    .and_then(|shadow| {
-      vml_shape_shadow_effect(shadow, shape.fill_color, shape.stroke.map(|s| s.color))
-    });
   shape.vml_shape_id = round_rectangle.id.as_deref().map(Arc::from);
   Some(shape)
 }
@@ -29410,11 +29615,12 @@ fn vml_shape_shape_with_style(
     common::Fill::Pattern,
   )));
   inline.stroke_override = crate::xlsx::vml_shape_common_stroke(&common_model).map(Box::new);
-  inline.effects = vml_shape_shadow(shape)
-    .or_else(|| shape_type.and_then(vml_shapetype_shadow))
-    .and_then(|shadow| {
-      vml_shape_shadow_effect(shadow, inline.fill_color, inline.stroke.map(|s| s.color))
-    });
+  inline.effects = vml_primitive_shadow(
+    shape
+      .vml_shadow()
+      .or_else(|| shape_type.and_then(vml_shapetype_shadow)),
+    &inline,
+  );
   if path.is_none() {
     vml_autoshape::restore_omitted_preset_geometry(&mut inline, shape, shape_type);
   }
@@ -29453,9 +29659,7 @@ fn vml_shape_shape_with_style(
   };
   if let Some(path) = path {
     if fontwork.is_some() {
-      inline.vml_text_path_source = vml_textpath::source(path, &path_options)
-        .map(vml_textpath::Source::Single)
-        .map(Arc::new);
+      inline.vml_text_path_source = vml_textpath::source(path, &path_options).map(Arc::new);
     }
     if let Some(geometry) = vml_path_geometry(path, path_options) {
       inline.geometry = geometry;
@@ -29468,7 +29672,11 @@ fn vml_shape_shape_with_style(
         || fontwork_coordinate_size.is_some()
         || matches!(
           fontwork.preset,
-          a::TextShapeValues::TextInflateTop | a::TextShapeValues::TextDeflateInflateDeflate
+          a::TextShapeValues::TextStop
+            | a::TextShapeValues::TextTriangle
+            | a::TextShapeValues::TextWave1
+            | a::TextShapeValues::TextInflateTop
+            | a::TextShapeValues::TextDeflateInflateDeflate
         )
     })
     .and_then(|_| vml_fontwork_open_envelope(&inline.geometry));
@@ -29478,7 +29686,8 @@ fn vml_shape_shape_with_style(
     let VmlFontwork {
       preset, text_path, ..
     } = fontwork;
-    inline.effects = vml_shape_shadow(shape)
+    inline.effects = shape
+      .vml_shadow()
       .or_else(|| shape_type.and_then(vml_shapetype_shadow))
       .and_then(|shadow| {
         vml_text_shadow_source(
@@ -29498,9 +29707,9 @@ fn vml_shape_shape_with_style(
     // the containing block maps coordinates and does not clip the envelope
     // (VML specification, shape coordinate system). Native controls scaling
     // coordsize independently from the path distinguish this from resizing
-    // a preset to the nominal host. For spt164 and spt167, native controls
-    // also retain authored open boundaries at the standard coordinate size.
-    // Their cubic curves keep the coordinates from the VML path and formulas.
+    // a preset to the nominal host. The open line and cubic envelopes above
+    // also retain authored adjustments at standard coordsize. DrawingML
+    // preset defaults can change both the amplitude and the breakpoints.
     inline.geometry = authored_envelope.unwrap_or(InlineShapeGeometry::Rectangle);
     inline.text_fill = inline.fill_override.clone();
     inline.text_image_fill = filled.then(|| inline.fill_image.take()).flatten();
@@ -29642,7 +29851,13 @@ fn apply_vml_shape_textbox_rectangle(
   if coordinate_width <= f32::EPSILON || coordinate_height <= f32::EPSILON {
     return;
   }
-  if frame.width_pt <= f32::EPSILON || frame.height_pt <= f32::EPSILON {
+  // The stroke and the four textbox margins delimit the space in which
+  // Word evaluates textboxrect. A LIMO shape uses the shorter *inner* axis
+  // for both axes, so even a vertical margin can change a horizontal inset.
+  let pen = 2.0 * layout::textbox_content_border_inset(frame);
+  let width = frame.width_pt - frame.text_inset_left_pt - frame.text_inset_right_pt - pen;
+  let height = frame.height_pt - frame.text_inset_top_pt - frame.text_inset_bottom_pt - pen;
+  if width <= f32::EPSILON || height <= f32::EPSILON {
     return;
   }
   let coordinate_origin = shape
@@ -29658,8 +29873,8 @@ fn apply_vml_shape_textbox_rectangle(
   let options = VmlPathGeometryOptions {
     coordinate_origin,
     coordinate_size,
-    width_pt: frame.width_pt,
-    height_pt: frame.height_pt,
+    width_pt: width,
+    height_pt: height,
     adjustment: numeric_rectangle
       .is_none()
       .then_some(adjustment.as_deref())
@@ -29709,33 +29924,23 @@ fn apply_vml_shape_textbox_rectangle(
     return;
   }
 
-  // Resolve the geometry first, including its LIMO and flip ownership.
-  let mut insets = [
-    (left - origin_x) * frame.width_pt / coordinate_width,
-    (top - origin_y) * frame.height_pt / coordinate_height,
-    (origin_x + coordinate_width - right) * frame.width_pt / coordinate_width,
-    (origin_y + coordinate_height - bottom) * frame.height_pt / coordinate_height,
+  if let Some(text_box) = &mut frame.vml_text_box {
+    text_box.rectangle = VmlTextRectangle::Custom {
+      limo: environment.limo.is_some(),
+    };
+  }
+  // Keep the authored edges here. The layout pass flips both the margins
+  // and the inscribed rectangle together when positioning the story.
+  let insets = [
+    (left - origin_x) * width / coordinate_width,
+    (top - origin_y) * height / coordinate_height,
+    (origin_x + coordinate_width - right) * width / coordinate_width,
+    (origin_y + coordinate_height - bottom) * height / coordinate_height,
   ];
-  if frame.flip_horizontal {
-    insets.swap(0, 2);
-  }
-  if frame.flip_vertical {
-    insets.swap(1, 3);
-  }
-  // Word maps this rectangle into the box remaining after the authored
-  // margins. Scaling each margin by the text rectangle's width/height gives
-  // the same total extent, but the wrong origin for asymmetric rectangles
-  // or margins. Native independent near/far controls distinguish the order:
-  // a far-only 12pt margin moves a 1/8 near edge *back* by 1.5pt, whereas a
-  // near edge at zero retains the complete near margin.
-  let scale_x =
-    (frame.width_pt - frame.text_inset_left_pt - frame.text_inset_right_pt) / frame.width_pt;
-  let scale_y =
-    (frame.height_pt - frame.text_inset_top_pt - frame.text_inset_bottom_pt) / frame.height_pt;
-  frame.text_inset_left_pt += insets[0] * scale_x;
-  frame.text_inset_top_pt += insets[1] * scale_y;
-  frame.text_inset_right_pt += insets[2] * scale_x;
-  frame.text_inset_bottom_pt += insets[3] * scale_y;
+  frame.text_inset_left_pt += insets[0];
+  frame.text_inset_top_pt += insets[1];
+  frame.text_inset_right_pt += insets[2];
+  frame.text_inset_bottom_pt += insets[3];
 }
 
 fn vml_single_textbox_rectangle(
@@ -29790,11 +29995,15 @@ fn vml_shape_stroke(shape: &v::Shape) -> Option<&v::Stroke> {
   })
 }
 
-fn vml_shape_shadow(shape: &v::Shape) -> Option<&v::Shadow> {
-  shape.shape_choice.iter().find_map(|choice| match choice {
-    v::ShapeChoice::Shadow(shadow) => Some(shadow.as_ref()),
-    _ => None,
-  })
+fn vml_primitive_shadow(
+  shadow: Option<&v::Shadow>,
+  shape: &InlineShape,
+) -> Option<common::DrawingEffectSource> {
+  vml_shape_shadow_effect(
+    shadow?,
+    shape.fill_color,
+    shape.stroke.map(|stroke| stroke.color),
+  )
 }
 
 fn vml_shapetype_shadow(shape_type: &v::Shapetype) -> Option<&v::Shadow> {
@@ -30708,10 +30917,14 @@ pub(crate) fn vml_path_geometry(
       }
       "qx" | "qy" => {
         pad_vml_path_parameters(&mut values, 2, 2);
-        for end in values.as_chunks::<2>().0.iter() {
+        // The command sets the initial tangent. Each additional quarter
+        // ellipse in that command starts along the previous end tangent.
+        let mut horizontal = command == "qx";
+        for end in values.as_chunks::<2>().0 {
           let end = (end[0], end[1]);
-          append_vml_quadrant(&mut commands, map, current, end, command == "qx");
+          append_vml_quadrant(&mut commands, map, current, end, horizontal);
           current = end;
+          horizontal = !horizontal;
         }
       }
       "qb" => {
@@ -30773,28 +30986,25 @@ pub(crate) fn vml_path_geometry(
       "ae" | "al" => {
         pad_vml_path_parameters(&mut values, 6, 6);
         for arc in values.as_chunks::<6>().0.iter() {
-          let radii = (arc[2].abs(), arc[3].abs());
-          if radii.0 <= f32::EPSILON || radii.1 <= f32::EPSILON {
-            return None;
+          // VML angle ellipses encode a signed start and sweep in 16.16
+          // degrees. Share OfficeArt's integer controls with text paths.
+          let curve = common::text_warp_projection::vml_arc_cubics(arc.map(|v| v as i32))?;
+          let (&[x, y], controls) = curve.split_first()?;
+          let first = (x as f32, y as f32);
+          if command == "al" || commands.is_empty() {
+            commands.push(common::PathCommand::MoveTo(map(first.0, first.1)));
+            subpath_start = first;
+          } else if current != first {
+            commands.push(common::PathCommand::LineTo(map(first.0, first.1)));
           }
-          let start_angle = (arc[4] / 65_536.0).to_radians();
-          let end_angle = (arc[5] / 65_536.0).to_radians();
-          let sweep = vml_arc_sweep(start_angle, end_angle, true);
-          let move_to_start = command == "al";
-          current = append_vml_arc(
-            &mut commands,
-            map,
-            (arc[0], arc[1]),
-            radii,
-            start_angle,
-            sweep,
-            move_to_start,
-          )?;
-          if move_to_start {
-            subpath_start = (
-              arc[0] + radii.0 * start_angle.cos(),
-              arc[1] + radii.1 * start_angle.sin(),
-            );
+          current = first;
+          for &[a, b, end] in controls.as_chunks::<3>().0 {
+            current = (end[0] as f32, end[1] as f32);
+            commands.push(common::PathCommand::CubicTo {
+              control1: map(a[0] as f32, a[1] as f32),
+              control2: map(b[0] as f32, b[1] as f32),
+              end: map(current.0, current.1),
+            });
           }
         }
       }
@@ -30841,14 +31051,18 @@ pub(crate) fn vml_path_geometry(
   })
 }
 
-fn pad_vml_path_parameters(values: &mut Vec<f32>, group_size: usize, minimum_size: usize) {
+fn pad_vml_path_parameters<T: Default + Clone>(
+  values: &mut Vec<T>,
+  group_size: usize,
+  minimum_size: usize,
+) {
   // W3C VML Path says omitted zero parameters and any missing values are
   // supplied as zero. LibreOffice's ConversionHelper::decodeVmlPath follows
   // the same rule by resizing every command group with zero fill. This also
   // covers ECMA-376's canonical `m,l21600,21600e` zero-origin moveto.
   let required_size = values.len().max(minimum_size);
   let padded_size = required_size.div_ceil(group_size) * group_size;
-  values.resize(padded_size, 0.0);
+  values.resize(padded_size, T::default());
 }
 
 fn push_vml_drawing_path(
@@ -30880,19 +31094,27 @@ fn append_vml_quadrant(
   end: (f32, f32),
   horizontal_tangent: bool,
 ) {
-  const KAPPA: f32 = 0.552_284_8;
-  let dx = end.0 - start.0;
-  let dy = end.1 - start.1;
-  let (control1, control2) = if horizontal_tangent {
-    ((start.0 + KAPPA * dx, start.1), (end.0, end.1 - KAPPA * dy))
-  } else {
-    ((start.0, start.1 + KAPPA * dy), (end.0 - KAPPA * dx, end.1))
-  };
+  let [control1, control2] = vml_quadrant_controls(
+    (f64::from(start.0), f64::from(start.1)),
+    (f64::from(end.0), f64::from(end.1)),
+    horizontal_tangent,
+  );
   commands.push(common::PathCommand::CubicTo {
-    control1: map(control1.0, control1.1),
-    control2: map(control2.0, control2.1),
+    control1: map(control1.0 as f32, control1.1 as f32),
+    control2: map(control2.0 as f32, control2.1 as f32),
     end: map(end.0, end.1),
   });
+}
+
+fn vml_quadrant_controls(start: (f64, f64), end: (f64, f64), horizontal: bool) -> [(f64, f64); 2] {
+  const KAPPA: f64 = 0.552_284_749_830_793_6;
+  let dx = (end.0 - start.0) * KAPPA;
+  let dy = (end.1 - start.1) * KAPPA;
+  if horizontal {
+    [(start.0 + dx, start.1), (end.0, end.1 - dy)]
+  } else {
+    [(start.0, start.1 + dy), (end.0 - dx, end.1)]
+  }
 }
 
 fn append_vml_quadratic(
@@ -31118,22 +31340,47 @@ fn vml_adjustment_values(source: Option<&str>) -> Option<Vec<Option<i32>>> {
 }
 
 fn vml_shape_adjustments(shape: &v::Shape, shape_type: Option<&v::Shapetype>) -> Option<String> {
-  merge_vml_adjustments(
-    shape.adjustment.as_deref(),
-    shape_type.and_then(|shape_type| shape_type.adjustment.as_deref()),
-  )
+  let inherited = shape_type.and_then(|t| t.adjustment.as_deref());
+  let handles = shape
+    .shape_choice
+    .iter()
+    .find_map(|choice| match choice {
+      v::ShapeChoice::ShapeHandles(handles) => Some(handles),
+      _ => None,
+    })
+    .or_else(|| {
+      shape_type?
+        .shapetype_choice
+        .iter()
+        .find_map(|choice| match choice {
+          v::ShapetypeChoice::ShapeHandles(handles) => Some(handles),
+          _ => None,
+        })
+    });
+  resolve_vml_adjustments(shape.adjustment.as_deref(), inherited, handles)
 }
 
 pub(crate) fn merge_vml_adjustments(
   authored: Option<&str>,
   inherited: Option<&str>,
 ) -> Option<String> {
-  let (Some(authored), Some(inherited)) = (authored, inherited) else {
-    return authored.or(inherited).map(str::to_owned);
+  resolve_vml_adjustments(authored, inherited, None)
+}
+
+fn resolve_vml_adjustments(
+  authored: Option<&str>,
+  inherited: Option<&str>,
+  handles: Option<&v::ShapeHandles>,
+) -> Option<String> {
+  let Some(authored) = authored else {
+    return inherited.map(str::to_owned);
   };
+  if inherited.is_none() && handles.is_none() {
+    return Some(authored.to_owned());
+  }
   let (Some(overrides), Some(mut values)) = (
     vml_adjustment_values(Some(authored)),
-    vml_adjustment_values(Some(inherited)),
+    vml_adjustment_values(inherited),
   ) else {
     // Preserve the existing rejection of malformed authored geometry.
     return Some(authored.to_owned());
@@ -31142,6 +31389,38 @@ pub(crate) fn merge_vml_adjustments(
   for (index, value) in overrides.into_iter().enumerate() {
     if value.is_some() {
       values[index] = value;
+    }
+  }
+  if let Some(handles) = handles {
+    // A Cartesian handle limits the referenced adjustment before path
+    // formulas read it. Polar and formula-defined limits need their own
+    // coordinate evaluation and do not supply a literal interval here.
+    for handle in &handles.shape_handle {
+      let Some((x, y)) = handle.position.as_deref().and_then(|p| p.split_once(',')) else {
+        continue;
+      };
+      if handle.polar.is_some() {
+        continue;
+      }
+      for (component, range) in [
+        (x, handle.x_range.as_deref()),
+        (y, handle.y_range.as_deref()),
+      ] {
+        let Some(index) = component
+          .trim()
+          .strip_prefix('#')
+          .and_then(|s| s.parse::<usize>().ok())
+        else {
+          continue;
+        };
+        if let Some(Some(value)) = values.get_mut(index)
+          && let Some((lo, hi)) = range.and_then(|s| s.split_once(','))
+          && let (Ok(lo), Ok(hi)) = (lo.trim().parse::<i32>(), hi.trim().parse::<i32>())
+          && lo <= hi
+        {
+          *value = (*value).clamp(lo, hi);
+        }
+      }
     }
   }
   // ECMA-376 Part 4 allows omitted adjustment values. They retain the
@@ -31461,6 +31740,7 @@ fn vml_polyline_shape(polyline: &v::PolyLine, images: &ImageCatalog) -> Option<I
     text_vertical_alignment: TextBoxVerticalAlignment::Top,
   };
   apply_vml_model_wrap(&mut shape, &common_model);
+  shape.effects = vml_primitive_shadow(polyline.vml_shadow(), &shape);
   Some(shape)
 }
 
@@ -31931,8 +32211,9 @@ fn vml_textbox_frame(
     text_box_writing_mode: frame.writing_mode,
     word_text_frame: true,
     vml_text_box: Some(VmlTextBox {
+      authored_offset_pt: Some((style.horizontal_offset_pt, style.vertical_offset_pt)),
       insets_pt: [frame.left_pt, frame.top_pt, frame.right_pt, frame.bottom_pt],
-      inscribed_ellipse: false,
+      rectangle: VmlTextRectangle::Frame,
     }),
     text_box_blocks: frame.blocks,
     text_inset_left_pt: frame.left_pt,
@@ -33377,7 +33658,7 @@ fn push_rectangle_textboxes(
         images,
         hyperlinks,
       ) {
-        attach_vml_textbox_owner(inlines, frame, rectangle.id.as_deref());
+        attach_vml_textbox_owner(inlines, frame, rectangle.id.as_deref(), |_| {});
       } else {
         push_vml_textbox(
           textbox,
@@ -33408,7 +33689,7 @@ fn push_round_rectangle_textboxes(
 
   for choice in &round_rectangle.round_rectangle_choice {
     if let v::RoundRectangleChoice::TextBox(textbox) = choice {
-      if let Some(mut frame) = vml_textbox_frame(
+      if let Some(frame) = vml_textbox_frame(
         style,
         vml_allow_in_cell(round_rectangle.allow_in_cell),
         textbox,
@@ -33417,8 +33698,9 @@ fn push_round_rectangle_textboxes(
         hyperlinks,
       ) {
         let preset = vml_round_rectangle_preset(round_rectangle.arc_size.as_deref());
-        apply_word_vml_preset_textbox_rectangle(&mut frame, &preset);
-        attach_vml_textbox_owner(inlines, frame, round_rectangle.id.as_deref());
+        attach_vml_textbox_owner(inlines, frame, round_rectangle.id.as_deref(), |frame| {
+          apply_word_vml_preset_textbox_rectangle(frame, &preset)
+        });
       } else {
         push_vml_textbox(
           textbox,
@@ -33473,7 +33755,7 @@ fn push_oval_textboxes(
 
   for choice in &oval.oval_choice {
     if let v::OvalChoice::TextBox(textbox) = choice {
-      if let Some(mut frame) = vml_textbox_frame(
+      if let Some(frame) = vml_textbox_frame(
         style,
         vml_allow_in_cell(oval.allow_in_cell),
         textbox,
@@ -33481,8 +33763,12 @@ fn push_oval_textboxes(
         images,
         hyperlinks,
       ) {
-        apply_vml_oval_textbox_rectangle(&mut frame);
-        attach_vml_textbox_owner(inlines, frame, oval.id.as_deref());
+        attach_vml_textbox_owner(
+          inlines,
+          frame,
+          oval.id.as_deref(),
+          apply_vml_oval_textbox_rectangle,
+        );
       } else {
         push_vml_textbox(
           textbox,
@@ -33499,7 +33785,7 @@ fn push_oval_textboxes(
 
 fn apply_vml_oval_textbox_rectangle(frame: &mut InlineShape) {
   if let Some(text_box) = &mut frame.vml_text_box {
-    text_box.inscribed_ellipse = true;
+    text_box.rectangle = VmlTextRectangle::Ellipse;
   }
   // The Office ellipse preset inscribes text in 3163..18437 of its 21600
   // coordinate square (svx EnhancedCustomShapeGeometry.cxx). Word's oval
@@ -33688,11 +33974,12 @@ fn push_shape_textboxes(
         images,
         hyperlinks,
       ) {
-        apply_vml_shape_textbox_rectangle(&mut frame, shape, shape_type);
         if let Some(model) = wrap_model.as_ref() {
           apply_vml_model_wrap(&mut frame, model);
         }
-        attach_vml_textbox_owner(inlines, frame, shape.id.as_deref());
+        attach_vml_textbox_owner(inlines, frame, shape.id.as_deref(), |frame| {
+          apply_vml_shape_textbox_rectangle(frame, shape, shape_type)
+        });
       } else {
         push_vml_textbox(
           textbox,
@@ -33711,6 +33998,7 @@ fn attach_vml_textbox_owner(
   inlines: &mut Vec<InlineItem>,
   mut frame: InlineShape,
   id: Option<&str>,
+  apply_rectangle: impl FnOnce(&mut InlineShape),
 ) {
   let owner = id.and_then(|id| {
     inlines.iter_mut().rev().find_map(|item| {
@@ -33745,6 +34033,7 @@ fn attach_vml_textbox_owner(
     // painted object, including typed roundrects. Retain its wrap/z-order.
     transfer_textbox_content(owner, &mut frame);
     owner.word_text_frame = true;
+    apply_rectangle(owner);
     if let ImagePlacement::Floating(placement) = owner.placement
       && (placement.has_percentage_offset()
         || placement
@@ -33762,11 +34051,12 @@ fn attach_vml_textbox_owner(
     }
   } else {
     frame.vml_shape_id = id.map(Arc::from);
+    apply_rectangle(&mut frame);
     inlines.push(InlineItem::Shape(frame));
   }
 }
 
-fn vml_device_axis_outsets(offset: f32, extent: f32, bounds_pen: f32) -> (f32, f32) {
+fn vml_device_axis_outsets(offset: f32, extent: f32, outward_pen: Option<f32>) -> (f32, f32) {
   // Resolve native OfficeArt coordinates before rounding to the device
   // grid. An f32 representation just past an exact edge adds a whole pixel
   // when the stroked extent is rounded outward.
@@ -33775,12 +34065,16 @@ fn vml_device_axis_outsets(offset: f32, extent: f32, bounds_pen: f32) -> (f32, f
   let start = emus(offset);
   let end = start + emus(extent);
   let grid = sdk_units::EMUS_PER_CSS_PIXEL as f64;
-  let (near, far) = if bounds_pen > 0.0 {
+  let (near, far) = if let Some(bounds_pen) = outward_pen {
     let half_pen = emus(bounds_pen) / 2.0;
-    (
-      ((start - half_pen) / grid).floor() * grid,
-      ((end + half_pen) / grid).ceil() * grid,
-    )
+    // A translucent fill crossing the coordinate origin includes the
+    // preceding pixel there. Nonzero integral grid positions stay exact.
+    let near = if start == 0.0 && half_pen == 0.0 {
+      -grid
+    } else {
+      ((start - half_pen) / grid).floor() * grid
+    };
+    (near, ((end + half_pen) / grid).ceil() * grid)
   } else {
     ((start / grid).round() * grid, (end / grid).round() * grid)
   };
@@ -33833,7 +34127,7 @@ fn vml_autoshape_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExten
   // reserves at least one96DPI pixel for bounds; its painted width is separate.
   // Ignored aligned CSS offsets still set the device grid phase. Textframes,
   // shadows and groups retain their separately established bounds owners.
-  let bounds_pen = stroke.width_pt.max(units::POINTS_PER_CSS_PIXEL);
+  let bounds_pen = Some(stroke.width_pt.max(units::POINTS_PER_CSS_PIXEL));
   let (left_pt, right_pt) =
     vml_device_axis_outsets(auto_shape.authored_offset_pt.0, shape.width_pt, bounds_pen);
   let (top_pt, bottom_pt) =
@@ -33846,37 +34140,17 @@ fn vml_autoshape_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExten
   })
 }
 
-fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent> {
-  let ImagePlacement::Floating(placement) = shape.placement else {
-    return None;
-  };
-  let percentage_position = placement.has_percentage_offset();
-  if percentage_position && (shape.stroke.is_none() || shape.effects.is_some()) {
-    return None;
-  }
-  let relative = percentage_position
-    || placement
-      .relative_width_pct
-      .is_some_and(|percent| percent > 0.0)
-    || placement
-      .relative_height_pct
-      .is_some_and(|percent| percent > 0.0);
-  let aligned_frame = !relative
-    && (placement.wrap == ImageWrapMode::Square || placement.paint_order.is_office_art())
-    && (placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some());
-  let offset_square = !relative
-    && placement.wrap == ImageWrapMode::Square
-    && placement.horizontal_alignment.is_none()
-    && placement.vertical_alignment.is_none()
-    && shape.effects.is_none()
-    && shape.stroke.is_some();
-  let shadow_offset = match shape.effects.as_ref() {
-    None => None,
-    Some(common::DrawingEffectSource::VmlShapeShadow {
+fn vml_translucent_frame(shape: &InlineShape) -> bool {
+  matches!(shape.fill_override.as_deref(), Some(common::Fill::Solid(color)) if color.a < u8::MAX)
+}
+
+fn vml_shadow_translation(effect: &common::DrawingEffectSource) -> Option<(f32, f32)> {
+  match effect {
+    common::DrawingEffectSource::VmlShapeShadow {
       effects,
       projection: None,
       ..
-    }) => {
+    } => {
       // This source is normalized by vml_shape_shadow_effect to one sharp,
       // translation-only shadow plus Identity. Borrow its vector without
       // cloning the effect graph during repeated floating-frame queries.
@@ -33895,7 +34169,40 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
       let distance = distance_px * units::POINTS_PER_CSS_PIXEL;
       Some((direction.cos() * distance, direction.sin() * distance))
     }
-    Some(_) => return None,
+
+    _ => None,
+  }
+}
+
+fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent> {
+  let ImagePlacement::Floating(placement) = shape.placement else {
+    return None;
+  };
+  let percentage_position = placement.has_percentage_offset();
+  if percentage_position && (shape.stroke.is_none() || shape.effects.is_some()) {
+    return None;
+  }
+  let relative = percentage_position
+    || placement
+      .relative_width_pct
+      .is_some_and(|percent| percent > 0.0)
+    || placement
+      .relative_height_pct
+      .is_some_and(|percent| percent > 0.0);
+  let aligned_frame = !relative
+    && (placement.wrap == ImageWrapMode::Square
+      || placement.paint_order.is_office_art()
+      || vml_translucent_frame(shape))
+    && (placement.horizontal_alignment.is_some() || placement.vertical_alignment.is_some());
+  let offset_square = !relative
+    && placement.wrap == ImageWrapMode::Square
+    && placement.horizontal_alignment.is_none()
+    && placement.vertical_alignment.is_none()
+    && shape.effects.is_none()
+    && shape.stroke.is_some();
+  let shadow_offset = match shape.effects.as_ref() {
+    Some(effect) => Some(vml_shadow_translation(effect)?),
+    None => None,
   };
   if !relative && !aligned_frame && !offset_square {
     return None;
@@ -33928,18 +34235,23 @@ fn vml_textbox_frame_outsets(shape: &InlineShape) -> Option<DrawingEffectExtent>
   // Fixed offsets use it for wrapping independently of paint origin and size.
   // Native stroke/height, phase, fixed/growing and alignment controls establish
   // the 96-DPI grid in the authored anchor coordinate system. Page margins move
-  // the frame without changing its outsets. Unstroked geometry rounds to the
-  // device grid; a pen requires outward bounds including its half width.
+  // the frame without changing its outsets. A translucent brush, even at
+  // zero opacity, rounds outwards with no extra pen. Opaque or disabled
+  // fills alone round to the nearest device pixel.
   let bounds_pen =
     if (percentage_position || aligned_frame || offset_square) && shape.stroke.is_some() {
-      stroke.max(units::POINTS_PER_CSS_PIXEL)
+      Some(stroke.max(units::POINTS_PER_CSS_PIXEL))
+    } else if aligned_frame && vml_translucent_frame(shape) {
+      Some(0.0)
     } else {
-      stroke
+      (stroke > 0.0).then_some(stroke)
     };
-  let (mut left_pt, mut right_pt) =
-    vml_device_axis_outsets(placement.horizontal_offset_pt, shape.width_pt, bounds_pen);
-  let (mut top_pt, mut bottom_pt) =
-    vml_device_axis_outsets(placement.vertical_offset_pt, shape.height_pt, bounds_pen);
+  let (x, y) = shape
+    .vml_text_box
+    .and_then(|textbox| textbox.authored_offset_pt)
+    .unwrap_or((placement.horizontal_offset_pt, placement.vertical_offset_pt));
+  let (mut left_pt, mut right_pt) = vml_device_axis_outsets(x, shape.width_pt, bounds_pen);
+  let (mut top_pt, mut bottom_pt) = vml_device_axis_outsets(y, shape.height_pt, bounds_pen);
   if let Some((x, y)) = shadow_offset {
     // The sharp shadow enlarges Word's legacy device enclosure. Native
     // signed/subpixel controls snap its displacement to the nearest 96-DPI
@@ -34047,10 +34359,7 @@ fn textbox_blocks_with_base(
   let mut form_widget_ids = FormWidgetIdAllocator::default();
   let mut complex_fields = ComplexFieldImportState::default();
   let custom_xml_bindings = CustomXmlBindings::for_story(&styles.custom_xml_stores);
-  let paragraph_base = BlockContentParagraphBase {
-    run_style: base_style.clone(),
-    ..Default::default()
-  };
+  let paragraph_base = BlockContentParagraphBase::TextBox(&base_style);
   let mut boundary_bookmarks = BlockBoundaryBookmarks::default();
   for choice in &content.text_box_content_choice {
     let block_start = blocks.len();
@@ -34108,7 +34417,7 @@ fn textbox_blocks_with_base(
             // recovery defaults to their paragraphs or nested tables.
             in_header_footer: true,
           },
-          Some(&paragraph_base),
+          Some(paragraph_base),
         );
         for block in &mut sdt_blocks {
           if let Block::Table(table) = block {
@@ -34131,7 +34440,7 @@ fn textbox_blocks_with_base(
             table_depth: 0,
             in_header_footer: true,
           },
-          Some(&paragraph_base),
+          Some(paragraph_base),
         );
         for block in &mut custom_xml_blocks {
           if let Block::Table(table) = block {
@@ -36731,8 +37040,9 @@ struct RunStyleOverrides {
   complex_bold: Option<bool>,
   italic: Option<bool>,
   complex_italic: Option<bool>,
-  underline: Option<bool>,
+  underline: Option<w::UnderlineValues>,
   strikethrough: Option<bool>,
+  double_strike: bool,
   uppercase: Option<bool>,
   small_caps: Option<bool>,
   hidden: Option<bool>,
@@ -37361,8 +37671,8 @@ impl StylesCatalog {
       {
         catalog.default_paragraph_style_id = Some(style_id.to_string());
       }
-      if catalog.default_table_style_id.is_none()
-        && matches!(style_type, w::StyleValues::Table)
+      // As for paragraph styles, the last declared default wins.
+      if matches!(style_type, w::StyleValues::Table)
         && style.default.is_some_and(|value| value.as_bool())
       {
         catalog.default_table_style_id = Some(style_id.to_string());
@@ -37888,11 +38198,14 @@ impl StylesCatalog {
       let inherited_automatic_subscript = style.automatic_escapement_is_subscript;
       merge_style_values(&mut style, &entry.run_style);
       style.highlight = inherited_highlight;
+      style.wordprocessing_run_highlight = inherited_style.wordprocessing_run_highlight;
       style.wordprocessing_run_shading = inherited_style.wordprocessing_run_shading;
       style.underline = inherited_underline;
+      style.wordprocessing_underline = inherited_style.wordprocessing_underline;
       style.underline_color = inherited_style.underline_color;
       style.wordprocessing_underline_color_set = inherited_style.wordprocessing_underline_color_set;
       style.baseline_shift_pt = inherited_baseline_shift_pt;
+      style.wordprocessingml_position_pt = inherited_style.wordprocessingml_position_pt;
       style.automatic_escapement_font_size_pt = inherited_automatic_font_size_pt;
       style.automatic_escapement_complex_font_size_pt = inherited_automatic_complex_font_size_pt;
       style.automatic_escapement_is_subscript = inherited_automatic_subscript;
@@ -38201,16 +38514,16 @@ impl StylesCatalog {
     for entry in self.style_chain(style_id) {
       if matches!(entry.style_type, Some(w::StyleValues::Table)) {
         merge_table_style_model(&mut style, &entry.table_style);
-        if entry
-          .name
-          .as_deref()
-          .is_some_and(|name| name.eq_ignore_ascii_case("Normal Table"))
-        {
-          // Word canonicalizes the built-in Normal Table indent to zero,
-          // even when the serialized style supplies a positive tblInd.
-          // Native readback confirms this by reserved name, including a
-          // renamed styleId; derived styles can still override it normally.
+        if entry.name.as_deref().is_some_and(is_normal_table_name) {
+          // Word restores the built-in style's fixed cell padding. A
+          // subsequent derived style can override individual sides.
           style.indent_left_pt = Some(0.0);
+          style.cell_margins = Some(CellMargins {
+            left_pt: units::twips_to_points(108.0),
+            right_pt: units::twips_to_points(108.0),
+            ..CellMargins::zero()
+          });
+          style.cell_margin_overrides = None;
         }
       }
     }
@@ -39410,7 +39723,7 @@ theme_color_choice_value!(
 );
 
 pub(super) fn resolve_run_color(color: &w::Color, theme_colors: &ThemeColors) -> Option<RgbColor> {
-  resolve_word_text_color(
+  resolve_word_color(
     color.val.as_deref(),
     color.theme_color,
     color.theme_tint.as_deref(),
@@ -39419,23 +39732,26 @@ pub(super) fn resolve_run_color(color: &w::Color, theme_colors: &ThemeColors) ->
   )
 }
 
-fn resolve_word_text_color(
+fn resolve_word_color(
   rgb: Option<&str>,
   theme: Option<w::ThemeColorValues>,
   tint: Option<&str>,
   shade: Option<&str>,
   theme_colors: &ThemeColors,
 ) -> Option<RgbColor> {
-  if let Some(mut resolved) = theme.and_then(|value| theme_colors.resolve_wordprocessing(value)) {
-    // ECMA-376 Part 1 §17.3.2.6: themeColor makes val a cached fallback,
-    // themeTint supersedes themeShade when both are present, and the selected
-    // transform applies to the current Theme part rather than the cached RGB.
-    if let Some(tint) = tint {
-      resolved = apply_word_tint(resolved, tint);
-    } else if let Some(shade) = shade {
-      resolved = apply_word_shade(resolved, shade);
-    }
-    return Some(resolved);
+  if let Some(base) = theme.and_then(|value| theme_colors.resolve_wordprocessing(value)) {
+    // ECMA-376 §17.3.2.6 and MS-OI29500 §17.4.32. An explicit tint takes
+    // precedence over shade, including an identity tint.
+    let byte = |value: Option<&str>| {
+      value
+        .and_then(|v| u8::from_str_radix(v, 16).ok())
+        .unwrap_or(255)
+    };
+    return Some(word_theme_rgb(
+      base,
+      byte(tint),
+      if tint.is_some() { 255 } else { byte(shade) },
+    ));
   }
 
   // A missing or unresolvable Theme part cannot supply the named slot. The
@@ -39776,31 +40092,52 @@ fn apply_w14_scheme_effect_transforms(
   )
 }
 
-fn apply_word_tint(color: RgbColor, tint: &str) -> RgbColor {
-  let Some(tint) = u8::from_str_radix(tint, 16).ok() else {
-    return color;
+/// Word uses six 255-unit hue sectors and the same integer scale for
+/// luminance and saturation. Retain the division boundaries through RGB
+/// conversion. A floating-point HSL round trip can shift a channel even
+/// before the color is used for shading or as a 3-D material.
+fn word_theme_rgb(base: RgbColor, tint: u8, shade: u8) -> RgbColor {
+  const SECTOR: i32 = 255;
+  const SCALE: i32 = 6 * SECTOR;
+  if tint == u8::MAX && shade == u8::MAX {
+    return base;
+  }
+  let [r, g, b] = [base.r, base.g, base.b].map(i32::from);
+  let max = r.max(g).max(b);
+  let min = r.min(g).min(b);
+  let span = max - min;
+  let sum = max + min;
+  let (hue, saturation) = if span == 0 {
+    (0, 0)
+  } else {
+    // Truncate the signed hue delta towards zero before adding its sector.
+    let hue = if max == r {
+      (g - b) * SECTOR / span
+    } else if max == g {
+      2 * SECTOR + (b - r) * SECTOR / span
+    } else {
+      4 * SECTOR + (r - g) * SECTOR / span
+    };
+    (hue, span * SCALE / sum.min(2 * SECTOR - sum))
   };
-  let mut hsl = hsl_color(color);
-  hsl.apply_tint(1.0 - (tint as f32 / units::BYTE_MAX_AS_FLOAT));
-  rgb_color(hsl)
-}
-
-fn apply_word_shade(color: RgbColor, shade: &str) -> RgbColor {
-  let Some(shade) = u8::from_str_radix(shade, 16).ok() else {
-    return color;
+  let retained = if tint == u8::MAX { shade } else { tint };
+  let light = 3 * sum * i32::from(retained) / SECTOR + 6 * (SECTOR - i32::from(tint));
+  let high = if light <= SCALE / 2 {
+    light * (SCALE + saturation) / SCALE
+  } else {
+    light + saturation - light * saturation / SCALE
   };
-  let mut hsl = hsl_color(color);
-  hsl.apply_shade(shade as f32 / units::BYTE_MAX_AS_FLOAT);
-  rgb_color(hsl)
-}
-
-fn hsl_color(color: RgbColor) -> color_math::HslColor {
-  color_math::HslColor::from_srgb8([color.r, color.g, color.b])
-}
-
-fn rgb_color(color: color_math::HslColor) -> RgbColor {
-  let [r, g, b] = color.to_srgb8();
-  RgbColor { r, g, b }
+  let low = 2 * light - high;
+  let channel = |offset: i32| {
+    let angle = (hue + offset).rem_euclid(SCALE);
+    let weight = angle.min(4 * SECTOR - angle).clamp(0, SECTOR);
+    ((low + (high - low) * weight / SECTOR) / 6) as u8
+  };
+  RgbColor {
+    r: channel(2 * SECTOR),
+    g: channel(0),
+    b: channel(-2 * SECTOR),
+  }
 }
 
 fn conditional_table_style_has_properties(style: &w::TableStyleProperties) -> bool {
@@ -39977,7 +40314,7 @@ fn style_table_cell_style(
     shading: properties
       .shading
       .as_ref()
-      .map(|shading| shading_fill(shading, theme_colors)),
+      .map(|shading| table_cell_shading_fill(shading, theme_colors)),
     borders: CellBordersModel::default(),
     margins: properties
       .table_cell_margin
@@ -40005,7 +40342,7 @@ fn conditional_table_cell_style(
     shading: properties
       .shading
       .as_ref()
-      .map(|shading| shading_fill(shading, theme_colors)),
+      .map(|shading| table_cell_shading_fill(shading, theme_colors)),
     borders: borders.map(cell_borders_model).unwrap_or_default(),
     border_suppressions: borders.map(cell_border_suppressions).unwrap_or_default(),
     inside_horizontal_border: borders
@@ -40202,7 +40539,14 @@ fn apply_table_row_height(style: &mut TableRowStyle, height: &w::TableRowHeight)
   style.height_pt = if height.height_type == Some(w::HeightRuleValues::Auto) {
     Some(0.0)
   } else {
-    height.val.as_ref().and_then(twips_measure_to_points)
+    // Resolve each trHeight on Word's 1/4096 pt layout grid before rows
+    // accumulate. At a half printer dot, rounding the sum instead moves
+    // the shared rule to the adjacent source pixel.
+    height
+      .val
+      .as_ref()
+      .and_then(twips_measure_to_points)
+      .map(|points| (points * 4096.0).round() / 4096.0)
   };
   style.exact_height = Some(matches!(
     height.height_type,
@@ -40360,6 +40704,7 @@ fn merge_run_style_overrides(
   }
   if source.strikethrough.is_some() {
     target.strikethrough = source.strikethrough;
+    target.double_strike = source.double_strike;
   }
   if source.uppercase.is_some() {
     target.uppercase = source.uppercase;
@@ -40490,7 +40835,8 @@ fn run_style_overrides(properties: Option<RunProps<'_>>) -> RunStyleOverrides {
       .map(|value| value.val.is_none_or(|value| value.as_bool())),
     underline: properties
       .underline()
-      .map(|value| !matches!(value.val, Some(w::UnderlineValues::None))),
+      .map(|value| value.val.unwrap_or_default()),
+    double_strike: properties.double_strike().is_some(),
     strikethrough: properties
       .double_strike()
       .map(|value| value.val.is_none_or(|value| value.as_bool()))
@@ -40552,7 +40898,7 @@ fn apply_run_style_overrides(style: &mut TextStyle, overrides: RunStyleOverrides
     if color_is_automatic {
       // An explicit `auto` is itself a cascade value. Reset any lower-priority
       // concrete color before the display background is known.
-      style.color = RgbColor { r: 0, g: 0, b: 0 };
+      style.color = automatic_run_color(style.wordprocessing_run_shading);
     }
   }
   if let Some(font_size_pt) = overrides.font_size_pt {
@@ -40574,10 +40920,12 @@ fn apply_run_style_overrides(style: &mut TextStyle, overrides: RunStyleOverrides
     style.complex_italic = Some(complex_italic);
   }
   if let Some(underline) = overrides.underline {
-    style.underline = underline;
+    style.underline = underline != w::UnderlineValues::None;
+    style.wordprocessing_underline = underline;
   }
   if let Some(strikethrough) = overrides.strikethrough {
     style.strikethrough = strikethrough;
+    style.wordprocessing_double_strike = strikethrough && overrides.double_strike;
   }
   if let Some(uppercase) = overrides.uppercase {
     style.uppercase = uppercase;
@@ -41269,7 +41617,10 @@ fn merge_style_values_with_font_selection(
   if values.character_spacing_pt.abs() > f32::EPSILON {
     target.character_spacing_pt = values.character_spacing_pt;
   }
-  if values.baseline_shift_pt.abs() > f32::EPSILON {
+  if let Some(position) = values.wordprocessingml_position_pt {
+    // An explicit zero clears the displacement from a lower style level.
+    properties::set_run_position(target, position);
+  } else if values.baseline_shift_pt.abs() > f32::EPSILON {
     target.baseline_shift_pt = values.baseline_shift_pt;
   }
   if values.automatic_escapement_font_size_pt.is_some() {
@@ -41288,6 +41639,7 @@ fn merge_style_values_with_font_selection(
   }
   if values.underline {
     target.underline = true;
+    target.wordprocessing_underline = values.wordprocessing_underline;
   }
   if values.wordprocessing_underline_color_set || values.underline_color.is_some() {
     target.wordprocessing_underline_color_set = true;
@@ -41295,6 +41647,7 @@ fn merge_style_values_with_font_selection(
   }
   if values.strikethrough {
     target.strikethrough = true;
+    target.wordprocessing_double_strike = values.wordprocessing_double_strike;
   }
   if values.uppercase {
     target.uppercase = true;
@@ -41320,7 +41673,9 @@ fn merge_style_values_with_font_selection(
   if values.legacy_relief != LegacyTextRelief::None {
     target.legacy_relief = values.legacy_relief;
   }
-  if !values.color_is_automatic || values.color != TextStyle::default().color {
+  if !values.color_is_automatic
+    || (values.wordprocessing_run_shading.is_none() && values.color != TextStyle::default().color)
+  {
     target.color = values.color;
     target.color_is_automatic = false;
   }
@@ -41330,12 +41685,11 @@ fn merge_style_values_with_font_selection(
   if values.word_run_border.is_some() {
     target.word_run_border = values.word_run_border;
   }
-  if values.highlight.is_some() {
-    target.highlight = values.highlight;
-  }
-  if values.wordprocessing_run_shading.is_some() {
-    target.wordprocessing_run_shading = values.wordprocessing_run_shading;
-  }
+  properties::merge_run_background(
+    target,
+    values.wordprocessing_run_shading,
+    values.wordprocessing_run_highlight,
+  );
   // Word 2010 text effects are ordinary effective run properties
   // ([MS-DOCX] §2.2.1), including when they originate in a paragraph or
   // character style. Style entries are resolved once and merged later, so
@@ -41754,6 +42108,7 @@ impl NumberingCatalog {
     }
     merge_numbering_format_values(format, &level.format_properties, format_context);
     format.list_label_legacy = level.format_properties.list_label_legacy;
+    format.list_label_space_suffix = matches!(level.suffix, NumberingSuffix::Space);
     merge_numbering_suffix_tabs(
       &mut format.list_label_suffix_tab_stops,
       &level.format_properties.list_label_suffix_tab_stops,
@@ -44923,6 +45278,11 @@ mod tests {
   fn page_border_art_partial_and_mixed_entries_follow_native_resource_owners() {
     for (edges, art, widths) in [
       (
+        r#"<w:top w:val="handmade2" w:sz="16" w:space="24"/>"#,
+        Some(PageBorderArt::Handmade2),
+        [Some(16.0), None, None, None],
+      ),
+      (
         r#"<w:right w:val="peopleHats" w:sz="16" w:space="24"/>"#,
         Some(PageBorderArt::PeopleHats),
         [None, None, None, Some(16.0)],
@@ -45480,7 +45840,7 @@ mod tests {
     assert_eq!(frame.vml_next_textbox.as_deref(), Some("next"));
     assert!(frame.text_box_link.is_none());
     let mut inlines = Vec::new();
-    attach_vml_textbox_owner(&mut inlines, frame, Some("head"));
+    attach_vml_textbox_owner(&mut inlines, frame, Some("head"), |_| {});
     let [InlineItem::Shape(frame)] = inlines.as_slice() else {
       panic!("preserved VML frame")
     };
@@ -46619,6 +46979,34 @@ mod tests {
           }
         }
       }
+    }
+  }
+
+  #[test]
+  fn wrapped_deleted_cell_marks_retain_the_implicit_paragraph() {
+    let mut styles = StylesCatalog::default();
+    styles.doc_default_paragraph.spacing_after_pt = 8.0;
+    styles.doc_default_paragraph.spacing_after_set = true;
+    let deleted = r#"<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="Probe"/></w:rPr></w:pPr></w:p>"#;
+    for (start, end) in [
+      ("", ""),
+      ("<w:sdt><w:sdtContent>", "</w:sdtContent></w:sdt>"),
+      (
+        r#"<w:customXml w:element="outer"><w:sdt><w:sdtContent>"#,
+        "</w:sdtContent></w:sdt></w:customXml>",
+      ),
+    ] {
+      let xml = format!(
+        r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tbl><w:tblGrid><w:gridCol w:w="4500"/></w:tblGrid><w:tr><w:tc>{start}{deleted}{end}</w:tc></w:tr></w:tbl><w:p/></w:body>"#
+      );
+      let sections = imported_body_sections_with_styles(xml.as_bytes(), &styles);
+      let Block::Table(table) = &sections[0].blocks[0] else {
+        panic!("table")
+      };
+      let [Block::Paragraph(mark)] = table.rows[0].cells[0].blocks.as_slice() else {
+        panic!("implicit mark in {start}")
+      };
+      assert_eq!(mark.format.spacing_after_pt, 8.0);
     }
   }
 
@@ -49552,16 +49940,16 @@ mod tests {
   }
 
   #[test]
-  fn vml_shapetypes_in_nested_textboxes_remain_visible_to_later_shapes() {
+  fn vml_shapetypes_in_nested_tables_and_textboxes_remain_visible_to_later_shapes() {
     let body = w::Body::from_bytes(
       br##"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
         xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
-      <w:p><w:r><w:pict><v:shapetype id="outer" o:spt="202"/>
+      <w:tbl><w:tr><w:tc><w:p><w:r><w:pict><v:shapetype id="outer" o:spt="202"/>
         <v:shape type="#outer"><v:textbox><w:txbxContent><w:p><w:r><w:pict>
           <v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136">
             <v:textpath on="t"/></v:shapetype>
         </w:pict></w:r></w:p></w:txbxContent></v:textbox></v:shape>
-      </w:pict></w:r></w:p></w:body>"##,
+      </w:pict></w:r></w:p></w:tc></w:tr></w:tbl></w:body>"##,
     )
     .unwrap();
     let definitions = vml_document_shape_types(&body);
@@ -49891,6 +50279,31 @@ mod tests {
         (Some(expected.0), Some(expected.1))
       );
       assert!(shape.fill_image.is_none());
+    }
+  }
+
+  #[test]
+  fn vml_cartesian_handles_constrain_their_own_adjustment_before_path_evaluation() {
+    let shape_type = v::Shapetype::from_bytes(
+      br##"<v:shapetype xmlns:v="urn:schemas-microsoft-com:vml" adj="2809,10800">
+        <v:handles><v:h position="topLeft,#0" yrange="0,4459"/>
+        <v:h position="#1,bottomRight" xrange="8640,12960"/></v:handles>
+      </v:shapetype>"##,
+    )
+    .unwrap();
+    for (raw, expected) in [
+      ("6500,15000", "4459,12960"),
+      (",6000", "2809,8640"),
+      ("1000,", "1000,10800"),
+    ] {
+      let shape = v::Shape {
+        adjustment: Some(raw.to_owned()),
+        ..Default::default()
+      };
+      assert_eq!(
+        vml_shape_adjustments(&shape, Some(&shape_type)).as_deref(),
+        Some(expected)
+      );
     }
   }
 
@@ -51033,12 +51446,15 @@ mod tests {
     assert!(paths[1].stroke);
     assert_eq!(paths[2].fill_mode, common::DrawingPathFillMode::None);
     assert!(paths[2].stroke);
-    assert!(
-      paths
-        .iter()
-        .flat_map(|path| &path.commands)
-        .any(|command| matches!(command, common::PathCommand::CubicTo { .. }))
-    );
+    let tangents = paths[0]
+      .commands
+      .iter()
+      .filter_map(|command| match command {
+        common::PathCommand::CubicTo { control2, end, .. } => Some(control2.y == end.y),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(tangents, [false, true, false, true]);
   }
 
   #[test]
@@ -51186,6 +51602,7 @@ mod tests {
     .expect("VML curve");
     let shape = vml_special_shape(
       crate::xlsx::object_resources::vml_curve_model(&curve),
+      curve.vml_shadow(),
       curve.style.as_deref(),
       None,
     )
@@ -51212,6 +51629,7 @@ mod tests {
     .expect("VML line");
     let shape = vml_special_shape(
       crate::xlsx::object_resources::vml_line_model(&line),
+      line.vml_shadow(),
       line.style.as_deref(),
       None,
     )
@@ -51324,6 +51742,7 @@ mod tests {
       ).as_bytes()).unwrap();
       let shape = vml_special_shape(
         crate::xlsx::object_resources::vml_line_model(&line),
+        line.vml_shadow(),
         line.style.as_deref(),
         None,
       )
@@ -52018,6 +52437,23 @@ mod tests {
     let (width, height) = parsed.size_pt.expect("transformed size");
     assert!((width - 112.95).abs() < 0.001);
     assert!((height - 35.25).abs() < 0.001);
+  }
+
+  #[test]
+  fn vml_translucent_bounds_round_outward_without_a_hairline() {
+    for origin in [-0.75, 0.0, 0.75] {
+      let expected = if origin == 0.0 { 0.75 } else { 0.0 };
+      assert_eq!(vml_device_axis_outsets(origin, 12.0, Some(0.0)).0, expected);
+    }
+    for (phase, near, far) in [(0.0, 0.0, 0.0), (0.05, 0.05, 0.7), (0.7, 0.7, 0.05)] {
+      let (left, right) = vml_device_axis_outsets(205.5 + phase, 257.25, Some(0.0));
+      assert!((left - near).abs() < 0.0001);
+      assert!((right - far).abs() < 0.0001);
+    }
+    assert_eq!(
+      vml_device_axis_outsets(205.5, 257.25, Some(0.75)),
+      (0.75, 0.75)
+    );
   }
 
   #[test]
@@ -52871,7 +53307,10 @@ mod tests {
       assert!(shape.word_text_frame && shape.text_upright);
       let frame = shape.vml_text_box.unwrap();
       assert_eq!(frame.insets_pt, [3.0, 2.0, 11.0, 6.0]);
-      assert_eq!(frame.inscribed_ellipse, ellipse);
+      assert_eq!(
+        matches!(frame.rectangle, VmlTextRectangle::Ellipse),
+        ellipse
+      );
       let ImagePlacement::Floating(placement) = shape.placement else {
         panic!("grouped frame")
       };
@@ -53173,6 +53612,26 @@ mod tests {
       overridden_anchor.vertical_alignment,
       Some(VerticalImageAlignment::Bottom)
     );
+  }
+
+  #[test]
+  fn vml_group_reserves_only_the_first_unpositioned_child() {
+    let group = v::Group::from_bytes(
+      br#"<v:group xmlns:v="urn:schemas-microsoft-com:vml"
+          style="position:absolute;width:200pt;height:100pt" coordsize="4000,2000">
+        <v:rect style="position:relative;width:1800;height:400"/>
+        <v:line from="200,500" to="1400,1085" strokeweight="5pt">
+          <v:shadow on="t" type="perspective" opacity=".5" offset="1pt"/>
+        </v:line>
+        <v:oval style="left:100;top:200;width:2200;height:1300"/>
+      </v:group>"#,
+    )
+    .unwrap();
+    let frame = vml_floating_group_inline_frame(&group).unwrap();
+    assert!(matches!(frame.placement, ImagePlacement::Inline));
+    assert!((frame.width_pt - 60.0).abs() < 0.001);
+    assert!((frame.height_pt - 29.25).abs() < 0.001);
+    assert!(frame.stroke.is_none() && frame.fill_color.is_none() && frame.effects.is_none());
   }
 
   #[test]
@@ -57207,6 +57666,64 @@ mod tests {
   }
 
   #[test]
+  fn repeating_character_style_ref_includes_the_styled_paragraph_mark() {
+    let styles = StylesCatalog {
+      styles: HashMap::from([(
+        "Target".into(),
+        StyleEntry {
+          style_type: Some(w::StyleValues::Character),
+          name: Some("Target".into()),
+          ..StyleEntry::default()
+        },
+      )]),
+      ..StylesCatalog::default()
+    };
+    let block = |content: &str| {
+      let paragraph = w::Paragraph::from_bytes(format!(
+        r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{content}</w:p>"#
+      ).as_bytes()).unwrap();
+      Block::paragraph(paragraph_model(
+        &paragraph,
+        &styles,
+        &mut NumberingCatalog::default(),
+        &ImageCatalog::default(),
+        &HyperlinkCatalog::default(),
+        &CustomXmlBindings::default(),
+        &mut FormWidgetIdAllocator::default(),
+      ))
+    };
+    let mark = r#"<w:pPr><w:rPr><w:rStyle w:val="Target"/></w:rPr></w:pPr>"#;
+    let text = r#"<w:r><w:rPr><w:rStyle w:val="Target"/></w:rPr><w:t>Name</w:t></w:r>"#;
+    let header = block(
+      r#"<w:fldSimple w:instr=" STYLEREF Target \r "><w:r><w:t>4</w:t></w:r></w:fldSimple>
+      <w:fldSimple w:instr=" STYLEREF Target "><w:r><w:t>cached</w:t></w:r></w:fldSimple>"#,
+    );
+    for (body, expected) in [
+      (vec![block(mark)], Some("0\n")),
+      (vec![block(&format!("{mark}{text}"))], Some("0Name\n")),
+      (vec![block(mark), block(text)], None),
+    ] {
+      let mut section = default_section(body);
+      section.header_blocks.push(header.clone());
+      layout::bind_repeating_mark_fields(&mut section, None);
+      let Block::Paragraph(p) = &section.header_blocks[0] else {
+        unreachable!()
+      };
+      let result: Option<String> = p
+        .inlines
+        .iter()
+        .filter_map(|item| {
+          let InlineItem::Text(run) = item else {
+            return None;
+          };
+          Some(run.dynamic_field.is_none().then_some(run.text.as_str()))
+        })
+        .collect();
+      assert_eq!(result.as_deref(), expected);
+    }
+  }
+
+  #[test]
   fn character_style_ref_excludes_hidden_text_without_losing_its_range() {
     let styles = StylesCatalog {
       styles: HashMap::from([(
@@ -60295,6 +60812,28 @@ mod tests {
   }
 
   #[test]
+  fn locked_canvas_rectangle_realizes_both_edges_before_fitting() {
+    let mut rect = DrawingMlMappedRect {
+      x_pt: 22.500_158,
+      y_pt: 20.817_324,
+      width_pt: 67.500_47,
+      height_pt: 35.433_07,
+      rotation_deg: 0.0,
+      flip_horizontal: false,
+      flip_vertical: false,
+    };
+    let mut stroke = common::Stroke {
+      width: common::Pt(0.75),
+      ..Default::default()
+    };
+    snap_locked_canvas_rectangle(&mut rect, Some(&mut stroke));
+    let dots = |pt: f32| (pt * 600.0 / 72.0).round() as i32;
+    assert_eq!([dots(rect.x_pt), dots(rect.y_pt)], [188, 173]);
+    assert_eq!([dots(rect.width_pt), dots(rect.height_pt)], [562, 296]);
+    assert_eq!(stroke.width.0, 0.72);
+  }
+
+  #[test]
   fn locked_canvas_group_scaling_preserves_native_rotation_and_quadrant_extents() {
     // Native source rectangles for a 120x40pt child under 2:1 and 1:2
     // parents. Adjacent authored angle units establish inclusive boundaries.
@@ -60579,6 +61118,32 @@ mod tests {
       drawingml_coordinate_to_points(4_115_223, false),
       units::emu_to_points(4_115_223)
     );
+  }
+
+  #[test]
+  fn drawingml_picture_outline_defaults_only_an_omitted_width() {
+    for (width, expected) in [("", 0.75), (r#" w="0""#, 0.0), (r#" w="25400""#, 2.0)] {
+      let xml = format!(
+        r#"<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+        <pic:nvPicPr><pic:cNvPr id="1" name="test"/><pic:cNvPicPr/></pic:nvPicPr>
+        <pic:blipFill><a:blip/></pic:blipFill>
+        <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="508000" cy="508000"/></a:xfrm>
+          <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+          <a:ln{width}><a:solidFill><a:srgbClr val="FF8000"/></a:solidFill></a:ln>
+        </pic:spPr></pic:pic>"#
+      );
+      let picture = pic::Picture::from_bytes(xml.as_bytes()).unwrap();
+      let frame = drawingml_picture_frame(
+        &picture,
+        ImagePlacement::Inline,
+        DrawingMlGroupTransform::identity(),
+        &ThemeColors::default(),
+      )
+      .unwrap();
+      assert_eq!(frame.stroke.unwrap().width_pt, expected);
+      assert_eq!(frame.stroke_override.unwrap().width.0, expected);
+    }
   }
 
   #[test]
@@ -61309,7 +61874,7 @@ mod tests {
         wordprocessing_linear_gradient_background_luma(&fill, &ThemeColors::default()).unwrap();
       let value = if white { 255 } else { 0 };
       assert_eq!(
-        wordprocessing_shape_text_color_for_luma(luma),
+        wordprocessing_text_color_for_luma(luma),
         RgbColor {
           r: value,
           g: value,
@@ -61395,7 +61960,7 @@ mod tests {
   }
 
   #[test]
-  fn direct_run_shading_keeps_automatic_or_explicit_text_black() {
+  fn direct_run_shading_resolves_automatic_text_and_preserves_explicit_black() {
     let automatic = w::RunProperties::from_bytes(
       br#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:shd w:val="clear" w:fill="880088"/></w:rPr>"#,
     )
@@ -61416,7 +61981,14 @@ mod tests {
         b: 0x88,
       })
     );
-    assert_eq!(style.color, RgbColor { r: 0, g: 0, b: 0 });
+    assert_eq!(
+      style.color,
+      RgbColor {
+        r: 255,
+        g: 255,
+        b: 255
+      }
+    );
     assert!(style.color_is_automatic);
 
     let explicit = w::RunProperties::from_bytes(
@@ -61548,7 +62120,7 @@ mod tests {
   }
 
   #[test]
-  fn document_defaults_ignore_run_position_but_keep_other_run_properties() {
+  fn document_defaults_inherit_run_position_and_shading() {
     let defaults = w::RunPropertiesBaseStyle {
       position: Some(w::Position {
         val: ooxmlsdk::simple_type::SignedHpsMeasureValue::HalfPoints(18),
@@ -61570,7 +62142,8 @@ mod tests {
       15,
     );
 
-    assert_eq!(style.baseline_shift_pt, 0.0);
+    assert_eq!(style.wordprocessingml_position_pt, Some(9.0));
+    assert_eq!(style.baseline_shift_pt, 9.0);
     assert_eq!(
       style.highlight,
       Some(RgbColor {
@@ -61832,7 +62405,12 @@ mod tests {
     let mut paragraph = merge_test_paragraph("");
     paragraph.inlines = vec![InlineItem::Shape(text_box)];
     assert_eq!(paragraph.inlines.len(), 1);
-    assert!(paragraph_has_recoverable_document_grid_content(&paragraph));
+    assert!(paragraph_has_recoverable_document_grid_content(
+      &paragraph, true
+    ));
+    assert!(!paragraph_has_recoverable_document_grid_content(
+      &paragraph, false
+    ));
   }
 
   #[test]
@@ -62377,6 +62955,25 @@ mod tests {
       wps::WordprocessingShape::from_bytes(shape_xml(r#"<a:ln><a:noFill/></a:ln>"#).as_bytes())
         .expect("direct no-fill line");
     assert!(wordprocessing_shape_actual_line_stroke(&no_fill, &styles).is_none());
+
+    for (width, expected) in [
+      ("", 0.75),
+      (r#" w="0""#, 0.14),
+      (r#" w="1""#, 0.14),
+      (r#" w="3175""#, 0.25),
+    ] {
+      let line =
+        format!(r#"<a:ln{width}><a:solidFill><a:srgbClr val="156082"/></a:solidFill></a:ln>"#);
+      let shape = wps::WordprocessingShape::from_bytes(shape_xml(&line).as_bytes()).unwrap();
+      let pen = |styles: &StylesCatalog| {
+        wordprocessing_shape_actual_line_stroke(&shape, styles)
+          .unwrap()
+          .width
+          .0
+      };
+      assert_eq!(pen(&StylesCatalog::default()), expected);
+      assert_eq!(pen(&styles), if width.is_empty() { 2.0 } else { expected });
+    }
   }
 
   #[test]
@@ -63361,6 +63958,14 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn wrap_polygon_truncates_host_and_signed_points_before_rotation() {
+    let extent = 1_800 * sdk_units::EMUS_PER_TWIP + 634;
+    assert_eq!(wrap_polygon_coordinate(21_600, extent), 90.0);
+    assert_eq!(wrap_polygon_coordinate(-6_001, extent), -25.0);
+    assert_eq!(wrap_polygon_coordinate(30_401, extent), 126.65);
   }
 
   #[test]
@@ -64383,6 +64988,7 @@ mod tests {
       ("MissingBase", "Custom Missing Base", Some("Unserialized")),
       ("MissingNormal", "Custom Normal Base", Some("TableNormal")),
       ("RenamedNormal", "Normal Table", None),
+      ("AlternateNormal", "Table Normal", None),
     ] {
       styles.styles.insert(
         id.to_string(),
@@ -64401,10 +65007,21 @@ mod tests {
         "{id}",
       );
     }
-    for id in ["RenamedNormal", "Unserialized"] {
+    // Word resolves both reserved names to 108-twip side margins,
+    // independently of the fallback for an unresolved style.
+    let normal = CellMargins {
+      left_pt: 5.4,
+      right_pt: 5.4,
+      ..CellMargins::zero()
+    };
+    for (id, expected) in [
+      ("RenamedNormal", normal),
+      ("AlternateNormal", normal),
+      ("Unserialized", CellMargins::default()),
+    ] {
       assert_eq!(
         resolved_table_style_cell_margins(&styles, Some(id), &styles.table_style(Some(id))),
-        CellMargins::default(),
+        expected,
         "{id}",
       );
     }
@@ -64997,6 +65614,26 @@ mod tests {
         .or(style.no_wrap),
       Some(false)
     );
+  }
+
+  #[test]
+  fn table_cell_clear_brush_distinguishes_automatic_and_explicit_foreground() {
+    let theme = ThemeColors::default();
+    let mut brush = w::Shading {
+      val: Some(w::ShadingPatternValues::Clear),
+      fill: Some("auto".into()),
+      color: Some("auto".into()),
+      ..Default::default()
+    };
+    assert_eq!(table_cell_shading_fill(&brush, &theme), ShadingPaint::None);
+    brush.color = Some("CC3311".into());
+    assert_eq!(
+      table_cell_shading_fill(&brush, &theme),
+      ShadingPaint::Solid(WORD_SHADING_AUTOMATIC_BACKGROUND)
+    );
+    assert_eq!(shading_fill(&brush, &theme), ShadingPaint::None);
+    brush.val = Some(w::ShadingPatternValues::Nil);
+    assert_eq!(table_cell_shading_fill(&brush, &theme), ShadingPaint::None);
   }
 
   #[test]
@@ -70274,7 +70911,7 @@ mod tests {
                       font_size_pt: Some(9.0),
                       bold: Some(hyperlink_bold),
                       italic: Some(hyperlink_italic),
-                      underline: Some(false),
+                      underline: Some(w::UnderlineValues::None),
                       ..RunStyleOverrides::default()
                     },
                     ..StyleEntry::default()
@@ -75164,7 +75801,7 @@ mod tests {
         based_on: Some("Base".into()),
         run_overrides: RunStyleOverrides {
           bold: Some(false),
-          underline: Some(false),
+          underline: Some(w::UnderlineValues::None),
           ..Default::default()
         },
         ..Default::default()
@@ -77132,6 +77769,35 @@ mod tests {
   }
 
   #[test]
+  fn unsplit_page_break_on_a_continuous_section_delimiter_keeps_one_line() {
+    for (separate, page_break) in [(false, false), (true, true)] {
+      let delimiter = r#"<w:pPr><w:sectPr/></w:pPr>"#;
+      let run = r#"<w:r><w:br w:type="page"/></w:r>"#;
+      let paragraphs = if separate {
+        format!("<w:p>{run}</w:p><w:p>{delimiter}</w:p>")
+      } else {
+        format!("<w:p>{delimiter}{run}</w:p>")
+      };
+      let mut sections = imported_body_sections(
+        format!(
+          r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          {paragraphs}<w:p/><w:sectPr><w:type w:val="continuous"/></w:sectPr>
+        </w:body>"#
+        )
+        .as_bytes(),
+      );
+      resolve_continuous_section_page_breaks(&mut sections);
+      let [Block::Paragraph(carrier)] = sections[0].blocks.as_slice() else {
+        panic!("one physical line before the section boundary");
+      };
+      assert_eq!(
+        matches!(carrier.inlines.last(), Some(InlineItem::PageBreak)),
+        page_break
+      );
+    }
+  }
+
+  #[test]
   fn empty_continuous_section_carrier_after_page_break_is_metadata_only() {
     let sections = imported_body_sections(
       br#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -78589,6 +79255,20 @@ mod tests {
   }
 
   #[test]
+  fn inline_table_at_body_end_has_one_default_paragraph_mark() {
+    for tail in ["", "<w:p/>"] {
+      let xml = format!(
+        r#"<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>{tail}<w:sectPr/></w:body>"#
+      );
+      let sections = imported_body_sections(xml.as_bytes());
+      let [Block::Table(_), Block::Paragraph(mark)] = sections[0].blocks.as_slice() else {
+        panic!("missing or duplicate terminal mark");
+      };
+      assert!(mark.inlines.is_empty());
+    }
+  }
+
+  #[test]
   fn body_retains_an_authored_empty_paragraph_after_a_table() {
     let document = w::Document::from_bytes(
       br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:p><w:r><w:t>after</w:t></w:r></w:p></w:body></w:document>"#,
@@ -78658,7 +79338,8 @@ mod tests {
     );
 
     assert!(blocks_have_recoverable_document_grid_content(
-      &sections[0].blocks
+      &sections[0].blocks,
+      false
     ));
     assert!(sections[0].section_properties.is_some());
     let Block::Table(table) = &sections[0].blocks[0] else {
@@ -78667,11 +79348,12 @@ mod tests {
     let Block::Paragraph(cell_paragraph) = &table.rows[0].cells[0].blocks[0] else {
       panic!("table cell should contain its text paragraph");
     };
-    assert!(blocks_have_recoverable_document_grid_content(&[
-      Block::Paragraph(cell_paragraph.clone())
-    ]));
-    assert!(!blocks_have_recoverable_document_grid_content(&[
-      Block::Paragraph(Box::new(Paragraph {
+    assert!(blocks_have_recoverable_document_grid_content(
+      &[Block::Paragraph(cell_paragraph.clone())],
+      false
+    ));
+    assert!(!blocks_have_recoverable_document_grid_content(
+      &[Block::Paragraph(Box::new(Paragraph {
         inlines: Vec::new(),
         field_events: Vec::new(),
         footnote_reference_ids: Vec::new(),
@@ -78688,8 +79370,9 @@ mod tests {
         list_label_style: TextStyle::default(),
         list_label_hyperlink_url: None,
         list_label_tab_stop_pt: None,
-      }))
-    ]));
+      }))],
+      false
+    ));
 
     let recovered_zh_cn_styles = StylesCatalog {
       locales: OfficeLocaleContext::new(None, None, Some("zh-CN")),
@@ -78873,6 +79556,22 @@ mod tests {
         }
       );
       assert!(!style.color_is_automatic);
+    }
+  }
+
+  #[test]
+  fn word_theme_rgb_keeps_integer_hue_and_luminance_boundaries() {
+    let rgb = |[r, g, b]: [u8; 3]| RgbColor { r, g, b };
+    for (base, tint, shade, expected) in [
+      ([68, 84, 106], 51, 255, [213, 220, 228]),
+      ([91, 155, 213], 76, 255, [205, 224, 242]),
+      ([112, 173, 71], 140, 255, [175, 212, 151]),
+      ([237, 125, 49], 255, 51, [52, 23, 4]),
+      ([165, 165, 165], 255, 102, [66, 66, 66]),
+      ([68, 114, 196], 255, 153, [38, 67, 120]),
+      ([68, 114, 196], 255, 255, [68, 114, 196]),
+    ] {
+      assert_eq!(super::word_theme_rgb(rgb(base), tint, shade), rgb(expected));
     }
   }
 
@@ -79208,16 +79907,24 @@ mod tests {
 
   #[test]
   fn chart_category_major_gridline_keeps_its_own_outline() {
+    let automatic = common::Stroke {
+      color: common::Color {
+        r: 137,
+        g: 153,
+        b: 176,
+        a: 255,
+      },
+      width: common::Pt(0.5),
+      ..Default::default()
+    };
     let resolve = |xml: &str| {
       let properties = c::ChartShapeProperties::from_bytes(xml.as_bytes()).unwrap();
-      word_chart_category_major_gridline_stroke(Some(&properties), &ThemeColors::default(), None)
+      word_chart_axis_stroke(Some(&properties), &ThemeColors::default(), None, &automatic)
     };
-    let automatic =
-      word_chart_category_major_gridline_stroke(None, &ThemeColors::default(), None).unwrap();
-    assert_eq!(
-      [automatic.color.r, automatic.color.g, automatic.color.b],
-      [134; 3]
-    );
+    let inherited =
+      word_chart_axis_stroke(None, &ThemeColors::default(), None, &automatic).unwrap();
+    assert_eq!(inherited.color, automatic.color);
+    assert_eq!(inherited.width, automatic.width);
     let red = resolve(r#"<c:spPr xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:ln w="25400"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill><a:prstDash val="dash"/></a:ln></c:spPr>"#).unwrap();
     assert_eq!([red.color.r, red.color.g, red.color.b], [255, 0, 0]);
     assert_eq!(red.width.0, 2.0);
@@ -79260,6 +79967,21 @@ mod tests {
     ))
     .unwrap();
     assert_eq!([red.color.r, red.color.g, red.color.b], [255, 0, 0]);
+  }
+
+  #[test]
+  fn chart_frame_tint_precedes_the_subtle_line_shade() {
+    for (shade, expected) in [(80_000, 124), (90_000, 130), (95_000, 134), (100_000, 137)] {
+      let xml = format!(
+        r#"<a:ln xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:solidFill><a:schemeClr val="phClr"><a:shade val="{shade}"/><a:satMod val="105000"/></a:schemeClr></a:solidFill></a:ln>"#
+      );
+      let lines = ThemeLineStyles {
+        outlines: vec![a::Outline::from_bytes(xml.as_bytes()).unwrap()],
+      };
+      let gray =
+        super::word_chart_frame_color(RgbColor::default(), &lines, &ThemeColors::default(), None);
+      assert_eq!([gray.r, gray.g, gray.b], [expected; 3]);
+    }
   }
 
   #[test]
@@ -79929,7 +80651,9 @@ mod tests {
     )
     .expect("DrawingML blip fill");
 
-    let InlineShapeImageFillMode::DrawingMlTile(tile) = drawingml_image_fill_mode(&fill) else {
+    let InlineShapeImageFillMode::DrawingMlTile { tile, .. } =
+      drawingml_image_fill_mode(&fill, &[])
+    else {
       panic!("expected DrawingML tile");
     };
     assert_eq!(
@@ -79953,6 +80677,8 @@ mod tests {
 
   #[test]
   fn text_effect_overrides_apply_to_style_from_run_properties_fragment() {
+    // The Word PDF for tdf125885_WordArt2 uses 0.839 0.89 0.737 rg
+    // for accent3 9BBB59 with themeTint 66.
     // Word 16.0.20326, theme accent2 C0504D + lumMod 75000:
     // fixed PDF uses 0.584 0.216 0.204 RG (#953734), including opaque paint.
     // Retained color controls and provenance: corpus_pdf_conv.md.
@@ -79981,9 +80707,9 @@ mod tests {
     assert_eq!(
       style.color,
       RgbColor {
-        r: 0xD7,
-        g: 0xE4,
-        b: 0xBD,
+        r: 0xD6,
+        g: 0xE3,
+        b: 0xBC,
       }
     );
     assert_eq!(

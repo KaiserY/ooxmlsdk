@@ -91,7 +91,9 @@ impl DateLabels {
       .fold(0.0, f32::max);
     let horizontal_pitch = width + 6.0 * device;
     let vertical_pitch = if projected {
-      text.font_size_pt + 6.5 * device
+      // With a perspective axis the vertical gutter scales with the
+      // Windows font cell. A fixed gutter changes daily ticks at 8–12 pt.
+      natural_line * (4.0 / 3.0)
     } else {
       natural_line + 3.0 * device
     };
@@ -161,7 +163,7 @@ impl DateLabels {
       increment_budget,
       rotation,
       // The same outer padding survives the 0°, −45° and −90° controls.
-      band_height: bounds.height + 1.75 * device,
+      band_height: bounds.height + if projected { 1.5 } else { 1.75 } * device,
       gap: natural_line * (0.27 + f32::from(offset) / 400.0),
     })
   }
@@ -264,13 +266,12 @@ pub(super) fn layout(
   let initial_count = ticks.len();
   let half_slot = ticks[0].position as f32;
   let text = chart_layout_text(&style.category_label, true);
+  let vertical = metrics.vertical_metrics_for_text("0", text.as_ref());
   let mut body = HorizontalCategoryLabels {
     lines: Vec::new(),
     alignment_widths: Vec::new(),
     rotation: 0.0,
-    natural_line: word_chart_natural_line_height(
-      metrics.vertical_metrics_for_text("0", text.as_ref()),
-    ),
+    natural_line: word_chart_natural_line_height(vertical),
     label_gap: 0.0,
     band_height: 0.0,
   };
@@ -309,13 +310,9 @@ pub(super) fn layout(
       + usize::from(!chart.category_axis_shifted))
     .clamp(2, 500);
     ticks = date_axis_ticks_with_maximum_auto_increment_count(chart, increment_budget)?;
-    let offset = axis
-      .label_offset
-      .as_ref()
-      .and_then(|offset| offset.val)
-      .unwrap_or(100);
     body.rotation = rotation;
-    body.label_gap = body.natural_line * (0.27 + f32::from(offset) / 400.0);
+    body.label_gap =
+      excel_chart::category_caption_gap(vertical, axis.label_offset.as_ref(), device);
     let slot = ticks.get(1).map_or(available_width, |tick| {
       available_width * (tick.position - ticks[0].position) as f32
     });

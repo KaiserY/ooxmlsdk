@@ -9,6 +9,7 @@
 //! mask rather than an 8x supersampled bitmap.
 
 use kurbo::{BezPath, PathEl};
+use ooxmlsdk_render::coverage::FillRule;
 
 const FIXED_28_4_SCALE: f32 = 16.0;
 const EDGE_FRACTION_BITS: u32 = 4;
@@ -419,7 +420,10 @@ fn flatten_cubic(points: [FixedPoint; 4]) -> Option<Vec<FixedPoint>> {
 /// 28.4 curve lattice. The first transition above zero occurs at 1/32 of a
 /// sixteenth. The adaptive cubic steps share MIL's quarter-pixel tolerance.
 pub(crate) fn flatten_gdiplus_device_path(path: &BezPath) -> Option<BezPath> {
-  let origin = 0.5 + 15.0 / 512.0;
+  flatten_device_path_at_origin(path, 0.5 + 15.0 / 512.0)
+}
+
+pub(super) fn flatten_device_path_at_origin(path: &BezPath, origin: f32) -> Option<BezPath> {
   let fixed = |p| transform_to_28_4(FloatPoint::from_kurbo(p)?, origin, origin);
   let point = |p: FixedPoint| kurbo::Point::new(f64::from(p.x) / 16.0, f64::from(p.y) / 16.0);
   let mut result = BezPath::new();
@@ -728,12 +732,22 @@ pub(super) fn rasterize_nonzero_wpf_8x8_path(
 
 /// The supplied path has already been flattened in device space. The GDI+
 /// half-pixel mode samples the same horizontal eighths and alternate rows of
-/// the MIL lattice. Compound glyph fills use even-odd parity.
+/// the MIL lattice. Ordinary shape fills use even-odd parity.
 pub(super) fn rasterize_even_odd_8x4_path(
   path: &BezPath,
   width: u32,
   height: u32,
   opacity: u8,
+) -> Option<Vec<u8>> {
+  rasterize_8x4_path(path, width, height, opacity, FillRule::EvenOdd)
+}
+
+pub(super) fn rasterize_8x4_path(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  opacity: u8,
+  rule: FillRule,
 ) -> Option<Vec<u8>> {
   rasterize_coverage(
     path,
@@ -741,28 +755,32 @@ pub(super) fn rasterize_even_odd_8x4_path(
     height,
     0.0,
     0.0,
-    CoverageGrid::EvenOdd8x4 { opacity },
+    CoverageGrid::GdiPlus8x4 { opacity, rule },
   )
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum CoverageGrid {
   WpfNonzero8x8,
-  EvenOdd8x4 { opacity: u8 },
+  GdiPlus8x4 { opacity: u8, rule: FillRule },
 }
 
 impl CoverageGrid {
   fn inside(self, winding: i32) -> bool {
     match self {
-      Self::WpfNonzero8x8 => winding != 0,
-      Self::EvenOdd8x4 { .. } => winding % 2 != 0,
+      Self::WpfNonzero8x8
+      | Self::GdiPlus8x4 {
+        rule: FillRule::Winding,
+        ..
+      } => winding != 0,
+      Self::GdiPlus8x4 { .. } => winding % 2 != 0,
     }
   }
 
   fn alpha(self, count: u8) -> u8 {
     match self {
       Self::WpfNonzero8x8 => coverage_alpha(count),
-      Self::EvenOdd8x4 { opacity } => ((u16::from(count) * u16::from(opacity) + 16) / 32) as u8,
+      Self::GdiPlus8x4 { opacity, .. } => ((u16::from(count) * u16::from(opacity) + 16) / 32) as u8,
     }
   }
 }
@@ -825,7 +843,7 @@ fn rasterize_coverage(
       active.push(inactive[next_inactive]);
       next_inactive += 1;
     }
-    if matches!(grid, CoverageGrid::EvenOdd8x4 { .. }) && subpixel_y % 2 != 0 {
+    if matches!(grid, CoverageGrid::GdiPlus8x4 { .. }) && subpixel_y % 2 != 0 {
       for &index in &active {
         edges[index].advance();
       }

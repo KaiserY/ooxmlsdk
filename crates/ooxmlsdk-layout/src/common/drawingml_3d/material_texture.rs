@@ -330,6 +330,15 @@ impl TextMaterialTexturePlan {
   }
 }
 
+/// Each texture axis covers the longer of the two projected edges.
+/// Corners follow the perimeter. A tilted depth edge spans both device axes.
+pub(crate) fn projected_texture_size(edge: impl Fn(usize, usize) -> f32) -> Option<[u32; 2]> {
+  Some([
+    material_texture_extent(edge(0, 1).max(edge(3, 2)))?,
+    material_texture_extent(edge(0, 3).max(edge(1, 2)))?,
+  ])
+}
+
 /// Office's observed textured-solid allocator rounds the requested projected
 /// edge length, then doubles until it fits n + floor(n/4). Its 4096 edge cap
 /// bounds the paint allocation independently of the high-density mesh canvas.
@@ -371,8 +380,13 @@ impl TextMaterialTexture {
     self.powerpoint_fixed_solid_face
   }
 
-  pub(super) fn is_solid_face(&self) -> bool {
-    self.powerpoint_fixed_solid_face.is_some() || self.associated.dimensions() == (1, 1)
+  pub(super) fn opaque_solid_color(&self) -> Option<RgbColor> {
+    self
+      .powerpoint_fixed_solid_face
+      .or_else(|| match self.associated.as_raw().as_slice() {
+        &[r, g, b, 255] => Some(RgbColor { r, g, b }),
+        _ => None,
+      })
   }
 
   /// A flat picture filters its painted texture before camera projection.
@@ -729,6 +743,7 @@ mod tests {
       alpha: vec![0],
     };
     let images = TextSurfaceMaterialImages {
+      associated_lighting: false,
       combined: &combined,
       surface_material_texture: Some(&texture),
       independent_to_combined: Transform::identity(),

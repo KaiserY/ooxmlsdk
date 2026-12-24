@@ -241,6 +241,13 @@ pub(crate) fn predefined_table_style(style_id: Option<&str>) -> Option<TableStyl
     "{D27102A9-8310-4765-A935-A1911B00CA55}" => ("Light-Style-1", a::SchemeColorValues::Accent4),
     "{5FD0F851-EC5A-4D38-B0AD-8093EC10F338}" => ("Light-Style-1", a::SchemeColorValues::Accent5),
     "{68D230F3-CF80-4859-8CE7-A43EE81993B5}" => ("Light-Style-1", a::SchemeColorValues::Accent6),
+    "{7E9639D4-E3E2-4D34-9284-5A2195B3D0D7}" => ("Light-Style-2", a::SchemeColorValues::Text1),
+    "{69012ECD-51FC-41F1-AA8D-1B2483CD663E}" => ("Light-Style-2", a::SchemeColorValues::Accent1),
+    "{72833802-FEF1-4C79-8D5D-14CF1EAF98D9}" => ("Light-Style-2", a::SchemeColorValues::Accent2),
+    "{F2DE63D5-997A-4646-A377-4702673A728D}" => ("Light-Style-2", a::SchemeColorValues::Accent3),
+    "{17292A2E-F333-43FB-9621-5CBBE7FDCDCB}" => ("Light-Style-2", a::SchemeColorValues::Accent4),
+    "{5A111915-BE36-4E01-A7E5-04B1672EAD32}" => ("Light-Style-2", a::SchemeColorValues::Accent5),
+    "{912C8C85-51F0-491E-9774-3900AFEF0FD7}" => ("Light-Style-2", a::SchemeColorValues::Accent6),
     "{616DA210-FB5B-4158-B5E0-FEB733F419BA}" => ("Light-Style-3", a::SchemeColorValues::Text1),
     "{BC89EF96-8CEA-46FF-86C4-4CE0E7609802}" => ("Light-Style-3", a::SchemeColorValues::Accent1),
     "{5DA37D80-6434-44D0-A028-1B22A696006F}" => ("Light-Style-3", a::SchemeColorValues::Accent2),
@@ -267,6 +274,7 @@ pub(crate) fn predefined_table_style(style_id: Option<&str>) -> Option<TableStyl
 
   match style_name {
     "Light-Style-1" => Some(light_style_1(style_id, style_name, accent)),
+    "Light-Style-2" => Some(light_style_2(style_id, style_name, accent)),
     "Light-Style-3" => Some(light_style_3(style_id, style_name, accent)),
     "Medium-Style-1" => Some(medium_style_1(style_id, style_name, accent)),
     "Medium-Style-2" => Some(medium_style_2(style_id, style_name, accent)),
@@ -279,7 +287,7 @@ fn light_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
   // band1H/band1V accent color for the Office Light Style 1 GUID family.
   // [MS-OE376] 2.1.1343(b) provides the corresponding GUID/name mapping.
   let accent_fill = solid_scheme_alpha_fill(accent, 20_000);
-  let accent_line = solid_scheme_line(accent);
+  let accent_line = table_grid_line(accent);
 
   TableStyle {
     style_id: Some(style_id.to_string()),
@@ -313,7 +321,7 @@ fn light_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
         top: Some(accent_line),
         ..TableStyleBorders::default()
       },
-      ..TableStylePart::default()
+      ..bold_table_part()
     },
     first_column: TableStylePart {
       text: TableStyleTextProperties {
@@ -342,11 +350,98 @@ fn light_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
   }
 }
 
+fn bold_table_part() -> TableStylePart {
+  TableStylePart {
+    text: TableStyleTextProperties {
+      bold: Some(a::BooleanStyleValues::On),
+      ..TableStyleTextProperties::default()
+    },
+    ..TableStylePart::default()
+  }
+}
+
+fn minor_table_text() -> TableStyleTextProperties {
+  TableStyleTextProperties {
+    font_reference: Some(FontStyleReference {
+      index: a::FontCollectionIndexValues::Minor,
+      placeholder_color: None,
+    }),
+    color: Some(scheme_color(a::SchemeColorValues::Text1, None)),
+    ..TableStyleTextProperties::default()
+  }
+}
+
+fn light_style_2(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
+  // MS-OE376 §2.1.1343(b). Both the frame and the bands use the first
+  // theme line, so the weight can vary with the slide master.
+  let reference = || {
+    Some(ShapeStyleReference {
+      index: 1,
+      placeholder_color: Some(scheme_color(accent, None)),
+    })
+  };
+  let vertical = TableStylePart {
+    borders: TableStyleBorders {
+      left_reference: reference(),
+      right_reference: reference(),
+      ..TableStyleBorders::default()
+    },
+    ..TableStylePart::default()
+  };
+  TableStyle {
+    style_id: Some(style_id.to_string()),
+    style_name: Some(style_name.to_string()),
+    whole_table: TableStylePart {
+      fill_properties: Some(FillProperties {
+        kind: FillKind::None,
+        placeholder_color: None,
+      }),
+      borders: TableStyleBorders {
+        left_reference: reference(),
+        right_reference: reference(),
+        top_reference: reference(),
+        bottom_reference: reference(),
+        ..TableStyleBorders::default()
+      },
+      text: minor_table_text(),
+      ..TableStylePart::default()
+    },
+    band1_horizontal: TableStylePart {
+      borders: TableStyleBorders {
+        top_reference: reference(),
+        bottom_reference: reference(),
+        ..TableStyleBorders::default()
+      },
+      ..TableStylePart::default()
+    },
+    band1_vertical: vertical.clone(),
+    band2_vertical: vertical,
+    first_column: bold_table_part(),
+    last_column: bold_table_part(),
+    first_row: TableStylePart {
+      fill_reference: reference(),
+      text: TableStyleTextProperties {
+        bold: Some(a::BooleanStyleValues::On),
+        color: Some(scheme_color(a::SchemeColorValues::Background1, None)),
+        ..minor_table_text()
+      },
+      ..TableStylePart::default()
+    },
+    last_row: TableStylePart {
+      borders: TableStyleBorders {
+        top: Some(double_row_separator(table_grid_line(accent))),
+        ..TableStyleBorders::default()
+      },
+      ..bold_table_part()
+    },
+    ..TableStyle::default()
+  }
+}
+
 fn light_style_3(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
   // MS-OE376 §2.1.1343(b) defines the grid and the two edge-row separators.
   // Native accent variants preserve the theme text color.
-  let mut grid = solid_scheme_line(accent);
-  grid.width_emu = Some(12_700);
+  let grid = table_grid_line(accent);
   let mut header = grid.clone();
   header.width_emu = Some(25_400);
   let footer = double_row_separator(grid.clone());
@@ -358,27 +453,14 @@ fn light_style_3(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
     fill_properties: Some(solid_scheme_alpha_fill(accent, 20_000)),
     ..TableStylePart::default()
   };
-  let bold = TableStylePart {
-    text: TableStyleTextProperties {
-      bold: Some(a::BooleanStyleValues::On),
-      ..TableStyleTextProperties::default()
-    },
-    ..TableStylePart::default()
-  };
+  let bold = bold_table_part();
   TableStyle {
     style_id: Some(style_id.to_string()),
     style_name: Some(style_name.to_string()),
     whole_table: TableStylePart {
       fill_properties: Some(empty_fill.clone()),
       borders: table_grid_borders(&grid, true),
-      text: TableStyleTextProperties {
-        font_reference: Some(FontStyleReference {
-          index: a::FontCollectionIndexValues::Minor,
-          placeholder_color: None,
-        }),
-        color: Some(scheme_color(a::SchemeColorValues::Text1, None)),
-        ..TableStyleTextProperties::default()
-      },
+      text: minor_table_text(),
       ..TableStylePart::default()
     },
     band1_horizontal: band.clone(),
@@ -408,21 +490,14 @@ fn light_style_3(style_id: &str, style_name: &str, accent: a::SchemeColorValues)
 fn medium_style_1(style_id: &str, style_name: &str, accent: a::SchemeColorValues) -> TableStyle {
   // MS-OE376 §2.1.1343(b) gives Medium Style 1 its outer frame, insideH
   // and light body cells. PowerPoint keeps dark1 as the text color in accent variants.
-  let mut grid = solid_scheme_line(accent);
-  grid.width_emu = Some(12_700);
+  let grid = table_grid_line(accent);
   let footer = double_row_separator(grid.clone());
   let light_fill = solid_scheme_fill(a::SchemeColorValues::Light1, None);
   let band = TableStylePart {
     fill_properties: Some(solid_scheme_fill(accent, Some(20_000))),
     ..TableStylePart::default()
   };
-  let bold = TableStylePart {
-    text: TableStyleTextProperties {
-      bold: Some(a::BooleanStyleValues::On),
-      ..TableStyleTextProperties::default()
-    },
-    ..TableStylePart::default()
-  };
+  let bold = bold_table_part();
   TableStyle {
     style_id: Some(style_id.to_owned()),
     style_name: Some(style_name.to_owned()),
@@ -469,8 +544,7 @@ fn medium_style_2(style_id: &str, style_name: &str, accent: a::SchemeColorValues
   let accent_fill = solid_scheme_fill(accent, None);
   let accent_tint_20 = solid_scheme_fill(accent, Some(20_000));
   let accent_tint_40 = solid_scheme_fill(accent, Some(40_000));
-  let mut light1_line = solid_scheme_line(a::SchemeColorValues::Light1);
-  light1_line.width_emu = Some(12_700);
+  let light1_line = table_grid_line(a::SchemeColorValues::Light1);
   let mut edge_row_line = light1_line.clone();
   edge_row_line.width_emu = Some(38_100);
 
@@ -583,10 +657,12 @@ fn solid_scheme_alpha_fill(value: a::SchemeColorValues, alpha: i32) -> FillPrope
   }
 }
 
-fn solid_scheme_line(value: a::SchemeColorValues) -> LineProperties {
+// Built-in solid grids and Light Style 1 separators keep their one-point
+// pen when the theme's line widths change. lnRef borders resolve separately.
+fn table_grid_line(value: a::SchemeColorValues) -> LineProperties {
   LineProperties {
     fill: LineFill::Solid(Some(scheme_color(value, None))),
-    width_emu: None,
+    width_emu: Some(12_700),
     placeholder_color: None,
     source_outline: None,
   }
@@ -1304,161 +1380,29 @@ impl TableCell {
       left: properties
         .left_border_line_properties
         .as_deref()
-        .and_then(left_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
       right: properties
         .right_border_line_properties
         .as_deref()
-        .and_then(right_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
       top: properties
         .top_border_line_properties
         .as_deref()
-        .and_then(top_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
       bottom: properties
         .bottom_border_line_properties
         .as_deref()
-        .and_then(bottom_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
       top_left_to_bottom_right: properties
         .top_left_to_bottom_right_border_line_properties
         .as_deref()
-        .and_then(top_left_to_bottom_right_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
       bottom_left_to_top_right: properties
         .bottom_left_to_top_right_border_line_properties
         .as_deref()
-        .and_then(bottom_left_to_top_right_border_line_properties),
+        .and_then(LineProperties::from_dml_border),
     };
   }
-}
-
-fn left_border_line_properties(properties: &a::LeftBorderLineProperties) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .left_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::LeftBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::LeftBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::LeftBorderLinePropertiesChoice::GradientFill(fill) => LineFill::Gradient(fill.clone()),
-        a::LeftBorderLinePropertiesChoice::PatternFill(fill) => LineFill::Pattern(fill.clone()),
-      }),
-  )
-}
-
-fn right_border_line_properties(
-  properties: &a::RightBorderLineProperties,
-) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .right_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::RightBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::RightBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::RightBorderLinePropertiesChoice::GradientFill(fill) => LineFill::Gradient(fill.clone()),
-        a::RightBorderLinePropertiesChoice::PatternFill(fill) => LineFill::Pattern(fill.clone()),
-      }),
-  )
-}
-
-fn top_border_line_properties(properties: &a::TopBorderLineProperties) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .top_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::TopBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::TopBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::TopBorderLinePropertiesChoice::GradientFill(fill) => LineFill::Gradient(fill.clone()),
-        a::TopBorderLinePropertiesChoice::PatternFill(fill) => LineFill::Pattern(fill.clone()),
-      }),
-  )
-}
-
-fn bottom_border_line_properties(
-  properties: &a::BottomBorderLineProperties,
-) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .bottom_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::BottomBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::BottomBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::BottomBorderLinePropertiesChoice::GradientFill(fill) => LineFill::Gradient(fill.clone()),
-        a::BottomBorderLinePropertiesChoice::PatternFill(fill) => LineFill::Pattern(fill.clone()),
-      }),
-  )
-}
-
-fn top_left_to_bottom_right_border_line_properties(
-  properties: &a::TopLeftToBottomRightBorderLineProperties,
-) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .top_left_to_bottom_right_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::TopLeftToBottomRightBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::TopLeftToBottomRightBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::TopLeftToBottomRightBorderLinePropertiesChoice::GradientFill(fill) => {
-          LineFill::Gradient(fill.clone())
-        }
-        a::TopLeftToBottomRightBorderLinePropertiesChoice::PatternFill(fill) => {
-          LineFill::Pattern(fill.clone())
-        }
-      }),
-  )
-}
-
-fn bottom_left_to_top_right_border_line_properties(
-  properties: &a::BottomLeftToTopRightBorderLineProperties,
-) -> Option<LineProperties> {
-  table_border_line_properties(
-    properties.width.map(i64::from),
-    properties
-      .bottom_left_to_top_right_border_line_properties_choice1
-      .as_ref()
-      .map(|choice| match choice {
-        a::BottomLeftToTopRightBorderLinePropertiesChoice::NoFill(_) => LineFill::None,
-        a::BottomLeftToTopRightBorderLinePropertiesChoice::SolidFill(fill) => solid_line_fill(fill),
-        a::BottomLeftToTopRightBorderLinePropertiesChoice::GradientFill(fill) => {
-          LineFill::Gradient(fill.clone())
-        }
-        a::BottomLeftToTopRightBorderLinePropertiesChoice::PatternFill(fill) => {
-          LineFill::Pattern(fill.clone())
-        }
-      }),
-  )
-}
-
-fn table_border_line_properties(
-  width_emu: Option<i64>,
-  fill: Option<LineFill>,
-) -> Option<LineProperties> {
-  let fill = fill.unwrap_or(LineFill::Unspecified);
-  if fill == LineFill::Unspecified && width_emu.is_none() {
-    None
-  } else {
-    Some(LineProperties {
-      fill,
-      width_emu,
-      placeholder_color: None,
-      source_outline: None,
-    })
-  }
-}
-
-fn solid_line_fill(fill: &a::SolidFill) -> LineFill {
-  LineFill::Solid(
-    fill
-      .solid_fill_choice
-      .as_ref()
-      .and_then(Color::from_solid_fill_choice),
-  )
 }
 
 fn coordinate32_to_i32_emu(value: ooxmlsdk::simple_type::Coordinate32Value) -> i32 {
@@ -1474,6 +1418,25 @@ fn coordinate32_to_i32_emu(value: ooxmlsdk::simple_type::Coordinate32Value) -> i
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn table_edge_and_diagonal_keep_the_same_pen_as_shape_outlines() {
+    use ooxmlsdk::sdk::SdkType;
+    let pen = r#"w="31750" cap="rnd" cmpd="sng"><a:solidFill><a:srgbClr val="3074AB"/></a:solidFill><a:prstDash val="sysDashDot"/><a:round/>"#;
+    let ns = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+    let source = format!(
+      r#"<a:tc {ns}><a:tcPr><a:lnT {pen}</a:lnT><a:lnBlToTr {pen}</a:lnBlToTr></a:tcPr></a:tc>"#
+    );
+    let parsed = a::TableCell::from_bytes(source.as_bytes()).unwrap();
+    let borders = TableCell::from_dml(&parsed).borders;
+    let mut outline =
+      a::Outline::from_bytes(format!("<a:ln {ns} {pen}</a:ln>").as_bytes()).unwrap();
+    outline.xmlns.clear();
+    let expected = LineProperties::from_dml_outline(&outline).unwrap();
+    assert_eq!(borders.top.as_ref(), Some(&expected));
+    assert_eq!(borders.bottom_left_to_top_right.as_ref(), Some(&expected));
+    assert!(borders.bottom.is_none());
+  }
 
   #[test]
   fn table_spans_claim_only_available_physical_cells() {
@@ -1502,9 +1465,20 @@ mod tests {
   }
 
   #[test]
-  fn light_style_one_bands_use_the_office_twenty_percent_alpha() {
+  fn light_style_one_keeps_fixed_edge_pens_bold_rows_and_translucent_bands() {
     let style = predefined_table_style(Some("{3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5}"))
       .expect("predefined Light Style 1 - Accent 1");
+    for pen in [
+      style.whole_table.borders.top,
+      style.whole_table.borders.bottom,
+      style.first_row.borders.bottom,
+      style.last_row.borders.top,
+    ] {
+      assert_eq!(pen.unwrap().width_emu, Some(12_700));
+    }
+    for text in [style.first_row.text, style.last_row.text] {
+      assert_eq!(text.bold, Some(a::BooleanStyleValues::On));
+    }
     let Some(FillProperties {
       kind: FillKind::Solid(Some(Color::Scheme(color))),
       ..

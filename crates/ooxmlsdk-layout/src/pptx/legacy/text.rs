@@ -393,21 +393,35 @@ pub(super) fn import_text(
         .filter(|mark| super::metro::has_explicit_face(mark))
         .cloned();
     }
-    // A script at the end of a nonempty line keeps its nominal cell
-    // only when the following mark is unshifted. Resolve the mark's
-    // position independently of its size and any saved Metro face.
-    if paragraph
+    // A separate TextCFException can cover just the paragraph mark.
+    // Its font slot inherits from the master, not the last visible run.
+    // The compatible line uses that face at the visible text size.
+    let separate_mark =
+      !blank_last_line && character_at(end - 1).is_some_and(|(limit, _, _)| limit == end);
+    let shifted = paragraph
       .runs
       .last()
       .and_then(|run| run.run_properties.as_deref()?.baseline)
-      .is_some_and(|value| value.as_drawingml_percent() != 0)
+      .is_some_and(|value| value.as_drawingml_percent() != 0);
+    if (separate_mark || shifted)
       && let Some((_, mark, _)) = character_at(end)
     {
       apply_characters(&mut run_format, mark, context, CharacterSource::Run);
-      paragraph
-        .end_paragraph_run_properties
-        .get_or_insert_default()
-        .baseline = run_format.baseline;
+      if separate_mark && paragraph.end_paragraph_run_properties.is_none() {
+        paragraph.end_paragraph_run_properties = Some(Box::new(a::EndParagraphRunProperties {
+          latin_font: run_format.latin_font,
+          east_asian_font: run_format.east_asian_font,
+          bold: run_format.bold,
+          italic: run_format.italic,
+          ..Default::default()
+        }));
+      }
+      if shifted {
+        paragraph
+          .end_paragraph_run_properties
+          .get_or_insert_default()
+          .baseline = run_format.baseline;
+      }
     }
     start = end + 1;
     paragraphs.push(paragraph);

@@ -560,17 +560,23 @@ fn import_shape(
     common::office_art_geometry::orientation(flags, rotation);
   (shape.position, shape.size) = if picture_frame {
     picture_rectangle(anchor, shape.rotation)
-  } else if shape.service_name == ShapeService::Connector
+  } else if (!flags.contains(OfficeArtShapeFlags::CHILD)
+    || shape.service_name == ShapeService::Connector)
     && (45.0..135.0).contains(&shape.rotation.rem_euclid(180.0))
   {
-    // Connectors preserve both endpoints on a quarter turn, including
-    // a half master unit in the center of an odd-sized anchor.
+    // A client anchor preserves its exact center, including half a master
+    // unit when just one extent is odd. Group children round before scaling,
+    // except connectors which preserve their endpoints.
     let (mut position, mut size) = rectangle(anchor);
     let shift = (size.cx - size.cy) / 2;
     position.x += shift;
     position.y -= shift;
     std::mem::swap(&mut size.cx, &mut size.cy);
     (position, size)
+  } else if number(&properties, 0x0180) == Some(6) {
+    // The shade-shape bitmap uses the rounded picture edges, including
+    // a half-EMU origin, after the client anchor orientation is resolved.
+    picture_rectangle(anchor, shape.rotation)
   } else {
     shape_rectangle(anchor, shape.rotation)
   };
@@ -656,30 +662,27 @@ fn import_shape(
       |index| number(&properties, 0x0147 + u16::from(index - 1)).map(|value| value as i32),
     ),
   };
-  let path = if kind == 1 && number(&properties, 0x01ce).is_some_and(|dash| dash != 0) {
-    // PowerPoint strokes dashed rectangles from the lower left towards
-    // the right. The chosen starting corner sets the phase on all sides.
-    let width = crate::units::emu_to_points(shape.size.cx);
-    let height = crate::units::emu_to_points(shape.size.cy);
-    let bounds = crate::model::common_rect(0., height, width, -height);
-    Some(vec![common::DrawingPath {
-      commands: common::drawingml_geometry::rectangle_path_commands(bounds),
-      ..Default::default()
-    }])
+  let width = crate::units::emu_to_points(shape.size.cx);
+  let height = crate::units::emu_to_points(shape.size.cy);
+  let path = if invert_preset {
+    // The slant is defined relative to the child's width. Resolve the
+    // preset before a nonuniform group transform changes the short side.
+    common::drawingml_preset_geometry::paths(preset.as_ref(), 0., 0., width, height)
+  } else if kind == 91 {
+    let handle = |index| number(&properties, index).map(|n| n as i32);
+    Some(vec![common::office_art_geometry::bent_arrow(
+      width,
+      height,
+      handle(0x0147),
+      handle(0x0148),
+    )])
   } else if matches!(kind, 0 | 19) || preset.is_none() {
     // An unsupported preset can still supply its complete OfficeArt path.
     // PowerPoint uses this for custom group children such as pyramid tiers.
     OfficeArtPathRef::from_properties(|id| properties.get(&id).map(Cow::as_ref))
       .ok()
       .flatten()
-      .and_then(|path| {
-        common::office_art_geometry::shape_paths(
-          kind,
-          path,
-          crate::units::emu_to_points(shape.size.cx),
-          crate::units::emu_to_points(shape.size.cy),
-        )
-      })
+      .and_then(|path| common::office_art_geometry::shape_paths(kind, path, width, height))
   } else {
     None
   };

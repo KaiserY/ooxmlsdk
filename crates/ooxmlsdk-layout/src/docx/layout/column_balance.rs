@@ -542,7 +542,7 @@ pub(super) fn measured_section_heights(
     );
   }
   if matches!(document.compatibility_mode, 11 | 12 | 14)
-    && section.columns.count > 2
+    && (section.columns.count > 2 || single_line_keep_chain(section))
     && root.current.footnote_reserved_height_pt == 0.0
     && document
       .sections
@@ -554,8 +554,8 @@ pub(super) fn measured_section_heights(
     // Legacy 4-column controls also admit complete measured lines. A slot
     // rounded to the default font can be just shorter than two real lines,
     // leaving one in each earlier column and overflowing the final column.
-    // Reuse the uniform source endpoints; mixed/kept/obstructed text keeps
-    // its existing balance owner, including legacy two-column relaxation.
+    // A whole keep chain that cannot fit in one balanced column also breaks
+    // at a measured row, with the extra row in the first column.
     return Some(heights);
   }
   if !matches!(document.compatibility_mode, 11 | 12 | 14)
@@ -956,6 +956,14 @@ pub(super) fn occupied_paragraph_bottom(
   {
     return None;
   }
+  // Equal columns can share a terminal paragraph's lower space through
+  // the mean frame height. At unequal widths Word instead keeps it on
+  // the last line, even when a single paragraph spans both columns.
+  let columns = &section.columns;
+  let unequal = columns.explicit_count == columns.count
+    && columns.explicit_widths_pt[..columns.count]
+      .windows(2)
+      .any(|pair| pair[0].max(DEFAULT_FONT_SIZE_PT) != pair[1].max(DEFAULT_FONT_SIZE_PT));
   let mut bottom: Option<f32> = None;
   for frame in root.frames.get(first_frame..)? {
     if frame.page_index != page_index {
@@ -993,10 +1001,10 @@ pub(super) fn occupied_paragraph_bottom(
       {
         return None;
       }
-      // Paragraph lower spacing participates in the balance measurement but
-      // does not establish an occupied line end. Native ordinary-text controls
-      // close below every real line, even when the last column is shorter.
-      let end = top + advance;
+      let mut end = top + advance;
+      if unequal && frame.block_index == Some(section.blocks.len() - 1) {
+        end += fragment.paragraph_spacing_after_pt;
+      }
       if !end.is_finite() {
         return None;
       }
@@ -1004,6 +1012,13 @@ pub(super) fn occupied_paragraph_bottom(
     }
   }
   bottom
+}
+
+fn single_line_keep_chain(section: &crate::docx::ImportedSection) -> bool {
+  section.blocks.len() > 1
+    && section.blocks[..section.blocks.len() - 1]
+      .iter()
+      .all(|block| matches!(block, Block::Paragraph(paragraph) if paragraph.format.keep_with_next))
 }
 
 fn uniform_paragraph_section_heights(
@@ -1027,7 +1042,8 @@ fn uniform_paragraph_section_heights(
     return None;
   }
   let geometry = column_geometry(flow.setup, section.columns, flow.column_page_index);
-  if geometry.widths.windows(2).any(|pair| pair[0] != pair[1]) {
+  let keep_chain = single_line_keep_chain(section);
+  if !keep_chain && geometry.widths.windows(2).any(|pair| pair[0] != pair[1]) {
     return None;
   }
   // Checkpoints retain the source section's frame range. A continuous section
@@ -1046,7 +1062,7 @@ fn uniform_paragraph_section_heights(
   if line_count < 2 {
     return None;
   }
-  let wrapped_paragraphs = section.columns.count > 2;
+  let wrapped_paragraphs = section.columns.count > 2 && !keep_chain;
   let precision =
     f64::from(f32::EPSILON) * f64::from(start_y.abs() + end_y.abs()) * (line_count + 1) as f64;
   let mut chain = SourceColumnChain {
@@ -1080,7 +1096,7 @@ fn uniform_paragraph_section_heights(
         .influences
         .iter()
         .any(|influence| influence.kind != FrameInfluenceKind::FootnoteReservation)
-      || paragraph.format.keep_with_next
+      || (paragraph.format.keep_with_next && !keep_chain)
       || paragraph_frame(paragraph).is_some()
       || paragraph.inlines.iter().any(|inline| {
         !matches!(
@@ -1098,7 +1114,7 @@ fn uniform_paragraph_section_heights(
       if line.kind != FrameFragmentKind::ParagraphLine
         || !advance.is_finite()
         || advance <= 0.0
-        || line.paragraph_spacing_after_pt != 0.0
+        || (line.paragraph_spacing_after_pt != 0.0 && !(keep_chain && line_number == line_count))
         || chain.before_line(top, index > 0)? != 0.0
         || height.is_some_and(|height: f64| (height - advance).abs() > precision)
       {
@@ -1121,6 +1137,9 @@ fn uniform_paragraph_section_heights(
       {
         return None;
       }
+    }
+    if keep_chain && line_number == line_count {
+      chain.bottom_pt += f64::from(frame.fragments.last()?.paragraph_spacing_after_pt);
     }
     if (f64::from(frame.flow_bottom_pt?) - chain.bottom_pt).abs() > precision {
       return None;
@@ -1151,7 +1170,11 @@ fn uniform_paragraph_section_heights(
     section_page_index: flow.section_page_index,
     frame_top_pt: start_y,
     layout_height_pt: layout_height,
-    frame_height_pt: frame_height,
+    frame_height_pt: if keep_chain {
+      frame_height.max((end_y - start_y) / section.columns.count as f32)
+    } else {
+      frame_height
+    },
     retained_floating_table: None,
   })
 }
@@ -1201,6 +1224,59 @@ mod tests {
       }
     }
     block
+  }
+
+  #[test]
+  fn kept_column_rows_close_at_the_tallest_native_endpoint() {
+    for (widths, count, upper, expected) in [
+      ([144.0, 144.0], 2, 0.0, 25.0),
+      ([168.0, 120.0], 2, 0.0, 28.0),
+      ([168.0, 120.0], 2, 12.0, 34.0),
+      ([144.0, 144.0], 3, 0.0, 44.0),
+      ([168.0, 120.0], 3, 0.0, 44.0),
+    ] {
+      let mut document = super::super::footnote_follow::tests::document();
+      document.compatibility_mode = 12;
+      let blocks = (0..count)
+        .map(|index| {
+          let mut block = column_test_text("Title", 22.0);
+          let Block::Paragraph(paragraph) = &mut block else {
+            unreachable!()
+          };
+          paragraph.format.line_height_rule = LineHeightRule::Exact;
+          paragraph.format.keep_with_next = true;
+          if index == 0 {
+            paragraph.starts_after_last_rendered_page_break = true;
+            paragraph.format.spacing_before_pt = upper;
+          }
+          if index + 1 == count {
+            paragraph.format.spacing_after_pt = 6.0;
+          }
+          block
+        })
+        .collect();
+      let page = document.page;
+      document.sections = vec![
+        column_test_section(page, &widths, SectionBreakKind::NextPage, blocks),
+        column_test_section(
+          page,
+          &[324.0],
+          SectionBreakKind::Continuous,
+          vec![column_test_text("After", 12.0)],
+        ),
+      ];
+      let mut root = RootFrameLayout::new(&document, &LayoutOptions::default());
+      root.format_body_frames();
+      let top = |index: usize| root.frames[index].fragments[0].flow_top_pt.unwrap();
+      assert!((top(0) - page.margin_top_pt - upper).abs() < 0.01);
+      assert_eq!(root.frames[count - 2].column_index, 0);
+      assert_eq!(root.frames[count - 1].column_index, 1);
+      assert!(
+        (top(count) - page.margin_top_pt - expected).abs() < 0.01,
+        "{widths:?} {count} {upper} {}",
+        top(count) - page.margin_top_pt
+      );
+    }
   }
 
   #[test]

@@ -63,7 +63,25 @@ impl PrismMesh {
     material: usize,
     normal: Vertex,
   ) {
-    self.material_face(vertices, uv, material, word_parallel_box_diffuse(normal));
+    // Excel adds the white vertex highlight after sampling the
+    // texture. Each corner sees a different direction to the eye.
+    let highlights = if matches!(self.specular, ChartSpecular::Flat(_))
+      && let Some(eye) = self.projection.perspective_eye()
+    {
+      vertices.map(|point| {
+        let (_, light) = office_chart_lighting(normal, ChartSpecular::at_vertex(eye, point));
+        f64::from((light * 255.0) as u8)
+      })
+    } else {
+      [0.0; 4]
+    };
+    self.material_face(
+      vertices,
+      uv,
+      material,
+      word_parallel_box_diffuse(normal),
+      highlights,
+    );
   }
 
   pub(super) fn material_face(
@@ -72,6 +90,7 @@ impl PrismMesh {
     uv: [[f64; 2]; 4],
     material: usize,
     diffuse: f32,
+    highlights: [f64; 4],
   ) {
     let points = vertices.map(|v| self.point(v));
     let texture = std::array::from_fn::<_, 4, _>(|i| {
@@ -89,6 +108,7 @@ impl PrismMesh {
         tri.map(|i| texture[i]),
         material,
         diffuse,
+        tri.map(|i| highlights[i]),
       );
     }
   }
@@ -102,13 +122,228 @@ impl PrismMesh {
 
   fn edge(&mut self, a: Vertex, b: Vertex, stroke: Option<(RgbColor, f32)>) {
     if let Some((pen, radius)) = stroke {
-      self.stroke(&[a, b], pen, radius);
+      if self.projection.camera_distance.is_some() {
+        for tri in word_parallel_lines::perspective_edge(a, b, radius) {
+          self.triangle(tri, [pen; 3]);
+        }
+      } else {
+        self.stroke(&[a, b], pen, radius);
+      }
+    }
+  }
+
+  pub(super) fn pen_path<const N: usize>(
+    &mut self,
+    points: [(f32, f32, f32); N],
+    color: RgbColor,
+    width: f32,
+    device: f32,
+  ) {
+    let p = self.projection;
+    let path = points.map(|(x, y, z)| p.model_point(x, y, z));
+    let (pen, radius) = self.edge_pen(p.unlit_pen_color(color), width, device);
+    self.stroke(&path, pen, radius);
+  }
+
+  // Both slabs extend through the side wall on the receding side.
+  fn parallel_span(&self) -> [f32; 2] {
+    let p = self.projection;
+    let gap = 2.0 * p.parallel_plane_guard();
+    let x = p.model_width * 0.5;
+    if p.depth_vector().0 >= 0.0 {
+      [-x - gap, x]
+    } else {
+      [-x, x + gap]
+    }
+  }
+
+  // An opaque floor masks the rear half of the edge tubes. Its paint and
+  // contact shadow already live in the underlying path, so only store depth.
+  fn floor_depth(&mut self) {
+    let p = self.projection;
+    let gap = 2.0 * p.parallel_plane_guard();
+    let y = p.model_height * 0.5;
+    let z = p.model_depth * 0.5;
+    let [left, right] = self.parallel_span();
+    let plane = [
+      [left, y, -z],
+      [right, y, -z],
+      [right, y, z + gap],
+      [left, y, z + gap],
+    ]
+    .map(|v| self.point(v));
+    for tri in [[0, 1, 2], [2, 3, 0]] {
+      self.scene.projected_triangle(
+        tri.map(|k| plane[k].0),
+        tri.map(|k| plane[k].1),
+        [RgbColor::default(); 3],
+        0,
+      );
+    }
+  }
+
+  pub(super) fn parallel_grid(&mut self, y: f32, color: RgbColor, projected_width: f32) {
+    let p = self.projection;
+    let path = word_parallel_lines::grid_path(p, y, false).map(|[x, y, z]| {
+      [
+        x - p.model_width * 0.5,
+        y - p.model_height * 0.5,
+        p.model_depth * 0.5 - z,
+      ]
+    });
+    self.stroke(&path, color, projected_width / (2.0 * p.scale));
+  }
+
+  pub(super) fn back_rims(&mut self, stroke: &crate::common::Stroke<'_>, device: f32) {
+    let p = self.projection;
+    let (color, radius) = self.edge_pen(chart_common_color(stroke.color), stroke.width.0, device);
+    let gap = 2.0 * p.parallel_plane_guard();
+    let y = p.model_height * 0.5;
+    let [left, right] = self.parallel_span();
+    for z in [p.model_depth * 0.5, p.model_depth * 0.5 + gap] {
+      let path = [
+        [left, -y, z],
+        [left, y, z],
+        [right, y, z],
+        [right, -y, z],
+        [left, -y, z],
+      ];
+      for edge in path.windows(2) {
+        // At equal depth the lower wall seam covers the bottom grid.
+        // The upper grid covers the rim. Keep this tie break subpixel.
+        let tie = if edge[0][1] == y && edge[1][1] == y {
+          f32::EPSILON * p.model_width
+        } else {
+          0.0
+        };
+        self.tube(edge, (color, radius), None, tie);
+      }
+    }
+  }
+
+  // Outline both faces of the floor slab. Edges along the category
+  // direction use a depth-facing pen vertex. The returning edges share
+  // the vertical pen orientation of the value grid.
+  pub(super) fn floor_rims(&mut self, plot: PlotRect, color: RgbColor, width: f32, device: f32) {
+    let p = self.projection;
+    let (pen, radius) = self.edge_pen(color, width, device);
+    let bottom = plot.top + plot.height;
+    let right = plot.left + plot.width;
+    let corners = [
+      (plot.left, 0.),
+      (plot.left, 1.),
+      (right, 1.),
+      (right, 0.),
+      (plot.left, 0.),
+    ];
+    let gap = profiles::WORD_PERSPECTIVE_MODEL_GUARD_RATIO * p.model_width;
+    let (side, back) = p.perspective_wall_edges().unwrap_or_else(|| {
+      (
+        if p.depth_vector().0 >= 0. {
+          plot.left
+        } else {
+          right
+        },
+        1.,
+      )
+    });
+    for offset in [0., gap] {
+      let path = corners.map(|(x, z)| {
+        let [mx, my, mz] = p.model_point(x, bottom, z);
+        [
+          if x == side { mx + gap.copysign(mx) } else { mx },
+          my + offset,
+          if z == back { mz + gap.copysign(mz) } else { mz },
+        ]
+      });
+      for edge in path.windows(2) {
+        let normal = (edge[0][2] == edge[1][2]).then_some([0., 0., 1.]);
+        self.tube(edge, (pen, radius), normal, 0.0);
+      }
+    }
+  }
+
+  pub(super) fn axis(
+    &mut self,
+    edge: [(f32, f32, f32); 2],
+    pen: &crate::common::Stroke<'_>,
+    device: f32,
+  ) {
+    let p = self.projection;
+    let [a, b] = edge.map(|(x, y, z)| p.model_point(x, y, z));
+    let color = chart_common_color(pen.color);
+    if p.right_angle_axes {
+      self.tube(
+        &[a, b],
+        self.edge_pen(color, pen.width.0, device),
+        None,
+        p.parallel_plane_guard(),
+      );
+    } else {
+      self.edge(
+        a,
+        b,
+        Some(self.edge_pen(p.unlit_pen_color(color), pen.width.0, device)),
+      );
+    }
+  }
+
+  pub(super) fn edge_pen(&self, color: RgbColor, width: f32, scale: f32) -> (RgbColor, f32) {
+    let p = self.projection;
+    if p.camera_distance.is_some() {
+      // Perspective prisms use a one-point minimum in chart space.
+      // Front and rear edges preserve RGB without grid material quantization.
+      (
+        color,
+        width.max(scale) * p.model_width / (2.0 * p.input.width),
+      )
+    } else {
+      (
+        p.unlit_pen_color(color),
+        p.pen_width(width, scale) / (2.0 * p.scale),
+      )
     }
   }
 
   pub(super) fn stroke(&mut self, path: &[Vertex], pen: RgbColor, radius: f32) {
-    for tri in word_parallel_lines::tube(path, radius) {
-      self.triangle(tri, [pen; 3]);
+    self.tube(path, (pen, radius), None, 0.0);
+  }
+
+  fn tube(
+    &mut self,
+    path: &[Vertex],
+    (color, radius): (RgbColor, f32),
+    normal: Option<Vertex>,
+    depth_bias: f32,
+  ) {
+    for tri in word_parallel_lines::tube_with_normal(path, radius, normal) {
+      let points = tri.map(|v| self.point(v));
+      self.scene.projected_triangle(
+        points.map(|p| p.0),
+        points.map(|p| p.1 + f64::from(depth_bias)),
+        [color; 3],
+        255,
+      );
+    }
+  }
+
+  // PowerPoint extrudes the top and bottom outlines along the value
+  // axis. The hexagons face depth on the horizontal and vertical edges
+  // and face across the plot on the returns. Markers and axes share
+  // one guard of depth priority over the floor without moving in XY.
+  fn column_outline(&mut self, a: Vertex, b: Vertex, pen: (RgbColor, f32)) {
+    let bias = self.projection.parallel_plane_guard();
+    for (bit, normal) in [
+      (1, [0.0, 0.0, 1.0]),
+      (2, [0.0, 0.0, 1.0]),
+      (4, [1.0, 0.0, 0.0]),
+    ] {
+      for i in 0..8 {
+        if i & bit == 0 {
+          let edge = [box_vertex(a, b, i), box_vertex(a, b, i | bit)];
+          self.tube(&edge, pen, Some(normal), bias);
+        }
+      }
     }
   }
 
@@ -317,12 +552,39 @@ impl PrismMesh {
     Some(())
   }
 
+  fn run_face(
+    &mut self,
+    vertices: [Vertex; 4],
+    normals: [Vertex; 2],
+    color: RgbColor,
+    eye: Option<Vertex>,
+  ) {
+    let Some(eye) = eye else {
+      self.face(vertices, normals.map(|n| self.surface_color(color, n)));
+      return;
+    };
+    // Excel computes the eight-bit highlight at the original vertices.
+    let [a, b, c, d] = vertices;
+    let [start, end] = normals;
+    let shade =
+      |point, normal| office_chart_lit_color(color, normal, ChartSpecular::at_vertex(eye, point));
+    let (ca, cb, cc, cd) = (
+      shade(a, start),
+      shade(b, end),
+      shade(c, end),
+      shade(d, start),
+    );
+    self.triangle([a, b, c], [ca, cb, cc]);
+    self.triangle([a, c, d], [ca, cc, cd]);
+  }
+
   pub(super) fn run(
     &mut self,
     run: &[[(f32, f32); 2]],
     depths: [f32; 2],
     fill: Option<RgbColor>,
     stroke: Option<(RgbColor, f32)>,
+    eye: Option<Vertex>,
   ) {
     let p = self.projection;
     let sections = run
@@ -351,7 +613,7 @@ impl PrismMesh {
         self.edge(section[3], section[2], stroke);
         if let Some(color) = fill {
           let normal = [if i == 0 { -sign } else { sign }, 0.0, 0.0];
-          self.face(*section, [self.surface_color(color, normal); 2]);
+          self.run_face(*section, [normal; 2], color, eye);
         }
       }
       let Some(next) = sections.get(i + 1) else {
@@ -361,9 +623,9 @@ impl PrismMesh {
         let j = (edge + 1) % 4;
         self.edge(section[edge], next[edge], stroke);
         if let Some(color) = fill {
-          let colors = if edge == 0 || edge == 2 {
+          let normals = if edge == 0 || edge == 2 {
             // Both broad faces retain the same material when yaw crosses 90°.
-            [self.surface_color(color, [0.0, 0.0, 1.0]); 2]
+            [[0.0, 0.0, 1.0]; 2]
           } else {
             let side = if edge == 3 { sign } else { -sign };
             let normal = |a: Vertex, b: Vertex| [side * (b[1] - a[1]), side * (b[0] - a[0])];
@@ -375,10 +637,14 @@ impl PrismMesh {
               .checked_sub(1)
               .map(|j| normal(sections[j][edge], section[edge]));
             let after = sections.get(i + 2).map(|s| normal(next[edge], s[edge]));
-            [before, after]
-              .map(|adjacent| self.surface_color(color, slope_vertex_normal(face, adjacent)))
+            [before, after].map(|adjacent| slope_vertex_normal(face, adjacent))
           };
-          self.face([section[edge], next[edge], next[j], section[j]], colors);
+          self.run_face(
+            [section[edge], next[edge], next[j], section[j]],
+            normals,
+            color,
+            eye,
+          );
         }
       }
     }
@@ -401,7 +667,7 @@ pub(super) fn boxes(
   style: &ClusteredColumnStyle,
   geometry: SeriesPlotGeometry<'_>,
   has_base_shadow: bool,
-) -> Option<(word_pie_scene::Scene, Option<word_pie_scene::Scene>)> {
+) -> Option<(PrismMesh, Option<word_pie_scene::Scene>)> {
   use crate::common::{Fill, ShapeStyleValue};
   let p = geometry.projection_3d?;
   let first = chart.series.first()?;
@@ -427,6 +693,11 @@ pub(super) fn boxes(
     ChartSpecular::None
   };
   let mut foreground = PrismMesh::new(p, specular);
+  let parallel_columns =
+    style.layout_profile == ChartLayoutProfile::PowerPoint && p.right_angle_axes;
+  if parallel_columns && opaque_parallel_floor(style, p) {
+    foreground.floor_depth();
+  }
   let mut floor = None;
   for (i, series) in chart.series.iter().enumerate() {
     let (front, back) = chart_3d_series_depth_slot(chart, i);
@@ -549,20 +820,7 @@ pub(super) fn boxes(
         {
           let width = s.width.0 * style.stroke_scale;
           let color = chart_common_color(s.color);
-          Some(if p.camera_distance.is_some() {
-            // The perspective pen has a one-point minimum in chart space.
-            // Project its physical tube with the marker. Explicit RGB edges
-            // retain their unlit color across the front and rear faces.
-            (
-              color,
-              width.max(style.stroke_scale) * p.model_width / (2.0 * p.input.width),
-            )
-          } else {
-            (
-              p.unlit_pen_color(color),
-              p.pen_width(width, style.stroke_scale) / (2.0 * p.scale),
-            )
-          })
+          Some(mesh.edge_pen(color, width, style.stroke_scale))
         }
         Some(ShapeStyleValue::Paint(_)) => return None,
         _ => None,
@@ -580,9 +838,25 @@ pub(super) fn boxes(
       } else {
         fill
       };
+      let pen = if parallel_columns && let Some(pen) = pen {
+        mesh.column_outline(
+          p.model_point(left, top, front),
+          p.model_point(right, bottom, back),
+          pen,
+        );
+        None
+      } else {
+        pen
+      };
       let section = |x| [(x, top), (x, bottom)];
-      mesh.run(&[section(left), section(right)], [front, back], fill, pen);
+      mesh.run(
+        &[section(left), section(right)],
+        [front, back],
+        fill,
+        pen,
+        None,
+      );
     }
   }
-  Some((foreground.scene, floor.map(|mesh| mesh.scene)))
+  Some((foreground, floor.map(|mesh| mesh.scene)))
 }

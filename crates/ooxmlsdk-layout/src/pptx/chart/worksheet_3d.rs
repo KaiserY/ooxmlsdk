@@ -149,7 +149,13 @@ impl ParallelColumns {
   }
 
   pub fn floor(&mut self, pen: &crate::common::Stroke<'static>) {
-    word_parallel_lines::lower_floor_outline(&mut self.items, self.camera, pen, 1., false);
+    word_parallel_lines::lower_wall_outline(
+      &mut self.items,
+      self.camera,
+      pen,
+      1.,
+      word_parallel_lines::Wall::Floor { occlude: false },
+    );
   }
 
   pub fn box_marker(

@@ -40,6 +40,7 @@ mod stroked_border;
 mod table_border_corners;
 mod table_small_gap;
 mod text_run_borders;
+mod text_run_decorations;
 mod two_lines;
 mod vertical_cell_flow;
 mod vertical_merge_follow;
@@ -76,7 +77,7 @@ use icu_segmenter::{
   GraphemeClusterSegmenter, LineSegmenter, LineSegmenterBorrowed, options::LineBreakOptions,
 };
 use image::codecs::png::PngEncoder;
-use image::{ColorType, GenericImageView, ImageEncoder};
+use image::{ColorType, ImageEncoder};
 use kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart as c;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
@@ -977,6 +978,22 @@ fn empty_text_line_height(
       text_metrics,
     );
   }
+  // An empty header line has the same mark box after a manual break
+  // as in a separate paragraph. Measure the break or the terminal mark
+  // in its own size, keeping the footer and explicit spacing rules.
+  if flow.text_segmentation == TextSegmentation::RepeatingSlot
+    && let Some(height) = word_east_asian_line_mark_height(
+      paragraph,
+      style,
+      flow.compatibility_mode,
+      flow.text_segmentation,
+      flow.horizontal_table_cell,
+      0,
+      text_metrics,
+    )
+  {
+    return height;
+  }
   let natural = wordprocessing_vertical_shape_single_line_height(
     paragraph,
     style,
@@ -1358,9 +1375,8 @@ fn word_paragraph_mark_single_line_height(
     prior_line_count,
     text_metrics,
   ) {
-    // The explicit East Asian mark owner wins over a Latin DEFAULT_CHARSET
-    // record. Native table-indent and its actual GDB marks independently
-    // distinguish these boxes; taking their maximum drifts every table.
+    // An explicit East Asian mark owns its line independently of the
+    // ordinary Latin DEFAULT_CHARSET metrics below.
     return Some(height);
   }
   if prior_line_count != 0
@@ -1394,6 +1410,26 @@ fn word_paragraph_mark_single_line_height(
 
 fn word_east_asian_paragraph_mark_single_line_height(
   paragraph: &crate::docx::Paragraph,
+  compatibility_mode: u16,
+  text_segmentation: TextSegmentation,
+  horizontal_table_cell: bool,
+  prior_line_count: usize,
+  text_metrics: &mut TextMetrics,
+) -> Option<f32> {
+  word_east_asian_line_mark_height(
+    paragraph,
+    &paragraph.base_style,
+    compatibility_mode,
+    text_segmentation,
+    horizontal_table_cell,
+    prior_line_count,
+    text_metrics,
+  )
+}
+
+fn word_east_asian_line_mark_height(
+  paragraph: &crate::docx::Paragraph,
+  mark_style: &TextStyle,
   compatibility_mode: u16,
   text_segmentation: TextSegmentation,
   horizontal_table_cell: bool,
@@ -1469,16 +1505,13 @@ fn word_east_asian_paragraph_mark_single_line_height(
   // inherited line value to remain effective when direct `w:spacing` omits it.
   if prior_line_count != 0
     || !uses_east_asian_paragraph_mark
-    // Ordinary visible body text owns its line metrics. Logical start
-    // alignment does not add an implicit Han-font strut to an Arial line.
-    // Native controls keep the following paragraph fixed when the mark's
-    // face/size or the floating frame changes; enlarging visible text does
-    // advance it. An ordinary empty body mark also owns its realized font:
-    // native start/left and four East Asian-face controls retain the same
-    // Latin charset-dependent height. Bidi/forms and the explicit numbering
-    // mark retain their independently established owners.
+    // Ordinary body text and horizontal cells use the realized line font.
+    // Word keeps the advance of both visible and empty lines when changing
+    // start to left or switching the East Asian face. Changing the Latin
+    // charset in a fresh Word process does change that advance.
     || (compatibility_mode >= 15
-      && text_segmentation == TextSegmentation::Body
+      && (text_segmentation == TextSegmentation::Body
+        || (text_segmentation == TextSegmentation::TableCell && horizontal_table_cell))
       && !paragraph.format.bidi
       && !paragraph.format.wordprocessing_shape_story
       && !paragraph.format.word_text_frame_story
@@ -1548,8 +1581,8 @@ fn word_east_asian_paragraph_mark_single_line_height(
         * WORD_LEGACY_ZH_TABLE_LINE_HEIGHT_PER_FONT_SIZE,
     );
   }
-  let metrics = text_metrics
-    .vertical_metrics_for_script(&paragraph.base_style, ooxmlsdk_fonts::TextScript::Han);
+  let metrics =
+    text_metrics.vertical_metrics_for_script(mark_style, ooxmlsdk_fonts::TextScript::Han);
   let mut line_height = metrics.line_height_pt();
   if paragraph.format.numbered_paragraph_mark_background {
     line_height *= WORD_DIRECT_PARAGRAPH_MARK_CJK_HEIGHT_SCALE;
@@ -1789,7 +1822,7 @@ fn auto_line_height_is_text_owned(paragraph: &crate::docx::Paragraph, flow: Flow
     // as body lines. A larger reference on the first line must not become
     // a minimum for every continuation line in the note's reserved height.
     && (paragraph.format.drawingml_diagram_story
-      || matches!(flow.text_segmentation, TextSegmentation::Body | TextSegmentation::Notes)
+      || flow.text_segmentation.is_body_or_notes()
       // A cell with mixed sizes or positions has the same per-line ownership. Its
       // separately retained baseline reference keeps shrinking continuation
       // boxes from changing the paragraph's source coordinate system.
@@ -2158,7 +2191,7 @@ fn include_text_content_height(
   content_height.max(line_text_extents.height_pt())
 }
 
-fn numbering_body_has_cjk_text(paragraph: &crate::docx::Paragraph) -> bool {
+fn paragraph_has_cjk_text(paragraph: &crate::docx::Paragraph) -> bool {
   paragraph.inlines.iter().any(|inline| {
     matches!(inline, InlineItem::Text(run) if run.text.chars().any(|character| {
       matches!(character.script(),
@@ -2174,7 +2207,7 @@ fn grid_numbering_uses_body_descent(paragraph: &crate::docx::Paragraph, flow: Fl
   // table/story cursors have separate baseline contracts.
   flow.text_segmentation == TextSegmentation::Body
     && document_grid_line_metrics(1.0, paragraph, flow.setup, flow.text_segmentation).is_some()
-    && !numbering_body_has_cjk_text(paragraph)
+    && !paragraph_has_cjk_text(paragraph)
 }
 
 fn include_numbering_label_height(
@@ -2685,8 +2718,19 @@ fn ltr_numbering_body_left(
     // before the stop, and Word continues immediately after the space.
     // Binary LVL ixchFollow is a separate space in the high ANSI face,
     // even when Word uses an East Asian ASCII face for the number itself.
+    // In a Western DOCX list the generated space uses Arial at the
+    // number's size, independently of the label's run font. Word emits
+    // it as its own PDF text span even for an explicit monospaced level.
     let mut suffix;
-    let style = if label_style.wordprocessing_legacy_font_measurement.is_some()
+    let style = if paragraph.format.list_label_space_suffix
+      && !label_style.wordprocessingml_complex_numbering
+      && !paragraph.format.bidi
+    {
+      suffix = label_style.clone();
+      suffix.font_family = Some(Arc::from("Arial"));
+      suffix.high_ansi_font_family.clone_from(&suffix.font_family);
+      &suffix
+    } else if label_style.wordprocessing_legacy_font_measurement.is_some()
       && label_style.high_ansi_font_family.is_some()
       && label_style.high_ansi_font_family != label_style.font_family
     {
@@ -2943,10 +2987,10 @@ fn inline_drawing_line_height_for_portion(
         .unwrap_or(text_frame.base_line_height),
     );
   }
-  if legacy_inline_object_owns_line_box(paragraph, text_frame)
-    || text_frame.picture_only_cell
-    || text_frame.single_picture_line_minimum_pt.is_some()
-  {
+  if text_frame.single_picture_line_minimum_pt.is_some() {
+    return portion_height_pt.max(text_frame.base_line_height);
+  }
+  if legacy_inline_object_owns_line_box(paragraph, text_frame) || text_frame.picture_only_cell {
     // Writer's SwTextFormatter::InsertPortion() implements
     // MS_WORD_COMP_MIN_LINE_HEIGHT_BY_FLY through compatibility mode 14 by
     // replacing both line ascent and height with the last as-character
@@ -2982,8 +3026,9 @@ fn inline_drawing_line_height_for_portion(
   let strut = inline_drawing_text_strut(paragraph, text_metrics);
   let descent =
     if use_windows_descent && matches!(text_frame.line_height_rule, LineHeightRule::Auto) {
-      // A mixed picture or chart line uses the Windows cell's descent below
-      // its shared baseline. The typographic descent can differ for Calibri.
+      // The Windows cell extends below the baseline even for a chart in a
+      // note story. At 10 pt Calibri that is 550/2048 em, not the 512/2048
+      // typographic descent. Automatic escapement preserves the base size.
       (strut.windows_line_height_pt - strut.baseline_offset_pt).max(0.0)
     } else {
       strut.descent_pt
@@ -3002,6 +3047,10 @@ fn inline_drawing_portion_line_height(
   // as a multiplier invents a proportional gap below an inline picture.
   if !matches!(text_frame.line_height_rule, LineHeightRule::Auto) {
     return object_height_pt;
+  }
+  if let Some(minimum) = text_frame.single_picture_line_minimum_pt {
+    let multiple = paragraph.format.line_height_pt.unwrap_or(1.0);
+    return object_height_pt + minimum * (multiple - 1.0).max(0.0);
   }
   let legacy_picture_only_line = legacy_inline_object_owns_line_box(paragraph, text_frame);
   if legacy_picture_only_line
@@ -3111,7 +3160,7 @@ fn inline_image_line_height(
   if metrics.explicit_baseline_gap {
     let extents = inline_image_line_extents(metrics);
     let portion_height_pt = extents.ascent_pt + extents.descent_pt;
-    if legacy_inline_object_owns_line_box(paragraph, text_frame) {
+    if inline_image_owns_line_box(metrics, paragraph, text_frame) {
       if metrics.line_box == crate::docx::InlineImageLineBox::OfficeMathExternal {
         return portion_height_pt
           + pure_office_math_auto_line_spacing(metrics, paragraph, text_frame, text_metrics);
@@ -3165,6 +3214,24 @@ fn inline_image_line_height(
   let object_ascent = (metrics.frame_height_pt - object_descent).max(0.0);
   let paragraph_descent = inline_drawing_text_strut(paragraph, text_metrics).descent_pt;
   object_ascent + object_descent.max(paragraph_descent)
+}
+
+fn inline_image_owns_line_box(
+  metrics: InlineImageMetrics,
+  paragraph: &crate::docx::Paragraph,
+  text_frame: TextFrame,
+) -> bool {
+  // A pure equation supplies its own minimum and descent even in Word
+  // 2013+ mode. With the formula held fixed, changing the paragraph mark
+  // from 8 to 16 pt leaves the following inline object's origin unchanged.
+  legacy_inline_object_owns_line_box(paragraph, text_frame)
+    || (metrics.line_box == crate::docx::InlineImageLineBox::OfficeMathExternal
+      && matches!(text_frame.line_height_rule, LineHeightRule::Auto)
+      && paragraph
+        .format
+        .line_height_pt
+        .is_none_or(|multiple| multiple >= 1.0)
+      && paragraph_has_only_office_math(paragraph))
 }
 
 fn pure_office_math_auto_line_spacing(
@@ -3494,7 +3561,9 @@ fn nonfinal_inline_object_only_line_height(
   // rule below would replace its snapped advance with the raw font height.
   let legacy_line_has_only_inline_drawing =
     flow.compatibility_mode < 15 && !line_text_extents.has_text && !object.has_office_math;
-  if object.height_pt <= LAYOUT_EPSILON_PT
+  // A horizontal VML line can occupy width with a sub-twip frame height.
+  // Its wrap advances to the next indent without a paragraph-mark line.
+  if object.height_pt <= 0.0
     || paragraph.list_label.is_some()
     || paragraph.list_label_image.is_some()
     || (!paragraph_has_only_inline_drawing && !legacy_line_has_only_inline_drawing)
@@ -3960,15 +4029,14 @@ fn inline_horizontal_rule_top(
   if matches!(text_frame.line_height_rule, LineHeightRule::Exact) {
     return line_top_pt;
   }
-  if legacy_horizontal_rule_owns_host(paragraph, flow) {
-    // Native modes12/14, mark6/10/18pt, rule0.5/2/6/12pt and
-    // baseline/super/sub controls keep the rule at its host's lower inset.
-    // The mark owns the font-height floor; its glyph ascent and signed
-    // automatic script shift do not position the horizontal-line shape.
-    let spacing_gap = legacy_horizontal_rule_auto_spacing_gap(paragraph, flow, text_metrics);
+  if auto_horizontal_rule_host(paragraph, flow) {
+    // Word 2013 mode retains the same lower inset for a standalone rule.
+    // Varying automatic spacing and the mark font moves the line below the
+    // rule, without centering the extra leading around a glyph baseline.
+    let spacing_gap = horizontal_rule_auto_spacing_gap(paragraph, flow, text_metrics);
     let host = text_frame
       .base_line_height
-      .max(legacy_nonfinal_horizontal_rule_host_line_height(rule_height_pt) + spacing_gap);
+      .max(horizontal_rule_host_line_height(rule_height_pt) + spacing_gap);
     // Native75/100/115/150% controls place positive font-owned spacing
     // after the rule. Compression moves its paint upward, even above this
     // physical line when a tall rule's host is shortened.
@@ -3991,7 +4059,7 @@ fn inline_horizontal_rule_top(
 
 const HORIZONTAL_RULE_HOST_VERTICAL_INSET_PT: f32 = 2.45;
 
-fn legacy_nonfinal_horizontal_rule_host_line_height(rule_height_pt: f32) -> f32 {
+fn horizontal_rule_host_line_height(rule_height_pt: f32) -> f32 {
   // A controlled Word fixed-layout probe varied the VML rule height
   // (1.5/3/6/12 pt), paragraph font size (8/11/16 pt), and automatic line
   // spacing (8/13.8/24 pt).  In compatibility mode 14 the next text line
@@ -4002,16 +4070,21 @@ fn legacy_nonfinal_horizontal_rule_host_line_height(rule_height_pt: f32) -> f32 
 }
 
 fn legacy_horizontal_rule_owns_host(paragraph: &crate::docx::Paragraph, flow: FlowContext) -> bool {
-  flow.compatibility_mode < 15
-    && matches!(
-      flow.text_segmentation,
-      TextSegmentation::Body | TextSegmentation::TableCell
-    )
-    && matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
+  flow.compatibility_mode < 15 && auto_horizontal_rule_host(paragraph, flow)
+}
+
+fn auto_horizontal_rule_host(paragraph: &crate::docx::Paragraph, flow: FlowContext) -> bool {
+  matches!(
+    flow.text_segmentation,
+    TextSegmentation::Body
+      | TextSegmentation::TableCell
+      | TextSegmentation::RepeatingSlot
+      | TextSegmentation::FooterSlot
+  ) && matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
     && paragraph_has_only_horizontal_rule_content(paragraph)
 }
 
-fn legacy_horizontal_rule_auto_spacing_gap(
+fn horizontal_rule_auto_spacing_gap(
   paragraph: &crate::docx::Paragraph,
   flow: FlowContext,
   text_metrics: &mut TextMetrics,
@@ -4054,8 +4127,8 @@ fn inline_horizontal_rule_line_height(
     // Reserve the host on each physical line, including a tall rule with a
     // small mark. A paragraph-wide minimum from the last rule would give
     // earlier, differently sized rules the wrong height.
-    (legacy_nonfinal_horizontal_rule_host_line_height(frame_height_pt)
-      + legacy_horizontal_rule_auto_spacing_gap(paragraph, flow, text_metrics))
+    (horizontal_rule_host_line_height(frame_height_pt)
+      + horizontal_rule_auto_spacing_gap(paragraph, flow, text_metrics))
     .max(0.0)
   } else {
     inline_drawing_line_height(frame_height_pt, paragraph, text_frame, text_metrics)
@@ -4531,26 +4604,48 @@ fn single_picture_line_minimum(
   {
     return None;
   }
-  let mut pictures = 0;
-  for inline in &paragraph.inlines {
+  // Only the last physical line shares the paragraph mark. Earlier text
+  // separated by a soft break does not give the picture a font descent.
+  // The frame is shared by all lines, so keep other inline objects out.
+  let mut has_picture = false;
+  let mut above_picture_line = false;
+  for inline in paragraph.inlines.iter().rev() {
     match inline {
       InlineItem::Image(image)
         if matches!(image.placement, crate::docx::ImagePlacement::Floating(_)) => {}
       InlineItem::Shape(shape)
         if matches!(shape.placement, crate::docx::ImagePlacement::Floating(_)) => {}
-      InlineItem::Image(image)
-        if image.line_box == crate::docx::InlineImageLineBox::CharacterLike
-          && image.inline_baseline_gap_pt.is_none() =>
+      // Word fits a lone inline WPS frame to the same mark as a picture.
+      // Cells have an independent baseline and a grid owns its own centering.
+      InlineItem::Shape(shape)
+        if !has_picture
+          && shape.wordprocessing_shape_host
+          && flow.text_segmentation == TextSegmentation::Body
+          && !flow.inside_paragraph_frame
+          && flow.setup.doc_grid_line_pitch_pt.is_none() =>
       {
-        pictures += 1
+        has_picture = true;
       }
-      InlineItem::Text(run)
-        if run.text.chars().all(|character| character == '\t')
-          || (!text_run_owns_line_height(run)
-            && run
-              .text
-              .chars()
-              .all(|character| matches!(character, ' ' | '\t'))) => {}
+      InlineItem::Image(image) if !has_picture && ordinary_inline_picture(image) => {
+        has_picture = true;
+      }
+      InlineItem::Text(_) if above_picture_line => {}
+      InlineItem::Text(run) => {
+        let mut text = run.text.as_str();
+        if has_picture
+          && flow.text_segmentation == TextSegmentation::Body
+          && let Some((_, suffix)) = text.rsplit_once('\n')
+        {
+          above_picture_line = true;
+          text = suffix;
+        }
+        if !text
+          .chars()
+          .all(|c| c == '\t' || (c == ' ' && !run.style.wordprocessingml_form_text_blank_cell))
+        {
+          return None;
+        }
+      }
       InlineItem::NoteReferenceMark(_)
       | InlineItem::PositionalTab(_)
       | InlineItem::DrawingGroupStart(_)
@@ -4573,7 +4668,7 @@ fn single_picture_line_minimum(
   // pict/object controls share the DrawingML rule in modes12/15; clipping
   // the image to a DrawingML frame does not own this line minimum. Table cells,
   // positioned OLE/Math objects and nonfinal object-only lines are separate.
-  (pictures == 1).then(|| {
+  has_picture.then(|| {
     paragraph_single_line_height(
       paragraph,
       &paragraph_base_line_style(paragraph),
@@ -5456,6 +5551,7 @@ struct WordprocessingTextEffectHost {
   diagram_view: Option<common::drawingml_3d::DiagramMemberView>,
   // Fixed wrapped WPS text clips paint while retaining its complete PDF text.
   clip_text_to_frame: bool,
+  fixed_group_text: bool,
   shape_bounds: FrameBounds,
   text_frame_bounds: FrameBounds,
   // The source path's device edges, resolved in its enclosing drawing frame
@@ -5489,6 +5585,7 @@ pub(crate) use crate::common::PdfTextSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum WordShapeEffectTransport {
+  PictureSoftEdge { far_edge_extension_pt: f32 },
   Glow { far_edge_extension_pt: f32 },
   Shadow { far_edge_extension_pt: f32 },
   Reflection { far_edge_extension_pt: f32 },
@@ -5497,7 +5594,10 @@ enum WordShapeEffectTransport {
 impl WordShapeEffectTransport {
   fn far_edge_extension_pt(self) -> f32 {
     match self {
-      Self::Glow {
+      Self::PictureSoftEdge {
+        far_edge_extension_pt,
+      }
+      | Self::Glow {
         far_edge_extension_pt,
       }
       | Self::Shadow {
@@ -5601,6 +5701,17 @@ pub(crate) struct ImageItem {
 }
 
 impl ImageItem {
+  fn resolve_effect_extent(&mut self, retain_extension: bool) {
+    let Some(transport) = self.wordprocessing_shape_effect_transport.take() else {
+      return;
+    };
+    let extension = transport.far_edge_extension_pt();
+    if extension > 0.0 && !retain_extension {
+      self.width_pt = (self.width_pt - extension).max(0.0);
+      self.height_pt = (self.height_pt - extension).max(0.0);
+    }
+  }
+
   fn paint_bitmap(bounds: common::Rect, data: Bytes, content_type: &str) -> Self {
     Self {
       x_pt: bounds.origin.x.0,
@@ -5776,9 +5887,9 @@ struct FlowContext {
   content_top_pt: f32,
   content_left_pt: f32,
   content_bottom: f32,
-  // A fixed flat WPS story retains its physical paint endpoint while flow
+  // A fixed WPS story retains its physical paint endpoint while flow
   // remains unbounded. Only the closing paragraph's final line consumes it.
-  flat_shape_story: Option<wordprocessing_line_geometry::FlatShapeStory>,
+  fixed_shape_story: Option<wordprocessing_line_geometry::FixedShapeStory>,
   body_content_bottom_pt: f32,
   // Elastic note lower space belongs to its callout line. Later lines of the
   // same paragraph must again reserve the complete note height.
@@ -5886,8 +5997,16 @@ impl TextSegmentation {
     }
   }
 
+  fn is_body_or_notes(self) -> bool {
+    matches!(self, Self::Body | Self::Notes)
+  }
+
   fn is_repeating_slot(self) -> bool {
     matches!(self, Self::RepeatingSlot | Self::FooterSlot)
+  }
+
+  fn uses_paragraph_line_metrics(self) -> bool {
+    self == Self::Body || self.is_repeating_slot()
   }
 }
 
@@ -6255,6 +6374,7 @@ struct FloatingTableBounds {
 
 #[derive(Clone, Copy, Debug)]
 struct HeaderDrawingBounds {
+  office_art: bool,
   bounds: FrameBounds,
   allow_overlap: bool,
   displaced: bool,
@@ -8372,19 +8492,23 @@ fn wordprocessing_3d_window(
   ]
 }
 
-fn wordprocessing_3d_camera_target(
-  [left, top, right, bottom]: [f32; 4],
-  pixels_per_point: f32,
-) -> Option<WordprocessingPicture3dTarget> {
+fn wordprocessing_3d_printer_edges([left, top, right, bottom]: [f32; 4]) -> [f64; 4] {
   // The camera encloses the projected model on the printer grid. The bitmap
   // tiler then rounds each of those edges on the requested device grid.
-  let dot_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-  let near = [left, top];
-  let far = [right, bottom];
+  let dot = f64::from(units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI);
+  let [x0, y0] = [left, top].map(|v| (f64::from(v) / dot).floor() * dot);
+  let [x1, y1] = [right, bottom].map(|v| (f64::from(v) / dot).ceil() * dot);
+  [x0, y0, x1, y1]
+}
+
+fn wordprocessing_3d_camera_target(
+  window: [f32; 4],
+  pixels_per_point: f32,
+) -> Option<WordprocessingPicture3dTarget> {
+  let [left, top, right, bottom] = window;
   let camera_window = common_rect(left, top, right - left, bottom - top);
-  let near = near.map(|value| (f64::from(value) / f64::from(dot_pt)).floor() * f64::from(dot_pt));
-  let far = far.map(|value| (f64::from(value) / f64::from(dot_pt)).ceil() * f64::from(dot_pt));
-  wordprocessing_3d_target_from_window(camera_window, near, far, pixels_per_point)
+  let [x0, y0, x1, y1] = wordprocessing_3d_printer_edges(window);
+  wordprocessing_3d_target_from_window(camera_window, [x0, y0], [x1, y1], pixels_per_point)
 }
 
 fn wordprocessing_3d_target_from_window(
@@ -9885,12 +10009,13 @@ fn finish_docx_drawing_effect_pass(
       }
     }
   }
-  let word_shape_soft_edge_radius = (host.wordprocessing_shape_host
+  let soft_edge_radius = ((host.wordprocessing_shape_host
+    || host.wordprocessing_picture.is_some())
     && host.static3d.is_none()
     && matches!(host.effects, Some(common::DrawingEffectSource::List { .. })))
   .then(|| common::drawingml_image_effects::standalone_soft_edge_radius(&effects))
   .flatten();
-  let word_shape_soft_edge = word_shape_soft_edge_radius.is_some();
+  let word_shape_soft_edge = host.wordprocessing_shape_host && soft_edge_radius.is_some();
   let picture_frame = host
     .static3d
     .filter(|_| host.wordprocessing_picture.is_some())
@@ -9962,7 +10087,19 @@ fn finish_docx_drawing_effect_pass(
     // Keep the unchanged page-space paint for the independent material map.
     content_bounds = union_common_rect(content_bounds, *bounds);
   }
-  if (backdrop_effects.is_some() || word_shape_soft_edge)
+  // Word expands a closed glow frame by the authored line width. The
+  // minimum visible hairline belongs to paint, after frame allocation.
+  if simple_wordprocessing_shape_glow_radius_pt.is_some()
+    && silhouette_bounds.is_some()
+    && let Some(pen) = host
+      .wordprocessing_shape_effect_pen
+      .and_then(wordprocessing_shape_page_basis_pen)
+    && let [common::DisplayItem::Path(path)] = display_items.as_mut_slice()
+    && let Some(stroke) = &mut path.stroke
+  {
+    stroke.width = common::Pt(units::emu_to_points(pen.width_emu));
+  }
+  if (backdrop_effects.is_some() || soft_edge_radius.is_some())
     && let Some(stroke_bounds) =
       common::drawingml_stroke::display_items_stroke_bounds(&display_items)
   {
@@ -9973,6 +10110,17 @@ fn finish_docx_drawing_effect_pass(
     // (ECMA-376 20.1.8.26), not the unstroked host rectangle. Inner shadows
     // retain their independently established fill-only source boundary.
     content_bounds = union_common_rect(content_bounds, stroke_bounds);
+  }
+  let shadow_caps = if simple_wordprocessing_shape_shadow_blur_radius_pt.is_some()
+    && let [common::DisplayItem::Path(path)] = display_items.as_slice()
+    && let Some(source) = host.wordprocessing_shape_effect_pen
+  {
+    common::drawingml_stroke::word_shadow_cap_bounds(path, source)
+  } else {
+    None
+  };
+  if let Some(bounds) = shadow_caps {
+    content_bounds = union_common_rect(content_bounds, bounds);
   }
   if backdrop_effects.is_some()
     && let Some(miter_bounds) = wordprocessing_rectangle_effect_miter_bounds(&display_items, host)
@@ -10173,34 +10321,77 @@ fn finish_docx_drawing_effect_pass(
       );
       Some((paint_bounds, projected_bounds))
     });
-  let wordprocessing_shape_glow_surface_bounds =
-    simple_wordprocessing_shape_glow_radius_pt.map(|radius| {
-      wordprocessing_shape_glow_bitmap_sample_bounds(
-        content_bounds,
-        radius,
-        fixed_output_base_pixels_per_point,
-        max_pixels_per_point,
-      )
-    });
-  let wordprocessing_shape_glow_base_surface_bounds = simple_wordprocessing_shape_glow_radius_pt
-    .map(|radius| {
-      let mut bounds = wordprocessing_shape_glow_bitmap_display_bounds(
-        content_bounds,
-        radius,
-        fixed_output_base_pixels_per_point,
-        fixed_output_base_pixels_per_point,
-      );
-      if max_pixels_per_point + f32::EPSILON < fixed_output_base_pixels_per_point {
-        // An active balanced-blur pre-scale consumes the untrimmed base
-        // surface. Its inset is density-owned: half a base pixel less one
-        // printer dot, not the .06pt value specific to a 200-DPI surface.
-        let printer_dot_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
-        let base_inset_pt = 0.5 / fixed_output_base_pixels_per_point - printer_dot_pt;
-        bounds.size.width.0 += base_inset_pt;
-        bounds.size.height.0 += base_inset_pt;
-      }
-      bounds
-    });
+  // A standalone glow uses the bounds of the transformed closed path.
+  let rotated_glow = host.visual_rotation_degrees.abs() > f32::EPSILON
+    && simple_wordprocessing_shape_glow_radius_pt.is_some()
+    && silhouette_bounds.is_some();
+  let physical_shape = host.wordprocessing_shape_host
+    && host.static3d.is_none()
+    && (host.visual_rotation_degrees.abs() <= f32::EPSILON || rotated_glow)
+    && !host.wordprocessing_canvas_has_background_paint
+    && matches!(host.placement, crate::docx::ImagePlacement::Floating(_))
+    && common::drawingml_image_effects::source_requirements(raster_effects)
+      == common::drawingml_image_effects::ImageEffectSourceRequirements::default();
+  let closed_shape = physical_shape
+    && display_items
+      .iter()
+      .all(|item| matches!(item, common::DisplayItem::Path(path) if path.closed));
+  // Unoutlined shapes at native density keep the base fill sampler. In
+  // particular, Word positions a uniform rectangle and rounds its extent
+  // independently. A reduced glow or an outlined caster needs the actual
+  // bitmap transform for its geometry and pen.
+  let physical_glow = simple_wordprocessing_shape_glow_radius_pt.is_some()
+    && closed_shape
+    && (rotated_glow
+      || max_pixels_per_point < fixed_output_base_pixels_per_point
+      || display_items
+        .iter()
+        .any(|item| matches!(item, common::DisplayItem::Path(path) if path.stroke.is_some())));
+  // The widened outline of a rotated shape is already in page space.
+  // Re-rounding its near edge before adding the extent can change the
+  // opposite edge by a printer dot.
+  let rotated_outline = rotated_glow && host.wordprocessing_shape_effect_pen.is_some();
+  let effect_frame = if (physical_glow && !rotated_outline)
+    || (host.wordprocessing_picture.is_some()
+      && (soft_edge_radius.is_some() || simple_wordprocessing_shape_glow_radius_pt.is_some()))
+  {
+    wordprocessing_drawing_effect_frame(content_bounds)
+  } else {
+    content_bounds
+  };
+  let glow_frame_radius = simple_wordprocessing_shape_glow_radius_pt.map(|radius| {
+    if rotated_glow && physical_glow {
+      wordprocessing_rotated_glow_frame_radius(radius, host.visual_rotation_degrees)
+    } else {
+      radius
+    }
+  });
+  let wordprocessing_shape_glow_surface_bounds = glow_frame_radius.map(|radius| {
+    wordprocessing_shape_glow_bitmap_sample_bounds(
+      effect_frame,
+      radius,
+      fixed_output_base_pixels_per_point,
+      max_pixels_per_point,
+    )
+  });
+  let wordprocessing_shape_glow_base_surface_bounds = glow_frame_radius.map(|radius| {
+    let mut bounds = wordprocessing_shape_glow_bitmap_display_bounds(
+      effect_frame,
+      radius,
+      fixed_output_base_pixels_per_point,
+      fixed_output_base_pixels_per_point,
+    );
+    if max_pixels_per_point + f32::EPSILON < fixed_output_base_pixels_per_point {
+      // An active balanced-blur pre-scale consumes the untrimmed base
+      // surface. Its inset is density-owned: half a base pixel less one
+      // printer dot, not the .06pt value specific to a 200-DPI surface.
+      let printer_dot_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+      let base_inset_pt = 0.5 / fixed_output_base_pixels_per_point - printer_dot_pt;
+      bounds.size.width.0 += base_inset_pt;
+      bounds.size.height.0 += base_inset_pt;
+    }
+    bounds
+  });
   let wordprocessing_shape_shadow_sample_bounds = simple_wordprocessing_shape_shadow_blur_radius_pt
     .filter(|radius| *radius > f32::EPSILON)
     .zip(backdrop_output_bounds)
@@ -10253,24 +10444,23 @@ fn finish_docx_drawing_effect_pass(
     });
   let wordprocessing_shape_effect_raster_bounds =
     wordprocessing_shape_glow_surface_bounds.or(wordprocessing_shape_shadow_sample_bounds);
-  let wordprocessing_shape_glow_display_bounds =
-    simple_wordprocessing_shape_glow_radius_pt.map(|radius| {
-      let bounds = wordprocessing_shape_glow_bitmap_display_bounds(
-        content_bounds,
-        radius,
-        fixed_output_base_pixels_per_point,
+  let wordprocessing_shape_glow_display_bounds = glow_frame_radius.map(|radius| {
+    let bounds = wordprocessing_shape_glow_bitmap_display_bounds(
+      effect_frame,
+      radius,
+      fixed_output_base_pixels_per_point,
+      max_pixels_per_point,
+    );
+    if picture_host || matches!(host.placement, crate::docx::ImagePlacement::Floating(_)) {
+      wordprocessing_shape_shadow_bitmap_display_bounds(
+        bounds,
         max_pixels_per_point,
-      );
-      if picture_host || matches!(host.placement, crate::docx::ImagePlacement::Floating(_)) {
-        wordprocessing_shape_shadow_bitmap_display_bounds(
-          bounds,
-          max_pixels_per_point,
-          host.wordprocessing_canvas_has_background_paint,
-        )
-      } else {
-        bounds
-      }
-    });
+        host.wordprocessing_canvas_has_background_paint,
+      )
+    } else {
+      bounds
+    }
+  });
   let wordprocessing_shape_effect_display_bounds =
     wordprocessing_shape_glow_display_bounds.or(wordprocessing_shape_shadow_display_bounds);
   let wordprocessing_shape_effect_base_surface_bounds =
@@ -10498,8 +10688,8 @@ fn finish_docx_drawing_effect_pass(
   } else {
     common::drawingml_shape_raster::fixed_output_effect_raster_grid
   };
-  let soft_edge_bounds = word_shape_soft_edge
-    .then(|| wordprocessing_shape_soft_edge_bitmap_bounds(content_bounds))
+  let soft_edge_bounds = soft_edge_radius
+    .map(|_| wordprocessing_soft_edge_bitmap_bounds(effect_frame))
     .filter(|bounds| effect_raster_grid(*bounds, max_pixels_per_point).1 == max_pixels_per_point);
   let wordprocessing_shape_reflection_surface = wordprocessing_shape_reflection_blur_radius_pt
     .zip(backdrop_output_bounds)
@@ -10605,30 +10795,41 @@ fn finish_docx_drawing_effect_pass(
       },
     )
   });
+  // The sampled pen and its primitive share the same allocation. Only
+  // a cropped shadow has a larger working surface than this target.
+  let physical_dimensions = |display: common::Rect| {
+    if soft_edge_bounds.is_some() || physical_glow {
+      let extent = [display.size.width.0, display.size.height.0];
+      if physical_glow {
+        wordprocessing_shape_glow_dimensions(
+          extent,
+          fixed_output_base_pixels_per_point,
+          pixels_per_point,
+        )
+      } else {
+        extent.map(|pt| (pt * pixels_per_point).round().max(1.0) as u32)
+      }
+    } else if let Some(surface) = wordprocessing_shape_shadow_work_surface {
+      [surface.crop_width_px, surface.crop_height_px]
+    } else {
+      [
+        raster_allocation_bounds.size.width.0,
+        raster_allocation_bounds.size.height.0,
+      ]
+      .map(|extent| {
+        common::drawingml_shape_raster::inclusive_far_edge_raster_pixel_extent(
+          extent,
+          pixels_per_point,
+        )
+      })
+    }
+  };
   let physical_shape_pen = host
     .wordprocessing_shape_effect_pen
-    .filter(|_| host.visual_rotation_degrees.abs() <= f32::EPSILON)
+    .filter(|_| host.visual_rotation_degrees.abs() <= f32::EPSILON || physical_glow)
     .and_then(|source| {
       let display = wordprocessing_shape_effect_display_bounds.or(soft_edge_bounds)?;
-      let dimensions = if soft_edge_bounds.is_some() {
-        [
-          (display.size.width.0 * pixels_per_point).round().max(1.0) as u32,
-          (display.size.height.0 * pixels_per_point).round().max(1.0) as u32,
-        ]
-      } else if let Some(surface) = wordprocessing_shape_shadow_work_surface {
-        [surface.crop_width_px, surface.crop_height_px]
-      } else {
-        [
-          raster_allocation_bounds.size.width.0,
-          raster_allocation_bounds.size.height.0,
-        ]
-        .map(|extent| {
-          common::drawingml_shape_raster::inclusive_far_edge_raster_pixel_extent(
-            extent,
-            pixels_per_point,
-          )
-        })
-      };
+      let dimensions = physical_dimensions(display);
       let source = wordprocessing_shape_page_basis_pen(source)?;
       let width = wordprocessing_shape_physical_effect_pen_width(
         &source,
@@ -10678,16 +10879,7 @@ fn finish_docx_drawing_effect_pass(
             f64::from(display.size.width.0),
             f64::from(display.size.height.0),
           ],
-          [
-            common::drawingml_shape_raster::inclusive_far_edge_raster_pixel_extent(
-              raster_allocation_bounds.size.width.0,
-              pixels_per_point,
-            ),
-            common::drawingml_shape_raster::inclusive_far_edge_raster_pixel_extent(
-              raster_allocation_bounds.size.height.0,
-              pixels_per_point,
-            ),
-          ],
+          physical_dimensions(display),
         )
       } else {
         None
@@ -10700,7 +10892,7 @@ fn finish_docx_drawing_effect_pass(
   {
     for item in &mut display_items {
       if let common::DisplayItem::Path(path) = item
-        && path.closed
+        && (path.closed || shadow_caps.is_some())
         && let Some(stroke) = &mut path.stroke
         && (physical_shape_pen.is_some() || stroke.preset_dash.is_some() || stroke.dash.is_some())
       {
@@ -10720,63 +10912,105 @@ fn finish_docx_drawing_effect_pass(
       }
     }
   }
-  let physical_source_mapping = (host.wordprocessing_shape_host
-    && host.static3d.is_none()
-    && host.visual_rotation_degrees.abs() <= f32::EPSILON
-    && !host.wordprocessing_canvas_has_background_paint
-    && matches!(host.placement, crate::docx::ImagePlacement::Floating(_))
-    && display_items
-      .iter()
-      .all(|item| matches!(item, common::DisplayItem::Path(path) if path.closed))
-    && common::drawingml_image_effects::source_requirements(raster_effects)
-      == common::drawingml_image_effects::ImageEffectSourceRequirements::default())
-  .then(|| {
-    let display = wordprocessing_shape_shadow_display_bounds.or(soft_edge_bounds)?;
-    let (working, target) = if let Some(surface) = wordprocessing_shape_shadow_work_surface {
-      (
-        [surface.work_width_px, surface.work_height_px],
-        common::drawingml_image_effects::EffectBitmapTarget {
-          left_px: surface.crop_left_px,
-          top_px: surface.crop_top_px,
-          width_px: surface.crop_width_px,
-          height_px: surface.crop_height_px,
-        },
-      )
-    } else {
-      let width_px = (display.size.width.0 * pixels_per_point).round().max(1.0) as u32;
-      let height_px = (display.size.height.0 * pixels_per_point).round().max(1.0) as u32;
-      (
-        [width_px, height_px],
-        common::drawingml_image_effects::EffectBitmapTarget {
-          left_px: 0,
-          top_px: 0,
-          width_px,
-          height_px,
-        },
+  if shadow_caps.is_some()
+    && let [common::DisplayItem::Path(path)] = display_items.as_mut_slice()
+  {
+    common::drawingml_stroke::realize_flat_arrow(path);
+  }
+  let picture_soft_edge = soft_edge_bounds.is_some() && host.wordprocessing_picture.is_some();
+  let physical_source_mapping =
+    (picture_soft_edge || closed_shape || (physical_shape && compound_shadow_surface.is_some()))
+      .then(|| {
+        if let Some(surface) = compound_shadow_surface {
+          // A translated shadow samples the primitive at its destination. A
+          // fractional post-blur translation would filter the same edge twice.
+          let mut display = wordprocessing_shape_shadow_bitmap_display_bounds(
+            surface.sample_bounds,
+            pixels_per_point,
+            host.wordprocessing_canvas_has_background_paint,
+          );
+          let pt_per_px = units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH;
+          display.origin.x.0 -= surface.offset_px.0 * pt_per_px;
+          display.origin.y.0 -= surface.offset_px.1 * pt_per_px;
+          return wordprocessing_shape_physical_effect_mapping(
+            display,
+            surface.allocation,
+            surface.target,
+          );
+        }
+        let display = if physical_glow {
+          wordprocessing_shape_glow_display_bounds?
+        } else {
+          wordprocessing_shape_shadow_display_bounds.or(soft_edge_bounds)?
+        };
+        let (working, target) = if let Some(surface) = wordprocessing_shape_shadow_work_surface {
+          (
+            [surface.work_width_px, surface.work_height_px],
+            common::drawingml_image_effects::EffectBitmapTarget {
+              left_px: surface.crop_left_px,
+              top_px: surface.crop_top_px,
+              width_px: surface.crop_width_px,
+              height_px: surface.crop_height_px,
+            },
+          )
+        } else {
+          let [width_px, height_px] = physical_dimensions(display);
+          (
+            [width_px, height_px],
+            common::drawingml_image_effects::EffectBitmapTarget {
+              left_px: 0,
+              top_px: 0,
+              width_px,
+              height_px,
+            },
+          )
+        };
+        wordprocessing_shape_physical_effect_mapping(display, working, target)
+      })
+      .flatten();
+  let mut effect_mask = None;
+  let mut local_glow_outset = false;
+  let raster = if let Some(mapping) = physical_source_mapping {
+    use common::drawingml_shape_raster::{
+      RasterPrimitiveAntialiasing, rasterize_vector_items_at_mapping,
+    };
+    // Native pen callbacks and the primitive use the completed physical
+    // matrix. A glow samples point coverage before alpha outset. A shadow
+    // or a soft edge also needs independent antialiased paint.
+    let mask = || {
+      rasterize_vector_items_at_mapping(
+        &display_items,
+        mapping,
+        RasterPrimitiveAntialiasing::ExactAliasedFill,
       )
     };
-    wordprocessing_shape_physical_effect_mapping(display, working, target)
-  })
-  .flatten();
-  let mut soft_edge_source = None;
-  let raster = if let Some(mapping) = physical_source_mapping {
-    // Native pen callbacks expose this same completed physical matrix for
-    // the primitive itself. Rasterizing at nominal base DPI and resampling
-    // afterwards broadens shadow edges and changes soft-edge coverage.
-    let paint = common::drawingml_shape_raster::rasterize_vector_items_at_mapping(
-      &display_items,
-      mapping,
-      common::drawingml_shape_raster::RasterPrimitiveAntialiasing::PerPrimitive,
-    );
+    let paint = if picture_soft_edge {
+      common::drawingml_shape_raster::rasterize_picture_at_mapping(
+        &display_items,
+        mapping,
+        RasterPrimitiveAntialiasing::PerPrimitive,
+      )
+    } else if physical_glow && let Some(radius) = simple_wordprocessing_shape_glow_radius_pt {
+      common::drawingml_shape_raster::rasterize_word_glow_source(
+        &display_items,
+        mapping,
+        host.visual_rotation_degrees,
+        radius,
+      )
+      .map(|source| {
+        local_glow_outset = source.local_outset;
+        source.image
+      })
+    } else {
+      rasterize_vector_items_at_mapping(
+        &display_items,
+        mapping,
+        RasterPrimitiveAntialiasing::PerPrimitive,
+      )
+    };
     paint.and_then(|image| {
-      if word_shape_soft_edge {
-        soft_edge_source = Some(
-          common::drawingml_shape_raster::rasterize_vector_items_at_mapping(
-            &display_items,
-            mapping,
-            common::drawingml_shape_raster::RasterPrimitiveAntialiasing::ExactAliasedFill,
-          )?,
-        );
+      if compound_shadow_surface.is_some() || word_shape_soft_edge {
+        effect_mask = Some(mask()?);
       }
       Some(common::drawingml_shape_raster::DrawingRaster {
         image,
@@ -11507,8 +11741,17 @@ fn finish_docx_drawing_effect_pass(
   if let Some(mut backdrop) = projected_backdrop {
     common::drawingml_image_effects::composite_source_over(&mut backdrop, &raster.image);
     raster.image = backdrop;
-  } else if let Some((source, radius)) = soft_edge_source.as_ref().zip(word_shape_soft_edge_radius)
+  } else if picture_soft_edge
+    && let Some((mapping, radius)) = physical_source_mapping.zip(soft_edge_radius)
   {
+    common::drawingml_shape_raster::apply_word_picture_soft_edge(
+      &mut raster.image,
+      &display_items,
+      mapping,
+      radius * units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH,
+      raster.pixels_per_point,
+    );
+  } else if let Some((source, radius)) = effect_mask.as_ref().zip(soft_edge_radius) {
     if common::drawingml_image_effects::apply_vector_soft_edge_on_raster(
       &mut raster.image,
       source,
@@ -11521,6 +11764,17 @@ fn finish_docx_drawing_effect_pass(
     }
   } else if !raster_effects.effects.is_empty() {
     let mut scaled_effects = raster_effects.clone();
+    if local_glow_outset
+      && let [common::drawingml_image_effects::ImageEffect::Glow { spread_ratio, .. }] =
+        scaled_effects.effects.as_mut_slice()
+    {
+      // The local surface already supplied the spread. Threshold its
+      // resampled alpha and keep the Gaussian on the page-space axes.
+      *spread_ratio = 0.0;
+    }
+    if compound_shadow_surface.is_some() && effect_mask.is_some() {
+      common::drawingml_image_effects::bind_word_shape_shadow_caster(&mut scaled_effects);
+    }
     common::drawingml_image_effects::scale_container_pixel_lengths(
       &mut scaled_effects,
       raster.pixels_per_point / (96.0 / 72.0),
@@ -11551,22 +11805,29 @@ fn finish_docx_drawing_effect_pass(
       line: raster.line_image.as_ref(),
       fill_line: raster.fill_line_image.as_ref(),
       children: raster.children_image.as_ref(),
-      effect_mask: None,
+      effect_mask: effect_mask.as_ref(),
       reflection_paint: None,
       bounds: Default::default(),
     };
     if let Some(surface_bounds) = wordprocessing_shape_glow_surface_bounds {
-      let effect_surface_scale = common::drawingml_image_effects::AlphaOutsetSurfaceScale {
-        x: wordprocessing_shape_glow_effect_surface_axis_scale(
-          raster.image.width(),
-          surface_bounds.size.width.0,
-          raster.pixels_per_point,
-        ),
-        y: wordprocessing_shape_glow_effect_surface_axis_scale(
-          raster.image.height(),
-          surface_bounds.size.height.0,
-          raster.pixels_per_point,
-        ),
+      let effect_surface_scale = if physical_glow && let Some(mapping) = physical_source_mapping {
+        common::drawingml_image_effects::AlphaOutsetSurfaceScale {
+          x: mapping.scale_x / raster.pixels_per_point,
+          y: mapping.scale_y / raster.pixels_per_point,
+        }
+      } else {
+        common::drawingml_image_effects::AlphaOutsetSurfaceScale {
+          x: wordprocessing_shape_glow_effect_surface_axis_scale(
+            raster.image.width(),
+            surface_bounds.size.width.0,
+            raster.pixels_per_point,
+          ),
+          y: wordprocessing_shape_glow_effect_surface_axis_scale(
+            raster.image.height(),
+            surface_bounds.size.height.0,
+            raster.pixels_per_point,
+          ),
+        }
       };
       common::drawingml_image_effects::apply_container_to_padded_image_with_sources_and_alpha_outset_scale(
         &mut raster.image,
@@ -11854,7 +12115,7 @@ fn finish_docx_drawing_effect_pass(
         WORD_SHAPE_GLOW_BITMAP_CONTENT_TYPE
       } else if preassociated_wordprocessing_shape_shadow {
         WORD_SHAPE_SHADOW_BITMAP_CONTENT_TYPE
-      } else if word_shape_soft_edge {
+      } else if word_shape_soft_edge || picture_soft_edge {
         WORD_SHAPE_SOFT_EDGE_BITMAP_CONTENT_TYPE
       } else {
         "image/png"
@@ -11907,7 +12168,11 @@ fn finish_docx_drawing_effect_pass(
         })
     },
     pending_picture_3d: None,
-    wordprocessing_shape_effect_transport: if (preblended_wordprocessing_shape_glow
+    wordprocessing_shape_effect_transport: if picture_soft_edge {
+      Some(WordShapeEffectTransport::PictureSoftEdge {
+        far_edge_extension_pt: wordprocessing_shape_shadow_far_edge_extension_pt(pixels_per_point),
+      })
+    } else if (preblended_wordprocessing_shape_glow
       || preassociated_wordprocessing_shape_shadow
       || compound_shadow_display_bounds.is_some()
       || wordprocessing_shape_reflection_display_bounds.is_some())
@@ -11934,6 +12199,13 @@ fn finish_docx_drawing_effect_pass(
     },
   });
   if backdrop_effects.is_some() {
+    // Word emits the shaft and its open cap as one filled outline.
+    // The shadow sampled a separate pen on its own bitmap grid above.
+    if shadow_caps.is_some()
+      && let [PageItem::Path(path)] = &mut items[content_start..]
+    {
+      common::drawingml_stroke::realize_flat_arrow(path);
+    }
     let mut group_items = Vec::with_capacity(items.len() - content_start + 1);
     group_items.push(effect_item);
     group_items.extend(items.drain(content_start..));
@@ -12773,7 +13045,31 @@ fn simple_glow_radius_pt(
   Some(*radius_px * units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH)
 }
 
-fn wordprocessing_shape_soft_edge_bitmap_bounds(paint: common::Rect) -> common::Rect {
+fn wordprocessing_drawing_effect_frame(paint: common::Rect) -> common::Rect {
+  // Word preserves the drawing offset in 1/4096 pt layout units before
+  // adding its extent. Moving the origin and growing the width by the
+  // same twip can therefore resolve a half-dot right edge differently.
+  fn axis(start: f32, length: f32, vertical: bool) -> (f32, f32) {
+    let units = WORD_FIXED_OUTPUT_REFERENCE_UNITS_PER_POINT;
+    let start = (f64::from(start) * units).round() / units;
+    let end = start + wordprocessing_table_device::authored_points(length);
+    let dot = f64::from(units::POINTS_PER_INCH) / f64::from(units::OFFICE_FIXED_OUTPUT_DPI);
+    let near = (start / dot).round();
+    // An exact half dot belongs to the lower horizontal edge and the
+    // upper vertical edge. Keep the preceding reference phase in f64.
+    let far = if vertical {
+      (end / dot + 0.5).floor()
+    } else {
+      (end / dot - 0.5).ceil()
+    };
+    ((near * dot) as f32, ((far - near).max(1.0) * dot) as f32)
+  }
+  let (x, width) = axis(paint.origin.x.0, paint.size.width.0, false);
+  let (y, height) = axis(paint.origin.y.0, paint.size.height.0, true);
+  common_rect(x, y, width, height)
+}
+
+fn wordprocessing_soft_edge_bitmap_bounds(paint: common::Rect) -> common::Rect {
   // Native ellipse/rectangle, 0/2/4pt outline and 5/10pt inset controls
   // retain one printer dot around the complete painted source. The effect
   // shrinks alpha, not its output frame. Screen/Print phase controls round
@@ -12819,6 +13115,25 @@ fn wordprocessing_glow_display_radius_pt(glow_radius_pt: f32) -> f32 {
     radius_position.ceil()
   };
   radius_steps * radius_quantum_pt
+}
+
+fn wordprocessing_rotated_glow_frame_radius(radius_pt: f32, degrees: f32) -> f32 {
+  // Word measures the transformed EMU basis before expanding the frame.
+  // Even a one-ulp difference at an exact pair of printer dots can change
+  // the ceiling. The filter itself keeps the unrounded authored radius.
+  let angle = f64::from(degrees).rem_euclid(360.0) * std::f64::consts::PI / 180.0;
+  let (sin, cos) = angle.sin_cos();
+  // Windows gives both axes of the principal diagonal the same magnitude.
+  let sin = if angle.abs() == std::f64::consts::FRAC_PI_4 {
+    cos.copysign(sin)
+  } else {
+    sin
+  };
+  let scale = f64::from(units::OFFICE_FIXED_OUTPUT_DPI) / ooxmlsdk::units::EMUS_PER_INCH as f64;
+  let (x, y) = (cos * scale, sin * scale);
+  let radius_emu = (f64::from(radius_pt) * ooxmlsdk::units::EMUS_PER_POINT as f64).round();
+  let pairs = (radius_emu * (x * x + y * y).sqrt() * 0.5).ceil();
+  pairs as f32 * (2.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI)
 }
 
 fn wordprocessing_shadow_display_blur_radius_pt(radius_pt: f32) -> f32 {
@@ -12903,6 +13218,23 @@ fn wordprocessing_group_glow_bitmap_display_bounds(
   common_rect(left, top, right - left, bottom - top)
 }
 
+fn wordprocessing_shape_glow_dimensions(
+  extent_pt: [f32; 2],
+  base_pixels_per_point: f32,
+  pixels_per_point: f32,
+) -> [u32; 2] {
+  // Word scales the integer printer extent before converting to output
+  // pixels. The primitive and its pen still span the full physical frame.
+  let divisor = (base_pixels_per_point / pixels_per_point).round().max(1.0);
+  let dots_per_pt = units::OFFICE_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH;
+  extent_pt.map(|extent| {
+    let dots = (extent * dots_per_pt).round();
+    ((dots / divisor).round() * base_pixels_per_point / dots_per_pt)
+      .round()
+      .max(1.0) as u32
+  })
+}
+
 fn wordprocessing_shape_glow_bitmap_display_bounds(
   content_bounds: common::Rect,
   glow_radius_pt: f32,
@@ -12917,26 +13249,28 @@ fn wordprocessing_shape_glow_bitmap_display_bounds(
   }
 
   fn quantize_source_edge(value_pt: f32, edge: SourceEdge) -> f32 {
-    let dot_position = f64::from(value_pt) * f64::from(units::OFFICE_FIXED_OUTPUT_DPI)
-      / f64::from(units::POINTS_PER_INCH);
+    let position = f64::from(value_pt);
+    let units_per_pt = WORD_FIXED_OUTPUT_REFERENCE_UNITS_PER_POINT;
+    let dots_per_pt = f64::from(units::OFFICE_FIXED_OUTPUT_DPI) / f64::from(units::POINTS_PER_INCH);
+    if matches!(edge, SourceEdge::Minimum) {
+      // The near edge carries Word's 1/4096 pt layout position into the
+      // printer transform. Shifting a shape by five dots leaves a half-dot
+      // tie in page coordinates, yet cycles through five reference phases.
+      let reference = (position * units_per_pt).round();
+      return ((reference * dots_per_pt / units_per_pt).round() / dots_per_pt) as f32;
+    }
+    // The independently authored extent retains its directional rounding
+    // at an exact half dot. Width and height sweeps give opposite ties.
+    let dot_position = position * dots_per_pt;
     let lower_dot = dot_position.floor();
     let half_distance = (dot_position - lower_dot - 0.5).abs();
     let half_tolerance = f64::from(f32::EPSILON) * dot_position.abs().max(1.0) * 8.0;
     let dots = if half_distance <= half_tolerance {
-      // The standalone-WPS horizontal/vertical position and extent matrices
-      // exercise exact half-dot edges independently. Minimum edges and the
-      // downward vertical maximum select the next dot; the horizontal far
-      // edge selects the preceding dot. Keep the axis ownership explicit:
-      // collapsing it into one generic rectangle rounding rule falsifies the
-      // -5-height and +5-horizontal controls in opposite directions.
-      match edge {
-        SourceEdge::Minimum | SourceEdge::MaximumVertical => lower_dot + 1.0,
-        SourceEdge::MaximumHorizontal => lower_dot,
-      }
+      lower_dot + f64::from(matches!(edge, SourceEdge::MaximumVertical))
     } else {
       dot_position.round()
     };
-    (dots * f64::from(units::POINTS_PER_INCH) / f64::from(units::OFFICE_FIXED_OUTPUT_DPI)) as f32
+    (dots / dots_per_pt) as f32
   }
 
   let printer_dot_pt = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
@@ -13027,6 +13361,8 @@ fn wordprocessing_shape_shadow_far_edge_extension_pt(effect_pixels_per_point: f3
 
 #[derive(Clone, Copy, Debug)]
 struct WordprocessingShapeCompoundShadowSurface {
+  offset_px: (f32, f32),
+  allocation: [u32; 2],
   sample_bounds: common::Rect,
   working_bounds: common::Rect,
   target: common::drawingml_image_effects::EffectBitmapTarget,
@@ -13048,7 +13384,8 @@ fn wordprocessing_shape_compound_shadow_surface(
   {
     return None;
   }
-  let (source, radius) = image_effects::word_shape_shadow_of_glow_source_and_blur_radius(effects)?;
+  let (source, shadow) = image_effects::word_shape_shadow_of_glow(effects)?;
+  let radius = shadow.blur_radius_px;
   let radius_pt = radius * units::POINTS_PER_INCH / units::CSS_PIXELS_PER_INCH;
   let [
     image_effects::ImageEffect::Glow { radius_px, .. },
@@ -13131,6 +13468,8 @@ fn wordprocessing_shape_compound_shadow_surface(
     ),
   };
   Some(WordprocessingShapeCompoundShadowSurface {
+    offset_px: (shadow.offset_x_px, shadow.offset_y_px),
+    allocation: [allocation_width, allocation_height],
     sample_bounds,
     working_bounds,
     target,
@@ -13590,7 +13929,7 @@ fn vml_resized_round_rectangle_commands(
     return None;
   };
   if !placement.relative_width_pct.is_some_and(|pct| pct > 0.0)
-    && !placement.relative_height_pct.is_some_and(|pct| pct > 0.0)
+    && placement.relative_height_pct.is_none_or(|pct| pct <= 0.0)
   {
     return None;
   }
@@ -13713,7 +14052,11 @@ fn inline_shape_tiled_texture_rect(
   fill: &InlineShapeImageFill,
   bounds: common::Rect,
 ) -> Option<PageItem> {
-  let InlineShapeImageFillMode::DrawingMlTile(tile) = &fill.mode else {
+  let InlineShapeImageFillMode::DrawingMlTile {
+    tile,
+    natural_size_pt: Some(natural),
+  } = &fill.mode
+  else {
     return None;
   };
   if !shape.wordprocessing_shape_host
@@ -13785,7 +14128,7 @@ fn inline_shape_tiled_texture_rect(
     (c.x.0 - a.x.0).abs(),
     (c.y.0 - a.y.0).abs(),
   );
-  let natural = common::drawingml_image_tile::natural_size_pt(fill.data.as_ref())?;
+  let natural = *natural;
   let width = natural.0 * scale_x;
   let height = natural.1 * scale_y;
   let first = common::drawingml_image_tile::placements((x, y, w, h), natural, tile, fill.crop, 1)
@@ -13888,9 +14231,7 @@ fn inline_shape_fill_image_items(
       pending_picture_3d: None,
       wordprocessing_shape_effect_transport: None,
     };
-  let dimensions = image::load_from_memory(fill.data.as_ref())
-    .ok()
-    .map(|image| image.dimensions());
+  let dimensions = || common::drawingml_image_tile::raster_dimensions(&fill.data);
   match &fill.mode {
     InlineShapeImageFillMode::Stretch => {
       vec![make_item(x_pt, y_pt, width_pt, height_pt, fill.crop)]
@@ -13944,7 +14285,7 @@ fn inline_shape_fill_image_items(
       )]
     }
     InlineShapeImageFillMode::Contain => {
-      let Some((pixel_width, pixel_height)) = dimensions else {
+      let Some((pixel_width, pixel_height)) = dimensions() else {
         return vec![make_item(x_pt, y_pt, width_pt, height_pt, fill.crop)];
       };
       let image_aspect = pixel_width as f32 / pixel_height.max(1) as f32;
@@ -13963,7 +14304,7 @@ fn inline_shape_fill_image_items(
       )]
     }
     InlineShapeImageFillMode::Cover => {
-      let Some((pixel_width, pixel_height)) = dimensions else {
+      let Some((pixel_width, pixel_height)) = dimensions() else {
         return vec![make_item(x_pt, y_pt, width_pt, height_pt, fill.crop)];
       };
       let image_aspect = pixel_width as f32 / pixel_height.max(1) as f32;
@@ -13985,22 +14326,11 @@ fn inline_shape_fill_image_items(
       };
       vec![make_item(x_pt, y_pt, width_pt, height_pt, crop)]
     }
-    InlineShapeImageFillMode::DrawingMlTile(tile) => {
-      // The brush's physical period follows the JPEG's JFIF density. Word's
-      // 75/96/150-DPI controls keep decoded pixels fixed and independently
-      // scale a:tile: 128px at75DPI occupies122.88pt before sx/sy. Share the
-      // existing VML/PPTX parser and reuse the already decoded dimensions.
-      let (horizontal_dpi, vertical_dpi) =
-        common::drawingml_image_tile::jpeg_density_dpi(fill.data.as_ref())
-          .unwrap_or((units::CSS_PIXELS_PER_INCH, units::CSS_PIXELS_PER_INCH));
-      let natural_size = dimensions
-        .map(|(width, height)| {
-          (
-            width as f32 * units::POINTS_PER_INCH / horizontal_dpi,
-            height as f32 * units::POINTS_PER_INCH / vertical_dpi,
-          )
-        })
-        .unwrap_or((width_pt, height_pt));
+    InlineShapeImageFillMode::DrawingMlTile {
+      tile,
+      natural_size_pt,
+    } => {
+      let natural_size = natural_size_pt.unwrap_or((width_pt, height_pt));
       common::drawingml_image_tile::placements(
         (x_pt, y_pt, width_pt, height_pt),
         natural_size,
@@ -17959,9 +18289,9 @@ fn materialize_legacy_wordprocessing_text_effects_in_items(
   items: &mut Vec<PageItem>,
   text_metrics: &mut TextMetrics,
 ) -> PageItemExpansion {
-  let source_items = std::mem::take(items);
+  let mut source_items = std::mem::take(items).into_iter();
   let mut boundaries = Vec::with_capacity(source_items.len() + 1);
-  for item in source_items {
+  while let Some(item) = source_items.next() {
     boundaries.push(items.len());
     let source = match item {
       PageItem::SequenceCounter(_) => {
@@ -18025,10 +18355,11 @@ fn materialize_legacy_wordprocessing_text_effects_in_items(
         continue;
       }
     };
-    if source.text.trim().is_empty()
-      || (source.style.legacy_relief == LegacyTextRelief::None
-        && !source.style.legacy_outline
-        && !source.style.legacy_shadow)
+    if (source.style.legacy_relief == LegacyTextRelief::None
+      && !source.style.legacy_outline
+      && !source.style.legacy_shadow
+      && !text_run_decorations::requires_span(&source.style))
+      || source.text.trim().is_empty()
     {
       items.push(PageItem::Text(Box::new(source)));
       continue;
@@ -18050,20 +18381,12 @@ fn materialize_legacy_wordprocessing_text_effects_in_items(
       continue;
     }
 
-    if source.style.legacy_relief != LegacyTextRelief::None {
-      let (down_right_color, up_left_color, foreground_offset) = match source.style.legacy_relief {
-        LegacyTextRelief::Embossed => (
-          WORD_LEGACY_EFFECT_GRAY,
-          WORD_LEGACY_EFFECT_BLACK,
-          -WORD_LEGACY_RELIEF_OFFSET_PT,
-        ),
-        LegacyTextRelief::Engraved => (
-          WORD_LEGACY_EFFECT_BLACK,
-          WORD_LEGACY_EFFECT_GRAY,
-          WORD_LEGACY_RELIEF_OFFSET_PT,
-        ),
-        LegacyTextRelief::None => unreachable!(),
-      };
+    let mut source = source;
+    let decorations =
+      text_run_decorations::take_span(&mut source, source_items.as_slice().first(), text_metrics);
+    if let Some((down_right_color, up_left_color, foreground_offset)) =
+      legacy_relief_layers(source.style.legacy_relief)
+    {
       // Word's fixed-output writer emits two artifact text layers at an
       // eight-pixel 600-DPI displacement, followed by the authored-color
       // foreground for each legacy paint segment. Emboss and imprint reverse the
@@ -18094,10 +18417,7 @@ fn materialize_legacy_wordprocessing_text_effects_in_items(
           legacy_wordprocessing_effect_foreground(segment, false),
         )));
       }
-      continue;
-    }
-
-    if source.style.legacy_shadow {
+    } else if source.style.legacy_shadow {
       // [MS-OI29500] §2.1.93: Word always places this shadow below and to
       // the right, even for right-to-left text. Word's PDF coordinates are
       // quantized to its 600-DPI fixed-output grid.
@@ -18119,9 +18439,26 @@ fn materialize_legacy_wordprocessing_text_effects_in_items(
     } else {
       items.push(PageItem::Text(Box::new(source)));
     }
+    items.extend(decorations);
   }
   boundaries.push(items.len());
   PageItemExpansion { boundaries }
+}
+
+fn legacy_relief_layers(relief: LegacyTextRelief) -> Option<(RgbColor, RgbColor, f32)> {
+  match relief {
+    LegacyTextRelief::Embossed => Some((
+      WORD_LEGACY_EFFECT_GRAY,
+      WORD_LEGACY_EFFECT_BLACK,
+      -WORD_LEGACY_RELIEF_OFFSET_PT,
+    )),
+    LegacyTextRelief::Engraved => Some((
+      WORD_LEGACY_EFFECT_BLACK,
+      WORD_LEGACY_EFFECT_GRAY,
+      WORD_LEGACY_RELIEF_OFFSET_PT,
+    )),
+    LegacyTextRelief::None => None,
+  }
 }
 
 fn clear_legacy_wordprocessing_text_effects(style: &mut TextStyle) {
@@ -18497,6 +18834,83 @@ fn wordprocessing_hosted_static_3d_final_display_bounds(
   display_bounds
 }
 
+fn grouped_perspective_text_host(
+  mut host: WordprocessingTextEffectHost,
+) -> WordprocessingTextEffectHost {
+  let shape = host.shape_bounds;
+  let frame = &mut host.text_frame_bounds;
+  let (left, right) = wordprocessing_shape_source_axis(shape.x_pt, shape.x_pt, shape.width_pt);
+  let (top, bottom) = wordprocessing_shape_source_axis(shape.y_pt, shape.y_pt, shape.height_pt);
+  let inset_top = word_fixed_output_nearest_printer_grid_pt(frame.y_pt - shape.y_pt);
+  let inset_bottom = word_fixed_output_nearest_printer_grid_pt(
+    shape.y_pt + shape.height_pt - frame.y_pt - frame.height_pt,
+  );
+  host.shape_bounds = FrameBounds {
+    x_pt: left,
+    y_pt: top,
+    width_pt: right - left,
+    height_pt: bottom - top,
+  };
+  frame.y_pt = top + inset_top;
+  frame.height_pt = bottom - inset_bottom - frame.y_pt;
+  host.paint_source_origin_y_pt = Some(0.0);
+  host.allocation_source_x_pt = Some((left, right));
+  host
+}
+
+fn grouped_perspective_text_window(
+  host: WordprocessingTextEffectHost,
+  projection: common::drawingml_3d::Static3dProjection,
+  style: &common::drawingml_3d::Static3dStyle,
+  model: FrameBounds,
+  drawable: common::drawingml_image_effects::EffectOutputBounds,
+) -> Option<wordprocessing_3d_window::Window> {
+  if !host.fixed_group_text
+    || host.diagram_view.is_some()
+    || projection.parallel
+    || !projection.has_independent_horizontal_axis()
+  {
+    return None;
+  }
+  // The host and the completed effect share a camera center. Projecting
+  // their bounding box would invent a corner where neither has coverage.
+  let project = |bounds: common::drawingml_image_effects::EffectOutputBounds| {
+    common::drawingml_3d::projected_wordprocessing_effect_region_output_bounds(
+      projection,
+      style,
+      model.width_pt,
+      model.height_pt,
+      common::drawingml_3d::Static3dOutputBounds {
+        left_pt: bounds.left_pt - model.x_pt,
+        top_pt: bounds.top_pt - model.y_pt,
+        right_pt: bounds.right_pt - model.x_pt,
+        bottom_pt: bounds.bottom_pt - model.y_pt,
+      },
+    )
+  };
+  let mut bounds = project(common::drawingml_image_effects::EffectOutputBounds {
+    left_pt: host.shape_bounds.x_pt,
+    top_pt: host.text_frame_bounds.y_pt,
+    right_pt: host.shape_bounds.x_pt + host.shape_bounds.width_pt,
+    bottom_pt: host.text_frame_bounds.y_pt + host.text_frame_bounds.height_pt,
+  });
+  let child = project(drawable);
+  bounds.left_pt = bounds.left_pt.min(child.left_pt);
+  bounds.top_pt = bounds.top_pt.min(child.top_pt);
+  bounds.right_pt = bounds.right_pt.max(child.right_pt);
+  bounds.bottom_pt = bounds.bottom_pt.max(child.bottom_pt);
+  let window = wordprocessing_3d_window(
+    common_rect(model.x_pt, model.y_pt, model.width_pt, model.height_pt),
+    bounds,
+    common::drawingml_3d::fixed_output_camera_guard_pt(projection),
+  );
+  Some(wordprocessing_3d_window::Window {
+    printer_bounds: wordprocessing_3d_printer_edges(window)
+      .map(|v| common::wordprocessing_device::source_coordinate_precise(v) as f32),
+    physical_bounds_pt: window,
+  })
+}
+
 fn wordprocessing_hosted_static_3d_natural_width(
   projection: common::drawingml_3d::Static3dProjection,
   style: &common::drawingml_3d::Static3dStyle,
@@ -18654,6 +19068,7 @@ fn wordprocessing_hosted_static_3d_physical_window(
 }
 
 struct WordprocessingStatic3dFinalGridInput<'a> {
+  perspective_window: Option<wordprocessing_3d_window::Window>,
   style: &'a common::drawingml_3d::Static3dStyle,
   host: Option<WordprocessingTextEffectHost>,
   model: Option<FrameBounds>,
@@ -18676,6 +19091,7 @@ fn wordprocessing_static_3d_final_grid_plan(
   input: WordprocessingStatic3dFinalGridInput<'_>,
 ) -> Option<WordprocessingStatic3dFinalGridPlan> {
   let WordprocessingStatic3dFinalGridInput {
+    perspective_window,
     style,
     host,
     model,
@@ -18694,7 +19110,8 @@ fn wordprocessing_static_3d_final_grid_plan(
     target_dpi,
   } = input;
   let projection = common::drawingml_3d::camera_projection(&style.scene, text_rotation_deg);
-  let native_window = host.and_then(|host| {
+  let native_window = perspective_window.or_else(|| {
+    let host = host?;
     wordprocessing_hosted_static_3d_physical_window(projection, host, continuous_bounds)?;
     Some(host.scene_source_frame?.orthographic_window())
   });
@@ -18712,6 +19129,7 @@ fn wordprocessing_static_3d_final_grid_plan(
     raster_bounds = common_rect(left, top, right - left, bottom - top);
   }
   let display_bounds = host
+    .filter(|_| native_window.is_none())
     .and_then(|host| {
       wordprocessing_hosted_static_3d_plane_display_bounds(
         projection,
@@ -18735,10 +19153,10 @@ fn wordprocessing_static_3d_final_grid_plan(
     right_pt: raster_bounds.origin.x.0 + raster_bounds.size.width.0 - ink_left,
     bottom_pt: raster_bounds.origin.y.0 + raster_bounds.size.height.0 - ink_top,
   };
-  let crop = if host.is_none()
+  let reference_plane = host.is_none()
     && (source_pixels_per_point * units::POINTS_PER_INCH - WORD_FIXED_OUTPUT_DPI).abs()
-      < LAYOUT_EPSILON_PT
-  {
+      < LAYOUT_EPSILON_PT;
+  let crop = if reference_plane {
     // The completed reference bitmap has one sample per resolved printer dot.
     // Its integer extent must survive f32 point conversion independently of
     // the later96/200-DPI allocation and its ordinary-image reduction policy.
@@ -18776,19 +19194,21 @@ fn wordprocessing_static_3d_final_grid_plan(
   {
     return None;
   }
-  let mut dimensions = if host.is_none() && rounded_dpi == units::CSS_PIXELS_PER_INCH {
-    units::word_unhosted_3d_screen_raster_dimensions(
-      display_bounds.size.width.0,
-      display_bounds.size.height.0,
-    )?
-  } else {
-    units::word_static_3d_fixed_output_raster_dimensions(
-      display_bounds.size.width.0,
-      display_bounds.size.height.0,
-      rounded_dpi as u32,
-    )?
-  };
-  if let Some(width) = host.and_then(|host| {
+  let mut dimensions =
+    if reference_plane || (host.is_none() && rounded_dpi == units::CSS_PIXELS_PER_INCH) {
+      units::word_unhosted_3d_raster_dimensions(
+        display_bounds.size.width.0,
+        display_bounds.size.height.0,
+        rounded_dpi as u32,
+      )?
+    } else {
+      units::word_static_3d_fixed_output_raster_dimensions(
+        display_bounds.size.width.0,
+        display_bounds.size.height.0,
+        rounded_dpi as u32,
+      )?
+    };
+  if let Some(width) = host.filter(|_| native_window.is_none()).and_then(|host| {
     wordprocessing_hosted_static_3d_natural_width(
       projection,
       style,
@@ -18824,7 +19244,19 @@ fn wordprocessing_static_3d_final_grid_plan(
   } else {
     WordprocessingStatic3dFinalGridInputSampling::DirectGeometry
   };
-  let sample_grid = mapping.final_grid_target(crop, dimensions, input_sampling)?;
+  let sample_grid = if let Some(window) = perspective_window {
+    let [left, top, right, bottom] = window.physical_bounds_pt;
+    common::drawingml_3d::Static3dTextFinalGrid::new(
+      dimensions.0,
+      dimensions.1,
+      (left - (ink_left + working_bounds.left_pt)) * source_pixels_per_point,
+      (top - (ink_top + working_bounds.top_pt)) * source_pixels_per_point,
+      (right - left) * source_pixels_per_point,
+      (bottom - top) * source_pixels_per_point,
+    )?
+  } else {
+    mapping.final_grid_target(crop, dimensions, input_sampling)?
+  };
   let pdf_display_bounds = native_window
     .filter(|_| host.is_some_and(|host| host.pdf_graphics_initialized))
     .map_or(display_bounds, |window| {
@@ -18910,6 +19342,12 @@ fn prepare_wordprocessing_3d_pdf_paint_state(
           } else {
             PageItem::Group(rendered)
           };
+        } else if let Some(WordShapeEffectTransport::PictureSoftEdge { .. }) =
+          image.wordprocessing_shape_effect_transport
+        {
+          // Like a 3-D scene, this completed bitmap responds to an earlier
+          // ordinary picture without initializing the 2-D drawing context.
+          image.resolve_effect_extent(!*initialized);
         } else if !image.layout_only
           && image.content_type.as_deref() != Some(WORD_STATIC_3D_BITMAP_CONTENT_TYPE)
         {
@@ -19392,6 +19830,18 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         common::drawingml_3d::fixed_output_shape_camera_projection(&style.scene, 0.0, [0.0; 2])
           .unwrap_or_else(|| common::drawingml_3d::camera_projection(&style.scene, 0.0))
           .for_diagram_member(text.style.rotation_deg, view)
+      } else if text
+        .wordprocessing_effect_host
+        .is_some_and(|host| host.fixed_group_text)
+      {
+        common::drawingml_3d::fixed_output_shape_camera_projection(
+          &style.scene,
+          text.style.rotation_deg,
+          [0.0; 2],
+        )
+        .unwrap_or_else(|| {
+          common::drawingml_3d::camera_projection(&style.scene, text.style.rotation_deg)
+        })
       } else {
         common::drawingml_3d::camera_projection(&style.scene, text.style.rotation_deg)
       }
@@ -19401,6 +19851,65 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
     let static3d_has_effective_geometry = static3d.as_ref().is_some_and(|style| {
       common::drawingml_3d::wordprocessing_text_shape_has_effective_3d_geometry(&style.shape)
     });
+    // A standalone frontal solid is first rendered as a complete printer
+    // bitmap. Hosted stories and spatial effects supply their own planes.
+    let reference_solid = static3d_has_effective_geometry
+      && preserves_source_plane
+      && native_picture_dpi.is_none()
+      && warped_source.is_none()
+      && text.wordprocessing_effect_host.is_none()
+      && text.style.drawingml_text_effects.is_none()
+      && text.style.text_glow.is_none()
+      && text.style.text_shadow.is_none()
+      && text.style.text_reflection.is_none();
+    // A fixed WPG story reaches the printer as transformed page coordinates.
+    // Realize its host and run in the same frame before the camera sees them.
+    let mut page_text;
+    let mut grouped_line = None;
+    let text = if static3d_has_effective_geometry
+      && let Some(host) = text.wordprocessing_effect_host
+      && host.fixed_group_text
+      && host.diagram_view.is_none()
+      && static_camera.is_some_and(|p| !p.parallel && p.has_independent_horizontal_axis())
+    {
+      page_text = text.clone();
+      let resolved = grouped_perspective_text_host(host);
+      let local_x = text.x_pt - host.shape_bounds.x_pt;
+      page_text.x_pt = resolved.shape_bounds.x_pt
+        + text.wordprocessing_line_metrics.map_or_else(
+          || word_fixed_output_nearest_printer_grid_pt(local_x),
+          |line| {
+            common::wordprocessing_device::line_origin(
+              local_x,
+              line.frame_origin_offset_x_pt,
+              line.alignment,
+            )
+          },
+        );
+      page_text.y_pt += resolved.text_frame_bounds.y_pt - host.text_frame_bounds.y_pt;
+      if let Some(line) = text.wordprocessing_line_metrics
+        && let Some((_, baseline)) =
+          common::wordprocessing_device::scene_line(line, text.y_pt - host.shape_bounds.y_pt)
+      {
+        grouped_line = Some((
+          resolved.shape_bounds.y_pt + baseline - page_text.y_pt,
+          line.bottom_offset_pt - line.baseline_from_bottom_pt,
+        ));
+      }
+      page_text.wordprocessing_effect_host = Some(resolved);
+      &page_text
+    } else if reference_solid
+      && text.style.semantic_character_advances_pt.is_none()
+      && let Some(metrics) =
+        text_metrics.word_printer_character_metrics_with_tracking(&text.text, &text.style)
+    {
+      page_text = text.clone();
+      let cells = common::wordprocessing_device::balance_advances(&metrics);
+      page_text.style.semantic_character_advances_pt = Some(printer_cell_advances_pt(&cells));
+      &page_text
+    } else {
+      &*text
+    };
     let flatten_to_raster = static3d.is_some();
     let drawingml_effects = text.style.drawingml_text_effects.clone();
     let font_size_pt = effective_font_size_pt(&text.style, None);
@@ -19619,8 +20128,18 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
     .flatten();
     let mut composed_baseline_shift_pt = 0.0;
     if drawingml_effects.is_none() && !shared_flat_line_baseline && warped_source.is_none() {
-      composed_baseline_shift_pt = effect_line_metrics
-        .and_then(|metrics| metrics.baseline_shift_pt(text, text_metrics))
+      composed_baseline_shift_pt = grouped_line
+        .map(|(baseline, _)| {
+          baseline
+            - text_metrics.baseline_offset_in_line_with_windows_metrics_for_text(
+              &text.text,
+              &text.style,
+              text.line_height_pt,
+            )
+        })
+        .or_else(|| {
+          effect_line_metrics.and_then(|metrics| metrics.baseline_shift_pt(text, text_metrics))
+        })
         .unwrap_or_else(|| {
           wordprocessing_text_effect_composed_baseline_shift_pt(
             render_glow,
@@ -19670,7 +20189,13 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
           bounds.origin.y.0 + bounds.size.height.0,
         )
       })
-      .or_else(|| text_item_ink_bounds(&effect_text, text_metrics))
+      .or_else(|| {
+        if reference_solid {
+          wordprocessing_painted_ink_bounds(&effect_text, text_metrics)
+        } else {
+          text_item_ink_bounds(&effect_text, text_metrics)
+        }
+      })
     else {
       continue;
     };
@@ -19758,6 +20283,49 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
     // host plane and the effect drawable are independent scene contributors;
     // neither the final bitmap crop nor a filter's allocation guards define
     // the model origin. Reuse the same shadow placement as the pixel graph.
+    let grouped_origin = grouped_line.map(|_| {
+      // Word aligns a compressed shadow to the expanded glow source.
+      // The first half of the normalized radius belongs to the spread mask.
+      render_glow
+        .zip(render_shadow)
+        .map_or(0.0, |(glow, shadow)| {
+          let scale = common::drawingml_image_effects::fixed_output_text_glow_length_scale(
+            glow.radius_px,
+            glow.geometry_length_scale,
+          );
+          (1.0 - shadow.scale_x)
+            * (1.0 - 2.0 * shadow.alignment.0)
+            * glow.radius_px
+            * scale
+            * 0.5
+            * units::POINTS_PER_INCH
+            / units::CSS_PIXELS_PER_INCH
+        })
+    });
+    let shift_shadow = |effects: &mut common::drawingml_image_effects::ImageEffectContainer,
+                        shadow| {
+      // A projected run receives its ideal layout baseline on the input side
+      // of the shadow transform. Its output follows the balanced printer line.
+      let ideal_shift =
+        composed_baseline_shift_pt + grouped_line.map_or(0.0, |(device, ideal)| ideal - device);
+      let y = wordprocessing_static_3d_shadow_vertical_placement_pt(
+        shadow,
+        laid_out_effect_text.y_pt,
+        laid_out_effect_text.line_height_pt,
+        shadow_anchor,
+        ideal_shift,
+        foreground_text.y_pt - laid_out_effect_text.y_pt,
+      );
+      let x = wordprocessing_static_3d_shadow_left_placement_pt(shadow, font_size_pt)
+        + grouped_origin.unwrap_or_default();
+      common::drawingml_image_effects::translate_outer_shadow_outputs(
+        effects,
+        (
+          x * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
+          y * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
+        ),
+      );
+    };
     let scene_model_bounds =
       (drawingml_effects.is_none() && static3d_has_effective_geometry && diagram_target.is_none())
         .then(|| {
@@ -19769,22 +20337,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
             && shadow.skew_x_degrees == 0.0
             && shadow.skew_y_degrees == 0.0
           {
-            let y = wordprocessing_static_3d_shadow_vertical_placement_pt(
-              shadow,
-              laid_out_effect_text.y_pt,
-              laid_out_effect_text.line_height_pt,
-              shadow_anchor,
-              composed_baseline_shift_pt,
-              foreground_text.y_pt - laid_out_effect_text.y_pt,
-            );
-            let x = wordprocessing_static_3d_shadow_left_placement_pt(shadow, font_size_pt);
-            common::drawingml_image_effects::translate_outer_shadow_outputs(
-              &mut scene_effects,
-              (
-                x * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
-                y * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
-              ),
-            );
+            shift_shadow(&mut scene_effects, shadow);
           }
           let anchor = common::drawingml_image_effects::EffectOutputBounds {
             left_pt: anchor_left - ink_left,
@@ -19816,6 +20369,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
               },
             },
             static_glow_source.as_ref().map(|source| source.bounds),
+            grouped_origin.is_some(),
           )
         })
         .flatten();
@@ -19824,7 +20378,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         .as_ref()
         .zip(text.wordprocessing_effect_host)
         .map(|(style, host)| {
-          let model = scene_model_bounds.unwrap_or(host.shape_bounds);
+          let model = scene_model_bounds.map_or(host.shape_bounds, |(model, _)| model);
           let projection = static_camera.expect("a 3-D style has a camera");
           let projected_ink = common::drawingml_3d::projected_region_output_bounds(
             projection,
@@ -19981,23 +20535,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         && shadow.skew_x_degrees == 0.0
         && shadow.skew_y_degrees == 0.0
       {
-        let translation_y_pt = wordprocessing_static_3d_shadow_vertical_placement_pt(
-          shadow,
-          laid_out_effect_text.y_pt,
-          laid_out_effect_text.line_height_pt,
-          shadow_anchor,
-          composed_baseline_shift_pt,
-          foreground_text.y_pt - laid_out_effect_text.y_pt,
-        );
-        let translation_x_pt =
-          wordprocessing_static_3d_shadow_left_placement_pt(shadow, font_size_pt);
-        common::drawingml_image_effects::translate_outer_shadow_outputs(
-          &mut raster_effects,
-          (
-            translation_x_pt * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
-            translation_y_pt * units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH,
-          ),
-        );
+        shift_shadow(&mut raster_effects, shadow);
       }
       // Hosted Word text supplies the completed GEL effect drawable as a
       // texture of its backdrop plane. Its individual sources have not yet
@@ -20239,10 +20777,24 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
             foreground_run.line_height.0,
           )
         };
-        let [x, y] = frame.printer_point([
+        let mut local = [
           foreground_run.origin.x.0 - host.shape_bounds.x_pt,
           foreground_run.origin.y.0 + baseline - host.shape_bounds.y_pt,
-        ]);
+        ];
+        if let Some(line) = text.wordprocessing_line_metrics
+          && let Some((_, y)) =
+            common::wordprocessing_device::scene_line(line, text.y_pt - host.shape_bounds.y_pt)
+        {
+          local = [
+            common::wordprocessing_device::line_origin(
+              text.x_pt - host.shape_bounds.x_pt,
+              line.frame_origin_offset_x_pt,
+              line.alignment,
+            ),
+            y,
+          ];
+        }
+        let [x, y] = frame.printer_point(local);
         foreground_run.origin = common_point(x, y - baseline);
       }
       let common_foreground_text = common::DisplayItem::Text(Box::new(foreground_run));
@@ -20270,12 +20822,13 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         && render_reflection.is_none_or(|reflection| {
           reflection.start_opacity <= f32::EPSILON && reflection.end_opacity <= f32::EPSILON
         });
-      let ordinary_reference_3d = static3d_has_effective_geometry
-        && text.wordprocessing_effect_host.is_none()
-        && drawingml_effects.is_none()
-        && native_picture_dpi.is_none()
-        && fixed_output_raster_dpi == units::CSS_PIXELS_PER_INCH
-        && static_camera.is_some_and(|camera| camera.parallel);
+      let ordinary_reference_3d = reference_solid
+        || (static3d_has_effective_geometry
+          && text.wordprocessing_effect_host.is_none()
+          && drawingml_effects.is_none()
+          && native_picture_dpi.is_none()
+          && fixed_output_raster_dpi == units::CSS_PIXELS_PER_INCH
+          && static_camera.is_some_and(|camera| camera.parallel));
       let max_pixels_per_point = if warped_source.is_some() {
         // The fitted vector source follows the configured drawing profile:
         // Screen 96 DPI, with Direct2D's balanced blur reduction (native
@@ -20287,9 +20840,8 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         )
       } else if ordinary_reference_3d {
         // Native public GDI+ observations retain byte-identical completed
-        // 600-DPI images in Screen and Print. Screen's independently verified
-        // output allocation consumes that source through the ordinary bitmap
-        // kernel. Print's separate integer boundary rules remain unchanged.
+        // 600-DPI images in Screen and Print. Both export profiles filter
+        // that reference image to their own integer output dimensions.
         WORD_FIXED_OUTPUT_DPI / units::POINTS_PER_INCH
       } else if scene_only_without_spatial_effect {
         // A scene without physical geometry or drawable spatial effects is
@@ -20924,6 +21476,15 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         .then(|| {
           let style = static3d.as_ref()?;
           wordprocessing_static_3d_final_grid_plan(WordprocessingStatic3dFinalGridInput {
+            perspective_window: scene_model_bounds.and_then(|(model, drawable)| {
+              grouped_perspective_text_window(
+                text.wordprocessing_effect_host?,
+                static_camera?,
+                style,
+                model,
+                drawable,
+              )
+            }),
             style,
             host: text.wordprocessing_effect_host,
             model: static_model_bounds,
@@ -21140,11 +21701,17 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
         let Some(mut physical_source) = physical_static_3d_source else {
           continue 'items;
         };
-        let physical_model_surface = common::drawingml_3d::Static3dSurface {
-          left_px: (model.x_pt - source_raster_bounds.origin.x.0) * raster.pixels_per_point,
-          top_px: (model.y_pt - source_raster_bounds.origin.y.0) * raster.pixels_per_point,
-          width_px: model.width_pt * raster.pixels_per_point,
-          height_px: model.height_pt * raster.pixels_per_point,
+        let physical_model_surface = if !projection.parallel
+          && static_3d_final_grid_plan.is_some_and(|plan| plan.physical_window.is_some())
+        {
+          // The camera pivot and the glyphs share the D3D9 integer-centered plane.
+          common::drawingml_3d::Static3dSurface {
+            left_px: model_surface.left_px - 0.5,
+            top_px: model_surface.top_px - 0.5,
+            ..model_surface
+          }
+        } else {
+          model_surface
         };
         let render_options = common::drawingml_3d::Static3dRenderOptions {
           extrusion_color: style.extrusion_color.or(automatic_extrusion_color),
@@ -21209,6 +21776,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
             common_text_run,
             source_raster_bounds,
             raster.pixels_per_point,
+            reference_solid,
           ) {
             // Effective props geometry owns the raw glyph boundary. Outline
             // paint may color that face, but never widens its physical solid.
@@ -21259,6 +21827,21 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
             let outline_coverage = (!outline_owns_no_fill_face)
               .then_some(outline_coverage.as_ref())
               .flatten();
+            // The working bitmap includes three printer dots per edge.
+            // The camera encloses two. Only the integer crop is exported.
+            let reference_grid = static_3d_final_grid_plan
+              .filter(|_| reference_solid)
+              .and_then(|plan| {
+                let inset = WORD_STATIC_3D_RASTER_EDGE_GUARD_PT
+                  - common::drawingml_3d::fixed_output_camera_guard_pt(projection);
+                let window = common_rect(
+                  source_raster_bounds.origin.x.0 + inset,
+                  source_raster_bounds.origin.y.0 + inset,
+                  source_raster_bounds.size.width.0 - 2. * inset,
+                  source_raster_bounds.size.height.0 - 2. * inset,
+                );
+                geometry.physical_final_grid(window, (plan.crop.width_px, plan.crop.height_px))
+              });
             let native_grid = native_picture_dpi
               .filter(|_| !projection.parallel)
               .and_then(|_| {
@@ -21281,33 +21864,34 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
               .and_then(|target| {
                 diagram_scene::label_grid(target, source_raster_bounds, &geometry)
               });
-            if let Some(final_grid) =
-              label_tile
-                .map(|(_, grid)| grid)
-                .or(native_grid)
-                .or_else(|| {
-                  static_3d_final_grid_plan
-                    // Unhosted parallel text retains its reference-plane solid;
-                    // hosted text rebuilds physical coverage at export density.
-                    .filter(|_| !projection.parallel || text.wordprocessing_effect_host.is_some())
-                    .and_then(|plan| {
-                      plan
-                        .physical_window
-                        .map_or(Some(plan.sample_grid), |window| {
-                          geometry.physical_final_grid(
-                            window,
-                            (plan.sample_grid.width_px, plan.sample_grid.height_px),
-                          )
-                        })
-                    })
-                })
+            if let Some(final_grid) = label_tile
+              .map(|(_, grid)| grid)
+              .or(native_grid)
+              .or(reference_grid)
+              .or_else(|| {
+                static_3d_final_grid_plan
+                  // Unhosted parallel text retains its reference-plane solid;
+                  // hosted text rebuilds physical coverage at export density.
+                  .filter(|_| !projection.parallel || text.wordprocessing_effect_host.is_some())
+                  .and_then(|plan| {
+                    plan
+                      .physical_window
+                      .map_or(Some(plan.sample_grid), |window| {
+                        geometry.physical_final_grid(
+                          window,
+                          (plan.sample_grid.width_px, plan.sample_grid.height_px),
+                        )
+                      })
+                  })
+              })
             {
               let resolved =
                 common::drawingml_3d::apply_static_3d_text_with_outline_material_and_final_grid(
                   &mut physical_source,
                   common::drawingml_3d::Static3dTextSurface {
-                    output: if source_plane
-                      == WordprocessingStatic3dSourcePlane::FixedOutputCoverage
+                    output: if reference_grid.is_some() {
+                      common::drawingml_3d::Static3dTextOutput::WordReference
+                    } else if source_plane == WordprocessingStatic3dSourcePlane::FixedOutputCoverage
                     {
                       common::drawingml_3d::Static3dTextOutput::Coverage
                     } else {
@@ -21336,13 +21920,24 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
                 )));
                 continue 'branches;
               }
-              if native_grid.is_some() {
+              if native_grid.is_some() || reference_grid.is_some() {
                 // Native contour-colour pairs expose the eight-sample solid
                 // target, not the 8x4 flat source coverage grid. Resolve the
                 // same mesh at its native extent, without resizing or leaving
                 // a second physical layer for a PDF backend to consume.
                 if let Some(resolved) = resolved {
-                  physical_source = resolved;
+                  if reference_grid.is_some()
+                    && let Some(plan) = static_3d_final_grid_plan
+                  {
+                    image::imageops::replace(
+                      &mut physical_source,
+                      &resolved,
+                      i64::from(plan.crop.left_px),
+                      i64::from(plan.crop.top_px),
+                    );
+                  } else {
+                    physical_source = resolved;
+                  }
                 }
               } else {
                 fixed_output_static_3d_final_grid = resolved;
@@ -21485,6 +22080,9 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
               },
             },
             glow: static_glow_source.as_ref(),
+            scene_drawable: grouped_origin
+              .and(scene_model_bounds)
+              .map(|(_, drawable)| drawable),
             ink_origin: (ink_left, ink_top),
             model,
             target_bounds: source_raster_bounds,
@@ -21493,7 +22091,7 @@ fn materialize_wordprocessing_text_effect_source_plane_with_native(
             allocation_pixels_per_point: native_picture_dpi
               .map_or(fixed_output_raster_dpi, |dpi| dpi as f32)
               / units::POINTS_PER_INCH,
-            rotation_deg: text.style.rotation_deg,
+            projection: static_camera.expect("a hosted backdrop has a camera"),
             antialiasing: source_antialiasing,
             has_reflection: branch_has_reflection,
             // Both drawables use the existing scene-to-target window. This is
@@ -23143,35 +23741,49 @@ fn wordprocessing_static_3d_scene_model_bounds(
   ink_origin: (f32, f32),
   source: WordprocessingEffectRectangles,
   glow_mask: Option<common::drawingml_image_effects::EffectOutputBounds>,
-) -> Option<FrameBounds> {
+  grouped: bool,
+) -> Option<(
+  FrameBounds,
+  common::drawingml_image_effects::EffectOutputBounds,
+)> {
   use common::drawingml_image_effects as effects_api;
-  let mut remaining = effects.clone();
-  let shadow = effects_api::extract_projected_wordprocessing_shadow_branch(&mut remaining)
-    .and_then(|shadow| {
-      effects_api::container_scene_bounds_with_sources(
-        &shadow,
-        source.paint,
-        source.anchor,
-        source.shadow_anchor,
-        source.ramp,
-        effects_api::ImageEffectSourceBounds::default(),
-      )
-    });
-  if glow_mask.is_some() {
-    effects_api::bind_wordprocessing_glow_mask(&mut remaining);
-  }
-  let drawable = effects_api::container_scene_bounds_with_sources(
-    &remaining,
-    source.paint,
-    source.anchor,
-    source.shadow_anchor,
-    source.ramp,
-    effects_api::ImageEffectSourceBounds {
-      children: shadow,
-      effect_mask: glow_mask,
-      ..Default::default()
-    },
-  )?;
+  let drawable = if grouped {
+    wordprocessing_backdrop::source_geometry(
+      &effects.without_bitmap_allocation_guards(),
+      source,
+      glow_mask,
+      true,
+    )?
+    .0
+  } else {
+    let mut remaining = effects.clone();
+    let shadow = effects_api::extract_projected_wordprocessing_shadow_branch(&mut remaining)
+      .and_then(|shadow| {
+        effects_api::container_scene_bounds_with_sources(
+          &shadow,
+          source.paint,
+          source.anchor,
+          source.shadow_anchor,
+          source.ramp,
+          effects_api::ImageEffectSourceBounds::default(),
+        )
+      });
+    if glow_mask.is_some() {
+      effects_api::bind_wordprocessing_glow_mask(&mut remaining);
+    }
+    effects_api::container_scene_bounds_with_sources(
+      &remaining,
+      source.paint,
+      source.anchor,
+      source.shadow_anchor,
+      source.ramp,
+      effects_api::ImageEffectSourceBounds {
+        children: shadow,
+        effect_mask: glow_mask,
+        ..Default::default()
+      },
+    )?
+  };
   let left = host.shape_bounds.x_pt.min(drawable.left_pt + ink_origin.0);
   let top = host
     .text_frame_bounds
@@ -23187,12 +23799,20 @@ fn wordprocessing_static_3d_scene_model_bounds(
     && bottom.is_finite()
     && right > left
     && bottom > top)
-    .then_some(FrameBounds {
-      x_pt: left,
-      y_pt: top,
-      width_pt: right - left,
-      height_pt: bottom - top,
-    })
+    .then_some((
+      FrameBounds {
+        x_pt: left,
+        y_pt: top,
+        width_pt: right - left,
+        height_pt: bottom - top,
+      },
+      effects_api::EffectOutputBounds {
+        left_pt: drawable.left_pt + ink_origin.0,
+        right_pt: drawable.right_pt + ink_origin.0,
+        top_pt: drawable.top_pt + ink_origin.1,
+        bottom_pt: drawable.bottom_pt + ink_origin.1,
+      },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23214,38 +23834,8 @@ fn wordprocessing_completed_backdrop_graph_bounds(
   glow_mask: Option<common::drawingml_image_effects::EffectOutputBounds>,
 ) -> Option<WordprocessingProjectedEffectGeometry> {
   use common::drawingml_image_effects as effects_api;
-  let mut remaining = effects.clone();
-  let shadow = if let Some(shadow) =
-    effects_api::extract_projected_wordprocessing_shadow_branch(&mut remaining)
-  {
-    Some(effects_api::container_output_bounds_with_anchors_and_ramp(
-      &shadow,
-      source.paint,
-      source.anchor,
-      source.shadow_anchor,
-      source.ramp,
-    )?)
-  } else {
-    None
-  };
-  if glow_mask.is_some() {
-    effects_api::bind_wordprocessing_glow_mask(&mut remaining);
-  }
-  effects_api::bind_wordprocessing_reflection_paint(&mut remaining);
-  let sources = effects_api::ImageEffectSourceBounds {
-    children: shadow,
-    effect_mask: glow_mask,
-    reflection_paint: Some(source.paint),
-    ..Default::default()
-  };
-  let complete = effects_api::container_output_bounds_with_sources(
-    &remaining,
-    source.paint,
-    source.anchor,
-    source.shadow_anchor,
-    source.ramp,
-    sources,
-  )?;
+  let (complete, sources) =
+    wordprocessing_backdrop::source_geometry(effects, source, glow_mask, false)?;
   let projected = common::drawingml_3d::projected_wordprocessing_effect_region_output_bounds(
     common::drawingml_3d::camera_projection(&style.scene, rotation_deg),
     style,
@@ -26107,9 +26697,13 @@ fn flow_context(
   let content_left_pt = geometry.lefts[column_index];
   let column_width = geometry.widths[column_index];
   FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: 0.0,
-    horizontal_rule_reference_width_pt: None,
+    // In unequal columns Word resolves o:hrpct against the first logical
+    // column, even across an explicit column break. The new column still
+    // determines the line edges used for left, center or right alignment.
+    horizontal_rule_reference_width_pt: (count > 1 && columns.explicit_count == count)
+      .then_some(geometry.widths[0]),
     setup,
     body_source_block_index: None,
     column_paragraph_follow: None,
@@ -26510,10 +27104,7 @@ fn preserve_paragraph_width_on_follow(
   previous_flow: FlowContext,
   mut next_flow: FlowContext,
 ) -> FlowContext {
-  if !matches!(
-    previous_flow.text_segmentation,
-    TextSegmentation::Body | TextSegmentation::Notes
-  ) {
+  if !previous_flow.text_segmentation.is_body_or_notes() {
     return next_flow;
   }
   let previous_geometry = column_geometry(
@@ -26559,10 +27150,7 @@ fn restore_block_flow_width(
   paragraph_flow.content_width = previous_flow.content_width;
   paragraph_flow.paragraph_width_clamp_pt = previous_flow.paragraph_width_clamp_pt;
   if previous_flow.column_index != paragraph_flow.column_index
-    && matches!(
-      previous_flow.text_segmentation,
-      TextSegmentation::Body | TextSegmentation::Notes
-    )
+    && previous_flow.text_segmentation.is_body_or_notes()
     && !previous_flow.preserve_horizontal_on_advance
   {
     // Undo the paragraph's printable-width reduction in the destination
@@ -27772,7 +28360,7 @@ fn estimated_paragraph_content_extents_from(
           inline_image_line_height(metrics, paragraph, text_frame, text_metrics);
         let resolved_line_height =
           inline_object_line_metrics_for_flow(source_line_height, paragraph, flow).height_pt;
-        line_height = if (legacy_inline_object_owns_line_box(paragraph, text_frame)
+        line_height = if (inline_image_owns_line_box(metrics, paragraph, text_frame)
           || text_frame.picture_only_cell)
           && !legacy_line_has_object
         {
@@ -27852,7 +28440,7 @@ fn estimated_paragraph_content_extents_from(
             floating_anchor_has_following_line_participant(&paragraph.inlines, inline_index + 1);
           let object_portion_height =
             if flow.compatibility_mode < 15 && has_following_line_participant {
-              legacy_nonfinal_horizontal_rule_host_line_height(frame_height)
+              horizontal_rule_host_line_height(frame_height)
             } else {
               inline_drawing_portion_line_height(frame_height, paragraph, text_frame, text_metrics)
             };
@@ -28021,7 +28609,7 @@ fn estimated_paragraph_content_extents_from(
             paragraph,
             text_frame,
             text_metrics,
-            shape.chart.is_some() && flow.text_segmentation == TextSegmentation::Body,
+            shape.chart.is_some() && flow.text_segmentation.is_body_or_notes(),
           )
         };
         let resolved_line_height =
@@ -28424,6 +29012,16 @@ fn paragraph_spacing_before(
   paragraph_upper_space(paragraph, flow.setup.doc_grid_line_pitch_pt)
 }
 
+fn paragraph_line_spacing_points(lines: f32, grid_line_pitch_pt: Option<f32>) -> f32 {
+  // Word converts the hundredths of a line to whole twips before
+  // collapsing adjacent paragraph margins. At a 312-twip grid pitch,
+  // 30 hundredths and an explicit 93 twips give identical positions.
+  let pitch = grid_line_pitch_pt.unwrap_or(WORD_PARAGRAPH_LINE_UNIT_PT);
+  let pitch_twips = (f64::from(pitch) * f64::from(units::TWIPS_PER_POINT)).round();
+  let hundredths = (f64::from(lines) * 100.0).round();
+  (pitch_twips * hundredths / 100.0).trunc() as f32 / units::TWIPS_PER_POINT
+}
+
 fn paragraph_upper_space(
   paragraph: &crate::docx::Paragraph,
   grid_line_pitch_pt: Option<f32>,
@@ -28455,7 +29053,7 @@ fn paragraph_upper_space(
     .spacing_before_lines
     .filter(|lines| *lines > 0.0)
     .map_or(paragraph.format.spacing_before_pt, |lines| {
-      grid_line_pitch_pt.unwrap_or(WORD_PARAGRAPH_LINE_UNIT_PT) * lines
+      paragraph_line_spacing_points(lines, grid_line_pitch_pt)
     })
 }
 
@@ -28474,7 +29072,7 @@ pub(super) fn paragraph_lower_space(
       .spacing_after_lines
       .filter(|lines| *lines > 0.0)
       .map_or(paragraph.format.spacing_after_pt, |lines| {
-        grid_line_pitch_pt.unwrap_or(WORD_PARAGRAPH_LINE_UNIT_PT) * lines
+        paragraph_line_spacing_points(lines, grid_line_pitch_pt)
       });
     spacing_after_pt.max(PARAGRAPH_SPACING_AFTER_PT)
   }
@@ -28923,6 +29521,23 @@ struct BlockNeighbors<'a> {
 }
 
 impl<'a> BlockNeighbors<'a> {
+  fn for_cell(blocks: &'a [Block], index: usize, vertical: bool) -> Self {
+    // Rotated paragraphs keep independent borders in both AutoFit and
+    // paint. Horizontal paragraphs join matching rules across the cell.
+    Self {
+      separate_paragraph_borders: vertical,
+      ..Self::for_index(blocks, index)
+    }
+  }
+
+  fn borders(&self, paragraph: &crate::docx::Paragraph) -> ParagraphBorderContext {
+    if self.separate_paragraph_borders {
+      ParagraphBorderContext::default()
+    } else {
+      ParagraphBorderContext::for_blocks(self.previous, paragraph, self.next)
+    }
+  }
+
   fn direct(previous: Option<&'a Block>, next: Option<&'a Block>) -> Self {
     Self {
       separate_paragraph_borders: false,
@@ -29001,11 +29616,7 @@ fn layout_document_block(
           y + paragraph_spacing_after(paragraph, neighbors.spacing_next, flow),
         );
       }
-      let border_context = if neighbors.separate_paragraph_borders {
-        ParagraphBorderContext::default()
-      } else {
-        ParagraphBorderContext::for_blocks(previous, paragraph, next)
-      };
+      let border_context = neighbors.borders(paragraph);
       let shading_context =
         ParagraphShadingContext::for_blocks(previous, paragraph, next, target.text_metrics);
       let mut ignore_top_margin_at_page_start = false;
@@ -29030,6 +29641,10 @@ fn layout_document_block(
 
       if paragraph.starts_after_last_rendered_page_break
         && flow.text_segmentation == TextSegmentation::Body
+        // A stale pagination marker on the first body paragraph cannot
+        // make the first page a follow. Its authored upper space still
+        // belongs to the first column, including during balanced replay.
+        && !(flow.section_index == 0 && previous.is_none() && target.pages.is_empty())
         && !flow.inside_paragraph_frame
         && flow.paragraph_spacing_context != ParagraphSpacingContext::SectionStart
         && y <= flow.content_top_pt + LAYOUT_EPSILON_PT
@@ -29143,7 +29758,19 @@ fn layout_document_block(
       }
       let nested_spacing =
         nested_table_preceding_paragraph_spacing(previous, table, flow, target.text_metrics);
-      let table_y = y - nested_spacing.carried_before_pt;
+      // Adjacent same-style tables share a collapsed edge even when the
+      // two grids have different widths. Keep both grids for row layout.
+      let shared_edge = if let Some(Block::Table(above)) = previous
+        && let Some(first) = table.rows.first()
+        && first.joins_previous_table
+        && !row_has_separate_borders(table, first)
+        && y > flow.content_top_pt + LAYOUT_EPSILON_PT
+      {
+        table_bottom_border_paint_extent(above).min(row_top_border_space_extent(table, 0, first))
+      } else {
+        0.0
+      };
+      let table_y = y - nested_spacing.carried_before_pt - shared_edge;
       let floating_anchor_lift =
         following_text_flow_table_anchor_lift(previous, table, flow, target.text_metrics);
       let has_ind_prev = table_has_indirect_previous_frame(target.current, flow, table_y);
@@ -30122,15 +30749,19 @@ fn frame_height_for_width(
   .max(0.0)
 }
 
+// Tables and text boxes align a rule in their own line, but a percentage
+// still refers to the text column of the containing story.
+fn horizontal_rule_reference_width(flow: FlowContext) -> f32 {
+  flow
+    .horizontal_rule_reference_width_pt
+    .unwrap_or(flow.content_width)
+}
+
 fn block_area(flow: FlowContext) -> BlockArea {
   BlockArea {
     page_footnote_height_pt: flow.page_footnote_height_pt,
     setup: flow.setup,
-    horizontal_rule_reference_width_pt: Some(
-      flow
-        .horizontal_rule_reference_width_pt
-        .unwrap_or(flow.content_width),
-    ),
+    horizontal_rule_reference_width_pt: Some(horizontal_rule_reference_width(flow)),
     section_index: flow.section_index,
     section_page_index: flow.section_page_index,
     column_page_index: flow.column_page_index,
@@ -30155,7 +30786,7 @@ fn block_area(flow: FlowContext) -> BlockArea {
 
 fn flow_from_block_area(area: BlockArea) -> FlowContext {
   FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: area.page_footnote_height_pt,
     setup: area.setup,
     horizontal_rule_reference_width_pt: area.horizontal_rule_reference_width_pt,
@@ -32063,7 +32694,7 @@ fn repeating_slot_wrap_exclusions_for_page(
     text_metrics,
     header_top,
     FlowContext {
-      flat_shape_story: None,
+      fixed_shape_story: None,
       page_footnote_height_pt: 0.0,
       paragraph_width_clamp_pt: 0.0,
       horizontal_rule_reference_width_pt: None,
@@ -32140,7 +32771,7 @@ fn repeating_slot_wrap_exclusions_for_page(
     text_metrics,
     footer_top,
     FlowContext {
-      flat_shape_story: None,
+      fixed_shape_story: None,
       page_footnote_height_pt: 0.0,
       paragraph_width_clamp_pt: 0.0,
       horizontal_rule_reference_width_pt: None,
@@ -32710,7 +33341,7 @@ fn apply_headers_and_footers(
       text_metrics,
       header_top,
       FlowContext {
-        flat_shape_story: None,
+        fixed_shape_story: None,
         page_footnote_height_pt: page.footnote_reserved_height_pt,
         paragraph_width_clamp_pt: 0.0,
         horizontal_rule_reference_width_pt: None,
@@ -32801,7 +33432,7 @@ fn apply_headers_and_footers(
       text_metrics,
       footer_top,
       FlowContext {
-        flat_shape_story: None,
+        fixed_shape_story: None,
         page_footnote_height_pt: page.footnote_reserved_height_pt,
         paragraph_width_clamp_pt: 0.0,
         horizontal_rule_reference_width_pt: None,
@@ -33220,23 +33851,12 @@ fn normalize_wordprocessing_floating_shape_shadow_bitmap_display_bounds_in_items
   items: &mut [PageItem],
   far_edge_claimed: &mut bool,
 ) {
-  fn consume(image: &mut ImageItem, retain_extension: bool) {
-    let Some(transport) = image.wordprocessing_shape_effect_transport.take() else {
-      return;
-    };
-    let extension = transport.far_edge_extension_pt();
-    if extension > 0.0 && !retain_extension {
-      image.width_pt = (image.width_pt - extension).max(0.0);
-      image.height_pt = (image.height_pt - extension).max(0.0);
-    }
-  }
-
   for item in items {
     match item {
       PageItem::SequenceCounter(_) => {}
       PageItem::Image(image) => {
         if image.wordprocessing_shape_effect_transport.is_some() {
-          consume(image, !std::mem::replace(far_edge_claimed, true));
+          image.resolve_effect_extent(!std::mem::replace(far_edge_claimed, true));
         }
       }
       PageItem::Group(items) => {
@@ -33251,7 +33871,7 @@ fn normalize_wordprocessing_floating_shape_shadow_bitmap_display_bounds_in_items
           let retain_extension = !std::mem::replace(far_edge_claimed, true);
           for item in &mut *items {
             if let PageItem::Image(image) = item {
-              consume(image, retain_extension);
+              image.resolve_effect_extent(retain_extension);
             }
           }
         }
@@ -33630,6 +34250,9 @@ fn apply_page_borders(pages: &mut [Page]) {
         }
         PageBorderArt::Gems => {
           page_border_art::paint_gems(page, (left, top, right, bottom), borders)
+        }
+        PageBorderArt::Handmade2 => {
+          page_border_art::paint_handmade2(page, (left, top, right, bottom), borders)
         }
         PageBorderArt::WeavingAngles => {
           page_border_art::paint_weaving_angles(page, (left, top, right, bottom), borders)
@@ -34283,29 +34906,18 @@ fn resolve_dynamic_field_text(
         missing_page_reference = true;
       }
     }
-    Some(DynamicFieldKind::StyleRef {
-      style_name,
-      target_style_exists,
-      from_bottom,
-      numbering_only,
-      chapter_number,
-      suppress_non_numerical,
-      ..
-    }) => {
-      if let Some(value) = resolve_style_ref(
-        context.style_ref_candidates,
-        context.page_index,
-        StyleRefRequest {
-          field_y_pt: text.y_pt,
-          in_marginal,
-          style_name,
-          from_bottom: *from_bottom,
-          numbering_only: *numbering_only,
-          chapter_number: *chapter_number,
-          suppress_non_numerical: *suppress_non_numerical,
-          ui_language: context.ui_language,
-        },
-      ) {
+    Some(
+      field @ DynamicFieldKind::StyleRef {
+        style_name,
+        target_style_exists,
+        ..
+      },
+    ) => {
+      if let Some(request) =
+        StyleRefRequest::new(field, text.y_pt, in_marginal, context.ui_language)
+        && let Some(value) =
+          resolve_style_ref(context.style_ref_candidates, context.page_index, request)
+      {
         text.text = value;
       } else {
         let message = if *target_style_exists {
@@ -35020,6 +35632,101 @@ struct StyleRefRequest<'a> {
   ui_language: Option<&'a str>,
 }
 
+impl<'a> StyleRefRequest<'a> {
+  fn new(
+    field: &'a DynamicFieldKind,
+    field_y_pt: f32,
+    in_marginal: bool,
+    ui_language: Option<&'a str>,
+  ) -> Option<Self> {
+    let DynamicFieldKind::StyleRef {
+      style_name,
+      from_bottom,
+      numbering_only,
+      chapter_number,
+      suppress_non_numerical,
+      ..
+    } = field
+    else {
+      return None;
+    };
+    Some(Self {
+      field_y_pt,
+      in_marginal,
+      style_name,
+      from_bottom: *from_bottom,
+      numbering_only: *numbering_only,
+      chapter_number: *chapter_number,
+      suppress_non_numerical: *suppress_non_numerical,
+      ui_language,
+    })
+  }
+}
+
+// A character-style range can include the paragraph mark itself. Word copies
+// its break into the field result. A late glyph substitution would miss both
+// the second header line and its effect on the body text area. Bind before
+// measurement only when the section starts with that range and no other
+// occurrence can change the first/last match on a later page.
+pub(super) fn bind_repeating_mark_fields(
+  section: &mut super::ImportedSection,
+  ui_language: Option<&str>,
+) {
+  let [body, stories @ ..] = section.story_blocks_mut();
+  let Some((Block::Paragraph(first), rest)) = body.split_first() else {
+    return;
+  };
+  let Some(keys) = first.format.paragraph_mark_style_keys.as_deref() else {
+    return;
+  };
+  let mut range = None;
+  for item in &first.inlines {
+    match item {
+      InlineItem::Text(run) if run.style_ref_keys == keys => range = run.style_ref_text.as_deref(),
+      InlineItem::Text(run) if !run.text.is_empty() && range.is_some() => return,
+      InlineItem::Text(_) | InlineItem::BookmarkStart(_) | InlineItem::LastRenderedPageBreak => {}
+      _ => return,
+    }
+  }
+  if rest.iter().any(|block| match block {
+    Block::Paragraph(p) => {
+      p.format.paragraph_mark_style_keys.as_deref() == Some(keys)
+        || p
+          .inlines
+          .iter()
+          .any(|item| matches!(item, InlineItem::Text(run) if run.style_ref_keys == keys))
+    }
+    _ => true,
+  }) {
+    return;
+  }
+  let mark = StyleRefCandidate {
+    y_pt: 0.0,
+    keys: keys.to_vec(),
+    text: Arc::from(format!("{}\n", range.unwrap_or_default())),
+    numbering_text: Some(
+      first
+        .style_ref_numbering_text
+        .clone()
+        .unwrap_or_else(|| Arc::from("0")),
+    ),
+    full_numbering_text: first.list_label.as_deref().map(Arc::from),
+  };
+  for block in stories.into_iter().flatten() {
+    let Block::Paragraph(p) = block else { continue };
+    for item in &mut p.inlines {
+      if let InlineItem::Text(run) = item
+        && let Some(field) = &run.dynamic_field
+        && let Some(request) = StyleRefRequest::new(field, 0.0, true, ui_language)
+        && let Some(value) = resolve_style_ref_from_candidates(std::iter::once(&mark), request)
+      {
+        run.text = value;
+        run.dynamic_field = None;
+      }
+    }
+  }
+}
+
 fn resolve_style_ref(
   pages: &[Vec<StyleRefCandidate>],
   page_index: usize,
@@ -35423,10 +36130,8 @@ fn body_flow_with_page_limits(
   (content_top_pt, body_content_bottom_pt): (f32, f32),
 ) -> FlowContext {
   let page_index = page_number.saturating_sub(1);
-  if matches!(
-    flow.text_segmentation,
-    TextSegmentation::Body | TextSegmentation::Notes
-  ) && flow.layout_cell_bounds.is_none()
+  if flow.text_segmentation.is_body_or_notes()
+    && flow.layout_cell_bounds.is_none()
     && !flow.inside_paragraph_frame
     && !flow.preserve_horizontal_on_advance
   {
@@ -35509,16 +36214,8 @@ fn footer_content_top(setup: PageSetup, content_height_pt: f32) -> f32 {
 }
 
 fn repeating_blocks_reserve_space(blocks: &[Block], referenced_story: bool) -> bool {
-  // In DOCX a later section's own default reference can give its sole empty
-  // paragraph a body-avoidance frame. Word's tdf129582 header-size controls
-  // move section 2's body start as that empty mark grows; removing only that
-  // section's reference removes the reservation. Otherwise a sole empty
-  // placeholder stays inactive until direct layout differs from its style.
-  // Footer controls retain the same inactive style-owned placeholder, even
-  // when its distance puts it above the final body line. Direct paragraph
-  // layout differences, additional paragraphs and whitespace activate either
-  // story. Mark fonts and matching direct overrides alone do not. DOC
-  // imports any stored line before the guard with its reservation intact.
+  // Import records the physical frame of a stored empty paragraph. A
+  // later section can also activate the line through slot ownership.
   match blocks {
     [] => false,
     [Block::Paragraph(paragraph)] => {
@@ -35555,9 +36252,7 @@ fn repeating_slot_state(
   section_index: usize,
   text_metrics: &mut TextMetrics,
 ) -> RepeatingSlotState {
-  // A part/reference can persist for an inactive, style-owned empty story.
-  // Its presence alone must not shorten the body. Keep the separate later
-  // section default-header-reference owner established by native controls.
+  // Preserve the distinct ownership of later default headers and footers.
   if let Some(section) = document.sections.get(section_index) {
     let default_header_referenced =
       later_section_own_default_header_reference(section, section_index);
@@ -35577,14 +36272,11 @@ fn repeating_slot_state(
         // the default header's separate reference-ownership rule.
         section_index > 0,
       ),
-      // Word retains the first-header line frame even for one style-owned
-      // empty paragraph. Native font/distance and own/inherited-section
-      // controls distinguish it from the inactive default-story placeholder.
+      // A first-page header always retains a stored line, including after inheritance.
       // An absent first story still has no frame and cannot use the default.
       first_header: !section.first_header_blocks.is_empty(),
       // Native first/even controls keep their existing line-frame ownership
-      // in later sections, including inherited stories. Only initial-section
-      // placeholders share the inactive default-story rule.
+      // in later sections, including inherited stories.
       first_footer: repeating_blocks_reserve_space(&section.first_footer_blocks, section_index > 0),
       even_header: repeating_blocks_reserve_space(&section.even_header_blocks, false),
       even_footer: repeating_blocks_reserve_space(&section.even_footer_blocks, section_index > 0),
@@ -35937,7 +36629,7 @@ fn measured_repeating_blocks_height_at(
   let content_width =
     (setup.width_pt - setup.margin_left_pt - setup.margin_right_pt).max(DEFAULT_FONT_SIZE_PT);
   let flow = FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: 0.0,
     paragraph_width_clamp_pt: 0.0,
     horizontal_rule_reference_width_pt: None,
@@ -36088,6 +36780,14 @@ fn layout_repeating_block(
           paragraph,
           flow.setup.doc_grid_line_pitch_pt,
         )
+      } else if previous.is_none()
+        && flow.text_segmentation == TextSegmentation::RepeatingSlot
+        && paragraph.format.spacing_before_auto == Some(true)
+      {
+        // A header starts at its authored distance from the page edge.
+        // Word drops automatic upper space here, retaining explicit space
+        // and the final paragraph's automatic lower space.
+        0.0
       } else {
         paragraph_upper_space(paragraph, flow.setup.doc_grid_line_pitch_pt)
       };
@@ -37178,6 +37878,21 @@ fn row_contains_internal_last_rendered_page_break(row: &TableRow) -> bool {
     .cells
     .iter()
     .any(cell_contains_internal_last_rendered_page_break)
+}
+
+fn cell_uses_cached_split(table: &Table, cell: &TableCell) -> bool {
+  // A nested floating table can move with its anchor after the containing
+  // cell is split. Its first page then fits a different number of lines.
+  // Use the measured cursor for both replay and remaining height. Multiple
+  // saved portions and nested block streams still need their own cursors.
+  table.placement.is_some()
+    && cell_contains_internal_last_rendered_page_break(cell)
+    && (!table.following_text_flow
+      || cell
+        .blocks
+        .iter()
+        .any(|block| !matches!(block, Block::Paragraph(_)))
+      || blocks_last_rendered_page_break_count(&cell.blocks) > 1)
 }
 
 fn cell_contains_internal_last_rendered_page_break(cell: &TableCell) -> bool {
@@ -38464,7 +39179,7 @@ fn lower_inline_chart_contents(
         title_top_adjustment_ratio: 0.0,
         title: chart.title_style.clone(),
         title_rich_style: None,
-        title_fill_color: chart.title_fill_color,
+        title_frame_style: chart.title_frame_style.clone().into(),
         label: chart.label_style.clone(),
         table_border: None,
         table_label_fill: None,
@@ -38496,6 +39211,7 @@ fn lower_inline_chart_contents(
         category_major_gridline_stroke: chart.category_major_gridline_stroke.clone(),
         category_minor_gridline_stroke: None,
         worksheet_3d_print: None,
+        worksheet_ticks: None,
         worksheet_plot_surface: None,
         worksheet_series_axis: None,
         series_axis_strokes: chart.series_axis_strokes.clone(),
@@ -39334,7 +40050,24 @@ impl<'a> TableFrameLayout<'a> {
 
     // Word's saved grid already includes the separated-cell gaps. Resolve
     // its full extent first; cell frames consume their shares of those gaps.
-    let available_width = area.content_width.max(DEFAULT_FONT_SIZE_PT);
+    // A percentage inline table must fit the narrowest text column it
+    // can flow into. Keep the actual column for placement.
+    let columns = area.columns;
+    let mut available_width = area.content_width.max(DEFAULT_FONT_SIZE_PT);
+    if !inside_table_cell
+      && table.placement.is_none()
+      && table.preferred_width_pct.is_some_and(|width| width > 0.0)
+      && columns.count > 1
+      && columns.explicit_count == columns.count
+    {
+      available_width = columns
+        .explicit_widths_pt
+        .iter()
+        .take(columns.count)
+        .copied()
+        .fold(available_width, f32::min)
+        .max(DEFAULT_FONT_SIZE_PT);
+    }
     let fixed_parent_fly = cell_owned_floating_table_has_fixed_parent(table);
     let explicit_fly_width =
       table.following_text_flow && table.placement.is_some() && table.preferred_width_pt.is_some();
@@ -40968,11 +41701,7 @@ impl<'a> TableFrameLayout<'a> {
       // A saved break switches the follow to a suffix or one saved
       // paragraph segment. Its cursor is local to those blocks. The
       // cached fragment measurement already accounts for that segment.
-      if cell.vertical_merge_continue
-        || (follow
-          && self.table.placement.is_some()
-          && cell_contains_internal_last_rendered_page_break(cell))
-      {
+      if cell.vertical_merge_continue || (follow && cell_uses_cached_split(self.table, cell)) {
         continue;
       }
       let consumed = cursors.get(cell_index).copied().unwrap_or_default();
@@ -41417,9 +42146,7 @@ impl<'a> TableFrameLayout<'a> {
     row: &TableRow,
     text_metrics: &mut TextMetrics,
   ) -> Option<f32> {
-    if !(self.table.placement.is_some() && row_contains_internal_last_rendered_page_break(row)) {
-      return None;
-    }
+    self.table.placement?;
     // SwTextFrame follows begin at the cursor after the cached page break.
     // A floating row can have unused space between its last master line and
     // the physical page cut; subtracting that entire cut from the row height
@@ -41436,7 +42163,7 @@ impl<'a> TableFrameLayout<'a> {
         &mut grid_index,
         row_cell_spacing_pt(self.table, row),
       );
-      if cell.vertical_merge_continue {
+      if cell.vertical_merge_continue || !cell_uses_cached_split(self.table, cell) {
         continue;
       }
       let Some(blocks) = table_cell_blocks_for_split_fragment(cell, true, true) else {
@@ -41445,8 +42172,7 @@ impl<'a> TableFrameLayout<'a> {
       if blocks.is_empty() {
         continue;
       }
-      let mut follow_cell = cell.clone();
-      follow_cell.blocks = blocks;
+      let follow_cell = TableCell { blocks, ..*cell };
       let cell_height = table_cell_split_follow_content_height(
         &follow_cell,
         cell_measure_width(self.table, row, cell, width),
@@ -41499,8 +42225,7 @@ impl<'a> TableFrameLayout<'a> {
       if blocks.is_empty() {
         continue;
       }
-      let mut segment = cell.clone();
-      segment.blocks = blocks;
+      let segment = TableCell { blocks, ..*cell };
       let height = table_cell_split_follow_content_height(
         &segment,
         cell_measure_width(self.table, row, cell, width),
@@ -41628,7 +42353,7 @@ impl<'a> TableFrameLayout<'a> {
     row: &RowFrame<'_, '_>,
     text_metrics: &mut TextMetrics,
   ) -> bool {
-    if self.table.placement.is_none() || !self.frame.split_allowed {
+    if !self.frame.split_allowed {
       return true;
     }
 
@@ -41641,6 +42366,44 @@ impl<'a> TableFrameLayout<'a> {
         row_cell_spacing_pt(self.table, row.row),
       );
       if cell.vertical_merge_continue || cell.text_rotation_deg.is_some() {
+        continue;
+      }
+      if self.table.placement.is_none() {
+        if let Some(index) = cell
+          .blocks
+          .iter()
+          .position(|block| !matches!(block, Block::Paragraph(_)))
+          && index > 0
+          && let Some((minimum, offset)) = text_fly_first_row(&cell.blocks[index])
+          && offset > 0.0
+        {
+          // Word admits the unpositioned master after the prefix first.
+          // If only the positioning offset overflows, move the parent row.
+          let prefix = TableCell {
+            blocks: cell.blocks[..index].to_vec(),
+            ..*cell
+          };
+          let prefix_height = table_cell_content_height_for_table(
+            &prefix,
+            cell_measure_width(self.table, row.row, cell, width),
+            TableCellMeasureContext::from(self.frame.block)
+              .with_cell_borders(self.table, row.row, cell),
+            self.table.following_text_flow,
+            self.frame.block.compatibility_mode,
+            text_metrics,
+          ) - cell.margins.top_pt
+            - cell.margins.bottom_pt;
+          let bottom = row.y
+            + row_top_border_space_extent(self.table, row.row_index, row.row)
+            + row_top_cell_margin_extent(row.row)
+            + prefix_height
+            + minimum
+            + row_bottom_cell_margin_extent(row.row);
+          let cut = self.row_split_content_bottom(row.row_index);
+          if fly_extent_fits(bottom, cut) && !fly_extent_fits(bottom + offset, cut) {
+            return false;
+          }
+        }
         continue;
       }
       let Some(table) = leading_cell_floating_table(&cell.blocks) else {
@@ -41703,9 +42466,10 @@ impl<'a> TableFrameLayout<'a> {
       } + placement.vertical_offset_pt;
       let positioned_bottom =
         positioned_top + master_height + row_bottom_cell_margin_extent(row.row);
-      if (positioned_bottom * units::TWIPS_PER_POINT).round()
-        > (self.row_split_content_bottom(row.row_index) * units::TWIPS_PER_POINT).round()
-      {
+      if !fly_extent_fits(
+        positioned_bottom,
+        self.row_split_content_bottom(row.row_index),
+      ) {
         return false;
       }
     }
@@ -41962,7 +42726,8 @@ impl<'a> TableFrameLayout<'a> {
         && let Some(row) = self.table.rows.get(start_row_index)
         && !row_has_separate_borders(self.table, row)
       {
-        let outer_top_width = self.paint_follow_top_border(current, y, start_row_index);
+        let outer_top_width =
+          self.paint_follow_top_border(current, y, start_row_index, split_row_follow);
         // A true row follow discards the previous physical row's inside edge.
         // Reserve the repeated table frame against the inset actually owned
         // by its follow cells; subtracting the source-row inset loses that
@@ -41996,7 +42761,7 @@ impl<'a> TableFrameLayout<'a> {
           .frame
           .unpainted_repeated_header_height_pt
           .set(self.frame.repeating_header_height);
-        let outer_top = self.paint_follow_top_border(current, y, start_row_index);
+        let outer_top = self.paint_follow_top_border(current, y, start_row_index, false);
         let source_top = self.table.rows.get(start_row_index).map_or(0.0, |row| {
           row_top_border_space_extent(self.table, start_row_index, row)
         });
@@ -42046,7 +42811,13 @@ impl<'a> TableFrameLayout<'a> {
     y
   }
 
-  fn paint_follow_top_border(&self, page: &mut Page, y: f32, row_index: usize) -> f32 {
+  fn paint_follow_top_border(
+    &self,
+    page: &mut Page,
+    y: f32,
+    row_index: usize,
+    split_row: bool,
+  ) -> f32 {
     if let Some(inset) = self
       .frame
       .whole_follow_top_border_space_extent(self.table, row_index)
@@ -42056,7 +42827,8 @@ impl<'a> TableFrameLayout<'a> {
       // the master row's cell-specific rules over the follow.
       return inset;
     }
-    if self.frame.first_whole_follow_row.get() == Some(row_index)
+    if (self.frame.first_whole_follow_row.get() == Some(row_index)
+      || (self.table.placement.is_none() && self.table.containing_table_layout.is_none()))
       && let Some(row) = self.table.rows.get(row_index)
       && !row.cells.is_empty()
       && row
@@ -42064,45 +42836,60 @@ impl<'a> TableFrameLayout<'a> {
         .iter()
         .all(|cell| cell.border_suppressions.top && cell.borders.top.is_none())
     {
-      // A complete moved row can suppress the entire exposed top even when
-      // its margins retain a distinct height/inset owner. Do not resurrect
-      // the master's outer rule or reserve its width in the following flow.
-      // True split rows and partially suppressed tops retain their own paths.
+      // An explicit nil across the exposed row also suppresses the repeated
+      // outer frame on an inline body table's split follow.
       return 0.0;
     }
-    let Some(first_row) = self.table.rows.first() else {
+    // A split body row exposes its own cell tops on the continuation.
+    // Varying the first row, table and continued cell independently leaves
+    // only the continued cell's explicit pen in both the paint and inset.
+    let exposed = self.table.rows.get(row_index).filter(|row| {
+      split_row
+        && row_index > 0
+        && self.table.placement.is_none()
+        && self.table.containing_table_layout.is_none()
+        && row.cells.iter().any(|cell| cell.borders.top.is_some())
+    });
+    let Some(edge_row) = exposed.or_else(|| self.table.rows.first()) else {
       return 0.0;
     };
     // A follow page repeats the table's outer top frame, not a top border
     // authored only on first-row cells. The KPI template has no table top
     // frame; replaying its first-row cell edge invents a green rule and moves
     // the follow row down by that rule's width.
-    if row_table_borders(self.table, first_row)
-      .and_then(|borders| borders.top)
-      .is_none()
+    if exposed.is_none()
+      && row_table_borders(self.table, edge_row)
+        .and_then(|borders| borders.top)
+        .is_none()
     {
       return 0.0;
     }
-    let spacing = row_cell_spacing_pt(self.table, first_row);
+    let spacing = row_cell_spacing_pt(self.table, edge_row);
     let coordinates =
-      collapsed_table_coordinates::Coordinates::for_row(self.table, &self.frame, first_row);
+      collapsed_table_coordinates::Coordinates::for_row(self.table, &self.frame, edge_row);
+    let exposed_frame = exposed.map(|row| self.row_frame(row, row_index, y));
     let paint_start = page.items.len();
-    let mut x = row_grid_left(&self.frame, first_row, spacing);
-    let mut grid_index = first_row.grid_before;
+    let mut x = row_grid_left(&self.frame, edge_row, spacing);
+    let mut grid_index = edge_row.grid_before;
     let mut top_width: f32 = 0.0;
-    for (cell_index, cell) in first_row.cells.iter().enumerate() {
+    for (cell_index, cell) in edge_row.cells.iter().enumerate() {
       let cell_grid_index = grid_index;
       let width = spanned_cell_width(cell, &self.frame.column_widths, &mut grid_index, spacing);
-      if let Some(border) = cell_horizontal_border(self.table, 0, cell_grid_index, cell, true) {
+      let border = if exposed.is_some() {
+        fragment_cell_horizontal_border(self.table, edge_row, cell, true)
+      } else {
+        cell_horizontal_border(self.table, 0, cell_grid_index, cell, true)
+      };
+      if let Some(border) = border {
         let left = if coordinates.is_none() && cell_index == 0 {
-          x - vertical_border(self.table, first_row, cell_index, true)
+          x - vertical_border(self.table, edge_row, cell_index, true)
             .map_or(0.0, |edge| edge.width_pt / 2.0)
         } else {
           x
         };
-        let right = if coordinates.is_none() && cell_index + 1 == first_row.cells.len() {
+        let right = if coordinates.is_none() && cell_index + 1 == edge_row.cells.len() {
           x + width
-            + vertical_border(self.table, first_row, cell_index, false)
+            + vertical_border(self.table, edge_row, cell_index, false)
               .map_or(0.0, |edge| edge.width_pt / 2.0)
         } else {
           x + width
@@ -42116,8 +42903,20 @@ impl<'a> TableFrameLayout<'a> {
             horizontal_table_border_center(y, border),
           ),
           border,
-          inline_collapsed_row_has_vertical_margin_overlap(self.table, first_row),
-          coordinates,
+          inline_collapsed_row_has_vertical_margin_overlap(self.table, edge_row),
+          if exposed_frame
+            .as_ref()
+            .is_some_and(|frame| frame.uses_solid_cell_horizontal_bounds(border))
+          {
+            collapsed_table_coordinates::Coordinates::for_solid_cell(
+              coordinates,
+              self.table,
+              &self.frame,
+              edge_row,
+            )
+          } else {
+            coordinates
+          },
         );
         top_width = top_width.max(top_border_space_extent(Some(border)));
       }
@@ -42137,7 +42936,35 @@ impl<'a> TableFrameLayout<'a> {
     // complete-row fits; the same owner must bound partial row content and
     // its authored minimum. Native nil/.75/1.5pt border controls distinguish
     // the three cuts without changing the logical row's flow height.
-    self.frame.block.content_bottom - row_bottom_border_paint_extent(self.table, row_index)
+    let closing = row_bottom_border_paint_extent(self.table, row_index);
+    let cut = self.frame.block.content_bottom - closing;
+    if closing == 0.0
+      || self.table.containing_table_layout.is_none()
+      || self.table.placement.is_some()
+    {
+      return cut;
+    }
+    // At a nested page cut Word measures the two outer rules together.
+    // Row layout has already taken their integral twips. Two half-twips
+    // consume one more twip at an exact page boundary, either alone fits.
+    let remainder = |row: &TableRow, top| {
+      row
+        .cells
+        .iter()
+        .filter_map(|cell| fragment_cell_horizontal_border(self.table, row, cell, top))
+        .max_by(|a, b| a.width_pt.total_cmp(&b.width_pt))
+        .map_or(0.0, collapsed_rule_fraction_twips)
+    };
+    let extra_twips =
+      remainder(&self.table.rows[0], true) + remainder(&self.table.rows[row_index], false);
+    if extra_twips < 1.0 {
+      return cut;
+    }
+    // Convert the two coordinates separately. Subtracting the rule in
+    // points first can round an exact twip up across the page boundary.
+    let page_twips = self.frame.block.content_bottom * units::TWIPS_PER_POINT;
+    let border_twips = closing * units::TWIPS_PER_POINT + extra_twips;
+    cut.min((page_twips - border_twips).ceil() / units::TWIPS_PER_POINT)
   }
 
   fn minimum_split_fragment_height(&self, row_index: usize, row: &TableRow) -> f32 {
@@ -42526,6 +43353,7 @@ struct RowBottomBorderReplacement {
   item_index: usize,
   cell_index: usize,
   bounds: (f32, f32),
+  covered_by_merge: bool,
 }
 
 type NestedCellFollowsMap = std::collections::BTreeMap<(usize, usize), NestedCellFollows>;
@@ -42677,6 +43505,8 @@ impl TableFrame {
         let cell = &row.cells[replacement.cell_index];
         let border = if page_end {
           fragment_cell_horizontal_border(table, row, cell, false)
+        } else if replacement.covered_by_merge {
+          None
         } else {
           cell_inherited_horizontal_border(table, row, cell, false)
         };
@@ -42703,6 +43533,11 @@ impl TableFrame {
     } else {
       replace(&mut page.items);
     }
+  }
+
+  fn exposes_row_top(&self, row_index: usize) -> bool {
+    self.first_whole_follow_row.get() == Some(row_index)
+      && self.repeated_header_follow_row.get() != Some(row_index)
   }
 
   fn whole_follow_top_border_space_extent(&self, table: &Table, row_index: usize) -> Option<f32> {
@@ -42740,7 +43575,14 @@ impl TableFrame {
     }
     // Bottom padding belongs to the far edge of this row. It cannot carry
     // the preceding page's insideH into the first cell line on the follow.
-    if row_has_vertical_merge_context(table, row_index) || row_top_cell_margin_extent(row) != 0.0 {
+    // A continued merged cell exposes its own top on a new page. The
+    // preceding bottom stays on the master even for its ordinary siblings.
+    if row_top_cell_margin_extent(row) != 0.0
+      || (row_has_vertical_merge_context(table, row_index)
+        && (table.placement.is_some()
+          || table.containing_table_layout.is_some()
+          || row_has_separate_borders(table, row)))
+    {
       return None;
     }
     Some(
@@ -43062,7 +43904,7 @@ impl RowFrame<'_, '_> {
       cell_content_cursors,
       fragment_index,
       continues_row,
-      paint_bottom_pt,
+      mut paint_bottom_pt,
       page_owned_wrap_bottom_pt,
     } = fragment;
     let unwrapped_row_bottom = row_bottom;
@@ -43082,6 +43924,22 @@ impl RowFrame<'_, '_> {
       .min(self.table_frame.block.content_bottom);
     let text_master_bottom =
       self.text_master_fragment_bottom(current, text_metrics, row_top, row_bottom, content_offset);
+    // Before compatibility mode 15, Word fits the lines of a nested row
+    // with its bottom margin reserved, then paints the closing rule inside
+    // the last line's lower edge. Keep the full extent for the text cursor.
+    if continues_row
+      && self.table_frame.block.compatibility_mode < 15
+      && self.table.containing_table_layout.is_some()
+      && self.table.placement.is_none()
+      && !row_has_separate_borders(self.table, self.row)
+      && let Some(bottom) = text_master_bottom
+    {
+      paint_bottom_pt = Some(
+        bottom
+          - row_bottom_cell_margin_extent(self.row)
+          - row_bottom_border_paint_extent(self.table, self.row_index),
+      );
+    }
     // A physical page cut admits complete lowers. The cut is only an upper
     // bound on the painted box of a top-aligned row with inline pictures
     // or an intermediate text fragment of a floating row.
@@ -43133,8 +43991,12 @@ impl RowFrame<'_, '_> {
     let mut cell_left = row_grid_left(self.table_frame, self.row, cell_spacing_pt);
     let mut next_cell_content_cursors = Vec::with_capacity(self.row.cells.len());
     let mut pending_page_owned_cell_text = false;
+    let mut pending_fly_follow = false;
     let mut page_owned_content_bottom = unwrapped_row_bottom;
     let mut flow_content_bottom: Option<f32> = None;
+    // Only settle the row when every cell reports a retained lower.
+    // A sibling may still need the provisional cut.
+    let mut retained_bottom = (continues_row && !self.row.exact_height).then_some(row_top);
     let mut own_cell_fragment_indices = Vec::with_capacity(self.row.cells.len());
     let spacing_paint = self
       .row
@@ -43275,9 +44137,13 @@ impl RowFrame<'_, '_> {
         background_items.push(index);
       }
       pending_page_owned_cell_text |= content_result.pending_page_owned_text;
+      pending_fly_follow |= content_result.pending_fly_follow;
       if let Some(bottom) = content_result.physical_bottom_pt {
         page_owned_content_bottom = page_owned_content_bottom.max(bottom);
       }
+      retained_bottom = retained_bottom
+        .zip(content_result.retained_bottom_pt)
+        .map(|(a, b)| a.max(b));
       if let Some(bottom) = content_result.flow_content_bottom_pt {
         flow_content_bottom = Some(flow_content_bottom.map_or(bottom, |old| old.max(bottom)));
       }
@@ -43392,6 +44258,12 @@ impl RowFrame<'_, '_> {
     // The row's decorations, item intervals and clips still belong to the
     // physical page on which this fragment started, not to that later leaf.
     let current = row_start.owner_page_mut(current, pages);
+    // A provisional split can already contain the last child follow and
+    // its trailing paragraphs. Only intermediate follows stop at the fly.
+    let completed_nested_cell_stream = self.nested_cell_stream_complete();
+    let retains_split_fly = pending_fly_follow
+      && !self.row.exact_height
+      && self.row.cells.iter().all(cell_has_direct_split_fly);
     let mut visual_bottom = if paint_bottom_pt.is_some() {
       paint_bottom
     } else {
@@ -43401,9 +44273,17 @@ impl RowFrame<'_, '_> {
         row_bottom,
         content_offset,
         row_item_start,
+        retains_split_fly || completed_nested_cell_stream,
       )
     };
-    if let Some(lower) = completed_lower_bottom {
+    if let Some(bottom) = retained_bottom {
+      let minimum = row_top + self.row.height_pt.unwrap_or_default();
+      visual_bottom = bottom.max(minimum).clamp(row_top, visual_bottom);
+    }
+    if let Some(mut lower) = completed_lower_bottom {
+      if self.table.following_text_flow && self.table_frame.block.compatibility_mode < 15 {
+        lower -= row_bottom_border_paint_extent(self.table, self.row_index);
+      }
       visual_bottom = lower.clamp(row_top, visual_bottom);
     }
     if page_owned_wrap_bottom_pt.is_some() {
@@ -43415,16 +44295,9 @@ impl RowFrame<'_, '_> {
         page_owned_content_bottom.clamp(unwrapped_row_bottom, row_bottom)
       };
     }
-    if (self.table.placement.is_none()
-      || self.row.cells.iter().enumerate().all(|(cell, _)| {
-        self
-          .table_frame
-          .nested_cell_follows
-          .borrow()
-          .get(&(self.row_index, cell))
-          .is_some_and(|follows| follows.pages.is_empty())
-      }))
+    if (self.table.placement.is_none() || completed_nested_cell_stream)
       && content_offset > LAYOUT_EPSILON_PT
+      && !retains_split_fly
       && row_contains_following_text_flow_table(self.row)
       && let Some(flow_bottom) = flow_content_bottom
     {
@@ -43509,21 +44382,24 @@ impl RowFrame<'_, '_> {
       cell_content_cursors: next_cell_content_cursors,
       pending_page_owned_cell_text,
       visual_bottom_pt: visual_bottom,
-      completed_nested_cell_stream: self.row.cells.iter().enumerate().all(|(cell, _)| {
-        self
+      completed_nested_cell_stream,
+      pending_nested_cell_pages: pending_fly_follow
+        || self
           .table_frame
           .nested_cell_follows
           .borrow()
-          .get(&(self.row_index, cell))
-          .is_some_and(|follows| follows.pages.is_empty())
-      }),
-      pending_nested_cell_pages: self
-        .table_frame
-        .nested_cell_follows
-        .borrow()
-        .iter()
-        .any(|((row, _), follows)| *row == self.row_index && !follows.pages.is_empty()),
+          .iter()
+          .any(|((row, _), follows)| *row == self.row_index && !follows.pages.is_empty()),
     }
+  }
+
+  fn nested_cell_stream_complete(&self) -> bool {
+    let follows = self.table_frame.nested_cell_follows.borrow();
+    (0..self.row.cells.len()).all(|cell| {
+      follows
+        .get(&(self.row_index, cell))
+        .is_some_and(|follows| follows.pages.is_empty())
+    })
   }
 
   fn supports_split_text(cell: &TableCell) -> bool {
@@ -43534,20 +44410,20 @@ impl RowFrame<'_, '_> {
 
   fn can_settle_row_lowers(&self, fragment_index: usize) -> bool {
     if self.row.exact_height
-      || self.table.following_text_flow
       || row_has_separate_borders(self.table, self.row)
       || row_has_vertical_merge_context(self.table, self.row_index)
     {
       return false;
     }
     if self.table.placement.is_some() {
-      // The first fragment uses text_master_fragment_bottom. A follow
-      // already knows the exact interval consumed since the previous cut.
-      return fragment_index > 0
+      // A body fly already settled its master before aligning the cells.
+      // A nested fly uses the containing cell's deadline for admission.
+      // Once the lines fit, its closing rule follows the consumed text.
+      return (fragment_index > 0 || self.table.following_text_flow)
         && self.row.cells.iter().all(|cell| {
           cell.vertical_alignment == TableCellVerticalAlignment::Top
             && Self::supports_split_text(cell)
-            && !cell_contains_internal_last_rendered_page_break(cell)
+            && !cell_uses_cached_split(self.table, cell)
         });
     }
     let mut has_picture = false;
@@ -43788,6 +44664,7 @@ impl RowFrame<'_, '_> {
     row_bottom: f32,
     content_offset: f32,
     row_item_start: usize,
+    use_fly_extent: bool,
   ) -> f32 {
     if self.row.exact_height {
       return row_bottom;
@@ -43910,15 +44787,9 @@ impl RowFrame<'_, '_> {
       // still grows the parent, even when the remaining logical row advance
       // is shorter. An intermediate master can instead shrink to its lowers.
       let resolved_bottom = if original_master_cut
+        || use_fly_extent
         || !current.pending_floating_table_follows.is_empty()
-        || self.row.cells.iter().enumerate().all(|(cell, _)| {
-          self
-            .table_frame
-            .nested_cell_follows
-            .borrow()
-            .get(&(self.row_index, cell))
-            .is_some_and(|follows| follows.pages.is_empty())
-        }) {
+      {
         physical_bottom
       } else {
         physical_bottom.max(row_bottom)
@@ -44102,8 +44973,13 @@ impl RowFrame<'_, '_> {
     border: BorderStyle,
   ) -> HorizontalTableBorderJunction {
     let mut junction = self.horizontal_border_junction_at_position(x, top_edge, detached_top);
-    if !border.compound && border.dash_pattern == BorderDashPattern::FineDashed {
-      // A real horizontal continuation changes the dashSmallGap corner's
+    if !border.compound && border.dash_pattern == BorderDashPattern::DashDotStroked {
+      // Only a single, unbroken horizontal brush shares its face across
+      // the two segments. A change of pen still needs both end caps.
+      junction.has_horizontal_continuation =
+        self.horizontal_borders_at_position(x, top_edge) == [Some(border); 2];
+    } else if !border.compound && border.dash_pattern == BorderDashPattern::FineDashed {
+      // A real horizontal continuation changes the patterned corner's
       // brush axis, including on the first/last row. A grid index alone
       // cannot distinguish a crossing from an adjacent cell's nil edge.
       junction.has_horizontal_continuation =
@@ -44138,6 +45014,11 @@ impl RowFrame<'_, '_> {
       if let Some(((_, previous_end), previous_border)) = segments.last_mut()
         && *previous_border == border
         && (*previous_end - start).abs() <= LAYOUT_EPSILON_PT
+        // A perpendicular under a spanning cell restarts Word's diagonal
+        // bitmap, even when both adjacent cells resolve to the same pen.
+        && !(border.dash_pattern == BorderDashPattern::DashDotStroked
+          && self.table.rows.get(self.row_index + 1).is_some_and(|next|
+            self.vertical_border_at_position(next, start).is_some()))
       {
         *previous_end = end;
       } else {
@@ -44373,8 +45254,7 @@ impl RowFrame<'_, '_> {
         .cells
         .iter()
         .any(|cell| cell.border_suppressions.bottom);
-    let first_whole_follow = self.table_frame.first_whole_follow_row.get() == Some(self.row_index)
-      && self.table_frame.repeated_header_follow_row.get() != Some(self.row_index);
+    let first_whole_follow = self.table_frame.exposes_row_top(self.row_index);
     let previous_top_coverage = previous_row
       .filter(|&(row_index, page_index, bottom)| {
         row_index + 1 == self.row_index
@@ -44533,6 +45413,7 @@ impl RowFrame<'_, '_> {
     }
 
     let cell_spacing_pt = self.cell_spacing_pt();
+    let top_margin = row_top_cell_margin_extent(self.row);
     let mut left_pt = row_grid_left(self.table_frame, self.row, cell_spacing_pt);
     let mut grid_index = self.row.grid_before;
     for (cell_index, cell) in self.row.cells.iter().enumerate() {
@@ -44571,8 +45452,44 @@ impl RowFrame<'_, '_> {
       } else {
         [(0.0, 0.0); 2]
       };
+      // The padding strip ends at the inside of each side pen. A clip
+      // through the middle of a cell has no perpendicular edge there.
+      let padding_sides = |left: f32, right: f32| {
+        let side = |edge, leading| {
+          if top_margin > 0.0 && edge {
+            vertical_border(self.table, self.row, cell_index, leading)
+          } else {
+            None
+          }
+        };
+        [side(left <= left_pt, true), side(right >= right_pt, false)]
+      };
+      // A shared rule is drawn by the preceding row, but the padding and
+      // fractional strip below the solid pen belong to this cell's brush.
+      if let Some(grid) = coordinates
+        && !cell.vertical_merge_continue
+        && let Some(paint) = cell.shading.filter(|paint| paint.is_visible())
+        && let Some((start, end)) = previous_top_coverage
+        && left_pt < end
+        && right_pt > start
+        && let Some(border) =
+          cell_horizontal_border(self.table, self.row_index, grid_index, cell, true)
+        && self.uses_solid_cell_horizontal_bounds(border)
+      {
+        grid.paint_top_remainder(
+          current,
+          (left_pt.max(start), row_top, right_pt.min(end)),
+          border,
+          top_margin,
+          padding_sides(start, end),
+          paint,
+        );
+      }
       for (segment_left, segment_right) in top_ranges {
-        if segment_left >= segment_right || cell.vertical_merge_continue || uniform_top.is_some() {
+        if segment_left >= segment_right
+          || (cell.vertical_merge_continue && !first_whole_follow)
+          || uniform_top.is_some()
+        {
           continue;
         }
         let Some(border) = (if first_whole_follow {
@@ -44666,11 +45583,29 @@ impl RowFrame<'_, '_> {
             border,
             inline_collapsed_row_has_vertical_margin_overlap(self.table, self.row),
             if resolved_bounds {
-              coordinates.map(collapsed_table_coordinates::Coordinates::with_solid_cell_bounds)
+              collapsed_table_coordinates::Coordinates::for_solid_cell(
+                coordinates,
+                self.table,
+                self.table_frame,
+                self.row,
+              )
             } else {
               coordinates
             },
           );
+          if resolved_bounds
+            && let Some(grid) = coordinates
+            && let Some(paint) = cell.shading.filter(|paint| paint.is_visible())
+          {
+            grid.paint_top_remainder(
+              current,
+              (border_left, row_top, border_right),
+              border,
+              top_margin,
+              padding_sides(border_left, border_right),
+              paint,
+            );
+          }
           if coordinates.is_none() {
             self.connect_horizontal_band_ends(
               current,
@@ -44684,17 +45619,17 @@ impl RowFrame<'_, '_> {
         }
       }
 
-      let continues_into_next = self
-        .table
-        .rows
-        .get(self.row_index + 1)
-        .and_then(|row| row_cell_at_grid(row, grid_index))
-        .is_some_and(|next_cell| next_cell.vertical_merge_continue);
       // A text master ends this physical cell even when its logical rowspan
       // continues on another page. Native aligned-rowspan controls paint the
       // master's own bottom here; only an interior covered edge is hidden.
-      if (!continues_into_next || text_master) && uniform_bottom.is_none() {
-        let special_border = if let Some(follow_index) = self
+      if uniform_bottom.is_none() {
+        let covered_by_merge = !text_master
+          && table_cell_has_vertical_merge_follow(self.table, self.row_index, grid_index);
+        let special_border = if covered_by_merge {
+          // Suppress an internal rowspan edge until a physical page break
+          // exposes this row's own bottom. A wrap gap keeps it covered.
+          Some(None)
+        } else if let Some(follow_index) = self
           .table_frame
           .body_row_below_repeated_header(self.row_index)
         {
@@ -44726,7 +45661,11 @@ impl RowFrame<'_, '_> {
         let outer = fragment_cell_horizontal_border(self.table, self.row, cell, false);
         let may_detach = !text_master
           && self.row_index + 1 < self.table.rows.len()
-          && (own != outer || segments.iter().any(|(_, border)| Some(*border) != own));
+          && if covered_by_merge {
+            outer.is_some()
+          } else {
+            own != outer || segments.iter().any(|(_, border)| Some(*border) != own)
+          };
         let bottom_start = current.items.len();
         for (segment_bounds, border) in segments {
           if full_width_bottom && row_borders.and_then(|borders| borders.bottom) == Some(border) {
@@ -44743,6 +45682,7 @@ impl RowFrame<'_, '_> {
             item_index: current.items.len(),
             cell_index,
             bounds: (left_pt, right_pt),
+            covered_by_merge,
           });
           current.items.push(PageItem::Group(shared_ink));
         }
@@ -44777,7 +45717,7 @@ impl RowFrame<'_, '_> {
       self
         .table_frame
         .defer_collapsed_horizontal_paint(current, paint_start);
-    } else if !self.table.wordprocessing_shape_paint_grid {
+    } else if !self.table.uses_shape_paint_grid() {
       self.paint_outer_band_corners(current, row_top, row_bottom);
     }
   }
@@ -44923,12 +45863,18 @@ impl RowFrame<'_, '_> {
         border,
         inline_collapsed_row_has_vertical_margin_overlap(self.table, self.row),
         if resolved_bounds {
-          coordinates.map(collapsed_table_coordinates::Coordinates::with_solid_cell_bounds)
+          collapsed_table_coordinates::Coordinates::for_solid_cell(
+            coordinates,
+            self.table,
+            self.table_frame,
+            self.row,
+          )
         } else {
-          coordinates.map(collapsed_table_coordinates::Coordinates::lower_edge)
-        },
+          coordinates
+        }
+        .map(collapsed_table_coordinates::Coordinates::lower_edge),
       );
-      if coordinates.is_none() && !self.table.wordprocessing_shape_paint_grid {
+      if coordinates.is_none() && !self.table.uses_shape_paint_grid() {
         let body = paint_start..current.items.len();
         self.connect_horizontal_band_ends(
           current,
@@ -44953,7 +45899,7 @@ impl RowFrame<'_, '_> {
   ) {
     if !border.compound
       || border.dash_pattern != BorderDashPattern::Solid
-      || self.table.wordprocessing_shape_paint_grid
+      || self.table.uses_shape_paint_grid()
     {
       return;
     }
@@ -44974,13 +45920,19 @@ impl RowFrame<'_, '_> {
       };
       if (x - edge).abs() <= LAYOUT_EPSILON_PT {
         if let Some(vertical) = stronger_border(junction.above, junction.below) {
-          table_border_corners::trim_outer_opaque_body(
+          let outer = if top {
+            self.row_index == 0
+          } else {
+            self.row_index + 1 == self.table.rows.len()
+          };
+          table_border_corners::trim_outer_body(
             current,
             body.clone(),
             x,
             border,
             vertical,
             leading,
+            outer.then_some(top),
           );
         }
       } else {
@@ -45129,7 +46081,7 @@ impl RowFrame<'_, '_> {
       cell_vertical_join_top_extent(
         self.table,
         self.row,
-        self.row_index,
+        (!self.table_frame.exposes_row_top(self.row_index)).then_some(self.row_index),
         0,
         self.row.grid_before,
         true,
@@ -45174,7 +46126,7 @@ impl RowFrame<'_, '_> {
       cell_vertical_join_top_extent(
         self.table,
         self.row,
-        self.row_index,
+        (!self.table_frame.exposes_row_top(self.row_index)).then_some(self.row_index),
         last_cell_index,
         grid,
         false,
@@ -45226,7 +46178,7 @@ impl RowFrame<'_, '_> {
     let inline_body = self.table.placement.is_none() && !self.table.in_header_footer;
     (inline_body || page_owned_repeating_table(self.table))
       && self.table.containing_table_layout.is_none()
-      && !self.table.wordprocessing_shape_paint_grid
+      && !self.table.uses_shape_paint_grid()
       && !self.table_frame.direct_text_frame_story_owner
       && !self.table.right_to_left
       && self.table_frame.block.compatibility_mode < 15
@@ -45255,19 +46207,56 @@ impl RowFrame<'_, '_> {
       // perpendicular leaves no gap. At an interior crossing Word retains
       // the wider through solid; the outside endpoints meet the side rail.
       let saved_grid = saved_grid_alignment_offset(self.table).is_some();
+      let padded_below = !top_edge
+        && self
+          .table
+          .rows
+          .get(self.row_index + 1)
+          .is_some_and(|row| row_top_cell_margin_extent(row) > 0.0);
       let mut inset = |x: f32, leading: bool| {
         let junction = self.horizontal_border_junction_at_position(x, top_edge, detached_top);
         let outer = (x - self.table_frame.row_grid_origin(self.row)).abs() <= LAYOUT_EPSILON_PT
           || (x - self.table_frame.row_grid_end(self.row)).abs() <= LAYOUT_EPSILON_PT;
         match (junction.above, junction.below) {
           (Some(a), Some(b))
-            if saved_grid
-              && collapsed_table_coordinates::simple(Some(a))
-              && collapsed_table_coordinates::simple(Some(b)) =>
+            if !outer
+              && !(top_edge
+                && self.table_frame.first_whole_follow_row.get() == Some(self.row_index))
+              && a == b
+              && !a.compound
+              && a.dash_pattern == BorderDashPattern::FineDashed
+              && a.width_pt >= border.width_pt
+              && let Some(grid) = collapsed_table_coordinates::Coordinates::for_vertical_row(
+                self.table,
+                self.table_frame,
+                self.row,
+              ) =>
           {
-            // On a saved DOC grid equal-width sides carry the upper pen
-            // through the band. At an interior crossing the horizontal
-            // wins a tie. Paint a shared square only once.
+            // At equal widths an uninterrupted dashed pen owns the crossing.
+            // Both horizontal neighbours end at it. Emit the tile only once.
+            if leading {
+              let origin = wordprocessing_table_device::source_coordinate(grid_y);
+              let end = origin + collapsed_table_coordinates::paint_width(Some(border));
+              grid.paint_vertical_dashes(
+                current,
+                (x, origin, end),
+                TableVerticalJoinInset::default(),
+                a,
+              );
+            }
+            a.width_pt * 0.5
+          }
+          (Some(a), Some(b))
+            if collapsed_table_coordinates::simple(Some(a))
+              && collapsed_table_coordinates::simple(Some(b))
+              && (saved_grid
+                || (a == b
+                  && padded_below
+                  && (outer || !self.horizontal_border_continues_at_position(x, top_edge)))) =>
+          {
+            // A padded strip ends at the through side, even when a nil
+            // neighbour makes that side an interior grid line. On a saved
+            // DOC grid the horizontal still wins an interior tie.
             if a.width_pt != b.width_pt {
               return if outer {
                 -a.width_pt.max(b.width_pt) * 0.5
@@ -45275,10 +46264,10 @@ impl RowFrame<'_, '_> {
                 0.0
               };
             }
-            if !outer && a.width_pt <= border.width_pt {
+            if saved_grid && !outer && a.width_pt <= border.width_pt {
               return 0.0;
             }
-            if outer || leading {
+            if !saved_grid || outer || leading {
               push_table_border_line_with_coordinates(
                 current,
                 (x, grid_y, x, grid_y + border.width_pt),
@@ -45481,7 +46470,7 @@ impl CellFrame<'_, '_> {
       },
       fragment,
     );
-    if measure_flow_bottom {
+    if measure_flow_bottom && result.retained_bottom_pt.is_none() {
       let page = content_start.owner_page_mut(current, pages);
       result.flow_content_bottom_pt = page.items[content_start.current_items_len..]
         .iter()
@@ -45524,6 +46513,16 @@ impl CellFrame<'_, '_> {
         // Replaying the source at a negative origin would create a new fly
         // and detach it from the continuation of its original anchor.
         let mut follow = follows.pages.pop_front().unwrap();
+        let mut result = TableCellFormatResult::default();
+        if follows.pages.is_empty() {
+          result.content_cursor = Some(follows.content_height_pt);
+        } else {
+          result.content_cursor = Some(content_offset);
+          if let Some(child) = inline_table_with_split_fly(content_cell) {
+            result.retained_bottom_pt =
+              retained_inline_bottom(&follow, child, row_bottom_cell_margin_extent(self.row));
+          }
+        }
         offset_page_frame_records(&mut follow, current.items.len());
         current.items.append(&mut follow.items);
         current.frame_fragments.append(&mut follow.frame_fragments);
@@ -45537,12 +46536,7 @@ impl CellFrame<'_, '_> {
         current
           .pending_floating_table_follows
           .append(&mut follow.pending_floating_table_follows);
-        return Some(if follows.pages.is_empty() {
-          follows.content_height_pt
-        } else {
-          content_offset
-        })
-        .into();
+        return result;
       }
     }
     let separate_borders = row_has_separate_borders(self.table, self.row);
@@ -45697,11 +46691,7 @@ impl CellFrame<'_, '_> {
             .round(),
       track_content_cursor,
       continues_row,
-      // Inline merged stories use their physical frame and consumed lower
-      // cursor, including exact rows. A saved paginator marker does not
-      // override that geometry. Split-fly stories retain their separate path.
-      use_cached_break_inside_block: self.table.placement.is_some()
-        && cell_contains_internal_last_rendered_page_break(self.cell),
+      use_cached_break_inside_block: cell_uses_cached_split(self.table, self.cell),
     })
   }
 
@@ -45932,7 +46922,7 @@ impl CellFrame<'_, '_> {
         cell_vertical_join_top_extent(
           self.table,
           self.row,
-          self.row_index,
+          Some(self.row_index),
           self.cell_index,
           self.grid_start,
           false,
@@ -45983,26 +46973,64 @@ impl CellFrame<'_, '_> {
         self.table_frame,
         self.row,
       );
-      let inset = if uses_local_table_border_junctions(self.table, self.row, border, coordinates) {
+      let join = || {
         cell_vertical_join_top_extent(
           self.table,
           self.row,
-          self.row_index,
+          (!self.table_frame.exposes_row_top(self.row_index)).then_some(self.row_index),
           self.cell_index,
           self.grid_start,
           true,
         )
+      };
+      if !border.compound
+        && matches!(
+          border.dash_pattern,
+          BorderDashPattern::FineDashed | BorderDashPattern::Dotted
+        )
+        && let Some(grid) = coordinates
+      {
+        let start = wordprocessing_table_device::source_coordinate(row_top);
+        let bottom = fragment_cell_horizontal_border(self.table, self.row, cell, false);
+        let end = grid.vertical_end(row_bottom, bottom);
+        let mut inset = join();
+        if border.dash_pattern == BorderDashPattern::Dotted {
+          // The dotted stroke restarts at the row's common print inset.
+          // The local horizontal pen can end earlier, leaving a short stub.
+          let reserve = self
+            .table_frame
+            .whole_follow_top_border_space_extent(self.table, self.row_index)
+            .unwrap_or_else(|| row_top_border_space_extent(self.table, self.row_index, self.row));
+          inset.layout_pt = reserve;
+        }
+        if grid.paint_vertical_dashes(current, (self.left_pt, start, end), inset, border) {
+          return;
+        }
+      }
+      let inset = if uses_local_table_border_junctions(self.table, self.row, border, coordinates) {
+        join()
       } else {
         TableVerticalJoinInset::default()
       };
-      push_table_vertical_join_prefix(current, self.left_pt, row_top, inset, border);
+      let x = if !border.compound
+        && border.dash_pattern == BorderDashPattern::DashDotStroked
+        && row_cell_spacing_pt(self.table, self.row) <= 0.0
+      {
+        // Use the same two printer coordinates as the horizontal face.
+        let center =
+          stroked_border::grid_coordinate(self.table_frame.row_grid_origin(self.row), self.left_pt);
+        center as f32 * (units::POINTS_PER_INCH / WORD_FIXED_OUTPUT_DPI)
+      } else {
+        self.left_pt
+      };
+      push_table_vertical_join_prefix(current, x, row_top, inset, border);
       push_cell_vertical_border_line(
         current,
         self.table,
         self.row,
         coordinates,
         self.row_index,
-        (self.left_pt, row_top + inset.layout_pt..row_bottom),
+        (x, row_top + inset.layout_pt..row_bottom),
         border,
       );
     }
@@ -46281,6 +47309,44 @@ fn blocks_contain_following_text_flow_cell_floating(blocks: &[Block]) -> bool {
       .iter()
       .any(row_contains_following_text_flow_cell_floating),
     Block::Frame(frame) => blocks_contain_following_text_flow_cell_floating(&frame.blocks),
+  })
+}
+
+fn retained_inline_bottom(page: &Page, child: &Table, margin: f32) -> Option<f32> {
+  let border = table_bottom_border_paint_extent(child);
+  page
+    .frame_fragments
+    .iter()
+    .filter(|f| {
+      f.kind == FrameFragmentKind::TableRow
+        && matches!(
+          f.split,
+          FragmentSplitKind::Master | FragmentSplitKind::Follow
+        )
+    })
+    .filter_map(|f| f.bounds)
+    .map(|b| b.y_pt + b.height_pt + border + margin)
+    .reduce(f32::max)
+}
+
+fn cell_has_direct_split_fly(cell: &TableCell) -> bool {
+  cell.blocks.iter().any(|block| {
+    matches!(block, Block::Table(table) if table.following_text_flow && table.placement.is_some())
+  })
+}
+
+fn inline_table_with_split_fly(cell: &TableCell) -> Option<&Table> {
+  cell.blocks.iter().find_map(|block| {
+    let Block::Table(table) = block else {
+      return None;
+    };
+    (table.placement.is_none()
+      && table
+        .rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .any(cell_has_direct_split_fly))
+    .then_some(table)
   })
 }
 
@@ -46672,15 +47738,26 @@ fn cell_horizontal_layout_border(
   cell: &TableCell,
   top_edge: bool,
 ) -> Option<BorderStyle> {
+  let row = table.rows.get(row_index)?;
+  if row_has_separate_borders(table, row) {
+    // Word reserves the outside rule on the first and last row even when
+    // the separate cell painter uses insideH. An explicit cell edge (also
+    // nil) overrides that reserve. Interior rows have no shared winner.
+    let outside = if top_edge {
+      row_index == 0
+    } else {
+      row_index + 1 == table.rows.len()
+    };
+    return if outside {
+      fragment_cell_horizontal_border(table, row, cell, top_edge)
+    } else {
+      cell_inherited_horizontal_border(table, row, cell, top_edge)
+    };
+  }
   let combine = larger_border_layout_extent;
   let mut border =
     resolve_cell_horizontal_border(table, row_index, grid_index, cell, top_edge, combine);
-  if cell.grid_span <= 1
-    || table
-      .rows
-      .get(row_index)
-      .is_some_and(|row| row_has_separate_borders(table, row))
-  {
+  if cell.grid_span <= 1 {
     return border;
   }
   let adjacent_row = if top_edge {
@@ -47090,9 +48167,12 @@ fn table_preferred_width_basis(
   let (Some(first), Some(last)) = (row.cells.first(), row.cells.last()) else {
     return content_width;
   };
+  // Resolve insideV before sizing the edit grid, as for the printer
+  // text origin. A direct cell rule or nil overrides the inherited edge.
+  let left = cell_inherited_vertical_border(table, row, first, true);
+  let right = cell_inherited_vertical_border(table, row, last, false);
   let trailing = if table.preferred_width_pct == Some(1.0) {
-    vertical_border(table, row, row.cells.len() - 1, false)
-      .map_or(0.0, |border| border.width_pt / 2.0)
+    right.map_or(0.0, |border| border.width_pt / 2.0)
   } else {
     0.0
   };
@@ -47100,8 +48180,22 @@ fn table_preferred_width_basis(
     + first.margins.left_pt
     + last.margins.right_pt.max(trailing)
     + 2.0 * row_cell_spacing_pt(table, row)
-    + (separate_table_coordinates::border_width(first.borders.left)
-      + separate_table_coordinates::border_width(last.borders.right))
+    + (separate_table_coordinates::border_width(left)
+      + separate_table_coordinates::border_width(right))
+}
+
+fn fit_fixed_percentage_columns(table: &Table, mut widths: Vec<f32>, target: f32) -> Vec<f32> {
+  // Word expands the whole grid, but only contracts the room above each
+  // cell's padding and 1 pt minimum. This applies to inline and floating
+  // tables alike, even when the cell preferences replace the saved grid.
+  if target < widths.iter().sum::<f32>() {
+    let floors = table_column_floors(table, widths.len(), |_| 1.0);
+    widths = project_table_columns_above_floors(&widths, &floors, target);
+    snap_table_columns_to_twips(&mut widths, &floors, 0);
+  } else {
+    scale_fixed_widths_to_total(&mut widths, target);
+  }
+  widths
 }
 
 fn fixed_table_column_widths(
@@ -47144,6 +48238,16 @@ fn fixed_table_column_widths(
         .any(|width| *width > 0.0))
   {
     let mut widths = table.column_widths_pt[..column_count].to_vec();
+    if layout == TableLayoutMode::Fixed
+      && table.placement.is_none()
+      && table.containing_table_layout.is_none()
+      && !defer_autofit_expansion
+      && table.preferred_width_pct.is_some_and(|width| width > 0.0)
+      && let Some(target) = preferred_width
+      && let Some(cells) = consistent_table_cell_widths(table, &widths)
+    {
+      return fit_fixed_percentage_columns(table, cells, target);
+    }
     let has_later_absolute_spanning_width = table_has_later_absolute_spanning_width(table);
     if (layout == TableLayoutMode::Fixed && preferred_width.is_none())
       || (table.placement.is_none()
@@ -47152,20 +48256,10 @@ fn fixed_table_column_widths(
     {
       apply_fixed_table_cell_preferred_widths(table, &mut widths, content_width);
     }
-    let grid_width = widths.iter().sum::<f32>();
     if fixed_relative_float && let Some(target) = preferred_width {
-      // Word sizes a fixed body float from its percentage even when the
-      // saved grid is wider. Expansion scales the whole grid. Contraction
-      // distributes only the room above each cell's padding and 1pt minimum.
-      if target < grid_width {
-        let floors = table_column_floors(table, column_count, |_| 1.0);
-        widths = project_table_columns_above_floors(&widths, &floors, target);
-        snap_table_columns_to_twips(&mut widths, &floors, 0);
-      } else {
-        scale_fixed_widths_to_total(&mut widths, target);
-      }
-      return widths;
+      return fit_fixed_percentage_columns(table, widths, target);
     }
+    let grid_width = widths.iter().sum::<f32>();
     let legacy_inline_story_grid_includes_outer_margins =
       legacy_inline_header_footer_grid_includes_outer_cell_margins(
         table,
@@ -47672,15 +48766,22 @@ fn autofit_table_column_widths(
       && row.grid_before == 0
       && row.grid_after == 0
   });
-  let has_unspanned_autofit_columns = has_only_auto_rows
-    && has_no_row_widths
-    && table.rows.iter().all(|row| {
-      row.cells.len() == column_count
-        && row
-          .cells
-          .iter()
-          .all(|cell| cell.grid_span.max(1) == 1 && cell.text_rotation_deg.is_none())
-    });
+  let inline_percentage = table.placement.is_none()
+    && table.containing_table_layout.is_none()
+    && table.preferred_width_pct.is_some_and(|width| width > 0.0);
+  let is_column_row = |row: &TableRow| {
+    row.cells.len() == column_count
+      && row.cells.iter().all(|cell| {
+        // A rotated cell participates in the percentage table's fixed
+        // preferences only with an absolute tcW. Automatic cells keep the
+        // saved column grid even when the rotated contents are narrower.
+        cell.grid_span.max(1) == 1
+          && (cell.text_rotation_deg.is_none()
+            || (inline_percentage && cell.preferred_width_pt.is_some_and(|width| width > 0.0)))
+      })
+  };
+  let has_unspanned_autofit_columns =
+    has_only_auto_rows && has_no_row_widths && table.rows.iter().all(is_column_row);
   let has_simple_autofit_columns = has_unspanned_autofit_columns
     && table
       .rows
@@ -47725,10 +48826,34 @@ fn autofit_table_column_widths(
     percentage_row_defines_columns = true;
     automatic_percentage_columns = automatic;
   }
+  // An automatic full-width row does not define a separate grid if its
+  // text already fits the other rows' column floors. Keep those columns'
+  // own automatic and absolute demands independent of the saved tblGrid.
+  let nonbinding_spans = !has_unspanned_autofit_columns
+    && has_only_auto_rows
+    && has_no_row_widths
+    && column_count > 1
+    && table.placement.is_none()
+    && preferred_table_width.is_none()
+    && table.rows.iter().all(|row| {
+      !row_has_separate_borders(table, row)
+        && (is_column_row(row)
+          || matches!(row.cells.as_slice(), [cell]
+          if cell.grid_span == column_count && cell.preferred_width_pt.is_none()
+            && cell.preferred_width_pct.is_none() && cell.text_rotation_deg.is_none()))
+    })
+    && {
+      let floor = absolute_minimums.iter().sum::<f32>();
+      maximum_constraints
+        .iter()
+        .all(|&(_, span, demand)| span == 1 || demand <= floor)
+    };
+  let mut column_rows = table.rows.iter().filter(|row| is_column_row(row));
+  let reference_row = column_rows.clone().next();
   let has_consistent_column_preferences = !allow_width_overflow
-    && has_unspanned_autofit_columns
-    && table.rows.first().is_some_and(|first| {
-      table.rows.iter().all(|row| {
+    && (has_unspanned_autofit_columns || nonbinding_spans)
+    && reference_row.is_some_and(|first| {
+      column_rows.all(|row| {
         row.cells.iter().zip(&first.cells).all(|(cell, reference)| {
           cell.preferred_width_pct.is_none()
             && (cell.preferred_width_pt == reference.preferred_width_pt
@@ -47740,7 +48865,7 @@ fn autofit_table_column_widths(
       })
     });
   let has_mixed_column_preferences = has_consistent_column_preferences
-    && table.rows.first().is_some_and(|first| {
+    && reference_row.is_some_and(|first| {
       first
         .cells
         .iter()
@@ -47768,36 +48893,31 @@ fn autofit_table_column_widths(
     return fitted;
   }
   let has_consistent_cell_widths = has_simple_autofit_columns && has_consistent_column_preferences;
-  let has_consistent_mixed_cell_widths = has_simple_autofit_columns
+  let has_consistent_mixed_cell_widths = (has_simple_autofit_columns || nonbinding_spans)
     && has_mixed_column_preferences
     && table.preferred_width_pt.is_none()
     && table.preferred_width_pct.is_none();
-  let has_nested_absolute_cell_widths = has_consistent_cell_widths
-    && table.placement.is_none()
-    && table.containing_table_layout == Some(TableLayoutMode::AutoFit)
-    && table.preferred_width_pt.is_some_and(|width| width > 0.0)
+  let has_absolute_cell_widths = has_consistent_cell_widths
+    && (inline_percentage
+      || (table.placement.is_none()
+        && table.containing_table_layout == Some(TableLayoutMode::AutoFit)
+        && table.preferred_width_pt.is_some_and(|width| width > 0.0)))
     && table.rows.first().is_some_and(|first| {
       first
         .cells
         .iter()
         .all(|cell| cell.preferred_width_pt.is_some_and(|width| width > 0.0))
     });
-  // For an inline table with automatic cells, Word resolves a percentage
-  // tblW against the containing width and fits the contents just as for dxa.
-  // Even a complete, nonuniform saved grid does not fix these columns.
-  let inline_percentage_with_automatic_cells = table.placement.is_none()
-    && table.containing_table_layout.is_none()
-    && table.preferred_width_pct.is_some_and(|width| width > 0.0)
-    && row_cell_widths_are_implicit;
+  // For an inline percentage table, consistent absolute cell preferences
+  // and content minima take precedence over a nonuniform saved grid.
   if (table.preferred_width_pt.is_some_and(|width| width > 0.0)
     || (table.preferred_width_pt.is_none() && table.preferred_width_pct.is_none())
-    || inline_percentage_with_automatic_cells)
-    && (row_cell_widths_are_implicit
+    || inline_percentage)
+    && ((row_cell_widths_are_implicit && has_simple_autofit_columns)
       || has_consistent_mixed_cell_widths
-      || has_nested_absolute_cell_widths)
-    && has_simple_autofit_columns
+      || has_absolute_cell_widths)
   {
-    if has_consistent_mixed_cell_widths || has_nested_absolute_cell_widths {
+    if has_consistent_mixed_cell_widths || has_absolute_cell_widths {
       // ECMA-376 §17.18.87: a cell preference replaces its column's maximum
       // content demand. Native independent grid/auto/dxa/fixed controls show
       // that an automatic neighbour still uses its own content demand, not
@@ -48595,7 +49715,7 @@ fn table_cell_content_width_range(
     // physical column width; using the unrotated string width here expands
     // the column before the later axis transpose and wraps adjacent cells.
     // Cell margins remain physical and are added by the caller.
-    let physical_content_width = (table_cell_content_height_for_table(
+    let mut physical_content_width = (table_cell_content_height_for_table(
       cell,
       UNBOUNDED_LAYOUT_EXTENT_PT,
       PageSetup::default(),
@@ -48605,6 +49725,9 @@ fn table_cell_content_width_range(
     ) - cell.margins.top_pt
       - cell.margins.bottom_pt)
       .max(0.0);
+    if cell.blocks.iter().all(|b| matches!(b, Block::Paragraph(_))) {
+      physical_content_width = vertical_cell_flow::text_width(physical_content_width);
+    }
     return CellContentWidthRange {
       minimum_pt: physical_content_width,
       maximum_pt: physical_content_width,
@@ -49227,34 +50350,21 @@ fn paragraph_content_width_range_with_flow(
       InlineItem::Shape(shape)
         if matches!(shape.placement, crate::docx::ImagePlacement::Inline) =>
       {
-        let mut width = (shape.width_pt + shape.effect_left_pt + shape.effect_right_pt).max(0.0);
-        if let Some(flow) = flow
-          && shape.vml_text_fit_path
+        let width = if matches!(
+          shape.horizontal_rule.map(|rule| rule.width),
+          Some(InlineHorizontalRuleWidth::Percent(_))
+        ) {
+          // Word sizes a relative HR as one inch for AutoFit. Varying its
+          // cached CSS width and hrpct changes neither column minimum. A
+          // fixed HR instead participates at its authored width.
+          units::POINTS_PER_INCH
+        } else if let Some(flow) = flow
+          && let Some(metrics) = measure_inline_wordart(shape, flow, text_metrics)
         {
-          // No-wrap prediction and the final line must consume the same
-          // drawing frame. The authored VML width excludes the path/pen
-          // enclosure and shadow which the inline formatter adds later.
-          let mut preview =
-            empty_section_page(flow.setup, flow.section_index, flow.section_page_index);
-          layout_shape_text_box(
-            &mut preview,
-            flow,
-            text_metrics,
-            shape,
-            ShapeTextBoxRect {
-              x: 0.0,
-              y: 0.0,
-              width: shape.width_pt,
-              height: shape.height_pt,
-            },
-          );
-          if let Some(metrics) =
-            vml_wordart_inline_metrics(&preview.items, shape, 0.0, text_metrics)
-          {
-            width =
-              inline_shape_frame_width(shape) + metrics.effect_left_pt + metrics.effect_right_pt;
-          }
-        }
+          inline_shape_frame_width(shape) + metrics.effect_left_pt + metrics.effect_right_pt
+        } else {
+          (shape.width_pt + shape.effect_left_pt + shape.effect_right_pt).max(0.0)
+        };
         current_line += width;
         intrinsic_minimum.include_atomic(width, inline_index, inside_first_line);
       }
@@ -49598,7 +50708,9 @@ pub(super) fn leading_cell_inset(table: &Table, row: &TableRow) -> f32 {
   } else if table.placement.is_none() && !table.following_text_flow {
     // A separated body table includes the whole rule and the leading
     // half owned by the table frame. An odd twip goes to that half.
-    let border = separate_table_coordinates::border_width(cell.borders.left);
+    let border = separate_table_coordinates::border_width(cell_inherited_vertical_border(
+      table, row, cell, true,
+    ));
     border + (border * units::TWIPS_PER_POINT / 2.0).ceil() / units::TWIPS_PER_POINT
   } else {
     0.0
@@ -49615,6 +50727,14 @@ fn table_left_position_for_alignment(
   table_width: f32,
   inside_table_cell: bool,
 ) -> f32 {
+  // The textbox formatter borrows TableCell flow for clipping. Its direct
+  // table still uses story alignment, preserving a signed indent and the
+  // leading cell margin without a second nested border half.
+  let inside_table_cell = inside_table_cell
+    && !matches!(
+      table.shape_host,
+      Some(crate::docx::TableShapeHost::TextBox | crate::docx::TableShapeHost::EffectTextBox)
+    );
   let remaining = content_width - table_width;
   let available = remaining.max(0.0);
   let grid_offset = saved_grid_alignment_offset(table).unwrap_or_default();
@@ -50076,7 +51196,6 @@ fn inline_collapsed_row_has_vertical_margin_overlap(table: &Table, row: &TableRo
     && !table.right_to_left
     && !row_has_separate_borders(table, row)
     && row_top_cell_margin_extent(row) > 0.0
-    && row_bottom_cell_margin_extent(row) > 0.0
     // An inline child keeps the parent's collapsed edge/margin ownership.
     // Native nested/text sibling controls agree at0/1.5/3/6pt margins.
     // Floating children retain their independent frame/follow owner.
@@ -50180,12 +51299,21 @@ fn row_follow_top_border_space_extent(table: &Table, row_index: usize, row: &Tab
 }
 
 fn row_minimum_top_border_space_extent(table: &Table, row_index: usize, row: &TableRow) -> f32 {
-  let common_extent = row_top_border_space_extent(table, row_index, row);
-  if common_extent == 0.0 {
-    return 0.0;
+  // Only a preceding cell's bottom rule can occupy the next row's top
+  // padding. The table's insideH belongs to both rows unless suppressed.
+  let merged = row.cells.iter().any(|cell| cell.vertical_merge_continue);
+  if !merged
+    && (row_table_borders(table, row)
+      .and_then(|b| b.inside_horizontal)
+      .is_none()
+      || row.cells.iter().all(|cell| cell.border_suppressions.top))
+  {
+    return cell_text_top_border_inset(table, row_index, row);
   }
-  if !inline_collapsed_row_has_vertical_margin_overlap(table, row)
-    || !row.cells.iter().any(|cell| cell.vertical_merge_continue)
+  let common_extent = row_top_border_space_extent(table, row_index, row);
+  if common_extent == 0.0
+    || !merged
+    || !inline_collapsed_row_has_vertical_margin_overlap(table, row)
   {
     return common_extent
       - minimum_row_margin_overlap(table, row_index, row, row_top_cell_margin_extent(row), true);
@@ -50306,17 +51434,20 @@ fn row_bottom_border_spacing_extent(table: &Table, row_index: usize, row: &Table
     if continues_into_next {
       continue;
     }
-    let border = cell_horizontal_border(table, row_index, cell_grid_index, cell, false);
     extent = extent.max(if row_has_separate_borders(table, row) {
+      let border = cell_horizontal_layout_border(table, row_index, cell_grid_index, cell, false);
       separate_table_coordinates::border_width(border) + border.map_or(0.0, |b| b.spacing_pt)
+    } else if row_index + 1 == table.rows.len() {
+      bottom_border_spacing_extent(cell_horizontal_border(
+        table,
+        row_index,
+        cell_grid_index,
+        cell,
+        false,
+      ))
     } else {
-      // An interior collapsed edge is reserved by the following row's
-      // common top extent. Its width/space must not also grow this row.
-      if row_index + 1 == table.rows.len() {
-        bottom_border_spacing_extent(border)
-      } else {
-        0.0
-      }
+      // An interior collapsed edge belongs to the following row's top extent.
+      0.0
     });
   }
   extent + row_recovered_collapsed_bottom_border_extent(table, row_index, row)
@@ -50356,7 +51487,22 @@ fn row_recovered_collapsed_bottom_border_extent(
 }
 
 fn top_border_space_extent(border: Option<BorderStyle>) -> f32 {
-  border.map_or(0.0, |border| border.spacing_pt + border.width_pt)
+  border.map_or(0.0, collapsed_border_layout_extent)
+}
+
+fn collapsed_rule_fraction_twips(border: BorderStyle) -> f32 {
+  if !border.compound && matches!(border.dash_pattern, BorderDashPattern::Solid) {
+    (border.width_pt * units::TWIPS_PER_POINT).fract()
+  } else {
+    0.0
+  }
+}
+
+fn collapsed_border_layout_extent(border: BorderStyle) -> f32 {
+  // Word truncates each single rule to whole twips before accumulating row
+  // heights. Preserve the authored eighth-points for border conflict and paint.
+  border.spacing_pt + border.width_pt
+    - collapsed_rule_fraction_twips(border) / units::TWIPS_PER_POINT
 }
 
 fn bottom_border_spacing_extent(border: Option<BorderStyle>) -> f32 {
@@ -50504,7 +51650,6 @@ fn layout_cell_blocks_for_overlap_probe(
   let mut baseline_coordinate_advance = 0.0;
   for (index, block) in blocks.iter().enumerate() {
     if table_cell_block_is_collapsed_empty_paragraph(blocks, index) {
-      y += COLLAPSED_EMPTY_CELL_PARAGRAPH_HEIGHT_PT;
       continue;
     }
     if table_cell_block_is_collapsed_floating_table_anchor(blocks, index) {
@@ -51052,8 +52197,10 @@ fn table_cell_block_has_nested_row_follow(
 struct TableCellFormatResult {
   content_cursor: Option<f32>,
   pending_page_owned_text: bool,
+  pending_fly_follow: bool,
   physical_bottom_pt: Option<f32>,
   flow_content_bottom_pt: Option<f32>,
+  retained_bottom_pt: Option<f32>,
   background_item_index: Option<usize>,
 }
 
@@ -51287,9 +52434,6 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
     // cached suffix would paint that cell again in the row follow.
     Some(Vec::new())
   } else if !use_cached_break_inside_block {
-    // lastRenderedPageBreak records the previous paginator's result; an
-    // ordinary SwTabFrame split derives fresh per-cell SwTextFrame offsets.
-    // Split-fly compatibility retains its separate cached cursor hierarchy.
     None
   } else if word_floating_table_cell
     && let Some(blocks) = table_cell_blocks_between_cached_page_breaks(&cell.blocks, fragment_index)
@@ -51387,7 +52531,7 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
     )
   });
   let flow = FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: 0.0,
     paragraph_width_clamp_pt: 0.0,
     body_source_block_index: None,
@@ -51606,8 +52750,10 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
     });
     let mut prefix_cursor = None;
     if let Some(index) = paragraph_prefix {
-      let mut prefix_cell = cell.clone();
-      prefix_cell.blocks = blocks_to_layout[..index].to_vec();
+      let prefix_cell = TableCell {
+        blocks: blocks_to_layout[..index].to_vec(),
+        ..*cell
+      };
       let start_pages_len = pages.len();
       let start_fragments_len = current.frame_fragments.len();
       prefix_cursor = layout_table_cell(TableCellLayout {
@@ -51692,10 +52838,33 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
       // The consumed cursor ends at the last retained text line. Its lower
       // paragraph spacing advances the following fly, but is not unconsumed
       // prefix text which can prevent that fly from being materialized.
-      if prefix_cursor.unwrap_or(content_offset) + prefix_trailing_gap + LAYOUT_EPSILON_PT
-        < prefix_height
-      {
-        return prefix_cursor.into();
+      let partial_prefix =
+        prefix_cursor.unwrap_or(content_offset) + prefix_trailing_gap + LAYOUT_EPSILON_PT
+          < prefix_height;
+      let defer_master = !partial_prefix
+        && continues_row
+        && content_offset <= LAYOUT_EPSILON_PT
+        && text_fly_first_row(&blocks_to_layout[index]).is_some_and(|(minimum, _)| {
+          !fly_extent_fits(
+            aligned_content_top + prefix_height + minimum,
+            following_text_flow_bottom,
+          )
+        });
+      if partial_prefix || defer_master {
+        // Until the first row fits, keep the fly's original positioning for
+        // the next page. Only the retained paragraphs consume this page.
+        let content_cursor = if partial_prefix {
+          prefix_cursor
+        } else {
+          Some(prefix_height)
+        };
+        return TableCellFormatResult {
+          content_cursor,
+          retained_bottom_pt: content_cursor
+            .filter(|_| content_offset <= LAYOUT_EPSILON_PT)
+            .map(|advance| aligned_content_top + advance + bottom_margin_for_lowers),
+          ..TableCellFormatResult::default()
+        };
       }
       text_y = content_start_y + prefix_height;
     }
@@ -51709,7 +52878,13 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
       && split_fly_already_materialized
       && has_pending_floating_table_follows(current, pages)
     {
-      return Some(prefix_cursor.unwrap_or(content_offset)).into();
+      // The physical child can still have pages after the parent has
+      // consumed its estimated height. Keep the parent frame on those pages.
+      return TableCellFormatResult {
+        content_cursor: Some(prefix_cursor.unwrap_or(content_offset)),
+        pending_fly_follow: true,
+        ..TableCellFormatResult::default()
+      };
     }
     let deferred_anchor_index = (paragraph_prefix.is_none()
       && content_offset > LAYOUT_EPSILON_PT
@@ -51735,7 +52910,6 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
         continue;
       }
       if table_cell_block_is_collapsed_empty_paragraph(blocks_to_layout, index) {
-        text_y += COLLAPSED_EMPTY_CELL_PARAGRAPH_HEIGHT_PT;
         continue;
       }
       let next = blocks_to_layout.get(index + 1);
@@ -51918,7 +53092,11 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
         // anchor. Text after that fly is a later lower in the parent cell and
         // cannot overtake content which has just moved to the follow page.
         if paragraph_prefix.is_some() {
-          deferred_following_table_cursor = prefix_cursor;
+          return TableCellFormatResult {
+            content_cursor: prefix_cursor,
+            pending_fly_follow: true,
+            ..TableCellFormatResult::default()
+          };
         } else if index == 0 && leading_fly.is_some() {
           // Only the child fly has consumed this physical page. Returning
           // no cursor would charge the parent's entire cut to ordinary text
@@ -51974,7 +53152,6 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
         pending_page_owned_text |= flow.table_cell_replay.is_some();
         break;
       }
-      text_y += COLLAPSED_EMPTY_CELL_PARAGRAPH_HEIGHT_PT;
       continue;
     }
     let next = blocks_to_layout.get(index + 1);
@@ -52136,12 +53313,7 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
     let fragment_pages_len = discarded_pages.len();
     let fragment_start = nested_page.frame_fragments.len();
     let (_, next_y) = layout_document_block(
-      // In btLr and tbRl, each paragraph paints its own bottom border.
-      // Horizontal controls instead join matching borders across paragraphs.
-      BlockNeighbors {
-        separate_paragraph_borders: vertical_text,
-        ..BlockNeighbors::for_index(blocks_to_layout, index)
-      },
+      BlockNeighbors::for_cell(blocks_to_layout, index, vertical_text),
       block,
       block_flow,
       LayoutBlockTarget {
@@ -52250,38 +53422,50 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
   }
   materialize_pending_floating_table_follows_in_local_pages(&mut nested_page, &mut discarded_pages);
 
-  if let Some(NestedCellFollowOwner { follows, row_index, cell_index, .. }) = nested_cell_follows
+  let mut retained_bottom_pt = None;
+  if let Some(NestedCellFollowOwner {
+    follows,
+    row_index,
+    cell_index,
+    ..
+  }) = nested_cell_follows
     && content_offset <= LAYOUT_EPSILON_PT
     && !word_floating_table_cell
     && !exact_height
     && !vertical_text
     && !discarded_pages.is_empty()
-    && cell.blocks.iter().any(|block| {
-      matches!(block, Block::Table(table) if table.placement.is_none()
-        && table.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.blocks.iter().any(|block|
-          matches!(block, Block::Table(child) if child.following_text_flow && child.placement.is_some()))))
-    })
+    && let Some(child) = inline_table_with_split_fly(cell)
   {
     // lcl_PreprocessRowsInCells moves nested follows before recalculating
     // their parent. Keep the physical page owners, wrap regions and fly
     // anchors together instead of flattening and repaginating the source.
     let mut local_pages = ordered_local_pages(nested_page, discarded_pages).into_iter();
     nested_page = local_pages.next().unwrap();
+    if nested_page.floating_table_bounds.is_empty() {
+      // A retained inline child has settled its own physical row. The
+      // parent's text cursor excludes that child's border and both insets.
+      retained_bottom_pt = retained_inline_bottom(&nested_page, child, bottom_margin_for_lowers);
+    }
     discarded_pages = Vec::new();
-    let follow_pages = local_pages.map(|mut page| {
-      for item in &mut page.items {
-        preserve_table_cell_baseline_origin(item);
-      }
-      for fragment in &mut page.frame_fragments {
-        fragment.table_cell_non_content_vertical_advance_pt +=
-          replay_baseline_offset + top_margin_for_lowers;
-      }
-      page
-    }).collect();
-    follows.borrow_mut().insert((row_index, cell_index), NestedCellFollows {
-      pages: follow_pages,
-      content_height_pt: physical_content_height,
-    });
+    let follow_pages = local_pages
+      .map(|mut page| {
+        for item in &mut page.items {
+          preserve_table_cell_baseline_origin(item);
+        }
+        for fragment in &mut page.frame_fragments {
+          fragment.table_cell_non_content_vertical_advance_pt +=
+            replay_baseline_offset + top_margin_for_lowers;
+        }
+        page
+      })
+      .collect();
+    follows.borrow_mut().insert(
+      (row_index, cell_index),
+      NestedCellFollows {
+        pages: follow_pages,
+        content_height_pt: physical_content_height,
+      },
+    );
   }
 
   if has_following_text_flow_table && !split_fragment {
@@ -52673,8 +53857,32 @@ fn format_table_cell(fragment: TableCellLayout<'_>) -> TableCellFormatResult {
     content_cursor,
     pending_page_owned_text,
     physical_bottom_pt,
+    retained_bottom_pt,
     ..TableCellFormatResult::default()
   }
+}
+
+fn fly_extent_fits(bottom: f32, cut: f32) -> bool {
+  (bottom * units::TWIPS_PER_POINT).round() <= (cut * units::TWIPS_PER_POINT).round()
+}
+
+fn text_fly_first_row(block: &Block) -> Option<(f32, f32)> {
+  let Block::Table(table) = block else {
+    return None;
+  };
+  let placement = table.placement?;
+  if !table.following_text_flow
+    || !table.split_allowed
+    || placement.vertical_alignment.is_some()
+    || !matches!(placement.vertical_anchor, FrameVerticalAnchor::Text)
+  {
+    return None;
+  }
+  let row = table.rows.first()?;
+  let minimum = row.height_pt?
+    + row_top_border_space_extent(table, 0, row)
+    + row_bottom_border_paint_extent(table, 0);
+  Some((minimum, placement.vertical_offset_pt))
 }
 
 fn leading_cell_floating_table(blocks: &[Block]) -> Option<&Table> {
@@ -53137,7 +54345,7 @@ fn table_cell_first_content_line_height(
           text_metrics,
         );
         let flow = FlowContext {
-          flat_shape_story: None,
+          fixed_shape_story: None,
           page_footnote_height_pt: 0.0,
           paragraph_width_clamp_pt: 0.0,
           horizontal_rule_reference_width_pt: measure.horizontal_rule_reference_width_pt,
@@ -53277,7 +54485,7 @@ fn table_cell_first_content_line_height(
       Block::Frame(frame) => {
         return Some(frame.height_pt.unwrap_or_else(|| {
           let flow = FlowContext {
-            flat_shape_story: None,
+            fixed_shape_story: None,
             page_footnote_height_pt: 0.0,
             paragraph_width_clamp_pt: 0.0,
             horizontal_rule_reference_width_pt: measure.horizontal_rule_reference_width_pt,
@@ -54095,7 +55303,7 @@ fn wordprocessing_shape_table_story_bounds(
   )
 }
 
-fn wordprocessing_group_table_story_bounds(
+fn wordprocessing_table_story_frame_bounds(
   rect: ShapeTextBoxRect,
   frame: &crate::docx::WordprocessingTableStoryFrame,
 ) -> common::Rect {
@@ -54126,6 +55334,50 @@ fn wordprocessing_group_table_story_bounds(
   )
 }
 
+fn wordprocessing_effect_table_story_bounds(
+  shape: &InlineShape,
+  rect: ShapeTextBoxRect,
+) -> common::Rect {
+  // A standalone WPS with a backdrop expands the surface by the table's
+  // outside cell padding and pen half. The bodyPr horizontal margins and
+  // tblInd move the content, not the clip. Even zero padding reserves the
+  // interior half of a collapsed rule.
+  let mut horizontal_margin_dots = [0; 2];
+  for block in &shape.text_box_blocks {
+    let Block::Table(table) = block else { continue };
+    for row in &table.rows {
+      let (Some(first), Some(last)) = (row.cells.first(), row.cells.last()) else {
+        continue;
+      };
+      let left = cell_horizontal_border_widths(table, row, first).0 * 0.5;
+      let right = cell_horizontal_border_widths(table, row, last).1 * 0.5;
+      let distances = [
+        first.margins.left_pt.max(left) + left,
+        last.margins.right_pt.max(right) + right,
+      ];
+      for (margin, distance) in horizontal_margin_dots.iter_mut().zip(distances) {
+        *margin = (*margin).max(wordprocessing_table_device::source_coordinate(distance));
+      }
+    }
+  }
+  // Word retains whole twips of the half-outline for the clip. A .75 pt
+  // pen consumes seven twips per side. The top and bottom include bodyPr.
+  let outline = shape.wordprocessing_shape_outline_text_inset_pt;
+  let half = (outline * units::TWIPS_PER_POINT).trunc() as i64;
+  let twips = |value: f32| (value * units::TWIPS_PER_POINT).round() as i64;
+  let frame = crate::docx::WordprocessingTableStoryFrame {
+    size_twips: [rect.width, rect.height].map(twips),
+    inset_twips: [
+      half,
+      half + twips(shape.text_inset_top_pt - outline),
+      half,
+      half + twips(shape.text_inset_bottom_pt - outline),
+    ],
+    horizontal_margin_dots,
+  };
+  wordprocessing_table_story_frame_bounds(rect, &frame)
+}
+
 fn rasterize_wordprocessing_shape_table_story_paint(
   shape: &crate::docx::InlineShape,
   rect: ShapeTextBoxRect,
@@ -54133,11 +55385,10 @@ fn rasterize_wordprocessing_shape_table_story_paint(
   items: &mut Vec<PageItem>,
 ) {
   if !shape.wordprocessing_shape_host
-    || !shape.wordprocessing_group_textbox
     || !shape
       .text_box_blocks
       .iter()
-      .any(|block| matches!(block, Block::Table(_)))
+      .any(|block| matches!(block, Block::Table(table) if table.uses_shape_paint_grid()))
     || shape.rotation_deg.abs() > f32::EPSILON
     || shape.flip_horizontal
     || shape.flip_vertical
@@ -54155,28 +55406,30 @@ fn rasterize_wordprocessing_shape_table_story_paint(
     return;
   }
 
-  // Only a grouped/canvas WPS story uses this bitmap. Standalone textbox
-  // tables retain vector borders, including edges outside the text box after
-  // legacy table indentation. Native paired host controls distinguish both
-  // routes independently of export quality and table fill.
+  // Word rasterizes a grouped story and the foreground of a textbox with
+  // a separate backdrop. Plain standalone tables retain vector borders.
   // Both visible and invisible outline widths inset the story paint surface;
   // the importer already includes that half-width in vertical text insets.
   // Horizontal bodyPr insets position content without shrinking this surface.
   // Thirty WPG/WPC controls establish the source-twip and printer-edge stages,
   // including zero-width outlines and one-twip position/extent changes.
-  let bounds = shape
-    .wordprocessing_table_story_frame
-    .as_deref()
-    .map_or_else(
-      || {
-        wordprocessing_shape_table_story_bounds(
-          rect,
-          shape.wordprocessing_shape_outline_text_inset_pt,
-          [shape.text_inset_top_pt, shape.text_inset_bottom_pt],
-        )
-      },
-      |frame| wordprocessing_group_table_story_bounds(rect, frame),
-    );
+  let bounds = if !shape.wordprocessing_group_textbox {
+    wordprocessing_effect_table_story_bounds(shape, rect)
+  } else {
+    shape
+      .wordprocessing_table_story_frame
+      .as_deref()
+      .map_or_else(
+        || {
+          wordprocessing_shape_table_story_bounds(
+            rect,
+            shape.wordprocessing_shape_outline_text_inset_pt,
+            [shape.text_inset_top_pt, shape.text_inset_bottom_pt],
+          )
+        },
+        |frame| wordprocessing_table_story_frame_bounds(rect, frame),
+      )
+  };
   if bounds.size.width.0 <= 0.0 || bounds.size.height.0 <= 0.0 {
     return;
   }
@@ -54193,7 +55446,7 @@ fn rasterize_wordprocessing_shape_table_story_paint(
     kind: common::drawingml_image_effects::ImageEffectContainerKind::Sibling,
     effects: Vec::new(),
   };
-  let Some(raster) =
+  let Some(mut raster) =
     common::drawingml_shape_raster::rasterize_vector_items_for_effects_via_source_surface(
       &paint_items,
       &empty_effects,
@@ -54214,6 +55467,14 @@ fn rasterize_wordprocessing_shape_table_story_paint(
     )
   else {
     return;
+  };
+  let content_type = if shape.wordprocessing_group_textbox {
+    WORD_SHAPE_STORY_PAINT_BITMAP_CONTENT_TYPE
+  } else {
+    // Word exports this surface with an independent A8 soft mask and
+    // /Matte [0 0 0]. Associate once, before PDF image interpolation.
+    common::drawingml_shape_raster::associate_effect_rgb_with_black_matte(&mut raster.image);
+    common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE
   };
   let Some(png) = encode_rgba_plane_png(&raster.image) else {
     return;
@@ -54238,7 +55499,7 @@ fn rasterize_wordprocessing_shape_table_story_paint(
       flip_horizontal: false,
       flip_vertical: false,
       data: Bytes::from(png),
-      content_type: Some(WORD_SHAPE_STORY_PAINT_BITMAP_CONTENT_TYPE.to_string()),
+      content_type: Some(content_type.to_string()),
       blip_compression_state: common::BlipCompressionState::NotApplicable,
       metafile_background_color: None,
       metafile_external_header: None,
@@ -54786,6 +56047,7 @@ fn layout_shape_text_box(
       .as_ref()
       .and_then(|scene| scene.member_view),
     clip_text_to_frame: paint_clip,
+    fixed_group_text,
     paint_source_origin_y_pt: (shape.wordprocessing_shape_host
       && shape.text_box_writing_mode == TextBoxWritingMode::Horizontal)
       .then_some(rect.y - shape.offset_y_pt),
@@ -54916,9 +56178,9 @@ fn layout_shape_text_box(
   }
 
   let measure_flow = FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: parent_flow.page_footnote_height_pt,
-    horizontal_rule_reference_width_pt: None,
+    horizontal_rule_reference_width_pt: Some(horizontal_rule_reference_width(parent_flow)),
     body_source_block_index: None,
     column_paragraph_follow: None,
     section_first_page_fragment_start: None,
@@ -55038,7 +56300,7 @@ fn layout_shape_text_box(
     // bottom.
     content_bottom: UNBOUNDED_LAYOUT_EXTENT_PT,
     body_content_bottom_pt: UNBOUNDED_LAYOUT_EXTENT_PT,
-    flat_shape_story: (shape.wordprocessing_shape_host
+    fixed_shape_story: (shape.wordprocessing_shape_host
       // Flat glyph paths own completed lines independently of the physical
       // 3-D allocation frame. Aligned and relatively sized floating anchors
       // have no such frame, but retain the same native local path/printer
@@ -55051,8 +56313,20 @@ fn layout_shape_text_box(
       && parent_flow.layout_cell_bounds.is_none()
       && writing_transform.is_none()
       && column_mode.is_none())
-    .then_some(wordprocessing_line_geometry::FlatShapeStory {
+    .then_some(wordprocessing_line_geometry::FixedShapeStory {
       bottom_pt: content_bottom,
+      source_frame: effect_host.scene_source_frame.is_some(),
+      grouped_extent: fixed_group_text.then(|| {
+        let extent = |origin: f32, size: f32, inner: f32| {
+          let twips = |v: f32| (f64::from(v) * f64::from(units::TWIPS_PER_POINT)).round();
+          (twips(origin + size) - twips(origin) - twips(size - inner))
+            / f64::from(units::TWIPS_PER_POINT)
+        };
+        [
+          extent(shape.offset_x_pt, rect.width, physical_width),
+          extent(shape.offset_y_pt, rect.height, physical_height),
+        ]
+      }),
       last_paragraph: false,
     }),
     ..measure_flow
@@ -55077,8 +56351,8 @@ fn layout_shape_text_box(
       break;
     }
     let block_flow = FlowContext {
-      flat_shape_story: flow.flat_shape_story.map(|story| {
-        wordprocessing_line_geometry::FlatShapeStory {
+      fixed_shape_story: flow.fixed_shape_story.map(|story| {
+        wordprocessing_line_geometry::FixedShapeStory {
           last_paragraph: index + 1 == shape.text_box_blocks.len(),
           ..story
         }
@@ -55153,12 +56427,12 @@ fn layout_shape_text_box(
     && !shape.text_box_auto_fit
     && !shape.text_box_resizes_to_fit
     && shape.text_box_writing_mode == TextBoxWritingMode::Horizontal;
-  let retain_flat_scene_lines = flow.flat_shape_story.is_some()
+  let retain_scene_lines = flow.fixed_shape_story.is_some()
     && nested_page.items.iter().any(|item| {
       matches!(item, PageItem::Text(text)
-        if text.style.wordprocessing_flat_text_scene && text.wordprocessing_line_metrics.is_some())
+        if text.wordprocessing_line_metrics.is_some())
     });
-  let retain_line_fragments = retain_flat_scene_lines
+  let retain_line_fragments = retain_scene_lines
     || fixed_group_text
     || rotated_group_text
     || page_text_bottom.is_some()
@@ -55189,8 +56463,8 @@ fn layout_shape_text_box(
     if fragment.kind == FrameFragmentKind::ParagraphLine
       && let Some(top) = fragment.flow_top_pt
     {
-      if retain_flat_scene_lines {
-        wordprocessing_line_geometry::realize_flat_shape_line(
+      if retain_scene_lines {
+        wordprocessing_line_geometry::realize_shape_scene_line(
           &mut nested_items[fragment.item_start..fragment.item_end],
           effect_host,
           text_metrics,
@@ -55366,18 +56640,47 @@ fn layout_shape_text_box(
       outline_wordprocessing_shape_text(&mut items);
     }
   }
-  center_fitted_vml_shape_text(&mut items, shape, rect, text_metrics);
+  align_fitted_vml_shape_text(
+    &mut items,
+    shape,
+    rect,
+    parent_flow.compatibility_mode,
+    text_metrics,
+  );
+  if let Some(frame) = &mut effect_host.scene_source_frame
+    && let Some(PageItem::Text(first)) = items.first()
+    && !first.style.wordprocessing_flat_text_scene
+    && let Some(line) = first.wordprocessing_line_metrics
+    && let Some((top, _)) = common::wordprocessing_device::scene_line(line, first.y_pt - rect.y)
+  {
+    frame.set_text_top_px(top);
+  }
   attach_wordprocessing_text_effect_host(&mut items, effect_host);
   if let Some(clip) = legacy_paint_clip {
+    let has_table = shape
+      .text_box_blocks
+      .iter()
+      .any(|block| matches!(block, Block::Table(_)));
     let clip_bounds = KurboRect::from_origin_size(
       (f64::from(clip.origin.x.0), f64::from(clip.origin.y.0)),
       (f64::from(clip.size.width.0), f64::from(clip.size.height.0)),
     );
     for item in &mut items {
       if let PageItem::Fill(fill) = item {
-        // A table row may exceed its fixed textbox. The frame clips its rules
-        // and shading at paint time, independently of the row's layout height.
-        fill.map_bounds(|bounds| bounds.intersect(clip_bounds));
+        // Rows clip vertically at a fixed frame. Their leading padding and
+        // rules may project horizontally beyond the frame's content area.
+        fill.map_bounds(|bounds| {
+          let clip = if has_table {
+            KurboRect {
+              x0: bounds.x0,
+              x1: bounds.x1,
+              ..clip_bounds
+            }
+          } else {
+            clip_bounds
+          };
+          bounds.intersect(clip)
+        });
       } else {
         clip_inline_text_paint(item, clip);
       }
@@ -55596,7 +56899,7 @@ fn realize_wordprocessing_shape_line_character_cells(
   realize_wordprocessing_shape_line_character_cells_at_origin(
     items,
     origin_x_pt,
-    baseline_pt,
+    Some(baseline_pt),
     WordCharacterCellMode::Ordinary,
     text_metrics,
   );
@@ -55609,10 +56912,17 @@ enum WordCharacterCellMode {
   VerticalSection,
 }
 
+fn printer_cell_advances_pt(cells: &[i32]) -> Arc<[f32]> {
+  cells
+    .iter()
+    .map(|&advance| (f64::from(advance) * 72.0 / 600.0) as f32)
+    .collect()
+}
+
 fn realize_wordprocessing_shape_line_character_cells_at_origin(
   items: &mut [PageItem],
   origin_x_pt: f32,
-  baseline_pt: f32,
+  baseline_pt: Option<f32>,
   mode: WordCharacterCellMode,
   text_metrics: &mut TextMetrics,
 ) {
@@ -55684,13 +56994,15 @@ fn realize_wordprocessing_shape_line_character_cells_at_origin(
     let PageItem::Text(text) = item else {
       unreachable!("validated complete WPS text line");
     };
-    let advances: Arc<[f32]> = balanced[span]
-      .iter()
-      .map(|&advance| (f64::from(advance) * 72.0 / 600.0) as f32)
-      .collect();
+    let advances = printer_cell_advances_pt(&balanced[span]);
+    if let Some(baseline) = baseline_pt {
+      text.y_pt = baseline;
+      text.origin_is_baseline = true;
+    } else if let Some(line) = &mut text.wordprocessing_line_metrics {
+      // A projected run keeps its original frame for the later scene transform.
+      line.frame_origin_offset_x_pt += f64::from(text.x_pt) - f64::from(cursor_x);
+    }
     text.x_pt = cursor_x;
-    text.y_pt = baseline_pt;
-    text.origin_is_baseline = true;
     cursor_x += advances.iter().sum::<f32>();
     text.style.semantic_character_advances_pt = Some(advances);
   }
@@ -55932,7 +57244,7 @@ fn materialize_section_body_text(
     realize_wordprocessing_shape_line_character_cells_at_origin(
       &mut items[start..end],
       origin,
-      baseline,
+      Some(baseline),
       WordCharacterCellMode::VerticalSection,
       text_metrics,
     );
@@ -56230,7 +57542,7 @@ fn detach_nested_inline_baseline_participants(items: &mut [PageItem]) {
   }
 }
 
-fn textbox_content_border_inset(shape: &crate::docx::InlineShape) -> f32 {
+pub(super) fn textbox_content_border_inset(shape: &crate::docx::InlineShape) -> f32 {
   // WPS import has already included half the actual outline in body insets.
   // AutoFit changes the allocation, not ownership of that outline inset.
   if shape.wordprocessing_shape_host || (!shape.text_box_resizes_to_fit && !shape.word_text_frame) {
@@ -56269,7 +57581,7 @@ fn shape_text_box_content_rect(
     [left, top, right, bottom]
   };
   if let Some(text_box) = shape.vml_text_box
-    && text_box.inscribed_ellipse
+    && matches!(text_box.rectangle, crate::docx::VmlTextRectangle::Ellipse)
     && shape.text_box_word_wrap
     && !shape.text_box_resizes_to_fit
   {
@@ -56288,12 +57600,35 @@ fn shape_text_box_content_rect(
       height: height * INNER,
     };
   }
-  let [left, top, right, bottom] = legacy_insets([
+  let mut insets = [
     shape.text_inset_left_pt,
     shape.text_inset_top_pt,
     shape.text_inset_right_pt,
     shape.text_inset_bottom_pt,
-  ]);
+  ];
+  if let Some(text_box) = shape.vml_text_box
+    && let crate::docx::VmlTextRectangle::Custom { limo } = text_box.rectangle
+    && shape.text_box_resizes_to_fit
+  {
+    // AutoSize measures the original textbox, then positions its text in
+    // the resized shape. Only the inscribed part scales. LIMO end features
+    // retain the shorter axis on both sides.
+    let [left, top, right, bottom] = text_box.insets_pt;
+    let client = |w: f32, h: f32| {
+      let w = w - left - right - 2.0 * border_inset;
+      let h = h - top - bottom - 2.0 * border_inset;
+      if limo { [w.min(h); 2] } else { [w, h] }
+    };
+    let original = client(shape.width_pt, shape.height_pt);
+    let resized = client(rect.width, rect.height);
+    for (i, (inset, margin)) in insets.iter_mut().zip(text_box.insets_pt).enumerate() {
+      let axis = i % 2;
+      if original[axis] > 0.0 && resized[axis] > 0.0 {
+        *inset = margin + (*inset - margin) * resized[axis] / original[axis];
+      }
+    }
+  }
+  let [left, top, right, bottom] = legacy_insets(insets);
   ShapeTextBoxRect {
     x: rect.x + border_inset + left,
     y: rect.y + border_inset + top,
@@ -56333,9 +57668,9 @@ fn fixed_vml_text_box_paint_clip(
 
 fn shape_text_box_measure_flow(parent_flow: FlowContext, content_width: f32) -> FlowContext {
   FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: parent_flow.page_footnote_height_pt,
-    horizontal_rule_reference_width_pt: None,
+    horizontal_rule_reference_width_pt: Some(horizontal_rule_reference_width(parent_flow)),
     footnote_lower_space: None,
     setup: parent_flow.setup,
     body_source_block_index: None,
@@ -56983,6 +58318,156 @@ fn wordprocessing_retained_text_warp_frame(
   ])
 }
 
+// A VML textpath's final blank belongs to its authored geometry. Trim
+// removes vertical font space but retains that blank's kerned advance
+// beyond the last visible outline (VML 19.1.2.23).
+fn vml_string_bounds(
+  items: &[PageItem],
+  text_metrics: &mut TextMetrics,
+  bounds: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+  let (left, top, mut right, bottom) = bounds;
+  for item in items {
+    if let PageItem::Text(text) = item
+      && text.text.chars().last().is_some_and(word_line_break_blank)
+    {
+      right = right.max(text.x_pt + text_metrics.measure_text(&text.text, &text.style));
+    }
+  }
+  (left, top, right, bottom)
+}
+
+fn vml_line_alignment(shape: &InlineShape) -> Option<f32> {
+  let [Block::Paragraph(paragraph)] = shape.text_box_blocks.as_slice() else {
+    return None;
+  };
+  match paragraph.format.alignment {
+    ParagraphAlignment::Left => Some(0.0),
+    ParagraphAlignment::Center => Some(0.5),
+    ParagraphAlignment::Right => Some(1.0),
+    ParagraphAlignment::Justify => None,
+  }
+}
+
+// Paired VML paths align trimmed lines by visible ends. In particular,
+// glyph side bearings do not contribute to the distance between the
+// centers of two lines. Keep all runs of the same line together.
+fn vml_trimmed_path_bounds(
+  items: &mut [PageItem],
+  shape: &InlineShape,
+  text_metrics: &mut TextMetrics,
+) -> Option<(f32, f32, f32, f32)> {
+  let measure = |items: &[PageItem], metrics: &mut TextMetrics| {
+    let ink = text_items_fit_bounds(items, metrics, false, true)?;
+    Some(vml_string_bounds(items, metrics, ink))
+  };
+  let Some(fraction) = vml_line_alignment(shape) else {
+    return measure(items, text_metrics);
+  };
+  if items.len() < 2
+    || !matches!(
+      shape.vml_text_path_source.as_deref(),
+      Some(super::vml_textpath::Source::Envelope { .. })
+    )
+  {
+    return measure(items, text_metrics);
+  }
+  let mut top = f32::INFINITY;
+  let mut bottom = f32::NEG_INFINITY;
+  let mut left = f32::INFINITY;
+  let mut width = 0.0_f32;
+  let mut lines = Vec::new();
+  for line in items.chunk_by_mut(same_vml_text_line) {
+    let Some((x, y, right, end)) = measure(line, text_metrics) else {
+      continue;
+    };
+    top = top.min(y);
+    bottom = bottom.max(end);
+    left = left.min(x);
+    width = width.max(right - x);
+    lines.push((line, x, right - x));
+  }
+  for (line, x, line_width) in lines {
+    let dx = left - x + fraction * (width - line_width);
+    for item in line {
+      shift_item_x(item, dx);
+    }
+  }
+  left
+    .is_finite()
+    .then_some((left, top, left + width, bottom))
+}
+
+// A straight fitshape envelope maps the font cell, not the ink box.
+// Overhanging outlines can cross any of its four edges.
+fn straight_vml_shape_fit(shape: &InlineShape) -> bool {
+  if !shape.vml_text_fit_shape
+    || shape.vml_text_fit_path
+    || shape.vml_text_trim
+    || shape.rotation_deg != 0.0
+    || shape.vml_shape_id.is_none()
+  {
+    return false;
+  }
+  let InlineShapeGeometry::Path { paths, .. } = &shape.geometry else {
+    return false;
+  };
+  paths.len() == 2
+    && paths.iter().all(|path| {
+      matches!(
+        path.commands.as_slice(),
+        [common::PathCommand::MoveTo(a), common::PathCommand::LineTo(b)]
+          if a.y == b.y && a.x < b.x
+      )
+    })
+}
+
+fn extend_vml_fit_cell(warp: &mut common::TextWarp, items: &[PageItem], metrics: &mut TextMetrics) {
+  let Some((left, top, right, bottom)) = text_items_ink_bounds(items, metrics, false) else {
+    return;
+  };
+  let src = warp.source_bounds;
+  let x = src.origin.x.0;
+  let y = src.origin.y.0;
+  let w = src.size.width.0;
+  let h = src.size.height.0;
+  if w <= 0.0 || h <= 0.0 {
+    return;
+  }
+  let (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x + w), bottom.max(y + h));
+  let [upper, lower] = warp.boundaries.as_mut_slice() else {
+    return;
+  };
+  let [
+    common::PathCommand::MoveTo(a),
+    common::PathCommand::LineTo(b),
+  ] = upper.as_mut_slice()
+  else {
+    return;
+  };
+  let [
+    common::PathCommand::MoveTo(c),
+    common::PathCommand::LineTo(d),
+  ] = lower.as_mut_slice()
+  else {
+    return;
+  };
+  let project = |u: f32, v: f32| {
+    let u = (u - x) / w;
+    let v = (v - y) / h;
+    let start = a.x.0 + (b.x.0 - a.x.0) * u;
+    let end = c.x.0 + (d.x.0 - c.x.0) * u;
+    common_point(start + (end - start) * v, a.y.0 + (c.y.0 - a.y.0) * v)
+  };
+  (*a, *b, *c, *d) = (
+    project(left, top),
+    project(right, top),
+    project(left, bottom),
+    project(right, bottom),
+  );
+  warp.source_bounds = common_rect(left, top, right - left, bottom - top);
+}
+
 fn apply_shape_text_warp(
   items: &mut [PageItem],
   shape: &crate::docx::InlineShape,
@@ -57003,26 +58488,19 @@ fn apply_shape_text_warp(
       vml_text_shape_fit_bounds(items, text_metrics)
     }
   } else if shape.vml_text_fit_path && shape.vml_text_trim {
-    text_items_fit_bounds(items, text_metrics, false, true)
+    vml_trimmed_path_bounds(items, shape, text_metrics)
   } else {
-    text_items_ink_bounds(items, text_metrics, shape.wordprocessing_shape_host)
+    text_items_ink_bounds(items, text_metrics, shape.wordprocessing_shape_host).map(|bounds| {
+      if shape.vml_text_fit_path {
+        vml_string_bounds(items, text_metrics, bounds)
+      } else {
+        bounds
+      }
+    })
   };
-  let Some((left, top, mut right, bottom)) = fitted_bounds else {
+  let Some((left, top, right, bottom)) = fitted_bounds else {
     return;
   };
-  if shape.vml_text_fit_path {
-    // A textpath's string is authored geometry. Trim removes reserved font
-    // space above/below the line, not a final space from the string (VML
-    // 19.1.2.23). Native paired strings retain that blank's kerned advance
-    // beyond the last visible outline when fitting the envelope.
-    for item in items.iter() {
-      if let PageItem::Text(text) = item
-        && text.text.chars().last().is_some_and(word_line_break_blank)
-      {
-        right = right.max(text.x_pt + text_metrics.measure_text(&text.text, &text.style));
-      }
-    }
-  }
   let border_inset = textbox_content_border_inset(shape);
   let warp_left = rect.x + border_inset + shape.text_inset_left_pt;
   let warp_top = rect.y + border_inset + shape.text_inset_top_pt;
@@ -57044,6 +58522,21 @@ fn apply_shape_text_warp(
       (rect.width - left - right).max(f32::EPSILON),
       (rect.height - top - bottom).max(f32::EPSILON),
     )
+  } else if straight_vml_shape_fit(shape)
+    || shape.vml_text_fit_path
+      && shape.vml_text_trim
+      && matches!(
+        shape.vml_text_path_source.as_deref(),
+        None
+          | Some(
+            super::vml_textpath::Source::Envelope { .. } | super::vml_textpath::Source::Bands(_)
+          )
+      )
+  {
+    // VML fits the envelope in document twips. Floating WordArt retains
+    // the anchor's fractional printer dot. Inline objects already have
+    // their printer endpoints converted back to twips at paint time.
+    common_rect(warp_left, warp_top, warp_width, warp_height)
   } else {
     wordprocessing_text_warp_output_bounds(common_rect(
       warp_left,
@@ -57091,7 +58584,7 @@ fn apply_shape_text_warp(
     let y = device(top_twips) - parent_y;
     let width = device(right_twips) - device(left_twips);
     let height = (device(bottom_twips) - device(top_twips)).max(1.0);
-    if let Some(paths) = common::drawingml_text_warp::follow_path_device_paths(
+    if let Some(paths) = common::drawingml_text_warp::device_paths(
       preset,
       f64::from(x),
       f64::from(y),
@@ -57185,7 +58678,11 @@ fn apply_shape_text_warp(
       Arc::make_mut(&mut text_warp).boundaries = boundaries;
     }
   }
+  if straight_vml_shape_fit(shape) {
+    extend_vml_fit_cell(Arc::make_mut(&mut text_warp), items, text_metrics);
+  }
   let mut path_rows = None;
+  let mut band_paths = None;
   if shape.vml_text_fit_path {
     use super::vml_textpath::Source;
     let origin = kurbo::Point::new(f64::from(warp_left), f64::from(warp_top));
@@ -57197,22 +58694,34 @@ fn apply_shape_text_warp(
     if let Some(Source::Rows(rows)) = source {
       path_rows = vml_path_rows(items, text_metrics, &text_warp, rows, origin, size);
     } else if let Some(mut fit) = vml_text_path_fit_bounds(items, text_metrics) {
-      if let Some(Source::Single(source)) = source
-        && text_warp.boundaries.len() == 1
-      {
-        fit.authored_path = source.project(origin, size);
-      }
+      fit.authored_path = match (source, text_warp.boundaries.len()) {
+        (Some(Source::Single(source)), 1) => source.project(origin, size),
+        (
+          Some(Source::Envelope {
+            paths: [upper, lower],
+            ..
+          }),
+          2,
+        ) => upper.project_envelope(lower, origin, size),
+        (Some(Source::Bands(paths)), 6) if shape.vml_text_trim => {
+          band_paths = Some(
+            paths
+              .each_ref()
+              .map(|[upper, lower]| upper.project_envelope(lower, origin, size)),
+          );
+          None
+        }
+        _ => None,
+      };
       Arc::make_mut(&mut text_warp).vml_fit_path = Some(fit);
     }
   }
-  // spt167's six paths form three ink bands separated by two geometric gaps.
-  // With VML `trim`, each visible line fills its own path pair; ordinary
-  // paragraph leading must not consume part of the band's vertical range.
-  let trim_lines = (shape.vml_text_trim
+  if shape.vml_text_trim
     && preset.preset == a::TextShapeValues::TextDeflateInflateDeflate
-    && text_warp.boundaries.len() == 6)
-    .then(|| vml_trim_ink_lines(items, text_metrics, 3))
-    .flatten();
+    && text_warp.boundaries.len() == 6
+  {
+    path_rows = vml_trimmed_band_rows(items, text_metrics, shape, &text_warp, band_paths);
+  }
   let vml_text_shadow = shape.effects.as_ref().and_then(|source| {
     let common::DrawingEffectSource::VmlTextShadow(shadow) = source else {
       return None;
@@ -57320,23 +58829,11 @@ fn apply_shape_text_warp(
     options.fill = text_fill.clone();
     options.image_fill = image_fill.clone();
     options.transform = None;
-    let mut item_warp = path_rows
+    let item_warp = path_rows
       .as_ref()
       .and_then(|rows| rows.get(rows.partition_point(|(y, _)| *y < text.y_pt - LAYOUT_EPSILON_PT)))
       .filter(|(y, _)| (*y - text.y_pt).abs() <= LAYOUT_EPSILON_PT)
       .map_or_else(|| text_warp.clone(), |(_, warp)| warp.clone());
-    if let Some((index, (_, top, bottom))) = trim_lines.as_ref().and_then(|lines| {
-      lines
-        .iter()
-        .enumerate()
-        .find(|(_, (y, _, _))| (*y - text.y_pt).abs() <= LAYOUT_EPSILON_PT)
-    }) {
-      Arc::make_mut(&mut item_warp).vml_trim_band = Some(common::VmlTrimBand {
-        source_top: common::Pt(*top),
-        source_bottom: common::Pt(*bottom),
-        upper_boundary: index * 2,
-      });
-    }
     options.text_warp = Some(item_warp);
     options.vml_text_shadow = vml_text_shadow.as_ref().map(|(primary, _)| *primary);
     options.vml_text_shadow_secondary = vml_text_shadow
@@ -57347,6 +58844,24 @@ fn apply_shape_text_warp(
   if shape.vml_text_fit_path && wordprocessing_unscaled_linear_fill {
     resolve_vml_multiline_gradient_bounds(items, text_metrics);
   }
+}
+
+fn vml_textpath_ink_bounds(
+  items: &[PageItem],
+  text_metrics: &mut TextMetrics,
+) -> Option<KurboRect> {
+  items
+    .iter()
+    .filter_map(|item| {
+      let PageItem::Text(text) = item else {
+        return None;
+      };
+      common::drawingml_shape_raster::vml_text_warp_glyph_bounds(
+        &into_common_text_run((**text).clone()),
+        text_metrics,
+      )
+    })
+    .reduce(|a, b| a.union(b))
 }
 
 fn resolve_vml_multiline_gradient_bounds(items: &mut [PageItem], text_metrics: &mut TextMetrics) {
@@ -57362,19 +58877,7 @@ fn resolve_vml_multiline_gradient_bounds(items: &mut [PageItem], text_metrics: &
   // glyph union. Per-line TextItems are a layout detail, not separate fills.
   // Reuse the PDF's outline projection; shadows, pens and the nominal host
   // must not enlarge the gradient definition rectangle.
-  let mut bounds: Option<KurboRect> = None;
-  for item in items.iter() {
-    let PageItem::Text(text) = item else {
-      continue;
-    };
-    let rendered = into_common_text_run((**text).clone());
-    let Some(ink) =
-      common::drawingml_shape_raster::vml_text_warp_glyph_bounds(&rendered, text_metrics)
-    else {
-      continue;
-    };
-    bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink)));
-  }
+  let bounds = vml_textpath_ink_bounds(items, text_metrics);
   let Some(bounds) = bounds else {
     return;
   };
@@ -57401,35 +58904,72 @@ fn resolve_vml_multiline_gradient_bounds(items: &mut [PageItem], text_metrics: &
   }
 }
 
-fn vml_trim_ink_lines(
+// The gaps between spt167's three path pairs replace paragraph leading.
+// All three rows share one horizontal scale and a common source height.
+// Their lengths can differ even when their endpoints have identical Xs.
+fn vml_trimmed_band_rows(
   items: &[PageItem],
   text_metrics: &mut TextMetrics,
-  band_count: usize,
-) -> Option<Vec<(f32, f32, f32)>> {
-  let mut lines: Vec<(f32, f32, f32)> = Vec::new();
-  for item in items {
-    let PageItem::Text(text) = item else {
+  shape: &InlineShape,
+  warp: &common::TextWarp,
+  paths: Option<[Option<common::text_warp_projection::VmlPathProjection>; 3]>,
+) -> Option<Vec<(f32, Arc<common::TextWarp>)>> {
+  let alignment = vml_line_alignment(shape)?;
+  let mut lines = Vec::new();
+  let mut height = 0.0_f32;
+  let mut scale = f32::INFINITY;
+  for group in items.chunk_by(same_vml_text_line) {
+    let PageItem::Text(text) = &group[0] else {
       continue;
     };
-    let (_, top, _, bottom) = text_item_ink_bounds(text, text_metrics)?;
-    if bottom <= top {
+    let index = lines.len();
+    if index >= 3 {
       return None;
     }
-    if let Some((_, line_top, line_bottom)) = lines
-      .iter_mut()
-      .find(|(y, _, _)| (*y - text.y_pt).abs() <= LAYOUT_EPSILON_PT)
-    {
-      *line_top = line_top.min(top);
-      *line_bottom = line_bottom.max(bottom);
-    } else {
-      lines.push((text.y_pt, top, bottom));
+    let ink = text_items_fit_bounds(group, text_metrics, false, true)?;
+    let (left, top, right, bottom) = vml_string_bounds(group, text_metrics, ink);
+    let width = right - left;
+    let path = paths.as_ref().and_then(|paths| paths[index].as_ref());
+    let length = path.map_or(warp.paint_bounds.size.width.0, |path| {
+      path.length_pt() as f32
+    });
+    if width <= 0.0 || bottom <= top || length <= 0.0 {
+      return None;
     }
+    height = height.max(bottom - top);
+    scale = scale.min(length / width);
+    lines.push((text.y_pt, left, width, (top + bottom) * 0.5, length, path));
   }
-  if lines.is_empty() || lines.len() > band_count {
+  if lines.is_empty() || !scale.is_finite() || scale <= 0.0 {
     return None;
   }
-  lines.sort_by(|left, right| left.0.total_cmp(&right.0));
-  Some(lines)
+  lines
+    .into_iter()
+    .enumerate()
+    .map(|(index, (y, left, width, center, length, path))| {
+      let mut row = warp.clone();
+      let source_width = length / scale;
+      row.source_bounds.origin.x.0 = left - alignment * (source_width - width);
+      row.source_bounds.size.width.0 = source_width;
+      let mut upper_boundary = index * 2;
+      if let Some(path) = path {
+        row.vml_fit_path.as_mut()?.authored_path = Some(path.clone());
+        row.boundaries = row.boundaries[upper_boundary..upper_boundary + 2].to_vec();
+        upper_boundary = 0;
+      }
+      row.vml_trim_band = Some(common::VmlTrimBand {
+        source_top: common::Pt(center - height * 0.5),
+        source_bottom: common::Pt(center + height * 0.5),
+        upper_boundary,
+      });
+      Some((y, Arc::new(row)))
+    })
+    .collect()
+}
+
+fn same_vml_text_line(a: &PageItem, b: &PageItem) -> bool {
+  matches!((a, b), (PageItem::Text(a), PageItem::Text(b))
+    if (a.y_pt - b.y_pt).abs() <= LAYOUT_EPSILON_PT)
 }
 
 fn vml_path_rows(
@@ -57447,10 +58987,7 @@ fn vml_path_rows(
     .collect::<Option<Vec<_>>>()?;
   let mut lines = Vec::new();
   let mut scale = if rows.best_fit { f64::INFINITY } else { 1.0 };
-  for group in items.chunk_by(|a, b| {
-    matches!((a, b), (PageItem::Text(a), PageItem::Text(b))
-      if (a.y_pt - b.y_pt).abs() <= LAYOUT_EPSILON_PT)
-  }) {
+  for group in items.chunk_by(same_vml_text_line) {
     let PageItem::Text(text) = &group[0] else {
       continue;
     };
@@ -57534,15 +59071,78 @@ fn wordprocessing_text_warp_output_bounds(bounds: common::Rect) -> common::Rect 
   )
 }
 
-fn center_fitted_vml_shape_text(
+fn align_fitted_vml_shape_text(
   items: &mut [PageItem],
   shape: &InlineShape,
   rect: ShapeTextBoxRect,
+  compatibility_mode: u16,
   text_metrics: &mut TextMetrics,
 ) {
   let crate::docx::ImagePlacement::Floating(placement) = shape.placement else {
     return;
   };
+  let mut fitted_bounds = |transform, pen| {
+    items
+      .iter()
+      .filter_map(|item| {
+        let PageItem::Text(text) = item else {
+          return None;
+        };
+        common::drawingml_shape_raster::vml_fitted_text_layout_bounds(
+          &into_common_text_run(text.as_ref().clone()),
+          transform,
+          pen,
+          text_metrics,
+        )
+      })
+      .reduce(|left, right| left.union(right))
+  };
+  if straight_vml_shape_fit(shape) {
+    let pen = shape.stroke.map_or(0.0, |stroke| {
+      stroke.width_pt.max(units::POINTS_PER_CSS_PIXEL)
+    });
+    if let Some(bounds) = fitted_bounds(Affine::IDENTITY, pen) {
+      // Aligned edges use the local reference grid. Explicit offsets
+      // retain the fractional device position of the page anchor.
+      let overflow = |origin: f32, near: f64, aligned: bool| {
+        if compatibility_mode >= 15 && !aligned {
+          return 0.0;
+        }
+        let grid = units::POINTS_PER_CSS_PIXEL;
+        let base = if aligned { origin } else { 0.0 };
+        (origin - base - ((near as f32 - base) / grid).floor() * grid).max(0.0)
+      };
+      let dx = overflow(rect.x, bounds.x0, placement.horizontal_alignment.is_some());
+      let dy = overflow(rect.y, bounds.y0, placement.vertical_alignment.is_some());
+      for item in items {
+        shift_item(item, dx, dy);
+      }
+    }
+    return;
+  }
+  if placement.horizontal_alignment.is_none() && placement.vertical_alignment.is_none() {
+    return;
+  }
+  if shape.vml_text_fit_path
+    && shape.vml_text_trim
+    && shape
+      .text_warp
+      .as_deref()
+      .is_some_and(|warp| warp.preset == a::TextShapeValues::TextPlain)
+    && shape.rotation_deg == 0.0
+    && shape.effects.is_none()
+    && placement.alignment_extent.is_none()
+  {
+    let Some(ink) = vml_textpath_ink_bounds(items, text_metrics) else {
+      return;
+    };
+    let radius = shape.stroke.map_or(0.0, |pen| pen.width_pt.max(0.75) / 2.0);
+    let (dx, dy) = vml_plain_text_alignment_offset(rect, placement, ink, radius);
+    for item in items {
+      shift_item(item, dx, dy);
+    }
+    return;
+  }
   let center_x = placement.horizontal_alignment == Some(HorizontalImageAlignment::Center);
   let center_y = placement.vertical_alignment == Some(VerticalImageAlignment::Center);
   let path_rows = matches!(
@@ -57576,20 +59176,9 @@ fn center_fitted_vml_shape_text(
       f64::from(rect.height / target.size.height.0),
     )
     * Affine::translate((-f64::from(target.origin.x.0), -f64::from(target.origin.y.0)));
-  let bounds = items
-    .iter()
-    .filter_map(|item| {
-      let PageItem::Text(text) = item else {
-        return None;
-      };
-      common::drawingml_shape_raster::vml_fitted_text_layout_bounds(
-        &into_common_text_run(text.as_ref().clone()),
-        transform,
-        text_metrics,
-      )
-    })
-    .reduce(|left, right| left.union(right));
-  let Some(bounds) = bounds else { return };
+  let Some(bounds) = fitted_bounds(transform, 0.0) else {
+    return;
+  };
   let (dx, dy) = vml_fitted_text_centering_offset(rect, rotation, bounds);
   let dx = if center_x { dx } else { 0.0 };
   let dy = if center_y { dy } else { 0.0 };
@@ -57597,6 +59186,61 @@ fn center_fitted_vml_shape_text(
     // The page-space rotation pivot travels with the fitted envelope.
     shift_item(item, dx, dy);
   }
+}
+
+fn vml_plain_text_alignment_offset(
+  rect: ShapeTextBoxRect,
+  placement: FloatingImagePlacement,
+  ink: KurboRect,
+  radius: f32,
+) -> (f32, f32) {
+  // Word measures the trimmed outline on the 96-DPI reference device.
+  // The leading cell is reserved even without a pen. The trailing edge
+  // follows the actual glyphs, which can end short of the nominal frame.
+  let axis = |origin: f32, size: f32, start: f64, end: f64, center: bool, far: bool| {
+    let grid = 0.75;
+    let near = ((start as f32 - origin - radius) / grid).floor().min(-1.0) * grid;
+    let trailing = ((end as f32 - origin + radius) / grid).ceil() * grid;
+    if center {
+      // Odd-twip page and frame controls truncate each midpoint separately.
+      let midpoint = |span: f32| (span * units::TWIPS_PER_POINT).round().div_euclid(2.0);
+      (midpoint(2.0 * origin + size) - midpoint(near + trailing)) / units::TWIPS_PER_POINT - origin
+    } else if far {
+      size - trailing
+    } else {
+      -near
+    }
+  };
+  let dx = match placement.horizontal_alignment {
+    Some(
+      a @ (HorizontalImageAlignment::Left
+      | HorizontalImageAlignment::Center
+      | HorizontalImageAlignment::Right),
+    ) => axis(
+      rect.x,
+      rect.width,
+      ink.x0,
+      ink.x1,
+      a == HorizontalImageAlignment::Center,
+      a == HorizontalImageAlignment::Right,
+    ),
+    _ => 0.0,
+  };
+  let dy = match placement.vertical_alignment {
+    Some(a) => axis(
+      rect.y,
+      rect.height,
+      ink.y0,
+      ink.y1,
+      a == VerticalImageAlignment::Center,
+      matches!(
+        a,
+        VerticalImageAlignment::Bottom | VerticalImageAlignment::Outside
+      ),
+    ),
+    None => 0.0,
+  };
+  (dx, dy)
 }
 
 fn vml_fitted_text_centering_offset(
@@ -57846,17 +59490,7 @@ fn text_items_fit_bounds(
       continue;
     };
     let measured = if realize_wps_paint {
-      let mut paint_style = text.style.clone();
-      crate::docx::quantize_word_fixed_output_text_style(&mut paint_style);
-      text_item_ink_bounds_with_paint_metrics(
-        text,
-        text_metrics,
-        &paint_style,
-        units::quantize_points_to_office_print_grid,
-        None,
-        false,
-        false,
-      )
+      wordprocessing_painted_ink_bounds(text, text_metrics)
     } else if vml_inclusive_endpoints {
       text_item_ink_bounds_with_paint_metrics(
         text,
@@ -57907,6 +59541,23 @@ fn text_item_logical_bounds(
     top,
     text.x_pt + advance_width_pt,
     top + text.line_height_pt,
+  )
+}
+
+fn wordprocessing_painted_ink_bounds(
+  text: &TextItem,
+  text_metrics: &mut TextMetrics,
+) -> Option<(f32, f32, f32, f32)> {
+  let mut paint_style = text.style.clone();
+  crate::docx::quantize_word_fixed_output_text_style(&mut paint_style);
+  text_item_ink_bounds_with_paint_metrics(
+    text,
+    text_metrics,
+    &paint_style,
+    units::quantize_points_to_office_print_grid,
+    None,
+    false,
+    false,
   )
 }
 
@@ -57971,7 +59622,8 @@ fn text_item_ink_bounds_with_paint_metrics(
   let mut glyph_x = text.x_pt;
   let mut bounds: Option<(f32, f32, f32, f32)> = None;
   let mut shaped = text_metrics.shape_text(&text.text, &text.style)?;
-  if (text.style.wordprocessing_flat_text_scene
+  if ((text.style.wordprocessing_flat_text_scene
+    || text.style.wordprocessing_text_3d_parts.is_some())
     && text.style.semantic_character_advances_pt.is_some())
     || text
       .style
@@ -58248,112 +59900,36 @@ fn resolve_inline_shape_gradient_transform(
     gradient.line = super::vml_gradient::page_aligned_line(gradient.angle_degrees, bounds);
     return;
   }
-  let rotate_with_shape = gradient.rotate_with_shape.take().unwrap_or(true);
-  if rotate_with_shape {
-    if let Some(path) = &mut gradient.path {
-      path.transform = crate::xlsx::common_transform_from_affine(transform);
-      if path.kind == common::GradientPathKind::Circle {
-        path.transform = common::office_circle_gradient_transform(path.transform);
-      }
-      let corners = [
-        transform * kurbo::Point::new(0.0, 0.0),
-        transform * kurbo::Point::new(1.0, 0.0),
-        transform * kurbo::Point::new(1.0, 1.0),
-        transform * kurbo::Point::new(0.0, 1.0),
-      ];
-      let left = corners
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::INFINITY, f64::min) as f32;
-      let top = corners
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::INFINITY, f64::min) as f32;
-      let right = corners
-        .iter()
-        .map(|point| point.x)
-        .fold(f64::NEG_INFINITY, f64::max) as f32;
-      let bottom = corners
-        .iter()
-        .map(|point| point.y)
-        .fold(f64::NEG_INFINITY, f64::max) as f32;
-      // Rect/shape path gradients are rasterized as a single bounded brush
-      // over all warped glyph outlines. Retain that authored definition box;
-      // otherwise the PDF fallback can only use the run's solid text color.
-      gradient.definition_bounds = Some(common::Rect {
-        origin: common_point(left, top),
-        size: common::Size {
-          width: common::Pt((right - left).max(0.0)),
-          height: common::Pt((bottom - top).max(0.0)),
-        },
-      });
-    } else if gradient.line.is_none() && gradient.transform_as_normal {
-      gradient.line = super::vml_gradient::transformed_line(gradient.angle_degrees, transform);
-    } else if gradient.line.is_none() {
-      let angle = gradient.angle_degrees.unwrap_or_default().to_radians();
-      let (sin, cos) = angle.sin_cos();
-      let half_span = (cos.abs() + sin.abs()) * 0.5;
-      let center = kurbo::Point::new(0.5, 0.5);
-      let start = transform
-        * kurbo::Point::new(
-          center.x - f64::from(cos * half_span),
-          center.y - f64::from(sin * half_span),
-        );
-      let end = transform
-        * kurbo::Point::new(
-          center.x + f64::from(cos * half_span),
-          center.y + f64::from(sin * half_span),
-        );
-      gradient.line = Some((
-        common_point(start.x as f32, start.y as f32),
-        common_point(end.x as f32, end.y as f32),
-      ));
-    }
-    return;
+  let rotates = gradient.rotate_with_shape.take().unwrap_or(true);
+  let bounds = transform.transform_rect_bbox(KurboRect::new(0.0, 0.0, 1.0, 1.0));
+  // All filled paths share the definition box, including when Word
+  // keeps the brush stationary and measures the curves in page axes.
+  if gradient.path.is_some() || !rotates {
+    gradient.definition_bounds = Some(common_rect(
+      bounds.x0 as f32,
+      bounds.y0 as f32,
+      (bounds.x1 as f32 - bounds.x0 as f32).max(0.0),
+      (bounds.y1 as f32 - bounds.y0 as f32).max(0.0),
+    ));
   }
-
-  let corners = [
-    transform * kurbo::Point::new(0.0, 0.0),
-    transform * kurbo::Point::new(1.0, 0.0),
-    transform * kurbo::Point::new(1.0, 1.0),
-    transform * kurbo::Point::new(0.0, 1.0),
-  ];
-  let left = corners
-    .iter()
-    .map(|point| point.x)
-    .fold(f64::INFINITY, f64::min) as f32;
-  let top = corners
-    .iter()
-    .map(|point| point.y)
-    .fold(f64::INFINITY, f64::min) as f32;
-  let right = corners
-    .iter()
-    .map(|point| point.x)
-    .fold(f64::NEG_INFINITY, f64::max) as f32;
-  let bottom = corners
-    .iter()
-    .map(|point| point.y)
-    .fold(f64::NEG_INFINITY, f64::max) as f32;
-  gradient.definition_bounds = Some(common::Rect {
-    origin: common_point(left, top),
-    size: common::Size {
-      width: common::Pt((right - left).max(0.0)),
-      height: common::Pt((bottom - top).max(0.0)),
-    },
-  });
-  gradient.line = None;
+  let brush = if rotates {
+    transform
+  } else {
+    gradient.line = None;
+    Affine::scale_non_uniform(bounds.width(), bounds.height())
+      .then_translate((bounds.x0, bounds.y0).into())
+  };
   if let Some(path) = &mut gradient.path {
-    path.transform = common::Transform {
-      m11: (right - left).max(0.0),
-      m12: 0.0,
-      m21: 0.0,
-      m22: (bottom - top).max(0.0),
-      dx: common::Pt(left),
-      dy: common::Pt(top),
-    };
+    path.transform = crate::xlsx::common_transform_from_affine(brush);
     if path.kind == common::GradientPathKind::Circle {
       path.transform = common::office_circle_gradient_transform(path.transform);
     }
+  } else if gradient.line.is_none() {
+    gradient.line = common::drawingml_gradient::transformed_linear_line(
+      gradient.angle_degrees,
+      brush,
+      gradient.scaled || gradient.transform_as_normal,
+    );
   }
 }
 
@@ -58548,7 +60124,7 @@ fn table_cell_content_extents_with_mode(
   let content_width =
     (cell_width - cell.margins.left_pt - cell.margins.right_pt).max(DEFAULT_FONT_SIZE_PT);
   let flow = FlowContext {
-    flat_shape_story: None,
+    fixed_shape_story: None,
     page_footnote_height_pt: 0.0,
     paragraph_width_clamp_pt: 0.0,
     horizontal_rule_reference_width_pt: measure.horizontal_rule_reference_width_pt,
@@ -58898,7 +60474,6 @@ fn table_cell_blocks_content_extents(
       continue;
     }
     if table_cell_block_is_collapsed_empty_paragraph(blocks, index) {
-      flow_height += COLLAPSED_EMPTY_CELL_PARAGRAPH_HEIGHT_PT;
       continue;
     }
     match block {
@@ -58909,7 +60484,7 @@ fn table_cell_blocks_content_extents(
           bounds.y_pt = -flow_height;
         }
         let extents = table_cell_paragraph_height(
-          BlockNeighbors::for_index(blocks, index),
+          BlockNeighbors::for_cell(blocks, index, !flow.horizontal_table_cell),
           paragraph,
           flow,
           text_metrics,
@@ -58920,7 +60495,13 @@ fn table_cell_blocks_content_extents(
           alignment_bottom = alignment_bottom.max(flow_height + extents.alignment_bottom);
         }
         alignment_bottom = alignment_bottom.max(extents.cell_print_alignment_bottom);
-        flow_height += extents.height;
+        // AutoFit sums each rotated paragraph's physical width in twips.
+        // Painting keeps the logical advance.
+        flow_height += if flow.horizontal_table_cell {
+          extents.height
+        } else {
+          vertical_cell_flow::paragraph_width(extents.height)
+        };
         // Page/margin-relative layoutInCell anchors use the cell print area's
         // origin, even when authored in a later paragraph. Compare their
         // bottom against the entire text flow instead of charging that
@@ -58966,6 +60547,8 @@ fn table_cell_blocks_content_extents(
 }
 
 fn table_cell_block_is_collapsed_empty_paragraph(blocks: &[Block], index: usize) -> bool {
+  // The required terminal mark after an inline nested table occupies no
+  // vertical space. Even one twip per mark shifts repeated rows off the grid.
   index + 1 == blocks.len()
     && matches!(blocks.get(index), Some(Block::Paragraph(paragraph))
       if paragraph_is_effectively_empty(paragraph)
@@ -59036,7 +60619,7 @@ fn collapsed_bottom_edge_extent(table: &Table, row: &TableRow) -> f32 {
     .cells
     .iter()
     .filter_map(|cell| fragment_cell_horizontal_border(table, row, cell, false))
-    .map(|border| border.spacing_pt + border.width_pt)
+    .map(collapsed_border_layout_extent)
     .fold(0.0, f32::max)
 }
 
@@ -59070,8 +60653,7 @@ fn table_cell_paragraph_height(
   // The paint cursor advances past the resolved top/bottom border outside
   // the text line. A cell's row height must reserve that same extent before
   // its final lines are clipped against the physical row edge.
-  let border_context =
-    ParagraphBorderContext::for_blocks(neighbors.previous, paragraph, neighbors.next);
+  let border_context = neighbors.borders(paragraph);
   let top_border = border_context.top_layout_extent(paragraph);
   let border_extent = top_border + paragraph_border_layout_extent(border_context.bottom(paragraph));
   // Measure from the first line, just as paint does. A paragraph-relative
@@ -59524,18 +61106,39 @@ fn floating_shape_position(
   } else {
     (x_pt, y_pt)
   };
-  (
-    x_pt,
-    wordprocessing_shape_body_capture_top(shape, placement, flow)
-      .or_else(|| {
-        // An authored contour is the wrapping proxy of its DrawingML host.
-        // It must share the host's captured origin, not retain a second,
-        // uncaptured text-exclusion origin above the body.
-        drawingml_body_capture_top(placement, flow)
-          .filter(|_| floating_wrap_polygon_points(shape, placement).is_some())
-      })
-      .map_or(y_pt, |top| y_pt.max(top)),
-  )
+  let x_pt = if shape.wordprocessing_shape_host && placement.horizontal_alignment.is_some() {
+    let left = shape.effect_left_pt.max(0.0);
+    let content_width = width - left - shape.effect_right_pt.max(0.0);
+    legacy_page_content_x(placement, flow, x_pt + left, content_width, left) - left
+  } else {
+    x_pt
+  };
+  let y_pt = if let Some(top) = wordprocessing_shape_body_capture_top(shape, placement, flow) {
+    // A modern paragraph/line offset addresses the content. Word still
+    // captures both ends of its effect enclosure within the body. Relative
+    // and aligned heights already include these outsets in the frame.
+    let (before, after) = if placement.vertical_alignment.is_none()
+      && placement.relative_height_pct.is_none_or(|pct| pct <= 0.0)
+    {
+      (
+        shape.effect_top_pt.max(0.0),
+        shape.effect_bottom_pt.max(0.0),
+      )
+    } else {
+      (0.0, 0.0)
+    };
+    y_pt
+      .min(flow.content_bottom - height - after)
+      .max(top + before)
+  } else if let Some(top) = drawingml_body_capture_top(placement, flow)
+    && floating_wrap_polygon_points(shape, placement).is_some()
+  {
+    // Keep the wrapping proxy at the same captured body origin as its picture.
+    y_pt.max(top)
+  } else {
+    y_pt
+  };
+  (x_pt, y_pt)
 }
 
 fn drawingml_body_capture_top(placement: FloatingImagePlacement, flow: FlowContext) -> Option<f32> {
@@ -59568,6 +61171,34 @@ fn wordprocessing_shape_body_capture_top(
   }
   placement.wrap = shape.contour_owned_wrap.unwrap_or(placement.wrap);
   drawingml_body_capture_top(placement, flow)
+}
+
+fn wordprocessing_shape_needs_follow(
+  shape: &InlineShape,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+  anchor_y: f32,
+  paragraph_height: f32,
+  paint_y: f32,
+  height: f32,
+) -> bool {
+  let offset = placement.vertical_offset_pt;
+  let bottom = flow.content_bottom + LAYOUT_EPSILON_PT;
+  if let Some(top) = wordprocessing_shape_body_capture_top(shape, placement, flow) {
+    // A positive offset can be shortened at the print bottom. Word keeps
+    // the shape on this page when its captured enclosure still clears the
+    // anchor line and its paragraph spacing. Otherwise the anchor and shape
+    // move together. Test overflow before capture, using the authored origin.
+    let before = shape.effect_top_pt.max(0.0);
+    let after = shape.effect_bottom_pt.max(0.0);
+    anchor_y + offset + height + after > bottom
+      && anchor_y + paragraph_height + before + height + after > bottom
+      && offset.max(before) + height + after <= bottom - top
+  } else {
+    shape.word_text_frame
+      && paint_y + height > bottom
+      && height + offset <= bottom - flow.content_top_pt
+  }
 }
 
 fn backward_wrapped_shape_y(
@@ -60014,8 +61645,41 @@ fn capture_picture_in_cell(
   )
 }
 
+// Through Word 2010 literal page Left/Right dock a small drawing against
+// the text area. Inside/Outside keep their physical sheet edge. At the left
+// edge pictures can extend their stroke off the paper, while WPS keeps the
+// near effect inset. Neither the wrap distances nor the z-order participate.
+fn legacy_page_content_x(
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+  x: f32,
+  width: f32,
+  left_limit: f32,
+) -> f32 {
+  if flow.compatibility_mode >= 15
+    || flow.text_segmentation != TextSegmentation::Body
+    || flow.inside_paragraph_frame
+    || !placement.paint_order.is_drawing_ml()
+    || placement.alignment_extent.is_some()
+    || placement.horizontal_relative_to != HorizontalImageReference::Page
+  {
+    return x;
+  }
+  match placement.horizontal_alignment {
+    Some(HorizontalImageAlignment::Left) => {
+      let start = horizontal_page_left_width(flow) - width;
+      if start >= left_limit { start } else { x }
+    }
+    Some(HorizontalImageAlignment::Right) => {
+      x.min(flow.setup.width_pt - horizontal_page_right_width(flow))
+    }
+    _ => x,
+  }
+}
+
 fn capture_picture_in_body(
   position: (f32, f32),
+  width: f32,
   mut placement: FloatingImagePlacement,
   flow: FlowContext,
   contour_owned_wrap: Option<ImageWrapMode>,
@@ -60031,7 +61695,7 @@ fn capture_picture_in_body(
   // Writer's ImplAdjustVertRelPos uses the same body-owned restriction.
   placement.wrap = contour_owned_wrap.unwrap_or(placement.wrap);
   (
-    position.0,
+    legacy_page_content_x(placement, flow, position.0, width, 0.0),
     drawingml_body_capture_top(placement, flow).map_or(position.1, |top| position.1.max(top)),
   )
 }
@@ -60337,17 +62001,20 @@ fn table_cell_drawing_baseline_offset(
     + table_cell_auto_external_leading(paragraph, &style, text_metrics)
 }
 
+fn table_cell_uses_auto_baseline(paragraph: &crate::docx::Paragraph, flow: FlowContext) -> bool {
+  flow.text_segmentation == TextSegmentation::TableCell
+    && flow.horizontal_table_cell
+    && !flow.table_cell_cursor_is_line_top
+    && !paragraph.format.wordprocessing_shape_story
+    && !paragraph.format.word_text_frame_story
+    && paragraph.format.line_height_rule == LineHeightRule::Auto
+}
+
 fn table_cell_uses_mixed_auto_metrics(
   paragraph: &crate::docx::Paragraph,
   flow: FlowContext,
 ) -> bool {
-  if flow.text_segmentation != TextSegmentation::TableCell
-    || !flow.horizontal_table_cell
-    || flow.table_cell_cursor_is_line_top
-    || paragraph.format.wordprocessing_shape_story
-    || paragraph.format.word_text_frame_story
-    || paragraph.format.line_height_rule != LineHeightRule::Auto
-  {
+  if !table_cell_uses_auto_baseline(paragraph, flow) {
     return false;
   }
   let mut styles = paragraph.inlines.iter().filter_map(|inline| match inline {
@@ -60379,7 +62046,12 @@ fn table_cell_mixed_font_baseline_reference(
   first_height: f32,
   text_metrics: &mut TextMetrics,
 ) -> Option<f32> {
-  if flow.layout_cell_bounds.is_none() || !table_cell_uses_mixed_auto_metrics(paragraph, flow) {
+  flow.layout_cell_bounds?;
+  // East Asian and Latin font slots can have different ascents even at
+  // the same size. Keep the completed line independent of run order.
+  if !(table_cell_uses_mixed_auto_metrics(paragraph, flow)
+    || (table_cell_uses_auto_baseline(paragraph, flow) && paragraph_has_cjk_text(paragraph)))
+  {
     return None;
   }
   // The cell cursor was initialized from the first portion, while completed
@@ -60545,6 +62217,7 @@ fn paragraph_initial_floating_image_wrap_exclusions(
             ));
           let (image_x, image_y) = capture_picture_in_body(
             (image_x, image_y),
+            metrics.content_width_pt,
             placement,
             flow,
             image.contour_owned_wrap,
@@ -61225,14 +62898,39 @@ fn header_shape_nonoverlap_y(
   bounds: FrameBounds,
 ) -> (f32, bool) {
   if flow.text_segmentation != TextSegmentation::RepeatingSlot
-    || !shape.wordprocessing_shape_host
     || !shape.word_text_frame
+    || shape.rotation_deg.abs() > LAYOUT_EPSILON_PT
+  {
+    return (bounds.y_pt, false);
+  }
+  if office_art_header_layer(placement) {
+    // The shape outline encloses the pen. A sharp translated shadow has
+    // its own nearest-pixel bounds in the same authored coordinate space.
+    let shadow = shape
+      .effects
+      .as_ref()
+      .and_then(super::vml_shadow_translation)
+      .unwrap_or_default();
+    let axis = |offset: f32, extent: f32, delta: f32| {
+      let pixel = units::POINTS_PER_CSS_PIXEL;
+      let stroke = shape.stroke.map(|s| s.width_pt.max(pixel));
+      let (near, far) = super::vml_device_axis_outsets(offset, extent, stroke);
+      let snap = |pt: f32| (pt / pixel).round() * pixel;
+      (
+        near.max(offset - snap(offset + delta)),
+        far.max(snap(offset + extent + delta) - offset - extent),
+      )
+    };
+    let (left, right) = axis(placement.horizontal_offset_pt, bounds.width_pt, shadow.0);
+    let (top, bottom) = axis(placement.vertical_offset_pt, bounds.height_pt, shadow.1);
+    return header_drawing_nonoverlap_y(current, placement, bounds, [left, top, right, bottom]);
+  }
+  if !shape.wordprocessing_shape_host
     || placement.wrap != ImageWrapMode::Square
     || !matches!(
       placement.vertical_relative_to,
       VerticalImageReference::Page | VerticalImageReference::Margin
     )
-    || shape.rotation_deg.abs() > LAYOUT_EPSILON_PT
   {
     return (bounds.y_pt, false);
   }
@@ -61241,27 +62939,94 @@ fn header_shape_nonoverlap_y(
   // Word's header controls move a later Square textbox below the earlier
   // outer effect frame when either object disallows overlap. WrapNone is
   // the independent opposite state (also SwToContentAnchoredObjectPosition::CalcOverlap).
-  let left = shape.effect_left_pt.max(0.0);
-  let top = shape.effect_top_pt.max(0.0);
+  header_drawing_nonoverlap_y(
+    current,
+    placement,
+    bounds,
+    [
+      shape.effect_left_pt,
+      shape.effect_top_pt,
+      shape.effect_right_pt,
+      shape.effect_bottom_pt,
+    ]
+    .map(|v| v.max(0.)),
+  )
+}
+
+fn office_art_header_layer(placement: FloatingImagePlacement) -> bool {
+  placement.paint_order.is_office_art()
+    && placement.wrap == ImageWrapMode::None
+    && !placement.behind_text
+    && placement.alignment_extent.is_none()
+}
+
+fn office_art_header_picture(
+  current: &mut Page,
+  placement: FloatingImagePlacement,
+  flow: FlowContext,
+  mut bounds: FrameBounds,
+) -> FrameBounds {
+  use super::vml_picture::bitmap_alignment_outsets;
+  let (left, right) = bitmap_alignment_outsets(placement.horizontal_offset_pt, bounds.width_pt);
+  let (top, bottom) = bitmap_alignment_outsets(placement.vertical_offset_pt, bounds.height_pt);
+  // A centered SPA can land on a half twip. Preserve the exact half before
+  // rounding the new origin so binary floating-point noise cannot break ties.
+  let twip = |v: f32| ((v * 40.).round() * 0.5).round() / 20.;
+  if placement.horizontal_alignment.is_some() {
+    bounds.x_pt = twip(
+      bounds.x_pt
+        + left
+        + aligned_horizontal_offset(placement.horizontal_alignment, 0., left + right, flow),
+    );
+  }
+  if placement.vertical_alignment.is_some() {
+    bounds.y_pt = twip(
+      bounds.y_pt + top + aligned_vertical_offset(placement.vertical_alignment, 0., top + bottom),
+    );
+  }
+  bounds.y_pt =
+    header_drawing_nonoverlap_y(current, placement, bounds, [left, top, right, bottom]).0;
+  bounds
+}
+
+fn header_drawing_nonoverlap_y(
+  current: &mut Page,
+  placement: FloatingImagePlacement,
+  bounds: FrameBounds,
+  [left, top, right, bottom]: [f32; 4],
+) -> (f32, bool) {
+  let office_art = placement.paint_order.is_office_art();
   let mut outer = FrameBounds {
     x_pt: bounds.x_pt - left,
     y_pt: bounds.y_pt - top,
-    width_pt: bounds.width_pt + left + shape.effect_right_pt.max(0.0),
-    height_pt: bounds.height_pt + top + shape.effect_bottom_pt.max(0.0),
+    width_pt: bounds.width_pt + left + right,
+    height_pt: bounds.height_pt + top + bottom,
   };
   let original_top = outer.y_pt;
   for _ in 0..LAYOUT_LOOP_CONTROL_MAX {
     let next_top = current
       .header_drawing_bounds
       .iter()
-      .filter(|entry| !placement.allow_overlap || !entry.allow_overlap)
       .filter(|entry| {
+        entry.office_art == office_art && (!placement.allow_overlap || !entry.allow_overlap)
+      })
+      .filter(|entry| {
+        if office_art {
+          return legacy_picture_nonoverlap::intersects(outer, entry.bounds);
+        }
         outer.x_pt + outer.width_pt > entry.bounds.x_pt
           && outer.x_pt < entry.bounds.x_pt + entry.bounds.width_pt
           && outer.y_pt + outer.height_pt > entry.bounds.y_pt
           && outer.y_pt < entry.bounds.y_pt + entry.bounds.height_pt
       })
-      .map(|entry| entry.bounds.y_pt + entry.bounds.height_pt)
+      .map(|entry| {
+        entry.bounds.y_pt + entry.bounds.height_pt
+          - if office_art {
+            units::twips_to_points(1.)
+          } else {
+            0.
+          }
+      })
       .fold(outer.y_pt, f32::max);
     if next_top <= outer.y_pt {
       break;
@@ -61269,6 +63034,7 @@ fn header_shape_nonoverlap_y(
     outer.y_pt = next_top;
   }
   let entry = HeaderDrawingBounds {
+    office_art,
     bounds: outer,
     allow_overlap: placement.allow_overlap,
     displaced: outer.y_pt > original_top,
@@ -61801,7 +63567,12 @@ fn floating_shape_metrics(
   let office_art_frame = shape.word_text_frame
     && placement.paint_order.is_office_art()
     && (aligned || relative_size || placement.has_percentage_offset());
-  let textbox_outsets = (absolute_square || office_art_frame)
+  let translucent_aligned = aligned
+    && !relative_size
+    && shape.word_text_frame
+    && !shape.wordprocessing_shape_host
+    && super::vml_translucent_frame(shape);
+  let textbox_outsets = (absolute_square || office_art_frame || translucent_aligned)
     .then(|| crate::docx::vml_textbox_frame_outsets(shape))
     .flatten();
   let square_textbox_outsets = textbox_outsets.filter(|_| absolute_square);
@@ -61863,7 +63634,18 @@ fn floating_shape_metrics(
       // Native WPS controls retain the same effect enclosure for None,
       // Square, TopBottom, Tight and Through, with or without txBox and
       // spAutoFit. Wrapping does not own relative shape sizing.
-      if flow.compatibility_mode >= 15 {
+      // A fixed aligned axis encloses the effects just like a relative
+      // dimension. Through Word 2010 either axis selects the whole frame.
+      if aligned {
+        ShapeEffectFrame::Aligned {
+          horizontal: flow.compatibility_mode < 15
+            || relative_width.is_some()
+            || placement.horizontal_alignment.is_some(),
+          vertical: flow.compatibility_mode < 15
+            || relative_height.is_some()
+            || placement.vertical_alignment.is_some(),
+        }
+      } else if flow.compatibility_mode >= 15 {
         ShapeEffectFrame::PerAxis
       } else {
         ShapeEffectFrame::Whole
@@ -61965,23 +63747,8 @@ fn wordprocessing_shape_effect_paint_rect(
     || shape.text_box_auto_fit
     || shape.offset_x_pt.abs() > f32::EPSILON
     || shape.offset_y_pt.abs() > f32::EPSILON
+    || !super::wordprocessing_shape_has_backdrop(shape.effects.as_ref())
   {
-    return rect;
-  }
-  let effects = match shape.effects.as_ref() {
-    Some(
-      common::DrawingEffectSource::List {
-        resolved: Some(effects),
-        ..
-      }
-      | common::DrawingEffectSource::Dag {
-        resolved: Some(effects),
-        ..
-      },
-    ) => effects,
-    _ => return rect,
-  };
-  if common::drawingml_image_effects::unchanged_foreground_backdrop(effects).is_none() {
     return rect;
   }
   let (offset_x, offset_y, placement) = match shape.placement {
@@ -61995,51 +63762,69 @@ fn wordprocessing_shape_effect_paint_rect(
     }
     crate::docx::ImagePlacement::Inline => return rect,
   };
-  let y = if flow.text_segmentation == TextSegmentation::Body
+  let body_anchor = flow.text_segmentation == TextSegmentation::Body
     && !flow.inside_paragraph_frame
-    && flow.layout_cell_bounds.is_none()
+    && flow.layout_cell_bounds.is_none();
+  // Moving the margin by one twip moves all column-relative textboxes
+  // together, independently of their local offsets. Realize the column
+  // first, just as for the paragraph reference on the vertical axis.
+  let x = if body_anchor
+    && placement.horizontal_relative_to == HorizontalImageReference::Column
+    && placement.horizontal_alignment.is_none()
+    && placement.horizontal_offset_pct.is_none()
+    && placement.group_child_offset_x_pt == 0.0
+  {
+    wordprocessing_shape_effect_anchor_origin(
+      rect.x,
+      offset_x,
+      placement.horizontal_offset_pt,
+      false,
+    )
+  } else {
+    rect.x
+  };
+  let y = if body_anchor
     && placement.vertical_relative_to == VerticalImageReference::Paragraph
     && placement.vertical_alignment.is_none()
     && placement.vertical_offset_pct.is_none()
     && placement.group_child_offset_y_pt == 0.0
   {
-    wordprocessing_shape_effect_paragraph_origin(
+    let legacy_wrap = flow.compatibility_mode < 15
+      && !matches!(placement.wrap, ImageWrapMode::Inline | ImageWrapMode::None);
+    wordprocessing_shape_effect_anchor_origin(
       rect.y,
       offset_y,
       placement.vertical_offset_pt,
-      flow.compatibility_mode,
+      legacy_wrap,
     )
   } else {
     rect.y
   };
   ShapeTextBoxRect {
-    x: wordprocessing_shape_effect_paint_origin(rect.x, offset_x),
+    x: wordprocessing_shape_effect_paint_origin(x, offset_x),
     y: wordprocessing_shape_effect_paint_origin(y, offset_y),
     ..rect
   }
 }
 
-fn wordprocessing_shape_effect_paragraph_origin(
+fn wordprocessing_shape_effect_anchor_origin(
   content_pt: f32,
   effect_offset_pt: f32,
   anchor_offset_pt: f32,
-  compatibility_mode: u16,
+  legacy_wrap: bool,
 ) -> f32 {
-  // Realize the paragraph reference before the anchor's local offset.
-  // Exact-line450..453twip controls distinguish this from rounding their sum.
-  // Pre-2013 layout first realizes the reference in document twips; modern
-  // layout preserves fractional font metrics until printer conversion.
-  // Paired modes14/15 with10..13pt marks and240/259 line spacing establish
-  // this boundary:94.49076pt becomes94.56 vs94.44pt. Flooring to twips also
-  // fails the12pt single-line control. Screen/Print retain the same rule.
+  // Only a legacy wrapping paragraph anchor goes through a twip frame.
+  // Word in mode 14 places square and top/bottom at 105.24 pt, wrapNone
+  // at 105.12. Mode 15 places all three at 105.12, including after rotation.
   let reference = f64::from(content_pt) - f64::from(effect_offset_pt) - f64::from(anchor_offset_pt);
-  let reference = if compatibility_mode < 15 {
+  let reference = if legacy_wrap {
     (reference * f64::from(units::TWIPS_PER_POINT)).round() / f64::from(units::TWIPS_PER_POINT)
   } else {
     reference
   };
+  // Keep the signed offset separate so half-dot ties survive translation.
   units::quantize_points_to_office_print_grid(reference as f32)
-    + anchor_offset_pt
+    + units::quantize_points_to_office_print_grid(anchor_offset_pt)
     + effect_offset_pt
 }
 
@@ -63047,7 +64832,7 @@ impl TextFrame {
           })
       })
       .flatten();
-    if self.character_picture_spacing.is_some()
+    if (self.character_picture_spacing.is_some() || self.single_picture_line_minimum_pt.is_some())
       && (self.line_height_rule == LineHeightRule::Auto || self.table_cell_full_line_fit)
       && line_text_extents.has_text
     {
@@ -63391,10 +65176,7 @@ fn paragraph_flow_with_indents(
   };
   FlowContext {
     content_width,
-    paragraph_width_clamp_pt: if matches!(
-      flow.text_segmentation,
-      TextSegmentation::Body | TextSegmentation::Notes
-    ) {
+    paragraph_width_clamp_pt: if flow.text_segmentation.is_body_or_notes() {
       // ECMA-376 17.3.1.12: indents belong to the paragraph's text margins.
       // Native unequal-column controls retain the complete indents even if
       // the departing column was too narrow for their signed print span.
@@ -66401,8 +68183,16 @@ impl<'a> TextFrameLayout<'a> {
     }
     let suppressed_top_spacing_pt =
       exact_suppressed_top_spacing_pt.max(resolved_content_height.suppressed_top_spacing_pt);
-    let effective_line_height =
-      line_advance_after_suppression(self.paragraph, *line_height, suppressed_top_spacing_pt);
+    let advance_height = |height| {
+      // Consuming an inline object already advances the source cursor. Do
+      // not inflate its unsuppressed height to the text progress minimum.
+      if nonfinal_inline_object_line.is_some() && suppressed_top_spacing_pt == 0.0 {
+        height
+      } else {
+        line_advance_after_suppression(self.paragraph, height, suppressed_top_spacing_pt)
+      }
+    };
+    let effective_line_height = advance_height(*line_height);
     let real_height = line_real_height(
       self.paragraph,
       *line_height,
@@ -66415,8 +68205,7 @@ impl<'a> TextFrameLayout<'a> {
       },
       *advance.line_has_form_widget,
     );
-    let real_height =
-      line_advance_after_suppression(self.paragraph, real_height, suppressed_top_spacing_pt);
+    let real_height = advance_height(real_height);
     let real_height = wordprocessing_line_geometry::mixed_math_height(
       &advance.current.items[*advance.line_item_start_index..],
       self.paragraph,
@@ -71832,6 +73621,7 @@ impl<'a> TextFrameLayout<'a> {
             let height = metrics.content_height_pt;
             let (image_x, image_y) = capture_picture_in_body(
               (image_x, image_y),
+              metrics.content_width_pt,
               placement,
               flow,
               image.contour_owned_wrap,
@@ -71924,12 +73714,24 @@ impl<'a> TextFrameLayout<'a> {
               width_pt: metrics.frame_width_pt,
               height_pt: metrics.frame_height_pt,
             };
-            let paint_frame = capture_legacy_picture_paint(
-              source_frame,
-              paint_placement,
-              flow,
-              !drawing_groups.is_empty(),
-            );
+            let paint_frame = if flow.text_segmentation == TextSegmentation::RepeatingSlot
+              && drawing_groups.is_empty()
+              && office_art_header_layer(paint_placement)
+              && image.rotation_deg == 0.0
+              && image.picture_frame.is_none()
+              && matches!(
+                image.content_type.as_deref(),
+                Some("image/png" | "image/jpeg" | "image/bmp" | "image/gif")
+              ) {
+              office_art_header_picture(current, paint_placement, flow, source_frame)
+            } else {
+              capture_legacy_picture_paint(
+                source_frame,
+                paint_placement,
+                flow,
+                !drawing_groups.is_empty(),
+              )
+            };
             let image_item = ImageItem {
               // Add only the capture translation. Subtracting/readding a
               // content inset would perturb untouched owners by an f32 ULP.
@@ -72749,7 +74551,7 @@ impl<'a> TextFrameLayout<'a> {
                     current.items.push(PageItem::Group(children));
                   }
                   x += metrics.frame_width_pt;
-                  line_height = if legacy_inline_object_owns_line_box(paragraph, text_frame)
+                  line_height = if inline_image_owns_line_box(metrics, paragraph, text_frame)
                     && object_starts_line
                   {
                     object_line_height.max(LAYOUT_EPSILON_PT)
@@ -72994,7 +74796,7 @@ impl<'a> TextFrameLayout<'a> {
             current.items.push(PageItem::Group(children));
           }
           x += metrics.frame_width_pt;
-          line_height = if (legacy_inline_object_owns_line_box(paragraph, text_frame)
+          line_height = if (inline_image_owns_line_box(metrics, paragraph, text_frame)
             || text_frame.picture_only_cell)
             && object_starts_line
           {
@@ -73768,14 +75570,8 @@ impl<'a> TextFrameLayout<'a> {
                 || floating_shape_may_extend_outside_page(placement);
               let allows_repeating_textbox_overflow =
                 flow.text_segmentation.is_repeating_slot() && !shape.text_box_blocks.is_empty();
-              // A paragraph-owned wrapping WPS frame follows its anchor to
-              // the next page when the complete frame fits there. Native
-              // fixed/AutoSize and Square/TopBottom controls both move;
-              // wrapNone retains its literal off-page position instead.
-              // Decide before page capture can clamp the frame upwards.
               if allow_reflow
                 && shape.wordprocessing_shape_host
-                && shape.word_text_frame
                 && !allows_outside_page
                 && flow.text_segmentation == TextSegmentation::Body
                 && !flow.inside_paragraph_frame
@@ -73783,10 +75579,16 @@ impl<'a> TextFrameLayout<'a> {
                 && placement.vertical_alignment.is_none()
                 && placement.vertical_offset_pct.is_none()
                 && placement.vertical_offset_pt >= 0.0
-                && shape_paint_y + height > flow.content_bottom + LAYOUT_EPSILON_PT
-                && height + placement.vertical_offset_pt
-                  <= flow.content_bottom - flow.content_top_pt + LAYOUT_EPSILON_PT
                 && pages.len() == start_pages_len
+                && wordprocessing_shape_needs_follow(
+                  shape,
+                  placement,
+                  flow,
+                  anchor_y,
+                  base_line_height + self.spacing_after_pt,
+                  shape_paint_y,
+                  height,
+                )
                 && page_has_body_region_items_before(current, flow, start_item_index)
               {
                 text_state.first_line_overflows = true;
@@ -74434,7 +76236,7 @@ impl<'a> TextFrameLayout<'a> {
                 );
                 let object_portion_height =
                   if flow.compatibility_mode < 15 && has_following_line_participant {
-                    legacy_nonfinal_horizontal_rule_host_line_height(frame_height)
+                    horizontal_rule_host_line_height(frame_height)
                   } else {
                     inline_drawing_portion_line_height(
                       frame_height,
@@ -74592,38 +76394,11 @@ impl<'a> TextFrameLayout<'a> {
                   inline_shape_frame_height(shape) + (size.height_pt - shape.height_pt);
                 let mut wordart_paint_shift_x_pt = 0.0;
                 let mut wordart_paint_shift_y_pt = 0.0;
-                if shape.vml_text_fit_path {
-                  // Shadow effects enlarge the inline advance before paragraph
-                  // alignment and wrapping. Measure the same projected glyph
-                  // paths that the PDF backend will paint.
-                  let mut preview = empty_section_page(
-                    current.setup,
-                    current.section_index,
-                    current.section_page_index,
-                  );
-                  let shape_top = y + inline_shape_content_offset_y(shape) + shape.offset_y_pt;
-                  let (start, end) = place_shape(
-                    &mut preview,
-                    flow,
-                    text_metrics,
-                    ShapeTextBoxRect {
-                      x: x + inline_shape_content_offset_x(shape) + shape.offset_x_pt,
-                      y: shape_top,
-                      width: shape.width_pt,
-                      height: shape.height_pt,
-                    },
-                  );
-                  if let Some(metrics) = vml_wordart_inline_metrics(
-                    &preview.items[start..end],
-                    shape,
-                    shape_top,
-                    text_metrics,
-                  ) {
-                    frame_width += metrics.effect_left_pt + metrics.effect_right_pt;
-                    frame_height = frame_height.max(metrics.frame_height_pt);
-                    wordart_paint_shift_x_pt = metrics.effect_left_pt;
-                    wordart_paint_shift_y_pt = metrics.paint_shift_y_pt;
-                  }
+                if let Some(metrics) = measure_inline_wordart(shape, flow, text_metrics) {
+                  frame_width += metrics.effect_left_pt + metrics.effect_right_pt;
+                  frame_height = frame_height.max(metrics.frame_height_pt);
+                  wordart_paint_shift_x_pt = metrics.effect_left_pt;
+                  wordart_paint_shift_y_pt = metrics.paint_shift_y_pt;
                 }
                 let mut compatibility_forced_shape_line = false;
                 let fit_line_right =
@@ -74698,7 +76473,7 @@ impl<'a> TextFrameLayout<'a> {
                     paragraph,
                     text_frame,
                     text_metrics,
-                    shape.chart.is_some() && flow.text_segmentation == TextSegmentation::Body,
+                    shape.chart.is_some() && flow.text_segmentation.is_body_or_notes(),
                   )
                 };
                 if at_least_uses_separate_content_height(paragraph, flow) {
@@ -74761,6 +76536,8 @@ impl<'a> TextFrameLayout<'a> {
                   // frame's translation from the body cursor before Word
                   // 2013. The independent text line still advances normally.
                   frame_y
+                } else if let Some(minimum) = text_frame.single_picture_line_minimum_pt {
+                  y + (minimum - frame_height).max(0.0)
                 } else if shape.wordprocessing_shape_host
                   && let Some(baseline_offset) = text_frame.table_cell_baseline_offset_pt
                 {
@@ -74831,16 +76608,52 @@ impl<'a> TextFrameLayout<'a> {
                   width: size.width_pt,
                   height: size.height_pt,
                 };
+                // A fitted VML envelope uses the printer extent of the
+                // inline object, including paired and preset paths.
                 if shape.vml_text_fit_path
-                  && shape.vml_text_path_source.is_some()
-                  && flow.text_segmentation == TextSegmentation::Body
-                  && paragraph_has_only_inline_drawing_content(paragraph)
+                  && (shape.vml_text_path_source.is_some() || shape.vml_text_trim)
+                  && (flow.text_segmentation == TextSegmentation::Body
+                    || paragraph.format.word_text_frame_story)
                   && matches!(text_frame.line_height_rule, LineHeightRule::Auto)
                 {
-                  paint_rect = vml_textpath_printer_frame(
-                    paint_rect,
-                    (object_portion_height - frame_height).max(0.0) + self.spacing_after_pt,
-                  );
+                  let ends_line = object_starts_line
+                    && match paragraph.inlines.get(inline_index + 1) {
+                      Some(InlineItem::Text(run)) => run.text.starts_with('\n'),
+                      Some(InlineItem::ClearLineBreak(_)) => true,
+                      _ => false,
+                    };
+                  // Word recognizes the adjustable InflateTop arch and its
+                  // straight base as a preset. Replacing its guides with
+                  // constants or its base with a cubic gives a custom path.
+                  // Both allocate the full pen enclosure, but custom paths
+                  // start at the frame origin and retain their authored size.
+                  if matches!(
+                    shape.vml_text_path_source.as_deref(),
+                    Some(super::vml_textpath::Source::Envelope {
+                      adjustable_arch: false,
+                      ..
+                    })
+                  ) && shape
+                    .text_warp
+                    .as_deref()
+                    .is_some_and(|warp| warp.preset == a::TextShapeValues::TextInflateTop)
+                  {
+                    paint_rect.x -= wordart_paint_shift_x_pt;
+                    paint_rect.y -= wordart_paint_shift_y_pt;
+                  } else if ends_line || paragraph_has_only_inline_drawing_content(paragraph) {
+                    let after = if ends_line {
+                      0.0
+                    } else {
+                      self.spacing_after_pt
+                    };
+                    let lower_outset =
+                      (frame_height - size.height_pt - wordart_paint_shift_y_pt).max(0.0);
+                    paint_rect = vml_textpath_printer_frame(
+                      paint_rect,
+                      (object_portion_height - frame_height).max(0.0) + after + lower_outset,
+                      wordart_paint_shift_x_pt,
+                    );
+                  }
                 }
                 let (shape_item_start, shape_item_end) =
                   place_shape(current, flow, text_metrics, paint_rect);
@@ -76057,7 +77870,7 @@ impl<'a> TextFrameLayout<'a> {
         wordprocessing_line_geometry::Placement {
           frame_width_pt: self.line_frame_width(flow),
           closing_shape_bottom_pt: flow
-            .flat_shape_story
+            .fixed_shape_story
             .filter(|story| story.last_paragraph)
             .map(|story| story.bottom_pt),
           cell_baseline_reference_pt: text_frame
@@ -76677,19 +78490,29 @@ impl<'a> TextFrameLayout<'a> {
           } else {
             text_frame.base_line_height
           };
-          table_cell_initial_baseline_offset(&style, first_line_height, text_metrics)
-            + if matches!(paragraph.format.line_height_rule, LineHeightRule::AtLeast) {
-              // The minimum-line cursor retains the first natural baseline.
-              // Use the same cursor-to-frame conversion as line geometry;
-              // otherwise paragraph shading reaches into the cell's top rule.
-              flow.table_cell_baseline_delta_pt
+          if !flow.horizontal_table_cell
+            && paragraph.format.line_height_rule == LineHeightRule::Exact
+          {
+            // Undo the fixed-line cursor from table_cell_block_baseline_offset
+            // before the cell's quarter turn.
+            first_line_height * WORD_FIXED_LINE_ASCENT_RATIO
+          } else {
+            let ascent =
+              table_cell_initial_baseline_offset(&style, first_line_height, text_metrics);
+            if !flow.horizontal_table_cell
+              || paragraph.format.line_height_rule == LineHeightRule::AtLeast
+            {
+              // Rotated cells and minimum lines retain the initial natural
+              // baseline. Extra Auto leading belongs below the text.
+              ascent + flow.table_cell_baseline_delta_pt
             } else {
-              0.0
+              ascent
             }
+          }
         } else {
           0.0
         };
-      let decoration = ParagraphDecoration {
+      let mut decoration = ParagraphDecoration {
         start_item_index,
         paragraph,
         border_context: self.border_context,
@@ -76722,6 +78545,18 @@ impl<'a> TextFrameLayout<'a> {
         cell_inner_horizontal_bounds: table_cell_paragraph_shading_bounds(flow),
         shading_clip: flow.paragraph_shading_clip,
       };
+      if flow.horizontal_table_cell
+        && flow.layout_cell_bounds.is_some()
+        && flow.text_segmentation == TextSegmentation::TableCell
+        && paragraph.format.shading.is_some()
+        && paragraph.format.borders.is_empty()
+        && let Some((top, bottom)) =
+          paragraph_print_frame(current, decoration, Some(self.spacing_after_pt))
+      {
+        decoration.y = top;
+        decoration.height = bottom - top;
+        decoration.baseline_offset_pt = 0.0;
+      }
       decorate_paragraph_for_flow(current, decoration, flow, text_metrics);
     }
 
@@ -80631,7 +82466,18 @@ fn available_line_segments_for_band<'a>(
         }
       }
     }
-    segments.retain(|(left, right)| right - left >= DEFAULT_FONT_SIZE_PT);
+    segments.retain(|&(left, right)| {
+      // Through contours can leave a narrow opening between two lobes
+      // of the same drawing. At 360 twips Word skips it, at 361 it lays
+      // out text there. The outside lanes keep their own width rules.
+      if let Some(contour) = exclusion.contour_band
+        && left >= exclusion.left_pt + contour.owner_left_delta_pt
+        && right <= exclusion.right_pt + contour.owner_right_delta_pt
+      {
+        return ((right - left) * units::TWIPS_PER_POINT).round() > 360.0;
+      }
+      right - left >= DEFAULT_FONT_SIZE_PT
+    });
     if segments.is_empty() {
       break;
     }
@@ -81266,6 +83112,7 @@ fn decorate_paragraph_for_flow(
     // runs must not replace that owner. Ordinary non-grid paint does no work.
     let mut metrics: Option<WordprocessingLineMetrics> = None;
     let mut height = 0.0_f32;
+    let mut line_top = None;
     let mut text_owned = true;
     for item in page.items.iter().skip(decoration.start_item_index) {
       let PageItem::Text(text) = item else { continue };
@@ -81284,43 +83131,88 @@ fn decorate_paragraph_for_flow(
         text_owned = false;
         continue;
       }
+      // The completed grid line already includes the numbering ascent.
+      // Recomputing its leading from text alone loses a picture bullet.
+      if text.line_metrics_participant
+        && let Some(line) = text.wordprocessing_line_metrics
+      {
+        line_top =
+          Some(text.y_pt + line.bottom_offset_pt - (line.height_pt - line.spacing_before_pt));
+        break;
+      }
       if let Some(current) = wordprocessing_line_metrics(item, text_metrics) {
         height = height.max(text.line_height_pt);
         metrics = Some(metrics.map_or(current, |previous| previous.include(current)));
       }
     }
-    if let Some(metrics) = metrics.filter(|metrics| text_owned && !metrics.top_aligned) {
-      let inset = (height - metrics.content_height_pt()).max(0.0) * 0.5;
-      if inset.is_finite() && inset <= decoration.height {
-        decoration.y += inset;
-        decoration.height -= inset;
-      }
+    let inset = line_top.map(|top| top - decoration.y).or_else(|| {
+      metrics
+        .filter(|m| !m.top_aligned)
+        .map(|m| (height - m.content_height_pt()).max(0.0) * 0.5)
+    });
+    if text_owned
+      && let Some(inset) = inset
+      && (0.0..=decoration.height).contains(&inset)
+    {
+      decoration.y += inset;
+      decoration.height -= inset;
     }
   }
-  if flow.text_segmentation == TextSegmentation::Body
+  if flow.text_segmentation.uses_paragraph_line_metrics()
     && !paragraph.format.borders.is_empty()
     && decoration.outer_bottom_pt.is_none()
-    && let Some((top, bottom)) = paragraph_print_frame(page, decoration)
+    && let Some((top, bottom)) = paragraph_print_frame(page, decoration, None)
   {
-    // The text and its enclosure consume the same balanced printer line.
+    // Body and repeating paragraphs draw the rule against the same
+    // printer line as their text. Rounding the logical height separately
+    // shifts a header rule by a dot as its distance from the sheet changes.
     // This changes paint only; flow, pagination and the logical line box stay
     // at their established owners. Unbound/grid/object lines keep fallback.
+    let mut borders = decoration.borders();
+    let (mut top, mut bottom) = (top, bottom);
+    if let Some(rule) = paragraph.format.borders.between
+      && let Some(dots) = paragraph_border_bands::separator_extent(rule)
+    {
+      let (_, logical_top, _, logical_bottom) = paragraph_decoration_bounds(decoration);
+      if decoration.edges.top && decoration.border_context.joins_previous {
+        let start = wordprocessing_table_device::source_coordinate(
+          logical_top - decoration.border_before_pt - rule.width_pt,
+        );
+        top = (start + dots) as f32 * units::POINTS_PER_INCH / WORD_FIXED_OUTPUT_DPI;
+        decoration.border_before_pt = 0.0;
+        decoration.shading_before_pt = 0.0;
+      }
+      if borders.between.is_some()
+        && let Some(border) = &mut borders.bottom
+      {
+        // Background and both side rails meet the same brush. Resolve its
+        // absolute origin before rounding the completed line's components.
+        bottom = logical_bottom + decoration.border_after_pt + rule.spacing_pt;
+        border.spacing_pt = 0.0;
+        decoration.border_after_pt = 0.0;
+        decoration.shading_after_pt = 0.0;
+      }
+    }
     decoration.y = top + decoration.baseline_offset_pt;
     decoration.height = bottom - top;
-    decorate_paragraph_shading(page, decoration, true);
-    decorate_paragraph_borders(page, decoration);
+    decorate_paragraph_shading(page, decoration, borders, true);
+    decorate_paragraph_borders(page, decoration, borders);
   } else {
     decorate_paragraph(page, decoration);
   }
 }
 
 fn decorate_paragraph(page: &mut Page, decoration: ParagraphDecoration<'_>) {
-  decorate_paragraph_shading(page, decoration, false);
-  decorate_paragraph_borders(page, decoration);
+  let borders = decoration.borders();
+  decorate_paragraph_shading(page, decoration, borders, false);
+  decorate_paragraph_borders(page, decoration, borders);
 }
 
-fn paragraph_print_frame(page: &Page, decoration: ParagraphDecoration<'_>) -> Option<(f32, f32)> {
-  let (_, top, _, bottom) = paragraph_decoration_bounds(decoration);
+fn paragraph_print_frame(
+  page: &Page,
+  decoration: ParagraphDecoration<'_>,
+  cell_after_pt: Option<f32>,
+) -> Option<(f32, f32)> {
   let mut first = None;
   let mut last = None;
   for item in page.items.get(decoration.start_item_index..)? {
@@ -81328,7 +83220,9 @@ fn paragraph_print_frame(page: &Page, decoration: ParagraphDecoration<'_>) -> Op
     if !text.line_metrics_participant {
       continue;
     }
-    if text.wordprocessing_effect_host.is_some() {
+    if text.wordprocessing_effect_host.is_some()
+      || (cell_after_pt.is_some() && !text.style.wordprocessingml_font_slots)
+    {
       return None;
     }
     let input = (text.wordprocessing_line_metrics?, text.y_pt);
@@ -81337,6 +83231,18 @@ fn paragraph_print_frame(page: &Page, decoration: ParagraphDecoration<'_>) -> Op
   }
   let first = first?;
   let last = last?;
+  let (top, bottom) = if let Some(after) = cell_after_pt {
+    // The cell cursor is a provisional baseline. Word shades the completed
+    // line, leaving minimum-line leading above the brush but including Auto
+    // leading below it. Paragraph spacing stays outside both endpoints.
+    (
+      first.1 + first.0.bottom_offset_pt - (first.0.height_pt - first.0.spacing_before_pt),
+      last.1 + last.0.bottom_offset_pt - after,
+    )
+  } else {
+    let (_, top, _, bottom) = paragraph_decoration_bounds(decoration);
+    (top, bottom)
+  };
   let bounds = (
     common::wordprocessing_device::line_frame(first.0, first.1, (top, bottom))?.0,
     common::wordprocessing_device::line_frame(last.0, last.1, (top, bottom))?.1,
@@ -81383,6 +83289,7 @@ fn paragraph_decoration_bounds(decoration: ParagraphDecoration<'_>) -> (f32, f32
 fn decorate_paragraph_shading(
   page: &mut Page,
   decoration: ParagraphDecoration<'_>,
+  borders: ParagraphBordersModel,
   printer_frame: bool,
 ) {
   let ParagraphDecoration {
@@ -81395,7 +83302,6 @@ fn decorate_paragraph_shading(
     ..
   } = decoration;
   let (box_left, box_top, box_right, box_bottom) = paragraph_decoration_bounds(decoration);
-  let borders = decoration.borders();
   let top = borders.top;
   let bottom = borders.bottom;
   if let Some(paint) = paragraph.format.shading.filter(|paint| paint.is_visible()) {
@@ -81449,7 +83355,7 @@ fn decorate_paragraph_shading(
           (
             decoration.x,
             box_top
-              - if decoration.edges.top {
+              - if decoration.edges.top && decoration.border_before_pt != 0.0 {
                 decoration.border_context.joining_top_spacing(paragraph)
               } else {
                 0.0
@@ -81516,13 +83422,16 @@ fn word_empty_master_shading_rectangle(
   Some(device.map_device_rectangle((left, top, right - left, bottom - top)))
 }
 
-fn decorate_paragraph_borders(page: &mut Page, decoration: ParagraphDecoration<'_>) {
+fn decorate_paragraph_borders(
+  page: &mut Page,
+  decoration: ParagraphDecoration<'_>,
+  borders: ParagraphBordersModel,
+) {
   let decoration = ParagraphDecoration {
     y: decoration.y - decoration.border_before_pt,
     height: decoration.height + decoration.border_before_pt + decoration.border_after_pt,
     ..decoration
   };
-  let borders = decoration.borders();
   let (box_left, box_top, box_right, box_bottom) = paragraph_decoration_bounds(decoration);
   let top = borders.top;
   let bottom = borders.bottom;
@@ -82596,6 +84505,13 @@ fn align_paragraph_items_with_first_line_right(
             && (line_width - image.width_pt).abs() < LAYOUT_EPSILON_PT
           {
             super::vml_picture::centered_bitmap_offset(available, image.width_pt)
+          } else if let PageItem::InlineObjectGroup(children) = item
+            && let Some(PageItem::Image(anchor)) = children.first()
+            && anchor.layout_only
+            && (anchor.width_pt - line_width).abs() < LAYOUT_EPSILON_PT
+            && children.iter().any(|child| matches!(child, PageItem::Text(text) if vml_wordart_alignment_bounds(text).is_some()))
+          {
+            vml_wordart_line_offset(min_x, line_right, line_width, alignment)
           } else {
             offset
           };
@@ -87155,7 +89071,29 @@ fn inline_alignment_horizontal_bounds(item: &PageItem) -> Option<(f32, f32)> {
 fn shift_item_x(item: &mut PageItem, offset: f32) {
   match item {
     PageItem::SequenceCounter(counter) => counter.x_pt += offset,
-    PageItem::InlineObjectGroup(_) => translate_page_item_in_place(item, offset, 0.0),
+    PageItem::InlineObjectGroup(children) => {
+      // Alignment is applied after measuring the complete WordArt frame.
+      // Commit its final paint origin to the printer grid, leaving the
+      // paragraph's layout-only anchor at the exact alignment position.
+      let paint_offset = children.iter().find_map(|child| {
+        let PageItem::Text(text) = child else {
+          return None;
+        };
+        let (x, _) = vml_wordart_alignment_bounds(text)?;
+        let dots = (f64::from(x + offset) * WORD_FIXED_OUTPUT_PRINTER_DPI as f64
+          / f64::from(units::POINTS_PER_INCH))
+        .round();
+        Some(vml_printer_edge_pt(dots) - x)
+      });
+      for child in children {
+        let dx = if matches!(child, PageItem::Image(image) if image.layout_only) {
+          offset
+        } else {
+          paint_offset.unwrap_or(offset)
+        };
+        translate_page_item_in_place(child, dx, 0.0);
+      }
+    }
     PageItem::Text(text) => {
       text.x_pt += offset;
       translate_text_warp_paint(text, offset, 0.0);
@@ -87687,7 +89625,36 @@ struct VmlWordartInlineMetrics {
   effect_right_pt: f32,
 }
 
-fn vml_textpath_printer_frame(rect: ShapeTextBoxRect, trailing_space_pt: f32) -> ShapeTextBoxRect {
+// A standalone inline WordArt is aligned in printer pixels. Its frame
+// width is converted separately from the two paragraph edges. Centering
+// leaves the extra pixel of an odd remainder on the right.
+fn vml_wordart_line_offset(
+  left: f32,
+  right: f32,
+  width: f32,
+  alignment: ParagraphAlignment,
+) -> f32 {
+  let dpi = WORD_FIXED_OUTPUT_PRINTER_DPI as f64;
+  let dots = |pt: f32| (f64::from(pt) * dpi / 72.0).round() as i64;
+  let spare = (dots(right) - dots(left) - dots(width)).max(0);
+  let shift = match alignment {
+    ParagraphAlignment::Center => spare / 2,
+    ParagraphAlignment::Right => spare,
+    _ => 0,
+  };
+  (shift as f64 * 72.0 / dpi) as f32
+}
+
+fn vml_printer_edge_pt(dots: f64) -> f32 {
+  // Keep the wide intermediate during unbounded no-wrap measurement.
+  ((dots * 1440.0 / WORD_FIXED_OUTPUT_PRINTER_DPI as f64).round() / 20.0) as f32
+}
+
+fn vml_textpath_printer_frame(
+  rect: ShapeTextBoxRect,
+  trailing_space_pt: f32,
+  left_outset_pt: f32,
+) -> ShapeTextBoxRect {
   // Word commits the line bottom in its 4096-units/pt layout space, converts
   // that absolute bottom to printer pixels, then subtracts the separately
   // converted lower spacing (WWLIB's line callback, before MSLS70). Rounding
@@ -87705,22 +89672,49 @@ fn vml_textpath_printer_frame(rect: ShapeTextBoxRect, trailing_space_pt: f32) ->
   let bottom =
     device(reference(f64::from(rect.y) + f64::from(rect.height)) + trailing) - device(trailing);
   let from_twips = |pt: f32| (f64::from(pt) * 20.0).round() * 600.0 / 1440.0;
-  let left = from_twips(rect.x).round();
+  // The inline frame and the glyph's offset inside it enter the printer
+  // separately. A one-pixel and a two-pixel reserve at 96 dpi have different
+  // rounding phases at 600 dpi.
+  let frame_left =
+    ((rect.x - left_outset_pt) * units::TWIPS_PER_POINT).round() / units::TWIPS_PER_POINT;
+  let left = device(reference(f64::from(frame_left))) + from_twips(left_outset_pt).round();
   let right = left + from_twips(rect.width).round();
   let top = bottom - from_twips(rect.height).round();
-  let to_points = |px: f64| ((px * 1440.0 / 600.0).round() / 20.0) as f32;
-  let (left, top, right, bottom) = (
-    to_points(left),
-    to_points(top),
-    to_points(right),
-    to_points(bottom),
-  );
+  let [left, top, right, bottom] = [left, top, right, bottom].map(vml_printer_edge_pt);
   ShapeTextBoxRect {
     x: left,
     y: top,
     width: right - left,
     height: bottom - top,
   }
+}
+
+/// Measure the intrinsic drawing at its own origin for both wrapping and
+/// line layout. Applying the page's printer-dot phase before enclosing the
+/// 96-DPI path can gain or lose a whole row of the pen or shadow. Only the
+/// final paint pass knows the position after alignment and line breaking.
+fn measure_inline_wordart(
+  shape: &InlineShape,
+  flow: FlowContext,
+  text_metrics: &mut TextMetrics,
+) -> Option<VmlWordartInlineMetrics> {
+  if !shape.vml_text_fit_path {
+    return None;
+  }
+  let mut preview = empty_section_page(flow.setup, flow.section_index, flow.section_page_index);
+  layout_shape_text_box(
+    &mut preview,
+    flow,
+    text_metrics,
+    shape,
+    ShapeTextBoxRect {
+      x: 0.0,
+      y: 0.0,
+      width: shape.width_pt,
+      height: shape.height_pt,
+    },
+  );
+  vml_wordart_inline_metrics(&preview.items, shape, 0.0, text_metrics)
 }
 
 fn vml_wordart_inline_metrics(
@@ -87801,11 +89795,8 @@ fn vml_wordart_inline_metrics(
     // effect outsets enlarge that host independently, unlike the font-cell
     // adjustment of a flat textpath. Native up/zero/down affine controls
     // expose both the 0.75pt line grid and the resulting paint translation.
-    // The native single-path collector encloses stroked cubic controls on
-    // the reference device, not just the tight painted ink. Using ink for
-    // the vertical edges loses a reference row even when horizontal edges
-    // already use the correct enclosure. Keep paired envelopes on their
-    // established owner until they expose the same authored-path contract.
+    // The native collector encloses the authored path's cubic controls on
+    // the reference device. Tight ink can lose a row on either edge.
     let (top, bottom) = if shape.vml_text_path_source.is_some()
       && layout_top.is_finite()
       && layout_bottom.is_finite()
@@ -88055,10 +90046,7 @@ fn inline_horizontal_rule_width_for_flow(
   line_right: f32,
   text_metrics: &mut TextMetrics,
 ) -> f32 {
-  if flow.text_segmentation == TextSegmentation::TableCell
-    && !paragraph.format.wordprocessing_shape_story
-    && !paragraph.format.word_text_frame_story
-    && let Some(reference_width) = flow.horizontal_rule_reference_width_pt
+  if let Some(reference_width) = flow.horizontal_rule_reference_width_pt
     && let Some(InlineHorizontalRuleWidth::Percent(fraction)) =
       shape.horizontal_rule.map(|rule| rule.width)
   {
@@ -88476,16 +90464,28 @@ fn text_chunk_meta<'a>(
         .or(paragraph.style_ref_numbering_text.as_ref()),
     )
   };
-  // An ordinary horizontal cell cursor already stores the common baseline.
-  // Native super/subscript controls retain the character's displacement even
-  // when its paragraph mark has the same script. Body and top-cursor shape
-  // stories have different line owners; manual positions keep their existing
-  // normalization. Informational lastRenderedPageBreak must not decide this.
-  let automatic_cell_baseline = run.style.automatic_escapement_font_size_pt.is_some()
-    && flow.text_segmentation == TextSegmentation::TableCell
-    && flow.horizontal_table_cell
-    && flow.layout_cell_bounds.is_some()
-    && !flow.table_cell_cursor_is_line_top;
+  // Horizontal cells already store the common baseline. A snapped paragraph
+  // instead centers the original font in its grid rows. Even
+  // when the mark has the same script as every run, the reduced glyphs
+  // keep their signed displacement from that full-size baseline.
+  let automatic_line_baseline = run.style.automatic_escapement_font_size_pt.is_some()
+    && ((flow.text_segmentation == TextSegmentation::TableCell
+      && flow.horizontal_table_cell
+      && flow.layout_cell_bounds.is_some()
+      && !flow.table_cell_cursor_is_line_top)
+      || (matches!(paragraph.format.line_height_rule, LineHeightRule::Auto)
+        && paragraph.format.snap_to_grid.unwrap_or(true)
+        && doc_grid_line_pitch_for_segment(
+          flow.setup,
+          flow.text_segmentation,
+          paragraph.format.wordprocessing_shape_story,
+        )
+        .is_some()));
+  // A manual position in ordinary body text contributes signed ascent and
+  // descent even when it is inherited by every run and the paragraph mark.
+  let positioned_body_run = flow.text_segmentation == TextSegmentation::Body
+    && run.style.wordprocessingml_position_pt.is_some()
+    && run.style.automatic_escapement_font_size_pt.is_none();
   TextChunkMeta {
     hyperlink_url: run.hyperlink_url.as_deref(),
     dynamic_field: run.dynamic_field.as_ref(),
@@ -88496,7 +90496,8 @@ fn text_chunk_meta<'a>(
     paragraph_bidi: paragraph.format.bidi,
     plain_text_import: paragraph.format.plain_text.is_some(),
     preserve_text_portion: run.preserve_text_portion,
-    normalize_baseline_shift: !automatic_cell_baseline
+    normalize_baseline_shift: !automatic_line_baseline
+      && !positioned_body_run
       && paragraph_uses_only_paragraph_mark_baseline_shift(paragraph),
     wordprocessing_auto_line_spacing_units: wordprocessing_auto_line_spacing_units(paragraph),
     segmentation: flow.text_segmentation,
@@ -89311,8 +91312,8 @@ fn uses_local_table_border_junctions(
   border: BorderStyle,
   coordinates: Option<collapsed_table_coordinates::Coordinates>,
 ) -> bool {
-  coordinates.is_none()
-    && !table.wordprocessing_shape_paint_grid
+  (coordinates.is_none() || border.dash_pattern == BorderDashPattern::DashDotStroked)
+    && !table.uses_shape_paint_grid()
     && row_cell_spacing_pt(table, row) <= 0.0
     && border.relief.is_none()
     && !border.shadow
@@ -89331,7 +91332,7 @@ struct TableVerticalJoinInset {
 fn cell_vertical_join_top_extent(
   table: &Table,
   row: &TableRow,
-  row_index: usize,
+  shared_row: Option<usize>,
   cell_index: usize,
   grid_start: usize,
   leading: bool,
@@ -89339,7 +91340,11 @@ fn cell_vertical_join_top_extent(
   let Some(cell) = row.cells.get(cell_index) else {
     return TableVerticalJoinInset::default();
   };
-  let own = cell_horizontal_border(table, row_index, grid_start, cell, true);
+  let top = |grid, cell: &TableCell| match shared_row {
+    Some(index) => cell_horizontal_border(table, index, grid, cell, true),
+    None => fragment_cell_horizontal_border(table, row, cell, true),
+  };
+  let own = top(grid_start, cell);
   let neighbour = if leading {
     cell_index
       .checked_sub(1)
@@ -89351,7 +91356,7 @@ fn cell_vertical_join_top_extent(
       .get(cell_index + 1)
       .map(|next| (grid_start + cell.grid_span.max(1), next))
   }
-  .and_then(|(grid, cell)| cell_horizontal_border(table, row_index, grid, cell, true));
+  .and_then(|(grid, cell)| top(grid, cell));
   // The actual perpendicular edges at this junction own its reservation.
   // A thick edge elsewhere in the row must not remove an unrelated vertical
   // stub. Native mixed and nil-edge controls expose both halves independently.
@@ -89407,24 +91412,6 @@ fn push_cell_vertical_border_line(
   let (x_pt, row_span_pt) = line;
   let row_top_pt = row_span_pt.start;
   let row_bottom_pt = row_span_pt.end;
-  if let Some(coordinates) = coordinates
-    && !border.compound
-    && border.dash_pattern == BorderDashPattern::Dotted
-  {
-    push_table_border_line_with_coordinates(
-      page,
-      (
-        x_pt,
-        row_top_pt + row_top_border_space_extent(table, row_index, row),
-        x_pt,
-        row_bottom_pt,
-      ),
-      border,
-      false,
-      Some(coordinates),
-    );
-    return;
-  }
   if row_cell_spacing_pt(table, row) <= 0.0
     && !border.compound
     && border.dash_pattern == BorderDashPattern::FineDashed
@@ -90393,58 +92380,61 @@ fn push_word_table_fine_dashed_vertical_border(
   let cross_start_pt = horizontal_axis.device_dot_to_output_pt(cross_start_dot);
   let cross_extent_pt = horizontal_axis.device_dot_to_output_pt(cross_end_dot) - cross_start_pt;
 
-  let period_dots = i64::from(pattern.period_dot_count);
-  let Some(full_tile) = word_table_fine_dash_device_bitmap(
+  vertical_dash_tiles(
     pattern,
     tile_start_dot,
-    pattern.period_dot_count,
-    pattern.sample_count,
-    false,
+    tile_end_dot,
+    tile_start_dot,
     border.color,
-  ) else {
-    return;
-  };
-  let mut next_tile_start_dot = tile_start_dot;
-  while next_tile_start_dot + period_dots <= tile_end_dot {
-    let start_pt = vertical_axis.device_dot_to_output_pt(next_tile_start_dot as f64);
-    let end_pt = vertical_axis.device_dot_to_output_pt((next_tile_start_dot + period_dots) as f64);
-    push_word_table_border_axis_bitmap(
-      page,
-      false,
-      start_pt,
-      cross_start_pt,
-      end_pt - start_pt,
-      cross_extent_pt,
-      full_tile.clone(),
-    );
-    next_tile_start_dot += period_dots;
-  }
+    |start, end, data| {
+      let start_pt = vertical_axis.device_dot_to_output_pt(start as f64);
+      let end_pt = vertical_axis.device_dot_to_output_pt(end as f64);
+      push_word_table_border_axis_bitmap(
+        page,
+        false,
+        start_pt,
+        cross_start_pt,
+        end_pt - start_pt,
+        cross_extent_pt,
+        data,
+      );
+    },
+  );
+}
 
-  let remainder_dots = (tile_end_dot - next_tile_start_dot) as u32;
-  if remainder_dots == 0 {
-    return;
-  }
-  let trailing_sample_count =
-    word_table_fine_dash_tail_sample_count(pattern, next_tile_start_dot, remainder_dots);
-  if let Some(trailing_tile) = word_table_fine_dash_device_bitmap(
-    pattern,
-    next_tile_start_dot,
-    remainder_dots,
-    trailing_sample_count,
-    false,
-    border.color,
-  ) {
-    let start_pt = vertical_axis.device_dot_to_output_pt(next_tile_start_dot as f64);
-    let end_pt = vertical_axis.device_dot_to_output_pt(tile_end_dot as f64);
-    push_word_table_border_axis_bitmap(
-      page,
+fn vertical_dash_tiles(
+  pattern: WordTableFineDashPattern,
+  mut start: i64,
+  end: i64,
+  phase: i64,
+  color: RgbColor,
+  mut emit: impl FnMut(i64, i64, Bytes),
+) {
+  let period = i64::from(pattern.period_dot_count);
+  if start + period <= end {
+    let Some(full) = word_table_fine_dash_device_bitmap(
+      pattern,
+      phase,
+      pattern.period_dot_count,
+      pattern.sample_count,
       false,
-      start_pt,
-      cross_start_pt,
-      end_pt - start_pt,
-      cross_extent_pt,
-      trailing_tile,
-    );
+      color,
+    ) else {
+      return;
+    };
+    while start + period <= end {
+      emit(start, start + period, full.clone());
+      start += period;
+    }
+  }
+  if start < end {
+    let extent = (end - start) as u32;
+    let count = word_table_fine_dash_tail_sample_count(pattern, phase, extent);
+    if let Some(tail) =
+      word_table_fine_dash_device_bitmap(pattern, phase, extent, count, false, color)
+    {
+      emit(start, end, tail);
+    }
   }
 }
 
@@ -90675,8 +92665,9 @@ mod tests {
       let mut shape = shape(100.0, 28.05, paragraph);
       shape.wordprocessing_shape_host = false;
       shape.vml_text_box = Some(crate::docx::VmlTextBox {
+        authored_offset_pt: None,
         insets_pt: [0.0; 4],
-        inscribed_ellipse: false,
+        rectangle: crate::docx::VmlTextRectangle::Frame,
       });
       let original = text(&shape.text_box_blocks);
       let mut metrics = TextMetrics::new();
@@ -90757,8 +92748,9 @@ mod tests {
       let mut shape = shape(100.0, 28.05, paragraph);
       shape.wordprocessing_shape_host = false;
       shape.vml_text_box = Some(crate::docx::VmlTextBox {
+        authored_offset_pt: None,
         insets_pt: [0.0; 4],
-        inscribed_ellipse: false,
+        rectangle: crate::docx::VmlTextRectangle::Frame,
       });
       let original = text(&shape.text_box_blocks);
       let (prefix, following) = context()
@@ -90787,8 +92779,9 @@ mod tests {
         ..Default::default()
       });
       shape.vml_text_box = Some(crate::docx::VmlTextBox {
+        authored_offset_pt: None,
         insets_pt: [0.0; 4],
-        inscribed_ellipse: false,
+        rectangle: crate::docx::VmlTextRectangle::Frame,
       });
       assert!(
         context()
@@ -91695,21 +93688,22 @@ mod tests {
                 )
                 && wrap != ImageWrapMode::None;
               assert_eq!(
-                capture_picture_in_body((152.0, 60.0), placement, flow, source_wrap, false),
+                capture_picture_in_body((152.0, 60.0), 100.0, placement, flow, source_wrap, false),
                 (152.0, if capture { 72.0 } else { 60.0 })
               );
               assert_eq!(
-                capture_picture_in_body((152.0, 84.0), placement, flow, source_wrap, false),
+                capture_picture_in_body((152.0, 84.0), 100.0, placement, flow, source_wrap, false),
                 (152.0, 84.0)
               );
               assert_eq!(
-                capture_picture_in_body((152.0, 60.0), placement, flow, source_wrap, true),
+                capture_picture_in_body((152.0, 60.0), 100.0, placement, flow, source_wrap, true),
                 (152.0, 60.0)
               );
               for story in [TextSegmentation::TableCell, TextSegmentation::RepeatingSlot] {
                 assert_eq!(
                   capture_picture_in_body(
                     (152.0, 60.0),
+                    100.0,
                     placement,
                     FlowContext {
                       text_segmentation: story,
@@ -91764,6 +93758,7 @@ mod tests {
           );
           let picture = capture_picture_in_body(
             (proxy.0, 60.0),
+            100.0,
             FloatingImagePlacement {
               wrap: ImageWrapMode::None,
               ..placement
@@ -94282,12 +96277,15 @@ mod tests {
       );
       let mut brushes = Vec::new();
       let mut bands = Vec::new();
+      let mut heights = Vec::new();
       for item in &page.items {
         let PageItem::Text(text) = item else { continue };
         let options = text.style.pdf_glyph_outline_options.as_ref().unwrap();
         let warp = options.text_warp.as_ref().unwrap();
         assert_eq!(warp.boundaries.len(), 6);
-        bands.push(warp.vml_trim_band.unwrap().upper_boundary);
+        let band = warp.vml_trim_band.unwrap();
+        bands.push(band.upper_boundary);
+        heights.push(band.source_bottom.0 - band.source_top.0);
         let Some(common::Fill::Gradient(gradient)) = &options.fill else {
           panic!("shared text brush");
         };
@@ -94301,6 +96299,7 @@ mod tests {
         assert!(paint.shadow.is_some());
       }
       assert_eq!(bands, [0, 2, 4]);
+      assert!(heights.iter().all(|h| (h - heights[0]).abs() < 0.001));
       assert_eq!(brushes[0], brushes[1]);
       assert_eq!(brushes[0], brushes[2]);
       assert!(brushes[0].size.height.0 > 80.0);
@@ -94571,6 +96570,7 @@ mod tests {
             height,
           },
           2500.0 / 2048.0 * 11.0 * (multiple - 1.0) + after,
+          0.0,
         );
         let bottom_twips = ((rect.y + rect.height) * 20.0).round() as i32;
         let expected_twips = (f64::from(expected[index]) * 1440.0 / 600.0).round() as i32;
@@ -94578,6 +96578,30 @@ mod tests {
         assert!((rect.x - 104.3).abs() < 0.0001);
         assert!((rect.width - 286.4).abs() < 0.0001);
       }
+    }
+  }
+
+  #[test]
+  fn vml_inline_wordart_aligns_the_enclosed_frame_in_printer_pixels() {
+    let shift = |width, alignment| vml_wordart_line_offset(127.6, 538.65, width, alignment);
+    for (width, center, right) in [(283.5, 531.0, 1063.0), (282.75, 535.0, 1070.0)] {
+      assert!((shift(width, ParagraphAlignment::Center) - center * 0.12).abs() < 0.0001);
+      assert!((shift(width, ParagraphAlignment::Right) - right * 0.12).abs() < 0.0001);
+    }
+  }
+
+  #[test]
+  fn vml_inline_wordart_realizes_frame_and_left_outset_independently() {
+    // No textbox margins. Converting the sum misses one dot in opposite
+    // directions for these one- and two-pixel native outline reserves.
+    for (x, outset, expected) in [(237.45, 0.75, 237.35), (34.675, 1.5, 34.8)] {
+      let rect = ShapeTextBoxRect {
+        x,
+        y: 0.0,
+        width: 100.0,
+        height: 48.0,
+      };
+      assert_eq!(vml_textpath_printer_frame(rect, 0.0, outset).x, expected);
     }
   }
 
@@ -95633,7 +97657,7 @@ mod tests {
       let mut items = vec![PageItem::Text(Box::new(text))];
       apply_shape_text_warp(&mut items, &shape, rect, &mut metrics);
       rotate_shape_text_items(&mut items, rect, shape.rotation_deg);
-      center_fitted_vml_shape_text(&mut items, &shape, rect, &mut metrics);
+      align_fitted_vml_shape_text(&mut items, &shape, rect, 14, &mut metrics);
       let PageItem::Text(text) = &items[0] else {
         unreachable!()
       };
@@ -96333,7 +98357,7 @@ mod tests {
       unreachable!();
     };
     paths[0].commands[2] = common::PathCommand::LineTo(common_point(90.0, 0.0));
-    for dpi in [75, 96, 150] {
+    for dpi in [75, 96, 150, 300] {
       let mut jpeg = Vec::new();
       let mut encoder = JpegEncoder::new(&mut jpeg);
       encoder.set_pixel_density(PixelDensity::dpi(dpi));
@@ -96345,21 +98369,22 @@ mod tests {
           image::ExtendedColorType::Rgb8,
         )
         .unwrap();
-      for scale in [100_000, 50_000] {
-        let tile = crate::docx::a::Tile::from_bytes(format!(
-          r#"<a:tile xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" sx="{scale}" sy="{scale}" algn="tl"/>"#,
-        ).as_bytes()).unwrap();
-        let fill = InlineShapeImageFill {
-          data: Bytes::copy_from_slice(&jpeg),
+      let mut images = crate::docx::ImageCatalog::default();
+      images.by_relationship_id.insert(
+        "rId1".into(),
+        crate::docx::package::ImageResource {
+          data: jpeg.into(),
           content_type: Some("image/jpeg".into()),
-          blip_compression_state: common::BlipCompressionState::NotApplicable,
-          crop: ImageCrop::default(),
-          rotation_deg: 0.0,
-          flip_horizontal: false,
-          flip_vertical: false,
-          rotate_with_shape: true,
-          mode: InlineShapeImageFillMode::DrawingMlTile(Box::new(tile)),
-        };
+        },
+      );
+      for scale in [100_000, 50_000] {
+        // A blip effect changes the retained pixels into a PNG without
+        // density metadata. Both placement paths still use the input JPEG.
+        let blip = crate::docx::a::BlipFill::from_bytes(format!(
+          r#"<a:blipFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><a:blip r:embed="rId1"><a:alphaModFix amt="50000"/></a:blip><a:tile sx="{scale}" sy="{scale}" algn="tl"/></a:blipFill>"#,
+        ).as_bytes()).unwrap();
+        let fill = crate::docx::drawingml_blip_shape_image_fill(&blip, &images).unwrap();
+        assert_eq!(fill.content_type.as_deref(), Some("image/png"));
         let items =
           inline_shape_fill_image_items(&shape, &fill, 10.0, 20.0, 300.0, 300.0, Affine::IDENTITY);
         let first = items.first().expect("at least one visible tile");
@@ -99788,6 +101813,98 @@ mod tests {
   }
 
   #[test]
+  fn aligned_wordprocessing_shape_keeps_numeric_axis_in_modern_mode() {
+    let mut shape = wordprocessing_test_textbox_shape(0);
+    shape.effect_left_pt = 2.5;
+    shape.effect_right_pt = 3.0;
+    shape.effect_top_pt = 1.5;
+    shape.effect_bottom_pt = 8.5;
+    let mut placement = wordprocessing_test_relative_shape_placement();
+    placement.relative_width_pct = None;
+    placement.horizontal_relative_to = HorizontalImageReference::Page;
+    placement.horizontal_alignment = Some(HorizontalImageAlignment::Right);
+    placement.paint_order = FloatingPaintOrder::drawing_ml_relative_height(1);
+    placement.vertical_offset_pt = 120.0;
+    let mut flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    for mode in [12, 14, 15] {
+      flow.compatibility_mode = mode;
+      let metrics = floating_shape_metrics(&shape, placement, flow);
+      assert_eq!(metrics.frame_width_pt, shape.width_pt + 5.5);
+      assert_eq!(metrics.content_offset_x_pt, 2.5);
+      assert_eq!(
+        metrics.content_offset_y_pt,
+        if mode == 15 { 0.0 } else { 1.5 }
+      );
+      assert_eq!(metrics.content_height_pt, shape.height_pt);
+    }
+    flow.content_top_pt = 72.0;
+    flow.content_bottom = 224.0;
+    for (offset, expected) in [
+      (-20.0, 73.5),
+      (10.0, 82.0),
+      (120.0, 224.0 - shape.height_pt - 8.5),
+    ] {
+      placement.vertical_offset_pt = offset;
+      let (_, y) = floating_shape_position(
+        &shape,
+        placement,
+        flow,
+        ParagraphIndents::default(),
+        0.0,
+        72.0,
+        (shape.width_pt + 5.5, shape.height_pt),
+      );
+      assert_eq!(y, expected);
+    }
+  }
+
+  #[test]
+  fn legacy_page_edges_dock_drawing_content_only_for_literal_alignment() {
+    let mut flow = flow_context(
+      PageSetup {
+        width_pt: 420.0,
+        margin_left_pt: 72.0,
+        margin_right_pt: 72.0,
+        ..PageSetup::default()
+      },
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    let mut placement = wordprocessing_test_relative_shape_placement();
+    placement.horizontal_relative_to = HorizontalImageReference::Page;
+    placement.paint_order = FloatingPaintOrder::drawing_ml_relative_height(1);
+    for mode in [12, 14, 15] {
+      flow.compatibility_mode = mode;
+      for (alignment, start, legacy) in [
+        (HorizontalImageAlignment::Left, 1.5, 30.0),
+        (HorizontalImageAlignment::Right, 376.5, 348.0),
+        (HorizontalImageAlignment::Inside, 1.5, 1.5),
+        (HorizontalImageAlignment::Outside, 376.5, 376.5),
+      ] {
+        placement.horizontal_alignment = Some(alignment);
+        assert_eq!(
+          legacy_page_content_x(placement, flow, start, 42.0, 0.0),
+          if mode == 15 { start } else { legacy }
+        );
+      }
+    }
+    flow.compatibility_mode = 14;
+    placement.horizontal_alignment = Some(HorizontalImageAlignment::Left);
+    assert_eq!(legacy_page_content_x(placement, flow, 1.5, 72.0, 0.0), 0.0);
+    assert_eq!(legacy_page_content_x(placement, flow, 1.5, 72.0, 1.5), 1.5);
+  }
+
+  #[test]
   fn relative_shape_compatibility_selects_the_native_effect_frame_axes() {
     let mut shape = wordprocessing_test_textbox_shape(0);
     shape.width_pt = 185.9;
@@ -100049,6 +102166,21 @@ mod tests {
   }
 
   #[test]
+  fn drawing_effect_frame_rounds_the_origin_before_adding_the_extent() {
+    for (left, width, expected) in [
+      (429.1, 139.95, 140.16),
+      (429.15, 139.95, 140.16),
+      (429.1, 140.0, 140.28),
+      (252.5, 115.0, 115.2),
+    ] {
+      let frame = wordprocessing_drawing_effect_frame(common_rect(left, 125.35, width, 160.95));
+      let bounds = wordprocessing_soft_edge_bitmap_bounds(frame);
+      assert!((bounds.size.width.0 - expected).abs() < 0.001);
+      assert!((bounds.size.height.0 - 161.16).abs() < 0.001);
+    }
+  }
+
+  #[test]
   fn wordprocessing_soft_edge_keeps_complete_paint_and_native_bitmap_extent() {
     use common::drawingml_image_effects::{
       ImageEffect, ImageEffectContainer, ImageEffectContainerKind,
@@ -100175,6 +102307,37 @@ mod tests {
           (actual.y - expected.1).abs() < 0.0001,
           "marker={marker}, story={story}"
         );
+        if story {
+          placement.vertical_offset_pt = 10.65;
+          let rect = ShapeTextBoxRect {
+            y: 94.490_76 + 10.65,
+            ..rect
+          };
+          for (mode, wrap, native) in [
+            (14, ImageWrapMode::Square, 105.24),
+            (14, ImageWrapMode::TopBottom, 105.24),
+            (14, ImageWrapMode::None, 105.12),
+            (15, ImageWrapMode::Square, 105.12),
+            (15, ImageWrapMode::TopBottom, 105.12),
+            (15, ImageWrapMode::None, 105.12),
+          ] {
+            placement.wrap = wrap;
+            shape.placement = crate::docx::ImagePlacement::Floating(placement);
+            let actual = wordprocessing_shape_effect_paint_rect(
+              &shape,
+              FlowContext {
+                compatibility_mode: mode,
+                ..flow
+              },
+              rect,
+            );
+            assert!(
+              (actual.y - native).abs() < 0.0001,
+              "{mode}/{wrap:?}: {}",
+              actual.y
+            );
+          }
+        }
       }
     }
   }
@@ -100211,7 +102374,7 @@ mod tests {
       let reference = 72.0 + height_twips as f32 / 20.0;
       for (offset, native) in [10.6, 10.65, 10.7, 10.75].into_iter().zip(native) {
         let origin =
-          wordprocessing_shape_effect_paragraph_origin(reference + offset, 0.0, offset, 14);
+          wordprocessing_shape_effect_anchor_origin(reference + offset, 0.0, offset, true);
         let paint = wordprocessing_shape_effect_paint_origin(origin, 0.0);
         assert!(
           (paint - native).abs() < 0.0001,
@@ -100229,7 +102392,7 @@ mod tests {
     }
     // The source's automatic line keeps unrounded metrics during layout;
     // its realized paragraph frame still follows the same Native24 rule.
-    let origin = wordprocessing_shape_effect_paragraph_origin(94.490_76 + 10.65, 0.0, 10.65, 14);
+    let origin = wordprocessing_shape_effect_anchor_origin(94.490_76 + 10.65, 0.0, 10.65, true);
     assert!((wordprocessing_shape_effect_paint_origin(origin, 0.0) - 105.24).abs() < 0.0001);
   }
 
@@ -100250,13 +102413,22 @@ mod tests {
     ] {
       for (mode, native) in [(14, legacy), (15, modern)] {
         let origin =
-          wordprocessing_shape_effect_paragraph_origin(reference + 10.6, 0.0, 10.6, mode);
+          wordprocessing_shape_effect_anchor_origin(reference + 10.6, 0.0, 10.6, mode < 15);
         let paint = wordprocessing_shape_effect_paint_origin(origin, 0.0);
         assert!(
           (paint - native).abs() < 0.0001,
           "{reference}/{mode}: {paint}"
         );
       }
+    }
+  }
+
+  #[test]
+  fn wordprocessing_effect_column_keeps_signed_local_offsets() {
+    for (offset, native) in [(240.9, 274.92), (-3.1, 30.84), (114.4, 148.32)] {
+      let origin = wordprocessing_shape_effect_anchor_origin(34.0 + offset, 0.0, offset, false);
+      let paint = wordprocessing_shape_effect_paint_origin(origin, 0.0);
+      assert!((paint - native).abs() < 0.0001, "{offset}: {paint}");
     }
   }
 
@@ -104303,6 +106475,32 @@ mod tests {
   }
 
   #[test]
+  fn generated_space_and_literal_space_use_distinct_numbering_metrics() {
+    let mut metrics = TextMetrics::new();
+    let mut paragraph = early_admission_test_paragraph("Body");
+    let label = TextStyle {
+      font_family: Some(Arc::from("Courier New")),
+      font_size_pt: 11.0,
+      ..TextStyle::default()
+    };
+    let bounds = NumberingLineBounds {
+      content_left_pt: 0.0,
+      first_line_left_pt: 0.0,
+      default_line_left_pt: 36.0,
+      default_tab_stop_pt: 36.0,
+    };
+    let arial = TextStyle {
+      font_family: Some(Arc::from("Arial")),
+      ..label.clone()
+    };
+    for (generated, style) in [(false, &label), (true, &arial)] {
+      paragraph.format.list_label_space_suffix = generated;
+      let x = ltr_numbering_body_left(&paragraph, 15.0, Some(' '), &label, bounds, &mut metrics);
+      assert!((x - 15.0 - metrics.measure_text(" ", style)).abs() < 0.001);
+    }
+  }
+
+  #[test]
   fn numbering_suffix_chooses_the_first_eligible_custom_or_indent_stop() {
     let style = TextStyle::default();
     let mut paragraph = Paragraph {
@@ -105499,7 +107697,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![180.0],
       preferred_width_pt: Some(180.0),
       preferred_width_pct: None,
@@ -108653,6 +110851,32 @@ mod tests {
   }
 
   #[test]
+  fn through_wrap_keeps_an_interior_lane_only_above_a_quarter_inch() {
+    for (gap, count) in [(18.0, 2), (18.05, 3)] {
+      let exclusions = polygon_wrap_bands(
+        &[
+          (40.0, 0.0),
+          (160.0, 0.0),
+          (160.0, 60.0),
+          (90.0 + gap, 60.0),
+          (90.0 + gap, 10.0),
+          (90.0, 10.0),
+          (90.0, 60.0),
+          (40.0, 60.0),
+        ],
+        false,
+        ImageWrapSide::BothSides,
+        [0.0; 4],
+      )
+      .unwrap();
+      let lanes = available_line_segments_for_y(0.0, 200.0, 20.0, 10.0, &exclusions);
+      assert_eq!(lanes.len(), count);
+      assert_eq!(lanes.first(), Some(&(0.0, 40.0)));
+      assert_eq!(lanes.last(), Some(&(160.0, 200.0)));
+    }
+  }
+
+  #[test]
   fn side_lane_wrap_skips_narrow_middle_segment() {
     let style = TextStyle {
       font_family: Some(Arc::from("Liberation Serif")),
@@ -110336,6 +112560,19 @@ mod tests {
   #[test]
   fn word_shape_glow_bitmap_matches_fixed_output_surface_matrices() {
     let base_pixels_per_point = 200.0 / units::POINTS_PER_INCH;
+    // Floating WPS rectangles at half-dot positions five dots apart.
+    // The shape's 1/4096 pt coordinate selects the direction on either axis.
+    for (index, near) in [52.20, 52.68, 53.40, 54.00, 54.48].into_iter().enumerate() {
+      let position = 57.3 + index as f32 * 0.6;
+      let bounds = wordprocessing_shape_glow_bitmap_display_bounds(
+        common_rect(position, position, 146.2, 172.85),
+        5.0,
+        96.0 / 72.0,
+        96.0 / 72.0,
+      );
+      assert!((bounds.origin.x.0 - near).abs() < 0.001);
+      assert!((bounds.origin.y.0 - near).abs() < 0.001);
+    }
     let content = common_rect(193.5, 121.3, 282.95, 41.85);
     let bounds = wordprocessing_shape_glow_bitmap_display_bounds(
       content,
@@ -110606,6 +112843,25 @@ mod tests {
         ),
         height_px,
         "radius={radius}, divisor={divisor} height"
+      );
+    }
+  }
+
+  #[test]
+  fn word_shape_glow_uses_the_physical_screen_allocation_at_each_density() {
+    let density = 96.0 / 72.0;
+    for (extent, divisor, expected) in [
+      ([123.36, 121.68], 1.0, [164, 162]),
+      ([129.60, 129.72], 2.0, [86, 87]),
+      ([131.16, 129.84], 2.0, [88, 87]),
+      ([139.2, 137.52], 3.0, [62, 61]),
+      ([145.56, 145.44], 4.0, [48, 48]),
+      ([175.92, 170.76], 7.0, [33, 32]),
+      ([165.00, 165.12], 7.0, [31, 32]),
+    ] {
+      assert_eq!(
+        wordprocessing_shape_glow_dimensions(extent, density, density / divisor),
+        expected
       );
     }
   }
@@ -112094,6 +114350,7 @@ mod tests {
           text_frame_bounds: frame,
           diagram_view: None,
           clip_text_to_frame: false,
+          fixed_group_text: false,
           allocation_source_x_pt: None,
           scene_source_frame: None,
           paint_source_origin_y_pt: Some(frame.y_pt),
@@ -112119,8 +114376,8 @@ mod tests {
           PageItem::Text(Box::new(prefix)),
           PageItem::Text(Box::new(suffix)),
         ];
-        wordprocessing_line_geometry::realize_flat_shape_line(&mut whole, host, &mut metrics);
-        wordprocessing_line_geometry::realize_flat_shape_line(&mut split, host, &mut metrics);
+        wordprocessing_line_geometry::realize_shape_scene_line(&mut whole, host, &mut metrics);
+        wordprocessing_line_geometry::realize_shape_scene_line(&mut split, host, &mut metrics);
         let origins = |items: &[PageItem]| {
           let mut positions = Vec::new();
           for item in items {
@@ -112233,8 +114490,10 @@ mod tests {
       flow.text_segmentation = TextSegmentation::TableCell;
       flow.content_top_pt = 47.1;
       let bottom = flow.content_top_pt + frame_height;
-      flow.flat_shape_story = Some(wordprocessing_line_geometry::FlatShapeStory {
+      flow.fixed_shape_story = Some(wordprocessing_line_geometry::FixedShapeStory {
         bottom_pt: bottom,
+        source_frame: false,
+        grouped_extent: None,
         last_paragraph: true,
       });
       let (ascent, descent) = if font == 18.0 {
@@ -112304,6 +114563,7 @@ mod tests {
         text_frame_bounds: frame,
         diagram_view: None,
         clip_text_to_frame: false,
+        fixed_group_text: false,
         allocation_source_x_pt: None,
         scene_source_frame: None,
         paint_source_origin_y_pt: Some(43.5),
@@ -112386,6 +114646,7 @@ mod tests {
       text.wordprocessing_effect_host = hosted.then_some(WordprocessingTextEffectHost {
         diagram_view: None,
         clip_text_to_frame: true,
+        fixed_group_text: false,
         shape_bounds: FrameBounds {
           x_pt: 0.0,
           y_pt: 0.0,
@@ -112539,6 +114800,7 @@ mod tests {
       text.wordprocessing_effect_host = Some(WordprocessingTextEffectHost {
         diagram_view: None,
         clip_text_to_frame: false,
+        fixed_group_text: false,
         shape_bounds: host,
         text_frame_bounds: host,
         scene_source_frame: None,
@@ -112666,6 +114928,7 @@ mod tests {
     text.wordprocessing_effect_host = Some(WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: true,
+      fixed_group_text: false,
       shape_bounds: host,
       text_frame_bounds: host,
       scene_source_frame: None,
@@ -114144,6 +116407,7 @@ mod tests {
         let host = WordprocessingTextEffectHost {
           diagram_view: None,
           clip_text_to_frame: true,
+          fixed_group_text: false,
           shape_bounds: FrameBounds {
             x_pt: 72.0 + phase,
             y_pt: 144.0 + phase,
@@ -114284,6 +116548,7 @@ mod tests {
     let host_for = |left, width| WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: false,
+      fixed_group_text: false,
       paint_source_origin_y_pt: None,
       shape_bounds: FrameBounds {
         x_pt: left,
@@ -114355,6 +116620,7 @@ mod tests {
     let host = WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: false,
+      fixed_group_text: false,
       scene_source_frame: None,
       pdf_graphics_initialized: false,
       allocation_source_x_pt: None,
@@ -114602,6 +116868,7 @@ mod tests {
     let host = WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: false,
+      fixed_group_text: false,
       scene_source_frame: None,
       pdf_graphics_initialized: false,
       allocation_source_x_pt: None,
@@ -114652,6 +116919,7 @@ mod tests {
     let host = WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: false,
+      fixed_group_text: false,
       scene_source_frame: None,
       pdf_graphics_initialized: false,
       allocation_source_x_pt: None,
@@ -114690,8 +116958,9 @@ mod tests {
       ((80.0, 290.0), [80.0, 203.0, 100.0, 97.0]),
       ((170.0, 180.0), [100.0, 180.0, 100.0, 77.0]),
     ] {
-      let model =
-        wordprocessing_static_3d_scene_model_bounds(host, &identity, origin, source, None).unwrap();
+      let (model, _) =
+        wordprocessing_static_3d_scene_model_bounds(host, &identity, origin, source, None, false)
+          .unwrap();
       assert_eq!(
         [model.x_pt, model.y_pt, model.width_pt, model.height_pt],
         expected
@@ -115207,6 +117476,53 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn word_run_decorations_keep_the_source_span_across_relief_layers() {
+    let mut text = legacy_effect_test_text(TextStyle {
+      font_family: Some("Calibri".into()),
+      font_size_pt: 10.5,
+      underline: true,
+      strikethrough: true,
+      wordprocessing_double_strike: true,
+      wordprocessing_underline: w::UnderlineValues::WavyDouble,
+      legacy_relief: LegacyTextRelief::Engraved,
+      color: RgbColor {
+        r: 255,
+        g: 255,
+        b: 255,
+      },
+      ..Default::default()
+    });
+    text.hyperlink_url = None;
+    text.origin_is_baseline = true;
+    let mut metrics = TextMetrics::new();
+    let mut items = vec![PageItem::Text(Box::new(text))];
+    materialize_legacy_wordprocessing_text_effects_in_items(&mut items, &mut metrics);
+    let mut waves = 0;
+    let mut bands = Vec::new();
+    for item in &items {
+      match item {
+        PageItem::Text(run) => assert!(!run.style.underline && !run.style.strikethrough),
+        PageItem::Path(path) => {
+          waves += 1;
+          assert!(path.commands.len() > 2);
+          assert_eq!(path.stroke.as_ref().unwrap().width.0, 0.24);
+        }
+        PageItem::Fill(band) => bands.push(band),
+        _ => panic!("unexpected effect layer"),
+      }
+    }
+    assert_eq!(waves, 6);
+    assert_eq!(bands.len(), 2);
+    assert!(matches!(
+      bands[0].paint,
+      ShadingPaint::Solid(WORD_LEGACY_EFFECT_BLACK)
+    ));
+    assert_eq!(bands[0].x_pt, 10.0);
+    assert_eq!(bands[0].width_pt, bands[1].width_pt);
+    assert!((bands[0].y_pt - bands[1].y_pt - 2.0 * bands[0].height_pt).abs() < 0.001);
   }
 
   #[test]
@@ -122098,7 +124414,7 @@ mod tests {
   fn legacy_ltr_floating_table_right_alignment_excludes_trailing_cell_padding() {
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![177.4],
       preferred_width_pt: None,
       preferred_width_pct: Some(0.4),
@@ -122173,7 +124489,7 @@ mod tests {
       legacy_ltr_floating_table_right_alignment_offset(
         &Table {
           recovered_absolute_grid: false,
-          wordprocessing_shape_paint_grid: false,
+          shape_host: None,
           column_widths_pt: Vec::new(),
           ..table.clone()
         },
@@ -125645,7 +127961,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![160.0],
       preferred_width_pt: Some(160.0),
       preferred_width_pct: None,
@@ -127046,6 +129362,22 @@ mod tests {
               _ => None,
             };
             for leading in [false, true] {
+              // The outside layout reserve can differ from the painted
+              // insideH even when the gap is explicitly zero.
+              let outside = if leading {
+                row_index == 0
+              } else {
+                row_index + 1 == table.rows.len()
+              };
+              let reserve = if outside && scenario == 0 {
+                Some(outer)
+              } else {
+                expected_horizontal
+              };
+              assert_eq!(
+                cell_horizontal_layout_border(&table, row_index, cell_index, cell, leading),
+                reserve
+              );
               assert_eq!(
                 cell_horizontal_border(&table, row_index, cell_index, cell, leading),
                 expected_horizontal
@@ -128159,7 +130491,8 @@ mod tests {
     let Block::Table(template) = &blocks[0] else {
       panic!("table")
     };
-    for child_height in [240.0, 260.0] {
+    // The prefix may fit completely or itself span the first page.
+    for (prior_height, child_height) in [(210.0, 240.0), (270.0, 240.0), (270.0, 260.0)] {
       for lower_margin in [0.0, 5.65] {
         let mut table = template.clone();
         table.column_widths_pt = vec![200.0];
@@ -128169,7 +130502,7 @@ mod tests {
         // Occupy the first page before the nested row begins, as in the
         // native inline-parent controls. The child begins on the next page
         // while its parent row already has a master fragment.
-        table.rows[0].height_pt = Some(270.0);
+        table.rows[0].height_pt = Some(prior_height);
         for row in &mut table.rows {
           row.cells[0].vertical_alignment = TableCellVerticalAlignment::Top;
         }
@@ -130237,6 +132570,12 @@ mod tests {
         assert!((paragraph_lower_space(&paragraph, grid) - unit * 1.25).abs() < 0.001);
       }
     }
+
+    paragraph.format.spacing_before_lines = Some(0.3);
+    paragraph.format.spacing_after_lines = Some(0.4);
+    assert_eq!(paragraph_upper_space(&paragraph, Some(15.6)), 4.65);
+    assert_eq!(paragraph_lower_space(&paragraph, Some(15.6)), 6.2);
+    assert_eq!(paragraph_line_spacing_points(0.25, Some(15.6)), 3.9);
 
     paragraph.format.spacing_before_lines = Some(0.0);
     paragraph.format.spacing_after_lines = Some(0.0);
@@ -132359,7 +134698,7 @@ mod tests {
     };
     let mut table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![24.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -132853,7 +135192,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![239.4, 239.4],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -134900,6 +137239,17 @@ mod tests {
       )
       .is_none()
     );
+    assert!(
+      word_east_asian_paragraph_mark_single_line_height(
+        &paragraph,
+        15,
+        TextSegmentation::TableCell,
+        true,
+        0,
+        &mut text_metrics,
+      )
+      .is_none()
+    );
     paragraph.format.justification.logical_start = false;
     paragraph.format.justification.physical_left = true;
     assert!(
@@ -135569,7 +137919,7 @@ mod tests {
     let small = paragraph(Some("small"), 11.0);
     let same_size = paragraph(Some("same"), 11.0);
     let flow = FlowContext {
-      flat_shape_story: None,
+      fixed_shape_story: None,
       page_footnote_height_pt: 0.0,
       paragraph_width_clamp_pt: 0.0,
       horizontal_rule_reference_width_pt: None,
@@ -135899,7 +138249,7 @@ mod tests {
   fn table_cell_height_collapses_adjacent_paragraph_spacing() {
     fn table_cell_flow() -> FlowContext {
       FlowContext {
-        flat_shape_story: None,
+        fixed_shape_story: None,
         page_footnote_height_pt: 0.0,
         paragraph_width_clamp_pt: 0.0,
         horizontal_rule_reference_width_pt: None,
@@ -136023,7 +138373,7 @@ mod tests {
   fn table_cell_follow_measurement_omits_master_paragraph_spacing() {
     fn table_cell_flow() -> FlowContext {
       FlowContext {
-        flat_shape_story: None,
+        fixed_shape_story: None,
         page_footnote_height_pt: 0.0,
         paragraph_width_clamp_pt: 0.0,
         horizontal_rule_reference_width_pt: None,
@@ -136164,6 +138514,24 @@ mod tests {
         (marked_height - expected).abs() < 0.01,
         "a cached boundary must not convert a whole paragraph into a split follow"
       );
+    }
+  }
+
+  #[test]
+  fn nested_fly_reflows_one_cached_split_but_keeps_a_chain_of_saved_portions() {
+    let mut table = native_percentage_autofit_table("first", [1.0]);
+    table.placement = Some(FloatingFramePlacement::default());
+    let mut cell = table.rows[0].cells[0].clone();
+    for breaks in 1..=2 {
+      let Block::Paragraph(p) = &mut cell.blocks[0] else {
+        unreachable!()
+      };
+      p.inlines.push(InlineItem::LastRenderedPageBreak);
+      p.inlines.push(p.inlines[0].clone());
+      table.following_text_flow = false;
+      assert!(cell_uses_cached_split(&table, &cell));
+      table.following_text_flow = true;
+      assert_eq!(cell_uses_cached_split(&table, &cell), breaks > 1);
     }
   }
 
@@ -136384,8 +138752,9 @@ mod tests {
       crate::docx::chart_shape(100.0, 36.0, 0.0, crate::docx::ImagePlacement::Inline, None);
     shape.word_text_frame = true;
     shape.vml_text_box = Some(crate::docx::VmlTextBox {
+      authored_offset_pt: None,
       insets_pt: [7.2, 3.6, 7.2, 3.6],
-      inscribed_ellipse: false,
+      rectangle: crate::docx::VmlTextRectangle::Frame,
     });
     let mut stroke = crate::docx::border_style(
       w::BorderValues::Single,
@@ -136442,8 +138811,9 @@ mod tests {
     );
     shape.word_text_frame = true;
     shape.vml_text_box = Some(crate::docx::VmlTextBox {
+      authored_offset_pt: None,
       insets_pt: [36.0, 6.0, 10.8, 12.0],
-      inscribed_ellipse: false,
+      rectangle: crate::docx::VmlTextRectangle::Frame,
     });
     shape.text_inset_left_pt = 36.0;
     shape.text_inset_top_pt = 6.0;
@@ -136481,8 +138851,9 @@ mod tests {
       crate::docx::chart_shape(100.0, 36.0, 0.0, crate::docx::ImagePlacement::Inline, None);
     shape.word_text_frame = true;
     shape.vml_text_box = Some(crate::docx::VmlTextBox {
+      authored_offset_pt: None,
       insets_pt: [3.0, 2.0, 11.0, 6.0],
-      inscribed_ellipse: true,
+      rectangle: crate::docx::VmlTextRectangle::Ellipse,
     });
     let outer = ShapeTextBoxRect {
       x: 70.0,
@@ -136791,26 +139162,33 @@ mod tests {
   }
 
   #[test]
-  fn standalone_wordprocessing_table_keeps_vector_borders_outside_its_frame() {
+  fn wordprocessing_table_story_selects_vector_or_bitmap_from_host_and_effects() {
     use crate::docx::{DrawingMlGroupTransform, DrawingTextBoxImportContext, wpc, wps};
     use ooxmlsdk::sdk::SdkType;
-    let source = wps::WordprocessingShape::from_bytes(
-      br#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+    let template = r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
         xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
         <wps:cNvSpPr txBox="1"/><wps:spPr>
           <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
           <a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>
+          {effects}
         </wps:spPr><wps:txbx><w:txbxContent>
           <w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>
             <w:tr><w:tc><w:tcPr/><w:p/></w:tc></w:tr></w:tbl>
         </w:txbxContent></wps:txbx>
         <wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"><a:noAutofit/></wps:bodyPr>
-      </wps:wsp>"#,
-    )
-    .unwrap();
-    for host in ["standalone", "group", "canvas"] {
-      let grouped = host != "standalone";
+      </wps:wsp>"#;
+    for host in ["standalone", "shadow", "group", "canvas"] {
+      let grouped = matches!(host, "group" | "canvas");
+      let bitmap = grouped || host == "shadow";
+      let effects = if host == "shadow" {
+        r#"<a:effectLst><a:outerShdw blurRad="50800" dist="38100" dir="2700000"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>"#
+      } else {
+        "<a:effectLst/>"
+      };
+      let source =
+        wps::WordprocessingShape::from_bytes(template.replace("{effects}", effects).as_bytes())
+          .unwrap();
       let context = DrawingTextBoxImportContext {
         styles: &crate::docx::StylesCatalog::default(),
         images: &crate::docx::ImageCatalog::default(),
@@ -136840,7 +139218,7 @@ mod tests {
       let Block::Table(table) = &shape.text_box_blocks[0] else {
         panic!("imported textbox table");
       };
-      assert_eq!(table.wordprocessing_shape_paint_grid, grouped);
+      assert_eq!(table.uses_shape_paint_grid(), bitmap);
       let fill = PageItem::Fill(FillItem {
         x_pt: 4.0,
         y_pt: 20.0,
@@ -136867,10 +139245,16 @@ mod tests {
           &mut items,
         );
         assert_eq!(items.len(), 1);
-        if grouped {
+        if bitmap {
           let PageItem::Image(image) = &items[0] else {
             panic!("identity grouping must preserve table bitmap ownership");
           };
+          let tag = if grouped {
+            WORD_SHAPE_STORY_PAINT_BITMAP_CONTENT_TYPE
+          } else {
+            common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE
+          };
+          assert_eq!(image.content_type.as_deref(), Some(tag));
           if let Some(flat) = &flat_bitmap {
             assert_eq!(&image.data, flat);
           } else {
@@ -137141,7 +139525,7 @@ mod tests {
       let frame =
         crate::docx::wordprocessing_table_story_frame(&shape, &properties, provider, &body, half)
           .unwrap();
-      let bounds = wordprocessing_group_table_story_bounds(
+      let bounds = wordprocessing_table_story_frame_bounds(
         ShapeTextBoxRect {
           x: 86.55,
           y: 92.7 + y as f32 / 12700.0,
@@ -137221,6 +139605,7 @@ mod tests {
     text.wordprocessing_effect_host = Some(WordprocessingTextEffectHost {
       diagram_view: None,
       clip_text_to_frame: true,
+      fixed_group_text: false,
       shape_bounds: FrameBounds {
         x_pt: 10.0,
         y_pt: 20.0,
@@ -138036,7 +140421,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![100.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -138562,7 +140947,7 @@ mod tests {
         let mut page = empty_page(setup, 0);
         page.frame_fragments = vec![line.clone(), nested];
         assert_eq!(
-          row.nested_following_text_flow_fragment_bottom(&page, 100.0, 300.0, 0.0, 0),
+          row.nested_following_text_flow_fragment_bottom(&page, 100.0, 300.0, 0.0, 0, false),
           280.5 + margin,
           "carry={carry}, margin={margin}"
         );
@@ -138577,7 +140962,7 @@ mod tests {
         sibling.paragraph_spacing_after_pt = 2.0;
         page.frame_fragments.push(sibling);
         assert_eq!(
-          row.nested_following_text_flow_fragment_bottom(&page, 100.0, 300.0, 0.0, 0),
+          row.nested_following_text_flow_fragment_bottom(&page, 100.0, 300.0, 0.0, 0, false),
           297.0
         );
       }
@@ -139709,7 +142094,7 @@ mod tests {
   #[test]
   fn table_cell_empty_paragraph_keeps_spacing_around_the_minimum_line() {
     let flow = FlowContext {
-      flat_shape_story: None,
+      fixed_shape_story: None,
       page_footnote_height_pt: 0.0,
       paragraph_width_clamp_pt: 0.0,
       horizontal_rule_reference_width_pt: None,
@@ -142626,7 +145011,7 @@ mod tests {
     paragraph.runs.push(run);
     let floating_table = Block::Table(Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![468.0],
       preferred_width_pt: Some(468.0),
       preferred_width_pct: None,
@@ -143565,6 +145950,31 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn header_start_suppresses_only_automatic_upper_space() {
+    let mut metrics = TextMetrics::new();
+    let mut height = |before, after| {
+      let mut p = early_admission_test_paragraph("");
+      p.format.spacing_before_auto = Some(before);
+      p.format.spacing_before_auto_pt = Some(14.0);
+      p.format.spacing_before_pt = 5.0;
+      p.format.spacing_after_auto = Some(after);
+      p.format.spacing_after_auto_pt = Some(14.0);
+      p.format.spacing_after_pt = 0.0;
+      measured_header_blocks_height(
+        &[Block::paragraph(p)],
+        PageSetup::default(),
+        DEFAULT_TAB_STOP_PT,
+        &mut metrics,
+        false,
+        15,
+      )
+    };
+    let base = height(true, false);
+    assert!((height(false, false) - base - 5.0).abs() < 0.01);
+    assert!((height(true, true) - base - 14.0).abs() < 0.01);
   }
 
   #[test]
@@ -144799,7 +147209,7 @@ mod tests {
       for reference_rows in [vec![0], vec![12], vec![23], vec![2, 14]] {
         let table = Table {
           recovered_absolute_grid: false,
-          wordprocessing_shape_paint_grid: false,
+          shape_host: None,
           column_widths_pt: vec![200.0],
           preferred_width_pt: None,
           preferred_width_pct: None,
@@ -146006,7 +148416,7 @@ mod tests {
     };
     let mut table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![648.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -146087,7 +148497,7 @@ mod tests {
     ));
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![387.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -147069,7 +149479,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![143.85, 335.65],
       preferred_width_pt: None,
       preferred_width_pct: Some(1.0),
@@ -147204,7 +149614,7 @@ mod tests {
     for percentage in [1.132, 1.2] {
       let overflowing = Table {
         recovered_absolute_grid: false,
-        wordprocessing_shape_paint_grid: false,
+        shape_host: None,
         column_widths_pt: vec![300.0, 400.0],
         preferred_width_pct: Some(percentage),
         ..full_width_legacy_body.clone()
@@ -147319,7 +149729,7 @@ mod tests {
     };
     Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: if N == 3 {
         vec![80.0, 140.0, 100.0]
       } else {
@@ -152893,6 +155303,20 @@ mod tests {
       }
     }
 
+    // A full-width label that fits the existing columns has no new
+    // preference. It can precede or follow the row defining those columns.
+    for index in [0, 1] {
+      let mut table = native_mixed_cell_width_autofit_table();
+      let mut label = table.rows[0].clone();
+      label.cells.remove(0);
+      label.cells[0].preferred_width_pt = None;
+      label.cells[0].grid_span = 2;
+      table.rows.insert(index, label);
+      let widths = table_column_widths(&table, 2, 468.0, false, 12, false, &mut TextMetrics::new());
+      assert!((widths[0] - 107.55).abs() < 0.001, "{widths:?}");
+      assert!((widths[1] - 39.6).abs() < 0.001, "{widths:?}");
+    }
+
     // Independent Native explicit-dxa and fixed-layout controls retain the
     // wide first column. The right-edge origin is tested separately below.
     for fixed in [false, true] {
@@ -154741,9 +157165,17 @@ mod tests {
             );
             assert!((width - painted_width).abs() < 0.005);
           }
-          let background = page.items.iter().rposition(|item| {
-            matches!(item, PageItem::Fill(fill) if fill.paint == ShadingPaint::Solid(white))
-          }).expect("cell backgrounds");
+          // Word paints the cell background before the rules. A fractional
+          // pen can then leave one printer dot of the same cell brush along
+          // its inner edge. That strip is part of the border pass.
+          let background = page
+            .items
+            .iter()
+            .rposition(|item| {
+              matches!(item, PageItem::Fill(fill)
+              if fill.paint == ShadingPaint::Solid(white) && fill.height_pt > border.width_pt)
+            })
+            .expect("cell backgrounds");
           let horizontal = page
             .items
             .iter()
@@ -155193,8 +157625,8 @@ mod tests {
   }
 
   #[test]
-  fn whole_row_follow_nil_top_leaves_split_and_mixed_top_frames_intact() {
-    for (split, all_nil) in [(true, true), (false, false), (false, true)] {
+  fn inline_row_follow_suppresses_the_outer_top_only_when_all_cells_specify_nil() {
+    for (split, all_nil) in [(true, true), (true, false), (false, false), (false, true)] {
       let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
       table.layout = TableLayoutMode::Fixed;
       table.column_widths_pt = vec![160.0, 160.0];
@@ -155241,11 +157673,7 @@ mod tests {
         20.0,
         split,
       );
-      let expected = if !split && all_nil {
-        0.0
-      } else {
-        border.width_pt
-      };
+      let expected = if all_nil { 0.0 } else { border.width_pt };
       assert!(
         (y - flow.content_top_pt - expected).abs() < 0.0001,
         "split={split}, all_nil={all_nil}: {y}"
@@ -155498,9 +157926,11 @@ mod tests {
       for previous_bottom in [0.5, 1.0, 2.0] {
         for own_top in [None, Some(0.5), Some(2.0)] {
           let actual = render(previous_bottom, own_top, outer_top);
-          let inset = own_top
-            .unwrap_or_default()
-            .max(outer_top.unwrap_or_default());
+          // Word's two-column controls put Follow at 83.21, 83.69 and
+          // 85.25 pt for nil, 0.5 and 2 pt sibling tops respectively.
+          // Changing the outer top from absent to 2 pt has no effect
+          // because the other cell explicitly suppresses its inherited top.
+          let inset = own_top.unwrap_or_default();
           for (a, b) in actual.into_iter().zip(plain) {
             assert!(
               (a - b - inset).abs() < 0.01,
@@ -155961,6 +158391,54 @@ mod tests {
   }
 
   #[test]
+  fn merged_row_exposes_its_own_rules_only_at_a_page_break() {
+    let flow = flow_context(
+      PageSetup::default(),
+      0,
+      SectionColumns::default(),
+      0,
+      0,
+      DEFAULT_TAB_STOP_PT,
+    );
+    let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
+    table.borders = None;
+    table.rows[0].cells[0].borders.bottom = Some(BorderStyle {
+      width_pt: 1.5,
+      ..Default::default()
+    });
+    table.rows[1].cells[0].vertical_merge_continue = true;
+    let mut metrics = TextMetrics::new();
+    for (column, width) in [(0, 0.0), (0, 0.5), (1, 0.5)] {
+      for (index, cell) in table.rows[1].cells.iter_mut().enumerate() {
+        cell.borders.top = (index == column && width > 0.0).then_some(BorderStyle {
+          width_pt: width,
+          ..Default::default()
+        });
+      }
+      let layout =
+        TableFrameLayout::new(&table, block_area(flow), false, false, &mut metrics).unwrap();
+      let row = layout.row_frame(&table.rows[0], 0, 72.0);
+      for page_end in [false, true] {
+        let mut page = empty_page(flow.setup, 0);
+        row.paint_horizontal_borders(&mut page, 72.0, 96.0, false, false);
+        let has_ink = |page: &Page| matches!(page.items.first(), Some(PageItem::Group(items)) if !items.is_empty());
+        assert!(!has_ink(&page));
+        layout
+          .frame
+          .detach_row_bottom_border(&table, &mut page, page_end);
+        assert_eq!(has_ink(&page), page_end);
+      }
+      // Word reserves the same space for a continued or ordinary cell's
+      // own top. Neither inherits the preceding page's 1.5 pt rule.
+      layout.frame.first_whole_follow_row.set(Some(1));
+      assert_eq!(
+        layout.frame.whole_follow_top_border_space_extent(&table, 1),
+        Some(width)
+      );
+    }
+  }
+
+  #[test]
   fn collapsed_vertical_merge_edges_keep_native_row_space() {
     let mut table = native_percentage_autofit_table("", [0.5, 0.5]);
     table.layout = TableLayoutMode::Fixed;
@@ -156196,7 +158674,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![24.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -156274,7 +158752,7 @@ mod tests {
     };
     let mut table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![24.0, 24.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -156446,7 +158924,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![231.0, 231.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -156619,7 +159097,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![5.4, 113.4, 177.2],
       preferred_width_pt: Some(487.35),
       preferred_width_pct: None,
@@ -156722,7 +159200,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![0.0, 0.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -156845,7 +159323,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![100.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -156897,6 +159375,12 @@ mod tests {
     assert_eq!(
       table_left_position(&table, &[], 72.0, 100.0, 100.0, true),
       75.0
+    );
+    let mut textbox_table = table;
+    textbox_table.shape_host = Some(crate::docx::TableShapeHost::TextBox);
+    assert_eq!(
+      table_left_position(&textbox_table, &[], 72.0, 100.0, 100.0, true),
+      72.0
     );
   }
 
@@ -157093,10 +159577,30 @@ mod tests {
   }
 
   #[test]
+  fn fixed_table_percentage_contracts_consistent_cell_widths_above_padding() {
+    let mut table = native_percentage_autofit_table("", [0.2, 0.7, 0.1]);
+    table.layout = TableLayoutMode::Fixed;
+    table.preferred_width_pt = None;
+    table.preferred_width_pct = Some(1.0);
+    table.align_leading_cell_content = true;
+    for row in &mut table.rows {
+      for (cell, twips) in row.cells.iter_mut().zip([1843, 9185, 1095]) {
+        cell.preferred_width_pt = Some(twips as f32 / units::TWIPS_PER_POINT);
+        cell.preferred_width_pct = None;
+      }
+    }
+    // The last column must retain enough width for the final letter.
+    assert_eq!(
+      table_column_widths(&table, 3, 523.3, false, 14, false, &mut TextMetrics::new()),
+      [82.0, 402.75, 49.35]
+    );
+  }
+
+  #[test]
   fn fixed_table_grid_expands_a_smaller_percent_preferred_width() {
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![82.0, 402.75, 49.35],
       preferred_width_pt: None,
       preferred_width_pct: Some(1.0),
@@ -157131,7 +159635,7 @@ mod tests {
   fn fixed_auto_width_nested_table_uses_content_not_saved_grid_as_parent_minimum() {
     let nested = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![18.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -157249,7 +159753,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![214.45, 68.15, 84.75, 0.05],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -157614,7 +160118,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: Vec::new(),
       preferred_width_pt: None,
       preferred_width_pct: Some(0.09),
@@ -157668,7 +160172,7 @@ mod tests {
   fn right_to_left_table_indent_moves_the_leading_edge_from_the_right_margin() {
     let mut table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -157746,7 +160250,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: Vec::new(),
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -157988,7 +160492,7 @@ mod tests {
   fn table_follow_reuses_master_row_metrics_when_page_geometry_is_unchanged() {
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -158102,7 +160606,7 @@ mod tests {
 
     let mut table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -158488,7 +160992,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -158585,7 +161089,7 @@ mod tests {
     };
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -158661,7 +161165,7 @@ mod tests {
 
     let table = Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![72.0],
       preferred_width_pt: None,
       preferred_width_pct: None,
@@ -167048,45 +169552,47 @@ mod tests {
     }
   }
 
+  fn effect_test_image(transport: Option<WordShapeEffectTransport>) -> PageItem {
+    let extension = transport.map_or(0.0, WordShapeEffectTransport::far_edge_extension_pt);
+    let mut image = ImageItem::paint_bitmap(
+      common_rect(0.0, 0.0, 100.0 + extension, 80.0 + extension),
+      Bytes::from_static(b"unchanged effect samples"),
+      WORD_SHAPE_SHADOW_BITMAP_CONTENT_TYPE,
+    );
+    image.floating = transport.is_some();
+    image.wordprocessing_shape_effect_transport = transport;
+    PageItem::Image(image)
+  }
+
+  #[test]
+  fn picture_soft_edge_follows_but_does_not_initialize_ordinary_paint() {
+    let soft = Some(WordShapeEffectTransport::PictureSoftEdge {
+      far_edge_extension_pt: 0.375,
+    });
+    let mut items = [soft, soft, None, soft].map(effect_test_image);
+    let mut initialized = false;
+    prepare_wordprocessing_3d_pdf_paint_state(
+      &mut items,
+      &mut initialized,
+      PageSetup::default(),
+      200.0,
+    );
+    assert!(initialized);
+    for (item, extra) in items.iter().zip([0.375, 0.375, 0.0, 0.0]) {
+      let PageItem::Image(image) = item else {
+        panic!()
+      };
+      assert_eq!(
+        (image.width_pt, image.height_pt),
+        (100.0 + extra, 80.0 + extra)
+      );
+      assert!(image.wordprocessing_shape_effect_transport.is_none());
+    }
+  }
+
   #[test]
   fn floating_word_shape_effect_far_edge_belongs_to_source_group() {
-    let image = |transport: Option<WordShapeEffectTransport>| {
-      let extension_pt = transport.map_or(0.0, WordShapeEffectTransport::far_edge_extension_pt);
-      PageItem::Image(ImageItem {
-        x_pt: 0.0,
-        y_pt: 0.0,
-        width_pt: 100.0 + extension_pt,
-        height_pt: 80.0 + extension_pt,
-        inline_frame_left_gap_pt: 0.0,
-        inline_frame_right_gap_pt: 0.0,
-        inline_baseline_gap_pt: 0.0,
-        inline_baseline_participant: false,
-        layout_only: false,
-        paragraph_alignment_locked: false,
-        crop: ImageCrop::default(),
-        clip_path: Vec::new(),
-        rotation_deg: 0.0,
-        flip_horizontal: false,
-        flip_vertical: false,
-        data: Bytes::from_static(b"unchanged effect samples"),
-        content_type: Some(WORD_SHAPE_SHADOW_BITMAP_CONTENT_TYPE.to_string()),
-        blip_compression_state: common::BlipCompressionState::NotApplicable,
-        metafile_background_color: None,
-        metafile_external_header: None,
-        alt_text: None,
-        hyperlink_url: None,
-        semantic_metafile_text: false,
-        metafile_semantic_text_includes_raster_backdrop: false,
-        signature_line: None,
-        metafile_native_size: false,
-        metafile_fixed_output_profile: common::MetafileFixedOutputProfile::Default,
-        floating: extension_pt > 0.0,
-        behind_text: false,
-        logical_effect_bounds: None,
-        pending_picture_3d: None,
-        wordprocessing_shape_effect_transport: transport,
-      })
-    };
+    let image = effect_test_image;
     let reflection = Some(WordShapeEffectTransport::Reflection {
       far_edge_extension_pt: 0.375,
     });
@@ -168258,17 +170764,19 @@ mod tests {
       "the paragraph-mark ink descent still overlaps spacing after at single spacing",
     );
 
-    let (modern_top, modern_next_y) = layout(
-      &paragraph,
-      FlowContext {
-        compatibility_mode: 15,
-        ..legacy_flow
-      },
-    );
-    // Native72-page mode12/14/15 controls have identical formula positions.
-    // The old assertion inherited generic picture baseline fitting here.
-    assert!((modern_top - legacy_top).abs() < LAYOUT_EPSILON_PT);
-    assert!(modern_next_y > legacy_next_y + LAYOUT_EPSILON_PT);
+    // At 115% spacing Word keeps both the standalone equation and the
+    // following chart at the same origins in modes 12, 14 and 15.
+    for compatibility_mode in [14, 15] {
+      let (top, next_y) = layout(
+        &paragraph,
+        FlowContext {
+          compatibility_mode,
+          ..legacy_flow
+        },
+      );
+      assert!((top - legacy_top).abs() < LAYOUT_EPSILON_PT);
+      assert!((next_y - legacy_next_y).abs() < LAYOUT_EPSILON_PT);
+    }
   }
 
   fn character_picture(width_pt: f32, height_pt: f32) -> InlineItem {
@@ -169001,6 +171509,20 @@ mod tests {
         image.inline_baseline_gap_pt = None;
         paragraph.inlines.insert(0, text);
         assert!(single_picture_line_minimum(&paragraph, flow, &mut TextMetrics::new()).is_none());
+        // Text on the picture's line contributes descent. Text above a
+        // soft break does not, even under proportional line spacing.
+        let InlineItem::Text(run) = &mut paragraph.inlines[0] else {
+          unreachable!()
+        };
+        run.text = "X\n".into();
+        let minimum =
+          single_picture_line_minimum(&paragraph, flow, &mut TextMetrics::new()).unwrap();
+        assert!((minimum - native_minimum).abs() < 0.12);
+        let measured =
+          estimated_paragraph_content_extents(&paragraph, flow, &mut TextMetrics::new());
+        assert_eq!(measured.leading_line_heights_pt.len(), 2);
+        let expected = 24.0_f32.max(minimum) + minimum * 0.15;
+        assert!((measured.leading_line_heights_pt[1] - expected).abs() < 0.12);
       }
     }
   }
@@ -170284,11 +172806,24 @@ mod tests {
     assert!((inline_horizontal_rule_width(&horizontal_rule, 10.0, 110.0) - 50.0).abs() < 0.001);
     assert!((inline_horizontal_rule_x(&horizontal_rule, 10.0, 110.0, 50.0) - 60.0).abs() < 0.001);
 
+    let mut rule_metrics = TextMetrics::new();
+    for (width, expected) in [
+      (InlineHorizontalRuleWidth::Percent(0.1), 72.0),
+      (InlineHorizontalRuleWidth::Percent(1.0), 72.0),
+      (InlineHorizontalRuleWidth::Fixed, 23.0),
+    ] {
+      let mut rule = horizontal_rule.clone();
+      rule.horizontal_rule.as_mut().unwrap().width = width;
+      let p = paragraph(vec![InlineItem::Shape(rule)]);
+      let range = paragraph_content_width_range(&p, &mut rule_metrics);
+      assert_eq!(range.minimum_pt, expected);
+      assert_eq!(range.maximum_pt, expected);
+    }
+
     // Native page/column percentage controls retain648/306pt through cells,
     // including9/18pt padding and a narrower399.85pt table. Indents still
     // reduce the percentage basis and overflow keeps centered alignment.
     let host = paragraph(vec![InlineItem::Shape(horizontal_rule.clone())]);
-    let mut rule_metrics = TextMetrics::new();
     for (reference, cell_width, left_padding, indent, fraction, expected_width, expected_x) in [
       (648.0, 648.0, 9.0, 0.0, 1.0, 648.0, 72.0),
       (648.0, 648.0, 18.0, 0.0, 1.0, 648.0, 72.0),
@@ -170671,11 +173206,9 @@ mod tests {
     assert!((rule_laid_out - text_line_height).abs() < LAYOUT_EPSILON_PT);
     let mut rule_metrics = TextMetrics::new();
     let rule_frame = TextFrame::new(&mixed_rule, flow, &mut rule_metrics);
-    let rule_portion_height = legacy_nonfinal_horizontal_rule_host_line_height(1.5);
+    let rule_portion_height = horizontal_rule_host_line_height(1.5);
     assert!((rule_portion_height - 6.4).abs() < LAYOUT_EPSILON_PT);
-    assert!(
-      (legacy_nonfinal_horizontal_rule_host_line_height(6.0) - 10.9).abs() < LAYOUT_EPSILON_PT
-    );
+    assert!((horizontal_rule_host_line_height(6.0) - 10.9).abs() < LAYOUT_EPSILON_PT);
     let compact_nonfinal_rule_height = nonfinal_inline_object_only_line_height(
       &mixed_rule,
       flow,

@@ -3,7 +3,6 @@ use std::borrow::Cow;
 use ooxmlsdk::schemas::{
   schemas_microsoft_com_office_drawing_2008_diagram as dsp,
   schemas_microsoft_com_office_drawing_2010_main as a14,
-  schemas_openxmlformats_org_drawingml_2006_diagram as dgm,
   schemas_openxmlformats_org_drawingml_2006_main as a,
   schemas_openxmlformats_org_presentationml_2006_main as p,
 };
@@ -175,9 +174,30 @@ impl TextBody {
     )
   }
 
-  pub(crate) fn inherit_diagram_text_fills(&mut self, source: &dgm::TextBody) {
+  pub(crate) fn inherit_diagram_text(&mut self, node: &crate::render::diagram::CachedTextNode<'_>) {
+    let Some(source) = node.body else { return };
     if self.paragraphs.len() == source.paragraph.len() {
+      let base_level = self
+        .paragraphs
+        .iter()
+        .filter_map(|p| p.level)
+        .min()
+        .unwrap_or_default();
       for (fitted, authored) in self.paragraphs.iter_mut().zip(&source.paragraph) {
+        // A saved drawing retains the fitted font sizes. PowerPoint resolves
+        // line spacing from the semantic paragraph and the layout's tx rule.
+        let spacing = authored
+          .paragraph_properties
+          .as_deref()
+          .and_then(|p| p.line_spacing.as_deref())
+          .cloned()
+          .or_else(|| node.line_spacing(fitted.level.is_some_and(|level| level > base_level)));
+        if let Some(spacing) = spacing {
+          fitted
+            .paragraph_properties
+            .get_or_insert_with(Default::default)
+            .line_spacing = Some(Box::new(spacing));
+        }
         fitted.inherit_diagram_text_fills(authored);
       }
     }

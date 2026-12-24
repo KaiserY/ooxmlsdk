@@ -34,6 +34,7 @@ use crate::text_metrics::{TextMetrics, TextVerticalMetrics};
 
 mod geography;
 mod worksheet_histogram;
+mod worksheet_waterfall;
 
 const DRAWINGML_PERCENT_MAX: i32 = 100_000;
 // Office's fixed-format output spaces linear ChartEx colors over a 42%
@@ -355,7 +356,7 @@ impl Appearance {
       .width
       .map(|width| crate::units::emu_to_points(i64::from(width)))
       .unwrap_or(0.75);
-    Some((color, width))
+    (width > 0.0).then_some((color, width))
   }
 
   fn box_whisker_stroke(&self, point_color: RgbColor) -> (RgbColor, f32, Option<&a::Outline>) {
@@ -482,14 +483,38 @@ pub(crate) fn lower_extended_chart(
     return items;
   }
   let frame = options.frame;
-  let chart_bounds = snap_office_chart_rect(PlotRect {
+  let frame_rect = PlotRect {
     x: frame.x_pt,
     y: frame.y_pt,
     width: frame.width_pt,
     height: frame.height_pt,
-  });
+  };
   let legend = chart_space.chart.legend.as_deref();
   let primary_layout = series.first().map(|series| series.layout);
+  let presentation_box = presentation_box_axes(chart_space, options.host);
+  let presentation_sunburst = primary_layout == Some(cx::SeriesLayout::Sunburst)
+    && presentation_bands(chart_space, options.host);
+  let physical_title = presentation_box || presentation_sunburst;
+  if presentation_box && let Some(style) = options.resources.chart_styles.first() {
+    // In PowerPoint the category style owns both box-plot scales.
+    // Isolated overrides of the value axis have no effect on either.
+    let axis = &style.category_axis;
+    apply_style_text(
+      &mut appearance.label_style,
+      axis.text_character_properties_type.as_deref(),
+      &axis.font_reference,
+      options.theme,
+    );
+  }
+  let worksheet_waterfall =
+    options.host == ChartExHost::Excel && primary_layout == Some(cx::SeriesLayout::Waterfall);
+  let chart_bounds = if worksheet_waterfall
+    || options.host == ChartExHost::Excel && primary_layout == Some(cx::SeriesLayout::Funnel)
+  {
+    worksheet_print_frame(frame_rect)
+  } else {
+    snap_office_chart_rect(frame_rect)
+  };
   let worksheet_hierarchy_frame = (options.host == ChartExHost::Excel
     && matches!(
       primary_layout,
@@ -502,16 +527,30 @@ pub(crate) fn lower_extended_chart(
     }))
   .then(|| worksheet_hierarchy_frame(chart_bounds));
   let mut items = Vec::new();
-  push_gradient_or_solid_rect(
-    &mut items,
-    worksheet_hierarchy_frame.unwrap_or(chart_bounds),
-    appearance.chart_fill,
-    appearance.chart_gradient.as_ref(),
-    appearance.theme,
-    None,
-    crate::common::GradientInterpolation::PowerPointGammaSigma,
-    appearance.chart_stroke,
-  );
+  let background = worksheet_hierarchy_frame.unwrap_or(chart_bounds);
+  if options.host == ChartExHost::Excel
+    && let Some(shape) = chart_space.shape_properties.as_deref()
+    && (appearance.chart_gradient.is_some() || shape.outline.is_some())
+  {
+    push_worksheet_chart_shape(
+      &mut items,
+      background,
+      shape,
+      appearance.theme,
+      Some(&appearance),
+    );
+  } else {
+    push_gradient_or_solid_rect(
+      &mut items,
+      background,
+      appearance.chart_fill,
+      appearance.chart_gradient.as_ref(),
+      appearance.theme,
+      None,
+      crate::common::GradientInterpolation::PowerPointGammaSigma,
+      appearance.chart_stroke,
+    );
+  }
   if options.host == ChartExHost::Excel
     && let [histogram] = series.as_slice()
     && histogram.layout == cx::SeriesLayout::ClusteredColumn
@@ -569,44 +608,117 @@ pub(crate) fn lower_extended_chart(
   });
   let has_category_axis_title =
     category_axis(chart_space).is_some_and(|axis| axis.axis_title.is_some());
-  let (plot, title_slot, legend_slot) = chart_bands(
-    frame,
-    chart_space.chart.chart_title.as_deref(),
-    legend,
-    options.host,
-    appearance.label_style.font_size_pt,
-    has_category_axis_title,
-    word_chart_text,
-  );
+  let (plot, title_slot, legend_slot) = if physical_title {
+    let mut plot = frame_rect;
+    if presentation_sunburst {
+      // The radial scene is translated on the printer grid before
+      // reserving the title and centering the rings.
+      let anchor = |pt| snap_office_chart_edge(pt) - OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT;
+      plot.x = anchor(plot.x);
+      plot.y = anchor(plot.y);
+      plot.x += PRESENTATION_CHART_INSET;
+      plot.width = (plot.width - 2.0 * PRESENTATION_CHART_INSET).max(1.0);
+    }
+    plot.y += PRESENTATION_CHART_INSET;
+    plot.height = (plot.height - 2.0 * PRESENTATION_CHART_INSET).max(1.0);
+    let slot = title_source.map(|_| {
+      reserve_side(
+        &mut plot,
+        cx::SidePos::T,
+        chart_label_height(&appearance.title_style) + 3.6,
+        false,
+      )
+    });
+    (plot, slot, None)
+  } else if worksheet_waterfall {
+    worksheet_waterfall::bands(
+      PlotRect {
+        height: snap_office_chart_edge(frame_rect.y + frame_rect.height) - chart_bounds.y,
+        ..chart_bounds
+      },
+      chart_space,
+      &appearance,
+    )
+  } else {
+    chart_bands(
+      frame,
+      chart_space.chart.chart_title.as_deref(),
+      legend,
+      options.host,
+      appearance.label_style.font_size_pt,
+      has_category_axis_title,
+      word_chart_text,
+    )
+  };
   let has_funnel = series
     .iter()
     .any(|series| series.layout == cx::SeriesLayout::Funnel);
+  let has_pareto = series
+    .iter()
+    .any(|series| series.layout == cx::SeriesLayout::ParetoLine);
+  let box_whisker = primary_layout == Some(cx::SeriesLayout::BoxWhisker);
   let series_plot = if has_funnel {
     funnel_chart_plot(
-      frame,
+      if options.host == ChartExHost::Excel {
+        chart_bounds
+      } else {
+        frame_rect
+      },
       plot,
-      chart_space.chart.chart_title.as_deref(),
-      legend,
+      chart_space,
       &appearance,
     )
   } else {
     plot
   };
 
+  // The worksheet title keeps its physical baseline across print pages.
+  let cartesian_title = has_pareto || box_whisker || has_funnel || worksheet_waterfall;
+  let worksheet_title_frame = worksheet_hierarchy_frame.or_else(|| {
+    (cartesian_title
+      && options.host == ChartExHost::Excel
+      && chart_reserves_top_title_band(title_source)
+      && title_source
+        .and_then(|title| title.align)
+        .unwrap_or(cx::PosAlign::Ctr)
+        == cx::PosAlign::Ctr)
+      .then_some(chart_bounds)
+  });
   if let Some(title_text) = title.as_deref()
     && !title_text.is_empty()
     && let Some(slot) = title_slot
   {
-    if let Some(frame) = worksheet_hierarchy_frame {
-      let baseline = (primary_layout == Some(cx::SeriesLayout::Treemap))
-        .then_some(5.22 + appearance.title_style.font_size_pt * 0.967);
+    if let Some(frame) = worksheet_title_frame {
+      let baseline = (cartesian_title || primary_layout == Some(cx::SeriesLayout::Treemap))
+        .then_some(WORKSHEET_TEXT_INSET + appearance.title_style.font_size_pt * 0.967);
+      let mut metrics = TextMetrics::new();
+      if let Some(shape) = title_source.and_then(|t| t.shape_properties.as_deref()) {
+        let mut style = appearance.title_style.clone();
+        style.kerning_minimum_size_pt.get_or_insert(f32::INFINITY);
+        let width =
+          metrics.measure_text(title_text, &style) + OFFICE_FIXED_CHART_EDGE_GRID_PT * 6.0;
+        let height = metrics
+          .vertical_metrics_for_text(title_text, &style)
+          .line_height_pt()
+          + OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT;
+        let bounds = snap_chart_rect_edges(
+          PlotRect {
+            x: frame.x + (frame.width - width) * 0.5 - OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT,
+            y: frame.y + WORKSHEET_TEXT_INSET + OFFICE_FIXED_CHART_EDGE_GRID_PT,
+            width,
+            height,
+          },
+          crate::units::quantize_points_to_office_print_grid,
+        );
+        push_worksheet_chart_shape(&mut items, bounds, shape, appearance.theme, None);
+      }
       push_worksheet_chart_title(
         &mut items,
         frame,
         baseline,
         title_text,
         &appearance.title_style,
-        &mut TextMetrics::new(),
+        &mut metrics,
       );
     } else if has_funnel {
       let width = text_width(title_text, &appearance.title_style);
@@ -630,6 +742,20 @@ pub(crate) fn lower_extended_chart(
         frame.y_pt + appearance.title_style.font_size_pt * title_top_em,
         title_text.to_string(),
         appearance.title_style.clone(),
+      );
+    } else if physical_title {
+      let mut metrics = TextMetrics::new();
+      let style = &appearance.title_style;
+      let width = metrics.measure_text(title_text, style);
+      push_text_at_baseline(
+        &mut items,
+        (
+          slot.x + (slot.width - width) * 0.5,
+          slot.y + style.font_size_pt * 0.94,
+        ),
+        title_text.to_string(),
+        style,
+        &mut metrics,
       );
     } else if let Some(word) = word_chart_text {
       let width = TextMetrics::new().measure_text(title_text, &appearance.title_style);
@@ -690,9 +816,6 @@ pub(crate) fn lower_extended_chart(
     return items;
   }
 
-  let has_pareto = series
-    .iter()
-    .any(|series| series.layout == cx::SeriesLayout::ParetoLine);
   let has_hierarchy = series.iter().any(|series| {
     matches!(
       series.layout,
@@ -704,7 +827,7 @@ pub(crate) fn lower_extended_chart(
   if has_pareto {
     lower_pareto_chart(
       &mut items,
-      plot,
+      (plot, chart_bounds),
       &series,
       chart_space,
       &appearance,
@@ -739,7 +862,7 @@ pub(crate) fn lower_extended_chart(
   } else {
     lower_nonhierarchical(
       &mut items,
-      series_plot,
+      (series_plot, chart_bounds),
       &series,
       chart_space,
       &appearance,
@@ -807,7 +930,7 @@ pub(crate) fn lower_extended_chart(
         &legend_style,
         LegendPaintOptions {
           compact_funnel: has_funnel,
-          has_category_axis_title,
+          has_category_axis_title: has_category_axis_title && !worksheet_waterfall,
           word_chart_text,
         },
       );
@@ -2114,11 +2237,7 @@ fn chart_bands(
     } else {
       frame.width_pt * 0.14
     };
-    if matches!(side, cx::SidePos::T | cx::SidePos::B) {
-      // An authored title outline participates in Office's automatic title
-      // box.  The stroke is centered on the shape boundary, so half of its
-      // explicit width extends the reserved band. waterfall2.xlsx exposes
-      // this independently with a 3pt dashed title outline.
+    if matches!(side, cx::SidePos::T | cx::SidePos::B) && host != ChartExHost::Excel {
       thickness += title
         .shape_properties
         .as_deref()
@@ -2165,13 +2284,27 @@ fn chart_bands(
   (plot, title_slot, legend_slot)
 }
 
+fn worksheet_print_frame(frame: PlotRect) -> PlotRect {
+  // Excel anchors the print frame on the pen grid and truncates its size
+  // to whole dots. Moving the first anchor alone can move the far edge.
+  let step = OFFICE_FIXED_CHART_EDGE_GRID_PT;
+  let extent = |size: f32| (size / step).floor().max(1.0) * step;
+  PlotRect {
+    x: snap_office_chart_edge(frame.x),
+    y: snap_office_chart_edge(frame.y),
+    width: extent(frame.width),
+    height: extent(frame.height),
+  }
+}
+
 fn funnel_chart_plot(
-  frame: ChartFrame,
+  frame: PlotRect,
   fallback: PlotRect,
-  title: Option<&cx::ChartTitle>,
-  legend: Option<&cx::Legend>,
+  chart_space: &cx::ChartSpace,
   appearance: &Appearance,
 ) -> PlotRect {
+  let title = chart_space.chart.chart_title.as_deref();
+  let legend = chart_space.chart.legend.as_deref();
   if title.is_some_and(|title| {
     title.pos.unwrap_or(cx::SidePos::T) != cx::SidePos::T
       || title.overlay.is_some_and(|overlay| overlay.as_bool())
@@ -2182,19 +2315,22 @@ fn funnel_chart_plot(
     return fallback;
   }
 
-  // Office's funnel plot bands are text-em based rather than percentages of
-  // the chart frame. This keeps the same 27.36pt title band in the two XLSX
-  // counterexamples even though their chart heights differ substantially.
-  let mut top = title.map_or(6.6, |_| appearance.title_style.font_size_pt * 1.954);
+  let mut top = if appearance.host == ChartExHost::Excel {
+    if title.is_some() {
+      WORKSHEET_PLOT_INSET + worksheet_cartesian_title_band(chart_space, appearance)
+    } else {
+      WORKSHEET_PLOT_INSET - OFFICE_FIXED_CHART_EDGE_GRID_PT
+    }
+  } else {
+    title.map_or(6.6, |_| appearance.title_style.font_size_pt * 1.954)
+  };
   if legend.is_some() {
     top += appearance.label_style.font_size_pt * 2.4;
   }
-  let bottom = 6.6;
   PlotRect {
-    x: frame.x_pt,
-    y: frame.y_pt + top,
-    width: frame.width_pt,
-    height: (frame.height_pt - top - bottom).max(1.0),
+    y: frame.y + top,
+    height: (frame.height - top - WORKSHEET_PLOT_INSET).max(1.0),
+    ..frame
   }
 }
 
@@ -2409,7 +2545,14 @@ fn lower_legend(
     } else {
       marker_bounds
     };
-    push_data_point_rect(items, marker_bounds, *color, appearance, None, None);
+    push_data_point_rect(
+      items,
+      marker_bounds,
+      *color,
+      appearance,
+      None,
+      appearance.data_point_stroke(*color),
+    );
     let text_x = x + marker_width + marker_to_text;
     if let Some((prefix, ordinal)) = split_automatic_legend_name(name) {
       let prefix_width = metrics.measure_text(prefix, style);
@@ -2498,7 +2641,7 @@ fn paragraph_text(paragraphs: &[a::Paragraph]) -> String {
 
 fn lower_nonhierarchical(
   items: &mut Vec<PageItem>,
-  plot: PlotRect,
+  (plot, frame): (PlotRect, PlotRect),
   series: &[SeriesModel<'_>],
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
@@ -2527,7 +2670,7 @@ fn lower_nonhierarchical(
       legend_entries.extend(waterfall_legend(ui_language, appearance));
     }
     cx::SeriesLayout::BoxWhisker => {
-      lower_box_whisker_chart(items, plot, series, chart_space, appearance);
+      lower_box_whisker_chart(items, (plot, frame), series, chart_space, appearance);
       legend_entries.extend(series.iter().map(|series| {
         (
           series_legend_name(series, ui_language),
@@ -2600,7 +2743,7 @@ fn cartesian_plot(
       axis,
       appearance,
       top_inset: None,
-      use_excel_minimum_gutter: true,
+      gutter: CartesianGutter::ExcelMinimum,
       word_waterfall_axis_title_bands: None,
     },
   )
@@ -2625,7 +2768,7 @@ fn cartesian_plot_without_excel_label_floor(
       axis,
       appearance,
       top_inset: None,
-      use_excel_minimum_gutter: false,
+      gutter: CartesianGutter::Standard,
       word_waterfall_axis_title_bands: None,
     },
   )
@@ -2655,6 +2798,13 @@ fn word_waterfall_axis_title_band(
     + 6.5
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CartesianGutter {
+  Standard,
+  ExcelMinimum,
+  WordBoxWhisker,
+}
+
 struct CartesianPlotOptions<'a> {
   has_value_title: bool,
   has_category_title: bool,
@@ -2663,7 +2813,7 @@ struct CartesianPlotOptions<'a> {
   axis: Option<&'a cx::Axis>,
   appearance: &'a Appearance,
   top_inset: Option<f32>,
-  use_excel_minimum_gutter: bool,
+  gutter: CartesianGutter,
   word_waterfall_axis_title_bands: Option<WordWaterfallAxisTitleBands>,
 }
 
@@ -2676,7 +2826,7 @@ fn cartesian_plot_with_top_inset(plot: PlotRect, options: CartesianPlotOptions<'
     axis,
     appearance,
     top_inset,
-    use_excel_minimum_gutter,
+    gutter,
     word_waterfall_axis_title_bands,
   } = options;
   let style = &appearance.label_style;
@@ -2684,7 +2834,7 @@ fn cartesian_plot_with_top_inset(plot: PlotRect, options: CartesianPlotOptions<'
   // Office keeps a stable value-axis gutter even when every visible tick is
   // a single digit. The shaped "0.0" template is the lower bound exposed by
   // paretoLine.xlsx; wider labels continue to grow the gutter normally.
-  if appearance.host == ChartExHost::Excel && use_excel_minimum_gutter {
+  if appearance.host == ChartExHost::Excel && gutter == CartesianGutter::ExcelMinimum {
     widest_label = widest_label.max(TextMetrics::new().measure_text("0.0", style));
   }
   // Office's automatic ChartEx plot frame is expressed on its 0.05pt
@@ -2720,6 +2870,8 @@ fn cartesian_plot_with_top_inset(plot: PlotRect, options: CartesianPlotOptions<'
   });
   let right = if has_value_title || has_category_title {
     6.55
+  } else if gutter == CartesianGutter::WordBoxWhisker {
+    6.5
   } else {
     6.65
   };
@@ -2733,7 +2885,12 @@ fn cartesian_plot_with_top_inset(plot: PlotRect, options: CartesianPlotOptions<'
     || if has_value_title { 20.15 } else { 0.0 },
     |word| word.value_pt,
   );
-  let left = 12.05 + widest_label + title_gutter + wrapped_value_title_gutter;
+  let padding = if gutter == CartesianGutter::WordBoxWhisker {
+    12.0
+  } else {
+    12.05
+  };
+  let left = padding + widest_label + title_gutter + wrapped_value_title_gutter;
   PlotRect {
     x: plot.x + left,
     y: plot.y + top,
@@ -2743,6 +2900,14 @@ fn cartesian_plot_with_top_inset(plot: PlotRect, options: CartesianPlotOptions<'
 }
 
 fn widest_value_axis_label(scale: AxisScale, axis: Option<&cx::Axis>, style: &TextStyle) -> f32 {
+  measure_value_labels(scale, axis, |label| text_width(label, style))
+}
+
+fn measure_value_labels(
+  scale: AxisScale,
+  axis: Option<&cx::Axis>,
+  mut width: impl FnMut(&str) -> f32,
+) -> f32 {
   let format = axis
     .and_then(|axis| axis.number_format.as_ref())
     .map(|format| format.format_code.as_str());
@@ -2750,10 +2915,7 @@ fn widest_value_axis_label(scale: AxisScale, axis: Option<&cx::Axis>, style: &Te
   let mut value = scale.minimum;
   let mut guard = 0;
   while value <= scale.maximum + scale.major * 0.001 && guard < 100 {
-    widest_label = widest_label.max(text_width(
-      &format_chart_number(value / scale.divisor, format),
-      style,
-    ));
+    widest_label = widest_label.max(width(&format_chart_number(value / scale.divisor, format)));
     value += scale.major;
     guard += 1;
   }
@@ -2801,10 +2963,14 @@ fn snap_office_chart_edge(value: f32) -> f32 {
 }
 
 fn snap_office_chart_rect(rect: PlotRect) -> PlotRect {
-  let left = snap_office_chart_edge(rect.x);
-  let top = snap_office_chart_edge(rect.y);
-  let right = snap_office_chart_edge(rect.x + rect.width);
-  let bottom = snap_office_chart_edge(rect.y + rect.height);
+  snap_chart_rect_edges(rect, snap_office_chart_edge)
+}
+
+fn snap_chart_rect_edges(rect: PlotRect, snap: impl Fn(f32) -> f32) -> PlotRect {
+  let left = snap(rect.x);
+  let top = snap(rect.y);
+  let right = snap(rect.x + rect.width);
+  let bottom = snap(rect.y + rect.height);
   PlotRect {
     x: left,
     y: top,
@@ -2813,15 +2979,64 @@ fn snap_office_chart_rect(rect: PlotRect) -> PlotRect {
   }
 }
 
-fn worksheet_chart_reserves_title_band(title: Option<&cx::ChartTitle>) -> bool {
+fn chart_reserves_top_title_band(title: Option<&cx::ChartTitle>) -> bool {
   title.is_some_and(|title| {
     title.pos.unwrap_or(cx::SidePos::T) == cx::SidePos::T
       && !title.overlay.is_some_and(|overlay| overlay.as_bool())
   })
 }
 
+fn worksheet_cartesian_title_band(chart: &cx::ChartSpace, appearance: &Appearance) -> f32 {
+  if !chart_reserves_top_title_band(chart.chart.chart_title.as_deref()) {
+    return 0.0;
+  }
+  let line = TextMetrics::new()
+    .vertical_metrics_for_text("Mg", &appearance.title_style)
+    .line_height_pt();
+  line + 3.6 + OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT
+}
+
+const WORKSHEET_PLOT_INSET: f32 = 6.6;
+const WORKSHEET_TEXT_INSET: f32 = 5.22;
+const CHART_TICK_GAP: f32 = 6.6;
+const WORKSHEET_TICK_GUTTER: f32 =
+  WORKSHEET_TEXT_INSET + CHART_TICK_GAP + OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT;
+
+fn push_measured_tick(
+  items: &mut Vec<PageItem>,
+  (axis, baseline): (f32, f32),
+  label: String,
+  style: &TextStyle,
+  metrics: &mut TextMetrics,
+) {
+  let x = axis - CHART_TICK_GAP - metrics.measure_text(&label, style);
+  push_text_at_baseline(items, (x, baseline), label, style, metrics);
+}
+
+// Histogram and box plots reserve the axis pen and the category caption
+// before checking whether the value captions fit the resulting pitch.
+fn worksheet_statistical_plot_edges(
+  frame: PlotRect,
+  title_band: f32,
+  font_delta: f32,
+  axis_pen: bool,
+) -> (f32, f32) {
+  let (axis_pen_top, axis_pen_bottom) = if axis_pen { (0.24, 0.66) } else { (0.0, 0.0) };
+  (
+    frame.y + 10.08 + title_band + 0.60 * font_delta + axis_pen_top,
+    frame.y + frame.height - 21.12 - 1.25 * font_delta - axis_pen_bottom,
+  )
+}
+
+fn value_labels_fit(height: f32, font: f32, scale: AxisScale) -> bool {
+  // The measured minimum pitch is 1.18 em before the printer rounds the
+  // plot edges. A partial last interval still takes space in the scale.
+  let intervals = (scale.maximum - scale.minimum) / scale.major;
+  height >= intervals as f32 * font * 1.18
+}
+
 fn worksheet_chart_title_band(title: Option<&cx::ChartTitle>, size: f32) -> f32 {
-  if worksheet_chart_reserves_title_band(title) {
+  if chart_reserves_top_title_band(title) {
     size * 1.49
   } else {
     0.0
@@ -2998,6 +3213,19 @@ fn axis_scale_with_profile(
   }
 }
 
+// MS-ODRAWXML expresses the gap as a ratio of the category width.
+// Each series layout supplies its own automatic value and limits.
+fn category_gap_width(axis: Option<&cx::Axis>) -> Option<f64> {
+  let cx::AxisChoice::CategoryAxisScaling(scaling) = axis?.axis_choice.as_ref()? else {
+    return None;
+  };
+  scaling
+    .gap_width
+    .as_deref()
+    .and_then(parse_axis_number)
+    .filter(|value| value.is_finite())
+}
+
 fn parse_axis_number(value: &str) -> Option<f64> {
   (!value.eq_ignore_ascii_case("auto"))
     .then(|| value.parse::<f64>().ok())
@@ -3063,6 +3291,9 @@ fn axis_unit_divisor(unit: cx::AxisUnit) -> f64 {
 enum AxisPaintPass {
   BackgroundGrid,
   Foreground,
+  PresentationBox,
+  WorksheetBox { value_captions: bool },
+  WorksheetWaterfall,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3170,7 +3401,22 @@ fn lower_axes(
       (data_plot.x, data_plot.y + data_plot.height),
       &appearance.axis_stroke,
     );
-    let show_ticks = value_axis.is_none_or(|axis| axis.tick_labels.is_some());
+    let show_ticks = value_axis.is_none_or(|axis| axis.tick_labels.is_some())
+      && !matches!(
+        pass,
+        AxisPaintPass::WorksheetBox {
+          value_captions: false
+        }
+      );
+    let mut tick_metrics = matches!(
+      pass,
+      AxisPaintPass::PresentationBox
+        | AxisPaintPass::WorksheetWaterfall
+        | AxisPaintPass::WorksheetBox {
+          value_captions: true
+        }
+    )
+    .then(TextMetrics::new);
     let format = value_axis
       .and_then(|axis| axis.number_format.as_ref())
       .map(|format| format.format_code.as_str());
@@ -3180,30 +3426,50 @@ fn lower_axes(
       let y = scale.y(data_plot, value);
       if show_ticks {
         let label = format_chart_number(value / scale.divisor, format);
-        // Excel's ChartEx value-label baseline is one fixed-output cell above
-        // the generic host position. The compact two-axis-title profile uses
-        // three cells after its plot-height quantization. Besides matching
-        // the painted glyphs, this keeps chart ticks and unrelated worksheet
-        // cells on the same distinct PDF text lines as Office.
-        let titled_axis_profile = value_axis.is_some_and(|axis| axis.axis_title.is_some())
-          && category_axis.is_some_and(|axis| axis.axis_title.is_some());
-        let host_baseline_offset = if appearance.host == ChartExHost::Excel {
-          -OFFICE_FIXED_CHART_EDGE_GRID_PT * if titled_axis_profile { 3.0 } else { 1.0 }
+        if let Some(metrics) = &mut tick_metrics {
+          let style = &appearance.label_style;
+          push_measured_tick(
+            items,
+            (
+              data_plot.x,
+              y + style.font_size_pt / 3.0 + OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT,
+            ),
+            label,
+            style,
+            metrics,
+          );
         } else {
-          0.0
-        };
-        push_right_aligned_text(
-          items,
-          data_plot.x - 6.25,
-          y - appearance.label_style.font_size_pt * 0.55 + host_baseline_offset,
-          label,
-          appearance.label_style.clone(),
-        );
+          // Excel's ChartEx value-label baseline is one fixed-output cell above
+          // the generic host position. The compact two-axis-title profile uses
+          // three cells after its plot-height quantization. Besides matching
+          // the painted glyphs, this keeps chart ticks and unrelated worksheet
+          // cells on the same distinct PDF text lines as Office.
+          let titled_axis_profile = value_axis.is_some_and(|axis| axis.axis_title.is_some())
+            && category_axis.is_some_and(|axis| axis.axis_title.is_some());
+          let host_baseline_offset =
+            if appearance.host == ChartExHost::Excel && is_pareto_chart_space(chart_space) {
+              // Both Pareto axes use the same tick baseline.
+              0.0
+            } else if appearance.host == ChartExHost::Excel {
+              -OFFICE_FIXED_CHART_EDGE_GRID_PT * if titled_axis_profile { 3.0 } else { 1.0 }
+            } else {
+              0.0
+            };
+          push_right_aligned_text(
+            items,
+            data_plot.x - 6.25,
+            y - appearance.label_style.font_size_pt * 0.55 + host_baseline_offset,
+            label,
+            appearance.label_style.clone(),
+          );
+        }
       }
       value += scale.major;
       guard += 1;
     }
-    if let Some(title) = axis_title(value_axis_title, ui_language) {
+    if pass != AxisPaintPass::WorksheetWaterfall
+      && let Some(title) = axis_title(value_axis_title, ui_language)
+    {
       let mut style = appearance.axis_title_style.clone();
       style.rotation_deg = -90.0;
       let (offset_x, offset_y) = axis_title_offset_points(value_axis_title);
@@ -3266,6 +3532,17 @@ fn lower_axes(
       (data_plot.x + data_plot.width, category_y),
       &appearance.axis_stroke,
     );
+    if pass == AxisPaintPass::WorksheetWaterfall {
+      worksheet_waterfall::category_labels(
+        items,
+        data_plot,
+        categories,
+        category_axis,
+        appearance,
+        ui_language,
+      );
+      return;
+    }
     if category_axis.is_none_or(|axis| axis.tick_labels.is_some()) && !categories.is_empty() {
       let slot = data_plot.width / categories.len() as f32;
       for (index, category) in categories.iter().enumerate() {
@@ -3397,6 +3674,7 @@ fn lower_waterfall_chart(
     .flatten()
     .flat_map(|bar| [bar.start, bar.end])
     .collect::<Vec<_>>();
+  let worksheet = appearance.host == ChartExHost::Excel;
   let mut scale = axis_scale(extents.iter().copied(), value_axis(chart_space));
   let explicit_scaling = value_axis(chart_space).and_then(|axis| match axis.axis_choice.as_ref() {
     Some(cx::AxisChoice::ValueAxisScaling(scaling)) => Some(scaling.as_ref()),
@@ -3415,17 +3693,22 @@ fn lower_waterfall_chart(
     scale.minimum = (source_minimum / major).floor() * major;
     scale.maximum = (source_maximum / major).ceil() * major;
     scale.major = major;
-    if series
-      .source
-      .data_labels
-      .as_deref()
-      .is_some_and(|labels| labels.pos == Some(cx::DataLabelPos::OutEnd))
+    // Excel leaves headroom at an exact upper tick even when the
+    // data-label collection is removed. Explicit axis limits win above.
+    if (worksheet || has_out_end_labels(series))
       && (scale.maximum - source_maximum).abs() < major * 0.05
     {
       scale.maximum += major;
     }
   }
-  let data_plot = if appearance.host == ChartExHost::Word {
+  let category_crossing = if worksheet {
+    CategoryAxisCrossing::Minimum
+  } else {
+    CategoryAxisCrossing::Zero
+  };
+  let data_plot = if worksheet {
+    worksheet_waterfall::plot(items, plot, scale, chart_space, appearance, ui_language)
+  } else if appearance.host == ChartExHost::Word {
     // Native presence/face/size opposites separate the two title bands from
     // the physical6pt upper clearance. Resolve each title's actual text so
     // its Latin and East Asian font cells follow the same styles as paint.
@@ -3460,7 +3743,7 @@ fn lower_waterfall_chart(
         axis: value_axis(chart_space),
         appearance,
         top_inset: Some(6.0),
-        use_excel_minimum_gutter: false,
+        gutter: CartesianGutter::Standard,
         word_waterfall_axis_title_bands: Some(bands),
       },
     )
@@ -3485,20 +3768,16 @@ fn lower_waterfall_chart(
     AxisPaintOptions {
       ui_language,
       pass: AxisPaintPass::BackgroundGrid,
-      category_crossing: CategoryAxisCrossing::Zero,
+      category_crossing,
     },
   );
   let count = bars.len().max(1);
-  let gap = category_axis(chart_space)
-    .and_then(|axis| match axis.axis_choice.as_ref() {
-      Some(cx::AxisChoice::CategoryAxisScaling(scaling)) => scaling.gap_width.as_deref(),
-      _ => None,
-    })
-    .and_then(|value| value.parse::<f32>().ok())
+  let gap = category_gap_width(category_axis(chart_space))
+    .map(|ratio| ratio as f32)
     .unwrap_or(0.5)
     .clamp(0.0, 5.0);
   let slot = data_plot.width / count as f32;
-  let width = slot / (1.0 + gap).max(1.05);
+  let width = slot / (1.0 + gap);
   // Office fixes the category band centers independently from the stroked
   // axis edge. Across the complete band this is a 0.02pt leading offset at
   // the stock DOCX chart size; retaining it keeps both the first and last
@@ -3510,10 +3789,38 @@ fn lower_waterfall_chart(
       -0.02
     };
   let point_bounds = |index: usize| {
+    if worksheet {
+      return (
+        data_plot.x + slot * (index as f32 + 0.5) - width * 0.5,
+        width,
+      );
+    }
     let center = snap_office_chart_center(point_band_x + slot * (index as f32 + 0.5));
     let left = snap_office_chart_edge(center - width * 0.5);
     let right = snap_office_chart_edge(center + width * 0.5);
     (left, (right - left).max(0.12))
+  };
+  // Excel snaps the value to the near edge of the printer dot.
+  // Other hosts use the stroke center nearest to the value.
+  let point_y = |value| {
+    if worksheet {
+      worksheet_waterfall::point_y(scale, data_plot, value)
+    } else {
+      scale.y(data_plot, value)
+    }
+  };
+  let bar_bounds = |x, width, y1: f32, y2: f32| {
+    let bounds = PlotRect {
+      x,
+      width,
+      y: y1.min(y2),
+      height: (y2 - y1).abs().max(0.75),
+    };
+    if worksheet {
+      worksheet_waterfall::fill_bounds(bounds)
+    } else {
+      bounds
+    }
   };
   let effect_clip = {
     // Office retains a small guard around the plot when clipping rasterized
@@ -3548,8 +3855,8 @@ fn lower_waterfall_chart(
       .map(|(index, bar)| {
         let bar = bar.as_ref()?;
         let (x, width) = point_bounds(index);
-        let start = scale.y(data_plot, bar.start);
-        let end = scale.y(data_plot, bar.end);
+        let start = point_y(bar.start);
+        let end = point_y(bar.end);
         let role = if bar.subtotal {
           WaterfallColorRole::Total
         } else if bar.value < 0.0 {
@@ -3564,12 +3871,7 @@ fn lower_waterfall_chart(
           waterfall_role_color(appearance, role),
         );
         Some(WaterfallPointPaint {
-          bounds: PlotRect {
-            x,
-            y: start.min(end),
-            width,
-            height: (end - start).abs().max(0.75),
-          },
+          bounds: bar_bounds(x, width, start, end),
           color,
           role,
         })
@@ -3577,7 +3879,7 @@ fn lower_waterfall_chart(
       .collect::<Vec<_>>()
   });
   let mut painted_until = 0;
-  let mut word_label_metrics = (appearance.host == ChartExHost::Word
+  let mut label_metrics = (appearance.host == ChartExHost::Word
     && series.source.data_labels.is_some())
   .then(TextMetrics::new);
   for (index, bar) in bars.iter().enumerate() {
@@ -3585,8 +3887,8 @@ fn lower_waterfall_chart(
       continue;
     };
     let (x, point_width) = point_bounds(index);
-    let y1 = scale.y(data_plot, bar.start);
-    let y2 = scale.y(data_plot, bar.end);
+    let y1 = point_y(bar.start);
+    let y2 = point_y(bar.end);
     let color = point_paints
       .as_ref()
       .and_then(|points| points[index].map(|point| point.color))
@@ -3619,20 +3921,15 @@ fn lower_waterfall_chart(
     } else {
       push_data_point_rect(
         items,
-        PlotRect {
-          x,
-          y: y1.min(y2),
-          width: point_width,
-          height: (y2 - y1).abs().max(0.75),
-        },
+        bar_bounds(x, point_width, y1, y2),
         color,
         appearance,
         Some(effect_clip),
-        None,
+        appearance.data_point_stroke(color),
       );
     }
-    if connectors && index + 1 < bars.len() && bars[index + 1].is_some() {
-      let y = scale.y(data_plot, bar.end);
+    if connectors && gap > 0.0 && index + 1 < bars.len() && bars[index + 1].is_some() {
+      let y = point_y(bar.end);
       let (next_x, _) = point_bounds(index + 1);
       push_line(
         items,
@@ -3646,6 +3943,18 @@ fn lower_waterfall_chart(
     }
     if let Some(label) = data_label_text(series, index, bar.value) {
       let position = data_label_position(series, index);
+      if worksheet && position == cx::DataLabelPos::OutEnd {
+        worksheet_waterfall::outside_label(
+          items,
+          (scale, data_plot),
+          bar,
+          x + point_width * 0.5,
+          label,
+          &appearance.data_label_style,
+          label_metrics.get_or_insert_with(TextMetrics::new),
+        );
+        continue;
+      }
       let mut label_y = match position {
         cx::DataLabelPos::InEnd => {
           if bar.end >= bar.start {
@@ -3669,26 +3978,7 @@ fn lower_waterfall_chart(
           }
         }
       };
-      if appearance.host == ChartExHost::Excel {
-        // Excel places waterfall labels on the same fixed-output lattice as
-        // its worksheet text. A chart with both automatic axis-title bands
-        // uses three additional grid cells of lift after those bands compact
-        // the data plot; the untitled profile remains unchanged.
-        let optical_lift_cells = if value_title && category_title {
-          5.5
-        } else {
-          2.5
-        };
-        label_y -= OFFICE_FIXED_CHART_EDGE_GRID_PT * optical_lift_cells;
-        if position == cx::DataLabelPos::OutEnd {
-          // An out-end label below a negative bar is pulled back into the
-          // plot when its line box would collide with the category labels.
-          // Office leaves a 0.35pt optical overshoot below the axis edge.
-          label_y = label_y
-            .min(data_plot.y + data_plot.height - appearance.data_label_style.font_size_pt - 0.35);
-        }
-      }
-      if let Some(metrics) = word_label_metrics.as_mut() {
+      if !worksheet && let Some(metrics) = label_metrics.as_mut() {
         let placement = WaterfallLabelPlacement {
           bounds: PlotRect {
             x,
@@ -3728,8 +4018,12 @@ fn lower_waterfall_chart(
     appearance,
     AxisPaintOptions {
       ui_language,
-      pass: AxisPaintPass::Foreground,
-      category_crossing: CategoryAxisCrossing::Zero,
+      pass: if worksheet {
+        AxisPaintPass::WorksheetWaterfall
+      } else {
+        AxisPaintPass::Foreground
+      },
+      category_crossing,
     },
   );
 }
@@ -3842,7 +4136,7 @@ fn series_color_override(
     .unwrap_or(fallback)
 }
 
-fn series_stroke_override(
+fn series_point_stroke(
   series: &SeriesModel<'_>,
   index: usize,
   appearance: &Appearance,
@@ -3858,19 +4152,15 @@ fn series_stroke_override(
     .into_iter()
     .flatten()
   {
-    if shape.outline.is_some() {
-      return resolve_cx_outline(shape, appearance.theme, Some(placeholder)).map(|color| {
-        let width = shape
-          .outline
-          .as_deref()
-          .and_then(|outline| outline.width)
-          .map(|width| crate::units::emu_to_points(i64::from(width)))
-          // A direct ChartEx data-point line without `w` uses Office's
-          // 2.25pt chart-series default. This is distinct from the 0.75pt
-          // default used by ordinary DrawingML shape outlines.
-          .unwrap_or(2.25);
-        (color, width)
-      });
+    if let Some(outline) = shape.outline.as_deref() {
+      // A direct line defaults to 2.25 pt. An explicit zero or noFill
+      // suppresses the style pen. PDF would paint a zero width as a hairline.
+      let color = resolve_outline(outline, appearance.theme, Some(placeholder))?;
+      let width = outline
+        .width
+        .map(|w| crate::units::emu_to_points(i64::from(w)))
+        .unwrap_or(2.25);
+      return (width > 0.0).then_some((color, width));
     }
   }
   appearance.data_point_stroke(placeholder)
@@ -4090,63 +4380,75 @@ fn lower_funnel(
       }
     })
     .collect::<Vec<_>>();
-  let widest_category = if show_tick_labels {
-    {
-      categories
-        .iter()
-        .map(|category| text_width(category, &appearance.label_style))
-        .fold(0.0_f32, f32::max)
-    }
-  } else {
-    0.0
-  };
-  let left = if show_tick_labels {
-    widest_category + 12.05
+  let worksheet = appearance.host == ChartExHost::Excel;
+  let mut metrics = TextMetrics::new();
+  let side = if worksheet {
+    WORKSHEET_PLOT_INSET
   } else {
     6.65
   };
-  let right = 6.65;
-  let top = 0.0;
-  let bottom = 0.0;
+  let left = if !show_tick_labels {
+    side
+  } else {
+    let widest = categories
+      .iter()
+      .map(|category| {
+        if worksheet {
+          metrics.measure_text(category, &appearance.label_style)
+        } else {
+          text_width(category, &appearance.label_style)
+        }
+      })
+      .fold(0.0_f32, f32::max);
+    if worksheet {
+      // Reserve the padded line width, then align the printed glyphs
+      // themselves to the tick gap. Long scientific captions expose both.
+      WORKSHEET_TEXT_INSET + CHART_TICK_GAP + widest * 1.01
+    } else {
+      widest + 12.05
+    }
+  };
   let data_plot = PlotRect {
     x: plot.x + left,
-    y: plot.y + top,
-    width: (plot.width - left - right).max(1.0),
-    height: (plot.height - top - bottom).max(1.0),
+    width: (plot.width - left - side).max(1.0),
+    ..plot
   };
-  let gap_width = axis
-    .and_then(|axis| match axis.axis_choice.as_ref() {
-      Some(cx::AxisChoice::CategoryAxisScaling(scaling)) => scaling
-        .gap_width
-        .as_deref()
-        .and_then(parse_axis_number)
-        .map(|value| value.max(0.0) as f32),
-      _ => None,
-    })
+  let data_plot = if worksheet {
+    snap_office_chart_rect(data_plot)
+  } else {
+    data_plot
+  };
+  let gap_width = category_gap_width(axis)
+    .map(|value| value.max(0.0) as f32)
     // Excel's automatic category gap is 150% when ChartEx omits a value.
     .unwrap_or(1.5);
   let category_slot = data_plot.height / count as f32;
   // [MS-ODRAWXML] defines gapWidth as gap width / category width. The
   // category slot therefore consists of one bar plus that ratio of gap.
   let bar_height = category_slot / (1.0 + gap_width);
+  let row_center = |index: usize| data_plot.y + category_slot * (index as f32 + 0.5);
   for (index, value) in values.iter().copied().enumerate() {
     let width = data_plot.width * (value / maximum) as f32;
     let x = data_plot.x + (data_plot.width - width) * 0.5;
-    let y = data_plot.y + category_slot * index as f32 + (category_slot - bar_height) * 0.5;
+    let y = row_center(index) - bar_height * 0.5;
     let color = series_color_override(series, index, appearance, base_color);
-    push_data_point_rect(
-      items,
-      PlotRect {
-        x,
-        y,
-        width,
-        height: bar_height,
-      },
-      color,
-      appearance,
-      None,
-      series_stroke_override(series, index, appearance, color),
-    );
+    let stroke = series_point_stroke(series, index, appearance, color);
+    let bounds = PlotRect {
+      x,
+      y,
+      width,
+      height: bar_height,
+    };
+    // The pen runs down the middle of a printer dot. Plain fills stop
+    // at the dot boundary. Keep the unsnapped row for text and fitting.
+    let paint = if !worksheet || width == 0.0 {
+      bounds
+    } else if stroke.is_some() {
+      snap_office_chart_rect(bounds)
+    } else {
+      snap_chart_rect_edges(bounds, crate::units::quantize_points_to_office_print_grid)
+    };
+    push_data_point_rect(items, paint, color, appearance, None, stroke);
     if let Some(label) = data_label_text(series, index, value) {
       let mut label_style = appearance.data_label_style.clone();
       if !data_label_has_explicit_text_properties(series, index)
@@ -4162,17 +4464,23 @@ fn lower_funnel(
         label_style.color = color;
         label_style.color_is_automatic = false;
       }
-      push_centered_text(
-        items,
-        PlotRect {
-          x,
-          y,
-          width,
-          height: bar_height,
-        },
-        label,
-        label_style,
-      );
+      if worksheet {
+        // Excel fits the padded font line before rounding the painted edges.
+        // For 9 pt Calibri the transition lies between 11.07 and 11.11 pt.
+        let line = metrics
+          .vertical_metrics_for_text(&label, &label_style)
+          .line_height_pt();
+        let label_width = metrics.measure_text(&label, &label_style);
+        if bar_height >= line * 1.01 && width >= label_width {
+          let anchor = (
+            x + (width - label_width) * 0.5,
+            row_center(index) + label_style.font_size_pt / 3.0,
+          );
+          push_text_at_baseline(items, anchor, label, &label_style, &mut metrics);
+        }
+      } else {
+        push_centered_text(items, bounds, label, label_style);
+      }
     }
   }
 
@@ -4194,6 +4502,11 @@ fn lower_funnel(
         };
         for boundary in 0..=count {
           let y = data_plot.y + category_slot * boundary as f32;
+          let y = if worksheet {
+            snap_office_chart_edge(y)
+          } else {
+            y
+          };
           push_chart_axis_line(
             items,
             (data_plot.x - outside, y),
@@ -4205,14 +4518,19 @@ fn lower_funnel(
     }
     if show_tick_labels {
       for (index, category) in categories.into_iter().enumerate() {
-        push_right_aligned_text(
-          items,
-          data_plot.x - 6.5,
-          data_plot.y + category_slot * (index as f32 + 0.5)
-            - appearance.label_style.font_size_pt * 0.60,
-          category,
-          appearance.label_style.clone(),
-        );
+        let style = &appearance.label_style;
+        if worksheet {
+          let axis = (data_plot.x, row_center(index) + style.font_size_pt / 3.0);
+          push_measured_tick(items, axis, category, style, &mut metrics);
+        } else {
+          push_right_aligned_text(
+            items,
+            data_plot.x - 6.5,
+            row_center(index) - style.font_size_pt * 0.60,
+            category,
+            style.clone(),
+          );
+        }
       }
     }
   }
@@ -4269,12 +4587,8 @@ fn lower_clustered_columns(
     },
   );
   let slot = data_plot.width / count as f32;
-  let gap = category_axis(chart_space)
-    .and_then(|axis| match axis.axis_choice.as_ref() {
-      Some(cx::AxisChoice::CategoryAxisScaling(scaling)) => scaling.gap_width.as_deref(),
-      _ => None,
-    })
-    .and_then(|value| value.parse::<f32>().ok())
+  let gap = category_gap_width(category_axis(chart_space))
+    .map(|ratio| ratio as f32)
     .unwrap_or(0.5)
     .max(0.0);
   // [MS-ODRAWXML] defines gapWidth as gap width / category width.
@@ -4421,9 +4735,107 @@ fn interpolate_rank(values: &[f64], rank: f64) -> f64 {
   }
 }
 
+struct BoxWhiskerGroup {
+  step: f32,
+  width: f32,
+  host: ChartExHost,
+  origin: f32,
+}
+
+impl BoxWhiskerGroup {
+  fn new(width: f32, count: usize, host: ChartExHost, origin: f32) -> Self {
+    let n = count.max(1) as f32;
+    // All three hosts reserve spacing before sizing the boxes. The
+    // first box starts at the group edge even with multiple series.
+    let gap = if count > 1 { 0.05 } else { 0.0 };
+    let unit = width / (n + gap * (n - 1.0));
+    let (step, width) = (unit * (1.0 + gap), unit * (1.0 - gap));
+    Self {
+      step,
+      width,
+      host,
+      origin,
+    }
+  }
+
+  fn center_and_width(&self, start: f32, index: usize) -> (f32, f32) {
+    let origin = self.origin;
+    // Align edges independently. Word uses the frame as the origin.
+    // PowerPoint applies the same pixel phase relative to the value axis.
+    let px = crate::units::POINTS_PER_CSS_PIXEL;
+    let edge = |x: f32| {
+      if self.host == ChartExHost::Excel {
+        // The worksheet uses half-pixel slots relative to the plot edge.
+        let unit = px * 0.5;
+        origin + ((x - origin) / unit).floor() * unit
+      } else {
+        origin + (((x - origin) / px).round() - 0.5) * px
+      }
+    };
+    let x = start + self.step * index as f32;
+    let left = edge(x);
+    let right = edge(x + self.width);
+    if right <= left {
+      return (x + self.width * 0.5, self.width);
+    }
+    let left = snap_office_chart_edge(left);
+    let right = snap_office_chart_edge(right);
+    ((left + right) * 0.5, right - left)
+  }
+}
+
+const PRESENTATION_CHART_INSET: f32 = 5.4;
+
+fn presentation_bands(chart: &cx::ChartSpace, host: ChartExHost) -> bool {
+  let title = chart.chart.chart_title.as_deref();
+  host == ChartExHost::PowerPoint
+    && chart.chart.legend.is_none()
+    && (title.is_none() || chart_reserves_top_title_band(title))
+}
+
+fn presentation_box_axes(chart: &cx::ChartSpace, host: ChartExHost) -> bool {
+  presentation_bands(chart, host)
+    && chart
+      .chart
+      .plot_area
+      .plot_area_region
+      .series
+      .first()
+      .is_some_and(|s| s.layout_id == cx::SeriesLayout::BoxWhisker)
+    && [value_axis(chart), category_axis(chart)]
+      .into_iter()
+      .flatten()
+      .all(|axis| axis.axis_title.is_none())
+}
+
+// Office reserves one text row with 1% leading, independently of
+// frame height. The top tick occupies half a row, the caption a full row.
+fn chart_label_height(style: &TextStyle) -> f32 {
+  style.font_size_pt * 1.2 * 1.01
+}
+
+fn presentation_box_plot(
+  plot: PlotRect,
+  scale: AxisScale,
+  axis: Option<&cx::Axis>,
+  style: &TextStyle,
+) -> PlotRect {
+  let mut metrics = TextMetrics::new();
+  let widest = measure_value_labels(scale, axis, |s| metrics.measure_text(s, style));
+  let left = PRESENTATION_CHART_INSET + CHART_TICK_GAP + widest * 1.01;
+  let inset = CHART_TICK_GAP - OFFICE_FIXED_CHART_EDGE_GRID_PHASE_PT;
+  let line = chart_label_height(style);
+  PlotRect {
+    x: plot.x + left,
+    y: plot.y + line * 0.5,
+    width: (plot.width - left - inset).max(1.0),
+    height: (plot.height - inset - 1.5 * line).max(1.0),
+  }
+}
+
 fn lower_box_whisker_chart(
   items: &mut Vec<PageItem>,
-  plot: PlotRect,
+  (plot, frame): (PlotRect, PlotRect),
   series: &[SeriesModel<'_>],
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
@@ -4457,34 +4869,91 @@ fn lower_box_whisker_chart(
       .flat_map(|series| series.values.iter().copied().flatten()),
     value_axis(chart_space),
   );
-  // Each host owns the residual inset below its independently sized automatic
-  // title band; the lower category edge remains fixed.
-  let top_inset = match appearance.host {
-    ChartExHost::PowerPoint => 8.95,
-    // Excel keeps the lower category edge fixed but reserves one additional
-    // half-line above the ten-increment box-whisker scale. boxWhisker.xlsx
-    // exposes this as a 124.3pt 0..10 grid instead of the generic 129.6pt
-    // Cartesian grid.
-    ChartExHost::Excel => 11.40,
-    // Word title/legend-free and216/252/288pt controls isolate the same
-    // physical6pt top clearance as waterfall, independently of the fonts.
-    ChartExHost::Word if !value_title && !category_title => 6.0,
-    ChartExHost::Word => 7.5,
+  let (data_plot, foreground) = if presentation_box_axes(chart_space, appearance.host) {
+    (
+      presentation_box_plot(
+        plot,
+        scale,
+        value_axis(chart_space),
+        &appearance.label_style,
+      ),
+      AxisPaintPass::PresentationBox,
+    )
+  } else if appearance.host == ChartExHost::Excel
+    && chart_space.chart.legend.is_none()
+    && !value_title
+    && !category_title
+    && chart_space
+      .chart
+      .chart_title
+      .as_deref()
+      .is_none_or(|title| title.pos.unwrap_or(cx::SidePos::T) == cx::SidePos::T)
+  {
+    let font = appearance.label_style.font_size_pt;
+    let band = worksheet_cartesian_title_band(chart_space, appearance);
+    let (mut top, bottom) = worksheet_statistical_plot_edges(
+      frame,
+      band,
+      font - 8.0,
+      appearance.axis_stroke.width.0 > 0.0,
+    );
+    // The first grid stroke clears the title by one printer dot. With no
+    // title the plot starts directly at the statistical chart inset.
+    if band > 0.0 {
+      top += OFFICE_FIXED_CHART_EDGE_GRID_PT;
+    }
+    let axis = value_axis(chart_space);
+    let value_captions = axis
+      .is_none_or(|a| a.tick_labels.is_some() && !a.hidden.is_some_and(|hidden| hidden.as_bool()))
+      && value_labels_fit(bottom - top, font, scale);
+    let width = if value_captions {
+      widest_value_axis_label(scale, axis, &appearance.label_style)
+    } else {
+      // Keep the scale and its grid. Only the captions and their
+      // half-line of headroom disappear at a tight tick pitch.
+      top -= font * 0.5;
+      0.0
+    };
+    let left = frame.x + WORKSHEET_TICK_GUTTER + width;
+    (
+      snap_office_chart_rect(PlotRect {
+        x: left,
+        y: top,
+        width: frame.x + frame.width - WORKSHEET_PLOT_INSET - left,
+        height: bottom - top,
+      }),
+      AxisPaintPass::WorksheetBox { value_captions },
+    )
+  } else {
+    // Each host owns the residual inset below its independently sized automatic
+    // title band; the lower category edge remains fixed.
+    let top_inset = match appearance.host {
+      ChartExHost::PowerPoint => 8.95,
+      ChartExHost::Excel => 11.40,
+      // Word uses the same 6pt clearance as waterfall without axis titles.
+      ChartExHost::Word if !value_title && !category_title => 6.0,
+      ChartExHost::Word => 7.5,
+    };
+    let plot = cartesian_plot_with_top_inset(
+      plot,
+      CartesianPlotOptions {
+        has_value_title: value_title,
+        has_category_title: category_title,
+        has_out_end_labels: series.iter().any(has_out_end_labels),
+        scale,
+        axis: value_axis(chart_space),
+        appearance,
+        top_inset: Some(top_inset),
+        gutter: if appearance.host == ChartExHost::Word {
+          CartesianGutter::WordBoxWhisker
+        } else {
+          CartesianGutter::Standard
+        },
+        word_waterfall_axis_title_bands: None,
+      },
+    );
+    (plot, AxisPaintPass::Foreground)
   };
-  let data_plot = cartesian_plot_with_top_inset(
-    plot,
-    CartesianPlotOptions {
-      has_value_title: value_title,
-      has_category_title: category_title,
-      has_out_end_labels: series.iter().any(has_out_end_labels),
-      scale,
-      axis: value_axis(chart_space),
-      appearance,
-      top_inset: Some(top_inset),
-      use_excel_minimum_gutter: false,
-      word_waterfall_axis_title_bands: None,
-    },
-  );
   lower_axes(
     items,
     data_plot,
@@ -4500,26 +4969,28 @@ fn lower_box_whisker_chart(
   );
 
   let category_slot = data_plot.width / categories.len() as f32;
-  let gap_width = category_axis(chart_space)
-    .and_then(|axis| match axis.axis_choice.as_ref() {
-      Some(cx::AxisChoice::CategoryAxisScaling(scaling)) => scaling.gap_width.as_deref(),
-      _ => None,
-    })
-    .and_then(|value| value.parse::<f32>().ok())
+  let gap_width = category_gap_width(category_axis(chart_space))
+    .map(|ratio| ratio as f32)
     .filter(|value| value.is_finite() && *value >= 0.0)
     .unwrap_or(1.0);
   // [MS-ODRAWXML] defines this value as gap width divided by category
   // width. The category slot therefore consists of one data-point group plus
   // that ratio of empty space.
   let group_width = category_slot / (1.0 + gap_width);
-  let series_slot = group_width / series.len().max(1) as f32;
-  // Multiple statistical series retain a small intra-group separation. A
-  // single series owns the complete category width; otherwise the very small
-  // 0.06 gap in the Office counterexample remains visibly too narrow.
-  let box_width = series_slot * if series.len() > 1 { 0.90 } else { 1.0 };
+  let group = BoxWhiskerGroup::new(
+    group_width,
+    series.len(),
+    appearance.host,
+    if appearance.host == ChartExHost::Word {
+      plot.x
+    } else {
+      data_plot.x
+    },
+  );
   let mut means_by_series = vec![Vec::<(f32, f32)>::new(); series.len()];
 
   for (category_index, category) in categories.iter().enumerate() {
+    let start = data_plot.x + category_slot * (category_index as f32 + 0.5) - group_width * 0.5;
     for (series_index, series) in series.iter().enumerate() {
       let values = if has_explicit_categories {
         (0..series.count())
@@ -4551,8 +5022,7 @@ fn lower_box_whisker_chart(
       let show_outliers = visibility
         .and_then(|visibility| visibility.outliers)
         .is_none_or(|value| value.as_bool());
-      let x = data_plot.x + category_slot * (category_index as f32 + 0.5) - group_width * 0.5
-        + series_slot * (series_index as f32 + 0.5);
+      let (x, box_width) = group.center_and_width(start, series_index);
       let color = series_color_override(
         series,
         category_index,
@@ -4701,7 +5171,7 @@ fn lower_box_whisker_chart(
     appearance,
     AxisPaintOptions {
       ui_language: None,
-      pass: AxisPaintPass::Foreground,
+      pass: foreground,
       category_crossing: CategoryAxisCrossing::Minimum,
     },
   );
@@ -5654,7 +6124,7 @@ fn worksheet_hierarchy_plot(
   layout: cx::SeriesLayout,
 ) -> PlotRect {
   if layout == cx::SeriesLayout::Treemap {
-    let title_band = if worksheet_chart_reserves_title_band(title) {
+    let title_band = if chart_reserves_top_title_band(title) {
       3.60 + title_size * 1.23
     } else {
       0.0
@@ -5684,22 +6154,19 @@ fn lower_sunburst(
 ) {
   let root = hierarchy(series);
   let rings = root.depth().max(1);
-  let (plot, center_y_ratio, radius_ratio) = if let Some(plot) = worksheet_plot {
-    (plot, 0.5, 0.5)
-  } else if appearance.host == ChartExHost::PowerPoint {
-    // PowerPoint's Office 2016 sunburst uses the complete compact-title plot
-    // and leaves the radial scene fractionally below its geometric centre.
-    // The fixed-format Of16-03 reference resolves to a 194.48pt radius around
-    // (479.96, 256.94), independently of Excel's worksheet/anchor profile.
-    (plot, 0.506_16, 0.500_89)
-  } else {
-    (plot, 0.5, 0.496_6)
+  let plot = worksheet_plot.unwrap_or(plot);
+  let center = (plot.x + plot.width * 0.5, plot.y + plot.height * 0.5);
+  let extent = plot.width.min(plot.height);
+  let radius = match appearance.host {
+    ChartExHost::PowerPoint => {
+      let stroke = appearance
+        .data_point_stroke(appearance.chart_fill)
+        .map_or(0.75, |s| s.1);
+      (extent - stroke).max(0.0) * 0.5
+    }
+    ChartExHost::Word => extent * 0.496_6,
+    ChartExHost::Excel => extent * 0.5,
   };
-  let center = (
-    plot.x + plot.width * 0.5,
-    plot.y + plot.height * center_y_ratio,
-  );
-  let radius = plot.width.min(plot.height) * radius_ratio;
   // Office reserves one radial band for the donut hole, then gives every
   // hierarchy level an equal-width ring.
   let ring_width = radius / (rings + 1) as f32;
@@ -5785,14 +6252,15 @@ fn lower_sunburst_node(
     // the opposite order drops Office's narrow Leaf 2/6/12/13/16 sectors.
     let mut style = appearance.data_label_style.clone();
     let worksheet = appearance.host == ChartExHost::Excel;
-    let wrap_radially = worksheet || appearance.host == ChartExHost::Word;
     let width = metrics.measure_text(&node.name, &style);
     let line_height = style.font_size_pt * 1.2;
     // Excel gives the text the whole ring. An inset would wrap a
     // single-line caption even when its measured glyphs fit the band.
     let radial_width = (ring_width - if worksheet { 0.0 } else { 6.0 }).max(0.0);
-    let needs_wrap = !worksheet || width > radial_width || node.name.contains('\n');
-    let lines = if wrap_radially && needs_wrap && radial_width > 0.0 {
+    let presentation = appearance.host == ChartExHost::PowerPoint;
+    let needs_wrap =
+      appearance.host == ChartExHost::Word || width > radial_width || node.name.contains('\n');
+    let lines = if needs_wrap && radial_width > 0.0 {
       let spans = [crate::text_layout::StyledTextSpan {
         range: 0..node.name.len(),
         style: &style,
@@ -5814,24 +6282,53 @@ fn lower_sunburst_node(
     } else {
       vec![node.name.as_str()]
     };
-    let font_cell = wrap_radially.then(|| metrics.vertical_metrics_for_text(&node.name, &style));
-    let mut physical_line_height =
-      font_cell.map_or(line_height, |cell| cell.windows_line_height_pt());
-    if worksheet {
-      physical_line_height = (physical_line_height / OFFICE_FIXED_CHART_EDGE_GRID_PT).round()
-        * OFFICE_FIXED_CHART_EDGE_GRID_PT;
-    }
+    // The paragraph breaker can kern pairs that the chart style disables
+    // below its kerning threshold. Recheck an overflowing single line
+    // against the same advances that the PDF writer will use.
+    let wrapped;
+    let lines =
+      if presentation && lines.len() == 1 && width > radial_width && node.name.contains(' ') {
+        wrapped = wrap_chart_text(&node.name, radial_width, &style, metrics);
+        wrapped.iter().map(String::as_str).collect()
+      } else {
+        lines
+      };
+    let cell = metrics.vertical_metrics_for_text(&node.name, &style);
+    let windows_height = cell.windows_line_height_pt();
+    let physical_line_height = match appearance.host {
+      ChartExHost::PowerPoint => line_height,
+      ChartExHost::Word => windows_height,
+      ChartExHost::Excel => {
+        (windows_height / OFFICE_FIXED_CHART_EDGE_GRID_PT).round() * OFFICE_FIXED_CHART_EDGE_GRID_PT
+      }
+    };
     // The narrow side of a radial text frame is the sector's inner edge.
     // Using only its middle arc admits wrapped labels across adjacent wedges.
-    let available_height = if appearance.host == ChartExHost::Word {
-      (end - start).abs() * inner
-    } else {
+    let available_height = if worksheet {
       arc
+    } else {
+      (end - start).abs() * inner
     };
-    if available_height >= physical_line_height * lines.len() as f32 + 3.0
-      && lines
-        .iter()
-        .all(|line| metrics.measure_text(line, &style) <= radial_width)
+    // Check the allocated chart text cell after line breaking. The
+    // one-percent allowance affects the fit, never the glyph advances.
+    let height = physical_line_height * lines.len() as f32
+      + if presentation {
+        line_height * 0.01
+      } else {
+        0.0
+      };
+    if available_height >= height + 3.0
+      && lines.iter().all(|line| {
+        let width = metrics.measure_text(line, &style);
+        let extent = if presentation {
+          (width / OFFICE_FIXED_CHART_CENTER_GRID_PT).ceil()
+            * OFFICE_FIXED_CHART_CENTER_GRID_PT
+            * 1.01
+        } else {
+          width
+        };
+        extent <= radial_width
+      })
     {
       let x = center.0 + middle.cos() * label_radius;
       let y = center.1 + middle.sin() * label_radius;
@@ -5853,10 +6350,13 @@ fn lower_sunburst_node(
       for (index, line) in lines.into_iter().enumerate() {
         let offset = (index as f32 - (count - 1.0) * 0.5) * physical_line_height;
         let center = (x - rotation.sin() * offset, y + rotation.cos() * offset);
-        let origin_delta = font_cell.map_or(0.0, |cell| {
-          (line_height - physical_line_height) * 0.5 + cell.baseline_offset_pt
-            - metrics.baseline_offset_in_line_for_text(line, &style, line_height)
-        });
+        let baseline = if presentation && windows_height > 0.0 {
+          cell.baseline_offset_pt * physical_line_height / windows_height
+        } else {
+          cell.baseline_offset_pt
+        };
+        let origin_delta = (line_height - physical_line_height) * 0.5 + baseline
+          - metrics.baseline_offset_in_line_for_text(line, &style, line_height);
         let width = if count == 1.0 {
           width
         } else {
@@ -5902,7 +6402,7 @@ fn lower_sunburst_node(
 
 fn lower_pareto_chart(
   items: &mut Vec<PageItem>,
-  plot: PlotRect,
+  (plot, frame): (PlotRect, PlotRect),
   series: &[SeriesModel<'_>],
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
@@ -5968,6 +6468,27 @@ fn lower_pareto_chart(
     value_axis(chart_space),
     appearance,
   );
+  if appearance.host == ChartExHost::Excel
+    && !value_title
+    && !category_title
+    && chart_space.chart.legend.is_none()
+    && chart_space
+      .chart
+      .chart_title
+      .as_deref()
+      .is_none_or(|title| title.pos.unwrap_or(cx::SidePos::T) == cx::SidePos::T)
+  {
+    // In a worksheet Pareto the two numeric scales share physical bands.
+    // Varying the frame height leaves both insets unchanged. A top title
+    // adds a natural font line and the ChartEx inter-band clearance.
+    let title_band = worksheet_cartesian_title_band(chart_space, appearance);
+    let top = snap_office_chart_edge(frame.y + 11.88 + title_band);
+    let bottom = snap_office_chart_edge(frame.y + frame.height - 23.04);
+    if bottom > top {
+      data_plot.y = top;
+      data_plot.height = bottom - top;
+    }
+  }
   if let Some(axis) = line.and_then(|line| pareto_value_axis(line, chart_space))
     && !axis.hidden.is_some_and(|hidden| hidden.as_bool())
     && axis.tick_labels.is_some()
@@ -6012,12 +6533,8 @@ fn lower_pareto_chart(
     },
   );
   let slot = data_plot.width / aggregate.len() as f32;
-  let gap = category_axis(chart_space)
-    .and_then(|axis| match axis.axis_choice.as_ref() {
-      Some(cx::AxisChoice::CategoryAxisScaling(scaling)) => scaling.gap_width.as_deref(),
-      _ => None,
-    })
-    .and_then(|value| value.parse::<f32>().ok())
+  let gap = category_gap_width(category_axis(chart_space))
+    .map(|ratio| ratio as f32)
     .unwrap_or(0.0)
     .max(0.0);
   let column_width = slot / (1.0 + gap);
@@ -6793,6 +7310,67 @@ fn resolved_common_gradient(
   })
 }
 
+fn push_worksheet_chart_shape(
+  items: &mut Vec<PageItem>,
+  bounds: PlotRect,
+  shape: &cx::ShapeProperties,
+  theme: ChartExTheme,
+  area: Option<&Appearance>,
+) {
+  use crate::common::{Fill, GradientInterpolation, StrokeJoin};
+  let resolve = |gradient: &a::GradientFill, bounds| {
+    let mut paint = resolved_common_gradient(
+      gradient,
+      theme,
+      None,
+      bounds,
+      GradientInterpolation::LinearSrgb,
+    )?;
+    paint.reflect_linear_tile_for_pdf = true;
+    Some(paint)
+  };
+  let gradient = match shape.shape_properties_choice2.as_ref() {
+    Some(cx::ShapePropertiesChoice2::GradientFill(gradient)) => Some(gradient.as_ref()),
+    None => area.and_then(|a| a.chart_gradient.as_ref()),
+    _ => None,
+  };
+  let color = area
+    .map(|a| a.chart_fill)
+    .or_else(|| resolve_cx_shape_fill(shape, theme, None));
+  let stroke = match shape.outline.as_deref() {
+    Some(outline) => match outline.outline_choice1.as_ref() {
+      Some(a::OutlineChoice::GradientFill(g)) => {
+        let width = drawingml_outline_width(Some(outline));
+        let outer = PlotRect {
+          x: bounds.x - width * 0.5,
+          y: bounds.y - width * 0.5,
+          width: bounds.width + width,
+          height: bounds.height + width,
+        };
+        resolve(g, outer).map(|paint| {
+          let mut stroke = chart_path_stroke(rgb(0, 0, 0), width, Some(outline));
+          stroke.color = paint.stops[0].color;
+          stroke.gradient = Some(paint);
+          stroke.join.get_or_insert(StrokeJoin::Round);
+          stroke
+        })
+      }
+      _ => resolve_axis_stroke(outline, theme, None),
+    },
+    None => area
+      .and_then(|a| a.chart_stroke)
+      .map(|(color, width)| chart_path_stroke(color, width, None)),
+  };
+  let fill = gradient
+    .and_then(|g| resolve(g, bounds))
+    .map(Fill::Gradient)
+    .or_else(|| color.map(|c| Fill::Solid(common_rgb(c, 1.0))))
+    .unwrap_or(Fill::None);
+  if stroke.is_some() || fill != Fill::None {
+    push_rectangle_path(items, bounds, fill, stroke);
+  }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_gradient_or_solid_rect(
   items: &mut Vec<PageItem>,
@@ -6817,6 +7395,20 @@ fn push_gradient_or_solid_rect(
     ));
     return;
   };
+  push_rectangle_path(
+    items,
+    bounds,
+    crate::common::Fill::Gradient(gradient),
+    stroke.map(|(color, width)| chart_path_stroke(color, width, None)),
+  );
+}
+
+fn push_rectangle_path(
+  items: &mut Vec<PageItem>,
+  bounds: PlotRect,
+  fill: crate::common::Fill<'static>,
+  stroke: Option<crate::common::Stroke<'static>>,
+) {
   items.push(PageItem::Path(crate::common::PathItem {
     bounds: common_rect(bounds.x, bounds.y, bounds.width, bounds.height),
     points: vec![
@@ -6827,12 +7419,8 @@ fn push_gradient_or_solid_rect(
     ],
     commands: Vec::new(),
     closed: true,
-    fill: crate::common::Fill::Gradient(gradient),
-    stroke: stroke.map(|(color, width)| crate::common::Stroke {
-      width: crate::common::Pt(width),
-      color: common_rgb(color, 1.0),
-      ..Default::default()
-    }),
+    fill,
+    stroke,
   }));
 }
 
@@ -6852,7 +7440,6 @@ fn push_data_point_rect(
   {
     items.push(PageItem::Image(image));
   }
-  let stroke = stroke.or_else(|| appearance.data_point_stroke(color));
   push_gradient_or_solid_rect(
     items,
     bounds,
@@ -6902,7 +7489,14 @@ fn push_data_point_group(
   effect_clip: Option<PlotRect>,
 ) {
   if let [point] = points {
-    push_data_point_rect(items, *point, color, appearance, effect_clip, None);
+    push_data_point_rect(
+      items,
+      *point,
+      color,
+      appearance,
+      effect_clip,
+      appearance.data_point_stroke(color),
+    );
     return;
   }
   let Some(bounds) = data_point_group_bounds(points) else {
@@ -8018,6 +8612,49 @@ mod tests {
         }
       }
       assert_eq!(labels, 3);
+    }
+  }
+
+  #[test]
+  fn worksheet_boxes_reserve_spacing_before_snapping_each_edge() {
+    // A 365.52 pt category with an equal gap reserves half for the group.
+    let width = 365.52 / 2.0;
+    let start = 323.22 + width / 2.0;
+    for (count, spans) in [
+      (1, &[(414.42, 597.42)][..]),
+      (2, &[(414.42, 499.14), (508.14, 592.86)][..]),
+      (3, &[(414.42, 470.58), (476.22, 532.50)][..]),
+    ] {
+      let group = BoxWhiskerGroup::new(width, count, ChartExHost::Excel, 323.22);
+      for (index, &(left, right)) in spans.iter().enumerate() {
+        let (center, width) = group.center_and_width(start, index);
+        let dot = OFFICE_FIXED_CHART_EDGE_GRID_PT + 0.001;
+        assert!((center - width * 0.5 - left).abs() < dot);
+        assert!((center + width * 0.5 - right).abs() < dot);
+      }
+    }
+  }
+
+  #[test]
+  fn word_box_edges_stay_on_the_local_pixel_grid_when_the_chart_moves() {
+    // First category of a 397pt plot with three categories and gapWidth 1.
+    // Word keeps the first edge fixed as series consume the category band.
+    let width = 397.0 / 6.0;
+    for origin in [108.0, 108.35, 108.55] {
+      let start = origin + 28.5 + width * 0.5;
+      for (count, spans) in [
+        (1, &[(81.5, 169.5)][..]),
+        (2, &[(81.5, 122.5), (126.5, 167.5)][..]),
+        (3, &[(81.5, 108.5), (111.5, 138.5), (141.5, 168.5)][..]),
+      ] {
+        let group = BoxWhiskerGroup::new(width, count, ChartExHost::Word, origin);
+        for (i, &(left, right)) in spans.iter().enumerate() {
+          let (x, w) = group.center_and_width(start, i);
+          let edge = |px: f32| origin + px * crate::units::POINTS_PER_CSS_PIXEL;
+          assert!((x - w * 0.5 - edge(left)).abs() <= OFFICE_FIXED_CHART_EDGE_GRID_PT);
+          assert!((x + w * 0.5 - edge(right)).abs() <= OFFICE_FIXED_CHART_EDGE_GRID_PT);
+        }
+      }
     }
   }
 

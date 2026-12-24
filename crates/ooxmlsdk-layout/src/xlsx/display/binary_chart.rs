@@ -7,6 +7,7 @@ mod pie;
 mod volume;
 use olecfsdk::xls::{ChartBarFlags, ChartDatFlags, ChartValueRangeFlags as ScaleFlags};
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_chart::MarkerStyleValues;
+pub(super) use pie::pie_3d_frame_style;
 use std::collections::HashMap;
 
 use super::{
@@ -22,6 +23,7 @@ use crate::units::quantize_points_to_office_print_grid as printer;
 use crate::xlsx::legacy::chart::{Axis, Caption, Chart, GelFill, Overlay, Series};
 use crate::xlsx::worksheet::CalcCell;
 
+const MARKER_DOT_PT: f32 = crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
 const BLACK: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
 
 fn rgb(value: u32) -> RgbColor {
@@ -565,14 +567,6 @@ impl Paint<'_> {
     }));
   }
 
-  fn marker(
-    &mut self,
-    marker: Option<olecfsdk::xls::ChartMarkerFormatRecord>,
-    center: (f32, f32),
-    key: bool,
-  ) {
-    self.draw_marker(marker, center, if key { 4. } else { 72. }, 1., 1.);
-  }
   fn draw_marker(
     &mut self,
     marker: Option<olecfsdk::xls::ChartMarkerFormatRecord>,
@@ -597,6 +591,19 @@ impl Paint<'_> {
       .clamp(2., 72.)
       .min(limit)
       * zoom;
+    // BIFF markers have integral printer diameters. A rectangle or
+    // ellipse keeps the odd dot on the leading edge. Paths drawn from
+    // the center use equal integer radii, including the backing square.
+    let dots = (size / MARKER_DOT_PT).round().max(1.);
+    let (center, size) = if matches!(
+      symbol,
+      MarkerStyleValues::Square | MarkerStyleValues::Circle
+    ) {
+      let shift = (dots % 2.) * MARKER_DOT_PT * 0.5;
+      ((center.0 - shift, center.1 - shift), dots * MARKER_DOT_PT)
+    } else {
+      (center, (dots * 0.5).floor().max(1.) * 2. * MARKER_DOT_PT)
+    };
     // Excel draws the interior and outline of a plus or cross on a
     // square backing before stroking the two diagonals or stems.
     if matches!(marker.marker_type, 4 | 5 | 9)
@@ -679,6 +686,16 @@ struct Plot {
 }
 
 impl Plot {
+  // Excel snaps interior strokes to the printer grid. The plot frame
+  // keeps its screen coordinates, including ticks on its two edges.
+  fn tick_y(self, at: f32, snap: bool) -> f32 {
+    if snap && self.top < at && at < self.bottom {
+      printer(at)
+    } else {
+      at
+    }
+  }
+
   fn value_x(self, value: f64, scale: LinearAxisScale) -> f32 {
     let t = axis_value_ratio(value, scale) as f32;
     self.left + self.width * if scale.reversed { 1. - t } else { t }
@@ -795,6 +812,31 @@ impl TableBand {
       }
     }
   }
+}
+
+// Excel reduces the legacy key band when every marker is narrower
+// than its reservation. The widest series wins, even if a later one
+// supplies it. The 6pt and 8pt table fonts cap the reserve at 10 and
+// 14 screen pixels respectively. Full-size text still needs its column.
+fn table_key_reduction(chart: &Chart, keys: bool, font: f32) -> f32 {
+  if !keys {
+    return 0.;
+  }
+  let mut largest = 0;
+  for series in &chart.series {
+    let Some(marker) = series.style.marker else {
+      return 0.;
+    };
+    if marker.flags.contains(olecfsdk::xls::ChartMarkerFlags::AUTO) || marker.marker_size_twips == 0
+    {
+      return 0.;
+    }
+    largest = largest.max(marker.marker_size_twips);
+  }
+  let pixel = cartesian::PIXEL;
+  let reserve = (font * 2. / 3. / pixel).floor();
+  let size = (crate::units::twips_to_points(largest as f32) / pixel).round();
+  (reserve - size).max(0.) * pixel
 }
 
 fn screen(v: f32) -> f32 {
@@ -1426,7 +1468,12 @@ impl ChartData<'_> {
       .collect()
   }
 
-  fn horizontal_ticks(&self, plot: Plot, slots: usize) -> impl ExactSizeIterator<Item = f32> {
+  fn horizontal_ticks(
+    &self,
+    plot: Plot,
+    slots: usize,
+    snap: bool,
+  ) -> impl ExactSizeIterator<Item = f32> {
     // A combination chart can have two XY axes. The secondary series
     // supplies category slots, but only the primary scale owns its ticks.
     let count = self
@@ -1434,10 +1481,15 @@ impl ChartData<'_> {
       .as_ref()
       .map_or(slots + 1, |axis| axis.ticks.len());
     (0..count).map(move |i| {
-      if let Some(axis) = &self.scatter {
+      let at = if let Some(axis) = &self.scatter {
         axis.x(plot, axis.ticks[i])
       } else {
         plot.left + plot.step * i as f32
+      };
+      if snap && i > 0 && i + 1 < count {
+        printer(at)
+      } else {
+        at
       }
     })
   }
@@ -1516,7 +1568,7 @@ impl SheetLayout {
     let mixed = names
       .iter()
       .any(|name| name.contains(|c: char| c.is_ascii_alphabetic()));
-    let left = x
+    let left = x - table_key_reduction(chart, keys, f)
       + screen(
         inset
           + pos.map_or(0., |p| {
@@ -1656,22 +1708,40 @@ impl SheetLayout {
       left, top, bottom, ..
     } = plot;
     let height = bottom - top;
-    if let Some(frame) = chart.plot_frame.filter(|f| f.line_style != 5) {
-      let corners = [
-        (left, top),
-        (right, top),
-        (right, bottom),
-        (left, bottom),
-        (left, top),
-      ];
-      for pair in corners.windows(2) {
-        paint.line(
-          pair[0],
-          pair[1],
-          line_weight(frame.weight),
-          rgb(frame.color_rgb),
-        );
+    // Excel draws gridlines behind a single closed plot frame. The axes
+    // and tick marks then cover the frame, including the secondary scale.
+    let tick_y = |tick, scale| {
+      let at = plot.y(tick, scale);
+      if at > top + 0.01 && at < bottom - 0.01 {
+        printer(at)
+      } else {
+        at
       }
+    };
+    for (axis, scale) in chart.axes.iter().zip(scales) {
+      if let (Some(grid), Some(scale)) = (axis.gridlines, *scale)
+        && grid.line_style != 5
+      {
+        for tick in shared_chart::axis_tick_values(scale) {
+          let at = tick_y(tick, scale);
+          if at < bottom {
+            paint.line(
+              (left, at),
+              (right, at),
+              line_weight(grid.weight),
+              rgb(grid.color_rgb),
+            );
+          }
+        }
+      }
+    }
+    if let Some(frame) = chart.plot_frame.filter(|f| f.line_style != 5) {
+      cartesian::rectangle(
+        paint,
+        [left, top, right - left, height],
+        None,
+        Some((rgb(frame.color_rgb), line_weight(frame.weight))),
+      );
     }
 
     if !chart.title.text.is_empty() {
@@ -1702,16 +1772,9 @@ impl SheetLayout {
       let fmt = axis_number_format(import, axis, first);
       let side = if i == 0 { left } else { right };
       let sign = if i == 0 { -1. } else { 1. };
+      paint.line((side, top), (side, bottom), 0.25, BLACK);
       for tick in shared_chart::axis_tick_values(scale) {
-        let at = plot.y(tick, scale);
-        let at = if at > top + 0.01 && at < bottom - 0.01 {
-          printer(at)
-        } else {
-          at
-        };
-        if let Some(grid) = axis.gridlines {
-          paint.line((left, at), (right, at), 0.25, rgb(grid.color_rgb));
-        }
+        let at = tick_y(tick, scale);
         paint.line((side, at), (side - sign * 3., at), 0.25, BLACK);
         let label = shared_chart::format_chart_axis_number(tick, fmt);
         paint.text(
@@ -1722,7 +1785,6 @@ impl SheetLayout {
           axis_style,
         );
       }
-      paint.line((side, top), (side, bottom), 0.25, BLACK);
       if let Some(pos) = axis.title.position {
         let style = text_style(import, axis.title.font);
         // Horizontal offsets are relative to the old plot frame including
@@ -1816,11 +1878,10 @@ impl SheetLayout {
     let step = plot.step;
     let f = table.font_size_pt;
     for (index, series) in chart.series.iter().enumerate() {
-      let Some(scale) = scales[series.axis] else {
+      if scales[series.axis].is_none() {
         continue;
-      };
-      let color = series.style.line.map_or(BLACK, |l| rgb(l.color_rgb));
-      let width = series.style.line.map_or(1., |l| line_weight(l.weight));
+      }
+      let trace = cartesian::TraceStyle::new(import, series, index);
       let row_top = end
         - (chart.series.len() - index) as f32 * (pitch + 3.378)
         - if end < self.frame.y_pt + self.frame.height_pt - 0.01 {
@@ -1833,16 +1894,23 @@ impl SheetLayout {
       let baseline = |offset: f32| ((row_top + offset) / 0.024).round() * 0.024;
       if chart.table.is_some() {
         if keys {
-          paint.line(
-            (table_left + 3.15, line_y - 2.625),
-            (table_left + 22.35, line_y - 2.625),
-            width,
-            color,
-          );
-          paint.marker(
-            series.style.marker,
-            (table_left + 12.75, line_y - 2.625),
-            true,
+          let y = line_y - f / 3.;
+          let x = table_left + 3.15;
+          let length = 19.2;
+          if let Some((color, width)) = trace.line {
+            paint.line((x, y), (x + length, y), width, color);
+          }
+          paint.draw_marker(
+            trace.marker,
+            // Key centers truncate both coordinates. The data table
+            // bounds the diameter at half its font size.
+            (
+              ((x + length * 0.5) / MARKER_DOT_PT).floor() * MARKER_DOT_PT,
+              (y / MARKER_DOT_PT).floor() * MARKER_DOT_PT,
+            ),
+            f * 0.5,
+            trace.marker_width,
+            1.,
           );
         }
         paint.text(
@@ -1852,46 +1920,30 @@ impl SheetLayout {
           names[index],
           table,
         );
-      }
-      let mut prev = None;
-      for point in 0..series.count {
-        let v = value(import, series, point as u16);
-        let x = plot.x(point);
-        if let Some(v) = v
-          && chart.table.is_some()
-        {
+        for point in 0..series.count {
+          let Some(v) = value(import, series, point as u16) else {
+            continue;
+          };
           let code = linked_number_format(import, series, 1, point as u16, None);
           let label = table_label(v, code, step, f);
-          paint.text(x, baseline(1.175 * f + 1.754), 0.5, &label, table);
-        }
-        let v = match (v, chart.empty_cells) {
-          (Some(v), _) => v,
-          (None, 1) => 0.,
-          (None, 2) => continue,
-          _ => {
-            prev = None;
-            continue;
-          }
-        };
-        let y = plot.y(v, scale);
-        if let Some(last) = prev
-          && series.style.line.is_none_or(|l| l.line_style != 5)
-        {
-          paint.line(last, (x, y), width, color);
-        }
-        prev = Some((x, y));
-        paint.marker(series.style.marker, (x, y), false);
-        if series.style.shows_value() {
-          let fmt = linked_number_format(import, series, 1, point as u16, None);
           paint.text(
-            x + 10.,
-            y + 3.,
-            0.,
-            &format_chart_number(v, fmt),
-            axis_style,
+            plot.x(point),
+            baseline(1.175 * f + 1.754),
+            0.5,
+            &label,
+            table,
           );
         }
       }
+      cartesian::draw_trace(
+        paint,
+        import,
+        data,
+        plot,
+        index,
+        cartesian::TraceLabels::Axis(axis_style, 1.),
+        trace,
+      );
     }
   }
   fn overlays(&self, chart: &Chart, import: &ExcelImport, paint: &mut Paint<'_>) {

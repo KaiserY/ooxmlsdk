@@ -323,23 +323,28 @@ pub(super) fn resolve(
     // The device grid for each projected picture, or for the combined
     // scene, starts at the final page position including these outsets.
     (extent, None)
+  } else if children
+    .iter()
+    .any(|item| matches!(item, InlineItem::Shape(s) if s.static3d.is_some()))
+  {
+    // Only the wrap contour belongs to the local recorder. Each beveled
+    // member encloses its camera on the page's printer grid, then allocates
+    // whole bitmap samples. Translating a cached raster loses both phases.
+    let casters = projected::casters(children)?;
+    let recording = layout(metrics, RECORDING_DPI);
+    let extent = projected::extent(
+      casters,
+      &recording,
+      metrics,
+      shape.width_pt,
+      shape.height_pt,
+    )?;
+    (extent, None)
   } else {
-    let projected = children
-      .iter()
-      .any(|item| matches!(item, InlineItem::Shape(s) if s.static3d.is_some()));
-    let casters = if projected {
-      Some(projected::casters(children)?)
-    } else {
-      None
-    };
     let items = layout(metrics, flow.fixed_output_raster_dpi);
-    let extent = if let Some(casters) = casters {
-      projected::extent(casters, &items, metrics, shape.width_pt, shape.height_pt)?
-    } else {
-      let mut recording = Recording::default();
-      recording.items(&items, metrics)?;
-      recording.extent(shape.width_pt, shape.height_pt)
-    };
+    let mut recording = Recording::default();
+    recording.items(&items, metrics)?;
+    let extent = recording.extent(shape.width_pt, shape.height_pt);
     (extent, Some(items))
   };
   let mut shape = shape.clone();

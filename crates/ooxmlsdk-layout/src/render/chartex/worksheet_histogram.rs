@@ -1,11 +1,12 @@
 use super::{
   Appearance, ChartExRenderOptions, ChartExTheme, PageItem, PlotRect, RgbColor, SeriesModel,
-  TextMetrics, TextStyle, apply_chartex_text_properties, apply_style_text, axis_scale_with_profile,
-  category_axis, cs, cx, format_chart_number, histogram_bin_labels_with, histogram_bins,
-  nice_number_125, parse_axis_number, push_chart_axis_line, push_gradient_or_solid_rect,
-  push_text_at_baseline, push_worksheet_chart_title, rect, resolve_axis_stroke,
-  resolve_cs_axis_stroke, series_binning, series_color_override, value_axis,
-  worksheet_chart_title_band, worksheet_series_legend_name, wrap_chart_text,
+  TextMetrics, TextStyle, WORKSHEET_PLOT_INSET, apply_chartex_text_properties, apply_style_text,
+  axis_scale_with_profile, category_axis, category_gap_width, cs, cx, format_chart_number,
+  histogram_bin_labels_with, histogram_bins, nice_number_125, push_chart_axis_line,
+  push_gradient_or_solid_rect, push_measured_tick, push_text_at_baseline,
+  push_worksheet_chart_title, rect, resolve_axis_stroke, resolve_cs_axis_stroke, series_binning,
+  series_color_override, value_axis, value_labels_fit, worksheet_chart_title_band,
+  worksheet_series_legend_name, worksheet_statistical_plot_edges, wrap_chart_text,
 };
 use crate::common::Stroke;
 use crate::units::quantize_points_to_office_print_grid as snap;
@@ -14,10 +15,6 @@ const AXIS_FONT_SIZE: f32 = 8.0;
 const LEGEND_FONT_SIZE: f32 = 9.0;
 const LEGEND_KEY: f32 = 7.08;
 const LEGEND_KEY_GAP: f32 = 3.84;
-const PLOT_TOP: f32 = 10.08;
-const PLOT_BOTTOM: f32 = 21.12;
-const PLOT_RIGHT: f32 = 6.6;
-const AXIS_TEXT_GAP: f32 = 6.6;
 
 pub(super) fn lower(
   items: &mut Vec<PageItem>,
@@ -56,38 +53,35 @@ pub(super) fn lower(
   let tick_format = category_format
     .filter(|code| !crate::render::chart::is_general_chart_number_format(code))
     .or_else(|| axis_format(value_axis));
-  let scale = axis_scale_with_profile(
-    bins.iter().map(|bin| bin.count as f64),
-    value_axis,
-    10.0,
-    nice_number_125,
-  );
   let chart_style = options.resources.chart_styles.first();
-  let (category_style, value_style) = axis_styles(appearance, chart_style);
+  let label_style = axis_style(appearance, chart_style);
   let default_axis = chart_style
     .and_then(|style| style.category_axis.shape_properties.as_deref())
     .and_then(|shape| resolve_cs_axis_stroke(shape, appearance.theme, None))
     .filter(|stroke| stroke.width.0 > 0.0);
-  let (axis_pen_top, axis_pen_bottom) = if default_axis.is_some() {
-    (0.24, 0.66)
-  } else {
-    (0.0, 0.0)
-  };
   let title_band = worksheet_chart_title_band(title_source, appearance.title_style.font_size_pt);
-  // The automatic plot bands follow the style's axis font sizes and the
+  // The automatic plot bands follow the shared axis font size and the
   // default pen allowance. Direct stroke overrides retain those bands.
-  let value_font_delta = value_style.font_size_pt - snap(AXIS_FONT_SIZE);
-  let category_font_delta = category_style.font_size_pt - snap(AXIS_FONT_SIZE);
-  let mut top = frame.y + PLOT_TOP + title_band + 0.60 * value_font_delta + axis_pen_top;
-  let mut bottom =
-    frame.y + frame.height - PLOT_BOTTOM - 1.25 * category_font_delta - axis_pen_bottom;
+  let font_delta = label_style.font_size_pt - snap(AXIS_FONT_SIZE);
+  let (mut top, mut bottom) =
+    worksheet_statistical_plot_edges(frame, title_band, font_delta, default_axis.is_some());
   let value_visible = axis_visible(value_axis);
   let category_visible = axis_visible(category_axis);
   let wants_value_labels =
     value_visible && value_axis.is_none_or(|axis| axis.tick_labels.is_some());
-  let show_value_labels = wants_value_labels && bottom - top >= 6.0 * value_style.font_size_pt;
+  let height = bottom - top;
+  let font = label_style.font_size_pt;
+  let scale = axis_scale_with_profile(
+    bins.iter().map(|bin| bin.count as f64),
+    value_axis,
+    automatic_interval_count(height, font),
+    nice_number_125,
+  );
+  // Excel can retain the denser grid while omitting the entire caption
+  // column. Check the resulting pitch, including for an authored major unit.
+  let show_value_labels = wants_value_labels && value_labels_fit(height, font, scale);
   if wants_value_labels && !show_value_labels {
-    top -= 0.5 * value_style.font_size_pt;
+    top -= 0.5 * font;
   }
   let show_category_labels =
     category_visible && category_axis.is_none_or(|axis| axis.tick_labels.is_some());
@@ -105,7 +99,7 @@ pub(super) fn lower(
   let tick_width = if show_value_labels {
     ticks
       .iter()
-      .map(|(_, label)| metrics.measure_text(label, &value_style))
+      .map(|(_, label)| metrics.measure_text(label, &label_style))
       .fold(0.0, f32::max)
   } else {
     0.0
@@ -121,7 +115,7 @@ pub(super) fn lower(
     )
   });
   let mut left = frame.x + 12.0 + tick_width;
-  let mut right = frame.x + frame.width - PLOT_RIGHT;
+  let mut right = frame.x + frame.width - WORKSHEET_PLOT_INSET;
   if let Some(legend) = legend.as_ref().filter(|legend| !legend.overlay) {
     match legend.side {
       cx::SidePos::L => left += legend.band(),
@@ -140,13 +134,13 @@ pub(super) fn lower(
       format_chart_number(value, category_format)
     })
     .into_iter()
-    .map(|label| wrap_chart_text(&label, slot, &category_style, &mut metrics))
+    .map(|label| wrap_chart_text(&label, slot, &label_style, &mut metrics))
     .collect::<Vec<_>>()
   } else {
     Vec::new()
   };
   let category_advance = metrics
-    .line_vertical_metrics_for_text("Mg", &category_style)
+    .line_vertical_metrics_for_text("Mg", &label_style)
     .line_height_pt();
   let additional_lines = category_lines
     .iter()
@@ -155,7 +149,7 @@ pub(super) fn lower(
     .unwrap_or(1)
     .saturating_sub(1);
   // Keep the ordinary label baseline and reserve room above it for wraps.
-  let category_baseline = bottom + 14.11 + 0.93 * category_font_delta;
+  let category_baseline = bottom + 14.11 + 0.93 * font_delta;
   let bottom = snap(bottom - additional_lines as f32 * category_advance);
   if bottom <= top {
     return false;
@@ -252,21 +246,20 @@ pub(super) fn lower(
     let center = left + (index as f32 + 0.5) * slot;
     let last = lines.len().saturating_sub(1);
     for (line_index, line) in lines.into_iter().enumerate() {
-      let x = center - metrics.measure_text(&line, &category_style) * 0.5;
+      let x = center - metrics.measure_text(&line, &label_style) * 0.5;
       let baseline = category_baseline - (last - line_index) as f32 * category_advance;
-      push_text_at_baseline(items, (x, baseline), line, &category_style, &mut metrics);
+      push_text_at_baseline(items, (x, baseline), line, &label_style, &mut metrics);
     }
   }
   if show_value_labels {
     let baseline_offset = if default_axis.is_some() {
-      value_style.font_size_pt / 3.0
+      font / 3.0
     } else {
       3.0
     };
     for (value, label) in ticks {
-      let x = left - AXIS_TEXT_GAP - metrics.measure_text(&label, &value_style);
       let baseline = scale.y(plot, value) + baseline_offset;
-      push_text_at_baseline(items, (x, baseline), label, &value_style, &mut metrics);
+      push_measured_tick(items, (left, baseline), label, &label_style, &mut metrics);
     }
   }
   if let Some(title) = title.filter(|text| !text.is_empty()) {
@@ -310,10 +303,39 @@ fn axis_stroke(
   }
 }
 
-fn axis_styles(appearance: &Appearance, style: Option<&cs::ChartStyle>) -> (TextStyle, TextStyle) {
+fn automatic_interval_count(height: f32, font: f32) -> f64 {
+  // Height sweeps with 8–10 pt labels and different bin counts place the
+  // first and last marks one line apart per interval, with 1.2 pt of
+  // clearance shared by the two ends. Keep the ten-interval ceiling.
+  f64::from((((height + 1.2) / (font * 1.2)).floor() + 1.0).clamp(1.0, 10.0))
+}
+
+#[test]
+fn histogram_grid_density_and_caption_visibility_have_separate_thresholds() {
+  // Excel height sweeps with a four-count peak and 9 pt category font.
+  // The grid densifies before there is room for all ten captions.
+  for (height, major, visible) in [
+    (85.18, 1.0, true),
+    (85.42, 0.5, false),
+    (95.26, 0.5, false),
+    (95.74, 0.5, true),
+  ] {
+    let scale = axis_scale_with_profile(
+      [4.0, 1.0],
+      None,
+      automatic_interval_count(height, 9.0),
+      nice_number_125,
+    );
+    assert_eq!(scale.major, major);
+    assert_eq!(value_labels_fit(height, 9.0, scale), visible);
+  }
+}
+
+fn axis_style(appearance: &Appearance, style: Option<&cs::ChartStyle>) -> TextStyle {
+  // In a worksheet histogram both sets of tick labels use the category
+  // style. Changing just the value-axis font in the style part has no effect.
   let mut category = appearance.label_style.clone();
   category.font_size_pt = AXIS_FONT_SIZE;
-  let mut value = category.clone();
   if let Some(style) = style {
     apply_style_text(
       &mut category,
@@ -324,29 +346,14 @@ fn axis_styles(appearance: &Appearance, style: Option<&cs::ChartStyle>) -> (Text
       &style.category_axis.font_reference,
       appearance.theme,
     );
-    apply_style_text(
-      &mut value,
-      style.value_axis.text_character_properties_type.as_deref(),
-      &style.value_axis.font_reference,
-      appearance.theme,
-    );
   }
   category.font_size_pt = snap(category.font_size_pt);
-  value.font_size_pt = snap(value.font_size_pt);
-  (category, value)
+  category
 }
 
 fn gap_fraction(axis: Option<&cx::Axis>) -> f32 {
-  let Some(cx::AxisChoice::CategoryAxisScaling(scaling)) =
-    axis.and_then(|axis| axis.axis_choice.as_ref())
-  else {
-    return 0.0;
-  };
-  scaling
-    .gap_width
-    .as_deref()
-    .and_then(parse_axis_number)
-    .filter(|ratio| ratio.is_finite() && *ratio >= 0.0)
+  category_gap_width(axis)
+    .filter(|ratio| *ratio >= 0.0)
     .map_or(0.0, |ratio| (ratio / (1.0 + ratio)) as f32)
 }
 

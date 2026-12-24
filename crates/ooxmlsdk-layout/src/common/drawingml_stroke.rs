@@ -354,6 +354,30 @@ fn alignment(value: a::PenAlignmentValues) -> StrokeAlignment {
   }
 }
 
+/// MS-ODRAW §2.4.15 uses the same repeating units as DrawingML.
+pub(crate) fn office_art_dash(value: u32) -> Option<a::PresetLineDashValues> {
+  Some(match value {
+    0 => a::PresetLineDashValues::Solid,
+    1 => a::PresetLineDashValues::SystemDash,
+    2 => a::PresetLineDashValues::SystemDot,
+    3 => a::PresetLineDashValues::SystemDashDot,
+    4 => a::PresetLineDashValues::SystemDashDotDot,
+    5 => a::PresetLineDashValues::Dot,
+    6 => a::PresetLineDashValues::Dash,
+    7 => a::PresetLineDashValues::LargeDash,
+    8 => a::PresetLineDashValues::DashDot,
+    9 => a::PresetLineDashValues::LargeDashDot,
+    10 => a::PresetLineDashValues::LargeDashDotDot,
+    _ => return None,
+  })
+}
+
+impl StrokeDashPreset {
+  pub(crate) fn from_office_art(value: u32) -> Option<Self> {
+    office_art_dash(value).map(preset_dash)
+  }
+}
+
 fn preset_dash(value: a::PresetLineDashValues) -> StrokeDashPreset {
   match value {
     a::PresetLineDashValues::Solid => StrokeDashPreset::Solid,
@@ -673,13 +697,41 @@ pub(crate) fn officeart_stroke_end_bounds(
   {
     return None;
   }
-  let endpoints = path_endpoints(path)?;
   let source = stroke.drawingml_device.as_ref()?;
   let transform = DeviceStrokeTransform::new(
     source.emu_to_points.map(|value| value * (dpi / 72.0)),
     TransformPrecision::Bounds,
   )?;
   let width = transform.realize_width(source.width_emu as f64, source.snap, 1.0, false)?;
+  officeart_cap_bounds(path, stroke, source, width)
+}
+
+/// WPS allocates the shadow using the unsnapped physical pen. Each end cap
+/// gets a conservative square before the separate bitmap pen is realized.
+pub(crate) fn word_shadow_cap_bounds(
+  path: &PathItem<'_>,
+  source: &super::DrawingMlDeviceStroke,
+) -> Option<Rect> {
+  let stroke = path.stroke.as_ref()?;
+  if path.closed
+    || source.width_emu <= 0
+    || ![stroke.head_end, stroke.tail_end]
+      .into_iter()
+      .flatten()
+      .any(|m| m.kind != StrokeEndKind::None)
+  {
+    return None;
+  }
+  officeart_cap_bounds(path, stroke, source, source.width_emu as f64)
+}
+
+fn officeart_cap_bounds(
+  path: &PathItem<'_>,
+  stroke: &Stroke<'_>,
+  source: &super::DrawingMlDeviceStroke,
+  width: f64,
+) -> Option<Rect> {
+  let endpoints = path_endpoints(path)?;
   let [a, b, c, d] = source.emu_to_points;
   let radius_x = width * (a * a + c * c).sqrt() * 0.5;
   let radius_y = width * (b * b + d * d).sqrt() * 0.5;
@@ -885,34 +937,31 @@ pub(crate) fn solid_path_pen(path: &PathItem<'_>, stroke: &Stroke<'_>) -> Option
 
 /// Widen a flat connector and its markers together so their overlap
 /// paints once. A straight V keeps round ends even below the minimum
-/// cap size. A curved shaft sets the angle of its filled triangle.
-pub(crate) fn realize_flat_slide_arrow(path: &mut PathItem<'_>) -> Option<()> {
+/// cap size. Bent and curved shafts set the angle of their filled triangles.
+pub(crate) fn realize_flat_arrow(path: &mut PathItem<'_>) -> Option<()> {
   let stroke = path.stroke.as_ref()?;
-  let ends = [stroke.head_end, stroke.tail_end];
-  let kind = if straight_endpoints(path).is_some() {
-    StrokeEndKind::Arrow
-  } else if !path.closed
-    && path
-      .commands
-      .iter()
-      .any(|c| matches!(c, PathCommand::CubicTo { .. }))
-  {
-    StrokeEndKind::Triangle
-  } else {
-    return None;
-  };
-  if !ends.iter().flatten().any(|m| m.kind == kind)
-    || ends
-      .iter()
-      .flatten()
-      .any(|m| m.kind != kind && m.kind != StrokeEndKind::None)
+  if path.closed
     || !matches!(path.fill, super::Fill::None)
     || stroke.gradient.is_some()
     || stroke.pattern.is_some()
   {
     return None;
   }
-  let pen = path_pen_geometry(path, stroke, MarkerScale::SlideFlat)?;
+  let ends = [stroke.head_end, stroke.tail_end];
+  let kind = if straight_endpoints(path).is_some() {
+    StrokeEndKind::Arrow
+  } else {
+    StrokeEndKind::Triangle
+  };
+  if !ends.iter().flatten().any(|m| m.kind == kind)
+    || ends
+      .iter()
+      .flatten()
+      .any(|m| m.kind != kind && m.kind != StrokeEndKind::None)
+  {
+    return None;
+  }
+  let pen = path_pen_geometry(path, stroke, MarkerScale::Flat)?;
   path.bounds = kurbo_rect(pen.bounding_box())?;
   path.commands = super::drawingml_geometry::bez_path_commands(pen);
   path.points.clear();
@@ -922,9 +971,8 @@ pub(crate) fn realize_flat_slide_arrow(path: &mut PathItem<'_>) -> Option<()> {
   Some(())
 }
 
-// The axis of a triangular cap on a curved PowerPoint connector is the
-// chord from its tip to the curve one marker length away. The tangent at
-// the tip can be nearly perpendicular to this chord on tight bends.
+// PowerPoint orients the cap along the chord to the shaft one marker length
+// away. The chord can cross a bend when the final segment is short.
 fn slide_triangle_shaft(
   path: &PathItem<'_>,
   stroke: &Stroke<'_>,
@@ -951,7 +999,7 @@ fn slide_triangle_shaft(
     (stroke.head_end, &mut ends.start_outward),
   ] {
     if let Some(marker) = marker.filter(|m| m.kind == StrokeEndKind::Triangle) {
-      let scale = MarkerScale::SlideFlat;
+      let scale = MarkerScale::Flat;
       let length = f64::from(marker_dimensions(marker, stroke.width.0, scale).1);
       let tip = *points.last()?;
       let i = points.iter().rposition(|p| p.distance(tip) >= length)?;
@@ -1012,13 +1060,13 @@ fn path_pen_geometry(
     end
       .filter(|m| m.kind == StrokeEndKind::Arrow)
       .map_or(0.0, |m| match scale {
-        MarkerScale::SlideFlat => OfficeArtOpenArrow::from_marker(m).tip * stroke.width.0,
+        MarkerScale::Flat => OfficeArtOpenArrow::from_marker(m).tip * stroke.width.0,
         _ => stroke.width.0,
       })
   };
   let mut ends = path_endpoints(path);
   let segment = straight_endpoints(path);
-  let shaft = if matches!(scale, MarkerScale::SlideFlat) && segment.is_none() {
+  let shaft = if matches!(scale, MarkerScale::Flat) && segment.is_none() {
     slide_triangle_shaft(path, stroke, ends.as_mut()?)?
   } else {
     segment
@@ -1630,7 +1678,7 @@ fn normalized_direction(from_x: f32, from_y: f32, to_x: f32, to_y: f32) -> Optio
 #[derive(Clone, Copy)]
 enum MarkerScale {
   FixedOutput,
-  SlideFlat,
+  Flat,
   SlideSolid,
   CurvedArrow,
 }
@@ -1638,7 +1686,7 @@ impl MarkerScale {
   fn baseline(self, marker: StrokeEnd, width: f32) -> f32 {
     match self {
       Self::SlideSolid => width,
-      Self::SlideFlat | Self::CurvedArrow => width.max(2.0),
+      Self::Flat | Self::CurvedArrow => width.max(2.0),
       Self::FixedOutput if marker.kind == StrokeEndKind::Triangle => {
         width.max(MIN_TRIANGLE_BASE_PT)
       }
@@ -1697,7 +1745,7 @@ fn stroked_open_arrow(
   let baseline = scale.baseline(marker, stroke.width.0);
   let radius = stroke.width.0 / 2.0;
   let (half_width, base_offset, miter_inset) =
-    if matches!(scale, MarkerScale::SlideFlat | MarkerScale::CurvedArrow) {
+    if matches!(scale, MarkerScale::Flat | MarkerScale::CurvedArrow) {
       let arrow = OfficeArtOpenArrow::from_marker(marker);
       let inset = arrow.tip
         * if matches!(scale, MarkerScale::CurvedArrow) {
@@ -1774,7 +1822,7 @@ fn marker_polygon(
 ) -> Option<Vec<Point>> {
   if marker.kind == StrokeEndKind::None
     || marker.kind == StrokeEndKind::Arrow
-      && (matches!(scale, MarkerScale::SlideFlat | MarkerScale::CurvedArrow)
+      && (matches!(scale, MarkerScale::Flat | MarkerScale::CurvedArrow)
         || stroke.width.0 >= scale.baseline(marker, stroke.width.0))
   {
     return None;

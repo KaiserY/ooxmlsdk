@@ -183,9 +183,11 @@ pub(super) fn projected_linear_gradient(
 
 #[derive(Default)]
 pub(super) struct Scene {
+  pub(super) snap_to_subpixels: bool,
   triangles: Vec<Triangle>,
   materials: Vec<TextureMaterial>,
   backdrop: Option<super::shadow_plane::ImagePlane>,
+  depth_test_shadow: bool,
   associated_alpha_render_target: bool,
 }
 
@@ -231,26 +233,6 @@ impl PieCamera {
       top_y: hub_y * top_distance / focal,
       top_distance,
     })
-  }
-
-  fn specular(self, point: Point3, normal: [f32; 3], sine: f64, cosine: f64) -> f64 {
-    // MS-OI29500 warmMatte: white .3 Phong highlight with power8. Native
-    // black/gray/white meshes at 30/70/90 degrees separate this eight-bit
-    // attribute from seven-bit diffuse light. Use each source vertex's eye
-    // vector; a constant viewing direction loses the native 10/11 ramp.
-    let light = -0.75 / 3.0_f64.sqrt();
-    let normal = normal.map(f64::from);
-    let normal_light = normal.iter().sum::<f64>() * light;
-    let reflected = normal.map(|n| 2.0 * normal_light * n - light);
-    let view = [
-      -point[0],
-      -(sine * point[1] - cosine * point[2] + self.top_y),
-      -(self.top_distance - cosine * point[1] - sine * point[2]),
-    ];
-    let length = view.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let reflected_view =
-      reflected.iter().zip(view).map(|(r, v)| r * v).sum::<f64>() / (0.75 * length);
-    (255.0 * 0.3 * 0.75 * reflected_view.max(0.0).powi(8)).floor()
   }
 
   fn view(self, point: Point3, sine: f64, cosine: f64) -> Point3 {
@@ -420,10 +402,13 @@ pub(super) fn lower(
     camera: PieCamera::from_projection(projection, view, plot),
     material: None,
   };
+  let chartsheet =
+    style.excel_radial_layout == Some(super::excel_chart::RadialLayoutHost::Chartsheet);
   let mut scene = Scene {
     backdrop: shadow_plane::lower(slices, style, &projector).ok()?,
-    associated_alpha_render_target: style.excel_radial_layout
-      == Some(super::excel_chart::RadialLayoutHost::Worksheet)
+    snap_to_subpixels: chartsheet,
+    depth_test_shadow: chartsheet,
+    associated_alpha_render_target: style.excel_radial_layout.is_some()
       && style.fixed_output_raster_dpi <= crate::units::CSS_PIXELS_PER_INCH,
     ..Default::default()
   };
@@ -440,7 +425,9 @@ pub(super) fn lower(
           style.excel_radial_layout.is_some()
             || style.layout_profile == super::ChartLayoutProfile::PowerPoint
         }
-        Some(a::PresetMaterialTypeValues::Clear) => projector.camera.is_some(),
+        Some(a::PresetMaterialTypeValues::Clear | a::PresetMaterialTypeValues::Metal) => {
+          projector.camera.is_some()
+        }
         _ => false,
       })
       .and_then(|shape| {
@@ -605,10 +592,23 @@ pub(super) fn lower(
         scene.tube(&projector, bottom(hub), bottom(outer), radius, color);
         scene.tube(&projector, outer, bottom(outer), radius, color);
       }
+      // A round wall also owns a vertical outline where adjacent chords
+      // turn from front to back. Use the actual projected mesh edge, which
+      // can lean in perspective and need not lie on a cardinal angle.
+      for window in ring.windows(3) {
+        let outer = window[1].1;
+        let project = |point| projector.vertex(point, color).point;
+        let a = project(outer);
+        let b = project(bottom(outer));
+        let side = |point| edge(a, b, project(point));
+        if side(window[0].1) * side(window[2].1) > 0.0 {
+          scene.tube(&projector, outer, bottom(outer), radius, color);
+        }
+      }
       scene.tube(&projector, hub, bottom(hub), radius, color);
     }
   }
-  let mut image = chart_3d_scene_image(
+  chart_3d_scene_image(
     &[],
     Some(common_rect(plot.left, plot.top, plot.width, plot.height)),
     style.fixed_output_raster_dpi,
@@ -618,27 +618,7 @@ pub(super) fn lower(
       mesh: Some(&scene),
       ..Default::default()
     },
-  )?;
-  // Excel retains the thin, shared separator in a lossless color plane on
-  // screen-quality chartsheets. Independently colored slice pens can use DCT.
-  if style.excel_radial_layout == Some(super::excel_chart::RadialLayoutHost::Chartsheet)
-    && style.fixed_output_raster_dpi <= crate::units::CSS_PIXELS_PER_INCH
-    && style
-      .worksheet_print
-      .is_some_and(|print| print.scale == 1.0)
-    && let Some(paint) = slices
-      .first()
-      .and_then(|slice| style.point_styles.get(slice.index))
-    && matches!(paint.stroke, ShapeStyleValue::Paint(_))
-    && slices.iter().all(|slice| {
-      style.point_styles.get(slice.index).is_some_and(|point| {
-        point.stroke == paint.stroke && matches!(point.fill, ShapeStyleValue::Paint(Fill::Solid(_)))
-      })
-    })
-  {
-    image.content_type = Some(crate::common::OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE.to_owned());
-  }
-  Some(image)
+  )
 }
 
 // The same rounded-tube construction as word_lathe_outline, with the pie
@@ -758,6 +738,7 @@ impl Scene {
     texture: [[f64; 3]; 3],
     material: usize,
     diffuse: f32,
+    specular: [f64; 3],
   ) {
     self.triangles.push(Triangle {
       vertices: std::array::from_fn(|i| Vertex {
@@ -765,7 +746,7 @@ impl Scene {
         depth: depth[i],
         color: [255.0 * f64::from(diffuse); 3],
         alpha: 255.0,
-        specular: 0.0,
+        specular: specular[i],
         texture: texture[i],
       }),
       material: Some(material),
@@ -837,21 +818,24 @@ impl Scene {
         let (color, alpha) = material::diffuse(projector, point, lights[i]);
         vertex.color = color;
         vertex.alpha = alpha;
-        vertex.specular = if matches!(
+        let highlight = material::specular(
+          camera,
+          point,
+          lights[i].normal,
+          projector.sine,
+          projector.cosine,
           projector.material,
-          Some(a::PresetMaterialTypeValues::Clear | a::PresetMaterialTypeValues::Matte)
-        ) {
-          material::specular(
-            camera,
-            point,
-            lights[i].normal,
-            projector.sine,
-            projector.cosine,
-            projector.material,
-          )
+        );
+        if projector.material == Some(a::PresetMaterialTypeValues::Metal) {
+          material::apply_metal_highlight(
+            &mut vertex,
+            lights[i].source_color,
+            highlight,
+            material.is_some(),
+          );
         } else {
-          camera.specular(point, lights[i].normal, projector.sine, projector.cosine)
-        };
+          vertex.specular = highlight.floor();
+        }
       }
       let q = vertex.texture[2];
       vertex.texture[0] = (points[i][0] - bounds[0]) / (bounds[2] - bounds[0]) * q;
@@ -913,6 +897,11 @@ impl Scene {
             v.point[0] * f64::from(mapping.scale_x) + f64::from(mapping.translate_x),
             v.point[1] * f64::from(mapping.scale_y) + f64::from(mapping.translate_y),
           ];
+          if self.snap_to_subpixels {
+            // D3D evaluates depth planes after snapping screen coordinates
+            // to the 8-bit subpixel grid. Preserve it across tile boundaries.
+            v.point = v.point.map(|c| (c * 256.0).round_ties_even() / 256.0);
+          }
           v
         });
         Triangle {
@@ -921,13 +910,24 @@ impl Scene {
         }
       })
       .collect();
+    let receiver = if self.depth_test_shadow
+      && let Some(plane) = &self.backdrop
+    {
+      Some(shadow_plane::Receiver::new(plane, mapping)?)
+    } else {
+      None
+    };
     let mut depth = vec![f64::NEG_INFINITY; count];
     let has_alpha = triangles
       .iter()
       .any(|triangle| triangle.vertices.iter().any(|v| v.alpha < 255.0));
     let mut colors = vec![[0_u8; 4]; count];
     let mut sums = vec![[0_u16; 4]; count];
-    for (sx, sy) in crate::common::drawingml_3d::DIRECT3D_STANDARD_8_SAMPLES {
+    let resolve_alpha = has_alpha || receiver.is_some();
+    for (index, (sx, sy)) in crate::common::drawingml_3d::DIRECT3D_STANDARD_8_SAMPLES
+      .into_iter()
+      .enumerate()
+    {
       depth.fill(f64::NEG_INFINITY);
       if has_alpha {
         colors.fill([0; 4]);
@@ -943,12 +943,19 @@ impl Scene {
           has_alpha,
         );
       }
+      if let Some(receiver) = &receiver {
+        receiver.composite(&mut depth, &mut colors, index, f64::from(sy));
+      }
       for ((z, color), sum) in depth.iter().zip(&colors).zip(&mut sums) {
         if z.is_finite() {
           for i in 0..3 {
             sum[i] += u16::from(color[i]);
           }
-          sum[3] += if has_alpha { u16::from(color[3]) } else { 1 };
+          sum[3] += if resolve_alpha {
+            u16::from(color[3])
+          } else {
+            1
+          };
         }
       }
     }
@@ -960,7 +967,7 @@ impl Scene {
         // through GDI+. The straight color plane used for the codec trial
         // retains each channel's resolve and unassociation rounding.
         let resolve = |value: u16| ((value + 4) / 8) as u8;
-        let alpha = resolve(if has_alpha { n } else { 255 * n });
+        let alpha = resolve(if resolve_alpha { n } else { 255 * n });
         let [r, g, b] = crate::common::gdiplus_unassociate_rgb(
           [resolve(sum[0]), resolve(sum[1]), resolve(sum[2])],
           alpha,
@@ -968,7 +975,7 @@ impl Scene {
         *pixel = Rgba([r, g, b, alpha]);
         continue;
       }
-      if has_alpha {
+      if resolve_alpha {
         if n > 0 {
           let channel =
             |i| ((u32::from(sum[i]) * 255 + u32::from(n) / 2) / u32::from(n)).min(255) as u8;
@@ -985,8 +992,10 @@ impl Scene {
         ]);
       }
     }
-    if let Some(backdrop) = &self.backdrop {
-      let mut background = backdrop.rasterize(mapping)?;
+    if receiver.is_none()
+      && let Some(plane) = &self.backdrop
+    {
+      let mut background = plane.rasterize(mapping)?;
       image::imageops::overlay(&mut background, &image, 0, 0);
       image = background;
     }
@@ -1145,6 +1154,44 @@ fn raster_triangle(
 mod tests {
 
   #[test]
+  fn metal_highlight_on_black_depends_on_the_paint_source() {
+    // PowerPoint, elevation 70 degrees and effectively parallel rays.
+    // The same black cap emits 21 with a solid fill and 8 with a ramp
+    // whose stops are all black.
+    let (s, c) = 70_f64.to_radians().sin_cos();
+    let camera = PieCamera {
+      top_y: 0.,
+      top_distance: 1000.,
+    };
+    let incident = material::specular(
+      camera,
+      [0.; 3],
+      [0., -c as f32, -s as f32],
+      s,
+      c,
+      Some(a::PresetMaterialTypeValues::Metal),
+    );
+    let black = RgbColor { r: 0, g: 0, b: 0 };
+    for (textured, expected) in [(false, 21.), (true, 8.)] {
+      let mut v = Vertex {
+        point: [0.; 2],
+        depth: 1.,
+        color: [0.; 3],
+        alpha: 255.,
+        specular: 0.,
+        texture: [0., 0., 1.],
+      };
+      material::apply_metal_highlight(&mut v, black, incident, textured);
+      let color = if textured {
+        v.specular
+      } else {
+        v.color[0] + v.specular
+      };
+      assert_eq!(color, expected);
+    }
+  }
+
+  #[test]
   fn warm_matte_highlight_matches_independent_native_black_vertices() {
     // Native VF15 black meshes: camera fit is independently observed, and
     // the eight-bit specular attribute survives a zero diffuse material.
@@ -1170,12 +1217,15 @@ mod tests {
       ];
       let sign = if source[2] == 0.0 { 1.0 } else { -1.0 };
       assert_eq!(
-        camera.specular(
+        material::specular(
+          camera,
           point,
           [0.0, (sign * cosine) as f32, (sign * sine) as f32],
           sine,
-          cosine
-        ),
+          cosine,
+          None
+        )
+        .floor(),
         expected,
       );
     }

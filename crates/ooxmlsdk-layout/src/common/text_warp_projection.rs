@@ -1,5 +1,7 @@
 //! Exact envelope sampling shared by text layout and direct PDF outlines.
 
+use std::sync::Arc;
+
 use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen, PathEl, PathSeg, Point};
 
 use super::{PathCommand, Point as LayoutPoint, Pt, TextWarp};
@@ -230,7 +232,8 @@ pub struct TextWarpBoundary {
   segments: Vec<PathSeg>,
   ends: Vec<f64>,
   pub total: f64,
-  envelope_samples: Option<Box<[f64; OFFICE_ENVELOPE_INTERVALS + 1]>>,
+  envelope_samples: Option<Arc<EnvelopeSamples>>,
+  vml_path: Option<Box<VmlPathProjection>>,
 }
 
 impl TextWarpBoundary {
@@ -239,7 +242,38 @@ impl TextWarpBoundary {
   }
 
   pub fn for_warp(commands: &[PathCommand], warp: &TextWarp) -> Result<Self, &'static str> {
-    Self::from_commands(commands, warp.word_envelope)
+    if let Some(pair) = &warp.envelope_samples
+      && let [_, lower] = warp.boundaries.as_slice()
+    {
+      let samples = &pair[usize::from(lower == commands)];
+      let segments = common_commands_to_bez_path(commands)
+        .segments()
+        .collect::<Vec<_>>();
+      if samples.ends.len() == segments.len() {
+        return Ok(Self::with_samples(segments, samples.clone()));
+      }
+    }
+    let mut boundary = Self::from_commands(commands, warp.word_envelope)?;
+    if let [_, lower] = warp.boundaries.as_slice()
+      && let Some(path) = warp
+        .vml_fit_path
+        .as_ref()
+        .and_then(|fit| fit.authored_path.as_ref())
+      && let Some(path) = path.boundary(lower == commands)
+    {
+      boundary.vml_path = Some(Box::new(path));
+    }
+    Ok(boundary)
+  }
+
+  fn with_samples(segments: Vec<PathSeg>, samples: Arc<EnvelopeSamples>) -> Self {
+    Self {
+      segments,
+      ends: samples.ends.clone(),
+      total: samples.total,
+      envelope_samples: Some(samples),
+      vml_path: None,
+    }
   }
 
   fn from_commands(commands: &[PathCommand], office_envelope: bool) -> Result<Self, &'static str> {
@@ -252,15 +286,10 @@ impl TextWarpBoundary {
       return Err("outlined glyph text warp has no boundary segments");
     }
     if office_envelope
-      && let [PathSeg::Cubic(curve)] = segments.as_slice()
-      && let Some((total, samples)) = office_envelope_cubic_samples(*curve)
+      && segments.len() == 1
+      && let Some(samples) = EnvelopeSamples::new(&segments, None)
     {
-      return Ok(Self {
-        segments,
-        ends: vec![total],
-        total,
-        envelope_samples: Some(Box::new(samples)),
-      });
+      return Ok(Self::with_samples(segments, Arc::new(samples)));
     }
     let accuracy = TEXT_WARP_ARCLEN_ACCURACY_PT / segments.len() as f64;
     let mut total = 0.0;
@@ -276,19 +305,25 @@ impl TextWarpBoundary {
       ends,
       total,
       envelope_samples: None,
+      vml_path: None,
     })
   }
 
-  fn envelope_parameter(&self, position: f64) -> Option<f64> {
-    let table = self.envelope_samples.as_ref()?;
-    let index = position.clamp(0.0, 1.0) * OFFICE_ENVELOPE_INTERVALS as f64;
-    let lo = (index as usize).min(OFFICE_ENVELOPE_INTERVALS - 1);
-    Some(table[lo] + (table[lo + 1] - table[lo]) * (index - lo as f64))
+  fn envelope_parameter(&self, position: f64) -> Option<(usize, f64)> {
+    let samples = &self.envelope_samples.as_ref()?.parameters;
+    let index = position.clamp(0.0, 1.0) * (samples.len() - 1) as f64;
+    let lo = (index as usize).min(samples.len() - 2);
+    let t = samples[lo] + (samples[lo + 1] - samples[lo]) * (index - lo as f64);
+    let segment = (t as usize).min(self.segments.len() - 1);
+    Some((segment, t - segment as f64))
   }
 
   pub fn sample(&self, position: f64) -> Point {
-    if let Some(t) = self.envelope_parameter(position) {
-      return self.segments[0].eval(t);
+    if let Some(point) = self.vml_path.as_ref().and_then(|path| path.point(position)) {
+      return point;
+    }
+    if let Some((index, t)) = self.envelope_parameter(position) {
+      return self.segments[index].eval(t);
     }
     if self.total <= f64::EPSILON || position <= 0.0 {
       return self.segments[0].start();
@@ -311,47 +346,117 @@ impl TextWarpBoundary {
   }
 }
 
-/// GEL's single-cubic arc-length envelope integrates ten midpoint speeds and
-/// retains 50 parameters at equally spaced estimated distances. Native
-/// PowerPoint probes recover the table interpolation and its terminal drift.
-fn office_envelope_cubic_samples(
-  curve: CubicBez,
-) -> Option<(f64, [f64; OFFICE_ENVELOPE_INTERVALS + 1])> {
-  use kurbo::ParamCurveDeriv as _;
+/// GEL integrates ten midpoint speeds per cubic, then walks a single
+/// distance grid across the whole boundary. Each entry is the segment
+/// index plus the local Bezier parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvelopeSamples {
+  parameters: Vec<f64>,
+  ends: Vec<f64>,
+  total: f64,
+}
 
-  let derivative = curve.deriv();
-  let speed = |t: f64| derivative.eval(t).to_vec2().hypot();
-  let length = (0..10)
-    .map(|i| speed((f64::from(i) + 0.5) / 10.0))
-    .sum::<f64>()
-    / 10.0;
-  if length <= f64::EPSILON {
-    return None;
+impl EnvelopeSamples {
+  pub(super) fn from_device_path(
+    commands: &[PathCommand],
+    points_per_dot: f64,
+  ) -> Option<Arc<Self>> {
+    let segments = common_commands_to_bez_path(commands)
+      .segments()
+      .collect::<Vec<_>>();
+    Self::new(&segments, Some(points_per_dot)).map(Arc::new)
   }
-  let step = length / OFFICE_ENVELOPE_INTERVALS as f64;
-  let mut samples = [0.0; OFFICE_ENVELOPE_INTERVALS + 1];
-  let mut parameter: f64 = 0.0;
-  for next in &mut samples[1..] {
-    let mut previous_speed = length;
-    let mut midpoint_speed = speed((parameter + (step / length) * 0.5).min(1.0));
-    for _ in 1..32 {
-      if (midpoint_speed - previous_speed).abs() * 64.0 <= midpoint_speed {
-        break;
+
+  fn new(segments: &[PathSeg], device_scale: Option<f64>) -> Option<Self> {
+    // Keep the order of coefficient evaluation and incremental midpoint
+    // addition. At device precision a one-ulp change in length can put
+    // sample 49 just beyond the final segment.
+    let mut curves = Vec::with_capacity(segments.len());
+    let mut total = 0.0;
+    for segment in segments {
+      let PathSeg::Cubic(c) = segment else {
+        return None;
+      };
+      let first = c.p1 - c.p0;
+      let second = c.p2 - c.p1;
+      let last = c.p3 - c.p2;
+      let a = first * 3.0;
+      let b = (second - first) * 3.0;
+      let d = last - second * 2.0 + first;
+      let speed = move |t: f64| {
+        let v = (d * 3.0 * t + b * 2.0) * t + a;
+        (v.x * v.x + v.y * v.y).sqrt()
+      };
+      let mut midpoint = 0.05;
+      let mut length = 0.0;
+      for _ in 0..10 {
+        length += speed(midpoint);
+        midpoint += 0.1;
       }
-      let sum = midpoint_speed + previous_speed;
-      if sum <= f64::EPSILON {
+      length /= 10.0;
+      if !length.is_finite() || length <= f64::EPSILON {
         return None;
       }
-      previous_speed = midpoint_speed;
-      midpoint_speed = speed((parameter + step / sum).min(1.0));
+      total += length;
+      curves.push((length, speed));
     }
-    if midpoint_speed <= f64::EPSILON {
-      return None;
+    let step = total / OFFICE_ENVELOPE_INTERVALS as f64;
+    let mut parameters = Vec::with_capacity(OFFICE_ENVELOPE_INTERVALS + 1);
+    let mut start = 0.0;
+    for (index, (length, speed)) in curves.into_iter().enumerate() {
+      let distance = parameters.len() as f64 * step - start;
+      if distance > length {
+        return None;
+      }
+      let mut parameter = if distance > 0.0 {
+        distance / speed(distance * 0.5 / length)
+      } else {
+        0.0
+      };
+      while parameters.len() <= OFFICE_ENVELOPE_INTERVALS
+        && (device_scale.is_none() || parameters.len() as f64 * step - start <= length)
+      {
+        parameter = parameter.min(1.0);
+        parameters.push(index as f64 + parameter);
+        if parameters.len() > OFFICE_ENVELOPE_INTERVALS {
+          break;
+        }
+        let mut previous_speed = length;
+        let mut midpoint_speed = speed((parameter + step * 0.5 / length).min(1.0));
+        for _ in 1..32 {
+          if (midpoint_speed - previous_speed).abs() * 64.0 <= midpoint_speed {
+            break;
+          }
+          let sum = midpoint_speed + previous_speed;
+          if sum <= f64::EPSILON {
+            return None;
+          }
+          previous_speed = midpoint_speed;
+          midpoint_speed = speed((parameter + step / sum).min(1.0));
+        }
+        if midpoint_speed <= f64::EPSILON {
+          return None;
+        }
+        parameter += step / midpoint_speed;
+      }
+      start += length;
     }
-    parameter = (parameter + step / midpoint_speed).min(1.0);
-    *next = parameter;
+    total *= device_scale.unwrap_or(1.0);
+    let mut ends = Vec::with_capacity(segments.len());
+    for i in 1..segments.len() {
+      let n = parameters.partition_point(|&t| t < i as f64);
+      let lo = *parameters.get(n.checked_sub(1)?)?;
+      let hi = *parameters.get(n)?;
+      let grid = (n - 1) as f64 + (i as f64 - lo) / (hi - lo);
+      ends.push(total * grid / (parameters.len() - 1) as f64);
+    }
+    ends.push(total);
+    Some(Self {
+      parameters,
+      ends,
+      total,
+    })
   }
-  Some((length, samples))
 }
 
 pub fn text_warp_point(
@@ -495,6 +600,39 @@ mod tests {
   use super::*;
 
   #[test]
+  fn double_wave_uses_one_distance_grid_per_boundary() {
+    use super::super::{drawingml_custom_geometry::ArcSubdivision, drawingml_text_warp};
+    use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
+    // The same native PowerPoint label has 50 upper and 49 lower samples.
+    let paths = drawingml_text_warp::device_paths(
+      &a::PresetTextWarp {
+        preset: a::TextShapeValues::TextDoubleWave1,
+        ..Default::default()
+      },
+      0.0,
+      0.0,
+      2_826_095.0 / 1_524.0,
+      923_330.0 / 1_524.0,
+      ArcSubdivision::PowerPointEnvelope,
+    )
+    .unwrap();
+    assert_eq!(paths.len(), 2);
+    for (path, (count, end)) in paths.iter().zip([(50, 1.9994013301), (49, 1.9604133288)]) {
+      let samples = EnvelopeSamples::from_device_path(&path.commands, 0.12).unwrap();
+      assert_eq!(samples.parameters.len(), count);
+      assert!((samples.parameters[count - 1] - end).abs() < 1e-8);
+      let seam = samples.ends[0] / samples.total;
+      let boundary = TextWarpBoundary::with_samples(
+        common_commands_to_bez_path(&path.commands)
+          .segments()
+          .collect(),
+        samples,
+      );
+      assert!(boundary.sample(seam).distance(boundary.segments[0].end()) < 1e-8);
+    }
+  }
+
+  #[test]
   fn office_envelope_preserves_native_cubic_sample_positions() {
     let point = |x, y| LayoutPoint { x: Pt(x), y: Pt(y) };
     // PowerPoint's curved upper boundary in the original textCurveDown control.
@@ -549,6 +687,7 @@ mod tests {
         },
       ]],
       word_envelope: false,
+      envelope_samples: None,
       follow_path: None,
       vml_fit_path: None,
       vml_trim_band: None,

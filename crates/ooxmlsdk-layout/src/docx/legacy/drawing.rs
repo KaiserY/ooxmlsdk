@@ -27,21 +27,6 @@ pub(super) struct AnchoredDrawing {
   contour: Option<super::super::layout::FrameBounds>,
 }
 
-// An unframed bitmap has a whole-pixel enclosure centred on the saved
-// SPA rectangle. Word rounds the extent first, then the enclosure origin.
-// Only the part outside the bitmap adds space to its alignment frame.
-fn bitmap_alignment_outsets(offset: f32, extent: f32) -> (f32, f32) {
-  let pixel = units::POINTS_PER_CSS_PIXEL * units::TWIPS_PER_POINT;
-  let start = (offset * units::TWIPS_PER_POINT).round();
-  let size = (extent * units::TWIPS_PER_POINT).round();
-  let span = (size / pixel).round() * pixel;
-  let origin = ((start + (size - span) * 0.5) / pixel + 0.5).floor() * pixel;
-  (
-    units::twips_to_points((start - origin).max(0.0)),
-    units::twips_to_points((origin + span - start - size).max(0.0)),
-  )
-}
-
 impl AnchoredDrawing {
   fn new(cp: u32, item: InlineItem) -> Self {
     Self {
@@ -65,7 +50,7 @@ impl AnchoredDrawing {
       let aligned = frame.horizontal_alignment.is_some() || frame.vertical_alignment.is_some();
       let axis = |axis_aligned, offset, extent, start, end| {
         if aligned && start == 0.0 && end == 0.0 {
-          bitmap_alignment_outsets(offset, extent)
+          super::super::vml_picture::bitmap_alignment_outsets(offset, extent)
         } else if axis_aligned || start <= 0.0 {
           (start, end)
         } else {
@@ -669,8 +654,9 @@ fn import_shape(
       drawing.text_inset_bottom_pt,
     ] = insets;
     drawing.vml_text_box = Some(VmlTextBox {
+      authored_offset_pt: None,
       insets_pt: insets,
-      inscribed_ellipse: false,
+      rectangle: crate::docx::VmlTextRectangle::Frame,
     });
     if preset
       .as_ref()
@@ -1005,16 +991,11 @@ pub(in crate::docx) fn rgb(color: DocOfficeArtColor) -> Option<RgbColor> {
       let [tint, shade, _, slot] = value.to_le_bytes();
       let rgb = *crate::common::color_math::OFFICE_THEME_RGB.get(usize::from(slot & 15))?;
       let [_, r, g, b] = rgb.to_be_bytes();
-      let base = RgbColor { r, g, b };
-      let mut hsl = super::super::hsl_color(base);
-      if tint != u8::MAX {
-        hsl.apply_tint(1.0 - f32::from(tint) / 255.0);
-      } else if shade != u8::MAX {
-        hsl.apply_shade(f32::from(shade) / 255.0);
-      } else {
-        return Some(base);
-      }
-      Some(super::super::rgb_color(hsl))
+      Some(super::super::word_theme_rgb(
+        RgbColor { r, g, b },
+        tint,
+        shade,
+      ))
     }
     DocOfficeArtColor::Other(_) => None,
   }

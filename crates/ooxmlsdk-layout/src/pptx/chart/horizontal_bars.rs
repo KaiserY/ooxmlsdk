@@ -34,7 +34,8 @@ pub(super) fn automatic_layout(
 ) -> bool {
   style.layout_profile == ChartLayoutProfile::PowerPoint
     && automatic_cartesian_frame(chart)
-    && chart.title.is_none()
+    && chart.title_layout.is_none()
+    && chart.title_rotation_deg.abs() <= f32::EPSILON
     && chart.legend_layout.is_none()
     && !chart.legend_overlay
     && matches!(
@@ -124,6 +125,13 @@ impl CaptionBands {
       return self.category_line * (0.51 + category_label_offset(axis) / 400.0);
     };
     excel_category_label_gap(axis, self.category_line, device, 0.76 * self.category_line)
+  }
+
+  pub(super) fn level_metrics(self, axis: Option<&c::CategoryAxis>, device: f32) -> (f32, f32) {
+    (
+      self.category_line,
+      self.category_label_gap(axis, None) + LEVEL_INSET_PT * device,
+    )
   }
 
   pub(super) fn worksheet_category_stride(
@@ -261,10 +269,21 @@ pub(super) fn resolve_manual_plot(
   )
 }
 
+// A grouped axis starts at the 5pt chart inset. Each separator encloses
+// the caption, the axis gap and one extra half of a 1.5pt text inset.
+pub(super) const LEVEL_INSET_PT: f32 = 0.75;
+
+pub(super) struct Categories<'a> {
+  pub count: usize,
+  pub dates: Option<&'a [ChartCategoryTick]>,
+  pub levels: &'a [VerticalCategoryLevelLayout],
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Axes {
   pub(super) outer: PlotRect,
   category_band: f32,
+  value_band: f32,
   pub bands: CaptionBands,
   value_labels_visible: bool,
   worksheet: bool,
@@ -277,7 +296,11 @@ impl Axes {
     style: &ClusteredColumnStyle,
     legend_reservation: (Option<ChartLegendPosition>, f32),
     value_labels_visible: bool,
-    (category_count, date_ticks): (usize, Option<&[ChartCategoryTick]>),
+    Categories {
+      count: category_count,
+      dates: date_ticks,
+      levels,
+    }: Categories,
     metrics: &mut TextMetrics,
   ) -> Self {
     let device = style.stroke_scale;
@@ -314,7 +337,9 @@ impl Axes {
       // The legacy automatic viewport clears half the category label's
       // Windows line box at the end opposite the value captions. Native
       // 8–18pt label controls shift only this edge as the font grows.
-      (7.64 * device + bands.category_line * 0.5).max(11.0 * device)
+      // Preserve the measured inset to a thousandth of a point. Rounding
+      // it to a hundredth shifts individual bars across printer-dot ties.
+      (7.644 * device + bands.category_line * 0.5).max(11.0 * device)
     } else {
       11.0 * device
     };
@@ -351,8 +376,14 @@ impl Axes {
           };
           bands.worksheet_category_stride(axis, height / category_count.max(1) as f32, clearance)
         });
-      let category_width = chart
-        .categories
+      let leaf_labels = chart
+        .category_hierarchy
+        .as_ref()
+        .filter(|_| !levels.is_empty())
+        .map(|hierarchy| hierarchy.expanded_level(0));
+      let category_width = leaf_labels
+        .as_deref()
+        .unwrap_or(&chart.categories)
         .iter()
         .step_by(stride)
         .filter(|_| date_ticks.is_none())
@@ -369,7 +400,14 @@ impl Axes {
       } else {
         bands.category_label_gap(chart.category_axis, worksheet.then_some(device))
       };
-      6.5 * device + category_width + gap
+      if levels.is_empty() {
+        6.5 * device + category_width + gap
+      } else {
+        (5.0 + LEVEL_INSET_PT) * device
+          + category_width
+          + gap
+          + levels.iter().map(|level| level.band_width).sum::<f32>()
+      }
     } else {
       11.0 * device
     };
@@ -384,12 +422,23 @@ impl Axes {
         height,
       },
       category_band: category_band - 11.0 * device,
+      value_band: bottom_band - 11.0 * device,
       bands,
       value_labels_visible,
       worksheet,
     }
   }
 
+  pub(super) fn with_side_value_labels(mut self, on_top: bool) -> Self {
+    // Side captions need neither the bottom line box nor the half-width
+    // of the first and last numeric captions at each end of the plot.
+    if on_top {
+      self.outer.top -= self.value_band;
+    }
+    self.outer.height += self.value_band;
+    self.value_labels_visible = false;
+    self
+  }
   pub(super) fn increment_budget(self, value_text: &TextStyle) -> usize {
     // Native width and font controls place six intervals at 22.8 em on
     // the outer plot, before either category labels or numeric endpoints.
@@ -538,6 +587,12 @@ pub(super) struct WorksheetAxes {
   pub category_count: usize,
 }
 
+pub(super) struct AxisScene<'a> {
+  pub items: &'a mut Vec<PageItem>,
+  pub camera: Chart3DProjection,
+  pub mesh: Option<&'a mut word_pie_scene::Scene>,
+}
+
 pub(super) struct AxisTicks<'a> {
   pub values: &'a [(f64, String)],
   pub dates: Option<&'a [ChartCategoryTick]>,
@@ -656,16 +711,26 @@ impl WorksheetAxes {
     style: &ClusteredColumnStyle,
     ticks: AxisTicks<'_>,
     bands: CaptionBands,
-    mut scene: Option<(&mut Vec<PageItem>, Chart3DProjection)>,
+    mut scene: Option<AxisScene<'_>>,
   ) {
     let defaults = TickDefaults::for_layout(style);
     let plot = self.plot;
-    let camera = scene.as_ref().map(|(_, camera)| *camera);
+    let camera = scene.as_ref().map(|s| s.camera);
     let project = |x, y| camera.map_or((x, y), |camera| camera.project(x, y, 0.0));
     let mut edge = |items: &mut Vec<PageItem>, index, points: &[(f32, f32, f32)]| {
-      if let Some((scene, camera)) = &mut scene {
+      if let Some(scene) = &mut scene {
         if let crate::common::ShapeStyleValue::Paint(stroke) = &style.planar_axis_strokes[index] {
-          excel_3d::lower_scene_polyline(scene, *camera, points, stroke, style.stroke_scale);
+          if let Some(mesh) = scene.mesh.as_deref_mut() {
+            word_parallel_lines::bar_axis(mesh, scene.camera, points, stroke, style.stroke_scale);
+          } else {
+            word_parallel_lines::lower_styled_axis(
+              scene.items,
+              scene.camera,
+              points,
+              stroke,
+              style.stroke_scale,
+            );
+          }
         }
       } else {
         let [(x, y, _), (end_x, end_y, _), ..] = points else {
@@ -682,7 +747,14 @@ impl WorksheetAxes {
       let slot = crossing.map_or(0.0, |value| {
         (value - 1.0).clamp(0.0, self.category_count as f64) as f32
       });
-      let y = self.category_boundary_y(slot, chart.category_axis_reversed);
+      let mut y = self.category_boundary_y(slot, chart.category_axis_reversed);
+      // The axes sit just outside the physical planes. A coincident
+      // gridline or floor outline keeps its original model coordinates.
+      if let Some(camera) = camera.filter(|p| p.right_angle_axes)
+        && (y - (plot.top + plot.height)).abs() < 0.001
+      {
+        y += camera.parallel_floor_input_offset();
+      }
       edge(
         items,
         1,
@@ -751,7 +823,12 @@ impl WorksheetAxes {
       });
     if let Some((major_mark, minor_mark, skip)) = category {
       let pen = Self::axis_pen(style, 0);
-      let x = self.category_axis_x(chart);
+      let mut x = self.category_axis_x(chart);
+      if let Some(camera) = camera.filter(|p| p.right_angle_axes)
+        && (x - plot.left).abs() < 0.001
+      {
+        x -= 2.0 * camera.parallel_plane_guard() * camera.input.width / camera.model_width;
+      }
       let top = plot.top;
       let bottom = plot.top + plot.height;
       // The wall outline owns the receding boundary of the scene.
@@ -779,10 +856,20 @@ impl WorksheetAxes {
             }) as f32
               * plot.height
         };
+        // A shifted axis has a closing mark only when the final
+        // boundary falls on a major interval, even for explicit steps.
+        let closing = chart.category_axis_shifted
+          && match dates {
+            [.., previous, last] => {
+              (2.0 * last.gridline_position - previous.gridline_position - 1.0).abs() < 1e-9
+            }
+            [only] => (only.position - 0.5).abs() < 1e-9,
+            [] => false,
+          };
         let boundaries = dates
           .iter()
           .map(|tick| tick.gridline_position)
-          .chain(chart.category_axis_shifted.then_some(1.0));
+          .chain(closing.then_some(1.0));
         let positions = minor.and_then(|_| {
           date_axis_minor_tick_positions_with_maximum_auto_increment_count(
             chart,

@@ -1,11 +1,13 @@
 //! PowerPoint fixed output paints pictographic emoji as individual bitmaps.
 
+pub(super) mod grayscale;
+
 use super::{
   GraphemeClusterSegmenter, PageItem, PptxFixedOutputProfile, TextItem, TextMetrics, common,
   common_rect, common_text_run, powerpoint_padded_character_cell, powerpoint_sampled_image_bounds,
   powerpoint_text_effect_image, powerpoint_text_effect_run_advance,
-  powerpoint_text_effect_source_bounds, powerpoint_text_shadow_sample_bounds,
-  pptx_text_baseline_offset, shape_paint_bounds, shared_symbol, units,
+  powerpoint_text_effect_source_bounds, pptx_text_baseline_offset, shape_paint_bounds,
+  shared_symbol, units,
 };
 use common::drawingml_image_effects::{
   EffectOutputBounds, ImageEffectContainer, ImageEffectContainerKind,
@@ -51,7 +53,7 @@ pub(super) fn contains_bitmap_emoji(text: &TextItem) -> bool {
       .is_some_and(shared_symbol::symbol_transport_font)
 }
 
-fn is_bitmap_emoji(character: char) -> bool {
+pub(super) fn is_bitmap_emoji(character: char) -> bool {
   // This fixed-output switch uses the pictographic range of the Emoji
   // property, including default text-presentation characters. ASCII keycap
   // bases and the Latin-1 copyright and registered signs remain text.
@@ -146,39 +148,71 @@ fn rasterize(
   let density = profile.pixels_per_point();
   if text.style.rotation_deg == 0.0
     && path.stroke.is_none()
-    && matches!(path.fill, common::Fill::Solid(_))
+    && let common::Fill::Solid(color) = path.fill
   {
-    // Solid pictographs use the same padded character cell as native
-    // character effects. Its printer phase owns the glyph's bitmap samples.
+    // The printer surface includes both endpoints of the character cell.
+    // Its PDF rectangle ends at the centre of the final printer pixel.
     let cell = bitmap_source_cell(text, metrics);
-    let sample =
-      powerpoint_text_shadow_sample_bounds(common::Rect::default(), cell, 0.0, density, None);
-    // The PDF keeps the full printer extent of the cell and the bitmap takes
-    // the complete device pixels in that extent.
-    let width_px = (sample.size.width.0 * density).floor().max(1.0) as u32;
-    let height_px = (sample.size.height.0 * density).floor().max(1.0) as u32;
-    if sample.origin.x.0 <= ink.origin.x.0
-      && sample.origin.y.0 <= ink.origin.y.0
-      && sample.origin.x.0 + sample.size.width.0 >= ink.origin.x.0 + ink.size.width.0
-      && sample.origin.y.0 + sample.size.height.0 >= ink.origin.y.0 + ink.size.height.0
+    let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+    let dots = |v: f32| (v / dot).floor();
+    let left = dots(cell.left_pt);
+    let top = dots(cell.top_pt);
+    let width_px = (dots(cell.right_pt) - left + 1.0) as u32;
+    let height_px = (dots(cell.bottom_pt) - top + 1.0) as u32;
+    let bounds = common_rect(
+      left * dot,
+      top * dot,
+      (width_px as f32 - 0.5) * dot,
+      (height_px as f32 - 0.5) * dot,
+    );
+    if bounds.origin.x.0 <= ink.origin.x.0
+      && bounds.origin.y.0 <= ink.origin.y.0
+      && bounds.origin.x.0 + bounds.size.width.0 >= ink.origin.x.0 + ink.size.width.0
+      && bounds.origin.y.0 + bounds.size.height.0 >= ink.origin.y.0 + ink.size.height.0
       && raster::fixed_output_effect_raster_size_fits(width_px, height_px)
     {
-      let half_sample = 0.5 / density;
-      let scale_x = width_px as f32 / (sample.size.width.0 + half_sample);
-      let scale_y = height_px as f32 / (sample.size.height.0 + half_sample);
-      let mapping = raster::PageToRasterMapping {
+      let baseline = text.y_pt + pptx_text_baseline_offset(text, metrics);
+      // Over the bitmap glyph limit Direct2D draws the unhinted
+      // outline directly. Snap only the baseline, retaining horizontal phase.
+      let scale = f64::from(dot).recip();
+      let transform = kurbo::Affine::new([
+        scale,
+        0.,
+        0.,
+        scale,
+        -f64::from(left),
+        f64::from(-top + (baseline / dot).round() - baseline / dot),
+      ]);
+      let outline =
+        transform * common::text_warp_projection::common_commands_to_bez_path(&path.commands);
+      let coverage = ooxmlsdk_render::coverage::grayscale_glyph_mask(
+        &outline,
         width_px,
         height_px,
-        scale_x,
-        scale_y,
-        translate_x: -sample.origin.x.0 * scale_x,
-        translate_y: -sample.origin.y.0 * scale_y,
-        text_hinting: None,
+        ooxmlsdk_render::coverage::GlyphCoverage::Printer,
+      )?;
+      let printer = image::RgbaImage::from_fn(width_px, height_px, |x, y| {
+        let alpha = (u16::from(coverage[(x, y)][0]) * u16::from(color.a) + 127) / 255;
+        image::Rgba([color.r, color.g, color.b, alpha as u8])
+      });
+      let output = |pixels: u32| {
+        (pixels as f32 * (profile.raster_dpi / units::OFFICE_FIXED_OUTPUT_DPI).min(1.0))
+          .floor()
+          .max(1.0) as u32
       };
-      let bitmap =
-        raster::rasterize_powerpoint_effect_paint(vec![common::DisplayItem::Path(path)], mapping)?;
-      let bounds =
-        powerpoint_sampled_image_bounds(sample, bitmap.width(), bitmap.height(), density);
+      let size = (output(width_px), output(height_px));
+      let mut bitmap = raster::resize_printer_bitmap(printer, size);
+      if width_px.max(height_px) >= ooxmlsdk_render::gdiplus_resample::GDIPLUS_BITMAP_AREA_THRESHOLD
+      {
+        // Match the Q15 reciprocal used when GDI+ exposes a PARGB
+        // printer surface as straight RGB. The bilinear path already does so.
+        for pixel in bitmap.pixels_mut() {
+          let [r, g, b, a] = pixel.0;
+          let associated = [r, g, b].map(|v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8);
+          let [r, g, b] = ooxmlsdk_render::gdiplus_resample::gdiplus_unassociate_rgb(associated, a);
+          *pixel = image::Rgba([r, g, b, a]);
+        }
+      }
       return powerpoint_text_effect_image(&bitmap, bounds, text);
     }
   }

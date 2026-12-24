@@ -54,6 +54,7 @@ mod presentation_scatter;
 mod rich_title;
 mod series_lines;
 mod shadow_plane;
+mod split_pie;
 pub(crate) mod trendline_label;
 mod word_area_3d;
 mod word_bubble;
@@ -65,7 +66,6 @@ mod word_pie_layout;
 mod word_pie_scene;
 mod word_pie_shadow;
 mod word_scene_tiles;
-mod word_split_pie;
 pub(crate) mod worksheet_3d;
 
 const TEXT_LINE_HEIGHT_SCALE: f32 = 1.2;
@@ -173,13 +173,8 @@ const WORD_NUMERIC_AXIS_MINIMUM_HORIZONTAL_PITCH_EM: f32 = 3.0;
 // because a vertical-axis parent label is rotated by 90 degrees.
 const MULTILEVEL_HORIZONTAL_LEVEL_GAP_EM: f32 = 0.63;
 const MULTILEVEL_VERTICAL_LEVEL_GAP_EM: f32 = 1.05;
-// A complex category axis on the physical Y axis keeps additional end
-// clearance inside the automatic plot. The immutable Word fixed output for
-// the three-level horizontal-bar control is four fifths of a label line box
-// shorter than the structurally matching ordinary horizontal-bar profile,
-// split one fifth at the top and three fifths at the bottom. Expressing the
-// measured difference in line boxes keeps it independent of chart-frame size
-// and hierarchy depth.
+// Legacy clearance for unmeasured vertical axes. Measured Word bars
+// derive the two endpoints independently of the category hierarchy.
 const MULTILEVEL_VERTICAL_PLOT_TOP_INSET_LINES: f32 = 0.2;
 const MULTILEVEL_VERTICAL_PLOT_BOTTOM_INSET_LINES: f32 = 0.6;
 
@@ -240,6 +235,8 @@ pub(crate) struct ClusteredColumnStyle {
   /// Automatic worksheet charts that share Excel's measured category bands.
   pub worksheet_category_layout: Option<WorksheetCategoryLayout>,
   pub pivot_field_buttons: Option<pivot_buttons::PivotFieldButtons>,
+  /// The worksheet origin in chart coordinates, shared by pattern fills
+  /// and the legacy bar chart's printer grid across page breaks.
   pub worksheet_pattern_offset: Option<crate::common::Point>,
   /// Use the Excel 2007 producer defaults where the worksheet layout reads them.
   pub excel_2007_chart_defaults: bool,
@@ -251,7 +248,7 @@ pub(crate) struct ClusteredColumnStyle {
   pub title_top_adjustment_ratio: f32,
   pub title: TextStyle,
   pub title_rich_style: Option<ChartTitleRichStyle>,
-  pub title_fill_color: Option<RgbColor>,
+  pub title_frame_style: ChartBoxStyle,
   pub label: TextStyle,
   pub table_border: Option<crate::common::ShapeStyleValue<crate::common::Stroke<'static>>>,
   pub table_label_fill: Option<crate::common::Color>,
@@ -287,6 +284,7 @@ pub(crate) struct ClusteredColumnStyle {
   pub category_major_gridline_stroke: Option<crate::common::Stroke<'static>>,
   pub category_minor_gridline_stroke: Option<crate::common::Stroke<'static>>,
   pub worksheet_3d_print: Option<WorksheetChartPrint>,
+  pub worksheet_ticks: Option<excel_chart::WorksheetValueTicks>,
   pub worksheet_plot_surface: Option<WorksheetPlotSurface>,
   pub worksheet_series_axis: Option<excel_3d::SeriesAxisPens>,
   pub series_axis_strokes: Vec<Option<crate::common::Stroke<'static>>>,
@@ -352,6 +350,19 @@ pub(crate) struct ClusteredColumnStyle {
 }
 
 impl ClusteredColumnStyle {
+  fn series_grid_origin(&self, frame_x: f32) -> [f32; 2] {
+    match self.worksheet_category_layout {
+      Some(WorksheetCategoryLayout::PivotColumns { .. }) => [frame_x, 0.0],
+      // Apply the sheet translation after snapping. A fractional anchor
+      // or a scrolled continuation page need not start on this grid.
+      Some(WorksheetCategoryLayout::Bars { page_clip }) if self.excel_2007_chart_defaults => {
+        let origin = self.worksheet_pattern_offset.unwrap_or(page_clip.origin);
+        [origin.x.0, origin.y.0]
+      }
+      _ => [0.0, 0.0],
+    }
+  }
+
   fn uses_classic_worksheet_columns(&self) -> bool {
     self.chart_style_id <= 32
       && self.worksheet_category_layout == Some(WorksheetCategoryLayout::Columns)
@@ -715,10 +726,9 @@ fn word_uses_hidden_vertical_value_band(
 
 fn word_titled_bottom_band_height(
   has_word_titled_bottom_layout: bool,
-  horizontal_bar_only: bool,
   frame_height_pt: f32,
 ) -> f32 {
-  if has_word_titled_bottom_layout && !horizontal_bar_only {
+  if has_word_titled_bottom_layout {
     profiles::WORD_TITLED_BOTTOM_DEVICE_BAND_HEIGHT_PT
   } else {
     frame_height_pt
@@ -726,6 +736,9 @@ fn word_titled_bottom_band_height(
 }
 
 fn east_asian_chart_script(text: &str, style: &TextStyle) -> Option<TextScript> {
+  if text.is_ascii() {
+    return None;
+  }
   script_direction_runs(text, FontSize(style.font_size_pt), style.small_caps)
     .into_iter()
     .map(|run| run.script)
@@ -1069,18 +1082,17 @@ pub(crate) fn lower_clustered_column_chart(
     automatic_title,
     style,
     &|items, bounds, _| {
-      if let Some(color) = style.title_fill_color {
-        items.push(PageItem::Rect(RectItem {
-          x_pt: bounds.origin.x.0,
-          y_pt: bounds.origin.y.0,
-          width_pt: bounds.size.width.0,
-          height_pt: bounds.size.height.0,
-          fill_color: Some(color),
-          fill_opacity: 1.0,
-          stroke: None,
-          stroke_opacity: 1.0,
-        }));
-      }
+      push_chart_box(
+        items,
+        PlotRect {
+          left: bounds.origin.x.0,
+          top: bounds.origin.y.0,
+          width: bounds.size.width.0,
+          height: bounds.size.height.0,
+        },
+        &style.title_frame_style,
+        style.stroke_scale,
+      );
     },
   )
 }
@@ -1305,6 +1317,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       .series
       .iter()
       .all(|series| series.kind == ChartSeriesKind::Column);
+  let word_column_layout = word_automatic_column_layout(chart, style, Some(automatic_title));
   let initial_cartesian_band_layout = automatic_cartesian_band_layout(chart, style);
   let presentation_cartesian_band_layout =
     initial_cartesian_band_layout && style.layout_profile == ChartLayoutProfile::PowerPoint;
@@ -1380,6 +1393,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     .worksheet_category_layout
     .is_some_and(|layout| layout.measures_line_bands(chart));
   let manual_worksheet_line = worksheet_line_bands && chart.plot_layout.is_some();
+  let manual_line_plot = manual_worksheet_line
+    || (legacy_inner_category_layout && chart.series[0].kind == ChartSeriesKind::Line);
   let worksheet_line_category_placement = chart
     .category_axis
     .filter(|axis| {
@@ -1488,7 +1503,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   let presentation_scatter_titles =
     presentation_scatter::AxisTitles::automatic(frame, chart, style, axis_scales[0], &mut metrics);
   let presentation_scatter_layout = presentation_scatter_titles.is_some();
+  let presentation_bars = horizontal_bars::automatic_layout(chart, style);
   let presentation_title_layout = presentation_cartesian_band_layout
+    || presentation_bars
     || presentation_date_bands
     || presentation_radar_layout
     || presentation_scatter_layout;
@@ -1502,6 +1519,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     .zip(style.title_rich_style.as_ref())
     .filter(|_| {
       (presentation_cartesian_band_layout
+        || presentation_bars
         || presentation_radar_layout
         || worksheet_rich_title
         || (parallel_chartsheet_columns && chart.title_rotation_deg.abs() <= f32::EPSILON)
@@ -1528,7 +1546,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     .filter(|_| rich_title_layout.is_none())
     .filter(|title| {
       (presentation_title_layout
-        || word_automatic_titled_column_layout(chart, style, Some(automatic_title))
+        || word_column_layout
         || word_scatter_layout
         || excel_scatter_layout
         || measured_excel_title
@@ -1631,7 +1649,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           &mut metrics,
         );
       }
-      if presentation_scatter_layout && let Some(manual) = chart.title_layout {
+      if worksheet_columns && chart.title_rotation_deg.abs() > f32::EPSILON {
+        layout.rotate_worksheet_title(frame, chart.title_rotation_deg, chart.title_layout);
+        layout
+      } else if presentation_scatter_layout && let Some(manual) = chart.title_layout {
         layout.bounds = apply_manual_text_layout(frame, layout.bounds, manual);
         layout
       } else if (manual_title || excel_scatter_layout || presentation_cartesian_band_layout)
@@ -1650,7 +1671,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       return title.bounds.height;
     }
     if let Some(title) = &measured_title_layout {
-      return title.bounds.height;
+      return if title.rotation_center.is_some() {
+        title.rotated_size().height
+      } else {
+        title.bounds.height
+      };
     }
     let rotation_radians = (style.title.rotation_deg + chart.title_rotation_deg).to_radians();
     if rotation_radians.abs() <= f32::EPSILON {
@@ -1687,7 +1712,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     .series
     .iter()
     .all(|series| series.kind == ChartSeriesKind::Bar);
-  let has_word_titled_single_line_no_legend = word_titled_single_line_no_legend(chart, style);
+  // The measured line layout already reserves the title and both axis bands.
+  // Applying the older fixed insets afterward also moves every gridline.
+  let word_single_line_fallback =
+    !word_line_layout && word_titled_single_line_no_legend(chart, style);
   let scatter_only = chart.series.iter().all(|series| {
     matches!(
       series.kind,
@@ -1779,23 +1807,23 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   let parallel_axes =
     presentation_parallel.then(|| parallel_columns::Axes::new(chart, category_count, scale));
   let primary_value_axis_on_right = parallel_axes.map_or_else(
-    || chart.value_axis.is_some_and(value_axis_is_on_right),
+    || {
+      chart.value_axis.is_some_and(value_axis_is_on_right)
+        ^ (word_line_layout && chart.category_axis_reversed)
+    },
     |a| {
       a.value_labels
         .edge(chart.category_axis_reversed)
         .unwrap_or(chart.category_axis_reversed)
     },
   );
-  let value_tick_labels_visible = value_axis_visible
-    && !radar_only
-    && !horizontal_bar_only
-    && chart.value_axis.is_none_or(|axis| {
-      axis
-        .tick_label_position
-        .as_ref()
-        .is_none_or(|position| position.val != Some(c::TickLabelPositionValues::None))
-    });
+  let value_tick_labels_visible =
+    !radar_only && !horizontal_bar_only && chart.value_axis.is_none_or(value_axis_has_labels);
   let value_gridlines_visible = !radar_only
+    && !matches!(
+      style.value_major_gridline_stroke,
+      crate::common::ShapeStyleValue::NoPaint
+    )
     && !horizontal_bar_only
     && chart
       .value_axis
@@ -1989,17 +2017,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   } else {
     Vec::new()
   };
-  let vertical_category_level_layouts =
-    if horizontal_bar_only && let Some(hierarchy) = category_hierarchy {
-      vertical_category_level_layouts(
-        hierarchy,
-        frame.height_pt,
-        &style.category_label,
-        &mut metrics,
-      )
-    } else {
-      Vec::new()
-    };
   let category_label_height = category_leaf_label_height
     + hierarchical_category_level_layouts
       .iter()
@@ -2146,21 +2163,23 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     profiles::CartesianLayoutAdjustment::default()
   };
   let has_word_titled_bottom_layout = word_automatic_titled_bottom_layout(chart, style);
+  // Word's planar bars use the same physical axis bands with and without
+  // title/legend. The title and legend consume space outside those bands.
+  let measured_word_bars = horizontal_bar_only
+    && style.layout_profile == ChartLayoutProfile::Word
+    && chart.plot_layout.is_none()
+    && chart.view_3d.is_none()
+    && chart.category_axis_title.is_none()
+    && chart.value_axis_title.is_none()
+    && chart.data_table.is_none()
+    && (has_word_titled_bottom_layout || (!has_layout_title && !has_layout_reserving_legend));
   let word_titled_bottom_adjustment = if has_word_titled_bottom_layout {
-    if horizontal_bar_only {
-      profiles::WORD_TITLED_BOTTOM_HORIZONTAL_BAR
-    } else {
-      profiles::WORD_TITLED_BOTTOM_LEGEND
-    }
+    profiles::WORD_TITLED_BOTTOM_LEGEND
   } else {
     profiles::CartesianLayoutAdjustment::default()
   };
-  let has_word_titled_bottom_device_bands = has_word_titled_bottom_layout && !horizontal_bar_only;
-  let automatic_band_height_pt = word_titled_bottom_band_height(
-    has_word_titled_bottom_layout,
-    horizontal_bar_only,
-    frame.height_pt,
-  );
+  let automatic_band_height_pt =
+    word_titled_bottom_band_height(has_word_titled_bottom_layout, frame.height_pt);
   let powerpoint_derived_title_adjustment =
     if legacy_powerpoint_derived_title && has_side_legend && chart.plot_layout.is_none() {
       if horizontal_bar_only {
@@ -2273,8 +2292,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   );
 
   // Office's automatic chart layout reserves semantic bands around the plot:
-  // title, value labels, category labels, and legend. The distances scale with
-  // chart height, while actual label widths determine the left plot inset.
+  // title, value labels, category labels, and legend. The host supplies the
+  // reference height. Measured axis labels can further constrain the plot.
   let title_top = frame.y_pt
     + automatic_band_height_pt
       * if style.layout_profile == ChartLayoutProfile::Excel
@@ -2563,7 +2582,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     plot_top += frame.height_pt * profiles::EXCEL_UNSHIFTED_SIDE_LINE.plot_top_ratio;
     plot_bottom += frame.height_pt * profiles::EXCEL_UNSHIFTED_SIDE_LINE.plot_bottom_ratio;
   }
-  if horizontal_bar_only && category_hierarchy.is_some() {
+  if horizontal_bar_only && category_hierarchy.is_some() && !measured_word_bars {
     plot_top += category_label_line_height * MULTILEVEL_VERTICAL_PLOT_TOP_INSET_LINES;
     plot_bottom -= category_label_line_height * MULTILEVEL_VERTICAL_PLOT_BOTTOM_INSET_LINES;
   }
@@ -2585,8 +2604,13 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     return Vec::new();
   }
 
-  let value_number_format =
-    vertical_axis_number_format_code(chart, 0).or(percent_stacked.then_some("0%"));
+  let value_number_format = style
+    .worksheet_ticks
+    .as_ref()
+    .filter(|_| !percent_stacked)
+    .and_then(|ticks| ticks.linked_format.as_deref())
+    .or_else(|| vertical_axis_number_format_code(chart, 0))
+    .or(percent_stacked.then_some("0%"));
   let value_display_unit = chart.value_axis.map_or(1.0, value_axis_display_unit);
   let spaced_tick_format = value_number_format.filter(|code| {
     (presentation_cartesian_band_layout
@@ -2598,20 +2622,21 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       && code.contains(['_', '*', '?'])
       || (legacy_inner_category_layout || worksheet_pivot_columns) && code.contains(' ')
   });
+  let format_value_tick = |value| {
+    let display_value = value / value_display_unit;
+    spaced_tick_format
+      .and_then(|code| crate::xlsx::chart_number_with_spacing(display_value, code))
+      .unwrap_or_else(|| {
+        crate::render::chart::format_chart_axis_number(display_value, value_number_format)
+      })
+  };
   let value_tick_labels = |scale: crate::render::chart::LinearAxisScale| {
     format_scale_ticks(
       scale.minimum,
       scale.maximum,
       scale.major_unit,
       scale.logarithmic_base,
-      |value| {
-        let display_value = value / value_display_unit;
-        spaced_tick_format
-          .and_then(|code| crate::xlsx::chart_number_with_spacing(display_value, code))
-          .unwrap_or_else(|| {
-            crate::render::chart::format_chart_axis_number(display_value, value_number_format)
-          })
-      },
+      format_value_tick,
     )
   };
   let tick_labels = value_tick_labels(scale);
@@ -2692,11 +2717,30 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   let value_layout_text = chart_layout_text(
     &style.value_label,
     presentation_numeric_bands
+      || presentation_date_bands
       || presentation_manual_cartesian
       || presentation_parallel
       || excel_date_line_layout,
   );
-  let maximum_tick_width = if value_tick_labels_visible {
+  // A fixed endpoint can fall between painted ticks. PowerPoint reserves
+  // its numeric band from both limits and one interval inside each.
+  let date_value_width = |scale: crate::render::chart::LinearAxisScale,
+                          metrics: &mut TextMetrics| {
+    let step = scale.logarithmic_base.unwrap_or(scale.major_unit);
+    [
+      scale.minimum,
+      scale.minimum + step,
+      scale.maximum - step,
+      scale.maximum,
+    ]
+    .into_iter()
+    .filter(|v| (scale.minimum..=scale.maximum).contains(v))
+    .map(|v| word_chart_tick_label_width(&format_value_tick(v), &value_layout_text, metrics))
+    .fold(0.0_f32, f32::max)
+  };
+  let maximum_tick_width = if presentation_date_bands && value_tick_labels_visible {
+    date_value_width(scale, &mut metrics)
+  } else if value_tick_labels_visible {
     measured_tick_labels
       .iter()
       .map(|(_, label)| {
@@ -2706,9 +2750,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           || excel_date_line_layout
           || word_category_title_column_layout
           || word_quarter_turn_labels.is_some()
-          || word_automatic_titled_column_layout(chart, style, Some(automatic_title))
+          || word_column_layout
           || initial_cartesian_band_layout
           || presentation_scatter_layout
+          || (presentation_manual_cartesian && presentation_columns)
           || word_manual_filled_column_layout(chart, style)
           || chartsheet_columns
           || manual_category_axes
@@ -2764,8 +2809,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     })
     .collect::<Vec<_>>();
   let word_combination_layout = word_automatic_combination_layout(chart, style);
-  let word_titled_column_layout =
-    word_automatic_titled_column_layout(chart, style, Some(automatic_title));
   let band_category_rotation = if initial_cartesian_band_layout {
     automatic_band_category_rotation(
       chart,
@@ -2780,7 +2823,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   };
   let mut category_layout_text = chart_layout_text(
     &style.category_label,
-    presentation_numeric_bands || presentation_parallel,
+    presentation_numeric_bands || presentation_date_bands || presentation_parallel,
   );
   if presentation_cartesian_band_layout
     && band_category_rotation.abs() > f32::EPSILON
@@ -2793,7 +2836,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   let cartesian_band_layout = initial_cartesian_band_layout
     && (presentation_cartesian_band_layout || band_category_rotation.abs() <= f32::EPSILON);
   let automatic_column_or_line_layout =
-    word_titled_column_layout || cartesian_band_layout || word_line_layout;
+    word_column_layout || cartesian_band_layout || word_line_layout;
   let word_bottom_column_categories = word_automatic_bottom_column_category_layout(chart, style);
   let word_manual_bottom_layout = word_manual_bottom_cartesian_layout(chart, style);
   let word_manual_filled_column_layout = word_manual_filled_column_layout(chart, style);
@@ -2853,6 +2896,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     })
     .or(
       (presentation_cartesian_band_layout
+        || presentation_bars
         || presentation_radar_layout
         || excel_radar_layout
         || excel_date_line_layout
@@ -2943,10 +2987,27 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       })
       .fold(0.0, f32::max)
   });
-  let measured_bar_axes =
-    (measured_worksheet_bars || horizontal_bars::automatic_layout(chart, style)).then(|| {
+  let vertical_category_level_layouts =
+    if horizontal_bar_only && let Some(hierarchy) = category_hierarchy {
+      vertical_category_level_layouts(
+        hierarchy,
+        frame.height_pt,
+        &style.category_label,
+        measured_word_bars.then(|| {
+          horizontal_bars::CaptionBands::measure(style, &mut metrics)
+            .level_metrics(chart.category_axis, style.stroke_scale)
+        }),
+        &mut metrics,
+      )
+    } else {
+      Vec::new()
+    };
+  let measured_bar_axes = (measured_word_bars || measured_worksheet_bars || presentation_bars)
+    .then(|| {
       let device = style.stroke_scale;
-      let reservation = if has_side_legend {
+      let reservation = if measured_word_bars && has_word_titled_bottom_layout {
+        word_symbol_legend_reservation(frame, chart, style, scale, &mut metrics)
+      } else if has_side_legend {
         // An authored legend with no entries keeps the frame and the plot gap.
         side_legend_width.max(6.0 * device) + 6.0 * device
       } else if (has_bottom_legend || has_top_legend)
@@ -2956,10 +3017,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       } else {
         0.0
       };
-      let title_band = if measured_worksheet_bars {
-        automatic_title_band
+      let title_band = if measured_word_bars {
+        word_scatter_title_band(chart, style, &mut metrics)
       } else {
-        0.0
+        automatic_title_band
       };
       let [left_title, right_title] = excel_side_bands
         .as_ref()
@@ -2975,7 +3036,15 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         style,
         (legend_position, reservation),
         horizontal_value_tick_labels_visible,
-        (category_count, date_ticks.as_deref()),
+        horizontal_bars::Categories {
+          count: category_count,
+          dates: date_ticks.as_deref(),
+          levels: if measured_word_bars {
+            &vertical_category_level_layouts
+          } else {
+            &[]
+          },
+        },
         &mut metrics,
       )
     });
@@ -3249,18 +3318,16 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       0.0
     }
     + frame.height_pt * excel_vary_colors_data_table_adjustment.tick_left_ratio;
-  if has_word_titled_single_line_no_legend {
+  if word_single_line_fallback {
     tick_left = frame.x_pt + WORD_TITLED_SINGLE_LINE_TICK_LEFT_PT * style.stroke_scale;
   }
   let tick_gap =
-    if (measured_worksheet_axis_bands || manual_worksheet_date_line) && value_tick_labels_visible {
+    if (measured_worksheet_axis_bands || manual_worksheet_date_line || excel_date_line_layout)
+      && value_tick_labels_visible
+    {
       manual_value_label_gap
     } else if excel_date_line_layout {
-      if value_tick_labels_visible {
-        word_chart_natural_line_height(value_vertical) * 0.76
-      } else {
-        0.0
-      }
+      0.0
     } else if measured_excel_category_bands
       && chart.pivot_source.is_some()
       && !embedded_pivot_columns
@@ -3297,7 +3364,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       word_scatter_value_line * 0.76
     } else if (word_combination_layout || word_manual_bottom_layout) && value_tick_labels_visible {
       word_scatter_value_line * profiles::WORD_HORIZONTAL_BAR_AXIS_BAND_LINE_HEIGHTS * 0.5
-    } else if has_word_titled_single_line_no_legend && value_tick_labels_visible {
+    } else if word_single_line_fallback && value_tick_labels_visible {
       style.value_label.font_size_pt * WORD_TITLED_SINGLE_LINE_TICK_GAP_EM
     } else if fixed_excel_category_layout && value_tick_labels_visible {
       metrics
@@ -3526,50 +3593,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           * style.stroke_scale
         - legend_width;
     }
-    if style.layout_profile == ChartLayoutProfile::Word
-      && !has_layout_title
-      && !has_layout_reserving_legend
-      && chart.plot_layout.is_none()
-      && chart.view_3d.is_none()
-      && category_hierarchy.is_none()
-      && chart.category_axis_title.is_none()
-      && chart.value_axis_title.is_none()
-      && chart.data_table.is_none()
-    {
-      // Word's PlotArea includes the labels, whereas InsideWidth/Height
-      // exclude them. Width/height, independent axis-font, hidden-label and
-      // font-face controls retain fixed outer insets. In particular, the
-      // final numeric label needs half its width beyond the right endpoint;
-      // a frame-height ratio loses that reservation on horizontal bars.
-      let device = style.stroke_scale;
-      let category_band = metrics
-        .vertical_metrics_for_text("Mg", &style.category_label)
-        .line_height_pt()
-        * profiles::WORD_HORIZONTAL_BAR_AXIS_BAND_LINE_HEIGHTS;
-      let value_band = metrics
-        .vertical_metrics_for_text("0", &style.value_label)
-        .line_height_pt()
-        * profiles::WORD_HORIZONTAL_BAR_AXIS_BAND_LINE_HEIGHTS;
-      plot_left = frame.x_pt + 6.5 * device + category_width + category_band * 0.5;
-      plot_top = frame.y_pt + 11.0 * device;
-      let endpoint_width = if horizontal_value_tick_labels_visible {
-        tick_labels
-          .iter()
-          .max_by(|(left, _), (right, _)| left.total_cmp(right))
-          .map_or(0.0, |(_, label)| {
-            metrics.measure_text(label, &style.value_label)
-          })
-      } else {
-        0.0
-      };
-      plot_right = frame.x_pt + frame.width_pt - 11.0 * device - endpoint_width * 0.5;
-      plot_bottom = frame.y_pt + frame.height_pt
-        - if horizontal_value_tick_labels_visible {
-          6.5 * device + value_band
-        } else {
-          11.0 * device
-        };
-    }
   }
   if measured_scatter_layout {
     // COM Inside* excludes axis labels. Width/height and independent-axis-font
@@ -3647,10 +3670,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         endpoint_inset
       };
     if (word_manual_filled_column_layout || word_area_model.is_some()) && has_bottom_legend {
-      let slot =
-        word_chart_symbol_line_height(metrics.vertical_metrics_for_text("Mg", &style.legend)) * 0.9;
-      let legend =
-        word_bottom_legend_reservation_with_slot(frame, chart, style, scale, &mut metrics, slot);
+      let legend = word_symbol_legend_reservation(frame, chart, style, scale, &mut metrics);
       plot_bottom -= legend;
       label_frame.height_pt -= legend;
     }
@@ -3719,13 +3739,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     }
   }
   let presentation_date_top = presentation_date_bands.then(|| {
-    let design = chart_layout_text(&style.value_label, true);
-    let value_line =
-      word_chart_symbol_line_height(metrics.vertical_metrics_for_text("0", design.as_ref()));
     word_date_labels::presentation_plot_top(
       frame,
       style.stroke_scale,
-      value_line,
+      value_symbol_line,
       presentation_title_band,
     )
   });
@@ -3748,6 +3765,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     &mut metrics,
   );
   let word_date_labels_active = word_date_labels.is_some();
+  let date_value_gap = word_date_labels.as_ref().map(|labels| labels.value_gap);
   let paint_date_ticks = word_date_labels
     .as_ref()
     .is_none_or(|labels| labels.paint_labels);
@@ -3776,19 +3794,25 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     // order. Word COM width/height/font controls preserve the 6.5pt outer
     // label inset; a right legend adds its measured frame and plot clearance.
     let device = style.stroke_scale;
+    let value_title_band = if word_line_layout {
+      chart.value_axis_title.as_deref().map_or(0.0, |title| {
+        word_value_axis_title.as_ref().map_or_else(
+          || word_chart_title_band(title, &style.value_axis_title, device, &mut metrics),
+          |layout| layout.width + 6.0 * device,
+        )
+      })
+    } else {
+      0.0
+    };
+    let value_inset = 6.5 * device + value_title_band;
+    let mirror_line = word_line_layout && primary_value_axis_on_right;
     tick_left = frame.x_pt
-      + 6.5 * device
-      + if word_line_layout {
-        chart.value_axis_title.as_deref().map_or(0.0, |title| {
-          word_value_axis_title.as_ref().map_or_else(
-            || word_chart_title_band(title, &style.value_axis_title, device, &mut metrics),
-            |layout| layout.width + 6.0 * device,
-          )
-        })
+      + if mirror_line {
+        11.0 * device
       } else {
-        0.0
+        value_inset
       };
-    if presentation_cartesian_band_layout && !value_tick_labels_visible {
+    if (presentation_cartesian_band_layout || word_column_layout) && !value_tick_labels_visible {
       tick_left = frame.x_pt + 11.0 * device;
     }
     let left_legend = presentation_cartesian_band_layout
@@ -3800,7 +3824,14 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     plot_left = tick_left + left_value_axis_band_width;
     plot_right = frame.x_pt + frame.width_pt
       - right_value_axis_band_width
-      - if automatic_column_or_line_layout && has_side_legend && !left_legend {
+      - if mirror_line {
+        value_inset
+          + if has_side_legend {
+            side_legend_width + 6.0 * device
+          } else {
+            0.0
+          }
+      } else if automatic_column_or_line_layout && has_side_legend && !left_legend {
         side_legend_width + 17.0 * device
       } else if automatic_column_or_line_layout {
         11.0 * device
@@ -3827,7 +3858,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       - 6.5 * device
       - word_scatter_category_line * profiles::WORD_HORIZONTAL_BAR_AXIS_BAND_LINE_HEIGHTS;
     category_top = plot_bottom + style.category_label.font_size_pt * 0.7;
-    if (word_combination_layout || word_titled_column_layout || word_line_layout)
+    if word_column_layout && has_top_legend {
+      plot_top += word_symbol_legend_reservation(frame, chart, style, scale, &mut metrics);
+    }
+    if (word_combination_layout || word_column_layout || word_line_layout)
       && category_tick_labels_visible
       && category_hierarchy.is_none()
       && let Some(axis) = chart.category_axis
@@ -3838,10 +3872,16 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         } else {
           category_count.saturating_sub(1).max(1)
         } as f32;
-      let labels = word_horizontal_category_label_layout(
+      let labels = word_horizontal_category_label_layout_with_padding(
         axis,
         &chart.categories,
         slot,
+        Some(if word_column_layout && !has_side_legend {
+          0.0
+        } else {
+          style.category_label.font_size_pt * 0.6
+        }),
+        None,
         &style.category_label,
         &mut metrics,
       );
@@ -3918,6 +3958,15 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           labels.band_height += adjustment;
         }
       }
+      if labels.rotation.abs() > f32::EPSILON && labels.rotation.abs() < 90.0 {
+        let line = word_chart_symbol_line_height(category_vertical);
+        let gap =
+          powerpoint_rotated_label_gap(category_vertical, line, category_label_offset_ratio(axis));
+        labels.band_height += gap - labels.label_gap
+          + (line - labels.natural_line) * labels.rotation.to_radians().cos().abs();
+        labels.natural_line = line;
+        labels.label_gap = gap;
+      }
       // Measure the part of the caption band outside the unreserved plot.
       // The final axis position determines where that caption paints.
       let anchor = placement.label_y(scale, plot_top, plot_bottom - plot_top);
@@ -3935,8 +3984,15 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     && category_label_rotation.abs() <= f32::EPSILON
     && let Some(axis) = chart.category_axis
   {
-    let natural_line = word_scatter_category_line;
-    let label_gap = category_label_gap(axis, natural_line);
+    // The tick gap follows the axis font. Only the caption box grows for
+    // East Asian runs. The symbol slots in the legend remain independent.
+    let label_gap = category_label_gap(axis, word_scatter_category_line);
+    let natural_line = chart
+      .categories
+      .iter()
+      .filter(|text| !text.is_ascii())
+      .filter_map(|text| cjk_chart_line_height(text, &style.category_label, &mut metrics))
+      .fold(word_scatter_category_line, f32::max);
     let band_height = natural_line * category_label_line_count.max(1.0) + label_gap;
     // Native font controls retain these initial logical captions even when
     // the final numeric/legend bands narrow the plot. Rewrapping at that
@@ -3973,8 +4029,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       // physical label and legend bands. A chart-height ratio cannot replace
       // the wrapped labels' natural font extents.
       let device = style.stroke_scale;
-      let legend_slot =
-        word_chart_symbol_line_height(metrics.vertical_metrics_for_text("Mg", &style.legend)) * 0.9;
       if chart.title_layout.is_none()
         && chart.title_rotation_deg.abs() <= f32::EPSILON
         && style.title.rotation_deg.abs() <= f32::EPSILON
@@ -3989,14 +4043,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       plot_bottom = frame.y_pt + frame.height_pt
         - 6.5 * device
         - labels.band_height
-        - word_bottom_legend_reservation_with_slot(
-          frame,
-          chart,
-          style,
-          scale,
-          &mut metrics,
-          legend_slot,
-        );
+        - word_symbol_legend_reservation(frame, chart, style, scale, &mut metrics);
       word_category_labels = Some(labels);
     }
   }
@@ -4239,7 +4286,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           width: (plot_right - plot_left).max(device_scale),
           height: (frame.y_pt + frame.height_pt - plot_top - 11.0 * device_scale).max(0.0) * 0.5,
           slot_count: category_slot_count,
-          measure_whole_slots: false,
+          fit: excel_chart::CategoryLabelFit::Automatic,
         },
         category_height,
         category_layout_text.as_ref(),
@@ -4478,7 +4525,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       plot_right -= 4.0 * style.stroke_scale;
     }
   }
-  if has_word_titled_single_line_no_legend {
+  if word_single_line_fallback {
     // Word COM width/height controls keep these automatic inner-plot bands
     // fixed in points; value-axis font changes only the left measured band,
     // while category font changes only the bottom label band.
@@ -4797,8 +4844,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       width: plot_right - plot_left,
       height: plot_bottom - plot_top,
     };
+    let requested = resolved_manual_layout(frame, automatic, layout);
     let mut manual = if let Some(table) = perspective_table_layout {
-      let mut bounds = resolved_manual_layout(frame, automatic, layout);
+      let mut bounds = requested;
       let device = style.stroke_scale;
       let value_band = if value_tick_labels_visible {
         maximum_tick_width + tick_gap + 1.5 * device
@@ -4846,7 +4894,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     } else if let Some(axes) = measured_bar_axes.filter(|_| manual_worksheet_bars) {
       let (bounds, extra_width) = axes.fit_manual_plot(
         frame,
-        resolved_manual_layout(frame, automatic, layout),
+        requested,
         automatic,
         chart,
         style.stroke_scale,
@@ -4857,7 +4905,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     } else if let Some(bands) = measured_bar_bands.filter(|_| manual_powerpoint_bars) {
       let (bounds, caption_width) = horizontal_bars::resolve_manual_plot(
         frame,
-        resolved_manual_layout(frame, automatic, layout),
+        requested,
         chart,
         style,
         bands,
@@ -4867,22 +4915,27 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       manual_bar_caption_width = Some(caption_width);
       bounds
     } else {
-      apply_manual_layout(frame, automatic, layout)
+      clipped_manual_layout(frame, requested)
     };
     if let Some(axis) = manual_parallel_axis {
       manual = axis.fit_plot(frame, manual, maximum_tick_width);
     }
+    let left_value_band =
+      if value_tick_labels_visible && !primary_value_axis_on_right && value_label_edge {
+        1.5 * style.stroke_scale + maximum_tick_width + manual_value_label_gap
+      } else {
+        0.0
+      };
     if (manual_category_axes
       || (classic_worksheet_line || manual_worksheet_line) && layout.targets_inner_plot)
-      && value_tick_labels_visible
-      && !primary_value_axis_on_right
-      && value_label_edge
+      && left_value_band > 0.0
     {
       // The manual inner plot excludes the value captions. Excel translates
       // it intact until the widest caption clears the chart's 1.5pt inset.
-      let left_band = 1.5 * style.stroke_scale + maximum_tick_width + manual_value_label_gap;
       let right = frame.x_pt + frame.width_pt;
-      manual.left = manual.left.max(frame.x_pt + left_band.min(frame.width_pt));
+      manual.left = manual
+        .left
+        .max(frame.x_pt + left_value_band.min(frame.width_pt));
       manual.width = manual.width.min((right - manual.left).max(0.0));
     }
     if (legacy_inner_category_layout || manual_worksheet_line)
@@ -4897,7 +4950,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           width: manual.width.max(style.stroke_scale),
           height: (available_height - 5.0 * style.stroke_scale).max(0.0),
           slot_count: category_slot_count,
-          measure_whole_slots: false,
+          fit: excel_chart::CategoryLabelFit::Manual {
+            device: style.stroke_scale,
+          },
         },
         word_scatter_category_line,
         category_layout_text.as_ref(),
@@ -4916,7 +4971,26 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         .as_deref()
         .and_then(|text| text.body_properties.rotation);
       if authored_rotation.is_none_or(|rotation| rotation == 0) {
-        if labels.rotation.abs() == 45.0 && layout.width.is_some() {
+        if manual_line_plot
+          && labels.rotation.abs() <= f32::EPSILON
+          && layout.width.is_some()
+          && let Some(widths) =
+            labels.endpoint_caption_widths(category_layout_text.as_ref(), &mut metrics)
+        {
+          // Fit the complete axis box before clipping the requested inner width.
+          manual = fit_manual_category_plot(
+            frame,
+            PlotRect {
+              left: requested.left,
+              width: requested.width,
+              ..manual
+            },
+            (widths.0 * 0.5, widths.1 * 0.5),
+            labels.category_half_slot_fraction(chart.category_axis_shifted),
+            left_value_band,
+            style.stroke_scale,
+          );
+        } else if labels.rotation.abs() == 45.0 && layout.width.is_some() {
           manual = excel_chart::fit_legacy_manual_column_plot(
             frame,
             manual,
@@ -5008,6 +5082,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           text.as_ref(),
           &mut metrics,
         );
+        let vertical = metrics.vertical_metrics_for_text("0", text.as_ref());
         if layout.width.is_some()
           && chart.category_axis_shifted
           && chart.category_hierarchy.is_none()
@@ -5016,33 +5091,71 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
             .tick_label_skip
             .as_ref()
             .is_none_or(|skip| skip.val == 1)
-          && chart
-            .series
-            .iter()
-            .all(|series| series.kind == ChartSeriesKind::Column)
-          && let Some((left, right)) =
-            labels.endpoint_horizontal_extents(text.as_ref(), 0.5, &mut metrics)
+          && presentation_columns
         {
-          // PowerPoint realizes the outer plot from its endpoint caption
-          // envelopes. A leading envelope outside the chart or a trailing
-          // envelope past its last slot widens the inner plot up to the frame.
-          let half_slot = manual.width / (2.0 * slots as f32);
-          let padding = text.font_size_pt * 0.6;
-          let before = (left + padding - half_slot - (manual.left - frame.x_pt)).max(0.0);
-          let after = (right + padding - half_slot).max(0.0);
-          let width =
-            (manual.width + before + after).min(frame.x_pt + frame.width_pt - manual.left);
-          if width > manual.width {
-            plot_right = manual.left + width;
+          let fixed_angle = axis
+            .text_properties
+            .as_deref()
+            .and_then(|properties| properties.body_properties.rotation)
+            .is_some_and(|rotation| rotation != -60_000_000);
+          let fitted = if fixed_angle
+            && let Some(widths) = labels.endpoint_caption_widths(&text, &mut metrics)
+          {
+            // Explicit slants use the complete perpendicular Windows cell.
+            // PowerPoint and Excel both fit the outer axis box before a
+            // second half-slot calculation using its constrained width.
+            fit_manual_category_plot(
+              frame,
+              manual,
+              category_endpoint_extents(
+                widths,
+                labels.rotation,
+                word_chart_symbol_line_height(vertical),
+              ),
+              labels.category_half_slot_fraction(true),
+              left_value_band,
+              style.stroke_scale,
+            )
+          } else if let Some((left, right)) =
+            labels.endpoint_horizontal_extents(&text, 0.5, &mut metrics)
+          {
+            // Automatic rotation realizes the outer plot from its endpoint caption
+            // envelopes. A leading envelope outside the chart or a trailing
+            // envelope past its last slot widens the inner plot up to the frame.
+            let half_slot = manual.width / (2.0 * slots as f32);
+            let padding = text.font_size_pt * 0.6;
+            let before = (left + padding - half_slot - (manual.left - frame.x_pt)).max(0.0);
+            let after = (right + padding - half_slot).max(0.0);
+            let width =
+              (manual.width + before + after).min(frame.x_pt + frame.width_pt - manual.left);
+            PlotRect { width, ..manual }
+          } else {
+            manual
+          };
+          if fitted.left != manual.left || fitted.width != manual.width {
+            plot_left = fitted.left;
+            plot_right = fitted.left + fitted.width;
+            if !primary_value_axis_on_right {
+              tick_left = plot_left - maximum_tick_width - tick_gap;
+            }
             labels = powerpoint_manual_category_labels(
               axis,
               &chart.categories,
-              width / slots as f32,
+              fitted.width / slots as f32,
               0.0,
               text.as_ref(),
               &mut metrics,
             );
           }
+        }
+        if presentation_columns && labels.rotation.abs() > f32::EPSILON {
+          // The rotated caption and its offset both use the Windows cell.
+          labels.label_gap = excel_chart::category_caption_gap(
+            vertical,
+            axis.label_offset.as_ref(),
+            style.stroke_scale,
+          );
+          labels.natural_line = word_chart_symbol_line_height(vertical);
         }
         word_category_labels = Some(labels);
       }
@@ -5051,6 +5164,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   let collapsed_perspective = constrained_table_top.is_some() && plot_bottom <= plot_top;
   let mut projection_3d = None;
   let mut series_axis_layout = None;
+  let mut category_on_side = false;
   let mut scene_raster_bounds = None;
   let excel_3d_scene = measured_excel_3d.then_some(()).and_then(|()| {
     let mut legend_insets = [0.0; 4];
@@ -5111,16 +5225,17 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       .plot_layout
       .map(|layout| resolved_manual_layout(frame, axes.outer, layout))
   });
-  let worksheet_bar_scales = worksheet_bar_axes.map(|axes| {
-    parallel_bars::worksheet_scales(
+  let worksheet_bars_layout = worksheet_bar_axes.map(|axes| {
+    parallel_bars::worksheet_layout(
       chart,
       style,
-      authored_bar_plot.unwrap_or(axes.outer),
-      authored_bar_plot.is_some(),
+      axes,
+      authored_bar_plot,
       category_count,
       &mut metrics,
     )
   });
+  let mut value_dock = excel_3d::Dock::Bottom;
   if let Some(scene) = &excel_3d_scene {
     plot_left = scene.plot.left;
     plot_top = scene.plot.top;
@@ -5128,11 +5243,21 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     plot_bottom = plot_top + scene.plot.height;
     projection_3d = Some(scene.camera);
     scene_raster_bounds = Some(scene.raster_bounds());
-  } else if let Some((axes, scales)) = worksheet_bar_axes.zip(worksheet_bar_scales.as_ref()) {
-    let scale = scales[0].y;
+  } else if let Some(layout) = &worksheet_bars_layout {
+    value_dock = layout.dock;
+    if let Some(budget) = layout.date_budget
+      && date_ticks.is_some()
+    {
+      date_ticks = date_axis_ticks_with_maximum_auto_increment_count(chart, budget);
+      date_axis_increment_budget = budget;
+    }
+    let scale = layout.scales[0].y;
     let ticks = value_tick_labels(scale);
-    let plot = authored_bar_plot
-      .unwrap_or_else(|| axes.plot(&ticks, scale, &style.value_label, &mut metrics));
+    let plot = authored_bar_plot.unwrap_or_else(|| {
+      layout
+        .axes
+        .plot(&ticks, scale, &style.value_label, &mut metrics)
+    });
     if plot.width <= 0.0 || plot.height <= 0.0 {
       return Vec::new();
     }
@@ -5184,6 +5309,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       scene_plot = layout.plot;
       word_category_labels = layout.category;
       series_axis_layout = Some(layout.series);
+      category_on_side = layout.category_on_side;
     }
     let deep_model = deep_cartesian.then(|| deep_cartesian::model(chart, category_count));
     let grid_model = word_surface_model.or(word_area_model);
@@ -5426,7 +5552,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     || has_excel_explicit_title_side_legend_layout
     || has_excel_title_only_layout
     || has_excel_vary_colors_data_table_layout
-    || has_word_titled_bottom_device_bands;
+    || has_word_titled_bottom_layout;
   // LibreOffice's TickFactory2D keeps the fixed 1 mm
   // AXIS2D_TICKLABELSPACING separate from the projected tick geometry. The
   // ordinary 2D profiles already absorb that spacing into their calibrated
@@ -5448,10 +5574,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       .is_some_and(|layout| layout.targets_inner_plot);
   let primary_value_label_gap = if powerpoint_data_table_layout.is_some() || worksheet_data_table {
     table_value_label_gap
-  } else if manual_category_axes || classic_worksheet_line {
+  } else if manual_category_axes || classic_worksheet_line || manual_line_plot {
     manual_value_label_gap
-  } else if word_date_labels_active
-    || deep_cartesian
+  } else if let Some(gap) = date_value_gap {
+    gap
+  } else if deep_cartesian
     || legacy_inner_category_layout
     || excel_dual_axes
     || manual_chartsheet_inner_plot
@@ -5578,10 +5705,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       let legend_band = if presentation_cartesian_band_layout {
         presentation_legend_band
       } else if has_bottom_legend {
-        let slot =
-          word_chart_symbol_line_height(metrics.vertical_metrics_for_text("Mg", &style.legend))
-            * 0.9;
-        word_bottom_legend_reservation_with_slot(frame, chart, style, scale, &mut metrics, slot)
+        word_symbol_legend_reservation(frame, chart, style, scale, &mut metrics)
       } else {
         0.0
       };
@@ -5781,7 +5905,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     });
   let axis_scales = if let Some((scales, _)) = &measured_dual_scatter {
     scales.to_vec()
-  } else if let Some(scales) = excel_3d_scales.or(worksheet_bar_scales) {
+  } else if let Some(scales) =
+    excel_3d_scales.or_else(|| worksheet_bars_layout.map(|layout| layout.scales))
+  {
     scales
   } else if legacy_inner_category_layout {
     axis_scales
@@ -5883,7 +6009,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     plot_right = plot.left + plot.width;
     plot_width = plot.width;
   } else if projection_3d.is_none() {
-    let final_maximum_tick_width = if value_tick_labels_visible {
+    let final_maximum_tick_width = if presentation_date_bands && value_tick_labels_visible {
+      date_value_width(scale, &mut metrics)
+    } else if value_tick_labels_visible {
       tick_labels
         .iter()
         .map(|(_, label)| {
@@ -5986,7 +6114,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         lines
           .into_iter()
           .flatten()
-          .map(|line| metrics.measure_text(line, &style.category_label))
+          .map(|line| word_chart_tick_label_width(line, &style.category_label, &mut metrics))
           .fold(0.0_f32, f32::max)
       };
       let first = label_width(category_label_lines.first());
@@ -6191,7 +6319,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     crossing.value(scale)
   } else if let Some(value) = chartsheet_category_crossing {
     value
-  } else if style.layout_profile == ChartLayoutProfile::Word && !horizontal_bar_only && !radar_only
+  } else if presentation_date_labels
+    || (style.layout_profile == ChartLayoutProfile::Word && !horizontal_bar_only && !radar_only)
   {
     word_category_axis_crossing_value(chart.value_axis, scale)
   } else {
@@ -6204,7 +6333,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     plot_height,
   );
   let major_tick_length = |vertical, line: f32| {
-    if manual_category_axes || measured_worksheet_axis_bands {
+    if manual_category_axes || measured_worksheet_axis_bands || worksheet_date_line {
       excel_chart::manual_major_tick_length(vertical)
     } else {
       line * 0.26
@@ -6255,6 +6384,19 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       .edge(chart.category_axis_reversed)
       .unwrap_or(chart.category_axis_reversed)
   });
+
+  // Gridlines and tick marks share category divisions, including when
+  // marks are hidden. Edge labels can narrow the plot during scale reflow.
+  let word_category_ticks = chart
+    .category_axis
+    .filter(|_| {
+      style.layout_profile == ChartLayoutProfile::Word
+        && projection_3d.is_none()
+        && !horizontal_bar_only
+        && !radar_only
+        && !scatter_only
+    })
+    .map(|axis| word_category_tick_positions(chart, axis, category_count, plot_left, plot_width));
 
   let mut items = Vec::new();
   let chart_area_height = (chart_area_frame.height_pt
@@ -6307,11 +6449,65 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       stroke_width_scale: 1.0,
     },
   );
+  // Excel draws the plot outline over the last major gridline, which
+  // can coincide with the upper edge of a manually positioned plot.
   let outline_after_grid =
-    (manual_category_axes || classic_worksheet_line) && value_gridlines_visible;
+    (manual_category_axes || classic_worksheet_line || manual_line_plot) && value_gridlines_visible;
+  let series_geometry = SeriesPlotGeometry {
+    frame,
+    parallel_axes,
+    column_axis_crossing,
+    plot: PlotRect {
+      left: plot_left,
+      top: plot_top,
+      width: plot_width,
+      height: plot_height,
+    },
+    axis_scales: &axis_scales,
+    bubble_reference_extent,
+    category_count,
+    projection_3d,
+  };
+  let worksheet_print = style
+    .worksheet_3d_print
+    .filter(|_| excel_3d_scene.is_some() || worksheet_3d_bars);
+  let mut column_mesh = manual_parallel_columns
+    .then(|| cartesian_prism::boxes(chart, style, series_geometry, false))
+    .flatten()
+    .map(|(mut mesh, _)| {
+      mesh.scene.snap_to_subpixels = true;
+      mesh
+    });
+  let projected_columns = column_mesh.is_some();
+  let mut ribbon_mesh = (deep_cartesian || (worksheet_print.is_some() && excel_3d_scene.is_some()))
+    .then(|| line_ribbon::mesh(chart, style, series_geometry))
+    .flatten();
+  let parallel_bar_mesh = worksheet_3d_bars
+    .then(|| word_parallel_lines::bar_mesh(chart, style, series_geometry, scale, &tick_labels))
+    .flatten();
+  let mesh_pens = parallel_bar_mesh.is_some();
   let scene_start = items.len();
+  let worksheet_print = worksheet_print.map(|mut print| {
+    if ribbon_mesh.is_some() {
+      if !style.chartsheet {
+        print.samples = ExcelChartPrintSamples::WorksheetTiled;
+      }
+      print.lossless_scene = true;
+    }
+    print
+  });
+  let projected_pens = projected_columns || (deep_cartesian && ribbon_mesh.is_some());
+  let mut scene_pens = ribbon_mesh
+    .as_mut()
+    .filter(|_| deep_cartesian || chart.date_axis.is_some())
+    .or(column_mesh.as_mut());
+  let mut wall_count = 0;
+  let mut shadow_on_floor = false;
   if let Some(projection) = projection_3d {
-    let floor_shadow = if presentation_parallel
+    // Only an opaque receiver can resolve the shadow and its outline
+    // together. A transparent floor retains the independent shadow layer.
+    let floor_shadow = if (presentation_parallel
+      || (parallel_chartsheet_columns && chart_floor_occludes_parallel_lines(style, projection)))
       && !hidden_category_edge
       && scale.minimum >= 0.0
       && !scale.reversed
@@ -6321,8 +6517,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     } else {
       None
     };
-    lower_cartesian_3d_walls(
-      &mut items,
+    shadow_on_floor = floor_shadow.is_some();
+    wall_count = lower_cartesian_3d_walls(
+      (&mut items, scene_pens.as_deref_mut()),
       PlotRect {
         left: plot_left,
         top: plot_top,
@@ -6331,7 +6528,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       },
       projection,
       style,
-      horizontal_bar_only,
+      horizontal_bar_only.then_some((chart, scale, mesh_pens)),
       !hidden_category_edge,
       floor_shadow,
     );
@@ -6366,10 +6563,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       items.push(solid.map_or(PageItem::Path(path), PageItem::Image));
     }
   }
-  let wall_count = items.len() - scene_start;
   if let Some(scene) = &excel_3d_scene {
     scene.lower_grid(
-      &mut items,
+      (&mut items, scene_pens.as_deref_mut()),
       chart,
       style,
       scale,
@@ -6386,6 +6582,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         style.layout_profile,
         ChartLayoutProfile::Word | ChartLayoutProfile::PowerPoint
       ) && category_axis_visible
+        && !projected_pens
         && value.abs() < f64::EPSILON
         && (!presentation_parallel || (!hidden_category_edge && !scale.reversed))
       {
@@ -6396,10 +6593,21 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       }
       let y = value_y(*value, scale, plot_top, plot_height);
       if let Some(projection) = projection_3d {
-        let [front, back_left, back_right] = projection.value_grid_points(y);
-        let (front_x, front_y) = front;
-        let (back_left_x, back_left_y) = back_left;
-        let (back_right_x, back_right_y) = back_right;
+        if projected_columns && let Some(mesh) = scene_pens.as_deref_mut() {
+          mesh.parallel_grid(y, gridline_color, value_gridline_width);
+          continue;
+        }
+        if projected_pens && let Some(mesh) = scene_pens.as_deref_mut() {
+          mesh.pen_path(
+            projection.value_grid_path(y),
+            style.gridline_color,
+            style
+              .value_gridline_width_pt
+              .unwrap_or_else(|| automatic_axis_line_width_pt(style)),
+            style.stroke_scale,
+          );
+          continue;
+        }
         if word_perspective_axes || deep_cartesian {
           lower_perspective_value_grid(
             &mut items,
@@ -6426,6 +6634,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         ) {
           continue;
         }
+        let [front, back_left, back_right] = projection.value_grid_points(y);
+        let (front_x, front_y) = front;
+        let (back_left_x, back_left_y) = back_left;
+        let (back_right_x, back_right_y) = back_right;
         items.push(PageItem::Line(LineItem {
           x1_pt: back_left_x,
           y1_pt: back_left_y,
@@ -6445,8 +6657,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           kind: LineItemKind::Stroke,
         }));
       } else {
-        let y = if presentation_cartesian_band_layout || presentation_manual_cartesian {
-          powerpoint_plot_printer_y(y, plot_top, plot_bottom)
+        let y = if presentation_cartesian_band_layout
+          || presentation_manual_cartesian
+          || word_category_ticks.is_some()
+        {
+          chart_plot_printer_coordinate(y, plot_top, plot_bottom)
         } else {
           y
         };
@@ -6463,7 +6678,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     }
   }
   let mut back_category_axis = Vec::new();
-  if (parallel_column_layout || word_perspective_axes || deep_cartesian)
+  if !projected_pens
+    && (parallel_column_layout || word_perspective_axes || deep_cartesian)
     && category_axis_visible
     && category_tick_visible
     && cartesian_axis_outline_visible(
@@ -6693,6 +6909,28 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       }
     }
   }
+  if let Some(xs) = &word_category_ticks
+    && let Some(stroke) = &style.category_major_gridline_stroke
+  {
+    let paints_value_axis = value_axis_visible
+      && cartesian_axis_outline_visible(
+        chart
+          .value_axis
+          .and_then(|axis| axis.chart_shape_properties.as_deref()),
+      );
+    for &x in xs {
+      if paints_value_axis && (x - primary_value_axis_x).abs() < 0.001 {
+        continue;
+      }
+      lower_projected_chart_grid(
+        &mut items,
+        &[(x, plot_top), (x, plot_bottom)],
+        stroke,
+        None,
+        style.stroke_scale,
+      );
+    }
+  }
   if radar_only && style.layout_profile == ChartLayoutProfile::Word {
     lower_radar_grid(&mut items, chart, plot, scale, style);
   } else if radar_only {
@@ -6730,9 +6968,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         },
         scale,
         projection_3d,
+        value_dock,
         measured_bands: measured_bar_bands,
         manual_category_wrap_width: manual_bar_caption_width,
-        draw_gridlines: true,
+        draw_gridlines: !mesh_pens,
         draw_labels: false,
       },
       style,
@@ -6868,60 +7107,46 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   }
 
   let axis_count = items.len() - axis_start;
-  let series_geometry = SeriesPlotGeometry {
-    frame,
-    parallel_axes,
-    column_axis_crossing,
-    plot: PlotRect {
-      left: plot_left,
-      top: plot_top,
-      width: plot_width,
-      height: plot_height,
-    },
-    axis_scales: &axis_scales,
-    bubble_reference_extent,
-    category_count,
-    projection_3d,
-  };
   lower_chart_group_decorations(&mut items, chart, style, series_geometry, None);
   let surface_point_start = items.len();
   let measured_area = word_area_model.is_some()
     || (excel_3d_scene.is_some() && chart.series[0].kind == ChartSeriesKind::Area);
-  let worksheet_print = style
-    .worksheet_3d_print
-    .filter(|_| excel_3d_scene.is_some() || worksheet_3d_bars);
   let base_shadow = projection_3d
-    .filter(|_| worksheet_print.is_some() && scale.minimum >= 0.0 && !scale.reversed)
-    .and_then(|camera| marker_base_shadow::lower(chart, style, camera, category_count));
-  let ribbon_mesh = (worksheet_print.is_some() && excel_3d_scene.is_some())
-    .then(|| line_ribbon::mesh(chart, style, series_geometry))
-    .flatten();
-  let worksheet_print = worksheet_print.map(|mut print| {
-    if ribbon_mesh.is_some() {
-      print.samples = ExcelChartPrintSamples::WorksheetTiled;
-      print.lossless_scene = true;
-    }
-    print
-  });
-  let meshes = word_surface_mesh(chart, style, series_geometry)
-    .or_else(|| {
-      measured_area
-        .then(|| word_area_3d::mesh(chart, style, series_geometry))
-        .flatten()
+    .filter(|_| {
+      !shadow_on_floor && worksheet_print.is_some() && scale.minimum >= 0.0 && !scale.reversed
     })
-    .or(ribbon_mesh)
+    .and_then(|camera| marker_base_shadow::lower(chart, style, camera, category_count));
+  let mut area_mesh = measured_area
+    .then(|| word_area_3d::mesh(chart, style, series_geometry))
+    .flatten();
+  let mut vector_axis_items = Vec::new();
+  let scene_axes = excel_3d_scene.as_ref().map(|scene| {
+    scene.lower_axes(
+      area_mesh
+        .as_mut()
+        .filter(|_| !style.chartsheet)
+        .or(scene_pens),
+      &mut vector_axis_items,
+      chart,
+      style,
+      scale,
+      &tick_labels,
+    )
+  });
+  let mut projected_mesh =
+    column_mesh.or_else(|| deep_cartesian.then(|| ribbon_mesh.take()).flatten());
+  let mut meshes = parallel_bar_mesh
+    .or_else(|| word_surface_mesh(chart, style, series_geometry))
+    .or_else(|| area_mesh.map(|area| area.scene))
+    .or_else(|| ribbon_mesh.map(|mesh| mesh.scene))
     .map(|scene| (scene, None))
     .or_else(|| {
       ((style.chartsheet && (excel_3d_scene.is_some() || worksheet_3d_bars))
-        || (worksheet_3d_bars && chart.view_3d.is_some_and(|view| !view.right_angle_axes))
-        || manual_parallel_columns)
-        .then(|| cartesian_prism::boxes(chart, style, series_geometry, base_shadow.is_some()))
-        .flatten()
+        || (worksheet_3d_bars && chart.view_3d.is_some_and(|view| !view.right_angle_axes)))
+      .then(|| cartesian_prism::boxes(chart, style, series_geometry, base_shadow.is_some()))
+      .flatten()
+      .map(|(mesh, floor)| (mesh.scene, floor))
     });
-  let (series_mesh, floor_mesh) = meshes
-    .as_ref()
-    .map(|(series, floor)| (Some(series), floor.as_ref()))
-    .unwrap_or_default();
   // Word draws bubble surfaces and their shadow pass over the two axes.
   let bubbles_over_axes = style.layout_profile == ChartLayoutProfile::Word
     && chart
@@ -6955,7 +7180,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         }
       }
     }
-  } else if series_mesh.is_none() && !bubbles_over_axes && !collapsed_perspective {
+  } else if meshes.is_none()
+    && projected_mesh.is_none()
+    && !bubbles_over_axes
+    && !collapsed_perspective
+  {
     let target = if classic_worksheet_line || worksheet_line_bands {
       // Worksheet line strokes and markers cover coincident axes.
       &mut series_over_axes
@@ -6981,24 +7210,17 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     // explicitly outlined area polygons.
     items[axis_start..].rotate_left(axis_count);
   }
-  let mut vector_axis_items = Vec::new();
   let mut front_scene_axes = Vec::new();
-  if let Some(scene) = &excel_3d_scene {
-    scene.lower_axes(
-      &mut items,
-      &mut vector_axis_items,
-      chart,
-      style,
-      scale,
-      &tick_labels,
-    );
+  if let Some(axes) = scene_axes {
+    items.extend(axes);
   } else if let Some(projection) = projection_3d {
+    let captions = if meshes.is_some() || deep_cartesian {
+      &mut vector_axis_items
+    } else {
+      &mut items
+    };
     let raster_axes = lower_series_axes(
-      if series_mesh.is_some() || deep_cartesian {
-        &mut vector_axis_items
-      } else {
-        &mut items
-      },
+      (captions, projected_mesh.as_mut()),
       chart,
       PlotRect {
         left: plot_left,
@@ -7041,19 +7263,34 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         )
       },
     );
-    if (word_perspective_axes || deep_cartesian)
+    if (word_perspective_axes || deep_cartesian || projected_columns)
       && let Some(projection) = projection_3d
     {
-      lower_perspective_axis(
-        &mut items,
-        projection,
-        [
-          (plot_left, category_axis_y, 0.0),
-          (plot_right, category_axis_y, 0.0),
-        ],
-        axis_line_width.max(style.stroke_scale),
-        category_axis_line_color,
-      );
+      let ends = [
+        (plot_left, category_axis_y, 0.),
+        (plot_right, category_axis_y, 0.),
+      ];
+      let width = axis_line_width.max(style.stroke_scale);
+      if let Some(mesh) = projected_mesh.as_mut()
+        && let crate::common::ShapeStyleValue::Paint(pen) = &style.planar_axis_strokes[0]
+        && word_parallel_lines::solid_opaque_pen(pen)
+      {
+        // The axis tracks the outside edge of the floor slab.
+        let offset = projection.parallel_floor_input_offset();
+        mesh.axis(
+          ends.map(|(x, y, z)| (x, y + offset, z)),
+          pen,
+          style.stroke_scale,
+        );
+      } else {
+        lower_perspective_axis(
+          &mut items,
+          projection,
+          ends,
+          width,
+          category_axis_line_color,
+        );
+      }
     } else {
       items.push(PageItem::Line(LineItem {
         x1_pt: axis_start.0,
@@ -7094,7 +7331,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       date_increment_budget: date_axis_increment_budget,
     };
     if let Some(camera) = projection_3d {
-      let scene = if series_mesh.is_some()
+      let scene = if meshes.is_some()
         && worksheet_print
           .is_some_and(|print| matches!(print.samples, ExcelChartPrintSamples::Worksheet))
       {
@@ -7110,7 +7347,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         style,
         ticks,
         bands,
-        Some((scene, camera)),
+        Some(horizontal_bars::AxisScene {
+          items: scene,
+          camera,
+          mesh: meshes.as_mut().filter(|_| mesh_pens).map(|(mesh, _)| mesh),
+        }),
       );
     } else {
       axes.lower_lines(&mut items, chart, style, ticks, bands, None);
@@ -7136,6 +7377,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         strokes: None,
         value_tick_length_pt: 3.5 * style.stroke_scale,
         category_tick_length_pt: 3.5 * style.stroke_scale,
+        snap_interior: false,
       },
     );
     for item in axes {
@@ -7176,6 +7418,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         strokes: tick_bands.map(|_| &style.planar_axis_strokes),
         value_tick_length_pt,
         category_tick_length_pt,
+        snap_interior: presentation_bars,
       },
     );
   } else if !radar_only
@@ -7219,19 +7462,22 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       let axis_zero = projection_3d.map_or((axis_x, axis_end_y), |projection| {
         projection.project(axis_x, axis_end_y, primary_value_axis_depth)
       });
-      if (word_perspective_axes || deep_cartesian)
+      if (word_perspective_axes || deep_cartesian || projected_columns)
         && let Some(projection) = projection_3d
       {
-        lower_perspective_axis(
-          &mut items,
-          projection,
-          [
-            (axis_x, plot_top, primary_value_axis_depth),
-            (axis_x, axis_end_y, primary_value_axis_depth),
-          ],
-          axis_line_width.max(style.stroke_scale),
-          value_axis_line_color,
-        );
+        let ends = [
+          (axis_x, plot_top, primary_value_axis_depth),
+          (axis_x, axis_end_y, primary_value_axis_depth),
+        ];
+        let width = axis_line_width.max(style.stroke_scale);
+        if let Some(mesh) = projected_mesh.as_mut()
+          && let crate::common::ShapeStyleValue::Paint(pen) = &style.planar_axis_strokes[1]
+          && word_parallel_lines::solid_opaque_pen(pen)
+        {
+          mesh.axis(ends, pen, style.stroke_scale);
+        } else {
+          lower_perspective_axis(&mut items, projection, ends, width, value_axis_line_color);
+        }
       } else {
         items.push(PageItem::Line(LineItem {
           x1_pt: axis_top.0,
@@ -7258,8 +7504,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           };
         for (value, _) in &tick_labels {
           let y = value_y(*value, scale, plot_top, plot_height);
-          let y = if presentation_manual_cartesian {
-            powerpoint_plot_printer_y(y, plot_top, plot_bottom)
+          let y = if presentation_manual_cartesian || word_category_ticks.is_some() {
+            chart_plot_printer_coordinate(y, plot_top, plot_bottom)
           } else {
             y
           };
@@ -7277,7 +7523,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
             (point.0 - tick_end, point.0 - tick_start)
           };
           let pen = ChartAxisPen {
-            stroke: presentation_parallel.then_some(&style.planar_axis_strokes[1]),
+            stroke: (presentation_parallel || projected_pens)
+              .then_some(&style.planar_axis_strokes[1]),
             width_pt: if presentation_parallel {
               axis_stroke_width
             } else {
@@ -7358,23 +7605,26 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         } else {
           (0.0, category_tick_length)
         };
-      let tick_positions = date_ticks
-        .as_ref()
-        .map(|ticks| ticks.iter().map(|tick| tick.position).collect::<Vec<_>>())
-        .unwrap_or_else(|| {
+      let tick_positions = word_category_ticks.unwrap_or_else(|| {
+        let to_x = |position: f64| {
+          let position = if chart.category_axis_reversed {
+            1.0 - position
+          } else {
+            position
+          };
+          plot_left + position as f32 * plot_width
+        };
+        if let Some(ticks) = &date_ticks {
+          ticks.iter().map(|tick| to_x(tick.position)).collect()
+        } else {
           let intervals =
             category_count - usize::from(word_area_model.is_some() && !chart.category_axis_shifted);
           (0..=intervals)
-            .map(|boundary| boundary as f64 / intervals as f64)
+            .map(|boundary| to_x(boundary as f64 / intervals.max(1) as f64))
             .collect()
-        });
-      for position in tick_positions {
-        let position = if chart.category_axis_reversed {
-          1.0 - position
-        } else {
-          position
-        };
-        let x = plot_left + position as f32 * plot_width;
+        }
+      });
+      for x in tick_positions {
         let point = projection_3d.map_or((x, category_axis_y), |projection| {
           projection.project(x, category_axis_y, category_axis_depth)
         });
@@ -7385,19 +7635,23 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           &mut items
         };
         let pen = ChartAxisPen {
-          stroke: presentation_parallel.then_some(&style.planar_axis_strokes[0]),
+          stroke: (presentation_parallel || projected_pens)
+            .then_some(&style.planar_axis_strokes[0]),
           width_pt: if presentation_parallel {
             axis_stroke_width
           } else {
             axis_line_width
           },
-          color: gridline_color,
+          color: category_axis_line_color,
         };
-        pen.draw(
-          target,
-          (point.0, point.1 + direction * tick_start),
-          (point.0, point.1 + direction * tick_end),
-        );
+        let tick = |delta| {
+          if category_on_side {
+            (point.0 - delta, point.1)
+          } else {
+            (point.0, point.1 + direction * delta)
+          }
+        };
+        pen.draw(target, tick(tick_start), tick(tick_end));
       }
     }
   }
@@ -7503,6 +7757,13 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     );
   }
 
+  if let Some(mesh) = projected_mesh {
+    meshes = Some((mesh.scene, None));
+  }
+  let (series_mesh, floor_mesh) = meshes
+    .as_ref()
+    .map(|(series, floor)| (Some(series), floor.as_ref()))
+    .unwrap_or_default();
   let foreground_start = (!front_scene_axes.is_empty()).then_some(items.len() - scene_start);
   items.extend(front_scene_axes);
   // The measured Office hosts paint the 3-D scene on the configured
@@ -7675,8 +7936,16 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
           label.position,
           c::DataLabelPositionValues::OutsideEnd | c::DataLabelPositionValues::BestFit
         );
-      let fitted_column_label =
-        presentation_column_label || chartsheet_column_label || worksheet_column_label;
+      let word_column_label = word_column_layout
+        && label.layout.is_none()
+        && matches!(
+          label.position,
+          c::DataLabelPositionValues::OutsideEnd | c::DataLabelPositionValues::BestFit
+        );
+      let fitted_column_label = word_column_label
+        || presentation_column_label
+        || chartsheet_column_label
+        || worksheet_column_label;
       if (presentation_column_label || worksheet_line_label)
         && label
           .text_frame_layout
@@ -8194,6 +8463,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         },
         scale,
         projection_3d: axis_text_projection_3d,
+        value_dock,
         measured_bands: measured_bar_bands,
         manual_category_wrap_width: manual_bar_caption_width,
         draw_gridlines: false,
@@ -8235,7 +8505,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         value_label_line_height,
         number_format: value_number_format.map(|code| (code, value_display_unit)),
         powerpoint_printer_baseline: presentation_scatter_layout,
-        tick_top_offset: if presentation_numeric_bands || presentation_manual_cartesian {
+        tick_top_offset: if presentation_numeric_bands
+          || presentation_date_labels
+          || presentation_manual_cartesian
+        {
           value_label_line_height * 0.5
             + centered_chart_caption_offset_at_baseline(
               value_symbol_line * 0.99,
@@ -8245,26 +8518,18 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
               &mut metrics,
             )
         } else if legacy_inner_category_layout {
-          // Native Excel Arial, Times and Calibri probes center the tick's
-          // own natural font box on the gridline with an inset scaled by
-          // the em. Remove the baseline of the common paint line here so
-          // its added leading cannot shift a short font's tick.
-          let paint_baseline = metrics.baseline_offset_in_line_for_text(
-            "0",
-            &style.value_label,
-            value_label_line_height,
-          );
-          (value_label_line_height - word_chart_natural_line_height(value_vertical)) * 0.5
-            + crate::units::quantize_points_to_office_print_grid(
-              value_vertical.directwrite_baseline_offset_pt,
+          // The printer positions the baseline from the centered Windows
+          // cell, shifted up by a quarter of the font's internal leading.
+          let leading = value_symbol_line - style.value_label.font_size_pt;
+          (value_label_line_height - value_symbol_line) * 0.5
+            + excel_chart_text_baseline_adjustment(
+              value_vertical.baseline_offset_pt,
+              &mut metrics,
+              "0",
+              &style.value_label,
             )
-            - paint_baseline
-            - 0.05 * style.value_label.font_size_pt
-        } else if presentation_date_labels
-          || chartsheet_columns
-          || embedded_category_layout
-          || excel_date_line_layout
-        {
+            - leading * 0.25
+        } else if chartsheet_columns || embedded_category_layout || excel_date_line_layout {
           value_label_line_height * 0.5
             + centered_chart_caption_offset(
               if chartsheet_columns || embedded_category_layout {
@@ -8543,12 +8808,27 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   } else {
     None
   };
+  let worksheet_quarter_turn = worksheet_category_labels
+    .take_if(|labels| {
+      labels.rotation.abs() == 90.0 && labels.lines.iter().any(|lines| lines.len() > 1)
+    })
+    .map(|body| {
+      QuarterTurnCategoryLabels::measure(
+        body,
+        plot_width,
+        frame.height_pt,
+        None,
+        category_layout_text.as_ref(),
+        &mut metrics,
+      )
+    });
+  let worksheet_category_labels = worksheet_category_labels
+    .as_ref()
+    .or_else(|| worksheet_quarter_turn.as_ref().map(|labels| &labels.body));
   let quarter_turn_labels = word_quarter_turn_labels
     .as_ref()
     .or(powerpoint_quarter_turn_labels.as_ref());
-  let horizontal_category_labels = worksheet_category_labels
-    .as_ref()
-    .or(word_category_labels.as_ref());
+  let horizontal_category_labels = worksheet_category_labels.or(word_category_labels.as_ref());
   let category_label_lines = quarter_turn_labels
     .map(|labels| &labels.body)
     .or(horizontal_category_labels)
@@ -8557,7 +8837,10 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     });
   let category_caption_axis_y = if let Some(placement) = worksheet_line_category_placement {
     placement.label_y(scale, plot_top, plot_height)
-  } else if worksheet_category_labels.is_some() || manual_worksheet_date_line {
+  } else if worksheet_category_labels.is_some()
+    || manual_worksheet_date_line
+    || (presentation_date_labels && word_date_labels::next_to_axis(chart))
+  {
     category_axis_y
   } else {
     plot_bottom
@@ -8575,9 +8858,8 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       }
     });
   let mut painted_category_label_style = style.category_label.clone();
-  let worksheet_rotated_categories = worksheet_category_labels
-    .as_ref()
-    .is_some_and(|labels| labels.rotation.abs() > f32::EPSILON);
+  let worksheet_rotated_categories =
+    worksheet_category_labels.is_some_and(|labels| labels.rotation.abs() > f32::EPSILON);
   if quarter_turn_labels.is_some()
     || interior_chartsheet_labels.is_some()
     || worksheet_rotated_categories
@@ -8593,6 +8875,13 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
   }
   painted_category_label_style.rotation_deg =
     horizontal_category_labels.map_or(category_label_rotation, |labels| labels.rotation);
+  if worksheet_rotated_categories {
+    // Excel aligns the entire caption and accumulates advances at the fitted
+    // em. Only the glyphs themselves use the printer-rounded size.
+    painted_category_label_style
+      .drawingml_nominal_font_size_pt
+      .get_or_insert(painted_category_label_style.font_size_pt);
+  }
   if worksheet_rotated_categories || chartsheet_date_combo {
     crate::docx::quantize_word_fixed_output_text_style(&mut painted_category_label_style);
   }
@@ -8729,6 +9018,9 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       for (line_index, line) in lines.iter().enumerate() {
         let mut paint = painted_category_label_style.clone();
         let device_run = if presentation_oblique
+          || (style.layout_profile == ChartLayoutProfile::Word
+            && axis_text_projection_3d.is_some()
+            && paint.pdf_glyph_outlines)
           || presentation_3d_cartesian
           || interior_chartsheet_labels.is_some()
           || worksheet_rotated_categories
@@ -8744,7 +9036,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
         let width = if let Some((width, advances)) = device_run {
           paint.semantic_character_advances_pt = Some(advances);
           worksheet_category_labels
-            .as_ref()
             .and_then(|labels| labels.alignment_widths.get(category_index))
             .copied()
             .flatten()
@@ -8761,12 +9052,27 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
             .and_then(|labels| labels.alignment_widths.get(category_index))
             .copied()
             .flatten()
-            .unwrap_or_else(|| metrics.measure_text(line, &painted_category_label_style))
+            .unwrap_or_else(|| {
+              if word_line_layout || word_single_line_fallback {
+                word_chart_tick_label_width(line, &painted_category_label_style, &mut metrics)
+              } else {
+                metrics.measure_text(line, &painted_category_label_style)
+              }
+            })
         };
         let (x, mut y, mut rotation_center) = axis_text_projection_3d.map_or_else(
           || {
             if let Some(labels) = quarter_turn_labels {
               return labels.text_origin(center, plot_bottom, width, category_index, line_index);
+            }
+            if let Some(labels) = worksheet_quarter_turn.as_ref() {
+              return labels.text_origin(
+                center,
+                category_caption_axis_y,
+                width,
+                category_index,
+                line_index,
+              );
             }
             if let Some(labels) = horizontal_category_labels {
               return labels.text_origin_on_side(
@@ -8819,6 +9125,15 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
             if (word_area_model.is_some() || word_perspective_table || presentation_3d_cartesian)
               && let Some(labels) = word_category_labels.as_ref()
             {
+              if category_on_side {
+                let edge = [plot_left, plot_right].map(|x| projection.project(x, label_y, 0.));
+                let gap = excel_3d::Dock::Left.sloping_side_gap(labels.natural_line, edge, point.0);
+                return (
+                  point.0 - width - gap,
+                  point.1 - labels.natural_line * 0.5,
+                  None,
+                );
+              }
               // A horizontal caption clears the sloped floor over its complete
               // width. Its downhill edge sets the vertical origin.
               let y = if labels.rotation.abs() <= f32::EPSILON {
@@ -8873,19 +9188,45 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
             line,
             &painted_category_label_style,
           );
-        } else if presentation_manual_cartesian
-          && presentation_oblique
-          && horizontal_category_labels.is_some()
+        } else if worksheet_rotated_categories
+          && (legacy_inner_category_layout || manual_worksheet_line)
         {
-          // Oblique PowerPoint paths position the Windows ascent within the
-          // slanted line cell, with extra clearance below the glyphs.
-          let vertical = metrics.vertical_metrics_for_text(line, &paint);
-          y += chart_text_baseline_adjustment(
-            vertical.baseline_offset_pt - vertical.windows_external_leading_pt() * 0.5,
+          y += excel_chart_text_baseline_adjustment(
+            category_vertical.baseline_offset_pt,
             &mut metrics,
             line,
             &paint,
           );
+        } else if (presentation_manual_cartesian
+          || presentation_date_labels
+          || presentation_cartesian_band_layout)
+          && presentation_oblique
+          && horizontal_category_labels.is_some()
+        {
+          if presentation_date_labels || presentation_cartesian_band_layout || presentation_columns
+          {
+            // Anchor the rotated caption at the authored Windows ascent.
+            // The printer em and the line's extra leading affect paint only.
+            let text = chart_layout_text(&paint, true);
+            let vertical = metrics.vertical_metrics_for_text(line, text.as_ref());
+            y += crate::units::quantize_points_to_office_print_grid(vertical.baseline_offset_pt)
+              - chart_caption_baseline_offset(&mut metrics, line, &paint);
+          } else {
+            let vertical = metrics.vertical_metrics_for_text(line, &paint);
+            y += chart_text_baseline_adjustment(
+              vertical.baseline_offset_pt - vertical.windows_external_leading_pt() * 0.5,
+              &mut metrics,
+              line,
+              &paint,
+            );
+          }
+        } else if cartesian_band_layout
+          && style.layout_profile == ChartLayoutProfile::Word
+          && word_category_labels.is_some()
+          && let Some(offset) =
+            word_cjk_title_baseline_adjustment(line, &painted_category_label_style, &mut metrics)
+        {
+          y += offset;
         } else if word_category_labels.is_some()
           || quarter_turn_labels.is_some()
           || interior_chartsheet_labels.is_some()
@@ -9437,16 +9778,6 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
     }
   } else if let Some(title) = title_text {
     let automatic_title_top = title_top
-      + if has_word_titled_bottom_layout && horizontal_bar_only {
-        // Word's title text keeps the physical title band of the 252pt
-        // reference chart, while the taller horizontal-bar plot continues to
-        // use its frame-height reservation. Office reports the same 2pt title
-        // box top for the bar and column charts in the POI two-chart control.
-        (profiles::WORD_TITLED_BOTTOM_DEVICE_BAND_HEIGHT_PT - automatic_band_height_pt)
-          * host_defaults.title_top_ratio
-      } else {
-        0.0
-      }
       + if style.layout_profile == ChartLayoutProfile::Excel
         && chart.title_vertical_anchor == Some(a::TextAnchoringTypeValues::Bottom)
         && !chart.title_overlay
@@ -9549,7 +9880,7 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       &style.legend_frame_style,
       style.stroke_scale,
     );
-    let gap = excel_chart::manual_filled_legend_key_gap(legend.key_width, style.stroke_scale);
+    let gap = excel_chart::filled_legend_key_gap(legend.key_width, style.stroke_scale);
     for (entry, (left, top)) in entries.into_iter().zip(legend.entry_origins) {
       let center = top + legend.line_height * 0.5;
       let key_x = left + legend.key_inset;
@@ -9579,9 +9910,11 @@ pub(crate) fn lower_clustered_column_chart_with_title_paint(
       || embedded_category_layout
       || excel_date_line_layout
       || worksheet_bars
-      || excel_3d_scene
-        .as_ref()
-        .is_some_and(|scene| scene.camera.right_angle_axes || chart.date_axis.is_some());
+      || excel_3d_scene.as_ref().is_some_and(|scene| {
+        scene.camera.right_angle_axes
+          || chart.date_axis.is_some()
+          || (!style.chartsheet && chart.series[0].kind == ChartSeriesKind::Area)
+      });
     let vertical_legend = VerticalLegendGeometry {
       frame,
       measured_title_band,
@@ -9769,29 +10102,46 @@ fn lower_cartesian_value_tick_labels(
           0.0
         }
     };
-    push_text(
-      items,
-      if context.labels_on_right {
-        axis_x + context.label_gap
-      } else {
-        axis_x - context.label_gap - width
-      },
-      axis_y + top_offset + context.tick_top_offset,
-      label.clone(),
-      paint_style,
-    );
+    let x = if context.labels_on_right {
+      axis_x + context.label_gap
+    } else {
+      axis_x - context.label_gap - width
+    };
+    let y = axis_y + top_offset + context.tick_top_offset;
+    let (x, y) = if let Some(device) = style
+      .worksheet_ticks
+      .as_ref()
+      .and_then(|ticks| ticks.device)
+    {
+      excel_chart::replay_value_tick(
+        device,
+        style.print_scale,
+        (x, y),
+        label,
+        &mut paint_style,
+        metrics,
+      )
+    } else {
+      (x, y)
+    };
+    push_text(items, x, y, label.clone(), paint_style);
   }
 }
 
 fn lower_cartesian_3d_walls(
-  items: &mut Vec<PageItem>,
+  (items, mut mesh): (&mut Vec<PageItem>, Option<&mut cartesian_prism::PrismMesh>),
   plot: PlotRect,
   projection: Chart3DProjection,
   style: &ClusteredColumnStyle,
-  horizontal_bar: bool,
+  bar_axes: Option<(
+    &ClusteredColumnChart<'_>,
+    crate::render::chart::LinearAxisScale,
+    bool,
+  )>,
   floor_visible: bool,
   floor_shadow: Option<crate::common::Fill<'static>>,
-) {
+) -> usize {
+  let horizontal_bar = bar_axes.is_some();
   let first_wall = items.len();
   let back_depth = projection
     .perspective_wall_edges()
@@ -9841,13 +10191,35 @@ fn lower_cartesian_3d_walls(
   // hidden-axis controls put that floor on the vertical side plane. Its
   // edges stay behind markers and are independent of axis visibility.
   let automatic_floor_outline = (style.worksheet_3d_print.is_none()
-    || (!horizontal_bar && !projection.right_angle_axes))
+    || !projection.right_angle_axes)
     .then_some((outline_color, outline_width));
+  let perspective_floor_pen = projection.native_scene_materials
+    && projection.camera_distance.is_some()
+    && matches!(
+      style.floor_style.stroke,
+      crate::common::ShapeStyleValue::Unspecified
+    );
+  let ribbon_floor = if style.layout_profile == ChartLayoutProfile::PowerPoint
+    && mesh.is_some()
+    && !horizontal_bar
+    && floor_visible
+  {
+    match &style.floor_style.stroke {
+      crate::common::ShapeStyleValue::Unspecified => automatic_floor_outline,
+      crate::common::ShapeStyleValue::Paint(pen) if word_parallel_lines::solid_opaque_pen(pen) => {
+        Some((chart_common_color(pen.color), pen.width.0))
+      }
+      _ => None,
+    }
+  } else {
+    None
+  };
+  let floor_outline = automatic_floor_outline.filter(|_| !perspective_floor_pen);
   let (side_style, bottom_style, side_outline, bottom_outline) = if horizontal_bar {
     (
       &style.floor_style,
       &style.side_wall_style,
-      automatic_floor_outline,
+      floor_outline,
       wall_outline,
     )
   } else {
@@ -9855,7 +10227,7 @@ fn lower_cartesian_3d_walls(
       &style.side_wall_style,
       &style.floor_style,
       wall_outline,
-      automatic_floor_outline,
+      floor_outline,
     )
   };
   push_chart_styled_polygon(
@@ -9871,6 +10243,29 @@ fn lower_cartesian_3d_walls(
     wall_outline,
     style.stroke_scale,
   );
+
+  if projection.right_angle_axes
+    && !horizontal_bar
+    && let Some(mesh) = mesh.as_deref_mut()
+    && let Some(PageItem::Path(back)) = items.get_mut(first_wall)
+    && let Some(pen) = &back.stroke
+    && word_parallel_lines::solid_opaque_pen(pen)
+  {
+    mesh.back_rims(pen, style.stroke_scale);
+    back.stroke = None;
+  } else if style.chartsheet
+    && !horizontal_bar
+    && projection.right_angle_axes
+    && projection.model_pen_scale.is_some()
+  {
+    word_parallel_lines::replace_wall_outline(
+      items,
+      first_wall,
+      projection,
+      style.stroke_scale,
+      word_parallel_lines::Wall::Back,
+    );
+  }
 
   let (depth_x, _) = projection.depth_vector();
   let (side_front_top, side_front_bottom, side_back_top, side_back_bottom) = if depth_x >= 0.0 {
@@ -9888,6 +10283,11 @@ fn lower_cartesian_3d_walls(
       back_bottom_right,
     )
   };
+  let worksheet_parallel_floor = style.worksheet_3d_print.is_some()
+    && !style.chartsheet
+    && projection.right_angle_axes
+    && projection.model_pen_scale.is_some();
+  let side_start = items.len();
   push_chart_styled_polygon(
     items,
     &[
@@ -9904,14 +10304,20 @@ fn lower_cartesian_3d_walls(
     side_outline,
     style.stroke_scale,
   );
+  if bar_axes.is_some_and(|(_, _, in_mesh)| in_mesh) {
+    if let Some(PageItem::Path(side)) = items.get_mut(side_start) {
+      side.stroke = None;
+    }
+  } else if worksheet_parallel_floor && horizontal_bar {
+    word_parallel_lines::replace_wall_outline(
+      items,
+      side_start,
+      projection,
+      style.stroke_scale,
+      word_parallel_lines::Wall::BarFloor,
+    );
+  }
   if floor_visible {
-    let perspective_floor_pen = !horizontal_bar
-      && projection.native_scene_materials
-      && projection.camera_distance.is_some()
-      && matches!(
-        bottom_style.stroke,
-        crate::common::ShapeStyleValue::Unspecified
-      );
     let floor_start = items.len();
     push_chart_styled_polygon(
       items,
@@ -9923,32 +10329,26 @@ fn lower_cartesian_3d_walls(
       ],
       &chart_3d_wall_style(bottom_style, projection, [0.0, 1.0, 0.0]),
       wall_color([0.0, 1.0, 0.0], profiles::OFFICE_CARTESIAN_3D_BOX_TOP_SHADE),
-      if perspective_floor_pen {
-        None
-      } else {
-        bottom_outline
-      },
+      bottom_outline,
       style.stroke_scale,
     );
+    if let (Some((color, width)), Some(mesh)) = (ribbon_floor, mesh.as_deref_mut()) {
+      if let Some(PageItem::Path(path)) = items.get_mut(floor_start) {
+        path.stroke = None;
+      }
+      mesh.floor_rims(plot, color, width, style.stroke_scale);
+    }
     let occlude_floor_lines = chart_floor_occludes_parallel_lines(style, projection);
-    let worksheet_parallel_floor = style.worksheet_3d_print.is_some()
-      && !style.chartsheet
-      && projection.right_angle_axes
-      && projection.model_pen_scale.is_some();
-    if !horizontal_bar
-      && (occlude_floor_lines || worksheet_parallel_floor)
-      && let Some(PageItem::Path(floor)) = items.get(floor_start)
-      && let Some(stroke) = floor.stroke.clone()
-      && word_parallel_lines::lower_floor_outline(
+    if !horizontal_bar && (occlude_floor_lines || worksheet_parallel_floor) {
+      word_parallel_lines::replace_wall_outline(
         items,
+        floor_start,
         projection,
-        &stroke,
         style.stroke_scale,
-        occlude_floor_lines,
-      )
-      && let Some(PageItem::Path(floor)) = items.get_mut(floor_start)
-    {
-      floor.stroke = None;
+        word_parallel_lines::Wall::Floor {
+          occlude: occlude_floor_lines,
+        },
+      );
     }
     if let (Some(shadow), Some(PageItem::Path(floor))) = (floor_shadow, items.get_mut(floor_start))
     {
@@ -9962,20 +10362,54 @@ fn lower_cartesian_3d_walls(
       floor.stroke = None;
       items.push(PageItem::Path(shadowed_floor));
     }
-    if perspective_floor_pen && let Some((color, width)) = bottom_outline {
-      let y = plot.top + plot.height;
-      let right = plot.left + plot.width;
-      let corners = [
-        (plot.left, y, front_depth),
-        (plot.left, y, back_depth),
-        (right, y, back_depth),
-        (right, y, front_depth),
-      ];
-      for i in 0..4 {
+  }
+  // Resolve the horizontal bar's rear edges and value grid together
+  // above the receiver shadow. Their coincident edges share MSAA samples.
+  let wall_count = items.len() - first_wall;
+  if perspective_floor_pen
+    && ribbon_floor.is_none()
+    && (horizontal_bar || floor_visible)
+    && let Some((color, width)) = automatic_floor_outline
+  {
+    // Both orientations project the logical floor's four edges with
+    // the same model pen. A flat outline cannot follow camera depth.
+    let bottom = plot.top + plot.height;
+    let right = plot.left + plot.width;
+    let [(x0, y0), (x1, y1)] = if horizontal_bar {
+      let x = if depth_x >= 0.0 { plot.left } else { right };
+      [(x, plot.top), (x, bottom)]
+    } else {
+      [(plot.left, bottom), (right, bottom)]
+    };
+    // The near axis is composited above the bars. Resolving the same
+    // coverage again behind them would darken both antialiased edges.
+    let near_axis = front_depth == 0.0
+      && bar_axes.is_some_and(|(chart, scale, _)| {
+        let visible = chart.category_axis.is_some_and(category_axis_is_visible)
+          || chart.date_axis.is_some_and(date_axis_is_visible);
+        let crossing = word_horizontal_bar_category_axis_crossing_value(chart, scale);
+        let opaque = matches!(
+          &style.planar_axis_strokes[0],
+          crate::common::ShapeStyleValue::Paint(pen) if word_parallel_lines::solid_opaque_pen(pen)
+        );
+        visible && opaque && (value_x(crossing, scale, plot) - x0).abs() < 1e-4
+      });
+    let color = style.category_axis_line_color.unwrap_or(color);
+    let corners = [
+      (x0, y0, front_depth),
+      (x0, y0, back_depth),
+      (x1, y1, back_depth),
+      (x1, y1, front_depth),
+    ];
+    for i in 0..if near_axis { 3 } else { 4 } {
+      let ends = [corners[i], corners[(i + 1) % 4]];
+      if let Some(mesh) = mesh.as_deref_mut() {
+        mesh.pen_path(ends, color, width, style.stroke_scale);
+      } else {
         lower_perspective_axis(
           items,
           projection,
-          [corners[i], corners[(i + 1) % 4]],
+          ends,
           width.max(style.stroke_scale),
           projection.unlit_pen_color(color),
         );
@@ -10002,14 +10436,22 @@ fn lower_cartesian_3d_walls(
       stroke.color.b = color.b;
     }
   }
+  if horizontal_bar {
+    wall_count
+  } else {
+    items.len() - first_wall
+  }
 }
 
 fn chart_floor_occludes_parallel_lines(
   style: &ClusteredColumnStyle,
   projection: Chart3DProjection,
 ) -> bool {
-  style.chartsheet
-    && projection.right_angle_axes
+  style.chartsheet && opaque_parallel_floor(style, projection)
+}
+
+fn opaque_parallel_floor(style: &ClusteredColumnStyle, projection: Chart3DProjection) -> bool {
+  projection.right_angle_axes
     && projection.model_pen_scale.is_some()
     && projection.rotate_x_rad.sin() > 0.0
     && matches!(
@@ -10296,6 +10738,16 @@ fn push_chart_box(
   frame: &ChartBoxStyle,
   stroke_width_scale: f32,
 ) {
+  push_chart_box_at(items, bounds, frame, stroke_width_scale, None);
+}
+
+fn push_chart_box_at(
+  items: &mut Vec<PageItem>,
+  bounds: PlotRect,
+  frame: &ChartBoxStyle,
+  stroke_width_scale: f32,
+  worksheet: Option<(WorksheetChartPrint, ChartFrame)>,
+) {
   let Some(path) = chart_area_rect_path(
     bounds,
     false,
@@ -10308,9 +10760,36 @@ fn push_chart_box(
   ) else {
     return;
   };
-  if let Some(image) = chart_solid_image(&path, &frame.solid, 200.0, None) {
-    push_chart_box_backdrop(items, &path, frame.effects.as_ref(), 200.0 / 72.0);
+  use crate::common::drawingml_image_effects as fx;
+  let effects = frame.effects.as_ref();
+  let backdrop = effects.and_then(fx::unchanged_foreground_backdrop);
+  let shadow = backdrop
+    .as_ref()
+    .and_then(fx::simple_outer_shadow_translation);
+  let output = match worksheet {
+    Some((print, chart)) if shadow.is_some() || effects.is_none() => {
+      word_chart_solid::SolidOutput::WorksheetBox {
+        print,
+        chart,
+        effects,
+      }
+    }
+    _ => word_chart_solid::SolidOutput::Chart,
+  };
+  if let Some(image) = chart_solid_image(&path, &frame.solid, 200.0, output) {
+    if !matches!(output, word_chart_solid::SolidOutput::WorksheetBox { .. }) {
+      push_chart_box_backdrop(items, &path, effects, 200.0 / 72.0);
+    }
     items.push(PageItem::Image(image));
+    return;
+  }
+  if worksheet.is_some()
+    && shadow.is_some_and(|s| s.blur_radius_px > 0.0)
+    && let Some(backdrop) = backdrop.as_ref()
+    && let Some(image) = printer_chart_backdrop(&path, backdrop, 200.0, None)
+  {
+    items.push(PageItem::Image(image));
+    items.push(PageItem::Path(path));
     return;
   }
   if let Some(effects) = &frame.effects {
@@ -10327,7 +10806,7 @@ fn chart_solid_image(
   path: &crate::common::PathItem<'static>,
   solid: &crate::common::drawingml_3d::Static3dStyleParts,
   dpi: f32,
-  worksheet: Option<WorksheetChartPrint>,
+  output: word_chart_solid::SolidOutput<'_>,
 ) -> Option<ImageItem> {
   word_chart_solid::lower_in_chart(
     path,
@@ -10336,10 +10815,7 @@ fn chart_solid_image(
     solid.extrusion_color,
     solid.contour_color,
     dpi,
-    worksheet.map_or(
-      word_chart_solid::SolidOutput::Chart,
-      word_chart_solid::SolidOutput::Worksheet,
-    ),
+    output,
   )
 }
 
@@ -10863,6 +11339,11 @@ fn push_chart_path_with_effects(
   }
 }
 
+fn chart_path_exceeds_clip(path: &crate::common::PathItem<'_>, clip: crate::common::Rect) -> bool {
+  let paint = crate::common::drawingml_stroke::path_paint_bounds(path);
+  word_bubble::visible_bounds(paint, clip) != Some(paint)
+}
+
 fn clip_chart_foreground(items: &mut Vec<PageItem>, first: usize, clip: crate::common::Rect) {
   let foreground = items.split_off(first);
   items.push(PageItem::Group {
@@ -10954,7 +11435,7 @@ fn printer_chart_backdrop(
     shadow,
     dpi / (72.0 * divisor as f32),
     plot_clip,
-    false,
+    ShadowAllocation::Chart,
   )
 }
 
@@ -10975,7 +11456,21 @@ pub(crate) fn worksheet_chart_shape_backdrop(
   } else {
     dpi / 72.0
   };
-  sampled_chart_backdrop(path, &effects, shadow, density, None, true)
+  sampled_chart_backdrop(
+    path,
+    &effects,
+    shadow,
+    density,
+    None,
+    ShadowAllocation::WorksheetShape,
+  )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowAllocation {
+  Chart,
+  WorksheetShape,
+  WorksheetRadial,
 }
 
 fn sampled_chart_backdrop(
@@ -10984,7 +11479,7 @@ fn sampled_chart_backdrop(
   shadow: crate::common::drawingml_image_effects::SimpleOuterShadowTranslation,
   density: f32,
   plot_clip: Option<crate::common::Rect>,
-  minimum_stroke_pixel: bool,
+  allocation: ShadowAllocation,
 ) -> Option<ImageItem> {
   use crate::common::{drawingml_image_effects as fx, drawingml_shape_raster as raster};
   let bounds = crate::common::drawingml_stroke::path_paint_bounds(path);
@@ -11002,25 +11497,26 @@ fn sampled_chart_backdrop(
     shadow.blur_radius_px * 0.75,
     density,
   );
-  // The blur allocation is measured before the caster is rounded onto the
-  // printer grid. Each side has two guard dots. The PDF matrix instead uses
-  // the enclosed printer span and half of one terminal bitmap sample.
+  // A projected worksheet chart uses the enclosed span on the page.
+  // Other chart shadows allocate before rounding, with two guard dots
+  // on each side. The last half sample belongs only to the PDF matrix.
+  let span_x = sample.size.width.0 + 0.5 / density;
+  let span_y = sample.size.height.0 + 0.5 / density;
   let guard = 2.0 * 72.0 / crate::units::OFFICE_FIXED_OUTPUT_DPI;
-  let allocation = |length: f32| {
+  let allocate = |length: f32, span: f32| {
     let extent = (length + 2.0 * guard) * density;
-    if minimum_stroke_pixel && shadow.blur_radius_px > 0.0 {
-      extent.floor().max(1.0) as u32
-    } else {
-      extent.round().max(1.0) as u32
-    }
+    let count = match allocation {
+      ShadowAllocation::WorksheetRadial => (span * density).round(),
+      ShadowAllocation::WorksheetShape if shadow.blur_radius_px > 0.0 => extent.floor(),
+      _ => extent.round(),
+    };
+    count.max(1.0) as u32
   };
-  let width = allocation(output.right_pt - output.left_pt);
-  let height = allocation(output.bottom_pt - output.top_pt);
+  let width = allocate(output.right_pt - output.left_pt, span_x);
+  let height = allocate(output.bottom_pt - output.top_pt, span_y);
   if !raster::fixed_output_effect_raster_size_fits(width, height) {
     return None;
   }
-  let span_x = sample.size.width.0 + 0.5 / density;
-  let span_y = sample.size.height.0 + 0.5 / density;
   let sx = width as f32 / span_x;
   let sy = height as f32 / span_y;
   // Word rasterizes the translated caster directly. Moving a completed alpha
@@ -11037,7 +11533,7 @@ fn sampled_chart_backdrop(
     raster::RasterPrimitiveAntialiasing::PerPrimitive
   };
   let mut caster = path.clone();
-  if minimum_stroke_pixel
+  if allocation == ShadowAllocation::WorksheetShape
     && let Some(stroke) = &mut caster.stroke
     && stroke.width.0 > 0.0
   {
@@ -12255,7 +12751,7 @@ fn chart_point_inside_plot(point: (f32, f32), plot: PlotRect) -> bool {
 enum RadialShadowRaster {
   Chart,
   Presentation(f32),
-  Worksheet(f32),
+  Worksheet { dpi: f32, scale: f32 },
 }
 
 fn push_radial_point_with_effects(
@@ -12281,7 +12777,9 @@ fn push_radial_point_with_effects(
         chart_shape_effect_image(&path, &backdrop, None, None, None, 100.0 / 72.0)
       }
       RadialShadowRaster::Presentation(dpi) => printer_chart_backdrop(&path, &backdrop, dpi, None),
-      RadialShadowRaster::Worksheet(dpi) => excel_chart::radial_shadow(&path, &backdrop, dpi),
+      RadialShadowRaster::Worksheet { dpi, scale } => {
+        excel_chart::radial_shadow(&path, &backdrop, dpi, scale)
+      }
     };
     if let Some(image) = image {
       backdrops.push(PageItem::Image(image));
@@ -12409,16 +12907,18 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       .enumerate()
       .filter(|(_, (_, style, total))| *total > f64::EPSILON && !style.point_colors.is_empty())
   };
-  let excel_doughnut = style.layout_profile == ChartLayoutProfile::Excel
+  let presentation = style.layout_profile == ChartLayoutProfile::PowerPoint;
+  let doughnut = (presentation || style.layout_profile == ChartLayoutProfile::Excel)
     && chart.kind == RadialChartKind::Doughnut
     && overlays
       .iter()
       .all(|(chart, _)| chart.kind == RadialChartKind::Doughnut);
-  let combined = !overlays.is_empty() && !excel_doughnut;
+  let excel_doughnut = doughnut && !presentation;
+  let combined = !overlays.is_empty() && !doughnut;
   let outer_ring = overlays.len();
   let ring_radii = |chart: &PieChartModel<'_>, index: usize| {
     let hole = (chart.hole_size_percent / 100.0).clamp(0.0, 0.9) as f32;
-    if excel_doughnut {
+    if doughnut {
       let thickness = (1.0 - hole) / (outer_ring + 1) as f32;
       let inner = hole + index as f32 * thickness;
       let outer = inner + thickness;
@@ -12437,7 +12937,6 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   let title = display_title.as_deref();
   let host_defaults = radial_host_defaults(style.layout_profile);
   let legend = chart.legend_position;
-  let presentation = style.layout_profile == ChartLayoutProfile::PowerPoint;
   let planar_pie = chart.kind == RadialChartKind::Pie;
   let excel_chartsheet_pie =
     planar_pie && style.excel_radial_layout == Some(RadialLayoutHost::Chartsheet);
@@ -12476,7 +12975,9 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   let worksheet_radial_layout =
     automatic_excel_layout && style.excel_radial_layout == Some(RadialLayoutHost::Worksheet);
   let worksheet_doughnut_layout = worksheet_radial_layout && excel_doughnut;
+  let excel_split = style.excel_radial_layout.is_some() && chart.split_aggregate_value.is_some();
   let radial_label_space = excel_chart::reserves_radial_label_space(chart)
+    || (excel_split && chart.data_label_layout_present)
     || (worksheet_doughnut_layout
       && (!chart.data_labels.is_empty()
         || overlays
@@ -12495,6 +12996,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       automatic_excel_layout
         || ((excel_inner_pie_3d
           || excel_pie_3d
+          || excel_split
           || excel_chartsheet_pie
           || excel_worksheet_manual_pie)
           && (chart.title_rotation_deg + style.title.rotation_deg).abs() <= f32::EPSILON)
@@ -12518,11 +13020,12 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   // displayed positions or sizes are manual. IncludeInLayout controls the
   // reservation independently of those coordinates.
   let presentation_planar_layout = presentation
-    && planar_pie
+    && (planar_pie || doughnut)
     && (legend.is_none()
       || horizontal_legend
       || (side_legend_position && !chart_shape_has_paint(&style.legend_frame_style.paint)));
-  let presentation_automatic_planar_pie = presentation_planar_layout && chart.plot_layout.is_none();
+  let presentation_automatic_planar_plot =
+    presentation_planar_layout && chart.plot_layout.is_none();
   let layout_title = title.filter(|_| {
     !(style.layout_profile == ChartLayoutProfile::Word
       || presentation_pie_3d
@@ -12553,24 +13056,25 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   } else {
     0.0
   };
-  let measured_title_band = if automatic_excel_layout || excel_pie_3d || excel_worksheet_manual_pie
-  {
-    excel_title_layout
-      .as_ref()
-      .filter(|_| !chart.title_overlay)
-      .map_or(0.0, |title| title.bounds.height + 6.0)
-  } else if style.layout_profile == ChartLayoutProfile::Word
-    || presentation_pie_3d
-    || presentation_planar_layout
-  {
-    layout_title.map_or(0.0, |text| {
-      let title_style = chart_layout_text(&style.title, presentation_planar_layout);
-      word_chart_title_band(text, &title_style, 1.0, &mut metrics)
-    })
-  } else {
-    0.0
-  };
+  let measured_title_band =
+    if automatic_excel_layout || excel_pie_3d || excel_split || excel_worksheet_manual_pie {
+      excel_title_layout
+        .as_ref()
+        .filter(|_| !chart.title_overlay)
+        .map_or(0.0, |title| title.bounds.height + 6.0)
+    } else if style.layout_profile == ChartLayoutProfile::Word
+      || presentation_pie_3d
+      || presentation_planar_layout
+    {
+      layout_title.map_or(0.0, |text| {
+        let title_style = chart_layout_text(&style.title, presentation_planar_layout);
+        word_chart_title_band(text, &title_style, 1.0, &mut metrics)
+      })
+    } else {
+      0.0
+    };
   let horizontal_radial_legend = ((automatic_excel_layout
+    || excel_split
     || excel_pie_3d
     || presentation_planar_layout
     || ((presentation_pie_3d
@@ -12621,7 +13125,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     || excel_manual_side_legend)
     .then(|| {
       let legend_style = radial_caption_layout_text(&style.legend, presentation_planar_layout);
-      let legend_style = chart_layout_text(&legend_style, excel_pie_3d);
+      let legend_style = chart_layout_text(&legend_style, excel_pie_3d || excel_split);
       let mut measured =
         filled_legend_metrics(radial_side_labels(), &legend_style, 1.0, &mut metrics);
       let maximum = frame.width_pt / 3.0 + 3.0;
@@ -12677,7 +13181,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       plot = centered_square_plot(plot, plot.width.min(plot.height));
     }
   }
-  let automatic_radial_plot = presentation_automatic_planar_pie
+  let automatic_radial_plot = presentation_automatic_planar_plot
     || (style.layout_profile == ChartLayoutProfile::Word
       && matches!(
         legend,
@@ -12759,7 +13263,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     // PowerPoint releases the margin when all captions are hidden, even
     // when the series keeps an empty dLbls or an explicit best-fit position.
     if (!chart.data_labels.is_empty()
-      || (!presentation_automatic_planar_pie && chart.data_label_layout_present))
+      || (!presentation_automatic_planar_plot && chart.data_label_layout_present))
       && matches!(
         chart.data_label_default_position,
         None | Some(c::DataLabelPositionValues::BestFit | c::DataLabelPositionValues::OutsideEnd)
@@ -12776,7 +13280,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   let has_powerpoint_automatic_radial_plot = presentation
     && chart.plot_layout.is_none()
     && matches!(chart.kind, RadialChartKind::Pie | RadialChartKind::Doughnut);
-  if has_powerpoint_automatic_radial_plot && !presentation_automatic_planar_pie {
+  if has_powerpoint_automatic_radial_plot && !presentation_automatic_planar_plot {
     // LibreOffice ChartView gives automatic pie diagrams a fixed 3.5 mm
     // four-sided inset and then reduces the diagram to its preferred 1:1
     // aspect. This is intentionally applied after title/legend bands have
@@ -12817,7 +13321,12 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       .area_effects
       .as_ref()
       .and_then(crate::common::drawingml_image_effects::unchanged_foreground_backdrop)
-      && let Some(image) = excel_chart::radial_shadow(path, &backdrop, dpi)
+      && let Some(image) = excel_chart::radial_shadow(
+        path,
+        &backdrop,
+        dpi,
+        style.worksheet_print.map_or(1.0, |p| p.scale),
+      )
     {
       items.insert(0, PageItem::Image(image));
     }
@@ -12866,8 +13375,9 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     && title.is_some()
     && bottom_legend
     && has_best_fit_data_labels;
-  let measured_planar_pie =
-    inner_planar_pie || worksheet_fitted_labels || (automatic_radial_plot && planar_pie);
+  let measured_planar_pie = inner_planar_pie
+    || worksheet_fitted_labels
+    || (automatic_radial_plot && (planar_pie || doughnut));
   let presentation_planar_pie = presentation && measured_planar_pie;
   let bounded_planar_explosion =
     presentation_planar_pie || (excel_chartsheet_pie && inner_planar_pie);
@@ -12875,7 +13385,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     || measured_planar_pie
     || automatic_radial_plot
     || has_powerpoint_automatic_radial_plot
-    || excel_doughnut
+    || doughnut
   {
     0.5
   } else if compact_side_legend_plot || compact_label_fit_plot {
@@ -12903,12 +13413,19 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   if excel_inner_pie_3d && view_3d.perspective_half_degrees == 0.0 {
     view_3d.right_angle_axes = true;
   }
-  let maximum_explosion = chart
+  // The outermost series owns the doughnut's explosion and reserves
+  // space for its displacement. All rings share the resulting radius.
+  let outer = if doughnut {
+    overlays.last().map_or(chart, |(ring, _)| ring)
+  } else {
+    chart
+  };
+  let maximum_explosion = outer
     .point_explosion_percent
     .iter()
     .copied()
     .flatten()
-    .fold(chart.series_explosion_percent, f64::max)
+    .fold(outer.series_explosion_percent, f64::max)
     .clamp(0.0, 100.0) as f32
     / 100.0;
   let depth = if chart.kind == RadialChartKind::Pie3D {
@@ -12926,10 +13443,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   let radius_x = if let Some((radius_x, _)) = fixed_inner_radii {
     radius_x
   } else {
-    let explosion_fit = if excel_doughnut {
-      // The outermost series owns the doughnut's explosion and reserves
-      // space for its displacement. All rings share the resulting radius.
-      let outer = overlays.last().map_or(chart, |(chart, _)| chart);
+    let explosion_fit = if doughnut {
       1.0 / (1.0 + (outer.series_explosion_percent / 100.0).clamp(0.0, 1.0) as f32)
     } else if measured_planar_pie || automatic_excel_layout {
       // A series explosion reserves plot space. Word also reserves the
@@ -12986,6 +13500,8 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     });
   let mut fitted_explosions = Vec::new();
   if bounded_planar_explosion && maximum_explosion > 0.0 {
+    let chart = outer;
+    let total = radial_chart_total(chart);
     let mut start = chart.first_slice_angle_deg.to_radians() as f32;
     for (index, value) in chart.values.iter().enumerate() {
       let sweep = value
@@ -13003,7 +13519,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     }
   }
   let point_explosion = |chart: &PieChartModel<'_>, ring, index| {
-    if excel_doughnut && ring != outer_ring {
+    if doughnut && ring != outer_ring {
       0.0
     } else {
       fitted_explosions
@@ -13032,14 +13548,14 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   let point_start = items.len();
   let mut point_backdrops = Vec::new();
 
-  let word_split = chart
+  let split_geometry = chart
     .split_aggregate_value
-    .map(|aggregate| word_split_pie::Geometry::new(frame, plot, chart, aggregate, total));
+    .map(|aggregate| split_pie::Geometry::new(frame, plot, chart, aggregate, total));
   for (ring, (chart, style, total)) in groups() {
     let (outer_ratio, hole_ratio) = ring_radii(chart, ring);
     let (radius_x, radius_y) = (radius_x * outer_ratio, radius_y * outer_ratio);
     let mut start_angle = chart.first_slice_angle_deg.to_radians() as f32;
-    if let Some(split) = &word_split {
+    if let Some(split) = &split_geometry {
       for &(start, end) in &split.connectors {
         push_chart_styled_line(
           &mut items,
@@ -13086,7 +13602,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         let (center, perspective_plane_offset) = if physical_pie {
           ((center_x, center_y), direction)
         } else {
-          let scale = if measured_planar_pie || automatic_excel_layout || excel_doughnut {
+          let scale = if measured_planar_pie || automatic_excel_layout || doughnut {
             1.0
           } else {
             host_defaults.explosion_scale
@@ -13213,8 +13729,11 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         }
         let shadow_raster = if style.presentation_surface_page.is_some() {
           RadialShadowRaster::Presentation(style.fixed_output_raster_dpi)
-        } else if excel_doughnut {
-          RadialShadowRaster::Worksheet(style.fixed_output_raster_dpi)
+        } else if excel_doughnut || excel_chartsheet_pie {
+          RadialShadowRaster::Worksheet {
+            dpi: style.fixed_output_raster_dpi,
+            scale: style.worksheet_print.map_or(1.0, |p| p.scale),
+          }
         } else {
           RadialShadowRaster::Chart
         };
@@ -13244,7 +13763,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
                 quarter_turn_arcs: automatic_excel_layout
                   || excel_chartsheet_pie && inner_planar_pie
                   || excel_worksheet_manual_pie
-                  || excel_doughnut
+                  || doughnut
                   || presentation_surface
                   || slice.sweep == 0.0,
                 hole_ratio,
@@ -13252,7 +13771,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
                 paint: (slice.color, 1.0),
                 fallback_stroke: (chart.kind != RadialChartKind::Pie3D
                   && !worksheet_radial_layout
-                  && !excel_doughnut)
+                  && !doughnut)
                   .then_some((
                     RgbColor {
                       r: 255,
@@ -13289,7 +13808,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
               path,
               solid,
               style.fixed_output_raster_dpi,
-              style.worksheet_print,
+              style.worksheet_print.into(),
             )
           {
             items[cap_start] = PageItem::Image(image);
@@ -13362,7 +13881,11 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   });
   let word_horizontal_planar_pie =
     measured_planar_pie && legend_placement.horizontal_radial_legend.is_some();
-  let word_best_fit_geometry = if measured_planar_pie
+  let word_best_fit_geometry = if let Some(split) = &split_geometry
+    && excel_split
+  {
+    Some(WordPieLabelGeometry::Split(split))
+  } else if measured_planar_pie
     && (!automatic_radial_plot || word_horizontal_planar_pie || presentation_planar_pie)
   {
     Some(WordPieLabelGeometry::Planar {
@@ -13374,31 +13897,34 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
     pie_projection.map(WordPieLabelGeometry::Projected)
   };
   let word_best_fit_group = word_best_fit_geometry.and_then(|geometry| {
-    let legend_obstacle =
-      if (presentation_planar_layout || chartsheet_pie_3d || worksheet_fitted_labels)
-        && !chart.legend_overlay
-        && !chart.visible_legend_indices.is_empty()
-      {
-        legend_placement
-          .measured_bounds(frame, chart, style.layout_profile)
-          .map(|bounds| PlotRect {
-            // The legend's collision rectangle starts one chart cell after
-            // its displayed left edge. Title obstacles use their fitted box.
-            left: if presentation_planar_layout {
-              bounds.left + profiles::WORD_RADIAL_BEST_FIT_LABEL_GRID_PT
-            } else {
-              bounds.left
-            },
-            ..bounds
-          })
-      } else {
-        None
-      };
+    let legend_obstacle = if (presentation_planar_layout
+      || chartsheet_pie_3d
+      || worksheet_fitted_labels
+      || excel_split)
+      && !chart.legend_overlay
+      && !chart.visible_legend_indices.is_empty()
+    {
+      legend_placement
+        .measured_bounds(frame, chart, style.layout_profile)
+        .map(|bounds| PlotRect {
+          // The legend's collision rectangle starts one chart cell after
+          // its displayed left edge. Title obstacles use their fitted box.
+          left: if presentation_planar_layout {
+            bounds.left + profiles::WORD_RADIAL_BEST_FIT_LABEL_GRID_PT
+          } else {
+            bounds.left
+          },
+          ..bounds
+        })
+    } else {
+      None
+    };
     let obstacles = title_layout
       .as_ref()
       .map(|title| title.bounds)
       .into_iter()
-      .chain(legend_obstacle);
+      .chain(legend_obstacle)
+      .chain(split_geometry.as_ref().and_then(|split| split.bar_bounds));
     word_pie_label_group(
       frame,
       chart,
@@ -13418,8 +13944,9 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         .as_ref()
         .and_then(|group| group.get(label_index))
         .and_then(Option::as_ref);
-      let worksheet_best_fit_label = worksheet_fitted_labels && word_best_fit_label.is_some();
-      let split_point = word_split
+      let worksheet_best_fit_label =
+        (worksheet_fitted_labels || excel_split) && word_best_fit_label.is_some();
+      let split_point = split_geometry
         .as_ref()
         .and_then(|split| split.points.get(label.point_index))
         .copied()
@@ -13439,7 +13966,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         continue;
       };
       let split_sector = match split_point {
-        Some(word_split_pie::Point::Sector(sector)) => Some(sector),
+        Some(split_pie::Point::Sector(sector)) => Some(sector),
         _ => None,
       };
       let angle = split_sector.map_or_else(
@@ -13504,7 +14031,9 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         && label.position == c::DataLabelPositionValues::OutsideEnd
         && label.layout.is_none();
       let mut text_frame = resolved_radial_data_label_text_frame(frame, label);
+      text_frame.top_aligned_runs = excel_split;
       text_frame.worksheet_print_text = worksheet_label_rotation.abs() > f32::EPSILON
+        || excel_split
         || worksheet_best_fit_label
         || excel_automatic_outside_label
         || worksheet_doughnut_layout;
@@ -13550,8 +14079,10 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         && label.rich_text_runs.is_empty()
         && text_frame.outer_width.is_none()
         && data_label_style.rotation_deg.abs() <= f32::EPSILON;
-      let centered_layout_style = chart_layout_text(data_label_style, centered_pie_3d_label);
-      let centered_key = (centered_pie_3d_label && label.show_legend_key)
+      let bar_label = excel_split && matches!(split_point, Some(split_pie::Point::Bar(_)));
+      let centered_layout_style =
+        chart_layout_text(data_label_style, centered_pie_3d_label || bar_label);
+      let inline_key = ((centered_pie_3d_label || bar_label) && label.show_legend_key)
         .then(|| PieDataLabelKey::measure(&centered_layout_style, &mut metrics));
       let worksheet_inside_label = automatic_inside_pie_3d_label && worksheet_pie_3d;
       let worksheet_manual_planar_label = excel_worksheet_manual_pie
@@ -13570,6 +14101,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
           || worksheet_projected_end
           || worksheet_manual_planar_label
           || worksheet_framed_best_fit_label
+          || excel_split
           || excel_automatic_outside_label
           || worksheet_doughnut_layout
           || manual_excel_pie_label,
@@ -13577,7 +14109,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       if centered_pie_3d_label {
         text_frame.natural_line_metrics = true;
         text_frame.insets = label_insets;
-        let horizontal_space = centered_key.map_or(label_insets.left + label_insets.right, |key| {
+        let horizontal_space = inline_key.map_or(label_insets.left + label_insets.right, |key| {
           key.text_indent
         });
         text_frame.maximum_inner_width = Some((frame.width_pt / 5.0 - horizontal_space).max(0.0));
@@ -13816,19 +14348,20 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       let word_outside_projection = pie_projection.filter(|_| {
         label.layout.is_some() || label.position == c::DataLabelPositionValues::OutsideEnd
       });
-      let (label_x, label_y) = if let Some(word_split_pie::Point::Bar(bar)) = split_point {
+      let (label_x, label_y) = if let Some(split_pie::Point::Bar(bar)) = split_point {
         let x = match label.position {
           c::DataLabelPositionValues::Center => bar.left + (bar.width - width) * 0.5,
           c::DataLabelPositionValues::InsideEnd => {
             bar.left + bar.width - width - label_insets.right
           }
           c::DataLabelPositionValues::InsideBase => bar.left + label_insets.left,
+          _ if excel_split => bar.left + bar.width + label_insets.left,
           _ => bar.left + bar.width + 3.0 + label_insets.left,
         };
         (x, bar.top + (bar.height - label_height) * 0.5)
       } else if let Some(layout) = word_planar_best_fit {
         best_fit_outside = !layout.inside;
-        if split_sector.is_some() {
+        if split_sector.is_some() && word_best_fit_label.is_none() {
           // Split-pie best-fit labels use chart-local 96-DPI coordinates.
           // Word truncates the chart height and the upward label origin
           // independently, as the fractional-height controls demonstrate.
@@ -13903,7 +14436,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
           pie_3d_label_coordinate(-cosine, 0.5, label_explosion),
         );
         (
-          anchor.0 - (layout_width - centered_key.map_or(0.0, |key| key.text_indent)) * 0.5,
+          anchor.0 - (layout_width - inline_key.map_or(0.0, |key| key.text_indent)) * 0.5,
           anchor.1 - label_height * 0.5,
         )
       } else if automatic_inside_pie_3d_label && let Some(projection) = pie_projection {
@@ -14463,7 +14996,7 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
           style,
         );
       }
-      if let Some(key) = centered_key
+      if let Some(key) = inline_key
         && !label.text.is_empty()
       {
         // The chart aligns the key with the left edge of the entire text
@@ -14478,6 +15011,31 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
         );
       }
       let mut text_origin = text_box.text_origin((label_x, label_y));
+      if excel_doughnut
+        && style.worksheet_print.is_some()
+        && !worksheet_doughnut_layout
+        && !outside
+        && label.layout.is_none()
+        && label.rich_text_runs.is_empty()
+        && !text_frame.natural_line_metrics
+        && data_label_style.rotation_deg == 0.0
+        && !label.text.contains(['\n', '\r'])
+      {
+        // A centered value uses the authored glyph box. Excel snaps the
+        // ascent independently and aligns text to printer sample centers.
+        let nominal = chart_layout_text(data_label_style, true);
+        let face = metrics.vertical_metrics_for_text(&label.text, nominal.as_ref());
+        let half_dot = 0.5 * crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+        text_origin.0 += (width - metrics.measure_text(&label.text, nominal.as_ref())) * 0.5;
+        text_origin.1 += (label_height - word_chart_natural_line_height(face)) * 0.5
+          + half_dot
+          + excel_chart_text_baseline_adjustment(
+            face.baseline_offset_pt,
+            &mut metrics,
+            &label.text,
+            data_label_style,
+          );
+      }
       if automatic_radial_plot && !word_horizontal_planar_pie && !fitted_planar_label {
         text_origin.1 +=
           data_label_style.font_size_pt * profiles::WORD_RADIAL_DATA_LABEL_BASELINE_OFFSET_EM;
@@ -14485,13 +15043,17 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
       let label_text_start = items.len();
       text_frame.keep_wrap_whitespace =
         worksheet_best_fit_label || excel_automatic_outside_label || worksheet_doughnut_layout;
+      let paint_layout_style = chart_layout_text(
+        data_label_style,
+        excel_split && label.rich_text_runs.is_empty(),
+      );
       push_data_label_text_components(
         &mut items,
         &mut metrics,
         DataLabelTextLayout {
           origin: text_origin,
           label,
-          style: data_label_style,
+          style: &paint_layout_style,
           rich_text_styles,
           text_frame,
           align_rich_runs_on_baseline: presentation_planar_pie && fitted_planar_label,
@@ -14536,7 +15098,13 @@ pub(crate) fn lower_radial_chart_with_overlays<'a>(
   }
 
   if let Some(title) = title_layout {
-    push_chart_box(&mut items, title.bounds, &decoration.title, 1.0);
+    push_chart_box_at(
+      &mut items,
+      title.bounds,
+      &decoration.title,
+      1.0,
+      style.worksheet_print.map(|print| (print, frame)),
+    );
     for (index, (line, line_width)) in title.lines.into_iter().zip(title.widths).enumerate() {
       push_text(
         &mut items,
@@ -14595,6 +15163,50 @@ struct ChartTitleLayout {
   line_height: f32,
   bounds: PlotRect,
   baseline_adjustment: f32,
+}
+
+impl ChartTitleLayout {
+  fn rotated_size(&self) -> DataLabelTextBox {
+    DataLabelTextBox::from_unrotated_size(
+      self.bounds.width,
+      self.bounds.height,
+      self.style.rotation_deg,
+    )
+  }
+
+  fn center_in(&mut self, bounds: PlotRect) {
+    let center = (
+      bounds.left + bounds.width * 0.5,
+      bounds.top + bounds.height * 0.5,
+    );
+    self.bounds.left = center.0 - self.bounds.width * 0.5;
+    self.bounds.top = center.1 - self.bounds.height * 0.5;
+    self.rotation_center = Some(center);
+  }
+
+  fn rotate_worksheet_title(
+    &mut self,
+    frame: ChartFrame,
+    angle: f32,
+    manual: Option<crate::render::chart::ChartManualLayout>,
+  ) {
+    self.style.rotation_deg += angle;
+    if self.style.rotation_deg % 90.0 != 0.0 {
+      chart_text_as_outlines(&mut self.style);
+    }
+    // Excel positions the rotated outer box. The padded text frame and
+    // its line origins turn together about the center of that box.
+    let size = self.rotated_size();
+    let bounds = PlotRect {
+      left: frame.x_pt + (frame.width_pt - size.width) * 0.5,
+      top: self.bounds.top,
+      width: size.width,
+      height: size.height,
+    };
+    self.center_in(manual.map_or(bounds, |layout| {
+      manual_chart_title_bounds(frame, bounds, layout)
+    }));
+  }
 }
 
 fn chart_display_title<'a>(
@@ -15090,16 +15702,19 @@ fn radial_title_layout(
   } else {
     vec![title.to_string()]
   };
+  // The worksheet print driver realizes glyph sizes after fitting the
+  // box. Even a fractional printer dot can move a bevel by a sample.
+  let measure_style = chart_layout_text(&title_style, excel_doughnut_title);
   let title_widths: Vec<_> = title_lines
     .iter()
-    .map(|line| chart_data_label_text_width(metrics, line, &title_style, manual_word_title))
+    .map(|line| chart_data_label_text_width(metrics, line, &measure_style, manual_word_title))
     .collect();
   let content_width = title_widths.iter().copied().fold(0.0_f32, f32::max);
   let width = content_width + title_insets.left + title_insets.right;
   let title_line_height = if manual_word_title || excel_doughnut_title {
-    word_chart_natural_line_height(metrics.vertical_metrics_for_text(title, &title_style))
+    word_chart_natural_line_height(metrics.vertical_metrics_for_text(title, measure_style.as_ref()))
   } else {
-    line_height(&title_style)
+    line_height(&measure_style)
   };
   let automatic = PlotRect {
     left: frame.x_pt + (frame.width_pt - width) * 0.5,
@@ -15253,6 +15868,7 @@ struct WordPieLabelPlacement {
 
 #[derive(Clone, Copy)]
 enum WordPieLabelGeometry<'a> {
+  Split(&'a split_pie::Geometry),
   Planar {
     center: (f32, f32),
     radius: f32,
@@ -15544,7 +16160,10 @@ fn word_pie_label_group(
   let chartsheet_3d = style.excel_radial_layout == Some(RadialLayoutHost::Chartsheet)
     && matches!(geometry, WordPieLabelGeometry::Projected(_));
   let excel_planar = style.excel_radial_layout == Some(RadialLayoutHost::Worksheet)
-    && matches!(geometry, WordPieLabelGeometry::Planar { .. });
+    && matches!(
+      geometry,
+      WordPieLabelGeometry::Planar { .. } | WordPieLabelGeometry::Split(_)
+    );
   let worksheet_projected = style.excel_radial_layout == Some(RadialLayoutHost::Worksheet)
     && matches!(geometry, WordPieLabelGeometry::Projected(_))
     && chart
@@ -15588,15 +16207,27 @@ fn word_pie_label_group(
     && matches!(geometry, WordPieLabelGeometry::Planar { .. });
   let quantized = |pt: f64| (pt * 12_700.0).round() / (12_700.0 * grid);
   let mut sectors = Vec::new();
-  let mut sector_indices = vec![None; chart.values.len()];
+  let mut sector_indices = vec![None; chart.painted_point_count()];
   let mut before = 0.0;
   let projected_zero_labels = matches!(
     style.layout_profile,
     ChartLayoutProfile::PowerPoint | ChartLayoutProfile::Excel
   ) && matches!(geometry, WordPieLabelGeometry::Projected(_));
-  for (index, value) in chart.values.iter().enumerate() {
-    let Some(value) = value.filter(|value| value.is_finite() && *value >= 0.0) else {
+  let values = chart
+    .values
+    .iter()
+    .copied()
+    .chain(chart.split_aggregate_value.map(Some));
+  for (index, value) in values.enumerate() {
+    let Some(value) = value.filter(|value| value.is_finite()) else {
       continue;
+    };
+    let value = if matches!(geometry, WordPieLabelGeometry::Split(_)) {
+      value.abs()
+    } else if value < 0.0 {
+      continue;
+    } else {
+      value
     };
     // A zero slice has no painted face, but its best-fit label still owns
     // the projected boundary ray. Keep that ray in the placement group so
@@ -15615,6 +16246,26 @@ fn word_pie_label_group(
     let angle = (start + end) * 0.5 * std::f64::consts::PI / 180.0;
     let explosion = radial_point_explosion(chart, index);
     sectors.push(match geometry {
+      WordPieLabelGeometry::Split(split) => {
+        // Each plot has its own center and angle origin. Reuse the painted
+        // sectors, including the aggregate. Bars have a separate label anchor.
+        let Some(split_pie::Point::Sector(sector)) = split.points[index] else {
+          continue;
+        };
+        let mid = 450.0 - f64::from(sector.clockwise_from_top).to_degrees();
+        let half = sector.sweep.to_degrees() * 0.5;
+        word_pie_layout::Sector::new(
+          (
+            quantized(f64::from(sector.center.0) - f64::from(frame.x_pt)),
+            quantized(
+              f64::from(frame.height_pt) - (f64::from(sector.center.1) - f64::from(frame.y_pt)),
+            ),
+          ),
+          quantized(f64::from(sector.radius)),
+          mid - half,
+          mid + half,
+        )
+      }
       WordPieLabelGeometry::Planar {
         center,
         radius,
@@ -15652,12 +16303,24 @@ fn word_pie_label_group(
   let global_width = (f64::from(frame.width_pt) / (5.0 * grid)).floor().max(20.0) as i32;
   let mut labels = Vec::with_capacity(chart.data_labels.len());
   let mut label_metrics = Vec::with_capacity(chart.data_labels.len());
+  // Bar labels keep slots in the fit budget, like deleted point labels.
+  // They are anchored on the stack independently of the angular search.
+  let mut fixed_slots = chart.deleted_point_label_count;
   for (index, label) in chart
     .data_labels
     .iter()
     .enumerate()
     .filter(|(_, label)| worksheet_projected || label.layout.is_none())
   {
+    if let WordPieLabelGeometry::Split(split) = geometry
+      && matches!(
+        split.points.get(label.point_index),
+        Some(Some(split_pie::Point::Bar(_)))
+      )
+    {
+      fixed_slots += 1;
+      continue;
+    }
     let sector_index = sector_indices.get(label.point_index).copied().flatten()?;
     let sector = &sectors[sector_index];
     let text_style = style
@@ -15666,9 +16329,12 @@ fn word_pie_label_group(
       .and_then(Option::as_ref)
       .unwrap_or(&style.data_label);
     let text_style = radial_caption_layout_text(text_style, presentation_planar);
+    // The split-pie fitting pass uses the printer font. The text block
+    // keeps its nominal line pitch when the glyphs are realized for print.
     let text_style = chart_layout_text(
       &text_style,
-      style.layout_profile == ChartLayoutProfile::Excel,
+      style.layout_profile == ChartLayoutProfile::Excel
+        && !matches!(geometry, WordPieLabelGeometry::Split(_)),
     );
     let rich = worksheet_projected && !label.rich_text_runs.is_empty();
     let rich_styles: Vec<_> = style
@@ -15956,6 +16622,20 @@ fn word_pie_label_group(
       ]
     })
     .collect();
+  if matches!(geometry, WordPieLabelGeometry::Split(_)) && labels.iter().any(|label| label.movable)
+  {
+    // Excel fits the stepped outline against the exact slice. Its subsequent
+    // collision search uses the center in whole 96 dpi chart cells. Rebuild
+    // the sectors so their cached endpoints and bounds move with the center.
+    for sector in &mut sectors {
+      *sector = word_pie_layout::Sector::new(
+        (sector.center.0.trunc(), sector.center.1.trunc()),
+        sector.radius,
+        sector.start,
+        sector.end,
+      );
+    }
+  }
   // Projected chartsheet labels are fitted against sectors, the title and
   // the legend. Other labels and their callouts do not enter the overlap
   // score. Authored positions are painted separately from the moving labels.
@@ -15964,7 +16644,7 @@ fn word_pie_label_group(
     &mut labels,
     &obstacles,
     chart_bounds,
-    chart.deleted_point_label_count,
+    fixed_slots,
     !chartsheet_3d,
   );
   let paint_frame = if presentation_planar || excel_planar {
@@ -15999,7 +16679,10 @@ fn word_pie_label_group(
       layout: WordPieLabelLayout {
         content,
         paint_wrapping_width: (native.formatting_width() as f32 * grid as f32
-          - if key.is_some() {
+          // Projected chartsheet labels wrap to the same complete cell
+          // width used to score the fitted outline. Their insets position
+          // the painted paragraph without narrowing it a second time.
+          - if chartsheet_3d || key.is_some() {
             0.0
           } else {
             insets.left + insets.right
@@ -17341,11 +18024,11 @@ fn paint_split_pie_point(
   items: &mut Vec<PageItem>,
   backdrops: &mut Vec<PageItem>,
   index: usize,
-  point: word_split_pie::Point,
+  point: split_pie::Point,
   style: &RadialChartStyle,
 ) {
   match point {
-    word_split_pie::Point::Sector(sector) if sector.sweep > 0.0 => {
+    split_pie::Point::Sector(sector) if sector.sweep > 0.0 => {
       push_radial_point_with_effects(
         items,
         backdrops,
@@ -17379,7 +18062,7 @@ fn paint_split_pie_point(
         RadialShadowRaster::Chart,
       );
     }
-    word_split_pie::Point::Bar(rect) if rect.height > 0.0 => {
+    split_pie::Point::Bar(rect) if rect.height > 0.0 => {
       let point_style = style.point_styles.get(index);
       let point_start = items.len();
       push_chart_shape_rect(
@@ -17446,15 +18129,7 @@ fn lower_of_pie_geometry(
   if primary_total <= f64::EPSILON {
     return;
   }
-  let plot_profile = if style.layout_profile == ChartLayoutProfile::Excel {
-    match chart.kind {
-      RadialChartKind::PieOfPie => profiles::EXCEL_PIE_OF_PIE_PLOT,
-      RadialChartKind::BarOfPie => profiles::EXCEL_BAR_OF_PIE_PLOT,
-      _ => profiles::DEFAULT_OF_PIE_PLOT,
-    }
-  } else {
-    profiles::DEFAULT_OF_PIE_PLOT
-  };
+  let plot_profile = profiles::DEFAULT_OF_PIE_PLOT;
   let primary_center = (
     plot.left + plot.width * plot_profile.primary_x_ratio,
     plot.top + plot.height * plot_profile.center_y_ratio,
@@ -17479,7 +18154,7 @@ fn lower_of_pie_geometry(
       items,
       backdrops,
       index,
-      word_split_pie::Point::Sector(WordPieLabelSector {
+      split_pie::Point::Sector(WordPieLabelSector {
         center: primary_center,
         radius: primary_radius,
         clockwise_from_top: angle + sweep * 0.5,
@@ -17514,7 +18189,7 @@ fn lower_of_pie_geometry(
         items,
         backdrops,
         index,
-        word_split_pie::Point::Sector(WordPieLabelSector {
+        split_pie::Point::Sector(WordPieLabelSector {
           center: secondary_center,
           radius: secondary_radius,
           clockwise_from_top: angle + sweep * 0.5,
@@ -17541,7 +18216,7 @@ fn lower_of_pie_geometry(
         items,
         backdrops,
         index,
-        word_split_pie::Point::Bar(PlotRect {
+        split_pie::Point::Bar(PlotRect {
           left: secondary_center.0 - secondary_radius * 0.45,
           top: y,
           width: secondary_radius,
@@ -17880,7 +18555,8 @@ fn radial_segment_path(spec: RadialSegmentSpec<'_>) -> PageItem {
   };
   // The worksheet brush starts at the full ellipse of the individual slice.
   let ellipse_origin = common_point(center_x - radius_x, center_y - radius_y);
-  excel_chart::anchor_worksheet_pattern(&mut fill, ellipse_origin, spec.worksheet_pattern_offset);
+  let anchored =
+    excel_chart::anchor_worksheet_pattern(&mut fill, ellipse_origin, spec.worksheet_pattern_offset);
   let stroke = match style.map(|style| &style.stroke) {
     Some(crate::common::ShapeStyleValue::Paint(stroke)) => {
       Some(bind_chart_stroke_to_bounds(stroke, bounds, 1.0))
@@ -17897,11 +18573,12 @@ fn radial_segment_path(spec: RadialSegmentSpec<'_>) -> PageItem {
     }
   };
   PageItem::Path(crate::common::PathItem {
-    // Word retains the complete source ellipse as the hatch brush frame.
-    // The native PDF's independent exploded sectors preserve identical
-    // masks but bind their pattern matrices to that ellipse's top-left,
-    // rather than the tighter arc/center bounds used for gradients.
-    bounds: if spec.word_pattern_ellipse && matches!(fill, crate::common::Fill::Pattern(_)) {
+    // Word uses the ellipse as the hatch brush frame. Excel already has
+    // an explicit tile origin, so retain the sector bounds for its shadow.
+    bounds: if spec.word_pattern_ellipse
+      && !anchored
+      && matches!(fill, crate::common::Fill::Pattern(_))
+    {
       common_rect(
         ellipse_origin.x.0,
         ellipse_origin.y.0,
@@ -18302,14 +18979,13 @@ fn chart_3d_scene_image(
     translate_y: -top_px,
     text_hinting: None,
   };
-  let image =
-    if let Some(viewport) = viewport.filter(|_| !display.is_empty() || worksheet_print.is_some()) {
-      word_scene_tiles::rasterize(&display, viewport, printer_size?, mapping, layers)?
-    } else if display.is_empty() {
-      layers.mesh?.rasterize(mapping)?
-    } else {
-      rasterize_vector_scene_at_mapping(&display, mapping)?
-    };
+  let image = if let Some(viewport) = viewport {
+    word_scene_tiles::rasterize(&display, viewport, printer_size?, mapping, layers)?
+  } else if display.is_empty() {
+    layers.mesh?.rasterize(mapping)?
+  } else {
+    rasterize_vector_scene_at_mapping(&display, mapping)?
+  };
   let clipped = worksheet_print
     .and_then(|worksheet| worksheet.page_clip)
     .zip(printer_size)
@@ -18350,12 +19026,16 @@ fn chart_3d_scene_image(
   Some(image)
 }
 
-fn office_perspective_chart_diffuse_color(color: RgbColor, normal: [f32; 3]) -> RgbColor {
+fn office_perspective_chart_diffuse_factor(normal: [f32; 3]) -> f32 {
   // Native pie caps at 15/30/40/90 degrees pin the camera-space diagonal
   // light independently of the series color. Ambient .4, directional .75
   // and the existing 1/128 D3D vertex lattice reproduce their RGB values.
   // Side-wall samples independently verify the X component of this light.
-  let diffuse = 0.4 + 0.75 / 3.0_f32.sqrt() * (-normal.iter().sum::<f32>()).max(0.0);
+  0.4 + 0.75 / 3.0_f32.sqrt() * (-normal.iter().sum::<f32>()).max(0.0)
+}
+
+fn office_perspective_chart_diffuse_color(color: RgbColor, normal: [f32; 3]) -> RgbColor {
+  let diffuse = office_perspective_chart_diffuse_factor(normal);
   let channel = |value| {
     crate::common::drawingml_3d::quantize_gouraud_channel(f32::from(value) / 255.0 * diffuse)
   };
@@ -18729,12 +19409,15 @@ fn automatic_rectangular_radial_layout(
       && (chart.legend_layout.is_none() || chart.legend_overlay)
       && chart.title_layout.is_none();
   }
-  style.layout_profile == ChartLayoutProfile::Word
-    && (chart.kind == RadialChartKind::Pie3D || chart.split_aggregate_value.is_some())
-    && matches!(
-      chart.legend_position,
-      None | Some(ChartLegendPosition::Left | ChartLegendPosition::Right)
-    )
+  let worksheet_split =
+    style.excel_radial_layout.is_some() && chart.split_aggregate_value.is_some();
+  (worksheet_split
+    || (style.layout_profile == ChartLayoutProfile::Word
+      && (chart.kind == RadialChartKind::Pie3D || chart.split_aggregate_value.is_some())
+      && matches!(
+        chart.legend_position,
+        None | Some(ChartLegendPosition::Left | ChartLegendPosition::Right)
+      )))
     && !chart.legend_overlay
     && chart.legend_layout.is_none()
     && chart.title_layout.is_none()
@@ -19131,9 +19814,6 @@ fn lower_radial_legend(
       // with a tenth of the caption line above it. Realize the font before
       // converting that DirectWrite baseline to the PDF text origin.
       let mut paint_line = |label: &str, offset: f32| {
-        let baseline = metrics
-          .vertical_metrics_for_text(label, &paint_style)
-          .directwrite_baseline_offset_pt;
         let paint_baseline = if paint_style.use_windows_font_metrics {
           metrics.baseline_offset_in_line_with_windows_metrics_for_text(
             label,
@@ -19143,8 +19823,30 @@ fn lower_radial_legend(
         } else {
           metrics.baseline_offset_in_line_for_text(label, &paint_style, caption_height)
         };
-        let caption_top =
-          center_y - legend.key_width - caption_height * 0.1 + baseline - paint_baseline;
+        let (caption_top, key_gap) =
+          if style.excel_radial_layout.is_some() && chart.split_aggregate_value.is_some() {
+            // As for worksheet category captions, tracking uses the natural
+            // line. Untracked captions omit external leading from the
+            // baseline. Neither changes the symbol slot or the row pitch.
+            let layout = chart_layout_text(&style.legend, true);
+            let face = metrics.vertical_metrics_for_text(label, layout.as_ref());
+            let mut baseline = face.directwrite_baseline_offset_pt;
+            if layout.character_spacing_pt == 0.0 {
+              baseline -= face.windows_external_leading_pt();
+            }
+            (
+              center_y - (legend.row_height - 6.0) * 0.5 - 1.0 / 3.0 + baseline - paint_baseline,
+              excel_chart::filled_legend_key_gap(legend.key_width, 1.0),
+            )
+          } else {
+            let baseline = metrics
+              .vertical_metrics_for_text(label, &paint_style)
+              .directwrite_baseline_offset_pt;
+            (
+              center_y - legend.key_width - caption_height * 0.1 + baseline - paint_baseline,
+              legend.key_gap,
+            )
+          };
         let caption_style = if excel_pie_3d {
           worksheet_scene_caption_style(label, &style.legend, metrics)
         } else {
@@ -19152,7 +19854,7 @@ fn lower_radial_legend(
         };
         push_text(
           items,
-          key_x + legend.key_width + legend.key_gap,
+          key_x + legend.key_width + key_gap,
           caption_top + offset,
           label.to_owned(),
           caption_style,
@@ -19256,7 +19958,13 @@ fn lower_radial_legend(
         left: bounds.left + crate::units::POINTS_PER_CSS_PIXEL,
         ..bounds
       };
-      push_chart_box(items, plate, &style.legend_frame_style, 1.0);
+      push_chart_box_at(
+        items,
+        plate,
+        &style.legend_frame_style,
+        1.0,
+        style.worksheet_print.map(|print| (print, frame)),
+      );
     }
     if word_manual_side || presentation_manual_grid || excel_doughnut_legend {
       lower_office_manual_radial_legend(items, frame, bounds, chart, style, metrics, false);
@@ -19631,7 +20339,8 @@ fn lower_office_manual_radial_legend(
   }
   let presentation = style.layout_profile == ChartLayoutProfile::PowerPoint;
   let excel = style.layout_profile == ChartLayoutProfile::Excel;
-  let caption_style = radial_caption_layout_text(&style.legend, presentation);
+  let worksheet = excel && !limit_caption_height && style.worksheet_print.is_some();
+  let caption_style = radial_caption_layout_text(&style.legend, presentation || worksheet);
   let vertical = metrics.vertical_metrics_for_text("Mg", caption_style.as_ref());
   // Radial legends use the same native WLegend generated-entry grid as
   // filled Cartesian legends. Its symbol metric excludes external leading;
@@ -19719,14 +20428,14 @@ fn lower_office_manual_radial_legend(
   let key_metric = points(geometry.key_metric);
   let entry_offset = if excel { key_metric * 0.05 } else { 0.0 };
   let gap = if excel {
-    excel_chart::manual_filled_legend_key_gap(key_size, 1.0)
+    excel_chart::filled_legend_key_gap(key_size, 1.0)
   } else if presentation {
     presentation_gap
   } else {
     style.legend.font_size_pt * profiles::WORD_RIGHT_RADIAL_LEGEND_MARKER_GAP_EM
   };
   let mut paint_style = style.legend.clone();
-  if presentation {
+  if presentation || worksheet {
     paint_style.kerning_minimum_size_pt = Some(f32::INFINITY);
   } else if limit_caption_height {
     paint_style.font_size_pt =
@@ -19736,7 +20445,7 @@ fn lower_office_manual_radial_legend(
     let key_left = bounds.left + points(left) + key_inset + column_offset;
     let text_left = key_left + key_size + gap;
     let entry_top = bounds.top + points(top) + entry_offset;
-    let key_raster_offset = if excel {
+    let key_raster_offset = if excel && !worksheet {
       crate::units::POINTS_PER_INCH / (2.0 * crate::units::OFFICE_FIXED_OUTPUT_DPI)
     } else {
       0.0
@@ -19750,7 +20459,21 @@ fn lower_office_manual_radial_legend(
       style,
     );
     for (line_index, text) in lines.into_iter().enumerate() {
-      let baseline_adjustment = if excel {
+      let baseline_adjustment = if worksheet {
+        // Excel centers the Windows line in the slot and pulls the caption
+        // up by a quarter of the difference between the line and the em.
+        // The baseline uses the printer ascent and half a device dot.
+        let height = points(symbol_line);
+        let inset = (height - caption_style.font_size_pt) * 0.25;
+        (key_metric - height) * 0.5 - inset
+          + crate::units::POINTS_PER_INCH / (2.0 * crate::units::OFFICE_FIXED_OUTPUT_DPI)
+          + excel_chart_text_baseline_adjustment(
+            vertical.baseline_offset_pt,
+            metrics,
+            &text,
+            &paint_style,
+          )
+      } else if excel {
         excel_chart_text_baseline_adjustment(key_metric * 0.82, metrics, &text, &paint_style)
       } else {
         word_chart_text_baseline_adjustment(metrics, &text, &paint_style)
@@ -19838,7 +20561,7 @@ fn push_radial_legend_key(
   } else {
     style.fixed_output_raster_dpi
   };
-  if let Some(image) = chart_solid_image(&path, parts, dpi, style.worksheet_print) {
+  if let Some(image) = chart_solid_image(&path, parts, dpi, style.worksheet_print.into()) {
     items.push(PageItem::Image(image));
   } else if !push_chart_shape_effect_raster(
     items,
@@ -19946,6 +20669,7 @@ struct HorizontalAxisGeometry {
   plot: PlotRect,
   scale: crate::render::chart::LinearAxisScale,
   projection_3d: Option<Chart3DProjection>,
+  value_dock: excel_3d::Dock,
   measured_bands: Option<horizontal_bars::CaptionBands>,
   manual_category_wrap_width: Option<f32>,
   draw_gridlines: bool,
@@ -19982,6 +20706,21 @@ struct Chart3DProjection {
 }
 
 impl Chart3DProjection {
+  fn perspective_eye(self) -> Option<[f32; 3]> {
+    let distance = self.camera_distance?;
+    // Undo the elevation and yaw in rotate_chart_model_point. Mesh
+    // coordinates have Y down and positive Z away from the camera.
+    let (cx, cy) = self.camera_plane_center;
+    let (sx, cos_x) = self.rotate_x_rad.sin_cos();
+    let (sy, cos_y) = self.rotate_y_rad.sin_cos();
+    let z = -distance * cos_x - cy * sx;
+    Some([
+      cx * cos_y - z * sy,
+      cy * cos_x - distance * sx,
+      cx * sy + z * cos_y,
+    ])
+  }
+
   fn material_view(self) -> [f32; 3] {
     [self.rotate_y_rad.sin(), self.rotate_x_rad.sin(), 1.0]
   }
@@ -20130,6 +20869,10 @@ impl Chart3DProjection {
     } else {
       self.parallel_plane_guard()
     }
+  }
+
+  fn parallel_floor_input_offset(self) -> f32 {
+    2.0 * self.parallel_floor_guard() * self.input.height / self.model_height
   }
 
   fn parallel_floor_surface_offset(self) -> f32 {
@@ -20313,16 +21056,18 @@ impl Chart3DProjection {
     Some((side, back))
   }
 
-  fn value_grid_points(self, y: f32) -> [(f32, f32); 3] {
+  fn value_grid_path(self, y: f32) -> [(f32, f32, f32); 3] {
     let (side, back) = self
       .perspective_wall_edges()
       .unwrap_or((self.input.left, 1.0));
     let opposite = self.input.left * 2.0 + self.input.width - side;
-    [
-      self.project(side, y, 1.0 - back),
-      self.project(side, y, back),
-      self.project(opposite, y, back),
-    ]
+    [(side, y, 1.0 - back), (side, y, back), (opposite, y, back)]
+  }
+
+  fn value_grid_points(self, y: f32) -> [(f32, f32); 3] {
+    self
+      .value_grid_path(y)
+      .map(|(x, y, z)| self.project(x, y, z))
   }
 }
 
@@ -20526,9 +21271,7 @@ fn word_surface_plot_for_scale(
     word_chart_natural_line_height(metrics.vertical_metrics_for_text("0", &style.value_label));
   let endpoint = (11.0 * device).max(5.0 * device + value_line * 0.5);
   let legend = if chart.legend_position.is_some() && !chart.legend_overlay {
-    let slot =
-      word_chart_symbol_line_height(metrics.vertical_metrics_for_text("Mg", &style.legend)) * 0.9;
-    word_bottom_legend_reservation_with_slot(frame, chart, style, scale, metrics, slot)
+    word_symbol_legend_reservation(frame, chart, style, scale, metrics)
   } else {
     0.0
   };
@@ -20634,7 +21377,7 @@ fn word_surface_plot_for_scale(
           .is_none_or(|properties| properties.body_properties.rotation == Some(-60_000_000));
         let angle = if automatic {
           let (angle, count) =
-            word_surface_series_label_rotation(width, natural_line, span_x, group.series_count);
+            series_label_rotation(width, natural_line, span_x, group.series_count);
           capacity = count;
           angle
         } else {
@@ -20683,12 +21426,7 @@ fn word_surface_plot_for_scale(
     .then_some(WordSurfaceAutomaticLayout { plot, series_axis })
 }
 
-fn word_surface_series_label_rotation(
-  width: f32,
-  line: f32,
-  span: f32,
-  count: usize,
-) -> (f32, usize) {
+fn series_label_rotation(width: f32, line: f32, span: f32, count: usize) -> (f32, usize) {
   if count <= 1 || width <= 0.0 || line <= 0.0 {
     return (0.0, count.max(1));
   }
@@ -21536,7 +22274,19 @@ fn cartesian_axis_scales(
         },
       )
     } else {
-      let values = cartesian_scale_values(chart, category_count, axis_set_index);
+      let mut values = cartesian_scale_values(chart, category_count, axis_set_index);
+      let mut smooth_line = false;
+      if layout_profile == ChartLayoutProfile::PowerPoint {
+        for series in group_series.clone().filter(|series| {
+          series.kind == ChartSeriesKind::Line
+            && !series.is_3d
+            && series.grouping == ChartSeriesGrouping::Standard
+            && series.smooth == Some(true)
+        }) {
+          smooth_line = true;
+          extend_smooth_line_range(&mut values, &series.values);
+        }
+      }
       let fixed_line_maximum = layout_profile == ChartLayoutProfile::PowerPoint
         && value_axis.is_some_and(|axis| {
           axis.scaling.max_axis_value.is_some() && axis.scaling.min_axis_value.is_none()
@@ -21555,10 +22305,10 @@ fn cartesian_axis_scales(
             bubble_scale,
           )
         })
-      } else if excel_value_scale || fixed_line_maximum {
+      } else if excel_value_scale || fixed_line_maximum || smooth_line {
         // Excel scatter axes pick the major unit from the padded data span
         // before rounding the automatic endpoints onto the tick lattice.
-        // PowerPoint line charts with a fixed upper endpoint do likewise.
+        // PowerPoint does likewise for smooth lines and fixed upper endpoints.
         value_axis.and_then(|axis| {
           let values = values.iter().copied();
           if excel_scatter {
@@ -21992,6 +22742,39 @@ fn automatic_increment_count_without_duplicate_labels(
     .max(maximum_auto_increment_count.clamp(1, 2))
 }
 
+// WGraphMk::ScaleSmoothLineSegment samples the data-space cardinal
+// polynomial before chart layout. The tangent cap belongs to paint space.
+// Include just the extrema in the shared value-axis calculation.
+fn extend_smooth_line_range(values: &mut Vec<f64>, series: &[Option<f64>]) {
+  let mut low = f64::INFINITY;
+  let mut high = f64::NEG_INFINITY;
+  for (index, pair) in series.windows(2).enumerate() {
+    let [Some(start), Some(end)] = *pair else {
+      continue;
+    };
+    let previous = index
+      .checked_sub(1)
+      .and_then(|i| series[i])
+      .unwrap_or(2.0 * start - end);
+    let next = series
+      .get(index + 2)
+      .copied()
+      .flatten()
+      .unwrap_or(2.0 * end - start);
+    let linear = end - previous;
+    let quadratic = 2.0 * previous - 5.0 * start + 4.0 * end - next;
+    let cubic = 3.0 * (start - end) + next - previous;
+    for t in [1.0 / 3.0, 0.5, 2.0 / 3.0] {
+      let sample = start + 0.5 * t * (linear + t * (quadratic + t * cubic));
+      low = low.min(sample);
+      high = high.max(sample);
+    }
+  }
+  if low.is_finite() && high.is_finite() {
+    values.extend([low, high]);
+  }
+}
+
 fn cartesian_scale_values(
   chart: &ClusteredColumnChart<'_>,
   category_count: usize,
@@ -22323,15 +23106,9 @@ fn lower_series_geometry(
   let mut series_backdrops = Vec::new();
   let mut worksheet_scatter_errors = Vec::new();
   let series_shadow_clip = match style.worksheet_category_layout {
-    Some(WorksheetCategoryLayout::Bars { .. }) => Some(column_shadow::series_plot_clip(
-      plot,
-      style.stroke_scale,
-      if style.excel_2007_chart_defaults {
-        frame.x_pt
-      } else {
-        0.0
-      },
-    )),
+    Some(WorksheetCategoryLayout::Bars { .. }) => {
+      Some(column_shadow::series_plot_clip(plot, style, frame.x_pt))
+    }
     Some(WorksheetCategoryLayout::Area { page_clip }) => {
       excel_chart::visible_area_shadow_clip(plot, style.stroke_scale, page_clip)
     }
@@ -23434,7 +24211,7 @@ fn surface_mesh(
           };
           [uv[i][0] * q, uv[i][1] * q, q]
         });
-        scene.projected_textured_triangle(points, depth, texture, material, diffuse);
+        scene.projected_textured_triangle(points, depth, texture, material, diffuse, [0.0; 3]);
       } else {
         let channel = |v: u8| (f32::from(v) * diffuse).round().clamp(0.0, 255.0) as u8;
         scene.projected_triangle(
@@ -23648,7 +24425,7 @@ fn surface_band_color(
 }
 
 fn lower_series_axes(
-  items: &mut Vec<PageItem>,
+  (items, mut mesh): (&mut Vec<PageItem>, Option<&mut cartesian_prism::PrismMesh>),
   chart: &ClusteredColumnChart<'_>,
   plot: PlotRect,
   projection: Chart3DProjection,
@@ -23775,13 +24552,20 @@ fn lower_series_axes(
       // PowerPoint rasterizes the series axis in the scene. Its outward
       // ticks keep the same authored pen and remain separate vector paths.
       if let Some(Some(pen)) = stroke {
-        lower_perspective_axis(
-          &mut raster_axes,
-          projection,
-          [(base.0, base.1, 0.0), (base.0, base.1, 1.0)],
-          (pen.width.0 * style.stroke_scale).max(style.stroke_scale),
-          projection.unlit_pen_color(chart_common_color(pen.color)),
-        );
+        let edge = [(base.0, base.1, 0.0), (base.0, base.1, 1.0)];
+        if let Some(mesh) = mesh.as_deref_mut()
+          && word_parallel_lines::solid_opaque_pen(pen)
+        {
+          mesh.axis(edge, pen, style.stroke_scale);
+        } else {
+          lower_perspective_axis(
+            &mut raster_axes,
+            projection,
+            edge,
+            (pen.width.0 * style.stroke_scale).max(style.stroke_scale),
+            projection.unlit_pen_color(chart_common_color(pen.color)),
+          );
+        }
       }
     } else {
       push_axis_segment(start, end);
@@ -23806,6 +24590,15 @@ fn lower_series_axes(
     let rhythm = series_axis_layout
       .and_then(|layout| layout.label_rhythm)
       .unwrap_or_else(|| {
+        if deep && let Some(layout) = series_axis_layout {
+          let (extent, span) = if layout.side {
+            (layout.natural_line, (end.1 - start.1).abs())
+          } else {
+            (maximum_label_width, (end.0 - start.0).abs())
+          };
+          return explicit_rhythm
+            .unwrap_or_else(|| excel_3d::caption_stride(extent, span, labels.len()));
+        }
         series_axis_label_rhythm(
           maximum_label_width,
           style.series_label.font_size_pt,
@@ -23875,13 +24668,36 @@ fn lower_series_axes(
     for (index, ((label, _), point)) in labels.into_iter().zip(label_points).enumerate() {
       if labels_visible && index % rhythm == 0 {
         let width = metrics.measure_text(label, &style.series_label);
+        if deep && let Some(layout) = series_axis_layout {
+          let line = layout.natural_line;
+          let [left, top] = if layout.side {
+            let gap = excel_3d::Dock::Right.sloping_side_gap(line, [start, end], point.0);
+            [point.0 + gap, point.1 - line * 0.5]
+          } else {
+            let width = word_chart_tick_label_width(label, &style.series_label, metrics);
+            let gap = excel_3d::sloping_bottom_gap(width, line, [start, end]);
+            // A depth edge that recedes to the left has its free
+            // label side above the edge, independent of the tick direction.
+            let top = if end.0 < start.0 {
+              point.1 - gap - line
+            } else {
+              point.1 + gap
+            };
+            [point.0 - width * 0.5, top]
+          };
+          let baseline = word_chart_text_baseline_adjustment(metrics, label, &style.series_label);
+          push_text(
+            items,
+            left,
+            top + baseline,
+            label.to_string(),
+            style.series_label.clone(),
+          );
+          continue;
+        }
         push_text(
           items,
-          if deep && let Some(layout) = series_axis_layout {
-            point.0 + 0.76 * layout.natural_line
-          } else {
-            point.0 + outward.0 * tick_length * 1.8 - if outward.0 < 0.0 { width } else { 0.0 }
-          },
+          point.0 + outward.0 * tick_length * 1.8 - if outward.0 < 0.0 { width } else { 0.0 },
           if let Some(layout) = series_axis_layout.filter(|layout| layout.side) {
             // Native 8/10/14/20pt controls center the DirectWrite natural
             // line on the axis point, independently of the tick type/pen.
@@ -24667,6 +25483,7 @@ fn lower_column_series(
     && (style.layout_profile == ChartLayoutProfile::PowerPoint || compound_excel_columns);
   let compound_columns = series_paint || word_automatic_titled_bottom_layout(chart, style);
   let first_series_item = items.len();
+  let mut point_items = Vec::new();
   let worksheet_series = style.layout_profile == ChartLayoutProfile::Excel && !style.chartsheet;
   let powerpoint_series_effect = column_shadow::powerpoint_theme_series_shadow(style);
   let mut shadows = (!series.is_3d && (series_paint || worksheet_series)).then(|| {
@@ -24749,29 +25566,40 @@ fn lower_column_series(
       continue;
     }
     let fill = chart_series_fill_style(style, series_index, Some(category_index));
-    // Excel's worksheet hatch pass snaps the column path to the printer grid.
-    let snap_pattern = worksheet_columns
-      && matches!(
-        fill,
-        Some(crate::common::ShapeStyleValue::Paint(
-          crate::common::Fill::Pattern(_)
-        ))
-      );
-    let snap_x = snap || snap_pattern || flat_pivot_columns;
+    // Excel paints hatches and the solid caster of a series inner shadow as
+    // a compound printer path. Gradients retain their continuous bounds.
+    let printer_path = worksheet_columns
+      && match fill {
+        Some(crate::common::ShapeStyleValue::Paint(crate::common::Fill::Pattern(_))) => true,
+        Some(crate::common::ShapeStyleValue::Paint(crate::common::Fill::Solid(_))) | None => {
+          inner_shadows
+            .as_ref()
+            .is_some_and(column_shadow::InnerShadows::has_series_overlay)
+        }
+        _ => false,
+      };
+    // PowerPoint records independent points as continuous rectangles,
+    // then emits the other markers as one printer-grid series path.
+    let independent = shadows
+      .as_ref()
+      .is_some_and(|series| series.has_point_shape(category_index));
+    let snap_x = !independent && (snap || printer_path || flat_pivot_columns);
     let left = x_origin + fixed_chart_data_edge(x - x_origin, snap_x);
     let right = x_origin + fixed_chart_data_edge(x + width - x_origin, snap_x);
     let subpixel_marker =
       pivot_columns && (end_y - start_y).abs() < WORD_FIXED_CHART_DATA_EDGE_GRID_PT;
     let printer_value_edge = |edge, value: f64| {
-      if flat_pivot_columns {
+      if independent {
+        edge
+      } else if flat_pivot_columns {
         // The printed columns share the chart-local grid, including their
         // fill edge at the unsnapped zero-axis stroke.
         frame.y_pt + fixed_chart_data_edge(edge - frame.y_pt, true)
-      } else if snap_pattern {
+      } else if printer_path {
         fixed_chart_data_edge(edge, true)
       } else if style.layout_profile == ChartLayoutProfile::PowerPoint && value.abs() > f64::EPSILON
       {
-        powerpoint_plot_printer_y(
+        chart_plot_printer_coordinate(
           edge,
           context.plot.top,
           context.plot.top + context.plot.height,
@@ -24843,14 +25671,31 @@ fn lower_column_series(
     let inner_shadow = inner_shadows
       .as_mut()
       .and_then(|shadows| shadows.add(category_index, &rectangle, style));
+    if independent {
+      point_items.push(PageItem::Path(chart_data_rectangle_path(rectangle)));
+      continue;
+    }
     append_chart_data_rectangle(
       items,
-      (compound_columns || compound_pattern).then_some(first_series_item),
+      (compound_columns || compound_pattern || printer_path).then_some(first_series_item),
       rectangle,
-      compound_excel_columns || powerpoint_series_effect,
+      series_paint,
     );
     if let Some(inner_shadow) = inner_shadow {
       items.push(PageItem::Image(inner_shadow));
+    }
+  }
+  if !point_items.is_empty() {
+    items.splice(first_series_item..first_series_item, point_items);
+  }
+  if !series.is_3d && style.layout_profile == ChartLayoutProfile::PowerPoint {
+    // The plot clips the final vector pen independently of the shadow.
+    let clip = column_shadow::series_plot_clip(context.plot, style, frame.x_pt);
+    if items[first_series_item..]
+      .iter()
+      .any(|item| matches!(item,PageItem::Path(path) if chart_path_exceeds_clip(path,clip)))
+    {
+      clip_chart_foreground(items, first_series_item, clip);
     }
   }
   if let Some(shadows) = shadows {
@@ -25682,6 +26527,13 @@ enum ChartSpecular {
   Flat([f32; 3]),
 }
 
+impl ChartSpecular {
+  fn at_vertex(eye: [f32; 3], [x, y, z]: [f32; 3]) -> Self {
+    // Convert the eye vector to the material's Y-up, Z-forward space.
+    Self::Flat([eye[0] - x, y - eye[1], z - eye[2]])
+  }
+}
+
 fn worksheet_bar_specular(
   style: &ClusteredColumnStyle,
   projection: Chart3DProjection,
@@ -25710,11 +26562,7 @@ fn office_chart_surface_color(
   office_chart_lit_color(color, normal, specular)
 }
 
-fn office_chart_lit_color(
-  color: RgbColor,
-  normal: [f32; 3],
-  specular_mode: ChartSpecular,
-) -> RgbColor {
+fn office_chart_lighting(normal: [f32; 3], specular_mode: ChartSpecular) -> (f32, f32) {
   // Office uses ambient .4 and a .75 directional light along normalized
   // (.4,.6,1), with +Y up and +Z towards the chart front. Combined with
   // its existing fixed Gouraud color path, this reproduces every native
@@ -25745,11 +26593,19 @@ fn office_chart_lit_color(
   } else {
     0.0
   };
+  (diffuse, specular.clamp(0.0, 1.0))
+}
+
+fn office_chart_lit_color(
+  color: RgbColor,
+  normal: [f32; 3],
+  specular_mode: ChartSpecular,
+) -> RgbColor {
+  let (diffuse, specular) = office_chart_lighting(normal, specular_mode);
   // Fixed-function D3D keeps diffuse and specular vertex colors separate.
   // Quantizing their sum lets a sub-lattice highlight change the material
   // color even when the independent black-material control has no highlight.
   // Native gray/black ramps at elevations 15 and 30 confirm this separation.
-  let specular = specular.clamp(0.0, 1.0);
   let (highlight, flat_highlight) = match specular_mode {
     // The flat bar material adds an 8-bit highlight to the quantized face.
     // Black bars at yaw 0°, 10° and 20° emit levels 10, 5 and 2.
@@ -26402,9 +27258,17 @@ fn lower_bar_series(
     Some(WorksheetCategoryLayout::Bars { .. })
   );
   let legacy_bars = worksheet_bars && style.excel_2007_chart_defaults;
-  let series_item_start =
-    (manual_chartsheet || legacy_bars || word_automatic_titled_bottom_layout(chart, style))
-      .then_some(items.len());
+  let presentation_bars = horizontal_bars::automatic_layout(chart, style);
+  let snap = manual_chartsheet
+    || style.layout_profile == ChartLayoutProfile::Word
+    || worksheet_bars
+    || presentation_bars;
+  let [x_origin, y_origin] = style.series_grid_origin(context.frame.x_pt);
+  let series_item_start = (manual_chartsheet
+    || legacy_bars
+    || presentation_bars
+    || word_automatic_titled_bottom_layout(chart, style))
+  .then_some(items.len());
   let mut shadows = (manual_chartsheet || worksheet_bars)
     .then(|| column_shadow::SeriesShadows::new(style, series_index, true));
   let zero_x = value_x(
@@ -26457,12 +27321,7 @@ fn lower_bar_series(
       );
       continue;
     }
-    let snap =
-      manual_chartsheet || style.layout_profile == ChartLayoutProfile::Word || worksheet_bars;
     let logical_width = (end_x - start_x).abs();
-    // Excel's legacy chart snaps value edges relative to the chart's own
-    // horizontal origin. The worksheet device owns the category rows.
-    let x_origin = if legacy_bars { context.frame.x_pt } else { 0.0 };
     let start_x = x_origin + fixed_chart_value_edge(start_x - x_origin, start_value, snap);
     let mut end_x = x_origin + fixed_chart_value_edge(end_x - x_origin, end_value, snap);
     if legacy_bars
@@ -26476,8 +27335,8 @@ fn lower_bar_series(
       };
       end_x = start_x + direction * WORD_FIXED_CHART_DATA_EDGE_GRID_PT;
     }
-    let top = fixed_chart_data_edge(y, snap);
-    let bottom = fixed_chart_data_edge(y + height, snap);
+    let top = y_origin + fixed_chart_data_edge(y - y_origin, snap);
+    let bottom = y_origin + fixed_chart_data_edge(y + height - y_origin, snap);
     let bounds = PlotRect {
       left: start_x.min(end_x),
       top,
@@ -26852,10 +27711,13 @@ fn fixed_chart_data_edge(value_pt: f32, snap: bool) -> f32 {
   }
 }
 
-fn powerpoint_plot_printer_y(y: f32, top: f32, bottom: f32) -> f32 {
+fn chart_plot_printer_coordinate(position: f32, near: f32, far: f32) -> f32 {
   // Gridlines and column segments share the continuous plot boundary.
   // Their interior positions use the page's printer dot grid.
-  fixed_chart_data_edge(y, (y - top).abs() >= 0.001 && (y - bottom).abs() >= 0.001)
+  fixed_chart_data_edge(
+    position,
+    (position - near).abs() >= 0.001 && (position - far).abs() >= 0.001,
+  )
 }
 
 fn automatic_axis_line_width_pt(style: &ClusteredColumnStyle) -> f32 {
@@ -26911,8 +27773,7 @@ fn lower_line_series(
   let presentation_category_line = style.layout_profile == ChartLayoutProfile::PowerPoint
     && series.kind == ChartSeriesKind::Line
     && series.smooth != Some(true)
-    && chart.category_axis.is_some()
-    && chart.date_axis.is_none();
+    && (chart.category_axis.is_some() || chart.date_axis.is_some());
   // PowerPoint combines marker shadows across line-only plots. In mixed
   // plots the markers and their shadows paint together above earlier series.
   let shared_marker_backdrops = style.layout_profile != ChartLayoutProfile::PowerPoint
@@ -26945,7 +27806,7 @@ fn lower_line_series(
     if presentation_category_line && display_index > 0 && display_index + 1 < category_count {
       (
         fixed_chart_data_edge(x, true),
-        powerpoint_plot_printer_y(y, plot.top, plot.top + plot.height),
+        chart_plot_printer_coordinate(y, plot.top, plot.top + plot.height),
       )
     } else {
       (x, y)
@@ -27117,11 +27978,8 @@ fn lower_line_series(
       if excel_area {
         let first = items.len();
         let clip = chartsheet_area
-          .then(|| column_shadow::series_plot_clip(plot, style.stroke_scale, 0.0))
-          .filter(|clip| {
-            let paint = crate::common::drawingml_stroke::path_paint_bounds(&path);
-            word_bubble::visible_bounds(paint, *clip) != Some(paint)
-          });
+          .then(|| column_shadow::series_plot_clip(plot, style, 0.0))
+          .filter(|clip| chart_path_exceeds_clip(&path, *clip));
         push_chart_path_with_effects(
           items,
           path,
@@ -27642,28 +28500,36 @@ fn lower_cardinal_cubic_chart_line(
 }
 
 fn cardinal_cubic_controls(points: &[(f32, f32, usize)], index: usize) -> ((f32, f32), (f32, f32)) {
-  let start = points[index];
-  let end = points[index + 1];
-  let previous = points.get(index.wrapping_sub(1)).copied().unwrap_or((
-    2.0 * start.0 - end.0,
-    2.0 * start.1 - end.1,
-    0,
-  ));
-  let following =
-    points
-      .get(index + 2)
-      .copied()
-      .unwrap_or((2.0 * end.0 - start.0, 2.0 * end.1 - start.1, 0));
-  (
-    (
-      start.0 + (end.0 - previous.0) / 6.0,
-      start.1 + (end.1 - previous.1) / 6.0,
-    ),
-    (
-      end.0 - (following.0 - start.0) / 6.0,
-      end.1 - (following.1 - start.1) / 6.0,
-    ),
-  )
+  let point =
+    |index: usize| kurbo::Point::new(f64::from(points[index].0), f64::from(points[index].1));
+  let start = point(index);
+  let end = point(index + 1);
+  let chord = end - start;
+  let before = if index > 0 {
+    point(index - 1)
+  } else {
+    start - chord
+  };
+  let after = if index + 2 < points.len() {
+    point(index + 2)
+  } else {
+    end + chord
+  };
+  let first = end - before;
+  let last = after - start;
+
+  // Short segments share a tangent scale. The longer control arm can
+  // reach at most half the chord. Clipping each arm separately changes
+  // the curvature at the opposite end of the same segment.
+  let longest = first.hypot2().max(last.hypot2());
+  let factor = if longest > 9.0 * chord.hypot2() {
+    0.5 * (chord.hypot2() / longest).sqrt()
+  } else {
+    1.0 / 6.0
+  };
+  let a = start + first * factor;
+  let b = end - last * factor;
+  ((a.x as f32, a.y as f32), (b.x as f32, b.y as f32))
 }
 
 fn lower_scatter_series(
@@ -28073,15 +28939,18 @@ struct ChartMarkerRequest {
   point: ChartSeriesPoint,
 }
 
-fn uses_worksheet_marker_geometry(kind: ChartSeriesKind, style: &ClusteredColumnStyle) -> bool {
-  match kind {
-    ChartSeriesKind::Line => style
-      .worksheet_category_layout
-      .is_some_and(WorksheetCategoryLayout::measures_line_markers),
-    ChartSeriesKind::Scatter => {
-      style.layout_profile == ChartLayoutProfile::Excel
-        && (!style.chartsheet || style.secondary_value_axis.is_some())
-    }
+fn uses_worksheet_marker_geometry(
+  series: &crate::render::chart::ClusteredColumnSeries<'_>,
+  style: &ClusteredColumnStyle,
+) -> bool {
+  if style.layout_profile != ChartLayoutProfile::Excel {
+    return false;
+  }
+  match series.kind {
+    // Excel uses the same marker cell and legend size cap on both calendar
+    // and category axes, independently of how the plot bands were measured.
+    ChartSeriesKind::Line => !style.chartsheet && !series.is_3d,
+    ChartSeriesKind::Scatter => !style.chartsheet || style.secondary_value_axis.is_some(),
     _ => false,
   }
 }
@@ -28119,7 +28988,7 @@ fn lower_chart_marker(
       ..Default::default()
     })
   });
-  let worksheet_marker = uses_worksheet_marker_geometry(series.kind, style);
+  let worksheet_marker = uses_worksheet_marker_geometry(series, style);
   let automatic_paint = !marker.legend_key || worksheet_marker || powerpoint_legend;
   let paint = ChartShapePaint {
     fill: chart_marker_fill_style(style, series_index, point_index, automatic_paint),
@@ -28129,6 +28998,14 @@ fn lower_chart_marker(
     stroke_width_scale: style.stroke_scale,
   };
   let size = marker.size_pt * style.stroke_scale;
+  let (x, y, size) = if worksheet_marker
+    && series.kind == ChartSeriesKind::Line
+    && let Some(frame) = frame
+  {
+    excel_chart::plot_marker_cell(marker.symbol, frame, x, y, size)
+  } else {
+    (x, y, size)
+  };
   let geometry = worksheet_marker
     .then(|| excel_chart::line_marker_geometry(marker.symbol, x, y, size))
     .flatten()
@@ -29402,6 +30279,7 @@ struct AxisStrokeStyle<'a> {
   strokes: Option<&'a [crate::common::ShapeStyleValue<crate::common::Stroke<'static>>; 2]>,
   value_tick_length_pt: f32,
   category_tick_length_pt: f32,
+  snap_interior: bool,
 }
 
 fn lower_horizontal_bar_axis_lines(
@@ -29449,7 +30327,10 @@ fn lower_horizontal_bar_axis_lines(
     if start != end {
       let direction = if on_top { -1.0 } else { 1.0 };
       for (value, _) in tick_labels {
-        let x = value_x(*value, scale, plot);
+        let mut x = value_x(*value, scale, plot);
+        if style.snap_interior {
+          x = chart_plot_printer_coordinate(x, plot.left, plot.left + plot.width);
+        }
         pen.draw(items, (x, y + direction * start), (x, y + direction * end));
       }
     }
@@ -29485,7 +30366,10 @@ fn lower_horizontal_bar_axis_lines(
         .and_then(|axis| axis.tick_mark_skip.as_ref())
         .map_or(1, |skip| skip.val.max(1) as usize);
       for boundary in (0..=category_count).step_by(skip) {
-        let y = plot.top + boundary as f32 / category_count.max(1) as f32 * plot.height;
+        let mut y = plot.top + boundary as f32 / category_count.max(1) as f32 * plot.height;
+        if style.snap_interior {
+          y = chart_plot_printer_coordinate(y, plot.top, plot.top + plot.height);
+        }
         pen.draw(items, (x + direction * start, y), (x + direction * end, y));
       }
     }
@@ -29537,6 +30421,7 @@ fn lower_horizontal_bar_axes(
     plot,
     scale,
     projection_3d,
+    value_dock,
     measured_bands,
     manual_category_wrap_width,
     draw_gridlines,
@@ -29579,6 +30464,7 @@ fn lower_horizontal_bar_axes(
     .map(|_| category_crossing);
   let value_text = chart_layout_text(&style.value_label, measured_bands.is_some());
   let mut value_label_items = Vec::new();
+  let snap_grid = horizontal_bars::automatic_layout(chart, style);
   for (value, label) in tick_labels {
     let x = value_x(*value, scale, plot);
     if worksheet_3d && draw_gridlines && value_gridlines_visible {
@@ -29597,7 +30483,7 @@ fn lower_horizontal_bar_axes(
           .perspective_wall_edges()
           .map_or(1.0, |(_, back)| back);
         let bottom = plot.top + plot.height;
-        excel_3d::lower_scene_polyline(
+        word_parallel_lines::lower_styled_axis(
           items,
           camera,
           &[
@@ -29635,6 +30521,13 @@ fn lower_horizontal_bar_axes(
             projection.pen_width(width, style.stroke_scale),
           )
         });
+        // The caption is centered on the design coordinate. Only the
+        // interior grid lines and their corresponding ticks snap to dots.
+        let x = if snap_grid {
+          chart_plot_printer_coordinate(x, plot.left, plot.left + plot.width)
+        } else {
+          x
+        };
         let points = horizontal_bar_value_grid_points(plot, x, projection_3d);
         for pair in points.windows(2) {
           lower_chart_line_segment(items, pair[0], pair[1], color, width);
@@ -29659,7 +30552,9 @@ fn lower_horizontal_bar_axes(
         )
       });
       let (width, y_offset) = if let Some(bands) = measured_bands {
-        let line_offset = if value_labels_on_top {
+        let line_offset = if value_dock != excel_3d::Dock::Bottom {
+          -0.5
+        } else if value_labels_on_top {
           -1.61
         } else {
           horizontal_bars::LABEL_GAP_IN_LINES
@@ -29682,29 +30577,33 @@ fn lower_horizontal_bar_axes(
             },
         )
       };
-      // The far corner of a centered caption clears the sloping value edge.
-      let clearance = if worksheet_3d && let Some(camera) = projection_3d {
-        let a = camera.project(plot.left, edge_y, 0.0);
-        let b = camera.project(plot.left + plot.width, edge_y, 0.0);
-        let dx = (b.0 - a.0).abs();
-        if dx > f32::EPSILON {
-          (b.1 - a.1).abs() / dx * width * 0.5
-        } else {
-          0.0
-        }
-      } else {
-        0.0
-      };
-      push_text(
-        &mut value_label_items,
-        axis_x - width * 0.5,
-        axis_y
-          + y_offset
-          + if value_labels_on_top {
+      let (mut left, mut top) = (axis_x - width * 0.5, axis_y + y_offset);
+      if worksheet_3d && let Some(camera) = projection_3d {
+        let edge = [plot.left, plot.left + plot.width].map(|x| camera.project(x, edge_y, 0.0));
+        let [a, b] = edge;
+        if value_dock != excel_3d::Dock::Bottom
+          && let Some(bands) = measured_bands
+        {
+          let gap = value_dock.sloping_side_gap(bands.value_line, edge, axis_x);
+          left = if value_dock == excel_3d::Dock::Left {
+            axis_x - gap - width
+          } else {
+            axis_x + gap
+          };
+        } else if (b.0 - a.0).abs() > f32::EPSILON {
+          // The far corner of a centered caption clears the sloping value edge.
+          let clearance = ((b.1 - a.1) / (b.0 - a.0)).abs() * width * 0.5;
+          top += if value_labels_on_top {
             -clearance
           } else {
             clearance
-          },
+          };
+        }
+      }
+      push_text(
+        &mut value_label_items,
+        left,
+        top,
         label.clone(),
         if worksheet_3d {
           worksheet_scene_caption_style(label, &style.value_label, metrics)
@@ -29719,7 +30618,10 @@ fn lower_horizontal_bar_axes(
         // before the first glyph. Keep the caption on both pages while
         // Excel's output clip still intersects that box.
         let em = item.style.font_size_pt;
-        set_worksheet_caption_culling_bounds(item, width, 0.6 * em, 0.5 * em);
+        // Projected labels use the same five-eighths trailing
+        // allowance as the worksheet pie captions.
+        let trailing = if worksheet_3d { 0.625 * em } else { 0.5 * em };
+        set_worksheet_caption_culling_bounds(item, width, 0.6 * em, trailing);
       }
     }
   }
@@ -29822,11 +30724,17 @@ fn lower_horizontal_bar_axes(
   };
   let count = category_count.max(1);
   let mut category_label_items = Vec::new();
+  let category_text = chart_layout_text(&style.category_label, measured_bands.is_some());
   let maximum_leaf_width = categories
     .iter()
-    .map(|category| metrics.measure_text(category, &style.category_label))
+    .map(|category| {
+      if measured_bands.is_some() {
+        word_chart_tick_label_width(category, &category_text, metrics)
+      } else {
+        metrics.measure_text(category, &style.category_label)
+      }
+    })
     .fold(0.0_f32, f32::max);
-  let category_text = chart_layout_text(&style.category_label, measured_bands.is_some());
   let leaf_gap = measured_bands.map_or_else(
     || {
       style.category_label.font_size_pt
@@ -29838,6 +30746,15 @@ fn lower_horizontal_bar_axes(
     },
     |bands| bands.category_label_gap(chart.category_axis, worksheet.then_some(style.stroke_scale)),
   );
+  let level_inset = if style.layout_profile == ChartLayoutProfile::Word
+    && measured_bands.is_some()
+    && category_hierarchy.is_some()
+  {
+    horizontal_bars::LEVEL_INSET_PT * style.stroke_scale
+  } else {
+    0.0
+  };
+  let leaf_band = maximum_leaf_width + leaf_gap + level_inset;
   let manual_chartsheet_caption =
     style.layout_profile == ChartLayoutProfile::Excel && style.chartsheet;
   if let Some(hierarchy) = category_hierarchy {
@@ -29850,7 +30767,7 @@ fn lower_horizontal_bar_axes(
         plot,
         projection: projection_3d,
         category_count: count,
-        leaf_width: maximum_leaf_width + leaf_gap,
+        leaf_width: leaf_band,
       },
       style,
     );
@@ -30026,9 +30943,22 @@ fn lower_horizontal_bar_axes(
         plot.left
       };
       let (x, y) = projection_3d.map_or((x, center_y), |camera| camera.project(x, center_y, 0.0));
-      let symbol_height = bands.category_line * if worksheet_3d { 0.9 } else { 0.99 };
-      let offset =
-        centered_chart_caption_offset(symbol_height, &style.category_label, &category, metrics);
+      let offset = if worksheet_planar && style.excel_2007_chart_defaults {
+        // Excel centers the nominal Windows cell before realizing the
+        // font on the printer. Preserve the half-dot at the label edge.
+        let label = &style.category_label;
+        let design = chart_layout_text(label, true);
+        let vertical = metrics.vertical_metrics_for_text(&category, design.as_ref());
+        let half_dot = 0.5 * crate::units::POINTS_PER_INCH / crate::units::OFFICE_FIXED_OUTPUT_DPI;
+        word_chart_layout_metric(vertical.baseline_offset_pt)
+          - bands.category_line * 0.5
+          - 0.04 * line_height(&design)
+          - half_dot
+          - chart_caption_baseline_offset(metrics, &category, label)
+      } else {
+        let symbol_height = bands.category_line * if worksheet_3d { 0.9 } else { 0.99 };
+        centered_chart_caption_offset(symbol_height, &style.category_label, &category, metrics)
+      };
       (x, y + offset)
     } else if let Some(projection) = projection_3d.filter(|p| p.model_pen_scale.is_some()) {
       let (x, y) = projection.project(plot.left, center_y, 0.0);
@@ -30063,8 +30993,9 @@ fn lower_horizontal_bar_axes(
     );
   }
   if category_hierarchy.is_some() {
-    let mut band_right_offset = maximum_leaf_width + leaf_gap;
-    let line_height = line_height(&style.category_label);
+    let mut band_right_offset = leaf_band;
+    let line_height =
+      measured_bands.map_or_else(|| line_height(&style.category_label), |b| b.category_line);
     let mut outer_style = style.category_label.clone();
     // Swapping a category axis onto the physical Y axis rotates only its
     // parent levels counter-clockwise. The leaf labels stay horizontal;
@@ -30112,6 +31043,14 @@ fn outline_chart_caption(style: &mut TextStyle) {
     semantic_text_overlay: false,
     ..Default::default()
   }));
+}
+
+fn chart_caption_baseline_offset(metrics: &mut TextMetrics, text: &str, paint: &TextStyle) -> f32 {
+  if paint.use_windows_font_metrics {
+    metrics.baseline_offset_in_line_with_windows_metrics_for_text(text, paint, line_height(paint))
+  } else {
+    metrics.baseline_offset_in_line_for_text(text, paint, line_height(paint))
+  }
 }
 
 fn worksheet_scene_caption_style(
@@ -30925,11 +31864,16 @@ fn vertical_category_level_layouts(
   hierarchy: &ChartCategoryHierarchy,
   available_height: f32,
   style: &TextStyle,
+  measured: Option<(f32, f32)>,
   metrics: &mut TextMetrics,
 ) -> Vec<VerticalCategoryLevelLayout> {
   let count = hierarchy.point_count.max(1) as f32;
-  let line_height = line_height(style);
-  let gap_before = style.font_size_pt * MULTILEVEL_VERTICAL_LEVEL_GAP_EM;
+  let (line_height, gap_before) = measured.unwrap_or_else(|| {
+    (
+      line_height(style),
+      style.font_size_pt * MULTILEVEL_VERTICAL_LEVEL_GAP_EM,
+    )
+  });
   hierarchy
     .levels
     .iter()
@@ -31320,6 +32264,8 @@ fn series_category_point_x(
     category_count,
     plot,
     kind == ChartSeriesKind::Stock
+      || (matches!(kind, ChartSeriesKind::Line | ChartSeriesKind::Area)
+        && chart.host == crate::render::chart::ChartHostApplication::Presentation)
       || (kind == ChartSeriesKind::Line
         && chart.host == crate::render::chart::ChartHostApplication::Spreadsheet
         && chart.date_axis.is_some()
@@ -31423,6 +32369,29 @@ fn value_axis_has_major_ticks(axis: &c::ValueAxis) -> bool {
     .major_tick_mark
     .as_ref()
     .is_none_or(|tick| tick.val != Some(c::TickMarkValues::None))
+}
+
+fn word_category_tick_positions(
+  chart: &ClusteredColumnChart<'_>,
+  axis: &c::CategoryAxis,
+  count: usize,
+  left: f32,
+  width: f32,
+) -> Vec<f32> {
+  let intervals = count.saturating_sub(usize::from(!chart.category_axis_shifted));
+  let skip = axis
+    .tick_mark_skip
+    .as_ref()
+    .map_or(1, |v| v.val.max(1) as usize);
+  let reversed = chart.category_axis_reversed;
+  (0..=intervals)
+    .step_by(skip)
+    .map(move |index| {
+      let index = if reversed { intervals - index } else { index };
+      let x = left + width * (index as f32 / intervals.max(1) as f32);
+      fixed_chart_data_edge(x, index > 0 && index < intervals)
+    })
+    .collect()
 }
 
 fn category_axis_has_major_ticks(axis: &c::CategoryAxis) -> bool {
@@ -32034,6 +33003,64 @@ fn powerpoint_inner_quarter_turn_labels(
   ))
 }
 
+fn category_endpoint_overhangs((left, right): (f32, f32), half_slot: f32) -> [f32; 2] {
+  [left, right].map(|extent| (extent - half_slot).max(0.0))
+}
+
+fn fit_manual_category_plot(
+  frame: ChartFrame,
+  plot: PlotRect,
+  (first, last): (f32, f32),
+  half_slot_fraction: f32,
+  value_band: f32,
+  device: f32,
+) -> PlotRect {
+  // The inner rectangle excludes captions. Between-category axes give
+  // the endpoint labels half a slot inside the plot, even with tickLblSkip.
+  let bands = |width: f32| {
+    let inset = 6.0 * device - width * half_slot_fraction;
+    ((inset + first).max(value_band), (inset + last).max(0.0))
+  };
+  let (left, right) = bands(plot.width);
+  let outer = PlotRect {
+    left: plot.left - left,
+    width: plot.width + left + right,
+    ..plot
+  };
+  if outer.left >= frame.x_pt && outer.left + outer.width <= frame.x_pt + frame.width_pt {
+    return plot;
+  }
+  // Office moves the outer box as a unit. Only when it had to move does
+  // it recompute the endpoint allowance using the fitted outer width.
+  let fitted = contain_chart_bounds(
+    frame,
+    PlotRect {
+      width: outer.width.min(frame.width_pt),
+      ..outer
+    },
+  );
+  let (left, right) = bands(fitted.width);
+  PlotRect {
+    left: fitted.left + left,
+    width: (fitted.width - left - right).max(0.0),
+    ..plot
+  }
+}
+
+fn category_endpoint_extents((first, last): (f32, f32), rotation: f32, line: f32) -> (f32, f32) {
+  if rotation.abs() <= f32::EPSILON {
+    return (first * 0.5, last * 0.5);
+  }
+  // The text advance projects toward the tilt and the line cell toward
+  // the opposite side. Vertical labels need no horizontal extension.
+  let projection = rotation.to_radians().cos().abs();
+  if rotation < 0.0 {
+    (first * projection, line * projection)
+  } else {
+    (line * projection, last * projection)
+  }
+}
+
 impl HorizontalCategoryLabels {
   fn category_half_slot_fraction(&self, shifted: bool) -> f32 {
     if shifted {
@@ -32084,8 +33111,7 @@ impl HorizontalCategoryLabels {
     device: f32,
     metrics: &mut TextMetrics,
   ) -> (f32, f32) {
-    let Some((left_extent, right_extent)) = self.endpoint_horizontal_extents(text, 1.0, metrics)
-    else {
+    let Some(extents) = self.endpoint_horizontal_extents(text, 1.0, metrics) else {
       return current;
     };
     // Axis layout starts in the 5pt-padded chart interior, before the numeric
@@ -32093,14 +33119,11 @@ impl HorizontalCategoryLabels {
     // that initial slot. Keep it independent of the final shrunken plot, and
     // use the first/last painted labels even when tickLblSkip omits the tail.
     let half_slot = (frame.width_pt - 10.0 * device).max(0.0) * half_slot_fraction;
+    let [left, right] = category_endpoint_overhangs(extents, half_slot);
     let outer = 11.0 * device;
     (
-      current
-        .0
-        .max(frame.x_pt + outer + (left_extent - half_slot).max(0.0)),
-      current
-        .1
-        .min(frame.x_pt + frame.width_pt - outer - (right_extent - half_slot).max(0.0)),
+      current.0.max(frame.x_pt + outer + left),
+      current.1.min(frame.x_pt + frame.width_pt - outer - right),
     )
   }
 
@@ -32110,19 +33133,11 @@ impl HorizontalCategoryLabels {
     rotated_line_fraction: f32,
     metrics: &mut TextMetrics,
   ) -> Option<(f32, f32)> {
-    let (first, last) = self.endpoint_caption_widths(text, metrics)?;
-    if self.rotation.abs() <= f32::EPSILON {
-      return Some((first * 0.5, last * 0.5));
-    }
-    // The text advance projects toward the tilt, and the line cell projects
-    // toward the opposite side. Vertical labels need no horizontal extension.
-    let projection = self.rotation.to_radians().cos().abs();
-    let line_extent = self.natural_line * rotated_line_fraction * projection;
-    Some(if self.rotation < 0.0 {
-      (first * projection, line_extent)
-    } else {
-      (line_extent, last * projection)
-    })
+    Some(category_endpoint_extents(
+      self.endpoint_caption_widths(text, metrics)?,
+      self.rotation,
+      self.natural_line * rotated_line_fraction,
+    ))
   }
 
   fn text_origin(
@@ -32200,6 +33215,12 @@ fn powerpoint_axis_caption_adjustment(font_size_pt: f32, metrics: TextVerticalMe
   // gap, since its cell extends farther below the baseline than Verdana's.
   let descent = (metrics.windows_line_height_pt - metrics.baseline_offset_pt).max(0.0);
   (font_size_pt * (4.0 / 15.0) - descent) / 3.0 - 0.2 * metrics.windows_external_leading_pt()
+}
+
+fn powerpoint_rotated_label_gap(vertical: TextVerticalMetrics, line: f32, offset: f32) -> f32 {
+  // Two major ticks at 100%. Each 100% change adds a quarter of the
+  // measured Windows cell, independently of the glyph rotation.
+  2.0 * powerpoint_major_tick_length(vertical) + line * 0.25 * (offset - 1.0)
 }
 
 fn powerpoint_major_tick_length(metrics: TextVerticalMetrics) -> f32 {
@@ -32865,7 +33886,10 @@ pub(crate) fn apply_manual_layout(
   automatic: PlotRect,
   layout: crate::render::chart::ChartManualLayout,
 ) -> PlotRect {
-  let mut bounds = resolved_manual_layout(frame, automatic, layout);
+  clipped_manual_layout(frame, resolved_manual_layout(frame, automatic, layout))
+}
+
+fn clipped_manual_layout(frame: ChartFrame, mut bounds: PlotRect) -> PlotRect {
   bounds.width = bounds.width.min(frame.x_pt + frame.width_pt - bounds.left);
   bounds.height = bounds.height.min(frame.y_pt + frame.height_pt - bounds.top);
   bounds
@@ -34028,15 +35052,17 @@ fn automatic_cartesian_plot(
               .as_ref()
               .is_none_or(|position| position.val != Some(c::TickLabelPositionValues::None))))
     })
-    && chart.value_axis.is_some_and(|axis| {
-      !value_axis_is_on_right(axis)
-        && (style.layout_profile == ChartLayoutProfile::PowerPoint
-          || (value_axis_is_visible(axis)
-            && axis
-              .tick_label_position
-              .as_ref()
-              .is_none_or(|position| position.val != Some(c::TickLabelPositionValues::None))))
-    })
+    && chart
+      .value_axis
+      .is_some_and(|axis| !value_axis_is_on_right(axis))
+}
+
+fn value_axis_has_labels(axis: &c::ValueAxis) -> bool {
+  value_axis_is_visible(axis)
+    && axis
+      .tick_label_position
+      .as_ref()
+      .is_none_or(|position| position.val != Some(c::TickLabelPositionValues::None))
 }
 
 fn automatic_column_plot(chart: &ClusteredColumnChart<'_>, style: &ClusteredColumnStyle) -> bool {
@@ -34048,7 +35074,7 @@ fn automatic_column_plot(chart: &ClusteredColumnChart<'_>, style: &ClusteredColu
       .all(|series| series.kind == ChartSeriesKind::Column)
 }
 
-fn word_automatic_titled_column_layout(
+fn word_automatic_column_layout(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
   automatic_title: Option<&str>,
@@ -34062,23 +35088,34 @@ fn word_automatic_titled_column_layout(
     && !style.has_explicit_title
     && chart.legend_position.is_none()
     && automatic_title.is_some_and(|title| east_asian_chart_script(title, &style.title).is_none());
+  // A deleted value axis still has a scale. Its captions no longer
+  // contribute to the left inset or the top endpoint clearance.
+  let hidden_value_axis = chart
+    .value_axis
+    .is_some_and(|axis| !value_axis_is_visible(axis));
+  let top_legend = chart.legend_position == Some(ChartLegendPosition::Top);
+  let title_fits = match &chart.title {
+    Some(ChartTitleText::Explicit(text)) => {
+      chart.legend_position == Some(ChartLegendPosition::Right)
+        || (style.has_explicit_title && east_asian_chart_script(text, &style.title).is_none())
+    }
+    Some(ChartTitleText::Automatic) => generated_title,
+    None => top_legend || (hidden_value_axis && chart.legend_position.is_none()),
+  };
   style.layout_profile == ChartLayoutProfile::Word
+    && title_fits
     && automatic_column_plot(chart, style)
-    && (matches!(chart.title, Some(ChartTitleText::Explicit(_))) || generated_title)
+    && (hidden_value_axis || chart.value_axis.is_some_and(value_axis_has_labels))
     && !chart.title_overlay
     && chart.title_layout.is_none()
     && chart.title_rotation_deg.abs() <= f32::EPSILON
     && style.title.rotation_deg.abs() <= f32::EPSILON
     && chart.legend_layout.is_none()
     && !chart.legend_overlay
-    && (chart.legend_position == Some(ChartLegendPosition::Right)
-      || (chart.legend_position.is_none()
-        && (generated_title
-          || (style.has_explicit_title
-            && chart.title.as_ref().is_some_and(|title| {
-              matches!(title, ChartTitleText::Explicit(text)
-                if east_asian_chart_script(text, &style.title).is_none())
-            })))))
+    && matches!(
+      chart.legend_position,
+      None | Some(ChartLegendPosition::Right | ChartLegendPosition::Top)
+    )
 }
 
 fn automatic_cartesian_band_layout(
@@ -34086,6 +35123,7 @@ fn automatic_cartesian_band_layout(
   style: &ClusteredColumnStyle,
 ) -> bool {
   let presentation = style.layout_profile == ChartLayoutProfile::PowerPoint;
+  let word = style.layout_profile == ChartLayoutProfile::Word;
   let has_line = presentation && chart.series.iter().any(|s| s.kind == ChartSeriesKind::Line);
   let has_columns = presentation
     && chart
@@ -34095,6 +35133,7 @@ fn automatic_cartesian_band_layout(
   // PowerPoint uses the same bands for ordinary and percentage stacks.
   // A planar area group also shares the column plot's measured bands.
   automatic_cartesian_plot(chart, style)
+    && (presentation || chart.value_axis.is_some_and(value_axis_has_labels))
     && (has_line || !chart_has_visible_line_legend_entry(chart))
     && (chart.title.is_none()
       || (presentation
@@ -34120,10 +35159,11 @@ fn automatic_cartesian_band_layout(
     && chart.value_axis.is_some_and(|axis| {
       category_axis_text_rotation_degrees(axis.text_properties.as_deref()).abs() <= f32::EPSILON
     })
-    && chart
-      .categories
-      .iter()
-      .all(|text| east_asian_chart_script(text, &style.category_label).is_none())
+    && (word
+      || chart
+        .categories
+        .iter()
+        .all(|text| east_asian_chart_script(text, &style.category_label).is_none()))
     // Without a legend the PowerPoint plot is independent of the series'
     // localized name. The separately resolved title still reserves its band.
     && chart.series.iter().all(|series| {
@@ -34141,7 +35181,7 @@ fn automatic_cartesian_band_layout(
           !series.is_3d && series.grouping == ChartSeriesGrouping::Standard
         }
         _ => false,
-      }) && ((presentation && chart.legend_position.is_none())
+      }) && (word || chart.legend_position.is_none()
         || east_asian_chart_script(&series.name, &style.legend).is_none())
     })
 }
@@ -34157,10 +35197,10 @@ fn chart_layout_text(text: &TextStyle, use_nominal: bool) -> Cow<'_, TextStyle> 
   layout
 }
 
-fn radial_caption_layout_text(text: &TextStyle, presentation: bool) -> Cow<'_, TextStyle> {
-  let mut layout = chart_layout_text(text, presentation);
-  if presentation && layout.kerning_minimum_size_pt.is_some() {
-    // PowerPoint's generated radial legend and best-fit labels measure the
+fn radial_caption_layout_text(text: &TextStyle, nominal: bool) -> Cow<'_, TextStyle> {
+  let mut layout = chart_layout_text(text, nominal);
+  if nominal && layout.kerning_minimum_size_pt.is_some() {
+    // PowerPoint captions and Excel's manual worksheet legend measure the
     // unkerned advances at the authored size. PDF glyphs use the realized size.
     layout.to_mut().kerning_minimum_size_pt = None;
   }
@@ -34722,18 +35762,21 @@ fn word_chart_title_band(
 }
 
 fn word_chart_title_line_height(text: &str, style: &TextStyle, metrics: &mut TextMetrics) -> f32 {
-  let natural = metrics.vertical_metrics_for_text(text, style);
-  let cjk = east_asian_chart_script(text, style)
-    .and_then(|_| metrics.realized_cjk_vertical_metrics_for_text(text, style));
-  let line = if let Some(cjk) = cjk {
-    // Native 6/10/14pt SimSun/Mincho axis titles and 12/18/24pt Korean
-    // main titles reserve the realized EA alignment box plus 15% per side.
-    // Neither its intrinsic gap nor a Latin space adds a second allowance.
-    cjk.ink_height_pt() * (1.0 + 2.0 * WORDPROCESSINGML_CJK_SIDE_LEADING_RATIO)
-  } else {
-    word_chart_natural_line_height(natural)
-  };
-  word_chart_layout_metric(line)
+  cjk_chart_line_height(text, style, metrics).unwrap_or_else(|| {
+    word_chart_layout_metric(word_chart_natural_line_height(
+      metrics.vertical_metrics_for_text(text, style),
+    ))
+  })
+}
+
+fn cjk_chart_line_height(text: &str, style: &TextStyle, metrics: &mut TextMetrics) -> Option<f32> {
+  east_asian_chart_script(text, style)?;
+  // Native SimSun, Mincho and Korean labels reserve the realized East Asian
+  // alignment box with 15% leading per side. A Latin separator adds no gap.
+  let cjk = metrics.realized_cjk_vertical_metrics_for_text(text, style)?;
+  Some(word_chart_layout_metric(
+    cjk.ink_height_pt() * (1.0 + 2.0 * WORDPROCESSINGML_CJK_SIDE_LEADING_RATIO),
+  ))
 }
 
 fn word_cjk_title_baseline_adjustment(
@@ -34960,11 +36003,18 @@ fn measure_word_3d_data_table(
       .iter()
       .map(|series| metrics.measure_text(&series.name, label))
       .fold(0.0_f32, f32::max);
-    layout.series_column_width = layout.key_width * 1.5
-      + 0.75 * style.stroke_scale
-      + layout.key_gap
-      + name_width
-      + 2.6 * style.stroke_scale;
+    // The keyed chartsheet column reserves two key widths and four
+    // screen pixels in addition to the measured name. Keep the fractional
+    // inset until the camera encloses the fitted plot on the printer grid.
+    layout.series_column_width = name_width
+      + if style.chartsheet {
+        2.0 * layout.key_width + 4.0 * crate::units::POINTS_PER_CSS_PIXEL * style.stroke_scale
+      } else {
+        1.5 * layout.key_width
+          + 0.75 * style.stroke_scale
+          + layout.key_gap
+          + 2.6 * style.stroke_scale
+      };
   }
   // Native font and series-count controls separate the table text line,
   // category clearance, and the body rows in the nominal 2-D plot budget.
@@ -35050,7 +36100,7 @@ fn measure_data_table_layout(
       size,
       size,
       size * 0.5 + 0.75 * device,
-      excel_chart::manual_filled_legend_key_gap(size, device),
+      excel_chart::filled_legend_key_gap(size, device),
     )
   } else {
     (
@@ -35394,16 +36444,7 @@ fn lower_measured_data_table(
     let y = page_height - crate::units::office_pdf_matrix_number(page_height - y);
     let mut paint = label.clone();
     crate::docx::quantize_word_fixed_output_text_style(&mut paint);
-    let offset = if paint.use_windows_font_metrics {
-      metrics.baseline_offset_in_line_with_windows_metrics_for_text(
-        text,
-        &paint,
-        line_height(&paint),
-      )
-    } else {
-      metrics.baseline_offset_in_line_for_text(text, &paint, line_height(&paint))
-    };
-    y - offset
+    y - chart_caption_baseline_offset(metrics, text, &paint)
   };
   for (column, category) in chart.categories.iter().enumerate() {
     let display_column = category_display_index(chart, column, column_count);
@@ -36249,7 +37290,7 @@ fn lower_manual_legend_grid(
         if fixed_line_keys {
           FIXED_LINE_LEGEND_KEY_GAP_PT * style.stroke_scale
         } else {
-          excel_chart::manual_filled_legend_key_gap(key_width, style.stroke_scale)
+          excel_chart::filled_legend_key_gap(key_width, style.stroke_scale)
         },
         Some(key_metric * 0.82),
       )
@@ -36262,7 +37303,17 @@ fn lower_manual_legend_grid(
         None,
       )
     };
-  push_chart_box(items, bounds, &style.legend_frame_style, style.stroke_scale);
+  // PowerPoint moves the complete manual legend by the same grid cell
+  // as its entries. The authored extent and vertical anchor are unchanged.
+  push_chart_box(
+    items,
+    PlotRect {
+      left: bounds.left + column_offset,
+      ..bounds
+    },
+    &style.legend_frame_style,
+    style.stroke_scale,
+  );
   for ((entry, lines), &(left, top)) in entries.iter().zip(captions).zip(&geometry.positions) {
     let key_left = bounds.left + points(left) + line_sample_inset + column_offset;
     let entry_top = bounds.top + points(top) + entry_offset;
@@ -36371,6 +37422,18 @@ fn word_legend_line_height(style: &TextStyle, metrics: &mut TextMetrics) -> f32 
     .vertical_metrics_for_text("Mg", style)
     .line_height_pt()
     * 0.99
+}
+
+fn word_symbol_legend_reservation(
+  frame: ChartFrame,
+  chart: &ClusteredColumnChart<'_>,
+  style: &ClusteredColumnStyle,
+  scale: crate::render::chart::LinearAxisScale,
+  metrics: &mut TextMetrics,
+) -> f32 {
+  let slot =
+    word_chart_symbol_line_height(metrics.vertical_metrics_for_text("Mg", &style.legend)) * 0.9;
+  word_bottom_legend_reservation_with_slot(frame, chart, style, scale, metrics, slot)
 }
 
 fn word_bottom_line_legend_reservation(
@@ -36745,15 +37808,8 @@ fn lower_horizontal_legend(
   let untitled_bottom_column = excel_untitled_bottom_column_layout(chart, style);
   let untitled_bottom_line_no_marker = excel_untitled_bottom_line_no_marker_layout(chart, style);
   let has_word_automatic_titled_bottom_layout = word_automatic_titled_bottom_layout(chart, style);
-  let horizontal_bar_only = chart
-    .series
-    .iter()
-    .all(|series| series.kind == ChartSeriesKind::Bar);
-  let automatic_band_height_pt = word_titled_bottom_band_height(
-    has_word_automatic_titled_bottom_layout,
-    horizontal_bar_only,
-    frame.height_pt,
-  );
+  let automatic_band_height_pt =
+    word_titled_bottom_band_height(has_word_automatic_titled_bottom_layout, frame.height_pt);
   let word_automatic_title_bottom_column = has_word_automatic_titled_bottom_layout
     && !style.has_explicit_title
     && chart
@@ -37196,7 +38252,7 @@ fn automatic_filled_side_legend(
       && (chart.view_3d.is_some()
         || word_automatic_bubble_layout(chart, style)
         || word_automatic_area_layout(chart, style)
-        || word_automatic_titled_column_layout(chart, style, None))))
+        || word_automatic_column_layout(chart, style, None))))
     || chart.legend_layout.is_some()
     || (chart.legend_overlay && !(radar || band_layout || chartsheet_columns || excel_filled))
     || !(chart.legend_position == Some(ChartLegendPosition::Right)
@@ -37593,7 +38649,16 @@ fn lower_measured_vertical_legend<'a>(
       // A native legend row centers the key in the Windows font cell.
       // Its caption uses the DirectWrite baseline for line, area and
       // radar charts, independently of the space occupied by the title.
-      let top = center_y + centered_chart_caption_offset(symbol_line, caption, &text, metrics);
+      let top = center_y
+        + if style.layout_profile == ChartLayoutProfile::Word
+          && let Some(line) = cjk_chart_line_height(&text, caption, metrics)
+          && let Some(baseline) = word_cjk_title_baseline_adjustment(&text, caption, metrics)
+        {
+          // Center the East Asian caption box independently of the key.
+          baseline - 0.5 * line - 0.05 * line_height(caption)
+        } else {
+          centered_chart_caption_offset(symbol_line, caption, &text, metrics)
+        };
       push_text(
         items,
         key_x + legend.key_width + legend.key_gap,
@@ -38085,7 +39150,7 @@ fn lower_cartesian_legend_key(
     else {
       return;
     };
-    let worksheet_marker = uses_worksheet_marker_geometry(series.kind, style);
+    let worksheet_marker = uses_worksheet_marker_geometry(series, style);
     if style.chartsheet
       || worksheet_marker
       || (series.kind == ChartSeriesKind::Line
@@ -38097,7 +39162,16 @@ fn lower_cartesian_legend_key(
       marker.legend_key = style.chartsheet
         || worksheet_marker
         || style.layout_profile == ChartLayoutProfile::PowerPoint;
-      let font_size = powerpoint_table_font_size.unwrap_or(style.legend.font_size_pt);
+      // Excel caps the key before the caption font is rounded to printer
+      // dots. Realizing 10 pt as 9.96 pt first would drop a 6 pt key to 5.
+      let font_size = powerpoint_table_font_size
+        .or(
+          style
+            .legend
+            .drawingml_nominal_font_size_pt
+            .filter(|_| worksheet_marker),
+        )
+        .unwrap_or(style.legend.font_size_pt);
       marker.size_pt = legend_marker_size_pt(marker.size_pt, font_size);
     }
     lower_chart_marker(
@@ -41282,7 +42356,7 @@ mod tests {
         ..plain.clone()
       },
       secondary_value_axis: None,
-      title_fill_color: None,
+      title_frame_style: Default::default(),
       category_axis_title: plain.clone(),
       value_axis_title: plain.clone(),
       additional_axis_titles: Vec::new(),
@@ -41310,6 +42384,7 @@ mod tests {
       category_major_gridline_stroke: None,
       category_minor_gridline_stroke: None,
       worksheet_3d_print: None,
+      worksheet_ticks: None,
       worksheet_plot_surface: None,
       worksheet_series_axis: None,
       series_axis_strokes: Vec::new(),
@@ -41594,7 +42669,7 @@ mod tests {
       style.has_explicit_title = authored;
       style.title.bold = false;
       style.title.kerning_minimum_size_pt = Some(12.0);
-      assert!(super::word_automatic_titled_column_layout(
+      assert!(super::word_automatic_column_layout(
         &chart,
         &style,
         Some("Titre du graphique"),
@@ -41666,23 +42741,21 @@ mod tests {
       // titles retain their separate owners. Do not relabel them authored.
       style.has_explicit_title = false;
       chart.title = Some(ChartTitleText::Automatic);
-      assert!(!super::word_automatic_titled_column_layout(
+      assert!(!super::word_automatic_column_layout(
         &chart,
         &style,
         Some("グラフ タイトル")
       ));
-      assert!(!super::word_automatic_titled_column_layout(
-        &chart, &style, None
-      ));
+      assert!(!super::word_automatic_column_layout(&chart, &style, None));
       chart.title = Some(ChartTitleText::Explicit("Series name".into()));
-      assert!(!super::word_automatic_titled_column_layout(
+      assert!(!super::word_automatic_column_layout(
         &chart,
         &style,
         Some("Titre du graphique")
       ));
       chart.title = Some(ChartTitleText::Automatic);
       style.layout_profile = ChartLayoutProfile::PowerPoint;
-      assert!(!super::word_automatic_titled_column_layout(
+      assert!(!super::word_automatic_column_layout(
         &chart,
         &style,
         Some("Titre du graphique")
@@ -41911,6 +42984,26 @@ mod tests {
         let scale =
           super::cartesian_axis_scales(&chart, style.layout_profile, 4, 10, 10, None)[0].y;
         let mut metrics = super::TextMetrics::new();
+        // Native Word controls vary the script in each band independently.
+        // The SimSun caption adds leading to the label cell, not the tick gap.
+        let mut mixed = chart.clone();
+        mixed.categories[0] = "类别 1".to_owned();
+        assert!(super::automatic_cartesian_band_layout(&mixed, &style));
+        mixed.series[0].name = "系列 1".to_owned();
+        assert!(super::automatic_cartesian_band_layout(&mixed, &style));
+        let mut caption = style.category_label.clone();
+        caption.east_asia_font_family = Some("SimSun".into());
+        for (size, expected) in [(8.0, 10.4), (10.0, 13.0), (12.0, 15.6), (14.0, 18.2)] {
+          caption.font_size_pt = size;
+          assert_eq!(
+            super::cjk_chart_line_height("类别 1", &caption, &mut metrics),
+            Some(expected)
+          );
+          assert_eq!(
+            super::cjk_chart_line_height("Cat 1", &caption, &mut metrics),
+            None
+          );
+        }
         // Native absent/sentinel rotation controls both become oblique when
         // the maximum category word cannot fit the physical slot. Neither
         // wrap mode may enter the newly proven horizontal-band owner.
@@ -45732,6 +46825,32 @@ mod tests {
   }
 
   #[test]
+  fn worksheet_line_markers_replay_the_printer_cell_at_the_chart_origin() {
+    use c::MarkerStyleValues::{Diamond, Square, Triangle};
+    let frame = super::ChartFrame {
+      x_pt: -9.6775,
+      y_pt: 126.43,
+      width_pt: 510.73,
+      height_pt: 329.07,
+    };
+    // Excel print controls on a continued worksheet. An odd dot count
+    // moves the square center by half a dot in either direction.
+    for (symbol, size, offset, width) in [
+      (Square, 3.0, -0.06, 3.0),
+      (Square, 4.0, -0.06, 3.96),
+      (Square, 8.0, 0.06, 8.04),
+      (Diamond, 8.0, 0.0, 7.92),
+      (Triangle, 8.0, 0.0, 7.92),
+      (Diamond, 12.0, 0.0, 12.0),
+    ] {
+      let (x, y, side) = super::excel_chart::plot_marker_cell(symbol, frame, 66.05, 212.354, size);
+      assert!((x - 66.0425 - offset).abs() < 0.0001);
+      assert!((y - 212.35 - offset).abs() < 0.0001);
+      assert!((side - width).abs() < 0.0001);
+    }
+  }
+
+  #[test]
   fn chartsheet_legend_marker_matches_native_font_size_controls() {
     // Office exports: an 8pt automatic plot marker is capped independently
     // by each legend font. A smaller authored marker remains smaller.
@@ -46990,6 +48109,36 @@ mod tests {
   }
 
   #[test]
+  fn manual_category_plot_remeasures_half_slots_only_after_moving_the_outer_box() {
+    let frame = super::ChartFrame {
+      x_pt: 10.0,
+      y_pt: 0.0,
+      width_pt: 200.0,
+      height_pt: 100.0,
+    };
+    let fit = |left, width| {
+      super::fit_manual_category_plot(
+        frame,
+        super::PlotRect {
+          left,
+          width,
+          ..Default::default()
+        },
+        (12.0, 24.0),
+        0.05,
+        20.0,
+        1.0,
+      )
+    };
+    // Ten categories leave 8 pt at each end. The outer box is 202 pt
+    // wide and reduces to 200 pt. The trailing band then contracts to 20 pt.
+    let adjusted = fit(40.0, 160.0);
+    assert_eq!((adjusted.left, adjusted.width), (30.0, 160.0));
+    let kept = fit(30.0, 150.0);
+    assert_eq!((kept.left, kept.width), (30.0, 150.0));
+  }
+
+  #[test]
   fn word_endpoint_category_labels_reserve_independent_measured_overhangs() {
     let frame = super::ChartFrame {
       x_pt: 0.0,
@@ -47585,6 +48734,7 @@ mod tests {
         strokes: None,
         value_tick_length_pt: 3.5,
         category_tick_length_pt: 3.5,
+        snap_interior: false,
       },
     );
     let lines = items
@@ -47608,10 +48758,10 @@ mod tests {
   }
 
   #[test]
-  fn word_titled_bottom_vertical_axis_uses_fixed_device_bands() {
-    assert_eq!(word_titled_bottom_band_height(true, false, 325.5), 252.0);
-    assert_eq!(word_titled_bottom_band_height(true, true, 314.25), 314.25);
-    assert_eq!(word_titled_bottom_band_height(false, false, 325.5), 325.5);
+  fn word_titled_bottom_uses_fixed_device_bands_in_both_orientations() {
+    assert_eq!(word_titled_bottom_band_height(true, 325.5), 252.0);
+    assert_eq!(word_titled_bottom_band_height(true, 314.25), 252.0);
+    assert_eq!(word_titled_bottom_band_height(false, 325.5), 325.5);
   }
 
   #[test]
@@ -47979,6 +49129,25 @@ mod tests {
       series.grouping = crate::render::chart::ChartSeriesGrouping::Standard;
     }
     assert!(!super::cartesian_data_table_reverses_series(&chart));
+  }
+
+  #[test]
+  fn smooth_line_scale_samples_precede_the_device_tangent_limit() {
+    let mut sampled = Vec::new();
+    super::extend_smooth_line_range(
+      &mut sampled,
+      &[Some(3.0), Some(0.0), Some(0.0), Some(0.0), None, Some(40.0)],
+    );
+    // One third of the way into the flat segment the curve dips below
+    // zero. A missing point ends the run before the isolated value.
+    assert!((sampled[0] + 2.0 / 9.0).abs() < 1.0e-10);
+    assert!(sampled[1] < 3.0);
+
+    let points = [(0.0, 12.0, 0), (1.0, 0.0, 1), (2.0, 0.0, 2), (3.0, 0.0, 3)];
+    let (a, b) = cardinal_cubic_controls(&points, 1);
+    assert!(((a.0 - 1.0).hypot(a.1) - 0.5).abs() < 1.0e-6);
+    assert!(((a.0 - 1.0) - (2.0 - b.0)).abs() < 1.0e-6);
+    assert_eq!(b.1, 0.0);
   }
 
   #[test]
@@ -48880,6 +50049,39 @@ mod tests {
         (depth - expected).abs() < 1e-6,
         "{categories}/{gap_width}/{gap_depth}: {depth}"
       );
+    }
+  }
+
+  #[test]
+  fn worksheet_area_highlight_varies_across_the_front_face() {
+    // Level camera and a black material isolate the vertex highlight.
+    let mut camera = super::Chart3DProjection::from_model(
+      super::PlotRect {
+        left: 0.0,
+        top: 0.0,
+        width: 377.46,
+        height: 158.85,
+      },
+      [0.0, 20_f32.to_radians()],
+      false,
+      [1.0, 0.28055, 2.0 / 3.0],
+    );
+    assert!(camera.perspective_eye().is_none());
+    camera.camera_distance = Some(1.91875);
+    camera.camera_plane_center = (-0.044547, 0.00007);
+    let eye = camera.perspective_eye().unwrap();
+    for (x, value, level) in [(-0.5, 2.0, 0), (0.0, 3.0, 1), (0.5, 5.0, 9), (0.5, 0.0, 5)] {
+      let vertex = [
+        x,
+        (0.5 - value / 7.0) * camera.model_height,
+        -0.35 * camera.model_depth,
+      ];
+      let shade = super::office_chart_lit_color(
+        RgbColor { r: 0, g: 0, b: 0 },
+        [0.0, 0.0, 1.0],
+        super::ChartSpecular::at_vertex(eye, vertex),
+      );
+      assert_eq!([shade.r, shade.g, shade.b], [level; 3]);
     }
   }
 

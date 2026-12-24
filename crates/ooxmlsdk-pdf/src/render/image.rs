@@ -20,13 +20,13 @@ use crate::error::{PdfError, Result};
 use crate::options::{PdfDocumentKind, PdfImageOptimizationPolicy, PdfOptimizeFor, PdfOptions};
 use ooxmlsdk_layout::{
   common::{
-    BlipCompressionState, EXCEL_CONDITIONAL_ICON_PNG_CONTENT_TYPE,
-    EXCEL_MATTED_CONTROL_CONTENT_TYPE, EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE,
-    EXCEL_METAFILE_GRAYSCALE_BITMAP_CONTENT_TYPE, EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE,
-    EXCEL_MONOCHROME_CONTROL_CONTENT_TYPE, EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE,
-    EXCEL_SPARKLINE_BITMAP_CONTENT_TYPE, ImageCrop, OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE,
-    OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE, POWERPOINT_SHAPE_OVERLAY_BITMAP_CONTENT_TYPE,
-    TextureFill,
+    BlipCompressionState, EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE,
+    EXCEL_CONDITIONAL_ICON_PNG_CONTENT_TYPE, EXCEL_MATTED_CONTROL_CONTENT_TYPE,
+    EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE, EXCEL_METAFILE_GRAYSCALE_BITMAP_CONTENT_TYPE,
+    EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE, EXCEL_MONOCHROME_CONTROL_CONTENT_TYPE,
+    EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE, EXCEL_SPARKLINE_BITMAP_CONTENT_TYPE, ImageCrop,
+    OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE, OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE,
+    POWERPOINT_SHAPE_OVERLAY_BITMAP_CONTENT_TYPE, TextureFill,
   },
   render::{emf_wmf, png::chunk_data as png_chunk_data},
 };
@@ -254,12 +254,15 @@ impl PreparedRasterImage {
   }
 }
 
+type WordBorderTiles = HashMap<Box<[u8]>, (f32, f32)>;
+
 #[derive(Default)]
 pub(super) struct ImageSet {
   pub(super) output_page_index: usize,
   rasters: HashMap<(usize, usize), Vec<CachedRaster>>,
   metafile_streams: HashSet<Arc<[u8]>>,
   jpeg_source_displays: HashMap<(usize, usize), (f32, f32)>,
+  word_border_tiles: HashMap<usize, WordBorderTiles>,
   word_screen_displays: HashMap<(usize, usize), Vec<RasterDisplay>>,
   word_screen_independent_sources: HashSet<(usize, usize)>,
   excel_print_pngs: HashMap<(usize, usize), ExcelPrintPngPlan>,
@@ -644,7 +647,8 @@ impl RasterOwner {
     } else if matches!(
       content_type,
       Some(
-        EXCEL_MATTED_CONTROL_CONTENT_TYPE
+        EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE
+          | EXCEL_MATTED_CONTROL_CONTENT_TYPE
           | EXCEL_METAFILE_EFFECT_BITMAP_CONTENT_TYPE
           | EXCEL_METAFILE_GRAYSCALE_BITMAP_CONTENT_TYPE
           | EXCEL_METAFILE_SCENE_BITMAP_CONTENT_TYPE
@@ -964,9 +968,18 @@ pub(super) fn office_fixed_output_raster_dimensions(
   width_pt: f32,
   height_pt: f32,
   dpi: u32,
+  local_outline: bool,
 ) -> Option<(u32, u32)> {
-  let (width, height) =
-    RasterPixelLimits::from_office_fixed_output_display_size(width_pt, height_pt, dpi)?.pixels();
+  let (width, height) = if local_outline {
+    // PowerPoint allocates an outline brush before rounding page
+    // extents to twips. At 96 dpi, 27 and 27.007 pt in a scaled group
+    // produce 35 and 36 samples respectively.
+    let pixels = |points: f32| f64::from(points) * f64::from(dpi) / 72.;
+    RasterPixelLimits::excluding_far_endpoints(pixels(width_pt), pixels(height_pt))
+  } else {
+    RasterPixelLimits::from_office_fixed_output_display_size(width_pt, height_pt, dpi)
+  }?
+  .pixels();
   let dimension = |value: f64| {
     (value.is_finite() && value >= 1.0 && value <= f64::from(u32::MAX)).then_some(value as u32)
   };
@@ -1566,6 +1579,29 @@ impl ImageSet {
       .retain(|key, _| !cropped.contains(key));
   }
 
+  pub(super) fn observe_word_border_tile(
+    &mut self,
+    page: usize,
+    data: &[u8],
+    content_type: Option<&str>,
+    size: (f32, f32),
+  ) {
+    if RasterOwner::from_content_type(content_type) != RasterOwner::WordStrokedBorder {
+      return;
+    }
+    // Word reuses an identical colored brush tile on the page. Even a
+    // single printer-dot rounding difference between occurrences can
+    // change the shared bitmap resolution. The individual rectangles stay
+    // independent. Match the encoded source, including its mask and color.
+    let tiles = self.word_border_tiles.entry(page).or_default();
+    if let Some(extent) = tiles.get_mut(data) {
+      extent.0 = extent.0.max(size.0);
+      extent.1 = extent.1.max(size.1);
+    } else {
+      tiles.insert(data.into(), size);
+    }
+  }
+
   pub(super) fn observe_word_jpeg_display(
     &mut self,
     data: &[u8],
@@ -1859,6 +1895,13 @@ impl ImageSet {
     let owner = RasterOwner::for_export(content_type, profile);
     let format = raster_format(data, content_type);
     let mut key = image_data_key(data);
+    if owner == RasterOwner::WordStrokedBorder
+      && let Some(tiles) = self.word_border_tiles.get(&self.output_page_index)
+      && let Some((source, extent)) = tiles.get_key_value(data)
+    {
+      (display_width_pt, display_height_pt) = *extent;
+      key = image_data_key(source);
+    }
     let mut word_screen_samples = None;
     if owner == RasterOwner::Source
       && profile.is_excel_screen()
@@ -2388,18 +2431,16 @@ fn decode_image(
   }
 
   if owner == RasterOwner::WordShapeSoftEdge {
-    // Native line/radius/geometry and Screen/Print controls classify the
-    // completed black-associated color plane, just like a generated 3-D
-    // surface. An ordinary PNG's palette shortcut instead discards the
-    // JPEG/Matte representation of curved soft edges. Keep the final grid
-    // and the separately observed no-interpolation policy.
+    // Soft edges keep the completed grid, independent A8 plane and no
+    // interpolation. Word Print trials the straight colors before applying
+    // the black matte. Screen compares the associated color streams.
     return prepare_completed_scene_image(
       decode_dynamic_image(data, RasterImageFormat::Png)?,
       RasterExportOptions {
         allow_interpolation: false,
         ..export_options
       },
-      false,
+      export_options.profile.is_word() && !export_options.profile.is_office_screen(),
     );
   }
 
@@ -2771,11 +2812,7 @@ fn prepare_metafile_preview(
       let jpeg_limit = if powerpoint_print {
         // PowerPoint Print classifies completed OLE previews and ordinary
         // metafiles using the bounded BGR estimate on the associated plane.
-        match word_print_codec::select(&rgba) {
-          word_print_codec::Selection::Lossless => None,
-          word_print_codec::Selection::Jpeg => Some(usize::MAX),
-          word_print_codec::Selection::JpegTrial { limit } => Some(limit),
-        }
+        word_print_codec::select(&rgba).jpeg_limit()
       } else {
         let estimated_photographic = raw_bytes > 128 * 1024
           && word_print_codec::estimated_lossless_size(&rgba)
@@ -3742,10 +3779,11 @@ fn export_decoded_image_with_target_size(
   target_size: Option<(u32, u32)>,
   source: Option<&[u8]>,
 ) -> Result<PreparedRasterImage> {
-  let word_blip_gif = owner == RasterOwner::Source
-    && format == RasterImageFormat::Gif
+  let source_gif = owner == RasterOwner::Source && format == RasterImageFormat::Gif;
+  let word_blip_gif = source_gif
     && export_options.profile.is_word()
     && export_options.blip_compression_state != BlipCompressionState::NotApplicable;
+  let powerpoint_gif = source_gif && export_options.profile.is_power_point();
   let slide_or_sheet_screen_png = owner == RasterOwner::Source
     && format == RasterImageFormat::Png
     && (export_options.profile.is_power_point_screen() || export_options.profile.is_excel_screen());
@@ -3826,22 +3864,25 @@ fn export_decoded_image_with_target_size(
     && format == RasterImageFormat::Png
     && export_options.profile.is_word()
     && export_options.profile.is_office_screen();
-  let png_trial_metadata_bytes =
-    if (slide_or_sheet_screen_png || word_screen_source_png) && !resized {
-      match raster.icc_profile.as_ref() {
-        Some(profile) if !profile.is_empty() => {
-          // Each APP2 segment carries an ICC identifier and sequence numbers.
-          // On profiled PNGs GDI+ also keeps the corresponding Exif properties.
-          84 + profile.len() + 18 * profile.len().div_ceil(65_519)
-        }
-        _ if word_screen_source_png => source
-          .and_then(|data| word_print_codec::png_trial_metadata_size(data, true))
-          .unwrap_or(60),
-        _ => 60,
+  let png_trial_metadata_bytes = if excel_screen_chart && !resized {
+    // The fixed-output chart JPEG retains the PNG density, gamma and
+    // rendering intent properties in its 92-byte Exif segment.
+    word_print_codec::png_exif_size(true, true)
+  } else if (slide_or_sheet_screen_png || word_screen_source_png) && !resized {
+    match raster.icc_profile.as_ref() {
+      Some(profile) if !profile.is_empty() => {
+        // Each APP2 segment carries an ICC identifier and sequence numbers.
+        // On profiled PNGs GDI+ also keeps the corresponding Exif properties.
+        84 + profile.len() + 18 * profile.len().div_ceil(65_519)
       }
-    } else {
-      0
-    };
+      _ if word_screen_source_png => source
+        .and_then(|data| word_print_codec::png_trial_metadata_size(data, true))
+        .unwrap_or(60),
+      _ => 60,
+    }
+  } else {
+    0
+  };
   if slide_or_sheet_screen_png
     || (owner == RasterOwner::Source
       && format == RasterImageFormat::Tiff
@@ -3852,6 +3893,9 @@ fn export_decoded_image_with_target_size(
     // metadata. A blip effect that materializes new pixels has already made
     // its color conversion before this step.
     raster.icc_profile = None;
+  }
+  if excel_screen_chart && let Some(scene) = raster.image.as_mut_rgba8() {
+    read_gdiplus_scene(scene);
   }
   let mut interpolate = raster_interpolation(format, export_options);
   if should_try_jpeg(format, export_options, owner) {
@@ -3890,7 +3934,11 @@ fn export_decoded_image_with_target_size(
         has_alpha,
         quality,
         png_trial_metadata_bytes,
-        if slide_or_sheet_screen_png { 0 } else { 127 },
+        if slide_or_sheet_screen_png || excel_screen_chart {
+          0
+        } else {
+          127
+        },
       )?
     } else {
       let bias = if excel_screen_picture_effect { 0 } else { 127 };
@@ -3974,6 +4022,7 @@ fn export_decoded_image_with_target_size(
   // The lossless branch uses the same truncated black-matte association
   // as the JPEG trial. PowerPoint Print also does this for retained PNGs.
   let truncated_png_matte = slide_or_sheet_screen_png
+    || excel_screen_chart
     || (!resized
       && owner == RasterOwner::Source
       && format == RasterImageFormat::Png
@@ -3982,6 +4031,10 @@ fn export_decoded_image_with_target_size(
     || truncated_png_matte
     || excel_screen_picture_effect
     || word_blip_gif
+    // PowerPoint retains the black matte even at the GIF's original
+    // resolution. It changes color interpolation at transparent edges
+    // for ordinary pictures and tiled fills alike.
+    || powerpoint_gif
     || matches!(
       owner,
       RasterOwner::PowerPointStatic3d | RasterOwner::WordChart3d
@@ -4006,10 +4059,7 @@ fn export_decoded_image_with_target_size(
     // Word also associates ordinary PNGs without downsampling: native binary
     // and partial-alpha controls retain A8 and premultiply RGB against black.
     let rgba = raster.image.into_rgba8();
-    let powerpoint_screen_gif = owner == RasterOwner::Source
-      && format == RasterImageFormat::Gif
-      && export_options.profile.is_power_point_screen();
-    let bias = if truncated_png_matte || powerpoint_screen_gif || excel_screen_picture_effect {
+    let bias = if truncated_png_matte || powerpoint_gif || excel_screen_picture_effect {
       0
     } else {
       127
@@ -4018,12 +4068,7 @@ fn export_decoded_image_with_target_size(
   } else {
     raster.image
   };
-  let pdf_raster = if owner == RasterOwner::Source
-    && format == RasterImageFormat::Gif
-    && export_options.profile.is_word()
-    && !word_blip_gif
-    && !resized
-  {
+  let pdf_raster = if source_gif && export_options.profile.is_word() && !word_blip_gif && !resized {
     // Native Word GIF controls with black/green/pink transparent palette
     // entries all export white RGB beneath their unchanged binary masks.
     // Clearing it to black changes edge sampling in PDF viewers even though
@@ -4090,40 +4135,34 @@ fn export_wordprocessing_locked_canvas_resolved(
     );
   }
 
-  let rgba = raster.image.to_rgba8();
-  let premultiplied = if associated {
-    rgba.clone()
+  let rgba = raster.image.into_rgba8();
+  let associated_color = (!associated).then(|| apply_black_matte(&rgba));
+  let color = associated_color.as_ref().unwrap_or(&rgba);
+  // A locked canvas reaches Print as a completed bitmap. The counting
+  // stream uses the same bounded trial as other Word bitmap producers.
+  let quality = export_options.jpeg_quality.unwrap_or(75);
+  let limit = if export_options.profile.is_word_print() {
+    word_print_codec::select(color).jpeg_limit()
   } else {
-    apply_black_matte(&rgba)
+    Some(deflated_rgb_size(color))
   };
-  let quality = std::env::var("OOXMLSDK_LOCKED_CANVAS_JPEG_QUALITY_PROBE")
-    .ok()
-    .and_then(|value| value.parse::<u8>().ok())
-    .unwrap_or_else(|| export_options.jpeg_quality.unwrap_or(75));
-  let jpeg = encode_office_h2v2_jpeg(&premultiplied, quality)?;
-  // Word classifies the completed legacy surface, not the transparent PNG
-  // transport used between layout and PDF rendering. Compare the two color
-  // representations after black-matte association; counting transparent
-  // black as a palette-dominant source would incorrectly force this surface
-  // onto the ordinary PNG/lossless classifier.
-  if jpeg.len() >= deflated_rgb_size(&premultiplied) {
-    return prepare_sampled_image(
-      PdfRasterImage::from_dynamic_with_icc(DynamicImage::ImageRgba8(rgba), raster.icc_profile),
-      false,
-      associated.then_some([0.0, 0.0, 0.0]),
-    );
+  if let Some(limit) = limit {
+    let jpeg = encode_office_h2v2_jpeg(color, quality)?;
+    if jpeg.len() < limit {
+      return prepare_encoded_jpeg_image_with_soft_mask(
+        jpeg,
+        raster.icc_profile,
+        &rgba,
+        export_options.allow_interpolation,
+        false,
+        Some([0.0; 3]),
+      );
+    }
   }
-  let compressed_rgb = decode_dynamic_image(&jpeg, RasterImageFormat::Jpeg)?
-    .image
-    .to_rgb8();
-  // PDF Reference 1.5 §7.5.4 defines SMask/Matte for exactly these associated
-  // color samples. Keeping the decoded JPEG plane black-preblended avoids the
-  // lossy divide/re-multiply round trip at partial-alpha glyph edges.
-  let pdf_raster = PdfRasterImage::from_rgb_with_alpha(compressed_rgb, &rgba, raster.icc_profile);
   prepare_sampled_image(
-    pdf_raster,
-    export_options.allow_interpolation,
-    Some([0.0, 0.0, 0.0]),
+    PdfRasterImage::from_dynamic_with_icc(DynamicImage::ImageRgba8(rgba), raster.icc_profile),
+    false,
+    associated.then_some([0.0; 3]),
   )
 }
 
@@ -4434,8 +4473,20 @@ fn export_wordprocessing_static_3d_image(
     })
     .flatten();
   if let Some(resolved) = resolved {
-    raster.image = DynamicImage::ImageRgba8(resolved.image);
-  } else if let Some(target_size) = export_options.downsample_size(raster.image.dimensions()) {
+    // A hosted Word screen scene arrives through GDI+ PARGB. The JPEG
+    // producer reads straight color with the Q15 reciprocal and truncates
+    // its new black association. A8 is carried unchanged into the soft mask.
+    let mut associated = apply_black_matte(&resolved.image);
+    reassociate_gdiplus_scene(&mut associated);
+    return encode_completed_scene(
+      &resolved.image,
+      associated,
+      raster.icc_profile,
+      export_options,
+      false,
+    );
+  }
+  if let Some(target_size) = export_options.downsample_size(raster.image.dimensions()) {
     raster.image = resize_for_export(raster.image, target_size, export_options);
   }
 
@@ -4447,44 +4498,98 @@ fn export_wordprocessing_static_3d_reference_image(
   export_options: RasterExportOptions,
   target_size: (u32, u32),
 ) -> Result<PreparedRasterImage> {
-  // Unhosted parallel text arrives as the completed reference-plane bitmap.
-  // Native Screen/Print pairs retain identical600-DPI samples, then use the
-  // existing GDI+ bitmap producer (including its420-pixel area-kernel switch).
-  // Resolving a new mesh coverage grid here discards alpha and filters color
-  // and effects in different domains. Hosted final-grid planes are separate.
+  // Both export profiles reduce the completed printer image. Print
+  // reads the PARGB surface as straight color before GDI+ resampling,
+  // trials the straight output, then truncates its PDF black association.
+  if export_options.profile.is_word_print() {
+    let mut source = raster.image.into_rgba8();
+    read_gdiplus_scene(&mut source);
+    let rgba =
+      resize_for_gdiplus_argb_bitmap(DynamicImage::ImageRgba8(source), target_size).into_rgba8();
+    return encode_completed_scene(
+      &rgba,
+      black_matte_with_bias(&rgba, 0),
+      raster.icc_profile,
+      export_options,
+      true,
+    );
+  }
   raster.image = resize_for_word_screen_bitmap(raster.image, target_size);
   prepare_completed_scene_image(raster, export_options, false)
+}
+
+// A rendered scene passes through an eight-bit PARGB bitmap before
+// GDI+ reads the straight channels for resampling or the codec trial.
+fn read_gdiplus_scene(source: &mut image::RgbaImage) {
+  for pixel in source.pixels_mut() {
+    let [r, g, b, alpha] = pixel.0;
+    let associated = associate_black_rgb([r, g, b], alpha, 127);
+    let rgb = gdiplus_unassociate_rgb(associated, alpha);
+    pixel.0[..3].copy_from_slice(&rgb);
+  }
+}
+
+fn reassociate_gdiplus_scene(premultiplied: &mut image::RgbaImage) {
+  for pixel in premultiplied.pixels_mut() {
+    let [r, g, b, alpha] = pixel.0;
+    if alpha != 0 && alpha != u8::MAX {
+      let rgb = gdiplus_unassociate_rgb([r, g, b], alpha);
+      pixel.0[..3].copy_from_slice(&associate_black_rgb(rgb, alpha, 0));
+    }
+  }
 }
 
 fn prepare_completed_scene_image(
   raster: DecodedRasterImage,
   export_options: RasterExportOptions,
-  print_text_scene: bool,
+  print_rgb_trial: bool,
 ) -> Result<PreparedRasterImage> {
-  let rgba = raster.image.to_rgba8();
-  let mut premultiplied = apply_black_matte(&rgba);
+  let mut rgba = raster.image.into_rgba8();
+  let premultiplied = apply_black_matte(&rgba);
+  if print_rgb_trial && export_options.profile.is_power_point_print() {
+    // PowerPoint reads its 3-D text bitmap as 24-bit RGB through GDI+.
+    // Both compression estimates see the Q15 conversion from PARGB.
+    // The final JPEG still uses the original associated color plane.
+    read_gdiplus_scene(&mut rgba);
+  }
+  encode_completed_scene(
+    &rgba,
+    premultiplied,
+    raster.icc_profile,
+    export_options,
+    print_rgb_trial,
+  )
+}
+
+fn encode_completed_scene(
+  rgba: &image::RgbaImage,
+  mut premultiplied: image::RgbaImage,
+  icc_profile: Option<Vec<u8>>,
+  export_options: RasterExportOptions,
+  print_rgb_trial: bool,
+) -> Result<PreparedRasterImage> {
   let quality = export_options.jpeg_quality.unwrap_or(75);
   let powerpoint_print = export_options.profile.is_power_point_print();
   let jpeg = if export_options.use_lossless_compression
-    || (!print_text_scene
+    || (!print_rgb_trial
       && export_options.profile.is_office_fixed_output()
       && !export_options.profile.is_office_screen()
       && office_static_3d_prefers_lossless(&premultiplied, powerpoint_print))
   {
     None
-  } else if powerpoint_print || print_text_scene {
-    // Excel and PowerPoint analyze straight RGB from the completed text scene
-    // and counts a JPEG trial against its bounded Flate estimate. The
+  } else if powerpoint_print || print_rgb_trial {
+    // Office analyzes straight RGB from the completed surface and counts
+    // a JPEG trial against its bounded Flate estimate. The
     // gradient on a beveled card can fall outside the small-palette gate
     // but still compress cheaply. Association with black takes place when
     // writing the approved color stream.
     let selected = u64::from(rgba.width()) * u64::from(rgba.height()) * 3
       >= OFFICE_MIN_JPEG_SOURCE_BYTES
-      && match word_print_codec::select(&rgba) {
+      && match word_print_codec::select(rgba) {
         word_print_codec::Selection::Lossless => false,
         word_print_codec::Selection::Jpeg => true,
         word_print_codec::Selection::JpegTrial { limit } => {
-          encode_office_h2v2_jpeg(&rgba, quality)?.len() < limit
+          encode_office_h2v2_jpeg(rgba, quality)?.len() < limit
         }
       };
     selected
@@ -4501,19 +4606,10 @@ fn prepare_completed_scene_image(
       // The PowerPoint Flate writer reads straight RGB from the completed
       // GDI+ premultiplied bitmap, then truncates its black association.
       // The soft mask comes from the original A8 plane.
-      for pixel in premultiplied.pixels_mut() {
-        let [r, g, b, alpha] = pixel.0;
-        if alpha != 0 && alpha != u8::MAX {
-          let rgb = gdiplus_unassociate_rgb([r, g, b], alpha);
-          pixel.0[..3].copy_from_slice(&associate_black_rgb(rgb, alpha, 0));
-        }
-      }
+      reassociate_gdiplus_scene(&mut premultiplied);
     }
     return prepare_sampled_image(
-      PdfRasterImage::from_dynamic_with_icc(
-        DynamicImage::ImageRgba8(premultiplied),
-        raster.icc_profile,
-      ),
+      PdfRasterImage::from_dynamic_with_icc(DynamicImage::ImageRgba8(premultiplied), icc_profile),
       false,
       Some([0.0, 0.0, 0.0]),
     );
@@ -4524,8 +4620,8 @@ fn prepare_completed_scene_image(
   // interpolation instead of amplifying JPEG error through a CPU-side divide.
   prepare_encoded_jpeg_image_with_soft_mask(
     jpeg,
-    raster.icc_profile,
-    &rgba,
+    icc_profile,
+    rgba,
     export_options.allow_interpolation,
     false,
     Some([0.0, 0.0, 0.0]),
@@ -5585,6 +5681,22 @@ mod tests {
   use super::*;
   use image::codecs::{jpeg::JpegEncoder as ImageJpegEncoder, tiff::TiffEncoder};
   use libjpeg_turbo_rs::{PixelFormat, Subsampling, compress, compress_progressive};
+
+  #[test]
+  fn word_border_tile_resolution_is_shared_only_within_a_page_and_brush() {
+    let kind = Some("application/vnd.ooxmlsdk.wordprocessing-stroked-border+png");
+    let mut set = ImageSet::default();
+    let smaller = (5.76, 2.999_98);
+    let larger = (5.76, 3.0);
+    set.observe_word_border_tile(0, b"black", kind, smaller);
+    set.observe_word_border_tile(0, b"red", kind, smaller);
+    set.observe_word_border_tile(1, b"black", kind, smaller);
+    set.observe_word_border_tile(0, b"black", kind, larger);
+    set.observe_word_border_tile(0, b"red", Some("image/png"), larger);
+    assert_eq!(set.word_border_tiles[&0][b"black".as_slice()], larger);
+    assert_eq!(set.word_border_tiles[&0][b"red".as_slice()], smaller);
+    assert_eq!(set.word_border_tiles[&1][b"black".as_slice()], smaller);
+  }
 
   #[test]
   fn office_jpeg_keeps_cmyk_ink_polarity_and_uses_the_office_color_table() {
@@ -6843,6 +6955,42 @@ mod tests {
   }
 
   #[test]
+  fn powerpoint_retained_gif_associates_the_palette_with_its_soft_mask() {
+    let rgba = image::RgbaImage::from_fn(3, 4, |x, y| {
+      if x == y {
+        Rgba([180, 180, 180, 255])
+      } else {
+        Rgba([250, 40, 90, 0])
+      }
+    });
+    let mut gif = Vec::new();
+    image::codecs::gif::GifEncoder::new(&mut gif)
+      .encode_frame(image::Frame::new(rgba))
+      .unwrap();
+    for optimize_for in [PdfOptimizeFor::Screen, PdfOptimizeFor::Print] {
+      let mut options = PdfOptions {
+        optimize_for,
+        ..PdfOptions::default()
+      };
+      options.images.optimization_policy =
+        PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx);
+      let actual = decode_image(
+        &gif,
+        Some("image/gif"),
+        RasterExportOptions::new(&options, 2.25, 3.0),
+        None,
+      )
+      .unwrap();
+      let DirectRasterEncoding::Sampled { pixels } = &actual.direct().encoding else {
+        panic!("native GIF samples")
+      };
+      assert_eq!(&pixels.rgb[..6], &[180, 180, 180, 0, 0, 0]);
+      assert_eq!(&pixels.alpha.as_deref().unwrap()[..2], &[255, 0]);
+      assert_eq!(actual.direct().matte, Some([0.0; 3]));
+    }
+  }
+
+  #[test]
   fn word_gif_transparent_palette_entries_export_white_with_a_binary_mask() {
     // Independent Native Word black/green/pink transparent-palette controls
     // all retain white hidden RGB. Opaque color and the mask are unchanged.
@@ -7961,6 +8109,50 @@ mod tests {
   }
 
   #[test]
+  fn word_locked_canvas_print_keeps_flat_colors_and_encoded_photo_samples() {
+    let mut options = PdfOptions {
+      optimize_for: PdfOptimizeFor::Print,
+      ..Default::default()
+    };
+    options.images.optimization_policy =
+      PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Docx);
+    let export = |rgba| {
+      export_wordprocessing_locked_canvas_device_image(
+        DecodedRasterImage {
+          image: DynamicImage::ImageRgba8(rgba),
+          icc_profile: None,
+          jpeg_has_real_physical_resolution: false,
+        },
+        RasterExportOptions {
+          use_lossless_compression: false,
+          jpeg_quality: Some(75),
+          allow_interpolation: true,
+          ..RasterExportOptions::new(&options, 144.0, 144.0)
+        },
+      )
+      .unwrap()
+    };
+    let flat = export(image::RgbaImage::from_pixel(
+      256,
+      256,
+      Rgba([20, 50, 80, 128]),
+    ));
+    assert!(matches!(
+      flat.direct().encoding,
+      DirectRasterEncoding::Sampled { .. }
+    ));
+    let photo = image::RgbaImage::from_fn(256, 256, |x, y| {
+      Rgba([x as u8, y as u8, (x ^ y) as u8, 192])
+    });
+    let expected = encode_office_h2v2_jpeg(&apply_black_matte(&photo), 75).unwrap();
+    let actual = export(photo);
+    assert_dct_image(&actual, &expected, true);
+    assert!(!actual.direct().soft_mask_interpolate);
+    assert_eq!(actual.direct().matte, Some([0.0; 3]));
+    assert!(actual.direct().alpha().unwrap().iter().all(|&a| a == 192));
+  }
+
+  #[test]
   fn word_locked_canvas_device_resolves_associated_color_once() {
     let source = image::RgbaImage::from_fn(640, 320, |x, _| {
       if x % 2 == 0 {
@@ -8545,10 +8737,13 @@ mod tests {
           Some(layers),
         )
         .unwrap();
-        let expected = PdfRasterImage::from_dynamic_with_icc(
-          DynamicImage::ImageRgba8(apply_black_matte(&expected)),
-          None,
-        );
+        // At A8=128 the Word screen writer reads PARGB [100,50,25]
+        // back as [199,99,49] before truncating the PDF black matte.
+        if with_effects {
+          expected.put_pixel(0, 0, Rgba([99, 49, 24, 128]));
+        }
+        let expected =
+          PdfRasterImage::from_dynamic_with_icc(DynamicImage::ImageRgba8(expected), None);
         assert_sampled_image(&actual, &expected, false);
       }
     }
@@ -8609,7 +8804,11 @@ mod tests {
     let backdrop = image::RgbaImage::from_fn(3, 2, |x, y| {
       Rgba([40 + x as u8 * 60, 30 + y as u8 * 80, 20, 128])
     });
-    let expected = apply_black_matte(&backdrop);
+    // Each even channel at half alpha loses one unit when Word
+    // reassociates the completed scene for the PDF color stream.
+    let expected = image::RgbaImage::from_fn(3, 2, |x, y| {
+      Rgba([19 + x as u8 * 30, 14 + y as u8 * 40, 9, 128])
+    });
     let actual = export_wordprocessing_static_3d_image(
       DecodedRasterImage {
         image: DynamicImage::ImageRgba8(physical.clone()),
@@ -10290,6 +10489,10 @@ mod tests {
         [100, 50, 25, 0, 0, 0],
       ),
       (EXCEL_OLE_BITMAP_CONTENT_TYPE, [100, 50, 25, 255, 255, 255]),
+      (
+        EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE,
+        [200, 100, 50, 255, 255, 255],
+      ),
       (
         OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE,
         [200, 100, 50, 255, 255, 255],

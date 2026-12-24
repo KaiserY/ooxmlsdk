@@ -54,6 +54,25 @@ impl ImagePlane {
     use crate::common::{BlipCompressionState, Fill, Point, Pt, Size, TextureFill, Transform};
 
     let [origin, right, _, bottom] = self.vertices.map(|vertex| vertex.point);
+    // The occupied rectangle can use a fraction of either texture axis.
+    // Map that rectangle to the receiver even when depth runs backwards.
+    let [uv, u, _, v] = self.vertices.map(|vertex| vertex.texture);
+    let du = u[0] - uv[0];
+    let dv = v[1] - uv[1];
+    if du == 0.0 || dv == 0.0 {
+      return None;
+    }
+    let axis = |i: usize| {
+      let x = (right[i] - origin[i]) / du;
+      let y = (bottom[i] - origin[i]) / dv;
+      (
+        x as f32,
+        y as f32,
+        (origin[i] - x * uv[0] - y * uv[1]) as f32,
+      )
+    };
+    let (m11, m21, dx) = axis(0);
+    let (m12, m22, dy) = axis(1);
     Some(Fill::Texture(Box::new(TextureFill {
       bytes: encode_effect_png(&self.image)?.into(),
       content_type: Some("image/png".to_owned()),
@@ -67,12 +86,12 @@ impl ImagePlane {
         y: Pt(0.0),
       },
       transform: Transform {
-        m11: (right[0] - origin[0]) as f32,
-        m12: (right[1] - origin[1]) as f32,
-        m21: (bottom[0] - origin[0]) as f32,
-        m22: (bottom[1] - origin[1]) as f32,
-        dx: Pt(origin[0] as f32),
-        dy: Pt(origin[1] as f32),
+        m11,
+        m12,
+        m21,
+        m22,
+        dx: Pt(dx),
+        dy: Pt(dy),
       },
       alt_text: None,
       blip_compression_state: BlipCompressionState::default(),
@@ -80,6 +99,31 @@ impl ImagePlane {
   }
 
   pub(super) fn rasterize(&self, mapping: PageToRasterMapping) -> Option<RgbaImage> {
+    let mut image = RgbaImage::new(mapping.width_px, mapping.height_px);
+    self.rasterize_samples(mapping, false, |x, y, mask, color| {
+      image.put_pixel(
+        x,
+        y,
+        Rgba([
+          (color[0] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
+          (color[1] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
+          (color[2] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
+          (color[3] * f64::from(mask.count_ones()) / 8.0)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        ]),
+      );
+    })?;
+    Some(image)
+  }
+
+  pub(super) fn rasterize_samples(
+    &self,
+    mapping: PageToRasterMapping,
+    centroid: bool,
+    mut paint: impl FnMut(u32, u32, u8, [f64; 4]),
+  ) -> Option<()> {
+    use crate::common::drawingml_3d::DIRECT3D_STANDARD_8_SAMPLES as SAMPLES;
     let mut vertices = self.vertices.map(|mut vertex| {
       vertex.point = [
         vertex.point[0] * f64::from(mapping.scale_x) + f64::from(mapping.translate_x),
@@ -117,42 +161,39 @@ impl ImagePlane {
         .ceil()
         .clamp(0.0, f64::from(limit)) as u32
     };
-    let mut image = RgbaImage::new(mapping.width_px, mapping.height_px);
     for y in low(1)..high(1, mapping.height_px) {
       for x in low(0)..high(0, mapping.width_px) {
-        let coverage = crate::common::drawingml_3d::DIRECT3D_STANDARD_8_SAMPLES
-          .iter()
-          .filter(|&&(sx, sy)| {
-            let point = [f64::from(x) + f64::from(sx), f64::from(y) + f64::from(sy)];
-            edges.iter().enumerate().all(|(i, &(a, b))| {
-              let e = edge(a, b, point);
-              e > 0.0 || (e == 0.0 && inclusive[i])
-            })
-          })
-          .count();
-        if coverage == 0 {
+        let mut mask = 0u8;
+        for (i, (sx, sy)) in SAMPLES.into_iter().enumerate() {
+          let point = [f64::from(x) + f64::from(sx), f64::from(y) + f64::from(sy)];
+          if edges.iter().enumerate().all(|(i, &(a, b))| {
+            let e = edge(a, b, point);
+            e > 0.0 || (e == 0.0 && inclusive[i])
+          }) {
+            mask |= 1 << i;
+          }
+        }
+        if mask == 0 {
           continue;
         }
-        let center = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+        // Centroid interpolation uses the first covered sample at the
+        // boundary. At grazing angles the center can miss the caster.
+        let (sx, sy) = if centroid && mask != u8::MAX {
+          SAMPLES[mask.trailing_zeros() as usize]
+        } else {
+          (0.5, 0.5)
+        };
+        let center = [f64::from(x) + f64::from(sx), f64::from(y) + f64::from(sy)];
         let weights = barycentric.map(|(a, b)| edge(a, b, center) / area);
         let uvw: [f64; 3] =
           std::array::from_fn(|axis| (0..3).map(|i| weights[i] * vertices[i].texture[axis]).sum());
         let color = sample(&self.image, [uvw[0] / uvw[2], uvw[1] / uvw[2]]);
         if color[3] > 0.0 {
-          image.put_pixel(
-            x,
-            y,
-            Rgba([
-              (color[0] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
-              (color[1] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
-              (color[2] * 255.0 / color[3]).round().clamp(0.0, 255.0) as u8,
-              (color[3] * coverage as f64 / 8.0).round().clamp(0.0, 255.0) as u8,
-            ]),
-          );
+          paint(x, y, mask, color);
         }
       }
     }
-    Some(image)
+    Some(())
   }
 }
 

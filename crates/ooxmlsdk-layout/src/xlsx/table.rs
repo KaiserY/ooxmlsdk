@@ -407,6 +407,8 @@ fn table_style_element_region(
       },
     )
   };
+  // The four corner DXFs apply only where both their row and their
+  // emphasized column are active. Otherwise the row style shows through.
   let single_cell = |col, row| CellRange::new(CellAddress { col, row }, CellAddress { col, row });
   match element_type {
     x::TableStyleValues::WholeTable => Some(table_range),
@@ -436,16 +438,22 @@ fn table_style_element_region(
       },
       table_range.end,
     )),
-    x::TableStyleValues::FirstHeaderCell if table.header_rows > 0 => {
+    x::TableStyleValues::FirstHeaderCell
+      if table.header_rows > 0 && table.style.show_first_column =>
+    {
       Some(single_cell(table_range.start.col, table_range.start.row))
     }
-    x::TableStyleValues::LastHeaderCell if table.header_rows > 0 => {
+    x::TableStyleValues::LastHeaderCell
+      if table.header_rows > 0 && table.style.show_last_column =>
+    {
       Some(single_cell(table_range.end.col, table_range.start.row))
     }
-    x::TableStyleValues::FirstTotalCell if table.totals_rows > 0 => {
+    x::TableStyleValues::FirstTotalCell
+      if table.totals_rows > 0 && table.style.show_first_column =>
+    {
       Some(single_cell(table_range.start.col, table_range.end.row))
     }
-    x::TableStyleValues::LastTotalCell if table.totals_rows > 0 => {
+    x::TableStyleValues::LastTotalCell if table.totals_rows > 0 && table.style.show_last_column => {
       Some(single_cell(table_range.end.col, table_range.end.row))
     }
     x::TableStyleValues::FirstRowStripe | x::TableStyleValues::SecondRowStripe

@@ -3,6 +3,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
+use ooxmlsdk::parts::PartRef;
 use ooxmlsdk::parts::chartsheet_part::ChartsheetPart;
 use ooxmlsdk::parts::dialogsheet_part::DialogsheetPart;
 use ooxmlsdk::parts::spreadsheet_document::SpreadsheetDocument;
@@ -2416,7 +2417,7 @@ impl CalcSheet {
     fixed_output_control_geometry_from_axes(from, to, percentage)
   }
 
-  pub(super) fn fixed_output_control_picture_rect_pt(
+  pub(super) fn fixed_output_object_picture_rect_pt(
     &self,
     anchor: &ObjectAnchorModel,
     scale: f32,
@@ -5109,18 +5110,21 @@ impl SheetResourceCatalog {
           .data(package)
           .and_then(WindowsPrinterSettings::from_bytes)
       });
-    let drawings = part
-      .drawings_part(package)
-      .map(|drawing| {
-        DrawingResourceCatalog::from_part(
-          package,
-          &drawing,
-          Some(context.styles.output_ui_language()),
-        )
-      })
-      .transpose()?
-      .map(|drawing| vec![drawing])
-      .unwrap_or_default();
+    // A relationship can outlive the worksheet's drawing element. Excel
+    // prints only the drawing selected by that element's relationship ID.
+    let drawings = match context
+      .worksheet
+      .drawing
+      .as_ref()
+      .and_then(|drawing| part.get_part_by_id(package, drawing.id.as_str()))
+    {
+      Some(PartRef::DrawingsPart(drawing)) => vec![DrawingResourceCatalog::from_part(
+        package,
+        &drawing,
+        Some(context.styles.output_ui_language()),
+      )?],
+      _ => Vec::new(),
+    };
     let table_parts = part.table_definition_parts(package).collect::<Vec<_>>();
     let tables = table_parts
       .iter()
@@ -7236,6 +7240,46 @@ mod tests {
   use std::sync::Arc;
 
   use super::*;
+
+  #[test]
+  fn worksheet_prints_only_its_referenced_drawing() {
+    use ooxmlsdk::parts::drawings_part::DrawingsPart;
+    use ooxmlsdk::sdk::SpreadsheetDocumentType;
+
+    let mut package = SpreadsheetDocument::create(SpreadsheetDocumentType::Workbook);
+    let book = package.add_workbook_part().unwrap();
+    let sheet = book
+      .add_new_part_auto_id::<_, WorksheetPart>(&mut package)
+      .unwrap();
+    let drawing = sheet
+      .add_new_part_auto_id::<_, DrawingsPart>(&mut package)
+      .unwrap();
+    drawing.set_data(&mut package, br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#.to_vec()).unwrap();
+    let drawing_id = sheet.get_id_of_part(&package, &drawing).unwrap();
+    for (id, expected) in [(None, 0), (Some("missing"), 0), (Some(drawing_id), 1)] {
+      let worksheet = x::Worksheet {
+        drawing: id.map(|id| x::Drawing {
+          id: id.into(),
+          ..Default::default()
+        }),
+        ..Default::default()
+      };
+      let resources = SheetResourceCatalog::from_worksheet_part(
+        &package,
+        &sheet,
+        WorksheetResourceImportContext {
+          worksheet: &worksheet,
+          sheet_name: "Sheet1",
+          shared_strings: &[],
+          styles: &StylesCatalog::default(),
+          date_1904: false,
+          repair_pivot_captions: false,
+        },
+      )
+      .unwrap();
+      assert_eq!(resources.drawings.len(), expected);
+    }
+  }
 
   fn metrics_with_sheet_view() -> SheetMetrics {
     let worksheet = x::Worksheet {

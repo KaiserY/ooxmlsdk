@@ -41,7 +41,7 @@ pub(super) struct DirectInsetCellEndpoint {
   pub(super) source_vertex: Option<DirectInsetVertexId>,
   /// Internal wavefront trajectory used to coalesce consecutive intervals
   /// that belong to the same unchanged source-face stretch.
-  trajectory_vertex: usize,
+  pub(super) trajectory_vertex: usize,
 }
 
 #[derive(Clone, Copy, Debug)]

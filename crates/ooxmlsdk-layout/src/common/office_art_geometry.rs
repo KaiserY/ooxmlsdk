@@ -18,6 +18,57 @@ pub(crate) fn orientation(flags: OfficeArtShapeFlags, rotation: i32) -> (f64, bo
   )
 }
 
+/// OfficeArt msosptBentArrow. The two handles locate the base of
+/// the head and the top of the shaft in a 21600-unit coordinate space.
+/// The bend is an ellipse even on a square host. Its two boundaries
+/// have the same centre and different radii.
+pub(crate) fn bent_arrow(
+  width: f32,
+  height: f32,
+  head: Option<i32>,
+  shaft: Option<i32>,
+) -> DrawingPath {
+  use PathCommand::{Close, CubicTo, LineTo, MoveTo};
+  const EXTENT: i32 = 21600;
+  const TURN_X: i32 = 12427;
+  const TURN_Y: i32 = 12158;
+  let head = head.unwrap_or(15126).clamp(TURN_X, EXTENT);
+  let upper = shaft.unwrap_or(2912).clamp(0, TURN_Y / 2);
+  let lower = TURN_Y - upper;
+  // The preset uses a fixed-point aspect correction for the vertical arm.
+  let stem = (lower - upper) * 32768 / 32059;
+  let point = |x: i32, y: i32| Point {
+    x: Pt::from_f64(f64::from(width) * f64::from(x) / f64::from(EXTENT)),
+    y: Pt::from_f64(f64::from(height) * f64::from(y) / f64::from(EXTENT)),
+  };
+  let control = |radius: i32| (f64::from(radius) * 0.5522847498307935).round() as i32;
+  DrawingPath {
+    commands: vec![
+      MoveTo(point(EXTENT, TURN_Y / 2)),
+      LineTo(point(head, 0)),
+      LineTo(point(head, upper)),
+      LineTo(point(TURN_X, upper)),
+      CubicTo {
+        control1: point(TURN_X - control(TURN_X), upper),
+        control2: point(0, TURN_Y - control(lower)),
+        end: point(0, TURN_Y),
+      },
+      LineTo(point(0, EXTENT)),
+      LineTo(point(stem, EXTENT)),
+      LineTo(point(stem, TURN_Y)),
+      CubicTo {
+        control1: point(stem, TURN_Y - control(upper)),
+        control2: point(TURN_X - control(TURN_X - stem), lower),
+        end: point(TURN_X, lower),
+      },
+      LineTo(point(head, lower)),
+      LineTo(point(head, TURN_Y)),
+      Close,
+    ],
+    ..Default::default()
+  }
+}
+
 /// The binary arc preset stores a stroke arc, a fill arc and the sector
 /// vertex, in that order. They are independent even when the four points
 /// happen to match. The anchor and geometry bounds describe the sector.

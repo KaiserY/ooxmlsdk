@@ -13,7 +13,7 @@ use crate::common::drawingml_shape_raster::{
 use crate::common::drawingml_stroke::path_paint_bounds;
 use crate::common::{DisplayItem, PathItem, Rect, RectItem, ShapeStyle, ShapeStyleValue};
 use crate::model::{ImageItem, PageItem, common_rect};
-use crate::render::chart::ChartShapeEffects;
+use crate::render::chart::{ChartSeriesKind, ChartShapeEffects};
 use crate::units;
 
 use super::{
@@ -99,6 +99,10 @@ impl<'a> InnerShadows<'a> {
     }
   }
 
+  pub(super) fn has_series_overlay(&self) -> bool {
+    self.series.is_some()
+  }
+
   pub(super) fn add(
     &mut self,
     point: usize,
@@ -156,12 +160,13 @@ pub(super) fn excel_inner_shadow(
     units::POINTS_PER_CSS_PIXEL * style.stroke_scale,
   )?;
   let mut image = chart_raster_image(&pixels, bounds)?;
-  image.content_type = Some(crate::common::OFFICE_BLACK_MATTED_PNG_CONTENT_TYPE.to_owned());
+  image.content_type = Some(crate::common::EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE.to_owned());
   Some(image)
 }
 
 pub(super) struct SeriesShadows<'a> {
   effect: Option<&'a ImageEffect>,
+  powerpoint: bool,
   point_styles: &'a [Option<ChartShapeEffects>],
   point_paint: &'a [Option<ShapeStyle<'static>>],
   series_casters: Vec<PathItem<'static>>,
@@ -198,6 +203,7 @@ impl<'a> SeriesShadows<'a> {
     };
     Self {
       effect: effects.and_then(outer_shadow),
+      powerpoint: style.layout_profile == ChartLayoutProfile::PowerPoint,
       point_styles: style
         .series_point_effect_styles
         .get(series_index)
@@ -211,13 +217,13 @@ impl<'a> SeriesShadows<'a> {
     }
   }
 
+  pub(super) fn has_point_shape(&self, index: usize) -> bool {
+    self.powerpoint && self.point_styles.get(index).is_some_and(Option::is_some)
+  }
+
   pub(super) fn add(&mut self, point_index: usize, rectangle: &RectItem<'static>) {
-    if let Some(point_effects) = self
-      .point_styles
-      .get(point_index)
-      .and_then(Option::as_ref)
-      .and_then(|point| point.image_effects.as_ref())
-    {
+    let direct = self.point_styles.get(point_index).and_then(Option::as_ref);
+    if let Some(point_effects) = direct.and_then(|point| point.image_effects.as_ref()) {
       if let Some(effect) = outer_shadow(point_effects) {
         let mut point = rectangle.clone();
         // The independently painted point effect owns its direct outline.
@@ -234,7 +240,7 @@ impl<'a> SeriesShadows<'a> {
           .point_casters
           .push((effect, chart_data_rectangle_path(point)));
       }
-    } else if self.effect.is_some() {
+    } else if self.effect.is_some() && !self.has_point_shape(point_index) {
       self
         .series_casters
         .push(chart_data_rectangle_path(rectangle.clone()));
@@ -254,15 +260,18 @@ impl<'a> SeriesShadows<'a> {
     let Some(output) = SeriesShadowOutput::new(plot, style, frame_x) else {
       return;
     };
-    if let Some(effect) = self.effect
-      && let Some(image) = lower_shadow(self.series_casters, effect, output)
-    {
-      backdrops.push(PageItem::Image(image));
-    }
-    for (effect, path) in self.point_casters {
-      if let Some(image) = lower_shadow(vec![path], effect, output) {
-        backdrops.push(PageItem::Image(image));
-      }
+    let series_image = self
+      .effect
+      .and_then(|effect| lower_shadow(self.series_casters, effect, output))
+      .map(PageItem::Image);
+    let points = self
+      .point_casters
+      .into_iter()
+      .filter_map(|(effect, path)| lower_shadow(vec![path], effect, output).map(PageItem::Image));
+    if self.powerpoint {
+      backdrops.extend(points.chain(series_image));
+    } else {
+      backdrops.extend(series_image.into_iter().chain(points));
     }
   }
 }
@@ -281,25 +290,27 @@ struct SeriesShadowOutput {
   dpi: f32,
   print_scale: f32,
   pivot: bool,
-  legacy_series: bool,
+  legacy_series: Option<ChartSeriesKind>,
   classic_columns: bool,
   chartsheet: bool,
-  exclude_rectangular_casters: bool,
+  powerpoint_columns: bool,
   whole_pixel_stroke: bool,
 }
 
-pub(super) fn series_plot_clip(plot: PlotRect, stroke_scale: f32, x_origin: f32) -> Rect {
+pub(super) fn series_plot_clip(plot: PlotRect, style: &ClusteredColumnStyle, frame_x: f32) -> Rect {
   // The chart's output clip keeps one ordinary axis pen beyond the plot's
   // right and lower edges. The clip bounds the displayed shadow tile.
   let dot = f64::from(units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI);
-  let snap = |edge: f32| (f64::from(edge) / dot + 0.0001).floor() * dot;
-  let snap_x = |edge| snap(edge - x_origin) + f64::from(x_origin);
-  let pen = 0.75 * stroke_scale;
+  let [x, y] = style.series_grid_origin(frame_x);
+  let snap = |edge: f32, origin: f32| {
+    (f64::from(edge - origin) / dot + 0.0001).floor() * dot + f64::from(origin)
+  };
+  let pen = 0.75 * style.stroke_scale;
   to_common(kurbo::Rect::new(
-    snap_x(plot.left),
-    snap(plot.top),
-    snap_x(plot.left + plot.width + pen),
-    snap(plot.top + plot.height + pen),
+    snap(plot.left, x),
+    snap(plot.top, y),
+    snap(plot.left + plot.width + pen, x),
+    snap(plot.top + plot.height + pen, y),
   ))
 }
 
@@ -309,28 +320,23 @@ impl SeriesShadowOutput {
       Some(WorksheetCategoryLayout::PivotColumns { page_clip }) => Some(to_kurbo(page_clip)),
       _ => None,
     };
-    let legacy_series = style.excel_2007_chart_defaults
-      && matches!(
-        style.worksheet_category_layout,
-        Some(WorksheetCategoryLayout::Columns | WorksheetCategoryLayout::Bars { .. })
-      );
-    let legacy_bar = legacy_series
-      && matches!(
-        style.worksheet_category_layout,
-        Some(WorksheetCategoryLayout::Bars { .. })
-      );
-    let x_origin = if pivot_viewport.is_some() || legacy_bar {
-      frame_x
-    } else {
-      0.0
-    };
-    let clip = to_kurbo(series_plot_clip(plot, style.stroke_scale, x_origin));
+    let legacy_series = match style.worksheet_category_layout {
+      Some(WorksheetCategoryLayout::Columns) => Some(ChartSeriesKind::Column),
+      Some(WorksheetCategoryLayout::Bars { .. }) => Some(ChartSeriesKind::Bar),
+      _ => None,
+    }
+    .filter(|_| style.excel_2007_chart_defaults);
+    let mut clip = to_kurbo(series_plot_clip(plot, style, frame_x));
     // The horizontal worksheet chart allocates a shadow tile for the
     // visible part of each series, including on a continuation page.
     let allocation_clip = match style.worksheet_category_layout {
       Some(WorksheetCategoryLayout::Bars { page_clip }) => {
         let mut viewport = to_kurbo(page_clip);
-        if legacy_bar {
+        if legacy_series.is_some() {
+          // The page edge belongs to the same even-odd path as the bar
+          // cutouts. A separate rectangular clip rounds out to whole PDF
+          // raster pixels and leaves a dark seam on continuation pages.
+          clip = clip.intersect(viewport);
           // Excel keeps one physical printer dot inside the worksheet
           // scroll boundary before padding the series image for its blur.
           let dot =
@@ -356,10 +362,7 @@ impl SeriesShadowOutput {
       legacy_series,
       classic_columns,
       chartsheet: style.chartsheet,
-      exclude_rectangular_casters: pivot_viewport.is_some()
-        || legacy_series
-        || classic_columns
-        || powerpoint_theme_series_shadow(style),
+      powerpoint_columns: style.layout_profile == ChartLayoutProfile::PowerPoint,
       whole_pixel_stroke: style.worksheet_category_layout
         == Some(WorksheetCategoryLayout::ClassicLine),
     })
@@ -380,10 +383,10 @@ pub(crate) fn worksheet_area_shadow(
     dpi,
     print_scale,
     pivot: false,
-    legacy_series: false,
+    legacy_series: None,
     classic_columns: false,
     chartsheet: false,
-    exclude_rectangular_casters: false,
+    powerpoint_columns: false,
     whole_pixel_stroke: false,
   };
   lower_shadow(vec![path.clone()], effect, output)
@@ -430,6 +433,55 @@ pub(super) fn worksheet_line_shadow(
   lower_shadow(casters, effect, output)
 }
 
+fn shadow_projection(
+  paths: &[PathItem<'_>],
+  effect: &ImageEffect,
+  powerpoint_columns: bool,
+) -> Option<(kurbo::Affine, kurbo::Rect)> {
+  // PowerPoint anchors the transform to the painted series. Excel uses
+  // the logical shape and includes its outline only for the allocation.
+  let anchor = paths
+    .iter()
+    .map(|path| {
+      to_kurbo(if powerpoint_columns {
+        path_paint_bounds(path)
+      } else {
+        path.bounds
+      })
+    })
+    .reduce(|bounds, part| bounds.union(part))?;
+  let transform = outer_shadow_caster_transform(effect, anchor)?;
+  let [_, yx, xy, _, _, _] = transform.as_coeffs();
+  if powerpoint_columns && xy == 0.0 && yx == 0.0 {
+    return Some((transform, transform_rect_bounds(anchor, transform)));
+  }
+  let projected = paths
+    .iter()
+    .map(|path| {
+      if powerpoint_columns {
+        projected_column_bounds(path, transform)
+      } else {
+        transform_rect_bounds(to_kurbo(path_paint_bounds(path)), transform)
+      }
+    })
+    .reduce(|bounds, part| bounds.union(part))?;
+  Some((transform, projected))
+}
+
+fn projected_column_bounds(path: &PathItem<'_>, transform: kurbo::Affine) -> kurbo::Rect {
+  // A shear moves a round or bevel join less than the corner of its
+  // bounding box. Project the widened outline before taking its bounds.
+  if let Some(pen) = path.stroke.as_ref()
+    && (pen.color.a != 0 || pen.pattern.is_some() || pen.gradient.is_some())
+    && let Some(outline) = crate::common::drawingml_stroke::solid_path_pen(path, pen)
+  {
+    use kurbo::Shape;
+    return transform_rect_bounds(to_kurbo(path.bounds), transform)
+      .union((transform * outline).bounding_box());
+  }
+  transform_rect_bounds(to_kurbo(path_paint_bounds(path)), transform)
+}
+
 fn lower_shadow(
   paths: Vec<PathItem<'static>>,
   effect: &ImageEffect,
@@ -443,15 +495,7 @@ fn lower_shadow(
   else {
     return None;
   };
-  let logical = paths
-    .iter()
-    .map(|path| to_kurbo(path.bounds))
-    .reduce(|bounds, part| bounds.union(part))?;
-  let transform = outer_shadow_caster_transform(effect, logical)?;
-  let projected = paths
-    .iter()
-    .map(|path| transform_rect_bounds(to_kurbo(path_paint_bounds(path)), transform))
-    .reduce(|bounds, part| bounds.union(part))?;
+  let (transform, projected) = shadow_projection(&paths, effect, output.powerpoint_columns)?;
   let visible = projected.intersect(output.allocation_clip);
   if visible.width() <= 0.0 || visible.height() <= 0.0 {
     return None;
@@ -477,7 +521,7 @@ fn lower_shadow(
     scaled_radius,
     physical_density,
   );
-  let sample = if output.classic_columns {
+  let sample = if output.classic_columns || output.powerpoint_columns {
     clip_fixed_output_effect_sample(
       sample,
       scaled_radius,
@@ -501,20 +545,29 @@ fn lower_shadow(
   };
   let span_x = sample.size.width.0 + 0.5 / density;
   let span_y = sample.size.height.0 + 0.5 / density;
-  let pixel_count = |span: f32| {
-    if output.classic_columns {
+  let pixel_count = |span: f32, clipped_end: bool| {
+    let bars = output.legacy_series == Some(ChartSeriesKind::Bar);
+    if output.classic_columns || bars {
       // The fixed-output tile rounds in printer dots. Retain the half-sample
       // ties when the shortened PDF matrix and the restored span use f32.
       let dot = units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
       let dots = (span * print_scale / dot).round();
+      // A free bar edge includes its outer half-dot in the allocation
+      // only. Excel's 48 dpi tiles round 1680 dots down and 1681 up,
+      // while the worksheet boundary cuts the last dot at its center.
+      let dots = if bars && !clipped_end {
+        dots + 0.5
+      } else {
+        dots
+      };
       let density_denominator = f64::from(units::OFFICE_FIXED_OUTPUT_DPI) * f64::from(divisor);
       (f64::from(dots) * f64::from(output.dpi) / density_denominator).round() as u32
     } else {
       (span * density).round() as u32
     }
   };
-  let width_px = pixel_count(span_x);
-  let height_px = pixel_count(span_y);
+  let width_px = pixel_count(span_x, visible.x1 < projected.x1);
+  let height_px = pixel_count(span_y, visible.y1 < projected.y1);
   // Blur samples outside the final allocation can affect the last visible
   // row. Keep one kernel of working padding before cropping the bitmap.
   let radius_px = radius_pt * density;
@@ -552,7 +605,13 @@ fn lower_shadow(
     RasterPrimitiveAntialiasing::PerPrimitive
   };
   let mut clip_path = rectangle_path_commands(to_common(output.clip));
-  if output.exclude_rectangular_casters {
+  // PowerPoint uses a rectangular plot clip for unoutlined fills and
+  // cuts out the foreground of an outlined series in the same path.
+  if output.pivot
+    || output.legacy_series.is_some()
+    || output.classic_columns
+    || (output.powerpoint_columns && paths.iter().any(|path| path.stroke.is_some()))
+  {
     // The series has an even-odd clip around its own foreground.
     // Other series can still receive this shadow before the vector paint.
     for path in &paths {
@@ -574,7 +633,7 @@ fn lower_shadow(
       }
     }
   }
-  let items = paths
+  let mut items = paths
     .into_iter()
     .map(|mut path| {
       if output.whole_pixel_stroke
@@ -584,13 +643,25 @@ fn lower_shadow(
         // The authored stroke still supplies the vector and tile allocation.
         stroke.width.0 = (stroke.width.0 * density).round().max(1.0) / density;
       }
-      if output.pivot || output.legacy_series {
-        printer_shadow_caster(path, density, output.legacy_series)
+      if output.pivot || output.legacy_series.is_some() {
+        printer_shadow_caster(path, density, output.legacy_series.is_some())
       } else {
         DisplayItem::Path(path)
       }
     })
     .collect::<Vec<_>>();
+  if output.powerpoint_columns {
+    // The shadow uses the completed caster-to-bitmap transform. Its actual
+    // x density decides half-pixel ties, including on scaled and skewed bars.
+    use crate::common::drawingml_device_stroke::{DeviceStrokeTransform, TransformPrecision};
+    let device =
+      kurbo::Affine::scale_non_uniform(f64::from(scale_x), f64::from(scale_y)) * transform;
+    let [a, b, c, d, _, _] = device.as_coeffs();
+    let pen = DeviceStrokeTransform::new([a, b, c, d], TransformPrecision::Paint)?;
+    crate::common::drawingml_shape_raster::realize_powerpoint_effect_strokes(
+      &mut items, pen, true,
+    )?;
+  }
   let pixels =
     rasterize_transformed_vector_items_at_mapping(&items, mapping, antialiasing, transform)?;
   let shadow = blur_projected_shadow(&pixels, radius_px, color);
@@ -600,7 +671,7 @@ fn lower_shadow(
     shadow
   };
   let mut image = chart_raster_image(&shadow, sample)?;
-  if output.legacy_series || output.classic_columns {
+  if output.legacy_series.is_some() || output.classic_columns {
     image.content_type = Some(crate::common::OFFICE_CHART_MARKER_BITMAP_CONTENT_TYPE.to_owned());
   }
   image.clip_path = clip_path;
@@ -652,4 +723,42 @@ fn to_common(rect: kurbo::Rect) -> Rect {
     rect.width() as f32,
     rect.height() as f32,
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::common::{Color, Pt, Stroke, StrokeJoin};
+
+  #[test]
+  fn sheared_column_preserves_the_pen_join_in_the_shadow_bounds() {
+    let transform = kurbo::Affine::new([1.0, 0.0, 0.75, 1.0, 0.0, 0.0]);
+    // Projecting the corner adds the full (1 + 0.75) for a miter,
+    // the radius of (1, 0.75) for a round join, and one for a bevel.
+    for (join, edge) in [
+      (StrokeJoin::Round, 2.5),
+      (StrokeJoin::Bevel, 2.0),
+      (StrokeJoin::Miter { limit: None }, 3.5),
+    ] {
+      let path = chart_data_rectangle_path(RectItem {
+        bounds: common_rect(0.0, 0.0, 10.0, 10.0),
+        stroke: Some(Stroke {
+          width: Pt(4.0),
+          color: Color {
+            a: 255,
+            ..Default::default()
+          },
+          join: Some(join),
+          ..Default::default()
+        }),
+        ..Default::default()
+      });
+      let bounds = projected_column_bounds(&path, transform);
+      assert!((bounds.x0 + edge).abs() < 0.01, "{join:?} {bounds:?}");
+      assert!(
+        (bounds.x1 - 17.5 - edge).abs() < 0.01,
+        "{join:?} {bounds:?}"
+      );
+    }
+  }
 }

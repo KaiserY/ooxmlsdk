@@ -193,7 +193,17 @@ pub(super) fn backdrop(
       // internal face outlines, just as in native opaque/transparent controls.
       continue;
     }
-    collect_shape_shadow_silhouettes(into_common_page_item(item.clone()), &mut paths)?;
+    // Open VML arcs and lines cast their pen directly. Closing the path
+    // would introduce a chord across the arc.
+    if let PageItem::Path(path) = item
+      && !path.closed
+      && path.stroke.is_some()
+      && matches!(path.fill, common::Fill::None)
+    {
+      paths.push((**path).clone());
+    } else {
+      collect_shape_shadow_silhouettes(into_common_page_item(item.clone()), &mut paths)?;
+    }
   }
   if paths.is_empty() {
     return None;

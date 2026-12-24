@@ -133,51 +133,99 @@ pub(super) fn increment_budget(
   )
 }
 
-pub(super) fn worksheet_scales(
+pub(super) struct WorksheetLayout {
+  pub axes: horizontal_bars::Axes,
+  pub dock: excel_3d::Dock,
+  pub scales: Vec<CartesianAxisScales>,
+  pub date_budget: Option<usize>,
+}
+
+pub(super) fn worksheet_layout(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
-  plot: PlotRect,
-  manual: bool,
+  mut axes: horizontal_bars::Axes,
+  authored: Option<PlotRect>,
   category_count: usize,
   metrics: &mut TextMetrics,
-) -> Vec<CartesianAxisScales> {
-  // An authored inner plot owns its numeric axis budget. Automatic plots
-  // use the provisional width before the two caption endpoint margins.
+) -> WorksheetLayout {
+  use excel_3d::Dock;
   let view = chart.view_3d.expect("3-D bars have a camera");
-  let (camera, _) = fit(
-    chart,
-    view,
-    plot,
-    category_count,
-    if manual {
-      0.0
-    } else {
-      12.0 * style.stroke_scale
-    },
-    style.stroke_scale,
-  );
-  let width = if camera.right_angle_axes {
-    camera.scale * camera.model_width
-  } else {
-    // Perspective fits the captions along the projected front axis.
+  let project = |plot| {
+    fit(
+      chart,
+      view,
+      plot,
+      category_count,
+      if authored.is_some() {
+        0.0
+      } else {
+        12.0 * style.stroke_scale
+      },
+      style.stroke_scale,
+    )
+    .0
+  };
+  let value_edge = |camera: Chart3DProjection| {
+    let plot = camera.input;
     let y = if chart.category_axis_reversed {
       plot.top
     } else {
       plot.top + plot.height
     };
-    let start = camera.project(plot.left, y, 0.0);
-    let end = camera.project(plot.left + plot.width, y, 0.0);
-    (end.0 - start.0).abs()
+    [plot.left, plot.left + plot.width].map(|x| camera.project(x, y, 0.0))
   };
-  let budget = increment_budget_for_width(width, &style.value_label, metrics);
-  cartesian_axis_scales(
-    chart,
-    style.layout_profile,
-    category_count,
-    budget,
-    budget,
-    None,
-  )
+  // Resolve the caption side and calendar spacing on the provisional
+  // front face, before reserving either numeric endpoint.
+  let plot = authored.unwrap_or(axes.outer);
+  let camera = project(plot);
+  let edge = value_edge(camera);
+  let dock = if camera.right_angle_axes {
+    Dock::Bottom
+  } else {
+    Dock::for_projection(edge, camera)
+  };
+  let date_budget = chart
+    .date_axis
+    .filter(|axis| !camera.right_angle_axes && axis.major_unit.is_none())
+    .and_then(|_| crate::render::chart::DateBarSlots::for_chart(chart))
+    .map(|slots| {
+      let x = plot.left;
+      let [top, bottom] = [plot.top, plot.top + plot.height].map(|y| camera.project(x, y, 0.0).1);
+      let pitch = axes.bands.category_line + 3.0 * style.stroke_scale;
+      let stride = (pitch * slots.count as f32 / (bottom - top).abs()).ceil() as usize;
+      (slots.count / stride.max(1) + 1).clamp(2, 500)
+    });
+  let budget = if dock == Dock::Bottom {
+    let width = if camera.right_angle_axes {
+      camera.scale * camera.model_width
+    } else {
+      (edge[1].0 - edge[0].0).abs()
+    };
+    increment_budget_for_width(width, &style.value_label, metrics)
+  } else {
+    // Side captions return the bottom band to the plot. The longer
+    // projected edge can admit a finer numeric scale.
+    let [a, b] = if authored.is_none() {
+      axes = axes.with_side_value_labels(chart.category_axis_reversed);
+      value_edge(project(axes.outer))
+    } else {
+      edge
+    };
+    maximum_natural_line_increment_count((b.1 - a.1).abs(), axes.bands.value_line)
+  };
+  WorksheetLayout {
+    axes,
+    dock,
+    scales: cartesian_axis_scales(
+      chart,
+      style.layout_profile,
+      category_count,
+      budget,
+      budget,
+      None,
+    ),
+    date_budget,
+  }
 }
 
 pub(super) fn fit(

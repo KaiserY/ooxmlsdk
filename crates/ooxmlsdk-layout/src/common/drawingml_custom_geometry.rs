@@ -18,6 +18,7 @@ pub(crate) enum ArcSubdivision {
   EqualQuadrants,
   CompleteQuarterTurns,
   PowerPointWordArt,
+  PowerPointEnvelope,
 }
 
 /// ECMA-376 Part 1 §20.1.9.22: the text rectangle uses the shape's EMU
@@ -103,7 +104,8 @@ pub(super) fn paths_with_arc_subdivision(
   source_viewport: Option<(f64, f64)>,
 ) -> Option<Vec<DrawingPath>> {
   let mut paths = Vec::with_capacity(geometry.path_list.path.len());
-  let word_art = matches!(arc_subdivision, ArcSubdivision::PowerPointWordArt);
+  let envelope = matches!(arc_subdivision, ArcSubdivision::PowerPointEnvelope);
+  let word_art = envelope || matches!(arc_subdivision, ArcSubdivision::PowerPointWordArt);
   let (source_width, source_height) = if word_art {
     (65_536.0, 65_536.0)
   } else {
@@ -151,10 +153,13 @@ pub(super) fn paths_with_arc_subdivision(
       top,
     ]);
     let point_coordinates = |point: &a::Point| -> Option<(f64, f64)> {
-      Some((
-        coordinate(&point.x, &guides, viewport_width, viewport_height)?,
-        coordinate(&point.y, &guides, viewport_width, viewport_height)?,
-      ))
+      let x = coordinate(&point.x, &guides, viewport_width, viewport_height)?;
+      let y = coordinate(&point.y, &guides, viewport_width, viewport_height)?;
+      Some(if envelope {
+        (x.round(), y.round())
+      } else {
+        (x, y)
+      })
     };
     let mut current = None::<(f64, f64)>;
     for choice in &path.path_choice {
@@ -236,14 +241,25 @@ pub(super) fn paths_with_arc_subdivision(
             continue;
           }
           if word_art {
-            let end = append_transformed_word_art_arc(
-              &mut output,
-              start.into(),
-              kurbo::Vec2::new(radius_x, radius_y),
-              angle_radians(start_angle),
-              angle_radians(sweep_angle),
-              map_coordinates,
-            );
+            let end = if envelope {
+              append_envelope_arc(
+                &mut output,
+                start.into(),
+                kurbo::Vec2::new(radius_x.round(), radius_y.round()),
+                angle_radians(start_angle),
+                angle_radians(sweep_angle),
+                map_coordinates,
+              )?
+            } else {
+              append_transformed_word_art_arc(
+                &mut output,
+                start.into(),
+                kurbo::Vec2::new(radius_x, radius_y),
+                angle_radians(start_angle),
+                angle_radians(sweep_angle),
+                map_coordinates,
+              )
+            };
             current = Some((end.x, end.y));
             continue;
           }
@@ -257,7 +273,9 @@ pub(super) fn paths_with_arc_subdivision(
             ArcSubdivision::CompleteQuarterTurns => {
               append_transformed_word_shape_arc(&mut output, arc, map_coordinates);
             }
-            ArcSubdivision::PowerPointWordArt => unreachable!(),
+            ArcSubdivision::PowerPointWordArt | ArcSubdivision::PowerPointEnvelope => {
+              unreachable!()
+            }
           }
           current = Some((end.x, end.y));
         }
@@ -316,6 +334,66 @@ fn drawing_path_fill_mode(value: a::PathFillModeValues) -> DrawingPathFillMode {
 /// and measures both ray angles clockwise in 60,000ths of a degree. A ray
 /// angle is not the parametric angle of a non-circular ellipse: convert both
 /// ends before handing the analytical arc to Kurbo's cubic approximation.
+// GEL constructs each cubic around the angular midpoint of the arc and
+// starts the next one at its FLOAT endpoint in the 65536-unit viewport.
+// The final few bits affect the number of distance samples in a closed ring.
+fn append_envelope_arc(
+  path: &mut BezPath,
+  mut current: kurbo::Point,
+  radii: kurbo::Vec2,
+  start: f64,
+  sweep: f64,
+  transform: Affine,
+) -> Option<kurbo::Point> {
+  use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, TAU};
+  if radii.x <= 0.0 || radii.y <= 0.0 {
+    return None;
+  }
+  let parameter = |a: f64| drawingml_ellipse_parameter_angle(a.rem_euclid(TAU), radii.x, radii.y);
+  let mut angle = parameter(start);
+  let direction = sweep.signum();
+  let mut remaining = if sweep.abs() >= TAU {
+    TAU
+  } else {
+    ((parameter(start + sweep) - angle) * direction).rem_euclid(TAU)
+  };
+  let float = |p: kurbo::Point| kurbo::Point::new(f64::from(p.x as f32), f64::from(p.y as f32));
+  for _ in 0..4 {
+    if remaining <= 1e-12 {
+      break;
+    }
+    let step = remaining.min(FRAC_PI_2);
+    let half = step * 0.5;
+    let mid = angle + direction * half;
+    let (s, c) = if mid.abs() == FRAC_PI_4 {
+      (FRAC_1_SQRT_2.copysign(mid), FRAC_1_SQRT_2)
+    } else {
+      mid.sin_cos()
+    };
+    let radial = kurbo::Vec2::new(c * radii.x, s * radii.y);
+    let tangent = kurbo::Vec2::new(-s * radii.x, c * radii.y) * direction;
+    // Use the exact diagonal for quarter turns. Direct sine avoids
+    // cancellation in the half-angle identity for short residual arcs.
+    let (sin, cos) = if step == FRAC_PI_2 {
+      (FRAC_1_SQRT_2, FRAC_1_SQRT_2)
+    } else if step > FRAC_PI_4 {
+      (((1.0 - step.cos()) * 0.5).sqrt(), half.cos())
+    } else {
+      half.sin_cos()
+    };
+    let center = current - (radial * cos - tangent * sin);
+    let along = (4.0 - cos) / 3.0;
+    let across = (3.0 - cos) * sin / (3.0 * cos + 3.0);
+    let first = float(center + (radial * along - tangent * across));
+    let second = float(center + (radial * along + tangent * across));
+    current = float(center + (radial * cos + tangent * sin));
+    path.curve_to(transform * first, transform * second, transform * current);
+    angle += direction * FRAC_PI_2;
+    remaining -= step;
+  }
+  Some(current)
+}
+
 fn drawingml_arc(
   start: (f64, f64),
   radius_x: f64,

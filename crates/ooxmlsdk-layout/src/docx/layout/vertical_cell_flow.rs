@@ -4,8 +4,29 @@
 //! width belongs to the physical height; vAlign places the resulting block
 //! across the physical width, including negative slack for overflowing text.
 
-use super::{FrameBounds, TableCellVerticalAlignment};
+use super::{
+  FrameBounds, TableCellVerticalAlignment, WORD_FIXED_OUTPUT_REFERENCE_UNITS_PER_POINT, units,
+};
 use crate::docx::CellMargins;
+
+/// Word AutoFit projects each rotated paragraph onto the twip grid
+/// independently. The intermediate 1/4096pt coordinate can land just
+/// above a whole twip even for an authored fixed line.
+pub(super) fn paragraph_width(height_pt: f32) -> f32 {
+  let scale = WORD_FIXED_OUTPUT_REFERENCE_UNITS_PER_POINT;
+  let reference = (f64::from(height_pt) * scale).round();
+  (reference * f64::from(units::TWIPS_PER_POINT) / scale).ceil() as f32 / units::TWIPS_PER_POINT
+}
+
+/// Native AutoFit reserves six twips once per rotated text cell, after
+/// summing the paragraphs and before adding margins and grid halves.
+pub(super) fn text_width(total_pt: f32) -> f32 {
+  if total_pt > 0.0 {
+    ((total_pt * units::TWIPS_PER_POINT).round() + 6.0) / units::TWIPS_PER_POINT
+  } else {
+    0.0
+  }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct VerticalCellFlow {
@@ -75,6 +96,23 @@ impl VerticalCellFlow {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn autofit_projects_the_reference_coordinate_before_summing_paragraphs() {
+    // Word modes 12 and 15, three independent lines and no cell margins.
+    for (height, width) in [
+      (18.0, 54.3),
+      (18.05, 54.6),
+      (18.10, 54.75),
+      (18.15, 54.75),
+      (18.20, 54.9),
+      (18.25, 55.05),
+      (18.30, 55.35),
+    ] {
+      let measured = text_width(3.0 * paragraph_width(height));
+      assert!((measured - width).abs() < 0.0001, "{height}");
+    }
+  }
 
   #[test]
   fn rotated_cell_uses_opposite_corners_and_preserves_overflow_alignment() {

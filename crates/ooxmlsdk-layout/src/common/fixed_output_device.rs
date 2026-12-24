@@ -50,12 +50,14 @@ pub(crate) fn excel_control_runs<'a, T: Copy + Default + 'a>(
   }
 }
 
+const A4_REFERENCE: ([i32; 2], [i32; 2]) = ([4961, 7016], [210, 297]);
+
 // Reference DC sizes from the configured Office printer, in portrait order.
 pub(super) const STANDARD_REFERENCES: [([i32; 2], [i32; 2]); 7] = [
   ([5100, 6600], [216, 279]),
   ([5100, 8400], [216, 356]),
   ([7016, 9921], [297, 420]),
-  ([4961, 7016], [210, 297]),
+  A4_REFERENCE,
   ([3496, 4961], [148, 210]),
   ([2480, 3496], [105, 148]),
   ([4299, 6071], [182, 257]),
@@ -94,10 +96,13 @@ fn output_dots_to_paint_points(dots: f64) -> f32 {
 }
 
 impl Axis {
+  fn frame(viewport_dots: i32, reference_dots: i32, reference_mm: i32) -> f32 {
+    ((f64::from(viewport_dots) - 1.0) * 100.0 * f64::from(reference_mm) / f64::from(reference_dots))
+      .round() as f32
+  }
+
   fn new(viewport_dots: i32, reference_dots: i32, reference_mm: i32) -> Self {
-    let frame = ((f64::from(viewport_dots) - 1.0) * 100.0 * f64::from(reference_mm)
-      / f64::from(reference_dots))
-    .round() as f32;
+    let frame = Self::frame(viewport_dots, reference_dots, reference_mm);
     // Preserve Windows' separate FLOAT divisions and multiplication. Computing
     // the equivalent ratio in f64 changes the A4 vertical matrix by two ULPs,
     // and changes an observed 31-output-dot border into a 30-dot border.
@@ -181,7 +186,18 @@ impl PageCoordinates {
     viewport
       .iter()
       .all(|&dots| (2..=i32::MAX / 5).contains(&dots))
-      .then(|| Self::from_reference(viewport, [4961, 7016], [210, 297]))
+      .then(|| Self::from_reference(viewport, A4_REFERENCE.0, A4_REFERENCE.1))
+  }
+
+  /// Recover the physical size from the EMF frame in hundredths of a
+  /// millimeter. The exclusive frame leaves one device sample to restore.
+  pub(crate) fn a4_recorded_extent(size: [f32; 2]) -> [f32; 2] {
+    let (dots, mm) = A4_REFERENCE;
+    std::array::from_fn(|i| {
+      let viewport = (f64::from(size[i]) * SOURCE_DPI / 72.0).round() as i32;
+      let frame = Axis::frame(viewport, dots[i], mm[i]);
+      (frame * dots[i] as f32 / (100 * mm[i]) as f32 + 1.0) * (72.0 / SOURCE_DPI) as f32
+    })
   }
 
   pub fn for_standard_size(width_pt: f32, height_pt: f32) -> Option<Self> {

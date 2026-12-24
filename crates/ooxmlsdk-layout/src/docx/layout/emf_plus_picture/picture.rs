@@ -1,7 +1,7 @@
 use super::*;
 use emfsdk::emfplus::{EmfPlusBitmapDataType, EmfPlusDrawImagePointsData, EmfPlusImageData};
 
-/// A printer DC can place a complete display-device EMF+ using three
+/// A presentation can place a complete display-device EMF+ using three
 /// destination corners. The embedded display owns its own pixel units.
 pub(super) fn draw(scene: &mut Scene, d: &EmfPlusDrawImagePointsData) -> Option<()> {
   if d.apply_effect || d.src_unit_kind()? != EmfPlusUnitType::Pixel {
@@ -60,13 +60,13 @@ pub(super) fn draw(scene: &mut Scene, d: &EmfPlusDrawImagePointsData) -> Option<
         (crop != common::ImageCrop::default()).then_some(crop),
       );
     }
-    EmfPlusImageData::Metafile(child) if scene.printer => child,
+    EmfPlusImageData::Metafile(child) if scene.allow_metafile => child,
     _ => return None,
   };
   if let Some(mask) = emfsdk::render::extract_word_emf_rop_mask(&child.metafile_data, source) {
     return push_bitmap(scene, matrix, source, mask, "image/png", None);
   }
-  let nested = replay(&child.metafile_data, false)?;
+  let nested = replay(&child.metafile_data, Presentation::Embedded)?;
   let origin = (
     nested.frame.x0 + f64::from(source.x),
     nested.frame.y0 + f64::from(source.y),

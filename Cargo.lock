@@ -409,6 +409,7 @@ dependencies = [
  "encoding_rs",
  "fontique",
  "image",
+ "png",
  "skrifa 0.50.0",
  "thiserror",
  "tiny-skia-path",

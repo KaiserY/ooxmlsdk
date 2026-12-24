@@ -1674,6 +1674,18 @@ pub(super) fn shape_blip_tile(fill: &a::BlipFill) -> Option<Box<a::Tile>> {
   }
 }
 
+pub(super) fn drawingml_fill_insets(rect: &a::FillRectangle) -> ImageCrop {
+  let offset = |value: Option<ooxmlsdk::simple_type::DrawingmlPercentageValue>| {
+    value.map_or(0.0, |value| value.as_ratio() as f32)
+  };
+  ImageCrop {
+    left: offset(rect.left),
+    top: offset(rect.top),
+    right: offset(rect.right),
+    bottom: offset(rect.bottom),
+  }
+}
+
 pub(super) fn drawingml_blip_crop(blip_fill: &a::BlipFill) -> ImageCrop {
   let source = blip_fill.source_rectangle.as_ref();
   ImageCrop {

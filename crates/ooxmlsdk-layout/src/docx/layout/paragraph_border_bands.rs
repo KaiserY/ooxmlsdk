@@ -277,7 +277,9 @@ pub(super) fn paint_frame(
     // The horizontal brush owns unequal corners. Measure the same frame
     // as a solid brush, then apply the pattern across the leading corner
     // and start a new segment at the trailing side.
-    if borders.left.is_none() && borders.right.is_none() {
+    // A paragraph with no side rails still uses this printer brush.
+    // Picture and page frames retain their independent edge painters.
+    if reference != Reference::Paragraph && borders.left.is_none() && borders.right.is_none() {
       return false;
     }
     for index in [0, 2] {
@@ -317,10 +319,16 @@ pub(super) fn paint_frame(
     return false;
   }
   for (index, source) in sources.into_iter().enumerate() {
-    let Some(side) = Bands::from_border(source, matches!(index, 1 | 2), ordinary) else {
+    let Some(mut side) = Bands::from_border(source, matches!(index, 1 | 2), ordinary) else {
       // Other border families keep the existing styled-line painter.
       return false;
     };
+    if reference == Reference::Page
+      && ordinary
+      && let Some(border) = source.filter(|b| b.compound)
+    {
+      side.colors = page_border_bands::compound_colors(border.color).map(Some);
+    }
     bands[index] = side;
   }
   let Some(device) =
@@ -439,6 +447,16 @@ pub(super) fn paint_frame(
     );
   }
   true
+}
+
+// A shared rule starts at the logical edge including paragraph spacing
+// and the upper BRC distance. Its far edge adds the individually truncated
+// printer bands. The following paragraph must resume at that same dot.
+pub(super) fn separator_extent(border: BorderStyle) -> Option<i64> {
+  if border.shadow {
+    return None;
+  }
+  Some(Bands::from_border(Some(border), true, true)?.extent())
 }
 
 pub(super) fn shading_rectangle(
@@ -650,6 +668,38 @@ mod tests {
   }
 
   #[test]
+  fn patterned_page_frame_fills_only_the_page_gap() {
+    let borders = ParagraphBordersModel {
+      top: Some(border(w::BorderValues::Dotted, 12)),
+      right: Some(border(w::BorderValues::Double, 12)),
+      ..Default::default()
+    };
+    let white = ShadingPaint::Solid(RgbColor {
+      r: 255,
+      g: 255,
+      b: 255,
+    });
+    for reference in [Reference::Page, Reference::Paragraph, Reference::Picture] {
+      let mut page = empty_page(
+        PageSetup {
+          width_pt: 612.,
+          height_pt: 792.,
+          ..Default::default()
+        },
+        0,
+      );
+      assert!(paint_frame(
+        &mut page,
+        (36., 36., 576., 756.),
+        borders,
+        reference
+      ));
+      let gaps = page.items.iter().filter(|item| matches!(item, PageItem::Fill(fill) if fill.paint == white && fill.height_pt>700. && (fill.width_pt-1.44).abs()<0.01)).count();
+      assert_eq!(gaps, usize::from(reference == Reference::Page));
+    }
+  }
+
+  #[test]
   fn paragraph_double_shadow_is_a_complete_black_brush_outside_colored_rails() {
     let mut border = border(w::BorderValues::Double, 6);
     border.shadow = true;
@@ -822,6 +872,38 @@ mod tests {
   }
 
   #[test]
+  fn horizontal_only_paragraph_pattern_uses_the_same_printer_band() {
+    let mut page = empty_page(
+      PageSetup {
+        width_pt: 612.1,
+        height_pt: 792.1,
+        ..Default::default()
+      },
+      0,
+    );
+    let rule = border(w::BorderValues::Dotted, 4);
+    assert!(paint(
+      &mut page,
+      (56.7, 256.36, 555.4, 270.58),
+      ParagraphBordersModel {
+        top: Some(rule),
+        bottom: Some(rule),
+        ..Default::default()
+      }
+    ));
+    assert_eq!(page.items.len(), 2);
+    for item in &page.items {
+      let PageItem::Line(line) = item else {
+        panic!("dotted line")
+      };
+      assert_eq!(line.dash_pattern, BorderDashPattern::Dotted);
+      assert!((line.width_pt - 0.48).abs() < 0.001);
+      assert!((line.x1_pt - 55.2).abs() < 0.001, "{line:?}");
+      assert!((line.x2_pt - 556.92).abs() < 0.001, "{line:?}");
+    }
+  }
+
+  #[test]
   fn unequal_paragraph_joins_belong_to_horizontal_band_and_other_families_fall_back() {
     let mut page = empty_page(
       PageSetup {
@@ -864,7 +946,7 @@ mod tests {
       &mut page,
       (72.0, 79.0, 540.0, 95.0),
       ParagraphBordersModel {
-        top: Some(border(w::BorderValues::Dotted, 24)),
+        top: Some(border(w::BorderValues::Wave, 24)),
         ..Default::default()
       }
     ));

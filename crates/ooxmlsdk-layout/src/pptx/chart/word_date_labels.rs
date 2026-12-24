@@ -5,6 +5,7 @@ pub(super) struct WordDateLabels {
   pub ticks: Vec<ChartCategoryTick>,
   pub increment_budget: usize,
   pub paint_labels: bool,
+  pub value_gap: f32,
   pub plot_left: f32,
   pub plot_right: f32,
   pub plot_bottom: f32,
@@ -25,6 +26,16 @@ pub(super) fn presentation_plot_top(
   title_band: f32,
 ) -> f32 {
   frame.y_pt + (5.0 * device + value_line * 0.5).max(11.0 * device) + title_band
+}
+
+pub(super) fn next_to_axis(chart: &ClusteredColumnChart<'_>) -> bool {
+  chart.date_axis.is_some_and(|axis| {
+    axis
+      .tick_label_position
+      .as_ref()
+      .and_then(|p| p.val)
+      .is_none_or(|p| p == c::TickLabelPositionValues::NextTo)
+  })
 }
 
 pub(super) fn layout(
@@ -122,7 +133,9 @@ pub(super) fn layout(
   } else {
     word_chart_natural_line_height
   };
-  let value_line = line_height(metrics.vertical_metrics_for_text("0", &style.value_label));
+  let value_style = chart_layout_text(&style.value_label, presentation);
+  let value_vertical = metrics.vertical_metrics_for_text("0", value_style.as_ref());
+  let value_line = line_height(value_vertical);
   let plot_top = if presentation {
     measured_plot_top.unwrap_or_else(|| {
       presentation_plot_top(
@@ -135,7 +148,12 @@ pub(super) fn layout(
   } else {
     plot_top
   };
-  let plot_left = frame.x_pt + 6.5 * device + maximum_value_width + value_line * 0.76;
+  let value_gap = if presentation {
+    value_line * 0.5 + powerpoint_major_tick_length(value_vertical)
+  } else {
+    value_line * 0.76
+  };
+  let plot_left = frame.x_pt + 6.5 * device + maximum_value_width + value_gap;
   let plot_right = frame.x_pt + frame.width_pt - 11.0 * device;
   let legend_band = if chart.legend_position == Some(ChartLegendPosition::Bottom) {
     let slot =
@@ -149,14 +167,17 @@ pub(super) fn layout(
   if initial_height <= 0.0 || available_width <= 0.0 {
     return None;
   }
-  let natural_line = line_height(metrics.vertical_metrics_for_text("0", label_style));
+  // Measure the complete band at the authored size. Rounding the em to a
+  // printer dot here moves both the plot edge and the rotation center.
+  let design = chart_layout_text(label_style, presentation);
+  let label_style = design.as_ref();
+  let vertical = metrics.vertical_metrics_for_text("0", label_style);
+  let natural_line = line_height(vertical);
   let (admission_width, admission_line) = if presentation {
-    // PowerPoint tries the first formatted date at the authored size. The
-    // visible band still uses the widest admitted label at the output size.
-    let layout_style = chart_layout_text(label_style, true);
+    // Test the first date for admission, then fit the widest visible label.
     (
-      word_chart_tick_label_width(&ticks[0].text, layout_style.as_ref(), metrics),
-      line_height(metrics.vertical_metrics_for_text("0", layout_style.as_ref())),
+      word_chart_tick_label_width(&ticks[0].text, label_style, metrics),
+      natural_line,
     )
   } else {
     let maximum_width = ticks
@@ -241,10 +262,12 @@ pub(super) fn layout(
     .as_ref()
     .and_then(|v| v.val)
     .unwrap_or(100);
-  let label_gap = if paint_labels {
-    natural_line * (0.27 + offset as f32 / 400.0)
-  } else {
+  let label_gap = if !paint_labels {
     0.0
+  } else if presentation {
+    powerpoint_rotated_label_gap(vertical, natural_line, offset as f32 / 100.0)
+  } else {
+    natural_line * (0.27 + offset as f32 / 400.0)
   };
   let mut lines = ticks
     .iter()
@@ -308,6 +331,24 @@ pub(super) fn layout(
     .fold(0.0_f32, f32::max);
   let (sin, cos) = rotation.to_radians().sin_cos();
   let band_height = maximum_width * sin.abs() + natural_line * cos.abs() + label_gap;
+  let bottom = frame.y_pt + frame.height_pt - legend_band;
+  let mut plot_bottom = bottom - 6.5 * device - band_height;
+  if presentation && next_to_axis(chart) {
+    // A crossing inside the plot can already accommodate part or all of
+    // the date labels. Keep the outer half of the last value label clear.
+    let reserve = (6.0 * device).max(value_line * 0.5);
+    let edge = bottom - 5.0 * device - reserve;
+    let crossing = word_category_axis_crossing_value(chart.value_axis, scale);
+    // Solve for the plot height at which the crossing reaches the caption
+    // band. The value label reserve contributes only below the crossing.
+    let fraction = value_y(crossing, scale, 0.0, 1.0);
+    plot_bottom = if fraction > f32::EPSILON {
+      let height = (plot_bottom - plot_top + reserve * (1.0 - fraction)) / fraction;
+      (plot_top + height).min(edge)
+    } else {
+      edge
+    };
+  }
   Some(WordDateLabels {
     body: HorizontalCategoryLabels {
       lines,
@@ -323,6 +364,7 @@ pub(super) fn layout(
     plot_left,
     plot_right,
     plot_top,
-    plot_bottom: frame.y_pt + frame.height_pt - 6.5 * device - legend_band - band_height,
+    plot_bottom,
+    value_gap,
   })
 }

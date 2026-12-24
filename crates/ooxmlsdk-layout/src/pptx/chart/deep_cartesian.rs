@@ -42,6 +42,16 @@ pub(super) fn side_caption_inset(width: f32, line: f32, device: f32) -> f32 {
   6.5 * device + width + 0.5 * line
 }
 
+// Before reserving room for the tick captions.
+fn initial_plot(frame: ChartFrame, device: f32, legend: f32, title: f32) -> PlotRect {
+  PlotRect {
+    left: 0.0,
+    top: 0.0,
+    width: (frame.width_pt - 22.0 * device - legend).max(device),
+    height: (frame.height_pt - 22.0 * device - title).max(device),
+  }
+}
+
 pub(super) fn value_budget(
   frame: ChartFrame,
   chart: &ClusteredColumnChart<'_>,
@@ -63,28 +73,41 @@ pub(super) fn value_budget(
     0.0
   };
   let title = word_scatter_title_band(chart, style, metrics);
-  let plot = PlotRect {
-    left: 0.0,
-    top: 0.0,
-    width: (frame.width_pt - 22.0 * device - legend).max(device),
-    height: (frame.height_pt - 22.0 * device - title).max(device),
-  };
-  let camera = Chart3DProjection::perspective_grid(
+  let plot = initial_plot(frame, device, legend, title);
+  let line =
+    word_chart_natural_line_height(metrics.vertical_metrics_for_text("0", &style.value_label));
+  projected_value_budget(
     chart.view_3d.unwrap(),
     plot,
-    plot.height / plot.width,
     model(chart, categories),
-  );
-  maximum_natural_line_increment_count(
-    camera.vertical_axis_length(plot, false),
-    word_chart_natural_line_height(metrics.vertical_metrics_for_text("0", &style.value_label)),
+    device,
+    line,
   )
+}
+
+fn projected_value_budget(
+  view: Chart3DView,
+  plot: PlotRect,
+  model: (f32, f32),
+  device: f32,
+  line: f32,
+) -> usize {
+  // Auto-height is established inside the five-point chart margin.
+  // The first tick budget uses that aspect after reserving another
+  // six points per side. Count vertical caption space, not diagonal
+  // distance along the perspective edge.
+  let aspect = (plot.height + 12.0 * device) / (plot.width + 12.0 * device);
+  let camera = Chart3DProjection::perspective_grid(view, plot, aspect, model);
+  let (x, depth) = camera.vertical_edge_for_visual_side(plot, false);
+  let y = [plot.top, plot.top + plot.height].map(|y| camera.project(x, y, depth).1);
+  maximum_natural_line_increment_count((y[1] - y[0]).abs(), line)
 }
 
 pub(super) struct Layout {
   pub plot: PlotRect,
   pub category: Option<HorizontalCategoryLabels>,
   pub series: SeriesAxisLayout,
+  pub category_on_side: bool,
 }
 
 pub(super) fn layout(
@@ -122,7 +145,26 @@ pub(super) fn layout(
   } else {
     11.0 * device
   };
-  let right = if cartesian_3d_series_axis_labels_visible(chart) {
+  let reserve = if chart.legend_position.is_some() && !chart.legend_overlay {
+    legend_width + 6.0 * device
+  } else {
+    0.0
+  };
+  let title = word_scatter_title_band(chart, style, metrics);
+  let initial = initial_plot(frame, device, reserve, title);
+  let camera = Chart3DProjection::perspective_grid(
+    chart.view_3d.unwrap(),
+    initial,
+    initial.height / initial.width,
+    model(chart, categories),
+  );
+  let category_edge =
+    [0.0, camera.input.width].map(|x| camera.project(x, camera.input.height, 0.0));
+  let category_on_side =
+    excel_3d::Dock::for_projection(category_edge, camera) != excel_3d::Dock::Bottom;
+  let edge = [0.0, 1.0].map(|z| camera.project(camera.input.width, camera.input.height, z));
+  let side = excel_3d::Dock::for_projection(edge, camera) != excel_3d::Dock::Bottom;
+  let right = if side && cartesian_3d_series_axis_labels_visible(chart) {
     let width = chart
       .series
       .iter()
@@ -132,12 +174,7 @@ pub(super) fn layout(
   } else {
     11.0 * device
   };
-  let reserve = if chart.legend_position.is_some() && !chart.legend_overlay {
-    legend_width + 6.0 * device
-  } else {
-    0.0
-  };
-  let top = endpoint + word_scatter_title_band(chart, style, metrics);
+  let top = endpoint + title;
   let mut plot = PlotRect {
     left: frame.x_pt + left,
     top: frame.y_pt + top,
@@ -171,6 +208,31 @@ pub(super) fn layout(
       let line = word_chart_natural_line_height(
         metrics.vertical_metrics_for_text("0", &style.category_label),
       );
+      if category_on_side {
+        let width = chart
+          .categories
+          .iter()
+          .map(|text| word_chart_tick_label_width(text, &style.category_label, metrics))
+          .fold(0.0_f32, f32::max);
+        let band = (11.0 * device + width + 0.5 * line).max(left);
+        plot.left = frame.x_pt + band;
+        plot.width = (frame.width_pt - band - right - reserve).max(device);
+        let bottom = if side || !cartesian_3d_series_axis_labels_visible(chart) {
+          endpoint
+        } else {
+          6.5 * device + natural_line * 1.5
+        };
+        plot.height = (frame.height_pt - top - bottom).max(device);
+        return word_horizontal_category_label_layout_with_padding(
+          axis,
+          &chart.categories,
+          width + padding,
+          Some(padding),
+          Some(0.0),
+          &style.category_label,
+          metrics,
+        );
+      }
       let rotation = projected_category_label_rotation(
         axis,
         &chart.categories,
@@ -195,11 +257,51 @@ pub(super) fn layout(
   Layout {
     plot,
     category,
+    category_on_side,
     series: SeriesAxisLayout {
-      side: true,
+      side,
       side_on_left: false,
       natural_line,
       label_rhythm: None,
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn perspective_value_ticks_use_the_vertical_span_after_insets() {
+    // With two series and four categories, PowerPoint switches from
+    // five whole steps to nine half steps at each of these boundaries.
+    let model = slot_model(2, 4, 4);
+    for (width, height, pitch, budget) in [
+      (648., 356.375, 7., 9),
+      (648., 356.375, 8., 8),
+      (528., 362., 10., 8),
+      (528., 363., 10., 9),
+      (648., 371., 15., 8),
+      (648., 372., 15., 9),
+    ] {
+      let frame = ChartFrame {
+        x_pt: 0.,
+        y_pt: 0.,
+        width_pt: width,
+        height_pt: height,
+      };
+      let plot = initial_plot(frame, 1., 70.9775, 0.);
+      let view = Chart3DView {
+        rotate_x_deg: pitch,
+        rotate_y_deg: 0.,
+        right_angle_axes: false,
+        perspective_half_degrees: 30.,
+        ..Default::default()
+      };
+      assert_eq!(
+        projected_value_budget(view, plot, model, 1., 21.975),
+        budget
+      );
+    }
   }
 }

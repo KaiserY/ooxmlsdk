@@ -4,6 +4,7 @@ use image::{GrayImage, Rgba, RgbaImage};
 use kurbo::{BezPath, PathEl, Shape as KurboShape, flatten};
 
 mod backdrop;
+mod bevel_sweep;
 #[cfg(test)]
 mod contour;
 mod contour_mesh;
@@ -18,7 +19,8 @@ mod winding;
 mod wireframe;
 pub(crate) use backdrop::{BackdropTexturePlan, ProjectedBackdrop};
 pub(crate) use material_texture::{
-  TextMaterialTexture, TextMaterialTexturePlan, TextSurfaceRealizationPlan, material_texture_extent,
+  TextMaterialTexture, TextMaterialTexturePlan, TextSurfaceRealizationPlan,
+  material_texture_extent, projected_texture_size,
 };
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk_render::{
@@ -534,6 +536,15 @@ impl Static3dTextGeometry {
             continue;
           };
           let current = kurbo::Point::new(f64::from(current_x), f64::from(current_y));
+          // The physical mesh discards lines within the projected
+          // flattening tolerance of the last retained vertex. A tiny
+          // crossbar otherwise grows into a new face as a concave
+          // corner recedes. Preserve the original path for coverage.
+          if physical_flatness.is_some_and(|(tolerance, _)| {
+            point.distance(current) <= tolerance + f64::from(CONTOUR_POINT_EPSILON_PX)
+          }) {
+            continue;
+          }
           let tangent = text_3d_source_tangent(&[point - current]);
           begin_text_3d_source_segment(
             &mut longitudinal_contour_joins,
@@ -928,6 +939,9 @@ impl Static3dTextGeometryPaths {
   }
 }
 
+// Mesh coordinates have already passed through the page transform in f32.
+const CONTOUR_POINT_EPSILON_PX: f32 = 1.0e-4;
+
 fn push_text_3d_contour_point(
   points: &mut Vec<(f32, f32)>,
   incoming_curve_edges: &mut Vec<bool>,
@@ -936,10 +950,9 @@ fn push_text_3d_contour_point(
   incoming_curve: bool,
 ) {
   let point = (point.x as f32, point.y as f32);
-  if points
-    .last()
-    .is_none_or(|previous| (previous.0 - point.0).hypot(previous.1 - point.1) > 1.0e-4)
-  {
+  if points.last().is_none_or(|previous| {
+    (previous.0 - point.0).hypot(previous.1 - point.1) > CONTOUR_POINT_EPSILON_PX
+  }) {
     points.push(point);
     incoming_curve_edges.push(incoming_curve);
     longitudinal_contour_joins.push(false);
@@ -1014,7 +1027,7 @@ fn finish_text_3d_contour(
       f64::from(points[0].0 - points[last].0),
       f64::from(points[0].1 - points[last].1),
     );
-    let explicitly_closed = closure.0.hypot(closure.1) <= 1.0e-4;
+    let explicitly_closed = closure.0.hypot(closure.1) <= f64::from(CONTOUR_POINT_EPSILON_PX);
     if explicitly_closed {
       if let (Some(incoming), Some(outgoing)) =
         (*previous_source_end_tangent, *first_source_start_tangent)
@@ -1159,8 +1172,22 @@ enum Text3dNormalJoinPolicy {
   /// A swept bevel retains authored segment ownership so a line/curve corner
   /// does not accidentally become part of the curve's smooth normal field.
   SourceCurves,
+  /// Textured solids share vertex indices at glyph turns below
+  /// 30 degrees, including the ends of straight edges.
+  TexturedGlyph,
   /// GFX gives PowerPoint glyph mesh joins above 30 degrees separate normals.
-  PowerPointCurves,
+  PackedCurves,
+}
+
+fn contour_outward((x0, y0): (f32, f32), (x1, y1): (f32, f32), solid_on_right: bool) -> [f32; 2] {
+  let dx = x1 - x0;
+  let dy = y1 - y0;
+  let length = dx.hypot(dy).max(f32::EPSILON);
+  if solid_on_right {
+    [dy / length, -dx / length]
+  } else {
+    [-dy / length, dx / length]
+  }
 }
 
 fn text_3d_contour_edge_normals(
@@ -1173,20 +1200,14 @@ fn text_3d_contour_edge_normals(
   let edge_normals = points
     .iter()
     .zip(points.iter().cycle().skip(1))
-    .map(|(&(from_x, from_y), &(to_x, to_y))| {
-      let edge_x = to_x - from_x;
-      let edge_y = to_y - from_y;
-      let length = edge_x.hypot(edge_y).max(f32::EPSILON);
-      if solid_on_right {
-        [edge_y / length, -edge_x / length]
-      } else {
-        [-edge_y / length, edge_x / length]
-      }
-    })
+    .map(|(&from, &to)| contour_outward(from, to, solid_on_right))
     .collect::<Vec<_>>();
   let mut starts = edge_normals.clone();
   let mut ends = edge_normals.clone();
-  let smooth_cosine = if join_policy == Text3dNormalJoinPolicy::PowerPointCurves {
+  let smooth_cosine = if matches!(
+    join_policy,
+    Text3dNormalJoinPolicy::PackedCurves | Text3dNormalJoinPolicy::TexturedGlyph
+  ) {
     0.866_025_4 // cos(30 degrees)
   } else {
     0.5
@@ -1196,14 +1217,23 @@ fn text_3d_contour_edge_normals(
     let next = (index + 1) % edge_normals.len();
     let incoming = edge_normals[previous];
     let outgoing = edge_normals[index];
-    if (join_policy == Text3dNormalJoinPolicy::ExtrusionSurfaces
-      || incoming_curve_edges[index] && incoming_curve_edges[next])
+    if (matches!(
+      join_policy,
+      Text3dNormalJoinPolicy::ExtrusionSurfaces | Text3dNormalJoinPolicy::TexturedGlyph
+    ) || incoming_curve_edges[index] && incoming_curve_edges[next])
       && incoming[0] * outgoing[0] + incoming[1] * outgoing[1] > smooth_cosine
     {
-      let mut average = [incoming[0] + outgoing[0], incoming[1] + outgoing[1]];
-      let length = average[0].hypot(average[1]).max(f32::EPSILON);
-      average[0] /= length;
-      average[1] /= length;
+      // Word forms the perpendicular to the chord between the two
+      // neighbors. Normalizing each segment first would give a short curve
+      // segment as much influence as the long straight edge beside it.
+      let average = if join_policy == Text3dNormalJoinPolicy::TexturedGlyph {
+        contour_outward(points[previous], points[next], solid_on_right)
+      } else {
+        let x = incoming[0] + outgoing[0];
+        let y = incoming[1] + outgoing[1];
+        let length = x.hypot(y).max(f32::EPSILON);
+        [x / length, y / length]
+      };
       if join_policy != Text3dNormalJoinPolicy::ExtrusionSurfaces || incoming_curve_edges[index] {
         ends[previous] = average;
       }
@@ -2265,12 +2295,16 @@ pub(crate) enum Static3dGeometryLighting {
   WordShape,
   PowerPointShape,
   Text,
+  WordReferenceText,
   PowerPointText,
 }
 
 impl Static3dGeometryLighting {
   fn is_text(self) -> bool {
-    matches!(self, Self::Text | Self::PowerPointText)
+    matches!(
+      self,
+      Self::Text | Self::WordReferenceText | Self::PowerPointText
+    )
   }
 
   fn powerpoint_text_uses_native_bevel_axes(self, preset: Option<a::BevelPresetValues>) -> bool {
@@ -2285,6 +2319,9 @@ impl Static3dGeometryLighting {
 
   fn uses_native_bevel_axes(self, preset: Option<a::BevelPresetValues>) -> bool {
     self.powerpoint_text_uses_native_bevel_axes(preset)
+      // Angle has equal axes. Its straight profile has a constant normal,
+      // but the inner and outer vertices need distinct texture coordinates.
+      || (self == Self::PowerPointShape && preset == Some(a::BevelPresetValues::Angle))
       || (self.uses_shape_material_texture() && word_shape_bevel_has_native_axes(preset))
   }
 
@@ -2321,10 +2358,7 @@ impl Static3dGeometryLighting {
         highlight,
       )
     } else {
-      (
-        diffuse,
-        word_shape_surface_specular(incident, material, color),
-      )
+      (diffuse, shape_surface_specular(incident, material, color))
     }
   }
 }
@@ -2587,6 +2621,9 @@ fn render_frontal_rectangle(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Static3dTextOutput<'a> {
   Color,
+  /// The physical mesh is the complete printer image. No separate
+  /// source-plane image or coverage mask is consumed.
+  WordReference,
   /// A presentation text body resolves its physical mesh on the final eight-sample grid.
   MultisampleColor(Option<&'a PictureTileGrid>),
   /// Only alpha is consumed. An unprojected solid can resolve the independent
@@ -2719,10 +2756,10 @@ fn apply_static_3d_text_with_outline_material_impl(
       front_outline_material_inset_px: geometry.front_outline_material_inset_px,
       front_fill_has_authored_transparency: geometry.front_fill_has_authored_transparency,
       front_outline_has_authored_transparency: geometry.front_outline_has_authored_transparency,
-      lighting: if matches!(output, Static3dTextOutput::MultisampleColor(_)) {
-        Static3dGeometryLighting::PowerPointText
-      } else {
-        Static3dGeometryLighting::Text
+      lighting: match output {
+        Static3dTextOutput::MultisampleColor(_) => Static3dGeometryLighting::PowerPointText,
+        Static3dTextOutput::WordReference => Static3dGeometryLighting::WordReferenceText,
+        _ => Static3dGeometryLighting::Text,
       },
       shape_rasterization: match output {
         Static3dTextOutput::MultisampleColor(Some(tiles)) => {
@@ -2888,6 +2925,8 @@ fn apply_static_3d_impl(
     model_surface,
   } = options;
   let powerpoint_text = geometry_lighting == Static3dGeometryLighting::PowerPointText;
+  let textured_text =
+    geometry_lighting.is_text() && geometry_input.surface_material_texture.is_some();
   let material = geometry_lighting.surface_material(shape);
   // In a PowerPoint legacy matte text solid the face keeps its original
   // paint and the extrusion uses ordinary matte. A grazing side wall has
@@ -3223,7 +3262,9 @@ fn apply_static_3d_impl(
         pixels_per_point,
       );
       let options = ExtrusionEdgeOptions {
-        two_sided_extrusion,
+        // The opaque wall remains behind the filtered edge of the bevel.
+        // With a textured face its back side can show through partial alpha.
+        two_sided_extrusion: two_sided_extrusion || textured_text,
         source_boundary,
         bounds,
         model_surface,
@@ -3252,7 +3293,9 @@ fn apply_static_3d_impl(
         },
         wireframe,
         geometry_lighting,
-        packed_wall_colors: geometry_lighting.uses_shape_material_texture() || powerpoint_text,
+        packed_wall_colors: geometry_lighting.uses_shape_material_texture()
+          || powerpoint_text
+          || textured_text,
         texture_geometry: (geometry_lighting.uses_shape_material_texture()
           && shape
             .extrusion_color
@@ -3530,7 +3573,7 @@ fn apply_static_3d_impl(
           Some(_) => 2,
         });
       }
-      let mut solid = RgbaImage::new(image.width(), image.height());
+
       let surface_input = TextSolidSurfaceInput {
         planar_normal_z,
         planar_inset_px: if mesh_back_cap {
@@ -3547,31 +3590,6 @@ fn apply_static_3d_impl(
           .front_surface(scene, &front, material, options)
           .expect("physical text surface")
       };
-      let render = |destination: &mut RgbaImage, rasterization| {
-        composite_text_solid_surfaces(destination, &front_face, surface_input, rasterization);
-      };
-      match shape_rasterization {
-        Static3dShapeRasterization::SourceAntialias
-        | Static3dShapeRasterization::FrontalRectangle(_) => {
-          render(&mut solid, TextSurfaceRasterization::Source);
-        }
-        Static3dShapeRasterization::Multisample8
-        | Static3dShapeRasterization::Multisample8MaterialAlpha => {
-          render(&mut solid, TextSurfaceRasterization::MultisampleSource);
-        }
-        Static3dShapeRasterization::TiledPlane(grid) => {
-          render(&mut solid, TextSurfaceRasterization::TiledPlane(grid));
-        }
-        Static3dShapeRasterization::TiledMesh(grid) => {
-          for ([x, y], target) in grid.mesh_targets() {
-            // Each tile clips the same camera-projected triangles on its own
-            // lattice. Interpolating across tile boundaries moves the edges.
-            let mut tile = RgbaImage::new(target.width_px, target.height_px);
-            render(&mut tile, TextSurfaceRasterization::Final(target));
-            image::imageops::replace(&mut solid, &tile, i64::from(x), i64::from(y));
-          }
-        }
-      }
       if back_cap_culled && let Some(final_grid) = final_grid.as_mut() {
         // Source-plane AreaA8 contour coverage belongs to the working bitmap.
         // A separately requested physical target needs the contour's solid
@@ -3619,6 +3637,35 @@ fn apply_static_3d_impl(
           TextSurfaceRasterization::Final(final_grid.target),
         );
         *final_grid.image = Some(resolved);
+        if text_output == Static3dTextOutput::WordReference {
+          return;
+        }
+      }
+      let mut solid = RgbaImage::new(image.width(), image.height());
+      let render = |destination: &mut RgbaImage, rasterization| {
+        composite_text_solid_surfaces(destination, &front_face, surface_input, rasterization);
+      };
+      match shape_rasterization {
+        Static3dShapeRasterization::SourceAntialias
+        | Static3dShapeRasterization::FrontalRectangle(_) => {
+          render(&mut solid, TextSurfaceRasterization::Source);
+        }
+        Static3dShapeRasterization::Multisample8
+        | Static3dShapeRasterization::Multisample8MaterialAlpha => {
+          render(&mut solid, TextSurfaceRasterization::MultisampleSource);
+        }
+        Static3dShapeRasterization::TiledPlane(grid) => {
+          render(&mut solid, TextSurfaceRasterization::TiledPlane(grid));
+        }
+        Static3dShapeRasterization::TiledMesh(grid) => {
+          for ([x, y], target) in grid.mesh_targets() {
+            // Each tile clips the same camera-projected triangles on its own
+            // lattice. Interpolating across tile boundaries moves the edges.
+            let mut tile = RgbaImage::new(target.width_px, target.height_px);
+            render(&mut tile, TextSurfaceRasterization::Final(target));
+            image::imageops::replace(&mut solid, &tile, i64::from(x), i64::from(y));
+          }
+        }
       }
       let source_plane_coverage = (geometry_lighting.is_text()
         && !matches!(text_output, Static3dTextOutput::MultisampleColor(_))
@@ -5735,10 +5782,44 @@ fn shade_planar_surface(
   }
 }
 
+pub(crate) fn composite_projected_plane(
+  destination: &mut RgbaImage,
+  source: &RgbaImage,
+  projection: Static3dProjection,
+  model_surface: Static3dSurface,
+  pixels_per_point: f32,
+  grid: Option<&PictureTileGrid>,
+) {
+  if let Some(bounds) = alpha_bounds(source) {
+    composite_projected_image_at_grid(
+      destination,
+      source,
+      ProjectedImageOptions {
+        projection,
+        z: 0.0,
+        bounds,
+        model_surface,
+        pixels_per_point,
+        tint: None,
+      },
+      grid,
+    );
+  }
+}
+
 fn composite_projected_image(
   destination: &mut RgbaImage,
   source: &RgbaImage,
   options: ProjectedImageOptions,
+) {
+  composite_projected_image_at_grid(destination, source, options, None);
+}
+
+fn composite_projected_image_at_grid(
+  destination: &mut RgbaImage,
+  source: &RgbaImage,
+  options: ProjectedImageOptions,
+  grid: Option<&PictureTileGrid>,
 ) {
   let ProjectedImageOptions {
     projection,
@@ -5770,28 +5851,32 @@ fn composite_projected_image(
     map_homogeneous(matrix, paint_right, paint_top),
     map_homogeneous(matrix, paint_right, paint_bottom),
     map_homogeneous(matrix, paint_left, paint_bottom),
-  ];
+  ]
+  .map(|(x, y)| {
+    let point = (x + center_x, y + center_y);
+    grid.map_or(point, |grid| grid.surface_to_raster(point))
+  });
   let min_x = projected_corners
     .iter()
-    .map(|point| point.0 + center_x)
+    .map(|point| point.0)
     .fold(f32::INFINITY, f32::min)
     .floor() as i32
     - 1;
   let min_y = projected_corners
     .iter()
-    .map(|point| point.1 + center_y)
+    .map(|point| point.1)
     .fold(f32::INFINITY, f32::min)
     .floor() as i32
     - 1;
   let max_x = projected_corners
     .iter()
-    .map(|point| point.0 + center_x)
+    .map(|point| point.0)
     .fold(f32::NEG_INFINITY, f32::max)
     .ceil() as i32
     + 1;
   let max_y = projected_corners
     .iter()
-    .map(|point| point.1 + center_y)
+    .map(|point| point.1)
     .fold(f32::NEG_INFINITY, f32::max)
     .ceil() as i32
     + 1;
@@ -5803,11 +5888,9 @@ fn composite_projected_image(
   for target_y in min_y..=max_y {
     for target_x in min_x..=max_x {
       let sample_at = |offset_x: f32, offset_y: f32| {
-        let (source_local_x, source_local_y) = map_homogeneous(
-          inverse,
-          target_x as f32 + offset_x - center_x,
-          target_y as f32 + offset_y - center_y,
-        );
+        let point = (target_x as f32 + offset_x, target_y as f32 + offset_y);
+        let (x, y) = grid.map_or(point, |g| g.raster_to_surface(point));
+        let (source_local_x, source_local_y) = map_homogeneous(inverse, x - center_x, y - center_y);
         // The projection is expressed in geometric raster coordinates, where
         // integer values are pixel edges. `image` sampling uses integer pixel
         // indices, whose geometric centers are at index + 0.5.
@@ -7252,7 +7335,9 @@ fn text_extrusion_edge_triangles(
       &contour.incoming_curve_edges,
       geometry.solid_on_right,
       if geometry_lighting == Static3dGeometryLighting::PowerPointText {
-        Text3dNormalJoinPolicy::PowerPointCurves
+        Text3dNormalJoinPolicy::PackedCurves
+      } else if geometry_lighting.is_text() && packed_wall_colors {
+        Text3dNormalJoinPolicy::TexturedGlyph
       } else {
         Text3dNormalJoinPolicy::ExtrusionSurfaces
       },
@@ -8008,6 +8093,35 @@ fn pack_shape_light_attribute(value: f32, scale: f32) -> u8 {
   (value * scale).floor().clamp(0.0, 255.0) as u8
 }
 
+fn powerpoint_solid_lighting(
+  color: RgbColor,
+  diffuse: [f32; 3],
+  incident: [f32; 3],
+  material: Option<a::PresetMaterialTypeValues>,
+  white: f32,
+) -> [f32; 3] {
+  use a::PresetMaterialTypeValues::{LegacyMetal, Metal, SoftMetal};
+  // PowerPoint packs the diffuse material and its highlight separately.
+  // For solid metal faces, half the highlight enters each vertex color.
+  let source = [color.r, color.g, color.b];
+  let specular = shape_surface_specular(incident, material, source);
+  let metallic = matches!(material, Some(Metal | LegacyMetal | SoftMetal));
+  std::array::from_fn(|channel| {
+    // Positive Fresnel adds unmodulated white to the diffuse color before
+    // packing. Only the rest of the diffuse term multiplies the fill.
+    let mut lit_diffuse = f32::from(source[channel]) / 255.0 * (diffuse[channel] - white) + white;
+    let mut highlight = specular[channel];
+    if metallic {
+      highlight *= 0.5;
+      lit_diffuse += highlight;
+    }
+    let diffuse = u16::from(pack_shape_light_attribute(lit_diffuse, 128.0));
+    let specular = u16::from(pack_shape_light_attribute(highlight, 255.0));
+    let combined = 2 * diffuse + specular;
+    f32::from(combined) * (255.0 / 256.0)
+  })
+}
+
 fn word_shape_textured_channel(color: u8, diffuse: f32, specular: f32) -> u8 {
   shade_gouraud_channel_with_specular(
     color,
@@ -8019,7 +8133,7 @@ fn word_shape_textured_channel(color: u8, diffuse: f32, specular: f32) -> u8 {
 /// MS-OI29500 20.1.10.50 defines metallic specular colors separately from
 /// diffuse paint. Native WPS material buffers retain these table values,
 /// including Metal's overbright Brighten(Lerp(Shape, White, .2), 1.4).
-fn word_shape_surface_specular(
+pub(crate) fn shape_surface_specular(
   incident: [f32; 3],
   material: Option<a::PresetMaterialTypeValues>,
   color: [u8; 3],
@@ -8155,6 +8269,33 @@ struct TextBevelOptions<'a> {
   outline_has_authored_transparency: bool,
 }
 
+impl TextBevelOptions<'_> {
+  fn packed_text_mesh(self) -> bool {
+    self.geometry_lighting == Static3dGeometryLighting::PowerPointText
+      || self.geometry_lighting == Static3dGeometryLighting::WordReferenceText
+      || (self.geometry_lighting.is_text() && self.surface_material_texture.is_some())
+  }
+
+  fn profile_strips(self, geometry: &Static3dTextGeometry) -> (bool, Vec<TextBevelProfileStrip>) {
+    // A precomposited text texture carries the pen boundary in its texels.
+    // Splitting the flattened bevel there again inserts additional vertices,
+    // changing both the physical profile and interpolated lighting.
+    let inset = self
+      .outline_material_inset_px
+      .filter(|_| self.surface_material_texture.is_none())
+      .or(geometry.bevel_pen_radius_px);
+    text_bevel_profile_strips(
+      self.normal_width,
+      self.height,
+      self.preset,
+      self.geometry_lighting,
+      inset,
+      self.outline_coverage.map(|_| 1.0),
+      geometry.bevel_profile_tolerance_px,
+    )
+  }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TextSurfaceVertex {
   point: (f32, f32),
@@ -8217,6 +8358,7 @@ enum TextSurfaceMaterialSource {
 
 #[derive(Clone, Copy)]
 struct TextSurfaceMaterialImages<'a> {
+  associated_lighting: bool,
   combined: &'a RgbaImage,
   surface_material_texture: Option<&'a TextMaterialTexture>,
   independent_to_combined: Transform,
@@ -8225,7 +8367,7 @@ struct TextSurfaceMaterialImages<'a> {
 
 #[derive(Clone, Copy, Debug)]
 struct ShadedTextBevelMaterialEndpoint {
-  color: [u8; 4],
+  color: [f32; 4],
   textured_material: Option<TextSurfaceMaterialVertex>,
 }
 
@@ -8287,23 +8429,42 @@ fn shade_text_bevel_material_endpoint(
       light_rig_surface_specular_incident(scene, normal, view_direction, material);
     let shade = material_diffuse_shade(scene, normal, view_direction, material);
     let specular = word_text_surface_specular(specular_incident, material, endpoint.source_color);
-    let powerpoint_text = geometry_lighting == Static3dGeometryLighting::PowerPointText;
-    // The PowerPoint buffer packs diffuse before interpolation and adds a
-    // second packed color for specular reflectance independent of the paint.
-    let vertex_diffuse = if powerpoint_text {
+    // PowerPoint splits the metallic reflection between the texture
+    // multiplier and the additive color. Both attributes are packed at
+    // the vertex, before interpolation. Black and white runs therefore
+    // carry the same lighting even under a multicolor gradient.
+    let split_highlight = geometry_lighting == Static3dGeometryLighting::PowerPointText
+      && material == Some(a::PresetMaterialTypeValues::Metal);
+    let (shade, specular) = if split_highlight {
+      let half = specular_incident.map(|v| v * 0.5);
+      (std::array::from_fn(|c| shade[c] + half[c]), half)
+    } else {
+      (shade, specular)
+    };
+    let packed_lighting = context.options.packed_text_mesh();
+    let opacity = f32::from(material_surface_alpha(
+      1.0,
+      normal,
+      view_direction,
+      material,
+    )) / 255.0;
+    let vertex_diffuse = if geometry_lighting == Static3dGeometryLighting::WordReferenceText {
+      word_shape_material_diffuse_attribute(shade, opacity)
+    } else if packed_lighting {
       shade.map(word_shape_diffuse_attribute)
     } else {
       text_surface_diffuse_attribute(shade)
     };
-    let packed_specular = powerpoint_text
-      && !matches!(
-        material,
-        Some(
-          a::PresetMaterialTypeValues::Metal
-            | a::PresetMaterialTypeValues::LegacyMetal
-            | a::PresetMaterialTypeValues::SoftMetal
-        )
-      );
+    let packed_specular = split_highlight
+      || packed_lighting
+        && !matches!(
+          material,
+          Some(
+            a::PresetMaterialTypeValues::Metal
+              | a::PresetMaterialTypeValues::LegacyMetal
+              | a::PresetMaterialTypeValues::SoftMetal
+          )
+        );
     (
       specular,
       shade,
@@ -8317,12 +8478,7 @@ fn shade_text_bevel_material_endpoint(
           specular_incident
         },
         packed_specular,
-        material_opacity: f32::from(material_surface_alpha(
-          1.0,
-          normal,
-          view_direction,
-          material,
-        )) / 255.0,
+        material_opacity: opacity,
         alpha_texture_fraction: if endpoint.paint_opacity > f32::EPSILON {
           (endpoint.alpha_texture_opacity / endpoint.paint_opacity).clamp(0.0, 1.0)
         } else {
@@ -8338,26 +8494,40 @@ fn shade_text_bevel_material_endpoint(
       view_direction,
       material,
     )) / 255.0;
-    let (mut shade, mut specular) = geometry_lighting.shape_material_terms(
-      shade,
-      light_rig_surface_specular_incident(scene, normal, view_direction, material),
-      material,
-      endpoint.source_color,
-    );
+    let incident = light_rig_surface_specular_incident(scene, normal, view_direction, material);
+    // A solid front bevel uses the face's specular color and two packed
+    // light terms. Keep values above white until after interpolation.
+    let texture = context.options.surface_material_texture;
     let fresnel = material_diffuse_fresnel(material);
-    if geometry_lighting == Static3dGeometryLighting::PowerPointShape
-      && !back_face
+    let fixed_color = if back_face {
+      None
+    } else if fresnel == 0 {
+      texture.and_then(TextMaterialTexture::powerpoint_fixed_solid_face)
+    } else if fresnel > 0
+      && geometry_lighting == Static3dGeometryLighting::PowerPointShape
       && context.geometry.bevel_pen_radius_px.is_none()
-      && fresnel > 0
-      && context
-        .options
-        .surface_material_texture
-        .is_none_or(TextMaterialTexture::is_solid_face)
     {
-      // A solid front bevel without a 2-D pen blends toward white at
-      // glancing angles. Gradient and picture materials retain the texture's
-      // diffuse factor through both the bevel and the adjoining wall.
-      let white = diffuse_fresnel_weight(dot3(normal, view_direction), fresnel);
+      texture.and_then(TextMaterialTexture::opaque_solid_color)
+    } else {
+      None
+    };
+    let white = if fixed_color.is_some() && fresnel > 0 {
+      diffuse_fresnel_weight(dot3(normal, view_direction), fresnel)
+    } else {
+      0.0
+    };
+    if opacity == 1.0
+      && let Some(color) = fixed_color
+    {
+      let [r, g, b] = powerpoint_solid_lighting(color, shade, incident, material, white);
+      return ShadedTextBevelMaterialEndpoint {
+        color: [r, g, b, 255.0],
+        textured_material: None,
+      };
+    }
+    let (mut shade, mut specular) =
+      geometry_lighting.shape_material_terms(shade, incident, material, endpoint.source_color);
+    if white > 0.0 {
       shade = shade.map(|value| value - white);
       specular = specular.map(|value| value + white);
     }
@@ -8413,7 +8583,7 @@ fn shade_text_bevel_material_endpoint(
   )
   .0;
   ShadedTextBevelMaterialEndpoint {
-    color,
+    color: color.map(f32::from),
     textured_material,
   }
 }
@@ -8491,11 +8661,6 @@ fn resolve_text_surface_material_color(
     TextSurfaceMaterialSource::Combined => alpha_texture,
     TextSurfaceMaterialSource::Independent => images.independent_alpha,
   };
-  let specular = if vertex.packed_specular {
-    vertex.specular_incident
-  } else {
-    word_text_surface_specular(vertex.specular_incident, material, source_color)
-  };
   let alpha = alpha_texture.map_or(alpha, |texture| {
     let texture_alpha = sample_text_geometry_area_mask(
       texture,
@@ -8504,6 +8669,18 @@ fn resolve_text_surface_material_color(
     );
     alpha * (1.0 - vertex.alpha_texture_fraction.clamp(0.0, 1.0) * (1.0 - texture_alpha))
   });
+  if images.associated_lighting {
+    // The reference mesh packs diffuse light with material opacity. The
+    // separate glyph mask still owns coverage and authored transparency.
+    let [red, green, blue] = source_color.map(f32::from);
+    let [r, g, b, _] = shade_associated_text_material([red, green, blue, 255.0], vertex, material);
+    return Some([r, g, b, alpha]);
+  }
+  let specular = if vertex.packed_specular {
+    vertex.specular_incident
+  } else {
+    word_text_surface_specular(vertex.specular_incident, material, source_color)
+  };
   Some([
     f32::from(shade_gouraud_channel_with_specular(
       source_color[0],
@@ -10566,9 +10743,11 @@ fn composite_text_solid_surfaces_with_tile_samples(
     pixels_per_point,
     tint: _,
   } = options;
-  let snap_vertices = geometry_lighting == Static3dGeometryLighting::PowerPointShape
-    && rasterization == TextSurfaceRasterization::MultisampleSource
-    && projection_preserves_source_plane_coverage(projection);
+  let snap_vertices = geometry_lighting == Static3dGeometryLighting::PowerPointText
+    || geometry_lighting == Static3dGeometryLighting::PowerPointShape
+      && rasterization == TextSurfaceRasterization::MultisampleSource
+      && projection_preserves_source_plane_coverage(projection);
+
   let triangle_raster_point = |point| {
     let point = rasterization.surface_to_raster(point, destination_dimensions);
     if snap_vertices {
@@ -10633,6 +10812,7 @@ fn composite_text_solid_surfaces_with_tile_samples(
   let color_scale_y =
     material_geometry.page_plane_scale_y / paint_opacity_geometry.page_plane_scale_y;
   let material_images = TextSurfaceMaterialImages {
+    associated_lighting: geometry_lighting == Static3dGeometryLighting::WordReferenceText,
     combined: bevel_material_source,
     surface_material_texture,
     independent_to_combined: Transform::from_row(
@@ -10696,24 +10876,8 @@ fn composite_text_solid_surfaces_with_tile_samples(
       planar_alpha_factor.is_some_and(|factor| quantize_material_surface_alpha(1.0, factor) == 255)
     })
     .map(|(color, (diffuse, incident))| {
-      use a::PresetMaterialTypeValues::{LegacyMetal, Metal, SoftMetal};
-      // PowerPoint packs the diffuse material and its highlight separately.
-      // For solid metal faces, half the highlight enters each vertex color.
-      let source = [color.r, color.g, color.b];
-      let specular = word_shape_surface_specular(incident, material, source);
-      let metallic = matches!(material, Some(Metal | LegacyMetal | SoftMetal));
-      let rgb: [f32; 3] = std::array::from_fn(|channel| {
-        let mut lit_diffuse = f32::from(source[channel]) / 255.0 * diffuse[channel];
-        let mut highlight = specular[channel];
-        if metallic {
-          highlight *= 0.5;
-          lit_diffuse += highlight;
-        }
-        let diffuse = u16::from(pack_shape_light_attribute(lit_diffuse, 128.0));
-        let specular = u16::from(pack_shape_light_attribute(highlight, 255.0));
-        let combined = (2 * diffuse + specular).min(256);
-        f32::from((combined * 255 + 128) / 256)
-      });
+      let rgb = powerpoint_solid_lighting(color, diffuse, incident, material, 0.0)
+        .map(|v| v.round().min(255.0));
       [rgb[0], rgb[1], rgb[2], 255.0]
     });
   let planar_picture_lighting = (geometry_lighting == Static3dGeometryLighting::Shape
@@ -10835,20 +10999,8 @@ fn composite_text_solid_surfaces_with_tile_samples(
   });
   let resolve_graph_color =
     !source_grid || geometry_lighting == Static3dGeometryLighting::PowerPointText;
-  let direct_inset_profile_strips = direct_inset_bevel.map(|bevel| {
-    text_bevel_profile_strips(
-      bevel.normal_width,
-      bevel.height,
-      bevel.preset,
-      bevel.geometry_lighting,
-      bevel
-        .outline_material_inset_px
-        .or(source_geometry.bevel_pen_radius_px),
-      bevel.outline_coverage.map(|_| 1.0),
-      source_geometry.bevel_profile_tolerance_px,
-    )
-    .1
-  });
+  let direct_inset_profile_strips =
+    direct_inset_bevel.map(|bevel| bevel.profile_strips(source_geometry).1);
   let direct_inset_material_cells = direct_inset_bevel
     .zip(direct_inset_profile_strips.as_deref())
     .and_then(|(bevel, profile_strips)| {
@@ -11161,8 +11313,12 @@ fn composite_text_solid_surfaces_with_tile_samples(
         _ => None,
       };
       let has_source_attributes = has_bevel_collision || textured_material.is_some();
-      let final_grid_text_msaa =
-        geometry_lighting.is_text() && !matches!(rasterization, TextSurfaceRasterization::Source);
+      // Word resolves the printer bitmap from independently lit samples.
+      // Sharing one centroid color across a triangle's covered samples adds
+      // seams even on straight stems with a constant cross section.
+      let final_grid_text_msaa = geometry_lighting.is_text()
+        && geometry_lighting != Static3dGeometryLighting::WordReferenceText
+        && !matches!(rasterization, TextSurfaceRasterization::Source);
       let powerpoint_bevel_msaa = geometry_lighting == Static3dGeometryLighting::PowerPointShape
         && sample_pattern == TextSurfaceSamplePattern::Direct3dStandard8
         && (source_geometry.bevel_pen_radius_px.is_none()
@@ -11261,7 +11417,11 @@ fn composite_text_solid_surfaces_with_tile_samples(
               color_second_weight,
               color_third_weight,
             );
-            Some(color)
+            Some(if powerpoint_bevel_msaa {
+              color.map(|v| v.clamp(0.0, 255.0))
+            } else {
+              color
+            })
           } else if final_grid_text_msaa {
             // Ordinary Direct3D multisampling runs the pixel shader once per
             // covered primitive/pixel. Coverage and depth remain per sample,
@@ -12450,6 +12610,32 @@ struct TextBevelProfileStrip {
 }
 
 impl TextBevelProfileStrip {
+  /// Clip the sweep to one cell, keeping each inset and its position on
+  /// the original profile chord. A fold can traverse the cell backwards.
+  fn clip_to_inset(self, width: f32, start: f32, end: f32) -> Option<[(f32, f32); 2]> {
+    let outer = self.outer.inset * width;
+    let inner = self.inner.inset * width;
+    let span = inner - outer;
+    if span.abs() <= f32::EPSILON {
+      // A vertical wall has height at just one inset. At a shared boundary
+      // only the cell ending there owns it. Include the initial edge too.
+      let owns_wall = (outer > start || outer == 0.0 && start == 0.0) && outer <= end;
+      return (owns_wall && self.outer.height != self.inner.height)
+        .then_some([(outer, 0.0), (outer, 1.0)]);
+    }
+    let minimum = start.max(outer.min(inner));
+    let maximum = end.min(outer.max(inner));
+    if maximum <= minimum + 1.0e-5 {
+      return None;
+    }
+    let interval = if span > 0.0 {
+      [minimum, maximum]
+    } else {
+      [maximum, minimum]
+    };
+    Some(interval.map(|inset| (inset, ((inset - outer) / span).clamp(0.0, 1.0))))
+  }
+
   fn sample_with_angular_normals(self, t: f32, width: f32, height: f32) -> BevelProfileSample {
     let angle = |v: BevelProfileSample| (v.height_tangent * height).atan2(v.inset_tangent * width);
     let start = angle(self.outer);
@@ -12694,6 +12880,24 @@ fn shape_bevel_has_inset_events(geometry: &Static3dTextGeometry, inset: f32) -> 
   })
 }
 
+#[derive(Clone, Copy)]
+struct TextBevelMeshCell {
+  contour_index: usize,
+  edge_index: usize,
+  profile_strip_index: usize,
+  outer_profile: BevelProfileSample,
+  inner_profile: BevelProfileSample,
+  middle_profile: BevelProfileSample,
+  outer_surface_distance_px: f32,
+  inner_surface_distance_px: f32,
+  outer_points: [(f32, f32); 2],
+  inner_points: [(f32, f32); 2],
+  normals: ([f32; 2], [f32; 2]),
+  direct_inset_graph: bool,
+  trajectories: [usize; 2],
+  source_corners: [bool; 2],
+}
+
 fn text_bevel_triangles(
   source: &RgbaImage,
   geometry: &Static3dTextGeometry,
@@ -12763,7 +12967,7 @@ fn text_bevel_triangles(
     TextSurfaceVertex {
       point: (center_x + projected.0, center_y + projected.1),
       visibility_depth: text_surface_visibility_depth(projection, model_point, pixels_per_point),
-      color: shaded.color.map(f32::from),
+      color: shaded.color,
       textured_material: use_textured_material
         .then_some(shaded.textured_material)
         .flatten(),
@@ -12780,33 +12984,7 @@ fn text_bevel_triangles(
   // alpha-mask distance discards a complete visible surface. The shared mesh
   // is depth-tested below, so folded branches retain their authored order in
   // profile space while camera-space visibility decides the output sample.
-  let (interpolate_profile_lighting, profile_strips) = text_bevel_profile_strips(
-    normal_width,
-    height,
-    preset,
-    geometry_lighting,
-    options
-      .outline_material_inset_px
-      .or(geometry.bevel_pen_radius_px),
-    options.outline_coverage.map(|_| 1.0),
-    geometry.bevel_profile_tolerance_px,
-  );
-  #[derive(Clone, Copy)]
-  struct TextBevelMeshCell {
-    contour_index: usize,
-    edge_index: usize,
-    profile_strip_index: usize,
-    outer_profile: BevelProfileSample,
-    inner_profile: BevelProfileSample,
-    middle_profile: BevelProfileSample,
-    outer_surface_distance_px: f32,
-    inner_surface_distance_px: f32,
-    outer_points: [(f32, f32); 2],
-    inner_points: [(f32, f32); 2],
-    normals: ([f32; 2], [f32; 2]),
-    direct_inset_graph: bool,
-  }
-
+  let (interpolate_profile_lighting, profile_strips) = options.profile_strips(geometry);
   // US7639249B2 requires the complete inset graph to precede profile
   // triangulation. The graph is constructed entirely in the source plane;
   // camera projection happens only after its event cells have been resolved.
@@ -12861,8 +13039,8 @@ fn text_bevel_triangles(
         &contour.points,
         &contour.incoming_curve_edges,
         graph_geometry.solid_on_right,
-        if geometry_lighting == Static3dGeometryLighting::PowerPointText {
-          Text3dNormalJoinPolicy::PowerPointCurves
+        if options.packed_text_mesh() {
+          Text3dNormalJoinPolicy::TexturedGlyph
         } else {
           Text3dNormalJoinPolicy::SourceCurves
         },
@@ -12873,6 +13051,12 @@ fn text_bevel_triangles(
   let mut mesh_cells = Vec::<TextBevelMeshCell>::new();
   if let Some(graph_cells) = direct_graph_cells.as_deref() {
     let boundary_points_at = |cell: &DirectInsetCell, inset: f32| {
+      if inset == cell.outer.inset {
+        return cell.outer.endpoints.map(|e| e.point);
+      }
+      if inset == cell.inner.inset {
+        return cell.inner.endpoints.map(|e| e.point);
+      }
       let span = cell.inner.inset - cell.outer.inset;
       let parameter = if span.abs() <= f32::EPSILON {
         0.0
@@ -12889,36 +13073,25 @@ fn text_bevel_triangles(
       })
     };
     for (profile_strip_index, strip) in profile_strips.iter().enumerate() {
-      let strip_outer_inset = geometry_width * strip.outer.inset;
-      let strip_inner_inset = geometry_width * strip.inner.inset;
-      let strip_minimum = strip_outer_inset.min(strip_inner_inset);
-      let strip_maximum = strip_outer_inset.max(strip_inner_inset);
-      let strip_span = strip_inner_inset - strip_outer_inset;
-      if strip_span.abs() <= f32::EPSILON {
-        continue;
-      }
       for graph_cell in graph_cells {
-        let overlap_minimum = graph_cell.outer.inset.max(strip_minimum);
-        let overlap_maximum = graph_cell.inner.inset.min(strip_maximum);
-        if overlap_maximum <= overlap_minimum + 1.0e-5 {
+        let Some(
+          [
+            (outer_inset, outer_parameter),
+            (inner_inset, inner_parameter),
+          ],
+        ) = strip.clip_to_inset(
+          geometry_width,
+          graph_cell.outer.inset,
+          graph_cell.inner.inset,
+        )
+        else {
           continue;
-        }
-        let (outer_inset, inner_inset) = if strip_span > 0.0 {
-          (overlap_minimum, overlap_maximum)
-        } else {
-          (overlap_maximum, overlap_minimum)
         };
-        let outer_parameter = ((outer_inset - strip_outer_inset) / strip_span).clamp(0.0, 1.0);
-        let inner_parameter = ((inner_inset - strip_outer_inset) / strip_span).clamp(0.0, 1.0);
         let middle_parameter = (outer_parameter + inner_parameter) * 0.5;
         let vertex_profile = |t| {
           // Captured PowerPoint collision vertices keep the swept chord for
           // geometry and rotate the normal through the profile's angle.
-          if geometry_lighting == Static3dGeometryLighting::PowerPointText
-            && t > 0.0
-            && t < 1.0
-            && normal_width > 0.0
-            && height > 0.0
+          if options.packed_text_mesh() && t > 0.0 && t < 1.0 && normal_width > 0.0 && height > 0.0
           {
             strip.sample_with_angular_normals(t, normal_width, height)
           } else {
@@ -12963,6 +13136,11 @@ fn text_bevel_triangles(
           outer_points: boundary_points_at(graph_cell, outer_inset),
           inner_points: boundary_points_at(graph_cell, inner_inset),
           normals,
+          trajectories: graph_cell.outer.endpoints.map(|e| e.trajectory_vertex),
+          source_corners: graph_cell
+            .outer
+            .endpoints
+            .map(|e| e.source_vertex.is_some()),
           direct_inset_graph: true,
         });
       }
@@ -12976,6 +13154,8 @@ fn text_bevel_triangles(
   // separation used by the fixed-function pipeline: graph vertices can split
   // geometry while texture, diffuse, and specular values remain attached to
   // their originating source-edge cells.
+  let mut sweep = (options.packed_text_mesh() && !mesh_cells.is_empty())
+    .then(|| bevel_sweep::BevelSweep::new(&mesh_cells));
   let needs_source_cells = direct_graph_cells.is_none() || geometry_lighting.is_text();
   if needs_source_cells {
     for (contour_index, contour) in geometry.contours.iter().enumerate() {
@@ -13004,6 +13184,8 @@ fn text_bevel_triangles(
             outer_points: [outer_ring[edge_index], outer_ring[next]],
             inner_points: [inner_ring[edge_index], inner_ring[next]],
             normals: contour_edge_normals[contour_index][edge_index],
+            trajectories: [0; 2],
+            source_corners: [true; 2],
             direct_inset_graph: false,
           });
         }
@@ -13012,7 +13194,7 @@ fn text_bevel_triangles(
   }
 
   let mut triangles = Vec::new();
-  for cell in mesh_cells {
+  for (cell_index, cell) in mesh_cells.into_iter().enumerate() {
     let contour_index = cell.contour_index;
     let index = cell.edge_index;
     let profile_strip_index = cell.profile_strip_index;
@@ -13262,20 +13444,31 @@ fn text_bevel_triangles(
         (None, None) => None,
       }
     };
-    let Some(outer_material_endpoints) = composed_material_endpoints(
+    let Some(mut outer_material_endpoints) = composed_material_endpoints(
       outer_first,
       outer_second,
       geometry_width * outer_profile.inset,
     ) else {
       continue;
     };
-    let Some(inner_material_endpoints) = composed_material_endpoints(
+    let Some(mut inner_material_endpoints) = composed_material_endpoints(
       inner_first,
       inner_second,
       geometry_width * inner_profile.inset,
     ) else {
       continue;
     };
+    if cell.direct_inset_graph
+      && let Some(sweep) = &sweep
+    {
+      sweep.adjust_normals(
+        &cell,
+        graph_geometry,
+        profile_strips[profile_strip_index],
+        &mut outer_material_endpoints,
+        &mut inner_material_endpoints,
+      );
+    }
     let edge_colors = |endpoints: [TextBevelMaterialEndpoint; 2], profile| {
       (
         shade_text_bevel_material_endpoint(material_context, endpoints[0], profile),
@@ -13298,16 +13491,6 @@ fn text_bevel_triangles(
     let inner_z = surface_z + inner_profile.height * height * height_direction;
     let outer_inset_px = geometry_width * outer_profile.inset;
     let inner_inset_px = geometry_width * inner_profile.inset;
-    // GFX AddQuad chooses the shorter model-space diagonal. Both diagonals
-    // span the same two profile heights, so XY determines their order.
-    let distance_squared = |a: (f32, f32), b: (f32, f32)| {
-      let dx = a.0 - b.0;
-      let dy = a.1 - b.1;
-      dx * dx + dy * dy
-    };
-    let use_other_diagonal = cell.direct_inset_graph
-      && geometry_lighting == Static3dGeometryLighting::PowerPointText
-      && distance_squared(outer_second, inner_first) < distance_squared(outer_first, inner_second);
     // Picture bevel buffers carry UV and independent packed light colors.
     // Sampling RGB at each vertex and interpolating it loses image detail
     // across the strip even when the independently realized texture exists.
@@ -13345,6 +13528,26 @@ fn text_bevel_triangles(
       inner_inset_px,
       cell.inner_surface_distance_px,
     );
+    let mut outer = [outer_first, outer_second];
+    let mut inner = [inner_first, inner_second];
+    if cell.direct_inset_graph
+      && let Some(sweep) = &mut sweep
+    {
+      sweep.connect(cell_index, &mut outer, &mut inner);
+    }
+    let [outer_first, outer_second] = outer;
+    let [inner_first, inner_second] = inner;
+    // AddQuad compares the two diagonals in the source plane. A
+    // collapsed edge can carry an endpoint from a previous strip, so
+    // only compare the endpoints after connecting adjacent cells.
+    let diagonal = |a: TextSurfaceVertex, b: TextSurfaceVertex| {
+      let a = a.bevel_collision.unwrap().source_point;
+      let b = b.bevel_collision.unwrap().source_point;
+      (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)
+    };
+    let use_other_diagonal = cell.direct_inset_graph
+      && options.packed_text_mesh()
+      && diagonal(outer_second, inner_first) < diagonal(outer_first, inner_second);
     let (first_half, second_half) = if use_other_diagonal {
       (
         [outer_first, outer_second, inner_first],
@@ -15677,6 +15880,7 @@ mod tests {
       alpha: vec![128; 4],
     };
     let images = TextSurfaceMaterialImages {
+      associated_lighting: false,
       combined: &combined,
       surface_material_texture: None,
       independent_to_combined: tiny_skia_path::Transform::from_translate(-0.5, -0.5),
@@ -16800,6 +17004,35 @@ mod tests {
       geometry.physical.map_point_to(&geometry.page, (0.5, 0.5)),
       (1.0, 1.0)
     );
+  }
+
+  #[test]
+  fn physical_mesh_keeps_the_first_corner_of_a_sub_tolerance_segment() {
+    use kurbo::PathEl;
+    let path = vec![
+      PathEl::MoveTo((0., 0.).into()),
+      PathEl::LineTo((2., 6.).into()),
+      PathEl::LineTo((2.0625, 6.).into()),
+      PathEl::LineTo((4., 0.).into()),
+      PathEl::LineTo((4., 10.).into()),
+      PathEl::LineTo((0., 10.).into()),
+      PathEl::ClosePath,
+    ];
+    for (flatness, expected) in [
+      (None, 6),
+      (Some((0.125, 96.)), 5),
+      (Some((0.0625, 96.)), 5),
+      (Some((0.03125, 96.)), 6),
+    ] {
+      let mesh =
+        Static3dTextGeometry::from_mapped_path_elements(path.clone(), 1., 1., 0., 0., flatness)
+          .unwrap();
+      assert_eq!(mesh.source_coverage_path.elements(), path.as_slice());
+      let contour = &mesh.contours[0];
+      assert_eq!(contour.points.len(), expected);
+      assert_eq!(contour.points[1], (2., 6.));
+      assert_eq!(contour.incoming_curve_edges.len(), expected);
+    }
   }
 
   #[test]
@@ -18417,6 +18650,31 @@ mod tests {
   }
 
   #[test]
+  fn cross_bevel_retains_the_vertical_wall_once_at_an_inset_event() {
+    let (_, strips) = text_bevel_profile_strips(
+      12.0,
+      6.0,
+      Some(a::BevelPresetValues::Cross),
+      Static3dGeometryLighting::PowerPointShape,
+      None,
+      None,
+      Some(0.1),
+    );
+    let wall = strips
+      .iter()
+      .find(|s| s.outer.inset == s.inner.inset && s.outer.height != s.inner.height)
+      .expect("Cross rises vertically halfway into the bevel");
+    let edge = wall.outer.inset * 12.0;
+    assert!((edge - 6.0).abs() < 0.0001);
+    assert_eq!(
+      wall.clip_to_inset(12.0, 0.0, edge),
+      Some([(edge, 0.0), (edge, 1.0)])
+    );
+    assert_eq!(wall.clip_to_inset(12.0, edge, 8.0), None);
+    assert_eq!(wall.clip_to_inset(12.0, 0.0, edge - 0.1), None);
+  }
+
+  #[test]
   fn powerpoint_stroked_bevel_splits_the_flattened_chord_at_the_pen_center() {
     let sample = |inset, height, inset_tangent, height_tangent| super::BevelProfileSample {
       inset,
@@ -18621,6 +18879,20 @@ mod tests {
     assert!((terminal.height - 1.0).abs() < 0.000_001);
     assert!((terminal.inset - 0.64).abs() < 0.000_001);
     assert!((bevel_terminal_inset(preset) - 0.64).abs() < f32::EPSILON);
+  }
+
+  #[test]
+  fn textured_glyph_normals_use_the_chord_only_at_shallow_turns() {
+    let normals = text_3d_contour_edge_normals(
+      &[(0., 0.), (10., 0.), (12., 1.), (12., 9.)],
+      &[false; 4],
+      true,
+      Text3dNormalJoinPolicy::TexturedGlyph,
+    );
+    let length = 12_f32.hypot(1.);
+    assert_eq!(normals[0].1, [1. / length, -12. / length]);
+    assert_eq!(normals[0].1, normals[1].0);
+    assert_ne!(normals[1].1, normals[2].0);
   }
 
   #[test]
@@ -19443,6 +19715,41 @@ mod tests {
   }
 
   #[test]
+  fn powerpoint_solid_bevel_packs_diffuse_before_interpolating() {
+    let color = super::RgbColor {
+      r: 255,
+      g: 127,
+      b: 0,
+    };
+    let lit = super::powerpoint_solid_lighting(color, [1.25, 1.0, 1.0], [0.0; 3], None, 0.0);
+    assert_eq!(lit, [320.0 * 255.0 / 256.0, 126.0 * 255.0 / 256.0, 0.0]);
+  }
+
+  #[test]
+  fn powerpoint_solid_metal_combines_the_fill_highlight_and_white_fresnel() {
+    // Angle bevel, 7 pt inset. The Contrasting rig contributes a single
+    // tangent reflection. Sample the flat part of the black and gray bevels.
+    let material = Some(a::PresetMaterialTypeValues::Metal);
+    let color = super::RgbColor { r: 0, g: 64, b: 0 };
+    for (height, black, gray) in [
+      (4.0_f32, 56, 116),
+      (9., 234, 255),
+      (12., 77, 132),
+      (30., 90, 131),
+    ] {
+      let length = 7.0_f32.hypot(height);
+      let reflection = 2. * height * 7. / (length * length);
+      let incident = [reflection.powi(12); 3];
+      let white = super::diffuse_fresnel_weight(7. / length, 4);
+      let lit = super::powerpoint_solid_lighting(color, [1.; 3], incident, material, white);
+      assert_eq!(
+        lit.map(|channel| channel.round() as u8),
+        [black, gray, black]
+      );
+    }
+  }
+
+  #[test]
   fn powerpoint_metal_front_uses_the_face_color_for_its_highlight() {
     let mut scene = scene(a::PresetCameraValues::OrthographicFront);
     scene.light_rig.rig = a::LightRigValues::ThreePoints;
@@ -19470,7 +19777,7 @@ mod tests {
     scene.light_rig.rig = a::LightRigValues::ThreePoints;
     let shade = super::legacy_material_diffuse_shade(&scene, normal, material)
       .map(super::word_shape_diffuse_attribute);
-    let specular = super::word_shape_surface_specular(
+    let specular = super::shape_surface_specular(
       super::light_rig_surface_specular_incident(&scene, normal, normal, material),
       material,
       [79, 129, 189],
@@ -19478,7 +19785,7 @@ mod tests {
     .map(super::word_shape_specular_attribute);
     assert_eq!(shade.map(|v| (v * 128.0) as u8), [133; 3]);
     assert_eq!(specular.map(|v| (v * 255.0).round() as u8), [2; 3]);
-    let metal = super::word_shape_surface_specular(
+    let metal = super::shape_surface_specular(
       [1.0; 3],
       Some(a::PresetMaterialTypeValues::Metal),
       [183, 222, 232],

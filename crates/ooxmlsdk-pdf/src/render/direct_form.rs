@@ -8,16 +8,17 @@ use super::direct::{PageResources, RefAllocator};
 use crate::error::{PdfError, Result};
 
 #[derive(Debug)]
-struct DirectForm {
-  id: Ref,
-  bounds: [f32; 4],
-  matrix: Option<[f32; 6]>,
-  content: Vec<u8>,
-  resources: PageResources,
-  compress: bool,
+pub(super) struct DirectForm {
+  pub(super) isolated: bool,
+  pub(super) id: Ref,
+  pub(super) bounds: [f32; 4],
+  pub(super) matrix: Option<[f32; 6]>,
+  pub(super) content: Vec<u8>,
+  pub(super) resources: PageResources,
+  pub(super) compress: bool,
 }
 
-/// Owns the form XObjects used as explicit transparency-group boundaries.
+/// Owns ordinary Forms and isolated transparency groups.
 ///
 /// Names are allocated independently from object references so nested groups
 /// can be completed in child-first order without making output unstable.
@@ -37,23 +38,8 @@ impl DirectFormSet {
     Ok((format!("Fm{index}").into_bytes(), refs.alloc()?))
   }
 
-  pub(super) fn register(
-    &mut self,
-    id: Ref,
-    bounds: [f32; 4],
-    matrix: Option<[f32; 6]>,
-    content: Vec<u8>,
-    resources: PageResources,
-    compress: bool,
-  ) {
-    self.forms.push(DirectForm {
-      id,
-      bounds,
-      matrix,
-      content,
-      resources,
-      compress,
-    });
+  pub(super) fn register(&mut self, form: DirectForm) {
+    self.forms.push(form);
   }
 
   pub(super) fn write_objects(&self, pdf: &mut Pdf) -> Result<()> {
@@ -92,7 +78,7 @@ impl DirectFormSet {
         form.resources.write_dictionary(&mut resources);
         resources.finish();
       }
-      {
+      if form.isolated {
         let mut group = object.group();
         group.transparency().isolated(true);
         group.color_space().device_rgb();

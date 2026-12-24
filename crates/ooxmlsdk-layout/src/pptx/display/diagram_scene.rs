@@ -11,10 +11,79 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
 pub(super) struct DiagramScene<'a> {
   scene: &'a a::Scene3DType,
-  members: Option<Vec<SceneLayer>>,
+  members: Option<Vec<SceneMember>>,
   window: Option<super::KurboRect>,
   frame: DiagramBounds,
   projection: Static3dProjection,
+}
+
+struct SceneMember {
+  items: Vec<PageItem>,
+  material: a::Shape3DType,
+  placeholder: Option<super::Color>,
+  effects: Option<common::drawingml_image_effects::ImageEffectContainer>,
+  bounds: common::Rect,
+  rotation_degrees: f32,
+  face: super::KurboRect,
+  backdrop: Option<ImageItem>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MemberProjection {
+  pub(super) camera: Static3dProjection,
+  target: super::PowerPointStatic3dRasterTarget,
+  shift: (f32, f32),
+}
+
+impl MemberProjection {
+  // Keep a uniform model and texture grid. Align integer crops of the
+  // shared camera bitmap before the mesh is sampled, so compositing never
+  // filters a projected edge a second time.
+  pub(super) fn fit(
+    self,
+    frame: common::Rect,
+    origin: common::Point,
+    density: f32,
+    size: (u32, u32),
+  ) -> (
+    Static3dProjection,
+    common::Rect,
+    Option<drawingml_3d::PictureTileGrid>,
+  ) {
+    let m = self.target.mapping;
+    let axis = |center: f32, start: f32, shift: f32, scale: f32, translate: f32| {
+      let projected = (center + shift).mul_add(scale, translate);
+      let local = (center - start) * density;
+      let offset = projected - local;
+      let pixel = offset.round();
+      (offset - pixel, (pixel - translate) / scale - shift, pixel)
+    };
+    let (dx, x, left) = axis(
+      frame.origin.x.0 + frame.size.width.0 * 0.5,
+      origin.x.0,
+      self.shift.0,
+      m.scale_x,
+      m.translate_x,
+    );
+    let (dy, y, top) = axis(
+      frame.origin.y.0 + frame.size.height.0 * 0.5,
+      origin.y.0,
+      self.shift.1,
+      m.scale_y,
+      m.translate_y,
+    );
+    (
+      self
+        .camera
+        .with_viewport_scale(m.scale_x / density, m.scale_y / density)
+        .with_viewport_translation_px(dx, dy),
+      super::common_rect(x, y, size.0 as f32 / m.scale_x, size.1 as f32 / m.scale_y),
+      self
+        .target
+        .mesh_tiles()
+        .map(|grid| grid.cropped([left, top], [size.0, size.1])),
+    )
+  }
 }
 
 struct SceneLayer {
@@ -109,8 +178,13 @@ impl<'a> DiagramLayers<'a> {
       if flat.source.is_some() || flat.scene3d.is_some() && flat.shape3d.is_some() {
         super::finish_shape_effect_raster(&mut self.shapes, start, flat);
       }
-      scene.collect_member(context, &raw, &self.shapes[start..]);
+      scene.collect_member(context, raw, &self.shapes[start..]);
     } else if context.source.is_some() || context.scene3d.is_some() && context.shape3d.is_some() {
+      // PDF/A replays the node's vector paint for each backdrop. Labels
+      // remain above the diagram's shape layer in reading order.
+      if super::append_archival_shape_effects(&mut self.shapes, start, context, &[]) {
+        return;
+      }
       // A pure vector source can preserve every path's extrusion flag.
       // Image-filled composites use their own texture geometry.
       let path_extrusions = if path_extrusions.len() == self.shapes.len() - start {
@@ -168,15 +242,10 @@ impl<'a> DiagramLayers<'a> {
   pub(super) fn finish(
     mut self,
     items: &mut Vec<PageItem>,
-    profile: super::PptxFixedOutputProfile,
+    context: super::PptxLoweringContext<'_>,
   ) {
-    if let Some(scene) = self.scene
-      && let Some(mut image) = scene.render(
-        &self.shapes,
-        &self.labels,
-        &self.flat,
-        profile.pixels_per_point(),
-      )
+    if let Some(mut scene) = self.scene
+      && let Some(mut image) = scene.render(&self.shapes, &self.labels, &self.flat, context)
     {
       image.content_type = Some("application/vnd.ooxmlsdk.powerpoint-scene+png".to_owned());
       items.push(PageItem::Image(image));
@@ -305,15 +374,24 @@ impl<'a> DiagramScene<'a> {
       .unwrap_or_else(|| drawingml_3d::model_depth_planes(shape)[3])
   }
 
+  fn page_rect(frame: DiagramBounds, r: Static3dOutputBounds) -> super::KurboRect {
+    super::KurboRect::new(
+      f64::from(frame.x + r.left_pt),
+      f64::from(frame.y + r.top_pt),
+      f64::from(frame.x + r.right_pt),
+      f64::from(frame.y + r.bottom_pt),
+    )
+  }
+
   fn record_window(
     &mut self,
-    context: super::ShapeEffectRasterContext<'_>,
+    bounds: common::Rect,
     items: &[PageItem],
     shape: &a::Shape3DType,
+    effects: Option<&common::drawingml_image_effects::ImageEffectContainer>,
   ) -> super::KurboRect {
     use common::drawingml_image_effects::{self, EffectOutputBounds};
     let frame = self.frame;
-    let bounds = context.bounds;
     let display: Vec<_> = items.iter().cloned().map(common_display_item).collect();
     let paint = super::shape_paint_bounds(&display, bounds);
     let region = |r: EffectOutputBounds| {
@@ -326,14 +404,7 @@ impl<'a> DiagramScene<'a> {
         bottom_pt: y + r.bottom_pt,
       }
     };
-    let rect = |r: Static3dOutputBounds| {
-      super::KurboRect::new(
-        f64::from(frame.x + r.left_pt),
-        f64::from(frame.y + r.top_pt),
-        f64::from(frame.x + r.right_pt),
-        f64::from(frame.y + r.bottom_pt),
-      )
-    };
+    let rect = |r| Self::page_rect(frame, r);
     let mut member = rect(drawingml_3d::projected_region_output_bounds(
       self.projection,
       shape,
@@ -341,20 +412,14 @@ impl<'a> DiagramScene<'a> {
       frame.height,
       region(paint),
     ));
-    if context.source.is_some() {
-      let context = super::ShapeEffectRasterContext {
-        scene3d: Some(self.scene),
-        shape3d: Some(shape),
-        ..context
-      };
-      let effects = super::resolved_shape_effects(context, context.color_resolver().as_ref());
+    if let Some(effects) = effects {
       let anchor = EffectOutputBounds {
         left_pt: 0.0,
         top_pt: 0.0,
         right_pt: bounds.size.width.0,
         bottom_pt: bounds.size.height.0,
       };
-      if let Some(backdrop) = drawingml_image_effects::unchanged_foreground_backdrop(&effects)
+      if let Some(backdrop) = drawingml_image_effects::unchanged_foreground_backdrop(effects)
         && let Some(output) =
           drawingml_image_effects::container_output_bounds_with_anchor(&backdrop, paint, anchor)
       {
@@ -375,13 +440,67 @@ impl<'a> DiagramScene<'a> {
   pub(super) fn collect_member(
     &mut self,
     context: super::ShapeEffectRasterContext<'_>,
-    items: &[PageItem],
+    items: Vec<PageItem>,
     flat: &[PageItem],
   ) {
     if self.members.is_none() || items.is_empty() {
       return;
     }
-    let b = context.bounds;
+    if context.scene3d.is_some_and(|s| s != self.scene) {
+      self.members = None;
+      return;
+    }
+    let material = context.shape3d.cloned().unwrap_or_default();
+    let effects = context.source.map(|_| {
+      let context = super::ShapeEffectRasterContext {
+        scene3d: Some(self.scene),
+        shape3d: Some(&material),
+        ..context
+      };
+      super::resolved_shape_effects(context, context.color_resolver().as_ref())
+    });
+    let face = self.record_window(context.bounds, &items, &material, effects.as_ref());
+    // A sibling shadow is painted in model space onto the rear plane.
+    // The flat renderer retains this layer independently of the foreground.
+    let backdrop = if context.source.is_some()
+      && flat.len() == items.len() + 1
+      && let Some(PageItem::Image(shadow)) = flat.first()
+    {
+      let mut shadow = shadow.clone();
+      // The mesh at its own depth owns occlusion after camera projection.
+      shadow.clip_path.clear();
+      self.plane(
+        &[common_display_item(PageItem::Image(shadow))],
+        context.fixed_output.pixels_per_point(),
+        self.backdrop_z(&material),
+      )
+    } else {
+      None
+    };
+    if let Some(members) = &mut self.members {
+      members.push(SceneMember {
+        items,
+        material,
+        placeholder: context.placeholder.cloned(),
+        effects: effects.filter(|_| backdrop.is_none()),
+        bounds: context.bounds,
+        rotation_degrees: context.rotation_degrees,
+        face,
+        backdrop,
+      });
+    }
+  }
+
+  fn render_member(
+    &self,
+    member: SceneMember,
+    context: super::PptxLoweringContext<'_>,
+    target: super::PowerPointStatic3dRasterTarget,
+    layers: &mut Vec<SceneLayer>,
+  ) -> Option<()> {
+    let b = member.bounds;
+    let material = &member.material;
+    let face = member.face;
     let frame = self.frame;
     let center = (
       b.origin.x.0 + b.size.width.0 * 0.5,
@@ -397,55 +516,47 @@ impl<'a> DiagramScene<'a> {
       .projection
       .diagram_member_view(offset, frame.width, frame.height);
     let projection = self.projection.for_diagram_member(0.0, view);
-    let default_material = a::Shape3DType::default();
-    let material = context.shape3d.unwrap_or(&default_material);
-    // A sibling shadow is painted in model space onto the rear plane.
-    // The flat renderer retains this layer independently of the foreground.
-    let backdrop = if context.source.is_some()
-      && flat.len() == items.len() + 1
-      && let Some(PageItem::Image(shadow)) = flat.first()
-    {
-      let mut shadow = shadow.clone();
-      // The mesh at its own depth owns occlusion after camera projection.
-      shadow.clip_path.clear();
-      self.plane(
-        &[common_display_item(PageItem::Image(shadow))],
-        context.fixed_output.pixels_per_point(),
-        self.backdrop_z(material),
-      )
-    } else {
-      None
-    };
-    let mut source = items.to_vec();
-    if context.scene3d.is_some_and(|s| s != self.scene)
-      || !super::finish_shape_effect_raster_with_projection(
-        &mut source,
-        0,
-        super::ShapeEffectRasterContext {
-          scene3d: Some(self.scene),
-          shape3d: Some(material),
-          source: if backdrop.is_some() {
-            None
-          } else {
-            context.source
-          },
-          camera_shape_rotation_degrees: 0.0,
-          ..context
-        },
-        Some(projection),
-      )
-    {
-      self.members = None;
-      return;
-    }
-    let Some(PageItem::Image(mut image)) = source.pop() else {
-      self.members = None;
-      return;
-    };
     let projected = self.point(center, 0.0);
-    image.x_pt += projected.0 - center.0;
-    image.y_pt += projected.1 - center.1;
-    let face = self.record_window(context, items, material);
+    let shift = (projected.0 - center.0, projected.1 - center.1);
+    let mut source = member.items;
+    let raster = super::ShapeEffectRasterContext {
+      resources: super::ShapeEffectResources::Slide {
+        import: context.import,
+        slide: context.slide,
+      },
+      fixed_output: context.fixed_output,
+      scene3d: Some(self.scene),
+      shape3d: Some(material),
+      source: member
+        .effects
+        .as_ref()
+        .map(super::ShapeEffectSource::Resolved),
+      placeholder: member.placeholder.as_ref(),
+      bounds: b,
+      rotation_degrees: member.rotation_degrees,
+      camera_shape_rotation_degrees: 0.0,
+      outlined_opaque_fill: None,
+      flat_shadow_clip: None,
+      children_source: false,
+      picture_path: None,
+    };
+    if !super::finish_shape_effect_raster_with_projection(
+      &mut source,
+      0,
+      raster,
+      Some(MemberProjection {
+        camera: projection,
+        target,
+        shift,
+      }),
+    ) {
+      return None;
+    }
+    let PageItem::Image(mut image) = source.pop()? else {
+      return None;
+    };
+    image.x_pt += shift.0;
+    image.y_pt += shift.1;
     let [front, _, _, back] = drawingml_3d::model_depth_planes(material);
     let origin = self.point((frame.x, frame.y), 0.0);
     let x = self.point((frame.x + frame.width, frame.y), 0.0);
@@ -453,36 +564,36 @@ impl<'a> DiagramScene<'a> {
     let facing =
       ((x.0 - origin.0) * (y.1 - origin.1) - (x.1 - origin.1) * (y.0 - origin.0)).signum();
     let projected_back = self.backdrop_z(material) * facing;
-    if let Some(members) = &mut self.members {
-      if let Some(image) = backdrop {
-        SceneLayer {
-          image,
-          front: projected_back,
-          back: projected_back,
-          face,
-          backdrop: true,
-        }
-        .insert(members, self.projection.parallel && facing != 0.0);
-      }
-      let (z1, z2) = (front * facing, back * facing);
+    if let Some(image) = member.backdrop {
       SceneLayer {
         image,
-        front: z1.max(z2),
-        back: z1.min(z2),
+        front: projected_back,
+        back: projected_back,
         face,
-        backdrop: false,
+        backdrop: true,
       }
-      .insert(members, self.projection.parallel && facing != 0.0);
+      .insert(layers, self.projection.parallel && facing != 0.0);
     }
+    let (z1, z2) = (front * facing, back * facing);
+    SceneLayer {
+      image,
+      front: z1.max(z2),
+      back: z1.min(z2),
+      face,
+      backdrop: false,
+    }
+    .insert(layers, self.projection.parallel && facing != 0.0);
+    Some(())
   }
 
   pub(super) fn render(
-    &self,
+    &mut self,
     shapes: &[PageItem],
     labels: &[DiagramDrawingTextItem],
     flat_labels: &[FlatLabel],
-    density: f32,
+    context: super::PptxLoweringContext<'_>,
   ) -> Option<ImageItem> {
+    let density = context.fixed_output.pixels_per_point();
     let label_items: Vec<_> = labels
       .iter()
       .enumerate()
@@ -493,45 +604,100 @@ impl<'a> DiagramScene<'a> {
       })
       .map(|(_, label)| common_display_item(label.item.clone()))
       .collect();
-    if let Some(members) = &self.members {
-      let mut images: Vec<_> = members.iter().map(|layer| layer.image.clone()).collect();
-      let mut window = self.window;
-      if !label_items.is_empty() {
-        let label = self.plane(&label_items, density, 0.0)?;
-        let bounds = super::KurboRect::new(
-          f64::from(label.x_pt),
-          f64::from(label.y_pt),
-          f64::from(label.x_pt + label.width_pt),
-          f64::from(label.y_pt + label.height_pt),
-        );
-        window = Some(window.map_or(bounds, |r| r.union(bounds)));
-        images.push(label);
-      }
-      let window = window?;
-      let target = super::PowerPoint3dViewport::PrinterAligned.target(
-        super::common_rect(
-          window.x0 as f32,
-          window.y0 as f32,
-          window.width() as f32,
-          window.height() as f32,
-        ),
-        None,
-        density,
-      )?;
-      let display: Vec<_> = images
-        .into_iter()
-        .map(|i| common_display_item(PageItem::Image(i)))
-        .collect();
-      let raster = drawingml_shape_raster::rasterize_vector_items_at_mapping(
-        &display,
-        target.mapping,
-        RasterPrimitiveAntialiasing::Direct2dStandard4,
-      )?;
-      return encoded_image(&raster, target.display_bounds);
+    if let Some(members) = self.members.take()
+      && let Some(image) = self.render_members(members, &label_items, context)
+    {
+      return Some(image);
     }
     let mut display: Vec<_> = shapes.iter().cloned().map(common_display_item).collect();
     display.extend(label_items);
     self.plane(&display, density, 0.0)
+  }
+
+  fn render_members(
+    &self,
+    members: Vec<SceneMember>,
+    label_items: &[common::DisplayItem<'static>],
+    context: super::PptxLoweringContext<'_>,
+  ) -> Option<ImageItem> {
+    let density = context.fixed_output.pixels_per_point();
+    let mut overlay = None;
+    let mut window = self.window;
+    if !label_items.is_empty() {
+      let layer = self.plane_source(label_items, density, 0.0)?;
+      // Measure the painted rows in model space. The empty corners of
+      // the combined label rectangle can project beyond every member.
+      // Render the glyphs only once on the final camera grid.
+      for (y, mut row) in layer.source.rows().enumerate() {
+        let Some(left) = row.clone().position(|p| p[3] != 0) else {
+          continue;
+        };
+        let right = row.rposition(|p| p[3] != 0)? + 1;
+        let bounds = drawingml_3d::projected_plane_region_output_bounds(
+          self.projection,
+          0.0,
+          self.frame.width,
+          self.frame.height,
+          Static3dOutputBounds {
+            left_pt: (left as f32 - layer.surface.left_px) / density,
+            right_pt: (right as f32 - layer.surface.left_px) / density,
+            top_pt: (y as f32 - layer.surface.top_px) / density,
+            bottom_pt: (y as f32 + 1.0 - layer.surface.top_px) / density,
+          },
+        );
+        let rect = Self::page_rect(self.frame, bounds);
+        window = Some(window.map_or(rect, |r| r.union(rect)));
+      }
+      overlay = Some(layer);
+    }
+    let window = window?;
+    let target = super::PowerPoint3dViewport::Shape.target(
+      super::common_rect(
+        window.x0 as f32,
+        window.y0 as f32,
+        window.width() as f32,
+        window.height() as f32,
+      ),
+      None,
+      density,
+    )?;
+    let mut layers = Vec::with_capacity(members.len());
+    for member in members {
+      self.render_member(member, context, target, &mut layers)?;
+    }
+    let display: Vec<_> = layers
+      .into_iter()
+      .map(|layer| layer.image)
+      .map(|i| common_display_item(PageItem::Image(i)))
+      .collect();
+    let mut raster = drawingml_shape_raster::rasterize_vector_items_at_mapping(
+      &display,
+      target.mapping,
+      RasterPrimitiveAntialiasing::Direct2dStandard4,
+    )?;
+    if let Some(layer) = overlay {
+      let m = target.mapping;
+      let b = self.frame;
+      let cx = b.x + b.width * 0.5;
+      let cy = b.y + b.height * 0.5;
+      let projection = self
+        .projection
+        .with_viewport_scale(m.scale_x / density, m.scale_y / density)
+        .with_viewport_translation_px(
+          cx.mul_add(m.scale_x, m.translate_x) - (cx * density - layer.left),
+          cy.mul_add(m.scale_y, m.translate_y) - (cy * density - layer.top),
+        );
+      let tiles = target.mesh_tiles();
+      drawingml_3d::composite_projected_plane(
+        &mut raster,
+        &layer.source,
+        projection,
+        layer.surface,
+        density,
+        tiles.as_ref(),
+      );
+    }
+    encoded_image(&raster, target.display_bounds)
   }
 
   fn plane(
@@ -540,6 +706,17 @@ impl<'a> DiagramScene<'a> {
     density: f32,
     z: f32,
   ) -> Option<ImageItem> {
+    self
+      .plane_source(display, density, z)?
+      .project(self.projection, z)
+  }
+
+  fn plane_source(
+    &self,
+    display: &[common::DisplayItem<'static>],
+    density: f32,
+    z: f32,
+  ) -> Option<ScenePlane> {
     let b = self.frame;
     let paint = super::shape_paint_bounds(display, super::common_rect(b.x, b.y, b.width, b.height));
     let source = Static3dOutputBounds {
@@ -577,19 +754,39 @@ impl<'a> DiagramScene<'a> {
       },
       RasterPrimitiveAntialiasing::Direct2dStandard4,
     )?;
-    let projected = drawingml_3d::project_static_3d_plane(
-      &source,
-      self.projection,
-      z,
+    Some(ScenePlane {
+      source,
       density,
-      Some(Static3dSurface {
+      left,
+      top,
+      surface: Static3dSurface {
         left_px: b.x * density - left,
         top_px: b.y * density - top,
         width_px: b.width * density,
         height_px: b.height * density,
-      }),
+      },
+    })
+  }
+}
+
+struct ScenePlane {
+  source: image::RgbaImage,
+  density: f32,
+  left: f32,
+  top: f32,
+  surface: Static3dSurface,
+}
+
+impl ScenePlane {
+  fn project(&self, projection: Static3dProjection, z: f32) -> Option<ImageItem> {
+    let projected = drawingml_3d::project_static_3d_plane(
+      &self.source,
+      projection,
+      z,
+      self.density,
+      Some(self.surface),
     );
-    cropped_image(&projected, left, top, density)
+    cropped_image(&projected, self.left, self.top, self.density)
   }
 }
 

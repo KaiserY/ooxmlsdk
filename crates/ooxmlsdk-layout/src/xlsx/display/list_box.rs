@@ -5,20 +5,26 @@ use crate::xlsx::drawing::ListBoxModel;
 
 // The Forms font follows the Office UI. Excel prints the same em through
 // sheet zoom and print/screen resampling, independent of the Normal style.
-fn label_style(language: &str) -> TextStyle {
-  let (family, points) = match language {
-    "zh-CN" => ("Microsoft YaHei UI", 9.0),
-    "zh-TW" => ("Microsoft JhengHei UI", 9.0),
-    "ja-JP" => ("Meiryo UI", 9.0),
-    "ko-KR" => ("Malgun Gothic", 9.0),
-    _ => ("Segoe UI", 8.0),
+// Excel's fixed UI fonts have a constant top-to-baseline distance on
+// the printer DIB. A taller slot adds space below the text and a shorter
+// one clips it. These offsets are measured in 600 dpi device dots.
+fn label_style(language: &str) -> (TextStyle, u32) {
+  let (family, points, baseline) = match language {
+    "zh-CN" => ("Microsoft YaHei UI", 9.0, 78),
+    "zh-TW" => ("Microsoft JhengHei UI", 9.0, 75),
+    "ja-JP" => ("Meiryo UI", 9.0, 78),
+    "ko-KR" => ("Malgun Gothic", 9.0, 81),
+    _ => ("Segoe UI", 8.0, 75),
   };
-  TextStyle {
-    font_family: Some(family.into()),
-    font_size_pt: crate::xlsx::text::fixed_output_font_size_pt(points, 1.0),
-    use_windows_font_metrics: true,
-    ..Default::default()
-  }
+  (
+    TextStyle {
+      font_family: Some(family.into()),
+      font_size_pt: crate::xlsx::text::fixed_output_font_size_pt(points, 1.0),
+      use_windows_font_metrics: true,
+      ..Default::default()
+    },
+    baseline,
+  )
 }
 
 // Excel realizes Forms controls on a 600 dpi grid. The reserved strip
@@ -72,12 +78,15 @@ impl Scrollbar {
   }
 
   fn gray(&self, x: u32, y: u32) -> u8 {
+    // The leading bevel remains visible against the transparent gap
+    // even when there are too few items to draw a thumb.
+    let first = x == self.left;
     if y < self.side || self.height - y <= self.side {
-      return 240;
+      return if first { 255 } else { 240 };
     }
     let last = x + 1 == self.left + self.side;
     let Some(thumb) = &self.thumb else {
-      return if last { 102 } else { 255 };
+      return if first || last { 102 } else { 255 };
     };
     let edge = thumb.end.saturating_sub(INSET);
     if y == edge + FRAME {
@@ -96,22 +105,55 @@ impl Scrollbar {
   }
 }
 
-// Forms draws the label into an opaque, clipped row. Rasterize only
-// that strip so descenders never leak into the following selection.
-fn label_mask(
+// Forms calls TextOut on an opaque color DIB. Clip before resampling
+// to keep descenders out of the following selection.
+fn paint_label(
+  rows: &mut [[u8; 3]],
+  [width, height]: [u32; 2],
+  [x, baseline]: [u32; 2],
   text: String,
   mut style: TextStyle,
-  x: f32,
-  width: u32,
-  height: u32,
+  painter: &mut emfsdk::render::GdiTextRasterizer,
   metrics: &mut TextMetrics,
-) -> Option<image::RgbaImage> {
+) -> Option<()> {
   let dot = XLSX_GRID_DOT_PT;
   style.semantic_character_advances_pt =
     metrics.excel_unrotated_character_advances_pt(&text, &style);
+  if let Some(advances) = &style.semantic_character_advances_pt
+    && text.chars().all(|ch| {
+      ch.is_ascii()
+        || matches!(
+          ch.script(),
+          Script::Latin
+            | Script::Greek
+            | Script::Cyrillic
+            | Script::Han
+            | Script::Hiragana
+            | Script::Katakana
+            | Script::Hangul
+        )
+    })
+  {
+    let advances: Vec<_> = advances.iter().map(|v| (v / dot).round()).collect();
+    if painter
+      .draw(
+        rows,
+        width as usize,
+        [x as i32, baseline as i32],
+        [0; 3],
+        &text,
+        &advances,
+      )
+      .is_some()
+    {
+      return Some(());
+    }
+  }
+  // The shaped fallback handles substitutions, reordered runs and
+  // text requiring more than one physical font.
   let mut label = common_display_item(plain_text_item(
-    x,
-    (height + 1) as f32 * dot,
+    x as f32 * dot,
+    (baseline + 1) as f32 * dot,
     text,
     style,
     height as f32 * dot,
@@ -128,24 +170,15 @@ fn label_mask(
     translate_y: 0.0,
     text_hinting: Some((raster::RasterTextHinting::GdiDeviceAdvances, 1.0 / dot)),
   };
-  raster::rasterize_vector_items_at_mapping(
+  let mask = raster::rasterize_vector_items_at_mapping(
     &[label],
     mapping,
     raster::RasterPrimitiveAntialiasing::PerPrimitive,
-  )
-}
-
-// Approximate the RGB subpixel coverage of the printer bitmap before
-// downsampling. Each color channel samples one third of a dot apart.
-fn label_pixel(row: &[u8], x: usize) -> [u8; 4] {
-  let ink = row[x];
-  let neighbor = |value| 255 - ((2 * u16::from(ink) + u16::from(value) + 1) / 3) as u8;
-  [
-    neighbor(row[x - 1]),
-    255 - ink,
-    neighbor(row.get(x + 1).copied().unwrap_or(0)),
-    255,
-  ]
+  )?;
+  for (pixel, target) in mask.pixels().zip(rows) {
+    *target = [255 - pixel[3]; 3];
+  }
+  Some(())
 }
 
 pub(super) fn snapshot(
@@ -174,14 +207,22 @@ pub(super) fn snapshot(
   let right = if rail.side == 0 {
     width
   } else {
-    width.saturating_sub(SCROLLBAR + 1)
+    // The reserved strip is measured from the painter edge, which
+    // can be one source dot beyond the captured bitmap at print zoom.
+    (rail.left + rail.side).saturating_sub(SCROLLBAR + 1)
   };
   let source = list.source.and_then(|(index, range)| {
     let sheet = import.sheets.iter().find(|s| s.workbook_index == index)?;
     Some((sheet, range))
   });
-  let style = label_style(import.styles.output_ui_language());
-  let mut ink = vec![0u8; width as usize * height as usize];
+  let (style, baseline) = label_style(import.styles.output_ui_language());
+  let mut painter = emfsdk::render::GdiTextRasterizer::new(
+    style.font_family.as_deref()?,
+    (style.font_size_pt / dot).round() as u16,
+    1200,
+  );
+  let mut ink = Vec::new();
+  let label_x = extent(2) + 1;
   let mut highlights = vec![None; height as usize];
   let mut filled = false;
   let mut metrics = TextMetrics::new();
@@ -210,23 +251,24 @@ pub(super) fn snapshot(
     let top = boundary(slot as u32);
     let bottom = boundary(slot as u32 + 1);
     filled = slot + 1 == slots;
-    let x = (extent(2) + 1) as f32 * dot;
     if list.selected.binary_search(&i).is_ok() {
-      let end = ((x + metrics.measure_text(&text, &style)) / dot).ceil() as u32;
+      let end = label_x + (metrics.measure_text(&text, &style) / dot).ceil() as u32;
       for y in top..bottom.min(height) {
         highlights[y as usize] = Some((end, y - top < FRAME || bottom - y <= FRAME));
       }
     }
-    if !text.is_empty() && top < bottom && right > 0 {
-      let label = label_mask(text, style.clone(), x, right, bottom - top, &mut metrics)?;
-      for (row, target) in label
-        .rows()
-        .zip(ink.chunks_exact_mut(width as usize).skip(top as usize))
-      {
-        for (pixel, target) in row.zip(target) {
-          *target = pixel[3];
-        }
-      }
+    if !text.is_empty() && top < bottom.min(height) && right > 0 {
+      let stride = right as usize;
+      ink.resize(bottom.min(height) as usize * stride, [255; 3]);
+      paint_label(
+        &mut ink[top as usize * stride..],
+        [right, bottom - top],
+        [label_x, baseline],
+        text,
+        style.clone(),
+        &mut painter,
+        &mut metrics,
+      )?;
     }
   }
   let gray = |value| [value, value, value, 255];
@@ -256,8 +298,9 @@ pub(super) fn snapshot(
     {
       return gray(0);
     }
-    let offset = y as usize * width as usize;
-    label_pixel(&ink[offset..offset + width as usize], x as usize)
+    let index = y as usize * right as usize + x as usize;
+    let [r, g, b] = ink.get(index).copied().unwrap_or([255; 3]);
+    [r, g, b, 255]
   };
   encode_vml_control_snapshot_png(sample_control_bitmap(
     (width, height),

@@ -29,6 +29,18 @@ pub(crate) fn natural_size_pt(data: &[u8]) -> Option<(f32, f32)> {
   ))
 }
 
+/// DrawingML shape fills take their period from the original image, before
+/// effects can replace JPEG or PNG density metadata with a new pixel surface.
+pub(crate) fn source_size_pt(data: &[u8]) -> Option<(f32, f32)> {
+  if data.starts_with(b"\x89PNG\r\n\x1a\n")
+    && let Ok(reader) = png::Decoder::new(std::io::Cursor::new(data)).read_info()
+    && let Some([width, height]) = physical_png_size_pt(reader.info())
+  {
+    return Some((width as f32, height as f32));
+  }
+  natural_size_pt(data)
+}
+
 pub(crate) fn physical_png_size_pt(info: &png::Info<'_>) -> Option<[f64; 2]> {
   let density = info.pixel_dims?;
   if density.unit != png::Unit::Meter || density.xppu == 0 || density.yppu == 0 {

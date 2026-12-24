@@ -289,6 +289,26 @@ pub(super) fn push_print_grid_band(
   }));
 }
 
+/// The print frame is painted over the clipped drawings. Its GDI line is
+/// already in device coordinates. The filled band maps both printer edges
+/// first, then Excel writes the four PDF rectangle operands independently.
+/// E.g. a band starting at 423.792 pt is emitted at 423.79 pt, which can
+/// move a whole column at a viewer's pixel snapping boundary.
+pub(super) fn replay_grid_frame(
+  items: &mut [PageItem],
+  device: PageCoordinates,
+  page_height_pt: f32,
+) {
+  for item in items {
+    if let PageItem::Rect(rect) = item {
+      let (x, y, w, h) =
+        device.map_rectangle((rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt));
+      [rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt] =
+        units::office_image_matrix_bounds(page_height_pt, x, page_height_pt - y - h, w, h);
+    }
+  }
+}
+
 /// Replay ordinary cell paint after layout, border arbitration and clipping.
 /// Excel's native PDF EMF uses the same exclusive frame as Word. Applying its
 /// transform to row heights or widths instead would also change pagination.
@@ -426,6 +446,22 @@ fn source_printer_coordinate(point: f32) -> i64 {
     as i64
 }
 
+pub(super) fn chart_text_clip(page: CellRect, device: Option<PageCoordinates>) -> CellRect {
+  let clip = super::intersect_cell_paint_rect(
+    cell_paint_clip(page),
+    common_rect(page.x_pt, page.y_pt, page.width_pt, page.height_pt),
+  );
+  let Some(device) = device else { return clip };
+  let (x_pt, y_pt, width_pt, height_pt) =
+    device.map_rectangle((clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt));
+  CellRect {
+    x_pt,
+    y_pt,
+    width_pt,
+    height_pt,
+  }
+}
+
 fn replay_clip(device: &PageCoordinates, clip: common::Rect) -> common::Rect {
   let (x, y, width, height) = device.map_rectangle((
     clip.origin.x.0,
@@ -559,6 +595,21 @@ mod tests {
         "weight={weight} pattern={pattern:?} scale={scale}"
       );
     }
+  }
+
+  #[test]
+  fn print_frame_rounds_pdf_operands_after_mapping_both_printer_edges() {
+    let device = PageCoordinates::for_standard_size(595.32, 841.92).unwrap();
+    let mut items = Vec::new();
+    push_print_grid_band(&mut items, Some(&device), true, 423.72, 54.0, 713.76, 0.96);
+    replay_grid_frame(&mut items, device, 841.92);
+    let Some(PageItem::Rect(band)) = items.last() else {
+      panic!("missing grid band")
+    };
+    assert_eq!(band.x_pt, 423.79);
+    assert_eq!(band.width_pt, 0.96002);
+    assert_eq!(band.height_pt, 659.86);
+    assert!((841.92 - band.y_pt - band.height_pt - 128.06).abs() < 0.0001);
   }
 
   #[test]

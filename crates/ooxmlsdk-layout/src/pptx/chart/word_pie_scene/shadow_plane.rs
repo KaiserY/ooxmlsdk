@@ -1,7 +1,7 @@
 //! A 3-D pie shadow is an unlit texture at the extrusion's bottom.
 //!
 //! The Word texture occupies a 512-square raster on a radius-100 circle's
-//! 212-square support. PowerPoint sizes the same receiver from the projected
+//! 212-square support. PowerPoint and Excel chartsheets use the projected
 //! chart. Changes to shadow distance and direction leave that plane unchanged.
 
 use super::super::shadow_plane::{ImagePlane, PlaneVertex, Shadow, TEXTURE_SIZE, blur_texture};
@@ -10,6 +10,7 @@ use crate::common::drawingml_3d::material_texture_extent;
 use crate::common::drawingml_image_effects::{
   GlowSpreadKernel, ImageEffect, ImageEffectContainer, ImageEffectContainerKind,
 };
+use crate::common::drawingml_shape_raster::PageToRasterMapping;
 use crate::common::{Fill, ShapeStyleValue};
 use crate::pptx::chart::excel_chart::RadialLayoutHost;
 use crate::pptx::chart::word_pie_shadow::{MODEL_RADIUS, SHADOW_SUPPORT_OUTSET};
@@ -72,6 +73,7 @@ pub(super) fn lower(
   // Excel's worksheet scene projects the shadow onto the pie's floor.
   // Native controls with and without the authored scaling reuse that plane.
   let worksheet_pie = style.excel_radial_layout == Some(RadialLayoutHost::Worksheet);
+  let chartsheet = style.excel_radial_layout == Some(RadialLayoutHost::Chartsheet);
   let presentation = style.layout_profile == super::super::ChartLayoutProfile::PowerPoint;
   let mut selected = None;
   let mut missing = false;
@@ -101,15 +103,14 @@ pub(super) fn lower(
   // own translated model positions. Project its plane once with the body.
   if missing
     || projector.parallel
-    || projector.sine <= f64::EPSILON
+    || (!chartsheet && projector.sine <= f64::EPSILON)
     || (slices.iter().map(|slice| slice.sweep).sum::<f32>() - std::f32::consts::TAU).abs() > 0.0001
     || slices.iter().any(|slice| {
       style.point_styles.get(slice.index).is_some_and(|paint| {
         matches!(
           paint.fill,
           ShapeStyleValue::NoPaint | ShapeStyleValue::Paint(Fill::None)
-        ) || (style.excel_radial_layout != Some(RadialLayoutHost::Chartsheet)
-          && matches!(paint.stroke, ShapeStyleValue::Paint(_)))
+        ) || (!chartsheet && matches!(paint.stroke, ShapeStyleValue::Paint(_)))
       })
     })
   {
@@ -139,7 +140,16 @@ pub(super) fn lower(
       texture: [uv[0] * reciprocal_w, uv[1] * reciprocal_w, reciprocal_w],
     }
   });
-  let dimensions = if presentation {
+  let dimensions = if chartsheet {
+    // The side of the receiver still has a projected length at zero
+    // elevation. Its vertical span alone misses perspective foreshortening.
+    crate::common::drawingml_3d::projected_texture_size(|a, b| {
+      let [x, y] = vertices[a].point;
+      let [u, v] = vertices[b].point;
+      (x - u).hypot(y - v) as f32 / crate::units::POINTS_PER_CSS_PIXEL
+    })
+    .ok_or(())?
+  } else if presentation {
     // The PowerPoint receiver uses the camera's projected width and height
     // on the Screen lattice. Tilt and chart fit can change either texture axis.
     let extent = |axis: usize| {
@@ -152,8 +162,73 @@ pub(super) fn lower(
   } else {
     [TEXTURE_SIZE; 2]
   };
-  let image = texture(shadow, slices, radius, dimensions, presentation).ok_or(())?;
+  let image = texture(
+    shadow,
+    slices,
+    radius,
+    dimensions,
+    presentation || chartsheet,
+  )
+  .ok_or(())?;
   Ok(Some(ImagePlane { vertices, image }))
+}
+
+// A chartsheet pie can have a pen and a shadow on the same bottom rim.
+// The lower half of the tube passes *behind* the black shadow receiver.
+// Its opacity attenuates only these samples, before resolving the outline.
+pub(super) struct Receiver {
+  samples: Vec<[u8; 2]>,
+  width: usize,
+  origin: f64,
+  slope: f64,
+}
+
+impl Receiver {
+  pub(super) fn new(plane: &ImagePlane, mapping: PageToRasterMapping) -> Option<Self> {
+    // Reciprocal W is constant across each scanline of a pie's base.
+    let [top, _, _, bottom] = plane.vertices;
+    let dy = (bottom.point[1] - top.point[1]) * f64::from(mapping.scale_y);
+    if dy.abs() <= f64::EPSILON {
+      return None;
+    }
+    let slope = (bottom.texture[2] - top.texture[2]) / dy;
+    let y = top.point[1] * f64::from(mapping.scale_y) + f64::from(mapping.translate_y);
+    let width = mapping.width_px as usize;
+    let mut samples = vec![[0; 2]; width * mapping.height_px as usize];
+    plane.rasterize_samples(mapping, true, |x, y, mask, color| {
+      samples[y as usize * width + x as usize] = [mask, color[3].round() as u8];
+    })?;
+    Some(Self {
+      samples,
+      width,
+      slope,
+      origin: top.texture[2] - y * slope,
+    })
+  }
+
+  pub(super) fn composite(&self, depth: &mut [f64], colors: &mut [[u8; 4]], index: usize, sy: f64) {
+    for (row, ((z, rgb), shadow)) in depth
+      .chunks_exact_mut(self.width)
+      .zip(colors.chunks_exact_mut(self.width))
+      .zip(self.samples.chunks_exact(self.width))
+      .enumerate()
+    {
+      let limit = self.origin + (row as f64 + sy) * self.slope;
+      for ((d, c), &[mask, opacity]) in z.iter_mut().zip(rgb).zip(shadow) {
+        if mask & (1 << index) == 0 || *d >= limit {
+          continue;
+        }
+        if d.is_finite() {
+          for channel in &mut c[..3] {
+            *channel = ((u16::from(*channel) * u16::from(255 - opacity) + 127) / 255) as u8;
+          }
+        } else {
+          *c = [0, 0, 0, opacity];
+        }
+        *d = limit;
+      }
+    }
+  }
 }
 
 fn texture(
@@ -241,4 +316,24 @@ fn antialiased_caster(
     Transform::identity(),
   );
   RgbaImage::from_raw(width, height, source.into_premultiplied())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn receiver_shades_only_covered_samples_behind_the_base() {
+    let receiver = Receiver {
+      samples: vec![[1, 109], [1, 109], [1, 109], [2, 109]],
+      width: 4,
+      origin: 1.0,
+      slope: 0.0,
+    };
+    let mut depth = [1.1, 0.9, f64::NEG_INFINITY, 0.9];
+    let pen = [231, 231, 231, 255];
+    let mut colors = [pen; 4];
+    receiver.composite(&mut depth, &mut colors, 0, 5.0 / 16.0);
+    assert_eq!(colors, [pen, [132, 132, 132, 255], [0, 0, 0, 109], pen]);
+  }
 }

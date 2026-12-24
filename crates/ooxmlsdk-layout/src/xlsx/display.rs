@@ -119,16 +119,23 @@ const WORKSHEET_MINIMUM_LEADING_MARGIN_PT: f32 =
 // device hairline as 0.14pt.
 const XLSX_DRAWINGML_HAIRLINE_WIDTH_PT: f32 = 0.14;
 #[derive(Clone, Copy, Debug)]
+enum ChartVerticalClip {
+  None,
+  Bounds,
+  Worksheet { top: f32, bottom: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
 struct ChartTextClipSlack {
   left_em: f32,
   right_em: f32,
-  clip_vertically: bool,
+  vertical: ChartVerticalClip,
 }
 
 const DEFAULT_CHART_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
   left_em: 0.5,
   right_em: 0.5,
-  clip_vertically: false,
+  vertical: ChartVerticalClip::None,
 };
 const DATA_BAR_PRINTER_INSET_PT: f32 =
   8.0 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
@@ -140,13 +147,11 @@ const CHARTEX_HISTOGRAM_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack
   left_em: 0.6,
   ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
-// Excel retains a waterfall legend label in the continuation-page PDF text
-// layer even when its complete glyph ink falls just outside the printable
-// clip. The two LibreOffice waterfall fixtures retain objects through one
-// full text em left of the boundary; the page clip still prevents the glyphs
-// from becoming visible.
+// Excel clips a waterfall caption at the advance of the final run plus
+// half the font cell. A narrow minus sign can fall outside that band while
+// the digit, category caption or East Asian legend is still retained.
 const CHARTEX_WATERFALL_TEXT_CLIP_SLACK: ChartTextClipSlack = ChartTextClipSlack {
-  left_em: 1.0,
+  left_em: 0.625,
   ..DEFAULT_CHART_TEXT_CLIP_SLACK
 };
 // Office emits an automatic Pareto legend resource and its ordinal as separate
@@ -879,7 +884,6 @@ fn print_page_items_with_metrics(
     {
       // Excel paints the outer frame over the drawing layer, including when
       // a picture covers the entire visible range on a continuation page.
-      let frame_start = items.len();
       render_print_grid_frame(
         &mut items,
         CellRect {
@@ -888,12 +892,8 @@ fn print_page_items_with_metrics(
           width_pt: fill_page.width_pt + heading_width,
           height_pt: fill_page.height_pt + heading_height,
         },
-        physical_page,
-      );
-      fixed_output_device::replay_cell_paint(
-        &mut items[frame_start..],
         body_layout.paint_device(),
-        text_metrics,
+        physical_page.height_pt,
       );
     }
   }
@@ -1189,13 +1189,22 @@ impl DrawingAreaRenderLayout {
       // Keep the full anchor geometry, but paint only the printer's body.
       // Native PDF paths can extend past this clip; their coordinates alone
       // do not establish that the overflowing border or labels are visible.
-      let left = self.origin_x_pt.max(setup.margin_left_pt);
-      let top = self.origin_y_pt.max(setup.margin_top_pt);
+      // BIFF chart sheets establish the frame on the printer's body
+      // rectangle. Truncate each margin before subtracting opposite edges.
+      let edge = |pt| {
+        if page.sheet.resources.binary_chart.is_some() {
+          fixed_output_device::printer_page_offset_pt(pt)
+        } else {
+          pt
+        }
+      };
+      let left = edge(self.origin_x_pt.max(setup.margin_left_pt));
+      let top = edge(self.origin_y_pt.max(setup.margin_top_pt));
       return CellRect {
         x_pt: left,
         y_pt: top,
-        width_pt: (setup.width_pt - setup.margin_right_pt - left).max(0.0),
-        height_pt: (setup.height_pt - setup.margin_bottom_pt - top).max(0.0),
+        width_pt: (setup.width_pt - edge(setup.margin_right_pt) - left).max(0.0),
+        height_pt: (setup.height_pt - edge(setup.margin_bottom_pt) - top).max(0.0),
       };
     }
     self.area.map_or(
@@ -1365,13 +1374,11 @@ fn print_page_drawingml_items(
         continue;
       }
       let chart = drawing.chart_for_anchor(anchor);
-      let chart_space = chart.and_then(|catalog| catalog.chart_space.as_deref());
       // Legacy themed worksheet charts share the printer's page grid.
       // Native absolute-anchor controls retain their EMU position and
       // subtract the realized row offset at each page break.
       let binary_chart = chart.and_then(|catalog| catalog.binary_chart.as_deref());
-      let printer_chart_markers = (chart_space.is_some() || binary_chart.is_some())
-        && page.sheet.uses_bounded_chart_markers();
+      let printer_chart_markers = chart.is_some() && page.sheet.uses_bounded_chart_markers();
       let is_picture = anchor.object.kind == super::drawing::DrawingObjectKind::Picture;
       let uses_picture_markers =
         is_picture || super::drawing::is_web_extension_graphic_frame(&anchor.object);
@@ -1621,7 +1628,7 @@ fn print_page_drawingml_items(
           page_clip_rect,
           text_metrics,
           ChartTextClipSlack {
-            clip_vertically: true,
+            vertical: ChartVerticalClip::Bounds,
             ..DEFAULT_CHART_TEXT_CLIP_SLACK
           },
           &[],
@@ -4191,7 +4198,8 @@ pub(crate) fn vml_shape_drawing_paths(
         extrusion_allowed: true,
       }]);
     }
-    Kind::Group | Kind::Image => return None,
+    // An arc with coincident angles paints nothing.
+    Kind::Arc | Kind::Group | Kind::Image => return None,
     _ => a::ShapeTypeValues::Rectangle,
   };
   common::drawingml_preset_geometry::paths(
@@ -4349,21 +4357,18 @@ fn vml_arc_geometry(
     .unwrap_or("90")
     .parse::<f32>()
     .ok()?;
-  let mut sweep = end - start;
-  if sweep.abs() <= f32::EPSILON {
-    sweep = 360.0;
+  // VML starts at twelve o'clock. Word draws 270 to 90 through the
+  // bottom, and distinguishes equal endpoints from an explicit full turn.
+  let sweep = end - start;
+  if !sweep.is_finite() || sweep == 0.0 {
+    return None;
   }
-  while sweep < 0.0 {
-    sweep += 360.0;
-  }
-  while sweep > 360.0 {
-    sweep -= 360.0;
-  }
+  let sweep = sweep.clamp(-360.0, 360.0);
   let center = (rect.width_pt * 0.5, rect.height_pt * 0.5);
   let radii = (rect.width_pt * 0.5, rect.height_pt * 0.5);
   let segments = (sweep.abs() / 90.0).ceil().max(1.0) as usize;
   let step = sweep.to_radians() / segments as f32;
-  let mut angle = start.to_radians();
+  let mut angle = (start.rem_euclid(360.0) - 90.0).to_radians();
   let mut commands = vec![common::PathCommand::MoveTo(common_point(
     center.0 + radii.0 * angle.cos(),
     center.1 + radii.1 * angle.sin(),
@@ -4891,7 +4896,7 @@ fn render_cell_area(
       &import.styles,
       cell.address,
     );
-    let pivot_builtin_style = super::pivot::pivot_builtin_style_for_address(
+    let mut pivot_builtin_style = super::pivot::pivot_builtin_style_for_address(
       page.sheet,
       &import.styles,
       cell.address,
@@ -4906,6 +4911,9 @@ fn render_cell_area(
         || table_builtin_style.outline_borders.left.is_some());
     let legacy_pivot = legacy_theme_insets && pivot_builtin_style.cached_report;
     let named_pivot_grid = legacy_pivot && pivot_builtin_style.border_precedence.is_some();
+    if named_pivot_grid && cell.address.row == area.start.row && in_area {
+      pivot_builtin_style.resolve_printed_top_edge(page.sheet, &import.styles, cell.address);
+    }
     let preceding_pivot_edge = named_pivot_grid
       && !page.has_explicit_print_area
       && first_data_column.is_none()
@@ -5130,6 +5138,14 @@ fn render_cell_area(
               width_pt: XLSX_GRID_DOT_PT,
               ..cell_area_grid
             })
+          } else if named_pivot_grid && borders.left.is_none() && borders.right.is_none() {
+            // Horizontal pivot rules stop at the inclusive column endpoints.
+            // Their full pen straddles the first and last printed rows.
+            Some(CellRect {
+              x_pt: cell_area_grid.x_pt,
+              width_pt: cell_area_grid.width_pt,
+              ..layout.physical_page
+            })
           } else {
             (named_pivot_grid || limit_cell_width && !uses_print_band).then_some(cell_area_grid)
           },
@@ -5319,7 +5335,7 @@ fn render_cell_area(
           cell_rect,
           layout.fill_page,
           if named_pivot_grid {
-            cell_area_grid
+            page_paint_clip
           } else {
             fragment_clip.unwrap_or(fill_paint_clip)
           },
@@ -6332,7 +6348,10 @@ fn render_cell_area(
           measure_fixed_output_cell_text(&text.text, &text.style, text_metrics),
         )
       };
-      let use_painted_origin = horizontal_alignment == forward_alignment
+      // OLAP labels acquire their drill slot after the overflow scan. A
+      // narrower column can admit a caption with the button on or off.
+      let scan_before_drill = pivot_builtin_style.olap_report && pivot_text_indent_pt > 0.0;
+      let use_painted_origin = (horizontal_alignment == forward_alignment && !scan_before_drill)
         || matches!(
           horizontal_alignment,
           x::HorizontalAlignmentValues::Center | x::HorizontalAlignmentValues::CenterContinuous
@@ -12234,7 +12253,11 @@ fn render_cell_border_grid(
     let mut border_items = items.split_off(border_start);
     color_double_border_junctions(&mut border_items, paints, scale, page);
     items.append(&mut border_items);
-  } else if items.len() > border_start + 1
+  }
+  if layout.camera_device.is_some() {
+    worksheet_camera::coalesce_borders(items, border_start);
+  } else if !has_double
+    && items.len() > border_start + 1
     && paints.iter().all(|paint| {
       paint.shear.is_none()
         && paint
@@ -13278,12 +13301,16 @@ fn render_grid(
   }
 }
 
-fn render_print_grid_frame(items: &mut Vec<PageItem>, frame: CellRect, page: CellRect) {
+fn render_print_grid_frame(
+  items: &mut Vec<PageItem>,
+  frame: CellRect,
+  device: Option<PageCoordinates>,
+  page_height_pt: f32,
+) {
   if frame.width_pt <= 0.0 || frame.height_pt <= 0.0 {
     return;
   }
-  let device =
-    common::fixed_output_device::PageCoordinates::for_standard_size(page.width_pt, page.height_pt);
+  let frame_start = items.len();
   let (left, top) = fixed_output_device::printer_page_origin(frame.x_pt, frame.y_pt);
   let right = left + units::quantize_points_to_office_print_grid(frame.width_pt);
   let bottom = top + units::quantize_points_to_office_print_grid(frame.height_pt);
@@ -13305,6 +13332,9 @@ fn render_print_grid_frame(items: &mut Vec<PageItem>, frame: CellRect, page: Cel
       end,
       thickness,
     );
+  }
+  if let Some(device) = device {
+    fixed_output_device::replay_grid_frame(&mut items[frame_start..], device, page_height_pt);
   }
 }
 
@@ -13653,8 +13683,10 @@ fn print_page_vml_image_items(
             page,
             layout,
             shape,
-            control.and_then(|control| control.anchor.as_ref()),
-            ole.is_some_and(|object| object.anchor.is_none()),
+            ole
+              .and_then(|object| object.anchor.as_ref())
+              .or_else(|| control.and_then(|object| object.anchor.as_ref())),
+            ole.is_some(),
           )
         })
         .flatten();
@@ -14047,6 +14079,9 @@ fn drawingml_image_fill_items(
             && !image.flip_vertical
             && image.crop == ImageCrop::default())
           .then_some(visible);
+          if top_face.is_some() && visible != bounds {
+            clip_picture_face(&mut image.clip_path, clip);
+          }
           let sample_cache = if top_face.is_some() {
             &mut printer_samples
           } else {
@@ -14098,6 +14133,41 @@ fn drawingml_image_fill_items(
       Some(PageItem::Image(image))
     })
     .collect()
+}
+
+fn clip_picture_face(commands: &mut Vec<common::PathCommand>, clip: common::Rect) {
+  use common::PathCommand::{Close, LineTo, MoveTo};
+
+  // Excel crops the bitmap to whole printer dots but intersects the polygon
+  // with the page at dot centers. A separate rectangular page clip loses
+  // the edge coverage of the face where it crosses a page break.
+  let [MoveTo(start), edges @ .., Close] = commands.as_slice() else {
+    return;
+  };
+  let mut points = Vec::with_capacity(edges.len() + 1);
+  points.push((start.x.0, start.y.0));
+  for edge in edges {
+    let LineTo(p) = edge else {
+      return;
+    };
+    points.push((p.x.0, p.y.0));
+  }
+  let half_dot = 0.5 * units::POINTS_PER_INCH / units::OFFICE_FIXED_OUTPUT_DPI;
+  clip_cell_polygon(
+    &mut points,
+    CellRect {
+      x_pt: clip.origin.x.0 + half_dot,
+      y_pt: clip.origin.y.0 + half_dot,
+      width_pt: clip.size.width.0,
+      height_pt: clip.size.height.0,
+    },
+  );
+  if let [(x, y), rest @ ..] = points.as_slice() {
+    commands.clear();
+    commands.push(MoveTo(common_point(*x, *y)));
+    commands.extend(rest.iter().map(|&(x, y)| LineTo(common_point(x, y))));
+    commands.push(Close);
+  }
 }
 
 fn shaded_metafile_face(
@@ -16664,6 +16734,7 @@ fn transform_group_text_items(items: &mut [PageItem], transform: Affine, rect: C
         .collect(),
       vml_fit_path: warp.vml_fit_path.clone(),
       word_envelope: warp.word_envelope,
+      envelope_samples: None,
       follow_path: warp.follow_path.clone(),
       vml_trim_band: warp.vml_trim_band,
     }));
@@ -16823,15 +16894,21 @@ fn worksheet_pie_3d_frame_outline(
   anchor: &super::drawing::DrawingAnchorModel,
 ) -> Option<(common::Stroke<'static>, bool)> {
   let resource = drawing.chart_for_anchor(anchor)?;
-  let chart = resource.chart_space.as_deref()?;
-  if !chart.chart.plot_area.plot_area_choice1.iter().any(
-    |kind| matches!(kind, c::PlotAreaChoice::Pie3DChart(pie) if !pie.pie_chart_series.is_empty()),
-  ) {
-    return None;
-  }
-  let common::ShapeStyleValue::Paint(stroke) =
-    embedded_pie_3d_chart_area_style(import, resource, chart).stroke
-  else {
+  let (style, rounded) = if let Some(chart) = resource.binary_chart.as_deref() {
+    (binary_chart::pie_3d_frame_style(import, chart)?, false)
+  } else {
+    let chart = resource.chart_space.as_deref()?;
+    if !chart.chart.plot_area.plot_area_choice1.iter().any(
+      |kind| matches!(kind, c::PlotAreaChoice::Pie3DChart(pie) if !pie.pie_chart_series.is_empty()),
+    ) {
+      return None;
+    }
+    (
+      embedded_pie_3d_chart_area_style(import, resource, chart),
+      xlsx_chart_has_rounded_corners(import, chart),
+    )
+  };
+  let common::ShapeStyleValue::Paint(stroke) = style.stroke else {
     return None;
   };
   if stroke.width.0 <= 0.0
@@ -16840,7 +16917,6 @@ fn worksheet_pie_3d_frame_outline(
   {
     return None;
   }
-  let rounded = xlsx_chart_has_rounded_corners(import, chart);
   Some((stroke, rounded))
 }
 
@@ -16859,25 +16935,8 @@ fn lower_chart_frame_outline(
     rounded,
   );
   let clip = scale.chart_rect(page_clip);
-  outline.retain(|item| {
-    let PageItem::Path(path) = item else {
-      return false;
-    };
-    let Some(bounds) = path
-      .stroke
-      .as_ref()
-      .and_then(|stroke| common::drawingml_stroke::path_stroke_bounds(path, stroke))
-    else {
-      return false;
-    };
-    rect_intersects_clip(
-      bounds.origin.x.0,
-      bounds.origin.y.0,
-      bounds.origin.x.0 + bounds.size.width.0,
-      bounds.origin.y.0 + bounds.size.height.0,
-      clip,
-    )
-  });
+  outline
+    .retain(|item| matches!(item, PageItem::Path(path) if chart_path_intersects_clip(path, clip)));
   scale.compose(outline, None)
 }
 
@@ -17165,14 +17224,12 @@ fn lower_drawing_chart_content(
     label_cell_text: Some(&label_cell_text),
   };
   let radial_options = shared_chart::ChartModelOptions {
-    ui_language: None,
     legacy_excel_defaults: import.excel_2007_chart_defaults,
     ..chart_options
   };
   if let Some(mut chart) = shared_chart::pie_chart_model_with_options(chart_space, radial_options) {
     chart.rounded_corners = xlsx_chart_has_rounded_corners(import, chart_space);
-    let overlays: Vec<_> =
-      shared_chart::worksheet_radial_overlays(chart_space, radial_options).collect();
+    let overlays: Vec<_> = shared_chart::radial_overlays(chart_space, radial_options).collect();
     let combined_radial = overlays.iter().any(|overlay| overlay.kind != chart.kind);
     let doughnut = chart.kind == shared_chart::RadialChartKind::Doughnut && !combined_radial;
     let embedded_pie_3d = !chartsheet && chart.kind == shared_chart::RadialChartKind::Pie3D;
@@ -17186,12 +17243,14 @@ fn lower_drawing_chart_content(
     let manual_planar_pie =
       !chartsheet && excel_chart::uses_manual_planar_pie_layout(&chart, combined_radial);
     let excel_pie_3d = excel_chart::uses_pie_3d_layout(&chart);
+    let split_pie = chart.split_aggregate_value.is_some();
     // Linked chart styles supply paint while worksheet radial charts share
     // the automatic plot and legend bands.
     let linked_radial_layout =
       !chartsheet && resource.styles > 0 && automatic_pie && !combined_radial;
     let excel_radial_layout = (chartsheet
       || embedded_pie_3d
+      || split_pie
       || manual_planar_pie
       || resource.styles == 0
       || linked_radial_layout)
@@ -17220,7 +17279,7 @@ fn lower_drawing_chart_content(
     let print_scaled = embedded_pie_3d
       || manual_planar_pie
       || linked_radial_layout
-      || (!chartsheet && (combined_radial || doughnut));
+      || (!chartsheet && (combined_radial || doughnut || split_pie));
     let chart_scale = ChartPrintScale(if print_scaled { drawing_scale } else { 1.0 });
     let frame = chart_scale.frame(rect);
     let chart_clip = chart_scale.chart_rect(page_clip_rect);
@@ -17279,7 +17338,7 @@ fn lower_drawing_chart_content(
       let classic_style = chart_style.unwrap_or(2);
       let dark_radial_style =
         (classic_radial_paint || chartsheet) && (41..=48).contains(&classic_style);
-      if worksheet_radial_layout {
+      if worksheet_radial_layout || split_pie {
         label_style.kerning_minimum_size_pt = Some(f32::INFINITY);
       }
       if dark_radial_style {
@@ -17472,13 +17531,21 @@ fn lower_drawing_chart_content(
           classic_pie_label_typeface,
           import,
         );
-      if embedded_pie_3d || excel_pie_3d || doughnut || manual_planar_pie || worksheet_fitted_labels
+      if embedded_pie_3d
+        || excel_pie_3d
+        || split_pie
+        || doughnut
+        || manual_planar_pie
+        || worksheet_fitted_labels
       {
         // Excel lays out the embedded chart with nominal printer fonts, then
         // applies the worksheet print factor. At 85%, the 16pt title starts
         // with a 133-dot character height at 600 DPI, which prints at 13.566pt
         // before the PDF coordinate snap.
         if !worksheet_doughnut_layout {
+          if doughnut {
+            title_style.drawingml_nominal_font_size_pt = Some(title_style.font_size_pt);
+          }
           super::text::scale_text_style_for_fixed_output(&mut title_style, 1.0);
         }
         legend_label_style.drawingml_nominal_font_size_pt = Some(legend_label_style.font_size_pt);
@@ -17611,7 +17678,11 @@ fn lower_drawing_chart_content(
         chart_clip,
         &mut metrics,
         ChartTextClipSlack {
-          clip_vertically: excel_pie_3d,
+          vertical: if excel_pie_3d {
+            ChartVerticalClip::Bounds
+          } else {
+            ChartVerticalClip::None
+          },
           ..DEFAULT_CHART_TEXT_CLIP_SLACK
         },
         &[],
@@ -17619,7 +17690,8 @@ fn lower_drawing_chart_content(
       // The worksheet print clip keeps scaled chart text in the page stream.
       let mut items = chart_scale.compose(
         items,
-        (doughnut || embedded_pie_3d || worksheet_fitted_labels).then_some(page_clip_rect),
+        (doughnut || embedded_pie_3d || worksheet_fitted_labels || split_pie)
+          .then_some(page_clip_rect),
       );
       push_drawing_chart_link(&mut items, drawing, anchor, rect, page_clip_rect);
       return Some(items);
@@ -17754,6 +17826,16 @@ fn lower_drawing_chart_content(
     || embedded_columns
     || embedded_bars
     || worksheet_3d;
+  // The 3-D surface already owns its page-space sampling clip.
+  let planar_category_chart = composed_category_chart && !worksheet_3d;
+  let worksheet_device = if planar_category_chart {
+    PageCoordinates::for_standard_size(
+      geometry.physical_page_rect.width_pt,
+      geometry.physical_page_rect.height_pt,
+    )
+  } else {
+    None
+  };
   let chart_scale = ChartPrintScale(
     if automatic_scatter
       || automatic_date_line
@@ -18088,9 +18170,17 @@ fn lower_drawing_chart_content(
     apply_xlsx_chart_rich_title_properties(&mut title_style, title, import);
   }
   let mut legend_label_style = label_style.clone();
-  if perspective_chartsheet_columns {
-    // The native legend reserves the separate glyph advances before
-    // assigning the remaining width to the perspective viewport.
+  if perspective_chartsheet_columns
+    || (worksheet_category_3d
+      && chart.series[0].kind == shared_chart::ChartSeriesKind::Bar
+      && chart.view_3d.is_some_and(|view| !view.right_angle_axes))
+  {
+    // Both perspective hosts reserve unkerned individual advances
+    // before fitting the viewport. A Calibri ti ligature can move
+    // the right edge by a printer dot and resample the whole scene.
+    legend_label_style
+      .kerning_minimum_size_pt
+      .get_or_insert(f32::INFINITY);
     legend_label_style.ligatures.get_or_insert_default();
   }
   if let Some(properties) = chart_space
@@ -18536,13 +18626,25 @@ fn lower_drawing_chart_content(
   }
   let frame = chart_scale.frame(rect);
   let worksheet_print_geometry = || {
-    let clip = chart_scale.chart_rect(page_clip_rect);
+    let perspective_area =
+      worksheet_perspective && chart.series[0].kind == shared_chart::ChartSeriesKind::Area;
+    let mut clip = page_clip_rect;
+    if perspective_area {
+      // The printer rounds the origin once, before applying the printable
+      // width. Enclosing both edges can add a column on the first page.
+      (clip.x_pt, clip.y_pt) = fixed_output_device::printer_page_origin(clip.x_pt, clip.y_pt);
+    }
+    let clip = chart_scale.chart_rect(clip);
     WorksheetChartPrint {
       page_size: [
         geometry.physical_page_rect.width_pt,
         geometry.physical_page_rect.height_pt,
       ],
-      samples: ExcelChartPrintSamples::for_chart(chartsheet, worksheet_category_3d, frame),
+      samples: ExcelChartPrintSamples::for_chart(
+        chartsheet,
+        worksheet_category_3d || perspective_area,
+        frame,
+      ),
       lossless_scene: false,
       scale: chart_scale.0,
       sheet_origin: [scene_origin_x, scene_origin_y]
@@ -18559,9 +18661,12 @@ fn lower_drawing_chart_content(
   let mut floor_default = solid_chart_shape_style(None, None);
   if worksheet_category_3d
     && chart.view_3d.is_some_and(|view| view.right_angle_axes)
-    && chart.series[0].kind == shared_chart::ChartSeriesKind::Column
+    && matches!(
+      chart.series[0].kind,
+      shared_chart::ChartSeriesKind::Column | shared_chart::ChartSeriesKind::Bar
+    )
   {
-    // The parallel column floor resolves its own automatic outline.
+    // Both orientations resolve an independent automatic floor outline.
     floor_default.stroke = resolve_chart_pen(None, axis_pen_color);
   }
   let worksheet_series_axis = chart
@@ -19167,7 +19272,7 @@ fn lower_drawing_chart_content(
       },
       title: title_style,
       title_rich_style,
-      title_fill_color: None,
+      title_frame_style: Default::default(),
       label: legend_label_style.clone(),
       table_border,
       table_label_fill,
@@ -19208,7 +19313,12 @@ fn lower_drawing_chart_content(
       value_major_gridline_stroke,
       planar_axis_strokes,
       axis_line_width_pt,
-      category_axis_line_color: None,
+      // Automatic floor edges keep the axis pen even if the category
+      // axis is hidden or the value grid has a custom color.
+      category_axis_line_color: ((category_3d
+        && chart.series[0].kind == shared_chart::ChartSeriesKind::Bar)
+        || (measured_3d && excel_3d::uses_chartsheet_date_line_layout(&chart)))
+      .then_some(axis_pen_color),
       value_axis_line_color: None,
       category_major_gridline,
       category_minor_gridline,
@@ -19216,6 +19326,10 @@ fn lower_drawing_chart_content(
       category_major_gridline_stroke,
       category_minor_gridline_stroke,
       worksheet_3d_print: worksheet_print,
+      worksheet_ticks: legacy_inner_category_layout.then(|| excel_chart::WorksheetValueTicks {
+        device: worksheet_device,
+        linked_format: linked_value_axis_format(import, &chart),
+      }),
       worksheet_plot_surface,
       worksheet_series_axis,
       series_axis_strokes: Vec::new(),
@@ -19283,10 +19397,23 @@ fn lower_drawing_chart_content(
       ),
     },
     &|items, bounds, axis_title| {
-      let (properties, rotation) = axis_title
-        .map_or((title_properties, 0.0), |(title, rotation)| {
-          (title.chart_shape_properties.as_deref(), rotation)
-        });
+      // Axis text uses the projected origin. The main worksheet title
+      // keeps its unrotated frame centered on the rotated outer bounds.
+      let (properties, angle, pivot) = if let Some((title, rotation)) = axis_title {
+        (
+          title.chart_shape_properties.as_deref(),
+          rotation,
+          bounds.origin,
+        )
+      } else if embedded_columns {
+        let center = common_point(
+          bounds.origin.x.0 + bounds.size.width.0 * 0.5,
+          bounds.origin.y.0 + bounds.size.height.0 * 0.5,
+        );
+        (title_properties, chart.title_rotation_deg, center)
+      } else {
+        (title_properties, 0.0, bounds.origin)
+      };
       if let Some(properties) = properties {
         chart_title::paint(
           items,
@@ -19295,7 +19422,7 @@ fn lower_drawing_chart_content(
           import,
           resource,
           chart_scale.0,
-          rotation,
+          (angle, pivot),
         );
       }
     },
@@ -19374,10 +19501,10 @@ fn lower_drawing_chart_content(
       ..DEFAULT_CHART_TEXT_CLIP_SLACK
     }
   } else if embedded_bars && import.excel_2007_chart_defaults {
-    // The 95% horizontal bar controls retain a caption whose last glyph
-    // ends 5.40pt before the continuation edge and omit it at 6.72pt.
+    // At 95% scale the last tick survives a 6.0pt gap to the worksheet
+    // continuation, but disappears one source printer dot farther left.
     ChartTextClipSlack {
-      left_em: 0.6,
+      left_em: 0.63,
       ..DEFAULT_CHART_TEXT_CLIP_SLACK
     }
   } else if multicomponent_data_labels {
@@ -19390,9 +19517,22 @@ fn lower_drawing_chart_content(
     DEFAULT_CHART_TEXT_CLIP_SLACK
   };
   let text_clip = ChartTextClipSlack {
-    // Chart titles and legends can fall on separate vertical print pages.
-    // Retain text whose layout box reaches the worksheet clip.
-    clip_vertically: chartsheet || composed_category_chart || manual_scatter,
+    vertical: if planar_category_chart {
+      // Excel selects chart text at the cell paint origin, eight printer
+      // dots inside the sheet. The drawing itself spans the full page band.
+      let bounds = chart_scale.chart_rect(fixed_output_device::chart_text_clip(
+        page_clip_rect,
+        worksheet_device,
+      ));
+      ChartVerticalClip::Worksheet {
+        top: bounds.y_pt,
+        bottom: bounds.y_pt + bounds.height_pt,
+      }
+    } else if chartsheet || worksheet_3d || manual_scatter {
+      ChartVerticalClip::Bounds
+    } else {
+      ChartVerticalClip::None
+    },
     ..text_boundary_slack_em
   };
   let mut metrics = TextMetrics::new();
@@ -19796,6 +19936,32 @@ fn chart_range_numeric_values(
     }
   }
   values
+}
+
+fn linked_value_axis_format(
+  import: &ExcelImport,
+  chart: &shared_chart::ClusteredColumnChart<'_>,
+) -> Option<String> {
+  let format = chart
+    .value_axis
+    .and_then(|axis| axis.numbering_format.as_ref());
+  if !shared_chart::number_format_is_source_linked(format) || chart.pivot_source.is_some() {
+    return None;
+  }
+  // Excel takes the primary series' first source area, even when the
+  // remaining areas and the cache use another accounting format.
+  let formula = chart
+    .series
+    .iter()
+    .find(|series| series.axis_set_index == 0)?
+    .value_formula?
+    .trim();
+  let first = if let Some(union) = formula.strip_prefix('(').and_then(|f| f.strip_suffix(')')) {
+    *super::model::split_defined_name_ranges(union).first()?
+  } else {
+    formula
+  };
+  chart_reference_number_format_code(import, first)
 }
 
 fn chart_reference_number_format_code(import: &ExcelImport, formula: &str) -> Option<String> {
@@ -20652,6 +20818,31 @@ fn xlsx_scheme_color_index(value: a::SchemeColorValues) -> Option<u32> {
   }
 }
 
+impl ChartVerticalClip {
+  fn retains(self, text: &TextItem, clip: CellRect, metrics: &mut TextMetrics) -> bool {
+    if matches!(self, Self::None) {
+      return true;
+    }
+    let end = clip.y_pt + clip.height_pt;
+    if let Some(bounds) = text.page_culling_bounds {
+      return bounds.origin.y.0 < end && bounds.origin.y.0 + bounds.size.height.0 > clip.y_pt;
+    }
+    if let Self::Worksheet { top, bottom } = self
+      && text.style.rotation_deg.abs() <= f32::EPSILON
+    {
+      // Excel retains a horizontal text operator up to one em above the
+      // paint origin, or one line below the previous page's trailing edge.
+      let baseline = text.y_pt + fixed_output_device::cell_text_baseline_offset(text, metrics);
+      let line = metrics
+        .vertical_metrics_for_text(&text.text, &text.style)
+        .line_height_pt();
+      return baseline + text.style.font_size_pt > top && baseline - line < bottom;
+    }
+    let (_, top, _, bottom) = text_item_bounds(text, metrics);
+    top < end && bottom > clip.y_pt
+  }
+}
+
 fn clip_chart_items_to_rect(
   items: &mut Vec<PageItem>,
   clip: CellRect,
@@ -20679,16 +20870,8 @@ fn clip_chart_item_to_rect(
 ) -> bool {
   match item {
     PageItem::Text(text) => {
-      if text_boundary_slack.clip_vertically {
-        let (top, bottom) = if let Some(bounds) = text.page_culling_bounds {
-          (bounds.origin.y.0, bounds.origin.y.0 + bounds.size.height.0)
-        } else {
-          let (_, top, _, bottom) = text_item_bounds(text, metrics);
-          (top, bottom)
-        };
-        if bottom <= clip.y_pt || top >= clip.y_pt + clip.height_pt {
-          return false;
-        }
+      if !text_boundary_slack.vertical.retains(text, clip, metrics) {
+        return false;
       }
       let clip_right = clip.x_pt + clip.width_pt;
       let mut measured_width = metrics.measure_text(&text.text, &text.style);
@@ -20798,13 +20981,7 @@ fn clip_chart_item_to_rect(
       line.y1_pt.max(line.y2_pt),
       clip,
     ),
-    PageItem::Path(path) => rect_intersects_clip(
-      path.bounds.origin.x.0,
-      path.bounds.origin.y.0,
-      path.bounds.origin.x.0 + path.bounds.size.width.0,
-      path.bounds.origin.y.0 + path.bounds.size.height.0,
-      clip,
-    ),
+    PageItem::Path(path) => chart_path_intersects_clip(path, clip),
     PageItem::Group {
       items, transform, ..
     } => {
@@ -20889,6 +21066,27 @@ fn truncate_text_to_width(
     end = boundary;
   }
   text.truncate(end);
+}
+
+// The cell anchor and printer coordinates can straddle different sides
+// of the page break. Apply the same ink test to both the full chart and
+// its continuation frame, including a stroke whose centerline falls short.
+fn chart_path_intersects_clip(path: &common::PathItem<'_>, clip: CellRect) -> bool {
+  let intersects = |bounds: common::Rect| {
+    rect_intersects_clip(
+      bounds.origin.x.0,
+      bounds.origin.y.0,
+      bounds.origin.x.0 + bounds.size.width.0,
+      bounds.origin.y.0 + bounds.size.height.0,
+      clip,
+    )
+  };
+  intersects(path.bounds)
+    || path
+      .stroke
+      .as_ref()
+      .and_then(|stroke| common::drawingml_stroke::path_stroke_bounds(path, stroke))
+      .is_some_and(intersects)
 }
 
 fn rect_intersects_clip(left: f32, top: f32, right: f32, bottom: f32, clip: CellRect) -> bool {
@@ -23209,7 +23407,7 @@ fn apply_drawing_text_warp(
     common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
     common_rect(rect.x_pt, rect.y_pt, rect.width_pt, rect.height_pt),
     text_metrics,
-    false,
+    None,
     None,
   );
 }
@@ -23765,16 +23963,15 @@ fn fixed_output_vml_worksheet_picture_rect(
   page: &CalcPrintPage<'_>,
   layout: DrawingAreaRenderLayout,
   shape: &super::object_resources::VmlShapeModel,
-  control_anchor: Option<&super::sheet_objects::ObjectAnchorModel>,
+  object_anchor: Option<&super::sheet_objects::ObjectAnchorModel>,
   vml_ole: bool,
 ) -> Option<CellRect> {
   let sheet = page.sheet;
-  // A worksheet control's controlPr owns the printer frame for its VML
-  // preview. Reuse the Forms marker grid even if the VML snapshot omits
-  // AutoPict. Its extent already includes the last device dot.
-  if let Some(rect) = control_anchor
-    .and_then(|anchor| sheet.fixed_output_control_picture_rect_pt(anchor, layout.zoom_scale))
-  {
+  // Both objectPr and controlPr own the printer frame of their VML preview.
+  // Project each marker on the worksheet grid before taking the difference.
+  // The resulting extent already includes the last device dot.
+  if let Some(anchor) = object_anchor {
+    let rect = sheet.fixed_output_object_picture_rect_pt(anchor, layout.zoom_scale)?;
     return Some(
       layout
         .fixed_output_drawing_page_transform(page, true)
@@ -23785,7 +23982,6 @@ fn fixed_output_vml_worksheet_picture_rect(
   let use_picture_anchor = shape.auto_size_picture || sheet.control_for_vml_shape(shape).is_some();
   if !(legacy_snapshot
     || (use_picture_anchor || vml_ole) && sheet.uses_fixed_output_drawing_marker_grid())
-    || sheet.object_anchor_rect_pt(shape).is_some()
   {
     return None;
   }
@@ -28694,6 +28890,50 @@ mod drawing_page_tests {
   }
 
   #[test]
+  fn worksheet_chart_continuation_keeps_clipped_baselines_within_an_em() {
+    let clip = CellRect {
+      x_pt: 0.0,
+      y_pt: 29.04,
+      width_pt: 160.0,
+      height_pt: 80.0,
+    };
+    let mut metrics = TextMetrics::new();
+    for (em, baseline, retained) in [
+      (9.9, 19.58, true),
+      (9.9, 18.59, false),
+      (7.8, 21.74, true),
+      (7.8, 20.96, false),
+    ] {
+      let style = TextStyle {
+        font_size_pt: em,
+        ..TextStyle::default()
+      };
+      let height = em * 1.2;
+      let top = baseline - metrics.baseline_offset_in_line_for_text("7", &style, height);
+      let mut item = plain_text_item(10.0, top, "7".to_owned(), style, height);
+      assert_eq!(
+        clip_chart_item_to_rect(
+          &mut item,
+          clip,
+          &mut metrics,
+          ChartTextClipSlack {
+            vertical: ChartVerticalClip::Worksheet {
+              top: clip.y_pt,
+              bottom: clip.y_pt + clip.height_pt
+            },
+            ..DEFAULT_CHART_TEXT_CLIP_SLACK
+          },
+          &[],
+        ),
+        retained,
+      );
+      if retained && let PageItem::Text(text) = &item {
+        assert_eq!(text.paint_clip.map(|r| r.origin.y.0), Some(clip.y_pt));
+      }
+    }
+  }
+
+  #[test]
   fn chart_text_keeps_pdf_semantics_while_the_page_clip_hides_its_ink() {
     let clip = CellRect {
       x_pt: 0.0,
@@ -28941,6 +29181,32 @@ mod drawing_page_tests {
         height_pt: 40.0,
       }
     );
+  }
+
+  #[test]
+  fn vml_arc_angles_start_at_the_top_and_keep_the_signed_sweep() {
+    use super::super::object_resources::{VmlShapeKind, VmlShapeModel};
+    let arc = |start: i32, end: i32| {
+      let shape = VmlShapeModel {
+        kind: VmlShapeKind::Arc,
+        start_angle: Some(start.to_string()),
+        end_angle: Some(end.to_string()),
+        ..Default::default()
+      };
+      vml_shape_drawing_paths(&shape, 60.0, 30.0)
+    };
+    assert!(arc(0, 0).is_none());
+    let full = arc(0, 360).unwrap();
+    assert_eq!(full[0].commands.len(), 5);
+    let common::PathCommand::MoveTo(start) = &full[0].commands[0] else {
+      panic!("arc origin")
+    };
+    assert!((start.x.0 - 30.0).abs() < 0.001 && start.y.0.abs() < 0.001);
+    let reverse = arc(270, 90).unwrap();
+    let common::PathCommand::CubicTo { end, .. } = &reverse[0].commands[1] else {
+      panic!("arc segment")
+    };
+    assert!((end.x.0 - 30.0).abs() < 0.001 && (end.y.0 - 30.0).abs() < 0.001);
   }
 
   #[test]

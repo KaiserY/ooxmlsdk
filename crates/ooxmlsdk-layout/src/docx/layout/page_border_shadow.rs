@@ -1,7 +1,10 @@
 //! Simple page-border frames and shadows (ECMA-376 17.6.2/7/15/21).
 //! Native independent-side, width, color, missing-side and text-offset controls
 //! distinguish the border's reserved frame from its colored and shadow bands.
-use super::{BorderDashPattern, BorderStyle, Page, RgbColor, push_border_fill as fill, units};
+use super::{
+  BorderDashPattern, BorderStyle, Page, RgbColor, paragraph_border_device::truncated_dots,
+  push_border_fill, push_line_item, units, wordprocessing_table_device,
+};
 use crate::docx::CellBordersModel;
 
 const BLACK: RgbColor = RgbColor { r: 0, g: 0, b: 0 };
@@ -10,7 +13,7 @@ const DOT: f32 = units::POINTS_PER_INCH / super::WORD_FIXED_OUTPUT_DPI;
 #[derive(Clone, Copy, Default)]
 struct Side {
   source: Option<BorderStyle>,
-  width: f32,
+  width: i64,
   shadow: bool,
   color: RgbColor,
 }
@@ -22,20 +25,24 @@ impl Side {
     };
     if border.compound
       || border.relief.is_some()
-      || border.dash_pattern != BorderDashPattern::Solid
+      || !matches!(
+        border.dash_pattern,
+        BorderDashPattern::Solid
+          | BorderDashPattern::Dashed
+          | BorderDashPattern::Dotted
+          | BorderDashPattern::DashDot
+          | BorderDashPattern::DashDotDot
+      )
       || !border.width_pt.is_finite()
       || border.width_pt <= 0.0
       || !border.spacing_pt.is_finite()
+      || border.spacing_pt < 0.0
     {
       return None;
     }
-    // As with the three-band page painter, Word first truncates to twips,
-    // then to printer dots. Native sz8/18/24/32 give 8/18/25/33 dots.
-    let twips = (f64::from(border.width_pt) * 20.0).trunc();
-    let dots = (twips * 5.0 / 12.0).trunc().max(1.0);
     Some(Self {
       source,
-      width: dots as f32 * DOT,
+      width: truncated_dots(border.width_pt)?.max(1),
       shadow: border.shadow,
       color: border.color,
     })
@@ -46,20 +53,86 @@ impl Side {
       if a.width_pt == b.width_pt && a.shadow == b.shadow)
   }
 
-  fn reserve(self) -> f32 {
-    self.width * if self.shadow { 2.0 } else { 1.0 }
+  fn reserve(self) -> i64 {
+    self.width * if self.shadow { 2 } else { 1 }
   }
 
-  fn edge(self, position: f32, trailing: bool, from_text: bool) -> f32 {
+  fn edge(self, position: f32, trailing: bool, from_text: bool) -> i64 {
     let space = self.source.map_or(0.0, |border| border.spacing_pt);
-    let offset = if from_text {
-      -space - self.reserve()
+    let direction = if trailing { -1 } else { 1 };
+    // Page distances are individual printer brushes. Text-relative
+    // distances move the text frame before Word snaps its endpoints.
+    if from_text {
+      wordprocessing_table_device::source_coordinate(position - direction as f32 * space)
+        - direction * self.reserve()
     } else {
-      space
+      wordprocessing_table_device::source_coordinate(position)
+        + direction * truncated_dots(space).unwrap_or_default()
+    }
+  }
+}
+
+type Bounds = (i64, i64, i64, i64);
+
+struct Painter<'a> {
+  page: &'a mut Page,
+  device: Option<wordprocessing_table_device::PageCoordinates>,
+}
+
+impl Painter<'_> {
+  // The EMF replay already includes the trailing printer dot.
+  fn point(&self, x: i64, y: i64) -> (f32, f32) {
+    self.device.map_or_else(
+      || (x as f32 * DOT, y as f32 * DOT),
+      |d| d.map_device_point(x, y),
+    )
+  }
+
+  fn fill(&mut self, (x, y, right, bottom): Bounds, color: RgbColor) {
+    let (x, y) = self.point(x, y);
+    let (right, bottom) = self.point(right, bottom);
+    push_border_fill(self.page, (x, y, right, bottom), color);
+  }
+
+  fn band(&mut self, side: Side, rect: Bounds, vertical: bool) {
+    let Some(border) = side.source else { return };
+    if border.dash_pattern == BorderDashPattern::Solid {
+      self.fill(rect, side.color);
+      return;
+    }
+    // Each segment restarts the dash. Odd widths put the pen center
+    // at the lower integral half, even for a one-dot hairline.
+    let (x, y, right, bottom) = rect;
+    if right <= x || bottom <= y {
+      return;
+    }
+    let (start, end) = if vertical {
+      let center = x + side.width / 2;
+      (self.point(center, y), self.point(center, bottom))
+    } else {
+      let center = y + side.width / 2;
+      (self.point(x, center), self.point(right, center))
     };
-    let direction = if trailing { -1.0 } else { 1.0 };
-    units::quantize_points_to_office_print_grid(position + direction * offset)
-      + if trailing { DOT } else { 0.0 }
+    push_line_item(
+      self.page,
+      start,
+      end,
+      (side.width as f32 * DOT).max(0.14),
+      side.color,
+      border.dash_pattern,
+    );
+  }
+
+  fn corner(&mut self, side: Side, adjacent: Side, rect: Bounds, vertical: bool) {
+    // Both adjoining brushes cover a joined corner. Differing colors
+    // produce solid caps, with the horizontal border painted last.
+    if side.color != adjacent.color {
+      self.fill(rect, adjacent.color);
+      self.fill(rect, side.color);
+    } else {
+      self.band(adjacent, rect, vertical);
+      self.band(side, rect, vertical);
+    }
   }
 }
 
@@ -72,7 +145,17 @@ pub(super) fn paint(
   // The zero-shadow case uses these same filled bands and closed corners.
   // Independent centered strokes leave a missing quarter-square at each
   // join. Native plain/shadow controls share the device-grid frame rules.
-  if sources.iter().all(Option::is_none) {
+  let Some(first) = sources.iter().flatten().next() else {
+    return false;
+  };
+  if ![reference.0, reference.1, reference.2, reference.3]
+    .into_iter()
+    .all(f32::is_finite)
+    || sources
+      .iter()
+      .flatten()
+      .any(|side| side.dash_pattern != first.dash_pattern)
+  {
     return false;
   }
   let mut sides = [Side::default(); 4];
@@ -95,107 +178,98 @@ pub(super) fn paint(
   let y_top = outer.1 + top.reserve() - top.width;
   let y_bottom = outer.3 - bottom.reserve();
   let inner_top = y_top + top.width;
-  if ![outer.0, outer.1, outer.2, outer.3]
-    .into_iter()
-    .all(f32::is_finite)
-    || x_right <= x_left + left.width
-    || y_bottom <= inner_top
-  {
+  if x_right <= x_left + left.width || y_bottom <= inner_top {
     return false;
   }
-
-  fill(
-    page,
-    (x_left, inner_top, x_left + left.width, y_bottom),
-    left.color,
-  );
-  fill(
-    page,
-    (x_right, inner_top, x_right + right.width, y_bottom),
-    right.color,
-  );
-  if right.shadow {
-    fill(
-      page,
-      (x_right + right.width, inner_top, outer.2, y_bottom),
-      BLACK,
-    );
-  }
+  let device =
+    wordprocessing_table_device::page_coordinates(page.setup.width_pt, page.setup.height_pt);
+  let mut painter = Painter { page, device };
 
   // Equal-width/equal-shadow sides join. Otherwise the horizontal border
   // owns the corner's full reserved width. Color alone does not break a join.
-  let top_left = if top.joins(left) { x_left } else { outer.0 };
-  fill(page, (top_left, y_top, x_right, inner_top), top.color);
+  let inner_left = x_left + left.width;
+  let inner_bottom = y_bottom + bottom.width;
+  let top_left = if top.joins(left) {
+    painter.corner(top, left, (x_left, y_top, inner_left, inner_top), true);
+    inner_left
+  } else {
+    outer.0
+  };
+  painter.band(top, (top_left, y_top, x_right, inner_top), false);
   if top.joins(right) {
-    fill(
-      page,
+    painter.corner(
+      top,
+      right,
       (x_right, y_top, x_right + right.width, inner_top),
-      top.color,
+      true,
     );
   } else {
     if top.shadow {
-      fill(page, (x_right, outer.1, outer.2, y_top), BLACK);
+      painter.fill((x_right, outer.1, outer.2, y_top), BLACK);
     }
-    fill(page, (x_right, y_top, outer.2, inner_top), top.color);
+    painter.band(top, (x_right, y_top, outer.2, inner_top), false);
   }
 
-  let bottom_left = if bottom.joins(left) { x_left } else { outer.0 };
-  fill(
-    page,
-    (bottom_left, y_bottom, x_right, y_bottom + bottom.width),
-    bottom.color,
+  // Word paints each shadow before the adjacent pen. Their partially
+  // covered pixels overlap even when the device rectangles only touch.
+  painter.band(
+    left,
+    (x_left, inner_top, x_left + left.width, y_bottom),
+    true,
   );
-  if bottom.shadow {
-    let shadow_left = if bottom.joins(left) {
-      x_left + left.width
-    } else {
-      outer.0
-    };
-    fill(
-      page,
-      (shadow_left, y_bottom + bottom.width, x_right, outer.3),
-      BLACK,
-    );
+  if right.shadow {
+    painter.fill((x_right + right.width, inner_top, outer.2, y_bottom), BLACK);
   }
+  painter.band(
+    right,
+    (x_right, inner_top, x_right + right.width, y_bottom),
+    true,
+  );
+
+  let bottom_left = if bottom.joins(left) {
+    painter.corner(
+      bottom,
+      left,
+      (x_left, y_bottom, inner_left, inner_bottom),
+      false,
+    );
+    inner_left
+  } else {
+    outer.0
+  };
+  if bottom.shadow {
+    painter.fill((bottom_left, inner_bottom, x_right, outer.3), BLACK);
+  }
+  painter.band(
+    bottom,
+    (bottom_left, y_bottom, x_right, inner_bottom),
+    false,
+  );
   if bottom.joins(right) {
     if bottom.shadow {
       // Native differently colored corner controls retain each border's
       // brush in the joined shadow extensions. Matching colors use black.
       let same_color = bottom.color == right.color;
-      fill(
-        page,
+      painter.fill(
         (x_right + right.width, y_bottom, outer.2, outer.3),
         if same_color { BLACK } else { right.color },
       );
-      fill(
-        page,
+      painter.fill(
         (x_right, y_bottom + bottom.width, outer.2, outer.3),
         if same_color { BLACK } else { bottom.color },
       );
     }
-    fill(
-      page,
-      (
-        x_right,
-        y_bottom,
-        x_right + right.width,
-        y_bottom + bottom.width,
-      ),
-      bottom.color,
+    painter.corner(
+      bottom,
+      right,
+      (x_right, y_bottom, x_right + right.width, inner_bottom),
+      false,
     );
   } else if bottom.shadow {
-    fill(
-      page,
-      (x_right, y_bottom, outer.2, y_bottom + bottom.width),
-      BLACK,
-    );
-    fill(
-      page,
-      (x_right, y_bottom + bottom.width, outer.2, outer.3),
-      bottom.color,
-    );
+    painter.fill((x_right, y_bottom, outer.2, y_bottom + bottom.width), BLACK);
+    painter.band(bottom, (x_right, inner_bottom, outer.2, outer.3), false);
   } else {
-    fill(page, (x_right, y_bottom, outer.2, outer.3), bottom.color);
+    painter.band(bottom, (x_right, y_bottom, outer.2, outer.3), false);
   }
   true
 }
@@ -364,6 +438,38 @@ mod tests {
     }
     assert_eq!(pixel(&page, 30.5, 30.5), None);
     assert_eq!(pixel(&page, 588.5, 40.0), None);
+  }
+
+  #[test]
+  fn dashed_frame_restarts_after_corner_and_replays_trailing_dot_once() {
+    for (space, start, end, center) in [(24.0, 24.96, 587.16, 24.72), (2.0, 2.88, 609.24, 2.64)] {
+      let mut page = frame();
+      let mut sides = borders(15);
+      for side in [
+        &mut sides.top,
+        &mut sides.right,
+        &mut sides.bottom,
+        &mut sides.left,
+      ]
+      .into_iter()
+      .flatten()
+      {
+        side.width_pt = 0.5;
+        side.spacing_pt = space;
+        side.dash_pattern = BorderDashPattern::Dashed;
+      }
+      assert!(paint(&mut page, (0.0, 0.0, 612.0, 792.0), sides));
+      assert!(
+        page
+          .items
+          .iter()
+          .any(|item| matches!(item,PageItem::Line(pen)
+        if (pen.x1_pt-start).abs()<0.001 && (pen.x2_pt-end).abs()<0.001
+          && (pen.y1_pt-center).abs()<0.001 && (pen.width_pt-0.48).abs()<0.001
+          && pen.dash_pattern == BorderDashPattern::Dashed))
+      );
+      assert_eq!(pixel(&page, end + 0.7, 100.0), Some(BLACK));
+    }
   }
 
   #[test]

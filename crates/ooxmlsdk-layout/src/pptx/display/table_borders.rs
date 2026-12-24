@@ -12,14 +12,136 @@ pub(super) struct GridBorders {
 
 type Edges = BTreeMap<(usize, usize), Edge>;
 
+// PowerPoint applies the table regions to the grid in this order. An
+// edge can belong to two adjacent bands, even when one declares noFill.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Layer {
+  Automatic,
+  Whole,
+  Band1Horizontal,
+  Band2Horizontal,
+  Band1Vertical,
+  Band2Vertical,
+  LastColumn,
+  FirstColumn,
+  LastRow,
+  FirstRow,
+  Corner,
+  Direct,
+}
+
+struct StyledLine {
+  line: LineProperties,
+  layer: Layer,
+}
+
+#[derive(Default)]
+pub(super) struct StyledBorders {
+  left: Option<StyledLine>,
+  right: Option<StyledLine>,
+  top: Option<StyledLine>,
+  bottom: Option<StyledLine>,
+  pub(super) top_left_to_bottom_right: Option<LineProperties>,
+  pub(super) bottom_left_to_top_right: Option<LineProperties>,
+}
+
+fn table_style_border_line(
+  context: PptxLoweringContext<'_>,
+  direct: &Option<LineProperties>,
+  reference: &Option<super::super::drawingml::shape::ShapeStyleReference>,
+) -> Option<LineProperties> {
+  direct.clone().or_else(|| {
+    reference.as_ref().and_then(|reference| {
+      slide_theme(context.import, context.slide)?
+        .format_scheme
+        .get_line_style(reference.index)
+        .cloned()
+        .map(|line| line.with_placeholder_color(reference.placeholder_color.clone()))
+    })
+  })
+}
+
+impl StyledBorders {
+  pub(super) fn merge(&mut self, context: PptxLoweringContext<'_>, region: TableStyleRegion<'_>) {
+    let source = &region.part.borders;
+    let edges = region.edges;
+    let layer = region.layer;
+    if edges.left
+      && let Some(line) = table_style_border_line(context, &source.left, &source.left_reference)
+    {
+      self.left = Some(StyledLine { line, layer });
+    }
+    if edges.right
+      && let Some(line) = table_style_border_line(context, &source.right, &source.right_reference)
+    {
+      self.right = Some(StyledLine { line, layer });
+    }
+    if edges.top
+      && let Some(line) = table_style_border_line(context, &source.top, &source.top_reference)
+    {
+      self.top = Some(StyledLine { line, layer });
+    }
+    if edges.bottom
+      && let Some(line) = table_style_border_line(context, &source.bottom, &source.bottom_reference)
+    {
+      self.bottom = Some(StyledLine { line, layer });
+    }
+    if let Some(line) = table_style_border_line(
+      context,
+      &source.inside_horizontal,
+      &source.inside_horizontal_reference,
+    ) {
+      if !edges.top {
+        self.top = Some(StyledLine {
+          line: line.clone(),
+          layer,
+        });
+      }
+      if !edges.bottom {
+        self.bottom = Some(StyledLine { line, layer });
+      }
+    }
+    if let Some(line) = table_style_border_line(
+      context,
+      &source.inside_vertical,
+      &source.inside_vertical_reference,
+    ) {
+      if !edges.left {
+        self.left = Some(StyledLine {
+          line: line.clone(),
+          layer,
+        });
+      }
+      if !edges.right {
+        self.right = Some(StyledLine { line, layer });
+      }
+    }
+    if let Some(line) = table_style_border_line(
+      context,
+      &source.top_left_to_bottom_right,
+      &source.top_left_to_bottom_right_reference,
+    ) {
+      self.top_left_to_bottom_right = Some(line);
+    }
+    if let Some(line) = table_style_border_line(
+      context,
+      &source.bottom_left_to_top_right,
+      &source.bottom_left_to_top_right_reference,
+    ) {
+      self.bottom_left_to_top_right = Some(line);
+    }
+  }
+}
+
 struct Edge {
   line: LineProperties,
+  layer: Layer,
   extended: bool,
 }
 
-pub(super) fn default_edge(unstyled: bool) -> LineProperties {
+pub(super) fn default_edge(automatic: bool) -> LineProperties {
   LineProperties {
-    fill: if unstyled {
+    fill: if automatic {
       LineFill::Solid(Some(diagram_rgb_color(RgbColor::default(), 1.0)))
     } else {
       LineFill::None
@@ -45,7 +167,7 @@ impl GridBorders {
     cols: Range<usize>,
     right_to_left: bool,
     direct: &TableCellBorders,
-    style: Option<&TableStyleBorders>,
+    style: Option<&StyledBorders>,
     default: &LineProperties,
   ) {
     let (origin, left, right) = if right_to_left {
@@ -73,11 +195,11 @@ impl GridBorders {
         let direct = direct.filter(|_| perimeter || !extended);
         record(
           &mut self.horizontal,
-          boundary,
-          col,
-          direct.or(styled).unwrap_or(default),
+          (boundary, col),
+          direct,
+          styled,
+          default,
           extended,
-          direct.is_some(),
         );
       }
     }
@@ -93,9 +215,15 @@ impl GridBorders {
         style.and_then(|s| s.right.as_ref()),
       ),
     ] {
-      let border = direct.or(styled).unwrap_or(default);
       for row in rows.clone() {
-        record(&mut self.vertical, boundary, row, border, false, false);
+        record(
+          &mut self.vertical,
+          (boundary, row),
+          direct,
+          styled,
+          default,
+          false,
+        );
       }
     }
   }
@@ -126,28 +254,40 @@ impl GridBorders {
 
 fn record(
   edges: &mut Edges,
-  boundary: usize,
-  index: usize,
-  line: &LineProperties,
+  key: (usize, usize),
+  direct: Option<&LineProperties>,
+  styled: Option<&StyledLine>,
+  default: &LineProperties,
   extended: bool,
-  direct: bool,
 ) {
-  let new_edge = || Edge {
+  use std::collections::btree_map::Entry;
+
+  // Direct formatting belongs to the earlier logical origin. A covered
+  // merge column has no such origin, so the neighbor can supply it.
+  let entry = edges.entry(key);
+  let owns_direct = match &entry {
+    Entry::Vacant(_) => true,
+    Entry::Occupied(slot) => slot.get().extended,
+  };
+  let (line, layer) = if let Some(line) = direct.filter(|_| owns_direct) {
+    (line, Layer::Direct)
+  } else if let Some(style) = styled {
+    (&style.line, style.layer)
+  } else {
+    (default, Layer::Automatic)
+  };
+  let candidate = || Edge {
     line: line.clone(),
+    layer,
     extended,
   };
-  // Among equal declarations the earlier logical origin paints first,
-  // including an explicit noFill.
-  edges
-    .entry((boundary, index))
+  entry
     .and_modify(|edge| {
-      // A neighboring grid cell's direct formatting can replace the
-      // inherited continuation of the earlier merge.
-      if edge.extended && direct {
-        *edge = new_edge();
+      if layer > edge.layer {
+        *edge = candidate();
       }
     })
-    .or_insert_with(new_edge);
+    .or_insert_with(candidate);
 }
 
 fn paint_axis(
@@ -169,26 +309,38 @@ fn paint_axis(
     {
       end += 1;
     }
-    // A grid segment starts and stops at the outside of the pen that it
-    // meets. On a T junction either adjacent segment may supply that pen.
-    let outset = |position| {
-      [Some(boundary), boundary.checked_sub(1)]
+    // Both segments end at the same coordinate. Equal pens meet on
+    // the grid, otherwise the heavier pen owns the whole intersection.
+    let visible = |edge: &Edge| {
+      !matches!(
+        edge.line.fill,
+        LineFill::None | LineFill::Unspecified | LineFill::Solid(None)
+      )
+    };
+    let outset = |position, neighbor: Option<usize>| {
+      let adjacent = neighbor
+        .and_then(|index| edges.get(&(boundary, index)))
+        .filter(|edge| visible(edge));
+      let crossing = [Some(boundary), boundary.checked_sub(1)]
         .into_iter()
         .flatten()
         .filter_map(|index| perpendicular.get(&(position, index)))
-        .filter(|edge| {
-          !matches!(
-            edge.line.fill,
-            LineFill::None | LineFill::Unspecified | LineFill::Solid(None)
-          )
-        })
+        .filter(|edge| visible(edge))
         .map(|edge| line_width_points(&edge.line) * 0.5)
-        .fold(0.0, f32::max)
+        .fold(0.0, f32::max);
+      let Some(adjacent) = adjacent else {
+        return crossing;
+      };
+      match line_width_points(line).total_cmp(&line_width_points(&adjacent.line)) {
+        std::cmp::Ordering::Less => -crossing,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => crossing,
+      }
     };
     paint(
       boundaries[boundary],
-      positions[start] - outset(start),
-      positions[end] + outset(end),
+      positions[start] - outset(start, start.checked_sub(1)),
+      positions[end] + outset(end, Some(end)),
       line,
     );
   }
@@ -257,4 +409,62 @@ pub(super) fn shadow_bounds(
       right_pt: a.right_pt.max(b.right_pt),
       bottom_pt: a.bottom_pt.max(b.bottom_pt),
     })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn adjacent_bands_share_the_higher_priority_pen_even_for_no_fill() {
+    let mut edges = Edges::new();
+    let automatic = default_edge(true);
+    let first = StyledLine {
+      line: automatic.clone(),
+      layer: Layer::Band1Horizontal,
+    };
+    let second = StyledLine {
+      line: default_edge(false),
+      layer: Layer::Band2Horizontal,
+    };
+    for (col, pair) in [[&first, &second], [&second, &first]]
+      .into_iter()
+      .enumerate()
+    {
+      for style in pair {
+        record(&mut edges, (1, col), None, Some(style), &automatic, false);
+      }
+      assert_eq!(edges[&(1, col)].line, second.line);
+    }
+  }
+
+  #[test]
+  fn a_direct_top_edge_can_override_only_the_continuation_of_a_merged_header() {
+    let mut grid = GridBorders::new(2);
+    let automatic = default_edge(true);
+    let header = StyledBorders {
+      bottom: Some(StyledLine {
+        line: automatic.clone(),
+        layer: Layer::FirstRow,
+      }),
+      ..Default::default()
+    };
+    grid.cell(
+      0..1,
+      0..2,
+      false,
+      &TableCellBorders::default(),
+      Some(&header),
+      &automatic,
+    );
+    let body = TableCellBorders {
+      top: Some(default_edge(false)),
+      ..Default::default()
+    };
+    for col in 0..2 {
+      grid.cell(1..2, col..col + 1, false, &body, None, &automatic);
+    }
+    assert_eq!(grid.horizontal[&(1, 0)].line, automatic);
+    assert_eq!(grid.horizontal[&(1, 1)].line, body.top.unwrap());
+  }
 }

@@ -1,4 +1,4 @@
-//! Physical ribbons in Excel's perspective line charts.
+//! Physical ribbons in perspective line charts.
 use super::*;
 use crate::common::{Fill, GradientFill, ShapeStyleValue};
 use crate::render::chart::LinearAxisScale;
@@ -67,11 +67,16 @@ pub(super) fn mesh(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
   geometry: SeriesPlotGeometry<'_>,
-) -> Option<word_pie_scene::Scene> {
+) -> Option<cartesian_prism::PrismMesh> {
   let projection = geometry.projection_3d?;
-  if style.layout_profile != ChartLayoutProfile::Excel
-    || style.chartsheet
-    || chart.category_axis.is_none()
+  let supported = match style.layout_profile {
+    ChartLayoutProfile::Excel => {
+      chart.date_axis.is_some() || (!style.chartsheet && chart.category_axis.is_some())
+    }
+    ChartLayoutProfile::PowerPoint => chart.category_axis.is_some(),
+    _ => false,
+  };
+  if !supported
     || projection.camera_distance.is_none()
     || !chart.series.iter().all(|series| {
       series.is_3d
@@ -82,6 +87,8 @@ pub(super) fn mesh(
     return None;
   }
   let mut mesh = cartesian_prism::PrismMesh::new(projection, ChartSpecular::None);
+  mesh.scene.snap_to_subpixels =
+    style.layout_profile == ChartLayoutProfile::PowerPoint || chart.date_axis.is_some();
   for (index, series) in chart.series.iter().enumerate() {
     let fill = style.series_styles.get(index).map(|style| &style.fill);
     let paint = match fill {
@@ -109,7 +116,7 @@ pub(super) fn mesh(
       }
     }
   }
-  Some(mesh.scene)
+  Some(mesh)
 }
 
 fn segment(
@@ -168,7 +175,7 @@ fn segment(
         b: 255,
       };
       let light = office_chart_lit_color(white, normal, ChartSpecular::None);
-      mesh.material_face(vertices, uv, material, f32::from(light.r) / 255.0);
+      mesh.material_face(vertices, uv, material, f32::from(light.r) / 255.0, [0.0; 4]);
     }
   };
   face(front, [0.0, 0.0, 1.0]);

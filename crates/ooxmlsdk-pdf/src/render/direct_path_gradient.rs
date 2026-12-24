@@ -118,14 +118,62 @@ pub(super) fn resolve(
   Ok(PathGradientResolution::Radial(coords))
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct RasterGradient {
+  pub(super) local: bool,
+  pub(super) image: PreparedRasterImage,
+  pub(super) matrix: [f32; 6],
+}
+
 pub(super) fn rasterize(
   path: common::GradientPath,
   stops: &[ColorStop],
   bounds: common::Rect,
   commands: Option<&[common::PathCommand]>,
   profile: PathGradientProfile,
-) -> Result<PreparedRasterImage> {
-  let (width, height) = validate_raster(path, stops, bounds, profile)?;
+) -> Result<RasterGradient> {
+  let shape = if path.kind == common::GradientPathKind::Shape {
+    Some(shape_polygons(commands, path.transform)?)
+  } else {
+    None
+  };
+  let contour = shape.as_deref().and_then(|polygons| {
+    (profile.office_document == Some(crate::PdfDocumentKind::Pptx)
+      && !path.mirror_tile
+      && commands.is_some())
+    .then(|| outline_bounds(polygons))
+    .flatten()
+  });
+  let mut frame = bounds;
+  let matrix = if let Some(rect) = contour {
+    // The pattern covers the actual path. Its outer vertices can fall
+    // a few EMUs inside the preset frame, even on a simple star.
+    let m = path.transform;
+    let origin = transform_point(m, rect.x0 as f32, rect.y1 as f32);
+    let w = rect.width() as f32;
+    let h = rect.height() as f32;
+    frame.size.width.0 = m.m11.hypot(m.m12) * w;
+    frame.size.height.0 = m.m21.hypot(m.m22) * h;
+    [
+      m.m11 * w,
+      m.m12 * w,
+      -m.m21 * h,
+      -m.m22 * h,
+      origin.x,
+      origin.y,
+    ]
+  } else {
+    [
+      bounds.size.width.0,
+      0.,
+      0.,
+      -bounds.size.height.0,
+      bounds.origin.x.0,
+      bounds.origin.y.0 + bounds.size.height.0,
+    ]
+  };
+  let local = contour.is_some();
+  let (width, height) = validate_raster(path, stops, frame, profile, local)?;
   let pixel_count = usize::try_from(width)
     .ok()
     .and_then(|width| {
@@ -135,11 +183,6 @@ pub(super) fn rasterize(
     })
     .ok_or_else(|| PdfError::Writer("path-gradient raster size overflows usize".to_string()))?;
 
-  let shape = if path.kind == common::GradientPathKind::Shape {
-    Some(shape_polygons(commands, path.transform)?)
-  } else {
-    None
-  };
   let mut rgb =
     Vec::with_capacity(pixel_count.checked_mul(3).ok_or_else(|| {
       PdfError::Writer("path-gradient RGB plane size overflows usize".to_string())
@@ -154,9 +197,23 @@ pub(super) fn rasterize(
     let page_y = f64::from(bounds.origin.y.0) + (f64::from(y) + 0.5) * pixel_height;
     for x in 0..width {
       let page_x = f64::from(bounds.origin.x.0) + (f64::from(x) + 0.5) * pixel_width;
-      let point = inverse_point(path.transform, page_x, page_y)?;
+      let point = if let Some(rect) = contour {
+        KurboPoint::new(
+          rect.x0 + rect.width() * f64::from(x) / f64::from(width),
+          rect.y0 + rect.height() * f64::from(y) / f64::from(height),
+        )
+      } else {
+        inverse_point(path.transform, page_x, page_y)?
+      };
       let position = position(path, point, shape.as_deref())?;
-      let color = sample(stops, position);
+      if local && position.is_none() {
+        rgb.extend_from_slice(&[255; 3]);
+        if let Some(alpha) = &mut alpha {
+          alpha.push(0);
+        }
+        continue;
+      }
+      let color = sample(stops, position.unwrap_or(1.0));
       rgb.extend_from_slice(&color.rgb);
       if let Some(alpha) = &mut alpha {
         // Word stores the VML shape mask on a four-bit coverage lattice.
@@ -171,7 +228,7 @@ pub(super) fn rasterize(
     }
   }
 
-  Ok(PreparedRasterImage::new(DirectRasterImage {
+  let image = PreparedRasterImage::new(DirectRasterImage {
     width,
     height,
     color_space: DirectRasterColorSpace::Rgb,
@@ -188,7 +245,30 @@ pub(super) fn rasterize(
     interpolate: false,
     soft_mask_interpolate: false,
     matte: None,
-  }))
+  });
+  Ok(RasterGradient {
+    image,
+    matrix,
+    local,
+  })
+}
+
+// PowerPoint rotates the finished contour bitmap with its clip. A
+// wider stroke still requires the full page-aligned paint area.
+fn outline_bounds(polygons: &[Vec<KurboPoint>]) -> Option<kurbo::Rect> {
+  let mut points = polygons.iter().flatten().copied();
+  let first = points.next()?;
+  let rect = points.fold(kurbo::Rect::from_points(first, first), |rect, point| {
+    rect.union_pt(point)
+  });
+  let epsilon = f64::from(GEOMETRY_TOLERANCE);
+  (rect.x0 >= -epsilon
+    && rect.y0 >= -epsilon
+    && rect.x1 <= 1. + epsilon
+    && rect.y1 <= 1. + epsilon
+    && rect.width() > 0.
+    && rect.height() > 0.)
+    .then_some(rect)
 }
 
 pub(super) fn validate_raster(
@@ -196,6 +276,7 @@ pub(super) fn validate_raster(
   stops: &[ColorStop],
   bounds: common::Rect,
   profile: PathGradientProfile,
+  local: bool,
 ) -> Result<(u32, u32)> {
   validate_path(path)?;
   validate_bounds(bounds)?;
@@ -204,10 +285,6 @@ pub(super) fn validate_raster(
       "path gradient must contain at least one color stop".to_string(),
     ));
   }
-  raster_dimensions(bounds, profile)
-}
-
-fn raster_dimensions(bounds: common::Rect, profile: PathGradientProfile) -> Result<(u32, u32)> {
   let width_pt = bounds.size.width.0;
   let height_pt = bounds.size.height.0;
   match profile.raster_sampling {
@@ -217,7 +294,7 @@ fn raster_dimensions(bounds: common::Rect, profile: PathGradientProfile) -> Resu
           "path-gradient raster DPI must be positive".to_string(),
         ));
       }
-      office_fixed_output_raster_dimensions(width_pt, height_pt, dpi).ok_or_else(|| {
+      office_fixed_output_raster_dimensions(width_pt, height_pt, dpi, local).ok_or_else(|| {
         PdfError::Writer(
           "Office path-gradient raster size is outside the supported range".to_string(),
         )
@@ -334,16 +411,16 @@ fn position(
   path: common::GradientPath,
   mut point: KurboPoint,
   shape: Option<&[Vec<KurboPoint>]>,
-) -> Result<f32> {
+) -> Result<Option<f32>> {
   if path.mirror_tile {
     point.x = mirrored_tile_coordinate(point.x);
     point.y = mirrored_tile_coordinate(point.y);
   }
   if !contains(path, point, 1.0, shape)? {
-    return Ok(1.0);
+    return Ok(None);
   }
   if contains(path, point, 0.0, shape)? {
-    return Ok(0.0);
+    return Ok(Some(0.0));
   }
   let mut outside = 0.0;
   let mut inside = 1.0;
@@ -355,7 +432,7 @@ fn position(
       outside = middle;
     }
   }
-  Ok(inside as f32)
+  Ok(Some(inside as f32))
 }
 
 fn contains(

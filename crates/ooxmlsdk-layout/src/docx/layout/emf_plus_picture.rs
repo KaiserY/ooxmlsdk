@@ -38,10 +38,12 @@ pub(super) fn display(image: &common::ImageItem<'_>) -> Option<DisplayItem<'stat
   {
     return None;
   }
-  let scene = replay(
-    &image.bytes,
-    image.metafile_semantic_text_includes_raster_backdrop,
-  )?;
+  let source = if image.metafile_semantic_text_includes_raster_backdrop {
+    Presentation::Document
+  } else {
+    Presentation::Picture
+  };
+  let scene = replay(&image.bytes, source)?;
   // The picture frame specifies the visible rectangle. Leave the recording
   // intact so that paths and GetDC labels share one transform and one clip.
   let source = source_rect(scene.frame, image.crop.unwrap_or_default())?;
@@ -73,10 +75,16 @@ fn source_rect(frame: Rect, crop: common::ImageCrop) -> Option<Rect> {
   (source.is_finite() && source.width() > 0.0 && source.height() > 0.0).then_some(source)
 }
 
-// A printer presentation can contain a second, display-device presentation.
-// Each presentation owns its object table, transforms and GetDC text.
-// Only the printer can open a child, bounding recursion to one level.
-fn replay(bytes: &[u8], printer: bool) -> Option<Scene> {
+// Word embeds display-device recordings in both printer and display
+// presentations. A child owns its DC and objects and cannot open a child.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presentation {
+  Document,
+  Picture,
+  Embedded,
+}
+
+fn replay(bytes: &[u8], source: Presentation) -> Option<Scene> {
   let file = EmfMetafileRef::from_bytes(bytes).ok()?;
   let mut records = file.records();
   let EmfRecordData::Header(header) = records.next()?.parse_data().ok()? else {
@@ -143,7 +151,9 @@ fn replay(bytes: &[u8], printer: bool) -> Option<Scene> {
           let in_dc = std::mem::take(&mut get_dc);
           let flags = r.flags;
           match r.parse_data().ok()? {
-            EmfPlusRecordData::Header(h) if !ended && (h.video_display() || printer) => {
+            EmfPlusRecordData::Header(h)
+              if !ended && (h.video_display() || source == Presentation::Document) =>
+            {
               if started {
                 // A GDI public group can replay a second Dual presentation
                 // inside GetDC. It has its own objects and graphics state.
@@ -157,12 +167,15 @@ fn replay(bytes: &[u8], printer: bool) -> Option<Scene> {
                 };
                 parent = Some((std::mem::replace(&mut scene, child), group_depth));
               }
-              scene.printer = !h.video_display();
+              scene.allow_metafile = source != Presentation::Embedded;
               started = true;
               scene.dpi = [h.logical_dpi_x as f64, h.logical_dpi_y as f64];
             }
             EmfPlusRecordData::Eof if started && !ended => {
               scene.assembler.finish().ok()?;
+              if !scene.containers.is_empty() {
+                return None;
+              }
               if let Some((mut outer, depth)) = parent.take() {
                 if depth != group_depth {
                   return None;
@@ -209,12 +222,20 @@ struct GraphicsState {
 struct Scene {
   state: GraphicsState,
   saved: Vec<(u32, GraphicsState)>,
-  printer: bool,
+  containers: Vec<(u32, GraphicsState)>,
+  allow_metafile: bool,
   objects: HashMap<u8, EmfPlusObjectData>,
   assembler: EmfPlusObjectAssembler,
   frame: Rect,
   dpi: [f64; 2],
   items: Vec<DisplayItem<'static>>,
+}
+
+// MS-EMFPLUS 2.3.7 uses separate indices for saved states and containers.
+// Restoring either discards its newer entries. Objects and paint survive.
+fn restore(stack: &mut Vec<(u32, GraphicsState)>, index: u32) -> Option<GraphicsState> {
+  let entry = stack.iter().rposition(|(id, _)| *id == index)?;
+  Some(stack.drain(entry..).next()?.1)
 }
 
 impl Scene {
@@ -226,15 +247,17 @@ impl Scene {
     use EmfPlusRecordData as R;
     match r {
       R::Save(state) => self.saved.push((state.stack_index, self.state.clone())),
-      R::Restore(state) => {
-        // Restore also discards saves above the selected state. Object
-        // handles and already recorded paint belong to the whole stream.
-        let index = self
-          .saved
-          .iter()
-          .rposition(|(id, _)| *id == state.stack_index)?;
-        self.state = self.saved.drain(index..).next()?.1;
+      R::Restore(state) => self.state = restore(&mut self.saved, state.stack_index)?,
+      // A transformed or clipped parent needs a separate outer group.
+      // Keep those recordings on the complete playback path.
+      R::BeginContainerNoParams(state)
+        if self.matrix() == Affine::IDENTITY && self.state.clip.is_none() =>
+      {
+        self
+          .containers
+          .push((state.stack_index, std::mem::take(&mut self.state)));
       }
+      R::EndContainer(state) => self.state = restore(&mut self.containers, state.stack_index)?,
       R::Object(fragment) => {
         if let Some((id, object)) = self.assembler.push_for_playback(fragment).ok()? {
           self.objects.insert(id, object);
@@ -502,6 +525,25 @@ mod tests {
     );
     crop.left = 0.5;
     assert!(source_rect(frame, crop).is_none());
+  }
+
+  #[test]
+  fn picture_container_and_save_restore_their_own_graphics_states() {
+    use EmfPlusRecordData as R;
+
+    let mut scene = Scene::default();
+    let index = EmfPlusStackIndexData { stack_index: 1 };
+    scene.state.half_pixel = true;
+    scene.record(R::Save(index), 0).unwrap();
+    scene.state.half_pixel = false;
+    scene.record(R::BeginContainerNoParams(index), 0).unwrap();
+    scene.state.world = Affine::scale(2.0);
+    scene.record(R::EndContainer(index), 0).unwrap();
+    assert_eq!(scene.matrix(), Affine::IDENTITY);
+    assert!(!scene.state.half_pixel);
+    assert!(scene.record(R::EndContainer(index), 0).is_none());
+    scene.record(R::Restore(index), 0).unwrap();
+    assert!(scene.state.half_pixel);
   }
 
   #[test]

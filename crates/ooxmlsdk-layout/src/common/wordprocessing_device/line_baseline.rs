@@ -100,6 +100,7 @@ struct PositionedLine {
   below: i64,
   ideal_bottom: i64,
   ideal_height: i64,
+  ideal_below: i64,
   ideal_before: i64,
   ideal_after: i64,
 }
@@ -131,9 +132,24 @@ fn position(metrics: common::WordprocessingLineMetrics, origin_y: f32) -> Option
     below: adjusted_below,
     ideal_bottom: bottom,
     ideal_height: height,
+    ideal_below: below,
     ideal_before: before,
     ideal_after: after,
   })
+}
+
+/// A WPS scene stores the local line origin relative to the ideal baseline.
+/// Recover that origin before balancing the printer ascent. The first line
+/// also sets the upper clipping edge of the complete orthographic surface.
+pub(crate) fn scene_line(
+  metrics: common::WordprocessingLineMetrics,
+  origin_y: f32,
+) -> Option<(i64, f32)> {
+  let line = position(metrics, origin_y)?;
+  let top =
+    device(line.ideal_bottom - line.ideal_below) - device(line.ideal_height - line.ideal_below);
+  let baseline = top + line.line.before + line.line.ascent;
+  Some((top, (baseline as f64 * 72.0 / TARGET_DPI as f64) as f32))
 }
 
 pub fn realize(metrics: common::WordprocessingLineMetrics, origin_y: f32) -> Option<f32> {

@@ -278,26 +278,6 @@ pub enum StrokeDashPreset {
   SystemDashDotDot,
 }
 
-impl StrokeDashPreset {
-  /// MS-ODRAW §2.4.15 uses the same repeating units as DrawingML.
-  pub(crate) fn from_office_art(value: u32) -> Option<Self> {
-    Some(match value {
-      0 => Self::Solid,
-      1 => Self::SystemDash,
-      2 => Self::SystemDot,
-      3 => Self::SystemDashDot,
-      4 => Self::SystemDashDotDot,
-      5 => Self::Dot,
-      6 => Self::Dash,
-      7 => Self::LargeDash,
-      8 => Self::DashDot,
-      9 => Self::LargeDashDot,
-      10 => Self::LargeDashDotDot,
-      _ => return None,
-    })
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

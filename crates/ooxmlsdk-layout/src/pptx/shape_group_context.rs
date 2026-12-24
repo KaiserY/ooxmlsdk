@@ -433,6 +433,17 @@ impl PPTShapeGroupContext<'_> {
       picture.shape_properties.transform2_d.as_deref(),
     );
     apply_shape_properties(&mut shape.shape, &picture.shape_properties);
+    // A standalone picture needs a contour for its blip fill. A placeholder
+    // can supply that contour even when the slide only specifies a transform.
+    if shape.shape.custom_shape_properties.geometry.is_none()
+      && picture
+        .non_visual_picture_properties
+        .application_non_visual_drawing_properties
+        .placeholder_shape
+        .is_none()
+    {
+      shape.shape.hidden = true;
+    }
     if let Some(style) = &picture.shape_style {
       shape.shape.set_shape_style_refs(style);
     }

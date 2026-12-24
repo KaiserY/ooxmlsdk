@@ -898,6 +898,10 @@ fn merge_vml_style(base: Option<&str>, direct: Option<&str>) -> Option<String> {
   })
 }
 
+pub(crate) trait VmlShadowSource {
+  fn vml_shadow(&self) -> Option<&vml::Shadow>;
+}
+
 trait VmlShapeElement {
   fn id(&self) -> Option<String>;
   fn shape_id(&self) -> Option<String>;
@@ -918,6 +922,15 @@ trait VmlShapeElement {
 
 macro_rules! impl_vml_shape_element {
   ($type:ident, $children:ident, $choice:ident $(, $origin:ident)?) => {
+    impl VmlShadowSource for vml::$type {
+      fn vml_shadow(&self) -> Option<&vml::Shadow> {
+        self.$children.iter().find_map(|child| match child {
+          vml::$choice::Shadow(shadow) => Some(shadow.as_ref()),
+          _ => None,
+        })
+      }
+    }
+
     impl VmlShapeElement for vml::$type {
       fn id(&self) -> Option<String> {
         self.id.clone()

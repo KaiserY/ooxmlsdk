@@ -35,7 +35,7 @@ pub(crate) fn paths(
   drawingml_custom_geometry::paths(&geometry, left, top, width, height)
 }
 
-pub(crate) fn follow_path_device_paths(
+pub(crate) fn device_paths(
   preset: &a::PresetTextWarp,
   left: f64,
   top: f64,
@@ -62,11 +62,11 @@ pub(crate) fn apply_to_text_items(
   target: Rect,
   paint_bounds: Rect,
   text_metrics: &mut TextMetrics,
-  preserve_curve_tangents: bool,
+  shape_size_pt: Option<(f64, f64)>,
   trailing_edge: Option<f32>,
 ) -> bool {
   let Some((left, top, right, bottom)) =
-    text_items_ink_bounds(items, text_metrics, preserve_curve_tangents)
+    text_items_ink_bounds(items, text_metrics, shape_size_pt.is_some())
   else {
     return false;
   };
@@ -90,13 +90,54 @@ pub(crate) fn apply_to_text_items(
   };
   if text_warp.boundaries.len() >= 2 {
     let warp = Arc::make_mut(&mut text_warp);
-    warp.word_envelope = preserve_curve_tangents && warp.boundaries.len() == 2;
+    if let Some(size) = shape_size_pt
+      && warp.boundaries.len() == 2
+    {
+      warp.word_envelope = true;
+      apply_device_envelope(warp, preset, target, size);
+    }
     if let Some(edge) = trailing_edge {
       warp.source_bounds.size.width.0 = right.max(edge) - left;
     }
   }
   set_text_warp(items, &text_warp);
   true
+}
+
+// Keep the original EMU-derived frame until the local device curves have
+// been sampled. Translating them to page points first changes the last cell.
+fn apply_device_envelope(
+  warp: &mut TextWarp,
+  preset: &a::PresetTextWarp,
+  target: Rect,
+  size: (f64, f64),
+) -> Option<()> {
+  use super::text_warp_projection::EnvelopeSamples;
+  use crate::units::{OFFICE_FIXED_OUTPUT_DPI, POINTS_PER_INCH};
+  const SCALE: f64 = POINTS_PER_INCH as f64 / OFFICE_FIXED_OUTPUT_DPI as f64;
+  let paths = device_paths(
+    preset,
+    0.0,
+    0.0,
+    size.0 / SCALE,
+    size.1 / SCALE,
+    drawingml_custom_geometry::ArcSubdivision::PowerPointEnvelope,
+  )?;
+  let [upper, lower] = paths.as_slice() else {
+    return None;
+  };
+  let samples = [
+    EnvelopeSamples::from_device_path(&upper.commands, SCALE)?,
+    EnvelopeSamples::from_device_path(&lower.commands, SCALE)?,
+  ];
+  let to_page = kurbo::Affine::scale(SCALE)
+    .then_translate((f64::from(target.origin.x.0), f64::from(target.origin.y.0)).into());
+  warp.boundaries = paths
+    .into_iter()
+    .map(|path| super::drawingml_geometry::transform_commands(path.commands, to_page))
+    .collect();
+  warp.envelope_samples = Some(samples);
+  Some(())
 }
 
 pub(crate) struct TextWarpLine {
@@ -176,6 +217,7 @@ pub(crate) fn apply_banded_to_text_items(
       paint_bounds,
       boundaries: pair.iter().map(|path| path.commands.clone()).collect(),
       word_envelope: true,
+      envelope_samples: None,
       follow_path: None,
       vml_fit_path: None,
       vml_trim_band: None,
@@ -259,6 +301,7 @@ pub(crate) fn text_warp(
     paint_bounds,
     boundaries,
     word_envelope: false,
+    envelope_samples: None,
     follow_path: None,
     vml_fit_path: None,
     vml_trim_band: None,
@@ -416,7 +459,7 @@ fn schema_point(point: &super::drawingml_preset_data::PointDef) -> a::Point {
 mod tests {
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
-  use super::{follow_path_device_paths, generated, paths};
+  use super::{device_paths, generated, paths};
 
   #[test]
   fn printer_centerline_preserves_native_quadrant_controls() {
@@ -433,7 +476,7 @@ mod tests {
       (141.0, 166.0, 970.0, 97.0, 187.7141876220703, 626.0),
       (305.0, 80.0, 575.0, 73.0, 96.34160614013672, 592.5),
     ] {
-      let paths = follow_path_device_paths(
+      let paths = device_paths(
         &preset,
         f64::from(x),
         f64::from(y),

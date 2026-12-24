@@ -16,6 +16,18 @@ pub(super) enum Selection {
   JpegTrial { limit: usize },
 }
 
+impl Selection {
+  /// Exclusive limit for a trial of the completed color plane, with no
+  /// source metadata. A photographic image bypasses the byte comparison.
+  pub(super) fn jpeg_limit(self) -> Option<usize> {
+    match self {
+      Self::Lossless => None,
+      Self::Jpeg => Some(usize::MAX),
+      Self::JpegTrial { limit } => Some(limit),
+    }
+  }
+}
+
 pub(super) fn below_trial_size((width, height): (u32, u32)) -> bool {
   u64::from(width) * u64::from(height) < (64 * 1024_u64).div_ceil(3)
 }
@@ -206,8 +218,7 @@ pub(super) fn png_trial_metadata_size(data: &[u8], extended_properties: bool) ->
         // rendering-intent byte adds one further inline IFD entry. Native
         // PNG/property/JPEG trials therefore cost60/80/92, not60/80/72.
         return Some(
-          60 + usize::from(gamma || srgb) * 20
-            + usize::from(srgb) * 12
+          png_exif_size(gamma, srgb)
             + usize::from(chromaticities) * (2 * 12 + 8 * 8)
             + usize::from(timestamp) * (12 + 20),
         );
@@ -218,6 +229,10 @@ pub(super) fn png_trial_metadata_size(data: &[u8], extended_properties: bool) ->
     }
     position = end;
   }
+}
+
+pub(super) fn png_exif_size(gamma: bool, srgb: bool) -> usize {
+  60 + usize::from(gamma || srgb) * 20 + usize::from(srgb) * 12
 }
 
 fn tiff_trial_metadata_size(data: &[u8]) -> Option<usize> {

@@ -229,6 +229,158 @@ fn stroke_dropouts(
   }
 }
 
+/// Grayscale text sample grids used by PowerPoint's fixed-output bitmaps.
+#[derive(Clone, Copy)]
+pub enum GlyphCoverage {
+  /// High-resolution geometry on the printer surface.
+  Printer,
+  /// Four binary samples after resolving the 4×4 glyph surface. The
+  /// alternating tie rule follows the glyph origin on the half-pixel grid.
+  Downsampled { half_pixel: bool, levels: [u8; 5] },
+}
+
+fn quarter_coverage(bits: u64, flipped: bool) -> usize {
+  let phase = u32::from(flipped);
+  [
+    (0x0033, 3 - phase),
+    (0x00cc, 2 + phase),
+    (0x3300, 2 + phase),
+    (0xcc00, 3 - phase),
+  ]
+  .into_iter()
+  .filter(|&(mask, min)| (bits & mask).count_ones() >= min)
+  .count()
+}
+
+// Approximate the centre of the Direct2D geometry AA band. At a bend
+// the half-pixel miter and the half-pixel unit bisector differ. Use
+// their midpoint, clipping the extra reach at sharp cusps. On straight
+// segments the endpoint displacements interpolate down to zero.
+fn printer_outline(path: &BezPath) -> BezPath {
+  use kurbo::{Point, Shape, Vec2};
+  let direction = path.area().signum();
+  let mut outline = BezPath::new();
+  let mut points = Vec::<Point>::new();
+  let mut close = |points: &mut Vec<Point>| {
+    if points.len() > 1 && points.first() == points.last() {
+      points.pop();
+    }
+    let len = points.len();
+    if len >= 3 {
+      let normal = |a: Point, b: Point| {
+        let edge = (b - a).normalize();
+        Vec2::new(edge.y, -edge.x)
+      };
+      let mut prev = normal(points[len - 1], points[0]);
+      for (i, &p) in points.iter().enumerate() {
+        let next = normal(p, points[(i + 1) % len]);
+        let avg = (prev + next) * 0.5;
+        let cos = avg.hypot().clamp(1e-6, 1.);
+        let reach = ((1. - cos) / cos).min(2.) * 0.25;
+        let q = p + avg * (direction * reach / cos);
+        if i == 0 {
+          outline.move_to(q);
+        } else {
+          outline.line_to(q);
+        }
+        prev = next;
+      }
+      outline.close_path();
+    }
+    points.clear();
+  };
+  kurbo::flatten(path, 1. / 64., |el| match el {
+    PathEl::MoveTo(p) => {
+      close(&mut points);
+      points.push(p);
+    }
+    PathEl::LineTo(p) if points.last() != Some(&p) => points.push(p),
+    PathEl::ClosePath => close(&mut points),
+    _ => {}
+  });
+  close(&mut points);
+  outline
+}
+
+/// Converts a closed, device-space glyph outline into an antialiased mask.
+/// Keep Bézier crossings at their natural precision until the sample grid.
+/// A single row of sample bits suffices even at printer resolution.
+pub fn grayscale_glyph_mask(
+  path: &BezPath,
+  width: u32,
+  height: u32,
+  grid: GlyphCoverage,
+) -> Option<GrayImage> {
+  if !path.is_finite() {
+    return None;
+  }
+  let adjusted;
+  let path = if matches!(grid, GlyphCoverage::Printer) {
+    adjusted = printer_outline(path);
+    &adjusted
+  } else {
+    path
+  };
+  let mut mask = empty_mask(width, height)?;
+  let n = match grid {
+    GlyphCoverage::Printer => 8,
+    GlyphCoverage::Downsampled { .. } => 4,
+  };
+  let stride = width as usize;
+  let limit = stride.checked_mul(n)?;
+  let mut bits = Vec::new();
+  bits.try_reserve_exact(stride).ok()?;
+  bits.resize(stride, 0_u64);
+  let edges = ScanEdges::new(path);
+  let mut spans = Vec::new();
+  let bounds = path.control_box();
+  for (iy, row) in mask
+    .chunks_exact_mut(stride)
+    .enumerate()
+    .take(bounds.y1.ceil() as usize)
+    .skip(bounds.y0.floor() as usize)
+  {
+    bits.fill(0);
+    for sub in 0..n {
+      let y = iy as f64 + (sub as f64 + 0.5) / n as f64;
+      spans.clear();
+      spans.extend(
+        edges
+          .at(y)
+          .map(|(edge, delta)| (crossing_x(edge, y) * n as f64, delta)),
+      );
+      spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+      let mut winding = 0;
+      let mut first = 0;
+      for &(x, delta) in &spans {
+        if winding == 0 {
+          first = (x - 0.5).ceil() as usize;
+        }
+        winding += delta;
+        if winding == 0 {
+          // The downsampled TrueType mask includes both endpoints.
+          let end = match grid {
+            GlyphCoverage::Printer => (x - 0.5).ceil(),
+            GlyphCoverage::Downsampled { .. } => (x + 0.5).floor(),
+          } as usize;
+          for i in first..end.min(limit) {
+            bits[i / n] |= 1 << (sub * n + i % n);
+          }
+        }
+      }
+    }
+    for (dst, &value) in row.iter_mut().zip(&bits) {
+      *dst = match grid {
+        GlyphCoverage::Printer => ((value.count_ones() * 255 + 32) / 64) as u8,
+        GlyphCoverage::Downsampled { half_pixel, levels } => {
+          levels[quarter_coverage(value, half_pixel)]
+        }
+      };
+    }
+  }
+  Some(mask)
+}
+
 /// Allocates a cleared A8 surface with checked dimensions.
 pub fn empty_mask(width: u32, height: u32) -> Option<GrayImage> {
   if width == 0 || height == 0 {
@@ -446,6 +598,15 @@ fn first_column(x: f64, origin: f64, width: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn quarter_samples_alternate_half_coverage_ties() {
+    // Native DirectWrite staircase with x,y >= 1/4 and x,y >= 1/2.
+    assert_eq!(super::quarter_coverage(0xeee0, false), 3);
+    assert_eq!(super::quarter_coverage(0xeee0, true), 1);
+    assert_eq!(super::quarter_coverage(0xcc00, false), 1);
+    assert_eq!(super::quarter_coverage(0xeeee, true), 3);
+  }
+
   #[test]
   fn monochrome_stems_include_pixel_centers_on_both_edges() {
     use super::{FillRule, point_sample_mask, truetype_glyph_mask};

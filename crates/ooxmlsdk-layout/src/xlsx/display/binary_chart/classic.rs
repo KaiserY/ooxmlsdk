@@ -542,7 +542,7 @@ impl Legend {
       return false;
     };
     let key = points((row.key_metric + 1) / 2);
-    let gap = excel_chart::manual_filled_legend_key_gap(key, 1.);
+    let gap = excel_chart::filled_legend_key_gap(key, 1.);
     let mut style = self.style.clone();
     style.font_size_pt = printer(style.font_size_pt);
     for (i, (x, y)) in row.positions.into_iter().enumerate() {
@@ -1058,7 +1058,7 @@ impl<'a> ValueAxis<'a> {
     plot.left + plot.width * self.crossing
   }
 
-  fn draw_ticks(&self, paint: &mut Paint<'_>, import: &ExcelImport, plot: Plot) {
+  fn draw_ticks(&self, paint: &mut Paint<'_>, import: &ExcelImport, plot: Plot, snap: bool) {
     let axis = self.axis;
     let cross = self.x(plot);
     let right = plot.left + plot.width;
@@ -1079,7 +1079,8 @@ impl<'a> ValueAxis<'a> {
     style.font_size_pt = printer(style.font_size_pt);
     let direction = if self.crossing >= 1. { 1. } else { -1. };
     for (value, label) in &self.ticks {
-      let at = plot.y(*value, self.scale);
+      let center = plot.y(*value, self.scale);
+      let at = plot.tick_y(center, snap);
       if at != zero
         && let Some((color, width)) = major_y
       {
@@ -1094,7 +1095,7 @@ impl<'a> ValueAxis<'a> {
         if angle == 0. {
           paint.text(
             cross + direction * gap,
-            at + offset,
+            center + offset,
             if direction > 0. { 0. } else { 1. },
             label,
             &style,
@@ -1105,7 +1106,7 @@ impl<'a> ValueAxis<'a> {
           let cx = cross + direction * (gap + (width * cos.abs() + line * sin.abs()) * 0.5);
           cartesian::rotated(
             paint,
-            (cx - offset * sin, at + offset * cos),
+            (cx - offset * sin, center + offset * cos),
             angle,
             0.5,
             label,
@@ -1355,14 +1356,14 @@ pub(super) fn draw(
       &horizontal,
     );
   } else {
-    primary.draw_ticks(paint, import, plot);
+    primary.draw_ticks(paint, import, plot, sheet_grid.is_some());
     if let Some(secondary) = &secondary {
-      secondary.draw_ticks(paint, import, plot);
+      secondary.draw_ticks(paint, import, plot, sheet_grid.is_some());
     }
     if data.scatter.is_some()
       && let Some((color, width)) = major_x
     {
-      for at in data.horizontal_ticks(plot, count) {
+      for at in data.horizontal_ticks(plot, count, sheet_grid.is_some()) {
         if at != cross {
           grid_line(
             paint,
@@ -1406,7 +1407,7 @@ pub(super) fn draw(
       .is_none_or(|t| t.major_tick_type != 0)
       && let Some((color, pen)) = x_pen
     {
-      for x in data.horizontal_ticks(plot, count) {
+      for x in data.horizontal_ticks(plot, count, sheet_grid.is_some()) {
         paint.line((x, zero), (x, zero + h_tick), pen, color);
       }
     }

@@ -188,6 +188,57 @@ fn push_worksheet_diagram_background(
   }
 }
 
+fn diagram_emf_aspect(bytes: &[u8]) -> Option<f32> {
+  use emfsdk::emf::{EmfMetafileRef, EmfRecordData};
+
+  let [_, _, width, height] = emfsdk::render::metafile_image_bounds(bytes)?.pixels;
+  let emf = EmfMetafileRef::from_bytes(bytes).ok()?;
+  let aspect = width as f32 / height as f32;
+  // A text-bearing EMF uses the square-pixel playback surface. For a vector
+  // picture Excel applies the recording device's integer DPI on each axis.
+  if crate::render::emf_wmf::classic_emf_has_text(emf) {
+    return Some(aspect);
+  }
+  let EmfRecordData::Header(header) = emf.header().parse_data().ok()? else {
+    return None;
+  };
+  let dpi = |pixels: i32, mm: i32| (pixels as f32 * 25.4 / mm as f32).round().max(1.0);
+  let dx = dpi(header.device.cx, header.millimeters.cx);
+  let dy = dpi(header.device.cy, header.millimeters.cy);
+  Some(aspect * dy / dx)
+}
+
+fn diagram_picture_rect(fill: &a::BlipFill, bytes: &[u8], rect: CellRect) -> CellRect {
+  let Some(a::BlipFillChoice::Stretch(stretch)) = &fill.blip_fill_choice else {
+    return rect;
+  };
+  let Some(edges) = stretch.fill_rectangle.as_ref() else {
+    return rect;
+  };
+  let mut inset = drawing::drawingml_fill_insets(edges);
+  // SmartArt materializes an empty fillRect as symmetric, whole-percent
+  // outsets. Only the image grows. The node's path remains its clip.
+  if inset == ImageCrop::default()
+    && fill.source_rectangle.is_none()
+    && rect.width_pt > 0.0
+    && rect.height_pt > 0.0
+    && let Some(aspect) = diagram_emf_aspect(bytes)
+  {
+    let ratio = aspect * rect.height_pt / rect.width_pt;
+    let outset = |scale: f32| -((scale - 1.0).max(0.0) * 50.0).round() / 100.0;
+    inset.left = outset(ratio);
+    inset.right = inset.left;
+    inset.top = outset(ratio.recip());
+    inset.bottom = inset.top;
+  }
+  CellRect {
+    x_pt: rect.x_pt + inset.left * rect.width_pt,
+    y_pt: rect.y_pt + inset.top * rect.height_pt,
+    width_pt: rect.width_pt * (1.0 - inset.left - inset.right),
+    height_pt: rect.height_pt * (1.0 - inset.top - inset.bottom),
+  }
+}
+
 fn push_worksheet_diagram_blip(
   items: &mut Vec<PageItem>,
   data: &drawing::DiagramDataCatalog,
@@ -205,6 +256,11 @@ fn push_worksheet_diagram_blip(
     return false;
   };
   let tile = drawing::shape_blip_tile(fill);
+  let rect = if clip_path.is_empty() {
+    rect
+  } else {
+    diagram_picture_rect(fill, &resource.data, rect)
+  };
   let items_before = items.len();
   items.extend(drawingml_blip_fill_items(
     drawing::drawingml_blip_crop(fill),

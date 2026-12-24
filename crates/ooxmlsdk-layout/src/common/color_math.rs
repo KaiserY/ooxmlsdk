@@ -47,14 +47,6 @@ impl HslColor {
     .components;
     rgb.map(normalized_to_u8)
   }
-
-  pub(crate) fn apply_tint(&mut self, amount: f32) {
-    self.lightness = (self.lightness * (1.0 - amount) + amount).clamp(0.0, 1.0);
-  }
-
-  pub(crate) fn apply_shade(&mut self, amount: f32) {
-    self.lightness = (self.lightness * amount).clamp(0.0, 1.0);
-  }
 }
 
 pub(crate) fn drawingml_srgb_unit_to_u8(channel: f64) -> u8 {

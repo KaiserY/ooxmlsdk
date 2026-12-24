@@ -151,7 +151,7 @@ pub(super) fn push_empty_chart_labels(
     clip,
     &mut metrics,
     super::ChartTextClipSlack {
-      clip_vertically: true,
+      vertical: super::ChartVerticalClip::Bounds,
       ..DEFAULT_CHART_TEXT_CLIP_SLACK
     },
     &[],

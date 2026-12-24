@@ -1,15 +1,15 @@
 //! Preserve the cell-grid and row-frame owners of Word table rules.
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Coordinates {
   logical_grid_left: f64,
   logical_grid_right: f64,
   body_x: i64,
   first_grid_twips: i64,
   leading_half_pixels: i64,
-  dotted_first_row: bool,
-  dotted_last_row: bool,
+  first_row: bool,
+  last_row: bool,
   lower_edge: bool,
   solid_cell_bounds: bool,
   bitmap_story: bool,
@@ -21,7 +21,7 @@ fn border_twips(border: Option<BorderStyle>) -> i64 {
   })
 }
 
-fn paint_width(border: Option<BorderStyle>) -> i64 {
+pub(super) fn paint_width(border: Option<BorderStyle>) -> i64 {
   border.map_or(0, |border| {
     if border.width_pt > 0.0 {
       (border_twips(Some(border)) * 5 / 12).max(1)
@@ -59,6 +59,24 @@ fn simple_row(table: &Table, row: &TableRow) -> bool {
     .into_iter()
     .all(simple)
   })
+}
+
+// With open sides the legacy percentage frame has no outside pen half
+// to place. Its horizontal strips use the positioned cell grid, also when
+// an inside dash is inherited or suppressed by the adjacent cells.
+fn open_horizontal_grid(table: &Table, row: &TableRow) -> bool {
+  let Some(last) = row.cells.len().checked_sub(1) else {
+    return false;
+  };
+  vertical_border(table, row, 0, true).is_none()
+    && vertical_border(table, row, last, false).is_none()
+    && row_table_borders(table, row).is_none_or(|borders| {
+      simple(borders.top) && simple(borders.inside_horizontal) && simple(borders.bottom)
+    })
+    && row
+      .cells
+      .iter()
+      .all(|cell| simple(cell.borders.top) && simple(cell.borders.bottom))
 }
 
 // Uniform dotted rules share the solid grid producer, but retain separate
@@ -111,7 +129,7 @@ impl Coordinates {
     frame: &TableFrame,
     row: &TableRow,
   ) -> Option<Self> {
-    Self::for_owned_row(table, frame, row, table.wordprocessing_shape_paint_grid)
+    Self::for_owned_row(table, frame, row, table.uses_shape_paint_grid())
   }
 
   fn for_owned_row(
@@ -142,16 +160,17 @@ impl Coordinates {
       .is_some();
     // Modern percentage widths resolve the column grid without selecting
     // another rule painter. Native width-type, pen-width and margin-phase
-    // controls retain the same device origins at 80% and 100%. Legacy
-    // percentage frames have an independently positioned grid origin; keep
-    // that producer, nested/overflow stories and non-solid rules separate.
+    // controls retain the same device origins at 80% and 100%. Bounded
+    // legacy percentage frames have an independently positioned grid origin.
     let inline_percentage_grid = frame.full_width_horizontal_borders
-      && frame.block.compatibility_mode >= 15
-      && !table.align_leading_cell_content
       && table.placement.is_none()
       && table.containing_table_layout.is_none()
       && table.preferred_width_pct.is_some()
-      && simple_row(table, row);
+      && if frame.block.compatibility_mode < 15 {
+        table.align_leading_cell_content && open_horizontal_grid(table, row)
+      } else {
+        !table.align_leading_cell_content && simple_row(table, row)
+      };
     if (table.placement.is_some() && !legacy_floating_grid)
       || table.following_text_flow
       || table.right_to_left
@@ -162,10 +181,10 @@ impl Coordinates {
         && !legacy_floating_grid
         && !inline_percentage_grid
         && !dotted)
-      // Margin-consuming rows partition their print frame before drawing
-      // the rule (native table-indent controls). Their vertical parent is
-      // not the unpartitioned grid supplied to this primitive.
-      || inline_collapsed_row_has_vertical_margin_overlap(table, row)
+      // Top and bottom padding change the row height but leave the outer
+      // solid grid on the same printer coordinates.
+      || (inline_collapsed_row_has_vertical_margin_overlap(table, row)
+        && (table.containing_table_layout.is_some() || !simple_row(table, row)))
       || row_has_separate_borders(table, row)
       || row.grid_before != 0
       // Omitted trailing cells shorten the painted interval without changing
@@ -197,26 +216,44 @@ impl Coordinates {
     } else {
       first.map_or(0.0, |border| f64::from(border.width_pt) / 2.0)
     };
-    Some(Self {
-      logical_grid_left: f64::from(frame.row_grid_origin(row)),
-      logical_grid_right: f64::from(frame.row_grid_end(row)),
-      body_x: wordprocessing_table_device::source_coordinate_precise(
-        f64::from(frame.row_grid_origin(row)) - first_half,
-      ),
-      // Native cell coordinates contain the first physical row's leading
-      // half in whole twips, including the odd twip. Later rows retain that
-      // grid, even when their own leading rule differs or the first is nil.
-      first_grid_twips: if content_aligned {
-        0
+    let logical_grid_left = f64::from(frame.row_grid_origin(row));
+    let (body_x, first_grid_twips) =
+      if content_aligned && table.shape_host == Some(crate::docx::TableShapeHost::EffectTextBox) {
+        // The edit edge of an effected WPS story is in whole twips. Resolve
+        // its padding on the printer grid and retain tblInd in the local grid.
+        let padding = leading_cell_inset(table, first_row);
+        let indent = (table.indent_left_pt * units::TWIPS_PER_POINT).round() as i64;
+        let edit_twips = ((frame.row_grid_origin(row) + padding - table.indent_left_pt)
+          * units::TWIPS_PER_POINT)
+          .floor();
+        (
+          wordprocessing_table_device::source_coordinate(edit_twips / units::TWIPS_PER_POINT)
+            - wordprocessing_table_device::source_coordinate(padding),
+          indent,
+        )
       } else {
-        (border_twips(first) + 1) / 2
-      },
+        // The first physical row's leading half includes the odd twip.
+        // Later rows retain it even when their own leading rule differs.
+        (
+          wordprocessing_table_device::source_coordinate_precise(logical_grid_left - first_half),
+          if content_aligned {
+            0
+          } else {
+            (border_twips(first) + 1) / 2
+          },
+        )
+      };
+    Some(Self {
+      logical_grid_left,
+      logical_grid_right: f64::from(frame.row_grid_end(row)),
+      body_x,
+      first_grid_twips,
       leading_half_pixels: (paint_width(leading) + 1) / 2,
-      dotted_first_row: table
+      first_row: table
         .rows
         .first()
         .is_some_and(|first| std::ptr::eq(first, row)),
-      dotted_last_row: table
+      last_row: table
         .rows
         .last()
         .is_some_and(|last| std::ptr::eq(last, row)),
@@ -233,14 +270,141 @@ impl Coordinates {
     self.body_x - self.leading_half_pixels + local
   }
 
-  pub(super) fn with_solid_cell_bounds(mut self) -> Self {
-    self.solid_cell_bounds = true;
-    self
+  pub(super) fn for_solid_cell(
+    coordinates: Option<Self>,
+    table: &Table,
+    frame: &TableFrame,
+    row: &TableRow,
+  ) -> Option<Self> {
+    if let Some(coordinates) = coordinates {
+      return Some(Self {
+        solid_cell_bounds: true,
+        ..coordinates
+      });
+    }
+    // A compound side owns its bands and corners. A simple rule meeting
+    // it still uses the printer grid. Its resolved ends are offsets from
+    // the body origin and already include the junction insets.
+    if !vertical_border(table, row, 0, true).is_some_and(|border| border.compound) {
+      return None;
+    }
+    let left = frame.block.content_left_pt;
+    Some(Self {
+      logical_grid_left: f64::from(left),
+      logical_grid_right: f64::from(frame.row_grid_end(row)),
+      body_x: wordprocessing_table_device::source_coordinate(left),
+      solid_cell_bounds: true,
+      ..Self::default()
+    })
   }
 
   pub(super) fn lower_edge(mut self) -> Self {
     self.lower_edge = true;
     self
+  }
+
+  pub(super) fn paint_top_remainder(
+    self,
+    page: &mut Page,
+    (left, y, right): (f32, f32, f32),
+    border: BorderStyle,
+    top_margin: f32,
+    sides: [Option<BorderStyle>; 2],
+    paint: ShadingPaint,
+  ) {
+    // Word paints the common row padding after the solid pen. Convert
+    // the nominal rule and padding together, then subtract the truncated
+    // pen. Rounding the two lengths separately can lose a printer dot.
+    let origin = wordprocessing_table_device::source_coordinate(y);
+    let top = origin + paint_width(Some(border));
+    let bottom =
+      origin + wordprocessing_table_device::source_coordinate(border.width_pt + top_margin);
+    if top >= bottom {
+      return;
+    }
+    let left = self.grid_x(left) + self.leading_half_pixels + paint_width(sides[0]) / 2;
+    let right = self.grid_x(right) + self.leading_half_pixels - (paint_width(sides[1]) + 1) / 2;
+    if left >= right {
+      return;
+    }
+    let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, (left, top, right, bottom));
+    page.items.push(PageItem::Fill(FillItem {
+      x_pt,
+      y_pt,
+      width_pt,
+      height_pt,
+      paint,
+    }));
+  }
+
+  pub(super) fn vertical_end(self, y: f32, border: Option<BorderStyle>) -> i64 {
+    if self.last_row
+      && simple(border)
+      && let Some(border) = border
+    {
+      Self::closing_top(f64::from(y), border)
+    } else {
+      wordprocessing_table_device::source_coordinate(y)
+    }
+  }
+
+  // Anchor the closing strip and the vertical endpoint to the same
+  // outside edge before subtracting the integral printer pen.
+  fn closing_top(y: f64, border: BorderStyle) -> i64 {
+    wordprocessing_table_device::source_coordinate_precise(y + f64::from(border.width_pt))
+      - paint_width(Some(border))
+  }
+
+  pub(super) fn paint_vertical_dashes(
+    self,
+    page: &mut Page,
+    (x, origin, end): (f32, i64, i64),
+    inset: TableVerticalJoinInset,
+    border: BorderStyle,
+  ) -> bool {
+    let Some(device) =
+      wordprocessing_table_device::page_coordinates(page.setup.width_pt, page.setup.height_pt)
+    else {
+      return false;
+    };
+    let edge = origin + inset.paint_dots;
+    let start = origin + wordprocessing_table_device::source_coordinate(inset.layout_pt);
+    if border.dash_pattern == BorderDashPattern::Dotted {
+      let width = paint_width(Some(border));
+      let center = self.grid_x(x) + self.leading_half_pixels - width.rem_euclid(2);
+      for (from, to) in [(edge, start.min(end)), (start, end)] {
+        if from < to {
+          push_line_item(
+            page,
+            device.map_device_point(center, from),
+            device.map_device_point(center, to),
+            (width as f32 * 0.12).max(0.14),
+            border.color,
+            border.dash_pattern,
+          );
+        }
+      }
+      return true;
+    }
+    let pattern = word_table_fine_dash_pattern(border.width_pt);
+    let width = i64::from(pattern.thickness_dot_count);
+    let left = self.grid_x(x) + self.leading_half_pixels - (width + 1) / 2;
+    let mut emit = |start, end, data| {
+      let rect = device.map_device_bitmap_rectangle((left, start, width, end - start));
+      push_word_border_bitmap(page, rect, data, WORD_TABLE_BORDER_BITMAP_CONTENT_TYPE);
+    };
+    // The grid brush skips the preceding device samples up to the first
+    // dot of this strip. At a period boundary it starts at sample zero.
+    // Native 20-dot masks at offsets 0, 3, 7, 10 and 17 distinguish this
+    // inclusive start from the free-standing vertical pen's page phase.
+    let phase = |y: i64| (y.rem_euclid(i64::from(pattern.period_dot_count)) - 1).max(0);
+    // A wider perpendicular can leave a prefix between the two rounded
+    // endpoints. Word starts a fresh tile group at the cell's print inset.
+    if start > edge {
+      vertical_dash_tiles(pattern, edge, start, phase(edge), border.color, &mut emit);
+    }
+    vertical_dash_tiles(pattern, start, end, phase(start), border.color, emit);
+    true
   }
 
   pub(super) fn paint(
@@ -272,9 +436,12 @@ impl Coordinates {
       } else {
         (self.grid_x(x1.min(x2)), self.grid_x(x1.max(x2)) + thickness)
       };
-      let top = wordprocessing_table_device::source_coordinate_precise(
-        f64::from(y1) - f64::from(border.width_pt) / 2.0,
-      );
+      let half = f64::from(border.width_pt) / 2.0;
+      let top = if self.lower_edge && self.last_row && self.solid_cell_bounds {
+        Self::closing_top(f64::from(y1) - half, border)
+      } else {
+        wordprocessing_table_device::source_coordinate_precise(f64::from(y1) - half)
+      };
       (left, top, right - left, thickness)
     } else {
       let top = wordprocessing_table_device::source_coordinate(y1.min(y2));
@@ -322,7 +489,7 @@ impl Coordinates {
           // vertical until the final row. Outside upper corners retain the
           // vertical side's square. Cell strips restart their dash phase.
           let vertical = if self.lower_edge {
-            !self.dotted_last_row
+            !self.last_row
           } else {
             outer
           };
@@ -338,10 +505,7 @@ impl Coordinates {
           // trailing corner is emitted by this cell.
           if x == left || outer {
             stroke(from, to);
-            if outer
-              && (self.lower_edge && self.dotted_last_row
-                || !self.lower_edge && self.dotted_first_row)
-            {
+            if outer && (self.lower_edge && self.last_row || !self.lower_edge && self.first_row) {
               stroke(from, to);
             }
           }
@@ -386,6 +550,46 @@ mod tests {
   use super::*;
 
   #[test]
+  fn cell_brush_remainder_depends_on_pen_width_across_grid_phases() {
+    let grid = Coordinates::default();
+    for y in [165.724, 165.774, 165.824, 165.874] {
+      for (width_pt, margin, dots) in [
+        (0.5, 0.0, 0),
+        (1.0, 0.0, 0),
+        (1.5, 0.0, 1),
+        (2.25, 0.0, 1),
+        (1.0, 0.15, 2),
+        (1.0, 0.7, 6),
+        (1.0, 1.0, 9),
+        (1.5, 0.7, 6),
+        (2.25, 0.7, 7),
+      ] {
+        let mut page = empty_page(PageSetup::default(), 0);
+        let paint = ShadingPaint::Solid(RgbColor::default());
+        grid.paint_top_remainder(
+          &mut page,
+          (0.0, y, 48.0),
+          BorderStyle {
+            width_pt,
+            ..Default::default()
+          },
+          margin,
+          [None; 2],
+          paint,
+        );
+        assert_eq!(page.items.len(), usize::from(dots > 0));
+        if dots > 0 {
+          let PageItem::Fill(strip) = &page.items[0] else {
+            panic!("expected cell shading");
+          };
+          assert_eq!(strip.paint, paint);
+          assert!((strip.height_pt - dots as f32 * 0.12).abs() < 0.001);
+        }
+      }
+    }
+  }
+
+  #[test]
   fn unequal_vertical_rules_keep_their_own_pen_half_on_a_shared_grid() {
     let coordinates = Coordinates {
       logical_grid_left: 83.825,
@@ -393,8 +597,8 @@ mod tests {
       body_x: 699,
       first_grid_twips: 0,
       leading_half_pixels: 9,
-      dotted_first_row: true,
-      dotted_last_row: true,
+      first_row: true,
+      last_row: true,
       lower_edge: false,
       solid_cell_bounds: false,
       bitmap_story: false,
@@ -437,15 +641,15 @@ mod tests {
       body_x: 664,
       first_grid_twips: 0,
       leading_half_pixels: 1,
-      dotted_first_row: true,
-      dotted_last_row: false,
+      first_row: true,
+      last_row: false,
       lower_edge: false,
       solid_cell_bounds: false,
       bitmap_story: false,
     };
     for (row, top, bottom) in [(0, 221.65, 231.65), (1, 231.65, 241.7)] {
-      coordinates.dotted_first_row = row == 0;
-      coordinates.dotted_last_row = row == 1;
+      coordinates.first_row = row == 0;
+      coordinates.last_row = row == 1;
       for [left, right] in [[79.65, 196.4], [196.4, 379.65]] {
         if row == 0 {
           assert!(coordinates.paint(&mut page, (left, top + 0.125, right, top + 0.125), border));
@@ -545,8 +749,8 @@ mod tests {
           ),
           first_grid_twips: (border_twips(Some(border)) + 1) / 2,
           leading_half_pixels: (expected_width + 1) / 2,
-          dotted_first_row: false,
-          dotted_last_row: false,
+          first_row: false,
+          last_row: false,
           lower_edge: false,
           solid_cell_bounds: false,
           bitmap_story: false,
@@ -567,8 +771,8 @@ mod tests {
       body_x: 472,
       first_grid_twips: 0,
       leading_half_pixels: 3,
-      dotted_first_row: false,
-      dotted_last_row: false,
+      first_row: false,
+      last_row: false,
       lower_edge: false,
       solid_cell_bounds: false,
       bitmap_story: false,
@@ -589,8 +793,8 @@ mod tests {
         body_x,
         first_grid_twips: 0,
         leading_half_pixels: 0,
-        dotted_first_row: true,
-        dotted_last_row: false,
+        first_row: true,
+        last_row: false,
         lower_edge: false,
         solid_cell_bounds: false,
         bitmap_story: true,

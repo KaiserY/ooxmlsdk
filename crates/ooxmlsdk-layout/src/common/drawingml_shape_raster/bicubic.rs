@@ -8,6 +8,7 @@ use super::{
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum PictureBoundary {
+  Effect,
   PaintedFrame,
   FlatPicture,
   SolidMesh,
@@ -30,10 +31,21 @@ fn axis_spans(
   let step = f64::from(source) / f64::from(extent);
   let origin = f64::from(origin);
   let scale = step.max(1.0);
+  // A filtered bitmap clips to the GDI+ scanline grid. Keep its original
+  // fractional texture phase even when the last pixel falls outside.
+  let edge = |v: f64| {
+    if boundary == PictureBoundary::Effect {
+      (v * 16.0 + 0.5).floor() / 16.0
+    } else {
+      v
+    }
+  };
+  let covered = edge(origin)..edge(origin + f64::from(extent));
   (0..target)
     .map(|pixel| {
-      let offset = f64::from(pixel) + 0.5 - origin;
-      if !(0.0..f64::from(extent)).contains(&offset) {
+      let center = f64::from(pixel) + 0.5;
+      let offset = center - origin;
+      if !covered.contains(&center) {
         return FilterSpan {
           start: 0,
           weights: Vec::new(),
@@ -166,6 +178,19 @@ pub(super) fn draw_picture(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn effect_clips_the_last_scanline_without_shifting_the_texture() {
+    let spans = |boundary| axis_spans(10, 9, 0.44, 8.08, false, 0.0, boundary);
+    let plain = spans(PictureBoundary::FlatPicture);
+    let effect = spans(PictureBoundary::Effect);
+    assert!(!plain[8].weights.is_empty());
+    assert!(effect[8].weights.is_empty());
+    for (a, b) in plain[..8].iter().zip(&effect) {
+      assert_eq!(a.start, b.start);
+      assert_eq!(a.weights, b.weights);
+    }
+  }
 
   #[test]
   fn high_quality_bicubic_scanline_matches_draw_image() {

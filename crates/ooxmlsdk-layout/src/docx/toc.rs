@@ -1031,6 +1031,8 @@ struct TocEntrySource {
 struct TocEmphasis {
   bold: bool,
   italic: bool,
+  shading: Option<RgbColor>,
+  highlight: Option<Option<RgbColor>>,
 }
 
 #[derive(Clone, Debug)]
@@ -2150,6 +2152,16 @@ fn toc_inline_emphasis(
     let emphasis = TocEmphasis {
       bold: run.style.bold && !base.bold,
       italic: run.style.italic && !base.italic,
+      // Word copies character formatting into the regenerated title. The
+      // heading paragraph's own background does not replace the TOC style.
+      shading: run
+        .style
+        .wordprocessing_run_shading
+        .filter(|&color| Some(color) != base.wordprocessing_run_shading),
+      highlight: run
+        .style
+        .wordprocessing_run_highlight
+        .filter(|&color| Some(color) != base.wordprocessing_run_highlight),
     };
     for ch in run.text.chars() {
       let ch = match ch {
@@ -2823,22 +2835,26 @@ fn build_toc_entry_paragraph(
       .map_or(&run_style, |(_, style)| style);
     rebuild_toc_tab_stops(&mut paragraph, entry, number_style, layout);
   }
-  let title_start = if let Some((length, style)) = numbering_prefix {
-    paragraph.inlines.push(InlineItem::Text(TextRun {
-      text: entry.text[..length].to_string(),
+  let text_run = |text: String, style: TextStyle, dynamic_field| {
+    InlineItem::Text(TextRun {
+      text,
       style,
       hyperlink_url: hyperlink_url.clone(),
-      dynamic_field: None,
+      dynamic_field,
       style_ref_keys: Vec::new(),
       style_ref_text: None,
       style_ref_numbering_text: None,
       preserve_text_portion: false,
-    }));
+    })
+  };
+  let mut title_cursor = if let Some((length, style)) = numbering_prefix {
+    paragraph
+      .inlines
+      .push(text_run(entry.text[..length].to_owned(), style, None));
     length
   } else {
     0
   };
-  let mut title_cursor = title_start;
   for span in &entry.emphasis {
     let start = span.range.start.max(title_cursor);
     let end = span.range.end.min(entry.text.len());
@@ -2846,98 +2862,54 @@ fn build_toc_entry_paragraph(
       continue;
     }
     if title_cursor < start {
-      paragraph.inlines.push(InlineItem::Text(TextRun {
-        text: entry.text[title_cursor..start].to_string(),
-        style: run_style.clone(),
-        hyperlink_url: hyperlink_url.clone(),
-        dynamic_field: None,
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        preserve_text_portion: false,
-      }));
+      paragraph.inlines.push(text_run(
+        entry.text[title_cursor..start].to_owned(),
+        run_style.clone(),
+        None,
+      ));
     }
     let mut style = run_style.clone();
     style.bold |= span.emphasis.bold;
     style.italic |= span.emphasis.italic;
-    paragraph.inlines.push(InlineItem::Text(TextRun {
-      text: entry.text[start..end].to_string(),
-      style,
-      hyperlink_url: hyperlink_url.clone(),
-      dynamic_field: None,
-      style_ref_keys: Vec::new(),
-      style_ref_text: None,
-      style_ref_numbering_text: None,
-      preserve_text_portion: false,
-    }));
+    properties::merge_run_background(&mut style, span.emphasis.shading, span.emphasis.highlight);
+    paragraph
+      .inlines
+      .push(text_run(entry.text[start..end].to_owned(), style, None));
     title_cursor = end;
   }
   if title_cursor < entry.text.len() {
-    paragraph.inlines.push(InlineItem::Text(TextRun {
-      text: entry.text[title_cursor..].to_string(),
-      style: run_style.clone(),
-      hyperlink_url: hyperlink_url.clone(),
-      dynamic_field: None,
-      style_ref_keys: Vec::new(),
-      style_ref_text: None,
-      style_ref_numbering_text: None,
-      preserve_text_portion: false,
-    }));
+    paragraph.inlines.push(text_run(
+      entry.text[title_cursor..].to_owned(),
+      run_style.clone(),
+      None,
+    ));
   }
 
   if !entry.omit_page_number {
-    if let Some(separator) = spec.page_separator {
-      paragraph.inlines.push(InlineItem::Text(TextRun {
-        text: separator.to_string(),
-        style: run_style.clone(),
-        hyperlink_url: hyperlink_url.clone(),
-        dynamic_field: None,
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        preserve_text_portion: false,
-      }));
-    } else {
-      if !layout.rebuild_tabs_from_style {
-        ensure_toc_page_tab_stop(&mut paragraph, layout.page);
-      }
-      paragraph.inlines.push(InlineItem::Text(TextRun {
-        text: "\t".to_string(),
-        style: run_style.clone(),
-        hyperlink_url: hyperlink_url.clone(),
-        dynamic_field: None,
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        preserve_text_portion: false,
-      }));
+    if spec.page_separator.is_none() && !layout.rebuild_tabs_from_style {
+      ensure_toc_page_tab_stop(&mut paragraph, layout.page);
     }
+    paragraph.inlines.push(text_run(
+      spec.page_separator.unwrap_or('\t').to_string(),
+      run_style.clone(),
+      None,
+    ));
     if let Some(prefix) = entry.chapter_prefix.as_deref() {
-      paragraph.inlines.push(InlineItem::Text(TextRun {
-        text: format!("{prefix}{}", spec.chapter_separator),
-        style: run_style.clone(),
-        hyperlink_url: hyperlink_url.clone(),
-        dynamic_field: None,
-        style_ref_keys: Vec::new(),
-        style_ref_text: None,
-        style_ref_numbering_text: None,
-        preserve_text_portion: false,
-      }));
+      paragraph.inlines.push(text_run(
+        format!("{prefix}{}", spec.chapter_separator),
+        run_style.clone(),
+        None,
+      ));
     }
-    paragraph.inlines.push(InlineItem::Text(TextRun {
-      text: "1".to_string(),
-      style: run_style,
-      hyperlink_url,
-      dynamic_field: Some(DynamicFieldKind::PageRef {
+    paragraph.inlines.push(text_run(
+      "1".to_owned(),
+      run_style,
+      Some(DynamicFieldKind::PageRef {
         bookmark_name: Arc::<str>::from(bookmark_name),
         number_format: FieldNumberFormat::PageStyle,
         relative_position: false,
       }),
-      style_ref_keys: Vec::new(),
-      style_ref_text: None,
-      style_ref_numbering_text: None,
-      preserve_text_portion: false,
-    }));
+    ));
   }
   paragraph
 }
@@ -3606,6 +3578,7 @@ mod tests {
       let expected = TocEmphasis {
         bold: bold && !base_bold,
         italic: italic && !base_italic,
+        ..TocEmphasis::default()
       };
       if expected == TocEmphasis::default() {
         assert!(spans.is_empty());
@@ -3623,6 +3596,16 @@ mod tests {
     let spec = TocSpec::parse(r#"TOC \o "1-3" \h"#).unwrap();
     let mut heading = test_paragraph("");
     heading.inlines.clear();
+    let shade = RgbColor {
+      r: 250,
+      g: 220,
+      b: 120,
+    };
+    let marker = RgbColor {
+      r: 0,
+      g: 255,
+      b: 255,
+    };
     for (text, bold, italic) in [("  Ä  ", true, false), ("\tB\nC  ", false, true)] {
       let mut part = test_paragraph(text);
       let InlineItem::Text(run) = &mut part.inlines[0] else {
@@ -3631,6 +3614,7 @@ mod tests {
       run.style.bold = bold;
       run.style.italic = italic;
       run.style.font_size_pt = 18.0;
+      properties::merge_run_background(&mut run.style, Some(shade), italic.then_some(Some(marker)));
       heading.inlines.push(part.inlines.remove(0));
     }
     let text = paragraph_toc_source_text(&heading, &spec).unwrap();
@@ -3692,11 +3676,14 @@ mod tests {
       .font_size_pt;
     assert!(runs.iter().all(|run| run.style.font_size_pt == toc_size));
     assert!(runs.iter().all(|run| run.style.use_windows_font_metrics));
+    assert_eq!(runs[0].style.highlight, Some(shade));
+    assert_eq!(runs[1].style.highlight, Some(marker));
+    assert_eq!(runs[1].style.wordprocessing_run_shading, Some(shade));
     assert!(
       runs
         .iter()
         .filter(|run| run.text == "\t" || run.dynamic_field.is_some())
-        .all(|run| !run.style.bold && !run.style.italic)
+        .all(|run| !run.style.bold && !run.style.italic && run.style.highlight.is_none())
     );
     heading.style_ref_text = Some(Arc::from("Substituted reference"));
     assert!(toc_source_emphasis(&heading, "Substituted reference", &spec, &styles).is_empty());
@@ -4563,7 +4550,7 @@ mod tests {
   fn test_table(blocks: Vec<Block>) -> Table {
     Table {
       recovered_absolute_grid: false,
-      wordprocessing_shape_paint_grid: false,
+      shape_host: None,
       column_widths_pt: vec![300.0],
       preferred_width_pt: None,
       preferred_width_pct: None,

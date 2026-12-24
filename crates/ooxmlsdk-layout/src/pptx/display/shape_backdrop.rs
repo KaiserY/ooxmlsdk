@@ -145,6 +145,17 @@ impl ShapeBackdrop {
     }
     let mut casts_front_text = false;
     let layer = if identity {
+      // Without a shape shadow only painted character effects expand
+      // the surface. Plain text remains a separate vector layer.
+      if backdrop.is_none() && label.front_shadow_only {
+        for item in &label.items {
+          if let Some((text, Some(_))) = super::shadow_text_run(item)
+            && let Some(shadow) = super::recorded_character_shadow(text)
+          {
+            bounds = bounds.union(shadow);
+          }
+        }
+      }
       None
     } else {
       let ordered = effects::shape_spatial_effect_list(graph);
@@ -174,7 +185,6 @@ impl ShapeBackdrop {
       // plane. Its solid mesh and the separately painted glyphs use their
       // own geometry. The padded cells reserve space for the glyph shadow.
       if backdrop.is_none()
-        && drawingml_3d::shape_has_physical_surface(shape)
         && effects::simple_outer_shadow_translation(&graph).is_some()
         && let Some(text) = label.shadow_recording_bounds()
       {
@@ -204,6 +214,23 @@ impl ShapeBackdrop {
         .then(|| context.worksheet_bevel_geometry())
         .flatten();
     let outline_bounds = bounds;
+    // The foreground bitmap encloses overhanging diagram glyphs even
+    // though the label itself remains searchable vector text.
+    if identity
+      && backdrop.is_none()
+      && !label.diagram_labels.is_empty()
+      && let Some((left, top, right, bottom)) = super::text_items_ink_bounds(
+        label.diagram_labels.iter().map(|l| &l.item),
+        &mut super::TextMetrics::for_powerpoint_text(label.compatible_line_spacing),
+      )
+    {
+      bounds = bounds.union(kurbo::Rect::new(
+        left.into(),
+        top.into(),
+        right.into(),
+        bottom.into(),
+      ));
+    }
     if let Some((_, _, Some(ink))) = worksheet_bevel {
       // Excel records the complete object bounds when it allocates a frontal
       // bevel sprite. The glyphs still paint separately as searchable text.

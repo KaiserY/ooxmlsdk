@@ -119,28 +119,40 @@ pub(super) fn push_items(
   if output.black_and_white {
     monochrome::paint_drawing(&mut painted, monochrome::Drawing::Picture);
   }
-  // Keep the complete camera picture in a compact Form coordinate system.
-  // Native metapictures use a 72-point frame and reuse it across page cuts.
-  // Normalize inside the Form so the text objects retain local bounds.
-  let normalization = crate::units::POINTS_PER_INCH / frame.width_pt.max(frame.height_pt);
-  let normalized_width = frame.width_pt * normalization;
-  let normalized_height = frame.height_pt * normalization;
+  // A linked picture is a one-inch square Form. Excel normalizes
+  // the two dimensions of the recorded EMF independently, then places
+  // that square into the picture rectangle using a second PDF matrix.
+  let inch = crate::units::POINTS_PER_INCH;
+  let [width, height] = PageCoordinates::a4_recorded_extent([frame.width_pt, frame.height_pt]);
+  let number = crate::units::office_pdf_matrix_number;
+  let sx = number(inch / width);
+  let sy = number(inch / height);
   let painted = PageItem::Group {
     mask: None,
-    clip: Some(common_rect(0.0, 0.0, normalized_width, normalized_height).into()),
-    transform: Some(common_transform_from_affine(Affine::scale(f64::from(
-      normalization,
-    )))),
+    clip: Some(common_rect(0.0, 0.0, width * sx, height * sy).into()),
+    transform: Some(common_transform_from_affine(Affine::scale_non_uniform(
+      f64::from(sx),
+      f64::from(sy),
+    ))),
     blend_mode: common::BlendMode::Normal,
     opacity: 1.0,
     items: painted,
   };
+  let page_height = output.page_size.height.0;
+  let left = number(target.x_pt);
+  let bottom = number(page_height - target.y_pt - target.height_pt);
+  let top = page_height - bottom - number(target.height_pt / inch) * sy * height;
+  // Translate from the PDF bottom-left to the top-left before replay.
+  let cross_x = matrix_residual(left);
   let source_to_page = transform
-    * Affine::translate((f64::from(target.x_pt), f64::from(target.y_pt)))
-    * Affine::scale_non_uniform(
-      f64::from(target.width_pt / normalized_width),
-      f64::from(target.height_pt / normalized_height),
-    );
+    * Affine::new([
+      f64::from(number(target.width_pt / inch)),
+      matrix_residual(bottom),
+      cross_x,
+      f64::from(number(target.height_pt / inch)),
+      f64::from(left) - cross_x * f64::from(height * sy),
+      f64::from(top),
+    ]);
   items.push(PageItem::Group {
     mask: None,
     clip: Some(common_rect(clip.x_pt, clip.y_pt, clip.width_pt, clip.height_pt).into()),
@@ -151,4 +163,61 @@ pub(super) fn push_items(
   });
   push_xlsx_picture_outline(import, items, object, target, transform, output.zoom_scale);
   true
+}
+
+// Excel's one-inch camera placements retain a small cross-axis term.
+// Across the position sweep every nonzero sample is one FLOAT step on
+// a nine-unit-per-point grid. Some positions round it away. Approximate
+// the replay by the observed step in the local, y-down coordinate system.
+fn matrix_residual(origin: f32) -> f64 {
+  let coordinate = origin.abs() * 9.0;
+  let step = f64::from(coordinate.next_up() - coordinate) / (9.0 * 72.0);
+  (step * 1.0e9).round() / 1.0e9
+}
+
+// The camera records a continuous solid rail once, even beside double
+// borders and bitmap dashes. Do not reorder different inks or sheared paths.
+pub(super) fn coalesce_borders(items: &mut Vec<PageItem>, start: usize) {
+  let mut ink = None;
+  for item in &items[start..] {
+    let color = match item {
+      PageItem::Rect(rect) if rect.fill_opacity == 1.0 && rect.stroke.is_none() => {
+        rect.fill_color.map(|rgb| common_rgb(rgb, 1.0))
+      }
+      PageItem::Path(path) if path.stroke.is_none() => match path.fill {
+        common::Fill::Pattern(pattern) => Some(pattern.foreground),
+        _ => None,
+      },
+      _ => None,
+    };
+    if color.is_none() || (ink.is_some() && ink != color) {
+      return;
+    }
+    ink = color;
+  }
+  items[start..].sort_by_key(|item| !matches!(item, PageItem::Rect(_)));
+  super::fixed_output_device::coalesce_solid_cell_borders(items, start);
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn camera_recovers_exclusive_frame_before_normalizing_each_axis() {
+    for (size, expected) in [
+      ([1232.4, 141.96], [0.058422, 0.50715]),
+      ([205.92, 51.48], [0.34963, 1.3984]),
+      ([336.48, 297.48], [0.21398, 0.24203]),
+    ] {
+      let recorded = PageCoordinates::a4_recorded_extent(size);
+      assert_eq!(
+        recorded.map(|n| crate::units::office_pdf_matrix_number(72.0 / n)),
+        expected
+      );
+    }
+    assert_eq!(matrix_residual(30.119), 0.000_000_047);
+    assert_eq!(matrix_residual(128.82), 0.000_000_188);
+    assert_eq!(matrix_residual(-527.04), 0.000_000_754);
+  }
 }

@@ -153,10 +153,7 @@ pub(super) fn wireframe_image(
   let physical = realization
     .and_then(|realization| geometry.realize_shape_mesh(&source, realization, density))
     .unwrap_or(geometry);
-  let tiles = drawingml_3d::PictureTileGrid::powerpoint_mesh(
-    target.printer_size,
-    [mapping.width_px, mapping.height_px],
-  );
+  let tiles = target.mesh_tiles();
   let mut image = image::RgbaImage::new(mapping.width_px, mapping.height_px);
   drawingml_3d::apply_plain_shape_wireframe(
     &mut image,

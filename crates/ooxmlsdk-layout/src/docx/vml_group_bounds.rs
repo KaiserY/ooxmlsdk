@@ -322,6 +322,7 @@ fn device_outsets<'a>(
       include(transform.transform_rect_bbox(rect), false);
       continue;
     }
+    let pen = (pen > 0.0).then_some(pen);
     let (left, right) = vml_device_axis_outsets(origin_x + x, shape.width_pt, pen);
     let (top, bottom) = vml_device_axis_outsets(origin_y + y, shape.height_pt, pen);
     for (extent, candidate) in outsets.iter_mut().zip([

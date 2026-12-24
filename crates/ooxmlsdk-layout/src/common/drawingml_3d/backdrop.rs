@@ -93,8 +93,7 @@ impl BackdropTexturePlan {
       let dy = (projected_corners[b].1 - projected_corners[a].1) / target.scale_y;
       dx.hypot(dy) * allocation_pixels_per_point
     };
-    let width_px = material_texture::material_texture_extent(edge(0, 1).max(edge(3, 2)))?;
-    let height_px = material_texture::material_texture_extent(edge(0, 3).max(edge(1, 2)))?;
+    let [width_px, height_px] = material_texture::projected_texture_size(edge)?;
     let scale_x = width_px as f32 / source_bounds.size.width.0;
     let scale_y = height_px as f32 / source_bounds.size.height.0;
     let mapping = PageToRasterMapping {
@@ -215,11 +214,35 @@ impl BackdropTexturePlan {
     texture: &RgbaImage,
     grid: Static3dTextFinalGrid,
   ) -> Option<RgbaImage> {
+    self.project_samples(
+      texture,
+      (grid.width_px, grid.height_px),
+      TextSurfaceRasterization::Final(grid),
+      sample_bilinear,
+    )
+  }
+
+  /// On the destination grid the projected quad supplies edge coverage.
+  /// Clamp its texture to avoid attenuating partially covered edges again.
+  pub(crate) fn project_multisampled(self, texture: &RgbaImage) -> Option<RgbaImage> {
+    self.project_samples(
+      texture,
+      (self.target.width_px, self.target.height_px),
+      TextSurfaceRasterization::MultisampleSource,
+      sample_bilinear_clamped,
+    )
+  }
+
+  fn project_samples(
+    self,
+    texture: &RgbaImage,
+    dimensions: (u32, u32),
+    raster: TextSurfaceRasterization<'_>,
+    sample: impl Fn(&RgbaImage, f32, f32) -> Option<Rgba<u8>>,
+  ) -> Option<RgbaImage> {
     if texture.dimensions() != (self.mapping.width_px, self.mapping.height_px) {
       return None;
     }
-    let dimensions = (grid.width_px, grid.height_px);
-    let raster = TextSurfaceRasterization::Final(grid);
     let pattern = raster.sample_pattern();
     let corners = self
       .projected_corners
@@ -290,7 +313,7 @@ impl BackdropTexturePlan {
             - 0.5;
           // Retain the source's associated bilinear filter. MSAA evaluates
           // this once per primitive/pixel, not once per coverage sample.
-          let Some(pixel) = sample_bilinear(texture, tx, ty) else {
+          let Some(pixel) = sample(texture, tx, ty) else {
             continue;
           };
           let weight = coverage.count_ones() as f32 / pattern.count() as f32;

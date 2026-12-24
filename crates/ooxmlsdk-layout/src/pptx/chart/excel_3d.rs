@@ -79,25 +79,59 @@ impl AxisEdge {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Dock {
+pub(super) enum Dock {
   Left,
   Bottom,
   Right,
 }
 
+pub(super) fn caption_stride(extent: f32, span: f32, count: usize) -> usize {
+  (extent * count as f32 / span.max(1.0)).ceil().max(1.0) as usize
+}
+
+pub(super) fn sloping_bottom_gap(width: f32, line: f32, [a, b]: [(f32, f32); 2]) -> f32 {
+  let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+  if dx <= f32::EPSILON {
+    return line * 0.5;
+  }
+  // A horizontal caption clears the projected edge at its downhill
+  // corner. The tick clearance projects on the vertical axis.
+  width * 0.5 * dy / dx + line * 0.53 * dx / dx.hypot(dy)
+}
+
 impl Dock {
   fn for_edge(edge: AxisEdge, camera: Chart3DProjection) -> Self {
-    let [a, b] = edge.project(camera);
-    // The chart engine admits side captions when the vertical projection is
-    // at least two thirds of the horizontal span. The admission viewport
-    // precedes the final caption reservation, as in the surface renderer.
-    if (a.1 - b.1).abs() < (a.0 - b.0).abs() * (2.0 / 3.0) {
+    Self::for_projection(edge.project(camera), camera)
+  }
+  pub(super) fn for_projection(edge: [(f32, f32); 2], camera: Chart3DProjection) -> Self {
+    Self::projected(edge, camera, 2.0 / 3.0)
+  }
+
+  fn projected([a, b]: [(f32, f32); 2], camera: Chart3DProjection, side_slope: f32) -> Self {
+    // Test the edge before the final caption reservation, as in the surface renderer.
+    if (a.1 - b.1).abs() < (a.0 - b.0).abs() * side_slope {
       Self::Bottom
     } else if a.0 + b.0 < 2.0 * camera.input.left + camera.input.width {
       Self::Left
     } else {
       Self::Right
     }
+  }
+
+  pub(super) fn sloping_side_gap(self, line: f32, [a, b]: [(f32, f32); 2], x: f32) -> f32 {
+    // The horizontal caption clears the tilted edge over its full line
+    // height. At an endpoint only the part inside the plot contributes.
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let half = line * 0.5;
+    if dy.abs() <= f32::EPSILON {
+      return half;
+    }
+    let end_x = if self == Dock::Right {
+      a.0.max(b.0)
+    } else {
+      a.0.min(b.0)
+    };
+    (half * (dx / dy).abs()).min((end_x - x).abs()) + half * dy.abs() / dx.hypot(dy)
   }
 
   fn normal(self) -> (f32, f32) {
@@ -341,6 +375,7 @@ pub(super) struct Layout {
   category: AxisBox,
   value: AxisBox,
   series: Option<AxisBox>,
+  series_rotation: f32,
   raster_bounds: crate::common::Rect,
   insets: [f32; 3],
   parallel_category_labels: Option<ParallelCategoryLabels>,
@@ -491,11 +526,7 @@ impl Layout {
       width: value_width,
       labels: value_labels,
       inset: if value_labels {
-        let scene_margin = if worksheet_area { 3.0 * device } else { 0.0 };
-        crate::units::emu_to_points(82_600) * device
-          + scene_margin
-          + 0.76 * value_line
-          + value_width
+        crate::units::emu_to_points(82_600) * device + 0.76 * value_line + value_width
       } else {
         5.0 * device
       },
@@ -538,7 +569,16 @@ impl Layout {
     let initial = project(initial_plot, initial_aspect);
     let initial_axes = Axes::new(initial, chart.category_axis_reversed);
     let category_dock = Dock::for_edge(initial_axes.category, initial);
-    let series_dock = Dock::for_edge(initial_axes.series, initial);
+    let series_edge = initial_axes.series.project(initial);
+    let series_span = (series_edge[0].0 - series_edge[1].0).abs();
+    // Embedded areas use side labels even at a projected slope of 0.656
+    // (level camera, ten degrees of yaw). Approximate their switch at 30°.
+    let side_slope = if worksheet_area {
+      30_f32.to_radians().tan()
+    } else {
+      2.0 / 3.0
+    };
+    let series_dock = Dock::projected(series_edge, initial, side_slope);
     let title_size = |dock, rotation| {
       if dock == Dock::Bottom {
         (frame.width_pt * 0.8, frame.height_pt * 0.2)
@@ -564,11 +604,16 @@ impl Layout {
       labels: category_labels,
       inset: if category_dock == Dock::Bottom {
         // With captions the bottom band ends at the realized label row.
-        // Native tick-style controls give the same 6.75 pt outer allowance.
-        if chart.date_axis.is_some() {
+        // On a worksheet, the 3-D area tile ends one twip lower in the
+        // reserved band. This also changes the continuation tile's height.
+        if chart.date_axis.is_some() && category_labels {
+          // Reserve the actual date band after fitting its calendar interval.
+          5.0 * device
+        } else if chart.date_axis.is_some() {
           5.0 * device + 0.5 * category_line
         } else if category_width > 0.0 {
-          6.75 * device + 1.5 * category_line
+          let outer = if worksheet_area { 6.7 } else { 6.75 };
+          outer * device + 1.5 * category_line
         } else {
           7.01 * device + 0.5 * category_line
         }
@@ -576,9 +621,16 @@ impl Layout {
         11.0 * device + category_line * 0.5 + category_width
       },
     };
-    let series_rotation = category_axis_text_rotation_degrees(
-      series_axis.and_then(|axis| axis.text_properties.as_deref()),
-    );
+    let properties = series_axis.and_then(|axis| axis.text_properties.as_deref());
+    let series_rotation = if worksheet_area
+      && series_labels
+      && series_dock == Dock::Bottom
+      && properties.is_none_or(|p| p.body_properties.rotation == Some(-60_000_000))
+    {
+      series_label_rotation(series_width, series_line, series_span, chart.series.len()).0
+    } else {
+      category_axis_text_rotation_degrees(properties)
+    };
     let caption_height =
       DataLabelTextBox::from_unrotated_size(series_width, series_line, series_rotation).height;
     let series = AxisBox {
@@ -615,6 +667,13 @@ impl Layout {
     // Side captions share the wider reservation when two projected axes
     // dock on the same side. Two lower titles likewise share one row.
     let mut insets = [11.0 * device; 3];
+    // An area starts and ends on category ticks. Keep both end captions
+    // inside the frame even when the depth axis is hidden or docks below.
+    // A wider value or series axis can take over the same space.
+    if worksheet_area && category_labels && category_dock == Dock::Bottom {
+      [insets[0], insets[2]] =
+        word_area_3d::category_end_insets(chart, style, frame, category_count, metrics);
+    }
     for axis in [&category, &series] {
       axis.reserve(&mut insets, device);
     }
@@ -632,18 +691,41 @@ impl Layout {
       let side = &mut insets[value.dock.index()];
       *side = side.max(11.0 * device + title_width);
     }
-    let date_labels = chart.date_axis.filter(|_| category_labels).and_then(|_| {
-      let provisional = viewport(insets)?;
-      let camera = project(provisional, provisional.height / provisional.width);
-      let [a, b] = Axes::new(camera, chart.category_axis_reversed)
-        .category
-        .project(camera);
-      let span = (a.0 - b.0).hypot(a.1 - b.1);
-      DateLabels::measure(chart, span, category_line, style, true, metrics)
-    });
+    // Excel fits dates to the chart area inside its five-point frame.
+    // The final plot has additional space for axis labels on each side.
+    let date_width = frame.width_pt - legend_insets[0] - legend_insets[2] - 10.0 * device;
+    let date_labels = chart
+      .date_axis
+      .filter(|_| category_labels && date_width > 0.0)
+      .and_then(|_| {
+        let provisional = viewport(insets)?;
+        let height =
+          frame.height_pt - legend_insets[1] - legend_insets[3] - title_band - 10.0 * device;
+        let camera = project(provisional, height / date_width);
+        let [a, b] = Axes::new(camera, chart.category_axis_reversed)
+          .category
+          .project(camera);
+        let span = (a.0 - b.0).hypot(a.1 - b.1);
+        DateLabels::measure(chart, span, category_line, style, true, metrics)
+      });
     if let Some(labels) = &date_labels {
       let inset = &mut insets[category_dock.index()];
-      *inset = inset.max(category.inset + category.title_band(device) + labels.band_height);
+      *inset =
+        inset.max(category.inset + category.title_band(device) + labels.band_height + labels.gap);
+      if category_dock == Dock::Bottom
+        && let (Some(first), Some(last)) = (labels.ticks.first(), labels.ticks.last())
+      {
+        let half_slot = first.position as f32 * date_width;
+        let mut widths = [first, last]
+          .map(|tick| word_chart_tick_label_width(&tick.text, &style.category_label, metrics));
+        if chart.category_axis_reversed {
+          widths.reverse();
+        }
+        let extents = category_endpoint_extents(widths.into(), labels.rotation, category_line);
+        let [left, right] = category_endpoint_overhangs(extents, half_slot);
+        insets[0] = insets[0].max(11.0 * device + left);
+        insets[2] = insets[2].max(11.0 * device + right);
+      }
     }
     let worksheet_category_labels = chart
       .category_axis
@@ -691,10 +773,15 @@ impl Layout {
       insets[1] += (labels.band_height - labels.natural_line - labels.label_gap).max(0.0);
     }
     let plot = viewport(insets)?;
-    // The provisional value scale fits the caption viewport before the
-    // model takes the aspect of its painted rectangle. Size and title
-    // controls produce distinct intervals on equally long painted edges.
-    let scale_camera = project(plot, initial_aspect);
+    // Embedded areas count intervals on the fitted edge, after any
+    // rotation of the depth captions. Other charts keep the initial
+    // aspect when fitting their provisional value scale.
+    let mut camera = project(plot, plot.height / plot.width);
+    let scale_camera = if worksheet_area {
+      camera
+    } else {
+      project(plot, initial_aspect)
+    };
     let [a, b] = Axes::new(scale_camera, chart.category_axis_reversed)
       .value
       .project(scale_camera);
@@ -715,7 +802,6 @@ impl Layout {
       projected_intervals
     };
     let value_increment_budget = capacity.floor().clamp(1.0, 10.0) as usize;
-    let mut camera = project(plot, plot.height / plot.width);
     if chart.date_axis.is_some() {
       // The side-legend controls leave the ribbon pen in the logical width
       // measured before the legend. The final viewport still fits the walls.
@@ -732,6 +818,7 @@ impl Layout {
       worksheet_category_labels,
       date_labels,
       series: Some(series),
+      series_rotation,
       table: None,
       raster_bounds: common_rect(plot.left, plot.top, plot.width, plot.height),
       insets,
@@ -882,7 +969,7 @@ impl Layout {
             width: (width - 2.0 * device * category_count as f32).max(0.0),
             height: (free_height - 11.0 * device - gap).clamp(0.0, height_limit),
             slot_count: category_count,
-            measure_whole_slots: false,
+            fit: excel_chart::CategoryLabelFit::Automatic,
           },
           caption_line,
           &style.category_label,
@@ -1094,6 +1181,11 @@ impl Layout {
         inset: value_inset,
       },
       series,
+      series_rotation: category_axis_text_rotation_degrees(
+        chart.axis_sets[0]
+          .series_axis
+          .and_then(|axis| axis.text_properties.as_deref()),
+      ),
       table,
       insets,
       parallel_category_labels,
@@ -1161,7 +1253,7 @@ impl Layout {
         && self.category.dock == Dock::Bottom
         && (y - (self.plot.top + self.plot.height)).abs() < 0.001
       {
-        y + 2.0 * self.camera.parallel_floor_guard() * self.plot.height / self.camera.model_height
+        y + self.camera.parallel_floor_input_offset()
       } else {
         y
       };
@@ -1178,7 +1270,7 @@ impl Layout {
 
   pub(super) fn lower_grid(
     &self,
-    items: &mut Vec<PageItem>,
+    (items, mut grid_mesh): (&mut Vec<PageItem>, Option<&mut cartesian_prism::PrismMesh>),
     chart: &ClusteredColumnChart<'_>,
     style: &ClusteredColumnStyle,
     scale: crate::render::chart::LinearAxisScale,
@@ -1257,7 +1349,23 @@ impl Layout {
             device,
           );
         }
-      } else if solid_opaque_pen(pen) {
+      } else if let Some(mesh) = grid_mesh
+        .as_deref_mut()
+        .filter(|_| word_parallel_lines::solid_opaque_pen(pen))
+      {
+        // Resolve the bent grid and ribbons in the same depth samples.
+        // Compositing two antialiased images darkens shared silhouettes.
+        mesh.pen_path(
+          [
+            (self.axes.wall_x, y, front),
+            (self.axes.wall_x, y, back),
+            (opposite_x, y, back),
+          ],
+          chart_common_color(pen.color),
+          pen.width.0,
+          device,
+        );
+      } else if word_parallel_lines::solid_opaque_pen(pen) {
         lower_perspective_value_grid(
           items,
           self.camera,
@@ -1288,13 +1396,14 @@ impl Layout {
 
   pub(super) fn lower_axes(
     &self,
-    items: &mut Vec<PageItem>,
+    mut axis_mesh: Option<&mut cartesian_prism::PrismMesh>,
     tick_items: &mut Vec<PageItem>,
     chart: &ClusteredColumnChart<'_>,
     style: &ClusteredColumnStyle,
     scale: crate::render::chart::LinearAxisScale,
     ticks: &[(f64, String)],
-  ) {
+  ) -> Vec<PageItem> {
+    let mut items = Vec::new();
     let mut edges = self.axis_edges(chart, scale, false);
     let mut value_tick_dock = self.value.dock;
     if chart.series[0].kind == ChartSeriesKind::Area {
@@ -1324,7 +1433,14 @@ impl Layout {
       let ShapeStyleValue::Paint(pen) = stroke else {
         return;
       };
-      if self.camera.right_angle_axes && self.series.is_none() && band.dock == Dock::Bottom {
+      // A depth axis can pass behind one series and follow the exposed
+      // lower edge of another. Test its solid pen against the same faces.
+      if let Some(mesh) = axis_mesh
+        .as_deref_mut()
+        .filter(|_| word_parallel_lines::solid_opaque_pen(pen))
+      {
+        mesh.axis(edge.0, pen, device);
+      } else if self.camera.right_angle_axes && self.series.is_none() && band.dock == Dock::Bottom {
         let [a, b] = edge.0;
         let (start, end) = if self.camera.depth_vector().0 >= 0.0 {
           (a, b)
@@ -1333,14 +1449,14 @@ impl Layout {
         };
         let (x, y, front) = end;
         word_parallel_lines::lower_styled_axis(
-          items,
+          &mut items,
           self.camera,
           &[start, end, (x, y, 1.0 - front)],
           pen,
           device,
         );
       } else {
-        lower_scene_line(items, self.camera, edge, pen, device);
+        lower_scene_line(&mut items, self.camera, edge, pen, device);
       }
       let (dx, dy) = dock.normal();
       for (positions, mark, length) in [
@@ -1480,6 +1596,7 @@ impl Layout {
         discrete_axis_grid_positions(divisions, false, true).collect(),
       );
     }
+    items
   }
 
   pub(super) fn lower_captions(
@@ -1492,6 +1609,7 @@ impl Layout {
     metrics: &mut TextMetrics,
   ) {
     let edges = self.axis_edges(chart, scale, true);
+    let worksheet_area = !style.chartsheet && chart.series[0].kind == ChartSeriesKind::Area;
     let bottom_gap = if self.camera.right_angle_axes {
       horizontal_bars::LABEL_GAP_IN_LINES
     } else {
@@ -1502,6 +1620,23 @@ impl Layout {
       for (value, text) in ticks {
         let y = value_y(*value, scale, self.plot.top, self.plot.height);
         let point = self.camera.project(x, y, depth);
+        if self.table.is_some() && self.value.dock != Dock::Bottom {
+          // Excel centers the nominal Windows font cell on the tick,
+          // then realizes the run on the same grid as the table body.
+          let label = &style.value_label;
+          let font = metrics.vertical_metrics_for_text(text, label);
+          let gap = self.value.caption_gap(bottom_gap);
+          let left = if self.value.dock == Dock::Left {
+            point.0 - gap - word_chart_tick_label_width(text, label, metrics)
+          } else {
+            point.0 + gap
+          };
+          let paint = worksheet_scene_caption_style(text, label, metrics);
+          let baseline = point.1 - self.value.line * 0.5 + font.baseline_offset_pt;
+          let top = baseline - chart_caption_baseline_offset(metrics, text, &paint);
+          push_text_with_rotation_center(items, left, top, text.clone(), paint, None);
+          continue;
+        }
         self.value.lower_text(
           items,
           point,
@@ -1552,7 +1687,7 @@ impl Layout {
           category_label_gap(axis, self.category.line)
         });
       let side_edge = (chart.series[0].kind == ChartSeriesKind::Area
-        && self.category.dock != Dock::Bottom)
+        && (worksheet_area || self.category.dock != Dock::Bottom))
         .then(|| edges.category.project(self.camera));
       let mut category_style = style.category_label.clone();
       if let Some(labels) = self.parallel_category_labels {
@@ -1596,8 +1731,14 @@ impl Layout {
           continue;
         }
         let gap = match (self.category.dock, side_edge) {
+          (Dock::Bottom, Some(edge)) => {
+            sloping_bottom_gap(self.category.width, self.category.line, edge)
+          }
           (Dock::Bottom, _) => category_gap,
-          (_, Some(edge)) => self.category.sloping_side_gap(edge, point.0),
+          (_, Some(edge)) => self
+            .category
+            .dock
+            .sloping_side_gap(self.category.line, edge, point.0),
           _ => self.category.caption_gap(bottom_gap),
         };
         self
@@ -1606,20 +1747,29 @@ impl Layout {
       }
     }
     if let Some(band) = self.series.as_ref().filter(|band| band.labels) {
+      let edge = self.axes.series.project(self.camera);
       let skip = chart.axis_sets[0]
         .series_axis
         .and_then(|axis| axis.tick_label_skip.as_ref())
-        .map_or(1, |skip| skip.val.max(1) as usize);
+        .map_or_else(
+          || {
+            if worksheet_area {
+              band.caption_stride(edge, self.series_rotation, chart.series.len())
+            } else {
+              1
+            }
+          },
+          |skip| skip.val.max(1) as usize,
+        );
       let reversed = series_axis_reversed(chart, 0);
       let mut label_style = style.series_label.clone();
       let mut gap = band.caption_gap(bottom_gap);
       if band.dock == Dock::Bottom {
-        label_style.rotation_deg = category_axis_text_rotation_degrees(
-          chart.axis_sets[0]
-            .series_axis
-            .and_then(|axis| axis.text_properties.as_deref()),
-        );
+        label_style.rotation_deg = self.series_rotation;
         if label_style.rotation_deg.abs() > f32::EPSILON {
+          if worksheet_area {
+            outline_chart_caption(&mut label_style);
+          }
           gap = band.line * 0.5;
         }
       }
@@ -1628,6 +1778,27 @@ impl Layout {
         let fraction = if reversed { 1.0 - fraction } else { fraction };
         let (x, y, _) = self.axes.series.0[0];
         let point = self.camera.project(x, y, fraction);
+        let gap = if worksheet_area && label_style.rotation_deg.abs() <= f32::EPSILON {
+          if band.dock == Dock::Bottom {
+            sloping_bottom_gap(band.width, band.line, edge)
+          } else {
+            band.dock.sloping_side_gap(band.line, edge, point.0)
+          }
+        } else {
+          gap
+        };
+        // When depth recedes to the left, Excel anchors rotated captions
+        // by their leading end above the edge instead of below the tick.
+        let point = if worksheet_area && label_style.rotation_deg < 0.0 && edge[1].0 < edge[0].0 {
+          let width = word_chart_tick_label_width(&series.name, &label_style, metrics);
+          let (sin, cos) = label_style.rotation_deg.to_radians().sin_cos();
+          (
+            point.0 + width * cos,
+            point.1 - 2.0 * gap + width * sin - band.line * cos,
+          )
+        } else {
+          point
+        };
         band.lower_text(items, point, &series.name, &label_style, gap, metrics);
       }
     }
@@ -1722,16 +1893,6 @@ impl Layout {
   }
 }
 
-fn solid_opaque_pen(pen: &Stroke<'_>) -> bool {
-  pen.color.a == 255
-    && pen.dash.is_none()
-    && pen
-      .preset_dash
-      .is_none_or(|dash| dash == crate::common::StrokeDashPreset::Solid)
-    && pen.gradient.is_none()
-    && pen.pattern.is_none()
-}
-
 fn lower_scene_line(
   items: &mut Vec<PageItem>,
   camera: Chart3DProjection,
@@ -1739,29 +1900,13 @@ fn lower_scene_line(
   pen: &Stroke<'static>,
   device: f32,
 ) {
-  lower_scene_polyline(items, camera, &edge.0, pen, device);
-}
-
-pub(super) fn lower_scene_polyline(
-  items: &mut Vec<PageItem>,
-  camera: Chart3DProjection,
-  points: &[ModelPoint],
-  pen: &Stroke<'static>,
-  device: f32,
-) {
   if camera.right_angle_axes {
-    word_parallel_lines::lower_styled_axis(items, camera, points, pen, device);
-  } else if solid_opaque_pen(pen) {
+    word_parallel_lines::lower_styled_axis(items, camera, &edge.0, pen, device);
+  } else if word_parallel_lines::solid_opaque_pen(pen) {
     let color = camera.unlit_pen_color(chart_common_color(pen.color));
-    for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
-      lower_perspective_axis(items, camera, [a, b], pen.width.0.max(device), color);
-    }
+    lower_perspective_axis(items, camera, edge.0, pen.width.0.max(device), color);
   } else {
-    let projected: Vec<_> = points
-      .iter()
-      .map(|&(x, y, z)| camera.project(x, y, z))
-      .collect();
-    lower_styled_scene_line(items, camera, &projected, pen, device);
+    lower_styled_scene_line(items, camera, &edge.project(camera), pen, device);
   }
 }
 
@@ -1795,20 +1940,18 @@ impl AxisBox {
       }
   }
 
-  fn sloping_side_gap(&self, [a, b]: [(f32, f32); 2], x: f32) -> f32 {
-    // The horizontal caption clears the tilted edge over its full line
-    // height. At an endpoint only the part inside the plot contributes.
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let half = self.line * 0.5;
-    if dy.abs() <= f32::EPSILON {
-      return half;
-    }
-    let end_x = if self.dock == Dock::Right {
-      a.0.max(b.0)
+  fn caption_stride(&self, [a, b]: [(f32, f32); 2], rotation: f32, count: usize) -> usize {
+    let (span, extent) = if self.dock == Dock::Bottom {
+      let extent = if rotation.abs() > f32::EPSILON {
+        self.line / rotation.to_radians().sin().abs()
+      } else {
+        self.width
+      };
+      ((b.0 - a.0).abs(), extent)
     } else {
-      a.0.min(b.0)
+      ((b.1 - a.1).abs(), self.line)
     };
-    (half * (dx / dy).abs()).min((end_x - x).abs()) + half * dy.abs() / dx.hypot(dy)
+    caption_stride(extent, span, count)
   }
 
   fn lower_text(

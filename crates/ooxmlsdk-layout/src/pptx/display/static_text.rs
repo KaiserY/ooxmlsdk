@@ -37,6 +37,13 @@ pub(super) fn render(
   let reflection = items.iter().any(|item| {
     matches!(item, PageItem::Text(text) if text.style.drawingml_text_effects.as_ref().is_some_and(effects::contains_reflection))
   });
+  // A transparent shadow contributes no padding to the camera or printer frame.
+  if let [effects::ImageEffect::OuterShadow { color, .. }, _] = graph.effects.as_slice()
+    && color.alpha == 0
+    && effects::unchanged_foreground_backdrop(&graph).is_some()
+  {
+    graph.effects.clear();
+  }
   let unadorned_front = frontal && graph.effects.is_empty() && !reflection;
   let mut commands = Vec::new();
   let mut sources = Vec::with_capacity(items.len());
@@ -97,7 +104,7 @@ pub(super) fn render(
       commands.extend_from_slice(&path.commands);
       common::DisplayItem::Path(path)
     } else {
-      commands.extend(raster::text_geometry_commands(&run, metrics)?);
+      commands.extend(raster::powerpoint_text_shadow_commands(&run, metrics)?);
       common::DisplayItem::Text(Box::new(run))
     };
     if reflection && start != commands.len() {
@@ -156,26 +163,19 @@ pub(super) fn render(
     graph.effects.clear();
     None
   } else if !graph.effects.is_empty() {
-    normalize_character_shadow(&mut graph, first, metrics)?;
+    normalize_character_shadow(&mut graph, first, metrics, true)?;
     let backdrop = effects::unchanged_foreground_backdrop(&graph)?;
     let shadow = effects::simple_outer_shadow_translation(&backdrop)?;
-    // Translated outline and blur controls place the character effect extents
-    // on a finer grid than the final 600-DPI window (0.02 pt per step).
-    let extent = |length_px: f32| (length_px * units::POINTS_PER_CSS_PIXEL * 50.0).ceil() / 50.0;
-    let radius = extent(shadow.blur_radius_px);
-    let length = shadow.offset_x_px.hypot(shadow.offset_y_px);
-    let ratio = if length > 0.0 {
-      extent(length) / length
-    } else {
-      0.0
-    };
-    let dx = shadow.offset_x_px * ratio;
-    let dy = shadow.offset_y_px * ratio;
+    let pt = units::POINTS_PER_CSS_PIXEL;
+    let radius = shadow.blur_radius_px * pt;
+    let dx = shadow.offset_x_px * pt;
+    let dy = shadow.offset_y_px * pt;
     left += (dx - radius).min(0.0);
     top += (dy - radius).min(0.0);
     right += (dx + radius).max(0.0);
     bottom += (dy + radius).max(0.0);
-    (frontal && !scene::material_has_opaque_alpha(style.shape.preset_material)).then_some(backdrop)
+    (frontal && !scene::material_has_opaque_alpha(style.shape.preset_material))
+      .then_some((backdrop, dx, dy, radius))
   } else {
     None
   };
@@ -270,13 +270,12 @@ pub(super) fn render(
     raster::rasterize_vector_items_for_effects_with_mapping(&sources, &graph, density, mapping)?;
   let geometry = scene::Static3dTextGeometryPaths::from_page_path_with_mapping(&commands, mapping)?
     .with_uniform_paint_opacity(Some(1.0));
-  let printer_bounds = printer.map(|edge| (edge / printer_dot).round() as i64);
-  let tiles = scene::PictureTileGrid::new(
-    printer_bounds,
-    rect,
-    [pad_x as f32, pad_y as f32],
-    [target.mapping.width_px, target.mapping.height_px],
-  );
+  let tiles = target.mesh_tiles().map(|grid| {
+    grid.cropped(
+      [-(pad_x as f32), -(pad_y as f32)],
+      [device_mapping.width_px, device_mapping.height_px],
+    )
+  });
   let options = scene::Static3dRenderOptions {
     model_surface: Some(ink_surface(ink, mapping)),
     pixels_per_point: density,
@@ -325,28 +324,6 @@ pub(super) fn render(
   });
   let effect_scale = density * units::POINTS_PER_CSS_PIXEL;
   let surface = ink_surface(ink, device_mapping);
-  let shadow = shadow_backdrop.and_then(|mut backdrop| {
-    // A frontal solid casts its unshaded glyph coverage on the destination
-    // grid. The uniform model grid belongs to the material source.
-    let mut shadow = raster::rasterize_vector_items_for_effects_with_mapping(
-      &sources,
-      &backdrop,
-      density,
-      device_mapping,
-    )?
-    .image;
-    effects::scale_container_pixel_lengths(&mut backdrop, effect_scale);
-    effects::apply_container_to_padded_image_with_sources(
-      &mut shadow,
-      &backdrop,
-      surface.left_px,
-      surface.top_px,
-      surface.width_px,
-      surface.height_px,
-      Default::default(),
-    );
-    Some(shadow)
-  });
   render_surface(&mut bitmap.image, flat_face);
   if reflection {
     let paint = if needs_unlit_surface {
@@ -361,7 +338,15 @@ pub(super) fn render(
       device_mapping,
       tiles.as_ref(),
     )?;
-  } else if let Some(mut shadow) = shadow {
+  } else if let Some((backdrop, dx, dy, radius)) = shadow_backdrop {
+    let caster = common::PathItem {
+      bounds: ink,
+      commands,
+      closed: true,
+      fill: common::Fill::Solid(common_rgb(first.style.color, 1.0)),
+      ..Default::default()
+    };
+    let mut shadow = frontal_shadow(caster, backdrop, (dx, dy), radius, device_mapping, density)?;
     effects::composite_source_over(&mut shadow, &bitmap.image);
     bitmap.image = shadow;
   } else if !graph.effects.is_empty() {
@@ -408,6 +393,54 @@ pub(super) fn render(
   Some((item, rect))
 }
 
+/// A translucent solid casts its full glyph outline before lighting. The
+/// shadow has its own texture, sized to the blurred ink. Translating it on
+/// the page must not change the texel grid or filter the silhouette twice.
+fn frontal_shadow(
+  caster: common::PathItem<'static>,
+  mut backdrop: effects::ImageEffectContainer,
+  (dx, dy): (f32, f32),
+  radius: f32,
+  target: raster::PageToRasterMapping,
+  density: f32,
+) -> Option<image::RgbaImage> {
+  let ink = caster.bounds;
+  let source = common_rect(
+    ink.origin.x.0 - radius,
+    ink.origin.y.0 - radius,
+    ink.size.width.0 + 2. * radius,
+    ink.size.height.0 + 2. * radius,
+  );
+  let transform = kurbo::Affine::translate((f64::from(dx), f64::from(dy)));
+  let plan = scene::ProjectedBackdrop::in_page(source, transform).texture_plan(target, density)?;
+  let [effects::ImageEffect::OuterShadow { distance_px, .. }] = backdrop.effects.as_mut_slice()
+  else {
+    return None;
+  };
+  *distance_px = 0.;
+  let mapping = plan.mapping;
+  let mut shadow =
+    raster::rasterize_powerpoint_effect_paint(vec![common::DisplayItem::Path(caster)], mapping)?;
+  let css = units::CSS_PIXELS_PER_INCH / units::POINTS_PER_INCH;
+  let bounds = effects::ImageEffectContentBounds {
+    left_px: radius * css,
+    top_px: radius * css,
+    width_px: ink.size.width.0 * css,
+    height_px: ink.size.height.0 * css,
+  };
+  effects::apply_container_to_padded_image_with_sources_on_raster(
+    &mut shadow,
+    &backdrop,
+    bounds.into(),
+    Default::default(),
+    effects::EffectRasterScale {
+      x: mapping.scale_x / css,
+      y: mapping.scale_y / css,
+    },
+  )?;
+  plan.project_multisampled(&shadow)
+}
+
 /// Excel draws a zero-depth text face, its pen and its character shadow
 /// onto one texture. The camera projects that texture into the sheet clip.
 pub(super) fn worksheet_plane(
@@ -450,18 +483,7 @@ pub(super) fn worksheet_plane(
   if let Some(graph) = &mut graph {
     let backdrop = effects::unchanged_foreground_backdrop(graph)?;
     effects::simple_outer_shadow_translation(&backdrop)?;
-    let ascent = text.line_height_pt * metrics.windows_ascent_fraction(&*text.style, None)?;
-    let scale = effects::text_geometry_render_scale(ascent);
-    let effects::ImageEffect::OuterShadow {
-      blur_radius_px,
-      distance_px,
-      ..
-    } = graph.effects.first_mut()?
-    else {
-      return None;
-    };
-    *blur_radius_px *= effects::fixed_output_text_shadow_length_scale(*blur_radius_px, scale);
-    *distance_px *= effects::fixed_output_text_shadow_length_scale(*distance_px, scale);
+    normalize_character_shadow(graph, text, metrics, false)?;
     let effect = picture_camera_paint_bounds(paint, graph)?;
     // The two drawables own distinct extents. Combining their rectangles
     // before a tilted projection would include otherwise empty corners.
@@ -599,10 +621,29 @@ fn normalize_character_shadow(
   graph: &mut effects::ImageEffectContainer,
   text: &TextItem,
   metrics: &mut TextMetrics,
+  printer_ascent: bool,
 ) -> Option<()> {
-  // GEL normalizes shadow lengths by the compatible formatter's ascent.
+  // The fixed-output character recorder normalizes blur and distance
+  // independently. Each length retains its own printer-device intercept.
   let ascent = text.line_height_pt * metrics.windows_ascent_fraction(&*text.style, None)?;
-  effects::scale_container_pixel_lengths(graph, effects::text_geometry_render_scale(ascent));
+  // PowerPoint records the formatter ascent in printer dots before
+  // deriving the character effect scale. Excel retains the continuous ascent.
+  let ascent = if printer_ascent {
+    units::quantize_points_to_office_print_grid(ascent)
+  } else {
+    ascent
+  };
+  let scale = effects::text_geometry_render_scale(ascent);
+  let effects::ImageEffect::OuterShadow {
+    blur_radius_px,
+    distance_px,
+    ..
+  } = graph.effects.first_mut()?
+  else {
+    return None;
+  };
+  *blur_radius_px *= effects::fixed_output_text_shadow_length_scale(*blur_radius_px, scale);
+  *distance_px *= effects::fixed_output_text_shadow_length_scale(*distance_px, scale);
   Some(())
 }
 
@@ -692,7 +733,7 @@ fn reflection_sources(
             kind: effects::ImageEffectContainerKind::Sibling,
             effects: vec![shadow.clone()],
           };
-          normalize_character_shadow(&mut cast, portion.text, metrics)?;
+          normalize_character_shadow(&mut cast, portion.text, metrics, true)?;
           effects::simple_outer_shadow_translation(&cast)?;
           let shadow = cast.effects.pop()?;
           // PowerPoint reflects the completed text and its caster. This

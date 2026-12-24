@@ -6,8 +6,8 @@ use super::{
   ImageCrop, ImageFillPlacement, ImageResource, PageItem, PowerPointImport, SlidePersist, TextBody,
   TextFrame, TextLoweringRuntime, TextMetrics, a, bitmap_tile, blip_fill_image_items_from_resource,
   common, common_image_item, common_rect, common_text_run, effective_text_3d, frame_transform,
-  image_data_with_blip_effects, positive_tile_scale, powerpoint_natural_tile_size,
-  resolved_bitmap_texture, warped_text_ink_bounds,
+  image_data_with_blip_effects, positive_tile_scale, resolved_bitmap_texture,
+  warped_text_ink_bounds,
 };
 
 type PictureTextBrush = (
@@ -109,7 +109,7 @@ fn resolve_brush(
     if !positive_tile_scale(tile) {
       return None;
     }
-    let natural = powerpoint_natural_tile_size(&resource.data)?;
+    let natural = crate::common::drawingml_image_tile::source_size_pt(&resource.data)?;
     let image =
       image_data_with_blip_effects(import, slide, resource, &blip.blip_choice, None, None);
     // PowerPoint's glyph brush uses the entire tile sample and a single

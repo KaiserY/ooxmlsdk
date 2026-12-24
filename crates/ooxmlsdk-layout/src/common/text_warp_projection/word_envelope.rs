@@ -163,10 +163,9 @@ fn append_normalized(
 }
 
 fn tangent(boundary: &TextWarpBoundary, position: f64, side: f64) -> Vec2 {
-  if let (Some(t), [PathSeg::Cubic(curve)]) = (
-    boundary.envelope_parameter(position),
-    boundary.segments.as_slice(),
-  ) {
+  if let Some((index, t)) = boundary.envelope_parameter(position)
+    && let PathSeg::Cubic(curve) = boundary.segments[index]
+  {
     return curve.deriv().eval(t).to_vec2();
   }
   let target = position.clamp(0.0, 1.0) * boundary.total;
@@ -324,6 +323,7 @@ mod tests {
       paint_bounds: source_bounds,
       boundaries: Vec::new(),
       word_envelope: true,
+      envelope_samples: None,
       follow_path: None,
       vml_fit_path: None,
       vml_trim_band: None,

@@ -307,6 +307,10 @@ fn paragraph_model_with_base_impl<'a>(
     .paragraph_properties
     .as_deref()
     .and_then(|properties| properties.paragraph_mark_run_properties.as_deref());
+  format.paragraph_mark_style_keys = paragraph_mark_run_properties
+    .and_then(super::paragraph_mark_run_properties_run_style)
+    .filter(|_| !paragraph_mark_is_deleted(paragraph))
+    .map(|style| styles.style_ref_keys(style.val.as_str()).into());
   format.paragraph_mark_font_size_set = paragraph_mark_run_properties.is_some_and(|properties| {
     super::paragraph_mark_run_properties_font_size(properties).is_some()
       || super::paragraph_mark_run_properties_complex_script_font_size(properties).is_some()

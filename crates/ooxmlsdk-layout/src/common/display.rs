@@ -418,6 +418,10 @@ pub const EXCEL_MONOCHROME_CONTROL_CONTENT_TYPE: &str =
 pub const EXCEL_MATTED_CONTROL_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-matted-control+png";
 
+/// Excel chart effect with a printer-ready black-matted color plane and separate coverage.
+pub const EXCEL_CHART_EFFECT_BITMAP_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.excel-chart-effect+png";
+
 /// Layout-generated PNG carrying a worksheet picture's resolved color effect.
 pub const EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-picture-effect+png";
@@ -1333,11 +1337,14 @@ pub struct TextWarp {
   /// The paired envelope realizes cubic contours and preserves the
   /// interpolated boundary tangent when transporting their controls.
   pub word_envelope: bool,
+  /// Device-space distance samples for the upper and lower PowerPoint
+  /// curves. Page-space rounding can change which terminal sample fits.
+  pub envelope_samples: Option<[Arc<super::text_warp_projection::EnvelopeSamples>; 2]>,
   /// A single DrawingML path carries complete, rigid glyphs. Its uniform
   /// fit is independent of the two-boundary contour-deformation contract.
   pub follow_path: Option<TextFollowPath>,
-  /// Legacy VML `fitpath`: fit logical text advances to one centerline while
-  /// retaining each glyph's outline as a rigid shape.
+  /// Legacy VML fitpath places rigid glyphs on a centerline or deforms
+  /// their contours between two independently sampled authored paths.
   pub vml_fit_path: Option<VmlFitPath>,
   /// Legacy VML `trim` fits one text line's visible ink into one authored
   /// boundary pair, leaving interline gaps to the preset geometry itself.

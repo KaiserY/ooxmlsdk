@@ -95,6 +95,24 @@ pub(super) fn realize_paint_advances(
       }
     }
   }
+  // Tab stops belong to the paragraph ruler. Bidi shaping and printer
+  // rounding can both change the width before a stop, so resolve its
+  // remaining gap against the final advances, including consecutive tabs.
+  if master_width_steps.is_none() && line.runs.iter().any(|run| run.kind.is_tab()) {
+    let mut width = 0.;
+    for run in &mut line.runs {
+      if let TextLineRunKind::Tab { target_pt } = run.kind
+        && run
+          .style
+          .resolved_bidi_level
+          .is_none_or(|level| level % 2 == 0)
+      {
+        run.width_pt = (target_pt - width).max(0.);
+      }
+      width += run.width_pt;
+    }
+    line.width_pt = width;
+  }
   master_width_steps
 }
 
@@ -106,7 +124,7 @@ fn can_realize_advances(run: &TextLineRun<'_>) -> bool {
     && run.style.semantic_character_advances_pt.is_none()
     && (run.text.is_ascii()
       || run.text.chars().all(|c| {
-        matches!(c.script(), Script::Latin | Script::Common)
+        matches!(c.script(), Script::Latin | Script::Common | Script::Greek)
           || super::east_asian_line_break_script(c)
           || super::is_drawingml_symbol_char(c)
       }))

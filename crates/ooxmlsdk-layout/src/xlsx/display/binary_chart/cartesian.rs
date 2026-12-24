@@ -1879,13 +1879,7 @@ pub(super) fn draw(
   }
   for (tick, label) in ticks {
     let at = plot.y(tick, scale);
-    // Gridlines and ticks are snapped to the printer between the exact
-    // endpoints of the plot. The crossing axis owns its own stroke.
-    let at = if snap_grid && at > top && at < bottom {
-      super::printer(at)
-    } else {
-      at
-    };
+    let at = plot.tick_y(at, snap_grid);
     if at != zero
       && let Some(grid) = axis.gridlines.filter(|l| l.line_style != 5)
     {
@@ -1942,14 +1936,7 @@ pub(super) fn draw(
       category_pen.map(|(c, w)| (c, w * zoom)),
     );
   } else {
-    let ticks = data.horizontal_ticks(plot, count);
-    let tick_count = ticks.len();
-    for (j, at) in ticks.enumerate() {
-      let at = if snap_grid && j > 0 && j + 1 < tick_count {
-        super::printer(at)
-      } else {
-        at
-      };
+    for (j, at) in data.horizontal_ticks(plot, count, snap_grid).enumerate() {
       if let Some((color, weight)) = category_pen {
         paint.line(
           (at, zero),
@@ -1982,7 +1969,7 @@ pub(super) fn draw(
   }
   draw_secondary_axis(paint, import, data, plot, frame, zoom);
   if let Some(layout) = &sheet_layout {
-    layout.captions(paint, import, data, plot, &axis_style);
+    layout.captions(paint, import, data, plot, &axis_style, f);
   } else {
     if axis_titles {
       let labels = if data.categories.iter().any(|s| !s.is_empty()) {

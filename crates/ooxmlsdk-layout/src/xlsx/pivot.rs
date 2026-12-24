@@ -662,6 +662,34 @@ fn pivot_column_header_start(pivot: &PivotTableModel, geometry: PivotRenderGeome
 }
 
 impl PivotBuiltinCellStyle {
+  /// The previous row still participates in border precedence at a page
+  /// break. Its bottom edge may belong to a header or a banded row.
+  pub(crate) fn resolve_printed_top_edge(
+    &mut self,
+    sheet: &CalcSheet,
+    styles: &StylesCatalog,
+    address: CellAddress,
+  ) {
+    let Some(rank) = &mut self.border_precedence else {
+      return;
+    };
+    if address.row <= rank.table_start.row {
+      return;
+    }
+    let above = CellAddress {
+      row: address.row - 1,
+      ..address
+    };
+    let previous = pivot_builtin_style_for_address(sheet, styles, above, None);
+    if let Some(other) = previous.border_precedence
+      && other.table_start == rank.table_start
+      && other.sides[3] > rank.sides[2]
+    {
+      self.borders.top = previous.borders.bottom;
+      rank.sides[2] = other.sides[3];
+    }
+  }
+
   pub(crate) fn preserves_saved_alignment(&self) -> bool {
     // A stored column label with a drillable hierarchy still uses the
     // header's report-owned placement. Terminal labels retain their XF.

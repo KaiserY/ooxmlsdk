@@ -13,6 +13,17 @@ struct Bands {
   colors: [RgbColor; 5],
 }
 
+// Word fills every page-border gap, even when a patterned horizontal
+// brush routes the frame through the paragraph painter.
+pub(super) fn compound_colors(ink: RgbColor) -> [RgbColor; 5] {
+  let white = RgbColor {
+    r: 255,
+    g: 255,
+    b: 255,
+  };
+  [ink, white, ink, white, ink]
+}
+
 impl Bands {
   fn from_border(border: Option<BorderStyle>, reverse: bool) -> Option<Self> {
     let Some(border) = border else {
@@ -43,14 +54,9 @@ impl Bands {
       if two_rail_small_gap && reverse {
         widths[..3].reverse();
       }
-      let white = RgbColor {
-        r: 255,
-        g: 255,
-        b: 255,
-      };
       return Some(Self {
         widths,
-        colors: [border.color, white, border.color, white, border.color],
+        colors: compound_colors(border.color),
       });
     }
     if border.compound_pattern == BorderCompoundPattern::Double {
@@ -71,17 +77,7 @@ impl Bands {
       let width = dots as f32 * units::POINTS_PER_INCH / super::WORD_FIXED_OUTPUT_DPI;
       return Some(Self {
         widths: [width, width, width, 0.0, 0.0],
-        colors: [
-          border.color,
-          RgbColor {
-            r: 255,
-            g: 255,
-            b: 255,
-          },
-          border.color,
-          border.color,
-          border.color,
-        ],
+        colors: compound_colors(border.color),
       });
     }
     let widths = border_3d::device_band_widths(border)?

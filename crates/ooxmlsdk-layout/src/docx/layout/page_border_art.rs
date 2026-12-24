@@ -8,6 +8,7 @@ use crate::units;
 
 mod cake_slice;
 mod gems;
+mod handmade2;
 mod holly;
 mod people_hats;
 mod weaving_angles;
@@ -140,6 +141,23 @@ pub(super) fn paint_weaving_angles(
   );
 }
 
+pub(super) fn paint_handmade2(
+  page: &mut Page,
+  reference: (f32, f32, f32, f32),
+  borders: CellBordersModel,
+) {
+  let Some(ink) = foreground_color(borders) else {
+    return;
+  };
+  paint_motif(
+    page,
+    reference,
+    borders,
+    handmade2::edge_cells,
+    |page, coordinates, tile| handmade2::paint(page, coordinates, tile, ink),
+  );
+}
+
 fn foreground_color(borders: CellBordersModel) -> Option<Color> {
   let border = [borders.right, borders.bottom, borders.left, borders.top]
     .into_iter()
@@ -174,6 +192,61 @@ struct ArtTile {
   cell: ArtCell,
 }
 
+fn paint_polygon_tile<const N: usize>(
+  page: &mut Page,
+  coordinates: ArtPageCoordinates,
+  tile: ArtTile,
+  window: [f64; 2],
+  polygons: [&[(i16, i16)]; N],
+  colors: [Color; N],
+) {
+  let mut items = Vec::with_capacity(N);
+  for (source, color) in polygons.into_iter().zip(colors) {
+    let points: Vec<_> = source
+      .iter()
+      .map(|&(x, y)| {
+        coordinates.point(
+          f64::from(tile.x) + f64::from(x) * f64::from(tile.width) / window[0],
+          f64::from(tile.y) + f64::from(y) * f64::from(tile.height) / window[1],
+          false,
+        )
+      })
+      .collect();
+    let mut commands = Vec::with_capacity(points.len() + 1);
+    commands.push(PathCommand::MoveTo(points[0]));
+    commands.extend(points[1..].iter().copied().map(PathCommand::LineTo));
+    commands.push(PathCommand::Close);
+    let bounds = super::drawing_path_bounds(&commands).expect("finite page border motif");
+    items.push(PageItem::path(PathItem {
+      bounds,
+      points,
+      commands,
+      closed: true,
+      fill: Fill::Solid(color),
+      stroke: None,
+    }));
+  }
+  let start = coordinates.point(f64::from(tile.x), f64::from(tile.y), false);
+  let end = coordinates.point(
+    f64::from(tile.x + tile.width),
+    f64::from(tile.y + tile.height),
+    false,
+  );
+  page.items.push(PageItem::CompositingGroup {
+    items,
+    opacity: 1.0,
+    clip: Some(
+      common_rect(
+        start.x.0,
+        start.y.0,
+        end.x.0 - start.x.0,
+        end.y.0 - start.y.0,
+      )
+      .into(),
+    ),
+  });
+}
+
 fn square_printer_box(rect: [i16; 4], tile: ArtTile, window: f64) -> [f64; 4] {
   let [left, top, right, bottom] = rect;
   let axis = |value: i16, origin: i32, extent: i32| {
@@ -188,6 +261,28 @@ fn square_printer_box(rect: [i16; 4], tile: ArtTile, window: f64) -> [f64; 4] {
     axis(right, tile.x, tile.width) - 1.0,
     axis(bottom, tile.y, tile.height) - 1.0,
   ]
+}
+
+// The page inset is a whole printer distance from the page edge. When
+// measured from text, Word positions the inner edge at the spaced margin
+// and then reserves the whole-dot part of the art width to the outside.
+// The corner cell itself retains the rounded width in both cases.
+fn art_frame_edge(
+  reference: f32,
+  border: Option<crate::docx::BorderStyle>,
+  from_text: bool,
+  inward: f64,
+) -> f64 {
+  let reference = f64::from(reference) / DOT;
+  let Some(border) = border else {
+    return reference.round();
+  };
+  let gap = f64::from(border.spacing_pt) / DOT;
+  if from_text {
+    (reference - inward * gap).round() - inward * (f64::from(border.width_pt) / DOT).trunc()
+  } else {
+    reference.round() + inward * gap.trunc()
+  }
 }
 
 fn paint_motif(
@@ -205,34 +300,17 @@ fn paint_motif(
   else {
     return;
   };
-  let spacing = |border: Option<crate::docx::BorderStyle>| border.map_or(0.0, |b| b.spacing_pt);
-  let outset =
-    |border: Option<crate::docx::BorderStyle>| border.map_or(0.0, |b| b.spacing_pt + b.width_pt);
-  let (left, top, right, bottom) = if page.setup.borders_offset_from_text {
-    (
-      left - outset(borders.left),
-      top - outset(borders.top),
-      right + outset(borders.right),
-      bottom + outset(borders.bottom),
-    )
-  } else {
-    (
-      left + spacing(borders.left),
-      top + spacing(borders.top),
-      right - spacing(borders.right),
-      bottom - spacing(borders.bottom),
-    )
-  };
-  if ![left, top, right, bottom, width_pt]
-    .iter()
-    .all(|v| v.is_finite())
-  {
+  let from_text = page.setup.borders_offset_from_text;
+  let left = art_frame_edge(left, borders.left, from_text, 1.0);
+  let top = art_frame_edge(top, borders.top, from_text, 1.0);
+  let right = art_frame_edge(right, borders.right, from_text, -1.0);
+  let bottom = art_frame_edge(bottom, borders.bottom, from_text, -1.0);
+  if !width_pt.is_finite() || ![left, top, right, bottom].iter().all(|v| v.is_finite()) {
     return;
   }
-  let dot = |value: f32| (f64::from(value) / DOT).round() as i32;
-  let size = dot(width_pt);
-  let columns = partition(dot(left), dot(right), size);
-  let rows = partition(dot(top), dot(bottom), size);
+  let size = (f64::from(width_pt) / DOT).round() as i32;
+  let columns = partition(left as i32, right as i32, size);
+  let rows = partition(top as i32, bottom as i32, size);
   if columns.is_empty() || rows.is_empty() {
     return;
   }
@@ -744,6 +822,97 @@ mod tests {
         assert_eq!(fills.iter().filter(|c| **c == [192, 192, 192]).count(), 7);
         assert_eq!(fills.iter().filter(|c| **c == [255, 255, 128]).count(), 1);
         assert_eq!(fills.iter().filter(|c| **c == [0, 0, 128]).count(), 3);
+      }
+    }
+  }
+
+  #[test]
+  fn art_frame_separates_page_insets_and_text_outsets() {
+    // The same four printer phases in all seven directional/tiled motifs.
+    for (gap, page_edge, text_edge) in [
+      (1.0, 8.0, 476.0),
+      (2.0, 16.0, 467.0),
+      (5.0, 41.0, 442.0),
+      (7.0, 58.0, 426.0),
+    ] {
+      let border = Some(crate::docx::BorderStyle {
+        spacing_pt: gap,
+        width_pt: 14.0,
+        ..Default::default()
+      });
+      assert_eq!(art_frame_edge(0.0, border, false, 1.0), page_edge);
+      assert_eq!(art_frame_edge(72.0, border, true, 1.0), text_edge);
+      assert_eq!(
+        art_frame_edge(540.0, border, true, -1.0),
+        5100.0 - text_edge
+      );
+    }
+  }
+
+  #[test]
+  fn handmade2_reserves_both_corners_and_stretches_the_two_rails() {
+    // Adjacent source-dot transitions, measured in Word at 2, 4, 6, 8 and 13 pt.
+    for (size, pitch, repeat) in [
+      (17, 499, 6),
+      (33, 944, 5),
+      (50, 1416, 3),
+      (67, 1888, 3),
+      (108, 3027, 2),
+    ] {
+      let edge = 2 * size + repeat * pitch;
+      for delta in [-1, 0] {
+        let cells = handmade2::edge_cells(0, edge + delta, size);
+        assert_eq!(cells.len() as i32, repeat + 2 + delta);
+        assert_eq!(cells[0], (0, size));
+        assert_eq!(cells.last(), Some(&(edge + delta - size, size)));
+      }
+    }
+    let border = crate::docx::BorderStyle {
+      width_pt: 16.0,
+      spacing_pt: 24.0,
+      color: crate::docx::RgbColor {
+        r: 32,
+        g: 64,
+        b: 192,
+      },
+      ..Default::default()
+    };
+    let setup = super::super::PageSetup {
+      width_pt: 612.0,
+      height_pt: 792.0,
+      borders_offset_from_text: false,
+      ..Default::default()
+    };
+    let mut page = super::super::empty_section_page(setup, 0, 0);
+    paint_handmade2(
+      &mut page,
+      (0.0, 0.0, 612.0, 792.0),
+      CellBordersModel {
+        top: Some(border),
+        ..Default::default()
+      },
+    );
+    assert_eq!(page.items.len(), 3);
+    for tile in &page.items {
+      let PageItem::CompositingGroup { items, clip, .. } = tile else {
+        panic!("expected clipped tile")
+      };
+      assert!(clip.is_some());
+      assert_eq!(items.len(), 2);
+      for item in items {
+        let PageItem::Path(path) = item else {
+          panic!("expected filled rail")
+        };
+        assert!(path.closed && path.stroke.is_none());
+        assert!(matches!(
+          path.fill,
+          Fill::Solid(Color {
+            r: 32,
+            g: 64,
+            b: 192,
+            a: 255
+          })
+        ));
       }
     }
   }

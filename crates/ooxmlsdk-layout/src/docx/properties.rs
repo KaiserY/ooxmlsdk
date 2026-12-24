@@ -3,11 +3,11 @@ use super::{
   MIN_ESCAPEMENT_FONT_SIZE_PT, MIN_WORD_FONT_SIZE_PT, ParagraphFormat, ParagraphProps, RunProps,
   RunStyleOverrides, StylesCatalog, TextStyle, ThemeColors, ThemeFonts,
   WORD_DEFAULT_ESCAPEMENT_HEIGHT_PERCENT, apply_w14_rgb_effect_transforms,
-  apply_w14_scheme_effect_transforms, automatic_text_color_for_background,
-  drawingml_text_effect_common_fill, drawingml_text_outline_effect_common_fill,
-  merge_paragraph_format_with_theme, opacity_from_w14_rgb_transforms,
-  opacity_from_w14_scheme_transforms, parse_hex_color, resolve_run_color, resolve_text_fill,
-  resolve_text_outline, text_background_shading_fill, wordprocessing_text_outline_common_stroke,
+  apply_w14_scheme_effect_transforms, automatic_run_color, drawingml_text_effect_common_fill,
+  drawingml_text_outline_effect_common_fill, merge_paragraph_format_with_theme,
+  opacity_from_w14_rgb_transforms, opacity_from_w14_scheme_transforms, parse_hex_color,
+  resolve_run_color, resolve_text_fill, resolve_text_outline, text_background_shading_fill,
+  wordprocessing_text_outline_common_stroke,
 };
 use crate::common;
 use crate::units;
@@ -145,10 +145,8 @@ pub(super) fn apply_direct_paragraph_format(
   mut format: ParagraphFormat,
   direct_properties: Option<ParagraphProps<'_>>,
 ) -> ParagraphFormat {
-  // Word ignores a sole empty header/footer paragraph while its layout properties
-  // retain the paragraph style. Native controls activate that story when
-  // direct alignment, direction, spacing, pagination, indent or tabs differ.
-  // Run/paragraph-mark fonts and merely authoring the same value do not.
+  // In later sections a layout change can activate a style-owned empty
+  // line. Import handles the separate reservation of first-section stories.
   // Compare resolved values before source-presence flags obscure inheritance.
   let recovered_defaults = styles.uses_office_recovered_paragraph_defaults();
   let inherited_header_layout = header_layout(&format, recovered_defaults);
@@ -687,15 +685,17 @@ fn merge_run_style_with_policy(
       style.color_is_automatic = true;
     }
   }
-  if policy.shading
-    && let Some(shading) = properties.shading()
-  {
-    style.wordprocessing_run_shading =
-      text_background_shading_fill(shading, theme_colors).solid_color();
-    if let Some(background) = style.wordprocessing_run_shading {
-      style.highlight = Some(background);
-    }
-  }
+  let shading = if policy.shading {
+    properties
+      .shading()
+      .and_then(|shading| text_background_shading_fill(shading, theme_colors).solid_color())
+  } else {
+    None
+  };
+  let highlight = properties
+    .highlight()
+    .map(|value| highlight_color(value.val, compatibility_mode));
+  merge_run_background(style, shading, highlight);
   if let Some(border) = properties.border() {
     style.word_run_border = Some(super::run_border_style(border, theme_colors));
   }
@@ -1036,9 +1036,10 @@ fn merge_run_style_with_policy(
     && let Some(underline) = properties.underline()
   {
     style.underline = !matches!(underline.val, Some(w::UnderlineValues::None));
+    style.wordprocessing_underline = underline.val.unwrap_or_default();
     if underline.color.is_some() || underline.theme_color.is_some() {
       style.wordprocessing_underline_color_set = true;
-      style.underline_color = super::resolve_word_text_color(
+      style.underline_color = super::resolve_word_color(
         underline.color.as_deref(),
         underline.theme_color,
         underline.theme_tint.as_deref(),
@@ -1052,9 +1053,11 @@ fn merge_run_style_with_policy(
   }
   if let Some(strike) = properties.strike() {
     style.strikethrough = strike.val.is_none_or(|value| value.as_bool());
+    style.wordprocessing_double_strike = false;
   }
   if let Some(double_strike) = properties.double_strike() {
     style.strikethrough = double_strike.val.is_none_or(|value| value.as_bool());
+    style.wordprocessing_double_strike = style.strikethrough;
   }
   if let Some(caps) = properties.caps() {
     style.uppercase = caps.val.is_none_or(|value| value.as_bool());
@@ -1076,11 +1079,8 @@ fn merge_run_style_with_policy(
   {
     apply_vertical_text_alignment(style, vertical_alignment.val);
   }
-  if let Some(highlight) = properties.highlight() {
-    style.highlight = highlight_color(highlight.val, compatibility_mode);
-  }
-  if style.color_is_automatic {
-    style.color = super::RgbColor { r: 0, g: 0, b: 0 };
+  if style.color_is_automatic && properties.color().is_some() {
+    style.color = automatic_run_color(style.wordprocessing_run_shading);
   }
 }
 
@@ -1241,20 +1241,16 @@ pub(super) fn merge_doc_default_run_style(
   let Some(properties) = properties else {
     return;
   };
-  // Word ignores w:position in docDefaults even though the same property is
-  // inherited from ordinary paragraph/character styles. LibreOffice keeps
-  // this distinction in DomainMapper::lcl_sprm() and regression
-  // testTdf140572_docDefault_superscript.
-  let mut effective = properties.clone();
-  effective.position = None;
+  // A shared w:position can enlarge the line while the first glyph stays
+  // at its normal baseline. Keep the displacement through the style cascade.
   merge_run_style(
     style,
-    Some(RunProps::BaseStyle(&effective)),
+    Some(RunProps::BaseStyle(properties)),
     theme_fonts,
     theme_colors,
     compatibility_mode,
   );
-  if effective.run_fonts.as_ref().is_some_and(|fonts| {
+  if properties.run_fonts.as_ref().is_some_and(|fonts| {
     fonts.east_asia_theme.is_none()
       && fonts
         .east_asia
@@ -1267,17 +1263,6 @@ pub(super) fn merge_doc_default_run_style(
     // the ordinary character-slot font inheritance is unchanged.
     style.wordprocessingml_balance_reference_font_family = None;
     style.wordprocessingml_balance_reference_theme = Some(w::ThemeFontValues::MinorEastAsia);
-  }
-  if style.color_is_automatic
-    && let Some(background) = effective
-      .shading
-      .as_ref()
-      .and_then(|shading| text_background_shading_fill(shading, theme_colors).solid_color())
-  {
-    // Office adapts automatic text to dark shading inherited from
-    // docDefaults. Direct run shading and w:highlight retain black automatic
-    // text, so this producer behavior stays scoped to its source level.
-    style.color = automatic_text_color_for_background(background);
   }
 }
 
@@ -1496,6 +1481,28 @@ fn resolve_word_run_font(
     .map(word_run_face_name)
     .filter(|value| !value.trim().is_empty())
     .map(Arc::from)
+}
+
+// ECMA-376 §17.3.2.15. Cascade the two properties independently before
+// selecting the visible paint. A direct shading change cannot displace
+// paragraph highlighting, even when the inherited colors are identical.
+pub(super) fn merge_run_background(
+  style: &mut TextStyle,
+  shading: Option<super::RgbColor>,
+  highlight: Option<Option<super::RgbColor>>,
+) {
+  if shading.is_none() && highlight.is_none() {
+    return;
+  }
+  style.wordprocessing_run_shading = shading.or(style.wordprocessing_run_shading);
+  if style.color_is_automatic && shading.is_some() {
+    style.color = automatic_run_color(shading);
+  }
+  style.wordprocessing_run_highlight = highlight.or(style.wordprocessing_run_highlight);
+  style.highlight = style
+    .wordprocessing_run_highlight
+    .flatten()
+    .or(style.wordprocessing_run_shading);
 }
 
 pub(super) fn highlight_color(

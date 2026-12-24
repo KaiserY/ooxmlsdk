@@ -353,6 +353,7 @@ impl Layout {
     data: &ChartData<'_>,
     plot: Plot,
     style: &TextStyle,
+    nominal_size: f32,
   ) {
     let chart = data.chart;
     let frame = self.frame;
@@ -360,6 +361,8 @@ impl Layout {
     let mut label = style.clone();
     let vertical = self.angle.abs() == 90.;
     if !vertical && self.angle != 0. {
+      label.font_size_pt = nominal_size;
+      label.kerning_minimum_size_pt = Some(f32::INFINITY);
       chart_text_as_outlines(&mut label);
     }
     for (i, text) in data.categories.iter().enumerate().filter(|_| {
@@ -392,11 +395,11 @@ impl Layout {
           );
         }
       } else if self.angle != 0. {
-        super::rotated(
-          paint,
-          (x + 0.235 * f, plot.bottom + 1.25 * f),
+        crate::pptx::chart::excel_chart::push_oblique_category(
+          &mut paint.items,
+          paint.metrics,
+          (x, plot.bottom),
           self.angle,
-          1.,
           text,
           &label,
         );
@@ -531,7 +534,13 @@ impl Layout {
         if let Some((color, weight)) = trace.line {
           paint.line((start, mid), (start + sample, mid), weight, color);
         }
-        paint.marker(trace.marker, (start + sample * 0.5, mid), false);
+        paint.draw_marker(
+          trace.marker,
+          (start + sample * 0.5, mid),
+          72.,
+          trace.marker_width,
+          1.,
+        );
         paint.text(
           start + sample + gap,
           mid + if data.days.is_some() { 0.31 } else { 0.32 } * f,

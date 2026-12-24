@@ -191,7 +191,7 @@ impl TableBuilder {
     Self {
       table: Table {
         recovered_absolute_grid: false,
-        wordprocessing_shape_paint_grid: false,
+        shape_host: None,
         column_widths_pt: Vec::new(),
         preferred_width_pt: style.width_pt,
         preferred_width_pct: style.width_pct,

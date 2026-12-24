@@ -16,6 +16,22 @@ fn twips(value: f32) -> Option<i64> {
   (value.is_finite() && value.abs() < (i64::MAX / 4) as f64).then_some(value as i64)
 }
 
+// Header OfficeArt uses the same ten-twip overlap threshold as a body
+// anchor. Measure it on the screen enclosure, before the PDF transform.
+pub(super) fn intersects(a: FrameBounds, b: FrameBounds) -> bool {
+  let rect = |v: FrameBounds| {
+    Some(Rect {
+      left: twips(v.x_pt)?,
+      top: twips(v.y_pt)?,
+      width: twips(v.width_pt)?,
+      height: twips(v.height_pt)?,
+    })
+  };
+  rect(a)
+    .zip(rect(b))
+    .is_some_and(|(a, b)| a.intersects(b, 10))
+}
+
 impl Rect {
   fn right(self) -> i64 {
     self.left + self.width

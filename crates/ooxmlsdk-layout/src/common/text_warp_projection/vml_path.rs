@@ -29,6 +29,10 @@ pub struct VmlPathSource {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmlPathProjection {
   sampler: Arc<VmlPathSampler>,
+  lower: Option<Arc<VmlPathSampler>>,
+  // MsoSSC::Position takes an interval index. Both edges of an envelope
+  // use the upper edge's domain, even when one lookup ends a sample early.
+  intervals: usize,
   scale: f64,
   origin: Point,
   row_offset_pt: f64,
@@ -37,18 +41,41 @@ pub struct VmlPathProjection {
 }
 
 impl VmlPathSource {
+  pub(crate) fn project_envelope(
+    &self,
+    lower: &Self,
+    origin: Point,
+    size_twips: [i32; 2],
+  ) -> Option<VmlPathProjection> {
+    if self.origin != lower.origin || self.size != lower.size {
+      return None;
+    }
+    let mut upper = self.project(origin, size_twips)?;
+    upper.lower = Some(lower.project(origin, size_twips)?.sampler);
+    Some(upper)
+  }
+
   pub fn project(&self, origin: Point, size_twips: [i32; 2]) -> Option<VmlPathProjection> {
     if self.size.iter().chain(&size_twips).any(|v| *v <= 0) {
       return None;
     }
     let [width, height] = size_twips.map(|v| Down(f64::from(v)));
     let [cx, cy] = self.size.map(|v| Down(f64::from(v)));
-    let sx = Down(65536.0) / cx;
-    let sy = ((height / width) * Down(65536.0)) / cy;
+    // MsoSCD::SetScale normalizes the longer side. Form both products
+    // before division. Rounding the aspect ratio first can change the
+    // number of samples, even for a difference of one ULP.
+    let unit = Down(65536.0);
+    let (sx, sy) = if height > width {
+      ((width * unit) / (cx * height), unit / cy)
+    } else {
+      (unit / cx, (height * unit) / (cy * width))
+    };
     let sampler = VmlPathSampler::from_cubics(&self.points, [sx.0, sy.0])?;
-    let scale = (width / Down(20.0)) / Down(65536.0);
+    let scale = (Down(width.0.max(height.0)) / Down(20.0)) / unit;
     Some(VmlPathProjection {
+      intervals: sampler.lookup.len() - 1,
       sampler: Arc::new(sampler),
+      lower: None,
       row_offset_pt: 0.0,
       extend_ends: false,
       stretch_along_path: false,
@@ -62,8 +89,32 @@ impl VmlPathSource {
 }
 
 impl VmlPathProjection {
+  pub(super) fn boundary(&self, lower: bool) -> Option<Self> {
+    let bottom = self.lower.as_ref()?;
+    Some(Self {
+      sampler: if lower { bottom } else { &self.sampler }.clone(),
+      lower: None,
+      ..self.clone()
+    })
+  }
+
+  pub(super) fn point(&self, position: f64) -> Option<Point> {
+    // An envelope needs only the point. A flattened quadrant has a
+    // stationary endpoint there, but it still maps to the authored edge.
+    let (curve, t) = self
+      .sampler
+      .at_index(Down(position.clamp(0.0, 1.0)) * Down(self.intervals as f64))?;
+    Some(self.origin + curve.position(t).to_vec2() * self.scale)
+  }
+
   pub(crate) fn length_pt(&self) -> f64 {
-    self.sampler.length() * self.scale
+    // A row fitted between two edges has their mean usable length.
+    let upper = self.sampler.length();
+    self
+      .lower
+      .as_ref()
+      .map_or(upper, |lower| (upper + lower.length()) * 0.5)
+      * self.scale
   }
 
   pub(crate) fn for_row(&self, offset_pt: f32, best_fit: bool, stretch: bool) -> Self {
@@ -148,6 +199,13 @@ fn length(derivative: &[[Down; 3]; 2], scale: [Down; 2]) -> Down {
 }
 
 impl Curve {
+  fn position(&self, t: Down) -> Point {
+    let [x, y] = self
+      .coefficients
+      .map(|[a, b, c, d]| (((d * t + c) * t + b) * t + a).0);
+    Point::new(x, y)
+  }
+
   fn speed(&self, t: Down) -> Down {
     speed(&self.derivative, t, [Down(1.0); 2])
   }
@@ -283,10 +341,27 @@ impl VmlPathSampler {
   // At a fixed em, a centered row may exceed its arc. Word continues the
   // first or last cubic using the endpoint interval's rate of change.
   fn sample_extended(&self, position: f64) -> Option<(Point, Vec2)> {
-    if !position.is_finite() {
+    let (curve, t) = self.at_index(Down(position) * Down((self.lookup.len() - 1) as f64))?;
+    // The consumer differentiates the stored position polynomial. Its
+    // arithmetic differs from the source derivative used to build the table.
+    let [dx, dy] = curve
+      .coefficients
+      .map(|[_, b, c, d]| (d * Down(3.0) * t + c * Down(2.0)) * t + b);
+    let norm = (dy * dy + dx * dx).sqrt();
+    if norm.0 <= f64::EPSILON || !norm.0.is_finite() {
       return None;
     }
-    let u = Down(position) * Down((self.lookup.len() - 1) as f64);
+    let inverse = Down(1.0) / norm;
+    Some((
+      curve.position(t),
+      Vec2::new((dx * inverse).0, (dy * inverse).0),
+    ))
+  }
+
+  fn at_index(&self, u: Down) -> Option<(&Curve, Down)> {
+    if !u.0.is_finite() {
+      return None;
+    }
     let index = (u.0 as usize).min(self.lookup.len() - 2);
     let fraction = u - Down(index as f64);
     let (first, a) = self.lookup[index];
@@ -299,30 +374,47 @@ impl VmlPathSampler {
     } else {
       first
     };
-    let curve = &self.curves[segment];
-    let point: [f64; 2] = curve
-      .coefficients
-      .map(|[a, b, c, d]| (((d * t + c) * t + b) * t + a).0);
-    // The consumer differentiates the stored position polynomial. Its
-    // arithmetic differs from the source derivative used to build the table.
-    let [dx, dy] = curve
-      .coefficients
-      .map(|[_, b, c, d]| (d * Down(3.0) * t + c * Down(2.0)) * t + b);
-    let norm = (dy * dy + dx * dx).sqrt();
-    if norm.0 <= f64::EPSILON || !norm.0.is_finite() {
-      return None;
-    }
-    let inverse = Down(1.0) / norm;
-    Some((
-      Point::new(point[0], point[1]),
-      Vec2::new((dx * inverse).0, (dy * inverse).0),
-    ))
+    Some((&self.curves[segment], t))
   }
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn envelope_keeps_a_stationary_quadrant_endpoint() {
+    let source = VmlPathSource {
+      points: vec![[0, 0], [0, 0], [4835, 0], [10800, 0]],
+      origin: [0, 0],
+      size: [21600, 21600],
+    };
+    let path = source.project(Point::ZERO, [3680, 1040]).unwrap();
+    assert_eq!(path.point(0.0), Some(Point::ZERO));
+    assert!(path.sampler.sample(0.0).is_none());
+  }
+
+  #[test]
+  fn vml_envelope_rebuilds_the_lookup_at_print_size() {
+    let source = VmlPathSource {
+      points: vec![[0, 9800], [7200, -3267], [14400, -3267], [21600, 9800]],
+      origin: [0, 0],
+      size: [21600, 21600],
+    };
+    let lower = VmlPathSource {
+      points: vec![[0, 21600], [7200, 21600], [14400, 21600], [21600, 21600]],
+      ..source.clone()
+    };
+    for (height, samples) in [(3030, 49), (3032, 50)] {
+      let path = source
+        .project_envelope(&lower, Point::ZERO, [5640, height])
+        .unwrap();
+      assert_eq!(path.sampler.lookup.len(), samples);
+      let end = path.boundary(true).unwrap().point(1.0).unwrap();
+      let x = 282.0 * (samples - 1) as f64 / 49.0;
+      assert!((end.x - x).abs() < 1e-8);
+    }
+  }
 
   #[test]
   fn native_vml_glyph_affine_uses_inclusive_ink_center_and_font_anchor() {

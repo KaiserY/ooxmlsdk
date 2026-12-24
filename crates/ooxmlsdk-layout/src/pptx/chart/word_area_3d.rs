@@ -105,8 +105,12 @@ pub(super) fn mesh(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
   geometry: SeriesPlotGeometry<'_>,
-) -> Option<word_pie_scene::Scene> {
+) -> Option<cartesian_prism::PrismMesh> {
   let projection = geometry.projection_3d?;
+  let eye = style
+    .worksheet_3d_print
+    .filter(|_| !style.chartsheet)
+    .and_then(|_| projection.perspective_eye());
   let mut mesh = cartesian_prism::PrismMesh::new(projection, ChartSpecular::None);
   for (index, series) in chart.series.iter().enumerate() {
     let shape = style.series_styles.get(index)?;
@@ -121,13 +125,8 @@ pub(super) fn mesh(
       }
       _ => return None,
     };
-    let stroke = chart_style_stroke_fallback(shape).map(|(color, width)| {
-      (
-        projection.unlit_pen_color(color),
-        width.max(1.0) * style.stroke_scale * projection.model_width
-          / (2.0 * projection.input.width),
-      )
-    });
+    let stroke = chart_style_stroke_fallback(shape)
+      .map(|(color, width)| mesh.edge_pen(color, width * style.stroke_scale, style.stroke_scale));
     let slots = if series.grouping == ChartSeriesGrouping::Standard {
       chart.series.len()
     } else {
@@ -139,27 +138,19 @@ pub(super) fn mesh(
     let depths = [front, front + thickness / slots as f32];
     let scale = geometry.axis_scales.get(series.axis_set_index)?.y;
     for run in runs(chart, index, geometry.plot, scale, geometry.category_count) {
-      mesh.run(&run, depths, color, stroke);
+      mesh.run(&run, depths, color, stroke, eye);
     }
   }
-  Some(mesh.scene)
+  Some(mesh)
 }
 
-// Try both end captions horizontally in the nominal plot. Word tests the
-// first projected slot against the unwrapped caption and its text padding.
-// Resizing the chart, shifting the category axis or adding a deep series
-// changes this decision before the final camera fits the rotated captions.
-pub(super) fn labels(
+pub(super) fn category_end_insets(
   chart: &ClusteredColumnChart<'_>,
   style: &ClusteredColumnStyle,
   frame: ChartFrame,
-  plot: PlotRect,
-  model: (f32, f32),
   category_count: usize,
   metrics: &mut TextMetrics,
-) -> Option<HorizontalCategoryLabels> {
-  let axis = chart.category_axis?;
-  let view = chart.view_3d?;
+) -> [f32; 2] {
   let device = style.stroke_scale;
   let horizontal_margin = |text: Option<&String>, metrics: &mut TextMetrics| {
     let width = text.map_or(0.0, |text| {
@@ -177,11 +168,27 @@ pub(super) fn labels(
   } else {
     (chart.categories.first(), chart.categories.last())
   };
-  let left = plot
-    .left
-    .max(frame.x_pt + horizontal_margin(first, metrics));
-  let right =
-    (plot.left + plot.width).min(frame.x_pt + frame.width_pt - horizontal_margin(last, metrics));
+  [first, last].map(|text| horizontal_margin(text, metrics))
+}
+
+// Try both end captions horizontally in the nominal plot. Word tests the
+// first projected slot against the unwrapped caption and its text padding.
+// Resizing the chart, shifting the category axis or adding a deep series
+// changes this decision before the final camera fits the rotated captions.
+pub(super) fn labels(
+  chart: &ClusteredColumnChart<'_>,
+  style: &ClusteredColumnStyle,
+  frame: ChartFrame,
+  plot: PlotRect,
+  model: (f32, f32),
+  category_count: usize,
+  metrics: &mut TextMetrics,
+) -> Option<HorizontalCategoryLabels> {
+  let axis = chart.category_axis?;
+  let view = chart.view_3d?;
+  let [left_inset, right_inset] = category_end_insets(chart, style, frame, category_count, metrics);
+  let left = plot.left.max(frame.x_pt + left_inset);
+  let right = (plot.left + plot.width).min(frame.x_pt + frame.width_pt - right_inset);
   let trial = PlotRect {
     left,
     top: plot.top,

@@ -927,7 +927,7 @@ pub struct PieChartModel<'a> {
   pub secondary_size_percent: f64,
   pub secondary_gap_percent: f64,
   pub split_series_lines: Option<&'a c::SeriesLines>,
-  /// Word exposes the aggregate as the point following the source data.
+  /// Word and Excel expose the aggregate as the point following the source data.
   /// It participates in paint and labels, while the legend keeps the source categories.
   pub split_aggregate_value: Option<f64>,
   pub vary_colors: bool,
@@ -3471,7 +3471,7 @@ pub(crate) fn pie_chart_model_with_options<'a>(
   radial_group_model(chart_space, group, 0, options)
 }
 
-pub(crate) fn worksheet_radial_overlays<'a>(
+pub(crate) fn radial_overlays<'a>(
   chart_space: &'a c::ChartSpace,
   options: ChartModelOptions<'_>,
 ) -> impl Iterator<Item = PieChartModel<'a>> {
@@ -3494,7 +3494,7 @@ pub(crate) fn worksheet_radial_overlays<'a>(
   let additional_groups = groups
     .iter()
     .skip(1)
-    .filter(move |_| mixed_radial)
+    .filter(move |_| mixed_radial && options.host == ChartHostApplication::Spreadsheet)
     .filter_map(radial_chart_group)
     .filter_map(move |group| radial_group_model(chart_space, group, 0, options));
   additional_series.chain(additional_groups)
@@ -3627,7 +3627,9 @@ fn radial_group_model<'a>(
   let explicit_series_name = series_text
     .as_deref()
     .filter(|value| !value.trim().is_empty());
-  let series_name = if host == ChartHostApplication::Presentation {
+  let series_name = if host == ChartHostApplication::Presentation
+    || (host == ChartHostApplication::Spreadsheet && of_pie.is_some())
+  {
     series_text.clone().unwrap_or_else(|| {
       let prefix = crate::localization::office_chart_series_prefix(ui_language);
       numbered_office_series_title(prefix, series_ref.formatting_index)
@@ -3688,7 +3690,7 @@ fn radial_group_model<'a>(
   let secondary_indices = of_pie
     .map(|chart| of_pie_secondary_indices(chart, &values))
     .unwrap_or_default();
-  let split_aggregate = (host == ChartHostApplication::Wordprocessing
+  let split_aggregate = (host != ChartHostApplication::Presentation
     && !secondary_indices.is_empty())
   .then(|| SplitPieAggregate {
     value: secondary_indices
@@ -3856,7 +3858,15 @@ fn radial_group_model<'a>(
     secondary_size_percent: of_pie
       .and_then(|chart| chart.second_pie_size.as_ref())
       .and_then(|size| size.val)
-      .map_or(75.0, f64::from),
+      .map_or(75.0, |size| {
+        // Excel prints 99 and 100 at their authored ratios. Values above
+        // unity (101 through 200) select the largest secondary plot.
+        if host == ChartHostApplication::Spreadsheet && size > 100 {
+          200.0
+        } else {
+          f64::from(size)
+        }
+      }),
     vary_colors: if host == ChartHostApplication::Spreadsheet {
       // Excel prints the first serialized pie series even when other
       // series remain in its collection. Point coloring follows varyColors.
@@ -3888,7 +3898,15 @@ fn radial_group_model<'a>(
       .data_labels
       .as_deref()
       .or(chart_group_labels)
-      .is_some_and(data_labels_reserve_automatic_space),
+      .is_some_and(|labels| {
+        data_labels_reserve_automatic_space(labels)
+          || (host == ChartHostApplication::Spreadsheet
+            && of_pie.is_some()
+            && labels
+              .data_label
+              .iter()
+              .any(point_label_reserves_automatic_space))
+      }),
     data_label_default_position: series
       .data_labels
       .as_deref()
@@ -3902,7 +3920,7 @@ fn radial_group_model<'a>(
       .as_deref()
       .and_then(data_labels_show_leader_lines)
       .or_else(|| chart_group_labels.and_then(data_labels_show_leader_lines))
-      .unwrap_or(false),
+      .unwrap_or(host == ChartHostApplication::Spreadsheet && of_pie.is_some()),
     leader_line_shape_properties: series
       .data_labels
       .as_deref()
@@ -4164,6 +4182,18 @@ fn resolved_data_labels<'a>(
     use_pie_separator_default: supports_percent,
     ..ClusteredColumnDataLabelSettings::default()
   };
+  if host == ChartHostApplication::Spreadsheet
+    && split_aggregate.is_some()
+    && series_labels.or(chart_group_labels).is_some()
+  {
+    // An empty Excel split-pie dLbls selects the key and all four fields. A
+    // missing dLbls selects none. Explicit switches override each field.
+    settings.show_legend_key = true;
+    settings.show_series_name = true;
+    settings.show_category_name = true;
+    settings.show_value = true;
+    settings.show_percent = true;
+  }
   apply_data_labels_settings(&mut settings, chart_group_labels);
   apply_data_labels_settings(&mut settings, series_labels);
   if !supports_percent {
@@ -4188,7 +4218,7 @@ fn resolved_data_labels<'a>(
     .all(|value| value.is_finite() && *value >= 0.0);
   let whole_percentages = if let Some(aggregate) = split_aggregate {
     (percentage_total.is_finite() && percentage_total > f64::EPSILON)
-      .then(|| word_split_pie_percentages(values, percentage_total, aggregate.secondary_indices))
+      .then(|| split_pie_percentages(values, percentage_total, aggregate.secondary_indices))
   } else {
     (supports_percent && percentage_values_are_valid && percentage_total > f64::EPSILON).then(
       || {
@@ -4682,21 +4712,47 @@ fn data_labels_reserve_automatic_space(labels: &c::DataLabels) -> bool {
       // single-omission controls retain clearance for each missing content
       // flag; the legend-key and leader-line flags do not own this clearance.
       // MS-OE376 §5.7.2.185 likewise makes a legend key depend on label content.
-      [
-        sequence.show_value.as_ref().and_then(|show| show.val),
-        sequence
-          .show_category_name
-          .as_ref()
-          .and_then(|show| show.val),
-        sequence.show_series_name.as_ref().and_then(|show| show.val),
-        sequence.show_percent.as_ref().and_then(|show| show.val),
-        sequence.show_bubble_size.as_ref().and_then(|show| show.val),
-      ]
-      .iter()
-      .any(|value| value.is_none_or(|value| value.as_bool()))
+      label_components_reserve_space(
+        sequence.show_value.as_ref(),
+        sequence.show_category_name.as_ref(),
+        sequence.show_series_name.as_ref(),
+        sequence.show_percent.as_ref(),
+        sequence.show_bubble_size.as_ref(),
+      )
     }
     None => true,
   }
+}
+
+fn point_label_reserves_automatic_space(label: &c::DataLabel) -> bool {
+  label.data_label_choice.iter().any(|choice| match choice {
+    c::DataLabelChoice::Delete(delete) => !delete.val.is_none_or(|value| value.as_bool()),
+    c::DataLabelChoice::Sequence(sequence) => label_components_reserve_space(
+      sequence.show_value.as_ref(),
+      sequence.show_category_name.as_ref(),
+      sequence.show_series_name.as_ref(),
+      sequence.show_percent.as_ref(),
+      sequence.show_bubble_size.as_ref(),
+    ),
+  })
+}
+
+fn label_components_reserve_space(
+  value: Option<&c::ShowValue>,
+  category: Option<&c::ShowCategoryName>,
+  series: Option<&c::ShowSeriesName>,
+  percent: Option<&c::ShowPercent>,
+  bubble: Option<&c::ShowBubbleSize>,
+) -> bool {
+  [
+    value.and_then(|v| v.val),
+    category.and_then(|v| v.val),
+    series.and_then(|v| v.val),
+    percent.and_then(|v| v.val),
+    bubble.and_then(|v| v.val),
+  ]
+  .iter()
+  .any(|flag| flag.is_none_or(|v| v.as_bool()))
 }
 
 fn data_labels_position(labels: &c::DataLabels) -> Option<c::DataLabelPositionValues> {
@@ -4844,9 +4900,9 @@ fn compose_clustered_column_data_label<'a>(
   })
 }
 
-// Word computes shares against the original points, reconciles rounded
+// Office computes shares against the original points, reconciles rounded
 // integer labels to 100, then gives the aggregate its secondary points' share.
-fn word_split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[usize]) -> Vec<f64> {
+fn split_pie_percentages(values: &[Option<f64>], total: f64, secondary: &[usize]) -> Vec<f64> {
   let shares = values
     .iter()
     .map(|value| {
@@ -6556,7 +6612,7 @@ fn effective_axis_number_format_code<'a>(
   most_frequent_number_format(source_formats).or(authored)
 }
 
-fn number_format_is_source_linked(format: Option<&c::NumberingFormat>) -> bool {
+pub(crate) fn number_format_is_source_linked(format: Option<&c::NumberingFormat>) -> bool {
   format
     .and_then(|format| format.source_linked)
     .is_none_or(|linked| linked.as_bool())
@@ -7979,7 +8035,9 @@ fn multi_level_category_labels(cache: &c::MultiLevelStringCache) -> IndexedCateg
           continue;
         };
         if let Some(slot) = values.get_mut(index) {
-          *slot = Some(point.numeric_value.trim().to_string());
+          // A c:lvl cache stores literal strings. Word includes terminal
+          // spaces in both the aligned leaf width and the separator span.
+          *slot = Some(point.numeric_value.clone());
         }
       }
       values
@@ -10252,7 +10310,7 @@ mod tests {
   #[test]
   fn multilevel_categories_preserve_sparse_spans_and_flat_point_identity() {
     let data = c::CategoryAxisData::from_bytes(
-      br#"<c:cat xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:multiLvlStrRef><c:f>Sheet1!$A$1:$C$5</c:f><c:multiLvlStrCache><c:ptCount val="5"/><c:lvl><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt><c:pt idx="3"><c:v>D</c:v></c:pt></c:lvl><c:lvl><c:pt idx="0"><c:v>2011</c:v></c:pt><c:pt idx="2"><c:v>2012</c:v></c:pt></c:lvl><c:lvl><c:pt idx="0"><c:v>ROOT</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"#,
+      br#"<c:cat xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:multiLvlStrRef><c:f>Sheet1!$A$1:$C$5</c:f><c:multiLvlStrCache><c:ptCount val="5"/><c:lvl><c:pt idx="0"><c:v>A </c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt><c:pt idx="3"><c:v>D</c:v></c:pt></c:lvl><c:lvl><c:pt idx="0"><c:v>2011</c:v></c:pt><c:pt idx="2"><c:v>2012</c:v></c:pt></c:lvl><c:lvl><c:pt idx="0"><c:v>ROOT</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"#,
     )
     .expect("category data");
 
@@ -10260,7 +10318,7 @@ mod tests {
     assert_eq!(
       labels.flat,
       [
-        "ROOT 2011 A",
+        "ROOT 2011 A ",
         "ROOT 2011 B",
         "ROOT 2012 C",
         "ROOT 2012 D",
@@ -10269,7 +10327,7 @@ mod tests {
     );
     let hierarchy = labels.hierarchy.expect("multi-level hierarchy");
     assert_eq!(hierarchy.point_count, 5);
-    assert_eq!(hierarchy.expanded_level(0), ["A", "B", "C", "D", "D"]);
+    assert_eq!(hierarchy.expanded_level(0), ["A ", "B", "C", "D", "D"]);
     assert_eq!(
       hierarchy.levels[1]
         .groups
@@ -10443,6 +10501,32 @@ mod tests {
   }
 
   #[test]
+  fn excel_split_pie_labels_include_the_aggregate_but_the_legend_does_not() {
+    for (size, expected) in [(99, 99.0), (100, 100.0), (101, 200.0)] {
+      let xml = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+        <c:chart><c:plotArea><c:ofPieChart><c:ofPieType val="bar"/>
+          <c:ser><c:idx val="0"/><c:order val="0"/><c:dLbls/>
+            <c:val><c:numLit><c:pt idx="0"><c:v>3</c:v></c:pt>
+              <c:pt idx="1"><c:v>1</c:v></c:pt></c:numLit></c:val>
+          </c:ser><c:secondPieSize val="{size}"/>
+        </c:ofPieChart></c:plotArea><c:legend/></c:chart></c:chartSpace>"#
+      );
+      let source = c::ChartSpace::from_bytes(xml.as_bytes()).unwrap();
+      let chart = super::pie_chart_model_for_host_ui_language(
+        &source,
+        super::ChartHostApplication::Spreadsheet,
+        Some("en-US"),
+      )
+      .unwrap();
+      assert_eq!(chart.secondary_size_percent, expected);
+      assert_eq!(chart.visible_legend_indices, [0, 1]);
+      assert_eq!(chart.data_labels.len(), 3);
+      assert_eq!(chart.data_labels[2].text, "Series1, Other, 1, 25%");
+    }
+  }
+
+  #[test]
   fn split_pie_whole_percentages_reconcile_ties_before_summing_the_secondary_points() {
     for (last, expected) in [
       (2.0, [16., 17., 17., 17., 33., 50.]),
@@ -10450,7 +10534,7 @@ mod tests {
     ] {
       let values = [1., 1., 1., -1., last].map(Some);
       assert_eq!(
-        super::word_split_pie_percentages(&values, 4.0 + last, &[3, 4]),
+        super::split_pie_percentages(&values, 4.0 + last, &[3, 4]),
         expected
       );
     }

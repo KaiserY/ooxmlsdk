@@ -179,6 +179,21 @@ pub(super) fn apply_office_art_picture_frame(
   };
 }
 
+// An unframed bitmap has a whole-pixel enclosure centred on the saved
+// SPA rectangle. Word rounds the extent first, then the enclosure origin.
+// Only the part outside the bitmap adds space to its alignment frame.
+pub(super) fn bitmap_alignment_outsets(offset: f32, extent: f32) -> (f32, f32) {
+  let pixel = crate::units::POINTS_PER_CSS_PIXEL * crate::units::TWIPS_PER_POINT;
+  let start = (offset * crate::units::TWIPS_PER_POINT).round();
+  let size = (extent * crate::units::TWIPS_PER_POINT).round();
+  let span = (size / pixel).round() * pixel;
+  let origin = ((start + (size - span) * 0.5) / pixel + 0.5).floor() * pixel;
+  (
+    crate::units::twips_to_points((start - origin).max(0.0)),
+    crate::units::twips_to_points((origin + span - start - size).max(0.0)),
+  )
+}
+
 pub(super) fn office_art_picture_outsets(offset: f32, size: f32, outset: f32) -> (f32, f32) {
   use super::layout::office_art_edge_remainder;
   (
@@ -364,20 +379,11 @@ pub(super) fn grid_bitmap_top(line_top: f32, leading: f32) -> f32 {
 /// a character baseline can lose that dot at a half-dot image height.
 pub(super) fn grid_bitmap_bounds(bounds: common::Rect) -> common::Rect {
   let top = common::wordprocessing_device::source_coordinate(bounds.origin.y.0);
-  bitmap_bounds_at_top(bounds, top as f64, picf_bitmap_dots(bounds.size.height.0))
-}
-
-/// PICMID scales twips by thousandths. A half-dot height such as 9.78 pt
-/// need not be a whole twip. Compare the midpoint in the same precision
-/// as the stored extent so widening it cannot move a tie down one dot.
-fn picf_bitmap_dots(extent: f32) -> f64 {
-  let lower = (f64::from(extent) / PRINTER_DOT_PT).floor();
-  let midpoint = ((lower + 0.5) * PRINTER_DOT_PT) as f32;
-  if extent < midpoint {
-    lower
-  } else {
-    lower + 1.0
-  }
+  bitmap_bounds_at_top(
+    bounds,
+    top as f64,
+    crate::units::word_picture_dots(bounds.size.height.0),
+  )
 }
 
 /// Inline bitmap lines end at the printer baseline. Preserve the text
@@ -401,13 +407,17 @@ fn inline_picture_bottom_dots(bounds: common::Rect, baseline_gap: f32) -> f64 {
 
 pub(super) fn inline_bitmap_line_bounds(bounds: common::Rect, baseline_gap: f32) -> common::Rect {
   let bottom = inline_picture_bottom_dots(bounds, baseline_gap);
-  let dots = picf_bitmap_dots(bounds.size.height.0);
+  let dots = crate::units::word_picture_dots(bounds.size.height.0);
   bitmap_bounds_at_top(bounds, bottom - dots, dots)
 }
 
 pub(super) fn inline_metafile_line_top(bounds: common::Rect, baseline_gap: f32) -> f32 {
-  let height = common::wordprocessing_device::authored_points(bounds.size.height.0);
-  let top = inline_picture_bottom_dots(bounds, baseline_gap) - (height / PRINTER_DOT_PT).round();
+  // The gap includes the difference between the twip character box and
+  // the scaled PICF height. Use only the source displacement for the WMF
+  // ascent, so the fractional paint height survives the line calculation.
+  let gap = (baseline_gap * crate::units::TWIPS_PER_POINT).round() / crate::units::TWIPS_PER_POINT;
+  let top =
+    inline_picture_bottom_dots(bounds, gap) - crate::units::word_picture_dots(bounds.size.height.0);
   (top * PRINTER_DOT_PT) as f32
 }
 
@@ -964,11 +974,23 @@ mod tests {
   }
 
   #[test]
+  fn vml_picture_wmf_line_uses_scaled_ascent_near_half_dots() {
+    let mut bounds = common::Rect::default();
+    bounds.origin.y = common::Pt(327.38);
+    for scale in [934, 943, 944, 945, 946, 955, 956] {
+      let height = 5035.0 * scale as f32 / 20_000.0;
+      bounds.size.height = common::Pt(height);
+      let gap = (height * 20.).round() / 20. - height;
+      assert_eq!(inline_metafile_line_top(bounds, gap), 327.36);
+    }
+  }
+
+  #[test]
   fn vml_picture_picf_half_dot_height_has_independent_line_and_paint_rounding() {
     // 1200-twip JPEG at 16.3% and the adjacent PICMID scale units.
     for (scale, dots) in [(162, 81.0), (163, 82.0), (164, 82.0)] {
       let height = 1200.0 * scale as f32 / 20_000.0;
-      assert_eq!(picf_bitmap_dots(height), dots);
+      assert_eq!(crate::units::word_picture_dots(height), dots);
     }
     // Word exports of a 9000-twip PICF scaled at 27.4%, 28.6% and 29%.
     for (height, top, bottom) in [

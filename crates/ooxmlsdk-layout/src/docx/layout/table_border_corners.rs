@@ -1,14 +1,15 @@
-//! Filled outer joins for the opaque bands of collapsed table borders.
+//! Outer joins for the individual bands of collapsed table borders.
 use super::*;
 
 #[derive(Clone, Copy)]
 struct Bands {
   widths: [i64; 3],
   colors: [RgbColor; 3],
+  clear_gap: bool,
 }
 
 impl Bands {
-  fn new(border: BorderStyle) -> Option<Self> {
+  fn new(border: BorderStyle, near: bool) -> Option<Self> {
     if border.shadow
       || border.relief.is_some()
       || border.spacing_pt > 0.0
@@ -19,21 +20,51 @@ impl Bands {
       return None;
     }
     if let Some(widths) = super::super::border_3d::device_band_widths(border) {
+      // Embossed and engraved edges have equal outer widths. Only the
+      // highlight and shadow swap at the far side.
+      let mut colors = super::super::border_3d::band_colors(border);
+      if !near {
+        colors.reverse();
+      }
       return Some(Self {
         widths,
-        colors: super::super::border_3d::band_colors(border),
+        colors,
+        clear_gap: false,
       });
     }
     if border.compound {
-      // A table double border's clear gap has a separate junction owner.
-      // Do not import the page-frame painter's opaque-white gap policy.
-      return None;
+      if !matches!(
+        border.compound_pattern,
+        BorderCompoundPattern::ThinThickLargeGap | BorderCompoundPattern::ThickThinLargeGap
+      ) {
+        return None;
+      }
+      // A thin/thick pair is stored in physical order. Compare the two
+      // faces from the outside in, including at bottom and right corners.
+      let [a, gap, b, _, _] = word_table_compound_rails(border)?;
+      return Some(Self {
+        widths: if near { [a, gap, b] } else { [b, gap, a] },
+        colors: [border.color; 3],
+        clear_gap: true,
+      });
     }
     let twips = (f64::from(border.width_pt) * 20.0).floor() as i64;
     Some(Self {
       widths: [(twips * 5 / 12).max(1), 0, 0],
       colors: [border.color; 3],
+      clear_gap: false,
     })
+  }
+
+  fn matching(
+    horizontal: BorderStyle,
+    vertical: BorderStyle,
+    leading: bool,
+    top: bool,
+  ) -> Option<(Self, Self)> {
+    let h = Self::new(horizontal, top)?;
+    let v = Self::new(vertical, leading)?;
+    (h.widths == v.widths && h.clear_gap == v.clear_gap).then_some((h, v))
   }
 }
 
@@ -45,12 +76,9 @@ pub(super) fn paint(
   leading: bool,
   top: bool,
 ) -> bool {
-  let (Some(mut h), Some(mut v)) = (Bands::new(horizontal), Bands::new(vertical)) else {
+  let Some((h, v)) = Bands::matching(horizontal, vertical, leading, top) else {
     return false;
   };
-  if h.widths != v.widths {
-    return false;
-  }
   let left = wordprocessing_table_device::source_coordinate(grid_x - vertical.width_pt / 2.0);
   let upper =
     wordprocessing_table_device::source_coordinate(horizontal_center_y - horizontal.width_pt / 2.0);
@@ -58,20 +86,15 @@ pub(super) fn paint(
   // Word reserves the full top border in layout, even when individually
   // truncated three-D bands paint one source dot less. Native upper and
   // lower L controls distinguish that reservation from the lower ink extent.
-  let height = if top {
+  let height = if top && h.clear_gap {
+    wordprocessing_table_device::source_coordinate(horizontal_center_y + horizontal.width_pt / 2.0)
+      - upper
+  } else if top {
     (f64::from(horizontal.width_pt) * 20.0).floor() as i64 * 5 / 12
   } else {
     h.widths.into_iter().sum()
   };
   let bottom = upper + height;
-  if !leading {
-    v.widths.reverse();
-    v.colors.reverse();
-  }
-  if !top {
-    h.widths.reverse();
-    h.colors.reverse();
-  }
   let mut fill = |bounds, color| {
     let (x_pt, y_pt, width_pt, height_pt) = word_device_rectangle(page, bounds);
     if width_pt > 0.0 && height_pt > 0.0 {
@@ -87,6 +110,10 @@ pub(super) fn paint(
   let mut offset = 0;
   for index in 0..3 {
     let width = h.widths[index];
+    if h.clear_gap && index == 1 {
+      offset += width;
+      continue;
+    }
     let x = if leading {
       left + offset
     } else {
@@ -117,18 +144,25 @@ pub(super) fn paint(
   true
 }
 
-pub(super) fn trim_outer_opaque_body(
+pub(super) fn trim_outer_body(
   page: &mut Page,
   body: std::ops::Range<usize>,
   grid_x: f32,
   horizontal: BorderStyle,
   vertical: BorderStyle,
   leading: bool,
+  outer_top: Option<bool>,
 ) {
-  let (Some(h), Some(v)) = (Bands::new(horizontal), Bands::new(vertical)) else {
+  let Some((h, v)) = Bands::matching(horizontal, vertical, leading, outer_top.unwrap_or(true))
+  else {
     return;
   };
-  if super::super::border_3d::band_widths(horizontal).is_none() || h.widths != v.widths {
+  let trim = if h.clear_gap {
+    outer_top.is_some()
+  } else {
+    super::super::border_3d::band_widths(horizontal).is_some()
+  };
+  if !trim {
     return;
   }
   let left = wordprocessing_table_device::source_coordinate(grid_x - vertical.width_pt / 2.0);
@@ -284,6 +318,68 @@ mod tests {
   use super::*;
 
   #[test]
+  fn matching_large_gap_corners_turn_both_rails_without_filling_the_gap() {
+    let edge = |near, color| {
+      let style = if near {
+        w::BorderValues::ThinThickLargeGap
+      } else {
+        w::BorderValues::ThickThinLargeGap
+      };
+      crate::docx::table_border_style(style, Some(24), None, Some(color), None).unwrap()
+    };
+    // Word, landscape Letter, one cell with a 3pt clear gap. Each corner
+    // interleaves the side and horizontal fills from the outside in.
+    for (leading, x) in [(true, 36.35), (false, 216.35)] {
+      for (top, y) in [(true, 85.05), (false, 150.3)] {
+        let mut page = empty_page(
+          PageSetup {
+            width_pt: 792.0,
+            height_pt: 612.0,
+            ..Default::default()
+          },
+          0,
+        );
+        let h = edge(top, "800080");
+        let v = edge(leading, "008000");
+        assert!(paint(
+          &mut page,
+          (x, y + h.width_pt / 2.0),
+          h,
+          v,
+          leading,
+          top
+        ));
+        let [
+          PageItem::Fill(a),
+          PageItem::Fill(b),
+          PageItem::Fill(c),
+          PageItem::Fill(d),
+        ] = page.items.as_slice()
+        else {
+          panic!("two pairs of corner fills")
+        };
+        for (side, horizontal, width) in [(a, b, 1.44), (c, d, 0.72)] {
+          assert_eq!(side.paint, ShadingPaint::Solid(v.color));
+          assert_eq!(horizontal.paint, ShadingPaint::Solid(h.color));
+          assert!((side.width_pt - width).abs() < 0.01);
+          assert!((horizontal.height_pt - width).abs() < 0.01);
+        }
+        let x_gap = if leading {
+          c.x_pt - a.x_pt - a.width_pt
+        } else {
+          a.x_pt - c.x_pt - c.width_pt
+        };
+        let y_gap = if top {
+          d.y_pt - b.y_pt - b.height_pt
+        } else {
+          b.y_pt - d.y_pt - d.height_pt
+        };
+        assert!((x_gap - 3.0).abs() < 0.01 && (y_gap - 3.0).abs() < 0.01);
+      }
+    }
+  }
+
+  #[test]
   fn native_engraved_horizontal_body_and_stroked_cap_have_separate_extents() {
     let h = crate::docx::table_border_style(
       w::BorderValues::ThreeDEngrave,
@@ -314,7 +410,7 @@ mod tests {
       (51.3, 61.2, 109.8, 61.2),
       h
     ));
-    trim_outer_opaque_body(&mut page, 0..3, 51.3, h, h, true);
+    trim_outer_body(&mut page, 0..3, 51.3, h, h, true, Some(true));
     cap_opaque_stroked_join(
       &mut page,
       0..3,

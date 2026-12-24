@@ -115,6 +115,31 @@ pub fn metafile_physical_size(
   emfsdk::render::metafile_physical_size(data, content_type)
 }
 
+/// Detect the classic extended text records used by Office picture playback.
+/// EMF+ previews have a separate playback and fallback contract.
+pub fn has_classic_emf_text(data: &[u8]) -> bool {
+  use emfsdk::emf::EmfMetafileRef;
+  let Ok(file) = EmfMetafileRef::from_bytes(data) else {
+    return false;
+  };
+  classic_emf_has_text(file)
+}
+
+pub(crate) fn classic_emf_has_text(file: emfsdk::emf::EmfMetafileRef<'_>) -> bool {
+  use emfsdk::emf::EmfRecordType;
+  let mut text = false;
+  for record in file.records() {
+    if record.emf_plus_payload().is_some() {
+      return false;
+    }
+    text |= matches!(
+      record.record_kind(),
+      Some(EmfRecordType::ExtTextOutW | EmfRecordType::ExtTextOutA)
+    );
+  }
+  text
+}
+
 pub fn metafile_text_frame_size(data: &[u8], content_type: Option<&str>) -> Option<[u32; 2]> {
   emfsdk::render::metafile_text_frame_size(data, content_type)
 }

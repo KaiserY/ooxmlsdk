@@ -231,7 +231,7 @@ fn ordinary_wordprocessing_outline(style: &super::TextStyle<'_>) -> bool {
     })
 }
 
-fn independent_outline_geometry(style: &super::TextStyle<'_>) -> bool {
+pub(super) fn independent_outline_geometry(style: &super::TextStyle<'_>) -> bool {
   style.pdf_glyph_outline_options.is_some() && !ordinary_wordprocessing_outline(style)
 }
 
@@ -637,8 +637,10 @@ fn measure_line(
       || (style.character_spacing_pt != 0.0
         && style.wordprocessing_legacy_font_measurement.is_none())
       || !text.item.word_spacing_pt.is_finite()
-      || (text.item.word_spacing_pt != 0.0
-        && (style.character_spacing_pt == 0.0 || text.item.word_spacing_pt < 0.0))
+      || text.item.word_spacing_pt < 0.0
+      || (text.item.word_spacing_pt > 0.0
+        && style.character_spacing_pt == 0.0
+        && !ordinary_wordprocessing_outline(style))
       || independent_outline_geometry(style)
       || style.semantic_character_advances_pt.is_some()
       || ooxmlsdk_layout::fonts::wordprocessingml_punctuation_affects_advances(
@@ -710,7 +712,9 @@ fn measure_line(
           } else {
             0.0
           };
-          let logical_spacing = adjustments.is_some() || style.character_spacing_pt != 0.0;
+          let logical_spacing = adjustments.is_some()
+            || style.character_spacing_pt != 0.0
+            || text.item.word_spacing_pt != 0.0;
           let ideal_pt = glyph.x_advance
             * if logical_spacing {
               run.font_size_pt

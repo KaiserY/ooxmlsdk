@@ -350,31 +350,10 @@ pub(crate) const WORD_TITLED_BOTTOM_LEGEND: CartesianLayoutAdjustment = Cartesia
 /// the same physical insets: 19.387pt left, 10.989pt right, 38.156pt top, and
 /// 46.016pt bottom. The value-label edge likewise stays about 6.6pt from the
 /// frame. Consequently these old ratio fields encode bands measured on the
-/// 252pt reference device; they must not be rescaled by a taller chart frame.
+/// 252pt reference device. Word controls from 216 to 432pt keep the same
+/// title band in both orientations. Horizontal bars measure their transposed
+/// axis labels and numeric endpoint separately.
 pub(crate) const WORD_TITLED_BOTTOM_DEVICE_BAND_HEIGHT_PT: f32 = 252.0;
-
-/// Word's automatic horizontal-bar layout with a non-overlay title and bottom
-/// legend.
-///
-/// `barDir="bar"` exchanges the physical category and value axes, so neither
-/// the hidden vertical-value-axis margins nor the ordinary column plot band
-/// applies. The ratios are measured from the immutable Office fixed output
-/// for Apache POI's `bar-chart-template.docx` and `61745.docx`. Both use a
-/// 432 x 314.25pt chart frame and expose the same
-/// `(126.26, 110.28)-(490.81, 341.41)` inner plot, while covering one versus
-/// three series and present versus absent data labels. The untitled/no-legend
-/// horizontal bar and the titled column fixtures above are structural
-/// counterexamples selected separately by the lowering code.
-pub(crate) const WORD_TITLED_BOTTOM_HORIZONTAL_BAR: CartesianLayoutAdjustment =
-  CartesianLayoutAdjustment {
-    category_top_ratio: -0.021_274,
-    plot_top_ratio: -0.002_243,
-    plot_bottom_ratio: -0.037_304,
-    tick_left_ratio: 0.010_897,
-    plot_left_ratio: -0.000_864,
-    plot_right_ratio: -0.015_966,
-    ..ZERO_ADJUSTMENT
-  };
 
 /// DrawingML's automatic East Asian title box reserves additional leading
 /// beyond an otherwise equal-height Latin title. Any physical ink-box excess
@@ -1059,18 +1038,6 @@ pub(crate) struct OfPiePlotProfile {
   pub primary_radius_scale: f32,
 }
 
-pub(crate) const EXCEL_PIE_OF_PIE_PLOT: OfPiePlotProfile = OfPiePlotProfile {
-  primary_x_ratio: 0.268,
-  secondary_x_ratio: 0.766_3,
-  center_y_ratio: 0.510_5,
-  primary_radius_scale: 0.314,
-};
-pub(crate) const EXCEL_BAR_OF_PIE_PLOT: OfPiePlotProfile = OfPiePlotProfile {
-  primary_x_ratio: 0.349,
-  secondary_x_ratio: 0.761,
-  center_y_ratio: 0.5,
-  primary_radius_scale: 0.393,
-};
 pub(crate) const DEFAULT_OF_PIE_PLOT: OfPiePlotProfile = OfPiePlotProfile {
   primary_x_ratio: 0.32,
   secondary_x_ratio: 0.77,

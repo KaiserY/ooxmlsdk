@@ -62,13 +62,18 @@ impl TileGeometry {
     // and a five-significant-digit period in the tiling dictionary.
     // Cover the closed far edge even when the period rounded up. The
     // pattern BBox clips the image at the repeat boundary.
-    let physical = pitch.map(|step| step * 8.);
-    let period = physical.map(ooxmlsdk_layout::units::office_pdf_matrix_number);
-    let image = std::array::from_fn(|i| physical[i].max(period[i].next_up()));
+    let mut tile = Self::physical_wmf([1., 0., 0., -1., x, y], pitch);
+    tile.image = std::array::from_fn(|i| tile.image[i].max(tile.period[i].next_up()));
+    tile
+  }
+
+  fn physical_wmf(matrix: [f32; 6], pitch: [f32; 2]) -> Self {
+    let image = pitch.map(|step| step * 8.);
+    let period = image.map(ooxmlsdk_layout::units::office_pdf_matrix_number);
     Self {
       period,
       image,
-      matrix: [1., 0., 0., -1., x, y],
+      matrix,
     }
   }
 }
@@ -186,7 +191,7 @@ impl DirectPatternSet {
     fill: common::PatternFill,
     origin_x_pt: f32,
     origin_y_pt: f32,
-    page_height_pt: f32,
+    page_height_pt: impl Into<Option<f32>>,
     images: &mut DirectImageSet,
     refs: &mut RefAllocator,
   ) -> Result<RegisteredTilingPattern> {
@@ -208,17 +213,24 @@ impl DirectPatternSet {
     fill: common::PatternFill,
     origin: [f32; 2],
     pitch: [f32; 2],
+    form_height: Option<f32>,
     images: &mut DirectImageSet,
     refs: &mut RefAllocator,
   ) -> Result<RegisteredTilingPattern> {
-    // Word's metafile form is already in y-down coordinates. The pattern
-    // maps a source pixel to each device axis independently.
+    // A normalized PDF form has its own bottom-left pattern origin.
+    // Other drawings retain the page's top-down coordinate system.
     let [x, y] = origin;
     let [sx, sy] = pitch;
     if !x.is_finite() || !y.is_finite() || pitch.iter().any(|v| !v.is_finite() || *v <= 0.0) {
       return Err(PdfError::Writer("invalid metafile tile geometry".into()));
     }
-    let geometry = if self.engine_kind == common::LayoutEngineKind::Pptx {
+    let geometry = if let Some(height) = form_height {
+      if self.engine_kind == common::LayoutEngineKind::Docx {
+        TileGeometry::physical_wmf([1., 0., 0., 1., 0., height], pitch)
+      } else {
+        TileGeometry::new([8.; 2], [sx, 0., 0., sy, 0., height])
+      }
+    } else if self.engine_kind == common::LayoutEngineKind::Pptx {
       TileGeometry::powerpoint_wmf(origin, pitch)
     } else {
       TileGeometry::new([8.; 2], [sx, 0.0, 0.0, -sy, x, y])
@@ -350,6 +362,51 @@ impl DirectPatternSet {
     } else {
       matrix
     };
+    self.register_image_pattern(image, [width, height], matrix, refs)
+  }
+
+  pub(super) fn register_outline_gradient(
+    &mut self,
+    raster: super::direct_path_gradient::RasterGradient,
+    page_height_pt: f32,
+    images: &mut DirectImageSet,
+    refs: &mut RefAllocator,
+  ) -> Result<RegisteredTilingPattern> {
+    let width = raster.image.direct().width as f32;
+    let height = raster.image.direct().height as f32;
+    let image = images.register(raster.image, || refs.alloc())?;
+    // Anchor the repeating image at the contour's top left. Convert the
+    // unit image axes and the page origin to PDF pattern space together.
+    let [a, b, c, d, x, y] = raster.matrix;
+    // Cancel floating-point residue on exact quarter turns. PDF viewers
+    // use a different sampling path for a sheared pattern cell.
+    let axis = |a: f32, b: f32| {
+      if a.abs() <= f32::EPSILON * b.abs() {
+        0.
+      } else {
+        a
+      }
+    };
+    let [a, b, c, d] = [axis(a, b), axis(b, a), axis(c, d), axis(d, c)];
+    let matrix = [
+      a / width,
+      -b / width,
+      c / height,
+      -d / height,
+      x + c,
+      page_height_pt - (y + d),
+    ]
+    .map(ooxmlsdk_layout::units::office_pdf_matrix_number);
+    self.register_image_pattern(image, [width, height], matrix, refs)
+  }
+
+  fn register_image_pattern(
+    &mut self,
+    image: RegisteredImage,
+    [width, height]: [f32; 2],
+    matrix: [f32; 6],
+    refs: &mut RefAllocator,
+  ) -> Result<RegisteredTilingPattern> {
     let key = PatternKey::Texture {
       image_id: image.id,
       matrix_bits: matrix.map(f32::to_bits),
@@ -469,14 +526,18 @@ fn resolved_pattern_geometry(
   sampling: PatternSampling,
   origin_x_pt: f32,
   origin_y_pt: f32,
-  page_height_pt: f32,
+  page_height_pt: impl Into<Option<f32>>,
 ) -> Result<([f32; 2], [f32; 6])> {
-  if !origin_x_pt.is_finite() || !origin_y_pt.is_finite() || !page_height_pt.is_finite() {
+  let page_height_pt = page_height_pt.into();
+  if !origin_x_pt.is_finite()
+    || !origin_y_pt.is_finite()
+    || page_height_pt.is_some_and(|height| !height.is_finite())
+  {
     return Err(PdfError::Writer(
       "tiling-pattern origin and page height must be finite".to_string(),
     ));
   }
-  if page_height_pt <= 0.0 {
+  if page_height_pt.is_some_and(|height| height <= 0.0) {
     return Err(PdfError::Writer(
       "tiling-pattern page height must be positive".to_string(),
     ));
@@ -502,7 +563,8 @@ fn resolved_pattern_geometry(
   // Layout coordinates are y-down, but PDF pattern matrices are expressed in
   // the parent stream's default y-up user space. This is the same boundary as
   // the page-root reflection and matches Office's fixed-output matrices.
-  let phase_y = page_height_pt - phase_y;
+  // A worksheet capture has its own y-down space without the page flip.
+  let phase_y = page_height_pt.map_or(phase_y, |height| height - phase_y);
   let matrix = [sx, 0.0, 0.0, sy, phase_x, phase_y];
   if matrix.into_iter().any(|value| !value.is_finite()) {
     return Err(PdfError::Writer(

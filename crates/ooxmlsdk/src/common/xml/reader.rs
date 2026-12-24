@@ -22,9 +22,12 @@ pub struct XmlReader<'xml> {
 
 impl<'xml> XmlReader<'xml> {
   pub(crate) fn from_bytes(bytes: &'xml [u8]) -> Result<Self, SdkError> {
-    Ok(Self::new(Source::Part(Scanner::new(std::str::from_utf8(
-      bytes,
-    )?))))
+    Ok(Self::from_str(std::str::from_utf8(bytes)?))
+  }
+
+  #[inline]
+  pub(crate) fn from_str(text: &'xml str) -> Self {
+    Self::new(Source::Part(Scanner::new(text)))
   }
 
   // A Cursor or a small part in a BufReader can borrow the first buffer.
@@ -144,10 +147,25 @@ impl<'xml> XmlReader<'xml> {
     end: &[u8],
     owner: &'static str,
   ) -> Result<Option<(StartTag<'xml>, bool)>, SdkError> {
-    if self.pending.is_none()
-      && let Source::Stream(stream) = &mut self.source
-    {
-      loop {
+    if let Some(event) = self.pending.take() {
+      match event {
+        PayloadEvent::Start(e, empty) => return Ok(Some((e, empty))),
+        PayloadEvent::End(e) if e.as_bytes() == end => return Ok(None),
+        PayloadEvent::Eof => return Err(unexpected_eof(owner)),
+        _ => {}
+      }
+    }
+    match &mut self.source {
+      Source::Part(scanner) => loop {
+        let token = scanner.next()?;
+        match token.kind {
+          Kind::Start(pos, empty) => return Ok(Some((token.start(pos), empty))),
+          Kind::End if token.end_name().as_bytes() == end => return Ok(None),
+          Kind::Eof => return Err(unexpected_eof(owner)),
+          _ => {}
+        }
+      },
+      Source::Stream(stream) => loop {
         let token = stream.next()?;
         match token.kind {
           Kind::Start(pos, empty) => return Ok(Some((token.start(pos).into_owned(), empty))),
@@ -155,15 +173,7 @@ impl<'xml> XmlReader<'xml> {
           Kind::Eof => return Err(unexpected_eof(owner)),
           _ => {}
         }
-      }
-    }
-    loop {
-      match self.next_tag_event()? {
-        PayloadEvent::Start(e, empty) => return Ok(Some((e, empty))),
-        PayloadEvent::End(e) if e.as_bytes() == end => return Ok(None),
-        PayloadEvent::Eof => return Err(unexpected_eof(owner)),
-        _ => {}
-      }
+      },
     }
   }
 

@@ -77,7 +77,7 @@ pub(crate) const REL_MEDIA: &[u8] = b"http://schemas.microsoft.com/office/2007/r
 #[cfg(feature = "parts")]
 pub(crate) const REL_VIDEO: &[u8] =
   b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
-#[cfg(all(feature = "parts", feature = "flat-opc"))]
+#[cfg(feature = "parts")]
 pub(crate) const REL_AF_CHUNK: &[u8] =
   b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/aFChunk";
 #[cfg(feature = "parts")]
@@ -577,14 +577,14 @@ pub(crate) fn parent_zip_path(path: &str) -> String {
 #[inline]
 #[cfg(feature = "parts")]
 pub(crate) fn part_relationships_path(path: &str) -> String {
-  let child_parent_path = parent_zip_path(path);
-  let part_target = path.rsplit('/').next().unwrap_or_default();
-  let mut rels_path = String::with_capacity(child_parent_path.len() + part_target.len() + 11);
-  rels_path.push_str(&child_parent_path);
+  // Stored part paths are normalized at insertion.
+  let (parent, name) = path.split_at(path.rfind('/').map_or(0, |index| index + 1));
+  let mut rels_path = String::with_capacity(path.len() + 11);
+  rels_path.push_str(parent);
   rels_path.push_str("_rels/");
-  rels_path.push_str(part_target);
+  rels_path.push_str(name);
   rels_path.push_str(".rels");
-  resolve_zip_file_path(&rels_path)
+  rels_path
 }
 
 #[cfg(test)]
@@ -605,6 +605,34 @@ mod tests {
 
     let attr = e.attributes().next().expect("attribute").unwrap();
     f(attr)
+  }
+
+  #[test]
+  fn zip_paths_normalize_components_and_keep_literal_parent_prefixes() {
+    assert_eq!(
+      resolve_zip_file_path("/../a//./b/../文档.xml"),
+      "a/文档.xml"
+    );
+    assert_eq!(resolve_zip_file_path("a/b/../../../"), "");
+    assert_eq!(resolve_relationship_target_path("a/../b/c/", "../d"), "b/d");
+    assert_eq!(resolve_relationship_target_path("a/b/", "/c//./d"), "c/d");
+    assert_eq!(
+      resolve_relationship_target_path("dir/file", ".xml"),
+      "dir/file.xml"
+    );
+  }
+
+  #[test]
+  fn string_slice_and_stream_read_the_same_namespaced_attributes() {
+    use crate::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main::RunStyle;
+    let xml = r#"<n:rStyle w:val="A" n:val="B&amp;C" xmlns:n="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+    let style = RunStyle::from_bytes(xml.as_bytes()).unwrap();
+    assert_eq!(style.val, "B&C");
+    assert_eq!(style, xml.parse::<RunStyle>().unwrap());
+    let streamed =
+      RunStyle::from_reader(std::io::BufReader::with_capacity(3, xml.as_bytes())).unwrap();
+    assert_eq!(style, streamed);
+    assert!(RunStyle::from_bytes(br#"<w:rStyle w:val="A" broken/>"#).is_err());
   }
 
   #[test]

@@ -1395,8 +1395,11 @@ fn sdk_type_root_info_tokens(
   }
 }
 
+// Let consumers instantiate these small wrappers on demand. Otherwise a
+// library build emits root readers and formatters for every schema type.
 fn sdk_type_display_method_tokens() -> proc_macro2::TokenStream {
   quote! {
+    #[inline]
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
       crate::sdk::fmt_sdk_type(self, f)
     }
@@ -1413,8 +1416,9 @@ fn sdk_type_from_str_impl_tokens(
     impl #impl_generics std::str::FromStr for #ident #type_generics #where_clause {
       type Err = crate::common::SdkError;
 
+      #[inline]
       fn from_str(s: &str) -> Result<Self, Self::Err> {
-        <Self as crate::sdk::SdkType>::from_bytes(s.as_bytes())
+        crate::sdk::parse_sdk_type(s)
       }
     }
   }

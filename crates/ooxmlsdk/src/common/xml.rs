@@ -419,30 +419,57 @@ pub(crate) fn alternate_content_contains_element(
   Ok(false)
 }
 
-pub fn resolve_zip_file_path(path: &str) -> String {
-  let mut stack = Vec::new();
-  for component in path.split('/') {
+fn push_zip_path(path: &mut String, suffix: &str) {
+  for component in suffix.split('/') {
     match component {
       "" | "." => {}
-      ".." => {
-        stack.pop();
-      }
+      ".." => path.truncate(path.rfind('/').unwrap_or(0)),
       _ => {
-        stack.push(component);
+        if !path.is_empty() {
+          path.push('/');
+        }
+        path.push_str(component);
       }
     }
   }
-  stack.join("/")
+}
+
+pub fn resolve_zip_file_path(path: &str) -> String {
+  let mut resolved = String::with_capacity(path.len());
+  push_zip_path(&mut resolved, path);
+  resolved
 }
 
 pub fn resolve_relationship_target_path(parent_path: &str, target: &str) -> String {
-  if target.starts_with('/') {
-    resolve_zip_file_path(target)
-  } else {
-    let mut combined = String::with_capacity(parent_path.len() + target.len());
-    combined.push_str(parent_path);
-    combined.push_str(target);
-    resolve_zip_file_path(&combined)
+  if target.starts_with('/') || parent_path.is_empty() {
+    return resolve_zip_file_path(target);
+  }
+  if !parent_path.ends_with('/') {
+    return resolve_zip_file_path(&format!("{parent_path}{target}"));
+  }
+  let mut path = String::with_capacity(parent_path.len() + target.len());
+  push_zip_path(&mut path, parent_path);
+  push_zip_path(&mut path, target);
+  path
+}
+
+// Flat OPC embeds just the root element, excluding the declaration and prolog.
+#[cfg(feature = "parts")]
+pub(super) fn root_xml_bytes(bytes: &[u8]) -> Result<&[u8], SdkError> {
+  let mut scanner = scanner::Scanner::new(std::str::from_utf8(bytes)?);
+  loop {
+    let token = scanner.next()?;
+    match token.kind {
+      scanner::Kind::Start(end, empty) => {
+        let start = bytes.len() - scanner.remaining() - token.raw.len();
+        if !empty {
+          scanner.read_through_end(token.start(end).name())?;
+        }
+        return Ok(&bytes[start..bytes.len() - scanner.remaining()]);
+      }
+      scanner::Kind::Eof => return Err(unexpected_eof("Flat OPC XML part")),
+      _ => {}
+    }
   }
 }
 

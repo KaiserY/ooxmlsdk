@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -7,17 +8,15 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
-#[cfg(feature = "flat-opc")]
-use super::unexpected_eof;
 use super::{
   SdkError, part_relationships_path, resolve_relationship_target_path, resolve_zip_file_path,
+  unexpected_eof,
 };
 use crate::schemas::opc_content_types::{Types, TypesChoice};
 use crate::schemas::opc_relationships::{
   Relationship as OpcRelationship, Relationships, TargetMode,
 };
 
-#[cfg(feature = "flat-opc")]
 const FLAT_OPC_PACKAGE_NS: &str = "http://schemas.microsoft.com/office/2006/xmlPackage";
 const RELATIONSHIP_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
 
@@ -1205,7 +1204,7 @@ impl RelationshipSet {
   fn from_relationships(
     relationships: Option<Relationships>,
     source_path: &str,
-    by_path: &HashMap<Box<str>, PartSlot>,
+    by_path: &PartPaths,
   ) -> Self {
     let Some(relationships) = relationships else {
       return Self::default();
@@ -1495,14 +1494,14 @@ impl SdkPackageStorage {
     let OpenedArchiveModel {
       content_types,
       content_types_archive_entry_index,
-      mut raw_parts,
+      raw_parts,
       package_relationships,
       part_relationships,
     } = opened;
     let mut claimed_entry_indices = vec![false; archive.len()];
     claimed_entry_indices[content_types_archive_entry_index] = true;
     for raw_part in &raw_parts {
-      claimed_entry_indices[raw_part.entry_index] = true;
+      claimed_entry_indices[raw_part.source] = true;
     }
     for entry in part_relationships.iter().flatten() {
       claimed_entry_indices[entry.entry_index] = true;
@@ -1520,12 +1519,7 @@ impl SdkPackageStorage {
             .unwrap_or(false)
       })
       .collect::<Box<[_]>>();
-    let mut by_path = HashMap::with_capacity(raw_parts.len());
-
-    for (index, raw_part) in raw_parts.iter().enumerate() {
-      by_path.insert(raw_part.path.clone(), PartSlot::from_index(index));
-    }
-
+    let by_path = PartPaths::new(&raw_parts);
     let package_relationships = package_relationships
       .map(|loaded| {
         RelationshipSet::from_relationships(loaded.relationships, "", &by_path)
@@ -1551,34 +1545,15 @@ impl SdkPackageStorage {
       })
       .collect::<Vec<_>>();
 
-    let relationship_types =
-      relationship_types_by_part(&package_relationships, &part_relationships)?;
-
-    let mut parts = Vec::with_capacity(raw_parts.len());
-    for (index, (raw_part, relationships)) in
-      raw_parts.drain(..).zip(part_relationships).enumerate()
-    {
-      let relationship_type = relationship_types[index].clone();
-      let kind = crate::parts::PartKind::classify(
-        relationship_type
-          .as_ref()
-          .map(super::XmlRelationshipNamespaceUri::uri_bytes),
-        raw_part.content_type.as_bytes(),
-        &raw_part.path,
-      );
-      parts.push(StoredPart {
-        path: raw_part.path,
-        content_type: raw_part.content_type,
-        relationship_type,
-        kind,
-        relationships,
-        data: StoredPartData::Archived {
-          entry_index: raw_part.entry_index,
-          bytes: OnceLock::new(),
-        },
-        deleted: false,
-      });
-    }
+    let parts = store_parts(
+      raw_parts,
+      &package_relationships,
+      part_relationships,
+      |entry_index| StoredPartData::Archived {
+        entry_index,
+        bytes: OnceLock::new(),
+      },
+    )?;
 
     let archive = Arc::new(ArchiveBacking { archive });
 
@@ -1590,36 +1565,16 @@ impl SdkPackageStorage {
       content_types_archive_entry_index: Some(content_types_archive_entry_index),
       package_relationships,
       parts,
-      by_path,
+      by_path: by_path.exact,
       preferred_main_part_content_type: None,
     })
   }
 
-  #[cfg(feature = "flat-opc")]
-  pub(crate) fn open_flat_opc<R: std::io::BufRead>(reader: R) -> Result<Self, SdkError> {
-    let mut flat_parts = read_flat_opc_parts(reader)?;
-    flat_parts.sort_by(|left, right| left.path.cmp(&right.path));
-
-    let mut raw_parts = Vec::new();
+  pub(crate) fn open_flat_opc(reader: super::XmlReader<'_>) -> Result<Self, SdkError> {
     let mut relationship_parts = HashMap::new();
-    for flat_part in flat_parts {
-      if is_relationships_part_path(&flat_part.path) {
-        relationship_parts.insert(flat_part.path, flat_part.bytes);
-      } else {
-        raw_parts.push(RawPart {
-          path: flat_part.path.into_boxed_str(),
-          content_type: flat_part.content_type.into_boxed_str(),
-          entry_index: usize::MAX,
-          bytes: flat_part.bytes,
-        });
-      }
-    }
-
-    let mut by_path = HashMap::with_capacity(raw_parts.len());
-    for (index, raw_part) in raw_parts.iter().enumerate() {
-      by_path.insert(raw_part.path.clone(), PartSlot::from_index(index));
-    }
-
+    let mut raw_parts = read_flat_opc_parts(reader, &mut relationship_parts)?;
+    raw_parts.sort_by(|left, right| left.path.cmp(&right.path));
+    let by_path = PartPaths::new(&raw_parts);
     let content_types = content_types_from_raw_parts(&raw_parts);
     let package_relationships = relationships_from_flat_opc_part(
       relationship_parts.remove("_rels/.rels").as_deref(),
@@ -1631,40 +1586,21 @@ impl SdkPackageStorage {
     for raw_part in &raw_parts {
       let rels_path = part_relationships_path(&raw_part.path);
       part_relationships.push(relationships_from_flat_opc_part(
-        relationship_parts.remove(&rels_path).as_deref(),
+        relationship_parts.remove(rels_path.as_str()).as_deref(),
         &raw_part.path,
         &by_path,
       )?);
     }
 
-    let relationship_types =
-      relationship_types_by_part(&package_relationships, &part_relationships)?;
-
-    let mut parts = Vec::with_capacity(raw_parts.len());
-    for (index, (raw_part, relationships)) in
-      raw_parts.into_iter().zip(part_relationships).enumerate()
-    {
-      let relationship_type = relationship_types[index].clone();
-      let kind = crate::parts::PartKind::classify(
-        relationship_type
-          .as_ref()
-          .map(super::XmlRelationshipNamespaceUri::uri_bytes),
-        raw_part.content_type.as_bytes(),
-        &raw_part.path,
-      );
-      parts.push(StoredPart {
-        path: raw_part.path,
-        content_type: raw_part.content_type,
-        relationship_type,
-        kind,
-        relationships,
-        data: StoredPartData::Owned {
-          bytes: raw_part.bytes.into(),
-          original_entry_index: None,
-        },
-        deleted: false,
-      });
-    }
+    let parts = store_parts(
+      raw_parts,
+      &package_relationships,
+      part_relationships,
+      |bytes| StoredPartData::Owned {
+        bytes: bytes.into(),
+        original_entry_index: None,
+      },
+    )?;
 
     Ok(Self {
       token: PackageToken::new(),
@@ -1674,20 +1610,19 @@ impl SdkPackageStorage {
       content_types_archive_entry_index: None,
       package_relationships,
       parts,
-      by_path,
+      by_path: by_path.exact,
       preferred_main_part_content_type: None,
     })
   }
 
-  #[cfg(feature = "flat-opc")]
-  pub(crate) fn write_flat_opc<W, F>(
-    &self,
+  pub(crate) fn write_flat_opc<'a, W, F>(
+    &'a self,
     writer: &mut W,
     mut part_data: F,
   ) -> Result<(), SdkError>
   where
     W: std::io::Write,
-    F: FnMut(PartSlot, &StoredPart) -> Result<Vec<u8>, SdkError>,
+    F: FnMut(PartSlot) -> Result<Cow<'a, [u8]>, SdkError>,
   {
     writer.write_all(br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#)?;
     writer.write_all(b"\n<pkg:package")?;
@@ -1700,7 +1635,7 @@ impl SdkPackageStorage {
       let bytes = self.package_relationships.to_bytes_cow()?;
       write_flat_opc_xml_part(
         writer,
-        "/_rels/.rels",
+        "_rels/.rels",
         RELATIONSHIP_CONTENT_TYPE,
         bytes.as_ref(),
       )?;
@@ -1713,17 +1648,16 @@ impl SdkPackageStorage {
       }
 
       let part_id = PartSlot::from_index(index);
-      let data = part_data(part_id, part)?;
-      let part_name = format!("/{}", part.path());
+      let data = part_data(part_id)?;
       if flat_opc_part_is_xml(part, part_id, &alt_chunk_part_ids) {
-        write_flat_opc_xml_part(writer, &part_name, part.content_type(), &data)?;
+        write_flat_opc_xml_part(writer, part.path(), part.content_type(), &data)?;
       } else {
-        write_flat_opc_binary_part(writer, &part_name, part.content_type(), &data)?;
+        write_flat_opc_binary_part(writer, part.path(), part.content_type(), &data)?;
       }
 
       if !part.relationships().is_empty() {
         let bytes = part.relationships().to_bytes_cow()?;
-        let rels_name = format!("/{}", part_relationships_path(part.path()));
+        let rels_name = part_relationships_path(part.path());
         write_flat_opc_xml_part(
           writer,
           &rels_name,
@@ -2772,7 +2706,6 @@ impl SdkPackageStorage {
     }
   }
 
-  #[cfg(feature = "flat-opc")]
   fn alt_chunk_part_ids(&self) -> HashSet<PartSlot> {
     self
       .parts
@@ -2791,12 +2724,85 @@ impl SdkPackageStorage {
   }
 }
 
-struct RawPart {
+// Keep ZIP payloads lazy. Only Flat OPC needs to own bytes while opening.
+struct RawPart<T> {
   path: Box<str>,
   content_type: Box<str>,
-  entry_index: usize,
-  #[cfg(feature = "flat-opc")]
-  bytes: Vec<u8>,
+  source: T,
+}
+
+type FlatOpcPart = RawPart<Vec<u8>>;
+
+// The fallback index is only needed while opening a package with missing
+// or mismatched targets. Keep only the exact map in editable storage.
+#[derive(Default)]
+struct PartPaths {
+  exact: HashMap<Box<str>, PartSlot>,
+  folded: OnceCell<HashMap<String, PartSlot>>,
+}
+
+impl PartPaths {
+  fn new<T>(parts: &[RawPart<T>]) -> Self {
+    let exact = parts
+      .iter()
+      .enumerate()
+      .map(|(index, part)| (part.path.clone(), PartSlot::from_index(index)))
+      .collect();
+    Self {
+      exact,
+      folded: OnceCell::new(),
+    }
+  }
+
+  fn resolve(&self, mut target: String) -> Option<PartSlot> {
+    if let Some(&slot) = self.exact.get(target.as_str()) {
+      return Some(slot);
+    }
+    let folded = self.folded.get_or_init(|| {
+      let mut slots = HashMap::with_capacity(self.exact.len());
+      for (path, &slot) in &self.exact {
+        slots.entry(path.to_ascii_lowercase()).or_insert(slot);
+      }
+      slots
+    });
+    target.make_ascii_lowercase();
+    folded.get(&target).copied()
+  }
+}
+
+fn store_parts<T>(
+  raw_parts: Vec<RawPart<T>>,
+  package_relationships: &RelationshipSet,
+  part_relationships: Vec<RelationshipSet>,
+  data: impl Fn(T) -> StoredPartData,
+) -> Result<Vec<StoredPart>, SdkError> {
+  debug_assert_eq!(raw_parts.len(), part_relationships.len());
+  let types = relationship_types_by_part(package_relationships, &part_relationships)?;
+  Ok(
+    raw_parts
+      .into_iter()
+      .zip(part_relationships)
+      .zip(types)
+      .map(|((part, relationships), relationship_type)| {
+        let kind = crate::parts::PartKind::classify(
+          relationship_type
+            .as_ref()
+            .map(super::XmlRelationshipNamespaceUri::uri_bytes),
+          part.content_type.as_bytes(),
+          &part.path,
+        );
+        StoredPart {
+          path: part.path,
+          content_type: part.content_type,
+          relationship_type,
+          kind,
+          relationships,
+          data: data(part.source),
+          deleted: false,
+        }
+      })
+      .collect(),
+  )
 }
 
 struct LoadedRelationshipEntry {
@@ -2808,7 +2814,7 @@ struct LoadedRelationshipEntry {
 struct OpenedArchiveModel {
   content_types: Types,
   content_types_archive_entry_index: usize,
-  raw_parts: Vec<RawPart>,
+  raw_parts: Vec<RawPart<usize>>,
   package_relationships: Option<LoadedRelationshipEntry>,
   part_relationships: Vec<Option<LoadedRelationshipEntry>>,
 }
@@ -2821,7 +2827,7 @@ struct ContentTypeResolver<'a> {
 impl<'a> ContentTypeResolver<'a> {
   fn new(content_types: &'a Types) -> Self {
     let mut overrides = HashMap::with_capacity(content_types.types_choice.len());
-    let mut defaults = HashMap::with_capacity(content_types.types_choice.len());
+    let mut defaults = HashMap::new();
 
     for child in &content_types.types_choice {
       match child {
@@ -2849,25 +2855,16 @@ impl<'a> ContentTypeResolver<'a> {
     }
   }
 
-  fn content_type_for_part(&self, path: &str) -> Option<&'a str> {
-    let path = path.to_ascii_lowercase();
-    self.overrides.get(&path).copied().or_else(|| {
-      path
+  fn content_type_for_part(&self, lowercase_path: &str) -> Option<&'a str> {
+    self.overrides.get(lowercase_path).copied().or_else(|| {
+      lowercase_path
         .rsplit_once('.')
         .and_then(|(_, extension)| self.defaults.get(extension).copied())
     })
   }
 }
 
-#[cfg(feature = "flat-opc")]
-struct FlatOpcPart {
-  path: String,
-  content_type: String,
-  bytes: Vec<u8>,
-}
-
-#[cfg(feature = "flat-opc")]
-fn content_types_from_raw_parts(raw_parts: &[RawPart]) -> Types {
+fn content_types_from_raw_parts(raw_parts: &[FlatOpcPart]) -> Types {
   Types {
     types_choice: raw_parts
       .iter()
@@ -2897,11 +2894,10 @@ fn empty_content_types() -> Types {
   }
 }
 
-#[cfg(feature = "flat-opc")]
 fn relationships_from_flat_opc_part(
   bytes: Option<&[u8]>,
   source_path: &str,
-  by_path: &HashMap<Box<str>, PartSlot>,
+  by_path: &PartPaths,
 ) -> Result<RelationshipSet, SdkError> {
   let relationships = bytes.map(parse_part_xml::<Relationships>).transpose()?;
   Ok(RelationshipSet::from_relationships(
@@ -2911,9 +2907,10 @@ fn relationships_from_flat_opc_part(
   ))
 }
 
-#[cfg(feature = "flat-opc")]
-fn read_flat_opc_parts<R: std::io::BufRead>(reader: R) -> Result<Vec<FlatOpcPart>, SdkError> {
-  let mut xml_reader = super::XmlReader::from_reader(reader);
+fn read_flat_opc_parts(
+  mut xml_reader: super::XmlReader<'_>,
+  relationships: &mut HashMap<Box<str>, Vec<u8>>,
+) -> Result<Vec<FlatOpcPart>, SdkError> {
   let mut parts = Vec::new();
 
   loop {
@@ -2924,7 +2921,12 @@ fn read_flat_opc_parts<R: std::io::BufRead>(reader: R) -> Result<Vec<FlatOpcPart
             "Flat OPC part must contain xmlData or binaryData".to_string(),
           ));
         }
-        parts.push(read_flat_opc_part(&mut xml_reader, start)?);
+        let part = read_flat_opc_part(&mut xml_reader, start)?;
+        if is_relationships_part_path(&part.path) {
+          relationships.insert(part.path, part.source);
+        } else {
+          parts.push(part);
+        }
       }
       super::PayloadEvent::Eof => break,
       _ => {}
@@ -2934,7 +2936,6 @@ fn read_flat_opc_parts<R: std::io::BufRead>(reader: R) -> Result<Vec<FlatOpcPart
   Ok(parts)
 }
 
-#[cfg(feature = "flat-opc")]
 fn read_flat_opc_part(
   xml_reader: &mut super::XmlReader<'_>,
   start: crate::common::StartTag<'_>,
@@ -2985,13 +2986,12 @@ fn read_flat_opc_part(
   })?;
 
   Ok(FlatOpcPart {
-    path,
-    content_type,
-    bytes,
+    path: path.into_boxed_str(),
+    content_type: content_type.into_boxed_str(),
+    source: bytes,
   })
 }
 
-#[cfg(feature = "flat-opc")]
 fn read_flat_opc_xml_data(
   xml_reader: &mut super::XmlReader<'_>,
   empty_tag: bool,
@@ -3019,7 +3019,6 @@ fn read_flat_opc_xml_data(
   })
 }
 
-#[cfg(feature = "flat-opc")]
 fn read_flat_opc_binary_data(
   xml_reader: &mut super::XmlReader<'_>,
   empty_tag: bool,
@@ -3028,11 +3027,15 @@ fn read_flat_opc_binary_data(
     return Ok(Vec::new());
   }
 
-  let mut compact = Vec::new();
+  let mut encoded = Cow::Borrowed("");
   loop {
     match xml_reader.next()? {
       super::PayloadEvent::Text(event) => {
-        compact.extend(event.bytes().filter(|byte| !byte.is_ascii_whitespace()));
+        if encoded.is_empty() {
+          encoded = event;
+        } else {
+          encoded.to_mut().push_str(&event);
+        }
       }
       super::PayloadEvent::End(end) if qname_matches(end.as_bytes(), b"binaryData") => {
         break;
@@ -3042,65 +3045,57 @@ fn read_flat_opc_binary_data(
     }
   }
 
-  base64::Engine::decode(&base64::engine::general_purpose::STANDARD, compact)
-    .map_err(|err| SdkError::CommonError(format!("invalid Flat OPC binaryData: {err}")))
+  if encoded.as_bytes().iter().any(u8::is_ascii_whitespace) {
+    encoded.to_mut().retain(|c| !c.is_ascii_whitespace());
+  }
+  base64::Engine::decode(
+    &base64::engine::general_purpose::STANDARD,
+    encoded.as_bytes(),
+  )
+  .map_err(|err| SdkError::CommonError(format!("invalid Flat OPC binaryData: {err}")))
 }
 
-#[cfg(feature = "flat-opc")]
+fn write_flat_opc_part_start<W: std::io::Write>(
+  writer: &mut W,
+  path: &str,
+  content_type: &str,
+) -> Result<(), SdkError> {
+  writer.write_all(b"  <pkg:part pkg:name=\"/")?;
+  super::write_escaped_str(writer, path)?;
+  writer.write_all(b"\" pkg:contentType=\"")?;
+  super::write_escaped_str(writer, content_type)?;
+  Ok(())
+}
+
 fn write_flat_opc_xml_part<W: std::io::Write>(
   writer: &mut W,
-  name: &str,
+  path: &str,
   content_type: &str,
   bytes: &[u8],
 ) -> Result<(), SdkError> {
-  writer.write_all(b"  <pkg:part")?;
-  writer.write_all(b" pkg:name=\"")?;
-  super::write_escaped_str(writer, name)?;
-  writer.write_all(b"\" pkg:contentType=\"")?;
-  super::write_escaped_str(writer, content_type)?;
-  writer.write_all(b"\"")?;
-  writer.write_all(b">\n    <pkg:xmlData>")?;
-  writer.write_all(root_xml_bytes(bytes)?.as_slice())?;
+  write_flat_opc_part_start(writer, path, content_type)?;
+  writer.write_all(b"\">\n    <pkg:xmlData>")?;
+  let bytes = super::part_xml_bytes(bytes)?;
+  writer.write_all(super::xml::root_xml_bytes(&bytes)?)?;
   writer.write_all(b"</pkg:xmlData>\n  </pkg:part>\n")?;
   Ok(())
 }
 
-#[cfg(feature = "flat-opc")]
 fn write_flat_opc_binary_part<W: std::io::Write>(
   writer: &mut W,
-  name: &str,
+  path: &str,
   content_type: &str,
   bytes: &[u8],
 ) -> Result<(), SdkError> {
-  writer.write_all(b"  <pkg:part")?;
-  writer.write_all(b" pkg:name=\"")?;
-  super::write_escaped_str(writer, name)?;
-  writer.write_all(b"\" pkg:contentType=\"")?;
-  super::write_escaped_str(writer, content_type)?;
-  writer.write_all(b"\" pkg:compression=\"store\"")?;
-  writer.write_all(b">\n    <pkg:binaryData>")?;
-  let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
-  writer.write_all(encoded.as_bytes())?;
+  write_flat_opc_part_start(writer, path, content_type)?;
+  writer.write_all(b"\" pkg:compression=\"store\">\n    <pkg:binaryData>")?;
+  let encoded =
+    base64::display::Base64Display::new(bytes, &base64::engine::general_purpose::STANDARD);
+  write!(writer, "{encoded}")?;
   writer.write_all(b"</pkg:binaryData>\n  </pkg:part>\n")?;
   Ok(())
 }
 
-#[cfg(feature = "flat-opc")]
-fn root_xml_bytes(bytes: &[u8]) -> Result<Vec<u8>, SdkError> {
-  let bytes = super::part_xml_bytes(bytes)?;
-  let mut xml_reader = super::XmlReader::from_bytes(&bytes)?;
-  loop {
-    match xml_reader.next_tag_event()? {
-      super::PayloadEvent::Start(start, empty_tag) => {
-        return Ok(xml_reader.raw_string(start, empty_tag)?.into_bytes());
-      }
-      super::PayloadEvent::Eof => return Err(unexpected_eof("Flat OPC XML part")),
-      _ => {}
-    }
-  }
-}
-
-#[cfg(feature = "flat-opc")]
 fn flat_opc_part_is_xml(
   part: &StoredPart,
   part_id: PartSlot,
@@ -3109,12 +3104,10 @@ fn flat_opc_part_is_xml(
   part.content_type().ends_with("xml") && !alt_chunk_part_ids.contains(&part_id)
 }
 
-#[cfg(feature = "flat-opc")]
 fn qname_matches(qname: &[u8], local_name: &[u8]) -> bool {
   qname == local_name || qname.rsplit(|byte| *byte == b':').next() == Some(local_name)
 }
 
-#[cfg(feature = "flat-opc")]
 fn normalize_flat_opc_part_name(name: &str) -> String {
   resolve_zip_file_path(name.trim_start_matches('/'))
 }
@@ -3308,9 +3301,7 @@ fn relationship_types_by_part(
           )));
         }
       } else {
-        *slot = Some(super::XmlRelationshipNamespaceUri::from_uri(
-          relationship.relationship_type(),
-        ));
+        *slot = Some(relationship.relationship_type.clone());
       }
     }
   }
@@ -3347,17 +3338,11 @@ fn read_archive_model<R: Read + Seek>(
   archive: &mut zip::ZipArchive<R>,
   entry_names: &[ArchiveEntryName],
 ) -> Result<OpenedArchiveModel, SdkError> {
-  let mut entry_indices = HashMap::with_capacity(entry_names.len());
-  for entry in entry_names {
-    entry_indices
-      .entry(entry.name.as_ref())
-      .or_insert(entry.entry_index);
-  }
   let (content_types, content_types_archive_entry_index) =
-    read_content_types(archive, &entry_indices)?;
+    read_content_types(archive, entry_names)?;
   let raw_parts = read_raw_parts(entry_names, &content_types);
   let (package_relationships, part_relationships) =
-    read_required_relationship_entries(archive, &entry_indices, &raw_parts)?;
+    read_required_relationship_entries(archive, entry_names, &raw_parts)?;
 
   Ok(OpenedArchiveModel {
     content_types,
@@ -3376,8 +3361,8 @@ enum RelationshipEntryTarget {
 
 fn read_required_relationship_entries<R: Read + Seek>(
   archive: &mut zip::ZipArchive<R>,
-  entry_indices: &HashMap<&str, usize>,
-  raw_parts: &[RawPart],
+  entry_names: &[ArchiveEntryName],
+  raw_parts: &[RawPart<usize>],
 ) -> Result<
   (
     Option<LoadedRelationshipEntry>,
@@ -3385,14 +3370,14 @@ fn read_required_relationship_entries<R: Read + Seek>(
   ),
   SdkError,
 > {
-  let mut required = Vec::with_capacity(raw_parts.len() + 1);
-  if let Some(entry_index) = archive_entry_index(entry_indices, "_rels/.rels") {
+  let indices = RelationshipEntries::new(entry_names);
+  let mut required = Vec::with_capacity(indices.exact.len());
+  if let Some(entry_index) = indices.get("_rels/.rels") {
     required.push((entry_index, RelationshipEntryTarget::Package));
   }
   for (part_index, raw_part) in raw_parts.iter().enumerate() {
     let path = part_relationships_path(&raw_part.path);
-    let entry_index = archive_entry_index(entry_indices, &path);
-    if let Some(entry_index) = entry_index {
+    if let Some(entry_index) = indices.get(&path) {
       required.push((entry_index, RelationshipEntryTarget::Part(part_index)));
     }
   }
@@ -3424,17 +3409,40 @@ fn read_required_relationship_entries<R: Read + Seek>(
   Ok((package_relationships, part_relationships))
 }
 
-fn archive_entry_index(entry_indices: &HashMap<&str, usize>, path: &str) -> Option<usize> {
-  entry_indices.get(path).copied().or_else(|| {
-    entry_indices
-      .iter()
-      .filter_map(|(entry_name, entry_index)| {
-        entry_name
-          .eq_ignore_ascii_case(path)
-          .then_some(*entry_index)
-      })
-      .min()
-  })
+// Most parts have no .rels entry. A miss must not scan the whole archive.
+// Exact names win, then the earliest case-insensitive entry in ZIP order.
+struct RelationshipEntries<'a> {
+  exact: HashMap<&'a str, usize>,
+  folded: HashMap<String, usize>,
+}
+
+impl<'a> RelationshipEntries<'a> {
+  fn new(entries: &'a [ArchiveEntryName]) -> Self {
+    let mut exact = HashMap::new();
+    let mut folded = HashMap::new();
+    for entry in entries {
+      let name = entry.name.as_ref();
+      if name
+        .as_bytes()
+        .last_chunk::<5>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".rels"))
+      {
+        exact.entry(name).or_insert(entry.entry_index);
+        folded
+          .entry(name.to_ascii_lowercase())
+          .or_insert(entry.entry_index);
+      }
+    }
+    Self { exact, folded }
+  }
+
+  fn get(&self, path: &str) -> Option<usize> {
+    self
+      .exact
+      .get(path)
+      .or_else(|| self.folded.get(&path.to_ascii_lowercase()))
+      .copied()
+  }
 }
 
 pub(crate) fn parse_part_xml<T: crate::sdk::SdkType>(bytes: &[u8]) -> Result<T, SdkError> {
@@ -3443,17 +3451,18 @@ pub(crate) fn parse_part_xml<T: crate::sdk::SdkType>(bytes: &[u8]) -> Result<T, 
 
 fn read_content_types<R: Read + Seek>(
   archive: &mut zip::ZipArchive<R>,
-  entry_indices: &HashMap<&str, usize>,
+  entry_names: &[ArchiveEntryName],
 ) -> Result<(Types, usize), SdkError> {
-  let entry_index = entry_indices
-    .get("[Content_Types].xml")
-    .copied()
+  let entry_index = entry_names
+    .iter()
+    .find(|entry| entry.name.as_ref() == "[Content_Types].xml")
+    .map(|entry| entry.entry_index)
     .ok_or(zip::result::ZipError::FileNotFound)?;
   let bytes = read_archive_entry_by_index(archive, entry_index)?;
   Ok((parse_part_xml::<Types>(&bytes)?, entry_index))
 }
 
-fn read_raw_parts(entry_names: &[ArchiveEntryName], content_types: &Types) -> Vec<RawPart> {
+fn read_raw_parts(entry_names: &[ArchiveEntryName], content_types: &Types) -> Vec<RawPart<usize>> {
   let mut parts = Vec::new();
   let mut seen_paths = HashSet::new();
   let content_type_resolver = ContentTypeResolver::new(content_types);
@@ -3465,22 +3474,21 @@ fn read_raw_parts(entry_names: &[ArchiveEntryName], content_types: &Types) -> Ve
     }
 
     let path = resolve_zip_file_path(entry_name);
-    if path == "[Content_Types].xml"
-      || is_relationships_part_path(&path)
-      || !seen_paths.insert(path.to_ascii_lowercase())
-    {
+    if path == "[Content_Types].xml" || is_relationships_part_path(&path) {
       continue;
     }
 
+    let key = path.to_ascii_lowercase();
     let content_type = content_type_resolver
-      .content_type_for_part(&path)
+      .content_type_for_part(&key)
       .unwrap_or_default();
+    if !seen_paths.insert(key) {
+      continue;
+    }
     parts.push(RawPart {
       path: path.into_boxed_str(),
       content_type: content_type.into(),
-      entry_index: entry.entry_index,
-      #[cfg(feature = "flat-opc")]
-      bytes: Vec::new(),
+      source: entry.entry_index,
     });
   }
 
@@ -3665,7 +3673,7 @@ fn read_archive_entry_by_index<R: Read + Seek>(
 fn relationship_info(
   relationship: OpcRelationship,
   source_parent_path: &str,
-  by_path: &HashMap<Box<str>, PartSlot>,
+  by_path: &PartPaths,
 ) -> RelationshipInfo {
   let target_mode = relationship.target_mode;
   let effective_target_mode = target_mode.unwrap_or(TargetMode::Internal);
@@ -3673,18 +3681,8 @@ fn relationship_info(
     if relationship.target.eq_ignore_ascii_case("NULL") {
       (RelationshipTargetKind::Null, None)
     } else {
-      let target_path = resolve_zip_file_path(&resolve_relationship_target_path(
-        source_parent_path,
-        &relationship.target,
-      ));
-      let target_part_slot = by_path.get(target_path.as_str()).copied().or_else(|| {
-        by_path.iter().find_map(|(path, part_slot)| {
-          path
-            .eq_ignore_ascii_case(&target_path)
-            .then_some(*part_slot)
-        })
-      });
-      match target_part_slot {
+      let target_path = resolve_relationship_target_path(source_parent_path, &relationship.target);
+      match by_path.resolve(target_path) {
         Some(part_id) => (RelationshipTargetKind::InternalPart, Some(part_id)),
         None => (RelationshipTargetKind::Missing, None),
       }
@@ -3774,6 +3772,27 @@ mod tests {
   }
 
   #[test]
+  fn relationship_entry_matches_exact_case_before_archive_order() {
+    let names = [
+      "XL/_RELS/Book.xml.RELS",
+      "xl/_rels/book.xml.rels",
+      "xl/_rels/book.xml.rels",
+    ];
+    let entries: Vec<_> = names
+      .into_iter()
+      .enumerate()
+      .map(|(entry_index, name)| ArchiveEntryName {
+        name: name.into(),
+        entry_index,
+      })
+      .collect();
+    let index = RelationshipEntries::new(&entries);
+    assert_eq!(index.get("xl/_rels/book.xml.rels"), Some(1));
+    assert_eq!(index.get("xl/_rels/Book.xml.rels"), Some(0));
+    assert_eq!(index.get("xl/_rels/other.xml.rels"), None);
+  }
+
+  #[test]
   fn relationship_set_keeps_the_first_duplicate_id() {
     let relationships = Relationships {
       relationship: vec![
@@ -3793,7 +3812,7 @@ mod tests {
       ..Default::default()
     };
 
-    let set = RelationshipSet::from_relationships(Some(relationships), "", &HashMap::new());
+    let set = RelationshipSet::from_relationships(Some(relationships), "", &PartPaths::default());
 
     assert_eq!(set.iter().count(), 1);
     let relationship = set.get("duplicate").expect("first relationship");

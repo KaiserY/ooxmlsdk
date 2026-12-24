@@ -30,6 +30,8 @@
 
 #### Breaking Changes
 
+- Flat OPC is included in `parts`. Remove `flat-opc` from Cargo features.
+  With default features disabled, enable `parts` instead.
 - `SdkError::XmlError` and `SdkError::XmlEncodingError` replace `QuickXmlError`,
   `QuickEncodingError`, `AttrError` and `EscapeError`. Update exhaustive matches.
 - The internal `SdkType::read_inner` hook takes the SDK reader and start tag.

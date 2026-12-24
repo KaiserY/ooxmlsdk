@@ -760,6 +760,15 @@ fn read_root<T: SdkType>(
   T::read_inner(reader, start, empty)
 }
 
+// FromStr already has validated UTF-8. Keep the same root checks and
+// namespace handling as from_bytes.
+pub(crate) fn parse_sdk_type<T: SdkType>(text: &str) -> Result<T, crate::common::SdkError> {
+  let Some(root) = T::ROOT_INFO else {
+    return T::from_bytes(text.as_bytes());
+  };
+  read_root(&mut crate::common::XmlReader::from_str(text), root)
+}
+
 pub trait SdkType: Sized {
   #[doc(hidden)]
   const ROOT_INFO: Option<SdkTypeRootInfo> = None;
@@ -1615,23 +1624,20 @@ pub trait SdkPackage: Sized + 'static {
     crate::parts::load_all_part_roots(self)
   }
 
-  #[cfg(feature = "flat-opc")]
   #[inline]
   fn write_flat_opc_to<W: std::io::Write>(
     &self,
     writer: &mut W,
   ) -> Result<(), crate::common::SdkError> {
-    crate::sdk::SdkPackage::storage(self).write_flat_opc(writer, |part_id, _part| {
+    let storage = self.storage();
+    storage.write_flat_opc(writer, |part_id| {
       if crate::sdk::SdkPackage::root_element_requires_serialization(self, part_id) {
         return crate::sdk::SdkPackage::root_element(self, part_id)
           .ok_or(crate::common::SdkError::StalePart)?
-          .to_bytes();
+          .to_bytes()
+          .map(std::borrow::Cow::Owned);
       }
-      Ok(
-        crate::sdk::SdkPackage::storage(self)
-          .part_bytes(part_id)?
-          .to_vec(),
-      )
+      Ok(std::borrow::Cow::Borrowed(storage.part_bytes(part_id)?))
     })
   }
 

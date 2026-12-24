@@ -64,10 +64,9 @@ See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 
 ## Core SDK features
 
-- `parts` (default): package-level OOXML read/write APIs
-- `flat-opc`: Wordprocessing Flat OPC read/write helpers; enables `parts`
-- `mce`: Markup Compatibility and Extensibility processing; enables `parts`
-- `validators`: optional schema and package validation APIs
+- `parts` (default) includes ZIP and Flat OPC package readers and writers.
+- `mce` enables `parts` and Markup Compatibility and Extensibility processing.
+- `validators` adds schema and package validation APIs.
 
 Generated schema and XML APIs remain available with `--no-default-features`.
 The core SDK and derive crates require Rust 1.88. The workspace uses Rust 2024.
@@ -90,8 +89,8 @@ relationship id. Use `parts::graph` to inspect part types and edit relationships
 through `PartRef` values.
 
 The `mce` feature processes known `mc:AlternateContent` and package-level
-compatibility behavior. The `flat-opc` feature supports string and reader APIs
-and preserves binary package parts while writing XML-safe parts as XML data.
+compatibility behavior. Use `from_flat_opc_str` or `from_flat_opc_reader` to open
+Flat OPC packages and `to_flat_opc_string` or `write_flat_opc_to` to save them.
 
 ## Documentation and specifications
 

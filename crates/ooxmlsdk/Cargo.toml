@@ -14,8 +14,7 @@ readme.workspace = true
 
 [features]
 default = ["parts"]
-parts = ["dep:bytes", "dep:zip"]
-flat-opc = ["parts", "dep:base64"]
+parts = ["dep:base64", "dep:bytes", "dep:zip"]
 validators = ["dep:regex", "ooxmlsdk-derive/validators"]
 mce = ["parts", "ooxmlsdk-derive/mce"]
 

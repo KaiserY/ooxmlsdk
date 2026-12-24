@@ -4624,7 +4624,7 @@ pub struct SurfaceSerExtension {
 }
 /// Defines the DataDisplayOptions16 Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2019, qname = "c:ext")]
+#[sdk(qname = "c:ext")]
 pub struct DataDisplayOptions16 {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   /// Uniform Resource Identifier

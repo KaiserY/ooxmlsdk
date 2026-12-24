@@ -9,14 +9,18 @@ use super::number::{
 };
 
 mod attribute;
+#[cfg(feature = "parts")]
+mod compatibility;
+#[cfg(feature = "parts")]
+pub(crate) use compatibility::parse_root_part;
 mod escape;
 mod reader;
 mod scanner;
 mod stream;
+mod table;
+pub(crate) use table::{TableReadFrame, TableWriteFrame};
 
 pub(crate) use attribute::Attribute;
-#[cfg(feature = "mce")]
-pub(crate) use escape::attribute as decode_attribute;
 pub use reader::XmlReader;
 
 #[inline]
@@ -871,12 +875,59 @@ fn root_namespace_matches(
   Ok(false)
 }
 
+// Most attributes and short text runs are ordinary literals. Keep that
+// path inline and share the replacement loop between generated writers.
+const ATTR: u8 = 1;
+const TEXT: u8 = 2;
+static ESCAPE: [u8; 256] = {
+  let mut flags = [0; 256];
+  flags[b'<' as usize] = ATTR | TEXT;
+  flags[b'&' as usize] = ATTR | TEXT;
+  flags[b'\r' as usize] = ATTR | TEXT;
+  flags[b'"' as usize] = ATTR;
+  flags[b'\t' as usize] = ATTR;
+  flags[b'\n' as usize] = ATTR;
+  flags[b'>' as usize] = TEXT;
+  flags
+};
+
 #[inline]
 pub(crate) fn write_escaped_str<W: std::io::Write>(
   writer: &mut W,
   value: &str,
 ) -> std::io::Result<()> {
-  write_escaped_attr_bytes(writer, value.as_bytes())
+  let bytes = value.as_bytes();
+  if let Some(first) = bytes.iter().position(|&b| ESCAPE[b as usize] & ATTR != 0) {
+    write_attribute_references(writer, bytes, first)
+  } else {
+    writer.write_all(bytes)
+  }
+}
+
+#[inline(never)]
+fn write_attribute_references(
+  writer: &mut impl std::io::Write,
+  mut bytes: &[u8],
+  mut pos: usize,
+) -> std::io::Result<()> {
+  loop {
+    if pos != 0 {
+      writer.write_all(&bytes[..pos])?;
+    }
+    writer.write_all(match bytes[pos] {
+      b'<' => b"&lt;",
+      b'&' => b"&amp;",
+      b'"' => b"&quot;",
+      b'\t' => b"&#9;",
+      b'\n' => b"&#10;",
+      _ => b"&#13;",
+    })?;
+    bytes = &bytes[pos + 1..];
+    let Some(next) = bytes.iter().position(|&b| ESCAPE[b as usize] & ATTR != 0) else {
+      return writer.write_all(bytes);
+    };
+    pos = next;
+  }
 }
 
 #[inline]
@@ -885,15 +936,32 @@ pub(crate) fn write_escaped_content_str<W: std::io::Write>(
   value: &str,
 ) -> std::io::Result<()> {
   let bytes = value.as_bytes();
-  // Numeric cell text and short runs usually need no escapes.
-  if bytes.len() <= 16
-    && !bytes
-      .iter()
-      .any(|b| matches!(b, b'<' | b'&' | b'\r' | b'>'))
-  {
+  if is_plain_text(bytes) {
     return writer.write_all(bytes);
   }
+  write_content_references(writer, bytes)
+}
 
+// Cached spreadsheet values often contain 17–21 bytes. The ASCII range
+// '+' through '9' contains no XML delimiters. Two overlapping blocks cover
+// the entire value without padding, and the fixed-size reduction vectorizes.
+#[inline]
+fn is_plain_text(bytes: &[u8]) -> bool {
+  fn decimal_block(block: &[u8; 16]) -> bool {
+    block.iter().map(|b| b.wrapping_sub(b'+')).fold(0, u8::max) <= b'9' - b'+'
+  }
+
+  match bytes.len() {
+    0..=15 => bytes.iter().all(|&b| ESCAPE[b as usize] & TEXT == 0),
+    16..=32 => {
+      decimal_block(bytes.first_chunk().unwrap()) & decimal_block(bytes.last_chunk().unwrap())
+    }
+    _ => false,
+  }
+}
+
+#[inline(never)]
+fn write_content_references(writer: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
   // A literal CDATA terminator is forbidden even in ordinary character data.
   let mut start = 0;
   if bytes.len() >= 3 {
@@ -906,44 +974,6 @@ pub(crate) fn write_escaped_content_str<W: std::io::Write>(
     }
   }
   write_escaped_content_bytes(writer, &bytes[start..])
-}
-
-#[inline]
-fn write_escaped_attr_bytes<W: std::io::Write>(
-  writer: &mut W,
-  bytes: &[u8],
-) -> std::io::Result<()> {
-  let mut copied = 0usize;
-  let mut escaped = false;
-
-  for (index, &byte) in bytes.iter().enumerate() {
-    let replacement: Option<&[u8]> = match byte {
-      b'<' => Some(b"&lt;"),
-      b'&' => Some(b"&amp;"),
-      b'"' => Some(b"&quot;"),
-      b'\t' => Some(b"&#9;"),
-      b'\n' => Some(b"&#10;"),
-      b'\r' => Some(b"&#13;"),
-      _ => None,
-    };
-
-    if let Some(replacement) = replacement {
-      escaped = true;
-      if copied < index {
-        writer.write_all(&bytes[copied..index])?;
-      }
-      writer.write_all(replacement)?;
-      copied = index + 1;
-    }
-  }
-
-  if !escaped {
-    writer.write_all(bytes)
-  } else if copied < bytes.len() {
-    writer.write_all(&bytes[copied..])
-  } else {
-    Ok(())
-  }
 }
 
 #[inline]
@@ -1224,6 +1254,29 @@ mod tests {
   fn static_list_attr_parses_raw_and_escaped_values() {
     assert_eq!(parse_u32_list_attr("<x a=\"1 2 3\"/>"), vec![1, 2, 3]);
     assert_eq!(parse_u32_list_attr("<x a=\"1&#32;2 3\"/>"), vec![1, 2, 3]);
+  }
+
+  #[test]
+  fn text_escaping_at_block_boundaries() {
+    for len in [1, 15, 16, 17, 21, 31, 32, 33, 64] {
+      let digits = "1".repeat(len);
+      for pos in 0..len {
+        for (raw, escaped) in [
+          ("&", "&amp;"),
+          ("<", "&lt;"),
+          ("\r", "&#13;"),
+          (">", ">"),
+          ("]]>", "]]&gt;"),
+          ("字", "字"),
+        ] {
+          let (before, after) = digits.split_at(pos);
+          let after = &after[raw.len().min(after.len())..];
+          let mut out = Vec::new();
+          write_escaped_content_str(&mut out, &format!("{before}{raw}{after}")).unwrap();
+          assert_eq!(out, format!("{before}{escaped}{after}").as_bytes());
+        }
+      }
+    }
   }
 
   #[test]

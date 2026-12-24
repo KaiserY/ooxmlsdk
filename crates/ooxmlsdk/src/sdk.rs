@@ -708,6 +708,32 @@ pub(crate) fn write_child<T: SdkType, const NO_PREFIX: bool>(
   Ok(())
 }
 
+#[inline(always)]
+pub(crate) fn write_optional_child<T: SdkType, const NO_PREFIX: bool>(
+  writer: &mut impl std::io::Write,
+  child: &Option<T>,
+  start: &[u8],
+  end: &[u8],
+) -> std::io::Result<()> {
+  if let Some(child) = child {
+    write_child::<T, NO_PREFIX>(writer, child, start, end)?;
+  }
+  Ok(())
+}
+
+#[inline(always)]
+pub(crate) fn write_children<T: SdkType, const NO_PREFIX: bool>(
+  writer: &mut impl std::io::Write,
+  children: &[T],
+  start: &[u8],
+  end: &[u8],
+) -> std::io::Result<()> {
+  for child in children {
+    write_child::<T, NO_PREFIX>(writer, child, start, end)?;
+  }
+  Ok(())
+}
+
 // Keep the presence check in the caller. A sparse worksheet can omit
 // most of the attributes on every cell.
 #[inline(always)]
@@ -1342,9 +1368,7 @@ pub enum FileFormatVersion {
 pub enum MarkupCompatibilityProcessMode {
   #[default]
   NoProcess,
-  #[cfg(feature = "mce")]
   ProcessLoadedPartsOnly,
-  #[cfg(feature = "mce")]
   ProcessAllParts,
 }
 
@@ -1372,22 +1396,6 @@ pub struct OpenSettings {
   pub open_mode: PackageOpenMode,
   pub markup_compatibility_process_settings: MarkupCompatibilityProcessSettings,
   pub ignore_calculation_chain_part_relationship: bool,
-}
-
-#[cfg(feature = "parts")]
-impl OpenSettings {
-  #[inline]
-  pub(crate) fn root_element_open_mode(self) -> PackageOpenMode {
-    #[cfg(feature = "mce")]
-    if matches!(
-      self.markup_compatibility_process_settings.process_mode,
-      MarkupCompatibilityProcessMode::ProcessAllParts
-    ) {
-      return PackageOpenMode::Eager;
-    }
-
-    self.open_mode
-  }
 }
 
 #[cfg(feature = "parts")]
@@ -1483,6 +1491,21 @@ impl PartRootCache {
   pub(crate) fn push_empty(&mut self) {
     self.entries.push(std::sync::OnceLock::new());
   }
+}
+
+#[cfg(feature = "parts")]
+pub(crate) fn prepare_part_roots_for_save<P: SdkPackage>(
+  package: &P,
+) -> Result<(), crate::common::SdkError> {
+  if package
+    .open_settings()
+    .markup_compatibility_process_settings
+    .process_mode
+    == MarkupCompatibilityProcessMode::ProcessAllParts
+  {
+    crate::parts::load_part_roots(package)?;
+  }
+  Ok(())
 }
 
 #[cfg(feature = "parts")]
@@ -1629,6 +1652,7 @@ pub trait SdkPackage: Sized + 'static {
     &self,
     writer: &mut W,
   ) -> Result<(), crate::common::SdkError> {
+    prepare_part_roots_for_save(self)?;
     let storage = self.storage();
     storage.write_flat_opc(writer, |part_id| {
       if crate::sdk::SdkPackage::root_element_requires_serialization(self, part_id) {
@@ -5221,48 +5245,5 @@ where
       package,
       relationship,
     )
-  }
-}
-
-#[cfg(all(test, feature = "mce"))]
-mod tests {
-  fn split_mce_prefix_list(value: &[u8]) -> Vec<Vec<u8>> {
-    let mut prefixes = Vec::new();
-    crate::mce::for_each_mce_prefix(value, |prefix| {
-      prefixes.push(prefix.to_vec());
-      Ok(())
-    })
-    .expect("valid MCE prefix list");
-    prefixes
-  }
-
-  #[test]
-  fn mce_prefix_list_splits_raw_and_entity_whitespace() {
-    assert_eq!(
-      split_mce_prefix_list(b"w14 wp14"),
-      [b"w14".to_vec(), b"wp14".to_vec()]
-    );
-    assert_eq!(
-      split_mce_prefix_list(b"w14\twp14"),
-      [b"w14".to_vec(), b"wp14".to_vec()]
-    );
-    assert_eq!(
-      split_mce_prefix_list(b"w14&#x9;wp14"),
-      [b"w14".to_vec(), b"wp14".to_vec()]
-    );
-    assert_eq!(
-      split_mce_prefix_list(b"w14&#9;wp14&#10;w15&#13;w16"),
-      [
-        b"w14".to_vec(),
-        b"wp14".to_vec(),
-        b"w15".to_vec(),
-        b"w16".to_vec()
-      ]
-    );
-    assert!(split_mce_prefix_list(b"  &#x9;&#xA;&#xD; ").is_empty());
-    assert_eq!(
-      split_mce_prefix_list(b"w14\x0Bwp14"),
-      [b"w14\x0Bwp14".to_vec()]
-    );
   }
 }

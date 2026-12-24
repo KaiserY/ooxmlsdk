@@ -8,7 +8,7 @@ pub enum ValidationErrorType {
   Semantic,
   #[cfg(feature = "parts")]
   Package,
-  #[cfg(feature = "mce")]
+  #[cfg(feature = "parts")]
   MarkupCompatibility,
 }
 

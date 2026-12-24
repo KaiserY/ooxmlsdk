@@ -23,21 +23,21 @@ pub(crate) use number::{
 pub(crate) use package::{
   NewPartDescriptor, NewPartTargetMode, PackageSaveEntry, PackageToken, PartKey, PartSlot,
   RelationshipInfo, RelationshipSet, SdkPackageStorage, StoredPart, create_package_temp_file,
-  default_part_extension_for_content_type, parse_part_xml, replace_package_file,
+  default_part_extension_for_content_type, replace_package_file,
 };
 #[cfg(feature = "parts")]
 pub use package::{
   ReadAt, ReferenceRelationshipKind, Relationship, RelationshipRef, RelationshipTargetKind,
 };
-#[cfg(feature = "mce")]
-pub(crate) use xml::{decode_attribute, namespace_uris_match};
+#[cfg(feature = "parts")]
+pub(crate) use xml::parse_root_part;
 
 pub use xml::resolve_relationship_target_path;
 pub use xml::resolve_zip_file_path;
 pub(crate) use xml::{
-  Attribute, AttributeQNameTarget, PayloadEvent, ReadContext, StartTag, XmlReader,
-  alternate_content_contains_element, append_de_text_field, parse_bytes_list_attr,
-  parse_decimal_number_or_percent_attr, parse_list_attr, parse_list_value,
+  Attribute, AttributeQNameTarget, PayloadEvent, ReadContext, StartTag, TableReadFrame,
+  TableWriteFrame, XmlReader, alternate_content_contains_element, append_de_text_field,
+  parse_bytes_list_attr, parse_decimal_number_or_percent_attr, parse_list_attr, parse_list_value,
   parse_measurement_or_percent_attr, parse_signed_twips_measure_attr, parse_text_child_value,
   parse_twips_measure_attr, parse_value, parse_xml_namespace_uri, read_enum_text_child_value,
   read_f32_text_child_value, read_f64_text_child_value, read_i8_text_child_value,
@@ -896,17 +896,17 @@ mod tests {
       ),
       Some(crate::namespaces::XmlKnownNamespace::Xsi)
     );
-    #[cfg(feature = "mce")]
+    #[cfg(feature = "parts")]
     assert_eq!(
       crate::namespaces::minimum_version_by_uri(W14_BETA_2007),
       Some(crate::sdk::FileFormatVersion::Office2010)
     );
-    #[cfg(feature = "mce")]
+    #[cfg(feature = "parts")]
     assert_eq!(
       crate::namespaces::minimum_version_by_uri(W14_BETA_2008),
       Some(crate::sdk::FileFormatVersion::Office2010)
     );
-    #[cfg(feature = "mce")]
+    #[cfg(feature = "parts")]
     assert_eq!(
       crate::namespaces::minimum_version_by_uri(W14_BETA_2009),
       Some(crate::sdk::FileFormatVersion::Office2010)

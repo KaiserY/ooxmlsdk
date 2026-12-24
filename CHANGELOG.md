@@ -23,6 +23,9 @@
 - Replace the core `quick-xml` dependency with a UTF-8 reader. Package parts
   borrow tags and text. Buffered inputs can split a token across reads.
 - Share generated parsers and attribute writers across schema types.
+- Resolve nested `mc:AlternateContent` and `mc:ProcessContent` during part
+  loading. Share iterative XML reading and writing across Word tables,
+  rows and cells.
 - Share numeric parsing with unit values and remove `lexical-parse-float`.
   Preserve XML Schema spellings for infinities and NaN.
 - Decode UTF-16 relationship and content type metadata when opening packages.
@@ -33,6 +36,12 @@
 
 #### Breaking Changes
 
+- Configure MCE through `OpenSettings` when opening a package. Remove calls
+  to `process_mce()` on parsed roots. The `parts` feature now includes all MCE
+  modes. Remove `mce` from Cargo features for both `ooxmlsdk` and
+  `ooxmlsdk-derive`. With SDK defaults disabled, enable `parts`.
+- `ProcessAllParts` respects lazy loading. Errors in untouched typed parts
+  can surface on save. Use eager loading for immediate checks.
 - Flat OPC is included in `parts`. Remove `flat-opc` from Cargo features.
   With default features disabled, enable `parts` instead.
 - `SdkError::XmlError` and `SdkError::XmlEncodingError` replace `QuickXmlError`,

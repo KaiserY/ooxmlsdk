@@ -45,7 +45,8 @@ pub(crate) fn expand_sdk_xml_namespace(
       #(#cfg_attrs)*
       #prefix_lit,
     });
-    if seen_prefixes.insert(prefix.clone()) {
+    let first_prefix = seen_prefixes.insert(prefix.clone());
+    if first_prefix {
       from_prefix_bytes_arms.push(quote! {
         #(#cfg_attrs)*
         #prefix_bytes_lit => Some(Self::#variant_ident),
@@ -61,10 +62,14 @@ pub(crate) fn expand_sdk_xml_namespace(
         #uri_bytes_lit => Some(Self::#variant_ident),
       });
     }
-    prefix_uri_arms.entry(prefix).or_default().push(quote! {
-      #(#cfg_attrs)*
-      #uri_bytes_lit #( | #alias_bytes_lits )* => Some(Self::#variant_ident),
-    });
+    // The first canonical pair already returned from from_prefix_uri_bytes.
+    // Only repeated prefixes and aliases need a prefix-specific fallback.
+    if !first_prefix || !alias_bytes_lits.is_empty() {
+      prefix_uri_arms.entry(prefix).or_default().push(quote! {
+        #(#cfg_attrs)*
+        #uri_bytes_lit #( | #alias_bytes_lits )* => Some(Self::#variant_ident),
+      });
+    }
     for alias_lit in alias_bytes_lits {
       compatible_uri_arms.push(quote! {
         #(#cfg_attrs)*
@@ -129,11 +134,10 @@ pub(crate) fn expand_sdk_xml_namespace(
       #[cold]
       #[inline(never)]
       pub(crate) fn from_compatible_uri_bytes(uri: &[u8]) -> Option<Self> {
-        match uri {
-          #( #from_uri_bytes_arms )*
+        Self::from_uri_bytes(uri).or_else(|| match uri {
           #( #compatible_uri_arms )*
           _ => None,
-        }
+        })
       }
 
       #[doc(hidden)]

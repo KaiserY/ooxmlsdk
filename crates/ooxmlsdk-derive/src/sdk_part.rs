@@ -219,23 +219,12 @@ fn part_handle_root_method_tokens(
   let root_ty = &root_info.root_ty;
   let load_root_element = quote! {
     {
-      let root_element = {
-        let storage = crate::sdk::SdkPackage::storage(package);
-        let bytes = storage.part_bytes_for_root(part_slot)?;
-        crate::common::parse_part_xml::<#root_ty>(&bytes)?
-      };
-
-      #[cfg(feature = "mce")]
-      let root_element = {
-        let mut root_element = root_element;
-        root_element.process_mce(
-          &crate::sdk::SdkPackage::open_settings(package)
-            .markup_compatibility_process_settings,
-        )?;
-        root_element
-      };
-
-      root_element
+      let storage = crate::sdk::SdkPackage::storage(package);
+      let bytes = storage.part_bytes_for_root(part_slot)?;
+      let decoded = crate::common::part_xml_bytes(&bytes)?;
+      crate::common::parse_root_part::<#root_ty>(
+        &decoded, crate::sdk::SdkPackage::open_settings(package),
+      )?
     }
   };
 

@@ -64,8 +64,7 @@ See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 
 ## Core SDK features
 
-- `parts` (default) includes ZIP and Flat OPC package readers and writers.
-- `mce` enables `parts` and Markup Compatibility and Extensibility processing.
+- `parts` (default) includes ZIP, Flat OPC and markup compatibility (MCE).
 - `validators` adds schema and package validation APIs.
 
 Generated schema and XML APIs remain available with `--no-default-features`.
@@ -88,9 +87,13 @@ payloads. Relationship-aware traversal can retain both the typed Part and its
 relationship id. Use `parts::graph` to inspect part types and edit relationships
 through `PartRef` values.
 
-The `mce` feature processes known `mc:AlternateContent` and package-level
-compatibility behavior. Use `from_flat_opc_str` or `from_flat_opc_reader` to open
-Flat OPC packages and `to_flat_opc_string` or `write_flat_opc_to` to save them.
+Set `OpenSettings::markup_compatibility_process_settings` when opening a
+package. The default `NoProcess` preserves modeled `mc:AlternateContent`.
+`ProcessLoadedPartsOnly` selects compatible content as typed parts load.
+`ProcessAllParts` also loads untouched typed parts before ZIP or Flat OPC save.
+Use `PackageOpenMode::Eager` to surface load errors at open time.
+To select a different version, reopen the original package. Standalone XML
+reads retain their default behavior.
 
 ## Documentation and specifications
 

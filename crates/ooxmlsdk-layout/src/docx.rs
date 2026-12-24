@@ -62267,15 +62267,32 @@ mod tests {
 
   #[test]
   fn wps_visible_shape_without_text_and_invisible_textbox_only_shape_remain_distinct() {
-    let mut document = w::Document::from_bytes(
-      br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor behindDoc="0" distT="0" distB="0" distL="114300" distR="114300" simplePos="0" locked="0" layoutInCell="1" allowOverlap="1" relativeHeight="0"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>4144010</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>121285</wp:posOffset></wp:positionV><wp:extent cx="1734185" cy="1294765"/><wp:wrapNone/><wp:docPr id="1" name="Rectangle"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="4143960" y="121320"/><a:ext cx="1733400" cy="1294200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="d16349"/></a:solidFill><a:ln w="11520"><a:solidFill><a:srgbClr val="9a4936"/></a:solidFill><a:custDash><a:ds d="105000" sp="35000"/></a:custDash><a:round/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>"#,
+    use ooxmlsdk::sdk::{
+      FileFormatVersion, MarkupCompatibilityProcessMode, MarkupCompatibilityProcessSettings,
+      OpenSettings, WordprocessingDocumentType,
+    };
+    let xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body><w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor behindDoc="0" distT="0" distB="0" distL="114300" distR="114300" simplePos="0" locked="0" layoutInCell="1" allowOverlap="1" relativeHeight="0"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>4144010</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>121285</wp:posOffset></wp:positionV><wp:extent cx="1734185" cy="1294765"/><wp:wrapNone/><wp:docPr id="1" name="Rectangle"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="4143960" y="121320"/><a:ext cx="1733400" cy="1294200"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="d16349"/></a:solidFill><a:ln w="11520"><a:solidFill><a:srgbClr val="9a4936"/></a:solidFill><a:custDash><a:ds d="105000" sp="35000"/></a:custDash><a:round/></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict/></mc:Fallback></mc:AlternateContent></w:r></w:p></w:body></w:document>"#;
+    let mut source = WordprocessingDocument::create(WordprocessingDocumentType::Document);
+    source
+      .add_main_document_part()
+      .unwrap()
+      .set_data(&mut source, xml.to_vec())
+      .unwrap();
+    let package = WordprocessingDocument::new_with_settings(
+      std::io::Cursor::new(source.to_package_bytes().unwrap()),
+      OpenSettings {
+        markup_compatibility_process_settings: MarkupCompatibilityProcessSettings {
+          process_mode: MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
+          target_file_format_version: FileFormatVersion::Microsoft365,
+        },
+        ..Default::default()
+      },
     )
-    .expect("WPS alternate-content document");
-    document
-      .process_mce(&ooxmlsdk::sdk::MarkupCompatibilityProcessSettings {
-        process_mode: ooxmlsdk::sdk::MarkupCompatibilityProcessMode::ProcessLoadedPartsOnly,
-        target_file_format_version: ooxmlsdk::sdk::FileFormatVersion::Microsoft365,
-      })
+    .unwrap();
+    let document = package
+      .main_document_part()
+      .unwrap()
+      .root_element(&package)
       .expect("selected WPS branch");
     let drawing = document
       .body

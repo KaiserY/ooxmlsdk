@@ -303,7 +303,8 @@ recent unclosed `begin`.
 
 2. **`instrText` spaces matter.** The instruction ` PAGE ` (with leading/
    trailing spaces) is conventional. `PAGE` (no spaces) parses the same but
-   `xml:space="preserve"` must be present if spaces are wanted.
+   writing `xml:space="preserve"` on the leaf keeps those spaces independent
+   of the [document default](xml_space.md#word).
 
 3. **The separate marker is optional.** A field with no cached result (e.g., a
    freshly inserted field with `dirty="1"`) has only `begin` and `end` markers.

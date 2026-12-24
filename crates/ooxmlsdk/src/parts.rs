@@ -1471,7 +1471,7 @@ pub(crate) fn initialize_root_elements(
 ) -> Result<crate::sdk::PartRootCache, crate::common::SdkError> {
   let root_elements = crate::sdk::PartRootCache::with_len(storage.parts().len());
   if matches!(
-    open_settings.root_element_open_mode(),
+    open_settings.open_mode,
     crate::common::PackageOpenMode::Eager
   ) {
     for index in 0..storage.parts().len() {
@@ -1490,6 +1490,11 @@ where
   P: crate::sdk::SdkPackage,
 {
   validate_missing_internal_relationships(package)?;
+  load_part_roots(package)
+}
+pub(crate) fn load_part_roots<P: crate::sdk::SdkPackage>(
+  package: &P,
+) -> Result<(), crate::common::SdkError> {
   let part_count = crate::sdk::SdkPackage::storage(package).parts().len();
   for index in 0..part_count {
     let part_slot = crate::common::PartSlot::from_index(index);
@@ -1558,6 +1563,7 @@ where
   W: std::io::Write + std::io::Seek,
 {
   use std::io::Write as _;
+  crate::sdk::prepare_part_roots_for_save(package)?;
   let mut zip = zip::ZipWriter::new(writer);
   let options = zip::write::SimpleFileOptions::default()
     .compression_method(zip::CompressionMethod::Deflated)

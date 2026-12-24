@@ -57,9 +57,8 @@ impl PPTShapeGroupContext<'_> {
         p::ControlListChoice::Control(control) => {
           self.import_control(slide_persist, control);
         }
-        // The package MCE processor selects AlternateContent before schema
-        // deserialization when the `mce` feature is enabled. Import code must
-        // not reinterpret or select MCE branches a second time.
+        // OpenSettings controls branch selection before schema deserialization.
+        // Leave any unprocessed AlternateContent alone during import.
         p::ControlListChoice::AlternateContent(_) => {}
       }
     }

@@ -33,7 +33,7 @@ jiff = { workspace = true }
 kurbo = { workspace = true }
 linesweeper = { workspace = true }
 moxcms = { workspace = true }
-ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
+ooxmlsdk = { workspace = true, features = ["parts"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-formula = { workspace = true }
 ooxmlsdk-render = { workspace = true }

@@ -14,9 +14,7 @@ use crate::Result;
 use crate::sdk_code::codegen_ir::SchemaModuleDecl;
 use crate::sdk_code::part_codegen_ir::PartModuleDecl;
 use crate::sdk_code::parts::{gen_part_module_with_relationship_type_variants, gen_parts_mod};
-use crate::sdk_code::schemas::{
-  TypeContainmentGraph, gen_mce_process_content_mapping, gen_schema_from_ir_with_type_graph,
-};
+use crate::sdk_code::schemas::{TypeContainmentGraph, gen_schema_from_ir_with_type_graph};
 use crate::sdk_code::versioning::version_cfg_attrs;
 use crate::sdk_data::sdk_data_model::Namespace as SdkDataNamespace;
 use crate::utils::{escape_snake_case, escape_upper_camel_case};
@@ -296,7 +294,7 @@ pub fn gen_sdk_code<P: AsRef<Path>>(sdk_data_dir: P, out_dir: P) -> Result<()> {
     out_dir_path,
     include_known_namespace: true,
     include_uri_by_prefix: false,
-    include_minimum_version_by_uri: true,
+    version_schemas: Some(&loaded_schemas),
     include_default_namespace_style: false,
   })?;
 
@@ -306,25 +304,15 @@ pub fn gen_sdk_code<P: AsRef<Path>>(sdk_data_dir: P, out_dir: P) -> Result<()> {
 pub fn gen_derive_namespace_code<P: AsRef<Path>>(sdk_data_dir: P, out_dir: P) -> Result<()> {
   let loaded_schemas = read_schemas(&sdk_data_dir.as_ref().join("schemas"))?;
   let namespaces = read_namespaces(sdk_data_dir.as_ref().join("namespaces.json"))?;
-  let module_refs = loaded_schemas
-    .iter()
-    .map(|loaded| &loaded.ir)
-    .collect::<Vec<_>>();
-  let schema_graph = TypeContainmentGraph::from_modules(&module_refs);
   write_namespaces(NamespacesInput {
     sdk_data_namespaces: &namespaces,
     out_dir_path: out_dir.as_ref(),
     include_known_namespace: false,
     include_uri_by_prefix: true,
-    include_minimum_version_by_uri: false,
+    version_schemas: None,
     include_default_namespace_style: false,
   })?;
-  simple_type_mapping::write_simple_type_mapping(&loaded_schemas, out_dir.as_ref())?;
-  let mce_mapping = gen_mce_process_content_mapping(&module_refs, &schema_graph)?;
-  write_generated_module(
-    &out_dir.as_ref().join("mce_process_content_mapping.rs"),
-    mce_mapping,
-  )
+  simple_type_mapping::write_simple_type_mapping(&loaded_schemas, out_dir.as_ref())
 }
 
 fn read_schemas(sdk_data_schemas_dir_path: &Path) -> Result<Vec<LoadedSchema>> {
@@ -560,7 +548,7 @@ struct NamespacesInput<'a> {
   out_dir_path: &'a Path,
   include_known_namespace: bool,
   include_uri_by_prefix: bool,
-  include_minimum_version_by_uri: bool,
+  version_schemas: Option<&'a [LoadedSchema]>,
   include_default_namespace_style: bool,
 }
 
@@ -569,6 +557,79 @@ struct KnownNamespaceSpec<'a> {
   prefix: &'a str,
   uri: &'a str,
   version: &'a str,
+}
+
+// Most element versions come from their namespace. A few elements were
+// added later. Resolve shared names (e.g. w:start under w:lvl vs w:tcMar)
+// using the schema's direct child edges, before typed child dispatch.
+fn element_versions(schemas: &[LoadedSchema]) -> Result<TokenStream> {
+  use codegen_ir::{FieldWireDecl, MemberDecl, TypeKind};
+  use schemas::schema_qname_element_name as element;
+  use std::collections::{BTreeMap, BTreeSet};
+  fn name(qname: &str) -> Result<TokenStream> {
+    let (prefix, local) = element(qname)
+      .split_once(':')
+      .ok_or_else(|| format!("missing prefix in {qname}"))?;
+    let bytes = syn::LitByteStr::new(local.as_bytes(), proc_macro2::Span::call_site());
+    Ok(quote! {(#prefix,#bytes)})
+  }
+  let mut types = BTreeMap::<_, BTreeSet<_>>::new();
+  let mut parents = BTreeMap::<_, BTreeSet<_>>::new();
+  let mut versions = BTreeMap::new();
+  for ty in schemas.iter().flat_map(|s| &s.ir.types) {
+    let Some(qname) = ty
+      .xml_qname
+      .as_deref()
+      .filter(|_| ty.kind == TypeKind::ElementStruct)
+    else {
+      continue;
+    };
+    types.entry(element(qname)).or_default().insert(qname);
+    if let Some(version) = ty.support.element_version_override.as_deref() {
+      if Some(version) != ty.version.as_deref() {
+        return Err(format!("inconsistent element version for {qname}").into());
+      }
+      versions.insert(qname, version);
+    }
+    for member in &ty.members {
+      if let MemberDecl::Field(field) = member
+        && let FieldWireDecl::Child { qname: child } = &field.wire
+      {
+        parents.entry(child.as_str()).or_default().insert(qname);
+      }
+    }
+  }
+  let mut arms = Vec::new();
+  for (qname, version) in versions {
+    let key = name(qname)?;
+    let version: Ident = parse_str(version)?;
+    let value = quote! {Some(crate::sdk::FileFormatVersion::#version)};
+    if types[element(qname)].len() == 1 {
+      arms.push(quote! {#key=>#value,});
+      continue;
+    }
+    // An unreferenced type cannot identify an occurrence of a shared name.
+    for parent in parents.get(qname).into_iter().flatten() {
+      let p = name(parent)?;
+      if types[element(parent)].len() == 1 {
+        arms.push(quote! {#key if ancestor(0,#p)=>#value,});
+      } else {
+        for grandparent in parents.get(parent).into_iter().flatten() {
+          let gp = name(grandparent)?;
+          arms.push(quote! {#key if ancestor(0,#p)&&ancestor(1,#gp)=>#value,});
+        }
+      }
+    }
+  }
+  Ok(quote! {
+    #[cfg(feature="parts")]
+    pub(crate) fn element_version_override(prefix:&str,local:&[u8],ancestor:impl Fn(usize,(&str,&[u8]))->bool)->Option<crate::sdk::FileFormatVersion>{
+      match (prefix,local) {
+        #(#arms)*
+        _=>None,
+      }
+    }
+  })
 }
 
 fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
@@ -594,8 +655,7 @@ fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
 
   let mut prefix_to_uri_arms: Vec<syn::Arm> = vec![];
   let mut prefix_to_variant_arms: Vec<syn::Arm> = vec![];
-  let mut prefix_to_minimum_version_arms: Vec<syn::Arm> = vec![];
-  let mut uri_to_minimum_version_arms: Vec<syn::Arm> = vec![];
+  let mut versions = std::collections::BTreeMap::<_, Vec<_>>::new();
   let mut known_namespace_variants: Vec<TokenStream> = vec![];
   let mut seen_uris = HashSet::new();
   let mut seen_prefixes = HashSet::new();
@@ -620,18 +680,12 @@ fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
         #( #[sdk_alias(#aliases)] )*
         #variant_ident,
       });
-    }
-    if first_uri {
       let version = if namespace.version.is_empty() {
         "Office2007"
       } else {
         namespace.version
       };
-      let version_ident: Ident = parse_str(version)?;
-      let uri_bytes = syn::LitByteStr::new(uri.as_bytes(), proc_macro2::Span::call_site());
-      uri_to_minimum_version_arms.push(parse2(quote! {
-        #uri_bytes => Some(crate::sdk::FileFormatVersion::#version_ident),
-      })?);
+      versions.entry(version).or_default().push(variant_ident);
     }
 
     if seen_prefixes.insert(prefix) {
@@ -644,12 +698,6 @@ fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
         #( #attrs )*
         #prefix => Some(#variant_name),
       })?);
-      if !namespace.version.is_empty() {
-        let version = namespace.version;
-        prefix_to_minimum_version_arms.push(parse2(quote! {
-          #prefix => Some(#version),
-        })?);
-      }
     }
   }
 
@@ -661,22 +709,9 @@ fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
     if seen_uris.contains(alias) {
       return Err(format!("known namespace alias {alias} is also an exact namespace URI").into());
     }
-    let Some(namespace) = namespaces
-      .iter()
-      .find(|namespace| namespace.uri == canonical)
-    else {
+    if !seen_uris.contains(canonical) {
       return Err(format!("known namespace alias {alias} targets unknown URI {canonical}").into());
-    };
-    let version = if namespace.version.is_empty() {
-      "Office2007"
-    } else {
-      namespace.version
-    };
-    let version_ident: Ident = parse_str(version)?;
-    let alias_bytes = syn::LitByteStr::new(alias.as_bytes(), proc_macro2::Span::call_site());
-    uri_to_minimum_version_arms.push(parse2(quote! {
-      #alias_bytes => Some(crate::sdk::FileFormatVersion::#version_ident),
-    })?);
+    }
   }
 
   let uri_by_prefix_tokens = if input.include_uri_by_prefix {
@@ -695,26 +730,29 @@ fn write_namespaces(input: NamespacesInput<'_>) -> Result<()> {
         }
       }
 
-      pub(crate) fn minimum_version_by_prefix(prefix: &str) -> Option<&'static str> {
-        match prefix {
-          #( #prefix_to_minimum_version_arms )*
-          _ => None,
-        }
-      }
+
     }
   } else {
     quote! {}
   };
-  let minimum_version_by_uri_tokens = if input.include_minimum_version_by_uri {
+  let minimum_version_by_uri_tokens = if let Some(schemas) = input.version_schemas {
+    let overrides = element_versions(schemas)?;
+    let mut version_arms = Vec::new();
+    for (version, variants) in versions {
+      let version: Ident = parse_str(version)?;
+      version_arms.push(quote! {
+        #(XmlKnownNamespace::#variants)|* => crate::sdk::FileFormatVersion::#version,
+      });
+    }
     quote! {
-      #[cfg(feature = "mce")]
+      #overrides
+      #[cfg(feature = "parts")]
       pub(crate) fn minimum_version_by_uri(
         uri: &[u8],
       ) -> Option<crate::sdk::FileFormatVersion> {
-        match uri {
-          #( #uri_to_minimum_version_arms )*
-          _ => None,
-        }
+        Some(match XmlKnownNamespace::from_compatible_uri_bytes(uri)? {
+          #(#version_arms)*
+        })
       }
     }
   } else {

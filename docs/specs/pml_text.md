@@ -351,15 +351,15 @@ All attributes are optional.
 
 ### 5.3 `<a:t>` — text content
 
-The `<a:t>` element carries the raw text of the run. Use the
-`xml:space="preserve"` attribute when the text begins or ends with
-whitespace characters — without it, XML parsers are permitted to strip
-leading and trailing spaces.
+The `<a:t>` element carries the run's text as `xsd:string`. Keep spaces
+at run boundaries. In [PowerPoint text boxes](xml_space.md#powerpoint),
+adding or resetting `xml:space` made no visible difference to the tested
+slides.
 
 ```xml
 <a:r>
   <a:rPr lang="en-US" sz="1800" b="1"/>
-  <a:t xml:space="preserve"> Bold text with leading space.</a:t>
+  <a:t> Bold text with leading space.</a:t>
 </a:r>
 ```
 
@@ -566,9 +566,8 @@ Shape-level properties (font, size, colour) defined in `<p:spPr>` and
 3. **`a:rPr` precedes `a:t` inside `<a:r>`.** Placing `<a:t>` before
    `<a:rPr>` is out-of-sequence and may be rejected by strict validators.
 
-4. **`xml:space="preserve"` on `<a:t>`.** Without this attribute, XML
-   parsers normalise whitespace. Any run whose text starts or ends with a
-   space must carry the attribute.
+4. **Run boundaries.** Trimming each `a:t` independently can join words
+   across adjacent runs. Preserve the decoded text for layout.
 
 5. **`sz` is in hundredths of a point.** A 24 pt font is `sz="2400"`.
    This differs from WordprocessingML which uses half-points.

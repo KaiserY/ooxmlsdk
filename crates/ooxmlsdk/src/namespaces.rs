@@ -671,621 +671,252 @@ impl XmlKnownNamespace {
     }
   }
 }
-#[cfg(feature = "mce")]
-pub(crate) fn minimum_version_by_uri(uri: &[u8]) -> Option<crate::sdk::FileFormatVersion> {
-  match uri {
-    b"http://schemas.openxmlformats.org/drawingml/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2012/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2014/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/11/main" => {
+#[cfg(feature = "parts")]
+pub(crate) fn element_version_override(
+  prefix: &str,
+  local: &[u8],
+  ancestor: impl Fn(usize, (&str, &[u8])) -> bool,
+) -> Option<crate::sdk::FileFormatVersion> {
+  match (prefix, local) {
+    ("c", b"ext") if ancestor(0, ("c", b"extLst")) && ancestor(1, ("c", b"chart")) => {
       Some(crate::sdk::FileFormatVersion::Office2019)
     }
-    b"http://schemas.microsoft.com/office/drawing/2018/animation/model3d" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2018/animation" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/characteristics" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2020/classificationShape" => {
+    ("p", b"ext") if ancestor(0, ("p188", b"extLst")) && ancestor(1, ("p188", b"cm")) => {
       Some(crate::sdk::FileFormatVersion::Office2021)
     }
-    b"http://schemas.microsoft.com/office/drawing/2017/decorative" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2022/imageformula" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/ink" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2021/livefeed" => {
+    ("p", b"ext") if ancestor(0, ("p188", b"extLst")) && ancestor(1, ("p188", b"reply")) => {
       Some(crate::sdk::FileFormatVersion::Office2021)
     }
-    b"http://schemas.microsoft.com/office/drawing/2017/model3d" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2021/oembed" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2018/sketchyshapes" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2021/scriptlink" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/SVG/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/2006/activeX" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/bibliography" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/chart" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2007/8/2/chart" => {
+    ("p", b"contentPart") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"bdo") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"end") if ancestor(0, ("w", b"tblBorders")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/drawing/2012/chart" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2014/chart" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2014/chart/ac" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2017/03/chart" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/2006/customDocumentInformationPanel" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/chartDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/chartDrawing" => {
+    ("w", b"end") if ancestor(0, ("w", b"tcBorders")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/2020/mipLabelMetadata" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/compatibility" => {
+    ("w", b"start") if ancestor(0, ("w", b"tblBorders")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.openxmlformats.org/drawingml/2006/compatibility" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/package/2006/metadata/core-properties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2006/coverPageProps" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/comments/2020/reactions" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2012/chartStyle" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/2006/metadata/contentType" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2014/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://purl.org/dc/elements/1.1/" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://purl.org/dc/terms/" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.openxmlformats.org/drawingml/2006/diagram" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/diagram" => {
+    ("w", b"start") if ancestor(0, ("w", b"tcBorders")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/drawing/2016/11/diagram" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/12/diagram" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/customXml" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2008/diagram" => {
+    ("w", b"contentPart") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"dir") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"tblCaption") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"tblDescription") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("w", b"end") if ancestor(0, ("w", b"tblCellMar")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://www.w3.org/2003/04/emma" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://www.w3.org/2003/InkML" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2006/metadata/longProperties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/math" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2006/metadata/properties/metaAttributes" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/markup-compatibility/2006" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/office/2011/9/metroDictionary" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/ink/2010/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2006/01/customui" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2009/07/customui" => {
+    ("w", b"end") if ancestor(0, ("w", b"tcMar")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/2006/metadata/customXsn" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"urn:schemas-microsoft-com:office:office" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/drawing/2013/main/command" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/2019/extlst" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/presentationml/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2010/main" => {
+    ("w", b"start") if ancestor(0, ("w", b"tblCellMar")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/powerpoint/2012/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2015/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2017/10/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2017/3/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2018/4/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2018/8/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2019/12/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2020/02/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2021/06/main" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2022/03/main" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2022/08/main" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2023/02/main" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2012/roamingSettings" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/internal/2007/ofapi/packaging" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/2007/6/19/audiovideo" => {
+    ("w", b"start") if ancestor(0, ("w", b"tcMar")) => {
       Some(crate::sdk::FileFormatVersion::Office2010)
     }
-    b"http://schemas.microsoft.com/office/powerpoint/2013/main/command" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2019/9/main/command" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/powerpoint/2022/06/main/command" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.openxmlformats.org/package/2006/content-types" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/picture" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/picture" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/projectml/2012/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"urn:schemas-microsoft-com:office:powerpoint" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/relationships" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/schemaLibrary/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2010/slicer" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/tasks/2019/documenttasks" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/thememl/2012/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2012/timeslicer" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"urn:schemas-microsoft-com:vml" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/visio/2012/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/wordprocessingml/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"urn:schemas-microsoft-com:office:word" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/word/2010/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2012/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/word/2018/wordml/cex" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/word/2016/wordml/cid" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/word/2018/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/word/2023/wordml/word16du" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/word/2020/wordml/sdtdatahash" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/word/2024/wordml/sdtformatlock" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/word/2015/wordml/symex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/webextensions/webextension/2010/11" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/webextensions/taskpanes/2010/11" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/word/2006/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/word/2020/oembed" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2012/wordprocessingDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingShape" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.openxmlformats.org/spreadsheetml/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2011/1/ac" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2010/11/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2010/11/ac" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2014/11/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2015/02/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2018/08/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/excel/2010/spreadsheetDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2022/featurepropertybag" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/01/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2023/externalCodeService" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2025/externalCodeService2" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2023/msForms" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2024/pivotAutoRefresh" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2023/pivot2023Calculation" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2024/pivotDynamicArrays" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2025/pivotDataSource" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2017/richdata2" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2020/richdatawebimage" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2020/richvaluerefresh" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2020/threadedcomments2" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2024/workbookCompatibilityVersion" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://www.w3.org/XML/1998/namespace" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/excel/2006/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2019/namedsheetviews" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/pivotdefaultlayout" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2022/pivotRichData" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2014/revision" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/revision10" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2017/revision16" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2015/revision2" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/revision3" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/revision5" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/revision6" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2016/revision9" => {
-      Some(crate::sdk::FileFormatVersion::Office2019)
-    }
-    b"http://www.w3.org/2001/XMLSchema" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"urn:schemas-microsoft-com:office:excel" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/spreadsheetml/2023/dataSourceVersioning" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2021/extlinks2021" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2019/extlinksprops" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2020/pivotNov2020" => {
-      Some(crate::sdk::FileFormatVersion::Office2021)
-    }
-    b"http://schemas.microsoft.com/office/spreadsheetml/2022/pivotVersionInfo" => {
-      Some(crate::sdk::FileFormatVersion::Microsoft365)
-    }
-    b"http://www.w3.org/2001/XMLSchema-instance" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://schemas.microsoft.com/office/word/2007/5/30/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2008/9/12/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2009/2/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/11/wordml" => {
-      Some(crate::sdk::FileFormatVersion::Office2013)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2015/9/8/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2015/10/21/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/9/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/10/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/11/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/12/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/13/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/drawing/2016/5/14/chartex" => {
-      Some(crate::sdk::FileFormatVersion::Office2016)
-    }
-    b"http://schemas.microsoft.com/office/word/2010/wordprocessingInk" => {
-      Some(crate::sdk::FileFormatVersion::Office2010)
-    }
-    b"http://schemas.haansoft.com/office/spreadsheet/8.0" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/wordprocessingml/2006/3/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/wordprocessingml/2006/5/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/wordprocessingml/2006/6/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/spreadsheetml/2006/5/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/spreadsheetml/2006/7/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/presentationml/2006/3/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://schemas.openxmlformats.org/drawingml/2006/3/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/chart" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/chartDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/diagram" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/main" => Some(crate::sdk::FileFormatVersion::Office2007),
-    b"http://purl.oclc.org/ooxml/drawingml/picture" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/bibliography" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/customProperties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/customXml" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/extendedProperties" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/math" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/relationships" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/presentationml/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/schemaLibrary/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/spreadsheetml/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/wordprocessingml/main" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/lockedCanvas" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/drawingml/compatibility" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
-    b"http://purl.oclc.org/ooxml/officeDocument/relationships/customXml" => {
-      Some(crate::sdk::FileFormatVersion::Office2007)
-    }
+    ("x", b"end") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"start") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"commentPr") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"controlPr") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"anchor") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"objectPr") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("xdr", b"contentPart") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"from") => Some(crate::sdk::FileFormatVersion::Office2010),
+    ("x", b"to") => Some(crate::sdk::FileFormatVersion::Office2010),
     _ => None,
   }
+}
+#[cfg(feature = "parts")]
+pub(crate) fn minimum_version_by_uri(uri: &[u8]) -> Option<crate::sdk::FileFormatVersion> {
+  Some(match XmlKnownNamespace::from_compatible_uri_bytes(uri)? {
+    XmlKnownNamespace::Aif
+    | XmlKnownNamespace::Aoe
+    | XmlKnownNamespace::Asl
+    | XmlKnownNamespace::Cr
+    | XmlKnownNamespace::P216
+    | XmlKnownNamespace::P223
+    | XmlKnownNamespace::P228
+    | XmlKnownNamespace::P232
+    | XmlKnownNamespace::Pc2
+    | XmlKnownNamespace::Pc226
+    | XmlKnownNamespace::W16du
+    | XmlKnownNamespace::W16sdtfl
+    | XmlKnownNamespace::Woe
+    | XmlKnownNamespace::Xfpb
+    | XmlKnownNamespace::Xlecs
+    | XmlKnownNamespace::Xlecs2
+    | XmlKnownNamespace::Xlmsforms
+    | XmlKnownNamespace::Xlpar
+    | XmlKnownNamespace::Xlpcalc
+    | XmlKnownNamespace::Xlpda
+    | XmlKnownNamespace::Xlpds
+    | XmlKnownNamespace::Xlrvrel
+    | XmlKnownNamespace::Xlwcv
+    | XmlKnownNamespace::Xprd
+    | XmlKnownNamespace::Xxdsv
+    | XmlKnownNamespace::Xxl21
+    | XmlKnownNamespace::Xxpvi => crate::sdk::FileFormatVersion::Microsoft365,
+    XmlKnownNamespace::A
+    | XmlKnownNamespace::Ac
+    | XmlKnownNamespace::Ap
+    | XmlKnownNamespace::Ax
+    | XmlKnownNamespace::B
+    | XmlKnownNamespace::C
+    | XmlKnownNamespace::Cdip
+    | XmlKnownNamespace::Cdr
+    | XmlKnownNamespace::Comp
+    | XmlKnownNamespace::Cp
+    | XmlKnownNamespace::Cppr
+    | XmlKnownNamespace::Ct
+    | XmlKnownNamespace::Dc
+    | XmlKnownNamespace::Dcterms
+    | XmlKnownNamespace::Dgm
+    | XmlKnownNamespace::Ds
+    | XmlKnownNamespace::Emma
+    | XmlKnownNamespace::Inkml
+    | XmlKnownNamespace::Lc
+    | XmlKnownNamespace::Lp
+    | XmlKnownNamespace::M
+    | XmlKnownNamespace::Ma
+    | XmlKnownNamespace::Mc
+    | XmlKnownNamespace::Msink
+    | XmlKnownNamespace::Mso
+    | XmlKnownNamespace::Ntns
+    | XmlKnownNamespace::O
+    | XmlKnownNamespace::Op
+    | XmlKnownNamespace::P
+    | XmlKnownNamespace::Packaging
+    | XmlKnownNamespace::Pct
+    | XmlKnownNamespace::Pic
+    | XmlKnownNamespace::Pvml
+    | XmlKnownNamespace::R
+    | XmlKnownNamespace::Sl
+    | XmlKnownNamespace::V
+    | XmlKnownNamespace::Visio
+    | XmlKnownNamespace::Vt
+    | XmlKnownNamespace::W
+    | XmlKnownNamespace::W10
+    | XmlKnownNamespace::Wne
+    | XmlKnownNamespace::Wp
+    | XmlKnownNamespace::X
+    | XmlKnownNamespace::Xdr
+    | XmlKnownNamespace::Xml
+    | XmlKnownNamespace::Xne
+    | XmlKnownNamespace::Xsd
+    | XmlKnownNamespace::Xvml
+    | XmlKnownNamespace::Xsi
+    | XmlKnownNamespace::Ve
+    | XmlKnownNamespace::Hs => crate::sdk::FileFormatVersion::Office2007,
+    XmlKnownNamespace::A14
+    | XmlKnownNamespace::C14
+    | XmlKnownNamespace::Cdr14
+    | XmlKnownNamespace::Com14
+    | XmlKnownNamespace::Dgm14
+    | XmlKnownNamespace::Dsp
+    | XmlKnownNamespace::Mso14
+    | XmlKnownNamespace::P14
+    | XmlKnownNamespace::Pav
+    | XmlKnownNamespace::Pic14
+    | XmlKnownNamespace::Sle
+    | XmlKnownNamespace::W14
+    | XmlKnownNamespace::Wp14
+    | XmlKnownNamespace::Wpc
+    | XmlKnownNamespace::Wpg
+    | XmlKnownNamespace::Wps
+    | XmlKnownNamespace::X14
+    | XmlKnownNamespace::X14ac
+    | XmlKnownNamespace::Xdr14
+    | XmlKnownNamespace::W14Preview2007
+    | XmlKnownNamespace::W14Preview2008
+    | XmlKnownNamespace::W14Preview
+    | XmlKnownNamespace::Wpi => crate::sdk::FileFormatVersion::Office2010,
+    XmlKnownNamespace::A15
+    | XmlKnownNamespace::C15
+    | XmlKnownNamespace::Cs
+    | XmlKnownNamespace::Md
+    | XmlKnownNamespace::P15
+    | XmlKnownNamespace::PRoam
+    | XmlKnownNamespace::Pj15
+    | XmlKnownNamespace::Thm15
+    | XmlKnownNamespace::Tsle
+    | XmlKnownNamespace::W15
+    | XmlKnownNamespace::We
+    | XmlKnownNamespace::Wetp
+    | XmlKnownNamespace::Wp15
+    | XmlKnownNamespace::X12ac
+    | XmlKnownNamespace::X15
+    | XmlKnownNamespace::X15ac
+    | XmlKnownNamespace::W15Preview => crate::sdk::FileFormatVersion::Office2013,
+    XmlKnownNamespace::A16
+    | XmlKnownNamespace::C16
+    | XmlKnownNamespace::C16ac
+    | XmlKnownNamespace::Cx
+    | XmlKnownNamespace::Oac
+    | XmlKnownNamespace::P16
+    | XmlKnownNamespace::Pc
+    | XmlKnownNamespace::W16se
+    | XmlKnownNamespace::X16
+    | XmlKnownNamespace::X16r2
+    | XmlKnownNamespace::Xr
+    | XmlKnownNamespace::Cx1
+    | XmlKnownNamespace::Cx2
+    | XmlKnownNamespace::Cx3
+    | XmlKnownNamespace::Cx4
+    | XmlKnownNamespace::Cx5
+    | XmlKnownNamespace::Cx6
+    | XmlKnownNamespace::Cx7
+    | XmlKnownNamespace::Cx8 => crate::sdk::FileFormatVersion::Office2016,
+    XmlKnownNamespace::A1611
+    | XmlKnownNamespace::A3danim
+    | XmlKnownNamespace::Aanim
+    | XmlKnownNamespace::Adec
+    | XmlKnownNamespace::Ahyp
+    | XmlKnownNamespace::Aink
+    | XmlKnownNamespace::Am3d
+    | XmlKnownNamespace::Asvg
+    | XmlKnownNamespace::C16r3
+    | XmlKnownNamespace::Dgm1611
+    | XmlKnownNamespace::Dgm1612
+    | XmlKnownNamespace::P1710
+    | XmlKnownNamespace::P173
+    | XmlKnownNamespace::P184
+    | XmlKnownNamespace::W16cid
+    | XmlKnownNamespace::Xcalcf
+    | XmlKnownNamespace::Xda
+    | XmlKnownNamespace::XlPr
+    | XmlKnownNamespace::Xlrd
+    | XmlKnownNamespace::Xlrd2
+    | XmlKnownNamespace::Xltc
+    | XmlKnownNamespace::Xpdl
+    | XmlKnownNamespace::Xr10
+    | XmlKnownNamespace::Xr16
+    | XmlKnownNamespace::Xr2
+    | XmlKnownNamespace::Xr3
+    | XmlKnownNamespace::Xr5
+    | XmlKnownNamespace::Xr6
+    | XmlKnownNamespace::Xr9 => crate::sdk::FileFormatVersion::Office2019,
+    XmlKnownNamespace::Aclsh
+    | XmlKnownNamespace::Alf
+    | XmlKnownNamespace::Ask
+    | XmlKnownNamespace::Clbl
+    | XmlKnownNamespace::Oel
+    | XmlKnownNamespace::P188
+    | XmlKnownNamespace::P1912
+    | XmlKnownNamespace::P202
+    | XmlKnownNamespace::T
+    | XmlKnownNamespace::W16cex
+    | XmlKnownNamespace::W16cur
+    | XmlKnownNamespace::W16sdtdh
+    | XmlKnownNamespace::X16r3
+    | XmlKnownNamespace::Xlrdwi
+    | XmlKnownNamespace::Xlrvr
+    | XmlKnownNamespace::Xltc2
+    | XmlKnownNamespace::Xnsv
+    | XmlKnownNamespace::Xxlnp
+    | XmlKnownNamespace::Xxpim
+    | XmlKnownNamespace::W16 => crate::sdk::FileFormatVersion::Office2021,
+  })
 }

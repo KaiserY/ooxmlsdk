@@ -84,6 +84,12 @@ impl Markup {
           if end == 1 || end == bytes.len() {
             return Err(SdkError::XmlError("missing element name"));
           }
+          if bytes[end] == b'>' {
+            return Ok(Some((end + 1, Kind::Start(end, false))));
+          }
+          if bytes[end] == b'/' && bytes.get(end + 1) == Some(&b'>') {
+            return Ok(Some((end + 2, Kind::Start(end, true))));
+          }
           self.name_end = end;
           self.pos = end;
         }
@@ -167,6 +173,22 @@ impl<'a> Scanner<'a> {
     let bytes = self.rest.as_bytes();
     if bytes.is_empty() {
       return Ok(Token::EOF);
+    }
+    // The opening tag already supplies the length of the expected close.
+    // Fall back to full scanning for whitespace or mismatches.
+    if bytes.starts_with(b"</")
+      && let Some(&name) = self.open.last()
+    {
+      let end = name.len() + 2;
+      if bytes.get(end) == Some(&b'>') && &bytes[2..end] == name.as_bytes() {
+        let (raw, rest) = self.rest.split_at(end + 1);
+        self.open.pop();
+        self.rest = rest;
+        return Ok(Token {
+          kind: Kind::End,
+          raw,
+        });
+      }
     }
     let (len, kind) = if bytes[0] == b'<' {
       Markup::default()

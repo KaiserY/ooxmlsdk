@@ -273,7 +273,7 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
     ) -> Result<crate::sdk::PartRootCache, crate::common::SdkError> {
       let root_elements = crate::sdk::PartRootCache::with_len(storage.parts().len());
       if matches!(
-        open_settings.root_element_open_mode(),
+        open_settings.open_mode,
         crate::common::PackageOpenMode::Eager
       ) {
         for index in 0..storage.parts().len() {
@@ -295,7 +295,10 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
       P: crate::sdk::SdkPackage,
     {
       validate_missing_internal_relationships(package)?;
+      load_part_roots(package)
+    }
 
+    pub(crate) fn load_part_roots<P: crate::sdk::SdkPackage>(package:&P) -> Result<(),crate::common::SdkError> {
       let part_count = crate::sdk::SdkPackage::storage(package).parts().len();
       for index in 0..part_count {
         let part_slot = crate::common::PartSlot::from_index(index);
@@ -384,6 +387,7 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
     {
       use std::io::Write as _;
 
+      crate::sdk::prepare_part_roots_for_save(package)?;
       let mut zip = zip::ZipWriter::new(writer);
       let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)

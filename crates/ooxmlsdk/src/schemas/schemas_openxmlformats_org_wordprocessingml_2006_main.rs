@@ -2814,7 +2814,7 @@ pub struct CustomXmlPlaceholder {
 }
 /// Defines the TableCaption Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:tblCaption")]
+#[sdk(qname = "w:tblCaption")]
 pub struct TableCaption {
   /// String Value
   #[sdk(attr(qname = "w:val"))]
@@ -2822,7 +2822,7 @@ pub struct TableCaption {
 }
 /// Defines the TableDescription Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:tblDescription")]
+#[sdk(qname = "w:tblDescription")]
 pub struct TableDescription {
   /// String Value
   #[sdk(attr(qname = "w:val"))]
@@ -5970,7 +5970,7 @@ pub struct BarBorder {
 }
 /// Defines the StartBorder Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:start")]
+#[sdk(qname = "w:start")]
 pub struct StartBorder {
   /// Border Style
   #[sdk(attr(qname = "w:val"))]
@@ -6015,7 +6015,7 @@ pub struct StartBorder {
 }
 /// Defines the EndBorder Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:end")]
+#[sdk(qname = "w:end")]
 pub struct EndBorder {
   /// Border Style
   #[sdk(attr(qname = "w:val"))]
@@ -7556,7 +7556,7 @@ pub struct MoveToRun {
 }
 /// Defines the ContentPart Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:contentPart")]
+#[sdk(qname = "w:contentPart")]
 pub struct ContentPart {
   /// id
   #[sdk(attr(qname = "r:id"))]
@@ -8806,7 +8806,7 @@ pub struct Hyperlink {
 }
 /// Defines the BidirectionalOverride Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:bdo")]
+#[sdk(qname = "w:bdo")]
 pub struct BidirectionalOverride {
   /// val
   #[sdk(attr(qname = "w:val"))]
@@ -8903,7 +8903,7 @@ pub struct BidirectionalOverride {
 }
 /// Defines the BidirectionalEmbedding Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:dir")]
+#[sdk(qname = "w:dir")]
 pub struct BidirectionalEmbedding {
   /// val
   #[sdk(attr(qname = "w:val"))]
@@ -9214,7 +9214,7 @@ pub struct TopMargin {
 }
 /// Defines the StartMargin Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:start")]
+#[sdk(qname = "w:start")]
 pub struct StartMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]
@@ -9246,7 +9246,7 @@ pub struct BottomMargin {
 }
 /// Defines the EndMargin Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(version = office2010, qname = "w:end")]
+#[sdk(qname = "w:end")]
 pub struct EndMargin {
   /// Table Width Value
   #[sdk(attr(qname = "w:w"))]

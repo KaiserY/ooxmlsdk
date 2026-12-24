@@ -133,32 +133,6 @@ fn attribute_qname_dispatch_tokens(
   }
 }
 
-fn choice_child_read_tokens(
-  choice_ty: &Type,
-  variant: &Ident,
-  ty: Option<&Type>,
-  boxed: bool,
-  xml_reader: proc_macro2::TokenStream,
-) -> proc_macro2::TokenStream {
-  let value_tokens = if let Some(child_ty) = ty {
-    quote! {
-      <#child_ty as crate::sdk::SdkType>::read_inner(#xml_reader, e, next_empty)?
-    }
-  } else {
-    quote! {
-      crate::sdk::SdkType::read_inner(#xml_reader, e, next_empty)?
-    }
-  };
-  let value_tokens = if boxed {
-    quote! { std::boxed::Box::new(#value_tokens) }
-  } else {
-    value_tokens
-  };
-  quote! {
-    #choice_ty::#variant(#value_tokens)
-  }
-}
-
 fn static_xmlns_attr_tokens(prefix: Option<&str>, uri: &str) -> proc_macro2::TokenStream {
   let mut attr = Vec::with_capacity(uri.len() + prefix.map_or(9, |prefix| prefix.len() + 10));
   attr.extend_from_slice(b" xmlns");
@@ -237,143 +211,6 @@ fn wml_table_stack_kind(ident: &Ident, schema_qname: &str) -> Option<WmlTableSta
   }
 }
 
-fn wml_table_stack_frame_enum_tokens(kind: Option<WmlTableStackKind>) -> proc_macro2::TokenStream {
-  if kind == Some(WmlTableStackKind::Table) {
-    quote! {
-      pub(crate) enum __OoxmlsdkWmlTableStackFrame {
-        Table {
-          value: Table,
-        },
-        Row(TableRow),
-        Cell(TableCell),
-      }
-      pub(crate) enum __OoxmlsdkWmlTableWriteFrame<'a> {
-        Table(std::slice::Iter<'a, TableChoice2>),
-        Row(std::slice::Iter<'a, TableRowChoice>),
-        Cell(std::slice::Iter<'a, TableCellChoice>),
-      }
-    }
-  } else {
-    quote! {}
-  }
-}
-
-fn wml_table_stack_read_table_value_tokens() -> proc_macro2::TokenStream {
-  quote! {
-    {
-      let mut parsed_child = Table::default();
-      let mut __ooxmlsdk_stack = Vec::<__OoxmlsdkWmlTableStackFrame>::new();
-      if !parsed_child.__ooxmlsdk_read_inner_stack_start(
-        xml_reader,
-        e,
-        next_empty,
-      )? {
-        __ooxmlsdk_stack.push(__OoxmlsdkWmlTableStackFrame::Table {
-          value: parsed_child,
-        });
-        let mut __ooxmlsdk_completed_root = None;
-        while !__ooxmlsdk_stack.is_empty() {
-          let __ooxmlsdk_next_frame = {
-            let __ooxmlsdk_frame = __ooxmlsdk_stack
-              .last_mut()
-              .expect("WML table read frame");
-            match __ooxmlsdk_frame {
-              __OoxmlsdkWmlTableStackFrame::Table {
-                value,
-              } => value.__ooxmlsdk_read_inner_stack_next(xml_reader)?,
-              __OoxmlsdkWmlTableStackFrame::Row(value) => {
-                value.__ooxmlsdk_read_inner_stack_next(xml_reader)?
-              }
-              __OoxmlsdkWmlTableStackFrame::Cell(value) => {
-                value.__ooxmlsdk_read_inner_stack_next(xml_reader)?
-              }
-            }
-          };
-          if let Some(__ooxmlsdk_child_frame) = __ooxmlsdk_next_frame {
-            __ooxmlsdk_stack.push(__ooxmlsdk_child_frame);
-            continue;
-          }
-          let __ooxmlsdk_frame = __ooxmlsdk_stack
-            .pop()
-            .expect("WML table read frame");
-          match __ooxmlsdk_frame {
-            __OoxmlsdkWmlTableStackFrame::Table { value } => {
-              if let Some(__ooxmlsdk_parent_frame) = __ooxmlsdk_stack.last_mut() {
-                match __ooxmlsdk_parent_frame {
-                  __OoxmlsdkWmlTableStackFrame::Cell(parent) => {
-                    parent
-                      .table_cell_choice
-                      .push(TableCellChoice::Table(std::boxed::Box::new(value)));
-                  }
-                  _ => {
-                    return Err(crate::common::SdkError::CommonError(
-                      "invalid WML table stack parent for table".to_string(),
-                    ));
-                  }
-                }
-              } else {
-                __ooxmlsdk_completed_root = Some(value);
-                break;
-              }
-            }
-            __OoxmlsdkWmlTableStackFrame::Row(value) => {
-              if let Some(__ooxmlsdk_parent_frame) = __ooxmlsdk_stack.last_mut() {
-                match __ooxmlsdk_parent_frame {
-                  __OoxmlsdkWmlTableStackFrame::Table {
-                    value: parent,
-                  } => {
-                    parent
-                      .table_choice2
-                      .push(TableChoice2::TableRow(std::boxed::Box::new(value)));
-                  }
-                  _ => {
-                    return Err(crate::common::SdkError::CommonError(
-                      "invalid WML table stack parent for row".to_string(),
-                    ));
-                  }
-                }
-              } else {
-                return Err(crate::common::SdkError::CommonError(
-                  "WML table stack row completed without parent".to_string(),
-                ));
-              }
-            }
-            __OoxmlsdkWmlTableStackFrame::Cell(value) => {
-              if let Some(__ooxmlsdk_parent_frame) = __ooxmlsdk_stack.last_mut() {
-                match __ooxmlsdk_parent_frame {
-                  __OoxmlsdkWmlTableStackFrame::Row(parent) => {
-                    parent
-                      .table_row_choice
-                      .push(TableRowChoice::TableCell(std::boxed::Box::new(value)));
-                  }
-                  _ => {
-                    return Err(crate::common::SdkError::CommonError(
-                      "invalid WML table stack parent for cell".to_string(),
-                    ));
-                  }
-                }
-              } else {
-                return Err(crate::common::SdkError::CommonError(
-                  "WML table stack cell completed without parent".to_string(),
-                ));
-              }
-            }
-          }
-        }
-        parsed_child = match __ooxmlsdk_completed_root {
-          Some(value) => value,
-          None => {
-            return Err(crate::common::SdkError::CommonError(
-              "WML table stack completed without root table".to_string(),
-            ));
-          }
-        };
-      }
-      parsed_child
-    }
-  }
-}
-
 fn qname_match_key(qname: &str) -> String {
   let QNameInfo {
     tag_prefix,
@@ -384,19 +221,6 @@ fn qname_match_key(qname: &str) -> String {
   } else {
     format!("{tag_prefix}:{local_name}")
   }
-}
-
-fn qname_match_targets(qnames: &[String]) -> Vec<proc_macro2::TokenStream> {
-  let mut seen = std::collections::HashSet::new();
-  let mut targets = Vec::new();
-  for qname in qnames {
-    let QNameInfo { local_name, .. } = parse_qname_info(qname);
-    if seen.insert(local_name.clone()) {
-      let local_name_lit = LitByteStr::new(local_name.as_bytes(), Span::call_site());
-      targets.push(quote! { #local_name_lit });
-    }
-  }
-  targets
 }
 
 #[derive(Clone)]
@@ -667,7 +491,6 @@ fn build_grouped_choice_match_tokens(
 }
 
 fn write_typed_child_tokens(
-  child_ty: &syn::Type,
   value: proc_macro2::TokenStream,
   qname: &str,
   parent_tag_prefix: &str,
@@ -677,8 +500,28 @@ fn write_typed_child_tokens(
     child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
   let start = tag_literal(qname, "<", "", child_no_prefix);
   let end = tag_literal(qname, "</", ">", child_no_prefix);
-  quote! {
-    crate::sdk::write_child::<#child_ty, #child_no_prefix>(writer, #value, #start, #end)?;
+  quote! { crate::sdk::write_child::<_, #child_no_prefix>(writer,#value,#start,#end)?; }
+}
+
+fn write_child_field(
+  field: &Ident,
+  ty: &Type,
+  qname: &str,
+  prefix: &str,
+  no_prefix: bool,
+) -> proc_macro2::TokenStream {
+  if is_option_type(ty) || contains_vec_type(ty) {
+    let child_no_prefix = child_uses_parent_default_namespace(qname, prefix, no_prefix);
+    let start = tag_literal(qname, "<", "", child_no_prefix);
+    let end = tag_literal(qname, "</", ">", child_no_prefix);
+    let write = if is_option_type(ty) {
+      quote! {write_optional_child}
+    } else {
+      quote! {write_children}
+    };
+    quote! { crate::sdk::#write::<_,#child_no_prefix>(writer,&self.#field,#start,#end)?; }
+  } else {
+    write_typed_child_tokens(quote! { &self.#field }, qname, prefix, no_prefix)
   }
 }
 
@@ -729,183 +572,7 @@ fn build_choice_write_tokens(
   parent_tag_prefix: &str,
   parent_no_prefix: bool,
 ) -> syn::Result<proc_macro2::TokenStream> {
-  let mut arms = Vec::new();
-  for item in items {
-    match item {
-      SdkTypeChoiceItem::Child {
-        variant, ty, qname, ..
-      } => {
-        let _ = ty;
-        let child_no_prefix =
-          child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let start_tag_open = write_start_tag_open_tokens(qname, child_no_prefix);
-        let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-        let write_inner_call = if quote! { #choice_ty }.to_string() == "TableCellChoice"
-          && variant == "Table"
-          && qname == "w:tbl"
-        {
-          quote! { value.__ooxmlsdk_write_inner_stack(writer)? }
-        } else if child_no_prefix {
-          quote! { crate::sdk::SdkType::write_inner_no_prefix(value, writer)? }
-        } else {
-          quote! { crate::sdk::SdkType::write_inner(value, writer)? }
-        };
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            #start_tag_open
-            if !#write_inner_call {
-              #end_tag
-            }
-          }
-        });
-      }
-      SdkTypeChoiceItem::EmptyChild { variant, qname } => {
-        let child_no_prefix =
-          child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let empty_tag = write_empty_tag_tokens(qname, child_no_prefix);
-        arms.push(quote! {
-          #choice_ty::#variant => {
-            #empty_tag
-          }
-        });
-      }
-      SdkTypeChoiceItem::TextChild {
-        variant,
-        ty,
-        is_enum,
-        qname,
-      } => {
-        let child_no_prefix =
-          child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let start_tag = write_start_tag_tokens(qname, child_no_prefix);
-        let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-        let content = if *is_enum {
-          quote! {
-            writer.write_all(crate::sdk::SdkEnum::as_xml_bytes(value))?;
-          }
-        } else if let Some(payload_ty) = ty.clone().or_else(|| {
-          mapped_simple_type_name(None, qname, false)
-            .and_then(|mapped_type| syn::parse_str::<Type>(mapped_type).ok())
-        }) {
-          write_text_value_content_tokens(quote! { value }, &payload_ty, qname)
-        } else {
-          missing_static_value_mapping_tokens()
-        };
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            #start_tag
-            #content
-            #end_tag
-          }
-        });
-      }
-      SdkTypeChoiceItem::AnyChild { variant, qname } => {
-        let child_no_prefix =
-          child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let start_tag = write_start_tag_tokens(qname, child_no_prefix);
-        let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            #start_tag
-            for value in value {
-              writer.write_all(value.as_bytes())?;
-            }
-            #end_tag
-          }
-        });
-      }
-      SdkTypeChoiceItem::Sequence { variant, children } => {
-        if children.len() == 1 {
-          let child = &children[0];
-          let qname = &child.qname;
-          let payload_ty = child.ty.as_ref().map(unwrap_option_vec_type);
-          let value_expr = quote! { value };
-          let write_tokens = match child.kind {
-            SdkTypeChoiceSequenceChildKind::Child => {
-              let child_ty = payload_ty
-                .as_ref()
-                .and_then(box_inner_type)
-                .unwrap_or_else(|| {
-                  payload_ty
-                    .clone()
-                    .unwrap_or_else(|| syn::parse_quote! { _ })
-                });
-              write_typed_child_tokens(
-                &child_ty,
-                value_expr,
-                qname,
-                parent_tag_prefix,
-                parent_no_prefix,
-              )
-            }
-            SdkTypeChoiceSequenceChildKind::TextChild => {
-              let payload_ty = payload_ty.unwrap_or_else(|| syn::parse_quote! { _ });
-              let child_ty = box_inner_type(&payload_ty).unwrap_or(payload_ty);
-              let child_no_prefix =
-                child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-              let start_tag = write_start_tag_tokens(qname, child_no_prefix);
-              let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-              let content = write_text_value_content_tokens(value_expr, &child_ty, qname);
-              quote! {
-                #start_tag
-                #content
-                #end_tag
-              }
-            }
-            SdkTypeChoiceSequenceChildKind::AnyChild => build_any_child_write_tokens_for_value(
-              value_expr,
-              qname,
-              parent_tag_prefix,
-              parent_no_prefix,
-              false,
-              false,
-            ),
-            SdkTypeChoiceSequenceChildKind::EmptyChild => {
-              let child_no_prefix =
-                child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-              write_empty_tag_tokens(qname, child_no_prefix)
-            }
-          };
-          arms.push(quote! {
-            #choice_ty::#variant(value) => {
-              #write_tokens
-            }
-          });
-        } else {
-          let write_inner_call = if parent_no_prefix {
-            quote! { crate::sdk::SdkType::write_inner_no_prefix(value, writer)? }
-          } else {
-            quote! { crate::sdk::SdkType::write_inner(value, writer)? }
-          };
-          arms.push(quote! {
-            #choice_ty::#variant(value) => {
-              let _ = #write_inner_call;
-            }
-          });
-        }
-      }
-      SdkTypeChoiceItem::Any { variant, .. } => {
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            writer.write_all(value.as_ref())?;
-          }
-        });
-      }
-      SdkTypeChoiceItem::Text { variant } => {
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            crate::common::write_escaped_content_str(writer, value.as_ref())?;
-          }
-        });
-      }
-    }
-  }
-
-  let write_one = quote! {
-    match choice {
-      #( #arms )*
-    }
-  };
+  let write_one = choice_write_match(None, choice_ty, items, parent_tag_prefix, parent_no_prefix)?;
   if repeated {
     Ok(quote! {
       for choice in &self.#field_ident {
@@ -926,8 +593,8 @@ fn build_choice_write_tokens(
   }
 }
 
-fn build_wml_table_stack_choice_next_tokens(
-  kind: WmlTableStackKind,
+fn choice_write_match(
+  kind: Option<WmlTableStackKind>,
   choice_ty: &Type,
   items: &[SdkTypeChoiceItem],
   parent_tag_prefix: &str,
@@ -936,25 +603,26 @@ fn build_wml_table_stack_choice_next_tokens(
   let mut arms = Vec::new();
   for item in items {
     match item {
-      SdkTypeChoiceItem::Child {
-        variant, ty, qname, ..
-      } => {
-        let recursive_frame =
-          if kind == WmlTableStackKind::Table && variant == "TableRow" && qname == "w:tr" {
-            Some(quote! {
-              __OoxmlsdkWmlTableWriteFrame::Row(value.as_ref().table_row_choice.iter())
-            })
-          } else if kind == WmlTableStackKind::Row && variant == "TableCell" && qname == "w:tc" {
-            Some(quote! {
-              __OoxmlsdkWmlTableWriteFrame::Cell(value.as_ref().table_cell_choice.iter())
-            })
-          } else if kind == WmlTableStackKind::Cell && variant == "Table" && qname == "w:tbl" {
-            Some(quote! {
-              __OoxmlsdkWmlTableWriteFrame::Table(value.as_ref().table_choice2.iter())
-            })
-          } else {
-            None
-          };
+      SdkTypeChoiceItem::Child { variant, qname, .. } => {
+        let recursive_frame = if kind == Some(WmlTableStackKind::Table)
+          && variant == "TableRow"
+          && qname == "w:tr"
+        {
+          Some(quote! {
+            crate::common::TableWriteFrame::Row(value.as_ref().table_row_choice.iter())
+          })
+        } else if kind == Some(WmlTableStackKind::Row) && variant == "TableCell" && qname == "w:tc"
+        {
+          Some(quote! {
+            crate::common::TableWriteFrame::Cell(value.as_ref().table_cell_choice.iter())
+          })
+        } else if kind == Some(WmlTableStackKind::Cell) && variant == "Table" && qname == "w:tbl" {
+          Some(quote! {
+            crate::common::TableWriteFrame::Table(value.as_ref().table_choice2.iter())
+          })
+        } else {
+          None
+        };
         if let Some(frame) = recursive_frame {
           let child_no_prefix =
             child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
@@ -962,30 +630,15 @@ fn build_wml_table_stack_choice_next_tokens(
           arms.push(quote! {
             #choice_ty::#variant(value) => {
               #start_tag_open
-              value.__ooxmlsdk_write_inner_stack_start(writer)?;
+              value.table_write_start(writer)?;
               return Ok(Some(#frame));
             }
           });
           continue;
         }
-        let _ = ty;
-        let child_no_prefix =
-          child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let start_tag_open = write_start_tag_open_tokens(qname, child_no_prefix);
-        let end_tag = write_end_tag_tokens(qname, child_no_prefix);
-        let write_inner_call = if child_no_prefix {
-          quote! { crate::sdk::SdkType::write_inner_no_prefix(value, writer)? }
-        } else {
-          quote! { crate::sdk::SdkType::write_inner(value, writer)? }
-        };
-        arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            #start_tag_open
-            if !#write_inner_call {
-              #end_tag
-            }
-          }
-        });
+        let write =
+          write_typed_child_tokens(quote! {value}, qname, parent_tag_prefix, parent_no_prefix);
+        arms.push(quote! { #choice_ty::#variant(value) => { #write } });
       }
       SdkTypeChoiceItem::EmptyChild { variant, qname } => {
         let child_no_prefix =
@@ -1050,21 +703,7 @@ fn build_wml_table_stack_choice_next_tokens(
           let value_expr = quote! { value };
           let write_tokens = match child.kind {
             SdkTypeChoiceSequenceChildKind::Child => {
-              let child_ty = payload_ty
-                .as_ref()
-                .and_then(box_inner_type)
-                .unwrap_or_else(|| {
-                  payload_ty
-                    .clone()
-                    .unwrap_or_else(|| syn::parse_quote! { _ })
-                });
-              write_typed_child_tokens(
-                &child_ty,
-                value_expr,
-                qname,
-                parent_tag_prefix,
-                parent_no_prefix,
-              )
+              write_typed_child_tokens(value_expr, qname, parent_tag_prefix, parent_no_prefix)
             }
             SdkTypeChoiceSequenceChildKind::TextChild => {
               let payload_ty = payload_ty.unwrap_or_else(|| syn::parse_quote! { _ });
@@ -1129,14 +768,7 @@ fn build_wml_table_stack_choice_next_tokens(
     }
   }
 
-  Ok(quote! {
-    while let Some(choice) = choices.next() {
-      match choice {
-        #( #arms )*
-      }
-    }
-    Ok(None)
-  })
+  Ok(quote! { match choice { #( #arms )* } })
 }
 
 fn build_choice_payload_validate_tokens(
@@ -1281,10 +913,6 @@ fn validator_impl_tokens(
   }
 }
 
-fn generate_mce_tokens() -> bool {
-  cfg!(feature = "mce")
-}
-
 pub(crate) fn expand_sdk_type(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let ident = &input.ident;
   let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
@@ -1320,48 +948,9 @@ pub(crate) fn expand_sdk_type(input: &DeriveInput) -> syn::Result<proc_macro2::T
         quote! { #where_clause },
         validator_methods_tokens,
       );
-      let public_mce_method_tokens = parse_sdk_xml_header(&input.attrs)?.then(|| {
-        quote! {
-          #[inline]
-          pub fn process_mce(
-            &mut self,
-            settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-          ) -> Result<(), crate::common::SdkError> {
-            if matches!(
-              settings.process_mode,
-              crate::sdk::MarkupCompatibilityProcessMode::NoProcess
-            ) {
-              return Ok(());
-            }
-            let context = crate::mce::MceContext::default();
-            let _ = self.process_mce_with_context(settings, &context)?;
-            Ok(())
-          }
-        }
-      });
-      let mce_methods_tokens = if generate_mce_tokens() {
-        quote! {
-          #[cfg(feature = "mce")]
-          impl #impl_generics #ident #type_generics #where_clause {
-            #public_mce_method_tokens
-
-            #[inline]
-            pub(crate) fn process_mce_with_context(
-              &mut self,
-              _settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-              _context: &crate::mce::MceContext<'_>,
-            ) -> Result<crate::mce::ElementAction, crate::common::SdkError> {
-              Ok(crate::mce::ElementAction::Normal)
-            }
-          }
-        }
-      } else {
-        quote! {}
-      };
       Ok(quote! {
         impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {}
         #validator_impl_tokens
-        #mce_methods_tokens
       })
     }
   }
@@ -1458,7 +1047,6 @@ fn stack_body_write_tokens_for(
 
 fn choice_item_parse_bodies<'a>(
   ident: &Ident,
-  wml_table_kind: Option<WmlTableStackKind>,
   field_ident: &Ident,
   choice_ty: &Type,
   repeated: bool,
@@ -1468,42 +1056,16 @@ fn choice_item_parse_bodies<'a>(
   match item {
     SdkTypeChoiceItem::Child {
       variant,
-      ty,
       boxed,
       qname,
       ..
     } => {
-      if wml_table_kind == Some(WmlTableStackKind::Cell)
-        && field_ident == "table_cell_choice"
-        && variant == "Table"
-        && qname == "w:tbl"
-      {
-        let read_child_tokens = wml_table_stack_read_table_value_tokens();
-        let choice_value_tokens = quote! { std::boxed::Box::new(#read_child_tokens) };
-        let choice = quote! {
-          #choice_ty::#variant(#choice_value_tokens)
-        };
-        let assign_tokens = if repeated {
-          quote! { #field_ident.push(#choice); }
-        } else {
-          quote! { #field_ident = Some(#choice); }
-        };
-        return Some((
-          qname.as_str(),
-          quote! {
-            #assign_tokens
-            #xml_child_slot_assign
-          },
-        ));
-      }
-
-      let choice = choice_child_read_tokens(
-        choice_ty,
-        variant,
-        ty.as_ref(),
-        *boxed,
-        quote! { xml_reader },
-      );
+      let read = if *boxed {
+        quote! { std::boxed::Box::new(xml_reader.read_child(e,next_empty)?) }
+      } else {
+        quote! { xml_reader.read_child(e,next_empty)? }
+      };
+      let choice = quote! { #choice_ty::#variant(#read) };
       let assign_tokens = if repeated {
         quote! { #field_ident.push(#choice); }
       } else {
@@ -1661,47 +1223,6 @@ fn expand_tuple_wrapper(
     quote! { #where_clause },
     validator_methods_tokens,
   );
-  let (mce_element_action_tokens, _) = mce_element_action_tokens(&input.attrs, schema_qname)?;
-  let public_mce_method_tokens = parse_sdk_xml_header(&input.attrs)?.then(|| {
-    quote! {
-      #[inline]
-      pub fn process_mce(
-        &mut self,
-        settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-      ) -> Result<(), crate::common::SdkError> {
-        if matches!(
-          settings.process_mode,
-          crate::sdk::MarkupCompatibilityProcessMode::NoProcess
-        ) {
-          return Ok(());
-        }
-        let context = crate::mce::MceContext::default();
-        let _ = self.process_mce_with_context(settings, &context)?;
-        Ok(())
-      }
-    }
-  });
-  let mce_methods_tokens = if generate_mce_tokens() {
-    quote! {
-      #[cfg(feature = "mce")]
-      impl #impl_generics #ident #type_generics #where_clause {
-        #public_mce_method_tokens
-
-        #[inline]
-        pub(crate) fn process_mce_with_context(
-          &mut self,
-          settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-          context: &crate::mce::MceContext<'_>,
-        ) -> Result<crate::mce::ElementAction, crate::common::SdkError> {
-          let _ = (&self.0, settings, context);
-          Ok(#mce_element_action_tokens)
-        }
-      }
-    }
-  } else {
-    quote! {}
-  };
-
   Ok(quote! {
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
       fn read_inner<'xml>(
@@ -1723,7 +1244,6 @@ fn expand_tuple_wrapper(
       }
     }
 
-    #mce_methods_tokens
 
     impl #impl_generics std::ops::Deref for #ident #type_generics #where_clause {
       type Target = #inner_ty;
@@ -1756,783 +1276,6 @@ fn expand_tuple_wrapper(
       #display_method_tokens
     }
   })
-}
-
-fn parse_sdk_element_version(attrs: &[Attribute]) -> syn::Result<Option<&'static str>> {
-  let mut version = None;
-  for attr in attrs {
-    if !attr.path().is_ident("sdk") {
-      continue;
-    }
-    let metas =
-      attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
-    for meta in metas {
-      let Meta::NameValue(name_value) = meta else {
-        continue;
-      };
-      if !name_value.path.is_ident("version") {
-        continue;
-      }
-      let Expr::Path(value) = name_value.value else {
-        return Err(syn::Error::new_spanned(
-          name_value,
-          "SdkType version expects an availability identifier",
-        ));
-      };
-      let path = value.path;
-      let candidate = if path.is_ident("office2010") {
-        "Office2010"
-      } else if path.is_ident("office2013") {
-        "Office2013"
-      } else if path.is_ident("office2016") {
-        "Office2016"
-      } else if path.is_ident("office2019") {
-        "Office2019"
-      } else if path.is_ident("office2021") {
-        "Office2021"
-      } else if path.is_ident("microsoft365") {
-        "Microsoft365"
-      } else {
-        return Err(syn::Error::new_spanned(
-          path,
-          "unsupported SdkType element availability version",
-        ));
-      };
-      if version.replace(candidate).is_some() {
-        return Err(syn::Error::new_spanned(
-          path,
-          "SdkType accepts only one element availability version",
-        ));
-      }
-    }
-  }
-  Ok(version)
-}
-
-fn mce_version_tokens(version: &str) -> syn::Result<proc_macro2::TokenStream> {
-  let ident = Ident::new(version, Span::call_site());
-  if matches!(
-    version,
-    "Office2007"
-      | "Office2010"
-      | "Office2013"
-      | "Office2016"
-      | "Office2019"
-      | "Office2021"
-      | "Microsoft365"
-  ) {
-    Ok(quote! { crate::sdk::FileFormatVersion::#ident })
-  } else {
-    Err(syn::Error::new(
-      Span::call_site(),
-      format!("unsupported MCE element availability {version}"),
-    ))
-  }
-}
-
-fn mce_element_action_tokens(
-  attrs: &[Attribute],
-  schema_qname: &str,
-) -> syn::Result<(proc_macro2::TokenStream, bool)> {
-  let QNameInfo {
-    tag_prefix,
-    local_name,
-  } = parse_qname_info(schema_qname);
-  let version = parse_sdk_element_version(attrs)?
-    .or_else(|| namespaces::minimum_version_by_prefix(&tag_prefix))
-    .unwrap_or("Office2007");
-  if version == "Office2007" {
-    return Ok((quote! { crate::mce::ElementAction::Normal }, false));
-  }
-  let namespace = namespaces::uri_by_prefix(&tag_prefix).ok_or_else(|| {
-    syn::Error::new(
-      Span::call_site(),
-      format!("missing namespace URI for MCE element prefix {tag_prefix}"),
-    )
-  })?;
-  let namespace = LitByteStr::new(namespace.as_bytes(), Span::call_site());
-  let local_name = LitByteStr::new(local_name.as_bytes(), Span::call_site());
-  let version = mce_version_tokens(version)?;
-  Ok((
-    quote! {
-      context.element_action(
-        #namespace,
-        #local_name,
-        #version,
-        settings.target_file_format_version,
-      )
-    },
-    true,
-  ))
-}
-
-fn mce_process_child_field_tokens(field: &SdkChildField) -> proc_macro2::TokenStream {
-  let ident = &field.ident;
-  if field.repeated {
-    quote! {
-      let mut index = 0usize;
-      while index < self.#ident.len() {
-        let action = self.#ident[index].process_mce_with_context(settings, context)?;
-        if matches!(action, crate::mce::ElementAction::Normal) {
-          index += 1;
-        } else {
-          self.#ident.remove(index);
-        }
-      }
-    }
-  } else if field.optional {
-    quote! {
-      let action = if let Some(child) = &mut self.#ident {
-        Some(child.process_mce_with_context(settings, context)?)
-      } else {
-        None
-      };
-      if action.is_some_and(|action| !matches!(action, crate::mce::ElementAction::Normal)) {
-        self.#ident = None;
-      }
-    }
-  } else {
-    quote! {
-      let _ = self.#ident.process_mce_with_context(settings, context)?;
-    }
-  }
-}
-
-fn mce_process_static_attr_field_tokens(
-  field: &SdkAttrField,
-) -> syn::Result<Option<proc_macro2::TokenStream>> {
-  if !field.optional {
-    return Ok(None);
-  }
-
-  let prefix = parse_qname_info(&field.name).tag_prefix;
-  let Some(minimum_version) = namespaces::minimum_version_by_prefix(&prefix) else {
-    return Ok(None);
-  };
-  let target_is_older = match minimum_version {
-    "Office2007" => return Ok(None),
-    "Office2010" => quote! {
-      matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Office2007
-      )
-    },
-    "Office2013" => quote! {
-      matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Office2007
-          | crate::sdk::FileFormatVersion::Office2010
-      )
-    },
-    "Office2016" => quote! {
-      matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Office2007
-          | crate::sdk::FileFormatVersion::Office2010
-          | crate::sdk::FileFormatVersion::Office2013
-      )
-    },
-    "Office2019" => quote! {
-      matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Office2007
-          | crate::sdk::FileFormatVersion::Office2010
-          | crate::sdk::FileFormatVersion::Office2013
-          | crate::sdk::FileFormatVersion::Office2016
-      )
-    },
-    "Office2021" => quote! {
-      !matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Office2021
-          | crate::sdk::FileFormatVersion::Microsoft365
-      )
-    },
-    "Microsoft365" => quote! {
-      !matches!(
-        settings.target_file_format_version,
-        crate::sdk::FileFormatVersion::Microsoft365
-      )
-    },
-    version => {
-      return Err(syn::Error::new(
-        Span::call_site(),
-        format!("unsupported namespace minimum version {version}"),
-      ));
-    }
-  };
-  let ident = &field.ident;
-  let qname = LitByteStr::new(field.name.as_bytes(), Span::call_site());
-
-  Ok(Some(quote! {
-    if self.#ident.is_some()
-      && #target_is_older
-      && context.should_remove_attribute_qname_bytes(#qname)
-    {
-      self.#ident = None;
-    }
-  }))
-}
-
-fn mce_process_content_mapping(
-  owner_qname: &str,
-  owner_type: &Ident,
-  field_name: &Ident,
-  field_type: &Type,
-) -> Option<mce_process_content_mapping::Mapping> {
-  let choice_type = unwrap_option_vec_type(field_type);
-  let choice_type = type_terminal_name(&choice_type)?;
-  mce_process_content_mapping::resolve(
-    owner_qname,
-    &owner_type.to_string(),
-    &field_name.to_string(),
-    &choice_type,
-  )
-}
-
-fn mce_process_content_method_tokens(
-  mapping: &mce_process_content_mapping::Mapping,
-) -> syn::Result<proc_macro2::TokenStream> {
-  use mce_process_content_mapping::{Cardinality, FieldMapping};
-
-  let mut promotion_arms = Vec::new();
-  for wrapper in mapping.wrappers {
-    let wrapper_variant = Ident::new(wrapper.variant, Span::call_site());
-    let unwrap_wrapper = if wrapper.boxed {
-      quote! { *wrapper }
-    } else {
-      quote! { wrapper }
-    };
-    let mut promote_fields = Vec::new();
-    for field in wrapper.fields {
-      let tokens = match field {
-        FieldMapping::Direct {
-          field,
-          target_variant,
-          cardinality,
-        } => {
-          let field = Ident::new(field, Span::call_site());
-          let target_variant = Ident::new(target_variant, Span::call_site());
-          match cardinality {
-            Cardinality::Many => quote! {
-              for value in wrapper.#field {
-                output.push(Self::#target_variant(value));
-              }
-            },
-            Cardinality::Optional => quote! {
-              if let Some(value) = wrapper.#field {
-                output.push(Self::#target_variant(value));
-              }
-            },
-            Cardinality::One => quote! {
-              output.push(Self::#target_variant(wrapper.#field));
-            },
-          }
-        }
-        FieldMapping::Choice {
-          field,
-          source_module,
-          source_choice,
-          cardinality,
-          exhaustive,
-          variants,
-          unit_variants,
-          renamed_variants,
-        } => {
-          let field = Ident::new(field, Span::call_site());
-          let source_module = Ident::new(source_module, Span::call_site());
-          let source_choice = Ident::new(source_choice, Span::call_site());
-          let source_type = quote! {
-            crate::schemas::#source_module::#source_choice
-          };
-          let mut conversion_arms = Vec::new();
-          for &variant in *variants {
-            let target_variant = renamed_variants
-              .iter()
-              .find_map(|(source, target)| (*source == variant).then_some(*target))
-              .unwrap_or(variant);
-            let unit = unit_variants.contains(&variant);
-            let source_variant = Ident::new(variant, Span::call_site());
-            let target_variant = Ident::new(target_variant, Span::call_site());
-            conversion_arms.push(if unit {
-              quote! {
-                #source_type::#source_variant => Self::#target_variant,
-              }
-            } else {
-              quote! {
-                #source_type::#source_variant(value) => Self::#target_variant(value),
-              }
-            });
-          }
-          let convert = if *exhaustive {
-            quote! {
-              match value {
-                #( #conversion_arms )*
-              }
-            }
-          } else {
-            quote! {
-              match value {
-                #( #conversion_arms )*
-                _ => continue,
-              }
-            }
-          };
-          match cardinality {
-            Cardinality::Many => quote! {
-              for value in wrapper.#field {
-                output.push(#convert);
-              }
-            },
-            Cardinality::Optional => quote! {
-              if let Some(value) = wrapper.#field {
-                output.push(#convert);
-              }
-            },
-            Cardinality::One => quote! {
-              let value = wrapper.#field;
-              output.push(#convert);
-            },
-          }
-        }
-      };
-      promote_fields.push(tokens);
-    }
-    promotion_arms.push(quote! {
-      Self::#wrapper_variant(wrapper) => {
-        let wrapper = #unwrap_wrapper;
-        #( #promote_fields )*
-        true
-      }
-    });
-  }
-
-  Ok(quote! {
-    pub(crate) fn __ooxmlsdk_promote_process_content(
-      self,
-      output: &mut Vec<Self>,
-    ) -> bool {
-      match self {
-        #( #promotion_arms, )*
-        _ => false,
-      }
-    }
-  })
-}
-
-fn mce_choice_impl_tokens(
-  field: &SdkTypeChoiceField,
-  default_tag_prefix: &str,
-) -> syn::Result<proc_macro2::TokenStream> {
-  if !generate_mce_tokens() {
-    return Ok(quote! {});
-  }
-
-  let ident = &field.ident;
-  let choice_ty = unwrap_option_vec_type(&field.ty);
-  let mut choice_arms = Vec::new();
-  let mut alternate_content_variant = None;
-
-  for item in &field.items {
-    match item {
-      SdkTypeChoiceItem::Child { variant, qname, .. } => {
-        if variant == "AlternateContent" && parse_qname_info(qname).local_name == "AlternateContent"
-        {
-          alternate_content_variant = Some(variant.clone());
-        } else {
-          choice_arms.push(quote! {
-            #choice_ty::#variant(value) => {
-              value.process_mce_with_context(settings, context)
-            }
-          });
-        }
-      }
-      SdkTypeChoiceItem::Sequence { variant, children } => {
-        let _ = children;
-        choice_arms.push(quote! {
-          #choice_ty::#variant(value) => {
-            value.process_mce_with_context(settings, context)
-          }
-        });
-      }
-      SdkTypeChoiceItem::EmptyChild { variant, qname, .. } => {
-        let (action, _) = mce_element_action_tokens(&[], qname)?;
-        choice_arms.push(quote! {
-          #choice_ty::#variant => Ok(#action),
-        });
-      }
-      SdkTypeChoiceItem::TextChild { variant, qname, .. } => {
-        let (action, _) = mce_element_action_tokens(&[], qname)?;
-        choice_arms.push(quote! {
-          #choice_ty::#variant(_) => Ok(#action),
-        });
-      }
-      SdkTypeChoiceItem::AnyChild { .. }
-      | SdkTypeChoiceItem::Any { .. }
-      | SdkTypeChoiceItem::Text { .. } => {}
-    }
-  }
-
-  let process_choice_for = |choice_expr: proc_macro2::TokenStream| {
-    quote! {
-      match #choice_expr {
-        #( #choice_arms )*
-        _ => Ok(crate::mce::ElementAction::Normal),
-      }
-    }
-  };
-  let process_self_choice = process_choice_for(quote! { self });
-
-  let mut parse_replacement_dispatch =
-    std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-  for item in &field.items {
-    match item {
-      SdkTypeChoiceItem::Child {
-        variant,
-        ty,
-        boxed,
-        qname,
-        ..
-      } => {
-        let read_child_tokens = choice_child_read_tokens(
-          &choice_ty,
-          variant,
-          ty.as_ref(),
-          *boxed,
-          quote! { &mut child_reader },
-        );
-        push_qname_dispatch_arm(
-          &mut parse_replacement_dispatch,
-          qname,
-          quote! { Some(#read_child_tokens) },
-        );
-      }
-      SdkTypeChoiceItem::EmptyChild { variant, qname, .. } => {
-        push_qname_dispatch_arm(
-          &mut parse_replacement_dispatch,
-          qname,
-          quote! { Some(#choice_ty::#variant) },
-        );
-      }
-      SdkTypeChoiceItem::TextChild {
-        variant,
-        is_enum,
-        qname,
-        ..
-      } => {
-        let simple_type = mapped_simple_type_name(None, qname, false);
-        let empty_parse_tokens = text_child_empty_parse_tokens(
-          None,
-          simple_type,
-          *is_enum,
-          quote! { stringify!(#ident) },
-          quote! { stringify!(#variant) },
-        );
-        let value_parse_tokens = text_child_value_parse_tokens(
-          None,
-          simple_type,
-          *is_enum,
-          quote! { value },
-          quote! { stringify!(#ident) },
-          quote! { stringify!(#variant) },
-        );
-        push_qname_dispatch_arm(
-          &mut parse_replacement_dispatch,
-          qname,
-          quote! {
-            let parsed_child = if next_empty {
-              #empty_parse_tokens
-            } else {
-              let value = child_reader.read_text(
-                e.name(),
-                stringify!(#ident),
-              )?;
-              #value_parse_tokens
-            };
-            Some(#choice_ty::#variant(parsed_child))
-          },
-        );
-      }
-      SdkTypeChoiceItem::AnyChild { variant, qname, .. } => {
-        let parsed_tokens =
-          build_choice_any_child_parse_tokens(ident, qname, quote! { &mut child_reader });
-        push_qname_dispatch_arm(
-          &mut parse_replacement_dispatch,
-          qname,
-          quote! {
-            #parsed_tokens
-            Some(#choice_ty::#variant(parsed_child.into()))
-          },
-        );
-      }
-      SdkTypeChoiceItem::Sequence { .. }
-      | SdkTypeChoiceItem::Any { .. }
-      | SdkTypeChoiceItem::Text { .. } => {}
-    }
-  }
-  let parse_replacement_arms =
-    qname_dispatch_match_arms(&parse_replacement_dispatch, default_tag_prefix);
-
-  let mut mce_replacement_read_methods = Vec::new();
-  if alternate_content_variant.is_some() {
-    mce_replacement_read_methods.push(quote! {
-      fn __ooxmlsdk_read_mce_replacement_child(
-        child_xml: std::boxed::Box<[u8]>,
-      ) -> Result<Option<Self>, crate::common::SdkError> {
-        let mut child_reader = crate::common::XmlReader::from_bytes(child_xml.as_ref())?;
-        loop {
-          match child_reader.next()? {
-            crate::common::PayloadEvent::Start(e, next_empty) => {
-              child_reader.enter_root(&e, next_empty)?;
-              let event_name = e.local_name();
-              return Ok(match event_name {
-                #( #parse_replacement_arms )*
-                _ => None,
-              });
-            }
-            crate::common::PayloadEvent::Eof => {
-              return Err(crate::common::unexpected_eof(stringify!(#ident)));
-            }
-            _ => {}
-          }
-        }
-      }
-    });
-  }
-  let mce_alternate_content_arm = alternate_content_variant.as_ref().map(|variant| {
-    quote! {
-      #choice_ty::#variant(alternate_content) => {
-        crate::mce::process_alternate_content_children(
-          alternate_content.as_mut(),
-          settings,
-          context,
-          |child_xml, child_context| {
-            if let Some(mut child) = Self::__ooxmlsdk_read_mce_replacement_child(child_xml)? {
-              let action = Self::process_mce_choice_with_context(
-                &mut child,
-                settings,
-                child_context,
-              )?;
-              if matches!(action, crate::mce::ElementAction::Normal) {
-                processed.push(child);
-              }
-            }
-            Ok(())
-          },
-        )?;
-      }
-    }
-  });
-  let has_process_content = field.process_content_mapping.is_some();
-  let process_content_method = field
-    .process_content_mapping
-    .as_ref()
-    .map(mce_process_content_method_tokens)
-    .transpose()?
-    .unwrap_or_else(|| quote! {});
-  let process_content_action = if has_process_content {
-    quote! {
-      crate::mce::ElementAction::ProcessContent => {
-        item.__ooxmlsdk_promote_process_content(&mut processed);
-      }
-    }
-  } else {
-    quote! {
-      crate::mce::ElementAction::ProcessContent => {}
-    }
-  };
-  let process_repeated_choices = if alternate_content_variant.is_none() && has_process_content {
-    quote! {
-      let mut processed = Vec::with_capacity(values.len());
-      for mut item in std::mem::take(values) {
-        match Self::process_mce_choice_with_context(&mut item, settings, context)? {
-          crate::mce::ElementAction::Normal => processed.push(item),
-          crate::mce::ElementAction::Ignore => {}
-          #process_content_action
-        }
-      }
-      *values = processed;
-    }
-  } else if alternate_content_variant.is_none() {
-    quote! {
-      let mut index = 0usize;
-      while index < values.len() {
-        let action = Self::process_mce_choice_with_context(
-          &mut values[index],
-          settings,
-          context,
-        )?;
-        if matches!(action, crate::mce::ElementAction::Normal) {
-          index += 1;
-        } else {
-          values.remove(index);
-        }
-      }
-    }
-  } else {
-    quote! {
-      let mut processed = Vec::with_capacity(values.len());
-      for mut item in std::mem::take(values) {
-        match &mut item {
-          #mce_alternate_content_arm
-          _ => {
-            match Self::process_mce_choice_with_context(&mut item, settings, context)? {
-              crate::mce::ElementAction::Normal => processed.push(item),
-              crate::mce::ElementAction::Ignore => {}
-              #process_content_action
-            }
-          }
-        }
-      }
-      *values = processed;
-    }
-  };
-
-  Ok(quote! {
-    #[cfg(feature = "mce")]
-    impl #choice_ty {
-      #process_content_method
-
-      #( #mce_replacement_read_methods )*
-
-      pub(crate) fn process_mce_choice_with_context(
-        &mut self,
-        settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-        context: &crate::mce::MceContext<'_>,
-      ) -> Result<crate::mce::ElementAction, crate::common::SdkError> {
-        #process_self_choice
-      }
-
-      fn process_mce_choices_with_context(
-        values: &mut Vec<Self>,
-        settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-        context: &crate::mce::MceContext<'_>,
-      ) -> Result<(), crate::common::SdkError> {
-        #process_repeated_choices
-        Ok(())
-      }
-    }
-  })
-}
-
-fn mce_process_choice_field_tokens(field: &SdkTypeChoiceField) -> proc_macro2::TokenStream {
-  let ident = &field.ident;
-  let choice_ty = unwrap_option_vec_type(&field.ty);
-  let has_alternate_content = field.items.iter().any(|item| {
-    matches!(
-      item,
-      SdkTypeChoiceItem::Child { variant, qname, .. }
-        if variant == "AlternateContent"
-          && parse_qname_info(qname).local_name == "AlternateContent"
-    )
-  });
-  if field.repeated {
-    quote! {
-      #choice_ty::process_mce_choices_with_context(&mut self.#ident, settings, context)?;
-    }
-  } else if field.optional && has_alternate_content {
-    quote! {
-      let mut choices = self.#ident.take().into_iter().collect::<Vec<_>>();
-      #choice_ty::process_mce_choices_with_context(&mut choices, settings, context)?;
-      self.#ident = choices.into_iter().next();
-    }
-  } else if field.optional {
-    quote! {
-      let action = if let Some(choice) = &mut self.#ident {
-        Some(#choice_ty::process_mce_choice_with_context(
-          choice,
-          settings,
-          context,
-        )?)
-      } else {
-        None
-      };
-      if action.is_some_and(|action| !matches!(action, crate::mce::ElementAction::Normal)) {
-        self.#ident = None;
-      }
-    }
-  } else {
-    quote! {
-      let _ = #choice_ty::process_mce_choice_with_context(
-        &mut self.#ident,
-        settings,
-        context,
-      )?;
-    }
-  }
-}
-
-fn mce_context_scope_tokens(
-  xmlns_fields: &[Ident],
-  mc_ignorable_field: Option<&Ident>,
-  mc_preserve_attributes_field: Option<&Ident>,
-  mc_preserve_elements_field: Option<&Ident>,
-  mc_process_content_field: Option<&Ident>,
-  mc_must_understand_field: Option<&Ident>,
-) -> (
-  proc_macro2::TokenStream,
-  proc_macro2::TokenStream,
-  proc_macro2::TokenStream,
-) {
-  let xmlns_expr = if let Some(ident) = xmlns_fields.first() {
-    quote! { self.#ident.as_slice() }
-  } else {
-    quote! { &[] as &[crate::common::XmlNamespace] }
-  };
-  let mc_ignorable_expr = if let Some(ident) = mc_ignorable_field {
-    quote! { self.#ident.as_deref() }
-  } else {
-    quote! { None }
-  };
-  let mc_preserve_attributes_expr = if let Some(ident) = mc_preserve_attributes_field {
-    quote! { self.#ident.as_deref() }
-  } else {
-    quote! { None }
-  };
-  let mc_preserve_elements_expr = if let Some(ident) = mc_preserve_elements_field {
-    quote! { self.#ident.as_deref() }
-  } else {
-    quote! { None }
-  };
-  let mc_process_content_expr = if let Some(ident) = mc_process_content_field {
-    quote! { self.#ident.as_deref() }
-  } else {
-    quote! { None }
-  };
-  let mc_must_understand_expr = if let Some(ident) = mc_must_understand_field {
-    quote! { self.#ident.as_deref() }
-  } else {
-    quote! { None }
-  };
-
-  if xmlns_fields.is_empty()
-    && mc_ignorable_field.is_none()
-    && mc_preserve_attributes_field.is_none()
-    && mc_preserve_elements_field.is_none()
-    && mc_process_content_field.is_none()
-    && mc_must_understand_field.is_none()
-  {
-    (quote! {}, quote! {}, quote! {})
-  } else {
-    (
-      quote! {},
-      quote! {
-        let __mce_context = context.child_context(
-          #xmlns_expr,
-          crate::mce::MceContextAttributes {
-            ignorable: #mc_ignorable_expr,
-            preserve_attributes: #mc_preserve_attributes_expr,
-            preserve_elements: #mc_preserve_elements_expr,
-            process_content: #mc_process_content_expr,
-            must_understand: #mc_must_understand_expr,
-          },
-          settings,
-        )?;
-        let context = &__mce_context;
-      },
-      quote! {},
-    )
-  }
 }
 
 fn validator_source_union(validator: &SdkFieldValidator) -> (u32, Option<u64>) {
@@ -3649,7 +2392,6 @@ fn expand_helper_struct(
         ty: field.ty.clone(),
         optional: is_option_type(&field.ty),
         repeated: contains_vec_type(&field.ty),
-        process_content_mapping: None,
         accepts_text: parsed_attrs.choice_accepts_text,
         accepts_any: parsed_attrs.choice_accepts_any,
         specific_qnames: parsed_attrs.choice_qnames,
@@ -3811,36 +2553,6 @@ fn expand_helper_struct(
       }
     }
   };
-  let mce_child_process_tokens = if generate_mce_tokens() {
-    child_fields
-      .iter()
-      .map(mce_process_child_field_tokens)
-      .collect::<Vec<_>>()
-  } else {
-    Vec::new()
-  };
-  let mce_choice_process_tokens = if generate_mce_tokens() {
-    choice_fields
-      .iter()
-      .map(mce_process_choice_field_tokens)
-      .collect::<Vec<_>>()
-  } else {
-    Vec::new()
-  };
-  let mut mce_choice_impl_keys = std::collections::HashSet::new();
-  let mce_choice_impl_tokens = if generate_mce_tokens() {
-    choice_fields
-      .iter()
-      .filter_map(|field| {
-        let choice_ty = unwrap_option_vec_type(&field.ty);
-        mce_choice_impl_keys
-          .insert(quote! { #choice_ty }.to_string())
-          .then(|| mce_choice_impl_tokens(field, &default_dispatch_prefix))
-      })
-      .collect::<syn::Result<Vec<_>>>()?
-  } else {
-    Vec::new()
-  };
   let mut ordered_write_tokens = Vec::new();
   for field in &fields.named {
     let field_ident = field
@@ -3850,31 +2562,7 @@ fn expand_helper_struct(
     let parsed_attrs = parse_sdk_type_field_attrs(&field.attrs)?;
     match parsed_attrs.kind {
       Some(SdkTypeFieldKind::Child { qname, .. }) | Some(SdkTypeFieldKind::Mce { qname, .. }) => {
-        let repeated = contains_vec_type(&field.ty);
-        let optional = is_option_type(&field.ty);
-        let payload_ty = unwrap_option_vec_type(&field.ty);
-        let child_ty = box_inner_type(&payload_ty).unwrap_or_else(|| payload_ty.clone());
-        let child_write_call =
-          write_typed_child_tokens(&child_ty, quote! { child }, &qname, "", false);
-        let self_write_call =
-          write_typed_child_tokens(&child_ty, quote! { &self.#field_ident }, &qname, "", false);
-        if repeated {
-          ordered_write_tokens.push(quote! {
-            for child in &self.#field_ident {
-              #child_write_call
-            }
-          });
-        } else if optional {
-          ordered_write_tokens.push(quote! {
-            if let Some(child) = &self.#field_ident {
-              #child_write_call
-            }
-          });
-        } else {
-          ordered_write_tokens.push(quote! {
-            #self_write_call
-          });
-        }
+        ordered_write_tokens.push(write_child_field(field_ident, &field.ty, &qname, "", false));
       }
       Some(SdkTypeFieldKind::TextChild { qname, list, .. }) => {
         let repeated = !list && contains_vec_type(&field.ty);
@@ -3980,27 +2668,7 @@ fn expand_helper_struct(
     quote! { #where_clause },
     validator_methods_tokens,
   );
-  let mce_methods_tokens = if generate_mce_tokens() {
-    quote! {
-      #[cfg(feature = "mce")]
-      impl #impl_generics #ident #type_generics #where_clause {
-        pub(crate) fn process_mce_with_context(
-          &mut self,
-          settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-          context: &crate::mce::MceContext<'_>,
-        ) -> Result<crate::mce::ElementAction, crate::common::SdkError> {
-          #( #mce_child_process_tokens )*
-          #( #mce_choice_process_tokens )*
-          Ok(crate::mce::ElementAction::Normal)
-        }
-      }
-    }
-  } else {
-    quote! {}
-  };
-
   Ok(quote! {
-    #( #mce_choice_impl_tokens )*
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
       fn read_inner<'xml>(
         xml_reader: &mut crate::common::XmlReader<'xml>,
@@ -4019,7 +2687,6 @@ fn expand_helper_struct(
     }
     #validator_impl_tokens
 
-    #mce_methods_tokens
   })
 }
 
@@ -4039,12 +2706,9 @@ fn expand_named_struct(
   let no_prefix = prefix_write_mode.writes_no_prefix();
   let no_prefix_only = prefix_write_mode.writes_no_prefix_only();
   let has_xml_header = parse_sdk_xml_header(&input.attrs)?;
-  let (mce_element_action_tokens, has_mce_element_action) =
-    mce_element_action_tokens(&input.attrs, schema_qname)?;
   let extra_xmlns = parse_sdk_extra_xmlns(&input.attrs)?;
   let (extra_xmlns_init_tokens, extra_xmlns_mark_tokens, extra_xmlns_write_tokens) =
     extra_xmlns_tokens(&extra_xmlns)?;
-  let end_tag = write_end_tag_tokens(schema_qname, no_prefix);
   let wml_table_kind = wml_table_stack_kind(ident, schema_qname);
   let fixed_namespace_uri = namespaces::uri_by_prefix(&tag_prefix);
   let mut attr_fields = Vec::new();
@@ -4163,12 +2827,6 @@ fn expand_named_struct(
         ty: field.ty.clone(),
         optional: is_option_type(&field.ty),
         repeated: contains_vec_type(&field.ty),
-        process_content_mapping: mce_process_content_mapping(
-          schema_qname,
-          ident,
-          field_ident,
-          &field.ty,
-        ),
         accepts_text: parsed_attrs.choice_accepts_text,
         accepts_any: parsed_attrs.choice_accepts_any,
         specific_qnames: parsed_attrs.choice_qnames,
@@ -5240,7 +3898,6 @@ fn expand_named_struct(
         for item in &field.items {
           if let Some((qname, body)) = choice_item_parse_bodies(
             ident,
-            wml_table_kind,
             field_ident,
             &choice_ty,
             field.repeated,
@@ -5374,7 +4031,6 @@ fn expand_named_struct(
       for item in &field.items {
         if let Some((qname, parse)) = choice_item_parse_bodies(
           ident,
-          wml_table_kind,
           field_ident,
           &choice_ty,
           field.repeated,
@@ -5694,41 +4350,13 @@ fn expand_named_struct(
       }
       match field_kind {
         SdkTypeFieldKind::Child { qname, .. } | SdkTypeFieldKind::Mce { qname, .. } => {
-          let repeated = contains_vec_type(field_ty);
-          let optional = is_option_type(field_ty);
-          let payload_ty = unwrap_option_vec_type(field_ty);
-          let child_ty = box_inner_type(&payload_ty).unwrap_or_else(|| payload_ty.clone());
-          let child_write_call = write_typed_child_tokens(
-            &child_ty,
-            quote! { child },
+          ordered_write_tokens.push(write_child_field(
+            field_ident,
+            field_ty,
             qname,
             &tag_prefix,
             parent_no_prefix,
-          );
-          let self_write_call = write_typed_child_tokens(
-            &child_ty,
-            quote! { &self.#field_ident },
-            qname,
-            &tag_prefix,
-            parent_no_prefix,
-          );
-          if repeated {
-            ordered_write_tokens.push(quote! {
-              for child in &self.#field_ident {
-                #child_write_call
-              }
-            });
-          } else if optional {
-            ordered_write_tokens.push(quote! {
-              if let Some(child) = &self.#field_ident {
-                #child_write_call
-              }
-            });
-          } else {
-            ordered_write_tokens.push(quote! {
-              #self_write_call
-            });
-          }
+          ));
         }
         SdkTypeFieldKind::TextChild { qname, list, .. } => {
           let repeated = !list && contains_vec_type(field_ty);
@@ -6055,235 +4683,136 @@ fn expand_named_struct(
     None => quote! { #end_name_matches },
   };
   #[derive(Clone, Copy, PartialEq, Eq)]
-  enum WmlTableReadTarget {
-    Local,
-    Stack,
-  }
-  #[derive(Clone, Copy, PartialEq, Eq)]
   enum WmlTableReadPhase {
     BeforeContent,
     Content,
   }
-  let build_wml_table_phase_dispatch_tokens = |target: WmlTableReadTarget,
-                                               phase: WmlTableReadPhase|
-   -> syn::Result<proc_macro2::TokenStream> {
-    let mut match_tokens = std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-    let terminal_tokens = |starts_content: bool| {
-      if phase == WmlTableReadPhase::BeforeContent && starts_content {
-        quote! { break; }
-      } else {
-        quote! {}
-      }
-    };
-    for field in &child_fields {
-      let field_ident = &field.ident;
-      if field_ident != "table_properties" && field_ident != "table_grid" {
-        continue;
-      }
-      let payload_ty = unwrap_option_vec_type(&field.ty);
-      let child_ty = box_inner_type(&payload_ty).unwrap_or_else(|| payload_ty.clone());
-      let parsed_child_expr = if box_inner_type(&payload_ty).is_some() {
-        quote! { std::boxed::Box::new(parsed_child) }
-      } else {
-        quote! { parsed_child }
-      };
-      let assign_tokens = if target == WmlTableReadTarget::Stack {
-        if field.repeated {
-          quote! { self.#field_ident.push(#parsed_child_expr); }
-        } else if field.optional {
-          quote! { self.#field_ident = Some(#parsed_child_expr); }
+  let build_wml_table_phase_dispatch_tokens =
+    |phase: WmlTableReadPhase| -> syn::Result<proc_macro2::TokenStream> {
+      let mut match_tokens = std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
+      let terminal_tokens = |starts_content: bool| {
+        if phase == WmlTableReadPhase::BeforeContent && starts_content {
+          quote! { break; }
         } else {
-          quote! { self.#field_ident = #parsed_child_expr; }
+          quote! {}
         }
-      } else if field.repeated {
-        quote! { #field_ident.push(#parsed_child_expr); }
-      } else if field.optional {
-        quote! { #field_ident = Some(#parsed_child_expr); }
-      } else {
-        quote! { #field_ident = #parsed_child_expr; }
       };
-      let deserialize_call = sdk_type_read_inner_call_tokens(&child_ty);
-      let terminal = terminal_tokens(true);
-      push_qname_dispatch_arm(
-        &mut match_tokens,
-        &field.qname,
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
-          #assign_tokens
-          #terminal
-        },
-      );
-    }
-
-    let table_choice1_qnames = choice_fields
-      .iter()
-      .find(|field| field.ident == "table_choice1")
-      .map(|field| {
-        field
-          .items
-          .iter()
-          .filter_map(|item| match item {
-            SdkTypeChoiceItem::Child { qname, .. } => Some(qname.clone()),
-            _ => None,
-          })
-          .collect::<std::collections::HashSet<_>>()
-      })
-      .unwrap_or_default();
-    for field in &choice_fields {
-      let field_ident = &field.ident;
-      let include_field = match phase {
-        WmlTableReadPhase::BeforeContent => {
-          field_ident == "table_choice1" || field_ident == "table_choice2"
-        }
-        WmlTableReadPhase::Content => field_ident == "table_choice2",
-      };
-      if !include_field {
-        continue;
-      }
-      let choice_ty = unwrap_option_vec_type(&field.ty);
-      for item in &field.items {
-        let SdkTypeChoiceItem::Child {
-          variant,
-          ty,
-          boxed: _,
-          qname,
-          ..
-        } = item
-        else {
-          return Err(syn::Error::new_spanned(
-            field_ident,
-            "WML table phase read supports only child choice items",
-          ));
-        };
-        if phase == WmlTableReadPhase::BeforeContent
-          && field_ident == "table_choice2"
-          && table_choice1_qnames.contains(qname)
-        {
+      for field in &child_fields {
+        let field_ident = &field.ident;
+        if field_ident != "table_properties" && field_ident != "table_grid" {
           continue;
         }
-        let choice_assign_tokens = |parsed_child_expr: proc_macro2::TokenStream| {
-          if target == WmlTableReadTarget::Stack {
-            if field.repeated {
-              quote! {
-                self.#field_ident.push(#choice_ty::#variant(#parsed_child_expr));
-              }
-            } else if field.optional {
-              quote! {
-                self.#field_ident = Some(#choice_ty::#variant(#parsed_child_expr));
-              }
-            } else {
-              quote! {
-                self.#field_ident = #choice_ty::#variant(#parsed_child_expr);
-              }
-            }
-          } else if field.repeated {
+        let payload_ty = unwrap_option_vec_type(&field.ty);
+        let child_ty = box_inner_type(&payload_ty).unwrap_or_else(|| payload_ty.clone());
+        let parsed_child_expr = if box_inner_type(&payload_ty).is_some() {
+          quote! { std::boxed::Box::new(parsed_child) }
+        } else {
+          quote! { parsed_child }
+        };
+        let assign_tokens = quote! { self.#field_ident = Some(#parsed_child_expr); };
+        let deserialize_call = sdk_type_read_inner_call_tokens(&child_ty);
+        let terminal = terminal_tokens(true);
+        push_qname_dispatch_arm(
+          &mut match_tokens,
+          &field.qname,
+          quote! {
+            let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
+            #assign_tokens
+            #terminal
+          },
+        );
+      }
+
+      let table_choice1_qnames = choice_fields
+        .iter()
+        .find(|field| field.ident == "table_choice1")
+        .map(|field| {
+          field
+            .items
+            .iter()
+            .filter_map(|item| match item {
+              SdkTypeChoiceItem::Child { qname, .. } => Some(qname.clone()),
+              _ => None,
+            })
+            .collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap_or_default();
+      for field in &choice_fields {
+        let field_ident = &field.ident;
+        let include_field = match phase {
+          WmlTableReadPhase::BeforeContent => {
+            field_ident == "table_choice1" || field_ident == "table_choice2"
+          }
+          WmlTableReadPhase::Content => field_ident == "table_choice2",
+        };
+        if !include_field {
+          continue;
+        }
+        let choice_ty = unwrap_option_vec_type(&field.ty);
+        for item in &field.items {
+          let SdkTypeChoiceItem::Child {
+            variant,
+            ty,
+            boxed: _,
+            qname,
+            ..
+          } = item
+          else {
+            return Err(syn::Error::new_spanned(
+              field_ident,
+              "WML table phase read supports only child choice items",
+            ));
+          };
+          if phase == WmlTableReadPhase::BeforeContent
+            && field_ident == "table_choice2"
+            && table_choice1_qnames.contains(qname)
+          {
+            continue;
+          }
+          let choice_assign_tokens = |parsed_child_expr: proc_macro2::TokenStream| {
+            quote! { self.#field_ident.push(#choice_ty::#variant(#parsed_child_expr)); }
+          };
+          let starts_content = field_ident == "table_choice2";
+          let terminal = terminal_tokens(starts_content);
+          let tokens = if field_ident == "table_choice2" && variant == "TableRow" && qname == "w:tr"
+          {
+            let choice_assign_tokens =
+              choice_assign_tokens(quote! { std::boxed::Box::new(parsed_child) });
             quote! {
-              #field_ident.push(#choice_ty::#variant(#parsed_child_expr));
-            }
-          } else if field.optional {
-            quote! {
-              #field_ident = Some(#choice_ty::#variant(#parsed_child_expr));
+              let mut parsed_child = TableRow::default();
+              if parsed_child.table_read_start(
+                xml_reader,
+                e,
+                next_empty,
+              )? {
+                #choice_assign_tokens
+                #terminal
+              } else {
+                return Ok(Some(crate::common::TableReadFrame::Row(parsed_child)));
+              }
             }
           } else {
+            let read_child_tokens =
+              sdk_type_read_inner_value_tokens(ty.as_ref(), quote! { xml_reader });
+            let choice_assign_tokens = choice_assign_tokens(quote! { #read_child_tokens });
             quote! {
-              #field_ident = #choice_ty::#variant(#parsed_child_expr);
-            }
-          }
-        };
-        let starts_content = field_ident == "table_choice2";
-        let terminal = terminal_tokens(starts_content);
-        let tokens = if target == WmlTableReadTarget::Stack
-          && field_ident == "table_choice2"
-          && variant == "TableRow"
-          && qname == "w:tr"
-        {
-          let choice_assign_tokens =
-            choice_assign_tokens(quote! { std::boxed::Box::new(parsed_child) });
-          quote! {
-            let mut parsed_child = TableRow::default();
-            if parsed_child.__ooxmlsdk_read_inner_stack_start(
-              xml_reader,
-              e,
-              next_empty,
-            )? {
               #choice_assign_tokens
               #terminal
-            } else {
-              return Ok(Some(__OoxmlsdkWmlTableStackFrame::Row(parsed_child)));
             }
-          }
-        } else {
-          let read_child_tokens =
-            sdk_type_read_inner_value_tokens(ty.as_ref(), quote! { xml_reader });
-          let choice_assign_tokens = choice_assign_tokens(quote! { #read_child_tokens });
-          quote! {
-            #choice_assign_tokens
-            #terminal
-          }
-        };
-        push_qname_dispatch_arm(&mut match_tokens, qname, tokens);
-      }
-    }
-    let match_arms = qname_dispatch_match_arms(&match_tokens, &default_dispatch_prefix);
-    Ok(quote! {
-      match event_name {
-        #( #match_arms )*
-        _ => {
-          #unmatched_child_tokens_borrowed
+          };
+          push_qname_dispatch_arm(&mut match_tokens, qname, tokens);
         }
       }
-    })
-  };
-  let table_children_loop_tokens = if wml_table_kind == Some(WmlTableStackKind::Table) {
-    let phase1_dispatch = build_wml_table_phase_dispatch_tokens(
-      WmlTableReadTarget::Local,
-      WmlTableReadPhase::BeforeContent,
-    )?;
-    let phase2_dispatch =
-      build_wml_table_phase_dispatch_tokens(WmlTableReadTarget::Local, WmlTableReadPhase::Content)?;
-    quote! {
-      if !empty_tag {
-        '__ooxmlsdk_table_read: {
-          loop {
-            match xml_reader.next_tag_event()? {
-              crate::common::PayloadEvent::Start(e, next_empty) => {
-                #child_event_name_tokens
-                #phase1_dispatch
-              }
-              crate::common::PayloadEvent::End(e) => {
-                if #end_name_matches {
-                  break '__ooxmlsdk_table_read;
-                }
-              }
-              crate::common::PayloadEvent::Eof => {
-                return Err(crate::common::unexpected_eof(stringify!(#ident)));
-              }
-              _ => {}
-            }
-          }
-          loop {
-            match xml_reader.next_tag_event()? {
-              crate::common::PayloadEvent::Start(e, next_empty) => {
-                #child_event_name_tokens
-                #phase2_dispatch
-              }
-              crate::common::PayloadEvent::End(e) => {
-                if #end_name_matches {
-                  break;
-                }
-              }
-              crate::common::PayloadEvent::Eof => {
-                return Err(crate::common::unexpected_eof(stringify!(#ident)));
-              }
-              _ => {}
-            }
+      let match_arms = qname_dispatch_match_arms(&match_tokens, &default_dispatch_prefix);
+      Ok(quote! {
+        match event_name {
+          #( #match_arms )*
+          _ => {
+            #unmatched_child_tokens_borrowed
           }
         }
-      }
-    }
-  } else {
-    quote! {}
-  };
+      })
+    };
   let stack_child_choice_dispatch_tokens =
     if let Some(kind) = wml_table_kind.filter(|kind| *kind != WmlTableStackKind::Table) {
       if !empty_child_fields.is_empty()
@@ -6373,23 +4902,16 @@ fn expand_named_struct(
             }
           };
           let recursive_frame_tokens =
-            if kind == WmlTableStackKind::Table && variant == "TableRow" && qname == "w:tr" {
-              Some((
-                quote! { TableRow },
-                quote! { __OoxmlsdkWmlTableStackFrame::Row(parsed_child) },
-              ))
-            } else if kind == WmlTableStackKind::Row && variant == "TableCell" && qname == "w:tc" {
+            if kind == WmlTableStackKind::Row && variant == "TableCell" && qname == "w:tc" {
               Some((
                 quote! { TableCell },
-                quote! { __OoxmlsdkWmlTableStackFrame::Cell(parsed_child) },
+                quote! { crate::common::TableReadFrame::Cell(parsed_child) },
               ))
             } else if kind == WmlTableStackKind::Cell && variant == "Table" && qname == "w:tbl" {
               Some((
                 quote! { Table },
                 quote! {
-                  __OoxmlsdkWmlTableStackFrame::Table {
-                    value: parsed_child,
-                  }
+                  crate::common::TableReadFrame::Table(parsed_child)
                 },
               ))
             } else {
@@ -6400,7 +4922,7 @@ fn expand_named_struct(
               choice_assign_tokens(quote! { std::boxed::Box::new(parsed_child) });
             quote! {
                 let mut parsed_child = #child_ty::default();
-                if parsed_child.__ooxmlsdk_read_inner_stack_start(
+                if parsed_child.table_read_start(
                   xml_reader,
                   e,
                   next_empty,
@@ -6493,8 +5015,6 @@ fn expand_named_struct(
   };
   let borrowed_children_loop_tokens = if text_leaf.is_some() {
     quote! {}
-  } else if wml_table_kind == Some(WmlTableStackKind::Table) {
-    table_children_loop_tokens.clone()
   } else if text_field.is_some() || choice_accepts_text {
     borrowed_children_text_loop_tokens.clone()
   } else {
@@ -6520,12 +5040,8 @@ fn expand_named_struct(
     }
   };
   let stack_children_loop_tokens = if wml_table_kind == Some(WmlTableStackKind::Table) {
-    let phase1_dispatch = build_wml_table_phase_dispatch_tokens(
-      WmlTableReadTarget::Stack,
-      WmlTableReadPhase::BeforeContent,
-    )?;
-    let phase2_dispatch =
-      build_wml_table_phase_dispatch_tokens(WmlTableReadTarget::Stack, WmlTableReadPhase::Content)?;
+    let phase1_dispatch = build_wml_table_phase_dispatch_tokens(WmlTableReadPhase::BeforeContent)?;
+    let phase2_dispatch = build_wml_table_phase_dispatch_tokens(WmlTableReadPhase::Content)?;
     quote! {
       if self.table_properties.is_none()
         && self.table_grid.is_none()
@@ -6699,269 +5215,6 @@ fn expand_named_struct(
   } else {
     quote! {}
   };
-  let mce_static_attr_process_tokens = if generate_mce_tokens() {
-    attr_fields
-      .iter()
-      .map(mce_process_static_attr_field_tokens)
-      .collect::<syn::Result<Vec<_>>>()?
-      .into_iter()
-      .flatten()
-      .collect::<Vec<_>>()
-  } else {
-    Vec::new()
-  };
-  let mce_child_process_tokens = if generate_mce_tokens() {
-    child_fields
-      .iter()
-      .map(mce_process_child_field_tokens)
-      .collect::<Vec<_>>()
-  } else {
-    Vec::new()
-  };
-  let mut mce_replacement_parse_arms = std::collections::HashMap::new();
-  if generate_mce_tokens() {
-    for field in &child_fields {
-      let field_ident = &field.ident;
-      let payload_ty = unwrap_option_vec_type(&field.ty);
-      let child_ty = box_inner_type(&payload_ty).unwrap_or_else(|| payload_ty.clone());
-      let parsed_child_expr = if box_inner_type(&payload_ty).is_some() {
-        quote! { std::boxed::Box::new(parsed_child) }
-      } else {
-        quote! { parsed_child }
-      };
-      let assign = if field.repeated {
-        quote! { self.#field_ident.push(#parsed_child_expr); }
-      } else if field.optional {
-        quote! { self.#field_ident = Some(#parsed_child_expr); }
-      } else {
-        quote! { self.#field_ident = #parsed_child_expr; }
-      };
-      let targets = qname_match_targets(std::slice::from_ref(&field.qname));
-      let deserialize_call = sdk_type_read_inner_call_tokens(&child_ty);
-      mce_replacement_parse_arms.insert(
-        field_ident.to_string(),
-        quote! {
-          #( #targets )|* => {
-            let mut parsed_child = #deserialize_call(
-              &mut child_reader,
-              e,
-              next_empty,
-            )?;
-            let action = parsed_child.process_mce_with_context(settings, child_context)?;
-            if matches!(action, crate::mce::ElementAction::Normal) {
-              #assign
-            }
-          }
-        },
-      );
-    }
-    for field in &empty_child_fields {
-      let field_ident = &field.ident;
-      let assign = if field.repeated {
-        quote! { self.#field_ident.push(()); }
-      } else if field.optional {
-        quote! { self.#field_ident = Some(()); }
-      } else {
-        quote! { self.#field_ident = (); }
-      };
-      let targets = qname_match_targets(std::slice::from_ref(&field.qname));
-      mce_replacement_parse_arms.insert(
-        field_ident.to_string(),
-        quote! {
-          #( #targets )|* => { #assign }
-        },
-      );
-    }
-    for field in &text_child_fields {
-      let field_ident = &field.ident;
-      let targets = qname_match_targets(std::slice::from_ref(&field.qname));
-      let parse_body =
-        build_text_child_parse_body(ident, field, quote! { self.#field_ident }, quote! {});
-      mce_replacement_parse_arms.insert(
-        field_ident.to_string(),
-        quote! {
-          #( #targets )|* => {
-            let xml_reader = &mut child_reader;
-            #parse_body
-          }
-        },
-      );
-    }
-  }
-  let mce_static_field_select_tokens = if generate_mce_tokens() {
-    mce_fields
-      .iter()
-      .map(|field| {
-        let field_ident = &field.ident;
-        let payload_ty = unwrap_option_vec_type(&field.ty);
-        let alternate_content_expr = if box_inner_type(&payload_ty).is_some() {
-          quote! { alternate_content.as_mut() }
-        } else {
-          quote! { &mut alternate_content }
-        };
-        // MCE is conceptually expanded before the selected child is matched
-        // against the surrounding particle. When multiple static
-        // AlternateContent slots are separated only by optional children, the
-        // initial XML parse cannot unambiguously assign an AlternateContent
-        // node to one slot. Accept every promoted child supported by the
-        // containing type here; the selected child's QName determines its
-        // actual field.
-        let mut seen_children = std::collections::HashSet::new();
-        let parse_arms = mce_fields
-          .iter()
-          .flat_map(|field| field.children.iter())
-          .filter(|child| seen_children.insert(child.to_string()))
-          .map(|child| {
-            mce_replacement_parse_arms
-              .get(&child.to_string())
-              .cloned()
-              .ok_or_else(|| {
-                syn::Error::new_spanned(
-                  child,
-                  "sdk mce child must name a child, empty_child, or text_child field",
-                )
-              })
-          })
-          .collect::<syn::Result<Vec<_>>>()?;
-        Ok(quote! {
-          for mut alternate_content in std::mem::take(&mut self.#field_ident) {
-            crate::mce::process_alternate_content_children(
-              #alternate_content_expr,
-              settings,
-              context,
-              |child_xml, child_context| {
-                let mut child_reader = crate::common::XmlReader::from_bytes(child_xml.as_ref())?;
-                loop {
-                  match child_reader.next()? {
-                    crate::common::PayloadEvent::Start(e, next_empty) => {
-                      child_reader.enter_root(&e, next_empty)?;
-                      let event_name = e.local_name();
-                      match event_name {
-                        #( #parse_arms )*
-                        _ => {
-                          return Err(crate::common::unexpected_tag(
-                            stringify!(#ident),
-                            "static MCE child",
-                            event_name,
-                          ));
-                        }
-                      }
-                      return Ok(());
-                    }
-                    crate::common::PayloadEvent::Eof => {
-                      return Err(crate::common::unexpected_eof(stringify!(#ident)));
-                    }
-                    _ => {}
-                  }
-                }
-              },
-            )?;
-          }
-        })
-      })
-      .collect::<syn::Result<Vec<_>>>()?
-  } else {
-    Vec::new()
-  };
-  let mce_choice_process_tokens = if generate_mce_tokens() {
-    choice_fields
-      .iter()
-      .map(mce_process_choice_field_tokens)
-      .collect::<Vec<_>>()
-  } else {
-    Vec::new()
-  };
-  let mut mce_choice_impl_keys = std::collections::HashSet::new();
-  let mce_choice_impl_tokens = if generate_mce_tokens() {
-    choice_fields
-      .iter()
-      .filter_map(|field| {
-        let choice_ty = unwrap_option_vec_type(&field.ty);
-        mce_choice_impl_keys
-          .insert(quote! { #choice_ty }.to_string())
-          .then(|| mce_choice_impl_tokens(field, &default_dispatch_prefix))
-      })
-      .collect::<syn::Result<Vec<_>>>()?
-  } else {
-    Vec::new()
-  };
-  let (mce_context_push_tokens, mce_context_process_tokens, mce_context_pop_tokens) =
-    if generate_mce_tokens() {
-      mce_context_scope_tokens(
-        &xmlns_fields,
-        mc_ignorable_field.as_ref(),
-        mc_preserve_attributes_field.as_ref(),
-        mc_preserve_elements_field.as_ref(),
-        mc_process_content_field.as_ref(),
-        mc_must_understand_field.as_ref(),
-      )
-    } else {
-      (quote! {}, quote! {}, quote! {})
-    };
-  let mce_static_field_process_tokens = if mce_fields.is_empty() {
-    quote! {}
-  } else {
-    quote! {
-      {
-        #mce_context_process_tokens
-        #( #mce_static_field_select_tokens )*
-      }
-    }
-  };
-  let public_mce_method_tokens = has_xml_header.then(|| {
-    quote! {
-      #[inline]
-      pub fn process_mce(
-        &mut self,
-        settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-      ) -> Result<(), crate::common::SdkError> {
-        if matches!(
-          settings.process_mode,
-          crate::sdk::MarkupCompatibilityProcessMode::NoProcess
-        ) {
-          return Ok(());
-        }
-        let context = crate::mce::MceContext::default();
-        let _ = self.process_mce_with_context(settings, &context)?;
-        Ok(())
-      }
-    }
-  });
-  let mce_method_inline = (!has_mce_element_action
-    && mce_fields.is_empty()
-    && mce_static_attr_process_tokens.is_empty()
-    && child_fields.is_empty()
-    && choice_fields.is_empty()
-    && !has_mc_fields
-    && !has_xmlns_fields)
-    .then(|| quote! { #[inline(always)] });
-  let mce_methods_tokens = if generate_mce_tokens() {
-    quote! {
-      #[cfg(feature = "mce")]
-      impl #impl_generics #ident #type_generics #where_clause {
-        #public_mce_method_tokens
-
-        #mce_method_inline
-        pub(crate) fn process_mce_with_context(
-          &mut self,
-          settings: &crate::sdk::MarkupCompatibilityProcessSettings,
-          context: &crate::mce::MceContext<'_>,
-        ) -> Result<crate::mce::ElementAction, crate::common::SdkError> {
-          #mce_static_field_process_tokens
-          #mce_context_push_tokens
-          #mce_context_process_tokens
-          let __mce_element_action = #mce_element_action_tokens;
-          #( #mce_static_attr_process_tokens )*
-          #( #mce_child_process_tokens )*
-          #( #mce_choice_process_tokens )*
-          #mce_context_pop_tokens
-          Ok(__mce_element_action)
-        }
-      }
-    }
-  } else {
-    quote! {}
-  };
   let public_root_from_str_tokens = if local_name.is_empty() {
     quote! {}
   } else {
@@ -6994,7 +5247,11 @@ fn expand_named_struct(
       }
     }
   };
-  let stack_frame_enum_tokens = wml_table_stack_frame_enum_tokens(wml_table_kind);
+  let stack_variant = wml_table_kind.map(|kind| match kind {
+    WmlTableStackKind::Table => quote! {Table},
+    WmlTableStackKind::Row => quote! {Row},
+    WmlTableStackKind::Cell => quote! {Cell},
+  });
   let default_read_inner_body = quote! {
     #end_qname_decl
     #( #attr_decl_tokens )*
@@ -7034,7 +5291,7 @@ fn expand_named_struct(
     };
     quote! {
       impl #impl_generics #ident #type_generics #where_clause {
-        pub(crate) fn __ooxmlsdk_read_inner_stack_start<'xml>(
+        pub(crate) fn table_read_start<'xml>(
           &mut self,
           xml_reader: &mut crate::common::XmlReader<'xml>,
           __ooxmlsdk_element: crate::common::StartTag<'xml>,
@@ -7043,10 +5300,10 @@ fn expand_named_struct(
           #stack_read_inner_start_body
         }
 
-        pub(crate) fn __ooxmlsdk_read_inner_stack_next<'xml>(
+        pub(crate) fn table_read_next<'xml>(
           &mut self,
           xml_reader: &mut crate::common::XmlReader<'xml>,
-        ) -> Result<Option<__OoxmlsdkWmlTableStackFrame>, crate::common::SdkError> {
+        ) -> Result<Option<crate::common::TableReadFrame>, crate::common::SdkError> {
           #stack_children_loop_tokens
         }
       }
@@ -7079,106 +5336,17 @@ fn expand_named_struct(
       ));
     }
     let stack_start_body = stack_body_write_tokens_for(&stack_prefix_write_tokens);
-    let stack_next_body = build_wml_table_stack_choice_next_tokens(
-      kind,
+    let stack_next_body = choice_write_match(
+      Some(kind),
       &recursive_choice_ty,
       &recursive_choice_field.items,
       &tag_prefix,
       false,
     )?;
-    let stack_driver_tokens = if kind == WmlTableStackKind::Table {
-      quote! {
-        pub(crate) fn __ooxmlsdk_write_inner_stack<W: std::io::Write>(
-          &self,
-          writer: &mut W,
-        ) -> Result<bool, std::io::Error> {
-          self.__ooxmlsdk_write_inner_stack_start(writer)?;
-          let mut __ooxmlsdk_stack = Vec::<__OoxmlsdkWmlTableWriteFrame<'_>>::new();
-          __ooxmlsdk_stack.push(__OoxmlsdkWmlTableWriteFrame::Table(self.table_choice2.iter()));
-          while !__ooxmlsdk_stack.is_empty() {
-            let __ooxmlsdk_next_frame = {
-              let __ooxmlsdk_frame = __ooxmlsdk_stack.last_mut().expect("WML table write frame");
-              match __ooxmlsdk_frame {
-                __OoxmlsdkWmlTableWriteFrame::Table(choices) => {
-                  Table::__ooxmlsdk_write_inner_stack_next(writer, choices)?
-                }
-                __OoxmlsdkWmlTableWriteFrame::Row(choices) => {
-                  TableRow::__ooxmlsdk_write_inner_stack_next(writer, choices)?
-                }
-                __OoxmlsdkWmlTableWriteFrame::Cell(choices) => {
-                  TableCell::__ooxmlsdk_write_inner_stack_next(writer, choices)?
-                }
-              }
-            };
-            if let Some(__ooxmlsdk_next_frame) = __ooxmlsdk_next_frame {
-              __ooxmlsdk_stack.push(__ooxmlsdk_next_frame);
-            } else {
-              let __ooxmlsdk_frame = __ooxmlsdk_stack.pop().expect("WML table write frame");
-              match __ooxmlsdk_frame {
-                __OoxmlsdkWmlTableWriteFrame::Table(_) => {
-                  Table::__ooxmlsdk_write_inner_stack_end(writer)?;
-                }
-                __OoxmlsdkWmlTableWriteFrame::Row(_) => {
-                  TableRow::__ooxmlsdk_write_inner_stack_end(writer)?;
-                }
-                __OoxmlsdkWmlTableWriteFrame::Cell(_) => {
-                  TableCell::__ooxmlsdk_write_inner_stack_end(writer)?;
-                }
-              }
-            }
-          }
-          Ok(true)
-        }
-      }
-    } else {
-      quote! {}
-    };
-    let clear_recursive_tables_tokens = if kind == WmlTableStackKind::Table {
-      quote! {
-        pub fn clear_recursive_tables(&mut self) {
-          fn __ooxmlsdk_clear_table_choice2(
-            __ooxmlsdk_choices: &mut Vec<TableChoice2>,
-            __ooxmlsdk_stack: &mut Vec<std::boxed::Box<Table>>,
-          ) {
-            for __ooxmlsdk_choice in __ooxmlsdk_choices {
-              if let TableChoice2::TableRow(__ooxmlsdk_row) = __ooxmlsdk_choice {
-                for __ooxmlsdk_row_choice in &mut __ooxmlsdk_row.table_row_choice {
-                  if let TableRowChoice::TableCell(__ooxmlsdk_cell) = __ooxmlsdk_row_choice {
-                    for __ooxmlsdk_cell_choice in __ooxmlsdk_cell
-                      .table_cell_choice
-                      .extract_if(.., |__ooxmlsdk_cell_choice| {
-                        matches!(__ooxmlsdk_cell_choice, TableCellChoice::Table(_))
-                      })
-                    {
-                      let TableCellChoice::Table(__ooxmlsdk_table) = __ooxmlsdk_cell_choice else {
-                        unreachable!("filtered WML table choice");
-                      };
-                      __ooxmlsdk_stack.push(__ooxmlsdk_table);
-                    }
-                  }
-                }
-              }
-            }
-          }
-
-          let mut __ooxmlsdk_stack = Vec::<std::boxed::Box<Table>>::new();
-          __ooxmlsdk_clear_table_choice2(&mut self.table_choice2, &mut __ooxmlsdk_stack);
-          while let Some(mut __ooxmlsdk_table) = __ooxmlsdk_stack.pop() {
-            __ooxmlsdk_clear_table_choice2(
-              &mut __ooxmlsdk_table.table_choice2,
-              &mut __ooxmlsdk_stack,
-            );
-          }
-        }
-      }
-    } else {
-      quote! {}
-    };
     quote! {
       impl #impl_generics #ident #type_generics #where_clause {
-        #clear_recursive_tables_tokens
 
-        pub(crate) fn __ooxmlsdk_write_inner_stack_start<W: std::io::Write>(
+        pub(crate) fn table_write_start<W: std::io::Write>(
           &self,
           writer: &mut W,
         ) -> Result<(), std::io::Error> {
@@ -7192,37 +5360,57 @@ fn expand_named_struct(
           #stack_start_body
         }
 
-        pub(crate) fn __ooxmlsdk_write_inner_stack_next<'a, W: std::io::Write>(
+        pub(crate) fn table_write_next<'a, W: std::io::Write>(
           writer: &mut W,
           choices: &mut std::slice::Iter<'a, #recursive_choice_ty>,
-        ) -> Result<Option<__OoxmlsdkWmlTableWriteFrame<'a>>, std::io::Error> {
-          #stack_next_body
+        ) -> Result<Option<crate::common::TableWriteFrame<'a>>, std::io::Error> {
+          for choice in choices {
+            #stack_next_body
+          }
+          Ok(None)
         }
-
-        pub(crate) fn __ooxmlsdk_write_inner_stack_end<W: std::io::Write>(
-          writer: &mut W,
-        ) -> Result<(), std::io::Error> {
-          #end_tag
-          Ok(())
-        }
-
-        #stack_driver_tokens
       }
     }
   } else {
     quote! {}
   };
-  let read_inner_body = default_read_inner_body.clone();
-  let write_inner_body = write_inner_body_tokens(quote! {
-    #special_namespace_write_tokens
-    #( #attr_write_tokens )*
-    #mc_ignorable_write_tokens
-    #mc_preserve_attributes_write_tokens
-    #mc_preserve_elements_write_tokens
-    #mc_process_content_write_tokens
-    #mc_must_understand_write_tokens
-    #body_write_tokens
-  });
+  let (read_inner_body, write_inner_body) = if let Some(variant) = stack_variant {
+    let field = match wml_table_kind.unwrap() {
+      WmlTableStackKind::Table => quote!(table_choice2),
+      WmlTableStackKind::Row => quote!(table_row_choice),
+      WmlTableStackKind::Cell => quote!(table_cell_choice),
+    };
+    (
+      quote! {
+        let mut root=Self::default();
+        if root.table_read_start(xml_reader,__ooxmlsdk_element,empty_tag)? {
+          return Ok(root);
+        }
+        let frame = crate::common::TableReadFrame::#variant(root);
+        let crate::common::TableReadFrame::#variant(value)=frame.read(xml_reader)? else {unreachable!()};
+        Ok(value)
+      },
+      quote! {
+        self.table_write_start(writer)?;
+        crate::common::TableWriteFrame::#variant(self.#field.iter()).write(writer)?;
+        Ok(false)
+      },
+    )
+  } else {
+    (
+      default_read_inner_body,
+      quote! {
+        #special_namespace_write_tokens
+        #( #attr_write_tokens )*
+        #mc_ignorable_write_tokens
+        #mc_preserve_attributes_write_tokens
+        #mc_preserve_elements_write_tokens
+        #mc_process_content_write_tokens
+        #mc_must_understand_write_tokens
+        #body_write_tokens
+      },
+    )
+  };
   let validator_methods_tokens = validator_methods_tokens(quote! {
     #( #attr_validate_tokens )*
     #( #child_validate_tokens )*
@@ -7258,8 +5446,6 @@ fn expand_named_struct(
     quote! {}
   };
   Ok(quote! {
-    #( #mce_choice_impl_tokens )*
-    #stack_frame_enum_tokens
     #stack_read_inner_method_tokens
     #stack_write_inner_method_tokens
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {
@@ -7285,7 +5471,6 @@ fn expand_named_struct(
 
     #validator_impl_tokens
 
-    #mce_methods_tokens
 
     #public_root_from_str_tokens
 

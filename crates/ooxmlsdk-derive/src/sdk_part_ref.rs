@@ -363,11 +363,7 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
     quote! {
       #( #attrs )*
       PartKind::#variant_ident => {
-        let root = <#root_ty as crate::sdk::SdkType>::from_bytes(bytes)?;
-        #[cfg(feature = "mce")]
-        let mut root = root;
-        #[cfg(feature = "mce")]
-        root.process_mce(&open_settings.markup_compatibility_process_settings)?;
+        let root = crate::common::parse_root_part::<#root_ty>(bytes, open_settings)?;
         Ok(Some(Self::#variant_ident(Box::new(root))))
       },
     }
@@ -484,8 +480,6 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
         let Some(part) = storage.part(part_slot) else {
           return Ok(None);
         };
-        #[cfg(not(feature = "mce"))]
-        let _ = open_settings;
         let expected_content_type = match part.kind() {
           #( #root_content_type_arms )*
           _ => return Ok(None),

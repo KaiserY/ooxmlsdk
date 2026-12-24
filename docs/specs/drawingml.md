@@ -854,10 +854,9 @@ Schema type `CT_RegularTextRun`.
 </a:r>
 ```
 
-`<a:rPr>` (optional) and `<a:t>` (required). The `<a:t>` element contains
-the raw text string; it should preserve leading and trailing whitespace by
-using `xml:space="preserve"` when significant whitespace is present, though
-in practice many producers omit this.
+`<a:rPr>` is optional and `<a:t>` is required. Keep the text of `a:t`,
+including spaces at run boundaries. See the
+[PowerPoint whitespace experiments](xml_space.md#powerpoint).
 
 ### 9.6 Run Properties (`<a:rPr>`)
 

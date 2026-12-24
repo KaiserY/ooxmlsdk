@@ -492,53 +492,20 @@ standard `xml:space` attribute from the XML namespace.
 
 ### 6.2 `xml:space="preserve"` — Whitespace Handling
 
-**The XML specification defines two whitespace-handling modes for element
-content:**
-
-- **Default mode** (no `xml:space` attribute, or `xml:space="default"`): XML
-  processors MAY trim leading and trailing whitespace from the element's text
-  content. Word processors that consume OOXML MUST treat the absence of
-  `xml:space` on `<w:t>` as permission to discard leading and trailing spaces.
-
-- **Preserved mode** (`xml:space="preserve"`): The element's whitespace must
-  be preserved exactly as written. No trimming is permitted.
-
-**The OOXML rule for producers:** A producer MUST set `xml:space="preserve"` on
-`<w:t>` whenever the text content:
-- begins with one or more space characters (U+0020), or
-- ends with one or more space characters, or
-- consists entirely of space characters (the "space-only run").
-
-**The parser rule for consumers:** If `xml:space` is absent from `<w:t>`,
-a conforming parser MUST NOT preserve leading or trailing whitespace on the
-text value. This is not a Word-specific rule — it is what the XML specification
-requires all XML processors to do.
-
-**Correct examples:**
+Preserve the decoded text and any explicit `xml:space` declaration during
+a round trip. When authoring a run, mark significant boundary spaces on
+`w:t` itself. This keeps the intent clear even if the run later moves to a
+document with a different default.
 
 ```xml
-<!-- Text with leading space: MUST have xml:space="preserve" -->
 <w:t xml:space="preserve"> Hello</w:t>
-
-<!-- Text with trailing space: MUST have xml:space="preserve" -->
 <w:t xml:space="preserve">Hello </w:t>
-
-<!-- Space-only run: MUST have xml:space="preserve" -->
 <w:t xml:space="preserve"> </w:t>
-
-<!-- Text with internal spaces only: xml:space NOT required -->
 <w:t>Hello world</w:t>
-
-<!-- Text with no spaces at all: xml:space NOT required -->
-<w:t>Hello</w:t>
 ```
 
-**Incorrect example (space will be lost on round-trip):**
-
-```xml
-<!-- WRONG: leading space will be trimmed by XML processors -->
-<w:t> Hello</w:t>
-```
+See §13 for Word's rendering rules and the [Office comparison](xml_space.md)
+for the differences between XML inheritance and application behavior.
 
 ### 6.3 Entity Encoding in `<w:t>`
 
@@ -1316,34 +1283,25 @@ different editing sessions.
 
 ## 13. Whitespace Rules
 
-### 13.1 XML Whitespace Specification
+### 13.1 XML whitespace
 
-The XML 1.0 specification says: the `xml:space` attribute with the value
-`preserve` signals to an application that whitespace in the element's content
-must be preserved. The value `default` (or absence of the attribute) allows
-applications to decide whether to preserve whitespace.
+[XML 1.0 §2.10](https://www.w3.org/TR/xml/#sec-white-space) gives an
+omitted declaration and an explicit `default` different meanings. Omission
+inherits the surrounding intent. An explicit reset restores the
+application's default handling. The XML reader passes text to the consumer.
 
-OOXML processors (Word, LibreOffice, online editors) treat absence of
-`xml:space` on `<w:t>` as authorisation to strip leading and trailing
-whitespace from the text node.
+### 13.2 Authoring significant spaces
 
-### 13.2 Producer Rules: When MUST `xml:space="preserve"` Be Set?
+Write `xml:space="preserve"` on `w:t` when leading, trailing or space-only
+text matters. Internal spaces alone need no special handling.
 
-A producer MUST add `xml:space="preserve"` to `<w:t>` in all of these cases:
+### 13.3 Reading text for Word layout
 
-1. The text starts with a space: `" Hello"`, `"  Hello"`.
-2. The text ends with a space: `"Hello "`, `"Hello  "`.
-3. The text is entirely whitespace (space characters): `" "`, `"   "`.
-4. The text has no other characters and would become empty after stripping.
-
-**Mnemonic:** If stripping leading and trailing spaces from the text would
-change what the document displays, `xml:space="preserve"` is required.
-
-### 13.3 Consumer Rules: What to Do When `xml:space` Is Absent
-
-When `<w:t>` has no `xml:space` attribute, a conforming consumer MUST apply
-XML whitespace stripping: trim leading and trailing space characters. Internal
-whitespace (between non-space characters) is preserved in both modes.
+In the [desktop Word probes](xml_space.md#word), a local `w:t` declaration
+took precedence over the setting on `w:document`. Word ignored declarations
+on `w:body`, `w:p` and `w:r`. With no effective preservation, Word trimmed
+edge spaces and retained internal spaces. Keep this decision in layout so
+editing the document can still recover the source text.
 
 ### 13.4 Common Whitespace Patterns
 
@@ -1379,21 +1337,20 @@ All three patterns are valid. The space-only run (`Pattern 1`) is the most
 common in documents produced by Word when the space character has its own
 distinct formatting.
 
-**Incorrect — space will be lost:**
+Under Word's default handling, both examples below lose a boundary space.
+A document-wide `preserve` setting changes the result.
 
 ```xml
-<!-- WRONG: leading space stripped because xml:space absent -->
 <w:r><w:t> </w:t></w:r>
-
-<!-- WRONG: trailing space stripped -->
 <w:r><w:t>Hello </w:t></w:r>
 ```
 
 ### 13.5 `xml:space` on `<w:instrText>` and `<w:delText>`
 
-The same rules apply to `<w:instrText>` and `<w:delText>`, which share the
-`CT_Text` type. Field instruction text commonly contains significant leading
-spaces (e.g., `" HYPERLINK \"url\""`) and MUST carry `xml:space="preserve"`.
+Both elements use `CT_Text`. Retain explicit settings on each. In the
+field-code probe, Word applied the same local and document defaults to
+`w:instrText` as to `w:t`. Mark significant spaces locally when writing
+field instructions.
 
 ---
 
@@ -1405,7 +1362,8 @@ that handle WML paragraphs and runs.
 ### 14.1 Stripping `xml:space="preserve"` on `<w:t>`
 
 **Failure:** The parser reads `<w:t xml:space="preserve"> </w:t>` but writes
-`<w:t> </w:t>` (dropping the attribute). On re-read, the space is stripped.
+`<w:t> </w:t>` (dropping the attribute). Word drops the space under its
+default handling.
 
 **Impact:** Silent data loss. Single spaces between formatted runs disappear.
 Spaces adjacent to tab characters, field codes, or line breaks vanish. The
@@ -1486,9 +1444,8 @@ factor of 50. A 12pt font becomes either 600pt or 0.24pt.
 
 **Failure:** Generating `<w:t> </w:t>` for a space-only text node.
 
-**Impact:** The single space is stripped on re-read by any conforming XML
-parser. The document loses all spaces that were represented as single-space
-runs.
+**Impact:** Word drops the space when the document uses default
+whitespace handling. Adjacent words can run together.
 
 **Fix:** Always emit `<w:t xml:space="preserve"> </w:t>` for space-only runs.
 

@@ -290,13 +290,12 @@ Child element order (schema-defined):
 
 ### 5.4 `<x:t>` — Text Element
 
-Schema type `CT_Xstring`. Simple text content. Carries the `xml:space`
-attribute in the XML namespace.
-
-**`xml:space="preserve"` rule:** The same rule as WML `<w:t>` applies:
-
-> A producer MUST set `xml:space="preserve"` on `<x:t>` whenever the text
-> value begins with a space, ends with a space, or consists entirely of spaces.
+The transitional schema uses `ST_Xstring`. Excel also accepts
+[`xml:space` on spreadsheet text](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/82ad64a7-401b-4f34-9319-3600b16b2791).
+In the [Office probes](xml_space.md#excel), the nearest explicit declaration
+controlled edge spaces. Shared strings inherited within the SST part and
+inline strings within the worksheet. A local `default` reset an inherited
+`preserve`. When writing new text, mark significant spaces on the leaf.
 
 ```xml
 <x:t>No surrounding spaces</x:t>
@@ -408,13 +407,9 @@ children in order are:
 
 ### 7.1 Missing `xml:space="preserve"` on `<x:t>`
 
-**Failure:** Writing `<x:t> leading space</x:t>` without `xml:space="preserve"`.
-
-**Impact:** Leading and trailing spaces are silently stripped on re-parse.
-String values appear wrong or truncated.
-
-**Fix:** Apply the same rule as WML: emit `xml:space="preserve"` whenever the
-text starts or ends with a space character.
+Excel drops the leading space in `<x:t> leading space</x:t>` when no
+`preserve` setting applies. Put the declaration on `x:t` to keep the text
+independent of its surrounding context.
 
 ### 7.2 Confusing `<x:rFont>` with `<x:name>` in Rich-Text Runs
 

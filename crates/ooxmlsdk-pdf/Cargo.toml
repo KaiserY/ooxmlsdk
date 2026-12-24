@@ -21,7 +21,7 @@ jiff = { workspace = true }
 kurbo = { workspace = true }
 libjpeg-turbo-rs = { workspace = true }
 olecfsdk = { workspace = true }
-ooxmlsdk = { workspace = true, features = ["parts", "mce"] }
+ooxmlsdk = { workspace = true, features = ["parts"] }
 ooxmlsdk-fonts = { workspace = true }
 ooxmlsdk-layout = { workspace = true }
 ooxmlsdk-render = { workspace = true, features = ["svg"] }

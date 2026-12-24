@@ -122,6 +122,16 @@ pub(crate) fn write_integer_value<I: itoa::Integer + Into<i128>>(
   if (0..=9).contains(&n) {
     return writer.write_all(&[b'0' + n as u8]);
   }
+  write_decimal(writer, value)
+}
+
+// Keep the single-digit case inline without instantiating the formatter in
+// every generated writer that emits an integer attribute.
+#[inline(never)]
+fn write_decimal(
+  writer: &mut impl std::io::Write,
+  value: impl itoa::Integer,
+) -> std::io::Result<()> {
   writer.write_all(itoa::Buffer::new().format(value).as_bytes())
 }
 

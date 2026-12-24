@@ -68,7 +68,7 @@ See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 - `validators` adds schema and package validation APIs.
 
 Generated schema and XML APIs remain available with `--no-default-features`.
-The core SDK and derive crates require Rust 1.88. The workspace uses Rust 2024.
+The core SDK and derive crates require Rust 1.89. The workspace uses Rust 2024.
 
 ## API and compatibility
 

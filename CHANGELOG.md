@@ -20,6 +20,8 @@
 
 ### 0.17.0
 
+- Update `zip` to 9.10.1, `thiserror` to 2.0.24, `itoa` to 1.0.19,
+  `memchr` to 2.8.4 and `syn` to 3.0.10.
 - Replace the core `quick-xml` dependency with a UTF-8 reader. Package parts
   borrow tags and text. Buffered inputs can split a token across reads.
 - Share generated parsers and attribute writers across schema types.
@@ -36,6 +38,7 @@
 
 #### Breaking Changes
 
+- `ooxmlsdk` and `ooxmlsdk-derive` now require Rust 1.89.
 - Configure MCE through `OpenSettings` when opening a package. Remove calls
   to `process_mce()` on parsed roots. The `parts` feature now includes all MCE
   modes. Remove `mce` from Cargo features for both `ooxmlsdk` and

@@ -27,6 +27,9 @@
   Preserve XML Schema spellings for infinities and NaN.
 - Decode UTF-16 relationship and content type metadata when opening packages.
 - Escape `]]>` in element text so decoded character references round-trip.
+- Read Visio `FaceName` entries that use `NameU` without `ID` or `Name`.
+  Preserve both `Panos` and `Panose`. In `ooxmlsdk-visio`, `add_face_name`
+  follows the existing font table's naming convention.
 
 #### Breaking Changes
 
@@ -36,20 +39,10 @@
   `QuickEncodingError`, `AttrError` and `EscapeError`. Update exhaustive matches.
 - The internal `SdkType::read_inner` hook takes the SDK reader and start tag.
   Use `from_bytes` or `from_reader` to read a root.
-
-## Unreleased
-
-### Breaking Changes
-
 - Visio `FaceName` makes `id` and `name` optional and adds `name_u` and
   `panos`. Update field accesses and complete struct literals.
 
-### Fixed
-
-- Read Visio drawings whose `FaceName` elements carry only `NameU`.
-  `add_face_name` in `ooxmlsdk-visio` now also writes `NameU`.
-
-## 0.16.0
+### 0.16.0
 
 #### Breaking Changes
 

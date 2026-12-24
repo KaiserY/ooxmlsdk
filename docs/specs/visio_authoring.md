@@ -213,16 +213,22 @@ assigns the next tab `IX`.
 `FaceNames` stores a `FaceName`. Drawing files identify it by `NameU`, as the
 [element reference](https://learn.microsoft.com/en-us/office/client-developer/visio/facename-element-facenames_type-complextypevisio-xml)
 and `ms-vsdx.xsd` describe, and omit the `ID` and `Name` that `visio-main.xsd`
-requires. The reader accepts either form. The writer stores `ID`, `Name`, and
-`NameU`. `Colors` stores a `ColorEntry` with `IX` and `RGB`. `Character` `Font`
-can store the face id or the font name. This layer does not resolve the face to
-a theme font.
+requires. The reader accepts either form and preserves existing entries.
+
+If a font table uses `NameU`, `add_face_name` writes only `NameU` for a new
+entry. Use the name in the `Character` section's `Font` cell. The numeric
+argument is unused in this case. For an empty or ID-based table the helper
+keeps the supplied `ID` and `Name` so callers can reference the font by ID.
+It does not rewrite existing cells or resolve theme fonts.
+
+`Colors` stores a `ColorEntry` with `IX` and `RGB`.
 
 ## Tests
 
-Each write has a round trip through the generated XML in `ooxmlsdk-visio`
-tests: set the value, serialize, parse, and read the same stored fields.
-Opening the file in Visio is a later check.
+Run `cargo test -p ooxmlsdk-visio` to verify stored values through the
+generated XML. In the test suite, `cargo test -p ooxmlsdk-visio-test`
+edits and reopens VSDX and VSDM fixtures and checks the embedded VBA project
+byte for byte. Opening the files in Visio is a separate check.
 
 ## Out of scope
 

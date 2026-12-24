@@ -350,7 +350,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
   let face = &drawing.face_names.as_ref().unwrap().face_name[0];
   assert_eq!(face.id, Some(3));
   assert_eq!(face.name.as_deref(), Some("Calibri"));
-  assert_eq!(face.name_u.as_deref(), Some("Calibri"));
+  assert_eq!(face.name_u, None);
   assert_eq!(
     drawing.colors.as_ref().unwrap().color_entry[0].rgb,
     "#FF0000"

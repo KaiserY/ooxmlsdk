@@ -4,10 +4,10 @@ Visio package editing and stored ShapeSheet values for
 [`ooxmlsdk`](https://crates.io/crates/ooxmlsdk). The crate shares its typed XML
 and package model with the core SDK.
 
-**Status:** experimental workspace crate; publication is deferred. Six real
-Apache POI VSDX/VSDM fixtures open, accept a document edit, and reopen after
-saving. Attributes that the schema does not declare, such as `xml:space` on a
-part root, are not kept when that part is rewritten.
+**Status:** experimental workspace crate. Publication is deferred. Font edits
+survive saving and reopening six Apache POI and two LibreOffice drawings
+(seven VSDX and one VSDM). Rewriting a part drops attributes outside the
+schema, such as `xml:space` on the part root.
 
 ```rust,no_run
 use ooxmlsdk_visio::{Ids, minimal_drawing};

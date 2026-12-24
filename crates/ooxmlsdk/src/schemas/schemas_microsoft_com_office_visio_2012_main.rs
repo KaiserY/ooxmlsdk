@@ -654,9 +654,9 @@ pub struct SectionDef {
 #[sdk(qname = "visio:FaceName")]
 pub struct FaceName {
   #[sdk(attr(qname = ":ID"))]
-  pub id: crate::simple_type::UInt32Value,
+  pub id: Option<crate::simple_type::UInt32Value>,
   #[sdk(attr(qname = ":Name"))]
-  pub name: crate::simple_type::StringValue,
+  pub name: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":UnicodeRanges"))]
   pub unicode_ranges: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":CharSets"))]
@@ -665,6 +665,12 @@ pub struct FaceName {
   pub panose: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":Flags"))]
   pub flags: Option<crate::simple_type::UInt32Value>,
+  /// Font name.
+  #[sdk(attr(qname = ":NameU"))]
+  pub name_u: Option<crate::simple_type::StringValue>,
+  /// Font panose signature.
+  #[sdk(attr(qname = ":Panos"))]
+  pub panos: Option<crate::simple_type::StringValue>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(qname = "visio:Row")]

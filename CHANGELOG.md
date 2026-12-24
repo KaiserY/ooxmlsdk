@@ -37,6 +37,18 @@
 - The internal `SdkType::read_inner` hook takes the SDK reader and start tag.
   Use `from_bytes` or `from_reader` to read a root.
 
+## Unreleased
+
+### Breaking Changes
+
+- Visio `FaceName` makes `id` and `name` optional and adds `name_u` and
+  `panos`. Update field accesses and complete struct literals.
+
+### Fixed
+
+- Read Visio drawings whose `FaceName` elements carry only `NameU`.
+  `add_face_name` in `ooxmlsdk-visio` now also writes `NameU`.
+
 ## 0.16.0
 
 #### Breaking Changes

@@ -37,7 +37,7 @@
 - The internal `SdkType::read_inner` hook takes the SDK reader and start tag.
   Use `from_bytes` or `from_reader` to read a root.
 
-### 0.16.0
+## 0.16.0
 
 #### Breaking Changes
 

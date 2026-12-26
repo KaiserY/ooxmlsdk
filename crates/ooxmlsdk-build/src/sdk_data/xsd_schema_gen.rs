@@ -46,6 +46,39 @@ const VISIO_PREFIX: &str = "visio";
 const VISIO_EMITTED_TARGET_NAMESPACE: &str = "http://schemas.microsoft.com/office/visio/2012/main";
 const VISIO_RELATIONSHIP_PREFIX: &str = "http://schemas.microsoft.com/visio/2010/relationships/";
 
+/// `q_name`, property name, type and property comment of an optional attribute.
+type AddedAttribute = (&'static str, &'static str, &'static str, &'static str);
+
+/// Where drawing files differ from the attributes of one `visio-main.xsd` type.
+struct VisioAttributeFix {
+  class_name: &'static str,
+  /// Attributes the XSD requires and files omit.
+  optional: &'static [&'static str],
+  /// Attributes files store and the XSD lacks.
+  added: &'static [AddedAttribute],
+}
+
+const VISIO_ATTRIBUTE_FIXES: &[VisioAttributeFix] = &[
+  // Drawing files store the package relationship id on `Rel`. The published
+  // `Rel_Type` has no attributes.
+  VisioAttributeFix {
+    class_name: "Rel",
+    optional: &[],
+    added: &[("r:id", "Id", "StringValue", "Relationship identifier.")],
+  },
+  // Drawing files name a font with `NameU` and omit `ID` and `Name`, as the
+  // `FaceName` reference page and `ms-vsdx.xsd` describe. Every name stays
+  // optional so that a drawing written with only `ID` and `Name` still opens.
+  VisioAttributeFix {
+    class_name: "FaceName",
+    optional: &[":ID", ":Name"],
+    added: &[
+      (":NameU", "NameU", "StringValue", "Font name."),
+      (":Panos", "Panos", "StringValue", "Font panose signature."),
+    ],
+  },
+];
+
 /// Load Visio stage-1 metadata from `schemas/VisioXMLSchema/visio-main.xsd`
 /// when that file is next to `data_dir`. Returns `None` when the XSD is absent
 /// so OOXML generation still runs. The result stays in memory: this function
@@ -94,11 +127,10 @@ pub(crate) fn gen_visio_schema(
   };
   let mut schema = gen_open_xml_schema_from_xsd(&source, &cfg)?;
   schema.module_name = VISIO_MODULE_NAME.to_string();
-  widen_visio_rel(&mut schema);
-  widen_visio_face_name(&mut schema);
-  // `Comments` is also a child of the document, so the element binding is not
-  // the part-root pass. The comments part still uses that element as its root.
+  apply_visio_attribute_fixes(&mut schema);
   for schema_type in &mut schema.types {
+    // `Comments` is also a child of the document, so the element binding is not
+    // the part-root pass. The comments part still uses that element as its root.
     if schema_type.part.is_empty()
       && let Some(part_name) = cfg.part_root_elements.get(&schema_type.class_name)
     {
@@ -139,65 +171,43 @@ pub struct NamespaceGenConfig {
   pub emitted_target_namespace: Option<String>,
 }
 
-/// Drawing files store the package relationship id on `Rel`. The published
-/// `Rel_Type` has no attributes, so this stays off the alias table and off the
-/// generic XSD projection.
-fn widen_visio_rel(schema: &mut OpenXmlSchema) {
-  for schema_type in &mut schema.types {
-    if schema_type.class_name != "Rel" {
-      continue;
-    }
-    if schema_type
-      .attributes
-      .iter()
-      .any(|attribute| attribute.q_name == "r:id")
-    {
-      continue;
-    }
-    schema_type.attributes.push(OpenXmlSchemaTypeAttribute {
-      q_name: "r:id".to_string(),
-      property_name: "Id".to_string(),
-      r#type: "StringValue".to_string(),
-      property_comments: "Relationship identifier.".to_string(),
-      ..Default::default()
-    });
+fn add_optional_attribute(schema_type: &mut OpenXmlSchemaType, added: AddedAttribute) {
+  let (q_name, property_name, value_type, property_comments) = added;
+  if schema_type
+    .attributes
+    .iter()
+    .any(|attribute| attribute.q_name == q_name)
+  {
+    return;
   }
+  schema_type.attributes.push(OpenXmlSchemaTypeAttribute {
+    q_name: q_name.to_string(),
+    property_name: property_name.to_string(),
+    r#type: value_type.to_string(),
+    property_comments: property_comments.to_string(),
+    ..Default::default()
+  });
 }
 
-/// Drawing files name a font with `NameU` and omit `ID` and `Name`, as the
-/// `FaceName` reference page and `ms-vsdx.xsd` describe. `visio-main.xsd`
-/// requires `ID` and `Name` and has no `NameU`. Every name stays optional so
-/// that a drawing written with only `ID` and `Name` still opens.
-fn widen_visio_face_name(schema: &mut OpenXmlSchema) {
+/// Apply [`VISIO_ATTRIBUTE_FIXES`] to the Visio module, so the corrections stay
+/// off the alias table and off the generic XSD projection.
+fn apply_visio_attribute_fixes(schema: &mut OpenXmlSchema) {
   for schema_type in &mut schema.types {
-    if schema_type.class_name != "FaceName" {
+    let Some(fix) = VISIO_ATTRIBUTE_FIXES
+      .iter()
+      .find(|fix| fix.class_name == schema_type.class_name)
+    else {
       continue;
-    }
+    };
     for attribute in &mut schema_type.attributes {
-      if matches!(attribute.q_name.as_str(), ":ID" | ":Name") {
+      if fix.optional.contains(&attribute.q_name.as_str()) {
         attribute
           .validators
           .retain(|validator| validator.name != "RequiredValidator");
       }
     }
-    for (q_name, property_name, property_comments) in [
-      (":NameU", "NameU", "Font name."),
-      (":Panos", "Panos", "Font panose signature."),
-    ] {
-      if schema_type
-        .attributes
-        .iter()
-        .any(|attribute| attribute.q_name == q_name)
-      {
-        continue;
-      }
-      schema_type.attributes.push(OpenXmlSchemaTypeAttribute {
-        q_name: q_name.to_string(),
-        property_name: property_name.to_string(),
-        r#type: "StringValue".to_string(),
-        property_comments: property_comments.to_string(),
-        ..Default::default()
-      });
+    for &added in fix.added {
+      add_optional_attribute(schema_type, added);
     }
   }
 }
@@ -1884,9 +1894,7 @@ mod tests {
     tests
   }
 
-  #[test]
-  fn visio_part_roots_follow_relationship_parts() {
-    let root = workspace_root();
+  fn visio_parts(root: &Path) -> Vec<OpenXmlPart> {
     let mut parts = Vec::new();
     for entry in fs::read_dir(root.join("data/parts")).expect("read data/parts") {
       let path = entry.expect("part dir entry").path();
@@ -1903,6 +1911,13 @@ mod tests {
       parts.push(serde_json::from_reader::<_, OpenXmlPart>(file).expect("parse visio part"));
     }
     assert!(!parts.is_empty());
+    parts
+  }
+
+  #[test]
+  fn visio_part_roots_follow_relationship_parts() {
+    let root = workspace_root();
+    let parts = visio_parts(&root);
 
     let schema = gen_visio_schema(&root.join("data"), &parts, &HashMap::new())
       .expect("load visio schema")

@@ -173,9 +173,10 @@ A shape on the page or on the master is appended to that part's `Shapes`.
 A group child is still appended under the parent shape's `Shapes`. The caller
 sets `Type`.
 
-An instance stores `Master` and `MasterShape`. Cells the instance does not
-have still come from the master through the existing inheritance read. This
-layer does not copy the master's cells onto the instance.
+An instance stores `Master`, which `set_master_instance` writes. Its subshapes
+store `MasterShape`. Cells the instance does not have still come from the master
+through `master_shape` and `effective_cell`. This layer does not copy the
+master's cells onto the instance.
 
 ## Styles and the document sheet
 

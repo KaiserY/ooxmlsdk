@@ -32,6 +32,9 @@
   `visio/data/connections.xml`. Earlier releases repeated the directory, as in
   `visio/visio/pages/pages.xml`.
 - `VisioPagePart` declares the master parts that a page references.
+- In `ooxmlsdk-visio`, a cell that a shape does not store is read from the
+  master shape named by the nearest `Master`, then from the style sheet and its
+  parents, for direct cells and section rows.
 
 #### Breaking Changes
 
@@ -41,6 +44,11 @@
 - `VisioDocument`, `Pages`, `PageContents`, `Masters`, `MasterContents`,
   `Comments`, `DataConnections`, `DataRecordSets` and `Extensions` add `space`.
 - Visio `ValidationProperties::last_validated` is now optional.
+- In `ooxmlsdk-visio`, `master_shape` and `effective_cell` replace
+  `effective_shape_cell`, and `effective_cell` replaces `styled_shape_cell`.
+  Address cells with `CellAddress`.
+- In `ooxmlsdk-visio`, `set_master_instance` takes only the master id. It sets
+  `Master` and clears `MasterShape`. Remove the master shape id argument.
 
 ### 0.17.0
 

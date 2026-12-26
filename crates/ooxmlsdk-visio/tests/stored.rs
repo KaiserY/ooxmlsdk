@@ -9,12 +9,12 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
-  Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name, add_master,
-  add_style, append_shape, append_tab, effective_shape_cell, minimal_drawing, read_direct_cell,
-  read_document_direct_cell, read_document_section_cell, read_section_cell,
-  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, styled_shape_cell,
-  write_actions, write_connection, write_direct_cell, write_document_direct_cell,
-  write_document_section_cell, write_style_section_cell, write_user,
+  CellAddress, Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name,
+  add_master, add_style, append_shape, append_tab, effective_cell, master_shape, minimal_drawing,
+  read_direct_cell, read_document_direct_cell, read_document_section_cell, read_section_cell,
+  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, write_actions,
+  write_connection, write_direct_cell, write_document_direct_cell, write_document_section_cell,
+  write_style_section_cell, write_user,
 };
 
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -72,11 +72,7 @@ fn master_value_fills_a_missing_instance_cell() {
   let mut page = PageContents::from_bytes(&part_bytes(&page_part, &package)).unwrap();
   let shapes = page.shapes.as_mut().unwrap();
   let instance_id = append_shape(shapes, &mut ids);
-  set_master_instance(
-    shape_by_id_mut(shapes, instance_id).unwrap(),
-    master_id,
-    master_shape_id,
-  );
+  set_master_instance(shape_by_id_mut(shapes, instance_id).unwrap(), master_id);
   page_part
     .set_data(&mut package, page.to_xml().unwrap().into_bytes())
     .unwrap();
@@ -116,7 +112,20 @@ fn master_value_fills_a_missing_instance_cell() {
     id: master_id,
     shapes: master_contents.shapes.as_ref().unwrap(),
   }];
-  let value = effective_shape_cell(instance, "User", "Value", &masters)
+  let inherited = master_shape(page.shapes.as_ref().unwrap(), instance_id, &masters);
+  assert_eq!(inherited.unwrap().id, master_shape_id);
+  let address = CellAddress::Section {
+    section: SectionAddress {
+      name: "User",
+      index: None,
+    },
+    row: Some(RowAddress {
+      index: None,
+      name: Some("Cost"),
+    }),
+    cell: "Value",
+  };
+  let value = effective_cell(instance, inherited, None, address)
     .unwrap()
     .value;
   assert_eq!(value, Some("12"));
@@ -312,12 +321,18 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   assert_eq!(
-    styled_shape_cell(
+    effective_cell(
       &instance,
-      std::slice::from_ref(style),
-      StyleSlot::Line,
-      "Line",
-      "LineColor"
+      None,
+      Some((StyleSlot::Line, std::slice::from_ref(style))),
+      CellAddress::Section {
+        section: SectionAddress {
+          name: "Line",
+          index: None
+        },
+        row: None,
+        cell: "LineColor"
+      }
     )
     .unwrap()
     .value,

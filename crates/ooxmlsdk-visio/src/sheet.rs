@@ -1,8 +1,13 @@
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
   Cell, Master, Masters, Page, PageSheet, PageSheetChoice, Pages, RowUnion, RowUnionChoice,
-  Section, SectionChoice, Shape, ShapeChoice, Shapes, StyleSheet, StyleSheetChoice,
+  Section, SectionChoice, Shape, Shapes, StyleSheet,
 };
 use ooxmlsdk::simple_type::BooleanValue;
+
+use crate::cells::{
+  CellAddress, is_deleted_at, read_direct_cell, read_section_cell, read_style_direct_cell,
+  read_style_section_cell, shape_sections, style_sections,
+};
 
 /// Stored ShapeSheet fields. `formula` is the `F` attribute, not a computed result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,19 +70,15 @@ pub fn append_child_shape(parent: &mut Shape, ids: &mut crate::ids::Ids) -> u32 
   append_shape(shapes, ids)
 }
 
-/// Store the master and master-shape ids on an instance. Local cells still
-/// override the master when they are present.
-pub fn set_master_instance(shape: &mut Shape, master_id: u32, master_shape_id: u32) {
+/// Make `shape` an instance of a master. `MasterShape` is unused next to
+/// `Master`, so it is cleared. Local cells still override the master.
+pub fn set_master_instance(shape: &mut Shape, master_id: u32) {
   shape.master = Some(master_id);
-  shape.master_shape = Some(master_shape_id);
+  shape.master_shape = None;
 }
 
 pub fn shape_cell<'a>(shape: &'a Shape, section: &str, cell: &str) -> Option<CellRecord<'a>> {
-  let sections = shape.shape_choice.iter().filter_map(|choice| match choice {
-    ShapeChoice::Section(section) => Some(section),
-    _ => None,
-  });
-  cell_in_sections(sections, section, cell)
+  cell_in_sections(shape_sections(shape), section, cell)
 }
 
 /// Shapes that belong to one master, keyed by the master's id.
@@ -86,29 +87,43 @@ pub struct MasterShapes<'a> {
   pub shapes: &'a Shapes,
 }
 
-/// Local cell when the instance has one. Otherwise the master shape's stored
-/// cell, addressed by `Shape.Master` and `Shape.MasterShape`. A deleted section
-/// or row does not inherit. Formulas are not evaluated.
-pub fn effective_shape_cell<'a>(
-  shape: &'a Shape,
-  section: &str,
-  cell: &str,
+/// The master shape that the page shape `shape_id` inherits from.
+///
+/// The master is named by `Master` on the shape or on its nearest ancestor. A
+/// shape with its own `Master` inherits from the master's top-level shape, if
+/// the master has exactly one. A subshape names its master shape with
+/// `MasterShape`.
+pub fn master_shape<'a>(
+  shapes: &Shapes,
+  shape_id: u32,
   masters: &[MasterShapes<'a>],
-) -> Option<CellRecord<'a>> {
-  match local_cell(shape, section, cell) {
-    LocalCell::Found(record) => return Some(record),
-    LocalCell::Blocked => return None,
-    LocalCell::Absent => {}
-  }
-  let master_id = shape.master?;
-  let master_shape_id = shape.master_shape?;
+) -> Option<&'a Shape> {
+  let (shape, master_id) = shape_and_master(shapes, shape_id, None)?;
+  let master_id = master_id?;
   let master_shapes = masters.iter().find(|master| master.id == master_id)?.shapes;
-  let master_shape = shape_by_id(master_shapes, master_shape_id)?;
-  let (record, row) = master_cell(master_shape, section, cell)?;
-  if local_row_deleted(shape, section, row) {
-    return None;
+  if shape.master.is_none() {
+    return shape_by_id(master_shapes, shape.master_shape?);
   }
-  Some(record)
+  match master_shapes.shape.as_slice() {
+    [top] => Some(top),
+    _ => None,
+  }
+}
+
+/// A shape and the id of the master in effect for it.
+fn shape_and_master(
+  shapes: &Shapes,
+  id: u32,
+  inherited: Option<u32>,
+) -> Option<(&Shape, Option<u32>)> {
+  shapes.shape.iter().find_map(|shape| {
+    let master = shape.master.or(inherited);
+    if shape.id == id {
+      Some((shape, master))
+    } else {
+      shape_and_master(shape.shapes.as_ref()?, id, master)
+    }
+  })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,33 +133,64 @@ pub enum StyleSlot {
   Text,
 }
 
-/// Local section cell when the shape has one. Otherwise the stored cell on the
-/// style sheet named by `LineStyle`, `FillStyle`, or `TextStyle`. Theme
-/// formulas stay as text.
-pub fn styled_shape_cell<'a>(
-  shape: &'a Shape,
-  styles: &'a [StyleSheet],
-  slot: StyleSlot,
-  section: &str,
-  cell: &str,
-) -> Option<CellRecord<'a>> {
-  if let Some(local) = shape_cell(shape, section, cell) {
-    return Some(local);
+impl StyleSlot {
+  fn style_of(self, shape: &Shape) -> Option<u32> {
+    match self {
+      Self::Line => shape.line_style,
+      Self::Fill => shape.fill_style,
+      Self::Text => shape.text_style,
+    }
   }
-  let style_id = match slot {
-    StyleSlot::Line => shape.line_style,
-    StyleSlot::Fill => shape.fill_style,
-    StyleSlot::Text => shape.text_style,
-  }?;
-  let style = styles.iter().find(|style| style.id == style_id)?;
-  let sections = style
-    .style_sheet_choice
-    .iter()
-    .filter_map(|choice| match choice {
-      StyleSheetChoice::Section(section) => Some(section),
-      _ => None,
-    });
-  cell_in_sections(sections, section, cell)
+
+  fn parent_of(self, style: &StyleSheet) -> Option<u32> {
+    match self {
+      Self::Line => style.line_style,
+      Self::Fill => style.fill_style,
+      Self::Text => style.text_style,
+    }
+  }
+}
+
+/// The stored cell that applies to `shape`: its own, then the master shape's,
+/// then one from the style sheet chain of the slot.
+///
+/// The style id comes from the shape, or from the master shape when the shape
+/// has none. `Del="1"` on a section or row ends the search. `F` and `V` are
+/// returned as stored; formulas are not evaluated.
+pub fn effective_cell<'a>(
+  shape: &'a Shape,
+  master_shape: Option<&'a Shape>,
+  style: Option<(StyleSlot, &'a [StyleSheet])>,
+  address: CellAddress<'_>,
+) -> Option<CellRecord<'a>> {
+  for source in [Some(shape), master_shape].into_iter().flatten() {
+    let found = match address {
+      CellAddress::Direct(name) => read_direct_cell(source, name),
+      CellAddress::Section { section, row, cell } => read_section_cell(source, section, row, cell),
+    };
+    if found.is_some() || is_deleted_at(shape_sections(source), address) {
+      return found;
+    }
+  }
+  let (slot, styles) = style?;
+  let mut id = slot
+    .style_of(shape)
+    .or_else(|| slot.style_of(master_shape?))?;
+  // One step per style sheet at most, so a cycle of parents ends.
+  for _ in styles {
+    let sheet = styles.iter().find(|sheet| sheet.id == id)?;
+    let found = match address {
+      CellAddress::Direct(name) => read_style_direct_cell(sheet, name),
+      CellAddress::Section { section, row, cell } => {
+        read_style_section_cell(sheet, section, row, cell)
+      }
+    };
+    if found.is_some() || is_deleted_at(style_sections(sheet), address) {
+      return found;
+    }
+    id = slot.parent_of(sheet)?;
+  }
+  None
 }
 
 pub fn page_sheet_cell<'a>(
@@ -209,106 +255,4 @@ pub(crate) fn record(cell: &Cell) -> CellRecord<'_> {
 
 pub(crate) fn is_deleted(flag: Option<BooleanValue>) -> bool {
   flag.is_some_and(BooleanValue::as_bool)
-}
-
-enum LocalCell<'a> {
-  Found(CellRecord<'a>),
-  Blocked,
-  Absent,
-}
-
-#[derive(Clone, Copy)]
-struct RowKey<'a> {
-  name: Option<&'a str>,
-  kind: Option<&'a str>,
-  index: Option<u32>,
-}
-
-fn local_cell<'a>(shape: &'a Shape, section_name: &str, cell_name: &str) -> LocalCell<'a> {
-  for choice in &shape.shape_choice {
-    let ShapeChoice::Section(section) = choice else {
-      continue;
-    };
-    if section.n != section_name {
-      continue;
-    }
-    if is_deleted(section.del) {
-      return LocalCell::Blocked;
-    }
-    for item in &section.section_choice {
-      match item {
-        SectionChoice::Cell(cell) if cell.n == cell_name => return LocalCell::Found(record(cell)),
-        SectionChoice::RowUnion(row) if !is_deleted(row.del) => {
-          if let Some(found) = cell_in_row(row, cell_name) {
-            return LocalCell::Found(found);
-          }
-        }
-        _ => {}
-      }
-    }
-  }
-  LocalCell::Absent
-}
-
-fn master_cell<'a>(
-  shape: &'a Shape,
-  section_name: &str,
-  cell_name: &str,
-) -> Option<(CellRecord<'a>, Option<RowKey<'a>>)> {
-  for choice in &shape.shape_choice {
-    let ShapeChoice::Section(section) = choice else {
-      continue;
-    };
-    if section.n != section_name || is_deleted(section.del) {
-      continue;
-    }
-    for item in &section.section_choice {
-      match item {
-        SectionChoice::Cell(cell) if cell.n == cell_name => {
-          return Some((record(cell), None));
-        }
-        SectionChoice::RowUnion(row) if !is_deleted(row.del) => {
-          if let Some(found) = cell_in_row(row, cell_name) {
-            return Some((
-              found,
-              Some(RowKey {
-                name: row.n.as_deref(),
-                kind: row.t.as_deref(),
-                index: row.ix,
-              }),
-            ));
-          }
-        }
-        _ => {}
-      }
-    }
-  }
-  None
-}
-
-fn local_row_deleted(shape: &Shape, section_name: &str, row: Option<RowKey<'_>>) -> bool {
-  let Some(row) = row else {
-    return false;
-  };
-  shape.shape_choice.iter().any(|choice| {
-    let ShapeChoice::Section(section) = choice else {
-      return false;
-    };
-    if section.n != section_name || is_deleted(section.del) {
-      return false;
-    }
-    section.section_choice.iter().any(|item| {
-      let SectionChoice::RowUnion(local) = item else {
-        return false;
-      };
-      is_deleted(local.del) && same_row(local, row)
-    })
-  })
-}
-
-fn same_row(local: &RowUnion, master: RowKey<'_>) -> bool {
-  if master.name.is_some() {
-    return local.n.as_deref() == master.name;
-  }
-  local.t.as_deref() == master.kind && local.ix == master.index
 }

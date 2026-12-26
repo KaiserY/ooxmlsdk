@@ -5,7 +5,8 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
 
 use crate::sheet::{CellRecord, is_deleted, record};
 
-/// A `Section` addressed by `N`, and by `IX` when the caller sets one.
+/// A `Section` addressed by `N`, and by `IX` when the caller sets one. Set `IX`
+/// for `Geometry`, the one section that repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SectionAddress<'a> {
   pub name: &'a str,
@@ -17,6 +18,18 @@ pub struct SectionAddress<'a> {
 pub struct RowAddress<'a> {
   pub index: Option<u32>,
   pub name: Option<&'a str>,
+}
+
+/// A direct `Cell`, or a `Cell` in a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAddress<'a> {
+  Direct(&'a str),
+  Section {
+    section: SectionAddress<'a>,
+    /// `None` for a cell that sits on the section itself.
+    row: Option<RowAddress<'a>>,
+    cell: &'a str,
+  },
 }
 
 /// Read a direct `Cell` on a shape. `shape_cell` still looks only at sections.
@@ -924,13 +937,48 @@ fn named_row(name: Option<&str>, index: Option<u32>, cells: &[(&str, &str)]) -> 
   row
 }
 
-fn find_shape_section<'a>(shape: &'a Shape, address: SectionAddress<'_>) -> Option<&'a Section> {
-  shape.shape_choice.iter().find_map(|choice| {
-    let ShapeChoice::Section(section) = choice else {
-      return None;
-    };
-    section_matches(section, address).then_some(section)
+pub(crate) fn shape_sections(shape: &Shape) -> impl Iterator<Item = &Section> {
+  shape.shape_choice.iter().filter_map(|choice| match choice {
+    ShapeChoice::Section(section) => Some(section),
+    _ => None,
   })
+}
+
+pub(crate) fn style_sections(style: &StyleSheet) -> impl Iterator<Item = &Section> {
+  style
+    .style_sheet_choice
+    .iter()
+    .filter_map(|choice| match choice {
+      StyleSheetChoice::Section(section) => Some(section),
+      _ => None,
+    })
+}
+
+/// Whether the section or row at `address` carries `Del="1"`, which stops
+/// inheritance.
+pub(crate) fn is_deleted_at<'a>(
+  sections: impl Iterator<Item = &'a Section>,
+  address: CellAddress<'_>,
+) -> bool {
+  let CellAddress::Section { section, row, .. } = address else {
+    return false;
+  };
+  let row = row_target(row);
+  sections
+    .filter(|stored| section_addressed(stored, section))
+    .any(|stored| {
+      is_deleted(stored.del)
+        || row.is_some_and(|row| {
+          stored.section_choice.iter().any(|item| {
+            matches!(item, SectionChoice::RowUnion(local)
+              if is_deleted(local.del) && row_addressed(local, row))
+          })
+        })
+    })
+}
+
+fn find_shape_section<'a>(shape: &'a Shape, address: SectionAddress<'_>) -> Option<&'a Section> {
+  shape_sections(shape).find(|section| section_matches(section, address))
 }
 
 fn find_page_section<'a>(sheet: &'a PageSheet, address: SectionAddress<'_>) -> Option<&'a Section> {
@@ -959,12 +1007,7 @@ fn find_style_section<'a>(
   style: &'a StyleSheet,
   address: SectionAddress<'_>,
 ) -> Option<&'a Section> {
-  style.style_sheet_choice.iter().find_map(|choice| {
-    let StyleSheetChoice::Section(section) = choice else {
-      return None;
-    };
-    section_matches(section, address).then_some(section)
-  })
+  style_sections(style).find(|section| section_matches(section, address))
 }
 
 fn find_document_section<'a>(
@@ -1027,16 +1070,18 @@ fn new_section(address: SectionAddress<'_>) -> Section {
 }
 
 fn section_matches(section: &Section, address: SectionAddress<'_>) -> bool {
-  if section.n != address.name || is_deleted(section.del) {
-    return false;
-  }
-  address.index.is_none_or(|index| section.ix == Some(index))
+  !is_deleted(section.del) && section_addressed(section, address)
+}
+
+fn section_addressed(section: &Section, address: SectionAddress<'_>) -> bool {
+  section.n == address.name && address.index.is_none_or(|index| section.ix == Some(index))
 }
 
 fn row_matches(row: &RowUnion, address: RowAddress<'_>) -> bool {
-  if is_deleted(row.del) {
-    return false;
-  }
+  !is_deleted(row.del) && row_addressed(row, address)
+}
+
+fn row_addressed(row: &RowUnion, address: RowAddress<'_>) -> bool {
   let index_ok = address.index.is_none_or(|index| row.ix == Some(index));
   let name_ok = address
     .name

@@ -34,6 +34,7 @@
 - `VisioPagePart` declares the master parts that a page references.
 - Saving an opened package no longer adds an unused `xmlns:pct` to
   `[Content_Types].xml`.
+- Write Visio elements without the `visio:` prefix, as drawing files do.
 - In `ooxmlsdk-visio`, `Ids::from_package` continues the page, master and
   shape ids of an existing drawing.
 - In `ooxmlsdk-visio`, a cell that a shape does not store is read from the

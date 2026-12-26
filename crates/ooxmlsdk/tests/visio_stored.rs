@@ -7,6 +7,11 @@ use ooxmlsdk::sdk::SdkType;
 fn assert_rewrite_keeps<T: SdkType + PartialEq + Debug>(xml: &str, stored: &[&str]) {
   let parsed = T::from_bytes(xml.as_bytes()).unwrap();
   let written = parsed.to_xml().unwrap();
+  // Drawing files name their elements without a prefix.
+  assert!(
+    !written.contains("<visio:"),
+    "prefixed element in {written}"
+  );
   for fragment in stored {
     assert!(written.contains(fragment), "no {fragment:?} in {written}");
   }
@@ -22,6 +27,26 @@ fn cell_text_survives_rewriting() {
      </PageContents>",
     &["xml:space=\"preserve\"", ">  line1\nline2  </"],
   );
+}
+
+/// Release 0.17.0 wrote the `visio:` prefix.
+#[test]
+fn prefixed_root_opens_and_is_written_without_the_prefix() {
+  let parsed = visio::PageContents::from_bytes(
+    b"<visio:PageContents xmlns:visio=\"http://schemas.microsoft.com/office/visio/2012/main\">\
+      <visio:Shapes><visio:Shape ID=\"1\"/></visio:Shapes></visio:PageContents>",
+  )
+  .unwrap();
+  let written = parsed.to_xml().unwrap();
+  assert!(
+    !written.contains("<visio:"),
+    "prefixed element in {written}"
+  );
+  let default_namespace = " xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\"";
+  assert!(written.contains(default_namespace), "{written}");
+  let reopened = visio::PageContents::from_bytes(written.as_bytes()).unwrap();
+  assert_eq!(reopened.shapes, parsed.shapes);
+  assert_eq!(parsed.shapes.unwrap().shape[0].id, 1);
 }
 
 #[test]

@@ -673,7 +673,7 @@ pub(crate) fn schema_choice_variant_name_from_qname(qname: &str) -> String {
 fn supports_default_namespace_write(module_prefix: &str) -> bool {
   matches!(
     module_prefix,
-    "ap" | "cp" | "op" | "x" | "x14" | "xltc" | "xlrd" | "xlrd2" | "xnsv" | "pct"
+    "ap" | "cp" | "op" | "visio" | "x" | "x14" | "xltc" | "xlrd" | "xlrd2" | "xnsv" | "pct"
   )
 }
 

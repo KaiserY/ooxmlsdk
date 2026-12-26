@@ -18,7 +18,9 @@ http://schemas.microsoft.com/office/visio/2012/main
 
 The published schema file uses `http://schemas.microsoft.com/office/visio/2011/1/core`.
 Generation keeps that file URI and writes the 2012 URI on the stage-1 schema.
-The prefix in this crate is `visio`.
+The schema prefix in this crate is `visio`. Written parts declare the
+namespace as the default and name their elements without a prefix, as drawing
+files do.
 
 ## Six content types
 

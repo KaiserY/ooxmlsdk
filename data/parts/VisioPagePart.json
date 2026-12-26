@@ -7,13 +7,18 @@
   "Target": "page",
   "RootElement": "PageContents",
   "Paths": {
-    "General": "visio/pages"
+    "General": "."
   },
   "Children": [
     {
       "MaxOccursGreatThanOne": true,
       "ApiName": "ImageParts",
       "Name": "ImagePart"
+    },
+    {
+      "MaxOccursGreatThanOne": true,
+      "ApiName": "VisioMasterParts",
+      "Name": "VisioMasterPart"
     }
   ]
 }

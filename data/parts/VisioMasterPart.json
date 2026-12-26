@@ -7,7 +7,7 @@
   "Target": "master",
   "RootElement": "MasterContents",
   "Paths": {
-    "General": "visio/masters"
+    "General": "../masters"
   },
   "Children": [
     {

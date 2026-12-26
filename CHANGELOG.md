@@ -27,6 +27,11 @@
   `ValidationProperties/@LastValidated`.
 - In `ooxmlsdk-visio`, a cell without `V` reads its text. Writing a value
   removes the text.
+- New Visio parts take the locations drawing files use, such as
+  `visio/pages/page1.xml`, `visio/masters/master1.xml` and
+  `visio/data/connections.xml`. Earlier releases repeated the directory, as in
+  `visio/visio/pages/pages.xml`.
+- `VisioPagePart` declares the master parts that a page references.
 
 #### Breaking Changes
 

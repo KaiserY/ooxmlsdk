@@ -3237,6 +3237,8 @@ fn is_numbered_part_content_type(content_type: &str) -> bool {
       | "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
       | "application/vnd.openxmlformats-officedocument.wordprocessingml.printerSettings"
       | "application/vnd.openxmlformats-officedocument.presentationml.printerSettings"
+      | "application/vnd.ms-visio.master+xml"
+      | "application/vnd.ms-visio.page+xml"
   )
 }
 

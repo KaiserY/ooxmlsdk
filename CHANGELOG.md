@@ -42,6 +42,7 @@
   `add_comment` changes the same part.
 - In `ooxmlsdk-visio`, `append_geometry_row` numbers the first row of a
   Geometry section 1, as drawing files do, not 0.
+- In `ooxmlsdk-visio`, implement `Display` and `Error` for `ConnectError`.
 
 #### Breaking Changes
 

@@ -77,7 +77,42 @@ const VISIO_ATTRIBUTE_FIXES: &[VisioAttributeFix] = &[
       (":Panos", "Panos", "StringValue", "Font panose signature."),
     ],
   },
+  // Stencils flag a custom prompt the way they flag a custom name.
+  VisioAttributeFix {
+    class_name: "Master",
+    optional: &[],
+    added: &[(
+      ":IsCustomPrompt",
+      "IsCustomPrompt",
+      "BooleanValue",
+      "Whether the prompt is custom.",
+    )],
+  },
+  // Some files repeat the master's identity on the root of its contents part.
+  VisioAttributeFix {
+    class_name: "MasterContents",
+    optional: &[],
+    added: &[
+      (":ID", "Id", "UInt32Value", "Master identifier."),
+      (":Name", "Name", "StringValue", "Master name."),
+      (":NameU", "NameU", "StringValue", "Universal master name."),
+    ],
+  },
+  // Validation parts store `ShowIgnored` without `LastValidated`.
+  VisioAttributeFix {
+    class_name: "ValidationProperties",
+    optional: &[":LastValidated"],
+    added: &[],
+  },
 ];
+
+/// Drawing files declare `xml:space="preserve"` on part roots.
+const VISIO_SPACE_ATTRIBUTE: AddedAttribute = (
+  "xml:space",
+  "Space",
+  "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+  "Content Contains Significant Whitespace",
+);
 
 /// Load Visio stage-1 metadata from `schemas/VisioXMLSchema/visio-main.xsd`
 /// when that file is next to `data_dir`. Returns `None` when the XSD is absent
@@ -129,12 +164,21 @@ pub(crate) fn gen_visio_schema(
   schema.module_name = VISIO_MODULE_NAME.to_string();
   apply_visio_attribute_fixes(&mut schema);
   for schema_type in &mut schema.types {
+    // Visio stores some values, such as multi-line ones, as the text of `Cell`
+    // and omits `V`.
+    // `ms-vsdx.xsd` declares `Cell_Type` mixed.
+    if schema_type.class_name == "Cell" {
+      schema_type.text_value_type = "xsd:string".to_string();
+    }
     // `Comments` is also a child of the document, so the element binding is not
     // the part-root pass. The comments part still uses that element as its root.
     if schema_type.part.is_empty()
       && let Some(part_name) = cfg.part_root_elements.get(&schema_type.class_name)
     {
       schema_type.part = part_name.clone();
+    }
+    if !schema_type.part.is_empty() {
+      add_optional_attribute(schema_type, VISIO_SPACE_ATTRIBUTE);
     }
   }
   for schema_type in &mut schema.types {
@@ -1912,6 +1956,64 @@ mod tests {
     }
     assert!(!parts.is_empty());
     parts
+  }
+
+  #[test]
+  fn visio_schema_keeps_what_drawings_store() {
+    let root = workspace_root();
+    let schema = gen_visio_schema(&root.join("data"), &visio_parts(&root), &HashMap::new())
+      .expect("load visio schema")
+      .expect("visio-main.xsd is present");
+    let by_class = |class_name: &str| {
+      schema
+        .types
+        .iter()
+        .find(|schema_type| schema_type.class_name == class_name)
+        .unwrap_or_else(|| panic!("missing {class_name}"))
+    };
+    let assert_optional = |schema_type: &OpenXmlSchemaType, q_name: &str, value_type: &str| {
+      let label = format!("{} {q_name}", schema_type.class_name);
+      let matching = schema_type
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.q_name == q_name)
+        .collect::<Vec<_>>();
+      assert_eq!(matching.len(), 1, "{label}");
+      assert_eq!(matching[0].r#type, value_type, "{label}");
+      assert!(
+        matching[0]
+          .validators
+          .iter()
+          .all(|validator| validator.name != "RequiredValidator"),
+        "{label}"
+      );
+    };
+
+    for (class_name, q_name, value_type) in [
+      ("Master", ":IsCustomPrompt", "BooleanValue"),
+      ("MasterContents", ":ID", "UInt32Value"),
+      ("MasterContents", ":Name", "StringValue"),
+      ("MasterContents", ":NameU", "StringValue"),
+      ("ValidationProperties", ":LastValidated", "DateTimeValue"),
+    ] {
+      assert_optional(by_class(class_name), q_name, value_type);
+    }
+
+    let part_roots = schema
+      .types
+      .iter()
+      .filter(|schema_type| !schema_type.part.is_empty())
+      .collect::<Vec<_>>();
+    assert_eq!(part_roots.len(), 9);
+    for part_root in part_roots {
+      assert_optional(
+        part_root,
+        "xml:space",
+        "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+      );
+    }
+
+    assert_eq!(by_class("Cell").text_value_type, "xsd:string");
   }
 
   #[test]

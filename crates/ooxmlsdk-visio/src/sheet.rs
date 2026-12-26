@@ -199,7 +199,8 @@ fn cell_in_row<'a>(row: &'a RowUnion, cell_name: &str) -> Option<CellRecord<'a>>
 
 pub(crate) fn record(cell: &Cell) -> CellRecord<'_> {
   CellRecord {
-    value: cell.v.as_deref(),
+    // Some values, such as multi-line ones, are stored as text without `V`.
+    value: cell.v.as_deref().or(cell.xml_content.as_deref()),
     formula: cell.f.as_deref(),
     unit: cell.u.as_deref(),
     error: cell.e.as_deref(),

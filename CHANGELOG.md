@@ -18,6 +18,25 @@
 
 ## ooxmlsdk
 
+### Unreleased
+
+- Keep Visio data that `visio-main.xsd` lacks when a typed part is rewritten:
+  `Cell` text, `xml:space` on part roots, `Master/@IsCustomPrompt`, and
+  `MasterContents/@ID`, `@Name` and `@NameU`.
+- The Visio `Validation` root type reads without
+  `ValidationProperties/@LastValidated`.
+- In `ooxmlsdk-visio`, a cell without `V` reads its text. Writing a value
+  removes the text.
+
+#### Breaking Changes
+
+- Visio `Cell` adds `xml_content`, `Master` adds `is_custom_prompt`, and
+  `MasterContents` adds `id`, `name` and `name_u`. Update complete struct
+  literals.
+- `VisioDocument`, `Pages`, `PageContents`, `Masters`, `MasterContents`,
+  `Comments`, `DataConnections`, `DataRecordSets` and `Extensions` add `space`.
+- Visio `ValidationProperties::last_validated` is now optional.
+
 ### 0.17.0
 
 - Update `zip` to 9.10.1, `thiserror` to 2.0.24, `itoa` to 1.0.19,

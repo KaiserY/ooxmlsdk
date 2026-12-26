@@ -1,11 +1,12 @@
 # Visio ShapeSheet cells, text, and connects
 
 **Purpose:** How `ooxmlsdk-visio` reads the sheet that the generated XML types
-store. The effective value is the saved `V` attribute. This note does not
-define a formula engine or a PDF renderer.
+store. The effective value is the saved `V` attribute, or the cell text when
+`V` is absent. This note does not define a formula engine or a PDF renderer.
 
-**Sources used:** `schemas/VisioXMLSchema/visio-main.xsd` and the generated
-types in `schemas_microsoft_com_office_visio_2012_main`. Examples are original.
+**Sources used:** `schemas/VisioXMLSchema/visio-main.xsd`, the mixed
+`Cell_Type` in `ms-vsdx.xsd`, and the generated types in
+`schemas_microsoft_com_office_visio_2012_main`. Examples are original.
 
 ## Cell and section
 
@@ -18,6 +19,17 @@ A sheet cell is one `Cell` element. The attributes this layer reads are:
 | `F` | Formula text. It is not evaluated. |
 | `U` | Unit token, such as `IN` |
 | `E` | Stored error text |
+
+Visio stores some values, such as multi-line ones, as the cell text and writes
+no `V`:
+
+```xml
+<Cell N="Copyright">First line
+Second line</Cell>
+```
+
+Reading such a cell returns the text. Writing a value sets `V` and removes the
+text.
 
 `xsd:alternative` entries that only assert `@N` or `@T` do not become Rust
 types. `PinX` stays a `Cell`. Alternatives that add rows are folded into the
@@ -53,8 +65,9 @@ starting at 1. Lookup is by those ids:
 An instance shape points at a master with `Master` and at a shape inside that
 master with `MasterShape`.
 
-- If the instance has the cell, that cell's stored `V` wins.
-- If the instance does not have the cell, the master shape's stored `V` is used.
+- If the instance has the cell, that cell's stored value wins.
+- If the instance does not have the cell, the master shape's stored value is
+  used.
 - `Del="1"` on the section, or on the row that owns the cell, blocks inheritance
   for that section or row.
 - The formula text is copied through with the cell. It is not recalculated.

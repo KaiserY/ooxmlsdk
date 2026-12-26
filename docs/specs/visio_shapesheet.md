@@ -1,11 +1,14 @@
 # Visio ShapeSheet cells, text, and connects
 
 **Purpose:** How `ooxmlsdk-visio` reads the sheet that the generated XML types
-store. The effective value is the saved `V` attribute. This note does not
-define a formula engine or a PDF renderer.
+store. The effective value is the saved `V` attribute, or the cell text when
+`V` is absent. This note does not define a formula engine or a PDF renderer.
 
-**Sources used:** `schemas/VisioXMLSchema/visio-main.xsd` and the generated
-types in `schemas_microsoft_com_office_visio_2012_main`. Examples are original.
+**Sources used:** `schemas/VisioXMLSchema/visio-main.xsd`, the mixed
+`Cell_Type` in `ms-vsdx.xsd`, the generated types in
+`schemas_microsoft_com_office_visio_2012_main`, and
+[[MS-VSDX]](https://learn.microsoft.com/en-us/openspecs/sharepoint_protocols/ms-vsdx/).
+Section numbers below refer to [MS-VSDX]. Examples are original.
 
 ## Cell and section
 
@@ -18,6 +21,17 @@ A sheet cell is one `Cell` element. The attributes this layer reads are:
 | `F` | Formula text. It is not evaluated. |
 | `U` | Unit token, such as `IN` |
 | `E` | Stored error text |
+
+Visio stores some values, such as multi-line ones, as the cell text and writes
+no `V`:
+
+```xml
+<Cell N="Copyright">First line
+Second line</Cell>
+```
+
+Reading such a cell returns the text. Writing a value sets `V` and removes the
+text.
 
 `xsd:alternative` entries that only assert `@N` or `@T` do not become Rust
 types. `PinX` stays a `Cell`. Alternatives that add rows are folded into the
@@ -41,8 +55,13 @@ A geometry line looks like this:
 
 ## Identity
 
-`Ids` allocates page, master, and shape ids on separate counters, each
-starting at 1. Lookup is by those ids:
+`Ids` allocates page, master, and shape ids on separate counters. `Ids::new`
+starts each at 1. `Ids::from_package` continues after the largest id stored in
+a package: page ids from the pages part, master and master shortcut ids from
+the masters part, and shape ids from every page and master part, nested shapes
+included. Shapes with `Del="1"` are not counted; drawing files store deleted
+instances with `ID="4294967295"`. No id follows that one, so it is an error on
+anything that is counted. Lookup is by those ids:
 
 - `Pages` / `Page/@ID`
 - `Masters` / `Master/@ID`
@@ -50,21 +69,36 @@ starting at 1. Lookup is by those ids:
 
 ## Inheritance
 
-An instance shape points at a master with `Master` and at a shape inside that
-master with `MasterShape`.
+A shape with `Master` is an instance of that master. A subshape of an instance
+usually has no `Master`; its `MasterShape` names a shape in the master of the
+nearest ancestor that has one. When `Master` is present, `MasterShape` is
+ignored (2.3.4.2.88) and the shape inherits from the master's top-level shape.
+`master_shape` applies this to a shape id on a page.
 
-- If the instance has the cell, that cell's stored `V` wins.
-- If the instance does not have the cell, the master shape's stored `V` is used.
-- `Del="1"` on the section, or on the row that owns the cell, blocks inheritance
-  for that section or row.
-- The formula text is copied through with the cell. It is not recalculated.
+`effective_cell` addresses a direct `Cell`, or a `Cell` in a section, and
+returns the first one stored in this order:
+
+1. the shape;
+2. the master shape;
+3. the style sheet chain of the slot.
+
+[MS-VSDX] defines master and style inheritance without ordering one before the
+other. `Del="1"` on a section or row ends the search for its cells
+(2.3.4.2.81, 2.3.4.2.85). `F="Inh"`, `V="Themed"`, and formula text are
+returned as stored. Nothing is recalculated.
 
 ## Styles
 
-`LineStyle`, `FillStyle`, and `TextStyle` are style sheet ids on the document.
-If the shape does not have the requested section cell, the cell is read from
-that style sheet. A local cell wins. A formula such as
-`THEMEVAL("AccentColor")` is returned as text next to the stored `V`.
+`LineStyle`, `FillStyle`, and `TextStyle` are style sheet ids on the document
+(2.2.5.4.2). A master shape names the styles it inherits from with them
+(2.2.5.4.3), and a style sheet names its parents (2.2.5.4.4). The id comes from
+the shape, or from the master shape when the shape has none. The search follows
+the parents of the slot and ends on a cycle.
+
+Limits: an instance of a master with several top-level shapes has no shape to
+inherit from (2.2.5.4.1). The caller picks the style slot that governs a cell.
+A shape can have several `Geometry` sections, so the caller passes `IX` for the
+section and for the row.
 
 ## Text
 

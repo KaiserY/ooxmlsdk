@@ -18,6 +18,49 @@
 
 ## ooxmlsdk
 
+### Unreleased
+
+- Keep Visio data that `visio-main.xsd` lacks when a typed part is rewritten:
+  `Cell` text, `xml:space` on part roots, `Master/@IsCustomPrompt`, and
+  `MasterContents/@ID`, `@Name` and `@NameU`.
+- The Visio `Validation` root type reads without
+  `ValidationProperties/@LastValidated`.
+- In `ooxmlsdk-visio`, a cell without `V` reads its text. Writing a value
+  removes the text.
+- New Visio parts take the locations drawing files use, such as
+  `visio/pages/page1.xml`, `visio/masters/master1.xml` and
+  `visio/data/connections.xml`. Earlier releases repeated the directory, as in
+  `visio/visio/pages/pages.xml`.
+- `VisioPagePart` declares the master parts that a page references.
+- In `ooxmlsdk-visio`, `Ids::from_package` continues the page, master and
+  shape ids of an existing drawing.
+- In `ooxmlsdk-visio`, a cell that a shape does not store is read from the
+  master shape named by the nearest `Master`, then from the style sheet and its
+  parents, for direct cells and section rows.
+- In `ooxmlsdk-visio`, keep edits made through typed roots when `add_page`,
+  `add_master`, `add_style`, `add_face_name`, `add_color`, `add_author` or
+  `add_comment` changes the same part.
+- In `ooxmlsdk-visio`, `append_geometry_row` numbers the first row of a
+  Geometry section 1, as drawing files do, not 0.
+- In `ooxmlsdk-visio`, implement `Display` and `Error` for `ConnectError`.
+
+#### Breaking Changes
+
+- Visio `Cell` adds `xml_content`, `Master` adds `is_custom_prompt`, and
+  `MasterContents` adds `id`, `name` and `name_u`. Update complete struct
+  literals.
+- `VisioDocument`, `Pages`, `PageContents`, `Masters`, `MasterContents`,
+  `Comments`, `DataConnections`, `DataRecordSets` and `Extensions` add `space`.
+- Visio `ValidationProperties::last_validated` is now optional.
+- In `ooxmlsdk-visio`, `master_shape` and `effective_cell` replace
+  `effective_shape_cell`, and `effective_cell` replaces `styled_shape_cell`.
+  Address cells with `CellAddress`.
+- In `ooxmlsdk-visio`, `set_master_instance` takes only the master id. It sets
+  `Master` and clears `MasterShape`. Remove the master shape id argument.
+- In `ooxmlsdk-visio`, `write_actions`, `write_connection` and `write_control`
+  return nothing. Their new rows have `N` and no `IX`, since a row with `N` must
+  not have one. Address these rows by name.
+
 ### 0.17.0
 
 - Update `zip` to 9.10.1, `thiserror` to 2.0.24, `itoa` to 1.0.19,

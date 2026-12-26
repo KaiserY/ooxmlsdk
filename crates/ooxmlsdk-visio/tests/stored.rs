@@ -9,12 +9,12 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
-  Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name, add_master,
-  add_style, append_shape, append_tab, effective_shape_cell, minimal_drawing,
-  read_document_direct_cell, read_document_section_cell, read_section_cell,
-  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, styled_shape_cell,
-  write_actions, write_connection, write_document_direct_cell, write_document_section_cell,
-  write_style_section_cell, write_user,
+  CellAddress, Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name,
+  add_master, add_style, append_shape, append_tab, effective_cell, master_shape, minimal_drawing,
+  read_direct_cell, read_document_direct_cell, read_document_section_cell, read_section_cell,
+  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, write_actions,
+  write_connection, write_control, write_direct_cell, write_document_direct_cell,
+  write_document_section_cell, write_style_section_cell, write_user,
 };
 
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -72,11 +72,7 @@ fn master_value_fills_a_missing_instance_cell() {
   let mut page = PageContents::from_bytes(&part_bytes(&page_part, &package)).unwrap();
   let shapes = page.shapes.as_mut().unwrap();
   let instance_id = append_shape(shapes, &mut ids);
-  set_master_instance(
-    shape_by_id_mut(shapes, instance_id).unwrap(),
-    master_id,
-    master_shape_id,
-  );
+  set_master_instance(shape_by_id_mut(shapes, instance_id).unwrap(), master_id);
   page_part
     .set_data(&mut package, page.to_xml().unwrap().into_bytes())
     .unwrap();
@@ -116,7 +112,20 @@ fn master_value_fills_a_missing_instance_cell() {
     id: master_id,
     shapes: master_contents.shapes.as_ref().unwrap(),
   }];
-  let value = effective_shape_cell(instance, "User", "Value", &masters)
+  let inherited = master_shape(page.shapes.as_ref().unwrap(), instance_id, &masters);
+  assert_eq!(inherited.unwrap().id, master_shape_id);
+  let address = CellAddress::Section {
+    section: SectionAddress {
+      name: "User",
+      index: None,
+    },
+    row: Some(RowAddress {
+      index: None,
+      name: Some("Cost"),
+    }),
+    cell: "Value",
+  };
+  let value = effective_cell(instance, inherited, None, address)
     .unwrap()
     .value;
   assert_eq!(value, Some("12"));
@@ -129,8 +138,9 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   write_user(&mut shape, "Cost", &[("Value", "12")]);
-  let action_ix = write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
-  let connection_ix = write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
+  write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_control(&mut shape, "Handle", &[("X", "0.5")]);
   let tab_ix = append_tab(&mut shape, "0.5", "1");
   let page = PageContents::from_bytes(
     PageContents {
@@ -168,7 +178,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(action_ix),
+        index: None,
         name: Some("Go")
       }),
       "Menu"
@@ -185,7 +195,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(connection_ix),
+        index: None,
         name: Some("C1")
       }),
       "Y"
@@ -194,6 +204,29 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     .value,
     Some("1")
   );
+  // A named row has no `IX`.
+  for name in ["Actions", "Connection", "Control"] {
+    let section = shape.shape_choice.iter().find_map(|choice| match choice {
+      ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
+        section,
+      ) if section.n == name => Some(section),
+      _ => None,
+    });
+    let rows: Vec<_> = section
+      .unwrap()
+      .section_choice
+      .iter()
+      .filter_map(|item| {
+        match item {
+        ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::SectionChoice::RowUnion(
+          row,
+        ) => Some((row.n.is_some(), row.ix)),
+        _ => None,
+      }
+      })
+      .collect();
+    assert_eq!(rows, [(true, None)], "{name}");
+  }
   let tabs = shape.shape_choice.iter().find_map(|choice| match choice {
     ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
       section,
@@ -312,12 +345,18 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   assert_eq!(
-    styled_shape_cell(
+    effective_cell(
       &instance,
-      std::slice::from_ref(style),
-      StyleSlot::Line,
-      "Line",
-      "LineColor"
+      None,
+      Some((StyleSlot::Line, std::slice::from_ref(style))),
+      CellAddress::Section {
+        section: SectionAddress {
+          name: "Line",
+          index: None
+        },
+        row: None,
+        cell: "LineColor"
+      }
     )
     .unwrap()
     .value,
@@ -355,4 +394,36 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     drawing.colors.as_ref().unwrap().color_entry[0].rgb,
     "#FF0000"
   );
+}
+
+/// Some values, such as multi-line ones, are stored as text without `V`.
+fn page_with_text_cell() -> PageContents {
+  PageContents::from_bytes(
+    b"<PageContents xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\">\
+      <Shapes><Shape ID=\"1\"><Cell N=\"Copyright\">line1\nline2</Cell></Shape></Shapes>\
+      </PageContents>",
+  )
+  .unwrap()
+}
+
+#[test]
+fn a_cell_without_v_reads_its_text() {
+  let page = page_with_text_cell();
+  let shape = shape_by_id(page.shapes.as_ref().unwrap(), 1).unwrap();
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("line1\nline2")
+  );
+}
+
+#[test]
+fn writing_a_value_replaces_the_cell_text() {
+  let mut page = page_with_text_cell();
+  let shape = shape_by_id_mut(page.shapes.as_mut().unwrap(), 1).unwrap();
+  write_direct_cell(shape, "Copyright", "new", None);
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("new")
+  );
+  assert!(!page.to_xml().unwrap().contains("line1"));
 }

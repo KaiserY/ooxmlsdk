@@ -12,5 +12,7 @@ pub struct VisioPagePartSpec {
     crate::schemas::schemas_microsoft_com_office_visio_2012_main::PageContents,
   >,
   pub(crate) image_parts: crate::sdk::RepeatedPart<crate::parts::image_part::ImagePart>,
+  pub(crate) visio_master_parts:
+    crate::sdk::RepeatedPart<crate::parts::visio_master_part::VisioMasterPart>,
 }
 pub type VisioPagePart = crate::sdk::PartHandle<VisioPagePartSpec>;

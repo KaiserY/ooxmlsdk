@@ -5,7 +5,8 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
 
 use crate::sheet::{CellRecord, is_deleted, record};
 
-/// A `Section` addressed by `N`, and by `IX` when the caller sets one.
+/// A `Section` addressed by `N`, and by `IX` when the caller sets one. Set `IX`
+/// for `Geometry`, the one section that repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SectionAddress<'a> {
   pub name: &'a str,
@@ -17,6 +18,18 @@ pub struct SectionAddress<'a> {
 pub struct RowAddress<'a> {
   pub index: Option<u32>,
   pub name: Option<&'a str>,
+}
+
+/// A direct `Cell`, or a `Cell` in a section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAddress<'a> {
+  Direct(&'a str),
+  Section {
+    section: SectionAddress<'a>,
+    /// `None` for a cell that sits on the section itself.
+    row: Option<RowAddress<'a>>,
+    cell: &'a str,
+  },
 }
 
 /// Read a direct `Cell` on a shape. `shape_cell` still looks only at sections.
@@ -489,7 +502,8 @@ pub fn append_geometry_row(
   let ShapeChoice::Section(section) = &mut shape.shape_choice[index] else {
     return 0;
   };
-  let ix = next_row_index(section);
+  // Drawing files number Geometry rows from 1.
+  let ix = next_row_index(section).max(1);
   let mut stored = RowUnion {
     t: Some(row.kind().to_string()),
     ix: Some(ix),
@@ -536,7 +550,7 @@ pub fn geometry_rows(shape: &Shape, section_index: Option<u32>) -> Vec<StoredGeo
             let RowUnionChoice::Cell(cell) = choice else {
               return None;
             };
-            Some((cell.n.clone(), cell.v.clone()))
+            Some((cell.n.clone(), record(cell).value.map(str::to_string)))
           })
           .collect(),
       })
@@ -589,22 +603,19 @@ pub fn write_action_tag(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)
   write_named_row(shape, "ActionTag", row_name, cells);
 }
 
-/// Write cells on an `Actions` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_actions(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Actions", row_name, cells)
+/// Write cells on an `Actions` row named `row_name`.
+pub fn write_actions(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Actions", row_name, cells);
 }
 
-/// Write cells on a `Connection` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_connection(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Connection", row_name, cells)
+/// Write cells on a `Connection` row named `row_name`.
+pub fn write_connection(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Connection", row_name, cells);
 }
 
-/// Write cells on a `Control` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_control(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Control", row_name, cells)
+/// Write cells on a `Control` row named `row_name`.
+pub fn write_control(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Control", row_name, cells);
 }
 
 /// Append a `Character` row and assign the next `IX`.
@@ -721,57 +732,6 @@ fn append_indexed_row(shape: &mut Shape, section_name: &str, cells: &[(&str, &st
       Some(ix),
       cells,
     ))));
-  ix
-}
-
-fn write_named_indexed_row(
-  shape: &mut Shape,
-  section_name: &str,
-  row_name: &str,
-  cells: &[(&str, &str)],
-) -> u32 {
-  let index = ensure_shape_section(
-    shape,
-    SectionAddress {
-      name: section_name,
-      index: None,
-    },
-  );
-  let ShapeChoice::Section(section) = &mut shape.shape_choice[index] else {
-    return 0;
-  };
-  let address = RowAddress {
-    index: None,
-    name: Some(row_name),
-  };
-  let row_index = match section
-    .section_choice
-    .iter()
-    .position(|item| matches!(item, SectionChoice::RowUnion(row) if row_matches(row, address)))
-  {
-    Some(found) => found,
-    None => {
-      let ix = next_row_index(section);
-      section
-        .section_choice
-        .push(SectionChoice::RowUnion(Box::new(RowUnion {
-          n: Some(row_name.to_string()),
-          ix: Some(ix),
-          ..Default::default()
-        })));
-      section.section_choice.len() - 1
-    }
-  };
-  let ix = match &section.section_choice[row_index] {
-    SectionChoice::RowUnion(row) => row.ix.unwrap_or(0),
-    SectionChoice::Cell(_) => 0,
-  };
-  for (name, value) in cells {
-    let SectionChoice::RowUnion(row) = &mut section.section_choice[row_index] else {
-      return ix;
-    };
-    write_row_cell(row, name, value, None);
-  }
   ix
 }
 
@@ -924,13 +884,48 @@ fn named_row(name: Option<&str>, index: Option<u32>, cells: &[(&str, &str)]) -> 
   row
 }
 
-fn find_shape_section<'a>(shape: &'a Shape, address: SectionAddress<'_>) -> Option<&'a Section> {
-  shape.shape_choice.iter().find_map(|choice| {
-    let ShapeChoice::Section(section) = choice else {
-      return None;
-    };
-    section_matches(section, address).then_some(section)
+pub(crate) fn shape_sections(shape: &Shape) -> impl Iterator<Item = &Section> {
+  shape.shape_choice.iter().filter_map(|choice| match choice {
+    ShapeChoice::Section(section) => Some(section),
+    _ => None,
   })
+}
+
+pub(crate) fn style_sections(style: &StyleSheet) -> impl Iterator<Item = &Section> {
+  style
+    .style_sheet_choice
+    .iter()
+    .filter_map(|choice| match choice {
+      StyleSheetChoice::Section(section) => Some(section),
+      _ => None,
+    })
+}
+
+/// Whether the section or row at `address` carries `Del="1"`, which stops
+/// inheritance.
+pub(crate) fn is_deleted_at<'a>(
+  sections: impl Iterator<Item = &'a Section>,
+  address: CellAddress<'_>,
+) -> bool {
+  let CellAddress::Section { section, row, .. } = address else {
+    return false;
+  };
+  let row = row_target(row);
+  sections
+    .filter(|stored| section_addressed(stored, section))
+    .any(|stored| {
+      is_deleted(stored.del)
+        || row.is_some_and(|row| {
+          stored.section_choice.iter().any(|item| {
+            matches!(item, SectionChoice::RowUnion(local)
+              if is_deleted(local.del) && row_addressed(local, row))
+          })
+        })
+    })
+}
+
+fn find_shape_section<'a>(shape: &'a Shape, address: SectionAddress<'_>) -> Option<&'a Section> {
+  shape_sections(shape).find(|section| section_matches(section, address))
 }
 
 fn find_page_section<'a>(sheet: &'a PageSheet, address: SectionAddress<'_>) -> Option<&'a Section> {
@@ -959,12 +954,7 @@ fn find_style_section<'a>(
   style: &'a StyleSheet,
   address: SectionAddress<'_>,
 ) -> Option<&'a Section> {
-  style.style_sheet_choice.iter().find_map(|choice| {
-    let StyleSheetChoice::Section(section) = choice else {
-      return None;
-    };
-    section_matches(section, address).then_some(section)
-  })
+  style_sections(style).find(|section| section_matches(section, address))
 }
 
 fn find_document_section<'a>(
@@ -1027,16 +1017,18 @@ fn new_section(address: SectionAddress<'_>) -> Section {
 }
 
 fn section_matches(section: &Section, address: SectionAddress<'_>) -> bool {
-  if section.n != address.name || is_deleted(section.del) {
-    return false;
-  }
-  address.index.is_none_or(|index| section.ix == Some(index))
+  !is_deleted(section.del) && section_addressed(section, address)
+}
+
+fn section_addressed(section: &Section, address: SectionAddress<'_>) -> bool {
+  section.n == address.name && address.index.is_none_or(|index| section.ix == Some(index))
 }
 
 fn row_matches(row: &RowUnion, address: RowAddress<'_>) -> bool {
-  if is_deleted(row.del) {
-    return false;
-  }
+  !is_deleted(row.del) && row_addressed(row, address)
+}
+
+fn row_addressed(row: &RowUnion, address: RowAddress<'_>) -> bool {
   let index_ok = address.index.is_none_or(|index| row.ix == Some(index));
   let name_ok = address
     .name
@@ -1068,6 +1060,8 @@ fn new_cell(name: &str, value: &str, formula: Option<&str>) -> Cell {
 
 fn store_value(cell: &mut Cell, value: &str, formula: Option<&str>) {
   cell.v = Some(value.to_string());
+  // A cell holds one value, so a stored text value is dropped.
+  cell.xml_content = None;
   if let Some(formula) = formula {
     cell.f = Some(formula.to_string());
   }

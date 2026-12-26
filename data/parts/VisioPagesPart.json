@@ -7,7 +7,7 @@
   "Target": "pages",
   "RootElement": "Pages",
   "Paths": {
-    "General": "visio/pages"
+    "General": "pages"
   },
   "Children": [
     {

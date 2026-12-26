@@ -95,7 +95,7 @@ fn section_geometry_text_and_rows_round_trip() {
       y: "2".to_string(),
     },
   );
-  assert_eq!(ix, 0);
+  assert_eq!(ix, 1);
   let second = append_geometry_row(
     &mut shape,
     Some(1),
@@ -109,7 +109,7 @@ fn section_geometry_text_and_rows_round_trip() {
       e: "6".to_string(),
     },
   );
-  assert_eq!(second, 0);
+  assert_eq!(second, 1);
   write_section_cell(
     &mut shape,
     SectionAddress {

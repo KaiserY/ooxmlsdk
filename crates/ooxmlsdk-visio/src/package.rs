@@ -8,9 +8,8 @@ use ooxmlsdk::parts::visio_page_part::VisioPagePart;
 use ooxmlsdk::parts::visio_pages_part::VisioPagesPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
   AuthorEntry, AuthorList, ColorEntry, Colors, CommentEntry, CommentList, Comments, FaceName,
-  FaceNames, ForeignData, Master, MasterChoice, MasterContents, Masters, Page, PageChoice,
-  PageContents, PageSheet, Pages, Rel, Shape, ShapeChoice, StyleSheet, StyleSheets,
-  VisioDocument as Drawing,
+  FaceNames, ForeignData, Master, MasterChoice, MasterContents, Page, PageChoice, PageContents,
+  PageSheet, Rel, Shape, ShapeChoice, StyleSheet, StyleSheets, VisioDocument as Drawing,
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk::simple_type::BooleanValue;
@@ -21,6 +20,19 @@ use crate::ids::Ids;
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
 const MASTERS: &str = "http://schemas.microsoft.com/visio/2010/relationships/masters";
 const COMMENTS: &str = "http://schemas.microsoft.com/visio/2010/relationships/comments";
+
+/// A part's root: the typed root when it is loaded, so that unsaved edits are
+/// seen, and otherwise the stored XML, parsed without caching it.
+macro_rules! read_root {
+  ($part:expr, $package:expr) => {
+    if $part.is_root_element_loaded($package) {
+      $part.root_element($package).map(std::borrow::Cow::Borrowed)
+    } else {
+      $crate::package::read_xml($package, &$part).map(std::borrow::Cow::Owned)
+    }
+  };
+}
+pub(crate) use read_root;
 
 /// Append a page, its page part, and the page sheet's `PageWidth` and
 /// `PageHeight`. The page id comes from `ids`.
@@ -37,7 +49,7 @@ pub fn add_page(
       Some(part) => part,
       None => document.add_new_part_auto_id::<_, VisioPagesPart>(package)?,
     };
-  let mut pages = read_xml::<Pages>(package, &pages_part)?;
+  let mut pages = read_root!(pages_part, package)?.into_owned();
   ensure_namespaces(
     &mut pages.xmlns,
     &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
@@ -79,7 +91,7 @@ pub fn add_master(
       Some(part) => part,
       None => document.add_new_part_auto_id::<_, VisioMastersPart>(package)?,
     };
-  let mut masters = read_xml::<Masters>(package, &masters_part)?;
+  let mut masters = read_root!(masters_part, package)?.into_owned();
   ensure_namespaces(
     &mut masters.xmlns,
     &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
@@ -150,7 +162,7 @@ pub fn add_color(package: &mut VisioPackage, index: u32, rgb: &str) -> Result<()
 
 pub(crate) fn read_drawing(package: &VisioPackage) -> Result<Drawing, SdkError> {
   let part = package.visio_document_part()?;
-  let mut drawing = read_xml::<Drawing>(package, &part)?;
+  let mut drawing = read_root!(part, package)?.into_owned();
   ensure_namespaces(&mut drawing.xmlns, &[XmlKnownNamespace::Visio])?;
   Ok(drawing)
 }
@@ -338,7 +350,7 @@ fn read_comments(package: &VisioPackage) -> Result<Comments, SdkError> {
   let document = package.visio_document_part()?;
   let mut comments =
     match document.child_part_by_relationship_type::<_, VisioCommentsPart>(package, COMMENTS) {
-      Some(part) => read_xml::<Comments>(package, &part)?,
+      Some(part) => read_root!(part, package)?.into_owned(),
       None => Comments::default(),
     };
   ensure_namespaces(&mut comments.xmlns, &[XmlKnownNamespace::Visio])?;
@@ -389,7 +401,7 @@ fn write_comments(package: &mut VisioPackage, comments: &Comments) -> Result<(),
   part.set_data(package, comments.to_xml()?.into_bytes())
 }
 
-fn read_xml<T>(package: &VisioPackage, part: &impl SdkPart) -> Result<T, SdkError>
+pub(crate) fn read_xml<T>(package: &VisioPackage, part: &impl SdkPart) -> Result<T, SdkError>
 where
   T: SdkType + Default,
 {

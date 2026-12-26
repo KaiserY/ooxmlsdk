@@ -1011,7 +1011,9 @@ fn ensure_page_section(sheet: &mut PageSheet, address: SectionAddress<'_>) -> us
 fn new_section(address: SectionAddress<'_>) -> Section {
   Section {
     n: address.name.to_string(),
-    ix: address.index,
+    // Drawing files always store `IX` on Geometry, and OmniGraffle crashes on
+    // a section without it.
+    ix: address.index.or((address.name == "Geometry").then_some(0)),
     ..Default::default()
   }
 }

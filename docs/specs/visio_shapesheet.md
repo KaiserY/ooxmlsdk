@@ -42,7 +42,7 @@ repeated cells, and `Tab`.
 A geometry line looks like this:
 
 ```xml
-<Section N="Geometry">
+<Section N="Geometry" IX="0">
   <Cell N="NoFill" V="0"/>
   <Row T="LineTo" IX="1">
     <Cell N="X" V="1" F="Width*0.5" U="IN"/>

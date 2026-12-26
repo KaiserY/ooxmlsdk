@@ -97,4 +97,13 @@ fn minimal_drawing_round_trip_keeps_pin_and_line() {
   };
   assert_eq!(rows[0].cells, point("0", "0"));
   assert_eq!(rows[1].cells, point("1", "2"));
+  let sections: Vec<_> = shape
+    .shape_choice
+    .iter()
+    .filter_map(|choice| match choice {
+      ShapeChoice::Section(section) => Some((section.n.as_str(), section.ix)),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(sections, [("Geometry", Some(0))]);
 }

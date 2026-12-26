@@ -73,6 +73,38 @@ fn direct_cell_keeps_formula_and_siblings() {
   ));
 }
 
+/// Drawing files store `IX` on every Geometry section.
+#[test]
+fn geometry_written_without_an_index_is_section_0() {
+  let mut shape = shape();
+  write_section_cell(
+    &mut shape,
+    SectionAddress {
+      name: "Geometry",
+      index: None,
+    },
+    None,
+    "NoFill",
+    "1",
+    None,
+  );
+  let row = GeometryRow::LineTo {
+    x: "1".to_string(),
+    y: "2".to_string(),
+  };
+  assert_eq!(append_geometry_row(&mut shape, None, &row), 1);
+  assert_eq!(append_geometry_row(&mut shape, Some(0), &row), 2);
+  let sections: Vec<_> = shape
+    .shape_choice
+    .iter()
+    .filter_map(|choice| match choice {
+      ShapeChoice::Section(section) => Some((section.n.as_str(), section.ix)),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(sections, [("Geometry", Some(0))]);
+}
+
 #[test]
 fn section_geometry_text_and_rows_round_trip() {
   let mut shape = shape();

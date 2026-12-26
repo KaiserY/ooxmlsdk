@@ -69,8 +69,9 @@ direct cell. A missing section or row is created.
 
 ## Geometry
 
-The section name is `Geometry`. A second geometry section on the same shape
-uses another `IX`. Each row sets `T` and the cells for that `T`.
+The section name is `Geometry`. Every geometry section has `IX`, from 0, and a
+second section on the same shape uses another `IX`. Each row sets `T` and the
+cells for that `T`.
 
 | `T` | Cells |
 | --- | --- |

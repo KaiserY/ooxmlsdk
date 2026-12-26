@@ -3461,7 +3461,13 @@ fn read_content_types<R: Read + Seek>(
     .map(|entry| entry.entry_index)
     .ok_or(zip::result::ZipError::FileNotFound)?;
   let bytes = read_archive_entry_by_index(archive, entry_index)?;
-  Ok((parse_part_xml::<Types>(&bytes)?, entry_index))
+  let mut content_types = parse_part_xml::<Types>(&bytes)?;
+  // Reading a default declaration adds `xmlns:pct` beside it. `Types` is
+  // written without that prefix, and some applications refuse the extra.
+  content_types
+    .xmlns
+    .retain(|namespace| namespace.parts().0 != b"pct");
+  Ok((content_types, entry_index))
 }
 
 fn read_raw_parts(entry_names: &[ArchiveEntryName], content_types: &Types) -> Vec<RawPart<usize>> {
@@ -4299,6 +4305,50 @@ mod tests {
       let alias = read_conflicting_local_name(&mut reader, 0, b"x.xml", &mut Vec::new()).unwrap();
       assert_eq!(alias.as_deref(), Some("é.xml"));
       assert_eq!(reader.position(), 35);
+    }
+  }
+
+  /// Some applications refuse a content types part that declares `pct`.
+  #[test]
+  fn saving_an_opened_package_adds_no_content_types_prefix() {
+    const TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+    let default = format!("xmlns=\"{TYPES}\"");
+    let alias = format!("xmlns:ns0=\"{TYPES}\"");
+    for (prefix, source, written) in [
+      ("", &default, default.clone()),
+      ("ns0:", &alias, format!("{alias} {default}")),
+    ] {
+      let mut buffer = Cursor::new(Vec::new());
+      {
+        let mut zip = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", options).unwrap();
+        write!(
+          zip,
+          "<{prefix}Types {source}><{prefix}Default Extension=\"rels\" \
+           ContentType=\"{RELATIONSHIP_CONTENT_TYPE}\"/></{prefix}Types>"
+        )
+        .unwrap();
+        zip.start_file("_rels/.rels", options).unwrap();
+        zip
+          .write_all(
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#,
+          )
+          .unwrap();
+        zip.finish().unwrap();
+      }
+      let saved = crate::parts::wordprocessing_document::WordprocessingDocument::new(Cursor::new(
+        buffer.into_inner(),
+      ))
+      .unwrap()
+      .to_package_bytes()
+      .unwrap();
+      let mut archive = zip::ZipArchive::new(Cursor::new(saved)).unwrap();
+      let types = std::io::read_to_string(archive.by_name("[Content_Types].xml").unwrap()).unwrap();
+      assert!(
+        types.contains(&format!("<Types {written}><Default ")),
+        "{types}"
+      );
     }
   }
 

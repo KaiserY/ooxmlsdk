@@ -1,11 +1,12 @@
 use std::io::Cursor;
 
+use ooxmlsdk::parts::visio_document::VisioDocument as VisioPackage;
 use ooxmlsdk::parts::visio_master_part::VisioMasterPart;
 use ooxmlsdk::parts::visio_masters_part::VisioMastersPart;
 use ooxmlsdk::parts::visio_page_part::VisioPagePart;
 use ooxmlsdk::parts::visio_pages_part::VisioPagesPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
-  MasterChoice, MasterContents, Masters, PageContents, Shapes, VisioDocument,
+  FaceName, MasterChoice, MasterContents, Masters, PageContents, Shapes, VisioDocument,
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
@@ -403,7 +404,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
   let face = &drawing.face_names.as_ref().unwrap().face_name[0];
   assert_eq!(face.id, Some(3));
   assert_eq!(face.name.as_deref(), Some("Calibri"));
-  assert_eq!(face.name_u, None);
+  assert_eq!(face.name_u.as_deref(), Some("Calibri"));
   assert_eq!(
     drawing.colors.as_ref().unwrap().color_entry[0].rgb,
     "#FF0000"
@@ -411,6 +412,48 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
 }
 
 /// Some values, such as multi-line ones, are stored as text without `V`.
+/// The `ID`, `Name` and `NameU` of each stored font.
+fn stored_faces(package: &VisioPackage) -> Vec<(Option<u32>, Option<String>, Option<String>)> {
+  let document = package.visio_document_part().unwrap();
+  VisioDocument::from_bytes(&part_bytes(&document, package))
+    .unwrap()
+    .face_names
+    .unwrap()
+    .face_name
+    .into_iter()
+    .map(|face| (face.id, face.name, face.name_u))
+    .collect()
+}
+
+// Drawing files give every font a `NameU`. Some tables have no `ID` or `Name`.
+#[test]
+fn an_added_font_has_name_u() {
+  let calibri = Some("Calibri".to_string());
+  let arial = Some("Arial".to_string());
+  let mut package = minimal_drawing(&mut Ids::new(), "8.5", "11").unwrap();
+  add_face_name(&mut package, 1, "Calibri").unwrap();
+  add_face_name(&mut package, 2, "Arial").unwrap();
+  assert_eq!(
+    stored_faces(&package),
+    [
+      (Some(1), calibri.clone(), calibri.clone()),
+      (Some(2), arial.clone(), arial.clone()),
+    ]
+  );
+
+  let document = package.visio_document_part().unwrap();
+  let drawing = document.root_element_mut(&mut package).unwrap();
+  drawing.face_names.as_mut().unwrap().face_name = vec![FaceName {
+    name_u: arial.clone(),
+    ..Default::default()
+  }];
+  add_face_name(&mut package, 1, "Calibri").unwrap();
+  assert_eq!(
+    stored_faces(&package),
+    [(None, None, arial), (None, None, calibri)]
+  );
+}
+
 fn page_with_text_cell() -> PageContents {
   PageContents::from_bytes(
     b"<PageContents xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\">\

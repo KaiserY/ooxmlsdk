@@ -143,15 +143,17 @@ pub fn add_style(package: &mut VisioPackage, id: u32, name: Option<&str>) -> Res
 
 /// Append a font without changing existing font references.
 ///
-/// In a table that uses `NameU`, the `Font` cell refers to the name and `id`
-/// is unused. Empty and ID-based tables keep the supplied `ID` and `Name`.
+/// The entry has `NameU`, and the `Font` cell refers to that name. `ID` and
+/// `Name` are stored too, unless the table has an entry without `ID`; then `id`
+/// is unused.
 pub fn add_face_name(package: &mut VisioPackage, id: u32, name: &str) -> Result<(), SdkError> {
   let mut drawing = read_drawing(package)?;
   let faces = drawing.face_names.get_or_insert_with(FaceNames::default);
-  let mut face = FaceName::default();
-  if faces.face_name.iter().any(|entry| entry.name_u.is_some()) {
-    face.name_u = Some(name.to_owned());
-  } else {
+  let mut face = FaceName {
+    name_u: Some(name.to_owned()),
+    ..Default::default()
+  };
+  if faces.face_name.iter().all(|entry| entry.id.is_some()) {
     face.id = Some(id);
     face.name = Some(name.to_owned());
   }

@@ -47,6 +47,8 @@
   Geometry section 1, as drawing files do, not 0.
 - In `ooxmlsdk-visio`, a new Geometry section always has `IX`, as in drawing
   files.
+- In `ooxmlsdk-visio`, `add_face_name` always writes `NameU`, as drawing files
+  do. It also writes `ID` and `Name` unless the table has an entry without `ID`.
 - In `ooxmlsdk-visio`, implement `Display` and `Error` for `ConnectError`.
 - In `ooxmlsdk-visio`, the page of `minimal_drawing` has a size, and its shape
   has a width, a height and a `MoveTo` row.

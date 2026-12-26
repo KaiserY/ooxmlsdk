@@ -226,14 +226,13 @@ assigns the next tab `IX`.
 
 `FaceNames` stores a `FaceName`. Drawing files identify it by `NameU`, as the
 [element reference](https://learn.microsoft.com/en-us/office/client-developer/visio/facename-element-facenames_type-complextypevisio-xml)
-and `ms-vsdx.xsd` describe, and omit the `ID` and `Name` that `visio-main.xsd`
+and `ms-vsdx.xsd` describe. Many omit the `ID` and `Name` that `visio-main.xsd`
 requires. The reader accepts either form and preserves existing entries.
 
-If a font table uses `NameU`, `add_face_name` writes only `NameU` for a new
-entry. Use the name in the `Character` section's `Font` cell. The numeric
-argument is unused in this case. For an empty or ID-based table the helper
-keeps the supplied `ID` and `Name` so callers can reference the font by ID.
-It does not rewrite existing cells or resolve theme fonts.
+`add_face_name` writes `NameU` for every new entry. It also writes the supplied
+`ID` and `Name`, unless the table has an entry without `ID`. Use the name in the
+`Character` section's `Font` cell. The helper does not rewrite existing cells or
+resolve theme fonts.
 
 `Colors` stores a `ColorEntry` with `IX` and `RGB`.
 

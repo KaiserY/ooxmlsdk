@@ -10,6 +10,9 @@ pub struct DataConnections {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   #[sdk(attr(qname = ":NextID"))]
   pub next_id: crate::simple_type::UInt32Value,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:DataConnection"))]
   pub data_connection: Vec<DataConnection>,
@@ -24,6 +27,9 @@ pub struct DataRecordSets {
   pub active_recordset_id: Option<crate::simple_type::UInt32Value>,
   #[sdk(attr(qname = ":DataWindowOrder"))]
   pub data_window_order: Option<crate::simple_type::StringValue>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:DataRecordSet"))]
   pub data_record_set: Vec<DataRecordSet>,
@@ -32,6 +38,9 @@ pub struct DataRecordSets {
 #[sdk(xml_header, qname = "visio:Extensions")]
 pub struct Extensions {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:CellDef"))]
   pub cell_def: Vec<CellDef>,
@@ -46,6 +55,18 @@ pub struct Extensions {
 #[sdk(xml_header, qname = "visio:MasterContents")]
 pub struct MasterContents {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Master identifier.
+  #[sdk(attr(qname = ":ID"))]
+  pub id: Option<crate::simple_type::UInt32Value>,
+  /// Master name.
+  #[sdk(attr(qname = ":Name"))]
+  pub name: Option<crate::simple_type::StringValue>,
+  /// Universal master name.
+  #[sdk(attr(qname = ":NameU"))]
+  pub name_u: Option<crate::simple_type::StringValue>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Shapes"))]
   pub shapes: Option<Shapes>,
@@ -57,6 +78,9 @@ pub struct MasterContents {
 #[sdk(xml_header, qname = "visio:Masters")]
 pub struct Masters {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Master"))]
   pub master: Vec<Master>,
@@ -68,6 +92,9 @@ pub struct Masters {
 #[sdk(xml_header, qname = "visio:PageContents")]
 pub struct PageContents {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Shapes"))]
   pub shapes: Option<Shapes>,
@@ -79,6 +106,9 @@ pub struct PageContents {
 #[sdk(xml_header, qname = "visio:Pages")]
 pub struct Pages {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Page"))]
   pub page: Vec<Page>,
@@ -130,6 +160,9 @@ pub struct VisioDocument {
   pub version: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":DocLangID"))]
   pub doc_lang_id: Option<crate::simple_type::UInt32Value>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:DocumentProperties"))]
   pub document_properties: Option<DocumentProperties>,
@@ -192,6 +225,8 @@ pub struct Cell {
   pub f: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":V"))]
   pub v: Option<crate::simple_type::StringValue>,
+  #[sdk(text)]
+  pub xml_content: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:RefBy"))]
   pub ref_by: Vec<RefBy>,
@@ -899,6 +934,9 @@ pub struct Master {
   pub align_name: Option<crate::simple_type::UInt16Value>,
   #[sdk(attr(qname = ":MasterType"))]
   pub master_type: Option<crate::simple_type::UInt16Value>,
+  /// Whether the prompt is custom.
+  #[sdk(attr(qname = ":IsCustomPrompt"))]
+  pub is_custom_prompt: Option<crate::simple_type::BooleanValue>,
   #[sdk(
         choice(
             child(variant = PageSheet, boxed, qname = "visio:PageSheet"),
@@ -1333,7 +1371,7 @@ pub struct UserRow {
 #[sdk(qname = "visio:ValidationProperties")]
 pub struct ValidationProperties {
   #[sdk(attr(qname = ":LastValidated"))]
-  pub last_validated: crate::simple_type::DateTimeValue,
+  pub last_validated: Option<crate::simple_type::DateTimeValue>,
   #[sdk(attr(qname = ":ShowIgnored"))]
   pub show_ignored: crate::simple_type::BooleanValue,
 }
@@ -1525,6 +1563,9 @@ pub struct Comments {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   #[sdk(attr(qname = ":ShowCommentTags"))]
   pub show_comment_tags: Option<crate::simple_type::BooleanValue>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:AuthorList"))]
   pub author_list: Option<AuthorList>,

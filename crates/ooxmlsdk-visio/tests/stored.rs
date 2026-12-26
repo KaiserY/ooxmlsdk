@@ -5,15 +5,15 @@ use ooxmlsdk::parts::visio_masters_part::VisioMastersPart;
 use ooxmlsdk::parts::visio_page_part::VisioPagePart;
 use ooxmlsdk::parts::visio_pages_part::VisioPagesPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
-  MasterContents, PageContents, Shapes, VisioDocument,
+  MasterChoice, MasterContents, Masters, PageContents, Shapes, VisioDocument,
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
   CellAddress, Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name,
   add_master, add_style, append_shape, append_tab, effective_cell, master_shape, minimal_drawing,
-  read_direct_cell, read_document_direct_cell, read_document_section_cell, read_section_cell,
-  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, write_actions,
-  write_connection, write_control, write_direct_cell, write_document_direct_cell,
+  read_direct_cell, read_document_direct_cell, read_document_section_cell, read_page_direct_cell,
+  read_section_cell, read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut,
+  write_actions, write_connection, write_control, write_direct_cell, write_document_direct_cell,
   write_document_section_cell, write_style_section_cell, write_user,
 };
 
@@ -32,7 +32,7 @@ fn part_bytes(part: &impl SdkPart, package: &impl ooxmlsdk::sdk::SdkPackage) -> 
 fn master_value_fills_a_missing_instance_cell() {
   let mut ids = Ids::new();
   let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
-  let master_id = add_master(&mut package, &mut ids, Some("Box")).unwrap();
+  let master_id = add_master(&mut package, &mut ids, Some("Box"), "4", "3").unwrap();
 
   let document = package.visio_document_part().unwrap();
   let masters_part = document
@@ -87,6 +87,20 @@ fn master_value_fills_a_missing_instance_cell() {
     .child_part_by_relationship_type::<_, VisioMasterPart>(&opened, MASTER)
     .unwrap();
   let master_contents = MasterContents::from_bytes(&part_bytes(&master_part, &opened)).unwrap();
+  // Drawing files give every master a page sheet with its size.
+  let listed = Masters::from_bytes(&part_bytes(&masters_part, &opened)).unwrap();
+  let sheet = listed.master[0]
+    .master_choice
+    .iter()
+    .find_map(|choice| match choice {
+      MasterChoice::PageSheet(sheet) => Some(sheet),
+      _ => None,
+    })
+    .expect("master page sheet");
+  for (name, value) in [("PageWidth", "4"), ("PageHeight", "3")] {
+    let cell = read_page_direct_cell(sheet, name).expect(name);
+    assert_eq!(cell.value, Some(value));
+  }
   let pages_part = document
     .child_part_by_relationship_type::<_, VisioPagesPart>(&opened, PAGES)
     .unwrap();

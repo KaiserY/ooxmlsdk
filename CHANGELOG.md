@@ -68,6 +68,8 @@
   return nothing. Their new rows have `N` and no `IX`, since a row with `N` must
   not have one. Address these rows by name.
 - In `ooxmlsdk-visio`, `minimal_drawing` takes the page width and height.
+- In `ooxmlsdk-visio`, `add_master` takes the master's page width and height
+  and stores them on its page sheet. Add both arguments.
 
 ### 0.17.0
 

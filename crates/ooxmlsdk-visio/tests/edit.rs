@@ -36,7 +36,7 @@ fn comment(id: u32) -> CommentRecord {
 fn add_helpers_keep_edits_made_through_typed_roots() {
   let mut ids = Ids::new();
   let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
-  add_master(&mut package, &mut ids, Some("First")).unwrap();
+  add_master(&mut package, &mut ids, Some("First"), "4", "3").unwrap();
   add_author(&mut package, author(1)).unwrap();
   add_comment(&mut package, comment(1)).unwrap();
 
@@ -54,7 +54,7 @@ fn add_helpers_keep_edits_made_through_typed_roots() {
 
   add_color(&mut package, 1, "#000000").unwrap();
   add_page(&mut package, &mut ids, Some("Second"), "8", "10").unwrap();
-  add_master(&mut package, &mut ids, Some("Second")).unwrap();
+  add_master(&mut package, &mut ids, Some("Second"), "4", "3").unwrap();
   add_author(&mut package, author(2)).unwrap();
   add_comment(&mut package, comment(2)).unwrap();
   assert_eq!(list_authors(&package).unwrap().len(), 2);

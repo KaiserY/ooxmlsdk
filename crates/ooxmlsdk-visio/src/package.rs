@@ -66,14 +66,11 @@ pub(crate) fn add_page_with(
   let page_part = pages_part.add_new_part_auto_id::<_, VisioPagePart>(package)?;
   let rel_id = pages_part.get_id_of_part(package, &page_part)?.to_string();
   let page_id = ids.page();
-  let mut sheet = PageSheet::default();
-  page_width(&mut sheet, width);
-  page_height(&mut sheet, height);
   pages.page.push(Page {
     id: page_id,
     name: name.map(str::to_string),
     page_choice: vec![
-      PageChoice::PageSheet(Box::new(sheet)),
+      PageChoice::PageSheet(sized_page_sheet(width, height)),
       PageChoice::Rel(Rel { id: Some(rel_id) }),
     ],
     ..Default::default()
@@ -84,11 +81,22 @@ pub(crate) fn add_page_with(
   Ok(page_id)
 }
 
-/// Append a master and its master part. The master id comes from `ids`.
+/// The page sheet of a new page or master.
+fn sized_page_sheet(width: &str, height: &str) -> Box<PageSheet> {
+  let mut sheet = PageSheet::default();
+  page_width(&mut sheet, width);
+  page_height(&mut sheet, height);
+  Box::new(sheet)
+}
+
+/// Append a master, its master part, and the page sheet's `PageWidth` and
+/// `PageHeight`. The master id comes from `ids`.
 pub fn add_master(
   package: &mut VisioPackage,
   ids: &mut Ids,
   name: Option<&str>,
+  width: &str,
+  height: &str,
 ) -> Result<u32, SdkError> {
   let document = package.visio_document_part()?;
   let masters_part =
@@ -106,7 +114,10 @@ pub fn add_master(
   masters.master.push(Master {
     id: master_id,
     name: name.map(str::to_string),
-    master_choice: vec![MasterChoice::Rel(Rel { id: Some(rel_id) })],
+    master_choice: vec![
+      MasterChoice::PageSheet(sized_page_sheet(width, height)),
+      MasterChoice::Rel(Rel { id: Some(rel_id) }),
+    ],
     ..Default::default()
   });
   masters_part.set_data(package, masters.to_xml()?.into_bytes())?;

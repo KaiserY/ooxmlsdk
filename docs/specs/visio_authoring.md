@@ -179,7 +179,8 @@ The section name is `Property`. Each row has `N`. Cells are `Value`, `Prompt`,
 
 Adding a master appends a `Master` to the masters part and a master part for
 its contents. `Ids` supplies the master id. The master stores `Rel` with the
-package relationship id of that master part.
+package relationship id of that master part, and a page sheet with the
+`PageWidth` and `PageHeight` that the caller supplies.
 
 A shape on the page or on the master is appended to that part's `Shapes`.
 A group child is still appended under the parent shape's `Shapes`. The caller

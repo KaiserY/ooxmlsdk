@@ -40,6 +40,8 @@
 - In `ooxmlsdk-visio`, keep edits made through typed roots when `add_page`,
   `add_master`, `add_style`, `add_face_name`, `add_color`, `add_author` or
   `add_comment` changes the same part.
+- In `ooxmlsdk-visio`, `append_geometry_row` numbers the first row of a
+  Geometry section 1, as drawing files do, not 0.
 
 #### Breaking Changes
 
@@ -54,6 +56,9 @@
   Address cells with `CellAddress`.
 - In `ooxmlsdk-visio`, `set_master_instance` takes only the master id. It sets
   `Master` and clears `MasterShape`. Remove the master shape id argument.
+- In `ooxmlsdk-visio`, `write_actions`, `write_connection` and `write_control`
+  return nothing. Their new rows have `N` and no `IX`, since a row with `N` must
+  not have one. Address these rows by name.
 
 ### 0.17.0
 

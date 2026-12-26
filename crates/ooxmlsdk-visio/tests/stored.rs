@@ -13,8 +13,8 @@ use ooxmlsdk_visio::{
   add_master, add_style, append_shape, append_tab, effective_cell, master_shape, minimal_drawing,
   read_direct_cell, read_document_direct_cell, read_document_section_cell, read_section_cell,
   read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, write_actions,
-  write_connection, write_direct_cell, write_document_direct_cell, write_document_section_cell,
-  write_style_section_cell, write_user,
+  write_connection, write_control, write_direct_cell, write_document_direct_cell,
+  write_document_section_cell, write_style_section_cell, write_user,
 };
 
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -138,8 +138,9 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   write_user(&mut shape, "Cost", &[("Value", "12")]);
-  let action_ix = write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
-  let connection_ix = write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
+  write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_control(&mut shape, "Handle", &[("X", "0.5")]);
   let tab_ix = append_tab(&mut shape, "0.5", "1");
   let page = PageContents::from_bytes(
     PageContents {
@@ -177,7 +178,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(action_ix),
+        index: None,
         name: Some("Go")
       }),
       "Menu"
@@ -194,7 +195,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(connection_ix),
+        index: None,
         name: Some("C1")
       }),
       "Y"
@@ -203,6 +204,29 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     .value,
     Some("1")
   );
+  // A named row has no `IX`.
+  for name in ["Actions", "Connection", "Control"] {
+    let section = shape.shape_choice.iter().find_map(|choice| match choice {
+      ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
+        section,
+      ) if section.n == name => Some(section),
+      _ => None,
+    });
+    let rows: Vec<_> = section
+      .unwrap()
+      .section_choice
+      .iter()
+      .filter_map(|item| {
+        match item {
+        ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::SectionChoice::RowUnion(
+          row,
+        ) => Some((row.n.is_some(), row.ix)),
+        _ => None,
+      }
+      })
+      .collect();
+    assert_eq!(rows, [(true, None)], "{name}");
+  }
   let tabs = shape.shape_choice.iter().find_map(|choice| match choice {
     ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
       section,

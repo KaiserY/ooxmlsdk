@@ -502,7 +502,8 @@ pub fn append_geometry_row(
   let ShapeChoice::Section(section) = &mut shape.shape_choice[index] else {
     return 0;
   };
-  let ix = next_row_index(section);
+  // Drawing files number Geometry rows from 1.
+  let ix = next_row_index(section).max(1);
   let mut stored = RowUnion {
     t: Some(row.kind().to_string()),
     ix: Some(ix),
@@ -602,22 +603,19 @@ pub fn write_action_tag(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)
   write_named_row(shape, "ActionTag", row_name, cells);
 }
 
-/// Write cells on an `Actions` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_actions(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Actions", row_name, cells)
+/// Write cells on an `Actions` row named `row_name`.
+pub fn write_actions(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Actions", row_name, cells);
 }
 
-/// Write cells on a `Connection` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_connection(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Connection", row_name, cells)
+/// Write cells on a `Connection` row named `row_name`.
+pub fn write_connection(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Connection", row_name, cells);
 }
 
-/// Write cells on a `Control` row named `row_name` and assign `IX` when the
-/// row is new.
-pub fn write_control(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) -> u32 {
-  write_named_indexed_row(shape, "Control", row_name, cells)
+/// Write cells on a `Control` row named `row_name`.
+pub fn write_control(shape: &mut Shape, row_name: &str, cells: &[(&str, &str)]) {
+  write_named_row(shape, "Control", row_name, cells);
 }
 
 /// Append a `Character` row and assign the next `IX`.
@@ -734,57 +732,6 @@ fn append_indexed_row(shape: &mut Shape, section_name: &str, cells: &[(&str, &st
       Some(ix),
       cells,
     ))));
-  ix
-}
-
-fn write_named_indexed_row(
-  shape: &mut Shape,
-  section_name: &str,
-  row_name: &str,
-  cells: &[(&str, &str)],
-) -> u32 {
-  let index = ensure_shape_section(
-    shape,
-    SectionAddress {
-      name: section_name,
-      index: None,
-    },
-  );
-  let ShapeChoice::Section(section) = &mut shape.shape_choice[index] else {
-    return 0;
-  };
-  let address = RowAddress {
-    index: None,
-    name: Some(row_name),
-  };
-  let row_index = match section
-    .section_choice
-    .iter()
-    .position(|item| matches!(item, SectionChoice::RowUnion(row) if row_matches(row, address)))
-  {
-    Some(found) => found,
-    None => {
-      let ix = next_row_index(section);
-      section
-        .section_choice
-        .push(SectionChoice::RowUnion(Box::new(RowUnion {
-          n: Some(row_name.to_string()),
-          ix: Some(ix),
-          ..Default::default()
-        })));
-      section.section_choice.len() - 1
-    }
-  };
-  let ix = match &section.section_choice[row_index] {
-    SectionChoice::RowUnion(row) => row.ix.unwrap_or(0),
-    SectionChoice::Cell(_) => 0,
-  };
-  for (name, value) in cells {
-    let SectionChoice::RowUnion(row) = &mut section.section_choice[row_index] else {
-      return ix;
-    };
-    write_row_cell(row, name, value, None);
-  }
   ix
 }
 

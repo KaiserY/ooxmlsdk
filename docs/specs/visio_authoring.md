@@ -82,7 +82,8 @@ uses another `IX`. Each row sets `T` and the cells for that `T`.
 Section cells `NoFill`, `NoLine`, `NoShow`, `NoSnap`, `NoQuickDrag`, and
 `Path` sit on the geometry section itself, not on a row.
 
-Appending a row assigns the next `IX` in that section.
+Drawing files number these rows from 1. Appending a row assigns the next `IX`
+in that section, and 1 to the first row.
 
 ## Text
 
@@ -195,16 +196,16 @@ the same `V` and `F` rules as a shape. A missing section or row is created.
 ## More sections
 
 These helpers address `Section` and `Row`. The caller passes stored cell
-text. A named row uses `N`. An indexed row receives the next `IX`. A row
-that has both receives `N` and, when the row is new, the next `IX`.
+text. A named row uses `N` and has no `IX`. An indexed row receives the next
+`IX`.
 
 | Section | Row key | Cells |
 | --- | --- | --- |
 | `User` | `N` | `Value`, `Prompt` |
 | `ActionTag` | `N` | `X`, `Y`, `TagName`, `XJustify`, `YJustify`, `DisplayMode`, `ButtonFace`, `Disabled`, `Description` |
-| `Actions` | `N` and `IX` | `Menu`, `Action`, `Checked`, `Disabled`, `ReadOnly`, `Invisible`, `BeginGroup`, `FlyoutChild`, `TagName`, `ButtonFace`, `SortKey` |
-| `Connection` | `N` and `IX` | `X`, `Y`, `DirX`, `DirY`, `Type`, `AutoGen`, `Prompt` |
-| `Control` | `N` and `IX` | `X`, `Y`, `XDyn`, `YDyn`, `XCon`, `YCon`, `CanGlue`, `Prompt` |
+| `Actions` | `N` | `Menu`, `Action`, `Checked`, `Disabled`, `ReadOnly`, `Invisible`, `BeginGroup`, `FlyoutChild`, `TagName`, `ButtonFace`, `SortKey` |
+| `Connection` | `N` | `X`, `Y`, `DirX`, `DirY`, `Type`, `AutoGen`, `Prompt` |
+| `Control` | `N` | `X`, `Y`, `XDyn`, `YDyn`, `XCon`, `YCon`, `CanGlue`, `Prompt` |
 | `Character` | `IX` | the character cells listed under Text |
 | `Paragraph` | `IX` | the paragraph cells listed under Text |
 | `Scratch` | `IX` | `X`, `Y`, `A`, `B`, `C`, `D` |

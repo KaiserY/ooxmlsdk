@@ -10,11 +10,11 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
   Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name, add_master,
-  add_style, append_shape, append_tab, effective_shape_cell, minimal_drawing,
+  add_style, append_shape, append_tab, effective_shape_cell, minimal_drawing, read_direct_cell,
   read_document_direct_cell, read_document_section_cell, read_section_cell,
   read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, styled_shape_cell,
-  write_actions, write_connection, write_document_direct_cell, write_document_section_cell,
-  write_style_section_cell, write_user,
+  write_actions, write_connection, write_direct_cell, write_document_direct_cell,
+  write_document_section_cell, write_style_section_cell, write_user,
 };
 
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -355,4 +355,36 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     drawing.colors.as_ref().unwrap().color_entry[0].rgb,
     "#FF0000"
   );
+}
+
+/// Some values, such as multi-line ones, are stored as text without `V`.
+fn page_with_text_cell() -> PageContents {
+  PageContents::from_bytes(
+    b"<PageContents xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\">\
+      <Shapes><Shape ID=\"1\"><Cell N=\"Copyright\">line1\nline2</Cell></Shape></Shapes>\
+      </PageContents>",
+  )
+  .unwrap()
+}
+
+#[test]
+fn a_cell_without_v_reads_its_text() {
+  let page = page_with_text_cell();
+  let shape = shape_by_id(page.shapes.as_ref().unwrap(), 1).unwrap();
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("line1\nline2")
+  );
+}
+
+#[test]
+fn writing_a_value_replaces_the_cell_text() {
+  let mut page = page_with_text_cell();
+  let shape = shape_by_id_mut(page.shapes.as_mut().unwrap(), 1).unwrap();
+  write_direct_cell(shape, "Copyright", "new", None);
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("new")
+  );
+  assert!(!page.to_xml().unwrap().contains("line1"));
 }

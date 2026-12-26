@@ -29,10 +29,10 @@ A direct cell is a `Cell` child of a shape or a page sheet. `PinX`, `PageWidth`,
 `LayerMember`, and `BeginX` are direct cells. `shape_cell` keeps looking only
 at sections.
 
-Reading a direct cell returns its stored `V`, and `U`, `F`, and `E` when
-present. Writing `V` updates that attribute. An existing `F` stays unless the
-caller also sets `F`. A new cell omits `F`. Missing cells are appended. Other
-children stay in place.
+Reading a direct cell returns its stored value, and `U`, `F`, and `E` when
+present. Writing `V` updates that attribute and removes any cell text. An
+existing `F` stays unless the caller also sets `F`. A new cell omits `F`.
+Missing cells are appended. Other children stay in place.
 
 Helpers write these direct cells by name. Callers pass the stored text. This
 layer does not convert EMU, flip a Y axis, or resolve a theme color.

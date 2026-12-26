@@ -536,7 +536,7 @@ pub fn geometry_rows(shape: &Shape, section_index: Option<u32>) -> Vec<StoredGeo
             let RowUnionChoice::Cell(cell) = choice else {
               return None;
             };
-            Some((cell.n.clone(), cell.v.clone()))
+            Some((cell.n.clone(), record(cell).value.map(str::to_string)))
           })
           .collect(),
       })
@@ -1068,6 +1068,8 @@ fn new_cell(name: &str, value: &str, formula: Option<&str>) -> Cell {
 
 fn store_value(cell: &mut Cell, value: &str, formula: Option<&str>) {
   cell.v = Some(value.to_string());
+  // A cell holds one value, so a stored text value is dropped.
+  cell.xml_content = None;
   if let Some(formula) = formula {
     cell.f = Some(formula.to_string());
   }

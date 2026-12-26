@@ -55,8 +55,13 @@ A geometry line looks like this:
 
 ## Identity
 
-`Ids` allocates page, master, and shape ids on separate counters, each
-starting at 1. Lookup is by those ids:
+`Ids` allocates page, master, and shape ids on separate counters. `Ids::new`
+starts each at 1. `Ids::from_package` continues after the largest id stored in
+a package: page ids from the pages part, master and master shortcut ids from
+the masters part, and shape ids from every page and master part, nested shapes
+included. Shapes with `Del="1"` are not counted; drawing files store deleted
+instances with `ID="4294967295"`. No id follows that one, so it is an error on
+anything that is counted. Lookup is by those ids:
 
 - `Pages` / `Page/@ID`
 - `Masters` / `Master/@ID`

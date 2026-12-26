@@ -32,9 +32,14 @@
   `visio/data/connections.xml`. Earlier releases repeated the directory, as in
   `visio/visio/pages/pages.xml`.
 - `VisioPagePart` declares the master parts that a page references.
+- In `ooxmlsdk-visio`, `Ids::from_package` continues the page, master and
+  shape ids of an existing drawing.
 - In `ooxmlsdk-visio`, a cell that a shape does not store is read from the
   master shape named by the nearest `Master`, then from the style sheet and its
   parents, for direct cells and section rows.
+- In `ooxmlsdk-visio`, keep edits made through typed roots when `add_page`,
+  `add_master`, `add_style`, `add_face_name`, `add_color`, `add_author` or
+  `add_comment` changes the same part.
 
 #### Breaking Changes
 

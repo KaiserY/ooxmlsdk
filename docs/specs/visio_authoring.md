@@ -23,6 +23,14 @@ referenced by the document model. This layer addresses `Section` and `Row`.
 text marks, and resolving connects. `Ids` allocates page, master, and shape
 ids. `minimal_drawing` builds one page and one shape. Those stay.
 
+## Editing an opened drawing
+
+Take ids from `Ids::from_package` so that additions do not repeat stored ids.
+
+`add_page`, `add_master`, `add_style`, `add_face_name`, `add_color`,
+`add_author`, and `add_comment` start from a part's typed root when it is
+loaded, so earlier edits made through `root_element_mut` are kept.
+
 ## Direct cells
 
 A direct cell is a `Cell` child of a shape or a page sheet. `PinX`, `PageWidth`,

@@ -13,7 +13,7 @@ fn contents(root: &str, shapes: &str) -> Vec<u8> {
 #[test]
 fn from_package_continues_after_stored_ids() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   add_master(&mut package, &mut ids, None).unwrap();
   let document = package.visio_document_part().unwrap();
   let pages = document.visio_pages_part(&package).unwrap();

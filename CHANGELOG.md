@@ -46,6 +46,8 @@
 - In `ooxmlsdk-visio`, `append_geometry_row` numbers the first row of a
   Geometry section 1, as drawing files do, not 0.
 - In `ooxmlsdk-visio`, implement `Display` and `Error` for `ConnectError`.
+- In `ooxmlsdk-visio`, the page of `minimal_drawing` has a size, and its shape
+  has a width, a height and a `MoveTo` row.
 
 #### Breaking Changes
 
@@ -63,6 +65,7 @@
 - In `ooxmlsdk-visio`, `write_actions`, `write_connection` and `write_control`
   return nothing. Their new rows have `N` and no `IX`, since a row with `N` must
   not have one. Address these rows by name.
+- In `ooxmlsdk-visio`, `minimal_drawing` takes the page width and height.
 
 ### 0.17.0
 

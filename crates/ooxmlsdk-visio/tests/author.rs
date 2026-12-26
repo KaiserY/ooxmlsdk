@@ -377,7 +377,7 @@ fn connect_and_layer_round_trip() {
 #[test]
 fn page_image_and_comments_round_trip() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   let page_id = add_page(&mut package, &mut ids, Some("Page-2"), "8.5", "11").unwrap();
   assert_eq!(page_id, 2);
 

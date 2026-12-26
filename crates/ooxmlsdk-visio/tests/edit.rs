@@ -35,7 +35,7 @@ fn comment(id: u32) -> CommentRecord {
 #[test]
 fn add_helpers_keep_edits_made_through_typed_roots() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   add_master(&mut package, &mut ids, Some("First")).unwrap();
   add_author(&mut package, author(1)).unwrap();
   add_comment(&mut package, comment(1)).unwrap();

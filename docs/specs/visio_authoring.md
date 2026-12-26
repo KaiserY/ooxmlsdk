@@ -21,7 +21,8 @@ referenced by the document model. This layer addresses `Section` and `Row`.
 
 `visio_shapesheet.md` covers reading stored `V`, master and style inheritance,
 text marks, and resolving connects. `Ids` allocates page, master, and shape
-ids. `minimal_drawing` builds one page and one shape. Those stay.
+ids. `minimal_drawing` builds one page of a given size and one shape. Those
+stay.
 
 ## Editing an opened drawing
 
@@ -115,7 +116,8 @@ caller did not write.
 
 `PageWidth` and `PageHeight` are direct cells on the page sheet. Adding a
 page appends a `Page` to the pages part and a page part for its contents.
-`Ids` supplies the page id. `minimal_drawing` remains the one-page example.
+`Ids` supplies the page id. `minimal_drawing` remains the one-page example
+and takes the page size as `add_page` does.
 
 ## Images
 

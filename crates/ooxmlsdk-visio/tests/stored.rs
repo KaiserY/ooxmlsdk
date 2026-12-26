@@ -31,7 +31,7 @@ fn part_bytes(part: &impl SdkPart, package: &impl ooxmlsdk::sdk::SdkPackage) -> 
 #[test]
 fn master_value_fills_a_missing_instance_cell() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   let master_id = add_master(&mut package, &mut ids, Some("Box")).unwrap();
 
   let document = package.visio_document_part().unwrap();
@@ -267,7 +267,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
   );
 
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   add_style(&mut package, 4, Some("Thin")).unwrap();
   add_face_name(&mut package, 3, "Calibri").unwrap();
   add_color(&mut package, 2, "#FF0000").unwrap();

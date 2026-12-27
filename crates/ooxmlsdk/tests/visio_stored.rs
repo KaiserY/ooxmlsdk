@@ -81,3 +81,25 @@ fn validation_properties_open_without_last_validated() {
     &["ShowIgnored=\"0\""],
   );
 }
+
+/// LibreOffice's Visio import applies `Del` only to an empty-element tag.
+#[test]
+fn element_without_content_is_written_as_an_empty_element_tag() {
+  let mut row = visio::RowUnion {
+    del: Some(true.into()),
+    ix: Some(2),
+    ..Default::default()
+  };
+  assert_eq!(row.to_xml().unwrap(), "<Row Del=\"1\" IX=\"2\" />");
+
+  // An empty string is content the caller set.
+  row.row_union_choice = vec![visio::RowUnionChoice::Cell(Box::new(visio::Cell {
+    n: "X".to_string(),
+    xml_content: Some(String::new()),
+    ..Default::default()
+  }))];
+  assert_eq!(
+    row.to_xml().unwrap(),
+    "<Row Del=\"1\" IX=\"2\"><Cell N=\"X\"></Cell></Row>"
+  );
+}

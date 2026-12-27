@@ -973,4 +973,12 @@ mod tests {
       REL_EXTENDED_PROPERTIES,
     ));
   }
+
+  #[test]
+  fn empty_list_child_is_not_absent_content() {
+    use crate::schemas::schemas_microsoft_com_office_spreadsheetml_2009_9_main::IgnoredError;
+
+    let xml = IgnoredError::default().to_xml().unwrap();
+    assert!(xml.contains("<xne:sqref></xne:sqref>"), "{xml}");
+  }
 }

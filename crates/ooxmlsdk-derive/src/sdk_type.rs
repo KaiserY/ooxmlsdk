@@ -1017,21 +1017,33 @@ fn write_inner_body_tokens(default_body: proc_macro2::TokenStream) -> proc_macro
   default_body
 }
 
+/// Ends the start tag and writes the body. An element without content is closed
+/// as an empty-element tag. `absent_content` holds one check per body field and
+/// is `None` when a field is always written.
 fn body_write_tokens_for(
   ordered_write_tokens: &[proc_macro2::TokenStream],
-  writes_body: bool,
+  absent_content: Option<&[proc_macro2::TokenStream]>,
 ) -> proc_macro2::TokenStream {
-  if writes_body {
-    quote! {
-      writer.write_all(b">")?;
-      #( #ordered_write_tokens )*
-      Ok(false)
+  let close_if_empty = match absent_content {
+    Some([]) => {
+      return quote! {
+        writer.write_all(b" />")?;
+        Ok(true)
+      };
     }
-  } else {
-    quote! {
-      writer.write_all(b" />")?;
-      Ok(true)
-    }
+    Some(checks) => Some(quote! {
+      if #( #checks )&&* {
+        writer.write_all(b" />")?;
+        return Ok(true);
+      }
+    }),
+    None => None,
+  };
+  quote! {
+    #close_if_empty
+    writer.write_all(b">")?;
+    #( #ordered_write_tokens )*
+    Ok(false)
   }
 }
 
@@ -5198,20 +5210,28 @@ fn expand_named_struct(
       let mut __xml_child_slot = 0usize;
     }
   });
-  let writes_body = !child_fields.is_empty()
-    || !mce_fields.is_empty()
-    || !empty_child_fields.is_empty()
-    || !text_child_fields.is_empty()
-    || !any_child_fields.is_empty()
-    || !choice_fields.is_empty()
-    || !any_fields.is_empty()
-    || text_field.is_some();
-  let body_write_tokens = body_write_tokens_for(&ordered_write_tokens, writes_body);
+  let absent_content = ordered_field_specs
+    .iter()
+    .filter(|(_, _, kind, _)| !matches!(kind, SdkTypeFieldKind::Attr { .. }))
+    .map(|(field_ident, field_ty, kind, _)| {
+      if is_option_type(field_ty) {
+        Some(quote! { self.#field_ident.is_none() })
+      } else if contains_vec_type(field_ty)
+        // A list is written as one element even when it is empty.
+        && !matches!(kind, SdkTypeFieldKind::TextChild { list: true, .. })
+      {
+        Some(quote! { self.#field_ident.is_empty() })
+      } else {
+        None
+      }
+    })
+    .collect::<Option<Vec<_>>>();
+  let body_write_tokens = body_write_tokens_for(&ordered_write_tokens, absent_content.as_deref());
   let body_write_no_prefix_tokens = if prefix_write_mode == PrefixWriteMode::NoPrefixDual {
     let ordered_write_tokens_no_prefix = ordered_write_tokens_no_prefix
       .as_ref()
       .expect("no-prefix write tokens");
-    body_write_tokens_for(ordered_write_tokens_no_prefix, writes_body)
+    body_write_tokens_for(ordered_write_tokens_no_prefix, absent_content.as_deref())
   } else {
     quote! {}
   };
@@ -5329,7 +5349,7 @@ fn expand_named_struct(
     let recursive_choice_ty = unwrap_option_vec_type(&recursive_choice_field.ty);
     let stack_prefix_write_tokens =
       build_ordered_write_tokens(false, Some(recursive_choice_field_name))?;
-    if !writes_body {
+    if matches!(absent_content.as_deref(), Some([])) {
       return Err(syn::Error::new_spanned(
         ident,
         "WML table stack write path requires element body",

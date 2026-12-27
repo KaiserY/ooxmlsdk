@@ -35,6 +35,8 @@
 - Saving an opened package no longer adds an unused `xmlns:pct` to
   `[Content_Types].xml`.
 - Write Visio elements without the `visio:` prefix, as drawing files do.
+- Close an element without content as an empty-element tag, in all formats.
+  LibreOffice's Visio import ignores `Del` on a row that has an end tag.
 - In `ooxmlsdk-visio`, `Ids::from_package` continues the page, master and
   shape ids of an existing drawing.
 - In `ooxmlsdk-visio`, a cell that a shape does not store is read from the

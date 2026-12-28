@@ -7,6 +7,6 @@
   "Target": "connections",
   "RootElement": "DataConnections",
   "Paths": {
-    "General": "visio"
+    "General": "data"
   }
 }

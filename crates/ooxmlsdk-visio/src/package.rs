@@ -8,9 +8,8 @@ use ooxmlsdk::parts::visio_page_part::VisioPagePart;
 use ooxmlsdk::parts::visio_pages_part::VisioPagesPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
   AuthorEntry, AuthorList, ColorEntry, Colors, CommentEntry, CommentList, Comments, FaceName,
-  FaceNames, ForeignData, Master, MasterChoice, MasterContents, Masters, Page, PageChoice,
-  PageContents, PageSheet, Pages, Rel, Shape, ShapeChoice, StyleSheet, StyleSheets,
-  VisioDocument as Drawing,
+  FaceNames, ForeignData, Master, MasterChoice, MasterContents, Page, PageChoice, PageContents,
+  PageSheet, Rel, Shape, ShapeChoice, StyleSheet, StyleSheets, VisioDocument as Drawing,
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk::simple_type::BooleanValue;
@@ -22,6 +21,19 @@ const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages
 const MASTERS: &str = "http://schemas.microsoft.com/visio/2010/relationships/masters";
 const COMMENTS: &str = "http://schemas.microsoft.com/visio/2010/relationships/comments";
 
+/// A part's root: the typed root when it is loaded, so that unsaved edits are
+/// seen, and otherwise the stored XML, parsed without caching it.
+macro_rules! read_root {
+  ($part:expr, $package:expr) => {
+    if $part.is_root_element_loaded($package) {
+      $part.root_element($package).map(std::borrow::Cow::Borrowed)
+    } else {
+      $crate::package::read_xml($package, &$part).map(std::borrow::Cow::Owned)
+    }
+  };
+}
+pub(crate) use read_root;
+
 /// Append a page, its page part, and the page sheet's `PageWidth` and
 /// `PageHeight`. The page id comes from `ids`.
 pub fn add_page(
@@ -31,47 +43,60 @@ pub fn add_page(
   width: &str,
   height: &str,
 ) -> Result<u32, SdkError> {
+  add_page_with(package, ids, name, width, height, PageContents::default())
+}
+
+/// `add_page` with the contents of the new page.
+pub(crate) fn add_page_with(
+  package: &mut VisioPackage,
+  ids: &mut Ids,
+  name: Option<&str>,
+  width: &str,
+  height: &str,
+  mut contents: PageContents,
+) -> Result<u32, SdkError> {
   let document = package.visio_document_part()?;
   let pages_part =
     match document.child_part_by_relationship_type::<_, VisioPagesPart>(package, PAGES) {
       Some(part) => part,
       None => document.add_new_part_auto_id::<_, VisioPagesPart>(package)?,
     };
-  let mut pages = read_xml::<Pages>(package, &pages_part)?;
-  ensure_namespaces(
-    &mut pages.xmlns,
-    &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
-  )?;
+  let mut pages = read_root!(pages_part, package)?.into_owned();
+  ensure_namespaces(&mut pages.xmlns, &[XmlKnownNamespace::R])?;
   let page_part = pages_part.add_new_part_auto_id::<_, VisioPagePart>(package)?;
   let rel_id = pages_part.get_id_of_part(package, &page_part)?.to_string();
   let page_id = ids.page();
-  let mut sheet = PageSheet::default();
-  page_width(&mut sheet, width);
-  page_height(&mut sheet, height);
   pages.page.push(Page {
     id: page_id,
     name: name.map(str::to_string),
     page_choice: vec![
-      PageChoice::PageSheet(Box::new(sheet)),
+      PageChoice::PageSheet(sized_page_sheet(width, height)),
       PageChoice::Rel(Rel { id: Some(rel_id) }),
     ],
     ..Default::default()
   });
   pages_part.set_data(package, pages.to_xml()?.into_bytes())?;
-  let mut contents = PageContents::default();
-  ensure_namespaces(
-    &mut contents.xmlns,
-    &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
-  )?;
+  ensure_namespaces(&mut contents.xmlns, &[XmlKnownNamespace::R])?;
   page_part.set_data(package, contents.to_xml()?.into_bytes())?;
   Ok(page_id)
 }
 
-/// Append a master and its master part. The master id comes from `ids`.
+/// The page sheet of a new page or master.
+fn sized_page_sheet(width: &str, height: &str) -> Box<PageSheet> {
+  let mut sheet = PageSheet::default();
+  page_width(&mut sheet, width);
+  page_height(&mut sheet, height);
+  Box::new(sheet)
+}
+
+/// Append a master, its master part, and the page sheet's `PageWidth` and
+/// `PageHeight`. The master id comes from `ids`.
 pub fn add_master(
   package: &mut VisioPackage,
   ids: &mut Ids,
   name: Option<&str>,
+  width: &str,
+  height: &str,
 ) -> Result<u32, SdkError> {
   let document = package.visio_document_part()?;
   let masters_part =
@@ -79,11 +104,8 @@ pub fn add_master(
       Some(part) => part,
       None => document.add_new_part_auto_id::<_, VisioMastersPart>(package)?,
     };
-  let mut masters = read_xml::<Masters>(package, &masters_part)?;
-  ensure_namespaces(
-    &mut masters.xmlns,
-    &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
-  )?;
+  let mut masters = read_root!(masters_part, package)?.into_owned();
+  ensure_namespaces(&mut masters.xmlns, &[XmlKnownNamespace::R])?;
   let master_part = masters_part.add_new_part_auto_id::<_, VisioMasterPart>(package)?;
   let rel_id = masters_part
     .get_id_of_part(package, &master_part)?
@@ -92,15 +114,15 @@ pub fn add_master(
   masters.master.push(Master {
     id: master_id,
     name: name.map(str::to_string),
-    master_choice: vec![MasterChoice::Rel(Rel { id: Some(rel_id) })],
+    master_choice: vec![
+      MasterChoice::PageSheet(sized_page_sheet(width, height)),
+      MasterChoice::Rel(Rel { id: Some(rel_id) }),
+    ],
     ..Default::default()
   });
   masters_part.set_data(package, masters.to_xml()?.into_bytes())?;
   let mut contents = MasterContents::default();
-  ensure_namespaces(
-    &mut contents.xmlns,
-    &[XmlKnownNamespace::Visio, XmlKnownNamespace::R],
-  )?;
+  ensure_namespaces(&mut contents.xmlns, &[XmlKnownNamespace::R])?;
   master_part.set_data(package, contents.to_xml()?.into_bytes())?;
   Ok(master_id)
 }
@@ -121,15 +143,17 @@ pub fn add_style(package: &mut VisioPackage, id: u32, name: Option<&str>) -> Res
 
 /// Append a font without changing existing font references.
 ///
-/// In a table that uses `NameU`, the `Font` cell refers to the name and `id`
-/// is unused. Empty and ID-based tables keep the supplied `ID` and `Name`.
+/// The entry has `NameU`, and the `Font` cell refers to that name. `ID` and
+/// `Name` are stored too, unless the table has an entry without `ID`; then `id`
+/// is unused.
 pub fn add_face_name(package: &mut VisioPackage, id: u32, name: &str) -> Result<(), SdkError> {
   let mut drawing = read_drawing(package)?;
   let faces = drawing.face_names.get_or_insert_with(FaceNames::default);
-  let mut face = FaceName::default();
-  if faces.face_name.iter().any(|entry| entry.name_u.is_some()) {
-    face.name_u = Some(name.to_owned());
-  } else {
+  let mut face = FaceName {
+    name_u: Some(name.to_owned()),
+    ..Default::default()
+  };
+  if faces.face_name.iter().all(|entry| entry.id.is_some()) {
     face.id = Some(id);
     face.name = Some(name.to_owned());
   }
@@ -150,9 +174,7 @@ pub fn add_color(package: &mut VisioPackage, index: u32, rgb: &str) -> Result<()
 
 pub(crate) fn read_drawing(package: &VisioPackage) -> Result<Drawing, SdkError> {
   let part = package.visio_document_part()?;
-  let mut drawing = read_xml::<Drawing>(package, &part)?;
-  ensure_namespaces(&mut drawing.xmlns, &[XmlKnownNamespace::Visio])?;
-  Ok(drawing)
+  Ok(read_root!(part, package)?.into_owned())
 }
 
 pub(crate) fn write_drawing(package: &mut VisioPackage, drawing: &Drawing) -> Result<(), SdkError> {
@@ -336,16 +358,15 @@ pub fn add_comment(package: &mut VisioPackage, comment: CommentRecord) -> Result
 
 fn read_comments(package: &VisioPackage) -> Result<Comments, SdkError> {
   let document = package.visio_document_part()?;
-  let mut comments =
+  Ok(
     match document.child_part_by_relationship_type::<_, VisioCommentsPart>(package, COMMENTS) {
-      Some(part) => read_xml::<Comments>(package, &part)?,
+      Some(part) => read_root!(part, package)?.into_owned(),
       None => Comments::default(),
-    };
-  ensure_namespaces(&mut comments.xmlns, &[XmlKnownNamespace::Visio])?;
-  Ok(comments)
+    },
+  )
 }
 
-pub(crate) fn ensure_namespaces(
+fn ensure_namespaces(
   namespaces: &mut Vec<XmlNamespace>,
   required: &[XmlKnownNamespace],
 ) -> Result<(), SdkError> {
@@ -389,7 +410,7 @@ fn write_comments(package: &mut VisioPackage, comments: &Comments) -> Result<(),
   part.set_data(package, comments.to_xml()?.into_bytes())
 }
 
-fn read_xml<T>(package: &VisioPackage, part: &impl SdkPart) -> Result<T, SdkError>
+pub(crate) fn read_xml<T>(package: &VisioPackage, part: &impl SdkPart) -> Result<T, SdkError>
 where
   T: SdkType + Default,
 {

@@ -7,6 +7,6 @@
   "Target": "comments",
   "RootElement": "Comments",
   "Paths": {
-    "General": "visio"
+    "General": "."
   }
 }

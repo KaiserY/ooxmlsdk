@@ -1131,7 +1131,6 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/comments",
         target_name = "comments",
-        path_prefix = "visio",
         content_type = "application/vnd.ms-visio.comments+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Comments
@@ -1141,7 +1140,7 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/connections",
         target_name = "connections",
-        path_prefix = "visio",
+        path_prefix = "data",
         content_type = "application/vnd.ms-visio.connections+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::DataConnections
@@ -1161,7 +1160,6 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/extensions",
         target_name = "extensions",
-        path_prefix = "visio",
         content_type = "application/vnd.ms-visio.extensions+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Extensions
@@ -1171,7 +1169,7 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/master",
         target_name = "master",
-        path_prefix = "visio/masters",
+        path_prefix = "../masters",
         content_type = "application/vnd.ms-visio.master+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::MasterContents
@@ -1181,7 +1179,7 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/masters",
         target_name = "masters",
-        path_prefix = "visio/masters",
+        path_prefix = "masters",
         content_type = "application/vnd.ms-visio.masters+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Masters
@@ -1191,7 +1189,6 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/page",
         target_name = "page",
-        path_prefix = "visio/pages",
         content_type = "application/vnd.ms-visio.page+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::PageContents
@@ -1201,7 +1198,7 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/pages",
         target_name = "pages",
-        path_prefix = "visio/pages",
+        path_prefix = "pages",
         content_type = "application/vnd.ms-visio.pages+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Pages
@@ -1211,7 +1208,7 @@ pub enum PartRef {
     #[sdk(
         relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/recordsets",
         target_name = "recordsets",
-        path_prefix = "visio",
+        path_prefix = "data",
         content_type = "application/vnd.ms-visio.recordsets+xml",
         root(
             element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::DataRecordSets

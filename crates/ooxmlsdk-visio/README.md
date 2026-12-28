@@ -7,14 +7,14 @@ and package model with the core SDK.
 **Status:** experimental workspace crate. Publication is deferred. Font edits
 survive saving and reopening six Apache POI and two LibreOffice drawings
 (seven VSDX and one VSDM). Rewriting a part drops attributes outside the
-schema, such as `xml:space` on the part root.
+schema.
 
 ```rust,no_run
 use ooxmlsdk_visio::{Ids, minimal_drawing};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ids = Ids::new();
-    let drawing = minimal_drawing(&mut ids)?;
+    let drawing = minimal_drawing(&mut ids, "8.5", "11")?;
     drawing.save_as_file("drawing.vsdx")?;
     Ok(())
 }

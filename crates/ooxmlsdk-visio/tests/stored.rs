@@ -1,20 +1,21 @@
 use std::io::Cursor;
 
+use ooxmlsdk::parts::visio_document::VisioDocument as VisioPackage;
 use ooxmlsdk::parts::visio_master_part::VisioMasterPart;
 use ooxmlsdk::parts::visio_masters_part::VisioMastersPart;
 use ooxmlsdk::parts::visio_page_part::VisioPagePart;
 use ooxmlsdk::parts::visio_pages_part::VisioPagesPart;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
-  MasterContents, PageContents, Shapes, VisioDocument,
+  FaceName, MasterChoice, MasterContents, Masters, PageContents, Shapes, VisioDocument,
 };
 use ooxmlsdk::sdk::{SdkPart, SdkType};
 use ooxmlsdk_visio::{
-  Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name, add_master,
-  add_style, append_shape, append_tab, effective_shape_cell, minimal_drawing,
-  read_document_direct_cell, read_document_section_cell, read_section_cell,
-  read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut, styled_shape_cell,
-  write_actions, write_connection, write_document_direct_cell, write_document_section_cell,
-  write_style_section_cell, write_user,
+  CellAddress, Ids, MasterShapes, RowAddress, SectionAddress, StyleSlot, add_color, add_face_name,
+  add_master, add_style, append_shape, append_tab, effective_cell, master_shape, minimal_drawing,
+  read_direct_cell, read_document_direct_cell, read_document_section_cell, read_page_direct_cell,
+  read_section_cell, read_style_section_cell, set_master_instance, shape_by_id, shape_by_id_mut,
+  write_actions, write_connection, write_control, write_direct_cell, write_document_direct_cell,
+  write_document_section_cell, write_style_section_cell, write_user,
 };
 
 const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages";
@@ -31,8 +32,8 @@ fn part_bytes(part: &impl SdkPart, package: &impl ooxmlsdk::sdk::SdkPackage) -> 
 #[test]
 fn master_value_fills_a_missing_instance_cell() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
-  let master_id = add_master(&mut package, &mut ids, Some("Box")).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
+  let master_id = add_master(&mut package, &mut ids, Some("Box"), "4", "3").unwrap();
 
   let document = package.visio_document_part().unwrap();
   let masters_part = document
@@ -72,11 +73,7 @@ fn master_value_fills_a_missing_instance_cell() {
   let mut page = PageContents::from_bytes(&part_bytes(&page_part, &package)).unwrap();
   let shapes = page.shapes.as_mut().unwrap();
   let instance_id = append_shape(shapes, &mut ids);
-  set_master_instance(
-    shape_by_id_mut(shapes, instance_id).unwrap(),
-    master_id,
-    master_shape_id,
-  );
+  set_master_instance(shape_by_id_mut(shapes, instance_id).unwrap(), master_id);
   page_part
     .set_data(&mut package, page.to_xml().unwrap().into_bytes())
     .unwrap();
@@ -91,6 +88,20 @@ fn master_value_fills_a_missing_instance_cell() {
     .child_part_by_relationship_type::<_, VisioMasterPart>(&opened, MASTER)
     .unwrap();
   let master_contents = MasterContents::from_bytes(&part_bytes(&master_part, &opened)).unwrap();
+  // Drawing files give every master a page sheet with its size.
+  let listed = Masters::from_bytes(&part_bytes(&masters_part, &opened)).unwrap();
+  let sheet = listed.master[0]
+    .master_choice
+    .iter()
+    .find_map(|choice| match choice {
+      MasterChoice::PageSheet(sheet) => Some(sheet),
+      _ => None,
+    })
+    .expect("master page sheet");
+  for (name, value) in [("PageWidth", "4"), ("PageHeight", "3")] {
+    let cell = read_page_direct_cell(sheet, name).expect(name);
+    assert_eq!(cell.value, Some(value));
+  }
   let pages_part = document
     .child_part_by_relationship_type::<_, VisioPagesPart>(&opened, PAGES)
     .unwrap();
@@ -116,7 +127,20 @@ fn master_value_fills_a_missing_instance_cell() {
     id: master_id,
     shapes: master_contents.shapes.as_ref().unwrap(),
   }];
-  let value = effective_shape_cell(instance, "User", "Value", &masters)
+  let inherited = master_shape(page.shapes.as_ref().unwrap(), instance_id, &masters);
+  assert_eq!(inherited.unwrap().id, master_shape_id);
+  let address = CellAddress::Section {
+    section: SectionAddress {
+      name: "User",
+      index: None,
+    },
+    row: Some(RowAddress {
+      index: None,
+      name: Some("Cost"),
+    }),
+    cell: "Value",
+  };
+  let value = effective_cell(instance, inherited, None, address)
     .unwrap()
     .value;
   assert_eq!(value, Some("12"));
@@ -129,8 +153,9 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   write_user(&mut shape, "Cost", &[("Value", "12")]);
-  let action_ix = write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
-  let connection_ix = write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_actions(&mut shape, "Go", &[("Menu", "Go"), ("Action", "1")]);
+  write_connection(&mut shape, "C1", &[("X", "0"), ("Y", "1")]);
+  write_control(&mut shape, "Handle", &[("X", "0.5")]);
   let tab_ix = append_tab(&mut shape, "0.5", "1");
   let page = PageContents::from_bytes(
     PageContents {
@@ -168,7 +193,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(action_ix),
+        index: None,
         name: Some("Go")
       }),
       "Menu"
@@ -185,7 +210,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
         index: None
       },
       Some(RowAddress {
-        index: Some(connection_ix),
+        index: None,
         name: Some("C1")
       }),
       "Y"
@@ -194,6 +219,29 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     .value,
     Some("1")
   );
+  // A named row has no `IX`.
+  for name in ["Actions", "Connection", "Control"] {
+    let section = shape.shape_choice.iter().find_map(|choice| match choice {
+      ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
+        section,
+      ) if section.n == name => Some(section),
+      _ => None,
+    });
+    let rows: Vec<_> = section
+      .unwrap()
+      .section_choice
+      .iter()
+      .filter_map(|item| {
+        match item {
+        ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::SectionChoice::RowUnion(
+          row,
+        ) => Some((row.n.is_some(), row.ix)),
+        _ => None,
+      }
+      })
+      .collect();
+    assert_eq!(rows, [(true, None)], "{name}");
+  }
   let tabs = shape.shape_choice.iter().find_map(|choice| match choice {
     ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::ShapeChoice::Section(
       section,
@@ -234,7 +282,7 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
   );
 
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   add_style(&mut package, 4, Some("Thin")).unwrap();
   add_face_name(&mut package, 3, "Calibri").unwrap();
   add_color(&mut package, 2, "#FF0000").unwrap();
@@ -312,12 +360,18 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
     ..Default::default()
   };
   assert_eq!(
-    styled_shape_cell(
+    effective_cell(
       &instance,
-      std::slice::from_ref(style),
-      StyleSlot::Line,
-      "Line",
-      "LineColor"
+      None,
+      Some((StyleSlot::Line, std::slice::from_ref(style))),
+      CellAddress::Section {
+        section: SectionAddress {
+          name: "Line",
+          index: None
+        },
+        row: None,
+        cell: "LineColor"
+      }
     )
     .unwrap()
     .value,
@@ -350,9 +404,83 @@ fn sections_styles_document_fonts_and_colors_round_trip() {
   let face = &drawing.face_names.as_ref().unwrap().face_name[0];
   assert_eq!(face.id, Some(3));
   assert_eq!(face.name.as_deref(), Some("Calibri"));
-  assert_eq!(face.name_u, None);
+  assert_eq!(face.name_u.as_deref(), Some("Calibri"));
   assert_eq!(
     drawing.colors.as_ref().unwrap().color_entry[0].rgb,
     "#FF0000"
   );
+}
+
+/// Some values, such as multi-line ones, are stored as text without `V`.
+/// The `ID`, `Name` and `NameU` of each stored font.
+fn stored_faces(package: &VisioPackage) -> Vec<(Option<u32>, Option<String>, Option<String>)> {
+  let document = package.visio_document_part().unwrap();
+  VisioDocument::from_bytes(&part_bytes(&document, package))
+    .unwrap()
+    .face_names
+    .unwrap()
+    .face_name
+    .into_iter()
+    .map(|face| (face.id, face.name, face.name_u))
+    .collect()
+}
+
+// Drawing files give every font a `NameU`. Some tables have no `ID` or `Name`.
+#[test]
+fn an_added_font_has_name_u() {
+  let calibri = Some("Calibri".to_string());
+  let arial = Some("Arial".to_string());
+  let mut package = minimal_drawing(&mut Ids::new(), "8.5", "11").unwrap();
+  add_face_name(&mut package, 1, "Calibri").unwrap();
+  add_face_name(&mut package, 2, "Arial").unwrap();
+  assert_eq!(
+    stored_faces(&package),
+    [
+      (Some(1), calibri.clone(), calibri.clone()),
+      (Some(2), arial.clone(), arial.clone()),
+    ]
+  );
+
+  let document = package.visio_document_part().unwrap();
+  let drawing = document.root_element_mut(&mut package).unwrap();
+  drawing.face_names.as_mut().unwrap().face_name = vec![FaceName {
+    name_u: arial.clone(),
+    ..Default::default()
+  }];
+  add_face_name(&mut package, 1, "Calibri").unwrap();
+  assert_eq!(
+    stored_faces(&package),
+    [(None, None, arial), (None, None, calibri)]
+  );
+}
+
+fn page_with_text_cell() -> PageContents {
+  PageContents::from_bytes(
+    b"<PageContents xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\">\
+      <Shapes><Shape ID=\"1\"><Cell N=\"Copyright\">line1\nline2</Cell></Shape></Shapes>\
+      </PageContents>",
+  )
+  .unwrap()
+}
+
+#[test]
+fn a_cell_without_v_reads_its_text() {
+  let page = page_with_text_cell();
+  let shape = shape_by_id(page.shapes.as_ref().unwrap(), 1).unwrap();
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("line1\nline2")
+  );
+}
+
+#[test]
+fn writing_a_value_replaces_the_cell_text() {
+  let mut page = page_with_text_cell();
+  let shape = shape_by_id_mut(page.shapes.as_mut().unwrap(), 1).unwrap();
+  write_direct_cell(shape, "Copyright", "new", None);
+  assert_eq!(
+    read_direct_cell(shape, "Copyright").unwrap().value,
+    Some("new")
+  );
+  assert!(!page.to_xml().unwrap().contains("line1"));
 }

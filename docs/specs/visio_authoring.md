@@ -21,7 +21,16 @@ referenced by the document model. This layer addresses `Section` and `Row`.
 
 `visio_shapesheet.md` covers reading stored `V`, master and style inheritance,
 text marks, and resolving connects. `Ids` allocates page, master, and shape
-ids. `minimal_drawing` builds one page and one shape. Those stay.
+ids. `minimal_drawing` builds one page of a given size and one shape. Those
+stay.
+
+## Editing an opened drawing
+
+Take ids from `Ids::from_package` so that additions do not repeat stored ids.
+
+`add_page`, `add_master`, `add_style`, `add_face_name`, `add_color`,
+`add_author`, and `add_comment` start from a part's typed root when it is
+loaded, so earlier edits made through `root_element_mut` are kept.
 
 ## Direct cells
 
@@ -29,10 +38,10 @@ A direct cell is a `Cell` child of a shape or a page sheet. `PinX`, `PageWidth`,
 `LayerMember`, and `BeginX` are direct cells. `shape_cell` keeps looking only
 at sections.
 
-Reading a direct cell returns its stored `V`, and `U`, `F`, and `E` when
-present. Writing `V` updates that attribute. An existing `F` stays unless the
-caller also sets `F`. A new cell omits `F`. Missing cells are appended. Other
-children stay in place.
+Reading a direct cell returns its stored value, and `U`, `F`, and `E` when
+present. Writing `V` updates that attribute and removes any cell text. An
+existing `F` stays unless the caller also sets `F`. A new cell omits `F`.
+Missing cells are appended. Other children stay in place.
 
 Helpers write these direct cells by name. Callers pass the stored text. This
 layer does not convert EMU, flip a Y axis, or resolve a theme color.
@@ -60,8 +69,9 @@ direct cell. A missing section or row is created.
 
 ## Geometry
 
-The section name is `Geometry`. A second geometry section on the same shape
-uses another `IX`. Each row sets `T` and the cells for that `T`.
+The section name is `Geometry`. Every geometry section has `IX`, from 0, and a
+second section on the same shape uses another `IX`. Each row sets `T` and the
+cells for that `T`.
 
 | `T` | Cells |
 | --- | --- |
@@ -74,7 +84,8 @@ uses another `IX`. Each row sets `T` and the cells for that `T`.
 Section cells `NoFill`, `NoLine`, `NoShow`, `NoSnap`, `NoQuickDrag`, and
 `Path` sit on the geometry section itself, not on a row.
 
-Appending a row assigns the next `IX` in that section.
+Drawing files number these rows from 1. Appending a row assigns the next `IX`
+in that section, and 1 to the first row.
 
 ## Text
 
@@ -106,7 +117,8 @@ caller did not write.
 
 `PageWidth` and `PageHeight` are direct cells on the page sheet. Adding a
 page appends a `Page` to the pages part and a page part for its contents.
-`Ids` supplies the page id. `minimal_drawing` remains the one-page example.
+`Ids` supplies the page id. `minimal_drawing` remains the one-page example
+and takes the page size as `add_page` does.
 
 ## Images
 
@@ -167,15 +179,17 @@ The section name is `Property`. Each row has `N`. Cells are `Value`, `Prompt`,
 
 Adding a master appends a `Master` to the masters part and a master part for
 its contents. `Ids` supplies the master id. The master stores `Rel` with the
-package relationship id of that master part.
+package relationship id of that master part, and a page sheet with the
+`PageWidth` and `PageHeight` that the caller supplies.
 
 A shape on the page or on the master is appended to that part's `Shapes`.
 A group child is still appended under the parent shape's `Shapes`. The caller
 sets `Type`.
 
-An instance stores `Master` and `MasterShape`. Cells the instance does not
-have still come from the master through the existing inheritance read. This
-layer does not copy the master's cells onto the instance.
+An instance stores `Master`, which `set_master_instance` writes. Its subshapes
+store `MasterShape`. Cells the instance does not have still come from the master
+through `master_shape` and `effective_cell`. This layer does not copy the
+master's cells onto the instance.
 
 ## Styles and the document sheet
 
@@ -186,16 +200,16 @@ the same `V` and `F` rules as a shape. A missing section or row is created.
 ## More sections
 
 These helpers address `Section` and `Row`. The caller passes stored cell
-text. A named row uses `N`. An indexed row receives the next `IX`. A row
-that has both receives `N` and, when the row is new, the next `IX`.
+text. A named row uses `N` and has no `IX`. An indexed row receives the next
+`IX`.
 
 | Section | Row key | Cells |
 | --- | --- | --- |
 | `User` | `N` | `Value`, `Prompt` |
 | `ActionTag` | `N` | `X`, `Y`, `TagName`, `XJustify`, `YJustify`, `DisplayMode`, `ButtonFace`, `Disabled`, `Description` |
-| `Actions` | `N` and `IX` | `Menu`, `Action`, `Checked`, `Disabled`, `ReadOnly`, `Invisible`, `BeginGroup`, `FlyoutChild`, `TagName`, `ButtonFace`, `SortKey` |
-| `Connection` | `N` and `IX` | `X`, `Y`, `DirX`, `DirY`, `Type`, `AutoGen`, `Prompt` |
-| `Control` | `N` and `IX` | `X`, `Y`, `XDyn`, `YDyn`, `XCon`, `YCon`, `CanGlue`, `Prompt` |
+| `Actions` | `N` | `Menu`, `Action`, `Checked`, `Disabled`, `ReadOnly`, `Invisible`, `BeginGroup`, `FlyoutChild`, `TagName`, `ButtonFace`, `SortKey` |
+| `Connection` | `N` | `X`, `Y`, `DirX`, `DirY`, `Type`, `AutoGen`, `Prompt` |
+| `Control` | `N` | `X`, `Y`, `XDyn`, `YDyn`, `XCon`, `YCon`, `CanGlue`, `Prompt` |
 | `Character` | `IX` | the character cells listed under Text |
 | `Paragraph` | `IX` | the paragraph cells listed under Text |
 | `Scratch` | `IX` | `X`, `Y`, `A`, `B`, `C`, `D` |
@@ -212,14 +226,13 @@ assigns the next tab `IX`.
 
 `FaceNames` stores a `FaceName`. Drawing files identify it by `NameU`, as the
 [element reference](https://learn.microsoft.com/en-us/office/client-developer/visio/facename-element-facenames_type-complextypevisio-xml)
-and `ms-vsdx.xsd` describe, and omit the `ID` and `Name` that `visio-main.xsd`
+and `ms-vsdx.xsd` describe. Many omit the `ID` and `Name` that `visio-main.xsd`
 requires. The reader accepts either form and preserves existing entries.
 
-If a font table uses `NameU`, `add_face_name` writes only `NameU` for a new
-entry. Use the name in the `Character` section's `Font` cell. The numeric
-argument is unused in this case. For an empty or ID-based table the helper
-keeps the supplied `ID` and `Name` so callers can reference the font by ID.
-It does not rewrite existing cells or resolve theme fonts.
+`add_face_name` writes `NameU` for every new entry. It also writes the supplied
+`ID` and `Name`, unless the table has an entry without `ID`. Use the name in the
+`Character` section's `Font` cell. The helper does not rewrite existing cells or
+resolve theme fonts.
 
 `Colors` stores a `ColorEntry` with `IX` and `RGB`.
 

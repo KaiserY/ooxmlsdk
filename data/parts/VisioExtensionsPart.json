@@ -7,6 +7,6 @@
   "Target": "extensions",
   "RootElement": "Extensions",
   "Paths": {
-    "General": "visio"
+    "General": "."
   }
 }

@@ -73,6 +73,38 @@ fn direct_cell_keeps_formula_and_siblings() {
   ));
 }
 
+/// Drawing files store `IX` on every Geometry section.
+#[test]
+fn geometry_written_without_an_index_is_section_0() {
+  let mut shape = shape();
+  write_section_cell(
+    &mut shape,
+    SectionAddress {
+      name: "Geometry",
+      index: None,
+    },
+    None,
+    "NoFill",
+    "1",
+    None,
+  );
+  let row = GeometryRow::LineTo {
+    x: "1".to_string(),
+    y: "2".to_string(),
+  };
+  assert_eq!(append_geometry_row(&mut shape, None, &row), 1);
+  assert_eq!(append_geometry_row(&mut shape, Some(0), &row), 2);
+  let sections: Vec<_> = shape
+    .shape_choice
+    .iter()
+    .filter_map(|choice| match choice {
+      ShapeChoice::Section(section) => Some((section.n.as_str(), section.ix)),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(sections, [("Geometry", Some(0))]);
+}
+
 #[test]
 fn section_geometry_text_and_rows_round_trip() {
   let mut shape = shape();
@@ -95,7 +127,7 @@ fn section_geometry_text_and_rows_round_trip() {
       y: "2".to_string(),
     },
   );
-  assert_eq!(ix, 0);
+  assert_eq!(ix, 1);
   let second = append_geometry_row(
     &mut shape,
     Some(1),
@@ -109,7 +141,7 @@ fn section_geometry_text_and_rows_round_trip() {
       e: "6".to_string(),
     },
   );
-  assert_eq!(second, 0);
+  assert_eq!(second, 1);
   write_section_cell(
     &mut shape,
     SectionAddress {
@@ -377,7 +409,7 @@ fn connect_and_layer_round_trip() {
 #[test]
 fn page_image_and_comments_round_trip() {
   let mut ids = Ids::new();
-  let mut package = minimal_drawing(&mut ids).unwrap();
+  let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   let page_id = add_page(&mut package, &mut ids, Some("Page-2"), "8.5", "11").unwrap();
   assert_eq!(page_id, 2);
 

@@ -7,6 +7,6 @@
   "Target": "recordsets",
   "RootElement": "DataRecordSets",
   "Paths": {
-    "General": "visio"
+    "General": "data"
   }
 }

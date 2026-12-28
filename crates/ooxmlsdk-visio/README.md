@@ -4,10 +4,10 @@ Visio package editing and stored ShapeSheet values for
 [`ooxmlsdk`](https://crates.io/crates/ooxmlsdk). The crate shares its typed XML
 and package model with the core SDK.
 
-**Status:** experimental workspace crate. Publication is deferred. Font edits
-survive saving and reopening six Apache POI and two LibreOffice drawings
-(seven VSDX and one VSDM). Rewriting a part drops attributes outside the
-schema.
+**Status:** experimental. Of 371 Visio packages from public repositories, 364
+keep their content when every typed part is rewritten. Rewriting a part drops
+elements and attributes outside the schema, and `SolutionXML` inside a cell.
+Saved drawings were checked in LibreOffice and OmniGraffle, but not in Visio.
 
 ```rust,no_run
 use ooxmlsdk_visio::{Ids, minimal_drawing};

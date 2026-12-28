@@ -56,10 +56,9 @@ crates and the [SDK release notes](./CHANGELOG.md#ooxmlsdk) for core changes.
 
 ## Visio
 
-The experimental workspace crate
+The experimental crate
 [`ooxmlsdk-visio`](./crates/ooxmlsdk-visio/) provides package authoring, shape
-lookup, and stored ShapeSheet values using the core SDK's types. Real VSDX/VSDM
-import still has schema compatibility gaps, so its publication is deferred.
+lookup, and stored ShapeSheet values using the core SDK's types.
 See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
 
 ## Core SDK features

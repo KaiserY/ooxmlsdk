@@ -2,7 +2,7 @@ use super::paint::{ImageCrop, ImageItem};
 use crate::options::{PdfDocumentKind, PdfImageOptimizationPolicy, PdfOptimizeFor, PdfOptions};
 use ooxmlsdk_layout::{common, units};
 
-const MAX_METAFILE_PIXELS: u32 = 16_000_000;
+pub(super) const MAX_METAFILE_PIXELS: u32 = 16_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FixedOutputRasterAllocation {
@@ -31,7 +31,19 @@ struct MetafileFixedOutputRasterProfile {
 const OFFICE_REFERENCE_GDI_FONT_SMOOTHING_CONTRAST: u16 = 1200;
 pub(super) use ooxmlsdk_layout::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION;
 
-const WMF_UNITS_PER_PIXEL: f64 = emfsdk::render::WmfControlFrame::RECORD_UNITS_PER_PIXEL;
+// The EMF recorder starts with DEVICE_DEFAULT_FONT. On the reference
+// printer DC it has the same 20-pixel strike as SYSTEM_FONT. Word's
+// WMF playback DC selects a separate 16-pixel strike after conversion.
+pub(super) const OFFICE_REFERENCE_EMF_RECORDING: emfsdk_render::MetafileConversionProfile = {
+  let mut profile = OFFICE_REFERENCE_WMF_CONVERSION;
+  if let Some(mut font) = profile.initial_system_font {
+    font.playback_height_px = font.conversion_height_px;
+    profile.initial_system_font = Some(font);
+  }
+  profile
+};
+
+const WMF_UNITS_PER_PIXEL: f64 = emfsdk_render::WmfControlFrame::RECORD_UNITS_PER_PIXEL;
 
 // GDI realizes the coordinate in 28.4 fixed point before rounding to the
 // integer record coordinate, for both controls and Word OLE presentations.
@@ -98,7 +110,7 @@ impl RecordingForm {
   /// classic EMF keeps the two physical pitches of its reference device.
   pub(super) fn powerpoint_emf(
     image: &ImageItem<'_>,
-    physical: emfsdk::render::MetafilePhysicalSize,
+    physical: emfsdk_render::MetafilePhysicalSize,
   ) -> Option<Self> {
     use emfsdk::emfplus::{EmfPlusRecordData, EmfPlusStreamRef};
     let form = EmfForm::new(image, physical)?;
@@ -136,7 +148,7 @@ impl RecordingForm {
     }
   }
 
-  pub(super) fn from_frame(image: &ImageItem<'_>, frame: emfsdk::render::WmfControlFrame) -> Self {
+  pub(super) fn from_frame(image: &ImageItem<'_>, frame: emfsdk_render::WmfControlFrame) -> Self {
     let size = [image.width_pt, image.height_pt];
     Self {
       emf: false,
@@ -196,8 +208,8 @@ impl RecordingForm {
   pub(super) fn canvas_pt(self) -> [f32; 2] {
     self.axes.map(|axis| (axis.pixels * axis.pitch) as f32)
   }
-  pub(super) fn realize_picture(&self, drawing: &mut emfsdk::render::MetafileVectorDrawing) {
-    use emfsdk::render::{MetafileVectorDraw as Draw, MetafileVectorPoint};
+  pub(super) fn realize_picture(&self, drawing: &mut emfsdk_render::MetafileVectorDrawing) {
+    use emfsdk_render::{MetafileVectorDraw as Draw, MetafileVectorPoint};
     let [x, y] = self.axes;
     for op in &mut drawing.operations {
       let (paths, filled) = match op {
@@ -313,19 +325,16 @@ fn recording_form_matrix(size: f32, span: f64) -> f32 {
 
 pub(super) fn wmf_picture_reference(
   profile: common::MetafileFixedOutputProfile,
-) -> emfsdk::render::WmfImageReference {
+) -> emfsdk_render::WmfImageReference {
   use common::MetafileFixedOutputProfile;
-  emfsdk::render::WmfImageReference {
-    device_pixels: OFFICE_REFERENCE_WMF_CONVERSION.device_pixels,
-    device_millimeters: OFFICE_REFERENCE_WMF_CONVERSION.device_millimeters,
-    // The VML preview uses CSS pixels. DrawingML uses the display density.
-    fallback_units_per_inch: if profile == MetafileFixedOutputProfile::PowerPointOlePreview {
-      units::CSS_PIXELS_PER_INCH as u32
-    } else {
-      OFFICE_REFERENCE_WMF_CONVERSION.display_units_per_inch()
-    },
-    alpha_from_scratch_dc: profile == MetafileFixedOutputProfile::PowerPointDrawingMlOlePreview,
+  let mut reference = emfsdk_render::WmfImageReference::from(OFFICE_REFERENCE_WMF_CONVERSION);
+  // The VML preview uses CSS pixels. DrawingML uses the display density.
+  if profile == MetafileFixedOutputProfile::PowerPointOlePreview {
+    reference.fallback_units_per_inch = units::CSS_PIXELS_PER_INCH as u32;
   }
+  reference.alpha_from_scratch_dc =
+    profile == MetafileFixedOutputProfile::PowerPointDrawingMlOlePreview;
+  reference
 }
 
 /// GDI+ records a paint-only WMF on an integral viewport. The PDF form
@@ -339,18 +348,21 @@ pub(super) struct WmfVectorForm {
 }
 
 impl WmfVectorForm {
-  pub(super) fn extract(
+  pub(super) fn wmf_control(
     image: &ImageItem<'_>,
-    control: emfsdk::render::WmfControlFrame,
-    options: emfsdk::render::RenderOptions,
+    control: emfsdk_render::WmfControlFrame,
+    options: emfsdk_render::RenderOptions,
   ) -> Option<super::paint::MetafileDrawingLayer> {
-    use emfsdk::render::MetafileVectorDraw;
+    use emfsdk_render::MetafileVectorDraw;
     use units::{POINTS_PER_INCH, office_pdf_matrix_number as pdf};
     let reference = wmf_picture_reference(image.metafile_fixed_output_profile);
-    let drawing = emfsdk::render::extract_powerpoint_wmf_picture_drawing(
+    let drawing = emfsdk_render::extract_powerpoint_wmf_picture_drawing(
       &image.data,
-      emfsdk::render::RenderOptions {
-        wmf_image_reference: Some(reference),
+      emfsdk_render::RenderOptions {
+        wmf: emfsdk_render::WmfOptions {
+          image_reference: Some(reference),
+          ..options.wmf
+        },
         ..options
       },
     )
@@ -388,8 +400,7 @@ impl WmfVectorForm {
     Some(super::paint::MetafileDrawingLayer {
       drawing,
       display_size_pt: None,
-      control: Some(form),
-      word_pattern: None,
+      form: Some(DrawingForm::WmfControl(form)),
       fractional_clip: false,
     })
   }
@@ -409,7 +420,326 @@ impl WmfVectorForm {
   }
 }
 
-/// The pattern is defined in the PDF form, before the placement on the page.
+/// Standalone pictures own their placement. A group with interleaved text
+/// and graphics shares one recording across all its drawing layers.
+#[derive(Debug, Clone)]
+pub(super) enum DrawingForm {
+  WmfControl(WmfVectorForm),
+  Group(Recording),
+  EmfPicture(std::sync::Arc<EmfDrawingForm>),
+}
+
+/// The recording belongs to the group, even if every operation in it
+/// draws another metafile and there is no local layer or text run.
+#[derive(Clone, Debug)]
+pub(super) enum Recording {
+  WordPattern(WordPatternForm),
+  Emf(std::sync::Arc<EmfDrawingForm>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EnclosingEmf {
+  pub size_pt: [f32; 2],
+  pub scale: [f32; 2],
+  pub child_edges: [f32; 4],
+  /// The outer recording holds just one image and is emitted with that
+  /// image. A mixed recording has its own group of text and drawing spans.
+  pub single: bool,
+}
+
+/// The printer's text output mode belongs to a run. GetDC and
+/// DrawDriverString can share the same picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum EmfTextEncoding {
+  /// ASCII ExtTextOutA. The PDF uses the selected font's natural widths.
+  Ansi,
+  WinAnsi,
+  Unicode,
+  Driver {
+    em_size: f32,
+  },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct EmfTextFrame {
+  pub form: std::sync::Arc<EmfDrawingForm>,
+  pub encoding: EmfTextEncoding,
+  pub recording_step: Option<f32>,
+  pub glyph_indices: Option<std::sync::Arc<[u16]>>,
+  pub vertical_advances: Option<std::sync::Arc<[f32]>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct EmfDrawingForm {
+  pub(super) outer_clip: Option<[f32; 4]>,
+  pub(super) enclosing: Option<EnclosingEmf>,
+  /// The first placement of a repeated EMF supplies its bitmap samples.
+  pub(super) sample_size: [f32; 2],
+  pub(super) frame: emfsdk_render::OfficeEmfFrame,
+  pub(super) recorded_gdi: bool,
+  pub(super) emf_plus: bool,
+  pub(super) edges: [f32; 4],
+}
+
+fn picture_destination(destination: [f32; 4], word_drawingml: bool) -> [f64; 4] {
+  let emus = ooxmlsdk::units::EMUS_PER_POINT as f64;
+  let mut rect = destination.map(|v| (f64::from(v) * emus).round() / emus);
+  if word_drawingml {
+    for origin in &mut rect[..2] {
+      *origin = super::image::word_picture_origin_emu(*origin) / emus;
+    }
+  }
+  rect
+}
+
+impl EmfDrawingForm {
+  // Widening flattens curves in the same display frame used for the PDF
+  // form. Its fractional origin must participate in printer quantization.
+  pub(super) fn drawing(
+    source: emfsdk_render::EmfPicture<'_>,
+    mut options: emfsdk_render::RenderOptions,
+  ) -> Option<emfsdk_render::MetafileVectorDrawing> {
+    options.wmf.conversion_profile = Some(OFFICE_REFERENCE_WMF_CONVERSION);
+    source.office_drawing(options).ok().flatten()
+  }
+
+  pub(super) fn new(
+    image: &ImageItem<'_>,
+    source: emfsdk_render::EmfPicture<'_>,
+    word_drawingml: bool,
+  ) -> Option<Self> {
+    Self::from_frame(
+      image,
+      source.office_frame(OFFICE_REFERENCE_WMF_CONVERSION)?,
+      source.has_emf_plus(),
+      source.has_classic_text() || source.get_dc_only_dpi().is_some(),
+      word_drawingml,
+    )
+  }
+
+  pub(super) fn placeable(
+    image: &ImageItem<'_>,
+    recording: &emfsdk_render::MetafileRecording,
+    word_drawingml: bool,
+  ) -> Option<Self> {
+    Self::from_frame(
+      image,
+      recording.frame,
+      recording.emf_plus,
+      true,
+      word_drawingml,
+    )
+  }
+
+  fn from_frame(
+    image: &ImageItem<'_>,
+    frame: emfsdk_render::OfficeEmfFrame,
+    emf_plus: bool,
+    recorded_gdi: bool,
+    word_drawingml: bool,
+  ) -> Option<Self> {
+    if !Self::can_paint(image) {
+      return None;
+    }
+    let destination = if image.metafile_fixed_output_profile
+      == common::MetafileFixedOutputProfile::WordInlineVmlPicture
+    {
+      let (x, width) = units::word_inline_metafile_axis_pt(image.x_pt, image.width_pt);
+      let (y, height) = units::word_inline_metafile_axis_pt(image.y_pt, image.height_pt);
+      [x, y, width, height]
+    } else {
+      [image.x_pt, image.y_pt, image.width_pt, image.height_pt]
+    };
+    let edges = if matches!(
+      image.metafile_fixed_output_profile,
+      common::MetafileFixedOutputProfile::WordFloatingVmlEmfPicture
+        | common::MetafileFixedOutputProfile::WordFloatingVmlPicture
+    ) {
+      let twips = f64::from(units::TWIPS_PER_POINT);
+      frame.word_vml_edges_pt(
+        destination.map(|v| (f64::from(v) * twips).round() / twips),
+        units::OFFICE_FIXED_OUTPUT_DPI,
+      )?
+    } else {
+      let rect = picture_destination(destination, word_drawingml);
+      frame.placement_edges_pt(rect, units::OFFICE_FIXED_OUTPUT_DPI)?
+    };
+    Some(Self {
+      enclosing: None,
+      outer_clip: None,
+      sample_size: [edges[2] - edges[0], edges[3] - edges[1]],
+      frame,
+      edges,
+      emf_plus,
+      recorded_gdi,
+    })
+  }
+
+  pub(super) fn nested_metafile(
+    image: &ImageItem<'_>,
+    source: emfsdk_render::EmfPicture<'_>,
+    embedded: &emfsdk_render::EmbeddedMetafileDrawing,
+    word_drawingml: bool,
+  ) -> Option<Self> {
+    let mut form = Self::new(image, source, word_drawingml)?;
+    form.attach_child(embedded, true);
+    let [left, top, right, bottom] = form.enclosing?.child_edges;
+    if !(left < right && top < bottom) {
+      return None;
+    }
+    Some(form)
+  }
+
+  pub(super) fn child(&self, embedded: &emfsdk_render::EmbeddedMetafileDrawing) -> Self {
+    // Each child inherits the displayed extent after all ancestor
+    // placements, including a cropped source window.
+    let mut form = Self {
+      enclosing: None,
+      outer_clip: None,
+      sample_size: self.display_size(),
+      frame: self.frame,
+      emf_plus: self.emf_plus,
+      recorded_gdi: true,
+      edges: self.edges,
+    };
+    form.attach_child(embedded, false);
+    form
+  }
+
+  fn attach_child(&mut self, embedded: &emfsdk_render::EmbeddedMetafileDrawing, single: bool) {
+    let child_edges = self.frame.image_edges_pt(embedded);
+    let size_pt = self.frame.size_pt();
+    self.enclosing = Some(EnclosingEmf {
+      single,
+      size_pt,
+      scale: self.frame.inch_scale(),
+      child_edges,
+    });
+    self.frame = embedded.recording.frame;
+    self.emf_plus = embedded.recording.emf_plus;
+  }
+
+  pub(super) fn display_size(&self) -> [f32; 2] {
+    let mut size = self.sample_size;
+    if let Some(outer) = self.enclosing {
+      let [left, top, right, bottom] = outer.child_edges;
+      size[0] *= (right - left) / outer.size_pt[0];
+      size[1] *= (bottom - top) / outer.size_pt[1];
+    }
+    size
+  }
+
+  pub(super) fn bitmap_extent(&self, picture: &emfsdk_render::MetafileBitmapPicture) -> (f32, f32) {
+    let [width, height] = self.display_size();
+    if picture.samples.is_stretched_dib() {
+      // Classic recordings map the DIB edges through the integer device.
+      // The resulting extent also controls reuse between different forms.
+      let b = &picture.bitmap;
+      let [x0, y0] = self.frame.text_point_pt([b.x, b.y]);
+      let [x1, y1] = self.frame.text_point_pt([b.x + b.width, b.y + b.height]);
+      let [w, h] = self.frame.size_pt();
+      return ((x1 - x0).abs() / w * width, (y1 - y0).abs() / h * height);
+    }
+    let [sx, sy] = picture.sample_fraction();
+    if self.frame.units_per_pixel().is_none() {
+      // A DrawImagePoints source can crop the device canvas between
+      // pixels. Sample the painted extent relative to that window.
+      let [px, py] = self.frame.pixel_pitch_pt();
+      let [nx, ny] = self.frame.logical_size();
+      let [w, h] = self.frame.size_pt();
+      return (
+        width * sx * picture.bitmap.width * (nx + 1) as f32 * px / w,
+        height * sy * picture.bitmap.height * (ny + 1) as f32 * py / h,
+      );
+    }
+    (
+      width * sx * picture.bitmap.width,
+      height * sy * picture.bitmap.height,
+    )
+  }
+
+  /// Return the form baseline and convert font size and advances to points.
+  /// Keep them in points through TJ construction. Round-tripping via relative
+  /// image coordinates can move a delta across the three-unit threshold.
+  pub(super) fn realize_text(
+    &self,
+    run: &mut ooxmlsdk_layout::render::emf_wmf::MetafileTextRun,
+    source: emfsdk_render::MetafileTextSource,
+  ) -> [f32; 2] {
+    // An EMF+ form can also contain classic text from a GetDC interval.
+    // Only native driver runs have their origins on the continuous grid.
+    if matches!(
+      source,
+      emfsdk_render::MetafileTextSource::DriverString { .. }
+    ) {
+      // DriverString is measured on the floating GDI+ canvas. Rounding
+      // its glyphs on the recording DC would displace the whole run.
+      let [px, py] = self.frame.pixel_pitch_pt();
+      let [width, height] = self.frame.logical_size().map(|n| (n + 1) as f32);
+      if let Some(size) = &mut run.font_size {
+        *size = *size * height * py;
+      }
+      if let Some(advances) = &mut run.advances {
+        for advance in advances {
+          *advance = *advance * width * px;
+        }
+      }
+      return self.frame.point_pt([run.x, run.y]);
+    }
+    if let Some(size) = &mut run.font_size {
+      *size = self.frame.text_em_pt(*size);
+    }
+    if let Some(advances) = &mut run.advances {
+      for a in advances {
+        *a = self.frame.text_size_pt([*a, 0.])[0];
+      }
+    }
+    // Return the form-space baseline directly. A divide and multiply
+    // through normalized coordinates can shift a rounded PDF operand.
+    self.frame.text_point_pt([run.x, run.y])
+  }
+
+  pub(super) fn recording_clip(
+    &self,
+    drawing: &emfsdk_render::MetafileTextDrawing,
+  ) -> Option<[f32; 4]> {
+    let outer @ [l, t, r, b] = drawing.enclosing_clip?;
+    if self.emf_plus || !self.recorded_gdi || !(l < r && t < b) {
+      return None;
+    }
+    let [width, height] = self.frame.size_pt();
+    let [left, top] = self.frame.clip_point_pt([l, t]);
+    let [right, bottom] = self.frame.clip_point_pt([r, b]);
+    (!(left <= 0. && top <= 0. && right >= width && bottom >= height)).then_some(outer)
+  }
+
+  pub(super) fn text_clip(&self, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
+    let [w, h] = self.frame.size_pt();
+    let point = |p| {
+      if self.emf_plus {
+        self.frame.point_pt(p)
+      } else {
+        self.frame.clip_point_pt(p)
+      }
+    };
+    let [x0, y0] = point([l, t]);
+    let [x1, y1] = point([r, b]);
+    [x0 / w, y0 / h, x1 / w, y1 / h]
+  }
+
+  fn can_paint(image: &ImageItem<'_>) -> bool {
+    image.x_pt.is_finite()
+      && image.y_pt.is_finite()
+      && [image.width_pt, image.height_pt]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.)
+      && image.rotation_deg == 0.
+      && !image.flip_horizontal
+      && !image.flip_vertical
+      && image.crop == ImageCrop::default()
+  }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WordPatternForm {
   pub(super) size: [f32; 2],
@@ -516,7 +846,7 @@ pub(super) fn wmf_pattern_geometry(
   if image
     .metafile_drawing
     .as_ref()
-    .is_some_and(|l| l.word_pattern.is_some())
+    .is_some_and(|l| l.word_pattern().is_some())
   {
     return ([0.; 2], std::array::from_fn(|i| wmf_pixel_pitch(i) as f32));
   }
@@ -524,7 +854,7 @@ pub(super) fn wmf_pattern_geometry(
     if image
       .metafile_drawing
       .as_ref()
-      .is_some_and(|layer| layer.control.is_some())
+      .is_some_and(|layer| layer.control().is_some())
     {
       return (
         [0.; 2],
@@ -603,25 +933,37 @@ fn fixed_output_raster_pixels(
   raster_pixels.clamp(1.0, u32::MAX as f32) as u32
 }
 
+fn word_drawingml_wmf(image: &ImageItem<'_>, options: &PdfOptions) -> bool {
+  options.is_word_fixed_output()
+    && options.optimize_for == PdfOptimizeFor::Print
+    && image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::Default
+    && image
+      .data
+      .starts_with(&emfsdk::wmf::PLACEABLE_KEY.to_le_bytes())
+}
+
 fn fixed_output_raster_profile(
   image: &ImageItem<'_>,
   options: &PdfOptions,
 ) -> MetafileFixedOutputRasterProfile {
-  let word_emf_preview = matches!(
-    options.images.optimization_policy,
-    PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Docx)
-  ) && emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf);
+  let emf = emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf);
+  let word_emf_preview = emf && options.is_word_fixed_output();
+  let print_emf = emf
+    && matches!(
+      options.office_fixed_output_kind(),
+      Some(PdfDocumentKind::Docx | PdfDocumentKind::Pptx)
+    );
   // PowerPoint rasterizes classic WMF pictures and OLE previews with an
   // exclusive far endpoint at both output resolutions. The playback DC
   // excludes the last sample of the allocated surface.
-  if options.optimize_for == PdfOptimizeFor::Print
+  let powerpoint_wmf = options.optimize_for == PdfOptimizeFor::Print
     && matches!(
       options.images.optimization_policy,
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx)
     )
     && image.metafile_fixed_output_profile.is_powerpoint_picture()
-    && emfsdk::wmf::looks_like_wmf(&image.data)
-  {
+    && emfsdk::wmf::looks_like_wmf(&image.data);
+  if powerpoint_wmf || word_drawingml_wmf(image, options) {
     return MetafileFixedOutputRasterProfile {
       raster_dpi: units::OFFICE_FIXED_OUTPUT_RASTER_DPI as u32,
       allocation: FixedOutputRasterAllocation::OfficeExclusiveEndpoints,
@@ -656,8 +998,14 @@ fn fixed_output_raster_profile(
     PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(_) => match options.optimize_for {
       PdfOptimizeFor::Print => MetafileFixedOutputRasterProfile {
         raster_dpi: units::OFFICE_FIXED_OUTPUT_RASTER_DPI as u32,
-        allocation: FixedOutputRasterAllocation::FloorExtent,
-        playback_rectangle: if word_emf_preview {
+        // Word and PowerPoint exclude the far endpoint in the temporary
+        // EMF bitmap. Its playback still uses the integer source header.
+        allocation: if print_emf {
+          FixedOutputRasterAllocation::OfficeExclusiveEndpoints
+        } else {
+          FixedOutputRasterAllocation::FloorExtent
+        },
+        playback_rectangle: if print_emf {
           MetafilePlaybackRectangle::GdiPlusHeader
         } else {
           MetafilePlaybackRectangle::Canvas
@@ -726,17 +1074,15 @@ pub(super) fn realize_inline_vml_printer_frame(image: &mut ImageItem<'_>) {
   (image.y_pt, image.height_pt) = units::word_inline_metafile_axis_pt(image.y_pt, image.height_pt);
 }
 
-pub(super) use ooxmlsdk_layout::render::emf_wmf::has_classic_emf_text;
-
 /// A classic EMF containing only one SRCCOPY is a picture in Word's PDF
 /// exporter. Keep the DIB samples for the document's resolution and JPEG
 /// policy. Mixed recordings still need their ordered playback.
 pub(super) fn inline_emf_bitmap(
   image: &ImageItem<'_>,
-  mut options: emfsdk::render::RenderOptions,
-) -> Option<emfsdk::render::MetafileBitmapPicture> {
+  mut options: emfsdk_render::RenderOptions,
+) -> Option<emfsdk_render::MetafileBitmapPicture> {
   use emfsdk::emf::{EmfMetafileRef, EmfRecordType};
-  use emfsdk::render::MetafilePictureLayer;
+  use emfsdk_render::MetafilePictureLayer;
 
   if image.metafile_fixed_output_profile != common::MetafileFixedOutputProfile::WordInlineVmlPicture
     || image.rotation_deg.abs() > f32::EPSILON
@@ -763,7 +1109,7 @@ pub(super) fn inline_emf_bitmap(
   // The DPI-specific budget limits a replay surface. Source samples
   // precede that reduction, so use the absolute cap for this one DIB.
   options.max_pixels = Some(MAX_METAFILE_PIXELS);
-  let mut layers = emfsdk::render::extract_word_emf_picture_layers(&image.data, options).ok()??;
+  let mut layers = emfsdk_render::extract_word_emf_picture_layers(&image.data, options).ok()??;
   let MetafilePictureLayer::Bitmap(mut picture) = layers.pop()? else {
     return None;
   };
@@ -773,8 +1119,7 @@ pub(super) fn inline_emf_bitmap(
   // PlayEnhMetaFile places the DIB on the recording frame. Word embeds
   // that integer form inside the fractional GDI+ source rectangle before
   // clipping the picture to its visible area.
-  let physical =
-    emfsdk::render::metafile_physical_size(&image.data, image.content_type.as_deref())?;
+  let physical = emfsdk_render::metafile_physical_size(&image.data, image.content_type.as_deref())?;
   let [sx, sy] = EmfForm::new(image, physical)?.viewport_scale();
   picture.bitmap.x *= sx;
   picture.bitmap.width *= sx;
@@ -838,6 +1183,7 @@ pub(super) fn inline_raster_paint_image<'a>(
       common::MetafileFixedOutputProfile::Default
         | common::MetafileFixedOutputProfile::WordInlineVmlPicture
     ),
+    Some(PdfDocumentKind::Pptx) => options.optimize_for == PdfOptimizeFor::Print,
     Some(PdfDocumentKind::Xlsx) => image.metafile_fixed_output_profile.is_excel_vml_picture(),
     _ => false,
   };
@@ -920,11 +1266,12 @@ pub(super) fn raster_options_for_image(
   // Word rasterizes inline VML on the same snapped printer rectangle it
   // paints. At a 38.25 pt authored height, a 38.30 pt painted rectangle crosses
   // the screen raster's 50/51-pixel endpoint boundary.
-  let word_print_wmf = options.optimize_for == PdfOptimizeFor::Print
+  let inline_wmf = options.optimize_for == PdfOptimizeFor::Print
     && options.is_word_fixed_output()
     && image.metafile_fixed_output_profile
       == common::MetafileFixedOutputProfile::WordInlineVmlPicture
     && emfsdk::wmf::looks_like_wmf(&image.data);
+  let word_print_wmf = inline_wmf || word_drawingml_wmf(image, options);
   let raster_painted_image = (options.optimize_for == PdfOptimizeFor::Screen || word_print_wmf)
     .then(|| fixed_output_paint_image(image, options))
     .flatten();
@@ -936,10 +1283,35 @@ pub(super) fn raster_options_for_image(
   } else {
     None
   };
+  let gdi_plus_header =
+    raster_profile.playback_rectangle == MetafilePlaybackRectangle::GdiPlusHeader;
+  let preview_bounds = gdi_plus_header
+    .then(|| ooxmlsdk_layout::render::emf_wmf::metafile_image_bounds(&image.data))
+    .flatten();
+  let print_picture = options.optimize_for == PdfOptimizeFor::Print
+    && matches!(
+      options.office_fixed_output_kind(),
+      Some(PdfDocumentKind::Docx | PdfDocumentKind::Pptx)
+    )
+    && image.crop == ImageCrop::default()
+    && image.rotation_deg.abs() <= f32::EPSILON;
   let target_size = if let Some((size, _)) = crop {
     Some(size)
   } else if image.metafile_semantic_text_includes_raster_backdrop {
     None
+  } else if print_picture
+    && let Some([l, t, r, b]) = preview_bounds.and_then(|bounds| {
+      let destination = picture_destination(
+        [image.x_pt, image.y_pt, image.width_pt, image.height_pt],
+        options.is_word_fixed_output(),
+      );
+      bounds.placement_edges_pt(destination, units::OFFICE_FIXED_OUTPUT_DPI)
+    })
+  {
+    // Office sizes the bitmap from the length of the two projected
+    // sides before clipping the picture to its integer MetafileHeader.
+    let samples = |pt: f32| ((pt / units::POINTS_PER_INCH * raster_dpi as f32) as u32).max(1);
+    Some((samples(r - l), samples(b - t)))
   } else {
     Some((
       fixed_output_raster_pixels(
@@ -976,16 +1348,13 @@ pub(super) fn raster_options_for_image(
   let powerpoint_drawingml_ole_wmf = powerpoint_wmf_picture
     && image.metafile_fixed_output_profile
       == common::MetafileFixedOutputProfile::PowerPointDrawingMlOlePreview;
-  let gdi_plus_header =
-    raster_profile.playback_rectangle == MetafilePlaybackRectangle::GdiPlusHeader;
-  // Excel VML previews derive coverage from the EMF scratch surface,
-  // including bitmap-only controls that have no text to retain.
-  let excel_emf_preview =
-    gdi_plus_header && options.office_fixed_output_kind() == Some(PdfDocumentKind::Xlsx);
+  // Word and Excel VML retain the coverage of their EMF scratch surface
+  // even for a text-free picture. Flattening onto white changes the edges
+  // when PDF viewers resample the colour and mask planes separately.
   let excel_drawingml = image.metafile_fixed_output_profile
     == common::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture;
   let transparent_background = word_print_wmf
-    || excel_emf_preview
+    || gdi_plus_header
     || excel_drawingml
     || (exclusive_playback && powerpoint_fixed_output)
     || image.metafile_background_color.is_some()
@@ -995,16 +1364,28 @@ pub(super) fn raster_options_for_image(
         &image.data,
         image.content_type.as_deref(),
       ));
-  let preview_bounds = gdi_plus_header
-    .then(|| ooxmlsdk_layout::render::emf_wmf::metafile_image_bounds(&image.data))
-    .flatten();
   let playback_size = target_size.map(|(width, height)| {
     let fallback = raster_profile.playback_size(width, height);
     let Some(bounds) = preview_bounds else {
       return fallback;
     };
+    if print_picture {
+      let [w, h] = bounds.clipped_playback_size([width, height]);
+      return (w, h);
+    }
     let [w, h] = bounds.playback_size([width, height]);
-    (w, h)
+    if options.optimize_for == PdfOptimizeFor::Print
+      && options.office_fixed_output_kind() != Some(PdfDocumentKind::Xlsx)
+    {
+      // Intersect the requested source with the integral header. A
+      // smaller visible source already occupies the complete bitmap.
+      (
+        w.max(width.saturating_sub(1)),
+        h.max(height.saturating_sub(1)),
+      )
+    } else {
+      (w, h)
+    }
   });
   let word_inline_vml_screen = !gdi_plus_header
     && options.optimize_for == PdfOptimizeFor::Screen
@@ -1035,17 +1416,6 @@ pub(super) fn raster_options_for_image(
     target_width_px: target_size.map(|size| size.0),
     target_height_px: target_size.map(|size| size.1),
     max_pixels: Some(raster_budget_pixels),
-    font_smoothing_contrast: matches!(
-      options.images.optimization_policy,
-      PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(_)
-    )
-    .then_some(OFFICE_REFERENCE_GDI_FONT_SMOOTHING_CONTRAST),
-    playback_width_px: playback_size.map(|size| size.0),
-    playback_height_px: playback_size.map(|size| size.1),
-    text_playback_width_px: text_playback_size.map(|size| size.0),
-    text_playback_height_px: text_playback_size.map(|size| size.1),
-    monochrome_text_playback_width_px: monochrome_text_playback_size.map(|size| size.0),
-    monochrome_text_playback_height_px: monochrome_text_playback_size.map(|size| size.1),
     transparent_background,
     background_color: None,
     monochrome_dib_palette_override: image.metafile_monochrome_dib_palette_override,
@@ -1059,29 +1429,45 @@ pub(super) fn raster_options_for_image(
         PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(_)
       )
       || (options.optimize_for != PdfOptimizeFor::Screen && !exclusive_playback),
-    suppress_text: image.metafile_semantic_text_includes_raster_backdrop,
-    suppress_solid_pattern_rects: image.metafile_semantic_text_includes_raster_backdrop,
-    suppress_bitmap_layers: image.metafile_semantic_text_includes_raster_backdrop,
-    wmf_external_header: image.metafile_external_header,
-    wmf_ansi_code_page: options.windows_ansi_code_page,
-    wmf_conversion_profile: if powerpoint_drawingml_ole_wmf {
-      Some(ooxmlsdk_layout::render::emf_wmf::WmfConversionProfile {
-        initial_system_font: None,
-        ..OFFICE_REFERENCE_WMF_CONVERSION
-      })
-    } else {
-      word_wmf_conversion_profile(options)
+    device: emfsdk_render::PlaybackDevice {
+      font_smoothing_contrast: matches!(
+        options.images.optimization_policy,
+        PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(_)
+      )
+      .then_some(OFFICE_REFERENCE_GDI_FONT_SMOOTHING_CONTRAST),
+      width_px: playback_size.map(|size| size.0),
+      height_px: playback_size.map(|size| size.1),
+      text_width_px: text_playback_size.map(|size| size.0),
+      text_height_px: text_playback_size.map(|size| size.1),
+      monochrome_text_width_px: monochrome_text_playback_size.map(|size| size.0),
+      monochrome_text_height_px: monochrome_text_playback_size.map(|size| size.1),
     },
-    // DrawImage maps the WMF through its reference device. The fractional
-    // source bounds and integer header determine the two far endpoints
-    // independently of the number of samples in the allocated bitmap.
-    wmf_image_reference: (powerpoint_wmf_picture || word_print_wmf)
-      .then(|| wmf_picture_reference(image.metafile_fixed_output_profile)),
-    emf_text_advance_quantization: Default::default(),
-    word_emf_vector_pens: image.metafile_fixed_output_profile.is_word_emf_picture(),
-    word_emf_logical_font_metrics: false,
-    classic_emf_antialiasing: None,
-    office_emf_picture_frame: false,
+    lifted: emfsdk_render::LiftedLayers {
+      text: image.metafile_semantic_text_includes_raster_backdrop,
+      solid_pattern_rects: image.metafile_semantic_text_includes_raster_backdrop,
+      bitmaps: image.metafile_semantic_text_includes_raster_backdrop,
+    },
+    wmf: emfsdk_render::WmfOptions {
+      external_header: image.metafile_external_header,
+      ansi_code_page: options.windows_ansi_code_page,
+      conversion_profile: if powerpoint_drawingml_ole_wmf {
+        Some(ooxmlsdk_layout::render::emf_wmf::WmfConversionProfile {
+          initial_system_font: None,
+          ..OFFICE_REFERENCE_WMF_CONVERSION
+        })
+      } else {
+        word_wmf_conversion_profile(options)
+      },
+      // DrawImage maps the WMF through its reference device. The fractional
+      // source bounds and integer header determine the two far endpoints
+      // independently of the number of samples in the allocated bitmap.
+      image_reference: (powerpoint_wmf_picture || word_print_wmf)
+        .then(|| wmf_picture_reference(image.metafile_fixed_output_profile)),
+    },
+    office: emfsdk_render::OfficePlayback {
+      word_vector_pens: image.metafile_fixed_output_profile.is_word_emf_picture(),
+      ..Default::default()
+    },
   };
   super::image::MetafileRasterOptions {
     replay,
@@ -1112,16 +1498,16 @@ pub(super) fn is_metafile_image(image: &ImageItem<'_>) -> bool {
 /// rectangle. The recording device need not have square pixels.
 #[derive(Clone, Copy)]
 pub(super) struct EmfForm {
-  bounds: emfsdk::render::MetafileImageBounds,
+  bounds: emfsdk_render::MetafileImageBounds,
   pitch_pt: [f32; 2],
 }
 
 impl EmfForm {
   pub(super) fn new(
     image: &ImageItem<'_>,
-    physical: emfsdk::render::MetafilePhysicalSize,
+    physical: emfsdk_render::MetafilePhysicalSize,
   ) -> Option<Self> {
-    let bounds = emfsdk::render::metafile_image_bounds(&image.data)?;
+    let bounds = emfsdk_render::metafile_image_bounds(&image.data)?;
     let pitch_pt = [
       physical.width_pt / (bounds.source[2] - 1.0),
       physical.height_pt / (bounds.source[3] - 1.0),
@@ -1176,8 +1562,7 @@ impl EmfForm {
 /// The Excel Forms preview keeps the recording device's horizontal font
 /// pitch on both axes. Its image and text coordinates use the full frame.
 pub(super) fn excel_control_font_scale(image: &ImageItem<'_>) -> Option<[f32; 2]> {
-  let physical =
-    emfsdk::render::metafile_physical_size(&image.data, image.content_type.as_deref())?;
+  let physical = emfsdk_render::metafile_physical_size(&image.data, image.content_type.as_deref())?;
   let form = EmfForm::new(image, physical)?;
   let [_, _, width, height] = form.bounds.source;
   let vertical = form.pixel_aspect();
@@ -1249,9 +1634,10 @@ mod tests {
     image.height_pt = 408.95;
     let form = RecordingForm::from_frame(
       &image,
-      emfsdk::render::WmfControlFrame {
+      emfsdk_render::WmfControlFrame {
         logical_size: [9320, 8180],
         form_size_pixels: [907, 796],
+        viewport_size_pixels: [906, 795],
         viewport_scale: [1.; 2],
       },
     )
@@ -1372,7 +1758,7 @@ mod tests {
     image.data = Cow::Owned(data);
     image.content_type = Some("image/x-emf".into());
     let physical =
-      emfsdk::render::metafile_physical_size(&image.data, image.content_type.as_deref()).unwrap();
+      emfsdk_render::metafile_physical_size(&image.data, image.content_type.as_deref()).unwrap();
     let form = EmfForm::new(&image, physical).unwrap();
     let [width, height] = form.canvas_pt();
     let [sx, sy] = form.viewport_scale();
@@ -1532,10 +1918,11 @@ mod tests {
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Docx);
     let raster = render_options_for_image(&image, &options);
     assert_eq!(raster.target_width_px, Some(389));
-    assert!(raster.wmf_image_reference.is_some());
+    assert!(raster.wmf.image_reference.is_some());
     assert!(raster.transparent_background);
     let mut font = raster
-      .wmf_conversion_profile
+      .wmf
+      .conversion_profile
       .unwrap()
       .initial_system_font
       .unwrap();
@@ -1547,7 +1934,8 @@ mod tests {
     options.word_wmf_system_font = Some(font);
     assert_eq!(
       render_options_for_image(&image, &options)
-        .wmf_conversion_profile
+        .wmf
+        .conversion_profile
         .unwrap()
         .initial_system_font,
       Some(font)
@@ -1573,10 +1961,10 @@ mod tests {
     let raster = render_options_for_image(&image, &options);
     assert_eq!(raster.target_width_px, Some(71));
     assert_eq!(raster.target_height_px, Some(51));
-    assert_eq!(raster.playback_width_px, Some(70));
-    assert_eq!(raster.playback_height_px, Some(50));
-    assert_eq!(raster.text_playback_width_px, Some(71));
-    assert_eq!(raster.text_playback_height_px, Some(51));
+    assert_eq!(raster.device.width_px, Some(70));
+    assert_eq!(raster.device.height_px, Some(50));
+    assert_eq!(raster.device.text_width_px, Some(71));
+    assert_eq!(raster.device.text_height_px, Some(51));
   }
 
   #[test]
@@ -1628,19 +2016,20 @@ mod tests {
         ] {
           options.optimize_for = quality;
           let raster = render_options_for_image(&image, &options);
+          assert!(raster.transparent_background);
           assert_eq!(
             (raster.target_width_px, raster.target_height_px),
             (Some(w), Some(h))
           );
           assert_eq!(
-            (raster.playback_width_px, raster.playback_height_px),
+            (raster.device.width_px, raster.device.height_px),
             (Some(w - 1), Some(h))
           );
-          assert_eq!(raster.text_playback_width_px, raster.playback_width_px);
-          assert_eq!(raster.text_playback_height_px, raster.playback_height_px);
+          assert_eq!(raster.device.text_width_px, raster.device.width_px);
+          assert_eq!(raster.device.text_height_px, raster.device.height_px);
           assert_eq!(
-            raster.monochrome_text_playback_width_px,
-            raster.playback_width_px
+            raster.device.monochrome_text_width_px,
+            raster.device.width_px
           );
           let painted = inline_raster_paint_image(&image, &options).unwrap();
           let host = fixed_output_paint_image(&image, &options).unwrap_or_else(|| image.clone());
@@ -1655,14 +2044,31 @@ mod tests {
       }
     }
     image.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::Default;
-    for kind in [PdfDocumentKind::Pptx, PdfDocumentKind::Xlsx] {
+    // PowerPoint shares Word's clipped source for Print, including
+    // the exclusive X endpoint. Excel uses the entire default canvas.
+    for (kind, playback_width) in [(PdfDocumentKind::Pptx, 253), (PdfDocumentKind::Xlsx, 254)] {
       options.images.optimization_policy =
         PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(kind);
+      options.optimize_for = PdfOptimizeFor::Screen;
       assert!(inline_raster_paint_image(&image, &options).is_none());
       options.optimize_for = PdfOptimizeFor::Print;
+      let painted = inline_raster_paint_image(&image, &options);
+      if kind == PdfDocumentKind::Pptx {
+        let frame = painted.unwrap();
+        assert_eq!(frame.width_pt, image.width_pt);
+        assert!((frame.height_pt / image.height_pt - 0.9967472).abs() < 0.000001);
+      } else {
+        assert!(painted.is_none());
+      }
       let raster = render_options_for_image(&image, &options);
-      assert_eq!(raster.playback_width_px, raster.target_width_px);
-      assert_eq!(raster.playback_height_px, raster.target_height_px);
+      assert_eq!(
+        (raster.target_width_px, raster.target_height_px),
+        (Some(254), Some(151))
+      );
+      assert_eq!(
+        (raster.device.width_px, raster.device.height_px),
+        (Some(playback_width), Some(151))
+      );
     }
     options.images.optimization_policy =
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Docx);
@@ -1703,14 +2109,14 @@ mod tests {
       let raster = render_options_for_image(&image, &options);
       assert_eq!(raster.target_width_px, Some(pixels));
       assert_eq!(raster.target_height_px, Some(pixels));
-      assert_eq!(raster.playback_width_px, Some(pixels));
-      assert_eq!(raster.playback_height_px, Some(pixels));
+      assert_eq!(raster.device.width_px, Some(pixels));
+      assert_eq!(raster.device.height_px, Some(pixels));
     }
     options.images.optimization_policy =
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx);
     let powerpoint = render_options_for_image(&image, &options);
     assert_eq!(powerpoint.target_width_px, Some(107));
-    assert_eq!(powerpoint.playback_width_px, Some(106));
+    assert_eq!(powerpoint.device.width_px, Some(106));
   }
 
   #[test]
@@ -1752,11 +2158,11 @@ mod tests {
         (Some(75), Some(75))
       );
       assert_eq!(
-        (raster.playback_width_px, raster.playback_height_px),
+        (raster.device.width_px, raster.device.height_px),
         (Some(playback[0]), Some(playback[1]))
       );
-      assert_eq!(raster.text_playback_width_px, raster.playback_width_px);
-      assert_eq!(raster.text_playback_height_px, raster.playback_height_px);
+      assert_eq!(raster.device.text_width_px, raster.device.width_px);
+      assert_eq!(raster.device.text_height_px, raster.device.height_px);
     }
   }
 
@@ -1794,12 +2200,12 @@ mod tests {
       assert!(raster.transparent_background);
       assert_eq!(raster.target_width_px, Some(width));
       assert_eq!(raster.target_height_px, Some(height));
-      assert_eq!(raster.playback_width_px, Some(width));
-      assert_eq!(raster.playback_height_px, Some(height - 1));
-      assert_eq!(raster.text_playback_height_px, raster.playback_height_px);
+      assert_eq!(raster.device.width_px, Some(width));
+      assert_eq!(raster.device.height_px, Some(height - 1));
+      assert_eq!(raster.device.text_height_px, raster.device.height_px);
       assert_eq!(
-        raster.monochrome_text_playback_height_px,
-        raster.playback_height_px
+        raster.device.monochrome_text_height_px,
+        raster.device.height_px
       );
       let paint = inline_raster_paint_image(&image, &options).unwrap();
       assert!((paint.width_pt - 14.705).abs() < 0.001);
@@ -1813,9 +2219,9 @@ mod tests {
     let fixed_output = render_options_for_image(&image, &PdfOptions::default());
     assert_eq!(fixed_output.target_width_px, Some(400));
     assert_eq!(fixed_output.target_height_px, Some(100));
-    assert_eq!(fixed_output.playback_width_px, Some(400));
-    assert_eq!(fixed_output.playback_height_px, Some(100));
-    assert_eq!(fixed_output.font_smoothing_contrast, None);
+    assert_eq!(fixed_output.device.width_px, Some(400));
+    assert_eq!(fixed_output.device.height_px, Some(100));
+    assert_eq!(fixed_output.device.font_smoothing_contrast, None);
     assert!(!fixed_output.transparent_background);
 
     let mut options = PdfOptions::default();
@@ -1828,8 +2234,8 @@ mod tests {
     let low_ceiling = render_options_for_image(&image, &options);
     assert_eq!(low_ceiling.target_width_px, Some(192));
     assert_eq!(low_ceiling.target_height_px, Some(48));
-    assert_eq!(low_ceiling.playback_width_px, Some(192));
-    assert_eq!(low_ceiling.playback_height_px, Some(48));
+    assert_eq!(low_ceiling.device.width_px, Some(192));
+    assert_eq!(low_ceiling.device.height_px, Some(48));
 
     options.images.optimization_policy =
       PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(PdfDocumentKind::Pptx);
@@ -1837,9 +2243,9 @@ mod tests {
     let powerpoint_screen = render_options_for_image(&image, &options);
     assert_eq!(powerpoint_screen.target_width_px, Some(191));
     assert_eq!(powerpoint_screen.target_height_px, Some(47));
-    assert_eq!(powerpoint_screen.playback_width_px, Some(190));
-    assert_eq!(powerpoint_screen.playback_height_px, Some(46));
-    assert_eq!(powerpoint_screen.font_smoothing_contrast, Some(1200));
+    assert_eq!(powerpoint_screen.device.width_px, Some(190));
+    assert_eq!(powerpoint_screen.device.height_px, Some(46));
+    assert_eq!(powerpoint_screen.device.font_smoothing_contrast, Some(1200));
     assert!(powerpoint_screen.transparent_background);
     assert!(!powerpoint_screen.filter_high_frequency_pattern_brushes);
 
@@ -1850,14 +2256,14 @@ mod tests {
     let full_slide = render_options_for_image(&full_slide, &options);
     assert_eq!(full_slide.target_width_px, Some(959));
     assert_eq!(full_slide.target_height_px, Some(719));
-    assert_eq!(full_slide.playback_width_px, Some(958));
-    assert_eq!(full_slide.playback_height_px, Some(718));
+    assert_eq!(full_slide.device.width_px, Some(958));
+    assert_eq!(full_slide.device.height_px, Some(718));
 
     options.optimize_for = PdfOptimizeFor::Print;
     let powerpoint_print = render_options_for_image(&image, &options);
     assert_eq!(powerpoint_print.target_width_px, Some(400));
     assert_eq!(powerpoint_print.target_height_px, Some(100));
-    assert_eq!(powerpoint_print.font_smoothing_contrast, Some(1200));
+    assert_eq!(powerpoint_print.device.font_smoothing_contrast, Some(1200));
     assert!(!powerpoint_print.transparent_background);
     assert!(powerpoint_print.filter_high_frequency_pattern_brushes);
 
@@ -1867,16 +2273,16 @@ mod tests {
     let excel_screen = render_options_for_image(&image, &options);
     assert_eq!(excel_screen.target_width_px, Some(400));
     assert_eq!(excel_screen.target_height_px, Some(100));
-    assert_eq!(excel_screen.playback_width_px, Some(400));
-    assert_eq!(excel_screen.playback_height_px, Some(100));
+    assert_eq!(excel_screen.device.width_px, Some(400));
+    assert_eq!(excel_screen.device.height_px, Some(100));
 
     let mut excel_vml = image.clone();
     excel_vml.metafile_fixed_output_profile = common::MetafileFixedOutputProfile::ExcelVmlPicture;
     let excel_vml = render_options_for_image(&excel_vml, &options);
     assert_eq!(excel_vml.target_width_px, Some(192));
     assert_eq!(excel_vml.target_height_px, Some(48));
-    assert_eq!(excel_vml.text_playback_width_px, Some(193));
-    assert_eq!(excel_vml.monochrome_text_playback_width_px, Some(192));
+    assert_eq!(excel_vml.device.text_width_px, Some(193));
+    assert_eq!(excel_vml.device.monochrome_text_width_px, Some(192));
 
     let mut vml = image;
     vml.width_pt = 77.25;

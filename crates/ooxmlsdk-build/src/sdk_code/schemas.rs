@@ -3831,7 +3831,13 @@ fn direct_child_field_needs_box(
     return false;
   }
 
-  if matches!(effective_cardinality, Cardinality::One) {
+  // A wildcard wrapper with its own namespaces holds two variable-length
+  // lists even though it has no typed child edges. Honor the inline limit.
+  if matches!(effective_cardinality, Cardinality::One)
+    || type_decl_for_ref(module, &field.type_ref).is_some_and(|ty| {
+      ty.support.have_xmlns_fields && ty.content_model == Some(ContentModelDecl::SequenceAnyOnly)
+    })
+  {
     return !direct_child_field_can_inline(owner_rust_name, field, module, type_graph);
   }
 

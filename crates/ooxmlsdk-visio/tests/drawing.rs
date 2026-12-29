@@ -14,11 +14,12 @@ const PAGES: &str = "http://schemas.microsoft.com/visio/2010/relationships/pages
 const PAGE: &str = "http://schemas.microsoft.com/visio/2010/relationships/page";
 
 #[test]
-fn ids_increase_inside_each_sequence() {
+fn ids_increase_inside_each_sequence() -> Result<(), ooxmlsdk::common::SdkError> {
   let mut ids = Ids::new();
-  assert_eq!((ids.page(), ids.page(), ids.page()), (1, 2, 3));
-  assert_eq!((ids.master(), ids.master()), (1, 2));
-  assert_eq!((ids.shape(), ids.shape()), (1, 2));
+  assert_eq!((ids.page()?, ids.page()?, ids.page()?), (1, 2, 3));
+  assert_eq!((ids.master()?, ids.master()?), (1, 2));
+  assert_eq!((ids.shape()?, ids.shape()?), (1, 2));
+  Ok(())
 }
 
 #[test]
@@ -29,6 +30,8 @@ fn minimal_drawing_round_trip_keeps_pin_and_line() {
   let opened =
     ooxmlsdk::parts::visio_document::VisioDocument::new(Cursor::new(bytes)).expect("open drawing");
   let document = opened.visio_document_part().expect("document part");
+  let root = document.root_element(&opened).expect("document XML");
+  assert!(root.document_settings.is_some());
   let pages_part = document
     .child_part_by_relationship_type::<_, VisioPagesPart>(&opened, PAGES)
     .expect("pages part");

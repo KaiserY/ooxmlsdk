@@ -1,8 +1,18 @@
 # Changelog
 
-[PDF conversion](#ooxmlsdk-pdf) · [OOXML SDK](#ooxmlsdk)
+[PDF conversion](#ooxmlsdk-pdf) · [Visio](#ooxmlsdk-visio) · [OOXML SDK](#ooxmlsdk)
 
 ## ooxmlsdk-pdf
+
+### Unreleased
+
+- Use `emfsdk` and `emfsdk-render` 0.5 for Office pictures. Pass RGB and
+  RGBA pixels directly to layout and PDF export. Improve hairlines, indexed
+  colors, bitmap placement and transparency in EMF and WMF pictures.
+  Preserve Office's EMF frame, curve strokes and EMF+ glyph outlines in PDF.
+  Keep chart labels and paths on the same GDI recording grid.
+- Preserve WMF font substitution and inside-frame pen widths in Word.
+  Match Excel’s control preview bounds and clip shadows outside the control.
 
 ### 0.1.0
 
@@ -16,64 +26,37 @@
 - `ooxmlsdk-pdf` requires Rust 1.96. Its release cycle is independent of the
   core SDK.
 
+## ooxmlsdk-visio
+
+### 0.1.0
+
+- Create and edit Visio drawings with the package and XML types in
+  `ooxmlsdk` 0.18. Read stored ShapeSheet values, follow master and style
+  inheritance, and edit pages, shapes, geometry, text, images and comments.
+- Continue page, master and shape IDs from an existing drawing. Allocation
+  reports an error when the range is exhausted.
+- Requires Rust 1.89. Formula evaluation, rendering and binary VSD files are
+  outside the scope of this release.
+
 ## ooxmlsdk
 
-### Unreleased
+### 0.18.0
 
-- Keep Visio data that `visio-main.xsd` lacks when a typed part is rewritten:
-  `Cell` text, `xml:space` on part roots, `Master/@IsCustomPrompt`, and
-  `MasterContents/@ID`, `@Name` and `@NameU`.
-- The Visio `Validation` root type reads without
-  `ValidationProperties/@LastValidated`.
-- In `ooxmlsdk-visio`, a cell without `V` reads its text. Writing a value
-  removes the text.
-- New Visio parts take the locations drawing files use, such as
-  `visio/pages/page1.xml`, `visio/masters/master1.xml` and
-  `visio/data/connections.xml`. Earlier releases repeated the directory, as in
-  `visio/visio/pages/pages.xml`.
-- `VisioPagePart` declares the master parts that a page references.
-- Saving an opened package no longer adds an unused `xmlns:pct` to
-  `[Content_Types].xml`.
-- Write Visio elements without the `visio:` prefix, as drawing files do.
-- Close an element without content as an empty-element tag, in all formats.
-  LibreOffice's Visio import ignores `Del` on a row that has an end tag.
-- In `ooxmlsdk-visio`, `Ids::from_package` continues the page, master and
-  shape ids of an existing drawing.
-- In `ooxmlsdk-visio`, a cell that a shape does not store is read from the
-  master shape named by the nearest `Master`, then from the style sheet and its
-  parents, for direct cells and section rows.
-- In `ooxmlsdk-visio`, keep edits made through typed roots when `add_page`,
-  `add_master`, `add_style`, `add_face_name`, `add_color`, `add_author` or
-  `add_comment` changes the same part.
-- In `ooxmlsdk-visio`, `append_geometry_row` numbers the first row of a
-  Geometry section 1, as drawing files do, not 0.
-- In `ooxmlsdk-visio`, a new Geometry section always has `IX`, as in drawing
-  files.
-- In `ooxmlsdk-visio`, `add_face_name` always writes `NameU`, as drawing files
-  do. It also writes `ID` and `Name` unless the table has an entry without `ID`.
-- In `ooxmlsdk-visio`, implement `Display` and `Error` for `ConnectError`.
-- In `ooxmlsdk-visio`, the page of `minimal_drawing` has a size, and its shape
-  has a width, a height and a `MoveTo` row.
+- Preserve Visio cell text, optional `SolutionXML` children, root `xml:space`
+  and master attributes. Write Visio elements without a prefix.
+- Use standard Visio part paths and support page-to-master relationships.
+  New internal relationships use relative targets across directories.
+- Use empty-element tags for elements without content and omit unused
+  `xmlns:pct` declarations from `[Content_Types].xml`.
 
-#### Breaking Changes
+#### Breaking changes
 
-- Visio `Cell` adds `xml_content`, `Master` adds `is_custom_prompt`, and
-  `MasterContents` adds `id`, `name` and `name_u`. Update complete struct
-  literals.
+- Visio `Cell` adds `xml_content` and `solution_xml`, `Master` adds
+  `is_custom_prompt`, and `MasterContents` adds `id`, `name` and `name_u`.
+  Update complete struct literals.
 - `VisioDocument`, `Pages`, `PageContents`, `Masters`, `MasterContents`,
   `Comments`, `DataConnections`, `DataRecordSets` and `Extensions` add `space`.
 - Visio `ValidationProperties::last_validated` is now optional.
-- In `ooxmlsdk-visio`, `master_shape` and `effective_cell` replace
-  `effective_shape_cell`, and `effective_cell` replaces `styled_shape_cell`.
-  Address cells with `CellAddress`.
-- In `ooxmlsdk-visio`, `set_master_instance` takes only the master id. It sets
-  `Master` and clears `MasterShape`. Remove the master shape id argument.
-- In `ooxmlsdk-visio`, `write_actions`, `write_connection` and `write_control`
-  return nothing. Their new rows have `N` and no `IX`, since a row with `N` must
-  not have one. Address these rows by name.
-- In `ooxmlsdk-visio`, `minimal_drawing` takes the page width and height.
-- In `ooxmlsdk-visio`, `add_master` takes the master's page width and height
-  and stores them on its page sheet. Add both arguments.
 
 ### 0.17.0
 

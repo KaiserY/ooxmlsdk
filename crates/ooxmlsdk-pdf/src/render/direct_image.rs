@@ -53,7 +53,7 @@ impl DirectImageSet {
       return Ok(self.images[index].registered.clone());
     }
 
-    validate_image(image.direct())?;
+    validate_image(image.direct(), image.binary_soft_mask())?;
     let index = self.images.len();
     let registered = RegisteredImage {
       name: format!("Im{index}").into_bytes(),
@@ -115,7 +115,7 @@ impl DirectImageSet {
   }
 }
 
-fn validate_image(image: &DirectRasterImage) -> Result<()> {
+fn validate_image(image: &DirectRasterImage, binary_mask: bool) -> Result<()> {
   let width = usize::try_from(image.width)
     .map_err(|_| PdfError::Writer("image width exceeds the address space".to_string()))?;
   let height = usize::try_from(image.height)
@@ -224,7 +224,20 @@ fn validate_image(image: &DirectRasterImage) -> Result<()> {
         ));
       }
     }
-    DirectRasterEncoding::IndexedPng { data, palette, .. } => {
+    DirectRasterEncoding::IndexedPng {
+      data,
+      palette,
+      alpha,
+      ..
+    } => {
+      if let Some(mask) = alpha
+        && (mask.len() as u64 != u64::from(image.width) * u64::from(image.height)
+          || binary_mask && mask.iter().any(|v| !matches!(*v, 0 | 255)))
+      {
+        return Err(PdfError::Writer(
+          "invalid indexed image opacity plane".into(),
+        ));
+      }
       let entries = palette.len() / 3;
       if image.color_space != DirectRasterColorSpace::Rgb
         || !matches!(image.bits_per_component, 1 | 2 | 4 | 8)
@@ -370,7 +383,8 @@ fn write_image_object(pdf: &mut Pdf, object: &ImageObject) -> Result<()> {
       };
       (packed.as_slice(), 1)
     } else {
-      (alpha, i32::from(image.bits_per_component))
+      // The mask is an independent grayscale plane even for one-bit color.
+      (alpha, 8)
     };
     let encoded_alpha = deflate(alpha)?;
     validate_stream_length(encoded_alpha.len())?;
@@ -518,6 +532,7 @@ mod tests {
       color_space: DirectRasterColorSpace::Rgb,
       bits_per_component,
       encoding: DirectRasterEncoding::IndexedPng {
+        alpha: None,
         data: deflate(&[0, 0]).unwrap().into(),
         palette: palette.into(),
         icc_profile: icc_profile.map(Into::into),

@@ -7,7 +7,6 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::units::DrawingmlPercentageValue;
 
 use crate::model::RgbColor;
-use crate::render::emf_wmf;
 
 use super::color_math::HslColor;
 
@@ -3070,18 +3069,32 @@ fn rasterize_with_effects(
   effects: &[ImageEffect],
   color_space: ImageEffectColorSpace,
 ) -> Option<image::RgbaImage> {
-  let raster_data = emf_wmf::decode_metafile_as_raster(data, content_type)
-    .ok()
-    .flatten()
-    .map(|raster| raster.data);
-  let data = raster_data.as_deref().unwrap_or(data);
-  let mut image = match color_space {
-    ImageEffectColorSpace::SourceSamples => image::load_from_memory(data).ok()?.into_rgba8(),
-    ImageEffectColorSpace::FixedOutputSamples => decode_fixed_output_bitmap(data)?,
-    ImageEffectColorSpace::EmbeddedIcc => decode_effect_bitmap_in_srgb(data, false)?,
-  };
+  let mut image = effect_source_samples(data, content_type, Default::default(), color_space)?;
   apply_to_image(&mut image, effects);
   Some(image)
+}
+
+pub(super) fn effect_source_samples(
+  data: &[u8],
+  content_type: Option<&str>,
+  options: emfsdk_render::RenderOptions,
+  color_space: ImageEffectColorSpace,
+) -> Option<image::RgbaImage> {
+  use emfsdk_render::MetafileRaster;
+  let data = match emfsdk_render::render_metafile(data, content_type, options)
+    .ok()
+    .flatten()
+  {
+    Some(MetafileRaster::Rgba(image)) => return Some(image),
+    Some(MetafileRaster::Rgb(image)) => return Some(DynamicImage::ImageRgb8(image).into_rgba8()),
+    Some(MetafileRaster::Embedded { data, .. }) => data,
+    None => data,
+  };
+  match color_space {
+    ImageEffectColorSpace::SourceSamples => Some(image::load_from_memory(data).ok()?.into_rgba8()),
+    ImageEffectColorSpace::FixedOutputSamples => decode_fixed_output_bitmap(data),
+    ImageEffectColorSpace::EmbeddedIcc => decode_effect_bitmap_in_srgb(data, false),
+  }
 }
 
 pub(super) fn decode_fixed_output_bitmap(data: &[u8]) -> Option<image::RgbaImage> {

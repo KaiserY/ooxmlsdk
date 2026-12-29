@@ -202,8 +202,8 @@ fn section_geometry_text_and_rows_round_trip() {
     ],
   );
   let mut ids = Ids::new();
-  let _parent = ids.shape();
-  let child = append_child_shape(&mut shape, &mut ids);
+  let _parent = ids.shape().unwrap();
+  let child = append_child_shape(&mut shape, &mut ids).unwrap();
   shape.r#type = Some("Group".to_string());
 
   let page = round_trip(&PageContents {
@@ -492,6 +492,8 @@ fn page_image_and_comments_round_trip() {
 
   let saved = package.to_package_bytes().unwrap();
   let opened = ooxmlsdk::parts::visio_document::VisioDocument::new(Cursor::new(saved)).unwrap();
+  let flat = opened.to_flat_opc_string().unwrap();
+  assert!(flat.contains(r#"Target="../media/image.png""#));
   let document = opened.visio_document_part().unwrap();
   let pages_part = document
     .child_part_by_relationship_type::<_, VisioPagesPart>(&opened, PAGES)
@@ -551,6 +553,7 @@ fn page_image_and_comments_round_trip() {
   page_part.write_data_to(&opened, &mut page_bytes).unwrap();
   let contents = PageContents::from_bytes(&page_bytes).unwrap();
   let shape = shape_by_id(contents.shapes.as_ref().unwrap(), 1).unwrap();
+  assert_eq!(shape.r#type.as_deref(), Some("Foreign"));
   assert_eq!(image_relationship_id(shape), Some(rel_id.as_str()));
   assert_eq!(
     read_direct_cell(shape, "ImgOffsetX").unwrap().value,

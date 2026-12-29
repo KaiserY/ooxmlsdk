@@ -20,9 +20,7 @@ use skrifa::{
 };
 use tiny_skia_path::{PathBuilder, Transform};
 
-use super::{
-  HashMap, ImageCrop, ImageItem, MetafileFont, PaintItem, PaintText, TextMetrics, common,
-};
+use super::{HashMap, ImageItem, MetafileFont, PaintItem, PaintText, TextMetrics, common};
 use crate::{PdfDocumentKind, PdfOptimizeFor};
 
 #[path = "paint_cff_hints.rs"]
@@ -206,6 +204,7 @@ impl FontBitmaps {
               })
               .collect();
             *item = PaintItem::Group {
+              recording: None,
               mask: None,
               clip: None,
               transform: None,
@@ -306,6 +305,7 @@ impl FontBitmaps {
     let mut children = images.into_iter().map(PaintItem::Image).collect::<Vec<_>>();
     children.push(PaintItem::Text(Box::new(semantic)));
     Some(PaintItem::Group {
+      recording: None,
       mask: None,
       clip: text
         .portions
@@ -494,7 +494,7 @@ impl FontBitmaps {
               None | Some(FontCharset::Ansi | FontCharset::Other(0 | 1))
             );
             if let Some(table) = font.table_data(skrifa::Tag::new(b"VDMX"))
-              && let Some(metrics) = emfsdk::font::vdmx_vertical_device_metrics(
+              && let Some(metrics) = emfsdk_render::font::vdmx_vertical_device_metrics(
                 table.as_bytes(),
                 em as u16,
                 u8::from(!ansi),
@@ -657,32 +657,10 @@ impl FontBitmaps {
             height_pt,
           )
         };
-        images.push(ImageItem {
-          font_bitmap: Some(raster),
-          x_pt,
-          y_pt,
-          width_pt,
-          height_pt,
-          crop: ImageCrop::default(),
-          clip_path: &[],
-          rotation_deg: 0.0,
-          flip_horizontal: false,
-          flip_vertical: false,
-          data: Cow::Borrowed(&[]),
-          content_type: None,
-          blip_compression_state: common::BlipCompressionState::NotApplicable,
-          metafile_monochrome_dib_palette_override: None,
-          metafile_background_color: None,
-          metafile_external_header: None,
-          metafile_fixed_output_profile: common::MetafileFixedOutputProfile::default(),
-          alt_text: None,
-          hyperlink_url: None,
-          semantic_metafile_text: false,
-          metafile_semantic_text_includes_raster_backdrop: false,
-          signature_line: None,
-          metafile_native_size: false,
-          metafile_drawing: None,
-        });
+        images.push(ImageItem::from_font_bitmap(
+          super::FontBitmap::Page(raster),
+          [x_pt, y_pt, width_pt, height_pt],
+        ));
       }
     }
     Some((images, semantic_baseline?, semantic_x?))

@@ -35,18 +35,10 @@ pub(super) fn powerpoint_sigma_stops(
     }
     _ => return None,
   };
-  // Native brushes blend the unrounded linear-light endpoints, round the
-  // result to 10 bits, then gamma-encode that index back to an 8-bit color.
-  static GAMMA: std::sync::LazyLock<[u8; 1024]> = std::sync::LazyLock::new(|| {
-    std::array::from_fn(|i| (255.0 * (i as f64 / 1023.0).powf(1.0 / 2.2)).round() as u8)
-  });
-  let linear = |c: u8| (f64::from(c) / 255.0).powf(2.2) * 1023.0;
-  let from = [start.r, start.g, start.b].map(linear);
-  let to = [end.r, end.g, end.b].map(linear);
+  let sample =
+    emfsdk_render::gamma_corrected_blend([start.r, start.g, start.b], [end.r, end.g, end.b]);
   let ramp: [common::Color; 256] = std::array::from_fn(|i| {
-    let t = f64::from(common::office_sigma_blend(i as u8));
-    let [r, g, b] =
-      std::array::from_fn(|j| GAMMA[(from[j] + (to[j] - from[j]) * t).round() as usize]);
+    let [r, g, b] = sample(common::office_sigma_blend(i as u8));
     common::Color { r, g, b, a: 255 }
   });
   if gradient.path.is_some() {

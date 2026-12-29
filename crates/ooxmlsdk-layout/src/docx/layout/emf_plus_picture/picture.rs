@@ -63,7 +63,7 @@ pub(super) fn draw(scene: &mut Scene, d: &EmfPlusDrawImagePointsData) -> Option<
     EmfPlusImageData::Metafile(child) if scene.allow_metafile => child,
     _ => return None,
   };
-  if let Some(mask) = emfsdk::render::extract_word_emf_rop_mask(&child.metafile_data, source) {
+  if let Some(mask) = emfsdk_render::extract_word_emf_rop_mask(&child.metafile_data, source) {
     return push_bitmap(scene, matrix, source, mask, "image/png", None);
   }
   let nested = replay(&child.metafile_data, Presentation::Embedded)?;

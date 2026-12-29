@@ -44,7 +44,7 @@ fn master_value_fills_a_missing_instance_cell() {
     .unwrap();
   let mut master_contents = MasterContents::default();
   let shapes = master_contents.shapes.get_or_insert_with(Shapes::default);
-  let master_shape_id = append_shape(shapes, &mut ids);
+  let master_shape_id = append_shape(shapes, &mut ids).unwrap();
   write_user(
     shape_by_id_mut(shapes, master_shape_id).unwrap(),
     "Cost",
@@ -72,7 +72,7 @@ fn master_value_fills_a_missing_instance_cell() {
     .unwrap();
   let mut page = PageContents::from_bytes(&part_bytes(&page_part, &package)).unwrap();
   let shapes = page.shapes.as_mut().unwrap();
-  let instance_id = append_shape(shapes, &mut ids);
+  let instance_id = append_shape(shapes, &mut ids).unwrap();
   set_master_instance(shape_by_id_mut(shapes, instance_id).unwrap(), master_id);
   page_part
     .set_data(&mut package, page.to_xml().unwrap().into_bytes())

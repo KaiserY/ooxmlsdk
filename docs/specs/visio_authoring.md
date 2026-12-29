@@ -26,7 +26,9 @@ stay.
 
 ## Editing an opened drawing
 
-Take ids from `Ids::from_package` so that additions do not repeat stored ids.
+Use `Ids::from_package` to avoid reusing stored IDs. `append_shape` and
+`append_child_shape` return the new ID or an error. A failed allocation leaves
+the shape tree unchanged.
 
 `add_page`, `add_master`, `add_style`, `add_face_name`, `add_color`,
 `add_author`, and `add_comment` start from a part's typed root when it is
@@ -122,8 +124,9 @@ and takes the page size as `add_page` does.
 
 ## Images
 
-A page part already owns image parts. The shape stores `ForeignData` with
-`ForeignType` and the extent attributes from the XSD, plus a `Rel` child.
+`attach_image` sets the shape type to `Foreign`. It writes `ForeignData` with
+`ForeignType`, extent attributes and a `Rel` child. The page uses a relative
+target such as `../media/image.png` for the new image relationship.
 
 `Rel_Type` has no attributes in the published schema. Files identify the
 image with the package relationship id on `Rel`. The writer stores the bytes

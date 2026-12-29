@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use emfsdk_render::GdiOutlineScaler;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
@@ -48,9 +49,52 @@ struct FontObjects {
   data: Ref,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum GlyphWidths {
+  Exact,
+  Integer,
+  RecordedGdi,
+}
+
+impl From<bool> for GlyphWidths {
+  fn from(integer: bool) -> Self {
+    if integer { Self::Integer } else { Self::Exact }
+  }
+}
+
+/// The EMF print driver queries TrueType at 1000 ppem. Above all possible
+/// (byte-sized) linear thresholds, GDI bypasses the interpreter if the font
+/// supplies a valid LTSH. Some fonts ship a stale count after adding glyphs.
+fn recorded_grid(face: &DirectFontFace) -> bool {
+  use skrifa::raw::tables::head::Flags;
+  let Ok(font) = FontRef::from_index(face.data.as_slice(), face.index) else {
+    return false;
+  };
+  if !face.variations.is_empty()
+    || font.fvar().is_ok()
+    || !font.head().is_ok_and(|head| {
+      head
+        .flags()
+        .contains(Flags::INSTRUCTIONS_MAY_ALTER_ADVANCE_WIDTH)
+    })
+    || font.glyf().is_err()
+  {
+    return false;
+  }
+  let Some(data) = font.data_for_tag(skrifa::Tag::new(b"LTSH")) else {
+    return true;
+  };
+  let [0, 0, hi, lo, thresholds @ ..] = data.as_bytes() else {
+    return true;
+  };
+  let count = u16::from_be_bytes([*hi, *lo]);
+  thresholds.len() < usize::from(count) || !font.maxp().is_ok_and(|maxp| maxp.num_glyphs() == count)
+}
+
 #[derive(Debug)]
 struct DirectFont {
-  integer_widths: bool,
+  widths: GlyphWidths,
+  scaler: Option<Box<GdiOutlineScaler>>,
   face: DirectFontFace,
   resource_name: Vec<u8>,
   objects: FontObjects,
@@ -280,9 +324,9 @@ impl DirectFontFace {
     }
   }
 
-  fn key(&self, integer_widths: bool) -> DirectFontKey {
+  fn key(&self, widths: GlyphWidths) -> DirectFontKey {
     DirectFontKey {
-      integer_widths,
+      widths,
       office_alias: self.office_alias.clone(),
       word_names: self.word_names,
       id: self.id.clone(),
@@ -314,7 +358,7 @@ impl DirectFontFace {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct DirectFontKey {
-  integer_widths: bool,
+  widths: GlyphWidths,
   office_alias: Option<OfficeFontAlias>,
   word_names: bool,
   id: Arc<str>,
@@ -408,7 +452,7 @@ impl DirectFontSet {
     face: &FontFaceData,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
-    self.register_direct_face(DirectFontFace::from_layout(face), false, alloc)
+    self.register_direct_face(DirectFontFace::from_layout(face), GlyphWidths::Exact, alloc)
   }
 
   pub(super) fn register_word_device_face(
@@ -416,13 +460,17 @@ impl DirectFontSet {
     face: &FontFaceData,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
-    self.register_direct_face(DirectFontFace::from_layout(face), true, alloc)
+    self.register_direct_face(
+      DirectFontFace::from_layout(face),
+      GlyphWidths::Integer,
+      alloc,
+    )
   }
 
   pub(super) fn register_text_face(
     &mut self,
     face: &FontFaceData,
-    integer_widths: bool,
+    widths: GlyphWidths,
     names: TextFontNames<'_>,
     alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
@@ -431,8 +479,8 @@ impl DirectFontSet {
       _ => names.office_alias(),
     };
     let word_names = matches!(names, TextFontNames::Word(_));
-    if office_alias.is_none() && !word_names {
-      return if integer_widths {
+    if office_alias.is_none() && !word_names && widths != GlyphWidths::RecordedGdi {
+      return if widths == GlyphWidths::Integer {
         self.register_word_device_face(face, alloc)
       } else {
         self.register_face(face, alloc)
@@ -441,7 +489,7 @@ impl DirectFontSet {
     let mut direct_face = DirectFontFace::from_layout(face);
     direct_face.office_alias = office_alias;
     direct_face.word_names = word_names;
-    self.register_direct_face(direct_face, integer_widths, alloc)
+    self.register_direct_face(direct_face, widths, alloc)
   }
 
   pub(super) fn register_powerpoint_embedded_face(
@@ -452,7 +500,7 @@ impl DirectFontSet {
   ) -> Result<FontHandle> {
     let mut direct_face = DirectFontFace::from_layout(face);
     direct_face.office_alias = Some(OfficeFontAlias::PowerPointEmbedded(index));
-    self.register_direct_face(direct_face, true, alloc)
+    self.register_direct_face(direct_face, GlyphWidths::Integer, alloc)
   }
 
   pub(super) fn register_bitmap_semantic_face(
@@ -466,7 +514,7 @@ impl DirectFontSet {
     // while embedding the physical GDI charset/family substitute. Keep this
     // alias in the resource key; ordinary text in that face is independent.
     direct_face.office_alias = Some(OfficeFontAlias::BitmapCalibri);
-    self.register_direct_face(direct_face, integer_widths, alloc)
+    self.register_direct_face(direct_face, integer_widths.into(), alloc)
   }
 
   pub(super) fn register_metafile_face(
@@ -482,9 +530,11 @@ impl DirectFontSet {
     source.office_alias = match metafile_font {
       super::paint::MetafileFont::StockSystem => Some(OfficeFontAlias::MetafileSystem),
       super::paint::MetafileFont::MsSansSerif => Some(OfficeFontAlias::MsSansSerif),
-      super::paint::MetafileFont::Outline | super::paint::MetafileFont::BitmapSymbol => None,
+      super::paint::MetafileFont::Outline
+      | super::paint::MetafileFont::UnpairedSurrogate
+      | super::paint::MetafileFont::BitmapSymbol => None,
     };
-    self.register_direct_face(source, integer_widths, alloc)
+    self.register_direct_face(source, integer_widths.into(), alloc)
   }
 
   pub(super) fn register_windows_vector_face(
@@ -498,7 +548,7 @@ impl DirectFontSet {
     // Preserve the Windows device font name with the embedded outline
     // substitute, including for PDF/A where a font program is required.
     source.office_alias = Some(OfficeFontAlias::WindowsVector(font));
-    self.register_direct_face(source, integer_widths, alloc)
+    self.register_direct_face(source, integer_widths.into(), alloc)
   }
 
   fn register_external_face(
@@ -518,7 +568,7 @@ impl DirectFontSet {
         id,
         variations,
       },
-      false,
+      GlyphWidths::Exact,
       alloc,
     )
   }
@@ -678,14 +728,14 @@ impl DirectFontSet {
   fn register_direct_face(
     &mut self,
     face: DirectFontFace,
-    integer_widths: bool,
+    widths: GlyphWidths,
     mut alloc: impl FnMut() -> Result<Ref>,
   ) -> Result<FontHandle> {
     // Widths belong to the positioning contract, not just the physical face.
     // Exact cluster painting and device text must not share one /W array:
     // rounding also changes ActualText's extraction bounds, even when TJ
     // compensates the visible pen positions.
-    let key = face.key(integer_widths);
+    let key = face.key(widths);
     if let Some((last_key, index)) = self.last_face.as_ref()
       && last_key == &key
     {
@@ -699,8 +749,22 @@ impl DirectFontSet {
 
     let index = self.fonts.len();
     let metadata = FontMetadata::from_face(&face)?;
+    let (widths, scaler) = if widths == GlyphWidths::RecordedGdi {
+      if recorded_grid(&face) {
+        (
+          widths,
+          GdiOutlineScaler::monochrome(face.data.clone(), face.index, PDF_UNITS_PER_EM as u16)
+            .map(Box::new),
+        )
+      } else {
+        (GlyphWidths::Integer, None)
+      }
+    } else {
+      (widths, None)
+    };
     self.fonts.push(DirectFont {
-      integer_widths,
+      widths,
+      scaler,
       face: face.clone(),
       resource_name: format!("F{index}").into_bytes(),
       objects: FontObjects {
@@ -798,11 +862,7 @@ impl DirectFontSet {
           font.face.id()
         )));
       }
-      let width = if font.integer_widths {
-        width.round()
-      } else {
-        width
-      };
+      let width = font.pdf_width(glyph_id, width);
       font.advance_widths.insert(glyph_id, width);
       width
     };
@@ -898,6 +958,22 @@ impl DirectFontSet {
 }
 
 impl DirectFont {
+  fn pdf_width(&self, glyph_id: u16, design: f32) -> f32 {
+    match self.widths {
+      GlyphWidths::Exact => design,
+      GlyphWidths::Integer => design.round(),
+      // Disabled programs still round via the GDI 26.6 grid.
+      GlyphWidths::RecordedGdi => self
+        .scaler
+        .as_ref()
+        .and_then(|scaler| scaler.glyph_advance_px(u32::from(glyph_id)))
+        .map_or_else(
+          || ((design * 64.).round() / 64.).round(),
+          |width| width as f32,
+        ),
+    }
+  }
+
   fn write(&self, pdf: &mut Pdf, alloc: &mut impl FnMut() -> Result<Ref>) -> Result<()> {
     let variation_coordinates = self
       .face
@@ -957,14 +1033,16 @@ impl DirectFont {
       .glyphs
       .remapped_gids()
       .map(|glyph_id| {
-        let width = metrics
-          .advance_width(GlyphId::new(u32::from(glyph_id)))
-          .unwrap_or(0.0);
-        if self.integer_widths {
-          width.round()
-        } else {
-          width
-        }
+        self
+          .advance_widths
+          .get(&glyph_id)
+          .copied()
+          .unwrap_or_else(|| {
+            let width = metrics
+              .advance_width(GlyphId::new(u32::from(glyph_id)))
+              .unwrap_or(0.0);
+            self.pdf_width(glyph_id, width)
+          })
       })
       .collect::<Vec<_>>();
 
@@ -1367,7 +1445,11 @@ mod tests {
             ..Default::default()
           })
           .expect("native-control font face");
-        for integer_widths in [false, true] {
+        for integer_widths in [
+          super::GlyphWidths::Exact,
+          super::GlyphWidths::Integer,
+          super::GlyphWidths::RecordedGdi,
+        ] {
           let physical = fonts
             .register_text_face(&face, integer_widths, Physical, &mut allocate)
             .unwrap();
@@ -1577,7 +1659,11 @@ mod tests {
       Ok(reference)
     };
     let mut fonts = super::DirectFontSet::default();
-    for integer in [false, true] {
+    for integer in [
+      super::GlyphWidths::Exact,
+      super::GlyphWidths::Integer,
+      super::GlyphWidths::RecordedGdi,
+    ] {
       let physical = fonts
         .register_text_face(&face, integer, PowerPoint("Arial"), &mut allocate)
         .unwrap();

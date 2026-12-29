@@ -45,6 +45,7 @@ fn font_horizontal_scale_from_average(average_pixels: u32, percent: u16) -> Opti
     .map(serialize_font_width_ratio)
 }
 
+#[derive(Default)]
 pub(super) struct OfficeTextPositioning {
   pub character_spacing_pt: f32,
   /// Index of the last glyph before the adjustment, and its PDF text units.
@@ -52,7 +53,13 @@ pub(super) struct OfficeTextPositioning {
 }
 
 impl OfficeTextPositioning {
-  pub fn new(widths: &[f32], advances_pt: &[f32], size_pt: f32, scale: f32) -> Self {
+  pub fn new(
+    widths: &[f32],
+    advances_pt: &[f32],
+    size_pt: f32,
+    scale: f32,
+    tolerance_mpt: Option<f32>,
+  ) -> Self {
     debug_assert_eq!(widths.len(), advances_pt.len());
     // Office tests at most the first seven nonterminal advances for a uniform
     // character-space term. The final advance has no following glyph to move.
@@ -70,7 +77,7 @@ impl OfficeTextPositioning {
     });
     // The native paint tolerance has a three-text-unit floor. Keep the two
     // FLOAT divisions separate, as at the writer's device/EM normalization.
-    let threshold = (0.3 / (size_pt * scale) / 1000.0).max(0.003);
+    let threshold = (tolerance_mpt.unwrap_or(0.3) / (size_pt * scale) / 1000.0).max(0.003);
     let mut nominal = 0.0f32;
     let mut requested = 0.0f32;
     let mut adjustments = Vec::new();
@@ -98,6 +105,26 @@ impl OfficeTextPositioning {
 #[cfg(test)]
 mod tests {
   use super::{OfficeTextPositioning, font_horizontal_scale_from_average};
+
+  #[test]
+  fn recorded_gdi_compares_spacing_on_the_source_grid() {
+    // Arial at four reference pixels, a 129-dot em and two 64-dot cells.
+    // In the recorded form the residual half dot after 's' carries
+    // through to 't'. Ordinary page text adjusts both positions.
+    let dot = 72.0 / (25.4 * 1280.0 / 360.0 * 32.0);
+    let widths = [611., 556., 500., 278., 278., 334.];
+    let dx = [64., 64., 64., 32., 32., 64.].map(|n| n * dot);
+    let position =
+      |step| OfficeTextPositioning::new(&widths, &dx, 129. * dot, 1., step).adjustments;
+    assert_eq!(
+      position(Some(0.5 * 32. * 32. * dot)),
+      [(0, 115), (1, 60), (3, 34), (4, 30)]
+    );
+    assert_eq!(
+      position(None),
+      [(0, 115), (1, 60), (2, 4), (3, 30), (4, 30)]
+    );
+  }
 
   #[test]
   fn powerpoint_tc_keeps_hundredths_for_wide_printer_adjustments() {
@@ -135,7 +162,7 @@ mod tests {
       30., 30., 33., 33., 33., 16., 20.,
     ]
     .map(|dots| dots * 0.12);
-    let result = OfficeTextPositioning::new(&widths, &advances, 7.08, 1.0);
+    let result = OfficeTextPositioning::new(&widths, &advances, 7.08, 1.0, None);
     assert_eq!(result.character_spacing_pt, 0.0);
     assert_eq!(
       result.adjustments,
@@ -221,7 +248,7 @@ mod tests {
       0x412147ae, 0x40d70a3e, 0x40570a3e, 0x40a8f5c2,
     ]
     .map(f32::from_bits);
-    let result = OfficeTextPositioning::new(&widths, &advances, 12.0, 1.0);
+    let result = OfficeTextPositioning::new(&widths, &advances, 12.0, 1.0, None);
     assert_eq!(result.character_spacing_pt, 0.0);
     assert_eq!(
       result.adjustments,
@@ -233,7 +260,7 @@ mod tests {
   fn native_word_character_space_ignores_the_terminal_advance() {
     let widths = [500.; 4];
     let advances = [67., 67., 67., 66.].map(|dots| dots * 0.12);
-    let result = OfficeTextPositioning::new(&widths, &advances, 15.96, 1.0);
+    let result = OfficeTextPositioning::new(&widths, &advances, 15.96, 1.0, None);
     assert_eq!(result.character_spacing_pt, 0.059999943);
     assert!(result.adjustments.is_empty());
   }

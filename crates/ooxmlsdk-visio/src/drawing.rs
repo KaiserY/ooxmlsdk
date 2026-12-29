@@ -19,13 +19,16 @@ pub fn minimal_drawing(
   let mut package = VisioPackage::create(VisioDocumentType::Drawing);
   package.add_visio_document_part()?;
   let document_part = package.visio_document_part()?;
-  document_part.set_data(
-    &mut package,
-    VisioDocument::default().to_xml()?.into_bytes(),
-  )?;
+  // Apache POI's XDGF reader requires this element even with default settings.
+  let document = VisioDocument {
+    document_settings: Some(Default::default()),
+    ..Default::default()
+  };
+  document_part.set_data(&mut package, document.to_xml()?.into_bytes())?;
 
+  let mut next = ids.clone();
   let mut shape = Shape {
-    id: ids.shape(),
+    id: next.shape()?,
     ..Default::default()
   };
   write_direct_cell(&mut shape, "PinX", "1", Some("Width*0.5"));
@@ -49,11 +52,12 @@ pub fn minimal_drawing(
   };
   add_page_with(
     &mut package,
-    ids,
+    &mut next,
     Some("Page-1"),
     page_width,
     page_height,
     contents,
   )?;
+  *ids = next;
   Ok(package)
 }

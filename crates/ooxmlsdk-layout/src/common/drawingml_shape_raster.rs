@@ -187,7 +187,7 @@ impl FixedOutputMetafileEffectRaster {
       self.emf_bitmap_surface(data)
     } else {
       let options = Self::wmf_effect_options(self.printer_render_options());
-      emfsdk::render::extract_wmf_effect_bitmap_picture(data, options)
+      emfsdk_render::extract_wmf_effect_bitmap_picture(data, options)
         .and_then(|picture| Self::bitmap_surface(self.printer_size, &picture))
     };
     if let Some(mut image) = bitmap {
@@ -202,7 +202,7 @@ impl FixedOutputMetafileEffectRaster {
       associate_effect_rgb_with_black_matte(&mut output);
       return super::drawingml_image_effects::encode_effect_png(&output);
     }
-    self.render_vector_effect(data, content_type, self.printer_size, apply)
+    self.encode_vector_effect(self.render_effect_samples(data, content_type)?, apply)
   }
 
   pub(crate) fn render_excel_control(
@@ -211,25 +211,22 @@ impl FixedOutputMetafileEffectRaster {
     content_type: Option<&str>,
     apply: impl FnOnce(&mut RgbaImage),
   ) -> Option<Vec<u8>> {
-    // The host includes the last printer dot in the exported image.
-    // For the control's internal EMF viewport, a sweep of Excel Screen
-    // exports from 50 to 80% favors the distance to the final scanline.
-    let [width, height] = self.printer_size;
-    self.render_vector_effect(data, content_type, [width, (height - 1).max(1)], apply)
+    // Excel replays through the last printer coordinate on each axis.
+    // The bitmap still includes the last dot. Keep the uncovered right
+    // and bottom edges for the reduction of both color and opacity.
+    let size = self.effect_size();
+    let mut options = self.effect_options(size);
+    let [w, h] = size.map(|n| n.saturating_sub(1).max(1));
+    options.device.width_px = Some(w);
+    options.device.height_px = Some(h);
+    self.encode_vector_effect(Self::replay(data, content_type, options)?, apply)
   }
 
-  fn render_vector_effect(
+  fn encode_vector_effect(
     self,
-    data: &[u8],
-    content_type: Option<&str>,
-    printer_size: [u32; 2],
+    mut image: RgbaImage,
     apply: impl FnOnce(&mut RgbaImage),
   ) -> Option<Vec<u8>> {
-    let mut image = Self {
-      printer_size,
-      ..self
-    }
-    .render_effect_samples(data, content_type)?;
     apply(&mut image);
     let horizontal_endpoint = if self.classic_emf_hairline_coverage.is_some() {
       0.5
@@ -247,7 +244,7 @@ impl FixedOutputMetafileEffectRaster {
   }
 
   fn emf_bitmap_surface(self, data: &[u8]) -> Option<RgbaImage> {
-    use emfsdk::render::{MetafilePictureLayer, extract_word_emf_picture_layers};
+    use emfsdk_render::{MetafilePictureLayer, extract_word_emf_picture_layers};
 
     // Like floating Word pictures, the Excel effect surface maps a
     // StretchDIBits record against the physical EMF frame. Leave mixed
@@ -261,7 +258,7 @@ impl FixedOutputMetafileEffectRaster {
 
   fn bitmap_surface(
     [w, h]: [u32; 2],
-    picture: &emfsdk::render::MetafileBitmapPicture,
+    picture: &emfsdk_render::MetafileBitmapPicture,
   ) -> Option<RgbaImage> {
     use ooxmlsdk_render::gdiplus_resample::gdiplus_bilinear_rgba_window;
 
@@ -299,16 +296,19 @@ impl FixedOutputMetafileEffectRaster {
     data: &[u8],
     content_type: Option<&str>,
   ) -> Option<RgbaImage> {
+    self.render_samples(data, content_type, self.effect_size())
+  }
+
+  fn effect_size(self) -> [u32; 2] {
     let longest = self.printer_size[0].max(self.printer_size[1]);
     let scale = if self.classic_emf_hairline_coverage.is_some() && longest > 1536 {
       1536.0 / longest as f32
     } else {
       1.0
     };
-    let size = self
+    self
       .printer_size
-      .map(|dots| (dots as f32 * scale).round().max(1.0) as u32);
-    self.render_samples(data, content_type, size)
+      .map(|dots| (dots as f32 * scale).round().max(1.0) as u32)
   }
 
   pub(crate) fn render_printer_samples(
@@ -325,64 +325,79 @@ impl FixedOutputMetafileEffectRaster {
     content_type: Option<&str>,
     size: [u32; 2],
   ) -> Option<RgbaImage> {
-    use emfsdk::render::ClassicEmfAntialiasing;
-
-    // Office runs the effect on the transparent printer DIB before reducing
-    // associated RGB and coverage together for PDF storage.
-    let options = self.render_options(size, Some(ClassicEmfAntialiasing::EffectBitmap));
+    let options = self.effect_options(size);
     let wmf_options = Self::wmf_effect_options(options);
-    emfsdk::render::extract_wmf_effect_vector_scene(data, wmf_options, size)
+    emfsdk_render::extract_wmf_effect_vector_scene(data, wmf_options, size)
       .ok()
       .flatten()
       .and_then(|(scene, playback_scale)| {
         rasterize_metafile_effect_vector_scene(scene, size, playback_scale)
       })
-      .or_else(|| {
-        let dib = crate::render::emf_wmf::decode_metafile_as_raster_with_options(
-          data,
-          content_type,
-          options,
-        )
-        .ok()??;
-        Some(image::load_from_memory(&dib.data).ok()?.into_rgba8())
-      })
+      .or_else(|| Self::replay(data, content_type, options))
   }
 
-  fn wmf_effect_options(options: emfsdk::render::RenderOptions) -> emfsdk::render::RenderOptions {
-    emfsdk::render::RenderOptions {
-      wmf_conversion_profile: Some(emfsdk::render::WmfConversionProfile {
-        initial_system_font: None,
-        ..crate::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION
-      }),
+  fn replay(
+    data: &[u8],
+    content_type: Option<&str>,
+    options: emfsdk_render::RenderOptions,
+  ) -> Option<RgbaImage> {
+    let dib = emfsdk_render::render_metafile(data, content_type, options).ok()??;
+    Some(dib.into_image().ok()?.into_rgba8())
+  }
+
+  fn effect_options(self, size: [u32; 2]) -> emfsdk_render::RenderOptions {
+    // Office applies the effect to the transparent printer DIB before
+    // reducing associated RGB and coverage together for PDF storage.
+    self.render_options(
+      size,
+      Some(emfsdk_render::ClassicEmfAntialiasing::EffectBitmap),
+    )
+  }
+
+  fn wmf_effect_options(options: emfsdk_render::RenderOptions) -> emfsdk_render::RenderOptions {
+    emfsdk_render::RenderOptions {
+      wmf: emfsdk_render::WmfOptions {
+        conversion_profile: Some(emfsdk_render::WmfConversionProfile {
+          initial_system_font: None,
+          ..crate::render::emf_wmf::OFFICE_REFERENCE_WMF_CONVERSION
+        }),
+        ..options.wmf
+      },
       ..options
     }
   }
 
-  fn printer_render_options(self) -> emfsdk::render::RenderOptions {
+  fn printer_render_options(self) -> emfsdk_render::RenderOptions {
     self.render_options(self.printer_size, None)
   }
 
   fn render_options(
     self,
     [width, height]: [u32; 2],
-    bitmap_policy: Option<emfsdk::render::ClassicEmfAntialiasing>,
-  ) -> emfsdk::render::RenderOptions {
-    use emfsdk::render::ClassicEmfAntialiasing;
+    bitmap_policy: Option<emfsdk_render::ClassicEmfAntialiasing>,
+  ) -> emfsdk_render::RenderOptions {
+    use emfsdk_render::ClassicEmfAntialiasing;
     let classic_emf_antialiasing = self.classic_emf_hairline_coverage.map(|hairline_coverage| {
       bitmap_policy.unwrap_or(ClassicEmfAntialiasing::Printer {
         printer_dpi: crate::units::OFFICE_FIXED_OUTPUT_DPI as u32,
         hairline_coverage,
       })
     });
-    emfsdk::render::RenderOptions {
+    emfsdk_render::RenderOptions {
       target_width_px: Some(width),
       target_height_px: Some(height),
       max_pixels: Some(width * height),
       transparent_background: true,
-      classic_emf_antialiasing,
-      font_smoothing_contrast: (classic_emf_antialiasing
-        == Some(ClassicEmfAntialiasing::EffectBitmap))
-      .then_some(1200),
+      device: emfsdk_render::PlaybackDevice {
+        font_smoothing_contrast: (classic_emf_antialiasing
+          == Some(ClassicEmfAntialiasing::EffectBitmap))
+        .then_some(1200),
+        ..Default::default()
+      },
+      office: emfsdk_render::OfficePlayback {
+        classic_emf_antialiasing,
+        ..Default::default()
+      },
       ..Default::default()
     }
   }
@@ -394,11 +409,11 @@ impl FixedOutputMetafileEffectRaster {
 }
 
 pub(crate) fn rasterize_metafile_effect_vector_scene(
-  scene: emfsdk::render::MetafileVectorScene,
+  scene: emfsdk_render::MetafileVectorScene,
   [width, height]: [u32; 2],
   [scale_x, scale_y]: [f32; 2],
 ) -> Option<RgbaImage> {
-  use emfsdk::render::MetafileVectorFillRule;
+  use emfsdk_render::MetafileVectorFillRule;
   use image::Pixel as _;
 
   let mut image = RgbaImage::new(width, height);
@@ -407,7 +422,7 @@ pub(crate) fn rasterize_metafile_effect_vector_scene(
       return None;
     }
     let mut path = kurbo::BezPath::new();
-    let device = |point: &emfsdk::render::MetafileVectorPoint| {
+    let device = |point: &emfsdk_render::MetafileVectorPoint| {
       (f64::from(point.x * scale_x), f64::from(point.y * scale_y))
     };
     for subpath in fill.subpaths {
@@ -6816,7 +6831,7 @@ fn decode_effect_image_item(
   image: &ImageItem<'_>,
   material_size: Option<[u32; 2]>,
 ) -> Option<RgbaImage> {
-  let mut options = emfsdk::render::RenderOptions::default();
+  let mut options = emfsdk_render::RenderOptions::default();
   if image.metafile_fixed_output_profile
     == super::MetafileFixedOutputProfile::ExcelDrawingMlEmfPicture
   {
@@ -6829,7 +6844,7 @@ fn decode_effect_image_item(
       if let Some(size) = material_size {
         options = raster.render_options(
           size,
-          Some(emfsdk::render::ClassicEmfAntialiasing::MaterialTexture),
+          Some(emfsdk_render::ClassicEmfAntialiasing::MaterialTexture),
         );
       } else {
         options = raster.printer_render_options();
@@ -6842,15 +6857,14 @@ fn decode_effect_image_item(
 fn decode_effect_source_image(
   data: &[u8],
   content_type: Option<&str>,
-  options: emfsdk::render::RenderOptions,
+  options: emfsdk_render::RenderOptions,
 ) -> Option<RgbaImage> {
-  let raster_data =
-    crate::render::emf_wmf::decode_metafile_as_raster_with_options(data, content_type, options)
-      .ok()
-      .flatten()
-      .map(|decoded| decoded.data);
-  let source_data = raster_data.as_deref().unwrap_or(data);
-  super::drawingml_image_effects::decode_fixed_output_bitmap(source_data)
+  super::drawingml_image_effects::effect_source_samples(
+    data,
+    content_type,
+    options,
+    super::drawingml_image_effects::ImageEffectColorSpace::FixedOutputSamples,
+  )
 }
 
 fn texture_source_pixmap(texture: &super::TextureFill) -> Option<Surface> {

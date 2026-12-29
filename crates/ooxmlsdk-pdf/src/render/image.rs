@@ -48,6 +48,12 @@ const WORD_STATIC_3D_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.wordprocessing-static-3d+png";
 pub(super) const EXCEL_OLE_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-ole-bitmap+png";
+pub(super) const EMF_PRINT_BITMAP_CONTENT_TYPE: &str = "application/vnd.ooxmlsdk.emf-print-bitmap";
+pub(super) const EMF_INDEXED_DIB_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.emf-indexed-dib+png";
+pub(super) const EMF_MASKED_DIB_CONTENT_TYPE: &str = "application/vnd.ooxmlsdk.emf-masked-dib+png";
+pub(super) const EMF_ALPHA_BLEND_CONTENT_TYPE: &str =
+  "application/vnd.ooxmlsdk.emf-alpha-blend+png";
 pub(super) const EXCEL_EMF_BITMAP_CONTENT_TYPE: &str =
   "application/vnd.ooxmlsdk.excel-emf-bitmap+png";
 pub(super) const POWERPOINT_METAFILE_DIB_CONTENT_TYPE: &str =
@@ -158,6 +164,8 @@ pub(super) enum DirectRasterEncoding {
   },
   /// A validated indexed PNG IDAT stream consumed through PDF's PNG predictor.
   IndexedPng {
+    /// One unassociated opacity byte per pixel, independent of index depth.
+    alpha: Option<Arc<[u8]>>,
     data: Arc<[u8]>,
     palette: Arc<[u8]>,
     icc_profile: Option<Arc<[u8]>>,
@@ -201,7 +209,8 @@ impl DirectRasterImage {
       DirectRasterEncoding::BinaryStencil { alpha, .. } => Some(alpha),
       DirectRasterEncoding::Sampled { pixels } => pixels.alpha.as_deref(),
       DirectRasterEncoding::Dct { alpha, .. } => alpha.as_deref(),
-      DirectRasterEncoding::IndexedPng { .. } | DirectRasterEncoding::GrayPng { .. } => None,
+      DirectRasterEncoding::IndexedPng { alpha, .. } => alpha.as_deref(),
+      DirectRasterEncoding::GrayPng { .. } => None,
     }
   }
 }
@@ -224,6 +233,21 @@ impl PreparedRasterImage {
       matte: None,
     })
   }
+  pub(super) fn masked_indexed(
+    data: &[u8],
+    alpha: Arc<[u8]>,
+    options: &PdfOptions,
+    extent: (f32, f32),
+  ) -> Result<Self> {
+    // The renderer has validated both DIBs. One palette index can have
+    // different opacities, so keep coverage independent of color coding.
+    let image = NativePng::parse(data)
+      .filter(|p| p.color_type == png::ColorType::Indexed)
+      .ok_or_else(|| PdfError::Image("invalid masked DIB palette".into()))?;
+    let export = RasterExportOptions::new(options, extent.0, extent.1);
+    prepare_indexed_png(data, image, export, Some(alpha)).map(Self::with_binary_soft_mask)
+  }
+
   pub(super) fn new(direct: DirectRasterImage) -> Self {
     Self(Arc::new(PreparedRasterImageInner {
       direct,
@@ -235,7 +259,7 @@ impl PreparedRasterImage {
     &self.0.direct
   }
 
-  fn with_binary_soft_mask(mut self) -> Self {
+  pub(super) fn with_binary_soft_mask(mut self) -> Self {
     Arc::make_mut(&mut self.0).binary_soft_mask = true;
     self
   }
@@ -256,6 +280,19 @@ impl PreparedRasterImage {
 
 type WordBorderTiles = HashMap<Box<[u8]>, (f32, f32)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum EmfSource {
+  Image((usize, usize)),
+  Brush(MonoTile),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct MonoTile {
+  pub rows: [u8; 8],
+  pub foreground: [u8; 3],
+  pub background: [u8; 3],
+}
+
 #[derive(Default)]
 pub(super) struct ImageSet {
   pub(super) output_page_index: usize,
@@ -266,6 +303,7 @@ pub(super) struct ImageSet {
   word_screen_displays: HashMap<(usize, usize), Vec<RasterDisplay>>,
   word_screen_independent_sources: HashSet<(usize, usize)>,
   excel_print_pngs: HashMap<(usize, usize), ExcelPrintPngPlan>,
+  emf_print_displays: HashMap<EmfSource, Vec<RasterDisplay>>,
   excel_screen_sources: HashMap<((usize, usize), BlipCompressionState), usize>,
   excel_screen_displays: Vec<ExcelScreenPicturePlan>,
   excel_icon_widths: HashMap<(usize, usize), f32>,
@@ -508,19 +546,16 @@ impl RasterExportProfile {
     )
   }
 
-  fn uses_excel_print_picture_sampling(
-    self,
-    format: RasterImageFormat,
-    owner: RasterOwner,
-  ) -> bool {
-    self.is_excel_print()
-      && matches!(
-        (format, owner),
-        (
-          RasterImageFormat::Jpeg | RasterImageFormat::Png,
-          RasterOwner::Source
-        ) | (RasterImageFormat::Png, RasterOwner::ExcelPictureEffect)
-      )
+  fn uses_print_bitmap_sampling(self, format: RasterImageFormat, owner: RasterOwner) -> bool {
+    owner == RasterOwner::EmfPrintBitmap
+      || self.is_excel_print()
+        && matches!(
+          (format, owner),
+          (
+            RasterImageFormat::Jpeg | RasterImageFormat::Png,
+            RasterOwner::Source
+          ) | (RasterImageFormat::Png, RasterOwner::ExcelPictureEffect)
+        )
   }
 
   fn is_excel_screen(self) -> bool {
@@ -609,6 +644,8 @@ enum RasterOwner {
   WordChart3d,
   OfficeChartMarker,
   ExcelOleBitmap,
+  EmfPrintBitmap,
+  EmfIndexedDib,
   OfficeBlackMattedPng,
   ExcelPrinterBitmap,
   MaterializedSourceRectangleCrop,
@@ -632,6 +669,19 @@ enum RasterOwner {
 
 impl RasterOwner {
   fn for_export(content_type: Option<&str>, profile: RasterExportProfile) -> Self {
+    if let RasterExportProfile::MicrosoftOfficeFixedOutput {
+      optimize_for: PdfOptimizeFor::Print,
+      ..
+    } = profile
+    {
+      match content_type {
+        Some(EMF_PRINT_BITMAP_CONTENT_TYPE | EMF_MASKED_DIB_CONTENT_TYPE) => {
+          return Self::EmfPrintBitmap;
+        }
+        Some(EMF_INDEXED_DIB_CONTENT_TYPE) => return Self::EmfIndexedDib,
+        _ => {}
+      }
+    }
     if (profile.is_excel_screen() || profile.is_excel_print())
       && content_type == Some(EXCEL_PICTURE_EFFECT_BITMAP_CONTENT_TYPE)
     {
@@ -839,10 +889,15 @@ fn word_screen_picture_axis(origin_pt: f32, extent_pt: f32, source: u32) -> Opti
   }
   let extent = f64::from((extent_pt * 20.0).floor()) / 20.0;
   let origin = f64::from((origin_pt * 20.0).floor()) / 20.0;
-  // A twip-position sweep in Word places the page origin on a 1/4096 pt
-  // grid, rounded back to whole EMUs. Negative offsets follow the same grid.
-  let origin_emu = ((origin * 4096.0).round() * (12700.0 / 4096.0)).round();
-  word_screen_placed_axis(origin_emu / 1524.0, extent, source)
+  word_screen_placed_axis(word_picture_origin_emu(origin) / 1524.0, extent, source)
+}
+
+/// Word positions both bitmaps and metafiles on the 1/4096 pt layout
+/// grid, then converts that origin to whole EMUs for DrawingML playback.
+/// The picture extent is independent of the origin.
+pub(super) fn word_picture_origin_emu(origin_pt: f64) -> f64 {
+  const GRID: f64 = 4096.0;
+  ((origin_pt * GRID).round() * (ooxmlsdk::units::EMUS_PER_POINT as f64 / GRID)).round()
 }
 
 fn word_screen_placed_axis(origin_dots: f64, extent: f64, source: u32) -> Option<u32> {
@@ -1184,13 +1239,14 @@ impl RasterExportOptions {
             RasterPixelLimits::excluding_far_endpoints(width, height)
           },
         );
-    } else if format.is_some_and(|format| {
-      self
-        .profile
-        .uses_excel_print_picture_sampling(format, owner)
-    }) {
-      // Excel Print allocates the bitmap from the fractional physical picture
-      // extent. JPEG and PNG keep the unaffected source axis at its native size.
+    } else if owner == RasterOwner::EmfIndexedDib {
+      self.max_size_px =
+        RasterPixelLimits::from_display_size(display_width_pt, display_height_pt, 600);
+      self.downsample_trigger_px =
+        RasterPixelLimits::from_display_size(display_width_pt, display_height_pt, 750);
+    } else if format.is_some_and(|format| self.profile.uses_print_bitmap_sampling(format, owner)) {
+      // Excel pictures and embedded EMF+ bitmaps use the fractional
+      // physical extent. Each axis retains its own sampling density.
       self.max_size_px =
         RasterPixelLimits::from_display_size(display_width_pt, display_height_pt, 200);
       self.downsample_trigger_px =
@@ -1208,6 +1264,27 @@ impl RasterExportOptions {
     self.print_picture_downsample_trigger_px = None;
     self.use_gdiplus_jpeg_resampler = false;
     self
+  }
+
+  fn print_bitmap_size(self, size: (u32, u32)) -> Option<(u32, u32)> {
+    let (target_width, target_height) = self.max_size_px?.pixels();
+    let (trigger_width, trigger_height) = self.downsample_trigger_px?.pixels();
+    // Native Excel picture controls retain an axis below 275ppi even when the
+    // other axis reduces. A short source axis does not exempt the picture.
+    // MSO's bitmap producer compares source DPI strictly and truncates the
+    // requested-DPI extent, without a four-pixel allocation allowance.
+    let axis = |source: u32, threshold: f64, target: f64| {
+      if f64::from(source) > threshold {
+        (target as u32).clamp(1, source)
+      } else {
+        source
+      }
+    };
+    let target = (
+      axis(size.0, trigger_width, target_width),
+      axis(size.1, trigger_height, target_height),
+    );
+    (target != size).then_some(target)
   }
 
   fn word_one_bit_grayscale_size(self, source: (u32, u32)) -> Option<(u32, u32)> {
@@ -1342,28 +1419,8 @@ impl RasterExportOptions {
           .on_floor_twip_display_grid(275),
       );
     }
-    if self
-      .profile
-      .uses_excel_print_picture_sampling(format, owner)
-    {
-      let (target_width, target_height) = self.max_size_px?.pixels();
-      let (trigger_width, trigger_height) = self.downsample_trigger_px?.pixels();
-      // Native Excel picture controls retain an axis below 275ppi even when the
-      // other axis reduces. A short source axis does not exempt the picture.
-      // MSO's bitmap producer compares source DPI strictly and truncates the
-      // requested-DPI extent, without a four-pixel allocation allowance.
-      let axis = |source: u32, threshold: f64, target: f64| {
-        if f64::from(source) > threshold {
-          (target as u32).clamp(1, source)
-        } else {
-          source
-        }
-      };
-      let target = (
-        axis(size.0, trigger_width, target_width),
-        axis(size.1, trigger_height, target_height),
-      );
-      return (target != size).then_some(target);
+    if self.profile.uses_print_bitmap_sampling(format, owner) {
+      return self.print_bitmap_size(size);
     }
     if owner == RasterOwner::Source
       && self.profile.is_word()
@@ -1396,6 +1453,41 @@ impl RasterExportOptions {
 }
 
 impl ImageSet {
+  pub(super) fn observe_emf_bitmap(&mut self, data: &[u8], size_pt: (f32, f32)) {
+    let data = self.retain_metafile_stream(data);
+    self.observe_emf_source(EmfSource::Image(image_data_key(&data)), size_pt);
+  }
+
+  pub(super) fn observe_emf_tile(&mut self, tile: MonoTile, pitch: [f32; 2]) {
+    self.observe_emf_source(EmfSource::Brush(tile), pitch.into());
+  }
+
+  fn observe_emf_source(&mut self, source: EmfSource, size_pt: (f32, f32)) {
+    let displays = self.emf_print_displays.entry(source).or_default();
+    RasterDisplay::observe(
+      displays,
+      RasterDisplay {
+        size_pt,
+        samples: None,
+        source_crop: None,
+      },
+    );
+  }
+
+  fn emf_sample_size(&self, key: EmfSource, size: (f32, f32)) -> (f32, f32) {
+    self
+      .emf_print_displays
+      .get(&key)
+      .and_then(|displays| RasterDisplay::smallest_covering(displays, size))
+      .map_or(size, |display| display.size_pt)
+  }
+
+  pub(super) fn emf_tile_pitch(&self, tile: MonoTile, pitch: [f32; 2]) -> [f32; 2] {
+    self
+      .emf_sample_size(EmfSource::Brush(tile), pitch.into())
+      .into()
+  }
+
   pub(super) fn observe_powerpoint_picture(
     &mut self,
     image: &super::paint::ImageItem<'_>,
@@ -1838,21 +1930,24 @@ impl ImageSet {
 
   pub(super) fn cropped_picture_bitmap(
     &mut self,
-    image: &super::paint::ImageItem<'_>,
+    data: &[u8],
+    content_type: Option<&str>,
+    blip_compression_state: BlipCompressionState,
+    crop: ImageCrop,
     options: &PdfOptions,
     display_size_pt: (f32, f32),
   ) -> Result<PreparedRasterImage> {
     self.raster_direct_for_display(
-      &image.data,
-      image.content_type.as_deref(),
+      data,
+      content_type,
       options,
       None,
       RasterDisplay {
         size_pt: display_size_pt,
         samples: None,
-        source_crop: Some(image.crop),
+        source_crop: Some(crop),
       },
-      image.blip_compression_state,
+      blip_compression_state,
     )
   }
 
@@ -1901,6 +1996,15 @@ impl ImageSet {
     {
       (display_width_pt, display_height_pt) = *extent;
       key = image_data_key(source);
+    }
+    // Different metafiles may refer to the same encoded image. Reuse
+    // the smallest covering sample grid, preserving opposing stretches.
+    if matches!(
+      owner,
+      RasterOwner::EmfPrintBitmap | RasterOwner::EmfIndexedDib
+    ) {
+      (display_width_pt, display_height_pt) =
+        self.emf_sample_size(EmfSource::Image(key), display_size_pt);
     }
     let mut word_screen_samples = None;
     if owner == RasterOwner::Source
@@ -1989,8 +2093,7 @@ impl ImageSet {
     {
       export_options = plan.resolve(export_options);
     }
-    // Excel Screen reuses the first sampled EMF bitmap even when a later
-    // occurrence has a larger destination. Its placement stays per draw.
+    // Excel Screen reuses the first sampled bitmap. Placement stays per draw.
     let reuse_first_sample =
       profile.is_excel_screen() && content_type == Some(EXCEL_EMF_BITMAP_CONTENT_TYPE);
     if let Some(image) = self.rasters.get(&key).and_then(|images| {
@@ -2135,6 +2238,53 @@ fn image_data_key(data: &[u8]) -> (usize, usize) {
   (data.as_ptr() as usize, data.len())
 }
 
+fn prepare_metafile_dib(
+  data: &[u8],
+  export_options: RasterExportOptions,
+  masked_dib: bool,
+) -> Result<PreparedRasterImage> {
+  // The two GDI transfers carry independent planes. Preserve RGB even
+  // under a clear bit. Only the stretched EMF pair is resampled for print.
+  let image = decode_dynamic_image(data, RasterImageFormat::Png)?.image;
+  let rgba = if masked_dib && let Some(size) = export_options.print_bitmap_size(image.dimensions())
+  {
+    let mut samples = if image.width().max(image.height()) < GDIPLUS_BITMAP_AREA_THRESHOLD {
+      resize_gdiplus_bilinear(image.into_rgba8(), size)
+    } else {
+      resize_for_gdiplus_fixed_area(image, size).into_rgba8()
+    };
+    for pixel in samples.pixels_mut() {
+      pixel[3] = if pixel[3] >= 128 { 255 } else { 0 };
+    }
+    samples
+  } else {
+    image.into_rgba8()
+  };
+  if let Some(quality) = export_options.jpeg_quality {
+    let jpeg = encode_office_h2v2_jpeg(&rgba, quality)?;
+    if jpeg.len() < deflated_rgb_size(&rgba) {
+      if rgba.pixels().any(|p| p[3] != 255) {
+        return prepare_encoded_jpeg_image_with_soft_mask(
+          jpeg,
+          None,
+          &rgba,
+          export_options.allow_interpolation,
+          false,
+          None,
+        )
+        .map(PreparedRasterImage::with_binary_soft_mask);
+      }
+      return prepare_encoded_jpeg_image(jpeg, None, export_options.allow_interpolation);
+    }
+  }
+  prepare_sampled_image(
+    PdfRasterImage::from_dynamic_preserving_hidden_rgb(DynamicImage::ImageRgba8(rgba), None),
+    false,
+    None,
+  )
+  .map(PreparedRasterImage::with_binary_soft_mask)
+}
+
 fn decode_image(
   data: &[u8],
   content_type: Option<&str>,
@@ -2142,6 +2292,21 @@ fn decode_image(
   metafile_render_options: Option<MetafileRasterOptions>,
 ) -> Result<PreparedRasterImage> {
   let owner = RasterOwner::for_export(content_type, export_options.profile);
+  if owner == RasterOwner::EmfIndexedDib
+    && let Some(native) = NativePng::parse(data)
+    && native.color_type == png::ColorType::Indexed
+    && matches!(native.bit_depth, png::BitDepth::One | png::BitDepth::Four)
+  {
+    // PDF viewers sample one-bit indexed images differently from expanded
+    // RGB, even when the two streams decode to identical pixel colors.
+    let mut native = native;
+    let mut target = None;
+    if native.bit_depth == png::BitDepth::One && native.palette == [0, 0, 0, 255, 255, 255] {
+      native.color_type = png::ColorType::Grayscale;
+      target = export_options.print_bitmap_size((native.width, native.height));
+    }
+    return prepare_native_png_image(data, export_options, Some(native), target);
+  }
   if content_type == Some(EXCEL_MONOCHROME_CONTROL_CONTENT_TYPE)
     && (export_options.profile.is_excel_print() || export_options.profile.is_excel_screen())
     && let Some(native) = NativePng::parse(data)
@@ -2167,7 +2332,9 @@ fn decode_image(
     }
     return prepare_flate_gray_samples(&gray);
   }
-  if owner == RasterOwner::PowerPointMetafileDib {
+  let masked_dib =
+    owner == RasterOwner::EmfPrintBitmap && content_type == Some(EMF_MASKED_DIB_CONTENT_TYPE);
+  if owner == RasterOwner::PowerPointMetafileDib || masked_dib {
     if !export_options.profile.is_office_fixed_output() {
       return decode_image(
         data,
@@ -2176,34 +2343,7 @@ fn decode_image(
         metafile_render_options,
       );
     }
-    // A WMF mask and its DIB are independent GDI planes. Preserve RGB even
-    // under a clear mask bit. Print and Screen choose the smaller color
-    // stream; neither associates the samples with a background color.
-    let raster = decode_dynamic_image(data, RasterImageFormat::Png)?;
-    let rgba = raster.image.to_rgba8();
-    if let Some(quality) = export_options.jpeg_quality {
-      let jpeg = encode_office_h2v2_jpeg(&rgba, quality)?;
-      if jpeg.len() < deflated_rgb_size(&rgba) {
-        if rgba.pixels().any(|p| p[3] != 255) {
-          return prepare_encoded_jpeg_image_with_soft_mask(
-            jpeg,
-            None,
-            &rgba,
-            export_options.allow_interpolation,
-            false,
-            None,
-          )
-          .map(PreparedRasterImage::with_binary_soft_mask);
-        }
-        return prepare_encoded_jpeg_image(jpeg, None, export_options.allow_interpolation);
-      }
-    }
-    return prepare_sampled_image(
-      PdfRasterImage::from_dynamic_preserving_hidden_rgb(raster.image, None),
-      false,
-      None,
-    )
-    .map(PreparedRasterImage::with_binary_soft_mask);
+    return prepare_metafile_dib(data, export_options, masked_dib);
   }
   if matches!(
     owner,
@@ -2282,7 +2422,7 @@ fn decode_image(
       PdfRasterImage::from_dynamic_with_icc_and_hidden_rgb(
         DynamicImage::ImageRgba8(associated),
         decoded.icc_profile,
-        preserve_hidden_rgb,
+        (!preserve_hidden_rgb).then_some([0; 3]),
       )
     };
     return prepare_sampled_image(raster, false, matte);
@@ -2498,49 +2638,65 @@ fn decode_image(
     );
   }
 
-  let metafile_raster = match metafile_render_options {
-    Some(render_options) => {
-      emf_wmf::decode_metafile_as_raster_with_options(data, content_type, render_options.replay)
-    }
-    None => emf_wmf::decode_metafile_as_raster(data, content_type),
-  };
-  if let Some(raster) = metafile_raster
+  let replay = metafile_render_options
+    .map(|opts| opts.replay)
+    .unwrap_or_default();
+  if let Some(raster) = emfsdk_render::render_metafile(data, content_type, replay)
     .map_err(|err| PdfError::Image(format!("failed to decode EMF/WMF image: {err}")))?
   {
-    return match raster.content_type {
-      "image/jpeg"
-        if export_options.use_lossless_compression || export_options.jpeg_quality.is_some() =>
-      {
-        export_decoded_image(
-          decode_dynamic_image(&raster.data, RasterImageFormat::Jpeg)?,
-          RasterImageFormat::Jpeg,
-          export_options.for_raster_format(RasterImageFormat::Jpeg, RasterOwner::MetafilePreview),
-          RasterOwner::MetafilePreview,
-        )
-      }
-      "image/jpeg" => prepare_native_jpeg_image(raster.data, export_options.allow_interpolation),
-      "image/png" => {
-        let image = if let Some([x, y, w, h]) = metafile_render_options.and_then(|opts| opts.crop) {
-          let bitmap = decode_dynamic_image(&raster.data, RasterImageFormat::Png)?;
-          PdfRasterImage::from_dynamic_with_icc(
-            bitmap.image.crop_imm(x, y, w, h),
-            bitmap.icc_profile,
-          )
-        } else {
-          decode_png_relaxed(&raster.data)
-            .map_err(|err| PdfError::Image(format!("failed to decode EMF/WMF PNG: {err}")))?
-        };
-        // This PNG transports a completed GDI surface, not an authored PNG.
-        // Preserve its device grid and soft mask while choosing the color
-        // encoding directly from the realized device samples.
-        let excel_vml_control =
-          metafile_render_options.is_some_and(|options| options.excel_vml_control);
-        prepare_metafile_preview(image, export_options, excel_vml_control)
-      }
-      content_type => Err(PdfError::Image(format!(
-        "unsupported EMF/WMF raster content type: {content_type}"
-      ))),
+    use emfsdk::EmbeddedBitmapFormat;
+    use emfsdk_render::MetafileRaster;
+    let crop = metafile_render_options.and_then(|opts| opts.crop);
+    let pixels = |image: DynamicImage, profile| {
+      let image = match crop {
+        Some([x, y, w, h]) => image.crop_imm(x, y, w, h),
+        None => image,
+      };
+      PdfRasterImage::from_dynamic_with_icc(image, profile)
     };
+    let image = match raster {
+      MetafileRaster::Embedded {
+        format: EmbeddedBitmapFormat::Jpeg,
+        data,
+      } => {
+        if export_options.use_lossless_compression || export_options.jpeg_quality.is_some() {
+          return export_decoded_image(
+            decode_dynamic_image(data, RasterImageFormat::Jpeg)?,
+            RasterImageFormat::Jpeg,
+            export_options.for_raster_format(RasterImageFormat::Jpeg, RasterOwner::MetafilePreview),
+            RasterOwner::MetafilePreview,
+          );
+        }
+        return prepare_native_jpeg_image(data.to_vec(), export_options.allow_interpolation);
+      }
+      MetafileRaster::Embedded {
+        format: EmbeddedBitmapFormat::Png,
+        data,
+      } => {
+        if crop.is_some() {
+          let bitmap = decode_dynamic_image(data, RasterImageFormat::Png)?;
+          pixels(bitmap.image, bitmap.icc_profile)
+        } else {
+          decode_png_relaxed(data)
+            .map_err(|err| PdfError::Image(format!("failed to decode EMF/WMF PNG: {err}")))?
+        }
+      }
+      MetafileRaster::Rgb(rgb) => pixels(DynamicImage::ImageRgb8(rgb), None),
+      MetafileRaster::Rgba(rgba) => pixels(DynamicImage::ImageRgba8(rgba), None),
+    };
+    // Keep the completed device grid and its independent soft mask.
+    let use_preview_codec = match export_options.profile {
+      RasterExportProfile::MicrosoftOfficeFixedOutput {
+        document_kind: PdfDocumentKind::Docx,
+        ..
+      } => emfsdk::emf::looks_like_emf(data),
+      RasterExportProfile::MicrosoftOfficeFixedOutput {
+        document_kind: PdfDocumentKind::Xlsx,
+        ..
+      } => metafile_render_options.is_some_and(|options| options.excel_vml_control),
+      _ => false,
+    };
+    return prepare_metafile_preview(image, export_options, use_preview_codec);
   }
 
   let format = raster_format(data, content_type);
@@ -2594,14 +2750,30 @@ fn decode_image(
         }
         // PNG grayscale below eight bits also decodes to L8. Keep its
         // separate monochrome owner by checking the authored sample model.
+        if owner == RasterOwner::EmfPrintBitmap
+          && format == RasterImageFormat::Png
+          && metadata
+            .and_then(|m| m.png)
+            .is_some_and(|p| p.color_type == png::ColorType::Indexed && !p.has_transparency)
+          && let Some((w, h)) = format_export_options.print_bitmap_size(raster.image.dimensions())
+          && (w == raster.image.width() || h == raster.image.height())
+        {
+          return export_office_print_rgb_image(raster, format_export_options, 0, false);
+        }
+        // GDI+ expands grayscale + alpha into ARGB before classifying
+        // a bitmap drawn from an EMF+ image object.
+        if owner == RasterOwner::EmfPrintBitmap && raster.image.color() == image::ColorType::La8 {
+          raster.image = DynamicImage::ImageRgba8(raster.image.into_rgba8());
+        }
         let opaque_gray8_png = raster.image.color() == image::ColorType::L8
           && metadata.and_then(|value| value.png).is_some_and(|png| {
             png.color_type == png::ColorType::Grayscale
               && png.bit_depth == png::BitDepth::Eight
               && !png.has_transparency
           });
-        if owner == RasterOwner::Source
-          && (format_export_options.profile.is_word_print()
+        if matches!(owner, RasterOwner::Source | RasterOwner::EmfPrintBitmap)
+          && (owner == RasterOwner::EmfPrintBitmap
+            || format_export_options.profile.is_word_print()
             || (format == RasterImageFormat::Png
               && format_export_options.profile.is_power_point_print()))
           && should_try_jpeg(format, format_export_options, owner)
@@ -2631,6 +2803,11 @@ fn decode_image(
               if metadata.and_then(|value| value.png).is_some_and(|png| {
                 png.bit_depth == png::BitDepth::Eight
                   && (png.color_type == png::ColorType::Rgba
+                    || (owner == RasterOwner::EmfPrintBitmap
+                      && matches!(
+                        png.color_type,
+                        png::ColorType::GrayscaleAlpha | png::ColorType::Indexed
+                      ))
                     || (format_export_options.profile.is_power_point_print()
                       && png.color_type == png::ColorType::Rgb
                       && png.has_transparency))
@@ -2642,6 +2819,8 @@ fn decode_image(
               // properties has a definite choice before metadata is counted.
               if word_print_codec::below_trial_size(raster.image.dimensions()) {
                 Some(0)
+              } else if owner == RasterOwner::EmfPrintBitmap {
+                word_print_codec::png_trial_metadata_size(data, true).or(Some(0))
               } else if format_export_options.profile.is_power_point_print() {
                 word_print_codec::png_trial_metadata_size(data, true)
               } else {
@@ -2658,6 +2837,7 @@ fn decode_image(
               raster,
               format_export_options,
               trial_metadata_bytes,
+              target_size.is_none() && content_type == Some(EMF_ALPHA_BLEND_CONTENT_TYPE),
             );
           }
         }
@@ -2766,7 +2946,7 @@ fn raster_interpolation(format: RasterImageFormat, export_options: RasterExportO
 fn prepare_metafile_preview(
   mut image: PdfRasterImage,
   export_options: RasterExportOptions,
-  excel_vml_control: bool,
+  use_preview_codec: bool,
 ) -> Result<PreparedRasterImage> {
   let associate_with_black =
     export_options.profile.is_office_fixed_output() && image.pixels.alpha.is_some();
@@ -2782,17 +2962,10 @@ fn prepare_metafile_preview(
     image.pixels = Arc::new(pixels);
   }
   let word_screen = export_options.profile.is_word() && export_options.profile.is_office_screen();
-  let powerpoint_print =
-    export_options.profile.is_power_point() && !export_options.profile.is_office_screen();
-  let excel_vml_control = excel_vml_control
-    && matches!(
-      export_options.profile,
-      RasterExportProfile::MicrosoftOfficeFixedOutput {
-        document_kind: PdfDocumentKind::Xlsx,
-        ..
-      }
-    );
-  if (word_screen || powerpoint_print || excel_vml_control)
+  let print_preview = (export_options.profile.is_power_point()
+    || (export_options.profile.is_word() && use_preview_codec))
+    && !export_options.profile.is_office_screen();
+  if (word_screen || print_preview || use_preview_codec)
     && !export_options.use_lossless_compression
     && let Some(quality) = export_options.jpeg_quality
   {
@@ -2809,8 +2982,8 @@ fn prepare_metafile_preview(
           255,
         ])
       });
-      let jpeg_limit = if powerpoint_print {
-        // PowerPoint Print classifies completed OLE previews and ordinary
+      let jpeg_limit = if print_preview {
+        // Office Print classifies completed OLE previews and ordinary
         // metafiles using the bounded BGR estimate on the associated plane.
         word_print_codec::select(&rgba).jpeg_limit()
       } else {
@@ -2880,6 +3053,7 @@ fn should_try_jpeg(
       // transparent, physical-resolution, and no-resolution PNG matrices all
       // use the same content-sensitive JPEG-versus-Flate comparison.
       RasterOwner::Source
+      | RasterOwner::EmfPrintBitmap
       | RasterOwner::ExcelPictureEffect
       | RasterOwner::WordChart3d
       | RasterOwner::MaterializedSourceRectangleCrop
@@ -2892,6 +3066,7 @@ fn should_try_jpeg(
       | RasterOwner::OfficeChartMarker
       | RasterOwner::ExcelOleBitmap
       | RasterOwner::OfficeBlackMattedPng
+      | RasterOwner::EmfIndexedDib
       | RasterOwner::ExcelPrinterBitmap
       | RasterOwner::ExcelSparkline
       | RasterOwner::WordShapeGlow
@@ -3449,51 +3624,71 @@ fn prepare_native_png_image(
       matte: None,
     }));
   }
-  let decoded = decode_dynamic_image(data, RasterImageFormat::Png)?;
-  // Keeping an 8-bit palette avoids downsampling. Word and PowerPoint still try
-  // JPEG against the expanded BGR plane at the retained resolution. Only
-  // the lossless branch writes the original palette and IDAT stream.
-  if native.as_ref().is_some_and(|png| {
-    png.color_type == png::ColorType::Indexed && png.bit_depth == png::BitDepth::Eight
-  }) && options.profile.trials_indexed_screen_jpeg()
-    && !options.use_lossless_compression
-    && let Some(quality) = options.jpeg_quality
-    && let Some(jpeg) =
-      encode_office_screen_rgb_jpeg(&decoded.image.to_rgba8(), false, quality, 60, 0)?
-  {
-    return prepare_encoded_jpeg_image(jpeg, decoded.icc_profile, options.allow_interpolation);
+  if let Some(indexed) = native {
+    return prepare_indexed_png(data, indexed, options, None);
   }
-  let sampled = PdfRasterImage::from_dynamic_with_icc(decoded.image, decoded.icc_profile);
-  let direct = if let Some(indexed) = native {
-    DirectRasterImage {
-      width: indexed.width,
-      height: indexed.height,
-      color_space: DirectRasterColorSpace::Rgb,
-      bits_per_component: indexed.bit_depth as u8,
-      encoding: DirectRasterEncoding::IndexedPng {
-        data: indexed.idat.into(),
-        palette: indexed.palette.into(),
-        icc_profile: sampled.pixels.icc_profile.clone().map(Into::into),
-      },
-      interpolate,
-      soft_mask_interpolate: false,
-      matte: None,
+  let decoded = decode_dynamic_image(data, RasterImageFormat::Png)?;
+  prepare_sampled_image(
+    PdfRasterImage::from_dynamic_with_icc(decoded.image, decoded.icc_profile),
+    interpolate,
+    None,
+  )
+}
+
+fn prepare_indexed_png(
+  data: &[u8],
+  indexed: NativePng,
+  options: RasterExportOptions,
+  alpha: Option<Arc<[u8]>>,
+) -> Result<PreparedRasterImage> {
+  // At screen quality Office compares JPEG with the expanded BGR plane
+  // at the retained resolution. A separate one-bit mask never contributes
+  // a black matte, including at transparent palette entries.
+  let quality = options.jpeg_quality.filter(|_| {
+    indexed.bit_depth == png::BitDepth::Eight
+      && options.profile.trials_indexed_screen_jpeg()
+      && !options.use_lossless_compression
+  });
+  // Validate an external PNG and read its ICC profile. The SDK already
+  // validated a masked DIB, so a lossless transfer needs no decoded copy.
+  let (jpeg, icc_profile) = if alpha.is_some() && quality.is_none() {
+    (None, None)
+  } else {
+    let decoded = decode_dynamic_image(data, RasterImageFormat::Png)?;
+    let jpeg = match quality {
+      Some(quality) => {
+        encode_office_screen_rgb_jpeg(&decoded.image.into_rgba8(), false, quality, 60, 0)?
+      }
+      None => None,
+    };
+    (jpeg, decoded.icc_profile.map(Into::into))
+  };
+  let interpolate = jpeg.is_some() && options.allow_interpolation;
+  let encoding = if let Some(jpeg) = jpeg {
+    DirectRasterEncoding::Dct {
+      data: jpeg.into(),
+      icc_profile,
+      invert_cmyk: false,
+      alpha,
     }
   } else {
-    DirectRasterImage {
-      width: sampled.pixels.width,
-      height: sampled.pixels.height,
-      color_space: DirectRasterColorSpace::Rgb,
-      bits_per_component: 8,
-      encoding: DirectRasterEncoding::Sampled {
-        pixels: sampled.pixels,
-      },
-      interpolate,
-      soft_mask_interpolate: interpolate,
-      matte: None,
+    DirectRasterEncoding::IndexedPng {
+      alpha,
+      data: indexed.idat.into(),
+      palette: indexed.palette.into(),
+      icc_profile,
     }
   };
-  Ok(PreparedRasterImage::new(direct))
+  Ok(PreparedRasterImage::new(DirectRasterImage {
+    width: indexed.width,
+    height: indexed.height,
+    color_space: DirectRasterColorSpace::Rgb,
+    bits_per_component: indexed.bit_depth as u8,
+    encoding,
+    interpolate,
+    soft_mask_interpolate: false,
+    matte: None,
+  }))
 }
 
 #[derive(Debug)]
@@ -3640,16 +3835,24 @@ fn export_office_print_rgb_image(
   raster: DecodedRasterImage,
   export_options: RasterExportOptions,
   trial_metadata_bytes: usize,
+  premultiplied_source: bool,
 ) -> Result<PreparedRasterImage> {
   let rgba = raster.image.to_rgba8();
-  // The Print classifier reads straight RGB. The PDF color plane instead
-  // truncates its black-matte association and carries A8 independently.
-  // Native reduced RGBA controls pin the sampled classifier bytes as well
-  // as the complete lossless RGB/A8 planes; alpha is not a lossless override.
+  // Print classifies straight RGB and carries A8 separately. Ordinary
+  // sources and resized pictures truncate when adding the black matte.
+  // EMR_ALPHABLEND already supplied associated bytes. Nearest rounding
+  // inverts the straight PNG conversion exactly for each valid sample.
+  // EMR_ALPHABLEND leaves white under clear samples. Apply this
+  // before choosing a codec. JPEG shares chroma across the mask edge.
+  let (bias, clear) = if premultiplied_source {
+    (127, 255)
+  } else {
+    (0, 0)
+  };
   let associated = rgba
     .pixels()
     .any(|pixel| pixel[3] != 255)
-    .then(|| black_matte_with_bias(&rgba, 0));
+    .then(|| associated_plane(&rgba, bias, clear));
   let selection = word_print_codec::select(&rgba);
   if selection != word_print_codec::Selection::Lossless {
     let jpeg = encode_office_h2v2_jpeg(
@@ -3685,7 +3888,7 @@ fn export_office_print_rgb_image(
   let matte = associated.as_ref().map(|_| [0.0; 3]);
   let image = associated.map_or(raster.image, DynamicImage::ImageRgba8);
   prepare_sampled_image(
-    PdfRasterImage::from_dynamic_with_icc(image, raster.icc_profile),
+    PdfRasterImage::from_dynamic_preserving_hidden_rgb(image, raster.icc_profile),
     false,
     matte,
   )
@@ -3844,7 +4047,7 @@ fn export_decoded_image_with_target_size(
   {
     // Excel classifies the materialized duotone as a Print bitmap. The
     // authored JPEG or PNG no longer contributes metadata to the trial.
-    return export_office_print_rgb_image(raster, export_options, 0);
+    return export_office_print_rgb_image(raster, export_options, 0, false);
   }
   if format == RasterImageFormat::Jpeg
     && export_options.profile.is_office_fixed_output()
@@ -4750,8 +4953,15 @@ fn apply_black_matte(image: &image::RgbaImage) -> image::RgbaImage {
 }
 
 fn black_matte_with_bias(image: &image::RgbaImage, rounding_bias: u16) -> image::RgbaImage {
+  associated_plane(image, rounding_bias, 0)
+}
+
+fn associated_plane(image: &image::RgbaImage, rounding_bias: u16, clear: u8) -> image::RgbaImage {
   image::RgbaImage::from_fn(image.width(), image.height(), |x, y| {
     let [r, g, b, alpha] = image.get_pixel(x, y).0;
+    if alpha == 0 {
+      return Rgba([clear, clear, clear, 0]);
+    }
     let [r, g, b] = associate_black_rgb([r, g, b], alpha, rounding_bias);
     Rgba([r, g, b, alpha])
   })
@@ -5545,32 +5755,45 @@ pub(super) struct PdfRasterPixels {
 
 impl PdfRasterImage {
   fn from_dynamic_with_icc(image: image::DynamicImage, icc_profile: Option<Vec<u8>>) -> Self {
-    Self::from_dynamic_with_icc_and_hidden_rgb(image, icc_profile, false)
+    Self::from_dynamic_with_icc_and_hidden_rgb(image, icc_profile, Some([0; 3]))
   }
 
   fn from_dynamic_preserving_hidden_rgb(
     image: image::DynamicImage,
     icc_profile: Option<Vec<u8>>,
   ) -> Self {
-    Self::from_dynamic_with_icc_and_hidden_rgb(image, icc_profile, true)
+    Self::from_dynamic_with_icc_and_hidden_rgb(image, icc_profile, None)
   }
 
   fn from_dynamic_with_icc_and_hidden_rgb(
     image: image::DynamicImage,
     icc_profile: Option<Vec<u8>>,
-    preserve_hidden_rgb: bool,
+    hidden_rgb: Option<[u8; 3]>,
   ) -> Self {
     let (width, height) = image.dimensions();
-    let rgba = image.to_rgba8();
+    if let DynamicImage::ImageRgb8(rgb) = image {
+      return Self {
+        pixels: Arc::new(PdfRasterPixels {
+          width,
+          height,
+          rgb: rgb.into_raw(),
+          alpha: None,
+          icc_profile,
+        }),
+      };
+    }
+    let rgba = image.into_rgba8();
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
     let mut alpha = Vec::with_capacity(width as usize * height as usize);
     let mut opaque = true;
 
     for Rgba([r, g, b, a]) in rgba.pixels() {
-      let sample = if preserve_hidden_rgb {
-        [*r, *g, *b]
+      let sample = if *a == 0
+        && let Some(hidden) = hidden_rgb
+      {
+        hidden
       } else {
-        visible_rgb(*r, *g, *b, *a)
+        [*r, *g, *b]
       };
       rgb.extend_from_slice(&sample);
       alpha.push(*a);
@@ -6778,6 +7001,9 @@ mod tests {
           .write_image_data(&samples)
           .unwrap();
       }
+      let mask: Arc<[u8]> = (0..samples.len())
+        .map(|i| if i.is_multiple_of(2) { 0 } else { 255 })
+        .collect();
       for width in [110.0, 180.0] {
         let export = RasterExportOptions::new(&options, width, width / 2.0);
         let image = decode_image(&data, Some("image/png"), export, None).unwrap();
@@ -6793,6 +7019,26 @@ mod tests {
           ),
           !textured
         );
+        // Word's screen PDF encodes the same color plane for the
+        // ordinary picture and a DIB with an independent SRCAND mask.
+        let masked =
+          PreparedRasterImage::masked_indexed(&data, mask.clone(), &options, (width, width / 2.0))
+            .unwrap();
+        assert!(masked.binary_soft_mask());
+        assert_eq!(masked.direct().alpha(), Some(mask.as_ref()));
+        assert_eq!(masked.direct().matte, None);
+        assert_eq!(masked.direct().interpolate, image.direct().interpolate);
+        match (&image.direct().encoding, &masked.direct().encoding) {
+          (
+            DirectRasterEncoding::Dct { data: a, .. },
+            DirectRasterEncoding::Dct { data: b, .. },
+          )
+          | (
+            DirectRasterEncoding::IndexedPng { data: a, .. },
+            DirectRasterEncoding::IndexedPng { data: b, .. },
+          ) => assert_eq!(a, b),
+          _ => panic!("mask changed the palette encoding"),
+        }
       }
     }
   }
@@ -7746,6 +7992,43 @@ mod tests {
         policy.downsample_source_size(source, format, RasterOwner::Source),
         samples
       );
+    }
+  }
+
+  #[test]
+  fn office_print_keeps_a_monochrome_emf_bitmap_packed() {
+    let mut png = Vec::new();
+    let mut enc = png::Encoder::new(&mut png, 17, 2);
+    enc.set_color(png::ColorType::Indexed);
+    enc.set_depth(png::BitDepth::One);
+    enc.set_palette([0, 0, 0, 255, 255, 255].as_slice());
+    enc
+      .write_header()
+      .unwrap()
+      .write_image_data(&[0xAA, 0x55, 0x80, 0, 0xFF, 0])
+      .unwrap();
+    let native = NativePng::parse(&png).unwrap();
+    for kind in [
+      PdfDocumentKind::Docx,
+      PdfDocumentKind::Pptx,
+      PdfDocumentKind::Xlsx,
+    ] {
+      let mut options = PdfOptions::default();
+      options.images.optimization_policy =
+        PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(kind);
+      let actual = decode_image(
+        &png,
+        Some(EMF_INDEXED_DIB_CONTENT_TYPE),
+        RasterExportOptions::new(&options, 17., 2.),
+        None,
+      )
+      .unwrap();
+      let image = actual.direct();
+      assert_eq!(image.bits_per_component, 1);
+      let DirectRasterEncoding::GrayPng { data, .. } = &image.encoding else {
+        panic!("expected one-bit grayscale")
+      };
+      assert_eq!(data.as_ref(), native.idat);
     }
   }
 
@@ -10474,6 +10757,102 @@ mod tests {
     assert_eq!(direct.matte, Some([0.0, 0.0, 0.0]));
     assert!(!direct.interpolate);
     assert!(!direct.soft_mask_interpolate);
+  }
+
+  #[test]
+  fn print_scales_a_masked_dib_on_the_placed_axes_and_keeps_one_bit_coverage() {
+    // The 13-pixel radio button in PowerPoint 16.0.20625 keeps a binary
+    // mask even where reducing to nine columns leaves color under a clear bit.
+    let mut row = [0_u8; 13 * 4];
+    row[5 * 4..9 * 4].fill(255);
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+      .write_image(&row, 13, 1, ColorType::Rgba8.into())
+      .unwrap();
+    for kind in [PdfDocumentKind::Pptx, PdfDocumentKind::Docx] {
+      let mut options = PdfOptions {
+        optimize_for: PdfOptimizeFor::Print,
+        ..Default::default()
+      };
+      options.images.optimization_policy =
+        PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(kind);
+      let image = ImageSet::default()
+        .raster_direct(
+          &png,
+          Some(EMF_MASKED_DIB_CONTENT_TYPE),
+          &options,
+          None,
+          (3.3, 1.),
+          BlipCompressionState::Unspecified,
+        )
+        .unwrap();
+      assert!(image.binary_soft_mask());
+      let direct = image.direct();
+      let DirectRasterEncoding::Sampled { pixels } = &direct.encoding else {
+        panic!("expected a lossless DIB")
+      };
+      assert_eq!((direct.width, direct.height), (9, 1));
+      assert_eq!(direct.matte, None);
+      assert_eq!(direct.alpha().unwrap(), &[0, 0, 0, 0, 255, 255, 0, 0, 0]);
+      assert_eq!(&pixels.rgb[9..12], &[85; 3]);
+    }
+  }
+
+  #[test]
+  fn print_recovers_native_emf_alpha_samples_without_rounding_an_ordinary_png() {
+    // The first channel is the unassociated representation of 101 at alpha
+    // 128. Truncation after PNG decode turns that original 101 into 100.
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+      .write_image(
+        &[201, 94, 56, 128, 0, 0, 0, 0].repeat(100 * 120),
+        200,
+        120,
+        ColorType::Rgba8.into(),
+      )
+      .unwrap();
+    for kind in [PdfDocumentKind::Pptx, PdfDocumentKind::Docx] {
+      let mut options = PdfOptions {
+        optimize_for: PdfOptimizeFor::Print,
+        ..Default::default()
+      };
+      options.images.optimization_policy =
+        PdfImageOptimizationPolicy::MicrosoftOfficeFixedOutput(kind);
+      for (source, r, clear) in [
+        ("image/png", 100, 0),
+        (EMF_ALPHA_BLEND_CONTENT_TYPE, 101, 255),
+      ] {
+        let image = decode_image(
+          &png,
+          Some(source),
+          RasterExportOptions::new(&options, 300., 180.),
+          None,
+        )
+        .unwrap();
+        let direct = image.direct();
+        let DirectRasterEncoding::Sampled { pixels } = &direct.encoding else {
+          panic!("expected solid, lossless color plane")
+        };
+        assert!(
+          pixels
+            .rgb
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .all(|v| *v == [r, 47, 28, clear, clear, clear])
+        );
+        assert!(
+          direct
+            .alpha()
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|v| *v == [128, 0])
+        );
+        assert_eq!(direct.matte, Some([0.; 3]));
+      }
+    }
   }
 
   #[test]

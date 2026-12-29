@@ -1,3 +1,4 @@
+use ooxmlsdk::common::SdkError;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
   Cell, Master, Masters, Page, PageSheet, PageSheetChoice, Pages, RowUnion, RowUnionChoice,
   Section, SectionChoice, Shape, Shapes, StyleSheet,
@@ -54,20 +55,25 @@ pub fn shape_by_id_mut(shapes: &mut Shapes, id: u32) -> Option<&mut Shape> {
 }
 
 /// Append a shape and take its id from `ids`.
-pub fn append_shape(shapes: &mut Shapes, ids: &mut crate::ids::Ids) -> u32 {
-  let id = ids.shape();
+pub fn append_shape(shapes: &mut Shapes, ids: &mut crate::ids::Ids) -> Result<u32, SdkError> {
+  let id = ids.shape()?;
+  push_shape(shapes, id);
+  Ok(id)
+}
+
+fn push_shape(shapes: &mut Shapes, id: u32) {
   shapes.shape.push(Shape {
     id,
     ..Default::default()
   });
-  id
 }
 
 /// Append a child shape and take its id from `ids`. The caller sets `Type`
 /// when the parent is a group.
-pub fn append_child_shape(parent: &mut Shape, ids: &mut crate::ids::Ids) -> u32 {
-  let shapes = parent.shapes.get_or_insert_with(Shapes::default);
-  append_shape(shapes, ids)
+pub fn append_child_shape(parent: &mut Shape, ids: &mut crate::ids::Ids) -> Result<u32, SdkError> {
+  let id = ids.shape()?;
+  push_shape(parent.shapes.get_or_insert_with(Shapes::default), id);
+  Ok(id)
 }
 
 /// Make `shape` an instance of a master. `MasterShape` is unused next to

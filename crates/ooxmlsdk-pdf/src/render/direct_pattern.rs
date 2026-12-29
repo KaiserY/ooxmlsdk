@@ -36,6 +36,14 @@ enum PatternKey {
   },
 }
 
+pub(super) enum MetafileTileOrigin {
+  Page([f32; 2]),
+  Physical(f32),
+  Hatch(f32),
+  Scaled(f32),
+  Display { height: f32, sample_pitch: [f32; 2] },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PatternSampling {
   image_size_px: [u8; 2],
@@ -62,12 +70,12 @@ impl TileGeometry {
     // and a five-significant-digit period in the tiling dictionary.
     // Cover the closed far edge even when the period rounded up. The
     // pattern BBox clips the image at the repeat boundary.
-    let mut tile = Self::physical_wmf([1., 0., 0., -1., x, y], pitch);
+    let mut tile = Self::physical_metafile([1., 0., 0., -1., x, y], pitch);
     tile.image = std::array::from_fn(|i| tile.image[i].max(tile.period[i].next_up()));
     tile
   }
 
-  fn physical_wmf(matrix: [f32; 6], pitch: [f32; 2]) -> Self {
+  fn physical_metafile(matrix: [f32; 6], pitch: [f32; 2]) -> Self {
     let image = pitch.map(|step| step * 8.);
     let period = image.map(ooxmlsdk_layout::units::office_pdf_matrix_number);
     Self {
@@ -211,31 +219,72 @@ impl DirectPatternSet {
   pub(super) fn register_metafile_tile(
     &mut self,
     fill: common::PatternFill,
-    origin: [f32; 2],
+    origin: MetafileTileOrigin,
     pitch: [f32; 2],
-    form_height: Option<f32>,
     images: &mut DirectImageSet,
     refs: &mut RefAllocator,
   ) -> Result<RegisteredTilingPattern> {
     // A normalized PDF form has its own bottom-left pattern origin.
     // Other drawings retain the page's top-down coordinate system.
-    let [x, y] = origin;
     let [sx, sy] = pitch;
-    if !x.is_finite() || !y.is_finite() || pitch.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+    if pitch.iter().any(|v| !v.is_finite() || *v <= 0.0) {
       return Err(PdfError::Writer("invalid metafile tile geometry".into()));
     }
-    let geometry = if let Some(height) = form_height {
-      if self.engine_kind == common::LayoutEngineKind::Docx {
-        TileGeometry::physical_wmf([1., 0., 0., 1., 0., height], pitch)
-      } else {
+    let mut sampling = self.resolved_sampling(fill);
+    let geometry = match origin {
+      MetafileTileOrigin::Hatch(height) => {
+        sampling = PatternSampling {
+          image_size_px: [32; 2],
+          tile_repetitions: 4,
+        };
+        TileGeometry::physical_metafile([1., 0., 0., 1., 0., height], pitch.map(|v| v * 4.))
+      }
+      MetafileTileOrigin::Physical(height) => {
+        TileGeometry::physical_metafile([1., 0., 0., 1., 0., height], pitch)
+      }
+      MetafileTileOrigin::Scaled(height) => {
         TileGeometry::new([8.; 2], [sx, 0., 0., sy, 0., height])
       }
-    } else if self.engine_kind == common::LayoutEngineKind::Pptx {
-      TileGeometry::powerpoint_wmf(origin, pitch)
-    } else {
-      TileGeometry::new([8.; 2], [sx, 0.0, 0.0, -sy, x, y])
+      MetafileTileOrigin::Display {
+        height,
+        sample_pitch,
+      } => {
+        // A display DC converts a monochrome brush to a texture. The
+        // fixed-output filter reduces each axis separately before tiling.
+        let (limit, target) = match self.optimize_for {
+          PdfOptimizeFor::Print => (275., 200.),
+          PdfOptimizeFor::Screen => (150., 96.),
+        };
+        let samples = |pitch: [f32; 2]| {
+          pitch.map(|p| {
+            if p * limit <= 72. {
+              ((8. * p * target / 72.) as u8).clamp(1, 8)
+            } else {
+              8
+            }
+          })
+        };
+        // The picture resource can be shared with a larger tile. Its
+        // placement and repeat period still belong to this particular fill.
+        sampling.image_size_px = samples(sample_pitch);
+        let cell = samples(pitch).map(f32::from);
+        let [x, y]: [f32; 2] = std::array::from_fn(|i| {
+          ooxmlsdk_layout::units::office_pdf_matrix_number(pitch[i] * 8. / cell[i])
+        });
+        TileGeometry::new(cell, [x, 0., 0., y, 0., height])
+      }
+      MetafileTileOrigin::Page([x, y]) => {
+        if !x.is_finite() || !y.is_finite() {
+          return Err(PdfError::Writer("invalid metafile tile origin".into()));
+        }
+        if self.engine_kind == common::LayoutEngineKind::Pptx {
+          TileGeometry::powerpoint_wmf([x, y], pitch)
+        } else {
+          TileGeometry::new([8.; 2], [sx, 0.0, 0.0, -sy, x, y])
+        }
+      }
     };
-    self.register_tile(fill, self.resolved_sampling(fill), geometry, images, refs)
+    self.register_tile(fill, sampling, geometry, images, refs)
   }
 
   fn register_tile(
@@ -400,7 +449,7 @@ impl DirectPatternSet {
     self.register_image_pattern(image, [width, height], matrix, refs)
   }
 
-  fn register_image_pattern(
+  pub(super) fn register_image_pattern(
     &mut self,
     image: RegisteredImage,
     [width, height]: [f32; 2],
@@ -578,10 +627,69 @@ fn pattern_origin(value: f32, tile_size_pt: f32) -> f32 {
   (value / tile_size_pt).floor() * tile_size_pt
 }
 
+// Office preserves the one-bit plane when repeating an 8x8 hatch in
+// a 32x32 tile. PDF viewers downsample indexed and RGB images differently.
+// Write filter-zero scanlines directly for the indexed PNG predictor.
+fn metafile_hatch_image(
+  rows: [u8; 8],
+  foreground: common::Color,
+  background: common::Color,
+) -> Result<PreparedRasterImage> {
+  let mut plane = [[0u8; 5]; 32];
+  for (y, line) in plane.iter_mut().enumerate() {
+    line[1..].fill(rows[y % 8]);
+  }
+  let [fg, bg] = [foreground.a, background.a];
+  let alpha = ([fg, bg] != [255; 2]).then(|| {
+    (0..1024)
+      .map(|i| {
+        if rows[(i / 32) % 8] & (0x80 >> (i % 8)) != 0 {
+          fg
+        } else {
+          bg
+        }
+      })
+      .collect()
+  });
+  let prepared = PreparedRasterImage::new(DirectRasterImage {
+    width: 32,
+    height: 32,
+    color_space: DirectRasterColorSpace::Rgb,
+    bits_per_component: 1,
+    encoding: DirectRasterEncoding::IndexedPng {
+      alpha,
+      data: deflate(plane.as_flattened())?.into(),
+      palette: Arc::new([
+        background.r,
+        background.g,
+        background.b,
+        foreground.r,
+        foreground.g,
+        foreground.b,
+      ]),
+      icc_profile: None,
+    },
+    interpolate: false,
+    soft_mask_interpolate: false,
+    matte: None,
+  });
+  Ok(if matches!([fg, bg], [0, 255] | [255, 0] | [0, 0]) {
+    prepared.with_binary_soft_mask()
+  } else {
+    prepared
+  })
+}
+
 fn pattern_tile_image(
   fill: common::PatternFill,
   sampling: PatternSampling,
 ) -> Result<PreparedRasterImage> {
+  if sampling.image_size_px == [32; 2]
+    && sampling.tile_repetitions == 4
+    && let common::PatternMask::Bitmap8(rows) = fill.mask
+  {
+    return metafile_hatch_image(rows, fill.foreground, fill.background);
+  }
   let [width, height] = sampling.image_size_px.map(u32::from);
   let pixel_count = usize::try_from(width * height)
     .map_err(|_| PdfError::Writer("tiling-pattern sample count overflows usize".to_string()))?;
@@ -589,18 +697,39 @@ fn pattern_tile_image(
   let has_alpha = fill.foreground.a != u8::MAX || fill.background.a != u8::MAX;
   let mut alpha = has_alpha.then(|| Vec::with_capacity(pixel_count));
   let mask_scale = 8 * u32::from(sampling.tile_repetitions);
-  for y in 0..height {
-    for x in 0..width {
-      let column = x.saturating_mul(mask_scale) / width;
-      let row = y.saturating_mul(mask_scale) / height;
-      let color = if fill.is_foreground(column as i32, row as i32) {
+  if matches!(fill.mask, common::PatternMask::Bitmap8(_)) && !has_alpha && (width < 8 || height < 8)
+  {
+    let source = image::RgbaImage::from_fn(8, 8, |x, y| {
+      let c = if fill.is_foreground(x as i32, y as i32) {
         fill.foreground
       } else {
         fill.background
       };
-      rgb.extend_from_slice(&[color.r, color.g, color.b]);
-      if let Some(alpha) = &mut alpha {
-        alpha.push(color.a);
+      image::Rgba([c.r, c.g, c.b, 255])
+    });
+    let tile = ooxmlsdk_render::gdiplus_resample::gdiplus_bilinear_rgb_window(
+      &source,
+      (width, height),
+      [0.; 2],
+      [8. / width as f32, 8. / height as f32],
+    );
+    for c in tile.pixels() {
+      rgb.extend_from_slice(&c.0[..3]);
+    }
+  } else {
+    for y in 0..height {
+      for x in 0..width {
+        let column = x.saturating_mul(mask_scale) / width;
+        let row = y.saturating_mul(mask_scale) / height;
+        let color = if fill.is_foreground(column as i32, row as i32) {
+          fill.foreground
+        } else {
+          fill.background
+        };
+        rgb.extend_from_slice(&[color.r, color.g, color.b]);
+        if let Some(alpha) = &mut alpha {
+          alpha.push(color.a);
+        }
       }
     }
   }

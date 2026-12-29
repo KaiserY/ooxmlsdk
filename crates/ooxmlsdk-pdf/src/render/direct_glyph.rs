@@ -51,10 +51,13 @@ impl DirectOutlinePath {
     use common::wordprocessing_device::source_coordinate;
     // Fixed output records the *cubic* control points in integral printer
     // coordinates. Snapping the TrueType quadratic first changes curvature.
-    let snap = |point: &mut common::Point| {
+    self.map_points(|point| {
       (point.x.0, point.y.0) =
         device.map_device_point(source_coordinate(point.x.0), source_coordinate(point.y.0));
-    };
+    });
+  }
+
+  pub(super) fn map_points(&mut self, snap: impl Fn(&mut common::Point)) {
     for command in &mut self.commands {
       match command {
         common::PathCommand::MoveTo(p) | common::PathCommand::LineTo(p) => snap(p),

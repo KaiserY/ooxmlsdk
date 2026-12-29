@@ -1385,9 +1385,8 @@ fn print_page_drawingml_items(
       let two_cell_printer_markers =
         anchor.kind == super::drawing::DrawingAnchorKind::TwoCell && printer_drawing_grid;
       let picture = drawing.image_for_anchor(anchor);
-      let metafile_blip_effects = !anchor.object.image_effects.is_empty()
-        && picture
-          .is_some_and(|image| emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf));
+      let emf_picture = picture.is_some_and(|image| emfsdk::emf::looks_like_emf(&image.data));
+      let metafile_blip_effects = emf_picture && !anchor.object.image_effects.is_empty();
       // Raster pictures and effect surfaces use both bounded printer
       // endpoints. Changing the image encoding preserves the anchor grid.
       let bounded_picture_markers = uses_picture_markers
@@ -1467,21 +1466,24 @@ fn print_page_drawingml_items(
         continue;
       }
       let mut drawing_rect = page_transform.rect(source_rect);
-      let fractional_png = is_picture
+      let fractional_picture = is_picture
         && layout.raster_dpi != units::CSS_PIXELS_PER_INCH as u32
         && placement.used_bounded_markers
-        && picture.is_some_and(|image| image.content_type.as_deref() == Some("image/png"));
+        && (emf_picture
+          || picture.is_some_and(|image| {
+            image.is_jpeg() || image.content_type.as_deref() == Some("image/png")
+          }));
       if anchor.object.binary_preview.is_some() {
         drawing_rect = binary_preview_bounds(drawing_rect, layout.zoom_scale);
       } else if drawing.binary_anchors
         && binary_chart.is_none()
-        && !fractional_png
+        && !fractional_picture
         && anchor.extent.is_none()
         && anchor.object.scene3d.is_none()
       {
         // OfficeArt shapes snap their spans independently of the scaled
-        // origin. Charts enclose their plot later. Print-quality PNGs
-        // use fractional marker spans for sampling and the PDF matrix.
+        // origin. Charts enclose their plot later. With bounded print markers
+        // JPEG, PNG and EMF use the fractional span for sampling and placement.
         let snap = units::quantize_points_to_office_print_grid;
         drawing_rect.width_pt = snap(drawing_rect.width_pt);
         drawing_rect.height_pt = snap(drawing_rect.height_pt);
@@ -13501,20 +13503,31 @@ fn push_page_drawing_anchor_image_items(
   }) = anchor.object.binary_preview
   {
     let [dx, dy] = offset_emu.map(|emu| units::emu_to_points(i64::from(emu)) * profile.zoom_scale);
-    items.push(PageItem::Rect(RectItem {
-      x_pt: rect.x_pt + dx,
-      y_pt: rect.y_pt + dy,
-      width_pt: rect.width_pt,
-      height_pt: rect.height_pt,
-      fill_color: Some(if profile.black_and_white {
-        RgbColor::default()
-      } else {
-        color
-      }),
-      fill_opacity: opacity,
-      stroke: None,
-      stroke_opacity: 1.0,
-    }));
+    // Excel cuts the control face out of the worksheet clip before filling
+    // its shadow. The raster preview can have translucent edge pixels.
+    let mut clip = common::drawingml_geometry::rectangle_path_commands(profile.clip);
+    clip.extend(rectangular_path_commands(rect));
+    items.push(PageItem::Group {
+      mask: None,
+      clip: Some(common::GroupClip::EvenOddPath(clip.into())),
+      transform: None,
+      blend_mode: common::BlendMode::Normal,
+      opacity: 1.0,
+      items: vec![PageItem::Rect(RectItem {
+        x_pt: rect.x_pt + dx,
+        y_pt: rect.y_pt + dy,
+        width_pt: rect.width_pt,
+        height_pt: rect.height_pt,
+        fill_color: Some(if profile.black_and_white {
+          RgbColor::default()
+        } else {
+          color
+        }),
+        fill_opacity: opacity,
+        stroke: None,
+        stroke_opacity: 1.0,
+      })],
+    });
   }
   let item_start = items.len();
   let transform = drawing_object_path_transform(rect, &anchor.object);
@@ -14208,7 +14221,7 @@ fn shaded_metafile_face(
     // The printer records the visible face window. Its horizontal source
     // edges are snapped to the metafile's device frame and projected between
     // the first and last source sample centers.
-    let reference_pitch = emfsdk::render::metafile_image_bounds(&image.data).map(|bounds| {
+    let reference_pitch = emfsdk_render::metafile_image_bounds(&image.data).map(|bounds| {
       let reference = f64::from(bounds.pixels[2].saturating_sub(1).max(1));
       f64::from(samples.width().saturating_sub(1).max(1)) / reference
     });
@@ -14633,16 +14646,12 @@ fn outset_rect(rect: CellRect, outset_pt: f32) -> CellRect {
 }
 
 fn rectangular_path_commands(rect: CellRect) -> Vec<common::PathCommand> {
-  vec![
-    common::PathCommand::MoveTo(common_point(rect.x_pt, rect.y_pt)),
-    common::PathCommand::LineTo(common_point(rect.x_pt + rect.width_pt, rect.y_pt)),
-    common::PathCommand::LineTo(common_point(
-      rect.x_pt + rect.width_pt,
-      rect.y_pt + rect.height_pt,
-    )),
-    common::PathCommand::LineTo(common_point(rect.x_pt, rect.y_pt + rect.height_pt)),
-    common::PathCommand::Close,
-  ]
+  common::drawingml_geometry::rectangle_path_commands(common_rect(
+    rect.x_pt,
+    rect.y_pt,
+    rect.width_pt,
+    rect.height_pt,
+  ))
 }
 
 fn excel_vml_picture_fixed_output_rect(

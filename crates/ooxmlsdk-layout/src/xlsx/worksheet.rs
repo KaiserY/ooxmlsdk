@@ -6434,7 +6434,9 @@ fn device_font_vertical_metrics(
   let os2 = face.os2().ok()?;
   let (ascent_px, descent_px) = face
     .table_data(Tag::new(b"VDMX"))
-    .and_then(|table| emfsdk::font::vdmx_vertical_device_metrics(table.as_bytes(), ppem, char_set))
+    .and_then(|table| {
+      emfsdk_render::font::vdmx_vertical_device_metrics(table.as_bytes(), ppem, char_set)
+    })
     .map_or_else(
       || {
         // Without VDMX, GDI rounds the Windows ascent and descent separately.

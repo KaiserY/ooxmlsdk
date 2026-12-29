@@ -113,7 +113,7 @@ fn paint_label(
   [x, baseline]: [u32; 2],
   text: String,
   mut style: TextStyle,
-  painter: &mut emfsdk::render::GdiTextRasterizer,
+  painter: &mut emfsdk_render::GdiTextRasterizer,
   metrics: &mut TextMetrics,
 ) -> Option<()> {
   let dot = XLSX_GRID_DOT_PT;
@@ -216,7 +216,7 @@ pub(super) fn snapshot(
     Some((sheet, range))
   });
   let (style, baseline) = label_style(import.styles.output_ui_language());
-  let mut painter = emfsdk::render::GdiTextRasterizer::new(
+  let mut painter = emfsdk_render::GdiTextRasterizer::new(
     style.font_family.as_deref()?,
     (style.font_size_pt / dot).round() as u16,
     1200,

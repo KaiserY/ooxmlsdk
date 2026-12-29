@@ -14,6 +14,7 @@ readme = "README.md"
 
 [dependencies]
 emfsdk = { workspace = true }
+emfsdk-render = { workspace = true }
 flate2 = { workspace = true }
 icu_properties = { workspace = true }
 image = { workspace = true }

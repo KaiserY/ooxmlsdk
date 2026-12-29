@@ -374,6 +374,10 @@ pub trait FontStyleRef {
   fn wordprocessingml_symbol_fallback(&self) -> bool {
     false
   }
+  /// Use the glyph links of a recorded GDI text run.
+  fn metafile_gdi_cells(&self) -> bool {
+    false
+  }
   fn wordprocessing_nominal_control_metrics(&self) -> bool {
     false
   }
@@ -688,6 +692,9 @@ impl<T: FontStyleRef + ?Sized> FontStyleRef for Box<T> {
   }
   fn wordprocessingml_symbol_fallback(&self) -> bool {
     (**self).wordprocessingml_symbol_fallback()
+  }
+  fn metafile_gdi_cells(&self) -> bool {
+    (**self).metafile_gdi_cells()
   }
   fn wordprocessing_nominal_control_metrics(&self) -> bool {
     (**self).wordprocessing_nominal_control_metrics()
@@ -3938,6 +3945,9 @@ impl FontResolver {
       options.preserve_default_ignorables = !segment_text.is_empty()
         && ((style.wordprocessing_nominal_control_metrics()
           && segment_text.chars().all(|ch| ch == '\u{202c}'))
+          // ExtTextOut supplies a cell even for the WinAnsi soft hyphen.
+          // Its outline remains visible inside an ordinary Latin run.
+          || (style.metafile_gdi_cells() && segment_text.contains('\u{00ad}'))
           || ((worksheet_hyphens || style.wordprocessingml_literal_soft_hyphen())
             && segment_text.chars().all(|ch| ch == '\u{00ad}')));
       options.small_caps = script_run.small_caps;
@@ -4349,8 +4359,18 @@ fn font_request_for_slot<'a>(
   // contextual substitutions when character pitch is nonzero. The source
   // typography property and the effective shaping switches are separate.
   let latin = matches!(script, Some(TextScript::Latin | TextScript::Common));
-  let suppress_ligatures =
-    style.wordprocessingml_font_slots() && style.character_spacing_pt() != 0.0 && latin;
+  let gdi_cells = latin && style.metafile_gdi_cells();
+  if gdi_cells {
+    // A recorded Latin TextOut assigns one authored Dx to each character.
+    // Cambria's ccmp can split precomposed letters into a base and mark,
+    // which would also bypass the fixed-output character spacing array.
+    features.push(FeatureValue {
+      tag: Cow::Borrowed("ccmp"),
+      value: 0,
+    });
+  }
+  let suppress_ligatures = gdi_cells
+    || style.wordprocessingml_font_slots() && style.character_spacing_pt() != 0.0 && latin;
   // PowerPoint's default Latin shaping leaves optional ligatures separate.
   // Font features explicitly requested by the author still take precedence.
   let powerpoint_latin =
@@ -5185,7 +5205,8 @@ fn build_style_font_registry_for_slot(
         );
       }
     }
-    if style.wordprocessingml_symbol_fallback() && script.is_some() {
+    let symbols = SymbolLinks::for_style(style, script);
+    if symbols == SymbolLinks::Word {
       // Word links missing parenthesized digits and digits with a full stop
       // to SimSun, in ordinary text as well as generated numbering. Native
       // font-slot and complete 1..20 controls retain covered Noto/Segoe/SimSun
@@ -5217,13 +5238,22 @@ fn build_style_font_registry_for_slot(
           ..Default::default()
         },
       );
+    }
+    if symbols != SymbolLinks::Default {
       // Across the Mathematical Operators, Supplemental Mathematical Operators
       // and both Miscellaneous Mathematical Symbols blocks, Word keeps a
       // covered authored face and links missing operators to Cambria Math.
+      let mut unicode_ranges = vec![0x2200..0x2300, 0x27c0..0x27f0, 0x2980..0x2b00];
+      if symbols == SymbolLinks::Metafile {
+        // GDI also tries Cambria Math for Miscellaneous Technical and
+        // Geometric Shapes. Preserve covered primary faces, including
+        // symbol fonts. Missing glyphs can still reach Segoe UI Symbol.
+        unicode_ranges.extend([0x2300..0x2400, 0x25a0..0x2600]);
+      }
       registry.book.fallback_chains.insert(
         0,
         FontFallbackChain {
-          unicode_ranges: vec![0x2200..0x2300, 0x27c0..0x27f0, 0x2980..0x2b00],
+          unicode_ranges,
           script: Some(TextScript::Common),
           families: vec![Cow::Borrowed("Cambria Math")],
           ..Default::default()
@@ -5445,6 +5475,27 @@ fn font_face_data_from_registry_binary(
   })
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SymbolLinks {
+  Default,
+  Word,
+  Metafile,
+}
+
+impl SymbolLinks {
+  fn for_style(style: &(impl FontStyleRef + ?Sized), script: Option<TextScript>) -> Self {
+    if script.is_none() {
+      Self::Default
+    } else if style.metafile_gdi_cells() {
+      Self::Metafile
+    } else if style.wordprocessingml_symbol_fallback() {
+      Self::Word
+    } else {
+      Self::Default
+    }
+  }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct FontFaceKey {
   embedded_fonts: Option<Arc<EmbeddedFontSet>>,
@@ -5453,7 +5504,7 @@ struct FontFaceKey {
   wordprocessingml_unlisted_unicode_family: bool,
   office_han_kana_fallback: bool,
   office_cjk_glyph_fallback: bool,
-  wordprocessingml_symbol_fallback: bool,
+  symbols: SymbolLinks,
   fallback_family: Option<String>,
   family_class: Option<FontFamilyClass>,
   charset: Option<FontCharset>,
@@ -5492,8 +5543,7 @@ impl FontFaceKey {
       .is_some(),
       office_han_kana_fallback: office_han_kana_fallback(style, script),
       office_cjk_glyph_fallback: office_cjk_glyph_fallback(style, script),
-      wordprocessingml_symbol_fallback: style.wordprocessingml_symbol_fallback()
-        && script.is_some(),
+      symbols: SymbolLinks::for_style(style, script),
       fallback_family: script_fallback_font_family_for_slot(
         style,
         script,
@@ -5546,8 +5596,7 @@ impl FontFaceKey {
           .is_some()
       && self.office_han_kana_fallback == office_han_kana_fallback(style, script)
       && self.office_cjk_glyph_fallback == office_cjk_glyph_fallback(style, script)
-      && self.wordprocessingml_symbol_fallback
-        == (style.wordprocessingml_symbol_fallback() && script.is_some())
+      && self.symbols == SymbolLinks::for_style(style, script)
       && self.fallback_family.as_deref()
         == script_fallback_font_family_for_slot(style, script, wordprocessingml_font_slot)
       && self.family_class

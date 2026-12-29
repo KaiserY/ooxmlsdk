@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["KaiserY"]
@@ -26,13 +26,14 @@ categories = ["parser-implementations"]
 readme = "README.md"
 
 [workspace.dependencies]
-ooxmlsdk = { version = "0.17.0", path = "crates/ooxmlsdk", default-features = false }
-ooxmlsdk-derive = { version = "0.17.0", path = "crates/ooxmlsdk-derive" }
+ooxmlsdk = { version = "0.18.0", path = "crates/ooxmlsdk", default-features = false }
+ooxmlsdk-derive = { version = "0.18.0", path = "crates/ooxmlsdk-derive" }
 ooxmlsdk-fonts = { version = "0.1.0", path = "crates/ooxmlsdk-fonts" }
 ooxmlsdk-formula = { version = "0.1.0", path = "crates/ooxmlsdk-formula" }
 ooxmlsdk-layout = { version = "0.1.0", path = "crates/ooxmlsdk-layout" }
 ooxmlsdk-render = { version = "0.1.0", path = "crates/ooxmlsdk-render" }
-emfsdk = { version = "0.3.0", path = "../emfsdk/crates/emfsdk", features = ["render"] }
+emfsdk = { version = "0.5.0", path = "../emfsdk/crates/emfsdk" }
+emfsdk-render = { version = "0.5.0", path = "../emfsdk/crates/emfsdk-render" }
 eotrs = "0.1.0"
 olecfsdk = { version = "0.1.0", path = "../olecfsdk/crates/olecfsdk" }
 base64 = "0.23.1"

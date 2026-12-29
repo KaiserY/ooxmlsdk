@@ -6,7 +6,7 @@ use pdf_writer::types::{LineCapStyle, LineJoinStyle, TextRenderingMode};
 use pdf_writer::{Content, Finish, Name, Settings, Str, TextStr};
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
-use usvg::tiny_skia_path::{Path as TinyPath, PathSegment, Transform};
+use usvg::tiny_skia_path::{Path as TinyPath, PathSegment, Point as TinyPoint, Transform};
 
 use super::direct::{PageResources, RefAllocator};
 use super::direct_font::DirectFontSet;
@@ -1272,22 +1272,34 @@ fn office_math_text_marker(id: &str) -> Option<OfficeMathTextMarker> {
 }
 
 pub(super) fn append_tiny_path(content: &mut Content, path: &TinyPath) -> Result<()> {
+  append_mapped_path(content, path, std::convert::identity)
+}
+
+pub(super) fn append_mapped_path(
+  content: &mut Content,
+  path: &TinyPath,
+  map: impl Fn(TinyPoint) -> TinyPoint,
+) -> Result<()> {
   let mut current = None::<(f32, f32)>;
   let mut subpath_start = None::<(f32, f32)>;
   for segment in path.segments() {
     match segment {
       PathSegment::MoveTo(point) => {
+        let point = map(point);
         validate_point(point.x, point.y)?;
         content.move_to(point.x, point.y);
         current = Some((point.x, point.y));
         subpath_start = current;
       }
       PathSegment::LineTo(point) => {
+        let point = map(point);
         validate_point(point.x, point.y)?;
         content.line_to(point.x, point.y);
         current = Some((point.x, point.y));
       }
       PathSegment::QuadTo(control, end) => {
+        let control = map(control);
+        let end = map(end);
         validate_point(control.x, control.y)?;
         validate_point(end.x, end.y)?;
         let (x0, y0) = current.ok_or_else(|| {
@@ -1304,6 +1316,9 @@ pub(super) fn append_tiny_path(content: &mut Content, path: &TinyPath) -> Result
         current = Some((end.x, end.y));
       }
       PathSegment::CubicTo(control1, control2, end) => {
+        let control1 = map(control1);
+        let control2 = map(control2);
+        let end = map(end);
         validate_point(control1.x, control1.y)?;
         validate_point(control2.x, control2.y)?;
         validate_point(end.x, end.y)?;

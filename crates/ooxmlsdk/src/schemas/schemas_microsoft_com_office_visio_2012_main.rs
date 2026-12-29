@@ -230,6 +230,9 @@ pub struct Cell {
   /// _
   #[sdk(child(qname = "visio:RefBy"))]
   pub ref_by: Vec<RefBy>,
+  /// Application-specific XML stored in an extendable ShapeSheet cell.
+  #[sdk(child(qname = "visio:SolutionXML"))]
+  pub solution_xml: Option<std::boxed::Box<SolutionXml>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]

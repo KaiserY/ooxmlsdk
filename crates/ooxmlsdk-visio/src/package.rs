@@ -55,6 +55,8 @@ pub(crate) fn add_page_with(
   height: &str,
   mut contents: PageContents,
 ) -> Result<u32, SdkError> {
+  let mut next = ids.clone();
+  let page_id = next.page()?;
   let document = package.visio_document_part()?;
   let pages_part =
     match document.child_part_by_relationship_type::<_, VisioPagesPart>(package, PAGES) {
@@ -65,7 +67,6 @@ pub(crate) fn add_page_with(
   ensure_namespaces(&mut pages.xmlns, &[XmlKnownNamespace::R])?;
   let page_part = pages_part.add_new_part_auto_id::<_, VisioPagePart>(package)?;
   let rel_id = pages_part.get_id_of_part(package, &page_part)?.to_string();
-  let page_id = ids.page();
   pages.page.push(Page {
     id: page_id,
     name: name.map(str::to_string),
@@ -78,6 +79,7 @@ pub(crate) fn add_page_with(
   pages_part.set_data(package, pages.to_xml()?.into_bytes())?;
   ensure_namespaces(&mut contents.xmlns, &[XmlKnownNamespace::R])?;
   page_part.set_data(package, contents.to_xml()?.into_bytes())?;
+  *ids = next;
   Ok(page_id)
 }
 
@@ -98,6 +100,8 @@ pub fn add_master(
   width: &str,
   height: &str,
 ) -> Result<u32, SdkError> {
+  let mut next = ids.clone();
+  let master_id = next.master()?;
   let document = package.visio_document_part()?;
   let masters_part =
     match document.child_part_by_relationship_type::<_, VisioMastersPart>(package, MASTERS) {
@@ -110,7 +114,6 @@ pub fn add_master(
   let rel_id = masters_part
     .get_id_of_part(package, &master_part)?
     .to_string();
-  let master_id = ids.master();
   masters.master.push(Master {
     id: master_id,
     name: name.map(str::to_string),
@@ -124,6 +127,7 @@ pub fn add_master(
   let mut contents = MasterContents::default();
   ensure_namespaces(&mut contents.xmlns, &[XmlKnownNamespace::R])?;
   master_part.set_data(package, contents.to_xml()?.into_bytes())?;
+  *ids = next;
   Ok(master_id)
 }
 
@@ -199,8 +203,8 @@ pub struct ImageBytes<'a> {
   pub compression_level: Option<f64>,
 }
 
-/// Store image bytes on the page and point the shape's `ForeignData` at that
-/// part. Other shape children stay in place.
+/// Store image bytes on the page, set the shape type to `Foreign`, and point
+/// its `ForeignData` at the image. Position and size remain caller-controlled.
 pub fn attach_image(
   shape: &mut Shape,
   page_part: &VisioPagePart,
@@ -210,6 +214,7 @@ pub fn attach_image(
   let image_part = page_part.add_image_part(package, image.content_type.to_string())?;
   image_part.set_data(package, image.bytes.to_vec())?;
   let rel_id = page_part.get_id_of_part(package, &image_part)?.to_string();
+  shape.r#type = Some("Foreign".to_string());
   let foreign = ShapeChoice::ForeignData(Box::new(ForeignData {
     foreign_type: image.foreign_type.to_string(),
     object_type: image.object_type,

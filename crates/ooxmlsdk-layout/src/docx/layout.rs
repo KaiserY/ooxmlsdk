@@ -55184,25 +55184,28 @@ fn rasterize_wordprocessing_shape_metafile_story_paint(
     {
       continue;
     }
-    let Ok(Some(decoded)) = emfsdk::render::decode_wmf_as_gdi_raster_with_options(
+    let Ok(Some(decoded)) = emfsdk_render::render_wmf_gdi(
       &image.data,
-      emfsdk::render::RenderOptions {
+      emfsdk_render::RenderOptions {
         target_width_px: Some(image_width),
         target_height_px: Some(image_height),
         transparent_background: true,
-        font_smoothing_contrast: Some(1200),
-        ..emfsdk::render::RenderOptions::default()
+        device: emfsdk_render::PlaybackDevice {
+          font_smoothing_contrast: Some(1200),
+          ..Default::default()
+        },
+        ..emfsdk_render::RenderOptions::default()
       },
     ) else {
       continue;
     };
-    let Ok(preview) = image::load_from_memory(&decoded.data) else {
+    let Ok(preview) = decoded.into_image() else {
       continue;
     };
     let mut surface = image::RgbaImage::new(width, height);
     image::imageops::overlay(
       &mut surface,
-      &preview.to_rgba8(),
+      &preview.into_rgba8(),
       ((f64::from(image.x_pt) * grid).round() - left_dot) as i64,
       ((f64::from(image.y_pt) * grid).round() - top_dot) as i64,
     );

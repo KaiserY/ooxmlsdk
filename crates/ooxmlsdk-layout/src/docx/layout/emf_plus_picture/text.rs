@@ -195,8 +195,12 @@ impl DeviceContext {
             Some("image/x-emf"),
             true,
             emf_wmf::RenderOptions {
-              word_emf_logical_font_metrics: true,
-              emf_text_advance_quantization: emf_wmf::EmfTextAdvanceQuantization::CumulativeOrigins,
+              office: emfsdk_render::OfficePlayback {
+                word_logical_font_metrics: true,
+                emf_text_advance_quantization:
+                  emf_wmf::EmfTextAdvanceQuantization::CumulativeOrigins,
+                ..Default::default()
+              },
               ..Default::default()
             },
           )

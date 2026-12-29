@@ -228,24 +228,7 @@ pub(super) fn rasterize(
     }
   }
 
-  let image = PreparedRasterImage::new(DirectRasterImage {
-    width,
-    height,
-    color_space: DirectRasterColorSpace::Rgb,
-    bits_per_component: 8,
-    encoding: DirectRasterEncoding::Sampled {
-      pixels: Arc::new(PdfRasterPixels {
-        width,
-        height,
-        rgb,
-        alpha,
-        icc_profile: None,
-      }),
-    },
-    interpolate: false,
-    soft_mask_interpolate: false,
-    matte: None,
-  });
+  let image = raster_image(width, height, rgb, alpha);
   Ok(RasterGradient {
     image,
     matrix,
@@ -619,6 +602,46 @@ struct RasterPoint {
 struct RasterColor {
   rgb: [u8; 3],
   alpha: u8,
+}
+
+fn raster_image(
+  width: u32,
+  height: u32,
+  rgb: Vec<u8>,
+  alpha: Option<Vec<u8>>,
+) -> PreparedRasterImage {
+  PreparedRasterImage::new(DirectRasterImage {
+    width,
+    height,
+    color_space: DirectRasterColorSpace::Rgb,
+    bits_per_component: 8,
+    encoding: DirectRasterEncoding::Sampled {
+      pixels: Arc::new(PdfRasterPixels {
+        width,
+        height,
+        rgb,
+        alpha,
+        icc_profile: None,
+      }),
+    },
+    interpolate: false,
+    soft_mask_interpolate: false,
+    matte: None,
+  })
+}
+
+pub(super) fn metafile_tile(tile: &emfsdk_render::MetafileGradientTile) -> PreparedRasterImage {
+  let [width, height] = tile.size();
+  let len = width as usize * height as usize;
+  let mut rgb = Vec::with_capacity(len * 3);
+  let mut alpha = (!tile.is_opaque()).then(|| Vec::with_capacity(len));
+  for [r, g, b, a] in tile.pixels() {
+    rgb.extend_from_slice(&[r, g, b]);
+    if let Some(mask) = &mut alpha {
+      mask.push(a);
+    }
+  }
+  raster_image(width, height, rgb, alpha)
 }
 
 #[cfg(test)]

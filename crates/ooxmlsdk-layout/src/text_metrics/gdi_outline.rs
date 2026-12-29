@@ -49,7 +49,7 @@ struct Contours {
   ends: Vec<usize>,
 }
 
-fn grid_fitted(scaler: &emfsdk::render::GdiOutlineScaler, glyph: u32) -> Option<Contours> {
+fn grid_fitted(scaler: &emfsdk_render::GdiOutlineScaler, glyph: u32) -> Option<Contours> {
   let points = scaler.glyph_points(glyph)?;
   if points.len() > MAX_POINTS {
     return None;
@@ -72,7 +72,7 @@ fn grid_fitted(scaler: &emfsdk::render::GdiOutlineScaler, glyph: u32) -> Option<
 }
 
 pub(super) fn hinted_outline(
-  scaler: &emfsdk::render::GdiOutlineScaler,
+  scaler: &emfsdk_render::GdiOutlineScaler,
   glyph: u32,
 ) -> Option<BezPath> {
   let contours = grid_fitted(scaler, glyph)?;
@@ -88,7 +88,7 @@ pub(super) fn bold_ppem(em: u16) -> u16 {
 pub(super) fn synthetic_bold(
   font: &FontRef<'_>,
   glyph: GlyphId,
-  hinted: Option<&emfsdk::render::GdiOutlineScaler>,
+  hinted: Option<&emfsdk_render::GdiOutlineScaler>,
 ) -> Option<BezPath> {
   if font.fvar().is_ok() {
     return None;

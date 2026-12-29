@@ -5,7 +5,8 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::Shapes;
 use crate::package::read_root;
 use crate::sheet::is_deleted;
 
-/// Separate counters for pages, masters, and shapes. Each sequence starts at 1.
+/// Separate counters for pages, masters, and shapes. Each sequence starts at 1
+/// and reports exhaustion before the `u32::MAX` deletion marker.
 #[derive(Clone, Debug)]
 pub struct Ids {
   next_page: u32,
@@ -32,8 +33,7 @@ impl Ids {
   /// Master shortcuts share the master ids.
   ///
   /// Shape ids are read from page and master contents, grouped shapes included.
-  /// Shapes with `Del="1"` are not counted. A counted id of `u32::MAX` is an
-  /// error.
+  /// A deleted shape still occupies its ID, except for the `u32::MAX` marker.
   pub fn from_package(package: &VisioPackage) -> Result<Self, SdkError> {
     let mut ids = Self::new();
     let document = package.visio_document_part()?;
@@ -63,27 +63,21 @@ impl Ids {
     Ok(ids)
   }
 
-  pub fn page(&mut self) -> u32 {
-    let id = self.next_page;
-    self.next_page += 1;
-    id
+  pub fn page(&mut self) -> Result<u32, SdkError> {
+    take_id(&mut self.next_page)
   }
 
-  pub fn master(&mut self) -> u32 {
-    let id = self.next_master;
-    self.next_master += 1;
-    id
+  pub fn master(&mut self) -> Result<u32, SdkError> {
+    take_id(&mut self.next_master)
   }
 
-  pub fn shape(&mut self) -> u32 {
-    let id = self.next_shape;
-    self.next_shape += 1;
-    id
+  pub fn shape(&mut self) -> Result<u32, SdkError> {
+    take_id(&mut self.next_shape)
   }
 
   fn count_shapes(&mut self, shapes: Option<&Shapes>) -> Result<(), SdkError> {
     for shape in shapes.into_iter().flat_map(|shapes| &shapes.shape) {
-      if !is_deleted(shape.del) {
+      if shape.id != u32::MAX || !is_deleted(shape.del) {
         self.next_shape = self.next_shape.max(after(shape.id)?);
       }
       self.count_shapes(shape.shapes.as_ref())?;
@@ -92,8 +86,13 @@ impl Ids {
   }
 }
 
-/// The id after a stored one.
+fn take_id(next: &mut u32) -> Result<u32, SdkError> {
+  let id = *next;
+  *next = after(id)?;
+  Ok(id)
+}
+
 fn after(id: u32) -> Result<u32, SdkError> {
   id.checked_add(1)
-    .ok_or_else(|| SdkError::CommonError("no id follows u32::MAX".to_string()))
+    .ok_or_else(|| SdkError::CommonError("Visio ID range exhausted".to_string()))
 }

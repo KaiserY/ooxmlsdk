@@ -523,10 +523,9 @@ impl DeviceFace {
     if let Some(metrics) = self.metrics.get(&ppem) {
       return Some(*metrics);
     }
-    let hinted = self
-      .vdmx
-      .as_deref()
-      .and_then(|table| emfsdk::font::vdmx_vertical_device_metrics(table, ppem, self.charset));
+    let hinted = self.vdmx.as_deref().and_then(|table| {
+      emfsdk_render::font::vdmx_vertical_device_metrics(table, ppem, self.charset)
+    });
     let scaled = |value| rounded_ratio(value * i64::from(ppem), self.units_per_em);
     let (ascent, mut descent) = hinted.map_or_else(
       || (scaled(self.ascent), scaled(self.descent)),

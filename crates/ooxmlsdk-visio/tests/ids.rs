@@ -11,7 +11,7 @@ fn contents(root: &str, shapes: &str) -> Vec<u8> {
 }
 
 #[test]
-fn from_package_continues_after_stored_ids() {
+fn from_package_continues_after_stored_ids() -> Result<(), SdkError> {
   let mut ids = Ids::new();
   let mut package = minimal_drawing(&mut ids, "8.5", "11").unwrap();
   add_master(&mut package, &mut ids, None, "4", "3").unwrap();
@@ -45,8 +45,8 @@ fn from_package_continues_after_stored_ids() {
     )
     .unwrap();
 
-  let mut next = Ids::from_package(&package).unwrap();
-  assert_eq!((next.page(), next.master(), next.shape()), (8, 15, 36));
+  let mut next = Ids::from_package(&package)?;
+  assert_eq!((next.page()?, next.master()?, next.shape()?), (8, 15, 36));
   assert!(!page.is_root_element_loaded(&package));
   assert!(!master.is_root_element_loaded(&package));
 
@@ -59,7 +59,7 @@ fn from_package_continues_after_stored_ids() {
       ),
     )
     .unwrap();
-  assert_eq!(Ids::from_package(&package).unwrap().shape(), 51);
+  assert_eq!(Ids::from_package(&package)?.shape()?, 51);
 
   master
     .set_data(
@@ -71,12 +71,14 @@ fn from_package_continues_after_stored_ids() {
     Ids::from_package(&package),
     Err(SdkError::CommonError(_))
   ));
+  Ok(())
 }
 
 #[test]
-fn from_package_starts_at_one_without_pages_or_masters() {
+fn from_package_starts_at_one_without_pages_or_masters() -> Result<(), SdkError> {
   let mut package = VisioDocument::create(VisioDocumentType::Drawing);
   package.add_visio_document_part().unwrap();
-  let mut ids = Ids::from_package(&package).unwrap();
-  assert_eq!((ids.page(), ids.master(), ids.shape()), (1, 1, 1));
+  let mut ids = Ids::from_package(&package)?;
+  assert_eq!((ids.page()?, ids.master()?, ids.shape()?), (1, 1, 1));
+  Ok(())
 }

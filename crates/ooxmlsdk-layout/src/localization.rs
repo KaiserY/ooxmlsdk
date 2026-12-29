@@ -439,11 +439,17 @@ pub fn office_powerpoint_blocked_linked_image_resource(
   office_missing_linked_image_resource(ui_language)
 }
 
-pub(crate) fn drawingml_missing_picture_message(
+#[doc(hidden)]
+pub fn drawingml_missing_picture_message(
   ui_language: Option<&str>,
   missing_part_id: Option<&str>,
 ) -> (Cow<'static, str>, &'static str) {
-  if resolve_resource_locale(ui_language).is_simplified_chinese() {
+  let locale = resolve_resource_locale(ui_language);
+  if locale == OfficeResourceLocale::TraditionalChinese && missing_part_id.is_none() {
+    // The 1028 UI resource uses the same SimSun outlines as 2052.
+    return (Cow::Borrowed("無法顯示圖片。"), "SimSun");
+  }
+  if locale.is_simplified_chinese() {
     let text = missing_part_id.map_or(Cow::Borrowed("无法显示该图片。"), |id| {
       Cow::Owned(format!("文件中找不到关系 ID 为 {id} 的图像部件。"))
     });

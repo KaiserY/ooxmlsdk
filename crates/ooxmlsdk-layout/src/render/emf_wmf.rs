@@ -1,4 +1,4 @@
-pub use emfsdk::render::{
+pub use emfsdk_render::{
   DecodedMetafile, EmfTextAdvanceQuantization, MetafileBitmapLayer, MetafileBitmapPicture,
   MetafileImageBounds, MetafilePhysicalSize, MetafileSolidRect, MetafileVectorDraw,
   MetafileVectorDrawing, MetafileVectorFill, MetafileVectorFillRule, MetafileVectorLineCap,
@@ -24,8 +24,8 @@ pub struct MetafileTextRun {
   pub advances: Option<Vec<f32>>,
 }
 
-impl From<emfsdk::render::MetafileTextRun> for MetafileTextRun {
-  fn from(run: emfsdk::render::MetafileTextRun) -> Self {
+impl From<emfsdk_render::MetafileTextRun> for MetafileTextRun {
+  fn from(run: emfsdk_render::MetafileTextRun) -> Self {
     Self {
       text: metafile_semantic_text(run.text, run.font_family.as_deref()),
       x: run.x,
@@ -62,7 +62,7 @@ pub fn decode_metafile_as_raster(
   data: &[u8],
   content_type: Option<&str>,
 ) -> Result<Option<DecodedMetafile>, String> {
-  emfsdk::render::decode_metafile_as_raster(data, content_type).map_err(|err| err.to_string())
+  emfsdk_render::decode_metafile_as_raster(data, content_type).map_err(|err| err.to_string())
 }
 
 pub fn decode_metafile_as_raster_with_options(
@@ -70,7 +70,7 @@ pub fn decode_metafile_as_raster_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Result<Option<DecodedMetafile>, String> {
-  emfsdk::render::decode_metafile_as_raster_with_options(data, content_type, options)
+  emfsdk_render::decode_metafile_as_raster_with_options(data, content_type, options)
     .map_err(|err| err.to_string())
 }
 
@@ -78,7 +78,7 @@ pub fn extract_metafile_vector_scene(
   data: &[u8],
   content_type: Option<&str>,
 ) -> Result<Option<MetafileVectorScene>, String> {
-  emfsdk::render::extract_metafile_vector_scene(data, content_type).map_err(|err| err.to_string())
+  emfsdk_render::extract_metafile_vector_scene(data, content_type).map_err(|err| err.to_string())
 }
 
 pub fn extract_metafile_vector_scene_with_options(
@@ -86,7 +86,7 @@ pub fn extract_metafile_vector_scene_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Result<Option<MetafileVectorScene>, String> {
-  emfsdk::render::extract_metafile_vector_scene_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_vector_scene_with_options(data, content_type, options)
     .map_err(|err| err.to_string())
 }
 
@@ -95,7 +95,7 @@ pub fn extract_metafile_vector_drawing_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Result<Option<MetafileVectorDrawing>, String> {
-  emfsdk::render::extract_metafile_vector_drawing_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_vector_drawing_with_options(data, content_type, options)
     .map_err(|err| err.to_string())
 }
 
@@ -104,7 +104,7 @@ pub fn extract_metafile_vector_prefix_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Result<Option<MetafileVectorPrefix>, String> {
-  emfsdk::render::extract_metafile_vector_prefix_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_vector_prefix_with_options(data, content_type, options)
     .map_err(|err| err.to_string())
 }
 
@@ -112,7 +112,7 @@ pub fn metafile_physical_size(
   data: &[u8],
   content_type: Option<&str>,
 ) -> Option<MetafilePhysicalSize> {
-  emfsdk::render::metafile_physical_size(data, content_type)
+  emfsdk_render::metafile_physical_size(data, content_type)
 }
 
 /// Detect the classic extended text records used by Office picture playback.
@@ -141,11 +141,11 @@ pub(crate) fn classic_emf_has_text(file: emfsdk::emf::EmfMetafileRef<'_>) -> boo
 }
 
 pub fn metafile_text_frame_size(data: &[u8], content_type: Option<&str>) -> Option<[u32; 2]> {
-  emfsdk::render::metafile_text_frame_size(data, content_type)
+  emfsdk_render::metafile_text_frame_size(data, content_type)
 }
 
 pub fn metafile_image_bounds(data: &[u8]) -> Option<MetafileImageBounds> {
-  emfsdk::render::metafile_image_bounds(data)
+  emfsdk_render::metafile_image_bounds(data)
 }
 
 pub fn extract_metafile_text_runs(
@@ -167,7 +167,7 @@ pub fn extract_metafile_text_runs_with_options(
   include_raster_backdrop: bool,
   options: RenderOptions,
 ) -> Vec<MetafileTextRun> {
-  emfsdk::render::extract_metafile_text_runs_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_text_runs_with_options(data, content_type, options)
     .into_iter()
     // [MS-EMF] defines ternary ROPs as bitwise combinations of source,
     // pattern, and the existing destination. LibreOffice's MtfTools uses the
@@ -190,22 +190,25 @@ pub fn extract_metafile_text_runs_with_options(
 /// when it is flattened; an ordinary EMF whose text follows `AlphaBlend` is
 /// the counterexample and remains independent of a raster backdrop.
 pub fn metafile_text_requires_raster_backdrop(data: &[u8], content_type: Option<&str>) -> bool {
-  emfsdk::render::extract_metafile_text_runs(data, content_type)
+  emfsdk_render::extract_metafile_text_runs(data, content_type)
     .iter()
     .any(|run| run.requires_raster_backdrop)
 }
 
 pub fn metafile_text_can_be_lifted(data: &[u8], content_type: Option<&str>) -> bool {
-  emfsdk::render::metafile_text_can_be_lifted(data, content_type)
+  emfsdk_render::metafile_text_can_be_lifted(data, content_type)
 }
 
 pub fn word_metafile_text_can_be_lifted(data: &[u8], content_type: Option<&str>) -> bool {
-  emfsdk::render::metafile_text_can_be_lifted_with_options(
+  emfsdk_render::metafile_text_can_be_lifted_with_options(
     data,
     content_type,
     RenderOptions {
-      word_emf_vector_pens: true,
-      word_emf_logical_font_metrics: true,
+      office: emfsdk_render::OfficePlayback {
+        word_vector_pens: true,
+        word_logical_font_metrics: true,
+        ..Default::default()
+      },
       ..RenderOptions::default()
     },
   )
@@ -215,7 +218,7 @@ pub fn extract_metafile_solid_rects(
   data: &[u8],
   content_type: Option<&str>,
 ) -> Vec<MetafileSolidRect> {
-  emfsdk::render::extract_metafile_solid_rects(data, content_type)
+  emfsdk_render::extract_metafile_solid_rects(data, content_type)
 }
 
 pub fn extract_metafile_solid_rects_with_options(
@@ -223,14 +226,14 @@ pub fn extract_metafile_solid_rects_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Vec<MetafileSolidRect> {
-  emfsdk::render::extract_metafile_solid_rects_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_solid_rects_with_options(data, content_type, options)
 }
 
 pub fn extract_metafile_bitmap_layers(
   data: &[u8],
   content_type: Option<&str>,
 ) -> Vec<MetafileBitmapLayer> {
-  emfsdk::render::extract_metafile_bitmap_layers(data, content_type)
+  emfsdk_render::extract_metafile_bitmap_layers(data, content_type)
 }
 
 pub fn extract_metafile_bitmap_layers_with_options(
@@ -238,21 +241,21 @@ pub fn extract_metafile_bitmap_layers_with_options(
   content_type: Option<&str>,
   options: RenderOptions,
 ) -> Vec<MetafileBitmapLayer> {
-  emfsdk::render::extract_metafile_bitmap_layers_with_options(data, content_type, options)
+  emfsdk_render::extract_metafile_bitmap_layers_with_options(data, content_type, options)
 }
 
 pub fn extract_metafile_bitmap_picture_with_options(
   data: &[u8],
   options: RenderOptions,
 ) -> Option<MetafileBitmapPicture> {
-  emfsdk::render::extract_metafile_bitmap_picture_with_options(data, options)
+  emfsdk_render::extract_metafile_bitmap_picture_with_options(data, options)
 }
 
 pub fn extract_metafile_full_bitmap_with_options(
   data: &[u8],
   options: RenderOptions,
 ) -> Option<MetafileBitmapLayer> {
-  emfsdk::render::extract_metafile_full_bitmap_with_options(data, options)
+  emfsdk_render::extract_metafile_full_bitmap_with_options(data, options)
 }
 
 fn metafile_semantic_text(text: String, font_family: Option<&str>) -> String {

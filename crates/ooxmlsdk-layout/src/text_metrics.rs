@@ -962,8 +962,8 @@ pub struct TextMetrics {
 
 #[derive(Default)]
 struct GdiHintingInstanceCache {
-  natural_symmetric: HashMap<(FontFaceCacheKey, u32), Option<emfsdk::render::GdiOutlineScaler>>,
-  design_bold: HashMap<FontFaceCacheKey, Option<emfsdk::render::GdiOutlineScaler>>,
+  natural_symmetric: HashMap<(FontFaceCacheKey, u32), Option<emfsdk_render::GdiOutlineScaler>>,
+  design_bold: HashMap<FontFaceCacheKey, Option<emfsdk_render::GdiOutlineScaler>>,
   instances: HashMap<GdiHintingInstanceKey, HintingInstance>,
   glyph_advances: HashMap<(GdiHintingInstanceKey, u32), (f32, f32)>,
 }
@@ -1092,7 +1092,7 @@ impl std::fmt::Debug for GdiHintingInstanceCache {
 
 #[derive(Default)]
 struct WordNaturalMetricCache {
-  instances: HashMap<(FontFaceCacheKey, u16), Option<emfsdk::render::GdiNaturalMetrics>>,
+  instances: HashMap<(FontFaceCacheKey, u16), Option<emfsdk_render::GdiNaturalMetrics>>,
   design_units: HashMap<FontFaceCacheKey, Option<u16>>,
 }
 
@@ -1127,7 +1127,7 @@ impl WordNaturalMetricCache {
       .instances
       .entry((face.cache_key(), pixels))
       .or_insert_with(|| {
-        emfsdk::render::GdiNaturalMetrics::new(Arc::from(face.data.as_slice()), face.index, pixels)
+        emfsdk_render::GdiNaturalMetrics::new(Arc::from(face.data.as_slice()), face.index, pixels)
       })
       .as_mut()?
       .glyph_advance_px(glyph)
@@ -1836,7 +1836,7 @@ impl TextMetrics {
       .natural_symmetric
       .entry((face.cache_key(), ppem.to_bits()))
       .or_insert_with(|| {
-        emfsdk::render::GdiOutlineScaler::natural_symmetric(face.data.clone(), face.index, ppem)
+        emfsdk_render::GdiOutlineScaler::natural_symmetric(face.data.clone(), face.index, ppem)
       })
       .as_ref()?;
     gdi_outline::hinted_outline(scaler, glyph)
@@ -1862,7 +1862,7 @@ impl TextMetrics {
           .design_bold
           .entry(face.cache_key())
           .or_insert_with(|| {
-            emfsdk::render::GdiOutlineScaler::monochrome(face.data.clone(), face.index, ppem)
+            emfsdk_render::GdiOutlineScaler::monochrome(face.data.clone(), face.index, ppem)
           });
         gdi_outline::synthetic_bold(font, GlyphId::new(glyph), instance.as_ref())
       })
@@ -2747,7 +2747,7 @@ impl TextMetrics {
         - win_descent)
         .max(0.0);
       let hinted = face.table_data(Tag::new(b"VDMX")).and_then(|table| {
-        emfsdk::font::vdmx_vertical_device_metrics(table.as_bytes(), ppem, charset)
+        emfsdk_render::font::vdmx_vertical_device_metrics(table.as_bytes(), ppem, charset)
       });
       let (a, d) = hinted.map_or_else(
         || (scale(win_ascent), scale(win_descent)),

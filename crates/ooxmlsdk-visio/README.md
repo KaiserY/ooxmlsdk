@@ -4,10 +4,12 @@ Visio package editing and stored ShapeSheet values for
 [`ooxmlsdk`](https://crates.io/crates/ooxmlsdk). The crate shares its typed XML
 and package model with the core SDK.
 
-**Status:** experimental workspace crate. Publication is deferred. Font edits
-survive saving and reopening six Apache POI and two LibreOffice drawings
-(seven VSDX and one VSDM). Rewriting a part drops attributes outside the
-schema.
+Version 0.1 uses `ooxmlsdk` 0.18 with the `parts` feature and requires Rust 1.89.
+Add `ooxmlsdk` 0.18 directly to use the package and schema types in your code.
+
+```sh
+cargo add ooxmlsdk-visio
+```
 
 ```rust,no_run
 use ooxmlsdk_visio::{Ids, minimal_drawing};
@@ -20,17 +22,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The API supports page, master, and shape lookup; stored cell values and formula
-text; master and style inheritance; geometry rows; text and formatting marks;
-images; connections; and comments. The core package type covers drawing,
-stencil, and template packages, including their macro-enabled forms. Add
-`ooxmlsdk` at the same version when working directly with those package and
-schema types.
+Use `Ids::from_package` when adding pages, masters or shapes to an existing
+drawing. ID allocation returns an error when the range is exhausted.
 
-This is a stored-value editing API. Formula evaluation, page layout, PDF
-rendering, and legacy binary `.vsd` parsing are outside its current scope.
-Package and XML tests cover the supported operations; the crate does not claim
-lossless editing of arbitrary Visio files.
+You can read stored cell values and formula text, follow master and style
+inheritance, and edit geometry rows, text, formatting marks, images,
+connections and comments. The core SDK supports drawing, stencil and template
+packages, including their macro-enabled forms.
+
+Rewriting a typed part can drop attributes outside the schema. The crate
+does not evaluate formulas, lay out pages, render PDF or parse legacy binary
+`.vsd` files.
 
 - [API documentation](https://docs.rs/ooxmlsdk-visio)
 - [Package model](https://github.com/KaiserY/ooxmlsdk/blob/main/docs/specs/visio_parts.md)

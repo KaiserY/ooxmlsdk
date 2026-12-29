@@ -25,7 +25,7 @@ struct FunctionGradientSpec {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum FunctionGradientGeometry {
+pub(super) enum FunctionGradientGeometry {
   Axial([f32; 4]),
   Radial([f32; 6]),
   Elliptical([f32; 6]),
@@ -267,6 +267,33 @@ impl DirectGradientSet {
         )?));
       }
     };
+    self.register_function_pattern(spec, refs)
+  }
+
+  /// EMF+ has already supplied a brush axis in the local form space.
+  pub(super) fn register_metafile_gradient(
+    &mut self,
+    geometry: FunctionGradientGeometry,
+    stops: Vec<ColorStop>,
+    refs: &mut RefAllocator,
+  ) -> Result<Vec<u8>> {
+    let index = self.register_resource(FunctionGradientSpec { geometry, stops }, refs)?;
+    self.ensure_pattern(index, refs)?;
+    Ok(
+      self.resources[index]
+        .pattern
+        .as_ref()
+        .expect("registered pattern")
+        .name
+        .clone(),
+    )
+  }
+
+  fn register_function_pattern(
+    &mut self,
+    spec: FunctionGradientSpec,
+    refs: &mut RefAllocator,
+  ) -> Result<RegisteredGradientPattern> {
     let index = self.register_resource(spec, refs)?;
     self.ensure_pattern(index, refs)?;
     let resource = &self.resources[index];

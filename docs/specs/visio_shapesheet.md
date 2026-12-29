@@ -33,6 +33,11 @@ Second line</Cell>
 Reading such a cell returns the text. Writing a value sets `V` and removes the
 text.
 
+The [schema extension](../../sdk_data/schema_extensions/schemas_microsoft_com_office_visio_2012_main.json)
+maps `ExtendableCell_Type` from `visio-main.xsd` to an optional `SolutionXML`
+child after `RefBy`. Declare custom namespaces on the payload itself.
+The shared `Cell` type does not store namespace declarations.
+
 `xsd:alternative` entries that only assert `@N` or `@T` do not become Rust
 types. `PinX` stays a `Cell`. Alternatives that add rows are folded into the
 `Section` element the file actually contains. That section holds direct cells
@@ -57,11 +62,12 @@ A geometry line looks like this:
 
 `Ids` allocates page, master, and shape ids on separate counters. `Ids::new`
 starts each at 1. `Ids::from_package` continues after the largest id stored in
-a package: page ids from the pages part, master and master shortcut ids from
-the masters part, and shape ids from every page and master part, nested shapes
-included. Shapes with `Del="1"` are not counted; drawing files store deleted
-instances with `ID="4294967295"`. No id follows that one, so it is an error on
-anything that is counted. Lookup is by those ids:
+a package. It scans pages, masters and master shortcuts, and all shapes in
+pages and masters, including nested shapes. Deleted shapes retain their IDs
+except for the deletion marker `ID="4294967295" Del="1"`. Allocation stops
+before that marker and reports exhaustion.
+
+The following elements use these IDs.
 
 - `Pages` / `Page/@ID`
 - `Masters` / `Master/@ID`

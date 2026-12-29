@@ -56,11 +56,14 @@ crates and the [SDK release notes](./CHANGELOG.md#ooxmlsdk) for core changes.
 
 ## Visio
 
-The experimental workspace crate
-[`ooxmlsdk-visio`](./crates/ooxmlsdk-visio/) provides package authoring, shape
-lookup, and stored ShapeSheet values using the core SDK's types. Real VSDX/VSDM
-import still has schema compatibility gaps, so its publication is deferred.
-See its [usage guide](./crates/ooxmlsdk-visio/README.md) for the current scope.
+[`ooxmlsdk-visio`](./crates/ooxmlsdk-visio/README.md) 0.1 uses `ooxmlsdk` 0.18
+to create and edit Visio drawings and read stored ShapeSheet values. It requires
+Rust 1.89. Formula evaluation, rendering and legacy binary VSD files are outside
+its scope.
+
+```sh
+cargo add ooxmlsdk-visio
+```
 
 ## Core SDK features
 
@@ -118,15 +121,15 @@ than skipped files.
 
 | Corpus | Files | Round-trip candidates | Open-only | Invalid | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Apache POI | 682 | 612 | 6 | 64 | 682 passed / 0 failed |
-| LibreOffice | 3388 | 3355 | 7 | 26 | 3388 passed / 0 failed |
+| Apache POI | 696 | 617 | 7 | 72 | 696 passed / 0 failed |
+| LibreOffice | 3391 | 3358 | 7 | 26 | 3391 passed / 0 failed |
 | Open-XML-SDK | 886 | 880 | 3 | 3 | 886 passed / 0 failed |
 | Pandoc | 235 | 235 | 0 | 0 | 235 passed / 0 failed |
 | ClosedXML | 286 | 284 | 0 | 2 | 286 passed / 0 failed |
-| **Total** | **5477** | **5366** | **16** | **95** | **5477 passed / 0 failed** |
+| **Total** | **5494** | **5374** | **17** | **103** | **5494 passed / 0 failed** |
 
-Last full run: 2026-12-10. Per-corpus commands, classifications, and run history
-are maintained in the test-suite documentation.
+The full run passed on 2026-12-29. The test suite records each corpus command,
+classification and result.
 
 ## Status
 

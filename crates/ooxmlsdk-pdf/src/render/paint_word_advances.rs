@@ -3,7 +3,7 @@
 //! Native MSLS70 observations replay 726 complete line batches exactly. Keep
 //! ideal line accumulation across face/style runs, independently of PDF Tc/TJ.
 use super::{HashMap, PaintItem, PaintText, PaintTextPortionKind, common};
-use emfsdk::render::GdiNaturalMetrics;
+use emfsdk_render::GdiNaturalMetrics;
 use ooxmlsdk_layout::fonts::{FontFaceCacheKey, FontFaceData, FontStyleRef};
 use skrifa::{MetadataProvider, raw::TableProvider};
 use std::sync::Arc;
@@ -48,7 +48,7 @@ impl NaturalMetricsCache {
         // independently rounded Win metrics matches GetTextMetrics when the
         // exact device record is absent. Synthetic bold retains these metrics.
         let hinted = font.table_data(skrifa::Tag::new(b"VDMX")).and_then(|data| {
-          emfsdk::font::vdmx_vertical_device_metrics(data.as_bytes(), ppem, u8::from(!ansi))
+          emfsdk_render::font::vdmx_vertical_device_metrics(data.as_bytes(), ppem, u8::from(!ansi))
         });
         let ascent = if let Some(metrics) = hinted {
           metrics.ascent

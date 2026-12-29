@@ -3264,13 +3264,22 @@ fn part_path_with_sequence(
   }
 }
 
-fn relationship_target_from_source(source_part_path: &str, child_part_path: &str) -> String {
-  let source_parent_path = super::parent_zip_path(source_part_path);
-  if let Some(relative) = child_part_path.strip_prefix(&source_parent_path) {
-    relative.to_string()
-  } else {
-    format!("/{child_part_path}")
+// Stored paths are normalized. Keep new internal targets relative even
+// across sibling directories, e.g. visio/pages/page1.xml -> ../media/image.png.
+fn relationship_target_from_source(mut source: &str, mut target: &str) -> String {
+  while let Some((dir, rest)) = source.split_once('/')
+    && let Some(tail) = target.strip_prefix(dir).and_then(|s| s.strip_prefix('/'))
+  {
+    source = rest;
+    target = tail;
   }
+  let levels = source.matches('/').count();
+  let mut relative = String::with_capacity(3 * levels + target.len());
+  for _ in 0..levels {
+    relative.push_str("../");
+  }
+  relative.push_str(target);
+  relative
 }
 
 fn relationship_types_by_part(
@@ -3723,6 +3732,28 @@ mod tests {
   };
 
   const LAZY_PAYLOAD_LEN: usize = 1024 * 1024;
+
+  #[test]
+  fn new_relationships_use_relative_paths_between_whole_directories() {
+    for (source, target, expected) in [
+      (
+        "visio/pages/page1.xml",
+        "visio/media/a.png",
+        "../media/a.png",
+      ),
+      ("word/a.xml", "word/sub/b.xml", "sub/b.xml"),
+      ("a/b/c.xml", "ab/d.xml", "../../ab/d.xml"),
+      ("a.xml", "sub/b.xml", "sub/b.xml"),
+    ] {
+      let relative = relationship_target_from_source(source, target);
+      assert_eq!(relative, expected);
+      let parent = crate::common::parent_zip_path(source);
+      assert_eq!(
+        crate::common::resolve_relationship_target_path(&parent, &relative),
+        target
+      );
+    }
+  }
 
   #[test]
   fn failed_import_preserves_destination_and_retries_a_shared_cycle() {

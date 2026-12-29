@@ -32,6 +32,9 @@ pub struct PdfFontAudit {
   /// Visible `.notdef` glyphs retained for explicit OOXML symbol-character
   /// transport. These are evidence-bearing output, not font-integrity errors.
   pub explicit_symbol_notdef_glyph_count: usize,
+  /// Visible glyph-zero cells explicitly requested by an isolated UTF-16
+  /// surrogate in a metafile text record. No Unicode scalar was supplied.
+  pub unpaired_surrogate_glyph_count: usize,
   /// Consecutive multi-glyph clusters that require PDF ActualText spans.
   pub actual_text_cluster_count: usize,
   /// A bounded set of integrity failures. An empty set is required to pass.

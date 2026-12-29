@@ -191,7 +191,7 @@ fn push_worksheet_diagram_background(
 fn diagram_emf_aspect(bytes: &[u8]) -> Option<f32> {
   use emfsdk::emf::{EmfMetafileRef, EmfRecordData};
 
-  let [_, _, width, height] = emfsdk::render::metafile_image_bounds(bytes)?.pixels;
+  let [_, _, width, height] = emfsdk_render::metafile_image_bounds(bytes)?.pixels;
   let emf = EmfMetafileRef::from_bytes(bytes).ok()?;
   let aspect = width as f32 / height as f32;
   // A text-bearing EMF uses the square-pixel playback surface. For a vector

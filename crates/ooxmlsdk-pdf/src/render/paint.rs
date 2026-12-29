@@ -23,6 +23,8 @@ use ooxmlsdk_layout::{common, units};
 
 #[path = "paint_embedded_fonts.rs"]
 mod embedded_fonts;
+#[path = "paint_metafile.rs"]
+mod recording;
 #[path = "paint_stroke_font.rs"]
 mod stroke_font;
 #[path = "paint_word_advances.rs"]
@@ -60,6 +62,7 @@ enum PageItem<'doc> {
   Text(Box<TextItem<'doc>>),
   Image(ImageItem<'doc>),
   Group {
+    recording: Option<super::metafile::Recording>,
     mask: Option<ImageItem<'doc>>,
     clip: Option<common::GroupClip>,
     transform: Option<common::Transform>,
@@ -107,19 +110,46 @@ pub(super) struct TextItem<'doc> {
 #[derive(Clone, Debug)]
 pub(super) struct MetafileDrawingLayer {
   pub(super) fractional_clip: bool,
-  pub(super) control: Option<super::metafile::WmfVectorForm>,
-  pub(super) word_pattern: Option<super::metafile::WordPatternForm>,
-  pub(super) drawing: emfsdk::render::MetafileVectorDrawing,
+  pub(super) form: Option<super::metafile::DrawingForm>,
+  pub(super) drawing: emfsdk_render::MetafileVectorDrawing,
   // In Excel the enclosing Form owns the transform. The bitmap sampling
   // decision still uses the full worksheet picture before page clipping.
   pub(super) display_size_pt: Option<(f32, f32)>,
+}
+
+impl MetafileDrawingLayer {
+  pub(super) fn control(&self) -> Option<super::metafile::WmfVectorForm> {
+    match &self.form {
+      Some(super::metafile::DrawingForm::WmfControl(form)) => Some(*form),
+      _ => None,
+    }
+  }
+  pub(super) fn word_pattern(&self) -> Option<super::metafile::WordPatternForm> {
+    match &self.form {
+      Some(super::metafile::DrawingForm::Group(super::metafile::Recording::WordPattern(form))) => {
+        Some(*form)
+      }
+      _ => None,
+    }
+  }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FontBitmap {
+  Page(super::image::PreparedRasterImage),
+  Emf {
+    bitmap: super::image::PreparedRasterImage,
+    form_height_pt: f32,
+    upward: bool,
+    clip: Option<[f32; 4]>,
+  },
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ImageItem<'doc> {
   /// A font raster is already realized at Word's glyph device resolution;
   /// source-picture JPEG selection and downsampling do not apply to it.
-  pub(super) font_bitmap: Option<super::image::PreparedRasterImage>,
+  pub(super) font_bitmap: Option<FontBitmap>,
   pub(super) x_pt: f32,
   pub(super) y_pt: f32,
   pub(super) width_pt: f32,
@@ -148,6 +178,35 @@ pub(super) struct ImageItem<'doc> {
 pub(super) type ImageCrop = common::ImageCrop;
 
 impl ImageItem<'_> {
+  fn from_font_bitmap(bitmap: FontBitmap, [x_pt, y_pt, width_pt, height_pt]: [f32; 4]) -> Self {
+    Self {
+      font_bitmap: Some(bitmap),
+      x_pt,
+      y_pt,
+      width_pt,
+      height_pt,
+      crop: ImageCrop::default(),
+      clip_path: &[],
+      rotation_deg: 0.0,
+      flip_horizontal: false,
+      flip_vertical: false,
+      data: Cow::Borrowed(&[]),
+      content_type: None,
+      blip_compression_state: common::BlipCompressionState::NotApplicable,
+      metafile_monochrome_dib_palette_override: None,
+      metafile_background_color: None,
+      metafile_external_header: None,
+      metafile_fixed_output_profile: common::MetafileFixedOutputProfile::default(),
+      alt_text: None,
+      hyperlink_url: None,
+      semantic_metafile_text: false,
+      metafile_semantic_text_includes_raster_backdrop: false,
+      signature_line: None,
+      metafile_native_size: false,
+      metafile_drawing: None,
+    }
+  }
+
   pub(super) fn is_missing_doc_picture(&self) -> bool {
     self.content_type.as_deref() == Some(common::MISSING_DOC_PICTURE_CONTENT_TYPE)
   }
@@ -292,6 +351,7 @@ pub(super) enum MetafileFont {
   #[default]
   Outline,
   StockSystem,
+  UnpairedSurrogate,
   MsSansSerif,
   BitmapSymbol,
 }
@@ -395,6 +455,7 @@ pub(super) struct TextStyle<'doc> {
   wordprocessingml_balance_with_run_average: bool,
   wordprocessingml_balance_reference_font_family: Option<&'doc str>,
   pub(super) pdf_glyph_outlines: bool,
+  pub(super) gdiplus_label: bool,
   pub(super) pdf_glyph_outline_options: Option<common::PdfGlyphOutlineOptions>,
   pub(super) bold: bool,
   pub(super) italic: bool,
@@ -412,6 +473,8 @@ pub(super) struct TextStyle<'doc> {
   /// The text origin is already the metafile playback baseline rather than a
   /// document-layout line-box origin.
   pub(super) metafile_reference_baseline: bool,
+  /// A text-only recording still needs its own form and device grid.
+  pub(super) emf_text: Option<super::metafile::EmfTextFrame>,
   pub(super) metafile_font: MetafileFont,
   pub(super) rotation_deg: f32,
   pub(super) color: RgbColor,
@@ -631,6 +694,14 @@ impl FontStyleRef for TextStyle<'_> {
   fn wordprocessingml_symbol_fallback(&self) -> bool {
     self.wordprocessingml_symbol_fallback
   }
+  fn metafile_gdi_cells(&self) -> bool {
+    self.emf_text.as_ref().is_some_and(|text| {
+      !matches!(
+        text.encoding,
+        super::metafile::EmfTextEncoding::Driver { .. }
+      )
+    })
+  }
 
   fn wordprocessingml_cjk_line_metrics(&self) -> bool {
     self.wordprocessingml_cjk_line_metrics
@@ -745,6 +816,11 @@ impl FontStyleRef for TextStyle<'_> {
   }
 
   fn kerning_enabled(&self) -> bool {
+    // Explicit GDI cells already include the producer's kerning. A
+    // second pair adjustment would displace individual glyph origins.
+    if self.emf_text.is_some() && self.semantic_character_advances_pt.is_some() {
+      return false;
+    }
     let font_size_pt = if self.complex_script_override() == Some(true) {
       self.complex_font_size_pt.unwrap_or(self.font_size_pt)
     } else {
@@ -853,6 +929,7 @@ pub(super) enum PaintItem<'doc> {
   Text(Box<PaintText<'doc>>),
   Image(ImageItem<'doc>),
   Group {
+    recording: Option<super::metafile::Recording>,
     mask: Option<ImageItem<'doc>>,
     clip: Option<common::GroupClip>,
     transform: Option<common::Transform>,
@@ -992,6 +1069,12 @@ pub(super) fn prepared_pdf_semantic_text<'a>(
   text: &'a PaintText<'_>,
   office: Option<PdfDocumentKind>,
 ) -> Cow<'a, str> {
+  // GDI has supplied one visual cell with no Unicode scalar. Give it
+  // the same blank fallback as ETO_GLYPH_INDEX. A literal U+FFFD from a
+  // well-formed record must keep its own mapping.
+  if text.item.style.metafile_font == MetafileFont::UnpairedSurrogate {
+    return Cow::Borrowed(" ");
+  }
   let semantic = pdf_semantic_text(
     &text.item.text,
     text.item.style.small_caps,
@@ -1538,6 +1621,14 @@ pub(super) fn conversion_font_audit_for_direct(paint: &PaintDocument<'_>) -> Pdf
             {
               if text.item.style.explicit_symbol_character {
                 audit.explicit_symbol_notdef_glyph_count += 1;
+              } else if text.item.style.metafile_font == MetafileFont::UnpairedSurrogate
+                && text.item.text == "\u{fffd}"
+                && glyph.text_range == (0..text.item.text.len())
+                && run.glyphs.len() == 1
+              {
+                // This cell is the source's glyph zero, with empty ActualText.
+                // A real U+FFFD in a valid record still needs font coverage.
+                audit.unpaired_surrogate_glyph_count += 1;
               } else {
                 let mut issue = location();
                 issue.kind = PdfFontAuditIssueKind::MissingGlyph;
@@ -2053,8 +2144,11 @@ impl<'doc> PaintDocument<'doc> {
   ) -> Self {
     let ui_language = options.ui_language.as_deref();
     let metafile_options = ooxmlsdk_layout::render::emf_wmf::RenderOptions {
-      wmf_conversion_profile: super::metafile::word_wmf_conversion_profile(options),
-      wmf_ansi_code_page: options.windows_ansi_code_page,
+      wmf: emfsdk_render::WmfOptions {
+        conversion_profile: super::metafile::word_wmf_conversion_profile(options),
+        ansi_code_page: options.windows_ansi_code_page,
+        ..Default::default()
+      },
       ..Default::default()
     };
     let separate_path_fill_and_stroke = document.engine_kind == common::LayoutEngineKind::Pptx;
@@ -2068,6 +2162,13 @@ impl<'doc> PaintDocument<'doc> {
       .office_fixed_output_kind()
       .map(|kind| embedded_fonts::FontBitmaps::new(kind, options.bitmap_missing_fonts, archival));
     let word_fixed_output = options.is_word_fixed_output();
+    let mut metafiles = MetafileTextContext {
+      ui_language,
+      options: &metafile_options,
+      powerpoint: options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx),
+      printer_fonts: Default::default(),
+      bitmap_frames: Default::default(),
+    };
     let pages = document
       .pages
       .iter()
@@ -2089,15 +2190,8 @@ impl<'doc> PaintDocument<'doc> {
           })
           .collect::<Vec<_>>();
         let (layout_items, line_owners) = coalesced_writer_text_items(page_items, text_metrics);
-        let (layout_items, line_owners) = expand_metafile_semantic_text_items(
-          layout_items,
-          line_owners,
-          MetafileTextContext {
-            ui_language,
-            options: &metafile_options,
-            powerpoint: options.office_fixed_output_kind() == Some(crate::PdfDocumentKind::Pptx),
-          },
-        );
+        let (layout_items, line_owners) =
+          expand_metafile_semantic_text_items(layout_items, line_owners, &mut metafiles);
         let common_line_baselines =
           common_writer_line_baselines(&layout_items, &line_owners, text_metrics);
         let decoration_metadata = decoration_render_metadata(&layout_items, text_metrics);
@@ -2126,6 +2220,7 @@ impl<'doc> PaintDocument<'doc> {
               }
               PageItem::Image(image) => PaintItem::Image(image),
               PageItem::Group {
+                recording,
                 mask,
                 clip,
                 transform,
@@ -2167,6 +2262,7 @@ impl<'doc> PaintDocument<'doc> {
                   });
                 }
                 PaintItem::Group {
+                  recording,
                   mask,
                   clip,
                   transform,
@@ -2212,17 +2308,50 @@ impl<'doc> PaintDocument<'doc> {
   }
 }
 
-#[derive(Clone, Copy)]
-struct MetafileTextContext<'a> {
+struct MetafileTextContext<'a, 'doc> {
+  bitmap_frames: HashMap<Cow<'doc, [u8]>, [f32; 2]>,
+  printer_fonts: emfsdk_render::device_font::PrinterFonts,
   ui_language: Option<&'a str>,
   options: &'a ooxmlsdk_layout::render::emf_wmf::RenderOptions,
   powerpoint: bool,
 }
 
+impl<'doc> MetafileTextContext<'_, 'doc> {
+  fn sample_frame(
+    &mut self,
+    image: &ImageItem<'doc>,
+    form: &mut super::metafile::EmfDrawingForm,
+    drawing: &emfsdk_render::MetafileVectorDrawing,
+  ) {
+    // Identical records reference one Office picture, even across pages.
+    // Keep the drawing's actual page edges for placement and clipping.
+    if drawing.operations.iter().any(|op| {
+      matches!(
+        op,
+        emfsdk_render::MetafileVectorDraw::Bitmap { .. }
+          | emfsdk_render::MetafileVectorDraw::Embedded(_)
+      )
+    }) {
+      // Borrowed keys cost nothing to insert. Check for a hit before
+      // copying an owned image from an unpacked or nested picture.
+      if let Cow::Owned(bytes) = &image.data
+        && let Some(&sample) = self.bitmap_frames.get(bytes.as_slice())
+      {
+        form.sample_size = sample;
+        return;
+      }
+      form.sample_size = *self
+        .bitmap_frames
+        .entry(image.data.clone())
+        .or_insert(form.sample_size);
+    }
+  }
+}
+
 fn expand_metafile_semantic_text_items<'doc>(
   items: Vec<PageItem<'doc>>,
   owners: Vec<Option<PaintLineOwner>>,
-  context: MetafileTextContext<'_>,
+  context: &mut MetafileTextContext<'_, 'doc>,
 ) -> (Vec<PageItem<'doc>>, Vec<Option<PaintLineOwner>>) {
   let mut expanded_items = Vec::with_capacity(items.len());
   let mut expanded_owners = Vec::with_capacity(owners.len());
@@ -2236,19 +2365,30 @@ fn expand_metafile_semantic_text_items<'doc>(
 fn expand_metafile_semantic_text_item<'doc>(
   item: PageItem<'doc>,
   owner: Option<PaintLineOwner>,
-  context: MetafileTextContext<'_>,
+  context: &mut MetafileTextContext<'_, 'doc>,
 ) -> PageItem<'doc> {
   let MetafileTextContext {
     ui_language,
     options: metafile_options,
     powerpoint,
-  } = context;
+    ..
+  } = *context;
   let word_inline_emf = matches!(&item, PageItem::Image(image)
     if image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::WordInlineVmlPicture
-      && metafile_options.wmf_conversion_profile.is_some()
+      && metafile_options.wmf.conversion_profile.is_some()
       && emfsdk::detect_format(&image.data) == Some(emfsdk::Format::Emf));
+  // GDI+ pads a placeable WMF to a DWORD inside an EMF+ Image
+  // object. As a standalone picture the same data has no valid
+  // META_HEADER at byte 22. Office paints a missing-picture box.
+  let placeable = matches!(&item,PageItem::Image(image)
+    if image.data.starts_with(&emfsdk::wmf::PLACEABLE_KEY.to_le_bytes()));
+  let word_picture = matches!(&item, PageItem::Image(image)
+    if image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::Default
+      && metafile_options.wmf.conversion_profile.is_some()
+      && (placeable || emfsdk::emf::looks_like_emf(&image.data)));
   match item {
     PageItem::Group {
+      recording,
       mask,
       clip,
       transform,
@@ -2263,6 +2403,7 @@ fn expand_metafile_semantic_text_item<'doc>(
       let (items, _) =
         expand_metafile_semantic_text_items(items, vec![child_owner; child_count], context);
       PageItem::Group {
+        recording,
         mask,
         clip,
         transform,
@@ -2277,7 +2418,8 @@ fn expand_metafile_semantic_text_item<'doc>(
       if (image.semantic_metafile_text
         || image.signature_line.is_some()
         || image.metafile_fixed_output_profile.is_powerpoint_picture()
-        || word_inline_emf)
+        || word_inline_emf
+        || word_picture)
         && image.rotation_deg.abs() <= f32::EPSILON
         && !image.flip_horizontal
         && !image.flip_vertical
@@ -2287,7 +2429,8 @@ fn expand_metafile_semantic_text_item<'doc>(
             && !image.metafile_semantic_text_includes_raster_backdrop
             && emfsdk::wmf::looks_like_wmf(&image.data))) =>
     {
-      let conversion = metafile_options.wmf_conversion_profile;
+      let word_drawingml = word_picture && !powerpoint;
+      let conversion = metafile_options.wmf.conversion_profile;
       let include_raster_backdrop_text = image.metafile_semantic_text_includes_raster_backdrop;
       let powerpoint_control =
         include_raster_backdrop_text && image.metafile_fixed_output_profile.is_powerpoint_picture();
@@ -2302,9 +2445,30 @@ fn expand_metafile_semantic_text_item<'doc>(
         && emfsdk::wmf::looks_like_wmf(&image.data);
       let word_inline_document_preview = image.semantic_metafile_text
         && (word_inline_emf || (word_inline_wmf && include_raster_backdrop_text));
-      let word_classic = word_inline_emf
-        && !image.semantic_metafile_text
-        && super::metafile::has_classic_emf_text(&image.data);
+      // A floating OLE preview keeps its raster profile until the
+      // AlphaBlend and TextOut records can be replayed together.
+      let word_vml_picture = conversion.is_some()
+        && matches!(
+          image.metafile_fixed_output_profile,
+          common::MetafileFixedOutputProfile::WordVmlEmfPicture
+            | common::MetafileFixedOutputProfile::WordFloatingVmlEmfPicture
+            | common::MetafileFixedOutputProfile::WordFloatingVmlPicture
+        );
+      let emf_picture =
+        (word_inline_emf || word_picture || word_vml_picture || powerpoint || excel_drawingml)
+          .then(|| emfsdk_render::EmfPicture::from_bytes(&image.data).ok())
+          .flatten();
+      if placeable && !emfsdk::wmf::looks_like_wmf(&image.data)
+        || emf_picture.is_some_and(|p| p.requires_office_placeholder())
+      {
+        let (message, font) =
+          ooxmlsdk_layout::localization::drawingml_missing_picture_message(ui_language, None);
+        image.data = Cow::Borrowed(&[]);
+        image.content_type = Some(Cow::Borrowed(common::MISSING_EMBEDDED_PICTURE_CONTENT_TYPE));
+        return missing_picture_group(image, &message, font, true, &mut TextMetrics::new());
+      }
+      let has_classic_text = emf_picture.is_some_and(|p| p.has_classic_text());
+      let word_classic = word_inline_emf && !image.semantic_metafile_text && has_classic_text;
       let original_clip_path = image.clip_path;
       let mut host_clip = rectangular_path_clip(original_clip_path);
       let control_bounds = PaintClipRect {
@@ -2322,20 +2486,29 @@ fn expand_metafile_semantic_text_item<'doc>(
       })
       .flatten();
       let extraction_options = ooxmlsdk_layout::render::emf_wmf::RenderOptions {
-        wmf_external_header: if control_frame.is_some() {
-          None
-        } else {
-          image.metafile_external_header
+        wmf: emfsdk_render::WmfOptions {
+          external_header: if control_frame.is_some() {
+            None
+          } else {
+            image.metafile_external_header
+          },
+          ..metafile_options.wmf
         },
-        emf_text_advance_quantization: if image.metafile_fixed_output_profile.is_word_emf_picture()
-        {
-          ooxmlsdk_layout::render::emf_wmf::EmfTextAdvanceQuantization::IndividualProjectedCells
-        } else {
-          ooxmlsdk_layout::render::emf_wmf::EmfTextAdvanceQuantization::CumulativeOrigins
+        office: emfsdk_render::OfficePlayback {
+          powerpoint_clips: powerpoint,
+          emf_text_advance_quantization: if image
+            .metafile_fixed_output_profile
+            .is_word_emf_picture()
+          {
+            ooxmlsdk_layout::render::emf_wmf::EmfTextAdvanceQuantization::IndividualProjectedCells
+          } else {
+            ooxmlsdk_layout::render::emf_wmf::EmfTextAdvanceQuantization::CumulativeOrigins
+          },
+          word_logical_font_metrics: image.metafile_fixed_output_profile.is_word_emf_picture()
+            || word_inline_emf
+            || excel_drawingml,
+          ..metafile_options.office
         },
-        word_emf_logical_font_metrics: image.metafile_fixed_output_profile.is_word_emf_picture()
-          || word_inline_emf
-          || excel_drawingml,
         ..*metafile_options
       };
       if let Some(signature_line) = image
@@ -2352,6 +2525,7 @@ fn expand_metafile_semantic_text_item<'doc>(
           ui_language,
         );
         return PageItem::Group {
+          recording: None,
           mask: None,
           clip: None,
           transform: None,
@@ -2362,11 +2536,12 @@ fn expand_metafile_semantic_text_item<'doc>(
           items,
         };
       }
-      let can_paint_ordered = (!include_raster_backdrop_text || word_inline_document_preview)
-        && (image.metafile_background_color.is_none() || word_inline_document_preview)
+      let can_replay = (image.metafile_background_color.is_none() || word_inline_document_preview)
         && image.metafile_monochrome_dib_palette_override.is_none()
         && image.signature_line.is_none()
         && (original_clip_path.is_empty() || host_clip.is_some() || excel_drawingml);
+      let can_paint_ordered =
+        can_replay && (!include_raster_backdrop_text || word_inline_document_preview);
       let extract_runs = |options| {
         ooxmlsdk_layout::render::emf_wmf::extract_metafile_text_runs_with_options(
           &image.data,
@@ -2380,98 +2555,216 @@ fn expand_metafile_semantic_text_item<'doc>(
       let excel_ole = image.metafile_fixed_output_profile
         == common::MetafileFixedOutputProfile::ExcelVmlOlePreview;
       let excel_emf = excel_control || excel_ole;
-      let powerpoint_classic =
-        powerpoint && can_paint_ordered && super::metafile::has_classic_emf_text(&image.data);
+      let powerpoint_classic = powerpoint && can_paint_ordered && has_classic_text;
       // A pasted chart can be a standalone DrawingML or VML picture.
       // Keep EMF+ drawing commands and GetDC text in recording order, just
       // as for an OLE preview. Only a complete replay replaces the bitmap.
-      let powerpoint_plus = powerpoint
+      let ordered_plus = (powerpoint || word_picture)
         && can_paint_ordered
         && !powerpoint_classic
         && !image.metafile_fixed_output_profile.is_powerpoint_picture()
-        && emfsdk::emf::EmfMetafileRef::from_bytes(&image.data).is_ok_and(|file| {
-          file
-            .records()
-            .any(|record| record.emf_plus_payload().is_some())
-        });
+        // Text-free pictures retain the original grid in the PDF form.
+        && emf_picture.is_some_and(|p| p.has_emf_plus() && p.has_text_records());
+      // A Dual file can contain TextOut solely in the GDI fallback.
+      // Keep a complete GDI+ picture on its own grid without adding the
+      // fallback strings as a second, hidden layer in a transparency group.
+      let picture = (powerpoint || word_picture)
+        && image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::Default;
+      // A worksheet's bitmap-only EMF has the same printer frame as
+      // a recording with TextOut. Keep it across worksheet page breaks.
+      let worksheet_picture = excel_drawingml
+        && can_replay
+        && emf_picture.is_some_and(|source| !source.has_text_records());
+      if (picture || worksheet_picture)
+        && image.signature_line.is_none()
+        && image.metafile_background_color.is_none()
+        && image.metafile_monochrome_dib_palette_override.is_none()
+        && let Some(source) = emf_picture
+        && (worksheet_picture || source.has_emf_plus() || source.has_mono_brush())
+        && let Some(drawing) = super::metafile::EmfDrawingForm::drawing(source, extraction_options)
+        && (source.has_mono_brush()
+          || source.has_text_records()
+          || drawing
+            .operations
+            .iter()
+            .any(|op| matches!(op, emfsdk_render::MetafileVectorDraw::Bitmap { .. })))
+        && let Some(mut form) = super::metafile::EmfDrawingForm::new(&image, source, word_drawingml)
+      {
+        context.sample_frame(&image, &mut form, &drawing);
+        image.metafile_drawing = Some(Box::new(MetafileDrawingLayer {
+          form: Some(super::metafile::DrawingForm::EmfPicture(
+            std::sync::Arc::new(form),
+          )),
+          drawing,
+          fractional_clip: false,
+          display_size_pt: None,
+        }));
+        return PageItem::Image(image);
+      }
       let ordered_picture = can_paint_ordered
         && (image.metafile_fixed_output_profile.is_powerpoint_picture()
           || powerpoint_classic
-          || powerpoint_plus
+          || ordered_plus
           || excel_emf
           || excel_drawingml
           || word_inline_document_preview
           || word_inline_wmf
           || word_classic);
-      let embedded_wmf = (can_paint_ordered && powerpoint)
+      let mut embedded_metafile = (can_replay
+        && (powerpoint || word_picture || word_vml_picture || word_inline_emf))
         .then(|| {
-          emfsdk::render::extract_powerpoint_embedded_wmf_drawing(&image.data, extraction_options)
+          let mut options = extraction_options;
+          options.wmf.image_reference = Some(super::metafile::wmf_picture_reference(
+            image.metafile_fixed_output_profile,
+          ));
+          emf_picture?
+            .embedded_metafile_drawing(options, super::metafile::OFFICE_REFERENCE_WMF_CONVERSION)
         })
         .flatten();
       if let Some(control) = control_frame
         && let Some(layer) =
-          super::metafile::WmfVectorForm::extract(&image, control, extraction_options)
+          super::metafile::WmfVectorForm::wmf_control(&image, control, extraction_options)
       {
         image.data = Cow::Borrowed(&[]);
         image.metafile_native_size = false;
         image.metafile_drawing = Some(Box::new(layer));
         return PageItem::Image(image);
       }
-      let mut embedded_wmf_frame = None;
-      let picture_drawing = (ordered_picture || embedded_wmf.is_some())
-        .then(|| {
-          let options = emfsdk::render::RenderOptions {
-            word_emf_vector_pens: word_classic
-              || word_inline_wmf
-              || excel_drawingml
-              || extraction_options.word_emf_vector_pens,
-            word_emf_logical_font_metrics: true,
-            wmf_image_reference: (powerpoint || word_inline_wmf)
-              .then(|| super::metafile::wmf_picture_reference(image.metafile_fixed_output_profile)),
-            office_emf_picture_frame: excel_drawingml,
-            emf_text_advance_quantization: if excel_drawingml {
-              emfsdk::render::EmfTextAdvanceQuantization::Logical
-            } else {
-              extraction_options.emf_text_advance_quantization
+      // Classic and GetDC-only charts keep TextOut and geometry on one
+      // printer grid. Only complete playback can replace a raster backdrop.
+      // Preserve the ordinary host fallback when the PDF form is unsupported.
+      let mut emf_form = None;
+      let mut remaining_mask_pixels = super::metafile::MAX_METAFILE_PIXELS as usize;
+      let mut recorded_masks = Vec::new();
+      let recording = if placeable
+        && can_replay
+        && matches!(
+          image.metafile_fixed_output_profile,
+          common::MetafileFixedOutputProfile::Default
+            | common::MetafileFixedOutputProfile::WordVmlEmfPicture
+        )
+        && let Ok(wmf) = emfsdk::wmf::WmfMetafileRef::from_bytes(&image.data)
+        && let Some(recording) = emfsdk_render::MetafileRecording::from_placeable_wmf(
+          wmf,
+          emfsdk_render::RenderOptions {
+            wmf: emfsdk_render::WmfOptions {
+              conversion_profile: Some(super::metafile::OFFICE_REFERENCE_WMF_CONVERSION),
+              image_reference: Some(super::metafile::wmf_picture_reference(
+                image.metafile_fixed_output_profile,
+              )),
+              ..extraction_options.wmf
             },
             ..extraction_options
-          };
-          if let Some(embedded) = embedded_wmf {
-            let [x, y, width, height] = embedded.bounds;
-            host_clip.get_or_insert(control_bounds);
-            image.x_pt += x * image.width_pt;
-            image.y_pt += y * image.height_pt;
-            image.width_pt *= width;
-            image.height_pt *= height;
-            embedded_wmf_frame = Some(embedded.logical_size);
-            return Some((
-              embedded.drawing,
-              embedded.runs.into_iter().map(Into::into).collect(),
-            ));
-          }
-          let drawing = if word_inline_wmf {
-            emfsdk::render::extract_word_wmf_text_drawing(&image.data, options)?
-          } else if word_inline_document_preview {
-            emfsdk::render::extract_word_emf_plus_text_drawing(&image.data, options)?
-          } else if excel_control {
-            emfsdk::render::extract_office_control_emf_text_drawing(&image.data, options)?
-          } else if excel_drawingml || word_classic {
-            emfsdk::render::extract_office_emf_text_drawing(&image.data, options)?
-          } else if excel_ole {
-            emfsdk::render::extract_powerpoint_emf_text_drawing(&image.data, options)?
-          } else {
-            emfsdk::render::extract_powerpoint_text_drawing(&image.data, options)?
-          };
-          let runs = extract_runs(options);
-          // Relative TextOut depends on converted character cells. Keep
-          // the raster fallback if a font could not be realized.
-          if word_inline_wmf && runs.iter().any(|run| run.advances.is_none()) {
-            return None;
-          }
-          (drawing.text.len() == runs.len() && (!(excel_emf || word_classic) || !runs.is_empty()))
-            .then_some((drawing, runs))
-        })
-        .flatten();
+          },
+        )
+        && let Some(form) =
+          super::metafile::EmfDrawingForm::placeable(&image, &recording, word_drawingml)
+      {
+        Some((form, recording.drawing, recording.runs))
+      } else if let Some(form) = embedded_metafile.as_ref().and_then(|embedded| {
+        super::metafile::EmfDrawingForm::nested_metafile(
+          &image,
+          emf_picture?,
+          embedded,
+          word_drawingml,
+        )
+      }) && let Some(embedded) = embedded_metafile.take()
+      {
+        Some((form, embedded.recording.drawing, embedded.recording.runs))
+      } else if can_replay
+        && embedded_metafile.is_none()
+        && let Some(source) = emf_picture
+        && (has_classic_text || word_vml_picture || word_picture || powerpoint)
+        && let Some((drawing, runs)) = source.recorded_text_drawing_with_fonts(
+          emfsdk_render::RenderOptions {
+            wmf: emfsdk_render::WmfOptions {
+              conversion_profile: Some(super::metafile::OFFICE_REFERENCE_EMF_RECORDING),
+              ..extraction_options.wmf
+            },
+            ..extraction_options
+          },
+          &mut context.printer_fonts,
+        )
+        && let Some(form) = super::metafile::EmfDrawingForm::new(&image, source, word_drawingml)
+      {
+        Some((form, drawing, runs))
+      } else {
+        None
+      };
+      let recorded = recording.map(|(mut form, drawing, runs)| {
+        context.sample_frame(&image, &mut form, &drawing.drawing);
+        recorded_masks = recording::prepare(&mut form, &drawing, &runs, &mut remaining_mask_pixels);
+        emf_form = Some(form);
+        (drawing, runs.into_iter().map(Into::into).collect())
+      });
+      let recorded_text = recorded.is_some();
+      let mut embedded_metafile_frame = None;
+      let picture_drawing = recorded.or_else(|| {
+        if !ordered_picture && embedded_metafile.is_none() {
+          return None;
+        }
+        let options = emfsdk_render::RenderOptions {
+          wmf: emfsdk_render::WmfOptions {
+            image_reference: (powerpoint || word_inline_wmf)
+              .then(|| super::metafile::wmf_picture_reference(image.metafile_fixed_output_profile)),
+            ..extraction_options.wmf
+          },
+          office: emfsdk_render::OfficePlayback {
+            word_vector_pens: word_classic
+              || word_inline_wmf
+              || excel_drawingml
+              || extraction_options.office.word_vector_pens,
+            word_logical_font_metrics: true,
+            picture_frame: excel_drawingml,
+            emf_text_advance_quantization: if excel_drawingml {
+              emfsdk_render::EmfTextAdvanceQuantization::Logical
+            } else {
+              extraction_options.office.emf_text_advance_quantization
+            },
+            ..extraction_options.office
+          },
+          ..extraction_options
+        };
+        if let Some(embedded) = embedded_metafile {
+          let [x, y, width, height] = embedded.bounds;
+          host_clip.get_or_insert(control_bounds);
+          image.x_pt += x * image.width_pt;
+          image.y_pt += y * image.height_pt;
+          image.width_pt *= width;
+          image.height_pt *= height;
+          embedded_metafile_frame = Some(embedded.recording.logical_size);
+          return Some((
+            embedded.recording.drawing,
+            embedded
+              .recording
+              .runs
+              .into_iter()
+              .map(Into::into)
+              .collect(),
+          ));
+        }
+        let drawing = if word_inline_wmf {
+          emfsdk_render::extract_word_wmf_text_drawing(&image.data, options)?
+        } else if word_inline_document_preview {
+          emfsdk_render::extract_word_emf_plus_text_drawing(&image.data, options)?
+        } else if excel_control {
+          emfsdk_render::extract_office_control_emf_text_drawing(&image.data, options)?
+        } else if excel_drawingml || word_classic {
+          emfsdk_render::extract_office_emf_text_drawing(&image.data, options)?
+        } else if excel_ole {
+          emfsdk_render::extract_powerpoint_emf_text_drawing(&image.data, options)?
+        } else {
+          emfsdk_render::extract_powerpoint_text_drawing(&image.data, options)?
+        };
+        let runs = extract_runs(options);
+        // Relative TextOut depends on converted character cells. Keep
+        // the raster fallback if a font could not be realized.
+        if word_inline_wmf && runs.iter().any(|run| run.advances.is_none()) {
+          return None;
+        }
+        (drawing.text.len() == runs.len() && (!(excel_emf || word_classic) || !runs.is_empty()))
+          .then_some((drawing, runs))
+      });
       let (ordered_picture_drawing, semantic_runs) = match picture_drawing {
         Some((drawing, runs)) => (Some(drawing), runs),
         None
@@ -2483,7 +2776,21 @@ fn expand_metafile_semantic_text_item<'doc>(
         None => (None, extract_runs(extraction_options)),
       };
       let ordered_picture_text = ordered_picture_drawing.is_some();
-      let use_picture_metrics = ordered_picture_text && (powerpoint || word_inline_wmf);
+      if !recorded_text
+        && ordered_plus
+        && image.metafile_fixed_output_profile == common::MetafileFixedOutputProfile::Default
+        && let Some(drawing) = &ordered_picture_drawing
+        && !drawing.text.is_empty()
+        && !drawing.drawing.operations.is_empty()
+        && semantic_runs
+          .iter()
+          .all(|run| run.rotation_degrees == 0. && run.advances.is_some())
+      {
+        emf_form = emf_picture
+          .and_then(|source| super::metafile::EmfDrawingForm::new(&image, source, word_drawingml));
+      }
+      let use_picture_metrics =
+        ordered_picture_text && (powerpoint || word_inline_wmf || emf_form.is_some());
       // A cropped PowerPoint WMF still uses the complete recording frame.
       // Expand it once for text and paths together, retaining the visible
       // rectangle as the outer clip. Leave raster fallbacks untouched.
@@ -2505,7 +2812,7 @@ fn expand_metafile_semantic_text_item<'doc>(
         (excel_control
           && ordered_picture_drawing.as_ref().is_some_and(|drawing| {
             drawing.drawing.operations.iter().any(|operation| {
-              matches!(operation, emfsdk::render::MetafileVectorDraw::Bitmap { .. })
+              matches!(operation, emfsdk_render::MetafileVectorDraw::Bitmap { .. })
             })
           }))
         .then(|| super::metafile::excel_control_font_scale(&image))
@@ -2526,7 +2833,7 @@ fn expand_metafile_semantic_text_item<'doc>(
       let powerpoint_gdi = powerpoint
         && image.metafile_fixed_output_profile.is_powerpoint_picture()
         && ordered_picture_drawing.as_ref().is_some_and(|ordered| {
-          use emfsdk::render::MetafileVectorDraw as Draw;
+          use emfsdk_render::MetafileVectorDraw as Draw;
           ordered
             .drawing
             .operations
@@ -2548,7 +2855,21 @@ fn expand_metafile_semantic_text_item<'doc>(
             &image.data,
             image.content_type.as_deref(),
           );
-          let frame = if let Some(frame) = embedded_wmf_frame {
+          let frame = if let Some(form) = &emf_form {
+            // Floating VML already clips the recording to its Form BBox.
+            // The unsnapped host rectangle would remove the final half-dot
+            // on the bottom and right. Keep any explicit contour.
+            // Excel uses the picture as the fill of an arbitrary shape.
+            // The recording BBox already bounds the image. Preserve the
+            // host path instead of replacing it with a second rectangle.
+            if original_clip_path.is_empty()
+              && image.metafile_fixed_output_profile
+                != common::MetafileFixedOutputProfile::WordFloatingVmlEmfPicture
+            {
+              host_clip.get_or_insert(control_bounds);
+            }
+            form.frame.size_pt()
+          } else if let Some(frame) = embedded_metafile_frame {
             frame.map(|v| v as f32)
           } else if let Some(control) = control_frame {
             host_clip.get_or_insert(control_bounds);
@@ -2599,13 +2920,14 @@ fn expand_metafile_semantic_text_item<'doc>(
               image.content_type.as_deref(),
             )?;
             metafile_system_font = extraction_options
-              .wmf_conversion_profile
+              .wmf
+              .conversion_profile
               .and_then(|profile| profile.initial_system_font)
               .is_some()
-              && emfsdk::render::wmf_initial_system_text_can_be_lifted(&image.data);
+              && emfsdk_render::wmf_initial_system_text_can_be_lifted(&image.data);
             if include_raster_backdrop_text && !metafile_system_font {
               wmf_text_scale = conversion.and_then(|profile| {
-                emfsdk::render::placeable_wmf_text_viewport_scale(&image.data, profile)
+                emfsdk_render::placeable_wmf_text_viewport_scale(&image.data, profile)
               });
             }
             if conversion.is_some()
@@ -2647,7 +2969,7 @@ fn expand_metafile_semantic_text_item<'doc>(
                 .map(|form| form.viewport_scale())
             })
             .or_else(|| {
-              if powerpoint_classic && ordered_picture_text {
+              if powerpoint_classic && ordered_picture_text && emf_form.is_none() {
                 powerpoint_emf = super::metafile::EmfForm::new(&image, physical?);
                 powerpoint_emf.map(|form| form.viewport_scale())
               } else {
@@ -2659,6 +2981,7 @@ fn expand_metafile_semantic_text_item<'doc>(
           // Excel embeds a point-sized Form and places the same source
           // coordinates on each page, including text outside the page clip.
           let frame = if excel_drawingml
+            && emf_form.is_none()
             && ordered_picture_text
             && let Some(form) =
               physical.and_then(|size| super::metafile::EmfForm::new(&image, size))
@@ -2694,7 +3017,8 @@ fn expand_metafile_semantic_text_item<'doc>(
         .flatten();
       let control_form = control_frame.and(recording_form);
       let emf_recording = recording_form.is_some_and(super::metafile::RecordingForm::is_emf);
-      let record_advances = word_inline_wmf || control_form.is_some() || emf_recording;
+      let record_advances =
+        word_inline_wmf || control_form.is_some() || emf_recording || emf_form.is_some();
       let group_clip = host_clip
         .map(|clip| {
           // Apply fractional form coverage only where the viewport extends
@@ -2812,10 +3136,13 @@ fn expand_metafile_semantic_text_item<'doc>(
         .or_else(|| {
           (conversion.is_some() && can_paint_ordered)
             .then(|| {
-              emfsdk::render::extract_word_wmf_text_drawing(
+              emfsdk_render::extract_word_wmf_text_drawing(
                 &image.data,
-                emfsdk::render::RenderOptions {
-                  word_emf_vector_pens: true,
+                emfsdk_render::RenderOptions {
+                  office: emfsdk_render::OfficePlayback {
+                    word_vector_pens: true,
+                    ..extraction_options.office
+                  },
                   ..extraction_options
                 },
               )
@@ -2823,8 +3150,9 @@ fn expand_metafile_semantic_text_item<'doc>(
             .flatten()
         })
         .filter(|ordered| ordered.text.len() == semantic_runs.len());
-      // Resolve one physical frame for all the paths, clips and glyphs.
-      if ordered_drawing.is_some() {
+      // A recording already includes its last device pixel. Applying the
+      // standalone picture size again would shrink glyphs inside the form.
+      if ordered_drawing.is_some() && emf_form.is_none() {
         if image.metafile_fixed_output_profile
           == common::MetafileFixedOutputProfile::WordInlineVmlPicture
           && word_emf_form.is_none()
@@ -2848,187 +3176,290 @@ fn expand_metafile_semantic_text_item<'doc>(
           width_pt: image.width_pt,
           height_pt: image.height_pt,
         });
-      let mut stroke_runs = Vec::new();
-      let semantic_runs = semantic_runs
-        .into_iter()
-        .enumerate()
-        .map(|(index, mut run)| {
-          if let Some(form) = word_emf_form {
-            form.realize_word_text(&mut run);
-          } else if let Some(form) = recording_form {
-            form.realize_text(&mut run);
-            if record_advances && let Some(advances) = &mut run.advances {
-              form.realize_advances(advances);
+      let emf_form = emf_form.map(Arc::new);
+      let paint_runs = |image: &ImageItem<'doc>,
+                        emf_form: Option<&Arc<super::metafile::EmfDrawingForm>>,
+                        ordered_drawing: Option<&emfsdk_render::MetafileTextDrawing>,
+                        semantic_runs: Vec<ooxmlsdk_layout::render::emf_wmf::MetafileTextRun>,
+                        recorded_masks: recording::Masks| {
+        let mut stroke_runs = Vec::new();
+        let mut masked_runs = recorded_masks.iter().map(|(i, _)| *i).peekable();
+        let semantic_runs = semantic_runs
+          .into_iter()
+          .enumerate()
+          .map(|(index, mut run)| {
+            use emfsdk_render::MetafileTextSource;
+            let placement = ordered_drawing.as_ref().map(|drawing| &drawing.text[index]);
+            let source = placement.map_or(MetafileTextSource::TextOut, |item| item.source);
+            let emf_origin = emf_form
+              .as_ref()
+              .map(|form| form.realize_text(&mut run, source));
+            if let Some(form) = word_emf_form {
+              form.realize_word_text(&mut run);
+            } else if let Some(form) = recording_form {
+              form.realize_text(&mut run);
+              if record_advances && let Some(advances) = &mut run.advances {
+                form.realize_advances(advances);
+              }
             }
-          }
-          let clip = ordered_drawing.as_ref().map_or_else(
-            || {
-              run
-                .clip
-                .filter(|_| powerpoint_control || native_picture_transform.is_some())
-            },
-            |ordered| ordered.text[index].clip,
-          );
-          let fully_clipped =
-            ordered_picture_text && clip.is_some_and(|[x0, y0, x1, y1]| x0 >= x1 || y0 >= y1);
-          let workbook_font_size_pt =
-            if let common::MetafileFixedOutputProfile::LegacyExcelContentPreview {
-              font_size_twips,
-            } = image.metafile_fixed_output_profile
+            let clip = ordered_drawing.as_ref().map_or_else(
+              || {
+                run
+                  .clip
+                  .filter(|_| powerpoint_control || native_picture_transform.is_some())
+              },
+              |ordered| {
+                ordered.text[index]
+                  .clip
+                  .filter(|clip| {
+                    !emf_form
+                      .as_ref()
+                      .is_some_and(|form| form.outer_clip == Some(*clip))
+                  })
+                  .map(|clip| emf_form.as_ref().map_or(clip, |form| form.text_clip(clip)))
+              },
+            );
+            let fully_clipped =
+              ordered_picture_text && clip.is_some_and(|[x0, y0, x1, y1]| x0 >= x1 || y0 >= y1);
+            let workbook_font_size_pt =
+              if let common::MetafileFixedOutputProfile::LegacyExcelContentPreview {
+                font_size_twips,
+              } = image.metafile_fixed_output_profile
+              {
+                // Retain the missing-print-presentation fallback. A complete
+                // Excel PRINT presentation bypasses this profile and keeps
+                // its own LOGFONT/Dx; screen-cache mutations alone do not
+                // establish that Word regenerates the editable workbook.
+                run.advances = None;
+                run.width = None;
+                Some(f32::from(font_size_twips) / 20.0)
+              } else {
+                None
+              };
+            run.font_family = localized_metafile_ui_font_family(
+              run.font_family,
+              ui_language,
+              localize_signature_ui_text,
+            );
+            let mut font_size_pt = workbook_font_size_pt
+              // A form is scaled on placement. Its internal Tf and Dx can
+              // legitimately be below a point even for large, legible text.
+              .or_else(|| {
+                run.font_size.map(|size| {
+                  if emf_origin.is_some() {
+                    size
+                  } else {
+                    size * image.height_pt
+                  }
+                })
+              })
+              .unwrap_or(11.0);
+            if emf_origin.is_none() || !font_size_pt.is_finite() || font_size_pt <= 0. {
+              font_size_pt = font_size_pt.max(1.);
+            }
+            let horizontal_scale = if use_picture_metrics {
+              run.font_width_scale
+            } else {
+              excel_font_scale.map(|[horizontal, vertical]| {
+                font_size_pt *= vertical;
+                horizontal / vertical
+              })
+            };
+            let mut metafile_font = if matches!(
+              source,
+              MetafileTextSource::UnpairedSurrogate(0xd800..=0xdfff)
+            ) {
+              MetafileFont::UnpairedSurrogate
+            } else if metafile_system_font
+              || matches!(
+                source,
+                MetafileTextSource::StockFont(
+                  emfsdk::emf::EmrStockObject::SystemFont
+                    | emfsdk::emf::EmrStockObject::DeviceDefaultFont
+                )
+              )
             {
-              // Retain the missing-print-presentation fallback. A complete
-              // Excel PRINT presentation bypasses this profile and keeps
-              // its own LOGFONT/Dx; screen-cache mutations alone do not
-              // establish that Word regenerates the editable workbook.
+              MetafileFont::StockSystem
+            } else if powerpoint
+              && ordered_picture_text
+              && !matches!(run.font_charset, 0 | 2)
+              && run
+                .font_family
+                .as_deref()
+                .is_some_and(|face| face.eq_ignore_ascii_case("MT Extra"))
+            {
+              // Equation Editor previews with DEFAULT or an unknown charset
+              // print MT Extra as a mask over searchable Calibri. Explicit
+              // ANSI and SYMBOL records keep the outline face in PowerPoint.
+              MetafileFont::BitmapSymbol
+            } else {
+              MetafileFont::Outline
+            };
+            if excel_control
+              && ordered_picture_text
+              && run
+                .font_family
+                .as_deref()
+                .is_some_and(|face| face.eq_ignore_ascii_case("MS Sans Serif"))
+            {
+              // Excel prints this GDI raster face with Arial metrics. The small
+              // recording-device strikes retain their device face name in PDF.
+              run.font_family = Some("Arial".into());
+              if !run.bold && !run.italic && font_size_pt.round() <= 14.0 {
+                font_size_pt = if font_size_pt.round() <= 12.0 {
+                  11.0
+                } else {
+                  13.0
+                };
+                metafile_font = MetafileFont::MsSansSerif;
+              }
+            }
+            let masked = masked_runs.next_if_eq(&index).is_some();
+            let device_text = if fully_clipped {
+              false
+            } else if masked {
+              true
+            } else if let Some(form) = powerpoint_emf
+              && let Some(strokes) =
+                stroke_font::turned_strokes(&run, image, form, font_size_pt, clip)
+            {
+              stroke_runs.push((index, strokes));
+              font_size_pt *= form.pixel_aspect();
+              true
+            } else {
+              false
+            };
+            if device_text {
+              run.font_family = Some("Calibri".into());
               run.advances = None;
               run.width = None;
-              Some(f32::from(font_size_twips) / 20.0)
-            } else {
-              None
-            };
-          run.font_family = localized_metafile_ui_font_family(
-            run.font_family,
-            ui_language,
-            localize_signature_ui_text,
-          );
-          let mut font_size_pt = workbook_font_size_pt
-            .or_else(|| run.font_size.map(|size| size * image.height_pt))
-            .unwrap_or(11.0)
-            .max(1.0);
-          let horizontal_scale = if use_picture_metrics {
-            run.font_width_scale
-          } else {
-            excel_font_scale.map(|[horizontal, vertical]| {
-              font_size_pt *= vertical;
-              horizontal / vertical
-            })
-          };
-          let mut metafile_font = if metafile_system_font {
-            MetafileFont::StockSystem
-          } else if powerpoint
-            && ordered_picture_text
-            && !matches!(run.font_charset, 0 | 2)
-            && run
-              .font_family
-              .as_deref()
-              .is_some_and(|face| face.eq_ignore_ascii_case("MT Extra"))
-          {
-            // Equation Editor previews with DEFAULT or an unknown charset
-            // print MT Extra as a mask over searchable Calibri. Explicit
-            // ANSI and SYMBOL records keep the outline face in PowerPoint.
-            MetafileFont::BitmapSymbol
-          } else {
-            MetafileFont::Outline
-          };
-          if excel_control
-            && ordered_picture_text
-            && run
-              .font_family
-              .as_deref()
-              .is_some_and(|face| face.eq_ignore_ascii_case("MS Sans Serif"))
-          {
-            // Excel prints this GDI raster face with Arial metrics. The small
-            // recording-device strikes retain their device face name in PDF.
-            run.font_family = Some("Arial".into());
-            if !run.bold && !run.italic && font_size_pt.round() <= 14.0 {
-              font_size_pt = if font_size_pt.round() <= 12.0 {
-                11.0
-              } else {
-                13.0
-              };
-              metafile_font = MetafileFont::MsSansSerif;
             }
-          }
-          let stroke_text = if !fully_clipped
-            && let Some(form) = powerpoint_emf
-            && let Some(strokes) =
-              stroke_font::turned_strokes(&run, &image, form, font_size_pt, clip)
-          {
-            stroke_runs.push((index, strokes));
-            font_size_pt *= form.pixel_aspect();
-            run.font_family = Some("Calibri".into());
-            run.advances = None;
-            run.width = None;
-            true
-          } else {
-            false
-          };
-          PageItem::Text(Box::new(TextItem {
-            x_pt: image.x_pt + run.x * image.width_pt,
-            y_pt: image.y_pt + run.y * image.height_pt,
-            line_height_pt: (font_size_pt * 1.15).max(1.0),
-            wordprocessing_line_metrics: None,
-            origin_is_baseline: false,
-            line_metrics_participant: true,
-            paint_clip: clip.map(|edges| PaintClipRect {
-              x_pt: image.x_pt + edges[0] * image.width_pt,
-              y_pt: image.y_pt + edges[1] * image.height_pt,
-              width_pt: (edges[2] - edges[0]).max(0.0) * image.width_pt,
-              height_pt: (edges[3] - edges[1]).max(0.0) * image.height_pt,
-            }),
-            page_culling_bounds: picture_text_owner,
-            text: Cow::Owned(run.text),
-            style: TextStyle {
-              font_family: run.font_family.map(Cow::Owned),
-              font_size_pt,
-              horizontal_scale,
-              bold: run.bold,
-              italic: run.italic,
-              // MS-EMF's text records use the current DC text color. Once
-              // the text is visibly lifted out of the raster, keep that color
-              // for cached content previews as well as ordinary VML pictures.
-              // Legacy Excel regenerates text from BIFF, so its existing
-              // workbook-owned color policy must not follow the cached EMF.
-              color: if native_picture_transform.is_some()
-                || (paint_native_text && workbook_font_size_pt.is_none())
-              {
-                RgbColor {
-                  r: run.color[0],
-                  g: run.color[1],
-                  b: run.color[2],
-                }
-              } else {
-                RgbColor::default()
-              },
-              // GDI supplied a character origin for each letter of this
-              // string. Optional OpenType ligatures would merge those cells.
-              ligatures: (ordered_picture_text && run.advances.is_some())
-                .then(common::OpenTypeLigatures::default),
-              semantic_only: !paint_native_text || fully_clipped,
-              // The recording DC owns the character advances, including
-              // the integer TJ corrections for PowerPoint captions.
-              office_text_array: record_advances
-                && (ordered_picture_text || control_form.is_some()),
-              metafile_reference_baseline: true,
-              metafile_font,
-              rotation_deg: run.rotation_degrees,
-              bitmap_semantic_text: stroke_text,
-              opacity: if stroke_text { 0.0 } else { 1.0 },
-              semantic_character_advances_pt: run.advances.map(|advances| {
-                advances
-                  .into_iter()
-                  .map(|advance| advance * image.width_pt)
-                  .collect()
+            PageItem::Text(Box::new(TextItem {
+              x_pt: image.x_pt + emf_origin.map_or(run.x * image.width_pt, |origin| origin[0]),
+              y_pt: image.y_pt + emf_origin.map_or(run.y * image.height_pt, |origin| origin[1]),
+              line_height_pt: (font_size_pt * 1.15).max(1.0),
+              wordprocessing_line_metrics: None,
+              origin_is_baseline: false,
+              line_metrics_participant: true,
+              paint_clip: clip.map(|edges| PaintClipRect {
+                x_pt: image.x_pt + edges[0] * image.width_pt,
+                y_pt: image.y_pt + edges[1] * image.height_pt,
+                width_pt: (edges[2] - edges[0]).max(0.0) * image.width_pt,
+                height_pt: (edges[3] - edges[1]).max(0.0) * image.height_pt,
               }),
-              ..TextStyle::default()
-            },
-            rotation_center_pt: None,
-            hyperlink_url: None,
-            dynamic_field: None,
-            form_widget_id: None,
-            paragraph_bidi: false,
-            word_spacing_pt: 0.0,
-            preserve_text_portion: false,
-            decoration_span_start_x_pt: None,
-            pdf_text_segmentation: common::PdfTextSegmentation::Line,
-            source_path: None,
-            semantic_target_width_pt: native_picture_transform
-              .is_none()
-              .then(|| run.width.map(|width| width * image.width_pt))
-              .flatten(),
-          }))
-        })
-        .collect::<Vec<_>>();
+              page_culling_bounds: picture_text_owner,
+              text: Cow::Owned(run.text),
+              style: TextStyle {
+                font_family: run.font_family.map(Cow::Owned),
+                font_size_pt,
+                horizontal_scale,
+                bold: run.bold,
+                italic: run.italic,
+                // MS-EMF's text records use the current DC text color. Once
+                // the text is visibly lifted out of the raster, keep that color
+                // for cached content previews as well as ordinary VML pictures.
+                // Legacy Excel regenerates text from BIFF, so its existing
+                // workbook-owned color policy must not follow the cached EMF.
+                color: if native_picture_transform.is_some()
+                  || (paint_native_text && workbook_font_size_pt.is_none())
+                {
+                  RgbColor {
+                    r: run.color[0],
+                    g: run.color[1],
+                    b: run.color[2],
+                  }
+                } else {
+                  RgbColor::default()
+                },
+                // GDI supplied a character origin for each letter of this
+                // string. Optional OpenType ligatures would merge those cells.
+                ligatures: (ordered_picture_text && run.advances.is_some())
+                  .then(common::OpenTypeLigatures::default),
+                semantic_only: !paint_native_text || fully_clipped,
+                // The recording DC owns the character advances, including
+                // the integer TJ corrections for PowerPoint captions.
+                office_text_array: record_advances
+                  && (ordered_picture_text || control_form.is_some()),
+                metafile_reference_baseline: true,
+                emf_text: emf_form.filter(|_| recorded_text).map(|form| {
+                  use super::metafile::{EmfTextEncoding, EmfTextFrame};
+                  let encoding = if let MetafileTextSource::DriverString { em_size, .. } = source {
+                    EmfTextEncoding::Driver { em_size }
+                  } else if source == MetafileTextSource::TextOut && run.advances.is_none() {
+                    EmfTextEncoding::Ansi
+                  } else if run.font_charset == 0
+                    && placement.is_none_or(|p| p.glyph_indices.is_none())
+                  {
+                    EmfTextEncoding::WinAnsi
+                  } else {
+                    EmfTextEncoding::Unicode
+                  };
+                  EmfTextFrame {
+                    form: Arc::clone(form),
+                    encoding,
+                    glyph_indices: placement.and_then(|p| p.glyph_indices.clone()),
+                    recording_step: placement.and_then(|item| item.recording_step),
+                    vertical_advances: placement
+                      .and_then(|item| item.vertical_advances.as_deref())
+                      .map(|deltas| {
+                        deltas
+                          .iter()
+                          .map(|&dy| form.frame.text_size_pt([0., dy])[1])
+                          .collect()
+                      }),
+                  }
+                }),
+                metafile_font,
+                rotation_deg: run.rotation_degrees,
+                bitmap_semantic_text: device_text,
+                opacity: if device_text {
+                  0.0
+                } else {
+                  match source {
+                    MetafileTextSource::DriverString { alpha, .. } => f32::from(alpha) / 255.,
+                    _ => 1.,
+                  }
+                },
+                semantic_character_advances_pt: run.advances.map(|mut advances| {
+                  if emf_origin.is_none() {
+                    for advance in &mut advances {
+                      *advance *= image.width_pt;
+                    }
+                  }
+                  advances.into()
+                }),
+                ..TextStyle::default()
+              },
+              rotation_center_pt: None,
+              hyperlink_url: None,
+              dynamic_field: None,
+              form_widget_id: None,
+              paragraph_bidi: false,
+              word_spacing_pt: 0.0,
+              preserve_text_portion: false,
+              decoration_span_start_x_pt: None,
+              pdf_text_segmentation: common::PdfTextSegmentation::Line,
+              source_path: None,
+              semantic_target_width_pt: native_picture_transform
+                .is_none()
+                .then(|| run.width.map(|width| width * image.width_pt))
+                .flatten(),
+            }))
+          })
+          .collect::<Vec<_>>();
+        recording::Text {
+          runs: semantic_runs,
+          strokes: stroke_runs,
+          masks: recorded_masks,
+        }
+      };
+      let text = paint_runs(
+        &image,
+        emf_form.as_ref(),
+        ordered_drawing.as_ref(),
+        semantic_runs,
+        recorded_masks,
+      );
       if let Some(mut ordered) = ordered_drawing {
         if let Some(form) = recording_form.filter(|_| use_picture_metrics) {
           form.realize_picture(&mut ordered.drawing);
@@ -3037,77 +3468,29 @@ fn expand_metafile_semantic_text_item<'doc>(
         // runs with contiguous drawing spans, preserving later overpainting.
         image.data = Cow::Borrowed(&[]);
         image.metafile_native_size = false;
-        let mut items = Vec::new();
-        // The VML host's solid background belongs beneath the complete
-        // presentation, including in the gaps between EMF+ and GetDC intervals.
-        if let Some([r, g, b]) = image.metafile_background_color.take() {
-          items.push(PageItem::Rect(RectItem {
-            x_pt: image.x_pt,
-            y_pt: image.y_pt,
-            width_pt: image.width_pt,
-            height_pt: image.height_pt,
-            fill: Some(RectFill::Solid {
-              color: RgbColor { r, g, b },
-              opacity: 1.0,
-            }),
-            stroke: None,
-            stroke_opacity: 1.0,
-          }));
-        }
-        let word_pattern = recording_form
+        let group_form = recording_form
           .filter(|_| {
             word_inline_wmf
               && ordered
                 .drawing
                 .operations
                 .iter()
-                .any(|op| matches!(op, emfsdk::render::MetafileVectorDraw::Pattern { .. }))
+                .any(|op| matches!(op, emfsdk_render::MetafileVectorDraw::Pattern { .. }))
           })
-          .map(|form| form.word_pattern());
-        let mut operations = ordered.drawing.operations.into_iter();
-        let mut preceding = 0;
-        let mut push_drawing = |items: &mut Vec<PageItem<'doc>>, operations: Vec<_>| {
-          if !operations.is_empty() {
-            let mut layer = image.clone();
-            layer.metafile_drawing = Some(Box::new(MetafileDrawingLayer {
-              control: None,
-              word_pattern,
-              fractional_clip: emf_recording,
-              drawing: emfsdk::render::MetafileVectorDrawing { operations },
-              display_size_pt: excel_drawingml
-                .then_some((control_bounds.width_pt, control_bounds.height_pt)),
-            }));
-            items.push(PageItem::Image(layer));
-            image.alt_text = None;
-            image.hyperlink_url = None;
-          }
-        };
-        let mut strokes = stroke_runs.into_iter().peekable();
-        for (index, (placement, run)) in ordered.text.into_iter().zip(semantic_runs).enumerate() {
-          push_drawing(
-            &mut items,
-            operations
-              .by_ref()
-              .take(placement.preceding_operations - preceding)
-              .chain(strokes.next_if(|(i, _)| *i == index).map(|(_, op)| op))
-              .collect(),
-          );
-          preceding = placement.preceding_operations;
-          items.push(run);
-        }
-        push_drawing(&mut items, operations.collect());
-        return PageItem::Group {
-          mask: None,
-          clip: group_clip,
+          .map(|form| super::metafile::Recording::WordPattern(form.word_pattern()))
+          .or_else(|| emf_form.map(super::metafile::Recording::Emf));
+        let picture = recording::Picture {
+          image,
+          form: group_form,
+          fractional_clip: emf_recording,
           transform: native_picture_transform,
-          blend_mode: common::BlendMode::Normal,
-          opacity: 1.0,
-          flatten_identity: false,
-          // A label belongs to the picture and has its own baseline.
-          inherit_text_line_owner: false,
-          items,
+          clip: group_clip,
+          display_size_pt: excel_drawingml
+            .then_some((control_bounds.width_pt, control_bounds.height_pt)),
         };
+        return picture.group(ordered, text, &paint_runs, &mut remaining_mask_pixels);
       }
+      let semantic_runs = text.runs;
       if semantic_runs.is_empty() && solid_rects.is_empty() && bitmap_layers.is_empty() {
         if control_frame.is_some() {
           let bounds = control_bounds;
@@ -3185,6 +3568,7 @@ fn expand_metafile_semantic_text_item<'doc>(
         // Transform origins, outlines and advances together. The host clip,
         // background and vector prefix already have their own coordinates.
         items.push(PageItem::Group {
+          recording: None,
           mask: None,
           clip: None,
           transform: Some(common::Transform {
@@ -3206,6 +3590,7 @@ fn expand_metafile_semantic_text_item<'doc>(
       // counterexample: fixed output writes its Arial/localized UI labels in
       // the page stream, which also makes their real text styles observable.
       PageItem::Group {
+        recording: None,
         mask: None,
         clip: native_picture_transform.and(group_clip),
         transform: native_picture_transform,
@@ -3401,6 +3786,7 @@ fn page_item_from_common<'doc>(
       text_metrics,
     )),
     common::DisplayItem::Group(group) => Some(PageItem::Group {
+      recording: None,
       mask: group.mask.as_ref().map(image_item_from_common),
       clip: group.clip.clone(),
       transform: group.transform,
@@ -3445,38 +3831,91 @@ fn image_page_item_from_common<'doc>(
     return PageItem::Image(image);
   }
 
-  let style = missing_linked_image_text_style(ui_language);
-  let text = missing_linked_image_text(ui_language);
+  let resource = ooxmlsdk_layout::localization::office_missing_linked_image_resource(ui_language);
+  missing_picture_group(
+    image,
+    resource.text,
+    resource.font_family,
+    false,
+    text_metrics,
+  )
+}
+
+fn missing_picture_group<'doc>(
+  image: ImageItem<'doc>,
+  text: &str,
+  font_family: &'static str,
+  rejected_metafile: bool,
+  text_metrics: &mut TextMetrics,
+) -> PageItem<'doc> {
+  let mut style = missing_picture_text_style(font_family);
   let legacy = image.is_missing_doc_picture();
-  let (left, top, right) = if legacy {
-    (19.68, 5.04, 0.0)
-  } else {
-    (3.5, 0.84, 1.5)
-  };
-  let text_x_pt = image.x_pt + left;
-  let text_y_pt = image.y_pt + top;
-  let max_width_pt = (image.width_pt - left - right).max(0.0);
-  let clip = Some(PaintClipRect {
+  let mut clip = PaintClipRect {
     x_pt: image.x_pt,
     y_pt: image.y_pt,
     width_pt: image.width_pt,
     height_pt: image.height_pt,
-  });
+  };
+  let (text_x_pt, text_y_pt, line_height_pt, lines) = if rejected_metafile {
+    // The resource is laid out by GDI+ in a ten-dot Tahoma em. The
+    // Chinese message uses linked SimSun ink at 110%, retaining Tahoma's
+    // margin, baseline and line pitch. The printer uses 600 dots/inch.
+    const EM: f32 = 1.2;
+    const UNIT: f32 = EM / 2048.;
+    const MARGIN: f32 = 341. * UNIT; // round(2048 / 6)
+    const BASELINE: f32 = 2049. * UNIT;
+    const LINE: f32 = (2049. + 423.) * UNIT;
+    clip.x_pt += 3.24;
+    clip.y_pt += 0.84;
+    clip.width_pt = (clip.width_pt - 4.08).max(0.);
+    clip.height_pt = (clip.height_pt - 1.68).max(0.);
+    let width = clip.width_pt - 2. * MARGIN;
+    let lines = if font_family == "SimSun" {
+      const ADVANCE: f32 = 2320. * UNIT; // round(2048 * 1.1 * 1.03)
+      style.font_size_pt = EM * 1.1;
+      style.metafile_advance_scale = Some(ADVANCE / style.font_size_pt);
+      wrap_missing_picture_cjk(text, (width / ADVANCE).floor() as usize)
+    } else {
+      style = missing_picture_text_style("Tahoma");
+      style.font_size_pt = EM;
+      style.metafile_advance_scale = Some(1.03);
+      wrap_missing_picture_text(text, &style, width, text_metrics)
+    };
+    style.gdiplus_label = true;
+    (clip.x_pt + MARGIN, clip.y_pt + BASELINE, LINE, lines)
+  } else {
+    let (left, top, right) = if legacy {
+      (19.68, 5.04, 0.)
+    } else {
+      (3.5, 0.84, 1.5)
+    };
+    let width = (image.width_pt - left - right).max(0.);
+    (
+      image.x_pt + left,
+      image.y_pt + top,
+      1.2,
+      wrap_missing_picture_text(text, &style, width, text_metrics),
+    )
+  };
   let mut items = Vec::with_capacity(3);
   items.push(PageItem::Image(image));
   items.extend(
-    wrap_missing_linked_image_text(text, &style, max_width_pt, text_metrics)
+    lines
       .into_iter()
       .enumerate()
+      .take_while(|(i, _)| {
+        !rejected_metafile
+          || (clip.width_pt > 0. && *i as f32 * line_height_pt + 0.36 <= clip.height_pt)
+      })
       .map(|(line_index, text)| {
         PageItem::Text(Box::new(TextItem {
           x_pt: text_x_pt,
-          y_pt: text_y_pt + line_index as f32 * 1.2,
-          line_height_pt: 1.2,
+          y_pt: text_y_pt + line_index as f32 * line_height_pt,
+          line_height_pt,
           wordprocessing_line_metrics: None,
-          origin_is_baseline: false,
+          origin_is_baseline: rejected_metafile,
           line_metrics_participant: true,
-          paint_clip: clip,
+          paint_clip: Some(clip),
           page_culling_bounds: None,
           text: Cow::Owned(text),
           style: style.clone(),
@@ -3495,26 +3934,21 @@ fn image_page_item_from_common<'doc>(
       }),
   );
   PageItem::Group {
+    recording: None,
     mask: None,
     clip: None,
     transform: None,
     blend_mode: common::BlendMode::Normal,
     opacity: 1.0,
-    // The DOC frame, stock icon and glyph outlines are direct page
-    // operations. The fully opaque canvas needs no transparency group.
-    flatten_identity: legacy,
+    // Office paints the opaque frame directly. A transparency group clips
+    // the outer half of a thin border at fractional device positions.
+    flatten_identity: legacy || rejected_metafile,
     inherit_text_line_owner: true,
     items,
   }
 }
 
-fn missing_linked_image_text(ui_language: Option<&str>) -> &'static str {
-  ooxmlsdk_layout::localization::office_missing_linked_image_resource(ui_language).text
-}
-
-fn missing_linked_image_text_style(ui_language: Option<&str>) -> TextStyle<'static> {
-  let font_family =
-    ooxmlsdk_layout::localization::office_missing_linked_image_resource(ui_language).font_family;
+fn missing_picture_text_style(font_family: &'static str) -> TextStyle<'static> {
   TextStyle {
     font_family: Some(Cow::Borrowed(font_family)),
     east_asia_font_family: Some(Cow::Borrowed(font_family)),
@@ -3530,7 +3964,26 @@ fn missing_linked_image_text_style(ui_language: Option<&str>) -> TextStyle<'stat
   }
 }
 
-fn wrap_missing_linked_image_text(
+fn wrap_missing_picture_cjk(mut text: &str, cells: usize) -> Vec<String> {
+  let mut lines = Vec::new();
+  while let Some((mut end, next)) = text.char_indices().nth(cells.max(1)) {
+    // Keep the ideographic full stop with the preceding character.
+    if cells > 1
+      && next == '。'
+      && let Some((last, _)) = text[..end].char_indices().next_back()
+    {
+      end = last;
+    }
+    lines.push(text[..end].to_owned());
+    text = &text[end..];
+  }
+  if !text.is_empty() {
+    lines.push(text.to_owned());
+  }
+  lines
+}
+
+fn wrap_missing_picture_text(
   text: &str,
   style: &TextStyle<'_>,
   max_width_pt: f32,
@@ -3572,6 +4025,7 @@ fn paint_group_item<'doc>(
     ))),
     PageItem::Image(image) => PaintItem::Image(image),
     PageItem::Group {
+      recording,
       mask,
       clip,
       transform,
@@ -3581,6 +4035,7 @@ fn paint_group_item<'doc>(
       inherit_text_line_owner,
       items,
     } => PaintItem::Group {
+      recording,
       mask,
       clip,
       transform,
@@ -3951,6 +4406,7 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
       )
       .flatten(),
     pdf_glyph_outlines: style.pdf_glyph_outlines,
+    gdiplus_label: false,
     pdf_glyph_outline_options: style.pdf_glyph_outline_options.as_deref().cloned(),
     bold: style.bold,
     italic: style.italic,
@@ -3966,6 +4422,7 @@ fn text_style_from_common<'doc>(style: &'doc common::TextStyle<'static>) -> Text
     bitmap_semantic_text: false,
     pdf_painted_artifact: style.pdf_painted_artifact,
     metafile_reference_baseline: false,
+    emf_text: None,
     metafile_font: MetafileFont::Outline,
     metafile_advance_scale: None,
     rotation_deg: style.rotation_degrees,
@@ -4073,6 +4530,7 @@ fn coalesced_writer_text_items<'doc>(
       }
       PageItem::Image(image) => output.push(PageItem::Image(image)),
       PageItem::Group {
+        recording,
         mask,
         clip,
         transform,
@@ -4083,6 +4541,7 @@ fn coalesced_writer_text_items<'doc>(
         items,
       } => {
         output.push(PageItem::Group {
+          recording,
           mask,
           clip,
           transform,
@@ -5459,7 +5918,8 @@ pub(super) fn text_requires_glyph_outlines(style: &TextStyle<'_>) -> bool {
   // PDF text for search/accessibility.
   !style.semantic_only
     && (style.pdf_glyph_outlines
-      || (style.opacity > f32::EPSILON && style.opacity < 1.0 - f32::EPSILON))
+      // A driver string retains its native text and translucent brush.
+      || (style.emf_text.is_none() && style.opacity > f32::EPSILON && style.opacity < 1.0 - f32::EPSILON))
 }
 
 /// Preserve laid-out glyph positions independently of the realized paint em.
@@ -5564,7 +6024,18 @@ fn shaped_pdf_glyphs(
   word_spacing_pt: f32,
   text_metrics: &mut TextMetrics,
 ) -> Option<PaintGlyphRun> {
-  if style.bitmap_semantic_text {
+  if let Some(ids) = style
+    .emf_text
+    .as_ref()
+    .and_then(|frame| frame.glyph_indices.as_deref())
+  {
+    let advances = style.semantic_character_advances_pt.as_deref()?;
+    if ids.len() != advances.len() || ids.len() != text.len() {
+      return None;
+    }
+    return nominal_pdf_glyphs(text, style, text_metrics, Some(advances));
+  }
+  if style.bitmap_semantic_text || style.metafile_font == MetafileFont::UnpairedSurrogate {
     return nominal_pdf_glyphs(text, style, text_metrics, None);
   }
   if style.spreadsheet_printer_cells(text)
@@ -5837,6 +6308,12 @@ fn nominal_pdf_glyphs(
       .filter_map(|c| charmap.map(c))
       .find(|&g| metrics.advance_width(g) == Some(width))
   });
+  // ETO_GLYPH_INDEX is pre-shaped in the selected physical font.
+  // Preserve one blank semantic cell per glyph, as in the Office PDF.
+  let indices = style
+    .emf_text
+    .as_ref()
+    .and_then(|frame| frame.glyph_indices.as_deref());
   let mut width_pt = 0.0;
   let glyphs = text
     .char_indices()
@@ -5847,10 +6324,21 @@ fn nominal_pdf_glyphs(
       } else {
         character
       };
-      let glyph = charmap
-        .map(code)
-        .or_else(|| *replacement)
-        .unwrap_or(skrifa::GlyphId::NOTDEF);
+      let glyph = if let Some(ids) = indices {
+        let id = u32::from(ids[index]);
+        if id < metrics.glyph_count() {
+          skrifa::GlyphId::new(id)
+        } else {
+          skrifa::GlyphId::NOTDEF
+        }
+      } else if style.metafile_font == MetafileFont::UnpairedSurrogate {
+        skrifa::GlyphId::NOTDEF
+      } else {
+        charmap
+          .map(code)
+          .or_else(|| *replacement)
+          .unwrap_or(skrifa::GlyphId::NOTDEF)
+      };
       let advance = advances.map_or_else(
         || metrics.advance_width(glyph).unwrap_or_default(),
         |a| a[index] / size,
@@ -6140,6 +6628,14 @@ fn semantic_advance_for_text_range(
 #[cfg(test)]
 mod tests {
   #[test]
+  fn missing_picture_wrap_keeps_the_final_stop_with_the_last_character() {
+    use super::wrap_missing_picture_cjk as wrap;
+    assert_eq!(wrap("无法显示该图片。", 7), ["无法显示该图", "片。"]);
+    assert_eq!(wrap("图片。", 0), ["图", "片", "。"]);
+    assert_eq!(wrap("图片。", usize::MAX), ["图片。"]);
+  }
+
+  #[test]
   fn page_edge_culling_preserves_the_visible_part_of_a_path_stroke() {
     let stroke = super::common::Stroke {
       width: super::common::Pt(4.0),
@@ -6381,7 +6877,7 @@ mod tests {
     }
     .to_bytes()
     .unwrap();
-    let runs = emfsdk::render::extract_metafile_text_runs(&data, Some("image/x-emf"));
+    let runs = emfsdk_render::extract_metafile_text_runs(&data, Some("image/x-emf"));
     assert_eq!(
       runs.len(),
       1,
@@ -6447,7 +6943,9 @@ mod tests {
         let super::PageItem::Group { items, .. } = super::expand_metafile_semantic_text_item(
           super::PageItem::Image(image),
           None,
-          super::MetafileTextContext {
+          &mut super::MetafileTextContext {
+            printer_fonts: Default::default(),
+            bitmap_frames: Default::default(),
             ui_language: Some(ui),
             options: &Default::default(),
             powerpoint: false,
@@ -6535,7 +7033,9 @@ mod tests {
       } = super::expand_metafile_semantic_text_item(
         PageItem::Image(image),
         None,
-        super::MetafileTextContext {
+        &mut super::MetafileTextContext {
+          printer_fonts: Default::default(),
+          bitmap_frames: Default::default(),
           ui_language: None,
           options: &Default::default(),
           powerpoint: false,
@@ -6624,7 +7124,9 @@ mod tests {
       } = expand_metafile_semantic_text_item(
         PageItem::Image(image),
         None,
-        super::MetafileTextContext {
+        &mut super::MetafileTextContext {
+          printer_fonts: Default::default(),
+          bitmap_frames: Default::default(),
           ui_language: None,
           options: &Default::default(),
           powerpoint: false,
@@ -6668,7 +7170,9 @@ mod tests {
     let super::PageItem::Group { items, .. } = super::expand_metafile_semantic_text_item(
       super::PageItem::Image(colored_metafile_preview(false)),
       None,
-      super::MetafileTextContext {
+      &mut super::MetafileTextContext {
+        printer_fonts: Default::default(),
+        bitmap_frames: Default::default(),
         ui_language: None,
         options: &Default::default(),
         powerpoint: false,
@@ -6710,7 +7214,9 @@ mod tests {
     let super::PageItem::Group { items, .. } = super::expand_metafile_semantic_text_item(
       super::PageItem::Image(image),
       None,
-      super::MetafileTextContext {
+      &mut super::MetafileTextContext {
+        printer_fonts: Default::default(),
+        bitmap_frames: Default::default(),
         ui_language: None,
         options: &Default::default(),
         powerpoint: false,
@@ -6741,7 +7247,9 @@ mod tests {
     let super::PageItem::Group { items, .. } = super::expand_metafile_semantic_text_item(
       super::PageItem::Image(image),
       None,
-      super::MetafileTextContext {
+      &mut super::MetafileTextContext {
+        printer_fonts: Default::default(),
+        bitmap_frames: Default::default(),
         ui_language: None,
         options: &Default::default(),
         powerpoint: false,
@@ -7997,6 +8505,51 @@ mod tests {
     }))
   }
 
+  fn audit_text(text: super::PaintText<'_>) -> super::PdfFontAudit {
+    super::conversion_font_audit_for_direct(&super::PaintDocument {
+      pages: vec![super::PaintPage {
+        width_pt: 595.32,
+        height_pt: 841.92,
+        items: vec![super::PaintItem::Text(Box::new(text))],
+      }],
+    })
+  }
+
+  #[test]
+  fn metafile_surrogate_audit_distinguishes_a_literal_replacement_character() {
+    let common::DisplayItem::Text(mut run) = text_item(point(72.0, 90.0), None, 0.0) else {
+      unreachable!()
+    };
+    run.text = Cow::Borrowed("\u{fffd}");
+    run.style.color = run.color;
+    run.style.font_family = Some("Calibri".into());
+    run.style.font_size = common::Pt(12.0);
+    let mut item = super::text_item_from_common(&run);
+    item.style.metafile_font = super::MetafileFont::UnpairedSurrogate;
+    let mut text =
+      super::PaintText::from_layout_text(item, None, None, 595.32, &mut super::TextMetrics::new());
+    assert!(super::text_emits_glyphs(&text.item.style));
+    let glyphs = &text.portions[0].glyphs.as_ref().unwrap()[0].glyphs;
+    assert_eq!(glyphs.len(), 1);
+    assert_eq!(glyphs[0].text_range, 0.."\u{fffd}".len());
+    assert_eq!(glyphs[0].glyph_id, 0);
+    assert_eq!(super::prepared_pdf_semantic_text(&text, None), " ");
+    let audit = audit_text(text.clone());
+    assert_eq!(audit.unpaired_surrogate_glyph_count, 1);
+    assert!(audit.issues.is_empty());
+
+    // Keep the same missing glyph. Only its origin changes.
+    text.item.style.metafile_font = super::MetafileFont::Outline;
+    assert_eq!(super::prepared_pdf_semantic_text(&text, None), "\u{fffd}");
+    let audit = audit_text(text);
+    assert_eq!(audit.unpaired_surrogate_glyph_count, 0);
+    assert_eq!(audit.issues.len(), 1);
+    assert_eq!(
+      audit.issues[0].kind,
+      crate::PdfFontAuditIssueKind::MissingGlyph
+    );
+  }
+
   #[test]
   fn bitmap_carrier_notdef_does_not_hide_visible_missing_glyphs() {
     let common::DisplayItem::Text(mut run) = text_item(point(72.0, 90.0), None, 0.0) else {
@@ -8022,14 +8575,7 @@ mod tests {
       let mut text = text.clone();
       text.item.style.bitmap_semantic_text = bitmap;
       text.item.style.opacity = if bitmap { 0.0 } else { 1.0 };
-      let document = super::PaintDocument {
-        pages: vec![super::PaintPage {
-          width_pt: 595.32,
-          height_pt: 841.92,
-          items: vec![super::PaintItem::Text(Box::new(text))],
-        }],
-      };
-      let audit = super::conversion_font_audit_for_direct(&document);
+      let audit = audit_text(text);
       assert_eq!(audit.issues.len(), usize::from(!bitmap));
       if !bitmap {
         assert_eq!(
@@ -8705,6 +9251,7 @@ mod tests {
     }
     fn group(items: Vec<super::PaintItem<'_>>) -> super::PaintItem<'_> {
       super::PaintItem::Group {
+        recording: None,
         mask: None,
         clip: None,
         transform: None,

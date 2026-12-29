@@ -1,0 +1,16 @@
+{
+  "Types": [
+    {
+      "ClassName": "Cell",
+      "AddChildren": [
+        {
+          "Name": "visio:SolutionXML_Type/visio:SolutionXML",
+          "PropertyName": "SolutionXml",
+          "PropertyComments": "Application-specific XML stored in an extendable ShapeSheet cell.",
+          "Optional": true,
+          "AfterName": "visio:RefBy_Type/visio:RefBy"
+        }
+      ]
+    }
+  ]
+}

@@ -1,13 +1,13 @@
 [package]
 name = "ooxmlsdk-visio"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/ooxmlsdk-visio"
-description = "Visio sheet model for ooxmlsdk"
+description = "Create and edit Visio drawings and ShapeSheet values with ooxmlsdk"
 keywords = ["visio", "vsdx", "shapesheet", "openxml", "office"]
 categories.workspace = true
 readme = "README.md"

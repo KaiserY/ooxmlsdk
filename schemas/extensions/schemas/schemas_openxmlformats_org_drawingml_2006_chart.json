@@ -1,0 +1,242 @@
+{
+  "Xmlns": [
+    "c:CT_Area3DChartExtension/c:ext",
+    "c:CT_Area3DChartExtensionList/c:extLst",
+    "c:CT_AreaChartExtension/c:ext",
+    "c:CT_AreaChartExtensionList/c:extLst",
+    "c:CT_AreaSerExtension/c:ext",
+    "c:CT_AreaSerExtensionList/c:extLst",
+    "c:CT_Bar3DChartExtension/c:ext",
+    "c:CT_Bar3DChartExtensionList/c:extLst",
+    "c:CT_BarChartExtension/c:ext",
+    "c:CT_BarChartExtensionList/c:extLst",
+    "c:CT_BarSerExtension/c:ext",
+    "c:CT_BarSerExtensionList/c:extLst",
+    "c:CT_BubbleChartExtension/c:ext",
+    "c:CT_BubbleChartExtensionList/c:extLst",
+    "c:CT_BubbleSerExtension/c:ext",
+    "c:CT_BubbleSerExtensionList/c:extLst",
+    "c:CT_CatAxExtension/c:ext",
+    "c:CT_CatAxExtensionList/c:extLst",
+    "c:CT_Chart/c:chart",
+    "c:CT_ChartExtensionList/c:extLst",
+    "c:CT_RelId/c:chart",
+    "c:CT_ChartSpaceExtension/c:ext",
+    "c:CT_ChartSpaceExtensionList/c:extLst",
+    "c:CT_DLblExtension/c:ext",
+    "c:CT_DLblExtensionList/c:extLst",
+    "c:CT_DLblsExtension/c:ext",
+    "c:CT_DLblsExtensionList/c:extLst",
+    "c16r3:CT_DataDisplayOptions16/c:ext",
+    "c:CT_DateAxExtension/c:ext",
+    "c:CT_DateAxExtensionList/c:extLst",
+    "c:CT_Extension/c:ext",
+    "c:CT_ExtensionList/c:extLst",
+    "c:CT_Line3DChartExtension/c:ext",
+    "c:CT_Line3DChartExtensionList/c:extLst",
+    "c:CT_LineChartExtension/c:ext",
+    "c:CT_LineChartExtensionList/c:extLst",
+    "c:CT_LineSerExtension/c:ext",
+    "c:CT_LineSerExtensionList/c:extLst",
+    "c:CT_MultiLvlStrRefExtension/c:ext",
+    "c:CT_MultiLvlStrRefExtensionList/c:extLst",
+    "c:CT_NumRefExtension/c:ext",
+    "c:CT_NumRefExtensionList/c:extLst",
+    "c:CT_Pie3DChartExtension/c:ext",
+    "c:CT_Pie3DChartExtensionList/c:extLst",
+    "c:CT_PieChartExtension/c:ext",
+    "c:CT_PieChartExtensionList/c:extLst",
+    "c:CT_PieSerExtension/c:ext",
+    "c:CT_PieSerExtensionList/c:extLst",
+    "c:CT_RadarChartExtension/c:ext",
+    "c:CT_RadarChartExtensionList/c:extLst",
+    "c:CT_RadarSerExtension/c:ext",
+    "c:CT_RadarSerExtensionList/c:extLst",
+    "c:CT_ScatterChartExtension/c:ext",
+    "c:CT_ScatterChartExtensionList/c:extLst",
+    "c:CT_ScatterSerExtension/c:ext",
+    "c:CT_ScatterSerExtensionList/c:extLst",
+    "c:CT_SerAxExtension/c:ext",
+    "c:CT_SerAxExtensionList/c:extLst",
+    "c:CT_StockChartExtension/c:ext",
+    "c:CT_StockChartExtensionList/c:extLst",
+    "c:CT_StrDataExtension/c:ext",
+    "c:CT_StrDataExtensionList/c:extLst",
+    "c:CT_StrRefExtension/c:ext",
+    "c:CT_StrRefExtensionList/c:extLst",
+    "c:CT_Surface3DChartExtension/c:ext",
+    "c:CT_Surface3DChartExtensionList/c:extLst",
+    "c:CT_SurfaceChartExtension/c:ext",
+    "c:CT_SurfaceChartExtensionList/c:extLst",
+    "c:CT_SurfaceSerExtension/c:ext",
+    "c:CT_SurfaceSerExtensionList/c:extLst",
+    "c:CT_RelId/c:userShapes",
+    "c:CT_ValAxExtension/c:ext",
+    "c:CT_ValAxExtensionList/c:extLst"
+  ],
+  "Types": [
+    {
+      "Name": "c:CT_ChartSpace/c:chartSpace",
+      "ExtraXmlns": [
+        "c"
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "c14:style",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "xsd:string/c:f",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "c:ST_Xstring/c:formatCode",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_DLbls/c:dLbls",
+      "AddChildren": [
+        {
+          "Name": "c:CT_Layout/c:layout",
+          "PropertyName": "Layout",
+          "PropertyComments": "Out-of-place layout following deleted data labels.",
+          "Optional": true,
+          "Before": "c:CT_DLblsExtensionList/c:extLst"
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_UnsignedInt/c:axId",
+      "BaseClass": "OpenXmlLeafElement",
+      "AddAttributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "Integer Value",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_UnsignedInt/c:crossAx",
+      "BaseClass": "OpenXmlLeafElement",
+      "AddAttributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "Integer Value",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "c16r3:CT_DataDisplayOptions16/c:ext",
+      "AddAttributes": [
+        {
+          "QName": ":uri",
+          "PropertyName": "Uri",
+          "Type": "StringValue",
+          "PropertyComments": "Uniform Resource Identifier"
+        }
+      ],
+      "AddChildren": [
+        {
+          "Name": "c16r3:CT_DataDisplayOptions16/c16r3:dataDisplayOptions16",
+          "PropertyName": "C16r3DataDisplayOptions16",
+          "PropertyComments": "Office 2019 data display options.",
+          "Optional": true,
+          "InitialVersion": "Office2019",
+          "After": "c16r3:CT_BooleanFalse/c16r3:dispNaAsBlank"
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_DLblExtension/c:ext",
+      "Children": [
+        {
+          "Name": "c15:CT_DataLabelFieldTable/c15:dlblFieldTable",
+          "Repeated": true
+        },
+        {
+          "Name": "c:CT_Boolean/c15:xForSave",
+          "Repeated": true
+        },
+        {
+          "Name": "c:CT_Boolean/c15:showDataLabelsRange",
+          "Repeated": true
+        },
+        {
+          "Name": "a:CT_ShapeProperties/c15:spPr",
+          "Repeated": true
+        },
+        {
+          "Name": "c:CT_Layout/c15:layout",
+          "Repeated": true
+        },
+        {
+          "Name": "c16:CT_ChartUniqueID/c16:uniqueId",
+          "Repeated": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_DLblsExtension/c:ext",
+      "Children": [
+        {
+          "Name": "c:CT_Tx/c15:tx",
+          "Repeated": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_LineChart/c:lineChart",
+      "Children": [
+        {
+          "Name": "c:CT_Grouping/c:grouping",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_PieSer/c:ser",
+      "Children": [
+        {
+          "Name": "c:CT_UnsignedInt/c:idx",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_DLbl/c:dLbl",
+      "Binding": {
+        "Choice": {
+          "Contains": "c:delete",
+          "Repeated": true
+        }
+      }
+    }
+  ]
+}

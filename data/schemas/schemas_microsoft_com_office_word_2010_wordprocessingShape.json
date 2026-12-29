@@ -74,6 +74,11 @@
           },
           {
             "Name": "a:CT_ShapeProperties/wps:spPr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2010"
           },
           {
@@ -114,6 +119,11 @@
           },
           {
             "Name": "a:CT_TextBodyProperties/wps:bodyPr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2010"
           }
         ]

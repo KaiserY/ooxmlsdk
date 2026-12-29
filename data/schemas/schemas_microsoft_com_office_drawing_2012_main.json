@@ -137,7 +137,8 @@
           "Version": "Office2013",
           "PropertyComments": "linkType"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a15:CT_SignatureLine/a15:signatureLine",

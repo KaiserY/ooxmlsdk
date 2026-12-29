@@ -2,7 +2,7 @@
   "Root": "visio:VisioDocument_Type",
   "Name": "VisioDocumentPart",
   "Base": "OpenXmlPart",
-  "ContentType": "application/vnd.ms-visio.drawing.main+xml",
+  "ContentType": "application/vnd.ms-visio.drawing.main\u002Bxml",
   "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/document",
   "Target": "document",
   "RootElement": "VisioDocument",
@@ -38,6 +38,18 @@
     {
       "ApiName": "VisioExtensionsPart",
       "Name": "VisioExtensionsPart"
+    },
+    {
+      "ApiName": "VisioWindowsPart",
+      "Name": "VisioWindowsPart"
+    },
+    {
+      "ApiName": "VisioValidationPart",
+      "Name": "VisioValidationPart"
+    },
+    {
+      "ApiName": "VisioSolutionsPart",
+      "Name": "VisioSolutionsPart"
     },
     {
       "ApiName": "VbaProjectPart",

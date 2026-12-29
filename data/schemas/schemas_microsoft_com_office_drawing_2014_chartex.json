@@ -68,6 +68,11 @@
         "Items": [
           {
             "Name": "cx:CT_ChartData/cx:chartData",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2016"
           },
           {
@@ -150,7 +155,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "xsd:unsignedInt/cx:openxmlsdk_49BECFFA_3B03_4D13_8272_D6CCB22579E3",
@@ -176,13 +182,22 @@
       "IsDerived": true,
       "IsLeafText": true,
       "Version": "Office2016",
+      "Attributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "UInt32Value",
+          "PropertyComments": "Bin Count Value"
+        }
+      ],
       "Validators": [
         {
           "Name": "NumberValidator",
           "Type": "xsd:unsignedInt",
           "IsInitialVersion": true
         }
-      ]
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "cx:CT_Extension/cx:ext",
@@ -2039,13 +2054,22 @@
       "BaseClass": "OpenXmlLeafTextElement",
       "IsLeafText": true,
       "Version": "Office2016",
+      "Attributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "DoubleValue",
+          "PropertyComments": "Bin Size Value"
+        }
+      ],
       "Validators": [
         {
           "Name": "NumberValidator",
           "Type": "xsd:double",
           "IsInitialVersion": true
         }
-      ]
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "cx:CT_Address/cx:address",
@@ -4369,13 +4393,22 @@
       "BaseClass": "OpenXmlLeafTextElement",
       "IsLeafText": true,
       "Version": "Office2016",
+      "Attributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "UInt32Value",
+          "PropertyComments": "Axis ID"
+        }
+      ],
       "Validators": [
         {
           "Name": "NumberValidator",
           "Type": "cx:ST_AxisId",
           "IsInitialVersion": true
         }
-      ]
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "cx:CT_PlotSurface/cx:plotSurface",
@@ -5487,7 +5520,8 @@
             "InitialVersion": "Office2016"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_ColorMapping/cx:clrMapOvr",
@@ -6193,11 +6227,17 @@
         },
         {
           "Version": "Office2016",
-          "Value": "Continent"
+          "Value": "Continent",
+          "Aliases": [
+            "continent"
+          ]
         },
         {
           "Version": "Office2016",
-          "Value": "CountryRegion"
+          "Value": "CountryRegion",
+          "Aliases": [
+            "countryRegion"
+          ]
         },
         {
           "Version": "Office2016",
@@ -6205,7 +6245,10 @@
         },
         {
           "Version": "Office2016",
-          "Value": "Ocean"
+          "Value": "Ocean",
+          "Aliases": [
+            "ocean"
+          ]
         },
         {
           "Version": "Office2016",
@@ -6222,6 +6265,11 @@
         {
           "Version": "Office2016",
           "Value": "Unsupported"
+        },
+        {
+          "Version": "Office2016",
+          "Value": "countryRegions",
+          "Name": "CountryRegions"
         }
       ],
       "Version": "Office2016"

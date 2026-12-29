@@ -1,0 +1,10 @@
+{
+  "Xmlns": [
+    "dgm:CT_DataModel/dgm:dataModel",
+    "dgm:CT_RelIds/dgm:relIds",
+    "dgm:CT_Shape/dgm:shape"
+  ],
+  "AlternateContentChoices": [
+    "dgm:CT_PtList/dgm:ptLst"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "Xmlns": [
+    "p15:CT_ChartTrackingRefBased/p15:chartTrackingRefBased",
+    "p15:CT_ExtendedGuide/p15:guide",
+    "p15:CT_ExtendedGuideList/p15:notesGuideLst",
+    "p15:CT_PresenceInfo/p15:presenceInfo",
+    "p15:CT_ExtendedGuideList/p15:sldGuideLst"
+  ]
+}

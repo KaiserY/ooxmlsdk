@@ -1,0 +1,7 @@
+[
+  {
+    "Name": "cp:CT_CoreProperties/cp:coreProperties",
+    "ClassName": "CoreProperties",
+    "PartClassName": "CoreFilePropertiesPart"
+  }
+]

@@ -20,7 +20,8 @@
             {
               "Name": "RequiredValidator"
             }
-          ]
+          ],
+          "Required": false
         },
         {
           "QName": ":frozen",
@@ -28,6 +29,13 @@
           "Type": "BooleanValue",
           "Version": "Office2013",
           "PropertyComments": "frozen"
+        },
+        {
+          "QName": "r:id",
+          "PropertyName": "RelationshipId",
+          "Type": "StringValue",
+          "Version": "Office2013",
+          "PropertyComments": "Relationship to the WebExtensionPart when embedded in DrawingML graphic data."
         }
       ],
       "Children": [
@@ -61,6 +69,11 @@
         "Items": [
           {
             "Name": "we:CT_OsfWebExtensionReference/we:reference",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
@@ -74,10 +87,20 @@
           },
           {
             "Name": "we:CT_OsfWebExtensionPropertyBag/we:properties",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "we:CT_OsfWebExtensionBindingList/we:bindings",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
@@ -561,7 +584,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     }
   ]
 }

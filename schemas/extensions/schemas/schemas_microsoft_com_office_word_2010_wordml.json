@@ -1,0 +1,11 @@
+{
+  "AddTypes": [
+    {
+      "Name": "w:CT_Empty/w14:enableOpenTypeKerning",
+      "ClassName": "EnableOpenTypeKerning",
+      "Summary": "Enable OpenType kerning.",
+      "BaseClass": "EmptyType",
+      "Version": "Office2010"
+    }
+  ]
+}

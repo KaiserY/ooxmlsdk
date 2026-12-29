@@ -1,0 +1,10 @@
+{
+  "Types": [
+    {
+      "Name": "xlrd2:CT_RichValueTypesInfo/xlrd2:rvTypesInfo",
+      "Mce": {
+        "Ignorable": true
+      }
+    }
+  ]
+}

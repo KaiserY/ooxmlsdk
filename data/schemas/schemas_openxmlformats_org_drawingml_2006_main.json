@@ -1,5 +1,8 @@
 {
   "TargetNamespace": "http://schemas.openxmlformats.org/drawingml/2006/main",
+  "AlternateContentChoices": [
+    "a:CT_TableStyleList/a:tblStyleLst"
+  ],
   "Types": [
     {
       "Name": "a:CT_AudioCD/a:audioCd",
@@ -244,7 +247,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -301,7 +304,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -354,7 +357,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -421,7 +424,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -562,7 +565,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -635,7 +638,7 @@
         {
           "QName": ":r",
           "PropertyName": "RedPortion",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Red",
           "Validators": [
             {
@@ -646,7 +649,7 @@
         {
           "QName": ":g",
           "PropertyName": "GreenPortion",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Green",
           "Validators": [
             {
@@ -657,7 +660,7 @@
         {
           "QName": ":b",
           "PropertyName": "BluePortion",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Blue",
           "Validators": [
             {
@@ -1105,6 +1108,10 @@
             ]
           }
         ]
+      },
+      "HasXmlnsFields": true,
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1143,7 +1150,7 @@
         {
           "QName": ":sat",
           "PropertyName": "SatValue",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Saturation",
           "Validators": [
             {
@@ -1154,7 +1161,7 @@
         {
           "QName": ":lum",
           "PropertyName": "LumValue",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Luminance",
           "Validators": [
             {
@@ -2035,7 +2042,7 @@
         {
           "QName": ":z",
           "PropertyName": "Z",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Shape Depth",
           "Validators": [
             {
@@ -2059,7 +2066,7 @@
         {
           "QName": ":extrusionH",
           "PropertyName": "ExtrusionHeight",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Extrusion Height",
           "Validators": [
             {
@@ -2083,7 +2090,7 @@
         {
           "QName": ":contourW",
           "PropertyName": "ContourWidth",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Contour Width",
           "Validators": [
             {
@@ -2194,7 +2201,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_FlatText/a:flatTx",
@@ -2206,7 +2214,7 @@
         {
           "QName": ":z",
           "PropertyName": "Z",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Z Coordinate",
           "Validators": [
             {
@@ -2326,7 +2334,7 @@
         {
           "QName": ":tx",
           "PropertyName": "HorizontalOffset",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Horizontal Offset",
           "Validators": [
             {
@@ -2350,7 +2358,7 @@
         {
           "QName": ":ty",
           "PropertyName": "VerticalOffset",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Vertical Offset",
           "Validators": [
             {
@@ -2374,13 +2382,13 @@
         {
           "QName": ":sx",
           "PropertyName": "HorizontalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Horizontal Ratio"
         },
         {
           "QName": ":sy",
           "PropertyName": "VerticalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Vertical Ratio"
         },
         {
@@ -2448,14 +2456,16 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NoFillProperties/a:noFill",
       "ClassName": "NoFill",
       "Summary": "Defines the NoFill Class.",
       "BaseClass": "OpenXmlLeafElement",
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_SolidColorFillProperties/a:solidFill",
@@ -2532,7 +2542,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_GradientFillProperties/a:gradFill",
@@ -3387,7 +3398,7 @@
         {
           "QName": ":thresh",
           "PropertyName": "Threshold",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Threshold",
           "Validators": [
             {
@@ -3535,7 +3546,7 @@
         {
           "QName": ":amt",
           "PropertyName": "Amount",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Amount",
           "Validators": [
             {
@@ -3563,7 +3574,7 @@
         {
           "QName": ":rad",
           "PropertyName": "Radius",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Radius",
           "Validators": [
             {
@@ -3596,7 +3607,7 @@
         {
           "QName": ":a",
           "PropertyName": "Alpha",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Alpha",
           "Validators": [
             {
@@ -3632,7 +3643,7 @@
         {
           "QName": ":thresh",
           "PropertyName": "Threshold",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Threshold",
           "Validators": [
             {
@@ -3714,7 +3725,7 @@
         {
           "QName": ":rad",
           "PropertyName": "Radius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Radius",
           "Validators": [
             {
@@ -3858,6 +3869,20 @@
       "ClassName": "Duotone",
       "Summary": "Duotone Effect.",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xfr1",
+          "PropertyName": "Xfr1",
+          "Type": "StringValue",
+          "PropertyComments": "xfr1"
+        },
+        {
+          "QName": "xfr2",
+          "PropertyName": "Xfr2",
+          "Type": "StringValue",
+          "PropertyComments": "xfr2"
+        }
+      ],
       "Children": [
         {
           "Name": "a:CT_ScRgbColor/a:scrgbClr"
@@ -4088,7 +4113,7 @@
         {
           "QName": ":rad",
           "PropertyName": "Radius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Radius",
           "Validators": [
             {
@@ -4217,7 +4242,7 @@
         {
           "QName": ":sat",
           "PropertyName": "Saturation",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Saturation",
           "Validators": [
             {
@@ -4241,7 +4266,7 @@
         {
           "QName": ":lum",
           "PropertyName": "Luminance",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Luminance",
           "Validators": [
             {
@@ -4274,7 +4299,7 @@
         {
           "QName": ":blurRad",
           "PropertyName": "BlurRadius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Blur Radius",
           "Validators": [
             {
@@ -4298,7 +4323,7 @@
         {
           "QName": ":dist",
           "PropertyName": "Distance",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Distance",
           "Validators": [
             {
@@ -4420,7 +4445,7 @@
         {
           "QName": ":bright",
           "PropertyName": "Brightness",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Brightness",
           "Validators": [
             {
@@ -4444,7 +4469,7 @@
         {
           "QName": ":contrast",
           "PropertyName": "Contrast",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Contrast",
           "Validators": [
             {
@@ -4477,7 +4502,7 @@
         {
           "QName": ":blurRad",
           "PropertyName": "BlurRadius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Blur Radius",
           "Validators": [
             {
@@ -4501,7 +4526,7 @@
         {
           "QName": ":dist",
           "PropertyName": "Distance",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Shadow Offset Distance",
           "Validators": [
             {
@@ -4549,13 +4574,13 @@
         {
           "QName": ":sx",
           "PropertyName": "HorizontalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Horizontal Scaling Factor"
         },
         {
           "QName": ":sy",
           "PropertyName": "VerticalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Vertical Scaling Factor"
         },
         {
@@ -4730,7 +4755,7 @@
         {
           "QName": ":dist",
           "PropertyName": "Distance",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Distance",
           "Validators": [
             {
@@ -4852,7 +4877,7 @@
         {
           "QName": ":blurRad",
           "PropertyName": "BlurRadius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Blur Radius",
           "Validators": [
             {
@@ -4876,7 +4901,7 @@
         {
           "QName": ":stA",
           "PropertyName": "StartOpacity",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Start Opacity",
           "Validators": [
             {
@@ -4900,7 +4925,7 @@
         {
           "QName": ":stPos",
           "PropertyName": "StartPosition",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Start Position",
           "Validators": [
             {
@@ -4924,7 +4949,7 @@
         {
           "QName": ":endA",
           "PropertyName": "EndAlpha",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "End Alpha",
           "Validators": [
             {
@@ -4948,7 +4973,7 @@
         {
           "QName": ":endPos",
           "PropertyName": "EndPosition",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "End Position",
           "Validators": [
             {
@@ -4972,7 +4997,7 @@
         {
           "QName": ":dist",
           "PropertyName": "Distance",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Distance",
           "Validators": [
             {
@@ -5044,13 +5069,13 @@
         {
           "QName": ":sx",
           "PropertyName": "HorizontalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Horizontal Ratio"
         },
         {
           "QName": ":sy",
           "PropertyName": "VerticalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Vertical Ratio"
         },
         {
@@ -5138,13 +5163,13 @@
         {
           "QName": ":tx",
           "PropertyName": "OffsetX",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Offset X"
         },
         {
           "QName": ":ty",
           "PropertyName": "OffsetY",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Offset Y"
         }
       ]
@@ -5159,7 +5184,7 @@
         {
           "QName": ":rad",
           "PropertyName": "Radius",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Radius",
           "Validators": [
             {
@@ -5219,7 +5244,7 @@
         {
           "QName": ":amt",
           "PropertyName": "Amount",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Amount",
           "Validators": [
             {
@@ -5252,13 +5277,13 @@
         {
           "QName": ":sx",
           "PropertyName": "HorizontalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Horizontal Ratio"
         },
         {
           "QName": ":sy",
           "PropertyName": "VerticalRatio",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Vertical Ratio"
         },
         {
@@ -5312,7 +5337,7 @@
         {
           "QName": ":tx",
           "PropertyName": "HorizontalShift",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Horizontal Shift",
           "Validators": [
             {
@@ -5336,7 +5361,7 @@
         {
           "QName": ":ty",
           "PropertyName": "VerticalShift",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Vertical Shift",
           "Validators": [
             {
@@ -5357,7 +5382,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_EffectList/a:effectLst",
@@ -5468,7 +5494,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_CustomGeometry2D/a:custGeom",
@@ -5606,7 +5633,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_PresetTextShape/a:prstTxWarp",
@@ -5683,7 +5711,7 @@
         {
           "QName": ":lim",
           "PropertyName": "Limit",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Miter Join Limit",
           "Validators": [
             {
@@ -5895,7 +5923,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_StyleMatrixReference/a:effectRef",
@@ -5973,7 +6002,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_StyleMatrixReference/a:lnRef",
@@ -6051,7 +6081,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_StyleMatrixReference/",
@@ -6468,7 +6499,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_TextNoAutofit/a:noAutofit",
@@ -6487,7 +6519,7 @@
         {
           "QName": ":fontScale",
           "PropertyName": "FontScale",
-          "Type": "Int32Value",
+          "Type": "TextFontScalePercentOrPercentStringValue",
           "PropertyComments": "Font Scale",
           "Validators": [
             {
@@ -6511,7 +6543,7 @@
         {
           "QName": ":lnSpcReduction",
           "PropertyName": "LineSpaceReduction",
-          "Type": "Int32Value",
+          "Type": "TextSpacingPercentOrPercentStringValue",
           "PropertyComments": "Line Space Reduction",
           "Validators": [
             {
@@ -7197,7 +7229,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "TextBulletSizeValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -7233,7 +7265,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "TextFontSizeValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -7754,7 +7786,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_LineProperties/a:lnL",
@@ -9013,7 +9046,8 @@
             "Name": "a:CT_GraphicalObjectData/a:graphicData"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_Blip/a:blip",
@@ -9180,7 +9214,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_OfficeStyleSheet/a:theme",
@@ -9287,6 +9322,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -9494,7 +9532,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_AudioCDTime/a:st",
@@ -9703,7 +9742,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_EffectStyleItem/a:effectStyle",
@@ -10959,7 +10999,7 @@
         {
           "QName": ":x",
           "PropertyName": "X",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "X-Axis Coordinate",
           "Validators": [
             {
@@ -10986,7 +11026,7 @@
         {
           "QName": ":y",
           "PropertyName": "Y",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Y-Axis Coordinate",
           "Validators": [
             {
@@ -11039,7 +11079,7 @@
         {
           "QName": ":cx",
           "PropertyName": "Cx",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Extent Length",
           "Validators": [
             {
@@ -11066,7 +11106,7 @@
         {
           "QName": ":cy",
           "PropertyName": "Cy",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Extent Width",
           "Validators": [
             {
@@ -11184,7 +11224,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_ConnectorLocking/a:cxnSpLocks",
@@ -11384,7 +11425,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_GraphicalObjectData/a:graphicData",
@@ -12825,6 +12867,29 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "a:graphic",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            },
+            {
+              "Name": "cx:CT_RelId/cx:chart",
+              "QName": "cx:chart",
+              "PropertyName": "ExtendedChartReference"
+            },
+            {
+              "Name": "am3d:CT_Model3D/am3d:model3d",
+              "QName": "am3d:model3d"
+            }
+          ],
+          "Any": [
+            "wp:wsp"
+          ]
+        }
       }
     },
     {
@@ -13055,7 +13120,7 @@
         {
           "QName": ":rot",
           "PropertyName": "Rotation",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "Rotation"
         },
         {
@@ -13103,7 +13168,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualDrawingProps/a:cNvPr",
@@ -13988,7 +14054,7 @@
         {
           "QName": ":zoom",
           "PropertyName": "Zoom",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Zoom",
           "Validators": [
             {
@@ -14159,7 +14225,7 @@
         {
           "QName": ":x",
           "PropertyName": "X",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "X-Coordinate in 3D",
           "Validators": [
             {
@@ -14186,7 +14252,7 @@
         {
           "QName": ":y",
           "PropertyName": "Y",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Y-Coordinate in 3D",
           "Validators": [
             {
@@ -14213,7 +14279,7 @@
         {
           "QName": ":z",
           "PropertyName": "Z",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Z-Coordinate in 3D",
           "Validators": [
             {
@@ -14266,7 +14332,7 @@
         {
           "QName": ":dx",
           "PropertyName": "Dx",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Distance along X-axis in 3D",
           "Validators": [
             {
@@ -14293,7 +14359,7 @@
         {
           "QName": ":dy",
           "PropertyName": "Dy",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Distance along Y-axis in 3D",
           "Validators": [
             {
@@ -14320,7 +14386,7 @@
         {
           "QName": ":dz",
           "PropertyName": "Dz",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Distance along Z-axis in 3D",
           "Validators": [
             {
@@ -14381,7 +14447,7 @@
         {
           "QName": ":w",
           "PropertyName": "Width",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Width",
           "Validators": [
             {
@@ -14405,7 +14471,7 @@
         {
           "QName": ":h",
           "PropertyName": "Height",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Height",
           "Validators": [
             {
@@ -14469,7 +14535,8 @@
       "Summary": "Fill Rectangle.",
       "BaseClass": "RelativeRectangleType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_RelativeRect/a:srcRect",
@@ -14477,7 +14544,8 @@
       "Summary": "Source Rectangle.",
       "BaseClass": "RelativeRectangleType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_RelativeRect/",
@@ -14490,25 +14558,25 @@
         {
           "QName": ":l",
           "PropertyName": "Left",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Left Offset"
         },
         {
           "QName": ":t",
           "PropertyName": "Top",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Top Offset"
         },
         {
           "QName": ":r",
           "PropertyName": "Right",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Right Offset"
         },
         {
           "QName": ":b",
           "PropertyName": "Bottom",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Bottom Offset"
         }
       ]
@@ -14523,7 +14591,7 @@
         {
           "QName": ":pos",
           "PropertyName": "Position",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Position",
           "Validators": [
             {
@@ -15399,7 +15467,7 @@
         {
           "QName": ":w",
           "PropertyName": "Width",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Path Width",
           "Validators": [
             {
@@ -15423,7 +15491,7 @@
         {
           "QName": ":h",
           "PropertyName": "Height",
-          "Type": "Int64Value",
+          "Type": "PositiveCoordinateValue",
           "PropertyComments": "Path Height",
           "Validators": [
             {
@@ -15811,7 +15879,7 @@
         {
           "QName": ":d",
           "PropertyName": "DashLength",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Dash Length",
           "Validators": [
             {
@@ -15833,7 +15901,7 @@
         {
           "QName": ":sp",
           "PropertyName": "SpaceLength",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Space Length",
           "Validators": [
             {
@@ -15864,7 +15932,7 @@
         {
           "QName": ":rot",
           "PropertyName": "Rotation",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "Rotation"
         },
         {
@@ -15938,7 +16006,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_TextBodyProperties/a:bodyPr",
@@ -15950,7 +16019,7 @@
         {
           "QName": ":rot",
           "PropertyName": "Rotation",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "Rotation"
         },
         {
@@ -16038,25 +16107,25 @@
         {
           "QName": ":lIns",
           "PropertyName": "LeftInset",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Left Inset"
         },
         {
           "QName": ":tIns",
           "PropertyName": "TopInset",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Top Inset"
         },
         {
           "QName": ":rIns",
           "PropertyName": "RightInset",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Right Inset"
         },
         {
           "QName": ":bIns",
           "PropertyName": "BottomInset",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Bottom Inset"
         },
         {
@@ -16086,7 +16155,7 @@
         {
           "QName": ":spcCol",
           "PropertyName": "ColumnSpacing",
-          "Type": "Int32Value",
+          "Type": "PositiveCoordinate32Value",
           "PropertyComments": "Space Between Columns",
           "Validators": [
             {
@@ -16259,7 +16328,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_TextListStyle/a:lstStyle",
@@ -16415,7 +16485,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_DefaultShapeDefinition/a:spDef",
@@ -17135,25 +17206,25 @@
         {
           "QName": ":marL",
           "PropertyName": "LeftMargin",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Left Margin"
         },
         {
           "QName": ":marR",
           "PropertyName": "RightMargin",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Right Margin"
         },
         {
           "QName": ":marT",
           "PropertyName": "TopMargin",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Top Margin"
         },
         {
           "QName": ":marB",
           "PropertyName": "BottomMargin",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Bottom Margin"
         },
         {
@@ -17910,7 +17981,8 @@
               "Name": "StringValidator",
               "IsInitialVersion": true
             }
-          ]
+          ],
+          "Required": false
         },
         {
           "QName": ":styleName",
@@ -17921,7 +17993,8 @@
             {
               "Name": "RequiredValidator"
             }
-          ]
+          ],
+          "Required": false
         }
       ],
       "AdditionalElements": [
@@ -18053,7 +18126,7 @@
         {
           "QName": ":w",
           "PropertyName": "Width",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Width",
           "Validators": [
             {
@@ -18300,7 +18373,7 @@
         {
           "QName": ":h",
           "PropertyName": "Height",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Height",
           "Validators": [
             {
@@ -22046,7 +22119,7 @@
         {
           "QName": ":defTabSz",
           "PropertyName": "DefaultTabSize",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Default Tab Size"
         },
         {
@@ -22990,7 +23063,7 @@
         {
           "QName": ":sz",
           "PropertyName": "FontSize",
-          "Type": "Int32Value",
+          "Type": "TextFontSizeValue",
           "PropertyComments": "sz",
           "Validators": [
             {
@@ -23107,7 +23180,7 @@
         {
           "QName": ":spc",
           "PropertyName": "Spacing",
-          "Type": "Int32Value",
+          "Type": "TextPointValue",
           "PropertyComments": "spc",
           "Validators": [
             {
@@ -23137,7 +23210,7 @@
         {
           "QName": ":baseline",
           "PropertyName": "Baseline",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "baseline"
         },
         {
@@ -23345,6 +23418,18 @@
             ]
           }
         ]
+      },
+      "HasXmlnsFields": true,
+      "Binding": {
+        "Choice": {
+          "Contains": "a:r",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -23357,7 +23442,7 @@
         {
           "QName": ":pos",
           "PropertyName": "Position",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Tab Position"
         },
         {
@@ -23391,7 +23476,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "TextSpacingPercentOrPercentStringValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -23427,7 +23512,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "TextSpacingPointValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -23765,7 +23850,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_GvmlGroupShapeNonVisual/a:nvGrpSpPr",
@@ -24289,7 +24375,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualGroupDrawingShapePropsExtension/a:ext",
@@ -24537,7 +24624,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_ObjectStyleDefaults/a:objectDefaults",
@@ -24668,7 +24756,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_Hyperlink/a:hlinkClick",
@@ -24709,7 +24798,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_Hyperlink/a:hlinkMouseOver",
@@ -24901,7 +24991,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_ConnectorLockingExtensionList/a:extLst",
@@ -24923,7 +25014,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_DataModelExtension/a:ext",
@@ -25109,7 +25201,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_LinePropertiesExtension/a:ext",
@@ -25266,7 +25359,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualDrawingPropsExtension/a:ext",
@@ -25460,7 +25554,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualPicturePropertiesExtensionList/a:extLst",
@@ -25482,7 +25577,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualPicturePropertiesExtension/a:ext",
@@ -25588,7 +25684,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_BlipExtension/a:ext",
@@ -28972,6 +29069,14 @@
           "Comments": "Text Anchor Enum ( Bottom )",
           "Value": "b",
           "Name": "Bottom"
+        },
+        {
+          "Value": "just",
+          "Name": "Justified"
+        },
+        {
+          "Value": "dist",
+          "Name": "Distributed"
         }
       ]
     },

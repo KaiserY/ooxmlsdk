@@ -1,0 +1,31 @@
+{
+  "AddTypes": [
+    {
+      "Name": "cp:CT_ContentType/cp:contentType",
+      "ClassName": "ContentType",
+      "Summary": "cp:contentType",
+      "TextValueType": "StringValue",
+      "BaseClass": "OpenXmlLeafTextElement"
+    }
+  ],
+  "Xmlns": [
+    "dc:CT_Creator/dc:creator",
+    "dcterms:CT_Created/dcterms:created",
+    "dc:CT_Language/dc:language",
+    "dcterms:CT_Modified/dcterms:modified"
+  ],
+  "Types": [
+    {
+      "Name": "cp:CT_CoreProperties/cp:coreProperties",
+      "AddChildren": [
+        {
+          "Name": "cp:CT_ContentType/cp:contentType",
+          "PropertyName": "ContentType",
+          "PropertyComments": "cp:contentType",
+          "Optional": true,
+          "After": "cp:CT_ContentStatus/cp:contentStatus"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "Xmlns": [
+    "o:CT_ShapeDefaults/o:shapedefaults",
+    "o:CT_ShapeLayout/o:shapelayout",
+    "o:CT_IdMap/o:idmap"
+  ],
+  "Types": [
+    {
+      "Name": "o:CT_SignatureLine/o:signatureline",
+      "Attributes": [
+        {
+          "QName": ":signinginstructions",
+          "ReadAliases": [
+            "o:signinginstructions"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -713,7 +713,16 @@
       "Summary": "Defines the Formula Class.",
       "BaseClass": "OpenXmlLeafTextElement",
       "IsDerived": true,
-      "IsLeafText": true
+      "IsLeafText": true,
+      "Attributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "c:CT_Layout/c:layout",
@@ -997,17 +1006,33 @@
       "Name": "c:CT_UnsignedInt/c:axId",
       "ClassName": "AxisId",
       "Summary": "Axis ID.",
-      "BaseClass": "UnsignedIntegerType",
-      "IsDerived": true,
-      "IsLeafElement": true
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Attributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "Integer Value",
+          "Required": true
+        }
+      ]
     },
     {
       "Name": "c:CT_UnsignedInt/c:crossAx",
       "ClassName": "CrossingAxis",
       "Summary": "Crossing Axis ID.",
-      "BaseClass": "UnsignedIntegerType",
-      "IsDerived": true,
-      "IsLeafElement": true
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Attributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "Integer Value",
+          "Required": true
+        }
+      ]
     },
     {
       "Name": "c:CT_UnsignedInt/c:ptCount",
@@ -1335,6 +1360,11 @@
           "Name": "c:CT_ChartLines/c:leaderLines"
         },
         {
+          "Name": "c:CT_Layout/c:layout",
+          "PropertyName": "Layout",
+          "PropertyComments": "Out-of-place layout following deleted data labels."
+        },
+        {
           "Name": "c:CT_DLblsExtensionList/c:extLst"
         }
       ],
@@ -1476,6 +1506,14 @@
                     ]
                   }
                 ]
+              }
+            ]
+          },
+          {
+            "Name": "c:CT_Layout/c:layout",
+            "Occurs": [
+              {
+                "Max": 1
               }
             ]
           },
@@ -1908,7 +1946,12 @@
                 "Kind": "Sequence",
                 "Items": [
                   {
-                    "Name": "c:CT_UnsignedInt/c:idx"
+                    "Name": "c:CT_UnsignedInt/c:idx",
+                    "Occurs": [
+                      {
+                        "Max": 1
+                      }
+                    ]
                   },
                   {
                     "Name": "c:CT_UnsignedInt/c:order"
@@ -2712,6 +2755,20 @@
             ]
           }
         ]
+      },
+      "ExtraXmlns": [
+        "c"
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "c14:style",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -2759,7 +2816,8 @@
       "Summary": "Reference to Chart Part.",
       "BaseClass": "RelationshipIdType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RelId/c:legacyDrawingHF",
@@ -2775,7 +2833,8 @@
       "Summary": "Defines the UserShapesReference Class.",
       "BaseClass": "RelationshipIdType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RelId/",
@@ -2831,7 +2890,8 @@
             "Kind": "Any"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:ST_Xstring/c:v",
@@ -2847,7 +2907,16 @@
       "Summary": "Format Code.",
       "BaseClass": "OpenXmlLeafTextElement",
       "IsDerived": true,
-      "IsLeafText": true
+      "IsLeafText": true,
+      "Attributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "c:ST_Xstring/c:oddHeader",
@@ -2966,7 +3035,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_NumRef/c:numRef",
@@ -5635,6 +5705,12 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "c:delete",
+          "Repeated": true
+        }
       }
     },
     {
@@ -5908,7 +5984,12 @@
                 "Kind": "Sequence",
                 "Items": [
                   {
-                    "Name": "c:CT_Grouping/c:grouping"
+                    "Name": "c:CT_Grouping/c:grouping",
+                    "Occurs": [
+                      {
+                        "Max": 1
+                      }
+                    ]
                   },
                   {
                     "Name": "c:CT_Boolean/c:varyColors",
@@ -8623,7 +8704,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_PieChartExtension/c:ext",
@@ -8675,7 +8757,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Pie3DChartExtension/c:ext",
@@ -8727,7 +8810,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_NumRefExtension/c:ext",
@@ -8795,7 +8879,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_StrDataExtension/c:ext",
@@ -8847,7 +8932,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_StrRefExtension/c:ext",
@@ -8915,7 +9001,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_MultiLvlStrRefExtension/c:ext",
@@ -8983,7 +9070,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DLblsExtension/c:ext",
@@ -9048,6 +9136,11 @@
         "Items": [
           {
             "Name": "c:CT_Tx/c15:tx",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
@@ -9083,7 +9176,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_LineChartExtension/c:ext",
@@ -9135,7 +9229,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Line3DChartExtension/c:ext",
@@ -9187,7 +9282,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ScatterChartExtension/c:ext",
@@ -9239,7 +9335,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RadarChartExtension/c:ext",
@@ -9291,7 +9388,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BarChartExtension/c:ext",
@@ -9343,7 +9441,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Bar3DChartExtension/c:ext",
@@ -9395,7 +9494,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_AreaChartExtension/c:ext",
@@ -9447,7 +9547,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Area3DChartExtension/c:ext",
@@ -9499,7 +9600,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BubbleChartExtension/c:ext",
@@ -9551,7 +9653,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SurfaceChartExtension/c:ext",
@@ -9603,7 +9706,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Surface3DChartExtension/c:ext",
@@ -9655,7 +9759,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_CatAxExtension/c:ext",
@@ -9707,7 +9812,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DateAxExtension/c:ext",
@@ -9759,7 +9865,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SerAxExtension/c:ext",
@@ -9811,7 +9918,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ValAxExtension/c:ext",
@@ -9863,7 +9971,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_UpDownBars/c:upDownBars",
@@ -9951,7 +10060,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_PieChartExtensionList/c:extLst",
@@ -9973,7 +10083,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Pie3DChartExtensionList/c:extLst",
@@ -9995,7 +10106,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_NumRefExtensionList/c:extLst",
@@ -10017,7 +10129,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_StrDataExtensionList/c:extLst",
@@ -10039,7 +10152,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_StrRefExtensionList/c:extLst",
@@ -10061,7 +10175,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_MultiLvlStrData/c:multiLvlStrCache",
@@ -10129,7 +10244,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DLblsExtensionList/c:extLst",
@@ -10151,7 +10267,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_LineChartExtensionList/c:extLst",
@@ -10173,7 +10290,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Line3DChartExtensionList/c:extLst",
@@ -10195,7 +10313,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ScatterStyle/c:scatterStyle",
@@ -10393,7 +10512,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RadarStyle/c:radarStyle",
@@ -10577,7 +10697,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Overlap/c:overlap",
@@ -10632,7 +10753,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Shape/c:shape",
@@ -10669,7 +10791,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_AreaChartExtensionList/c:extLst",
@@ -10691,7 +10814,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Area3DChartExtensionList/c:extLst",
@@ -10713,7 +10837,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BubbleSer/c:ser",
@@ -10967,7 +11092,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SurfaceChartExtensionList/c:extLst",
@@ -10989,7 +11115,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_Surface3DChartExtensionList/c:extLst",
@@ -11011,7 +11138,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_LblAlgn/c:lblAlgn",
@@ -11134,7 +11262,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_TimeUnit/c:baseTimeUnit",
@@ -11244,7 +11373,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SerAxExtensionList/c:extLst",
@@ -11266,7 +11396,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_CrossBetween/c:crossBetween",
@@ -11360,7 +11491,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DLblExtensionList/c:extLst",
@@ -11382,7 +11514,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DLblExtension/c:ext",
@@ -11443,26 +11576,56 @@
         "Items": [
           {
             "Name": "c15:CT_DataLabelFieldTable/c15:dlblFieldTable",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "c:CT_Boolean/c15:xForSave",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "c:CT_Boolean/c15:showDataLabelsRange",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "a:CT_ShapeProperties/c15:spPr",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "c:CT_Layout/c15:layout",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2013"
           },
           {
             "Name": "c16:CT_ChartUniqueID/c16:uniqueId",
+            "Occurs": [
+              {
+                "Min": 1
+              }
+            ],
             "InitialVersion": "Office2016"
           },
           {
@@ -11474,7 +11637,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_DPt/c:dPt",
@@ -12050,7 +12214,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_LineSerExtension/c:ext",
@@ -12150,7 +12315,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ScatterSerExtensionList/c:extLst",
@@ -12172,7 +12338,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ScatterSerExtension/c:ext",
@@ -12272,7 +12439,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RadarSerExtensionList/c:extLst",
@@ -12294,7 +12462,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_RadarSerExtension/c:ext",
@@ -12394,7 +12563,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BarSerExtensionList/c:extLst",
@@ -12416,7 +12586,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BarSerExtension/c:ext",
@@ -12524,7 +12695,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_AreaSerExtensionList/c:extLst",
@@ -12546,7 +12718,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_AreaSerExtension/c:ext",
@@ -12646,7 +12819,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_PieSerExtensionList/c:extLst",
@@ -12668,7 +12842,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_PieSerExtension/c:ext",
@@ -12768,7 +12943,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BubbleSerExtensionList/c:extLst",
@@ -12790,7 +12966,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_BubbleSerExtension/c:ext",
@@ -12890,7 +13067,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SurfaceSerExtensionList/c:extLst",
@@ -12912,7 +13090,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_SurfaceSerExtension/c:ext",
@@ -13004,7 +13183,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c16r3:CT_DataDisplayOptions16/c:ext",
@@ -13013,10 +13193,23 @@
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
       "Version": "Office2019",
+      "Attributes": [
+        {
+          "QName": ":uri",
+          "PropertyName": "Uri",
+          "Type": "StringValue",
+          "PropertyComments": "Uniform Resource Identifier"
+        }
+      ],
       "Children": [
         {
           "Name": "c16r3:CT_BooleanFalse/c16r3:dispNaAsBlank",
           "PropertyName": "BooleanFalse"
+        },
+        {
+          "Name": "c16r3:CT_DataDisplayOptions16/c16r3:dataDisplayOptions16",
+          "PropertyName": "C16r3DataDisplayOptions16",
+          "PropertyComments": "Office 2019 data display options."
         }
       ],
       "Particle": {
@@ -13030,9 +13223,19 @@
               }
             ],
             "InitialVersion": "Office2019"
+          },
+          {
+            "Name": "c16r3:CT_DataDisplayOptions16/c16r3:dataDisplayOptions16",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
+            "InitialVersion": "Office2019"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_PivotFmts/c:pivotFmts",
@@ -13721,7 +13924,8 @@
             "InitialVersion": "Office2019"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_TextLanguageID/c:lang",
@@ -14366,7 +14570,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ExternalData/c:externalData",
@@ -14494,7 +14699,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "c:CT_ChartSpaceExtension/c:ext",
@@ -14562,7 +14768,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     }
   ],
   "Enums": [

@@ -1,8 +1,7 @@
-use crate::sdk_code::versioning::effective_version;
-use crate::sdk_data::sdk_data_model::{
-  SchemaType, SchemaTypeApiKind, SchemaTypeChild, SchemaTypeChildKind, SchemaTypeCompositeKind,
-  SchemaTypeKind,
+use crate::model::types::{
+  SchemaType, SchemaTypeChild, SchemaTypeChildKind, SchemaTypeCompositeKind,
 };
+use crate::sdk_code::versioning::effective_version;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttrTypeKind<'a> {
@@ -14,26 +13,6 @@ pub enum AttrTypeKind<'a> {
   Simple {
     simple_type: &'a str,
   },
-}
-
-pub fn is_composite_type(schema_type: &SchemaType) -> bool {
-  schema_type.kind == SchemaTypeKind::Composite
-}
-
-pub fn is_leaf_text_wrapper(schema_type: &SchemaType) -> bool {
-  schema_type.api_kind == SchemaTypeApiKind::LeafTextWrapper
-}
-
-pub fn is_leaf_text_type(schema_type: &SchemaType) -> bool {
-  schema_type.kind == SchemaTypeKind::LeafText
-}
-
-pub fn is_leaf_element_type(schema_type: &SchemaType) -> bool {
-  schema_type.kind == SchemaTypeKind::Leaf
-}
-
-pub fn is_derived_type(schema_type: &SchemaType) -> bool {
-  schema_type.kind == SchemaTypeKind::Derived
 }
 
 fn supports_extended_sequence_strategy(schema_type: &SchemaType) -> bool {
@@ -122,7 +101,6 @@ pub struct StructuredParticle<'a> {
 
 #[derive(Clone, Debug)]
 pub struct StructuredChoice<'a> {
-  pub property_name: &'a str,
   pub variants: Vec<StructuredChoiceVariant<'a>>,
 }
 
@@ -271,13 +249,6 @@ fn is_any_only_children(children: &[SchemaTypeChild]) -> bool {
   }
 }
 
-pub fn has_any_child(schema_type: &SchemaType) -> bool {
-  schema_type
-    .children
-    .iter()
-    .any(|child| child.kind == SchemaTypeChildKind::Any)
-}
-
 fn structure_one_sequence_child<'a>(
   child: &'a SchemaTypeChild,
   parent_optional: bool,
@@ -310,10 +281,7 @@ fn structure_one_sequence_child<'a>(
 
       if !variants.is_empty() {
         out.push(StructuredParticle {
-          kind: StructuredParticleKind::Choice(StructuredChoice {
-            property_name: child.property_name.as_str(),
-            variants,
-          }),
+          kind: StructuredParticleKind::Choice(StructuredChoice { variants }),
           optional,
           repeated,
           initial_version,

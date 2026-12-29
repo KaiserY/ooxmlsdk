@@ -6,8 +6,11 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::{GenericArgument, PathArguments, Type, TypePath, parse_str};
 
-use super::codegen_ir::{FieldWireDecl, MemberDecl, TypeKind, TypeRefDecl, VariantWireDecl};
-use super::{LoadedSchema, write_generated_module};
+use super::codegen_ir::{
+  Cardinality, FieldWireDecl, MemberDecl, TypeDecl, TypeKind, TypeRefDecl, VariantWireDecl,
+};
+use super::schemas::schema_qname_element_name;
+use super::{SchemaModuleDecl, write_generated_module};
 use crate::Result;
 use crate::utils::escape_upper_camel_case;
 
@@ -82,7 +85,7 @@ impl ValueKind {
 }
 
 struct MappingBuilder<'a> {
-  schemas: HashMap<&'a str, &'a LoadedSchema>,
+  schemas: HashMap<&'a str, &'a SchemaModuleDecl>,
   enums: HashSet<(String, String)>,
   aliases: HashMap<(String, String), &'a TypeRefDecl>,
   type_kinds: BTreeMap<String, BTreeSet<ValueKind>>,
@@ -91,19 +94,19 @@ struct MappingBuilder<'a> {
 }
 
 impl<'a> MappingBuilder<'a> {
-  fn new(loaded_schemas: &'a [LoadedSchema]) -> Self {
+  fn new(loaded_schemas: &'a [SchemaModuleDecl]) -> Self {
     let schemas = loaded_schemas
       .iter()
-      .map(|schema| (schema.ir.module_name.as_str(), schema))
+      .map(|schema| (schema.module_name.as_str(), schema))
       .collect();
     let mut enums = HashSet::new();
     let mut aliases = HashMap::new();
     for schema in loaded_schemas {
-      let module = schema.ir.module_name.as_str();
-      for value in &schema.ir.enums {
+      let module = schema.module_name.as_str();
+      for value in &schema.enums {
         enums.insert((module.to_string(), generated_type_name(&value.rust_name)));
       }
-      for ty in &schema.ir.types {
+      for ty in &schema.types {
         if ty.kind == TypeKind::LeafTextAlias
           && let Some(xml_content) = &ty.xml_content
         {
@@ -150,7 +153,7 @@ impl<'a> MappingBuilder<'a> {
     let modules = self.schemas.keys().copied().collect::<Vec<_>>();
     for module in modules {
       let schema = self.schemas[module];
-      for ty in &schema.ir.types {
+      for ty in &schema.types {
         if let (Some(qname), Some(xml_content)) = (&ty.xml_qname, &ty.xml_content) {
           self.collect_usage(module, xml_content, qname, false)?;
         }
@@ -214,7 +217,7 @@ impl<'a> MappingBuilder<'a> {
       return Ok(());
     };
     self.insert_type(&type_name, kind);
-    let qname = qname.split('/').nth(1).unwrap_or(qname);
+    let qname = schema_qname_element_name(qname);
     self
       .type_qname_kinds
       .entry((type_name, qname.to_string()))
@@ -433,11 +436,93 @@ fn kind_tokens(kind: ValueKind) -> TokenStream {
   quote! { ValueKind::#ident }
 }
 
+// Resolve the hot table fields while the schema still distinguishes types
+// sharing one tag, e.g. worksheet cells and calculation-chain entries.
+fn table_hints(schemas: &[SchemaModuleDecl]) -> TokenStream {
+  fn tag(ty: &TypeDecl) -> &str {
+    schema_qname_element_name(ty.xml_qname.as_deref().unwrap_or_default())
+  }
+
+  fn children(ty: &TypeDecl, repeated: bool) -> impl Iterator<Item = &str> {
+    ty.members.iter().filter_map(move |member| {
+      let MemberDecl::Field(field) = member else {
+        return None;
+      };
+      (matches!(field.wire, FieldWireDecl::Child { .. })
+        && (field.cardinality == Cardinality::Many) == repeated
+        && field.type_ref.module_path.is_none())
+      .then_some(field.type_ref.rust_type.as_str())
+    })
+  }
+
+  fn key(ty: &TypeDecl) -> (&str, String) {
+    (tag(ty), generated_type_name(&ty.rust_name))
+  }
+
+  let mut hints = BTreeMap::new();
+  for schema in schemas {
+    if schema.prefix == "visio" {
+      for cell in schema.types.iter().filter(|ty| tag(ty) == "visio:Cell") {
+        hints.insert(key(cell), quote! { TableHint::Attribute("V") });
+      }
+    }
+    if schema.prefix != "x" {
+      continue;
+    }
+    let types = schema
+      .types
+      .iter()
+      .map(|ty| (generated_type_name(&ty.rust_name), ty))
+      .collect::<HashMap<_, _>>();
+    let lookup = |name: &str| types.get(name).copied();
+    for row in schema.types.iter().filter(|ty| tag(ty) == "x:row") {
+      // Both worksheets and external sheets have rows of cells. Follow the
+      // cell's value to the shared text writer behind its typed wrapper.
+      for cell in children(row, true).filter_map(lookup) {
+        let cell_tag = tag(cell);
+        for value in children(cell, false).filter_map(lookup) {
+          if tag(value) == "x:v"
+            && value.base_module_path.is_none()
+            && let Some(base) = value.base_rust_name.as_deref().and_then(lookup)
+            && base
+              .xml_content
+              .as_ref()
+              .is_some_and(|c| c.rust_type == "StringValue")
+          {
+            hints.insert(key(row), quote! { TableHint::Row(#cell_tag) });
+            hints.insert(key(cell), quote! { TableHint::Attribute("r") });
+            hints.insert(key(base), quote! { TableHint::Text });
+          }
+        }
+      }
+    }
+  }
+  let arms = hints.into_iter().map(|((tag, name), hint)| {
+    quote! { #tag if ident == #name => #hint, }
+  });
+  quote! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum TableHint {
+      None,
+      Row(&'static str),
+      Attribute(&'static str),
+      Text,
+    }
+    pub(crate) fn table_hint(qname: &str, ident: &syn::Ident) -> TableHint {
+      match qname {
+        #( #arms )*
+        _ => TableHint::None,
+      }
+    }
+  }
+}
+
 pub(super) fn write_simple_type_mapping(
-  loaded_schemas: &[LoadedSchema],
+  loaded_schemas: &[SchemaModuleDecl],
   out_dir: &Path,
 ) -> Result<()> {
   let mapping = MappingBuilder::new(loaded_schemas).collect()?;
+  let table_hints = table_hints(loaded_schemas);
 
   let type_arms = unique_entries(&mapping.type_kinds).map(|(name, kind)| {
     let kind = kind_tokens(kind);
@@ -553,6 +638,8 @@ pub(super) fn write_simple_type_mapping(
         _ => None,
       }
     }
+
+    #table_hints
 
     pub(crate) fn resolve(
       type_name: Option<&str>,

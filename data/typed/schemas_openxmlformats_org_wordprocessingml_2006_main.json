@@ -280,7 +280,7 @@
     "ClassName": "AutoHyphenation"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:autoRedefine",
+    "Name": "w:CT_OnOff/w:autoRedefine",
     "ClassName": "AutoRedefine"
   },
   {
@@ -348,7 +348,7 @@
     "ClassName": "BiDi"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:bidiVisual",
+    "Name": "w:CT_OnOff/w:bidiVisual",
     "ClassName": "BiDiVisual"
   },
   {
@@ -416,7 +416,7 @@
     "ClassName": "Calendar"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:cantSplit",
+    "Name": "w:CT_OnOff/w:cantSplit",
     "ClassName": "CantSplit"
   },
   {
@@ -681,7 +681,7 @@
     "ClassName": "DefaultTableStyle"
   },
   {
-    "Name": "w:CT_NonNegativeShort/w:defaultTabStop",
+    "Name": "w:CT_TwipsMeasure/w:defaultTabStop",
     "ClassName": "DefaultTabStop"
   },
   {
@@ -1095,7 +1095,7 @@
     "ClassName": "FitText"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:flatBorders",
+    "Name": "w:CT_OnOff/w:flatBorders",
     "ClassName": "FlatBorders"
   },
   {
@@ -1280,7 +1280,7 @@
     "ClassName": "HideGrammaticalErrors"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:hideMark",
+    "Name": "w:CT_OnOff/w:hideMark",
     "ClassName": "HideMark"
   },
   {
@@ -1448,7 +1448,7 @@
     "ClassName": "LinkedStyle"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:linkedToFile",
+    "Name": "w:CT_OnOff/w:linkedToFile",
     "ClassName": "LinkedToFile"
   },
   {
@@ -1480,7 +1480,7 @@
     "ClassName": "Lock"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:locked",
+    "Name": "w:CT_OnOff/w:locked",
     "ClassName": "Locked"
   },
   {
@@ -1660,7 +1660,7 @@
     "ClassName": "NextParagraphStyle"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:noBorder",
+    "Name": "w:CT_OnOff/w:noBorder",
     "ClassName": "NoBorder"
   },
   {
@@ -1700,7 +1700,7 @@
     "ClassName": "NoPunctuationKerning"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:noResizeAllowed",
+    "Name": "w:CT_OnOff/w:noResizeAllowed",
     "ClassName": "NoResizeAllowed"
   },
   {
@@ -1716,7 +1716,7 @@
     "ClassName": "NotTrueType"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:noWrap",
+    "Name": "w:CT_OnOff/w:noWrap",
     "ClassName": "NoWrap"
   },
   {
@@ -1833,15 +1833,15 @@
     "ClassName": "PermStart"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:personal",
+    "Name": "w:CT_OnOff/w:personal",
     "ClassName": "Personal"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:personalCompose",
+    "Name": "w:CT_OnOff/w:personalCompose",
     "ClassName": "PersonalCompose"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:personalReply",
+    "Name": "w:CT_OnOff/w:personalReply",
     "ClassName": "PersonalReply"
   },
   {
@@ -1981,7 +1981,7 @@
     "ClassName": "PositionalTab"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:qFormat",
+    "Name": "w:CT_OnOff/w:qFormat",
     "ClassName": "PrimaryStyle"
   },
   {
@@ -2225,7 +2225,7 @@
     "ClassName": "SelectFieldWithFirstOrLastChar"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:semiHidden",
+    "Name": "w:CT_OnOff/w:semiHidden",
     "ClassName": "SemiHidden"
   },
   {
@@ -2387,7 +2387,11 @@
   },
   {
     "Name": "w:CT_Styles/w:styles",
-    "ClassName": "Styles"
+    "ClassName": "Styles",
+    "SharedParts": [
+      "StyleDefinitionsPart",
+      "StylesWithEffectsPart"
+    ]
   },
   {
     "Name": "w:CT_Rel/w:subDoc",
@@ -2522,11 +2526,11 @@
     "ClassName": "TableGridChange"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:tblHeader",
+    "Name": "w:CT_OnOff/w:tblHeader",
     "ClassName": "TableHeader"
   },
   {
-    "Name": "w:CT_TblWidthShort/w:tblInd",
+    "Name": "w:CT_TblWidth/w:tblInd",
     "ClassName": "TableIndentation"
   },
   {
@@ -2606,7 +2610,7 @@
     "ClassName": "TableCellBorders"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:tcFitText",
+    "Name": "w:CT_OnOff/w:tcFitText",
     "ClassName": "TableCellFitText"
   },
   {
@@ -2778,7 +2782,7 @@
     "ClassName": "UnderlineTabInNumberingList"
   },
   {
-    "Name": "w:CT_OnOffOnly/w:unhideWhenUsed",
+    "Name": "w:CT_OnOff/w:unhideWhenUsed",
     "ClassName": "UnhideWhenUsed"
   },
   {

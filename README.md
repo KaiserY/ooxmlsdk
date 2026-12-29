@@ -56,10 +56,12 @@ crates and the [SDK release notes](./CHANGELOG.md#ooxmlsdk) for core changes.
 
 ## Visio
 
-[`ooxmlsdk-visio`](./crates/ooxmlsdk-visio/README.md) 0.1 uses `ooxmlsdk` 0.18
-to create and edit Visio drawings and read stored ShapeSheet values. It requires
-Rust 1.89. Formula evaluation, rendering and legacy binary VSD files are outside
-its scope.
+[`ooxmlsdk-visio`](./crates/ooxmlsdk-visio/README.md) creates and edits drawings
+and reads stored ShapeSheet values. The published 0.1.0 release uses `ooxmlsdk`
+0.18. This checkout uses 0.19. Use the same core version for code that exchanges
+package or schema types with the helper crate. Both require Rust 1.89.
+Formula evaluation, drawing export and legacy binary VSD files are outside
+the helper’s scope.
 
 ```sh
 cargo add ooxmlsdk-visio
@@ -106,11 +108,11 @@ reads retain their default behavior.
 - [Schema and particle model](./docs/specs/particle.md)
 - [Release notes](./CHANGELOG.md)
 
-Generator metadata under `data/` comes from Open XML SDK. Checked-in overrides
-under `sdk_data/schema_extensions/` and the Open Packaging Conventions schemas
-also supply generation inputs. The generator in
-[`ooxmlsdk-build`](./crates/ooxmlsdk-build/) regenerates the intermediate JSON
-cache and runtime Rust code from those inputs.
+The [generator](./crates/ooxmlsdk-build/README.md) reads the complete
+schema and package model in `data/`. Maintainers can rebuild it from an
+Open XML SDK checkout, the XSDs in `schemas/` and the compatibility rules
+in [`schemas/extensions/`](./schemas/extensions/). Use
+`cargo run -p ooxmlsdk-build -- check` to verify the generated Rust offline.
 
 ## Round-trip coverage
 
@@ -121,15 +123,16 @@ than skipped files.
 
 | Corpus | Files | Round-trip candidates | Open-only | Invalid | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Apache POI | 696 | 617 | 7 | 72 | 696 passed / 0 failed |
+| Apache POI | 696 | 618 | 6 | 72 | 696 passed / 0 failed |
 | LibreOffice | 3391 | 3358 | 7 | 26 | 3391 passed / 0 failed |
 | Open-XML-SDK | 886 | 880 | 3 | 3 | 886 passed / 0 failed |
 | Pandoc | 235 | 235 | 0 | 0 | 235 passed / 0 failed |
 | ClosedXML | 286 | 284 | 0 | 2 | 286 passed / 0 failed |
-| **Total** | **5494** | **5374** | **17** | **103** | **5494 passed / 0 failed** |
+| Additional Visio sources | 107 | 103 | 0 | 4 | 107 passed / 0 failed |
+| **Total** | **5601** | **5478** | **16** | **107** | **5601 passed / 0 failed** |
 
-The full run passed on 2026-12-29. The test suite records each corpus command,
-classification and result.
+The full run passed on 2026-12-29. The [Visio report](https://github.com/KaiserY/ooxmlsdk-test-suite/blob/main/docs/round-trip/Visio.md)
+covers 124 of these tests, including 17 in the POI and LibreOffice rows.
 
 ## Status
 

@@ -7,7 +7,8 @@
       "Summary": "Top Border.",
       "BaseClass": "BorderType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "w10:CT_Border/w10:borderleft",
@@ -15,7 +16,8 @@
       "Summary": "Left Border.",
       "BaseClass": "BorderType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "w10:CT_Border/w10:borderright",
@@ -23,7 +25,8 @@
       "Summary": "Right Border.",
       "BaseClass": "BorderType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "w10:CT_Border/w10:borderbottom",
@@ -31,7 +34,8 @@
       "Summary": "Bottom Border.",
       "BaseClass": "BorderType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "HasXmlnsFields": true
     },
     {
       "Name": "w10:CT_Border/",
@@ -358,6 +362,10 @@
           "Comments": "Text",
           "Value": "text",
           "Name": "Text"
+        },
+        {
+          "Value": "line",
+          "Name": "Line"
         }
       ]
     }

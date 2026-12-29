@@ -15,7 +15,8 @@
           "Version": "Office2016",
           "PropertyComments": "val"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     }
   ]
 }

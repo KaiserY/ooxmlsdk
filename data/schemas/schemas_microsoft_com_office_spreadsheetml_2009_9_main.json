@@ -81,7 +81,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x14:CT_SparklineGroups/x14:sparklineGroups",
@@ -107,7 +108,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x14:CT_SlicerRefs/x14:slicerList",
@@ -607,7 +609,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x14:CT_PivotCacheDefinition/x14:pivotCacheDefinition",
@@ -1617,7 +1620,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x14:CT_CfRule/x14:cfRule",
@@ -1951,6 +1955,12 @@
           "Type": "StringValue",
           "Version": "Office2010",
           "PropertyComments": "prompt"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -2184,6 +2194,12 @@
           "Type": "BooleanValue",
           "Version": "Office2010",
           "PropertyComments": "rightToLeft"
+        },
+        {
+          "QName": "xr2:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Sparkline Group Unique ID"
         }
       ],
       "Children": [
@@ -2316,7 +2332,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_Color/x14:colorSeries",
@@ -3299,7 +3316,10 @@
             ]
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "x"
+      ]
     },
     {
       "Name": "x14:CT_Cfvo/x14:cfvo",
@@ -3327,6 +3347,12 @@
           "Type": "BooleanValue",
           "Version": "Office2010",
           "PropertyComments": "gte"
+        },
+        {
+          "QName": ":value",
+          "PropertyName": "Value",
+          "Type": "StringValue",
+          "PropertyComments": "Value"
         }
       ],
       "Children": [

@@ -1,0 +1,1897 @@
+{
+  "Enums": [
+    {
+      "Name": "StrictCharacterSet",
+      "AddFacets": [
+        {
+          "Name": "ChsWindows1252",
+          "Value": "windows-1252"
+        },
+        {
+          "Name": "ChsUtf8",
+          "Value": "utf-8"
+        },
+        {
+          "Name": "ChsIso88592",
+          "Value": "iso-8859-2"
+        }
+      ]
+    },
+    {
+      "Name": "CompatSettingNameValues",
+      "AddFacets": [
+        {
+          "Name": "ParaSpaceMax",
+          "Value": "paraSpaceMax"
+        }
+      ]
+    },
+    {
+      "Name": "FontTypeHintValues",
+      "AddFacets": [
+        {
+          "Name": "Ascii",
+          "Value": "ascii"
+        }
+      ]
+    },
+    {
+      "Name": "LevelJustificationValues",
+      "AddFacets": [
+        {
+          "Name": "Start",
+          "Value": "start",
+          "Version": "Office2010"
+        },
+        {
+          "Name": "End",
+          "Value": "end",
+          "Version": "Office2010"
+        }
+      ]
+    },
+    {
+      "Name": "TableRowAlignmentValues",
+      "AddFacets": [
+        {
+          "Name": "Start",
+          "Value": "start"
+        },
+        {
+          "Name": "End",
+          "Value": "end"
+        }
+      ]
+    },
+    {
+      "Name": "LevelSuffixValues",
+      "AddFacets": [
+        {
+          "Name": "Tab",
+          "Value": "tab",
+          "Aliases": [
+            "Tab"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "MultiLevelValues",
+      "AddFacets": [
+        {
+          "Name": "SingleLevel",
+          "Value": "singleLevel",
+          "Aliases": [
+            "SingleLevel"
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "HeaderFooterValues",
+      "AddFacets": [
+        {
+          "Name": "Default",
+          "Value": "default",
+          "Aliases": [
+            "odd"
+          ]
+        }
+      ]
+    }
+  ],
+  "AddTypes": [
+    {
+      "Name": "w:CT_UnsignedDecimalNumber/w:tabIndex",
+      "ClassName": "TabIndex",
+      "Summary": "Structured Document Tag Tab Index.",
+      "BaseClass": "UnsignedDecimalNumberType",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "Decimal Number Value",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_OnOff/w:doNotEmbedSmartTags",
+      "ClassName": "DoNotEmbedSmartTags",
+      "Summary": "Do Not Embed Smart Tags.",
+      "BaseClass": "OnOffType"
+    },
+    {
+      "Name": "w:CT_SmartTagType/w:smartTagType",
+      "ClassName": "SmartTagType",
+      "Summary": "Smart Tag Type.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:namespaceuri",
+          "PropertyName": "NamespaceUri",
+          "Type": "StringValue",
+          "PropertyComments": "Smart tag namespace URI.",
+          "Required": true
+        },
+        {
+          "QName": "w:name",
+          "PropertyName": "Name",
+          "Type": "StringValue",
+          "PropertyComments": "Smart tag name.",
+          "Required": true
+        },
+        {
+          "QName": "w:url",
+          "PropertyName": "Url",
+          "Type": "StringValue",
+          "PropertyComments": "Smart tag URL."
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_SmartTagPr/w:smartTagPr",
+      "ClassName": "SmartTagProperties",
+      "Summary": "Smart Tag Properties.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_XmlAttr/w:attr",
+          "PropertyName": "CustomXmlAttribute",
+          "PropertyComments": "Smart tag attribute.",
+          "Repeated": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Empty/w:tblCol",
+      "ClassName": "OutOfPlaceTableColumn",
+      "Summary": "Out-of-place table grid column.",
+      "BaseClass": "EmptyType"
+    },
+    {
+      "Name": "w:CT_TextMakerGutter/w:tmGutter",
+      "ClassName": "TextMakerGutter",
+      "Summary": "TextMaker gutter setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value",
+          "PropertyComments": "TextMaker gutter value.",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerSection/w:tmSection",
+      "ClassName": "TextMakerSection",
+      "Summary": "TextMaker section setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:h",
+          "PropertyName": "Height",
+          "Type": "Int32Value",
+          "PropertyComments": "TextMaker section height.",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerPreferenceOne/w:tmPrefOne",
+      "ClassName": "TextMakerPreferenceOne",
+      "Summary": "TextMaker preference one.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerPreferenceTwo/w:tmPrefTwo",
+      "ClassName": "TextMakerPreferenceTwo",
+      "Summary": "TextMaker preference two.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerFormatPreference/w:tmFmtPref",
+      "ClassName": "TextMakerFormatPreference",
+      "Summary": "TextMaker format preference.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsPlace",
+      "ClassName": "TextMakerCommentsPlace",
+      "Summary": "TextMaker comment placement.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsWidth",
+      "ClassName": "TextMakerCommentsWidth",
+      "Summary": "TextMaker comment width.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsColor",
+      "ClassName": "TextMakerCommentsColor",
+      "Summary": "TextMaker comment color.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerCommentsProperties/w:tmCommentsPr",
+      "ClassName": "TextMakerCommentsProperties",
+      "Summary": "TextMaker comment settings.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsPlace",
+          "PropertyName": "Place",
+          "PropertyComments": "TextMaker comment placement.",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsWidth",
+          "PropertyName": "Width",
+          "PropertyComments": "TextMaker comment width.",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmCommentsColor",
+          "PropertyName": "Color",
+          "PropertyComments": "TextMaker comment color.",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewEnabled",
+      "ClassName": "TextMakerReviewEnabled",
+      "Summary": "TextMaker review enabled setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewShow",
+      "ClassName": "TextMakerReviewShow",
+      "Summary": "TextMaker review visibility setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewPrint",
+      "ClassName": "TextMakerReviewPrint",
+      "Summary": "TextMaker review print setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmRevisionNum",
+      "ClassName": "TextMakerRevisionNumber",
+      "Summary": "TextMaker revision number.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkIns",
+      "ClassName": "TextMakerReviewInsertionMark",
+      "Summary": "TextMaker insertion review mark.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorIns",
+      "ClassName": "TextMakerReviewInsertionColor",
+      "Summary": "TextMaker insertion review color.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkDel",
+      "ClassName": "TextMakerReviewDeletionMark",
+      "Summary": "TextMaker deletion review mark.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorDel",
+      "ClassName": "TextMakerReviewDeletionColor",
+      "Summary": "TextMaker deletion review color.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkFmt",
+      "ClassName": "TextMakerReviewFormatMark",
+      "Summary": "TextMaker formatting review mark.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorFmt",
+      "ClassName": "TextMakerReviewFormatColor",
+      "Summary": "TextMaker formatting review color.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkLn",
+      "ClassName": "TextMakerReviewLineMark",
+      "Summary": "TextMaker line review mark.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorLn",
+      "ClassName": "TextMakerReviewLineColor",
+      "Summary": "TextMaker line review color.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmReviewToolTip",
+      "ClassName": "TextMakerReviewToolTip",
+      "Summary": "TextMaker review tooltip setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerReviewProperties/w:tmReviewPr",
+      "ClassName": "TextMakerReviewProperties",
+      "Summary": "TextMaker review settings.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewEnabled",
+          "PropertyName": "Enabled",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewShow",
+          "PropertyName": "Show",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewPrint",
+          "PropertyName": "Print",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmRevisionNum",
+          "PropertyName": "RevisionNumber",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkIns",
+          "PropertyName": "InsertionMark",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorIns",
+          "PropertyName": "InsertionColor",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkDel",
+          "PropertyName": "DeletionMark",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorDel",
+          "PropertyName": "DeletionColor",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkFmt",
+          "PropertyName": "FormatMark",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorFmt",
+          "PropertyName": "FormatColor",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewMarkLn",
+          "PropertyName": "LineMark",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewColorLn",
+          "PropertyName": "LineColor",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmReviewToolTip",
+          "PropertyName": "ToolTip",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosPage",
+      "ClassName": "TextMakerLastPositionPage",
+      "Summary": "TextMaker last position page.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosSelect",
+      "ClassName": "TextMakerLastPositionSelection",
+      "Summary": "TextMaker last position selection.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosFrameIdx",
+      "ClassName": "TextMakerLastPositionFrameIndex",
+      "Summary": "TextMaker last position frame index.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosPgfIdx",
+      "ClassName": "TextMakerLastPositionParagraphIndex",
+      "Summary": "TextMaker last position paragraph index.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosIdx",
+      "ClassName": "TextMakerLastPositionIndex",
+      "Summary": "TextMaker last position index.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerLastPositionPoint/w:tmLastPosCaret",
+      "ClassName": "TextMakerLastPositionCaret",
+      "Summary": "TextMaker last caret position.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosPgfIdx",
+          "PropertyName": "ParagraphIndex",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosIdx",
+          "PropertyName": "Index",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerLastPositionPoint/w:tmLastPosAnchor",
+      "ClassName": "TextMakerLastPositionAnchor",
+      "Summary": "TextMaker last anchor position.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosPgfIdx",
+          "PropertyName": "ParagraphIndex",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosIdx",
+          "PropertyName": "Index",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerLastPositionRectangle/w:tmLastPosTblRect",
+      "ClassName": "TextMakerLastPositionTableRectangle",
+      "Summary": "TextMaker last table rectangle.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:left",
+          "PropertyName": "Left",
+          "Type": "Int32Value"
+        },
+        {
+          "QName": "w:top",
+          "PropertyName": "Top",
+          "Type": "Int32Value"
+        },
+        {
+          "QName": "w:right",
+          "PropertyName": "Right",
+          "Type": "Int32Value"
+        },
+        {
+          "QName": "w:bottom",
+          "PropertyName": "Bottom",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerLastPosition/w:tmLastPos",
+      "ClassName": "TextMakerLastPosition",
+      "Summary": "TextMaker last editing position.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Children": [
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosPage",
+          "PropertyName": "Page",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosSelect",
+          "PropertyName": "Selection",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerIntegerValue/w:tmLastPosFrameIdx",
+          "PropertyName": "FrameIndex",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerLastPositionPoint/w:tmLastPosCaret",
+          "PropertyName": "Caret",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerLastPositionPoint/w:tmLastPosAnchor",
+          "PropertyName": "Anchor",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TextMakerLastPositionRectangle/w:tmLastPosTblRect",
+          "PropertyName": "TableRectangle",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerApplicationRevision/w:tmAppRevision",
+      "ClassName": "TextMakerApplicationRevision",
+      "Summary": "TextMaker application revision metadata.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:date",
+          "PropertyName": "Date",
+          "Type": "Int32Value"
+        },
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TextMakerHyphenationLines/w:hyphenationLines",
+      "ClassName": "TextMakerHyphenationLines",
+      "Summary": "TextMaker hyphenation lines setting.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "Int32Value"
+        }
+      ]
+    }
+  ],
+  "Xmlns": [
+    "w:CT_DocDefaults/w:docDefaults",
+    "w:CT_AltChunk/w:altChunk",
+    "w:CT_HdrFtrRef/w:headerReference",
+    "w:CT_HdrFtrRef/w:footerReference",
+    "w:CT_P/w:p",
+    "w:CT_RPrDefault/w:rPrDefault",
+    "w:CT_Style/w:style",
+    "w:CT_Tbl/w:tbl"
+  ],
+  "Types": [
+    {
+      "Name": "w:CT_Text/w:t",
+      "Mce": {
+        "Ignorable": false
+      }
+    },
+    {
+      "Name": "w:CT_Comments/w:comments",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_Cnf/w:cnfStyle",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Color/w:color",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Shd/w:shd",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_LongHexNumber/",
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Column/w:col",
+      "Attributes": [
+        {
+          "QName": "w:w",
+          "FromType": "TwipsMeasureValue",
+          "Type": "SignedTwipsMeasureValue"
+        },
+        {
+          "QName": "w:space",
+          "FromType": "TwipsMeasureValue",
+          "Type": "SignedTwipsMeasureValue"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_DataBinding/w:dataBinding",
+      "Attributes": [
+        {
+          "QName": "w:storeItemID",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Document/w:document",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true,
+        "ProcessContent": true,
+        "MustUnderstand": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Compat/w:compat",
+      "AddChildren": [
+        {
+          "Name": "w:CT_Empty/w14:enableOpenTypeKerning",
+          "PropertyName": "EnableOpenTypeKerning",
+          "PropertyComments": "Enable OpenType kerning.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w:CT_OnOff/w:useFELayout"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_DocGrid/w:docGrid",
+      "Attributes": [
+        {
+          "QName": "w:charSpace",
+          "FromType": "Int32Value",
+          "Type": "IntegerValue"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Ind/w:ind",
+      "Attributes": [
+        {
+          "QName": "w:left",
+          "ReadAliases": [
+            ":left"
+          ]
+        },
+        {
+          "QName": "w:hanging",
+          "FromType": "TwipsMeasureValue",
+          "Type": "SignedTwipsMeasureValue"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Drawing/w:drawing",
+      "Mce": {
+        "MustUnderstand": true
+      }
+    },
+    {
+      "Name": "w:CT_Endnotes/w:endnotes",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_Base64BinaryText/w:fldData",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_FramePr/w:framePr",
+      "AddAttributes": [
+        {
+          "QName": ":fillcolor",
+          "PropertyName": "FillColor",
+          "Type": "StringValue",
+          "PropertyComments": "Frame Fill Color"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_FontsList/w:fonts",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_MoveBookmark/",
+      "Attributes": [
+        {
+          "QName": "w:date",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Footnotes/w:footnotes",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_HdrFtr/w:ftr",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_GlossaryDocument/w:glossaryDocument",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_HdrFtr/w:hdr",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_Numbering/w:numbering",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_TblPrBase/w:tblPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleRowBandSize",
+          "PropertyName": "TableStyleRowBandSize",
+          "PropertyComments": "Defines the TableStyleRowBandSize Class.",
+          "Optional": true,
+          "After": "w:CT_OnOff/w:bidiVisual"
+        },
+        {
+          "Name": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleColBandSize",
+          "PropertyName": "TableStyleColumnBandSize",
+          "PropertyComments": "Defines the TableStyleColumnBandSize Class.",
+          "Optional": true,
+          "After": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleRowBandSize"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TblPr/w:tblPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleRowBandSize",
+          "PropertyName": "TableStyleRowBandSize",
+          "PropertyComments": "Defines the TableStyleRowBandSize Class.",
+          "Optional": true,
+          "After": "w:CT_OnOff/w:bidiVisual"
+        },
+        {
+          "Name": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleColBandSize",
+          "PropertyName": "TableStyleColumnBandSize",
+          "PropertyComments": "Defines the TableStyleColumnBandSize Class.",
+          "Optional": true,
+          "After": "w:CT_UnsignedDecimalNumberMax3/w:tblStyleRowBandSize"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TblPPr/w:tblpPr",
+      "Attributes": [
+        {
+          "QName": "w:tblpXSpec",
+          "EmptyAsNone": true
+        },
+        {
+          "QName": "w:tblpYSpec",
+          "EmptyAsNone": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_DocProtect/w:documentProtection",
+      "Attributes": [
+        {
+          "QName": "w:cryptAlgorithmSid",
+          "EmptyAsNone": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_RPrList/w:rPr",
+      "Children": [
+        {
+          "Name": "w:CT_Fonts/w:rFonts",
+          "Repeated": true
+        }
+      ],
+      "AddChildren": [
+        {
+          "Name": "w:CT_Highlight/w:highlight",
+          "PropertyName": "Highlight",
+          "PropertyComments": "Defines the Highlight Class.",
+          "Optional": true,
+          "After": "w:CT_HpsMeasure/w:szCs"
+        },
+        {
+          "Name": "w14:CT_Glow/w14:glow",
+          "PropertyName": "Glow",
+          "PropertyComments": "Defines the Glow Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w:CT_OnOff/w:specVanish"
+        },
+        {
+          "Name": "w14:CT_Shadow/w14:shadow",
+          "PropertyName": "Shadow14",
+          "PropertyComments": "Defines the Shadow Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Glow/w14:glow"
+        },
+        {
+          "Name": "w14:CT_Reflection/w14:reflection",
+          "PropertyName": "Reflection",
+          "PropertyComments": "Defines the Reflection Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Shadow/w14:shadow"
+        },
+        {
+          "Name": "w14:CT_TextOutlineEffect/w14:textOutline",
+          "PropertyName": "TextOutlineEffect",
+          "PropertyComments": "Defines the TextOutlineEffect Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Reflection/w14:reflection"
+        },
+        {
+          "Name": "w14:CT_FillTextEffect/w14:textFill",
+          "PropertyName": "FillTextEffect",
+          "PropertyComments": "Defines the FillTextEffect Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_TextOutlineEffect/w14:textOutline"
+        },
+        {
+          "Name": "w14:CT_Scene3D/w14:scene3d",
+          "PropertyName": "Scene3D",
+          "PropertyComments": "Defines the Scene3D Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_FillTextEffect/w14:textFill"
+        },
+        {
+          "Name": "w14:CT_Props3D/w14:props3d",
+          "PropertyName": "Properties3D",
+          "PropertyComments": "Defines the Properties3D Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Scene3D/w14:scene3d"
+        },
+        {
+          "Name": "w14:CT_Ligatures/w14:ligatures",
+          "PropertyName": "Ligatures",
+          "PropertyComments": "Defines the Ligatures Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Props3D/w14:props3d"
+        },
+        {
+          "Name": "w14:CT_NumForm/w14:numForm",
+          "PropertyName": "NumberingFormat",
+          "PropertyComments": "Defines the NumberingFormat Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Ligatures/w14:ligatures"
+        },
+        {
+          "Name": "w14:CT_NumSpacing/w14:numSpacing",
+          "PropertyName": "NumberSpacing",
+          "PropertyComments": "Defines the NumberSpacing Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumForm/w14:numForm"
+        },
+        {
+          "Name": "w14:CT_StylisticSets/w14:stylisticSets",
+          "PropertyName": "StylisticSets",
+          "PropertyComments": "Defines the StylisticSets Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumSpacing/w14:numSpacing"
+        },
+        {
+          "Name": "w14:CT_OnOff/w14:cntxtAlts",
+          "PropertyName": "ContextualAlternatives",
+          "PropertyComments": "Defines the ContextualAlternatives Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_StylisticSets/w14:stylisticSets"
+        },
+        {
+          "Name": "w:CT_RPr/w:rPr",
+          "PropertyName": "RunProperties",
+          "PropertyComments": "Nested run properties found in legacy numbering output.",
+          "Optional": true,
+          "After": "w14:CT_OnOff/w14:cntxtAlts"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_PBdr/w:pBdr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_Border/w:insideH",
+          "PropertyName": "InsideHorizontalBorder",
+          "PropertyComments": "Out-of-place inside horizontal paragraph border.",
+          "Optional": true,
+          "After": "w:CT_Border/w:between"
+        },
+        {
+          "Name": "w:CT_Border/w:insideV",
+          "PropertyName": "InsideVerticalBorder",
+          "PropertyComments": "Out-of-place inside vertical paragraph border.",
+          "Optional": true,
+          "After": "w:CT_Border/w:insideH"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_PPr/w:pPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_PPr/w:pPr",
+          "PropertyName": "NestedParagraphProperties",
+          "PropertyComments": "Out-of-place nested paragraph properties.",
+          "Optional": true,
+          "Before": "w:CT_String/w:pStyle"
+        },
+        {
+          "Name": "w:CT_NonNegativeDecimalNumber/w:numId",
+          "PropertyName": "NumberingId",
+          "PropertyComments": "Out-of-place numbering identifier.",
+          "Optional": true,
+          "After": "w:CT_NumPr/w:numPr"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_PPrDefault/w:pPrDefault",
+      "AddChildren": [
+        {
+          "Name": "w:CT_Spacing/w:spacing",
+          "PropertyName": "SpacingBetweenLines",
+          "PropertyComments": "Out-of-place default paragraph spacing.",
+          "Optional": true,
+          "After": "w:CT_PPrBaseStyleable/w:pPr"
+        },
+        {
+          "Name": "w:CT_Shd/w:shd",
+          "PropertyName": "Shading",
+          "PropertyComments": "Out-of-place default paragraph shading.",
+          "Optional": true,
+          "After": "w:CT_Spacing/w:spacing"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_PPrBaseStyleable/w:pPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_TextMakerHyphenationLines/w:hyphenationLines",
+          "PropertyName": "TextMakerHyphenationLines",
+          "PropertyComments": "TextMaker hyphenation lines setting.",
+          "Optional": true,
+          "After": "w:CT_OnOff/w:suppressAutoHyphens"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_RPrBaseStyleable/w:rPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_OnOff/w:rtl",
+          "PropertyName": "RightToLeftText",
+          "PropertyComments": "Right-to-left text.",
+          "Optional": true,
+          "After": "w:CT_OnOff/w:specVanish"
+        },
+        {
+          "Name": "w:CT_Highlight/w:highlight",
+          "PropertyName": "Highlight",
+          "PropertyComments": "Text Highlighting.",
+          "Optional": true,
+          "After": "w:CT_HpsMeasure/w:szCs"
+        },
+        {
+          "Name": "w14:CT_Ligatures/w14:ligatures",
+          "PropertyName": "Ligatures",
+          "PropertyComments": "Defines the Ligatures Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w:CT_OnOff/w:specVanish"
+        },
+        {
+          "Name": "w14:CT_NumForm/w14:numForm",
+          "PropertyName": "NumberingFormat",
+          "PropertyComments": "Defines the NumberingFormat Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Ligatures/w14:ligatures"
+        },
+        {
+          "Name": "w14:CT_NumSpacing/w14:numSpacing",
+          "PropertyName": "NumberSpacing",
+          "PropertyComments": "Defines the NumberSpacing Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumForm/w14:numForm"
+        },
+        {
+          "Name": "w14:CT_StylisticSets/w14:stylisticSets",
+          "PropertyName": "StylisticSets",
+          "PropertyComments": "Defines the StylisticSets Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumSpacing/w14:numSpacing"
+        },
+        {
+          "Name": "w14:CT_OnOff/w14:cntxtAlts",
+          "PropertyName": "ContextualAlternatives",
+          "PropertyComments": "Defines the ContextualAlternatives Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_StylisticSets/w14:stylisticSets"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_RPrDefault/w:rPrDefault",
+      "AddChildren": [
+        {
+          "Name": "w:CT_Color/w:color",
+          "PropertyName": "Color",
+          "PropertyComments": "Out-of-place default run color.",
+          "Optional": true,
+          "After": "w:CT_RPrBaseStyleable/w:rPr"
+        }
+      ],
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_SectPr/w:sectPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_TextMakerGutter/w:tmGutter",
+          "PropertyName": "TextMakerGutter",
+          "PropertyComments": "TextMaker gutter setting.",
+          "Optional": true,
+          "After": "w:CT_PaperSource/w:paperSrc"
+        },
+        {
+          "Name": "w:CT_TextMakerSection/w:tmSection",
+          "PropertyName": "TextMakerSection",
+          "PropertyComments": "TextMaker section setting.",
+          "Optional": true,
+          "After": "w:CT_TextMakerGutter/w:tmGutter"
+        },
+        {
+          "Name": "w:CT_OnOff/w:mirrorMargins",
+          "PropertyName": "MirrorMargins",
+          "PropertyComments": "Mirror page margins.",
+          "Optional": true,
+          "After": "w:CT_TextMakerGutter/w:tmGutter"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_RPrStyle/w:rPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_OnOff/w:rtl",
+          "PropertyName": "RightToLeftText",
+          "PropertyComments": "Right-to-left text.",
+          "Optional": true,
+          "After": "w:CT_OnOff/w:specVanish"
+        },
+        {
+          "Name": "w:CT_Highlight/w:highlight",
+          "PropertyName": "Highlight",
+          "PropertyComments": "Text Highlighting.",
+          "Optional": true,
+          "After": "w:CT_HpsMeasure/w:szCs"
+        },
+        {
+          "Name": "w14:CT_Glow/w14:glow",
+          "PropertyName": "Glow",
+          "PropertyComments": "Defines the Glow Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w:CT_OnOff/w:specVanish"
+        },
+        {
+          "Name": "w14:CT_Shadow/w14:shadow",
+          "PropertyName": "Shadow14",
+          "PropertyComments": "Defines the Shadow Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Glow/w14:glow"
+        },
+        {
+          "Name": "w14:CT_Reflection/w14:reflection",
+          "PropertyName": "Reflection",
+          "PropertyComments": "Defines the Reflection Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Shadow/w14:shadow"
+        },
+        {
+          "Name": "w14:CT_TextOutlineEffect/w14:textOutline",
+          "PropertyName": "TextOutlineEffect",
+          "PropertyComments": "Defines the TextOutlineEffect Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Reflection/w14:reflection"
+        },
+        {
+          "Name": "w14:CT_FillTextEffect/w14:textFill",
+          "PropertyName": "FillTextEffect",
+          "PropertyComments": "Defines the FillTextEffect Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_TextOutlineEffect/w14:textOutline"
+        },
+        {
+          "Name": "w14:CT_Scene3D/w14:scene3d",
+          "PropertyName": "Scene3D",
+          "PropertyComments": "Defines the Scene3D Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_FillTextEffect/w14:textFill"
+        },
+        {
+          "Name": "w14:CT_Props3D/w14:props3d",
+          "PropertyName": "Properties3D",
+          "PropertyComments": "Defines the Properties3D Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Scene3D/w14:scene3d"
+        },
+        {
+          "Name": "w14:CT_Ligatures/w14:ligatures",
+          "PropertyName": "Ligatures",
+          "PropertyComments": "Defines the Ligatures Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Props3D/w14:props3d"
+        },
+        {
+          "Name": "w14:CT_NumForm/w14:numForm",
+          "PropertyName": "NumberingFormat",
+          "PropertyComments": "Defines the NumberingFormat Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_Ligatures/w14:ligatures"
+        },
+        {
+          "Name": "w14:CT_NumSpacing/w14:numSpacing",
+          "PropertyName": "NumberSpacing",
+          "PropertyComments": "Defines the NumberSpacing Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumForm/w14:numForm"
+        },
+        {
+          "Name": "w14:CT_StylisticSets/w14:stylisticSets",
+          "PropertyName": "StylisticSets",
+          "PropertyComments": "Defines the StylisticSets Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_NumSpacing/w14:numSpacing"
+        },
+        {
+          "Name": "w14:CT_OnOff/w14:cntxtAlts",
+          "PropertyName": "ContextualAlternatives",
+          "PropertyComments": "Defines the ContextualAlternatives Class.",
+          "Optional": true,
+          "InitialVersion": "Office2010",
+          "After": "w14:CT_StylisticSets/w14:stylisticSets"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_PPrStyle/w:pPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_OnOff/w:qFormat",
+          "PropertyName": "PrimaryStyle",
+          "PropertyComments": "Out-of-place primary style marker.",
+          "Optional": true,
+          "After": "w:CT_DecimalNumber/w:outlineLvl"
+        },
+        {
+          "Name": "w:CT_ParaRPr/w:rPr",
+          "PropertyName": "ParagraphMarkRunProperties",
+          "PropertyComments": "Paragraph Mark Run Properties.",
+          "Optional": true,
+          "After": "w:CT_DecimalNumber/w:outlineLvl"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TblGrid/w:tblGrid",
+      "AddChildren": [
+        {
+          "Name": "w:CT_Empty/w:tblCol",
+          "PropertyName": "OutOfPlaceTableColumn",
+          "PropertyComments": "Out-of-place table grid column.",
+          "Repeated": true,
+          "After": "w:CT_TblGridCol/w:gridCol"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_MailMerge/w:mailMerge",
+      "Children": [
+        {
+          "Name": "w:CT_MailMergeDataType/w:dataType",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_P/w:p",
+      "AddAttributes": [
+        {
+          "QName": "w14:editId",
+          "PropertyName": "W14EditId",
+          "Type": "StringValue",
+          "Version": "Office2010",
+          "PropertyComments": "Legacy paragraph edit identifier"
+        }
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "w:customXml",
+          "AddChildren": [
+            {
+              "Name": "w:CT_Br/w:br",
+              "QName": "w:br",
+              "PropertyComments": "Out-of-place break in a paragraph."
+            },
+            {
+              "Name": "w:CT_Tbl/w:tbl",
+              "QName": "w:tbl",
+              "PropertyComments": "Out-of-place table in a paragraph."
+            },
+            {
+              "Name": "w:CT_CustomXmlRun/w:customXml",
+              "QName": "w:smartTag",
+              "PropertyName": "SmartTagRun",
+              "PropertyComments": "Smart tag run content."
+            },
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_PPrChange/w:pPrChange",
+      "Children": [
+        {
+          "Name": "w:CT_PPrExtended/w:pPr",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_TblPrStyle/w:tblPr",
+      "AddChildren": [
+        {
+          "Name": "w:CT_TblLayoutType/w:tblLayout",
+          "PropertyName": "TableLayout",
+          "PropertyComments": "Table Layout.",
+          "Optional": true,
+          "After": "w:CT_Shd/w:shd"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_CustomXmlRun/w:customXml",
+      "AddChildren": [
+        {
+          "Name": "w:CT_SmartTagPr/w:smartTagPr",
+          "PropertyName": "SmartTagProperties",
+          "PropertyComments": "Smart Tag Properties.",
+          "Optional": true,
+          "After": "w:CT_CustomXmlPr/w:customXmlPr"
+        }
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "w:customXml",
+          "AddChildren": [
+            {
+              "Name": "w:CT_CustomXmlRun/w:customXml",
+              "QName": "w:smartTag",
+              "PropertyName": "SmartTagRun",
+              "PropertyComments": "Smart tag run content."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_Placeholder/w:placeholder",
+      "Children": [
+        {
+          "Name": "w:CT_String/w:docPart",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Settings/w:settings",
+      "Mce": {
+        "Ignorable": true
+      },
+      "Children": [
+        {
+          "Name": "w:CT_Compat/w:compat",
+          "Repeated": true
+        }
+      ],
+      "AddChildren": [
+        {
+          "Name": "w:CT_OnOff/w:doNotEmbedSmartTags",
+          "PropertyName": "DoNotEmbedSmartTags",
+          "PropertyComments": "Do Not Embed Smart Tags.",
+          "Optional": true,
+          "After": "w:CT_ShapeDefaults/w:shapeDefaults"
+        },
+        {
+          "Name": "w:CT_CompatSetting/w:compatSetting",
+          "PropertyName": "CompatibilitySetting",
+          "PropertyComments": "Compatibility Setting.",
+          "Optional": true,
+          "After": "w14:CT_LongHexNumber/w14:docId"
+        },
+        {
+          "Name": "w:CT_SmartTagType/w:smartTagType",
+          "PropertyName": "SmartTagType",
+          "PropertyComments": "Smart Tag Type.",
+          "Repeated": true,
+          "After": "w:CT_OnOff/w:doNotEmbedSmartTags"
+        },
+        {
+          "Name": "w:CT_TextMakerPreferenceOne/w:tmPrefOne",
+          "PropertyName": "TextMakerPreferenceOne",
+          "PropertyComments": "TextMaker preference one.",
+          "Optional": true,
+          "After": "w:CT_SmartTagType/w:smartTagType"
+        },
+        {
+          "Name": "w:CT_TextMakerPreferenceTwo/w:tmPrefTwo",
+          "PropertyName": "TextMakerPreferenceTwo",
+          "PropertyComments": "TextMaker preference two.",
+          "Optional": true,
+          "After": "w:CT_TextMakerPreferenceOne/w:tmPrefOne"
+        },
+        {
+          "Name": "w:CT_TextMakerFormatPreference/w:tmFmtPref",
+          "PropertyName": "TextMakerFormatPreference",
+          "PropertyComments": "TextMaker format preference.",
+          "Optional": true,
+          "After": "w:CT_TextMakerPreferenceTwo/w:tmPrefTwo"
+        },
+        {
+          "Name": "w:CT_TextMakerCommentsProperties/w:tmCommentsPr",
+          "PropertyName": "TextMakerCommentsProperties",
+          "PropertyComments": "TextMaker comment settings.",
+          "Optional": true,
+          "After": "w:CT_TextMakerFormatPreference/w:tmFmtPref"
+        },
+        {
+          "Name": "w:CT_TextMakerReviewProperties/w:tmReviewPr",
+          "PropertyName": "TextMakerReviewProperties",
+          "PropertyComments": "TextMaker review settings.",
+          "Optional": true,
+          "After": "w:CT_TextMakerCommentsProperties/w:tmCommentsPr"
+        },
+        {
+          "Name": "w:CT_TextMakerLastPosition/w:tmLastPos",
+          "PropertyName": "TextMakerLastPosition",
+          "PropertyComments": "TextMaker last editing position.",
+          "Optional": true,
+          "After": "w:CT_TextMakerReviewProperties/w:tmReviewPr"
+        },
+        {
+          "Name": "w:CT_TextMakerApplicationRevision/w:tmAppRevision",
+          "PropertyName": "TextMakerApplicationRevision",
+          "PropertyComments": "TextMaker application revision metadata.",
+          "Optional": true,
+          "After": "w:CT_TextMakerLastPosition/w:tmLastPos"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Spacing/w:spacing",
+      "Attributes": [
+        {
+          "QName": "w:before",
+          "FromType": "TwipsMeasureValue",
+          "Type": "SignedTwipsMeasureValue"
+        },
+        {
+          "QName": "w:after",
+          "FromType": "TwipsMeasureValue",
+          "Type": "SignedTwipsMeasureValue"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Style/w:style",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_Styles/w:styles",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_WebSettings/w:webSettings",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w:CT_AbstractNum/w:abstractNum",
+      "AddAttributes": [
+        {
+          "QName": "w15:restartNumberingAfterBreak",
+          "PropertyName": "W15RestartNumberingAfterBreak",
+          "Type": "OnOffValue",
+          "PropertyComments": "Restart Numbering After Break"
+        }
+      ]
+    },
+    {
+      "DerivedFrom": "CustomXmlElement",
+      "Count": 5,
+      "AddAttributes": [
+        {
+          "QName": "w:uri",
+          "PropertyName": "Uri",
+          "Type": "StringValue",
+          "PropertyComments": "Custom XML Markup Namespace"
+        },
+        {
+          "QName": "w:element",
+          "PropertyName": "Element",
+          "Type": "StringValue",
+          "PropertyComments": "Custom XML Element Name"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Num/w:num",
+      "AddAttributes": [
+        {
+          "QName": "w16cid:durableId",
+          "PropertyName": "W16CidDurableId",
+          "Type": "Int32Value",
+          "PropertyComments": "Durable Numbering Definition Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Row/w:tr",
+      "AddAttributes": [
+        {
+          "QName": "w14:editId",
+          "PropertyName": "W14EditId",
+          "Type": "StringValue",
+          "Version": "Office2010",
+          "PropertyComments": "Legacy table row edit identifier"
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Tbl/w:tbl",
+      "Children": [
+        {
+          "Name": "w:CT_TblPr/w:tblPr",
+          "Optional": true
+        },
+        {
+          "Name": "w:CT_TblGrid/w:tblGrid",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_Lvl/w:lvl",
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "w:start",
+            "Children": [
+              "w:numFmt"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "w:CT_Body/w:body",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:altChunk",
+          "AddChildren": [
+            {
+              "Name": "w:CT_Br/w:br",
+              "QName": "w:br",
+              "PropertyComments": "Out-of-place break in the document body."
+            },
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_R/w:r",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:br",
+          "AddChildren": [
+            {
+              "Name": "w:CT_R/w:r",
+              "QName": "w:r",
+              "PropertyComments": "Out-of-place nested run."
+            },
+            {
+              "Name": "w:CT_Sym/w:sym",
+              "QName": "w16se:sym",
+              "PropertyName": "SymbolCharExt",
+              "PropertyComments": "Extended Symbol Character."
+            },
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_RPr/w:rPr",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:rStyle",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_SdtPr/w:sdtPr",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:rPr",
+          "AddChildren": [
+            {
+              "Name": "w:CT_UnsignedDecimalNumber/w:tabIndex",
+              "QName": "w:tabIndex",
+              "PropertyComments": "Structured Document Tag Tab Index."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_Tc/w:tc",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:altChunk",
+          "AddChildren": [
+            {
+              "Name": "w:CT_Br/w:br",
+              "PropertyComments": "Out-of-place break in table cell."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "w:CT_TrPrBaseStyleable/w:trPr",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:hidden",
+          "AddChildren": [
+            {
+              "Name": "w:CT_Cnf/w:cnfStyle",
+              "QName": "w:cnfStyle",
+              "PropertyComments": "Defines the ConditionalFormatStyle Class."
+            },
+            {
+              "Name": "w:CT_NonZeroDecimalNumber/w:divId",
+              "QName": "w:divId",
+              "PropertyComments": "Defines the DivId Class."
+            },
+            {
+              "Name": "w:CT_DecimalNumber/w:gridBefore",
+              "QName": "w:gridBefore",
+              "PropertyComments": "Defines the GridBefore Class."
+            },
+            {
+              "Name": "w:CT_DecimalNumber/w:gridAfter",
+              "QName": "w:gridAfter",
+              "PropertyComments": "Defines the GridAfter Class."
+            },
+            {
+              "Name": "w:CT_TblWidth/w:wBefore",
+              "QName": "w:wBefore",
+              "PropertyComments": "Defines the WidthBeforeTableRow Class."
+            },
+            {
+              "Name": "w:CT_TblWidth/w:wAfter",
+              "QName": "w:wAfter",
+              "PropertyComments": "Defines the WidthAfterTableRow Class."
+            },
+            {
+              "Name": "w:CT_Height/w:trHeight",
+              "QName": "w:trHeight",
+              "PropertyComments": "Defines the TableRowHeight Class."
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "AlternateContentChoices": [
+    "w:CT_FontsList/w:fonts"
+  ]
+}

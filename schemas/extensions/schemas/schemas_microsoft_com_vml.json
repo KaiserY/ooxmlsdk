@@ -1,0 +1,161 @@
+{
+  "AddTypes": [
+    {
+      "Name": "v:CT_Wrap/v:wrap",
+      "ClassName": "VmlTextWrap",
+      "Summary": "VML namespace text wrapping.",
+      "BaseClass": "OpenXmlLeafElement",
+      "Attributes": [
+        {
+          "QName": "v:type",
+          "PropertyName": "Type",
+          "Type": "EnumValue<DocumentFormat.OpenXml.Vml.Wordprocessing.WrapValues>",
+          "PropertyComments": "Wrapping type"
+        }
+      ]
+    }
+  ],
+  "Types": [
+    {
+      "Name": "v:CT_Fill/v:fill",
+      "AddAttributes": [
+        {
+          "QName": ":detectmouseclick",
+          "PropertyName": "VmlDetectMouseClick",
+          "Type": "TrueFalseValue",
+          "PropertyComments": "VML detect mouse click compatibility attribute."
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_ImageData/v:imagedata",
+      "AddAttributes": [
+        {
+          "QName": ":detectmouseclick",
+          "PropertyName": "VmlDetectMouseClick",
+          "Type": "TrueFalseValue",
+          "PropertyComments": "VML detect mouse click compatibility attribute."
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Group/v:group",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Line/v:line",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Oval/v:oval",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        },
+        {
+          "QName": "wp14:anchorId",
+          "PropertyName": "Wp14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Wordprocessing Drawing 2010 Anchor Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Rect/v:rect",
+      "AddAttributes": [
+        {
+          "QName": ":type",
+          "PropertyName": "Type",
+          "Type": "StringValue",
+          "PropertyComments": "Shape Type Reference"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        },
+        {
+          "QName": "wp14:anchorId",
+          "PropertyName": "Wp14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Wordprocessing Drawing 2010 Anchor Identifier"
+        }
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "v:path",
+          "AddChildren": [
+            {
+              "Name": "v:CT_Wrap/v:wrap",
+              "QName": "v:wrap",
+              "PropertyComments": "VML namespace text wrapping used by LibreOffice fixtures."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "v:CT_RoundRect/v:roundrect",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Shape/v:shape",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        }
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "v:path",
+          "AddChildren": [
+            {
+              "Name": "v:CT_Wrap/v:wrap",
+              "QName": "v:wrap",
+              "PropertyComments": "VML namespace text wrapping used by LibreOffice fixtures."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "v:CT_Shapetype/v:shapetype",
+      "AddAttributes": [
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        }
+      ]
+    }
+  ]
+}

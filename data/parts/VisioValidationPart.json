@@ -1,0 +1,12 @@
+{
+  "Root": "visio:Validation_Type",
+  "Name": "VisioValidationPart",
+  "Base": "OpenXmlPart",
+  "ContentType": "application/vnd.ms-visio.validation\u002Bxml",
+  "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/validation",
+  "Target": "validation",
+  "RootElement": "Validation",
+  "Paths": {
+    "General": "."
+  }
+}

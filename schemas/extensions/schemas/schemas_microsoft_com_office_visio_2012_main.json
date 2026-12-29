@@ -1,0 +1,108 @@
+{
+  "Types": [
+    {
+      "Name": "visio:Rel_Type/visio:Rel",
+      "AddAttributes": [
+        {
+          "QName": "r:id",
+          "PropertyName": "Id",
+          "Type": "StringValue",
+          "PropertyComments": "Relationship identifier."
+        }
+      ]
+    },
+    {
+      "Name": "visio:FaceName_Type/visio:FaceName",
+      "Attributes": [
+        {
+          "QName": ":ID",
+          "RemoveRequiredValidator": true
+        },
+        {
+          "QName": ":Name",
+          "RemoveRequiredValidator": true
+        }
+      ],
+      "AddAttributes": [
+        {
+          "QName": ":NameU",
+          "PropertyName": "NameU",
+          "Type": "StringValue",
+          "PropertyComments": "Font name."
+        },
+        {
+          "QName": ":Panos",
+          "PropertyName": "Panos",
+          "Type": "StringValue",
+          "PropertyComments": "Font panose signature."
+        }
+      ]
+    },
+    {
+      "Name": "visio:Master_Type/visio:Master",
+      "AddAttributes": [
+        {
+          "QName": ":IsCustomPrompt",
+          "PropertyName": "IsCustomPrompt",
+          "Type": "BooleanValue",
+          "PropertyComments": "Whether the prompt is custom."
+        }
+      ]
+    },
+    {
+      "Name": "visio:MasterContents_Type/visio:MasterContents",
+      "AddAttributes": [
+        {
+          "QName": ":ID",
+          "PropertyName": "Id",
+          "Type": "UInt32Value",
+          "PropertyComments": "Master identifier."
+        },
+        {
+          "QName": ":Name",
+          "PropertyName": "Name",
+          "Type": "StringValue",
+          "PropertyComments": "Master name."
+        },
+        {
+          "QName": ":NameU",
+          "PropertyName": "NameU",
+          "Type": "StringValue",
+          "PropertyComments": "Universal master name."
+        }
+      ]
+    },
+    {
+      "Name": "visio:ValidationProperties_Type/visio:ValidationProperties",
+      "Attributes": [
+        {
+          "QName": ":LastValidated",
+          "RemoveRequiredValidator": true
+        }
+      ]
+    },
+    {
+      "Name": "visio:Shape_Type/visio:Shape",
+      "Binding": {
+        "Choice": {
+          "Contains": "visio:Cell",
+          "PositionedChild": "visio:Shapes"
+        }
+      }
+    },
+    {
+      "Name": "visio:Window_Type/visio:Window",
+      "Attributes": [
+        {
+          "QName": ":ID",
+          "Required": false
+        },
+        {
+          "QName": ":ParentWindow",
+          "FromType": "UInt32Value",
+          "Type": "Int64Value"
+        }
+      ]
+    }
+  ]
+}

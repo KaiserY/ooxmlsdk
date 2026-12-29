@@ -22,9 +22,51 @@ Branch selection can discard data. Reopen the source package to pick a
 different target. Editing a loaded root does not run compatibility processing
 again. The previous generated `process_mce()` methods were removed.
 
-## XML processing
+## UTF-8 reader and writer
 
-Part decoding handles non-UTF-8 input before the XML reader runs.
+Part decoding handles non-UTF-8 input before the XML reader runs. The
+standalone reader accepts UTF-8. A slice can borrow the source. A buffered
+read consumes one root and leaves subsequent bytes for the caller.
+
+Literal line endings are normalized before character references expand.
+The writer escapes attribute whitespace so tabs and line breaks survive a
+round trip. Spreadsheet escapes such as `_x000D_` belong to the application
+layer. The XML reader skips document type declarations without loading
+external resources or expanding custom entities.
+
+Generated readers match ordinary attribute names directly. A prefix alias
+uses the declaration on the current element or the part root. Namespace
+lists are resolved after reading the attributes, including declarations
+that follow their first use. The writer emits known namespace declarations
+as static bytes and escapes arbitrary URIs as attribute values.
+
+The generator follows worksheet and external-sheet rows to their cell
+types. A reader can reserve space for as many cells as it read in the
+preceding row. It drops the hint above 255 cells. The optional `spans`
+attribute covers a group of rows and can include empty columns. Neither
+the hint nor `spans` limits the number of cells read.
+
+The writer uses fixed-width copies for short cell values and checks
+longer decimal strings in two overlapping blocks. The derive also
+uses schema length constraints to recognize fixed-width hex values
+and short attributes such as font names. A four-byte revision ID
+normally occupies eight UTF-8 bytes. Every fast path checks the actual
+value before copying. Other lengths and values that need escaping use
+the ordinary XML path. These hints leave validation and the public
+schema types unchanged.
+
+The SDK reserves more space for a complete part than for a standalone
+element. A ZIP save reuses one buffer for rewritten XML entries and copies
+untouched entries from the archive. Callers of `write_to` choose their own
+buffer.
+
+The reader inspects the opening tag of each raw `AlternateContent` child
+to place the wrapper among typed siblings. A local namespace
+declaration that cannot be decoded shadows the outer binding. The probe skips
+that candidate and can still use a later branch. The payload stays intact.
+
+## Markup compatibility
+
 [compatibility.rs](../../crates/ooxmlsdk/src/common/xml/compatibility.rs)
 projects a UTF-8 part before typed dispatch. A wrapper unknown to a schema
 can therefore promote children that the enclosing type recognizes.
@@ -88,5 +130,9 @@ fields out of the generated structs.
   prefix shadowing, preservation, load and save timing and deep tables. Its
   ignored `mce_corpus` test runs the five OOXML source groups. Run ordinary
   round trips separately to check default preservation.
-- Inspect generated code with the derive expansion tests and regenerate
-  through `ooxmlsdk-build` when updating the schema inputs or version lookup.
+- The [reader tests](../../crates/ooxmlsdk/src/common/xml/tests/reader.rs)
+  split input at byte boundaries. In the suite, `cargo test -p ooxmlsdk-test
+  --test xml_utf8` checks decoded values against quick-xml, the XML 1.0
+  character range, incomplete reads, short writes and I/O errors.
+- Inspect generated code with [`ooxmlsdk-build expand`](../../crates/ooxmlsdk-build/README.md#inspect-derives)
+  after changing the schemas or version lookup.

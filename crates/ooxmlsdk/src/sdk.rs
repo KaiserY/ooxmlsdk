@@ -394,9 +394,14 @@ pub(crate) fn part_content_type_matches_bytes(
   expected_content_type: &[u8],
   actual_content_type: &[u8],
 ) -> bool {
+  use crate::parts::visio_validation_part::VisioValidationPart;
   expected_content_type == actual_content_type
     || (expected_content_type == b"model/gltf-binary"
       && actual_content_type == b"model/gltf.binary")
+    // Some Aspose drawings supply the validation relationship but omit
+    // its content type override. Keep the package's actual default type.
+    || (expected_content_type == VisioValidationPart::CONTENT_TYPE.as_bytes()
+      && actual_content_type == b"application/xml")
 }
 
 #[cfg(feature = "parts")]
@@ -654,6 +659,10 @@ pub trait SdkEnum: Sized {
   }
 }
 
+pub(crate) fn fmt_sdk_enum(bytes: &[u8], f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+  f.write_str(std::str::from_utf8(bytes).map_err(|_| std::fmt::Error)?)
+}
+
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct SdkTypeRootInfo {
@@ -687,6 +696,18 @@ impl SdkTypeRootInfo {
       writes_inner_without_prefix,
     }
   }
+}
+
+// Boxed variants hold the larger children. Keep their tag lengths
+// constant without inlining the writer into every parent choice.
+#[inline(never)]
+pub(crate) fn write_choice_child<const NO_PREFIX: bool, const OPEN: usize, const CLOSE: usize>(
+  writer: &mut impl std::io::Write,
+  child: &impl SdkType,
+  start: &[u8; OPEN],
+  end: &[u8; CLOSE],
+) -> std::io::Result<()> {
+  write_child::<_, NO_PREFIX>(writer, child, start, end)
 }
 
 #[inline(always)]
@@ -734,6 +755,21 @@ pub(crate) fn write_children<T: SdkType, const NO_PREFIX: bool>(
   Ok(())
 }
 
+// This reserved XML attribute has just two spellings. Write it as a
+// single literal even when a run contains very little text.
+#[inline]
+pub(crate) fn write_xml_space(
+  writer: &mut impl std::io::Write,
+  space: Option<&crate::schemas::xml::SpaceProcessingModeValues>,
+) -> std::io::Result<()> {
+  use crate::schemas::xml::SpaceProcessingModeValues;
+  match space {
+    None => Ok(()),
+    Some(SpaceProcessingModeValues::Default) => writer.write_all(br#" xml:space="default""#),
+    Some(SpaceProcessingModeValues::Preserve) => writer.write_all(br#" xml:space="preserve""#),
+  }
+}
+
 // Keep the presence check in the caller. A sparse worksheet can omit
 // most of the attributes on every cell.
 #[inline(always)]
@@ -746,6 +782,27 @@ pub(crate) fn write_enum_attr(
     writer.write_all(prefix)?;
     writer.write_all(value.as_xml_bytes())?;
     writer.write_all(b"\"")?;
+  }
+  Ok(())
+}
+
+// Conditional table formatting can contain a dozen consecutive on/off
+// attributes. Keep the original spelling for all seven representations.
+#[inline(always)]
+pub(crate) fn write_on_off_attr(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&impl SdkEnum>,
+) -> std::io::Result<()> {
+  if let Some(value) = value {
+    writer.write_all(prefix)?;
+    match value.as_xml_bytes() {
+      [byte] => writer.write_all(&[*byte, b'"'])?,
+      raw => {
+        writer.write_all(raw)?;
+        writer.write_all(b"\"")?;
+      }
+    }
   }
   Ok(())
 }
@@ -795,6 +852,10 @@ pub(crate) fn parse_sdk_type<T: SdkType>(text: &str) -> Result<T, crate::common:
   read_root(&mut crate::common::XmlReader::from_str(text), root)
 }
 
+// A part starts with an XML declaration and namespace bindings.
+// Standalone leaves normally need only their tag and a short value.
+pub(crate) const XML_PART_CAPACITY: usize = 512;
+
 pub trait SdkType: Sized {
   #[doc(hidden)]
   const ROOT_INFO: Option<SdkTypeRootInfo> = None;
@@ -831,7 +892,9 @@ pub trait SdkType: Sized {
     )
   }
 
-  #[inline]
+  // Package serialization already instantiates this method for Vec<u8>.
+  // Keep that root writer reusable from standalone XML consumers.
+  #[inline(never)]
   fn write_to<W: std::io::Write>(&self, writer: &mut W) -> Result<(), std::io::Error> {
     let Some(root) = Self::ROOT_INFO else {
       return Err(std::io::Error::new(
@@ -856,7 +919,12 @@ pub trait SdkType: Sized {
   }
 
   fn to_xml(&self) -> Result<String, crate::common::SdkError> {
-    let mut writer = Vec::with_capacity(32);
+    let capacity = if Self::ROOT_INFO.is_some_and(|root| root.writes_xml_header) {
+      XML_PART_CAPACITY
+    } else {
+      32
+    };
+    let mut writer = Vec::with_capacity(capacity);
     self.write_to(&mut writer)?;
     sdk_type_xml_string(writer)
   }

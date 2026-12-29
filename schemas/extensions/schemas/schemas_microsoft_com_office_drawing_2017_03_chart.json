@@ -1,0 +1,13 @@
+{
+  "Types": [
+    {
+      "Name": "c16r3:CT_BooleanFalse/c16r3:dispNaAsBlank",
+      "Attributes": [
+        {
+          "QName": "c16r3:val",
+          "OverrideQName": ":val"
+        }
+      ]
+    }
+  ]
+}

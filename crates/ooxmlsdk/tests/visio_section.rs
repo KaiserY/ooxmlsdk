@@ -20,6 +20,13 @@ fn geometry_and_user_page() -> visio::PageContents {
             n: "Geometry".to_string(),
             section_choice: vec![
               visio::SectionChoice::Cell(Box::new(cell("NoFill", "0", None))),
+              visio::SectionChoice::Trigger(visio::Trigger {
+                n: "RecalcColor".to_string(),
+                ref_by: vec![visio::RefBy {
+                  t: "Page".to_string(),
+                  id: 0,
+                }],
+              }),
               visio::SectionChoice::RowUnion(Box::new(visio::RowUnion {
                 t: Some("LineTo".to_string()),
                 ix: Some(2),
@@ -66,6 +73,7 @@ fn sheet_cells(
       };
       for item in &section.section_choice {
         match item {
+          visio::SectionChoice::Trigger(_) => continue,
           visio::SectionChoice::Cell(cell) => {
             found.push((
               section.n.clone(),
@@ -102,6 +110,7 @@ fn section_rows_round_trip_geometry_line_and_user_cells() {
   let page = geometry_and_user_page();
   let xml = page.to_xml().expect("write page contents");
   let read = visio::PageContents::from_bytes(xml.as_bytes()).expect("read page contents");
+  assert_eq!(read.shapes, page.shapes);
   let cells = sheet_cells(&read);
   assert_eq!(
     cells,

@@ -30,11 +30,11 @@ no `V`:
 Second line</Cell>
 ```
 
-Reading such a cell returns the text. Writing a value sets `V` and removes the
-text.
+Reading such a cell returns the text. An explicit `V=""` takes precedence
+even when the cell contains text. Writing a value sets `V` and removes the
+old text.
 
-The [schema extension](../../sdk_data/schema_extensions/schemas_microsoft_com_office_visio_2012_main.json)
-maps `ExtendableCell_Type` from `visio-main.xsd` to an optional `SolutionXML`
+The [Visio import](../../schemas/extensions/visio.json) maps `ExtendableCell_Type` from `visio-main.xsd` to an optional `SolutionXML`
 child after `RefBy`. Declare custom namespaces on the payload itself.
 The shared `Cell` type does not store namespace declarations.
 
@@ -42,7 +42,24 @@ The shared `Cell` type does not store namespace declarations.
 types. `PinX` stays a `Cell`. Alternatives that add rows are folded into the
 `Section` element the file actually contains. That section holds direct cells
 and one row shape. The row can carry `Del`, `N`, `LocalName`, `IX`, `T`,
-repeated cells, and `Tab`.
+repeated cells, triggers and `Tab`.
+
+The SDK stores a [`Trigger`](../../schemas/VisioXMLSchema/README.md#mixed-content)
+as a name and zero or more `RefBy` entries. Sheet, section and row choices
+keep it in order. A cell named `Trigger` remains a cell.
+
+`Shape.shapes` holds the nested group. `shapes_position` records the number
+of preceding `shape_choice` entries when the group has following siblings.
+`None` places the group last. `write_shape_text` and `attach_image` maintain
+the position when replacing entries. When editing `shape_choice` directly,
+adjust the position for insertions or removals before the group. The writer
+clamps positions beyond the end of the list.
+
+Standalone solution data uses a separate relationship. Follow
+`visio_solutions_part` to the typed index and `visio_solution_parts` to the
+application payloads. Read or replace those bytes with `write_data_to` and
+`set_data`. A standalone solution can use a different XML vocabulary from
+the `Cell.solution_xml` element.
 
 A geometry line looks like this:
 

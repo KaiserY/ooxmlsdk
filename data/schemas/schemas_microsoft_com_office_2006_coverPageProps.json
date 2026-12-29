@@ -55,7 +55,8 @@
             "Name": "xsd:string/cppr:CompanyEmail"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "cppr:ST_PublishDate/cppr:PublishDate",

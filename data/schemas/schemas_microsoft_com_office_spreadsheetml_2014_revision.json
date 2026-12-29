@@ -365,6 +365,27 @@
               "Name": "RequiredValidator"
             }
           ]
+        },
+        {
+          "QName": "xr6:coauthVersionLast",
+          "PropertyName": "CoauthVersionLast",
+          "Type": "UInt64Value",
+          "Version": "Office2019",
+          "PropertyComments": "Last coauthoring version."
+        },
+        {
+          "QName": "xr6:coauthVersionMax",
+          "PropertyName": "CoauthVersionMax",
+          "Type": "UInt64Value",
+          "Version": "Office2019",
+          "PropertyComments": "Maximum coauthoring version."
+        },
+        {
+          "QName": "xr10:uidLastSave",
+          "PropertyName": "UidLastSave",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier at last save."
         }
       ]
     },

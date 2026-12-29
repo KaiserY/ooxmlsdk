@@ -62,7 +62,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p15:CT_CommentThreading/p15:threadingInfo",
@@ -136,7 +137,8 @@
             "InitialVersion": "Office2013"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p15:CT_ExtendedGuideList/p15:notesGuideLst",
@@ -173,7 +175,8 @@
             "InitialVersion": "Office2013"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p15:CT_ExtendedGuideList/",
@@ -215,7 +218,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p15:CT_ParentCommentIdentifier/p15:parentCm",
@@ -441,7 +445,8 @@
             "InitialVersion": "Office2013"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     }
   ]
 }

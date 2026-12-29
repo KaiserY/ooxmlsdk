@@ -1,0 +1,16 @@
+{
+  "Types": [
+    {
+      "Name": "wne:CT_VbaSuppData/wne:vbaSuppData",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "wne:CT_HashedRecipients/wne:recipients",
+      "Mce": {
+        "Ignorable": true
+      }
+    }
+  ]
+}

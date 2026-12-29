@@ -239,7 +239,7 @@ Expected fix:
 
 Location:
 
-- `crates/ooxmlsdk-build/src/sdk_data/schemas.rs`
+- `crates/ooxmlsdk-build/src/model/schemas.rs`
 - `flatten_anonymous_choice_children`
 - `collect_flattenable_choice_leafs`
 
@@ -268,7 +268,7 @@ Expected fix:
 
 Location:
 
-- `crates/ooxmlsdk-build/src/sdk_data/schemas.rs`
+- `crates/ooxmlsdk-build/src/model/schemas.rs`
 - `collapse_single_anonymous_sequence_child`
 
 Problem:
@@ -344,10 +344,11 @@ Status: fixed.
 
 Location:
 
-- `Types[].AlternateContent` extension handling
-- `Types[].AlternateContentChoice` and `Types[].AddChoice` handling
-- typed `AlternateContent` variants in choice enum extensions
-- schema extensions under `sdk_data/schema_extensions/`
+- `Types[].Binding.AlternateContent`, `Types[].Binding.NewChoice` and
+  `Types[].Binding.Choice` in the resolved schema
+- `AlternateContentChoices` for repeated child collections
+- [Import rules](../../schemas/extensions/schemas/) and
+  [binding validation](../../crates/ooxmlsdk-build/src/model/bindings.rs)
 
 Problem:
 
@@ -382,7 +383,7 @@ Status: fixed.
 
 Location:
 
-- `crates/ooxmlsdk-build/src/sdk_data/schemas.rs`
+- `crates/ooxmlsdk-build/src/model/schemas.rs`
 - removed `mark_mixed_sequence_direct_children_optional`
 
 Problem:
@@ -426,17 +427,12 @@ The highest-value small fixes are:
 
 ## Validation Plan
 
-For each fix:
-
-1. Add or update a generator unit test that models the minimal particle shape.
-2. Regenerate with:
-   `cargo test -p ooxmlsdk-build test_gen -- --ignored --nocapture`
-3. Run:
-   `cargo fmt --all`
-4. Run the focused package lane:
-   `cd ../ooxmlsdk-test-suite && cargo test -p ooxmlsdk-test round_trip_smoke_test -- --nocapture`
-5. If the change touches common schema generation, run:
-   `cd ../ooxmlsdk-test-suite && cargo test -p ooxmlsdk-test`
+1. Add a focused generator test for the particle shape. After changing a
+   source rule, run `cargo run -p ooxmlsdk-build -- sync --upstream ../Open-XML-SDK/data --write`.
+2. Run `cargo run -p ooxmlsdk-build -- generate`, `cargo fmt --all` and
+   `cargo run -p ooxmlsdk-build -- check`. Review the generated schema diff.
+3. In the test suite run `cargo test -p ooxmlsdk-test` and the affected
+   [round-trip lanes](https://github.com/KaiserY/ooxmlsdk-test-suite/blob/main/AGENTS.md).
 
 Do not broaden the model or add a new particle verifier unless a concrete
 fixture proves the Rust parse model cannot represent the required shape.

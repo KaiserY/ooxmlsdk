@@ -349,8 +349,8 @@
       "Name": "x:ST_Xstring/xltc:text",
       "ClassName": "ThreadedCommentText",
       "Summary": "Defines the ThreadedCommentText Class.",
-      "BaseClass": "OpenXmlLeafTextElement",
-      "IsLeafText": true,
+      "BaseClass": "x:XstringType",
+      "IsDerived": true,
       "Version": "Office2019"
     },
     {

@@ -1,23 +1,29 @@
+// The workspace generator also runs the same expansion functions on parsed source.
+#[cfg(proc_macro)]
 use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
+use std::borrow::Cow;
+#[cfg(proc_macro)]
+use syn::parse_macro_input;
 use syn::{
   Attribute, Data, DataEnum, DeriveInput, Expr, ExprArray, ExprLit, ExprRange, ExprUnary, Fields,
   Ident, Lit, LitByteStr, LitStr, Meta, RangeLimits, Token, Type, TypePath, UnOp, bracketed,
   parse::{Parse, ParseStream},
-  parse_macro_input, parse_str,
+  parse_str,
   punctuated::Punctuated,
 };
 
 mod namespaces;
-mod sdk_enum;
-mod sdk_package;
-mod sdk_part;
-mod sdk_part_ref;
-mod sdk_type;
-mod sdk_xml_namespace;
+pub(crate) mod sdk_enum;
+pub(crate) mod sdk_package;
+pub(crate) mod sdk_part;
+pub(crate) mod sdk_part_ref;
+pub(crate) mod sdk_type;
+pub(crate) mod sdk_xml_namespace;
 mod simple_type_mapping;
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkEnum, attributes(sdk))]
 pub fn sdk_enum(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -27,6 +33,7 @@ pub fn sdk_enum(input: TokenStream) -> TokenStream {
   }
 }
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkType, attributes(sdk))]
 pub fn sdk_type(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -36,6 +43,7 @@ pub fn sdk_type(input: TokenStream) -> TokenStream {
   }
 }
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkPart, attributes(sdk))]
 pub fn sdk_part(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -45,6 +53,7 @@ pub fn sdk_part(input: TokenStream) -> TokenStream {
   }
 }
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkPartRef, attributes(sdk))]
 pub fn sdk_part_ref(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -54,6 +63,7 @@ pub fn sdk_part_ref(input: TokenStream) -> TokenStream {
   }
 }
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkPackage, attributes(sdk))]
 pub fn sdk_package(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -63,6 +73,7 @@ pub fn sdk_package(input: TokenStream) -> TokenStream {
   }
 }
 
+#[cfg(proc_macro)]
 #[proc_macro_derive(SdkXmlNamespace, attributes(sdk, sdk_alias))]
 pub fn sdk_xml_namespace(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -112,10 +123,10 @@ fn relationship_match_condition_tokens(
 }
 
 #[derive(Clone)]
-struct SdkAttrField {
+struct SdkAttrField<'a> {
   ident: Ident,
   name: String,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   list: bool,
   read_aliases: Vec<String>,
@@ -124,20 +135,20 @@ struct SdkAttrField {
 }
 
 #[derive(Clone)]
-struct SdkChildField {
+struct SdkChildField<'a> {
   ident: Ident,
   qname: String,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   repeated: bool,
 }
 
 #[derive(Clone)]
-struct SdkAlternateContentField {
+struct SdkAlternateContentField<'a> {
   ident: Ident,
   qname: String,
   children: Vec<Ident>,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   repeated: bool,
 }
@@ -151,10 +162,10 @@ struct SdkEmptyChildField {
 }
 
 #[derive(Clone)]
-struct SdkTextChildField {
+struct SdkTextChildField<'a> {
   ident: Ident,
   qname: String,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   repeated: bool,
   list: bool,
@@ -169,9 +180,9 @@ struct SdkAnyChildField {
 }
 
 #[derive(Clone)]
-struct SdkTypeChoiceField {
+struct SdkTypeChoiceField<'a> {
   ident: Ident,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   repeated: bool,
   accepts_text: Option<bool>,
@@ -181,17 +192,17 @@ struct SdkTypeChoiceField {
 }
 
 #[derive(Clone)]
-struct SdkAnyField {
+struct SdkAnyField<'a> {
   ident: Ident,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   repeated: bool,
 }
 
 #[derive(Clone)]
-struct SdkTextField {
+struct SdkTextField<'a> {
   ident: Ident,
-  ty: Type,
+  ty: &'a Type,
   optional: bool,
   list: bool,
 }
@@ -347,6 +358,7 @@ fn parse_number_range(value: Expr) -> syn::Result<(Option<String>, Option<String
 
 #[derive(Clone)]
 struct ParsedSdkTypeFieldAttrs {
+  child_position: Option<(Ident, Ident)>,
   kind: Option<SdkTypeFieldKind>,
   choice_accepts_text: Option<bool>,
   choice_accepts_any: Option<bool>,
@@ -426,10 +438,9 @@ impl Parse for StringSetValues {
   }
 }
 
-#[derive(Clone)]
-struct QNameInfo {
-  tag_prefix: String,
-  local_name: String,
+struct QNameInfo<'a> {
+  tag_prefix: &'a str,
+  local_name: &'a str,
 }
 
 fn parse_part_child_relationship_type_attr(
@@ -516,26 +527,9 @@ fn is_terminal_type(ty: &Type, expected: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn parse_sdk_qname(attrs: &[Attribute]) -> syn::Result<Option<String>> {
-  for attr in attrs {
-    if !attr.path().is_ident("sdk") {
-      continue;
-    }
-    let metas =
-      attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
-    for meta in metas {
-      if let Meta::NameValue(meta) = meta
-        && meta.path.is_ident("qname")
-      {
-        return Ok(Some(parse_string_expr(meta.value)?));
-      }
-    }
-  }
-  Ok(None)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum PrefixWriteMode {
+  #[default]
   Normal,
   NoPrefixDual,
   NoPrefixOnly,
@@ -549,57 +543,6 @@ impl PrefixWriteMode {
   fn writes_no_prefix_only(self) -> bool {
     self == Self::NoPrefixOnly
   }
-}
-
-fn parse_sdk_prefix_write_mode(attrs: &[Attribute]) -> syn::Result<PrefixWriteMode> {
-  let mut mode = PrefixWriteMode::Normal;
-  for attr in attrs {
-    if !attr.path().is_ident("sdk") {
-      continue;
-    }
-    let metas =
-      attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
-    for meta in metas {
-      if let Meta::Path(path) = meta {
-        if path.is_ident("no_prefix") || path.is_ident("default_ns") {
-          if mode == PrefixWriteMode::NoPrefixOnly {
-            return Err(syn::Error::new_spanned(
-              path,
-              "no_prefix_only cannot be combined with no_prefix/default_ns",
-            ));
-          }
-          mode = PrefixWriteMode::NoPrefixDual;
-        } else if path.is_ident("no_prefix_only") {
-          if mode == PrefixWriteMode::NoPrefixDual {
-            return Err(syn::Error::new_spanned(
-              path,
-              "no_prefix_only cannot be combined with no_prefix/default_ns",
-            ));
-          }
-          mode = PrefixWriteMode::NoPrefixOnly;
-        }
-      }
-    }
-  }
-  Ok(mode)
-}
-
-fn parse_sdk_xml_header(attrs: &[Attribute]) -> syn::Result<bool> {
-  for attr in attrs {
-    if !attr.path().is_ident("sdk") {
-      continue;
-    }
-    let metas =
-      attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
-    for meta in metas {
-      if let Meta::Path(path) = meta
-        && path.is_ident("xml_header")
-      {
-        return Ok(true);
-      }
-    }
-  }
-  Ok(false)
 }
 
 enum ExtraXmlnsArg {
@@ -625,31 +568,57 @@ impl ExtraXmlnsArg {
   }
 }
 
-fn parse_sdk_extra_xmlns(attrs: &[Attribute]) -> syn::Result<Vec<String>> {
-  let mut prefixes = Vec::new();
-  for attr in attrs {
-    if !attr.path().is_ident("sdk") {
-      continue;
-    }
-    let metas =
-      attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
-    for meta in metas {
-      let Meta::List(meta) = meta else {
-        continue;
-      };
-      if !meta.path.is_ident("extra_xmlns") {
-        continue;
-      }
-      let args = meta.parse_args_with(Punctuated::<ExtraXmlnsArg, Token![,]>::parse_terminated)?;
-      for arg in args {
-        let prefix = arg.value();
-        if !prefixes.contains(&prefix) {
-          prefixes.push(prefix);
+#[derive(Default)]
+struct SdkTypeAttrs {
+  qname: Option<String>,
+  mode: PrefixWriteMode,
+  xml_header: bool,
+  extra_xmlns: Vec<String>,
+}
+
+impl SdkTypeAttrs {
+  fn parse(attrs: &[Attribute]) -> syn::Result<Self> {
+    let mut result = Self::default();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("sdk")) {
+      let metas = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+      for meta in metas {
+        match meta {
+          Meta::NameValue(pair) if pair.path.is_ident("qname") && result.qname.is_none() => {
+            result.qname = Some(parse_string_expr(pair.value)?);
+          }
+          Meta::Path(path) if path.is_ident("xml_header") => result.xml_header = true,
+          Meta::Path(path) => {
+            let mode = if path.is_ident("no_prefix") || path.is_ident("default_ns") {
+              PrefixWriteMode::NoPrefixDual
+            } else if path.is_ident("no_prefix_only") {
+              PrefixWriteMode::NoPrefixOnly
+            } else {
+              continue;
+            };
+            if result.mode != PrefixWriteMode::Normal && result.mode != mode {
+              return Err(syn::Error::new_spanned(
+                path,
+                "no_prefix_only cannot be combined with no_prefix/default_ns",
+              ));
+            }
+            result.mode = mode;
+          }
+          Meta::List(list) if list.path.is_ident("extra_xmlns") => {
+            let args =
+              list.parse_args_with(Punctuated::<ExtraXmlnsArg, Token![,]>::parse_terminated)?;
+            for arg in args {
+              let prefix = arg.value();
+              if !result.extra_xmlns.contains(&prefix) {
+                result.extra_xmlns.push(prefix);
+              }
+            }
+          }
+          _ => {}
         }
       }
     }
+    Ok(result)
   }
-  Ok(prefixes)
 }
 
 fn is_sdk_version_marker_path(path: &syn::Path) -> bool {
@@ -667,6 +636,7 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
   let mut attr_read_aliases = Vec::new();
   let mut attr_empty_as_none = false;
   let mut kind = None;
+  let mut child_position = None;
   let mut choice_accepts_text = None;
   let mut choice_accepts_any = None;
   let mut choice_qnames = Vec::new();
@@ -682,6 +652,16 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
       attr.parse_args_with(syn::punctuated::Punctuated::<Meta, Token![,]>::parse_terminated)?;
     for meta in metas {
       match meta {
+        Meta::List(meta) if meta.path.is_ident("child_position") => {
+          let fields = meta.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated)?;
+          if fields.len() != 2 || child_position.is_some() {
+            return Err(syn::Error::new_spanned(
+              meta,
+              "expected child_position(child, choice)",
+            ));
+          }
+          child_position = Some((fields[0].clone(), fields[1].clone()));
+        }
         Meta::List(meta) if meta.path.is_ident("attr") => {
           meta.parse_nested_meta(|nested| {
             if nested.path.is_ident("qname") {
@@ -1348,6 +1328,7 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
   }
 
   Ok(ParsedSdkTypeFieldAttrs {
+    child_position,
     kind,
     choice_accepts_text,
     choice_accepts_any,
@@ -1420,20 +1401,12 @@ fn cfg_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
     .collect()
 }
 
-fn parse_qname_info(qname: &str) -> QNameInfo {
-  let element_name = qname.rsplit('/').next().unwrap_or(qname);
-  let mut split = element_name.splitn(2, ':');
-  let first = split.next().unwrap_or_default();
-  let second = split.next();
-  match second {
-    Some(local_name) => QNameInfo {
-      tag_prefix: first.to_string(),
-      local_name: local_name.to_string(),
-    },
-    None => QNameInfo {
-      tag_prefix: String::new(),
-      local_name: first.to_string(),
-    },
+fn parse_qname_info(qname: &str) -> QNameInfo<'_> {
+  let name = qname.rsplit('/').next().unwrap_or(qname);
+  let (tag_prefix, local_name) = name.split_once(':').unwrap_or(("", name));
+  QNameInfo {
+    tag_prefix,
+    local_name,
   }
 }
 
@@ -1446,7 +1419,7 @@ fn tag_literal(qname: &str, open: &str, close: &str, no_prefix: bool) -> LitByte
     tag_prefix,
     local_name,
   } = parse_qname_info(qname);
-  let write_prefix = qname_write_prefix(&tag_prefix, no_prefix);
+  let write_prefix = qname_write_prefix(tag_prefix, no_prefix);
   let tag = if write_prefix.is_empty() {
     format!("{open}{local_name}{close}")
   } else {
@@ -1494,87 +1467,58 @@ fn is_vec_type(ty: &Type) -> bool {
 }
 
 fn is_box_u8_slice_type(ty: &Type) -> bool {
-  box_inner_type(ty).as_ref().is_some_and(
-    |inner_ty| matches!(inner_ty, Type::Slice(slice) if is_terminal_type(&slice.elem, "u8")),
-  )
+  matches!(box_inner_type(ty), Some(Type::Slice(slice)) if is_terminal_type(&slice.elem, "u8"))
 }
 
-fn contains_vec_type(ty: &Type) -> bool {
-  if is_vec_type(ty) {
-    return true;
-  }
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && matches!(segment.ident.to_string().as_str(), "Option" | "Box")
+// The field AST lives for the entire expansion. Borrow its inner type even
+// when several reader, writer and validator paths inspect the same wrappers.
+fn wrapper_inner(ty: &Type, matches: impl FnOnce(&Ident) -> bool) -> Option<&Type> {
+  let Type::Path(TypePath { path, .. }) = ty else {
+    return None;
+  };
+  let segment = path.segments.last()?;
+  if matches(&segment.ident)
     && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
+    && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
   {
-    return contains_vec_type(inner_ty);
-  }
-  false
-}
-
-fn unwrap_option_type(ty: &Type) -> Type {
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && segment.ident == "Option"
-    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-  {
-    return inner_ty.clone();
-  }
-  ty.clone()
-}
-
-fn vec_inner_type(ty: &Type) -> Option<Type> {
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && segment.ident == "Vec"
-    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-  {
-    return Some(inner_ty.clone());
+    return Some(inner);
   }
   None
 }
 
-fn box_inner_type(ty: &Type) -> Option<Type> {
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && segment.ident == "Box"
-    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-  {
-    return Some(inner_ty.clone());
+fn contains_vec_type(mut ty: &Type) -> bool {
+  while let Some(inner) = wrapper_inner(ty, |name| name == "Option" || name == "Box") {
+    ty = inner;
   }
-  None
+  is_vec_type(ty)
 }
 
-fn unwrap_wrapped_type(ty: &Type) -> Type {
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && matches!(segment.ident.to_string().as_str(), "Option" | "Vec")
-    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-  {
-    return unwrap_wrapped_type(inner_ty);
-  }
-  if let Some(inner_ty) = box_inner_type(ty) {
-    return unwrap_wrapped_type(&inner_ty);
-  }
-  ty.clone()
+fn unwrap_option_type(ty: &Type) -> &Type {
+  wrapper_inner(ty, |name| name == "Option").unwrap_or(ty)
 }
 
-fn unwrap_option_vec_type(ty: &Type) -> Type {
-  if let Type::Path(TypePath { path, .. }) = ty
-    && let Some(segment) = path.segments.last()
-    && matches!(segment.ident.to_string().as_str(), "Option" | "Vec")
-    && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
-    && let Some(syn::GenericArgument::Type(inner_ty)) = args.args.first()
-  {
-    return unwrap_option_vec_type(inner_ty);
+fn vec_inner_type(ty: &Type) -> Option<&Type> {
+  wrapper_inner(ty, |name| name == "Vec")
+}
+
+fn box_inner_type(ty: &Type) -> Option<&Type> {
+  wrapper_inner(ty, |name| name == "Box")
+}
+
+fn unwrap_wrapped_type(mut ty: &Type) -> &Type {
+  while let Some(inner) = wrapper_inner(ty, |name| {
+    name == "Option" || name == "Vec" || name == "Box"
+  }) {
+    ty = inner;
   }
-  ty.clone()
+  ty
+}
+
+fn unwrap_option_vec_type(mut ty: &Type) -> &Type {
+  while let Some(inner) = wrapper_inner(ty, |name| name == "Option" || name == "Vec") {
+    ty = inner;
+  }
+  ty
 }
 
 fn is_string_like_type(ty: &Type) -> bool {
@@ -1593,23 +1537,15 @@ fn type_terminal_name(ty: &Type) -> Option<String> {
   }
 }
 
-fn effective_type_name<'a>(ty: &'a Type, simple_type: Option<&'a str>) -> Option<String> {
-  effective_type_name_with_qname(ty, simple_type, "")
-}
-
-fn effective_type_name_with_qname(
-  ty: &Type,
-  simple_type: Option<&str>,
-  qname: &str,
-) -> Option<String> {
-  let type_name = type_terminal_name(ty);
-  simple_type
-    .map(str::to_string)
-    .or_else(|| {
-      simple_type_mapping::resolve(type_name.as_deref(), qname, false)
-        .map(|shape| shape.kind.canonical_type_name().to_string())
-    })
-    .or(type_name)
+fn effective_type_name<'a>(ty: &Type, simple_type: Option<&'a str>) -> Option<Cow<'a, str>> {
+  if let Some(name) = simple_type {
+    return Some(Cow::Borrowed(name));
+  }
+  let name = type_terminal_name(ty);
+  if let Some(shape) = simple_type_mapping::resolve(name.as_deref(), "", false) {
+    return Some(Cow::Borrowed(shape.kind.canonical_type_name()));
+  }
+  name.map(Cow::Owned)
 }
 
 fn mapped_simple_type_name(ty: Option<&Type>, qname: &str, list: bool) -> Option<&'static str> {
@@ -1659,7 +1595,7 @@ enum SimpleUnionTypeKind {
 }
 
 fn simple_union_type_kind(ty: &Type) -> Option<SimpleUnionTypeKind> {
-  effective_type_name(ty, None).and_then(|ident| simple_union_type_kind_name(ident.as_str()))
+  simple_union_effective_type_kind(ty, None)
 }
 
 fn simple_union_type_kind_name(name: &str) -> Option<SimpleUnionTypeKind> {
@@ -1676,7 +1612,9 @@ fn simple_union_effective_type_kind(
   ty: &Type,
   simple_type: Option<&str>,
 ) -> Option<SimpleUnionTypeKind> {
-  effective_type_name(ty, simple_type).and_then(|name| simple_union_type_kind_name(name.as_str()))
+  effective_type_name(ty, simple_type)
+    .as_deref()
+    .and_then(simple_union_type_kind_name)
 }
 
 fn parse_simple_union_value_tokens(
@@ -1794,7 +1732,9 @@ fn integer_type_kind_name(name: &str) -> Option<IntegerTypeKind> {
 }
 
 fn integer_effective_type_kind(ty: &Type, simple_type: Option<&str>) -> Option<IntegerTypeKind> {
-  effective_type_name(ty, simple_type).and_then(|name| integer_type_kind_name(name.as_str()))
+  effective_type_name(ty, simple_type)
+    .as_deref()
+    .and_then(integer_type_kind_name)
 }
 
 fn is_xml_schema_float_type(ty: &Type) -> bool {
@@ -1832,7 +1772,8 @@ fn write_xml_schema_float_effective_tokens(
     qname.split_once('/').map(|(type_name, _)| type_name),
     Some("xsd:float")
   ) || effective_type_name(float_ty, simple_type)
-    .is_some_and(|name| matches!(name.as_str(), "SingleValue" | "f32"));
+    .as_deref()
+    .is_some_and(|name| matches!(name, "SingleValue" | "f32"));
   if single_precision {
     quote! { crate::common::write_f32_value(writer, *#value_expr)?; }
   } else {
@@ -1913,19 +1854,25 @@ fn is_datetime_value_effective_type(ty: &Type, simple_type: Option<&str>) -> boo
 #[cfg(test)]
 mod tests {
   use super::*;
-  use std::{
-    fs,
-    io::Write,
-    sync::{Mutex, OnceLock},
-  };
 
-  static SNAPSHOT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-  static SNAPSHOT_INIT: OnceLock<()> = OnceLock::new();
-  const SNAPSHOT_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../target/ooxmlsdk_macro_expanded"
-  );
-  const RUNTIME_SRC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ooxmlsdk/src");
+  #[test]
+  fn derives_reject_the_wrong_item_kind() {
+    let record = parse_str("struct Record {}").unwrap();
+    let variants = parse_str("enum Choices { A }").unwrap();
+    for result in [
+      sdk_enum::expand_sdk_enum(&record),
+      sdk_xml_namespace::expand_sdk_xml_namespace(&record),
+      sdk_part_ref::expand_sdk_part_ref(&record),
+    ] {
+      assert!(result.unwrap_err().to_string().contains("enums"));
+    }
+    for result in [
+      sdk_part::expand_sdk_part(&variants),
+      sdk_package::expand_sdk_package(&variants),
+    ] {
+      assert!(result.unwrap_err().to_string().contains("structs"));
+    }
+  }
 
   #[test]
   fn rejects_simple_type_field_metadata() {
@@ -2047,14 +1994,110 @@ mod tests {
   }
 
   #[test]
-  fn sdk_type_prefix_write_modes_keep_distinct_static_paths() {
-    fn expansion(source: &str) -> String {
-      let input: DeriveInput = parse_str(source).expect("derive input");
-      sdk_type::expand_sdk_type(&input)
-        .expect("SdkType expansion")
-        .to_string()
-    }
+  fn sequence_helpers_require_dispatchable_fields() {
+    let sequence = parse_str(
+      r#"struct Sequence {
+        #[sdk(child(qname = "m:scr"))] script: Option<Script>,
+        #[sdk(text_child(qname = "m:t"))] text: Option<String>,
+      }"#,
+    )
+    .unwrap();
+    sdk_type::expand_sdk_type(&sequence).unwrap();
 
+    for attr in ["choice", "text", "any"] {
+      let input = parse_str(&format!(
+        "struct Sequence {{ #[sdk({attr})] field: Option<String> }}"
+      ))
+      .unwrap();
+      let err = sdk_type::expand_sdk_type(&input).unwrap_err();
+      assert!(err.to_string().contains("sequence helper"), "{err}");
+    }
+  }
+
+  #[test]
+  fn sdk_type_namespace_options_accumulate_in_declaration_order() {
+    let input: DeriveInput = parse_str(
+      r#"
+        #[sdk(no_prefix, extra_xmlns("a", r))]
+        #[sdk(qname = "x:root", xml_header, default_ns, extra_xmlns(a, "xdr"))]
+        struct Root {}
+      "#,
+    )
+    .unwrap();
+    let attrs = SdkTypeAttrs::parse(&input.attrs).unwrap();
+    assert_eq!(attrs.qname.as_deref(), Some("x:root"));
+    assert!(attrs.mode == PrefixWriteMode::NoPrefixDual);
+    assert!(attrs.xml_header);
+    assert_eq!(attrs.extra_xmlns, ["a", "r", "xdr"]);
+
+    for invalid in [
+      "#[sdk(no_prefix)] #[sdk(no_prefix_only)]",
+      "#[sdk(no_prefix_only, default_ns)]",
+      "#[sdk(extra_xmlns(no_such_namespace))]",
+    ] {
+      let input = parse_str(&format!(
+        r#"{invalid} #[sdk(qname = "x:root")] struct Root {{}}"#
+      ))
+      .unwrap();
+      assert!(sdk_type::expand_sdk_type(&input).is_err(), "{invalid}");
+    }
+  }
+
+  #[test]
+  fn table_hints_distinguish_types_with_the_same_tag() {
+    use simple_type_mapping::TableHint;
+    let hint =
+      |qname, name| simple_type_mapping::table_hint(qname, &Ident::new(name, Span::call_site()));
+    assert_eq!(hint("x:row", "Row"), TableHint::Row("x:c"));
+    assert_eq!(hint("x:row", "ExternalRow"), TableHint::Row("x:cell"));
+    assert_eq!(hint("x:c", "Cell"), TableHint::Attribute("r"));
+    assert_eq!(hint("x:cell", "ExternalCell"), TableHint::Attribute("r"));
+    assert_eq!(hint("visio:Cell", "Cell"), TableHint::Attribute("V"));
+    assert_eq!(hint("", "XstringType"), TableHint::Text);
+    assert_eq!(hint("x:c", "CalculationCell"), TableHint::None);
+    assert_eq!(hint("x:r", "Run"), TableHint::None);
+    assert_eq!(hint("", "TextType"), TableHint::None);
+  }
+
+  fn expansion(source: &str) -> String {
+    let input: DeriveInput = parse_str(source).expect("derive input");
+    sdk_type::expand_sdk_type(&input)
+      .expect("SdkType expansion")
+      .to_string()
+  }
+
+  #[test]
+  fn attribute_writers_use_schema_lengths_and_scalar_types() {
+    let tokens = expansion(
+      r#"
+      #[sdk(qname = "w:root")]
+      struct Root {
+        #[sdk(attr(qname = "w:rsidR"))]
+        #[sdk(string_length(min = 4u32, max = 4u32))]
+        id: Option<HexBinaryValue>,
+        #[sdk(attr(qname = "w:color"))]
+        #[sdk(string_length(min = 3u32, max = 3u32, type_name = "w:ST_HexColorRGB"))]
+        color: Option<StringValue>,
+        #[sdk(attr(qname = "w:ascii"))]
+        #[sdk(string_length(max = 31u32))]
+        font: Option<StringValue>,
+        #[sdk(attr(qname = "w:firstRow"))]
+        first_row: Option<OnOffValue>,
+        #[sdk(attr(qname = "w:label"))]
+        #[sdk(string_length(min = 4u32, max = 4u32))]
+        label: Option<StringValue>,
+      }
+    "#,
+    );
+    assert!(tokens.contains("write_hex_attr :: < 8usize >"));
+    assert!(tokens.contains("write_hex_attr :: < 6usize >"));
+    assert!(tokens.contains("write_bounded_attr"));
+    assert!(tokens.contains("write_on_off_attr"));
+    assert!(tokens.contains("write_string_attr"));
+  }
+
+  #[test]
+  fn sdk_type_prefix_write_modes_keep_distinct_static_paths() {
     let no_prefix_only = expansion(
       r#"
         #[sdk(no_prefix_only, qname = "x:root")]
@@ -2083,232 +2126,5 @@ mod tests {
     assert!(dual.contains(r#"b"<x:child""#));
     assert!(dual.contains(r#"b"<child""#));
     assert!(dual.contains("fn write_inner_no_prefix"));
-  }
-
-  #[test]
-  #[ignore]
-  fn dump_context_node_expansion() {
-    dump_one_expansion(
-      &std::env::var("OOXMLSDK_DUMP_KIND").unwrap_or_else(|_| "SdkPart".to_string()),
-      &std::env::var("OOXMLSDK_DUMP_FILE")
-        .unwrap_or_else(|_| "parts/main_document_part.rs".to_string()),
-      &std::env::var("OOXMLSDK_DUMP_TARGET").unwrap_or_else(|_| "MainDocumentPartSpec".to_string()),
-    );
-  }
-
-  fn dump_macro_expansion(kind: &str, input: &DeriveInput, tokens: &proc_macro2::TokenStream) {
-    let lock = SNAPSHOT_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock.lock().expect("snapshot lock");
-    SNAPSHOT_INIT.get_or_init(|| {
-      let _ = fs::remove_dir_all(SNAPSHOT_DIR);
-      let _ = fs::create_dir_all(SNAPSHOT_DIR);
-    });
-
-    let kind_dir = format!("{SNAPSHOT_DIR}/{kind}");
-    if fs::create_dir_all(&kind_dir).is_err() {
-      return;
-    }
-
-    let file_path = format!("{kind_dir}/{}.rs", snapshot_file_stem(input));
-    let mut file = match fs::File::create(&file_path) {
-      Ok(file) => file,
-      Err(_) => return,
-    };
-
-    let formatted = syn::parse2::<syn::File>(tokens.clone())
-      .map(|file| prettyplease::unparse(&file))
-      .unwrap_or_else(|_| tokens.to_string());
-
-    let _ = writeln!(
-      file,
-      "// ===== {}: {} =====\n{}\n",
-      kind, input.ident, formatted
-    );
-  }
-
-  fn dump_one_expansion(kind: &str, file: &str, target: &str) {
-    let source =
-      fs::read_to_string(format!("{RUNTIME_SRC_DIR}/{file}")).expect("read runtime source file");
-    let item_src = extract_derive_item(&source, kind, target)
-      .unwrap_or_else(|| panic!("no {kind} derive named {target} found in runtime source"));
-    let input = syn::parse_str::<DeriveInput>(&item_src).expect("parse derive input");
-    dump_macro_expansion(kind, &input, &expand_one(kind, &input));
-  }
-
-  fn expand_one(kind: &str, input: &DeriveInput) -> proc_macro2::TokenStream {
-    match kind {
-      "SdkEnum" => sdk_enum::expand_sdk_enum(input).expect("SdkEnum expansion"),
-      "SdkType" => sdk_type::expand_sdk_type(input).expect("SdkType expansion"),
-      "SdkPart" => sdk_part::expand_sdk_part(input).expect("SdkPart expansion"),
-      "SdkPartRef" => sdk_part_ref::expand_sdk_part_ref(input).expect("SdkPartRef expansion"),
-      "SdkPackage" => sdk_package::expand_sdk_package(input).expect("SdkPackage expansion"),
-      "SdkXmlNamespace" => {
-        sdk_xml_namespace::expand_sdk_xml_namespace(input).expect("SdkXmlNamespace expansion")
-      }
-      other => panic!("unexpected kind: {other}"),
-    }
-  }
-
-  // Count the output of the SDK derives before rustc's own expansion. This
-  // ignores formatting and counts both delimiters of each group.
-  fn token_count(tokens: proc_macro2::TokenStream) -> usize {
-    tokens
-      .into_iter()
-      .map(|token| match token {
-        proc_macro2::TokenTree::Group(group) => 2 + token_count(group.stream()),
-        _ => 1,
-      })
-      .sum()
-  }
-
-  #[test]
-  #[ignore]
-  fn measure_schema_expansion() {
-    use std::{collections::BTreeMap, path::Path};
-    let mut counts = BTreeMap::<String, (usize, usize)>::new();
-    for dir in ["", "schemas", "parts"] {
-      for entry in fs::read_dir(Path::new(RUNTIME_SRC_DIR).join(dir)).unwrap() {
-        let path = entry.unwrap().path();
-        if !path.extension().is_some_and(|ext| ext == "rs") {
-          continue;
-        }
-        let source = fs::read_to_string(path).unwrap();
-        if !source.contains("ooxmlsdk_derive::") {
-          continue;
-        }
-        for item in syn::parse_file(&source).unwrap().items {
-          let attrs = match &item {
-            syn::Item::Struct(item) => &item.attrs,
-            syn::Item::Enum(item) => &item.attrs,
-            _ => continue,
-          };
-          for attr in attrs.iter().filter(|attr| attr.path().is_ident("derive")) {
-            let paths = attr
-              .parse_args_with(
-                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-              )
-              .unwrap();
-            for path in paths {
-              if path.segments.len() != 2 || path.segments[0].ident != "ooxmlsdk_derive" {
-                continue;
-              }
-              let kind = path.segments[1].ident.to_string();
-              let input = syn::parse2(quote!(#item)).unwrap();
-              let tokens = expand_one(&kind, &input);
-              let (items, size) = counts.entry(kind).or_default();
-              *items += 1;
-              *size += token_count(tokens);
-            }
-          }
-        }
-      }
-    }
-    let mut total = 0;
-    for (kind, (items, tokens)) in counts {
-      println!("{kind} {items} items, {tokens} tokens");
-      total += tokens;
-    }
-    assert!(total > 0);
-    println!("Total {total} tokens");
-  }
-
-  fn snapshot_file_stem(input: &DeriveInput) -> String {
-    let ident = input.ident.to_string();
-    let mut stem = String::with_capacity(ident.len() * 2);
-    for (idx, ch) in ident.chars().enumerate() {
-      if ch.is_ascii_uppercase() {
-        if idx > 0 {
-          stem.push('_');
-        }
-        stem.push(ch.to_ascii_lowercase());
-      } else if ch.is_ascii_alphanumeric() {
-        stem.push(ch);
-      } else {
-        stem.push('_');
-      }
-    }
-    stem
-  }
-
-  fn extract_derive_item(source: &str, kind: &str, target: &str) -> Option<String> {
-    let syntax_markers = [
-      format!("pub struct {target} {{"),
-      format!("pub struct {target}<"),
-      format!("pub struct {target}("),
-      format!("struct {target} {{"),
-      format!("struct {target}<"),
-      format!("struct {target}("),
-      format!("pub enum {target} {{"),
-      format!("pub enum {target}<"),
-      format!("enum {target} {{"),
-      format!("enum {target}<"),
-    ];
-    let target_pos = syntax_markers
-      .iter()
-      .find_map(|pattern| source.find(pattern))?;
-    let derive_pos = source[..target_pos].rfind("#[derive(")?;
-    if !source[derive_pos..target_pos].contains(kind) {
-      return None;
-    }
-
-    let start = derive_pos;
-    let mut item = String::new();
-    let mut started = false;
-    let mut brace_depth = 0isize;
-    let mut item_name = None::<String>;
-
-    for line in source[start..].lines() {
-      item.push_str(line);
-      item.push('\n');
-
-      if item_name.is_none() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("pub struct ") {
-          item_name = rest
-            .split(['{', '(', '<'])
-            .next()
-            .map(|s| s.split_whitespace().next().unwrap_or_default().to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("struct ") {
-          item_name = rest
-            .split(['{', '(', '<'])
-            .next()
-            .map(|s| s.split_whitespace().next().unwrap_or_default().to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("pub enum ") {
-          item_name = rest
-            .split(['{', '<'])
-            .next()
-            .map(|s| s.split_whitespace().next().unwrap_or_default().to_string());
-        } else if let Some(rest) = trimmed.strip_prefix("enum ") {
-          item_name = rest
-            .split(['{', '<'])
-            .next()
-            .map(|s| s.split_whitespace().next().unwrap_or_default().to_string());
-        }
-      }
-
-      if !started {
-        if line.contains(" struct ")
-          || line.trim_start().starts_with("struct ")
-          || line.contains(" enum ")
-          || line.trim_start().starts_with("enum ")
-        {
-          started = true;
-          brace_depth += line.chars().filter(|ch| *ch == '{').count() as isize;
-          brace_depth -= line.chars().filter(|ch| *ch == '}').count() as isize;
-          if brace_depth <= 0 && line.contains(';') {
-            break;
-          }
-        }
-        continue;
-      }
-
-      brace_depth += line.chars().filter(|ch| *ch == '{').count() as isize;
-      brace_depth -= line.chars().filter(|ch| *ch == '}').count() as isize;
-      if brace_depth <= 0 {
-        break;
-      }
-    }
-
-    (item_name.as_deref() == Some(target)).then_some(item)
   }
 }

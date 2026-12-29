@@ -43,5 +43,20 @@
     "Name": "visio:Extensions_Type/visio:Extensions",
     "ClassName": "Extensions",
     "PartClassName": "VisioExtensionsPart"
+  },
+  {
+    "Name": "visio:Windows_Type/visio:Windows",
+    "ClassName": "Windows",
+    "PartClassName": "VisioWindowsPart"
+  },
+  {
+    "Name": "visio:Validation_Type/visio:Validation",
+    "ClassName": "Validation",
+    "PartClassName": "VisioValidationPart"
+  },
+  {
+    "Name": "visio:Solutions_Type/visio:Solutions",
+    "ClassName": "Solutions",
+    "PartClassName": "VisioSolutionsPart"
   }
 ]

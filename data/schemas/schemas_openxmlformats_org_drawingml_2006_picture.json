@@ -36,13 +36,28 @@
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "pic:CT_PictureNonVisual/pic:nvPicPr"
+            "Name": "pic:CT_PictureNonVisual/pic:nvPicPr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
-            "Name": "a:CT_BlipFillProperties/pic:blipFill"
+            "Name": "a:CT_BlipFillProperties/pic:blipFill",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
-            "Name": "a:CT_ShapeProperties/pic:spPr"
+            "Name": "a:CT_ShapeProperties/pic:spPr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "a:CT_ShapeStyle/pic14:style",
@@ -61,6 +76,17 @@
               }
             ],
             "InitialVersion": "Office2010"
+          }
+        ]
+      },
+      "HasXmlnsFields": true,
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "pic:nvPicPr",
+            "Children": [
+              "pic:blipFill"
+            ]
           }
         ]
       }

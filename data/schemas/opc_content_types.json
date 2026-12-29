@@ -1,0 +1,85 @@
+{
+  "TargetNamespace": "http://schemas.openxmlformats.org/package/2006/content-types",
+  "Types": [
+    {
+      "Name": "pct:CT_Types/pct:Types",
+      "ClassName": "Types",
+      "Summary": "Content Types.",
+      "CompositeType": "OneChoice",
+      "BaseClass": "OpenXmlPartRootElement",
+      "Version": "Office2007",
+      "Children": [
+        {
+          "Name": "pct:CT_Default/pct:Default",
+          "PropertyComments": ""
+        },
+        {
+          "Name": "pct:CT_Override/pct:Override",
+          "PropertyComments": ""
+        }
+      ],
+      "Particle": {
+        "Kind": "Choice",
+        "Occurs": [
+          {}
+        ],
+        "Items": [
+          {
+            "Name": "pct:CT_Default/pct:Default"
+          },
+          {
+            "Name": "pct:CT_Override/pct:Override"
+          }
+        ]
+      }
+    },
+    {
+      "Name": "pct:CT_Default/pct:Default",
+      "ClassName": "Default",
+      "Summary": "Default content type.",
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "Extension",
+          "PropertyName": "extension",
+          "Type": "StringValue",
+          "PropertyComments": "extension",
+          "Required": true
+        },
+        {
+          "QName": "ContentType",
+          "PropertyName": "content_type",
+          "Type": "StringValue",
+          "PropertyComments": "content_type",
+          "Required": true
+        }
+      ]
+    },
+    {
+      "Name": "pct:CT_Override/pct:Override",
+      "ClassName": "Override",
+      "Summary": "Override content type.",
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "ContentType",
+          "PropertyName": "content_type",
+          "Type": "StringValue",
+          "PropertyComments": "content_type",
+          "Required": true
+        },
+        {
+          "QName": "PartName",
+          "PropertyName": "part_name",
+          "Type": "StringValue",
+          "PropertyComments": "part_name",
+          "Required": true
+        }
+      ]
+    }
+  ]
+}

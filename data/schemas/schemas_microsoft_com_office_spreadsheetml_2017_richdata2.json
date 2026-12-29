@@ -389,6 +389,9 @@
             "InitialVersion": "Office2019"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {

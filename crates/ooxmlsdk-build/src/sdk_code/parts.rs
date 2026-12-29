@@ -1,153 +1,61 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Ident, ItemMod, ItemStruct, Type, parse_str, parse2};
+use syn::{Ident, Type, parse_str};
 
 use crate::Result;
-use crate::sdk_code::part_codegen_ir::{
-  PartChildCardinality, PartFieldDecl, PartFieldKind, PartModuleDecl,
-};
-use crate::sdk_code::versioning::features_cfg_attrs;
+use crate::sdk_code::part_codegen_ir::{PartChildCardinality, PartModuleDecl};
 
 pub fn gen_part_module(part: &PartModuleDecl) -> Result<TokenStream> {
-  gen_part_module_with_relationship_type_variants(part)
-}
-
-pub fn gen_part_module_with_relationship_type_variants(
-  part: &PartModuleDecl,
-) -> Result<TokenStream> {
-  if is_package_part(part) {
-    return gen_package_module(part);
-  }
-
-  gen_part_handle_module(part)
-}
-
-fn gen_package_module(part: &PartModuleDecl) -> Result<TokenStream> {
-  let struct_name_ident: Ident = parse_str(&part.struct_name)?;
-  let marker_fields = package_marker_fields(part)?;
-  let package_struct: ItemStruct = parse2(quote! {
-    #[derive(Debug, ooxmlsdk_derive::SdkPackage)]
-    pub struct #struct_name_ident {
-      pub(crate) storage: crate::common::SdkPackageStorage,
-      pub(crate) open_settings: crate::sdk::OpenSettings,
-      pub(crate) root_elements: crate::sdk::PartRootCache,
-      #( #marker_fields )*
-    }
-  })?;
-
-  Ok(quote! {
-    #package_struct
-  })
-}
-
-fn package_marker_fields(part: &PartModuleDecl) -> Result<Vec<TokenStream>> {
+  let name: Ident = parse_str(&part.struct_name)?;
   let mut fields = Vec::new();
-  let main_part_accessor = part.main_part_accessor_name.as_deref();
-
-  for field in &part.fields {
-    let PartFieldKind::ChildPart {
-      relationship_type,
-      cardinality,
-    } = &field.kind
-    else {
-      continue;
-    };
-    if relationship_type.is_empty() {
-      continue;
-    }
-
-    let attrs = part_field_attrs(field);
-    let field_ident: Ident = parse_str(&field.rust_name)?;
-    let part_ty: Type = parse_str(&field.rust_type)?;
-    let field_ty = part_child_field_type(*cardinality, &part_ty);
-    let main_attr = if Some(field.rust_name.as_str()) == main_part_accessor {
-      let accessor = field.rust_name.as_str();
-      quote! { #[sdk(package_main(accessor = #accessor))] }
-    } else {
-      quote! {}
-    };
-    let kind = part_child_kind_value(*cardinality);
-    let kind_attr = if *cardinality == PartChildCardinality::Optional {
-      quote! {}
-    } else {
-      quote! { #[sdk(part_child(kind = #kind))] }
-    };
-    fields.push(quote! {
-      #( #attrs )*
-      #main_attr
-      #kind_attr
-      pub(crate) #field_ident: #field_ty,
-    });
-  }
-
-  Ok(fields)
-}
-
-fn gen_part_handle_module(part: &PartModuleDecl) -> Result<TokenStream> {
-  let struct_name_ident: Ident = parse_str(&part.struct_name)?;
-  let spec_name_ident: Ident = parse_str(&format!("{}Spec", part.struct_name))?;
-  let marker_fields = part_handle_marker_fields(part)?;
-  let part_struct: ItemStruct = parse2(quote! {
-    #[doc(hidden)]
-    #[derive(ooxmlsdk_derive::SdkPart)]
-    #[sdk(part_handle_spec)]
-    pub struct #spec_name_ident {
-      #( #marker_fields )*
-    }
-  })?;
-
-  Ok(quote! {
-    #part_struct
-    pub type #struct_name_ident = crate::sdk::PartHandle<#spec_name_ident>;
-  })
-}
-
-fn part_handle_marker_fields(part: &PartModuleDecl) -> Result<Vec<TokenStream>> {
-  let mut fields = Vec::new();
-
-  if let Some((root_type, _accessor_name)) = part_root_element_info(part) {
-    let root_ty: Type = parse_str(&root_type)?;
+  if let Some(root) = &part.root_element_type {
+    let root_ty: Type = parse_str(root)?;
     fields.push(quote! {
       pub(crate) root_element: crate::sdk::PartRoot<#root_ty>,
     });
   }
 
   for field in &part.fields {
-    let PartFieldKind::ChildPart {
-      relationship_type,
-      cardinality,
-    } = &field.kind
-    else {
-      continue;
-    };
-    if relationship_type.is_empty() {
-      continue;
-    }
-
-    let attrs = part_field_attrs(field);
-    let field_ident: Ident = parse_str(&field.rust_name)?;
-    let part_ty: Type = parse_str(&field.rust_type)?;
-    let kind_attr = match cardinality {
-      PartChildCardinality::RequiredRepeated => {
-        quote! { #[sdk(part_child(kind = "required_repeated"))] }
-      }
-      _ => quote! {},
-    };
-    let field_ty = match cardinality {
-      PartChildCardinality::Optional => quote! { crate::sdk::OptionalPart<#part_ty> },
-      PartChildCardinality::Required => quote! { crate::sdk::RequiredPart<#part_ty> },
-      PartChildCardinality::Repeated | PartChildCardinality::RequiredRepeated => {
-        quote! { crate::sdk::RepeatedPart<#part_ty> }
-      }
-    };
+    let accessor = field.rust_name.as_str();
+    let ident: Ident = parse_str(accessor)?;
+    let ty = part_child_field_type(field.cardinality, &parse_str(&field.rust_type)?);
+    let main = (part.main_part_accessor_name.as_deref() == Some(accessor))
+      .then(|| quote! { #[sdk(package_main(accessor = #accessor))] });
+    let kind = (field.cardinality == PartChildCardinality::RequiredRepeated
+      || (part.is_package && field.cardinality != PartChildCardinality::Optional))
+      .then(|| {
+        let kind = part_child_kind_value(field.cardinality);
+        quote! { #[sdk(part_child(kind = #kind))] }
+      });
     fields.push(quote! {
-      #( #attrs )*
-      #kind_attr
-      pub(crate) #field_ident: #field_ty,
+      #main
+      #kind
+      pub(crate) #ident: #ty,
     });
   }
 
-  Ok(fields)
+  if part.is_package {
+    return Ok(quote! {
+      #[derive(Debug, ooxmlsdk_derive::SdkPackage)]
+      pub struct #name {
+        pub(crate) storage: crate::common::SdkPackageStorage,
+        pub(crate) open_settings: crate::sdk::OpenSettings,
+        pub(crate) root_elements: crate::sdk::PartRootCache,
+        #( #fields )*
+      }
+    });
+  }
+
+  let spec: Ident = parse_str(&format!("{}Spec", part.struct_name))?;
+  Ok(quote! {
+    #[doc(hidden)]
+    #[derive(ooxmlsdk_derive::SdkPart)]
+    #[sdk(part_handle_spec)]
+    pub struct #spec {
+      #( #fields )*
+    }
+    pub type #name = crate::sdk::PartHandle<#spec>;
+  })
 }
 
 fn part_child_field_type(cardinality: PartChildCardinality, part_ty: &Type) -> TokenStream {
@@ -169,25 +77,18 @@ fn part_child_kind_value(cardinality: PartChildCardinality) -> &'static str {
   }
 }
 
-pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
-  let mut mod_list: Vec<ItemMod> = vec![];
+pub fn gen_parts_mod(parts: &[PartModuleDecl]) -> Result<TokenStream> {
+  let mut mod_list = Vec::new();
   let mut part_ref_variants: Vec<TokenStream> = vec![];
 
   for part in parts {
     let mod_ident: Ident = parse_str(&part.module_name)?;
-    let part_attrs = part_module_attrs(part);
     let struct_ident: Ident = parse_str(&part.struct_name)?;
-    let part_ty: Type = parse_str(&format!(
-      "crate::parts::{}::{}",
-      part.module_name, part.struct_name
-    ))?;
-    mod_list.push(parse2(quote! {
-      #( #part_attrs )*
-      pub mod #mod_ident;
-    })?);
-    if is_package_part(part) {
+    mod_list.push(quote! { pub mod #mod_ident; });
+    if part.is_package {
       continue;
     }
+    let part_ty = quote! { crate::parts::#mod_ident::#struct_ident };
 
     let relationship_type = part.relationship_type.as_str();
     let path_prefix = part.path_prefix.as_str();
@@ -209,8 +110,8 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
     } else {
       quote! { , extension = #extension }
     };
-    let root_attr = if let Some((root_type, _accessor_name)) = part_root_element_info(part) {
-      let root_ty: Type = parse_str(&root_type)?;
+    let root_attr = if let Some(root_type) = &part.root_element_type {
+      let root_ty: Type = parse_str(root_type)?;
       let root_content_type = root_part_content_type(part);
       let root_content_type_attr = if root_content_type == content_type {
         quote! {}
@@ -227,7 +128,7 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
       quote! {}
     };
     part_ref_variants.push(quote! {
-      #( #part_attrs )*
+
       #[sdk(
         relationship_type = #relationship_type,
         target_name = #target_name
@@ -395,25 +296,26 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
       let storage = crate::sdk::SdkPackage::storage(package);
       storage.configure_zip_writer(&mut zip)?;
 
+      let mut xml = Vec::with_capacity(crate::sdk::XML_PART_CAPACITY);
       for entry in storage.package_save_entries() {
         match entry {
           crate::common::PackageSaveEntry::ArchivedExtra(entry_index) => {
             storage.raw_copy_archived_extra(entry_index, &mut zip)?;
           }
           crate::common::PackageSaveEntry::ContentTypes => {
-            let mut bytes = Vec::with_capacity(32);
-            crate::sdk::SdkType::write_to(storage.content_types(), &mut bytes)?;
+            xml.clear();
+            crate::sdk::SdkType::write_to(storage.content_types(), &mut xml)?;
             zip.start_file("[Content_Types].xml", options)?;
-            zip.write_all(&bytes)?;
+            zip.write_all(&xml)?;
           }
           crate::common::PackageSaveEntry::PackageRelationships => {
             let relationships = storage.package_relationships();
             if let Some(entry_index) = relationships.raw_archive_entry_index() {
               storage.raw_copy_archive_entry(entry_index, "_rels/.rels", &mut zip)?;
             } else {
-              let bytes = relationships.to_bytes_cow()?;
+              let bytes = relationships.bytes_in(&mut xml)?;
               zip.start_file("_rels/.rels", options)?;
-              zip.write_all(bytes.as_ref())?;
+              zip.write_all(bytes)?;
             }
           }
           crate::common::PackageSaveEntry::PartRelationships(part_id) => {
@@ -431,9 +333,9 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
             if let Some(entry_index) = relationships.raw_archive_entry_index() {
               storage.raw_copy_archive_entry(entry_index, &rels_path, &mut zip)?;
             } else {
-              let bytes = relationships.to_bytes_cow()?;
+              let bytes = relationships.bytes_in(&mut xml)?;
               zip.start_file(&rels_path, options)?;
-              zip.write_all(bytes.as_ref())?;
+              zip.write_all(bytes)?;
             }
           }
           crate::common::PackageSaveEntry::Part(part_id) => {
@@ -443,11 +345,12 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
               ))
             })?;
             if crate::sdk::SdkPackage::root_element_requires_serialization(package, part_id) {
-              let bytes = crate::sdk::SdkPackage::root_element(package, part_id)
+              xml.clear();
+              crate::sdk::SdkPackage::root_element(package, part_id)
                 .ok_or(crate::common::SdkError::StalePart)?
-                .to_bytes()?;
+                .write_to(&mut xml)?;
               zip.start_file(part.path(), options)?;
-              zip.write_all(&bytes)?;
+              zip.write_all(&xml)?;
             } else if !storage.raw_copy_part(part_id, &mut zip)? {
               zip.start_file(part.path(), options)?;
               zip.write_all(storage.part_bytes(part_id)?)?;
@@ -490,52 +393,6 @@ pub fn gen_parts_mod(parts: &[&PartModuleDecl]) -> Result<TokenStream> {
       Ok(())
     }
   })
-}
-
-fn part_module_attrs(part: &PartModuleDecl) -> Vec<syn::Attribute> {
-  let filtered_features: Vec<String> = part
-    .features
-    .iter()
-    .filter(|feature| feature.as_str() != "parts")
-    .cloned()
-    .collect();
-
-  features_cfg_attrs(&filtered_features)
-}
-
-fn part_field_attrs(field: &PartFieldDecl) -> Vec<syn::Attribute> {
-  let filtered_features: Vec<String> = field
-    .features
-    .iter()
-    .filter(|feature| feature.as_str() != "parts")
-    .cloned()
-    .collect();
-
-  features_cfg_attrs(&filtered_features)
-}
-
-fn is_package_part(part: &PartModuleDecl) -> bool {
-  part.is_package
-    || part.relationship_type.is_empty()
-      && part
-        .fields
-        .iter()
-        .any(|field| matches!(field.kind, PartFieldKind::ContentTypes))
-}
-
-fn part_root_element_info(part: &PartModuleDecl) -> Option<(String, String)> {
-  if let (Some(root_type), Some(accessor_name)) = (
-    part.root_element_type.as_deref(),
-    part.root_element_accessor_name.as_deref(),
-  ) {
-    return Some((root_type.to_string(), accessor_name.to_string()));
-  }
-
-  part
-    .fields
-    .iter()
-    .find(|field| matches!(field.kind, PartFieldKind::RootElement))
-    .map(|field| (field.rust_type.clone(), format!("as_{}", part.module_name)))
 }
 
 fn root_part_content_type(part: &PartModuleDecl) -> &str {
@@ -594,7 +451,6 @@ mod tests {
         "crate::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main::Document"
           .to_string(),
       ),
-      root_element_accessor_name: Some("as_main_document_part".to_string()),
       ..Default::default()
     };
 
@@ -614,24 +470,12 @@ mod tests {
         PartFieldDecl {
           rust_name: "theme_part".to_string(),
           rust_type: "crate::parts::theme_part::ThemePart".to_string(),
-          kind: PartFieldKind::ChildPart {
-            relationship_type:
-              "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme"
-                .to_string(),
-            cardinality: PartChildCardinality::Optional,
-          },
-          ..Default::default()
+          cardinality: PartChildCardinality::Optional,
         },
         PartFieldDecl {
           rust_name: "custom_xml_parts".to_string(),
           rust_type: "crate::parts::custom_xml_part::CustomXmlPart".to_string(),
-          kind: PartFieldKind::ChildPart {
-            relationship_type:
-              "http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml"
-                .to_string(),
-            cardinality: PartChildCardinality::Repeated,
-          },
-          ..Default::default()
+          cardinality: PartChildCardinality::Repeated,
         },
       ],
       ..Default::default()
@@ -658,11 +502,10 @@ mod tests {
         "crate::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main::Document"
           .to_string(),
       ),
-      root_element_accessor_name: Some("as_main_document_part".to_string()),
       ..Default::default()
     };
 
-    let rendered = gen_parts_mod(&[&part]).unwrap().to_string();
+    let rendered = gen_parts_mod(&[part]).unwrap().to_string();
     assert!(rendered.contains("pub enum PartRef"));
     assert!(rendered.contains("ooxmlsdk_derive :: SdkPartRef"));
     assert!(
@@ -696,19 +539,11 @@ mod tests {
       module_name: "wordprocessing_document".to_string(),
       struct_name: "WordprocessingDocument".to_string(),
       is_package: true,
-      main_part_module_name: Some("main_document_part".to_string()),
-      main_part_struct_name: Some("MainDocumentPart".to_string()),
       main_part_accessor_name: Some("main_document_part".to_string()),
       fields: vec![PartFieldDecl {
         rust_name: "main_document_part".to_string(),
         rust_type: "crate::parts::main_document_part::MainDocumentPart".to_string(),
-        kind: PartFieldKind::ChildPart {
-          relationship_type:
-            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
-              .to_string(),
-          cardinality: PartChildCardinality::Required,
-        },
-        ..Default::default()
+        cardinality: PartChildCardinality::Required,
       }],
       ..Default::default()
     };
@@ -745,7 +580,7 @@ mod tests {
       ..Default::default()
     };
 
-    let rendered = gen_parts_mod(&[&package, &part]).unwrap().to_string();
+    let rendered = gen_parts_mod(&[package, part]).unwrap().to_string();
     assert!(rendered.contains("pub mod wordprocessing_document"));
     assert!(!rendered.contains("WordprocessingDocument (& 'a"));
     assert!(rendered.contains("MainDocumentPart (crate :: parts"));

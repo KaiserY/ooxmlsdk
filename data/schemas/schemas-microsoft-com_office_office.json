@@ -216,7 +216,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "o:CT_ShapeLayout/o:shapelayout",
@@ -277,7 +278,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "o:CT_SignatureLine/o:signatureline",
@@ -386,7 +388,10 @@
           "QName": ":signinginstructions",
           "PropertyName": "SigningInstructions",
           "Type": "StringValue",
-          "PropertyComments": "Instructions for Signing"
+          "PropertyComments": "Instructions for Signing",
+          "ReadAliases": [
+            "o:signinginstructions"
+          ]
         },
         {
           "QName": ":addlxml",
@@ -1310,7 +1315,8 @@
           "Type": "StringValue",
           "PropertyComments": "Shape IDs"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "o:CT_RegroupTable/o:regrouptable",

@@ -1,0 +1,309 @@
+{
+  "Prefix": "visio",
+  "Uri": "http://schemas.microsoft.com/office/visio/2012/main",
+  "Namespace": "DocumentFormat.OpenXml.Visio",
+  "AfterPrefix": "v",
+  "RootAttributes": [
+    {
+      "QName": "xml:space",
+      "PropertyName": "Space",
+      "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+      "PropertyComments": "Content Contains Significant Whitespace"
+    }
+  ],
+  "CellExtension": "ExtendableCell_Type",
+  "SupplementalElements": [
+    {
+      "Name": "visio:Trigger_Type/visio:Trigger",
+      "Parents": [
+        "visio:DocumentSheet_Type/visio:DocumentSheet",
+        "visio:PageSheet_Type/visio:PageSheet",
+        "visio:Shape_Type/visio:Shape",
+        "visio:StyleSheet_Type/visio:StyleSheet",
+        "visio:Section_Type/visio:Section",
+        "visio:RowUnion_Type/visio:Row"
+      ]
+    }
+  ],
+  "Parts": [
+    {
+      "Root": "visio:VisioDocument_Type",
+      "Name": "VisioDocumentPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.drawing.main+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/document",
+      "Target": "document",
+      "RootElement": "VisioDocument",
+      "Paths": {
+        "General": "visio"
+      },
+      "Children": [
+        {
+          "ApiName": "VisioConnectionsPart",
+          "Name": "VisioConnectionsPart"
+        },
+        {
+          "ApiName": "VisioMastersPart",
+          "Name": "VisioMastersPart"
+        },
+        {
+          "ApiName": "VisioPagesPart",
+          "Name": "VisioPagesPart"
+        },
+        {
+          "ApiName": "VisioRecordsetsPart",
+          "Name": "VisioRecordsetsPart"
+        },
+        {
+          "ApiName": "ThemePart",
+          "Name": "ThemePart",
+          "HasFixedContent": true
+        },
+        {
+          "ApiName": "VisioCommentsPart",
+          "Name": "VisioCommentsPart"
+        },
+        {
+          "ApiName": "VisioExtensionsPart",
+          "Name": "VisioExtensionsPart"
+        },
+        {
+          "ApiName": "VisioWindowsPart",
+          "Name": "VisioWindowsPart"
+        },
+        {
+          "ApiName": "VisioValidationPart",
+          "Name": "VisioValidationPart"
+        },
+        {
+          "ApiName": "VisioSolutionsPart",
+          "Name": "VisioSolutionsPart"
+        },
+        {
+          "ApiName": "VbaProjectPart",
+          "Name": "VbaProjectPart",
+          "HasFixedContent": true
+        }
+      ]
+    },
+    {
+      "Root": "visio:Masters_Type",
+      "Name": "VisioMastersPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.masters+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/masters",
+      "Target": "masters",
+      "RootElement": "Masters",
+      "Paths": {
+        "General": "masters"
+      },
+      "Children": [
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "VisioMasterParts",
+          "Name": "VisioMasterPart"
+        }
+      ]
+    },
+    {
+      "Root": "visio:MasterContents_Type",
+      "Name": "VisioMasterPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.master+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/master",
+      "Target": "master",
+      "RootElement": "MasterContents",
+      "Paths": {
+        "General": "../masters"
+      },
+      "Children": [
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "ImageParts",
+          "Name": "ImagePart"
+        }
+      ]
+    },
+    {
+      "Root": "visio:Pages_Type",
+      "Name": "VisioPagesPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.pages+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/pages",
+      "Target": "pages",
+      "RootElement": "Pages",
+      "Paths": {
+        "General": "pages"
+      },
+      "Children": [
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "VisioPageParts",
+          "Name": "VisioPagePart"
+        }
+      ]
+    },
+    {
+      "Root": "visio:PageContents_Type",
+      "Name": "VisioPagePart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.page+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/page",
+      "Target": "page",
+      "RootElement": "PageContents",
+      "Paths": {
+        "General": "."
+      },
+      "Children": [
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "ImageParts",
+          "Name": "ImagePart"
+        },
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "VisioMasterParts",
+          "Name": "VisioMasterPart"
+        }
+      ]
+    },
+    {
+      "Root": "visio:Comments_Type",
+      "Name": "VisioCommentsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.comments+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/comments",
+      "Target": "comments",
+      "RootElement": "Comments",
+      "Paths": {
+        "General": "."
+      }
+    },
+    {
+      "Root": "visio:DataConnections_Type",
+      "Name": "VisioConnectionsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.connections+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/connections",
+      "Target": "connections",
+      "RootElement": "DataConnections",
+      "Paths": {
+        "General": "data"
+      }
+    },
+    {
+      "Root": "visio:DataRecordSets_Type",
+      "Name": "VisioRecordsetsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.recordsets+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/recordsets",
+      "Target": "recordsets",
+      "RootElement": "DataRecordSets",
+      "Paths": {
+        "General": "data"
+      }
+    },
+    {
+      "Root": "visio:Extensions_Type",
+      "Name": "VisioExtensionsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.extensions+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/extensions",
+      "Target": "extensions",
+      "RootElement": "Extensions",
+      "Paths": {
+        "General": "."
+      }
+    },
+    {
+      "Root": "visio:Windows_Type",
+      "Name": "VisioWindowsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.windows+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/windows",
+      "Target": "windows",
+      "RootElement": "Windows",
+      "Paths": {
+        "General": "."
+      }
+    },
+    {
+      "Root": "visio:Validation_Type",
+      "Name": "VisioValidationPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.validation+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/validation",
+      "Target": "validation",
+      "RootElement": "Validation",
+      "Paths": {
+        "General": "."
+      }
+    },
+    {
+      "Root": "visio:Solutions_Type",
+      "Name": "VisioSolutionsPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.solutions+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/solutions",
+      "Target": "solutions",
+      "RootElement": "Solutions",
+      "Paths": {
+        "General": "solutions"
+      },
+      "Children": [
+        {
+          "MaxOccursGreatThanOne": true,
+          "ApiName": "VisioSolutionParts",
+          "Name": "VisioSolutionPart"
+        }
+      ]
+    },
+    {
+      "Name": "VisioSolutionPart",
+      "Base": "OpenXmlPart",
+      "ContentType": "application/vnd.ms-visio.solution+xml",
+      "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/solution",
+      "Target": "solution",
+      "Extension": ".xml",
+      "Paths": {
+        "General": "."
+      }
+    },
+    {
+      "Name": "VisioDocument",
+      "Base": "OpenXmlPackage",
+      "Paths": {},
+      "Children": [
+        {
+          "MinOccursIsNonZero": true,
+          "ApiName": "VisioDocumentPart",
+          "Name": "VisioDocumentPart"
+        },
+        {
+          "ApiName": "CoreFilePropertiesPart",
+          "Name": "CoreFilePropertiesPart",
+          "HasFixedContent": true
+        },
+        {
+          "ApiName": "ExtendedFilePropertiesPart",
+          "Name": "ExtendedFilePropertiesPart",
+          "HasFixedContent": true
+        },
+        {
+          "ApiName": "CustomFilePropertiesPart",
+          "Name": "CustomFilePropertiesPart",
+          "HasFixedContent": true
+        },
+        {
+          "ApiName": "ThumbnailPart",
+          "Name": "ThumbnailPart"
+        },
+        {
+          "ApiName": "DigitalSignatureOriginPart",
+          "Name": "DigitalSignatureOriginPart",
+          "HasFixedContent": true
+        }
+      ]
+    }
+  ]
+}

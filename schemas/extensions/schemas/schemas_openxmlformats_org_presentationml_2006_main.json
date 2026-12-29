@@ -1,0 +1,211 @@
+{
+  "Xmlns": [
+    "p:CT_TLCommonTimeNodeData/p:cTn",
+    "p:CT_OutlineViewSlideEntry/p:sld",
+    "p:CT_Shape/p:sp",
+    "p:CT_SlideRelationshipListEntry/p:sld",
+    "p:CT_SlideTransition/p:transition"
+  ],
+  "Types": [
+    {
+      "Name": "p:CT_Picture/p:pic",
+      "Children": [
+        {
+          "Name": "a:CT_BlipFillProperties/p:blipFill",
+          "Optional": true
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:nvPicPr",
+            "Children": [
+              "p:blipFill"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "p:CT_Presentation/p:presentation",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "p:CT_PresentationProperties/p:presentationPr",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "p:CT_Slide/p:sld",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:clrMapOvr",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "p:CT_SlideLayout/p:sldLayout",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:clrMapOvr",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "p:CT_SlideLayoutExtensionList/p:extLst",
+      "AddAttributes": [
+        {
+          "QName": ":mod",
+          "PropertyName": "Modify",
+          "Type": "BooleanValue",
+          "PropertyComments": "Modify"
+        }
+      ]
+    },
+    {
+      "Name": "p:CT_SlideMaster/p:sldMaster",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:sldLayoutIdLst",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "p:CT_NotesMaster/p:notesMaster",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "p:CT_NotesSlide/p:notes",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "p:CT_SlideMasterExtensionList/p:extLst",
+      "AddAttributes": [
+        {
+          "QName": ":mod",
+          "PropertyName": "Modify",
+          "Type": "BooleanValue",
+          "PropertyComments": "Modify"
+        }
+      ]
+    },
+    {
+      "Name": "p:CT_ViewProperties/p:viewPr",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "p:CT_BackgroundProperties/p:bgPr",
+      "Binding": {
+        "Choice": {
+          "Contains": "a:effectLst",
+          "AddChildren": [
+            {
+              "Name": "a:CT_EffectList/a:effectLst",
+              "QName": "a:effectsLst",
+              "PropertyName": "PandocEffectsList",
+              "PropertyComments": "Pandoc compatibility form of effectLst."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "p:CT_GroupShape/p:spTree",
+      "Binding": {
+        "Choice": {
+          "Contains": "p:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "p:CT_GroupShape/p:grpSp",
+      "Binding": {
+        "Choice": {
+          "Contains": "p:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "AlternateContentChoices": [
+    "p:CT_ControlList/p:controls"
+  ]
+}

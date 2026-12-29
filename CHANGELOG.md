@@ -28,6 +28,11 @@
 
 ## ooxmlsdk-visio
 
+### Unreleased
+
+- Support the 0.19 core schema. Skip triggers when assigning row and tab indices.
+- Keep nested shapes in place when editing text or replacing an image.
+
 ### 0.1.0
 
 - Create and edit Visio drawings with the package and XML types in
@@ -39,6 +44,30 @@
   outside the scope of this release.
 
 ## ooxmlsdk
+
+### 0.19.0
+
+- Resolve escaped namespace URIs when reading aliased attributes and escape
+  namespace declarations when writing XML.
+- Reuse package root writers for standalone XML to reduce downstream
+  compilation work. Reuse the XML buffer when saving a package and
+  reduce cell allocations when loading spreadsheets.
+- Preserve the position of nested Visio shapes relative to cells, text and
+  sections. Read and write ShapeSheet triggers and their `RefBy` entries.
+- Expose Visio windows, validation and solution indexes as typed parts. Access
+  each application-defined solution through its original bytes.
+- Generate Rust directly from `data/`. The developer CLI can sync a local
+  Open XML SDK checkout with the XSDs and compatibility rules, check for
+  drift and inspect derive expansions.
+
+#### Breaking changes
+
+- Visio `Shape` adds `shapes_position`. Use `None` for the usual trailing
+  `Shapes` element. `Windows`, `Validation` and `Solutions` add `space`.
+- Visio `Window.id` is optional and `Window.parent_window` uses `Option<i64>`
+  to preserve `-1` and the full range of unsigned 32-bit IDs.
+- Include `Trigger` in exhaustive matches on sheet, section and row choices,
+  and the new Visio parts in matches on package part enums.
 
 ### 0.18.0
 

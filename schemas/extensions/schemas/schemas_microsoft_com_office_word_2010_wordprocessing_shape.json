@@ -1,0 +1,17 @@
+{
+  "Types": [
+    {
+      "Name": "wps:CT_WordprocessingShape/wps:wsp",
+      "Children": [
+        {
+          "Name": "a:CT_ShapeProperties/wps:spPr",
+          "Optional": true
+        },
+        {
+          "Name": "a:CT_TextBodyProperties/wps:bodyPr",
+          "Optional": true
+        }
+      ]
+    }
+  ]
+}

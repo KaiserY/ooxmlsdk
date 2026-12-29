@@ -108,6 +108,17 @@
             "Name": "xdr:CT_AnchorClientData/xdr:clientData"
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -194,6 +205,17 @@
             "Name": "xdr:CT_AnchorClientData/xdr:clientData"
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -595,7 +617,12 @@
             "Name": "xdr:CT_PictureNonVisual/xdr:nvPicPr"
           },
           {
-            "Name": "a:CT_BlipFillProperties2/xdr:blipFill"
+            "Name": "a:CT_BlipFillProperties2/xdr:blipFill",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "a:CT_ShapeProperties/xdr:spPr"
@@ -755,6 +782,20 @@
             ]
           }
         ]
+      },
+      "ExtraXmlns": [
+        "xdr"
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:twoCellAnchor",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {

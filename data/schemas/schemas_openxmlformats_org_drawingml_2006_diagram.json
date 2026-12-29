@@ -1,5 +1,8 @@
 {
   "TargetNamespace": "http://schemas.openxmlformats.org/drawingml/2006/diagram",
+  "AlternateContentChoices": [
+    "dgm:CT_PtList/dgm:ptLst"
+  ],
   "Types": [
     {
       "Name": "dgm:CT_ColorTransform/dgm:colorsDef",
@@ -530,7 +533,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "dgm:CT_StyleDefinition/dgm:styleDef",
@@ -2578,7 +2582,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "dgm:CT_PresentationOf/dgm:presOf",
@@ -3795,7 +3800,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "dgm:CT_Category/dgm:cat",

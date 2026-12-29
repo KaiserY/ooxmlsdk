@@ -44,17 +44,23 @@ also need the relevant core feature and round-trip lanes documented in the suite
 
 ## Generated code
 
-Change generator inputs/logic rather than patching generated runtime output.
-`data/` is the schema-model source; `sdk_data/` and
-`schemas/OpenPackagingConventions-XMLSchema/` also supply generation inputs.
+[`ooxmlsdk-build`](crates/ooxmlsdk-build/README.md) generates Rust from the
+checked-in `data/`. Change the importer, XSD inputs, `schemas/extensions/`
+or generator logic at the source. A schema input change needs a local
+Open XML SDK `data` directory for sync. Generation and checks work offline.
 
 ```sh
-cargo test -p ooxmlsdk-build test_gen -- --ignored --nocapture
+cargo run -p ooxmlsdk-build -- sync --upstream ../Open-XML-SDK/data --write
+cargo run -p ooxmlsdk-build -- generate
 cargo fmt --all
+cargo run -p ooxmlsdk-build -- check
 ```
 
-For derive changes, inspect the checked-in expansion test:
-`cargo test -p ooxmlsdk-derive dump_context_node_expansion -- --ignored --nocapture`.
+The first command is only needed to rebuild `data/`. Preview by omitting
+`--write`. Pass `--upstream ../Open-XML-SDK/data` to `check` to verify both
+stages. Inspect derive changes with `cargo run -p ooxmlsdk-build -- expand
+--file parts/main_document_part.rs --type MainDocumentPartSpec` and
+`cargo run -p ooxmlsdk-build -- expand --stats`.
 
 ## Handoff
 

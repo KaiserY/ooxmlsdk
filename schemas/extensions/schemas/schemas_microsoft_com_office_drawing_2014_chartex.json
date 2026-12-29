@@ -1,0 +1,83 @@
+{
+  "Enums": [
+    {
+      "Name": "EntityTypeEnum",
+      "AddFacets": [
+        {
+          "Value": "Continent",
+          "Version": "Office2016",
+          "Aliases": [
+            "continent"
+          ]
+        },
+        {
+          "Value": "CountryRegion",
+          "Version": "Office2016",
+          "Aliases": [
+            "countryRegion"
+          ]
+        },
+        {
+          "Value": "Ocean",
+          "Version": "Office2016",
+          "Aliases": [
+            "ocean"
+          ]
+        },
+        {
+          "Name": "CountryRegions",
+          "Value": "countryRegions",
+          "Version": "Office2016"
+        }
+      ]
+    }
+  ],
+  "Xmlns": [
+    "cx:CT_Chart/cx:chart",
+    "cx:CT_RelId/cx:chart"
+  ],
+  "Types": [
+    {
+      "Name": "cx:ST_AxisId/cx:axisId",
+      "AddAttributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "UInt32Value",
+          "PropertyComments": "Axis ID"
+        }
+      ]
+    },
+    {
+      "Name": "cx:CT_ChartSpace/cx:chartSpace",
+      "Children": [
+        {
+          "Name": "cx:CT_ChartData/cx:chartData",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "xsd:double/cx:binSize",
+      "AddAttributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "DoubleValue",
+          "PropertyComments": "Bin Size Value"
+        }
+      ]
+    },
+    {
+      "Name": "xsd:unsignedInt/cx:binCount",
+      "AddAttributes": [
+        {
+          "QName": ":val",
+          "PropertyName": "Val",
+          "Type": "UInt32Value",
+          "PropertyComments": "Bin Count Value"
+        }
+      ]
+    }
+  ]
+}

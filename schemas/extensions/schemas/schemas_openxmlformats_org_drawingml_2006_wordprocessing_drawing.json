@@ -1,0 +1,64 @@
+{
+  "Xmlns": [
+    "wp:CT_Inline/wp:inline"
+  ],
+  "Types": [
+    {
+      "Name": "wp:CT_Anchor/wp:anchor",
+      "Attributes": [
+        {
+          "QName": ":relativeHeight",
+          "Required": false
+        }
+      ],
+      "Children": [
+        {
+          "Name": "a:CT_Point2D/wp:simplePos",
+          "Optional": true
+        },
+        {
+          "Name": "wp:CT_PosH/wp:positionH",
+          "Optional": true
+        },
+        {
+          "Name": "wp:CT_PosV/wp:positionV",
+          "Optional": true
+        },
+        {
+          "Name": "a:CT_NonVisualDrawingProps/wp:docPr",
+          "Optional": true
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "wp:positionH",
+            "Children": [
+              "wp:positionH",
+              "wp:positionV"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "a:CT_Point2D/wp:simplePos",
+      "AddAttributes": [
+        {
+          "QName": ":x",
+          "PropertyName": "X",
+          "Type": "CoordinateValue",
+          "PropertyComments": "X-Axis Coordinate",
+          "Required": true
+        },
+        {
+          "QName": ":y",
+          "PropertyName": "Y",
+          "Type": "CoordinateValue",
+          "PropertyComments": "Y-Axis Coordinate",
+          "Required": true
+        }
+      ]
+    }
+  ]
+}

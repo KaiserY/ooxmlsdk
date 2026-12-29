@@ -698,7 +698,7 @@ pub fn append_tab(shape: &mut Shape, position: &str, alignment: &str) -> u32 {
     .iter()
     .filter_map(|choice| match choice {
       RowUnionChoice::Tab(tab) => tab.ix,
-      RowUnionChoice::Cell(_) => None,
+      RowUnionChoice::Cell(_) | RowUnionChoice::Trigger(_) => None,
     })
     .max()
     .map(|ix| ix.saturating_add(1))
@@ -1044,7 +1044,7 @@ fn next_row_index(section: &Section) -> u32 {
     .iter()
     .filter_map(|item| match item {
       SectionChoice::RowUnion(row) => row.ix,
-      SectionChoice::Cell(_) => None,
+      SectionChoice::Cell(_) | SectionChoice::Trigger(_) => None,
     })
     .max()
     .map(|index| index.saturating_add(1))

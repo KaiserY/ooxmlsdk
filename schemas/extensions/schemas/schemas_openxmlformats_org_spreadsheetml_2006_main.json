@@ -1,0 +1,484 @@
+{
+  "Enums": [
+    {
+      "Name": "ConditionalFormattingOperatorValues",
+      "AddFacets": [
+        {
+          "Name": "Expression",
+          "Value": "expression"
+        }
+      ]
+    },
+    {
+      "Name": "SheetStateValues",
+      "AddFacets": [
+        {
+          "Name": "Show",
+          "Value": "show"
+        }
+      ]
+    }
+  ],
+  "Xmlns": [
+    "x:CT_CacheFieldExtension/x:ext",
+    "x:CT_CacheFieldExtensionList/x:extLst",
+    "x:CT_CacheHierarchyExtension/x:ext",
+    "x:CT_CacheHierarchyExtensionList/x:extLst",
+    "x:CT_CacheSourceExtension/x:ext",
+    "x:CT_CacheSourceExtensionList/x:extLst",
+    "x:CT_CalculatedMemberExtension/x:ext",
+    "x:CT_CalculatedMemberExtensionList/x:extLst",
+    "x:CT_CfRuleExtension/x:ext",
+    "x:CT_CfRuleExtensionList/x:extLst",
+    "x:CT_ConnectionExtension/x:ext",
+    "x:CT_ConnectionExtensionList/x:extLst",
+    "x:CT_DataFieldExtension/x:ext",
+    "x:CT_DataFieldExtensionList/x:extLst",
+    "x:CT_Extension/x:ext",
+    "x:CT_ExtensionList/x:extLst",
+    "x:CT_ExternalBook/x:externalBook",
+    "x:CT_PivotCacheDefinitionExtension/x:ext",
+    "x:CT_PivotCacheDefinitionExtensionList/x:extLst",
+    "x:CT_PivotFieldExtension/x:ext",
+    "x:CT_PivotFieldExtensionList/x:extLst",
+    "x:CT_PivotFilterExtension/x:ext",
+    "x:CT_PivotFilterExtensionList/x:extLst",
+    "x:CT_PivotHierarchyExtension/x:ext",
+    "x:CT_PivotHierarchyExtensionList/x:extLst",
+    "x:CT_pivotTableDefinitionExtension/x:ext",
+    "x:CT_pivotTableDefinitionExtensionList/x:extLst",
+    "x:CT_QueryTableExtension/x:ext",
+    "x:CT_QueryTableExtensionList/x:extLst",
+    "x:CT_Rst/x:si",
+    "x:CT_Sheet/x:sheet",
+    "x:CT_SlicerCacheDefinitionExtension/x:ext",
+    "x:CT_StylesheetExtension/x:ext",
+    "x:CT_StylesheetExtensionList/x:extLst",
+    "x:CT_TableExtension/x:ext",
+    "x:CT_TableExtensionList/x:extLst",
+    "x:CT_WorkbookExtension/x:ext",
+    "x:CT_WorkbookExtensionList/x:extLst",
+    "x:CT_WorksheetExtension/x:ext",
+    "x:CT_WorksheetExtensionList/x:extLst",
+    "x:CT_CalcPr/x:calcPr",
+    "x:CT_Drawing/x:drawing",
+    "x:CT_Filters/x:filters"
+  ],
+  "Types": [
+    {
+      "Name": "x:CT_Chartsheet/x:chartsheet",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Comment/x:comment",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:text",
+            "Children": [
+              "x:commentPr"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "x:CT_Dialogsheet/x:dialogsheet",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr6:uid",
+          "PropertyName": "Xr6Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 6 Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Sst/x:sst",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_ExternalCell/x:cell",
+      "Children": [
+        {
+          "Name": "x:ST_Xstring/x:v",
+          "OverrideName": "x:CT_Xstring/x:v"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_NumFmt/x:numFmt",
+      "AddAttributes": [
+        {
+          "QName": "x16r2:formatCode16",
+          "PropertyName": "X16r2FormatCode16",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 2 Number Format Code"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_PageSetup/x:pageSetup",
+      "Attributes": [
+        {
+          "QName": ":firstPageNumber",
+          "FromType": "UInt32Value",
+          "Type": "Int64Value"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_QueryTable/x:queryTable",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr16:uid",
+          "PropertyName": "Xr16Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 16 Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Rst/x:si",
+      "Mce": {
+        "Ignorable": false
+      }
+    },
+    {
+      "Name": "x:CT_Stylesheet/x:styleSheet",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_TableStyle/x:tableStyle",
+      "AddAttributes": [
+        {
+          "QName": "xr9:uid",
+          "PropertyName": "Xr9Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 9 Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Comments/x:comments",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_Connections/x:connections",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_Connection/x:connection",
+      "AddAttributes": [
+        {
+          "QName": "xr16:uid",
+          "PropertyName": "Xr16Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 16 Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_ExternalLink/x:externalLink",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_RevisionHeaders/x:headers",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_PivotCacheDefinition/x:pivotCacheDefinition",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_PivotCacheRecords/x:pivotCacheRecords",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_pivotTableDefinition/x:pivotTableDefinition",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Table/x:table",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Revisions/x:revisions",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_Users/x:users",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x:CT_VolTopic/x:tp",
+      "Children": [
+        {
+          "Name": "x:ST_Xstring/x:v",
+          "OverrideName": "x:CT_Xstring/x:v"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Workbook/x:workbook",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ],
+      "AddChildren": [
+        {
+          "Name": "xr:CT_RevisionPtr/xr:revisionPtr",
+          "PropertyName": "RevisionPtr",
+          "PropertyComments": "Defines the RevisionPtr Class.",
+          "Optional": true,
+          "InitialVersion": "Office2016",
+          "After": "x15ac:CT_AbsolutePath/x15ac:absPath"
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:workbookPr",
+            "Children": [
+              "x15ac:absPath"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "x:CT_Worksheet/x:worksheet",
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:drawing",
+            "Children": [
+              "x:legacyDrawing"
+            ]
+          },
+          {
+            "Before": "x:controls",
+            "Children": [
+              "x:controls"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "x:CT_AutoFilter/x:autoFilter",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_CellStyle/x:cellStyle",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_CalcPr/x:calcPr",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "hs:hclCalcId",
+          "PropertyName": "HsHclCalcId",
+          "Type": "StringValue",
+          "PropertyComments": "Haansoft Calculation Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_DataValidation/x:dataValidation",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "Before": "x12ac:list",
+            "Children": [
+              "x12ac:list",
+              "x:formula1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "x:CT_DefinedName/x:definedName",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Hyperlink/x:hyperlink",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_TableColumn/x:tableColumn",
+      "AddAttributes": [
+        {
+          "QName": "xr3:uid",
+          "PropertyName": "Xr3Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 3 Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_BookView/x:workbookView",
+      "AddAttributes": [
+        {
+          "QName": "xr2:uid",
+          "PropertyName": "Xr2Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    }
+  ],
+  "AlternateContentChoices": [
+    "x:CT_Controls/x:controls",
+    "x:CT_OleObjects/x:oleObjects",
+    "x:CT_CellXfs/x:cellXfs",
+    "x:CT_Dxfs/x:dxfs",
+    "x:CT_Fills/x:fills",
+    "x:CT_Fonts/x:fonts"
+  ]
+}

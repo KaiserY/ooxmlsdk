@@ -105,7 +105,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     }
   ]
 }

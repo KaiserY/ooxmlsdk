@@ -1234,6 +1234,24 @@ fn kind_by_qname(qname: &str) -> Option<ValueKind> {
     _ => None,
   }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableHint {
+  None,
+  Row(&'static str),
+  Attribute(&'static str),
+  Text,
+}
+pub(crate) fn table_hint(qname: &str, ident: &syn::Ident) -> TableHint {
+  match qname {
+    "" if ident == "XstringType" => TableHint::Text,
+    "visio:Cell" if ident == "Cell" => TableHint::Attribute("V"),
+    "x:c" if ident == "Cell" => TableHint::Attribute("r"),
+    "x:cell" if ident == "ExternalCell" => TableHint::Attribute("r"),
+    "x:row" if ident == "ExternalRow" => TableHint::Row("x:cell"),
+    "x:row" if ident == "Row" => TableHint::Row("x:c"),
+    _ => TableHint::None,
+  }
+}
 pub(crate) fn resolve(type_name: Option<&str>, qname: &str, list: bool) -> Option<ValueShape> {
   let kind = type_name
     .and_then(|name| kind_by_type_and_qname(name, qname).or_else(|| kind_by_type_name(name)))

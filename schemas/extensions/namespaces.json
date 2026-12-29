@@ -1,0 +1,182 @@
+{
+  "DefaultNamespace": [
+    "ap",
+    "cp",
+    "op",
+    "visio",
+    "x",
+    "x14",
+    "xltc",
+    "xlrd",
+    "xlrd2",
+    "xnsv",
+    "pct"
+  ],
+  "ReadAliases": {
+    "w": [
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/3/main",
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/5/main",
+      "http://schemas.openxmlformats.org/wordprocessingml/2006/6/main",
+      "http://purl.oclc.org/ooxml/wordprocessingml/main"
+    ],
+    "x": [
+      "http://schemas.openxmlformats.org/spreadsheetml/2006/5/main",
+      "http://schemas.openxmlformats.org/spreadsheetml/2006/7/main",
+      "http://purl.oclc.org/ooxml/spreadsheetml/main"
+    ],
+    "p": [
+      "http://schemas.openxmlformats.org/presentationml/2006/3/main",
+      "http://purl.oclc.org/ooxml/presentationml/main"
+    ],
+    "a": [
+      "http://schemas.openxmlformats.org/drawingml/2006/3/main",
+      "http://purl.oclc.org/ooxml/drawingml/main"
+    ],
+    "c": [
+      "http://purl.oclc.org/ooxml/drawingml/chart"
+    ],
+    "cdr": [
+      "http://purl.oclc.org/ooxml/drawingml/chartDrawing"
+    ],
+    "dgm": [
+      "http://purl.oclc.org/ooxml/drawingml/diagram"
+    ],
+    "pic": [
+      "http://purl.oclc.org/ooxml/drawingml/picture"
+    ],
+    "xdr": [
+      "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing"
+    ],
+    "wp": [
+      "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"
+    ],
+    "b": [
+      "http://purl.oclc.org/ooxml/officeDocument/bibliography"
+    ],
+    "op": [
+      "http://purl.oclc.org/ooxml/officeDocument/customProperties"
+    ],
+    "ds": [
+      "http://purl.oclc.org/ooxml/officeDocument/customXml",
+      "http://purl.oclc.org/ooxml/officeDocument/relationships/customXml"
+    ],
+    "vt": [
+      "http://purl.oclc.org/ooxml/officeDocument/docPropsVTypes"
+    ],
+    "ap": [
+      "http://purl.oclc.org/ooxml/officeDocument/extendedProperties"
+    ],
+    "m": [
+      "http://purl.oclc.org/ooxml/officeDocument/math"
+    ],
+    "r": [
+      "http://purl.oclc.org/ooxml/officeDocument/relationships"
+    ],
+    "sl": [
+      "http://purl.oclc.org/ooxml/schemaLibrary/main"
+    ],
+    "lc": [
+      "http://purl.oclc.org/ooxml/drawingml/lockedCanvas"
+    ],
+    "comp": [
+      "http://purl.oclc.org/ooxml/drawingml/compatibility"
+    ]
+  },
+  "Additional": [
+    {
+      "Prefix": "xsi",
+      "Uri": "http://www.w3.org/2001/XMLSchema-instance",
+      "Version": "Office2007"
+    },
+    {
+      "Prefix": "w14Preview2007",
+      "Uri": "http://schemas.microsoft.com/office/word/2007/5/30/wordml",
+      "Version": "Office2010",
+      "WirePrefix": "w14",
+      "SchemaPrefix": "w14"
+    },
+    {
+      "Prefix": "w14Preview2008",
+      "Uri": "http://schemas.microsoft.com/office/word/2008/9/12/wordml",
+      "Version": "Office2010",
+      "WirePrefix": "w14",
+      "SchemaPrefix": "w14"
+    },
+    {
+      "Prefix": "w14Preview",
+      "Uri": "http://schemas.microsoft.com/office/word/2009/2/wordml",
+      "Version": "Office2010",
+      "WirePrefix": "w14",
+      "SchemaPrefix": "w14"
+    },
+    {
+      "Prefix": "w15Preview",
+      "Uri": "http://schemas.microsoft.com/office/word/2010/11/wordml",
+      "Version": "Office2013",
+      "WirePrefix": "w15",
+      "SchemaPrefix": "w15"
+    },
+    {
+      "Prefix": "cx1",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx2",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2015/10/21/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx3",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/9/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx4",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/10/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx5",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/11/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx6",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/12/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx7",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/13/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "cx8",
+      "Uri": "http://schemas.microsoft.com/office/drawing/2016/5/14/chartex",
+      "Version": "Office2016"
+    },
+    {
+      "Prefix": "wpi",
+      "Uri": "http://schemas.microsoft.com/office/word/2010/wordprocessingInk",
+      "Version": "Office2010"
+    },
+    {
+      "Prefix": "w16",
+      "Uri": "http://schemas.microsoft.com/office/word/2018/wordml",
+      "Version": "Office2021",
+      "SchemaPrefix": "w16cur"
+    },
+    {
+      "Prefix": "ve",
+      "Uri": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+      "Version": "Office2007",
+      "SchemaPrefix": "mc"
+    },
+    {
+      "Prefix": "hs",
+      "Uri": "http://schemas.haansoft.com/office/spreadsheet/8.0",
+      "Version": "Office2007"
+    }
+  ]
+}

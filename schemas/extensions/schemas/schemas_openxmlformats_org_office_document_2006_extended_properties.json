@@ -1,0 +1,13 @@
+{
+  "Types": [
+    {
+      "Name": "ap:CT_VectorVariant/ap:HLinks",
+      "Children": [
+        {
+          "Name": "vt:CT_Vector/vt:vector",
+          "Optional": true
+        }
+      ]
+    }
+  ]
+}

@@ -405,6 +405,21 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "w:br",
+          "AddChildren": [
+            {
+              "Name": "a:CT_TextCharacterProperties/a:rPr",
+              "PropertyName": "DrawingRunProperties"
+            },
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -1599,6 +1614,18 @@
             ]
           }
         ]
+      },
+      "HasXmlnsFields": true,
+      "Binding": {
+        "Choice": {
+          "Contains": "m:oMath",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -2272,7 +2299,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "m:CT_MathPr/m:mathPr",
@@ -2486,7 +2514,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "m:CT_OnOff/m:lit",
@@ -3073,6 +3102,17 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "w:rPr",
+          "AddChildren": [
+            {
+              "Name": "a:CT_TextCharacterProperties/a:rPr",
+              "PropertyName": "DrawingRunProperties"
+            }
+          ]
+        }
       }
     },
     {
@@ -9962,7 +10002,7 @@
         {
           "QName": "m:val",
           "PropertyName": "Val",
-          "Type": "UInt32Value",
+          "Type": "TwipsMeasureValue",
           "PropertyComments": "Value",
           "Validators": [
             {

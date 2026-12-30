@@ -63,6 +63,8 @@
   reduce cell allocations when loading spreadsheets.
 - Preserve the position of nested Visio shapes relative to cells, text and
   sections. Read and write ShapeSheet triggers and their `RefBy` entries.
+- Preserve the text of `SolutionXML` in a Visio cell. Release 0.18.0 wrote the
+  element without it.
 - Expose Visio windows, validation and solution indexes as typed parts. Access
   each application-defined solution through its original bytes.
 - Generate Rust directly from `data/`. The developer CLI can sync a local
@@ -88,6 +90,7 @@
   `SupportingPropertyBagValue` now carries `xml:space` and text.
 - Visio `Shape` adds `shapes_position`. Use `None` for the usual trailing
   `Shapes` element. `Windows`, `Validation` and `Solutions` add `space`.
+  `SolutionXml` adds `xml_content`.
 - Visio `Window.id` is optional and `Window.parent_window` uses `Option<i64>`
   to preserve `-1` and the full range of unsigned 32-bit IDs.
 - Include `Trigger` in exhaustive matches on sheet, section and row choices,

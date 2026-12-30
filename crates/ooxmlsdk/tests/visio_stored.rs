@@ -103,3 +103,21 @@ fn element_without_content_is_written_as_an_empty_element_tag() {
     "<Row Del=\"1\" IX=\"2\"><Cell N=\"X\"></Cell></Row>"
   );
 }
+
+/// Drawing files store this XML as text, not as child elements.
+#[test]
+fn cell_solution_xml_survives_rewriting() {
+  for solution in [
+    "<SolutionXML>'&lt;Layers>\n  &lt;Layer Index=''1'' />\n&lt;/Layers>'</SolutionXML>",
+    "<SolutionXML><a:data xmlns:a=\"urn:a\">1</a:data></SolutionXML>",
+  ] {
+    assert_rewrite_keeps::<visio::PageContents>(
+      &format!(
+        "<PageContents xmlns=\"http://schemas.microsoft.com/office/visio/2012/main\">\
+         <Shapes><Shape ID=\"1\"><Cell N=\"Value\">{solution}</Cell></Shape></Shapes>\
+         </PageContents>"
+      ),
+      &[solution],
+    );
+  }
+}

@@ -54,6 +54,7 @@ struct TypeEdit {
   base_class: Option<String>,
   mce: Option<MarkupCompatibility>,
   binding: Option<ElementBinding>,
+  text_value_type: Option<String>,
   extra_xmlns: Vec<String>,
   boxed_children: Vec<String>,
   attributes: Vec<AttributeEdit>,
@@ -276,6 +277,12 @@ impl TypeEdit {
         return Err("binding already present".into());
       }
       ty.binding = Some(binding.clone());
+    }
+    if let Some(text) = &self.text_value_type {
+      if !ty.text_value_type.is_empty() {
+        return Err(format!("already has {} text", ty.text_value_type).into());
+      }
+      ty.text_value_type.clone_from(text);
     }
     ty.extra_xmlns.extend_from_slice(&self.extra_xmlns);
     distinct(ty.extra_xmlns.iter().map(String::as_str))?;
@@ -568,6 +575,14 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("no longer changes")
+    );
+    let text = r#"{"Types":[{"Name":"x:T/x:node","TextValueType":"StringValue"}]}"#;
+    apply(text, &mut data).unwrap();
+    assert!(
+      apply(text, &mut data)
+        .unwrap_err()
+        .to_string()
+        .contains("already has StringValue text")
     );
     let siblings = &mut data.types[0].particle.items;
     siblings.push(siblings[0].clone());

@@ -91,6 +91,10 @@
       }
     },
     {
+      "Name": "visio:SolutionXML_Type/visio:SolutionXML",
+      "TextValueType": "StringValue"
+    },
+    {
       "Name": "visio:Window_Type/visio:Window",
       "Attributes": [
         {

@@ -38,6 +38,8 @@ The importer updates the declaration and its references together.
 - Use `AddTypes`, `AddAttributes` and `AddChildren` for missing declarations.
   Anchor a new child with `Before` or `After` inside its particle. A change
   to an existing child also updates references in the particle.
+- `TextValueType` adds character data to a type that has none, such as the
+  escaped XML in `visio:SolutionXML`. It is written before child elements.
 - `Xmlns` preserves local declarations, including aliases and bindings used
   by several descendants. Use `ExtraXmlns` on the type instead for fixed
   prefixes the writer must supply, for example on `c14:style` after removing

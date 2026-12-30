@@ -4,8 +4,9 @@ Visio package editing and stored ShapeSheet values for
 [`ooxmlsdk`](https://crates.io/crates/ooxmlsdk). The crate shares its typed XML
 and package model with the core SDK.
 
-Version 0.1 uses `ooxmlsdk` 0.18 with the `parts` feature and requires Rust 1.89.
-Add `ooxmlsdk` 0.18 directly to use the package and schema types in your code.
+The published 0.1.0 release uses `ooxmlsdk` 0.18. This checkout uses 0.19.
+When using package and schema types directly, depend on the matching version
+of `ooxmlsdk` with `parts` enabled. The minimum Rust version is 1.89.
 
 ```sh
 cargo add ooxmlsdk-visio

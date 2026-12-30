@@ -1,7 +1,7 @@
 use ooxmlsdk::common::SdkError;
 use ooxmlsdk::schemas::schemas_microsoft_com_office_visio_2012_main::{
   Cell, Master, Masters, Page, PageSheet, PageSheetChoice, Pages, RowUnion, RowUnionChoice,
-  Section, SectionChoice, Shape, Shapes, StyleSheet,
+  Section, SectionChoice, Shape, ShapeChoice, Shapes, StyleSheet,
 };
 use ooxmlsdk::simple_type::BooleanValue;
 
@@ -52,6 +52,37 @@ pub fn shape_by_id_mut(shapes: &mut Shapes, id: u32) -> Option<&mut Shape> {
         .and_then(|nested| shape_by_id_mut(nested, id))
     }
   })
+}
+
+/// Replace the first matching entry and remove duplicates. The group lives
+/// outside the vector, so each removal before it also moves its insertion slot.
+pub(crate) fn replace_shape_child(
+  shape: &mut Shape,
+  matches: impl Fn(&ShapeChoice) -> bool,
+  mut replacement: Option<ShapeChoice>,
+) {
+  let mut kept = 0;
+  shape.shape_choice.retain_mut(|item| {
+    if matches(item) {
+      let Some(new) = replacement.take() else {
+        if let Some(position) = &mut shape.shapes_position
+          && kept < *position
+        {
+          *position -= 1;
+        }
+        return false;
+      };
+      *item = new;
+    }
+    kept += 1;
+    true
+  });
+  if let Some(new) = replacement {
+    shape.shape_choice.push(new);
+  }
+  shape.shapes_position = shape
+    .shapes_position
+    .filter(|&i| i < shape.shape_choice.len());
 }
 
 /// Append a shape and take its id from `ids`.

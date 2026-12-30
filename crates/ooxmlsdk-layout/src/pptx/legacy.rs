@@ -24,7 +24,6 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use crate::{LayoutError, LayoutOptions, Result, common};
 
 use super::PresentationLayout;
-use super::drawingml::color::{Color, RgbHexColor};
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::line::{LineFill, LineProperties};
 use super::drawingml::shape::{
@@ -32,6 +31,7 @@ use super::drawingml::shape::{
 };
 use super::import::PowerPointImport;
 use super::slide::{BackgroundKind, BackgroundProperties, ImageResource, SlidePersist, SlideSize};
+use crate::common::drawingml_color::Color;
 use media::Picture;
 use text::import_text;
 
@@ -914,10 +914,8 @@ fn on_off_property(properties: &PropertyMap<'_>, id: u16, mask: u32) -> Option<b
 }
 
 fn rgb_hex(value: u32) -> Color {
-  Color::RgbHex(RgbHexColor {
-    value: rgb_string(value),
-    transformations: Vec::new(),
-  })
+  let [r, g, b, _] = value.to_le_bytes();
+  Color::from(crate::model::RgbColor { r, g, b })
 }
 
 fn rgb_string(value: u32) -> String {

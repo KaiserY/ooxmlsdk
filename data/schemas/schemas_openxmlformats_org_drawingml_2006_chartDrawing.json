@@ -81,7 +81,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "cdr:CT_AbsSizeAnchor/cdr:absSizeAnchor",

@@ -310,6 +310,12 @@
           "PropertyName": "RelationshipId",
           "Type": "StringValue",
           "PropertyComments": "Relationship to Part"
+        },
+        {
+          "QName": ":detectmouseclick",
+          "PropertyName": "VmlDetectMouseClick",
+          "Type": "TrueFalseValue",
+          "PropertyComments": "VML detect mouse click compatibility attribute."
         }
       ],
       "Children": [
@@ -882,6 +888,12 @@
           "PropertyName": "RelHref",
           "Type": "StringValue",
           "PropertyComments": "Explicit Relationship to Hyperlink Target"
+        },
+        {
+          "QName": ":detectmouseclick",
+          "PropertyName": "VmlDetectMouseClick",
+          "Type": "TrueFalseValue",
+          "PropertyComments": "VML detect mouse click compatibility attribute."
         }
       ]
     },
@@ -1244,6 +1256,12 @@
           "PropertyName": "EquationXml",
           "Type": "StringValue",
           "PropertyComments": "Storage for Alternate Math Content"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -1427,6 +1445,18 @@
             "Name": "pvml:CT_Empty/pvml:iscomment"
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "v:path",
+          "AddChildren": [
+            {
+              "Name": "v:CT_Wrap/v:wrap",
+              "QName": "v:wrap",
+              "PropertyComments": "VML namespace text wrapping used by LibreOffice fixtures."
+            }
+          ]
+        }
       }
     },
     {
@@ -1776,6 +1806,12 @@
           "PropertyName": "Master",
           "Type": "StringValue",
           "PropertyComments": "Master Element Toggle"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -2166,6 +2202,12 @@
           "PropertyName": "TableLimits",
           "Type": "StringValue",
           "PropertyComments": "Table Row Height Limits"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -4339,6 +4381,12 @@
           "PropertyName": "To",
           "Type": "StringValue",
           "PropertyComments": "Line End Point"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -4844,6 +4892,18 @@
           "QName": "o:gfxdata",
           "Type": "Base64BinaryValue",
           "PropertyComments": "Encoded Package"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        },
+        {
+          "QName": "wp14:anchorId",
+          "PropertyName": "Wp14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Wordprocessing Drawing 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -5871,6 +5931,24 @@
           "QName": "o:gfxdata",
           "Type": "Base64BinaryValue",
           "PropertyComments": "Encoded Package"
+        },
+        {
+          "QName": ":type",
+          "PropertyName": "Type",
+          "Type": "StringValue",
+          "PropertyComments": "Shape Type Reference"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
+        },
+        {
+          "QName": "wp14:anchorId",
+          "PropertyName": "Wp14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Wordprocessing Drawing 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -6045,6 +6123,18 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "v:path",
+          "AddChildren": [
+            {
+              "Name": "v:CT_Wrap/v:wrap",
+              "QName": "v:wrap",
+              "PropertyComments": "VML namespace text wrapping used by LibreOffice fixtures."
+            }
+          ]
+        }
       }
     },
     {
@@ -6381,6 +6471,12 @@
           "PropertyName": "ArcSize",
           "Type": "StringValue",
           "PropertyComments": "Rounded Corner Arc Size"
+        },
+        {
+          "QName": "w14:anchorId",
+          "PropertyName": "W14AnchorId",
+          "Type": "HexBinaryValue",
+          "PropertyComments": "Word 2010 Anchor Identifier"
         }
       ],
       "Children": [
@@ -6632,6 +6728,21 @@
           "PropertyName": "Equation",
           "Type": "StringValue",
           "PropertyComments": "Equation"
+        }
+      ]
+    },
+    {
+      "Name": "v:CT_Wrap/v:wrap",
+      "ClassName": "VmlTextWrap",
+      "Summary": "VML namespace text wrapping.",
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Attributes": [
+        {
+          "QName": "v:type",
+          "PropertyName": "Type",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.Vml.Wordprocessing.WrapValues\u003E",
+          "PropertyComments": "Wrapping type"
         }
       ]
     }

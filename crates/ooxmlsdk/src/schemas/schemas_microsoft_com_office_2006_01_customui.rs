@@ -4039,16 +4039,16 @@ pub struct Ribbon {
   /// startFromScratch
   #[sdk(attr(qname = ":startFromScratch"))]
   pub start_from_scratch: Option<crate::simple_type::BooleanValue>,
-  /// _
+  /// Defines the OfficeMenu Class.
   #[sdk(child(qname = "mso:officeMenu"))]
   pub office_menu: Option<OfficeMenu>,
-  /// _
+  /// Defines the QuickAccessToolbar Class.
   #[sdk(child(qname = "mso:qat"))]
   pub quick_access_toolbar: Option<std::boxed::Box<QuickAccessToolbar>>,
-  /// _
+  /// Defines the Tabs Class.
   #[sdk(child(qname = "mso:tabs"))]
   pub tabs: Option<Tabs>,
-  /// _
+  /// Defines the ContextualTabSets Class.
   #[sdk(child(qname = "mso:contextualTabs"))]
   pub contextual_tab_sets: Option<ContextualTabSets>,
 }

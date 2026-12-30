@@ -5,7 +5,6 @@ use crate::model::{PageItem, TextStyle};
 use crate::pptx::chart::ChartFrame;
 use crate::render::chartex::{
   self as shared_chartex, ChartExHost, ChartExRenderOptions, ChartExStyleResources, ChartExTheme,
-  FormulaMatrix,
 };
 
 use super::import::ExcelImport;
@@ -24,7 +23,7 @@ pub(crate) fn lower_extended_chart(
   let mut label_style = import.styles.default_chart_text_style();
   label_style.font_size_pt = 9.0;
   let ui_language = import.styles.output_ui_language();
-  let mut resolver = |formula: &str| defined_matrix(import, formula);
+  let mut resolver = |formula: &str, direction| defined_levels(import, formula, direction);
   shared_chartex::lower_extended_chart(
     chart_space,
     ChartExRenderOptions {
@@ -102,7 +101,11 @@ fn xlsx_theme(import: &ExcelImport) -> ChartExTheme {
   }
 }
 
-fn defined_matrix(import: &ExcelImport, name_or_formula: &str) -> Option<FormulaMatrix> {
+fn defined_levels<'a>(
+  import: &'a ExcelImport,
+  name_or_formula: &str,
+  direction: cx::FormulaDirection,
+) -> Option<Vec<Vec<&'a str>>> {
   let formula = import
     .defined_names
     .records
@@ -116,17 +119,58 @@ fn defined_matrix(import: &ExcelImport, name_or_formula: &str) -> Option<Formula
     .and_then(|name| import.sheets.iter().find(|sheet| sheet.name == name))
     .or_else(|| import.sheets.first())?;
   let range = CellRange::parse_a1_range(formula)?;
-  let rows = (range.start.row..=range.end.row)
-    .map(|row| {
-      (range.start.col..=range.end.col)
-        .map(|col| {
-          sheet
-            .cell_at(CellAddress { col, row })
-            .map(|cell| cell.value_text().to_owned())
-            .unwrap_or_default()
+  Some(range_levels(range, direction, |address| {
+    sheet
+      .cell_at(address)
+      .map(|cell| cell.value_text())
+      .unwrap_or_default()
+  }))
+}
+
+fn range_levels<'a>(
+  range: CellRange,
+  direction: cx::FormulaDirection,
+  cell: impl Fn(CellAddress) -> &'a str,
+) -> Vec<Vec<&'a str>> {
+  let rows = range.start.row..=range.end.row;
+  let cols = range.start.col..=range.end.col;
+  let (levels, points) = match direction {
+    cx::FormulaDirection::Row => (rows, cols),
+    cx::FormulaDirection::Col => (cols, rows),
+  };
+  levels
+    .map(|level| {
+      points
+        .clone()
+        .map(|point| {
+          let (row, col) = match direction {
+            cx::FormulaDirection::Row => (level, point),
+            cx::FormulaDirection::Col => (point, level),
+          };
+          cell(CellAddress { col, row })
         })
         .collect()
     })
-    .collect();
-  Some(FormulaMatrix { rows })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn formula_direction_preserves_the_orientation_and_offset_of_the_range() {
+    let range = CellRange {
+      start: CellAddress { row: 4, col: 2 },
+      end: CellAddress { row: 5, col: 4 },
+    };
+    let values = [["a", "b", "c"], ["d", "e", "f"]];
+    let cell =
+      |address: CellAddress| values[(address.row - 4) as usize][(address.col - 2) as usize];
+    assert_eq!(
+      range_levels(range, cx::FormulaDirection::Col, cell),
+      [["a", "d"], ["b", "e"], ["c", "f"]]
+    );
+    assert_eq!(range_levels(range, cx::FormulaDirection::Row, cell), values);
+  }
 }

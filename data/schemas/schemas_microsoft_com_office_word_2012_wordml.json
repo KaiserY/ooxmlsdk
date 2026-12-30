@@ -194,6 +194,9 @@
             "InitialVersion": "Office2013"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -219,6 +222,9 @@
             "InitialVersion": "Office2013"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -512,6 +518,12 @@
               "Name": "OfficeVersionValidator"
             }
           ]
+        },
+        {
+          "QName": "w15:contact",
+          "PropertyName": "Contact",
+          "Type": "StringValue",
+          "PropertyComments": "Legacy contact identity"
         }
       ],
       "Children": [

@@ -704,7 +704,12 @@
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "vt:CT_Vector/vt:vector"
+            "Name": "vt:CT_Vector/vt:vector",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           }
         ]
       }

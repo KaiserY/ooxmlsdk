@@ -97,6 +97,48 @@ impl<'a> Iterator for Attributes<'a> {
     }
     self.0 = "";
     let bytes = input.as_bytes();
+    // Office usually writes one space and no padding around '='.
+    // Fall back before consuming anything for other whitespace layouts.
+    if bytes[0] == b' ' {
+      let mut end = 1;
+      while end < bytes.len() && bytes[end] > b' ' && bytes[end] != b'=' {
+        end += 1;
+      }
+      if end > 1
+        && let [b'=', quote @ (b'"' | b'\''), ..] = bytes[end..]
+      {
+        return Some(self.value(&bytes[1..end], &input[end + 2..], quote));
+      }
+      if bytes.len() == 1 {
+        return None;
+      }
+    }
+    self.spaced(input)
+  }
+}
+
+impl<'a> Attributes<'a> {
+  #[inline]
+  fn value(&mut self, key: &'a [u8], tail: &'a str, quote: u8) -> Result<Attribute<'a>, SdkError> {
+    // Short runs dominate references and numbers. Avoid a vector search
+    // setup when the rest of the tag fits into one 16-byte block.
+    let bytes = tail.as_bytes();
+    let len = if bytes.len() <= 16 {
+      bytes.iter().position(|&b| b == quote)
+    } else {
+      memchr::memchr(quote, bytes)
+    }
+    .ok_or(SdkError::XmlError("unclosed attribute value"))?;
+    self.0 = &tail[len + 1..];
+    Ok(Attribute {
+      key,
+      value: &tail[..len],
+    })
+  }
+
+  #[inline(never)]
+  fn spaced(&mut self, input: &'a str) -> Option<Result<Attribute<'a>, SdkError>> {
+    let bytes = input.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() && is_space(bytes[pos]) {
       pos += 1;
@@ -126,11 +168,6 @@ impl<'a> Iterator for Attributes<'a> {
       return Some(Err(SdkError::XmlError("expected quoted attribute value")));
     };
     pos += 1;
-    let Some(len) = memchr::memchr(quote, &bytes[pos..]) else {
-      return Some(Err(SdkError::XmlError("unclosed attribute value")));
-    };
-    let value = &input[pos..pos + len];
-    self.0 = &input[pos + len + 1..];
-    Some(Ok(Attribute { key, value }))
+    Some(self.value(key, &input[pos..], quote))
   }
 }

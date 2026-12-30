@@ -177,32 +177,6 @@ pub(crate) fn chart_shape_3d_cascade<'a>(
   result
 }
 
-pub(crate) fn chart_shape_3d_colors(
-  shape: Option<&a::Shape3DType>,
-  resolver: &impl crate::common::drawingml_image_effects::ImageEffectColorResolver,
-) -> (
-  Option<crate::common::drawingml_3d::Static3dColor>,
-  Option<crate::common::drawingml_3d::Static3dColor>,
-) {
-  let extrusion = shape
-    .and_then(|shape| shape.extrusion_color.as_deref())
-    .and_then(|color| color.extrusion_color_choice.as_ref())
-    .and_then(|choice| resolver.extrusion_color(choice))
-    .map(|color| crate::common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  let contour = shape
-    .and_then(|shape| shape.contour_color.as_deref())
-    .and_then(|color| color.contour_color_choice.as_ref())
-    .and_then(|choice| resolver.contour_color(choice))
-    .map(|color| crate::common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  (extrusion, contour)
-}
-
 pub(crate) fn chart_shape_effects_from_properties(
   properties: Option<&c::ChartShapeProperties>,
   resolver: &impl crate::common::drawingml_image_effects::ImageEffectColorResolver,
@@ -222,8 +196,7 @@ pub(crate) fn chart_shape_effects_from_properties(
           crate::common::drawingml_image_effects::from_effect_dag(source, None, resolver)
         }
       });
-  let (extrusion_color, contour_color) =
-    chart_shape_3d_colors(properties.shape3_d_type.as_deref(), resolver);
+  let (extrusion_color, contour_color) = resolver.shape_colors(properties.shape3_d_type.as_deref());
   ChartShapeEffects {
     image_effects,
     scene_3d: properties.scene3_d_type.clone(),
@@ -251,8 +224,7 @@ pub(crate) fn chart_shape_effects_from_theme_style(
         crate::common::drawingml_image_effects::from_effect_dag(source, None, resolver)
       }
     });
-  let (extrusion_color, contour_color) =
-    chart_shape_3d_colors(style.shape3_d_type.as_deref(), resolver);
+  let (extrusion_color, contour_color) = resolver.shape_colors(style.shape3_d_type.as_deref());
   ChartShapeEffects {
     image_effects,
     scene_3d: style.scene3_d_type.clone(),
@@ -3538,7 +3510,14 @@ fn radial_chart_group(choice: &c::PlotAreaChoice) -> Option<RadialChartGroup<'_>
       series: &chart.pie_chart_series,
       labels: chart.data_labels.as_deref(),
       first_slice_angle_deg: angle_degrees(chart.first_slice_angle.as_ref()),
-      hole_size_percent: f64::from(chart.hole_size.val),
+      // Word, Excel and PowerPoint render an omitted or empty holeSize as zero.
+      hole_size_percent: f64::from(
+        chart
+          .hole_size
+          .as_ref()
+          .and_then(|hole| hole.val)
+          .unwrap_or_default(),
+      ),
       vary_colors: chart.vary_colors.as_ref(),
       of_pie: None,
     },
@@ -10867,6 +10846,24 @@ mod tests {
       chart.data_labels[0].position,
       c::DataLabelPositionValues::Center
     );
+  }
+
+  #[test]
+  fn doughnut_hole_follows_office_for_omitted_empty_and_explicit_sizes() {
+    for (size, expected) in [
+      ("", 0.0),
+      ("<c:holeSize/>", 0.0),
+      (r#"<c:holeSize val="0"/>"#, 0.0),
+      (r#"<c:holeSize val="1"/>"#, 1.0),
+      (r#"<c:holeSize val="75"/>"#, 75.0),
+    ] {
+      let xml = format!(
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:doughnutChart><c:ser><c:idx val="0"/><c:order val="0"/><c:val><c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit></c:val></c:ser>{size}</c:doughnutChart></c:plotArea></c:chart></c:chartSpace>"#
+      );
+      let space = c::ChartSpace::from_bytes(xml.as_bytes()).unwrap();
+      let model = super::pie_chart_model(&space).unwrap();
+      assert_eq!(model.hole_size_percent, expected, "{size}");
+    }
   }
 
   #[test]

@@ -7072,7 +7072,7 @@ impl CalcCell {
         && cell.inline_string.is_some(),
       formula: cell
         .cell_formula
-        .as_ref()
+        .as_deref()
         .filter(|formula| {
           !formula
             .xml_content
@@ -7615,10 +7615,10 @@ mod tests {
       ] {
         let cell = x::Cell {
           data_type: Some(data_type),
-          cell_formula: Some(x::CellFormula {
+          cell_formula: Some(Box::new(x::CellFormula {
             xml_content: Some(formula.into()),
             ..Default::default()
-          }),
+          })),
           cell_value: Some(x::CellValue(x::XstringType {
             xml_content: Some(cached.into()),
             ..Default::default()

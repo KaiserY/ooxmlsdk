@@ -85,8 +85,9 @@ fn collect_paragraph_choice(choice: &w::ParagraphChoice, events: &mut FieldEvent
 }
 
 fn collect_run(run: &w::Run, events: &mut FieldEventCollector) {
-  for choice in &run.run_choice {
+  for (index, choice) in run.run_choice.iter().enumerate() {
     match choice {
+      w::RunChoice::RunProperties(_) => {}
       w::RunChoice::FieldChar(field) => match field.field_char_type {
         w::FieldCharValues::Begin => {
           events.push(ParagraphFieldEvent::Begin {
@@ -103,10 +104,17 @@ fn collect_run(run: &w::Run, events: &mut FieldEventCollector) {
           // Ordinary inline fields keep their existing formatter. Only a
           // cross-paragraph close needs the end character's source style;
           // avoid cloning properties for every ordinary REF/TOC field.
-          if events.local_open_fields == 0
-            && let Some(properties) = &run.run_properties
-          {
-            events.push(ParagraphFieldEvent::FieldEndProperties(properties.clone()));
+          if events.local_open_fields == 0 {
+            let properties: Arc<[_]> = run.run_choice[..index]
+              .iter()
+              .filter_map(|choice| match choice {
+                w::RunChoice::RunProperties(p) => Some(p.as_ref().clone()),
+                _ => None,
+              })
+              .collect();
+            if !properties.is_empty() {
+              events.push(ParagraphFieldEvent::FieldEndProperties(properties));
+            }
           }
           events.push(ParagraphFieldEvent::End);
         }
@@ -641,7 +649,7 @@ struct StoryField {
 #[derive(Clone, Debug)]
 struct FormTextPrint {
   default_text: String,
-  end_properties: Option<Box<w::RunProperties>>,
+  end_properties: Option<Arc<[w::RunProperties]>>,
 }
 
 #[derive(Clone, Debug)]

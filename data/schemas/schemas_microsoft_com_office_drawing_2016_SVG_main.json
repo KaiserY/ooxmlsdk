@@ -21,7 +21,8 @@
           "Type": "StringValue",
           "PropertyComments": "Linked Picture Reference"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     }
   ]
 }

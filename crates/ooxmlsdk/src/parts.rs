@@ -121,6 +121,10 @@ pub mod visio_masters_part;
 pub mod visio_page_part;
 pub mod visio_pages_part;
 pub mod visio_recordsets_part;
+pub mod visio_solution_part;
+pub mod visio_solutions_part;
+pub mod visio_validation_part;
+pub mod visio_windows_part;
 pub mod vml_drawing_part;
 pub mod volatile_dependencies_part;
 pub mod web_ex_taskpanes_part;
@@ -1216,6 +1220,41 @@ pub enum PartRef {
     )]
     VisioRecordsetsPart(crate::parts::visio_recordsets_part::VisioRecordsetsPart),
     #[sdk(
+        relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/solution",
+        target_name = "solution",
+        content_type = "application/vnd.ms-visio.solution+xml",
+        extension = ".xml"
+    )]
+    VisioSolutionPart(crate::parts::visio_solution_part::VisioSolutionPart),
+    #[sdk(
+        relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/solutions",
+        target_name = "solutions",
+        path_prefix = "solutions",
+        content_type = "application/vnd.ms-visio.solutions+xml",
+        root(
+            element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Solutions
+        )
+    )]
+    VisioSolutionsPart(crate::parts::visio_solutions_part::VisioSolutionsPart),
+    #[sdk(
+        relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/validation",
+        target_name = "validation",
+        content_type = "application/vnd.ms-visio.validation+xml",
+        root(
+            element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Validation
+        )
+    )]
+    VisioValidationPart(crate::parts::visio_validation_part::VisioValidationPart),
+    #[sdk(
+        relationship_type = "http://schemas.microsoft.com/visio/2010/relationships/windows",
+        target_name = "windows",
+        content_type = "application/vnd.ms-visio.windows+xml",
+        root(
+            element = crate::schemas::schemas_microsoft_com_office_visio_2012_main::Windows
+        )
+    )]
+    VisioWindowsPart(crate::parts::visio_windows_part::VisioWindowsPart),
+    #[sdk(
         relationship_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing",
         target_name = "vmldrawing",
         path_prefix = "../drawings",
@@ -1550,6 +1589,12 @@ fn should_ignore_missing_relationship(
   open_settings: &crate::sdk::OpenSettings,
   relationship: &crate::common::RelationshipInfo,
 ) -> bool {
+  if relationship.reference_kind() == Some(crate::common::ReferenceRelationshipKind::Hyperlink) {
+    return relationship
+      .target()
+      .strip_prefix('#')
+      .is_some_and(|fragment| !fragment.is_empty());
+  }
   open_settings.ignore_calculation_chain_part_relationship
     && relationship.relationship_type_bytes()
       == b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"
@@ -1567,25 +1612,26 @@ where
     .unix_permissions(0o755);
   let storage = crate::sdk::SdkPackage::storage(package);
   storage.configure_zip_writer(&mut zip)?;
+  let mut xml = Vec::with_capacity(crate::sdk::XML_PART_CAPACITY);
   for entry in storage.package_save_entries() {
     match entry {
       crate::common::PackageSaveEntry::ArchivedExtra(entry_index) => {
         storage.raw_copy_archived_extra(entry_index, &mut zip)?;
       }
       crate::common::PackageSaveEntry::ContentTypes => {
-        let mut bytes = Vec::with_capacity(32);
-        crate::sdk::SdkType::write_to(storage.content_types(), &mut bytes)?;
+        xml.clear();
+        crate::sdk::SdkType::write_to(storage.content_types(), &mut xml)?;
         zip.start_file("[Content_Types].xml", options)?;
-        zip.write_all(&bytes)?;
+        zip.write_all(&xml)?;
       }
       crate::common::PackageSaveEntry::PackageRelationships => {
         let relationships = storage.package_relationships();
         if let Some(entry_index) = relationships.raw_archive_entry_index() {
           storage.raw_copy_archive_entry(entry_index, "_rels/.rels", &mut zip)?;
         } else {
-          let bytes = relationships.to_bytes_cow()?;
+          let bytes = relationships.bytes_in(&mut xml)?;
           zip.start_file("_rels/.rels", options)?;
-          zip.write_all(bytes.as_ref())?;
+          zip.write_all(bytes)?;
         }
       }
       crate::common::PackageSaveEntry::PartRelationships(part_id) => {
@@ -1603,9 +1649,9 @@ where
         if let Some(entry_index) = relationships.raw_archive_entry_index() {
           storage.raw_copy_archive_entry(entry_index, &rels_path, &mut zip)?;
         } else {
-          let bytes = relationships.to_bytes_cow()?;
+          let bytes = relationships.bytes_in(&mut xml)?;
           zip.start_file(&rels_path, options)?;
-          zip.write_all(bytes.as_ref())?;
+          zip.write_all(bytes)?;
         }
       }
       crate::common::PackageSaveEntry::Part(part_id) => {
@@ -1615,11 +1661,12 @@ where
           ))
         })?;
         if crate::sdk::SdkPackage::root_element_requires_serialization(package, part_id) {
-          let bytes = crate::sdk::SdkPackage::root_element(package, part_id)
+          xml.clear();
+          crate::sdk::SdkPackage::root_element(package, part_id)
             .ok_or(crate::common::SdkError::StalePart)?
-            .to_bytes()?;
+            .write_to(&mut xml)?;
           zip.start_file(part.path(), options)?;
-          zip.write_all(&bytes)?;
+          zip.write_all(&xml)?;
         } else if !storage.raw_copy_part(part_id, &mut zip)? {
           zip.start_file(part.path(), options)?;
           zip.write_all(storage.part_bytes(part_id)?)?;

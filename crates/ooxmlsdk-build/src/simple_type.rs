@@ -74,3 +74,34 @@ pub fn simple_type_mapping(name: &str) -> &str {
     _ => name,
   }
 }
+
+pub(crate) fn xsd_measure_value_type(type_name: &str) -> Option<&'static str> {
+  match type_name.rsplit(':').next().unwrap_or(type_name) {
+    "ST_TwipsMeasure" => Some("TwipsMeasureValue"),
+    "ST_SignedTwipsMeasure" => Some("SignedTwipsMeasureValue"),
+    "ST_HpsMeasure" => Some("HpsMeasureValue"),
+    "ST_SignedHpsMeasure" => Some("SignedHpsMeasureValue"),
+    "ST_Coordinate" => Some("CoordinateValue"),
+    "ST_Coordinate32" => Some("Coordinate32Value"),
+    "ST_PositiveCoordinate" => Some("PositiveCoordinateValue"),
+    "ST_PositiveCoordinate32" => Some("PositiveCoordinate32Value"),
+    "ST_Percentage" => Some("DrawingmlPercentageValue"),
+    "ST_PositivePercentage" => Some("PositiveDrawingmlPercentageValue"),
+    "ST_FixedPercentage" => Some("FixedPercentageValue"),
+    "ST_PositiveFixedPercentage" => Some("PositiveFixedPercentageValue"),
+    "ST_Angle" => Some("DrawingmlAngleValue"),
+    "ST_TextBulletSize" => Some("TextBulletSizeValue"),
+    "ST_TextBulletSizeDecimal" => Some("TextBulletSizeValue"),
+    "ST_TextBulletSizePercent" => Some("TextBulletSizeValue"),
+    "ST_TextFontScalePercentOrPercentString" => Some("TextFontScalePercentOrPercentStringValue"),
+    "ST_TextFontSize" => Some("TextFontSizeValue"),
+    "ST_TextPoint" => Some("TextPointValue"),
+    "ST_TextSpacingPercentOrPercentString" => Some("TextSpacingPercentOrPercentStringValue"),
+    "ST_TextSpacingPoint" => Some("TextSpacingPointValue"),
+    "ST_DecimalNumberOrPercent" => Some("DecimalNumberOrPercentValue"),
+    "ST_MeasurementOrPercent" => Some("MeasurementOrPercentValue"),
+    "ST_UniversalMeasure" => Some("UniversalMeasureValue"),
+    "ST_PositiveUniversalMeasure" => Some("PositiveUniversalMeasureValue"),
+    _ => None,
+  }
+}

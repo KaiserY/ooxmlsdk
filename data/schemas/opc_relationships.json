@@ -1,0 +1,85 @@
+{
+  "TargetNamespace": "http://schemas.openxmlformats.org/package/2006/relationships",
+  "TypedNamespace": "opc_relationships",
+  "Types": [
+    {
+      "Name": "CT_Relationships/Relationships",
+      "ClassName": "Relationships",
+      "Summary": "Relationships.",
+      "BaseClass": "OpenXmlPartRootElement",
+      "Version": "Office2007",
+      "Children": [
+        {
+          "Name": "CT_Relationship/Relationship",
+          "PropertyName": "relationship",
+          "PropertyComments": "Relationship"
+        }
+      ],
+      "Particle": {
+        "Kind": "Sequence",
+        "Items": [
+          {
+            "Name": "CT_Relationship/Relationship",
+            "Occurs": [
+              {}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "CT_Relationship/Relationship",
+      "ClassName": "Relationship",
+      "Summary": "Relationship.",
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "TargetMode",
+          "PropertyName": "target_mode",
+          "Type": "EnumValue\u003Copc_relationships.TargetMode\u003E",
+          "PropertyComments": "TARGET MODE"
+        },
+        {
+          "QName": "Target",
+          "PropertyName": "target",
+          "Type": "StringValue",
+          "PropertyComments": "TARGET",
+          "Required": true
+        },
+        {
+          "QName": "Type",
+          "PropertyName": "type",
+          "Type": "StringValue",
+          "PropertyComments": "TYPE",
+          "Required": true
+        },
+        {
+          "QName": "Id",
+          "PropertyName": "id",
+          "Type": "StringValue",
+          "PropertyComments": "ID",
+          "Required": true
+        }
+      ]
+    }
+  ],
+  "Enums": [
+    {
+      "Type": "ST_TargetMode",
+      "Name": "TargetMode",
+      "Facets": [
+        {
+          "Value": "External",
+          "Name": "External"
+        },
+        {
+          "Value": "Internal",
+          "Name": "Internal"
+        }
+      ],
+      "Version": "Office2007"
+    }
+  ]
+}

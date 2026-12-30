@@ -38,7 +38,7 @@
       "Version": "Office2019",
       "Attributes": [
         {
-          "QName": "c16r3:val",
+          "QName": ":val",
           "Type": "BooleanValue",
           "Version": "Office2019",
           "PropertyComments": "val",

@@ -5190,6 +5190,14 @@
           }
         ]
       }
+    },
+    {
+      "Name": "w:CT_Empty/w14:enableOpenTypeKerning",
+      "ClassName": "EnableOpenTypeKerning",
+      "Summary": "Enable OpenType kerning.",
+      "BaseClass": "EmptyType",
+      "IsDerived": true,
+      "Version": "Office2010"
     }
   ],
   "Enums": [

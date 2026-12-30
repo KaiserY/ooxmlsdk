@@ -1,0 +1,55 @@
+{
+  "Xmlns": [
+    "m:CT_OMath/m:oMath",
+    "m:CT_MathPr/m:mathPr",
+    "m:CT_OMathPara/m:oMathPara"
+  ],
+  "Types": [
+    {
+      "Name": "m:CT_CtrlPr/m:ctrlPr",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:rPr",
+          "AddChildren": [
+            {
+              "Name": "a:CT_TextCharacterProperties/a:rPr",
+              "PropertyName": "DrawingRunProperties"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "m:CT_OMathPara/m:oMathPara",
+      "Binding": {
+        "Choice": {
+          "Contains": "m:oMath",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "m:CT_R/m:r",
+      "Binding": {
+        "Choice": {
+          "Contains": "w:br",
+          "AddChildren": [
+            {
+              "Name": "a:CT_TextCharacterProperties/a:rPr",
+              "PropertyName": "DrawingRunProperties"
+            },
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

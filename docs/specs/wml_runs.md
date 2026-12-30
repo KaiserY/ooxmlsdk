@@ -408,6 +408,12 @@ the same formatting.
 `EG_RunInnerContent` is a choice group; it may be repeated zero or more times,
 allowing multiple content children of different types in any combination.
 
+Word also opens templates with several `w:rPr` elements in one run, including
+properties after a break. The SDK keeps each group at its original position as
+`RunChoice::RunProperties`. During PDF export each group updates the supplied
+properties for subsequent content. For new documents, use a single leading
+`w:rPr` and start a new run when formatting changes.
+
 ### 5.2 Run Attributes
 
 | Attribute | Type | Description |

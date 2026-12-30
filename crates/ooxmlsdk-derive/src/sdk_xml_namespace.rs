@@ -1,5 +1,49 @@
 use super::*;
 
+// Known declarations are emitted verbatim. Only dynamic bindings need
+// escaping or multiple writes at runtime.
+pub(crate) fn declaration(prefix: &str, uri: &str) -> LitByteStr {
+  let mut attr = String::new();
+  push_declaration(&mut attr, prefix, uri);
+  LitByteStr::new(attr.as_bytes(), Span::call_site())
+}
+
+pub(crate) fn extra_declarations(prefixes: &[impl AsRef<str>]) -> syn::Result<String> {
+  let mut attrs = String::new();
+  for prefix in prefixes {
+    let prefix = prefix.as_ref();
+    let Some(ns) = namespaces::by_prefix(prefix) else {
+      return Err(syn::Error::new(
+        Span::call_site(),
+        format!("unknown extra_xmlns prefix {prefix}"),
+      ));
+    };
+    push_declaration(&mut attrs, prefix, ns.uri);
+  }
+  Ok(attrs)
+}
+
+fn push_declaration(attr: &mut String, prefix: &str, uri: &str) {
+  attr.push_str(" xmlns");
+  if !prefix.is_empty() {
+    attr.push(':');
+    attr.push_str(prefix);
+  }
+  attr.push_str("=\"");
+  for c in uri.chars() {
+    match c {
+      '&' => attr.push_str("&amp;"),
+      '<' => attr.push_str("&lt;"),
+      '"' => attr.push_str("&quot;"),
+      '\t' => attr.push_str("&#9;"),
+      '\n' => attr.push_str("&#10;"),
+      '\r' => attr.push_str("&#13;"),
+      _ => attr.push(c),
+    }
+  }
+  attr.push('"');
+}
+
 pub(crate) fn expand_sdk_xml_namespace(
   input: &DeriveInput,
 ) -> syn::Result<proc_macro2::TokenStream> {
@@ -13,6 +57,7 @@ pub(crate) fn expand_sdk_xml_namespace(
 
   let mut prefixes = Vec::with_capacity(variants.len());
   let mut from_prefix_bytes_arms = Vec::with_capacity(variants.len());
+  let mut declarations = Vec::with_capacity(variants.len());
   let mut uris = Vec::with_capacity(variants.len());
   let mut from_uri_bytes_arms = Vec::with_capacity(variants.len());
   let mut compatible_uri_arms = Vec::new();
@@ -41,6 +86,11 @@ pub(crate) fn expand_sdk_xml_namespace(
       .map(|alias| LitByteStr::new(alias.as_bytes(), Span::call_site()))
       .collect::<Vec<_>>();
 
+    let attr = declaration(&prefix, &uri);
+    declarations.push(quote! {
+      #(#cfg_attrs)*
+      #attr,
+    });
     prefixes.push(quote! {
       #(#cfg_attrs)*
       #prefix_lit,
@@ -103,6 +153,11 @@ pub(crate) fn expand_sdk_xml_namespace(
     ];
 
     impl #ident {
+      pub(crate) const fn declaration_bytes(self) -> &'static [u8] {
+        static DECLARATIONS: &[&[u8]] = &[ #( #declarations )* ];
+        DECLARATIONS[self as usize]
+      }
+
       pub const fn prefix_bytes(self) -> &'static [u8] {
         #prefixes_ident[self as usize].as_bytes()
       }

@@ -1,0 +1,9 @@
+{
+  "cp:CT_CoreProperties/cp:coreProperties": [
+    "CoreFilePropertiesPart"
+  ],
+  "w:CT_Styles/w:styles": [
+    "StyleDefinitionsPart",
+    "StylesWithEffectsPart"
+  ]
+}

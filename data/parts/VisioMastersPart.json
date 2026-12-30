@@ -2,7 +2,7 @@
   "Root": "visio:Masters_Type",
   "Name": "VisioMastersPart",
   "Base": "OpenXmlPart",
-  "ContentType": "application/vnd.ms-visio.masters+xml",
+  "ContentType": "application/vnd.ms-visio.masters\u002Bxml",
   "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/masters",
   "Target": "masters",
   "RootElement": "Masters",

@@ -1,0 +1,11 @@
+{
+  "Name": "VisioSolutionPart",
+  "Base": "OpenXmlPart",
+  "ContentType": "application/vnd.ms-visio.solution\u002Bxml",
+  "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/solution",
+  "Target": "solution",
+  "Extension": ".xml",
+  "Paths": {
+    "General": "."
+  }
+}

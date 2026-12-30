@@ -3,8 +3,8 @@ use ooxmlsdk::schemas::{
   schemas_openxmlformats_org_presentationml_2006_main as p,
 };
 
-use super::color::Color;
 use super::fill::FillProperties;
+use crate::common::drawingml_color::Color;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EffectProperties {
@@ -391,10 +391,7 @@ impl EffectPresetShadowProperties {
       preset: source.preset,
       distance_emu: source.distance.map(|value| value.to_emu()),
       direction: source.direction,
-      color: source
-        .preset_shadow_choice
-        .as_ref()
-        .and_then(Color::from_preset_shadow_choice),
+      color: source.preset_shadow_choice.as_ref().map(Color::from),
     }
   }
 }
@@ -423,10 +420,7 @@ impl EffectShadowProperties {
       vertical_skew: None,
       alignment: None,
       rotate_with_shape: None,
-      color: source
-        .inner_shadow_choice
-        .as_ref()
-        .and_then(Color::from_inner_shadow_choice),
+      color: source.inner_shadow_choice.as_ref().map(Color::from),
     }
   }
 
@@ -445,10 +439,7 @@ impl EffectShadowProperties {
       vertical_skew: source.vertical_skew,
       alignment: source.alignment,
       rotate_with_shape: source.rotate_with_shape.map(|value| value.as_bool()),
-      color: source
-        .outer_shadow_choice
-        .as_ref()
-        .and_then(Color::from_outer_shadow_choice),
+      color: source.outer_shadow_choice.as_ref().map(Color::from),
     }
   }
 }
@@ -461,10 +452,7 @@ impl EffectGlowProperties {
   fn from_dml(source: &a::Glow) -> Self {
     Self {
       radius_emu: source.radius.map(|value| value.to_emu()),
-      color: source
-        .glow_choice
-        .as_ref()
-        .and_then(Color::from_glow_choice),
+      color: source.glow_choice.as_ref().map(Color::from),
     }
   }
 }

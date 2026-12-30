@@ -1,0 +1,46 @@
+{
+  "Xmlns": [
+    "a:CT_Blip/we:snapshot"
+  ],
+  "Types": [
+    {
+      "Name": "we:CT_OsfWebExtension/we:webextension",
+      "Attributes": [
+        {
+          "QName": ":id",
+          "Required": false
+        }
+      ],
+      "AddAttributes": [
+        {
+          "QName": "r:id",
+          "PropertyName": "RelationshipId",
+          "Type": "StringValue",
+          "Version": "Office2013",
+          "PropertyComments": "Relationship to the WebExtensionPart when embedded in DrawingML graphic data."
+        }
+      ],
+      "Children": [
+        {
+          "Name": "we:CT_OsfWebExtensionReference/we:reference",
+          "Optional": true
+        },
+        {
+          "Name": "we:CT_OsfWebExtensionPropertyBag/we:properties",
+          "Optional": true
+        },
+        {
+          "Name": "we:CT_OsfWebExtensionBindingList/we:bindings",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "we:CT_WebExtensionPartRef/we:webextensionref",
+      "ExtraXmlns": [
+        "we",
+        "r"
+      ]
+    }
+  ]
+}

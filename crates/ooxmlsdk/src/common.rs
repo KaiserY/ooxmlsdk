@@ -35,21 +35,22 @@ pub(crate) use xml::parse_root_part;
 pub use xml::resolve_relationship_target_path;
 pub use xml::resolve_zip_file_path;
 pub(crate) use xml::{
-  Attribute, AttributeQNameTarget, PayloadEvent, ReadContext, StartTag, TableReadFrame,
-  TableWriteFrame, XmlReader, alternate_content_contains_element, append_de_text_field,
-  parse_bytes_list_attr, parse_decimal_number_or_percent_attr, parse_list_attr, parse_list_value,
+  Attribute, PayloadEvent, ReadContext, StartTag, TableReadFrame, TableWriteFrame, XmlReader,
+  alternate_content_contains_element, append_de_text_field, parse_bytes_list_attr,
+  parse_decimal_number_or_percent_attr, parse_list_attr, parse_list_value,
   parse_measurement_or_percent_attr, parse_signed_twips_measure_attr, parse_text_child_value,
   parse_twips_measure_attr, parse_value, parse_xml_namespace_uri, read_enum_text_child_value,
   read_f32_text_child_value, read_f64_text_child_value, read_i8_text_child_value,
   read_i16_text_child_value, read_i32_text_child_value, read_i64_text_child_value,
   read_text_child_value, read_u8_text_child_value, read_u16_text_child_value,
-  read_u32_text_child_value, read_u64_text_child_value, write_coordinate_value,
-  write_coordinate32_value, write_decimal_number_or_percent_value,
-  write_drawingml_percentage_value, write_escaped_content_str, write_escaped_str,
-  write_hps_measure_value, write_list_content_str_value, write_list_str_value,
+  read_u32_text_child_value, read_u64_text_child_value, write_bounded_attr, write_cell_attr,
+  write_cell_text, write_coordinate_value, write_coordinate32_value,
+  write_decimal_number_or_percent_value, write_drawingml_percentage_value,
+  write_escaped_content_str, write_escaped_str, write_hex_attr, write_hps_measure_value,
+  write_hyphenation_zone_value, write_list_content_str_value, write_list_str_value,
   write_list_value_with, write_measurement_or_percent_value, write_signed_hps_measure_value,
   write_signed_twips_measure_value, write_text_bullet_size_value, write_text_point_value,
-  write_twips_measure_value, write_xmlns_attr, xml_local_name,
+  write_twips_measure_value, write_xmlns_attrs, xml_local_name,
 };
 #[cfg(feature = "parts")]
 pub(crate) use xml::{part_xml_bytes, root_element_matches_namespace_local};
@@ -135,29 +136,61 @@ pub enum XmlNamespace {
   Raw(Box<[u8]>),
 }
 
+/// Collect declarations on one element before resolving MCE prefix lists.
 pub(crate) struct XmlNamespaceState {
+  pub(crate) declarations: Vec<XmlNamespace>,
+  root: bool,
   primary_canonical_dedup: Option<crate::namespaces::XmlKnownNamespace>,
   has_additional_canonical_dedup: bool,
 }
 
 impl XmlNamespaceState {
   #[inline]
-  pub(crate) fn new() -> Self {
+  pub(crate) fn new(context: &mut ReadContext, start: &StartTag<'_>) -> Self {
+    let root = context.take_root_namespaces_pending();
+    let mut declarations = Vec::new();
+    if root {
+      // This is only a lower estimate. Keep normal Vec growth for small
+      // roots, which can also gain declarations when aliases are resolved.
+      declarations.reserve((start.attributes_raw().len() / 64).min(64));
+    }
     Self {
+      declarations,
+      root,
       primary_canonical_dedup: None,
       has_additional_canonical_dedup: false,
     }
   }
 
+  pub(crate) fn push(
+    &mut self,
+    context: &mut ReadContext,
+    attr: &Attribute<'_>,
+    prefix: &[u8],
+  ) -> Result<(), SdkError> {
+    let (uri, known, canonical) = parse_xml_namespace_uri(attr, prefix)?;
+    // Ordinary OOXML prefixes need no alias lookup. Only a preceding
+    // noncanonical declaration can have synthesized this binding.
+    if let Some(known) = known
+      && canonical
+    {
+      if !self.contains_canonical(known) {
+        self.declarations.push(XmlNamespace::Known(known));
+      }
+    } else {
+      self.push_alias(prefix, &uri, known);
+      if self.root {
+        context.declare_namespace_alias(prefix, &uri);
+      }
+    }
+    Ok(())
+  }
+
   #[inline(always)]
-  fn contains_canonical(
-    &self,
-    declarations: &[XmlNamespace],
-    namespace: crate::namespaces::XmlKnownNamespace,
-  ) -> bool {
+  fn contains_canonical(&self, namespace: crate::namespaces::XmlKnownNamespace) -> bool {
     self.primary_canonical_dedup == Some(namespace)
       || (self.has_additional_canonical_dedup
-        && Self::contains_additional_canonical(declarations, namespace))
+        && Self::contains_additional_canonical(&self.declarations, namespace))
   }
 
   #[cold]
@@ -178,6 +211,70 @@ impl XmlNamespaceState {
     } else if self.primary_canonical_dedup != Some(namespace) {
       self.has_additional_canonical_dedup = true;
     }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn push_alias(
+    &mut self,
+    prefix: &[u8],
+    uri: &[u8],
+    known: Option<crate::namespaces::XmlKnownNamespace>,
+  ) {
+    let Some(known) = known else {
+      self.push_raw(prefix, uri);
+      return;
+    };
+
+    // A statically known lexical alias can share both the URI and schema
+    // identity of the generated namespace while using a different prefix
+    // (for example `ve` for `mc`).  Keep preview namespaces whose URI differs,
+    // but use the generated schema namespace as the writable declaration when
+    // the URI is identical.
+    let schema_namespace = known.schema_namespace();
+    let writable = if schema_namespace.uri_bytes() == known.uri_bytes() {
+      schema_namespace
+    } else {
+      known
+    };
+    let canonical_prefix = writable.prefix_bytes();
+    let mut has_known = false;
+    let mut has_canonical_prefix = false;
+    for declaration in &self.declarations {
+      match declaration {
+        XmlNamespace::Known(existing) => {
+          has_known |= *existing == writable;
+          has_canonical_prefix |= existing.prefix_bytes() == canonical_prefix;
+        }
+        XmlNamespace::Raw(raw) => {
+          has_canonical_prefix |= split_raw_namespace(raw).0 == canonical_prefix;
+        }
+      }
+    }
+    if !has_known {
+      if has_canonical_prefix {
+        self
+          .declarations
+          .retain(|declaration| declaration.parts().0 != canonical_prefix);
+      }
+      self.declarations.push(XmlNamespace::Known(writable));
+    }
+    self.insert_canonical(writable);
+
+    if prefix != canonical_prefix {
+      self.push_raw(prefix, uri);
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn push_raw(&mut self, prefix: &[u8], uri: &[u8]) {
+    if crate::namespaces::XmlKnownNamespace::from_prefix_bytes(prefix)
+      .is_some_and(|namespace| self.contains_canonical(namespace))
+    {
+      return;
+    }
+    self.declarations.push(XmlNamespace::raw(prefix, uri));
   }
 }
 
@@ -203,138 +300,6 @@ impl XmlNamespace {
     raw.push(0);
     raw.extend_from_slice(uri);
     Self::Raw(raw.into_boxed_slice())
-  }
-
-  /// Records a namespace declaration in its statically known form when
-  /// possible. The canonical declaration makes generated QNames writable
-  /// without schema-specific prefix repair. A non-canonical source alias is
-  /// retained as a raw declaration because MCE QName lists and raw XML can
-  /// still refer to that lexical prefix.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn push_normalized(
-    declarations: &mut Vec<Self>,
-    prefix: impl AsRef<[u8]>,
-    uri: impl AsRef<[u8]>,
-  ) {
-    let prefix = prefix.as_ref();
-    let uri = uri.as_ref();
-    let known = crate::namespaces::XmlKnownNamespace::from_compatible_uri_bytes(uri);
-    let canonical = known.is_some_and(|namespace| {
-      namespace.schema_namespace() == namespace && namespace.prefix_bytes() == prefix
-    });
-    let mut state = XmlNamespaceState::new();
-    for declaration in declarations.iter() {
-      if let Self::Known(namespace) = declaration {
-        state.insert_canonical(*namespace);
-      }
-    }
-    Self::push_normalized_resolved(declarations, &mut state, prefix, uri, known, canonical);
-  }
-
-  #[inline(never)]
-  pub(crate) fn push_normalized_resolved(
-    declarations: &mut Vec<Self>,
-    state: &mut XmlNamespaceState,
-    prefix: &[u8],
-    uri: &[u8],
-    known: Option<crate::namespaces::XmlKnownNamespace>,
-    canonical: bool,
-  ) {
-    Self::push_normalized_root_resolved(declarations, state, prefix, uri, known, canonical);
-  }
-
-  #[inline(always)]
-  fn push_normalized_root_resolved(
-    declarations: &mut Vec<Self>,
-    state: &mut XmlNamespaceState,
-    prefix: &[u8],
-    uri: &[u8],
-    known: Option<crate::namespaces::XmlKnownNamespace>,
-    canonical: bool,
-  ) {
-    // The generated namespace table guarantees that an ordinary known variant
-    // owns this lexical prefix. XML already rejects duplicate attributes, so
-    // the common path only needs to retain the enum value. Preview and alias
-    // variants continue through the normalization path below.
-    if let Some(known) = known
-      && canonical
-    {
-      if !state.contains_canonical(declarations, known) {
-        declarations.push(Self::Known(known));
-      }
-      return;
-    }
-
-    Self::push_normalized_resolved_slow(declarations, state, prefix, uri, known);
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn push_normalized_resolved_slow(
-    declarations: &mut Vec<Self>,
-    state: &mut XmlNamespaceState,
-    prefix: &[u8],
-    uri: &[u8],
-    known: Option<crate::namespaces::XmlKnownNamespace>,
-  ) {
-    let Some(known) = known else {
-      Self::push_raw_resolved(declarations, state, prefix, uri);
-      return;
-    };
-
-    // A statically known lexical alias can share both the URI and schema
-    // identity of the generated namespace while using a different prefix
-    // (for example `ve` for `mc`).  Keep preview namespaces whose URI differs,
-    // but use the generated schema namespace as the writable declaration when
-    // the URI is identical.
-    let schema_namespace = known.schema_namespace();
-    let writable = if schema_namespace.uri_bytes() == known.uri_bytes() {
-      schema_namespace
-    } else {
-      known
-    };
-    let canonical_prefix = writable.prefix_bytes();
-    let mut has_known = false;
-    let mut has_canonical_prefix = false;
-    for declaration in declarations.iter() {
-      match declaration {
-        Self::Known(existing) => {
-          has_known |= *existing == writable;
-          has_canonical_prefix |= existing.prefix_bytes() == canonical_prefix;
-        }
-        Self::Raw(raw) => {
-          has_canonical_prefix |= split_raw_namespace(raw).0 == canonical_prefix;
-        }
-      }
-    }
-    if !has_known {
-      if has_canonical_prefix {
-        declarations.retain(|declaration| declaration.parts().0 != canonical_prefix);
-      }
-      declarations.push(Self::Known(writable));
-    }
-    state.insert_canonical(writable);
-
-    if prefix != canonical_prefix {
-      Self::push_raw_resolved(declarations, state, prefix, uri);
-    }
-  }
-
-  #[cold]
-  #[inline(never)]
-  fn push_raw_resolved(
-    declarations: &mut Vec<Self>,
-    state: &mut XmlNamespaceState,
-    prefix: &[u8],
-    uri: &[u8],
-  ) {
-    if crate::namespaces::XmlKnownNamespace::from_prefix_bytes(prefix)
-      .is_some_and(|namespace| state.contains_canonical(declarations, namespace))
-    {
-      return;
-    }
-    declarations.push(Self::raw(prefix, uri));
   }
 
   #[inline]
@@ -697,14 +662,14 @@ mod tests {
   fn normalized_namespace_duplicate_preserves_first_known_position() {
     const CP: &[u8] = b"http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
     const DC: &[u8] = b"http://purl.org/dc/elements/1.1/";
-    let mut declarations = Vec::new();
-
-    XmlNamespace::push_normalized(&mut declarations, b"cp", CP);
-    XmlNamespace::push_normalized(&mut declarations, b"dc", DC);
-    XmlNamespace::push_normalized(&mut declarations, b"", CP);
-
+    let xml = br#"<cp:coreProperties
+      xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+      xmlns:dc="http://purl.org/dc/elements/1.1/"
+      xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"/>"#;
+    let root = crate::schemas::opc_core_properties::CoreProperties::from_bytes(xml).unwrap();
     assert_eq!(
-      declarations
+      root
+        .xmlns
         .iter()
         .map(XmlNamespace::parts)
         .collect::<Vec<_>>(),
@@ -782,16 +747,9 @@ mod tests {
     let xml = br#"<root xmlns:n="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><n:p n:rsidR="0001"/><n:p xmlns:n="urn:not-word" n:rsidR="0002"/><sheet d3p1:id="rId1" xmlns:d3p1="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></root>"#;
     let mut reader = XmlReader::from_bytes(xml).unwrap();
     let mut context = ReadContext::default();
-    const W_TARGETS: &[AttributeQNameTarget] = &[AttributeQNameTarget::new(
-      b"rsidR",
-      crate::namespaces::XmlKnownNamespace::W,
-      b"w:rsidR",
-    )];
-    const R_TARGETS: &[AttributeQNameTarget] = &[AttributeQNameTarget::new(
-      b"id",
-      crate::namespaces::XmlKnownNamespace::R,
-      b"r:id",
-    )];
+    use crate::namespaces::XmlKnownNamespace;
+    let word = &[(XmlKnownNamespace::W, b"w:rsidR".as_slice())];
+    let rel = &[(XmlKnownNamespace::R, b"r:id".as_slice())];
 
     let PayloadEvent::Start(root, false) = reader.next().unwrap() else {
       panic!("expected root");
@@ -803,8 +761,8 @@ mod tests {
     };
     assert!(context.attribute_qname_has_namespace(b"n:rsidR", W));
     assert_eq!(
-      context.resolve_attribute_key(&first, b"n:rsidR", W_TARGETS),
-      b"w:rsidR"
+      context.resolve_attribute_key(&first, b"n:rsidR", word),
+      Some(b"w:rsidR".as_slice())
     );
 
     let shadowed = reader.next().unwrap();
@@ -813,8 +771,8 @@ mod tests {
     };
     assert!(context.attribute_qname_has_namespace(b"n:rsidR", W));
     assert_eq!(
-      context.resolve_attribute_key(&shadowed, b"n:rsidR", W_TARGETS),
-      b""
+      context.resolve_attribute_key(&shadowed, b"n:rsidR", word),
+      None
     );
 
     let local = reader.next().unwrap();
@@ -822,8 +780,8 @@ mod tests {
       panic!("expected locally declared relationship attribute");
     };
     assert_eq!(
-      context.resolve_attribute_key(&local, b"d3p1:id", R_TARGETS),
-      b"r:id"
+      context.resolve_attribute_key(&local, b"d3p1:id", rel),
+      Some(b"r:id".as_slice())
     );
   }
 

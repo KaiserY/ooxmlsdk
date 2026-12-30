@@ -1192,13 +1192,13 @@ impl RelationshipSet {
     }
   }
 
-  pub(crate) fn to_bytes_cow(&self) -> Result<Cow<'_, [u8]>, SdkError> {
+  pub(crate) fn bytes_in<'a>(&'a self, xml: &'a mut Vec<u8>) -> Result<&'a [u8], SdkError> {
     if let Some(bytes) = &self.raw_bytes {
-      return Ok(Cow::Borrowed(bytes));
+      return Ok(bytes);
     }
-    let mut bytes = Vec::with_capacity(32);
-    crate::sdk::SdkType::write_to(&self.to_relationships(), &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    xml.clear();
+    crate::sdk::SdkType::write_to(&self.to_relationships(), xml)?;
+    Ok(xml)
   }
 
   fn from_relationships(
@@ -1631,14 +1631,10 @@ impl SdkPackageStorage {
     writer.write_all(b"\"")?;
     writer.write_all(b">\n")?;
 
+    let mut relationships = Vec::new();
     if !self.package_relationships.is_empty() {
-      let bytes = self.package_relationships.to_bytes_cow()?;
-      write_flat_opc_xml_part(
-        writer,
-        "_rels/.rels",
-        RELATIONSHIP_CONTENT_TYPE,
-        bytes.as_ref(),
-      )?;
+      let bytes = self.package_relationships.bytes_in(&mut relationships)?;
+      write_flat_opc_xml_part(writer, "_rels/.rels", RELATIONSHIP_CONTENT_TYPE, bytes)?;
     }
 
     let alt_chunk_part_ids = self.alt_chunk_part_ids();
@@ -1656,14 +1652,9 @@ impl SdkPackageStorage {
       }
 
       if !part.relationships().is_empty() {
-        let bytes = part.relationships().to_bytes_cow()?;
+        let bytes = part.relationships().bytes_in(&mut relationships)?;
         let rels_name = part_relationships_path(part.path());
-        write_flat_opc_xml_part(
-          writer,
-          &rels_name,
-          RELATIONSHIP_CONTENT_TYPE,
-          bytes.as_ref(),
-        )?;
+        write_flat_opc_xml_part(writer, &rels_name, RELATIONSHIP_CONTENT_TYPE, bytes)?;
       }
     }
 
@@ -3199,6 +3190,11 @@ fn part_path_stem_and_extension(path: &str) -> (&str, &str) {
 }
 
 fn is_numbered_part_content_type(content_type: &str) -> bool {
+  use crate::parts::{
+    visio_master_part::VisioMasterPart, visio_page_part::VisioPagePart,
+    visio_solution_part::VisioSolutionPart,
+  };
+  use crate::sdk::SdkPartDescriptor;
   matches!(
     content_type,
     "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
@@ -3237,8 +3233,9 @@ fn is_numbered_part_content_type(content_type: &str) -> bool {
       | "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings"
       | "application/vnd.openxmlformats-officedocument.wordprocessingml.printerSettings"
       | "application/vnd.openxmlformats-officedocument.presentationml.printerSettings"
-      | "application/vnd.ms-visio.master+xml"
-      | "application/vnd.ms-visio.page+xml"
+      | VisioMasterPart::CONTENT_TYPE
+      | VisioPagePart::CONTENT_TYPE
+      | VisioSolutionPart::CONTENT_TYPE
   )
 }
 
@@ -3732,6 +3729,24 @@ mod tests {
   };
 
   const LAZY_PAYLOAD_LEN: usize = 1024 * 1024;
+
+  #[test]
+  fn shared_save_buffer_is_reset_only_for_rewritten_relationships() {
+    let original = RelationshipSet {
+      raw_bytes: Some(Box::from(b"<Relationships/>".as_slice())),
+      ..Default::default()
+    };
+    let mut xml = b"previous entry".to_vec();
+    let bytes = original.bytes_in(&mut xml).unwrap();
+    assert!(std::ptr::eq(bytes, original.raw_bytes.as_deref().unwrap()));
+    assert_eq!(xml, b"previous entry");
+
+    let edited = RelationshipSet::default();
+    let expected = crate::sdk::SdkType::to_xml(&edited.to_relationships()).unwrap();
+    for _ in 0..2 {
+      assert_eq!(edited.bytes_in(&mut xml).unwrap(), expected.as_bytes());
+    }
+  }
 
   #[test]
   fn new_relationships_use_relative_paths_between_whole_directories() {

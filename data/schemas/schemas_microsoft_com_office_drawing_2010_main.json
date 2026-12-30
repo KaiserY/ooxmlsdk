@@ -40,7 +40,8 @@
           "Version": "Office2010",
           "PropertyComments": "spid"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a14:CT_IsGvmlCanvas/a14:isCanvas",
@@ -167,7 +168,8 @@
           "Version": "Office2010",
           "PropertyComments": "val"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_FillProperties/a14:hiddenFill",
@@ -236,7 +238,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_LineProperties/a14:hiddenLine",
@@ -465,7 +468,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_EffectProperties/a14:hiddenEffects",
@@ -506,7 +510,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_Scene3D/a14:hiddenScene3d",
@@ -757,7 +762,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a14:CT_UseLocalDpi/a14:useLocalDpi",
@@ -774,7 +780,8 @@
           "Version": "Office2010",
           "PropertyComments": "val"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a14:CT_TextMath/a14:m",
@@ -782,7 +789,27 @@
       "Summary": "Defines the TextMath Class.",
       "BaseClass": "OpenXmlLeafElement",
       "IsLeafElement": true,
-      "Version": "Office2010"
+      "Version": "Office2010",
+      "HasXmlnsFields": true,
+      "ExtraXmlns": [
+        "a14"
+      ],
+      "Binding": {
+        "NewChoice": [
+          {
+            "Name": "m:CT_OMathPara/m:oMathPara",
+            "QName": "m:oMathPara"
+          },
+          {
+            "Name": "m:CT_OMath/m:oMath",
+            "QName": "m:oMath"
+          },
+          {
+            "Name": "m:CT_R/m:r",
+            "QName": "m:r"
+          }
+        ]
+      }
     },
     {
       "Name": "a:CT_OfficeArtExtensionList/a14:extLst",

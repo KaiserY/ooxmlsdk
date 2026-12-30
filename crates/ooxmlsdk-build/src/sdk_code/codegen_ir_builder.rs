@@ -1,4 +1,8 @@
 use crate::Result;
+use crate::model::types::{
+  Schema, SchemaType, SchemaTypeApiKind, SchemaTypeAttribute, SchemaTypeAttributeValidator,
+  SchemaTypeChild, SchemaTypeChildKind, SchemaTypeCompositeKind, SchemaTypeKind,
+};
 use crate::sdk_code::codegen_ir::{
   Cardinality, ContentModelDecl, ElementKind, EnumDecl, EnumValueType, EnumVariantDecl, FieldDecl,
   FieldWireDecl, MemberDecl, NumberSignKind, SchemaModuleDecl, StringFormatKind, SystemSupportDecl,
@@ -18,16 +22,11 @@ use crate::sdk_code::schemas::{
   schema_attr_field_rust_name, schema_child_field_rust_name_with_context,
   schema_child_override_field_rust_name, schema_choice_variant_conflict_name,
   schema_choice_variant_name_from_field_name, schema_choice_variant_name_from_qname,
-  schema_choice_variant_qname_prefix, schema_composite_any_variant_name,
-  schema_composite_child_variant_name, schema_empty_text_child_field_name,
-  schema_mixed_choice_leaf_field_rust_name, schema_qname_element_name,
-  schema_recursive_choice_display_name, schema_recursive_choice_variant_name,
+  schema_choice_variant_qname_prefix, schema_mixed_choice_leaf_field_rust_name,
+  schema_qname_element_name, schema_recursive_choice_display_name,
+  schema_recursive_choice_variant_name, sequence_leaves,
 };
-use crate::sdk_code::versioning::effective_version;
-use crate::sdk_data::sdk_data_model::{
-  Schema, SchemaType, SchemaTypeApiKind, SchemaTypeAttribute, SchemaTypeAttributeValidator,
-  SchemaTypeChild, SchemaTypeChildKind, SchemaTypeCompositeKind,
-};
+use crate::sdk_code::versioning::{common_choice_version, effective_version};
 use crate::simple_type::simple_type_mapping;
 use heck::ToUpperCamelCase;
 
@@ -98,13 +97,14 @@ pub fn build_codegen_ir(schema: &Schema, context: &CodegenContext<'_>) -> Result
     types.extend(extra_types);
   }
 
-  dedupe_helper_struct_types(&mut types)?;
+  dedupe_helper_struct_types(&mut types);
   inline_safe_choice_payloads(&mut types);
 
   Ok(SchemaModuleDecl {
     module_name: schema.module_name.clone(),
     target_namespace: schema.target_namespace.clone(),
     prefix: schema.prefix.clone(),
+    default_namespace: context.uses_default_namespace(&schema.prefix),
     typed_namespace: schema.typed_namespace.clone(),
     enums: schema
       .enums
@@ -660,8 +660,8 @@ fn track_member_variant_name_and_child_qnames(
   }
 }
 
-fn dedupe_helper_struct_types(types: &mut Vec<TypeDecl>) -> Result<()> {
-  let mut canonical_by_signature = std::collections::HashMap::<String, String>::new();
+fn dedupe_helper_struct_types(types: &mut Vec<TypeDecl>) {
+  let mut canonical_by_signature = std::collections::HashMap::<TypeDecl, String>::new();
   let mut replacement_by_name = std::collections::HashMap::<String, String>::new();
   let mut deduped = Vec::with_capacity(types.len());
 
@@ -674,20 +674,19 @@ fn dedupe_helper_struct_types(types: &mut Vec<TypeDecl>) -> Result<()> {
     let mut signature = type_decl.clone();
     signature.rust_name.clear();
     signature.docs.clear();
-    let signature_key = serde_json::to_string(&signature)?;
 
-    if let Some(existing_name) = canonical_by_signature.get(&signature_key) {
+    if let Some(existing_name) = canonical_by_signature.get(&signature) {
       replacement_by_name.insert(type_decl.rust_name, existing_name.clone());
       continue;
     }
 
-    canonical_by_signature.insert(signature_key, type_decl.rust_name.clone());
+    canonical_by_signature.insert(signature, type_decl.rust_name.clone());
     deduped.push(type_decl);
   }
 
   if replacement_by_name.is_empty() {
     *types = deduped;
-    return Ok(());
+    return;
   }
 
   for type_decl in &mut deduped {
@@ -708,7 +707,6 @@ fn dedupe_helper_struct_types(types: &mut Vec<TypeDecl>) -> Result<()> {
   }
 
   *types = deduped;
-  Ok(())
 }
 
 fn replace_type_ref_decl(
@@ -733,7 +731,12 @@ fn build_type_decl(
     .map(|attr| build_attr_member_decl(attr, schema, context))
     .collect::<Result<Vec<_>>>()?;
   let mut source_content_model = build_content_model_decl(schema_type);
-  let extra_types = if should_build_recursive_one_sequence_choices(schema_type) {
+  let extra_types = if let Some(source) =
+    build_choice_with_shared_tail(schema_type, schema, context, &mut members)?
+  {
+    source_content_model = Some(ContentModelDecl::SequenceDirectChildren);
+    vec![source]
+  } else if should_build_recursive_one_sequence_choices(schema_type) {
     source_content_model = Some(ContentModelDecl::OneSequenceStructured);
     build_recursive_one_sequence_choice_members(schema_type, schema, context, &mut members)
       .map_err(|err| format!("recursive one-sequence choices: {err}"))?
@@ -800,11 +803,11 @@ fn build_type_decl(
         None
       } else {
         Some(match schema_type.kind {
-          crate::sdk_data::sdk_data_model::SchemaTypeKind::LeafText => ElementKind::LeafText,
-          crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf => ElementKind::Leaf,
-          crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite => ElementKind::Composite,
-          crate::sdk_data::sdk_data_model::SchemaTypeKind::Derived => ElementKind::Derived,
-          crate::sdk_data::sdk_data_model::SchemaTypeKind::Struct => ElementKind::Composite,
+          SchemaTypeKind::LeafText => ElementKind::LeafText,
+          SchemaTypeKind::Leaf => ElementKind::Leaf,
+          SchemaTypeKind::Composite => ElementKind::Composite,
+          SchemaTypeKind::Derived => ElementKind::Derived,
+          SchemaTypeKind::Struct => ElementKind::Composite,
         })
       },
       content_model,
@@ -826,7 +829,9 @@ fn build_type_decl(
         have_mc_process_content: schema_type.have_mc_process_content,
         have_mc_must_understand: schema_type.have_mc_must_understand,
         extra_xmlns: schema_type.extra_xmlns.clone(),
+        boxed_children: Default::default(),
         alternate_content_children: Default::default(),
+        child_position: None,
       },
       estimated_size: 0,
       members,
@@ -914,7 +919,7 @@ fn build_recursive_one_sequence_choice_members(
   )?;
   let leaf_versions = collect_choice_leaf_versions(choice_child, context);
   let choice_version =
-    common_choice_version_ir(choice_child.initial_version.as_str(), &leaf_versions).to_string();
+    common_choice_version(choice_child.initial_version.as_str(), &leaf_versions).to_string();
   extra_types.push(top_choice);
 
   let mut field_name_set = std::collections::HashSet::new();
@@ -1284,7 +1289,7 @@ fn build_recursive_choice_sequence_variant_decl(
   }
 
   let sequence_variant = ResolvedOneSequenceSequenceVariant {
-    variant_name: recursive_choice_variant_name(child, child_index, context),
+    variant_name: schema_recursive_choice_variant_name(child, child_index, context),
     struct_name: name_allocator.allocate_sequence_name(),
     property_comments: format!(
       " Sequence of {}",
@@ -1329,11 +1334,10 @@ fn build_recursive_choice_nested_variant_decl(
 
   let nested_qnames = collect_choice_leaf_qnames(child);
   let nested_versions = collect_choice_leaf_versions(child, context);
-  let version =
-    common_choice_version_ir(child.initial_version.as_str(), &nested_versions).to_string();
+  let version = common_choice_version(child.initial_version.as_str(), &nested_versions).to_string();
 
   Ok(MemberDecl::Variant(VariantDecl {
-    rust_name: recursive_choice_variant_name(child, child_index, context),
+    rust_name: schema_recursive_choice_variant_name(child, child_index, context),
     docs: build_recursive_choice_docs(child),
     version,
     wire: VariantWireDecl::Child {
@@ -1491,22 +1495,10 @@ fn build_recursive_choice_docs(choice_child: &SchemaTypeChild) -> String {
       .children
       .iter()
       .enumerate()
-      .map(|(index, child)| recursive_choice_display_name(child, index))
+      .map(|(index, child)| schema_recursive_choice_display_name(child, index))
       .collect::<Vec<_>>()
       .join(", ")
   )
-}
-
-fn recursive_choice_display_name(child: &SchemaTypeChild, child_index: usize) -> String {
-  schema_recursive_choice_display_name(child, child_index)
-}
-
-fn recursive_choice_variant_name(
-  child: &SchemaTypeChild,
-  child_index: usize,
-  context: &CodegenContext<'_>,
-) -> String {
-  schema_recursive_choice_variant_name(child, child_index, context)
 }
 
 struct RecursiveChoiceNameAllocator {
@@ -1618,7 +1610,6 @@ fn build_attr_member_decl(
     version: attr.version.clone(),
     wire: FieldWireDecl::Attribute {
       qname: attr.q_name.clone(),
-      bit: attr.bit,
       list: matches!(attr_type_kind, AttrTypeKind::List),
       read_aliases: attr.read_aliases.clone(),
       empty_as_none: attr.empty_as_none,
@@ -1679,10 +1670,7 @@ fn build_list_type_ref_from_inner_type(
   schema: &Schema,
   context: &CodegenContext<'_>,
 ) -> Result<TypeRefDecl> {
-  if let Some(schema_enum) = context.enum_by_type(inner_type) {
-    let enum_module = context
-      .enum_module_by_type(inner_type)
-      .ok_or_else(|| format!("{inner_type:?}"))?;
+  if let Some((enum_module, schema_enum)) = context.enum_by_type(inner_type) {
     let inner_rust_type = if enum_module == schema.module_name {
       schema_enum.name.to_upper_camel_case()
     } else {
@@ -1776,16 +1764,17 @@ fn build_xml_content_type_ref(
     }));
   }
 
-  if schema_type.kind == crate::sdk_data::sdk_data_model::SchemaTypeKind::LeafText {
+  if schema_type.kind == SchemaTypeKind::LeafText {
     // continue below
-  } else if schema_type.kind == crate::sdk_data::sdk_data_model::SchemaTypeKind::Derived {
-    let Some(base_type) =
-      context.type_by_class_name(schema_base_rust_name(schema_type.base_class.as_str()))
-    else {
+  } else if schema_type.kind == SchemaTypeKind::Derived {
+    let (module, class_name) = explicit_schema_base_class(&schema_type.base_class)
+      .map(|(path, name)| (path.trim_start_matches("crate::schemas::"), name))
+      .unwrap_or((&schema.module_name, &schema_type.base_class));
+    let Some(base_type) = context.type_by_class_name(module, class_name) else {
       return Ok(None);
     };
     if base_type.text_value_type.is_empty()
-      && base_type.kind != crate::sdk_data::sdk_data_model::SchemaTypeKind::LeafText
+      && base_type.kind != SchemaTypeKind::LeafText
       && base_type.api_kind != SchemaTypeApiKind::LeafTextWrapper
     {
       return Ok(None);
@@ -1800,11 +1789,7 @@ fn build_xml_content_type_ref(
 
   let first_name = &schema_type.name[..schema_type.name.find('/').unwrap()];
 
-  if let Some(schema_enum) = context.enum_by_type(first_name) {
-    let enum_module = context
-      .enum_module_by_type(first_name)
-      .ok_or_else(|| format!("{first_name:?}"))?;
-
+  if let Some((enum_module, schema_enum)) = context.enum_by_type(first_name) {
     return Ok(Some(TypeRefDecl {
       rust_type: schema_enum.name.to_upper_camel_case(),
       module_path: if enum_module == schema.module_name {
@@ -1853,7 +1838,7 @@ fn build_simple_type_ref_from_name(name: &str) -> Option<TypeRefDecl> {
 
 fn build_child_type_ref_from_name(
   child_name: &str,
-  child_kind: crate::sdk_data::sdk_data_model::SchemaTypeChildKind,
+  child_kind: SchemaTypeChildKind,
   schema: &Schema,
   context: &CodegenContext<'_>,
 ) -> Result<TypeRefDecl> {
@@ -1868,10 +1853,10 @@ fn build_child_type_ref_from_name(
 
 fn effective_child_kind_from_name(
   child_name: &str,
-  child_kind: crate::sdk_data::sdk_data_model::SchemaTypeChildKind,
+  child_kind: SchemaTypeChildKind,
   context: &CodegenContext<'_>,
-) -> crate::sdk_data::sdk_data_model::SchemaTypeChildKind {
-  use crate::sdk_data::sdk_data_model::{SchemaTypeApiKind, SchemaTypeChildKind};
+) -> SchemaTypeChildKind {
+  use crate::model::types::{SchemaTypeApiKind, SchemaTypeChildKind};
 
   if !matches!(
     child_kind,
@@ -1916,8 +1901,7 @@ fn build_direct_child_member_decls(
   for child in &schema_type.children {
     if !matches!(
       child.kind,
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-        | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
+      SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild
     ) {
       continue;
     }
@@ -1948,14 +1932,12 @@ fn build_direct_child_member_decls(
       },
       version,
       wire: match effective_kind {
-        crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child => FieldWireDecl::Child {
+        SchemaTypeChildKind::Child => FieldWireDecl::Child {
           qname: child.name.clone(),
         },
-        crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => {
-          FieldWireDecl::TextChild {
-            qname: child.name.clone(),
-          }
-        }
+        SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+          qname: child.name.clone(),
+        },
         _ => unreachable!(),
       },
       cardinality: if child.repeated {
@@ -1980,7 +1962,7 @@ fn build_direct_child_member_decls(
 
 #[derive(Clone, Copy)]
 struct FlattenedSingleSchemaChild<'a> {
-  child: &'a crate::sdk_data::sdk_data_model::SchemaTypeChild,
+  child: &'a SchemaTypeChild,
   optional: bool,
   repeated: bool,
 }
@@ -2013,7 +1995,7 @@ fn choice_field_cardinality(
 }
 
 fn resolve_single_nested_schema_child(
-  children: &[crate::sdk_data::sdk_data_model::SchemaTypeChild],
+  children: &[SchemaTypeChild],
   optional: bool,
   repeated: bool,
 ) -> Option<FlattenedSingleSchemaChild<'_>> {
@@ -2026,19 +2008,17 @@ fn resolve_single_nested_schema_child(
   let repeated = repeated || child.repeated;
 
   match child.kind {
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-    | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => {
+    SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild => {
       Some(FlattenedSingleSchemaChild {
         child,
         optional,
         repeated,
       })
     }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice
-    | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
+    SchemaTypeChildKind::Choice | SchemaTypeChildKind::Sequence => {
       resolve_single_nested_schema_child(&child.children, optional, repeated)
     }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => None,
+    SchemaTypeChildKind::Any => None,
   }
 }
 
@@ -2056,18 +2036,10 @@ fn build_single_nested_child_member_decl(
   let child = flattened_child.child;
   let effective_kind = effective_child_kind_from_name(child.name.as_str(), child.kind, context);
   let has_xml_content = build_xml_content_type_ref(schema_type, schema, context)?.is_some();
-  if has_xml_content
-    && matches!(
-      effective_kind,
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any
-    )
-  {
+  if has_xml_content && matches!(effective_kind, SchemaTypeChildKind::Any) {
     return Ok(None);
   }
-  if has_xml_content
-    && effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-    && child.name.is_empty()
-  {
+  if has_xml_content && effective_kind == SchemaTypeChildKind::TextChild && child.name.is_empty() {
     return Ok(None);
   }
   let child_type = context
@@ -2094,10 +2066,10 @@ fn build_single_nested_child_member_decl(
       child.initial_version.clone()
     },
     wire: match effective_kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child => FieldWireDecl::Child {
+      SchemaTypeChildKind::Child => FieldWireDecl::Child {
         qname: child.name.clone(),
       },
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+      SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
         qname: child.name.clone(),
       },
       _ => unreachable!(),
@@ -2109,12 +2081,12 @@ fn build_single_nested_child_member_decl(
 }
 
 fn build_child_type_ref(
-  child_kind: crate::sdk_data::sdk_data_model::SchemaTypeChildKind,
+  child_kind: SchemaTypeChildKind,
   child_type: &SchemaType,
   schema: &Schema,
   context: &CodegenContext<'_>,
 ) -> Result<TypeRefDecl> {
-  if child_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
+  if child_kind == SchemaTypeChildKind::TextChild
     && child_type.api_kind == SchemaTypeApiKind::LeafTextWrapper
     && child_type.text_value_type.starts_with("ListValue<")
   {
@@ -2122,22 +2094,12 @@ fn build_child_type_ref(
       .ok_or_else(|| child_type.name.clone().into());
   }
 
-  let child_prefix = context
-    .type_prefix(child_type.name.as_str())
+  let (module, _) = context
+    .element(&child_type.name)
     .ok_or_else(|| child_type.name.clone())?;
-
   Ok(TypeRefDecl {
     rust_type: child_type.class_name.to_upper_camel_case(),
-    module_path: if child_prefix == schema.prefix {
-      None
-    } else {
-      Some(format!(
-        "crate::schemas::{}",
-        context
-          .type_module(child_type.name.as_str())
-          .ok_or_else(|| child_type.name.clone())?
-      ))
-    },
+    module_path: (module != schema.module_name).then(|| format!("crate::schemas::{module}")),
   })
 }
 
@@ -2184,28 +2146,20 @@ fn build_simple_one_choice_members(
     let variant = &resolved_variants[0];
     let effective_kind = effective_child_kind_from_name(variant.name, variant.kind, context);
     let xml_content = build_xml_content_type_ref(schema_type, schema, context)?;
-    if xml_content.is_some()
-      && matches!(
-        effective_kind,
-        crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any
-      )
-    {
+    if xml_content.is_some() && matches!(effective_kind, SchemaTypeChildKind::Any) {
       // Mixed text + wildcard fallback still needs a dedicated choice container.
     } else if xml_content.is_some()
-      && effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
+      && effective_kind == SchemaTypeChildKind::TextChild
       && variant.name.is_empty()
     {
       // Text-valued single choices would collide with #[sdk(text)].
     } else {
-      let type_ref = if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any
-      {
+      let type_ref = if effective_kind == SchemaTypeChildKind::Any {
         TypeRefDecl {
           rust_type: "std::boxed::Box<[u8]>".to_string(),
           module_path: None,
         }
-      } else if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-        && variant.name.is_empty()
-      {
+      } else if effective_kind == SchemaTypeChildKind::TextChild && variant.name.is_empty() {
         TypeRefDecl {
           rust_type: "StringValue".to_string(),
           module_path: Some("crate::simple_type".to_string()),
@@ -2219,17 +2173,11 @@ fn build_simple_one_choice_members(
         docs: variant.property_comments.to_string(),
         version: effective_version(variant.version, choice_version.as_str()).to_string(),
         wire: match effective_kind {
-          crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-            if variant.name.is_empty() =>
-          {
-            FieldWireDecl::Text
-          }
-          crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => {
-            FieldWireDecl::TextChild {
-              qname: variant.name.to_string(),
-            }
-          }
-          crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => FieldWireDecl::Any,
+          SchemaTypeChildKind::TextChild if variant.name.is_empty() => FieldWireDecl::Text,
+          SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+            qname: variant.name.to_string(),
+          },
+          SchemaTypeChildKind::Any => FieldWireDecl::Any,
           _ => FieldWireDecl::Child {
             qname: variant.name.to_string(),
           },
@@ -2292,13 +2240,9 @@ fn build_simple_one_choice_variant_decl(
   let effective_kind = effective_child_kind_from_name(variant.name, variant.kind, context);
 
   let wire = match effective_kind {
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => {
-      VariantWireDecl::Any { qnames: Vec::new() }
-    }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild if variant.name.is_empty() => {
-      VariantWireDecl::Text
-    }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
+    SchemaTypeChildKind::Any => VariantWireDecl::Any { qnames: Vec::new() },
+    SchemaTypeChildKind::TextChild if variant.name.is_empty() => VariantWireDecl::Text,
+    SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
       qnames: vec![variant.name.to_string()],
     },
     _ => VariantWireDecl::Child {
@@ -2306,14 +2250,12 @@ fn build_simple_one_choice_variant_decl(
     },
   };
 
-  let payload = if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+  let payload = if effective_kind == SchemaTypeChildKind::Any {
     TypeRefDecl {
       rust_type: "std::boxed::Box<[u8]>".to_string(),
       module_path: None,
     }
-  } else if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-    && variant.name.is_empty()
-  {
+  } else if effective_kind == SchemaTypeChildKind::TextChild && variant.name.is_empty() {
     TypeRefDecl {
       rust_type: "StringValue".to_string(),
       module_path: Some("crate::simple_type".to_string()),
@@ -2322,7 +2264,7 @@ fn build_simple_one_choice_variant_decl(
     build_child_type_ref_from_name(variant.name, effective_kind, schema, context)?
   };
 
-  let rust_name = if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+  let rust_name = if effective_kind == SchemaTypeChildKind::Any {
     "XmlAny".to_string()
   } else {
     variant.variant_name.to_string()
@@ -2369,12 +2311,10 @@ fn build_flatten_one_sequence_members(
           docs: child.property_comments.to_string(),
           version: effective_version(child.version, flat_particle.initial_version).to_string(),
           wire: match effective_kind {
-            crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => {
-              FieldWireDecl::TextChild {
-                qname: child.name.to_string(),
-              }
-            }
-            crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => FieldWireDecl::Any,
+            SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+              qname: child.name.to_string(),
+            },
+            SchemaTypeChildKind::Any => FieldWireDecl::Any,
             _ => FieldWireDecl::Child {
               qname: child.name.to_string(),
             },
@@ -2386,7 +2326,7 @@ fn build_flatten_one_sequence_members(
           } else {
             Cardinality::One
           },
-          type_ref: if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+          type_ref: if effective_kind == SchemaTypeChildKind::Any {
             TypeRefDecl {
               rust_type: "std::boxed::Box<[u8]>".to_string(),
               module_path: None,
@@ -2428,7 +2368,7 @@ fn build_flatten_one_sequence_members(
           continue;
         }
 
-        let choice_version = common_choice_version_ir(
+        let choice_version = common_choice_version(
           flat_particle.initial_version,
           &choice
             .variants
@@ -2495,13 +2435,9 @@ fn build_one_sequence_choice_variant_decl(
   let effective_kind = effective_child_kind_from_name(variant.name, variant.kind, context);
 
   let wire = match effective_kind {
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => {
-      VariantWireDecl::Any { qnames: Vec::new() }
-    }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild if variant.name.is_empty() => {
-      VariantWireDecl::Text
-    }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
+    SchemaTypeChildKind::Any => VariantWireDecl::Any { qnames: Vec::new() },
+    SchemaTypeChildKind::TextChild if variant.name.is_empty() => VariantWireDecl::Text,
+    SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
       qnames: vec![variant.name.to_string()],
     },
     _ => VariantWireDecl::Child {
@@ -2509,14 +2445,12 @@ fn build_one_sequence_choice_variant_decl(
     },
   };
 
-  let payload = if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+  let payload = if effective_kind == SchemaTypeChildKind::Any {
     TypeRefDecl {
       rust_type: "std::boxed::Box<[u8]>".to_string(),
       module_path: None,
     }
-  } else if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-    && variant.name.is_empty()
-  {
+  } else if effective_kind == SchemaTypeChildKind::TextChild && variant.name.is_empty() {
     TypeRefDecl {
       rust_type: "StringValue".to_string(),
       module_path: Some("crate::simple_type".to_string()),
@@ -2526,7 +2460,7 @@ fn build_one_sequence_choice_variant_decl(
   };
 
   Ok(MemberDecl::Variant(VariantDecl {
-    rust_name: if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+    rust_name: if effective_kind == SchemaTypeChildKind::Any {
       "XmlAny".to_string()
     } else {
       variant.variant_name.to_string()
@@ -2592,7 +2526,7 @@ fn build_structured_one_sequence_members(
           continue;
         }
 
-        let choice_version = common_choice_version_ir(
+        let choice_version = common_choice_version(
           particle.initial_version,
           &choice
             .variants
@@ -2600,7 +2534,7 @@ fn build_structured_one_sequence_members(
             .map(|variant| match variant {
               ResolvedOneSequenceChoiceVariant::Leaf(child) => child.version,
               ResolvedOneSequenceChoiceVariant::Sequence(sequence_variant) => {
-                common_choice_version_ir(
+                common_choice_version(
                   "",
                   &sequence_variant
                     .fields
@@ -2709,12 +2643,8 @@ fn build_single_field_sequence_choice_variant_decl(
   let effective_kind = effective_child_kind_from_name(field.child.name, field.child.kind, context);
 
   let wire = match effective_kind {
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-      if field.child.name.is_empty() =>
-    {
-      VariantWireDecl::Text
-    }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
+    SchemaTypeChildKind::TextChild if field.child.name.is_empty() => VariantWireDecl::Text,
+    SchemaTypeChildKind::TextChild => VariantWireDecl::TextChild {
       qnames: vec![field.child.name.to_string()],
     },
     _ => VariantWireDecl::Child {
@@ -2861,10 +2791,10 @@ fn build_one_sequence_leaf_field_decl(
     docs: child.property_comments.to_string(),
     version,
     wire: match effective_kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+      SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
         qname: child.name.to_string(),
       },
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => FieldWireDecl::Any,
+      SchemaTypeChildKind::Any => FieldWireDecl::Any,
       _ => FieldWireDecl::Child {
         qname: child.name.to_string(),
       },
@@ -2876,7 +2806,7 @@ fn build_one_sequence_leaf_field_decl(
     } else {
       Cardinality::One
     },
-    type_ref: if effective_kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
+    type_ref: if effective_kind == SchemaTypeChildKind::Any {
       TypeRefDecl {
         rust_type: "std::boxed::Box<[u8]>".to_string(),
         module_path: None,
@@ -2893,7 +2823,7 @@ fn build_structured_one_sequence_helper_struct_decl(
   schema: &Schema,
   context: &CodegenContext<'_>,
 ) -> Result<TypeDecl> {
-  let helper_version = common_choice_version_ir(
+  let helper_version = common_choice_version(
     "",
     &sequence_variant
       .fields
@@ -2941,7 +2871,7 @@ fn build_structured_one_sequence_sequence_variant_decl(
   Ok(MemberDecl::Variant(VariantDecl {
     rust_name: sequence_variant.variant_name.clone(),
     docs: sequence_variant.property_comments.clone(),
-    version: common_choice_version_ir(
+    version: common_choice_version(
       "",
       &sequence_variant
         .fields
@@ -2974,7 +2904,7 @@ fn build_mixed_choice_children_members(
   let choice_index = schema_type
     .children
     .iter()
-    .position(|child| child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice)
+    .position(|child| child.kind == SchemaTypeChildKind::Choice)
     .ok_or_else(|| schema_type.class_name.clone())?;
   let choice_child = &schema_type.children[choice_index];
   let duplicate_preferred_names = duplicate_preferred_child_field_names_with_attrs(
@@ -2995,7 +2925,7 @@ fn build_mixed_choice_children_members(
   }
 
   let choice_variants = collect_mixed_choice_variants(schema_type, context)?;
-  let choice_version = common_choice_version_ir(
+  let choice_version = common_choice_version(
     choice_child.initial_version.as_str(),
     &choice_variants
       .iter()
@@ -3025,13 +2955,11 @@ fn build_mixed_choice_children_members(
   let mut enum_members = Vec::new();
   for (variant_index, child) in choice_variants.iter().enumerate() {
     match child.kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
+      SchemaTypeChildKind::Sequence => {
         if child.children.iter().all(|item| {
           matches!(
             item.kind,
-            crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-              | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-              | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any
+            SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild | SchemaTypeChildKind::Any
           )
         }) {
           for sequence_child in &child.children {
@@ -3042,7 +2970,7 @@ fn build_mixed_choice_children_members(
             )?);
           }
         } else {
-          let sequence_leafs = collect_resolved_sequence_leafs_ir(&child.children);
+          let sequence_leafs = sequence_leaves(&child.children);
           let sequence_variant = ResolvedOneSequenceSequenceVariant {
             variant_name: format!("Sequence{}", variant_index + 1),
             struct_name: one_sequence_choice_sequence_struct_name(schema_type, 1, 0, variant_index),
@@ -3117,15 +3045,14 @@ fn build_mixed_choice_children_members(
 }
 
 fn build_direct_child_member_decl_from_schema_child(
-  child: &crate::sdk_data::sdk_data_model::SchemaTypeChild,
+  child: &SchemaTypeChild,
   schema: &Schema,
   context: &CodegenContext<'_>,
   duplicate_preferred_names: &std::collections::HashSet<String>,
 ) -> Result<Option<FieldDecl>> {
   if !matches!(
     child.kind,
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
+    SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild
   ) {
     return Ok(None);
   }
@@ -3150,10 +3077,10 @@ fn build_direct_child_member_decl_from_schema_child(
     },
     version,
     wire: match effective_kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child => FieldWireDecl::Child {
+      SchemaTypeChildKind::Child => FieldWireDecl::Child {
         qname: child.name.clone(),
       },
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
+      SchemaTypeChildKind::TextChild => FieldWireDecl::TextChild {
         qname: child.name.clone(),
       },
       _ => unreachable!(),
@@ -3175,7 +3102,7 @@ fn has_mixed_choice_children_pattern(schema_type: &SchemaType) -> bool {
     && schema_type
       .children
       .iter()
-      .filter(|child| child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice)
+      .filter(|child| child.kind == SchemaTypeChildKind::Choice)
       .count()
       == 1
     && count_uncovered_direct_children_ir(schema_type) > 0
@@ -3185,7 +3112,7 @@ fn count_uncovered_direct_children_ir(schema_type: &SchemaType) -> usize {
   let Some(choice_child) = schema_type
     .children
     .iter()
-    .find(|child| child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice)
+    .find(|child| child.kind == SchemaTypeChildKind::Choice)
   else {
     return 0;
   };
@@ -3197,27 +3124,23 @@ fn count_uncovered_direct_children_ir(schema_type: &SchemaType) -> usize {
     .filter(|child| {
       matches!(
         child.kind,
-        crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-          | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
+        SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild
       ) && !choice_leaf_names.contains(child.name.as_str())
     })
     .count()
 }
 
 fn collect_choice_child_leaf_names_ir(
-  child: &crate::sdk_data::sdk_data_model::SchemaTypeChild,
+  child: &SchemaTypeChild,
   out: &mut std::collections::HashSet<String>,
 ) {
   match child.kind {
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-    | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-    | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => {
+    SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild | SchemaTypeChildKind::Any => {
       if !child.name.is_empty() {
         out.insert(child.name.clone());
       }
     }
-    crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice
-    | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
+    SchemaTypeChildKind::Choice | SchemaTypeChildKind::Sequence => {
       for item in &child.children {
         collect_choice_child_leaf_names_ir(item, out);
       }
@@ -3232,7 +3155,7 @@ fn collect_mixed_choice_variants<'a>(
   let choice_child = schema_type
     .children
     .iter()
-    .find(|child| child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice)
+    .find(|child| child.kind == SchemaTypeChildKind::Choice)
     .ok_or_else(|| schema_type.class_name.clone())?;
   let mut resolved = Vec::new();
   let mut resolved_names = std::collections::HashSet::new();
@@ -3247,20 +3170,18 @@ fn collect_mixed_choice_variants<'a>(
 }
 
 fn collect_mixed_choice_variants_inner<'a>(
-  children: &'a [crate::sdk_data::sdk_data_model::SchemaTypeChild],
+  children: &'a [SchemaTypeChild],
   resolved: &mut Vec<ResolvedCompositeChild<'a>>,
-  resolved_names: &mut std::collections::HashSet<String>,
+  resolved_names: &mut std::collections::HashSet<&'a str>,
   preserve_sequences: bool,
   context: &CodegenContext<'a>,
 ) -> Result<()> {
   for child in children {
     match child.kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => {
-        push_mixed_resolved_child(child, resolved, resolved_names, context)?;
+      SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild | SchemaTypeChildKind::Any => {
+        context.push_resolved_child(child, resolved, resolved_names)?;
       }
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice => {
+      SchemaTypeChildKind::Choice => {
         collect_mixed_choice_variants_inner(
           &child.children,
           resolved,
@@ -3269,7 +3190,7 @@ fn collect_mixed_choice_variants_inner<'a>(
           context,
         )?;
       }
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
+      SchemaTypeChildKind::Sequence => {
         if preserve_sequences {
           let mut sequence_children = Vec::new();
           collect_mixed_choice_variants_inner(
@@ -3279,8 +3200,8 @@ fn collect_mixed_choice_variants_inner<'a>(
             true,
             context,
           )?;
-          let leaf_versions = collect_resolved_sequence_leafs_ir(&sequence_children);
-          let sequence_version = common_choice_version_ir(
+          let leaf_versions = sequence_leaves(&sequence_children);
+          let sequence_version = common_choice_version(
             child.initial_version.as_str(),
             &leaf_versions
               .iter()
@@ -3291,8 +3212,7 @@ fn collect_mixed_choice_variants_inner<'a>(
             name: "",
             variant_name: std::borrow::Cow::Borrowed("Sequence"),
             version: sequence_version,
-            is_any: false,
-            kind: crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence,
+            kind: SchemaTypeChildKind::Sequence,
             optional: child.optional,
             repeated: child.repeated,
             children: sequence_children,
@@ -3312,89 +3232,12 @@ fn collect_mixed_choice_variants_inner<'a>(
   Ok(())
 }
 
-fn push_mixed_resolved_child<'a>(
-  child: &'a crate::sdk_data::sdk_data_model::SchemaTypeChild,
-  resolved: &mut Vec<ResolvedCompositeChild<'a>>,
-  resolved_names: &mut std::collections::HashSet<String>,
-  context: &CodegenContext<'a>,
-) -> Result<()> {
-  if child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-    && child.name.is_empty()
-  {
-    resolved.push(ResolvedCompositeChild {
-      name: "",
-      variant_name: std::borrow::Cow::Borrowed(schema_empty_text_child_field_name(child)),
-      version: child.initial_version.as_str(),
-      is_any: false,
-      kind: child.kind,
-      optional: child.optional,
-      repeated: child.repeated,
-      children: Vec::new(),
-    });
-    return Ok(());
-  }
-  if !child.name.is_empty() && !resolved_names.insert(child.name.clone()) {
-    return Ok(());
-  }
-  let (variant_name, is_any) =
-    if child.kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any {
-      (
-        std::borrow::Cow::Borrowed(schema_composite_any_variant_name(child)),
-        true,
-      )
-    } else {
-      (
-        std::borrow::Cow::Borrowed(schema_composite_child_variant_name(child)?),
-        false,
-      )
-    };
-  resolved.push(ResolvedCompositeChild {
-    name: child.name.as_str(),
-    variant_name,
-    version: context
-      .type_by_name(child.name.as_str())
-      .map(|ty| ty.version.as_deref().unwrap_or_default())
-      .unwrap_or_default(),
-    is_any,
-    kind: child.kind,
-    optional: child.optional,
-    repeated: child.repeated,
-    children: Vec::new(),
-  });
-  Ok(())
-}
-
-fn collect_resolved_sequence_leafs_ir<'a>(
-  children: &'a [ResolvedCompositeChild<'a>],
-) -> Vec<&'a ResolvedCompositeChild<'a>> {
-  let mut out = Vec::new();
-  collect_resolved_sequence_leafs_ir_inner(children, &mut out);
-  out
-}
-
-fn collect_resolved_sequence_leafs_ir_inner<'a>(
-  children: &'a [ResolvedCompositeChild<'a>],
-  out: &mut Vec<&'a ResolvedCompositeChild<'a>>,
-) {
-  for child in children {
-    match child.kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Child
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::TextChild
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any => out.push(child),
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Choice
-      | crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
-        collect_resolved_sequence_leafs_ir_inner(&child.children, out);
-      }
-    }
-  }
-}
-
 fn build_mixed_choice_property_comments(children: &[ResolvedCompositeChild<'_>]) -> String {
   let names = children
     .iter()
     .map(|child| match child.kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
-        let sequence_leafs = collect_resolved_sequence_leafs_ir(&child.children);
+      SchemaTypeChildKind::Sequence => {
+        let sequence_leafs = sequence_leaves(&child.children);
         format!(
           "sequence of {}",
           sequence_leafs
@@ -3436,6 +3279,81 @@ fn build_mixed_choice_leaf_variant_decl(
   build_one_sequence_choice_variant_decl(&synthetic_child, schema, context)
 }
 
+// ChartEx dimensions have (f, nf?, lvl*) | lvl+. Keep f and nf together,
+// and share the ordered list of levels between both branches. Repeating
+// the outer choice would also allow the formula to repeat.
+fn build_choice_with_shared_tail(
+  ty: &SchemaType,
+  schema: &Schema,
+  context: &CodegenContext<'_>,
+  members: &mut Vec<MemberDecl>,
+) -> Result<Option<TypeDecl>> {
+  use SchemaTypeChildKind::{Child, Choice, Sequence};
+
+  let [choice] = top_level_content_children(ty) else {
+    return Ok(None);
+  };
+  let [group, literal] = choice.children.as_slice() else {
+    return Ok(None);
+  };
+  let [first, second, tail] = group.children.as_slice() else {
+    return Ok(None);
+  };
+  let particle = |child: &SchemaTypeChild| (child.kind, child.optional, child.repeated);
+  if particle(choice) != (Choice, false, false)
+    || particle(group) != (Sequence, false, false)
+    || particle(first) != (Child, false, false)
+    || particle(second) != (Child, true, false)
+    || particle(tail) != (Child, true, true)
+    || particle(literal) != (Child, false, true)
+    || literal.name != tail.name
+    || literal.initial_version != tail.initial_version
+    || first.name == second.name
+    || first.name == tail.name
+    || second.name == tail.name
+  {
+    return Ok(None);
+  }
+
+  let field = |element: &SchemaTypeChild| {
+    let child = context.resolve_one_sequence_child(ty, &element.name)?;
+    build_one_sequence_leaf_field_decl(
+      &child,
+      effective_version(child.version, &element.initial_version).into(),
+      element.optional,
+      element.repeated,
+      schema,
+      context,
+    )
+  };
+  let formula = field(first)?;
+  let source = TypeDecl {
+    rust_name: format!("{}Source", formula.type_ref.rust_type),
+    kind: TypeKind::HelperStruct,
+    version: ty.version.clone(),
+    members: vec![
+      MemberDecl::Field(formula),
+      MemberDecl::Field(field(second)?),
+    ],
+    ..Default::default()
+  };
+  members.push(MemberDecl::Field(FieldDecl {
+    rust_name: "source".into(),
+    docs: "Optional formula source for the cached levels.".into(),
+    wire: FieldWireDecl::Child {
+      qname: first.name.clone(),
+    },
+    cardinality: Cardinality::Optional,
+    type_ref: TypeRefDecl {
+      rust_type: source.rust_name.clone(),
+      module_path: None,
+    },
+    ..Default::default()
+  }));
+  members.push(MemberDecl::Field(field(tail)?));
+  Ok(Some(source))
+}
+
 fn build_generic_children_members(
   schema_type: &SchemaType,
   schema: &Schema,
@@ -3447,7 +3365,7 @@ fn build_generic_children_members(
     return Ok(Vec::new());
   }
 
-  let choice_version = common_choice_version_ir(
+  let choice_version = common_choice_version(
     "",
     &resolved_children
       .iter()
@@ -3455,9 +3373,7 @@ fn build_generic_children_members(
       .collect::<Vec<_>>(),
   )
   .to_string();
-  if resolved_children.len() == 1
-    && resolved_children[0].kind == crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Any
-  {
+  if resolved_children.len() == 1 && resolved_children[0].kind == SchemaTypeChildKind::Any {
     members.push(MemberDecl::Field(FieldDecl {
       rust_name: "xml_children".to_string(),
       docs: "Arbitrary child XML elements.".to_string(),
@@ -3499,7 +3415,7 @@ fn build_generic_children_members(
   let mut enum_members = Vec::new();
   for (variant_index, child) in resolved_children.iter().enumerate() {
     match child.kind {
-      crate::sdk_data::sdk_data_model::SchemaTypeChildKind::Sequence => {
+      SchemaTypeChildKind::Sequence => {
         if should_flatten_optional_conflict_pair_resolved_sequence(child) {
           for sequence_child in &child.children {
             enum_members.push(build_mixed_choice_leaf_variant_decl(
@@ -3511,7 +3427,7 @@ fn build_generic_children_members(
           continue;
         }
 
-        let sequence_leafs = collect_resolved_sequence_leafs_ir(&child.children);
+        let sequence_leafs = sequence_leaves(&child.children);
         let sequence_variant = ResolvedOneSequenceSequenceVariant {
           variant_name: format!("Sequence{}", variant_index + 1),
           struct_name: one_sequence_choice_sequence_struct_name(schema_type, 1, 0, variant_index),
@@ -3575,24 +3491,24 @@ fn build_generic_children_members(
 
 fn generic_children_choice_cardinality(schema_type: &SchemaType) -> Cardinality {
   let content_children = top_level_content_children(schema_type);
-  if content_children.len() == 1 && content_children[0].kind == SchemaTypeChildKind::Choice {
-    return if content_children[0].repeated {
-      Cardinality::Many
-    } else {
-      Cardinality::Optional
-    };
+  if let [choice] = content_children
+    && choice.kind == SchemaTypeChildKind::Choice
+    && !choice.repeated
+    // A nested choice flattened into this enum can itself repeat (BackstageGroups).
+    && !choice.children.iter().any(|child| child.kind == SchemaTypeChildKind::Choice && child.repeated)
+  {
+    return Cardinality::Optional;
   }
 
   Cardinality::Many
 }
 
 fn build_content_model_decl(schema_type: &SchemaType) -> Option<ContentModelDecl> {
-  use crate::sdk_data::sdk_data_model::{SchemaTypeChildKind, SchemaTypeCompositeKind};
+  use crate::model::types::{SchemaTypeChildKind, SchemaTypeCompositeKind};
 
   if !matches!(
     schema_type.kind,
-    crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite
-      | crate::sdk_data::sdk_data_model::SchemaTypeKind::Derived
+    SchemaTypeKind::Composite | SchemaTypeKind::Derived
   ) {
     return None;
   }
@@ -3666,7 +3582,7 @@ fn has_unambiguous_sequence_single_choice_shape(schema_type: &SchemaType) -> boo
 }
 
 fn has_resolvable_single_choice_child(schema_type: &SchemaType) -> bool {
-  use crate::sdk_data::sdk_data_model::SchemaTypeChildKind;
+  use SchemaTypeChildKind;
 
   let content_children = top_level_content_children(schema_type);
   content_children.len() == 1
@@ -3677,10 +3593,6 @@ fn has_resolvable_single_choice_child(schema_type: &SchemaType) -> bool {
         SchemaTypeChildKind::Child | SchemaTypeChildKind::TextChild | SchemaTypeChildKind::Any
       )
     })
-}
-
-fn common_choice_version_ir<'a>(container_version: &'a str, variant_versions: &[&str]) -> &'a str {
-  crate::sdk_code::versioning::common_choice_version(container_version, variant_versions)
 }
 
 fn build_attr_validator_decls(
@@ -3921,12 +3833,45 @@ fn has_true_bool_argument(validator: &SchemaTypeAttributeValidator, name: &str) 
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::sdk_data::sdk_data_model::{
+  use crate::model::types::{
     SchemaEnum, SchemaEnumFacet, SchemaTypeAttributeValidator,
     SchemaTypeAttributeValidatorArgument, SchemaTypeChild, SchemaTypeChildKind,
     SchemaTypeCompositeKind,
   };
   use std::collections::HashMap;
+
+  #[test]
+  fn inherited_text_resolves_the_owning_module_even_for_shared_class_names() {
+    let module = |name: &str, kind| Schema {
+      module_name: name.into(),
+      types: vec![SchemaType {
+        name: "xsd:string/".into(),
+        class_name: "Title".into(),
+        kind,
+        ..Default::default()
+      }],
+      ..Default::default()
+    };
+    let schemas = [
+      module("text", SchemaTypeKind::LeafText),
+      module("drawing", SchemaTypeKind::Composite),
+    ];
+    let ctx = CodegenContext::new(&schemas);
+    let text_type = |owner: &Schema, base: &str| {
+      let ty = SchemaType {
+        name: "xsd:string/t:title".into(),
+        base_class: base.into(),
+        kind: SchemaTypeKind::Derived,
+        ..Default::default()
+      };
+      build_xml_content_type_ref(&ty, owner, &ctx)
+        .unwrap()
+        .is_some()
+    };
+    assert!(text_type(&schemas[0], "Title"));
+    assert!(!text_type(&schemas[1], "Title"));
+    assert!(text_type(&schemas[1], "crate::schemas::text::Title"));
+  }
 
   #[test]
   fn inlines_anonymous_choice_wrapper_without_qname_conflicts() {
@@ -4080,25 +4025,25 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "A".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "B".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_D/t:d".to_string(),
           class_name: "D".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "Holder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             kind: SchemaTypeChildKind::Choice,
@@ -4171,10 +4116,10 @@ mod tests {
       target_namespace: "urn:test".to_string(),
       prefix: "t".to_string(),
       typed_namespace: "Test.Namespace".to_string(),
-      enums: vec![crate::sdk_data::sdk_data_model::SchemaEnum {
+      enums: vec![SchemaEnum {
         name: "TestEnum".to_string(),
         r#type: "xsd:string".to_string(),
-        facets: vec![crate::sdk_data::sdk_data_model::SchemaEnumFacet {
+        facets: vec![SchemaEnumFacet {
           name: "FirstValue".to_string(),
           value: "first".to_string(),
           version: String::new(),
@@ -4266,7 +4211,6 @@ mod tests {
           r#type: "StringValue".to_string(),
           property_comments: "Value".to_string(),
           required: false,
-          bit: Some(7),
           validators: vec![
             SchemaTypeAttributeValidator {
               name: "RequiredValidator".to_string(),
@@ -4276,7 +4220,6 @@ mod tests {
               name: "StringValidator".to_string(),
               arguments: vec![SchemaTypeAttributeValidatorArgument {
                 name: "Pattern".to_string(),
-                r#type: "String".to_string(),
                 value: "[a-z]+".to_string(),
               }],
               ..Default::default()
@@ -4304,7 +4247,6 @@ mod tests {
       field.wire,
       FieldWireDecl::Attribute {
         qname: ":val".to_string(),
-        bit: Some(7),
         list: false,
         read_aliases: Vec::new(),
         empty_as_none: false,
@@ -4351,7 +4293,7 @@ mod tests {
           name: "t:CT_Leaf/t:leaf".to_string(),
           class_name: "Leaf".to_string(),
           version: Some("Office2010".to_string()),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
@@ -4501,14 +4443,14 @@ mod tests {
           name: "t:CT_Leaf/t:leaf".to_string(),
           class_name: "Leaf".to_string(),
           version: Some("Office2010".to_string()),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_ChoiceHolder/t:holder".to_string(),
           class_name: "ChoiceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::OneChoice,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::OneChoice,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -4574,20 +4516,20 @@ mod tests {
         SchemaType {
           name: "t:CT_Filter/t:filter".to_string(),
           class_name: "Filter".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_DateGroupItem/t:dateGroupItem".to_string(),
           class_name: "DateGroupItem".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Filters/t:filters".to_string(),
           class_name: "Filters".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::OneChoice,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::OneChoice,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -4656,7 +4598,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "ChoiceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -4723,7 +4665,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "ChoiceOnlyHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           attributes: vec![SchemaTypeAttribute {
             q_name: "t:val".to_string(),
             r#type: "StringValue".to_string(),
@@ -4822,7 +4764,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "OverlappingChoiceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: "root".to_string(),
@@ -4937,7 +4879,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "NestedChoiceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -5059,7 +5001,7 @@ mod tests {
         SchemaType {
           name: "w:CT_P/w:p".to_string(),
           class_name: "Paragraph".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![
             SchemaTypeChild {
@@ -5320,7 +5262,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "GenericHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![
             SchemaTypeChild {
@@ -5451,7 +5393,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "GenericHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![
             SchemaTypeChild {
               particle_id: String::new(),
@@ -5551,7 +5493,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Data/t:data".to_string(),
           class_name: "DirectHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           attributes: vec![SchemaTypeAttribute {
             q_name: "t:cacheId".to_string(),
             r#type: "UInt32Value".to_string(),
@@ -5601,7 +5543,7 @@ mod tests {
         SchemaType {
           name: "t:CT_SdtEndPr/t:sdtEndPr".to_string(),
           class_name: "SdtEndCharProperties".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -5676,14 +5618,14 @@ mod tests {
           name: "t:CT_Value/t:value".to_string(),
           class_name: "Value".to_string(),
           text_value_type: "StringValue".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Keywords/t:keywords".to_string(),
           class_name: "Keywords".to_string(),
           text_value_type: "StringValue".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             name: "t:CT_Value/t:value".to_string(),
@@ -5746,7 +5688,7 @@ mod tests {
         SchemaType {
           name: "t:CT_MathCtrlDel/t:del".to_string(),
           class_name: "DeletedMathControl".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -5830,7 +5772,7 @@ mod tests {
         SchemaType {
           name: "t:CT_BorderPr/".to_string(),
           class_name: "BorderPropertiesType".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -5917,7 +5859,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "Holder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -5988,14 +5930,14 @@ mod tests {
           name: "t:CT_Value/t:value".to_string(),
           class_name: "Value".to_string(),
           text_value_type: "StringValue".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Keywords/t:keywords".to_string(),
           class_name: "Keywords".to_string(),
           text_value_type: "StringValue".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneChoice,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -6091,7 +6033,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder1/t:holder1".to_string(),
           class_name: "Holder1".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -6130,7 +6072,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Holder2/t:holder2".to_string(),
           class_name: "Holder2".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -6223,7 +6165,7 @@ mod tests {
         SchemaType {
           name: "t:CT_Drawing/t:drawing".to_string(),
           class_name: "Drawing".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           composite_kind: SchemaTypeCompositeKind::OneChoice,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
@@ -6287,7 +6229,7 @@ mod tests {
         SchemaType {
           name: "t:CT_SdtEndPr/t:sdtEndPr".to_string(),
           class_name: "SdtEndCharProperties".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Choice,
@@ -6355,8 +6297,8 @@ mod tests {
         SchemaType {
           name: "t:CT_Seq/t:seq".to_string(),
           class_name: "SequenceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::OneSequence,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![
             SchemaTypeChild {
               particle_id: String::new(),
@@ -6446,32 +6388,32 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "LeafA".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "LeafB".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_C/t:c".to_string(),
           class_name: "LeafC".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_D/t:d".to_string(),
           class_name: "LeafD".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Seq/t:seq".to_string(),
           class_name: "StructuredHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::OneSequence,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             name: "wrapper".to_string(),
@@ -6593,32 +6535,32 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "LeafA".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "LeafB".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_C/t:c".to_string(),
           class_name: "LeafC".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_D/t:d".to_string(),
           class_name: "LeafD".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Mixed/t:mixed".to_string(),
           class_name: "MixedHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::OneSequence,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::OneSequence,
           children: vec![
             SchemaTypeChild {
               particle_id: String::new(),
@@ -6734,31 +6676,31 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "LeafA".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "LeafB".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_C/t:c".to_string(),
           class_name: "LeafC".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_D/t:d".to_string(),
           class_name: "LeafD".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Mixed/t:mixed".to_string(),
           class_name: "MixedHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![
             SchemaTypeChild {
               particle_id: String::new(),
@@ -6865,7 +6807,7 @@ mod tests {
         types: vec![SchemaType {
           name: "t:CT_Any/t:any".to_string(),
           class_name: "AnyHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Any,
@@ -6921,19 +6863,19 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "LeafA".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "LeafB".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Fallback/t:fb".to_string(),
           class_name: "FallbackHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
+          kind: SchemaTypeKind::Composite,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             name: "wrapper".to_string(),
@@ -7096,7 +7038,6 @@ mod tests {
           is_initial_version: true,
           arguments: vec![SchemaTypeAttributeValidatorArgument {
             name: "Pattern".to_string(),
-            r#type: "String".to_string(),
             value: "[A-Z]+".to_string(),
           }],
           ..Default::default()
@@ -7106,12 +7047,10 @@ mod tests {
           arguments: vec![
             SchemaTypeAttributeValidatorArgument {
               name: "Length".to_string(),
-              r#type: "Long".to_string(),
               value: "4".to_string(),
             },
             SchemaTypeAttributeValidatorArgument {
               name: "IsToken".to_string(),
-              r#type: "Boolean".to_string(),
               value: "True".to_string(),
             },
           ],
@@ -7122,17 +7061,14 @@ mod tests {
           arguments: vec![
             SchemaTypeAttributeValidatorArgument {
               name: "MinInclusive".to_string(),
-              r#type: "Long".to_string(),
               value: "1".to_string(),
             },
             SchemaTypeAttributeValidatorArgument {
               name: "MaxExclusive".to_string(),
-              r#type: "Long".to_string(),
               value: "10".to_string(),
             },
             SchemaTypeAttributeValidatorArgument {
               name: "IsPositive".to_string(),
-              r#type: "Boolean".to_string(),
               value: "true".to_string(),
             },
           ],
@@ -7339,38 +7275,38 @@ mod tests {
         SchemaType {
           name: "t:CT_A/t:a".to_string(),
           class_name: "LeafA".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_B/t:b".to_string(),
           class_name: "LeafB".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_C/t:c".to_string(),
           class_name: "LeafC".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_D/t:d".to_string(),
           class_name: "LeafD".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_E/t:e".to_string(),
           class_name: "LeafE".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Leaf,
+          kind: SchemaTypeKind::Leaf,
           ..Default::default()
         },
         SchemaType {
           name: "t:CT_Holder/t:holder".to_string(),
           class_name: "StructuredSequenceHolder".to_string(),
-          kind: crate::sdk_data::sdk_data_model::SchemaTypeKind::Composite,
-          composite_kind: crate::sdk_data::sdk_data_model::SchemaTypeCompositeKind::SdkSequence,
+          kind: SchemaTypeKind::Composite,
+          composite_kind: SchemaTypeCompositeKind::SdkSequence,
           children: vec![SchemaTypeChild {
             particle_id: String::new(),
             kind: SchemaTypeChildKind::Sequence,

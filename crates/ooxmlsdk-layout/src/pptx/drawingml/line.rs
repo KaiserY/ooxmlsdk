@@ -1,6 +1,6 @@
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
-use super::color::Color;
+use crate::common::drawingml_color::Color;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LineProperties {
@@ -152,5 +152,5 @@ impl LineProperties {
 }
 
 fn color_from_solid_fill(fill: &a::SolidFill) -> Option<Color> {
-  Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)
+  fill.solid_fill_choice.as_ref().map(Color::from)
 }

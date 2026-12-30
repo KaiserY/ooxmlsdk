@@ -2583,7 +2583,7 @@ pub struct DoughnutChart {
   pub first_slice_angle: Option<FirstSliceAngle>,
   /// Hole Size.
   #[sdk(child(qname = "c:holeSize"))]
-  pub hole_size: HoleSize,
+  pub hole_size: Option<HoleSize>,
   /// Defines the ExtensionList Class.
   #[sdk(child(qname = "c:extLst"))]
   pub extension_list: Option<ExtensionList>,
@@ -3098,7 +3098,7 @@ pub struct HoleSize {
   /// Hole Size Value
   #[sdk(attr(qname = ":val"))]
   #[sdk(number_range(range = 1..= 90))]
-  pub val: crate::simple_type::ByteValue,
+  pub val: Option<crate::simple_type::ByteValue>,
 }
 /// String Point.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]

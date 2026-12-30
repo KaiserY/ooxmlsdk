@@ -125,17 +125,23 @@ pub struct SolutionXml {
   pub xml_children: Vec<std::boxed::Box<[u8]>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(no_prefix_only, qname = "visio:Solutions")]
+#[sdk(no_prefix_only, xml_header, qname = "visio:Solutions")]
 pub struct Solutions {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Solution"))]
   pub solution: Vec<Solution>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(no_prefix_only, qname = "visio:Validation")]
+#[sdk(no_prefix_only, xml_header, qname = "visio:Validation")]
 pub struct Validation {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:ValidationProperties"))]
   pub validation_properties: Option<ValidationProperties>,
@@ -203,13 +209,16 @@ pub struct VisioDocument {
   pub unknown_xml: Vec<std::boxed::Box<[u8]>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(no_prefix_only, qname = "visio:Windows")]
+#[sdk(no_prefix_only, xml_header, qname = "visio:Windows")]
 pub struct Windows {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   #[sdk(attr(qname = ":ClientWidth"))]
   pub client_width: Option<crate::simple_type::UInt16Value>,
   #[sdk(attr(qname = ":ClientHeight"))]
   pub client_height: Option<crate::simple_type::UInt16Value>,
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
   /// _
   #[sdk(child(qname = "visio:Window"))]
   pub window: Vec<Window>,
@@ -247,7 +256,7 @@ pub struct ActionTagRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -262,7 +271,7 @@ pub struct ActionsRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -367,7 +376,7 @@ pub struct ConnectionAbcdRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -382,7 +391,7 @@ pub struct ConnectionRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Connect")]
@@ -413,7 +422,7 @@ pub struct ControlRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:CustomProp")]
@@ -437,7 +446,7 @@ pub struct DataColumn {
   #[sdk(attr(qname = ":OrigLabel"))]
   pub orig_label: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":LangID"))]
-  pub lang_id: Option<crate::simple_type::UInt32Value>,
+  pub lang_id: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":Calendar"))]
   pub calendar: Option<crate::simple_type::UInt16Value>,
   #[sdk(attr(qname = ":DataType"))]
@@ -812,7 +821,7 @@ pub struct HyperlinkRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:IssueTarget")]
@@ -900,6 +909,7 @@ pub struct PageSheet {
             text_child(variant = Data3, qname = "visio:Data3"),
             child(variant = ForeignData, boxed, qname = "visio:ForeignData"),
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = Section, qname = "visio:Section"),
             any
         )
@@ -980,7 +990,7 @@ pub struct MasterShortcut {
   pub master_type: Option<crate::simple_type::UInt16Value>,
   /// _
   #[sdk(text_child(qname = "visio:Icon"))]
-  pub icon: Icon,
+  pub icon: Option<Icon>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Page")]
@@ -1047,7 +1057,7 @@ pub struct PropertyRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:PublishedPage")]
@@ -1200,6 +1210,7 @@ pub struct RowUnion {
   #[sdk(
         choice(
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = Tab, qname = "visio:Tab")
         )
     )]
@@ -1217,6 +1228,7 @@ pub struct Section {
   #[sdk(
         choice(
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = RowUnion, boxed, qname = "visio:Row")
         )
     )]
@@ -1261,6 +1273,7 @@ pub struct Shape {
             text_child(variant = Data3, qname = "visio:Data3"),
             child(variant = ForeignData, boxed, qname = "visio:ForeignData"),
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = Section, qname = "visio:Section"),
             any
         )
@@ -1269,6 +1282,9 @@ pub struct Shape {
   /// _
   #[sdk(child(qname = "visio:Shapes"))]
   pub shapes: Option<Shapes>,
+  /// Number of `shape_choice` entries before `shapes`. `None` writes it last.
+  #[sdk(child_position(shapes, shape_choice))]
+  pub shapes_position: Option<usize>,
 }
 pub type SnapAngle = crate::simple_type::DoubleValue;
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -1307,6 +1323,7 @@ pub struct StyleSheet {
             text_child(variant = Data3, qname = "visio:Data3"),
             child(variant = ForeignData, boxed, qname = "visio:ForeignData"),
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = Section, qname = "visio:Section"),
             any
         )
@@ -1370,7 +1387,7 @@ pub struct UserRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:ValidationProperties")]
@@ -1501,6 +1518,7 @@ pub struct DocumentSheet {
             text_child(variant = Data3, qname = "visio:Data3"),
             child(variant = ForeignData, boxed, qname = "visio:ForeignData"),
             child(variant = Cell, boxed, qname = "visio:Cell"),
+            child(variant = Trigger, qname = "visio:Trigger"),
             child(variant = Section, qname = "visio:Section"),
             any
         )
@@ -1590,7 +1608,7 @@ pub type TabSplitterPos = crate::simple_type::DoubleValue;
 #[sdk(no_prefix_only, qname = "visio:Window")]
 pub struct Window {
   #[sdk(attr(qname = ":ID"))]
-  pub id: crate::simple_type::UInt32Value,
+  pub id: Option<crate::simple_type::UInt32Value>,
   #[sdk(attr(qname = ":WindowType"))]
   pub window_type: crate::simple_type::StringValue,
   #[sdk(attr(qname = ":WindowState"))]
@@ -1616,7 +1634,7 @@ pub struct Window {
   #[sdk(attr(qname = ":ReadOnly"))]
   pub read_only: Option<crate::simple_type::BooleanValue>,
   #[sdk(attr(qname = ":ParentWindow"))]
-  pub parent_window: Option<crate::simple_type::UInt32Value>,
+  pub parent_window: Option<crate::simple_type::Int64Value>,
   #[sdk(attr(qname = ":Page"))]
   pub page: Option<crate::simple_type::UInt32Value>,
   #[sdk(attr(qname = ":ViewScale"))]
@@ -1665,6 +1683,15 @@ pub struct Window {
   #[sdk(text_child(qname = "visio:TabSplitterPos"))]
   pub tab_splitter_pos: Option<TabSplitterPos>,
 }
+#[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
+#[sdk(no_prefix_only, qname = "visio:Trigger")]
+pub struct Trigger {
+  #[sdk(attr(qname = ":N"))]
+  pub n: crate::simple_type::StringValue,
+  /// _
+  #[sdk(child(qname = "visio:RefBy"))]
+  pub ref_by: Vec<RefBy>,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum PageSheetChoice {
   Text(Text),
@@ -1673,6 +1700,7 @@ pub enum PageSheetChoice {
   Data3(Data3),
   ForeignData(std::boxed::Box<ForeignData>),
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   Section(Section),
   XmlAny(std::boxed::Box<[u8]>),
 }
@@ -1699,11 +1727,13 @@ pub enum TextChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowUnionChoice {
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   Tab(Tab),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum SectionChoice {
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   RowUnion(std::boxed::Box<RowUnion>),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1714,6 +1744,7 @@ pub enum ShapeChoice {
   Data3(Data3),
   ForeignData(std::boxed::Box<ForeignData>),
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   Section(Section),
   XmlAny(std::boxed::Box<[u8]>),
 }
@@ -1725,6 +1756,7 @@ pub enum StyleSheetChoice {
   Data3(Data3),
   ForeignData(std::boxed::Box<ForeignData>),
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   Section(Section),
   XmlAny(std::boxed::Box<[u8]>),
 }
@@ -1773,6 +1805,7 @@ pub enum DocumentSheetChoice {
   Data3(Data3),
   ForeignData(std::boxed::Box<ForeignData>),
   Cell(std::boxed::Box<Cell>),
+  Trigger(Trigger),
   Section(Section),
   XmlAny(std::boxed::Box<[u8]>),
 }

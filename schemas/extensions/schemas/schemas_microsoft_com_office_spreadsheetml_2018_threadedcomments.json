@@ -1,0 +1,8 @@
+{
+  "Types": [
+    {
+      "Name": "x:ST_Xstring/xltc:text",
+      "BaseClass": "x:XstringType"
+    }
+  ]
+}

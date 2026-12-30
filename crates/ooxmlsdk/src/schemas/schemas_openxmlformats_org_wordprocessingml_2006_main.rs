@@ -940,7 +940,7 @@ pub enum LevelSuffixValues {
 }
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, ooxmlsdk_derive::SdkEnum)]
 pub enum MultiLevelValues {
-  #[sdk(rename = "singleLevel", alias = "SingleLevel")]
+  #[sdk(rename = "singleLevel", alias = "SingleLevel", alias = "singlelevel")]
   #[default]
   SingleLevel,
   #[sdk(rename = "multilevel")]
@@ -6411,7 +6411,7 @@ pub struct RunProperties {
   pub shadow14: Option<std::boxed::Box<crate::schemas::w14::Shadow>>,
   /// Defines the Reflection Class.
   #[sdk(child(qname = "w14:reflection"))]
-  pub reflection: Option<crate::schemas::w14::Reflection>,
+  pub reflection: Option<std::boxed::Box<crate::schemas::w14::Reflection>>,
   /// Defines the TextOutlineEffect Class.
   #[sdk(child(qname = "w14:textOutline"))]
   pub text_outline_effect: Option<std::boxed::Box<crate::schemas::w14::TextOutlineEffect>>,
@@ -6929,11 +6929,9 @@ pub struct Run {
   #[sdk(attr(qname = "w:rsidR"))]
   #[sdk(string_length(min = 4u32, max = 4u32))]
   pub rsid_run_addition: Option<crate::simple_type::HexBinaryValue>,
-  /// Run Properties
-  #[sdk(child(qname = "w:rPr"))]
-  pub run_properties: Option<std::boxed::Box<RunProperties>>,
   #[sdk(
         choice(
+            child(variant = RunProperties, boxed, qname = "w:rPr"),
             child(variant = Break, qname = "w:br"),
             child(variant = Text, qname = "w:t"),
             child(variant = DeletedText, qname = "w:delText"),
@@ -6974,6 +6972,7 @@ pub struct Run {
             ),
             child(variant = Run, boxed, qname = "w:r"),
             child(variant = SymbolCharExt, qname = "w16se:sym"),
+            child(variant = SymEx, qname = "w16se:symEx"),
             child(variant = AlternateContent, boxed, qname = "mc:AlternateContent")
         )
     )]
@@ -11422,7 +11421,7 @@ pub struct ParagraphMarkRunProperties {
   pub shadow: Option<std::boxed::Box<crate::schemas::w14::Shadow>>,
   /// Defines the Reflection Class.
   #[sdk(child(qname = "w14:reflection"))]
-  pub reflection: Option<crate::schemas::w14::Reflection>,
+  pub reflection: Option<std::boxed::Box<crate::schemas::w14::Reflection>>,
   /// Defines the TextOutlineEffect Class.
   #[sdk(child(qname = "w14:textOutline"))]
   pub text_outline_effect: Option<std::boxed::Box<crate::schemas::w14::TextOutlineEffect>>,
@@ -12123,6 +12122,9 @@ pub struct ListItem {
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(qname = "w:sdtPr")]
 pub struct SdtProperties {
+  /// Allow formatting in this content control.
+  #[sdk(attr(qname = "w16sdtfl:formattingAllowed"))]
+  pub formatting_allowed: Option<crate::simple_type::OnOffValue>,
   #[sdk(
         choice(
             child(variant = RunProperties, boxed, qname = "w:rPr"),
@@ -12130,7 +12132,7 @@ pub struct SdtProperties {
             child(variant = Lock, qname = "w:lock"),
             child(variant = SdtPlaceholder, boxed, qname = "w:placeholder"),
             child(variant = ShowingPlaceholder, qname = "w:showingPlcHdr"),
-            child(variant = WDataBinding, qname = "w:dataBinding"),
+            child(variant = WDataBinding, boxed, qname = "w:dataBinding"),
             child(variant = W15DataBinding, qname = "w15:dataBinding"),
             child(variant = TemporarySdt, qname = "w:temporary"),
             child(variant = SdtId, qname = "w:id"),
@@ -13177,7 +13179,7 @@ pub struct RunPropertiesBaseStyle {
   pub border: Option<Border>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the FitText Class.
   #[sdk(child(qname = "w:fitText"))]
   pub fit_text: Option<FitText>,
@@ -13387,20 +13389,9 @@ pub struct Width {
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(qname = "w:hyphenationZone")]
 pub struct HyphenationZone {
-  /// Measurement in Twentieths of a Point
+  /// Hyphenation distance or an unset value from a Word template.
   #[sdk(attr(qname = "w:val"))]
-  #[sdk[number_type(source = 1u32, union = 0u64, type_name = "w:ST_TwipsMeasure_O12")]]
-  #[sdk[number_type(
-        source = 2u32,
-        union = 0u64,
-        type_name = "w:ST_UnsignedDecimalNumber"
-    )]]
-  #[sdk[pattern(
-        source = 3u32,
-        union = 0u64,
-        regex = "[0-9]+(\\.[0-9]+)?(mm|cm|in|pt|pc|pi)"
-    )]]
-  pub val: crate::simple_type::TwipsMeasureValue,
+  pub val: crate::simple_type::HyphenationZoneValue,
 }
 /// Drawing Grid Horizontal Grid Unit Size.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -13634,7 +13625,7 @@ pub struct PreviousParagraphProperties {
   pub page_break_before: Option<PageBreakBefore>,
   /// Defines the FrameProperties Class.
   #[sdk(child(qname = "w:framePr"))]
-  pub frame_properties: Option<FrameProperties>,
+  pub frame_properties: Option<std::boxed::Box<FrameProperties>>,
   /// Defines the WidowControl Class.
   #[sdk(child(qname = "w:widowControl"))]
   pub widow_control: Option<WidowControl>,
@@ -13649,7 +13640,7 @@ pub struct PreviousParagraphProperties {
   pub paragraph_borders: Option<std::boxed::Box<ParagraphBorders>>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the Tabs Class.
   #[sdk(child(qname = "w:tabs"))]
   pub tabs: Option<Tabs>,
@@ -13804,7 +13795,7 @@ pub struct NumberingSymbolRunProperties {
   pub border: Option<Border>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the FitText Class.
   #[sdk(child(qname = "w:fitText"))]
   pub fit_text: Option<FitText>,
@@ -13837,7 +13828,7 @@ pub struct NumberingSymbolRunProperties {
   pub shadow14: Option<std::boxed::Box<crate::schemas::w14::Shadow>>,
   /// Defines the Reflection Class.
   #[sdk(child(qname = "w14:reflection"))]
-  pub reflection: Option<crate::schemas::w14::Reflection>,
+  pub reflection: Option<std::boxed::Box<crate::schemas::w14::Reflection>>,
   /// Defines the TextOutlineEffect Class.
   #[sdk(child(qname = "w14:textOutline"))]
   pub text_outline_effect: Option<std::boxed::Box<crate::schemas::w14::TextOutlineEffect>>,
@@ -14014,7 +14005,7 @@ pub struct StyleParagraphProperties {
   pub page_break_before: Option<PageBreakBefore>,
   /// Defines the FrameProperties Class.
   #[sdk(child(qname = "w:framePr"))]
-  pub frame_properties: Option<FrameProperties>,
+  pub frame_properties: Option<std::boxed::Box<FrameProperties>>,
   /// Defines the WidowControl Class.
   #[sdk(child(qname = "w:widowControl"))]
   pub widow_control: Option<WidowControl>,
@@ -14029,7 +14020,7 @@ pub struct StyleParagraphProperties {
   pub paragraph_borders: Option<std::boxed::Box<ParagraphBorders>>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the Tabs Class.
   #[sdk(child(qname = "w:tabs"))]
   pub tabs: Option<Tabs>,
@@ -14121,7 +14112,7 @@ pub struct TableStyleConditionalFormattingTableProperties {
   pub table_borders: Option<std::boxed::Box<TableBorders>>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the TableCellMarginDefault Class.
   #[sdk(child(qname = "w:tblCellMar"))]
   pub table_cell_margin_default: Option<std::boxed::Box<TableCellMarginDefault>>,
@@ -14277,7 +14268,7 @@ pub struct StyleRunProperties {
   pub border: Option<Border>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the FitText Class.
   #[sdk(child(qname = "w:fitText"))]
   pub fit_text: Option<FitText>,
@@ -14304,7 +14295,7 @@ pub struct StyleRunProperties {
   pub shadow14: Option<std::boxed::Box<crate::schemas::w14::Shadow>>,
   /// Defines the Reflection Class.
   #[sdk(child(qname = "w14:reflection"))]
-  pub reflection: Option<crate::schemas::w14::Reflection>,
+  pub reflection: Option<std::boxed::Box<crate::schemas::w14::Reflection>>,
   /// Defines the TextOutlineEffect Class.
   #[sdk(child(qname = "w14:textOutline"))]
   pub text_outline_effect: Option<std::boxed::Box<crate::schemas::w14::TextOutlineEffect>>,
@@ -15486,7 +15477,7 @@ pub struct ParagraphProperties {
   pub page_break_before: Option<PageBreakBefore>,
   /// Defines the FrameProperties Class.
   #[sdk(child(qname = "w:framePr"))]
-  pub frame_properties: Option<FrameProperties>,
+  pub frame_properties: Option<std::boxed::Box<FrameProperties>>,
   /// Defines the WidowControl Class.
   #[sdk(child(qname = "w:widowControl"))]
   pub widow_control: Option<WidowControl>,
@@ -15504,7 +15495,7 @@ pub struct ParagraphProperties {
   pub paragraph_borders: Option<std::boxed::Box<ParagraphBorders>>,
   /// Defines the Shading Class.
   #[sdk(child(qname = "w:shd"))]
-  pub shading: Option<Shading>,
+  pub shading: Option<std::boxed::Box<Shading>>,
   /// Defines the Tabs Class.
   #[sdk(child(qname = "w:tabs"))]
   pub tabs: Option<Tabs>,
@@ -15682,6 +15673,9 @@ pub struct DataBinding {
   /// Custom XML Data Storage ID
   #[sdk(attr(qname = "w:storeItemID"))]
   pub store_item_id: Option<crate::simple_type::StringValue>,
+  /// Checksum of the bound custom XML data.
+  #[sdk(attr(qname = "w16sdtdh:storeItemChecksum"))]
+  pub store_item_checksum: Option<crate::simple_type::StringValue>,
 }
 /// Defines the SdtContentComboBox Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -17614,6 +17608,8 @@ pub enum HyperlinkRubyChoice {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum RunChoice {
+  /// Run Properties
+  RunProperties(std::boxed::Box<RunProperties>),
   /// Break.
   Break(Break),
   /// Text.
@@ -17682,6 +17678,8 @@ pub enum RunChoice {
   Run(std::boxed::Box<Run>),
   /// Extended Symbol Character.
   SymbolCharExt(SymbolChar),
+  /// Extended Unicode symbol.
+  SymEx(crate::schemas::w16se::SymEx),
   AlternateContent(std::boxed::Box<crate::schemas::mc::AlternateContent>),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -20203,7 +20201,7 @@ pub enum SdtPropertiesChoice {
   /// Defines the ShowingPlaceholder Class.
   ShowingPlaceholder(ShowingPlaceholder),
   /// Defines the DataBinding Class.
-  WDataBinding(DataBinding),
+  WDataBinding(std::boxed::Box<DataBinding>),
   W15DataBinding(crate::schemas::w15::DataBinding),
   /// Defines the TemporarySdt Class.
   TemporarySdt(TemporarySdt),

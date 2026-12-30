@@ -1,0 +1,17 @@
+{
+  "Xmlns": [
+    "p14:CT_RandomId/p14:creationId",
+    "p14:CT_DefaultImageDpi/p14:defaultImageDpi",
+    "p14:CT_DiscardImageEditData/p14:discardImageEditData",
+    "a:CT_Color/p14:laserClr",
+    "p14:CT_Media/p14:media",
+    "p14:CT_RandomId/p14:modId",
+    "p14:CT_Section/p14:section",
+    "p14:CT_SectionList/p14:sectionLst",
+    "p14:CT_SectionOld/p14:section",
+    "p14:CT_SectionProperties/p14:sectionPr",
+    "p14:CT_SectionSlideIdList/p14:sldIdLst",
+    "p14:CT_SectionSlideIdListEntry/p14:sldId",
+    "p14:CT_ShowMediaControls/p14:showMediaCtrls"
+  ]
+}

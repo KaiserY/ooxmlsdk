@@ -1,0 +1,13 @@
+{
+  "Types": [
+    {
+      "Name": "w16cex:CT_CommentsExtensible/w16cex:commentsExtensible",
+      "Mce": {
+        "Ignorable": true
+      }
+    }
+  ],
+  "Xmlns": [
+    "w16cex:CT_CommentExtensible/w16cex:commentExtensible"
+  ]
+}

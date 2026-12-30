@@ -1285,6 +1285,19 @@
             "InitialVersion": "Office2013"
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "a:scrgbClr",
+          "AddChildren": [
+            {
+              "Name": "a:CT_SchemeColor/a:schemeClr",
+              "QName": "cs:schemeClr",
+              "PropertyName": "ChartStyleSchemeColor",
+              "PropertyComments": "LibreOffice compatibility form of schemeClr."
+            }
+          ]
+        }
       }
     },
     {
@@ -1661,7 +1674,7 @@
         {
           "QName": ":baseline",
           "PropertyName": "Baseline",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "baseline"
         },
         {
@@ -6702,7 +6715,31 @@
             }
           ]
         }
-      ]
+      ],
+      "Binding": {
+        "NewChoice": [
+          {
+            "Name": "cs:CT_StyleReference/cs:lnRef",
+            "QName": "cs:lnRef",
+            "PropertyComments": "LibreOffice compatibility line reference."
+          },
+          {
+            "Name": "cs:CT_StyleReference/cs:fillRef",
+            "QName": "cs:fillRef",
+            "PropertyComments": "LibreOffice compatibility fill reference."
+          },
+          {
+            "Name": "cs:CT_StyleReference/cs:effectRef",
+            "QName": "cs:effectRef",
+            "PropertyComments": "LibreOffice compatibility effect reference."
+          },
+          {
+            "Name": "cs:CT_FontReference/cs:fontRef",
+            "QName": "cs:fontRef",
+            "PropertyComments": "LibreOffice compatibility font reference."
+          }
+        ]
+      }
     }
   ],
   "Enums": [

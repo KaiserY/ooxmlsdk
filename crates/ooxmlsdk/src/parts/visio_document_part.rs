@@ -24,6 +24,12 @@ pub struct VisioDocumentPartSpec {
     crate::sdk::OptionalPart<crate::parts::visio_comments_part::VisioCommentsPart>,
   pub(crate) visio_extensions_part:
     crate::sdk::OptionalPart<crate::parts::visio_extensions_part::VisioExtensionsPart>,
+  pub(crate) visio_windows_part:
+    crate::sdk::OptionalPart<crate::parts::visio_windows_part::VisioWindowsPart>,
+  pub(crate) visio_validation_part:
+    crate::sdk::OptionalPart<crate::parts::visio_validation_part::VisioValidationPart>,
+  pub(crate) visio_solutions_part:
+    crate::sdk::OptionalPart<crate::parts::visio_solutions_part::VisioSolutionsPart>,
   pub(crate) vba_project_part:
     crate::sdk::OptionalPart<crate::parts::vba_project_part::VbaProjectPart>,
 }

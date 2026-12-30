@@ -2,7 +2,7 @@
   "Root": "visio:DataConnections_Type",
   "Name": "VisioConnectionsPart",
   "Base": "OpenXmlPart",
-  "ContentType": "application/vnd.ms-visio.connections+xml",
+  "ContentType": "application/vnd.ms-visio.connections\u002Bxml",
   "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/connections",
   "Target": "connections",
   "RootElement": "DataConnections",

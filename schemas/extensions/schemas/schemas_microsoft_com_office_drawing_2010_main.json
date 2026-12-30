@@ -1,0 +1,36 @@
+{
+  "Xmlns": [
+    "a:CT_EffectProperties/a14:hiddenEffects",
+    "a:CT_FillProperties/a14:hiddenFill",
+    "a:CT_LineProperties/a14:hiddenLine",
+    "a14:CT_Photo/a14:imgProps",
+    "a14:CT_ShadowObscured/a14:shadowObscured",
+    "a14:CT_TextMath/a14:m",
+    "a14:CT_UseLocalDpi/a14:useLocalDpi",
+    "a14:CT_CompatExt/a14:compatExt"
+  ],
+  "Types": [
+    {
+      "Name": "a14:CT_TextMath/a14:m",
+      "Binding": {
+        "NewChoice": [
+          {
+            "Name": "m:CT_OMathPara/m:oMathPara",
+            "QName": "m:oMathPara"
+          },
+          {
+            "Name": "m:CT_OMath/m:oMath",
+            "QName": "m:oMath"
+          },
+          {
+            "Name": "m:CT_R/m:r",
+            "QName": "m:r"
+          }
+        ]
+      },
+      "ExtraXmlns": [
+        "a14"
+      ]
+    }
+  ]
+}

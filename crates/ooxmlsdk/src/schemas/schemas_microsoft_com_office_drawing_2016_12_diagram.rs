@@ -55,7 +55,7 @@ pub struct ShapeProperties {
 }
 /// Defines the TextListStyleType Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "dgm1612:lstStyle")]
+#[sdk(extra_xmlns("dgm1612"), qname = "dgm1612:lstStyle")]
 pub struct TextListStyleType {
   /// Default Paragraph Style
   #[sdk(child(qname = "a:defPPr"))]

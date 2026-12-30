@@ -540,7 +540,7 @@ fn plain_bibliography_boundary(paragraph: &w::Paragraph, opening: bool) -> bool 
     let w::ParagraphChoice::WRun(run) = item else {
       return false;
     };
-    for item in &run.run_choice {
+    for item in run_payload(run) {
       match item {
         w::RunChoice::FieldChar(field) => {
           if field
@@ -908,6 +908,23 @@ mod tests {
       ))
       .is_none()
     );
+  }
+
+  #[test]
+  fn field_markers_can_have_run_properties_but_no_adjacent_payload() {
+    let paragraph = |body: &str| {
+      w::Paragraph::from_bytes(format!(
+        r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r>{body}</w:r></w:p>"#
+      ).as_bytes()).unwrap()
+    };
+    let opening = r#"<w:rPr><w:sz w:val="22"/></w:rPr><w:fldChar w:fldCharType="begin"/><w:instrText> BIBLIOGRAPHY </w:instrText><w:fldChar w:fldCharType="separate"/>"#;
+    let closing = r#"<w:rPr><w:b/><w:bCs/><w:noProof/></w:rPr><w:fldChar w:fldCharType="end"/>"#;
+    assert!(plain_bibliography_boundary(&paragraph(opening), true));
+    assert!(plain_bibliography_boundary(&paragraph(closing), false));
+    assert!(!plain_bibliography_boundary(
+      &paragraph(&format!("{closing}<w:t>keep</w:t>")),
+      false
+    ));
   }
 
   #[test]

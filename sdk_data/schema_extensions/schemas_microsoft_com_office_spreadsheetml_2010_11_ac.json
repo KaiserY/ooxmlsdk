@@ -1,8 +1,0 @@
-{
-  "Types": [
-    {
-      "ClassName": "AbsolutePath",
-      "HaveXmlnsFields": true
-    }
-  ]
-}

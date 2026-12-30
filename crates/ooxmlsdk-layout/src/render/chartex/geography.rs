@@ -12,11 +12,11 @@ use super::{
   push_gradient_or_solid_rect, push_text_at_baseline, push_worksheet_chart_title, rgb,
   snap_office_chart_rect, tint, worksheet_chart_title_band, worksheet_series_legend_name,
 };
+use crate::common::drawingml_color::{ColorTransformation, ColorTransformationKind, ResolvedColor};
 use crate::common::{
   Fill, GradientFill, GradientInterpolation, GradientStop, PathCommand, PathItem, Pt, Stroke,
 };
 use crate::model::{PageItem, RgbColor, TextStyle, common_point, common_rect, common_rgb};
-use crate::pptx::drawingml::color::{ColorTransformation, ColorTransformationKind, ResolvedColor};
 use crate::text_metrics::TextMetrics;
 
 type Coordinate = (f64, f64);
@@ -134,13 +134,13 @@ struct Region<'a> {
 fn point_for_region(
   region: &cx::GeoData,
   cache: &cx::Clear,
-  labels: Option<&[Option<String>]>,
-  ids: Option<&[Option<String>]>,
+  labels: Option<&[Option<&str>]>,
+  ids: Option<&[Option<&str>]>,
 ) -> Option<usize> {
   if let Some(index) = ids.and_then(|ids| {
     ids
       .iter()
-      .position(|id| id.as_deref() == Some(&region.entity_id))
+      .position(|id| *id == Some(region.entity_id.as_str()))
   }) {
     return Some(index);
   }
@@ -182,7 +182,7 @@ fn point_for_region(
         .or(query.admin_district1.as_deref());
       let name = postal_code.or(district).or(query.country_region.as_deref());
       labels.iter().position(|label| {
-        label.as_deref().is_some_and(|label| {
+        label.is_some_and(|label| {
           [
             name,
             Some(location.entity_name.as_str()),
@@ -199,9 +199,7 @@ fn point_for_region(
     });
   from_query.or_else(|| {
     labels.iter().position(|label| {
-      label
-        .as_deref()
-        .is_some_and(|label| region.entity_name.eq_ignore_ascii_case(label.trim()))
+      label.is_some_and(|label| region.entity_name.eq_ignore_ascii_case(label.trim()))
     })
   })
 }
@@ -326,7 +324,7 @@ impl Projection {
 
 pub(super) fn lower(
   series: &SeriesModel<'_>,
-  data: Option<&DataSet>,
+  data: Option<&DataSet<'_>>,
   space: &cx::ChartSpace,
   title: Option<&str>,
   appearance: &Appearance,
@@ -336,14 +334,11 @@ pub(super) fn lower(
   let geography = properties.geography.as_deref()?;
   let cache = cache_contents(geography.geo_cache.as_ref()?)?;
   let results = cache.geo_data_entity_query_results.as_ref()?;
-  let labels = series
-    .categories
-    .first()
-    .map(|level| level.points.as_slice());
+  let labels = series.categories.first().map(Vec::as_slice);
   let ids = data
     .and_then(|data| data.strings(cx::StringDimensionType::EntityId))
     .and_then(|dimension| dimension.levels.first())
-    .map(|level| level.points.as_slice());
+    .map(Vec::as_slice);
   let sources = results
     .geo_data_entity_query_result
     .iter()
@@ -720,8 +715,8 @@ impl<'a> MapLegend<'a> {
     );
     let em = style.font_size_pt;
     let caption = worksheet_series_legend_name(series, ui_language);
-    let labels = [ramp.minimum, ramp.maximum]
-      .map(|value| format_chart_number(value, series.number_format.as_deref()));
+    let labels =
+      [ramp.minimum, ramp.maximum].map(|value| format_chart_number(value, series.number_format));
     let caption_width = metrics.measure_text(&caption, &style);
     let reserve = !source.overlay.is_some_and(|overlay| overlay.as_bool());
     let side = source.pos.unwrap_or(cx::SidePos::R);

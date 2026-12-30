@@ -36,6 +36,9 @@
             "InitialVersion": "Office2021"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {

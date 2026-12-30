@@ -820,6 +820,7 @@ pub struct FormControlProperties {
 #[sdk(no_prefix_only, xml_header, qname = "x14:slicers")]
 pub struct Slicers {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  pub mc_ignorable: Option<Vec<crate::common::XmlNamespace>>,
   /// Defines the Slicer Class.
   #[sdk(child(qname = "x14:slicer"))]
   pub slicer: Vec<Slicer>,
@@ -829,12 +830,16 @@ pub struct Slicers {
 #[sdk(no_prefix_only, xml_header, qname = "x14:slicerCacheDefinition")]
 pub struct SlicerCacheDefinition {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  pub mc_ignorable: Option<Vec<crate::common::XmlNamespace>>,
   /// name
   #[sdk(attr(qname = ":name"))]
   pub name: crate::simple_type::StringValue,
   /// sourceName
   #[sdk(attr(qname = ":sourceName"))]
   pub source_name: crate::simple_type::StringValue,
+  /// Unique identifier.
+  #[sdk(attr(qname = "xr10:uid"))]
+  pub uid: Option<crate::simple_type::StringValue>,
   /// Defines the SlicerCachePivotTables Class.
   #[sdk(child(qname = "x14:pivotTables"))]
   pub slicer_cache_pivot_tables: Option<SlicerCachePivotTables>,
@@ -2047,6 +2052,9 @@ pub struct Slicer {
   /// rowHeight
   #[sdk(attr(qname = ":rowHeight"))]
   pub row_height: crate::simple_type::UInt32Value,
+  /// Unique identifier.
+  #[sdk(attr(qname = "xr10:uid"))]
+  pub uid: Option<crate::simple_type::StringValue>,
   /// Defines the ExtensionList Class.
   #[sdk(child(qname = "x14:extLst"))]
   pub extension_list: Option<ExtensionList>,

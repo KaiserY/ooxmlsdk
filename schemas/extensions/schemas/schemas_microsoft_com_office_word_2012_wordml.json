@@ -1,0 +1,27 @@
+{
+  "Types": [
+    {
+      "Name": "w15:CT_CommentsEx/w15:commentsEx",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w15:CT_People/w15:people",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "w15:CT_Person/w15:person",
+      "AddAttributes": [
+        {
+          "QName": "w15:contact",
+          "PropertyName": "Contact",
+          "Type": "StringValue",
+          "PropertyComments": "Legacy contact identity"
+        }
+      ]
+    }
+  ]
+}

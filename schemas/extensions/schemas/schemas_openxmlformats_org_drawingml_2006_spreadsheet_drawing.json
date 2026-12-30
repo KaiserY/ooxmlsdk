@@ -1,0 +1,75 @@
+{
+  "Xmlns": [
+    "xdr:CT_TwoCellAnchor/xdr:twoCellAnchor"
+  ],
+  "Types": [
+    {
+      "Name": "xdr:CT_Drawing/xdr:wsDr",
+      "ExtraXmlns": [
+        "xdr"
+      ],
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:twoCellAnchor",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "xdr:CT_Picture/xdr:pic",
+      "Children": [
+        {
+          "Name": "a:CT_BlipFillProperties2/xdr:blipFill",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "xdr:CT_TwoCellAnchor/xdr:twoCellAnchor",
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "xdr:CT_OneCellAnchor/xdr:oneCellAnchor",
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "xdr:CT_GroupShape/xdr:grpSp",
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

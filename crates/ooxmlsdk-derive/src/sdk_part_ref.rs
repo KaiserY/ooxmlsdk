@@ -329,16 +329,6 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
       }
     }
   });
-  let root_to_bytes_arms = root_variants.clone().map(|(variant, _)| {
-    let attrs = cfg_attrs(&variant.attrs);
-    let variant_ident = &variant.ident;
-    quote! {
-      #( #attrs )*
-      Self::#variant_ident(root) => {
-        crate::sdk::SdkType::write_to(root.as_ref(), &mut bytes)?;
-      },
-    }
-  });
   let root_write_to_arms = root_variants.clone().map(|(variant, _)| {
     let attrs = cfg_attrs(&variant.attrs);
     let variant_ident = &variant.ident;
@@ -456,10 +446,8 @@ pub(crate) fn expand_sdk_part_ref(input: &DeriveInput) -> syn::Result<proc_macro
       #( #root_accessor_methods )*
 
       pub fn to_bytes(&self) -> Result<Vec<u8>, crate::common::SdkError> {
-        let mut bytes = Vec::with_capacity(32);
-        match self {
-          #( #root_to_bytes_arms )*
-        }
+        let mut bytes = Vec::with_capacity(crate::sdk::XML_PART_CAPACITY);
+        self.write_to(&mut bytes)?;
         Ok(bytes)
       }
 

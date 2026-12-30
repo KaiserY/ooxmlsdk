@@ -8,12 +8,12 @@ use crate::error::Result;
 use crate::fonts::EmbeddedFontSet;
 use crate::options::FieldUpdateDateTime;
 
-use super::drawingml::color::Color;
 use super::drawingml::table::{TableStyle, TableStyleList};
 use super::drawingml::text_body::TextBody;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
 use super::presentation::PresentationFragmentHandler;
 use super::slide::{SlidePersist, SlideSize};
+use crate::common::drawingml_color::{Color, ResolvedColor};
 
 #[derive(Debug, Default)]
 pub(crate) struct PowerPointImport {
@@ -214,8 +214,8 @@ impl PowerPointImport {
     &self,
     color: &Color,
     placeholder_color: Option<&Color>,
-  ) -> Option<super::drawingml::color::ResolvedColor> {
-    let mut scheme_resolver = |token| self.get_scheme_color_record(token).cloned();
+  ) -> Option<ResolvedColor> {
+    let mut scheme_resolver = |token| self.get_scheme_color_record(token);
     color.resolve_rgb(&mut scheme_resolver, placeholder_color)
   }
 
@@ -224,12 +224,8 @@ impl PowerPointImport {
     slide: &SlidePersist,
     color: &Color,
     placeholder_color: Option<&Color>,
-  ) -> Option<super::drawingml::color::ResolvedColor> {
-    let mut scheme_resolver = |token| {
-      self
-        .get_scheme_color_record_for_slide(slide, token)
-        .cloned()
-    };
+  ) -> Option<ResolvedColor> {
+    let mut scheme_resolver = |token| self.get_scheme_color_record_for_slide(slide, token);
     color.resolve_rgb(&mut scheme_resolver, placeholder_color)
   }
 

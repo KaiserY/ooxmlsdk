@@ -384,7 +384,8 @@
             "Name": "a:CT_GraphicalObject/a:graphic"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "wp:CT_Anchor/wp:anchor",
@@ -432,7 +433,8 @@
             {
               "Name": "RequiredValidator"
             }
-          ]
+          ],
+          "Required": false
         },
         {
           "QName": ":behindDoc",
@@ -602,13 +604,28 @@
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "a:CT_Point2D/wp:simplePos"
+            "Name": "a:CT_Point2D/wp:simplePos",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
-            "Name": "wp:CT_PosH/wp:positionH"
+            "Name": "wp:CT_PosH/wp:positionH",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
-            "Name": "wp:CT_PosV/wp:positionV"
+            "Name": "wp:CT_PosV/wp:positionV",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "a:CT_PositiveSize2D/wp:extent"
@@ -652,7 +669,12 @@
             ]
           },
           {
-            "Name": "a:CT_NonVisualDrawingProps/wp:docPr"
+            "Name": "a:CT_NonVisualDrawingProps/wp:docPr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "a:CT_NonVisualGraphicFrameProperties/wp:cNvGraphicFramePr",
@@ -684,6 +706,17 @@
             "InitialVersion": "Office2010"
           }
         ]
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "wp:positionH",
+            "Children": [
+              "wp:positionH",
+              "wp:positionV"
+            ]
+          }
+        ]
       }
     },
     {
@@ -708,7 +741,23 @@
       "Summary": "Simple Positioning Coordinates.",
       "BaseClass": "Point2DType",
       "IsDerived": true,
-      "IsLeafElement": true
+      "IsLeafElement": true,
+      "Attributes": [
+        {
+          "QName": ":x",
+          "PropertyName": "X",
+          "Type": "CoordinateValue",
+          "PropertyComments": "X-Axis Coordinate",
+          "Required": true
+        },
+        {
+          "QName": ":y",
+          "PropertyName": "Y",
+          "Type": "CoordinateValue",
+          "PropertyComments": "Y-Axis Coordinate",
+          "Required": true
+        }
+      ]
     },
     {
       "Name": "a:CT_Point2D/",
@@ -784,7 +833,7 @@
         {
           "QName": ":l",
           "PropertyName": "LeftEdge",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Additional Extent on Left Edge",
           "Validators": [
             {
@@ -811,7 +860,7 @@
         {
           "QName": ":t",
           "PropertyName": "TopEdge",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Additional Extent on Top Edge",
           "Validators": [
             {
@@ -838,7 +887,7 @@
         {
           "QName": ":r",
           "PropertyName": "RightEdge",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Additional Extent on Right Edge",
           "Validators": [
             {
@@ -865,7 +914,7 @@
         {
           "QName": ":b",
           "PropertyName": "BottomEdge",
-          "Type": "Int64Value",
+          "Type": "CoordinateValue",
           "PropertyComments": "Additional Extent on Bottom Edge",
           "Validators": [
             {

@@ -231,7 +231,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_SideDirectionTransition/p14:vortex",
@@ -781,7 +782,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_SectionList/p14:sectionLst",
@@ -807,7 +809,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_BrowseMode/p14:browseMode",
@@ -897,7 +900,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_DefaultImageDpi/p14:defaultImageDpi",
@@ -919,7 +923,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_DiscardImageEditData/p14:discardImageEditData",
@@ -941,7 +946,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_ShowMediaControls/p14:showMediaCtrls",
@@ -963,7 +969,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_LaserTraceList/p14:laserTraceLst",
@@ -996,7 +1003,8 @@
       "BaseClass": "RandomIdType",
       "IsDerived": true,
       "IsLeafElement": true,
-      "Version": "Office2010"
+      "Version": "Office2010",
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_RandomId/p14:modId",
@@ -1005,7 +1013,8 @@
       "BaseClass": "RandomIdType",
       "IsDerived": true,
       "IsLeafElement": true,
-      "Version": "Office2010"
+      "Version": "Office2010",
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_RandomId/",
@@ -1583,7 +1592,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_SectionSlideIdListEntry/p14:sldId",
@@ -1621,7 +1631,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_SectionSlideIdList/p14:sldIdLst",
@@ -1645,7 +1656,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_Section/p14:section",
@@ -1715,7 +1727,8 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p14:CT_LaserTracePoint/p14:tracePt",

@@ -24,9 +24,9 @@ use ooxmlsdk::schemas::{a14, cdr};
 use ooxmlsdk::sdk::SdkPart;
 
 use crate::common;
+use crate::common::drawingml_color::{Color, SchemeColor};
 use crate::error::Result;
 use crate::model::{ImageCrop, RgbColor};
-use crate::pptx::drawingml::color::{Color, RgbHexColor, SchemeColor};
 use crate::pptx::drawingml::shape::{FontStyleReference, ShapeStyleReference, ShapeStyleRefs};
 use crate::pptx::drawingml::text_body::{ParagraphLineSpacing, paragraph_line_spacing};
 use crate::pptx::drawingml::theme::{ThemeColorScheme, ThemeFormatScheme};
@@ -1538,6 +1538,7 @@ impl DrawingObjectModel {
       xdr::GroupShapeChoice::ConnectionShape(shape) => Self::from_connection_shape(shape),
       xdr::GroupShapeChoice::Picture(picture) => Self::from_picture(picture),
       xdr::GroupShapeChoice::ContentPart(part) => Self::from_content_part(&part.relationship_id),
+      xdr::GroupShapeChoice::AlternateContent(_) => return None,
     })
   }
 }
@@ -2515,7 +2516,7 @@ fn xdr_shape_style_refs(style: &xdr::ShapeStyle) -> ShapeStyleRefs {
         .line_reference
         .line_reference_choice
         .as_ref()
-        .and_then(Color::from_line_reference_choice),
+        .map(Color::from),
     },
     fill_reference: ShapeStyleReference {
       index: style.fill_reference.index,
@@ -2523,7 +2524,7 @@ fn xdr_shape_style_refs(style: &xdr::ShapeStyle) -> ShapeStyleRefs {
         .fill_reference
         .fill_reference_choice
         .as_ref()
-        .and_then(Color::from_fill_reference_choice),
+        .map(Color::from),
     },
     effect_reference: ShapeStyleReference {
       index: style.effect_reference.index,
@@ -2531,7 +2532,7 @@ fn xdr_shape_style_refs(style: &xdr::ShapeStyle) -> ShapeStyleRefs {
         .effect_reference
         .effect_reference_choice
         .as_ref()
-        .and_then(Color::from_effect_reference_choice),
+        .map(Color::from),
     },
     font_reference: FontStyleReference {
       index: style.font_reference.index,
@@ -2539,7 +2540,7 @@ fn xdr_shape_style_refs(style: &xdr::ShapeStyle) -> ShapeStyleRefs {
         .font_reference
         .font_reference_choice
         .as_ref()
-        .and_then(Color::from_font_reference_choice),
+        .map(Color::from),
     },
   }
 }
@@ -2549,7 +2550,7 @@ fn shape_style_font_color(style: Option<&xdr::ShapeStyle>) -> Option<Color> {
   reference
     .font_reference_choice
     .as_ref()
-    .and_then(Color::from_font_reference_choice)
+    .map(Color::from)
     .or_else(|| {
       // DrawingML defines tx1 as the default placeholder text color when a
       // fontRef omits its color child. LibreOffice's ShapeStyleContext applies
@@ -2603,9 +2604,7 @@ fn drawingml_pattern_fill(fill: &a::PatternFill) -> Option<common::PatternFill> 
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
   {
-    Some(choice) => {
-      Color::from_foreground_color_choice(choice).and_then(resolve_drawingml_pattern_color)?
-    }
+    Some(choice) => resolve_drawingml_pattern_color(Color::from(choice))?,
     None => common::Color {
       r: 0,
       g: 0,
@@ -2618,9 +2617,7 @@ fn drawingml_pattern_fill(fill: &a::PatternFill) -> Option<common::PatternFill> 
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
   {
-    Some(choice) => {
-      Color::from_background_color_choice(choice).and_then(resolve_drawingml_pattern_color)?
-    }
+    Some(choice) => resolve_drawingml_pattern_color(Color::from(choice))?,
     None => common::Color {
       r: u8::MAX,
       g: u8::MAX,
@@ -2638,10 +2635,7 @@ fn drawingml_pattern_fill(fill: &a::PatternFill) -> Option<common::PatternFill> 
 fn resolve_drawingml_pattern_color(color: Color) -> Option<common::Color> {
   let mut scheme_resolver = |value| {
     let color = default_scheme_color(value)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    Some(Color::from(color))
   };
   let color = color.resolve_rgb(&mut scheme_resolver, None)?;
   Some(common::Color {
@@ -2653,7 +2647,7 @@ fn resolve_drawingml_pattern_color(color: Color) -> Option<common::Color> {
 }
 
 fn solid_fill_color(fill: &a::SolidFill) -> Option<Color> {
-  Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)
+  fill.solid_fill_choice.as_ref().map(Color::from)
 }
 
 fn drawingml_run_color(properties: &a::RunProperties) -> Option<Color> {

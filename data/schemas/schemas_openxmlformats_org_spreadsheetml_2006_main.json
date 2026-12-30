@@ -1,5 +1,13 @@
 {
   "TargetNamespace": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+  "AlternateContentChoices": [
+    "x:CT_Controls/x:controls",
+    "x:CT_OleObjects/x:oleObjects",
+    "x:CT_CellXfs/x:cellXfs",
+    "x:CT_Dxfs/x:dxfs",
+    "x:CT_Fills/x:fills",
+    "x:CT_Fonts/x:fonts"
+  ],
   "Types": [
     {
       "Name": "x:CT_Extension/x:ext",
@@ -42,7 +50,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CalcChain/x:calcChain",
@@ -121,6 +130,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -195,6 +207,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -318,6 +333,12 @@
           "PropertyName": "SupportAdvancedDrill",
           "Type": "BooleanValue",
           "PropertyComments": "supportAdvancedDrill"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -448,6 +469,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -490,6 +514,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -922,6 +949,12 @@
           "PropertyName": "CustomListSort",
           "Type": "BooleanValue",
           "PropertyComments": "customListSort"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -1129,6 +1162,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1280,6 +1316,12 @@
           "PropertyName": "ApplyWidthHeightFormats",
           "Type": "BooleanValue",
           "PropertyComments": "Apply Width / Height Formats"
+        },
+        {
+          "QName": "xr16:uid",
+          "PropertyName": "Xr16Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 16 Unique Identifier"
         }
       ],
       "Children": [
@@ -1312,6 +1354,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1332,6 +1377,12 @@
           "PropertyName": "UniqueCount",
           "Type": "UInt32Value",
           "PropertyComments": "Unique String Count"
+        },
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
         }
       ],
       "Children": [
@@ -1498,6 +1549,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1625,6 +1679,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1658,6 +1715,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1667,6 +1727,14 @@
       "Part": "WorksheetPart",
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ],
       "Children": [
         {
           "Name": "x:CT_SheetPr/x:sheetPr",
@@ -2086,6 +2154,27 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:drawing",
+            "Children": [
+              "x:legacyDrawing"
+            ]
+          },
+          {
+            "Before": "x:controls",
+            "Children": [
+              "x:controls"
+            ]
+          }
+        ]
       }
     },
     {
@@ -2095,6 +2184,14 @@
       "Part": "ChartsheetPart",
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ],
       "Children": [
         {
           "Name": "x:CT_ChartsheetPr/x:sheetPr",
@@ -2266,6 +2363,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -2275,6 +2375,14 @@
       "Part": "DialogsheetPart",
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xr6:uid",
+          "PropertyName": "Xr6Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 6 Unique Identifier"
+        }
+      ],
       "Children": [
         {
           "Name": "x:CT_SheetPr/x:sheetPr",
@@ -2483,6 +2591,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -2613,6 +2724,14 @@
       "Part": "WorkbookStylesPart",
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ],
       "Children": [
         {
           "Name": "x:CT_NumFmts/x:numFmts",
@@ -2751,6 +2870,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -2799,6 +2921,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -2955,6 +3080,12 @@
           "PropertyName": "ConnectionId",
           "Type": "UInt32Value",
           "PropertyComments": "Connection ID"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -3023,6 +3154,9 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -3074,6 +3208,12 @@
           "PropertyName": "Conformance",
           "Type": "EnumValue\u003CDocumentFormat.OpenXml.Spreadsheet.ConformanceClass\u003E",
           "PropertyComments": "conformance"
+        },
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
         }
       ],
       "Children": [
@@ -3092,6 +3232,11 @@
         {
           "Name": "x15ac:CT_AbsolutePath/x15ac:absPath",
           "PropertyName": "AbsolutePath"
+        },
+        {
+          "Name": "xr:CT_RevisionPtr/xr:revisionPtr",
+          "PropertyName": "RevisionPtr",
+          "PropertyComments": "Defines the RevisionPtr Class."
         },
         {
           "Name": "x:CT_WorkbookProtection/x:workbookProtection",
@@ -3182,6 +3327,15 @@
               }
             ],
             "InitialVersion": "Office2013"
+          },
+          {
+            "Name": "xr:CT_RevisionPtr/xr:revisionPtr",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ],
+            "InitialVersion": "Office2016"
           },
           {
             "Name": "x:CT_WorkbookProtection/x:workbookProtection",
@@ -3286,6 +3440,19 @@
               {
                 "Max": 1
               }
+            ]
+          }
+        ]
+      },
+      "Mce": {
+        "Ignorable": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:workbookPr",
+            "Children": [
+              "x15ac:absPath"
             ]
           }
         ]
@@ -3569,7 +3736,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CustomFilter/x:customFilter",
@@ -3756,6 +3924,12 @@
               "Name": "OfficeVersionValidator"
             }
           ]
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -3783,6 +3957,16 @@
               }
             ],
             "InitialVersion": "Office2010"
+          }
+        ]
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "x:text",
+            "Children": [
+              "x:commentPr"
+            ]
           }
         ]
       }
@@ -4287,6 +4471,12 @@
           "PropertyName": "SingleSignOnId",
           "Type": "StringValue",
           "PropertyComments": "singleSignOnId"
+        },
+        {
+          "QName": "xr16:uid",
+          "PropertyName": "Xr16Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 16 Unique Identifier"
         }
       ],
       "Children": [
@@ -8601,6 +8791,10 @@
             ]
           }
         ]
+      },
+      "HasXmlnsFields": true,
+      "Mce": {
+        "Ignorable": false
       }
     },
     {
@@ -9048,6 +9242,7 @@
       "Name": "x:CT_RPrElt/x:rPr",
       "ClassName": "RunProperties",
       "Summary": "Run Properties.",
+      "CompositeType": "XsdRepeatableChoice",
       "BaseClass": "OpenXmlCompositeElement",
       "Children": [
         {
@@ -10923,7 +11118,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "x:f",
+        "x:extLst"
+      ]
     },
     {
       "Name": "x:CT_Cell/",
@@ -11798,7 +11997,10 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "x:extLst"
+      ]
     },
     {
       "Name": "x:CT_Col/x:col",
@@ -12419,7 +12621,7 @@
         {
           "QName": ":firstPageNumber",
           "PropertyName": "FirstPageNumber",
-          "Type": "UInt32Value",
+          "Type": "Int64Value",
           "PropertyComments": "First Page Number"
         },
         {
@@ -12637,6 +12839,12 @@
           "PropertyName": "Reference",
           "Type": "StringValue",
           "PropertyComments": "Cell or Range Reference"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -12877,6 +13085,12 @@
           "PropertyName": "Display",
           "Type": "StringValue",
           "PropertyComments": "Display String"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ]
     },
@@ -13746,6 +13960,12 @@
               "Name": "RequiredValidator"
             }
           ]
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -13788,6 +14008,17 @@
               {
                 "Max": 1
               }
+            ]
+          }
+        ]
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "Before": "x12ac:list",
+            "Children": [
+              "x12ac:list",
+              "x:formula1"
             ]
           }
         ]
@@ -15514,6 +15745,12 @@
               "Name": "RequiredValidator"
             }
           ]
+        },
+        {
+          "QName": "x16r2:formatCode16",
+          "PropertyName": "X16r2FormatCode16",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 2 Number Format Code"
         }
       ]
     },
@@ -15611,7 +15848,7 @@
       "Name": "x:CT_Font/x:font",
       "ClassName": "Font",
       "Summary": "Font Properties.",
-      "CompositeType": "OneSequence",
+      "CompositeType": "XsdRepeatableChoice",
       "BaseClass": "OpenXmlCompositeElement",
       "Children": [
         {
@@ -16091,6 +16328,12 @@
           "PropertyName": "Count",
           "Type": "UInt32Value",
           "PropertyComments": "Table Style Count"
+        },
+        {
+          "QName": "xr9:uid",
+          "PropertyName": "Xr9Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 9 Unique Identifier"
         }
       ],
       "Children": [
@@ -16187,6 +16430,12 @@
           "PropertyName": "CustomBuiltin",
           "Type": "BooleanValue",
           "PropertyComments": "Custom Built In"
+        },
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -16619,7 +16868,7 @@
       ],
       "Children": [
         {
-          "Name": "x:ST_Xstring/x:v",
+          "Name": "x:CT_Xstring/x:v",
           "PropertyName": "Xstring",
           "PropertyComments": "Value"
         }
@@ -16628,7 +16877,7 @@
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "x:ST_Xstring/x:v",
+            "Name": "x:CT_Xstring/x:v",
             "Occurs": [
               {
                 "Max": 1
@@ -16808,6 +17057,17 @@
             "InitialVersion": "Office2010"
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "x:oleItem",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -16888,7 +17148,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_DdeLink/x:ddeLink",
@@ -16990,7 +17251,10 @@
             ]
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "r"
+      ]
     },
     {
       "Name": "x:CT_ExternalSheetName/x:sheetName",
@@ -17102,6 +17366,12 @@
           "PropertyName": "TotalsRowCellStyle",
           "Type": "StringValue",
           "PropertyComments": "Totals Row Style Name"
+        },
+        {
+          "QName": "xr3:uid",
+          "PropertyName": "Xr3Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 3 Unique Identifier"
         }
       ],
       "Children": [
@@ -17360,7 +17630,7 @@
       ],
       "Children": [
         {
-          "Name": "x:ST_Xstring/x:v",
+          "Name": "x:CT_Xstring/x:v",
           "PropertyName": "Xstring",
           "PropertyComments": "Topic Value"
         },
@@ -17375,7 +17645,7 @@
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "x:ST_Xstring/x:v"
+            "Name": "x:CT_Xstring/x:v"
           },
           {
             "Name": "x:CT_Xstring/x:stp",
@@ -17785,7 +18055,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_BookView/x:workbookView",
@@ -17871,6 +18142,12 @@
           "PropertyName": "AutoFilterDateGrouping",
           "Type": "BooleanValue",
           "PropertyComments": "AutoFilter Date Grouping"
+        },
+        {
+          "QName": "xr2:uid",
+          "PropertyName": "Xr2Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
         }
       ],
       "Children": [
@@ -17994,6 +18271,12 @@
           "PropertyName": "WorkbookParameter",
           "Type": "BooleanValue",
           "PropertyComments": "Workbook Parameter (Server)"
+        },
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
         }
       ]
     },
@@ -18248,7 +18531,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_PivotHierarchyExtension/x:ext",
@@ -18300,7 +18584,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_PivotFieldExtension/x:ext",
@@ -18352,7 +18637,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CacheSourceExtension/x:ext",
@@ -18404,7 +18690,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_OleItem/x:oleItem",
@@ -19088,7 +19375,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_LegacyDrawing/x:legacyDrawing",
@@ -19446,7 +19734,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_DataRefs/x:dataRefs",
@@ -20230,7 +20519,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_Items/x:items",
@@ -20306,7 +20596,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_WorksheetSource/x:worksheetSource",
@@ -20404,7 +20695,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CommentPr/x:commentPr",
@@ -20696,7 +20988,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_Top10/x:top10",
@@ -20955,7 +21248,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_PivotFilterExtension/x:ext",
@@ -21015,7 +21309,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_QueryTableExtension/x:ext",
@@ -21067,7 +21362,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_DbPr/x:dbPr",
@@ -21453,7 +21749,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_ConnectionExtension/x:ext",
@@ -21513,7 +21810,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_TextFields/x:textFields",
@@ -21771,7 +22069,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CacheFieldExtension/x:ext",
@@ -21831,7 +22130,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_FieldsUsage/x:fieldsUsage",
@@ -21915,7 +22215,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CacheHierarchyExtension/x:ext",
@@ -21975,7 +22276,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CalculatedMemberExtensionList/x:extLst",
@@ -21997,7 +22299,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CalculatedMemberExtension/x:ext",
@@ -22057,7 +22360,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_DataFieldExtensionList/x:extLst",
@@ -22079,7 +22383,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_DataFieldExtension/x:ext",
@@ -22139,7 +22444,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_PivotFilterExtensionList/x:extLst",
@@ -22161,7 +22467,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_QueryTableRefresh/x:queryTableRefresh",
@@ -22288,7 +22595,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_SheetCalcPr/x:sheetCalcPr",
@@ -22590,7 +22898,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_WorksheetExtension/x:ext",
@@ -22698,7 +23007,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_NumFmts/x:numFmts",
@@ -23076,7 +23386,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_StylesheetExtension/x:ext",
@@ -23152,7 +23463,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_Location/x:location",
@@ -23733,7 +24045,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_pivotTableDefinitionExtension/x:ext",
@@ -23809,7 +24122,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_CacheSource/x:cacheSource",
@@ -24220,7 +24534,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_PivotCacheDefinitionExtension/x:ext",
@@ -24336,7 +24651,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_ExternalSheetNames/x:sheetNames",
@@ -24500,7 +24816,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_TableExtension/x:ext",
@@ -24560,7 +24877,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_FileVersion/x:fileVersion",
@@ -25148,8 +25466,18 @@
           "PropertyName": "ForceFullCalculation",
           "Type": "BooleanValue",
           "PropertyComments": "Force Full Calculation"
+        },
+        {
+          "QName": "hs:hclCalcId",
+          "PropertyName": "HsHclCalcId",
+          "Type": "StringValue",
+          "PropertyComments": "Haansoft Calculation Identifier"
         }
-      ]
+      ],
+      "HasXmlnsFields": true,
+      "Mce": {
+        "Ignorable": true
+      }
     },
     {
       "Name": "x:CT_OleSize/x:oleSize",
@@ -25367,7 +25695,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "x:CT_WorkbookExtension/x:ext",
@@ -25523,7 +25852,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     }
   ],
   "Enums": [
@@ -27551,6 +27881,10 @@
           "Comments": "Ends With",
           "Value": "endsWith",
           "Name": "EndsWith"
+        },
+        {
+          "Value": "expression",
+          "Name": "Expression"
         }
       ]
     },
@@ -28873,6 +29207,10 @@
           "Comments": "Very Hidden",
           "Value": "veryHidden",
           "Name": "VeryHidden"
+        },
+        {
+          "Value": "show",
+          "Name": "Show"
         }
       ]
     },

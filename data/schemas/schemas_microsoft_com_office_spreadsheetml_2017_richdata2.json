@@ -334,6 +334,9 @@
             "InitialVersion": "Office2019"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -389,6 +392,9 @@
             "InitialVersion": "Office2019"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -925,7 +931,16 @@
       "Summary": "Defines the SupportingPropertyBagValue Class.",
       "BaseClass": "OpenXmlLeafTextElement",
       "IsLeafText": true,
-      "Version": "Office2019"
+      "Version": "Office2019",
+      "Attributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue\u003CDocumentFormat.OpenXml.SpaceProcessingModeValues\u003E",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ],
+      "ValueAlias": true
     },
     {
       "Name": "xlrd2:CT_SupportingPropertyBagStructure/xlrd2:s",

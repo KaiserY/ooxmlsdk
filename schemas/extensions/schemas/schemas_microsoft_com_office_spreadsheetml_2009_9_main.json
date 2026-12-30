@@ -1,0 +1,83 @@
+{
+  "Xmlns": [
+    "x14:CT_ConditionalFormatting/x14:conditionalFormatting",
+    "x14:CT_DataValidations/x14:dataValidations",
+    "x14:CT_PivotTableDefinition/x14:pivotTableDefinition",
+    "x14:CT_SparklineGroups/x14:sparklineGroups",
+    "x14:CT_SparklineGroup/x14:sparklineGroup"
+  ],
+  "Types": [
+    {
+      "Name": "x14:CT_Cfvo/x14:cfvo",
+      "AddAttributes": [
+        {
+          "QName": ":value",
+          "PropertyName": "Value",
+          "Type": "StringValue",
+          "PropertyComments": "Value"
+        }
+      ]
+    },
+    {
+      "Name": "x:CT_Dxf/x14:dxf",
+      "ExtraXmlns": [
+        "x"
+      ]
+    },
+    {
+      "Name": "x14:CT_DataValidation/x14:dataValidation",
+      "AddAttributes": [
+        {
+          "QName": "xr:uid",
+          "PropertyName": "XrUid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision Unique Identifier"
+        }
+      ]
+    },
+    {
+      "Name": "x14:CT_SparklineGroup/x14:sparklineGroup",
+      "AddAttributes": [
+        {
+          "QName": "xr2:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Sparkline Group Unique ID"
+        }
+      ]
+    },
+    {
+      "Name": "x14:CT_Slicers/x14:slicers",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x14:CT_SlicerCacheDefinition/x14:slicerCacheDefinition",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
+        }
+      ]
+    },
+    {
+      "Name": "x14:CT_Slicer/x14:slicer",
+      "AddAttributes": [
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
+        }
+      ]
+    }
+  ]
+}

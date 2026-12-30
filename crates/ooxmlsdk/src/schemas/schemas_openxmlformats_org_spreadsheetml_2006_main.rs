@@ -4989,7 +4989,7 @@ pub struct Run {
   pub run_properties: Option<RunProperties>,
   /// Text
   #[sdk(child(qname = "x:t"))]
-  pub text: std::boxed::Box<Text>,
+  pub text: Text,
 }
 /// Phonetic Run.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -5003,7 +5003,7 @@ pub struct PhoneticRun {
   pub ending_base_index: crate::simple_type::UInt32Value,
   /// Text
   #[sdk(child(qname = "x:t"))]
-  pub text: std::boxed::Box<Text>,
+  pub text: Text,
 }
 /// Phonetic Properties.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -5596,7 +5596,7 @@ pub struct Cell {
   pub show_phonetic: Option<crate::simple_type::BooleanValue>,
   /// Formula
   #[sdk(child(qname = "x:f"))]
-  pub cell_formula: Option<CellFormula>,
+  pub cell_formula: Option<std::boxed::Box<CellFormula>>,
   /// Cell Value
   #[sdk(child(qname = "x:v"))]
   pub cell_value: Option<CellValue>,
@@ -5605,7 +5605,7 @@ pub struct Cell {
   pub inline_string: Option<std::boxed::Box<InlineString>>,
   /// Future Feature Data Storage Area
   #[sdk(child(qname = "x:extLst"))]
-  pub extension_list: Option<ExtensionList>,
+  pub extension_list: Option<std::boxed::Box<ExtensionList>>,
 }
 /// New Cell Data.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -5844,7 +5844,7 @@ pub struct Row {
   pub cell: Vec<Cell>,
   /// Defines the ExtensionList Class.
   #[sdk(child(qname = "x:extLst"))]
-  pub extension_list: Option<ExtensionList>,
+  pub extension_list: Option<std::boxed::Box<ExtensionList>>,
 }
 /// Column Width and Formatting.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -7682,7 +7682,7 @@ pub struct Value {
   pub value_type: Option<DdeValues>,
   /// DDE Link Value
   #[sdk(child(qname = "x:val"))]
-  pub dde_link_value: std::boxed::Box<DdeLinkValue>,
+  pub dde_link_value: DdeLinkValue,
 }
 /// OLE Link Items.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -7691,7 +7691,8 @@ pub struct OleItems {
   #[sdk(
         choice(
             child(variant = XOleItem, qname = "x:oleItem"),
-            child(variant = X14OleItem, boxed, qname = "x14:oleItem")
+            child(variant = X14OleItem, boxed, qname = "x14:oleItem"),
+            child(variant = AlternateContent, boxed, qname = "mc:AlternateContent")
         )
     )]
   pub ole_items_choice: Vec<OleItemsChoice>,
@@ -7734,7 +7735,7 @@ pub struct DdeLink {
 }
 /// OLE Link.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(no_prefix_only, qname = "x:oleLink")]
+#[sdk(no_prefix_only, extra_xmlns("r"), qname = "x:oleLink")]
 pub struct OleLink {
   /// OLE Link Relationship
   #[sdk(attr(qname = "r:id"))]
@@ -7884,7 +7885,7 @@ pub struct Topic {
   pub value_type: Option<VolatileValues>,
   /// Topic Value
   #[sdk(child(qname = "x:v"))]
-  pub xstring: std::boxed::Box<CellValue>,
+  pub xstring: CellValue,
   /// Strings in Subtopic.
   #[sdk(child(qname = "x:stp"))]
   pub subtopic: Vec<Subtopic>,
@@ -11191,6 +11192,7 @@ pub enum OleItemsChoice {
   XOleItem(OleItem),
   /// Defines the OleItem Class.
   X14OleItem(std::boxed::Box<crate::schemas::x14::OleItem>),
+  AlternateContent(std::boxed::Box<crate::schemas::mc::AlternateContent>),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConditionalFormattingRuleExtensionChoice {

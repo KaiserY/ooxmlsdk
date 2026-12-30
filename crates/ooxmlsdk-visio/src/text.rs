@@ -37,24 +37,12 @@ pub fn read_shape_text(shape: &Shape) -> Vec<TextRun> {
 /// Replace the shape's `Text` child. Other children, such as `PinX`, stay
 /// where they are.
 pub fn write_shape_text(shape: &mut Shape, runs: &[TextRun]) {
-  let first = shape
-    .shape_choice
-    .iter()
-    .position(|choice| matches!(choice, ShapeChoice::Text(_)));
-  shape
-    .shape_choice
-    .retain(|choice| !matches!(choice, ShapeChoice::Text(_)));
-  if runs.is_empty() {
-    return;
-  }
-  let text = ShapeChoice::Text(Text {
-    text_choice: runs.iter().map(run_to_choice).collect(),
+  let text = (!runs.is_empty()).then(|| {
+    ShapeChoice::Text(Text {
+      text_choice: runs.iter().map(run_to_choice).collect(),
+    })
   });
-  if let Some(index) = first {
-    shape.shape_choice.insert(index, text);
-  } else {
-    shape.shape_choice.push(text);
-  }
+  crate::sheet::replace_shape_child(shape, |item| matches!(item, ShapeChoice::Text(_)), text);
 }
 
 fn run_to_choice(run: &TextRun) -> TextChoice {

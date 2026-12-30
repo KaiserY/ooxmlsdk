@@ -47,6 +47,7 @@ mod page_background;
 mod picture_bullet;
 mod properties;
 mod revision_recovery;
+mod run_properties;
 mod section_fields;
 mod settings;
 mod style_name_recovery;
@@ -67,6 +68,10 @@ mod vml_recovery;
 mod vml_textpath;
 mod wordprocessing_chunk;
 
+use self::run_properties::{
+  DirectRunProperties, RunFontSlots, RunProps, RunSpan, RunSpans,
+  paragraph_mark_run_properties_run_style,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -104,6 +109,10 @@ use ooxmlsdk::simple_type::{
 use ooxmlsdk::units as sdk_units;
 use smallvec::SmallVec;
 
+use crate::common::drawingml_color::{
+  Color, ColorTransformation, ColorTransformationKind, RgbHexColor,
+  resolve_word_fixed_output_effect_rgb, resolve_word_text_fill_rgb,
+};
 use crate::common::drawingml_image_effects::{
   ImageEffect, ImageEffectColorResolver, ResolvedEffectColor,
 };
@@ -116,10 +125,6 @@ use crate::localization::{
 use crate::model::{common_rgb, drawingml_kerning_minimum_size_pt};
 use crate::options::{
   FieldUpdateDateTime, LayoutActionOptions, LayoutDiagnosticsOptions, LayoutOptions,
-};
-use crate::pptx::drawingml::color::{
-  Color, ColorTransformation, ColorTransformationKind, RgbHexColor,
-  resolve_word_fixed_output_effect_rgb, resolve_word_text_fill_rgb,
 };
 use crate::pptx::drawingml::text_list_style::TextListStyle;
 use crate::render::chart as shared_chart;
@@ -9674,7 +9679,7 @@ fn paragraph_inlines_with_policy(
         push_run_or_complex_field(
           run,
           &mut inlines,
-          base_style.clone(),
+          &base_style,
           RunImportContext {
             run_revision_default: inline_context.run_revision_default,
             styles,
@@ -9800,7 +9805,7 @@ fn paragraph_inlines_with_policy(
         push_run(
           &run,
           &mut inlines,
-          base_style.clone(),
+          &base_style,
           styles,
           images,
           hyperlinks,
@@ -10028,7 +10033,7 @@ fn push_bidirectional_content<'a>(
       DirectionalRunChoice::Run(run) => push_run_or_complex_field(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -10203,7 +10208,7 @@ fn paragraph_choice_has_no_inline_content(
 ) -> bool {
   match choice {
     w::ParagraphChoice::WRun(run) => {
-      word_run_is_effectively_empty(run, preserve_word_text_whitespace)
+      word_run_is_effectively_empty(&run.run_choice, preserve_word_text_whitespace)
     }
     w::ParagraphChoice::ProofError(_)
     | w::ParagraphChoice::PermStart(_)
@@ -10233,8 +10238,20 @@ fn paragraph_choice_has_no_inline_content(
   }
 }
 
-fn word_run_is_effectively_empty(run: &w::Run, preserve_word_text_whitespace: bool) -> bool {
-  run.run_choice.iter().all(|choice| match choice {
+// Field boundaries and text caches inspect the payload independently of
+// formatting. A run can now contain a property group before any item.
+fn run_payload(run: &w::Run) -> impl Iterator<Item = &w::RunChoice> {
+  run
+    .run_choice
+    .iter()
+    .filter(|choice| !matches!(choice, w::RunChoice::RunProperties(_)))
+}
+
+fn word_run_is_effectively_empty(
+  choices: &[w::RunChoice],
+  preserve_word_text_whitespace: bool,
+) -> bool {
+  choices.iter().all(|choice| match choice {
     w::RunChoice::Text(text) => {
       word_text_value(text, preserve_word_text_whitespace).is_none_or(str::is_empty)
     }
@@ -10242,25 +10259,25 @@ fn word_run_is_effectively_empty(run: &w::Run, preserve_word_text_whitespace: bo
       word_text_value(text, preserve_word_text_whitespace).is_none_or(str::is_empty)
     }
     w::RunChoice::Run(nested) => {
-      word_run_is_effectively_empty(nested, preserve_word_text_whitespace)
+      word_run_is_effectively_empty(&nested.run_choice, preserve_word_text_whitespace)
     }
     // MCE branch selection has already populated the selected typed content;
     // the retained wrapper is not a second run payload.
-    w::RunChoice::AlternateContent(_) => true,
+    w::RunChoice::RunProperties(_)
+    | w::RunChoice::AlternateContent(_)
+    | w::RunChoice::SymbolCharExt(_) => true,
     _ => false,
   })
 }
 
 fn word_run_preserves_empty_line_font_size(
-  run: &w::Run,
+  span: RunSpan<'_>,
   preserve_word_text_whitespace: bool,
 ) -> bool {
-  let Some(properties) = run.run_properties.as_deref() else {
+  let Some(properties) = span.properties.map(RunProps::Direct) else {
     return false;
   };
-  if run_properties_font_size(properties).is_none()
-    && run_properties_complex_script_font_size(properties).is_none()
-  {
+  if properties.font_size().is_none() && properties.font_size_complex_script().is_none() {
     return false;
   }
 
@@ -10271,7 +10288,7 @@ fn word_run_preserves_empty_line_font_size(
   // which SwTextFormatter::NewTextPortion applies the start attributes to an
   // empty line through SeekStartAndChg. Keep only the font-size-bearing case
   // needed by line layout; no glyph or paint run is synthesized.
-  let has_explicit_empty_text = run.run_choice.iter().any(|choice| match choice {
+  let has_explicit_empty_text = span.choices.iter().any(|choice| match choice {
     w::RunChoice::Text(text) => {
       word_text_value(text, preserve_word_text_whitespace).is_none_or(str::is_empty)
     }
@@ -10280,7 +10297,8 @@ fn word_run_preserves_empty_line_font_size(
     }
     _ => false,
   });
-  has_explicit_empty_text && word_run_is_effectively_empty(run, preserve_word_text_whitespace)
+  has_explicit_empty_text
+    && word_run_is_effectively_empty(span.choices, preserve_word_text_whitespace)
 }
 
 fn office_math_display_alignment(
@@ -10623,234 +10641,214 @@ struct InlineImportContext<'a> {
 fn push_run_or_complex_field(
   run: &w::Run,
   inlines: &mut Vec<InlineItem>,
-  base_style: TextStyle,
+  base_style: &TextStyle,
   context: RunImportContext<'_>,
   hyperlink_url: Option<&str>,
   complex_fields: &mut ComplexFieldImportState,
 ) {
-  let Some(run) = revision_recovery::run(run, context.revisions) else {
-    return;
-  };
-  let run = run.as_ref();
-  if complex_fields.fields.is_empty() && !run_starts_complex_field(run) {
-    push_run_with_character_style_policy(
-      run,
-      inlines,
-      base_style,
-      context,
-      hyperlink_url,
-      !context.suppress_toc_hyperlink_style,
+  let mut spans = RunSpans::new(run, context.revisions);
+  while let Some(span) = spans.next() {
+    let apply_hyperlink_character_style = !context.suppress_toc_hyperlink_style
+      && !complex_fields.fields.iter().any(|field| {
+        field.in_result && field_instruction_name(&field.instr).is_some_and(|name| name == "TOC")
+      });
+    let style = properties::run_style_with_character_style_policy(
+      span.properties,
+      base_style.clone(),
+      context.styles,
+      apply_hyperlink_character_style,
     );
-    return;
-  }
+    if complex_fields.fields.is_empty() && !run_starts_complex_field(span.choices) {
+      push_run_span(
+        span,
+        inlines,
+        base_style,
+        context,
+        hyperlink_url,
+        apply_hyperlink_character_style,
+        style,
+      );
+      continue;
+    }
 
-  let suppress_toc_hyperlink_style = context.suppress_toc_hyperlink_style
-    || complex_fields.fields.iter().any(|field| {
-      field.in_result && field_instruction_name(&field.instr).is_some_and(|name| name == "TOC")
-    });
-  let style = if suppress_toc_hyperlink_style {
-    properties::cached_toc_run_style(
-      run.run_properties.as_deref(),
-      base_style.clone(),
-      context.styles,
-    )
-  } else {
-    properties::run_style(
-      run.run_properties.as_deref(),
-      base_style.clone(),
-      context.styles,
-    )
-  };
-  for choice in &run.run_choice {
-    match choice {
-      w::RunChoice::FieldChar(field_char)
-        if field_char.field_char_type == w::FieldCharValues::Begin =>
-      {
-        let import_id = complex_fields.next_field_id;
-        complex_fields.next_field_id = complex_fields.next_field_id.saturating_add(1);
-        let reference_id = complex_fields.next_reference_id;
-        complex_fields.next_reference_id = complex_fields.next_reference_id.saturating_add(1);
-        complex_fields.fields.push(ComplexFieldState {
-          import_id,
-          reference_id,
-          instr: String::new(),
-          instr_objects: Vec::new(),
-          instr_styles: Vec::new(),
-          result: Vec::new(),
-          has_committed_result: false,
-          result_paragraph_breaks: Vec::new(),
-          result_reference_events: Vec::new(),
-          current_paragraph_result_start: None,
-          deferred_paragraph_breaks: 0,
-          deferred_reference_paragraph_breaks: 0,
-          table_depth: complex_fields.table_depth,
-          style_outline_level: complex_fields.style_outline_level,
-          form_check_box: legacy_form_check_box(
-            field_char,
-            style.clone(),
-            hyperlink_url.map(ToString::to_string),
-          ),
-          form_drop_down_value: form_drop_down_value(field_char),
-          form_text_input: has_form_text_input(field_char),
-          form_text_blank_style: blank_form_text_input(field_char).then(|| style.clone()),
-          separator_style: None,
-          form_date_time_tokens: form_date_time_tokens(field_char),
-          field_locked: field_char
-            .field_lock
-            .is_some_and(ooxmlsdk::simple_type::OnOffValue::as_bool),
-          in_result: false,
-          address_block_placeholder_emitted: false,
-          bibliography_locale: context
-            .styles
-            .bibliography
-            .preceding_locale(inlines, complex_fields.bibliography_locale),
-          preceding_field_language: complex_fields.preceding_field_language.at(inlines),
-          style: style.clone(),
-          hyperlink_url: hyperlink_url.map(ToString::to_string),
-        });
-      }
-      w::RunChoice::FieldChar(field_char)
-        if field_char.field_char_type == w::FieldCharValues::Separate =>
-      {
-        let separator_index = complex_fields.current_separator_count;
-        complex_fields.current_separator_count += 1;
-        if let Some(field) = complex_fields.fields.last_mut() {
-          if field
-            .instr
-            .split_whitespace()
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("TOC"))
-          {
-            complex_fields
-              .current_toc_separator_styles
-              .push((separator_index, Box::new(style.clone())));
-          }
-          if !field.field_locked
-            && field_instruction_name(&field.instr).is_some_and(|name| {
-              matches!(name.as_str(), "PAGEREF" | "CONTROL" | "STYLEREF")
-                || field_reference::kind(&name).is_some()
-            })
-          {
-            field.separator_style = Some(Box::new(style.clone()));
-          }
-          field.in_result = true;
-          if field.form_text_blank_style.is_some() {
-            // The separator's character style owns a blank text form field's
-            // output cells. Office controls changing only the begin, end, or
-            // cached result style leave their width unchanged; changing the
-            // separator's font size changes all five cell advances.
-            field.form_text_blank_style = Some(style.clone());
-          }
+    for choice in span.choices {
+      let import_choice = |items: &mut Vec<InlineItem>| {
+        push_run_span(
+          RunSpan {
+            choices: std::slice::from_ref(choice),
+            ..span
+          },
+          items,
+          base_style,
+          context,
+          hyperlink_url,
+          apply_hyperlink_character_style,
+          style.clone(),
+        );
+      };
+      match choice {
+        w::RunChoice::FieldChar(field_char)
+          if field_char.field_char_type == w::FieldCharValues::Begin =>
+        {
+          let import_id = complex_fields.next_field_id;
+          complex_fields.next_field_id = complex_fields.next_field_id.saturating_add(1);
+          let reference_id = complex_fields.next_reference_id;
+          complex_fields.next_reference_id = complex_fields.next_reference_id.saturating_add(1);
+          complex_fields.fields.push(ComplexFieldState {
+            import_id,
+            reference_id,
+            instr: String::new(),
+            instr_objects: Vec::new(),
+            instr_styles: Vec::new(),
+            result: Vec::new(),
+            has_committed_result: false,
+            result_paragraph_breaks: Vec::new(),
+            result_reference_events: Vec::new(),
+            current_paragraph_result_start: None,
+            deferred_paragraph_breaks: 0,
+            deferred_reference_paragraph_breaks: 0,
+            table_depth: complex_fields.table_depth,
+            style_outline_level: complex_fields.style_outline_level,
+            form_check_box: legacy_form_check_box(
+              field_char,
+              style.clone(),
+              hyperlink_url.map(ToString::to_string),
+            ),
+            form_drop_down_value: form_drop_down_value(field_char),
+            form_text_input: has_form_text_input(field_char),
+            form_text_blank_style: blank_form_text_input(field_char).then(|| style.clone()),
+            separator_style: None,
+            form_date_time_tokens: form_date_time_tokens(field_char),
+            field_locked: field_char
+              .field_lock
+              .is_some_and(ooxmlsdk::simple_type::OnOffValue::as_bool),
+            in_result: false,
+            address_block_placeholder_emitted: false,
+            bibliography_locale: context
+              .styles
+              .bibliography
+              .preceding_locale(inlines, complex_fields.bibliography_locale),
+            preceding_field_language: complex_fields.preceding_field_language.at(inlines),
+            style: style.clone(),
+            hyperlink_url: hyperlink_url.map(ToString::to_string),
+          });
         }
-      }
-      w::RunChoice::FieldChar(field_char)
-        if field_char.field_char_type == w::FieldCharValues::End =>
-      {
-        flush_complex_field(inlines, complex_fields, true, context.styles);
-      }
-      w::RunChoice::FieldCode(code) => {
-        if let Some(field) = complex_fields.fields.last_mut() {
-          if !field.in_result {
-            if let Some(content) =
-              word_text_value(code, context.styles.preserve_word_text_whitespace)
+        w::RunChoice::FieldChar(field_char)
+          if field_char.field_char_type == w::FieldCharValues::Separate =>
+        {
+          let separator_index = complex_fields.current_separator_count;
+          complex_fields.current_separator_count += 1;
+          if let Some(field) = complex_fields.fields.last_mut() {
+            if field
+              .instr
+              .split_whitespace()
+              .next()
+              .is_some_and(|name| name.eq_ignore_ascii_case("TOC"))
             {
-              field.instr_styles.push((field.instr.len(), style.clone()));
-              field.instr.push_str(content);
+              complex_fields
+                .current_toc_separator_styles
+                .push((separator_index, Box::new(style.clone())));
             }
-          } else {
-            // ECMA-376 Part 1 §17.16.23: instrText outside the field-code
-            // portion of a complex field is regular text.  The separator has
-            // already moved this field into its persisted-result portion.
-            if let Some(content) =
-              word_text_value(code, context.styles.preserve_word_text_whitespace)
+            if !field.field_locked
+              && field_instruction_name(&field.instr).is_some_and(|name| {
+                matches!(name.as_str(), "PAGEREF" | "CONTROL" | "STYLEREF")
+                  || field_reference::kind(&name).is_some()
+              })
             {
-              push_resolved_field_text(
-                &mut field.result,
-                content.to_string(),
-                style.clone(),
-                hyperlink_url,
-              );
+              field.separator_style = Some(Box::new(style.clone()));
+            }
+            field.in_result = true;
+            if field.form_text_blank_style.is_some() {
+              // The separator's character style owns a blank text form field's
+              // output cells. Office controls changing only the begin, end, or
+              // cached result style leave their width unchanged; changing the
+              // separator's font size changes all five cell advances.
+              field.form_text_blank_style = Some(style.clone());
             }
           }
         }
-      }
-      _ => {
-        if let Some(field) = complex_fields.fields.last_mut()
-          && field.in_result
+        w::RunChoice::FieldChar(field_char)
+          if field_char.field_char_type == w::FieldCharValues::End =>
         {
-          // A WordprocessingML run may contain both the field-code portion
-          // and the persisted result (including nested fields). Re-importing
-          // the whole run here would replay ordinary choices that preceded
-          // this field's separator, such as a tab in an IF instruction. Keep
-          // the result import scoped to the current choice.
-          let mut result_run = run.clone();
-          result_run.run_choice = vec![choice.clone()];
-          push_run_with_character_style_policy(
-            &result_run,
-            &mut field.result,
-            base_style.clone(),
-            context,
-            hyperlink_url,
-            !suppress_toc_hyperlink_style,
-          );
-        } else if matches!(choice, w::RunChoice::TabChar)
-          && let Some(field) = complex_fields.fields.last_mut()
-          && field_instruction_name(&field.instr).as_deref() == Some("IF")
-        {
-          field.instr_styles.push((field.instr.len(), style.clone()));
-          field.instr.push('\t');
-        } else if matches!(choice, w::RunChoice::Drawing(_) | w::RunChoice::Picture(_))
-          && let Some(field) = complex_fields.fields.last_mut()
-          && field_instruction_name(&field.instr).as_deref() == Some("IF")
-        {
-          // A rich IF argument is instruction content, not a visible result.
-          // Retain its position and imported objects until the page operand
-          // can be evaluated; an object replacement character keeps ordinary
-          // field-code byte offsets independent of this side channel.
-          let mut instruction_run = run.clone();
-          instruction_run.run_choice = vec![choice.clone()];
-          let mut content = Vec::new();
-          push_run_with_character_style_policy(
-            &instruction_run,
-            &mut content,
-            base_style.clone(),
-            context,
-            hyperlink_url,
-            !suppress_toc_hyperlink_style,
-          );
-          if !content.is_empty() {
-            let start = field.instr.len();
-            field.instr.push('\u{fffc}');
-            field
-              .instr_objects
-              .push(conditional_field::InstructionObject {
-                range: start..field.instr.len(),
-                value: conditional_field::InstructionValue::Content(content),
-              });
+          flush_complex_field(inlines, complex_fields, true, context.styles);
+        }
+        w::RunChoice::FieldCode(code) => {
+          if let Some(field) = complex_fields.fields.last_mut() {
+            if !field.in_result {
+              if let Some(content) =
+                word_text_value(code, context.styles.preserve_word_text_whitespace)
+              {
+                field.instr_styles.push((field.instr.len(), style.clone()));
+                field.instr.push_str(content);
+              }
+            } else {
+              // ECMA-376 Part 1 §17.16.23: instrText outside the field-code
+              // portion of a complex field is regular text.  The separator has
+              // already moved this field into its persisted-result portion.
+              if let Some(content) =
+                word_text_value(code, context.styles.preserve_word_text_whitespace)
+              {
+                push_resolved_field_text(
+                  &mut field.result,
+                  content.to_string(),
+                  style.clone(),
+                  hyperlink_url,
+                );
+              }
+            }
           }
-        } else if complex_fields.fields.is_empty() {
-          // A single w:r can place ordinary content before a field begin or
-          // after its end. Entering the complex-run path must not discard
-          // those choices merely because another choice in the same run is a
-          // field delimiter.
-          let mut visible_run = run.clone();
-          visible_run.run_choice = vec![choice.clone()];
-          push_run_with_character_style_policy(
-            &visible_run,
-            inlines,
-            base_style.clone(),
-            context,
-            hyperlink_url,
-            !suppress_toc_hyperlink_style,
-          );
+        }
+        _ => {
+          if let Some(field) = complex_fields.fields.last_mut()
+            && field.in_result
+          {
+            // A WordprocessingML run may contain both the field-code portion
+            // and the persisted result (including nested fields). Re-importing
+            // the whole run here would replay ordinary choices that preceded
+            // this field's separator, such as a tab in an IF instruction. Keep
+            // the result import scoped to the current choice.
+            import_choice(&mut field.result);
+          } else if matches!(choice, w::RunChoice::TabChar)
+            && let Some(field) = complex_fields.fields.last_mut()
+            && field_instruction_name(&field.instr).as_deref() == Some("IF")
+          {
+            field.instr_styles.push((field.instr.len(), style.clone()));
+            field.instr.push('\t');
+          } else if matches!(choice, w::RunChoice::Drawing(_) | w::RunChoice::Picture(_))
+            && let Some(field) = complex_fields.fields.last_mut()
+            && field_instruction_name(&field.instr).as_deref() == Some("IF")
+          {
+            // A rich IF argument is instruction content, not a visible result.
+            // Retain its position and imported objects until the page operand
+            // can be evaluated; an object replacement character keeps ordinary
+            // field-code byte offsets independent of this side channel.
+            let mut content = Vec::new();
+            import_choice(&mut content);
+            if !content.is_empty() {
+              let start = field.instr.len();
+              field.instr.push('\u{fffc}');
+              field
+                .instr_objects
+                .push(conditional_field::InstructionObject {
+                  range: start..field.instr.len(),
+                  value: conditional_field::InstructionValue::Content(content),
+                });
+            }
+          } else if complex_fields.fields.is_empty() {
+            // A single w:r can place ordinary content before a field begin or
+            // after its end. Entering the complex-run path must not discard
+            // those choices merely because another choice in the same run is a
+            // field delimiter.
+            import_choice(inlines);
+          }
         }
       }
     }
   }
 }
 
-fn run_starts_complex_field(run: &w::Run) -> bool {
-  run.run_choice.iter().any(|choice| {
+fn run_starts_complex_field(choices: &[w::RunChoice]) -> bool {
+  choices.iter().any(|choice| {
     matches!(
       choice,
       w::RunChoice::FieldChar(field_char)
@@ -11033,7 +11031,10 @@ fn flush_complex_field(
           &styles.theme_colors,
           styles.import_settings.compatibility_mode,
         );
-        styles.apply_word_font_table_mappings(&mut run.style, properties.run_fonts.as_ref());
+        styles.apply_word_font_table_mappings(
+          &mut run.style,
+          properties.run_fonts.as_ref().map(Into::into),
+        );
       }
     }
     resolved.push(InlineItem::Ruby(ruby.portion));
@@ -13695,7 +13696,7 @@ fn push_hyperlink_content(
       w::HyperlinkChoice::WRun(run) => push_run_or_complex_field(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -13798,7 +13799,7 @@ fn hyperlink_has_empty_text_cache(hyperlink: &w::Hyperlink) -> bool {
     let w::HyperlinkChoice::WRun(run) = choice else {
       return false;
     };
-    run.run_choice.iter().all(|choice| {
+    run_payload(run).all(|choice| {
       matches!(choice, w::RunChoice::Text(text) if text.xml_content.as_deref().is_none_or(str::is_empty))
     })
   })
@@ -13826,7 +13827,7 @@ fn push_custom_xml_run(
       w::CustomXmlRunChoice::WRun(run) => push_run_or_complex_field(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -14564,7 +14565,7 @@ fn push_simple_field(
       w::SimpleFieldChoice::WRun(run) => push_run_with_character_style_policy(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -14665,7 +14666,7 @@ fn simple_field_result_inlines(
       w::SimpleFieldChoice::WRun(run) => push_run_with_character_style_policy(
         run,
         &mut result,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -14755,7 +14756,7 @@ fn parse_run_revision(value: &str) -> Option<u32> {
 fn push_run(
   run: &w::Run,
   inlines: &mut Vec<InlineItem>,
-  base_style: TextStyle,
+  base_style: &TextStyle,
   styles: &StylesCatalog,
   images: &ImageCatalog,
   hyperlinks: &HyperlinkCatalog,
@@ -14781,15 +14782,41 @@ fn push_run(
 fn push_run_with_character_style_policy(
   run: &w::Run,
   inlines: &mut Vec<InlineItem>,
-  base_style: TextStyle,
+  base_style: &TextStyle,
   context: RunImportContext<'_>,
   hyperlink_url: Option<&str>,
   apply_hyperlink_character_style: bool,
 ) {
-  let Some(run) = revision_recovery::run(run, context.revisions) else {
-    return;
-  };
-  let run = run.as_ref();
+  let mut spans = RunSpans::new(run, context.revisions);
+  while let Some(span) = spans.next() {
+    let style = properties::run_style_with_character_style_policy(
+      span.properties,
+      base_style.clone(),
+      context.styles,
+      apply_hyperlink_character_style,
+    );
+    push_run_span(
+      span,
+      inlines,
+      base_style,
+      context,
+      hyperlink_url,
+      apply_hyperlink_character_style,
+      style,
+    );
+  }
+}
+
+fn push_run_span(
+  span: RunSpan<'_>,
+  inlines: &mut Vec<InlineItem>,
+  base_style: &TextStyle,
+  context: RunImportContext<'_>,
+  hyperlink_url: Option<&str>,
+  apply_hyperlink_character_style: bool,
+  mut style: TextStyle,
+) {
+  let run = span.run;
   let RunImportContext {
     run_revision_default,
     styles,
@@ -14798,11 +14825,6 @@ fn push_run_with_character_style_policy(
     suppress_toc_hyperlink_style: _,
     revisions,
   } = context;
-  let mut style = if apply_hyperlink_character_style {
-    properties::run_style(run.run_properties.as_deref(), base_style.clone(), styles)
-  } else {
-    properties::cached_toc_run_style(run.run_properties.as_deref(), base_style.clone(), styles)
-  };
   let run_revisions = [
     run
       .rsid_run_addition
@@ -14819,8 +14841,7 @@ fn push_run_with_character_style_policy(
       .and_then(parse_run_revision),
   ];
   if run_revisions.iter().any(Option::is_some)
-    && run
-      .run_choice
+    && span.choices
       .iter()
       .all(|choice| matches!(choice, w::RunChoice::Text(text) if text.xml_content.as_deref().is_none_or(str::is_ascii)))
     && styles.automatic_escapement_fonts.is_variable_face(&style)
@@ -14829,22 +14850,22 @@ fn push_run_with_character_style_policy(
   } else {
     style.wordprocessingml_bitmap_revisions = None;
   }
-  let style_ref_keys = run
-    .run_properties
-    .as_deref()
-    .and_then(run_properties_style_id)
+  let style_ref_keys = span
+    .properties
+    .and_then(|p| p.run_style)
+    .map(|s| s.val.as_str())
     .filter(|style_id| {
       apply_hyperlink_character_style || !styles.is_hyperlink_character_style(style_id)
     })
     .map(|style_id| styles.style_ref_keys(style_id))
     .unwrap_or_default();
   let empty_line_font_style =
-    word_run_preserves_empty_line_font_size(run, styles.preserve_word_text_whitespace)
+    word_run_preserves_empty_line_font_size(span, styles.preserve_word_text_whitespace)
       .then(|| style.clone());
   let initial_inline_count = inlines.len();
   if style.hidden {
     push_hidden_run_for_style_ref(
-      run,
+      span.choices,
       inlines,
       style,
       hyperlink_url,
@@ -14856,7 +14877,7 @@ fn push_run_with_character_style_policy(
   }
   let mut text = String::new();
 
-  for choice in &run.run_choice {
+  for choice in span.choices {
     match choice {
       w::RunChoice::Text(text_node) => {
         append_word_text(
@@ -14929,8 +14950,8 @@ fn push_run_with_character_style_policy(
         );
         inlines.push(InlineItem::LastRenderedPageBreak);
       }
-      w::RunChoice::SymbolChar(symbol) => {
-        if let Some(symbol_char) = symbol_transport_char(symbol, styles, &style) {
+      w::RunChoice::SymbolChar(_) | w::RunChoice::SymEx(_) => {
+        if let Some((symbol_char, font)) = run_symbol(choice, Some((styles, &style))) {
           flush_run_text(
             inlines,
             &mut text,
@@ -14939,7 +14960,7 @@ fn push_run_with_character_style_policy(
             &style_ref_keys,
           );
           let mut symbol_style = style.clone();
-          if let Some(font) = symbol.font.as_deref() {
+          if let Some(font) = font {
             styles.apply_symbol_character_font(&mut symbol_style, font);
           }
           let mut symbol_text = symbol_char.to_string();
@@ -15228,7 +15249,7 @@ fn push_run_with_character_style_policy(
         push_run_with_character_style_policy(
           nested,
           inlines,
-          style.clone(),
+          &style,
           RunImportContext {
             run_revision_default,
             styles,
@@ -15263,7 +15284,7 @@ fn push_run_with_character_style_policy(
 }
 
 fn push_hidden_run_for_style_ref(
-  run: &w::Run,
+  choices: &[w::RunChoice],
   inlines: &mut Vec<InlineItem>,
   style: TextStyle,
   hyperlink_url: Option<&str>,
@@ -15272,7 +15293,7 @@ fn push_hidden_run_for_style_ref(
   literal_text_tabs_use_default_stops: bool,
 ) {
   let text = hidden_run_text(
-    run,
+    choices,
     inherited_space_preserve,
     literal_text_tabs_use_default_stops,
   );
@@ -15297,12 +15318,12 @@ fn push_hidden_run_for_style_ref(
 }
 
 fn hidden_run_text(
-  run: &w::Run,
+  choices: &[w::RunChoice],
   inherited_space_preserve: bool,
   literal_text_tabs_use_default_stops: bool,
 ) -> String {
   let mut text = String::new();
-  for choice in &run.run_choice {
+  for choice in choices {
     match choice {
       w::RunChoice::Text(text_node) => {
         append_word_text(
@@ -15330,12 +15351,11 @@ fn hidden_run_text(
       {
         text.push('\n');
       }
-      w::RunChoice::SymbolChar(symbol) => {
-        if let Some(symbol) = symbol_text(symbol) {
-          text.push(symbol);
+      _ => {
+        if let Some((character, _)) = run_symbol(choice, None) {
+          text.push(character);
         }
       }
-      _ => {}
     }
   }
   text
@@ -15409,10 +15429,6 @@ fn append_word_text(
   }
 }
 
-fn run_properties_style_id(properties: &w::RunProperties) -> Option<&str> {
-  run_properties_run_style(properties).map(|run_style| run_style.val.as_str())
-}
-
 struct RubyBaseStyle {
   style: TextStyle,
   fit_text: Option<crate::model::WordprocessingFitText>,
@@ -15437,7 +15453,7 @@ fn push_ruby(
       w::RubyBaseChoice::WRun(run) => push_run(
         run,
         &mut base_items,
-        base_style.clone(),
+        &base_style,
         styles,
         images,
         hyperlinks,
@@ -15505,7 +15521,7 @@ fn push_ruby(
       w::RubyContentChoice::WRun(run) => push_run(
         run,
         &mut guide_items,
-        base_style.clone(),
+        &base_style,
         styles,
         images,
         hyperlinks,
@@ -15755,7 +15771,7 @@ fn push_sdt_run(
       w::SdtContentRunChoice::WRun(run) => push_run_or_complex_field(
         run.as_ref(),
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -15894,10 +15910,13 @@ fn sdt_cached_run_style(
     .sdt_content_run_choice
     .iter()
     .find_map(|choice| match choice {
-      w::SdtContentRunChoice::WRun(run) => Some(properties::run_style(
-        run.run_properties.as_deref(),
+      w::SdtContentRunChoice::WRun(run) => Some(properties::run_style_with_character_style_policy(
+        RunSpans::new(run, None)
+          .next()
+          .and_then(|span| span.properties),
         base_style.clone(),
         styles,
+        true,
       )),
       _ => None,
     })
@@ -15932,7 +15951,7 @@ fn sdt_binding_keeps_current_cache(
 }
 
 fn sdt_cached_run_matches(run: &w::Run, remaining: &mut &str) -> bool {
-  for choice in &run.run_choice {
+  for choice in run_payload(run) {
     let w::RunChoice::Text(cached) = choice else {
       return false;
     };
@@ -16202,7 +16221,7 @@ fn simple_glossary_placeholder_text(body: &w::DocPartBody) -> Option<(&w::Paragr
     let w::ParagraphChoice::WRun(run) = choice else {
       return None;
     };
-    text.push_str(&hidden_run_text(run, false, false));
+    text.push_str(&hidden_run_text(&run.run_choice, false, false));
   }
   (!text.is_empty()).then_some((paragraph, text))
 }
@@ -16213,16 +16232,21 @@ fn sdt_glossary_placeholder_inlines(
   styles: &StylesCatalog,
   hyperlink_url: Option<&str>,
 ) -> Vec<InlineItem> {
-  paragraph
-    .paragraph_choice
-    .iter()
-    .filter_map(|choice| {
-      let w::ParagraphChoice::WRun(run) = choice else {
-        return None;
-      };
-      let style = properties::run_style(run.run_properties.as_deref(), base_style.clone(), styles);
-      Some(InlineItem::Text(TextRun {
-        text: run_display_text(hidden_run_text(run, false, false), &style),
+  let mut inlines = Vec::new();
+  for choice in &paragraph.paragraph_choice {
+    let w::ParagraphChoice::WRun(run) = choice else {
+      continue;
+    };
+    let mut spans = RunSpans::new(run, None);
+    while let Some(span) = spans.next() {
+      let style = properties::run_style_with_character_style_policy(
+        span.properties,
+        base_style.clone(),
+        styles,
+        true,
+      );
+      inlines.push(InlineItem::Text(TextRun {
+        text: run_display_text(hidden_run_text(span.choices, false, false), &style),
         style,
         hyperlink_url: hyperlink_url.map(str::to_owned),
         dynamic_field: None,
@@ -16230,9 +16254,10 @@ fn sdt_glossary_placeholder_inlines(
         style_ref_text: None,
         style_ref_numbering_text: None,
         preserve_text_portion: true,
-      }))
-    })
-    .collect()
+      }));
+    }
+  }
+  inlines
 }
 
 fn apply_glossary_placeholder_hyperlink_style(inlines: &mut [InlineItem], styles: &StylesCatalog) {
@@ -16393,7 +16418,7 @@ fn push_inserted_run_or_complex_field(
       w::InsertedRunChoice::WRun(run) => push_run_or_complex_field(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -16457,7 +16482,7 @@ fn push_move_to_run_or_complex_field(
       w::MoveToRunChoice::WRun(run) => push_run_or_complex_field(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         RunImportContext {
           run_revision_default: context.run_revision_default,
           styles: context.styles,
@@ -16521,7 +16546,7 @@ fn push_inserted_run(
       w::InsertedRunChoice::WRun(run) => push_run(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         styles,
         images,
         hyperlinks,
@@ -16591,7 +16616,7 @@ fn push_move_to_run(
       w::MoveToRunChoice::WRun(run) => push_run(
         run,
         inlines,
-        base_style.clone(),
+        &base_style,
         styles,
         images,
         hyperlinks,
@@ -16831,6 +16856,32 @@ fn word_caps_text(text: &str, language: Option<&str>) -> String {
       }
     })
     .collect()
+}
+
+fn run_symbol<'a>(
+  choice: &'a w::RunChoice,
+  context: Option<(&StylesCatalog, &TextStyle)>,
+) -> Option<(char, Option<&'a str>)> {
+  match choice {
+    w::RunChoice::SymEx(symbol) => {
+      // MS-DOCX §2.7.3.1 stores the Unicode scalar as ST_LongHexNumber.
+      // Do not translate supplementary characters through a symbol cmap.
+      let hex = symbol.w16se_char.as_deref()?;
+      let character = char::from_u32(color_math::fixed_hex::<8>(hex)?)?;
+      Some((character, symbol.w16se_font.as_deref()))
+    }
+    // Word ignores w16se:sym, even with valid w:font and w:char. Preserve
+    // this spelling in the SDK but only paint w:sym and w16se:symEx.
+    w::RunChoice::SymbolChar(symbol) => {
+      let character = if let Some((styles, style)) = context {
+        symbol_transport_char(symbol, styles, style)?
+      } else {
+        symbol_text(symbol)?
+      };
+      Some((character, symbol.font.as_deref()))
+    }
+    _ => None,
+  }
 }
 
 fn symbol_text(symbol: &w::SymbolChar) -> Option<char> {
@@ -18022,22 +18073,14 @@ fn wordprocessing_run_common_fill(
   run: &w::Run,
   theme_colors: &ThemeColors,
 ) -> Option<common::Fill<'static>> {
-  if let Some(fill) = run
-    .run_properties
-    .as_deref()
-    .and_then(|properties| properties.fill_text_effect.as_deref())
-    .and_then(|fill| drawingml_text_effect_common_fill(fill, theme_colors))
-  {
-    return Some(fill);
-  }
-  run
-    .run_choice
-    .iter()
-    .filter_map(|choice| match choice {
-      w::RunChoice::Run(run) => Some(run.as_ref()),
-      _ => None,
-    })
-    .find_map(|run| wordprocessing_run_common_fill(run, theme_colors))
+  run.run_choice.iter().find_map(|choice| match choice {
+    w::RunChoice::RunProperties(properties) => properties
+      .fill_text_effect
+      .as_deref()
+      .and_then(|fill| drawingml_text_effect_common_fill(fill, theme_colors)),
+    w::RunChoice::Run(nested) => wordprocessing_run_common_fill(nested, theme_colors),
+    _ => None,
+  })
 }
 
 fn wordprocessing_textbox_fill_colors(
@@ -18080,18 +18123,16 @@ fn wordprocessing_run_fill_colors(
   theme_colors: &ThemeColors,
   colors: &mut Vec<RgbColor>,
 ) {
-  if let Some(fill) = run
-    .run_properties
-    .as_deref()
-    .and_then(|properties| properties.fill_text_effect.as_deref())
-  {
-    colors.extend(drawingml_text_fill_colors_from_effect(fill, theme_colors));
-  }
-  for nested in run.run_choice.iter().filter_map(|choice| match choice {
-    w::RunChoice::Run(run) => Some(run.as_ref()),
-    _ => None,
-  }) {
-    wordprocessing_run_fill_colors(nested, theme_colors, colors);
+  for choice in &run.run_choice {
+    match choice {
+      w::RunChoice::RunProperties(properties) => {
+        if let Some(fill) = properties.fill_text_effect.as_deref() {
+          colors.extend(drawingml_text_fill_colors_from_effect(fill, theme_colors));
+        }
+      }
+      w::RunChoice::Run(nested) => wordprocessing_run_fill_colors(nested, theme_colors, colors),
+      _ => {}
+    }
   }
 }
 
@@ -18715,7 +18756,7 @@ fn wordprocessing_shape_actual_line_stroke(
 
 fn wordprocessing_shape_actual_static3d(
   shape: &wps::WordprocessingShape,
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   styles: &StylesCatalog,
 ) -> Option<common::drawingml_3d::Static3dStyle> {
   drawingml_shape_actual_static3d(
@@ -18729,14 +18770,14 @@ fn wordprocessing_shape_actual_static3d(
 }
 
 fn drawingml_shape_actual_static3d(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   reference: Option<&a::EffectReference>,
   styles: &StylesCatalog,
 ) -> Option<common::drawingml_3d::Static3dStyle> {
   let Some(reference) = reference else {
     return properties.static3d(&styles.theme_colors);
   };
-  if !properties.has_direct_static3d_component() {
+  if properties.scene.is_none() && properties.shape_3d.is_none() {
     return drawingml_effect_reference_static3d(
       reference,
       &styles.theme_effects,
@@ -18746,14 +18787,16 @@ fn drawingml_shape_actual_static3d(
   let inherited = usize::try_from(reference.index)
     .ok()
     .and_then(|index| styles.theme_effects.get(index));
-  let (direct_scene, direct_shape) = properties.static3d_components();
   // Each component replaces its inherited component as a whole. A direct
   // scene does not discard an inherited bevel, and a direct sp3d can use the
   // theme's camera/light scene. Native partial/expanded WPS and lockedCanvas
   // controls, including a visible camera rotation, establish both cases.
-  let scene = direct_scene.or_else(|| inherited?.scene3_d_type.as_deref())?;
+  let scene = properties
+    .scene
+    .or_else(|| inherited?.scene3_d_type.as_deref())?;
   let default_shape = a::Shape3DType::default();
-  let shape = direct_shape
+  let shape = properties
+    .shape_3d
     .or_else(|| inherited?.shape3_d_type.as_deref())
     .unwrap_or(&default_shape);
   Some(drawingml_static3d_style(scene, shape, &styles.theme_colors))
@@ -19168,11 +19211,6 @@ fn wordprocessing_shape_textbox_frame(
       sequence: textbox.sequence,
     },
   };
-  let shape_properties = shape
-    .shape_properties
-    .as_deref()
-    .cloned()
-    .unwrap_or_default();
   let mut text_box = text_box_frame_from_wordprocessing_shape(
     shape,
     content,
@@ -19183,10 +19221,12 @@ fn wordprocessing_shape_textbox_frame(
   );
   let auto_fit = wordprocessing_shape_textbox_uses_auto_fit(shape);
   let frame_stroke = wordprocessing_shape_textbox_frame_stroke(shape, auto_fit, placement);
-  let properties = DrawingMlShapeProperties::Wordprocessing(shape_properties);
-  let geometry = properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let properties = shape
+    .shape_properties
+    .as_deref()
+    .map(DrawingMlShapeProperties::from)
+    .unwrap_or_default();
+  let geometry = properties.geometry_kind();
   let (offset_x_pt, offset_y_pt, shape_width_pt, shape_height_pt) =
     transform.shape_geometry(Some(&properties), &geometry)?;
   let mapped = transform.map_rect(
@@ -19379,7 +19419,7 @@ fn wordprocessing_shape_textbox_frame(
 
 fn wordprocessing_table_story_frame(
   shape: &wps::WordprocessingShape,
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   provider: WordprocessingGroupTextFrame,
   body: &TextBoxFrameContent,
   outline_inset: f32,
@@ -19390,7 +19430,7 @@ fn wordprocessing_table_story_frame(
     .map(|value| (value as f64 / sdk_units::EMUS_PER_TWIP as f64).round() as i64);
   let [width, height] = size_twips.map(|value| value as f32 / units::TWIPS_PER_POINT);
   let geometry = properties
-    .preset_geometry()
+    .preset
     .and_then(|preset| drawingml_preset_text_rectangle_insets(preset, width, height))
     .unwrap_or_default();
   let body_insets = [body.left_pt, body.top_pt, body.right_pt, body.bottom_pt];
@@ -19414,7 +19454,7 @@ fn wordprocessing_table_story_frame(
 }
 
 fn apply_drawingml_shape_preset_text_rectangle(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   size_pt: (f32, f32),
   flips: (bool, bool),
   frame: &mut TextBoxFrameContent,
@@ -19429,14 +19469,14 @@ fn apply_drawingml_shape_preset_text_rectangle(
 }
 
 fn drawingml_shape_text_rectangle_insets(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   size_pt: (f32, f32),
   flips: (bool, bool),
 ) -> Option<[f32; 4]> {
   let (width_pt, height_pt) = size_pt;
   let (flip_horizontal, flip_vertical) = flips;
   let mut insets = properties
-    .preset_geometry()
+    .preset
     .and_then(|preset| drawingml_preset_text_rectangle_insets(preset, width_pt, height_pt))?;
   if flip_horizontal {
     insets.swap(0, 2);
@@ -20138,9 +20178,12 @@ fn drawingml_generic_group_choice_shapes(
         .collect()
     }
     lc::LockedCanvasChoice::Shape(shape) => drawingml_generic_shape_shape(
-      &shape.shape_properties,
-      shape.shape_style.as_deref(),
-      shape.text_shape.as_deref(),
+      shape.shape_properties.as_ref().into(),
+      shape.shape_style.as_deref().map(Into::into),
+      shape
+        .text_shape
+        .as_deref()
+        .map(|text| text.text_body.as_ref().into()),
       None,
       placement,
       transform,
@@ -20150,8 +20193,8 @@ fn drawingml_generic_group_choice_shapes(
     .map(InlineItem::Shape)
     .collect(),
     lc::LockedCanvasChoice::ConnectionShape(shape) => drawingml_generic_shape_shape(
-      &shape.shape_properties,
-      shape.shape_style.as_deref(),
+      shape.shape_properties.as_ref().into(),
+      shape.shape_style.as_deref().map(Into::into),
       None,
       None,
       placement,
@@ -20162,8 +20205,8 @@ fn drawingml_generic_group_choice_shapes(
     .map(InlineItem::Shape)
     .collect(),
     lc::LockedCanvasChoice::Picture(picture) => drawingml_generic_shape_shape(
-      &picture.shape_properties,
-      picture.shape_style.as_deref(),
+      picture.shape_properties.as_ref().into(),
+      picture.shape_style.as_deref().map(Into::into),
       None,
       Some(&picture.blip_fill),
       placement,
@@ -20196,9 +20239,12 @@ fn drawingml_generic_group_shape_choice_shapes(
         .collect()
     }
     a::GroupShapeChoice::Shape(shape) => drawingml_generic_shape_shape(
-      &shape.shape_properties,
-      shape.shape_style.as_deref(),
-      shape.text_shape.as_deref(),
+      shape.shape_properties.as_ref().into(),
+      shape.shape_style.as_deref().map(Into::into),
+      shape
+        .text_shape
+        .as_deref()
+        .map(|text| text.text_body.as_ref().into()),
       None,
       placement,
       transform,
@@ -20208,8 +20254,8 @@ fn drawingml_generic_group_shape_choice_shapes(
     .map(InlineItem::Shape)
     .collect(),
     a::GroupShapeChoice::ConnectionShape(shape) => drawingml_generic_shape_shape(
-      &shape.shape_properties,
-      shape.shape_style.as_deref(),
+      shape.shape_properties.as_ref().into(),
+      shape.shape_style.as_deref().map(Into::into),
       None,
       None,
       placement,
@@ -20220,8 +20266,8 @@ fn drawingml_generic_group_shape_choice_shapes(
     .map(InlineItem::Shape)
     .collect(),
     a::GroupShapeChoice::Picture(picture) => drawingml_generic_shape_shape(
-      &picture.shape_properties,
-      picture.shape_style.as_deref(),
+      picture.shape_properties.as_ref().into(),
+      picture.shape_style.as_deref().map(Into::into),
       None,
       Some(&picture.blip_fill),
       placement,
@@ -20244,16 +20290,14 @@ fn drawingml_generic_text_shape_shape(
   transform: DrawingMlGroupTransform,
   context: DrawingShapeImportContext<'_>,
 ) -> Option<InlineShape> {
-  let mut shape_properties = a::ShapeProperties::default();
-  if let Some(a::TextShapeChoice::Transform2D(text_transform)) =
-    text_shape.text_shape_choice.as_ref()
-  {
-    shape_properties.transform2_d = Some(text_transform.clone());
+  let mut properties = DrawingMlShapeProperties::default();
+  if let Some(a::TextShapeChoice::Transform2D(text_transform)) = &text_shape.text_shape_choice {
+    properties.transform = Some(text_transform);
   }
   drawingml_generic_shape_shape(
-    &shape_properties,
+    properties,
     None,
-    Some(text_shape),
+    Some(text_shape.text_body.as_ref().into()),
     None,
     placement,
     transform,
@@ -20290,23 +20334,22 @@ fn snap_locked_canvas_rectangle(
 }
 
 fn drawingml_generic_shape_shape(
-  shape_properties: &a::ShapeProperties,
-  shape_style: Option<&a::ShapeStyle>,
-  text_shape: Option<&a::TextShape>,
+  properties: DrawingMlShapeProperties<'_>,
+  shape_style: Option<DrawingMlShapeStyle<'_>>,
+  text_body: Option<DrawingMlTextBody<'_>>,
   picture_fill: Option<&a::BlipFill>,
   placement: ImagePlacement,
   transform: DrawingMlGroupTransform,
   context: DrawingShapeImportContext<'_>,
 ) -> Option<InlineShape> {
-  let properties = DrawingMlShapeProperties::Generic(shape_properties.clone());
-  let has_explicit_fill = properties.has_explicit_fill();
+  let has_explicit_fill = properties.fill.is_some();
   let explicit_fill_color =
     drawingml_shape_properties_fill_color(&properties, &context.styles.theme_colors);
   let fill_pattern =
     drawingml_shape_properties_pattern_fill(&properties, &context.styles.theme_colors);
   let mut fill_override = drawingml_shape_actual_common_fill(
     &properties,
-    shape_style.map(|style| style.fill_reference.as_ref()),
+    shape_style.map(|style| style.fill),
     context.styles,
   );
   if transform.legacy_locked_canvas
@@ -20321,7 +20364,7 @@ fn drawingml_generic_shape_shape(
       (!has_explicit_fill)
         .then(|| {
           shape_style.and_then(|style| {
-            drawingml_fill_reference_color(&style.fill_reference, &context.styles.theme_colors)
+            drawingml_fill_reference_color(style.fill, &context.styles.theme_colors)
           })
         })
         .flatten()
@@ -20329,13 +20372,13 @@ fn drawingml_generic_shape_shape(
   };
   let fill_image = picture_fill
     .and_then(|fill| drawingml_blip_shape_image_fill(fill, context.images))
-    .or_else(|| drawingml_generic_shape_image_fill(shape_properties, context.images));
+    .or_else(|| drawingml_shape_image_fill(&properties, shape_style.map(|s| s.fill), context));
   let mut stroke_override = drawingml_actual_line_stroke(
-    shape_properties.outline.as_deref(),
-    shape_style.map(|style| style.line_reference.as_ref()),
+    properties.outline,
+    shape_style.map(|style| style.line),
     &context.styles.theme_lines,
     &context.styles.theme_colors,
-    properties.preset_geometry().map(|geometry| geometry.preset),
+    properties.preset.map(|geometry| geometry.preset),
     DRAWINGML_DEFAULT_LINE_WIDTH_EMU as i32,
   );
   let stroke = stroke_override
@@ -20343,13 +20386,11 @@ fn drawingml_generic_shape_shape(
     .map(drawingml_border_style_from_common_stroke);
   let stroke_pattern = stroke_override.as_ref().and_then(|stroke| stroke.pattern);
   let text_color = shape_style
-    .and_then(|style| {
-      drawingml_font_reference_color(&style.font_reference, &context.styles.theme_colors)
-    })
+    .and_then(|style| drawingml_font_reference_color(style.font, &context.styles.theme_colors))
     .unwrap_or_else(|| TextStyle::default().color);
-  let mut text_box = text_shape.and_then(|text_shape| {
+  let mut text_box = text_body.and_then(|body| {
     drawingml_gvml_text_body_frame(
-      &text_shape.text_body,
+      body,
       context.styles,
       context.images,
       text_color,
@@ -20373,9 +20414,7 @@ fn drawingml_generic_shape_shape(
     return None;
   }
 
-  let mut geometry = properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let mut geometry = properties.geometry_kind();
   let has_path_geometry = properties.has_path_geometry();
   if geometry == InlineShapeGeometry::Rectangle && has_path_geometry {
     geometry = InlineShapeGeometry::Polyline {
@@ -20401,7 +20440,7 @@ fn drawingml_generic_shape_shape(
     && mapped.rotation_deg == 0.0
     && picture_fill.is_none()
     && (stroke_override.is_some() || !drawingml_shape_properties_has_no_fill(&properties))
-    && properties.preset_geometry().is_some_and(|geometry| {
+    && properties.preset.is_some_and(|geometry| {
       matches!(
         geometry.preset,
         a::ShapeTypeValues::Rectangle | a::ShapeTypeValues::RoundRectangle
@@ -20423,13 +20462,13 @@ fn drawingml_generic_shape_shape(
   if transform.legacy_locked_canvas
     && let Some(stroke) = stroke_override.as_mut()
     && let Some(outline) = drawingml_actual_line_outline(
-      shape_properties.outline.as_deref(),
-      shape_style.map(|style| style.line_reference.as_ref()),
+      properties.outline,
+      shape_style.map(|style| style.line),
       &context.styles.theme_lines,
     )
   {
     let rotation = properties
-      .transform2_d()
+      .transform
       .and_then(|xfrm| xfrm.rotation)
       .unwrap_or_default();
     let unit = if transform.raw_coordinates {
@@ -20479,13 +20518,9 @@ fn drawingml_generic_shape_shape(
   // range. Applying the ordinary WPS clamp here moves that overflow back
   // inside a:ext and changes every child through the later viewport fit.
   let text_box_auto_fit = !transform.legacy_locked_canvas
-    && text_shape.is_some_and(|text_shape| {
+    && text_body.is_some_and(|body| {
       matches!(
-        text_shape
-          .text_body
-          .body_properties
-          .body_properties_choice1
-          .as_ref(),
+        body.properties.body_properties_choice1.as_ref(),
         Some(a::BodyPropertiesChoice::ShapeAutoFit)
       )
     });
@@ -20495,7 +20530,7 @@ fn drawingml_generic_shape_shape(
     .or_else(|| {
       shape_style.and_then(|style| {
         drawingml_effect_reference_effects(
-          &style.effect_reference,
+          style.effect,
           &context.styles.theme_effects,
           &context.styles.theme_colors,
           Some(context.images),
@@ -20504,7 +20539,7 @@ fn drawingml_generic_shape_shape(
     });
   let static3d = drawingml_shape_actual_static3d(
     &properties,
-    shape_style.map(|style| style.effect_reference.as_ref()),
+    shape_style.map(|style| style.effect),
     context.styles,
   );
 
@@ -20551,7 +20586,7 @@ fn drawingml_generic_shape_shape(
     legacy_locked_canvas: transform.legacy_locked_canvas,
     wordprocessing_text_warp_frame: None,
     drawingml_text_warp_insets_pt: (transform.legacy_locked_canvas
-      && text_shape.is_some_and(|text| text.text_body.body_properties.preset_text_warp.is_some()))
+      && text_body.is_some_and(|body| body.properties.preset_text_warp.is_some()))
     .then(|| {
       drawingml_shape_text_rectangle_insets(
         &properties,
@@ -20561,14 +20596,8 @@ fn drawingml_generic_shape_shape(
       .unwrap_or([0.0; 4])
     }),
     diagram_text_frame: None,
-    text_warp: text_shape
-      .and_then(|text_shape| {
-        text_shape
-          .text_body
-          .body_properties
-          .preset_text_warp
-          .as_ref()
-      })
+    text_warp: text_body
+      .and_then(|body| body.properties.preset_text_warp.as_ref())
       .filter(|warp| warp.preset != a::TextShapeValues::TextNoShape)
       .cloned(),
     vml_group_flow_frame: None,
@@ -20593,10 +20622,9 @@ fn drawingml_generic_shape_shape(
     wordprocessing_table_story_frame: None,
     wordprocessing_shape_outline_text_inset_pt: 0.0,
     wordprocessing_canvas_has_background_paint: false,
-    text_upright: text_shape.is_some_and(|text_shape| {
-      text_shape
-        .text_body
-        .body_properties
+    text_upright: text_body.is_some_and(|body| {
+      body
+        .properties
         .up_right
         .as_ref()
         .is_some_and(|value| value.as_bool())
@@ -21390,13 +21418,12 @@ fn wordprocessing_shape_shape(
   transform: DrawingMlGroupTransform,
   context: DrawingShapeImportContext<'_>,
 ) -> Option<InlineShape> {
-  let shape_properties = shape
+  let properties = shape
     .shape_properties
     .as_deref()
-    .cloned()
+    .map(DrawingMlShapeProperties::from)
     .unwrap_or_default();
-  let properties = DrawingMlShapeProperties::Wordprocessing(shape_properties.clone());
-  let has_explicit_fill = properties.has_explicit_fill();
+  let has_explicit_fill = properties.fill.is_some();
   let explicit_fill_color =
     drawingml_shape_properties_fill_color(&properties, &context.styles.theme_colors);
   let fill_pattern =
@@ -21435,7 +21462,14 @@ fn wordprocessing_shape_shape(
         .flatten()
     })
   };
-  let fill_image = wordprocessing_shape_image_fill(&shape_properties, context.images);
+  let fill_image = drawingml_shape_image_fill(
+    &properties,
+    shape
+      .shape_style
+      .as_ref()
+      .map(|s| s.fill_reference.as_ref()),
+    context,
+  );
   let stroke_override = wordprocessing_shape_actual_line_stroke(shape, context.styles);
   let stroke = stroke_override
     .as_ref()
@@ -21472,9 +21506,7 @@ fn wordprocessing_shape_shape(
     return None;
   }
 
-  let mut geometry = properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let mut geometry = properties.geometry_kind();
   let has_path_geometry = properties.has_path_geometry();
   if geometry == InlineShapeGeometry::Rectangle && has_path_geometry {
     geometry = InlineShapeGeometry::Polyline {
@@ -21522,7 +21554,7 @@ fn wordprocessing_shape_shape(
     let outline = wordprocessing_shape_actual_line_outline(shape, context.styles)?;
     stroke_override.as_ref()?;
     let rotation = properties
-      .transform2_d()
+      .transform
       .and_then(|xfrm| xfrm.rotation)
       .unwrap_or_default();
     let local = Affine::scale_non_uniform(
@@ -21936,8 +21968,8 @@ fn drawingml_diagram_shape_shape(
   transform: DrawingMlGroupTransform,
   context: DrawingShapeImportContext<'_>,
 ) -> Option<InlineShape> {
-  let properties = DrawingMlShapeProperties::Diagram((*shape.shape_properties).clone());
-  let has_explicit_fill = properties.has_explicit_fill();
+  let properties = DrawingMlShapeProperties::from(shape.shape_properties.as_ref());
+  let has_explicit_fill = properties.fill.is_some();
   let explicit_fill_color =
     drawingml_shape_properties_fill_color(&properties, &context.styles.theme_colors);
   let fill_pattern =
@@ -21969,7 +22001,14 @@ fn drawingml_diagram_shape_shape(
         .flatten()
     })
   };
-  let fill_image = drawingml_diagram_shape_image_fill(&shape.shape_properties, context.images);
+  let fill_image = drawingml_shape_image_fill(
+    &properties,
+    shape
+      .shape_style
+      .as_ref()
+      .map(|s| s.fill_reference.as_ref()),
+    context,
+  );
   let stroke_override = drawingml_actual_line_stroke(
     shape.shape_properties.outline.as_deref(),
     shape
@@ -21978,7 +22017,7 @@ fn drawingml_diagram_shape_shape(
       .map(|style| style.line_reference.as_ref()),
     &context.styles.theme_lines,
     &context.styles.theme_colors,
-    properties.preset_geometry().map(|geometry| geometry.preset),
+    properties.preset.map(|geometry| geometry.preset),
     WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32,
   );
   let stroke = stroke_override
@@ -22025,9 +22064,7 @@ fn drawingml_diagram_shape_shape(
     return None;
   }
 
-  let mut geometry = properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let mut geometry = properties.geometry_kind();
   let has_path_geometry = properties.has_path_geometry();
   if geometry == InlineShapeGeometry::Rectangle && has_path_geometry {
     geometry = InlineShapeGeometry::Polyline {
@@ -22222,25 +22259,22 @@ fn drawingml_diagram_shape_text_color(
 }
 
 fn drawingml_gvml_text_body_frame(
-  text_body: &a::TextBody,
+  text_body: DrawingMlTextBody<'_>,
   styles: &StylesCatalog,
   images: &ImageCatalog,
   base_color: RgbColor,
   legacy_locked_canvas: bool,
 ) -> Option<TextBoxFrameContent> {
-  let text_static3d = drawingml_text_body_static3d(&text_body.body_properties, styles);
+  let text_static3d = drawingml_text_body_static3d(text_body.properties, styles);
   // The legacy canvas uses Calibri for an unavailable Latin face. Native
   // missing-name, theme-major/minor, document-default and pitch/family
   // controls all reproduce explicit Calibri pixels; installed faces remain
   // authoritative. Keep substitution in the existing font registry/cache,
   // separate from glyph linking and ordinary Word text-story substitution.
   let missing_latin_fallback = legacy_locked_canvas.then(|| Arc::<str>::from("Calibri"));
-  let list_style = text_body
-    .list_style
-    .as_deref()
-    .map(TextListStyle::from_dml_list_style);
+  let list_style = text_body.list_style.map(TextListStyle::from_dml_list_style);
   let blocks = text_body
-    .paragraph
+    .paragraphs
     .iter()
     .filter_map(|paragraph| {
       let mut paragraph_style = text_style_with_color(styles, base_color);
@@ -22314,7 +22348,7 @@ fn drawingml_gvml_text_body_frame(
           apply_drawingml_gvml_run_properties(&mut style, properties, styles, images);
         }
         if legacy_locked_canvas
-          && (text_body.body_properties.preset_text_warp.is_some()
+          && (text_body.properties.preset_text_warp.is_some()
             || style
               .pdf_glyph_outline_options
               .as_ref()
@@ -22366,7 +22400,7 @@ fn drawingml_gvml_text_body_frame(
     return None;
   }
 
-  let properties = &text_body.body_properties;
+  let properties = text_body.properties;
   let mut frame = TextBoxFrameContent::new(blocks);
   frame.word_wrap = properties
     .wrap
@@ -23071,21 +23105,10 @@ fn chart_drawing_user_shapes(
           ..
         } => (width_pt, height_pt),
       };
-      let shape_properties = chart_drawing_shape_properties(&shape.shape_properties);
-      let shape_style = shape.style.as_deref().map(chart_drawing_shape_style);
-      let text_shape = shape.text_body.as_deref().map(|body| a::TextShape {
-        text_body: Box::new(a::TextBody {
-          body_properties: body.body_properties.clone(),
-          list_style: body.list_style.clone(),
-          paragraph: body.paragraph.clone(),
-        }),
-        text_shape_choice: None,
-        extension_list: None,
-      });
       let mut shape = drawingml_generic_shape_shape(
-        &shape_properties,
-        shape_style.as_ref(),
-        text_shape.as_ref(),
+        shape.shape_properties.as_ref().into(),
+        shape.style.as_deref().map(Into::into),
+        shape.text_body.as_deref().map(Into::into),
         None,
         ImagePlacement::Inline,
         DrawingMlGroupTransform::identity()
@@ -23102,66 +23125,6 @@ fn chart_drawing_user_shapes(
       Some(InlineChartUserShape { anchor, shape })
     })
     .collect()
-}
-
-fn chart_drawing_shape_properties(properties: &cdr::ShapeProperties) -> a::ShapeProperties {
-  a::ShapeProperties {
-    black_white_mode: properties.black_white_mode,
-    transform2_d: properties.transform2_d.clone(),
-    shape_properties_choice1: properties.shape_properties_choice1.as_ref().map(
-      |choice| match choice {
-        cdr::ShapePropertiesChoice::CustomGeometry(geometry) => {
-          a::ShapePropertiesChoice::CustomGeometry(geometry.clone())
-        }
-        cdr::ShapePropertiesChoice::PresetGeometry(geometry) => {
-          a::ShapePropertiesChoice::PresetGeometry(geometry.clone())
-        }
-      },
-    ),
-    shape_properties_choice2: properties.shape_properties_choice2.as_ref().map(
-      |choice| match choice {
-        cdr::ShapePropertiesChoice2::NoFill(no_fill) => {
-          a::ShapePropertiesChoice2::NoFill(no_fill.clone())
-        }
-        cdr::ShapePropertiesChoice2::SolidFill(fill) => {
-          a::ShapePropertiesChoice2::SolidFill(fill.clone())
-        }
-        cdr::ShapePropertiesChoice2::GradientFill(fill) => {
-          a::ShapePropertiesChoice2::GradientFill(fill.clone())
-        }
-        cdr::ShapePropertiesChoice2::BlipFill(fill) => {
-          a::ShapePropertiesChoice2::BlipFill(fill.clone())
-        }
-        cdr::ShapePropertiesChoice2::PatternFill(fill) => {
-          a::ShapePropertiesChoice2::PatternFill(fill.clone())
-        }
-        cdr::ShapePropertiesChoice2::GroupFill => a::ShapePropertiesChoice2::GroupFill,
-      },
-    ),
-    outline: properties.outline.clone(),
-    shape_properties_choice3: properties.shape_properties_choice3.as_ref().map(
-      |choice| match choice {
-        cdr::ShapePropertiesChoice3::EffectList(effects) => {
-          a::ShapePropertiesChoice3::EffectList(effects.clone())
-        }
-        cdr::ShapePropertiesChoice3::EffectDag(effects) => {
-          a::ShapePropertiesChoice3::EffectDag(effects.clone())
-        }
-      },
-    ),
-    scene3_d_type: properties.scene3_d_type.clone(),
-    shape3_d_type: properties.shape3_d_type.clone(),
-    shape_properties_extension_list: properties.shape_properties_extension_list.clone(),
-  }
-}
-
-fn chart_drawing_shape_style(style: &cdr::Style) -> a::ShapeStyle {
-  a::ShapeStyle {
-    line_reference: style.line_reference.clone(),
-    fill_reference: style.fill_reference.clone(),
-    effect_reference: style.effect_reference.clone(),
-    font_reference: style.font_reference.clone(),
-  }
 }
 
 fn chart_drawing_text_remains_searchable(blocks: &mut [Block]) {
@@ -23246,7 +23209,7 @@ fn chart_space_shapes(
     .map(|series| series.formatting_index)
     .max()
     .unwrap_or(0);
-  let default_placeholder = word_chart_rgb_placeholder(RgbColor::default());
+  let default_placeholder = Color::from(RgbColor::default());
   let automatic_placeholder = |index, maximum| {
     let (token, transforms) = shared_chart::automatic_chart_color_components(
       chart_style_id,
@@ -23256,7 +23219,7 @@ fn chart_space_shapes(
     let base = word_chart_scheme_color(chart_space, chart_theme_colors, token)
       .or_else(|| word_chart_scheme_color(chart_space, &default_theme_colors, token))?;
     let mut color = RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", base.r, base.g, base.b),
+      value: Some(base),
       transformations: Vec::new(),
     };
     for transform in transforms.into_iter().flatten() {
@@ -23273,7 +23236,7 @@ fn chart_space_shapes(
   };
   let placeholder_rgb = |color: &Color| {
     color
-      .resolve_rgb_preserving_transform_precision(&mut |_| None, None)
+      .resolve_rgb_preserving_transform_precision(&mut |_| None::<Color>, None)
       .map(|color| RgbColor {
         r: color.r,
         g: color.g,
@@ -23294,7 +23257,7 @@ fn chart_space_shapes(
             chart_space.color_map_override.as_deref(),
           )
         })
-        .map(word_chart_rgb_placeholder)
+        .map(Color::from)
         .or_else(|| {
           automatic_placeholder(
             series[index].formatting_index,
@@ -23378,7 +23341,7 @@ fn chart_space_shapes(
           // Rounding it to RGB8 before the theme's shade/saturation changes
           // loses precision (native accent3 outline is 111,135,60).
           let placeholder = Color::RgbHex(RgbHexColor {
-            value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+            value: Some(color),
             transformations: if (35..=40).contains(&chart_style_id) {
               vec![ColorTransformation {
                 kind: ColorTransformationKind::Shade,
@@ -23450,12 +23413,7 @@ fn chart_space_shapes(
       .checked_sub(1)
       .and_then(|index| chart_effect_styles.get(index))
   };
-  let chart_effect_placeholder = chart_effect_colors.dark1.map(|color| {
-    Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    })
-  });
+  let chart_effect_placeholder = chart_effect_colors.dark1.map(Color::from);
   let chart_effect_resolver = DocxImageEffectColorResolver {
     theme_colors: chart_effect_colors,
     images: None,
@@ -23586,7 +23544,7 @@ fn chart_space_shapes(
                   let fill = word_automatic_chart_fill_style(
                     chart_style_id,
                     false,
-                    &word_chart_rgb_placeholder(color),
+                    &Color::from(color),
                     chart_theme_fills,
                     chart_theme_colors,
                     chart_space.color_map_override.as_deref(),
@@ -23891,7 +23849,7 @@ fn chart_space_shapes(
                 )
               })
             })
-            .map(word_chart_rgb_placeholder)
+            .map(Color::from)
             .or_else(|| {
               let (formatting_index, maximum_formatting_index) = if pie.vary_colors {
                 (index, pie.painted_point_count().saturating_sub(1))
@@ -24735,23 +24693,13 @@ fn word_chart_solid_fill_color(
   theme_colors: &ThemeColors,
   color_map: Option<&c::ColorMapOverride>,
 ) -> Option<RgbColor> {
-  let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+  let color = Color::from(fill.solid_fill_choice.as_ref()?);
   let color =
     resolve_docx_chart_drawingml_color_with_placeholder(color, theme_colors, color_map, None)?;
   Some(RgbColor {
     r: color.r,
     g: color.g,
     b: color.b,
-  })
-}
-
-fn word_chart_rgb_placeholder(placeholder: RgbColor) -> Color {
-  Color::RgbHex(RgbHexColor {
-    value: format!(
-      "{:02X}{:02X}{:02X}",
-      placeholder.r, placeholder.g, placeholder.b
-    ),
-    transformations: Vec::new(),
   })
 }
 
@@ -24795,7 +24743,7 @@ fn word_chart_other_line_stroke(
     .or_else(|| word_chart_scheme_color(chart_space, &ThemeColors::default(), token))
     .unwrap_or_default();
   let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    value: Some(color),
     transformations: if (35..=40).contains(&chart_style_id) {
       vec![ColorTransformation {
         kind: ColorTransformationKind::Shade,
@@ -24836,7 +24784,7 @@ fn word_chart_other_line_stroke(
 
 fn word_chart_tinted_placeholder(color: RgbColor, tint: i32) -> Color {
   Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    value: Some(color),
     transformations: vec![ColorTransformation {
       kind: ColorTransformationKind::Tint,
       value: Some(tint),
@@ -24984,7 +24932,7 @@ fn word_automatic_filled_chart_outline(
     return common::ShapeStyleValue::Unspecified;
   };
   let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+    value: Some(color),
     transformations: if (33..=40).contains(&chart_style_id) {
       vec![ColorTransformation {
         kind: ColorTransformationKind::Shade,
@@ -25008,13 +24956,7 @@ fn word_automatic_chart_marker_stroke_style(
   theme_colors: &ThemeColors,
   color_map: Option<&c::ColorMapOverride>,
 ) -> common::ShapeStyleValue<common::Stroke<'static>> {
-  let placeholder = Color::RgbHex(RgbHexColor {
-    value: format!(
-      "{:02X}{:02X}{:02X}",
-      placeholder.r, placeholder.g, placeholder.b
-    ),
-    transformations: Vec::new(),
-  });
+  let placeholder = Color::from(placeholder);
   word_chart_marker_stroke_with_placeholder(&placeholder, theme_lines, theme_colors, color_map)
 }
 
@@ -26055,7 +25997,7 @@ impl DrawingMlGroupTransform {
 
   fn shape_geometry(
     self,
-    properties: Option<&DrawingMlShapeProperties>,
+    properties: Option<&DrawingMlShapeProperties<'_>>,
     geometry: &InlineShapeGeometry,
   ) -> Option<(f32, f32, f32, f32)> {
     if self.host_extent_controls_geometry {
@@ -26317,33 +26259,148 @@ struct DrawingMlGroupXfrm {
   child_height: f32,
 }
 
-enum DrawingMlShapeProperties {
-  Diagram(dsp::ShapeProperties),
-  Generic(a::ShapeProperties),
-  Wordprocessing(wps::ShapeProperties),
-  Picture(pic::ShapeProperties),
+// The spPr types share the same DrawingML payloads but have distinct
+// generated choice enums. Project them once and borrow the original tree.
+// Only values retained by the layout model need to outlive this import.
+#[derive(Default)]
+struct DrawingMlShapeProperties<'a> {
+  transform: Option<&'a a::Transform2D>,
+  preset: Option<&'a a::PresetGeometry>,
+  custom: Option<&'a a::CustomGeometry>,
+  outline: Option<&'a a::Outline>,
+  fill: Option<DrawingMlFillProperties<'a>>,
+  effect: Option<DrawingMlEffectProperties<'a>>,
+  scene: Option<&'a a::Scene3DType>,
+  shape_3d: Option<&'a a::Shape3DType>,
+  wordprocessing: bool,
 }
 
+#[derive(Clone, Copy)]
 enum DrawingMlFillProperties<'a> {
   NoFill,
   Solid(&'a a::SolidFill),
   Gradient(&'a a::GradientFill),
   Pattern(&'a a::PatternFill),
+  Blip(&'a a::BlipFill),
 }
 
-impl DrawingMlShapeProperties {
-  fn transform2_d(&self) -> Option<&a::Transform2D> {
-    match self {
-      Self::Diagram(properties) => properties.transform2_d.as_deref(),
-      Self::Generic(properties) => properties.transform2_d.as_deref(),
-      Self::Wordprocessing(properties) => properties.transform2_d.as_deref(),
-      Self::Picture(properties) => properties.transform2_d.as_deref(),
-    }
-  }
+#[derive(Clone, Copy)]
+enum DrawingMlEffectProperties<'a> {
+  List(&'a a::EffectList),
+  Dag(&'a a::EffectDag),
+}
 
+macro_rules! shape_properties {
+  ($ns:ident, group_fill = $group:expr, wordprocessing = $word:literal) => {
+    impl<'a> From<&'a $ns::ShapeProperties> for DrawingMlShapeProperties<'a> {
+      fn from(source: &'a $ns::ShapeProperties) -> Self {
+        use $ns::{
+          ShapePropertiesChoice as Geometry, ShapePropertiesChoice2 as Fill,
+          ShapePropertiesChoice3 as Effect,
+        };
+        let (preset, custom) = match &source.shape_properties_choice1 {
+          Some(Geometry::PresetGeometry(g)) => (Some(g.as_ref()), None),
+          Some(Geometry::CustomGeometry(g)) => (None, Some(g.as_ref())),
+          None => (None, None),
+        };
+        let fill = match &source.shape_properties_choice2 {
+          Some(Fill::NoFill(_)) => Some(DrawingMlFillProperties::NoFill),
+          Some(Fill::SolidFill(f)) => Some(DrawingMlFillProperties::Solid(f)),
+          Some(Fill::GradientFill(f)) => Some(DrawingMlFillProperties::Gradient(f)),
+          Some(Fill::PatternFill(f)) => Some(DrawingMlFillProperties::Pattern(f)),
+          Some(Fill::BlipFill(f)) => Some(DrawingMlFillProperties::Blip(f)),
+          Some(Fill::GroupFill) => $group,
+          None => None,
+        };
+        let effect = source.shape_properties_choice3.as_ref().map(|e| match e {
+          Effect::EffectList(list) => DrawingMlEffectProperties::List(list),
+          Effect::EffectDag(dag) => DrawingMlEffectProperties::Dag(dag),
+        });
+        Self {
+          transform: source.transform2_d.as_deref(),
+          preset,
+          custom,
+          outline: source.outline.as_deref(),
+          fill,
+          effect,
+          scene: source.scene3_d_type.as_deref(),
+          shape_3d: source.shape3_d_type.as_deref(),
+          wordprocessing: $word,
+        }
+      }
+    }
+  };
+}
+
+// MS-OI29500 §5.9.3.7. Diagram grpFill is explicitly empty. Word shapes
+// and pictures keep the inherited paint when no direct paint is provided.
+shape_properties!(
+  dsp,
+  group_fill = Some(DrawingMlFillProperties::NoFill),
+  wordprocessing = false
+);
+shape_properties!(
+  a,
+  group_fill = Some(DrawingMlFillProperties::NoFill),
+  wordprocessing = false
+);
+shape_properties!(
+  cdr,
+  group_fill = Some(DrawingMlFillProperties::NoFill),
+  wordprocessing = false
+);
+shape_properties!(wps, group_fill = None, wordprocessing = true);
+shape_properties!(pic, group_fill = None, wordprocessing = false);
+
+#[derive(Clone, Copy)]
+struct DrawingMlShapeStyle<'a> {
+  line: &'a a::LineReference,
+  fill: &'a a::FillReference,
+  effect: &'a a::EffectReference,
+  font: &'a a::FontReference,
+}
+
+#[derive(Clone, Copy)]
+struct DrawingMlTextBody<'a> {
+  properties: &'a a::BodyProperties,
+  list_style: Option<&'a a::ListStyle>,
+  paragraphs: &'a [a::Paragraph],
+}
+
+// Chart drawing and locked-canvas elements have different outer QNames.
+// Their style references and paragraph content are the same DrawingML types.
+macro_rules! shape_content {
+  ($style:path, $body:path) => {
+    impl<'a> From<&'a $style> for DrawingMlShapeStyle<'a> {
+      fn from(style: &'a $style) -> Self {
+        Self {
+          line: &style.line_reference,
+          fill: &style.fill_reference,
+          effect: &style.effect_reference,
+          font: &style.font_reference,
+        }
+      }
+    }
+
+    impl<'a> From<&'a $body> for DrawingMlTextBody<'a> {
+      fn from(body: &'a $body) -> Self {
+        Self {
+          properties: &body.body_properties,
+          list_style: body.list_style.as_deref(),
+          paragraphs: &body.paragraph,
+        }
+      }
+    }
+  };
+}
+
+shape_content!(a::ShapeStyle, a::TextBody);
+shape_content!(cdr::Style, cdr::TextBody);
+
+impl DrawingMlShapeProperties<'_> {
   fn rotation_deg(&self) -> f32 {
     self
-      .transform2_d()
+      .transform
       .and_then(|transform| transform.rotation)
       .map(|value| sdk_units::drawingml_angle_to_degrees(value) as f32)
       .unwrap_or_default()
@@ -26351,193 +26408,34 @@ impl DrawingMlShapeProperties {
 
   fn flip_horizontal(&self) -> bool {
     self
-      .transform2_d()
+      .transform
       .and_then(|transform| transform.horizontal_flip.as_ref())
       .is_some_and(|value| value.as_bool())
   }
 
   fn flip_vertical(&self) -> bool {
     self
-      .transform2_d()
+      .transform
       .and_then(|transform| transform.vertical_flip.as_ref())
       .is_some_and(|value| value.as_bool())
   }
 
-  fn geometry_kind(&self) -> Option<InlineShapeGeometry> {
-    let is_line = match self {
-      Self::Diagram(properties) => matches!(
-        properties.shape_properties_choice1.as_ref(),
-        Some(dsp::ShapePropertiesChoice::PresetGeometry(geometry))
-          if geometry.preset == a::ShapeTypeValues::Line
-      ),
-      Self::Generic(properties) => matches!(
-        properties.shape_properties_choice1.as_ref(),
-        Some(a::ShapePropertiesChoice::PresetGeometry(geometry))
-          if geometry.preset == a::ShapeTypeValues::Line
-      ),
-      Self::Wordprocessing(properties) => matches!(
-        properties.shape_properties_choice1.as_ref(),
-        Some(wps::ShapePropertiesChoice::PresetGeometry(geometry))
-          if geometry.preset == a::ShapeTypeValues::Line
-      ),
-      Self::Picture(properties) => matches!(
-        properties.shape_properties_choice1.as_ref(),
-        Some(pic::ShapePropertiesChoice::PresetGeometry(geometry))
-          if geometry.preset == a::ShapeTypeValues::Line
-      ),
-    };
-
-    Some(if is_line {
+  fn geometry_kind(&self) -> InlineShapeGeometry {
+    if self
+      .preset
+      .is_some_and(|geometry| geometry.preset == a::ShapeTypeValues::Line)
+    {
       InlineShapeGeometry::Line
     } else {
       InlineShapeGeometry::Rectangle
-    })
-  }
-
-  fn custom_geometry(&self) -> Option<&a::CustomGeometry> {
-    match self {
-      Self::Diagram(properties) => match properties.shape_properties_choice1.as_ref()? {
-        dsp::ShapePropertiesChoice::CustomGeometry(geometry) => Some(geometry.as_ref()),
-        dsp::ShapePropertiesChoice::PresetGeometry(_) => None,
-      },
-      Self::Generic(properties) => match properties.shape_properties_choice1.as_ref()? {
-        a::ShapePropertiesChoice::CustomGeometry(geometry) => Some(geometry.as_ref()),
-        a::ShapePropertiesChoice::PresetGeometry(_) => None,
-      },
-      Self::Wordprocessing(properties) => match properties.shape_properties_choice1.as_ref()? {
-        wps::ShapePropertiesChoice::CustomGeometry(geometry) => Some(geometry.as_ref()),
-        wps::ShapePropertiesChoice::PresetGeometry(_) => None,
-      },
-      Self::Picture(properties) => match properties.shape_properties_choice1.as_ref()? {
-        pic::ShapePropertiesChoice::CustomGeometry(geometry) => Some(geometry.as_ref()),
-        pic::ShapePropertiesChoice::PresetGeometry(_) => None,
-      },
-    }
-  }
-
-  fn preset_geometry(&self) -> Option<&a::PresetGeometry> {
-    match self {
-      Self::Diagram(properties) => match properties.shape_properties_choice1.as_ref()? {
-        dsp::ShapePropertiesChoice::PresetGeometry(geometry) => Some(geometry.as_ref()),
-        dsp::ShapePropertiesChoice::CustomGeometry(_) => None,
-      },
-      Self::Generic(properties) => match properties.shape_properties_choice1.as_ref()? {
-        a::ShapePropertiesChoice::PresetGeometry(geometry) => Some(geometry.as_ref()),
-        a::ShapePropertiesChoice::CustomGeometry(_) => None,
-      },
-      Self::Wordprocessing(properties) => match properties.shape_properties_choice1.as_ref()? {
-        wps::ShapePropertiesChoice::PresetGeometry(geometry) => Some(geometry.as_ref()),
-        wps::ShapePropertiesChoice::CustomGeometry(_) => None,
-      },
-      Self::Picture(properties) => match properties.shape_properties_choice1.as_ref()? {
-        pic::ShapePropertiesChoice::PresetGeometry(geometry) => Some(geometry.as_ref()),
-        pic::ShapePropertiesChoice::CustomGeometry(_) => None,
-      },
     }
   }
 
   fn has_path_geometry(&self) -> bool {
-    self.custom_geometry().is_some()
+    self.custom.is_some()
       || self
-        .preset_geometry()
+        .preset
         .is_some_and(|geometry| geometry.preset != a::ShapeTypeValues::Line)
-  }
-
-  fn outline(&self) -> Option<&a::Outline> {
-    match self {
-      Self::Diagram(properties) => properties.outline.as_deref(),
-      Self::Generic(properties) => properties.outline.as_deref(),
-      Self::Wordprocessing(properties) => properties.outline.as_deref(),
-      Self::Picture(properties) => properties.outline.as_deref(),
-    }
-  }
-
-  fn has_explicit_fill(&self) -> bool {
-    // A bitmap is an explicit fill even though its paint is carried by
-    // InlineShapeImageFill rather than DrawingMlFillProperties. It must
-    // suppress the style's fillRef just like the other direct fill choices.
-    self.fill().is_some()
-      || match self {
-        Self::Diagram(properties) => matches!(
-          properties.shape_properties_choice2.as_ref(),
-          Some(dsp::ShapePropertiesChoice2::BlipFill(_))
-        ),
-        Self::Generic(properties) => matches!(
-          properties.shape_properties_choice2.as_ref(),
-          Some(a::ShapePropertiesChoice2::BlipFill(_))
-        ),
-        Self::Wordprocessing(properties) => matches!(
-          properties.shape_properties_choice2.as_ref(),
-          Some(wps::ShapePropertiesChoice2::BlipFill(_))
-        ),
-        Self::Picture(properties) => matches!(
-          properties.shape_properties_choice2.as_ref(),
-          Some(pic::ShapePropertiesChoice2::BlipFill(_))
-        ),
-      }
-  }
-
-  fn fill(&self) -> Option<DrawingMlFillProperties<'_>> {
-    match self {
-      Self::Diagram(properties) => match properties.shape_properties_choice2.as_ref()? {
-        // MS-OI29500 §5.9.3.7: Office displays a diagram shape's grpFill
-        // as an empty fill, regardless of its parent group paint.
-        dsp::ShapePropertiesChoice2::NoFill(_) | dsp::ShapePropertiesChoice2::GroupFill => {
-          Some(DrawingMlFillProperties::NoFill)
-        }
-        dsp::ShapePropertiesChoice2::SolidFill(fill) => {
-          Some(DrawingMlFillProperties::Solid(fill.as_ref()))
-        }
-        dsp::ShapePropertiesChoice2::GradientFill(fill) => {
-          Some(DrawingMlFillProperties::Gradient(fill.as_ref()))
-        }
-        dsp::ShapePropertiesChoice2::PatternFill(fill) => {
-          Some(DrawingMlFillProperties::Pattern(fill.as_ref()))
-        }
-        _ => None,
-      },
-      Self::Generic(properties) => match properties.shape_properties_choice2.as_ref()? {
-        a::ShapePropertiesChoice2::NoFill(_) | a::ShapePropertiesChoice2::GroupFill => {
-          Some(DrawingMlFillProperties::NoFill)
-        }
-        a::ShapePropertiesChoice2::SolidFill(fill) => {
-          Some(DrawingMlFillProperties::Solid(fill.as_ref()))
-        }
-        a::ShapePropertiesChoice2::GradientFill(fill) => {
-          Some(DrawingMlFillProperties::Gradient(fill.as_ref()))
-        }
-        a::ShapePropertiesChoice2::PatternFill(fill) => {
-          Some(DrawingMlFillProperties::Pattern(fill.as_ref()))
-        }
-        _ => None,
-      },
-      Self::Wordprocessing(properties) => match properties.shape_properties_choice2.as_ref()? {
-        wps::ShapePropertiesChoice2::NoFill(_) => Some(DrawingMlFillProperties::NoFill),
-        wps::ShapePropertiesChoice2::SolidFill(fill) => {
-          Some(DrawingMlFillProperties::Solid(fill.as_ref()))
-        }
-        wps::ShapePropertiesChoice2::GradientFill(fill) => {
-          Some(DrawingMlFillProperties::Gradient(fill.as_ref()))
-        }
-        wps::ShapePropertiesChoice2::PatternFill(fill) => {
-          Some(DrawingMlFillProperties::Pattern(fill.as_ref()))
-        }
-        _ => None,
-      },
-      Self::Picture(properties) => match properties.shape_properties_choice2.as_ref()? {
-        pic::ShapePropertiesChoice2::NoFill(_) => Some(DrawingMlFillProperties::NoFill),
-        pic::ShapePropertiesChoice2::SolidFill(fill) => {
-          Some(DrawingMlFillProperties::Solid(fill.as_ref()))
-        }
-        pic::ShapePropertiesChoice2::GradientFill(fill) => {
-          Some(DrawingMlFillProperties::Gradient(fill.as_ref()))
-        }
-        pic::ShapePropertiesChoice2::PatternFill(fill) => {
-          Some(DrawingMlFillProperties::Pattern(fill.as_ref()))
-        }
-        _ => None,
-      },
-    }
   }
 
   fn effects(
@@ -26545,88 +26443,37 @@ impl DrawingMlShapeProperties {
     theme_colors: &ThemeColors,
     images: Option<&ImageCatalog>,
   ) -> Option<common::DrawingEffectSource> {
-    let word_shape_fixed_output_outer_shadow = matches!(self, Self::Wordprocessing(_));
-    let resolve_dag = |source: Box<a::EffectDag>| {
-      let resolved = common::drawingml_image_effects::from_effect_dag(
-        &source,
-        None,
-        &DocxImageEffectColorResolver {
-          theme_colors,
-          images,
-          chart_images: None,
-          chart_color_map: None,
-          placeholder_color: None,
-          word_group_glow: false,
-          word_shape_fixed_output_outer_shadow,
-        },
-      );
-      common::DrawingEffectSource::Dag {
-        source,
-        resolved: Some(resolved),
-      }
+    let effect = self.effect?;
+    let resolver = DocxImageEffectColorResolver {
+      theme_colors,
+      images,
+      chart_images: None,
+      chart_color_map: None,
+      placeholder_color: None,
+      word_group_glow: false,
+      word_shape_fixed_output_outer_shadow: self.wordprocessing,
     };
-    let resolve_list = |source: Box<a::EffectList>| {
-      let resolved = common::drawingml_image_effects::from_effect_list(
-        &source,
-        None,
-        &DocxImageEffectColorResolver {
-          theme_colors,
-          images,
-          chart_images: None,
-          chart_color_map: None,
-          placeholder_color: None,
-          word_group_glow: false,
-          word_shape_fixed_output_outer_shadow,
-        },
-      );
-      common::DrawingEffectSource::List {
-        source,
-        resolved: Some(resolved),
-      }
-    };
-    match self {
-      Self::Diagram(properties) => match properties.shape_properties_choice3.as_ref()? {
-        dsp::ShapePropertiesChoice3::EffectList(list) => Some(resolve_list(list.clone())),
-        dsp::ShapePropertiesChoice3::EffectDag(dag) => Some(resolve_dag(dag.clone())),
+    Some(match effect {
+      DrawingMlEffectProperties::List(list) => common::DrawingEffectSource::List {
+        source: Box::new(list.clone()),
+        resolved: Some(common::drawingml_image_effects::from_effect_list(
+          list, None, &resolver,
+        )),
       },
-      Self::Generic(properties) => match properties.shape_properties_choice3.as_ref()? {
-        a::ShapePropertiesChoice3::EffectList(list) => Some(resolve_list(list.clone())),
-        a::ShapePropertiesChoice3::EffectDag(dag) => Some(resolve_dag(dag.clone())),
+      DrawingMlEffectProperties::Dag(dag) => common::DrawingEffectSource::Dag {
+        source: Box::new(dag.clone()),
+        resolved: Some(common::drawingml_image_effects::from_effect_dag(
+          dag, None, &resolver,
+        )),
       },
-      Self::Wordprocessing(properties) => match properties.shape_properties_choice3.as_ref()? {
-        wps::ShapePropertiesChoice3::EffectList(list) => Some(resolve_list(list.clone())),
-        wps::ShapePropertiesChoice3::EffectDag(dag) => Some(resolve_dag(dag.clone())),
-      },
-      Self::Picture(properties) => match properties.shape_properties_choice3.as_ref()? {
-        pic::ShapePropertiesChoice3::EffectList(list) => Some(resolve_list(list.clone())),
-        pic::ShapePropertiesChoice3::EffectDag(dag) => Some(resolve_dag(dag.clone())),
-      },
-    }
+    })
   }
 
   fn camera_adjusted_rotation_deg(&self, mapped_rotation_deg: f32) -> f32 {
-    let (scene, shape) = match self {
-      Self::Diagram(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Generic(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Wordprocessing(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Picture(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-    };
-    let Some(scene) = scene else {
+    let Some(scene) = self.scene else {
       return mapped_rotation_deg;
     };
-    if shape.is_some() {
+    if self.shape_3d.is_some() {
       // The shared static-3D renderer owns the complete camera transform when
       // a:sp3d is present.
       return mapped_rotation_deg;
@@ -26643,40 +26490,13 @@ impl DrawingMlShapeProperties {
       - local_rotation_deg
   }
 
-  fn has_direct_static3d_component(&self) -> bool {
-    let (scene, shape) = self.static3d_components();
-    scene.is_some() || shape.is_some()
-  }
-
-  fn static3d_components(&self) -> (Option<&a::Scene3DType>, Option<&a::Shape3DType>) {
-    match self {
-      Self::Diagram(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Generic(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Wordprocessing(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-      Self::Picture(properties) => (
-        properties.scene3_d_type.as_deref(),
-        properties.shape3_d_type.as_deref(),
-      ),
-    }
-  }
-
   fn static3d(&self, theme_colors: &ThemeColors) -> Option<common::drawingml_3d::Static3dStyle> {
-    let (scene, shape) = self.static3d_components();
-    let scene = scene?;
+    let scene = self.scene?;
     // This accessor resolves direct properties without a style link. A scene
     // supplies a neutral surface when sp3d is absent; sp3d without a scene
     // remains flat. The style owner resolves inherited components separately.
     let default_shape = a::Shape3DType::default();
-    let shape = shape.unwrap_or(&default_shape);
+    let shape = self.shape_3d.unwrap_or(&default_shape);
     Some(drawingml_static3d_style(scene, shape, theme_colors))
   }
 }
@@ -26695,33 +26515,7 @@ fn drawingml_static3d_style(
     word_group_glow: false,
     word_shape_fixed_output_outer_shadow: false,
   };
-  let extrusion_color = shape
-    .extrusion_color
-    .as_deref()
-    .and_then(|color| color.extrusion_color_choice.as_ref())
-    .and_then(Color::from_extrusion_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  let contour_color = shape
-    .contour_color
-    .as_deref()
-    .and_then(|color| color.contour_color_choice.as_ref())
-    .and_then(Color::from_contour_color_choice)
-    .and_then(|color| resolver.resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  common::drawingml_3d::Static3dStyle {
-    scene: Box::new(scene.clone()),
-    shape: Box::new(shape.clone()),
-    extrusion_color,
-    contour_color,
-    wordprocessing_effect_plane_z_pt: None,
-  }
+  common::drawingml_3d::Static3dStyle::from_drawingml(scene, shape, &resolver)
 }
 
 fn anchor_wrap_polygon_shape(
@@ -27031,11 +26825,11 @@ fn drawingml_group_transform_from_model(
 }
 
 fn drawingml_path_geometry_from_properties(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   width_pt: f32,
   height_pt: f32,
 ) -> Option<InlineShapeGeometry> {
-  if let Some(geometry) = properties.custom_geometry() {
+  if let Some(geometry) = properties.custom {
     if matches!(
       geometry.path_list.path.as_slice(),
       [path]
@@ -27047,7 +26841,7 @@ fn drawingml_path_geometry_from_properties(
       return Some(InlineShapeGeometry::Line);
     }
     return Some(InlineShapeGeometry::Path {
-      paths: if matches!(properties, DrawingMlShapeProperties::Wordprocessing(_)) {
+      paths: if properties.wordprocessing {
         common::drawingml_custom_geometry::paths_with_quarter_turn_arcs(
           geometry, 0.0, 0.0, width_pt, height_pt,
         )
@@ -27055,12 +26849,10 @@ fn drawingml_path_geometry_from_properties(
         common::drawingml_custom_geometry::paths(geometry, 0.0, 0.0, width_pt, height_pt)
       }?,
       preset: None,
-      outline: properties
-        .outline()
-        .map(|outline| Box::new(outline.clone())),
+      outline: properties.outline.map(|outline| Box::new(outline.clone())),
     });
   }
-  let preset = properties.preset_geometry()?;
+  let preset = properties.preset?;
   let paths = if preset.preset == a::ShapeTypeValues::Rectangle {
     // The DrawingML preset source and an authored custGeom both retain their
     // explicit top-left path start. Word's fixed-format writer instead lowers
@@ -27090,7 +26882,7 @@ fn drawingml_path_geometry_from_properties(
       ],
       ..Default::default()
     }])
-  } else if matches!(properties, DrawingMlShapeProperties::Wordprocessing(_)) {
+  } else if properties.wordprocessing {
     common::drawingml_preset_geometry::paths_with_quarter_turn_arcs(
       preset, 0.0, 0.0, width_pt, height_pt,
     )
@@ -27125,14 +26917,12 @@ fn drawingml_path_geometry_from_properties(
   Some(InlineShapeGeometry::Path {
     paths,
     preset: Some(preset.preset),
-    outline: properties
-      .outline()
-      .map(|outline| Box::new(outline.clone())),
+    outline: properties.outline.map(|outline| Box::new(outline.clone())),
   })
 }
 
 fn drawingml_geometry_from_shape_properties(
-  properties: Option<&DrawingMlShapeProperties>,
+  properties: Option<&DrawingMlShapeProperties<'_>>,
   geometry: &InlineShapeGeometry,
   raw_coordinates: bool,
   fallback_size: Option<(f32, f32)>,
@@ -27143,7 +26933,7 @@ fn drawingml_geometry_from_shape_properties(
   let mut height_pt = 0.0f32;
   let mut saw_ext = false;
 
-  if let Some(transform) = properties.and_then(DrawingMlShapeProperties::transform2_d) {
+  if let Some(transform) = properties.and_then(|p| p.transform) {
     if let Some(offset) = &transform.offset {
       offset_x_pt = drawingml_coordinate_to_points(offset.x.to_emu(), raw_coordinates);
       offset_y_pt = drawingml_coordinate_to_points(offset.y.to_emu(), raw_coordinates);
@@ -27189,27 +26979,28 @@ fn drawingml_picture_frame(
   let mut properties = picture
     .shape_properties
     .as_deref()
-    .cloned()
+    .map(DrawingMlShapeProperties::from)
     .unwrap_or_default();
-  if let Some(line) = &mut properties.outline {
-    // An explicit zero still requests a device hairline.
-    line
-      .width
-      .get_or_insert(WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32);
+  // An explicit zero still requests a device hairline. Only materialize an
+  // override for a missing width, including the outline stored in a path.
+  let mut default_outline;
+  if let Some(line) = properties.outline
+    && line.width.is_none()
+  {
+    default_outline = line.clone();
+    default_outline.width = Some(WORD_DEFAULT_SHAPE_LINE_WIDTH_EMU as i32);
+    properties.outline = Some(&default_outline);
   }
-  let properties = DrawingMlShapeProperties::Picture(properties);
   let fill_override = drawingml_shape_properties_common_fill(&properties, theme_colors);
   let fill_color = drawingml_shape_properties_fill_color(&properties, theme_colors);
   let fill_pattern = drawingml_shape_properties_pattern_fill(&properties, theme_colors);
   let stroke_override = properties
-    .outline()
+    .outline
     .and_then(|outline| drawingml_outline_common_stroke(outline, theme_colors));
   let stroke = stroke_override
     .as_ref()
     .map(drawingml_border_style_from_common_stroke);
-  let mut geometry = properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let mut geometry = properties.geometry_kind();
   let has_path_geometry = properties.has_path_geometry();
   if geometry == InlineShapeGeometry::Rectangle && has_path_geometry {
     geometry = InlineShapeGeometry::Polyline {
@@ -27337,16 +27128,12 @@ fn drawingml_picture_image(
     properties.crop,
     properties.source_rectangle_crop,
   );
-  let shape_properties = DrawingMlShapeProperties::Picture(
-    picture
-      .shape_properties
-      .as_deref()
-      .cloned()
-      .unwrap_or_default(),
-  );
-  let geometry = shape_properties
-    .geometry_kind()
-    .unwrap_or(InlineShapeGeometry::Rectangle);
+  let shape_properties = picture
+    .shape_properties
+    .as_deref()
+    .map(DrawingMlShapeProperties::from)
+    .unwrap_or_default();
+  let geometry = shape_properties.geometry_kind();
   let (offset_x_pt, offset_y_pt, width_pt, height_pt) = drawingml_geometry_from_shape_properties(
     Some(&shape_properties),
     &geometry,
@@ -27425,40 +27212,27 @@ fn drawingml_picture_image(
   })
 }
 
-fn wordprocessing_shape_image_fill(
-  properties: &wps::ShapeProperties,
-  images: &ImageCatalog,
+fn drawingml_shape_image_fill(
+  properties: &DrawingMlShapeProperties<'_>,
+  reference: Option<&a::FillReference>,
+  context: DrawingShapeImportContext<'_>,
 ) -> Option<InlineShapeImageFill> {
-  let wps::ShapePropertiesChoice2::BlipFill(blip_fill) =
-    properties.shape_properties_choice2.as_ref()?
-  else {
-    return None;
+  let (fill, images, placeholder) = match properties.fill {
+    Some(DrawingMlFillProperties::Blip(fill)) => (fill, context.images, None),
+    Some(_) => return None,
+    None => {
+      // fillRef is indexed in the format scheme. An embedded blip's rId
+      // belongs to the theme part, even when the document reuses that id.
+      let reference = reference?;
+      let fills = &context.styles.theme_fills;
+      let ThemeFillStyle::Blip(fill) = fills.get(usize::try_from(reference.index).ok()?)? else {
+        return None;
+      };
+      let placeholder = reference.fill_reference_choice.as_ref().map(Color::from);
+      (fill, fills.images.as_deref()?, placeholder)
+    }
   };
-  drawingml_blip_shape_image_fill(blip_fill, images)
-}
-
-fn drawingml_diagram_shape_image_fill(
-  properties: &dsp::ShapeProperties,
-  images: &ImageCatalog,
-) -> Option<InlineShapeImageFill> {
-  let dsp::ShapePropertiesChoice2::BlipFill(blip_fill) =
-    properties.shape_properties_choice2.as_ref()?
-  else {
-    return None;
-  };
-  drawingml_blip_shape_image_fill(blip_fill, images)
-}
-
-fn drawingml_generic_shape_image_fill(
-  properties: &a::ShapeProperties,
-  images: &ImageCatalog,
-) -> Option<InlineShapeImageFill> {
-  let a::ShapePropertiesChoice2::BlipFill(blip_fill) =
-    properties.shape_properties_choice2.as_ref()?
-  else {
-    return None;
-  };
-  drawingml_blip_shape_image_fill(blip_fill, images)
+  resolve_blip_shape_image_fill(fill, images, &context.styles.theme_colors, placeholder)
 }
 
 fn drawingml_blip_shape_image_fill(
@@ -27473,7 +27247,17 @@ fn drawingml_blip_shape_image_fill_with_theme(
   images: &ImageCatalog,
   theme_colors: &ThemeColors,
 ) -> Option<InlineShapeImageFill> {
-  let image_properties = drawing_blip_fill_image_properties(blip_fill, theme_colors, Some(images))?;
+  resolve_blip_shape_image_fill(blip_fill, images, theme_colors, None)
+}
+
+fn resolve_blip_shape_image_fill(
+  blip_fill: &a::BlipFill,
+  images: &ImageCatalog,
+  theme_colors: &ThemeColors,
+  placeholder: Option<Color>,
+) -> Option<InlineShapeImageFill> {
+  let image_properties =
+    drawing_blip_fill_image_properties(blip_fill, theme_colors, Some(images), placeholder)?;
   let relationship_id = image_properties.relationship_id.as_deref()?;
   let resource = images.by_relationship_id.get(relationship_id)?;
   let image_data = image_data_with_effects(resource, &image_properties.effects);
@@ -27543,10 +27327,7 @@ fn resolve_drawingml_solid_fill(
   fill: &a::SolidFill,
   theme_colors: &ThemeColors,
 ) -> Option<ResolvedColor> {
-  resolved_docx_drawing_color(
-    Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?,
-    theme_colors,
-  )
+  resolved_docx_drawing_color(Color::from(fill.solid_fill_choice.as_ref()?), theme_colors)
 }
 
 fn drawingml_pattern_fill(
@@ -27611,7 +27392,7 @@ fn drawingml_pattern_fill_with_color_resolver(
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
   {
-    Some(choice) => resolve(Color::from_foreground_color_choice(choice)?)?,
+    Some(choice) => resolve(Color::from(choice))?,
     None => common::Color {
       r: 0,
       g: 0,
@@ -27624,7 +27405,7 @@ fn drawingml_pattern_fill_with_color_resolver(
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
   {
-    Some(choice) => resolve(Color::from_background_color_choice(choice)?)?,
+    Some(choice) => resolve(Color::from(choice))?,
     None => common::Color {
       r: u8::MAX,
       g: u8::MAX,
@@ -27681,7 +27462,7 @@ fn drawingml_gradient_fill_with_color_resolver(
       .gradient_stop
       .iter()
       .filter_map(|stop| {
-        let authored = Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?;
+        let authored = Color::from(stop.gradient_stop_choice.as_ref()?);
         let color = resolve(authored)?;
         Some(common::GradientStop {
           position: stop.position.as_ratio() as f32,
@@ -27751,11 +27532,12 @@ fn drawingml_gradient_fill_with_color_resolver(
 }
 
 fn drawingml_shape_properties_common_fill(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   theme_colors: &ThemeColors,
 ) -> Option<common::Fill<'static>> {
-  match properties.fill()? {
+  match properties.fill? {
     DrawingMlFillProperties::NoFill => Some(common::Fill::None),
+    DrawingMlFillProperties::Blip(_) => None,
     DrawingMlFillProperties::Solid(fill) => {
       let color = resolve_drawingml_solid_fill(fill, theme_colors)?;
       Some(common::Fill::Solid(common_rgb(color.color, color.opacity)))
@@ -27768,11 +27550,11 @@ fn drawingml_shape_properties_common_fill(
 }
 
 fn drawingml_shape_actual_common_fill(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   reference: Option<&a::FillReference>,
   styles: &StylesCatalog,
 ) -> Option<common::Fill<'static>> {
-  if let Some(DrawingMlFillProperties::Gradient(direct)) = properties.fill() {
+  if let Some(DrawingMlFillProperties::Gradient(direct)) = properties.fill {
     let inherited = reference
       .and_then(|reference| usize::try_from(reference.index).ok())
       .and_then(|index| styles.theme_fills.get(index))
@@ -27783,7 +27565,7 @@ fn drawingml_shape_actual_common_fill(
     let actual = common::drawingml_gradient::inherit_properties(direct, inherited);
     let placeholder = reference
       .and_then(|reference| reference.fill_reference_choice.as_ref())
-      .and_then(Color::from_fill_reference_choice);
+      .map(Color::from);
     return drawingml_gradient_fill_with_placeholder(
       &actual,
       &styles.theme_colors,
@@ -27791,7 +27573,7 @@ fn drawingml_shape_actual_common_fill(
     );
   }
   drawingml_shape_properties_common_fill(properties, &styles.theme_colors).or_else(|| {
-    if properties.has_explicit_fill() {
+    if properties.fill.is_some() {
       return None;
     }
     drawingml_fill_reference_common_fill(reference?, &styles.theme_fills, &styles.theme_colors)
@@ -27826,7 +27608,7 @@ fn drawingml_chart_shape_common_style(
     Some(c::ChartShapePropertiesChoice2::SolidFill(fill)) => fill
       .solid_fill_choice
       .as_ref()
-      .and_then(Color::from_solid_fill_choice)
+      .map(Color::from)
       .and_then(|color| {
         resolve_docx_chart_drawingml_color_with_placeholder(
           color,
@@ -27947,7 +27729,7 @@ fn drawingml_chart_area_common_style(
     Some(c::ShapePropertiesChoice2::SolidFill(fill)) => fill
       .solid_fill_choice
       .as_ref()
-      .and_then(Color::from_solid_fill_choice)
+      .map(Color::from)
       .and_then(|color| {
         resolve_docx_chart_drawingml_color_with_placeholder(
           color,
@@ -28001,14 +27783,14 @@ fn resolve_drawingml_foreground_color(
   choice: &a::ForegroundColorChoice,
   theme_colors: &ThemeColors,
 ) -> Option<ResolvedColor> {
-  resolved_docx_drawing_color(Color::from_foreground_color_choice(choice)?, theme_colors)
+  resolved_docx_drawing_color(Color::from(choice), theme_colors)
 }
 
 fn resolve_drawingml_background_color(
   choice: &a::BackgroundColorChoice,
   theme_colors: &ThemeColors,
 ) -> Option<ResolvedColor> {
-  resolved_docx_drawing_color(Color::from_background_color_choice(choice)?, theme_colors)
+  resolved_docx_drawing_color(Color::from(choice), theme_colors)
 }
 
 fn drawingml_first_gradient_fill_color(
@@ -28017,7 +27799,7 @@ fn drawingml_first_gradient_fill_color(
 ) -> Option<RgbColor> {
   let stop = fill.gradient_stop_list.as_ref()?.gradient_stop.first()?;
   resolved_docx_drawing_color(
-    Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?,
+    Color::from(stop.gradient_stop_choice.as_ref()?),
     theme_colors,
   )
   .map(|color| color.color)
@@ -28190,21 +27972,17 @@ fn wordprocessing_shape_automatic_text_color(
   shape: &wps::WordprocessingShape,
   theme_colors: &ThemeColors,
 ) -> Option<RgbColor> {
-  let properties = DrawingMlShapeProperties::Wordprocessing(
-    shape
-      .shape_properties
-      .as_deref()
-      .cloned()
-      .unwrap_or_default(),
-  );
-  let luma = match properties.fill()? {
+  let properties = DrawingMlShapeProperties::from(shape.shape_properties.as_deref()?);
+  let luma = match properties.fill? {
     DrawingMlFillProperties::Solid(fill) => resolve_drawingml_solid_fill(fill, theme_colors)
       .filter(|color| color.opacity >= 1.0 - f32::EPSILON)
       .map(|color| wordprocessing_background_luma(color.color)),
     DrawingMlFillProperties::Gradient(fill) => {
       wordprocessing_linear_gradient_background_luma(fill, theme_colors)
     }
-    DrawingMlFillProperties::NoFill | DrawingMlFillProperties::Pattern(_) => None,
+    DrawingMlFillProperties::NoFill
+    | DrawingMlFillProperties::Blip(_)
+    | DrawingMlFillProperties::Pattern(_) => None,
   };
   luma.map(wordprocessing_text_color_for_luma).or_else(|| {
     // Preserve the separate policy for translucent and non-linear brushes.
@@ -28258,7 +28036,7 @@ fn wordprocessing_linear_gradient_background_luma(
     .iter()
     .map(|stop| {
       let color = resolved_docx_drawing_color(
-        Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?,
+        Color::from(stop.gradient_stop_choice.as_ref()?),
         theme_colors,
       )?;
       (color.opacity >= 1.0 - f32::EPSILON).then_some((
@@ -28284,10 +28062,10 @@ fn wordprocessing_linear_gradient_background_luma(
 }
 
 fn drawingml_shape_properties_fill_color(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   theme_colors: &ThemeColors,
 ) -> Option<RgbColor> {
-  match properties.fill()? {
+  match properties.fill? {
     DrawingMlFillProperties::NoFill => None,
     DrawingMlFillProperties::Solid(fill) => {
       resolve_drawingml_solid_fill(fill, theme_colors).map(|color| color.color)
@@ -28295,23 +28073,23 @@ fn drawingml_shape_properties_fill_color(
     DrawingMlFillProperties::Gradient(fill) => {
       drawingml_first_gradient_fill_color(fill, theme_colors)
     }
-    DrawingMlFillProperties::Pattern(_) => None,
+    DrawingMlFillProperties::Blip(_) | DrawingMlFillProperties::Pattern(_) => None,
   }
 }
 
 fn drawingml_shape_properties_pattern_fill(
-  properties: &DrawingMlShapeProperties,
+  properties: &DrawingMlShapeProperties<'_>,
   theme_colors: &ThemeColors,
 ) -> Option<common::PatternFill> {
-  let DrawingMlFillProperties::Pattern(fill) = properties.fill()? else {
+  let DrawingMlFillProperties::Pattern(fill) = properties.fill? else {
     return None;
   };
   drawingml_pattern_fill(fill, theme_colors)
 }
 
-fn drawingml_shape_properties_has_no_fill(properties: &DrawingMlShapeProperties) -> bool {
+fn drawingml_shape_properties_has_no_fill(properties: &DrawingMlShapeProperties<'_>) -> bool {
   properties
-    .fill()
+    .fill
     .is_some_and(|fill| matches!(fill, DrawingMlFillProperties::NoFill))
 }
 
@@ -28329,7 +28107,7 @@ fn drawingml_actual_line_stroke(
   actual.width.get_or_insert(default_width_emu);
   let placeholder_color = reference
     .and_then(|reference| reference.line_reference_choice.as_ref())
-    .and_then(Color::from_line_reference_choice);
+    .map(Color::from);
   let mut stroke = drawingml_outline_common_stroke_with_placeholder(
     &actual,
     theme_colors,
@@ -28364,10 +28142,7 @@ fn drawingml_effect_reference_effects(
     images,
     chart_images: None,
     chart_color_map: None,
-    placeholder_color: reference
-      .effect_reference_choice
-      .as_ref()
-      .and_then(Color::from_effect_reference_choice),
+    placeholder_color: reference.effect_reference_choice.as_ref().map(Color::from),
     word_group_glow: false,
     word_shape_fixed_output_outer_shadow: false,
   };
@@ -28411,7 +28186,7 @@ fn drawingml_fill_reference_color(
   reference: &a::FillReference,
   theme_colors: &ThemeColors,
 ) -> Option<RgbColor> {
-  let color = Color::from_fill_reference_choice(reference.fill_reference_choice.as_ref()?)?;
+  let color = Color::from(reference.fill_reference_choice.as_ref()?);
   resolved_docx_drawing_color(color, theme_colors).map(|resolved| resolved.color)
 }
 
@@ -28422,10 +28197,7 @@ fn drawingml_fill_reference_common_fill(
 ) -> Option<common::Fill<'static>> {
   let index = usize::try_from(reference.index).ok()?;
   let style = theme_fills.get(index)?;
-  let placeholder_color = reference
-    .fill_reference_choice
-    .as_ref()
-    .and_then(Color::from_fill_reference_choice);
+  let placeholder_color = reference.fill_reference_choice.as_ref().map(Color::from);
   drawingml_theme_fill_common_fill(style, theme_colors, None, placeholder_color.as_ref())
 }
 
@@ -28438,7 +28210,7 @@ fn drawingml_theme_fill_common_fill(
   match style {
     ThemeFillStyle::None => Some(common::Fill::None),
     ThemeFillStyle::Solid(fill) => {
-      let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+      let color = Color::from(fill.solid_fill_choice.as_ref()?);
       resolve_docx_chart_drawingml_color_with_placeholder(
         color,
         theme_colors,
@@ -28453,7 +28225,9 @@ fn drawingml_theme_fill_common_fill(
       chart_color_map,
       placeholder_color,
     ),
-    ThemeFillStyle::Blip(fill) => Some(drawingml_blip_common_fill(fill)),
+    // Image fills need the relationship owner and are resolved with the
+    // shape, before converting the remaining paint to the display list.
+    ThemeFillStyle::Blip(_) => None,
     ThemeFillStyle::Pattern(fill) => drawingml_chart_pattern_fill_with_placeholder(
       fill,
       theme_colors,
@@ -28471,7 +28245,7 @@ fn drawingml_font_reference_color(
   reference: &a::FontReference,
   theme_colors: &ThemeColors,
 ) -> Option<RgbColor> {
-  let color = Color::from_font_reference_choice(reference.font_reference_choice.as_ref()?)?;
+  let color = Color::from(reference.font_reference_choice.as_ref()?);
   resolved_docx_drawing_color(color, theme_colors).map(|resolved| resolved.color)
 }
 
@@ -28496,7 +28270,7 @@ fn drawingml_outline_common_stroke_with_placeholder(
   let (color, pattern, gradient) = match outline.outline_choice1.as_ref()? {
     a::OutlineChoice::NoFill(_) => return None,
     a::OutlineChoice::SolidFill(fill) => {
-      let authored = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+      let authored = Color::from(fill.solid_fill_choice.as_ref()?);
       let color = resolve_docx_chart_drawingml_color_with_placeholder(
         authored,
         theme_colors,
@@ -36134,24 +35908,7 @@ struct DocxImageEffectColorResolver<'a> {
 }
 
 impl DocxImageEffectColorResolver<'_> {
-  fn resolve(&self, color: Option<Color>) -> Option<ResolvedEffectColor> {
-    let color = resolve_docx_chart_drawingml_color_with_placeholder(
-      color?,
-      self.theme_colors,
-      self.chart_color_map,
-      self.placeholder_color.as_ref(),
-    )?;
-    Some(ResolvedEffectColor {
-      color: RgbColor {
-        r: color.r,
-        g: color.g,
-        b: color.b,
-      },
-      alpha: color.a,
-    })
-  }
-
-  fn resolve_word_fixed_output_effect(&self, color: Option<Color>) -> Option<ResolvedEffectColor> {
+  fn resolve_word_fixed_output_effect(&self, color: Color) -> Option<ResolvedEffectColor> {
     let mut scheme_resolver = |value| {
       let color = if let Some(color_map) = self.chart_color_map {
         let mapped = shared_chart::scheme_color_token(Some(color_map), value)?;
@@ -36159,12 +35916,9 @@ impl DocxImageEffectColorResolver<'_> {
       } else {
         resolve_drawingml_scheme_color_value(value, self.theme_colors)?
       };
-      Some(Color::RgbHex(RgbHexColor {
-        value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-        transformations: Vec::new(),
-      }))
+      Some(Color::from(color))
     };
-    let color = color?.resolve_rgb_for_word_fixed_output_effect(
+    let color = color.resolve_rgb_for_word_fixed_output_effect(
       &mut scheme_resolver,
       self.placeholder_color.as_ref(),
     )?;
@@ -36180,40 +35934,21 @@ impl DocxImageEffectColorResolver<'_> {
 }
 
 impl ImageEffectColorResolver for DocxImageEffectColorResolver<'_> {
-  fn alpha_inverse(&self, choice: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_alpha_inverse_choice(choice))
-  }
-
-  fn color_from(&self, choice: &a::ColorFromChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_from_choice(choice))
-  }
-
-  fn color_to(&self, choice: &a::ColorToChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_to_choice(choice))
-  }
-
-  fn color_replacement(&self, choice: &a::ColorReplacementChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_replacement_choice(choice))
-  }
-
-  fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_duotone_choice(choice))
-  }
-
-  fn solid_fill(&self, choice: &a::SolidFillChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_solid_fill_choice(choice))
-  }
-
-  fn gradient_stop(&self, choice: &a::GradientStopChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_gradient_stop_choice(choice))
-  }
-
-  fn foreground(&self, choice: &a::ForegroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_foreground_color_choice(choice))
-  }
-
-  fn background(&self, choice: &a::BackgroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_background_color_choice(choice))
+  fn resolve(&self, color: Color) -> Option<ResolvedEffectColor> {
+    let color = resolve_docx_chart_drawingml_color_with_placeholder(
+      color,
+      self.theme_colors,
+      self.chart_color_map,
+      self.placeholder_color.as_ref(),
+    )?;
+    Some(ResolvedEffectColor {
+      color: RgbColor {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+      },
+      alpha: color.a,
+    })
   }
 
   fn glow(&self, choice: &a::GlowChoice) -> Option<ResolvedEffectColor> {
@@ -36230,32 +35965,16 @@ impl ImageEffectColorResolver for DocxImageEffectColorResolver<'_> {
         alpha: u8::MAX,
       });
     }
-    self.resolve(Color::from_glow_choice(choice))
-  }
-
-  fn inner_shadow(&self, choice: &a::InnerShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_inner_shadow_choice(choice))
+    self.resolve(choice.into())
   }
 
   fn outer_shadow(&self, choice: &a::OuterShadowChoice) -> Option<ResolvedEffectColor> {
-    let color = Color::from_outer_shadow_choice(choice);
+    let color = Color::from(choice);
     if self.word_shape_fixed_output_outer_shadow {
       self.resolve_word_fixed_output_effect(color)
     } else {
       self.resolve(color)
     }
-  }
-
-  fn preset_shadow(&self, choice: &a::PresetShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_preset_shadow_choice(choice))
-  }
-
-  fn extrusion_color(&self, choice: &a::ExtrusionColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_extrusion_color_choice(choice))
-  }
-
-  fn contour_color(&self, choice: &a::ContourColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_contour_color_choice(choice))
   }
 
   fn blip_fill(
@@ -36337,13 +36056,11 @@ fn drawing_picture_image_properties(
   let blip_fill = picture.blip_fill.as_deref()?;
   let blip = blip_fill.blip.as_ref()?;
   let (relationship_id, external_link) = drawingml_blip_image_reference(blip);
-  let shape_properties = DrawingMlShapeProperties::Picture(
-    picture
-      .shape_properties
-      .as_deref()
-      .cloned()
-      .unwrap_or_default(),
-  );
+  let shape_properties = picture
+    .shape_properties
+    .as_deref()
+    .map(DrawingMlShapeProperties::from)
+    .unwrap_or_default();
   let mut properties = DrawingImageProperties {
     relationship_id,
     external_link,
@@ -36408,7 +36125,7 @@ fn drawing_picture_image_properties(
   }
 
   if let Some(blip) = blip_fill.blip.as_ref() {
-    apply_image_effects_from_blip(&mut properties, blip, theme_colors, images);
+    apply_image_effects_from_blip(&mut properties, blip, theme_colors, images, None);
   }
 
   Some(properties)
@@ -36418,6 +36135,7 @@ fn drawing_blip_fill_image_properties(
   blip_fill: &a::BlipFill,
   theme_colors: &ThemeColors,
   images: Option<&ImageCatalog>,
+  placeholder: Option<Color>,
 ) -> Option<DrawingImageProperties> {
   let blip = blip_fill.blip.as_ref()?;
   let (relationship_id, external_link) = drawingml_blip_image_reference(blip);
@@ -36437,9 +36155,7 @@ fn drawing_blip_fill_image_properties(
     properties.source_rectangle_crop = true;
   }
 
-  if let Some(blip) = blip_fill.blip.as_ref() {
-    apply_image_effects_from_blip(&mut properties, blip, theme_colors, images);
-  }
+  apply_image_effects_from_blip(&mut properties, blip, theme_colors, images, placeholder);
 
   Some(properties)
 }
@@ -36514,6 +36230,7 @@ fn apply_image_effects_from_blip(
   blip: &a::Blip,
   theme_colors: &ThemeColors,
   images: Option<&ImageCatalog>,
+  placeholder_color: Option<Color>,
 ) {
   properties
     .effects
@@ -36525,7 +36242,7 @@ fn apply_image_effects_from_blip(
         images,
         chart_images: None,
         chart_color_map: None,
-        placeholder_color: None,
+        placeholder_color,
         word_group_glow: false,
         word_shape_fixed_output_outer_shadow: false,
       },
@@ -36563,10 +36280,7 @@ fn resolve_docx_drawingml_color_with_placeholder(
 ) -> Option<common::Color> {
   let mut scheme_resolver = |value| {
     let color = resolve_drawingml_scheme_color_value(value, theme_colors)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    Some(Color::from(color))
   };
   let color =
     color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)?;
@@ -36590,10 +36304,7 @@ fn resolve_docx_chart_drawingml_color_with_placeholder(
   let mut scheme_resolver = |value| {
     let mapped = shared_chart::scheme_color_token(Some(color_map), value)?;
     let color = resolve_drawingml_color_scheme_index(mapped, theme_colors)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    Some(Color::from(color))
   };
   let color =
     color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)?;
@@ -36766,6 +36477,7 @@ enum ThemeFillStyle {
 
 #[derive(Clone, Debug, Default)]
 struct ThemeFillStyles {
+  images: Option<Rc<ImageCatalog>>,
   styles: Vec<ThemeFillStyle>,
   background_styles: Vec<ThemeFillStyle>,
 }
@@ -37621,7 +37333,9 @@ impl StylesCatalog {
       apply_word_font_table_mappings(
         &catalog.font_substitutions,
         &mut catalog.doc_default_run,
-        default_run_properties.and_then(|properties| properties.run_fonts.as_ref()),
+        default_run_properties
+          .and_then(|properties| properties.run_fonts.as_ref())
+          .map(Into::into),
       );
     }
 
@@ -37699,8 +37413,7 @@ impl StylesCatalog {
         paragraph_frame: style
           .style_paragraph_properties
           .as_ref()
-          .and_then(|properties| properties.frame_properties.clone())
-          .map(Box::new),
+          .and_then(|properties| properties.frame_properties.clone()),
         paragraph_numbering: None,
         run_style: TextStyle::default(),
         run_overrides: RunStyleOverrides::default(),
@@ -38326,7 +38039,7 @@ impl StylesCatalog {
     properties::set_symbol_character_font(style, Arc::from(declared_family), alternate);
   }
 
-  fn apply_word_font_table_mappings(&self, style: &mut TextStyle, fonts: Option<&w::RunFonts>) {
+  fn apply_word_font_table_mappings(&self, style: &mut TextStyle, fonts: Option<RunFontSlots<'_>>) {
     apply_word_font_table_mappings(&self.font_substitutions, style, fonts);
     resolve_word_balance_reference_font(
       &self.theme_fonts,
@@ -38642,7 +38355,7 @@ fn apply_font_substitution_from_table(
 fn apply_word_font_table_mappings(
   font_substitutions: &HashMap<String, FontSubstitution>,
   style: &mut TextStyle,
-  fonts: Option<&w::RunFonts>,
+  fonts: Option<RunFontSlots<'_>>,
 ) {
   let mapped_reserved_family =
     |direct: Option<&str>, theme: Option<w::ThemeFontValues>| -> Option<Arc<str>> {
@@ -38662,32 +38375,28 @@ fn apply_word_font_table_mappings(
     // ECMA-376 Part 1 §17.3.2.26 and [MS-OI29500] §2.1.88 define four
     // independent rFonts slots. A theme attribute wins only in its own slot;
     // otherwise a document-scoped font-table key must reach that same slot.
-    if let Some(family) = mapped_reserved_family(fonts.ascii.as_deref(), fonts.ascii_theme) {
+    if let Some(family) = mapped_reserved_family(fonts.ascii, fonts.ascii_theme) {
       style.font_family = Some(family);
       style.fallback_font_family = None;
       style.font_family_class = None;
       style.font_charset = None;
       style.font_pitch = None;
     }
-    if let Some(family) = mapped_reserved_family(fonts.high_ansi.as_deref(), fonts.high_ansi_theme)
-    {
+    if let Some(family) = mapped_reserved_family(fonts.high_ansi, fonts.high_ansi_theme) {
       style.high_ansi_font_family = Some(family);
       style.high_ansi_fallback_font_family = None;
       style.high_ansi_font_family_class = None;
       style.high_ansi_font_charset = None;
       style.high_ansi_font_pitch = None;
     }
-    if let Some(family) = mapped_reserved_family(fonts.east_asia.as_deref(), fonts.east_asia_theme)
-    {
+    if let Some(family) = mapped_reserved_family(fonts.east_asia, fonts.east_asia_theme) {
       style.east_asia_font_family = Some(family);
       style.east_asia_fallback_font_family = None;
       style.east_asia_font_family_class = None;
       style.east_asia_font_charset = None;
       style.east_asia_font_pitch = None;
     }
-    if let Some(family) =
-      mapped_reserved_family(fonts.complex_script.as_deref(), fonts.complex_script_theme)
-    {
+    if let Some(family) = mapped_reserved_family(fonts.complex_script, fonts.complex_script_theme) {
       style.complex_font_family = Some(family);
       style.complex_fallback_font_family = None;
       style.complex_font_family_class = None;
@@ -39253,9 +38962,9 @@ impl ThemeData {
             | w::CharacterSpacingValues::CompressPunctuationAndJapaneseKana
         )
       });
-    let Some(theme) = main
+    let Some((part, theme)) = main
       .theme_part(package)
-      .and_then(|part| part.root_element(package).ok())
+      .and_then(|part| part.root_element(package).ok().map(|theme| (part, theme)))
     else {
       return Self {
         fonts: ThemeFonts::from_office_default(locales.default_document_resource_locale()),
@@ -39274,10 +38983,19 @@ impl ThemeData {
       // Word also materializes this slot for the private x-none tag.
       fonts.word_east_asia_language = Some(Arc::from(language));
     }
+    let mut fills = ThemeFillStyles::from_format_scheme(&theme.theme_elements.format_scheme);
+    if fills
+      .styles
+      .iter()
+      .chain(&fills.background_styles)
+      .any(|fill| matches!(fill, ThemeFillStyle::Blip(_)))
+    {
+      fills.images = Some(Rc::new(ImageCatalog::load_from_theme(package, &part)));
+    }
     Self {
       fonts,
       colors: ThemeColors::from_theme(theme),
-      fills: ThemeFillStyles::from_theme(theme),
+      fills,
       lines: ThemeLineStyles::from_theme(theme),
       effects: ThemeEffectStyles::from_theme(theme),
       cjk_punctuation_compression,
@@ -39501,12 +39219,9 @@ impl ThemeLineStyles {
 }
 
 impl ThemeFillStyles {
-  fn from_theme(theme: &a::Theme) -> Self {
-    Self::from_format_scheme(&theme.theme_elements.format_scheme)
-  }
-
   fn from_format_scheme(format: &a::FormatScheme) -> Self {
     Self {
+      images: None,
       styles: format
         .fill_style_list
         .fill_style_list_choice
@@ -40208,7 +39923,8 @@ fn table_style_model(
     style
       .style_run_properties
       .as_deref()
-      .and_then(|properties| properties.run_fonts.as_ref()),
+      .and_then(|properties| properties.run_fonts.as_ref())
+      .map(Into::into),
   );
   model.whole_table.run_overrides =
     run_style_overrides(style.style_run_properties.as_deref().map(RunProps::Style));
@@ -40253,7 +39969,8 @@ fn table_style_model(
       conditional
         .run_properties_base_style
         .as_deref()
-        .and_then(|properties| properties.run_fonts.as_ref()),
+        .and_then(|properties| properties.run_fonts.as_ref())
+        .map(Into::into),
     );
     cell_style.run_overrides = run_style_overrides(
       conditional
@@ -40818,7 +40535,7 @@ fn run_style_overrides(properties: Option<RunProps<'_>>) -> RunStyleOverrides {
       .font_size()
       .map(|value| (value.val.to_points() as f32).max(MIN_WORD_FONT_SIZE_PT)),
     complex_font_size_pt: properties
-      .complex_script_font_size()
+      .font_size_complex_script()
       .map(|value| (value.val.to_points() as f32).max(MIN_WORD_FONT_SIZE_PT)),
     vertical_alignment: properties.vertical_text_alignment().map(|value| value.val),
     bold: properties
@@ -41826,16 +41543,14 @@ fn finalize_numbering_symbol_transport_style(
   }
 
   let declared_symbol_font = symbol_run_properties
-    .and_then(|properties| properties.run_fonts.first())
+    .and_then(|properties| RunProps::Numbering(properties).run_fonts())
     .and_then(|fonts| {
       fonts
         .ascii
-        .as_deref()
         .filter(|font| shared_symbol::symbol_transport_font(font))
         .or_else(|| {
           fonts
             .high_ansi
-            .as_deref()
             .filter(|font| shared_symbol::symbol_transport_font(font))
         })
     });
@@ -42083,7 +41798,7 @@ impl NumberingCatalog {
         .as_ref()
         .is_some_and(|properties| {
           let properties = RunProps::Numbering(properties);
-          properties.font_size().is_some() || properties.complex_script_font_size().is_some()
+          properties.font_size().is_some() || properties.font_size_complex_script().is_some()
         });
 
     let level_matches_paragraph_style =
@@ -42156,7 +41871,7 @@ impl NumberingCatalog {
       level
         .symbol_run_properties
         .as_ref()
-        .and_then(|properties| properties.run_fonts.first()),
+        .and_then(|properties| RunProps::Numbering(properties).run_fonts()),
     );
     if paragraph_mark_run_properties.is_some() {
       style = properties::paragraph_mark_run_style_for_numbering(
@@ -42188,7 +41903,7 @@ impl NumberingCatalog {
         level
           .symbol_run_properties
           .as_ref()
-          .and_then(|properties| properties.run_fonts.first()),
+          .and_then(|properties| RunProps::Numbering(properties).run_fonts()),
       );
     }
     let numbering_language = style
@@ -44195,11 +43910,11 @@ impl<'a> ParagraphProps<'a> {
 
   fn shading(&self) -> Option<&'a w::Shading> {
     match self {
-      Self::Direct(properties) => properties.shading.as_ref(),
+      Self::Direct(properties) => properties.shading.as_deref(),
       Self::Extended(properties) => properties.shading.as_ref(),
-      Self::Style(properties) => properties.shading.as_ref(),
+      Self::Style(properties) => properties.shading.as_deref(),
       Self::BaseStyle(properties) => properties.shading.as_ref(),
-      Self::Previous(properties) => properties.shading.as_ref(),
+      Self::Previous(properties) => properties.shading.as_deref(),
     }
   }
 
@@ -44225,720 +43940,11 @@ impl<'a> ParagraphProps<'a> {
 
   fn frame_properties(&self) -> Option<&'a w::FrameProperties> {
     match self {
-      Self::Direct(properties) => properties.frame_properties.as_ref(),
+      Self::Direct(properties) => properties.frame_properties.as_deref(),
       Self::Extended(properties) => properties.frame_properties.as_ref(),
-      Self::Style(properties) => properties.frame_properties.as_ref(),
+      Self::Style(properties) => properties.frame_properties.as_deref(),
       Self::BaseStyle(properties) => properties.frame_properties.as_ref(),
-      Self::Previous(properties) => properties.frame_properties.as_ref(),
-    }
-  }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum RunProps<'a> {
-  Direct(&'a w::RunProperties),
-  Style(&'a w::StyleRunProperties),
-  BaseStyle(&'a w::RunPropertiesBaseStyle),
-  Numbering(&'a w::NumberingSymbolRunProperties),
-  ParagraphMark(&'a w::ParagraphMarkRunProperties),
-}
-
-macro_rules! run_properties_accessor {
-  ($name:ident, $variant:ident, $ty:ty) => {
-    fn $name(properties: &w::RunProperties) -> Option<&$ty> {
-      properties
-        .run_properties_choice
-        .iter()
-        .find_map(|choice| match choice {
-          w::RunPropertiesChoice::$variant(value) => {
-            let value: &$ty = value;
-            Some(value)
-          }
-          _ => None,
-        })
-    }
-  };
-}
-
-macro_rules! paragraph_mark_run_properties_accessor {
-  ($name:ident, $variant:ident, $ty:ty) => {
-    fn $name(properties: &w::ParagraphMarkRunProperties) -> Option<&$ty> {
-      properties
-        .paragraph_mark_run_properties_choice2
-        .iter()
-        .find_map(|choice| match choice {
-          w::ParagraphMarkRunPropertiesChoice2::$variant(value) => {
-            let value: &$ty = value;
-            Some(value)
-          }
-          _ => None,
-        })
-    }
-  };
-}
-
-run_properties_accessor!(run_properties_run_style, RunStyle, w::RunStyle);
-run_properties_accessor!(run_properties_run_fonts, RunFonts, w::RunFonts);
-run_properties_accessor!(run_properties_bold, Bold, w::Bold);
-run_properties_accessor!(
-  run_properties_bold_complex_script,
-  BoldComplexScript,
-  w::BoldComplexScript
-);
-run_properties_accessor!(run_properties_italic, Italic, w::Italic);
-run_properties_accessor!(
-  run_properties_italic_complex_script,
-  ItalicComplexScript,
-  w::ItalicComplexScript
-);
-run_properties_accessor!(run_properties_font_size, FontSize, w::FontSize);
-run_properties_accessor!(
-  run_properties_complex_script_font_size,
-  FontSizeComplexScript,
-  w::FontSizeComplexScript
-);
-run_properties_accessor!(run_properties_color, Color, w::Color);
-run_properties_accessor!(run_properties_shading, Shading, w::Shading);
-run_properties_accessor!(run_properties_border, Border, w::Border);
-run_properties_accessor!(run_properties_underline, Underline, w::Underline);
-run_properties_accessor!(run_properties_emphasis, Emphasis, w::Emphasis);
-run_properties_accessor!(run_properties_strike, Strike, w::Strike);
-run_properties_accessor!(run_properties_double_strike, DoubleStrike, w::DoubleStrike);
-run_properties_accessor!(run_properties_outline, Outline, w::Outline);
-run_properties_accessor!(run_properties_shadow, Shadow, w::Shadow);
-run_properties_accessor!(run_properties_emboss, Emboss, w::Emboss);
-run_properties_accessor!(run_properties_imprint, Imprint, w::Imprint);
-run_properties_accessor!(run_properties_caps, Caps, w::Caps);
-run_properties_accessor!(run_properties_small_caps, SmallCaps, w::SmallCaps);
-run_properties_accessor!(run_properties_vanish, Vanish, w::Vanish);
-run_properties_accessor!(run_properties_spec_vanish, SpecVanish, w::SpecVanish);
-run_properties_accessor!(run_properties_no_proof, NoProof, w::NoProof);
-run_properties_accessor!(
-  run_properties_vertical_text_alignment,
-  VerticalTextAlignment,
-  w::VerticalTextAlignment
-);
-run_properties_accessor!(run_properties_spacing, Spacing, w::Spacing);
-run_properties_accessor!(run_properties_fit_text, FitText, w::FitText);
-run_properties_accessor!(
-  run_properties_character_scale,
-  CharacterScale,
-  w::CharacterScale
-);
-run_properties_accessor!(run_properties_kern, Kern, w::Kern);
-run_properties_accessor!(run_properties_position, Position, w::Position);
-run_properties_accessor!(run_properties_highlight, Highlight, w::Highlight);
-run_properties_accessor!(
-  run_properties_right_to_left_text,
-  RightToLeftText,
-  w::RightToLeftText
-);
-run_properties_accessor!(
-  run_properties_complex_script,
-  ComplexScript,
-  w::ComplexScript
-);
-run_properties_accessor!(run_properties_languages, Languages, w::Languages);
-run_properties_accessor!(
-  run_properties_east_asian_layout,
-  EastAsianLayout,
-  w::EastAsianLayout
-);
-
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_border, Border, w::Border);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_run_style,
-  RunStyle,
-  w::RunStyle
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_run_fonts,
-  RunFonts,
-  w::RunFonts
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_bold, Bold, w::Bold);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_bold_complex_script,
-  BoldComplexScript,
-  w::BoldComplexScript
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_italic, Italic, w::Italic);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_italic_complex_script,
-  ItalicComplexScript,
-  w::ItalicComplexScript
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_font_size,
-  FontSize,
-  w::FontSize
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_complex_script_font_size,
-  FontSizeComplexScript,
-  w::FontSizeComplexScript
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_color, Color, w::Color);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_shading, Shading, w::Shading);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_underline,
-  Underline,
-  w::Underline
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_strike, Strike, w::Strike);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_double_strike,
-  DoubleStrike,
-  w::DoubleStrike
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_outline, Outline, w::Outline);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_shadow, Shadow, w::Shadow);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_emboss, Emboss, w::Emboss);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_imprint, Imprint, w::Imprint);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_caps, Caps, w::Caps);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_small_caps,
-  SmallCaps,
-  w::SmallCaps
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_vanish, Vanish, w::Vanish);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_spec_vanish,
-  SpecVanish,
-  w::SpecVanish
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_no_proof,
-  NoProof,
-  w::NoProof
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_vertical_text_alignment,
-  VerticalTextAlignment,
-  w::VerticalTextAlignment
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_spacing, Spacing, w::Spacing);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_character_scale,
-  CharacterScale,
-  w::CharacterScale
-);
-paragraph_mark_run_properties_accessor!(paragraph_mark_run_properties_kern, Kern, w::Kern);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_position,
-  Position,
-  w::Position
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_highlight,
-  Highlight,
-  w::Highlight
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_right_to_left_text,
-  RightToLeftText,
-  w::RightToLeftText
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_complex_script,
-  ComplexScript,
-  w::ComplexScript
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_languages,
-  Languages,
-  w::Languages
-);
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_east_asian_layout,
-  EastAsianLayout,
-  w::EastAsianLayout
-);
-
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_fit_text,
-  FitText,
-  w::FitText
-);
-
-paragraph_mark_run_properties_accessor!(
-  paragraph_mark_run_properties_emphasis,
-  Emphasis,
-  w::Emphasis
-);
-
-impl<'a> RunProps<'a> {
-  fn emphasis(&self) -> Option<&'a w::Emphasis> {
-    match self {
-      Self::Direct(properties) => run_properties_emphasis(properties),
-      Self::Style(properties) => properties.emphasis.as_ref(),
-      Self::BaseStyle(properties) => properties.emphasis.as_ref(),
-      Self::Numbering(properties) => properties.emphasis.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_emphasis(properties),
-    }
-  }
-
-  fn run_fonts(&self) -> Option<&'a w::RunFonts> {
-    match self {
-      Self::Direct(properties) => run_properties_run_fonts(properties),
-      Self::Style(properties) => properties.run_fonts.as_ref(),
-      Self::BaseStyle(properties) => properties.run_fonts.as_ref(),
-      Self::Numbering(properties) => properties.run_fonts.first(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_run_fonts(properties),
-    }
-  }
-
-  fn languages(&self) -> Option<&'a w::Languages> {
-    match self {
-      Self::Direct(properties) => run_properties_languages(properties),
-      Self::Style(properties) => properties.languages.as_ref(),
-      Self::BaseStyle(properties) => properties.languages.as_ref(),
-      Self::Numbering(properties) => properties.languages.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_languages(properties),
-    }
-  }
-
-  fn east_asian_layout(&self) -> Option<&'a w::EastAsianLayout> {
-    match self {
-      Self::Direct(properties) => run_properties_east_asian_layout(properties),
-      Self::Style(properties) => properties.east_asian_layout.as_ref(),
-      Self::BaseStyle(properties) => properties.east_asian_layout.as_ref(),
-      Self::Numbering(properties) => properties.east_asian_layout.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_east_asian_layout(properties)
-      }
-    }
-  }
-
-  fn bold(&self) -> Option<&'a w::Bold> {
-    match self {
-      Self::Direct(properties) => run_properties_bold(properties),
-      Self::Style(properties) => properties.bold.as_ref(),
-      Self::BaseStyle(properties) => properties.bold.as_ref(),
-      Self::Numbering(properties) => properties.bold.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_bold(properties),
-    }
-  }
-
-  fn bold_complex_script(&self) -> Option<&'a w::BoldComplexScript> {
-    match self {
-      Self::Direct(properties) => run_properties_bold_complex_script(properties),
-      Self::Style(properties) => properties.bold_complex_script.as_ref(),
-      Self::BaseStyle(properties) => properties.bold_complex_script.as_ref(),
-      Self::Numbering(properties) => properties.bold_complex_script.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_bold_complex_script(properties)
-      }
-    }
-  }
-
-  fn italic(&self) -> Option<&'a w::Italic> {
-    match self {
-      Self::Direct(properties) => run_properties_italic(properties),
-      Self::Style(properties) => properties.italic.as_ref(),
-      Self::BaseStyle(properties) => properties.italic.as_ref(),
-      Self::Numbering(properties) => properties.italic.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_italic(properties),
-    }
-  }
-
-  fn italic_complex_script(&self) -> Option<&'a w::ItalicComplexScript> {
-    match self {
-      Self::Direct(properties) => run_properties_italic_complex_script(properties),
-      Self::Style(properties) => properties.italic_complex_script.as_ref(),
-      Self::BaseStyle(properties) => properties.italic_complex_script.as_ref(),
-      Self::Numbering(properties) => properties.italic_complex_script.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_italic_complex_script(properties)
-      }
-    }
-  }
-
-  fn complex_script(&self) -> Option<&'a w::ComplexScript> {
-    match self {
-      Self::Direct(properties) => run_properties_complex_script(properties),
-      Self::Style(_) | Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.complex_script.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_complex_script(properties),
-    }
-  }
-
-  fn right_to_left_text(&self) -> Option<&'a w::RightToLeftText> {
-    match self {
-      Self::Direct(properties) => run_properties_right_to_left_text(properties),
-      Self::Style(properties) => properties.right_to_left_text.as_ref(),
-      Self::BaseStyle(properties) => properties.right_to_left_text.as_ref(),
-      Self::Numbering(properties) => properties.right_to_left_text.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_right_to_left_text(properties)
-      }
-    }
-  }
-
-  fn font_size(&self) -> Option<&'a w::FontSize> {
-    match self {
-      Self::Direct(properties) => run_properties_font_size(properties),
-      Self::Style(properties) => properties.font_size.as_ref(),
-      Self::BaseStyle(properties) => properties.font_size.as_ref(),
-      Self::Numbering(properties) => properties.font_size.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_font_size(properties),
-    }
-  }
-
-  fn complex_script_font_size(&self) -> Option<&'a w::FontSizeComplexScript> {
-    match self {
-      Self::Direct(properties) => run_properties_complex_script_font_size(properties),
-      Self::Style(properties) => properties.font_size_complex_script.as_ref(),
-      Self::BaseStyle(properties) => properties.font_size_complex_script.as_ref(),
-      Self::Numbering(properties) => properties.font_size_complex_script.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_complex_script_font_size(properties)
-      }
-    }
-  }
-
-  fn color(&self) -> Option<&'a w::Color> {
-    match self {
-      Self::Direct(properties) => run_properties_color(properties),
-      Self::Style(properties) => properties.color.as_ref(),
-      Self::BaseStyle(properties) => properties.color.as_ref(),
-      Self::Numbering(properties) => properties.color.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_color(properties),
-    }
-  }
-
-  fn border(&self) -> Option<&'a w::Border> {
-    match self {
-      Self::Direct(properties) => run_properties_border(properties),
-      Self::Style(properties) => properties.border.as_ref(),
-      Self::BaseStyle(properties) => properties.border.as_ref(),
-      Self::Numbering(properties) => properties.border.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_border(properties),
-    }
-  }
-
-  fn shading(&self) -> Option<&'a w::Shading> {
-    match self {
-      Self::Direct(properties) => run_properties_shading(properties),
-      Self::Style(properties) => properties.shading.as_ref(),
-      Self::BaseStyle(properties) => properties.shading.as_ref(),
-      Self::Numbering(properties) => properties.shading.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_shading(properties),
-    }
-  }
-
-  fn underline(&self) -> Option<&'a w::Underline> {
-    match self {
-      Self::Direct(properties) => run_properties_underline(properties),
-      Self::Style(properties) => properties.underline.as_ref(),
-      Self::BaseStyle(properties) => properties.underline.as_ref(),
-      Self::Numbering(properties) => properties.underline.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_underline(properties),
-    }
-  }
-
-  fn strike(&self) -> Option<&'a w::Strike> {
-    match self {
-      Self::Direct(properties) => run_properties_strike(properties),
-      Self::Style(properties) => properties.strike.as_ref(),
-      Self::BaseStyle(properties) => properties.strike.as_ref(),
-      Self::Numbering(properties) => properties.strike.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_strike(properties),
-    }
-  }
-
-  fn double_strike(&self) -> Option<&'a w::DoubleStrike> {
-    match self {
-      Self::Direct(properties) => run_properties_double_strike(properties),
-      Self::Style(properties) => properties.double_strike.as_ref(),
-      Self::BaseStyle(properties) => properties.double_strike.as_ref(),
-      Self::Numbering(properties) => properties.double_strike.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_double_strike(properties),
-    }
-  }
-
-  fn outline(&self) -> Option<&'a w::Outline> {
-    match self {
-      Self::Direct(properties) => run_properties_outline(properties),
-      Self::Style(properties) => properties.outline.as_ref(),
-      Self::BaseStyle(properties) => properties.outline.as_ref(),
-      Self::Numbering(properties) => properties.outline.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_outline(properties),
-    }
-  }
-
-  fn shadow(&self) -> Option<&'a w::Shadow> {
-    match self {
-      Self::Direct(properties) => run_properties_shadow(properties),
-      Self::Style(properties) => properties.shadow.as_ref(),
-      Self::BaseStyle(properties) => properties.shadow.as_ref(),
-      Self::Numbering(properties) => properties.shadow.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_shadow(properties),
-    }
-  }
-
-  fn emboss(&self) -> Option<&'a w::Emboss> {
-    match self {
-      Self::Direct(properties) => run_properties_emboss(properties),
-      Self::Style(properties) => properties.emboss.as_ref(),
-      Self::BaseStyle(properties) => properties.emboss.as_ref(),
-      Self::Numbering(properties) => properties.emboss.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_emboss(properties),
-    }
-  }
-
-  fn imprint(&self) -> Option<&'a w::Imprint> {
-    match self {
-      Self::Direct(properties) => run_properties_imprint(properties),
-      Self::Style(properties) => properties.imprint.as_ref(),
-      Self::BaseStyle(properties) => properties.imprint.as_ref(),
-      Self::Numbering(properties) => properties.imprint.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_imprint(properties),
-    }
-  }
-
-  fn caps(&self) -> Option<&'a w::Caps> {
-    match self {
-      Self::Direct(properties) => run_properties_caps(properties),
-      Self::Style(properties) => properties.caps.as_ref(),
-      Self::BaseStyle(properties) => properties.caps.as_ref(),
-      Self::Numbering(properties) => properties.caps.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_caps(properties),
-    }
-  }
-
-  fn small_caps(&self) -> Option<&'a w::SmallCaps> {
-    match self {
-      Self::Direct(properties) => run_properties_small_caps(properties),
-      Self::Style(properties) => properties.small_caps.as_ref(),
-      Self::BaseStyle(properties) => properties.small_caps.as_ref(),
-      Self::Numbering(properties) => properties.small_caps.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_small_caps(properties),
-    }
-  }
-
-  fn no_proof(&self) -> Option<&'a w::NoProof> {
-    match self {
-      Self::Direct(properties) => run_properties_no_proof(properties),
-      Self::Style(properties) => properties.no_proof.as_ref(),
-      Self::BaseStyle(properties) => properties.no_proof.as_ref(),
-      Self::Numbering(properties) => properties.no_proof.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_no_proof(properties),
-    }
-  }
-
-  fn vanish(&self) -> Option<&'a w::Vanish> {
-    match self {
-      Self::Direct(properties) => run_properties_vanish(properties),
-      Self::Style(properties) => properties.vanish.as_ref(),
-      Self::BaseStyle(properties) => properties.vanish.as_ref(),
-      Self::Numbering(properties) => properties.vanish.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_vanish(properties),
-    }
-  }
-
-  fn spec_vanish(&self) -> Option<&'a w::SpecVanish> {
-    match self {
-      Self::Direct(properties) => run_properties_spec_vanish(properties),
-      Self::Style(properties) => properties.spec_vanish.as_ref(),
-      Self::BaseStyle(properties) => properties.spec_vanish.as_ref(),
-      Self::Numbering(properties) => properties.spec_vanish.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_spec_vanish(properties),
-    }
-  }
-
-  fn vertical_text_alignment(&self) -> Option<&'a w::VerticalTextAlignment> {
-    match self {
-      Self::Direct(properties) => run_properties_vertical_text_alignment(properties),
-      Self::Style(properties) => properties.vertical_text_alignment.as_ref(),
-      Self::BaseStyle(properties) => properties.vertical_text_alignment.as_ref(),
-      Self::Numbering(properties) => properties.vertical_text_alignment.as_ref(),
-      Self::ParagraphMark(properties) => {
-        paragraph_mark_run_properties_vertical_text_alignment(properties)
-      }
-    }
-  }
-
-  fn fit_text(&self) -> Option<&'a w::FitText> {
-    match self {
-      Self::Direct(properties) => run_properties_fit_text(properties),
-      Self::Style(properties) => properties.fit_text.as_ref(),
-      Self::BaseStyle(properties) => properties.fit_text.as_ref(),
-      Self::Numbering(properties) => properties.fit_text.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_fit_text(properties),
-    }
-  }
-
-  fn spacing(&self) -> Option<&'a w::Spacing> {
-    match self {
-      Self::Direct(properties) => run_properties_spacing(properties),
-      Self::Style(properties) => properties.spacing.as_ref(),
-      Self::BaseStyle(properties) => properties.spacing.as_ref(),
-      Self::Numbering(properties) => properties.spacing.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_spacing(properties),
-    }
-  }
-
-  fn kern(&self) -> Option<&'a w::Kern> {
-    match self {
-      Self::Direct(properties) => run_properties_kern(properties),
-      Self::Style(properties) => properties.kern.as_ref(),
-      Self::BaseStyle(properties) => properties.kern.as_ref(),
-      Self::Numbering(properties) => properties.kern.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_kern(properties),
-    }
-  }
-
-  fn character_scale(&self) -> Option<&'a w::CharacterScale> {
-    match self {
-      Self::Direct(properties) => run_properties_character_scale(properties),
-      Self::Style(properties) => properties.character_scale.as_ref(),
-      Self::BaseStyle(properties) => properties.character_scale.as_ref(),
-      Self::Numbering(properties) => properties.character_scale.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_character_scale(properties),
-    }
-  }
-
-  fn position(&self) -> Option<&'a w::Position> {
-    match self {
-      Self::Direct(properties) => run_properties_position(properties),
-      Self::Style(properties) => properties.position.as_ref(),
-      Self::BaseStyle(properties) => properties.position.as_ref(),
-      Self::Numbering(properties) => properties.position.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_position(properties),
-    }
-  }
-
-  fn ligatures(&self) -> Option<&'a w14::Ligatures> {
-    match self {
-      Self::Direct(properties) => properties.ligatures.as_ref(),
-      Self::Style(properties) => properties.ligatures.as_ref(),
-      Self::BaseStyle(properties) => properties.ligatures.as_ref(),
-      Self::Numbering(properties) => properties.ligatures.as_ref(),
-      Self::ParagraphMark(properties) => properties.ligatures.as_ref(),
-    }
-  }
-
-  fn numbering_format(&self) -> Option<&'a w14::NumberingFormat> {
-    match self {
-      Self::Direct(properties) => properties.numbering_format.as_ref(),
-      Self::Style(properties) => properties.numbering_format.as_ref(),
-      Self::BaseStyle(properties) => properties.numbering_format.as_ref(),
-      Self::Numbering(properties) => properties.numbering_format.as_ref(),
-      Self::ParagraphMark(properties) => properties.numbering_format.as_ref(),
-    }
-  }
-
-  fn number_spacing(&self) -> Option<&'a w14::NumberSpacing> {
-    match self {
-      Self::Direct(properties) => properties.number_spacing.as_ref(),
-      Self::Style(properties) => properties.number_spacing.as_ref(),
-      Self::BaseStyle(properties) => properties.number_spacing.as_ref(),
-      Self::Numbering(properties) => properties.number_spacing.as_ref(),
-      Self::ParagraphMark(properties) => properties.number_spacing.as_ref(),
-    }
-  }
-
-  fn stylistic_sets(&self) -> Option<&'a w14::StylisticSets> {
-    match self {
-      Self::Direct(properties) => properties.stylistic_sets.as_ref(),
-      Self::Style(properties) => properties.stylistic_sets.as_ref(),
-      Self::BaseStyle(properties) => properties.stylistic_sets.as_ref(),
-      Self::Numbering(properties) => properties.stylistic_sets.as_ref(),
-      Self::ParagraphMark(properties) => properties.stylistic_sets.as_ref(),
-    }
-  }
-
-  fn contextual_alternatives(&self) -> Option<&'a w14::ContextualAlternatives> {
-    match self {
-      Self::Direct(properties) => properties.contextual_alternatives.as_ref(),
-      Self::Style(properties) => properties.contextual_alternatives.as_ref(),
-      Self::BaseStyle(properties) => properties.contextual_alternatives.as_ref(),
-      Self::Numbering(properties) => properties.contextual_alternatives.as_ref(),
-      Self::ParagraphMark(properties) => properties.contextual_alternatives.as_ref(),
-    }
-  }
-
-  fn text_fill(&self) -> Option<&'a w14::FillTextEffect> {
-    match self {
-      Self::Direct(properties) => properties.fill_text_effect.as_deref(),
-      Self::Style(properties) => properties.fill_text_effect.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.fill_text_effect.as_deref(),
-      Self::ParagraphMark(properties) => properties.fill_text_effect.as_deref(),
-    }
-  }
-
-  fn text_outline(&self) -> Option<&'a w14::TextOutlineEffect> {
-    match self {
-      Self::Direct(properties) => properties.text_outline_effect.as_deref(),
-      Self::Style(properties) => properties.text_outline_effect.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.text_outline_effect.as_deref(),
-      Self::ParagraphMark(properties) => properties.text_outline_effect.as_deref(),
-    }
-  }
-
-  fn text_glow(&self) -> Option<&'a w14::Glow> {
-    match self {
-      Self::Direct(properties) => properties.glow.as_deref(),
-      Self::Style(properties) => properties.glow.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.glow.as_deref(),
-      Self::ParagraphMark(properties) => properties.glow.as_deref(),
-    }
-  }
-
-  fn text_shadow(&self) -> Option<&'a w14::Shadow> {
-    match self {
-      Self::Direct(properties) => properties.shadow14.as_deref(),
-      Self::Style(properties) => properties.shadow14.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.shadow14.as_deref(),
-      Self::ParagraphMark(properties) => properties.shadow.as_deref(),
-    }
-  }
-
-  fn text_reflection(&self) -> Option<&'a w14::Reflection> {
-    match self {
-      Self::Direct(properties) => properties.reflection.as_ref(),
-      Self::Style(properties) => properties.reflection.as_ref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.reflection.as_ref(),
-      Self::ParagraphMark(properties) => properties.reflection.as_ref(),
-    }
-  }
-
-  fn text_scene_3d(&self) -> Option<&'a w14::Scene3D> {
-    match self {
-      Self::Direct(properties) => properties.scene3_d.as_deref(),
-      Self::Style(properties) => properties.scene3_d.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.scene3_d.as_deref(),
-      Self::ParagraphMark(properties) => properties.scene3_d.as_deref(),
-    }
-  }
-
-  fn text_properties_3d(&self) -> Option<&'a w14::Properties3D> {
-    match self {
-      Self::Direct(properties) => properties.properties3_d.as_deref(),
-      Self::Style(properties) => properties.properties3_d.as_deref(),
-      Self::BaseStyle(_) => None,
-      Self::Numbering(properties) => properties.properties3_d.as_deref(),
-      Self::ParagraphMark(properties) => properties.properties3_d.as_deref(),
-    }
-  }
-
-  fn highlight(&self) -> Option<&'a w::Highlight> {
-    match self {
-      Self::Direct(properties) => run_properties_highlight(properties),
-      Self::Numbering(properties) => properties.highlight.as_ref(),
-      Self::ParagraphMark(properties) => paragraph_mark_run_properties_highlight(properties),
-      // Word excludes highlight from character/table style run properties
-      // (MS-OI29500 §17.7.5.4/§17.7.6.2). Paragraph-style recovery handles
-      // its observed exception at the catalog boundary, where kind is known.
-      Self::Style(_) => None,
-      Self::BaseStyle(properties) => properties.highlight.as_ref(),
+      Self::Previous(properties) => properties.frame_properties.as_deref(),
     }
   }
 }
@@ -44952,22 +43958,14 @@ fn parse_hex_color(value: &str) -> Option<RgbColor> {
   // without broadening malformed digit counts.
   let value = value.strip_prefix('#').unwrap_or(value);
 
-  let expanded;
-  let hex = if value.len() == 3 {
-    expanded = value.chars().flat_map(|ch| [ch, ch]).collect::<String>();
-    expanded.as_str()
-  } else {
-    value
-  };
-
-  if hex.len() != 6 {
-    return None;
+  if value.len() != 3 {
+    return color_math::rgb_hex(value);
   }
-
+  let [_, _, r, gb] = color_math::fixed_hex::<3>(value)?.to_be_bytes();
   Some(RgbColor {
-    r: u8::from_str_radix(&hex[0..2], 16).ok()?,
-    g: u8::from_str_radix(&hex[2..4], 16).ok()?,
-    b: u8::from_str_radix(&hex[4..6], 16).ok()?,
+    r: r * 17,
+    g: (gb >> 4) * 17,
+    b: (gb & 15) * 17,
   })
 }
 
@@ -49182,10 +48180,11 @@ mod tests {
 
   #[test]
   fn scene_only_camera_revolution_rotates_the_flat_shape_face() {
-    let properties = DrawingMlShapeProperties::Generic(a::ShapeProperties {
+    let source = a::ShapeProperties {
       scene3_d_type: Some(Box::new(scene_with_revolution(4_800_000))),
       ..a::ShapeProperties::default()
-    });
+    };
+    let properties = DrawingMlShapeProperties::from(&source);
 
     assert!((properties.camera_adjusted_rotation_deg(0.0) + 80.0).abs() < 0.001);
   }
@@ -49242,11 +48241,12 @@ mod tests {
 
   #[test]
   fn shape_3d_keeps_camera_rotation_in_the_static_3d_pipeline() {
-    let properties = DrawingMlShapeProperties::Generic(a::ShapeProperties {
+    let source = a::ShapeProperties {
       scene3_d_type: Some(Box::new(scene_with_revolution(4_800_000))),
       shape3_d_type: Some(Box::new(a::Shape3DType::default())),
       ..a::ShapeProperties::default()
-    });
+    };
+    let properties = DrawingMlShapeProperties::from(&source);
 
     assert_eq!(properties.camera_adjusted_rotation_deg(12.0), 12.0);
   }
@@ -49616,7 +48616,7 @@ mod tests {
           push_run(
             &run,
             &mut inlines,
-            TextStyle::default(),
+            &TextStyle::default(),
             &StylesCatalog::default(),
             &images,
             &HyperlinkCatalog::default(),
@@ -50934,7 +49934,7 @@ mod tests {
         push_run(
           &source,
           &mut inlines,
-          TextStyle {
+          &TextStyle {
             highlight: Some(inherited),
             ..Default::default()
           },
@@ -52814,7 +51814,7 @@ mod tests {
       push_run(
         &run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         &styles,
         &images,
         &hyperlinks,
@@ -52877,7 +51877,7 @@ mod tests {
       push_run(
         &run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         &styles,
         &images,
         &hyperlinks,
@@ -53287,7 +52287,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       &HyperlinkCatalog::default(),
@@ -53364,7 +52364,7 @@ mod tests {
       push_run(
         &run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         &StylesCatalog::default(),
         &ImageCatalog::default(),
         &HyperlinkCatalog::default(),
@@ -54247,7 +53247,7 @@ mod tests {
         push_run(
           &run,
           &mut inlines,
-          TextStyle::default(),
+          &TextStyle::default(),
           &StylesCatalog::default(),
           &ImageCatalog::default(),
           &HyperlinkCatalog::default(),
@@ -58953,7 +57953,7 @@ mod tests {
             no_proof: Some(inherited),
             ..RunStyleOverrides::default()
           },
-          run_style_overrides(Some(RunProps::Direct(&direct))),
+          run_style_overrides(Some(RunProps::Direct(&DirectRunProperties::from(&direct)))),
         );
         assert_eq!(merged.no_proof, Some(authored.unwrap_or(inherited)));
       }
@@ -60509,7 +59509,7 @@ mod tests {
         .expect("picture properties");
     assert!(picture_properties.flip_horizontal);
     let fill_properties =
-      drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), Some(&images))
+      drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), Some(&images), None)
         .expect("fill properties");
     for properties in [picture_properties, fill_properties] {
       assert_eq!(properties.relationship_id.as_deref(), Some("vector"));
@@ -60541,8 +59541,9 @@ mod tests {
         r#"<a:blipFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:s="{namespace}"><a:blip r:embed="preview"><a:extLst><a:ext uri="{uri}"><s:svgBlip r:embed="vector"/></a:ext></a:extLst></a:blip></a:blipFill>"#
       );
       let fill = a::BlipFill::from_bytes(xml.as_bytes()).expect("extension-bearing fill");
-      let properties = drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), None)
-        .expect("fill properties");
+      let properties =
+        drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), None, None)
+          .expect("fill properties");
       assert_eq!(properties.relationship_id.as_deref(), Some("preview"));
       assert!(!properties.external_link);
     }
@@ -60564,8 +59565,9 @@ mod tests {
         r#"<a:blipFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:s="http://schemas.microsoft.com/office/drawing/2016/SVG/main"><a:blip r:embed="preview"><a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><s:svgBlip {attributes}/></a:ext></a:extLst></a:blip></a:blipFill>"#
       );
       let fill = a::BlipFill::from_bytes(xml.as_bytes()).expect("unresolved SVG");
-      let properties = drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), None)
-        .expect("fill properties");
+      let properties =
+        drawing_blip_fill_image_properties(&fill, &ThemeColors::default(), None, None)
+          .expect("fill properties");
       assert_eq!(properties.relationship_id.as_deref(), relationship_id);
       assert_eq!(properties.external_link, external_link);
       let placeholder = drawing_image_data(&ImageCatalog::default(), &properties)
@@ -61055,7 +60057,7 @@ mod tests {
     ] {
       let properties = a::ShapeProperties::from_bytes(format!(r#"<a:spPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:xfrm rot="{rotation}" flipH="1"><a:off x="5286380" y="3000372"/><a:ext cx="714380" cy="714380"/></a:xfrm><a:prstGeom prst="line"><a:avLst/></a:prstGeom><a:ln w="3810"><a:solidFill><a:srgbClr val="4A7EBB"/></a:solidFill></a:ln></a:spPr>"#).as_bytes()).unwrap();
       let shape = drawingml_generic_shape_shape(
-        &properties,
+        (&properties).into(),
         None,
         None,
         None,
@@ -61510,7 +60512,7 @@ mod tests {
     styles.theme_fonts.minor_ascii = Some(Arc::from("Tahoma"));
     for legacy in [false, true] {
       let frame = drawingml_gvml_text_body_frame(
-        &text_body,
+        (&text_body).into(),
         &styles,
         &ImageCatalog::default(),
         RgbColor { r: 0, g: 0, b: 0 },
@@ -61615,7 +60617,7 @@ mod tests {
     )
     .unwrap();
     let frame = drawingml_gvml_text_body_frame(
-      &body,
+      (&body).into(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       RgbColor { r: 0, g: 0, b: 0 },
@@ -61700,7 +60702,7 @@ mod tests {
     .unwrap();
     for legacy in [false, true] {
       let frame = drawingml_gvml_text_body_frame(
-        &text_body,
+        (&text_body).into(),
         &StylesCatalog::default(),
         &ImageCatalog::default(),
         RgbColor { r: 0, g: 0, b: 0 },
@@ -61749,7 +60751,7 @@ mod tests {
     .expect("DrawingML text body");
 
     let frame = drawingml_gvml_text_body_frame(
-      &text_body,
+      (&text_body).into(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       RgbColor { r: 0, g: 0, b: 0 },
@@ -61968,7 +60970,7 @@ mod tests {
     let mut style = TextStyle::default();
     properties::merge_run_style(
       &mut style,
-      Some(RunProps::Direct(&automatic)),
+      Some(RunProps::Direct(&DirectRunProperties::from(&automatic))),
       &ThemeFonts::default(),
       &ThemeColors::default(),
       15,
@@ -61997,7 +60999,7 @@ mod tests {
     .expect("explicitly colored shaded run");
     properties::merge_run_style(
       &mut style,
-      Some(RunProps::Direct(&explicit)),
+      Some(RunProps::Direct(&DirectRunProperties::from(&explicit))),
       &ThemeFonts::default(),
       &ThemeColors::default(),
       15,
@@ -62125,11 +61127,11 @@ mod tests {
       position: Some(w::Position {
         val: ooxmlsdk::simple_type::SignedHpsMeasureValue::HalfPoints(18),
       }),
-      shading: Some(w::Shading {
+      shading: Some(Box::new(w::Shading {
         val: Some(w::ShadingPatternValues::Clear),
         fill: Some("880088".into()),
         ..Default::default()
-      }),
+      })),
       ..Default::default()
     };
     let mut style = TextStyle::default();
@@ -63477,7 +62479,7 @@ mod tests {
       push_run(
         &run,
         &mut inlines,
-        TextStyle {
+        &TextStyle {
           font_family: Some(family.into()),
           wordprocessingml_font_slots: true,
           ..Default::default()
@@ -63538,7 +62540,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle {
+      &TextStyle {
         wordprocessingml_font_slots: true,
         ..Default::default()
       },
@@ -63625,7 +62627,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle {
+      &TextStyle {
         font_family: Some(Arc::from("Times New Roman")),
         high_ansi_font_family: Some(Arc::from("High ANSI Face")),
         east_asia_font_family: Some(Arc::from("East Asian Face")),
@@ -63746,7 +62748,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       &HyperlinkCatalog::default(),
@@ -63779,7 +62781,7 @@ mod tests {
           push_run(
             &run,
             &mut inlines,
-            TextStyle::default(),
+            &TextStyle::default(),
             &StylesCatalog::default(),
             &ImageCatalog::default(),
             &HyperlinkCatalog::default(),
@@ -68193,19 +67195,21 @@ mod tests {
         ..Default::default()
       })),
       paragraph_choice: vec![w::ParagraphChoice::WRun(Box::new(w::Run {
-        run_properties: Some(Box::new(w::RunProperties {
-          run_properties_choice: vec![
-            w::RunPropertiesChoice::Bold(w::Bold {
-              val: Some(false.into()),
-            }),
-            w::RunPropertiesChoice::Color(Box::new(w::Color {
-              val: Some("0000FF".into()),
-              ..Default::default()
-            })),
-          ],
-          ..Default::default()
-        })),
-        run_choice: vec![w::RunChoice::Text(text("Header"))],
+        run_choice: vec![
+          w::RunChoice::RunProperties(Box::new(w::RunProperties {
+            run_properties_choice: vec![
+              w::RunPropertiesChoice::Bold(w::Bold {
+                val: Some(false.into()),
+              }),
+              w::RunPropertiesChoice::Color(Box::new(w::Color {
+                val: Some("0000FF".into()),
+                ..Default::default()
+              })),
+            ],
+            ..Default::default()
+          })),
+          w::RunChoice::Text(text("Header")),
+        ],
         ..Default::default()
       }))],
       ..Default::default()
@@ -71154,7 +70158,7 @@ mod tests {
       push_run_or_complex_field(
         run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         RunImportContext {
           run_revision_default: None,
           styles: &styles,
@@ -72114,7 +71118,7 @@ mod tests {
       push_run_or_complex_field(
         run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         RunImportContext {
           run_revision_default: None,
           styles: &styles,
@@ -72613,7 +71617,7 @@ mod tests {
       push_run_or_complex_field(
         run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         RunImportContext {
           run_revision_default: None,
           styles: &styles,
@@ -72678,7 +71682,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       &HyperlinkCatalog::default(),
@@ -72722,14 +71726,14 @@ mod tests {
       },
     };
     let run = w::Run {
-      run_properties: Some(Box::new(w::RunProperties {
-        run_properties_choice: vec![w::RunPropertiesChoice::FitText(w::FitText {
-          val: twips(1680),
-          id: Some(1),
-        })],
-        ..Default::default()
-      })),
       run_choice: vec![
+        w::RunChoice::RunProperties(Box::new(w::RunProperties {
+          run_properties_choice: vec![w::RunPropertiesChoice::FitText(w::FitText {
+            val: twips(1680),
+            id: Some(1),
+          })],
+          ..Default::default()
+        })),
         w::RunChoice::Text(text("Before ")),
         w::RunChoice::Ruby(Box::new(ruby)),
         w::RunChoice::Text(text(" after")),
@@ -72740,7 +71744,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       &HyperlinkCatalog::default(),
@@ -72972,7 +71976,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &catalog,
       &HyperlinkCatalog::default(),
@@ -73246,7 +72250,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &catalog,
       &HyperlinkCatalog::default(),
@@ -73939,7 +72943,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle::default(),
+      &TextStyle::default(),
       &StylesCatalog::default(),
       &ImageCatalog::default(),
       &HyperlinkCatalog::default(),
@@ -73978,7 +72982,7 @@ mod tests {
       push_run(
         &run,
         &mut inlines,
-        TextStyle::default(),
+        &TextStyle::default(),
         &StylesCatalog::default(),
         &ImageCatalog::default(),
         &HyperlinkCatalog::default(),
@@ -75350,7 +74354,7 @@ mod tests {
     push_run(
       &run,
       &mut inlines,
-      TextStyle {
+      &TextStyle {
         uppercase: true,
         ..Default::default()
       },
@@ -76398,7 +75402,7 @@ mod tests {
         ..Default::default()
       };
       for props in [
-        RunProps::Direct(&direct),
+        RunProps::Direct(&DirectRunProperties::from(&direct)),
         RunProps::ParagraphMark(&paragraph_mark),
         RunProps::BaseStyle(&based),
         RunProps::Style(&styled),
@@ -76424,7 +75428,7 @@ mod tests {
         let none = w::RunProperties::from_bytes(br#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:em w:val="none"/></w:rPr>"#).unwrap();
         properties::merge_run_style(
           &mut inherited,
-          Some(RunProps::Direct(&none)),
+          Some(RunProps::Direct(&DirectRunProperties::from(&none))),
           &ThemeFonts::default(),
           &ThemeColors::default(),
           15,
@@ -79755,6 +78759,7 @@ mod tests {
     ).unwrap();
     let mut styles = StylesCatalog {
       theme_fills: ThemeFillStyles {
+        images: None,
         styles: vec![ThemeFillStyle::Gradient(theme)],
         background_styles: Vec::new(),
       },
@@ -79774,7 +78779,8 @@ mod tests {
         r#"<a:spPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:gradFill>{shade}</a:gradFill></a:spPr>"#
       );
       let source = a::ShapeProperties::from_bytes(xml.as_bytes()).unwrap();
-      let properties = DrawingMlShapeProperties::Generic(source.clone());
+      let original = source.clone();
+      let properties = DrawingMlShapeProperties::from(&source);
       let Some(common::Fill::Gradient(fill)) =
         drawingml_shape_actual_common_fill(&properties, Some(&reference), &styles)
       else {
@@ -79791,10 +78797,7 @@ mod tests {
         ],
         [0x12, 0x34, 0x56]
       );
-      let DrawingMlShapeProperties::Generic(actual_source) = properties else {
-        unreachable!()
-      };
-      assert_eq!(actual_source, source);
+      assert_eq!(source, original);
     }
     let direct = a::GradientFill::default();
     let Some(common::Fill::Gradient(fill)) = drawingml_gradient_fill(&direct, &styles.theme_colors)
@@ -79806,9 +78809,10 @@ mod tests {
     assert_eq!((fill.stops[0].color.r, fill.stops[1].color.r), (0, 255));
     // A solid style cannot supply gradient geometry or its stop list.
     styles.theme_fills.styles[0] = ThemeFillStyle::Solid(a::SolidFill::default());
-    let properties = DrawingMlShapeProperties::Generic(a::ShapeProperties::from_bytes(
+    let source = a::ShapeProperties::from_bytes(
       br#"<a:spPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:gradFill/></a:spPr>"#,
-    ).unwrap());
+    ).unwrap();
+    let properties = DrawingMlShapeProperties::from(&source);
     let Some(common::Fill::Gradient(fill)) =
       drawingml_shape_actual_common_fill(&properties, Some(&reference), &styles)
     else {
@@ -80046,7 +79050,7 @@ mod tests {
       br#"<a:ln xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" w="9525"><a:solidFill><a:schemeClr val="phClr"><a:shade val="95000"/><a:satMod val="105000"/></a:schemeClr></a:solidFill></a:ln>"#,
     ).unwrap();
     let placeholder = Color::RgbHex(RgbHexColor {
-      value: "9BBB59".to_owned(),
+      value: color_math::rgb_hex("9BBB59"),
       transformations: vec![ColorTransformation {
         kind: ColorTransformationKind::Shade,
         value: Some(50_000),
@@ -80076,7 +79080,7 @@ mod tests {
       br#"<a:ln xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" w="9525"><a:solidFill><a:schemeClr val="phClr"><a:shade val="95000"/><a:satMod val="105000"/></a:schemeClr></a:solidFill><a:prstDash val="solid"/></a:ln>"#,
     ).unwrap();
     let placeholder = Color::RgbHex(RgbHexColor {
-      value: "FFFFFF".to_owned(),
+      value: color_math::rgb_hex("FFFFFF"),
       transformations: Vec::new(),
     });
     let common::ShapeStyleValue::Paint(stroke) = word_chart_marker_stroke_with_placeholder(
@@ -80102,6 +79106,7 @@ mod tests {
     )
     .expect("classic chart intense theme fill");
     let theme_fills = ThemeFillStyles {
+      images: None,
       styles: vec![
         ThemeFillStyle::None,
         ThemeFillStyle::None,
@@ -80167,7 +79172,7 @@ mod tests {
         word_automatic_chart_fill_style(
           29,
           false,
-          &super::word_chart_rgb_placeholder(placeholder),
+          &Color::from(placeholder),
           &theme_fills,
           &ThemeColors::default(),
           None,
@@ -80487,6 +79492,63 @@ mod tests {
   }
 
   #[test]
+  fn theme_picture_fill_uses_themes_own_image_relationships() {
+    // AdjacencyReport.dotx uses fillRef 1003 with a tiled blip owned by
+    // word/theme/theme1.xml. The same relationship id can exist in the story.
+    let blip = a::BlipFill::from_bytes(
+      br#"<a:blipFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <a:blip r:embed="rId1"/><a:tile sx="32000" sy="32000"/></a:blipFill>"#,
+    )
+    .unwrap();
+    let reference = a::FillReference::from_bytes(
+      br#"<a:fillRef xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" idx="1003"><a:schemeClr val="dk2"/></a:fillRef>"#,
+    ).unwrap();
+    let images = |data: &'static [u8]| {
+      let mut catalog = ImageCatalog::default();
+      catalog.by_relationship_id.insert(
+        "rId1".into(),
+        package::ImageResource {
+          data: Bytes::from_static(data),
+          content_type: Some("image/jpeg".into()),
+        },
+      );
+      catalog
+    };
+    let styles = StylesCatalog {
+      theme_fills: ThemeFillStyles {
+        background_styles: vec![
+          ThemeFillStyle::None,
+          ThemeFillStyle::None,
+          ThemeFillStyle::Blip(blip),
+        ],
+        images: Some(Rc::new(images(b"theme"))),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    let properties = DrawingMlShapeProperties::default();
+    let fill = drawingml_shape_image_fill(
+      &properties,
+      Some(&reference),
+      DrawingShapeImportContext {
+        effect_extent: DrawingEffectExtent::default(),
+        styles: &styles,
+        images: &images(b"document"),
+        hyperlinks: &HyperlinkCatalog::default(),
+        wordprocessing_canvas_has_background_paint: false,
+      },
+    )
+    .unwrap();
+    assert_eq!(fill.data.as_ref(), b"theme");
+    assert!(matches!(
+      fill.mode,
+      InlineShapeImageFillMode::DrawingMlTile { .. }
+    ));
+    assert!(drawingml_shape_actual_common_fill(&properties, Some(&reference), &styles).is_none());
+  }
+
+  #[test]
   fn drawingml_bitmap_fill_suppresses_style_fill_reference() {
     let xml = br#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
       xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -80570,19 +79632,20 @@ mod tests {
       let xml = format!(
         r#"<{prefix}:spPr xmlns:{prefix}="{namespace}" {drawing_namespace}><a:blipFill><a:blip/></a:blipFill></{prefix}:spPr>"#
       );
-      let properties = match prefix {
-        "a" => {
-          DrawingMlShapeProperties::Generic(a::ShapeProperties::from_bytes(xml.as_bytes()).unwrap())
-        }
-        "dsp" => DrawingMlShapeProperties::Diagram(
-          dsp::ShapeProperties::from_bytes(xml.as_bytes()).unwrap(),
-        ),
-        _ => DrawingMlShapeProperties::Picture(
-          pic::ShapeProperties::from_bytes(xml.as_bytes()).unwrap(),
-        ),
+      let check = |properties: DrawingMlShapeProperties<'_>| {
+        assert!(matches!(
+          properties.fill,
+          Some(DrawingMlFillProperties::Blip(_))
+        ));
+        assert!(
+          drawingml_shape_properties_common_fill(&properties, &styles.theme_colors).is_none()
+        );
       };
-      assert!(properties.has_explicit_fill());
-      assert!(properties.fill().is_none());
+      match prefix {
+        "a" => check((&a::ShapeProperties::from_bytes(xml.as_bytes()).unwrap()).into()),
+        "dsp" => check((&dsp::ShapeProperties::from_bytes(xml.as_bytes()).unwrap()).into()),
+        _ => check((&pic::ShapeProperties::from_bytes(xml.as_bytes()).unwrap()).into()),
+      }
     }
   }
 
@@ -80688,7 +79751,7 @@ mod tests {
     .expect("diagram shape properties");
 
     assert!(drawingml_shape_properties_has_no_fill(
-      &DrawingMlShapeProperties::Diagram(properties)
+      &DrawingMlShapeProperties::from(&properties)
     ));
   }
 

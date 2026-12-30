@@ -53,10 +53,18 @@ pub(super) fn refresh(
     // A range replacement preserves its ending paragraph mark. Word also
     // takes the default's character properties from the closing field marker,
     // not the first cached cell or the separator (native 9/11pt controls).
-    let mut style = properties::run_style(
-      form.end_properties.as_deref(),
+    let properties = form.end_properties.as_deref().map(|groups| {
+      let mut direct = DirectRunProperties::default();
+      for group in groups {
+        direct.apply(group);
+      }
+      direct
+    });
+    let mut style = properties::run_style_with_character_style_policy(
+      properties.as_ref(),
       last.base_style.clone(),
       styles,
+      true,
     );
     let text = if form.default_text.is_empty() {
       blank_form_text(&mut style)

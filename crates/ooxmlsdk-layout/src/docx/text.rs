@@ -312,8 +312,12 @@ fn paragraph_model_with_base_impl<'a>(
     .filter(|_| !paragraph_mark_is_deleted(paragraph))
     .map(|style| styles.style_ref_keys(style.val.as_str()).into());
   format.paragraph_mark_font_size_set = paragraph_mark_run_properties.is_some_and(|properties| {
-    super::paragraph_mark_run_properties_font_size(properties).is_some()
-      || super::paragraph_mark_run_properties_complex_script_font_size(properties).is_some()
+    super::RunProps::ParagraphMark(properties)
+      .font_size()
+      .is_some()
+      || super::RunProps::ParagraphMark(properties)
+        .font_size_complex_script()
+        .is_some()
   });
   format.numbered_paragraph_mark_background = format.numbering_id.is_some()
     && paragraph_mark_run_properties.is_some_and(|properties| {
@@ -1387,12 +1391,9 @@ fn complex_source_restarts(paragraph: &w::Paragraph, inlines: &[super::InlineIte
     let w::ParagraphChoice::WRun(run) = choice else {
       return Vec::new();
     };
-    let mut sizes = run
-      .run_properties
-      .as_deref()
-      .into_iter()
-      .flat_map(|properties| {
-        properties
+    for choice in &run.run_choice {
+      if let w::RunChoice::RunProperties(properties) = choice {
+        let mut sizes = properties
           .run_properties_choice
           .iter()
           .filter_map(|property| {
@@ -1401,16 +1402,16 @@ fn complex_source_restarts(paragraph: &w::Paragraph, inlines: &[super::InlineIte
             } else {
               None
             }
-          })
-      });
-    if let Some(first) = sizes.next()
-      && sizes.next().is_some_and(|next| next == first)
-      && sizes.all(|next| next == first)
-      && character_offset != 0
-    {
-      restarts.push(character_offset);
-    }
-    for choice in &run.run_choice {
+          });
+        if let Some(first) = sizes.next()
+          && sizes.next().is_some_and(|next| next == first)
+          && sizes.all(|next| next == first)
+          && character_offset != 0
+        {
+          restarts.push(character_offset);
+        }
+        continue;
+      }
       let Some(super::InlineItem::Text(visible)) = inlines.get(inline_index) else {
         return Vec::new();
       };
@@ -1802,10 +1803,12 @@ fn paragraph_requires_placeholder_run(paragraph: &w::Paragraph) -> bool {
     return false;
   };
 
-  super::paragraph_mark_run_properties_font_size(run_properties)
+  super::RunProps::ParagraphMark(run_properties)
+    .font_size()
     .map(|size| size.val)
     .or_else(|| {
-      super::paragraph_mark_run_properties_complex_script_font_size(run_properties)
+      super::RunProps::ParagraphMark(run_properties)
+        .font_size_complex_script()
         .map(|size| size.val)
     })
     .map(|size| size.to_half_points() <= 9)

@@ -18,8 +18,7 @@ mod slide_fragment;
 
 pub(crate) use display::{
   DrawingmlFixedOutputShape, DrawingmlFixedOutputTarget, effective_text_3d,
-  render_drawingml_fixed_output_shape, render_drawingml_text_camera, resolved_text_camera_style,
-  text_items_ink_bounds,
+  render_drawingml_fixed_output_shape, render_drawingml_text_camera, text_items_ink_bounds,
 };
 
 use ooxmlsdk::parts::presentation_document::PresentationDocument;

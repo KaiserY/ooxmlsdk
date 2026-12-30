@@ -60,7 +60,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_NonVisualDrawingProps/dsp:cNvPr",

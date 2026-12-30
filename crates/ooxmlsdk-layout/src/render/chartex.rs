@@ -19,16 +19,14 @@ use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2012_chart_style as 
 use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2014_chartex as cx;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
+use crate::common::drawingml_color::{
+  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, apply_transformations,
+};
 use crate::model::{
   BorderStyle, ImageCrop, ImageItem, LineItem, LineItemKind, PageItem, PdfTextSegmentation,
   RectItem, RgbColor, TextItem, TextStyle, common_point, common_rect, common_rgb,
 };
 use crate::pptx::chart::ChartFrame;
-use crate::pptx::drawingml::color::{
-  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbHexColor,
-  apply_transformations, hsl_color, preset_color, rgb_hex_color, rgb_percent_color, scheme_color,
-  system_color,
-};
 use crate::render::chart::{automatic_chart_title, automatic_series_title, format_chart_number};
 use crate::text_metrics::{TextMetrics, TextVerticalMetrics};
 
@@ -109,38 +107,14 @@ impl ChartExTheme {
   }
 
   fn drawing_color(self, value: a::SchemeColorValues) -> Option<Color> {
-    let color = self.color(value)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    self.color(value).map(Color::from)
   }
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FormulaMatrix {
-  pub(crate) rows: Vec<Vec<String>>,
-}
-
-impl FormulaMatrix {
-  fn levels(&self, direction: cx::FormulaDirection) -> Vec<Vec<String>> {
-    if direction == cx::FormulaDirection::Row {
-      return self.rows.clone();
-    }
-    let width = self.rows.iter().map(Vec::len).max().unwrap_or(0);
-    (0..width)
-      .map(|column| {
-        self
-          .rows
-          .iter()
-          .map(|row| row.get(column).cloned().unwrap_or_default())
-          .collect()
-      })
-      .collect()
-  }
-}
-
-pub(crate) type FormulaResolver<'a> = dyn FnMut(&str) -> Option<FormulaMatrix> + 'a;
+// The workbook already owns the cell text. Ask for levels in the formula's
+// direction so the host can read the range once, in display order.
+pub(crate) type FormulaResolver<'a> =
+  dyn FnMut(&str, cx::FormulaDirection) -> Option<Vec<Vec<&'a str>>> + 'a;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ChartExStyleResources<'a> {
@@ -165,104 +139,88 @@ pub(crate) struct ChartExRenderOptions<'a> {
   pub(crate) resources: ChartExStyleResources<'a>,
 }
 
-#[derive(Clone, Debug)]
-struct SparseLevel<T> {
-  name: Option<String>,
-  format_code: Option<String>,
-  points: Vec<Option<T>>,
+struct NumericLevel<'a> {
+  name: Option<&'a str>,
+  format_code: Option<&'a str>,
+  points: Vec<Option<f64>>,
 }
 
-impl<T> SparseLevel<T> {
-  fn len(&self) -> usize {
-    self.points.len()
-  }
-}
-
-#[derive(Clone, Debug)]
-struct NumericDimension {
+struct NumericDimension<'a> {
   role: cx::NumericDimensionType,
-  levels: Vec<SparseLevel<f64>>,
+  levels: Vec<NumericLevel<'a>>,
 }
 
-#[derive(Clone, Debug)]
-struct StringDimension {
+type CategoryLevel<'a> = Vec<Option<&'a str>>;
+
+struct StringDimension<'a> {
   role: cx::StringDimensionType,
-  levels: Vec<SparseLevel<String>>,
+  levels: Vec<CategoryLevel<'a>>,
   worksheet_range: bool,
 }
 
-#[derive(Clone, Debug, Default)]
-struct DataSet {
-  numeric: Vec<NumericDimension>,
-  strings: Vec<StringDimension>,
+#[derive(Default)]
+struct DataSet<'a> {
+  numeric: Vec<NumericDimension<'a>>,
+  strings: Vec<StringDimension<'a>>,
 }
 
-impl DataSet {
-  fn numeric(&self, role: cx::NumericDimensionType) -> Option<&NumericDimension> {
+impl<'a> DataSet<'a> {
+  fn numeric(&self, role: cx::NumericDimensionType) -> Option<&NumericDimension<'a>> {
     self.numeric.iter().find(|dimension| dimension.role == role)
   }
 
-  fn strings(&self, role: cx::StringDimensionType) -> Option<&StringDimension> {
+  fn strings(&self, role: cx::StringDimensionType) -> Option<&StringDimension<'a>> {
     self.strings.iter().find(|dimension| dimension.role == role)
   }
 }
 
-#[derive(Clone, Debug)]
 struct SeriesModel<'a> {
   source: &'a cx::Series,
   source_index: usize,
   name: String,
   automatic_name: bool,
   layout: cx::SeriesLayout,
-  values: Vec<Option<f64>>,
-  number_format: Option<String>,
-  categories: Vec<SparseLevel<String>>,
+  values: &'a [Option<f64>],
+  number_format: Option<&'a str>,
+  categories: Cow<'a, [CategoryLevel<'a>]>,
 }
 
-impl SeriesModel<'_> {
+impl<'a> SeriesModel<'a> {
   fn count(&self) -> usize {
-    self.values.len().max(
-      self
-        .categories
-        .iter()
-        .map(SparseLevel::len)
-        .max()
-        .unwrap_or(0),
-    )
+    self
+      .values
+      .len()
+      .max(self.categories.iter().map(Vec::len).max().unwrap_or(0))
   }
 
-  fn leaf_category(&self, index: usize) -> String {
+  fn category(&self, index: usize) -> Cow<'a, str> {
     self
       .categories
       .first()
-      .and_then(|level| level.points.get(index))
-      .and_then(Option::as_deref)
+      .and_then(|level| level.get(index))
+      .copied()
+      .flatten()
       .filter(|value| !value.is_empty())
-      .map(str::to_string)
-      .unwrap_or_else(|| (index + 1).to_string())
+      .map(Cow::Borrowed)
+      .unwrap_or_else(|| Cow::Owned((index + 1).to_string()))
   }
 
-  fn category_path(&self, index: usize) -> Vec<String> {
-    // ChartEx stores the leaf level first.  Empty levels mean that the next
-    // populated level is itself the leaf; they are not anonymous tree nodes.
-    self
+  fn leaf_category(&self, index: usize) -> String {
+    self.category(index).into_owned()
+  }
+
+  fn category_path(&self, index: usize) -> Vec<&'a str> {
+    // Cached levels are leaf first. Skip empty levels and collapse adjacent
+    // duplicate labels without copying each point's ancestor names.
+    let mut path: Vec<_> = self
       .categories
       .iter()
       .rev()
-      .filter_map(|level| {
-        level
-          .points
-          .get(index)
-          .and_then(Option::as_deref)
-          .filter(|value| !value.is_empty())
-          .map(str::to_string)
-      })
-      .fold(Vec::<String>::new(), |mut path, value| {
-        if path.last() != Some(&value) {
-          path.push(value);
-        }
-        path
-      })
+      .filter_map(|level| level.get(index).copied().flatten())
+      .filter(|name| !name.is_empty())
+      .collect();
+    path.dedup();
+    path
   }
 }
 
@@ -408,10 +366,10 @@ fn linear_point_color(base: RgbColor, index: usize, count: usize, reversed: bool
   }
 }
 
-pub(crate) fn lower_extended_chart(
-  chart_space: &cx::ChartSpace,
+pub(crate) fn lower_extended_chart<'a>(
+  chart_space: &'a cx::ChartSpace,
   mut options: ChartExRenderOptions<'_>,
-  mut formula_resolver: Option<&mut FormulaResolver<'_>>,
+  mut formula_resolver: Option<&mut FormulaResolver<'a>>,
 ) -> Vec<PageItem> {
   let data_sets = extract_data_sets(chart_space, &mut formula_resolver);
   let mut series = Vec::new();
@@ -823,6 +781,7 @@ pub(crate) fn lower_extended_chart(
     )
   });
   let mut legend_entries = Vec::new();
+  let boxes = box_whisker.then(|| BoxWhiskerData::new(&series));
 
   if has_pareto {
     lower_pareto_chart(
@@ -859,10 +818,20 @@ pub(crate) fn lower_extended_chart(
         _ => {}
       }
     }
+  } else if let Some(boxes) = &boxes {
+    lower_box_whisker_chart(
+      &mut items,
+      (series_plot, chart_bounds),
+      &series,
+      boxes,
+      chart_space,
+      &appearance,
+    );
+    legend_entries.extend(series_legend(&series, &appearance, options.ui_language));
   } else {
     lower_nonhierarchical(
       &mut items,
-      (series_plot, chart_bounds),
+      series_plot,
       &series,
       chart_space,
       &appearance,
@@ -873,12 +842,7 @@ pub(crate) fn lower_extended_chart(
 
   if legend.is_some() {
     if legend_entries.is_empty() {
-      legend_entries.extend(series.iter().map(|series| {
-        (
-          series_legend_name(series, options.ui_language),
-          appearance.point_color(series.source_index, series.count()),
-        )
-      }));
+      legend_entries.extend(series_legend(&series, &appearance, options.ui_language));
     }
     if let Some(slot) = legend_slot {
       let slot = if has_funnel {
@@ -942,15 +906,18 @@ pub(crate) fn lower_extended_chart(
     chart_space,
     title.as_deref(),
     &legend_entries,
+    boxes
+      .as_ref()
+      .map_or(&[], |data| data.categories.as_slice()),
     options.ui_language,
   );
   items
 }
 
-fn extract_data_sets(
-  chart_space: &cx::ChartSpace,
-  formula_resolver: &mut Option<&mut FormulaResolver<'_>>,
-) -> HashMap<u32, DataSet> {
+fn extract_data_sets<'a>(
+  chart_space: &'a cx::ChartSpace,
+  formula_resolver: &mut Option<&mut FormulaResolver<'a>>,
+) -> HashMap<u32, DataSet<'a>> {
   let mut result = HashMap::new();
   let Some(chart_data) = chart_space.chart_data.as_deref() else {
     return result;
@@ -980,29 +947,28 @@ fn extract_data_sets(
   result
 }
 
-fn numeric_levels(
-  dimension: &cx::NumericDimension,
-  formula_resolver: &mut Option<&mut FormulaResolver<'_>>,
-) -> Vec<SparseLevel<f64>> {
-  let (cached, formula, direction) = match dimension.numeric_dimension_choice.as_ref() {
-    Some(cx::NumericDimensionChoice::Sequence(sequence)) => (
-      sequence.numeric_level.as_slice(),
-      sequence.formula.0.xml_content.as_deref(),
-      sequence.formula.0.dir.unwrap_or_default(),
-    ),
-    Some(cx::NumericDimensionChoice::NumericLevel(level)) => (
-      std::slice::from_ref(level.as_ref()),
-      None,
-      cx::FormulaDirection::Col,
-    ),
-    None => (&[][..], None, cx::FormulaDirection::Col),
-  };
+fn formula_levels<'a>(
+  source: Option<&cx::FormulaSource>,
+  resolver: &mut Option<&mut FormulaResolver<'a>>,
+) -> Option<Vec<Vec<&'a str>>> {
+  let formula = &source?.formula.0;
+  resolver.as_deref_mut()?(
+    formula.xml_content.as_deref()?,
+    formula.dir.unwrap_or_default(),
+  )
+}
+
+fn numeric_levels<'a>(
+  dimension: &'a cx::NumericDimension,
+  formula_resolver: &mut Option<&mut FormulaResolver<'a>>,
+) -> Vec<NumericLevel<'a>> {
+  let cached = &dimension.numeric_level;
   if cached.iter().any(|level| !level.numeric_value.is_empty()) {
     return cached
       .iter()
-      .map(|level| SparseLevel {
-        name: level.name.clone(),
-        format_code: level.format_code.clone(),
+      .map(|level| NumericLevel {
+        name: level.name.as_deref(),
+        format_code: level.format_code.as_deref(),
         points: sparse_points(
           level.pt_count as usize,
           level
@@ -1013,19 +979,12 @@ fn numeric_levels(
       })
       .collect();
   }
-  let Some(formula) = formula else {
+  let Some(levels) = formula_levels(dimension.source.as_deref(), formula_resolver) else {
     return Vec::new();
   };
-  let Some(matrix) = formula_resolver
-    .as_deref_mut()
-    .and_then(|resolver| resolver(formula))
-  else {
-    return Vec::new();
-  };
-  matrix
-    .levels(direction)
+  levels
     .into_iter()
-    .map(|level| SparseLevel {
+    .map(|level| NumericLevel {
       name: None,
       format_code: None,
       points: level
@@ -1036,73 +995,51 @@ fn numeric_levels(
     .collect()
 }
 
-fn string_levels(
-  dimension: &cx::StringDimension,
-  formula_resolver: &mut Option<&mut FormulaResolver<'_>>,
-) -> (Vec<SparseLevel<String>>, bool) {
-  let (cached, formula, direction) = match dimension.string_dimension_choice.as_ref() {
-    Some(cx::StringDimensionChoice::Sequence(sequence)) => (
-      sequence.string_level.as_slice(),
-      sequence.formula.0.xml_content.as_deref(),
-      sequence.formula.0.dir.unwrap_or_default(),
-    ),
-    Some(cx::StringDimensionChoice::StringLevel(level)) => {
-      (std::slice::from_ref(level), None, cx::FormulaDirection::Col)
-    }
-    None => (&[][..], None, cx::FormulaDirection::Col),
-  };
+fn string_levels<'a>(
+  dimension: &'a cx::StringDimension,
+  formula_resolver: &mut Option<&mut FormulaResolver<'a>>,
+) -> (Vec<CategoryLevel<'a>>, bool) {
+  let cached = &dimension.string_level;
   if cached
     .iter()
     .any(|level| !level.chart_string_value.is_empty())
   {
     let levels = cached
       .iter()
-      .map(|level| SparseLevel {
-        name: level.name.clone(),
-        format_code: None,
-        points: sparse_points(
+      .map(|level| {
+        sparse_points(
           level.pt_count as usize,
           level
             .chart_string_value
             .iter()
-            .map(|point| (point.index as usize, point.xml_content.clone())),
-        ),
+            .map(|point| (point.index as usize, point.xml_content.as_deref())),
+        )
       })
       .collect();
     return (levels, false);
   }
-  let Some(formula) = formula else {
+  let Some(levels) = formula_levels(dimension.source.as_deref(), formula_resolver) else {
     return (Vec::new(), false);
   };
-  let Some(matrix) = formula_resolver
-    .as_deref_mut()
-    .and_then(|resolver| resolver(formula))
-  else {
-    return (Vec::new(), false);
-  };
-  let levels = matrix
-    .levels(direction)
+  let levels = levels
     .into_iter()
-    .map(|level| SparseLevel {
-      name: None,
-      format_code: None,
-      points: level.into_iter().map(Some).collect(),
-    })
+    .map(|level| level.into_iter().map(Some).collect())
     .collect();
   (levels, true)
 }
 
-fn sparse_points<T>(
+fn sparse_points<T: Copy>(
   declared_count: usize,
   values: impl IntoIterator<Item = (usize, Option<T>)>,
 ) -> Vec<Option<T>> {
-  let values = values.into_iter().collect::<Vec<_>>();
-  let count = declared_count.max(values.iter().map(|(index, _)| index + 1).max().unwrap_or(0));
-  let mut points = (0..count).map(|_| None).collect::<Vec<_>>();
+  let mut points = vec![None; declared_count];
   for (index, value) in values {
-    if let Some(slot) = points.get_mut(index) {
-      *slot = value;
+    // Some producers understate ptCount. Preserve holes and the last value
+    // for a repeated index just as for a correctly sized cache.
+    if index >= points.len() {
+      points.resize(index + 1, None);
     }
+    points[index] = value;
   }
   points
 }
@@ -1110,7 +1047,7 @@ fn sparse_points<T>(
 fn series_model<'a>(
   source: &'a cx::Series,
   source_index: usize,
-  data: Option<&DataSet>,
+  data: Option<&'a DataSet<'a>>,
   ui_language: Option<&str>,
 ) -> SeriesModel<'a> {
   let dimension = data.and_then(|data| {
@@ -1135,9 +1072,9 @@ fn series_model<'a>(
   let categories = data
     .and_then(|data| data.strings(cx::StringDimensionType::Cat))
     .map(|dimension| {
-      let mut levels = dimension.levels.clone();
+      let mut levels = Cow::Borrowed(dimension.levels.as_slice());
       if hierarchy && dimension.worksheet_range {
-        worksheet_hierarchy_levels(&mut levels);
+        worksheet_hierarchy_levels(levels.to_mut());
       }
       levels
     })
@@ -1149,7 +1086,7 @@ fn series_model<'a>(
     .filter(|name| !name.is_empty())
     .or_else(|| {
       level
-        .and_then(|level| level.name.as_deref())
+        .and_then(|level| level.name)
         .filter(|name| !name.is_empty())
         .map(str::to_string)
     });
@@ -1173,33 +1110,35 @@ fn series_model<'a>(
     name,
     automatic_name,
     layout: source.layout_id,
-    values: level.map(|level| level.points.clone()).unwrap_or_default(),
-    number_format: level.and_then(|level| level.format_code.clone()),
+    values: level
+      .map(|level| level.points.as_slice())
+      .unwrap_or_default(),
+    number_format: level.and_then(|level| level.format_code),
     categories,
   }
 }
 
-fn worksheet_hierarchy_levels(levels: &mut [SparseLevel<String>]) {
-  let point_count = levels.iter().map(SparseLevel::len).max().unwrap_or(0);
-  let mut ancestors = vec![None::<String>; levels.len()];
+fn worksheet_hierarchy_levels(levels: &mut [CategoryLevel<'_>]) {
+  let point_count = levels.iter().map(Vec::len).max().unwrap_or(0);
+  let mut ancestors = vec![None; levels.len()];
   for index in 0..point_count {
     let Some(deepest) = levels.iter().rposition(|level| {
       level
-        .points
         .get(index)
-        .and_then(Option::as_deref)
+        .copied()
+        .flatten()
         .is_some_and(|name| !name.is_empty())
     }) else {
       continue;
     };
     for (depth, level) in levels.iter_mut().enumerate().take(deepest + 1) {
-      let Some(point) = level.points.get_mut(index) else {
+      let Some(point) = level.get_mut(index) else {
         continue;
       };
-      if point.as_ref().is_none_or(String::is_empty) {
-        point.clone_from(&ancestors[depth]);
+      if point.is_none_or(str::is_empty) {
+        *point = ancestors[depth];
       } else if *point != ancestors[depth] {
-        ancestors[depth].clone_from(point);
+        ancestors[depth] = *point;
         ancestors[depth + 1..].fill(None);
       }
     }
@@ -1241,7 +1180,7 @@ fn chart_appearance(
       style
         .color_style_choice
         .iter()
-        .filter_map(|choice| resolve_cs_color(choice, options.theme, None))
+        .filter_map(|choice| resolve_color(&Color::from(choice), options.theme, None))
         .collect::<Vec<_>>()
     })
     .unwrap_or_default();
@@ -1497,42 +1436,17 @@ fn color_method(value: &str) -> cs::ColorStyleMethodEnum {
   }
 }
 
-fn resolve_cs_color(
-  choice: &cs::ColorStyleChoice,
-  theme: ChartExTheme,
-  placeholder: Option<RgbColor>,
-) -> Option<RgbColor> {
-  let color = match choice {
-    cs::ColorStyleChoice::RgbColorModelPercentage(color) => rgb_percent_color(color),
-    cs::ColorStyleChoice::RgbColorModelHex(color) => rgb_hex_color(color),
-    cs::ColorStyleChoice::HslColor(color) => hsl_color(color),
-    cs::ColorStyleChoice::SystemColor(color) => system_color(color),
-    cs::ColorStyleChoice::SchemeColor(color) => scheme_color(color),
-    cs::ColorStyleChoice::PresetColor(color) => preset_color(color),
-  };
-  resolve_color(&color, theme, placeholder)
-}
-
-fn resolve_font_reference(reference: &cs::FontReference, theme: ChartExTheme) -> Option<RgbColor> {
-  let color = match reference.font_reference_choice.as_ref()? {
-    cs::FontReferenceChoice::RgbColorModelPercentage(color) => rgb_percent_color(color),
-    cs::FontReferenceChoice::RgbColorModelHex(color) => rgb_hex_color(color),
-    cs::FontReferenceChoice::HslColor(color) => hsl_color(color),
-    cs::FontReferenceChoice::SystemColor(color) => system_color(color),
-    cs::FontReferenceChoice::SchemeColor(color)
-    | cs::FontReferenceChoice::ChartStyleSchemeColor(color) => scheme_color(color),
-    cs::FontReferenceChoice::PresetColor(color) => preset_color(color),
-  };
-  resolve_color(&color, theme, None)
-}
-
 fn apply_style_text(
   style: &mut TextStyle,
   properties: Option<&cs::TextCharacterPropertiesType>,
   font_reference: &cs::FontReference,
   theme: ChartExTheme,
 ) {
-  if let Some(color) = resolve_font_reference(font_reference, theme) {
+  if let Some(color) = font_reference
+    .font_reference_choice
+    .as_ref()
+    .and_then(|choice| resolve_color(&Color::from(choice), theme, None))
+  {
     style.color = color;
     style.color_is_automatic = false;
   }
@@ -1728,12 +1642,13 @@ struct ChartExEffectColorResolver {
   placeholder: Option<Color>,
 }
 
-impl ChartExEffectColorResolver {
+impl crate::common::drawingml_image_effects::ImageEffectColorResolver
+  for ChartExEffectColorResolver
+{
   fn resolve(
     &self,
-    color: Option<Color>,
+    color: Color,
   ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    let color = color?;
     let mut scheme_resolver = |value| self.theme.drawing_color(value);
     let resolved = color.resolve_rgb(&mut scheme_resolver, self.placeholder.as_ref())?;
     Some(
@@ -1745,112 +1660,12 @@ impl ChartExEffectColorResolver {
   }
 }
 
-impl crate::common::drawingml_image_effects::ImageEffectColorResolver
-  for ChartExEffectColorResolver
-{
-  fn alpha_inverse(
-    &self,
-    choice: &a::AlphaInverseChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_alpha_inverse_choice(choice))
-  }
-
-  fn color_from(
-    &self,
-    choice: &a::ColorFromChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_color_from_choice(choice))
-  }
-
-  fn color_to(
-    &self,
-    choice: &a::ColorToChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_color_to_choice(choice))
-  }
-
-  fn color_replacement(
-    &self,
-    choice: &a::ColorReplacementChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_color_replacement_choice(choice))
-  }
-
-  fn duotone(
-    &self,
-    choice: &a::DuotoneChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_duotone_choice(choice))
-  }
-
-  fn solid_fill(
-    &self,
-    choice: &a::SolidFillChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_solid_fill_choice(choice))
-  }
-
-  fn gradient_stop(
-    &self,
-    choice: &a::GradientStopChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_gradient_stop_choice(choice))
-  }
-
-  fn foreground(
-    &self,
-    choice: &a::ForegroundColorChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_foreground_color_choice(choice))
-  }
-
-  fn background(
-    &self,
-    choice: &a::BackgroundColorChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_background_color_choice(choice))
-  }
-
-  fn glow(
-    &self,
-    choice: &a::GlowChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_glow_choice(choice))
-  }
-
-  fn inner_shadow(
-    &self,
-    choice: &a::InnerShadowChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_inner_shadow_choice(choice))
-  }
-
-  fn outer_shadow(
-    &self,
-    choice: &a::OuterShadowChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_outer_shadow_choice(choice))
-  }
-
-  fn preset_shadow(
-    &self,
-    choice: &a::PresetShadowChoice,
-  ) -> Option<crate::common::drawingml_image_effects::ResolvedEffectColor> {
-    self.resolve(Color::from_preset_shadow_choice(choice))
-  }
-}
-
 fn resolve_chart_effects(
   source: &ChartExEffectSource,
   theme: ChartExTheme,
   placeholder: Option<RgbColor>,
 ) -> Option<crate::common::drawingml_image_effects::ImageEffectContainer> {
-  let placeholder = placeholder.map(|color| {
-    Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    })
-  });
+  let placeholder = placeholder.map(Color::from);
   let resolver = ChartExEffectColorResolver { theme, placeholder };
   let effects = match source {
     ChartExEffectSource::List(source) => {
@@ -1936,13 +1751,8 @@ fn resolve_axis_stroke(
     return None;
   };
   let choice = fill.solid_fill_choice.as_ref()?;
-  let color = Color::from_solid_fill_choice(choice)?;
-  let placeholder = placeholder.map(|color| {
-    Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    })
-  });
+  let color = Color::from(choice);
+  let placeholder = placeholder.map(Color::from);
   let mut resolver = |value| theme.drawing_color(value);
   let resolved = color.resolve_rgb(&mut resolver, placeholder.as_ref())?;
   let opacity = resolved.alpha.clamp(0, 100_000) as f32 / 100_000.0;
@@ -1969,7 +1779,7 @@ fn resolve_solid_fill(
   placeholder: Option<RgbColor>,
 ) -> Option<RgbColor> {
   let choice = fill.solid_fill_choice.as_ref()?;
-  let color = Color::from_solid_fill_choice(choice)?;
+  let color = Color::from(choice);
   resolve_color(&color, theme, placeholder)
 }
 
@@ -1982,7 +1792,7 @@ fn resolve_gradient_fill(
   let stop = stops
     .get(usize::from(stops.len() > 2))
     .or_else(|| stops.first())?;
-  let color = Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?;
+  let color = Color::from(stop.gradient_stop_choice.as_ref()?);
   resolve_color(&color, theme, placeholder)
 }
 
@@ -1991,12 +1801,7 @@ fn resolve_color(
   theme: ChartExTheme,
   placeholder: Option<RgbColor>,
 ) -> Option<RgbColor> {
-  let placeholder = placeholder.map(|color| {
-    Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    })
-  });
+  let placeholder = placeholder.map(Color::from);
   let mut resolver = |value| theme.drawing_color(value);
   let resolved = color.resolve_rgb(&mut resolver, placeholder.as_ref())?;
   Some(rgb(resolved.r, resolved.g, resolved.b))
@@ -2639,9 +2444,22 @@ fn paragraph_text(paragraphs: &[a::Paragraph]) -> String {
     .join("\n")
 }
 
+fn series_legend<'a>(
+  series: &'a [SeriesModel<'_>],
+  appearance: &'a Appearance,
+  ui_language: Option<&'a str>,
+) -> impl Iterator<Item = (String, RgbColor)> + 'a {
+  series.iter().map(move |series| {
+    (
+      series_legend_name(series, ui_language),
+      appearance.point_color(series.source_index, series.count()),
+    )
+  })
+}
+
 fn lower_nonhierarchical(
   items: &mut Vec<PageItem>,
-  (plot, frame): (PlotRect, PlotRect),
+  plot: PlotRect,
   series: &[SeriesModel<'_>],
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
@@ -2669,15 +2487,6 @@ fn lower_nonhierarchical(
       );
       legend_entries.extend(waterfall_legend(ui_language, appearance));
     }
-    cx::SeriesLayout::BoxWhisker => {
-      lower_box_whisker_chart(items, (plot, frame), series, chart_space, appearance);
-      legend_entries.extend(series.iter().map(|series| {
-        (
-          series_legend_name(series, ui_language),
-          appearance.point_color(series.source_index, series.count()),
-        )
-      }));
-    }
     cx::SeriesLayout::RegionMap => {
       lower_region_map(items, plot, &series[0], appearance, legend_entries);
     }
@@ -2686,15 +2495,13 @@ fn lower_nonhierarchical(
         lower_histogram_chart(items, plot, &series[0], chart_space, appearance);
       } else {
         lower_clustered_columns(items, plot, series, chart_space, appearance);
-        legend_entries.extend(series.iter().map(|series| {
-          (
-            series_legend_name(series, ui_language),
-            appearance.point_color(series.source_index, series.count()),
-          )
-        }));
+        legend_entries.extend(series_legend(series, appearance, ui_language));
       }
     }
-    cx::SeriesLayout::ParetoLine | cx::SeriesLayout::Treemap | cx::SeriesLayout::Sunburst => {}
+    cx::SeriesLayout::ParetoLine
+    | cx::SeriesLayout::Treemap
+    | cx::SeriesLayout::Sunburst
+    | cx::SeriesLayout::BoxWhisker => {}
   }
 }
 
@@ -4225,7 +4032,7 @@ fn data_label_text(series: &SeriesModel<'_>, index: usize, value: f64) -> Option
     .and_then(|label| label.number_format.as_ref())
     .or(labels.number_format.as_ref())
     .map(|format| format.format_code.as_str())
-    .or(series.number_format.as_deref());
+    .or(series.number_format);
   let mut parts = Vec::new();
   if visibility.series {
     parts.push(series.name.clone());
@@ -4655,8 +4462,7 @@ struct BoxSummary {
   q3: f64,
   maximum_whisker: f64,
   mean: f64,
-  outliers: Vec<f64>,
-  inner: Vec<f64>,
+  markers: Vec<f64>,
 }
 
 fn box_summary(values: &[f64], method: cx::QuartileMethod) -> Option<BoxSummary> {
@@ -4690,25 +4496,17 @@ fn box_summary(values: &[f64], method: cx::QuartileMethod) -> Option<BoxSummary>
     .rev()
     .find(|value| *value <= upper_fence)
     .unwrap_or(*values.last().unwrap_or(&values[0]));
-  let outliers = values
-    .iter()
-    .copied()
-    .filter(|value| *value < minimum_whisker || *value > maximum_whisker)
-    .collect();
-  let inner = values
-    .iter()
-    .copied()
-    .filter(|value| *value >= minimum_whisker && *value <= maximum_whisker)
-    .collect();
+  let mean = values.iter().sum::<f64>() / values.len() as f64;
+  // Repeated values affect the statistics, but share a single marker.
+  values.dedup_by(|a, b| *a == *b);
   Some(BoxSummary {
     minimum_whisker,
     q1,
     median,
     q3,
     maximum_whisker,
-    mean: values.iter().sum::<f64>() / values.len() as f64,
-    outliers,
-    inner,
+    mean,
+    markers: values,
   })
 }
 
@@ -4833,34 +4631,80 @@ fn presentation_box_plot(
   }
 }
 
+struct BoxSamples {
+  series_index: usize,
+  values: Vec<f64>,
+}
+
+struct BoxWhiskerData {
+  categories: Vec<String>,
+  groups: Vec<Vec<BoxSamples>>,
+}
+
+impl BoxWhiskerData {
+  fn new(series: &[SeriesModel<'_>]) -> Self {
+    if series.iter().all(|s| s.categories.is_empty()) {
+      // With no category dimension, each series is one distribution in
+      // Office's single automatic category.
+      let group = series
+        .iter()
+        .enumerate()
+        .map(|(series_index, series)| BoxSamples {
+          series_index,
+          values: series.values.iter().copied().flatten().collect(),
+        })
+        .collect();
+      return Self {
+        categories: vec!["1".into()],
+        groups: vec![group],
+      };
+    }
+
+    // Preserve first-seen category order and input point order for labels.
+    // Only populated (category, series) pairs need sample storage.
+    let mut indices = HashMap::new();
+    let mut categories = Vec::new();
+    let mut groups = Vec::<Vec<BoxSamples>>::new();
+    for (series_index, series) in series.iter().enumerate() {
+      for index in 0..series.count() {
+        let label = series.category(index);
+        let slot = *indices.entry(label).or_insert_with_key(|label| {
+          categories.push(label.to_string());
+          groups.push(Vec::new());
+          groups.len() - 1
+        });
+        if let Some(&Some(value)) = series.values.get(index) {
+          let group = &mut groups[slot];
+          if let Some(sample) = group.last_mut()
+            && sample.series_index == series_index
+          {
+            sample.values.push(value);
+          } else {
+            group.push(BoxSamples {
+              series_index,
+              values: vec![value],
+            });
+          }
+        }
+      }
+    }
+    if categories.is_empty() {
+      categories.push(String::new());
+      groups.push(Vec::new());
+    }
+    Self { categories, groups }
+  }
+}
+
 fn lower_box_whisker_chart(
   items: &mut Vec<PageItem>,
   (plot, frame): (PlotRect, PlotRect),
   series: &[SeriesModel<'_>],
+  boxes: &BoxWhiskerData,
   chart_space: &cx::ChartSpace,
   appearance: &Appearance,
 ) {
-  let has_explicit_categories = series.iter().any(|series| !series.categories.is_empty());
-  let mut categories = if has_explicit_categories {
-    let mut categories = Vec::<String>::new();
-    for series in series {
-      for index in 0..series.count() {
-        let category = series.leaf_category(index);
-        if !categories.contains(&category) {
-          categories.push(category);
-        }
-      }
-    }
-    categories
-  } else {
-    // A BoxWhisker series without a category dimension is one distribution,
-    // not one category per observation. Multiple such series share Office's
-    // single automatic category and are laid out side by side inside it.
-    vec!["1".to_string()]
-  };
-  if categories.is_empty() {
-    categories.push(String::new());
-  }
+  let categories = boxes.categories.as_slice();
   let value_title = value_axis(chart_space).is_some_and(|axis| axis.axis_title.is_some());
   let category_title = category_axis(chart_space).is_some_and(|axis| axis.axis_title.is_some());
   let scale = box_whisker_axis_scale(
@@ -4958,7 +4802,7 @@ fn lower_box_whisker_chart(
     items,
     data_plot,
     scale,
-    &categories,
+    categories,
     chart_space,
     appearance,
     AxisPaintOptions {
@@ -4989,23 +4833,18 @@ fn lower_box_whisker_chart(
   );
   let mut means_by_series = vec![Vec::<(f32, f32)>::new(); series.len()];
 
-  for (category_index, category) in categories.iter().enumerate() {
+  for (category_index, samples) in boxes.groups.iter().enumerate() {
     let start = data_plot.x + category_slot * (category_index as f32 + 0.5) - group_width * 0.5;
-    for (series_index, series) in series.iter().enumerate() {
-      let values = if has_explicit_categories {
-        (0..series.count())
-          .filter(|index| series.leaf_category(*index) == *category)
-          .filter_map(|index| series.values.get(index).copied().flatten())
-          .collect::<Vec<_>>()
-      } else {
-        series.values.iter().copied().flatten().collect::<Vec<_>>()
-      };
+    for sample in samples {
+      let series_index = sample.series_index;
+      let series = &series[series_index];
+      let values = &sample.values;
       let properties = series.source.series_layout_properties.as_deref();
       let method = properties
         .and_then(|properties| properties.statistics.as_ref())
         .and_then(|statistics| statistics.quartile_method)
         .unwrap_or_default();
-      let Some(summary) = box_summary(&values, method) else {
+      let Some(summary) = box_summary(values, method) else {
         continue;
       };
       let visibility =
@@ -5107,14 +4946,10 @@ fn lower_box_whisker_chart(
         means_by_series[series_index].push((x, y_mean));
       }
       if show_inner {
-        let mut inner = summary
-          .inner
-          .iter()
-          .copied()
-          .filter(|value| *value > summary.minimum_whisker && *value < summary.maximum_whisker)
-          .collect::<Vec<_>>();
-        inner.dedup_by(|left, right| *left == *right);
-        for value in inner {
+        for &value in &summary.markers {
+          if value <= summary.minimum_whisker || value >= summary.maximum_whisker {
+            continue;
+          }
           push_box_whisker_marker(
             items,
             (x, scale.y(data_plot, value)),
@@ -5124,9 +4959,10 @@ fn lower_box_whisker_chart(
         }
       }
       if show_outliers {
-        let mut outliers = summary.outliers.clone();
-        outliers.dedup_by(|left, right| *left == *right);
-        for value in outliers {
+        for &value in &summary.markers {
+          if value >= summary.minimum_whisker && value <= summary.maximum_whisker {
+            continue;
+          }
           push_box_whisker_marker(
             items,
             (x, scale.y(data_plot, value)),
@@ -5138,7 +4974,7 @@ fn lower_box_whisker_chart(
       lower_box_whisker_data_labels(
         items,
         series,
-        &values,
+        values,
         &summary,
         x,
         box_width,
@@ -5166,7 +5002,7 @@ fn lower_box_whisker_chart(
     items,
     data_plot,
     scale,
-    &categories,
+    categories,
     chart_space,
     appearance,
     AxisPaintOptions {
@@ -5361,7 +5197,7 @@ fn inherited_data_label_text(series: &SeriesModel<'_>, value: f64) -> Option<Str
     .number_format
     .as_ref()
     .map(|format| format.format_code.as_str())
-    .or(series.number_format.as_deref());
+    .or(series.number_format);
   let mut parts = Vec::new();
   if visible.series {
     parts.push(series.name.clone());
@@ -5733,7 +5569,7 @@ struct HierarchyNode {
 }
 
 impl HierarchyNode {
-  fn insert(&mut self, path: &[String], value: f64, source_index: usize) {
+  fn insert(&mut self, path: &[&str], value: f64, source_index: usize) {
     self.value += value;
     let Some((name, rest)) = path.split_first() else {
       self.source_index = Some(source_index);
@@ -5745,7 +5581,7 @@ impl HierarchyNode {
       .position(|child| child.name == *name)
       .unwrap_or_else(|| {
         self.children.push(HierarchyNode {
-          name: name.clone(),
+          name: (*name).to_owned(),
           ..HierarchyNode::default()
         });
         self.children.len() - 1
@@ -5770,11 +5606,12 @@ fn hierarchy(series: &SeriesModel<'_>) -> HierarchyNode {
     let Some(value) = value.filter(|value| value.is_finite() && *value > 0.0) else {
       continue;
     };
-    let mut path = series.category_path(index);
+    let path = series.category_path(index);
     if path.is_empty() {
-      path.push((index + 1).to_string());
+      root.insert(&[&(index + 1).to_string()], value, index);
+    } else {
+      root.insert(&path, value, index);
     }
-    root.insert(&path, value, index);
   }
   root
 }
@@ -6791,7 +6628,7 @@ fn lower_region_map(
       .fold(f64::NEG_INFINITY, f64::max);
     for (index, data) in geo_data.iter().enumerate() {
       let value_index = (0..series.count())
-        .find(|index| series.leaf_category(*index) == data.entity_name)
+        .find(|index| series.category(*index) == data.entity_name)
         .unwrap_or(index.min(series.values.len().saturating_sub(1)));
       let value = series
         .values
@@ -6872,11 +6709,11 @@ fn lower_region_map(
     }
   }
   legend_entries.push((
-    format_chart_number(minimum.finite_or_zero(), series.number_format.as_deref()),
+    format_chart_number(minimum.finite_or_zero(), series.number_format),
     tint(appearance.point_color(0, 1), 0.75),
   ));
   legend_entries.push((
-    format_chart_number(maximum.finite_or_zero(), series.number_format.as_deref()),
+    format_chart_number(maximum.finite_or_zero(), series.number_format),
     shade(appearance.point_color(0, 1), 0.25),
   ));
 }
@@ -6925,6 +6762,7 @@ fn reorder_chartex_text_items(
   chart_space: &cx::ChartSpace,
   title: Option<&str>,
   legend_entries: &[(String, RgbColor)],
+  box_categories: &[String],
   ui_language: Option<&str>,
 ) {
   let mut geometry = Vec::with_capacity(items.len());
@@ -7034,26 +6872,8 @@ fn reorder_chartex_text_items(
           }
         }
       }
-      let has_explicit_categories = series.iter().any(|series| !series.categories.is_empty());
-      let mut categories = if has_explicit_categories {
-        let mut categories = Vec::new();
-        for series in series {
-          for index in 0..series.count() {
-            let category = series.leaf_category(index);
-            if !categories.contains(&category) {
-              categories.push(category);
-            }
-          }
-        }
-        categories
-      } else {
-        vec!["1".to_string()]
-      };
-      if categories.is_empty() {
-        categories.push(String::new());
-      }
-      for category in categories {
-        if let Some(text) = take_matching_text(&mut pool, &category, has_data_labels) {
+      for category in box_categories {
+        if let Some(text) = take_matching_text(&mut pool, category, has_data_labels) {
           ordered.push(text);
         }
       }
@@ -7080,7 +6900,7 @@ fn reorder_chartex_text_items(
             format!(
               "{} {}",
               series.leaf_category(index),
-              format_chart_number(value, series.number_format.as_deref())
+              format_chart_number(value, series.number_format)
             )
           });
           if let Some(text) = take_matching_text(&mut pool, &label, true) {
@@ -7186,7 +7006,7 @@ fn take_series_categories(
   series: &SeriesModel<'_>,
 ) {
   for index in 0..series.count() {
-    let category = series.leaf_category(index);
+    let category = series.category(index);
     if let Some(text) = take_matching_text(pool, &category, false) {
       ordered.push(text);
     }
@@ -7238,19 +7058,14 @@ fn resolved_common_gradient(
   bounds: PlotRect,
   interpolation: crate::common::GradientInterpolation,
 ) -> Option<crate::common::GradientFill<'static>> {
-  let placeholder = placeholder.map(|color| {
-    Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    })
-  });
+  let placeholder = placeholder.map(Color::from);
   let mut stops = fill
     .gradient_stop_list
     .as_ref()?
     .gradient_stop
     .iter()
     .filter_map(|stop| {
-      let color = Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?;
+      let color = Color::from(stop.gradient_stop_choice.as_ref()?);
       let mut resolver = |value| theme.drawing_color(value);
       let color = color.resolve_rgb(&mut resolver, placeholder.as_ref())?;
       Some(crate::common::GradientStop {
@@ -9176,8 +8991,8 @@ mod tests {
 
   fn test_series<'a>(
     source: &'a cx::Series,
-    values: Vec<Option<f64>>,
-    categories: Vec<SparseLevel<String>>,
+    values: &'a [Option<f64>],
+    categories: &'a [CategoryLevel<'a>],
   ) -> SeriesModel<'a> {
     SeriesModel {
       source,
@@ -9186,8 +9001,8 @@ mod tests {
       automatic_name: false,
       layout: source.layout_id,
       values,
-      number_format: Some("General".to_string()),
-      categories,
+      number_format: Some("General"),
+      categories: Cow::Borrowed(categories),
     }
   }
 
@@ -9195,21 +9010,66 @@ mod tests {
   fn sparse_cache_indices_are_not_compacted() {
     let points = sparse_points(5, [(1, Some(10)), (4, Some(40))]);
     assert_eq!(points, vec![None, Some(10), None, None, Some(40)]);
+    let points = sparse_points(1, [(3, Some("old")), (0, Some("first")), (3, Some("last"))]);
+    assert_eq!(points, [Some("first"), None, None, Some("last")]);
   }
 
   #[test]
-  fn formula_direction_preserves_rows_and_columns() {
-    let matrix = FormulaMatrix {
-      rows: vec![vec!["a".into(), "b".into()], vec!["c".into(), "d".into()]],
-    };
-    assert_eq!(
-      matrix.levels(cx::FormulaDirection::Col),
-      vec![vec!["a", "c"], vec!["b", "d"]]
-    );
-    assert_eq!(
-      matrix.levels(cx::FormulaDirection::Row),
-      vec![vec!["a", "b"], vec!["c", "d"]]
-    );
+  fn box_groups_keep_first_seen_order_sparse_categories_and_duplicate_values() {
+    let source = cx::Series::default();
+    let left = [vec![Some("B"), Some("A"), Some("B"), Some("C"), Some("B")]];
+    let right = [vec![Some("A"), Some("C"), Some("D")]];
+    let boxes = BoxWhiskerData::new(&[
+      test_series(
+        &source,
+        &[Some(8.0), Some(1.0), Some(2.0), None, Some(2.0)],
+        &left,
+      ),
+      test_series(&source, &[Some(3.0), Some(4.0)], &right),
+    ]);
+    assert_eq!(boxes.categories, ["B", "A", "C", "D"]);
+    assert_eq!(boxes.groups[0][0].values, [8.0, 2.0, 2.0]);
+    assert_eq!(boxes.groups[1].len(), 2);
+    assert_eq!(boxes.groups[1][0].values, [1.0]);
+    assert_eq!(boxes.groups[1][1].values, [3.0]);
+    assert_eq!(boxes.groups[2][0].series_index, 1);
+    assert!(boxes.groups[3].is_empty());
+    let summary = box_summary(&boxes.groups[0][0].values, cx::QuartileMethod::Inclusive).unwrap();
+    assert_eq!(summary.mean, 4.0);
+    assert_eq!(summary.markers, [2.0, 8.0]);
+  }
+
+  #[test]
+  fn literal_dimensions_keep_leaf_to_root_order_without_a_formula_lookup() {
+    let dimension = cx::StringDimension::from_bytes(
+      br#"<cx:strDim type="cat"><cx:lvl ptCount="1"><cx:pt idx="0">Leaf</cx:pt></cx:lvl><cx:lvl ptCount="1"><cx:pt idx="0">Root</cx:pt></cx:lvl></cx:strDim>"#,
+    ).unwrap();
+    let (levels, worksheet) = string_levels(&dimension, &mut None);
+    assert!(!worksheet);
+    assert_eq!(levels.len(), 2);
+    assert_eq!(levels[0][0], Some("Leaf"));
+    assert_eq!(levels[1][0], Some("Root"));
+
+    let dimension = cx::NumericDimension::from_bytes(
+      br#"<cx:numDim type="val"><cx:lvl ptCount="1"><cx:pt idx="0">2</cx:pt></cx:lvl><cx:lvl ptCount="1"><cx:pt idx="0">4</cx:pt></cx:lvl></cx:numDim>"#,
+    ).unwrap();
+    let levels = numeric_levels(&dimension, &mut None);
+    assert_eq!(levels.len(), 2);
+    assert_eq!(levels[0].points, [Some(2.0)]);
+    assert_eq!(levels[1].points, [Some(4.0)]);
+  }
+
+  #[test]
+  fn worksheet_hierarchy_carries_borrowed_outer_labels_and_resets_on_change() {
+    let mut levels = vec![
+      vec![Some("A"), None, Some("B"), None],
+      vec![Some("Sub"), Some(""), None, None],
+      vec![Some("Leaf"), Some("Next"), Some("Last"), None],
+    ];
+    worksheet_hierarchy_levels(&mut levels);
+    assert_eq!(levels[0], [Some("Leaf"), Some("Next"), Some("Last"), None]);
+    assert_eq!(levels[1], [Some("Sub"), Some("Sub"), None, None]);
+    assert_eq!(levels[2], [Some("A"), Some("A"), Some("B"), None]);
   }
 
   #[test]
@@ -9227,14 +9087,8 @@ mod tests {
       }),
       ..cx::SeriesLayoutProperties::default()
     }));
-    let series = test_series(
-      &source,
-      [100.0, 20.0, 50.0, -40.0, 130.0, -60.0, 70.0, 140.0]
-        .into_iter()
-        .map(Some)
-        .collect(),
-      Vec::new(),
-    );
+    let values = [100.0, 20.0, 50.0, -40.0, 130.0, -60.0, 70.0, 140.0].map(Some);
+    let series = test_series(&source, &values, &[]);
     let bars = waterfall_bars(&series)
       .into_iter()
       .map(Option::unwrap)
@@ -9289,27 +9143,12 @@ mod tests {
       layout_id: cx::SeriesLayout::Sunburst,
       ..cx::Series::default()
     };
-    let series = test_series(
-      &source,
-      vec![Some(10.0), Some(5.0)],
-      vec![
-        SparseLevel {
-          name: None,
-          format_code: None,
-          points: vec![Some("Leaf 1".into()), Some(String::new())],
-        },
-        SparseLevel {
-          name: None,
-          format_code: None,
-          points: vec![Some("Stem 1".into()), Some("Leaf 2".into())],
-        },
-        SparseLevel {
-          name: None,
-          format_code: None,
-          points: vec![Some("Branch 1".into()), Some("Branch 1".into())],
-        },
-      ],
-    );
+    let categories = [
+      vec![Some("Leaf 1"), Some("")],
+      vec![Some("Stem 1"), Some("Leaf 2")],
+      vec![Some("Branch 1"), Some("Branch 1")],
+    ];
+    let series = test_series(&source, &[Some(10.0), Some(5.0)], &categories);
     assert_eq!(
       series.category_path(0),
       vec!["Branch 1", "Stem 1", "Leaf 1"]

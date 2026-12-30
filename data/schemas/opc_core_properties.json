@@ -1,0 +1,449 @@
+{
+  "TargetNamespace": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+  "TypedNamespace": "opc_core_properties",
+  "Types": [
+    {
+      "Name": "cp:CT_CoreProperties/cp:coreProperties",
+      "ClassName": "CoreProperties",
+      "Summary": "Core File Properties.",
+      "CompositeType": "OneAll",
+      "BaseClass": "OpenXmlPartRootElement",
+      "Version": "Office2007",
+      "Children": [
+        {
+          "Name": "cp:CT_Category/cp:category",
+          "PropertyName": "category",
+          "PropertyComments": "cp:category"
+        },
+        {
+          "Name": "cp:CT_ContentStatus/cp:contentStatus",
+          "PropertyName": "content_status",
+          "PropertyComments": "cp:contentStatus"
+        },
+        {
+          "Name": "cp:CT_ContentType/cp:contentType",
+          "PropertyName": "ContentType",
+          "PropertyComments": "cp:contentType"
+        },
+        {
+          "Name": "dcterms:CT_Created/dcterms:created",
+          "PropertyName": "created",
+          "PropertyComments": "dcterms:created"
+        },
+        {
+          "Name": "dc:CT_Creator/dc:creator",
+          "PropertyName": "creator",
+          "PropertyComments": "dc:creator"
+        },
+        {
+          "Name": "dc:CT_Description/dc:description",
+          "PropertyName": "description",
+          "PropertyComments": "dc:description"
+        },
+        {
+          "Name": "dc:CT_Identifier/dc:identifier",
+          "PropertyName": "identifier",
+          "PropertyComments": "dc:identifier"
+        },
+        {
+          "Name": "cp:CT_Keywords/cp:keywords",
+          "PropertyName": "keywords",
+          "PropertyComments": "cp:keywords"
+        },
+        {
+          "Name": "dc:CT_Language/dc:language",
+          "PropertyName": "language",
+          "PropertyComments": "dc:language"
+        },
+        {
+          "Name": "cp:CT_LastModifiedBy/cp:lastModifiedBy",
+          "PropertyName": "last_modified_by",
+          "PropertyComments": "cp:lastModifiedBy"
+        },
+        {
+          "Name": "cp:CT_LastPrinted/cp:lastPrinted",
+          "PropertyName": "last_printed",
+          "PropertyComments": "cp:lastPrinted"
+        },
+        {
+          "Name": "dcterms:CT_Modified/dcterms:modified",
+          "PropertyName": "modified",
+          "PropertyComments": "dcterms:modified"
+        },
+        {
+          "Name": "cp:CT_Revision/cp:revision",
+          "PropertyName": "revision",
+          "PropertyComments": "cp:revision"
+        },
+        {
+          "Name": "dc:CT_Subject/dc:subject",
+          "PropertyName": "subject",
+          "PropertyComments": "dc:subject"
+        },
+        {
+          "Name": "dc:CT_Title/dc:title",
+          "PropertyName": "title",
+          "PropertyComments": "dc:title"
+        },
+        {
+          "Name": "cp:CT_Version/cp:version",
+          "PropertyName": "version",
+          "PropertyComments": "cp:version"
+        }
+      ],
+      "Particle": {
+        "Kind": "All",
+        "Items": [
+          {
+            "Name": "cp:CT_Category/cp:category",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_ContentStatus/cp:contentStatus",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_ContentType/cp:contentType",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dcterms:CT_Created/dcterms:created",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Creator/dc:creator",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Description/dc:description",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Identifier/dc:identifier",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_Keywords/cp:keywords",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Language/dc:language",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_LastModifiedBy/cp:lastModifiedBy",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_LastPrinted/cp:lastPrinted",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dcterms:CT_Modified/dcterms:modified",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_Revision/cp:revision",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Subject/dc:subject",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "dc:CT_Title/dc:title",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          },
+          {
+            "Name": "cp:CT_Version/cp:version",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "Name": "cp:CT_Category/cp:category",
+      "ClassName": "Category",
+      "Summary": "cp:category",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_ContentStatus/cp:contentStatus",
+      "ClassName": "ContentStatus",
+      "Summary": "cp:contentStatus",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dcterms:CT_Created/dcterms:created",
+      "ClassName": "Created",
+      "Summary": "dcterms:created",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "xsi:type",
+          "PropertyName": "xsi_type",
+          "Type": "EnumValue\u003Copc_core_properties.XsiTypeValue\u003E",
+          "PropertyComments": "type"
+        }
+      ],
+      "TextValueType": "StringValue",
+      "ValueAlias": true,
+      "HasXmlnsFields": true
+    },
+    {
+      "Name": "dc:CT_Creator/dc:creator",
+      "ClassName": "Creator",
+      "Summary": "dc:creator",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue",
+      "HasXmlnsFields": true
+    },
+    {
+      "Name": "dc:CT_Description/dc:description",
+      "ClassName": "Description",
+      "Summary": "dc:description",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dc:CT_Identifier/dc:identifier",
+      "ClassName": "Identifier",
+      "Summary": "dc:identifier",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dc:CT_Language/dc:language",
+      "ClassName": "Language",
+      "Summary": "dc:language",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue",
+      "HasXmlnsFields": true
+    },
+    {
+      "Name": "cp:CT_LastModifiedBy/cp:lastModifiedBy",
+      "ClassName": "LastModifiedBy",
+      "Summary": "cp:lastModifiedBy",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_LastPrinted/cp:lastPrinted",
+      "ClassName": "LastPrinted",
+      "Summary": "cp:lastPrinted",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dcterms:CT_Modified/dcterms:modified",
+      "ClassName": "Modified",
+      "Summary": "dcterms:modified",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "xsi:type",
+          "PropertyName": "xsi_type",
+          "Type": "EnumValue\u003Copc_core_properties.XsiTypeValue\u003E",
+          "PropertyComments": "type"
+        }
+      ],
+      "TextValueType": "StringValue",
+      "ValueAlias": true,
+      "HasXmlnsFields": true
+    },
+    {
+      "Name": "cp:CT_Revision/cp:revision",
+      "ClassName": "Revision",
+      "Summary": "cp:revision",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dc:CT_Subject/dc:subject",
+      "ClassName": "Subject",
+      "Summary": "dc:subject",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "dc:CT_Title/dc:title",
+      "ClassName": "Title",
+      "Summary": "dc:title",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_Version/cp:version",
+      "ClassName": "Version",
+      "Summary": "cp:version",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_Keywords/cp:keywords",
+      "ClassName": "Keywords",
+      "Summary": "Keywords.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "xml:lang",
+          "PropertyName": "lang",
+          "Type": "StringValue",
+          "PropertyComments": "lang"
+        }
+      ],
+      "Children": [
+        {
+          "Name": "cp:CT_Keyword/cp:value",
+          "PropertyName": "value",
+          "PropertyComments": "cp:value"
+        }
+      ],
+      "Particle": {
+        "Kind": "Sequence",
+        "Items": [
+          {
+            "Name": "cp:CT_Keyword/cp:value",
+            "Occurs": [
+              {}
+            ]
+          }
+        ]
+      },
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_Keyword/cp:value",
+      "ClassName": "Keyword",
+      "Summary": "Keyword.",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "xml:lang",
+          "PropertyName": "lang",
+          "Type": "StringValue",
+          "PropertyComments": "lang"
+        }
+      ],
+      "TextValueType": "StringValue"
+    },
+    {
+      "Name": "cp:CT_ContentType/cp:contentType",
+      "ClassName": "ContentType",
+      "Summary": "cp:contentType",
+      "BaseClass": "OpenXmlLeafTextElement",
+      "IsLeafText": true,
+      "TextValueType": "StringValue"
+    }
+  ],
+  "Enums": [
+    {
+      "Type": "ST_XsiTypeValue",
+      "Name": "XsiTypeValue",
+      "Facets": [
+        {
+          "Value": "dcterms:W3CDTF",
+          "Name": "DctermsW3cdtf"
+        }
+      ],
+      "Version": "Office2007"
+    }
+  ]
+}

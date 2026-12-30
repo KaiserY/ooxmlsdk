@@ -1,0 +1,27 @@
+{
+  "Types": [
+    {
+      "Name": "xlrd2:CT_RichValueTypesInfo/xlrd2:rvTypesInfo",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "xlrd2:CT_RichStylesheet/xlrd2:richStyleSheet",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "xlrd2:CT_SupportingPropertyBagValue/xlrd2:v",
+      "AddAttributes": [
+        {
+          "QName": "xml:space",
+          "PropertyName": "Space",
+          "Type": "EnumValue<DocumentFormat.OpenXml.SpaceProcessingModeValues>",
+          "PropertyComments": "Content Contains Significant Whitespace"
+        }
+      ]
+    }
+  ]
+}

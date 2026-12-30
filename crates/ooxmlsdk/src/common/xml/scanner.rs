@@ -58,7 +58,16 @@ pub(super) struct Markup {
   pos: usize,
   name_end: usize,
   quote: Option<u8>,
-  subset: usize,
+  subset: Subset,
+}
+
+#[derive(Default)]
+enum Subset {
+  #[default]
+  Outside,
+  Inside,
+  Comment,
+  Instruction,
 }
 
 impl Markup {
@@ -104,26 +113,65 @@ impl Markup {
 
   #[inline]
   fn find_end<const DTD: bool>(&mut self, bytes: &[u8]) -> Option<usize> {
+    if let Some(quote) = self.quote.take() {
+      self.skip_quoted(bytes, quote)?;
+    }
     while self.pos < bytes.len() {
-      if let Some(quote) = self.quote {
-        let Some(len) = memchr::memchr(quote, &bytes[self.pos..]) else {
-          self.pos = bytes.len();
-          return None;
+      if DTD {
+        let suffix: Option<&[u8]> = match self.subset {
+          Subset::Comment => Some(b"-->"),
+          Subset::Instruction => Some(b"?>"),
+          _ => None,
         };
-        self.pos += len + 1;
-        self.quote = None;
-        continue;
+        if let Some(suffix) = suffix {
+          self.pos = self.through(bytes, suffix)?;
+          self.subset = Subset::Inside;
+          continue;
+        }
       }
       match bytes[self.pos] {
-        b'>' if !DTD || self.subset == 0 => return Some(self.pos),
-        quote @ (b'"' | b'\'') => self.quote = Some(quote),
-        b'[' if DTD => self.subset += 1,
-        b']' if DTD => self.subset = self.subset.saturating_sub(1),
+        b'>' if !DTD || matches!(self.subset, Subset::Outside) => return Some(self.pos),
+        quote @ (b'"' | b'\'') => {
+          self.pos += 1;
+          self.skip_quoted(bytes, quote)?;
+          continue;
+        }
+        b'[' if DTD => self.subset = Subset::Inside,
+        b']' if DTD => self.subset = Subset::Outside,
+        b'<' if DTD && bytes[self.pos..].starts_with(b"<!--") => {
+          self.pos += 4;
+          self.subset = Subset::Comment;
+          continue;
+        }
+        b'<' if DTD && bytes[self.pos..].starts_with(b"<?") => {
+          self.pos += 2;
+          self.subset = Subset::Instruction;
+          continue;
+        }
         _ => {}
       }
       self.pos += 1;
     }
     None
+  }
+
+  #[inline]
+  fn skip_quoted(&mut self, bytes: &[u8], quote: u8) -> Option<()> {
+    let Some(len) = memchr::memchr(quote, &bytes[self.pos..]) else {
+      self.pos = bytes.len();
+      self.quote = Some(quote);
+      return None;
+    };
+    self.pos += len + 1;
+    Some(())
+  }
+
+  // Only '>' can end a partial block. It is always the last byte of
+  // the delimiter, so the next search never needs to rescan old bytes.
+  fn through(&mut self, bytes: &[u8], suffix: &[u8]) -> Option<usize> {
+    let from = self.pos;
+    self.pos = bytes.len();
+    memchr::memmem::find(&bytes[from..], suffix).map(|len| from + len + suffix.len())
   }
 
   #[inline(never)]
@@ -136,7 +184,13 @@ impl Markup {
       (9, b"]]>", Kind::CData)
     } else if bytes.starts_with(b"<!DOCTYPE") {
       // Skip the declaration only. DTD-defined entities are never expanded.
-      self.pos = self.pos.max(9);
+      if self.pos == 0 {
+        let name = bytes[9..].iter().position(|&b| !is_space(b));
+        let Some(pos) = name.filter(|&i| i != 0 && !matches!(bytes[9 + i], b'[' | b'>')) else {
+          return Err(SdkError::XmlError("missing DOCTYPE name"));
+        };
+        self.pos = 9 + pos;
+      }
       return Ok(
         self
           .find_end::<true>(bytes)
@@ -145,10 +199,22 @@ impl Markup {
     } else {
       return Err(SdkError::XmlError("invalid XML declaration"));
     };
-    let from = self.pos.max(prefix);
-    self.pos = bytes.len();
-    Ok(memchr::memmem::find(&bytes[from..], suffix).map(|len| (from + len + suffix.len(), kind)))
+    self.pos = self.pos.max(prefix);
+    Ok(self.through(bytes, suffix).map(|end| (end, kind)))
   }
+}
+
+// Match a complete text-only child without changing the open-element stack.
+// An attribute, another token or a buffer boundary leaves it for next().
+#[inline]
+pub(super) fn plain_text_range(
+  bytes: &[u8],
+  open: &str,
+  close: &str,
+) -> Option<std::ops::Range<usize>> {
+  let body = bytes.strip_prefix(open.as_bytes())?;
+  let len = memchr::memchr(b'<', body)?;
+  (len != 0 && body[len..].starts_with(close.as_bytes())).then_some(open.len()..open.len() + len)
 }
 
 pub(super) struct Scanner<'a> {
@@ -166,6 +232,14 @@ impl<'a> Scanner<'a> {
 
   pub(super) fn remaining(&self) -> usize {
     self.rest.len()
+  }
+
+  #[inline]
+  pub(super) fn plain_text_child(&mut self, open: &str, close: &str) -> Option<&'a str> {
+    let range = plain_text_range(self.rest.as_bytes(), open, close)?;
+    let (element, rest) = self.rest.split_at(range.end + close.len());
+    self.rest = rest;
+    Some(&element[range])
   }
 
   #[inline]

@@ -2,6 +2,7 @@ pub(crate) mod color_math;
 mod debug;
 mod display;
 pub(crate) mod drawingml_3d;
+pub(crate) mod drawingml_color;
 mod drawingml_curve_stroke;
 pub(crate) mod drawingml_custom_geometry;
 pub(crate) mod drawingml_device_stroke;

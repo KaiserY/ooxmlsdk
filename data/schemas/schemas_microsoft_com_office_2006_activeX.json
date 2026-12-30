@@ -57,7 +57,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "ax:CT_OcxPr/ax:ocxPr",

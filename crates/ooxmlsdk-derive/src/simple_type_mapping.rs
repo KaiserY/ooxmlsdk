@@ -23,6 +23,7 @@ pub(crate) enum ValueKind {
   F32,
   F64,
   UniversalMeasure,
+  HyphenationZone,
   TwipsMeasure,
   SignedTwipsMeasure,
   HpsMeasure,
@@ -55,6 +56,7 @@ impl ValueKind {
       Self::F32 => "SingleValue",
       Self::F64 => "DoubleValue",
       Self::UniversalMeasure => "UniversalMeasureValue",
+      Self::HyphenationZone => "HyphenationZoneValue",
       Self::TwipsMeasure => "TwipsMeasureValue",
       Self::SignedTwipsMeasure => "SignedTwipsMeasureValue",
       Self::HpsMeasure => "HpsMeasureValue",
@@ -433,6 +435,7 @@ fn kind_by_type_name(name: &str) -> Option<ValueKind> {
     "HyperlinkBase" => Some(ValueKind::String),
     "HyperlinkColorEnum" => Some(ValueKind::Enum),
     "HyperlinksChanged" => Some(ValueKind::Enum),
+    "HyphenationZoneValue" => Some(ValueKind::HyphenationZone),
     "Icon" => Some(ValueKind::Base64Binary),
     "IconSetTypeValues" => Some(ValueKind::Enum),
     "IconSetValues" => Some(ValueKind::Enum),
@@ -1232,6 +1235,915 @@ fn kind_by_qname(qname: &str) -> Option<ValueKind> {
     "xvml:WidthMin" => Some(ValueKind::I64),
     "xxpim:implicitMeasureSupport" => Some(ValueKind::Enum),
     _ => None,
+  }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableHint {
+  None,
+  Row(&'static str),
+  Cell(&'static str, Option<(&'static str, &'static str)>),
+  Text,
+}
+pub(crate) fn table_hint(qname: &str, ident: &syn::Ident) -> TableHint {
+  match qname {
+    "" if ident == "XstringType" => TableHint::Text,
+    "visio:Cell" if ident == "Cell" => TableHint::Cell("V", None),
+    "x:c" if ident == "Cell" => TableHint::Cell("r", Some(("x:v", "XstringType"))),
+    "x:cell" if ident == "ExternalCell" => TableHint::Cell("r", Some(("x:v", "XstringType"))),
+    "x:row" if ident == "ExternalRow" => TableHint::Row("x:cell"),
+    "x:row" if ident == "Row" => TableHint::Row("x:c"),
+    _ => TableHint::None,
+  }
+}
+pub(crate) fn attribute_reader(qname: &str, ident: &syn::Ident) -> Option<&'static str> {
+  match (qname, ident.to_string().as_str()) {
+    ("xxl21:absoluteUrl", "AbsoluteUrlAlternateUrl")
+    | ("xxl21:relativeUrl", "RelativeUrlAlternateUrl") => Some("AbsoluteUrlAlternateUrl"),
+    ("m:begChr", "BeginChar")
+    | ("m:chr", "AccentChar")
+    | ("m:endChr", "EndChar")
+    | ("m:mathFont", "MathFont")
+    | ("m:sepChr", "SeparatorChar") => Some("AccentChar"),
+    ("xlrdwi:address", "AddressWebImageSupportingRichDataRelationship")
+    | ("xlrdwi:blip", "BlipWebImageSupportingRichDataRelationship")
+    | ("xlrdwi:moreImagesAddress", "MoreImagesAddressWebImageSupportingRichDataRelationship") => {
+      Some("AddressWebImageSupportingRichDataRelationship")
+    }
+    ("wne:acd", "AllocatedCommandKeyboardCustomization")
+    | ("wne:acdEntry", "AllocatedCommandManifestEntry") => {
+      Some("AllocatedCommandKeyboardCustomization")
+    }
+    ("a:alphaBiLevel", "AlphaBiLevel") | ("a:biLevel", "BiLevel") => Some("AlphaBiLevel"),
+    ("a:alphaMod", "AlphaModulation") | ("a:hueMod", "HueModulation") => Some("AlphaModulation"),
+    ("a14:artisticChalkSketch", "ArtisticChalkSketch")
+    | ("a14:artisticCrisscrossEtching", "ArtisticCrisscrossEtching")
+    | ("a14:artisticMosiaicBubbles", "ArtisticMosaicBubbles")
+    | ("a14:artisticPencilSketch", "ArtisticPencilSketch") => Some("ArtisticChalkSketch"),
+    ("a14:artisticGlass", "ArtisticGlass") | ("a14:artisticTexturizer", "ArtisticTexturizer") => {
+      Some("ArtisticGlass")
+    }
+    ("a14:artisticGlowDiffused", "ArtisticGlowDiffused")
+    | ("a14:artisticPaintStrokes", "ArtisticPaintStrokes") => Some("ArtisticGlowDiffused"),
+    ("a14:artisticGlowEdges", "ArtisticGlowEdges")
+    | ("a14:artisticPlasticWrap", "ArtisticPlasticWrap") => Some("ArtisticGlowEdges"),
+    ("a14:artisticPaintBrush", "ArtisticPaintBrush")
+    | ("a14:artisticWatercolorSponge", "ArtisticWatercolorSponge") => Some("ArtisticPaintBrush"),
+    ("p1912:asgn", "AsgnTaskAssignUnassignUser")
+    | ("p1912:atrbtn", "AtrbtnTaskAssignUnassignUser")
+    | ("p1912:unAsgn", "UnAsgnTaskAssignUnassignUser")
+    | ("p216:asgn", "AsgnTaskAssignUnassignUser")
+    | ("p216:atrbtn", "AtrbtnTaskAssignUnassignUser")
+    | ("p216:unAsgn", "UnAsgnTaskAssignUnassignUser")
+    | ("p228:asgn", "AsgnTaskAssignUnassignUser")
+    | ("p228:atrbtn", "AtrbtnTaskAssignUnassignUser") => Some("AtrbtnTaskAssignUnassignUser"),
+    ("t:Assign", "AssignTaskUser")
+    | ("t:Attribution", "AttributionTaskUser")
+    | ("t:Unassign", "UnassignTaskUser") => Some("AttributionTaskUser"),
+    ("c:axId", "AxisId")
+    | ("c:crossAx", "CrossingAxis")
+    | ("c:tickLblSkip", "TickLabelSkip")
+    | ("c:tickMarkSkip", "TickMarkSkip") => Some("AxisId"),
+    ("c:baseTimeUnit", "BaseTimeUnit")
+    | ("c:majorTimeUnit", "MajorTimeUnit")
+    | ("c:minorTimeUnit", "MinorTimeUnit") => Some("BaseTimeUnit"),
+    ("a:bevel", "Bevel")
+    | ("a:bevelB", "BevelBottom")
+    | ("a:bevelT", "BevelTop")
+    | ("w14:bevelB", "BevelBottom")
+    | ("w14:bevelT", "BevelTop") => Some("BevelTop"),
+    ("p:blinds", "BlindsTransition")
+    | ("p:checker", "CheckerTransition")
+    | ("p:comb", "CombTransition")
+    | ("p:randomBar", "RandomBarTransition") => Some("BlindsTransition"),
+    ("x:b", "Bold")
+    | ("x:condense", "Condense")
+    | ("x:extend", "Extend")
+    | ("x:i", "Italic")
+    | ("x:outline", "Outline")
+    | ("x:shadow", "Shadow")
+    | ("x:strike", "Strike") => Some("Bold"),
+    ("w:bookmarkEnd", "BookmarkEnd")
+    | ("w:commentRangeEnd", "CommentRangeEnd")
+    | ("w:commentRangeStart", "CommentRangeStart")
+    | ("w:moveFromRangeEnd", "MoveFromRangeEnd")
+    | ("w:moveToRangeEnd", "MoveToRangeEnd") => Some("BookmarkEnd"),
+    ("w:bar", "BarBorder")
+    | ("w:bdr", "Border")
+    | ("w:between", "BetweenBorder")
+    | ("w:bottom", "BottomBorder")
+    | ("w:end", "EndBorder")
+    | ("w:insideH", "InsideHorizontalBorder")
+    | ("w:insideV", "InsideVerticalBorder")
+    | ("w:left", "LeftBorder")
+    | ("w:right", "RightBorder")
+    | ("w:start", "StartBorder")
+    | ("w:tl2br", "TopLeftToBottomRightCellBorder")
+    | ("w:top", "TopBorder")
+    | ("w:tr2bl", "TopRightToBottomLeftCellBorder") => Some("Border"),
+    ("a:buFont", "BulletFont")
+    | ("a:cs", "ComplexScriptFont")
+    | ("a:ea", "EastAsianFont")
+    | ("a:latin", "LatinFont")
+    | ("a:sym", "SymbolFont") => Some("BulletFont"),
+    ("p:by", "ByPosition")
+    | ("p:from", "FromPosition")
+    | ("p:rCtr", "RotationCenter")
+    | ("p:to", "ToPosition") => Some("ByPosition"),
+    ("cs:categoryAxis", "CategoryAxisProperties")
+    | ("cs:seriesAxis", "SeriesAxisProperties")
+    | ("cs:valueAxis", "ValueAxisProperties") => Some("CategoryAxisProperties"),
+    ("w:cellDel", "CellDeletion")
+    | ("w:cellIns", "CellInsertion")
+    | ("w:customXmlDelRangeStart", "CustomXmlDelRangeStart")
+    | ("w:customXmlInsRangeStart", "CustomXmlInsRangeStart")
+    | ("w:customXmlMoveFromRangeStart", "CustomXmlMoveFromRangeStart")
+    | ("w:customXmlMoveToRangeStart", "CustomXmlMoveToRangeStart")
+    | ("w:del", "Deleted")
+    | ("w:ins", "Inserted")
+    | ("w:moveFrom", "MoveFrom")
+    | ("w:moveTo", "MoveTo") => Some("CellInsertion"),
+    ("w15:chartTrackingRefBased", "ChartTrackingRefBased")
+    | ("w15:collapsed", "DefaultCollapsed")
+    | ("w15:doNotAllowInsertDeleteSection", "DoNotAllowInsertDeleteSection")
+    | ("w15:webExtensionCreated", "WebExtensionCreated")
+    | ("w15:webExtensionLinked", "WebExtensionLinked") => Some("ChartTrackingRefBased"),
+    ("w14:checkedState", "CheckedState") | ("w14:uncheckedState", "UncheckedState") => {
+      Some("CheckedState")
+    }
+    ("x:bgColor", "BackgroundColor")
+    | ("x:color", "Color")
+    | ("x:fgColor", "ForegroundColor")
+    | ("x:tabColor", "TabColor") => Some("Color"),
+    ("dgm:desc", "ColorTransformDescription")
+    | ("dgm:desc", "Description")
+    | ("dgm:desc", "StyleLabelDescription")
+    | ("dgm:title", "ColorDefinitionTitle")
+    | ("dgm:title", "StyleDefinitionTitle")
+    | ("dgm:title", "Title") => Some("ColorDefinitionTitle"),
+    ("dgm:cat", "Category")
+    | ("dgm:cat", "ColorTransformCategory")
+    | ("dgm:cat", "StyleDisplayCategory") => Some("ColorTransformCategory"),
+    ("m:cSp", "ColumnSpacing")
+    | ("m:interSp", "InterSpacing")
+    | ("m:intraSp", "IntraSpacing")
+    | ("m:lMargin", "LeftMargin")
+    | ("m:postSp", "PostSpacing")
+    | ("m:preSp", "PreSpacing")
+    | ("m:rMargin", "RightMargin")
+    | ("m:wrapIndent", "WrapIndent") => Some("ColumnSpacing"),
+    ("p1912:comment", "CommentAnchor")
+    | ("p1912:undo", "TaskUndo")
+    | ("p216:comment", "CommentAnchor")
+    | ("p216:undo", "TaskUndo")
+    | ("p228:comment", "CommentAnchor")
+    | ("p228:undo", "TaskUndo") => Some("CommentAnchor"),
+    ("pc2:cmMK", "CommentV2Moniker") | ("pc2:cmRplyMk", "CommentReplyV2Moniker") => {
+      Some("CommentV2Moniker")
+    }
+    ("w14:conflictDel", "ConflictDeletion")
+    | ("w14:conflictIns", "ConflictInsertion")
+    | ("w14:customXmlConflictDelRangeStart", "CustomXmlConflictDeletionRangeStart")
+    | ("w14:customXmlConflictInsRangeStart", "CustomXmlConflictInsertionRangeStart") => {
+      Some("ConflictInsertion")
+    }
+    ("w14:checked", "Checked")
+    | ("w14:cntxtAlts", "ContextualAlternatives")
+    | ("w14:conflictMode", "ConflictMode")
+    | ("w14:discardImageEditingData", "DiscardImageEditingData") => Some("ContextualAlternatives"),
+    ("p:cover", "CoverTransition") | ("p:pull", "PullTransition") => Some("CoverTransition"),
+    ("visio:cp", "Cp") | ("visio:pp", "Pp") | ("visio:tp", "Tp") => Some("Cp"),
+    ("c:backward", "Backward")
+    | ("c:crossesAt", "CrossesAt")
+    | ("c:custUnit", "CustomDisplayUnit")
+    | ("c:forward", "Forward")
+    | ("c:h", "Height")
+    | ("c:intercept", "Intercept")
+    | ("c:logBase", "LogBase")
+    | ("c:majorUnit", "MajorUnit")
+    | ("c:max", "MaxAxisValue")
+    | ("c:min", "MinAxisValue")
+    | ("c:minorUnit", "MinorUnit")
+    | ("c:pictureStackUnit", "PictureStackUnit")
+    | ("c:splitPos", "SplitPosition")
+    | ("c:val", "ErrorBarValue")
+    | ("c:w", "Width")
+    | ("c:x", "Left")
+    | ("c:y", "Top") => Some("CrossesAt"),
+    ("w14:customXmlConflictDelRangeEnd", "CustomXmlConflictDeletionRangeEnd")
+    | ("w14:customXmlConflictInsRangeEnd", "CustomXmlConflictInsertionRangeEnd") => {
+      Some("CustomXmlConflictInsertionRangeEnd")
+    }
+    ("w:commentReference", "CommentReference")
+    | ("w:customXmlDelRangeEnd", "CustomXmlDelRangeEnd")
+    | ("w:customXmlInsRangeEnd", "CustomXmlInsRangeEnd")
+    | ("w:customXmlMoveFromRangeEnd", "CustomXmlMoveFromRangeEnd")
+    | ("w:customXmlMoveToRangeEnd", "CustomXmlMoveToRangeEnd") => Some("CustomXmlInsRangeEnd"),
+    ("p:bold", "BoldFont")
+    | ("p:boldItalic", "BoldItalicFont")
+    | ("p:custData", "CustomerData")
+    | ("p:italic", "ItalicFont")
+    | ("p:regular", "RegularFont")
+    | ("p:tags", "CustomerDataTags") => Some("CustomerData"),
+    ("p:cut", "CutTransition") | ("p:fade", "FadeTransition") => Some("CutTransition"),
+    ("cx:dataId", "DataId") | ("cx:idx", "UnsignedIntegerType") => Some("DataId"),
+    ("x:dataRef", "DataReference") | ("x:worksheetSource", "WorksheetSource") => {
+      Some("DataReference")
+    }
+    ("p14:doors", "DoorsTransition") | ("p14:window", "WindowTransition") => {
+      Some("DoorsTransition")
+    }
+    ("c14:dropZoneCategories", "DropZoneCategories")
+    | ("c14:dropZoneData", "DropZoneData")
+    | ("c14:dropZoneFilter", "DropZoneFilter")
+    | ("c14:dropZoneSeries", "DropZoneSeries")
+    | ("c14:dropZonesVisible", "DropZonesVisible")
+    | ("c14:inSketchMode", "InSketchMode")
+    | ("c14:showSketchBtn", "ShowSketchButton") => Some("DropZoneFilter"),
+    ("w:embedBold", "EmbedBoldFont")
+    | ("w:embedBoldItalic", "EmbedBoldItalicFont")
+    | ("w:embedItalic", "EmbedItalicFont")
+    | ("w:embedRegular", "EmbedRegularFont") => Some("EmbedRegularFont"),
+    ("c15:autoCat", "AutoGeneneratedCategories")
+    | ("c15:bubble3D", "Bubble3D")
+    | ("c15:invertIfNegative", "InvertIfNegativeBoolean")
+    | ("c15:showDataLabelsRange", "ShowDataLabelsRange")
+    | ("c15:showLeaderLines", "ShowLeaderLines")
+    | ("c15:xForSave", "ExceptionForSave") => Some("ExceptionForSave"),
+    ("a:chExt", "ChildExtents") | ("a:ext", "Extents") => Some("Extents"),
+    ("x:field", "Field") | ("x:fieldUsage", "FieldUsage") => Some("FieldUsage"),
+    ("oac:fillRect", "FillRectRelativeRectProps") | ("oac:srcRect", "SrcRectRelativeRectProps") => {
+      Some("FillRectRelativeRectProps")
+    }
+    ("a:fillToRect", "FillToRectangle") | ("a:tileRect", "TileRectangle") => {
+      Some("FillToRectangle")
+    }
+    ("x:charset", "FontCharSet")
+    | ("x:charset", "RunPropertyCharSet")
+    | ("x:family", "FontFamily")
+    | ("x:family", "FontFamilyNumbering") => Some("FontFamily"),
+    ("w:hps", "PhoneticGuideTextFontSize")
+    | ("w:hpsBaseText", "PhoneticGuideBaseTextSize")
+    | ("w:size", "FormFieldSize")
+    | ("w:sz", "FontSize")
+    | ("w:szCs", "FontSizeComplexScript") => Some("FontSize"),
+    ("w:endnoteReference", "EndnoteReference") | ("w:footnoteReference", "FootnoteReference") => {
+      Some("FootnoteReference")
+    }
+    ("w:endnote", "EndnoteSpecialReference") | ("w:footnote", "FootnoteSpecialReference") => {
+      Some("FootnoteSpecialReference")
+    }
+    ("a14:backgroundMark", "BackgroundMark") | ("a14:foregroundMark", "ForegroundMark") => {
+      Some("ForegroundMark")
+    }
+    ("w:guid", "DocPartId") | ("w:name", "FormFieldName") => Some("FormFieldName"),
+    ("cx:geoDataEntityQuery", "GeoDataEntityQuery")
+    | ("cx:geoDataPointToEntityQuery", "GeoDataPointToEntityQuery") => Some("GeoDataEntityQuery"),
+    ("cx:geoParentEntitiesQuery", "GeoParentEntitiesQuery")
+    | ("cx:geoParentEntity", "GeoParentEntity") => Some("GeoParentEntitiesQuery"),
+    ("p:gridSpacing", "GridSpacing") | ("p:notesSz", "NotesSize") => Some("GridSpacing"),
+    ("a:headEnd", "HeadEnd") | ("a:tailEnd", "TailEnd") => Some("HeadEnd"),
+    ("c:depthPercent", "DepthPercent")
+    | ("c:firstSliceAng", "FirstSliceAngle")
+    | ("c:gapDepth", "GapDepth")
+    | ("c:gapWidth", "GapWidth")
+    | ("c:hPercent", "HeightPercent")
+    | ("c:lblOffset", "LabelOffset")
+    | ("c:rotY", "RotateY")
+    | ("c:secondPieSize", "SecondPieSize") => Some("HeightPercent"),
+    ("w:helpText", "HelpText") | ("w:statusText", "StatusText") => Some("HelpText"),
+    ("w:hMerge", "HorizontalMerge") | ("w:vMerge", "VerticalMerge") => Some("HorizontalMerge"),
+    ("x14:cfIcon", "ConditionalFormattingIcon") | ("x14:iconFilter", "IconFilter") => {
+      Some("IconFilter")
+    }
+    ("c:explosion", "Explosion")
+    | ("c:fmtId", "FormatId")
+    | ("c:idx", "Index")
+    | ("c:order", "Order")
+    | ("c:period", "Period")
+    | ("c:ptCount", "PointCount")
+    | ("c:secondPiePt", "SecondPiePoint") => Some("Index"),
+    ("p:inkTgt", "InkTarget") | ("p:subSp", "SubShape") => Some("InkTarget"),
+    ("c16:bubble3D", "Bubble3DBoolean")
+    | ("c16:invertIfNegative", "InvertIfNegativeBoolean")
+    | ("c16:showExpandCollapseFieldButtons", "BooleanFalse") => Some("InvertIfNegativeBoolean"),
+    ("mso14:item", "ItemBackstageItem") | ("mso14:radioButton", "RadioButtonBackstageItem") => {
+      Some("ItemBackstageItem")
+    }
+    ("m:defJc", "DefaultJustification") | ("m:jc", "Justification") => Some("Justification"),
+    ("w:active", "Active")
+    | ("w:adjustLineHeightInTable", "AdjustLineHeightInTable")
+    | ("w:adjustRightInd", "AdjustRightIndent")
+    | ("w:alignBordersAndEdges", "AlignBorderAndEdges")
+    | ("w:alignTablesRowByRow", "AlignTablesRowByRow")
+    | ("w:allowPNG", "AllowPng")
+    | ("w:allowSpaceOfSameStyleInTable", "AllowSpaceOfSameStyleInTable")
+    | ("w:alwaysMergeEmptyNamespace", "AlwaysMergeEmptyNamespace")
+    | ("w:alwaysShowPlaceholderText", "AlwaysShowPlaceholderText")
+    | ("w:applyBreakingRules", "ApplyBreakingRules")
+    | ("w:autoFormatOverride", "AutoFormatOverride")
+    | ("w:autoHyphenation", "AutoHyphenation")
+    | ("w:autoRedefine", "AutoRedefine")
+    | ("w:autoSpaceDE", "AutoSpaceDe")
+    | ("w:autoSpaceDN", "AutoSpaceDn")
+    | ("w:autoSpaceLikeWord95", "AutoSpaceLikeWord95")
+    | ("w:autofitToFirstFixedWidthCell", "AutofitToFirstFixedWidthCell")
+    | ("w:b", "Bold")
+    | ("w:bCs", "BoldComplexScript")
+    | ("w:balanceSingleByteDoubleByteWidth", "BalanceSingleByteDoubleByteWidth")
+    | ("w:bidi", "BiDi")
+    | ("w:bidiVisual", "BiDiVisual")
+    | ("w:blockQuote", "BlockQuote")
+    | ("w:bodyDiv", "BodyDiv")
+    | ("w:bookFoldPrinting", "BookFoldPrinting")
+    | ("w:bookFoldRevPrinting", "BookFoldReversePrinting")
+    | ("w:bordersDoNotSurroundFooter", "BordersDoNotSurroundFooter")
+    | ("w:bordersDoNotSurroundHeader", "BordersDoNotSurroundHeader")
+    | ("w:cachedColBalance", "CachedColumnBalance")
+    | ("w:calcOnExit", "CalculateOnExit")
+    | ("w:cantSplit", "CantSplit")
+    | ("w:caps", "Caps")
+    | ("w:checked", "Checked")
+    | ("w:contextualSpacing", "ContextualSpacing")
+    | ("w:convMailMergeEsc", "ConvertMailMergeEscape")
+    | ("w:cs", "ComplexScript")
+    | ("w:default", "DefaultCheckBoxFormFieldState")
+    | ("w:dirty", "Dirty")
+    | ("w:displayBackgroundShape", "DisplayBackgroundShape")
+    | ("w:displayHangulFixedWidth", "DisplayHangulFixedWidth")
+    | ("w:doNotAutoCompressPictures", "DoNotAutoCompressPictures")
+    | ("w:doNotAutofitConstrainedTables", "DoNotAutofitConstrainedTables")
+    | ("w:doNotBreakConstrainedForcedTable", "DoNotBreakConstrainedForcedTable")
+    | ("w:doNotBreakWrappedTables", "DoNotBreakWrappedTables")
+    | ("w:doNotDemarcateInvalidXml", "DoNotDemarcateInvalidXml")
+    | ("w:doNotDisplayPageBoundaries", "DoNotDisplayPageBoundaries")
+    | ("w:doNotEmbedSmartTags", "DoNotEmbedSmartTags")
+    | ("w:doNotExpandShiftReturn", "DoNotExpandShiftReturn")
+    | ("w:doNotHyphenateCaps", "DoNotHyphenateCaps")
+    | ("w:doNotIncludeSubdocsInStats", "DoNotIncludeSubdocsInStats")
+    | ("w:doNotLeaveBackslashAlone", "DoNotLeaveBackslashAlone")
+    | ("w:doNotOrganizeInFolder", "DoNotOrganizeInFolder")
+    | ("w:doNotRelyOnCSS", "DoNotRelyOnCss")
+    | ("w:doNotSaveAsSingleFile", "DoNotSaveAsSingleFile")
+    | ("w:doNotShadeFormData", "DoNotShadeFormData")
+    | ("w:doNotSnapToGridInCell", "DoNotSnapToGridInCell")
+    | ("w:doNotSuppressBlankLines", "DoNotSuppressBlankLines")
+    | ("w:doNotSuppressIndentation", "DoNotSuppressIndentation")
+    | ("w:doNotSuppressParagraphBorders", "DoNotSuppressParagraphBorders")
+    | ("w:doNotTrackFormatting", "DoNotTrackFormatting")
+    | ("w:doNotTrackMoves", "DoNotTrackMoves")
+    | ("w:doNotUseEastAsianBreakRules", "DoNotUseEastAsianBreakRules")
+    | ("w:doNotUseHTMLParagraphAutoSpacing", "DoNotUseHtmlParagraphAutoSpacing")
+    | ("w:doNotUseIndentAsNumberingTabStop", "DoNotUseIndentAsNumberingTabStop")
+    | ("w:doNotUseLongFileNames", "DoNotUseLongFileNames")
+    | ("w:doNotUseMarginsForDrawingGridOrigin", "DoNotUseMarginsForDrawingGridOrigin")
+    | ("w:doNotValidateAgainstSchema", "DoNotValidateAgainstSchema")
+    | ("w:doNotVertAlignCellWithSp", "DoNotVerticallyAlignCellWithShape")
+    | ("w:doNotVertAlignInTxbx", "DoNotVerticallyAlignInTextBox")
+    | ("w:doNotWrapTextWithPunct", "DoNotWrapTextWithPunctuation")
+    | ("w:docPartUnique", "DocPartUnique")
+    | ("w:dstrike", "DoubleStrike")
+    | ("w:dynamicAddress", "DynamicAddress")
+    | ("w:embedSystemFonts", "EmbedSystemFonts")
+    | ("w:embedTrueTypeFonts", "EmbedTrueTypeFonts")
+    | ("w:emboss", "Emboss")
+    | ("w:enabled", "Enabled")
+    | ("w:evenAndOddHeaders", "EvenAndOddHeaders")
+    | ("w:fHdr", "FirstRowHeader")
+    | ("w:flatBorders", "FlatBorders")
+    | ("w:footnoteLayoutLikeWW8", "FootnoteLayoutLikeWord8")
+    | ("w:forgetLastTabAlignment", "ForgetLastTabAlignment")
+    | ("w:formProt", "FormProtection")
+    | ("w:formsDesign", "FormsDesign")
+    | ("w:growAutofit", "GrowAutofit")
+    | ("w:gutterAtTop", "GutterAtTop")
+    | ("w:hidden", "Hidden")
+    | ("w:hideGrammaticalErrors", "HideGrammaticalErrors")
+    | ("w:hideMark", "HideMark")
+    | ("w:hideSpellingErrors", "HideSpellingErrors")
+    | ("w:i", "Italic")
+    | ("w:iCs", "ItalicComplexScript")
+    | ("w:ignoreMixedContent", "IgnoreMixedContent")
+    | ("w:imprint", "Imprint")
+    | ("w:isLgl", "IsLegalNumberingStyle")
+    | ("w:keepLines", "KeepLines")
+    | ("w:keepNext", "KeepNext")
+    | ("w:kinsoku", "Kinsoku")
+    | ("w:layoutRawTableWidth", "LayoutRawTableWidth")
+    | ("w:layoutTableRowsApart", "LayoutTableRowsApart")
+    | ("w:lineWrapLikeWord6", "LineWrapLikeWord6")
+    | ("w:linkStyles", "LinkStyles")
+    | ("w:linkToQuery", "LinkToQuery")
+    | ("w:linkedToFile", "LinkedToFile")
+    | ("w:locked", "Locked")
+    | ("w:mailAsAttachment", "MailAsAttachment")
+    | ("w:matchSrc", "MatchSource")
+    | ("w:mirrorIndents", "MirrorIndents")
+    | ("w:mirrorMargins", "MirrorMargins")
+    | ("w:mwSmallCaps", "MacWordSmallCaps")
+    | ("w:noBorder", "NoBorder")
+    | ("w:noColumnBalance", "NoColumnBalance")
+    | ("w:noEndnote", "NoEndnote")
+    | ("w:noExtraLineSpacing", "NoExtraLineSpacing")
+    | ("w:noLeading", "NoLeading")
+    | ("w:noProof", "NoProof")
+    | ("w:noPunctuationKerning", "NoPunctuationKerning")
+    | ("w:noResizeAllowed", "NoResizeAllowed")
+    | ("w:noSpaceRaiseLower", "NoSpaceRaiseLower")
+    | ("w:noTabHangInd", "NoTabHangIndent")
+    | ("w:noWrap", "NoWrap")
+    | ("w:notTrueType", "NotTrueType")
+    | ("w:oMath", "OfficeMath")
+    | ("w:optimizeForBrowser", "OptimizeForBrowser")
+    | ("w:outline", "Outline")
+    | ("w:overflowPunct", "OverflowPunctuation")
+    | ("w:pageBreakBefore", "PageBreakBefore")
+    | ("w:personal", "Personal")
+    | ("w:personalCompose", "PersonalCompose")
+    | ("w:personalReply", "PersonalReply")
+    | ("w:printBodyTextBeforeHeader", "PrintBodyTextBeforeHeader")
+    | ("w:printColBlack", "PrintColorBlackWhite")
+    | ("w:printFormsData", "PrintFormsData")
+    | ("w:printFractionalCharacterWidth", "PrintFractionalCharacterWidth")
+    | ("w:printPostScriptOverText", "PrintPostScriptOverText")
+    | ("w:printTwoOnOne", "PrintTwoOnOne")
+    | ("w:qFormat", "PrimaryStyle")
+    | ("w:relyOnVML", "RelyOnVml")
+    | ("w:removeDateAndTime", "RemoveDateAndTime")
+    | ("w:removePersonalInformation", "RemovePersonalInformation")
+    | ("w:rtl", "RightToLeftText")
+    | ("w:rtlGutter", "GutterOnRight")
+    | ("w:saveFormsData", "SaveFormsData")
+    | ("w:saveInvalidXml", "SaveInvalidXml")
+    | ("w:savePreviewPicture", "SavePreviewPicture")
+    | ("w:saveSubsetFonts", "SaveSubsetFonts")
+    | ("w:saveXmlDataOnly", "SaveXmlDataOnly")
+    | ("w:selectFldWithFirstOrLastChar", "SelectFieldWithFirstOrLastChar")
+    | ("w:semiHidden", "SemiHidden")
+    | ("w:shadow", "Shadow")
+    | ("w:shapeLayoutLikeWW8", "ShapeLayoutLikeWord8")
+    | ("w:showBreaksInFrames", "ShowBreaksInFrames")
+    | ("w:showEnvelope", "ShowEnvelope")
+    | ("w:showXMLTags", "ShowXmlTags")
+    | ("w:showingPlcHdr", "ShowingPlaceholder")
+    | ("w:sizeAuto", "AutomaticallySizeFormField")
+    | ("w:smallCaps", "SmallCaps")
+    | ("w:snapToGrid", "SnapToGrid")
+    | ("w:spaceForUL", "SpaceForUnderline")
+    | ("w:spacingInWholePoints", "SpacingInWholePoints")
+    | ("w:specVanish", "SpecVanish")
+    | ("w:splitPgBreakAndParaMark", "SplitPageBreakAndParagraphMark")
+    | ("w:strictFirstAndLastChars", "StrictFirstAndLastChars")
+    | ("w:strike", "Strike")
+    | ("w:styleLockQFSet", "StyleLockStylesPart")
+    | ("w:styleLockTheme", "StyleLockThemesPart")
+    | ("w:subFontBySize", "SubFontBySize")
+    | ("w:suppressAutoHyphens", "SuppressAutoHyphens")
+    | ("w:suppressBottomSpacing", "SuppressBottomSpacing")
+    | ("w:suppressLineNumbers", "SuppressLineNumbers")
+    | ("w:suppressOverlap", "SuppressOverlap")
+    | ("w:suppressSpBfAfterPgBrk", "SuppressSpacingBeforeAfterPageBreak")
+    | ("w:suppressSpacingAtTopOfPage", "SuppressSpacingAtTopOfPage")
+    | ("w:suppressTopSpacing", "SuppressTopSpacing")
+    | ("w:suppressTopSpacingWP", "SuppressTopSpacingWordPerfect")
+    | ("w:swapBordersFacingPages", "SwapBordersFacingPages")
+    | ("w:tblHeader", "TableHeader")
+    | ("w:tcFitText", "TableCellFitText")
+    | ("w:temporary", "TemporarySdt")
+    | ("w:titlePg", "TitlePage")
+    | ("w:topLinePunct", "TopLinePunctuation")
+    | ("w:trackRevisions", "TrackRevisions")
+    | ("w:truncateFontHeightsLikeWP6", "TruncateFontHeightsLikeWordPerfect")
+    | ("w:uiCompat97To2003", "UiCompatibleWith97To2003")
+    | ("w:ulTrailSpace", "UnderlineTrailingSpaces")
+    | ("w:underlineTabInNumList", "UnderlineTabInNumberingList")
+    | ("w:unhideWhenUsed", "UnhideWhenUsed")
+    | ("w:updateFields", "UpdateFieldsOnOpen")
+    | ("w:useAltKinsokuLineBreakRules", "UseAltKinsokuLineBreakRules")
+    | ("w:useAnsiKerningPairs", "UseAnsiKerningPairs")
+    | ("w:useFELayout", "UseFarEastLayout")
+    | ("w:useNormalStyleForList", "UseNormalStyleForList")
+    | ("w:usePrinterMetrics", "UsePrinterMetrics")
+    | ("w:useSingleBorderforContiguousCells", "UseSingleBorderForContiguousCells")
+    | ("w:useWord2002TableStyleRules", "UseWord2002TableStyleRules")
+    | ("w:useWord97LineBreakRules", "UseWord97LineBreakRules")
+    | ("w:useXSLTWhenSaving", "UseXsltWhenSaving")
+    | ("w:vanish", "Vanish")
+    | ("w:viewMergedData", "ViewMergedData")
+    | ("w:webHidden", "WebHidden")
+    | ("w:widowControl", "WidowControl")
+    | ("w:wordWrap", "WordWrap")
+    | ("w:wpJustification", "WordPerfectJustification")
+    | ("w:wpSpaceWidth", "WordPerfectSpaceWidth")
+    | ("w:wrapTrailSpaces", "WrapTrailSpaces") => Some("KeepNext"),
+    ("w:colDelim", "ColumnDelimiter")
+    | ("w:column", "ColumnIndex")
+    | ("w:kern", "Kern")
+    | ("w:marH", "MarginHeight")
+    | ("w:marW", "MarginWidth") => Some("Kern"),
+    ("w:lang", "Languages") | ("w:themeFontLang", "ThemeFontLanguages") => Some("Languages"),
+    ("w:marBottom", "BottomMarginDiv")
+    | ("w:marLeft", "LeftMarginDiv")
+    | ("w:marRight", "RightMarginDiv")
+    | ("w:marTop", "TopMarginDiv") => Some("LeftMarginDiv"),
+    ("c:hMode", "HeightMode")
+    | ("c:wMode", "WidthMode")
+    | ("c:xMode", "LeftMode")
+    | ("c:yMode", "TopMode") => Some("LeftMode"),
+    ("o:bottom", "BottomStroke")
+    | ("o:column", "ColumnStroke")
+    | ("o:left", "LeftStroke")
+    | ("o:right", "RightStroke")
+    | ("o:top", "TopStroke") => Some("LeftStroke"),
+    ("m:intLim", "IntegralLimitLocation")
+    | ("m:limLoc", "LimitLocation")
+    | ("m:naryLim", "NaryLimitLocation") => Some("LimitLocation"),
+    ("m:aln", "Alignment")
+    | ("m:alnScr", "AlignScripts")
+    | ("m:degHide", "HideDegree")
+    | ("m:diff", "Differential")
+    | ("m:dispDef", "DisplayDefaults")
+    | ("m:grow", "GrowOperators")
+    | ("m:hideBot", "HideBottom")
+    | ("m:hideLeft", "HideLeft")
+    | ("m:hideRight", "HideRight")
+    | ("m:hideTop", "HideTop")
+    | ("m:lit", "Literal")
+    | ("m:maxDist", "MaxDistribution")
+    | ("m:noBreak", "NoBreak")
+    | ("m:nor", "NormalText")
+    | ("m:objDist", "ObjectDistribution")
+    | ("m:opEmu", "OperatorEmulator")
+    | ("m:plcHide", "HidePlaceholder")
+    | ("m:show", "ShowPhantom")
+    | ("m:smallFrac", "SmallFraction")
+    | ("m:strikeBLTR", "StrikeBottomLeftToTopRight")
+    | ("m:strikeH", "StrikeHorizontal")
+    | ("m:strikeTLBR", "StrikeTopLeftToBottomRight")
+    | ("m:strikeV", "StrikeVertical")
+    | ("m:subHide", "HideSubArgument")
+    | ("m:supHide", "HideSuperArgument")
+    | ("m:transp", "Transparent")
+    | ("m:wrapRight", "WrapRight")
+    | ("m:zeroAsc", "ZeroAscent")
+    | ("m:zeroDesc", "ZeroDescent")
+    | ("m:zeroWid", "ZeroWidth") => Some("Literal"),
+    ("wne:macro", "MacroKeyboardCustomization") | ("wne:wll", "WllMacroKeyboardCustomization") => {
+      Some("MacroKeyboardCustomization")
+    }
+    ("c:majorTickMark", "MajorTickMark") | ("c:minorTickMark", "MinorTickMark") => {
+      Some("MajorTickMark")
+    }
+    ("w:bookFoldPrintingSheets", "BookFoldPrintingSheets")
+    | ("w:hpsRaise", "PhoneticGuideRaise")
+    | ("w:maxLength", "MaxLength") => Some("MaxLength"),
+    ("dgm:chMax", "MaxNumberOfChildren") | ("dgm:chPref", "PreferredNumberOfChildren") => {
+      Some("MaxNumberOfChildren")
+    }
+    ("x:mpMap", "MemberPropertiesMap") | ("x:x", "MemberPropertyIndex") => {
+      Some("MemberPropertyIndex")
+    }
+    ("x:dimension", "SheetDimension") | ("x:mergeCell", "MergeCell") | ("x:oleSize", "OleSize") => {
+      Some("MergeCell")
+    }
+    ("am3d:illuminance", "IlluminancePositiveRatio")
+    | ("am3d:intensity", "IntensityPositiveRatio")
+    | ("am3d:meterPerModelUnit", "MeterPerModelUnitPositiveRatio")
+    | ("am3d:sz", "SzPositiveRatio") => Some("MeterPerModelUnitPositiveRatio"),
+    ("w:moveFromRangeStart", "MoveFromRangeStart") | ("w:moveToRangeStart", "MoveToRangeStart") => {
+      Some("MoveFromRangeStart")
+    }
+    ("w:noLineBreaksAfter", "NoLineBreaksAfterKinsoku")
+    | ("w:noLineBreaksBefore", "NoLineBreaksBeforeKinsoku") => Some("NoLineBreaksAfterKinsoku"),
+    ("a:norm", "Normal") | ("a:up", "UpVector") => Some("Normal"),
+    ("cx:number", "NumberColorPosition") | ("cx:percent", "PercentageColorPosition") => {
+      Some("NumberColorPosition")
+    }
+    ("w:consecutiveHyphenLimit", "ConsecutiveHyphenLimit") | ("w:numStart", "NumberingStart") => {
+      Some("NumberingStart")
+    }
+    ("a:chOff", "ChildOffset") | ("a:off", "Offset") => Some("Offset"),
+    ("dgm:bulletEnabled", "BulletEnabled") | ("dgm:orgChart", "OrganizationChart") => {
+      Some("OrganizationChart")
+    }
+    ("p:origin", "Origin") | ("p:pos", "Position") => Some("Origin"),
+    ("w:abstractNumId", "AbstractNumId")
+    | ("w:activeRecord", "ActiveRecord")
+    | ("w:checkErrors", "CheckErrors")
+    | ("w:default", "DefaultDropDownListItemIndex")
+    | ("w:displayHorizontalDrawingGridEvery", "DisplayHorizontalDrawingGrid")
+    | ("w:displayVerticalDrawingGridEvery", "DisplayVerticalDrawingGrid")
+    | ("w:gridAfter", "GridAfter")
+    | ("w:gridBefore", "GridBefore")
+    | ("w:gridSpan", "GridSpan")
+    | ("w:id", "SdtId")
+    | ("w:ilvl", "NumberingLevelReference")
+    | ("w:lvlPicBulletId", "LevelPictureBulletId")
+    | ("w:lvlRestart", "LevelRestart")
+    | ("w:numId", "NumberingId")
+    | ("w:numIdMacAtCleanup", "NumberingIdMacAtCleanup")
+    | ("w:outlineLvl", "OutlineLevel")
+    | ("w:pixelsPerInch", "PixelsPerInch")
+    | ("w:result", "DropDownListSelection")
+    | ("w:spacing", "Spacing")
+    | ("w:start", "StartNumberingValue")
+    | ("w:startOverride", "StartOverrideNumberingValue")
+    | ("w:summaryLength", "SummaryLength")
+    | ("w:tblStyleColBandSize", "TableStyleColumnBandSize")
+    | ("w:tblStyleRowBandSize", "TableStyleRowBandSize")
+    | ("w:tmGutter", "TextMakerGutter")
+    | ("w:uiPriority", "UiPriority") => Some("OutlineLevel"),
+    ("x:deletedField", "DeletedField")
+    | ("x:functionGroup", "FunctionGroup")
+    | ("x:member", "Member")
+    | ("x:pageItem", "PageItem") => Some("PageItem"),
+    ("w:addressFieldName", "AddressFieldName")
+    | ("w:alias", "SdtAlias")
+    | ("w:aliases", "Aliases")
+    | ("w:altName", "AltName")
+    | ("w:attachedSchema", "AttachedSchema")
+    | ("w:basedOn", "BasedOn")
+    | ("w:clickAndTypeStyle", "ClickAndTypeStyle")
+    | ("w:connectString", "ConnectString")
+    | ("w:dateFormat", "DateFormat")
+    | ("w:decimalSymbol", "DecimalSymbol")
+    | ("w:default", "DefaultTextBoxFormFieldString")
+    | ("w:defaultTableStyle", "DefaultTableStyle")
+    | ("w:description", "Description")
+    | ("w:divId", "DivId")
+    | ("w:docPart", "DocPartReference")
+    | ("w:docPartCategory", "DocPartCategory")
+    | ("w:docPartGallery", "DocPartGallery")
+    | ("w:encoding", "WebPageEncoding")
+    | ("w:entryMacro", "EntryMacro")
+    | ("w:exitMacro", "ExitMacro")
+    | ("w:format", "Format")
+    | ("w:lid", "LanguageId")
+    | ("w:link", "LinkedStyle")
+    | ("w:listEntry", "ListEntryFormField")
+    | ("w:listSeparator", "ListSeparator")
+    | ("w:mailSubject", "MailSubject")
+    | ("w:mappedName", "MappedName")
+    | ("w:name", "AbstractNumDefinitionName")
+    | ("w:name", "FrameName")
+    | ("w:name", "Name")
+    | ("w:name", "StyleName")
+    | ("w:next", "NextParagraphStyle")
+    | ("w:numStyleLink", "NumberingStyleLink")
+    | ("w:pStyle", "ParagraphStyleId")
+    | ("w:pStyle", "ParagraphStyleIdInLevel")
+    | ("w:placeholder", "CustomXmlPlaceholder")
+    | ("w:query", "Query")
+    | ("w:rStyle", "RunStyle")
+    | ("w:style", "StyleId")
+    | ("w:styleLink", "StyleLink")
+    | ("w:sz", "FrameSize")
+    | ("w:table", "DataSourceTableName")
+    | ("w:tag", "Tag")
+    | ("w:tblCaption", "TableCaption")
+    | ("w:tblDescription", "TableDescription")
+    | ("w:tblStyle", "TableStyle")
+    | ("w:udl", "UdlConnectionString") => Some("ParagraphStyleId"),
+    ("c:holeSize", "HoleSize")
+    | ("c:perspective", "Perspective")
+    | ("c:size", "Size")
+    | ("c:style", "Style")
+    | ("c:thickness", "Thickness") => Some("Perspective"),
+    ("x14:cacheField", "CacheField") | ("x14:pivotHierarchy", "PivotHierarchy") => {
+      Some("PivotHierarchy")
+    }
+    ("x15:pivotTableReference", "PivotTableReference")
+    | ("x15:timelineCacheRef", "TimelineCacheReference")
+    | ("x15:timelineRef", "TimelineReference") => Some("PivotTableReference"),
+    ("p14:nullEvt", "NullEventRecord")
+    | ("p14:pauseEvt", "PauseEventRecord")
+    | ("p14:playEvt", "PlayEventRecord")
+    | ("p14:resumeEvt", "ResumeEventRecord")
+    | ("p14:stopEvt", "StopEventRecord") => Some("PlayEventRecord"),
+    ("am3d:lookAt", "LookAtPoint3D") | ("am3d:pos", "PosPoint3D") => Some("PosPoint3D"),
+    ("a:pos", "Position")
+    | ("a:pt", "Point")
+    | ("m:pos", "Position")
+    | ("m:vertJc", "VerticalJustification") => Some("Position"),
+    ("am3d:postTrans", "PostTransVector3D")
+    | ("am3d:preTrans", "PreTransVector3D")
+    | ("am3d:up", "UpVector3D") => Some("PreTransVector3D"),
+    ("visio:PublishedPage", "PublishedPage") | ("visio:RefreshableData", "RefreshableData") => {
+      Some("PublishedPage")
+    }
+    ("p:push", "PushTransition") | ("p:wipe", "WipeTransition") => Some("PushTransition"),
+    ("p:restoredLeft", "RestoredLeft") | ("p:restoredTop", "RestoredTop") => Some("RestoredLeft"),
+    ("xr:xrrTrim", "RevExTrimmed") | ("xr:xrrUspt", "RevExUnsupported") => Some("RevExUnsupported"),
+    ("c:overlap", "Overlap") | ("c:rotX", "RotateX") => Some("RotateX"),
+    ("x:colHierarchyUsage", "ColumnHierarchyUsage")
+    | ("x:rowHierarchyUsage", "RowHierarchyUsage") => Some("RowHierarchyUsage"),
+    ("xne:col", "ColumnSortMapItem") | ("xne:row", "RowSortMapItem") => Some("RowSortMapItem"),
+    ("m:cGp", "ColumnGap") | ("m:rSp", "RowSpacing") => Some("RowSpacing"),
+    ("m:argSz", "ArgumentSize")
+    | ("m:cGpRule", "ColumnGapRule")
+    | ("m:count", "MatrixColumnCount")
+    | ("m:rSpRule", "RowSpacingRule") => Some("RowSpacingRule"),
+    ("w:nsid", "Nsid")
+    | ("w:rsid", "Rsid")
+    | ("w:rsidRoot", "RsidRoot")
+    | ("w:tmpl", "TemplateCode") => Some("RsidRoot"),
+    ("x:filter", "Filter") | ("x:name", "FontName") | ("x:rFont", "RunFont") => Some("RunFont"),
+    ("a:blue", "Blue")
+    | ("a:blueMod", "BlueModulation")
+    | ("a:blueOff", "BlueOffset")
+    | ("a:green", "Green")
+    | ("a:greenMod", "GreenModulation")
+    | ("a:greenOff", "GreenOffset")
+    | ("a:lum", "Luminance")
+    | ("a:lumMod", "LuminanceModulation")
+    | ("a:lumOff", "LuminanceOffset")
+    | ("a:red", "Red")
+    | ("a:redMod", "RedModulation")
+    | ("a:redOff", "RedOffset")
+    | ("a:sat", "Saturation")
+    | ("a:satMod", "SaturationModulation")
+    | ("a:satOff", "SaturationOffset") => Some("Saturation"),
+    ("a:sx", "ScaleX") | ("a:sy", "ScaleY") => Some("ScaleX"),
+    ("x15:bounds", "BoundsTimelineRange") | ("x15:selection", "SelectionTimelineRange") => {
+      Some("SelectionTimelineRange")
+    }
+    ("x14:axisColor", "BarAxisColor")
+    | ("x14:borderColor", "BorderColor")
+    | ("x14:color", "Color")
+    | ("x14:colorAxis", "AxisColor")
+    | ("x14:colorFirst", "FirstMarkerColor")
+    | ("x14:colorHigh", "HighMarkerColor")
+    | ("x14:colorLast", "LastMarkerColor")
+    | ("x14:colorLow", "LowMarkerColor")
+    | ("x14:colorMarkers", "MarkersColor")
+    | ("x14:colorNegative", "NegativeColor")
+    | ("x14:colorSeries", "SeriesColor")
+    | ("x14:fillColor", "FillColor")
+    | ("x14:negativeBorderColor", "NegativeBorderColor")
+    | ("x14:negativeFillColor", "NegativeFillColor") => Some("SeriesColor"),
+    ("oac:cxnSpMk", "ConnectorMoniker")
+    | ("oac:graphicFrameMk", "GraphicFrameMoniker")
+    | ("oac:grpSpMk", "GroupShapeMoniker")
+    | ("oac:inkMk", "InkMoniker")
+    | ("oac:picMk", "PictureMoniker")
+    | ("oac:spMk", "ShapeMoniker") => Some("ShapeMoniker"),
+    ("c:applyToEnd", "ApplyToEnd")
+    | ("c:applyToFront", "ApplyToFront")
+    | ("c:applyToSides", "ApplyToSides")
+    | ("c:auto", "AutoLabeled")
+    | ("c:autoTitleDeleted", "AutoTitleDeleted")
+    | ("c:autoUpdate", "AutoUpdate")
+    | ("c:bubble3D", "Bubble3D")
+    | ("c:chartObject", "ChartObject")
+    | ("c:data", "Data")
+    | ("c:date1904", "Date1904")
+    | ("c:delete", "Delete")
+    | ("c:dispEq", "DisplayEquation")
+    | ("c:dispRSqr", "DisplayRSquaredValue")
+    | ("c:formatting", "Formatting")
+    | ("c:invertIfNegative", "InvertIfNegative")
+    | ("c:marker", "ShowMarker")
+    | ("c:noEndCap", "NoEndCap")
+    | ("c:noMultiLvlLbl", "NoMultiLevelLabels")
+    | ("c:overlay", "Overlay")
+    | ("c:plotVisOnly", "PlotVisibleOnly")
+    | ("c:rAngAx", "RightAngleAxes")
+    | ("c:roundedCorners", "RoundedCorners")
+    | ("c:selection", "Selection")
+    | ("c:showBubbleSize", "ShowBubbleSize")
+    | ("c:showCatName", "ShowCategoryName")
+    | ("c:showDLblsOverMax", "ShowDataLabelsOverMaximum")
+    | ("c:showHorzBorder", "ShowHorizontalBorder")
+    | ("c:showKeys", "ShowKeys")
+    | ("c:showLeaderLines", "ShowLeaderLines")
+    | ("c:showLegendKey", "ShowLegendKey")
+    | ("c:showNegBubbles", "ShowNegativeBubbles")
+    | ("c:showOutline", "ShowOutlineBorder")
+    | ("c:showPercent", "ShowPercent")
+    | ("c:showSerName", "ShowSeriesName")
+    | ("c:showVal", "ShowValue")
+    | ("c:showVertBorder", "ShowVerticalBorder")
+    | ("c:smooth", "Smooth")
+    | ("c:userInterface", "UserInterface")
+    | ("c:varyColors", "VaryColors")
+    | ("c:wireframe", "Wireframe") => Some("ShowLegendKey"),
+    ("x14:slicer", "SlicerRef") | ("x14:slicerCache", "SlicerCache") => Some("SlicerRef"),
+    ("p:charRg", "CharRange") | ("p:pRg", "ParagraphIndexRange") | ("p:sldRg", "SlideRange") => {
+      Some("SlideRange")
+    }
+    ("p:snd", "Sound") | ("p:sndTgt", "SoundTarget") => Some("Sound"),
+    ("msink:destinationLink", "DestinationLink") | ("msink:sourceLink", "SourceLink") => {
+      Some("SourceLink")
+    }
+    ("oac:endCxn", "EndCxnConnection") | ("oac:stCxn", "StCxnConnection") => {
+      Some("StCxnConnection")
+    }
+    ("a:endCxn", "EndConnection") | ("a:stCxn", "StartConnection") => Some("StartConnection"),
+    ("wp:lineTo", "LineTo") | ("wp:start", "StartPoint") => Some("StartPoint"),
+    ("a:end", "EndTime") | ("a:st", "StartTime") => Some("StartTime"),
+    ("w:attachedTemplate", "AttachedTemplate")
+    | ("w:dataSource", "DataSourceReference")
+    | ("w:headerSource", "HeaderSource")
+    | ("w:movie", "MovieReference")
+    | ("w:printerSettings", "PrinterSettingsReference")
+    | ("w:recipientData", "RecipientDataReference")
+    | ("w:sourceFileName", "SourceFileReference")
+    | ("w:src", "SourceReference")
+    | ("w:subDoc", "SubDocumentReference") => Some("SubDocumentReference"),
+    ("xlpcalc:subtotal", "SubtotalPivotItemSubtotal")
+    | ("xlpcalc:subtotalLineItem", "SubtotalLineItemPivotItemSubtotal") => {
+      Some("SubtotalPivotItemSubtotal")
+    }
+    ("p14:conveyor", "ConveyorTransition")
+    | ("p14:ferris", "FerrisTransition")
+    | ("p14:flip", "FlipTransition")
+    | ("p14:gallery", "GalleryTransition")
+    | ("p14:switch", "SwitchTransition") => Some("SwitchTransition"),
+    ("am3d:sx", "SxRatio") | ("am3d:sy", "SyRatio") | ("am3d:sz", "SzRatio") => Some("SxRatio"),
+    ("w:bottom", "BottomMargin")
+    | ("w:end", "EndMargin")
+    | ("w:left", "LeftMargin")
+    | ("w:left", "TableCellLeftMargin")
+    | ("w:right", "RightMargin")
+    | ("w:right", "TableCellRightMargin")
+    | ("w:start", "StartMargin")
+    | ("w:tblCellSpacing", "TableCellSpacing")
+    | ("w:tblInd", "TableIndentation")
+    | ("w:tblW", "TableWidth")
+    | ("w:tcW", "TableCellWidth")
+    | ("w:top", "TopMargin")
+    | ("w:wAfter", "WidthAfterTableRow")
+    | ("w:wBefore", "WidthBeforeTableRow") => Some("TableCellWidth"),
+    ("x:externalReference", "ExternalReference")
+    | ("x:legacyDrawing", "LegacyDrawing")
+    | ("x:legacyDrawingHF", "LegacyDrawingHeaderFooter")
+    | ("x:picture", "Picture")
+    | ("x:tablePart", "TablePart") => Some("TablePart"),
+    ("p1912:pcntCmplt", "TaskProgressEventInfo")
+    | ("p1912:pri", "TaskPriorityRecord")
+    | ("p216:pcntCmplt", "TaskProgressEventInfo")
+    | ("p216:pri", "TaskPriorityRecord") => Some("TaskProgressEventInfo"),
+    ("t:Comment", "CommentAnchor") | ("t:Undo", "TaskUndo") => Some("TaskUndo"),
+    ("w:hyphenationLines", "TextMakerHyphenationLines")
+    | ("w:tmCommentsColor", "TextMakerCommentsColor")
+    | ("w:tmCommentsPlace", "TextMakerCommentsPlace")
+    | ("w:tmCommentsWidth", "TextMakerCommentsWidth")
+    | ("w:tmFmtPref", "TextMakerFormatPreference")
+    | ("w:tmLastPosFrameIdx", "TextMakerLastPositionFrameIndex")
+    | ("w:tmLastPosIdx", "TextMakerLastPositionIndex")
+    | ("w:tmLastPosPage", "TextMakerLastPositionPage")
+    | ("w:tmLastPosPgfIdx", "TextMakerLastPositionParagraphIndex")
+    | ("w:tmLastPosSelect", "TextMakerLastPositionSelection")
+    | ("w:tmPrefOne", "TextMakerPreferenceOne")
+    | ("w:tmPrefTwo", "TextMakerPreferenceTwo")
+    | ("w:tmReviewColorDel", "TextMakerReviewDeletionColor")
+    | ("w:tmReviewColorFmt", "TextMakerReviewFormatColor")
+    | ("w:tmReviewColorIns", "TextMakerReviewInsertionColor")
+    | ("w:tmReviewColorLn", "TextMakerReviewLineColor")
+    | ("w:tmReviewEnabled", "TextMakerReviewEnabled")
+    | ("w:tmReviewMarkDel", "TextMakerReviewDeletionMark")
+    | ("w:tmReviewMarkFmt", "TextMakerReviewFormatMark")
+    | ("w:tmReviewMarkIns", "TextMakerReviewInsertionMark")
+    | ("w:tmReviewMarkLn", "TextMakerReviewLineMark")
+    | ("w:tmReviewPrint", "TextMakerReviewPrint")
+    | ("w:tmReviewShow", "TextMakerReviewShow")
+    | ("w:tmReviewToolTip", "TextMakerReviewToolTip")
+    | ("w:tmRevisionNum", "TextMakerRevisionNumber") => Some("TextMakerPreferenceOne"),
+    ("p:strVal", "StringVariantValue") | ("p:tmAbs", "TimeAbsolute") => Some("TimeAbsolute"),
+    ("a:alpha", "Alpha")
+    | ("a:shade", "Shade")
+    | ("a:tint", "Tint")
+    | ("w14:alpha", "Alpha")
+    | ("w14:defaultImageDpi", "DefaultImageDpi")
+    | ("w14:hueMod", "HueModulation")
+    | ("w14:lum", "Luminance")
+    | ("w14:lumMod", "LuminanceModulation")
+    | ("w14:lumOff", "LuminanceOffset")
+    | ("w14:sat", "Saturation")
+    | ("w14:satMod", "SaturationModulation")
+    | ("w14:satOff", "SaturationOffset")
+    | ("w14:shade", "Shade")
+    | ("w14:tint", "Tint") => Some("Tint"),
+    ("c16:uniqueID", "UniqueId") | ("c16:uniqueId", "UniqueIdChartUniqueId") => {
+      Some("UniqueIdChartUniqueId")
+    }
+    ("p14:pan", "PanTransition") | ("p14:vortex", "VortexTransition") => Some("VortexTransition"),
+    ("a:snd", "HyperlinkSound") | ("a:wavAudioFile", "WaveAudioFile") => Some("WaveAudioFile"),
+    ("w:defaultTabStop", "DefaultTabStop")
+    | ("w:drawingGridHorizontalOrigin", "DrawingGridHorizontalOrigin")
+    | ("w:drawingGridHorizontalSpacing", "DrawingGridHorizontalSpacing")
+    | ("w:drawingGridVerticalOrigin", "DrawingGridVerticalOrigin")
+    | ("w:drawingGridVerticalSpacing", "DrawingGridVerticalSpacing")
+    | ("w:w", "Width") => Some("Width"),
+    ("xfpb:DXFComplement", "DxfComplement") | ("xfpb:xfComplement", "XfComplement") => {
+      Some("XfComplement")
+    }
+    _ => None,
+  }
+}
+pub(crate) fn text_child_xmlns(qname: &str) -> &'static [&'static str] {
+  match qname {
+    "x12ac:list" => &["x12ac"],
+    _ => &[],
   }
 }
 pub(crate) fn resolve(type_name: Option<&str>, qname: &str, list: bool) -> Option<ValueShape> {

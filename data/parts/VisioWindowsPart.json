@@ -1,0 +1,12 @@
+{
+  "Root": "visio:Windows_Type",
+  "Name": "VisioWindowsPart",
+  "Base": "OpenXmlPart",
+  "ContentType": "application/vnd.ms-visio.windows\u002Bxml",
+  "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/windows",
+  "Target": "windows",
+  "RootElement": "Windows",
+  "Paths": {
+    "General": "."
+  }
+}

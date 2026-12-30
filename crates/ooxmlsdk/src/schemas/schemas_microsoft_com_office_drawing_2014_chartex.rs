@@ -449,18 +449,12 @@ pub struct NumericDimension {
   /// type
   #[sdk(attr(qname = ":type"))]
   pub r#type: NumericDimensionType,
-  #[sdk(
-        choice(
-            sequence(
-                variant = Sequence,
-                child(qname = "cx:f"),
-                child(qname = "cx:nf"),
-                child(qname = "cx:lvl")
-            ),
-            child(variant = NumericLevel, boxed, qname = "cx:lvl")
-        )
-    )]
-  pub numeric_dimension_choice: Option<NumericDimensionChoice>,
+  /// Optional formula source for the cached levels.
+  #[sdk(sequence(qname = "cx:f"))]
+  pub source: Option<std::boxed::Box<FormulaSource>>,
+  /// Defines the NumericLevel Class.
+  #[sdk(child(qname = "cx:lvl"))]
+  pub numeric_level: Vec<NumericLevel>,
 }
 /// Defines the StringDimension Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -469,18 +463,12 @@ pub struct StringDimension {
   /// type
   #[sdk(attr(qname = ":type"))]
   pub r#type: StringDimensionType,
-  #[sdk(
-        choice(
-            sequence(
-                variant = Sequence,
-                child(qname = "cx:f"),
-                child(qname = "cx:nf"),
-                child(qname = "cx:lvl")
-            ),
-            child(variant = StringLevel, qname = "cx:lvl")
-        )
-    )]
-  pub string_dimension_choice: Option<StringDimensionChoice>,
+  /// Optional formula source for the cached levels.
+  #[sdk(sequence(qname = "cx:f"))]
+  pub source: Option<std::boxed::Box<FormulaSource>>,
+  /// Defines the StringLevel Class.
+  #[sdk(child(qname = "cx:lvl"))]
+  pub string_level: Vec<StringLevel>,
 }
 /// Defines the ExtensionList Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -2005,42 +1993,13 @@ pub enum MaxColorSolidColorFillPropertiesChoice {
   PresetColor(crate::schemas::a::PresetColor),
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-pub struct NumericDimensionChoiceSequence {
+pub struct FormulaSource {
   /// Defines the Formula Class.
   #[sdk(child(qname = "cx:f"))]
-  pub formula: std::boxed::Box<Formula>,
+  pub formula: Formula,
   /// Defines the NfFormula Class.
   #[sdk(child(qname = "cx:nf"))]
   pub nf_formula: Option<NfFormula>,
-  /// Defines the NumericLevel Class.
-  #[sdk(child(qname = "cx:lvl"))]
-  pub numeric_level: Vec<NumericLevel>,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum NumericDimensionChoice {
-  /// Sequence of cx:f, cx:nf, cx:lvl
-  Sequence(std::boxed::Box<NumericDimensionChoiceSequence>),
-  /// Defines the NumericLevel Class.
-  NumericLevel(std::boxed::Box<NumericLevel>),
-}
-#[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-pub struct StringDimensionChoiceSequence {
-  /// Defines the Formula Class.
-  #[sdk(child(qname = "cx:f"))]
-  pub formula: std::boxed::Box<Formula>,
-  /// Defines the NfFormula Class.
-  #[sdk(child(qname = "cx:nf"))]
-  pub nf_formula: Option<NfFormula>,
-  /// Defines the StringLevel Class.
-  #[sdk(child(qname = "cx:lvl"))]
-  pub string_level: Vec<StringLevel>,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub enum StringDimensionChoice {
-  /// Sequence of cx:f, cx:nf, cx:lvl
-  Sequence(std::boxed::Box<StringDimensionChoiceSequence>),
-  /// Defines the StringLevel Class.
-  StringLevel(StringLevel),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum DataChoice {
@@ -2053,7 +2012,7 @@ pub enum DataChoice {
 pub struct TextDataChoiceSequence {
   /// Defines the Formula Class.
   #[sdk(child(qname = "cx:f"))]
-  pub formula: std::boxed::Box<Formula>,
+  pub formula: Formula,
   /// Defines the VXsdstring Class.
   #[sdk(text_child(qname = "cx:v"))]
   pub v_xsdstring: Option<VXsdstring>,

@@ -26,6 +26,9 @@ pub(crate) fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::T
 
     let xml_value = rename.unwrap_or_else(|| variant_ident.to_string());
     let xml_bytes_lit = LitByteStr::new(xml_value.as_bytes(), Span::call_site());
+    let alias_bytes = aliases
+      .iter()
+      .map(|alias| LitByteStr::new(alias.as_bytes(), Span::call_site()));
 
     as_xml_bytes_arms.push(quote! {
       #(#cfg_attrs)*
@@ -33,16 +36,8 @@ pub(crate) fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::T
     });
     from_bytes_arms.push(quote! {
       #(#cfg_attrs)*
-      #xml_bytes_lit => Some(Self::#variant_ident),
+      #xml_bytes_lit #( | #alias_bytes )* => Some(Self::#variant_ident),
     });
-
-    for alias in aliases {
-      let alias_bytes_lit = LitByteStr::new(alias.as_bytes(), Span::call_site());
-      from_bytes_arms.push(quote! {
-        #(#cfg_attrs)*
-        #alias_bytes_lit => Some(Self::#variant_ident),
-      });
-    }
   }
 
   let ty_name = ident.to_string();
@@ -69,18 +64,16 @@ pub(crate) fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::T
     impl ::std::str::FromStr for #ident {
       type Err = crate::common::SdkError;
 
+      #[inline]
       fn from_str(s: &str) -> Result<Self, Self::Err> {
         <Self as crate::sdk::SdkEnum>::from_xml_bytes(s.as_bytes())
       }
     }
 
     impl ::std::fmt::Display for #ident {
+      #[inline]
       fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        let value = match std::str::from_utf8(<Self as crate::sdk::SdkEnum>::as_xml_bytes(self)) {
-          Ok(value) => value,
-          Err(_) => return Err(::std::fmt::Error),
-        };
-        f.write_str(value)
+        crate::sdk::fmt_sdk_enum(<Self as crate::sdk::SdkEnum>::as_xml_bytes(self), f)
       }
     }
   })

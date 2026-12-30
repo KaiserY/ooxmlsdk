@@ -1,4 +1,3 @@
-pub(crate) mod color;
 pub(crate) mod fill;
 pub(crate) mod graphical_object_frame_context;
 pub(crate) mod line;

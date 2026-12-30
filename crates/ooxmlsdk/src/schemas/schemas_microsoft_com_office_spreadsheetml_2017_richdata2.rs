@@ -155,6 +155,7 @@ pub struct ArrayData {
 #[sdk(no_prefix_only, xml_header, qname = "xlrd2:richStyleSheet")]
 pub struct RichStylesheet {
   pub xmlns: Vec<crate::common::XmlNamespace>,
+  pub mc_ignorable: Option<Vec<crate::common::XmlNamespace>>,
   /// Defines the Dxfs Class.
   #[sdk(child(qname = "xlrd2:dxfs"))]
   pub dxfs: Option<Dxfs>,
@@ -360,11 +361,19 @@ pub struct SupportingPropertyBag {
   #[sdk(attr(qname = ":s"))]
   pub s: crate::simple_type::UInt32Value,
   /// Defines the SupportingPropertyBagValue Class.
-  #[sdk(text_child(qname = "xlrd2:v"))]
+  #[sdk(child(qname = "xlrd2:v"))]
   pub supporting_property_bag_value: Vec<SupportingPropertyBagValue>,
 }
 /// Defines the SupportingPropertyBagValue Class.
-pub type SupportingPropertyBagValue = crate::simple_type::StringValue;
+#[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
+#[sdk(no_prefix_only, qname = "xlrd2:v")]
+pub struct SupportingPropertyBagValue {
+  /// Content Contains Significant Whitespace
+  #[sdk(attr(qname = "xml:space"))]
+  pub space: Option<crate::schemas::xml::SpaceProcessingModeValues>,
+  #[sdk(text)]
+  pub xml_content: Option<crate::simple_type::StringValue>,
+}
 /// Defines the SupportingPropertyBagStructure Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "xlrd2:s")]

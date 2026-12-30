@@ -1,0 +1,21 @@
+{
+  "Types": [
+    {
+      "Name": "x:CT_Macrosheet/xne:macrosheet",
+      "Mce": {
+        "Ignorable": true
+      },
+      "ExtraXmlns": [
+        "x"
+      ],
+      "AddAttributes": [
+        {
+          "QName": "xr6:uid",
+          "PropertyName": "Xr6Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 6 Unique Identifier"
+        }
+      ]
+    }
+  ]
+}

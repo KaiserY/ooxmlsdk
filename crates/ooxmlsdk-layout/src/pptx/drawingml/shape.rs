@@ -10,6 +10,7 @@ use super::table::TableProperties;
 use super::text_body::TextBody;
 use super::text_list_style::TextListStyle;
 use super::theme::ThemeFormatScheme;
+use crate::common::drawingml_color::{Color, SchemeColor};
 use crate::docx::ImageCrop;
 use crate::pptx::slide::{
   BinaryResource, ChartResource, DiagramColorResource, DiagramDataResource, DiagramLayoutResource,
@@ -204,13 +205,13 @@ pub(crate) struct ShapeStyleRefs {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ShapeStyleReference {
   pub(crate) index: u32,
-  pub(crate) placeholder_color: Option<super::color::Color>,
+  pub(crate) placeholder_color: Option<Color>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FontStyleReference {
   pub(crate) index: a::FontCollectionIndexValues,
-  pub(crate) placeholder_color: Option<super::color::Color>,
+  pub(crate) placeholder_color: Option<Color>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -578,37 +579,30 @@ impl Shape {
     self.shape_style_refs = Some(ShapeStyleRefs {
       line_reference: ShapeStyleReference {
         index: line.index,
-        placeholder_color: line
-          .line_reference_choice
-          .as_ref()
-          .and_then(super::color::Color::from_line_reference_choice),
+        placeholder_color: line.line_reference_choice.as_ref().map(Color::from),
       },
       fill_reference: ShapeStyleReference {
         index: fill.index,
-        placeholder_color: fill
-          .fill_reference_choice
-          .as_ref()
-          .and_then(super::color::Color::from_fill_reference_choice),
+        placeholder_color: fill.fill_reference_choice.as_ref().map(Color::from),
       },
       effect_reference: ShapeStyleReference {
         index: effect.index,
-        placeholder_color: effect
-          .effect_reference_choice
-          .as_ref()
-          .and_then(super::color::Color::from_effect_reference_choice),
+        placeholder_color: effect.effect_reference_choice.as_ref().map(Color::from),
       },
       font_reference: FontStyleReference {
         index: font.index,
-        placeholder_color: font
-          .font_reference_choice
-          .as_ref()
-          .and_then(super::color::Color::from_font_reference_choice)
-          .or_else(|| {
-            Some(super::color::Color::Scheme(super::color::SchemeColor {
-              value: a::SchemeColorValues::Text1,
-              transformations: Vec::new(),
-            }))
-          }),
+        placeholder_color: Some(
+          font
+            .font_reference_choice
+            .as_ref()
+            .map(Color::from)
+            .unwrap_or_else(|| {
+              Color::Scheme(SchemeColor {
+                value: a::SchemeColorValues::Text1,
+                transformations: Vec::new(),
+              })
+            }),
+        ),
       },
     });
   }
@@ -805,7 +799,6 @@ fn merge_effect_properties(
 
 #[cfg(test)]
 mod tests {
-  use super::super::color::{Color, SchemeColor};
   use super::*;
   use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
   use ooxmlsdk::sdk::SdkType;

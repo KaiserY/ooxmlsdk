@@ -1,0 +1,144 @@
+{
+  "Enums": [
+    {
+      "Name": "TextAnchoringTypeValues",
+      "AddFacets": [
+        {
+          "Name": "Justified",
+          "Value": "just"
+        },
+        {
+          "Name": "Distributed",
+          "Value": "dist"
+        }
+      ]
+    }
+  ],
+  "Xmlns": [
+    "a:CT_Blip/a:blip",
+    "a:CT_BlipExtensionList/a:extLst",
+    "a:CT_TextBodyProperties/a:bodyPr",
+    "a:CT_ConnectorLockingExtensionList/a:extLst",
+    "a:CT_EffectList/a:effectLst",
+    "a:CT_StyleMatrixReference/a:effectRef",
+    "a:CT_OfficeArtExtensionList/a:extLst",
+    "a:CT_StyleMatrixReference/a:fillRef",
+    "a:CT_RelativeRect/a:fillRect",
+    "a:CT_FontReference/a:fontRef",
+    "a:CT_GraphicalObject/a:graphic",
+    "a:CT_GraphicalObjectFrameLocking/a:graphicFrameLocks",
+    "a:CT_GvmlGroupShapeExtensionList/a:extLst",
+    "a:CT_HyperlinkExtensionList/a:extLst",
+    "a:CT_Hyperlink/a:hlinkClick",
+    "a:CT_LinePropertiesExtensionList/a:extLst",
+    "a:CT_StyleMatrixReference/a:lnRef",
+    "a:CT_TextListStyle/a:lstStyle",
+    "a:CT_NoFillProperties/a:noFill",
+    "a:CT_NonVisualDrawingPropsExtensionList/a:extLst",
+    "a:CT_NonVisualGroupDrawingShapePropsExtensionList/a:extLst",
+    "a:CT_NonVisualPicturePropertiesExtensionList/a:extLst",
+    "a:CT_OfficeStyleSheetExtensionList/a:extLst",
+    "a:CT_LineProperties/a:ln",
+    "a:CT_TextParagraph/a:p",
+    "a:CT_PictureLocking/a:picLocks",
+    "a:CT_PresetGeometry2D/a:prstGeom",
+    "a:CT_SRgbColor/a:srgbClr",
+    "a:CT_Scene3D/a:scene3d",
+    "a:CT_Shape3D/a:sp3d",
+    "a:CT_ShapeLocking/a:spLocks",
+    "a:CT_ShapePropertiesExtensionList/a:extLst",
+    "a:CT_SolidColorFillProperties/a:solidFill",
+    "a:CT_RelativeRect/a:srcRect",
+    "a:CT_StretchInfoProperties/a:stretch",
+    "a:CT_Transform2D/a:xfrm",
+    "a:CT_TransformEffect/a:xfrm",
+    "a:CT_GroupTransform2D/a:xfrm"
+  ],
+  "Types": [
+    {
+      "Name": "a:CT_DuotoneEffect/a:duotone",
+      "AddAttributes": [
+        {
+          "QName": "xfr1",
+          "PropertyName": "Xfr1",
+          "Type": "StringValue",
+          "PropertyComments": "xfr1"
+        },
+        {
+          "QName": "xfr2",
+          "PropertyName": "Xfr2",
+          "Type": "StringValue",
+          "PropertyComments": "xfr2"
+        }
+      ]
+    },
+    {
+      "Name": "a:CT_SRgbColor/a:srgbClr",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "a:CT_OfficeStyleSheet/a:theme",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "a:CT_TableStyle/",
+      "Attributes": [
+        {
+          "QName": ":styleId",
+          "Required": false
+        },
+        {
+          "QName": ":styleName",
+          "Required": false
+        }
+      ]
+    },
+    {
+      "Name": "a:CT_GraphicalObjectData/a:graphicData",
+      "Binding": {
+        "Choice": {
+          "Contains": "a:graphic",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            },
+            {
+              "Name": "cx:CT_RelId/cx:chart",
+              "QName": "cx:chart",
+              "PropertyName": "ExtendedChartReference"
+            },
+            {
+              "Name": "am3d:CT_Model3D/am3d:model3d",
+              "QName": "am3d:model3d"
+            }
+          ],
+          "Any": [
+            "wp:wsp"
+          ]
+        }
+      }
+    },
+    {
+      "Name": "a:CT_TextParagraph/a:p",
+      "Binding": {
+        "Choice": {
+          "Contains": "a:r",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "AlternateContentChoices": [
+    "a:CT_TableStyleList/a:tblStyleLst"
+  ]
+}

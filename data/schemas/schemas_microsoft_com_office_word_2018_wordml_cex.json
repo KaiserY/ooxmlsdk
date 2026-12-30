@@ -36,6 +36,9 @@
             "InitialVersion": "Office2021"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -131,7 +134,8 @@
             "InitialVersion": "Office2021"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "w16cur:CT_ExtensionList/w16cex:extLst",

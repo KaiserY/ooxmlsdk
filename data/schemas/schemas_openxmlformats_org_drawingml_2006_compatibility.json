@@ -30,7 +30,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     }
   ]
 }

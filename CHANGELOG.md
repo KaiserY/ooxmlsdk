@@ -6,6 +6,10 @@
 
 ### Unreleased
 
+- Apply Word run properties in document order. Resolve theme picture fills
+  through the theme part and render supported color layers of Word symbols.
+- Preserve cached ChartEx levels without a formula and improve PowerPoint
+  color transforms.
 - Use `emfsdk` and `emfsdk-render` 0.5 for Office pictures. Pass RGB and
   RGBA pixels directly to layout and PDF export. Improve hairlines, indexed
   colors, bitmap placement and transparency in EMF and WMF pictures.
@@ -28,6 +32,11 @@
 
 ## ooxmlsdk-visio
 
+### Unreleased
+
+- Support the 0.19 core schema. Skip triggers when assigning row and tab indices.
+- Keep nested shapes in place when editing text or replacing an image.
+
 ### 0.1.0
 
 - Create and edit Visio drawings with the package and XML types in
@@ -40,14 +49,52 @@
 
 ## ooxmlsdk
 
-### Unreleased
+### 0.19.0
 
+- Keep namespace bindings when selecting compatibility branches and preserve
+  SmartArt layout extensions. Accept hyperlinks to bookmarks in the same part.
+- Preserve repeated Word run properties, content control metadata, Excel
+  revision IDs and whitespace in rich data. Read cached cell values directly
+  from complete text elements in both slice and stream readers.
+- Resolve escaped namespace URIs when reading aliased attributes and escape
+  namespace declarations when writing XML.
+- Reuse package root writers for standalone XML to reduce downstream
+  compilation work. Reuse the XML buffer when saving a package and
+  reduce cell allocations when loading spreadsheets.
+- Preserve the position of nested Visio shapes relative to cells, text and
+  sections. Read and write ShapeSheet triggers and their `RefBy` entries.
 - Preserve the text of `SolutionXML` in a Visio cell. Release 0.18.0 wrote the
   element without it.
+- Expose Visio windows, validation and solution indexes as typed parts. Access
+  each application-defined solution through its original bytes.
+- Generate Rust directly from `data/`. The developer CLI can sync a local
+  Open XML SDK checkout with the XSDs and compatibility rules, check for
+  drift and inspect derive expansions.
 
 #### Breaking changes
 
-- Visio `SolutionXml` adds `xml_content`. Update complete struct literals.
+- `w::Run` stores `RunChoice::RunProperties` in `run_choice`. Put one at the
+  start when creating a formatted run. Also handle `RunChoice::SymEx`.
+  `HyphenationZone.val` uses `HyphenationZoneValue`.
+- ChartEx dimensions expose an optional `FormulaSource` and a vector of
+  levels. Doughnut hole size and its value are optional. Backstage groups
+  use an ordered vector.
+- For hand-written `SdkType` derives, declare text and named children inside
+  `choice(...)`. The old `choice_accepts_text` and standalone `choice(qname = ...)`
+  hints are removed. Ambiguous child names across choice fields now fail
+  during expansion.
+- Visio `DataColumn.lang_id` preserves language tags as strings. Repeated
+  cells in typed rows use vectors and `MasterShortcut.icon` is optional.
+- Some generated fields change boxing, including spreadsheet formulas
+  and extension lists, Word shading, frame properties and reflections.
+  `SupportingPropertyBagValue` now carries `xml:space` and text.
+- Visio `Shape` adds `shapes_position`. Use `None` for the usual trailing
+  `Shapes` element. `Windows`, `Validation` and `Solutions` add `space`.
+  `SolutionXml` adds `xml_content`.
+- Visio `Window.id` is optional and `Window.parent_window` uses `Option<i64>`
+  to preserve `-1` and the full range of unsigned 32-bit IDs.
+- Include `Trigger` in exhaustive matches on sheet, section and row choices,
+  and the new Visio parts in matches on package part enums.
 
 ### 0.18.0
 

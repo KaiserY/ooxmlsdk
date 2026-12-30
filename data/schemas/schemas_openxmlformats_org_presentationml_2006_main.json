@@ -1,5 +1,8 @@
 {
   "TargetNamespace": "http://schemas.openxmlformats.org/presentationml/2006/main",
+  "AlternateContentChoices": [
+    "p:CT_ControlList/p:controls"
+  ],
   "Types": [
     {
       "Name": "p:CT_Empty/p:sldAll",
@@ -681,6 +684,19 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "a:effectLst",
+          "AddChildren": [
+            {
+              "Name": "a:CT_EffectList/a:effectLst",
+              "QName": "a:effectsLst",
+              "PropertyName": "PandocEffectsList",
+              "PropertyComments": "Pandoc compatibility form of effectLst."
+            }
+          ]
+        }
       }
     },
     {
@@ -995,7 +1011,7 @@
         {
           "QName": ":serverZoom",
           "PropertyName": "ServerZoom",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "serverZoom"
         },
         {
@@ -1252,6 +1268,11 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
       }
     },
     {
@@ -1341,6 +1362,11 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
       }
     },
     {
@@ -1447,6 +1473,27 @@
               {
                 "Max": 1
               }
+            ]
+          }
+        ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:clrMapOvr",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
             ]
           }
         ]
@@ -1599,6 +1646,27 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:clrMapOvr",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
+            ]
+          }
+        ]
       }
     },
     {
@@ -1716,6 +1784,27 @@
               {
                 "Max": 1
               }
+            ]
+          }
+        ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:sldLayoutIdLst",
+            "Children": [
+              "p:transition"
+            ]
+          },
+          {
+            "After": "p:transition",
+            "Children": [
+              "p:timing"
             ]
           }
         ]
@@ -1859,6 +1948,11 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
       }
     },
     {
@@ -1936,6 +2030,11 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
       }
     },
     {
@@ -2171,6 +2270,11 @@
             ]
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true,
+        "PreserveAttributes": true,
+        "PreserveElements": true
       }
     },
     {
@@ -2254,7 +2358,10 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "p14"
+      ]
     },
     {
       "Name": "a:CT_EmbeddedWAVAudioFile/p:snd",
@@ -2390,7 +2497,7 @@
         {
           "QName": ":val",
           "PropertyName": "Val",
-          "Type": "Int32Value",
+          "Type": "PositiveDrawingmlPercentageValue",
           "PropertyComments": "Value",
           "Validators": [
             {
@@ -3172,7 +3279,7 @@
         {
           "QName": ":rAng",
           "PropertyName": "RelativeAngle",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "rAng"
         },
         {
@@ -3289,19 +3396,19 @@
         {
           "QName": ":by",
           "PropertyName": "By",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "by"
         },
         {
           "QName": ":from",
           "PropertyName": "From",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "from"
         },
         {
           "QName": ":to",
           "PropertyName": "To",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "to"
         },
         {
@@ -3661,13 +3768,13 @@
         {
           "QName": ":spd",
           "PropertyName": "Speed",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "spd"
         },
         {
           "QName": ":accel",
           "PropertyName": "Acceleration",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "accel",
           "Validators": [
             {
@@ -3691,7 +3798,7 @@
         {
           "QName": ":decel",
           "PropertyName": "Deceleration",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "decel",
           "Validators": [
             {
@@ -3968,7 +4075,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_TLTimeConditionList/p:prevCondLst",
@@ -4476,7 +4584,7 @@
         {
           "QName": ":r",
           "PropertyName": "Red",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Red",
           "Validators": [
             {
@@ -4503,7 +4611,7 @@
         {
           "QName": ":g",
           "PropertyName": "Green",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Green",
           "Validators": [
             {
@@ -4530,7 +4638,7 @@
         {
           "QName": ":b",
           "PropertyName": "Blue",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Blue",
           "Validators": [
             {
@@ -4566,7 +4674,7 @@
         {
           "QName": ":h",
           "PropertyName": "Hue",
-          "Type": "Int32Value",
+          "Type": "DrawingmlAngleValue",
           "PropertyComments": "Hue",
           "Validators": [
             {
@@ -4577,7 +4685,7 @@
         {
           "QName": ":s",
           "PropertyName": "Saturation",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Saturation",
           "Validators": [
             {
@@ -4604,7 +4712,7 @@
         {
           "QName": ":l",
           "PropertyName": "Lightness",
-          "Type": "Int32Value",
+          "Type": "FixedPercentageValue",
           "PropertyComments": "Lightness",
           "Validators": [
             {
@@ -4958,7 +5066,7 @@
         {
           "QName": ":vol",
           "PropertyName": "Volume",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Volume",
           "Validators": [
             {
@@ -5814,7 +5922,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_CustomerData/p:custData",
@@ -8689,7 +8798,7 @@
         {
           "QName": ":sz",
           "PropertyName": "Size",
-          "Type": "Int32Value",
+          "Type": "PositiveFixedPercentageValue",
           "PropertyComments": "Normal View Dimension Size",
           "Validators": [
             {
@@ -8893,7 +9002,8 @@
           "Type": "BooleanValue",
           "PropertyComments": "Collapsed"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_OutlineViewSlideList/p:sldLst",
@@ -8946,7 +9056,7 @@
         {
           "QName": ":pos",
           "PropertyName": "Position",
-          "Type": "Int32Value",
+          "Type": "Coordinate32Value",
           "PropertyComments": "Guide Position"
         }
       ]
@@ -9628,7 +9738,12 @@
             "Name": "p:CT_PictureNonVisual/p:nvPicPr"
           },
           {
-            "Name": "a:CT_BlipFillProperties/p:blipFill"
+            "Name": "a:CT_BlipFillProperties/p:blipFill",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "a:CT_ShapeProperties/p:spPr"
@@ -9647,6 +9762,16 @@
               {
                 "Max": 1
               }
+            ]
+          }
+        ]
+      },
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "p:nvPicPr",
+            "Children": [
+              "p:blipFill"
             ]
           }
         ]
@@ -10109,7 +10234,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_SlideTiming/p:timing",
@@ -10330,6 +10456,17 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "p:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -10417,6 +10554,17 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "p:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {
@@ -10812,7 +10960,8 @@
             ]
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "p:CT_GraphicalObjectFrame/p:graphicFrame",
@@ -11946,7 +12095,7 @@
         {
           "QName": ":x",
           "PropertyName": "X",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "X coordinate",
           "Validators": [
             {
@@ -11957,7 +12106,7 @@
         {
           "QName": ":y",
           "PropertyName": "Y",
-          "Type": "Int32Value",
+          "Type": "DrawingmlPercentageValue",
           "PropertyComments": "Y coordinate",
           "Validators": [
             {
@@ -13366,6 +13515,14 @@
       "ClassName": "SlideLayoutExtensionList",
       "Summary": "Defines the SlideLayoutExtensionList Class.",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": ":mod",
+          "PropertyName": "Modify",
+          "Type": "BooleanValue",
+          "PropertyComments": "Modify"
+        }
+      ],
       "Children": [
         {
           "Name": "p:CT_SlideLayoutExtension/p:ext"
@@ -13475,6 +13632,14 @@
       "ClassName": "SlideMasterExtensionList",
       "Summary": "Defines the SlideMasterExtensionList Class.",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": ":mod",
+          "PropertyName": "Modify",
+          "Type": "BooleanValue",
+          "PropertyComments": "Modify"
+        }
+      ],
       "Children": [
         {
           "Name": "p:CT_SlideMasterExtension/p:ext"

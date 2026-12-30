@@ -1431,6 +1431,26 @@ fn parse_bare_twips_decimal_bytes(
   parse_decimal_scaled_to_i64_bytes(value, 1, allow_negative, None)
 }
 
+// Word truncates fractional bare twips in pgMar. A value with a unit
+// still goes through the normal universal-measure parser.
+pub(crate) fn page_margin_twips(value: &[u8]) -> &[u8] {
+  let Some(dot) = value.iter().position(|&c| c == b'.') else {
+    return value;
+  };
+  let integer = &value[..dot];
+  let digits = integer.strip_prefix(b"-").unwrap_or(integer);
+  let fraction = &value[dot + 1..];
+  if !digits.is_empty()
+    && !fraction.is_empty()
+    && digits.iter().all(u8::is_ascii_digit)
+    && fraction.iter().all(u8::is_ascii_digit)
+  {
+    integer
+  } else {
+    value
+  }
+}
+
 #[inline]
 fn parse_bare_drawingml_percentage_decimal_bytes(
   value: &[u8],

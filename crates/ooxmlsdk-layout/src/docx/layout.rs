@@ -97316,9 +97316,9 @@ mod tests {
           let mut transform = DrawingMlGroupTransform::identity();
           transform.legacy_locked_canvas = true;
           let shape = drawingml_generic_shape_shape(
-            &properties,
+            (&properties).into(),
             None,
-            Some(&text_shape),
+            Some(text_shape.text_body.as_ref().into()),
             None,
             crate::docx::ImagePlacement::Inline,
             transform,
@@ -98346,7 +98346,7 @@ mod tests {
     .unwrap();
     let mut resolved = shape.clone();
     resolved.geometry = crate::docx::drawingml_path_geometry_from_properties(
-      &crate::docx::DrawingMlShapeProperties::Generic(properties),
+      &crate::docx::DrawingMlShapeProperties::from(&properties),
       shape.width_pt,
       shape.height_pt,
     )
@@ -99799,7 +99799,7 @@ mod tests {
           ..Default::default()
         });
         frame.geometry = crate::docx::drawingml_path_geometry_from_properties(
-          &crate::docx::DrawingMlShapeProperties::Generic(properties.clone()),
+          &crate::docx::DrawingMlShapeProperties::from(&properties),
           frame.width_pt,
           frame.height_pt,
         )
@@ -99938,7 +99938,7 @@ mod tests {
       shape.width_pt = 120.0;
       shape.height_pt = 80.0;
       shape.geometry = crate::docx::drawingml_path_geometry_from_properties(
-        &crate::docx::DrawingMlShapeProperties::Generic(properties.clone()),
+        &crate::docx::DrawingMlShapeProperties::from(&properties),
         shape.width_pt,
         shape.height_pt,
       )
@@ -100035,7 +100035,7 @@ mod tests {
       shape.width_pt = bounds.size.width.0;
       shape.height_pt = bounds.size.height.0;
       shape.geometry = crate::docx::drawingml_path_geometry_from_properties(
-        &crate::docx::DrawingMlShapeProperties::Generic(properties.clone()),
+        &crate::docx::DrawingMlShapeProperties::from(&properties),
         shape.width_pt,
         shape.height_pt,
       )
@@ -100133,7 +100133,7 @@ mod tests {
       shape.flip_horizontal = horizontal;
       shape.flip_vertical = vertical;
       shape.geometry = crate::docx::drawingml_path_geometry_from_properties(
-        &crate::docx::DrawingMlShapeProperties::Generic(properties.clone()),
+        &crate::docx::DrawingMlShapeProperties::from(&properties),
         width,
         height,
       )
@@ -110506,7 +110506,7 @@ mod tests {
       super::super::push_run(
         &run,
         &mut paragraph.inlines,
-        style.clone(),
+        &style,
         &super::super::StylesCatalog::default(),
         &super::super::ImageCatalog::default(),
         &super::super::HyperlinkCatalog::default(),
@@ -139505,8 +139505,7 @@ mod tests {
         ""
       };
       let shape: wps::WordprocessingShape = format!(r#"<wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><wps:spPr><a:xfrm><a:off x="0" y="{y}"/><a:ext cx="{width}" cy="{height}"/></a:xfrm><a:prstGeom prst="{preset}"><a:avLst>{guide}</a:avLst></a:prstGeom></wps:spPr></wps:wsp>"#).parse().unwrap();
-      let properties =
-        DrawingMlShapeProperties::Wordprocessing(*shape.shape_properties.clone().unwrap());
+      let properties = DrawingMlShapeProperties::from(shape.shape_properties.as_deref().unwrap());
       let half = outline / 2.0;
       let mut body = TextBoxFrameContent::new(Vec::new());
       body.left_pt = 7.2 + half;
@@ -169447,7 +169446,7 @@ mod tests {
       br#"<a:spPr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></a:spPr>"#,
     ).unwrap();
     shape.geometry = crate::docx::drawingml_path_geometry_from_properties(
-      &crate::docx::DrawingMlShapeProperties::Generic(properties),
+      &crate::docx::DrawingMlShapeProperties::from(&properties),
       shape.width_pt,
       shape.height_pt,
     )

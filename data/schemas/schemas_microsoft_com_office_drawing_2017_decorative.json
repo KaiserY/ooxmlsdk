@@ -15,7 +15,8 @@
           "Version": "Office2019",
           "PropertyComments": "val"
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     }
   ]
 }

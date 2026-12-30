@@ -37,7 +37,8 @@ pub(super) fn hyphenation_settings(
   let zone_pt = settings
     .hyphenation_zone
     .as_ref()
-    .and_then(|value| twips_measure_to_points(&value.val))
+    .and_then(|zone| zone.val.measure())
+    .and_then(twips_measure_to_points)
     .filter(|value| value.is_finite() && *value >= 0.0)
     .unwrap_or(HyphenationSettings::default().zone_pt);
   let do_not_hyphenate_caps = settings

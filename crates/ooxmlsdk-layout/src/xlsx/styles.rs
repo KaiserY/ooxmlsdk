@@ -4,11 +4,13 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_spreadsheetml_2006_main as x;
 use std::sync::Arc;
 
+use crate::common::drawingml_color::{
+  Color, ResolvedColor, apply_excel_tint, apply_transformations,
+};
 use crate::error::Result;
 use crate::field_datetime;
 use crate::localization::{OfficeLocaleContext, OfficeResourceLocale};
 use crate::model::{BorderDashPattern, BorderStyle, RgbColor, TextStyle};
-use crate::pptx::drawingml::color::{Color, ResolvedColor, apply_excel_tint};
 use crate::pptx::drawingml::fill::FillProperties;
 use crate::pptx::drawingml::line::LineProperties;
 use crate::pptx::drawingml::shape_properties::EffectProperties;
@@ -164,21 +166,22 @@ impl ThemeColorPalette {
 }
 
 fn resolve_spreadsheet_theme_color(color: &Color) -> Option<ResolvedColor> {
-  let mut color = color.clone();
-  if let Color::System(system) = &mut color {
+  if let Color::System(system) = color {
     // ECMA-376 Part 1 §20.1.10.58 binds sysClr to the viewing system and
     // reserves lastClr for systems that cannot resolve it. The configured
     // Windows Office environment exposes the two system colors used by
     // spreadsheet theme backgrounds/text as white and black respectively.
     // Keep the authored fallback for less common system colors until their
     // fixed-output values are established independently.
-    system.last_color = match system.value {
-      a::SystemColorValues::Window => Some("FFFFFF".to_owned()),
-      a::SystemColorValues::WindowText => Some("000000".to_owned()),
-      _ => system.last_color.clone(),
+    let mut base = match system.value {
+      a::SystemColorValues::Window => ResolvedColor::new(255, 255, 255),
+      a::SystemColorValues::WindowText => ResolvedColor::new(0, 0, 0),
+      _ => return color.resolve_rgb(&mut |_| None::<Color>, None),
     };
+    apply_transformations(&mut base, &system.transformations);
+    return Some(base);
   }
-  color.resolve_rgb(&mut |_| None, None)
+  color.resolve_rgb(&mut |_| None::<Color>, None)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

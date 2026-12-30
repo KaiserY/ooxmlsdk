@@ -8,6 +8,14 @@
       "Part": "MacroSheetPart",
       "CompositeType": "OneSequence",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "xr6:uid",
+          "PropertyName": "Xr6Uid",
+          "Type": "StringValue",
+          "PropertyComments": "Revision 6 Unique Identifier"
+        }
+      ],
       "Children": [
         {
           "Name": "x:CT_SheetPr/x:sheetPr",
@@ -311,6 +319,12 @@
             ]
           }
         ]
+      },
+      "ExtraXmlns": [
+        "x"
+      ],
+      "Mce": {
+        "Ignorable": true
       }
     },
     {

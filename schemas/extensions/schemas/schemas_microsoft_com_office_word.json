@@ -1,0 +1,19 @@
+{
+  "Enums": [
+    {
+      "Name": "VerticalAnchorValues",
+      "AddFacets": [
+        {
+          "Name": "Line",
+          "Value": "line"
+        }
+      ]
+    }
+  ],
+  "Xmlns": [
+    "w10:CT_Border/w10:bordertop",
+    "w10:CT_Border/w10:borderleft",
+    "w10:CT_Border/w10:borderright",
+    "w10:CT_Border/w10:borderbottom"
+  ]
+}

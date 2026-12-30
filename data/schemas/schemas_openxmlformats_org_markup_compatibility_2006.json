@@ -1,0 +1,136 @@
+{
+  "TargetNamespace": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+  "Types": [
+    {
+      "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+      "ClassName": "AlternateContent",
+      "Summary": "Defines the AlternateContent Class.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "mc:Ignorable",
+          "PropertyName": "mc:Ignorable",
+          "Type": "StringValue",
+          "PropertyComments": "mc:Ignorable"
+        },
+        {
+          "QName": "mc:MustUnderstand",
+          "PropertyName": "mc:MustUnderstand",
+          "Type": "StringValue",
+          "PropertyComments": "mc:MustUnderstand"
+        },
+        {
+          "QName": "mc:ProcessContent",
+          "PropertyName": "mc:ProcessContent",
+          "Type": "StringValue",
+          "PropertyComments": "mc:ProcessContent"
+        }
+      ],
+      "Children": [
+        {
+          "Name": "mc:CT_Choice/mc:Choice"
+        },
+        {
+          "Name": "mc:CT_Fallback/mc:Fallback"
+        }
+      ],
+      "HasXmlnsFields": true
+    },
+    {
+      "Name": "mc:CT_Choice/mc:Choice",
+      "ClassName": "Choice",
+      "Summary": "Defines the Choice Class.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "Requires",
+          "PropertyName": "Requires",
+          "Type": "ListValue\u003CXmlNamespace\u003E",
+          "PropertyComments": "Requires",
+          "Validators": [
+            {
+              "Name": "RequiredValidator"
+            }
+          ]
+        },
+        {
+          "QName": "mc:Ignorable",
+          "PropertyName": "mc:Ignorable",
+          "Type": "StringValue",
+          "PropertyComments": "mc:Ignorable"
+        },
+        {
+          "QName": "mc:MustUnderstand",
+          "PropertyName": "mc:MustUnderstand",
+          "Type": "StringValue",
+          "PropertyComments": "mc:MustUnderstand"
+        },
+        {
+          "QName": "mc:ProcessContent",
+          "PropertyName": "mc:ProcessContent",
+          "Type": "StringValue",
+          "PropertyComments": "mc:ProcessContent"
+        }
+      ],
+      "Particle": {
+        "Kind": "Sequence",
+        "Items": [
+          {
+            "Kind": "Any",
+            "Occurs": [
+              {}
+            ],
+            "InitialVersion": "Office2007"
+          }
+        ]
+      },
+      "HasXmlnsFields": true,
+      "Mce": {
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      }
+    },
+    {
+      "Name": "mc:CT_Fallback/mc:Fallback",
+      "ClassName": "Fallback",
+      "Summary": "Defines the Fallback Class.",
+      "BaseClass": "OpenXmlCompositeElement",
+      "Version": "Office2007",
+      "Attributes": [
+        {
+          "QName": "mc:Ignorable",
+          "PropertyName": "mc:Ignorable",
+          "Type": "StringValue",
+          "PropertyComments": "mc:Ignorable"
+        },
+        {
+          "QName": "mc:MustUnderstand",
+          "PropertyName": "mc:MustUnderstand",
+          "Type": "StringValue",
+          "PropertyComments": "mc:MustUnderstand"
+        },
+        {
+          "QName": "mc:ProcessContent",
+          "PropertyName": "mc:ProcessContent",
+          "Type": "StringValue",
+          "PropertyComments": "mc:ProcessContent"
+        }
+      ],
+      "Particle": {
+        "Kind": "Sequence",
+        "Items": [
+          {
+            "Kind": "Any",
+            "Occurs": [
+              {}
+            ],
+            "InitialVersion": "Office2007"
+          }
+        ]
+      },
+      "HasXmlnsFields": true
+    }
+  ]
+}

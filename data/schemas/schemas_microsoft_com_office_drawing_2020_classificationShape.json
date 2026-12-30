@@ -28,7 +28,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     }
   ],
   "Enums": [

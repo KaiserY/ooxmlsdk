@@ -203,6 +203,24 @@ impl<'xml> XmlReader<'xml> {
     }
   }
 
+  #[inline]
+  pub(crate) fn plain_text_child(
+    &mut self,
+    open: &str,
+    close: &str,
+  ) -> Result<Option<String>, SdkError> {
+    if self.pending.is_some() {
+      return Ok(None);
+    }
+    match &mut self.source {
+      Source::Part(scanner) => scanner
+        .plain_text_child(open, close)
+        .map(|text| escape::text(text).map(Cow::into_owned))
+        .transpose(),
+      Source::Stream(stream) => stream.plain_text_child(open, close),
+    }
+  }
+
   pub(crate) fn read_leaf_text(
     &mut self,
     end: &[u8],

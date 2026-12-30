@@ -1,0 +1,34 @@
+{
+  "Xmlns": [
+    "pic:CT_Picture/pic:pic"
+  ],
+  "Types": [
+    {
+      "Name": "pic:CT_Picture/pic:pic",
+      "Children": [
+        {
+          "Name": "pic:CT_PictureNonVisual/pic:nvPicPr",
+          "Optional": true
+        },
+        {
+          "Name": "a:CT_BlipFillProperties/pic:blipFill",
+          "Optional": true
+        },
+        {
+          "Name": "a:CT_ShapeProperties/pic:spPr",
+          "Optional": true
+        }
+      ],
+      "Binding": {
+        "AlternateContent": [
+          {
+            "After": "pic:nvPicPr",
+            "Children": [
+              "pic:blipFill"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

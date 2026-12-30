@@ -56,6 +56,32 @@ impl StartTag<'_> {
     attribute::Attributes(self.attributes_raw())
   }
 
+  #[inline(always)]
+  fn namespace_declaration(&self, prefix: &[u8]) -> Result<Option<Attribute<'_>>, SdkError> {
+    for attr in self.attributes() {
+      let attr = attr?;
+      let declares_prefix = if prefix.is_empty() {
+        attr.key == b"xmlns"
+      } else {
+        attr.key.strip_prefix(b"xmlns:") == Some(prefix)
+      };
+      if declares_prefix {
+        return Ok(Some(attr));
+      }
+    }
+    Ok(None)
+  }
+
+  fn declared_namespace(
+    &self,
+    prefix: &[u8],
+  ) -> Result<Option<ParsedXmlNamespaceUri<'_>>, SdkError> {
+    self
+      .namespace_declaration(prefix)?
+      .map(|attr| parse_xml_namespace_uri(&attr, prefix))
+      .transpose()
+  }
+
   fn into_owned(self) -> StartTag<'static> {
     StartTag {
       raw: Cow::Owned(self.raw.into_owned()),
@@ -83,32 +109,11 @@ impl PayloadEvent<'_> {
   }
 }
 
-pub(crate) struct AttributeQNameTarget {
-  local_name: &'static [u8],
-  namespace: crate::namespaces::XmlKnownNamespace,
-  canonical_qname: &'static [u8],
-}
-
 type ParsedXmlNamespaceUri<'xml> = (
   Cow<'xml, [u8]>,
   Option<crate::namespaces::XmlKnownNamespace>,
   bool,
 );
-
-impl AttributeQNameTarget {
-  #[inline]
-  pub(crate) const fn new(
-    local_name: &'static [u8],
-    namespace: crate::namespaces::XmlKnownNamespace,
-    canonical_qname: &'static [u8],
-  ) -> Self {
-    Self {
-      local_name,
-      namespace,
-      canonical_qname,
-    }
-  }
-}
 
 #[inline(never)]
 pub(crate) fn parse_xml_namespace_uri<'xml>(
@@ -130,19 +135,19 @@ fn parse_xml_namespace_uri_slow<'xml>(
   attr: &Attribute<'xml>,
   prefix: &[u8],
 ) -> Result<ParsedXmlNamespaceUri<'xml>, SdkError> {
-  let uri = attr.decode()?;
-  let known = crate::namespaces::XmlKnownNamespace::from_prefix_uri_bytes(prefix, uri.as_bytes());
+  let uri = match attr.decode()? {
+    // An unchanged value has already missed the static namespace table.
+    Cow::Borrowed(raw) => return Ok((Cow::Borrowed(raw.as_bytes()), None, false)),
+    Cow::Owned(uri) => uri.into_bytes(),
+  };
+  let known = crate::namespaces::XmlKnownNamespace::from_prefix_uri_bytes(prefix, &uri);
   let canonical = known.is_some_and(|namespace| {
     namespace.schema_namespace() == namespace && namespace.prefix_bytes() == prefix
   });
-  let uri = match uri {
-    Cow::Borrowed(uri) => Cow::Borrowed(uri.as_bytes()),
-    Cow::Owned(uri) => Cow::Owned(uri.into_bytes()),
-  };
-  Ok((uri, known, canonical))
+  Ok((Cow::Owned(uri), known, canonical))
 }
 
-/// Root namespace aliases used by generated deserializers.
+/// State shared by the generated deserializers of one XML root.
 ///
 /// Generated element dispatch is deliberately local-name based. Attribute
 /// dispatch first uses its generated QName and consults this context only after
@@ -154,9 +159,26 @@ fn parse_xml_namespace_uri_slow<'xml>(
 pub struct ReadContext {
   root_bindings: Vec<super::XmlNamespace>,
   root_namespaces_pending: bool,
+  previous_row_cells: u8,
 }
 
 impl ReadContext {
+  // A spreadsheet span covers a block of rows and can be very sparse.
+  // Only the actual preceding row supplies a bounded capacity hint.
+  #[inline]
+  pub(crate) fn new_row_cells<T>(&self, empty: bool) -> Vec<T> {
+    if empty {
+      Vec::new()
+    } else {
+      Vec::with_capacity(usize::from(self.previous_row_cells))
+    }
+  }
+
+  #[inline]
+  pub(crate) fn finish_row(&mut self, count: usize) {
+    self.previous_row_cells = u8::try_from(count).unwrap_or(0);
+  }
+
   #[inline]
   pub(crate) fn enter_root(&mut self, start: &StartTag<'_>, _empty: bool) -> Result<(), SdkError> {
     for attr in start.attributes() {
@@ -170,7 +192,9 @@ impl ReadContext {
         continue;
       };
       let (uri, _, canonical) = parse_xml_namespace_uri(&attr, prefix)?;
-      self.declare_namespace_resolved(prefix, uri.as_ref(), canonical);
+      if !canonical {
+        self.declare_namespace_alias(prefix, &uri);
+      }
     }
     Ok(())
   }
@@ -190,17 +214,9 @@ impl ReadContext {
     }
   }
 
-  #[inline(always)]
-  pub(crate) fn declare_namespace_resolved(&mut self, prefix: &[u8], uri: &[u8], canonical: bool) {
-    if canonical {
-      return;
-    }
-    self.declare_namespace_alias(prefix, uri);
-  }
-
   #[cold]
   #[inline(never)]
-  fn declare_namespace_alias(&mut self, prefix: &[u8], uri: &[u8]) {
+  pub(super) fn declare_namespace_alias(&mut self, prefix: &[u8], uri: &[u8]) {
     self
       .root_bindings
       .retain(|binding| binding.parts().0 != prefix);
@@ -221,50 +237,35 @@ impl ReadContext {
 
   #[cold]
   #[inline(never)]
-  pub(crate) fn resolve_attribute_key<'xml>(
+  pub(crate) fn resolve_attribute_key(
     &self,
     start: &StartTag<'_>,
-    qname: &'xml [u8],
-    targets: &'static [AttributeQNameTarget],
-  ) -> &'xml [u8] {
-    let Some(separator) = memchr::memchr(b':', qname) else {
-      return qname;
-    };
+    qname: &[u8],
+    targets: &[(crate::namespaces::XmlKnownNamespace, &'static [u8])],
+  ) -> Option<&'static [u8]> {
+    let separator = memchr::memchr(b':', qname)?;
     let prefix = &qname[..separator];
     if prefix == b"xml" || prefix == b"xmlns" {
-      return qname;
+      return None;
     }
     let local_name = &qname[separator + 1..];
-    let namespace = match self.known_namespace_declared_on(start, prefix) {
-      Some(namespace) => namespace,
+    // Attribute aliases need only the schema identity. The generator
+    // checks that all prefixes sharing a URI map to the same schema.
+    let namespace = match start.namespace_declaration(prefix).ok()? {
+      Some(attr) => {
+        crate::namespaces::XmlKnownNamespace::from_compatible_uri_bytes(attr.value.as_bytes())
+          .or_else(|| parse_xml_namespace_uri_slow(&attr, prefix).ok()?.1)
+      }
       None => self.known_namespace_for_prefix(prefix),
-    };
-    let Some(namespace) = namespace else {
-      return &[];
-    };
-    targets
-      .iter()
-      .find(|target| {
-        target.local_name == local_name
-          && target.namespace.schema_namespace() == namespace.schema_namespace()
-      })
-      .map_or(&[], |target| target.canonical_qname)
-  }
-
-  #[cold]
-  fn known_namespace_declared_on(
-    &self,
-    start: &StartTag<'_>,
-    prefix: &[u8],
-  ) -> Option<Option<crate::namespaces::XmlKnownNamespace>> {
-    start.attributes().filter_map(Result::ok).find_map(|attr| {
-      attr
-        .key
-        .strip_prefix(b"xmlns:")
-        .filter(|candidate| *candidate == prefix)
-        .map(|_| {
-          crate::namespaces::XmlKnownNamespace::from_compatible_uri_bytes(attr.value.as_bytes())
-        })
+    }?
+    .schema_namespace();
+    // The generated table needs only the canonical QName. Split it on
+    // the uncommon alias path instead of repeating each local name.
+    targets.iter().find_map(|&(target, name)| {
+      (target.schema_namespace() == namespace
+        && xml_local_name(name) == local_name
+        && name != qname)
+        .then_some(name)
     })
   }
 
@@ -293,20 +294,13 @@ impl ReadContext {
     start: &StartTag<'_>,
     prefix: &[u8],
   ) -> super::XmlNamespace {
-    let declaration = start.attributes().filter_map(Result::ok).find(|attr| {
-      attr
-        .key
-        .strip_prefix(b"xmlns:")
-        .is_some_and(|candidate| candidate == prefix)
-    });
-    let Some(declaration) = declaration else {
-      return self.namespace_for_prefix(prefix);
-    };
-    crate::namespaces::XmlKnownNamespace::from_compatible_uri_bytes(declaration.value.as_bytes())
-      .map_or_else(
-        || super::XmlNamespace::raw(prefix, declaration.value.as_bytes()),
-        super::XmlNamespace::Known,
-      )
+    match start.declared_namespace(prefix) {
+      Ok(Some((_, Some(known), _))) => super::XmlNamespace::Known(known),
+      Ok(Some((uri, None, _))) => super::XmlNamespace::raw(prefix, uri),
+      Ok(None) => self.namespace_for_prefix(prefix),
+      // An invalid local declaration must not resolve to an outer binding.
+      Err(_) => super::XmlNamespace::raw(prefix, b""),
+    }
   }
 
   #[inline]
@@ -373,25 +367,14 @@ pub(crate) fn alternate_content_contains_element(
         return Ok(false);
       }
       let prefix = prefix.unwrap_or_default();
-      let mut own_uri = None;
-      for attr in start.attributes() {
-        let attr = attr?;
-        let declares_prefix = match attr.key.strip_prefix(b"xmlns") {
-          Some([]) => prefix.is_empty(),
-          Some([b':', declared @ ..]) => declared == prefix,
-          _ => false,
-        };
-        if declares_prefix {
-          let Ok((uri, _, _)) = parse_xml_namespace_uri(&attr, prefix) else {
-            return Ok(false);
-          };
-          own_uri = Some(uri);
-          break;
-        }
-      }
+      // This probe only locates a raw branch among typed siblings. An
+      // undecodable declaration shadows outer bindings, but should not
+      // prevent a later branch from identifying the correct position.
+      let own_uri = start.namespace_declaration(prefix)?.map(Attribute::decode);
       let root_namespace;
       let uri = match &own_uri {
-        Some(uri) => uri.as_ref(),
+        Some(Ok(uri)) => uri.as_bytes(),
+        Some(Err(_)) => return Ok(false),
         None => match declared_uri(branch_declarations, prefix)
           .or_else(|| declared_uri(&content.xmlns, prefix))
         {
@@ -845,7 +828,12 @@ pub(crate) fn root_element_matches_namespace_local(
     return Ok(false);
   };
   let (prefix, root_local_name) = split_qname(start.name());
-  Ok(root_local_name == local_name && root_namespace_matches(&start, prefix, namespace_uri)?)
+  Ok(
+    root_local_name == local_name
+      && start
+        .declared_namespace(prefix.unwrap_or_default())?
+        .is_some_and(|(uri, _, _)| uri.as_ref() == namespace_uri),
+  )
 }
 
 fn split_qname(qname: &[u8]) -> (Option<&[u8]>, &[u8]) {
@@ -854,25 +842,6 @@ fn split_qname(qname: &[u8]) -> (Option<&[u8]>, &[u8]) {
   } else {
     (None, qname)
   }
-}
-
-#[cfg(feature = "parts")]
-fn root_namespace_matches(
-  start: &StartTag<'_>,
-  prefix: Option<&[u8]>,
-  namespace_uri: &[u8],
-) -> Result<bool, SdkError> {
-  for attr in start.attributes() {
-    let attr = attr?;
-    let key = attr.key;
-    if match prefix {
-      Some(prefix) => key.strip_prefix(b"xmlns:") == Some(prefix),
-      None => key == b"xmlns",
-    } {
-      return Ok(attr.value.as_bytes() == namespace_uri);
-    }
-  }
-  Ok(false)
 }
 
 // Most attributes and short text runs are ordinary literals. Keep that
@@ -891,12 +860,122 @@ static ESCAPE: [u8; 256] = {
   flags
 };
 
+#[inline(always)]
+fn write_literal<const N: usize>(
+  writer: &mut impl std::io::Write,
+  bytes: &[u8],
+  mask: u8,
+) -> Option<std::io::Result<()>> {
+  let value: &[u8; N] = bytes.try_into().ok()?;
+  let flags = value.iter().fold(0, |flags, &b| flags | ESCAPE[b as usize]);
+  (flags & mask == 0).then(|| writer.write_all(value))
+}
+
+// XSD counts hexBinary in bytes. User-edited values can still have
+// another width or require escaping, so the bound is only a hint.
+#[inline(always)]
+pub(crate) fn write_hex_attr<const N: usize>(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&str>,
+) -> std::io::Result<()> {
+  let Some(value) = value else { return Ok(()) };
+  writer.write_all(prefix)?;
+  let bytes = value.as_bytes();
+  if let Some(result) = write_literal::<N>(writer, bytes, ATTR) {
+    result?;
+  } else {
+    write_escaped_attribute(writer, bytes)?;
+  }
+  writer.write_all(b"\"")
+}
+
+// Repeated values in table cells are often only a few bytes. Let
+// Vec copy these at a fixed width, with normal escaping for all others.
+#[inline(never)]
+pub(crate) fn write_cell_text(
+  writer: &mut impl std::io::Write,
+  value: &str,
+) -> std::io::Result<()> {
+  let bytes = value.as_bytes();
+  let result = match bytes.len() {
+    1 => write_literal::<1>(writer, bytes, TEXT),
+    2 => write_literal::<2>(writer, bytes, TEXT),
+    3 => write_literal::<3>(writer, bytes, TEXT),
+    4 => write_literal::<4>(writer, bytes, TEXT),
+    5 => write_literal::<5>(writer, bytes, TEXT),
+    6 => write_literal::<6>(writer, bytes, TEXT),
+    _ => None,
+  };
+  if let Some(result) = result {
+    result
+  } else {
+    write_escaped_content_str(writer, value)
+  }
+}
+
+// One- and three-byte cell values can share a single two- or four-byte
+// write with the closing quote. Escape checks still cover every byte.
+#[inline(always)]
+pub(crate) fn write_cell_attr(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&str>,
+) -> std::io::Result<()> {
+  let Some(value) = value else { return Ok(()) };
+  writer.write_all(prefix)?;
+  let bytes = value.as_bytes();
+  match *bytes {
+    [a] if ESCAPE[a as usize] & ATTR == 0 => return writer.write_all(&[a, b'"']),
+    [a, b, c] if (ESCAPE[a as usize] | ESCAPE[b as usize] | ESCAPE[c as usize]) & ATTR == 0 => {
+      return writer.write_all(&[a, b, c, b'"']);
+    }
+    _ if plain_numeric_span(bytes) => writer.write_all(bytes)?,
+    _ => write_escaped_attribute(writer, bytes)?,
+  }
+  writer.write_all(b"\"")
+}
+
+#[inline]
+fn plain_attribute_block<const N: usize>(block: &[u8; N]) -> bool {
+  // A fixed-size reduction lets LLVM test bytes in parallel. Control
+  // characters take the ordinary path, which handles XML whitespace.
+  !block.iter().fold(false, |hit, &b| {
+    hit | (b < b' ') | (b == b'"') | (b == b'&') | (b == b'<')
+  })
+}
+
+#[inline(always)]
+pub(crate) fn write_bounded_attr(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
+  value: Option<&str>,
+) -> std::io::Result<()> {
+  let Some(value) = value else { return Ok(()) };
+  writer.write_all(prefix)?;
+  let bytes = value.as_bytes();
+  // Two overlapping blocks cover 8–16 bytes, including spaces in font names.
+  if (8..=16).contains(&bytes.len())
+    && (plain_attribute_block(bytes.first_chunk::<8>().unwrap())
+      & plain_attribute_block(bytes.last_chunk::<8>().unwrap()))
+  {
+    writer.write_all(bytes)?;
+  } else {
+    write_escaped_attribute(writer, bytes)?;
+  }
+  writer.write_all(b"\"")
+}
+
 #[inline]
 pub(crate) fn write_escaped_str<W: std::io::Write>(
   writer: &mut W,
   value: &str,
 ) -> std::io::Result<()> {
-  let bytes = value.as_bytes();
+  write_escaped_attribute(writer, value.as_bytes())
+}
+
+#[inline]
+fn write_escaped_attribute(writer: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
   if let Some(first) = bytes.iter().position(|&b| ESCAPE[b as usize] & ATTR != 0) {
     write_attribute_references(writer, bytes, first)
   } else {
@@ -914,14 +993,15 @@ fn write_attribute_references(
     if pos != 0 {
       writer.write_all(&bytes[..pos])?;
     }
-    writer.write_all(match bytes[pos] {
-      b'<' => b"&lt;",
-      b'&' => b"&amp;",
-      b'"' => b"&quot;",
-      b'\t' => b"&#9;",
-      b'\n' => b"&#10;",
-      _ => b"&#13;",
-    })?;
+    // Keep the size of each replacement visible to the writer.
+    match bytes[pos] {
+      b'<' => writer.write_all(b"&lt;"),
+      b'&' => writer.write_all(b"&amp;"),
+      b'"' => writer.write_all(b"&quot;"),
+      b'\t' => writer.write_all(b"&#9;"),
+      b'\n' => writer.write_all(b"&#10;"),
+      _ => writer.write_all(b"&#13;"),
+    }?;
     bytes = &bytes[pos + 1..];
     let Some(next) = bytes.iter().position(|&b| ESCAPE[b as usize] & ATTR != 0) else {
       return writer.write_all(bytes);
@@ -942,22 +1022,26 @@ pub(crate) fn write_escaped_content_str<W: std::io::Write>(
   write_content_references(writer, bytes)
 }
 
-// Cached spreadsheet values often contain 17–21 bytes. The ASCII range
-// '+' through '9' contains no XML delimiters. Two overlapping blocks cover
-// the entire value without padding, and the fixed-size reduction vectorizes.
 #[inline]
 fn is_plain_text(bytes: &[u8]) -> bool {
+  if bytes.len() < 16 {
+    bytes.iter().all(|&b| ESCAPE[b as usize] & TEXT == 0)
+  } else {
+    plain_numeric_span(bytes)
+  }
+}
+
+// Cached spreadsheet values and ShapeSheet values often hold 17–21 bytes.
+// The range '+' through '9' is safe in both content and attributes. Two
+// overlapping blocks cover the whole span without reading any padding.
+#[inline]
+fn plain_numeric_span(bytes: &[u8]) -> bool {
   fn decimal_block(block: &[u8; 16]) -> bool {
     block.iter().map(|b| b.wrapping_sub(b'+')).fold(0, u8::max) <= b'9' - b'+'
   }
 
-  match bytes.len() {
-    0..=15 => bytes.iter().all(|&b| ESCAPE[b as usize] & TEXT == 0),
-    16..=32 => {
-      decimal_block(bytes.first_chunk().unwrap()) & decimal_block(bytes.last_chunk().unwrap())
-    }
-    _ => false,
-  }
+  (16..=32).contains(&bytes.len())
+    && (decimal_block(bytes.first_chunk().unwrap()) & decimal_block(bytes.last_chunk().unwrap()))
 }
 
 #[inline(never)]
@@ -976,7 +1060,7 @@ fn write_content_references(writer: &mut impl std::io::Write, bytes: &[u8]) -> s
   write_escaped_content_bytes(writer, &bytes[start..])
 }
 
-#[inline]
+#[inline(always)]
 fn write_escaped_content_bytes<W: std::io::Write>(
   writer: &mut W,
   bytes: &[u8],
@@ -986,11 +1070,11 @@ fn write_escaped_content_bytes<W: std::io::Write>(
     if copied < index {
       writer.write_all(&bytes[copied..index])?;
     }
-    writer.write_all(match bytes[index] {
-      b'<' => b"&lt;",
-      b'&' => b"&amp;",
-      _ => b"&#13;",
-    })?;
+    // The other two replacements have the same length.
+    match bytes[index] {
+      b'<' => writer.write_all(b"&lt;"),
+      byte => writer.write_all(if byte == b'&' { b"&amp;" } else { b"&#13;" }),
+    }?;
     copied = index + 1;
   }
   writer.write_all(&bytes[copied..])
@@ -1052,6 +1136,19 @@ where
     }
   }
   Ok(())
+}
+
+#[inline]
+pub(crate) fn write_hyphenation_zone_value<W: std::io::Write>(
+  writer: &mut W,
+  value: &crate::simple_type::HyphenationZoneValue,
+) -> std::io::Result<()> {
+  use crate::simple_type::HyphenationZoneValue;
+  match value {
+    HyphenationZoneValue::Measure(value) => write_twips_measure_value(writer, value),
+    HyphenationZoneValue::Empty => Ok(()),
+    HyphenationZoneValue::Null => writer.write_all(b"null"),
+  }
 }
 
 #[inline]
@@ -1212,30 +1309,132 @@ pub(crate) fn write_measurement_or_percent_value<W: std::io::Write>(
 }
 
 #[inline]
-pub(crate) fn write_xmlns_attr<W: std::io::Write>(
-  writer: &mut W,
-  prefix: Option<&[u8]>,
+pub(crate) fn write_xmlns_attrs<const N: usize>(
+  writer: &mut impl std::io::Write,
+  declarations: &[super::XmlNamespace],
+  required: &[(&[u8], &[u8]); N],
+) -> std::io::Result<()> {
+  if N == 0 && declarations.is_empty() {
+    return Ok(());
+  }
+  write_namespace_declarations(writer, declarations, required)
+}
+
+#[inline(never)]
+fn write_namespace_declarations<const N: usize>(
+  writer: &mut impl std::io::Write,
+  declarations: &[super::XmlNamespace],
+  required: &[(&[u8], &[u8]); N],
+) -> std::io::Result<()> {
+  // Explicit declarations take precedence. N is zero for most elements.
+  let mut missing = [true; N];
+  for declaration in declarations {
+    let prefix = match declaration {
+      super::XmlNamespace::Known(ns) => {
+        writer.write_all(ns.declaration_bytes())?;
+        ns.prefix_bytes()
+      }
+      super::XmlNamespace::Raw(_) => {
+        let (prefix, uri) = declaration.parts();
+        write_dynamic_xmlns(writer, prefix, uri)?;
+        prefix
+      }
+    };
+    for (missing, (key, _)) in missing.iter_mut().zip(required) {
+      *missing &= prefix != *key;
+    }
+  }
+  for (missing, (_, attr)) in missing.into_iter().zip(required) {
+    if missing {
+      writer.write_all(attr)?;
+    }
+  }
+  Ok(())
+}
+
+fn write_dynamic_xmlns(
+  writer: &mut impl std::io::Write,
+  prefix: &[u8],
   uri: &[u8],
 ) -> std::io::Result<()> {
-  writer.write_all(b" xmlns")?;
-  if let Some(prefix) = prefix
-    && !prefix.is_empty()
-  {
-    writer.write_all(b":")?;
+  if prefix.is_empty() {
+    writer.write_all(b" xmlns=\"")?;
+  } else {
+    writer.write_all(b" xmlns:")?;
     writer.write_all(prefix)?;
+    writer.write_all(b"=\"")?;
   }
-  writer.write_all(b"=\"")?;
-  writer.write_all(uri)?;
+  // Scan long URIs in whole blocks, overlapping the last one if needed.
+  let (blocks, _) = uri.as_chunks::<16>();
+  if blocks.is_empty()
+    || !blocks.iter().all(plain_attribute_block)
+    || !plain_attribute_block(uri.last_chunk::<16>().unwrap())
+  {
+    write_escaped_attribute(writer, uri)?;
+  } else {
+    writer.write_all(uri)?;
+  }
   writer.write_all(b"\"")
 }
 
 #[cfg(test)]
 mod tests {
+  mod reader;
 
   use super::{
     PayloadEvent, XmlReader, parse_bytes_list_attr, parse_u32_bytes, write_escaped_content_str,
-    write_escaped_str,
+    write_escaped_str, write_xmlns_attrs,
   };
+  use crate::common::XmlNamespace;
+  use crate::namespaces::XmlKnownNamespace;
+
+  #[test]
+  fn required_namespaces_follow_explicit_declarations_without_rebinding_them() {
+    let required: [(&[u8], &[u8]); 2] = [
+      (b"", br#" xmlns="urn:default""#),
+      (b"a", XmlKnownNamespace::A.declaration_bytes()),
+    ];
+    let mut output = Vec::new();
+    write_xmlns_attrs(&mut output, &[], &required).unwrap();
+    assert_eq!(
+      output,
+      br#" xmlns="urn:default" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#
+    );
+    output.clear();
+    let declarations = [
+      XmlNamespace::known(XmlKnownNamespace::A),
+      XmlNamespace::raw("", "urn:replacement"),
+      XmlNamespace::raw("link", "urn:other"),
+    ];
+    write_xmlns_attrs(&mut output, &declarations, &required).unwrap();
+    assert_eq!(
+      output,
+      br#" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns="urn:replacement" xmlns:link="urn:other""#
+    );
+    output.clear();
+    write_xmlns_attrs(&mut output, &[XmlNamespace::raw("a", "urn:alt")], &required).unwrap();
+    assert_eq!(output, br#" xmlns:a="urn:alt" xmlns="urn:default""#);
+  }
+
+  #[test]
+  fn dynamic_namespace_values_obey_attribute_escaping_at_every_offset() {
+    let mut output = Vec::new();
+    let mut expected = Vec::new();
+    for len in [1, 15, 16, 17, 31, 32, 33, 64, 65, 129] {
+      for c in ['<', '&', '"', '\t', '\r', '\n', ' ', '%', '>', '\'', '图'] {
+        for at in 0..len {
+          let uri = format!("{}{}{}", "a".repeat(at), c, "b".repeat(len - 1 - at));
+          output.clear();
+          expected.clear();
+          expected.extend_from_slice(b" xmlns:q=\"");
+          write_escaped_str(&mut expected, &uri).unwrap();
+          expected.push(b'"');
+          write_xmlns_attrs(&mut output, &[XmlNamespace::raw("q", uri)], &[]).unwrap();
+          assert_eq!(output, expected, "{c:?} at {at} of {len}");
+        }
+      }
+    }
+  }
 
   fn parse_u32_list_attr(xml: &str) -> Vec<u32> {
     let mut reader = XmlReader::from_bytes(xml.as_bytes()).unwrap();
@@ -1309,6 +1508,49 @@ mod tests {
       String::from_utf8(content).expect("utf-8 content"),
       "a\tb\nc&#13;\nd&#13;e"
     );
+  }
+
+  #[test]
+  fn specialized_writers_use_the_same_escaping_at_every_byte_position() {
+    type AttrWriter = fn(&mut Vec<u8>, &[u8], Option<&str>) -> std::io::Result<()>;
+    let writers: [AttrWriter; 7] = [
+      super::write_cell_attr,
+      super::write_bounded_attr,
+      super::write_hex_attr::<2>,
+      super::write_hex_attr::<4>,
+      super::write_hex_attr::<6>,
+      super::write_hex_attr::<8>,
+      super::write_hex_attr::<20>,
+    ];
+    let prefix = b" a=\"";
+    for write in writers {
+      let mut out = Vec::new();
+      write(&mut out, prefix, None).unwrap();
+      assert!(out.is_empty());
+      write(&mut out, prefix, Some("")).unwrap();
+      assert_eq!(out, b" a=\"\"");
+    }
+    for width in 1..=33 {
+      for at in 0..width {
+        for item in ["1", " ", "<", ">", "&", "\"", "\r", "\n", "\t", "字", "]]>"] {
+          let value = format!("{}{item}{}", "3".repeat(at), "2".repeat(width - at - 1));
+          let mut normal = prefix.to_vec();
+          let mut short = Vec::new();
+          write_escaped_str(&mut normal, &value).unwrap();
+          normal.push(b'"');
+          for write in writers {
+            short.clear();
+            write(&mut short, prefix, Some(&value)).unwrap();
+            assert_eq!(short, normal, "attribute {value:?}");
+          }
+          normal.clear();
+          short.clear();
+          write_escaped_content_str(&mut normal, &value).unwrap();
+          super::write_cell_text(&mut short, &value).unwrap();
+          assert_eq!(short, normal, "text {value:?}");
+        }
+      }
+    }
   }
 
   #[test]

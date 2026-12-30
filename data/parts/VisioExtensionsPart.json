@@ -2,7 +2,7 @@
   "Root": "visio:Extensions_Type",
   "Name": "VisioExtensionsPart",
   "Base": "OpenXmlPart",
-  "ContentType": "application/vnd.ms-visio.extensions+xml",
+  "ContentType": "application/vnd.ms-visio.extensions\u002Bxml",
   "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/extensions",
   "Target": "extensions",
   "RootElement": "Extensions",

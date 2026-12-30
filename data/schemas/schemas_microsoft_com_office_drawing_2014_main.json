@@ -33,7 +33,8 @@
             }
           ]
         }
-      ]
+      ],
+      "HasXmlnsFields": true
     },
     {
       "Name": "a16:CT_PredecessorDrawingElementReference/a16:predDERef",
@@ -134,7 +135,8 @@
       "BaseClass": "OpenXmlIdentifierElement",
       "IsDerived": true,
       "IsLeafElement": true,
-      "Version": "Office2016"
+      "Version": "Office2016",
+      "HasXmlnsFields": true
     },
     {
       "Name": "a16:CT_Identifier/a16:colId",
@@ -143,7 +145,8 @@
       "BaseClass": "OpenXmlIdentifierElement",
       "IsDerived": true,
       "IsLeafElement": true,
-      "Version": "Office2016"
+      "Version": "Office2016",
+      "HasXmlnsFields": true
     },
     {
       "Name": "a16:CT_Identifier/",

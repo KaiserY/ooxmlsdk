@@ -56,11 +56,7 @@ const WORD_TEXT_STATIC_3D_EFFECTIVE_COORDINATE_MIN_EMU: i64 = 7;
 const WORD_TEXT_ANTIALIASED_CONTOUR_PHASE_PX: f32 = 0.5;
 const WORD_CONTOUR_HEIGHT_OVER_RADIUS: f32 = 1.1;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Static3dColor {
-  pub(crate) color: RgbColor,
-  pub(crate) alpha: u8,
-}
+pub(crate) use super::drawingml_image_effects::ResolvedEffectColor as Static3dColor;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Static3dStyle {
@@ -72,6 +68,23 @@ pub(crate) struct Static3dStyle {
   /// shared mesh builder's front-face coordinate. Native DrawingML styles do
   /// not need that adaptation and leave this unset.
   pub(crate) wordprocessing_effect_plane_z_pt: Option<f32>,
+}
+
+impl Static3dStyle {
+  pub(crate) fn from_drawingml(
+    scene: &a::Scene3DType,
+    shape: &a::Shape3DType,
+    resolver: &impl super::drawingml_image_effects::ImageEffectColorResolver,
+  ) -> Self {
+    let (extrusion_color, contour_color) = resolver.shape_colors(Some(shape));
+    Self {
+      scene: Box::new(scene.clone()),
+      shape: Box::new(shape.clone()),
+      extrusion_color,
+      contour_color,
+      wordprocessing_effect_plane_z_pt: None,
+    }
+  }
 }
 
 /// Independently inheritable scene and shape properties attached to a text

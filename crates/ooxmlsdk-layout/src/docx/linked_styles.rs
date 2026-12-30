@@ -213,7 +213,8 @@ pub(super) fn import_root_defaults(
       entry.run_overrides,
       run_style_overrides(Some(RunProps::BaseStyle(&effective))),
     );
-    catalog.apply_word_font_table_mappings(&mut entry.run_style, run.run_fonts.as_ref());
+    catalog
+      .apply_word_font_table_mappings(&mut entry.run_style, run.run_fonts.as_ref().map(Into::into));
   }
 }
 

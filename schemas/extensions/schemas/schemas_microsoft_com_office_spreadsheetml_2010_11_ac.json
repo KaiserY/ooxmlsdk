@@ -1,0 +1,13 @@
+{
+  "Xmlns": [
+    "x15ac:CT_AbsolutePath/x15ac:absPath"
+  ],
+  "Types": [
+    {
+      "Name": "x15ac:CT_AbsolutePath/x15ac:absPath",
+      "ExtraXmlns": [
+        "x15ac"
+      ]
+    }
+  ]
+}

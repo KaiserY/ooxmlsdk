@@ -1,0 +1,18 @@
+{
+  "Types": [
+    {
+      "Name": "mc:CT_Choice/mc:Choice",
+      "Mce": {
+        "PreserveAttributes": true,
+        "PreserveElements": true
+      },
+      "Attributes": [
+        {
+          "QName": "Requires",
+          "FromType": "StringValue",
+          "Type": "ListValue<XmlNamespace>"
+        }
+      ]
+    }
+  ]
+}

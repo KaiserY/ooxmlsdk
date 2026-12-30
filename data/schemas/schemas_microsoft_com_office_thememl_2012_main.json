@@ -94,7 +94,8 @@
             "InitialVersion": "Office2013"
           }
         ]
-      }
+      },
+      "HasXmlnsFields": true
     },
     {
       "Name": "a:CT_OfficeArtExtensionList/thm15:extLst",

@@ -2,7 +2,7 @@
   "Root": "visio:Pages_Type",
   "Name": "VisioPagesPart",
   "Base": "OpenXmlPart",
-  "ContentType": "application/vnd.ms-visio.pages+xml",
+  "ContentType": "application/vnd.ms-visio.pages\u002Bxml",
   "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/pages",
   "Target": "pages",
   "RootElement": "Pages",

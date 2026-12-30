@@ -230,18 +230,11 @@ pub fn attach_image(
       id: Some(rel_id.clone()),
     },
   }));
-  let first = shape
-    .shape_choice
-    .iter()
-    .position(|choice| matches!(choice, ShapeChoice::ForeignData(_)));
-  shape
-    .shape_choice
-    .retain(|choice| !matches!(choice, ShapeChoice::ForeignData(_)));
-  if let Some(index) = first {
-    shape.shape_choice.insert(index, foreign);
-  } else {
-    shape.shape_choice.push(foreign);
-  }
+  crate::sheet::replace_shape_child(
+    shape,
+    |item| matches!(item, ShapeChoice::ForeignData(_)),
+    Some(foreign),
+  );
   Ok(rel_id)
 }
 

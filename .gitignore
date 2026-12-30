@@ -20,11 +20,6 @@ target/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-sdk_data/parts
-sdk_data/schemas
-sdk_data/namespaces.json
-sdk_data/package_schemas
-
 .codex/
 .agents/
 tmp/

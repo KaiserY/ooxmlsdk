@@ -1,0 +1,19 @@
+{
+  "Root": "visio:Solutions_Type",
+  "Name": "VisioSolutionsPart",
+  "Base": "OpenXmlPart",
+  "ContentType": "application/vnd.ms-visio.solutions\u002Bxml",
+  "RelationshipType": "http://schemas.microsoft.com/visio/2010/relationships/solutions",
+  "Target": "solutions",
+  "RootElement": "Solutions",
+  "Paths": {
+    "General": "solutions"
+  },
+  "Children": [
+    {
+      "MaxOccursGreatThanOne": true,
+      "ApiName": "VisioSolutionParts",
+      "Name": "VisioSolutionPart"
+    }
+  ]
+}

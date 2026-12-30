@@ -165,9 +165,9 @@ pub(crate) fn gen_visio_schema(
   apply_visio_attribute_fixes(&mut schema);
   for schema_type in &mut schema.types {
     // Visio stores some values, such as multi-line ones, as the text of `Cell`
-    // and omits `V`.
+    // and omits `V`. The `SolutionXML` of a cell holds its XML as text.
     // `ms-vsdx.xsd` declares `Cell_Type` mixed.
-    if schema_type.class_name == "Cell" {
+    if matches!(schema_type.class_name.as_str(), "Cell" | "SolutionXml") {
       schema_type.text_value_type = "xsd:string".to_string();
     }
     // `Comments` is also a child of the document, so the element binding is not

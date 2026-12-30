@@ -40,6 +40,15 @@
 
 ## ooxmlsdk
 
+### Unreleased
+
+- Preserve the text of `SolutionXML` in a Visio cell. Release 0.18.0 wrote the
+  element without it.
+
+#### Breaking changes
+
+- Visio `SolutionXml` adds `xml_content`. Update complete struct literals.
+
 ### 0.18.0
 
 - Preserve Visio cell text, optional `SolutionXML` children, root `xml:space`

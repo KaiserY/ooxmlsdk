@@ -119,6 +119,8 @@ pub struct SolutionXml {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   #[sdk(attr(qname = ":Name"))]
   pub name: Option<crate::simple_type::StringValue>,
+  #[sdk(text)]
+  pub xml_content: Option<crate::simple_type::StringValue>,
   #[sdk(any)]
   pub xml_children: Vec<std::boxed::Box<[u8]>>,
 }

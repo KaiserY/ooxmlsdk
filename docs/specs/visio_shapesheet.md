@@ -35,8 +35,10 @@ text.
 
 The [schema extension](../../sdk_data/schema_extensions/schemas_microsoft_com_office_visio_2012_main.json)
 maps `ExtendableCell_Type` from `visio-main.xsd` to an optional `SolutionXML`
-child after `RefBy`. Declare custom namespaces on the payload itself.
-The shared `Cell` type does not store namespace declarations.
+child after `RefBy`. Drawing files store its XML as escaped text, which
+`SolutionXml::xml_content` holds. Child elements go to `xml_children`.
+Declare custom namespaces on the payload itself. The shared `Cell` type does
+not store namespace declarations.
 
 `xsd:alternative` entries that only assert `@N` or `@T` do not become Rust
 types. `PinX` stays a `Cell`. Alternatives that add rows are folded into the

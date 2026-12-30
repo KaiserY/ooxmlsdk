@@ -55,6 +55,7 @@ struct TypeEdit {
   mce: Option<MarkupCompatibility>,
   binding: Option<ElementBinding>,
   extra_xmlns: Vec<String>,
+  boxed_children: Vec<String>,
   attributes: Vec<AttributeEdit>,
   #[serde(deserialize_with = "crate::metadata::declared")]
   add_attributes: Vec<Attribute>,
@@ -278,6 +279,8 @@ impl TypeEdit {
     }
     ty.extra_xmlns.extend_from_slice(&self.extra_xmlns);
     distinct(ty.extra_xmlns.iter().map(String::as_str))?;
+    ty.boxed_children.extend_from_slice(&self.boxed_children);
+    distinct(ty.boxed_children.iter().map(String::as_str))?;
     distinct(self.attributes.iter().map(|a| a.q_name.as_str()))?;
     for edit in &self.attributes {
       let attr = unique(&mut ty.attributes, |a| &a.q_name, &edit.q_name)?;

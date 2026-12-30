@@ -6919,6 +6919,9 @@
           }
         ]
       },
+      "BoxedChildren": [
+        "w14:reflection"
+      ],
       "RepeatableGroup": {
         "First": "w:CT_String253/w:rStyle",
         "Last": "w:CT_OnOff/w:specVanish",
@@ -9710,10 +9713,16 @@
               "PropertyComments": "Extended Symbol Character."
             },
             {
+              "Name": "w16se:CT_SymEx/w16se:symEx",
+              "QName": "w16se:symEx",
+              "PropertyComments": "Extended Unicode symbol."
+            },
+            {
               "Name": "mc:CT_AlternateContent/mc:AlternateContent",
               "QName": "mc:AlternateContent"
             }
-          ]
+          ],
+          "MoveChild": "w:rPr"
         }
       }
     },
@@ -30926,6 +30935,9 @@
           }
         ]
       },
+      "BoxedChildren": [
+        "w14:reflection"
+      ],
       "RepeatableGroup": {
         "First": "w:CT_String253/w:rStyle",
         "Last": "w:CT_OnOff/w:specVanish",
@@ -33841,6 +33853,15 @@
       "ClassName": "SdtProperties",
       "Summary": "Structured Document Tag Properties.",
       "BaseClass": "OpenXmlCompositeElement",
+      "Attributes": [
+        {
+          "QName": "w16sdtfl:formattingAllowed",
+          "PropertyName": "FormattingAllowed",
+          "Type": "OnOffValue",
+          "Version": "Microsoft365",
+          "PropertyComments": "Allow formatting in this content control."
+        }
+      ],
       "Children": [
         {
           "Name": "w:CT_RPr/w:rPr"
@@ -39022,7 +39043,10 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:shd"
+      ]
     },
     {
       "Name": "w:CT_PPrBaseStyleable/w:pPr",
@@ -39592,9 +39616,21 @@
       "Name": "w:CT_TwipsMeasure/w:hyphenationZone",
       "ClassName": "HyphenationZone",
       "Summary": "Hyphenation Zone.",
-      "BaseClass": "TwipsMeasureType",
-      "IsDerived": true,
-      "IsLeafElement": true
+      "BaseClass": "OpenXmlLeafElement",
+      "IsLeafElement": true,
+      "Attributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "HyphenationZoneValue",
+          "PropertyComments": "Hyphenation distance or an unset value from a Word template.",
+          "Validators": [
+            {
+              "Name": "RequiredValidator"
+            }
+          ]
+        }
+      ]
     },
     {
       "Name": "w:CT_TwipsMeasure/w:drawingGridHorizontalSpacing",
@@ -40513,7 +40549,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
+      ]
     },
     {
       "Name": "w:CT_RPrList/w:rPr",
@@ -41211,7 +41251,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:shd",
+        "w14:reflection"
+      ]
     },
     {
       "Name": "w:CT_MultiLevelType/w:multiLevelType",
@@ -42136,7 +42180,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
+      ]
     },
     {
       "Name": "w:CT_TblPrStyleOverride/w:tblPr",
@@ -42252,7 +42300,10 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:shd"
+      ]
     },
     {
       "Name": "w:CT_TrPrBaseStyleable/w:trPr",
@@ -43284,7 +43335,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:shd",
+        "w14:reflection"
+      ]
     },
     {
       "Name": "w:CT_TblPrStyle/w:tblPr",
@@ -48946,7 +49001,11 @@
             ]
           }
         ]
-      }
+      },
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
+      ]
     },
     {
       "Name": "w:CT_Control/w:control",
@@ -49190,6 +49249,13 @@
             }
           ],
           "Required": false
+        },
+        {
+          "QName": "w16sdtdh:storeItemChecksum",
+          "PropertyName": "StoreItemChecksum",
+          "Type": "StringValue",
+          "Version": "Office2021",
+          "PropertyComments": "Checksum of the bound custom XML data."
         }
       ]
     },
@@ -55887,7 +55953,8 @@
           "Value": "singleLevel",
           "Name": "SingleLevel",
           "Aliases": [
-            "SingleLevel"
+            "SingleLevel",
+            "singlelevel"
           ]
         },
         {

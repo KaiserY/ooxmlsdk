@@ -22,6 +22,11 @@ canonical schema. For example, `w14Preview2007` uses `w14` on the wire.
 `DefaultNamespace` controls emission of unprefixed elements in a module's
 own namespace.
 
+`ElementPrefixes` corrects the namespace of a single upstream element
+without changing its declaring type. For example, `dgm:extLst` on a diagram
+layout uses DrawingML's `CT_OfficeArtExtensionList` and contains `a:ext`.
+The importer updates the declaration and its references together.
+
 ## Editing a schema
 
 - Select a single type with its full `Name`, such as
@@ -33,11 +38,24 @@ own namespace.
 - Use `AddTypes`, `AddAttributes` and `AddChildren` for missing declarations.
   Anchor a new child with `Before` or `After` inside its particle. A change
   to an existing child also updates references in the particle.
-- `Xmlns` lists the types that store namespace declarations. `Binding` selects
-  a position or a group of alternatives by XML name. For example, the
+- `Xmlns` preserves local declarations, including aliases and bindings used
+  by several descendants. Use `ExtraXmlns` on the type instead for fixed
+  prefixes the writer must supply, for example on `c14:style` after removing
+  `mc:Choice`. It adds no field. On a text alias the declaration appears only
+  when the child is written. Explicit local declarations take precedence.
+- `Binding` selects a position or a group of alternatives by XML name. The
   [Visio shape rule](schemas/schemas_microsoft_com_office_visio_2012_main.json)
   records the position of `visio:Shapes` among alternatives containing
-  `visio:Cell`. The generated Rust variant names can change independently.
+  `visio:Cell`. Use `Choice.MoveChild` for an optional child that can recur
+  among the following collection's items. Word templates interleave `w:rPr`
+  with run content, so the ordered list owns that element. The generated
+  Rust variant names can change independently.
+- `BoxedChildren` stores selected optional fields as `Option<Box<T>>`.
+  Use child QNames on the parent type. Each name must resolve to one
+  optional element after binding. Limit this to measured memory savings
+  on common parents with sparse children, such as `x:extLst` on `x:c`.
+  This changes Rust storage and construction only. It has no effect on
+  the XML, occurrence constraints or validation.
 - Keep reusable inference in the [importer](../../crates/ooxmlsdk-build/src/import/).
   For instance, it compares the declarations of a switch in both sources
   before refining its on/off type.

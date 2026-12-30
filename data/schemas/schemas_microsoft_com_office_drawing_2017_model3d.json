@@ -160,7 +160,10 @@
             ]
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "am3d"
+      ]
     },
     {
       "Name": "a:CT_Ratio/am3d:sx",

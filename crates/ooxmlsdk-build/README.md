@@ -74,6 +74,16 @@ exactly one. An empty `PropertyComments` suppresses fallback documentation.
 | [sdk_code](src/sdk_code.rs) | Generate the SDK and derive declarations. |
 | [output](src/output.rs) | Format, compare and publish the generated files. |
 
+[Schema generation](src/sdk_code/schemas.rs) emits a choice enum and its
+field annotation together. Keep independent choice groups in schema order.
+The derive checks that a child name identifies one group. Word tables use
+a separate reader because the same range markers can occur on either side
+of the table properties.
+
+[Shared attribute readers](src/sdk_code/simple_type_mapping.rs) require the
+same field types, names, aliases and empty-value rules. Each public type
+keeps its own validators and error context.
+
 [Table hints](src/sdk_code/simple_type_mapping.rs) follow the schema's row,
 cell and value types. They affect allocation and escaping paths only. For
 example, a worksheet cell and a calculation-chain entry both use `x:c`.

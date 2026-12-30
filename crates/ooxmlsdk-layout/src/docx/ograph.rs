@@ -189,10 +189,12 @@ fn chart_group(source: &OgraphChart, group: &OgraphChartGroup) -> c::PlotAreaCho
           first_slice_angle: Some(c::FirstSliceAngle {
             val: Some(kind.starting_angle),
           }),
-          hole_size: c::HoleSize {
-            val: u8::try_from(kind.doughnut_hole_percent)
-              .expect("validated MS-OGRAPH doughnut hole percentage fits u8"),
-          },
+          hole_size: Some(c::HoleSize {
+            val: Some(
+              u8::try_from(kind.doughnut_hole_percent)
+                .expect("validated MS-OGRAPH doughnut hole percentage fits u8"),
+            ),
+          }),
           ..Default::default()
         }))
       } else if group.view_3d.is_some() {

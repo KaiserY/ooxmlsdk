@@ -133,6 +133,9 @@ pub struct OpenXmlSchemaType {
   pub has_xmlns_fields: bool,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub extra_xmlns: Vec<String>,
+  /// Sparse optional children stored out of line, identified by wire QName.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub boxed_children: Vec<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub repeatable_group: Option<RepeatableGroup>,
   #[serde(skip_serializing_if = "crate::utils::is_default")]
@@ -401,6 +404,8 @@ pub struct ChoiceBinding {
   pub mixed: bool,
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub positioned_child: String,
+  #[serde(default, skip_serializing_if = "String::is_empty")]
+  pub move_child: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

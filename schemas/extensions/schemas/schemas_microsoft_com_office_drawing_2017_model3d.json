@@ -1,0 +1,10 @@
+{
+  "Types": [
+    {
+      "Name": "am3d:CT_Model3D/am3d:model3d",
+      "ExtraXmlns": [
+        "am3d"
+      ]
+    }
+  ]
+}

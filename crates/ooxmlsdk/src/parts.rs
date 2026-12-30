@@ -1589,6 +1589,12 @@ fn should_ignore_missing_relationship(
   open_settings: &crate::sdk::OpenSettings,
   relationship: &crate::common::RelationshipInfo,
 ) -> bool {
+  if relationship.reference_kind() == Some(crate::common::ReferenceRelationshipKind::Hyperlink) {
+    return relationship
+      .target()
+      .strip_prefix('#')
+      .is_some_and(|fragment| !fragment.is_empty());
+  }
   open_settings.ignore_calculation_chain_part_relationship
     && relationship.relationship_type_bytes()
       == b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain"

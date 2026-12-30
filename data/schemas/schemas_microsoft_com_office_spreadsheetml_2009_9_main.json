@@ -1483,6 +1483,9 @@
             "InitialVersion": "Office2010"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -1517,6 +1520,13 @@
               "Name": "RequiredValidator"
             }
           ]
+        },
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
         }
       ],
       "Children": [
@@ -1564,6 +1574,9 @@
             "InitialVersion": "Office2010"
           }
         ]
+      },
+      "Mce": {
+        "Ignorable": true
       }
     },
     {
@@ -4465,6 +4478,13 @@
               "Name": "RequiredValidator"
             }
           ]
+        },
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
         }
       ],
       "Children": [

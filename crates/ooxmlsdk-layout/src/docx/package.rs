@@ -535,6 +535,13 @@ impl ImageCatalog {
     Self::load_from_part(package, main)
   }
 
+  pub(super) fn load_from_theme(
+    package: &WordprocessingDocument,
+    theme: &ooxmlsdk::parts::theme_part::ThemePart,
+  ) -> Self {
+    Self::from_image_parts(package, theme.related_parts_of_type(package))
+  }
+
   pub(super) fn load_from_header(package: &WordprocessingDocument, header: &HeaderPart) -> Self {
     Self::load_from_part(package, header)
   }

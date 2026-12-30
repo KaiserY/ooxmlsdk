@@ -6,7 +6,7 @@
 
 /// Defines the Model3D Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "am3d:model3d")]
+#[sdk(extra_xmlns("am3d"), qname = "am3d:model3d")]
 pub struct Model3D {
   /// Embedded Picture Reference
   #[sdk(attr(qname = "r:embed"))]

@@ -12,6 +12,9 @@
     "xnsv",
     "pct"
   ],
+  "ElementPrefixes": {
+    "dgm:CT_DiagramDefinitionExtension/dgm:ext": "a"
+  },
   "ReadAliases": {
     "w": [
       "http://schemas.openxmlformats.org/wordprocessingml/2006/3/main",

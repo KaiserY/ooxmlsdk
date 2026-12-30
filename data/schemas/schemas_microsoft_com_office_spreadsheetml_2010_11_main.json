@@ -857,7 +857,10 @@
             "InitialVersion": "Office2010"
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "x14"
+      ]
     },
     {
       "Name": "x15:CT_TableSlicerCache/x15:tableSlicerCache",

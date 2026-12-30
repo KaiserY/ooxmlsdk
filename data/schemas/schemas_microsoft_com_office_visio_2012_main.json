@@ -1449,7 +1449,7 @@
         {
           "QName": ":LangID",
           "PropertyName": "LangId",
-          "Type": "UInt32Value"
+          "Type": "StringValue"
         },
         {
           "QName": ":Calendar",

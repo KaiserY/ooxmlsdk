@@ -1,7 +1,7 @@
 //! Native OfficeArt fills and pen styles shared by slides and masters.
 use super::{PropertyMap, SlideContext, number};
 use crate::common;
-use crate::pptx::drawingml::color::{Color, ColorTransformation, ColorTransformationKind};
+use crate::common::drawingml_color::{Color, ColorTransformation, ColorTransformationKind};
 use crate::pptx::drawingml::fill::FillKind;
 use crate::pptx::drawingml::shape_properties::EffectProperties;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;

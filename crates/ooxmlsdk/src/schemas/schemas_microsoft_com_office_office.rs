@@ -269,25 +269,25 @@ pub struct ShapeDefaults {
   /// insetmode
   #[sdk(attr(qname = "o:insetmode"))]
   pub inset_mode: Option<InsetMarginValues>,
-  /// _
+  /// Defines the Fill Class.
   #[sdk(child(qname = "v:fill"))]
   pub fill: Option<std::boxed::Box<crate::schemas::v::Fill>>,
-  /// _
+  /// Defines the ImageData Class.
   #[sdk(child(qname = "v:imagedata"))]
   pub image_data: Option<crate::schemas::v::ImageData>,
-  /// _
+  /// Defines the Stroke Class.
   #[sdk(child(qname = "v:stroke"))]
   pub stroke: Option<std::boxed::Box<crate::schemas::v::Stroke>>,
-  /// _
+  /// Defines the TextBox Class.
   #[sdk(child(qname = "v:textbox"))]
   pub text_box: Option<std::boxed::Box<crate::schemas::v::TextBox>>,
-  /// _
+  /// Defines the Shadow Class.
   #[sdk(child(qname = "v:shadow"))]
   pub shadow: Option<crate::schemas::v::Shadow>,
-  /// _
+  /// Skew Transform.
   #[sdk(child(qname = "o:skew"))]
   pub skew: Option<Skew>,
-  /// _
+  /// 3D Extrusion.
   #[sdk(child(qname = "o:extrusion"))]
   pub extrusion: Option<Extrusion>,
   /// Callout

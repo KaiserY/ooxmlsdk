@@ -3,7 +3,7 @@ use proc_macro2::{Group, Ident as TokenIdent, Span, TokenStream, TokenTree};
 use quote::quote;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use syn::{Ident, LitStr, Type, Variant, parse_str, parse2};
+use syn::{Ident, Type, Variant, parse_str, parse2};
 
 use crate::Result;
 use crate::model::types::{
@@ -253,7 +253,7 @@ impl TypeContainmentGraph {
             .types
             .iter()
             .find(|base_type_decl| base_type_decl.rust_name == *base_rust_name)
-            && can_wrap_derived_to_base_decl(type_decl, base_type_decl)
+            && type_decl.wraps_text_base(base_type_decl)
           {
             graph
               .wrapped_base_keys
@@ -1571,7 +1571,6 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
   type_graph: &TypeContainmentGraph,
 ) -> Result<TokenStream> {
   let mut token_stream_list: Vec<TokenStream> = vec![];
-  let mut helper_token_stream_list: Vec<(String, bool, bool, TokenStream)> = vec![];
   let omitted_empty_leaf_marker_type_names = empty_leaf_marker_type_names_to_omit(ir);
   let omitted_abstract_helper_type_names = omitted_abstract_helper_type_names(ir);
   let type_decl_by_name: std::collections::HashMap<_, _> = ir
@@ -1579,7 +1578,7 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
     .iter()
     .map(|ty| (ty.rust_name.as_str(), ty))
     .collect();
-  let schema_type_names: std::collections::HashSet<_> = ir
+  let elements = ir
     .types
     .iter()
     .filter(|ty| matches!(ty.kind, TypeKind::ElementStruct | TypeKind::LeafTextAlias))
@@ -1588,8 +1587,15 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
       should_emit_schema_type_decl(ty)
         || type_graph.is_wrapped_base(&local_type_key(ir, &ty.rust_name))
     })
-    .map(|ty| ty.rust_name.as_str())
-    .collect();
+    .collect::<Vec<_>>();
+  let schema_type_names: HashSet<_> = elements.iter().map(|ty| ty.rust_name.as_str()).collect();
+
+  let choices = ir
+    .types
+    .iter()
+    .filter(|ty| ty.kind == TypeKind::ChoiceEnum)
+    .map(|ty| Ok((ty.rust_name.as_str(), gen_choice(ty, ir, type_graph)?)))
+    .collect::<Result<HashMap<_, _>>>()?;
 
   for schema_enum in &ir.enums {
     token_stream_list.push(
@@ -1598,50 +1604,8 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
     );
   }
 
-  for type_decl in ir
-    .types
-    .iter()
-    .filter(|ty| matches!(ty.kind, TypeKind::ElementStruct | TypeKind::LeafTextAlias))
-    .filter(|ty| !omitted_empty_leaf_marker_type_names.contains(ty.rust_name.as_str()))
-    .filter(|ty| {
-      should_emit_schema_type_decl(ty)
-        || type_graph.is_wrapped_base(&local_type_key(ir, &ty.rust_name))
-    })
-  {
-    let attr_fields: Vec<&FieldDecl> = type_decl
-      .members
-      .iter()
-      .filter_map(|member| match member {
-        MemberDecl::Field(field) if matches!(field.wire, FieldWireDecl::Attribute { .. }) => {
-          Some(field)
-        }
-        _ => None,
-      })
-      .collect();
-    let direct_child_fields: Vec<&FieldDecl> = type_decl
-      .members
-      .iter()
-      .filter_map(|member| match member {
-        MemberDecl::Field(field)
-          if matches!(
-            field.wire,
-            FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. }
-          ) =>
-        {
-          Some(field)
-        }
-        _ => None,
-      })
-      .collect();
-    let choice_fields: Vec<&FieldDecl> = type_decl
-      .members
-      .iter()
-      .filter_map(|member| match member {
-        MemberDecl::Field(field) if matches!(field.wire, FieldWireDecl::Choice) => Some(field),
-        _ => None,
-      })
-      .collect();
-
+  for type_decl in elements {
+    let mut attr_fields: Vec<_> = type_decl.attributes().collect();
     let struct_name_ident: Ident = parse_str(&type_decl.rust_name.to_upper_camel_case())
       .map_err(|err| format!("type {} struct ident: {err}", type_decl.rust_name))?;
     let sdk_type_attrs = if let Some(raw_qname) = &type_decl.xml_qname {
@@ -1677,61 +1641,12 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
     };
     let sdk_type_derive = sdk_type_derive_tokens();
 
-    if type_decl.kind == TypeKind::LeafTextAlias {
-      let xml_content_type = type_from_decl_ref(
-        type_decl
-          .xml_content
-          .as_ref()
-          .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-        type_graph,
-      )?;
-
-      if can_alias_leaf_text_wrapper_decl(type_decl, &attr_fields) {
-        token_stream_list.push(quote! {
-          #summary_doc
-          pub type #struct_name_ident = #xml_content_type;
-        });
-
-        continue;
-      }
-
-      let mut fields: Vec<TokenStream> = vec![];
-
-      fields.extend(gen_support_fields(&type_decl.support));
-
-      for attr in &attr_fields {
-        fields.push(gen_attr_from_decl(attr, type_graph).map_err(|err| {
-          format!(
-            "type {} attr {}: {err}",
-            type_decl.rust_name, attr.rust_name
-          )
-        })?);
-      }
-
-      let sdk_text_attr = if is_list_type_ref(
-        type_decl
-          .xml_content
-          .as_ref()
-          .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-      ) {
-        quote! { #[sdk(text(list))] }
-      } else {
-        quote! { #[sdk(text)] }
-      };
-      fields.push(quote! {
-        #sdk_text_attr
-        pub xml_content: Option<#xml_content_type>,
-      });
-
+    if can_alias_leaf_text_wrapper_decl(type_decl, &attr_fields) {
+      let xml_content_type = type_from_decl_ref(xml_content_type(type_decl)?, type_graph)?;
       token_stream_list.push(quote! {
         #summary_doc
-        #sdk_type_derive
-        #sdk_type_attrs
-        pub struct #struct_name_ident {
-          #( #fields )*
-        }
+        pub type #struct_name_ident = #xml_content_type;
       });
-
       continue;
     }
 
@@ -1744,23 +1659,18 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
       continue;
     }
 
-    let derived_base_type = if let Some(base_type_decl) = type_decl
+    let base = type_decl
       .base_rust_name
       .as_deref()
-      .and_then(|base_name| type_decl_by_name.get(base_name).copied())
-      && can_wrap_derived_to_base_decl(type_decl, base_type_decl)
+      .and_then(|base_name| type_decl_by_name.get(base_name).copied());
+    let derived_base_type = if let Some(base_type_decl) = base
+      && type_decl.wraps_text_base(base_type_decl)
     {
       Some(TypeRefDecl {
         rust_type: base_type_decl.rust_name.clone(),
         module_path: None,
       })
-    } else if type_decl.base_module_path.is_some()
-      && type_decl.kind == TypeKind::ElementStruct
-      && type_decl.element_kind == Some(ElementKind::Derived)
-      && type_decl.members.is_empty()
-      && type_decl.content_model.is_none()
-      && type_decl.xml_content.is_some()
-    {
+    } else if type_decl.base_module_path.is_some() && type_decl.is_text_wrapper() {
       Some(TypeRefDecl {
         rust_type: type_decl
           .base_rust_name
@@ -1785,487 +1695,70 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
       continue;
     }
 
-    let mut fields: Vec<TokenStream> = vec![];
-    let items: Vec<TokenStream> = vec![];
+    let kind = if type_decl.kind == TypeKind::LeafTextAlias {
+      ElementKind::LeafText
+    } else {
+      type_decl
+        .element_kind
+        .ok_or_else(|| format!("missing element kind for {}", type_decl.rust_name))?
+    };
+    let base = if kind == ElementKind::Derived {
+      let base = base.ok_or_else(|| format!("missing IR base for {}", type_decl.rust_name))?;
+      inherit_attributes(&mut attr_fields, base);
+      Some(base)
+    } else {
+      None
+    };
 
-    fields.extend(gen_support_fields(&type_decl.support));
+    let mut fields = gen_support_fields(&type_decl.support);
+    for attr in attr_fields {
+      fields.push(gen_attr_from_decl(attr, type_graph).map_err(|err| {
+        format!(
+          "type {} attr {}: {err}",
+          type_decl.rust_name, attr.rust_name
+        )
+      })?);
+    }
 
-    if type_decl.element_kind == Some(ElementKind::LeafText) {
-      for attr in &attr_fields {
-        fields.push(gen_attr_from_decl(attr, type_graph).map_err(|err| {
-          format!(
-            "type {} attr {}: {err}",
-            type_decl.rust_name, attr.rust_name
-          )
-        })?);
+    let needs_text = match kind {
+      ElementKind::LeafText => true,
+      ElementKind::Composite => type_decl.xml_content.is_some(),
+      ElementKind::Leaf => false,
+      ElementKind::Derived => {
+        base.is_some_and(|ty| ty.element_kind == Some(ElementKind::LeafText))
+          && !type_decl.fields().any(|field| {
+            matches!(
+              field.wire,
+              FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. } | FieldWireDecl::Choice
+            )
+          })
       }
-
-      let simple_type_name = type_from_decl_ref(
-        type_decl
-          .xml_content
-          .as_ref()
-          .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-        type_graph,
-      )
-      .map_err(|err| format!("type {} xml content: {err}", type_decl.rust_name))?;
-      let sdk_text_attr = if is_list_type_ref(
-        type_decl
-          .xml_content
-          .as_ref()
-          .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-      ) {
+    };
+    if needs_text {
+      let content = xml_content_type(type_decl)?;
+      let ty = type_from_decl_ref(content, type_graph)
+        .map_err(|err| format!("type {} xml content: {err}", type_decl.rust_name))?;
+      let attribute = if is_list_type_ref(content) {
         quote! { #[sdk(text(list))] }
       } else {
         quote! { #[sdk(text)] }
       };
       fields.push(quote! {
-        #sdk_text_attr
-        pub xml_content: Option<#simple_type_name>,
+        #attribute
+        pub xml_content: Option<#ty>,
       });
-    } else if type_decl.element_kind == Some(ElementKind::Leaf) {
-      for attr in &attr_fields {
-        fields.push(gen_attr_from_decl(attr, type_graph)?);
-      }
-    } else if type_decl.element_kind == Some(ElementKind::Composite) {
-      for attr in &attr_fields {
-        fields.push(gen_attr_from_decl(attr, type_graph)?);
-      }
+    }
 
-      if let Some(xml_content) = type_decl.xml_content.as_ref() {
-        let simple_type_name = type_from_decl_ref(xml_content, type_graph)
-          .map_err(|err| format!("type {} xml content: {err}", type_decl.rust_name))?;
-        let sdk_text_attr = if is_list_type_ref(xml_content) {
-          quote! { #[sdk(text(list))] }
-        } else {
-          quote! { #[sdk(text)] }
-        };
-        fields.push(quote! {
-          #sdk_text_attr
-          pub xml_content: Option<#simple_type_name>,
-        });
-      }
-
-      match type_decl.content_model.unwrap_or(ContentModelDecl::None) {
-        ContentModelDecl::OneAllDirectChildren => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            &direct_child_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            true,
+    if matches!(kind, ElementKind::Composite | ElementKind::Derived) {
+      if type_decl.content_model == Some(ContentModelDecl::SequenceAnyOnly) {
+        fields.push(gen_any_only_field(type_decl)?);
+      } else {
+        for field in content_fields(type_decl, base) {
+          fields.push(gen_content_field(
+            field, type_decl, ir, type_graph, &choices,
           )?);
-        }
-        ContentModelDecl::DirectChildrenOnly => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            &direct_child_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            false,
-          )?);
-        }
-        ContentModelDecl::ChoiceOnly
-        | ContentModelDecl::OneChoiceSingle
-        | ContentModelDecl::SequenceSingleChoice => {
-          if !direct_child_fields.is_empty() {
-            fields.extend(gen_direct_child_fields_from_decl(
-              &direct_child_fields,
-              &type_decl.rust_name,
-              ir,
-              type_graph,
-              false,
-            )?);
-          } else {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          }
-        }
-        ContentModelDecl::MixedChoiceChildren => {
-          let mixed_fields: Vec<&FieldDecl> = type_decl
-            .members
-            .iter()
-            .filter_map(|member| match member {
-              MemberDecl::Field(field)
-                if matches!(
-                  field.wire,
-                  FieldWireDecl::Child { .. }
-                    | FieldWireDecl::TextChild { .. }
-                    | FieldWireDecl::Any
-                    | FieldWireDecl::Choice
-                ) =>
-              {
-                Some(field)
-              }
-              _ => None,
-            })
-            .collect();
-          fields.extend(gen_flatten_one_sequence_fields_from_decl(
-            &mixed_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            &HashSet::new(),
-          )?);
-        }
-        ContentModelDecl::SequenceAnyOnly => {
-          fields.push(gen_any_only_field(type_decl)?);
-        }
-        ContentModelDecl::SequenceDirectChildren => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            &direct_child_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            false,
-          )?);
-        }
-        ContentModelDecl::OneSequenceFlatten | ContentModelDecl::OneSequenceStructured => {
-          let flatten_fields: Vec<&FieldDecl> = type_decl
-            .members
-            .iter()
-            .filter_map(|member| match member {
-              MemberDecl::Field(field)
-                if matches!(
-                  field.wire,
-                  FieldWireDecl::Child { .. }
-                    | FieldWireDecl::TextChild { .. }
-                    | FieldWireDecl::Any
-                    | FieldWireDecl::Choice
-                ) =>
-              {
-                Some(field)
-              }
-              _ => None,
-            })
-            .collect();
-          fields.extend(gen_flatten_one_sequence_fields_from_decl(
-            &flatten_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            &HashSet::new(),
-          )?);
-        }
-        ContentModelDecl::GenericChildrenFallback => {
-          if !choice_fields.is_empty() {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          } else if !direct_child_fields.is_empty() {
-            fields.extend(gen_direct_child_fields_from_decl(
-              &direct_child_fields,
-              &type_decl.rust_name,
-              ir,
-              type_graph,
-              false,
-            )?);
-          }
-        }
-        ContentModelDecl::None => {
-          if !choice_fields.is_empty() {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          }
         }
       }
-    } else if type_decl.element_kind == Some(ElementKind::Derived) {
-      let base_class_name = type_decl
-        .base_rust_name
-        .as_deref()
-        .ok_or_else(|| format!("type {} missing IR base type", type_decl.rust_name))?;
-      let base_type_decl = type_decl_by_name
-        .get(base_class_name)
-        .copied()
-        .ok_or_else(|| format!("missing IR type for {:?}", base_class_name))?;
-      let base_direct_child_fields: Vec<&FieldDecl> = base_type_decl
-        .members
-        .iter()
-        .filter_map(|member| match member {
-          MemberDecl::Field(field)
-            if matches!(
-              field.wire,
-              FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. }
-            ) =>
-          {
-            Some(field)
-          }
-          _ => None,
-        })
-        .collect();
-
-      let mut seen_attrs: Vec<&str> = attr_fields
-        .iter()
-        .flat_map(|attr| {
-          let qname = match &attr.wire {
-            FieldWireDecl::Attribute { qname, .. } => (!qname.is_empty()).then_some(qname.as_str()),
-            _ => None,
-          };
-          [
-            qname,
-            (!attr.rust_name.is_empty()).then_some(attr.rust_name.as_str()),
-          ]
-          .into_iter()
-          .flatten()
-        })
-        .collect();
-
-      for attr in &attr_fields {
-        fields.push(gen_attr_from_decl(attr, type_graph)?);
-      }
-
-      for attr in base_type_decl
-        .members
-        .iter()
-        .filter_map(|member| match member {
-          MemberDecl::Field(field) if matches!(field.wire, FieldWireDecl::Attribute { .. }) => {
-            Some(field)
-          }
-          _ => None,
-        })
-      {
-        let FieldWireDecl::Attribute { qname, .. } = &attr.wire else {
-          continue;
-        };
-
-        if (!qname.is_empty() && seen_attrs.contains(&qname.as_str()))
-          || (!attr.rust_name.is_empty() && seen_attrs.contains(&attr.rust_name.as_str()))
-        {
-          continue;
-        }
-
-        fields.push(gen_attr_from_decl(attr, type_graph)?);
-
-        if !qname.is_empty() {
-          seen_attrs.push(qname.as_str());
-        }
-        if !attr.rust_name.is_empty() {
-          seen_attrs.push(attr.rust_name.as_str());
-        }
-      }
-
-      match type_decl.content_model.unwrap_or(ContentModelDecl::None) {
-        ContentModelDecl::OneAllDirectChildren => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            if direct_child_fields.is_empty() {
-              &base_direct_child_fields
-            } else {
-              &direct_child_fields
-            },
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            true,
-          )?);
-        }
-        ContentModelDecl::DirectChildrenOnly => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            if direct_child_fields.is_empty() {
-              &base_direct_child_fields
-            } else {
-              &direct_child_fields
-            },
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            false,
-          )?);
-        }
-        ContentModelDecl::ChoiceOnly
-        | ContentModelDecl::OneChoiceSingle
-        | ContentModelDecl::SequenceSingleChoice => {
-          if !direct_child_fields.is_empty()
-            || (choice_fields.is_empty() && !base_direct_child_fields.is_empty())
-          {
-            fields.extend(gen_direct_child_fields_from_decl(
-              if direct_child_fields.is_empty() {
-                &base_direct_child_fields
-              } else {
-                &direct_child_fields
-              },
-              &type_decl.rust_name,
-              ir,
-              type_graph,
-              false,
-            )?);
-          } else {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          }
-        }
-        ContentModelDecl::OneSequenceFlatten => {
-          let flatten_fields: Vec<&FieldDecl> = type_decl
-            .members
-            .iter()
-            .filter_map(|member| match member {
-              MemberDecl::Field(field)
-                if matches!(
-                  field.wire,
-                  FieldWireDecl::Child { .. }
-                    | FieldWireDecl::TextChild { .. }
-                    | FieldWireDecl::Any
-                    | FieldWireDecl::Choice
-                ) =>
-              {
-                Some(field)
-              }
-              _ => None,
-            })
-            .collect();
-          fields.extend(gen_flatten_one_sequence_fields_from_decl(
-            &flatten_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            &HashSet::new(),
-          )?);
-        }
-        ContentModelDecl::MixedChoiceChildren => {
-          let mixed_fields: Vec<&FieldDecl> = type_decl
-            .members
-            .iter()
-            .filter_map(|member| match member {
-              MemberDecl::Field(field)
-                if matches!(
-                  field.wire,
-                  FieldWireDecl::Child { .. }
-                    | FieldWireDecl::TextChild { .. }
-                    | FieldWireDecl::Any
-                    | FieldWireDecl::Choice
-                ) =>
-              {
-                Some(field)
-              }
-              _ => None,
-            })
-            .collect();
-          fields.extend(gen_flatten_one_sequence_fields_from_decl(
-            &mixed_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            &HashSet::new(),
-          )?);
-        }
-        ContentModelDecl::OneSequenceStructured => {
-          let structured_fields: Vec<&FieldDecl> = type_decl
-            .members
-            .iter()
-            .filter_map(|member| match member {
-              MemberDecl::Field(field)
-                if matches!(
-                  field.wire,
-                  FieldWireDecl::Child { .. }
-                    | FieldWireDecl::TextChild { .. }
-                    | FieldWireDecl::Any
-                    | FieldWireDecl::Choice
-                ) =>
-              {
-                Some(field)
-              }
-              _ => None,
-            })
-            .collect();
-          fields.extend(gen_flatten_one_sequence_fields_from_decl(
-            &structured_fields,
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            &HashSet::new(),
-          )?);
-        }
-        ContentModelDecl::GenericChildrenFallback => {
-          if !choice_fields.is_empty() {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          } else if !direct_child_fields.is_empty() || !base_direct_child_fields.is_empty() {
-            fields.extend(gen_direct_child_fields_from_decl(
-              if direct_child_fields.is_empty() {
-                &base_direct_child_fields
-              } else {
-                &direct_child_fields
-              },
-              &type_decl.rust_name,
-              ir,
-              type_graph,
-              false,
-            )?);
-          }
-        }
-        ContentModelDecl::SequenceDirectChildren => {
-          fields.extend(gen_direct_child_fields_from_decl(
-            if direct_child_fields.is_empty() {
-              &base_direct_child_fields
-            } else {
-              &direct_child_fields
-            },
-            &type_decl.rust_name,
-            ir,
-            type_graph,
-            false,
-          )?);
-        }
-        ContentModelDecl::SequenceAnyOnly => {
-          fields.push(gen_any_only_field(type_decl)?);
-        }
-        ContentModelDecl::None => {
-          if !choice_fields.is_empty() {
-            fields.extend(gen_choice_fields_from_decl(
-              &choice_fields,
-              ir,
-              type_graph,
-              &HashSet::new(),
-            )?);
-          }
-        }
-      }
-
-      if direct_child_fields.is_empty()
-        && choice_fields.is_empty()
-        && base_type_decl.element_kind == Some(ElementKind::LeafText)
-      {
-        let simple_type_name = type_from_decl_ref(
-          type_decl
-            .xml_content
-            .as_ref()
-            .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-          type_graph,
-        )?;
-        let sdk_text_attr = if is_list_type_ref(
-          type_decl
-            .xml_content
-            .as_ref()
-            .ok_or_else(|| format!("type {} missing IR xml content", type_decl.rust_name))?,
-        ) {
-          quote! { #[sdk(text(list))] }
-        } else {
-          quote! { #[sdk(text)] }
-        };
-        fields.push(quote! {
-          #sdk_text_attr
-          pub xml_content: Option<#simple_type_name>,
-        });
-      }
-    } else {
-      return Err(format!("{type_decl:?}").into());
     }
 
     if let Some(position) = &type_decl.support.child_position {
@@ -2287,60 +1780,121 @@ pub(crate) fn gen_schema_from_ir_with_type_graph(
       pub struct #struct_name_ident {
         #( #fields )*
       }
-      #( #items )*
     });
   }
 
-  for type_decl in ir
-    .types
-    .iter()
-    .filter(|type_decl| !schema_type_names.contains(type_decl.rust_name.as_str()))
-  {
-    match type_decl.kind {
-      TypeKind::ChoiceEnum => {
-        helper_token_stream_list.push((
-          type_decl.rust_name.clone(),
-          is_generated_anonymous_type_name(&type_decl.rust_name),
-          omitted_abstract_helper_type_names.contains(type_decl.rust_name.as_str()),
-          gen_choice_type_decl(type_decl, ir, type_graph)?,
-        ));
+  let mut helpers = Vec::new();
+  for ty in &ir.types {
+    let name = ty.rust_name.as_str();
+    if schema_type_names.contains(name) {
+      continue;
+    }
+    let tokens = match ty.kind {
+      TypeKind::ChoiceEnum => choices[name].declaration.clone(),
+      TypeKind::HelperStruct => gen_helper_struct_type_decl(ty, ir, type_graph, &choices)?,
+      _ => continue,
+    };
+    helpers.push(GeneratedHelper {
+      name,
+      optional: anonymous_type_base_name(name).is_some()
+        || omitted_abstract_helper_type_names.contains(name),
+      tokens,
+    });
+  }
+
+  retain_referenced_helpers(&token_stream_list, &mut helpers);
+  let rename_map = anonymous_emitted_type_rename_map(&schema_type_names, &helpers);
+  token_stream_list.extend(helpers.into_iter().map(|helper| helper.tokens));
+  let tokens = quote! { #( #token_stream_list )* };
+  Ok(if rename_map.is_empty() {
+    tokens
+  } else {
+    rename_token_stream_idents(tokens, &rename_map)
+  })
+}
+
+fn xml_content_type(ty: &TypeDecl) -> Result<&TypeRefDecl> {
+  ty.xml_content
+    .as_ref()
+    .ok_or_else(|| format!("type {} missing IR xml content", ty.rust_name).into())
+}
+
+fn inherit_attributes<'a>(attrs: &mut Vec<&'a FieldDecl>, base: &'a TypeDecl) {
+  // A derived declaration wins by either XML name or Rust field name.
+  for attr in base.attributes() {
+    let duplicate = attrs.iter().any(|own| {
+      if !attr.rust_name.is_empty() && attr.rust_name == own.rust_name {
+        return true;
       }
-      TypeKind::HelperStruct => {
-        helper_token_stream_list.push((
-          type_decl.rust_name.clone(),
-          is_generated_anonymous_type_name(&type_decl.rust_name),
-          omitted_abstract_helper_type_names.contains(type_decl.rust_name.as_str()),
-          gen_helper_struct_type_decl(type_decl, ir, type_graph)?,
-        ));
-      }
-      _ => {}
+      matches!((&attr.wire, &own.wire),
+        (FieldWireDecl::Attribute{qname: left,..}, FieldWireDecl::Attribute{qname: right,..})
+        if !left.is_empty() && left == right)
+    });
+    if !duplicate {
+      attrs.push(attr);
     }
   }
+}
 
-  let kept_helper_tokens =
-    prune_unreferenced_anonymous_emitted_types(&token_stream_list, helper_token_stream_list);
-  let non_helper_type_names: HashSet<String> = schema_type_names
-    .iter()
-    .map(|name| (*name).to_string())
-    .collect();
-  let anonymous_type_rename_map =
-    anonymous_emitted_type_rename_map(&non_helper_type_names, &kept_helper_tokens);
-
-  if !anonymous_type_rename_map.is_empty() {
-    token_stream_list = token_stream_list
-      .into_iter()
-      .map(|tokens| rename_token_stream_idents(tokens, &anonymous_type_rename_map))
-      .collect();
+fn content_fields<'a>(ty: &'a TypeDecl, base: Option<&'a TypeDecl>) -> Vec<&'a FieldDecl> {
+  let direct = |field: &&FieldDecl| {
+    matches!(
+      field.wire,
+      FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. }
+    )
+  };
+  let choices = |field: &&FieldDecl| matches!(field.wire, FieldWireDecl::Choice);
+  let direct_or_base = || {
+    let fields: Vec<_> = ty.fields().filter(direct).collect();
+    if fields.is_empty()
+      && let Some(base) = base
+    {
+      base.fields().filter(direct).collect()
+    } else {
+      fields
+    }
+  };
+  match ty.content_model.unwrap_or_default() {
+    // These models interleave named children, choices and raw XML. Use the IR
+    // order as-is, including multiple independent choices in a sequence.
+    ContentModelDecl::MixedChoiceChildren
+    | ContentModelDecl::OneSequenceFlatten
+    | ContentModelDecl::OneSequenceStructured => ty
+      .fields()
+      .filter(|field| {
+        matches!(
+          field.wire,
+          FieldWireDecl::Child { .. }
+            | FieldWireDecl::TextChild { .. }
+            | FieldWireDecl::Any
+            | FieldWireDecl::Choice
+        )
+      })
+      .collect(),
+    ContentModelDecl::OneAllDirectChildren
+    | ContentModelDecl::DirectChildrenOnly
+    | ContentModelDecl::SequenceDirectChildren => direct_or_base(),
+    ContentModelDecl::ChoiceOnly
+    | ContentModelDecl::OneChoiceSingle
+    | ContentModelDecl::SequenceSingleChoice
+      if ty.fields().any(|field| direct(&field)) =>
+    {
+      direct_or_base()
+    }
+    ContentModelDecl::ChoiceOnly
+    | ContentModelDecl::OneChoiceSingle
+    | ContentModelDecl::SequenceSingleChoice
+    | ContentModelDecl::GenericChildrenFallback => {
+      let selected: Vec<_> = ty.fields().filter(choices).collect();
+      if selected.is_empty() {
+        direct_or_base()
+      } else {
+        selected
+      }
+    }
+    ContentModelDecl::None => ty.fields().filter(choices).collect(),
+    ContentModelDecl::SequenceAnyOnly => Vec::new(),
   }
-
-  token_stream_list.extend(
-    kept_helper_tokens
-      .into_iter()
-      .map(|(_, _, _, tokens)| rename_token_stream_idents(tokens, &anonymous_type_rename_map)),
-  );
-  Ok(quote! {
-    #( #token_stream_list )*
-  })
 }
 
 fn sdk_type_derive_tokens() -> TokenStream {
@@ -2383,50 +1937,57 @@ fn gen_schema_enum_from_decl(schema_enum: &EnumDecl) -> Result<TokenStream> {
   })
 }
 
-fn gen_choice_type_decl(
-  type_decl: &TypeDecl,
-  module: &SchemaModuleDecl,
-  type_graph: &TypeContainmentGraph,
-) -> Result<TokenStream> {
-  let enum_ident: Ident = parse_str(&type_decl.rust_name.to_upper_camel_case())
-    .map_err(|err| format!("choice {} enum ident: {err}", type_decl.rust_name))?;
-  let rendered_variant_name_map = anonymous_variant_render_name_map(type_decl, module);
-  let render_context = ChoiceVariantRenderContext {
-    module,
-    type_graph,
-    rendered_variant_name_map: &rendered_variant_name_map,
-  };
-  let mut variants = Vec::new();
+// Emit the enum and its parser metadata from the same layout decision.
+// In particular, a variant must not be boxed or renamed on just one side.
+struct GeneratedChoice {
+  declaration: TokenStream,
+  attribute: TokenStream,
+}
 
-  for member in type_decl
-    .members
-    .iter()
-    .filter(|member| !matches!(member, MemberDecl::Variant(variant) if matches!(variant.wire, VariantWireDecl::Any { .. })))
-    .chain(
-      type_decl
-        .members
-        .iter()
-        .filter(|member| matches!(member, MemberDecl::Variant(variant) if matches!(variant.wire, VariantWireDecl::Any { .. }))),
-    )
-  {
+fn gen_choice(
+  ty: &TypeDecl,
+  module: &SchemaModuleDecl,
+  graph: &TypeContainmentGraph,
+) -> Result<GeneratedChoice> {
+  let name: Ident = parse_str(&ty.rust_name.to_upper_camel_case())?;
+  let names = anonymous_variant_render_name_map(ty);
+  let mut variants = Vec::new();
+  let mut fallback = Vec::new();
+  let mut items = Vec::new();
+  for member in &ty.members {
     let MemberDecl::Variant(variant) = member else {
       continue;
     };
-    variants.extend(
-      gen_choice_variant_tokens(variant, &render_context, quote! {}).map_err(|err| {
+    let rendered = names
+      .get(variant.rust_name.as_str())
+      .map_or(variant.rust_name.as_str(), String::as_str);
+    let tokens =
+      gen_choice_variant(variant, rendered, module, graph, &mut items).map_err(|err| {
         format!(
           "choice {} variant {}: {err}",
-          type_decl.rust_name, variant.rust_name
+          ty.rust_name, variant.rust_name
         )
-      })?,
-    );
-  }
-
-  Ok(quote! {
-    #[derive(Clone, Debug, PartialEq)]
-    pub enum #enum_ident {
-      #( #variants )*
+      })?;
+    if matches!(variant.wire, VariantWireDecl::Any { .. }) {
+      fallback.push(tokens);
+    } else {
+      variants.push(tokens);
     }
+  }
+  let attribute = if items.is_empty() {
+    quote! { #[sdk(choice)] }
+  } else {
+    quote! { #[sdk(choice(#(#items),*))] }
+  };
+  Ok(GeneratedChoice {
+    declaration: quote! {
+      #[derive(Clone, Debug, PartialEq)]
+      pub enum #name {
+        #( #variants )*
+        #( #fallback )*
+      }
+    },
+    attribute,
   })
 }
 
@@ -2661,131 +2222,96 @@ fn single_field_sequence_variant_ident(
   ))?)
 }
 
-struct ChoiceVariantRenderContext<'a> {
-  module: &'a SchemaModuleDecl,
-  type_graph: &'a TypeContainmentGraph,
-  rendered_variant_name_map: &'a HashMap<String, String>,
-}
-
-fn gen_choice_variant_tokens(
+fn gen_choice_variant(
   variant: &VariantDecl,
-  render_context: &ChoiceVariantRenderContext<'_>,
-  prefix_attrs: TokenStream,
-) -> Result<Vec<TokenStream>> {
-  let rendered_variant_name = render_context
-    .rendered_variant_name_map
-    .get(&variant.rust_name)
-    .map(String::as_str)
-    .unwrap_or(&variant.rust_name);
-  let variant_ident: Ident =
-    parse_str(&escape_upper_camel_case(rendered_variant_name.to_string()))?;
-  let variant_doc_attrs = choice_variant_doc_attrs(
-    variant,
-    render_context.module,
-    render_context.type_graph,
-    false,
-  );
-  let empty_leaf_variant_doc_attrs = choice_variant_doc_attrs(
-    variant,
-    render_context.module,
-    render_context.type_graph,
-    true,
-  );
-
+  rendered_name: &str,
+  module: &SchemaModuleDecl,
+  graph: &TypeContainmentGraph,
+  items: &mut Vec<TokenStream>,
+) -> Result<TokenStream> {
+  let ident: Ident = parse_str(&escape_upper_camel_case(rendered_name.to_owned()))?;
+  let mut boxed = false;
   match &variant.wire {
-    crate::sdk_code::codegen_ir::VariantWireDecl::Any { .. } => {
-      let payload_type = type_from_decl_ref(&variant.payload, render_context.type_graph)?;
-      Ok(vec![quote! {
-        #prefix_attrs
-        #variant_doc_attrs
-        #variant_ident(#payload_type),
-      }])
+    VariantWireDecl::Any { qnames } if qnames.is_empty() => items.push(quote! { any }),
+    VariantWireDecl::Any { qnames } => {
+      items.push(quote! { any(qnames = [#(#qnames),*]) });
     }
-    crate::sdk_code::codegen_ir::VariantWireDecl::Sequence { .. } => {
-      match sequence_variant_shape(variant, rendered_variant_name, render_context.module)? {
+    VariantWireDecl::Text => items.push(quote! { text }),
+    VariantWireDecl::Child { qnames } | VariantWireDecl::TextChild { qnames } => {
+      if qnames.is_empty() {
+        return Err("missing child name".into());
+      }
+      let empty = matches!(variant.wire, VariantWireDecl::Child { .. })
+        && is_empty_leaf_marker_ref_with_graph(module, &variant.payload, graph);
+      let (kind, attrs) = if matches!(variant.wire, VariantWireDecl::TextChild { .. }) {
+        let attrs = text_child_value_metadata_attrs_from_type_ref(module, &variant.payload, graph);
+        (quote! { text_child }, attrs)
+      } else if empty {
+        (quote! { empty_child }, quote! {})
+      } else if is_any_children_alias_type_ref(module, &variant.payload, graph) {
+        (quote! { any_child }, quote! {})
+      } else if choice_child_variant_can_inline(&variant.payload, module, graph) {
+        (quote! { child }, quote! {})
+      } else {
+        boxed = true;
+        (quote! { child }, quote! { boxed, })
+      };
+      for name in qnames {
+        let qname = choice_metadata_qname(name);
+        items.push(quote! { #kind(variant = #ident, #attrs qname = #qname) });
+      }
+      if empty {
+        let doc = choice_variant_doc_attrs(variant, module, graph, true);
+        return Ok(quote! { #doc #ident, });
+      }
+    }
+    VariantWireDecl::Sequence { .. } => {
+      return match sequence_variant_shape(variant, rendered_name, module)? {
         SequenceVariantShape::SingleField {
           variant_ident,
           field,
         } => {
-          let single_field_tokens = inline_single_field_sequence_variant_tokens(
-            render_context.module,
-            render_context.type_graph,
-            &variant_ident,
+          items.extend(choice_sequence_child_metadata_tokens(
             field,
-          )?
-          .expect("single-field sequence shape must render");
-          Ok(vec![quote! {
-            #prefix_attrs
-            #single_field_tokens
-          }])
+            Some(&variant_ident),
+            false,
+            module,
+            graph,
+          )?);
+          inline_single_field_sequence_variant_tokens(module, graph, &variant_ident, field)?
+            .ok_or_else(|| format!("cannot inline sequence field {}", field.rust_name).into())
         }
-        SequenceVariantShape::BoxedSequence { variant_ident, .. } => {
-          let payload_type = type_from_decl_ref(&variant.payload, render_context.type_graph)?;
-          Ok(vec![quote! {
-            #prefix_attrs
-            #variant_doc_attrs
-            #variant_ident(std::boxed::Box<#payload_type>),
-          }])
+        SequenceVariantShape::BoxedSequence {
+          variant_ident,
+          helper_fields,
+        } => {
+          let options = helper_fields.iter().all(|field| {
+            field.cardinality == Cardinality::Optional
+              && matches!(field.wire, FieldWireDecl::Child { .. })
+          });
+          let mut children = Vec::new();
+          for field in helper_fields {
+            children.extend(choice_sequence_child_metadata_tokens(
+              field, None, options, module, graph,
+            )?);
+          }
+          items.push(quote! { sequence(variant = #variant_ident #(, #children)*) });
+          let doc = choice_variant_doc_attrs(variant, module, graph, false);
+          let ty = type_from_decl_ref(&variant.payload, graph)?;
+          Ok(quote! {
+            #doc
+            #variant_ident(std::boxed::Box<#ty>),
+          })
         }
-      }
+      };
     }
-    crate::sdk_code::codegen_ir::VariantWireDecl::TextChild { qnames } => {
-      let payload_type = type_from_decl_ref(&variant.payload, render_context.type_graph)?;
-      if qnames.is_empty() {
-        return Err(variant.rust_name.clone().into());
-      }
-      Ok(vec![quote! {
-        #prefix_attrs
-        #variant_doc_attrs
-        #variant_ident(#payload_type),
-      }])
-    }
-    crate::sdk_code::codegen_ir::VariantWireDecl::Child { qnames } => {
-      let payload_type = type_from_decl_ref(&variant.payload, render_context.type_graph)?;
-      if qnames.is_empty() {
-        return Err(variant.rust_name.clone().into());
-      }
-      if is_empty_leaf_marker_ref_with_graph(
-        render_context.module,
-        &variant.payload,
-        render_context.type_graph,
-      ) {
-        Ok(vec![quote! {
-          #prefix_attrs
-          #empty_leaf_variant_doc_attrs
-          #variant_ident,
-        }])
-      } else {
-        let is_any_children_alias = is_any_children_alias_type_ref(
-          render_context.module,
-          &variant.payload,
-          render_context.type_graph,
-        );
-        let payload_tokens = if is_any_children_alias
-          || choice_child_variant_can_inline(
-            &variant.payload,
-            render_context.module,
-            render_context.type_graph,
-          ) {
-          quote! { #payload_type }
-        } else {
-          quote! { std::boxed::Box<#payload_type> }
-        };
-        Ok(vec![quote! {
-          #prefix_attrs
-          #variant_doc_attrs
-          #variant_ident(#payload_tokens),
-        }])
-      }
-    }
-    crate::sdk_code::codegen_ir::VariantWireDecl::Text => {
-      let payload_type = type_from_decl_ref(&variant.payload, render_context.type_graph)?;
-      Ok(vec![quote! {
-        #prefix_attrs
-        #variant_doc_attrs
-        #variant_ident(#payload_type),
-      }])
-    }
+  }
+  let doc = choice_variant_doc_attrs(variant, module, graph, false);
+  let ty = type_from_decl_ref(&variant.payload, graph)?;
+  if boxed {
+    Ok(quote! { #doc #ident(std::boxed::Box<#ty>), })
+  } else {
+    Ok(quote! { #doc #ident(#ty), })
   }
 }
 
@@ -2809,227 +2335,120 @@ fn sequence_payload_helper_type_decl<'a>(
   })
 }
 
-fn choice_variant_rendered_names(
-  variant: &VariantDecl,
-  _module: &SchemaModuleDecl,
-) -> Option<Vec<String>> {
-  match &variant.wire {
-    crate::sdk_code::codegen_ir::VariantWireDecl::Any { .. }
-    | crate::sdk_code::codegen_ir::VariantWireDecl::Sequence { .. }
-    | crate::sdk_code::codegen_ir::VariantWireDecl::Text
-    | crate::sdk_code::codegen_ir::VariantWireDecl::TextChild { .. }
-    | crate::sdk_code::codegen_ir::VariantWireDecl::Child { .. } => {
-      Some(vec![variant.rust_name.clone()])
-    }
-  }
-}
-
 fn is_generated_anonymous_variant_name_of_kind(name: &str, kind: &str) -> bool {
   name
     .strip_prefix(kind)
     .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_digit()))
 }
 
-fn anonymous_variant_render_name_map(
-  type_decl: &TypeDecl,
-  module: &SchemaModuleDecl,
-) -> HashMap<String, String> {
-  let Some(rendered_names) = choice_enum_rendered_variant_names(type_decl, module) else {
-    return HashMap::new();
-  };
-
-  let non_anonymous_names: HashSet<String> = rendered_names
-    .iter()
-    .filter(|name| !is_generated_anonymous_type_name(name))
-    .cloned()
-    .collect();
+fn anonymous_variant_render_name_map(ty: &TypeDecl) -> HashMap<&str, String> {
+  let names = ty.members.iter().filter_map(|member| match member {
+    MemberDecl::Variant(variant) => Some(variant.rust_name.as_str()),
+    _ => None,
+  });
   let mut result = HashMap::new();
-
   for kind in ["Choice", "Sequence"] {
-    let anonymous_names: Vec<String> = rendered_names
-      .iter()
+    let anonymous: Vec<_> = names
+      .clone()
       .filter(|name| is_generated_anonymous_variant_name_of_kind(name, kind))
-      .cloned()
       .collect();
-
-    if anonymous_names.is_empty() {
-      continue;
-    }
-
-    let normalized_names: Vec<String> = if anonymous_names.len() == 1 {
-      vec![kind.to_string()]
-    } else {
-      (1..=anonymous_names.len())
-        .map(|index| format!("{kind}{index}"))
-        .collect()
-    };
-
-    let mut occupied_names = non_anonymous_names.clone();
-    let mut can_normalize = true;
-    for normalized_name in &normalized_names {
-      if !occupied_names.insert(normalized_name.clone()) {
-        can_normalize = false;
-        break;
+    // Only the unnumbered spelling can collide with a named variant.
+    if anonymous.len() == 1 {
+      if !names.clone().any(|name| name == kind) {
+        result.insert(anonymous[0], kind.to_owned());
       }
-    }
-
-    if can_normalize {
-      for (raw_name, normalized_name) in anonymous_names.into_iter().zip(normalized_names) {
-        result.insert(raw_name, normalized_name);
+    } else {
+      for (index, name) in anonymous.into_iter().enumerate() {
+        result.insert(name, format!("{kind}{}", index + 1));
       }
     }
   }
-
   result
 }
 
-fn choice_enum_rendered_variant_names(
-  type_decl: &TypeDecl,
-  module: &SchemaModuleDecl,
-) -> Option<Vec<String>> {
-  fn collect(
-    type_decl: &TypeDecl,
-    module: &SchemaModuleDecl,
-    visiting: &mut HashSet<String>,
-    names: &mut Vec<String>,
-  ) -> Option<()> {
-    if !visiting.insert(type_decl.rust_name.clone()) {
-      return None;
-    }
-
-    for member in &type_decl.members {
-      let MemberDecl::Variant(variant) = member else {
-        visiting.remove(&type_decl.rust_name);
-        return None;
-      };
-      if let Some(rendered_variant_names) = choice_variant_rendered_names(variant, module) {
-        names.extend(rendered_variant_names);
-      } else {
-        visiting.remove(&type_decl.rust_name);
-        return None;
-      }
-    }
-
-    visiting.remove(&type_decl.rust_name);
-    Some(())
-  }
-
-  let mut visiting = HashSet::new();
-  let mut names = Vec::new();
-  collect(type_decl, module, &mut visiting, &mut names)?;
-  Some(names)
+struct GeneratedHelper<'a> {
+  name: &'a str,
+  optional: bool,
+  tokens: TokenStream,
 }
 
-fn is_generated_anonymous_type_name(name: &str) -> bool {
-  let Some(last_non_digit_idx) = name.rfind(|ch: char| !ch.is_ascii_digit()) else {
-    return false;
-  };
-
-  last_non_digit_idx + 1 < name.len()
-    && (name[..=last_non_digit_idx].ends_with("Choice")
-      || name[..=last_non_digit_idx].ends_with("Sequence"))
-}
-
-fn prune_unreferenced_anonymous_emitted_types(
-  non_helper_tokens: &[TokenStream],
-  helper_tokens: Vec<(String, bool, bool, TokenStream)>,
-) -> Vec<(String, bool, bool, TokenStream)> {
-  let mut kept = helper_tokens;
-
-  loop {
-    let rendered_non_helper: Vec<String> =
-      non_helper_tokens.iter().map(ToString::to_string).collect();
-    let rendered_helper: Vec<String> = kept
-      .iter()
-      .map(|(_, _, _, tokens)| tokens.to_string())
-      .collect();
-    let before_len = kept.len();
-
-    kept.retain(|(rust_name, is_anonymous, prune_if_unreferenced, _)| {
-      if !*is_anonymous && !*prune_if_unreferenced {
-        return true;
+// Walk emitted Rust identifiers, not their string representation. A helper
+// mentioned only by a doc comment or an unreachable cycle is not a dependency.
+fn retain_referenced_helpers(roots: &[TokenStream], helpers: &mut Vec<GeneratedHelper<'_>>) {
+  fn visit(tokens: &TokenStream, unseen: &mut HashMap<&str, usize>, queue: &mut Vec<usize>) {
+    for token in tokens.clone() {
+      if unseen.is_empty() {
+        break;
       }
-
-      let total_refs = rendered_non_helper
-        .iter()
-        .chain(rendered_helper.iter())
-        .map(|rendered| count_ident_occurrences(rendered, rust_name))
-        .sum::<usize>();
-
-      total_refs > 1
-    });
-
-    if kept.len() == before_len {
-      break;
+      match token {
+        TokenTree::Group(group) => visit(&group.stream(), unseen, queue),
+        TokenTree::Ident(ident) => {
+          if let Some(index) = unseen.remove(ident.to_string().as_str()) {
+            queue.push(index);
+          }
+        }
+        _ => {}
+      }
     }
   }
 
-  kept
-}
-
-fn anonymous_emitted_type_rename_map(
-  non_helper_type_names: &HashSet<String>,
-  helper_tokens: &[(String, bool, bool, TokenStream)],
-) -> HashMap<String, String> {
-  let helper_names: HashSet<String> = helper_tokens
+  let mut unseen: HashMap<_, _> = helpers
     .iter()
-    .map(|(rust_name, _, _, _)| rust_name.clone())
+    .enumerate()
+    .filter(|(_, helper)| helper.optional)
+    .map(|(index, helper)| (helper.name, index))
     .collect();
-  let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-
-  for (rust_name, is_anonymous, _, _) in helper_tokens {
-    if !*is_anonymous {
-      continue;
-    }
-
-    let Some(base_name) = anonymous_type_base_name(rust_name) else {
-      continue;
-    };
-    groups
-      .entry(base_name.to_string())
-      .or_default()
-      .push(rust_name.clone());
+  if unseen.is_empty() {
+    return;
   }
-
-  for (base_name, raw_names) in &mut groups {
-    if helper_names.contains(base_name) && !raw_names.iter().any(|name| name == base_name) {
-      raw_names.insert(0, base_name.clone());
+  let mut queue = Vec::new();
+  for tokens in roots
+    .iter()
+    .chain(helpers.iter().filter(|h| !h.optional).map(|h| &h.tokens))
+  {
+    visit(tokens, &mut unseen, &mut queue);
+    if unseen.is_empty() {
+      return;
     }
   }
+  while let Some(index) = queue.pop() {
+    visit(&helpers[index].tokens, &mut unseen, &mut queue);
+  }
+  helpers.retain(|helper| !unseen.contains_key(helper.name));
+}
 
+fn anonymous_emitted_type_rename_map<'a>(
+  non_helper_type_names: &HashSet<&str>,
+  helpers: &[GeneratedHelper<'a>],
+) -> HashMap<&'a str, String> {
+  let helper_names: HashSet<_> = helpers.iter().map(|helper| helper.name).collect();
+  let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+  for helper in helpers {
+    if let Some(base) = anonymous_type_base_name(helper.name) {
+      groups.entry(base).or_default().push(helper.name);
+    }
+  }
   let mut rename_map = HashMap::new();
-
-  for (base_name, raw_names) in groups {
-    let normalized_names: Vec<String> = if raw_names.len() == 1 {
-      vec![base_name.clone()]
-    } else {
-      std::iter::once(base_name.clone())
-        .chain((2..=raw_names.len()).map(|index| format!("{base_name}{index}")))
-        .collect()
-    };
-
-    let mut occupied_names = non_helper_type_names.clone();
-    occupied_names.extend(
-      helper_names
-        .iter()
-        .filter(|name| !raw_names.contains(*name))
-        .cloned(),
-    );
-
-    if normalized_names
-      .iter()
-      .any(|normalized_name| occupied_names.contains(normalized_name))
-    {
+  for (base, mut names) in groups {
+    if helper_names.contains(base) {
+      names.insert(0, base);
+    }
+    let normalized: Vec<_> = std::iter::once(base.to_owned())
+      .chain((2..=names.len()).map(|i| format!("{base}{i}")))
+      .collect();
+    if normalized.iter().any(|name| {
+      non_helper_type_names.contains(name.as_str())
+        || (helper_names.contains(name.as_str()) && !names.contains(&name.as_str()))
+    }) {
       continue;
     }
 
-    for (raw_name, normalized_name) in raw_names.into_iter().zip(normalized_names) {
-      if raw_name != normalized_name {
-        rename_map.insert(raw_name, normalized_name);
+    for (raw_name, name) in names.into_iter().zip(normalized) {
+      if raw_name != name {
+        rename_map.insert(raw_name, name);
       }
     }
   }
-
   rename_map
 }
 
@@ -3045,7 +2464,7 @@ fn anonymous_type_base_name(name: &str) -> Option<&str> {
 
 fn rename_token_stream_idents(
   tokens: TokenStream,
-  rename_map: &HashMap<String, String>,
+  rename_map: &HashMap<&str, String>,
 ) -> TokenStream {
   tokens
     .into_iter()
@@ -3059,7 +2478,7 @@ fn rename_token_stream_idents(
         TokenTree::Group(new_group)
       }
       TokenTree::Ident(ident) => rename_map
-        .get(&ident.to_string())
+        .get(ident.to_string().as_str())
         .map(|renamed| TokenTree::Ident(TokenIdent::new(renamed, ident.span())))
         .unwrap_or(TokenTree::Ident(ident)),
       other => other,
@@ -3067,66 +2486,26 @@ fn rename_token_stream_idents(
     .collect()
 }
 
-fn count_ident_occurrences(haystack: &str, needle: &str) -> usize {
-  if needle.is_empty() {
-    return 0;
-  }
-
-  let haystack_bytes = haystack.as_bytes();
-  let needle_bytes = needle.as_bytes();
-  let mut count = 0;
-  let mut start = 0;
-
-  while let Some(offset) = haystack[start..].find(needle) {
-    let absolute = start + offset;
-    let before = absolute
-      .checked_sub(1)
-      .and_then(|idx| haystack_bytes.get(idx))
-      .copied();
-    let after = haystack_bytes.get(absolute + needle_bytes.len()).copied();
-
-    if !before.is_some_and(is_rust_ident_char) && !after.is_some_and(is_rust_ident_char) {
-      count += 1;
-    }
-
-    start = absolute + needle_bytes.len();
-  }
-
-  count
-}
-
-fn is_rust_ident_char(ch: u8) -> bool {
-  ch.is_ascii_alphanumeric() || ch == b'_'
-}
-
 fn gen_helper_struct_type_decl(
   type_decl: &TypeDecl,
   module: &SchemaModuleDecl,
   type_graph: &TypeContainmentGraph,
+  choices: &HashMap<&str, GeneratedChoice>,
 ) -> Result<TokenStream> {
   let struct_ident: Ident = parse_str(&type_decl.rust_name.to_upper_camel_case())?;
-  let helper_fields: Vec<&FieldDecl> = type_decl
-    .members
-    .iter()
-    .filter_map(|member| match member {
-      MemberDecl::Field(field)
-        if matches!(
-          field.wire,
-          FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. } | FieldWireDecl::Any
-        ) =>
-      {
-        Some(field)
-      }
-      _ => None,
+  let fields = type_decl
+    .fields()
+    .filter(|field| {
+      matches!(
+        field.wire,
+        FieldWireDecl::Child { .. }
+          | FieldWireDecl::TextChild { .. }
+          | FieldWireDecl::Any
+          | FieldWireDecl::Choice
+      )
     })
-    .collect();
-  let fields = gen_flatten_one_sequence_fields_from_decl(
-    &helper_fields,
-    &type_decl.rust_name,
-    module,
-    type_graph,
-    &HashSet::new(),
-  )?;
+    .map(|field| gen_content_field(field, type_decl, module, type_graph, choices))
+    .collect::<Result<Vec<_>>>()?;
   let sdk_type_derive = sdk_type_derive_tokens();
   Ok(quote! {
     #sdk_type_derive
@@ -3252,7 +2631,6 @@ fn is_numeric_literal(value: &str) -> bool {
 fn gen_attr_from_decl(attr: &FieldDecl, type_graph: &TypeContainmentGraph) -> Result<TokenStream> {
   let FieldWireDecl::Attribute {
     qname,
-    bit,
     list,
     read_aliases,
     empty_as_none,
@@ -3262,13 +2640,6 @@ fn gen_attr_from_decl(attr: &FieldDecl, type_graph: &TypeContainmentGraph) -> Re
   };
   let attr_name_ident: Ident = parse_str(&attr.rust_name)?;
   let type_ident = type_from_decl_ref(&attr.type_ref, type_graph)?;
-  let bit_attrs = if let Some(bit) = bit {
-    quote! {
-      #[sdk(bit = #bit)]
-    }
-  } else {
-    quote! {}
-  };
   let list_attr = list.then_some(quote! { list, });
   let read_alias_attrs = read_aliases
     .iter()
@@ -3413,14 +2784,12 @@ fn gen_attr_from_decl(attr: &FieldDecl, type_graph: &TypeContainmentGraph) -> Re
       #property_comments_doc
       #sdk_attr_attrs
       #( #validator_attrs )*
-      #bit_attrs
       pub #attr_name_ident: #type_ident,
     },
     Cardinality::Optional => quote! {
       #property_comments_doc
       #sdk_attr_attrs
       #( #validator_attrs )*
-      #bit_attrs
       pub #attr_name_ident: Option<#type_ident>,
     },
     Cardinality::Many => {
@@ -3605,19 +2974,8 @@ fn direct_child_field_needs_box(
   field: &FieldDecl,
   module: &SchemaModuleDecl,
   type_graph: &TypeContainmentGraph,
-  force_optional_when_not_repeated: bool,
+  effective_cardinality: Cardinality,
 ) -> bool {
-  let effective_cardinality =
-    if force_optional_when_not_repeated && !matches!(field.cardinality, Cardinality::Many) {
-      Cardinality::Optional
-    } else {
-      field.cardinality
-    };
-
-  if is_any_children_alias_type_ref(module, &field.type_ref, type_graph) {
-    return false;
-  }
-
   match &field.wire {
     FieldWireDecl::Child { .. } => {}
     FieldWireDecl::TextChild { .. }
@@ -3698,85 +3056,6 @@ fn gen_support_fields(support: &SystemSupportDecl) -> Vec<TokenStream> {
   fields
 }
 
-fn choice_type_accepts_text(module: &SchemaModuleDecl, rust_type: &str) -> bool {
-  module
-    .types
-    .iter()
-    .find(|type_decl| type_decl.rust_name == rust_type && type_decl.kind == TypeKind::ChoiceEnum)
-    .map(|type_decl| {
-      type_decl.members.iter().any(|member| {
-        matches!(
-          member,
-          MemberDecl::Variant(VariantDecl {
-            wire: VariantWireDecl::Text,
-            ..
-          })
-        )
-      })
-    })
-    .unwrap_or(false)
-}
-
-fn choice_type_accepts_any(module: &SchemaModuleDecl, rust_type: &str) -> bool {
-  fn type_accepts_any_recursive(
-    module: &SchemaModuleDecl,
-    rust_type: &str,
-    visited: &mut HashSet<String>,
-  ) -> bool {
-    if !visited.insert(rust_type.to_string()) {
-      return false;
-    }
-
-    let result = module
-      .types
-      .iter()
-      .find(|type_decl| type_decl.rust_name == rust_type)
-      .map(|type_decl| match type_decl.kind {
-        TypeKind::ChoiceEnum => type_decl.members.iter().any(|member| match member {
-          MemberDecl::Variant(VariantDecl {
-            wire: VariantWireDecl::Any { qnames },
-            ..
-          }) => qnames.is_empty(),
-          MemberDecl::Variant(VariantDecl {
-            wire: VariantWireDecl::Child { .. },
-            payload,
-            ..
-          })
-          | MemberDecl::Variant(VariantDecl {
-            wire: VariantWireDecl::Sequence { .. },
-            payload,
-            ..
-          })
-          | MemberDecl::Variant(VariantDecl {
-            wire: VariantWireDecl::TextChild { .. },
-            payload,
-            ..
-          }) => type_accepts_any_recursive(module, &payload.rust_type, visited),
-          _ => false,
-        }),
-        TypeKind::HelperStruct => type_decl.members.iter().any(|member| match member {
-          MemberDecl::Field(FieldDecl {
-            wire: FieldWireDecl::Any,
-            ..
-          }) => true,
-          MemberDecl::Field(FieldDecl {
-            wire: FieldWireDecl::Choice,
-            type_ref,
-            ..
-          }) => type_accepts_any_recursive(module, &type_ref.rust_type, visited),
-          _ => false,
-        }),
-        _ => false,
-      })
-      .unwrap_or(false);
-
-    visited.remove(rust_type);
-    result
-  }
-
-  type_accepts_any_recursive(module, rust_type, &mut HashSet::new())
-}
-
 fn choice_metadata_qname(qname: &str) -> String {
   schema_qname_element_name(qname).to_string()
 }
@@ -3819,384 +3098,161 @@ fn choice_sequence_child_metadata_tokens(
   })
 }
 
-fn choice_variant_metadata_tokens(
-  variant: &VariantDecl,
-  type_decl: &TypeDecl,
+fn field_storage_type(cardinality: Cardinality, ty: impl quote::ToTokens) -> TokenStream {
+  match cardinality {
+    Cardinality::One => quote! { #ty },
+    Cardinality::Optional => quote! { Option<#ty> },
+    Cardinality::Many => quote! { Vec<#ty> },
+  }
+}
+
+fn gen_content_field(
+  field: &FieldDecl,
+  owner: &TypeDecl,
   module: &SchemaModuleDecl,
   type_graph: &TypeContainmentGraph,
-) -> Result<Vec<TokenStream>> {
-  let rendered_variant_name_map = anonymous_variant_render_name_map(type_decl, module);
-  let rendered_variant_name = rendered_variant_name_map
-    .get(&variant.rust_name)
-    .map(String::as_str)
-    .unwrap_or(&variant.rust_name);
-  let variant_ident: Ident =
-    parse_str(&escape_upper_camel_case(rendered_variant_name.to_string()))?;
-  match &variant.wire {
-    VariantWireDecl::Any { qnames } if qnames.is_empty() => Ok(vec![quote! { any }]),
-    VariantWireDecl::Any { qnames } => {
-      let qnames = qnames
-        .iter()
-        .map(|qname| LitStr::new(qname, Span::call_site()));
-      Ok(vec![quote! { any(qnames = [#(#qnames),*]) }])
+  choices: &HashMap<&str, GeneratedChoice>,
+) -> Result<TokenStream> {
+  let field_name_ident: Ident = parse_str(&field.rust_name)?;
+  let field_type = type_from_decl_ref(&field.type_ref, type_graph)?;
+  if matches!(field.wire, FieldWireDecl::Choice) {
+    let choice = choices
+      .get(field.type_ref.rust_type.as_str())
+      .ok_or_else(|| {
+        format!(
+          "missing choice {} for field {}.{}",
+          field.type_ref.rust_type, owner.rust_name, field.rust_name
+        )
+      })?;
+    let attribute = &choice.attribute;
+    let ty = field_storage_type(field.cardinality, field_type);
+    return Ok(quote! {
+      #attribute
+      pub #field_name_ident: #ty,
+    });
+  }
+  if matches!(field.wire, FieldWireDecl::Any) {
+    let doc = field.docs.as_str();
+    let ty = field_storage_type(field.cardinality, field_type);
+    return Ok(quote! {
+      #[doc = #doc]
+      #[sdk(any)]
+      pub #field_name_ident: #ty,
+    });
+  }
+
+  let owner_rust_name = &owner.rust_name;
+  let empty_leaf_marker_doc = empty_leaf_marker_doc_for_ref(module, &field.type_ref, type_graph);
+  let property_comments_owned = empty_leaf_marker_doc
+    .and_then(meaningful_doc_text)
+    .or_else(|| meaningful_doc_text(&field.docs))
+    .unwrap_or_else(|| " _".to_string());
+  let property_comments = property_comments_owned.as_str();
+  let is_any_children_alias = is_any_children_alias_type_ref(module, &field.type_ref, type_graph);
+  let sdk_field_attrs = match &field.wire {
+    FieldWireDecl::Child { qname } if empty_leaf_marker_doc.is_some() => {
+      let qname = sdk_element_qname(qname);
+      quote! { #[sdk(empty_child(qname = #qname))] }
     }
-    VariantWireDecl::Text => Ok(vec![quote! { text }]),
-    VariantWireDecl::TextChild { qnames } => Ok(
-      qnames
+    FieldWireDecl::Child { qname } if is_any_children_alias => {
+      let qname = sdk_element_qname(qname);
+      quote! { #[sdk(any_child(qname = #qname))] }
+    }
+    FieldWireDecl::Child { qname } if qname == "mc:AlternateContent" => {
+      let qname = sdk_element_qname(qname);
+      let children = owner
+        .support
+        .alternate_content_children
+        .get(&field.rust_name)
+        .ok_or_else(|| {
+          format!(
+            "static MCE field {owner_rust_name}.{} must declare children",
+            field.rust_name
+          )
+        })?
         .iter()
-        .map(|qname| {
-          let metadata_attrs =
-            text_child_value_metadata_attrs_from_type_ref(module, &variant.payload, type_graph);
-          let qname = choice_metadata_qname(qname);
-          quote! { text_child(variant = #variant_ident, #metadata_attrs qname = #qname) }
-        })
-        .collect(),
-    ),
-    VariantWireDecl::Child { qnames } => {
-      let is_any_children_alias =
-        is_any_children_alias_type_ref(module, &variant.payload, type_graph);
-      let is_empty_leaf_marker =
-        is_empty_leaf_marker_ref_with_graph(module, &variant.payload, type_graph);
-      let item_name = if is_empty_leaf_marker {
-        quote! { empty_child }
-      } else if is_any_children_alias {
-        quote! { any_child }
+        .map(|child| parse_str::<Ident>(child))
+        .collect::<syn::Result<Vec<_>>>()?;
+      quote! { #[sdk(mce(qname = #qname, children = [#(#children),*]))] }
+    }
+    FieldWireDecl::Child { qname } => {
+      let qname = sdk_element_qname(qname);
+      if type_decl_for_ref(module, &field.type_ref)
+        .is_some_and(|ty| ty.kind == TypeKind::HelperStruct)
+      {
+        quote! { #[sdk(sequence(qname = #qname))] }
       } else {
-        quote! { child }
-      };
-      Ok(
-        qnames
-          .iter()
-          .map(|qname| {
-            let qname = choice_metadata_qname(qname);
-            let boxed = (!is_empty_leaf_marker
-              && !is_any_children_alias
-              && !choice_child_variant_can_inline(&variant.payload, module, type_graph))
-            .then(|| quote! { boxed, });
-            quote! { #item_name(variant = #variant_ident, #boxed qname = #qname) }
-          })
-          .collect(),
-      )
-    }
-    VariantWireDecl::Sequence { .. } => {
-      match sequence_variant_shape(variant, rendered_variant_name, module)? {
-        SequenceVariantShape::SingleField {
-          variant_ident,
-          field,
-        } => Ok(
-          choice_sequence_child_metadata_tokens(
-            field,
-            Some(&variant_ident),
-            false,
-            module,
-            type_graph,
-          )?
-          .into_iter()
-          .collect(),
-        ),
-        SequenceVariantShape::BoxedSequence {
-          variant_ident,
-          helper_fields,
-        } => {
-          let include_option_field = helper_fields.iter().all(|field| {
-            field.cardinality == Cardinality::Optional
-              && matches!(field.wire, FieldWireDecl::Child { .. })
-          });
-          let mut children = Vec::new();
-          for field in helper_fields {
-            if let Some(child) = choice_sequence_child_metadata_tokens(
-              field,
-              None,
-              include_option_field,
-              module,
-              type_graph,
-            )? {
-              children.push(child);
-            }
-          }
-
-          Ok(vec![quote! {
-            sequence(variant = #variant_ident #(, #children)*)
-          }])
-        }
-      }
-    }
-  }
-}
-
-fn choice_field_metadata_tokens(
-  module: &SchemaModuleDecl,
-  rust_type: &str,
-  type_graph: &TypeContainmentGraph,
-) -> Result<Vec<TokenStream>> {
-  let Some(type_decl) = module
-    .types
-    .iter()
-    .find(|type_decl| type_decl.rust_name == rust_type && type_decl.kind == TypeKind::ChoiceEnum)
-  else {
-    return Ok(Vec::new());
-  };
-
-  let mut tokens = Vec::new();
-  for member in &type_decl.members {
-    let MemberDecl::Variant(variant) = member else {
-      continue;
-    };
-    tokens.extend(choice_variant_metadata_tokens(
-      variant, type_decl, module, type_graph,
-    )?);
-  }
-  Ok(tokens)
-}
-
-fn gen_direct_child_fields_from_decl(
-  fields: &[&FieldDecl],
-  owner_rust_name: &str,
-  module: &SchemaModuleDecl,
-  type_graph: &TypeContainmentGraph,
-  force_optional_when_not_repeated: bool,
-) -> Result<Vec<TokenStream>> {
-  let mut tokens = Vec::new();
-  let alternate_content_children = module
-    .types
-    .iter()
-    .find(|type_decl| type_decl.rust_name == owner_rust_name)
-    .map(|type_decl| &type_decl.support.alternate_content_children);
-
-  for field in fields {
-    let field_name_ident: Ident = parse_str(&field.rust_name)?;
-    let empty_leaf_marker_doc = empty_leaf_marker_doc_for_ref(module, &field.type_ref, type_graph);
-    let field_type = type_from_decl_ref(&field.type_ref, type_graph)?;
-    let property_comments_owned = empty_leaf_marker_doc
-      .and_then(meaningful_doc_text)
-      .or_else(|| meaningful_doc_text(&field.docs))
-      .unwrap_or_else(|| " _".to_string());
-    let property_comments = property_comments_owned.as_str();
-    let is_any_children_alias = is_any_children_alias_type_ref(module, &field.type_ref, type_graph);
-    let sdk_field_attrs = match &field.wire {
-      FieldWireDecl::Child { qname } if empty_leaf_marker_doc.is_some() => {
-        let qname = sdk_element_qname(qname);
-        quote! { #[sdk(empty_child(qname = #qname))] }
-      }
-      FieldWireDecl::Child { qname } if is_any_children_alias => {
-        let qname = sdk_element_qname(qname);
-        quote! { #[sdk(any_child(qname = #qname))] }
-      }
-      FieldWireDecl::Child { qname } if qname == "mc:AlternateContent" => {
-        let qname = sdk_element_qname(qname);
-        let children = alternate_content_children
-          .and_then(|children| children.get(&field.rust_name))
-          .ok_or_else(|| {
-            format!(
-              "static MCE field {owner_rust_name}.{} must declare children",
-              field.rust_name
-            )
-          })?
-          .iter()
-          .map(|child| parse_str::<Ident>(child))
-          .collect::<syn::Result<Vec<_>>>()?;
-        quote! { #[sdk(mce(qname = #qname, children = [#(#children),*]))] }
-      }
-      FieldWireDecl::Child { qname } => {
-        let qname = sdk_element_qname(qname);
         quote! { #[sdk(child(qname = #qname))] }
       }
-      FieldWireDecl::TextChild { qname } => {
-        let list_attr = is_list_type_ref(&field.type_ref).then_some(quote! { list, });
-        let qname = sdk_element_qname(qname);
-        quote! { #[sdk(text_child(#list_attr qname = #qname))] }
-      }
-      _ => return Err(format!("expected direct child field, got {:?}", field.wire).into()),
-    };
+    }
+    FieldWireDecl::TextChild { qname } => {
+      let list_attr = is_list_type_ref(&field.type_ref).then_some(quote! { list, });
+      let qname = sdk_element_qname(qname);
+      quote! { #[sdk(text_child(#list_attr qname = #qname))] }
+    }
+    _ => return Err(format!("expected direct child field, got {:?}", field.wire).into()),
+  };
 
-    let field_type = if empty_leaf_marker_doc.is_some() {
-      parse_str("()")?
-    } else {
-      field_type
-    };
-    let wrap_box = empty_leaf_marker_doc.is_none()
-      && !is_any_children_alias
-      && !is_list_type_ref(&field.type_ref)
-      && direct_child_field_needs_box(
-        owner_rust_name,
-        field,
-        module,
-        type_graph,
-        force_optional_when_not_repeated,
-      );
+  let field_type = if empty_leaf_marker_doc.is_some() {
+    parse_str("()")?
+  } else {
+    field_type
+  };
+  let effective_cardinality = if owner.content_model == Some(ContentModelDecl::OneAllDirectChildren)
+    && field.cardinality != Cardinality::Many
+  {
+    Cardinality::Optional
+  } else {
+    field.cardinality
+  };
 
-    let effective_cardinality =
-      if force_optional_when_not_repeated && !matches!(field.cardinality, Cardinality::Many) {
-        Cardinality::Optional
-      } else {
-        field.cardinality
-      };
-
-    let field_tokens = match effective_cardinality {
-      Cardinality::Many => quote! {
-        #[doc = #property_comments]
-        #sdk_field_attrs
-        pub #field_name_ident: Vec<#field_type>,
-      },
-      Cardinality::Optional if wrap_box => quote! {
-        #[doc = #property_comments]
-        #sdk_field_attrs
-        pub #field_name_ident: Option<std::boxed::Box<#field_type>>,
-      },
-      Cardinality::Optional => quote! {
-        #[doc = #property_comments]
-        #sdk_field_attrs
-        pub #field_name_ident: Option<#field_type>,
-      },
-      Cardinality::One if wrap_box => quote! {
-        #[doc = #property_comments]
-        #sdk_field_attrs
-        pub #field_name_ident: std::boxed::Box<#field_type>,
-      },
-      Cardinality::One => quote! {
-        #[doc = #property_comments]
-        #sdk_field_attrs
-        pub #field_name_ident: #field_type,
-      },
-    };
-
-    tokens.push(field_tokens);
+  let can_box =
+    empty_leaf_marker_doc.is_none() && !is_any_children_alias && !is_list_type_ref(&field.type_ref);
+  let needs_box = can_box
+    && direct_child_field_needs_box(
+      owner_rust_name,
+      field,
+      module,
+      type_graph,
+      effective_cardinality,
+    );
+  let requested = owner.support.boxed_children.contains(&field.rust_name);
+  if requested && (!can_box || needs_box) {
+    return Err(
+      format!(
+        "BoxedChildren no longer changes storage for {owner_rust_name}.{}",
+        field.rust_name
+      )
+      .into(),
+    );
   }
+  let wrap_box = needs_box || requested;
 
-  Ok(tokens)
+  let ty = if wrap_box && effective_cardinality != Cardinality::Many {
+    field_storage_type(
+      effective_cardinality,
+      quote! { std::boxed::Box<#field_type> },
+    )
+  } else {
+    field_storage_type(effective_cardinality, field_type)
+  };
+  Ok(quote! {
+    #[doc = #property_comments]
+    #sdk_field_attrs
+    pub #field_name_ident: #ty,
+  })
 }
 
-fn gen_any_only_field(type_decl: &TypeDecl) -> Result<TokenStream> {
-  let field = type_decl
-    .members
-    .iter()
-    .find_map(|member| match member {
-      MemberDecl::Field(field) if matches!(field.wire, FieldWireDecl::Any) => Some(field),
-      _ => None,
-    })
-    .ok_or_else(|| format!("type {} missing IR any field", type_decl.rust_name))?;
-  let payload = quote! { std::boxed::Box<[u8]> };
-  let field_type = match field.cardinality {
-    Cardinality::One => payload,
-    Cardinality::Optional => quote! { Option<#payload> },
-    Cardinality::Many => quote! { Vec<#payload> },
-  };
+fn gen_any_only_field(ty: &TypeDecl) -> Result<TokenStream> {
+  let field = ty
+    .fields()
+    .find(|field| matches!(field.wire, FieldWireDecl::Any))
+    .ok_or_else(|| format!("type {} missing IR any field", ty.rust_name))?;
+  let field_type = field_storage_type(field.cardinality, quote! { std::boxed::Box<[u8]> });
   Ok(quote! {
     #[sdk(any)]
     pub xml_children: #field_type,
   })
-}
-
-fn gen_flatten_one_sequence_fields_from_decl(
-  fields: &[&FieldDecl],
-  owner_rust_name: &str,
-  module: &SchemaModuleDecl,
-  type_graph: &TypeContainmentGraph,
-  _choice_dispatch_field_names: &HashSet<String>,
-) -> Result<Vec<TokenStream>> {
-  let mut tokens = Vec::new();
-
-  for field in fields {
-    match &field.wire {
-      FieldWireDecl::Choice => {
-        tokens.extend(gen_choice_fields_from_decl(
-          std::slice::from_ref(field),
-          module,
-          type_graph,
-          &HashSet::new(),
-        )?);
-      }
-      FieldWireDecl::Any => {
-        let field_name_ident: Ident = parse_str(&field.rust_name)?;
-        let property_comments = field.docs.as_str();
-        let field_type = type_from_decl_ref(&field.type_ref, type_graph)?;
-        tokens.push(match field.cardinality {
-          Cardinality::Many => quote! {
-            #[doc = #property_comments]
-            #[sdk(any)]
-            pub #field_name_ident: Vec<#field_type>,
-          },
-          Cardinality::Optional => quote! {
-            #[doc = #property_comments]
-            #[sdk(any)]
-            pub #field_name_ident: Option<#field_type>,
-          },
-          Cardinality::One => quote! {
-            #[doc = #property_comments]
-            #[sdk(any)]
-            pub #field_name_ident: #field_type,
-          },
-        });
-      }
-      FieldWireDecl::Child { .. } | FieldWireDecl::TextChild { .. } => {
-        tokens.extend(gen_direct_child_fields_from_decl(
-          std::slice::from_ref(field),
-          owner_rust_name,
-          module,
-          type_graph,
-          false,
-        )?);
-      }
-      _ => return Err(format!("expected flatten one-sequence field, got {:?}", field.wire).into()),
-    }
-  }
-
-  Ok(tokens)
-}
-
-fn gen_choice_fields_from_decl(
-  fields: &[&FieldDecl],
-  module: &SchemaModuleDecl,
-  type_graph: &TypeContainmentGraph,
-  _choice_dispatch_field_names: &HashSet<String>,
-) -> Result<Vec<TokenStream>> {
-  let mut tokens = Vec::new();
-
-  for field in fields {
-    let field_name_ident: Ident = parse_str(&field.rust_name)?;
-    let field_type = type_from_decl_ref(&field.type_ref, type_graph)?;
-    let choice_accepts_text = choice_type_accepts_text(module, &field.type_ref.rust_type);
-    let choice_accepts_any = choice_type_accepts_any(module, &field.type_ref.rust_type);
-    let mut choice_items =
-      choice_field_metadata_tokens(module, &field.type_ref.rust_type, type_graph)?;
-    if choice_accepts_text
-      && !choice_items
-        .iter()
-        .any(|tokens| tokens.to_string().starts_with("text"))
-    {
-      choice_items.push(quote! { text });
-    }
-    if choice_accepts_any
-      && !choice_items
-        .iter()
-        .any(|tokens| tokens.to_string().starts_with("any"))
-    {
-      choice_items.push(quote! { any });
-    }
-    let mut choice_field_attrs = Vec::new();
-    if choice_items.is_empty() {
-      choice_field_attrs.push(quote! { #[sdk(choice)] });
-    } else {
-      choice_field_attrs.push(quote! { #[sdk(choice(#(#choice_items),*))] });
-    };
-
-    match field.cardinality {
-      Cardinality::Many => tokens.push(quote! {
-        #( #choice_field_attrs )*
-        pub #field_name_ident: Vec<#field_type>,
-      }),
-      Cardinality::Optional => tokens.push(quote! {
-        #( #choice_field_attrs )*
-        pub #field_name_ident: Option<#field_type>,
-      }),
-      Cardinality::One => tokens.push(quote! {
-        #( #choice_field_attrs )*
-        pub #field_name_ident: #field_type,
-      }),
-    }
-  }
-
-  Ok(tokens)
 }
 
 pub(super) fn sequence_leaves<'a>(
@@ -4226,7 +3282,7 @@ fn can_alias_leaf_text_wrapper_decl(type_decl: &TypeDecl, attr_fields: &[&FieldD
   type_decl.kind == TypeKind::LeafTextAlias
     && attr_fields.is_empty()
     && !type_decl.support.have_xmlns_fields
-    && !type_decl.support.has_extra_support_fields()
+    && !type_decl.support.has_mce_attributes()
     && !type_decl.support.has_xml_header
 }
 
@@ -4250,17 +3306,6 @@ fn can_alias_any_children_wrapper_decl(type_decl: &TypeDecl, attr_fields: &[&Fie
     && field.cardinality == Cardinality::Many
     && field.type_ref.module_path.is_none()
     && field.type_ref.rust_type == "std::boxed::Box<[u8]>"
-}
-
-fn can_wrap_derived_to_base_decl(type_decl: &TypeDecl, base_type_decl: &TypeDecl) -> bool {
-  type_decl.kind == TypeKind::ElementStruct
-    && type_decl.element_kind == Some(ElementKind::Derived)
-    && base_type_decl.kind == TypeKind::ElementStruct
-    && base_type_decl.element_kind == Some(ElementKind::LeafText)
-    && type_decl.members.is_empty()
-    && type_decl.content_model.is_none()
-    && type_decl.xml_content.is_some()
-    && type_decl.support == base_type_decl.support
 }
 
 fn should_emit_schema_type_decl(type_decl: &TypeDecl) -> bool {
@@ -4335,6 +3380,41 @@ fn child_kind_for_schema_type(schema_type: &SchemaType) -> SchemaTypeChildKind {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn helper_pruning_follows_identifiers_from_public_types() {
+    let roots = [quote! {
+      #[doc = "UnusedChoice1"]
+      pub struct Root(Option<ActiveChoice1>);
+    }];
+    let mut helpers = vec![
+      GeneratedHelper {
+        name: "UnusedChoice1",
+        optional: true,
+        tokens: quote! { enum UnusedChoice1 { Again(Box<UnusedChoice1>) } },
+      },
+      GeneratedHelper {
+        name: "ActiveChoice1",
+        optional: true,
+        tokens: quote! { enum ActiveChoice1 { Next(Box<InnerSequence2>) } },
+      },
+      GeneratedHelper {
+        name: "InnerSequence2",
+        optional: true,
+        tokens: quote! { struct InnerSequence2; },
+      },
+      GeneratedHelper {
+        name: "Named",
+        optional: false,
+        tokens: quote! { struct Named; },
+      },
+    ];
+    retain_referenced_helpers(&roots, &mut helpers);
+    assert_eq!(
+      helpers.iter().map(|h| h.name).collect::<Vec<_>>(),
+      ["ActiveChoice1", "InnerSequence2", "Named"]
+    );
+  }
   use crate::model::context::Context;
   use crate::model::schemas::{gen_namespaces, gen_schemas};
   use crate::model::types::{SchemaTypeApiKind, SchemaTypeCompositeKind, SchemaTypeKind};
@@ -6632,7 +5712,6 @@ mod tests {
             docs: "Value".to_string(),
             wire: FieldWireDecl::Attribute {
               qname: ":val".to_string(),
-              bit: None,
               list: false,
               read_aliases: Vec::new(),
               empty_as_none: false,
@@ -7234,7 +6313,6 @@ mod tests {
       version: "Office2016".to_string(),
       wire: FieldWireDecl::Attribute {
         qname: ":creationId".to_string(),
-        bit: None,
         list: false,
         read_aliases: Vec::new(),
         empty_as_none: false,
@@ -7313,7 +6391,6 @@ mod tests {
       rust_name: "left".to_string(),
       wire: FieldWireDecl::Attribute {
         qname: "w:left".to_string(),
-        bit: None,
         list: false,
         read_aliases: vec![":left".to_string(), "o:left".to_string()],
         empty_as_none: false,

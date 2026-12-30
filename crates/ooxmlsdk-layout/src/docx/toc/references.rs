@@ -20,7 +20,10 @@ pub(super) fn bookmark_text_sources(paragraph: &w::Paragraph) -> Vec<ParagraphFi
               if run.run_choice.iter().all(|choice| {
                 matches!(
                   choice,
-                  w::RunChoice::Text(_) | w::RunChoice::FieldChar(_) | w::RunChoice::FieldCode(_)
+                  w::RunChoice::RunProperties(_)
+                    | w::RunChoice::Text(_)
+                    | w::RunChoice::FieldChar(_)
+                    | w::RunChoice::FieldCode(_)
                 )
               }) =>
             {

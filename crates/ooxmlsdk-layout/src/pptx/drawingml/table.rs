@@ -1,10 +1,12 @@
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 
-use super::color::{Color, ColorTransformation, ColorTransformationKind, SchemeColor};
 use super::fill::{FillKind, FillProperties};
 use super::line::{LineFill, LineProperties};
 use super::shape::{FontStyleReference, ShapeStyleReference};
 use super::text_body::TextBody;
+use crate::common::drawingml_color::{
+  Color, ColorTransformation, ColorTransformationKind, SchemeColor,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TableProperties {
@@ -993,7 +995,7 @@ impl TableStyleTextProperties {
       color: source
         .table_cell_text_style_choice2
         .as_ref()
-        .and_then(table_cell_text_color),
+        .map(Color::from),
     }
   }
 
@@ -1051,10 +1053,7 @@ fn table_cell_text_font(
       TableStyleTextFonts::default(),
       Some(FontStyleReference {
         index: reference.index,
-        placeholder_color: reference
-          .font_reference_choice
-          .as_ref()
-          .and_then(Color::from_font_reference_choice),
+        placeholder_color: reference.font_reference_choice.as_ref().map(Color::from),
       }),
     ),
     None => (TableStyleTextFonts::default(), None),
@@ -1271,25 +1270,15 @@ fn table_style_borders(source: &a::TableCellBorders) -> TableStyleBorders {
 fn fill_style_reference(reference: &a::FillReference) -> ShapeStyleReference {
   ShapeStyleReference {
     index: reference.index,
-    placeholder_color: reference
-      .fill_reference_choice
-      .as_ref()
-      .and_then(Color::from_fill_reference_choice),
+    placeholder_color: reference.fill_reference_choice.as_ref().map(Color::from),
   }
 }
 
 fn line_style_reference(reference: &a::LineReference) -> ShapeStyleReference {
   ShapeStyleReference {
     index: reference.index,
-    placeholder_color: reference
-      .line_reference_choice
-      .as_ref()
-      .and_then(Color::from_line_reference_choice),
+    placeholder_color: reference.line_reference_choice.as_ref().map(Color::from),
   }
-}
-
-fn table_cell_text_color(choice: &a::TableCellTextStyleChoice2) -> Option<Color> {
-  Color::from_table_cell_text_style_choice(choice)
 }
 
 impl TableRow {

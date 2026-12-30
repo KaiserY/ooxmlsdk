@@ -135,16 +135,17 @@ pub(crate) fn drawingml_tint_srgb8(rgb: [u8; 3], retention: i32) -> [u8; 3] {
   })
 }
 
-pub(crate) fn drawingml_linear_to_srgb_percent(value: i32) -> i32 {
-  normalized_to_drawingml_percent(linear_to_srgb_channel(drawingml_percent_to_normalized(
-    value,
-  )))
+pub(crate) fn rgb_hex(value: &str) -> Option<crate::model::RgbColor> {
+  let [_, r, g, b] = fixed_hex::<6>(value)?.to_be_bytes();
+  Some(crate::model::RgbColor { r, g, b })
 }
 
-pub(crate) fn drawingml_srgb_to_linear_percent(value: i32) -> i32 {
-  normalized_to_drawingml_percent(srgb_to_linear_channel(drawingml_percent_to_normalized(
-    value,
-  )))
+/// Parse fixed-width XML hex without slicing across UTF-8 code points.
+pub(crate) fn fixed_hex<const N: usize>(value: &str) -> Option<u32> {
+  if value.len() != N || value.starts_with('+') {
+    return None;
+  }
+  u32::from_str_radix(value, 16).ok()
 }
 
 pub(crate) fn relative_luminance(rgb: [u8; 3]) -> f32 {
@@ -167,6 +168,16 @@ fn normalized_to_drawingml_percent(value: f32) -> i32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn fixed_hex_requires_exactly_the_specified_number_of_digits() {
+    assert_eq!(fixed_hex::<3>("bCD"), Some(0xBCD));
+    assert_eq!(fixed_hex::<6>("a0fE25"), Some(0xA0FE25));
+    assert_eq!(fixed_hex::<8>("FFFFFFFF"), Some(u32::MAX));
+    for invalid in ["1💚2", "A€00", "+12345", "00+123", "a0fe2", "#ff00ff"] {
+      assert_eq!(fixed_hex::<6>(invalid), None);
+    }
+  }
 
   #[test]
   fn srgb_linear_channel_round_trips_every_u8_value() {

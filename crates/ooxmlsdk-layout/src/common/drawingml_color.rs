@@ -1,8 +1,11 @@
+use ooxmlsdk::schemas::schemas_microsoft_com_office_drawing_2012_chart_style as cs;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_diagram as dgm;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_presentationml_2006_main as p;
+use std::borrow::Borrow;
 
-use crate::common::color_math;
+use super::color_math;
+use crate::model::RgbColor;
 
 const COLOR_PERCENT_MAX: i32 = 100_000;
 
@@ -16,68 +19,83 @@ pub(crate) enum Color {
   System(SystemColor),
 }
 
+// DrawingML uses the same color choice under many element names. Keep
+// exhaustive matches so a new schema variant needs an explicit decision.
+// Theme slots use CT_Color2, which cannot refer to another scheme color.
+macro_rules! color_choice {
+  ($module:ident::$choice:ident $(, $scheme:ident)*) => {
+    impl From<&$module::$choice> for Color {
+      fn from(choice: &$module::$choice) -> Self {
+        use $module::$choice as C;
+        match choice {
+          C::RgbColorModelPercentage(color) => rgb_percent_color(color),
+          C::RgbColorModelHex(color) => rgb_hex_color(color),
+          C::HslColor(color) => hsl_color(color),
+          $(C::$scheme(color) => scheme_color(color),)*
+          C::PresetColor(color) => preset_color(color),
+          C::SystemColor(color) => system_color(color),
+        }
+      }
+    }
+  };
+}
+
+color_choice!(a::AlphaInverseChoice, SchemeColor);
+color_choice!(a::BackgroundColorChoice, SchemeColor);
+color_choice!(a::BulletColorChoice, SchemeColor);
+color_choice!(a::ColorFromChoice, SchemeColor);
+color_choice!(a::ColorReplacementChoice, SchemeColor);
+color_choice!(a::ColorToChoice, SchemeColor);
+color_choice!(a::ContourColorChoice, SchemeColor);
+color_choice!(a::DuotoneChoice, SchemeColor);
+color_choice!(a::EffectReferenceChoice, SchemeColor);
+color_choice!(a::ExtrusionColorChoice, SchemeColor);
+color_choice!(a::FillReferenceChoice, SchemeColor);
+color_choice!(a::FontReferenceChoice, SchemeColor);
+color_choice!(a::ForegroundColorChoice, SchemeColor);
+color_choice!(a::GlowChoice, SchemeColor);
+color_choice!(a::GradientStopChoice, SchemeColor);
+color_choice!(a::HighlightChoice, SchemeColor);
+color_choice!(a::InnerShadowChoice, SchemeColor);
+color_choice!(a::LineReferenceChoice, SchemeColor);
+color_choice!(a::OuterShadowChoice, SchemeColor);
+color_choice!(a::PresetShadowChoice, SchemeColor);
+color_choice!(a::SolidFillChoice, SchemeColor);
+color_choice!(a::TableCellTextStyleChoice2, SchemeColor);
+color_choice!(cs::ColorStyleChoice, SchemeColor);
+color_choice!(cs::FontReferenceChoice, SchemeColor, ChartStyleSchemeColor);
+color_choice!(dgm::EffectColorListChoice, SchemeColor);
+color_choice!(dgm::FillColorListChoice, SchemeColor);
+color_choice!(dgm::LineColorListChoice, SchemeColor);
+color_choice!(dgm::TextFillColorListChoice, SchemeColor);
+color_choice!(p::BackgroundStyleReferenceChoice, SchemeColor);
+
+color_choice!(a::Dark1ColorChoice);
+color_choice!(a::Light1ColorChoice);
+color_choice!(a::Dark2ColorChoice);
+color_choice!(a::Light2ColorChoice);
+color_choice!(a::Accent1ColorChoice);
+color_choice!(a::Accent2ColorChoice);
+color_choice!(a::Accent3ColorChoice);
+color_choice!(a::Accent4ColorChoice);
+color_choice!(a::Accent5ColorChoice);
+color_choice!(a::Accent6ColorChoice);
+color_choice!(a::HyperlinkChoice);
+color_choice!(a::FollowedHyperlinkColorChoice);
+
+impl From<RgbColor> for Color {
+  fn from(value: RgbColor) -> Self {
+    Self::RgbHex(RgbHexColor {
+      value: Some(value),
+      transformations: Vec::new(),
+    })
+  }
+}
+
 impl Color {
-  pub(crate) fn from_solid_fill_choice(choice: &a::SolidFillChoice) -> Option<Self> {
-    match choice {
-      a::SolidFillChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::SolidFillChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::SolidFillChoice::HslColor(color) => Some(hsl_color(color)),
-      a::SolidFillChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::SolidFillChoice::PresetColor(color) => Some(preset_color(color)),
-      a::SolidFillChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_highlight_choice(choice: &a::HighlightChoice) -> Option<Self> {
-    match choice {
-      a::HighlightChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::HighlightChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::HighlightChoice::HslColor(color) => Some(hsl_color(color)),
-      a::HighlightChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::HighlightChoice::PresetColor(color) => Some(preset_color(color)),
-      a::HighlightChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_bullet_color_choice(choice: &a::BulletColorChoice) -> Option<Self> {
-    match choice {
-      a::BulletColorChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::BulletColorChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::BulletColorChoice::HslColor(color) => Some(hsl_color(color)),
-      a::BulletColorChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::BulletColorChoice::PresetColor(color) => Some(preset_color(color)),
-      a::BulletColorChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_extrusion_color_choice(choice: &a::ExtrusionColorChoice) -> Option<Self> {
-    match choice {
-      a::ExtrusionColorChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ExtrusionColorChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ExtrusionColorChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ExtrusionColorChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ExtrusionColorChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ExtrusionColorChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_contour_color_choice(choice: &a::ContourColorChoice) -> Option<Self> {
-    match choice {
-      a::ContourColorChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ContourColorChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ContourColorChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ContourColorChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ContourColorChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ContourColorChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
   pub(crate) fn from_underline_fill_choice(choice: &a::UnderlineFillChoice) -> Option<Self> {
     match choice {
-      a::UnderlineFillChoice::SolidFill(fill) => fill
-        .solid_fill_choice
-        .as_ref()
-        .and_then(Self::from_solid_fill_choice),
+      a::UnderlineFillChoice::SolidFill(fill) => fill.solid_fill_choice.as_ref().map(Self::from),
       a::UnderlineFillChoice::GradientFill(fill) => best_solid_gradient_color(fill),
       a::UnderlineFillChoice::PatternFill(fill) => best_solid_pattern_color(fill),
       a::UnderlineFillChoice::NoFill(_)
@@ -86,282 +104,36 @@ impl Color {
     }
   }
 
-  pub(crate) fn from_gradient_stop_choice(choice: &a::GradientStopChoice) -> Option<Self> {
-    match choice {
-      a::GradientStopChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::GradientStopChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::GradientStopChoice::HslColor(color) => Some(hsl_color(color)),
-      a::GradientStopChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::GradientStopChoice::PresetColor(color) => Some(preset_color(color)),
-      a::GradientStopChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_preset_shadow_choice(choice: &a::PresetShadowChoice) -> Option<Self> {
-    match choice {
-      a::PresetShadowChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::PresetShadowChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::PresetShadowChoice::HslColor(color) => Some(hsl_color(color)),
-      a::PresetShadowChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::PresetShadowChoice::PresetColor(color) => Some(preset_color(color)),
-      a::PresetShadowChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_color_replacement_choice(choice: &a::ColorReplacementChoice) -> Option<Self> {
-    match choice {
-      a::ColorReplacementChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ColorReplacementChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ColorReplacementChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ColorReplacementChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ColorReplacementChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ColorReplacementChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_duotone_choice(choice: &a::DuotoneChoice) -> Option<Self> {
-    match choice {
-      a::DuotoneChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::DuotoneChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::DuotoneChoice::HslColor(color) => Some(hsl_color(color)),
-      a::DuotoneChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::DuotoneChoice::PresetColor(color) => Some(preset_color(color)),
-      a::DuotoneChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_alpha_inverse_choice(choice: &a::AlphaInverseChoice) -> Option<Self> {
-    match choice {
-      a::AlphaInverseChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::AlphaInverseChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::AlphaInverseChoice::HslColor(color) => Some(hsl_color(color)),
-      a::AlphaInverseChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::AlphaInverseChoice::PresetColor(color) => Some(preset_color(color)),
-      a::AlphaInverseChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_foreground_color_choice(choice: &a::ForegroundColorChoice) -> Option<Self> {
-    match choice {
-      a::ForegroundColorChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ForegroundColorChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ForegroundColorChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ForegroundColorChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ForegroundColorChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ForegroundColorChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_background_color_choice(choice: &a::BackgroundColorChoice) -> Option<Self> {
-    match choice {
-      a::BackgroundColorChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::BackgroundColorChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::BackgroundColorChoice::HslColor(color) => Some(hsl_color(color)),
-      a::BackgroundColorChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::BackgroundColorChoice::PresetColor(color) => Some(preset_color(color)),
-      a::BackgroundColorChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_diagram_fill_color_choice(choice: &dgm::FillColorListChoice) -> Option<Self> {
-    match choice {
-      dgm::FillColorListChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      dgm::FillColorListChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      dgm::FillColorListChoice::HslColor(color) => Some(hsl_color(color)),
-      dgm::FillColorListChoice::SchemeColor(color) => Some(scheme_color(color)),
-      dgm::FillColorListChoice::PresetColor(color) => Some(preset_color(color)),
-      dgm::FillColorListChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_diagram_line_color_choice(choice: &dgm::LineColorListChoice) -> Option<Self> {
-    match choice {
-      dgm::LineColorListChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      dgm::LineColorListChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      dgm::LineColorListChoice::HslColor(color) => Some(hsl_color(color)),
-      dgm::LineColorListChoice::SchemeColor(color) => Some(scheme_color(color)),
-      dgm::LineColorListChoice::PresetColor(color) => Some(preset_color(color)),
-      dgm::LineColorListChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_diagram_effect_color_choice(choice: &dgm::EffectColorListChoice) -> Self {
-    match choice {
-      dgm::EffectColorListChoice::RgbColorModelPercentage(color) => rgb_percent_color(color),
-      dgm::EffectColorListChoice::RgbColorModelHex(color) => rgb_hex_color(color),
-      dgm::EffectColorListChoice::HslColor(color) => hsl_color(color),
-      dgm::EffectColorListChoice::SchemeColor(color) => scheme_color(color),
-      dgm::EffectColorListChoice::PresetColor(color) => preset_color(color),
-      dgm::EffectColorListChoice::SystemColor(color) => system_color(color),
-    }
-  }
-
-  pub(crate) fn from_diagram_text_fill_color_choice(
-    choice: &dgm::TextFillColorListChoice,
-  ) -> Option<Self> {
-    match choice {
-      dgm::TextFillColorListChoice::RgbColorModelPercentage(color) => {
-        Some(rgb_percent_color(color))
-      }
-      dgm::TextFillColorListChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      dgm::TextFillColorListChoice::HslColor(color) => Some(hsl_color(color)),
-      dgm::TextFillColorListChoice::SchemeColor(color) => Some(scheme_color(color)),
-      dgm::TextFillColorListChoice::PresetColor(color) => Some(preset_color(color)),
-      dgm::TextFillColorListChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_fill_reference_choice(choice: &a::FillReferenceChoice) -> Option<Self> {
-    match choice {
-      a::FillReferenceChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::FillReferenceChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::FillReferenceChoice::HslColor(color) => Some(hsl_color(color)),
-      a::FillReferenceChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::FillReferenceChoice::PresetColor(color) => Some(preset_color(color)),
-      a::FillReferenceChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_line_reference_choice(choice: &a::LineReferenceChoice) -> Option<Self> {
-    match choice {
-      a::LineReferenceChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::LineReferenceChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::LineReferenceChoice::HslColor(color) => Some(hsl_color(color)),
-      a::LineReferenceChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::LineReferenceChoice::PresetColor(color) => Some(preset_color(color)),
-      a::LineReferenceChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_effect_reference_choice(choice: &a::EffectReferenceChoice) -> Option<Self> {
-    match choice {
-      a::EffectReferenceChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::EffectReferenceChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::EffectReferenceChoice::HslColor(color) => Some(hsl_color(color)),
-      a::EffectReferenceChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::EffectReferenceChoice::PresetColor(color) => Some(preset_color(color)),
-      a::EffectReferenceChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_font_reference_choice(choice: &a::FontReferenceChoice) -> Option<Self> {
-    match choice {
-      a::FontReferenceChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::FontReferenceChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::FontReferenceChoice::HslColor(color) => Some(hsl_color(color)),
-      a::FontReferenceChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::FontReferenceChoice::PresetColor(color) => Some(preset_color(color)),
-      a::FontReferenceChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_table_cell_text_style_choice(
-    choice: &a::TableCellTextStyleChoice2,
-  ) -> Option<Self> {
-    match choice {
-      a::TableCellTextStyleChoice2::RgbColorModelPercentage(color) => {
-        Some(rgb_percent_color(color))
-      }
-      a::TableCellTextStyleChoice2::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::TableCellTextStyleChoice2::HslColor(color) => Some(hsl_color(color)),
-      a::TableCellTextStyleChoice2::SchemeColor(color) => Some(scheme_color(color)),
-      a::TableCellTextStyleChoice2::PresetColor(color) => Some(preset_color(color)),
-      a::TableCellTextStyleChoice2::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_background_style_reference_choice(
-    choice: &p::BackgroundStyleReferenceChoice,
-  ) -> Option<Self> {
-    match choice {
-      p::BackgroundStyleReferenceChoice::RgbColorModelPercentage(color) => {
-        Some(rgb_percent_color(color))
-      }
-      p::BackgroundStyleReferenceChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      p::BackgroundStyleReferenceChoice::HslColor(color) => Some(hsl_color(color)),
-      p::BackgroundStyleReferenceChoice::SchemeColor(color) => Some(scheme_color(color)),
-      p::BackgroundStyleReferenceChoice::PresetColor(color) => Some(preset_color(color)),
-      p::BackgroundStyleReferenceChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_color_from_choice(choice: &a::ColorFromChoice) -> Option<Self> {
-    match choice {
-      a::ColorFromChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ColorFromChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ColorFromChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ColorFromChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ColorFromChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ColorFromChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_color_to_choice(choice: &a::ColorToChoice) -> Option<Self> {
-    match choice {
-      a::ColorToChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::ColorToChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::ColorToChoice::HslColor(color) => Some(hsl_color(color)),
-      a::ColorToChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::ColorToChoice::PresetColor(color) => Some(preset_color(color)),
-      a::ColorToChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_glow_choice(choice: &a::GlowChoice) -> Option<Self> {
-    match choice {
-      a::GlowChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::GlowChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::GlowChoice::HslColor(color) => Some(hsl_color(color)),
-      a::GlowChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::GlowChoice::PresetColor(color) => Some(preset_color(color)),
-      a::GlowChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_inner_shadow_choice(choice: &a::InnerShadowChoice) -> Option<Self> {
-    match choice {
-      a::InnerShadowChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::InnerShadowChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::InnerShadowChoice::HslColor(color) => Some(hsl_color(color)),
-      a::InnerShadowChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::InnerShadowChoice::PresetColor(color) => Some(preset_color(color)),
-      a::InnerShadowChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn from_outer_shadow_choice(choice: &a::OuterShadowChoice) -> Option<Self> {
-    match choice {
-      a::OuterShadowChoice::RgbColorModelPercentage(color) => Some(rgb_percent_color(color)),
-      a::OuterShadowChoice::RgbColorModelHex(color) => Some(rgb_hex_color(color)),
-      a::OuterShadowChoice::HslColor(color) => Some(hsl_color(color)),
-      a::OuterShadowChoice::SchemeColor(color) => Some(scheme_color(color)),
-      a::OuterShadowChoice::PresetColor(color) => Some(preset_color(color)),
-      a::OuterShadowChoice::SystemColor(color) => Some(system_color(color)),
-    }
-  }
-
-  pub(crate) fn resolve_rgb<F>(
+  pub(crate) fn resolve_rgb<F, C>(
     &self,
     scheme_resolver: &mut F,
     placeholder_color: Option<&Color>,
   ) -> Option<ResolvedColor>
   where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
+    F: FnMut(a::SchemeColorValues) -> Option<C>,
+    C: Borrow<Color>,
   {
-    self.resolve_rgb_standard(scheme_resolver, placeholder_color)
+    self
+      .resolve_precise_color(
+        scheme_resolver,
+        placeholder_color,
+        TransformPrecision::ScRgbPercentage,
+      )
+      .map(PreciseResolvedColor::into_resolved)
   }
 
   /// Resolves ordered DrawingML color transformations without quantizing to
   /// 8-bit sRGB between steps. Office keeps that precision across direct and
   /// inherited `shade`/`tint` and HSL transforms, and permits `satMod` to
   /// exceed 100% before clipping the final sRGB channels.
-  pub(crate) fn resolve_rgb_preserving_transform_precision<F>(
+  pub(crate) fn resolve_rgb_preserving_transform_precision<F, C>(
     &self,
     scheme_resolver: &mut F,
     placeholder_color: Option<&Color>,
   ) -> Option<ResolvedColor>
   where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
+    F: FnMut(a::SchemeColorValues) -> Option<C>,
+    C: Borrow<Color>,
   {
     self
       .resolve_precise_color(
@@ -376,13 +148,14 @@ impl Color {
   /// device-surface truncation for the final sRGB byte boundary. This is not
   /// the general DrawingML quantizer: direct and inherited paints retain the
   /// nearest-byte contract exposed by `resolve_rgb_preserving_transform_precision`.
-  pub(crate) fn resolve_rgb_for_word_fixed_output_effect<F>(
+  pub(crate) fn resolve_rgb_for_word_fixed_output_effect<F, C>(
     &self,
     scheme_resolver: &mut F,
     placeholder_color: Option<&Color>,
   ) -> Option<ResolvedColor>
   where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
+    F: FnMut(a::SchemeColorValues) -> Option<C>,
+    C: Borrow<Color>,
   {
     self
       .resolve_precise_color(
@@ -393,82 +166,19 @@ impl Color {
       .map(PreciseResolvedColor::into_word_fixed_output_effect)
   }
 
-  fn resolve_rgb_standard<F>(
-    &self,
-    scheme_resolver: &mut F,
-    placeholder_color: Option<&Color>,
-  ) -> Option<ResolvedColor>
-  where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
-  {
-    let (mut color, transformations) = match self {
-      Self::RgbHex(color) => (
-        ResolvedColor::from_hex(&color.value)?,
-        color.transformations.as_slice(),
-      ),
-      Self::RgbPercent(color) => (
-        ResolvedColor::new(
-          crgb_percent_to_channel(color.red),
-          crgb_percent_to_channel(color.green),
-          crgb_percent_to_channel(color.blue),
-        ),
-        color.transformations.as_slice(),
-      ),
-      Self::Hsl(color) => (
-        drawingml_hsl_to_rgb(color.hue, color.saturation, color.luminance),
-        color.transformations.as_slice(),
-      ),
-      Self::System(color) => (
-        ResolvedColor::from_hex(color.last_color.as_deref()?)?,
-        color.transformations.as_slice(),
-      ),
-      Self::Preset(color) => (
-        preset_color_rgb(color.value)?,
-        color.transformations.as_slice(),
-      ),
-      Self::Scheme(color) => {
-        let base = if color.value == a::SchemeColorValues::PhColor {
-          match placeholder_color {
-            Some(Self::Scheme(placeholder))
-              if placeholder.value == a::SchemeColorValues::PhColor =>
-            {
-              None
-            }
-            _ => placeholder_color.cloned(),
-          }
-        } else {
-          scheme_resolver(color.value)
-        }?;
-        let mut resolved = base.resolve_rgb_standard(scheme_resolver, placeholder_color)?;
-        apply_transformations(&mut resolved, &color.transformations);
-        return Some(resolved);
-      }
-    };
-    apply_transformations(&mut color, transformations);
-    Some(color)
-  }
-
-  pub(crate) fn resolve_text_rgb<F>(&self, scheme_resolver: &mut F) -> Option<ResolvedColor>
-  where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
-  {
-    self
-      .resolve_precise_color(scheme_resolver, None, TransformPrecision::ScRgbPercentage)
-      .map(PreciseResolvedColor::into_resolved)
-  }
-
-  fn resolve_precise_color<F>(
+  fn resolve_precise_color<F, C>(
     &self,
     scheme_resolver: &mut F,
     placeholder_color: Option<&Color>,
     precision: TransformPrecision,
   ) -> Option<PreciseResolvedColor>
   where
-    F: FnMut(a::SchemeColorValues) -> Option<Color>,
+    F: FnMut(a::SchemeColorValues) -> Option<C>,
+    C: Borrow<Color>,
   {
     let (mut color, transformations) = match self {
       Self::RgbHex(color) => (
-        PreciseResolvedColor::from_hex(&color.value)?,
+        PreciseResolvedColor::from_rgb(color.value?),
         color.transformations.as_slice(),
       ),
       Self::RgbPercent(color) => (
@@ -480,7 +190,7 @@ impl Color {
         color.transformations.as_slice(),
       ),
       Self::System(color) => (
-        PreciseResolvedColor::from_hex(color.last_color.as_deref()?)?,
+        PreciseResolvedColor::from_rgb(color.last_color?),
         color.transformations.as_slice(),
       ),
       Self::Preset(color) => (
@@ -488,20 +198,13 @@ impl Color {
         color.transformations.as_slice(),
       ),
       Self::Scheme(color) => {
-        let base = if color.value == a::SchemeColorValues::PhColor {
-          match placeholder_color {
-            Some(Self::Scheme(placeholder))
-              if placeholder.value == a::SchemeColorValues::PhColor =>
-            {
-              None
-            }
-            _ => placeholder_color.cloned(),
-          }
+        let mut resolved = if color.value == a::SchemeColorValues::PhColor {
+          placeholder_color?.resolve_precise_color(scheme_resolver, None, precision)?
         } else {
-          scheme_resolver(color.value)
-        }?;
-        let mut resolved =
-          base.resolve_precise_color(scheme_resolver, placeholder_color, precision)?;
+          scheme_resolver(color.value)?
+            .borrow()
+            .resolve_precise_color(scheme_resolver, placeholder_color, precision)?
+        };
         resolved.apply_color_record(&color.transformations, precision);
         return Some(resolved);
       }
@@ -520,7 +223,7 @@ fn best_solid_gradient_color(fill: &a::GradientFill) -> Option<Color> {
     .get(index)?
     .gradient_stop_choice
     .as_ref()
-    .and_then(Color::from_gradient_stop_choice)
+    .map(Color::from)
 }
 
 fn best_solid_pattern_color(fill: &a::PatternFill) -> Option<Color> {
@@ -529,19 +232,20 @@ fn best_solid_pattern_color(fill: &a::PatternFill) -> Option<Color> {
     .background_color
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
-    .and_then(Color::from_background_color_choice)
+    .map(Color::from)
     .or_else(|| {
       fill
         .foreground_color
         .as_ref()
         .and_then(|color| color.foreground_color_choice.as_ref())
-        .and_then(Color::from_foreground_color_choice)
+        .map(Color::from)
     })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RgbHexColor {
-  pub(crate) value: String,
+  // A malformed hex value still leaves an authored paint with no resolved color.
+  pub(crate) value: Option<RgbColor>,
   pub(crate) transformations: Vec<ColorTransformation>,
 }
 
@@ -576,7 +280,7 @@ pub(crate) struct PresetColor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SystemColor {
   pub(crate) value: a::SystemColorValues,
-  pub(crate) last_color: Option<String>,
+  pub(crate) last_color: Option<RgbColor>,
   pub(crate) transformations: Vec<ColorTransformation>,
 }
 
@@ -599,14 +303,8 @@ impl ResolvedColor {
   }
 
   pub(crate) fn from_hex(hex: &str) -> Option<Self> {
-    if hex.len() != 6 {
-      return None;
-    }
-    Some(Self::new(
-      u8::from_str_radix(&hex[0..2], 16).ok()?,
-      u8::from_str_radix(&hex[2..4], 16).ok()?,
-      u8::from_str_radix(&hex[4..6], 16).ok()?,
-    ))
+    let RgbColor { r, g, b } = color_math::rgb_hex(hex)?;
+    Some(Self::new(r, g, b))
   }
 }
 
@@ -645,8 +343,8 @@ impl PreciseResolvedColor {
     }
   }
 
-  fn from_hex(hex: &str) -> Option<Self> {
-    ResolvedColor::from_hex(hex).map(Self::from_resolved)
+  fn from_rgb(RgbColor { r, g, b }: RgbColor) -> Self {
+    Self::from_resolved(ResolvedColor::new(r, g, b))
   }
 
   fn from_scrgb_percent(red: i32, green: i32, blue: i32) -> Self {
@@ -706,12 +404,21 @@ impl PreciseResolvedColor {
     if transforms.is_empty() {
       return;
     }
-    // PowerPoint stores the input and flattened result of a solid text color
-    // in integer scRGB percentages. The transform list itself retains precision.
+    // PowerPoint stores solid fill and text colors in scRGB thousandths of
+    // a percent. Between operations it clips RGB channels, without
+    // quantizing them to bytes. After satMod this can change the hue and
+    // lightness seen by a following lumOff.
     if precision == TransformPrecision::ScRgbPercentage {
       self.quantize_scrgb_percentage();
     }
-    self.apply_transformations(transforms);
+    for &transform in transforms {
+      self.apply_transformation(transform);
+      if precision == TransformPrecision::ScRgbPercentage
+        && matches!(self.space, PreciseColorSpace::Hsl { .. })
+      {
+        self.ensure_srgb();
+      }
+    }
     if precision == TransformPrecision::ScRgbPercentage {
       self.quantize_scrgb_percentage();
     }
@@ -721,12 +428,6 @@ impl PreciseResolvedColor {
     let scale = f64::from(COLOR_PERCENT_MAX);
     for channel in self.scrgb_components() {
       *channel = (*channel * scale).round() / scale;
-    }
-  }
-
-  fn apply_transformations(&mut self, transformations: &[ColorTransformation]) {
-    for &transformation in transformations {
-      self.apply_transformation(transformation);
     }
   }
 
@@ -907,8 +608,7 @@ impl PreciseResolvedColor {
           (*saturation * f64::from(value.max(0)) / f64::from(COLOR_PERCENT_MAX)).max(0.0);
       }
       ColorTransformationKind::SatOff => {
-        *saturation =
-          (*saturation + f64::from(value) / f64::from(COLOR_PERCENT_MAX)).clamp(0.0, 1.0);
+        *saturation = (*saturation + f64::from(value) / f64::from(COLOR_PERCENT_MAX)).max(0.0);
       }
       ColorTransformationKind::Lum => *luminance = drawingml_ratio(value),
       ColorTransformationKind::LumMod => {
@@ -982,13 +682,17 @@ fn linear_to_srgb_f64(value: f64) -> f64 {
   }
 }
 
+// PowerPoint's initially achromatic colors behave like an undefined hue
+// of -1 turn. This is observable when sat or satOff adds chroma to gray.
+const UNDEFINED_HUE_DEGREES: f64 = -360.0;
+
 fn srgb_to_hsl_f64([red, green, blue]: [f64; 3]) -> [f64; 3] {
   let maximum = red.max(green).max(blue);
   let minimum = red.min(green).min(blue);
   let spread = maximum - minimum;
   let luminance = (maximum + minimum) * 0.5;
   if spread <= f64::EPSILON {
-    return [0.0, 0.0, luminance];
+    return [UNDEFINED_HUE_DEGREES, 0.0, luminance];
   }
   let mut hue_degrees = if maximum == red {
     60.0 * ((green - blue) / spread).rem_euclid(6.0)
@@ -1003,6 +707,7 @@ fn srgb_to_hsl_f64([red, green, blue]: [f64; 3]) -> [f64; 3] {
 }
 
 fn hsl_to_srgb_f64(hue_degrees: f64, saturation: f64, luminance: f64) -> [f64; 3] {
+  let achromatic = hue_degrees == UNDEFINED_HUE_DEGREES;
   let hue_degrees = hue_degrees.rem_euclid(360.0);
   let luminance = luminance.clamp(0.0, 1.0);
   let saturation = saturation.max(0.0);
@@ -1010,6 +715,10 @@ fn hsl_to_srgb_f64(hue_degrees: f64, saturation: f64, luminance: f64) -> [f64; 3
   let secondary = chroma * (1.0 - ((hue_degrees / 60.0).rem_euclid(2.0) - 1.0).abs());
   let offset = luminance - chroma * 0.5;
   let channels = match hue_degrees {
+    // With no source hue the three phases are -2/3, -1, -4/3 turns.
+    // A single wrap yields +1/3, 0, -1/3. On the rising ramp the last
+    // phase has weight 6 * (-1/3), before clipping to the output gamut.
+    _ if achromatic => [chroma, 0.0, -2.0 * chroma],
     value if value < 60.0 => [chroma, secondary, 0.0],
     value if value < 120.0 => [secondary, chroma, 0.0],
     value if value < 180.0 => [0.0, chroma, secondary],
@@ -1020,7 +729,7 @@ fn hsl_to_srgb_f64(hue_degrees: f64, saturation: f64, luminance: f64) -> [f64; 3
   channels.map(|channel| (channel + offset).clamp(0.0, 1.0))
 }
 
-pub(crate) fn apply_excel_tint(mut color: ResolvedColor, tint: f64) -> ResolvedColor {
+pub(crate) fn apply_excel_tint(color: ResolvedColor, tint: f64) -> ResolvedColor {
   // MS-XLSB XFPropColor stores tint on a signed scale from -32767 to 32767.
   let scale = i32::from(i16::MAX);
   let tint = (tint.clamp(-1.0, 1.0) * f64::from(scale)) as i32;
@@ -1040,9 +749,10 @@ pub(crate) fn apply_excel_tint(mut color: ResolvedColor, tint: f64) -> ResolvedC
     // The retained luminance and retained white each truncate to an HLS unit.
     luminance += EXCEL_HLS_MAX - EXCEL_HLS_MAX * retained / scale;
   }
-  let resolved = excel_hls_to_rgb(hue, luminance, saturation);
-  set_rgb_preserve_alpha(&mut color, resolved);
-  color
+  ResolvedColor {
+    alpha: color.alpha,
+    ..excel_hls_to_rgb(hue, luminance, saturation)
+  }
 }
 
 const EXCEL_HLS_MAX: i32 = 240;
@@ -1157,16 +867,16 @@ pub(crate) enum ColorTransformationKind {
   InvGamma,
 }
 
-pub(crate) fn rgb_hex_color(color: &a::RgbColorModelHex) -> Color {
+fn rgb_hex_color(color: &a::RgbColorModelHex) -> Color {
   Color::RgbHex(RgbHexColor {
-    value: color.val.clone(),
+    value: color_math::rgb_hex(&color.val),
     transformations: transformations_from_rgb_color_model_hex_choices(
       &color.rgb_color_model_hex_choice,
     ),
   })
 }
 
-pub(crate) fn rgb_percent_color(color: &a::RgbColorModelPercentage) -> Color {
+fn rgb_percent_color(color: &a::RgbColorModelPercentage) -> Color {
   Color::RgbPercent(RgbPercentColor {
     red: percent_value(color.red_portion),
     green: percent_value(color.green_portion),
@@ -1177,7 +887,7 @@ pub(crate) fn rgb_percent_color(color: &a::RgbColorModelPercentage) -> Color {
   })
 }
 
-pub(crate) fn hsl_color(color: &a::HslColor) -> Color {
+fn hsl_color(color: &a::HslColor) -> Color {
   Color::Hsl(HslColor {
     hue: color.hue_value,
     saturation: percent_value(color.sat_value),
@@ -1186,24 +896,24 @@ pub(crate) fn hsl_color(color: &a::HslColor) -> Color {
   })
 }
 
-pub(crate) fn scheme_color(color: &a::SchemeColor) -> Color {
+fn scheme_color(color: &a::SchemeColor) -> Color {
   Color::Scheme(SchemeColor {
     value: color.val,
     transformations: transformations_from_scheme_color_choices(&color.scheme_color_choice),
   })
 }
 
-pub(crate) fn preset_color(color: &a::PresetColor) -> Color {
+fn preset_color(color: &a::PresetColor) -> Color {
   Color::Preset(PresetColor {
     value: color.val,
     transformations: transformations_from_preset_color_choices(&color.preset_color_choice),
   })
 }
 
-pub(crate) fn system_color(color: &a::SystemColor) -> Color {
+fn system_color(color: &a::SystemColor) -> Color {
   Color::System(SystemColor {
     value: color.val,
-    last_color: color.last_color.clone(),
+    last_color: color.last_color.as_deref().and_then(color_math::rgb_hex),
     transformations: transformations_from_system_color_choices(&color.system_color_choice),
   })
 }
@@ -1486,153 +1196,11 @@ pub(crate) fn apply_transformations(
   color: &mut ResolvedColor,
   transformations: &[ColorTransformation],
 ) {
-  for transformation in transformations {
-    let value = transformation.value.unwrap_or(0);
-    match transformation.kind {
-      ColorTransformationKind::Red => color.r = crgb_percent_to_channel(value),
-      ColorTransformationKind::RedMod => color.r = mod_crgb_channel(color.r, value),
-      ColorTransformationKind::RedOff => color.r = off_crgb_channel(color.r, value),
-      ColorTransformationKind::Green => color.g = crgb_percent_to_channel(value),
-      ColorTransformationKind::GreenMod => color.g = mod_crgb_channel(color.g, value),
-      ColorTransformationKind::GreenOff => color.g = off_crgb_channel(color.g, value),
-      ColorTransformationKind::Blue => color.b = crgb_percent_to_channel(value),
-      ColorTransformationKind::BlueMod => color.b = mod_crgb_channel(color.b, value),
-      ColorTransformationKind::BlueOff => color.b = off_crgb_channel(color.b, value),
-      ColorTransformationKind::Alpha => color.alpha = clamp_percent(value),
-      ColorTransformationKind::AlphaMod => {
-        color.alpha = mod_value(color.alpha, value, COLOR_PERCENT_MAX);
-      }
-      ColorTransformationKind::AlphaOff => {
-        color.alpha = offset_value(color.alpha, value, COLOR_PERCENT_MAX)
-      }
-      ColorTransformationKind::Shade => apply_shade(color, value),
-      ColorTransformationKind::Tint => apply_tint(color, value),
-      ColorTransformationKind::Gray => apply_gray(color),
-      ColorTransformationKind::Comp => {
-        let (h, s, l) = drawingml_rgb_to_hsl(*color);
-        set_rgb_preserve_alpha(color, drawingml_hsl_to_rgb(wrap_hue(h, 180 * 60_000), s, l));
-      }
-      ColorTransformationKind::Inv => {
-        apply_inverse(color);
-      }
-      ColorTransformationKind::Gamma => apply_gamma(color, false),
-      ColorTransformationKind::InvGamma => apply_gamma(color, true),
-      ColorTransformationKind::Hue
-      | ColorTransformationKind::HueMod
-      | ColorTransformationKind::HueOff
-      | ColorTransformationKind::Sat
-      | ColorTransformationKind::SatMod
-      | ColorTransformationKind::SatOff
-      | ColorTransformationKind::Lum
-      | ColorTransformationKind::LumMod
-      | ColorTransformationKind::LumOff => apply_hsl_transform(color, transformation.kind, value),
-    }
-    color.alpha = clamp_percent(color.alpha);
+  if !transformations.is_empty() {
+    let mut resolved = PreciseResolvedColor::from_resolved(*color);
+    resolved.apply_color_record(transformations, TransformPrecision::ScRgbPercentage);
+    *color = resolved.into_resolved();
   }
-}
-
-fn apply_hsl_transform(color: &mut ResolvedColor, kind: ColorTransformationKind, value: i32) {
-  let (mut h, mut s, mut l) = drawingml_rgb_to_hsl(*color);
-  match kind {
-    ColorTransformationKind::Hue => h = value.rem_euclid(360 * 60_000),
-    ColorTransformationKind::HueMod => h = mod_value(h, value, 360 * 60_000),
-    ColorTransformationKind::HueOff => h = wrap_hue(h, value),
-    ColorTransformationKind::Sat => s = clamp_percent(value),
-    ColorTransformationKind::SatMod => s = mod_value(s, value, COLOR_PERCENT_MAX),
-    ColorTransformationKind::SatOff => s = offset_value(s, value, COLOR_PERCENT_MAX),
-    ColorTransformationKind::Lum => l = clamp_percent(value),
-    ColorTransformationKind::LumMod => l = mod_value(l, value, COLOR_PERCENT_MAX),
-    ColorTransformationKind::LumOff => l = offset_value(l, value, COLOR_PERCENT_MAX),
-    _ => {}
-  }
-  if l == 0 || l == COLOR_PERCENT_MAX {
-    s = 0;
-  }
-  set_rgb_preserve_alpha(color, drawingml_hsl_to_rgb(h, s, l));
-}
-
-fn apply_shade(color: &mut ResolvedColor, value: i32) {
-  let [r, g, b] = color_math::drawingml_shade_srgb8([color.r, color.g, color.b], value);
-  color.r = r;
-  color.g = g;
-  color.b = b;
-}
-
-fn apply_tint(color: &mut ResolvedColor, value: i32) {
-  let [r, g, b] = color_math::drawingml_tint_srgb8([color.r, color.g, color.b], value);
-  color.r = r;
-  color.g = g;
-  color.b = b;
-}
-
-fn apply_gray(color: &mut ResolvedColor) {
-  let gray = (u32::from(color.r) * 22 + u32::from(color.g) * 72 + u32::from(color.b) * 6) / 100;
-  color.r = gray as u8;
-  color.g = gray as u8;
-  color.b = gray as u8;
-}
-
-fn apply_gamma(color: &mut ResolvedColor, inverse: bool) {
-  color.r = gamma_channel(color.r, inverse);
-  color.g = gamma_channel(color.g, inverse);
-  color.b = gamma_channel(color.b, inverse);
-}
-
-fn apply_inverse(color: &mut ResolvedColor) {
-  color.r = crgb_percent_to_channel(COLOR_PERCENT_MAX - channel_to_crgb_percent(color.r));
-  color.g = crgb_percent_to_channel(COLOR_PERCENT_MAX - channel_to_crgb_percent(color.g));
-  color.b = crgb_percent_to_channel(COLOR_PERCENT_MAX - channel_to_crgb_percent(color.b));
-}
-
-fn set_rgb_preserve_alpha(color: &mut ResolvedColor, rgb: ResolvedColor) {
-  color.r = rgb.r;
-  color.g = rgb.g;
-  color.b = rgb.b;
-}
-
-fn gamma_channel(value: u8, inverse: bool) -> u8 {
-  let linear = channel_to_crgb_percent(value);
-  let transformed = if inverse {
-    srgb_to_linear_percent(linear)
-  } else {
-    linear_to_srgb_percent(linear)
-  };
-  crgb_percent_to_channel(transformed)
-}
-
-fn crgb_percent_to_channel(value: i32) -> u8 {
-  // ECMA-376 Part 1, 20.1.2.3.30 and 20.1.2.3.32 distinguish linear
-  // scRGB from sRGB. `color` owns the IEC 61966-2-1 transfer function; this
-  // adapter retains DrawingML's integer fixed-point boundary and rounding.
-  color_math::drawingml_scrgb_to_srgb8(value)
-}
-
-fn channel_to_crgb_percent(value: u8) -> i32 {
-  color_math::drawingml_srgb8_to_scrgb(value)
-}
-
-fn linear_to_srgb_percent(value: i32) -> i32 {
-  color_math::drawingml_linear_to_srgb_percent(value)
-}
-
-fn srgb_to_linear_percent(value: i32) -> i32 {
-  color_math::drawingml_srgb_to_linear_percent(value)
-}
-
-fn mod_crgb_channel(channel: u8, value: i32) -> u8 {
-  crgb_percent_to_channel(mod_value(
-    channel_to_crgb_percent(channel),
-    value,
-    COLOR_PERCENT_MAX,
-  ))
-}
-
-fn off_crgb_channel(channel: u8, value: i32) -> u8 {
-  crgb_percent_to_channel(offset_value(
-    channel_to_crgb_percent(channel),
-    value,
-    COLOR_PERCENT_MAX,
-  ))
 }
 
 fn mod_value(value: i32, modifier: i32, max: i32) -> i32 {
@@ -1644,36 +1212,82 @@ fn offset_value(value: i32, offset: i32, max: i32) -> i32 {
   (i64::from(value) + i64::from(offset)).clamp(0, i64::from(max)) as i32
 }
 
-fn wrap_hue(value: i32, offset: i32) -> i32 {
-  (i64::from(value) + i64::from(offset)).rem_euclid(i64::from(360 * 60_000)) as i32
-}
-
 fn clamp_percent(value: i32) -> i32 {
   value.clamp(0, COLOR_PERCENT_MAX)
-}
-
-fn drawingml_rgb_to_hsl(color: ResolvedColor) -> (i32, i32, i32) {
-  let hsl = color_math::HslColor::from_srgb8([color.r, color.g, color.b]);
-  (
-    (hsl.hue_degrees * 60_000.0).round() as i32,
-    (hsl.saturation * COLOR_PERCENT_MAX as f32).round() as i32,
-    (hsl.lightness * COLOR_PERCENT_MAX as f32).round() as i32,
-  )
-}
-
-fn drawingml_hsl_to_rgb(hue: i32, saturation: i32, luminance: i32) -> ResolvedColor {
-  let [r, g, b] = color_math::HslColor {
-    hue_degrees: hue.rem_euclid(360 * 60_000) as f32 / 60_000.0,
-    saturation: clamp_percent(saturation) as f32 / COLOR_PERCENT_MAX as f32,
-    lightness: clamp_percent(luminance) as f32 / COLOR_PERCENT_MAX as f32,
-  }
-  .to_srgb8();
-  ResolvedColor::new(r, g, b)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn drawing_rgb_preserves_unresolved_colors_and_uses_the_authored_system_fallback() {
+    let resolve =
+      |choice: &a::SolidFillChoice| Color::from(choice).resolve_rgb(&mut |_| None::<Color>, None);
+    let srgb = |value: &str| {
+      a::SolidFillChoice::RgbColorModelHex(Box::new(a::RgbColorModelHex {
+        val: value.to_owned(),
+        ..Default::default()
+      }))
+    };
+    let system = |last: Option<&str>| {
+      a::SolidFillChoice::SystemColor(a::SystemColor {
+        val: a::SystemColorValues::WindowText,
+        last_color: last.map(str::to_owned),
+        ..Default::default()
+      })
+    };
+    let rgb = RgbColor {
+      r: 0xFA,
+      g: 0x03,
+      b: 0x9C,
+    };
+    assert_eq!(Color::from(&srgb("fa039C")), Color::from(rgb));
+    assert_eq!(
+      resolve(&system(Some("fa039C"))),
+      Some(ResolvedColor::new(0xFA, 0x03, 0x9C))
+    );
+    assert_eq!(resolve(&system(None)), None);
+    for invalid in ["FFF", "+12345", "12345g", "ab赤c"] {
+      assert_eq!(resolve(&srgb(invalid)), None);
+      assert_eq!(resolve(&system(Some(invalid))), None);
+    }
+  }
+
+  #[test]
+  fn solid_fill_keeps_precision_and_clips_each_transform_in_order() {
+    use ColorTransformationKind::*;
+    let half = valued_transform(LumMod, 50_000);
+    let quarter = valued_transform(LumOff, 25_000);
+    let sat = valued_transform(SatMod, 160_000);
+    // RGB operands in PowerPoint 16.0.20625 fixed output. Rounding a
+    // near-white intermediate to bytes changes the final hue dramatically.
+    for (base, steps, expected) in [
+      ("407CBD", &[half, quarter][..], "407CBE"),
+      ("407CBD", &[quarter, half], "305D8E"),
+      ("407CBD", &[quarter, quarter, half], "407CBE"),
+      ("407CBD", &[half, half, half], "081018"),
+      ("FFC000", &[sat, quarter], "FFF37F"),
+      ("C00000", &[sat, quarter], "FF7A7A"),
+      ("808080", &[valued_transform(Sat, 5_000)], "867A60"),
+      (
+        "808080",
+        &[valued_transform(Sat, 65_000), quarter, half],
+        "A92400",
+      ),
+      ("FFC000", &[valued_transform(SatOff, 50_000)], "FFE000"),
+    ] {
+      let source = Color::RgbHex(RgbHexColor {
+        value: color_math::rgb_hex(base),
+        transformations: steps.to_vec(),
+      });
+      let color = ResolvedColor::from_hex(expected);
+      assert_eq!(source.resolve_rgb(&mut |_| None::<Color>, None), color);
+      let mut direct = ResolvedColor::from_hex(base).unwrap();
+      apply_transformations(&mut direct, steps);
+      assert_eq!(Some(direct), color);
+    }
+  }
 
   #[test]
   fn solid_text_luminance_uses_scrgb_percentage_boundaries() {
@@ -1684,44 +1298,58 @@ mod tests {
       ("FF0000", 50_000, [127, 0, 0]),
     ] {
       let color = Color::RgbHex(RgbHexColor {
-        value: base.into(),
+        value: color_math::rgb_hex(base),
         transformations: vec![ColorTransformation {
           kind: ColorTransformationKind::LumMod,
           value: Some(factor),
         }],
       });
-      let resolved = color.resolve_text_rgb(&mut |_| None).unwrap();
+      let resolved = color.resolve_rgb(&mut |_| None::<Color>, None).unwrap();
       assert_eq!([resolved.r, resolved.g, resolved.b], expected);
     }
   }
 
   #[test]
   fn scrgb_conversion_matches_ecma_examples() {
-    assert_eq!(crgb_percent_to_channel(50_000), 0xbc);
+    assert_eq!(
+      PreciseResolvedColor::from_scrgb_percent(50_000, 0, 0)
+        .into_resolved()
+        .r,
+      0xbc
+    );
 
     let mut tint = ResolvedColor::new(0, 255, 0);
-    apply_tint(&mut tint, 50_000);
+    apply_transformations(
+      &mut tint,
+      &[valued_transform(ColorTransformationKind::Tint, 50_000)],
+    );
     assert_eq!(tint, ResolvedColor::new(0xbc, 255, 0xbc));
 
     let mut shade = ResolvedColor::new(0, 255, 0);
-    apply_shade(&mut shade, 50_000);
+    apply_transformations(
+      &mut shade,
+      &[valued_transform(ColorTransformationKind::Shade, 50_000)],
+    );
     assert_eq!(shade, ResolvedColor::new(0, 0xbc, 0));
   }
 
   #[test]
   fn srgb_linear_conversion_round_trips_every_channel() {
     for channel in 0..=u8::MAX {
-      assert_eq!(
-        crgb_percent_to_channel(channel_to_crgb_percent(channel)),
-        channel
-      );
+      let start = ResolvedColor::new(channel, channel, channel);
+      let mut c = PreciseResolvedColor::from_resolved(start);
+      c.quantize_scrgb_percentage();
+      assert_eq!(c.into_resolved(), start);
     }
   }
 
   #[test]
   fn tint_uses_linear_srgb_components() {
     let mut color = ResolvedColor::new(0, 0, 0);
-    apply_tint(&mut color, 75_000);
+    apply_transformations(
+      &mut color,
+      &[valued_transform(ColorTransformationKind::Tint, 75_000)],
+    );
     assert_eq!(color, ResolvedColor::new(0x89, 0x89, 0x89));
   }
 
@@ -1741,11 +1369,11 @@ mod tests {
       ],
     });
     let placeholder = Color::RgbHex(RgbHexColor {
-      value: "4F81BD".to_string(),
+      value: color_math::rgb_hex("4F81BD"),
       transformations: Vec::new(),
     });
     let resolved = themed
-      .resolve_rgb_preserving_transform_precision(&mut |_| None, Some(&placeholder))
+      .resolve_rgb_preserving_transform_precision(&mut |_| None::<Color>, Some(&placeholder))
       .expect("resolved phClr theme style");
 
     // Office applies the shade in linear scRGB and does not quantize to u8
@@ -1765,7 +1393,7 @@ mod tests {
       valued_transform(ColorTransformationKind::SatMod, 350_000),
     ];
     let transformed = Color::RgbHex(RgbHexColor {
-      value: "4F81BD".to_string(),
+      value: color_math::rgb_hex("4F81BD"),
       transformations: transformations.clone(),
     });
     // tdf125551's native Office sampled gradient starts/ends at these bytes.
@@ -1773,7 +1401,7 @@ mod tests {
     // theme indirection must not introduce an intermediate RGB quantization.
     let expected = ResolvedColor::new(155, 193, 255);
     assert_eq!(
-      transformed.resolve_rgb_preserving_transform_precision(&mut |_| None, None),
+      transformed.resolve_rgb_preserving_transform_precision(&mut |_| None::<Color>, None),
       Some(expected)
     );
     let themed = Color::Scheme(SchemeColor {
@@ -1783,7 +1411,7 @@ mod tests {
     assert_eq!(
       themed.resolve_rgb_preserving_transform_precision(
         &mut |_| Some(Color::RgbHex(RgbHexColor {
-          value: "4F81BD".to_string(),
+          value: color_math::rgb_hex("4F81BD"),
           transformations: Vec::new(),
         })),
         None,
@@ -1795,19 +1423,19 @@ mod tests {
   #[test]
   fn word_fixed_output_effect_truncates_only_the_final_fractional_srgb_channel() {
     let transformed = Color::RgbHex(RgbHexColor {
-      value: "FFFFFF".to_string(),
+      value: color_math::rgb_hex("FFFFFF"),
       transformations: vec![ColorTransformation {
         kind: ColorTransformationKind::LumMod,
         value: Some(50_000),
       }],
     })
-    .resolve_rgb_for_word_fixed_output_effect(&mut |_| None, None)
+    .resolve_rgb_for_word_fixed_output_effect(&mut |_| None::<Color>, None)
     .expect("resolved luminance modulation");
     let authored = Color::RgbHex(RgbHexColor {
-      value: "808080".to_string(),
+      value: color_math::rgb_hex("808080"),
       transformations: Vec::new(),
     })
-    .resolve_rgb_for_word_fixed_output_effect(&mut |_| None, None)
+    .resolve_rgb_for_word_fixed_output_effect(&mut |_| None::<Color>, None)
     .expect("resolved explicit sRGB bytes");
 
     assert_eq!(transformed, ResolvedColor::new(0x7f, 0x7f, 0x7f));
@@ -1834,7 +1462,7 @@ mod tests {
         &mut |token| {
           (token == a::SchemeColorValues::Accent4).then(|| {
             Color::RgbHex(RgbHexColor {
-              value: "FFC000".to_string(),
+              value: color_math::rgb_hex("FFC000"),
               transformations: Vec::new(),
             })
           })

@@ -203,6 +203,12 @@
           ]
         }
       }
+    },
+    {
+      "Name": "p:CT_ContentPart/p:contentPart",
+      "ExtraXmlns": [
+        "p14"
+      ]
     }
   ],
   "AlternateContentChoices": [

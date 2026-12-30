@@ -117,12 +117,16 @@ fn namespace_write_tokens(
   has_xmlns: bool,
   tag_prefix: &str,
 ) -> syn::Result<proc_macro2::TokenStream> {
-  if !has_xmlns && attrs.extra_xmlns.is_empty() {
-    return Ok(quote! {});
+  if !has_xmlns {
+    if attrs.extra_xmlns.is_empty() {
+      return Ok(quote! {});
+    }
+    let declarations = sdk_xml_namespace::extra_declarations(&attrs.extra_xmlns)?;
+    let literal = LitByteStr::new(declarations.as_bytes(), Span::call_site());
+    return Ok(quote! { writer.write_all(#literal)?; });
   }
   let mut required = Vec::new();
-  if has_xmlns
-    && attrs.xml_header
+  if attrs.xml_header
     && attrs.mode.writes_no_prefix()
     && let Some(ns) = namespaces::by_prefix(tag_prefix)
   {
@@ -141,13 +145,8 @@ fn namespace_write_tokens(
     required.push(quote! { (#key, #attr) });
   }
 
-  let declarations = if has_xmlns {
-    quote! { &self.xmlns }
-  } else {
-    quote! { &[] }
-  };
   Ok(quote! {
-    crate::common::write_xmlns_attrs(writer, #declarations, &[#(#required),*])?;
+    crate::common::write_xmlns_attrs(writer, &self.xmlns, &[#(#required),*])?;
   })
 }
 
@@ -172,15 +171,6 @@ fn qname_match_key(qname: &str) -> &str {
   name.strip_prefix(':').unwrap_or(name)
 }
 
-#[derive(Clone)]
-struct GroupedChoiceAttempt {
-  qname: String,
-  condition: Option<proc_macro2::TokenStream>,
-  tokens: proc_macro2::TokenStream,
-  defaultable: bool,
-}
-
-#[derive(Clone)]
 struct QNameDispatchArm {
   qname: String,
   tokens: proc_macro2::TokenStream,
@@ -223,14 +213,6 @@ fn qname_dispatch_match_arms(
   grouped: &std::collections::BTreeMap<String, Vec<QNameDispatchArm>>,
   default_tag_prefix: &str,
 ) -> Vec<proc_macro2::TokenStream> {
-  qname_dispatch_match_arms_inner(grouped, default_tag_prefix, None)
-}
-
-fn qname_dispatch_match_arms_inner(
-  grouped: &std::collections::BTreeMap<String, Vec<QNameDispatchArm>>,
-  default_tag_prefix: &str,
-  mismatch_tokens: Option<&proc_macro2::TokenStream>,
-) -> Vec<proc_macro2::TokenStream> {
   grouped
     .iter()
     .map(|(local_name, arms)| {
@@ -238,33 +220,6 @@ fn qname_dispatch_match_arms_inner(
       let Some(first_arm) = arms.first() else {
         return quote! {};
       };
-      if let Some(mismatch_tokens) = mismatch_tokens {
-        let mut seen_qnames = std::collections::HashSet::new();
-        let qname_arms = arms.iter().filter_map(|arm| {
-          let qname = qname_match_key(&arm.qname);
-          if !seen_qnames.insert(qname) {
-            return None;
-          }
-          let qname_lit = LitByteStr::new(qname.as_bytes(), Span::call_site());
-          let tokens = &arm.tokens;
-          Some(quote! {
-            #qname_lit => {
-              #tokens
-            }
-          })
-        });
-        return quote! {
-          #local_name_lit => {
-            match e.name() {
-              #( #qname_arms )*
-              _ => {
-                #mismatch_tokens
-              }
-            }
-          }
-        };
-      }
-
       if arms.len() == 1 && first_arm.defaultable {
         let tokens = &first_arm.tokens;
         return quote! {
@@ -312,131 +267,6 @@ fn qname_dispatch_match_arms_inner(
       }
     })
     .collect()
-}
-
-fn extend_qname_dispatch_arms(
-  target: &mut std::collections::BTreeMap<String, Vec<QNameDispatchArm>>,
-  source: &std::collections::BTreeMap<String, Vec<QNameDispatchArm>>,
-) {
-  for (local_name, arms) in source {
-    target
-      .entry(local_name.clone())
-      .or_default()
-      .extend(arms.clone());
-  }
-}
-
-fn build_grouped_choice_match_tokens(
-  grouped: &std::collections::BTreeMap<String, Vec<GroupedChoiceAttempt>>,
-  default_tag_prefix: &str,
-  as_result: bool,
-) -> Vec<proc_macro2::TokenStream> {
-  let miss_exit = if as_result {
-    quote! { return Ok(true); }
-  } else {
-    quote! {}
-  };
-
-  let grouped_attempt_tokens = |attempts: &[GroupedChoiceAttempt]| {
-    if attempts.len() == 1 {
-      let tokens = &attempts[0].tokens;
-      return quote! {
-        #tokens
-        #miss_exit
-      };
-    }
-
-    let mut ordered_attempts = attempts.to_vec();
-    ordered_attempts.sort_by_key(|attempt| {
-      std::cmp::Reverse(
-        attempt
-          .condition
-          .as_ref()
-          .map(|tokens| tokens.to_string().len())
-          .unwrap_or(0usize),
-      )
-    });
-    let mut branch_tokens = quote! {};
-    for attempt in ordered_attempts.into_iter().rev() {
-      let tokens = attempt.tokens;
-      branch_tokens = if let Some(condition) = attempt.condition {
-        quote! {
-          if #condition {
-            #tokens
-          } else {
-            #branch_tokens
-          }
-        }
-      } else {
-        quote! {
-          #tokens
-        }
-      };
-    }
-
-    quote! {
-      #branch_tokens
-      #miss_exit
-    }
-  };
-
-  let mut match_arms = Vec::new();
-  for (local_name, attempts) in grouped {
-    let mut attempts_by_qname =
-      std::collections::BTreeMap::<String, Vec<GroupedChoiceAttempt>>::new();
-    for attempt in attempts {
-      attempts_by_qname
-        .entry(attempt.qname.clone())
-        .or_default()
-        .push(attempt.clone());
-    }
-
-    if attempts_by_qname.len() == 1 {
-      let attempts = attempts_by_qname
-        .values()
-        .next()
-        .expect("grouped choice qname attempts");
-      if attempts.iter().all(|attempt| attempt.defaultable) {
-        let local_name_lit = LitByteStr::new(local_name.as_bytes(), Span::call_site());
-        let tokens = grouped_attempt_tokens(attempts);
-        match_arms.push(quote! {
-          #local_name_lit => {
-            #tokens
-          }
-        });
-        continue;
-      } else {
-        let mut qname_grouped = std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-        let qname = attempts_by_qname
-          .keys()
-          .next()
-          .expect("grouped choice qname")
-          .clone();
-        push_exact_qname_dispatch_arm(&mut qname_grouped, &qname, grouped_attempt_tokens(attempts));
-        match_arms.extend(qname_dispatch_match_arms(
-          &qname_grouped,
-          default_tag_prefix,
-        ));
-        continue;
-      }
-    }
-
-    let mut qname_grouped = std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-    for (qname, attempts) in attempts_by_qname {
-      let tokens = grouped_attempt_tokens(&attempts);
-      if attempts.iter().all(|attempt| attempt.defaultable) {
-        push_qname_dispatch_arm(&mut qname_grouped, &qname, tokens);
-      } else {
-        push_exact_qname_dispatch_arm(&mut qname_grouped, &qname, tokens);
-      }
-    }
-    match_arms.extend(qname_dispatch_match_arms(
-      &qname_grouped,
-      default_tag_prefix,
-    ));
-  }
-
-  match_arms
 }
 
 fn write_typed_child_tokens(
@@ -622,7 +452,7 @@ fn choice_write_match(
       } => {
         let child_no_prefix =
           child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-        let start_tag = write_start_tag_tokens(qname, child_no_prefix);
+        let start_tag = text_child_start_tag(qname, child_no_prefix);
         let end_tag = write_end_tag_tokens(qname, child_no_prefix);
         let content = if *is_enum {
           quote! {
@@ -679,7 +509,7 @@ fn choice_write_match(
               let child_ty = box_inner_type(payload_ty).unwrap_or(payload_ty);
               let child_no_prefix =
                 child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-              let start_tag = write_start_tag_tokens(qname, child_no_prefix);
+              let start_tag = text_child_start_tag(qname, child_no_prefix);
               let end_tag = write_end_tag_tokens(qname, child_no_prefix);
               let content = write_text_value_content_tokens(value_expr, child_ty, qname);
               quote! {
@@ -1021,6 +851,160 @@ fn stack_body_write_tokens_for(
     #( #ordered_write_tokens )*
     Ok(())
   }
+}
+
+impl SdkTypeChoiceItem {
+  fn child_qname(&self) -> Option<&str> {
+    match self {
+      Self::Child { qname, .. }
+      | Self::EmptyChild { qname, .. }
+      | Self::TextChild { qname, .. }
+      | Self::AnyChild { qname, .. } => Some(qname),
+      Self::Sequence { .. } | Self::Any { .. } | Self::Text { .. } => None,
+    }
+  }
+}
+
+// w:tbl has its own two-phase reader. Every other generated choice must
+// be identifiable by the incoming name, without guessing from field order.
+fn validate_choice_qnames(fields: &[SdkTypeChoiceField<'_>]) -> syn::Result<()> {
+  if fields.len() < 2 {
+    return Ok(());
+  }
+  let mut owners = std::collections::HashMap::new();
+  for field in fields {
+    let mut check = |name| {
+      if let Some(prior) = owners.insert(name, &field.ident)
+        && prior != &field.ident
+      {
+        return Err(syn::Error::new_spanned(
+          &field.ident,
+          format!("choice child {name} also appears in {prior}"),
+        ));
+      }
+      Ok(())
+    };
+    for item in &field.items {
+      match item {
+        SdkTypeChoiceItem::Sequence { children, .. } => {
+          for child in children {
+            check(child.qname.as_str())?;
+          }
+        }
+        SdkTypeChoiceItem::Any { qnames, .. } => {
+          for qname in qnames {
+            check(qname.as_str())?;
+          }
+        }
+        _ => {
+          if let Some(qname) = item.child_qname() {
+            check(qname)?;
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn push_choice_arms(
+  arms: &mut std::collections::BTreeMap<String, Vec<QNameDispatchArm>>,
+  ident: &Ident,
+  field: &SdkTypeChoiceField<'_>,
+  xml_child_slot_assign: &proc_macro2::TokenStream,
+) -> Option<proc_macro2::TokenStream> {
+  let field_ident = &field.ident;
+  let choice_ty = unwrap_option_vec_type(field.ty);
+  let mut fallback = None;
+  for item in &field.items {
+    if let Some((qname, body)) = choice_item_parse_bodies(
+      ident,
+      field_ident,
+      choice_ty,
+      field.repeated,
+      item,
+      xml_child_slot_assign,
+    ) {
+      push_qname_dispatch_arm(arms, qname, body);
+      continue;
+    }
+    match item {
+      SdkTypeChoiceItem::Sequence { variant, children } => {
+        let sequence_qnames = children
+          .iter()
+          .map(|child| &child.qname)
+          .filter(|qname| {
+            !field
+              .items
+              .iter()
+              .any(|item| item.child_qname() == Some(*qname))
+          })
+          .collect::<Vec<_>>();
+        if sequence_qnames.is_empty() {
+          continue;
+        }
+        let option_sequence = !field.repeated
+          && children.iter().all(|child| {
+            matches!(child.kind, SdkTypeChoiceSequenceChildKind::Child)
+              && child.option_field.is_some()
+          });
+        if option_sequence {
+          for child in children {
+            let option_field_ident = child.option_field.as_ref().expect("sequence option field");
+            let body = sequence_option_field_parse_body(
+              choice_ty,
+              variant,
+              field_ident,
+              field.repeated,
+              option_field_ident,
+              xml_child_slot_assign,
+            );
+            push_qname_dispatch_arm(arms, &child.qname, body);
+          }
+          continue;
+        }
+        let assign_tokens = if field.repeated {
+          quote! { #field_ident.push(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
+        } else {
+          quote! { #field_ident = Some(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
+        };
+        let body = quote! {
+            let parsed_child = crate::sdk::SdkType::read_inner(
+              xml_reader,
+              e,
+              next_empty,
+            )?;
+            #assign_tokens
+            #xml_child_slot_assign
+        };
+        for qname in &sequence_qnames {
+          push_qname_dispatch_arm(arms, qname, body.clone());
+        }
+      }
+      SdkTypeChoiceItem::Any { variant, qnames } => {
+        let assign_tokens = if field.repeated {
+          quote! { #field_ident.push(#choice_ty::#variant(xml)); }
+        } else {
+          quote! { #field_ident = Some(#choice_ty::#variant(xml)); }
+        };
+        let body = quote! {
+            let xml = xml_reader.raw_bytes(e, next_empty)?;
+            #assign_tokens
+            #xml_child_slot_assign
+        };
+        for qname in qnames {
+          push_exact_qname_dispatch_arm(arms, qname, body.clone());
+        }
+        fallback = Some(body);
+      }
+      SdkTypeChoiceItem::Child { .. }
+      | SdkTypeChoiceItem::EmptyChild { .. }
+      | SdkTypeChoiceItem::TextChild { .. }
+      | SdkTypeChoiceItem::AnyChild { .. }
+      | SdkTypeChoiceItem::Text { .. } => {}
+    }
+  }
+  fallback
 }
 
 fn choice_item_parse_bodies<'a>(
@@ -2047,6 +2031,19 @@ struct TextChildWriteSpec<'a> {
   list: bool,
 }
 
+fn text_child_start_tag(qname: &str, no_prefix: bool) -> proc_macro2::TokenStream {
+  let prefixes = simple_type_mapping::text_child_xmlns(qname);
+  if prefixes.is_empty() {
+    return write_start_tag_tokens(qname, no_prefix);
+  }
+  let mut suffix = match sdk_xml_namespace::extra_declarations(prefixes) {
+    Ok(value) => value,
+    Err(err) => return err.into_compile_error(),
+  };
+  suffix.push('>');
+  write_tag_literal_tokens(qname, "<", &suffix, no_prefix)
+}
+
 fn build_text_child_write_tokens(
   field_ident: &Ident,
   field_ty: &Type,
@@ -2069,7 +2066,7 @@ fn build_text_child_write_tokens(
   let write_value_tokens = |value_expr: proc_macro2::TokenStream| {
     let child_no_prefix =
       child_uses_parent_default_namespace(qname, parent_tag_prefix, parent_no_prefix);
-    let start_tag = write_start_tag_tokens(qname, child_no_prefix);
+    let start_tag = text_child_start_tag(qname, child_no_prefix);
     let end_tag = write_end_tag_tokens(qname, child_no_prefix);
     let value_write_tokens = if list && is_string_like_effective_type(inner_ty, simple_type) {
       quote! {
@@ -2360,7 +2357,10 @@ fn expand_helper_struct(
     // A sequence helper has no start tag of its own. Each member must
     // have a QName to decide when to give the reader back to the parent.
     let write = match parse_sdk_type_field_attrs(&field.attrs)?.kind {
-      Some(SdkTypeFieldKind::Child { qname }) => {
+      Some(SdkTypeFieldKind::Child {
+        qname,
+        sequence: false,
+      }) => {
         let write = write_child_field(field_ident, ty, &qname, "", false);
         child_fields.push(SdkChildField {
           ident: field_ident.clone(),
@@ -2668,7 +2668,7 @@ fn expand_named_struct(
         empty_as_none,
         validators: parsed_attrs.validators,
       }),
-      SdkTypeFieldKind::Child { qname } => child_fields.push(SdkChildField {
+      SdkTypeFieldKind::Child { qname, .. } => child_fields.push(SdkChildField {
         ident: field_ident.clone(),
         qname,
         ty: &field.ty,
@@ -2708,9 +2708,6 @@ fn expand_named_struct(
         ty: &field.ty,
         optional: is_option_type(&field.ty),
         repeated: contains_vec_type(&field.ty),
-        accepts_text: parsed_attrs.choice_accepts_text,
-        accepts_any: parsed_attrs.choice_accepts_any,
-        specific_qnames: parsed_attrs.choice_qnames,
         items: parsed_attrs.choice_items,
       }),
       SdkTypeFieldKind::Any => any_fields.push(SdkAnyField {
@@ -2769,32 +2766,28 @@ fn expand_named_struct(
   let end_name_matches = quote! { e.as_bytes() == __end_qname };
   let end_qname_decl = quote! { let __end_qname = __ooxmlsdk_element.name(); };
 
-  let mut xml_child_slot_by_field = std::collections::HashMap::<String, usize>::new();
-  let mut xml_child_slot_count = 0usize;
-  for (field_ident, _, field_kind) in &ordered_field_specs {
-    if matches!(
-      field_kind,
-      SdkTypeFieldKind::Child { .. }
-        | SdkTypeFieldKind::Mce { .. }
-        | SdkTypeFieldKind::EmptyChild { .. }
-        | SdkTypeFieldKind::TextChild { .. }
-        | SdkTypeFieldKind::AnyChild { .. }
-        | SdkTypeFieldKind::Choice
-        | SdkTypeFieldKind::Any
-    ) {
-      xml_child_slot_count += 1usize;
-      xml_child_slot_by_field.insert(field_ident.to_string(), xml_child_slot_count);
-    }
-  }
-
-  let xml_child_slot_assign_tokens = |xml_child_slot: usize| {
-    if !tracks_xml_child_slot {
-      quote! {}
-    } else {
-      quote! {
-        __xml_child_slot = #xml_child_slot;
+  let mut xml_child_slots = std::collections::HashMap::new();
+  if tracks_xml_child_slot {
+    for (field_ident, _, field_kind) in &ordered_field_specs {
+      if matches!(
+        field_kind,
+        SdkTypeFieldKind::Child { .. }
+          | SdkTypeFieldKind::Mce { .. }
+          | SdkTypeFieldKind::EmptyChild { .. }
+          | SdkTypeFieldKind::TextChild { .. }
+          | SdkTypeFieldKind::AnyChild { .. }
+          | SdkTypeFieldKind::Choice
+          | SdkTypeFieldKind::Any
+      ) {
+        xml_child_slots.insert(field_ident, xml_child_slots.len() + 1);
       }
     }
+  }
+  let xml_child_slot_assign_tokens = |ident: &Ident| {
+    xml_child_slots
+      .get(ident)
+      .map(|slot| quote! { __xml_child_slot = #slot; })
+      .unwrap_or_default()
   };
 
   let namespace_list_parser_tokens = |attribute: proc_macro2::TokenStream| {
@@ -2816,6 +2809,13 @@ fn expand_named_struct(
       #parse
     }}
   };
+  let attribute_reader = simple_type_mapping::attribute_reader(schema_qname, ident);
+  let emit_reader = attribute_reader.is_none_or(|owner| ident == owner);
+  let attr_owner = if attribute_reader.is_some() {
+    quote! { __ooxmlsdk_owner }
+  } else {
+    quote! { stringify!(#ident) }
+  };
   let mut attr_decl_tokens = Vec::new();
   let mut attr_post_parse_tokens = Vec::new();
   let mut attr_parse_tokens = Vec::new();
@@ -2826,7 +2826,6 @@ fn expand_named_struct(
   let mut attr_validate_tokens = Vec::new();
   for field in &attr_fields {
     let field_ident = &field.ident;
-    let name_lit = LitStr::new(&field.name, Span::call_site());
     let value_ty = if field.list {
       vec_inner_type(unwrap_option_type(field.ty)).ok_or_else(|| {
         syn::Error::new_spanned(field.ty, "#[sdk(attr(..., list))] requires Vec<T>")
@@ -2843,132 +2842,7 @@ fn expand_named_struct(
         .map(|shape| shape.kind.canonical_type_name())
     };
     let simple_union_kind = simple_union_effective_type_kind(value_ty, simple_type);
-    let from_bytes_attr = is_from_bytes_attr_effective_type(value_ty, simple_type);
     let integer_kind = integer_effective_type_kind(value_ty, simple_type);
-    let parser = if namespace_list {
-      namespace_list_parser_tokens(quote! { attr })
-    } else if field.list {
-      if is_string_like_effective_type(value_ty, simple_type) {
-        quote! {
-          crate::common::parse_list_attr::<#value_ty>(
-            &attr,
-            stringify!(#ident),
-            #name_lit,
-          )?
-        }
-      } else {
-        parse_bytes_list_attr_tokens(
-          value_ty,
-          simple_type,
-          quote! { stringify!(#ident) },
-          quote! { #name_lit },
-        )
-      }
-    } else if let Some(kind) = simple_union_kind {
-      parse_simple_union_attr_tokens(kind)
-    } else if from_bytes_attr {
-      parse_from_bytes_attr_tokens(
-        value_ty,
-        quote! { stringify!(#ident) },
-        quote! { #name_lit },
-      )
-    } else if let Some(kind) = integer_kind {
-      parse_integer_attr_tokens_by_kind(kind, quote! { stringify!(#ident) }, quote! { #name_lit })
-    } else if let Some(parser) = parse_float_attr_tokens(
-      value_ty,
-      simple_type,
-      quote! { stringify!(#ident) },
-      quote! { #name_lit },
-    ) {
-      parser
-    } else if is_sdk_enum_effective_type(value_ty, simple_type) {
-      quote! { attr.parse_enum::<#value_ty>()? }
-    } else if is_string_like_effective_type(value_ty, simple_type) {
-      quote! {
-        attr.string()?
-      }
-    } else {
-      quote! {
-        compile_error!("unmapped XML attribute value type")
-      }
-    };
-    let parse_storage_ident = namespace_list.then(|| {
-      Ident::new(
-        &format!("__ooxmlsdk_{}_attribute", field_ident),
-        Span::call_site(),
-      )
-    });
-    let assign_attr_tokens = if let Some(parse_storage_ident) = &parse_storage_ident {
-      if field.empty_as_none {
-        quote! {
-          if !attr.value.is_empty() {
-            #parse_storage_ident = Some(attr);
-          }
-        }
-      } else {
-        quote! {
-          #parse_storage_ident = Some(attr);
-        }
-      }
-    } else if field.empty_as_none {
-      quote! {
-        if !attr.value.is_empty() {
-          #field_ident = Some(#parser);
-        }
-      }
-    } else {
-      quote! {
-        #field_ident = Some(#parser);
-      }
-    };
-    let primary_dispatch = attribute_qname_dispatch_tokens(&field.name, assign_attr_tokens.clone());
-    attr_parse_tokens.push(primary_dispatch.match_arm);
-    if let Some(namespace_target) = primary_dispatch.namespace_target {
-      attr_namespace_targets.push(namespace_target);
-    }
-    let assigned_ident = parse_storage_ident.as_ref().unwrap_or(field_ident);
-    let assign_read_alias_tokens = quote! {
-      if #assigned_ident.is_none() {
-        #assign_attr_tokens
-      }
-    };
-    for read_alias in &field.read_aliases {
-      let alias_dispatch =
-        attribute_qname_dispatch_tokens(read_alias, assign_read_alias_tokens.clone());
-      attr_parse_tokens.push(alias_dispatch.match_arm);
-      if let Some(namespace_target) = alias_dispatch.namespace_target {
-        attr_namespace_targets.push(namespace_target);
-      }
-    }
-    if let Some(parse_storage_ident) = &parse_storage_ident {
-      let parser = namespace_list_parser_tokens(quote! { attr });
-      attr_decl_tokens.push(quote! {
-        let mut #parse_storage_ident =
-          None::<crate::common::Attribute<'_>>;
-      });
-      attr_post_parse_tokens.push(quote! {
-        let #field_ident = if let Some(attr) = #parse_storage_ident {
-          Some(#parser)
-        } else {
-          None
-        };
-      });
-    } else {
-      attr_decl_tokens.push(quote! { let mut #field_ident = None; });
-    }
-    if field.optional {
-      attr_init_tokens.push(quote! { #field_ident });
-    } else {
-      attr_finish_tokens.push(quote! {
-        #field_ident: match #field_ident {
-          Some(value) => value,
-          None => return Err(crate::common::missing_field(
-            stringify!(#ident),
-            stringify!(#field_ident),
-          )),
-        }
-      });
-    }
     let attr_prefix_lit = LitByteStr::new(
       format!(" {}=\"", field.name).as_bytes(),
       proc_macro2::Span::call_site(),
@@ -2981,7 +2855,7 @@ fn expand_named_struct(
       Some(quote! { crate::sdk::write_integer_attr })
     } else if is_string_like_effective_type(value_ty, simple_type) {
       Some(
-        if matches!(table_hint, simple_type_mapping::TableHint::Attribute(name) if name == field.name)
+        if matches!(table_hint, simple_type_mapping::TableHint::Cell(name, _) if name == field.name)
         {
           quote! { crate::common::write_cell_attr }
         } else if let Some(width) = fixed_hex_width(value_ty, &field.validators) {
@@ -3233,6 +3107,144 @@ fn expand_named_struct(
         }
       }
     }
+
+    // Shared leaves use the owner's parser. Only their writer and validators
+    // need to be generated for each concrete type.
+    if !emit_reader {
+      continue;
+    }
+    let name_lit = LitStr::new(&field.name, Span::call_site());
+    let parser = if namespace_list {
+      namespace_list_parser_tokens(quote! { attr })
+    } else if field.list {
+      if is_string_like_effective_type(value_ty, simple_type) {
+        quote! {
+          crate::common::parse_list_attr::<#value_ty>(
+            &attr,
+            #attr_owner,
+            #name_lit,
+          )?
+        }
+      } else {
+        parse_bytes_list_attr_tokens(
+          value_ty,
+          simple_type,
+          attr_owner.clone(),
+          quote! { #name_lit },
+        )
+      }
+    } else if schema_qname == "w:pgMar"
+      && matches!(
+        simple_union_kind,
+        Some(SimpleUnionTypeKind::TwipsMeasure | SimpleUnionTypeKind::SignedTwipsMeasure)
+      )
+    {
+      quote! {
+        attr.parse_with(#attr_owner, #name_lit, |value| {
+          <#value_ty>::from_bytes(crate::units::page_margin_twips(value))
+        })?
+      }
+    } else if let Some(kind) = simple_union_kind {
+      parse_simple_union_attr_tokens(kind)
+    } else if is_from_bytes_attr_effective_type(value_ty, simple_type) {
+      parse_from_bytes_attr_tokens(value_ty, attr_owner.clone(), quote! { #name_lit })
+    } else if let Some(kind) = integer_kind {
+      parse_integer_attr_tokens_by_kind(kind, attr_owner.clone(), quote! { #name_lit })
+    } else if let Some(parser) = parse_float_attr_tokens(
+      value_ty,
+      simple_type,
+      attr_owner.clone(),
+      quote! { #name_lit },
+    ) {
+      parser
+    } else if is_sdk_enum_effective_type(value_ty, simple_type) {
+      quote! { attr.parse_enum::<#value_ty>()? }
+    } else if is_string_like_effective_type(value_ty, simple_type) {
+      quote! {
+        attr.string()?
+      }
+    } else {
+      quote! {
+        compile_error!("unmapped XML attribute value type")
+      }
+    };
+    let parse_storage_ident = namespace_list.then(|| {
+      Ident::new(
+        &format!("__ooxmlsdk_{}_attribute", field_ident),
+        Span::call_site(),
+      )
+    });
+    let assign_attr_tokens = if let Some(parse_storage_ident) = &parse_storage_ident {
+      if field.empty_as_none {
+        quote! {
+          if !attr.value.is_empty() {
+            #parse_storage_ident = Some(attr);
+          }
+        }
+      } else {
+        quote! {
+          #parse_storage_ident = Some(attr);
+        }
+      }
+    } else if field.empty_as_none {
+      quote! {
+        if !attr.value.is_empty() {
+          #field_ident = Some(#parser);
+        }
+      }
+    } else {
+      quote! {
+        #field_ident = Some(#parser);
+      }
+    };
+    let primary_dispatch = attribute_qname_dispatch_tokens(&field.name, assign_attr_tokens.clone());
+    attr_parse_tokens.push(primary_dispatch.match_arm);
+    if let Some(namespace_target) = primary_dispatch.namespace_target {
+      attr_namespace_targets.push(namespace_target);
+    }
+    for read_alias in &field.read_aliases {
+      let assigned_ident = parse_storage_ident.as_ref().unwrap_or(field_ident);
+      let assign_read_alias_tokens = quote! {
+        if #assigned_ident.is_none() {
+          #assign_attr_tokens
+        }
+      };
+      let alias_dispatch =
+        attribute_qname_dispatch_tokens(read_alias, assign_read_alias_tokens.clone());
+      attr_parse_tokens.push(alias_dispatch.match_arm);
+      if let Some(namespace_target) = alias_dispatch.namespace_target {
+        attr_namespace_targets.push(namespace_target);
+      }
+    }
+    if let Some(parse_storage_ident) = &parse_storage_ident {
+      let parser = namespace_list_parser_tokens(quote! { attr });
+      attr_decl_tokens.push(quote! {
+        let mut #parse_storage_ident =
+          None::<crate::common::Attribute<'_>>;
+      });
+      attr_post_parse_tokens.push(quote! {
+        let #field_ident = if let Some(attr) = #parse_storage_ident {
+          Some(#parser)
+        } else {
+          None
+        };
+      });
+    } else {
+      attr_decl_tokens.push(quote! { let mut #field_ident = None; });
+    }
+    if field.optional {
+      attr_init_tokens.push(quote! { #field_ident });
+    } else {
+      attr_finish_tokens.push(quote! {
+        #field_ident: match #field_ident {
+          Some(value) => value,
+          None => return Err(crate::common::missing_field(
+            #attr_owner,
+            stringify!(#field_ident),
+          )),
+        }
+      });
+    }
   }
 
   let xmlns_decl_tokens = has_xmlns_fields.then(|| {
@@ -3410,11 +3422,7 @@ fn expand_named_struct(
   let mut row_finish = None;
   for field in &child_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let after = if let Some((index, child, choice)) = positioned_child
       && child.ident == *field_ident
     {
@@ -3473,10 +3481,7 @@ fn expand_named_struct(
         ));
       }
       let field_ident = &field.ident;
-      let xml_child_slot = xml_child_slot_by_field
-        .get(&field_ident.to_string())
-        .copied()
-        .unwrap_or_default();
+      let xml_child_slot = xml_child_slots[field_ident];
       let parsed_child_expr = if box_inner_type(payload_ty).is_some() {
         quote! { std::boxed::Box::new(parsed_child) }
       } else {
@@ -3590,11 +3595,7 @@ fn expand_named_struct(
 
   for field in &empty_child_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let build_body = || {
       let assign_tokens = if field.repeated {
         quote! { #field_ident.push(()); }
@@ -3616,11 +3617,7 @@ fn expand_named_struct(
 
   for field in &text_child_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     child_decl_tokens.push(decl_tokens);
@@ -3632,11 +3629,7 @@ fn expand_named_struct(
 
   for field in &any_child_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     child_decl_tokens.push(decl_tokens);
@@ -3658,358 +3651,42 @@ fn expand_named_struct(
   let mut choice_init_tokens = Vec::new();
   let mut choice_text_parse_tokens = Vec::new();
   let mut choice_validate_tokens = Vec::new();
-  let mut flat_choice_fallback_match_tokens_borrowed = Vec::new();
-  let mut choice_any_fallback_tokens_borrowed = None;
-  let mut choice_match_tokens_borrowed =
-    std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-  let mut grouped_choice_match_tokens_borrowed =
-    std::collections::BTreeMap::<String, Vec<GroupedChoiceAttempt>>::new();
   let default_dispatch_prefix = tag_prefix;
-  let mut specific_choice_qname_counts = std::collections::HashMap::<String, usize>::new();
-  for field in &choice_fields {
-    if field.accepts_any.unwrap_or(false) {
-      continue;
-    }
-    let mut seen = std::collections::HashSet::new();
-    for qname in &field.specific_qnames {
-      if seen.insert(qname) {
-        *specific_choice_qname_counts
-          .entry(qname.clone())
-          .or_insert(0usize) += 1usize;
-      }
-    }
-  }
-  let required_child_by_ident = child_fields
-    .iter()
-    .filter(|field| !field.optional)
-    .map(|field| (field.ident.to_string(), field.ident.clone()))
-    .collect::<std::collections::HashMap<_, _>>();
-  let mut required_before_choice = std::collections::HashMap::<String, Vec<Ident>>::new();
-  let mut prior_required_children = Vec::<Ident>::new();
-  for (field_ident, _, field_kind) in &ordered_field_specs {
-    match field_kind {
-      SdkTypeFieldKind::Choice => {
-        required_before_choice.insert(field_ident.to_string(), prior_required_children.clone());
-      }
-      SdkTypeFieldKind::Child { .. } => {
-        if let Some(required_ident) = required_child_by_ident.get(&field_ident.to_string()) {
-          prior_required_children.push(required_ident.clone());
-        }
-      }
-      _ => {}
-    }
+  let mut choice_any_fallback = None;
+  if wml_table_kind != Some(WmlTableStackKind::Table) {
+    validate_choice_qnames(&choice_fields)?;
   }
   for field in &choice_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let choice_ty = unwrap_option_vec_type(field.ty);
-    let build_text_block = |string_expr: proc_macro2::TokenStream| {
-      if field.accepts_text == Some(false) {
-        return quote! {};
-      }
-      let text_variant = field.items.iter().find_map(|item| match item {
-        SdkTypeChoiceItem::Text { variant } => Some(variant),
-        _ => None,
-      });
-      let Some(text_variant) = text_variant else {
-        return quote! {};
-      };
-      if field.repeated {
+    if let Some(variant) = field.items.iter().find_map(|item| match item {
+      SdkTypeChoiceItem::Text { variant } => Some(variant),
+      _ => None,
+    }) {
+      choice_text_parse_tokens.push(if field.repeated {
         quote! {
-          #field_ident.push(#choice_ty::#text_variant((#string_expr).to_string()));
+          #field_ident.push(#choice_ty::#variant((&text_value).to_string()));
           #xml_child_slot_assign
           handled_text = true;
         }
       } else {
         quote! {
           if !handled_text {
-            #field_ident = Some(#choice_ty::#text_variant((#string_expr).to_string()));
+            #field_ident = Some(#choice_ty::#variant((&text_value).to_string()));
             #xml_child_slot_assign
             handled_text = true;
           }
         }
-      }
-    };
-    let field_accepts_any = field.accepts_any.unwrap_or(false);
-    let required_before = required_before_choice
-      .get(&field_ident.to_string())
-      .cloned()
-      .unwrap_or_default();
-    let choice_order_condition = if required_before.is_empty() {
-      None
-    } else {
-      Some(quote! { #( #required_before.is_some() )&&* })
-    };
-    let specific_qnames: Vec<_> = field
-      .specific_qnames
-      .iter()
-      .filter(|qname| !qname.is_empty())
-      .cloned()
-      .collect();
-    let flatten_choice_items = !field.items.is_empty()
-      && (field_accepts_any
-        || specific_qnames.iter().all(|qname| {
-          specific_choice_qname_counts
-            .get(qname)
-            .copied()
-            .unwrap_or_default()
-            == 1usize
-        }));
-    if flatten_choice_items {
-      {
-        let mut queue_choice_dispatch_parse =
-          |qname: &str, body: proc_macro2::TokenStream, defaultable: bool| {
-            let tokens = if field_accepts_any {
-              body
-            } else {
-              quote! {
-                #body
-              }
-            };
-            if defaultable {
-              push_qname_dispatch_arm(&mut choice_match_tokens_borrowed, qname, tokens);
-            } else {
-              push_exact_qname_dispatch_arm(&mut choice_match_tokens_borrowed, qname, tokens);
-            }
-          };
-        for item in &field.items {
-          if let Some((qname, body)) = choice_item_parse_bodies(
-            ident,
-            field_ident,
-            choice_ty,
-            field.repeated,
-            item,
-            &xml_child_slot_assign,
-          ) {
-            queue_choice_dispatch_parse(qname, body, true);
-            continue;
-          }
-          match item {
-            SdkTypeChoiceItem::Sequence { variant, children } => {
-              let occupied_qnames = field
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                  SdkTypeChoiceItem::Child { qname, .. }
-                  | SdkTypeChoiceItem::EmptyChild { qname, .. }
-                  | SdkTypeChoiceItem::TextChild { qname, .. }
-                  | SdkTypeChoiceItem::AnyChild { qname, .. } => Some(qname),
-                  SdkTypeChoiceItem::Sequence { .. }
-                  | SdkTypeChoiceItem::Any { .. }
-                  | SdkTypeChoiceItem::Text { .. } => None,
-                })
-                .collect::<Vec<_>>();
-              let sequence_qnames = children
-                .iter()
-                .filter(|child| !occupied_qnames.contains(&&child.qname))
-                .map(|child| child.qname.clone())
-                .collect::<Vec<_>>();
-              if sequence_qnames.is_empty() {
-                continue;
-              }
-              let option_sequence = !field.repeated
-                && children.iter().all(|child| {
-                  matches!(child.kind, SdkTypeChoiceSequenceChildKind::Child)
-                    && child.option_field.is_some()
-                });
-              if option_sequence {
-                for child in children {
-                  let option_field_ident =
-                    child.option_field.as_ref().expect("sequence option field");
-                  let body = sequence_option_field_parse_body(
-                    choice_ty,
-                    variant,
-                    field_ident,
-                    field.repeated,
-                    option_field_ident,
-                    &xml_child_slot_assign,
-                  );
-                  queue_choice_dispatch_parse(&child.qname, body, true);
-                }
-                continue;
-              }
-              let assign_tokens = if field.repeated {
-                quote! { #field_ident.push(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
-              } else {
-                quote! { #field_ident = Some(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
-              };
-              let body = quote! {
-                  let parsed_child = crate::sdk::SdkType::read_inner(
-                    xml_reader,
-                    e,
-                    next_empty,
-                  )?;
-                  #assign_tokens
-                  #xml_child_slot_assign
-              };
-              for qname in &sequence_qnames {
-                queue_choice_dispatch_parse(qname, body.clone(), true);
-              }
-            }
-            SdkTypeChoiceItem::Any { variant, qnames } => {
-              let assign_tokens = if field.repeated {
-                quote! { #field_ident.push(#choice_ty::#variant(xml)); }
-              } else {
-                quote! { #field_ident = Some(#choice_ty::#variant(xml)); }
-              };
-              let body = quote! {
-                  let xml = xml_reader.raw_bytes(e, next_empty)?;
-                  #assign_tokens
-                  #xml_child_slot_assign
-              };
-              choice_any_fallback_tokens_borrowed = Some(quote! {
-                #body
-              });
-              for qname in qnames {
-                queue_choice_dispatch_parse(qname, body.clone(), false);
-              }
-            }
-            SdkTypeChoiceItem::Child { .. }
-            | SdkTypeChoiceItem::EmptyChild { .. }
-            | SdkTypeChoiceItem::TextChild { .. }
-            | SdkTypeChoiceItem::AnyChild { .. } => {}
-            SdkTypeChoiceItem::Text { .. } => {}
-          }
-        }
-      }
+      });
     }
-    if !flatten_choice_items && !field.items.is_empty() && !field_accepts_any {
-      let grouped_choice_match_qnames = |qnames: &[String]| {
-        let mut seen = std::collections::HashSet::new();
-        let mut targets = Vec::new();
-
-        for qname in qnames {
-          if seen.insert(qname.clone()) {
-            targets.push(qname.clone());
-          }
-        }
-
-        targets
-      };
-      let mut push_grouped_choice_attempts =
-        |qnames: Vec<String>, tokens: proc_macro2::TokenStream, defaultable: bool| {
-          if qnames.is_empty() {
-            return;
-          }
-          for qname in qnames {
-            let QNameInfo { local_name, .. } = parse_qname_info(&qname);
-            grouped_choice_match_tokens_borrowed
-              .entry(local_name.to_owned())
-              .or_default()
-              .push(GroupedChoiceAttempt {
-                qname,
-                condition: choice_order_condition.clone(),
-                tokens: tokens.clone(),
-                defaultable,
-              });
-          }
-        };
-
-      for item in &field.items {
-        if let Some((qname, parse)) = choice_item_parse_bodies(
-          ident,
-          field_ident,
-          choice_ty,
-          field.repeated,
-          item,
-          &xml_child_slot_assign,
-        ) {
-          let targets = grouped_choice_match_qnames(std::slice::from_ref(&qname.to_string()));
-          push_grouped_choice_attempts(targets, parse, true);
-          continue;
-        }
-        match item {
-          SdkTypeChoiceItem::Sequence { variant, children } => {
-            let occupied_qnames = field
-              .items
-              .iter()
-              .filter_map(|item| match item {
-                SdkTypeChoiceItem::Child { qname, .. }
-                | SdkTypeChoiceItem::EmptyChild { qname, .. }
-                | SdkTypeChoiceItem::TextChild { qname, .. }
-                | SdkTypeChoiceItem::AnyChild { qname, .. } => Some(qname),
-                SdkTypeChoiceItem::Sequence { .. }
-                | SdkTypeChoiceItem::Any { .. }
-                | SdkTypeChoiceItem::Text { .. } => None,
-              })
-              .collect::<Vec<_>>();
-            let sequence_qnames = children
-              .iter()
-              .filter(|child| !occupied_qnames.contains(&&child.qname))
-              .map(|child| child.qname.clone())
-              .collect::<Vec<_>>();
-            if sequence_qnames.is_empty() {
-              continue;
-            }
-            let option_sequence = !field.repeated
-              && children.iter().all(|child| {
-                matches!(child.kind, SdkTypeChoiceSequenceChildKind::Child)
-                  && child.option_field.is_some()
-              });
-            if option_sequence {
-              for child in children {
-                let option_field_ident =
-                  child.option_field.as_ref().expect("sequence option field");
-                let parse = sequence_option_field_parse_body(
-                  choice_ty,
-                  variant,
-                  field_ident,
-                  field.repeated,
-                  option_field_ident,
-                  &xml_child_slot_assign,
-                );
-                push_grouped_choice_attempts(
-                  grouped_choice_match_qnames(std::slice::from_ref(&child.qname)),
-                  parse,
-                  true,
-                );
-              }
-              continue;
-            }
-            let targets = grouped_choice_match_qnames(&sequence_qnames);
-            let assign_tokens = if field.repeated {
-              quote! { #field_ident.push(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
-            } else {
-              quote! { #field_ident = Some(#choice_ty::#variant(std::boxed::Box::new(parsed_child))); }
-            };
-            let parse = quote! {
-              let parsed_child = crate::sdk::SdkType::read_inner(
-                xml_reader,
-                e,
-                next_empty,
-              )?;
-              #assign_tokens
-              #xml_child_slot_assign
-            };
-            push_grouped_choice_attempts(targets, parse, true);
-          }
-          SdkTypeChoiceItem::Child { .. }
-          | SdkTypeChoiceItem::EmptyChild { .. }
-          | SdkTypeChoiceItem::TextChild { .. }
-          | SdkTypeChoiceItem::AnyChild { .. }
-          | SdkTypeChoiceItem::Text { .. } => {}
-          SdkTypeChoiceItem::Any { variant, qnames } => {
-            if qnames.is_empty() {
-              continue;
-            }
-            let assign_tokens = if field.repeated {
-              quote! { #field_ident.push(#choice_ty::#variant(xml)); }
-            } else {
-              quote! { #field_ident = Some(#choice_ty::#variant(xml)); }
-            };
-            let parse = quote! {
-              let xml = xml_reader.raw_bytes(e, next_empty)?;
-              #assign_tokens
-              #xml_child_slot_assign
-            };
-            push_grouped_choice_attempts(grouped_choice_match_qnames(qnames), parse, false);
-          }
-        }
-      }
+    if let Some(fallback) = push_choice_arms(
+      &mut child_match_tokens_borrowed,
+      ident,
+      field,
+      &xml_child_slot_assign,
+    ) {
+      choice_any_fallback = Some(fallback);
     }
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
@@ -4024,25 +3701,14 @@ fn expand_named_struct(
         !field.repeated && field.optional,
       ));
     }
-    choice_text_parse_tokens.push(build_text_block(quote! { &text_value }));
   }
-  let grouped_choice_match_tokens_borrowed = build_grouped_choice_match_tokens(
-    &grouped_choice_match_tokens_borrowed,
-    default_dispatch_prefix,
-    false,
-  );
-  flat_choice_fallback_match_tokens_borrowed.extend(grouped_choice_match_tokens_borrowed);
 
   let mut any_decl_tokens = Vec::new();
   let mut any_init_tokens = Vec::new();
   let mut any_parse_tokens_borrowed = Vec::new();
   for field in &any_fields {
     let field_ident = &field.ident;
-    let xml_child_slot = xml_child_slot_by_field
-      .get(&field_ident.to_string())
-      .copied()
-      .unwrap_or_default();
-    let xml_child_slot_assign = xml_child_slot_assign_tokens(xml_child_slot);
+    let xml_child_slot_assign = xml_child_slot_assign_tokens(field_ident);
     let (decl_tokens, init_tokens) =
       field_decl_init_tokens(ident, field_ident, field.repeated, field.optional);
     any_decl_tokens.push(decl_tokens);
@@ -4060,101 +3726,38 @@ fn expand_named_struct(
   } else {
     quote! {}
   };
-  let mut child_choice_match_tokens_borrowed = child_match_tokens_borrowed.clone();
-  extend_qname_dispatch_arms(
-    &mut child_choice_match_tokens_borrowed,
-    &choice_match_tokens_borrowed,
-  );
-  let child_match_tokens_borrowed =
-    qname_dispatch_match_arms(&child_match_tokens_borrowed, default_dispatch_prefix);
-  let child_choice_match_tokens_borrowed =
-    qname_dispatch_match_arms(&child_choice_match_tokens_borrowed, default_dispatch_prefix);
-
   let has_child_dispatch = !child_fields.is_empty()
     || !empty_child_fields.is_empty()
     || !text_child_fields.is_empty()
     || !any_child_fields.is_empty();
-  let has_text_child_dispatch = !text_child_fields.is_empty() || !any_child_fields.is_empty();
   let has_choice_dispatch = !choice_fields.is_empty();
-  let has_any_choice_dispatch = choice_fields.iter().any(|field| {
-    field.accepts_any.unwrap_or(false)
-      || field
-        .items
-        .iter()
-        .any(|item| matches!(item, SdkTypeChoiceItem::Any { .. }))
-  });
+  let has_any_choice_dispatch = choice_any_fallback.is_some();
   let has_any_dispatch = !any_fields.is_empty();
-  let pure_any_dispatch =
-    !has_child_dispatch && !has_choice_dispatch && has_any_dispatch && !has_text_child_dispatch;
-  let unmatched_child_tokens_borrowed = if pure_any_dispatch || has_any_choice_dispatch {
+  let unmatched_child_tokens_borrowed = if has_any_choice_dispatch {
     quote! {}
   } else {
     build_unmatched_child_tokens()
   };
-  let outer_choice_any_fallback_tokens_borrowed = if has_any_choice_dispatch {
-    choice_any_fallback_tokens_borrowed
-      .clone()
-      .unwrap_or_else(|| quote! {})
-  } else {
-    quote! {}
-  };
-  let child_choice_dispatch_tokens_borrowed =
-    if !has_child_dispatch && !has_choice_dispatch && !has_any_dispatch {
-      unmatched_child_tokens_borrowed.clone()
-    } else if pure_any_dispatch {
+  let child_choice_dispatch_tokens_borrowed = if !has_child_dispatch && !has_choice_dispatch {
+    if has_any_dispatch {
       pure_any_parse_tokens_borrowed
-    } else if !has_child_dispatch && !has_any_dispatch {
-      quote! {
-        match event_name {
-          #( #child_choice_match_tokens_borrowed )*
-          _ => {
-            #outer_choice_any_fallback_tokens_borrowed
-            #unmatched_child_tokens_borrowed
-          }
-        }
-      }
-    } else if !has_child_dispatch {
-      quote! {
-        match event_name {
-          #( #child_choice_match_tokens_borrowed )*
-          _ => {
-            #outer_choice_any_fallback_tokens_borrowed
-            #( #any_parse_tokens_borrowed )*
-          }
-        }
-      }
-    } else if !has_choice_dispatch && !has_any_dispatch {
-      quote! {
-        match event_name {
-          #( #child_match_tokens_borrowed )*
-          _ => {
-            #unmatched_child_tokens_borrowed
-          }
-        }
-      }
-    } else if !has_any_dispatch {
-      quote! {
-        match event_name {
-          #( #child_choice_match_tokens_borrowed )*
-          #( #flat_choice_fallback_match_tokens_borrowed )*
-          _ => {
-            #outer_choice_any_fallback_tokens_borrowed
-            #unmatched_child_tokens_borrowed
-          }
-        }
-      }
     } else {
-      quote! {
-        match event_name {
-          #( #child_choice_match_tokens_borrowed )*
-          #( #flat_choice_fallback_match_tokens_borrowed )*
-          _ => {
-            #outer_choice_any_fallback_tokens_borrowed
-            #( #any_parse_tokens_borrowed )*
-          }
+      unmatched_child_tokens_borrowed.clone()
+    }
+  } else {
+    let arms = qname_dispatch_match_arms(&child_match_tokens_borrowed, default_dispatch_prefix);
+    let unmatched = (!has_any_dispatch).then_some(&unmatched_child_tokens_borrowed);
+    quote! {
+      match event_name {
+        #( #arms )*
+        _ => {
+          #choice_any_fallback
+          #( #any_parse_tokens_borrowed )*
+          #unmatched
         }
       }
-    };
+    }
+  };
   let text_leaf = text_field
     .as_ref()
     .filter(|_| !has_child_dispatch && !has_choice_dispatch && !has_any_dispatch);
@@ -4237,6 +3840,21 @@ fn expand_named_struct(
         }
       }
       match field_kind {
+        SdkTypeFieldKind::Child { sequence: true, .. } => {
+          // The first element selects the sequence on read. Its helper
+          // writes all members, including that first element, without a wrapper.
+          if !is_option_type(field_ty) {
+            return Err(syn::Error::new_spanned(
+              field_ty,
+              "sdk sequence requires Option",
+            ));
+          }
+          ordered_write_tokens.push(quote! {
+            if let Some(value) = &self.#field_ident {
+              crate::sdk::SdkType::write_inner(value, writer)?;
+            }
+          });
+        }
         SdkTypeFieldKind::Child { qname, .. } | SdkTypeFieldKind::Mce { qname, .. } => {
           ordered_write_tokens.push(write_child_field(
             field_ident,
@@ -4503,14 +4121,7 @@ fn expand_named_struct(
   } else {
     quote! {}
   };
-  let choice_accepts_text = choice_fields.iter().any(|field| {
-    field.accepts_text.unwrap_or_else(|| {
-      field
-        .items
-        .iter()
-        .any(|item| matches!(item, SdkTypeChoiceItem::Text { .. }))
-    })
-  });
+  let choice_accepts_text = !choice_text_parse_tokens.is_empty();
   let child_event_name_tokens = quote! {
     let event_name = e.local_name();
   };
@@ -4704,163 +4315,143 @@ fn expand_named_struct(
         }
       })
     };
-  let stack_child_choice_dispatch_tokens = if let Some(kind) =
-    wml_table_kind.filter(|kind| *kind != WmlTableStackKind::Table)
-  {
-    if !empty_child_fields.is_empty()
-      || !text_child_fields.is_empty()
-      || !any_child_fields.is_empty()
-      || !any_fields.is_empty()
-      || text_field.is_some()
-      || choice_accepts_text
-      || has_any_choice_dispatch
-    {
-      return Err(syn::Error::new_spanned(
-        ident,
-        "WML table stack read supports only existing child and child-choice parsing",
-      ));
-    }
-
-    let mut stack_child_match_tokens =
-      std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
-    for field in &child_fields {
-      let field_ident = &field.ident;
-      let payload_ty = unwrap_option_vec_type(field.ty);
-      let child_ty = box_inner_type(payload_ty).unwrap_or(payload_ty);
-      let parsed_child_expr = if box_inner_type(payload_ty).is_some() {
-        quote! { std::boxed::Box::new(parsed_child) }
-      } else {
-        quote! { parsed_child }
-      };
-      let assign_tokens = if field.repeated {
-        quote! { self.#field_ident.push(#parsed_child_expr); }
-      } else if field.optional {
-        quote! { self.#field_ident = Some(#parsed_child_expr); }
-      } else {
-        quote! { self.#field_ident = #parsed_child_expr; }
-      };
-      let deserialize_call = sdk_type_read_inner_call_tokens(child_ty);
-      push_qname_dispatch_arm(
-        &mut stack_child_match_tokens,
-        &field.qname,
-        quote! {
-          let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
-          #assign_tokens
-        },
-      );
-    }
-
-    let mut stack_choice_match_tokens =
-      std::collections::BTreeMap::<String, Vec<GroupedChoiceAttempt>>::new();
-    for field in &choice_fields {
-      let field_ident = &field.ident;
-      if !required_before_choice
-        .get(&field_ident.to_string())
-        .is_none_or(Vec::is_empty)
+  let stack_child_choice_dispatch_tokens =
+    if let Some(kind) = wml_table_kind.filter(|kind| *kind != WmlTableStackKind::Table) {
+      if !empty_child_fields.is_empty()
+        || !text_child_fields.is_empty()
+        || !any_child_fields.is_empty()
+        || !any_fields.is_empty()
+        || text_field.is_some()
+        || choice_accepts_text
+        || has_any_choice_dispatch
       {
         return Err(syn::Error::new_spanned(
-          field_ident,
-          "WML table stack read does not support required child gating before recursive choices",
+          ident,
+          "WML table stack read supports only existing child and child-choice parsing",
         ));
       }
-      let choice_ty = unwrap_option_vec_type(field.ty);
-      for item in &field.items {
-        let SdkTypeChoiceItem::Child {
-          variant,
-          ty,
-          boxed: _,
-          qname,
-          ..
-        } = item
-        else {
-          return Err(syn::Error::new_spanned(
-            field_ident,
-            "WML table stack read supports only child choice items",
-          ));
-        };
-        let choice_assign_tokens = |parsed_child_expr: proc_macro2::TokenStream| {
-          if field.repeated {
-            quote! {
-              self.#field_ident.push(#choice_ty::#variant(#parsed_child_expr));
-            }
-          } else if field.optional {
-            quote! {
-              self.#field_ident = Some(#choice_ty::#variant(#parsed_child_expr));
-            }
-          } else {
-            quote! {
-              self.#field_ident = #choice_ty::#variant(#parsed_child_expr);
-            }
-          }
-        };
-        let recursive_frame_tokens =
-          if kind == WmlTableStackKind::Row && variant == "TableCell" && qname == "w:tc" {
-            Some((
-              quote! { TableCell },
-              quote! { crate::common::TableReadFrame::Cell(parsed_child) },
-            ))
-          } else if kind == WmlTableStackKind::Cell && variant == "Table" && qname == "w:tbl" {
-            Some((
-              quote! { Table },
-              quote! {
-                crate::common::TableReadFrame::Table(parsed_child)
-              },
-            ))
-          } else {
-            None
-          };
-        let tokens = if let Some((child_ty, frame_tokens)) = recursive_frame_tokens {
-          let choice_assign_tokens =
-            choice_assign_tokens(quote! { std::boxed::Box::new(parsed_child) });
-          quote! {
-              let mut parsed_child = #child_ty::default();
-              if parsed_child.table_read_start(
-                xml_reader,
-                e,
-                next_empty,
-              )? {
-                #choice_assign_tokens
-              } else {
-              return Ok(Some(#frame_tokens));
-            }
-          }
+
+      let mut stack_child_match_tokens =
+        std::collections::BTreeMap::<String, Vec<QNameDispatchArm>>::new();
+      for field in &child_fields {
+        let field_ident = &field.ident;
+        let payload_ty = unwrap_option_vec_type(field.ty);
+        let child_ty = box_inner_type(payload_ty).unwrap_or(payload_ty);
+        let parsed_child_expr = if box_inner_type(payload_ty).is_some() {
+          quote! { std::boxed::Box::new(parsed_child) }
         } else {
-          let read_child_tokens =
-            sdk_type_read_inner_value_tokens(ty.as_ref(), quote! { xml_reader });
-          let choice_assign_tokens = choice_assign_tokens(quote! { parsed_child });
-          quote! {
-            let parsed_child = #read_child_tokens;
-            #choice_assign_tokens
-          }
+          quote! { parsed_child }
         };
-        let QNameInfo { local_name, .. } = parse_qname_info(qname);
-        stack_choice_match_tokens
-          .entry(local_name.to_owned())
-          .or_default()
-          .push(GroupedChoiceAttempt {
-            qname: qname.clone(),
-            condition: None,
-            tokens,
-            defaultable: true,
-          });
+        let assign_tokens = if field.repeated {
+          quote! { self.#field_ident.push(#parsed_child_expr); }
+        } else if field.optional {
+          quote! { self.#field_ident = Some(#parsed_child_expr); }
+        } else {
+          quote! { self.#field_ident = #parsed_child_expr; }
+        };
+        let deserialize_call = sdk_type_read_inner_call_tokens(child_ty);
+        push_qname_dispatch_arm(
+          &mut stack_child_match_tokens,
+          &field.qname,
+          quote! {
+            let parsed_child = #deserialize_call(xml_reader, e, next_empty)?;
+            #assign_tokens
+          },
+        );
       }
-    }
-    let stack_child_match_tokens =
-      qname_dispatch_match_arms(&stack_child_match_tokens, default_dispatch_prefix);
-    let stack_choice_match_tokens =
-      build_grouped_choice_match_tokens(&stack_choice_match_tokens, default_dispatch_prefix, false);
-    quote! {
-      match event_name {
-        #( #stack_child_match_tokens )*
-        #( #stack_choice_match_tokens )*
-        _ => {
-          #unmatched_child_tokens_borrowed
+
+      let mut stack_choice_match_tokens = std::collections::BTreeMap::new();
+      for field in &choice_fields {
+        let field_ident = &field.ident;
+        let choice_ty = unwrap_option_vec_type(field.ty);
+        for item in &field.items {
+          let SdkTypeChoiceItem::Child {
+            variant,
+            ty,
+            boxed: _,
+            qname,
+            ..
+          } = item
+          else {
+            return Err(syn::Error::new_spanned(
+              field_ident,
+              "WML table stack read supports only child choice items",
+            ));
+          };
+          let choice_assign_tokens = |parsed_child_expr: proc_macro2::TokenStream| {
+            if field.repeated {
+              quote! {
+                self.#field_ident.push(#choice_ty::#variant(#parsed_child_expr));
+              }
+            } else if field.optional {
+              quote! {
+                self.#field_ident = Some(#choice_ty::#variant(#parsed_child_expr));
+              }
+            } else {
+              quote! {
+                self.#field_ident = #choice_ty::#variant(#parsed_child_expr);
+              }
+            }
+          };
+          let recursive_frame_tokens =
+            if kind == WmlTableStackKind::Row && variant == "TableCell" && qname == "w:tc" {
+              Some((
+                quote! { TableCell },
+                quote! { crate::common::TableReadFrame::Cell(parsed_child) },
+              ))
+            } else if kind == WmlTableStackKind::Cell && variant == "Table" && qname == "w:tbl" {
+              Some((
+                quote! { Table },
+                quote! {
+                  crate::common::TableReadFrame::Table(parsed_child)
+                },
+              ))
+            } else {
+              None
+            };
+          let tokens = if let Some((child_ty, frame_tokens)) = recursive_frame_tokens {
+            let choice_assign_tokens =
+              choice_assign_tokens(quote! { std::boxed::Box::new(parsed_child) });
+            quote! {
+                let mut parsed_child = #child_ty::default();
+                if parsed_child.table_read_start(
+                  xml_reader,
+                  e,
+                  next_empty,
+                )? {
+                  #choice_assign_tokens
+                } else {
+                return Ok(Some(#frame_tokens));
+              }
+            }
+          } else {
+            let read_child_tokens =
+              sdk_type_read_inner_value_tokens(ty.as_ref(), quote! { xml_reader });
+            let choice_assign_tokens = choice_assign_tokens(quote! { parsed_child });
+            quote! {
+              let parsed_child = #read_child_tokens;
+              #choice_assign_tokens
+            }
+          };
+          push_qname_dispatch_arm(&mut stack_choice_match_tokens, qname, tokens);
         }
       }
-    }
-  } else {
-    quote! {}
-  };
+      let stack_child_match_tokens =
+        qname_dispatch_match_arms(&stack_child_match_tokens, default_dispatch_prefix);
+      let stack_choice_match_tokens =
+        qname_dispatch_match_arms(&stack_choice_match_tokens, default_dispatch_prefix);
+      quote! {
+        match event_name {
+          #( #stack_child_match_tokens )*
+          #( #stack_choice_match_tokens )*
+          _ => {
+            #unmatched_child_tokens_borrowed
+          }
+        }
+      }
+    } else {
+      quote! {}
+    };
   let borrowed_children_text_loop_tokens = quote! {
     if !empty_tag {
       loop {
@@ -4883,25 +4474,45 @@ fn expand_named_struct(
     }
   };
 
-  let borrowed_children_tag_loop_tokens = if !has_child_dispatch
-    && !has_choice_dispatch
-    && !has_any_dispatch
-  {
-    quote! {
-      if !empty_tag {
-        xml_reader.skip_element(__end_qname)?;
-      }
-    }
-  } else {
-    quote! {
-      if !empty_tag {
-        while let Some((e, next_empty)) = xml_reader.next_child(__end_qname, stringify!(#ident))? {
-          #child_event_name_tokens
-          #child_choice_dispatch_tokens_borrowed
+  let borrowed_children_tag_loop_tokens =
+    if !has_child_dispatch && !has_choice_dispatch && !has_any_dispatch {
+      quote! {
+        if !empty_tag {
+          xml_reader.skip_element(__end_qname)?;
         }
       }
-    }
-  };
+    } else {
+      let mut next = quote! { xml_reader.next_child(__end_qname, stringify!(#ident))? };
+      if let simple_type_mapping::TableHint::Cell(_, Some((tag, inner))) = table_hint
+        && let Some(field) = child_fields
+          .iter()
+          .find(|f| f.qname == tag && f.optional && !f.repeated)
+        && box_inner_type(unwrap_option_type(field.ty)).is_none()
+      {
+        let local = parse_qname_info(tag).local_name;
+        let open = format!("<{local}>");
+        let close = format!("</{local}>");
+        let name = &field.ident;
+        let ty = unwrap_option_type(field.ty);
+        let inner = Ident::new(inner, ident.span());
+        // A cached value often follows a shared formula. Check at every
+        // child boundary, then resume normal dispatch for all other tags.
+        next = quote! {{
+          if let Some(value) = xml_reader.plain_text_child(#open, #close)? {
+            #name = Some(#ty(#inner { xml_content: Some(value), ..Default::default() }));
+          }
+          #next
+        }};
+      }
+      quote! {
+        if !empty_tag {
+          while let Some((e, next_empty)) = #next {
+            #child_event_name_tokens
+            #child_choice_dispatch_tokens_borrowed
+          }
+        }
+      }
+    };
   let borrowed_children_loop_tokens = if text_leaf.is_some() {
     quote! {}
   } else if text_field.is_some() || choice_accepts_text {
@@ -5302,7 +4913,46 @@ fn expand_named_struct(
   } else {
     quote! {}
   };
+  let mut shared_reader = quote! {};
+  let read_inner_body = if let Some(name) = attribute_reader {
+    if attr_fields.len() != fields.named.len() {
+      return Err(syn::Error::new_spanned(
+        ident,
+        "attribute reader requires an attribute-only leaf",
+      ));
+    }
+    let owner = Ident::new(name, ident.span());
+    if ident == name {
+      shared_reader = quote! {
+        impl #ident {
+          fn read_attributes<'xml>(
+            xml_reader: &mut crate::common::XmlReader<'xml>,
+            __ooxmlsdk_element: crate::common::StartTag<'xml>,
+            empty_tag: bool,
+            __ooxmlsdk_owner: &'static str,
+          ) -> Result<Self, crate::common::SdkError> {
+            #read_inner_body
+          }
+        }
+      };
+    }
+    // A complete pattern keeps the generated read plan type-checked.
+    // Move the parsed fields, retaining the caller's name in diagnostics.
+    let names = attr_fields
+      .iter()
+      .map(|field| &field.ident)
+      .collect::<Vec<_>>();
+    quote! {
+      let #owner { #(#names),* } = #owner::read_attributes(
+        xml_reader, __ooxmlsdk_element, empty_tag, stringify!(#ident),
+      )?;
+      Ok(Self { #(#names),* })
+    }
+  } else {
+    read_inner_body
+  };
   Ok(quote! {
+    #shared_reader
     #stack_read_inner_method_tokens
     #stack_write_inner_method_tokens
     impl #impl_generics crate::sdk::SdkType for #ident #type_generics #where_clause {

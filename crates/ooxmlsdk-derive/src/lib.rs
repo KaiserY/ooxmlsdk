@@ -185,9 +185,6 @@ struct SdkTypeChoiceField<'a> {
   ty: &'a Type,
   optional: bool,
   repeated: bool,
-  accepts_text: Option<bool>,
-  accepts_any: Option<bool>,
-  specific_qnames: Vec<String>,
   items: Vec<SdkTypeChoiceItem>,
 }
 
@@ -217,6 +214,7 @@ enum SdkTypeFieldKind {
   },
   Child {
     qname: String,
+    sequence: bool,
   },
   Mce {
     qname: String,
@@ -360,9 +358,6 @@ fn parse_number_range(value: Expr) -> syn::Result<(Option<String>, Option<String
 struct ParsedSdkTypeFieldAttrs {
   child_position: Option<(Ident, Ident)>,
   kind: Option<SdkTypeFieldKind>,
-  choice_accepts_text: Option<bool>,
-  choice_accepts_any: Option<bool>,
-  choice_qnames: Vec<String>,
   choice_items: Vec<SdkTypeChoiceItem>,
   validators: Vec<SdkFieldValidator>,
 }
@@ -637,9 +632,6 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
   let mut attr_empty_as_none = false;
   let mut kind = None;
   let mut child_position = None;
-  let mut choice_accepts_text = None;
-  let mut choice_accepts_any = None;
-  let mut choice_qnames = Vec::new();
   let mut choice_items = Vec::new();
   let mut validators = Vec::new();
 
@@ -689,7 +681,7 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
             }
           })?;
         }
-        Meta::List(meta) if meta.path.is_ident("child") => {
+        Meta::List(meta) if meta.path.is_ident("child") || meta.path.is_ident("sequence") => {
           let mut qname = None;
           meta.parse_nested_meta(|nested| {
             if nested.path.is_ident("qname") {
@@ -705,7 +697,10 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
           })?;
           let qname =
             qname.ok_or_else(|| syn::Error::new_spanned(&meta.path, "sdk child requires qname"))?;
-          kind = Some(SdkTypeFieldKind::Child { qname });
+          kind = Some(SdkTypeFieldKind::Child {
+            qname,
+            sequence: meta.path.is_ident("sequence"),
+          });
         }
         Meta::Path(path) if path.is_ident("child") => {
           return Err(syn::Error::new_spanned(path, "sdk child requires qname"));
@@ -823,12 +818,9 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
           kind = Some(SdkTypeFieldKind::Text { list });
         }
         Meta::List(meta) if meta.path.is_ident("choice") => {
-          let mut accepts_text = false;
-          let mut accepts_any = false;
           meta.parse_nested_meta(|nested| {
             if nested.path.is_ident("text") {
-              accepts_text = true;
-              if nested.input.is_empty() {
+              if !nested.input.peek(syn::token::Paren) {
                 choice_items.push(SdkTypeChoiceItem::Text {
                   variant: Ident::new("Text", Span::call_site()),
                 });
@@ -849,8 +841,7 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
               }
               Ok(())
             } else if nested.path.is_ident("any") {
-              if nested.input.is_empty() {
-                accepts_any = true;
+              if !nested.input.peek(syn::token::Paren) {
                 choice_items.push(SdkTypeChoiceItem::Any {
                   variant: Ident::new("XmlAny", Span::call_site()),
                   qnames: Vec::new(),
@@ -880,14 +871,8 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
                   }
                 })?;
                 let variant = variant.unwrap_or_else(|| Ident::new("XmlAny", Span::call_site()));
-                accepts_any = true;
-                choice_qnames.extend(qnames.iter().cloned());
                 choice_items.push(SdkTypeChoiceItem::Any { variant, qnames });
               }
-              Ok(())
-            } else if nested.path.is_ident("qname") {
-              let value: LitStr = nested.value()?.parse()?;
-              choice_qnames.push(value.value());
               Ok(())
             } else if nested.path.is_ident("child")
               || nested.path.is_ident("empty_child")
@@ -926,7 +911,6 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
                 }
               })?;
               let qname = qname.unwrap_or_default();
-              choice_qnames.push(qname.clone());
               let variant = variant.ok_or_else(|| {
                 syn::Error::new_spanned(&nested.path, "sdk choice child requires variant")
               })?;
@@ -1001,7 +985,6 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
                     }
                   })?;
                   let qname = qname.unwrap_or_default();
-                  choice_qnames.push(qname.clone());
                   children.push(SdkTypeChoiceSequenceChild {
                     kind,
                     option_field,
@@ -1027,39 +1010,14 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
             }
           })?;
           kind = Some(SdkTypeFieldKind::Choice);
-          choice_accepts_text = Some(choice_accepts_text.unwrap_or(false) || accepts_text);
-          choice_accepts_any = Some(choice_accepts_any.unwrap_or(false) || accepts_any);
         }
         Meta::Path(path) if path.is_ident("choice") => {
           kind = Some(SdkTypeFieldKind::Choice);
-          choice_accepts_text.get_or_insert(false);
-          choice_accepts_any.get_or_insert(false);
-        }
-        Meta::NameValue(meta) if meta.path.is_ident("choice_accepts_text") => {
-          let value = match &meta.value {
-            syn::Expr::Lit(expr_lit) => match &expr_lit.lit {
-              syn::Lit::Bool(value) => value.value,
-              _ => {
-                return Err(syn::Error::new_spanned(
-                  &expr_lit.lit,
-                  "sdk choice_accepts_text expects a bool literal",
-                ));
-              }
-            },
-            _ => {
-              return Err(syn::Error::new_spanned(
-                &meta.value,
-                "sdk choice_accepts_text expects a bool literal",
-              ));
-            }
-          };
-          choice_accepts_text = Some(value);
         }
         Meta::Path(path) if path.is_ident("any") => {
           kind = Some(SdkTypeFieldKind::Any);
         }
         Meta::Path(path) if is_sdk_version_marker_path(&path) => {}
-        Meta::NameValue(meta) if meta.path.is_ident("bit") => {}
         Meta::Path(path)
           if path.is_ident("xmlns") || path.is_ident("mce") || path.is_ident("xml_header") =>
         {
@@ -1330,9 +1288,6 @@ fn parse_sdk_type_field_attrs(attrs: &[Attribute]) -> syn::Result<ParsedSdkTypeF
   Ok(ParsedSdkTypeFieldAttrs {
     child_position,
     kind,
-    choice_accepts_text,
-    choice_accepts_any,
-    choice_qnames,
     choice_items,
     validators,
   })
@@ -1661,6 +1616,7 @@ fn is_from_bytes_attr_type_name(name: &str) -> bool {
   matches!(
     name,
     "UniversalMeasureValue"
+      | "HyphenationZoneValue"
       | "HpsMeasureValue"
       | "SignedHpsMeasureValue"
       | "DrawingmlPercentageValue"
@@ -1685,6 +1641,7 @@ fn write_from_bytes_value_tokens(
 ) -> Option<proc_macro2::TokenStream> {
   let write_fn = match effective_type_name(value_ty, simple_type).as_deref() {
     Some("UniversalMeasureValue") => quote! { crate::common::write_universal_measure_value },
+    Some("HyphenationZoneValue") => quote! { crate::common::write_hyphenation_zone_value },
     Some("HpsMeasureValue") => quote! { crate::common::write_hps_measure_value },
     Some("SignedHpsMeasureValue") => quote! { crate::common::write_signed_hps_measure_value },
     Some("CoordinateValue") => quote! { crate::common::write_coordinate_value },
@@ -2050,9 +2007,15 @@ mod tests {
       |qname, name| simple_type_mapping::table_hint(qname, &Ident::new(name, Span::call_site()));
     assert_eq!(hint("x:row", "Row"), TableHint::Row("x:c"));
     assert_eq!(hint("x:row", "ExternalRow"), TableHint::Row("x:cell"));
-    assert_eq!(hint("x:c", "Cell"), TableHint::Attribute("r"));
-    assert_eq!(hint("x:cell", "ExternalCell"), TableHint::Attribute("r"));
-    assert_eq!(hint("visio:Cell", "Cell"), TableHint::Attribute("V"));
+    assert_eq!(
+      hint("x:c", "Cell"),
+      TableHint::Cell("r", Some(("x:v", "XstringType")))
+    );
+    assert_eq!(
+      hint("x:cell", "ExternalCell"),
+      TableHint::Cell("r", Some(("x:v", "XstringType")))
+    );
+    assert_eq!(hint("visio:Cell", "Cell"), TableHint::Cell("V", None));
     assert_eq!(hint("", "XstringType"), TableHint::Text);
     assert_eq!(hint("x:c", "CalculationCell"), TableHint::None);
     assert_eq!(hint("x:r", "Run"), TableHint::None);
@@ -2064,6 +2027,45 @@ mod tests {
     sdk_type::expand_sdk_type(&input)
       .expect("SdkType expansion")
       .to_string()
+  }
+
+  #[test]
+  fn overlapping_choices_require_an_explicit_read_order() {
+    let input: DeriveInput = parse_str(
+      r#"
+      #[sdk(qname = "w:container")]
+      struct Container {
+        #[sdk(choice(child(variant = Range, qname = "w:range")))]
+        before: Vec<Before>,
+        #[sdk(choice(sequence(variant = Block, child(qname = "w:range"))))]
+        after: Vec<After>,
+      }
+      "#,
+    )
+    .unwrap();
+    let err = sdk_type::expand_sdk_type(&input).unwrap_err();
+    assert!(
+      err
+        .to_string()
+        .contains("choice child w:range also appears in before")
+    );
+  }
+
+  #[test]
+  fn choices_can_distinguish_namespaces_and_handle_text_before_children() {
+    let tokens = expansion(
+      r#"
+      #[sdk(qname = "w:container")]
+      struct Container {
+        #[sdk(choice(text, child(variant = Range, qname = "w:range")))]
+        content: Vec<Content>,
+        #[sdk(choice(child(variant = Extension, qname = "w14:range")))]
+        extension: Option<Extension>,
+      }
+      "#,
+    );
+    assert!(tokens.contains("Content :: Text"));
+    assert!(tokens.contains(r#"b"w14:range" =>"#));
   }
 
   #[test]

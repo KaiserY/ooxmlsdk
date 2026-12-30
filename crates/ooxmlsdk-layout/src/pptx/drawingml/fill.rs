@@ -2,7 +2,7 @@ use ooxmlsdk::schemas::{a, cdr, p};
 
 use std::collections::HashMap;
 
-use super::color::Color;
+use crate::common::drawingml_color::Color;
 use crate::pptx::slide::ImageResource;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -131,5 +131,5 @@ impl FillProperties {
 }
 
 fn color_from_solid_fill(fill: &a::SolidFill) -> Option<Color> {
-  Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)
+  fill.solid_fill_choice.as_ref().map(Color::from)
 }

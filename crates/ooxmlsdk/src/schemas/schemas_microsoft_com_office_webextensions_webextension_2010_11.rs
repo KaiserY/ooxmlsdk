@@ -39,7 +39,7 @@ pub struct WebExtension {
 }
 /// Defines the WebExtensionReference Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "we:webextensionref")]
+#[sdk(extra_xmlns("we", "r"), qname = "we:webextensionref")]
 pub struct WebExtensionReference {
   /// id
   #[sdk(attr(qname = "r:id"))]

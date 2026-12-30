@@ -2752,7 +2752,7 @@ pub struct PtExtensionList {
 }
 /// Defines the DiagramDefinitionExtension Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "dgm:ext")]
+#[sdk(qname = "a:ext")]
 pub struct DiagramDefinitionExtension {
   /// URI
   #[sdk(attr(qname = ":uri"))]
@@ -2805,7 +2805,7 @@ pub struct ColorData {
 #[sdk(qname = "dgm:extLst")]
 pub struct DiagramDefinitionExtensionList {
   /// Defines the DiagramDefinitionExtension Class.
-  #[sdk(child(qname = "dgm:ext"))]
+  #[sdk(child(qname = "a:ext"))]
   pub diagram_definition_extension: Vec<DiagramDefinitionExtension>,
 }
 #[derive(Clone, Debug, PartialEq)]

@@ -26,6 +26,61 @@ pub use crate::units::{
   TwipsMeasureValue, TwipsValue, UniversalMeasureValue,
 };
 
+/// Some built-in Word templates use an empty string or `null` for an unset zone.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum HyphenationZoneValue {
+  Measure(TwipsMeasureValue),
+  Empty,
+  Null,
+}
+
+impl HyphenationZoneValue {
+  pub fn from_bytes(value: &[u8]) -> Result<Self, crate::units::UnitParseError> {
+    match value {
+      b"" => Ok(Self::Empty),
+      b"null" => Ok(Self::Null),
+      _ => TwipsMeasureValue::from_bytes(value).map(Self::Measure),
+    }
+  }
+
+  pub fn measure(&self) -> Option<&TwipsMeasureValue> {
+    match self {
+      Self::Measure(value) => Some(value),
+      Self::Empty | Self::Null => None,
+    }
+  }
+}
+
+impl Default for HyphenationZoneValue {
+  fn default() -> Self {
+    Self::Measure(TwipsMeasureValue::default())
+  }
+}
+
+impl From<TwipsMeasureValue> for HyphenationZoneValue {
+  fn from(value: TwipsMeasureValue) -> Self {
+    Self::Measure(value)
+  }
+}
+
+impl std::str::FromStr for HyphenationZoneValue {
+  type Err = crate::units::UnitParseError;
+
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
+    Self::from_bytes(value.as_bytes())
+  }
+}
+
+impl std::fmt::Display for HyphenationZoneValue {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Measure(value) => value.fmt(f),
+      Self::Empty => Ok(()),
+      Self::Null => f.write_str("null"),
+    }
+  }
+}
+
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, ooxmlsdk_derive::SdkEnum)]
 pub enum BooleanValue {
   #[sdk(rename = "true")]

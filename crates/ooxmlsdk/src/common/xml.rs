@@ -1139,6 +1139,19 @@ where
 }
 
 #[inline]
+pub(crate) fn write_hyphenation_zone_value<W: std::io::Write>(
+  writer: &mut W,
+  value: &crate::simple_type::HyphenationZoneValue,
+) -> std::io::Result<()> {
+  use crate::simple_type::HyphenationZoneValue;
+  match value {
+    HyphenationZoneValue::Measure(value) => write_twips_measure_value(writer, value),
+    HyphenationZoneValue::Empty => Ok(()),
+    HyphenationZoneValue::Null => writer.write_all(b"null"),
+  }
+}
+
+#[inline]
 pub(crate) fn write_twips_measure_value<W: std::io::Write>(
   writer: &mut W,
   value: &crate::simple_type::TwipsMeasureValue,

@@ -254,7 +254,7 @@ pub struct ActionTagRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -269,7 +269,7 @@ pub struct ActionsRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -374,7 +374,7 @@ pub struct ConnectionAbcdRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Row")]
@@ -389,7 +389,7 @@ pub struct ConnectionRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Connect")]
@@ -420,7 +420,7 @@ pub struct ControlRow {
   pub ix: Option<crate::simple_type::UInt32Value>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:CustomProp")]
@@ -444,7 +444,7 @@ pub struct DataColumn {
   #[sdk(attr(qname = ":OrigLabel"))]
   pub orig_label: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":LangID"))]
-  pub lang_id: Option<crate::simple_type::UInt32Value>,
+  pub lang_id: Option<crate::simple_type::StringValue>,
   #[sdk(attr(qname = ":Calendar"))]
   pub calendar: Option<crate::simple_type::UInt16Value>,
   #[sdk(attr(qname = ":DataType"))]
@@ -819,7 +819,7 @@ pub struct HyperlinkRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:IssueTarget")]
@@ -988,7 +988,7 @@ pub struct MasterShortcut {
   pub master_type: Option<crate::simple_type::UInt16Value>,
   /// _
   #[sdk(text_child(qname = "visio:Icon"))]
-  pub icon: Icon,
+  pub icon: Option<Icon>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:Page")]
@@ -1055,7 +1055,7 @@ pub struct PropertyRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:PublishedPage")]
@@ -1385,7 +1385,7 @@ pub struct UserRow {
   pub local_name: Option<crate::simple_type::StringValue>,
   /// _
   #[sdk(child(qname = "visio:Cell"))]
-  pub cell: std::boxed::Box<Cell>,
+  pub cell: Vec<Cell>,
 }
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(no_prefix_only, qname = "visio:ValidationProperties")]

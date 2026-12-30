@@ -6646,7 +6646,12 @@
             ]
           },
           {
-            "Name": "c:CT_HoleSize/c:holeSize"
+            "Name": "c:CT_HoleSize/c:holeSize",
+            "Occurs": [
+              {
+                "Max": 1
+              }
+            ]
           },
           {
             "Name": "c:CT_ExtensionList/c:extLst",
@@ -8582,7 +8587,8 @@
               "Name": "NumberValidator",
               "IsInitialVersion": true
             }
-          ]
+          ],
+          "Required": false
         }
       ]
     },

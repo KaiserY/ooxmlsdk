@@ -1294,16 +1294,16 @@ pub(crate) struct DiagramColorPalette {
 impl DiagramColorPalette {
   pub(crate) fn from_definition(
     definition: &dgm::ColorsDefinition,
-    resolve: impl Fn(crate::pptx::drawingml::color::Color) -> Option<(RgbColor, f32)>,
+    resolve: impl Fn(crate::common::drawingml_color::Color) -> Option<(RgbColor, f32)>,
   ) -> Self {
-    use crate::pptx::drawingml::color::Color;
+    use crate::common::drawingml_color::Color;
     let mut result = Self::default();
     for label in &definition.color_transform_style_label {
       if let Some(list) = &label.fill_color_list {
         let colors = list
           .fill_color_list_choice
           .iter()
-          .filter_map(Color::from_diagram_fill_color_choice)
+          .map(Color::from)
           .filter_map(&resolve)
           .collect();
         result.fill_by_label.insert(
@@ -1318,7 +1318,7 @@ impl DiagramColorPalette {
         let colors = list
           .line_color_list_choice
           .iter()
-          .filter_map(Color::from_diagram_line_color_choice)
+          .map(Color::from)
           .filter_map(&resolve)
           .collect();
         result.line_by_label.insert(
@@ -1333,7 +1333,7 @@ impl DiagramColorPalette {
         let colors = list
           .effect_color_list_choice
           .iter()
-          .map(Color::from_diagram_effect_color_choice)
+          .map(Color::from)
           .filter_map(&resolve)
           .collect();
         result.effect_by_label.insert(
@@ -1348,7 +1348,7 @@ impl DiagramColorPalette {
         let colors = list
           .text_fill_color_list_choice
           .iter()
-          .filter_map(Color::from_diagram_text_fill_color_choice)
+          .map(Color::from)
           .filter_map(&resolve)
           .collect();
         result.text_fill_by_label.insert(

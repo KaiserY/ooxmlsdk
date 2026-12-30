@@ -1,7 +1,7 @@
 use super::{
-  LO_SUBSCRIPT_BASELINE_SHIFT_SCALE, LO_SUPERSCRIPT_BASELINE_SHIFT_SCALE, LegacyTextRelief,
-  MIN_ESCAPEMENT_FONT_SIZE_PT, MIN_WORD_FONT_SIZE_PT, ParagraphFormat, ParagraphProps, RunProps,
-  RunStyleOverrides, StylesCatalog, TextStyle, ThemeColors, ThemeFonts,
+  DirectRunProperties, LO_SUBSCRIPT_BASELINE_SHIFT_SCALE, LO_SUPERSCRIPT_BASELINE_SHIFT_SCALE,
+  LegacyTextRelief, MIN_ESCAPEMENT_FONT_SIZE_PT, MIN_WORD_FONT_SIZE_PT, ParagraphFormat,
+  ParagraphProps, RunProps, RunStyleOverrides, StylesCatalog, TextStyle, ThemeColors, ThemeFonts,
   WORD_DEFAULT_ESCAPEMENT_HEIGHT_PERCENT, apply_w14_rgb_effect_transforms,
   apply_w14_scheme_effect_transforms, automatic_run_color, drawingml_text_effect_common_fill,
   drawingml_text_outline_effect_common_fill, merge_paragraph_format_with_theme,
@@ -184,27 +184,23 @@ pub(super) fn run_style(
   base_style: TextStyle,
   styles: &StylesCatalog,
 ) -> TextStyle {
-  run_style_with_character_style_policy(properties, base_style, styles, true)
+  run_style_with_character_style_policy(
+    properties.map(DirectRunProperties::from).as_ref(),
+    base_style,
+    styles,
+    true,
+  )
 }
 
-pub(super) fn cached_toc_run_style(
-  properties: Option<&w::RunProperties>,
-  base_style: TextStyle,
-  styles: &StylesCatalog,
-) -> TextStyle {
-  run_style_with_character_style_policy(properties, base_style, styles, false)
-}
-
-fn run_style_with_character_style_policy(
-  properties: Option<&w::RunProperties>,
+pub(super) fn run_style_with_character_style_policy(
+  properties: Option<&DirectRunProperties<'_>>,
   base_style: TextStyle,
   styles: &StylesCatalog,
   apply_hyperlink_character_style: bool,
 ) -> TextStyle {
   let mut style = base_style;
   if let Some(properties) = properties {
-    let character_style_id =
-      super::run_properties_run_style(properties).map(|run_style| run_style.val.as_str());
+    let character_style_id = properties.run_style.map(|run_style| run_style.val.as_str());
     if !apply_hyperlink_character_style
       && let Some(id) = character_style_id.filter(|id| styles.is_hyperlink_character_style(id))
     {
@@ -467,7 +463,7 @@ pub(super) fn toc_numbering_run_style(
     &styles.theme_colors,
     styles.import_settings.compatibility_mode,
   );
-  styles.apply_word_font_table_mappings(&mut style, selected.run_fonts.first());
+  styles.apply_word_font_table_mappings(&mut style, RunProps::Numbering(&selected).run_fonts());
   styles.automatic_escapement_fonts.resolve(&mut style);
   style
 }
@@ -498,20 +494,16 @@ fn merge_run_style_with_policy(
     // [MS-OI29500] section 2.1.88 preserves four independent effective font
     // slots. A theme attribute overrides its direct counterpart only within
     // this rFonts element; inheritance has already supplied earlier values.
-    if let Some(font_family) =
-      resolve_word_run_font(fonts.ascii.as_deref(), fonts.ascii_theme, theme_fonts)
-    {
+    if let Some(font_family) = resolve_word_run_font(fonts.ascii, fonts.ascii_theme, theme_fonts) {
       style.font_family = Some(font_family);
       style.fallback_font_family = None;
       style.font_family_class = None;
       style.font_charset = None;
       style.font_pitch = None;
     }
-    if let Some(font_family) = resolve_word_run_font(
-      fonts.high_ansi.as_deref(),
-      fonts.high_ansi_theme,
-      theme_fonts,
-    ) {
+    if let Some(font_family) =
+      resolve_word_run_font(fonts.high_ansi, fonts.high_ansi_theme, theme_fonts)
+    {
       style.high_ansi_font_family = Some(font_family);
       style.high_ansi_fallback_font_family = None;
       style.high_ansi_font_family_class = None;
@@ -524,25 +516,18 @@ fn merge_run_style_with_policy(
     if fonts.east_asia_theme.is_some()
       || fonts
         .east_asia
-        .as_deref()
         .is_some_and(|family| !family.trim().is_empty())
     {
       style.wordprocessingml_balance_reference_theme = fonts.east_asia_theme;
       style.wordprocessingml_balance_reference_font_family = if fonts.east_asia_theme.is_some() {
         None
       } else {
-        fonts
-          .east_asia
-          .as_deref()
-          .map(word_run_face_name)
-          .map(Arc::from)
+        fonts.east_asia.map(word_run_face_name).map(Arc::from)
       };
     }
-    if let Some(font_family) = resolve_word_run_font(
-      fonts.east_asia.as_deref(),
-      fonts.east_asia_theme,
-      theme_fonts,
-    ) {
+    if let Some(font_family) =
+      resolve_word_run_font(fonts.east_asia, fonts.east_asia_theme, theme_fonts)
+    {
       style.east_asia_font_family = Some(font_family);
       style.east_asia_fallback_font_family = None;
       style.east_asia_font_family_class = None;
@@ -550,7 +535,7 @@ fn merge_run_style_with_policy(
       style.east_asia_font_pitch = None;
     }
     if let Some(font_family) = resolve_word_run_font(
-      fonts.complex_script.as_deref(),
+      fonts.complex_script,
       fonts.complex_script_theme,
       theme_fonts,
     ) {
@@ -657,7 +642,7 @@ fn merge_run_style_with_policy(
       (size.to_points() as f32).max(MIN_WORD_FONT_SIZE_PT),
     );
   }
-  if let Some(font_size) = properties.complex_script_font_size() {
+  if let Some(font_size) = properties.font_size_complex_script() {
     let size = font_size.val;
     // imports w:szCs as CharHeightComplex. Keep it separate from Western
     // CharHeight so Latin shaping width remains source-backed, while layout
@@ -1629,7 +1614,8 @@ mod tests {
       );
       let run = w::RunProperties::from_bytes(xml.as_bytes()).unwrap();
       let mark = w::ParagraphMarkRunProperties::from_bytes(xml.as_bytes()).unwrap();
-      let overrides = super::super::run_style_overrides(Some(RunProps::Direct(&run)));
+      let overrides =
+        super::super::run_style_overrides(Some(RunProps::Direct(&DirectRunProperties::from(&run))));
       let expected_complex_size = complex_half_points as f32 / 2.0;
       assert_eq!(overrides.font_size_pt, Some(0.5));
       assert_eq!(overrides.complex_font_size_pt, Some(expected_complex_size));
@@ -1723,7 +1709,7 @@ mod tests {
       };
       merge_run_style(
         &mut style,
-        Some(RunProps::Direct(&direct)),
+        Some(RunProps::Direct(&DirectRunProperties::from(&direct))),
         &ThemeFonts::default(),
         &ThemeColors::default(),
         15,
@@ -1961,7 +1947,7 @@ mod tests {
       let empty = w::RunProperties::default();
       merge_run_style(
         &mut style,
-        Some(RunProps::Direct(&empty)),
+        Some(RunProps::Direct(&DirectRunProperties::from(&empty))),
         &ThemeFonts::default(),
         &ThemeColors::default(),
         15,
@@ -1975,7 +1961,7 @@ mod tests {
       };
       merge_run_style(
         &mut style,
-        Some(RunProps::Direct(&properties)),
+        Some(RunProps::Direct(&DirectRunProperties::from(&properties))),
         &ThemeFonts::default(),
         &ThemeColors::default(),
         15,

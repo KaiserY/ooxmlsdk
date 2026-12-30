@@ -5,5 +5,13 @@
     "p15:CT_ExtendedGuideList/p15:notesGuideLst",
     "p15:CT_PresenceInfo/p15:presenceInfo",
     "p15:CT_ExtendedGuideList/p15:sldGuideLst"
+  ],
+  "Types": [
+    {
+      "Name": "p15:CT_CommentThreading/p15:threadingInfo",
+      "ExtraXmlns": [
+        "p15"
+      ]
+    }
   ]
 }

@@ -82,7 +82,8 @@
           "Name": "SingleLevel",
           "Value": "singleLevel",
           "Aliases": [
-            "SingleLevel"
+            "SingleLevel",
+            "singlelevel"
           ]
         }
       ]
@@ -826,6 +827,15 @@
           "QName": "w:storeItemID",
           "Required": false
         }
+      ],
+      "AddAttributes": [
+        {
+          "QName": "w16sdtdh:storeItemChecksum",
+          "PropertyName": "StoreItemChecksum",
+          "Type": "StringValue",
+          "Version": "Office2021",
+          "PropertyComments": "Checksum of the bound custom XML data."
+        }
       ]
     },
     {
@@ -1143,6 +1153,10 @@
           "Optional": true,
           "After": "w14:CT_OnOff/w14:cntxtAlts"
         }
+      ],
+      "BoxedChildren": [
+        "w:shd",
+        "w14:reflection"
       ]
     },
     {
@@ -1181,6 +1195,10 @@
           "Optional": true,
           "After": "w:CT_NumPr/w:numPr"
         }
+      ],
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
       ]
     },
     {
@@ -1271,6 +1289,9 @@
           "InitialVersion": "Office2010",
           "After": "w14:CT_StylisticSets/w14:stylisticSets"
         }
+      ],
+      "BoxedChildren": [
+        "w:shd"
       ]
     },
     {
@@ -1427,6 +1448,10 @@
           "InitialVersion": "Office2010",
           "After": "w14:CT_StylisticSets/w14:stylisticSets"
         }
+      ],
+      "BoxedChildren": [
+        "w:shd",
+        "w14:reflection"
       ]
     },
     {
@@ -1446,6 +1471,10 @@
           "Optional": true,
           "After": "w:CT_DecimalNumber/w:outlineLvl"
         }
+      ],
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
       ]
     },
     {
@@ -1782,6 +1811,7 @@
       "Binding": {
         "Choice": {
           "Contains": "w:br",
+          "MoveChild": "w:rPr",
           "AddChildren": [
             {
               "Name": "w:CT_R/w:r",
@@ -1793,6 +1823,11 @@
               "QName": "w16se:sym",
               "PropertyName": "SymbolCharExt",
               "PropertyComments": "Extended Symbol Character."
+            },
+            {
+              "Name": "w16se:CT_SymEx/w16se:symEx",
+              "QName": "w16se:symEx",
+              "PropertyComments": "Extended Unicode symbol."
             },
             {
               "Name": "mc:CT_AlternateContent/mc:AlternateContent",
@@ -1814,7 +1849,10 @@
             }
           ]
         }
-      }
+      },
+      "BoxedChildren": [
+        "w14:reflection"
+      ]
     },
     {
       "Name": "w:CT_SdtPr/w:sdtPr",
@@ -1829,7 +1867,16 @@
             }
           ]
         }
-      }
+      },
+      "AddAttributes": [
+        {
+          "QName": "w16sdtfl:formattingAllowed",
+          "PropertyName": "FormattingAllowed",
+          "Type": "OnOffValue",
+          "Version": "Microsoft365",
+          "PropertyComments": "Allow formatting in this content control."
+        }
+      ]
     },
     {
       "Name": "w:CT_Tc/w:tc",
@@ -1889,6 +1936,42 @@
           ]
         }
       }
+    },
+    {
+      "Name": "w:CT_TwipsMeasure/w:hyphenationZone",
+      "BaseClass": "OpenXmlLeafElement",
+      "AddAttributes": [
+        {
+          "QName": "w:val",
+          "PropertyName": "Val",
+          "Type": "HyphenationZoneValue",
+          "PropertyComments": "Hyphenation distance or an unset value from a Word template.",
+          "Validators": [
+            {
+              "Name": "RequiredValidator"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "Name": "w:CT_ParaRPr/w:rPr",
+      "BoxedChildren": [
+        "w14:reflection"
+      ]
+    },
+    {
+      "Name": "w:CT_PPrBase/w:pPr",
+      "BoxedChildren": [
+        "w:framePr",
+        "w:shd"
+      ]
+    },
+    {
+      "Name": "w:CT_TblPrStyleOverride/w:tblPr",
+      "BoxedChildren": [
+        "w:shd"
+      ]
     }
   ],
   "AlternateContentChoices": [

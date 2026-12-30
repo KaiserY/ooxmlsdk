@@ -103,6 +103,16 @@
           "Type": "Int64Value"
         }
       ]
+    },
+    {
+      "Name": "visio:DataColumn_Type/visio:DataColumn",
+      "Attributes": [
+        {
+          "QName": ":LangID",
+          "FromType": "UInt32Value",
+          "Type": "StringValue"
+        }
+      ]
     }
   ]
 }

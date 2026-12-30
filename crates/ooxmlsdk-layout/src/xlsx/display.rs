@@ -72,6 +72,9 @@ use super::worksheet::{
   CalcCell, CalcSheet, CellAddress, CellRange, CellRect, FixedOutputControlGeometry,
   VmlPictureAnchorGrid, XLSX_MAX_COLUMN, XLSX_MAX_ROW,
 };
+use crate::common::drawingml_color::{
+  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, SchemeColor,
+};
 use crate::pptx::chart::excel_chart::{RadialLayoutHost, WorksheetCategoryLayout};
 use crate::pptx::chart::{
   CartesianChartGroupDecorationStyle, ChartBoxStyle, ChartFrame, ChartLayoutProfile,
@@ -79,9 +82,6 @@ use crate::pptx::chart::{
   RadialChartDecoration, RadialChartStyle, WorksheetChartPrint, WorksheetPlotSurface, excel_3d,
   excel_chart, excel_date_line, lower_clustered_column_chart_with_title_paint,
   lower_radial_chart_with_overlays, solid_chart_shape_style, worksheet_3d,
-};
-use crate::pptx::drawingml::color::{
-  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbHexColor, SchemeColor,
 };
 use crate::pptx::drawingml::fill::FillKind;
 use crate::pptx::drawingml::line::{LineFill, LineProperties};
@@ -15427,28 +15427,7 @@ fn finish_xlsx_shape_effects(
     }
   }
   let static_shape = static_shape.map(|(scene, shape)| {
-    let resolve = |color| {
-      resolver
-        .resolve(color)
-        .map(|paint| common::drawingml_3d::Static3dColor {
-          color: paint.color,
-          alpha: paint.alpha,
-        })
-    };
-    let extrusion = resolve(
-      shape
-        .extrusion_color
-        .as_deref()
-        .and_then(|color| color.extrusion_color_choice.as_ref())
-        .and_then(Color::from_extrusion_color_choice),
-    );
-    let contour = resolve(
-      shape
-        .contour_color
-        .as_deref()
-        .and_then(|color| color.contour_color_choice.as_ref())
-        .and_then(Color::from_contour_color_choice),
-    );
+    let (extrusion, contour) = resolver.shape_colors(Some(shape));
     (scene, shape, extrusion, contour)
   });
   let output = match source {
@@ -18441,8 +18420,7 @@ fn lower_drawing_chart_content(
       chart_space.chart_space_choice.as_ref(),
       None | Some(c::ChartSpaceChoice::CStyle(_))
     );
-  let subtle_pen =
-    |color| xlsx_chart_subtle_stroke(import, resource, &xlsx_chart_rgb_placeholder(color));
+  let subtle_pen = |color| xlsx_chart_subtle_stroke(import, resource, &Color::from(color));
   let neutral_chart_line =
     if let Some(common::ShapeStyleValue::Paint(stroke)) = &classic_axis_stroke {
       RgbColor {
@@ -19154,10 +19132,8 @@ fn lower_drawing_chart_content(
         && properties.shape3_d_type.is_some()
     })
     .map(|properties| {
-      let (extrusion_color, contour_color) = shared_chart::chart_shape_3d_colors(
-        properties.shape3_d_type.as_deref(),
-        &chart_effect_resolver,
-      );
+      let (extrusion_color, contour_color) =
+        chart_effect_resolver.shape_colors(properties.shape3_d_type.as_deref());
       WorksheetPlotSurface {
         solid: common::drawingml_3d::Static3dStyleParts {
           scene: properties.scene3_d_type.clone(),
@@ -20588,7 +20564,7 @@ fn apply_drawing_text_pen(style: &mut TextStyle, outline: &a::Outline, import: &
     Some(a::OutlineChoice::SolidFill(fill)) => fill
       .solid_fill_choice
       .as_ref()
-      .and_then(Color::from_solid_fill_choice)
+      .map(Color::from)
       .and_then(|color| xlsx_drawing_text_paint(color, import))
       .map(common::Fill::Solid),
     Some(a::OutlineChoice::PatternFill(fill)) => {
@@ -20732,17 +20708,11 @@ fn run_properties_color(properties: &a::RunProperties, import: &ExcelImport) -> 
 }
 
 fn xlsx_chart_text_solid_fill_color(fill: &a::SolidFill, import: &ExcelImport) -> Option<RgbColor> {
-  let color = fill
-    .solid_fill_choice
-    .as_ref()
-    .and_then(Color::from_solid_fill_choice)?;
+  let color = fill.solid_fill_choice.as_ref().map(Color::from)?;
   let mut scheme_resolver = |value| {
     let index = xlsx_scheme_color_index(value)?;
     let color = import.styles.theme_color(index, 0.0)?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    Some(Color::from(color))
   };
   let color = color.resolve_rgb(&mut scheme_resolver, None)?;
   Some(RgbColor {
@@ -20760,7 +20730,7 @@ fn apply_xlsx_drawing_text_solid_fill(
   if let Some(color) = fill
     .solid_fill_choice
     .as_ref()
-    .and_then(Color::from_solid_fill_choice)
+    .map(Color::from)
     .and_then(|color| xlsx_drawing_text_paint(color, import))
   {
     style.color = RgbColor {
@@ -20803,10 +20773,7 @@ fn xlsx_drawing_text_paint(color: Color, import: &ExcelImport) -> Option<common:
 fn xlsx_theme_scheme_color(import: &ExcelImport, value: a::SchemeColorValues) -> Option<Color> {
   let index = xlsx_scheme_color_index(value)?;
   let color = import.styles.theme_color(index, 0.0)?;
-  Some(Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-    transformations: Vec::new(),
-  }))
+  Some(Color::from(color))
 }
 
 fn xlsx_scheme_color_index(value: a::SchemeColorValues) -> Option<u32> {
@@ -21156,7 +21123,7 @@ fn xlsx_chart_solid_paint(
   import: &ExcelImport,
   resource: &super::drawing::ChartResourceCatalog,
 ) -> Option<common::Color> {
-  let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+  let color = Color::from(fill.solid_fill_choice.as_ref()?);
   xlsx_chart_effect_color_with_placeholder(color, import, resource, None)
 }
 
@@ -21176,7 +21143,7 @@ fn xlsx_chart_gradient_fill(
       let color = stop
         .gradient_stop_choice
         .as_ref()
-        .and_then(Color::from_gradient_stop_choice)
+        .map(Color::from)
         .and_then(|color| {
           xlsx_chart_color_with_placeholder_policy(
             color,
@@ -21256,7 +21223,7 @@ fn xlsx_chart_pattern_fill(
     .foreground_color
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
-    .and_then(Color::from_foreground_color_choice)
+    .map(Color::from)
     .and_then(|color| {
       xlsx_chart_color_with_placeholder_policy(
         color,
@@ -21276,7 +21243,7 @@ fn xlsx_chart_pattern_fill(
     .background_color
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
-    .and_then(Color::from_background_color_choice)
+    .map(Color::from)
     .and_then(|color| {
       xlsx_chart_color_with_placeholder_policy(
         color,
@@ -21629,7 +21596,7 @@ fn xlsx_chart_resolved_color_with_placeholder_policy(
   resource: &super::drawing::ChartResourceCatalog,
   placeholder_color: Option<&Color>,
   preserve_saturation_overflow: bool,
-) -> Option<crate::pptx::drawingml::color::ResolvedColor> {
+) -> Option<ResolvedColor> {
   let color_map = resource
     .chart_space
     .as_deref()
@@ -21644,10 +21611,7 @@ fn xlsx_chart_resolved_color_with_placeholder_policy(
       .styles
       .theme_color(index, 0.0)
       .or_else(|| xlsx_default_chart_theme_color(index))?;
-    Some(Color::RgbHex(RgbHexColor {
-      value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-      transformations: Vec::new(),
-    }))
+    Some(Color::from(color))
   };
   if preserve_saturation_overflow {
     color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)
@@ -21698,13 +21662,6 @@ fn xlsx_chart_tinted_scheme_color(scheme: a::SchemeColorValues, tint: Option<i32
       })
       .into_iter()
       .collect(),
-  })
-}
-
-fn xlsx_chart_rgb_placeholder(color: RgbColor) -> Color {
-  Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-    transformations: Vec::new(),
   })
 }
 
@@ -21782,12 +21739,7 @@ fn xlsx_automatic_chart_fill_style(
   placeholder: RgbColor,
 ) -> common::ShapeStyleValue<common::Fill<'static>> {
   let index = shared_chart::automatic_chart_data_point_fill_style_index(chart_style_id, is_3d);
-  xlsx_chart_themed_fill(
-    import,
-    resource,
-    index,
-    &xlsx_chart_rgb_placeholder(placeholder),
-  )
+  xlsx_chart_themed_fill(import, resource, index, &Color::from(placeholder))
 }
 
 fn xlsx_chart_themed_fill(
@@ -21875,7 +21827,7 @@ fn xlsx_automatic_chart_marker_stroke_style(
   resource: &super::drawing::ChartResourceCatalog,
   placeholder: RgbColor,
 ) -> common::ShapeStyleValue<common::Stroke<'static>> {
-  xlsx_chart_subtle_stroke(import, resource, &xlsx_chart_rgb_placeholder(placeholder))
+  xlsx_chart_subtle_stroke(import, resource, &Color::from(placeholder))
 }
 
 fn xlsx_classic_chart_frame_stroke(
@@ -22539,10 +22491,10 @@ fn render_drawing_rich_text(
   };
   let mut base_style = drawing_object_rich_text_base_style(import, object);
   if let Some((scene, shape)) = object.text_camera() {
-    let style = crate::pptx::resolved_text_camera_style(
+    let style = common::drawingml_3d::Static3dStyle::from_drawingml(
       scene,
       shape.unwrap_or(&a::Shape3DType::default()),
-      |color| effect_resolver.resolve(color),
+      &effect_resolver,
     );
     base_style.drawingml_text_static3d = Some(style);
     base_style.pdf_glyph_outlines = true;
@@ -24100,7 +24052,7 @@ fn shape_stroke(
           .as_ref()
           .and_then(|list| list.gradient_stop.first())
           .and_then(|stop| stop.gradient_stop_choice.as_ref())
-          .and_then(Color::from_gradient_stop_choice),
+          .map(Color::from),
         LineFill::Pattern(_) | LineFill::ResolvedPattern(_) => {
           let color = drawing_line_pattern(import, &line.fill, placeholder)?.foreground;
           return Some(RgbColor {
@@ -24325,25 +24277,6 @@ struct XlsxImageEffectColorResolver<'a> {
 }
 
 impl XlsxImageEffectColorResolver<'_> {
-  fn resolve(&self, color: Option<Color>) -> Option<ResolvedEffectColor> {
-    let color = if let Some(chart_resource) = self.chart_resource {
-      xlsx_chart_resolved_color_with_placeholder_policy(
-        color?,
-        self.import,
-        chart_resource,
-        self.placeholder_color.as_ref(),
-        false,
-      )?
-    } else {
-      xlsx_drawing_resolved_color_with_placeholder(
-        color?,
-        self.import,
-        self.placeholder_color.as_ref(),
-      )?
-    };
-    Some(Self::resolved_effect_color(color))
-  }
-
   fn resolved_effect_color(color: ResolvedColor) -> ResolvedEffectColor {
     // Native chart and picture shadow controls round effect opacity to A8.
     // Ordinary drawing paint truncates instead; preserve the percentage until
@@ -24360,26 +24293,29 @@ impl XlsxImageEffectColorResolver<'_> {
 }
 
 impl ImageEffectColorResolver for XlsxImageEffectColorResolver<'_> {
-  fn alpha_inverse(&self, choice: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_alpha_inverse_choice(choice))
-  }
-
-  fn color_from(&self, choice: &a::ColorFromChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_from_choice(choice))
-  }
-
-  fn color_to(&self, choice: &a::ColorToChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_to_choice(choice))
-  }
-
-  fn color_replacement(&self, choice: &a::ColorReplacementChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_replacement_choice(choice))
+  fn resolve(&self, color: Color) -> Option<ResolvedEffectColor> {
+    let color = if let Some(chart_resource) = self.chart_resource {
+      xlsx_chart_resolved_color_with_placeholder_policy(
+        color,
+        self.import,
+        chart_resource,
+        self.placeholder_color.as_ref(),
+        false,
+      )?
+    } else {
+      xlsx_drawing_resolved_color_with_placeholder(
+        color,
+        self.import,
+        self.placeholder_color.as_ref(),
+      )?
+    };
+    Some(Self::resolved_effect_color(color))
   }
 
   fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
-    let color = Color::from_duotone_choice(choice)?;
+    let color = Color::from(choice);
     if self.chart_resource.is_some() {
-      return self.resolve(Some(color));
+      return self.resolve(color);
     }
     // Worksheet picture tints and saturation modulation share one color
     // transform. Conversion to the duotone endpoint clips the RGB channels.
@@ -24388,46 +24324,6 @@ impl ImageEffectColorResolver for XlsxImageEffectColorResolver<'_> {
       self.placeholder_color.as_ref(),
     )?;
     Some(Self::resolved_effect_color(color))
-  }
-
-  fn solid_fill(&self, choice: &a::SolidFillChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_solid_fill_choice(choice))
-  }
-
-  fn gradient_stop(&self, choice: &a::GradientStopChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_gradient_stop_choice(choice))
-  }
-
-  fn foreground(&self, choice: &a::ForegroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_foreground_color_choice(choice))
-  }
-
-  fn background(&self, choice: &a::BackgroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_background_color_choice(choice))
-  }
-
-  fn glow(&self, choice: &a::GlowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_glow_choice(choice))
-  }
-
-  fn inner_shadow(&self, choice: &a::InnerShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_inner_shadow_choice(choice))
-  }
-
-  fn outer_shadow(&self, choice: &a::OuterShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_outer_shadow_choice(choice))
-  }
-
-  fn preset_shadow(&self, choice: &a::PresetShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_preset_shadow_choice(choice))
-  }
-
-  fn extrusion_color(&self, choice: &a::ExtrusionColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_extrusion_color_choice(choice))
-  }
-
-  fn contour_color(&self, choice: &a::ContourColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_contour_color_choice(choice))
   }
 
   fn blip_fill(
@@ -24666,7 +24562,7 @@ fn drawing_gradient_stops(
       let color = stop
         .gradient_stop_choice
         .as_ref()
-        .and_then(Color::from_gradient_stop_choice)
+        .map(Color::from)
         .and_then(&mut resolve)?;
       Some(common::GradientStop {
         position: stop.position.as_ratio() as f32,
@@ -24905,7 +24801,7 @@ fn drawing_object_pattern_fill(
     .foreground_color
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
-    .and_then(Color::from_foreground_color_choice)
+    .map(Color::from)
     .and_then(|color| xlsx_drawing_color_with_placeholder(color, import, placeholder_color))
     .unwrap_or(common::Color {
       r: 0,
@@ -24917,7 +24813,7 @@ fn drawing_object_pattern_fill(
     .background_color
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
-    .and_then(Color::from_background_color_choice)
+    .map(Color::from)
     .and_then(|color| xlsx_drawing_color_with_placeholder(color, import, placeholder_color))
     .unwrap_or(common::Color {
       r: u8::MAX,
@@ -26776,8 +26672,7 @@ mod drawing_page_tests {
           chart_resource.is_some()
         );
         // The effect repair must not change ordinary drawing paint opacity.
-        let paint =
-          xlsx_drawing_color(Color::from_outer_shadow_choice(choice).unwrap(), &import).unwrap();
+        let paint = xlsx_drawing_color(Color::from(choice), &import).unwrap();
         assert_eq!(paint.a, ((alpha * 255) / 100_000) as u8);
       }
     }

@@ -47,8 +47,8 @@ pub(crate) use xml::{
   write_cell_text, write_coordinate_value, write_coordinate32_value,
   write_decimal_number_or_percent_value, write_drawingml_percentage_value,
   write_escaped_content_str, write_escaped_str, write_hex_attr, write_hps_measure_value,
-  write_list_content_str_value, write_list_str_value, write_list_value_with,
-  write_measurement_or_percent_value, write_signed_hps_measure_value,
+  write_hyphenation_zone_value, write_list_content_str_value, write_list_str_value,
+  write_list_value_with, write_measurement_or_percent_value, write_signed_hps_measure_value,
   write_signed_twips_measure_value, write_text_bullet_size_value, write_text_point_value,
   write_twips_measure_value, write_xmlns_attrs, xml_local_name,
 };

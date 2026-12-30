@@ -6221,7 +6221,7 @@ pub struct BackstageGroups {
             child(variant = TaskGroup, boxed, qname = "mso14:taskGroup")
         )
     )]
-  pub backstage_groups_choice: Option<BackstageGroupsChoice>,
+  pub backstage_groups_choice: Vec<BackstageGroupsChoice>,
 }
 /// Defines the SimpleGroups Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
@@ -6349,7 +6349,7 @@ pub struct BackstageTab {
   pub second_column_max_width: Option<crate::simple_type::IntegerValue>,
   /// Defines the BackstageGroups Class.
   #[sdk(child(qname = "mso14:firstColumn"))]
-  pub backstage_groups: Option<std::boxed::Box<BackstageGroups>>,
+  pub backstage_groups: Option<BackstageGroups>,
   /// Defines the SimpleGroups Class.
   #[sdk(child(qname = "mso14:secondColumn"))]
   pub simple_groups: Option<SimpleGroups>,
@@ -6470,13 +6470,13 @@ pub struct Ribbon {
   /// startFromScratch
   #[sdk(attr(qname = ":startFromScratch"))]
   pub start_from_scratch: Option<crate::simple_type::BooleanValue>,
-  /// _
+  /// Defines the QuickAccessToolbar Class.
   #[sdk(child(qname = "mso14:qat"))]
   pub quick_access_toolbar: Option<std::boxed::Box<QuickAccessToolbar>>,
-  /// _
+  /// Defines the Tabs Class.
   #[sdk(child(qname = "mso14:tabs"))]
   pub tabs: Option<Tabs>,
-  /// _
+  /// Defines the ContextualTabs Class.
   #[sdk(child(qname = "mso14:contextualTabs"))]
   pub contextual_tabs: Option<ContextualTabs>,
 }

@@ -1,0 +1,10 @@
+{
+  "Types": [
+    {
+      "Name": "c14:CT_Style/c14:style",
+      "ExtraXmlns": [
+        "c14"
+      ]
+    }
+  ]
+}

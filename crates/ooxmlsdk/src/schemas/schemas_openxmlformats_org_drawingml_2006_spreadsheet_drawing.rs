@@ -18,6 +18,7 @@ pub enum EditAsValues {
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(qname = "xdr:twoCellAnchor")]
 pub struct TwoCellAnchor {
+  pub xmlns: Vec<crate::common::XmlNamespace>,
   /// Positioning and Resizing Behaviors
   #[sdk(attr(qname = ":editAs"))]
   #[sdk(string_format(kind = "token"))]
@@ -141,7 +142,8 @@ pub struct GroupShape {
             child(variant = GraphicFrame, boxed, qname = "xdr:graphicFrame"),
             child(variant = ConnectionShape, boxed, qname = "xdr:cxnSp"),
             child(variant = Picture, boxed, qname = "xdr:pic"),
-            child(variant = ContentPart, boxed, qname = "xdr14:contentPart")
+            child(variant = ContentPart, boxed, qname = "xdr14:contentPart"),
+            child(variant = AlternateContent, boxed, qname = "mc:AlternateContent")
         )
     )]
   pub group_shape_choice: Vec<GroupShapeChoice>,
@@ -703,6 +705,7 @@ pub enum GroupShapeChoice {
   /// Defines the Picture Class.
   Picture(std::boxed::Box<Picture>),
   ContentPart(std::boxed::Box<crate::schemas::xdr14::ContentPart>),
+  AlternateContent(std::boxed::Box<crate::schemas::mc::AlternateContent>),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorksheetDrawingChoice {

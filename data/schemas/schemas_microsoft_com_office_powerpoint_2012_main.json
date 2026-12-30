@@ -100,7 +100,10 @@
             "InitialVersion": "Office2013"
           }
         ]
-      }
+      },
+      "ExtraXmlns": [
+        "p15"
+      ]
     },
     {
       "Name": "p15:CT_ExtendedGuideList/p15:sldGuideLst",

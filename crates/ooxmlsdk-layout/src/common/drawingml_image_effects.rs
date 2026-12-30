@@ -9,6 +9,7 @@ use ooxmlsdk::units::DrawingmlPercentageValue;
 use crate::model::RgbColor;
 
 use super::color_math::HslColor;
+use super::drawingml_color::Color as DrawingColor;
 
 use ooxmlsdk_render::gaussian;
 
@@ -1927,25 +1928,45 @@ pub(crate) trait ImageEffectColorResolver {
   fn blip_fixed_alpha(&self, effect: &a::AlphaModulationFixed) -> ImageEffect {
     alpha_modulate_fixed(effect)
   }
-  fn alpha_inverse(&self, choice: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor>;
-  fn color_from(&self, choice: &a::ColorFromChoice) -> Option<ResolvedEffectColor>;
-  fn color_to(&self, choice: &a::ColorToChoice) -> Option<ResolvedEffectColor>;
-  fn color_replacement(&self, choice: &a::ColorReplacementChoice) -> Option<ResolvedEffectColor>;
-  fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor>;
-  fn solid_fill(&self, choice: &a::SolidFillChoice) -> Option<ResolvedEffectColor>;
-  fn gradient_stop(&self, choice: &a::GradientStopChoice) -> Option<ResolvedEffectColor>;
-  fn foreground(&self, choice: &a::ForegroundColorChoice) -> Option<ResolvedEffectColor>;
-  fn background(&self, choice: &a::BackgroundColorChoice) -> Option<ResolvedEffectColor>;
-  fn glow(&self, choice: &a::GlowChoice) -> Option<ResolvedEffectColor>;
-  fn inner_shadow(&self, choice: &a::InnerShadowChoice) -> Option<ResolvedEffectColor>;
-  fn outer_shadow(&self, choice: &a::OuterShadowChoice) -> Option<ResolvedEffectColor>;
-  fn preset_shadow(&self, choice: &a::PresetShadowChoice) -> Option<ResolvedEffectColor>;
-  fn extrusion_color(&self, _choice: &a::ExtrusionColorChoice) -> Option<ResolvedEffectColor> {
-    None
+
+  fn resolve(&self, color: DrawingColor) -> Option<ResolvedEffectColor>;
+
+  fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
+    self.resolve(choice.into())
   }
-  fn contour_color(&self, _choice: &a::ContourColorChoice) -> Option<ResolvedEffectColor> {
-    None
+
+  fn glow(&self, choice: &a::GlowChoice) -> Option<ResolvedEffectColor> {
+    self.resolve(choice.into())
   }
+
+  fn outer_shadow(&self, choice: &a::OuterShadowChoice) -> Option<ResolvedEffectColor> {
+    self.resolve(choice.into())
+  }
+
+  fn preset_shadow(&self, choice: &a::PresetShadowChoice) -> Option<ResolvedEffectColor> {
+    self.resolve(choice.into())
+  }
+
+  fn shape_colors(
+    &self,
+    shape: Option<&a::Shape3DType>,
+  ) -> (Option<ResolvedEffectColor>, Option<ResolvedEffectColor>) {
+    let Some(shape) = shape else {
+      return (None, None);
+    };
+    let extrusion = shape
+      .extrusion_color
+      .as_deref()
+      .and_then(|color| color.extrusion_color_choice.as_ref())
+      .and_then(|choice| self.resolve(choice.into()));
+    let contour = shape
+      .contour_color
+      .as_deref()
+      .and_then(|color| color.contour_color_choice.as_ref())
+      .and_then(|choice| self.resolve(choice.into()));
+    (extrusion, contour)
+  }
+
   fn blip_fill(&self, _fill: &a::BlipFill) -> Option<ImageEffectFill> {
     None
   }
@@ -1966,7 +1987,7 @@ pub(crate) fn from_blip_choices(
         effect
           .alpha_inverse_choice
           .as_ref()
-          .and_then(|choice| resolver.alpha_inverse(choice))
+          .and_then(|choice| resolver.resolve(choice.into()))
           .map(|color| color.color),
       )),
       a::BlipChoice::AlphaModulationEffect(effect) => Some(ImageEffect::AlphaModulate(
@@ -1980,7 +2001,7 @@ pub(crate) fn from_blip_choices(
       a::BlipChoice::ColorReplacement(effect) => effect
         .color_replacement_choice
         .as_ref()
-        .and_then(|choice| resolver.color_replacement(choice))
+        .and_then(|choice| resolver.resolve(choice.into()))
         .map(|color| ImageEffect::ColorReplacement(color.color)),
       a::BlipChoice::Duotone(effect) => duotone(effect, resolver),
       a::BlipChoice::Grayscale => Some(ImageEffect::Grayscale),
@@ -2247,7 +2268,7 @@ fn from_effect_container_with_context(
         effect
           .alpha_inverse_choice
           .as_ref()
-          .and_then(|choice| resolver.alpha_inverse(choice))
+          .and_then(|choice| resolver.resolve(choice.into()))
           .map(|color| color.color),
       )),
       a::EffectContainerChoice::AlphaModulationEffect(effect) => Some(ImageEffect::AlphaModulate(
@@ -2283,7 +2304,7 @@ fn from_effect_container_with_context(
       a::EffectContainerChoice::ColorReplacement(effect) => effect
         .color_replacement_choice
         .as_ref()
-        .and_then(|choice| resolver.color_replacement(choice))
+        .and_then(|choice| resolver.resolve(choice.into()))
         .map(|color| ImageEffect::ColorReplacement(color.color)),
       a::EffectContainerChoice::Duotone(effect) => duotone(effect, resolver),
       a::EffectContainerChoice::Grayscale => Some(ImageEffect::Grayscale),
@@ -2464,7 +2485,7 @@ fn inner_shadow(
       .map(|value| value.to_emu() as f32 / 9_525.0)
       .unwrap_or_default(),
     direction_degrees: effect.direction.unwrap_or_default() as f32 / 60_000.0,
-    color: resolver.inner_shadow(effect.inner_shadow_choice.as_ref()?)?,
+    color: resolver.resolve(effect.inner_shadow_choice.as_ref()?.into())?,
     composite_source: true,
   })
 }
@@ -2727,12 +2748,12 @@ fn color_change(
     .color_from
     .color_from_choice
     .as_ref()
-    .and_then(|choice| resolver.color_from(choice))?;
+    .and_then(|choice| resolver.resolve(choice.into()))?;
   let to = effect
     .color_to
     .color_to_choice
     .as_ref()
-    .and_then(|choice| resolver.color_to(choice))?;
+    .and_then(|choice| resolver.resolve(choice.into()))?;
   let use_alpha = effect
     .use_alpha
     .as_ref()
@@ -2812,7 +2833,7 @@ fn fill_overlay(
       fill
         .solid_fill_choice
         .as_ref()
-        .and_then(|choice| resolver.solid_fill(choice))?,
+        .and_then(|choice| resolver.resolve(choice.into()))?,
     ),
     a::FillOverlayChoice::GradientFill(fill) => gradient_fill(fill, resolver)?,
     a::FillOverlayChoice::PatternFill(fill) => {
@@ -2821,13 +2842,13 @@ fn fill_overlay(
         .as_ref()?
         .foreground_color_choice
         .as_ref()
-        .and_then(|choice| resolver.foreground(choice))?;
+        .and_then(|choice| resolver.resolve(choice.into()))?;
       let background = fill
         .background_color
         .as_ref()?
         .background_color_choice
         .as_ref()
-        .and_then(|choice| resolver.background(choice))?;
+        .and_then(|choice| resolver.resolve(choice.into()))?;
       ImageEffectFill::Pattern {
         style: super::drawingml_pattern::hatch_style(fill.preset),
         foreground,
@@ -2853,24 +2874,26 @@ fn fill_effect(
   match effect.fill_choice.as_ref()? {
     a::FillChoice::NoFill(_) => Some(ImageEffectFill::None),
     a::FillChoice::SolidFill(fill) => Some(ImageEffectFill::Solid(
-      resolver.solid_fill(fill.solid_fill_choice.as_ref()?)?,
+      resolver.resolve(fill.solid_fill_choice.as_ref()?.into())?,
     )),
     a::FillChoice::GradientFill(fill) => gradient_fill(fill, resolver),
     a::FillChoice::BlipFill(fill) => resolver.blip_fill(fill),
     a::FillChoice::PatternFill(fill) => {
-      let foreground = resolver.foreground(
+      let foreground = resolver.resolve(
         fill
           .foreground_color
           .as_ref()?
           .foreground_color_choice
-          .as_ref()?,
+          .as_ref()?
+          .into(),
       )?;
-      let background = resolver.background(
+      let background = resolver.resolve(
         fill
           .background_color
           .as_ref()?
           .background_color_choice
-          .as_ref()?,
+          .as_ref()?
+          .into(),
       )?;
       Some(ImageEffectFill::Pattern {
         style: super::drawingml_pattern::hatch_style(fill.preset),
@@ -2895,7 +2918,7 @@ fn gradient_fill(
     .filter_map(|stop| {
       Some((
         stop.position.as_ratio() as f32,
-        resolver.gradient_stop(stop.gradient_stop_choice.as_ref()?)?,
+        resolver.resolve(stop.gradient_stop_choice.as_ref()?.into())?,
       ))
     })
     .collect::<Vec<_>>();
@@ -10572,51 +10595,7 @@ mod tests {
   }
 
   impl ImageEffectColorResolver for NoColorResolver {
-    fn alpha_inverse(&self, _: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn color_from(&self, _: &a::ColorFromChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn color_to(&self, _: &a::ColorToChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn color_replacement(&self, _: &a::ColorReplacementChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn duotone(&self, _: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn solid_fill(&self, _: &a::SolidFillChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn gradient_stop(&self, _: &a::GradientStopChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn foreground(&self, _: &a::ForegroundColorChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn background(&self, _: &a::BackgroundColorChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn glow(&self, _: &a::GlowChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn inner_shadow(&self, _: &a::InnerShadowChoice) -> Option<ResolvedEffectColor> {
-      None
-    }
-
-    fn outer_shadow(&self, _: &a::OuterShadowChoice) -> Option<ResolvedEffectColor> {
+    fn resolve(&self, _: super::DrawingColor) -> Option<ResolvedEffectColor> {
       None
     }
 

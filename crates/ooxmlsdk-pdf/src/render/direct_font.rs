@@ -15,6 +15,7 @@ use skrifa::raw::{TableProvider, TopLevelTable};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use subsetter::GlyphRemapper;
 
+use super::paint::RgbColor;
 use crate::error::{PdfError, Result};
 use ooxmlsdk_fonts::FontBytes;
 use ooxmlsdk_layout::fonts::FontFaceData;
@@ -418,6 +419,64 @@ pub(super) struct DirectFontSet {
   last_face: Option<(DirectFontKey, usize)>,
   external_sources: HashMap<DirectExternalFontCacheKey, DirectExternalFontSource>,
   word_missing_glyph_faces: [Option<Option<FontFaceData>>; 2],
+}
+
+type SymbolLayers = smallvec::SmallVec<[(u32, RgbColor); 8]>;
+
+// Word emits the COLR v0 layers of a symbol at one origin. Read the whole
+// stack before painting so unsupported alpha or an invalid palette can
+// fall back to the base glyph without leaving a partial symbol on the page.
+pub(super) fn opaque_symbol_layers(
+  face: &FontFaceData,
+  glyph_id: u32,
+  foreground: RgbColor,
+) -> Option<SymbolLayers> {
+  let font = FontRef::from_index(face.data.as_slice(), face.index).ok()?;
+  symbol_layers(font, glyph_id, foreground)
+}
+
+fn symbol_layers<'a>(
+  font: impl TableProvider<'a>,
+  glyph_id: u32,
+  foreground: RgbColor,
+) -> Option<SymbolLayers> {
+  let colr = font.colr().ok()?;
+  let range = colr.v0_base_glyph(GlyphId::new(glyph_id))?;
+  let layers = colr.layer_records()?.ok()?.get(range)?;
+  if layers.is_empty() {
+    return None;
+  }
+  let cpal = font.cpal().ok()?;
+  let first = usize::from(cpal.color_record_indices().first()?.get());
+  let palette = cpal
+    .color_records_array()?
+    .ok()?
+    .get(first..first + usize::from(cpal.num_palette_entries()))?;
+  let glyph_count = font.maxp().ok()?.num_glyphs();
+  layers
+    .iter()
+    .map(|layer| {
+      let id = layer.glyph_id();
+      let index = layer.palette_index();
+      if id.to_u16() >= glyph_count {
+        return None;
+      }
+      let color = if index == u16::MAX {
+        foreground
+      } else {
+        let entry = palette.get(usize::from(index))?;
+        if entry.alpha() != u8::MAX {
+          return None;
+        }
+        RgbColor {
+          r: entry.red(),
+          g: entry.green(),
+          b: entry.blue(),
+        }
+      };
+      Some((id.to_u32(), color))
+    })
+    .collect()
 }
 
 pub(super) fn word_gb2312_face(face: &FontRef<'_>) -> bool {
@@ -1402,6 +1461,62 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn word_symbol_layers_preserve_order_and_fall_back_as_a_unit() {
+    use super::{RgbColor, TableProvider, symbol_layers};
+    use skrifa::raw::FontData;
+
+    struct SymbolFace {
+      colr: [u8; 28],
+      cpal: [u8; 22],
+    }
+    impl<'a> TableProvider<'a> for &'a SymbolFace {
+      fn data_for_tag(&self, tag: skrifa::Tag) -> Option<FontData<'a>> {
+        Some(FontData::new(match &tag.to_be_bytes() {
+          b"COLR" => &self.colr,
+          b"CPAL" => &self.cpal,
+          b"maxp" => &[0, 0, 0x50, 0, 0, 4],
+          _ => return None,
+        }))
+      }
+    }
+    let mut face = SymbolFace {
+      colr: [
+        0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 20, 0, 2, 0, 1, 0, 0, 0,
+        2, // glyph 1 has two layers
+        0, 3, 255, 255, 0, 2, 0, 0, // foreground then palette entry 0
+      ],
+      cpal: [
+        0, 0, 0, 1, 0, 1, 0, 2, 0, 0, 0, 14, 0, 1, // palette starts at record 1
+        0, 0, 0, 0, 10, 20, 30, 255,
+      ],
+    };
+    let ink = RgbColor { r: 6, g: 7, b: 8 };
+    assert_eq!(
+      symbol_layers(&face, 1, ink).unwrap().as_slice(),
+      [
+        (3, ink),
+        (
+          2,
+          RgbColor {
+            r: 30,
+            g: 20,
+            b: 10
+          }
+        )
+      ]
+    );
+    assert!(symbol_layers(&face, 2, ink).is_none());
+    face.cpal[21] = 200;
+    assert!(symbol_layers(&face, 1, ink).is_none());
+    face.cpal[21] = 255;
+    face.colr[27] = 1;
+    assert!(symbol_layers(&face, 1, ink).is_none());
+    face.colr[27] = 0;
+    face.colr[25] = 4;
+    assert!(symbol_layers(&face, 1, ink).is_none());
+  }
+
   #[test]
   fn missing_cells_preserve_existing_and_future_subset_indices() {
     let mut cells = super::MissingCells::new(2);

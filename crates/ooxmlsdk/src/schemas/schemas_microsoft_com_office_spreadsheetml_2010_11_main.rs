@@ -391,7 +391,7 @@ pub struct MovingPeriodState {
 }
 /// Defines the SlicerCaches Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "x15:slicerCaches")]
+#[sdk(extra_xmlns("x14"), qname = "x15:slicerCaches")]
 pub struct SlicerCaches {
   /// Defines the SlicerCache Class.
   #[sdk(child(qname = "x14:slicerCache"))]

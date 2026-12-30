@@ -93,18 +93,6 @@ pub fn gen_schemas(gen_context: &Context) -> Result<Vec<Schema>> {
               children.extend(gen_one_choice_children(ty, &raw_child_map, &type_map));
             } else if let Some(known_any_children) = gen_known_any_choice_children(ty, &type_map) {
               children.extend(known_any_children);
-            } else if ty.particle.kind == "All" {
-              children.extend(ty.children.iter().map(|child| SchemaTypeChild {
-                particle_id: String::new(),
-                name: child.name.clone(),
-                property_name: child.property_name.clone(),
-                property_comments: child.property_comments.clone().unwrap_or_default(),
-                kind: resolve_child_kind(child.name.as_str(), &type_map),
-                optional: false,
-                repeated: false,
-                initial_version: String::new(),
-                children: Vec::new(),
-              }));
             } else if ty.particle.kind.is_empty() {
               if !ty.additional_elements.is_empty() {
                 let variants: Vec<SchemaTypeChild> = ty
@@ -221,6 +209,7 @@ pub fn gen_schemas(gen_context: &Context) -> Result<Vec<Schema>> {
               have_mc_process_content,
               have_mc_must_understand,
               extra_xmlns: ty.extra_xmlns.clone(),
+              boxed_children: ty.boxed_children.clone(),
               text_value_type: text_value_type_from_sources(ty),
               api_kind: resolve_api_kind(ty, base),
               attributes: ty
@@ -269,7 +258,6 @@ pub fn gen_schemas(gen_context: &Context) -> Result<Vec<Schema>> {
                       },
                     )
                     .collect(),
-                  ..Default::default()
                 })
                 .collect(),
               children,
@@ -540,7 +528,7 @@ fn collect_choice_children(
         });
       }
     }
-    "Group" | "Sequence" => {
+    "Group" | "Sequence" | "All" => {
       if preserve_nested_choice_wrappers {
         let mut sequence_children = Vec::new();
         for item in &particle.items {

@@ -731,7 +731,12 @@ fn build_type_decl(
     .map(|attr| build_attr_member_decl(attr, schema, context))
     .collect::<Result<Vec<_>>>()?;
   let mut source_content_model = build_content_model_decl(schema_type);
-  let extra_types = if should_build_recursive_one_sequence_choices(schema_type) {
+  let extra_types = if let Some(source) =
+    build_choice_with_shared_tail(schema_type, schema, context, &mut members)?
+  {
+    source_content_model = Some(ContentModelDecl::SequenceDirectChildren);
+    vec![source]
+  } else if should_build_recursive_one_sequence_choices(schema_type) {
     source_content_model = Some(ContentModelDecl::OneSequenceStructured);
     build_recursive_one_sequence_choice_members(schema_type, schema, context, &mut members)
       .map_err(|err| format!("recursive one-sequence choices: {err}"))?
@@ -824,6 +829,7 @@ fn build_type_decl(
         have_mc_process_content: schema_type.have_mc_process_content,
         have_mc_must_understand: schema_type.have_mc_must_understand,
         extra_xmlns: schema_type.extra_xmlns.clone(),
+        boxed_children: Default::default(),
         alternate_content_children: Default::default(),
         child_position: None,
       },
@@ -1604,7 +1610,6 @@ fn build_attr_member_decl(
     version: attr.version.clone(),
     wire: FieldWireDecl::Attribute {
       qname: attr.q_name.clone(),
-      bit: attr.bit,
       list: matches!(attr_type_kind, AttrTypeKind::List),
       read_aliases: attr.read_aliases.clone(),
       empty_as_none: attr.empty_as_none,
@@ -3274,6 +3279,81 @@ fn build_mixed_choice_leaf_variant_decl(
   build_one_sequence_choice_variant_decl(&synthetic_child, schema, context)
 }
 
+// ChartEx dimensions have (f, nf?, lvl*) | lvl+. Keep f and nf together,
+// and share the ordered list of levels between both branches. Repeating
+// the outer choice would also allow the formula to repeat.
+fn build_choice_with_shared_tail(
+  ty: &SchemaType,
+  schema: &Schema,
+  context: &CodegenContext<'_>,
+  members: &mut Vec<MemberDecl>,
+) -> Result<Option<TypeDecl>> {
+  use SchemaTypeChildKind::{Child, Choice, Sequence};
+
+  let [choice] = top_level_content_children(ty) else {
+    return Ok(None);
+  };
+  let [group, literal] = choice.children.as_slice() else {
+    return Ok(None);
+  };
+  let [first, second, tail] = group.children.as_slice() else {
+    return Ok(None);
+  };
+  let particle = |child: &SchemaTypeChild| (child.kind, child.optional, child.repeated);
+  if particle(choice) != (Choice, false, false)
+    || particle(group) != (Sequence, false, false)
+    || particle(first) != (Child, false, false)
+    || particle(second) != (Child, true, false)
+    || particle(tail) != (Child, true, true)
+    || particle(literal) != (Child, false, true)
+    || literal.name != tail.name
+    || literal.initial_version != tail.initial_version
+    || first.name == second.name
+    || first.name == tail.name
+    || second.name == tail.name
+  {
+    return Ok(None);
+  }
+
+  let field = |element: &SchemaTypeChild| {
+    let child = context.resolve_one_sequence_child(ty, &element.name)?;
+    build_one_sequence_leaf_field_decl(
+      &child,
+      effective_version(child.version, &element.initial_version).into(),
+      element.optional,
+      element.repeated,
+      schema,
+      context,
+    )
+  };
+  let formula = field(first)?;
+  let source = TypeDecl {
+    rust_name: format!("{}Source", formula.type_ref.rust_type),
+    kind: TypeKind::HelperStruct,
+    version: ty.version.clone(),
+    members: vec![
+      MemberDecl::Field(formula),
+      MemberDecl::Field(field(second)?),
+    ],
+    ..Default::default()
+  };
+  members.push(MemberDecl::Field(FieldDecl {
+    rust_name: "source".into(),
+    docs: "Optional formula source for the cached levels.".into(),
+    wire: FieldWireDecl::Child {
+      qname: first.name.clone(),
+    },
+    cardinality: Cardinality::Optional,
+    type_ref: TypeRefDecl {
+      rust_type: source.rust_name.clone(),
+      module_path: None,
+    },
+    ..Default::default()
+  }));
+  members.push(MemberDecl::Field(field(tail)?));
+  Ok(Some(source))
+}
+
 fn build_generic_children_members(
   schema_type: &SchemaType,
   schema: &Schema,
@@ -3411,12 +3491,13 @@ fn build_generic_children_members(
 
 fn generic_children_choice_cardinality(schema_type: &SchemaType) -> Cardinality {
   let content_children = top_level_content_children(schema_type);
-  if content_children.len() == 1 && content_children[0].kind == SchemaTypeChildKind::Choice {
-    return if content_children[0].repeated {
-      Cardinality::Many
-    } else {
-      Cardinality::Optional
-    };
+  if let [choice] = content_children
+    && choice.kind == SchemaTypeChildKind::Choice
+    && !choice.repeated
+    // A nested choice flattened into this enum can itself repeat (BackstageGroups).
+    && !choice.children.iter().any(|child| child.kind == SchemaTypeChildKind::Choice && child.repeated)
+  {
+    return Cardinality::Optional;
   }
 
   Cardinality::Many
@@ -4130,7 +4211,6 @@ mod tests {
           r#type: "StringValue".to_string(),
           property_comments: "Value".to_string(),
           required: false,
-          bit: Some(7),
           validators: vec![
             SchemaTypeAttributeValidator {
               name: "RequiredValidator".to_string(),
@@ -4167,7 +4247,6 @@ mod tests {
       field.wire,
       FieldWireDecl::Attribute {
         qname: ":val".to_string(),
-        bit: Some(7),
         list: false,
         read_aliases: Vec::new(),
         empty_as_none: false,

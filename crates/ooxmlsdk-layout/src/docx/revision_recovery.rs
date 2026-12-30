@@ -1,5 +1,4 @@
 //! Recover orphan deleted-text runs using Word's source-order revision context.
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ooxmlsdk::schemas::schemas_openxmlformats_org_wordprocessingml_2006_main as w;
@@ -37,38 +36,25 @@ impl Context {
   }
 }
 
-pub(super) fn run<'a>(run: &'a w::Run, context: Option<&Context>) -> Option<Cow<'a, w::Run>> {
+pub(super) fn run<'a>(run: &'a w::Run, context: Option<&Context>) -> &'a [w::RunChoice] {
   let Some(context) = context else {
-    return Some(Cow::Borrowed(run));
-  };
-  if run
-    .run_properties
-    .as_deref()
-    .is_some_and(|properties| properties.run_properties_change.is_some())
-  {
-    context.observe();
-  }
-  if !context.seen_metadata.load(Ordering::Relaxed) {
-    return Some(Cow::Borrowed(run));
-  }
-  let Some(start) = run
-    .run_choice
-    .iter()
-    .position(|choice| matches!(choice, w::RunChoice::DeletedText(_)))
-  else {
-    return Some(Cow::Borrowed(run));
+    return &run.run_choice;
   };
   // ECMA 17.3.3.7 requires delText inside del. Word OpenAndRepair keeps an
   // orphan literal before any revision metadata, but repairs it as a deletion
   // after that metadata. Native saved models put the remaining run content in
   // a new del range; following runs stay independent. Drop the deleted suffix
   // before field parsing, hidden style references and empty-run font ownership.
-  if start == 0 {
-    return None;
+  for (index, choice) in run.run_choice.iter().enumerate() {
+    match choice {
+      w::RunChoice::RunProperties(p) if p.run_properties_change.is_some() => context.observe(),
+      w::RunChoice::DeletedText(_) if context.seen_metadata.load(Ordering::Relaxed) => {
+        return &run.run_choice[..index];
+      }
+      _ => {}
+    }
   }
-  let mut prefix = run.clone();
-  prefix.run_choice.truncate(start);
-  Some(Cow::Owned(prefix))
+  &run.run_choice
 }
 
 #[cfg(test)]
@@ -228,8 +214,9 @@ mod tests {
     let context = super::Context::default();
     context.observe();
     let source_before = run.to_xml().expect("source XML before recovery");
-    let recovered = super::run(&run, Some(&context)).expect("visible prefix");
-    assert_eq!(recovered.run_choice.len(), 1);
+    let recovered = super::run(&run, Some(&context));
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered.as_ptr(), run.run_choice.as_ptr());
     assert_eq!(
       run.to_xml().expect("source XML after recovery"),
       source_before

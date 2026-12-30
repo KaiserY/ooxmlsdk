@@ -109,6 +109,7 @@
           }
         ]
       },
+      "HasXmlnsFields": true,
       "Binding": {
         "Choice": {
           "Contains": "xdr:sp",
@@ -460,6 +461,17 @@
             ]
           }
         ]
+      },
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
       }
     },
     {

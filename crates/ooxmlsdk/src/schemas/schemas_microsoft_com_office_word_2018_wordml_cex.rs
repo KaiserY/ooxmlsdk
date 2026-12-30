@@ -21,6 +21,7 @@ pub struct CommentsExtensible {
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
 #[sdk(qname = "w16cex:commentExtensible")]
 pub struct CommentExtensible {
+  pub xmlns: Vec<crate::common::XmlNamespace>,
   /// durableId
   #[sdk(attr(qname = "w16cex:durableId"))]
   #[sdk[string_length(source = 2u32, union = 0u64, min = 4u32, max = 4u32)]]

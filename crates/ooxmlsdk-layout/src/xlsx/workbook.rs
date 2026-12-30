@@ -281,15 +281,12 @@ pub(crate) fn shared_string_run(run: &x::Run) -> SharedStringRun {
 fn run_color(color: &x::Color) -> Option<RgbColor> {
   let rgb = color.rgb.as_deref()?;
   let value = rgb.strip_prefix('#').unwrap_or(rgb);
-  let value = if value.len() == 8 { &value[2..] } else { value };
-  if value.len() != 6 {
-    return None;
-  }
-  Some(RgbColor {
-    r: u8::from_str_radix(&value[0..2], 16).ok()?,
-    g: u8::from_str_radix(&value[2..4], 16).ok()?,
-    b: u8::from_str_radix(&value[4..6], 16).ok()?,
-  })
+  let value = if value.len() == 8 {
+    value.get(2..)?
+  } else {
+    value
+  };
+  crate::common::color_math::rgb_hex(value)
 }
 
 fn active_workbook_sheet(workbook: &x::Workbook) -> Option<usize> {
@@ -327,10 +324,10 @@ mod tests {
           }),
         ],
       }),
-      text: Box::new(x::Text(x::XstringType {
+      text: x::Text(x::XstringType {
         xml_content: Some("(1)".to_string()),
         ..Default::default()
-      })),
+      }),
     };
 
     let parsed = shared_string_run(&run);
@@ -351,10 +348,10 @@ mod tests {
   #[test]
   fn rich_text_run_without_properties_keeps_every_cell_style_slot_unspecified() {
     let parsed = shared_string_run(&x::Run {
-      text: Box::new(x::Text(x::XstringType {
+      text: x::Text(x::XstringType {
         xml_content: Some("inherits cell style".to_string()),
         ..Default::default()
-      })),
+      }),
       ..Default::default()
     });
 

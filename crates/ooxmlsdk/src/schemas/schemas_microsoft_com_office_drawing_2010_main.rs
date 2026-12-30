@@ -220,7 +220,7 @@ pub struct UseLocalDpi {
 }
 /// Defines the TextMath Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "a14:m")]
+#[sdk(extra_xmlns("a14"), qname = "a14:m")]
 pub struct TextMath {
   pub xmlns: Vec<crate::common::XmlNamespace>,
   #[sdk(

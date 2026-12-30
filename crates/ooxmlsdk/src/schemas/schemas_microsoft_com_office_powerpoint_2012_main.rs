@@ -32,7 +32,7 @@ pub struct PresenceInfo {
 }
 /// Defines the ThreadingInfo Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "p15:threadingInfo")]
+#[sdk(extra_xmlns("p15"), qname = "p15:threadingInfo")]
 pub struct ThreadingInfo {
   /// timeZoneBias
   #[sdk(attr(qname = ":timeZoneBias"))]

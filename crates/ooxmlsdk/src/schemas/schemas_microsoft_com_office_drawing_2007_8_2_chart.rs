@@ -45,7 +45,7 @@ pub struct InvertSolidFillFormat {
 }
 /// Defines the Style Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "c14:style")]
+#[sdk(extra_xmlns("c14"), qname = "c14:style")]
 pub struct Style {
   /// val
   #[sdk(attr(qname = ":val"))]

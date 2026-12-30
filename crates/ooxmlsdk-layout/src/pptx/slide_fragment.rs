@@ -10,7 +10,6 @@ use ooxmlsdk::sdk::SdkPart;
 use crate::error::Result;
 
 use super::activex::collect_slide_active_x_controls;
-use super::drawingml::color::Color;
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::text_list_style::TextListStyle;
 use super::shape_group_context::PPTShapeGroupContext;
@@ -18,6 +17,7 @@ use super::slide::{
   BackgroundKind, BackgroundProperties, ColorMap, HeaderFooter, ShapeLocation, SlidePersist,
   active_x_fallback_previews,
 };
+use crate::common::drawingml_color::Color;
 
 #[derive(Debug)]
 pub(crate) struct SlideFragmentHandler {
@@ -197,7 +197,7 @@ impl SlideFragmentHandler {
             placeholder_color: reference
               .background_style_reference_choice
               .as_ref()
-              .and_then(import_background_reference_color),
+              .map(Color::from),
           },
         });
       }
@@ -231,10 +231,6 @@ fn import_background_fill(properties: &p::BackgroundProperties) -> Option<FillPr
   }
 }
 
-fn import_background_reference_color(choice: &p::BackgroundStyleReferenceChoice) -> Option<Color> {
-  Color::from_background_style_reference_choice(choice)
-}
-
 fn import_solid_fill_color(fill: &a::SolidFill) -> Option<Color> {
-  Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)
+  fill.solid_fill_choice.as_ref().map(Color::from)
 }

@@ -17,11 +17,9 @@ use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_main as a;
 use ooxmlsdk::schemas::schemas_openxmlformats_org_drawingml_2006_spreadsheet_drawing::EditAsValues;
 
 use super::{StylesCatalog, shape};
+use crate::common::drawingml_color::{Color, ColorTransformation, ColorTransformationKind};
 use crate::common::{drawingml_preset_geometry, office_art_image::office_art_media};
 use crate::model::ImageCrop;
-use crate::pptx::drawingml::color::{
-  Color, ColorTransformation, ColorTransformationKind, RgbHexColor,
-};
 use crate::xlsx::drawing::{
   BinaryLineStyle, BinaryPicturePreview, ChartResourceCatalog, DrawingAnchorKind,
   DrawingAnchorModel, DrawingGeometryModel, DrawingObjectKind, DrawingObjectModel,
@@ -432,10 +430,7 @@ fn picture_object(picture: XlsPictureRef<'_>) -> DrawingObjectModel {
 }
 
 fn shape_color(color: crate::model::RgbColor) -> Color {
-  Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
-    transformations: Vec::new(),
-  })
+  Color::from(color)
 }
 
 fn caption(txo: &TxoRecord, styles: &StylesCatalog) -> DrawingObjectModel {

@@ -32,6 +32,31 @@ pub(super) fn apply(
       .ok_or_else(|| format!("missing MCE collection {name}"))?;
     promote(ir, parent).map_err(|e| format!("{name}: {e}"))?;
   }
+  for source in schema
+    .types
+    .iter()
+    .filter(|ty| !ty.boxed_children.is_empty())
+  {
+    let ty = ir
+      .types
+      .iter_mut()
+      .find(|ty| ty.xml_qname.as_ref() == Some(&source.name))
+      .ok_or_else(|| format!("missing storage target {}", source.name))?;
+    for child in &source.boxed_children {
+      box_optional_child(ty, child).map_err(|e| format!("{}: {e}", source.name))?;
+    }
+  }
+  Ok(())
+}
+
+fn box_optional_child(ty: &mut TypeDecl, name: &str) -> Result<()> {
+  let (_, field) = direct_child(&ty.members, name)?;
+  if field.cardinality != Cardinality::Optional
+    || !matches!(field.wire, FieldWireDecl::Child { .. })
+    || !ty.support.boxed_children.insert(field.rust_name.clone())
+  {
+    return Err(format!("expected a single optional element for BoxedChildren {name}").into());
+  }
   Ok(())
 }
 
@@ -77,21 +102,25 @@ fn edit_choice(
   let (Some((i, idx)), None) = (matches.next(), matches.next()) else {
     return Err(format!("expected one choice containing {}", edit.contains).into());
   };
-  if edit.repeated
-    && let MemberDecl::Field(f) = &mut ir.types[parent].members[i]
-  {
-    if f.cardinality == Cardinality::Many {
+  if !edit.positioned_child.is_empty() && !edit.move_child.is_empty() {
+    return Err("PositionedChild and MoveChild are mutually exclusive".into());
+  }
+  let ty = &mut ir.types[parent];
+  let MemberDecl::Field(choice) = &mut ty.members[i] else {
+    unreachable!("selected a choice field")
+  };
+  if edit.repeated {
+    if choice.cardinality == Cardinality::Many {
       return Err("choice is already repeated".into());
     }
-    f.cardinality = Cardinality::Many;
+    choice.cardinality = Cardinality::Many;
   }
+  let repeated = choice.cardinality == Cardinality::Many;
   if !edit.positioned_child.is_empty() {
-    let ty = &mut ir.types[parent];
-    let j = direct_child(ty, &edit.positioned_child)?;
-    let field = element_field(&ty.members[j]).unwrap();
-    let choice = element_field(&ty.members[i]).unwrap();
+    let choice = choice.rust_name.clone();
+    let (j, field) = direct_child(&ty.members, &edit.positioned_child)?;
     if j != i + 1
-      || choice.cardinality != Cardinality::Many
+      || !repeated
       || field.cardinality == Cardinality::Many
       || !matches!(field.wire, FieldWireDecl::Child { .. })
     {
@@ -105,8 +134,30 @@ fn edit_choice(
     }
     ty.support.child_position = Some(ChildPositionDecl {
       child: field.rust_name.clone(),
-      choice: choice.rust_name.clone(),
+      choice,
     });
+  } else if !edit.move_child.is_empty() {
+    let (j, field) = direct_child(&ty.members, &edit.move_child)?;
+    if j + 1 != i || field.cardinality != Cardinality::Optional || !repeated {
+      return Err(
+        format!(
+          "{} must be an optional child directly before the repeated choice",
+          edit.move_child
+        )
+        .into(),
+      );
+    }
+    let variant = child_variant(field, field.rust_name.to_upper_camel_case())?;
+    if ir.types[idx].members.iter().any(|m| {
+      matches_variant(m, &edit.move_child)
+        || matches!(m, MemberDecl::Variant(v) if v.rust_name == variant.rust_name)
+    }) {
+      return Err(format!("duplicate choice child {}", edit.move_child).into());
+    }
+    ir.types[parent].members.remove(j);
+    ir.types[idx]
+      .members
+      .insert(0, MemberDecl::Variant(variant));
   }
   let choice = &mut ir.types[idx];
   add_variants(ctx, &ir.module_name, choice, &edit.add_children)?;
@@ -265,6 +316,21 @@ fn alternate_type() -> TypeRefDecl {
   }
 }
 
+fn child_variant(field: &FieldDecl, rust_name: String) -> Result<VariantDecl> {
+  let FieldWireDecl::Child { qname } = &field.wire else {
+    return Err("child is not a typed element".into());
+  };
+  Ok(VariantDecl {
+    rust_name,
+    docs: field.docs.clone(),
+    version: field.version.clone(),
+    wire: VariantWireDecl::Child {
+      qnames: vec![qname.clone()],
+    },
+    payload: field.type_ref.clone(),
+  })
+}
+
 fn promote(ir: &mut SchemaModuleDecl, parent: usize) -> Result<()> {
   let ty = &mut ir.types[parent];
   let mut fields = ty
@@ -275,23 +341,15 @@ fn promote(ir: &mut SchemaModuleDecl, parent: usize) -> Result<()> {
   let (Some((index, f)), None) = (fields.next(), fields.next()) else {
     return Err("expected one child field".into());
   };
-  let FieldWireDecl::Child { qname } = &f.wire else {
-    return Err("child is not a typed element".into());
-  };
   if f.cardinality != Cardinality::Many {
     return Err("expected repeated child".into());
   }
   let mut choice = choice_for(ty, &f.docs);
   choice.members = vec![
-    MemberDecl::Variant(VariantDecl {
-      rust_name: f.rust_name.trim_end_matches('s').to_upper_camel_case(),
-      docs: f.docs.clone(),
-      version: f.version.clone(),
-      wire: VariantWireDecl::Child {
-        qnames: vec![qname.clone()],
-      },
-      payload: f.type_ref.clone(),
-    }),
+    MemberDecl::Variant(child_variant(
+      f,
+      f.rust_name.trim_end_matches('s').to_upper_camel_case(),
+    )?),
     MemberDecl::Variant(VariantDecl {
       rust_name: "AlternateContent".into(),
       docs: "Markup Compatibility alternate content.".into(),
@@ -312,20 +370,20 @@ fn promote(ir: &mut SchemaModuleDecl, parent: usize) -> Result<()> {
   append_choice(ir, choice)
 }
 
-fn direct_child(ty: &TypeDecl, name: &str) -> Result<usize> {
-  let mut matches = ty.members.iter().enumerate().filter_map(|(i, m)| {
+fn direct_child<'a>(members: &'a [MemberDecl], name: &str) -> Result<(usize, &'a FieldDecl)> {
+  let mut matches = members.iter().enumerate().filter_map(|(i, m)| {
     let field = element_field(m)?;
     match &field.wire {
       FieldWireDecl::Child { qname } | FieldWireDecl::TextChild { qname }
         if wire_name(qname) == name =>
       {
-        Some(i)
+        Some((i, field))
       }
       _ => None,
     }
   });
   match (matches.next(), matches.next()) {
-    (Some(idx), None) => Ok(idx),
+    (Some(child), None) => Ok(child),
     _ => Err(format!("expected one direct child {name}").into()),
   }
 }
@@ -336,8 +394,8 @@ fn place_alternates(ty: &mut TypeDecl, slots: &[AlternateContent]) -> Result<()>
   }
   for (slot, pos) in slots.iter().enumerate() {
     let index = match (pos.before.is_empty(), pos.after.is_empty()) {
-      (false, true) => direct_child(ty, &pos.before)?,
-      (true, false) => direct_child(ty, &pos.after)? + 1,
+      (false, true) => direct_child(&ty.members, &pos.before)?.0,
+      (true, false) => direct_child(&ty.members, &pos.after)?.0 + 1,
       _ => return Err("expected one alternate content position".into()),
     };
     if pos.children.is_empty() {
@@ -347,8 +405,8 @@ fn place_alternates(ty: &mut TypeDecl, slots: &[AlternateContent]) -> Result<()>
       .children
       .iter()
       .map(|name| {
-        let i = direct_child(ty, name)?;
-        Ok(element_field(&ty.members[i]).unwrap().rust_name.clone())
+        let (_, field) = direct_child(&ty.members, name)?;
+        Ok(field.rust_name.clone())
       })
       .collect::<Result<Vec<_>>>()?;
     let rust_name = if slots.len() == 1 {
@@ -460,6 +518,28 @@ mod tests {
   }
 
   #[test]
+  fn sparse_fields_must_identify_one_optional_child_after_binding() {
+    let mut ty = group();
+    let MemberDecl::Field(field) = &mut ty.members[0] else {
+      unreachable!()
+    };
+    field.rust_name = "renamed".into();
+    box_optional_child(&mut ty, "t:a").unwrap();
+    assert!(ty.support.boxed_children.contains("renamed"));
+    assert!(box_optional_child(&mut ty, "t:a").is_err());
+    assert!(box_optional_child(&mut ty, "other:b").is_err());
+    ty.members.push(child("b"));
+    assert!(box_optional_child(&mut ty, "t:b").is_err());
+    for cardinality in [Cardinality::One, Cardinality::Many] {
+      let MemberDecl::Field(field) = &mut ty.members[2] else {
+        unreachable!()
+      };
+      field.cardinality = cardinality;
+      assert!(box_optional_child(&mut ty, "t:c").is_err());
+    }
+  }
+
+  #[test]
   fn alternate_content_slots_must_be_anchored_to_a_contiguous_group() {
     let slot = |children: &[&str]| AlternateContent {
       before: "t:a".to_owned(),
@@ -485,7 +565,7 @@ mod tests {
     }
     let mut ty = group();
     ty.members.push(child("a"));
-    assert!(direct_child(&ty, "t:a").is_err());
+    assert!(direct_child(&ty.members, "t:a").is_err());
   }
 
   fn module() -> SchemaModuleDecl {
@@ -512,6 +592,28 @@ mod tests {
       types: vec![parent, choice],
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn move_child_transfers_the_existing_field_to_the_following_choice_once() {
+    let ctx = CodegenContext::new(&[]);
+    let rule = ChoiceBinding {
+      contains: "t:value".into(),
+      move_child: "t:tail".into(),
+      ..Default::default()
+    };
+    let mut ir = module();
+    assert!(edit_choice(&ctx, &mut ir, 0, &rule).is_err());
+    ir.types[0].members.reverse();
+    let conflict = ChoiceBinding {
+      positioned_child: "t:tail".into(),
+      ..rule.clone()
+    };
+    assert!(edit_choice(&ctx, &mut ir, 0, &conflict).is_err());
+    edit_choice(&ctx, &mut ir, 0, &rule).unwrap();
+    assert_eq!(ir.types[0].members.len(), 1);
+    assert!(matches_variant(&ir.types[1].members[0], "t:tail"));
+    assert!(edit_choice(&ctx, &mut ir, 0, &rule).is_err());
   }
 
   #[test]

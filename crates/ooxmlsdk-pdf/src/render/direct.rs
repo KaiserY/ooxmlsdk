@@ -3943,11 +3943,7 @@ fn write_prepared_text(
     )?;
   }
   if paints_glyphs {
-    content.set_fill_rgb(
-      f32::from(color.r) / f32::from(u8::MAX),
-      f32::from(color.g) / f32::from(u8::MAX),
-      f32::from(color.b) / f32::from(u8::MAX),
-    );
+    set_prepared_fill_rgb(content, color);
   }
   for (portion, rotation) in text.portions.iter().zip(portion_rotations) {
     let emf_text = text.item.style.emf_text.as_ref().map(|form| {
@@ -4416,6 +4412,41 @@ fn write_prepared_word_font_run_as_text(
   writer: &mut PreparedPageWriter<'_>,
 ) -> Result<()> {
   if text.item.style.explicit_symbol_character {
+    if let [glyph] = text_run.glyphs
+      && text_run.kind == PreparedTextRunKind::Ordinary
+      && text_run.emf_text.is_none()
+      && let Some(source) = text_run.semantic_text.get(glyph.text_range.clone())
+      && let Some(layers) = super::direct_font::opaque_symbol_layers(
+        &text_run.run.font_face,
+        glyph.glyph_id,
+        text_run.color,
+      )
+    {
+      // Layer glyphs have no separate Unicode identity. Keep a single
+      // searchable character for the entire stack.
+      writer.uses_actual_text = true;
+      content.save_state();
+      begin_actual_text(content, source);
+      let mut layer = glyph.clone();
+      layer.text_range = 0..1;
+      for (id, color) in layers {
+        layer.glyph_id = id;
+        set_prepared_fill_rgb(content, color);
+        write_prepared_font_run_as_text(
+          content,
+          PreparedTextRun {
+            glyphs: std::slice::from_ref(&layer),
+            semantic_text: " ",
+            color,
+            ..text_run
+          },
+          writer,
+        )?;
+      }
+      content.end_marked_content();
+      content.restore_state();
+      return Ok(());
+    }
     return write_prepared_font_run_as_text(content, text_run, writer);
   }
   // Word's Plain Text converter retains the missing glyph's full cell

@@ -1,4 +1,7 @@
 {
+  "Xmlns": [
+    "xdr:CT_TwoCellAnchor/xdr:twoCellAnchor"
+  ],
   "Types": [
     {
       "Name": "xdr:CT_Drawing/xdr:wsDr",
@@ -42,6 +45,20 @@
     },
     {
       "Name": "xdr:CT_OneCellAnchor/xdr:oneCellAnchor",
+      "Binding": {
+        "Choice": {
+          "Contains": "xdr:sp",
+          "AddChildren": [
+            {
+              "Name": "mc:CT_AlternateContent/mc:AlternateContent",
+              "QName": "mc:AlternateContent"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "Name": "xdr:CT_GroupShape/xdr:grpSp",
       "Binding": {
         "Choice": {
           "Contains": "xdr:sp",

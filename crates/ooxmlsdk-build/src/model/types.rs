@@ -31,6 +31,7 @@ pub struct SchemaType {
   pub have_mc_process_content: bool,
   pub have_mc_must_understand: bool,
   pub extra_xmlns: Vec<String>,
+  pub boxed_children: Vec<String>,
   pub text_value_type: String,
   pub api_kind: SchemaTypeApiKind,
   pub attributes: Vec<SchemaTypeAttribute>,
@@ -74,7 +75,6 @@ pub struct SchemaTypeAttribute {
   pub version: String,
   pub required: bool,
   pub validators: Vec<SchemaTypeAttributeValidator>,
-  pub bit: Option<u32>,
   pub read_aliases: Vec<String>,
   pub empty_as_none: bool,
 }

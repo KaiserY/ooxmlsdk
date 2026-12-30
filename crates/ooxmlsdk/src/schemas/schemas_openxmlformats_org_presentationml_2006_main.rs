@@ -1379,7 +1379,7 @@ pub struct ViewProperties {
 }
 /// Defines the ContentPart Class.
 #[derive(Clone, Debug, Default, PartialEq, ooxmlsdk_derive::SdkType)]
-#[sdk(qname = "p:contentPart")]
+#[sdk(extra_xmlns("p14"), qname = "p:contentPart")]
 pub struct ContentPart {
   /// bwMode
   #[sdk(attr(qname = "p14:bwMode"))]

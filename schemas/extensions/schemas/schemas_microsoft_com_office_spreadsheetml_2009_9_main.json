@@ -45,6 +45,39 @@
           "PropertyComments": "Sparkline Group Unique ID"
         }
       ]
+    },
+    {
+      "Name": "x14:CT_Slicers/x14:slicers",
+      "Mce": {
+        "Ignorable": true
+      }
+    },
+    {
+      "Name": "x14:CT_SlicerCacheDefinition/x14:slicerCacheDefinition",
+      "Mce": {
+        "Ignorable": true
+      },
+      "AddAttributes": [
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
+        }
+      ]
+    },
+    {
+      "Name": "x14:CT_Slicer/x14:slicer",
+      "AddAttributes": [
+        {
+          "QName": "xr10:uid",
+          "PropertyName": "Uid",
+          "Type": "StringValue",
+          "Version": "Office2019",
+          "PropertyComments": "Unique identifier."
+        }
+      ]
     }
   ]
 }

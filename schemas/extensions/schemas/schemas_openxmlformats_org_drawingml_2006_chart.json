@@ -237,6 +237,24 @@
           "Repeated": true
         }
       }
+    },
+    {
+      "Name": "c:CT_DoughnutChart/c:doughnutChart",
+      "Children": [
+        {
+          "Name": "c:CT_HoleSize/c:holeSize",
+          "Optional": true
+        }
+      ]
+    },
+    {
+      "Name": "c:CT_HoleSize/c:holeSize",
+      "Attributes": [
+        {
+          "QName": ":val",
+          "Required": false
+        }
+      ]
     }
   ]
 }

@@ -161,7 +161,7 @@ fn push_worksheet_diagram_background(
     dgm::BackgroundChoice::SolidFill(fill) => fill
       .solid_fill_choice
       .as_ref()
-      .and_then(Color::from_solid_fill_choice)
+      .map(Color::from)
       .and_then(|color| xlsx_drawing_color(color, import))
       .map(common::Fill::Solid),
     dgm::BackgroundChoice::GradientFill(fill) => {
@@ -704,7 +704,7 @@ fn worksheet_diagram_stroke(
     let Some(a::OutlineChoice::SolidFill(fill)) = outline.as_ref()?.outline_choice1.as_ref() else {
       return None;
     };
-    let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+    let color = Color::from(fill.solid_fill_choice.as_ref()?);
     xlsx_drawing_text_color(color, import)
   })?;
   let width_pt = xlsx_outline_width_pt(outline.as_ref()).unwrap_or(0.5);
@@ -756,7 +756,7 @@ fn worksheet_diagram_label<'a>(
   if let Some(color) = shape.text_fill.or_else(|| {
     font
       .and_then(|font| font.font_reference_choice.as_ref())
-      .and_then(Color::from_font_reference_choice)
+      .map(Color::from)
       .and_then(|color| xlsx_drawing_text_color(color, import))
   }) {
     style.color = color;

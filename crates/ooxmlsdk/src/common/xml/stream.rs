@@ -4,8 +4,8 @@
 use std::io::BufRead;
 
 use super::{
-  SdkError,
-  scanner::{Kind, Markup, Token, mismatch},
+  SdkError, escape,
+  scanner::{Kind, Markup, Token, mismatch, plain_text_range},
   unexpected_eof,
 };
 
@@ -13,6 +13,7 @@ use super::{
 // without specializing any of the generated schema parsers.
 pub(super) trait Stream {
   fn next(&mut self) -> Result<Token<'_>, SdkError>;
+  fn plain_text_child(&mut self, open: &str, close: &str) -> Result<Option<String>, SdkError>;
 }
 
 pub(super) struct Buffered<R> {
@@ -65,6 +66,17 @@ impl<R: BufRead> Buffered<R> {
 }
 
 impl<R: BufRead> Stream for Buffered<R> {
+  fn plain_text_child(&mut self, open: &str, close: &str) -> Result<Option<String>, SdkError> {
+    let chunk = self.reader.fill_buf()?;
+    let Some(range) = plain_text_range(chunk, open, close) else {
+      return Ok(None);
+    };
+    let consumed = range.end + close.len();
+    let value = escape::text(std::str::from_utf8(&chunk[range])?)?.into_owned();
+    self.reader.consume(consumed);
+    Ok(Some(value))
+  }
+
   fn next(&mut self) -> Result<Token<'_>, SdkError> {
     self.buffer.clear();
     let first = std::mem::take(&mut self.first);

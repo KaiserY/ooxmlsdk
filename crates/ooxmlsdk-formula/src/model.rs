@@ -4821,11 +4821,11 @@ mod tests {
           cell: vec![x::Cell {
             cell_reference: Some("A1".to_string()),
             data_type: Some(x::CellValues::Number),
-            cell_formula: Some(x::CellFormula {
+            cell_formula: Some(Box::new(x::CellFormula {
               xml_content: Some("1+1".to_string()),
               calculate_cell: Some(ooxmlsdk::simple_type::BooleanValue::True),
               ..x::CellFormula::default()
-            }),
+            })),
             cell_value: Some(x::CellValue(x::XstringType {
               xml_content: Some("2".to_string()),
               ..x::XstringType::default()
@@ -5425,22 +5425,22 @@ mod tests {
             cell: vec![
               x::Cell {
                 cell_reference: Some("A1".to_string()),
-                cell_formula: Some(x::CellFormula {
+                cell_formula: Some(Box::new(x::CellFormula {
                   formula_type: Some(x::CellFormulaValues::Shared),
                   shared_index: Some(7),
                   reference: Some("A1:A2".to_string()),
                   xml_content: Some("B1".to_string()),
                   ..x::CellFormula::default()
-                }),
+                })),
                 ..x::Cell::default()
               },
               x::Cell {
                 cell_reference: Some("A2".to_string()),
-                cell_formula: Some(x::CellFormula {
+                cell_formula: Some(Box::new(x::CellFormula {
                   formula_type: Some(x::CellFormulaValues::Shared),
                   shared_index: Some(7),
                   ..x::CellFormula::default()
-                }),
+                })),
                 ..x::Cell::default()
               },
             ],
@@ -5451,13 +5451,13 @@ mod tests {
             cell: vec![
               x::Cell {
                 cell_reference: Some("A3".to_string()),
-                cell_formula: Some(x::CellFormula {
+                cell_formula: Some(Box::new(x::CellFormula {
                   formula_type: Some(x::CellFormulaValues::Shared),
                   shared_index: Some(8),
                   reference: Some("A3:A5".to_string()),
                   xml_content: Some("A2".to_string()),
                   ..x::CellFormula::default()
-                }),
+                })),
                 ..x::Cell::default()
               },
               x::Cell {
@@ -5471,11 +5471,11 @@ mod tests {
               },
               x::Cell {
                 cell_reference: Some("A5".to_string()),
-                cell_formula: Some(x::CellFormula {
+                cell_formula: Some(Box::new(x::CellFormula {
                   formula_type: Some(x::CellFormulaValues::Shared),
                   shared_index: Some(8),
                   ..x::CellFormula::default()
-                }),
+                })),
                 ..x::Cell::default()
               },
             ],
@@ -5557,18 +5557,18 @@ mod tests {
           cell: vec![
             x::Cell {
               cell_reference: Some("A1".to_string()),
-              cell_formula: Some(x::CellFormula {
+              cell_formula: Some(Box::new(x::CellFormula {
                 formula_type: Some(x::CellFormulaValues::Array),
                 reference: Some("A1:B2".to_string()),
                 always_calculate_array: Some(ooxmlsdk::simple_type::BooleanValue::True),
                 xml_content: Some("SUM(C1:C2)".to_string()),
                 ..x::CellFormula::default()
-              }),
+              })),
               ..x::Cell::default()
             },
             x::Cell {
               cell_reference: Some("D1".to_string()),
-              cell_formula: Some(x::CellFormula {
+              cell_formula: Some(Box::new(x::CellFormula {
                 formula_type: Some(x::CellFormulaValues::DataTable),
                 reference: Some("D1:E3".to_string()),
                 data_table2_d: Some(ooxmlsdk::simple_type::BooleanValue::True),
@@ -5577,7 +5577,7 @@ mod tests {
                 r1: Some("B1".to_string()),
                 r2: Some("B2".to_string()),
                 ..x::CellFormula::default()
-              }),
+              })),
               ..x::Cell::default()
             },
           ],
@@ -6227,10 +6227,10 @@ mod tests {
           row_index: Some(1),
           cell: vec![x::Cell {
             cell_reference: Some("A1".to_string()),
-            cell_formula: Some(x::CellFormula {
+            cell_formula: Some(Box::new(x::CellFormula {
               xml_content: Some("NOW()+B1".to_string()),
               ..x::CellFormula::default()
-            }),
+            })),
             cell_value: Some(x::CellValue(x::XstringType {
               xml_content: Some("1".to_string()),
               ..x::XstringType::default()

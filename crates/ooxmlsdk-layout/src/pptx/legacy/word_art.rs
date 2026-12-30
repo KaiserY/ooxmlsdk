@@ -63,10 +63,11 @@ pub(super) fn import(
       }
       FillKind::Gradient(value) => Some(a::RunPropertiesChoice::GradientFill(value)),
       FillKind::Solid(Some(super::Color::RgbHex(rgb))) => {
+        let color = rgb.value?;
         Some(a::RunPropertiesChoice::SolidFill(Box::new(a::SolidFill {
           solid_fill_choice: Some(a::SolidFillChoice::RgbColorModelHex(Box::new(
             a::RgbColorModelHex {
-              val: rgb.value,
+              val: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
               ..Default::default()
             },
           ))),

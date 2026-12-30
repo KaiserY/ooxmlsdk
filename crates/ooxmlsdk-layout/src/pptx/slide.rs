@@ -33,7 +33,6 @@ use crate::render::math::text_math_text;
 use crate::units;
 
 use super::activex::ActiveXControlState;
-use super::drawingml::color::{Color, RgbHexColor};
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::line::{LineFill, LineProperties};
 use super::drawingml::shape::{LegacyGeometry, LegacyVmlFillImage, Shape, ShapeMapEntry};
@@ -41,6 +40,7 @@ use super::drawingml::text_body::{TextBody, TextParagraph, TextRun, TextRunKind}
 use super::drawingml::text_list_style::TextListStyle;
 use super::drawingml::theme::{ThemeColorScheme, ThemeFontScheme, ThemeFormatScheme};
 use super::import::PowerPointImport;
+use crate::common::drawingml_color::Color;
 // a 28000 x 21000 mm100 master page when exporting a presentation with no page
 // property value. Kept here until the full sd import defaults are ported.
 const LO_DEFAULT_SLIDE_WIDTH_MM100: f32 = 28_000.0;
@@ -1991,14 +1991,12 @@ fn find_vml_frame<'a>(
 }
 
 fn vml_preview_color(value: Option<&str>, fallback: (u8, u8, u8)) -> Color {
-  let color = value
-    .and_then(crate::docx::parse_vml_color)
-    .map(|color| (color.r, color.g, color.b))
-    .unwrap_or(fallback);
-  Color::RgbHex(RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.0, color.1, color.2),
-    transformations: Vec::new(),
-  })
+  let (r, g, b) = fallback;
+  Color::from(
+    value
+      .and_then(crate::docx::parse_vml_color)
+      .unwrap_or(crate::model::RgbColor { r, g, b }),
+  )
 }
 
 #[derive(Default)]

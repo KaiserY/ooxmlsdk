@@ -204,6 +204,19 @@ impl Markup {
   }
 }
 
+// Match a complete text-only child without changing the open-element stack.
+// An attribute, another token or a buffer boundary leaves it for next().
+#[inline]
+pub(super) fn plain_text_range(
+  bytes: &[u8],
+  open: &str,
+  close: &str,
+) -> Option<std::ops::Range<usize>> {
+  let body = bytes.strip_prefix(open.as_bytes())?;
+  let len = memchr::memchr(b'<', body)?;
+  (len != 0 && body[len..].starts_with(close.as_bytes())).then_some(open.len()..open.len() + len)
+}
+
 pub(super) struct Scanner<'a> {
   rest: &'a str,
   open: Vec<&'a str>,
@@ -219,6 +232,14 @@ impl<'a> Scanner<'a> {
 
   pub(super) fn remaining(&self) -> usize {
     self.rest.len()
+  }
+
+  #[inline]
+  pub(super) fn plain_text_child(&mut self, open: &str, close: &str) -> Option<&'a str> {
+    let range = plain_text_range(self.rest.as_bytes(), open, close)?;
+    let (element, rest) = self.rest.split_at(range.end + close.len());
+    self.rest = rest;
+    Some(&element[range])
   }
 
   #[inline]

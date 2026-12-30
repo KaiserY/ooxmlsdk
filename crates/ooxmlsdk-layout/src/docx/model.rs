@@ -327,7 +327,7 @@ pub(crate) enum ParagraphFieldEvent {
   FormTextDefault(String),
   /// A closing marker whose begin is in an earlier paragraph. Keep its
   /// character properties for a reconstructed block-spanning form result.
-  FieldEndProperties(Box<w::RunProperties>),
+  FieldEndProperties(Arc<[w::RunProperties]>),
   Instruction(String),
   Separate {
     /// Resolved character context for a reconstructed ordinary empty TOC.

@@ -3,7 +3,28 @@ use super::*;
 // Known declarations are emitted verbatim. Only dynamic bindings need
 // escaping or multiple writes at runtime.
 pub(crate) fn declaration(prefix: &str, uri: &str) -> LitByteStr {
-  let mut attr = String::from(" xmlns");
+  let mut attr = String::new();
+  push_declaration(&mut attr, prefix, uri);
+  LitByteStr::new(attr.as_bytes(), Span::call_site())
+}
+
+pub(crate) fn extra_declarations(prefixes: &[impl AsRef<str>]) -> syn::Result<String> {
+  let mut attrs = String::new();
+  for prefix in prefixes {
+    let prefix = prefix.as_ref();
+    let Some(ns) = namespaces::by_prefix(prefix) else {
+      return Err(syn::Error::new(
+        Span::call_site(),
+        format!("unknown extra_xmlns prefix {prefix}"),
+      ));
+    };
+    push_declaration(&mut attrs, prefix, ns.uri);
+  }
+  Ok(attrs)
+}
+
+fn push_declaration(attr: &mut String, prefix: &str, uri: &str) {
+  attr.push_str(" xmlns");
   if !prefix.is_empty() {
     attr.push(':');
     attr.push_str(prefix);
@@ -21,7 +42,6 @@ pub(crate) fn declaration(prefix: &str, uri: &str) -> LitByteStr {
     }
   }
   attr.push('"');
-  LitByteStr::new(attr.as_bytes(), Span::call_site())
 }
 
 pub(crate) fn expand_sdk_xml_namespace(

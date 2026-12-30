@@ -142,7 +142,7 @@
     "ClassName": "DiagramChooseElse"
   },
   {
-    "Name": "dgm:CT_DiagramDefinitionExtension/dgm:ext",
+    "Name": "dgm:CT_DiagramDefinitionExtension/a:ext",
     "ClassName": "DiagramDefinitionExtension"
   },
   {

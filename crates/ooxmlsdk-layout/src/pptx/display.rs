@@ -73,9 +73,6 @@ use super::chart::{
   ChartTitleRichStyle, ClusteredColumnStyle, RadialChartStyle, lower_chart_area,
   lower_clustered_column_chart, lower_radial_chart_with_overlays,
 };
-use super::drawingml::color::{
-  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbPercentColor, SchemeColor,
-};
 use super::drawingml::fill::{FillKind, FillProperties};
 use super::drawingml::line::{LineFill, LineProperties, ToOutline};
 use super::drawingml::shape::{
@@ -108,6 +105,10 @@ use super::slide::{BackgroundKind, ChartResource, ImageResource, SlidePersist};
 use super::{
   PptxBulletParagraphSummary, PptxDrawShapeSummary, PptxLayoutSummary,
   PptxSmartArtTextShapeSummary, PptxTextShapeSummary,
+};
+use crate::common::drawingml_color::{
+  Color, ColorTransformation, ColorTransformationKind, ResolvedColor, RgbHexColor, RgbPercentColor,
+  SchemeColor,
 };
 
 const DEFAULT_TEXT_FONT_SIZE_PT: f32 = 18.0;
@@ -908,7 +909,7 @@ fn bitmap_texture(
   slide: &SlidePersist,
   bitmap: &super::drawingml::fill::BitmapFill,
   tile: &a::Tile,
-  placeholder: Option<&super::drawingml::color::Color>,
+  placeholder: Option<&Color>,
   bounds: common::Rect,
 ) -> Option<common::TextureFill> {
   let resource = bitmap.image(&slide.image_resources)?;
@@ -4079,10 +4080,10 @@ fn display_color_for_chart_series(
       let mapped = shared_chart::scheme_color_token(color_map, token)?;
       color_scheme
         .and_then(|color_scheme| {
-          let color = color_scheme.get_color(mapped)?.clone();
+          let color = color_scheme.get_color(mapped)?;
           let mut scheme_resolver = |nested| {
             let mapped = shared_chart::scheme_color_token(color_map, nested)?;
-            color_scheme.get_color(mapped).cloned()
+            color_scheme.get_color(mapped)
           };
           let resolved = color.resolve_rgb(&mut scheme_resolver, None)?;
           Some(RgbColor {
@@ -4212,10 +4213,7 @@ fn display_paint_for_chart(
   chart_resource: &ChartResource,
   fill: &a::SolidFill,
 ) -> Option<DisplayPaint> {
-  let color = fill
-    .solid_fill_choice
-    .as_ref()
-    .and_then(Color::from_solid_fill_choice)?;
+  let color = fill.solid_fill_choice.as_ref().map(Color::from)?;
   display_paint_for_chart_color(import, slide, chart_resource, &color)
 }
 
@@ -4257,16 +4255,12 @@ fn display_paint_for_chart_color_with_placeholder_policy(
   let color_map = chart_resource.chart_space.color_map_override.as_deref();
   let mut scheme_resolver = |token| {
     let mapped = shared_chart::scheme_color_token(color_map, token)?;
-    color_scheme.get_color(mapped).cloned()
+    color_scheme.get_color(mapped)
   };
   let color = if preserve_saturation_overflow {
-    color
-      .clone()
-      .resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)?
+    color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)?
   } else {
-    color
-      .clone()
-      .resolve_rgb(&mut scheme_resolver, placeholder_color)?
+    color.resolve_rgb(&mut scheme_resolver, placeholder_color)?
   };
   Some(color.into())
 }
@@ -4561,7 +4555,7 @@ fn pptx_chart_gradient_fill_with_placeholder(
     .gradient_stop
     .iter()
     .filter_map(|stop| {
-      let color = Color::from_gradient_stop_choice(stop.gradient_stop_choice.as_ref()?)?;
+      let color = Color::from(stop.gradient_stop_choice.as_ref()?);
       let paint = display_paint_for_chart_color_with_placeholder_policy(
         import,
         slide,
@@ -4639,7 +4633,7 @@ fn pptx_chart_pattern_fill_with_placeholder(
     .foreground_color
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
-    .and_then(Color::from_foreground_color_choice)
+    .map(Color::from)
     .and_then(|color| {
       display_paint_for_chart_color_with_placeholder_policy(
         import,
@@ -4661,7 +4655,7 @@ fn pptx_chart_pattern_fill_with_placeholder(
     .background_color
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
-    .and_then(Color::from_background_color_choice)
+    .map(Color::from)
     .and_then(|color| {
       display_paint_for_chart_color_with_placeholder_policy(
         import,
@@ -4934,10 +4928,10 @@ fn pptx_chartex_theme(
   };
   let resolve = |token: a::SchemeColorValues| {
     let mapped = shared_chart::scheme_color_token(None, token)?;
-    let color = theme.color_scheme.get_color(mapped)?.clone();
+    let color = theme.color_scheme.get_color(mapped)?;
     let mut resolver = |nested| {
       let mapped = shared_chart::scheme_color_token(None, nested)?;
-      theme.color_scheme.get_color(mapped).cloned()
+      theme.color_scheme.get_color(mapped)
     };
     let color = color.resolve_rgb(&mut resolver, None)?;
     Some(RgbColor {
@@ -5437,9 +5431,7 @@ fn lower_diagram_contents(
         palette_effect_color
           .or_else(|| has_palette_fill.then_some((diagram_shape.fill, diagram_shape.fill_opacity)))
           .map(|(color, opacity)| diagram_rgb_color(pdf_rgb_color(color), opacity))
-          .or_else(|| {
-            Color::from_effect_reference_choice(reference?.effect_reference_choice.as_ref()?)
-          })
+          .or_else(|| reference?.effect_reference_choice.as_ref().map(Color::from))
       } else {
         None
       };
@@ -5692,7 +5684,10 @@ fn lower_diagram_drawing_shape(
     .or(palette_fill)
     .map(|paint| diagram_rgb_color(paint.color, paint.opacity))
     .or_else(|| {
-      Color::from_effect_reference_choice(effect_reference?.effect_reference_choice.as_ref()?)
+      effect_reference?
+        .effect_reference_choice
+        .as_ref()
+        .map(Color::from)
     });
   let rotation = diagram_drawing_shape_rotation(properties);
   let authored_roll = rotation as f32 / 60_000.0;
@@ -5753,7 +5748,7 @@ fn lower_diagram_drawing_shape(
         .or_else(|| format.get_fill_style(quick_style?.fill_reference.index))?;
       let placeholder = palette_fill
         .map(|paint| diagram_rgb_color(paint.color, paint.opacity))
-        .or_else(|| Color::from_fill_reference_choice(reference.fill_reference_choice.as_ref()?));
+        .or_else(|| reference.fill_reference_choice.as_ref().map(Color::from));
       diagram_format_matrix_fill(
         context.import,
         context.slide,
@@ -5771,9 +5766,8 @@ fn lower_diagram_drawing_shape(
   let direct_outline = properties.outline.as_deref();
   let stroke =
     common::drawingml_stroke::merge_outlines(themed_outline, direct_outline).and_then(|outline| {
-      let placeholder = line_reference.and_then(|reference| {
-        Color::from_line_reference_choice(reference.line_reference_choice.as_ref()?)
-      });
+      let placeholder = line_reference
+        .and_then(|reference| reference.line_reference_choice.as_ref().map(Color::from));
       let paint = if direct_outline.is_none_or(|outline| outline.outline_choice1.is_none())
         && let Some(paint) = palette_paint(shared_diagram::DiagramPaintChannel::Line)
       {
@@ -6577,10 +6571,7 @@ fn diagram_quick_style_fill(
   let placeholder = if has_palette_fill {
     Some(diagram_rgb_color(color, opacity))
   } else {
-    reference
-      .fill_reference_choice
-      .as_ref()
-      .and_then(Color::from_fill_reference_choice)
+    reference.fill_reference_choice.as_ref().map(Color::from)
   };
   diagram_format_matrix_fill(
     context.import,
@@ -6640,7 +6631,7 @@ fn diagram_solid_fill(
   slide: &SlidePersist,
   fill: &a::SolidFill,
 ) -> Option<common::Fill<'static>> {
-  let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+  let color = Color::from(fill.solid_fill_choice.as_ref()?);
   let paint = display_paint_for_slide(import, slide, &color, None)?;
   Some(common::Fill::Solid(common_rgb(paint.color, paint.opacity)))
 }
@@ -6743,10 +6734,7 @@ fn bounded_gradient_fill(
     .gradient_stop
     .iter()
     .filter_map(|stop| {
-      let color = stop
-        .gradient_stop_choice
-        .as_ref()
-        .and_then(Color::from_gradient_stop_choice)?;
+      let color = stop.gradient_stop_choice.as_ref().map(Color::from)?;
       let paint = paint_for(&color)?;
       Some(common::GradientStop {
         position: stop.position.as_ratio() as f32,
@@ -6899,7 +6887,7 @@ fn diagram_outline_stroke(
     (a::OutlineChoice::NoFill(_), _) => return None,
     (_, DiagramLinePaint::Palette(color)) => (color, None, None),
     (a::OutlineChoice::SolidFill(fill), DiagramLinePaint::Outline(placeholder)) => {
-      let color = Color::from_solid_fill_choice(fill.solid_fill_choice.as_ref()?)?;
+      let color = Color::from(fill.solid_fill_choice.as_ref()?);
       let paint = display_paint_for_slide(import, slide, &color, placeholder)?;
       (common_rgb(paint.color, paint.opacity), None, None)
     }
@@ -7131,7 +7119,7 @@ fn diagram_shape_stroke(
   } else {
     reference
       .and_then(|r| r.line_reference_choice.as_ref())
-      .and_then(Color::from_line_reference_choice)
+      .map(Color::from)
   };
   let paint = match (direct, shape.line_fill) {
     (None, Some(color)) => {
@@ -8028,12 +8016,8 @@ fn diagram_font_style_reference(
 ) -> FontStyleReference {
   FontStyleReference {
     index: reference.index,
-    placeholder_color: text_fill.or_else(|| {
-      reference
-        .font_reference_choice
-        .as_ref()
-        .and_then(Color::from_font_reference_choice)
-    }),
+    placeholder_color: text_fill
+      .or_else(|| reference.font_reference_choice.as_ref().map(Color::from)),
   }
 }
 
@@ -8072,7 +8056,7 @@ fn diagram_drawing_font(
         font
           .font_reference_choice
           .as_ref()
-          .and_then(Color::from_font_reference_choice)
+          .map(Color::from)
           .unwrap_or_else(|| diagram_rgb_color(pdf_rgb_color(TextStyle::default().color), 1.0)),
       )
     });
@@ -8095,8 +8079,8 @@ fn layout_rgb_color(color: RgbColor) -> LayoutRgbColor {
 }
 
 fn diagram_rgb_color(color: RgbColor, opacity: f32) -> Color {
-  Color::RgbHex(super::drawingml::color::RgbHexColor {
-    value: format!("{:02X}{:02X}{:02X}", color.r, color.g, color.b),
+  Color::RgbHex(RgbHexColor {
+    value: Some(color),
     transformations: (opacity < 1.0)
       .then_some(ColorTransformation {
         kind: ColorTransformationKind::Alpha,
@@ -8803,10 +8787,7 @@ fn lower_table(
     let (source, placeholder) = match effect {
       a::TableBackgroundChoice2::EffectReference(reference) => (
         theme_effect_style(context, reference.index).and_then(effect_style_source),
-        reference
-          .effect_reference_choice
-          .as_ref()
-          .and_then(Color::from_effect_reference_choice),
+        reference.effect_reference_choice.as_ref().map(Color::from),
       ),
       a::TableBackgroundChoice2::EffectPropertiesType(effect) => (
         effect
@@ -10642,7 +10623,7 @@ fn shape_fill_is_opaque(
           stop
             .gradient_stop_choice
             .as_ref()
-            .and_then(Color::from_gradient_stop_choice)
+            .map(Color::from)
             .is_some_and(|color| opaque(&color))
         })
     }),
@@ -10999,31 +10980,14 @@ fn render_shape_effect_raster(
     items.insert(content_start, image);
     return true;
   }
-  let extrusion_color = context
-    .shape3d
-    .and_then(|shape| shape.extrusion_color.as_deref())
-    .and_then(|color| color.extrusion_color_choice.as_ref())
-    .and_then(Color::from_extrusion_color_choice)
-    .and_then(|color| resolver.as_ref()?.resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  let contour_color = context
-    .shape3d
-    .and_then(|shape| shape.contour_color.as_deref())
-    .and_then(|color| color.contour_color_choice.as_ref())
-    .and_then(Color::from_contour_color_choice)
-    .and_then(|color| resolver.as_ref()?.resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
   let (extrusion_color, contour_color) = match context.resources {
     ShapeEffectResources::Page {
       extrusion, contour, ..
     } => (extrusion, contour),
-    ShapeEffectResources::Slide { .. } => (extrusion_color, contour_color),
+    ShapeEffectResources::Slide { .. } => resolver
+      .as_ref()
+      .map(|resolver| resolver.shape_colors(context.shape3d))
+      .unwrap_or_default(),
   };
   let cache_key = cache.and_then(|_| {
     shape_effect_cache::LeafEffectKey::new(
@@ -13717,10 +13681,7 @@ fn shape_gradient_paths(
     .gradient_stop
     .iter()
     .filter_map(|stop| {
-      let color = stop
-        .gradient_stop_choice
-        .as_ref()
-        .and_then(Color::from_gradient_stop_choice)?;
+      let color = stop.gradient_stop_choice.as_ref().map(Color::from)?;
       let paint = display_paint_for_gradient_stop(
         import,
         Some(slide),
@@ -14578,9 +14539,8 @@ struct PptxImageEffectColorResolver<'a> {
   placeholder_color: Option<&'a Color>,
 }
 
-impl PptxImageEffectColorResolver<'_> {
-  fn resolve(&self, color: Option<Color>) -> Option<ResolvedEffectColor> {
-    let color = color?;
+impl ImageEffectColorResolver for PptxImageEffectColorResolver<'_> {
+  fn resolve(&self, color: Color) -> Option<ResolvedEffectColor> {
     let paint = match (self.slide, self.chart_resource) {
       (Some(slide), Some(chart_resource)) => display_paint_for_chart_color_with_placeholder_policy(
         self.import,
@@ -14602,9 +14562,7 @@ impl PptxImageEffectColorResolver<'_> {
       alpha: (paint.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
     })
   }
-}
 
-impl ImageEffectColorResolver for PptxImageEffectColorResolver<'_> {
   fn blip_fixed_alpha(&self, effect: &a::AlphaModulationFixed) -> ImageEffect {
     let ratio = effect
       .amount
@@ -14614,66 +14572,6 @@ impl ImageEffectColorResolver for PptxImageEffectColorResolver<'_> {
     // The downward FLOAT conversion distinguishes the 10%, 50% and 70% ties.
     let opacity = f64::from(units::gdiplus_round_down_f32(ratio)) * 255.0;
     ImageEffect::PowerPointBlipAlphaModulate((ratio < 1.0).then_some(opacity.round() as u8))
-  }
-
-  fn alpha_inverse(&self, choice: &a::AlphaInverseChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_alpha_inverse_choice(choice))
-  }
-
-  fn color_from(&self, choice: &a::ColorFromChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_from_choice(choice))
-  }
-
-  fn color_to(&self, choice: &a::ColorToChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_to_choice(choice))
-  }
-
-  fn color_replacement(&self, choice: &a::ColorReplacementChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_color_replacement_choice(choice))
-  }
-
-  fn duotone(&self, choice: &a::DuotoneChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_duotone_choice(choice))
-  }
-
-  fn solid_fill(&self, choice: &a::SolidFillChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_solid_fill_choice(choice))
-  }
-
-  fn gradient_stop(&self, choice: &a::GradientStopChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_gradient_stop_choice(choice))
-  }
-
-  fn foreground(&self, choice: &a::ForegroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_foreground_color_choice(choice))
-  }
-
-  fn background(&self, choice: &a::BackgroundColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_background_color_choice(choice))
-  }
-
-  fn glow(&self, choice: &a::GlowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_glow_choice(choice))
-  }
-
-  fn inner_shadow(&self, choice: &a::InnerShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_inner_shadow_choice(choice))
-  }
-
-  fn outer_shadow(&self, choice: &a::OuterShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_outer_shadow_choice(choice))
-  }
-
-  fn preset_shadow(&self, choice: &a::PresetShadowChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_preset_shadow_choice(choice))
-  }
-
-  fn extrusion_color(&self, choice: &a::ExtrusionColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_extrusion_color_choice(choice))
-  }
-
-  fn contour_color(&self, choice: &a::ContourColorChoice) -> Option<ResolvedEffectColor> {
-    self.resolve(Color::from_contour_color_choice(choice))
   }
 
   fn blip_fill(
@@ -17290,43 +17188,9 @@ fn drawingml_text_static3d(
     chart_resource: None,
     placeholder_color: None,
   };
-  Some(resolved_text_camera_style(scene, shape, |color| {
-    resolver.resolve(color)
-  }))
-}
-
-pub(crate) fn resolved_text_camera_style(
-  scene: &a::Scene3DType,
-  shape: &a::Shape3DType,
-  resolve: impl Fn(Option<Color>) -> Option<ResolvedEffectColor>,
-) -> common::drawingml_3d::Static3dStyle {
-  let extrusion_color = shape
-    .extrusion_color
-    .as_deref()
-    .and_then(|color| color.extrusion_color_choice.as_ref())
-    .and_then(Color::from_extrusion_color_choice)
-    .and_then(|color| resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  let contour_color = shape
-    .contour_color
-    .as_deref()
-    .and_then(|color| color.contour_color_choice.as_ref())
-    .and_then(Color::from_contour_color_choice)
-    .and_then(|color| resolve(Some(color)))
-    .map(|color| common::drawingml_3d::Static3dColor {
-      color: color.color,
-      alpha: color.alpha,
-    });
-  common::drawingml_3d::Static3dStyle {
-    scene: Box::new(scene.clone()),
-    shape: Box::new(shape.clone()),
-    extrusion_color,
-    contour_color,
-    wordprocessing_effect_plane_z_pt: None,
-  }
+  Some(common::drawingml_3d::Static3dStyle::from_drawingml(
+    scene, shape, &resolver,
+  ))
 }
 
 fn effective_text_static3d(scene: &a::Scene3DType, shape: &a::Shape3DType) -> bool {
@@ -17706,12 +17570,7 @@ fn diagram_fill_properties(properties: &dsp::ShapeProperties) -> Option<FillProp
       placeholder_color: None,
     },
     dsp::ShapePropertiesChoice2::SolidFill(fill) => FillProperties {
-      kind: FillKind::Solid(
-        fill
-          .solid_fill_choice
-          .as_ref()
-          .and_then(Color::from_solid_fill_choice),
-      ),
+      kind: FillKind::Solid(fill.solid_fill_choice.as_ref().map(Color::from)),
       placeholder_color: None,
     },
     dsp::ShapePropertiesChoice2::GradientFill(fill) => FillProperties {
@@ -23576,7 +23435,7 @@ fn bullet_color(color: &a::BulletColor) -> BulletColorOverride {
   color
     .bullet_color_choice
     .as_ref()
-    .and_then(Color::from_bullet_color_choice)
+    .map(Color::from)
     .map(BulletColorOverride::Color)
     .unwrap_or(BulletColorOverride::Unspecified)
 }
@@ -24571,12 +24430,13 @@ fn display_text_paint(
   color: &Color,
 ) -> Option<DisplayPaint> {
   color
-    .resolve_text_rgb(&mut |token| match slide {
-      Some(slide) => import
-        .get_scheme_color_record_for_slide(slide, token)
-        .cloned(),
-      None => import.get_scheme_color_record(token).cloned(),
-    })
+    .resolve_rgb(
+      &mut |token| match slide {
+        Some(slide) => import.get_scheme_color_record_for_slide(slide, token),
+        None => import.get_scheme_color_record(token),
+      },
+      None,
+    )
     .map(DisplayPaint::from)
 }
 
@@ -24589,7 +24449,7 @@ fn apply_solid_text_fill(
   if let Some(paint) = fill
     .solid_fill_choice
     .as_ref()
-    .and_then(Color::from_solid_fill_choice)
+    .map(Color::from)
     .and_then(|color| display_text_paint(import, slide, &color))
   {
     style.color = paint.color;
@@ -24932,7 +24792,7 @@ fn apply_text_highlight(
   if let Some(color) = highlight
     .highlight_choice
     .as_ref()
-    .and_then(Color::from_highlight_choice)
+    .map(Color::from)
     .and_then(|color| display_text_paint(import, slide, &color))
   {
     style.highlight = Some(color.color);
@@ -24987,7 +24847,7 @@ fn apply_underline_fill(
       let Some(paint) = fill
         .solid_fill_choice
         .as_ref()
-        .and_then(Color::from_solid_fill_choice)
+        .map(Color::from)
         .and_then(|color| display_text_paint(import, slide, &color))
       else {
         return;
@@ -25156,7 +25016,7 @@ fn pattern_fill_for_optional_slide(
     .foreground_color
     .as_ref()
     .and_then(|color| color.foreground_color_choice.as_ref())
-    .and_then(Color::from_foreground_color_choice)
+    .map(Color::from)
     .and_then(|color| display_paint_for_optional_slide(import, slide, &color, placeholder_color))
     .map(|paint| common_rgb(paint.color, paint.opacity))
     .unwrap_or(common::Color {
@@ -25169,7 +25029,7 @@ fn pattern_fill_for_optional_slide(
     .background_color
     .as_ref()
     .and_then(|color| color.background_color_choice.as_ref())
-    .and_then(Color::from_background_color_choice)
+    .map(Color::from)
     .and_then(|color| display_paint_for_optional_slide(import, slide, &color, placeholder_color))
     .map(|paint| common_rgb(paint.color, paint.opacity))
     .unwrap_or(common::Color {
@@ -25243,7 +25103,7 @@ fn line_stroke(
         .as_ref()
         .and_then(|list| list.gradient_stop.first())
         .and_then(|stop| stop.gradient_stop_choice.as_ref())
-        .and_then(Color::from_gradient_stop_choice)
+        .map(Color::from)
         .and_then(|color| {
           display_paint_for_optional_slide(import, slide, &color, line.placeholder_color.as_ref())
         })?;
@@ -25322,10 +25182,8 @@ fn display_paint_for_optional_slide_with_transform_precision(
   // colors. Stroke operands and gradient endpoints expose saturation above
   // 100% until the channels are clipped at the sRGB conversion.
   let mut scheme_resolver = |token| match slide {
-    Some(slide) => import
-      .get_scheme_color_record_for_slide(slide, token)
-      .cloned(),
-    None => import.get_scheme_color_record(token).cloned(),
+    Some(slide) => import.get_scheme_color_record_for_slide(slide, token),
+    None => import.get_scheme_color_record(token),
   };
   let color =
     color.resolve_rgb_preserving_transform_precision(&mut scheme_resolver, placeholder_color)?;

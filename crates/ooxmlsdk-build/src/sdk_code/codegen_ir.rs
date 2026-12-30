@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use heck::ToUpperCamelCase;
 
@@ -55,6 +55,36 @@ pub struct TypeDecl {
   pub members: Vec<MemberDecl>,
 }
 
+impl TypeDecl {
+  pub fn fields(&self) -> impl Iterator<Item = &FieldDecl> {
+    self.members.iter().filter_map(|member| match member {
+      MemberDecl::Field(field) => Some(field),
+      MemberDecl::Variant(_) => None,
+    })
+  }
+
+  pub fn attributes(&self) -> impl Iterator<Item = &FieldDecl> {
+    self
+      .fields()
+      .filter(|field| matches!(field.wire, FieldWireDecl::Attribute { .. }))
+  }
+
+  pub fn is_text_wrapper(&self) -> bool {
+    self.kind == TypeKind::ElementStruct
+      && self.element_kind == Some(ElementKind::Derived)
+      && self.members.is_empty()
+      && self.content_model.is_none()
+      && self.xml_content.is_some()
+  }
+
+  pub fn wraps_text_base(&self, base: &Self) -> bool {
+    self.is_text_wrapper()
+      && base.kind == TypeKind::ElementStruct
+      && base.element_kind == Some(ElementKind::LeafText)
+      && self.support == base.support
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TypeKind {
   #[default]
@@ -101,6 +131,7 @@ pub struct SystemSupportDecl {
   pub have_mc_process_content: bool,
   pub have_mc_must_understand: bool,
   pub extra_xmlns: Vec<String>,
+  pub boxed_children: BTreeSet<String>,
   pub alternate_content_children: BTreeMap<String, Vec<String>>,
   pub child_position: Option<ChildPositionDecl>,
 }
@@ -146,7 +177,6 @@ pub struct FieldDecl {
 pub enum FieldWireDecl {
   Attribute {
     qname: String,
-    bit: Option<u32>,
     list: bool,
     read_aliases: Vec<String>,
     empty_as_none: bool,
@@ -243,7 +273,19 @@ fn estimate_type_decl_size(
     return POINTER_SIZE;
   }
 
-  let mut size = estimate_support_size(&ty.support);
+  // A generated tuple wrapper stores only its base, including the base's
+  // text and namespace fields. Counting them twice can force an extra Box.
+  let wraps_base = ty.base_module_path.is_none()
+    && ty
+      .base_rust_name
+      .as_ref()
+      .and_then(|name| type_indexes.get(name))
+      .is_some_and(|&base| ty.wraps_text_base(&module.types[base]));
+  let mut size = if wraps_base {
+    0
+  } else {
+    estimate_support_size(&ty.support)
+  };
   if let Some(base_rust_name) = &ty.base_rust_name
     && ty.base_module_path.is_none()
   {
@@ -255,7 +297,7 @@ fn estimate_type_decl_size(
       visiting,
     ));
   }
-  if let Some(xml_content) = &ty.xml_content {
+  if !wraps_base && let Some(xml_content) = &ty.xml_content {
     size = size.saturating_add(estimate_type_ref_size(
       module,
       type_indexes,
@@ -289,6 +331,10 @@ fn estimate_type_decl_size(
         let MemberDecl::Field(field) = member else {
           continue;
         };
+        if ty.support.boxed_children.contains(&field.rust_name) {
+          size = size.saturating_add(POINTER_SIZE);
+          continue;
+        }
         size = size.saturating_add(estimate_field_size(
           module,
           type_indexes,
@@ -312,23 +358,24 @@ fn estimate_support_size(support: &SystemSupportDecl) -> usize {
   } else {
     0
   };
-  if support.have_xmlns_fields {
-    size += VEC_SIZE;
-  }
-  size += BOXED_SLICE_SIZE
+  size += VEC_SIZE
     * [
+      support.have_xmlns_fields,
       support.have_mc_ignorable,
-      support.have_mc_preserve_attributes,
-      support.have_mc_preserve_elements,
-      support.have_mc_process_content,
       support.have_mc_must_understand,
     ]
     .into_iter()
     .filter(|enabled| *enabled)
     .count();
-  if !support.extra_xmlns.is_empty() {
-    size += VEC_SIZE;
-  }
+  size += BOXED_SLICE_SIZE
+    * [
+      support.have_mc_preserve_attributes,
+      support.have_mc_preserve_elements,
+      support.have_mc_process_content,
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
   size
 }
 

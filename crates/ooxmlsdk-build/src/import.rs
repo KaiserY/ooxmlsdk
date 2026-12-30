@@ -116,6 +116,9 @@ fn merge(data: &mut Data, dir: &Path) -> Result<()> {
   if refined == 0 {
     return Err("no matching Transitional XSDs".into());
   }
+  let edits = dir.join("extensions");
+  let rules: NamespaceEdits = metadata::read(&edits.join("namespaces.json"))?;
+  rules.bind_element_prefixes(data, &mut renamed)?;
   for schema in data.schemas.values_mut() {
     transitional::resolve(schema, &renamed)
   }
@@ -141,8 +144,6 @@ fn merge(data: &mut Data, dir: &Path) -> Result<()> {
     add_schema(data, schema)?;
   }
   visio::project(data, dir)?;
-  let edits = dir.join("extensions");
-  let rules: NamespaceEdits = metadata::read(&edits.join("namespaces.json"))?;
   rules.apply(&mut data.namespaces)?;
   bind_roots(data, &edits.join("roots.json"))?;
   for file in metadata::files(&edits.join("schemas"), "json")? {
@@ -167,12 +168,60 @@ fn merge(data: &mut Data, dir: &Path) -> Result<()> {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct NamespaceEdits {
   default_namespace: Vec<String>,
+  element_prefixes: BTreeMap<String, String>,
   read_aliases: BTreeMap<String, Vec<String>>,
   #[serde(deserialize_with = "crate::metadata::declared")]
   additional: Vec<OpenXmlNamespace>,
 }
 
 impl NamespaceEdits {
+  // A local type can describe an element in a different namespace. Change
+  // the element name before resolving children, particles and typed entries.
+  fn bind_element_prefixes(
+    &self,
+    data: &mut Data,
+    renamed: &mut HashMap<String, String>,
+  ) -> Result<()> {
+    for (name, prefix) in &self.element_prefixes {
+      let (ty, tag) = name
+        .split_once('/')
+        .ok_or_else(|| format!("invalid type {name}"))?;
+      let (_, local) = tag
+        .split_once(':')
+        .ok_or_else(|| format!("invalid element {tag}"))?;
+      let replacement = format!("{ty}/{prefix}:{local}");
+      if !data.namespaces.iter().any(|n| n.prefix == *prefix) {
+        return Err(format!("unknown element prefix {prefix}").into());
+      }
+      if data
+        .schemas
+        .values()
+        .flat_map(|s| &s.types)
+        .any(|t| t.name == replacement)
+      {
+        return Err(format!("element already declared: {replacement}").into());
+      }
+      let mut matches = data
+        .schemas
+        .values_mut()
+        .flat_map(|s| &mut s.types)
+        .filter(|t| &t.name == name);
+      let (Some(item), None) = (matches.next(), matches.next()) else {
+        return Err(format!("expected one declaration for {name}").into());
+      };
+      item.name.clone_from(&replacement);
+      // XSD refinement may already have changed the type portion. Both
+      // upstream and refined references are resolved in a single lookup.
+      for target in renamed.values_mut() {
+        if target == name {
+          target.clone_from(&replacement);
+        }
+      }
+      renamed.insert(name.clone(), replacement);
+    }
+    Ok(())
+  }
+
   fn apply(self, namespaces: &mut Vec<OpenXmlNamespace>) -> Result<()> {
     fn primary<'a>(
       items: &'a mut [OpenXmlNamespace],
@@ -323,6 +372,49 @@ pub fn sync(upstream: &Path, write: bool) -> Result<usize> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn element_prefix_edits_follow_refined_names_and_reject_collisions() -> Result<()> {
+    let original = "d:Generic/d:ext";
+    let refined = "d:Extension/d:ext";
+    let actual = "d:Extension/a:ext";
+    let rules = NamespaceEdits {
+      element_prefixes: BTreeMap::from([(refined.into(), "a".into())]),
+      default_namespace: vec![],
+      read_aliases: BTreeMap::new(),
+      additional: vec![],
+    };
+    let mut data = Data::default();
+    let declaration = |name: &str| OpenXmlSchemaType {
+      name: name.into(),
+      ..Default::default()
+    };
+    let mut names = HashMap::from([(original.into(), refined.into())]);
+    data
+      .schemas
+      .entry("d".into())
+      .or_default()
+      .types
+      .push(declaration(refined));
+    assert!(rules.bind_element_prefixes(&mut data, &mut names).is_err());
+    data.namespaces.push(OpenXmlNamespace {
+      prefix: "a".into(),
+      ..Default::default()
+    });
+    data
+      .schemas
+      .entry("a".into())
+      .or_default()
+      .types
+      .push(declaration(actual));
+    assert!(rules.bind_element_prefixes(&mut data, &mut names).is_err());
+    data.schemas.remove("a");
+    rules.bind_element_prefixes(&mut data, &mut names)?;
+    assert_eq!(data.schemas["d"].types[0].name, actual);
+    assert_eq!(names[original], actual);
+    assert_eq!(names[refined], actual);
+    Ok(())
+  }
 
   #[test]
   fn source_identity_covers_paths_and_uninterpreted_metadata() -> Result<()> {

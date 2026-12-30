@@ -34,6 +34,13 @@
           "Optional": true
         }
       ]
+    },
+    {
+      "Name": "we:CT_WebExtensionPartRef/we:webextensionref",
+      "ExtraXmlns": [
+        "we",
+        "r"
+      ]
     }
   ]
 }

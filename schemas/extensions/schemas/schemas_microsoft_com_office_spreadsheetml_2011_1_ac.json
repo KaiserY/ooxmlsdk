@@ -1,0 +1,10 @@
+{
+  "Types": [
+    {
+      "Name": "x:ST_Xstring/x12ac:list",
+      "ExtraXmlns": [
+        "x12ac"
+      ]
+    }
+  ]
+}

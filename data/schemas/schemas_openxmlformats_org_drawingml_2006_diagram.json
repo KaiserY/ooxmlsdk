@@ -5376,7 +5376,7 @@
       }
     },
     {
-      "Name": "dgm:CT_DiagramDefinitionExtension/dgm:ext",
+      "Name": "dgm:CT_DiagramDefinitionExtension/a:ext",
       "ClassName": "DiagramDefinitionExtension",
       "Summary": "Defines the DiagramDefinitionExtension Class.",
       "BaseClass": "OpenXmlCompositeElement",
@@ -5552,14 +5552,14 @@
       "BaseClass": "OpenXmlCompositeElement",
       "Children": [
         {
-          "Name": "dgm:CT_DiagramDefinitionExtension/dgm:ext"
+          "Name": "dgm:CT_DiagramDefinitionExtension/a:ext"
         }
       ],
       "Particle": {
         "Kind": "Sequence",
         "Items": [
           {
-            "Name": "dgm:CT_DiagramDefinitionExtension/dgm:ext",
+            "Name": "dgm:CT_DiagramDefinitionExtension/a:ext",
             "Occurs": [
               {}
             ]
